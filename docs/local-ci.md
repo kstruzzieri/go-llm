@@ -347,7 +347,8 @@ git config core.hooksPath .githooks
 
 The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`.
 
-The workflow runs the full race-test suite on two toolchains, logging `go version`
+On a `full` run (see [Changed-path tiers](#changed-path-tiers)), the workflow
+runs the full race-test suite on two toolchains, logging `go version`
 immediately before each run:
 
 | Check | Toolchain | Checks |
@@ -381,6 +382,41 @@ regressions (`TestProcessExitObserverAlreadyExitedChildRecovers` and
 `TestProcessExitObserverRegistrationFailsClosed`); `scripts/test-ci-local` pins
 that selector alongside the Seatbelt ones.
 
+### Changed-path tiers
+
+A pull request that changes only documents does not need every check a code
+change does. Each job's first step after checkout, `Classify changed paths`,
+runs `scripts/ci-scope` on what GitHub's test merge commit adds over its base
+(`git diff HEAD^1 HEAD`) and publishes one tier; the job's later steps are
+gated on it. Every required check still runs and reports.
+
+| Tier | Paths (every changed path must qualify) | What runs |
+| --- | --- | --- |
+| `skip` | `docs/releases/*.md`, `changelog.d/*.md` except `changelog.d/README.md` | the CI and changelog self-tests and guards; every other step is skipped |
+| `docs` | other `docs/` `.md` and `.json` files (not `docs/llm/`), top-level `*.md`, `assets/` `.svg` and `.png` | `Lint & Test`: the guards, security contracts and `go test -count=1 ./...` without `-race`; the native jobs as usual; `Test (oldest supported Go)` skips its test |
+| `full` | anything else | everything |
+
+A path is `full` whatever its folder when the classifier cannot judge it
+safely: a mode other than a regular file, a byte outside `[A-Za-z0-9._/-]`, a
+`.`, `..`, trailing-dot or Windows-reserved component, names that collide
+under case folding, a symlink with a relative target or one naming a tier
+folder, or a `.go` file in any folder above it (a Go package can embed files
+below it). A pull request that changes `scripts/ci-scope`, any
+`.gitattributes` or `.github/` runs `full` without asking the classifier, as
+does a pull request into `main` or a manual run. A classifier error fails
+the job; it never skips work.
+
+Anything that reads or cites a `skip`-tier path (a test, a script, a workflow
+step, or a data file such as the containment inventory) must move that path
+out of the tier in `scripts/ci-scope`, and anything that reads a `docs`-tier
+path in a lane the docs tier skips must make that path `full`.
+`scripts/test-ci-scope` pins the classifier and the shipped classify step;
+`scripts/test-ci-local` pins each job's gates.
+
+Retargeting an open pull request to another base starts no workflow, so the
+checks from the old base stand. After retargeting, push or close and reopen
+the pull request so CI reruns.
+
 ### Containment inventory profiles (#452)
 
 Each inventory profile runs the containment checker in the job that has its
@@ -408,13 +444,15 @@ its own statement so a failed resolution fails the step under `bash -e`. It
 writes `$RUNNER_TEMP/containment-<profile>.json` (the agentflow steps add
 `-installed` or `-source`), and each job uploads its files as a
 `containment-*` artifact under `if: always()`, so a failed run's evidence is
-published too. `scripts/test-ci-local` pins every checker step and upload, so
-removing one fails the self-test.
+published too. On the `skip` tier the checker steps do not run and no
+evidence is uploaded. `scripts/test-ci-local` pins every checker step and
+upload, so removing one fails the self-test.
 
 The Windows checkout converts line endings (the runner's git sets
-`core.autocrlf`, and the repository has no `.gitattributes`), so the windows
-profile's `source_digest` differs from the other profiles' for the same
-commit. Evidence from different profiles names one source through `tree`
+`core.autocrlf`; the root `.gitattributes` pins only `scripts/ci-scope` to LF,
+and `agent/testdata/hardening/.gitattributes` keeps `*.input` and `*.want`
+byte-exact), so the windows profile's `source_digest` differs from the other
+profiles' for the same commit. Evidence from different profiles names one source through `tree`
 and `commit`; `source_digest` compares runs within a platform. Nothing checks
 the profiles against each other.
 
