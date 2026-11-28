@@ -92,7 +92,7 @@ for pin in ci.yml:linux:BWRAP:11 darwin-smoke.yml:darwin:SEATBELT:11; do
     "          if grep -q -- '--- SKIP' $log; then" \
     "          passed=\$(grep -cE -- '^--- PASS: TestNativeWiring[A-Za-z]+ ' $log || true)" \
     "          if [ \"\$passed\" -ne $count ]; then"
-  require_step "$wf" 'Upload native wiring evidence' '        if: always()' "$upload" \
+  require_step "$wf" 'Upload native wiring evidence' "        if: always() && steps.scope.outputs.tier != 'skip'" "$upload" \
     "          name: native-wiring-$os" "          path: \${{ runner.temp }}/native-wiring-$os.txt"
 done
 # Declared toolchain roots (#722) run with the standalone Command Line Tools.
@@ -106,16 +106,6 @@ require_step darwin-smoke.yml 'Declared toolchain roots' '        shell: bash' \
   "          if grep -q -- '--- SKIP' $roots_log; then" \
   "          passed=\$(grep -cE -- '^--- PASS: Test' $roots_log || true)" \
   '          if [ "$passed" -ne 3 ]; then'
-# One upload per job that runs the checker: four in ci.yml, one in darwin-smoke,
-# each under if: always() so a failed run still publishes its evidence. The
-# pinned action appears once more per file for the native wiring log.
-for pin in ci.yml:4 darwin-smoke.yml:1; do
-  if [ "$(grep -Fxc -- "$upload" "$repo_root/.github/workflows/${pin%:*}")" != "$((${pin#*:} + 1))" ] ||
-    [ "$(grep -A1 -Fx -- '      - name: Upload containment evidence' "$repo_root/.github/workflows/${pin%:*}" | grep -Fxc -- '        if: always()')" != "${pin#*:}" ]; then
-    printf '%s must upload containment evidence from %s jobs, each if: always()\n' "${pin%:*}" "${pin#*:}" >&2
-    exit 1
-  fi
-done
 # The full-mode expectations below pin ci-local's copy of these builds and vets.
 for platform in windows freebsd "darwin GOARCH=amd64" "darwin GOARCH=arm64"; do
   if ! grep -Fxq "          GOOS=$platform go vet ./..." "$repo_root/.github/workflows/ci.yml"; then
@@ -190,6 +180,172 @@ tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
 # The changed-path classifier CI's jobs gate on (docs/local-ci.md).
 "$script_dir/test-ci-scope"
+# Changed-path tiers (docs/local-ci.md): every job classifies the PR right
+# after its checkout, and each later step is gated on the tier. The table
+# below pins, per job and in order, every step (named, or keyed by its action
+# when unnamed), its exact if: (- for none; +coe marks continue-on-error), the
+# checkout depth, and each upload's artifact and files. So a step that loses
+# or gains a gate, a guard that becomes skippable, an upload bound to the
+# wrong job, or a classify step out of place fails here. A failed run still
+# publishes its evidence (always()), except on the skip tier, which produces
+# none.
+step_table() {
+  awk '
+    function flush() {
+      if (key != "") print job " | " key " | " cond (extra == "" ? "" : " | " extra)
+      key = ""; cond = "-"; extra = ""; inpath = 0
+    }
+    /^jobs:$/ { injobs = 1; next }
+    injobs && /^  [a-z][a-z0-9-]*:$/ { flush(); job = substr($1, 1, length($1) - 1); next }
+    injobs && /^    (if|continue-on-error):/ { print job " | JOB | " $0 }
+    /^      - / {
+      flush()
+      line = $0; sub(/^      - /, "", line)
+      if (line ~ /^name: /) key = substr(line, 7)
+      else if (line ~ /^uses: /) key = line
+      else key = "?" line
+      next
+    }
+    key != "" && /^        if: / { cond = substr($0, 13) }
+    key != "" && /^        continue-on-error:/ { cond = cond " +coe" }
+    key != "" && /^          fetch-depth: / { extra = extra "depth=" substr($0, 24) " " }
+    key != "" && /^          name: / { extra = extra "artifact=" substr($0, 17) " " }
+    key != "" && /^          path: [^|]/ { extra = extra "path=" substr($0, 17) " " }
+    key != "" && /^          path: \|$/ { inpath = 1; next }
+    inpath && /^            / { p = $0; sub(/^ +/, "", p); extra = extra "path=" p " "; next }
+    inpath { inpath = 0 }
+    END { flush() }
+  ' "$1" | sed 's/ $//'
+}
+checkout='uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7'
+setup_go='uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7'
+skipg="steps.scope.outputs.tier != 'skip'"
+fullg="steps.scope.outputs.tier != 'skip' \&\& steps.scope.outputs.tier != 'docs'"
+docsg="steps.scope.outputs.tier == 'docs'"
+upg="always() \&\& steps.scope.outputs.tier != 'skip'"
+rt='${{ runner.temp }}'
+sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@SKIPG@%$skipg%" \
+  -e "s%@FULLG@%$fullg%" -e "s%@DOCSG@%$docsg%" -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-ci" <<'EOF'
+ci | @CHECKOUT@ | - | depth=0
+ci | Classify changed paths | -
+ci | CI script self-test | -
+ci | Changelog script self-test | -
+ci | Reject direct CHANGELOG.md edits and validate fragments | github.event_name == 'pull_request' && github.base_ref != 'main'
+ci | Require a folded changelog on release PRs | github.event_name == 'pull_request' && github.base_ref == 'main'
+ci | Reject tracked private planning docs | -
+ci | @SETUPGO@ | @SKIPG@
+ci | Lint | @FULLG@
+ci | Format all Go files | @FULLG@
+ci | Security contracts | @SKIPG@
+ci | Upload containment evidence | @UPG@ | artifact=containment-linux-host path=@RT@/containment-linux-host.json
+ci | Benchmark report and capture tests (non-race) | @FULLG@
+ci | Test (non-race, docs tier) | @DOCSG@
+ci | Test | @FULLG@
+ci | Cross-platform compile smoke | @FULLG@
+ci | GoReleaser config check | @FULLG@
+compatibility | @CHECKOUT@ | - | depth=2
+compatibility | Classify changed paths | -
+compatibility | @SETUPGO@ | @FULLG@
+compatibility | Test | @FULLG@
+linux-sandbox | @CHECKOUT@ | - | depth=2
+linux-sandbox | Classify changed paths | -
+linux-sandbox | @SETUPGO@ | @SKIPG@
+linux-sandbox | Install sandbox dependencies | @SKIPG@
+linux-sandbox | Load Bubblewrap AppArmor profile when required | @SKIPG@
+linux-sandbox | Bwrap confinement (non-race) | @SKIPG@
+linux-sandbox | Bwrap confinement (race) | @SKIPG@
+linux-sandbox | Golem native wiring (non-race) | @SKIPG@
+linux-sandbox | Upload native wiring evidence | @UPG@ | artifact=native-wiring-linux path=@RT@/native-wiring-linux.txt
+linux-sandbox | Strict approval native leg (non-race) | @SKIPG@
+linux-sandbox | Containment inventory (bwrap) | @SKIPG@
+linux-sandbox | Upload containment evidence | @UPG@ | artifact=containment-bwrap path=@RT@/containment-bwrap.json
+agentflow-compat | @CHECKOUT@ | - | depth=2
+agentflow-compat | Classify changed paths | -
+agentflow-compat | @SETUPGO@ | @SKIPG@
+agentflow-compat | @CHECKOUT@ | @SKIPG@ | path=_agentflow
+agentflow-compat | Install Agentflow | @SKIPG@
+agentflow-compat | Agentflow compatibility (installed) | @SKIPG@
+agentflow-compat | Agentflow compatibility (source) | @SKIPG@
+agentflow-compat | Upload containment evidence | @UPG@ | artifact=containment-agentflow-integration path=@RT@/containment-agentflow-integration-installed.json path=@RT@/containment-agentflow-integration-source.json
+windows-sqlite | @CHECKOUT@ | - | depth=2
+windows-sqlite | Classify changed paths | -
+windows-sqlite | @SETUPGO@ | @SKIPG@
+windows-sqlite | Test SQLite helpers and store packages on Windows | @SKIPG@
+windows-sqlite | Test workspace identity and undo on Windows | @SKIPG@
+windows-sqlite | Containment inventory (windows) | @SKIPG@
+windows-sqlite | Upload containment evidence | @UPG@ | artifact=containment-windows path=@RT@/containment-windows.json
+EOF
+sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@SKIPG@%$skipg%" \
+  -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-darwin" <<'EOF'
+darwin-smoke | @CHECKOUT@ | - | depth=2
+darwin-smoke | Classify changed paths | -
+darwin-smoke | Changelog script self-test | -
+darwin-smoke | @SETUPGO@ | @SKIPG@
+darwin-smoke | Compile smoke | @SKIPG@
+darwin-smoke | Background exec runtime | @SKIPG@
+darwin-smoke | Workspace mutation boundary | @SKIPG@
+darwin-smoke | Containment inventory (darwin-host) | @SKIPG@
+darwin-smoke | APFS stored spelling | @SKIPG@
+darwin-smoke | Credential tripwire aliases | @SKIPG@
+darwin-smoke | Scratch source binding | @SKIPG@
+darwin-smoke | golem ops -watch PTY | @SKIPG@
+darwin-smoke | Select standalone Command Line Tools | @SKIPG@
+darwin-smoke | Seatbelt confinement (non-race) | @SKIPG@
+darwin-smoke | Seatbelt confinement (race) | @SKIPG@
+darwin-smoke | Declared toolchain roots | @SKIPG@
+darwin-smoke | Native spawner (race) | @SKIPG@
+darwin-smoke | Seatbelt launchd (opt-in) | @SKIPG@
+darwin-smoke | Golem native wiring (non-race) | @SKIPG@
+darwin-smoke | Upload native wiring evidence | @UPG@ | artifact=native-wiring-darwin path=@RT@/native-wiring-darwin.txt
+darwin-smoke | Containment inventory (seatbelt) | @SKIPG@
+darwin-smoke | Upload containment evidence | @UPG@ | artifact=containment-darwin path=@RT@/containment-darwin-host.json path=@RT@/containment-seatbelt.json
+EOF
+step_table "$repo_root/.github/workflows/ci.yml" >"$tmp/steps-ci"
+step_table "$repo_root/.github/workflows/darwin-smoke.yml" >"$tmp/steps-darwin"
+if ! diff -u "$tmp/expected-steps-ci" "$tmp/steps-ci" >&2 ||
+  ! diff -u "$tmp/expected-steps-darwin" "$tmp/steps-darwin" >&2; then
+  printf 'workflow steps, gates or uploads differ from the changed-path tier table\n' >&2
+  exit 1
+fi
+# Every classify step is the same block, so each job gates on one rule.
+classify_block() {
+  awk -v want="$2" '
+    /^  [a-z][a-z0-9-]*:$/ { job = substr($1, 1, length($1) - 1) }
+    /^      - / { on = (job == want && $0 == "      - name: Classify changed paths") }
+    on { print }
+  ' "$1"
+}
+cat >"$tmp/expected-classify" <<'EOF'
+      - name: Classify changed paths
+        id: scope
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = main ]; then
+            tier=full
+          else
+            rc=0
+            git diff --quiet --no-renames HEAD^1 HEAD -- scripts/ci-scope ':(glob)**/.gitattributes' .github || rc=$?
+            case "$rc" in
+              0) tier="$(./scripts/ci-scope "$BASE")" ;;
+              1) tier=full ;;
+              *) echo "::error::git diff failed with status $rc"; exit 1 ;;
+            esac
+          fi
+          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope printed '$tier'"; exit 1 ;; esac
+          printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+
+EOF
+for pin in ci.yml:ci ci.yml:compatibility ci.yml:linux-sandbox ci.yml:agentflow-compat \
+  ci.yml:windows-sqlite darwin-smoke.yml:darwin-smoke; do
+  classify_block "$repo_root/.github/workflows/${pin%:*}" "${pin#*:}" >"$tmp/classify-${pin#*:}"
+  if ! diff -u "$tmp/expected-classify" "$tmp/classify-${pin#*:}" >&2; then
+    printf '%s: job %s classify step differs from the pinned block\n' "${pin%:*}" "${pin#*:}" >&2
+    exit 1
+  fi
+done
+require_step ci.yml 'Test (non-race, docs tier)' '        run: go test -count=1 -timeout 30m ./...'
 
 # Omitting either field in either build must not silently select GoReleaser's
 # defaults. Check each build separately, including removal of both fields.

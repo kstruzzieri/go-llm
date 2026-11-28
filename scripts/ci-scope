@@ -60,7 +60,8 @@ git ls-tree -r -z HEAD >"$work/files"
 tree_refusal=''
 # Two entries (files or directories) equal under case folding check out as
 # one on APFS and NTFS. A newline in a name can only add false matches.
-tr '\0' '\n' <"$work/entries" | tr 'A-Z' 'a-z' | sort | uniq -d >"$work/case-dups"
+# awk, not sort: on the Windows runner sort can resolve to sort.exe.
+tr '\0' '\n' <"$work/entries" | awk '{ k = tolower($0) } seen[k]++ == 1' >"$work/case-dups"
 if [ -s "$work/case-dups" ]; then
   tree_refusal='entries collide under case folding'
 fi

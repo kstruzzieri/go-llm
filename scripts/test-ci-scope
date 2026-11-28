@@ -158,6 +158,76 @@ if git cat-file -e 'HEAD^1^{commit}' 2>/dev/null; then
 fi
 expect develop error
 
+# The workflows' own classify block (as shipped in ci.yml, run the way
+# Actions runs a bash step): it forces full for changes to the classifier,
+# attributes or workflows without asking the classifier, and publishes a tier
+# only when the classifier succeeded with a valid word.
+guard="$tmp/classify-step.sh"
+awk '
+  /^      - name: Classify changed paths$/ { step = 1; next }
+  step && /^      - / { exit }
+  step && /^        run: \|$/ { run = 1; next }
+  run && /^          / { print substr($0, 11); next }
+  run && /^$/ { print; next }
+  run { exit }
+' "$repo_root/.github/workflows/ci.yml" >"$tmp/classify-step.sh"
+grep -q 'ci-scope' "$guard" || fail 'guard: no classify step found in ci.yml'
+
+# stub BODY: the fixture's scripts/ci-scope (a worktree file; the diff the
+# guard reads comes from commits) records each call and runs BODY.
+stub() {
+  mkdir -p scripts
+  printf '#!/usr/bin/env bash\n: >"%s/stub-called"\n%s\n' "$tmp" "$1" >scripts/ci-scope
+  chmod +x scripts/ci-scope
+  rm -f "$tmp/stub-called"
+}
+# run_guard BASE WANT: WANT is the tier the step publishes, or "error" for a
+# failed step that publishes nothing.
+run_guard() {
+  local out="$tmp/github-output" status
+  : >"$out"
+  set +e
+  BASE="$1" GITHUB_OUTPUT="$out" bash --noprofile --norc -eo pipefail "$guard" >"$tmp/guard.log" 2>&1
+  status=$?
+  set -e
+  if [ "$2" = error ]; then
+    [ "$status" -ne 0 ] || fail "$case_name: guard succeeded, want a failed step: $(cat "$out")"
+    [ ! -s "$out" ] || fail "$case_name: guard published '$(cat "$out")' on failure"
+    return
+  fi
+  [ "$status" -eq 0 ] || fail "$case_name: guard exit $status: $(cat "$tmp/guard.log")"
+  [ "$(cat "$out")" = "tier=$2" ] || fail "$case_name: guard published '$(cat "$out")', want tier=$2"
+}
+not_called() {
+  [ ! -e "$tmp/stub-called" ] || fail "$case_name: guard asked the classifier"
+}
+
+for protected in scripts/ci-scope .github/workflows/x.yml docs/.gitattributes .gitattributes; do
+  start "guard-$(printf '%s' "$protected" | tr '/.' '--')"; branch; put 100644 "$protected" x; merge
+  stub 'echo skip'
+  run_guard develop full
+  not_called
+done
+start guard-base-main; branch; edit docs/releases/v1.md; merge; stub 'echo skip'
+run_guard main full; not_called
+run_guard '' full; not_called
+start guard-stub-fails; branch; edit docs/releases/v1.md; merge; stub 'echo skip; exit 1'
+run_guard develop error
+start guard-stub-silent; branch; edit docs/releases/v1.md; merge; stub 'exit 0'
+run_guard develop error
+start guard-stub-garbage; branch; edit docs/releases/v1.md; merge; stub 'echo maybe'
+run_guard develop error
+start guard-real; branch; edit docs/releases/v1.md; merge
+mkdir -p scripts
+cp "$scope" scripts/ci-scope
+run_guard develop skip
+start guard-no-parent; branch; edit docs/releases/v1.md; merge
+git clone -q --bare --depth 1 "file://$repo" "$repo-shallow.git"
+cd "$repo-shallow.git"
+stub 'echo skip'
+run_guard develop error
+not_called
+
 # The script keeps LF line endings through a core.autocrlf checkout, as on
 # the Windows runner, and still runs there.
 case_name=autocrlf
