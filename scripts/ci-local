@@ -98,7 +98,11 @@ fi
 cd "$repo_root"
 
 require_cmd go
-require_cmd golangci-lint
+# Security mode runs no format or lint phase, so CI's docs tier can run it
+# without installing golangci-lint.
+if [ "$mode" != security ]; then
+  require_cmd golangci-lint
+fi
 require_cmd python3
 require_cmd id
 require_cmd uname

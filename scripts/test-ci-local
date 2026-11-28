@@ -349,7 +349,7 @@ run_ci() {
     else
       unset GOROOT
     fi
-    GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    GOFLAGS="$caller_goflags" PATH="${ci_path:-$tmp/bin:$PATH}" TMPDIR="$tmp/tmpdir" \
       CI_LOCAL_TEST_LOG="$tmp/$name.log" \
       CI_LOCAL_DISCOVERY_OUTPUT="$discovery_output" \
       CI_LOCAL_DISCOVERY_STATUS="$discovery_status" \
@@ -669,6 +669,33 @@ hint: install the missing command for host runs; for Docker CI, rebuild with: do
 EOF
 diff -u "$tmp/expected-missing-python" "$tmp/missing-python.out"
 test ! -s "$tmp/missing-python.log"
+
+# Security mode runs no lint, so CI's docs tier can call it before (and
+# without) the step that installs golangci-lint. The other modes lint and must
+# refuse before any Go call. An exact PATH, not run_ci's prepend, keeps a host
+# golangci-lint from satisfying the check.
+mkdir -p "$tmp/no-lint"
+for stub in go python3 uname; do
+  ln -s "$tmp/bin/$stub" "$tmp/no-lint/$stub"
+done
+for cmd in bash sh dirname grep id mktemp; do
+  ln -s "$(command -v "$cmd")" "$tmp/no-lint/$cmd"
+done
+ci_path="$tmp/no-lint"
+run_ci missing-lint-security --mode security
+assert_status missing-lint-security 0
+diff -u "$tmp/expected-security" "$tmp/missing-lint-security.log"
+cat >"$tmp/expected-missing-lint" <<'EOF'
+missing required command: golangci-lint
+hint: install the missing command for host runs; for Docker CI, rebuild with: docker compose -f docker-compose.ci.yml build ci
+EOF
+for mode in pre-push full; do
+  run_ci "missing-lint-$mode" --mode "$mode"
+  assert_status "missing-lint-$mode" 127
+  diff -u "$tmp/expected-missing-lint" "$tmp/missing-lint-$mode.out"
+  test ! -s "$tmp/missing-lint-$mode.log"
+done
+unset ci_path
 
 # The test suite refuses to run as root before any phase: root skips every
 # permission-denial path, so a green would be hollow. Security mode runs
