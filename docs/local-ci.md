@@ -398,13 +398,16 @@ gated on it. Every required check still runs and reports.
 
 A path is `full` whatever its folder when the classifier cannot judge it
 safely: a mode other than a regular file, a byte outside `[A-Za-z0-9._/-]`, a
-`.`, `..`, trailing-dot or Windows-reserved component, names that collide
-under case folding, a symlink with a relative target or one naming a tier
-folder, or a `.go` file in any folder above it (a Go package can embed files
-below it). A pull request that changes `scripts/ci-scope`, any
-`.gitattributes` or `.github/` runs `full` without asking the classifier, as
-does a pull request into `main` or a manual run. A classifier error fails
-the job; it never skips work.
+`.`, `..`, trailing-dot, over-255-byte or Windows-reserved component, or a
+`.go` file in any folder above it (a Go package can embed files below it).
+Every path is `full` while the tree has names that collide under case
+folding, any entry with a byte outside that set, or any symlink other than
+the known external `DEVELOPMENT_PRINCIPLES.md` link. The classify step runs
+the base commit's `scripts/ci-scope`, never the checkout's copy, and a pull
+request that changes `scripts/ci-scope`, any `.gitattributes` or `.github/`
+(in any letter case) runs `full` without asking it, as does a pull request
+into `main` or a manual run. A classifier error, or output other than
+exactly one tier, fails the job; it never skips work.
 
 Anything that reads or cites a `skip`-tier path (a test, a script, a workflow
 step, or a data file such as the containment inventory) must move that path

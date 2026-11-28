@@ -65,6 +65,13 @@ tr '\0' '\n' <"$work/entries" | awk '{ k = tolower($0) } seen[k]++ == 1' >"$work
 if [ -s "$work/case-dups" ]; then
   tree_refusal='entries collide under case folding'
 fi
+# The folding above is ASCII only. APFS also folds other characters onto
+# ASCII ones (the Kelvin sign onto k), so any entry outside the safe bytes
+# refuses the reduced tiers.
+tr -d '\000' <"$work/entries" | tr -d 'A-Za-z0-9._/-' >"$work/odd-bytes"
+if [ -s "$work/odd-bytes" ]; then
+  tree_refusal='a tree entry has a byte outside [A-Za-z0-9._/-]'
+fi
 # Directories holding a .go file: a Go package embeds only files at or below
 # its own directory, so such a directory above a path could read it.
 : >"$work/go-dirs"
@@ -83,14 +90,21 @@ while IFS= read -r -d '' entry; do
       esac
       ;;
   esac
-  # A symlink could let a reader reach a tier path under another name. Only
-  # absolute targets naming no tier directory are allowed.
+  # A symlink could let a reader reach a tier path under another name (one
+  # to the checkout itself reaches all of them). Only the known external link
+  # is allowed, and only while its target is absolute and names no tier
+  # folder in any letter case.
   if [ "$mode" = 120000 ] && [ "$type" = blob ]; then
-    target="$(git cat-file blob "$sha")"
-    case "$target" in
-      /*docs* | /*changelog.d* | /*assets*) tree_refusal="symlink $path targets a tier directory" ;;
-      /*) ;;
-      *) tree_refusal="symlink $path has a relative target" ;;
+    case "$path" in
+      DEVELOPMENT_PRINCIPLES.md)
+        target="$(git cat-file blob "$sha" | tr 'A-Z' 'a-z')"
+        case "$target" in
+          /*docs* | /*changelog.d* | /*assets*) tree_refusal="symlink $path targets a tier folder" ;;
+          /*) ;;
+          *) tree_refusal="symlink $path has a relative target" ;;
+        esac
+        ;;
+      *) tree_refusal="symlink $path is not the known external link" ;;
     esac
   fi
 done <"$work/files"
@@ -105,7 +119,7 @@ rank() {
 
 # classify PATH OLDMODE NEWMODE: sets tier and why for one changed path.
 classify() {
-  local path="$1" m comp up dir
+  local path="$1" m comp up dir found
   for m in "$2" "$3"; do
     case "$m" in
       000000 | 100644) ;;
@@ -125,6 +139,10 @@ classify() {
   local IFS=/
   for comp in $path; do
     [ -n "$comp" ] || continue
+    if [ "${#comp}" -gt 255 ]; then
+      tier=full why='path component longer than 255 bytes'
+      return
+    fi
     case "$comp" in
       . | .. | *.)
         tier=full why="unsafe component '$comp'"
@@ -133,7 +151,7 @@ classify() {
     esac
     up="$(printf '%s' "${comp%%.*}" | tr 'a-z' 'A-Z')"
     case "$up" in
-      CON | PRN | AUX | NUL | COM[1-9] | LPT[1-9])
+      CON | PRN | AUX | NUL | COM[0-9] | LPT[0-9])
         tier=full why="Windows reserved name '$comp'"
         return
         ;;
@@ -169,10 +187,20 @@ classify() {
       */*) dir="${dir%/*}" ;;
       *) dir=. ;;
     esac
-    if grep -Fxq -- "$dir" "$work/go-dirs"; then
-      tier=full why="Go package in $dir"
-      return
-    fi
+    # grep's 1 is a miss; any other failure must not read as one.
+    found=0
+    grep -Fxq -- "$dir" "$work/go-dirs" || found=$?
+    case "$found" in
+      0)
+        tier=full why="Go package in $dir"
+        return
+        ;;
+      1) ;;
+      *)
+        printf 'ci-scope: grep failed with status %s\n' "$found" >&2
+        exit 2
+        ;;
+    esac
     [ "$dir" != . ] || break
   done
 }

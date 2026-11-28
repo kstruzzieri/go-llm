@@ -32,14 +32,24 @@ jobs:
             tier=full
           else
             rc=0
-            git diff --quiet --no-renames HEAD^1 HEAD -- scripts/ci-scope ':(glob)**/.gitattributes' .github || rc=$?
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
             case "$rc" in
-              0) tier="$(./scripts/ci-scope "$BASE")" ;;
+              0)
+                # The base commit's classifier, never the checkout's copy.
+                scope="$(mktemp)"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
+                tier=''
+                for t in skip docs full; do
+                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
+                done
+                rm -f "$scope" "$scope.out"
+                ;;
               1) tier=full ;;
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope printed '$tier'"; exit 1 ;; esac
+          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
 
       - name: CI script self-test
@@ -212,14 +222,24 @@ jobs:
             tier=full
           else
             rc=0
-            git diff --quiet --no-renames HEAD^1 HEAD -- scripts/ci-scope ':(glob)**/.gitattributes' .github || rc=$?
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
             case "$rc" in
-              0) tier="$(./scripts/ci-scope "$BASE")" ;;
+              0)
+                # The base commit's classifier, never the checkout's copy.
+                scope="$(mktemp)"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
+                tier=''
+                for t in skip docs full; do
+                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
+                done
+                rm -f "$scope" "$scope.out"
+                ;;
               1) tier=full ;;
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope printed '$tier'"; exit 1 ;; esac
+          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
@@ -255,14 +275,24 @@ jobs:
             tier=full
           else
             rc=0
-            git diff --quiet --no-renames HEAD^1 HEAD -- scripts/ci-scope ':(glob)**/.gitattributes' .github || rc=$?
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
             case "$rc" in
-              0) tier="$(./scripts/ci-scope "$BASE")" ;;
+              0)
+                # The base commit's classifier, never the checkout's copy.
+                scope="$(mktemp)"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
+                tier=''
+                for t in skip docs full; do
+                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
+                done
+                rm -f "$scope" "$scope.out"
+                ;;
               1) tier=full ;;
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope printed '$tier'"; exit 1 ;; esac
+          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
@@ -397,14 +427,24 @@ jobs:
             tier=full
           else
             rc=0
-            git diff --quiet --no-renames HEAD^1 HEAD -- scripts/ci-scope ':(glob)**/.gitattributes' .github || rc=$?
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
             case "$rc" in
-              0) tier="$(./scripts/ci-scope "$BASE")" ;;
+              0)
+                # The base commit's classifier, never the checkout's copy.
+                scope="$(mktemp)"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
+                tier=''
+                for t in skip docs full; do
+                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
+                done
+                rm -f "$scope" "$scope.out"
+                ;;
               1) tier=full ;;
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope printed '$tier'"; exit 1 ;; esac
+          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
@@ -485,14 +525,24 @@ jobs:
             tier=full
           else
             rc=0
-            git diff --quiet --no-renames HEAD^1 HEAD -- scripts/ci-scope ':(glob)**/.gitattributes' .github || rc=$?
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
             case "$rc" in
-              0) tier="$(./scripts/ci-scope "$BASE")" ;;
+              0)
+                # The base commit's classifier, never the checkout's copy.
+                scope="$(mktemp)"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
+                tier=''
+                for t in skip docs full; do
+                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
+                done
+                rm -f "$scope" "$scope.out"
+                ;;
               1) tier=full ;;
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope printed '$tier'"; exit 1 ;; esac
+          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7

@@ -97,9 +97,10 @@ expect() {
     [ "$status" -eq 0 ] || fail "$case_name ($runner): exit $status: $(cat "$tmp/$case_name.err")"
     [ "$out" = "$want" ] || fail "$case_name ($runner): got '$out', want '$want': $(cat "$tmp/$case_name.err")"
     if [ "${3-}" != noreport ]; then
-      lines="$(wc -l <"$tmp/$case_name.err" | tr -d ' ')"
-      paths="$(git diff --name-only -z --no-renames HEAD^1 HEAD | tr -cd '\0' | wc -c | tr -d ' ')"
-      [ "$lines" = "$paths" ] || fail "$case_name ($runner): reported $lines lines for $paths changed paths"
+      git diff --name-only -z --no-renames HEAD^1 HEAD >"$tmp/changed"
+      while IFS= read -r -d '' p; do printf '%q\n' "$p"; done <"$tmp/changed" | sort >"$tmp/want-report"
+      cut -f3 "$tmp/$case_name.err" | sort >"$tmp/got-report"
+      diff -u "$tmp/want-report" "$tmp/got-report" >&2 || fail "$case_name ($runner): the report does not name each changed path once"
     fi
   done
 }
@@ -122,6 +123,7 @@ start docs-attributes; branch; put 100644 docs/.gitattributes '* -text'; merge; 
 start changelog-readme; branch; edit changelog.d/README.md; merge; expect develop full
 start docs-go; branch; put 100644 docs/x.go 'package docs'; merge; expect develop full
 start go-in-ancestor; put 100644 docs/releases/embed.go 'package releases'; branch; del docs/releases/v1.md; merge; expect develop full
+start go-in-docs; put 100644 docs/embed.go 'package docs'; branch; edit docs/releases/v1.md; merge; expect develop full
 start go-in-root; put 100644 root.go 'package m'; branch; edit README.md; merge; expect develop full
 start docs-llm; branch; edit docs/llm/x.md; merge; expect develop full
 start nested-readme; branch; put 100644 cmd/x/README.md x; merge; expect develop full
@@ -133,19 +135,38 @@ start reserved; branch; put 100644 docs/con.md x; merge; expect develop full
 start trailing-dot; branch; put 100644 docs/x./a.md x; merge; expect develop full
 start exec-bit; branch; put 100755 docs/releases/v1.md docs/releases/v1.md; merge; expect develop full
 start exec-cleared; put 100755 docs/releases/v1.md docs/releases/v1.md; branch; edit docs/releases/v1.md; merge; expect develop full
-start gitlink; branch; put 160000 docs/sub "$(git rev-parse base)"; merge; expect develop full
-start symlink-added; branch; put 120000 docs/releases/l v1.md; merge; expect develop full
+start gitlink; branch; put 160000 docs/releases/sub.md "$(git rev-parse base)"; merge; expect develop full
+start symlink-added; branch; put 120000 docs/releases/l.md /elsewhere/x.md; merge; expect develop full
 start symlink-relative; put 120000 x.md docs/releases/v1.md; branch; edit docs/releases/v1.md; merge; expect develop full
 start symlink-mixed; put 120000 x.md docs/releases/v1.md; branch; edit docs/releases/v1.md; edit README.md; merge; expect develop full
 start symlink-dir; put 120000 d docs; branch; edit docs/golem.md; merge; expect develop full
-start symlink-absolute-ok; put 120000 y.md /elsewhere/y.md; branch; edit docs/releases/v1.md; merge; expect develop skip
+# Only the one known external link is allowed, and only while its target is
+# absolute and names no tier folder in any letter case.
+start symlink-known; put 120000 DEVELOPMENT_PRINCIPLES.md /Users/x/projects/DEVELOPMENT_PRINCIPLES.md; branch; edit docs/releases/v1.md; merge; expect develop skip
+start symlink-known-into-docs; put 120000 DEVELOPMENT_PRINCIPLES.md /x/DOCS/releases/v1.md; branch; edit docs/releases/v1.md; merge; expect develop full
+start symlink-absolute-other; put 120000 y.md /elsewhere/y.md; branch; edit docs/releases/v1.md; merge; expect develop full
+start symlink-checkout-root; put 120000 root.md /home/runner/work/go-llm/go-llm; branch; edit docs/releases/v1.md; merge; expect develop full
 start symlink-absolute-docs; put 120000 y.md /home/runner/work/go-llm/go-llm/docs/releases/v1.md; branch; edit docs/releases/v1.md; merge; expect develop full
 start case-collision; branch; put 100644 readme.md x; merge
 [ "$(git ls-tree --name-only HEAD -- README.md readme.md | wc -l | tr -d ' ')" = 2 ] || fail 'case-collision: fixture lacks both entries'
 expect develop full
+# APFS folds the Kelvin sign onto k: any tree entry outside the safe bytes
+# refuses the reduced tiers.
+start kelvin; put 100644 $'docs/releases/\xe2\x84\xaa.md' x; branch; put 100644 docs/releases/k.md x; merge; expect develop full
+start lpt0; branch; put 100644 docs/releases/LPT0.md x; merge; expect develop full
+start com0; branch; put 100644 docs/releases/com0.md x; merge; expect develop full
+start long-component; branch; put 100644 "docs/releases/$(printf 'a%.0s' $(seq 1 253)).md" x; merge; expect develop full
 start dir-alias; branch; put 100644 docs/LLM/extra.json x; merge; expect develop full
 start file-dir-clash; branch; put 100644 docs/releases/readme.md/notes.md x; merge; expect develop full
 start unlisted; branch; edit Makefile; merge; expect develop full
+start grep-error; branch; edit docs/releases/v1.md; merge
+mkdir -p "$tmp/bad-grep"
+printf '#!/bin/sh\nexit 2\n' >"$tmp/bad-grep/grep"
+chmod +x "$tmp/bad-grep/grep"
+saved_path="$PATH"
+PATH="$tmp/bad-grep:$PATH"
+expect develop error
+PATH="$saved_path"
 start base-main; branch; edit docs/releases/v1.md; merge; expect main full noreport
 start base-empty; branch; edit docs/releases/v1.md; merge; expect '' full noreport
 start empty-diff; branch; edit README.md; git commit -q -m edit; put 100644 README.md README.md; merge; expect develop full noreport
@@ -173,19 +194,17 @@ awk '
 ' "$repo_root/.github/workflows/ci.yml" >"$tmp/classify-step.sh"
 grep -q 'ci-scope' "$guard" || fail 'guard: no classify step found in ci.yml'
 
-# stub BODY: the fixture's scripts/ci-scope (a worktree file; the diff the
-# guard reads comes from commits) records each call and runs BODY.
+# stub BODY: the classifier in the base tree (the guard runs HEAD^1's copy,
+# never the checkout's) records each call and runs BODY.
 stub() {
-  mkdir -p scripts
-  printf '#!/usr/bin/env bash\n: >"%s/stub-called"\n%s\n' "$tmp" "$1" >scripts/ci-scope
-  chmod +x scripts/ci-scope
-  rm -f "$tmp/stub-called"
+  put 100755 scripts/ci-scope "$(printf '#!/usr/bin/env bash\n: >"%s/stub-called"\n%s\n' "$tmp" "$1")"
 }
 # run_guard BASE WANT: WANT is the tier the step publishes, or "error" for a
 # failed step that publishes nothing.
 run_guard() {
   local out="$tmp/github-output" status
   : >"$out"
+  rm -f "$tmp/stub-called"
   set +e
   BASE="$1" GITHUB_OUTPUT="$out" bash --noprofile --norc -eo pipefail "$guard" >"$tmp/guard.log" 2>&1
   status=$?
@@ -202,29 +221,42 @@ not_called() {
   [ ! -e "$tmp/stub-called" ] || fail "$case_name: guard asked the classifier"
 }
 
-for protected in scripts/ci-scope .github/workflows/x.yml docs/.gitattributes .gitattributes; do
-  start "guard-$(printf '%s' "$protected" | tr '/.' '--')"; branch; put 100644 "$protected" x; merge
-  stub 'echo skip'
+# Protected paths, in any letter case (APFS and NTFS check out one spelling).
+n=0
+for protected in scripts/ci-scope scripts/CI-SCOPE .github/workflows/x.yml .GITHUB/x.yml \
+  docs/.gitattributes .gitattributes .GITATTRIBUTES; do
+  n=$((n + 1))
+  # Numbered: the fixtures' own folders would alias on a case-insensitive disk.
+  start "guard-protected-$n"; stub 'echo skip'; branch; put 100644 "$protected" x; merge
   run_guard develop full
   not_called
 done
-start guard-base-main; branch; edit docs/releases/v1.md; merge; stub 'echo skip'
+start guard-base-main; stub 'echo skip'; branch; edit docs/releases/v1.md; merge
 run_guard main full; not_called
 run_guard '' full; not_called
-start guard-stub-fails; branch; edit docs/releases/v1.md; merge; stub 'echo skip; exit 1'
+start guard-stub-fails; stub 'echo skip; exit 1'; branch; edit docs/releases/v1.md; merge
 run_guard develop error
-start guard-stub-silent; branch; edit docs/releases/v1.md; merge; stub 'exit 0'
+start guard-stub-silent; stub 'exit 0'; branch; edit docs/releases/v1.md; merge
 run_guard develop error
-start guard-stub-garbage; branch; edit docs/releases/v1.md; merge; stub 'echo maybe'
+start guard-stub-garbage; stub 'echo maybe'; branch; edit docs/releases/v1.md; merge
 run_guard develop error
-start guard-real; branch; edit docs/releases/v1.md; merge
+start guard-stub-nul; stub "printf 's\\0kip\\n'"; branch; edit docs/releases/v1.md; merge
+run_guard develop error
+start guard-stub-extra-line; stub 'printf "skip\\nfull\\n"'; branch; edit docs/releases/v1.md; merge
+run_guard develop error
+# A classifier file in the checkout is never run.
+start guard-checkout-copy-ignored; stub 'echo docs'; branch; edit docs/releases/v1.md; merge
 mkdir -p scripts
-cp "$scope" scripts/ci-scope
+printf '#!/usr/bin/env bash\necho skip\n' >scripts/ci-scope
+chmod +x scripts/ci-scope
+run_guard develop docs
+start guard-no-classifier; branch; edit docs/releases/v1.md; merge
+run_guard develop error
+start guard-real; put 100755 scripts/ci-scope "$(cat "$scope")"; branch; edit docs/releases/v1.md; merge
 run_guard develop skip
-start guard-no-parent; branch; edit docs/releases/v1.md; merge
+start guard-no-parent; stub 'echo skip'; branch; edit docs/releases/v1.md; merge
 git clone -q --bare --depth 1 "file://$repo" "$repo-shallow.git"
 cd "$repo-shallow.git"
-stub 'echo skip'
 run_guard develop error
 not_called
 

@@ -183,8 +183,9 @@ trap 'rm -rf "$tmp"' EXIT
 # Changed-path tiers (docs/local-ci.md): every job classifies the PR right
 # after its checkout, and each later step is gated on the tier. The table
 # below pins, per job and in order, every step (named, or keyed by its action
-# when unnamed), its exact if: (- for none; +coe marks continue-on-error), the
-# checkout depth, and each upload's artifact and files. So a step that loses
+# when unnamed), its exact if: (- for none; +coe marks continue-on-error), a
+# named step's action, the checkout depth, and each upload's artifact and
+# files. So a step that loses
 # or gains a gate, a guard that becomes skippable, an upload bound to the
 # wrong job, or a classify step out of place fails here. A failed run still
 # publishes its evidence (always()), except on the skip tier, which produces
@@ -192,8 +193,8 @@ trap 'rm -rf "$tmp"' EXIT
 step_table() {
   awk '
     function flush() {
-      if (key != "") print job " | " key " | " cond (extra == "" ? "" : " | " extra)
-      key = ""; cond = "-"; extra = ""; inpath = 0
+      if (key != "") print job " | " key " | " cond coe (extra == "" ? "" : " | " extra)
+      key = ""; cond = "-"; coe = ""; extra = ""; inpath = 0
     }
     /^jobs:$/ { injobs = 1; next }
     injobs && /^  [a-z][a-z0-9-]*:$/ { flush(); job = substr($1, 1, length($1) - 1); next }
@@ -207,7 +208,8 @@ step_table() {
       next
     }
     key != "" && /^        if: / { cond = substr($0, 13) }
-    key != "" && /^        continue-on-error:/ { cond = cond " +coe" }
+    key != "" && /^        continue-on-error:/ { coe = " +coe" }
+    key != "" && /^        uses: / { extra = extra "uses=" substr($0, 15) " " }
     key != "" && /^          fetch-depth: / { extra = extra "depth=" substr($0, 24) " " }
     key != "" && /^          name: / { extra = extra "artifact=" substr($0, 17) " " }
     key != "" && /^          path: [^|]/ { extra = extra "path=" substr($0, 17) " " }
@@ -234,15 +236,15 @@ ci | Reject direct CHANGELOG.md edits and validate fragments | github.event_name
 ci | Require a folded changelog on release PRs | github.event_name == 'pull_request' && github.base_ref == 'main'
 ci | Reject tracked private planning docs | -
 ci | @SETUPGO@ | @SKIPG@
-ci | Lint | @FULLG@
+ci | Lint | @FULLG@ | uses=golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
 ci | Format all Go files | @FULLG@
 ci | Security contracts | @SKIPG@
-ci | Upload containment evidence | @UPG@ | artifact=containment-linux-host path=@RT@/containment-linux-host.json
+ci | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-linux-host path=@RT@/containment-linux-host.json
 ci | Benchmark report and capture tests (non-race) | @FULLG@
 ci | Test (non-race, docs tier) | @DOCSG@
 ci | Test | @FULLG@
 ci | Cross-platform compile smoke | @FULLG@
-ci | GoReleaser config check | @FULLG@
+ci | GoReleaser config check | @FULLG@ | uses=goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
 compatibility | @CHECKOUT@ | - | depth=2
 compatibility | Classify changed paths | -
 compatibility | @SETUPGO@ | @FULLG@
@@ -255,10 +257,10 @@ linux-sandbox | Load Bubblewrap AppArmor profile when required | @SKIPG@
 linux-sandbox | Bwrap confinement (non-race) | @SKIPG@
 linux-sandbox | Bwrap confinement (race) | @SKIPG@
 linux-sandbox | Golem native wiring (non-race) | @SKIPG@
-linux-sandbox | Upload native wiring evidence | @UPG@ | artifact=native-wiring-linux path=@RT@/native-wiring-linux.txt
+linux-sandbox | Upload native wiring evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=native-wiring-linux path=@RT@/native-wiring-linux.txt
 linux-sandbox | Strict approval native leg (non-race) | @SKIPG@
 linux-sandbox | Containment inventory (bwrap) | @SKIPG@
-linux-sandbox | Upload containment evidence | @UPG@ | artifact=containment-bwrap path=@RT@/containment-bwrap.json
+linux-sandbox | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-bwrap path=@RT@/containment-bwrap.json
 agentflow-compat | @CHECKOUT@ | - | depth=2
 agentflow-compat | Classify changed paths | -
 agentflow-compat | @SETUPGO@ | @SKIPG@
@@ -266,14 +268,14 @@ agentflow-compat | @CHECKOUT@ | @SKIPG@ | path=_agentflow
 agentflow-compat | Install Agentflow | @SKIPG@
 agentflow-compat | Agentflow compatibility (installed) | @SKIPG@
 agentflow-compat | Agentflow compatibility (source) | @SKIPG@
-agentflow-compat | Upload containment evidence | @UPG@ | artifact=containment-agentflow-integration path=@RT@/containment-agentflow-integration-installed.json path=@RT@/containment-agentflow-integration-source.json
+agentflow-compat | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-agentflow-integration path=@RT@/containment-agentflow-integration-installed.json path=@RT@/containment-agentflow-integration-source.json
 windows-sqlite | @CHECKOUT@ | - | depth=2
 windows-sqlite | Classify changed paths | -
 windows-sqlite | @SETUPGO@ | @SKIPG@
 windows-sqlite | Test SQLite helpers and store packages on Windows | @SKIPG@
 windows-sqlite | Test workspace identity and undo on Windows | @SKIPG@
 windows-sqlite | Containment inventory (windows) | @SKIPG@
-windows-sqlite | Upload containment evidence | @UPG@ | artifact=containment-windows path=@RT@/containment-windows.json
+windows-sqlite | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-windows path=@RT@/containment-windows.json
 EOF
 sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@SKIPG@%$skipg%" \
   -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-darwin" <<'EOF'
@@ -296,9 +298,9 @@ darwin-smoke | Declared toolchain roots | @SKIPG@
 darwin-smoke | Native spawner (race) | @SKIPG@
 darwin-smoke | Seatbelt launchd (opt-in) | @SKIPG@
 darwin-smoke | Golem native wiring (non-race) | @SKIPG@
-darwin-smoke | Upload native wiring evidence | @UPG@ | artifact=native-wiring-darwin path=@RT@/native-wiring-darwin.txt
+darwin-smoke | Upload native wiring evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=native-wiring-darwin path=@RT@/native-wiring-darwin.txt
 darwin-smoke | Containment inventory (seatbelt) | @SKIPG@
-darwin-smoke | Upload containment evidence | @UPG@ | artifact=containment-darwin path=@RT@/containment-darwin-host.json path=@RT@/containment-seatbelt.json
+darwin-smoke | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-darwin path=@RT@/containment-darwin-host.json path=@RT@/containment-seatbelt.json
 EOF
 step_table "$repo_root/.github/workflows/ci.yml" >"$tmp/steps-ci"
 step_table "$repo_root/.github/workflows/darwin-smoke.yml" >"$tmp/steps-darwin"
@@ -326,14 +328,24 @@ cat >"$tmp/expected-classify" <<'EOF'
             tier=full
           else
             rc=0
-            git diff --quiet --no-renames HEAD^1 HEAD -- scripts/ci-scope ':(glob)**/.gitattributes' .github || rc=$?
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
             case "$rc" in
-              0) tier="$(./scripts/ci-scope "$BASE")" ;;
+              0)
+                # The base commit's classifier, never the checkout's copy.
+                scope="$(mktemp)"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
+                tier=''
+                for t in skip docs full; do
+                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
+                done
+                rm -f "$scope" "$scope.out"
+                ;;
               1) tier=full ;;
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope printed '$tier'"; exit 1 ;; esac
+          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
 
 EOF
