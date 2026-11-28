@@ -188,6 +188,8 @@ fi
 tmp="$(mktemp -d)"
 tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
+# The changed-path classifier CI's jobs gate on (docs/local-ci.md).
+"$script_dir/test-ci-scope"
 
 # Omitting either field in either build must not silently select GoReleaser's
 # defaults. Check each build separately, including removal of both fields.

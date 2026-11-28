@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage: scripts/ci-scope BASE_BRANCH
+#
+# Classifies what a pull_request checkout's test merge commit adds over its
+# base (git diff HEAD^1 HEAD) and prints one tier to stdout:
+#   skip  only release notes and changelog fragments (no test or job reads them)
+#   docs  only documents some tests read: run the suite once, without -race
+#   full  anything else, or anything this script cannot judge safely
+# A per-path report goes to stderr. A git failure exits non-zero with nothing
+# on stdout; CI then fails the job rather than skipping work.
+#
+# Drift rule: anything that reads or cites docs/releases/ or a changelog
+# fragment (a test, a script, a workflow step, or a data file such as the
+# containment inventory) must move that path out of the skip tier here, and
+# anything that reads a docs-tier path in a lane the docs tier skips must move
+# that path to full. docs/local-ci.md describes the tiers.
+
+export LC_ALL=C
+base="${1-}"
+
+report() {
+  printf '%s\t%s\t%q\n' "$1" "$2" "$3" >&2
+}
+decide() {
+  report "$1" override "$2"
+  printf '%s\n' "$1"
+  exit 0
+}
+
+if [ -z "$base" ]; then
+  decide full 'no base branch'
+fi
+if [ "$base" = main ]; then
+  decide full 'release pull request'
+fi
+# Count parents from the commit object itself: revision walks treat a shallow
+# boundary as a root.
+header="$(git cat-file commit HEAD)"
+parents=0
+while IFS= read -r line; do
+  [ -n "$line" ] || break
+  case "$line" in
+    'parent '*) parents=$((parents + 1)) ;;
+  esac
+done <<<"$header"
+if [ "$parents" -ne 2 ]; then
+  decide full "HEAD has $parents parents, not a test merge"
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+# Into files first, so a git failure stops the script before any parsing.
+git diff --raw -z --no-renames --ignore-submodules=none HEAD^1 HEAD >"$work/diff"
+git ls-tree -r -t --name-only -z HEAD >"$work/entries"
+git ls-tree -r -z HEAD >"$work/files"
+
+# Whole-tree checks that refuse every reduced tier.
+tree_refusal=''
+# Two entries (files or directories) equal under case folding check out as
+# one on APFS and NTFS. A newline in a name can only add false matches.
+tr '\0' '\n' <"$work/entries" | tr 'A-Z' 'a-z' | sort | uniq -d >"$work/case-dups"
+if [ -s "$work/case-dups" ]; then
+  tree_refusal='entries collide under case folding'
+fi
+# Directories holding a .go file: a Go package embeds only files at or below
+# its own directory, so such a directory above a path could read it.
+: >"$work/go-dirs"
+while IFS= read -r -d '' entry; do
+  mode="${entry%% *}"
+  rest="${entry#* }"
+  type="${rest%% *}"
+  rest="${rest#* }"
+  sha="${rest%%$'\t'*}"
+  path="${rest#*$'\t'}"
+  case "$path" in
+    *.go)
+      case "$path" in
+        */*) printf '%s\n' "${path%/*}" >>"$work/go-dirs" ;;
+        *) printf '.\n' >>"$work/go-dirs" ;;
+      esac
+      ;;
+  esac
+  # A symlink could let a reader reach a tier path under another name. Only
+  # absolute targets naming no tier directory are allowed.
+  if [ "$mode" = 120000 ] && [ "$type" = blob ]; then
+    target="$(git cat-file blob "$sha")"
+    case "$target" in
+      /*docs* | /*changelog.d* | /*assets*) tree_refusal="symlink $path targets a tier directory" ;;
+      /*) ;;
+      *) tree_refusal="symlink $path has a relative target" ;;
+    esac
+  fi
+done <"$work/files"
+
+rank() {
+  case "$1" in
+    skip) printf '0' ;;
+    docs) printf '1' ;;
+    *) printf '2' ;;
+  esac
+}
+
+# classify PATH OLDMODE NEWMODE: sets tier and why for one changed path.
+classify() {
+  local path="$1" m comp up dir
+  for m in "$2" "$3"; do
+    case "$m" in
+      000000 | 100644) ;;
+      *)
+        tier=full why="mode $m"
+        return
+        ;;
+    esac
+  done
+  case "$path" in
+    *[!A-Za-z0-9._/-]*)
+      tier=full why='unsafe byte in path'
+      return
+      ;;
+  esac
+  # The byte check above rules out glob characters, so splitting is safe.
+  local IFS=/
+  for comp in $path; do
+    [ -n "$comp" ] || continue
+    case "$comp" in
+      . | .. | *.)
+        tier=full why="unsafe component '$comp'"
+        return
+        ;;
+    esac
+    up="$(printf '%s' "${comp%%.*}" | tr 'a-z' 'A-Z')"
+    case "$up" in
+      CON | PRN | AUX | NUL | COM[1-9] | LPT[1-9])
+        tier=full why="Windows reserved name '$comp'"
+        return
+        ;;
+    esac
+  done
+  unset IFS
+  case "$path" in
+    /* | */ | *//*)
+      tier=full why='empty path component'
+      return
+      ;;
+  esac
+
+  case "$path" in
+    changelog.d/README.md) tier=full why='read by the release-PR check' ;;
+    docs/llm/*) tier=full why='executable test corpus' ;;
+    docs/releases/*.md | changelog.d/*.md) tier=skip why='release note or fragment' ;;
+    docs/*.md | docs/*.json) tier=docs why='document' ;;
+    assets/*.svg | assets/*.png) tier=docs why='asset' ;;
+    */*) tier=full why='not a listed document path' ;;
+    *.md) tier=docs why='top-level document' ;;
+    *) tier=full why='not a listed document path' ;;
+  esac
+  [ "$tier" != full ] || return 0
+
+  if [ -n "$tree_refusal" ]; then
+    tier=full why="$tree_refusal"
+    return
+  fi
+  dir="$path"
+  while :; do
+    case "$dir" in
+      */*) dir="${dir%/*}" ;;
+      *) dir=. ;;
+    esac
+    if grep -Fxq -- "$dir" "$work/go-dirs"; then
+      tier=full why="Go package in $dir"
+      return
+    fi
+    [ "$dir" != . ] || break
+  done
+}
+
+result=''
+while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+  set -- $meta
+  old="${1#:}"
+  new="$2"
+  tier='' why=''
+  classify "$path" "$old" "$new"
+  report "$tier" "$why" "$path"
+  if [ -z "$result" ] || [ "$(rank "$tier")" -gt "$(rank "$result")" ]; then
+    result="$tier"
+  fi
+done <"$work/diff"
+
+if [ -z "$result" ]; then
+  decide full 'empty diff'
+fi
+printf '%s\n' "$result"

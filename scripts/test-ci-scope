@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Classifier table for scripts/ci-scope. Each case builds a scratch repository
+# whose HEAD is a two-parent merge, as on a pull_request checkout: develop
+# advances past the branch point, and the PR branch's changes are merged with
+# a merge commit. Commits are made from the index only, so no case depends on
+# the host's filesystem accepting its paths (newlines, case aliases).
+
+script_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+repo_root="$(cd "$script_dir/.." && pwd -P)"
+scope="$script_dir/ci-scope"
+# Inherited repository variables (GIT_DIR, GIT_INDEX_FILE, ...) would redirect
+# the fixtures' git commands.
+unset $(git rev-parse --local-env-vars)
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
+export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# Run every case under each bash the workflows use: the PATH bash, and on
+# macOS also /bin/bash (3.2).
+runners=(bash)
+if [ "$(uname -s)" = Darwin ] && [ -x /bin/bash ]; then
+  runners+=(/bin/bash)
+fi
+
+# put MODE PATH CONTENT: stage CONTENT at PATH with MODE.
+put() {
+  local sha
+  sha="$(printf '%s' "$3" | git hash-object -w --stdin)"
+  printf '%s %s\t%s\0' "$1" "$sha" "$2" | git update-index -z --index-info
+}
+edit() { put 100644 "$1" "edited $1"; }
+del() { git rm -q --cached -- "$1"; }
+
+# start NAME: a fresh repository on develop holding the base tree in its index.
+start() {
+  case_name="$1"
+  repo="$tmp/$case_name"
+  git init -q "$repo"
+  cd "$repo"
+  git symbolic-ref HEAD refs/heads/develop
+  local f
+  for f in go.mod pkg/a.go Makefile README.md docs/golem.md docs/llm/x.md \
+    docs/security/inv.json docs/releases/v1.md docs/releases/README.md \
+    changelog.d/README.md changelog.d/1-x.md assets/logo.png; do
+    put 100644 "$f" "$f"
+  done
+}
+
+# branch: commit the base; later edits form the PR branch.
+branch() {
+  git commit -q -m base
+  git branch base
+}
+
+# merge: commit the PR tip, advance develop past the branch point, and make
+# HEAD the merge of the PR into develop.
+merge() {
+  git commit -q --allow-empty -m change
+  local pr m
+  pr="$(git rev-parse HEAD)"
+  git reset -q --soft base
+  git read-tree base
+  put 100644 develop-only.txt develop
+  git commit -q -m develop-advance
+  git read-tree "$pr"
+  put 100644 develop-only.txt develop
+  m="$(git commit-tree "$(git write-tree)" -p HEAD -p "$pr" -m merge)"
+  git reset -q --soft "$m"
+  git read-tree "$m"
+}
+
+fail() {
+  printf 'test-ci-scope: %s\n' "$*" >&2
+  exit 1
+}
+
+# expect BASE WANT [noreport]: ci-scope in the current repository prints WANT
+# and exits 0, and its stderr reports each changed path once (unless the case
+# is decided before the diff). WANT "error" means a non-zero exit with nothing
+# on stdout.
+expect() {
+  local base="$1" want="$2" runner out status lines paths
+  for runner in "${runners[@]}"; do
+    set +e
+    out="$("$runner" "$scope" "$base" 2>"$tmp/$case_name.err")"
+    status=$?
+    set -e
+    if [ "$want" = error ]; then
+      [ "$status" -ne 0 ] || fail "$case_name ($runner): exit 0 printing '$out', want an error"
+      [ -z "$out" ] || fail "$case_name ($runner): printed '$out' on error"
+      continue
+    fi
+    [ "$status" -eq 0 ] || fail "$case_name ($runner): exit $status: $(cat "$tmp/$case_name.err")"
+    [ "$out" = "$want" ] || fail "$case_name ($runner): got '$out', want '$want': $(cat "$tmp/$case_name.err")"
+    if [ "${3-}" != noreport ]; then
+      lines="$(wc -l <"$tmp/$case_name.err" | tr -d ' ')"
+      paths="$(git diff --name-only -z --no-renames HEAD^1 HEAD | tr -cd '\0' | wc -c | tr -d ' ')"
+      [ "$lines" = "$paths" ] || fail "$case_name ($runner): reported $lines lines for $paths changed paths"
+    fi
+  done
+}
+
+start release-note; branch; edit docs/releases/v1.md; merge; expect develop skip
+start fragment; branch; put 100644 changelog.d/2-y.md y; merge; expect develop skip
+start delete-fragment; branch; del changelog.d/1-x.md; merge; expect develop skip
+start docs-page; branch; edit docs/golem.md; merge; expect develop docs
+start docs-json; branch; edit docs/security/inv.json; merge; expect develop docs
+start top-md; branch; edit README.md; merge; expect develop docs
+start asset; branch; edit assets/logo.png; merge; expect develop docs
+start mixed-skip-docs; branch; edit docs/releases/v1.md; edit docs/golem.md; merge; expect develop docs
+# The PR's range, not its last commit: code in an earlier commit counts.
+start multi-commit; branch; edit pkg/a.go; git commit -q -m code; edit docs/golem.md; merge; expect develop full
+start mixed-code; branch; edit docs/releases/v1.md; edit pkg/a.go; merge; expect develop full
+start go-new-in-releases; branch; put 100644 docs/releases/a.go 'package releases'; merge; expect develop full
+start code-renamed-to-md; branch; del pkg/a.go; put 100644 docs/releases/a.md pkg/a.go; merge; expect develop full
+start releases-script; branch; put 100644 docs/releases/validate.py x; merge; expect develop full
+start docs-attributes; branch; put 100644 docs/.gitattributes '* -text'; merge; expect develop full
+start changelog-readme; branch; edit changelog.d/README.md; merge; expect develop full
+start docs-go; branch; put 100644 docs/x.go 'package docs'; merge; expect develop full
+start go-in-ancestor; put 100644 docs/releases/embed.go 'package releases'; branch; del docs/releases/v1.md; merge; expect develop full
+start go-in-root; put 100644 root.go 'package m'; branch; edit README.md; merge; expect develop full
+start docs-llm; branch; edit docs/llm/x.md; merge; expect develop full
+start nested-readme; branch; put 100644 cmd/x/README.md x; merge; expect develop full
+start nested-gomod; branch; put 100644 docs/sub/go.mod x; merge; expect develop full
+start space; branch; put 100644 'docs/a b.md' x; merge; expect develop full
+start newline; branch; put 100644 $'docs/a\nb.md' x; merge; expect develop full
+start non-ascii; branch; put 100644 $'docs/\xc3\xa9.md' x; merge; expect develop full
+start reserved; branch; put 100644 docs/con.md x; merge; expect develop full
+start trailing-dot; branch; put 100644 docs/x./a.md x; merge; expect develop full
+start exec-bit; branch; put 100755 docs/releases/v1.md docs/releases/v1.md; merge; expect develop full
+start exec-cleared; put 100755 docs/releases/v1.md docs/releases/v1.md; branch; edit docs/releases/v1.md; merge; expect develop full
+start gitlink; branch; put 160000 docs/sub "$(git rev-parse base)"; merge; expect develop full
+start symlink-added; branch; put 120000 docs/releases/l v1.md; merge; expect develop full
+start symlink-relative; put 120000 x.md docs/releases/v1.md; branch; edit docs/releases/v1.md; merge; expect develop full
+start symlink-mixed; put 120000 x.md docs/releases/v1.md; branch; edit docs/releases/v1.md; edit README.md; merge; expect develop full
+start symlink-dir; put 120000 d docs; branch; edit docs/golem.md; merge; expect develop full
+start symlink-absolute-ok; put 120000 y.md /elsewhere/y.md; branch; edit docs/releases/v1.md; merge; expect develop skip
+start symlink-absolute-docs; put 120000 y.md /home/runner/work/go-llm/go-llm/docs/releases/v1.md; branch; edit docs/releases/v1.md; merge; expect develop full
+start case-collision; branch; put 100644 readme.md x; merge
+[ "$(git ls-tree --name-only HEAD -- README.md readme.md | wc -l | tr -d ' ')" = 2 ] || fail 'case-collision: fixture lacks both entries'
+expect develop full
+start dir-alias; branch; put 100644 docs/LLM/extra.json x; merge; expect develop full
+start file-dir-clash; branch; put 100644 docs/releases/readme.md/notes.md x; merge; expect develop full
+start unlisted; branch; edit Makefile; merge; expect develop full
+start base-main; branch; edit docs/releases/v1.md; merge; expect main full noreport
+start base-empty; branch; edit docs/releases/v1.md; merge; expect '' full noreport
+start empty-diff; branch; edit README.md; git commit -q -m edit; put 100644 README.md README.md; merge; expect develop full noreport
+start single-parent; branch; edit docs/releases/v1.md; git commit -q -m change; expect develop full noreport
+start no-parent-object; branch; edit docs/releases/v1.md; merge
+git clone -q --bare --depth 1 "file://$repo" "$repo-shallow.git"
+cd "$repo-shallow.git"
+if git cat-file -e 'HEAD^1^{commit}' 2>/dev/null; then
+  fail 'no-parent-object: the shallow clone still has HEAD^1'
+fi
+expect develop error
+
+# The script keeps LF line endings through a core.autocrlf checkout, as on
+# the Windows runner, and still runs there.
+case_name=autocrlf
+mkdir "$tmp/eol-src"
+cp "$repo_root/.gitattributes" "$tmp/eol-src/.gitattributes"
+mkdir "$tmp/eol-src/scripts"
+cp "$scope" "$tmp/eol-src/scripts/ci-scope"
+git -C "$tmp/eol-src" init -q
+git -C "$tmp/eol-src" add -A
+git -C "$tmp/eol-src" commit -q -m eol
+git -c core.autocrlf=true clone -q "$tmp/eol-src" "$tmp/eol-dst"
+if LC_ALL=C grep -q $'\r' "$tmp/eol-dst/scripts/ci-scope"; then
+  fail 'autocrlf: scripts/ci-scope checked out with CR line endings'
+fi
+cd "$tmp/release-note"
+scope="$tmp/eol-dst/scripts/ci-scope"
+chmod +x "$scope"
+expect develop skip
+
+printf 'test-ci-scope: all cases passed\n'
