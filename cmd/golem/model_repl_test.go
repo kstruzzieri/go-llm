@@ -283,7 +283,9 @@ func newModelSwitchFixture(t *testing.T, remoteURL string) modelSwitchFixture {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	// run() reads os.UserConfigDir (consultants.json, REPL commands); keep the
 	// developer's real config out of the run.
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	// An inherited GO_LLM_BASE_URL would replace the fixture's local primary
 	// at startup; set to "" it still counts as an override, so unset it.

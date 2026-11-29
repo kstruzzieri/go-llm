@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -485,6 +486,7 @@ func TestProbeAuthFailure(t *testing.T) {
 func TestDirectSelectorRepairs(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
 	cfg := func(caps []string) *config.Config {
 		return &config.Config{
 			Providers: map[string]config.ProviderConfig{"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"}},
@@ -1131,6 +1133,26 @@ func TestResponseUnwrappedOffTerminal(t *testing.T) {
 	}
 	if lines := wrapParts(parts("a b c"), 1, "", ""); len(lines) != 3 {
 		t.Errorf("an explicit width no longer wraps: %q", lines)
+	}
+}
+
+// TestCapabilityChecksDocHeading pins that every doc section a repair points
+// to exists: the reference is read from the rendered repair itself.
+func TestCapabilityChecksDocHeading(t *testing.T) {
+	o := chainOutcome{chain: chainAgent, selector: "p/m", key: keyPM, chainLen: 1, cause: outcomeNoToolCall}
+	fix := entryTextOf(outcomeEntry([]chainOutcome{o}, callerFatal, copyFacts(t, true, false, false))).fix
+	refs := regexp.MustCompile(`see (docs/[a-z_.]+\.md), ([^)]+)\)`).FindAllStringSubmatch(fix, -1)
+	if len(refs) == 0 {
+		t.Fatalf("no doc reference in %q", fix)
+	}
+	for _, ref := range refs {
+		b, err := os.ReadFile(filepath.Join("..", "..", ref[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !regexp.MustCompile(`(?m)^#+ ` + regexp.QuoteMeta(ref[2]) + `$`).Match(b) {
+			t.Errorf("%s has no %q heading, which the repair points to", ref[1], ref[2])
+		}
 	}
 }
 
