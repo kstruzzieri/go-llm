@@ -186,6 +186,10 @@ type modelBackend struct {
 	armed   atomic.Bool
 	barrier chan struct{}
 	entered chan struct{}
+	// parkCancelled closes when a parked request's context is canceled
+	// before release: the client gave up on it.
+	parkCancelled chan struct{}
+	cancelOnce    sync.Once
 	// echoCanary makes the backend answer with the session canary nonce it
 	// finds in the system prompt, which is the only way to prove end to end
 	// that the canary detector is still installed on the republished
@@ -212,7 +216,7 @@ func (b *modelBackend) chatBodies() []string {
 
 func newModelBackend(t *testing.T, label string, ids ...string) *modelBackend {
 	t.Helper()
-	b := &modelBackend{label: label, barrier: make(chan struct{}), entered: make(chan struct{})}
+	b := &modelBackend{label: label, barrier: make(chan struct{}), entered: make(chan struct{}), parkCancelled: make(chan struct{})}
 	t.Cleanup(b.release)
 	data := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -227,6 +231,7 @@ func newModelBackend(t *testing.T, label string, ids ...string) *modelBackend {
 				select {
 				case <-b.barrier:
 				case <-r.Context().Done():
+					b.cancelOnce.Do(func() { close(b.parkCancelled) })
 					return
 				}
 			}
@@ -824,6 +829,10 @@ func TestModelSetQuestionWriteFailureEndsTheREPL(t *testing.T) {
 // that follows.
 func TestModelSetParksTheLoopUntilResolutionFinishes(t *testing.T) {
 	fx := newModelSwitchFixture(t, "")
+	// Both providers' 5s timeouts become 60s, far past every wait below, so
+	// only the interrupt can end the parked listing.
+	fx.patchConfig(t, `"timeout": "5s"`, `"timeout": "60s"`)
+	fx.patchConfig(t, `"timeout": "5s"`, `"timeout": "60s"`)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
 		src := newCountingSource(sess, "/model set swap\ntest prompt\n")
 		before := snapshotModelTuple(sess).withoutTurnState()
@@ -837,17 +846,23 @@ func TestModelSetParksTheLoopUntilResolutionFinishes(t *testing.T) {
 		if n := src.goalReads.Load(); n != 1 {
 			t.Errorf("ReadGoal calls while the resolution is parked = %d, want 1", n)
 		}
-		interrupted := time.Now()
 		interrupts <- struct{}{}
-		if err := <-done; err != nil {
-			t.Fatalf("runREPL: %v", err)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runREPL: %v", err)
+			}
+		case <-time.After(30 * time.Second): // backstop: the timeouts are 60s
+			t.Fatal("the REPL did not return after the interrupt; the resolution waited for a timeout")
 		}
-		// Well inside the provider's 5s timeout, with the listing still parked:
-		// the interrupt reached the in-flight resolution, which is what
-		// interruptContext's scope (and its watcher join before the next
-		// prompt) exists to do.
-		if d := time.Since(interrupted); d > 4*time.Second {
-			t.Errorf("the REPL took %v after the interrupt; the resolution waited for a timeout", d)
+		// The parked listing saw its request canceled before release, with
+		// no timeout near: the interrupt reached the in-flight resolution,
+		// which is what interruptContext's scope (and its watcher join before
+		// the next prompt) exists to do.
+		select {
+		case <-fx.alt.parkCancelled:
+		case <-time.After(10 * time.Second):
+			t.Error("the parked listing's request was never canceled")
 		}
 		fx.alt.release()
 
