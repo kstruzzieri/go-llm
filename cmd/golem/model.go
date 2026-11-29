@@ -405,18 +405,22 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 func renderSwitchOutcomes(style consoleStyle, lead string, outs []chainOutcome, rf repairFacts, caller callerKind) string {
 	var problems [][]chainOutcome
 	var lines []string
-	n := 0 // chain entries: a not-listed group holds several
+	// Chain entries, by position: a not-listed group holds several, and a bare
+	// selector checked on two providers is one entry with two outcomes.
+	entries := map[int]bool{}
 	for _, g := range groupOutcomes(outs, rf, true) {
 		if g[0].cause != outcomeDeferred {
 			problems = append(problems, g)
-			n += len(g)
+			for _, o := range g {
+				entries[o.position] = true
+			}
 			continue
 		}
 		note := append([]textPart{plain("note: ")}, outcomeEntry(g, caller, rf).headline...)
 		lines = append(lines, wrapParts(note, style.width, "", "   ")...)
 	}
 	if len(problems) > 0 {
-		summary := plural(n, "chain entry needs attention", "chain entries need attention")
+		summary := plural(len(entries), "chain entry needs attention", "chain entries need attention")
 		lines = append([]string{renderCommandResponse(style, lead, summary, outcomeEntries(problems, caller, rf), false, false)}, lines...)
 	}
 	return strings.Join(lines, "\n")

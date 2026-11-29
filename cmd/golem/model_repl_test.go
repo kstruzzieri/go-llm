@@ -2202,6 +2202,15 @@ func TestSwitchOutcomesShapes(t *testing.T) {
 	if first, _, _ := strings.Cut(three, "\n"); first != "3 chain entries need attention" {
 		t.Errorf("three missing entries =\n%s", three)
 	}
+	// A bare selector checked on two providers is one chain entry drawn twice.
+	bare := func(prov string, cause outcomeCause) chainOutcome {
+		return chainOutcome{chain: chainAgent, selector: "bare", key: provider.ModelKey{Provider: prov, Model: "bare"}, chainLen: 2, cause: cause}
+	}
+	one := renderSwitchOutcomes(consoleStyle{false, 80}, "", []chainOutcome{bare("p", outcomeNoToolCall), bare("q", outcomeInconclusive), at("ok", 1, 2, outcomePassed)},
+		repairFacts{configPath: "~/m.json"}, callerSwitchWarned)
+	if first, _, _ := strings.Cut(one, "\n"); first != "1 chain entry needs attention" {
+		t.Errorf("bare selector on two providers =\n%s", one)
+	}
 }
 
 // TestConsentNotShownBeatsDenial: a /model set whose consent section fails to
