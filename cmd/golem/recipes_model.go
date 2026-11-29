@@ -58,7 +58,7 @@ func applyRecipeModelHint(ctx context.Context, out io.Writer, sess *replSession,
 	if !sel.useRecommend && slices.Equal(sel.chain, route.Chain) && sel.useCase == route.UseCase {
 		return nil, nil
 	}
-	sw, admitted, err := prepareModelRoute(ctx, sess, route, role)
+	sw, admitted, err := prepareModelRoute(ctx, sess, route, role, selectorRole)
 	if err != nil {
 		if admitted {
 			_, _ = fmt.Fprintln(out, destinationGrantRetainedNotice)

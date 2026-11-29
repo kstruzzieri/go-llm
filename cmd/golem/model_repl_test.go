@@ -20,9 +20,11 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/config"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/recipe"
 )
 
 // This file pins the /model command surface (#376 M5/M6): the read-only
@@ -64,12 +66,13 @@ func TestModelStatusRendersTheLiteralBlock(t *testing.T) {
 			name: "strict chain",
 			sel: modelSelection{
 				requested:     "coding",
+				requestedKind: selectorRole,
 				chain:         []string{"local/big", "local/small"},
 				useCase:       "agent",
 				ceilingSource: inputCeilingChainMinimum,
 			},
 			opts: provider.ModelOptions{ThinkEffort: "high"},
-			want: "model: coding\n" +
+			want: "role: coding\n" +
 				"chain: local/big -> local/small (strict; use case: agent)\n" +
 				"input ceiling: 28672 tokens (chain minimum)\n" +
 				"think: high\n" +
@@ -96,12 +99,13 @@ func TestModelStatusRendersTheLiteralBlock(t *testing.T) {
 			name: "safe fallback names its entries",
 			sel: modelSelection{
 				requested:           "coding",
+				requestedKind:       selectorRole,
 				chain:               []string{"local/big", "cloud/down"},
 				useCase:             "agent",
 				ceilingSource:       inputCeilingSafeFallback,
 				ceilingFallbackFrom: "cloud/down",
 			},
-			want: "model: coding\n" +
+			want: "role: coding\n" +
 				"chain: local/big -> cloud/down (strict; use case: agent)\n" +
 				"input ceiling: 28672 tokens (safe fallback; model context metadata unavailable for cloud/down)\n" +
 				"think: default (model decides)\n" +
@@ -365,7 +369,7 @@ func TestModelSetPublishesTheNewConfiguration(t *testing.T) {
 		sess.lastModel = "primary/agent-model"
 		beforeChats := fx.primary.chats.Load()
 
-		want := "model: swap\n" +
+		want := "role: swap\n" +
 			"chain: alt/alt-model (strict; use case: agent)\n" +
 			"input ceiling: 14336 tokens (chain minimum)\n" +
 			"think: default (model decides)\n" +
@@ -420,6 +424,7 @@ type modelTuple struct {
 	options   provider.ModelOptions
 	toolNames []string
 	requested string
+	kind      selectorKind
 	chain     []string
 	useCase   string
 	recommend bool
@@ -462,6 +467,7 @@ func snapshotModelTuple(sess *replSession) modelTuple {
 		options:   sess.runtime.ModelOptions(),
 		toolNames: names,
 		requested: sess.selection.requested,
+		kind:      sess.selection.requestedKind,
 		chain:     append([]string(nil), sess.selection.chain...),
 		useCase:   sess.selection.useCase,
 		recommend: sess.selection.useRecommend,
@@ -1189,7 +1195,7 @@ func TestModelRecommendationBecomesStrictOnTheFirstSuccessfulSet(t *testing.T) {
 			t.Fatal("a FAILED set left recommendation mode")
 		}
 
-		want := "model: swap\n" +
+		want := "role: swap\n" +
 			"chain: alt/alt-model (strict; use case: agent)\n" +
 			"input ceiling: 14336 tokens (chain minimum)\n" +
 			"think: default (model decides)\n" +
@@ -1203,7 +1209,7 @@ func TestModelRecommendationBecomesStrictOnTheFirstSuccessfulSet(t *testing.T) {
 		// A second strict selection behaves like any other; there is no
 		// selector that returns to recommendation.
 		if got := slash(t, sess, "/model set agentb"); !strings.HasPrefix(got,
-			"model: agentb\nchain: primary/agent-model-b (strict; use case: agent)\n") {
+			"role: agentb\nchain: primary/agent-model-b (strict; use case: agent)\n") {
 			t.Fatalf("second set = %q", got)
 		}
 		if sess.selection.useRecommend {
@@ -1218,7 +1224,7 @@ func TestModelRecommendationBecomesStrictOnTheFirstSuccessfulSet(t *testing.T) {
 func TestModelSetTreatsARoleNamedRecommendAsAnOrdinaryRole(t *testing.T) {
 	fx := newModelSwitchFixture(t, "")
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
-		want := "model: recommend\n" +
+		want := "role: recommend\n" +
 			"chain: primary/agent-model-b (strict; use case: agent)\n" +
 			"input ceiling: 6144 tokens (chain minimum)\n" +
 			"think: default (model decides)\n" +
@@ -1288,7 +1294,7 @@ func TestModelSetWorksWithoutASession(t *testing.T) {
 		if sess.session != nil {
 			t.Fatal("--no-session still built a session")
 		}
-		if got := slash(t, sess, "/model set swap"); !strings.HasPrefix(got, "model: swap\n") {
+		if got := slash(t, sess, "/model set swap"); !strings.HasPrefix(got, "role: swap\n") {
 			t.Fatalf("/model set under --no-session = %q", got)
 		}
 		res, err := runOnce(t.Context(), io.Discard, nil, sess, "who serves", nil)
@@ -1332,7 +1338,7 @@ func TestModelSetRegatesThinkingAgainstTheNewChain(t *testing.T) {
 		fx := newModelSwitchFixture(t, "")
 		fx.withSession(t, []string{"-think", "high"}, func(t *testing.T, sess *replSession) {
 			want := "think: model alt/alt-model does not support thinking; -think ignored\n" +
-				"model: swap\n" +
+				"role: swap\n" +
 				"chain: alt/alt-model (strict; use case: agent)\n" +
 				"input ceiling: 14336 tokens (chain minimum)\n" +
 				"think: default (model decides)\n" +
@@ -1839,4 +1845,95 @@ func TestModelStatusRendersNamesInert(t *testing.T) {
 	if strings.ContainsAny(got, "\x1b\x07") || strings.Count(got, "\n") != 5 {
 		t.Fatalf("/model = %q, want five inert lines", got)
 	}
+}
+
+// TestModelStatusRoleLabel pins the kind recorded where a selection is made:
+// the status names a role as a role and a model as a model, never guessing
+// from the text.
+func TestModelStatusRoleLabel(t *testing.T) {
+	// Selector -> kind -> status line, with the real resolver and renderer.
+	cfg := modelSelSoleProviderConfig()
+	cfg.Models["x/y"] = config.ModelConfig{Name: "xy-model", Provider: "vllm"}
+	eff := modelSelEffective(t, cfg)
+	for _, tc := range []struct{ name, input, want string }{
+		{"role", "coder", "role: coder\n"},
+		{"provider/model", "vllm/alt-model", "model: vllm/alt-model\n"},
+		{"bare model, one provider", "alt-model", "model: alt-model\n"},
+		{"role named x/y", "x/y", "role: x/y\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, kind, err := resolveModelSelection(eff, tc.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess := &replSession{
+				runtime:   newModelStatusRuntime(t, agent.Budget{InputCeiling: 100}, provider.ModelOptions{}),
+				selection: modelSelection{requested: tc.input, requestedKind: kind, chain: []string{"vllm/m"}, useCase: "agent"},
+			}
+			var out strings.Builder
+			writeModelStatus(&out, sess)
+			if got := out.String(); !strings.HasPrefix(got, tc.want) {
+				t.Fatalf("status = %q, want prefix %q", got, tc.want)
+			}
+		})
+	}
+
+	// The live paths: startup, /model set, and recommendation mode.
+	t.Run("startup role", func(t *testing.T) {
+		fx := newModelSwitchFixture(t, "")
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			if got := slash(t, sess, "/model"); !strings.HasPrefix(got, "role: agent\n") {
+				t.Fatalf("status = %q", got)
+			}
+		})
+	})
+	t.Run("set role then provider/model", func(t *testing.T) {
+		fx := newModelSwitchFixture(t, "")
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			if got := slash(t, sess, "/model set swap"); !strings.HasPrefix(got, "role: swap\n") {
+				t.Fatalf("set role = %q", got)
+			}
+			if got := slash(t, sess, "/model set alt/alt-model"); !strings.HasPrefix(got, "model: alt/alt-model\n") {
+				t.Fatalf("set model = %q", got)
+			}
+		})
+	})
+	t.Run("recommendation", func(t *testing.T) {
+		fx := newModelSwitchFixture(t, "")
+		fx.dropAgentDefault(t)
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			if got := slash(t, sess, "/model"); !strings.HasPrefix(got, "model: none configured\n") {
+				t.Fatalf("status = %q", got)
+			}
+		})
+	})
+}
+
+// TestRecipeRoleHintKind pins that a recipe's role hint publishes a role kind
+// while it runs and the earlier model kind returns on restoration.
+func TestRecipeRoleHintKind(t *testing.T) {
+	fx := newModelSwitchFixture(t, "")
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		_ = slash(t, sess, "/model set alt/alt-model")
+		if sess.selection.requestedKind != selectorModel {
+			t.Fatalf("kind after set = %v, want selectorModel", sess.selection.requestedKind)
+		}
+		restore, err := applyRecipeModelHint(t.Context(), io.Discard, sess, recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "agentb"}})
+		if err != nil || restore == nil {
+			t.Fatalf("apply = %v restore nil=%v", err, restore == nil)
+		}
+		if sess.selection.requestedKind != selectorRole || sess.selection.requested != "agentb" {
+			t.Fatalf("hinted selection = %q kind %v", sess.selection.requested, sess.selection.requestedKind)
+		}
+		sess.lastModel = "primary/agent-model-b"
+		if err := restore(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if sess.selection.requestedKind != selectorModel || sess.selection.requested != "alt/alt-model" {
+			t.Fatalf("restored selection = %q kind %v", sess.selection.requested, sess.selection.requestedKind)
+		}
+		if sess.lastModel != "primary/agent-model-b" {
+			t.Fatalf("last routed = %q, want the hinted value kept", sess.lastModel)
+		}
+	})
 }

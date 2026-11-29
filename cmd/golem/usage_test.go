@@ -538,7 +538,7 @@ func TestUsageLedgerSurvivesModelSwitch(t *testing.T) {
 		if _, err := runOnce(t.Context(), io.Discard, nil, sess, "first", nil); err != nil {
 			t.Fatal(err)
 		}
-		if got := slash(t, sess, "/model set swap"); !strings.HasPrefix(got, "model: swap\n") {
+		if got := slash(t, sess, "/model set swap"); !strings.HasPrefix(got, "role: swap\n") {
 			t.Fatalf("/model set swap = %q", got)
 		}
 		if _, err := runOnce(t.Context(), io.Discard, nil, sess, "second", nil); err != nil {

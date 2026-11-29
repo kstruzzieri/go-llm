@@ -231,7 +231,7 @@ func TestRecipeModelThinkingBudgetTraceAndPressure(t *testing.T) {
 			t.Fatalf("hinted pressure budget %+v", sample)
 		}
 		modelStatus := slash(t, sess, "/model")
-		if !strings.Contains(modelStatus, "model: agent\nchain: primary/agent-model (strict; use case: agent)\n") || !strings.Contains(modelStatus, "last routed: alt/alt-model\n") {
+		if !strings.Contains(modelStatus, "role: agent\nchain: primary/agent-model (strict; use case: agent)\n") || !strings.Contains(modelStatus, "last routed: alt/alt-model\n") {
 			t.Fatalf("persistent selection / last route: %s", modelStatus)
 		}
 		status := slash(t, sess, "/context")

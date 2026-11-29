@@ -54,31 +54,31 @@ const modelSetUseCase = "agent"
 // Callers derive the CLI plan with chainPlanFor and feed this same value to
 // network planning, so the consumed chain and the admitted one cannot
 // diverge.
-func resolveModelSelection(eff *providerbootstrap.Effective, input string) (providerbootstrap.PlannedRoute, error) {
+func resolveModelSelection(eff *providerbootstrap.Effective, input string) (providerbootstrap.PlannedRoute, selectorKind, error) {
 	if eff == nil {
-		return providerbootstrap.PlannedRoute{}, fmt.Errorf("golem: /model set: no effective configuration")
+		return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf("golem: /model set: no effective configuration")
 	}
 	sel := strings.TrimSpace(input)
 	if sel == "" {
-		return providerbootstrap.PlannedRoute{}, fmt.Errorf("golem: /model set: empty selector")
+		return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf("golem: /model set: empty selector")
 	}
 	cfg := eff.Config()
 
 	if _, isRole := cfg.Models[sel]; isRole {
 		route, err := providerbootstrap.PlanRoleRoute(cfg, sel, modelSetUseCase)
 		if err != nil {
-			return providerbootstrap.PlannedRoute{}, fmt.Errorf("golem: /model set: %w", err)
+			return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf("golem: /model set: %w", err)
 		}
-		return route, nil
+		return route, selectorRole, nil
 	}
 
 	if prov, model, qualified := strings.Cut(sel, "/"); qualified {
 		if _, configured := cfg.Providers[prov]; configured {
 			if model == "" {
-				return providerbootstrap.PlannedRoute{}, fmt.Errorf(
+				return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf(
 					"golem: /model set %q: empty model id after provider %q; use provider/model", sel, prov)
 			}
-			return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{sel}}, nil
+			return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{sel}}, selectorModel, nil
 		}
 	}
 
@@ -90,11 +90,11 @@ func resolveModelSelection(eff *providerbootstrap.Effective, input string) (prov
 	}
 	sort.Strings(keys)
 	if len(keys) != 1 {
-		return providerbootstrap.PlannedRoute{}, fmt.Errorf(
+		return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf(
 			"golem: /model set %q: ambiguous with %d providers configured (%s); use provider/model",
 			sel, len(keys), strings.Join(keys, ", "))
 	}
-	return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{keys[0] + "/" + sel}}, nil
+	return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{keys[0] + "/" + sel}}, selectorModel, nil
 }
 
 // modelPreparation is the input to the ONE post-admission preparation
@@ -182,11 +182,22 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 // on (#376 M4 step 8). It is initialized at startup from exactly the values
 // startup itself used and replaced wholesale after a successful publication.
 //
+// selectorKind records what kind of name the selector was where the selection
+// was made, so the status line never guesses a kind from the text later.
+type selectorKind uint8
+
+const (
+	selectorUnset selectorKind = iota
+	selectorRole
+	selectorModel
+)
+
 // chain is OWNED. newActiveChainCaller keeps the slice it is handed, so a
 // selection that aliased a caller's slice would let a later switch reach into
 // a live caller.
 type modelSelection struct {
 	requested     string             // the selector text: the configured role at startup, the /model set argument after a switch
+	requestedKind selectorKind       // what requested names, recorded where it was chosen
 	chain         []string           // canonical chain, owned copy; empty under useRecommend
 	useCase       string             // the routing use case the chain is served under
 	useRecommend  bool               // startup recommendation mode; the first successful set clears it for good
@@ -228,6 +239,14 @@ func startupSelector(cfg *config.Config, route providerbootstrap.PlannedRoute) s
 		return ""
 	}
 	return cfg.Defaults[route.SuppliedByUseCase]
+}
+
+// startupSelectorKind is selectorRole exactly when startupSelector names one.
+func startupSelectorKind(cfg *config.Config, route providerbootstrap.PlannedRoute) selectorKind {
+	if startupSelector(cfg, route) != "" {
+		return selectorRole
+	}
+	return selectorUnset
 }
 
 // chainLine renders the /model "chain:" line. Recommendation mode names the
@@ -358,16 +377,16 @@ func prepareModelSwitch(ctx context.Context, sess *replSession, arg string) (mod
 	}
 
 	// 1. Selector -> the ONE planned route everything downstream consumes.
-	route, err := resolveModelSelection(sess.selection.effective, arg)
+	route, kind, err := resolveModelSelection(sess.selection.effective, arg)
 	if err != nil {
 		return modelSwitch{}, false, err
 	}
 
-	return prepareModelRoute(ctx, sess, route, arg)
+	return prepareModelRoute(ctx, sess, route, arg, kind)
 }
 
 // prepareModelRoute admits and prepares an already resolved interactive route.
-func prepareModelRoute(ctx context.Context, sess *replSession, route providerbootstrap.PlannedRoute, requested string) (modelSwitch, bool, error) {
+func prepareModelRoute(ctx context.Context, sess *replSession, route providerbootstrap.PlannedRoute, requested string, kind selectorKind) (modelSwitch, bool, error) {
 	if sess.runtime == nil {
 		return modelSwitch{}, false, errors.New("golem: /model set: runtime unavailable")
 	}
@@ -427,6 +446,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 
 	next := sel
 	next.requested = requested
+	next.requestedKind = kind
 	// A THIRD copy, not prep.plan.chain: that array is already retained by the
 	// caller prepareModel built and, under default dispatch, by the child
 	// caller rebuildDispatchTool built from it. The selection is the one
@@ -517,15 +537,18 @@ func writeModelStatus(out io.Writer, sess *replSession) {
 		return
 	}
 	sel := sess.selection
-	requested := sel.requested
-	if requested == "" {
-		// Startup recommendation mode: no role was configured, so there is no
-		// selector text to echo.
-		requested = "none configured"
-	}
 	// Selector text comes from models.json or the /model set argument, and
 	// the last routed name from the provider: render each as one inert line.
-	_, _ = fmt.Fprintf(out, "model: %s\n", rawArgsLine(requested))
+	switch {
+	case sel.requested == "":
+		// Startup recommendation mode: no role was configured, so there is no
+		// selector text to echo.
+		_, _ = fmt.Fprintln(out, "model: none configured")
+	case sel.requestedKind == selectorRole:
+		_, _ = fmt.Fprintf(out, "role: %s\n", displayField(sel.requested))
+	default:
+		_, _ = fmt.Fprintf(out, "model: %s\n", displayField(sel.requested))
+	}
 	_, _ = fmt.Fprintf(out, "chain: %s\n", rawArgsLine(sel.chainLine()))
 	_, _ = fmt.Fprintln(out, inputCeilingResolution{
 		ceiling:      sess.runtime.Budget().InputCeiling,

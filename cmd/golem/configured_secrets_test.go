@@ -553,7 +553,7 @@ func TestModelSwitchKeepsConfiguredSecrets(t *testing.T) {
 	writeConfiguredProbe(t, fx.root, rotated)
 	fx.withSession(t, []string{"-interceptors", "-dispatch"}, func(t *testing.T, sess *replSession) {
 		t.Setenv("GOLEM_T_KEY", rotated)
-		mustSlash(t, sess, "/model set swap", "model: swap\n")
+		mustSlash(t, sess, "/model set swap", "role: swap\n")
 		for _, tc := range []struct{ name, value, blockedAs string }{
 			{"startup key", startup, configuredBlockedText},
 			{"rotated value", rotated, ""},

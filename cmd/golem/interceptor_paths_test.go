@@ -322,7 +322,7 @@ func TestInterceptorChainConstructionPaths(t *testing.T) {
 		}},
 		{"model set parent", exposesResult, configuredBlockedText, func(t *testing.T, fx modelSwitchFixture, flag []string) (obs []pathObservation) {
 			fx.withSession(t, flag, func(t *testing.T, sess *replSession) {
-				mustSlash(t, sess, "/model set swap", "model: swap\n")
+				mustSlash(t, sess, "/model set swap", "role: swap\n")
 				obs = sessionSurfaces(t, sess, fx.alt)
 			})
 			return obs
@@ -331,7 +331,7 @@ func TestInterceptorChainConstructionPaths(t *testing.T) {
 			// -dispatch without -dispatch-role follows the parent, so /model set
 			// rebuilds the child (rebuildDispatchTool).
 			fx.withSession(t, append([]string{"-dispatch"}, flag...), func(t *testing.T, sess *replSession) {
-				mustSlash(t, sess, "/model set swap", "model: swap\n")
+				mustSlash(t, sess, "/model set swap", "role: swap\n")
 				obs = []pathObservation{dispatchObservation(t, sess, fx.alt)}
 			})
 			return obs

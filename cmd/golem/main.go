@@ -2100,6 +2100,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		thinkModels:      bundle.Models,
 		selection: modelSelection{
 			requested:           startupSelector(cfg, activeRoute),
+			requestedKind:       startupSelectorKind(cfg, activeRoute),
 			chain:               slices.Clone(plan.chain),
 			useCase:             plan.useCase,
 			useRecommend:        plan.useRecommend,
