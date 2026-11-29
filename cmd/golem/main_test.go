@@ -2615,12 +2615,22 @@ func TestGoalBaseURLKeepsProbeAllOff(t *testing.T) {
 		`"agent":{"name":"am","provider":"a","type":"dense","context_window":32768,"capabilities":`+full857+`,"fallbacks":["planb"]},`+
 			model857("planb", "bm", "b", ""),
 		`"agent":"agent","planning":"planb"`)
-	exit, _, stderr := runMainOutputs(t, "-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-session", "-no-memory", "-no-rag",
-		"-no-project-context", "-base-url", mb.URL, "-goal", "plan it")
-	if !strings.Contains(stderr, "b/bm is not confirmed to call tools") {
-		t.Fatalf("exit %d, stderr =\n%s\nwant the inconclusive entry for b/bm", exit, stderr)
+	run := func(extra ...string) string {
+		t.Helper()
+		args := append([]string{"-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-session", "-no-memory", "-no-rag",
+			"-no-project-context"}, extra...)
+		exit, _, stderr := runMainOutputs(t, append(args, "-goal", "plan it")...)
+		if !strings.Contains(stderr, "b/bm is not confirmed to call tools") {
+			t.Fatalf("exit %d, stderr =\n%s\nwant the inconclusive entry for b/bm", exit, stderr)
+		}
+		return stderr
 	}
-	if strings.Contains(stderr, "golem models -probe-all") {
+	// The control: the same run with no -base-url, its store on disk, does
+	// suggest it, so the absence below is the override's doing.
+	if stderr := run(); !strings.Contains(stderr, "golem models -probe-all") {
+		t.Errorf("without -base-url the repair does not suggest golem models -probe-all:\n%s", stderr)
+	}
+	if stderr := run("-base-url", mb.URL); strings.Contains(stderr, "golem models -probe-all") {
 		t.Errorf("the repair suggests golem models -probe-all, which would check b elsewhere:\n%s", stderr)
 	}
 }
