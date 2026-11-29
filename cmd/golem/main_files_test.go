@@ -1,0 +1,86 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// runGolemMainFiles runs main() in a child process, as runGolemMain does, but
+// with the caller's three files as stdin, stdout and stderr (a PTY slave or a
+// pipe end works as well as a regular file) and extra environment entries. The
+// child gets isolated HOME, XDG_CONFIG_HOME and XDG_DATA_HOME directories under
+// t.TempDir(), and no GO_LLM_BASE_URL or GO_LLM_CONFIG, so no real config or
+// data directory is read. It waits for the child and returns its exit code.
+func runGolemMainFiles(t *testing.T, stdin, stdout, stderr *os.File, env []string, args ...string) (exit int) {
+	t.Helper()
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestGolemMainArgsHelper$")
+	for _, kv := range os.Environ() {
+		switch {
+		case strings.HasPrefix(kv, "HOME="), strings.HasPrefix(kv, "XDG_CONFIG_HOME="),
+			strings.HasPrefix(kv, "XDG_DATA_HOME="), strings.HasPrefix(kv, "GO_LLM_BASE_URL="),
+			strings.HasPrefix(kv, "GO_LLM_CONFIG="), strings.HasPrefix(kv, "GOLEM_MAIN_ARGS="):
+		default:
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env,
+		"HOME="+home,
+		"XDG_CONFIG_HOME="+filepath.Join(home, "config"),
+		"XDG_DATA_HOME="+filepath.Join(home, "data"),
+		"GOLEM_MAIN_ARGS="+string(raw))
+	cmd.Env = append(cmd.Env, env...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatal(err)
+		}
+		exit = exitErr.ExitCode()
+	}
+	return exit
+}
+
+var runIDField857 = regexp.MustCompile(`"runId":"([^"]*)"`)
+
+// normalize857 replaces the dynamic values a test created itself (subs maps an
+// exact value to a fixed token such as <ROOT>, <PORT> or <CFG>) and every
+// run ID, wherever that exact value appears (a messageId prefix included), with
+// <RUN>. The messageId step suffix and every other field stay as emitted.
+func normalize857(b []byte, subs map[string]string) []byte {
+	out := string(b)
+	var ids []string
+	for _, m := range runIDField857.FindAllStringSubmatch(out, -1) {
+		if m[1] != "" {
+			ids = append(ids, m[1])
+		}
+	}
+	keys := make([]string, 0, len(subs))
+	for k := range subs {
+		keys = append(keys, k)
+	}
+	// Longest first, so a value that contains another is replaced whole.
+	sort.Slice(keys, func(i, j int) bool {
+		return len(keys[i]) > len(keys[j]) || len(keys[i]) == len(keys[j]) && keys[i] < keys[j]
+	})
+	for _, k := range keys {
+		if k != "" {
+			out = strings.ReplaceAll(out, k, subs[k])
+		}
+	}
+	for _, id := range ids {
+		out = strings.ReplaceAll(out, id, "<RUN>")
+	}
+	return []byte(out)
+}
