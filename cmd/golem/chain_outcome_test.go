@@ -581,6 +581,9 @@ func TestGroupOutcomes(t *testing.T) {
 	passed, deferred := nl("p/ok", 0, "ok"), nl("p/later", 2, "later")
 	passed.cause, deferred.cause = outcomePassed, outcomeDeferred
 	shared := nl("p/s", 1, "a", "b")
+	bare := func(sel string, pos int) chainOutcome {
+		return chainOutcome{chain: chainAgent, selector: sel, key: provider.ModelKey{Model: sel}, position: pos, chainLen: 3, cause: outcomeNotListed}
+	}
 	for _, tt := range []struct {
 		name         string
 		outs         []chainOutcome
@@ -595,6 +598,7 @@ func TestGroupOutcomes(t *testing.T) {
 		{"two providers", []chainOutcome{nl("p/f", 1, "f"), nl("q/g", 2, "g")}, false, [][]chainOutcome{{nl("p/f", 1, "f")}, {nl("q/g", 2, "g")}}},
 		{"passed and deferred dropped", []chainOutcome{passed, deferred}, false, nil},
 		{"deferred kept", []chainOutcome{passed, deferred}, true, [][]chainOutcome{{deferred}}},
+		{"providerless outcomes stay apart", []chainOutcome{bare("x", 0), bare("y", 1)}, false, [][]chainOutcome{{bare("x", 0)}, {bare("y", 1)}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := groupOutcomes(tt.outs, rf, tt.keepDeferred); !reflect.DeepEqual(got, tt.want) {
@@ -611,11 +615,12 @@ func TestGroupOutcomes(t *testing.T) {
 // TestOutcomeEntryCopy pins the copy table, one row per cause and caller.
 func TestOutcomeEntryCopy(t *testing.T) {
 	const (
-		cp      = "~/proj/models.json"
-		decl    = `if you know it calls tools, declare "chat", "stream" and "tool_call" for `
-		restart = " in " + cp + ", then restart golem (see docs/golem.md, Capability checks)"
-		pointer = "; or have golem test it: golem models -probe-all, run with the same config and server flags (see docs/golem.md, Capability checks)"
-		fatal   = "Golem does not start."
+		cp       = "~/proj/models.json"
+		declTail = `, declare "chat", "stream" and "tool_call" for `
+		decl     = "if you know it calls tools" + declTail
+		restart  = " in " + cp + ", then restart golem (see docs/golem.md, Capability checks)"
+		pointer  = "; or have golem test it: golem models -probe-all, run with the same config and server flags (see docs/golem.md, Capability checks)"
+		fatal    = "Golem does not start."
 	)
 	at := func(sel string, pos, n int, c outcomeCause) chainOutcome {
 		k, _ := parseSelector(sel)
@@ -649,11 +654,11 @@ func TestOutcomeEntryCopy(t *testing.T) {
 		{"missing primary", []chainOutcome{roled(at("p/m", 0, 2, outcomeNotListed), "main")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p doesn't list the primary model m", consequence: fatal, fix: "in " + cp + ", set main to a model name p lists"}},
 		{"missing fallback", []chainOutcome{roled(at("p/f", 1, 2, outcomeNotListed), "fb")}, callerFatal, facts{loaded: true},
-			entryText{headline: "p doesn't list fallback model f", consequence: fatal, fix: "in " + cp + ", set fb to model names p lists, or remove them from the fallback lists"}},
+			entryText{headline: "p doesn't list fallback model f", consequence: fatal, fix: "in " + cp + ", set fb to a model name p lists, or remove it from the fallback lists"}},
 		{"missing fallbacks", []chainOutcome{roled(at("p/f", 1, 3, outcomeNotListed), "fb"), roled(at("p/g", 2, 3, outcomeNotListed), "g1", "g2")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p doesn't list 2 fallback models: f, g", consequence: fatal, fix: "in " + cp + ", set fb, g1 and g2 to model names p lists, or remove them from the fallback lists"}},
 		{"missing direct selector", []chainOutcome{at("p/m", 0, 1, outcomeNotListed)}, callerSwitchRefused, facts{loaded: true},
-			entryText{headline: "p doesn't list the primary model m", consequence: "Golem keeps the current model.", fix: "pick a model name p lists"}},
+			entryText{headline: "p doesn't list model m", consequence: "Golem keeps the current model.", fix: "pick a model name p lists"}},
 		{"no tool call in the agent chain", []chainOutcome{at("p/m", 2, 3, outcomeNoToolCall)}, callerFatal, facts{loaded: true},
 			entryText{headline: "p/m (fallback 2) is recorded as not calling tools", consequence: fatal, fix: decl + "p/m" + restart + pointer}},
 		{"no tool call outside the agent chain", []chainOutcome{at("p/x", 0, 2, outcomeNoToolCall)}, callerFatal, facts{loaded: true},
@@ -699,13 +704,17 @@ func TestOutcomeEntryCopy(t *testing.T) {
 				detail: "model list (GET /api/tags) at http://127.0.0.1:11434: no response"}},
 		{"lookup other", []chainOutcome{failed("p/m", lookupOther, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p's model list (GET /v1/models) for p/m failed", consequence: fatal, fix: "check the server at http://127.0.0.1:1, or run golem again"}},
+		{"providerless not listed", []chainOutcome{{chain: chainAgent, selector: "bare", key: provider.ModelKey{Model: "bare"}, chainLen: 1, cause: outcomeNotListed}}, callerFatal, facts{loaded: true},
+			entryText{headline: "no configured provider lists model bare", consequence: fatal, fix: "pick a model name one of the configured providers lists"}},
+		{"lookup other with no endpoint", []chainOutcome{failed("p/m", lookupOther, list, 0, "")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p's model list (GET /v1/models) for p/m failed", consequence: fatal, fix: "check p's server, or run golem again"}},
 		{"providerless lookup", []chainOutcome{{chain: chainAgent, selector: "bare", key: provider.ModelKey{Model: "bare"}, chainLen: 1, cause: outcomeLookupFailed}}, callerFatal, facts{loaded: true},
 			entryText{headline: "no configured provider could look up bare", consequence: fatal, fix: "check that the model servers in " + cp + " are running"}},
 		{"check failed 401", []chainOutcome{checkFailed("oc/m", 401, "https://oc.example/v1")}, callerSwitchRefused, facts{loaded: true},
 			entryText{headline: "oc refused the tool check for oc/m (HTTP 401)", consequence: "Golem keeps the current model.", fix: "check its api key ($OC_KEY)",
 				detail: "tool check at https://oc.example/v1: HTTP 401 Unauthorized"}},
 		{"check failed", []chainOutcome{checkFailed("p/m", 500, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
-			entryText{headline: "p/m's tool-call check failed", consequence: fatal, fix: "run golem again; if it keeps failing, " + decl + "p/m" + restart + pointer,
+			entryText{headline: "p/m's tool-call check failed", consequence: fatal, fix: "run golem again; if it keeps failing and you know it calls tools" + declTail + "p/m" + restart + pointer,
 				detail: "tool check at http://127.0.0.1:1: HTTP 500 Internal Server Error"}},
 		{"none confirmed", []chainOutcome{rec(outcomeNoCandidate)}, callerFatal, facts{loaded: true},
 			entryText{headline: "no recommended model could be confirmed to call tools", consequence: fatal, fix: "set defaults.agent in " + cp + " to a role whose model calls tools"}},
@@ -744,7 +753,7 @@ func TestAttentionEntriesCleanHostileNames(t *testing.T) {
 	}
 	e := outcomeEntry(groups[0], callerFatal, copyFacts(t, true, false, false))
 	got := renderCommandResponse(consoleStyle{false, 200}, "golem: ", "", []attentionEntry{e}, false, false)
-	want := `golem: p doesn't list the primary model m\x1b[31m
+	want := `golem: p doesn't list model m\x1b[31m
    Golem does not start.
    Fix: in ~/proj/models.json, set evil\nrole\u202e to a model name p lists`
 	if got != want {
@@ -832,4 +841,41 @@ func TestModelSwitchCarriesOutcomes(t *testing.T) {
 			t.Errorf("fallback outcome = %+v", o)
 		}
 	})
+}
+
+// TestOutcomeEntryZeroFacts pins that a zero repairFacts is "no facts": every
+// cause renders without a panic and names no role, override or pointer.
+func TestOutcomeEntryZeroFacts(t *testing.T) {
+	details := []lookupDetail{
+		{},
+		{kind: lookupHTTP, operation: "model list (GET /v1/models)", status: 401, endpoint: "http://127.0.0.1:1"},
+		{kind: lookupHTTP, operation: "model list (GET /v1/models)", status: 404, endpoint: "http://127.0.0.1:1"},
+		{kind: lookupTransport, operation: "model list (GET /v1/models)", endpoint: "http://127.0.0.1:1"},
+	}
+	for cause := outcomePassed; cause <= outcomeNoCandidate; cause++ {
+		for _, d := range details {
+			for _, pos := range []int{0, 1} {
+				o := chainOutcome{chain: chainAgent, selector: "p/m", key: keyPM, position: pos, chainLen: 2,
+					roles: []string{"SOMEROLE"}, cause: cause, lookup: d}
+				var e attentionEntry
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							t.Fatalf("cause %d, lookup %+v, position %d: panic %v", cause, d, pos, r)
+						}
+					}()
+					e = outcomeEntry([]chainOutcome{o}, callerFatal, repairFacts{})
+				}()
+				got := entryTextOf(e)
+				for _, bad := range []string{"SOMEROLE", "fix -", "-probe-all", "api key ("} {
+					if strings.Contains(got.headline+got.fix, bad) {
+						t.Errorf("cause %d, lookup %+v, position %d: %q names %q", cause, d, pos, got.fix, bad)
+					}
+				}
+			}
+		}
+	}
+	if groups := groupOutcomes([]chainOutcome{{cause: outcomeNotListed, roles: []string{"r"}}}, repairFacts{}, false); len(groups) != 1 {
+		t.Errorf("groups = %+v", groups)
+	}
 }

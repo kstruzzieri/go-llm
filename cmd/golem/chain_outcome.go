@@ -169,6 +169,37 @@ type repairFacts struct {
 	rolesFor        func(chainOutcome) []string
 }
 
+// The accessors below read repairFacts' function fields. A nil func is "no
+// fact": no roles, no override, no key source, not explicit, not in the agent
+// chain. So a zero repairFacts renders, naming nothing it cannot back.
+
+func (rf repairFacts) roles(o chainOutcome) []string {
+	if rf.rolesFor == nil {
+		return nil
+	}
+	return rf.rolesFor(o)
+}
+
+func (rf repairFacts) override(p string) string {
+	if rf.overrideFor == nil {
+		return ""
+	}
+	return rf.overrideFor(p)
+}
+
+func (rf repairFacts) keySource(p string) string {
+	if rf.keySourceFor == nil {
+		return ""
+	}
+	return rf.keySourceFor(p)
+}
+
+// probeAllPointer says the -probe-all pointer applies: an undeclared
+// agent-chain model (the checker skips explicit declarations).
+func (rf repairFacts) probeAllPointer(k provider.ModelKey) bool {
+	return rf.inAgentChain != nil && rf.inAgentChain(k) && (rf.explicitCapsFor == nil || !rf.explicitCapsFor(k))
+}
+
 // literalKeySource opens the key source of a literal api_key.
 const literalKeySource = "the literal api_key in "
 
@@ -261,7 +292,7 @@ func repairActionOf(o chainOutcome, rf repairFacts) repairAction {
 	switch {
 	case o.cause != outcomeNotListed:
 		return actionOwn
-	case len(rf.rolesFor(o)) == 0:
+	case len(rf.roles(o)) == 0:
 		return actionPickListed
 	case o.position == 0:
 		return actionSetRole
@@ -271,8 +302,9 @@ func repairActionOf(o chainOutcome, rf repairFacts) repairAction {
 }
 
 // groupOutcomes groups outcomes for display (section 10). Only not-listed
-// outcomes group, by chain, provider and repair action, in first-seen order;
-// every other outcome stands alone. Passed is dropped, and deferred unless
+// outcomes of a known provider group, by chain, provider and repair action, in
+// first-seen order; every other outcome, a providerless one (a bare selector)
+// included, stands alone. Passed is dropped, and deferred unless
 // keepDeferred (the successful-switch writers).
 func groupOutcomes(outs []chainOutcome, rf repairFacts, keepDeferred bool) [][]chainOutcome {
 	type groupKey struct {
@@ -286,7 +318,7 @@ func groupOutcomes(outs []chainOutcome, rf repairFacts, keepDeferred bool) [][]c
 		if o.cause == outcomePassed || (o.cause == outcomeDeferred && !keepDeferred) {
 			continue
 		}
-		if o.cause == outcomeNotListed {
+		if o.cause == outcomeNotListed && o.key.Provider != "" {
 			k := groupKey{o.chain, o.key.Provider, repairActionOf(o, rf)}
 			if i, ok := at[k]; ok {
 				groups[i] = append(groups[i], o)
@@ -380,7 +412,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		e.headline, e.fix = parts(sel, " was not checked: the capability store could not be read"), parts("run golem again")
 	case outcomeUnbound:
 		e.headline = parts(sel, " was not checked: ", prov, " has no evidence binding")
-		if ov := rf.overrideFor(o.key.Provider); ov != "" {
+		if ov := rf.override(o.key.Provider); ov != "" {
 			e.fix = parts("fix ", field(ov))
 		} else {
 			e.fix = parts("check ", prov, "'s base_url in ", cfg)
@@ -391,7 +423,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		if authFailure(o.lookup) {
 			e.headline, e.fix = parts(prov, " refused the tool check for ", sel, fmt.Sprintf(" (HTTP %d)", o.lookup.status)), keyFix(o, rf)
 		} else {
-			e.headline, e.fix = parts(sel, "'s tool-call check failed"), parts("run golem again; if it keeps failing, ", declareFix(o, rf))
+			e.headline, e.fix = parts(sel, "'s tool-call check failed"), declareFixLed(o, rf, "run golem again; if it keeps failing and you know it calls tools")
 		}
 	case outcomeNoCandidate:
 		e.headline = parts("no recommended model could be confirmed to call tools")
@@ -435,10 +467,14 @@ func lookupEntry(o chainOutcome, sel []textPart, rf repairFacts) (headline, fix 
 	case l.kind == lookupTransport:
 		headline = parts(prov, " could not be reached", atEndpoint(l.endpoint))
 	default:
-		return parts(prov, "'s "+l.operation+" for ", sel, " failed"), parts("check the server", atEndpoint(l.endpoint), ", or run golem again")
+		server := parts("check the server", atEndpoint(l.endpoint))
+		if l.endpoint == "" {
+			server = parts("check ", prov, "'s server")
+		}
+		return parts(prov, "'s "+l.operation+" for ", sel, " failed"), parts(server, ", or run golem again")
 	}
 	fix = parts("check that ", prov, " is running", atEndpoint(l.endpoint), ", or fix ")
-	if ov := rf.overrideFor(o.key.Provider); ov != "" {
+	if ov := rf.override(o.key.Provider); ov != "" {
 		return headline, parts(fix, field(ov))
 	}
 	return headline, parts(fix, "its base_url in ", cfg)
@@ -446,7 +482,7 @@ func lookupEntry(o chainOutcome, sel []textPart, rf repairFacts) (headline, fix 
 
 // keyFix names where the provider's api key comes from, never its value.
 func keyFix(o chainOutcome, rf repairFacts) []textPart {
-	src := rf.keySourceFor(o.key.Provider)
+	src := rf.keySource(o.key.Provider)
 	if src == "" {
 		return parts("check its api key in ", field(rf.configPath))
 	}
@@ -459,9 +495,14 @@ func keyFix(o chainOutcome, rf repairFacts) []textPart {
 // declareFix is the model-level declaration repair, plus the -probe-all
 // pointer for an undeclared agent-chain model. It names no role.
 func declareFix(o chainOutcome, rf repairFacts) []textPart {
-	fix := parts(`if you know it calls tools, declare "chat", "stream" and "tool_call" for `, field(o.display()),
+	return declareFixLed(o, rf, "if you know it calls tools")
+}
+
+// declareFixLed is declareFix with its condition clause replaced by lead.
+func declareFixLed(o chainOutcome, rf repairFacts, lead string) []textPart {
+	fix := parts(lead+`, declare "chat", "stream" and "tool_call" for `, field(o.display()),
 		" in ", field(rf.configPath), ", then restart golem (see docs/golem.md, Capability checks)")
-	if rf.inAgentChain(o.key) && !rf.explicitCapsFor(o.key) {
+	if rf.probeAllPointer(o.key) {
 		fix = parts(fix, "; or have golem test it: ", keep("golem models -probe-all"),
 			", run with the same config and server flags (see docs/golem.md, Capability checks)")
 	}
@@ -478,7 +519,7 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 			models = append(models, plain(", "))
 		}
 		models = append(models, field(m.key.Model))
-		for _, r := range rf.rolesFor(m) {
+		for _, r := range rf.roles(m) {
 			if !slices.Contains(roleNames, r) {
 				roleNames = append(roleNames, r)
 			}
@@ -502,6 +543,8 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 		names = parts(fmt.Sprintf("%d fallback models: ", len(group)), models)
 	case len(group) > 1:
 		names = parts(fmt.Sprintf("%d models: ", len(group)), models)
+	case o.chainLen <= 1: // a one-entry chain (every /model set) has no primary to speak of
+		names = parts("model ", models)
 	case o.position <= 0:
 		names = parts("the primary model ", models)
 	default:
@@ -510,14 +553,16 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 	lister := field(o.key.Provider)
 	headline = parts(lister, " doesn't list ", names)
 	if o.key.Provider == "" { // providerless: never an empty name
-		lister = plain("a configured provider")
+		lister = plain("one of the configured providers")
 		headline = parts("no configured provider lists ", names)
 	}
 	cfg := field(rf.configPath)
-	switch action {
-	case actionSetRole:
+	switch {
+	case action == actionSetRole:
 		fix = parts("in ", cfg, ", set ", roles, " to a model name ", lister, " lists")
-	case actionSetOrRemove:
+	case action == actionSetOrRemove && len(roleNames) == 1:
+		fix = parts("in ", cfg, ", set ", roles, " to a model name ", lister, " lists, or remove it from the fallback lists")
+	case action == actionSetOrRemove:
 		fix = parts("in ", cfg, ", set ", roles, " to model names ", lister, " lists, or remove them from the fallback lists")
 	default:
 		fix = parts("pick a model name ", lister, " lists")
