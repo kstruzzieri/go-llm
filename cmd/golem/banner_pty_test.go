@@ -141,31 +141,21 @@ func goldenFor(t *testing.T, out string) string {
 
 const colorFirstLine = "   ▄▀▀▀▀▀▄                  █"
 
-// TestBannerFirstBytesOrdinaryTerminal checks that every terminal other than
-// Terminal.app, tmux included, gets the half-block banner first.
 func TestBannerFirstBytesOrdinaryTerminal(t *testing.T) {
 	cfg := bannerBackend(t)
-	for _, program := range []string{"", "iTerm.app", "tmux", "WarpTerminal"} {
-		t.Run("TERM_PROGRAM="+program, func(t *testing.T) {
-			env := bannerEnv
-			if program != "" {
-				env = append([]string{"TERM_PROGRAM=" + program}, bannerEnv...)
-			}
-			p := openPTY(t)
-			r := startBannerRun(t, p, p.slave, p.slave, p.slave, env, replArgs(cfg, t.TempDir())...)
-			r.waitFor("the first prompt", func() bool { return strings.Contains(r.norm(), promptText) })
-			out := sgrSeq.ReplaceAllString(r.norm(), "")
-			if !strings.HasPrefix(out, colorFirstLine+"\n") {
-				t.Errorf("first terminal bytes = %q, want the banner's first line", out)
-			}
-			if strings.Index(out, "coding agent") > strings.Index(out, promptText) {
-				t.Errorf("the prompt came before the banner: %q", out)
-			}
-			r.send("/exit\r")
-			if code := r.wait(); code != 0 {
-				t.Errorf("exit = %d, want 0", code)
-			}
-		})
+	p := openPTY(t)
+	r := startBannerRun(t, p, p.slave, p.slave, p.slave, bannerEnv, replArgs(cfg, t.TempDir())...)
+	r.waitFor("the first prompt", func() bool { return strings.Contains(r.norm(), promptText) })
+	out := sgrSeq.ReplaceAllString(r.norm(), "")
+	if !strings.HasPrefix(out, colorFirstLine+"\n") {
+		t.Errorf("first terminal bytes = %q, want the banner's first line", out)
+	}
+	if strings.Index(out, "coding agent") > strings.Index(out, promptText) {
+		t.Errorf("the prompt came before the banner: %q", out)
+	}
+	r.send("/exit\r")
+	if code := r.wait(); code != 0 {
+		t.Errorf("exit = %d, want 0", code)
 	}
 }
 
@@ -399,30 +389,5 @@ func TestBannerNoColor(t *testing.T) {
 			r.send("/exit\r")
 			r.wait()
 		})
-	}
-}
-
-// TestBannerTerminalAppTextLine checks, through main on a real terminal, that
-// Terminal.app gets the one-line banner and no block element before the prompt.
-func TestBannerTerminalAppTextLine(t *testing.T) {
-	cfg := bannerBackend(t)
-	p := openPTY(t)
-	env := append([]string{"TERM_PROGRAM=Apple_Terminal"}, bannerEnv...)
-	r := startBannerRun(t, p, p.slave, p.slave, p.slave, env, replArgs(cfg, t.TempDir())...)
-	r.waitFor("the first prompt", func() bool { return strings.Contains(r.norm(), promptText) })
-	out := sgrSeq.ReplaceAllString(r.norm(), "")
-	tag := taglineRE.FindString(out)
-	if tag == "" || !strings.HasPrefix(out, "golem  "+tag+"\n\n") {
-		t.Errorf("first terminal bytes = %q, want the one-line banner, then one blank line", out)
-	}
-	for _, c := range out[:strings.Index(out, promptText)] {
-		if c >= 0x2580 && c <= 0x259F {
-			t.Errorf("block element %q before the prompt: %q", c, out)
-			break
-		}
-	}
-	r.send("/exit\r")
-	if code := r.wait(); code != 0 {
-		t.Errorf("exit = %d, want 0", code)
 	}
 }

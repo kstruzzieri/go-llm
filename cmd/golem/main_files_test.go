@@ -17,8 +17,7 @@ import (
 // pipe end works as well as a regular file) and extra environment entries. The
 // child gets isolated HOME, XDG_CONFIG_HOME and XDG_DATA_HOME directories under
 // t.TempDir(), and no GO_LLM_BASE_URL or GO_LLM_CONFIG, so no real config or
-// data directory is read. TERM_PROGRAM is dropped too, so a banner test gives
-// the same result when go test runs inside Terminal.app. It waits for the child and returns its exit code.
+// data directory is read. It waits for the child and returns its exit code.
 func runGolemMainFiles(t *testing.T, stdin, stdout, stderr *os.File, env []string, args ...string) (exit int) {
 	t.Helper()
 	if stdin == nil || stdout == nil || stderr == nil {
@@ -34,8 +33,7 @@ func runGolemMainFiles(t *testing.T, stdin, stdout, stderr *os.File, env []strin
 		switch {
 		case strings.HasPrefix(kv, "HOME="), strings.HasPrefix(kv, "XDG_CONFIG_HOME="),
 			strings.HasPrefix(kv, "XDG_DATA_HOME="), strings.HasPrefix(kv, "GO_LLM_BASE_URL="),
-			strings.HasPrefix(kv, "GO_LLM_CONFIG="), strings.HasPrefix(kv, "GOLEM_MAIN_ARGS="),
-			strings.HasPrefix(kv, "TERM_PROGRAM="):
+			strings.HasPrefix(kv, "GO_LLM_CONFIG="), strings.HasPrefix(kv, "GOLEM_MAIN_ARGS="):
 		default:
 			cmd.Env = append(cmd.Env, kv)
 		}

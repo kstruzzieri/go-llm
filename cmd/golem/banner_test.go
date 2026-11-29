@@ -31,7 +31,7 @@ const bannerNoColorGolden = `   ▄█████▄                  █
 `
 
 func TestRenderBannerNoColorGolden(t *testing.T) {
-	got := renderBanner(consoleStyle{false, 80}, 80, "0.9.0", false)
+	got := renderBanner(consoleStyle{false, 80}, 80, "0.9.0")
 	if got != bannerNoColorGolden {
 		t.Errorf("banner =\n%s\nwant\n%s", got, bannerNoColorGolden)
 	}
@@ -48,7 +48,7 @@ func TestRenderBannerColor(t *testing.T) {
 ▀▀▀▀▀▀▀▀▀▀▀▀▀   ▄▄▄▄▀
  ▀▀▀▀▀▀▀▀▀▀▀    coding agent · v0.9.0
 `
-	got := renderBanner(consoleStyle{true, 80}, 80, "0.9.0", false)
+	got := renderBanner(consoleStyle{true, 80}, 80, "0.9.0")
 	if plain := sgrSeq.ReplaceAllString(got, ""); plain != wantPlain {
 		t.Errorf("banner without SGR =\n%s\nwant\n%s", plain, wantPlain)
 	}
@@ -85,7 +85,7 @@ func TestBannerHeadDropThreshold(t *testing.T) {
 		{"0.10.0-rc1", 41, false}, {"0.10.0-rc1", 42, true},
 		{"0.9.0", 80, true}, {"0.10.0-rc1", 80, true},
 	} {
-		got := renderBanner(consoleStyle{false, 80}, c.width, c.version, false)
+		got := renderBanner(consoleStyle{false, 80}, c.width, c.version)
 		if n := strings.Count(got, "\n"); n != 6 {
 			t.Errorf("%s@%d: %d lines, want 6", c.version, c.width, n)
 		}
@@ -174,31 +174,8 @@ func TestRenderBannerColorGolden(t *testing.T) {
 		"\x1b[38;5;251;48;5;251m▀\x1b[0m\x1b[38;5;251;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;251m▀\x1b[0m\x1b[38;5;251;48;5;38m▀\x1b[0m\x1b[38;5;251;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;246;48;5;246m▀\x1b[0m\x1b[38;5;246;48;5;246m▀\x1b[0m   ▄▄▄▄▀",
 		" \x1b[38;5;251m▀\x1b[0m\x1b[38;5;253m▀\x1b[0m\x1b[38;5;253;48;5;246m▀\x1b[0m\x1b[38;5;251;48;5;251m▀\x1b[0m\x1b[38;5;38;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;38m▀\x1b[0m\x1b[38;5;38;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;246m▀\x1b[0m\x1b[38;5;249;48;5;246m▀\x1b[0m\x1b[38;5;246m▀\x1b[0m\x1b[38;5;246m▀\x1b[0m    coding agent · v0.9.0",
 	}
-	got := renderBanner(consoleStyle{true, 80}, 80, "0.9.0", false)
+	got := renderBanner(consoleStyle{true, 80}, 80, "0.9.0")
 	if want := strings.Join(want, "\n") + "\n"; got != want {
 		t.Errorf("colored banner =\n%q\nwant\n%q", got, want)
-	}
-}
-
-// TestRenderBannerTerminalApp pins the one-line banner used in macOS
-// Terminal.app, whose fonts' block characters stop short of the row and would
-// draw the pixel art with seams between rows.
-func TestRenderBannerTerminalApp(t *testing.T) {
-	for _, c := range []struct {
-		style   consoleStyle
-		width   int
-		version string
-		want    string
-	}{
-		{consoleStyle{false, 80}, 80, "0.9.0", "golem  coding agent · v0.9.0\n"},
-		{consoleStyle{false, 80}, 30, "0.9.0", "golem  coding agent · v0.9.0\n"},
-		{consoleStyle{false, 80}, 120, "", "golem  coding agent · dev\n"},
-		{consoleStyle{true, 80}, 80, "0.9.0", "\x1b[1mg\x1b[0m\x1b[1;38;5;38mo\x1b[0m\x1b[1mlem\x1b[0m  coding agent · v0.9.0\n"},
-		{consoleStyle{true, 80}, 30, "v0.9.0", "\x1b[1mg\x1b[0m\x1b[1;38;5;38mo\x1b[0m\x1b[1mlem\x1b[0m  coding agent · v0.9.0\n"},
-	} {
-		got := renderBanner(c.style, c.width, c.version, true)
-		if got != c.want {
-			t.Errorf("color=%v width=%d version=%q: banner = %q, want %q", c.style.color, c.width, c.version, got, c.want)
-		}
 	}
 }
