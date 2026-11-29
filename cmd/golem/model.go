@@ -406,16 +406,18 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 func renderSwitchOutcomes(style consoleStyle, lead string, outs []chainOutcome, rf repairFacts, caller callerKind) string {
 	var problems [][]chainOutcome
 	var lines []string
+	n := 0 // chain entries: a not-listed group holds several
 	for _, g := range groupOutcomes(outs, rf, true) {
 		if g[0].cause != outcomeDeferred {
 			problems = append(problems, g)
+			n += len(g)
 			continue
 		}
 		note := append([]textPart{plain("note: ")}, outcomeEntry(g, caller, rf).headline...)
 		lines = append(lines, wrapParts(note, style.width, "", "   ")...)
 	}
 	if len(problems) > 0 {
-		summary := fmt.Sprintf("%d chain entries need attention", len(problems))
+		summary := plural(n, "chain entry needs attention", "chain entries need attention")
 		lines = append([]string{renderCommandResponse(style, lead, summary, outcomeEntries(problems, caller, rf), false, false)}, lines...)
 	}
 	return strings.Join(lines, "\n")

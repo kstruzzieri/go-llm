@@ -2191,6 +2191,17 @@ func TestSwitchOutcomesShapes(t *testing.T) {
 	if !strings.HasPrefix(two, "2 chain entries need attention\n   1  p/b (fallback 1) is not declared") {
 		t.Errorf("two problems =\n%s", two)
 	}
+	// The count is chain entries, not entries drawn: a not-listed group holds
+	// the provider's missing fallbacks together.
+	roled := func(o chainOutcome, role string) chainOutcome {
+		o.cause, o.roles = outcomeNotListed, []string{role}
+		return o
+	}
+	three := renderSwitchOutcomes(consoleStyle{false, 80}, "", []chainOutcome{roled(at("m", 0, 4, 0), "main"), roled(at("f", 1, 4, 0), "fb1"),
+		roled(at("g", 2, 4, 0), "fb2"), at("ok", 3, 4, outcomePassed)}, repairFacts{configPath: "~/m.json", rolesFor: func(o chainOutcome) []string { return o.roles }}, callerSwitchWarned)
+	if first, _, _ := strings.Cut(three, "\n"); first != "3 chain entries need attention" {
+		t.Errorf("three missing entries =\n%s", three)
+	}
 }
 
 // TestConsentNotShownBeatsDenial: a /model set whose consent section fails to
