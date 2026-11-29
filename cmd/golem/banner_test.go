@@ -57,7 +57,11 @@ func TestRenderBannerColor(t *testing.T) {
 		t.Errorf("line 1 = %q, want the teal o segment", lines[1])
 	}
 	tag := lines[5]
-	if i := strings.Index(tag, "coding"); sgrSeq.MatchString(tag[i-4:]) {
+	i := strings.Index(tag, "coding")
+	if i < 4 {
+		t.Fatalf("tagline line = %q, want coding agent after the head", tag)
+	}
+	if sgrSeq.MatchString(tag[i-4:]) {
 		t.Errorf("tagline line has SGR after the head: %q", tag)
 	}
 	// Pixel rows 2 and 3, column 4: '5' over '@'. Rows 10 and 11, column 5: '@' over '@'.
@@ -156,5 +160,22 @@ func TestRawTermWidth(t *testing.T) {
 		if got := rawTermWidth(c.ops, os.Stderr); got != c.want {
 			t.Errorf("rawTermWidth(%+v) = %d, want %d", c.ops, got, c.want)
 		}
+	}
+}
+
+// TestRenderBannerColorGolden pins every colored byte of the banner against
+// an oracle built independently of renderBanner from the approved pixel map.
+func TestRenderBannerColorGolden(t *testing.T) {
+	want := []string{
+		"   \x1b[38;5;253m▄\x1b[0m\x1b[38;5;253;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;253m▀\x1b[0m\x1b[38;5;251;48;5;251m▀\x1b[0m\x1b[38;5;251;48;5;251m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;249m▄\x1b[0m                  █",
+		"  \x1b[38;5;246;48;5;246m▀\x1b[0m\x1b[38;5;253;48;5;253m▀\x1b[0m\x1b[38;5;242;48;5;38m▀\x1b[0m\x1b[38;5;242;48;5;38m▀\x1b[0m\x1b[38;5;251;48;5;251m▀\x1b[0m\x1b[38;5;242;48;5;38m▀\x1b[0m\x1b[38;5;242;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;242;48;5;242m▀\x1b[0m     ▄▀▀▀█ \x1b[38;5;38m▄▀▀▀▄\x1b[0m █ ▄▀▀▀▄ █▀█▀▄",
+		"  \x1b[38;5;246m▀\x1b[0m\x1b[38;5;253;48;5;246m▀\x1b[0m\x1b[38;5;253;48;5;251m▀\x1b[0m\x1b[38;5;251;48;5;242m▀\x1b[0m\x1b[38;5;251;48;5;242m▀\x1b[0m\x1b[38;5;251;48;5;242m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;249;48;5;242m▀\x1b[0m\x1b[38;5;242m▀\x1b[0m     █   █ \x1b[38;5;38m█   █\x1b[0m █ █▀▀▀▀ █ █ █",
+		"  \x1b[38;5;251m▄\x1b[0m\x1b[38;5;253m▄\x1b[0m\x1b[38;5;246m▀\x1b[0m\x1b[38;5;251;48;5;236m▀\x1b[0m\x1b[38;5;251;48;5;236m▀\x1b[0m\x1b[38;5;249;48;5;236m▀\x1b[0m\x1b[38;5;242m▀\x1b[0m\x1b[38;5;249m▄\x1b[0m\x1b[38;5;249m▄\x1b[0m     ▀▄▄▄█ \x1b[38;5;38m▀▄▄▄▀\x1b[0m █ ▀▄▄▄▄ █ █ █",
+		"\x1b[38;5;251;48;5;251m▀\x1b[0m\x1b[38;5;251;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;251m▀\x1b[0m\x1b[38;5;251;48;5;38m▀\x1b[0m\x1b[38;5;251;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;246;48;5;246m▀\x1b[0m\x1b[38;5;246;48;5;246m▀\x1b[0m   ▄▄▄▄▀",
+		" \x1b[38;5;251m▀\x1b[0m\x1b[38;5;253m▀\x1b[0m\x1b[38;5;253;48;5;246m▀\x1b[0m\x1b[38;5;251;48;5;251m▀\x1b[0m\x1b[38;5;38;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;38m▀\x1b[0m\x1b[38;5;38;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;246m▀\x1b[0m\x1b[38;5;249;48;5;246m▀\x1b[0m\x1b[38;5;246m▀\x1b[0m\x1b[38;5;246m▀\x1b[0m    coding agent · v0.9.0",
+	}
+	got := renderBanner(consoleStyle{true, 80}, 80, "0.9.0")
+	if want := strings.Join(want, "\n") + "\n"; got != want {
+		t.Errorf("colored banner =\n%q\nwant\n%q", got, want)
 	}
 }

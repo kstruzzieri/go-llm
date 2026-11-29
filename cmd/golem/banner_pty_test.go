@@ -114,6 +114,17 @@ func (r *bannerRun) send(s string) {
 
 func (r *bannerRun) hasBanner() bool { return strings.Contains(r.norm(), "coding agent · ") }
 
+// noBannerIn fails when s (a stream that must not carry the banner) holds any
+// of its glyph rows or its tagline.
+func noBannerIn(t *testing.T, stream, s string) {
+	t.Helper()
+	for _, bad := range []string{bannerO, "coding agent ·", "█████▀▀▀█████"} {
+		if strings.Contains(s, bad) {
+			t.Errorf("%s carries the banner (%q): %q", stream, bad, s)
+		}
+	}
+}
+
 var taglineRE = regexp.MustCompile(`coding agent · \S+`)
 
 var bannerEnv = []string{"TERM=xterm", "NO_COLOR="}
@@ -166,6 +177,7 @@ func TestBannerFirstStderrBytes(t *testing.T) {
 	if code := r.wait(); code != 0 {
 		t.Errorf("exit = %d, want 0", code)
 	}
+	noBannerIn(t, "stdout", readRunTestFile(t, stdout))
 }
 
 func TestBannerAbsentOnEarlyValidationError(t *testing.T) {
@@ -210,18 +222,32 @@ func TestBannerThenSetupFailureSeparator(t *testing.T) {
 func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 	cfg := bannerBackend(t)
 	root := t.TempDir()
-	cases := map[string][]string{
-		"prompt":       {"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-p", "hi"},
-		"models":       {"models", "-config", cfg},
-		"status":       {"-config", cfg, "-root", root, "-agentflow-status"},
-		"status json":  {"-config", cfg, "-root", root, "-agentflow-status", "-json"},
-		"goal approve": {"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-goal", "g", "-approve-plan-lock"},
+	cases := map[string]struct {
+		args     []string
+		wantExit int
+		wantAny  []string // the output holds one of these: proof it got past startup (Agentflow is installed on some hosts only)
+	}{
+		"prompt":       {[]string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-p", "hi"}, 0, []string{"done"}},
+		"models":       {[]string{"models", "-config", cfg}, 0, []string{"agent-model"}},
+		"status":       {[]string{"-config", cfg, "-root", root, "-agentflow-status"}, 3, []string{"state: uninitialized", "agentflow status unavailable"}},
+		"status json":  {[]string{"-config", cfg, "-root", root, "-agentflow-status", "-json"}, 3, []string{`"state": "uninitialized"`, ""}},
+		"goal approve": {[]string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-goal", "g", "-approve-plan-lock"}, 1, []string{"the planner did not submit a plan", "golem: agentflow unavailable"}},
 	}
-	for name, args := range cases {
+	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			p := openPTY(t)
-			r := startBannerRun(t, p, p.slave, p.slave, p.slave, bannerEnv, args...)
-			r.wait()
+			r := startBannerRun(t, p, p.slave, p.slave, p.slave, bannerEnv, c.args...)
+			code := r.wait()
+			if code != c.wantExit {
+				t.Errorf("exit = %d, want %d", code, c.wantExit)
+			}
+			found := false
+			for _, w := range c.wantAny {
+				found = found || strings.Contains(r.norm(), w)
+			}
+			if !found {
+				t.Errorf("terminal lacks any of %q (the run did not get past startup): %q", c.wantAny, r.norm())
+			}
 			if out := r.norm(); strings.Contains(out, "coding agent") || strings.Contains(out, bannerO) {
 				t.Errorf("headless or subcommand run printed the banner: %q", out)
 			}
@@ -326,7 +352,12 @@ func TestBannerFollowsStderrOnly(t *testing.T) {
 		r := startBannerRun(t, p, p.slave, pw, p.slave, bannerEnv, replArgs(cfg, t.TempDir())...)
 		r.waitFor("the banner", r.hasBanner)
 		r.send("/exit\n")
-		r.wait()
+		if code := r.wait(); code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+		_ = pw.Close()
+		got, _ := io.ReadAll(pr)
+		noBannerIn(t, "stdout pipe", string(got))
 	})
 }
 
@@ -350,7 +381,7 @@ func TestBannerNoColor(t *testing.T) {
 			out := r.norm()
 			want := goldenFor(t, out)
 			if !strings.HasPrefix(out, want) {
-				t.Errorf("banner bytes = %q, want the no-color golden %q", out, want)
+				t.Fatalf("banner bytes = %q, want the no-color golden %q", out, want)
 			}
 			if strings.Contains(out[:len(want)], "\x1b") {
 				t.Error("no-color banner contains ESC")
