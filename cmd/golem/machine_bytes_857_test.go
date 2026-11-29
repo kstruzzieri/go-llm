@@ -509,7 +509,7 @@ func TestPreflightWarningsSlice857(t *testing.T) {
 	endpoints := fixedEndpoints(map[string]preflightEndpoint{
 		"p": {BaseURL: "http://127.0.0.1:1", ModelsPath: "/v1/models"},
 	})
-	warns, err := preflightToolCapable(t.Context(), reg, []string{"p/down", "p/missing", "p/inconc", "p/spent", "bare"}, "agent", endpoints, resolver)
+	warns, _, err := preflightToolCapable(t.Context(), reg, chainRoute{chain: []string{"p/down", "p/missing", "p/inconc", "p/spent", "bare"}, label: "agent"}, endpoints, resolver)
 
 	wantWarns := []string{
 		`agent fallback "p/down": cannot reach provider "p" at "http://127.0.0.1:1" (GET /v1/models -> 503 Service Unavailable); check server/base_url`,

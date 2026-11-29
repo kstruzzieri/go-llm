@@ -130,6 +130,7 @@ type modelPreparation struct {
 type preparedModel struct {
 	plan        chainPlan              // the plan these outputs were resolved for
 	warnings    []string               // per-entry preflight diagnostics, in chain order
+	outcomes    []chainOutcome         // the same checks, typed, for the human writers
 	thinkOpts   provider.ModelOptions  // ONLY Think/ThinkEffort are meaningful
 	thinkNotice string                 // one-line explanation when thinking was cleared
 	ceiling     inputCeilingResolution // value + source, for the startup/status line
@@ -154,9 +155,11 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 	// caller still owns: a later switch that reused that array would reach
 	// into a live caller. Every output below carries this owned copy.
 	in.plan.chain = slices.Clone(in.plan.chain)
-	warnings, err := preflightToolCapable(ctx, in.models, in.plan.chain, in.plan.useCase, in.resolveEndpoint, in.resolver)
+	warnings, outcomes, err := preflightToolCapable(ctx, in.models, chainRoute{
+		chain: in.plan.chain, roles: in.plan.roles, useCase: in.plan.useCase, label: in.plan.useCase, kind: chainAgent,
+	}, in.resolveEndpoint, in.resolver)
 	if err != nil {
-		return preparedModel{plan: in.plan, warnings: warnings}, err
+		return preparedModel{plan: in.plan, warnings: warnings, outcomes: outcomes}, err
 	}
 	thinkOpts, thinkNotice := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
 	ceiling := resolveInputCeiling(ctx, in.models, in.plan.chain, in.plan.useCase,
@@ -170,6 +173,7 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 	return preparedModel{
 		plan:        in.plan,
 		warnings:    warnings,
+		outcomes:    outcomes,
 		thinkOpts:   thinkOpts,
 		thinkNotice: thinkNotice,
 		ceiling:     ceiling,
@@ -309,6 +313,7 @@ type modelSwitch struct {
 	options     provider.ModelOptions
 	budget      agent.Budget
 	warnings    []string
+	outcomes    []chainOutcome // the chain checks behind warnings, for the human writers
 	thinkNotice string
 }
 
@@ -465,6 +470,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		options:     applyThinkOptions(sess.runtime.ModelOptions(), prep.thinkOpts),
 		budget:      prep.budget,
 		warnings:    prep.warnings,
+		outcomes:    prep.outcomes,
 		thinkNotice: prep.thinkNotice,
 	}, newGrantAdmitted, nil
 }

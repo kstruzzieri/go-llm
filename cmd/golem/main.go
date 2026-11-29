@@ -1146,10 +1146,11 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// headless surface; the classification stops at these pure-config sites —
 	// provider bootstrap, discovery, and probing below stay exit 1 (a provider
 	// failure is never caller misuse).
-	cfg, _, err := loadConfig(f.configPath)
+	cfg, origin, err := loadConfig(f.configPath)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
+	loaded := cfg != nil
 	autoDBPath, autoWorkspaceID, autoErr := indexDBPathForWorkspace(os.Getenv, root)
 
 	// #477 required ordering: resolve every enabled route and build the
@@ -1198,6 +1199,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		routes = append(routes, groundingRoutes...)
 	}
 	var dchain []string
+	var droles [][]string
 	if f.dispatch {
 		// -dispatch is rejected in goal mode at validation, so whenever this
 		// branch runs the active route IS the agent route the children
@@ -1207,7 +1209,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			return maybeUsageError(derr, headlessExitApplies(f))
 		}
 		droute := dispatchRoute(dentries)
-		dchain = droute.Chain
+		dchain, droles = droute.Chain, droute.Roles
 		routes = append(routes, droute)
 	}
 	var delegateChain []string
@@ -1246,6 +1248,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	gate := provider.NewDestinationGate()
 	stdinTerminal := stdinTerm
 	interactive := destinationAdmissionInteractive(f, stdinTerminal)
+	keySources := keySourceLines(cfg)
 	adm, err := newDestinationAdmission(destinationAdmissionConfig{
 		Gate:        gate,
 		Edges:       netPlan.Edges,
@@ -1253,7 +1256,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		Interactive: interactive,
 		PromptYN:    startupPromptYN(stdin, stderr),
 		Out:         stderr,
-		KeySources:  keySourceLines(cfg),
+		KeySources:  keySources,
 		NoColor:     f.noColor,
 		Spacer:      spacer,
 	})
@@ -1398,7 +1401,13 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		pressureWarn:    f.pressureWarn,
 	})
 	warns := append(backendRes.warns, prep.warnings...)
+	repairs := func() repairFacts {
+		return newRepairFacts(cfg, origin, loaded, f.goalSet, f.ollamaURL != "", keySources, resolveEndpoint)
+	}
 	if err != nil {
+		if po, ok := preflightOutcomesOf(err); ok {
+			po.legacy, po.noColor, po.facts = backendRes.warns, f.noColor, repairs()
+		}
 		if len(backendRes.warns) > 0 {
 			err = fmt.Errorf("%s\n%w", strings.Join(backendRes.warns, "\n"), err)
 		}
@@ -1588,9 +1597,14 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			// own context-derived ceiling.
 			// Labelled "dispatch", not the routing use case, so a dispatch-only
 			// entry is not reported as an agent fallback.
-			dwarns, perr := preflightToolCapable(ctx, bundle.Models, dchain, dispatchPreflightLabel, resolveEndpoint, resolver)
+			dwarns, _, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
+				chain: dchain, roles: droles, useCase: dispatchUseCase, label: dispatchPreflightLabel, kind: chainDispatch,
+			}, resolveEndpoint, resolver)
 			warns = append(warns, dwarns...)
 			if perr != nil {
+				if po, ok := preflightOutcomesOf(perr); ok {
+					po.noColor, po.facts = f.noColor, repairs()
+				}
 				if isPreflightCapabilityError(perr) {
 					return maybeUsageError(perr, headlessExitApplies(f))
 				}

@@ -32,7 +32,9 @@ func openCapProbeStore(ctx context.Context, getenv func(string) string, root str
 var openModelsStore = openCapProbeStore
 
 // automaticChecksUsedUp says why an automatic check was not sent: the run's
-// allowance is spent. It holds for any chain, configured or recommended.
+// allowance is spent. It holds for any chain, configured or recommended. It
+// feeds the frozen preflight warnings; the progress line says
+// automaticChecksUsedUpProgress instead.
 const automaticChecksUsedUp = "the automatic capability checks for this run are used up; the next golem run has a fresh allowance, and golem models -probe-all checks the configured agent chain"
 
 // probeProgressPrinter renders a log-bound registry's automatic capability
@@ -57,7 +59,8 @@ func probeProgressPrinter(w io.Writer) func(provider.CapabilityProbeProgress) {
 		case "finished", "cancelled":
 			_, _ = fmt.Fprintf(w, "capability check: %q %s: %s sent\n", p.Key.String(), p.Stage, plural(p.Requests, "request", "requests"))
 		case "budget_exhausted":
-			_, _ = fmt.Fprintf(w, "capability check: %q not checked: %s\n", p.Key.String(), automaticChecksUsedUp)
+			// A self-contained fact: a route-time refusal has no command response after it.
+			_, _ = fmt.Fprintf(w, "capability check: %q not checked: %s\n", displayField(p.Key.String()), automaticChecksUsedUpProgress)
 		}
 	}
 }

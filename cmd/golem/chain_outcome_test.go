@@ -1,0 +1,835 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/fingerprint"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/provider"
+)
+
+// ocReg is a capChecker that records every call, in order.
+type ocReg struct {
+	calls  *[]string
+	caps   map[provider.ModelKey]provider.Capability // absent keys resolve with chat|stream
+	errs   map[provider.ModelKey]error
+	any    map[string][]provider.ModelKey
+	anyErr map[string]error
+	rec    []provider.ModelKey
+	recErr error
+}
+
+func (r ocReg) Lookup(_ context.Context, key provider.ModelKey) (*provider.ModelProfile, error) {
+	*r.calls = append(*r.calls, "Lookup "+key.String())
+	if err := r.errs[key]; err != nil {
+		return nil, err
+	}
+	return r.profile(key), nil
+}
+
+func (r ocReg) profile(key provider.ModelKey) *provider.ModelProfile {
+	c, ok := r.caps[key]
+	if !ok {
+		c = provider.CapChat | provider.CapStream
+	}
+	return &provider.ModelProfile{Key: key, Caps: c}
+}
+
+func (r ocReg) LookupAny(_ context.Context, model string) ([]*provider.ModelProfile, error) {
+	*r.calls = append(*r.calls, "LookupAny "+model)
+	if err := r.anyErr[model]; err != nil {
+		return nil, err
+	}
+	var out []*provider.ModelProfile
+	for _, k := range r.any[model] {
+		out = append(out, r.profile(k))
+	}
+	return out, nil
+}
+
+func (r ocReg) Recommend(context.Context, provider.RecommendOpts) ([]*provider.ModelProfile, error) {
+	*r.calls = append(*r.calls, "Recommend")
+	if r.recErr != nil {
+		return nil, r.recErr
+	}
+	var out []*provider.ModelProfile
+	for _, k := range r.rec {
+		out = append(out, r.profile(k))
+	}
+	return out, nil
+}
+
+// timeoutErr is a net.Error whose Timeout is true.
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "i/o timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }
+
+var (
+	keyPM    = provider.ModelKey{Provider: "p", Model: "m"}
+	endpoint = fixedEndpoints(map[string]preflightEndpoint{
+		"p":      {BaseURL: "http://127.0.0.1:1", ModelsPath: "/v1/models"},
+		"oc":     {BaseURL: "https://oc.example/v1", ModelsPath: "/v1/models", Source: "-base-url"},
+		"ollama": {BaseURL: "http://127.0.0.1:11434", ModelsPath: "/api/tags"},
+	})
+)
+
+func wrapped(err error) error { return fmt.Errorf("provider: resolve: %w", err) }
+
+// TestDisplayBaseURL pins the one base_url cleaner: credentials, query and
+// fragment dropped; anything CanonicalEndpoint refuses becomes the placeholder.
+func TestDisplayBaseURL(t *testing.T) {
+	const invalid = "<invalid base_url>"
+	for _, tt := range []struct{ raw, want string }{
+		{"https://u:p@h:8080/v1?k=x#f", "https://h:8080/v1"},
+		{"::bad", invalid},
+		{"", invalid},
+		{"ftp://h/", invalid},
+		{"http://h/a/%2e%2e/b", invalid},
+		{"http://h\u3000x:1/v1", `http://h\u3000x:1/v1`},
+		{"http://h/a%2Fb", "http://h/a%2Fb"},
+	} {
+		if got := displayBaseURL(tt.raw); got != tt.want {
+			t.Errorf("displayBaseURL(%q) = %q, want %q", tt.raw, got, tt.want)
+		}
+	}
+}
+
+// TestEvalChainEntryOutcomes pins, per cause, the outcome one chain entry
+// yields beside today's warning and today's calls.
+func TestEvalChainEntryOutcomes(t *testing.T) {
+	const hint = `if it supports function calling, add "capabilities": ["chat","generate","stream","tool_call"] to the model entry for "p/m" in models.json`
+	listing := lookupDetail{kind: lookupHTTP, operation: "model list (GET /v1/models)", status: 503, endpoint: "http://127.0.0.1:1"}
+	for _, tt := range []struct {
+		name       string
+		caps       provider.Capability
+		lookupErr  error
+		state      fingerprint.CapProbeState
+		resolveErr error
+		noResolver bool
+		deferProbe bool
+		cause      outcomeCause
+		lookup     lookupDetail
+		capable    bool
+		warning    string
+		calls      []string
+	}{
+		{name: "declared", caps: fullCaps, cause: outcomePassed, capable: true, calls: []string{"Lookup p/m"}},
+		{name: "probed yes", state: fingerprint.CapProbeYes, cause: outcomePassed, capable: true,
+			calls: []string{"Lookup p/m", "ResolveToolCall p/m"}},
+		{name: "deferred", deferProbe: true, cause: outcomeDeferred,
+			warning: `agent fallback "p/m": tool capability unknown; probed on first use`, calls: []string{"Lookup p/m"}},
+		{name: "not listed", lookupErr: notFound857{keyPM}, cause: outcomeNotListed,
+			warning: `agent fallback "p/m": provider lookup failed: "model \"m\" not found on \"p\""`, calls: []string{"Lookup p/m"}},
+		{name: "no tool call", state: fingerprint.CapProbeNo, cause: outcomeNoToolCall,
+			warning: `agent fallback "p/m": model did not produce a tool call when probed; ` + hint,
+			calls:   []string{"Lookup p/m", "ResolveToolCall p/m"}},
+		{name: "inconclusive", state: fingerprint.CapProbeInconclusive, cause: outcomeInconclusive,
+			warning: `agent fallback "p/m": tool-capability check was inconclusive; golem models -probe-all checks the configured agent chain, or declare capabilities to override: ` + hint,
+			calls:   []string{"Lookup p/m", "ResolveToolCall p/m"}},
+		{name: "not checked", resolveErr: wrapped(provider.ErrAutomaticProbeBudgetExhausted), cause: outcomeNotChecked,
+			warning: `agent fallback "p/m": tool capability unknown: the automatic capability checks for this run are used up; the next golem run has a fresh allowance, and golem models -probe-all checks the configured agent chain`,
+			calls:   []string{"Lookup p/m", "ResolveToolCall p/m"}},
+		{name: "not declared without a resolver", noResolver: true, cause: outcomeNotDeclared,
+			warning: `agent fallback "p/m" is not tool-capable (chat|stream|tool_call); ` + hint, calls: []string{"Lookup p/m"}},
+		{name: "not declared on an empty state", cause: outcomeNotDeclared,
+			warning: `agent fallback "p/m" is not tool-capable (chat|stream|tool_call); ` + hint,
+			calls:   []string{"Lookup p/m", "ResolveToolCall p/m"}},
+		{name: "store unreadable", resolveErr: wrapped(provider.ErrEvidenceUnreadable), cause: outcomeStoreUnreadable,
+			warning: `agent fallback "p/m": tool capability unknown: the capability store could not be read; run again`,
+			calls:   []string{"Lookup p/m", "ResolveToolCall p/m"}},
+		{name: "unbound", resolveErr: wrapped(provider.ErrEvidenceUnbound), cause: outcomeUnbound,
+			warning: `agent fallback "p/m": tool capability unknown: the provider has no evidence binding; check its base_url`,
+			calls:   []string{"Lookup p/m", "ResolveToolCall p/m"}},
+		{name: "lookup failed", lookupErr: connStatusErr{code: 503}, cause: outcomeLookupFailed, lookup: listing,
+			warning: `agent fallback "p/m": cannot reach provider "p" at "http://127.0.0.1:1" (GET /v1/models -> 503 Service Unavailable); check server/base_url`,
+			calls:   []string{"Lookup p/m"}},
+		{name: "check failed", resolveErr: errors.New("boom"), cause: outcomeCheckFailed,
+			lookup:  lookupDetail{operation: "tool check", endpoint: "http://127.0.0.1:1"},
+			warning: `agent fallback "p/m": tool-capability probe failed: "boom"; ` + hint,
+			calls:   []string{"Lookup p/m", "ResolveToolCall p/m"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			reg := ocReg{calls: &calls, caps: map[provider.ModelKey]provider.Capability{}, errs: map[provider.ModelKey]error{}}
+			if tt.caps != 0 {
+				reg.caps[keyPM] = tt.caps
+			}
+			if tt.lookupErr != nil {
+				reg.errs[keyPM] = tt.lookupErr
+			}
+			var resolver toolCallResolver = res857{calls: &calls,
+				states: map[provider.ModelKey]fingerprint.CapProbeState{keyPM: tt.state},
+				errs:   map[provider.ModelKey]error{keyPM: tt.resolveErr}}
+			if tt.noResolver {
+				resolver = nil
+			}
+			base := chainOutcome{chain: chainAgent, selector: "p/m", position: 1, chainLen: 2, roles: []string{"r"}}
+			res := evalChainEntry(t.Context(), reg, base, "agent", endpoint, resolver, !tt.deferProbe)
+			want := base
+			want.key, want.cause, want.lookup = keyPM, tt.cause, tt.lookup
+			if !reflect.DeepEqual(res.outcomes, []chainOutcome{want}) {
+				t.Errorf("outcomes = %+v\nwant %+v", res.outcomes, []chainOutcome{want})
+			}
+			if res.capable != tt.capable || res.warning != tt.warning {
+				t.Errorf("capable %v warning %q\nwant %v %q", res.capable, res.warning, tt.capable, tt.warning)
+			}
+			if !reflect.DeepEqual(calls, tt.calls) {
+				t.Errorf("calls = %q, want %q", calls, tt.calls)
+			}
+		})
+	}
+}
+
+// TestNoCapProbeIsNotDeclared pins that a nil resolver (-no-cap-probe) reads
+// as not declared, never deferred, even after a capable entry.
+func TestNoCapProbeIsNotDeclared(t *testing.T) {
+	var calls []string
+	a := provider.ModelKey{Provider: "p", Model: "a"}
+	reg := ocReg{calls: &calls, caps: map[provider.ModelKey]provider.Capability{a: fullCaps}}
+	_, outs, err := preflightToolCapable(t.Context(), reg, chainRoute{chain: []string{"p/a", "p/b"}, label: "agent"}, noEndpoints, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 2 || outs[0].cause != outcomePassed || outs[1].cause != outcomeNotDeclared {
+		t.Fatalf("outcomes = %+v; want passed then not declared", outs)
+	}
+}
+
+// TestNotListedFromErrModelNotFound pins that absence is only the registry's
+// positive not-found, never a listing 404.
+func TestNotListedFromErrModelNotFound(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		err    error
+		cause  outcomeCause
+		kind   lookupKind
+		status int
+	}{
+		{"wrapped not found", fmt.Errorf("lookup: %w", notFound857{keyPM}), outcomeNotListed, lookupOther, 0},
+		{"listing 404", connStatusErr{code: 404}, outcomeLookupFailed, lookupHTTP, 404},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			reg := ocReg{calls: &calls, errs: map[provider.ModelKey]error{keyPM: tt.err}}
+			res := evalChainEntry(t.Context(), reg, chainOutcome{selector: "p/m", chainLen: 1}, "agent", endpoint, nil, true)
+			if len(res.outcomes) != 1 {
+				t.Fatalf("outcomes = %+v", res.outcomes)
+			}
+			o := res.outcomes[0]
+			if o.cause != tt.cause || o.lookup.kind != tt.kind || o.lookup.status != tt.status {
+				t.Errorf("outcome = %+v; want cause %d kind %d status %d", o, tt.cause, tt.kind, tt.status)
+			}
+		})
+	}
+}
+
+// TestLookupKinds pins how a lookup failure's kind, status and operation are
+// classified.
+func TestLookupKinds(t *testing.T) {
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	list := "model list (GET /v1/models)"
+	for _, tt := range []struct {
+		name   string
+		err    error
+		want   lookupDetail
+		wantPv string
+	}{
+		{"transport", refused, lookupDetail{kind: lookupTransport, operation: list}, "p"},
+		{"transport via url.Error", &url.Error{Op: "Get", URL: "http://x", Err: refused}, lookupDetail{kind: lookupTransport, operation: list}, "p"},
+		{"deadline", fmt.Errorf("list: %w", context.DeadlineExceeded), lookupDetail{kind: lookupTimeout, operation: list}, "p"},
+		{"net timeout", &url.Error{Op: "Get", URL: "http://x", Err: timeoutErr{}}, lookupDetail{kind: lookupTimeout, operation: list}, "p"},
+		{"401", connStatusErr{code: 401}, lookupDetail{kind: lookupHTTP, operation: list, status: 401}, "p"},
+		{"403", connStatusErr{code: 403}, lookupDetail{kind: lookupHTTP, operation: list, status: 403}, "p"},
+		{"404", connStatusErr{code: 404}, lookupDetail{kind: lookupHTTP, operation: list, status: 404}, "p"},
+		{"500", connStatusErr{code: 500}, lookupDetail{kind: lookupHTTP, operation: list, status: 500}, "p"},
+		{"malformed reply", fmt.Errorf("decode: %w", &json.SyntaxError{Offset: 3}), lookupDetail{kind: lookupOther, operation: list}, "p"},
+		{"model detail", &provider.ModelDetailError{Key: keyPM, Err: connStatusErr{code: 502}},
+			lookupDetail{kind: lookupHTTP, operation: "model detail", status: 502}, "p"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			reg := ocReg{calls: &calls, errs: map[provider.ModelKey]error{keyPM: tt.err}}
+			res := evalChainEntry(t.Context(), reg, chainOutcome{selector: "p/m", chainLen: 1}, "agent", endpoint, nil, true)
+			tt.want.endpoint = "http://127.0.0.1:1"
+			if len(res.outcomes) != 1 || res.outcomes[0].cause != outcomeLookupFailed ||
+				res.outcomes[0].lookup != tt.want || res.outcomes[0].key.Provider != tt.wantPv {
+				t.Fatalf("outcomes = %+v; want lookup %+v", res.outcomes, tt.want)
+			}
+		})
+	}
+}
+
+// outcomeBundle bootstraps cfg with golem's evidence log attached.
+func outcomeBundle(t *testing.T, root string, cfg *config.Config) *providerbootstrap.Bundle {
+	t.Helper()
+	h := mcOpen(t, root)
+	t.Cleanup(func() { _ = h.Close() })
+	b, err := providerbootstrap.New(t.Context(), providerbootstrap.Options{Config: cfg, EvidenceLog: h.Log()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	return b
+}
+
+// TestNoToolCallSourceNeutral pins that a recorded no reads the same whether a
+// declaration, native metadata or a probe recorded it.
+func TestNoToolCallSourceNeutral(t *testing.T) {
+	rf := copyFacts(t, true, false, false)
+	for _, tt := range []struct {
+		name  string
+		setup func(t *testing.T, srv *mcServer, e mcEnv) *config.Config
+	}{
+		{"declaration", func(t *testing.T, srv *mcServer, e mcEnv) *config.Config {
+			srv.ids = []string{"m"}
+			return lcConfig(srv.URL, "openai-compat", []string{"chat", "generate", "stream"})
+		}},
+		{"native metadata", func(t *testing.T, srv *mcServer, e mcEnv) *config.Config {
+			srv.tags = []mcTag{{"m", "sha256:d1"}}
+			srv.setCaps(`["completion"]`)
+			return lcConfig(srv.URL, "ollama", nil)
+		}},
+		{"probe", func(t *testing.T, srv *mcServer, e mcEnv) *config.Config {
+			srv.ids = []string{"m"}
+			mcSeed(t, e.root, mcToolAnswers(t, srv.URL, "m", fingerprint.CapProbeNo, time.Now().Add(-time.Hour))...)
+			return lcConfig(srv.URL, "openai-compat", nil)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newMCServer(t)
+			e := newMCEnv(t, "{}")
+			b := outcomeBundle(t, e.root, tt.setup(t, srv, e))
+			_, outs, err := preflightToolCapable(t.Context(), b.Models, chainRoute{chain: []string{"lc/m"}, label: "agent"}, noEndpoints, b.Models)
+			if err == nil || len(outs) != 1 || outs[0].cause != outcomeNoToolCall {
+				t.Fatalf("preflight = %+v, %v; want one no-tool-call outcome", outs, err)
+			}
+			if got := entryTextOf(outcomeEntry(outs, callerFatal, rf)).headline; got != "lc/m is recorded as not calling tools" {
+				t.Errorf("headline = %q", got)
+			}
+			if tt.name == "declaration" && srv.totalChecks() != 0 {
+				t.Errorf("a declaration sent %d checks", srv.totalChecks())
+			}
+		})
+	}
+}
+
+// lcConfig is provider "lc" at url with one agent role for model "m".
+func lcConfig(url, format string, caps []string) *config.Config {
+	return &config.Config{
+		Providers: map[string]config.ProviderConfig{"lc": {BaseURL: url, APIFormat: format}},
+		Models:    map[string]config.ModelConfig{"r0": {Name: "m", Provider: "lc", Type: "dense", Capabilities: caps}},
+		Defaults:  map[string]string{"agent": "r0"},
+	}
+}
+
+// TestProviderlessCopy pins that an outcome with no provider never prints an
+// empty name.
+func TestProviderlessCopy(t *testing.T) {
+	rf := copyFacts(t, true, false, false)
+	var calls []string
+	reg := ocReg{calls: &calls, anyErr: map[string]error{"bare": errors.New("provider: lookup any \"bare\": all providers failed: boom")},
+		recErr: errors.New("provider: recommend: provider: model registry: all 2 providers failed")}
+	_, outs, _ := preflightToolCapable(t.Context(), reg, chainRoute{chain: []string{"bare"}, label: "agent"}, endpoint, nil)
+	got := entryTextOf(outcomeEntry(outs, callerFatal, rf))
+	if got.headline != "no configured provider could look up bare" || got.fix != "check that the model servers in ~/proj/models.json are running" {
+		t.Errorf("aggregate lookup entry = %+v", got)
+	}
+	_, outs, _ = preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, endpoint, &fakeToolResolver{})
+	got = entryTextOf(outcomeEntry(outs, callerFatal, rf))
+	if got.headline != "model recommendation could not list any models" || got.fix != "check that the model servers in ~/proj/models.json are running" {
+		t.Errorf("recommendation entry = %+v", got)
+	}
+}
+
+// TestProbeAuthFailure pins that a check refused with 401 after a good listing
+// names the key source, not the declaration repair.
+func TestProbeAuthFailure(t *testing.T) {
+	srv := newMCServer(t)
+	srv.ids = []string{"a"}
+	srv.reply = failChecks("a", http.StatusUnauthorized)
+	e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "a"))
+	b := activatedBundle(t, e, srv, io.Discard, "a")
+	_, outs, err := preflightToolCapable(t.Context(), b.Models, chainRoute{chain: []string{"lc/a"}, label: "agent"}, noEndpoints, b.Models)
+	if err == nil || len(outs) != 1 || outs[0].cause != outcomeCheckFailed || outs[0].lookup.kind != lookupHTTP || outs[0].lookup.status != 401 {
+		t.Fatalf("preflight = %+v, %v; want a 401 check failure", outs, err)
+	}
+	rf := newRepairFacts(lcConfig(srv.URL, "openai-compat", nil), config.Origin{Path: "/x/models.json"}, true, false, false,
+		map[string]string{"lc": "sends api_key from $LC_KEY"}, noEndpoints)
+	got := entryTextOf(outcomeEntry(outs, callerFatal, rf))
+	if got.headline != "lc refused the tool check for lc/a (HTTP 401)" || got.fix != "check its api key ($LC_KEY)" {
+		t.Errorf("entry = %+v", got)
+	}
+}
+
+// TestDirectSelectorRepairs pins that /model set p/m names no role, even one
+// using the same model.
+func TestDirectSelectorRepairs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg := func(caps []string) *config.Config {
+		return &config.Config{
+			Providers: map[string]config.ProviderConfig{"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"}},
+			Models:    map[string]config.ModelConfig{"swap": {Name: "m", Provider: "p", Type: "dense", Capabilities: caps}},
+			Defaults:  map[string]string{"agent": "swap"},
+		}
+	}
+	origin := config.Origin{Path: filepath.Join(home, "proj", "models.json")}
+	missing := chainOutcome{chain: chainAgent, selector: "p/m", key: keyPM, chainLen: 1, cause: outcomeNotListed}
+	if got := entryTextOf(outcomeEntry([]chainOutcome{missing}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, false, false, nil, noEndpoints))); got.fix != "pick a model name p lists" || strings.Contains(got.fix, "swap") {
+		t.Errorf("missing direct selector fix = %q", got.fix)
+	}
+	noTool := missing
+	noTool.cause = outcomeNoToolCall
+	decl := `if you know it calls tools, declare "chat", "stream" and "tool_call" for p/m in ~/proj/models.json, then restart golem (see docs/golem.md, Capability checks)`
+	pointer := "; or have golem test it: golem models -probe-all, run with the same config and server flags (see docs/golem.md, Capability checks)"
+	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, false, false, nil, noEndpoints))); got.fix != decl+pointer {
+		t.Errorf("undeclared fix = %q", got.fix)
+	}
+	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg([]string{"chat", "stream"}), origin, true, false, false, nil, noEndpoints))); got.fix != decl {
+		t.Errorf("declared fix = %q; want no pointer", got.fix)
+	}
+}
+
+// TestRecommendationRefusalCauses pins that a refused candidate and a registry
+// outage keep their own causes in recommendation mode.
+func TestRecommendationRefusalCauses(t *testing.T) {
+	var calls []string
+	cand := provider.ModelKey{Provider: "p", Model: "c"}
+	reg := ocReg{calls: &calls, rec: []provider.ModelKey{cand}}
+	res := &fakeToolResolver{errs: map[provider.ModelKey]error{cand: wrapped(provider.ErrAutomaticProbeBudgetExhausted)}}
+	_, outs, err := preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, noEndpoints, res)
+	if err == nil || len(outs) != 1 || outs[0].cause != outcomeNotChecked || outs[0].key != cand || outs[0].chain != chainRecommend {
+		t.Errorf("spent allowance: %+v, %v", outs, err)
+	}
+	reg.recErr = errors.New("registry down")
+	_, outs, err = preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, noEndpoints, res)
+	if err == nil || len(outs) != 1 || outs[0].cause != outcomeLookupFailed || outs[0].position != -1 {
+		t.Errorf("registry outage: %+v, %v", outs, err)
+	}
+}
+
+// TestBareSelectorOutcomes pins one outcome per provider decided, in order.
+func TestBareSelectorOutcomes(t *testing.T) {
+	bp, bq := provider.ModelKey{Provider: "p", Model: "bare"}, provider.ModelKey{Provider: "q", Model: "bare"}
+	var calls []string
+	reg := ocReg{calls: &calls, any: map[string][]provider.ModelKey{"bare": {bp, bq}}}
+	res := res857{calls: &calls, states: map[provider.ModelKey]fingerprint.CapProbeState{bp: fingerprint.CapProbeNo, bq: fingerprint.CapProbeInconclusive}}
+	_, outs, _ := preflightToolCapable(t.Context(), reg, chainRoute{chain: []string{"bare"}, label: "agent"}, noEndpoints, res)
+	if len(outs) != 2 || outs[0].key != bp || outs[0].cause != outcomeNoToolCall || outs[1].key != bq || outs[1].cause != outcomeInconclusive {
+		t.Fatalf("outcomes = %+v", outs)
+	}
+	if got := entryTextOf(outcomeEntry(outs[:1], callerFatal, copyFacts(t, true, false, false))).headline; got != "p/bare is recorded as not calling tools" {
+		t.Errorf("headline = %q; want the qualified selector", got)
+	}
+
+	reg.anyErr = map[string]error{"bare": errors.New("aggregate")}
+	_, outs, _ = preflightToolCapable(t.Context(), reg, chainRoute{chain: []string{"bare"}, label: "agent"}, noEndpoints, res)
+	if len(outs) != 1 || outs[0].key.Provider != "" || outs[0].cause != outcomeLookupFailed || outs[0].lookup.kind != lookupOther {
+		t.Errorf("aggregate error outcomes = %+v", outs)
+	}
+	reg.anyErr = map[string]error{"bare": fmt.Errorf("all providers failed: %w", notFound857{bp})}
+	_, outs, _ = preflightToolCapable(t.Context(), reg, chainRoute{chain: []string{"bare"}, label: "agent"}, noEndpoints, res)
+	if len(outs) != 1 || outs[0].key.Provider != "" || outs[0].cause != outcomeNotListed {
+		t.Errorf("not found outcomes = %+v", outs)
+	}
+}
+
+// TestDispatchLabelKept pins the dispatch label in warnings and the dispatch
+// chain in outcomes.
+func TestDispatchLabelKept(t *testing.T) {
+	var calls []string
+	warns, outs, err := preflightToolCapable(t.Context(), ocReg{calls: &calls},
+		chainRoute{chain: []string{"p/m"}, useCase: dispatchUseCase, label: dispatchPreflightLabel, kind: chainDispatch}, noEndpoints, nil)
+	want := `dispatch fallback "p/m" is not tool-capable (chat|stream|tool_call); if it supports function calling, add "capabilities": ["chat","generate","stream","tool_call"] to the model entry for "p/m" in models.json`
+	if err == nil || len(warns) != 1 || warns[0] != want {
+		t.Errorf("warnings = %q, %v", warns, err)
+	}
+	if len(outs) != 1 || outs[0].chain != chainDispatch {
+		t.Errorf("outcomes = %+v", outs)
+	}
+}
+
+// TestPreflightOutcomeErrorKeepsBytes pins that the outcome carrier changes
+// neither the text nor the classification of a preflight error.
+func TestPreflightOutcomeErrorKeepsBytes(t *testing.T) {
+	var calls []string
+	for _, tt := range []struct {
+		name       string
+		reg        ocReg
+		route      chainRoute
+		want       string
+		capability bool
+	}{
+		{"deterministic gap", ocReg{calls: &calls}, chainRoute{chain: []string{"p/m"}, label: "agent"},
+			"golem: tool-capability preflight failed:\n" + `agent fallback "p/m" is not tool-capable (chat|stream|tool_call); if it supports function calling, add "capabilities": ["chat","generate","stream","tool_call"] to the model entry for "p/m" in models.json`, true},
+		{"provider failure", ocReg{calls: &calls, errs: map[provider.ModelKey]error{keyPM: connStatusErr{code: 503}}}, chainRoute{chain: []string{"p/m"}, label: "agent"},
+			"golem: tool-capability preflight failed:\n" + `agent fallback "p/m": cannot reach provider "p" at "http://127.0.0.1:1" (GET /v1/models -> 503 Service Unavailable); check server/base_url`, false},
+		{"empty recommendation", ocReg{calls: &calls}, chainRoute{label: "agent"},
+			"golem: no tool-capable model available (require chat|stream|tool_call)", true},
+		{"recommendation outage", ocReg{calls: &calls, recErr: errors.New("down")}, chainRoute{label: "agent"},
+			"golem: tool-capability preflight (recommend): down", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, outs, err := preflightToolCapable(t.Context(), tt.reg, tt.route, endpoint, nil)
+			if err == nil || err.Error() != tt.want {
+				t.Fatalf("err = %v\nwant %q", err, tt.want)
+			}
+			if isPreflightCapabilityError(err) != tt.capability {
+				t.Errorf("isPreflightCapabilityError = %v", !tt.capability)
+			}
+			folded := fmt.Errorf("%s\n%w", "backend warning", err)
+			po, ok := preflightOutcomesOf(folded)
+			if !ok || po.Error() != tt.want || !reflect.DeepEqual(po.outcomes, outs) || errors.Unwrap(err) != po.err {
+				t.Errorf("preflightOutcomesOf = %+v, %v", po, ok)
+			}
+		})
+	}
+}
+
+// TestRecommendNoCandidateOutcome pins the recommendation-level outcome.
+func TestRecommendNoCandidateOutcome(t *testing.T) {
+	var calls []string
+	cand := provider.ModelKey{Provider: "p", Model: "c"}
+	for name, res := range map[string]toolCallResolver{
+		"no resolver":   nil,
+		"answered no":   &fakeToolResolver{states: map[provider.ModelKey]fingerprint.CapProbeState{cand: fingerprint.CapProbeNo}},
+		"probe errored": &fakeToolResolver{errs: map[provider.ModelKey]error{cand: errors.New("boom")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reg := ocReg{calls: &calls}
+			if res != nil {
+				reg.rec = []provider.ModelKey{cand}
+			}
+			_, outs, err := preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, noEndpoints, res)
+			want := []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeNoCandidate}}
+			if err == nil || !reflect.DeepEqual(outs, want) {
+				t.Errorf("outcomes = %+v, %v; want %+v", outs, err, want)
+			}
+		})
+	}
+}
+
+// copyFacts is the repair facts for copyConfig: config ~/proj/models.json
+// (or the configless path), agent chain p/m -> p/f, p/f and p/d declared.
+func copyFacts(t *testing.T, loaded, planning, ollamaOverride bool) repairFacts {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	cfg := &config.Config{
+		Providers: map[string]config.ProviderConfig{
+			"p":      {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+			"oc":     {BaseURL: "https://oc.example/v1", APIFormat: "openai-compat"},
+			"lit":    {BaseURL: "https://lit.example/v1", APIFormat: "openai-compat", APIKey: "sk-synthetic-857"},
+			"ollama": {BaseURL: "http://127.0.0.1:11434", APIFormat: "ollama"},
+		},
+		Models: map[string]config.ModelConfig{
+			"main": {Name: "m", Provider: "p", Type: "dense", Fallbacks: []string{"fb"}},
+			"fb":   {Name: "f", Provider: "p", Type: "dense", Capabilities: []string{"chat", "stream"}},
+			"decl": {Name: "d", Provider: "p", Type: "dense", Capabilities: []string{"chat", "stream"}},
+		},
+		Defaults: map[string]string{"agent": "main"},
+	}
+	keys := keySourceLines(cfg)
+	keys["oc"] = "sends api_key from $OC_KEY"
+	return newRepairFacts(cfg, config.Origin{Path: filepath.Join(home, "proj", "models.json")}, loaded, planning, ollamaOverride, keys, endpoint)
+}
+
+// entryText is an attention entry flattened to its text.
+type entryText struct{ headline, reason, consequence, fix, detail string }
+
+func partsText(ps []textPart) string {
+	var b strings.Builder
+	for _, p := range ps {
+		b.WriteString(p.s)
+	}
+	return b.String()
+}
+
+func entryTextOf(e attentionEntry) entryText {
+	return entryText{partsText(e.headline), e.reason, e.consequence, partsText(e.fix), e.detail}
+}
+
+// TestGroupOutcomes pins section 10's grouping.
+func TestGroupOutcomes(t *testing.T) {
+	rf := copyFacts(t, true, false, false)
+	nl := func(sel string, pos int, roles ...string) chainOutcome {
+		k, _ := parseSelector(sel)
+		return chainOutcome{chain: chainAgent, selector: sel, key: k, position: pos, chainLen: 3, roles: roles, cause: outcomeNotListed}
+	}
+	direct := nl("p/x", 0)
+	direct.chainLen = 1
+	lookup404 := nl("p/y", 1, "y")
+	lookup404.cause, lookup404.lookup = outcomeLookupFailed, lookupDetail{kind: lookupHTTP, status: 404}
+	passed, deferred := nl("p/ok", 0, "ok"), nl("p/later", 2, "later")
+	passed.cause, deferred.cause = outcomePassed, outcomeDeferred
+	shared := nl("p/s", 1, "a", "b")
+	for _, tt := range []struct {
+		name         string
+		outs         []chainOutcome
+		keepDeferred bool
+		want         [][]chainOutcome
+	}{
+		{"two roles sharing one selector", []chainOutcome{shared}, false, [][]chainOutcome{{shared}}},
+		{"two missing fallbacks", []chainOutcome{nl("p/f", 1, "f"), nl("p/g", 2, "g")}, false, [][]chainOutcome{{nl("p/f", 1, "f"), nl("p/g", 2, "g")}}},
+		{"primary and fallback", []chainOutcome{nl("p/m", 0, "m"), nl("p/f", 1, "f")}, false, [][]chainOutcome{{nl("p/m", 0, "m")}, {nl("p/f", 1, "f")}}},
+		{"direct selector", []chainOutcome{direct, nl("p/m", 0, "m")}, false, [][]chainOutcome{{direct}, {nl("p/m", 0, "m")}}},
+		{"listing 404", []chainOutcome{nl("p/f", 1, "f"), lookup404}, false, [][]chainOutcome{{nl("p/f", 1, "f")}, {lookup404}}},
+		{"two providers", []chainOutcome{nl("p/f", 1, "f"), nl("q/g", 2, "g")}, false, [][]chainOutcome{{nl("p/f", 1, "f")}, {nl("q/g", 2, "g")}}},
+		{"passed and deferred dropped", []chainOutcome{passed, deferred}, false, nil},
+		{"deferred kept", []chainOutcome{passed, deferred}, true, [][]chainOutcome{{deferred}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := groupOutcomes(tt.outs, rf, tt.keepDeferred); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("groups =\n%+v\nwant\n%+v", got, tt.want)
+			}
+		})
+	}
+	// The shared selector's one member names both roles.
+	if got := entryTextOf(outcomeEntry([]chainOutcome{shared}, callerFatal, rf)).fix; got != "in ~/proj/models.json, set a and b to model names p lists, or remove them from the fallback lists" {
+		t.Errorf("shared fix = %q", got)
+	}
+}
+
+// TestOutcomeEntryCopy pins the copy table, one row per cause and caller.
+func TestOutcomeEntryCopy(t *testing.T) {
+	const (
+		cp      = "~/proj/models.json"
+		decl    = `if you know it calls tools, declare "chat", "stream" and "tool_call" for `
+		restart = " in " + cp + ", then restart golem (see docs/golem.md, Capability checks)"
+		pointer = "; or have golem test it: golem models -probe-all, run with the same config and server flags (see docs/golem.md, Capability checks)"
+		fatal   = "Golem does not start."
+	)
+	at := func(sel string, pos, n int, c outcomeCause) chainOutcome {
+		k, _ := parseSelector(sel)
+		return chainOutcome{chain: chainAgent, selector: sel, key: k, position: pos, chainLen: n, cause: c}
+	}
+	roled := func(o chainOutcome, roles ...string) chainOutcome { o.roles = roles; return o }
+	failed := func(sel string, kind lookupKind, op string, status int, ep string) chainOutcome {
+		o := at(sel, 0, 1, outcomeLookupFailed)
+		o.lookup = lookupDetail{kind: kind, operation: op, status: status, endpoint: ep}
+		return o
+	}
+	checkFailed := func(sel string, status int, ep string) chainOutcome {
+		o := failed(sel, lookupHTTP, "tool check", status, ep)
+		o.cause = outcomeCheckFailed
+		return o
+	}
+	list := "model list (GET /v1/models)"
+	rec := func(c outcomeCause) chainOutcome { return chainOutcome{chain: chainRecommend, position: -1, cause: c} }
+	configless := "~/.config/go-llm/models.json"
+	if runtime.GOOS == "darwin" {
+		configless = "~/Library/Application Support/go-llm/models.json"
+	}
+	type facts struct{ loaded, planning, ollama bool }
+	for _, tt := range []struct {
+		name   string
+		group  []chainOutcome
+		caller callerKind
+		facts  facts
+		want   entryText
+	}{
+		{"missing primary", []chainOutcome{roled(at("p/m", 0, 2, outcomeNotListed), "main")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p doesn't list the primary model m", consequence: fatal, fix: "in " + cp + ", set main to a model name p lists"}},
+		{"missing fallback", []chainOutcome{roled(at("p/f", 1, 2, outcomeNotListed), "fb")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p doesn't list fallback model f", consequence: fatal, fix: "in " + cp + ", set fb to model names p lists, or remove them from the fallback lists"}},
+		{"missing fallbacks", []chainOutcome{roled(at("p/f", 1, 3, outcomeNotListed), "fb"), roled(at("p/g", 2, 3, outcomeNotListed), "g1", "g2")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p doesn't list 2 fallback models: f, g", consequence: fatal, fix: "in " + cp + ", set fb, g1 and g2 to model names p lists, or remove them from the fallback lists"}},
+		{"missing direct selector", []chainOutcome{at("p/m", 0, 1, outcomeNotListed)}, callerSwitchRefused, facts{loaded: true},
+			entryText{headline: "p doesn't list the primary model m", consequence: "Golem keeps the current model.", fix: "pick a model name p lists"}},
+		{"no tool call in the agent chain", []chainOutcome{at("p/m", 2, 3, outcomeNoToolCall)}, callerFatal, facts{loaded: true},
+			entryText{headline: "p/m (fallback 2) is recorded as not calling tools", consequence: fatal, fix: decl + "p/m" + restart + pointer}},
+		{"no tool call outside the agent chain", []chainOutcome{at("p/x", 0, 2, outcomeNoToolCall)}, callerFatal, facts{loaded: true},
+			entryText{headline: "p/x (primary) is recorded as not calling tools", consequence: fatal, fix: decl + "p/x" + restart}},
+		{"no tool call explicitly declared", []chainOutcome{at("p/f", 1, 2, outcomeNoToolCall)}, callerFatal, facts{loaded: true},
+			entryText{headline: "p/f (fallback 1) is recorded as not calling tools", consequence: fatal, fix: decl + "p/f" + restart}},
+		{"deferred", []chainOutcome{at("p/f", 1, 2, outcomeDeferred)}, callerSwitchWarned, facts{loaded: true},
+			entryText{headline: "p/f (fallback 1) will be checked before golem first routes to it", consequence: "The chain passed its check; /model shows it."}},
+		{"inconclusive", []chainOutcome{at("p/m", 0, 1, outcomeInconclusive)}, callerSwitchRefused, facts{loaded: true},
+			entryText{headline: "p/m is not confirmed to call tools", reason: "The tool-call check was inconclusive.", consequence: "Golem keeps the current model.", fix: decl + "p/m" + restart + pointer}},
+		{"not checked", []chainOutcome{at("p/m", 0, 1, outcomeNotChecked)}, callerSwitchRefused, facts{loaded: true},
+			entryText{headline: "p/m was not checked", reason: "This run's automatic checks are used up.", consequence: "It may still work; golem keeps the current model.", fix: decl + "p/m" + restart + pointer}},
+		{"not declared", []chainOutcome{at("p/x", 0, 1, outcomeNotDeclared)}, callerRecipeWarned, facts{loaded: true},
+			entryText{headline: "p/x is not declared with chat, stream and tool_call", consequence: "The hinted chain passed its check for this goal.", fix: decl + "p/x" + restart}},
+		{"store unreadable", []chainOutcome{at("p/m", 0, 1, outcomeStoreUnreadable)}, callerRecipeRefused, facts{loaded: true},
+			entryText{headline: "p/m was not checked: the capability store could not be read", consequence: "The recipe's goal does not run; the current model stays.", fix: "run golem again"}},
+		{"unbound", []chainOutcome{at("p/m", 0, 1, outcomeUnbound)}, callerFatal, facts{loaded: true},
+			entryText{headline: "p/m was not checked: p has no evidence binding", consequence: fatal, fix: "check p's base_url in " + cp}},
+		{"unbound with an override", []chainOutcome{at("oc/m", 0, 1, outcomeUnbound)}, callerFatal, facts{loaded: true},
+			entryText{headline: "oc/m was not checked: oc has no evidence binding", consequence: fatal, fix: "fix -base-url"}},
+		{"unbound configless", []chainOutcome{at("p/m", 0, 1, outcomeUnbound)}, callerFatal, facts{},
+			entryText{headline: "p/m was not checked: p has no evidence binding", consequence: fatal, fix: "check p's base_url in " + configless}},
+		{"lookup 401 from an env key", []chainOutcome{failed("oc/m", lookupHTTP, list, 401, "https://oc.example/v1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "oc refused the model list (GET /v1/models) request for oc/m (HTTP 401)", consequence: fatal, fix: "check its api key ($OC_KEY)",
+				detail: "model list (GET /v1/models) at https://oc.example/v1: HTTP 401 Unauthorized"}},
+		{"lookup 403 from a literal key", []chainOutcome{failed("lit/m", lookupHTTP, list, 403, "")}, callerFatal, facts{loaded: true},
+			entryText{headline: "lit refused the model list (GET /v1/models) request for lit/m (HTTP 403)", consequence: fatal, fix: "check its api key (the literal api_key in " + cp + ")",
+				detail: "model list (GET /v1/models): HTTP 403 Forbidden"}},
+		{"lookup 401 keyless", []chainOutcome{failed("p/m", lookupHTTP, list, 401, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p refused the model list (GET /v1/models) request for p/m (HTTP 401)", consequence: fatal, fix: "check its api key in " + cp,
+				detail: "model list (GET /v1/models) at http://127.0.0.1:1: HTTP 401 Unauthorized"}},
+		{"listing 404", []chainOutcome{failed("p/m", lookupHTTP, list, 404, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p has no model list at http://127.0.0.1:1", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
+				detail: "model list (GET /v1/models) at http://127.0.0.1:1: HTTP 404 Not Found"}},
+		{"detail 500", []chainOutcome{failed("p/m", lookupHTTP, "model detail", 500, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p answered the model detail request with HTTP 500", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
+				detail: "model detail at http://127.0.0.1:1: HTTP 500 Internal Server Error"}},
+		{"timeout", []chainOutcome{failed("p/m", lookupTimeout, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p did not answer the model list (GET /v1/models) request in time", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
+				detail: "model list (GET /v1/models) at http://127.0.0.1:1: timed out"}},
+		{"transport with -ollama-url", []chainOutcome{failed("ollama/m", lookupTransport, "model list (GET /api/tags)", 0, "http://127.0.0.1:11434")}, callerFatal, facts{loaded: true, ollama: true},
+			entryText{headline: "ollama could not be reached at http://127.0.0.1:11434", consequence: fatal, fix: "check that ollama is running at http://127.0.0.1:11434, or fix -ollama-url",
+				detail: "model list (GET /api/tags) at http://127.0.0.1:11434: no response"}},
+		{"lookup other", []chainOutcome{failed("p/m", lookupOther, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p's model list (GET /v1/models) for p/m failed", consequence: fatal, fix: "check the server at http://127.0.0.1:1, or run golem again"}},
+		{"providerless lookup", []chainOutcome{{chain: chainAgent, selector: "bare", key: provider.ModelKey{Model: "bare"}, chainLen: 1, cause: outcomeLookupFailed}}, callerFatal, facts{loaded: true},
+			entryText{headline: "no configured provider could look up bare", consequence: fatal, fix: "check that the model servers in " + cp + " are running"}},
+		{"check failed 401", []chainOutcome{checkFailed("oc/m", 401, "https://oc.example/v1")}, callerSwitchRefused, facts{loaded: true},
+			entryText{headline: "oc refused the tool check for oc/m (HTTP 401)", consequence: "Golem keeps the current model.", fix: "check its api key ($OC_KEY)",
+				detail: "tool check at https://oc.example/v1: HTTP 401 Unauthorized"}},
+		{"check failed", []chainOutcome{checkFailed("p/m", 500, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p/m's tool-call check failed", consequence: fatal, fix: "run golem again; if it keeps failing, " + decl + "p/m" + restart + pointer,
+				detail: "tool check at http://127.0.0.1:1: HTTP 500 Internal Server Error"}},
+		{"none confirmed", []chainOutcome{rec(outcomeNoCandidate)}, callerFatal, facts{loaded: true},
+			entryText{headline: "no recommended model could be confirmed to call tools", consequence: fatal, fix: "set defaults.agent in " + cp + " to a role whose model calls tools"}},
+		{"none confirmed for planning", []chainOutcome{rec(outcomeNoCandidate)}, callerFatal, facts{loaded: true, planning: true},
+			entryText{headline: "no recommended model could be confirmed to call tools", consequence: fatal, fix: "set defaults.planning in " + cp + " to a role whose model calls tools"}},
+		{"inventory unavailable", []chainOutcome{rec(outcomeLookupFailed)}, callerFatal, facts{loaded: true},
+			entryText{headline: "model recommendation could not list any models", consequence: fatal, fix: "check that the model servers in " + cp + " are running"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && !tt.facts.loaded {
+				t.Skip("the configless path is per-OS")
+			}
+			rf := copyFacts(t, tt.facts.loaded, tt.facts.planning, tt.facts.ollama)
+			if got := entryTextOf(outcomeEntry(tt.group, tt.caller, rf)); got != tt.want {
+				t.Errorf("entry =\n%+v\nwant\n%+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestAttentionEntriesCleanHostileNames pins that hostile role and model names
+// render escaped on one line, while the machine bytes keep today's text.
+func TestAttentionEntriesCleanHostileNames(t *testing.T) {
+	key := provider.ModelKey{Provider: "p", Model: "m\x1b[31m"}
+	var calls []string
+	reg := ocReg{calls: &calls, errs: map[provider.ModelKey]error{key: notFound857{key}}}
+	warns, outs, err := preflightToolCapable(t.Context(), reg,
+		chainRoute{chain: []string{key.String()}, roles: [][]string{{"evil\nrole\u202e"}}, label: "agent"}, noEndpoints, nil)
+	wantWarn := `agent fallback "p/m\x1b[31m": provider lookup failed: "model \"m\\x1b[31m\" not found on \"p\""`
+	if len(warns) != 1 || warns[0] != wantWarn || err == nil || err.Error() != "golem: tool-capability preflight failed:\n"+wantWarn {
+		t.Fatalf("warnings %q, err %v", warns, err)
+	}
+	groups := groupOutcomes(outs, copyFacts(t, true, false, false), false)
+	if len(groups) != 1 {
+		t.Fatalf("groups = %+v", groups)
+	}
+	e := outcomeEntry(groups[0], callerFatal, copyFacts(t, true, false, false))
+	got := renderCommandResponse(consoleStyle{false, 200}, "golem: ", "", []attentionEntry{e}, false, false)
+	want := `golem: p doesn't list the primary model m\x1b[31m
+   Golem does not start.
+   Fix: in ~/proj/models.json, set evil\nrole\u202e to a model name p lists`
+	if got != want {
+		t.Errorf("rendered:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+// TestUsedUpProgressLine pins the converted progress line, its key cleaned.
+func TestUsedUpProgressLine(t *testing.T) {
+	for _, tt := range []struct {
+		model, want string
+	}{
+		{"b", "capability check: \"lc/b\" not checked: this run's automatic checks are used up\n"},
+		{"be\u0301\u0301\u0301\u0301", "capability check: \"lc/be\u0301\u0301\\\\u0301\\\\u0301\" not checked: this run's automatic checks are used up\n"},
+	} {
+		var out strings.Builder
+		probeProgressPrinter(&out)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "lc", Model: tt.model}, Stage: "budget_exhausted"})
+		if out.String() != tt.want {
+			t.Errorf("line = %q, want %q", out.String(), tt.want)
+		}
+	}
+}
+
+// TestFieldBoundaryCleaning pins that invalid UTF-8 and a mark flood are
+// cleaned inside one keep part, at a headline and in a fix.
+func TestFieldBoundaryCleaning(t *testing.T) {
+	sel := "p/m\xffe\u0301\u0301\u0301"
+	k, _ := parseSelector(sel)
+	o := chainOutcome{chain: chainAgent, selector: sel, key: k, chainLen: 1, cause: outcomeNoToolCall}
+	e := outcomeEntry([]chainOutcome{o}, callerFatal, copyFacts(t, true, false, false))
+	const clean = "p/m\ufffde\u0301\u0301\\u0301"
+	if len(e.headline) == 0 || e.headline[0] != keep(clean) {
+		t.Errorf("headline = %+v; want a whole keep part %q first", e.headline, clean)
+	}
+	found := false
+	for _, p := range e.fix {
+		found = found || p == keep(clean)
+	}
+	if !found {
+		t.Errorf("fix = %+v; want a whole keep part %q", e.fix, clean)
+	}
+}
+
+// TestRouteTimeRefusalProgressLineAlone pins that a route-time use refused by
+// the spent allowance prints the one progress line, and nothing after it.
+func TestRouteTimeRefusalProgressLineAlone(t *testing.T) {
+	srv := newMCServer(t)
+	srv.ids = []string{"a", "b"}
+	srv.reply = rejectChecks("a")
+	e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "a", "b"))
+	var progress strings.Builder
+	b := activatedBundle(t, e, srv, &progress, "a", "b")
+	if _, err := b.Models.ResolveToolCall(t.Context(), provider.ModelKey{Provider: "lc", Model: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	progress.Reset()
+	_, err := b.Router.Route(t.Context(), provider.RoutingRequest{
+		UseCase: "agent", PreferredChain: []string{"lc/b"}, StrictChain: true,
+		RequiredCaps: agent.ModelCallCapabilities(true),
+	})
+	if err == nil {
+		t.Fatal("route passed an unchecked model")
+	}
+	if got := progress.String(); got != "capability check: \"lc/b\" not checked: this run's automatic checks are used up\n" {
+		t.Errorf("progress = %q; want the one line", got)
+	}
+}
+
+// TestModelSwitchCarriesOutcomes pins that a successful switch carries a
+// failed fallback's outcome, with its roles.
+func TestModelSwitchCarriesOutcomes(t *testing.T) {
+	fx := newModelSwitchFixture(t, "")
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		route := providerbootstrap.PlannedRoute{UseCase: modelSetUseCase,
+			Chain: []string{"primary/agent-model", "primary/missing-model"}, Roles: [][]string{{"agent"}, {"gone"}}}
+		sw, _, err := prepareModelRoute(t.Context(), sess, route, "agent", selectorRole)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sw.warnings) != 1 || len(sw.outcomes) != 2 {
+			t.Fatalf("warnings %q outcomes %+v", sw.warnings, sw.outcomes)
+		}
+		o := sw.outcomes[1]
+		if o.cause != outcomeNotListed || o.position != 1 || o.chainLen != 2 || !reflect.DeepEqual(o.roles, []string{"gone"}) {
+			t.Errorf("fallback outcome = %+v", o)
+		}
+	})
+}
