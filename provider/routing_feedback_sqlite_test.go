@@ -14,6 +14,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
@@ -280,7 +281,11 @@ func TestOpenSQLiteFeedbackStoreWaitsForLockedWALFile(t *testing.T) {
 // file (#680).
 func TestOpenSQLiteFeedbackStoreRejectsURIFragment(t *testing.T) {
 	dir := t.TempDir()
-	store, err := OpenSQLiteFeedbackStore(context.Background(), "file:"+filepath.ToSlash(dir)+"/f.db#frag", SQLiteFeedbackStoreConfig{})
+	u, err := sqlitedsn.FileURL(filepath.Join(dir, "f.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenSQLiteFeedbackStore(context.Background(), u.String()+"#frag", SQLiteFeedbackStoreConfig{})
 	if err == nil {
 		_ = store.Close()
 		t.Fatal("OpenSQLiteFeedbackStore accepted a URI fragment")
@@ -288,7 +293,11 @@ func TestOpenSQLiteFeedbackStoreRejectsURIFragment(t *testing.T) {
 	if !strings.Contains(err.Error(), "has a fragment") {
 		t.Errorf("OpenSQLiteFeedbackStore error = %v, want a \"has a fragment\" error", err)
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
 		t.Errorf("refused open left %d entries in %s, first %q", len(entries), dir, entries[0].Name())
 	}
 }

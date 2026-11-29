@@ -1772,7 +1772,11 @@ func TestProbeVectorSpaces_threeKnown_returnsBookends(t *testing.T) {
 // file (#680).
 func TestNewSQLiteStoreRejectsURIFragment(t *testing.T) {
 	dir := t.TempDir()
-	store, err := NewSQLiteStore("file:" + filepath.ToSlash(dir) + "/r.db#frag")
+	u, err := sqlitedsn.FileURL(filepath.Join(dir, "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewSQLiteStore(u.String() + "#frag")
 	if err == nil {
 		_ = store.Close()
 		t.Fatal("NewSQLiteStore accepted a URI fragment")
@@ -1780,7 +1784,11 @@ func TestNewSQLiteStoreRejectsURIFragment(t *testing.T) {
 	if !strings.Contains(err.Error(), "has a fragment") {
 		t.Errorf("NewSQLiteStore error = %v, want a \"has a fragment\" error", err)
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
 		t.Errorf("refused open left %d entries in %s, first %q", len(entries), dir, entries[0].Name())
 	}
 }
@@ -1814,7 +1822,11 @@ func TestOpenSQLiteStoreReadOnlyRejectsURIFragment(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err := OpenSQLiteStoreReadOnly("file:" + filepath.ToSlash(dir) + "/r.db#frag")
+	u, err := sqlitedsn.FileURL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenSQLiteStoreReadOnly(u.String() + "#frag")
 	if err == nil {
 		_ = store.Close()
 		t.Fatal("OpenSQLiteStoreReadOnly accepted a URI fragment")
