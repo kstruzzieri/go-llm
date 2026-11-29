@@ -837,9 +837,17 @@ func TestModelSetParksTheLoopUntilResolutionFinishes(t *testing.T) {
 		if n := src.goalReads.Load(); n != 1 {
 			t.Errorf("ReadGoal calls while the resolution is parked = %d, want 1", n)
 		}
+		interrupted := time.Now()
 		interrupts <- struct{}{}
 		if err := <-done; err != nil {
 			t.Fatalf("runREPL: %v", err)
+		}
+		// Well inside the provider's 5s timeout, with the listing still parked:
+		// the interrupt reached the in-flight resolution, which is what
+		// interruptContext's scope (and its watcher join before the next
+		// prompt) exists to do.
+		if d := time.Since(interrupted); d > 4*time.Second {
+			t.Errorf("the REPL took %v after the interrupt; the resolution waited for a timeout", d)
 		}
 		fx.alt.release()
 
@@ -848,10 +856,7 @@ func TestModelSetParksTheLoopUntilResolutionFinishes(t *testing.T) {
 		if got := snapshotModelTuple(sess).withoutTurnState(); !reflect.DeepEqual(before, got) {
 			t.Errorf("cancelled switch mutated session state:\nbefore %+v\nafter  %+v", before, got)
 		}
-		// "context canceled", not a transport timeout: the interrupt reached
-		// the in-flight resolution, which is what interruptContext's scope
-		// (and its watcher join before the next prompt) exists to do.
-		if !strings.Contains(out.String(), "model unchanged:") || !strings.Contains(out.String(), "context canceled") {
+		if !strings.Contains(out.String(), "model unchanged: the check was interrupted. Golem keeps the current model.\n") {
 			t.Errorf("cancelled switch did not report an interrupted rollback:\n%s", out.String())
 		}
 		if got := src.goals(); !reflect.DeepEqual(got, []string{"test prompt"}) {
@@ -2324,8 +2329,8 @@ func TestHostileNamesInWriters(t *testing.T) {
 	}
 }
 
-// TestRefusalTextCancelled: an interrupt must not unescape a denial, and must
-// still keep today's line for a cancelled check's outcomes.
+// TestRefusalTextCancelled: an interrupt must not unescape a denial, and a
+// cancelled check says it was interrupted, never an earlier server's text.
 func TestRefusalTextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -2335,9 +2340,24 @@ func TestRefusalTextCancelled(t *testing.T) {
 	if strings.Contains(got, "\u202e") || !strings.Contains(got, `cl\u202eoud`) {
 		t.Errorf("cancelled denial not escaped: %q", got)
 	}
-	oe := &preflightOutcomeError{err: errors.New("frozen machine text"), outcomes: []chainOutcome{{chainLen: 1, cause: outcomeNotListed}}}
-	if got, want := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, oe), "model unchanged: "+runFailureMessage("", oe)+"\n"; got != want {
-		t.Errorf("cancelled outcomes = %q, want today's line %q", got, want)
+	oe := &preflightOutcomeError{err: errors.New(`tool-capability probe failed: "500 Internal Server Error: MARKBODY"`), outcomes: []chainOutcome{
+		{chainLen: 2, cause: outcomeCheckFailed}, {chainLen: 2, position: 1, cause: outcomeNotChecked},
+	}}
+	for _, tc := range []struct {
+		name, got, want string
+	}{
+		{"model set", refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, oe),
+			"model unchanged: the check was interrupted. Golem keeps the current model.\n"},
+		{"recipe", refusalText(ctx, sess, "recipes: ", "summary", callerRecipeRefused, &recipeHintRefusedError{err: oe}),
+			"recipes: the check was interrupted. The recipe's goal does not run; the current model stays.\n"},
+	} {
+		if tc.got != tc.want || strings.Contains(tc.got, "MARKBODY") {
+			t.Errorf("%s: cancelled outcomes = %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	unshown := &preflightOutcomeError{err: fmt.Errorf("the question %w", errConsentNotShown), outcomes: oe.outcomes}
+	if got, want := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, unshown), "model unchanged: the question could not be shown\n"; got != want {
+		t.Errorf("consent not shown = %q, want %q", got, want)
 	}
 }
 
