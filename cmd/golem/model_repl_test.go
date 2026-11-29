@@ -2076,6 +2076,7 @@ func TestModelSetRefusedNotCheckedRepairs(t *testing.T) {
 				plain, other := provider.ModelKey{Provider: "primary", Model: "plain-model"}, provider.ModelKey{Provider: "primary", Model: "other-model"}
 				sess.selection.models = fakeReg{byKey: map[provider.ModelKey]provider.Capability{plain: provider.CapChat | provider.CapStream, other: provider.CapChat | provider.CapStream}}
 				sess.selection.resolver = &fakeToolResolver{errs: map[provider.ModelKey]error{plain: spent, other: spent}}
+				sess.selection.readsSaved = true // as a session with checks on and its store on disk
 				cfgPath := "~/models.json"
 				if tc.configless {
 					sess.configLoaded = false

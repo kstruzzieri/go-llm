@@ -1399,9 +1399,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var evidenceLog fingerprint.EvidenceStore
 	var profileStore fingerprint.Store
 	capStoreWarn := ""
+	capStatus := fingerprint.StoreDisabled
 	if !f.noCapProbe || f.inputCeiling <= 0 {
 		capHandle, warning := openCapProbeStore(ctx, os.Getenv, root)
 		if capHandle != nil {
+			capStatus = capHandle.Status()
 			profileStore = capHandle.Profiles()
 			if !f.noCapProbe {
 				evidenceLog = capHandle.Log()
@@ -1451,7 +1453,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	repairs := func() repairFacts {
 		return newRepairFacts(bundle.Config, origin, loaded, repairRun{
-			planning: f.goalSet, ollamaOverride: f.ollamaURL != "", readsSaved: resolver != nil,
+			planning: f.goalSet, ollamaOverride: f.ollamaURL != "", readsSaved: readsSavedAnswers(resolver, capStatus),
 			probeAllElsewhere: probeAllElsewhere(cfg, backendRes.providerKey),
 		}, resolveEndpoint)
 	}
@@ -2200,6 +2202,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			router:          bundle.Router,
 			resolveEndpoint: resolveEndpoint,
 			resolver:        resolver,
+			readsSaved:      readsSavedAnswers(resolver, capStatus),
 			planOpts:        planOpts,
 			flags:           f,
 			orchVerifier:    orchVerifier,

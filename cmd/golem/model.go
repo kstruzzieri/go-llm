@@ -221,6 +221,7 @@ type modelSelection struct {
 	router          *provider.Router
 	resolveEndpoint endpointResolver
 	resolver        toolCallResolver // nil under -no-cap-probe: no active probing
+	readsSaved      bool             // readsSavedAnswers at startup: -probe-all's saved answer reaches a later run
 	planOpts        providerbootstrap.PlanOptions
 	flags           flags
 	orchVerifier    agent.Verifier // the REPL's VerifierSlot (#576), or nil outside the REPL

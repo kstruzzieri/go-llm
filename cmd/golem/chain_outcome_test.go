@@ -1365,6 +1365,28 @@ func TestProbeAllPointerOnlyWhereItHelps(t *testing.T) {
 	}
 }
 
+// TestReadsSavedAnswers pins when a run reads answers -probe-all saves: it
+// checks capabilities (a resolver) and its store is on disk. A memory-only
+// store keeps -probe-all's answer only until that command exits.
+func TestReadsSavedAnswers(t *testing.T) {
+	res := &fakeToolResolver{}
+	for _, tt := range []struct {
+		name     string
+		resolver toolCallResolver
+		status   fingerprint.StoreStatus
+		want     bool
+	}{
+		{"durable store", res, fingerprint.StoreFile, true},
+		{"memory-only store", res, fingerprint.StoreMemoryOnly, false},
+		{"disabled store", res, fingerprint.StoreDisabled, false},
+		{"-no-cap-probe", nil, fingerprint.StoreFile, false},
+	} {
+		if got := readsSavedAnswers(tt.resolver, tt.status); got != tt.want {
+			t.Errorf("%s: readsSavedAnswers = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
 // TestProbeAllElsewhere pins which providers golem models -probe-all reaches
 // at another endpoint: -base-url (or discovery) went to this run's route's
 // provider, while golem models sends it to the agent route's.

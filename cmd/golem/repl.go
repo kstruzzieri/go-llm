@@ -224,7 +224,7 @@ func (s *replSession) repairFacts() repairFacts {
 	// A REPL routes the agent route, which golem models -probe-all reaches
 	// with the same server flags: nothing is elsewhere.
 	return newRepairFacts(cfg, s.configOrigin, s.configLoaded, repairRun{
-		planning: f.goalSet, ollamaOverride: f.ollamaURL != "", readsSaved: s.selection.resolver != nil,
+		planning: f.goalSet, ollamaOverride: f.ollamaURL != "", readsSaved: s.selection.readsSaved,
 	}, s.selection.resolveEndpoint)
 }
 

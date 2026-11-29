@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -256,7 +257,7 @@ type repairFacts struct {
 type repairRun struct {
 	planning       bool // a -goal run: the repair names defaults.planning
 	ollamaOverride bool // -ollama-url was passed
-	readsSaved     bool // capability answers are read from the store (a resolver, not -no-cap-probe)
+	readsSaved     bool // readsSavedAnswers: a resolver and a store on disk
 	// probeAllElsewhere are the providers golem models -probe-all would reach
 	// at another endpoint than this run (probeAllElsewhere).
 	probeAllElsewhere []string
@@ -320,6 +321,14 @@ func (rf repairFacts) probeAllPointer(o chainOutcome) bool {
 	}
 	return rf.readsSaved && !slices.Contains(rf.probeAllElsewhere, o.key.Provider) &&
 		rf.inAgentChain != nil && rf.inAgentChain(o.key) && (rf.explicitCapsFor == nil || !rf.explicitCapsFor(o.key))
+}
+
+// readsSavedAnswers says a run reads the answers golem models -probe-all
+// saves: it checks capabilities (a resolver, so not -no-cap-probe) and its
+// capability store is on disk. A memory-only store would keep -probe-all's
+// answer only until that command exits.
+func readsSavedAnswers(resolver toolCallResolver, status fingerprint.StoreStatus) bool {
+	return resolver != nil && status == fingerprint.StoreFile
 }
 
 // probeAllElsewhere names the providers golem models -probe-all would reach
