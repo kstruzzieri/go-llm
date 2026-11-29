@@ -2579,6 +2579,33 @@ func TestConfiglessFatalNamesEndpointAndFlag(t *testing.T) {
 	}
 }
 
+// TestGoalBaseURLKeepsProbeAllOff runs main for a -goal whose -base-url goes
+// to the planning primary's provider b, which golem models would not send it
+// to (it targets the agent route's provider a). b's model is also an agent
+// fallback, undeclared, and its check is inconclusive: the repair must not
+// suggest golem models -probe-all, which would check b at its configured URL.
+func TestGoalBaseURLKeepsProbeAllOff(t *testing.T) {
+	ma := newMock857(t, "am")
+	mb := newMock857(t, "bm")
+	mb.probe = func(w http.ResponseWriter, _ *http.Request) { // answers in words, never with the tool
+		_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"no tools here"}}]}`+"\n\n"+
+			`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\n"+
+			`data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":4,"total_tokens":44}}`+"\n\ndata: [DONE]\n\n")
+	}
+	cfg := cfg857(t, prov857("a", ma.URL)+","+prov857("b", mb.URL),
+		`"agent":{"name":"am","provider":"a","type":"dense","context_window":32768,"capabilities":`+full857+`,"fallbacks":["planb"]},`+
+			model857("planb", "bm", "b", ""),
+		`"agent":"agent","planning":"planb"`)
+	exit, _, stderr := runMainOutputs(t, "-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-session", "-no-memory", "-no-rag",
+		"-no-project-context", "-base-url", mb.URL, "-goal", "plan it")
+	if !strings.Contains(stderr, "b/bm is not confirmed to call tools") {
+		t.Fatalf("exit %d, stderr =\n%s\nwant the inconclusive entry for b/bm", exit, stderr)
+	}
+	if strings.Contains(stderr, "golem models -probe-all") {
+		t.Errorf("the repair suggests golem models -probe-all, which would check b elsewhere:\n%s", stderr)
+	}
+}
+
 // TestFatalPreflightKeepsLegacyWarnings pins a backend warning folded into a
 // fatal preflight: today's "golem: <warning>" line, then the summary.
 func TestFatalPreflightKeepsLegacyWarnings(t *testing.T) {
