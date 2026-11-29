@@ -915,20 +915,29 @@ func cliFailureLine(err error) string {
 	return msg
 }
 
+// escapedFailureLine is the one-line text of an error that can name untrusted
+// values (a destination denial, a consent surface that could not be shown):
+// joined causes are joined with "; " before displayField, so a line break
+// prints neither raw nor as a literal \n. Only the text changes, never err.
+func escapedFailureLine(err error) string {
+	return displayField(strings.ReplaceAll(runFailureMessage("", err), "\n", "; "))
+}
+
 // fatalLine is main's final human text for err, newline included. A consent
-// surface that could not be shown keeps today's line, joined causes and all.
-// A failed chain check is drawn from its outcomes, and a destination denial,
-// a subcommand's included, keeps its text, escaped. Anything else is today's
-// line. Only the text changes, never err.
+// surface that could not be shown keeps today's line, joined causes and all,
+// escaped. A failed chain check is drawn from its outcomes, and a destination
+// denial, a subcommand's included, keeps its text, escaped. Anything else is
+// today's line. Only the text changes, never err.
 func fatalLine(err error) string {
-	if !errors.Is(err, errConsentNotShown) {
-		if oe, ok := preflightOutcomesOf(err); ok {
-			return renderFatalPreflight(oe)
-		}
-		var denied *provider.DestinationDeniedError
-		if errors.As(err, &denied) {
-			return "golem: " + displayField(cliFailureLine(err)) + "\n"
-		}
+	if errors.Is(err, errConsentNotShown) {
+		return "golem: " + escapedFailureLine(err) + "\n"
+	}
+	if oe, ok := preflightOutcomesOf(err); ok {
+		return renderFatalPreflight(oe)
+	}
+	var denied *provider.DestinationDeniedError
+	if errors.As(err, &denied) {
+		return "golem: " + displayField(cliFailureLine(err)) + "\n"
 	}
 	return "golem: " + cliFailureLine(err) + "\n"
 }

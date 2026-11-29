@@ -2195,8 +2195,8 @@ func TestSwitchOutcomesShapes(t *testing.T) {
 
 // TestConsentNotShownBeatsDenial: a /model set whose consent section fails to
 // write wraps a denial and errConsentNotShown. The consent path wins at the
-// REPL line and at main's final line: today's bytes, with no escaping, which
-// the tab in the closed writer's name would reveal. The REPL ends before the
+// REPL line and at main's final line: today's text on one line, escaped, so
+// the tab in the closed writer's name prints as \t. The REPL ends before the
 // typed-ahead answer or goal is read.
 func TestConsentNotShownBeatsDenial(t *testing.T) {
 	fx := newModelSwitchFixture(t, remoteModelURL)
@@ -2215,16 +2215,14 @@ func TestConsentNotShownBeatsDenial(t *testing.T) {
 		if !errors.As(err, &denied) || !strings.Contains(err.Error(), "\t") {
 			t.Fatalf("err = %v, want a denial whose text carries the tab", err)
 		}
-		if got, want := out.String(), "model unchanged: "+err.Error()+"\n"; got != want {
-			t.Errorf("REPL output =\n%q\nwant today's line\n%q", got, want)
+		escaped := strings.ReplaceAll(err.Error(), "\t", `\t`)
+		if got, want := out.String(), "model unchanged: "+escaped+"\n"; got != want {
+			t.Errorf("REPL output =\n%q\nwant today's line, escaped\n%q", got, want)
 		}
 		joined := discardIfConsentNotShown(err, closed, func(int) bool { return true }, func(*os.File) error {
 			return errors.New("tcflush:\tinput/output error")
 		})
-		want := strings.ReplaceAll(err.Error()+"\ntyped-ahead input could not be discarded and may reach the shell: tcflush:\tinput/output error", "\n", "; ")
-		if got := cliFailureLine(joined); got != want {
-			t.Errorf("cliFailureLine =\n%q\nwant\n%q", got, want)
-		}
+		want := escaped + `; typed-ahead input could not be discarded and may reach the shell: tcflush:\tinput/output error`
 		if got := fatalLine(joined); got != "golem: "+want+"\n" {
 			t.Errorf("main's final line =\n%q\nwant\n%q", got, "golem: "+want+"\n")
 		}
@@ -2326,6 +2324,42 @@ func TestHostileNamesInWriters(t *testing.T) {
 				t.Errorf("%s carries raw %q:\n%q", tc.name, raw, tc.got)
 			}
 		}
+	}
+}
+
+// TestConsentNotShownDenialEscaped pins that a denial inside a consent
+// surface that could not be shown comes out escaped at every writer. A
+// destination refuses a control rune in its provider key, so the REPL's
+// admission path is driven with a bidi override; the other writers take an
+// ESC/OSC sequence.
+func TestConsentNotShownDenialEscaped(t *testing.T) {
+	denied := &provider.DestinationDeniedError{Provider: "cl\x1b]0;pwn\x07oud", Purpose: "agent"}
+	err := fmt.Errorf("%w; the model-server section %w: %w", denied, errConsentNotShown, errors.New("section write failed"))
+	const want = `provider: destination provider cl\x1b]0;pwn\aoud not admitted for agent; the model-server section could not be shown: section write failed`
+	for _, tc := range []struct{ name, got, want string }{
+		{"main", fatalLine(err), "golem: " + want + "\n"},
+		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s =\n%q\nwant\n%q", tc.name, tc.got, tc.want)
+		}
+	}
+
+	adm, aerr := newDestinationAdmission(destinationAdmissionConfig{
+		Gate: provider.NewDestinationGate(), Interactive: true, PromptYN: (&fakePrompt{answer: true}).ask, Out: failWriter{},
+		Edges: []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cl\u202eoud", "https://x.invalid/v1")}},
+	})
+	if aerr != nil {
+		t.Fatal(aerr)
+	}
+	adm.setReplOut(failWriter{})
+	var out strings.Builder
+	src := &countingModelSource{inner: newScannerSource(strings.NewReader("hello\n"), io.Discard)}
+	if err := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); !errors.Is(err, errConsentNotShown) {
+		t.Fatalf("runREPL = %v, want the consent surface not shown", err)
+	}
+	if got, want := out.String(), `destination admission: provider: destination cl\u202eoud/https://x.invalid/v1 not admitted for agent; the model-server section could not be shown: section write failed`+"\n"; got != want {
+		t.Errorf("destination admission =\n%q\nwant\n%q", got, want)
 	}
 }
 

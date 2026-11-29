@@ -294,7 +294,7 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 				var denied *provider.DestinationDeniedError
 				switch {
 				case errors.Is(err, errConsentNotShown):
-					_, _ = fmt.Fprintf(out, "destination admission: %v\n", err)
+					_, _ = fmt.Fprintf(out, "destination admission: %s\n", escapedFailureLine(err))
 					return err
 				case errors.As(err, &denied):
 					_, _ = fmt.Fprintf(out, "destination admission: %s\n", displayField(err.Error()))
