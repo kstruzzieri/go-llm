@@ -70,6 +70,7 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv(dataHomeChosenEnv, "1"); err != nil {
 		panic(err)
 	}
+	isolateTestHome(filepath.Join(dir, "home"))
 	// A race-built child sleeps 1s at exit (GORACE atexit_sleep_ms), and these
 	// tests start over a hundred of them. Children inherit this; races are still
 	// reported while they run, and this process keeps its own exit sleep.
@@ -79,6 +80,64 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+// TestHomeIsUnderTempDir pins that an in-process run, or a child inheriting
+// this process's environment, finds no developer home: HOME and
+// XDG_CONFIG_HOME on POSIX, USERPROFILE, APPDATA and LOCALAPPDATA on Windows
+// all point under TestMain's temp dir, while go keeps its own caches.
+func TestHomeIsUnderTempDir(t *testing.T) {
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"} {
+		v := os.Getenv(name)
+		if rel, err := filepath.Rel(testDataHome, v); v == "" || err != nil || !filepath.IsLocal(rel) {
+			t.Errorf("%s = %q; want it under %q", name, v, testDataHome)
+		}
+	}
+	for _, name := range []string{"GOCACHE", "GOPATH"} {
+		if v := os.Getenv(name); strings.HasPrefix(v, testDataHome) {
+			t.Errorf("%s = %q moved with the test home; go would lose its caches", name, v)
+		}
+	}
+	for _, f := range []func() (string, error){os.UserHomeDir, os.UserConfigDir} {
+		if d, err := f(); err != nil || !strings.HasPrefix(d, testDataHome) {
+			t.Errorf("user dir = %q, %v; want it under %q", d, err, testDataHome)
+		}
+	}
+}
+
+// isolateTestHome points the test process's home at home, so an in-process
+// run, and every child inheriting this environment, reads no developer
+// config, recipes or consultants: HOME and XDG_CONFIG_HOME on POSIX,
+// USERPROFILE, APPDATA and LOCALAPPDATA on Windows. go keeps its caches and
+// settings: GOCACHE, GOPATH and GOENV are pinned first to where they were. A
+// test that wants a home of its own sets it with t.Setenv.
+func isolateTestHome(home string) {
+	pinned := map[string]func() (string, error){
+		"GOCACHE": func() (string, error) { d, err := os.UserCacheDir(); return filepath.Join(d, "go-build"), err },
+		"GOPATH":  func() (string, error) { d, err := os.UserHomeDir(); return filepath.Join(d, "go"), err },
+		"GOENV":   func() (string, error) { d, err := os.UserConfigDir(); return filepath.Join(d, "go", "env"), err },
+	}
+	for name, dflt := range pinned {
+		if _, set := os.LookupEnv(name); set {
+			continue
+		}
+		if v, err := dflt(); err == nil {
+			if err := os.Setenv(name, v); err != nil {
+				panic(err)
+			}
+		}
+	}
+	for name, v := range map[string]string{
+		"HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"APPDATA": filepath.Join(home, "AppData", "Roaming"), "LOCALAPPDATA": filepath.Join(home, "AppData", "Local"),
+	} {
+		if err := os.MkdirAll(v, 0o700); err != nil {
+			panic(err)
+		}
+		if err := os.Setenv(name, v); err != nil {
+			panic(err)
+		}
+	}
 }
 
 func TestDataHomeIsUnderTempDir(t *testing.T) {

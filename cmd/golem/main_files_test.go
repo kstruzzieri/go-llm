@@ -15,9 +15,10 @@ import (
 // runGolemMainFiles runs main() in a child process, as runGolemMain does, but
 // with the caller's three files as stdin, stdout and stderr (a PTY slave or a
 // pipe end works as well as a regular file) and extra environment entries. The
-// child gets isolated HOME, XDG_CONFIG_HOME and XDG_DATA_HOME directories under
-// t.TempDir(), and no GO_LLM_BASE_URL or GO_LLM_CONFIG, so no real config or
-// data directory is read. It waits for the child and returns its exit code.
+// child gets an isolated home under t.TempDir() (HOME, XDG_CONFIG_HOME and
+// XDG_DATA_HOME, and USERPROFILE, APPDATA and LOCALAPPDATA for Windows), and
+// no GO_LLM_BASE_URL or GO_LLM_CONFIG, so no real config or data directory is
+// read. It waits for the child and returns its exit code.
 func runGolemMainFiles(t *testing.T, stdin, stdout, stderr *os.File, env []string, args ...string) (exit int) {
 	t.Helper()
 	if stdin == nil || stdout == nil || stderr == nil {
@@ -30,16 +31,19 @@ func runGolemMainFiles(t *testing.T, stdin, stdout, stderr *os.File, env []strin
 	home := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestGolemMainArgsHelper$")
 	for _, kv := range os.Environ() {
-		switch {
-		case strings.HasPrefix(kv, "HOME="), strings.HasPrefix(kv, "XDG_CONFIG_HOME="),
-			strings.HasPrefix(kv, "XDG_DATA_HOME="), strings.HasPrefix(kv, "GO_LLM_BASE_URL="),
-			strings.HasPrefix(kv, "GO_LLM_CONFIG="), strings.HasPrefix(kv, "GOLEM_MAIN_ARGS="):
+		name, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(name) { // Windows names are case-insensitive
+		case "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+			"GO_LLM_BASE_URL", "GO_LLM_CONFIG", "GOLEM_MAIN_ARGS":
 		default:
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
 	cmd.Env = append(cmd.Env,
 		"HOME="+home,
+		"USERPROFILE="+home,
+		"APPDATA="+filepath.Join(home, "AppData", "Roaming"),
+		"LOCALAPPDATA="+filepath.Join(home, "AppData", "Local"),
 		"XDG_CONFIG_HOME="+filepath.Join(home, "config"),
 		"XDG_DATA_HOME="+filepath.Join(home, "data"),
 		"GOLEM_MAIN_ARGS="+string(raw))
