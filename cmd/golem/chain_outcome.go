@@ -146,6 +146,11 @@ func classifyLookup(err error) (lookupKind, int) {
 	case errors.As(err, &verify), errors.As(err, &record), errors.As(err, &unknown), errors.As(err, &host), errors.As(err, &invalid):
 		return lookupCertificate, 0
 	}
+	// golem's own refusals (a denied destination, a refused redirect, an
+	// invalid one) arrive inside *url.Error but are not the network's.
+	if errors.Is(err, provider.ErrDestinationDenied) || errors.Is(err, provider.ErrDestinationInvalid) {
+		return lookupOther, 0
+	}
 	var oe *net.OpError
 	var ue *url.Error
 	if errors.As(err, &oe) || errors.As(err, &ue) {
@@ -170,11 +175,16 @@ func viaProxy(err error) bool {
 // proxiedKind rewords a request that failed with no kind of its own (no
 // answer, no answer in time, or a CONNECT the proxy refused, which net/http
 // reports only as text) as the proxy's failure when proxy sends requests for
-// baseURL through one. Production passes http.ProxyFromEnvironment, the
-// function the remote transports use; loopback transports strip the proxy,
-// and ProxyFromEnvironment never proxies a loopback host either.
+// baseURL through one. The endpoint's proxy is http.ProxyFromEnvironment in
+// production, what a remote destination's transport uses. A local
+// destination's transport strips the proxy (its canonical host decides, so
+// "Localhost" too, which ProxyFromEnvironment alone would proxy), and a
+// base_url golem refuses is never dialed: neither is worded as the proxy's.
 func proxiedKind(kind lookupKind, baseURL string, proxy func(*http.Request) (*url.URL, error)) lookupKind {
 	if (kind != lookupTransport && kind != lookupTimeout) || baseURL == "" || proxy == nil {
+		return kind
+	}
+	if _, local, err := provider.CanonicalEndpoint(baseURL); err != nil || local {
 		return kind
 	}
 	req, err := http.NewRequest(http.MethodGet, baseURL, nil)
@@ -203,7 +213,7 @@ func lookupDetailFor(resolve endpointResolver, prov, op string, err error) looku
 	}
 	d.kind, d.status = classifyLookup(err)
 	if ok {
-		d.kind = proxiedKind(d.kind, ep.BaseURL, http.ProxyFromEnvironment)
+		d.kind = proxiedKind(d.kind, ep.BaseURL, ep.Proxy)
 	}
 	return d
 }

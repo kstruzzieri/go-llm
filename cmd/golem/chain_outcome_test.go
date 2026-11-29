@@ -339,6 +339,14 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 		{"proxy port closed", func(t *testing.T) error {
 			return get(t, via(strings.TrimSuffix(closed, "/v1/models")), "http://127.0.0.1:1/v1/models")
 		}, lookupProxy},
+		// golem's own refusals, a denied destination or a refused redirect,
+		// arrive inside *url.Error: they are not the network's.
+		{"destination denied", func(*testing.T) error {
+			return &url.Error{Op: "Get", URL: "https://api.example/v1/models", Err: &provider.DestinationDeniedError{Provider: "oc", Purpose: "agent"}}
+		}, lookupOther},
+		{"redirect refused", func(*testing.T) error {
+			return &url.Error{Op: "Get", URL: "https://api.example/v1/models", Err: fmt.Errorf("%w: redirect refused by destination guard", provider.ErrDestinationDenied)}
+		}, lookupOther},
 		{"proxy dial timed out", func(*testing.T) error {
 			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &net.OpError{Op: "dial", Net: "tcp", Err: timeoutErr{}}}}
 		}, lookupProxy},
@@ -424,9 +432,35 @@ func TestProxiedEndpointIsTheProxysFailure(t *testing.T) {
 		{"refused is the server's own", lookupRefused, "https://api.example/v1", through, lookupRefused},
 		{"an HTTP answer is the server's own", lookupHTTP, "https://api.example/v1", through, lookupHTTP},
 		{"no endpoint", lookupTransport, "", through, lookupTransport},
+		// Production strips the proxy for a local destination (canonical,
+		// lowercased host); Go's own exemption is the exact "localhost" only.
+		{"capitalized loopback host", lookupTimeout, "http://Localhost:8080", through, lookupTimeout},
+		{"loopback address", lookupTransport, "http://127.0.0.1:8080", through, lookupTransport},
+		{"an endpoint golem refuses", lookupTransport, "ftp://api.example/v1", through, lookupTransport},
 	} {
 		if got := proxiedKind(tt.kind, tt.endpoint, tt.proxy); got != tt.want {
 			t.Errorf("%s: proxiedKind = %d, want %d", tt.name, got, tt.want)
+		}
+	}
+}
+
+// TestLookupDetailUsesTheEndpointsProxy pins the wiring: a failed lookup's
+// kind is decided with the proxy func its endpoint carries, so a remote
+// endpoint sent through a proxy is the proxy's failure and a loopback one,
+// whose transport strips the proxy, keeps its kind.
+func TestLookupDetailUsesTheEndpointsProxy(t *testing.T) {
+	through := func(*http.Request) (*url.URL, error) {
+		return &url.URL{Scheme: "http", Host: "proxy.example:3128"}, nil
+	}
+	resolve := fixedEndpoints(map[string]preflightEndpoint{
+		"remote": {BaseURL: "https://api.example/v1", ModelsPath: "/v1/models", Proxy: through},
+		"local":  {BaseURL: "http://Localhost:8080", ModelsPath: "/v1/models", Proxy: through},
+	})
+	noAnswer := &url.Error{Op: "Get", URL: "https://api.example/v1/models", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}}
+	for prov, want := range map[string]lookupKind{"remote": lookupProxy, "local": lookupTransport} {
+		o := lookupOutcome(chainOutcome{selector: prov + "/m", key: provider.ModelKey{Provider: prov, Model: "m"}, chainLen: 1}, resolve, noAnswer)
+		if o.cause != outcomeLookupFailed || o.lookup.kind != want {
+			t.Errorf("%s: lookup = %+v, want kind %d", prov, o.lookup, want)
 		}
 	}
 }

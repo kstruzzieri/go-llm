@@ -148,6 +148,9 @@ type preflightEndpoint struct {
 	BaseURL    string // provider base_url from config ("" if unknown)
 	ModelsPath string // "/v1/models" (openai-compat) or "/api/tags" (ollama)
 	Source     string // explicit override source ("-base-url"/"GO_LLM_BASE_URL"); "" for config-sourced URLs
+	// Proxy is the proxy func the provider's transport would use for a
+	// remote destination (http.ProxyFromEnvironment); nil names none.
+	Proxy func(*http.Request) (*url.URL, error)
 }
 
 // endpointResolver maps a provider name to its discovery endpoint. It returns
@@ -247,7 +250,7 @@ func newPreflightEndpointResolver(cfg *config.Config, ollamaURLOverride, ocSourc
 		if apiFormat == "openai-compat" {
 			path = "/v1/models"
 		}
-		ep := preflightEndpoint{BaseURL: pc.BaseURL, ModelsPath: path}
+		ep := preflightEndpoint{BaseURL: pc.BaseURL, ModelsPath: path, Proxy: http.ProxyFromEnvironment}
 		if name == ocSourceProvider && ocSource != "" {
 			ep.Source = ocSource
 		}
