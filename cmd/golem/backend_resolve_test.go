@@ -725,7 +725,10 @@ func TestRejectedOverrideMessages(t *testing.T) {
 		{"http://127.0.0.1:1/?k=SECRETQ", queryOrFragment},
 		{"http://127.0.0.1:1/#SECRETF", queryOrFragment},
 		{"http://127.0.0.1:1/v1", `golem: -base-url: pass the server root without the /v1 suffix (the client appends API paths): got "http://127.0.0.1:1/v1"`},
-		{"SECRETBAD::", `golem: -base-url: URL "<invalid base_url>" must include scheme and host (server root, e.g. http://127.0.0.1:8081)`},
+		{"SECRETBAD::", `golem: -base-url: URL <invalid base_url> must include scheme and host (server root, e.g. http://127.0.0.1:8081)`},
+		{"localhost:8081", `golem: -base-url: URL <invalid base_url> must include scheme and host (server root, e.g. http://127.0.0.1:8081)`},
+		{"http://h:1/a/%2e%2e/b?x=SECRETQ", `golem: -base-url: URL <invalid base_url> (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)`},
+		{"http://h:1/a/%2e%2e/v1", `golem: -base-url: pass the server root without the /v1 suffix (the client appends API paths): got <invalid base_url>`},
 	} {
 		_, err := validateBaseURLOverride(tt.raw, "-base-url")
 		if err == nil || err.Error() != tt.want || strings.Contains(err.Error(), "SECRET") {

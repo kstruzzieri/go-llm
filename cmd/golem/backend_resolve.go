@@ -31,18 +31,28 @@ func validateBaseURLOverride(raw, source string) (string, error) {
 	}
 	u, err := url.ParseRequestURI(v)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("golem: %s: URL \"%s\" must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, displayBaseURL(v))
+		return "", fmt.Errorf("golem: %s: URL %s must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v))
 	}
 	// ParseRequestURI keeps "#" as a literal path byte (request-URIs carry no
 	// fragment), but the client's own url.Parse of the final concatenated URL
 	// WOULD treat it as a fragment delimiter — so check the raw value too.
 	if u.RawQuery != "" || u.ForceQuery || strings.Contains(v, "#") {
-		return "", fmt.Errorf("golem: %s: URL \"%s\" (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, displayBaseURL(v))
+		return "", fmt.Errorf("golem: %s: URL %s (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v))
 	}
 	if p := strings.TrimRight(u.Path, "/"); strings.HasSuffix(p, "/v1") {
-		return "", fmt.Errorf("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got \"%s\"", source, displayBaseURL(v))
+		return "", fmt.Errorf("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %s", source, quotedBaseURL(v))
 	}
 	return v, nil
+}
+
+// quotedBaseURL is a rejected -base-url value as shown: its display form in
+// quotes (already escaped by displayBaseURL), or the bare placeholder, which
+// must not read as what was typed.
+func quotedBaseURL(raw string) string {
+	if d := displayBaseURL(raw); d != invalidBaseURL {
+		return `"` + d + `"`
+	}
+	return invalidBaseURL
 }
 
 const (

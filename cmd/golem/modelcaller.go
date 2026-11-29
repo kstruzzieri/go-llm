@@ -170,21 +170,24 @@ func statusLabel(code int) string {
 	return fmt.Sprintf("HTTP %d", code)
 }
 
+// invalidBaseURL is the value-free placeholder for a base_url that cannot be
+// shown.
+const invalidBaseURL = "<invalid base_url>"
+
 // displayBaseURL is the one display form of a raw base_url: userinfo, query
 // and fragment dropped, then validated and canonicalized by
 // provider.CanonicalEndpoint, which refuses what url.Parse accepts (other
 // schemes, no host, dot segments). Non-ASCII is escaped as destinationURL
 // does. Anything that fails is the value-free placeholder.
 func displayBaseURL(raw string) string {
-	const invalid = "<invalid base_url>"
 	u, err := url.Parse(raw)
 	if raw == "" || err != nil {
-		return invalid
+		return invalidBaseURL
 	}
 	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
 	canonical, _, err := provider.CanonicalEndpoint(u.String())
 	if err != nil {
-		return invalid
+		return invalidBaseURL
 	}
 	q := strconv.QuoteToASCII(canonical)
 	return q[1 : len(q)-1]
