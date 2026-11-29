@@ -189,8 +189,10 @@ When a model's tool-call support is not declared, golem checks it by itself
 (see `-no-cap-probe` under [What Golem calls](#what-golem-calls)). When a
 check cannot settle it, golem says what happened and one repair. The repairs
 that declare the capabilities or have golem test the model point here; the
-others (not listed, lookup, key, unbound and store repairs) name their own
-fix. The declare-or-test repairs come in two kinds.
+others (not listed, lookup, key, unbound and store repairs, and `set
+defaults.agent in <config> to a role whose model calls tools` when model
+recommendation confirmed no model, `defaults.planning` under `-goal`) name
+their own fix. The declare-or-test repairs come in two kinds.
 
 **Declare it.** An explicit `capabilities` list on a role is authoritative:
 golem sends no check for it and skips it. The list replaces the capability
@@ -798,18 +800,28 @@ entry whose window is unknown, or whose provider cannot be reached, counts as
 and names those entries, as in `input ceiling: 8192 tokens (safe fallback;
 model context metadata unavailable for remote/big-model)` when the `remote`
 server is down; a known window at or below 8192 reads `chain minimum`. A
-successful `set` prints this same block, preceded by any thinking notice and
-per-entry preflight warnings.
+successful `set` prints this same block, preceded by any thinking notice, then
+any chain entries that need attention (worded as in the refusal below, with
+`The chain passed its check; /model shows it.` in place of the refusal's
+consequence, and numbered under `N chain entries need attention` when there
+are two or more), then `note: <entry> will be checked before golem first routes to
+it` for each fallback the check stopped before.
 Resolution, admission, cancellation, and publication failures print
 `model unchanged:` with the reason and change nothing.
-When the chain fails its tool-capability check, the refusal names each entry
-that failed (`primary` or `fallback N` when the chain has more than one entry),
-says what happened (for example `was not checked` when the run's automatic
-checks are used up, or `is not confirmed to call tools`), says that golem keeps
-the current model, and gives one `Fix:` line that points to
-[Capability checks](#capability-checks) when the repair is to declare the
-capabilities or have golem test the model, and otherwise names its own fix. Two or more failing entries are
-numbered under a summary line.
+When the chain fails its tool-capability check, each entry of the refusal
+says what happened, that golem keeps the current model, and one `Fix:` line.
+An entry the check reached names its place when the chain has more than one
+entry, as in `p/m (fallback 2) is recorded as not calling tools`; it says
+`was not checked` when the run's automatic checks are used up, or `is not
+confirmed to call tools` when the check was inconclusive. A model its provider
+does not list is named by that provider instead (`p doesn't list the primary
+model m`, `p doesn't list fallback model f`), and one provider's missing
+fallbacks share one entry (`p doesn't list 2 fallback models: f, g`). The
+`Fix:` line points to [Capability checks](#capability-checks) when the repair
+is to declare the capabilities or have golem test the model, and otherwise
+names its own fix. Two or more entries are numbered under `model unchanged:
+the chain failed its tool-capability check`; a check you interrupt prints
+`model unchanged: the check was interrupted. Golem keeps the current model.`
 
 `set` resolves its argument against the configuration the process started
 with, in three steps. An exact configured role — a key of `models` — wins and
