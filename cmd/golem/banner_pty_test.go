@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -219,6 +220,18 @@ func TestBannerThenSetupFailureSeparator(t *testing.T) {
 	}
 }
 
+// statusJSONWant is what a JSON status run prints: AgentFlow's projection of
+// the uninitialized root, or Golem's own version refusal (main prints a
+// VersionError as "golem: ..."). With no agentflow to launch, a JSON status
+// prints nothing at all (runAgentflowStatusWithRunner keeps other runner
+// errors silent), so nil wants a terminal that holds only the end marker.
+func statusJSONWant() []string {
+	if _, err := exec.LookPath("agentflow"); err != nil {
+		return nil
+	}
+	return []string{`"state": "uninitialized"`, "golem: agentflow ", "golem: cannot parse agentflow version"}
+}
+
 func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 	cfg := bannerBackend(t)
 	root := t.TempDir()
@@ -230,7 +243,7 @@ func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 		"prompt":       {[]string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-p", "hi"}, 0, []string{"done"}},
 		"models":       {[]string{"models", "-config", cfg}, 0, []string{"agent-model"}},
 		"status":       {[]string{"-config", cfg, "-root", root, "-agentflow-status"}, 3, []string{"state: uninitialized", "agentflow status unavailable"}},
-		"status json":  {[]string{"-config", cfg, "-root", root, "-agentflow-status", "-json"}, 3, []string{`"state": "uninitialized"`, ""}},
+		"status json":  {[]string{"-config", cfg, "-root", root, "-agentflow-status", "-json"}, 3, statusJSONWant()},
 		"goal approve": {[]string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-goal", "g", "-approve-plan-lock"}, 1, []string{"the planner did not submit a plan", "golem: agentflow unavailable"}},
 	}
 	for name, c := range cases {
@@ -241,7 +254,7 @@ func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 			if code != c.wantExit {
 				t.Errorf("exit = %d, want %d", code, c.wantExit)
 			}
-			found := false
+			found := c.wantAny == nil && r.norm() == "\nEND-OF-RUN\n" // nil: a run that prints nothing before wait's end marker
 			for _, w := range c.wantAny {
 				found = found || strings.Contains(r.norm(), w)
 			}
