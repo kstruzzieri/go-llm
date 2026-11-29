@@ -876,12 +876,30 @@ func main() {
 			os.Exit(code)
 		}
 		// runIndex/runOneShot already rendered their own output; just exit non-zero.
-		if errors.Is(err, errIndexFailed) || errors.Is(err, errOneShotFailed) || errors.Is(err, errAgentflowTaskFailed) || errors.Is(err, errSourceFailed) {
+		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
 		_, _ = fmt.Fprintf(os.Stderr, "golem: %s\n", cliFailureLine(err))
 		os.Exit(exitCodeFor(err))
 	}
+}
+
+// printsFailureLine reports whether main writes a "golem: ..." line for err.
+// It is false for help, an agentflow status exit with no diagnostic, an audit
+// exit, and the failures whose own output is already rendered. run uses it so
+// the blank line that sets that line off is written only when a line follows.
+func printsFailureLine(err error) bool {
+	if errors.Is(err, flag.ErrHelp) {
+		return false
+	}
+	var statusErr *agentflowStatusExit
+	if errors.As(err, &statusErr) {
+		return statusErr.diagnostic != ""
+	}
+	if _, ok := auditExitCode(err); ok {
+		return false
+	}
+	return !(errors.Is(err, errIndexFailed) || errors.Is(err, errOneShotFailed) || errors.Is(err, errAgentflowTaskFailed) || errors.Is(err, errSourceFailed))
 }
 
 // cliFailureLine is the text of main's stderr line for err. A question that
@@ -978,8 +996,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// One per run: startup blocks on stderr are one blank line apart. On a
 	// failure, a last separator sets main's fatal line one block below them.
 	spacer := &blockSpacer{}
+	turnStarted := false // set just before a turn, plan or REPL runs: its failures are rendered already
 	defer func() {
-		if runErr != nil {
+		if runErr != nil && !turnStarted && printsFailureLine(runErr) {
 			spacer.separate(stderr)
 		}
 	}()
@@ -2267,6 +2286,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			Root:        root,
 			OnInterrupt: onInterrupt,
 		}), func(src lineSource) error {
+			turnStarted = true
 			return invokeAgentflow(src)
 		})
 	case sourceNone:
@@ -2280,11 +2300,14 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			}
 		}
 		if f.goalSet {
+			turnStarted = true
 			return invokeAgentflow(nil)
 		}
 		if f.planPath != "" {
+			turnStarted = true
 			return invokeAgentflow(nil)
 		}
+		turnStarted = true
 		return runOneShot(ctx, stdout, stderr, interrupts, sess, f.prompt)
 	}
 
@@ -2350,6 +2373,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 				}
 			}
 		}
+		turnStarted = true
 		return runREPL(replCtx, src, stdout, interrupts, sess)
 	})
 }

@@ -2,10 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -186,21 +194,24 @@ func TestPostPublicationReceiptSpacing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
-	approved := "project context approved: " + digest + "\n"
-	end := strings.Index(stderr, approved)
-	if end < 0 {
-		t.Fatalf("no receipt line:\n%q", stderr)
+	// The expected block is written from the fixture: AGENTS.md holds
+	// "guidance", so its size and hash are known without the code under test.
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
 	}
-	start := strings.LastIndex(stderr[:end], "project context: ")
-	receipt := stderr[start : end+len(approved)]
-	if strings.Contains(receipt, "\n\n") {
-		t.Errorf("receipt is not one block: %q", receipt)
+	sum := sha256.Sum256([]byte("guidance"))
+	receipt := "project context: " + digest + "\n" +
+		"workspace " + strconv.QuoteToGraphic(filepath.Join(realRoot, "AGENTS.md")) + ": 8 bytes, sha256:" + hex.EncodeToString(sum[:]) + ", retained\n" +
+		"Review the listed files before approving their contents.\n" +
+		"approve with: /trust " + digest + "\n" +
+		"project context approved: " + digest + "\n"
+	if strings.Count(stderr, "project context approved:") != 1 {
+		t.Fatalf("want exactly one receipt:\n%q", stderr)
 	}
-	if got := stderr[start-2 : start]; got != "\n\n" || stderr[start-3] == '\n' {
-		t.Errorf("bytes before the receipt manifest = %q after %q, want exactly one blank line", got, stderr[start-3:start-2])
-	}
-	if !strings.HasSuffix(receipt, "\n"+approved) || !strings.Contains(receipt, "retained") {
-		t.Errorf("receipt is not the re-rendered manifest then the approved line: %q", receipt)
+	i := strings.Index(stderr, "\n\n"+receipt)
+	if i < 1 || stderr[i-1] == '\n' {
+		t.Errorf("receipt is not one blank line below the previous block, whole and exact:\n%q\nwant it to contain %q", stderr, "\n\n"+receipt)
 	}
 }
 
@@ -294,26 +305,37 @@ func TestNoticeBatchIsOneBlock(t *testing.T) {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
 	i := strings.Index(stderr, "workspace: ")
-	if !regexp.MustCompile(`[^\n]\n\z`).MatchString(stderr[:i-1]) && !strings.HasPrefix(stderr, "── model servers") {
-		t.Fatalf("unexpected stderr:\n%q", stderr)
+	if i < 0 {
+		t.Fatalf("no notice batch on stderr:\n%q", stderr)
 	}
-	if stderr[i-2:i] != "\n\n" || stderr[i-3] == '\n' {
-		t.Errorf("not exactly one blank line before workspace:\n%q", stderr)
+	if !strings.HasPrefix(stderr, "── model servers") || !strings.HasSuffix(stderr[:i], "checks    model list\n\n") || strings.HasSuffix(stderr[:i], "\n\n\n") {
+		t.Errorf("the batch does not follow the model-server section by exactly one blank line:\n%q", stderr[:i])
 	}
 	if strings.Contains(stderr[i:], "\n\n") {
 		t.Errorf("the batch is split by a blank line:\n%q", stderr[i:])
 	}
 }
 
-// With stdout a file and stderr a file, every separator is on stderr and the
+// With stdout a pipe and stderr a file, every separator is on stderr and the
 // stdout bytes are the answer alone.
 func TestSpacingStderrOnly(t *testing.T) {
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
 	root := t.TempDir()
 	writeTrustDocument(t, root, "guidance")
-	stdout, stderr, err := runSpacing(t, "-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
-		"-no-rag", "-no-git-context", "-no-auto-index", "-no-session", "-p", "say done", "-trust-project-context", trustFixtureDigest(t, root))
+	in, _, errf := runTestFiles(t)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan string)
+	go func() { b, _ := io.ReadAll(pr); got <- string(b) }()
+	err = run([]string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
+		"-no-rag", "-no-git-context", "-no-auto-index", "-no-session", "-p", "say done", "-trust-project-context", trustFixtureDigest(t, root)}, in, pw, errf)
+	_ = pw.Close()
+	stdout := <-got
+	_ = pr.Close()
+	stderr := readRunTestFile(t, errf)
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
@@ -322,5 +344,52 @@ func TestSpacingStderrOnly(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "\n\n") {
 		t.Errorf("stderr carries no separator:\n%q", stderr)
+	}
+}
+
+// A failed turn is rendered by run itself and main prints nothing after it, so
+// no separator may trail the output.
+func TestFailedTurnLeavesNoTrailingBlank(t *testing.T) {
+	spacingEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"agent-model"}]}`)
+			return
+		}
+		http.Error(w, "bad", http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := cfg857(t, prov857("local", srv.URL), model857("agent", "agent-model", "local", full857), `"agent":"agent"`)
+	_, stderr, err := runSpacing(t, "-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-cap-probe", "-no-memory",
+		"-no-rag", "-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-p", "say done")
+	if err == nil {
+		t.Fatalf("a 400 turn succeeded:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "── model servers") || strings.HasSuffix(stderr, "\n\n") {
+		t.Errorf("stderr must hold the startup blocks and end without a blank line:\n%q", stderr)
+	}
+}
+
+func TestPrintsFailureLine(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"ordinary", errors.New("boom"), true},
+		{"help", flag.ErrHelp, false},
+		{"status exit without diagnostic", &agentflowStatusExit{code: 3}, false},
+		{"status exit with diagnostic", &agentflowStatusExit{code: 3, diagnostic: "x"}, true},
+		{"audit exit", &auditExitError{}, false},
+		{"index failed", fmt.Errorf("w: %w", errIndexFailed), false},
+		{"one-shot failed", errOneShotFailed, false},
+		{"agentflow task failed", errAgentflowTaskFailed, false},
+		{"source failed", errSourceFailed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := printsFailureLine(tc.err); got != tc.want {
+				t.Errorf("printsFailureLine(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
