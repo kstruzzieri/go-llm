@@ -1198,7 +1198,6 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		routes = append(routes, groundingRoutes...)
 	}
 	var dchain []string
-	var droles [][]string
 	if f.dispatch {
 		// -dispatch is rejected in goal mode at validation, so whenever this
 		// branch runs the active route IS the agent route the children
@@ -1207,13 +1206,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		if derr != nil {
 			return maybeUsageError(derr, headlessExitApplies(f))
 		}
-		for _, e := range dentries {
-			dchain = append(dchain, e.Selector)
-			droles = append(droles, e.Roles)
-		}
-		routes = append(routes, providerbootstrap.PlannedRoute{
-			UseCase: dispatchUseCase, Chain: dchain, Roles: droles, Recommend: len(dchain) == 0,
-		})
+		droute := dispatchRoute(dentries)
+		dchain = droute.Chain
+		routes = append(routes, droute)
 	}
 	var delegateChain []string
 	if f.delegate {

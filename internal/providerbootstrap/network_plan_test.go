@@ -522,8 +522,8 @@ func TestPlannedRouteRoles(t *testing.T) {
 			t.Errorf("%s: len(Roles)=%d len(Chain)=%d, want equal and non-empty", name, len(r.Roles), len(r.Chain))
 		}
 	}
-	if got := agent.Roles[0]; len(got) != 1 || got[0] != "fast" {
-		t.Errorf("agent Roles[0] = %v, want [fast]", got)
+	if want := [][]string{{"fast"}, {"cloud-coder"}}; !slices.EqualFunc(agent.Roles, want, slices.Equal[[]string]) {
+		t.Errorf("agent Roles = %v, want %v", agent.Roles, want)
 	}
 
 	rec, err := PlanOptionalUseCaseRoute(cfg, "nonexistent-usecase")

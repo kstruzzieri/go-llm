@@ -508,3 +508,40 @@ func TestDispatchChainProvenance(t *testing.T) {
 		t.Fatalf("inherited entries = %v / %v, want parent's %v / %v", sels, roles, parent.Chain, parent.Roles)
 	}
 }
+
+func TestDispatchRouteRoles(t *testing.T) {
+	cfg := &config.Config{
+		Models: map[string]config.ModelConfig{
+			"a": {Name: "m", Provider: "p", Fallbacks: []string{"b"}},
+			"b": {Name: "m", Provider: "p"},
+		},
+	}
+	entries, err := resolveDispatchChain(cfg, "a", providerbootstrap.PlannedRoute{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := dispatchRoute(entries)
+	if r.UseCase != dispatchUseCase || r.Recommend ||
+		!reflect.DeepEqual(r.Chain, []string{"p/m"}) || !reflect.DeepEqual(r.Roles, [][]string{{"a", "b"}}) {
+		t.Fatalf("explicit route = %+v", r)
+	}
+
+	parent := providerbootstrap.PlannedRoute{Chain: []string{"x/one", "x/two"}, Roles: [][]string{{"agent"}, {"fb", "fb2"}}}
+	entries, _ = resolveDispatchChain(cfg, "", parent)
+	r = dispatchRoute(entries)
+	if !reflect.DeepEqual(r.Chain, parent.Chain) || !reflect.DeepEqual(r.Roles, parent.Roles) {
+		t.Fatalf("inherited route = %+v, want parent's chain and roles", r)
+	}
+
+	// A parent with a chain but no Roles keeps Roles nil, not [][]string{nil, nil}.
+	entries, _ = resolveDispatchChain(cfg, "", providerbootstrap.PlannedRoute{Chain: []string{"x/one", "x/two"}})
+	if r = dispatchRoute(entries); r.Roles != nil || len(r.Chain) != 2 {
+		t.Fatalf("roleless parent route = %+v, want nil Roles", r)
+	}
+
+	// Recommend parent: empty chain, recommend route.
+	entries, _ = resolveDispatchChain(cfg, "", providerbootstrap.PlannedRoute{Recommend: true})
+	if r = dispatchRoute(entries); !r.Recommend || r.Chain != nil || r.Roles != nil {
+		t.Fatalf("recommend route = %+v", r)
+	}
+}

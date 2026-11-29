@@ -223,6 +223,7 @@ func isolateConfigEnv(t *testing.T) string {
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
 	t.Setenv("AppData", filepath.Join(home, "appdata"))
+	t.Setenv("GO_LLM_CONFIG", "") // registers restore of the developer's value
 	_ = os.Unsetenv("GO_LLM_CONFIG")
 	return home
 }
@@ -310,7 +311,7 @@ func TestLoadConfigRelativeOriginsWindows(t *testing.T) {
 	}
 	t.Chdir(dir)
 	vol := filepath.VolumeName(dir)
-	for _, p := range []string{vol + "models.json", `\` + strings.TrimPrefix(file, vol)} {
+	for _, p := range []string{vol + "models.json", strings.TrimPrefix(file, vol)} {
 		_, o, err := loadConfig(p)
 		if err != nil {
 			t.Fatalf("%s: %v", p, err)
@@ -336,7 +337,7 @@ func TestConfigRepairPath(t *testing.T) {
 	if got, want := configRepairPath(config.Origin{}, false), filepath.Join(dir, "go-llm", "models.json"); got != want {
 		t.Errorf("configless: got %q, want %q", got, want)
 	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS != "windows" {
 		t.Setenv("XDG_CONFIG_HOME", "")
 		t.Setenv("HOME", "")
 		const want = "go-llm/models.json in your user config directory"
@@ -358,5 +359,15 @@ func TestShortHome(t *testing.T) {
 	}
 	if got := shortHome(home); got != "~" {
 		t.Errorf("exact home: got %q, want ~", got)
+	}
+}
+
+func TestAbsoluteConfigPathRootCwd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX join")
+	}
+	t.Chdir("/")
+	if got := absoluteConfigPath("models.json"); got != "/models.json" {
+		t.Fatalf("got %q, want /models.json", got)
 	}
 }

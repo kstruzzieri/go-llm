@@ -73,7 +73,7 @@ func absoluteConfigPath(p string) string {
 	if err != nil {
 		return p
 	}
-	return cwd + "/" + p
+	return strings.TrimSuffix(cwd, "/") + "/" + p
 }
 
 // configRepairPath names the file a config repair should edit: the loaded

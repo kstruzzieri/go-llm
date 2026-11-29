@@ -380,7 +380,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		// Children follow the parent, so the dispatch purpose must be
 		// admitted in the SAME decision; asking about it later would split
 		// one consent question in two.
-		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: dispatchUseCase, Chain: route.Chain})
+		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: dispatchUseCase, Chain: route.Chain, Roles: route.Roles})
 	}
 	netPlan, err := providerbootstrap.BuildNetworkPlan(sel.effective, routes, sel.planOpts)
 	if err != nil {

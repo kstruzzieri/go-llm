@@ -155,6 +155,25 @@ func resolveDispatchChain(cfg *config.Config, role string, parent providerbootst
 	return resolved, nil
 }
 
+// dispatchRoute is the planned route dispatch children bind: the entries'
+// selectors as Chain and their roles as the parallel Roles. Roles stays nil
+// when no entry carries any (an inherited chain whose parent had none), and
+// an empty chain is a recommend route.
+func dispatchRoute(entries []config.ChainEntry) providerbootstrap.PlannedRoute {
+	r := providerbootstrap.PlannedRoute{UseCase: dispatchUseCase, Recommend: len(entries) == 0}
+	hasRoles := false
+	for _, e := range entries {
+		r.Chain = append(r.Chain, e.Selector)
+		hasRoles = hasRoles || e.Roles != nil
+	}
+	if hasRoles {
+		for _, e := range entries {
+			r.Roles = append(r.Roles, e.Roles)
+		}
+	}
+	return r
+}
+
 // dispatchFanout is the resolved fan-out policy newDispatchTool applies:
 // a static concurrency ceiling plus an optional per-invocation governor.
 type dispatchFanout struct {
