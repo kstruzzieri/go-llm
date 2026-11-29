@@ -1,7 +1,10 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -207,7 +210,153 @@ func TestRecommendNotice_NamesTheActiveUseCase(t *testing.T) {
 }
 
 func TestLoadConfig_ExplicitBadPathFatal(t *testing.T) {
-	if _, err := loadConfig("/nonexistent/path/models.json"); err == nil {
+	if _, _, err := loadConfig("/nonexistent/path/models.json"); err == nil {
 		t.Fatal("err = nil for nonexistent explicit config path, want fatal")
+	}
+}
+
+const originTestConfig = `{"providers":{"local":{"base_url":"http://127.0.0.1:1"}},"models":{"m":{"name":"x","provider":"local","type":"dense"}},"defaults":{"agent":"m"}}`
+
+func isolateConfigEnv(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	t.Setenv("AppData", filepath.Join(home, "appdata"))
+	_ = os.Unsetenv("GO_LLM_CONFIG")
+	return home
+}
+
+func TestLoadConfigOrigin(t *testing.T) {
+	isolateConfigEnv(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "c.json"), []byte(originTestConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	cfg, o, err := loadConfig("c.json")
+	if err != nil || cfg == nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if o.Source != config.OriginExplicit || !filepath.IsAbs(o.Path) || filepath.Base(o.Path) != "c.json" {
+		t.Fatalf("origin = %+v, want explicit absolute path to c.json", o)
+	}
+
+	empty := t.TempDir()
+	t.Chdir(empty)
+	cfg, o, err = loadConfig("")
+	if cfg != nil || o != (config.Origin{}) || err != nil {
+		t.Fatalf("no config: got (%v, %+v, %v), want (nil, Origin{}, nil)", cfg, o, err)
+	}
+}
+
+func TestLoadConfigRelativeOrigins(t *testing.T) {
+	isolateConfigEnv(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "models.json"), []byte(originTestConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "env.json"), []byte(originTestConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	t.Setenv("GO_LLM_CONFIG", "env.json")
+	_, o, err := loadConfig("")
+	if err != nil || o.Source != config.OriginEnvOverride || !filepath.IsAbs(o.Path) {
+		t.Fatalf("env: origin = %+v, err = %v, want absolute env path", o, err)
+	}
+
+	_ = os.Unsetenv("GO_LLM_CONFIG")
+	_, o, err = loadConfig("")
+	if err != nil || o.Source != config.OriginWorkingDir || !filepath.IsAbs(o.Path) || filepath.Base(o.Path) != "models.json" {
+		t.Fatalf("working dir: origin = %+v, err = %v, want absolute models.json", o, err)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// A path through a symlinked directory with ".." keeps its "..": Clean
+	// would name a different file than the one ReadFile opened.
+	real := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(real, "sub", "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, "sub", "m.json"), []byte(originTestConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(real, "sub", "deep"), link); err != nil {
+		t.Fatal(err)
+	}
+	_, o, err = loadConfig("link/../m.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(o.Path, "/link/../m.json") || !filepath.IsAbs(o.Path) {
+		t.Fatalf("path = %q, want absolute with link/../ preserved", o.Path)
+	}
+}
+
+func TestLoadConfigRelativeOriginsWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive-relative and root-relative paths are Windows-only")
+	}
+	isolateConfigEnv(t)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(file, []byte(originTestConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	vol := filepath.VolumeName(dir)
+	for _, p := range []string{vol + "models.json", `\` + strings.TrimPrefix(file, vol)} {
+		_, o, err := loadConfig(p)
+		if err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+		a, _ := os.Stat(o.Path)
+		b, _ := os.Stat(file)
+		if a == nil || !os.SameFile(a, b) {
+			t.Fatalf("%s -> %q is not the loaded file", p, o.Path)
+		}
+	}
+}
+
+func TestConfigRepairPath(t *testing.T) {
+	isolateConfigEnv(t)
+	loaded := config.Origin{Source: config.OriginExplicit, Path: "/etc/x/models.json"}
+	if got := configRepairPath(loaded, true); got != loaded.Path {
+		t.Errorf("loaded: got %q, want %q", got, loaded.Path)
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := configRepairPath(config.Origin{}, false), filepath.Join(dir, "go-llm", "models.json"); got != want {
+		t.Errorf("configless: got %q, want %q", got, want)
+	}
+	if runtime.GOOS == "linux" {
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("HOME", "")
+		const want = "go-llm/models.json in your user config directory"
+		if got := configRepairPath(config.Origin{}, false); got != want {
+			t.Errorf("UserConfigDir failure: got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestShortHome(t *testing.T) {
+	home := isolateConfigEnv(t)
+	t.Setenv("USERPROFILE", home)
+	sep := string(filepath.Separator)
+	if got := shortHome(home + sep + "a" + sep + "m.json"); got != "~/a/m.json" {
+		t.Errorf("under home: got %q", got)
+	}
+	if got := shortHome(home + "x" + sep + "m.json"); got != home+"x"+sep+"m.json" {
+		t.Errorf("sibling directory must not shorten: got %q", got)
+	}
+	if got := shortHome(home); got != "~" {
+		t.Errorf("exact home: got %q, want ~", got)
 	}
 }

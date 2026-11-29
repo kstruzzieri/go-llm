@@ -12,6 +12,7 @@ import (
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -122,21 +123,29 @@ const dispatchUseCase = "agent"
 // argument only for labels; routing still uses dispatchUseCase.
 const dispatchPreflightLabel = "dispatch"
 
-// resolveDispatchChain returns the chain dispatch children route down. An
-// empty role follows parentChain verbatim (which may itself be empty:
-// recommend mode) so children route to the already-resident primary model and
-// never force a model swap. An explicit role resolves its own chain and fails
-// loudly when it cannot — an explicit -dispatch-role must not silently no-op.
-// The caller owns preflighting an explicit chain: the run-level agent
-// preflight only covers the parent chain.
-func resolveDispatchChain(cfg *config.Config, role string, parentChain []string) ([]string, error) {
+// resolveDispatchChain returns the chain dispatch children route down, with
+// the roles that named each entry. An empty role follows the parent route's
+// chain and Roles verbatim (which may be empty: recommend mode) so children
+// route to the already-resident primary model and never force a model swap.
+// An explicit role resolves its own chain and fails loudly when it cannot —
+// an explicit -dispatch-role must not silently no-op. The caller owns
+// preflighting an explicit chain: the run-level agent preflight only covers
+// the parent chain.
+func resolveDispatchChain(cfg *config.Config, role string, parent providerbootstrap.PlannedRoute) ([]config.ChainEntry, error) {
 	if role == "" {
-		return parentChain, nil
+		entries := make([]config.ChainEntry, len(parent.Chain))
+		for i, sel := range parent.Chain {
+			entries[i].Selector = sel
+			if i < len(parent.Roles) {
+				entries[i].Roles = parent.Roles[i]
+			}
+		}
+		return entries, nil
 	}
 	if cfg == nil {
 		return nil, fmt.Errorf("golem: -dispatch-role requires a models.json with a %q role; none found", role)
 	}
-	resolved, err := cfg.RoleChain(role)
+	resolved, err := cfg.RoleChainEntries(role)
 	if err != nil {
 		return nil, fmt.Errorf("golem: -dispatch-role %q: %w", role, err)
 	}

@@ -102,7 +102,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		}
 		cfg = doc.Config()
 	} else {
-		cfg, err = loadConfig(configPath)
+		cfg, _, err = loadConfig(configPath)
 		if err != nil {
 			return err
 		}

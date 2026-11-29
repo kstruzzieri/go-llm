@@ -1146,7 +1146,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// headless surface; the classification stops at these pure-config sites —
 	// provider bootstrap, discovery, and probing below stay exit 1 (a provider
 	// failure is never caller misuse).
-	cfg, err := loadConfig(f.configPath)
+	cfg, _, err := loadConfig(f.configPath)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
@@ -1198,16 +1198,21 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		routes = append(routes, groundingRoutes...)
 	}
 	var dchain []string
+	var droles [][]string
 	if f.dispatch {
 		// -dispatch is rejected in goal mode at validation, so whenever this
 		// branch runs the active route IS the agent route the children
 		// default to.
-		dchain, err = resolveDispatchChain(cfg, f.dispatchRole, activeRoute.Chain)
-		if err != nil {
-			return maybeUsageError(err, headlessExitApplies(f))
+		dentries, derr := resolveDispatchChain(cfg, f.dispatchRole, activeRoute)
+		if derr != nil {
+			return maybeUsageError(derr, headlessExitApplies(f))
+		}
+		for _, e := range dentries {
+			dchain = append(dchain, e.Selector)
+			droles = append(droles, e.Roles)
 		}
 		routes = append(routes, providerbootstrap.PlannedRoute{
-			UseCase: dispatchUseCase, Chain: dchain, Recommend: len(dchain) == 0,
+			UseCase: dispatchUseCase, Chain: dchain, Roles: droles, Recommend: len(dchain) == 0,
 		})
 	}
 	var delegateChain []string

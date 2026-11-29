@@ -1295,3 +1295,80 @@ func TestValidateSelectorConflictUsesFirstSortedRolePair(t *testing.T) {
 	_, err := NewDocumentFromBytes(raw, Origin{Source: OriginExplicit})
 	assertDiag(t, err, CodeSelectorConflict, SubjectRole, "alpha")
 }
+
+func TestDefaultWithOrigin(t *testing.T) {
+	valid, err := os.ReadFile("testdata/valid.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Isolate the user config and legacy locations from the real home.
+	isolate := func(t *testing.T) (home string) {
+		home = t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+		t.Setenv("AppData", filepath.Join(home, "appdata"))
+		_ = os.Unsetenv("GO_LLM_CONFIG")
+		return home
+	}
+
+	t.Run("env", func(t *testing.T) {
+		isolate(t)
+		p := filepath.Join(t.TempDir(), "env.json")
+		if err := os.WriteFile(p, valid, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GO_LLM_CONFIG", p)
+		_, o, err := DefaultWithOrigin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Source != OriginEnvOverride || o.Path != p {
+			t.Fatalf("origin = %+v, want env override %q", o, p)
+		}
+	})
+	t.Run("working dir", func(t *testing.T) {
+		isolate(t)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "models.json"), valid, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		_, o, err := DefaultWithOrigin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Source != OriginWorkingDir || o.Path != "models.json" {
+			t.Fatalf("origin = %+v, want working dir models.json", o)
+		}
+	})
+	t.Run("user config", func(t *testing.T) {
+		isolate(t)
+		cdir, err := os.UserConfigDir()
+		if err != nil {
+			t.Skip("no user config dir")
+		}
+		p := filepath.Join(cdir, "go-llm", "models.json")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, valid, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(t.TempDir())
+		_, o, err := DefaultWithOrigin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Source != OriginUserConfig || o.Path != p {
+			t.Fatalf("origin = %+v, want user config %q", o, p)
+		}
+	})
+	t.Run("none", func(t *testing.T) {
+		isolate(t)
+		t.Chdir(t.TempDir())
+		cfg, o, err := DefaultWithOrigin()
+		if !errors.Is(err, ErrConfigNotFound) || cfg != nil || o != (Origin{}) {
+			t.Fatalf("got (%v, %+v, %v), want (nil, Origin{}, ErrConfigNotFound)", cfg, o, err)
+		}
+	})
+}

@@ -23,7 +23,11 @@ type PlannedRoute struct {
 	UseCase           string
 	SuppliedByUseCase string   // Defaults key that supplied the role, when applicable
 	Chain             []string // strict provider/model selectors, nil when Recommend
-	Recommend         bool     // non-strict: reaches every configured provider
+	// Roles is parallel to Chain: the model roles that named each selector.
+	// Nil when Recommend or when the chain was not built from a role. Network
+	// plans and admission ignore it.
+	Roles     [][]string
+	Recommend bool // non-strict: reaches every configured provider
 }
 
 // PlanOptions carries the mode toggles that add metadata reachability.
@@ -57,11 +61,12 @@ func PlanAgentRoute(cfg *config.Config) (PlannedRoute, error) {
 	if _, ok := cfg.Defaults["agent"]; !ok {
 		return PlannedRoute{UseCase: "agent", Recommend: true}, nil
 	}
-	chain, err := cfg.RoleFallbackChain("agent")
+	entries, err := cfg.RoleFallbackChainEntries("agent")
 	if err != nil {
 		return PlannedRoute{}, fmt.Errorf("providerbootstrap: resolve agent chain: %w", err)
 	}
-	return PlannedRoute{UseCase: "agent", SuppliedByUseCase: "agent", Chain: chain}, nil
+	chain, roles := splitEntries(entries)
+	return PlannedRoute{UseCase: "agent", SuppliedByUseCase: "agent", Chain: chain, Roles: roles}, nil
 }
 
 // PlanOptionalUseCaseRoute resolves an optional side-task use case the way
@@ -86,11 +91,12 @@ func PlanOptionalUseCaseRoute(cfg *config.Config, useCase string) (PlannedRoute,
 	if !ok {
 		return PlannedRoute{UseCase: useCase, Recommend: true}, nil
 	}
-	chain, err := cfg.RoleChain(role)
+	entries, err := cfg.RoleChainEntries(role)
 	if err != nil {
 		return PlannedRoute{}, fmt.Errorf("providerbootstrap: resolve %s chain: %w", useCase, err)
 	}
-	return PlannedRoute{UseCase: useCase, SuppliedByUseCase: source, Chain: chain}, nil
+	chain, roles := splitEntries(entries)
+	return PlannedRoute{UseCase: useCase, SuppliedByUseCase: source, Chain: chain, Roles: roles}, nil
 }
 
 // PlanRoleRoute resolves a role-pinned route (delegate, dispatch-role,
@@ -102,14 +108,24 @@ func PlanRoleRoute(cfg *config.Config, role, useCase string) (PlannedRoute, erro
 	if cfg == nil {
 		return PlannedRoute{}, fmt.Errorf("providerbootstrap: role %q requires a config; none found", role)
 	}
-	chain, err := cfg.RoleChain(role)
+	entries, err := cfg.RoleChainEntries(role)
 	if err != nil {
 		return PlannedRoute{}, fmt.Errorf("providerbootstrap: role %q: %w", role, err)
 	}
-	if len(chain) == 0 {
+	if len(entries) == 0 {
 		return PlannedRoute{}, fmt.Errorf("providerbootstrap: role %q resolved to an empty chain", role)
 	}
-	return PlannedRoute{UseCase: useCase, Chain: chain}, nil
+	chain, roles := splitEntries(entries)
+	return PlannedRoute{UseCase: useCase, Chain: chain, Roles: roles}, nil
+}
+
+// splitEntries returns the selector chain and its parallel role lists.
+func splitEntries(entries []config.ChainEntry) (chain []string, roles [][]string) {
+	for _, e := range entries {
+		chain = append(chain, e.Selector)
+		roles = append(roles, e.Roles)
+	}
+	return chain, roles
 }
 
 // selectorProvider extracts the provider key from a "provider/model"
@@ -219,6 +235,7 @@ func BuildNetworkPlan(eff *Effective, routes []PlannedRoute, opts PlanOptions) (
 	frozen := make([]PlannedRoute, len(routes))
 	for i, r := range routes {
 		r.Chain = slices.Clone(r.Chain)
+		r.Roles = cloneRoles(r.Roles)
 		frozen[i] = r
 	}
 	return &NetworkPlan{
@@ -226,4 +243,16 @@ func BuildNetworkPlan(eff *Effective, routes []PlannedRoute, opts PlanOptions) (
 		ActiveProviders: activeSorted,
 		Edges:           edges,
 	}, nil
+}
+
+// cloneRoles deep-copies a route's parallel role lists.
+func cloneRoles(roles [][]string) [][]string {
+	if roles == nil {
+		return nil
+	}
+	out := make([][]string, len(roles))
+	for i, r := range roles {
+		out[i] = slices.Clone(r)
+	}
+	return out
 }

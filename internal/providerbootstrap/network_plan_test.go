@@ -502,3 +502,45 @@ func TestNetworkPlanEdgesInstallAgainstGate(t *testing.T) {
 		t.Fatalf("Install with the remote granted: %v", err)
 	}
 }
+
+func TestPlannedRouteRoles(t *testing.T) {
+	cfg := planFixtureConfig()
+	agent, err := PlanAgentRoute(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optional, err := PlanOptionalUseCaseRoute(cfg, "analysis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := PlanRoleRoute(cfg, "cloud-pro", "dispatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, r := range map[string]PlannedRoute{"agent": agent, "optional": optional, "role": role} {
+		if len(r.Chain) == 0 || len(r.Roles) != len(r.Chain) {
+			t.Errorf("%s: len(Roles)=%d len(Chain)=%d, want equal and non-empty", name, len(r.Roles), len(r.Chain))
+		}
+	}
+	if got := agent.Roles[0]; len(got) != 1 || got[0] != "fast" {
+		t.Errorf("agent Roles[0] = %v, want [fast]", got)
+	}
+
+	rec, err := PlanOptionalUseCaseRoute(cfg, "nonexistent-usecase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Recommend || rec.Roles != nil {
+		t.Errorf("recommend route Roles = %v, want nil", rec.Roles)
+	}
+
+	// The frozen plan owns a deep copy of Roles.
+	plan, err := BuildNetworkPlan(mustEff(t, cfg), []PlannedRoute{agent}, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.Roles[0][0] = "hijacked"
+	if plan.Routes[0].Roles[0][0] != "fast" {
+		t.Error("plan Roles mutated through the caller's slice")
+	}
+}
