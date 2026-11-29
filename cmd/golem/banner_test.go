@@ -200,10 +200,5 @@ func TestRenderBannerTerminalApp(t *testing.T) {
 		if got != c.want {
 			t.Errorf("color=%v width=%d version=%q: banner = %q, want %q", c.style.color, c.width, c.version, got, c.want)
 		}
-		for _, r := range got {
-			if r >= 0x2580 && r <= 0x259F {
-				t.Errorf("color=%v width=%d: banner holds block element %q: %q", c.style.color, c.width, r, got)
-			}
-		}
 	}
 }

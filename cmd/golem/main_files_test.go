@@ -17,8 +17,8 @@ import (
 // pipe end works as well as a regular file) and extra environment entries. The
 // child gets isolated HOME, XDG_CONFIG_HOME and XDG_DATA_HOME directories under
 // t.TempDir(), and no GO_LLM_BASE_URL or GO_LLM_CONFIG, so no real config or
-// data directory is read. TERM_PROGRAM is dropped too, so the banner a test
-// sees does not depend on the terminal running go test. It waits for the child and returns its exit code.
+// data directory is read. TERM_PROGRAM is dropped too, so a banner test gives
+// the same result when go test runs inside Terminal.app. It waits for the child and returns its exit code.
 func runGolemMainFiles(t *testing.T, stdin, stdout, stderr *os.File, env []string, args ...string) (exit int) {
 	t.Helper()
 	if stdin == nil || stdout == nil || stderr == nil {
