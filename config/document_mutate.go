@@ -144,6 +144,16 @@ type SetRoleModelResult struct {
 // validateRoleFacts applies the shared facts argument checks. op names the
 // calling operation for pinned message compatibility.
 func validateRoleFacts(op, role string, facts ModelFacts) error {
+	// mutateCommit validates a JSON clone, which rewrites invalid UTF-8 to
+	// U+FFFD, while committing the caller's strings: a role name could
+	// collide with an existing U+FFFD role after the existence check, and a
+	// name or fact would be saved differently from what was validated.
+	for _, s := range []string{role, facts.Key.Provider, facts.Key.Model, facts.Parameters} {
+		if !utf8.ValidString(s) {
+			return diagWrap(CodeInvalidArgument, SubjectNone, "",
+				fmt.Errorf("config: %s %q: role, provider, model or parameters is not valid UTF-8", op, role))
+		}
+	}
 	if facts.Key.Provider == "" || facts.Key.Model == "" {
 		return diagWrap(CodeInvalidArgument, SubjectNone, "",
 			fmt.Errorf("config: %s %q: empty provider or model", op, role))
@@ -236,18 +246,24 @@ func applyRoleOverridesFromOpts(role string, m *ModelConfig, opts SetRoleModelOp
 	if err := validateSamplingOptions(role, opts.Options); err != nil {
 		return err
 	}
-	// The clone also rewrites invalid UTF-8 to U+FFFD before finalize, so an
-	// unchecked fallback name could resolve to a different role.
-	if opts.Description != nil && !utf8.ValidString(*opts.Description) {
-		return diagWrap(CodeModelInvalid, SubjectRole, role,
-			fmt.Errorf("config: model %q: description is not valid UTF-8", role))
+	// The clone also rewrites invalid UTF-8 to U+FFFD before finalize (see
+	// validateRoleFacts), so an unchecked fallback name could resolve to a
+	// different role and free-form text would be saved rewritten. Closed
+	// vocabularies (capabilities, think_mode) are refused by finalize.
+	var text []string
+	if opts.Description != nil {
+		text = append(text, *opts.Description)
 	}
 	if opts.Fallbacks != nil {
-		for _, fb := range *opts.Fallbacks {
-			if !utf8.ValidString(fb) {
-				return diagWrap(CodeModelInvalid, SubjectRole, role,
-					fmt.Errorf("config: model %q: fallback %q is not valid UTF-8", role, fb))
-			}
+		text = append(text, *opts.Fallbacks...)
+	}
+	if opts.ThinkTags != nil {
+		text = append(text, opts.ThinkTags.Open, opts.ThinkTags.Close)
+	}
+	for _, s := range text {
+		if !utf8.ValidString(s) {
+			return diagWrap(CodeModelInvalid, SubjectRole, role,
+				fmt.Errorf("config: model %q: description, fallback or think_tags %q is not valid UTF-8", role, s))
 		}
 	}
 	if opts.Description != nil {
