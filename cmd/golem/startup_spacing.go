@@ -4,7 +4,7 @@ import "io"
 
 // blockSpacer keeps startup's stderr blocks one blank line apart: never one at
 // the top, never two in a row. Every startup block is written through
-// writeBlock; immediate lines (warnings, progress, receipts) bypass it. It is
+// writeBlock; immediate lines (warnings, progress, the "auto-approved" receipts) bypass it; the project-context receipt after publication goes through it. It is
 // not safe for concurrent use: all startup blocks print from run's goroutine.
 type blockSpacer struct{ wrote bool }
 

@@ -41,7 +41,7 @@ Choose the profile with `-profile inspect|trusted`:
 - **Independent of the profile, `-credential-screen-budget` bounds the credential read before each command.** Default `5s`, range `5s` to `5m`; raise it only for a very large workspace. See [Interceptors and secret detection](#interceptors-and-secret-detection).
 - **`-sandbox` chooses where Trusted commands run.** The default is the host. `-sandbox seatbelt` (macOS) or `-sandbox bwrap` (Linux) runs commands and post-write verification in a native sandbox, and `-sandbox-network denied|allowed` sets its network policy. `-profile inspect` with either flag is a usage error. See [Native command sandbox](#native-command-sandbox--sandbox).
 
-An interactive terminal session (stdin and stderr both a terminal) opens with a banner on stderr: a six-line half-block "golem" wordmark with the tagline `coding agent · v<version>` (`dev` for an unreleased build), and the Golem head beside it when the terminal is wide enough. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`, and the banner never shows for piped input, one-shot runs or AgentFlow modes. Startup blocks are separated by one blank line.
+An interactive terminal session (stdin and stderr both a terminal) opens with a banner on stderr: a six-line banner: a half-block "golem" wordmark over the tagline `coding agent · v<version>` (`dev` for an unreleased build), and the Golem head beside it when the terminal is wide enough. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`, and the banner never shows for piped input, one-shot runs or AgentFlow modes. Startup blocks are separated by one blank line.
 
 Every interactive or one-shot session (AgentFlow modes excepted) prints a startup line to stderr with the effective permissions, after any `profile: trusted (selected by ...)` line. For example, with no flags and then with `-allow-exec -no-rag -no-memory`; the Trusted tool list varies with the flags and also includes `retrieve`, `memory_search` and the other tools whose features are on. A native `-sandbox` adds `network=` and `limits=` after `commands=` ([example](#what-each-backend-enforces)):
 
@@ -186,9 +186,11 @@ on a provider to send nothing.
 ### Capability checks
 
 When a model's tool-call support is not declared, golem checks it by itself
-(see `-no-cap-probe` above). When a check cannot settle it, golem says what
-happened and one repair, and each repair points here. The repairs come in two
-kinds.
+(see `-no-cap-probe` under [What Golem calls](#what-golem-calls)). When a
+check cannot settle it, golem says what happened and one repair. The repairs
+that declare the capabilities or have golem test the model point here; the
+others (not listed, lookup, key, unbound and store repairs) name their own
+fix. The declare-or-test repairs come in two kinds.
 
 **Declare it.** An explicit `capabilities` list on a role is authoritative:
 golem sends no check for it and skips it. The list replaces the capability
@@ -198,12 +200,17 @@ but every explicit list for the same provider and model must resolve to the
 same mask, or the config fails to load. With no config file, write a minimal
 one: a provider and a role naming the model. Restart golem afterwards.
 
-**Have golem test it.** `golem models -probe-all` sends the same streamed
-check to every agent-chain entry that has no fresh answer, and skips entries
+**Have golem test it.** `golem models -probe-all` sends the same check the
+automatic checks use (streamed for OpenAI-compatible servers, `/api/show`
+metadata for Ollama) to every agent-chain entry that has no fresh definitive
+answer, and skips entries
 with an explicit declaration. It runs as a separate process, so give it the
-same `-config`, the same server override flags (`-base-url`, `-ollama-url`) and
-the same `-allow-destination` as the run that failed; otherwise it checks
-different servers or is refused. It prints its plan before sending and each
+same `-config`, the same server override flags (`-base-url`, or its env form
+`$GO_LLM_BASE_URL`, and `-ollama-url`), `-no-probe` if you used it (without it,
+discovery can reach a different server) and the same `-allow-destination` as
+the run that failed; otherwise it checks different servers or is refused. A
+remote you approved at the REPL prompt must be passed with
+`-allow-destination`, because this command never prompts. It prints its plan before sending and each
 result after, on stderr, and its answers are kept for the next run.
 
 ## Opt in to write and exec
@@ -800,7 +807,8 @@ that failed (`primary` or `fallback N` when the chain has more than one entry),
 says what happened (for example `was not checked` when the run's automatic
 checks are used up, or `is not confirmed to call tools`), says that golem keeps
 the current model, and gives one `Fix:` line that points to
-[Capability checks](#capability-checks). Two or more failing entries are
+[Capability checks](#capability-checks) when the repair is to declare the
+capabilities or have golem test the model, and otherwise names its own fix. Two or more failing entries are
 numbered under a summary line.
 
 `set` resolves its argument against the configuration the process started

@@ -37,7 +37,7 @@ func validateBaseURLOverride(raw, source string) (string, error) {
 	// fragment), but the client's own url.Parse of the final concatenated URL
 	// WOULD treat it as a fragment delimiter — so check the raw value too.
 	if u.RawQuery != "" || u.ForceQuery || strings.Contains(v, "#") {
-		return "", fmt.Errorf("golem: %s: URL %q must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, displayBaseURL(v))
+		return "", fmt.Errorf("golem: %s: URL %q (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, displayBaseURL(v))
 	}
 	if p := strings.TrimRight(u.Path, "/"); strings.HasSuffix(p, "/v1") {
 		return "", fmt.Errorf("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %q", source, displayBaseURL(v))

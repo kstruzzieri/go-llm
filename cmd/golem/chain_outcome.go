@@ -421,7 +421,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		e.headline, e.fix = lookupEntry(o, sel, rf)
 	case outcomeCheckFailed:
 		if authFailure(o.lookup) {
-			e.headline, e.fix = parts(prov, " refused the tool check for ", sel, fmt.Sprintf(" (HTTP %d)", o.lookup.status)), keyFix(o, rf)
+			e.headline, e.fix = parts(prov, " refused the tool check for ", sel, " (", keep(fmt.Sprintf("HTTP %d", o.lookup.status)), ")"), keyFix(o, rf)
 		} else {
 			e.headline, e.fix = parts(sel, "'s tool-call check failed"), declareFixLed(o, rf, "run golem again; if it keeps failing and you know it calls tools")
 		}
@@ -466,11 +466,11 @@ func lookupEntry(o chainOutcome, sel []textPart, rf repairFacts) (headline, fix 
 	l, prov := o.lookup, field(o.key.Provider)
 	switch {
 	case authFailure(l):
-		return parts(prov, " refused the "+l.operation+" request for ", sel, fmt.Sprintf(" (HTTP %d)", l.status)), keyFix(o, rf)
+		return parts(prov, " refused the "+l.operation+" request for ", sel, " (", keep(fmt.Sprintf("HTTP %d", l.status)), ")"), keyFix(o, rf)
 	case l.kind == lookupHTTP && l.status == http.StatusNotFound && strings.HasPrefix(l.operation, "model list"):
 		headline = parts(prov, " has no model list", atEndpoint(l.endpoint))
 	case l.kind == lookupHTTP:
-		headline = parts(prov, fmt.Sprintf(" answered the %s request with HTTP %d", l.operation, l.status))
+		headline = parts(prov, " answered the "+l.operation+" request with ", keep(fmt.Sprintf("HTTP %d", l.status)))
 	case l.kind == lookupTimeout:
 		headline = parts(prov, " did not answer the "+l.operation+" request in time")
 	case l.kind == lookupTransport:
@@ -552,7 +552,7 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 		names = parts(fmt.Sprintf("%d fallback models: ", len(group)), models)
 	case len(group) > 1:
 		names = parts(fmt.Sprintf("%d models: ", len(group)), models)
-	case o.chainLen <= 1: // a one-entry chain (every /model set) has no primary to speak of
+	case o.chainLen <= 1: // a one-entry chain (such as a direct /model set p/m; a role selector walks its fallbacks) has no primary to speak of
 		names = parts("model ", models)
 	case o.position <= 0:
 		names = parts("the primary model ", models)

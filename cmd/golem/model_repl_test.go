@@ -2324,6 +2324,23 @@ func TestHostileNamesInWriters(t *testing.T) {
 	}
 }
 
+// TestRefusalTextCancelled: an interrupt must not unescape a denial, and must
+// still keep today's line for a cancelled check's outcomes.
+func TestRefusalTextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	sess := &replSession{}
+	denied := &provider.DestinationDeniedError{Provider: "cl\u202eoud", Purpose: "agent"}
+	got := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, denied)
+	if strings.Contains(got, "\u202e") || !strings.Contains(got, `cl\u202eoud`) {
+		t.Errorf("cancelled denial not escaped: %q", got)
+	}
+	oe := &preflightOutcomeError{err: errors.New("frozen machine text"), outcomes: []chainOutcome{{chainLen: 1, cause: outcomeNotListed}}}
+	if got, want := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, oe), "model unchanged: "+runFailureMessage("", oe)+"\n"; got != want {
+		t.Errorf("cancelled outcomes = %q, want today's line %q", got, want)
+	}
+}
+
 // TestPreTurnDenialConsequence: an ordinary pre-turn denial prints its line
 // and what it means, and the REPL reads the next goal.
 func TestPreTurnDenialConsequence(t *testing.T) {

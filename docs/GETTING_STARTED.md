@@ -335,7 +335,11 @@ the config elsewhere. Literal keys and the user config are unchanged.
   nothing. Use these when checking provenance with `golem models`; they are not
   top-level `golem` flags.
   They run as a separate process, so pass the same `-config`, server override
-  flags and `-allow-destination` as the run you are checking. Models with an
+  flags (`-base-url` or `$GO_LLM_BASE_URL`, `-ollama-url`), `-no-probe` if you
+  used it (without it, discovery can reach a different server) and
+  `-allow-destination` as the run you are checking; a remote approved at the
+  REPL prompt must be passed with `-allow-destination`, because this command
+  never prompts. Models with an
   explicit `capabilities` list are skipped; a role's list replaces the mask, so
   it must name `chat`, `stream` and `tool_call`. See
   [Capability checks](golem.md#capability-checks).

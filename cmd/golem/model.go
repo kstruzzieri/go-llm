@@ -182,10 +182,6 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 	}, nil
 }
 
-// modelSelection is the CLI's private record of WHICH model this session runs
-// on (#376 M4 step 8). It is initialized at startup from exactly the values
-// startup itself used and replaced wholesale after a successful publication.
-//
 // selectorKind records what kind of name the selector was where the selection
 // was made, so the status line never guesses a kind from the text later.
 type selectorKind uint8
@@ -196,6 +192,10 @@ const (
 	selectorModel
 )
 
+// modelSelection is the CLI's private record of WHICH model this session runs
+// on (#376 M4 step 8). It is initialized at startup from exactly the values
+// startup itself used and replaced wholesale after a successful publication.
+//
 // chain is OWNED. newActiveChainCaller keeps the slice it is handed, so a
 // selection that aliased a caller's slice would let a later switch reach into
 // a live caller.
@@ -373,16 +373,16 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 }
 
 // refusalText is a refused command's response after lead, newline included.
-// A consent surface that could not be shown, and a command the user
-// interrupted, keep today's line: the outcomes of a cancelled check would
-// misreport the interrupt. Chain outcomes are drawn as entries worded for
+// A consent surface that could not be shown keeps today's line, and so do the
+// outcomes of a command the user interrupted: a cancelled check would
+// misreport the interrupt. A denial is always escaped. Chain outcomes are drawn as entries worded for
 // caller, styled on the session's stdout; a destination denial keeps its
 // text, escaped; anything else is today's line.
 func refusalText(ctx context.Context, sess *replSession, lead, summary string, caller callerKind, err error) string {
-	if errors.Is(err, errConsentNotShown) || ctx.Err() != nil {
+	if errors.Is(err, errConsentNotShown) {
 		return lead + runFailureMessage("", err) + "\n"
 	}
-	if oe, ok := preflightOutcomesOf(err); ok {
+	if oe, ok := preflightOutcomesOf(err); ok && ctx.Err() == nil {
 		rf := sess.repairFacts()
 		if groups := groupOutcomes(oe.outcomes, rf, false); len(groups) > 0 {
 			return renderCommandResponse(styleFor(sess.stdoutFile, sess.noColor), lead, summary, outcomeEntries(groups, caller, rf), false, false) + "\n"

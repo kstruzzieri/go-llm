@@ -879,3 +879,25 @@ func TestOutcomeEntryZeroFacts(t *testing.T) {
 		t.Errorf("groups = %+v", groups)
 	}
 }
+
+// TestHTTPStatusNeverSplits: "HTTP <status>" stays on one line at every width.
+func TestHTTPStatusNeverSplits(t *testing.T) {
+	k, _ := parseSelector("prov/model")
+	base := chainOutcome{chain: chainAgent, selector: "prov/model", key: k, chainLen: 1}
+	mk := func(c outcomeCause, status int) chainOutcome {
+		o := base
+		o.cause = c
+		o.lookup = lookupDetail{kind: lookupHTTP, operation: "tool check", status: status}
+		return o
+	}
+	for _, o := range []chainOutcome{mk(outcomeCheckFailed, 401), mk(outcomeLookupFailed, 403), mk(outcomeLookupFailed, 500)} {
+		e := outcomeEntry([]chainOutcome{o}, callerSwitchRefused, repairFacts{})
+		for w := 10; w < 90; w++ {
+			for _, l := range wrapParts(e.headline, w, "", "   ") {
+				if strings.HasSuffix(l, "HTTP") {
+					t.Errorf("width %d splits the status: %q", w, l)
+				}
+			}
+		}
+	}
+}
