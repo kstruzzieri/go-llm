@@ -1,0 +1,3 @@
+# CI runs scripts/ci-scope under bash on Windows, where core.autocrlf would
+# otherwise check it out with CRLF line endings.
+/scripts/ci-scope text eol=lf
