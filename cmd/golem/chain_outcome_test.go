@@ -498,7 +498,7 @@ func TestProbeAuthFailure(t *testing.T) {
 	if err == nil || len(outs) != 1 || outs[0].cause != outcomeCheckFailed || outs[0].lookup.kind != lookupHTTP || outs[0].lookup.status != 401 {
 		t.Fatalf("preflight = %+v, %v; want a 401 check failure", outs, err)
 	}
-	rf := newRepairFacts(lcConfig(srv.URL, "openai-compat", nil), config.Origin{Path: "/x/models.json"}, true, false, false, noEndpoints)
+	rf := newRepairFacts(lcConfig(srv.URL, "openai-compat", nil), config.Origin{Path: "/x/models.json"}, true, repairRun{}, noEndpoints)
 	rf.keySourceFor = func(string) (string, bool) { return "$LC_KEY", false }
 	got := entryTextOf(outcomeEntry(outs, callerFatal, rf))
 	if got.headline != "lc refused the tool check for lc/a (HTTP 401)" || got.fix != "check its api key ($LC_KEY)" {
@@ -521,17 +521,17 @@ func TestDirectSelectorRepairs(t *testing.T) {
 	}
 	origin := config.Origin{Path: filepath.Join(home, "proj", "models.json")}
 	missing := chainOutcome{chain: chainAgent, selector: "p/m", key: keyPM, chainLen: 1, cause: outcomeNotListed}
-	if got := entryTextOf(outcomeEntry([]chainOutcome{missing}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, false, false, noEndpoints))); got.fix != "pick a model name p lists" || strings.Contains(got.fix, "swap") {
+	if got := entryTextOf(outcomeEntry([]chainOutcome{missing}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, repairRun{readsSaved: true}, noEndpoints))); got.fix != "pick a model name p lists" || strings.Contains(got.fix, "swap") {
 		t.Errorf("missing direct selector fix = %q", got.fix)
 	}
 	noTool := missing
-	noTool.cause = outcomeNoToolCall
+	noTool.cause = outcomeInconclusive // a check -probe-all can redo
 	decl := `if you know it calls tools, declare "chat", "stream" and "tool_call" for p/m in ~/proj/models.json, then restart golem (see docs/golem.md, Capability checks)`
 	pointer := "; or have golem test it: golem models -probe-all, run with the same config and server flags (see docs/golem.md, Capability checks)"
-	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, false, false, noEndpoints))); got.fix != decl+pointer {
+	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, repairRun{readsSaved: true}, noEndpoints))); got.fix != decl+pointer {
 		t.Errorf("undeclared fix = %q", got.fix)
 	}
-	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg([]string{"chat", "stream"}), origin, true, false, false, noEndpoints))); got.fix != decl {
+	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg([]string{"chat", "stream"}), origin, true, repairRun{readsSaved: true}, noEndpoints))); got.fix != decl {
 		t.Errorf("declared fix = %q; want no pointer", got.fix)
 	}
 }
@@ -733,11 +733,10 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 	}
 }
 
-// copyFacts is the repair facts for a config loaded from ~/proj/models.json
-// (or, not loaded, the configless path): providers p, oc (key from $OC_KEY),
-// lit (a literal key) and ollama; agent chain p/m -> p/f; p/f and p/d
-// declared.
-func copyFacts(t *testing.T, loaded, planning, ollamaOverride bool) repairFacts {
+// copyFactsConfig is a loaded config under a fresh home: providers p, oc
+// (key from $OC_KEY), lit (a literal key) and ollama; agent chain p/m -> p/f;
+// p/f and p/d declared.
+func copyFactsConfig(t *testing.T) *config.Config {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -765,7 +764,18 @@ func copyFacts(t *testing.T, loaded, planning, ollamaOverride bool) repairFacts 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newRepairFacts(cfg, config.Origin{Path: filepath.Join(home, "proj", "models.json")}, loaded, planning, ollamaOverride, endpoint)
+	return cfg
+}
+
+// copyFacts is the repair facts for copyFactsConfig, loaded from
+// ~/proj/models.json (or, not loaded, the configless path), in a run that
+// reads saved answers.
+func copyFacts(t *testing.T, loaded, planning, ollamaOverride bool) repairFacts {
+	t.Helper()
+	cfg := copyFactsConfig(t)
+	home, _ := os.UserHomeDir()
+	return newRepairFacts(cfg, config.Origin{Path: filepath.Join(home, "proj", "models.json")}, loaded,
+		repairRun{planning: planning, ollamaOverride: ollamaOverride, readsSaved: true}, endpoint)
 }
 
 // configlessFacts is the repair facts of a run with no models.json: the one
@@ -781,7 +791,7 @@ func configlessFacts(t *testing.T, ollamaURL string) repairFacts {
 		url = "http://127.0.0.1:11434"
 	}
 	eff := &config.Config{Providers: map[string]config.ProviderConfig{"ollama": {BaseURL: url, APIFormat: "ollama"}}}
-	return newRepairFacts(eff, config.Origin{}, false, false, ollamaURL != "", newPreflightEndpointResolver(eff, ollamaURL, "", ""))
+	return newRepairFacts(eff, config.Origin{}, false, repairRun{ollamaOverride: ollamaURL != "", readsSaved: true}, newPreflightEndpointResolver(eff, ollamaURL, "", ""))
 }
 
 // TestConfiglessRepairs pins that a run with no models.json is never told to
@@ -951,7 +961,7 @@ func TestOutcomeEntryCopy(t *testing.T) {
 		{"missing direct selector", []chainOutcome{at("p/m", 0, 1, outcomeNotListed)}, callerSwitchRefused, facts{loaded: true},
 			entryText{headline: "p doesn't list model m", consequence: "Golem keeps the current model.", fix: "pick a model name p lists"}},
 		{"no tool call in the agent chain", []chainOutcome{at("p/m", 2, 3, outcomeNoToolCall)}, callerFatal, facts{loaded: true},
-			entryText{headline: "p/m (fallback 2) is recorded as not calling tools", consequence: fatal, fix: decl + "p/m" + restart + pointer}},
+			entryText{headline: "p/m (fallback 2) is recorded as not calling tools", consequence: fatal, fix: decl + "p/m" + restart}}, // a recorded no is fresh: no -probe-all
 		{"no tool call outside the agent chain", []chainOutcome{at("p/x", 0, 2, outcomeNoToolCall)}, callerFatal, facts{loaded: true},
 			entryText{headline: "p/x (primary) is recorded as not calling tools", consequence: fatal, fix: decl + "p/x" + restart}},
 		{"no tool call explicitly declared", []chainOutcome{at("p/f", 1, 2, outcomeNoToolCall)}, callerFatal, facts{loaded: true},
@@ -1244,6 +1254,68 @@ func TestTouchedWritersQuoteNamesOnce(t *testing.T) {
 	}
 	if got, want := modelStatusChainLine(modelSelection{chain: []string{"p/" + flood}, useCase: "agent"}), "chain: p/"+clean+" (strict; use case: agent)"; got != want {
 		t.Errorf("chain line = %q, want %q", got, want)
+	}
+}
+
+// TestProbeAllPointerOnlyWhereItHelps pins when a repair suggests golem
+// models -probe-all: a check it can redo (inconclusive, not checked, failed)
+// of an undeclared agent-chain model, in a run that reads saved answers, where
+// golem models would reach the same endpoint.
+func TestProbeAllPointerOnlyWhereItHelps(t *testing.T) {
+	const pointer = "golem models -probe-all"
+	base := chainOutcome{chain: chainAgent, selector: "p/m", key: keyPM, chainLen: 1}
+	for _, tt := range []struct {
+		name  string
+		cause outcomeCause
+		run   repairRun
+		want  bool
+	}{
+		{"inconclusive", outcomeInconclusive, repairRun{readsSaved: true}, true},
+		{"not checked", outcomeNotChecked, repairRun{readsSaved: true}, true},
+		{"check failed", outcomeCheckFailed, repairRun{readsSaved: true}, true},
+		{"another provider elsewhere", outcomeInconclusive, repairRun{readsSaved: true, probeAllElsewhere: []string{"q"}}, true},
+		{"a recorded no is fresh", outcomeNoToolCall, repairRun{readsSaved: true}, false},
+		{"not declared", outcomeNotDeclared, repairRun{readsSaved: true}, false},
+		{"-no-cap-probe reads no saved answer", outcomeInconclusive, repairRun{}, false},
+		{"-probe-all would reach another endpoint", outcomeNotChecked, repairRun{readsSaved: true, probeAllElsewhere: []string{"p"}}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rf := newRepairFacts(copyFactsConfig(t), config.Origin{Path: "/x/models.json"}, true, tt.run, endpoint)
+			o := base
+			o.cause = tt.cause
+			if got := strings.Contains(entryTextOf(outcomeEntry([]chainOutcome{o}, callerFatal, rf)).fix, pointer); got != tt.want {
+				t.Errorf("pointer offered = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestProbeAllElsewhere pins which providers golem models -probe-all reaches
+// at another endpoint: -base-url (or discovery) went to this run's route's
+// provider, while golem models sends it to the agent route's.
+func TestProbeAllElsewhere(t *testing.T) {
+	cfg := &config.Config{
+		Providers: map[string]config.ProviderConfig{
+			"a": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+			"b": {BaseURL: "http://127.0.0.1:2", APIFormat: "openai-compat"},
+		},
+		Models: map[string]config.ModelConfig{
+			"agent": {Name: "am", Provider: "a", Type: "dense"},
+			"plan":  {Name: "pm", Provider: "b", Type: "dense"},
+		},
+		Defaults: map[string]string{"agent": "agent", "planning": "plan"},
+	}
+	for _, tt := range []struct {
+		runTarget string
+		want      []string
+	}{
+		{"", nil},
+		{"a", nil},
+		{"b", []string{"b", "a"}},
+	} {
+		if got := probeAllElsewhere(cfg, tt.runTarget); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("probeAllElsewhere(%q) = %q, want %q", tt.runTarget, got, tt.want)
+		}
 	}
 }
 

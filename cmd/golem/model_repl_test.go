@@ -2336,7 +2336,7 @@ func TestHostileNamesInWriters(t *testing.T) {
 	oe := &preflightOutcomeError{err: errors.New("frozen machine text"), outcomes: []chainOutcome{{
 		chain: chainAgent, selector: key.String(), key: key, chainLen: 1, roles: []string{"evil\nrole\u202e"}, cause: outcomeNotListed,
 	}}}
-	facts := newRepairFacts(nil, origin, true, false, false, nil)
+	facts := newRepairFacts(nil, origin, true, repairRun{}, nil)
 	sess := &replSession{configOrigin: origin, configLoaded: true}
 	const fix = `Fix: in /cfg/models.json, set "evil\nrole\u202e" to a model name p lists`
 	for _, tc := range []struct{ name, got, want string }{

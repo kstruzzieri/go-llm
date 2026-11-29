@@ -216,6 +216,21 @@ type repairFacts struct {
 	explicitCapsFor func(provider.ModelKey) bool
 	inAgentChain    func(provider.ModelKey) bool
 	rolesFor        func(chainOutcome) []string
+	// readsSaved and probeAllElsewhere decide whether golem models
+	// -probe-all can help (repairRun).
+	readsSaved        bool
+	probeAllElsewhere []string
+}
+
+// repairRun is what a run or session adds to its repair facts beyond the
+// config: its mode, the overrides it passed and what it reads.
+type repairRun struct {
+	planning       bool // a -goal run: the repair names defaults.planning
+	ollamaOverride bool // -ollama-url was passed
+	readsSaved     bool // capability answers are read from the store (a resolver, not -no-cap-probe)
+	// probeAllElsewhere are the providers golem models -probe-all would reach
+	// at another endpoint than this run (probeAllElsewhere).
+	probeAllElsewhere []string
 }
 
 // The accessors below read repairFacts' function fields. A nil func is "no
@@ -263,10 +278,41 @@ func (rf repairFacts) keySource(p string) (source string, literal bool) {
 func (rf repairFacts) edits() bool   { return rf.loaded && rf.configPath != "" }
 func (rf repairFacts) creates() bool { return !rf.loaded && rf.configPath != "" }
 
-// probeAllPointer says the -probe-all pointer applies: an undeclared
-// agent-chain model (the checker skips explicit declarations).
-func (rf repairFacts) probeAllPointer(k provider.ModelKey) bool {
-	return rf.inAgentChain != nil && rf.inAgentChain(k) && (rf.explicitCapsFor == nil || !rf.explicitCapsFor(k))
+// probeAllPointer says the -probe-all pointer can help: a check it would
+// redo (inconclusive, not checked or failed; a recorded no is fresh and is
+// not checked again) of an undeclared agent-chain model (the checker skips
+// explicit declarations), in a run that reads saved answers, where golem
+// models reaches the model's provider at the same endpoint.
+func (rf repairFacts) probeAllPointer(o chainOutcome) bool {
+	switch o.cause {
+	case outcomeInconclusive, outcomeNotChecked, outcomeCheckFailed:
+	default:
+		return false
+	}
+	return rf.readsSaved && !slices.Contains(rf.probeAllElsewhere, o.key.Provider) &&
+		rf.inAgentChain != nil && rf.inAgentChain(o.key) && (rf.explicitCapsFor == nil || !rf.explicitCapsFor(o.key))
+}
+
+// probeAllElsewhere names the providers golem models -probe-all would reach
+// at another endpoint than this run: this run's server override (or
+// discovered backend) went to runTarget, while golem models applies the same
+// flags to the agent route's openai-compat provider. Both differ then.
+func probeAllElsewhere(cfg *config.Config, runTarget string) []string {
+	if runTarget == "" {
+		return nil
+	}
+	agent, err := providerbootstrap.PlanAgentRoute(cfg)
+	if err != nil {
+		return []string{runTarget}
+	}
+	switch modelsTarget, _, ok := openAICompatTargetFromRoute(cfg, agent); {
+	case !ok:
+		return []string{runTarget}
+	case modelsTarget == runTarget:
+		return nil
+	default:
+		return []string{runTarget, modelsTarget}
+	}
 }
 
 // urlFix is how p's URL is changed: the override that set it, its base_url
@@ -300,12 +346,14 @@ func (rf repairFacts) orURLFix(p string, fix []textPart) []textPart {
 // newRepairFacts captures the repair facts for one run. cfg is the effective
 // config (a configless run's default provider included); its providers, model
 // declarations and key references back the repairs. resolve supplies each
-// provider's endpoint and the OpenAI-compatible override source.
-// ollamaOverride says -ollama-url was passed; it targets only a provider named
+// provider's endpoint and the OpenAI-compatible override source. run says
+// what the run passed and reads; -ollama-url targets only a provider named
 // ollama speaking the ollama format.
-func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, planning bool, ollamaOverride bool, resolve endpointResolver) repairFacts {
-	rf := repairFacts{configPath: shortHome(configRepairPath(origin, loaded)), loaded: loaded, defaultsKey: "defaults.agent"}
-	if planning {
+func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, run repairRun, resolve endpointResolver) repairFacts {
+	rf := repairFacts{configPath: shortHome(configRepairPath(origin, loaded)), loaded: loaded, defaultsKey: "defaults.agent",
+		readsSaved: run.readsSaved, probeAllElsewhere: run.probeAllElsewhere}
+	ollamaOverride := run.ollamaOverride
+	if run.planning {
 		rf.defaultsKey = "defaults.planning"
 	}
 	agentChain := map[provider.ModelKey]bool{}
@@ -704,7 +752,7 @@ func declareFixLed(o chainOutcome, rf repairFacts, lead string) []textPart {
 		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in your models.json")
 	}
 	fix = parts(fix, ", then restart golem (see docs/golem.md, Capability checks)")
-	if rf.probeAllPointer(o.key) {
+	if rf.probeAllPointer(o) {
 		fix = parts(fix, "; or have golem test it: ", keep("golem models -probe-all"),
 			", run with the same config and server flags (see docs/golem.md, Capability checks)")
 	}

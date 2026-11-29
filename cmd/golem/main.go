@@ -1450,7 +1450,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		resolver = bundle.Models // concrete *provider.ModelRegistry; always non-nil after bootstrap
 	}
 	repairs := func() repairFacts {
-		return newRepairFacts(bundle.Config, origin, loaded, f.goalSet, f.ollamaURL != "", resolveEndpoint)
+		return newRepairFacts(bundle.Config, origin, loaded, repairRun{
+			planning: f.goalSet, ollamaOverride: f.ollamaURL != "", readsSaved: resolver != nil,
+			probeAllElsewhere: probeAllElsewhere(cfg, backendRes.providerKey),
+		}, resolveEndpoint)
 	}
 	if fc != nil {
 		fc.facts, fc.noColor = repairs(), f.noColor
