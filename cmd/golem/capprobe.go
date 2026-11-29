@@ -53,14 +53,14 @@ func probeProgressPrinter(w io.Writer) func(provider.CapabilityProbeProgress) {
 	return func(p provider.CapabilityProbeProgress) {
 		switch p.Stage {
 		case "started":
-			// The host comes from config: quoted, so no control rune reaches the terminal.
-			_, _ = fmt.Fprintf(w, "capability check: %q at %q via %s: reserving %s, each requesting up to %d output tokens\n",
-				p.Key.String(), p.EndpointHost, p.Method, plural(p.ReservedRequests, "request", "requests"), p.MaxOutputTokensPerRequest)
+			// The key and host come from config: cleaned and quoted, so no control rune reaches the terminal.
+			_, _ = fmt.Fprintf(w, "capability check: %s at %s via %s: reserving %s, each requesting up to %d output tokens\n",
+				quotedField(p.Key.String()), quotedField(p.EndpointHost), p.Method, plural(p.ReservedRequests, "request", "requests"), p.MaxOutputTokensPerRequest)
 		case "finished", "cancelled":
-			_, _ = fmt.Fprintf(w, "capability check: %q %s: %s sent\n", p.Key.String(), p.Stage, plural(p.Requests, "request", "requests"))
+			_, _ = fmt.Fprintf(w, "capability check: %s %s: %s sent\n", quotedField(p.Key.String()), p.Stage, plural(p.Requests, "request", "requests"))
 		case "budget_exhausted":
 			// A self-contained fact: a route-time refusal has no command response after it.
-			_, _ = fmt.Fprintf(w, "capability check: %q not checked: %s\n", displayField(p.Key.String()), automaticChecksUsedUpProgress)
+			_, _ = fmt.Fprintf(w, "capability check: %s not checked: %s\n", quotedField(p.Key.String()), automaticChecksUsedUpProgress)
 		}
 	}
 }

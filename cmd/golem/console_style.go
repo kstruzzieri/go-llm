@@ -169,3 +169,8 @@ func escapeNonGraphic(s string) string {
 func displayField(s string) string {
 	return escapeNonGraphic(quoteMarkFloods(s))
 }
+
+// quotedField is the one quoted form of an untrusted name on the console:
+// displayField between double quotes. Never %q of a name: %q passes a mark
+// flood, and %q of cleaned text escapes its escapes a second time.
+func quotedField(s string) string { return `"` + displayField(s) + `"` }

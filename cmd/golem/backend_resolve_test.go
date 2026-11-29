@@ -735,7 +735,7 @@ func TestRejectedOverrideMessages(t *testing.T) {
 }
 
 // TestDiscoveredNoticeEscapesModel pins the discovered-backend notice: both
-// URLs in display form, and the model cleaned before %q quotes it, so a
+// URLs in display form, and the model cleaned and quoted once, so a
 // combining-mark flood cannot draw over the lines around it (#857, C9-6).
 func TestDiscoveredNoticeEscapesModel(t *testing.T) {
 	model := "m" + strings.Repeat("́", 4)
@@ -747,7 +747,7 @@ func TestDiscoveredNoticeEscapesModel(t *testing.T) {
 		t.Fatalf("resolveBackend: %v", err)
 	}
 	want := `openai-compat backend: resolved to http://127.0.0.1:8083 (configured http://127.0.0.1:8080 did not serve "m` +
-		"́́" + `\\u0301\\u0301")`
+		"\u0301\u0301" + `\u0301\u0301")`
 	if res.notice != want {
 		t.Errorf("notice =\n%q\nwant\n%q", res.notice, want)
 	}

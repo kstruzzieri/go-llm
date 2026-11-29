@@ -313,7 +313,7 @@ func renderModelLine(sel string, key provider.ModelKey, exp provider.ToolCallExp
 	}
 
 	if role, ok := declaringRole(cfg, key); ok {
-		line += fmt.Sprintf(" (declared by model entry %q)", role)
+		line += " (declared by model entry " + quotedField(role) + ")"
 	}
 	if !exp.Has {
 		line += "\n  " + remediationHint(sel)

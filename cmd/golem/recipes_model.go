@@ -67,7 +67,7 @@ func applyRecipeModelHint(ctx context.Context, out io.Writer, sess *replSession,
 		err = errors.New("no effective configuration")
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "recipes: %s: model hint %s %q unavailable; using current model\n", gitContextText(invocation.command), arm, key)
+		_, _ = fmt.Fprintf(out, "recipes: %s: model hint %s %s unavailable; using current model\n", gitContextText(invocation.command), arm, quotedField(key))
 		return nil, nil
 	}
 	if !sel.useRecommend && slices.Equal(sel.chain, route.Chain) && sel.useCase == route.UseCase {

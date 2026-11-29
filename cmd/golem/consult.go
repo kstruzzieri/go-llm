@@ -95,8 +95,8 @@ func handleConsult(ctx context.Context, out io.Writer, sess *replSession, line s
 	}
 	c, ok := sess.consultants[name]
 	if !ok {
-		// name is user-typed; %q escapes it so it cannot rewrite the line.
-		_, _ = fmt.Fprintf(out, "unknown consultant %q\n", name)
+		// name is user-typed; quotedField escapes it so it cannot rewrite the line.
+		_, _ = fmt.Fprintf(out, "unknown consultant %s\n", quotedField(name))
 		return
 	}
 	runCtx, cancel := interruptContext(ctx, sess.interrupts)

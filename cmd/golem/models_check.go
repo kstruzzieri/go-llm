@@ -82,7 +82,7 @@ func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []s
 	}
 	for _, it := range plan.Items {
 		if !reported[it.Model] {
-			_, _ = fmt.Fprintf(errOut, "check result %q: not checked: answer became fresh\n", it.Model)
+			_, _ = fmt.Fprintf(errOut, "check result %s: not checked: answer became fresh\n", quotedField(it.Model))
 		}
 	}
 	return nil
@@ -127,13 +127,13 @@ func reportCheckError(ctx context.Context, errOut io.Writer, name string, err er
 	code, _ := configio.CodeOf(err)
 	switch {
 	case code == configio.CodeBatchTooLarge:
-		_, _ = fmt.Fprintf(errOut, "check: provider %q not checked (%s): %q; keep fewer of its models in the agent chain\n", name, code, err)
+		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %q; keep fewer of its models in the agent chain\n", quotedField(name), code, err)
 	case errors.Is(err, provider.ErrEvidenceUnreadable):
-		_, _ = fmt.Fprintf(errOut, "check: provider %q not checked: %s\n", name, evidenceUnreadableReason)
+		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked: %s\n", quotedField(name), evidenceUnreadableReason)
 	case code != "":
-		_, _ = fmt.Fprintf(errOut, "check: provider %q not checked (%s): %q\n", name, code, err)
+		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %q\n", quotedField(name), code, err)
 	default:
-		_, _ = fmt.Fprintf(errOut, "check: provider %q not checked: %q\n", name, err)
+		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked: %q\n", quotedField(name), err)
 	}
 	return nil
 }
@@ -146,7 +146,7 @@ func reportCheckError(ctx context.Context, errOut io.Writer, name string, err er
 // remote server decides.
 func printCheckPlan(out io.Writer, plan configio.CheckPlan) error {
 	var buf bytes.Buffer
-	head := fmt.Sprintf("check plan: provider %q at %q", plan.Provider, plan.EndpointHost) // the host comes from config: quoted, so no control rune reaches the terminal
+	head := "check plan: provider " + quotedField(plan.Provider) + " at " + quotedField(plan.EndpointHost) // the host comes from config: cleaned and quoted, so no control rune reaches the terminal
 	if plan.Force {
 		head += " (forced)"
 	}
@@ -167,8 +167,8 @@ func printCheckPlan(out io.Writer, plan configio.CheckPlan) error {
 		case it.ModelLoads > 0:
 			load = "may load the model once"
 		}
-		_, _ = fmt.Fprintf(&buf, "  %q: %s, %s; usually %s, at most %d; %s; up to %s and %d response bytes per request; %s\n",
-			it.Model, strings.Join(it.Methods, "+"), strings.Join(it.Capabilities, "|"),
+		_, _ = fmt.Fprintf(&buf, "  %s: %s, %s; usually %s, at most %d; %s; up to %s and %d response bytes per request; %s\n",
+			quotedField(it.Model), strings.Join(it.Methods, "+"), strings.Join(it.Capabilities, "|"),
 			plural(it.UsualRequests, "request", "requests"), it.MaxRequests, output, it.RequestTimeout, it.MaxResponseBytes, load)
 	}
 	_, err := buf.WriteTo(out) // includes a partial write without an underlying error
@@ -201,5 +201,5 @@ func (c *modelsCheck) printResult(w io.Writer, r configio.CheckResult) {
 	case r.Code == "" && len(r.Answers) > 0 && c.store != nil:
 		saved = "not saved (store write failed)"
 	}
-	_, _ = fmt.Fprintf(w, "check result %q: %s; %s sent; %s\n", r.Model, outcome, plural(r.Requests, "request", "requests"), saved)
+	_, _ = fmt.Fprintf(w, "check result %s: %s; %s sent; %s\n", quotedField(r.Model), outcome, plural(r.Requests, "request", "requests"), saved)
 }

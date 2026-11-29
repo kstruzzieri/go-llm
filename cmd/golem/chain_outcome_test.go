@@ -18,6 +18,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/configio"
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -846,12 +847,49 @@ func TestUsedUpProgressLine(t *testing.T) {
 		model, want string
 	}{
 		{"b", "capability check: \"lc/b\" not checked: this run's automatic checks are used up\n"},
-		{"be\u0301\u0301\u0301\u0301", "capability check: \"lc/be\u0301\u0301\\\\u0301\\\\u0301\" not checked: this run's automatic checks are used up\n"},
+		{"be\u0301\u0301\u0301\u0301", "capability check: \"lc/be\u0301\u0301\\u0301\\u0301\" not checked: this run's automatic checks are used up\n"},
 	} {
 		var out strings.Builder
 		probeProgressPrinter(&out)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "lc", Model: tt.model}, Stage: "budget_exhausted"})
 		if out.String() != tt.want {
 			t.Errorf("line = %q, want %q", out.String(), tt.want)
+		}
+	}
+}
+
+// TestQuotedFieldOnce pins one quoting form for a cleaned name: a mark flood
+// and U+202E in a key or host come out escaped exactly once, at every progress
+// line, the check plan and result, and a rejected -base-url.
+func TestQuotedFieldOnce(t *testing.T) {
+	key := provider.ModelKey{Provider: "lc", Model: "be\u0301\u0301\u0301\u0301\u202e"}
+	const q = `"lc/be` + "\u0301\u0301" + `\u0301\u0301\u202e"`
+	const host = "ev\u202eil:11434"
+	const qhost = `"ev\u202eil:11434"`
+	progress := func(p provider.CapabilityProbeProgress) string {
+		var out strings.Builder
+		p.Key = key
+		probeProgressPrinter(&out)(p)
+		return out.String()
+	}
+	var plan, result strings.Builder
+	if err := printCheckPlan(&plan, configio.CheckPlan{Provider: "p\u202e", EndpointHost: host, Items: []configio.CheckItem{{Model: key.Model, Methods: []string{"list"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	(&modelsCheck{}).printResult(&result, configio.CheckResult{Model: key.Model, Code: "server_error", Requests: 1})
+	_, berr := validateBaseURLOverride("http://h\u3000x:1/v1", "-base-url")
+	for _, tc := range []struct{ name, got, want string }{
+		{"started", progress(provider.CapabilityProbeProgress{EndpointHost: host, Method: "chat-stream-tools", Stage: "started", ReservedRequests: 2, MaxOutputTokensPerRequest: 64}),
+			"capability check: " + q + " at " + qhost + " via chat-stream-tools: reserving 2 requests, each requesting up to 64 output tokens\n"},
+		{"finished", progress(provider.CapabilityProbeProgress{Stage: "finished", Requests: 1}), "capability check: " + q + " finished: 1 request sent\n"},
+		{"cancelled", progress(provider.CapabilityProbeProgress{Stage: "cancelled", Requests: 2}), "capability check: " + q + " cancelled: 2 requests sent\n"},
+		{"not checked", progress(provider.CapabilityProbeProgress{Stage: "budget_exhausted"}), "capability check: " + q + " not checked: this run's automatic checks are used up\n"},
+		{"plan", plan.String(), `check plan: provider "p\u202e" at ` + qhost + ": 1 model to check\n" +
+			`  "be` + "\u0301\u0301" + `\u0301\u0301\u202e": list, ; usually 0 requests, at most 0; generates nothing; up to 0s and 0 response bytes per request; loads no model` + "\n"},
+		{"result", result.String(), `check result "be` + "\u0301\u0301" + `\u0301\u0301\u202e": server_error; 1 request sent; not saved` + "\n"},
+		{"-base-url", berr.Error(), `golem: -base-url: pass the server root without the /v1 suffix (the client appends API paths): got "http://h\u3000x:1/v1"`},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s =\n%q\nwant\n%q", tc.name, tc.got, tc.want)
 		}
 	}
 }
