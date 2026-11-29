@@ -143,6 +143,26 @@ func TestNewSQLiteStorePreservesFileURI(t *testing.T) {
 	}
 }
 
+// TestNewSQLiteStoreRefusesAQueryItCannotRead: URL.Query drops every pair of
+// a query past Go's parameter limit, so rebuilding the DSN from it would lose
+// mode=memory and open a disk file. The open must fail instead and create
+// nothing (#886).
+func TestNewSQLiteStoreRefusesAQueryItCannotRead(t *testing.T) {
+	t.Chdir(t.TempDir())
+	uri := "file:x.db?mode=memory" + strings.Repeat("&x=1", 10000)
+	store, err := NewSQLiteStore(uri)
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("NewSQLiteStore succeeded; want a query error")
+	}
+	if !strings.Contains(err.Error(), "query") {
+		t.Fatalf("err = %v, want a query error", err)
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+		t.Fatalf("working directory after the refused open: %v, %v; want it empty", entries, err)
+	}
+}
+
 func TestSQLiteReadWriteDSNPreservesSpecialDSNs(t *testing.T) {
 	t.Run("shared memory URI", func(t *testing.T) {
 		dsn, err := sqliteReadWriteDSN("file::memory:?cache=shared")

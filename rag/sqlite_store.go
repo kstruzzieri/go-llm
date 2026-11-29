@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -170,7 +171,13 @@ func sqliteReadWriteDSN(dbPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	q := u.Query()
+	// Not u.Query(): it drops every pair of a query it cannot parse (one past
+	// Go's parameter limit), and the DSN rebuilt from it would lose a mode
+	// such as memory or ro and open the file read-write (#886).
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("URI %q has a query Go cannot read: %w", dbPath, err)
+	}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Set("_txlock", "immediate")
 	u.RawQuery = q.Encode()

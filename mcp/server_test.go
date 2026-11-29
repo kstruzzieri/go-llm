@@ -1006,7 +1006,7 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 	defer mock.Close()
 	// uri spells dir/nested/rag.db as a file: URI, escaped so a temp dir
 	// holding "#" or "%" stays one filename.
-	uri := func(dir string) string {
+	uri := func(t *testing.T, dir string) string {
 		u, err := sqlitedsn.FileURL(filepath.Join(dir, "nested", "rag.db"))
 		if err != nil {
 			t.Fatal(err)
@@ -1015,20 +1015,20 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name    string
-		input   func(dir string) string
+		input   func(t *testing.T, dir string) string
 		inCwd   bool   // the database resolves under the working directory
 		mkdir   bool   // the database's folder already exists
 		noFile  bool   // the input names no file
 		wantCwd string // working-directory entries after startup
 		wantErr string
 	}{
-		{name: "plain path", input: func(dir string) string { return filepath.Join(dir, "nested", "rag.db") }},
+		{name: "plain path", input: func(_ *testing.T, dir string) string { return filepath.Join(dir, "nested", "rag.db") }},
 		{name: "file URI", input: uri},
 		{name: "file URI, existing folder", input: uri, mkdir: true},
-		{name: "file URI with query", input: func(dir string) string { return uri(dir) + "?cache=private" }},
-		{name: "relative file URI", input: func(string) string { return "file:nested/rag.db" }, inCwd: true, wantCwd: "nested"},
-		{name: "memory", input: func(string) string { return ":memory:" }, noFile: true},
-		{name: "unpredictable URI", input: func(dir string) string { return uri(dir) + "?vfs=unix" }, wantErr: "selects a VFS"},
+		{name: "file URI with query", input: func(t *testing.T, dir string) string { return uri(t, dir) + "?cache=private" }},
+		{name: "relative file URI", input: func(*testing.T, string) string { return "file:nested/rag.db" }, inCwd: true, wantCwd: "nested"},
+		{name: "memory", input: func(*testing.T, string) string { return ":memory:" }, noFile: true},
+		{name: "unpredictable URI", input: func(t *testing.T, dir string) string { return uri(t, dir) + "?vfs=unix" }, wantErr: "selects a VFS"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1043,7 +1043,7 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath(tc.input(dir)))
+			s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath(tc.input(t, dir)))
 			if err == nil {
 				defer func() { _ = s.Close() }()
 			}
@@ -1085,7 +1085,8 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 func TestWithRAGPath_RelativeURIReplacementKeepsDatabase(t *testing.T) {
 	mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
 	defer mock.Close()
-	t.Chdir(t.TempDir())
+	first := t.TempDir()
+	t.Chdir(first)
 	s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath("file:rag.db"))
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -1098,9 +1099,20 @@ func TestWithRAGPath_RelativeURIReplacementKeepsDatabase(t *testing.T) {
 	db := store.DB()
 	db.SetMaxIdleConns(0)
 	t.Chdir(t.TempDir())
-	var tables int
-	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table'").Scan(&tables); err != nil || tables == 0 {
-		t.Fatalf("replacement connection sees %d tables (err %v), want the migrated schema", tables, err)
+	var opened string
+	if err := db.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&opened); err != nil {
+		t.Fatalf("replacement connection: %v", err)
+	}
+	got, err := os.Stat(opened)
+	if err != nil {
+		t.Fatalf("replacement connection opened %q: %v", opened, err)
+	}
+	want, err := os.Stat(filepath.Join(first, "rag.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(got, want) {
+		t.Fatalf("replacement connection opened %q, want the database in the first directory", opened)
 	}
 	if _, err := os.Stat("rag.db"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("replacement connection created a database in the new working directory: stat err = %v", err)
