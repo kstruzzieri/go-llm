@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -34,9 +35,11 @@ const maxSymlinks = 200
 // is free of symlinks and "..". On Windows SQLite keeps the lexical full
 // pathname (GetFullPathNameW), and so does Resolve.
 //
-// A relative file: URI is rewritten to an absolute one in the DSN, so a
+// On Unix a DSN that names a file names diskPath itself, query kept, so a
 // connection database/sql opens after a working-directory change reaches the
-// same file. Resolve rejects, before anything is created, inputs whose target
+// same file, whatever spelling of the working directory (a $PWD alias)
+// os.Getwd returned (#886); on Windows it names the same lexical full path.
+// Resolve rejects, before anything is created, inputs whose target
 // cannot be predicted or that SQLite reads differently from Go: a NUL anywhere
 // in the decoded filename or query, more than one mode parameter, a vfs
 // parameter, a query Go's parser would drop pairs from (such as one with ";"),
@@ -48,6 +51,14 @@ const maxSymlinks = 200
 // The file can still change between Resolve and the open; CheckMainFile
 // detects SQLite and Resolve disagreeing, not a concurrent swap.
 func Resolve(input string, busy time.Duration) (dsn, diskPath string, err error) {
+	return ResolveWith(input, busy, nil)
+}
+
+// ResolveWith is Resolve with set's parameters replacing any of the same name
+// in the DSN's query. A store opener passes its own connection settings (such
+// as _txlock) here, so the input's query is parsed and rendered once and the
+// DSN never carries more parameters than the input plus busy_timeout and set.
+func ResolveWith(input string, busy time.Duration, set url.Values) (dsn, diskPath string, err error) {
 	if input == "" || input == ":memory:" {
 		return input, "", nil
 	}
@@ -74,7 +85,7 @@ func Resolve(input string, busy time.Duration) (dsn, diskPath string, err error)
 	case !isURI:
 		name = u.Path
 	case memory:
-		dsn, err := withBusyTimeout(u, busy)
+		dsn, err := renderDSN(u, busy, set)
 		return dsn, "", err
 	default:
 		if err := absolutizeURI(u, &name); err != nil {
@@ -94,7 +105,10 @@ func Resolve(input string, busy time.Duration) (dsn, diskPath string, err error)
 			return "", diskPath, fmt.Errorf("sqlitedsn: URI %q requires an existing database for mode=%s: %w", input, mode, err)
 		}
 	}
-	if dsn, err = withBusyTimeout(u, busy); err != nil {
+	if runtime.GOOS != "windows" {
+		u.Opaque, u.Path, u.RawPath = "", diskPath, ""
+	}
+	if dsn, err = renderDSN(u, busy, set); err != nil {
 		return "", "", err
 	}
 	return dsn, diskPath, nil
@@ -278,21 +292,47 @@ func CheckMainFile(ctx context.Context, db *sql.DB, diskPath string) error {
 	return fmt.Errorf("sqlitedsn: read main database file: %w", sql.ErrNoRows)
 }
 
-// withBusyTimeout renders u with a busy_timeout pragma unless its query
-// already carries one; WithBusyTimeout documents the rule. A query Go cannot
-// parse is an error: URL.Query would drop the unreadable pairs, and past Go's
-// parameter limit every pair, losing a mode such as memory or ro (#886).
-func withBusyTimeout(u *url.URL, timeout time.Duration) (string, error) {
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return "", fmt.Errorf("sqlitedsn: URI %q has a query Go cannot read: %w", u.String(), err)
-	}
-	for _, p := range q["_pragma"] {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(p)), "busy_timeout") {
-			return u.String(), nil
+// renderDSN renders u with a busy_timeout pragma unless one of its _pragma
+// values already assigns it (WithBusyTimeout documents the rule), and with
+// set's parameters replacing any of the same name. The query is parsed once
+// and, when something changes, encoded once. A query Go cannot parse is an
+// error: URL.Query would drop the unreadable pairs, and past Go's parameter
+// limit every pair, losing a mode such as memory or ro (#886). An empty query
+// is not parsed, since Go counts it as one parameter.
+func renderDSN(u *url.URL, busy time.Duration, set url.Values) (string, error) {
+	q := url.Values{}
+	if u.RawQuery != "" {
+		var err error
+		if q, err = url.ParseQuery(u.RawQuery); err != nil {
+			return "", fmt.Errorf("sqlitedsn: URI %q has a query Go cannot read: %w", u.String(), err)
 		}
 	}
-	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", timeout.Milliseconds()))
+	hasBusy := slices.ContainsFunc(q["_pragma"], setsBusyTimeout)
+	if hasBusy && len(set) == 0 {
+		return u.String(), nil
+	}
+	if !hasBusy {
+		q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busy.Milliseconds()))
+	}
+	for k, vs := range set {
+		q[k] = vs
+	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
+}
+
+// setsBusyTimeout reports whether a _pragma value assigns busy_timeout, as in
+// "busy_timeout(250)", "busy_timeout = 250" or "main.busy_timeout(250)",
+// rather than only reading it ("busy_timeout").
+func setsBusyTimeout(pragma string) bool {
+	p := strings.ToLower(strings.TrimSpace(pragma))
+	if schema, rest, ok := strings.Cut(p, "."); ok && !strings.ContainsAny(schema, "(=") {
+		p = strings.TrimSpace(rest)
+	}
+	rest, ok := strings.CutPrefix(p, "busy_timeout")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	return strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "=")
 }

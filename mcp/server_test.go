@@ -1120,20 +1120,31 @@ func TestWithRAGPath_RelativeURIReplacementKeepsDatabase(t *testing.T) {
 }
 
 // TestWithRAGPath_AddsEachConnectionSettingOnce: the store's DSN gets
-// busy_timeout from Resolve and _txlock from rag, once each, so a URI as close
-// to Go's query-parameter limit as one that opened before still opens (#886).
+// busy_timeout and _txlock once each, applied to the parsed caller query
+// together, so a URI as close to Go's query-parameter limit as one that opened
+// before still opens (#886).
 func TestWithRAGPath_AddsEachConnectionSettingOnce(t *testing.T) {
-	// Two caller pairs plus busy_timeout and _txlock is 4, under a limit of 5.
-	t.Setenv("GODEBUG", "urlmaxqueryparams=5")
 	mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
 	defer mock.Close()
-	u, err := sqlitedsn.FileURL(filepath.Join(t.TempDir(), "rag.db"))
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name, limit, query string
+	}{
+		// Two caller pairs plus busy_timeout and _txlock is 4, under 5.
+		{"two pairs", "5", "cache=private&a=1"},
+		// Two _txlock pairs collapse into rag's one: 2 with busy_timeout, under 3.
+		{"repeated _txlock", "3", "_txlock=deferred&_txlock=exclusive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GODEBUG", "urlmaxqueryparams="+tc.limit)
+			u, err := sqlitedsn.FileURL(filepath.Join(t.TempDir(), "rag.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath(u.String()+"?"+tc.query))
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+			_ = s.Close()
+		})
 	}
-	s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath(u.String()+"?cache=private&a=1"))
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	_ = s.Close()
 }

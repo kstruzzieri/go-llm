@@ -146,10 +146,52 @@ func TestLinkedSQLiteHasWALResetFix(t *testing.T) {
 // (#886). GODEBUG pins a small limit so the ambient setting cannot hide it.
 func TestWithBusyTimeoutRefusesAQueryItCannotRead(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
-	path := filepath.ToSlash(filepath.Join(t.TempDir(), "x.db"))
 	for _, query := range []string{"mode=memory&a=1&b=2", "mode=memory&x=%zz", "mode=memory&x=1;y=2"} {
-		if dsn, err := WithBusyTimeout("file:"+path+"?"+query, 5*time.Second); err == nil {
+		if dsn, err := WithBusyTimeout("file:x.db?"+query, 5*time.Second); err == nil {
 			t.Errorf("WithBusyTimeout(?%s) = %q, want a query error", query, dsn)
+		}
+	}
+}
+
+// TestWithBusyTimeoutAddsTheDefaultUnlessAPragmaAssignsIt: a _pragma that only
+// reads busy_timeout leaves the connection at SQLite's 0, so the default is
+// still added; a schema-qualified assignment is the caller's timeout, so no
+// second one is added (#886). Both are checked by what the connection reports.
+func TestWithBusyTimeoutAddsTheDefaultUnlessAPragmaAssignsIt(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, tc := range []struct {
+		pragma  string
+		pragmas []string
+		want    int
+	}{
+		{"busy_timeout", []string{"busy_timeout", "busy_timeout(5000)"}, 5000},
+		{"main.busy_timeout(250)", []string{"main.busy_timeout(250)"}, 250},
+		{"busy_timeout = 250", []string{"busy_timeout = 250"}, 250},
+		{"busy_timeoutx(1)", []string{"busy_timeoutx(1)", "busy_timeout(5000)"}, -1},
+	} {
+		dsn, err := WithBusyTimeout("file:x.db?_pragma="+url.QueryEscape(tc.pragma), 5*time.Second)
+		if err != nil {
+			t.Fatalf("WithBusyTimeout(%q): %v", tc.pragma, err)
+		}
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := u.Query()["_pragma"]; !slices.Equal(got, tc.pragmas) {
+			t.Errorf("WithBusyTimeout(%q) pragmas = %q, want %q", tc.pragma, got, tc.pragmas)
+		}
+		if tc.want < 0 {
+			continue // not a pragma SQLite knows; only the rendering is checked
+		}
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got int
+		err = db.QueryRow("PRAGMA busy_timeout").Scan(&got)
+		_ = db.Close()
+		if err != nil || got != tc.want {
+			t.Errorf("WithBusyTimeout(%q): connection busy_timeout = %d, %v; want %d", tc.pragma, got, err, tc.want)
 		}
 	}
 }
