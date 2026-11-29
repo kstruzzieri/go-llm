@@ -995,3 +995,75 @@ func TestServerAutoDiscoverRefusesWorkingDirKey(t *testing.T) {
 		t.Errorf("listener received %d requests, want 0", got)
 	}
 }
+
+// TestWithRAGPath_CreatesOnlyTheDatabaseFolder: go-llm-mcp -rag-db accepts a
+// file: URI; startup must create the folder of the file SQLite opens, never a
+// folder named after the raw URI text in the working directory, and must
+// create nothing for a URI whose file cannot be predicted (#886).
+func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
+	mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
+	defer mock.Close()
+	slash := func(dir string) string { return filepath.ToSlash(filepath.Join(dir, "nested", "rag.db")) }
+	for _, tc := range []struct {
+		name    string
+		input   func(dir string) string
+		inCwd   bool   // the database resolves under the working directory
+		mkdir   bool   // the database's folder already exists
+		noFile  bool   // the input names no file
+		wantCwd string // working-directory entries after startup
+		wantErr string
+	}{
+		{name: "plain path", input: func(dir string) string { return filepath.Join(dir, "nested", "rag.db") }},
+		{name: "file URI", input: func(dir string) string { return "file:" + slash(dir) }},
+		{name: "file URI, existing folder", input: func(dir string) string { return "file:" + slash(dir) }, mkdir: true},
+		{name: "file URI with query", input: func(dir string) string { return "file:" + slash(dir) + "?cache=private" }},
+		{name: "relative file URI", input: func(string) string { return "file:nested/rag.db" }, inCwd: true, wantCwd: "nested"},
+		{name: "memory", input: func(string) string { return ":memory:" }, noFile: true},
+		{name: "unpredictable URI", input: func(dir string) string { return "file:" + slash(dir) + "?vfs=unix" }, wantErr: "selects a VFS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cwd := t.TempDir()
+			t.Chdir(cwd)
+			base := dir
+			if tc.inCwd {
+				base = cwd
+			}
+			if tc.mkdir {
+				if err := os.Mkdir(filepath.Join(base, "nested"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath(tc.input(dir)))
+			if err == nil {
+				defer func() { _ = s.Close() }()
+			}
+			switch {
+			case tc.wantErr != "":
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("NewServer err = %v, want one containing %q", err, tc.wantErr)
+				}
+				if _, statErr := os.Stat(filepath.Join(base, "nested")); !os.IsNotExist(statErr) {
+					t.Errorf("refused URI created its folder: stat err = %v", statErr)
+				}
+			case err != nil:
+				t.Fatalf("NewServer: %v", err)
+			case !tc.noFile:
+				if _, err := os.Stat(filepath.Join(base, "nested", "rag.db")); err != nil {
+					t.Errorf("RAG database not at %s: %v", filepath.Join(base, "nested", "rag.db"), err)
+				}
+			}
+			entries, err := os.ReadDir(cwd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			if got := strings.Join(names, ","); got != tc.wantCwd {
+				t.Errorf("working directory after startup holds %q, want %q", got, tc.wantCwd)
+			}
+		})
+	}
+}

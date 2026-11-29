@@ -472,10 +472,21 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 	// Step 4: Open RAG store if not disabled (before model resolution
 	// so that rebuildDerivedClients can wire up indexer/retriever).
 	if !s.ragDisabled && s.ragPath != "" {
-		parentDir := filepath.Dir(s.ragPath)
-		if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		// Create the folder of the file SQLite opens, never the raw input's:
+		// for a file: URI that is a "file:..." folder in the working directory
+		// (#886). Resolve runs before anything is created, so an input it
+		// refuses leaves nothing behind; an in-memory database needs no folder.
+		_, disk, err := sqlitedsn.Resolve(s.ragPath, 0)
+		if err != nil {
 			cleanupStartupFailure()
-			return nil, fmt.Errorf("mcp: create RAG directory %q: %w", parentDir, err)
+			return nil, fmt.Errorf("mcp: open RAG store: %w", err)
+		}
+		if disk != "" {
+			parentDir := filepath.Dir(disk)
+			if err := os.MkdirAll(parentDir, 0o755); err != nil {
+				cleanupStartupFailure()
+				return nil, fmt.Errorf("mcp: create RAG directory %q: %w", parentDir, err)
+			}
 		}
 		store, err := rag.NewSQLiteStore(s.ragPath)
 		if err != nil {
