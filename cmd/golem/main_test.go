@@ -45,6 +45,14 @@ const dataHomeChosenEnv = "GOLEM_TEST_DATA_HOME_CHOSEN"
 // them touches the data directory: two report exactly what they inherit, and
 // three end in os.Exit, which would strand a temp dir made here.
 func TestMain(m *testing.M) {
+	// The developer's backend and config never reach a test: every in-process
+	// run and every child that inherits this environment sees neither. A test
+	// that wants one sets it with t.Setenv.
+	for _, name := range []string{sourceEnvBaseURL, "GO_LLM_CONFIG"} {
+		if err := os.Unsetenv(name); err != nil {
+			panic(err)
+		}
+	}
 	scrubbed := slices.ContainsFunc([]string{"TestContainmentHelper", "TestMCPEnvProbeProcess", "TestMCPTrustStdioProcess", "TestProjectTrustAgentflowProcess"}, func(name string) bool {
 		return slices.Contains(os.Args, "-test.run=^"+name+"$")
 	})
@@ -81,6 +89,17 @@ func TestDataHomeIsUnderTempDir(t *testing.T) {
 	}
 	if info, err := os.Stat(got); err != nil || !info.IsDir() {
 		t.Fatalf("data home is not a directory: %v", err)
+	}
+}
+
+// TestDeveloperEnvScrubbed pins that no in-process run and no child that
+// inherits this process's environment sees the developer's GO_LLM_BASE_URL or
+// GO_LLM_CONFIG: either would point golem at a real server or config.
+func TestDeveloperEnvScrubbed(t *testing.T) {
+	for _, name := range []string{sourceEnvBaseURL, "GO_LLM_CONFIG"} {
+		if v, ok := os.LookupEnv(name); ok {
+			t.Errorf("%s is set in the test process (%d bytes)", name, len(v))
+		}
 	}
 }
 
