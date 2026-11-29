@@ -476,7 +476,11 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 		// for a file: URI that is a "file:..." folder in the working directory
 		// (#886). Resolve runs before anything is created, so an input it
 		// refuses leaves nothing behind; an in-memory database needs no folder.
-		_, disk, err := sqlitedsn.Resolve(s.ragPath, 0)
+		// The store opens Resolve's DSN, which makes a relative URI absolute,
+		// so a connection the pool opens after a working-directory change
+		// reaches the same file. Its busy_timeout matches the one
+		// NewSQLiteStore sets.
+		dsn, disk, err := sqlitedsn.Resolve(s.ragPath, 5*time.Second)
 		if err != nil {
 			cleanupStartupFailure()
 			return nil, fmt.Errorf("mcp: open RAG store: %w", err)
@@ -488,7 +492,7 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 				return nil, fmt.Errorf("mcp: create RAG directory %q: %w", parentDir, err)
 			}
 		}
-		store, err := rag.NewSQLiteStore(s.ragPath)
+		store, err := rag.NewSQLiteStore(dsn)
 		if err != nil {
 			cleanupStartupFailure()
 			return nil, fmt.Errorf("mcp: open RAG store: %w", err)

@@ -19,6 +19,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/completion"
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
@@ -1003,7 +1004,15 @@ func TestServerAutoDiscoverRefusesWorkingDirKey(t *testing.T) {
 func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 	mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
 	defer mock.Close()
-	slash := func(dir string) string { return filepath.ToSlash(filepath.Join(dir, "nested", "rag.db")) }
+	// uri spells dir/nested/rag.db as a file: URI, escaped so a temp dir
+	// holding "#" or "%" stays one filename.
+	uri := func(dir string) string {
+		u, err := sqlitedsn.FileURL(filepath.Join(dir, "nested", "rag.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u.String()
+	}
 	for _, tc := range []struct {
 		name    string
 		input   func(dir string) string
@@ -1014,12 +1023,12 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 		wantErr string
 	}{
 		{name: "plain path", input: func(dir string) string { return filepath.Join(dir, "nested", "rag.db") }},
-		{name: "file URI", input: func(dir string) string { return "file:" + slash(dir) }},
-		{name: "file URI, existing folder", input: func(dir string) string { return "file:" + slash(dir) }, mkdir: true},
-		{name: "file URI with query", input: func(dir string) string { return "file:" + slash(dir) + "?cache=private" }},
+		{name: "file URI", input: uri},
+		{name: "file URI, existing folder", input: uri, mkdir: true},
+		{name: "file URI with query", input: func(dir string) string { return uri(dir) + "?cache=private" }},
 		{name: "relative file URI", input: func(string) string { return "file:nested/rag.db" }, inCwd: true, wantCwd: "nested"},
 		{name: "memory", input: func(string) string { return ":memory:" }, noFile: true},
-		{name: "unpredictable URI", input: func(dir string) string { return "file:" + slash(dir) + "?vfs=unix" }, wantErr: "selects a VFS"},
+		{name: "unpredictable URI", input: func(dir string) string { return uri(dir) + "?vfs=unix" }, wantErr: "selects a VFS"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1048,6 +1057,8 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 				}
 			case err != nil:
 				t.Fatalf("NewServer: %v", err)
+			case s.store == nil:
+				t.Fatal("RAG store not opened")
 			case !tc.noFile:
 				if _, err := os.Stat(filepath.Join(base, "nested", "rag.db")); err != nil {
 					t.Errorf("RAG database not at %s: %v", filepath.Join(base, "nested", "rag.db"), err)
@@ -1065,5 +1076,33 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 				t.Errorf("working directory after startup holds %q, want %q", got, tc.wantCwd)
 			}
 		})
+	}
+}
+
+// TestWithRAGPath_RelativeURIReplacementKeepsDatabase: a relative file: URI is
+// resolved once at startup, so a connection the pool opens after the working
+// directory changes reaches the same database, not a new one there (#886).
+func TestWithRAGPath_RelativeURIReplacementKeepsDatabase(t *testing.T) {
+	mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
+	defer mock.Close()
+	t.Chdir(t.TempDir())
+	s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath("file:rag.db"))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	store, ok := s.store.(*rag.SQLiteStore)
+	if !ok {
+		t.Fatalf("store is %T, want *rag.SQLiteStore", s.store)
+	}
+	db := store.DB()
+	db.SetMaxIdleConns(0)
+	t.Chdir(t.TempDir())
+	var tables int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table'").Scan(&tables); err != nil || tables == 0 {
+		t.Fatalf("replacement connection sees %d tables (err %v), want the migrated schema", tables, err)
+	}
+	if _, err := os.Stat("rag.db"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("replacement connection created a database in the new working directory: stat err = %v", err)
 	}
 }
