@@ -635,14 +635,6 @@ func copyFacts(t *testing.T, loaded, planning, ollamaOverride bool) repairFacts 
 // entryText is an attention entry flattened to its text.
 type entryText struct{ headline, reason, consequence, fix, detail string }
 
-func partsText(ps []textPart) string {
-	var b strings.Builder
-	for _, p := range ps {
-		b.WriteString(p.s)
-	}
-	return b.String()
-}
-
 func entryTextOf(e attentionEntry) entryText {
 	return entryText{partsText(e.headline), e.reason, e.consequence, partsText(e.fix), e.detail}
 }

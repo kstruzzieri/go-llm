@@ -2418,6 +2418,46 @@ func TestFatalRecommendationThroughMain(t *testing.T) {
 	}
 }
 
+// TestFatalSummary pins main's summary for each chain a check runs on.
+func TestFatalSummary(t *testing.T) {
+	listing := chainOutcome{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}
+	refused := chainOutcome{chain: chainRecommend, key: provider.ModelKey{Provider: "p", Model: "c"}, position: -1, cause: outcomeNotChecked}
+	for _, tt := range []struct {
+		name, defaultsKey string
+		outcomes          []chainOutcome
+		want              string
+	}{
+		{"agent", "defaults.agent", []chainOutcome{{chain: chainAgent, cause: outcomeNotDeclared}}, "the agent chain failed its tool-capability check"},
+		{"no outcomes", "defaults.agent", nil, "the agent chain failed its tool-capability check"},
+		{"planning", "defaults.planning", []chainOutcome{{chain: chainAgent, cause: outcomeNotDeclared}}, "the planning chain failed its tool-capability check"},
+		{"dispatch under -goal", "defaults.planning", []chainOutcome{{chain: chainDispatch, cause: outcomeNotDeclared}}, "the dispatch chain failed its tool-capability check"},
+		{"recommend with a candidate", "defaults.agent", []chainOutcome{listing, refused}, "model recommendation found no model that calls tools"},
+		{"recommend with no listing", "defaults.agent", []chainOutcome{listing, listing}, "model recommendation could not list any models"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			oe := &preflightOutcomeError{outcomes: tt.outcomes, facts: repairFacts{defaultsKey: tt.defaultsKey}}
+			if got := fatalSummary(oe); got != tt.want {
+				t.Errorf("fatalSummary = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestFatalSummaryNotRepeated pins that a lone entry whose headline is the
+// summary is drawn inline, once: every provider's listing failed in
+// recommendation mode.
+func TestFatalSummaryNotRepeated(t *testing.T) {
+	oe := &preflightOutcomeError{err: errors.New("golem: tool-capability preflight (recommend): down"), noColor: true,
+		outcomes: []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}},
+		facts:    repairFacts{configPath: "~/proj/models.json", defaultsKey: "defaults.agent"}}
+	const want = "golem: model recommendation could not list any models\n" +
+		"   Golem does not start.\n" +
+		"   Fix: check that the model servers in ~/proj/models.json are running\n"
+	if got := renderFatalPreflight(oe); got != want {
+		t.Errorf("rendered =\n%q\nwant\n%q", got, want)
+	}
+}
+
 // TestFatalPreflightKeepsLegacyWarnings pins a backend warning folded into a
 // fatal preflight: today's "golem: <warning>" line, then the summary.
 func TestFatalPreflightKeepsLegacyWarnings(t *testing.T) {

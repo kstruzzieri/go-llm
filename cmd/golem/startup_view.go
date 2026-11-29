@@ -22,6 +22,15 @@ type textPart struct {
 func plain(s string) textPart { return textPart{s: s} }
 func keep(s string) textPart  { return textPart{s: s, keep: true} }
 
+// partsText is parts' text, joined as drawn on one line.
+func partsText(parts []textPart) string {
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString(p.s)
+	}
+	return b.String()
+}
+
 // wrapParts fills lines greedily to width columns, breaking only at spaces
 // outside keep parts. A token wider than the line stands alone, whole. first
 // prefixes line 1 and cont the rest; both count toward width.
@@ -64,11 +73,16 @@ type attentionEntry struct {
 
 // renderCommandResponse draws entries for a command response: one entry
 // inline after lead, or lead+summary followed by the entries (numbered when
-// there are two or more). Lines wrap at style.width.
+// there are two or more). A lone entry whose headline is the summary is drawn
+// inline even under alwaysSummary, so the sentence is not printed twice.
+// Lines wrap at style.width.
 func renderCommandResponse(style consoleStyle, lead, summary string, entries []attentionEntry, verbose, alwaysSummary bool) string {
 	const base = "   "
 	var out []string
 	numbered := len(entries) > 1
+	if len(entries) == 1 && partsText(entries[0].headline) == summary {
+		alwaysSummary = false
+	}
 	if numbered || alwaysSummary {
 		out = append(out, wrapParts([]textPart{plain(lead + summary)}, style.width, "", base)...)
 	}
