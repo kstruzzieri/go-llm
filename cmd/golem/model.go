@@ -76,7 +76,7 @@ func resolveModelSelection(eff *providerbootstrap.Effective, input string) (prov
 		if _, configured := cfg.Providers[prov]; configured {
 			if model == "" {
 				return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf(
-					"golem: /model set %q: empty model id after provider %q; use provider/model", sel, prov)
+					"golem: /model set %s: empty model id after provider %s; use provider/model", quotedField(sel), quotedField(prov))
 			}
 			return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{sel}}, selectorModel, nil
 		}
@@ -91,8 +91,8 @@ func resolveModelSelection(eff *providerbootstrap.Effective, input string) (prov
 	sort.Strings(keys)
 	if len(keys) != 1 {
 		return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf(
-			"golem: /model set %q: ambiguous with %d providers configured (%s); use provider/model",
-			sel, len(keys), strings.Join(keys, ", "))
+			"golem: /model set %s: ambiguous with %d providers configured (%s); use provider/model",
+			quotedField(sel), len(keys), displayField(strings.Join(keys, ", ")))
 	}
 	return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{keys[0] + "/" + sel}}, selectorModel, nil
 }
@@ -262,6 +262,10 @@ func (s modelSelection) chainLine() string {
 	}
 	return fmt.Sprintf("%s (strict; use case: %s)", strings.Join(s.chain, " -> "), s.useCase)
 }
+
+// modelStatusChainLine is the /model "chain:" line, cleaned as the role and
+// model lines are.
+func modelStatusChainLine(s modelSelection) string { return "chain: " + displayField(s.chainLine()) }
 
 // modelStatusUsage is the single line every malformed /model form prints.
 // Reaching it resolves nothing, so a malformed command performs no provider
@@ -608,7 +612,7 @@ func writeModelStatus(out io.Writer, sess *replSession) {
 	default:
 		_, _ = fmt.Fprintf(out, "model: %s\n", displayField(sel.requested))
 	}
-	_, _ = fmt.Fprintf(out, "chain: %s\n", rawArgsLine(sel.chainLine()))
+	_, _ = fmt.Fprintln(out, modelStatusChainLine(sel))
 	_, _ = fmt.Fprintln(out, inputCeilingResolution{
 		ceiling:      sess.runtime.Budget().InputCeiling,
 		source:       sel.ceilingSource,
@@ -619,5 +623,5 @@ func writeModelStatus(out io.Writer, sess *replSession) {
 	if last == "" {
 		last = "not yet routed"
 	}
-	_, _ = fmt.Fprintf(out, "last routed: %s\n", rawArgsLine(last))
+	_, _ = fmt.Fprintf(out, "last routed: %s\n", displayField(last))
 }

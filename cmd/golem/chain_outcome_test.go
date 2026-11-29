@@ -1160,6 +1160,39 @@ func TestCapabilityChecksDocHeading(t *testing.T) {
 	}
 }
 
+// TestTouchedWritersQuoteNamesOnce pins the one quoting form at the /model
+// set refusals, the check error line and the /model status block: a mark
+// flood is cleaned and a quote escaped, never passed through by %q.
+func TestTouchedWritersQuoteNamesOnce(t *testing.T) {
+	const flood = "b\u0301\u0301\u0301\u0301"
+	const clean = "b\u0301\u0301\\u0301\\u0301"
+	eff, err := providerbootstrap.Materialize(&config.Config{Providers: map[string]config.ProviderConfig{
+		"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+		"q": {BaseURL: "http://127.0.0.1:2", APIFormat: "openai-compat"},
+	}}, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = resolveModelSelection(eff, flood)
+	if want := `golem: /model set "` + clean + `": ambiguous with 2 providers configured (p, q); use provider/model`; err == nil || err.Error() != want {
+		t.Errorf("ambiguous = %v\nwant %s", err, want)
+	}
+	_, _, err = resolveModelSelection(eff, "p/")
+	if want := `golem: /model set "p/": empty model id after provider "p"; use provider/model`; err == nil || err.Error() != want {
+		t.Errorf("empty model id = %v\nwant %s", err, want)
+	}
+	var out strings.Builder
+	if rerr := reportCheckError(t.Context(), &out, "p", errors.New(`server said "`+flood+`"`)); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if want := `check: provider "p" not checked: "server said \"` + clean + `\""` + "\n"; out.String() != want {
+		t.Errorf("check error = %q\nwant %q", out.String(), want)
+	}
+	if got, want := modelStatusChainLine(modelSelection{chain: []string{"p/" + flood}, useCase: "agent"}), "chain: p/"+clean+" (strict; use case: agent)"; got != want {
+		t.Errorf("chain line = %q, want %q", got, want)
+	}
+}
+
 // TestFieldBoundaryCleaning pins that invalid UTF-8 and a mark flood are
 // cleaned inside one keep part, at a headline and in a fix.
 func TestFieldBoundaryCleaning(t *testing.T) {

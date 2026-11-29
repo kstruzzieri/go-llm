@@ -64,7 +64,7 @@ func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []s
 		return reportCheckError(ctx, errOut, name, err)
 	}
 	if err := printCheckPlan(errOut, plan); err != nil {
-		return fmt.Errorf("write check plan for provider %q: %w", name, err)
+		return fmt.Errorf("write check plan for provider %s: %w", quotedField(name), err)
 	}
 	if len(plan.Items) == 0 {
 		return nil
@@ -118,8 +118,8 @@ func runtimeDigests(cfg *config.Config, providerName string, models []string, li
 }
 
 // reportCheckError prints why provider name was not checked and returns nil,
-// or returns ctx's error once the caller cancelled. The error is quoted: it
-// can name config values.
+// or returns ctx's error once the caller cancelled. The error is quoted and
+// cleaned: it can name config values.
 func reportCheckError(ctx context.Context, errOut io.Writer, name string, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -127,13 +127,13 @@ func reportCheckError(ctx context.Context, errOut io.Writer, name string, err er
 	code, _ := configio.CodeOf(err)
 	switch {
 	case code == configio.CodeBatchTooLarge:
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %q; keep fewer of its models in the agent chain\n", quotedField(name), code, err)
+		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %s; keep fewer of its models in the agent chain\n", quotedField(name), code, quotedField(err.Error()))
 	case errors.Is(err, provider.ErrEvidenceUnreadable):
 		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked: %s\n", quotedField(name), evidenceUnreadableReason)
 	case code != "":
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %q\n", quotedField(name), code, err)
+		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %s\n", quotedField(name), code, quotedField(err.Error()))
 	default:
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked: %q\n", quotedField(name), err)
+		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked: %s\n", quotedField(name), quotedField(err.Error()))
 	}
 	return nil
 }
