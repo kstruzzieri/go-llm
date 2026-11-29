@@ -36,6 +36,9 @@ type destinationAdmissionConfig struct {
 	// Operation is "" for a session, or the subcommand ("models", "index",
 	// "source") whose requests the section describes.
 	Operation string
+	// Spacer, when set, separates the startup consent section from the blocks
+	// around it. Only the Out path uses it; nil leaves the section unspaced.
+	Spacer *blockSpacer
 }
 
 // destinationAdmission is golem's consent surface for #477: it renders the
@@ -56,6 +59,7 @@ type destinationAdmission struct {
 	keySources  map[string]string
 	noColor     bool
 	operation   string
+	spacer      *blockSpacer
 
 	mu sync.Mutex
 	// replOut is the REPL line source's writer once setReplOut binds it; the
@@ -109,6 +113,7 @@ func newDestinationAdmission(cfg destinationAdmissionConfig) (*destinationAdmiss
 		keySources:  cfg.KeySources,
 		noColor:     cfg.NoColor,
 		operation:   cfg.Operation,
+		spacer:      cfg.Spacer,
 	}, nil
 }
 
@@ -365,6 +370,13 @@ func (a *destinationAdmission) renderForConsent(m *provider.DestinationManifest,
 	w := a.out
 	if a.replOut != nil {
 		w = a.replOut
+	} else if a.spacer != nil {
+		var b strings.Builder
+		if err := renderManifest(&b, m, a.keySources, remoteStates(m, flags, baseline, a.consentMode()),
+			manifestOpts{style: styleFor(w, a.noColor), operation: a.operation}); err != nil {
+			return err
+		}
+		return a.spacer.writeBlock(w, b.String())
 	}
 	return renderManifest(w, m, a.keySources, remoteStates(m, flags, baseline, a.consentMode()),
 		manifestOpts{style: styleFor(w, a.noColor), operation: a.operation})

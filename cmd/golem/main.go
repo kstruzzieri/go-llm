@@ -975,6 +975,14 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	defer func() {
 		runErr = discardIfConsentNotShown(runErr, stdin, realTermOps{}.IsTerminal, discardTypedAhead)
 	}()
+	// One per run: startup blocks on stderr are one blank line apart. On a
+	// failure, a last separator sets main's fatal line one block below them.
+	spacer := &blockSpacer{}
+	defer func() {
+		if runErr != nil {
+			spacer.separate(stderr)
+		}
+	}()
 	var hooks runHooks
 	if len(testHooks) > 0 {
 		hooks = testHooks[0]
@@ -1102,7 +1110,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		return runAgentflowStatus(ctx, stdout, root, f.agentflowSrc, f.agentflowEnv, f.jsonOutput)
 	}
 
-	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f)
+	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f, spacer)
 	if err != nil {
 		reportPreRunFailure(stdout, outFormat, "project_context_untrusted", err)
 		return err
@@ -1222,6 +1230,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		Out:         stderr,
 		KeySources:  keySourceLines(cfg),
 		NoColor:     f.noColor,
+		Spacer:      spacer,
 	})
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
@@ -1878,6 +1887,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		agentMemoryLine += "; created signing identity " + mrt.records.CreatedKeyID()
 	}
 	summarizeModel, activeModel, summarizePriced := summarizeNoticeInputs(summarizeRoute.Chain, plan.chain, bundle.Prices)
+	var notices strings.Builder
 	for _, line := range startupNotices(startupInfo{
 		workspace:         root,
 		agentflowState:    shouldShowAgentflowHint(f) && agentflowStateDetected(root),
@@ -1906,8 +1916,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		activeModel:       activeModel,
 		summarizePriced:   summarizePriced,
 	}) {
-		_, _ = fmt.Fprintln(stderr, line)
+		notices.WriteString(line + "\n")
 	}
+	_ = spacer.writeBlock(stderr, notices.String())
 
 	// #477 D8: the summarize chain comes from the frozen route resolved
 	// before admission — never re-resolved here. A recommend route is the
@@ -2089,7 +2100,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	if pendingTrust {
 		projectState.approve(grants, projectState.digest)
 		sess.publishedProjectKey = projectState.grantKey
-		showPublishedProjectContext(stderr, sess, nil)
+		showPublishedProjectContext(stderr, sess, nil, spacer)
 	}
 
 	if sess.maxSteps == 0 {
