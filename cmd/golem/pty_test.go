@@ -2,7 +2,10 @@
 
 package main
 
-import "os"
+import (
+	"os"
+	"testing"
+)
 
 // PTY helpers shared by the Linux and Darwin real-terminal tests; openPTY is
 // per platform.
@@ -40,4 +43,18 @@ func drainMaster(p *ptyPair) *lockedBuffer {
 		}
 	}()
 	return seen
+}
+
+// replArgs runs the REPL with nothing outside the test's control.
+func replArgs(configPath, root string) []string {
+	return []string{"-config", configPath, "-root", root,
+		"-no-probe", "-no-cap-probe", "-no-memory", "-no-rag", "-no-project-context",
+		"-no-git-context", "-no-auto-index", "-no-session"}
+}
+
+func writeMaster(t *testing.T, p *ptyPair, s string) {
+	t.Helper()
+	if _, err := p.master.WriteString(s); err != nil {
+		t.Fatalf("write %q to the pty master: %v", s, err)
+	}
 }

@@ -176,13 +176,6 @@ func awaitPrompt(t *testing.T, p *ptyPair, seen *lockedBuffer) {
 	t.Fatalf("the prompt never reached the terminal; master saw %q", seen.String())
 }
 
-func writeMaster(t *testing.T, p *ptyPair, s string) {
-	t.Helper()
-	if _, err := p.master.WriteString(s); err != nil {
-		t.Fatalf("write %q to the pty master: %v", s, err)
-	}
-}
-
 func TestPTYRestoresTermiosOnEveryExit(t *testing.T) {
 	// One case per way the REPL can end. Each asserts the same thing the user
 	// actually cares about: the shell they return to is not left in raw mode.
@@ -425,13 +418,6 @@ func TestStartupNoColorHonored(t *testing.T) {
 	if got := requests.Load(); got != 0 {
 		t.Errorf("refused startups sent %d requests, want 0", got)
 	}
-}
-
-// replArgs runs the REPL with nothing outside the test's control.
-func replArgs(configPath, root string) []string {
-	return []string{"-config", configPath, "-root", root,
-		"-no-probe", "-no-cap-probe", "-no-memory", "-no-rag", "-no-project-context",
-		"-no-git-context", "-no-auto-index", "-no-session"}
 }
 
 // startRun runs golem with the pair as stdin and stdout (so the line editor

@@ -1129,6 +1129,12 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		return runAgentflowStatus(ctx, stdout, root, f.agentflowSrc, f.agentflowEnv, f.jsonOutput)
 	}
 
+	stdinTerm := realTermOps{}.IsTerminal(int(stdin.Fd()))
+	if bannerEligible(f, stdinTerm, realTermOps{}.IsTerminal(int(stderr.Fd()))) {
+		// Not a consent surface: a failed write is ignored.
+		_ = spacer.writeBlock(stderr, renderBanner(styleFor(stderr, f.noColor), rawTermWidth(consoleTermOps{}, stderr), baseVersion()))
+	}
+
 	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f, spacer)
 	if err != nil {
 		reportPreRunFailure(stdout, outFormat, "project_context_untrusted", err)
@@ -1238,7 +1244,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	}
 
 	gate := provider.NewDestinationGate()
-	stdinTerminal := realTermOps{}.IsTerminal(int(stdin.Fd()))
+	stdinTerminal := stdinTerm
 	interactive := destinationAdmissionInteractive(f, stdinTerminal)
 	adm, err := newDestinationAdmission(destinationAdmissionConfig{
 		Gate:        gate,
