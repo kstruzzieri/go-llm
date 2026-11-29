@@ -308,16 +308,33 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 	_ = ln.Close()
 	tlsSrv := httptest.NewTLSServer(http.NotFoundHandler())
 	t.Cleanup(tlsSrv.Close)
+	// Every request is proxy-free unless a row names its proxy: a proxy from
+	// the developer's environment could answer for any of these hosts.
+	direct := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	via := func(proxy string) *http.Client {
+		u, err := url.Parse(proxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(u)}}
+	}
 	for _, tt := range []struct {
 		name string
 		err  func(t *testing.T) error
 		want lookupKind
 	}{
-		{"closed port", func(t *testing.T) error { return get(t, http.DefaultClient, closed) }, lookupRefused},
+		{"closed port", func(t *testing.T) error { return get(t, direct, closed) }, lookupRefused},
 		{"unresolvable host", func(t *testing.T) error {
-			return get(t, http.DefaultClient, "http://golem-857-nowhere.invalid/v1/models")
+			return get(t, direct, "http://golem-857-nowhere.invalid/v1/models")
 		}, lookupHostNotFound},
-		{"untrusted certificate", func(t *testing.T) error { return get(t, &http.Client{}, tlsSrv.URL) }, lookupCertificate},
+		{"untrusted certificate", func(t *testing.T) error { return get(t, direct, tlsSrv.URL) }, lookupCertificate},
+		// A failed proxy is not the provider's fault, whatever failed inside.
+		{"proxy host unresolvable", func(t *testing.T) error {
+			return get(t, via("http://golem-857-proxy.invalid:3128"), "http://127.0.0.1:1/v1/models")
+		}, lookupProxy},
+		{"proxy port closed", func(t *testing.T) error {
+			return get(t, via(strings.TrimSuffix(closed, "/v1/models")), "http://127.0.0.1:1/v1/models")
+		}, lookupProxy},
 		{"other transport", func(*testing.T) error {
 			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}}
 		}, lookupTransport},
@@ -988,6 +1005,9 @@ func TestOutcomeEntryCopy(t *testing.T) {
 		{"certificate", []chainOutcome{failed("p/m", lookupCertificate, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p's certificate was not accepted at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check p's certificate or base_url scheme",
 				detail: "model list (GET /v1/models) at http://127.0.0.1:1: certificate not accepted"}},
+		{"proxy", []chainOutcome{failed("p/m", lookupProxy, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p could not be reached through the proxy at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check the proxy settings (HTTPS_PROXY, HTTP_PROXY, NO_PROXY)",
+				detail: "model list (GET /v1/models) at http://127.0.0.1:1: proxy connection failed"}},
 		{"lookup other", []chainOutcome{failed("p/m", lookupOther, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p's model list (GET /v1/models) for p/m failed", consequence: fatal, fix: "check the server at http://127.0.0.1:1, or run golem again"}},
 		{"providerless not listed", []chainOutcome{{chain: chainAgent, selector: "bare", key: provider.ModelKey{Model: "bare"}, chainLen: 1, cause: outcomeNotListed}}, callerFatal, facts{loaded: true},
@@ -1305,6 +1325,7 @@ func TestOutcomeEntryZeroFacts(t *testing.T) {
 		{kind: lookupHostNotFound, operation: "model list (GET /v1/models)"},
 		{kind: lookupCertificate, operation: "tool check"},
 		{kind: lookupTimeout, operation: "model detail"},
+		{kind: lookupProxy, operation: "model list (GET /v1/models)", endpoint: "http://127.0.0.1:1"},
 	}
 	for cause := outcomePassed; cause <= outcomeNoCandidate; cause++ {
 		for _, d := range details {

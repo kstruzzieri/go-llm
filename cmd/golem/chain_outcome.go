@@ -65,6 +65,7 @@ const (
 	lookupRefused                        // the connection was refused (ECONNREFUSED)
 	lookupHostNotFound                   // the resolver answered that the host does not exist (*net.DNSError.IsNotFound)
 	lookupCertificate                    // the TLS handshake or certificate failed
+	lookupProxy                          // the proxy could not be reached (a "proxyconnect" *net.OpError)
 )
 
 // lookupDetail is a failed request's safe detail: a known operation, the
@@ -128,6 +129,8 @@ func classifyLookup(err error) (lookupKind, int) {
 		invalid x509.CertificateInvalidError
 	)
 	switch {
+	case viaProxy(err): // whatever failed inside, the proxy did: never the provider's fault
+		return lookupProxy, 0
 	// Windows reports a refused connection as WSAECONNREFUSED (10061).
 	case errors.Is(err, syscall.ECONNREFUSED), runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10061)):
 		return lookupRefused, 0
@@ -142,6 +145,19 @@ func classifyLookup(err error) (lookupKind, int) {
 		return lookupTransport, 0
 	}
 	return lookupOther, 0
+}
+
+// viaProxy reports whether any *net.OpError in err's chain is the transport's
+// failed proxy dial, which net/http marks with Op "proxyconnect".
+func viaProxy(err error) bool {
+	var oe *net.OpError
+	for errors.As(err, &oe) {
+		if oe.Op == "proxyconnect" {
+			return true
+		}
+		err = oe.Err
+	}
+	return false
 }
 
 // lookupDetailFor builds the detail of a failed request to prov. An empty op
@@ -613,6 +629,8 @@ func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline
 	switch {
 	case authFailure(l):
 		return parts(prov, " refused the "+l.operation+" request for ", subject, " (", keep(fmt.Sprintf("HTTP %d", l.status)), ")"), keyFix(o, rf)
+	case l.kind == lookupProxy:
+		return parts(prov, " could not be reached through the proxy", atEndpoint(l.endpoint), " for ", subject), parts("check the proxy settings (HTTPS_PROXY, HTTP_PROXY, NO_PROXY)")
 	case l.kind == lookupRefused:
 		return parts(prov, " refused the connection", atEndpoint(l.endpoint), " for ", subject), rf.runningFix(o.key.Provider, l.endpoint)
 	case l.kind == lookupHostNotFound:
@@ -773,6 +791,8 @@ func lookupDetailText(l lookupDetail) string {
 		tail = "host not found"
 	case lookupCertificate:
 		tail = "certificate not accepted"
+	case lookupProxy:
+		tail = "proxy connection failed"
 	default:
 		return ""
 	}
