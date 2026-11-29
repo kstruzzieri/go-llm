@@ -100,9 +100,9 @@ func TestHomeIsUnderTempDir(t *testing.T) {
 			t.Errorf("%s = %q; want it under %q", name, v, testDataHome)
 		}
 	}
-	for _, name := range []string{"GOCACHE", "GOPATH"} {
-		if v := os.Getenv(name); strings.HasPrefix(v, testDataHome) {
-			t.Errorf("%s = %q moved with the test home; go would lose its caches", name, v)
+	for _, name := range []string{"GOCACHE", "GOPATH", "GOMODCACHE"} {
+		if v := os.Getenv(name); v == "" || strings.HasPrefix(v, testDataHome) {
+			t.Errorf("%s = %q; want it pinned where go had it, outside the test home", name, v)
 		}
 	}
 	for _, f := range []func() (string, error){os.UserHomeDir, os.UserConfigDir} {
@@ -115,23 +115,42 @@ func TestHomeIsUnderTempDir(t *testing.T) {
 // isolateTestHome points the test process's home at home, so an in-process
 // run, and every child inheriting this environment, reads no developer
 // config, recipes or consultants: HOME and XDG_CONFIG_HOME on POSIX,
-// USERPROFILE, APPDATA and LOCALAPPDATA on Windows. go keeps its caches and
-// settings: GOCACHE, GOPATH and GOENV are pinned first to where they were. A
-// test that wants a home of its own sets it with t.Setenv.
+// USERPROFILE, APPDATA and LOCALAPPDATA on Windows. go keeps its caches,
+// toolchains and settings: GOCACHE, GOPATH, GOMODCACHE and GOENV are pinned
+// first to what `go env` reports. A test that wants a home of its own sets it
+// with t.Setenv.
 func isolateTestHome(home string) {
-	pinned := map[string]func() (string, error){
-		"GOCACHE": func() (string, error) { d, err := os.UserCacheDir(); return filepath.Join(d, "go-build"), err },
-		"GOPATH":  func() (string, error) { d, err := os.UserHomeDir(); return filepath.Join(d, "go"), err },
-		"GOENV":   func() (string, error) { d, err := os.UserConfigDir(); return filepath.Join(d, "go", "env"), err },
+	// What go itself resolves, `go env -w` settings included; the platform
+	// defaults only when go cannot be run.
+	names := []string{"GOCACHE", "GOPATH", "GOMODCACHE", "GOENV"}
+	values := make([]string, len(names))
+	if out, err := exec.Command("go", append([]string{"env"}, names...)...).Output(); err == nil {
+		if lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n"); len(lines) == len(names) {
+			for i, l := range lines {
+				values[i] = strings.TrimRight(l, "\r")
+			}
+		}
 	}
-	for name, dflt := range pinned {
+	defaults := []func() (string, error){
+		func() (string, error) { d, err := os.UserCacheDir(); return filepath.Join(d, "go-build"), err },
+		func() (string, error) { d, err := os.UserHomeDir(); return filepath.Join(d, "go"), err },
+		func() (string, error) { d, err := os.UserHomeDir(); return filepath.Join(d, "go", "pkg", "mod"), err },
+		func() (string, error) { d, err := os.UserConfigDir(); return filepath.Join(d, "go", "env"), err },
+	}
+	for i, name := range names {
 		if _, set := os.LookupEnv(name); set {
 			continue
 		}
-		if v, err := dflt(); err == nil {
-			if err := os.Setenv(name, v); err != nil {
-				panic(err)
+		v := values[i]
+		if v == "" {
+			d, err := defaults[i]()
+			if err != nil {
+				continue
 			}
+			v = d
+		}
+		if err := os.Setenv(name, v); err != nil {
+			panic(err)
 		}
 	}
 	for name, v := range map[string]string{
