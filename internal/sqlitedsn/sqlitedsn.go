@@ -31,6 +31,9 @@ func IsFileURI(path string) bool { return strings.HasPrefix(path, "file:") }
 // A relative or rooted URI filename is checked as SQLite will resolve it,
 // against the working directory at the time of the call. A drive letter mapped
 // to a network share is not detected and has the same WAL limits.
+// A file: URI with a non-empty #fragment is rejected before anything is
+// created: SQLite ignores a fragment, but modernc reads it into the last query
+// value (#680).
 // FileURL rejects "". Callers handle ":memory:" before calling it.
 func FileURL(path string) (*url.URL, error) {
 	if path == "" {
@@ -40,6 +43,9 @@ func FileURL(path string) (*url.URL, error) {
 		u, err := url.Parse(path)
 		if err != nil {
 			return nil, fmt.Errorf("sqlitedsn: parse URI %q: %w", path, err)
+		}
+		if u.Fragment != "" {
+			return nil, fmt.Errorf("sqlitedsn: URI %q has a fragment, which modernc would read into the query", u.String())
 		}
 		if runtime.GOOS == "windows" {
 			if err := windowsURIFilename(u, filepath.Abs); err != nil {
