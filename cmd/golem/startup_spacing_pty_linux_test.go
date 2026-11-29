@@ -43,8 +43,9 @@ func TestStartupAskingPromptNoDoubleBlank(t *testing.T) {
 	wait("the consent question", func() bool { return strings.Contains(norm(), question) })
 	writeMaster(t, p, "y\r")
 	wait("the notices after the answer", func() bool { return strings.Contains(norm(), "workspace: ") })
-	writeMaster(t, p, "/exit\r")
-	wait("exit", func() bool { return strings.Count(norm(), promptText) >= 1 })
+	// Input goes only to a prompt the terminal has shown: one written earlier
+	// can reach the REPL and end it before the reader sees the prompt.
+	wait("the prompt", func() bool { return strings.Contains(norm(), promptText) })
 	writeMaster(t, p, "/exit\r")
 	select {
 	case <-done:

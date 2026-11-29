@@ -107,6 +107,17 @@ func (r *bannerRun) wait() int {
 	return code
 }
 
+// waitPromptIn waits until the prompt reaches the file stdout went to: input
+// goes only to a prompt that is up, since a line written earlier can reach
+// the REPL before its reader does.
+func (r *bannerRun) waitPromptIn(stdout *os.File) {
+	r.t.Helper()
+	r.waitFor("the prompt on stdout", func() bool {
+		b, err := os.ReadFile(stdout.Name())
+		return err == nil && strings.Contains(string(b), promptText)
+	})
+}
+
 func (r *bannerRun) send(s string) {
 	r.t.Helper()
 	writeMaster(r.t, r.p, s)
@@ -173,6 +184,7 @@ func TestBannerFirstStderrBytes(t *testing.T) {
 	if out := sgrSeq.ReplaceAllString(r.norm(), ""); !strings.HasPrefix(out, colorFirstLine+"\n") {
 		t.Errorf("first stderr bytes = %q, want the colored layout's first line", out)
 	}
+	r.waitPromptIn(stdout)
 	r.send("/exit\n")
 	if code := r.wait(); code != 0 {
 		t.Errorf("exit = %d, want 0", code)
@@ -313,6 +325,7 @@ func TestBannerOnce(t *testing.T) {
 		t.Cleanup(func() { _ = stdout.Close() })
 		r := startBannerRun(t, p, p.slave, stdout, p.slave, env, args...)
 		r.waitFor("the banner", r.hasBanner)
+		r.waitPromptIn(stdout)
 		r.send(input)
 		if code := r.wait(); code != 0 {
 			t.Errorf("exit = %d, want 0", code)
@@ -358,13 +371,18 @@ func TestBannerFollowsStderrOnly(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = pr.Close() })
 		r := startBannerRun(t, p, p.slave, stdout, pw, bannerEnv, replArgs(cfg, t.TempDir())...)
+		// The pipe must be drained while golem runs, or a full pipe stalls it.
+		var stderr lockedBuffer
+		drained := make(chan struct{})
+		go func() { _, _ = io.Copy(&stderr, pr); close(drained) }()
+		r.waitPromptIn(stdout)
 		r.send("/exit\n")
 		if code := r.wait(); code != 0 {
 			t.Errorf("exit = %d, want 0", code)
 		}
 		_ = pw.Close()
-		got, _ := io.ReadAll(pr)
-		if strings.Contains(string(got), "coding agent") || strings.Contains(r.norm(), "coding agent") {
+		<-drained
+		if got := stderr.String(); strings.Contains(got, "coding agent") || strings.Contains(r.norm(), "coding agent") {
 			t.Errorf("banner reached a non-terminal stderr: pipe %q terminal %q", got, r.norm())
 		}
 	})
@@ -376,14 +394,18 @@ func TestBannerFollowsStderrOnly(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
 		r := startBannerRun(t, p, p.slave, pw, p.slave, bannerEnv, replArgs(cfg, t.TempDir())...)
+		var stdout lockedBuffer
+		drained := make(chan struct{})
+		go func() { _, _ = io.Copy(&stdout, pr); close(drained) }()
 		r.waitFor("the banner", r.hasBanner)
+		r.waitFor("the prompt on stdout", func() bool { return strings.Contains(stdout.String(), promptText) })
 		r.send("/exit\n")
 		if code := r.wait(); code != 0 {
 			t.Errorf("exit = %d, want 0", code)
 		}
 		_ = pw.Close()
-		got, _ := io.ReadAll(pr)
-		noBannerIn(t, "stdout pipe", string(got))
+		<-drained
+		noBannerIn(t, "stdout pipe", stdout.String())
 	})
 }
 
