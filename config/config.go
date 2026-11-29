@@ -433,23 +433,11 @@ func (c *Config) ProviderFor(role string) *ProviderConfig {
 // it by explicit path (Load) or name it in GO_LLM_CONFIG to use its
 // references. Literal keys load from any location.
 func Default() (*Config, error) {
-	cfg, _, err := DefaultWithOrigin()
-	return cfg, err
-}
-
-// DefaultWithOrigin is Default that also reports which rule chose the file
-// and the path it chose (relative as discovered). On error the Origin is
-// zero.
-func DefaultWithOrigin() (*Config, Origin, error) {
 	path, src, err := discoverConfigPath()
 	if err != nil {
-		return nil, Origin{}, err
+		return nil, err
 	}
-	cfg, err := loadFrom(path, src)
-	if err != nil {
-		return nil, Origin{}, err
-	}
-	return cfg, Origin{Source: src, Path: path}, nil
+	return loadFrom(path, src)
 }
 
 // discoverConfigPath resolves the models.json discovery order shared by

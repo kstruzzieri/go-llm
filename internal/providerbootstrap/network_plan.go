@@ -24,8 +24,8 @@ type PlannedRoute struct {
 	SuppliedByUseCase string   // Defaults key that supplied the role, when applicable
 	Chain             []string // strict provider/model selectors, nil when Recommend
 	// Roles is parallel to Chain: the model roles that named each selector.
-	// Nil when Recommend or when the chain was not built from a role. Network
-	// plans and admission ignore it.
+	// Nil when Recommend or when the chain was not built from a role; any
+	// other length is refused by BuildNetworkPlan. Admission ignores it.
 	Roles     [][]string
 	Recommend bool // non-strict: reaches every configured provider
 }

@@ -1296,7 +1296,9 @@ func TestValidateSelectorConflictUsesFirstSortedRolePair(t *testing.T) {
 	assertDiag(t, err, CodeSelectorConflict, SubjectRole, "alpha")
 }
 
-func TestDefaultWithOrigin(t *testing.T) {
+// TestDefaultDocumentOrigin pins which rule chose the file and the path it
+// chose (relative as discovered), as golem's config loader reads them.
+func TestDefaultDocumentOrigin(t *testing.T) {
 	valid, err := os.ReadFile("testdata/valid.json")
 	if err != nil {
 		t.Fatal(err)
@@ -1318,10 +1320,11 @@ func TestDefaultWithOrigin(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("GO_LLM_CONFIG", p)
-		_, o, err := DefaultWithOrigin()
+		doc, err := DefaultDocument()
 		if err != nil {
 			t.Fatal(err)
 		}
+		o := doc.Origin()
 		if o.Source != OriginEnvOverride || o.Path != p {
 			t.Fatalf("origin = %+v, want env override %q", o, p)
 		}
@@ -1333,10 +1336,11 @@ func TestDefaultWithOrigin(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Chdir(dir)
-		_, o, err := DefaultWithOrigin()
+		doc, err := DefaultDocument()
 		if err != nil {
 			t.Fatal(err)
 		}
+		o := doc.Origin()
 		if o.Source != OriginWorkingDir || o.Path != "models.json" {
 			t.Fatalf("origin = %+v, want working dir models.json", o)
 		}
@@ -1355,10 +1359,11 @@ func TestDefaultWithOrigin(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Chdir(t.TempDir())
-		_, o, err := DefaultWithOrigin()
+		doc, err := DefaultDocument()
 		if err != nil {
 			t.Fatal(err)
 		}
+		o := doc.Origin()
 		if o.Source != OriginUserConfig || o.Path != p {
 			t.Fatalf("origin = %+v, want user config %q", o, p)
 		}
@@ -1366,9 +1371,9 @@ func TestDefaultWithOrigin(t *testing.T) {
 	t.Run("none", func(t *testing.T) {
 		isolate(t)
 		t.Chdir(t.TempDir())
-		cfg, o, err := DefaultWithOrigin()
-		if !errors.Is(err, ErrConfigNotFound) || cfg != nil || o != (Origin{}) {
-			t.Fatalf("got (%v, %+v, %v), want (nil, Origin{}, ErrConfigNotFound)", cfg, o, err)
+		doc, err := DefaultDocument()
+		if !errors.Is(err, ErrConfigNotFound) || doc != nil {
+			t.Fatalf("got (%v, %v), want (nil, ErrConfigNotFound)", doc, err)
 		}
 	})
 }
