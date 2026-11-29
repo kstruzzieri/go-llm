@@ -459,7 +459,8 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveE
 	}
 	// Only a refused or failed check keeps an outcome of its own, and only the
 	// first per (cause, provider): a server listing fifty models names its
-	// problem once. A candidate that answered is summed up by outcomeNoCandidate.
+	// problem once. A candidate that answered keeps none; outcomeNoCandidate
+	// is recorded only when no check was refused or failed.
 	var outcomes []chainOutcome
 	type causeAt struct {
 		cause    outcomeCause

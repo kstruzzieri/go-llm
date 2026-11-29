@@ -224,9 +224,10 @@ func TestBannerThenSetupFailureSeparator(t *testing.T) {
 // the uninitialized root, or Golem's own version refusal (main prints a
 // VersionError as "golem: ..."). With no agentflow to launch, a JSON status
 // prints nothing at all (runAgentflowStatusWithRunner keeps other runner
-// errors silent), so nil wants a terminal that holds only the end marker.
+// errors silent), so nil wants a terminal that holds only the end marker. A
+// broken agentflow on PATH (one whose --version fails) is silent too.
 func statusJSONWant() []string {
-	if _, err := exec.LookPath("agentflow"); err != nil {
+	if err := exec.Command("agentflow", "--version").Run(); err != nil {
 		return nil
 	}
 	return []string{`"state": "uninitialized"`, "golem: agentflow ", "golem: cannot parse agentflow version"}
@@ -254,7 +255,10 @@ func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 			if code != c.wantExit {
 				t.Errorf("exit = %d, want %d", code, c.wantExit)
 			}
-			found := c.wantAny == nil && r.norm() == "\nEND-OF-RUN\n" // nil: a run that prints nothing before wait's end marker
+			// nil: a run that prints nothing before wait's end marker. The
+			// marker's trailing newline can arrive in a later PTY read than
+			// the marker, so compare trimmed.
+			found := c.wantAny == nil && strings.TrimSpace(r.norm()) == "END-OF-RUN"
 			for _, w := range c.wantAny {
 				found = found || strings.Contains(r.norm(), w)
 			}
