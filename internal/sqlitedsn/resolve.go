@@ -102,11 +102,6 @@ func checkURI(u *url.URL) (name string, memory bool, err error) {
 	if u.User != nil || u.Host != "" && u.Host != "localhost" {
 		return "", false, fmt.Errorf("sqlitedsn: URI %q names host %q; only localhost is allowed", u.String(), u.Host)
 	}
-	// modernc reads everything after the first "?" as the query, so a
-	// fragment would end up inside the last query value (#680).
-	if u.Fragment != "" {
-		return "", false, fmt.Errorf("sqlitedsn: URI %q has a fragment, which modernc would read into the query", u.String())
-	}
 	name = u.Path
 	if u.Opaque != "" {
 		if name, err = url.PathUnescape(u.Opaque); err != nil {

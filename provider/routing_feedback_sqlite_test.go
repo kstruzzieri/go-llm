@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -272,5 +273,22 @@ func TestOpenSQLiteFeedbackStoreWaitsForLockedWALFile(t *testing.T) {
 	sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 5*time.Second)
 	if err := store.Close(); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+}
+
+// A file: URI fragment is refused before modernc opens, and so creates, the
+// file (#680).
+func TestOpenSQLiteFeedbackStoreRejectsURIFragment(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenSQLiteFeedbackStore(context.Background(), "file:"+filepath.ToSlash(dir)+"/f.db#frag", SQLiteFeedbackStoreConfig{})
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("OpenSQLiteFeedbackStore accepted a URI fragment")
+	}
+	if !strings.Contains(err.Error(), "has a fragment") {
+		t.Errorf("OpenSQLiteFeedbackStore error = %v, want a \"has a fragment\" error", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("refused open left %d entries in %s, first %q", len(entries), dir, entries[0].Name())
 	}
 }

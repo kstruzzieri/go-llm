@@ -228,3 +228,58 @@ func mustParse(t *testing.T, s string) *url.URL {
 	}
 	return u
 }
+
+// TestFileURLFragmentRule runs each input through every helper that builds a
+// DSN from a file: URI. A non-empty fragment is refused (#680); an empty one,
+// an empty query and an escaped "#" inside a query value are accepted, and the
+// DSN they produce has no "#".
+func TestFileURLFragmentRule(t *testing.T) {
+	dir := filepath.ToSlash(t.TempDir())
+	helpers := map[string]func(string) (string, error){
+		"FileURL": func(p string) (string, error) {
+			u, err := FileURL(p)
+			if err != nil {
+				return "", err
+			}
+			return u.String(), nil
+		},
+		"FileURLPreservingPath": func(p string) (string, error) {
+			u, err := FileURLPreservingPath(p)
+			if err != nil {
+				return "", err
+			}
+			return u.String(), nil
+		},
+		"WithBusyTimeout": func(p string) (string, error) { return WithBusyTimeout(p, time.Second) },
+	}
+	reject := []string{
+		"file:" + dir + "/x.db#frag",
+		"file:" + dir + "/x.db?mode=rwc#frag",
+		"file:x.db#frag",
+	}
+	accept := []string{
+		"file:" + dir + "/x.db#",
+		"file:" + dir + "/x.db?",
+		"file:" + dir + "/x.db?cache=private&note=a%23b",
+	}
+	for name, build := range helpers {
+		for _, in := range reject {
+			if dsn, err := build(in); err == nil || !strings.Contains(err.Error(), "has a fragment") {
+				t.Errorf("%s(%q) = %q, %v; want a \"has a fragment\" error", name, in, dsn, err)
+			}
+		}
+		for _, in := range accept {
+			dsn, err := build(in)
+			if err != nil {
+				t.Errorf("%s(%q) error: %v", name, in, err)
+				continue
+			}
+			if strings.Contains(dsn, "#") {
+				t.Errorf("%s(%q) = %q, want no '#'", name, in, dsn)
+			}
+			if strings.Contains(in, "%23") && !strings.Contains(dsn, "%23") {
+				t.Errorf("%s(%q) = %q, want the escaped %%23 kept", name, in, dsn)
+			}
+		}
+	}
+}
