@@ -171,6 +171,12 @@ func displayField(s string) string {
 }
 
 // quotedField is the one quoted form of an untrusted name on the console:
-// displayField between double quotes. Never %q of a name: %q passes a mark
-// flood, and %q of cleaned text escapes its escapes a second time.
-func quotedField(s string) string { return `"` + displayField(s) + `"` }
+// its quotes and backslashes escaped, so it cannot close its own quotes or
+// pass for an escape, then displayField, between double quotes. Never %q of a
+// name: %q passes a mark flood, and %q of cleaned text escapes its escapes a
+// second time.
+func quotedField(s string) string {
+	return `"` + displayField(quoteEscaper.Replace(s)) + `"`
+}
+
+var quoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)

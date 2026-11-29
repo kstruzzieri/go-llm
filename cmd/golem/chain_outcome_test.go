@@ -886,6 +886,27 @@ func TestQuotedFieldOnce(t *testing.T) {
 	}
 }
 
+// TestQuotedFieldEscapesQuotes pins that a name cannot close its own quotes
+// or pass for an escape: a quote and a backslash are escaped before the name
+// is cleaned, so only a real non-graphic rune prints as \u....
+func TestQuotedFieldEscapesQuotes(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`m" x`, `"m\" x"`},
+		{`a\u202e`, `"a\\u202e"`},
+		{"a\u202e", `"a\u202e"`},
+	} {
+		if got := quotedField(tc.in); got != tc.want {
+			t.Errorf("quotedField(%q) = %s, want %s", tc.in, got, tc.want)
+		}
+	}
+	var out strings.Builder
+	probeProgressPrinter(&out)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "p", Model: `m" at "127.0.0.1:11434`},
+		EndpointHost: "evil:443", Method: "chat-stream-tools", Stage: "started", ReservedRequests: 1, MaxOutputTokensPerRequest: 64})
+	if got, want := out.String(), `capability check: "p/m\" at \"127.0.0.1:11434" at "evil:443" via chat-stream-tools: reserving 1 request, each requesting up to 64 output tokens`+"\n"; got != want {
+		t.Errorf("progress = %s, want %s", got, want)
+	}
+}
+
 // TestFieldBoundaryCleaning pins that invalid UTF-8 and a mark flood are
 // cleaned inside one keep part, at a headline and in a fix.
 func TestFieldBoundaryCleaning(t *testing.T) {
