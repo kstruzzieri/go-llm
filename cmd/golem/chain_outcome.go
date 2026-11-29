@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
@@ -260,7 +261,7 @@ func (rf repairFacts) urlFix(p string) []textPart {
 	case ov != "":
 		return parts("fix ", field(ov))
 	case rf.edits():
-		return parts("fix its base_url in ", pathPart(rf.configPath))
+		return parts("fix its base_url in ", cleanPart(rf.configPath))
 	case rf.flag(p) != "":
 		return parts("pass ", field(rf.flag(p)))
 	}
@@ -450,11 +451,22 @@ func (c callerKind) consequence(cause outcomeCause) string {
 	}
 }
 
-// field is an untrusted name, cleaned and kept whole.
-func field(s string) textPart { return keep(displayField(s)) }
+// field is an untrusted name, cleaned and kept whole. A name that could read
+// as part of the sentence around it (a space, a quote, a comma, or any rune
+// outside letters, digits and -_.:/@+) is quoted.
+func field(s string) textPart {
+	clean := displayField(s)
+	if strings.IndexFunc(clean, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("-_.:/@+", r)
+	}) >= 0 {
+		return keep(quotedField(s))
+	}
+	return keep(clean)
+}
 
-// pathPart is a config path, cleaned and kept whole.
-func pathPart(s string) textPart { return keep(displayField(s)) }
+// cleanPart is config-authored text (a config path, environment variable
+// names): cleaned and kept whole, never quoted.
+func cleanPart(s string) textPart { return keep(displayField(s)) }
 
 // parts flattens strings (plain), parts and part slices into one line.
 func parts(items ...any) []textPart {
@@ -509,7 +521,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		e.headline = parts(sel, " was not checked: ", prov, " has no evidence binding")
 		switch u := rf.urlFix(o.key.Provider); {
 		case rf.override(o.key.Provider) == "" && rf.edits():
-			e.fix = parts("check ", prov, "'s base_url in ", pathPart(rf.configPath))
+			e.fix = parts("check ", prov, "'s base_url in ", cleanPart(rf.configPath))
 		case u != nil:
 			e.fix = u
 		default:
@@ -527,9 +539,9 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		e.headline = parts("no recommended model could be confirmed to call tools")
 		switch dk := rf.defaultsKey; {
 		case dk != "" && rf.edits():
-			e.fix = parts("set "+dk+" in ", pathPart(rf.configPath), " to a role whose model calls tools")
+			e.fix = parts("set "+dk+" in ", cleanPart(rf.configPath), " to a role whose model calls tools")
 		case dk != "" && rf.creates():
-			e.fix = parts("create ", pathPart(rf.configPath), " with a role whose model calls tools and set "+dk+" to it")
+			e.fix = parts("create ", cleanPart(rf.configPath), " with a role whose model calls tools and set "+dk+" to it")
 		default:
 			e.fix = parts("set a default role whose model calls tools")
 		}
@@ -629,13 +641,13 @@ func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline
 func keyFix(o chainOutcome, rf repairFacts) []textPart {
 	switch src, literal := rf.keySource(o.key.Provider); {
 	case literal && rf.edits():
-		return parts("check its api key (the literal api_key in ", pathPart(rf.configPath), ")")
+		return parts("check its api key (the literal api_key in ", cleanPart(rf.configPath), ")")
 	case src != "":
-		return parts("check its api key (", field(src), ")")
+		return parts("check its api key (", cleanPart(src), ")")
 	case rf.edits():
-		return parts("check its api key in ", pathPart(rf.configPath))
+		return parts("check its api key in ", cleanPart(rf.configPath))
 	case rf.creates():
-		return parts("create ", pathPart(rf.configPath), " with ", field(o.key.Provider), "'s api_key")
+		return parts("create ", cleanPart(rf.configPath), " with ", field(o.key.Provider), "'s api_key")
 	default:
 		return parts("check its api key")
 	}
@@ -653,9 +665,9 @@ func declareFixLed(o chainOutcome, rf repairFacts, lead string) []textPart {
 	var fix []textPart
 	switch {
 	case rf.edits():
-		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in ", pathPart(rf.configPath))
+		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in ", cleanPart(rf.configPath))
 	case rf.creates():
-		fix = parts(lead+", create ", pathPart(rf.configPath), " declaring "+caps+" for ", field(o.display()))
+		fix = parts(lead+", create ", cleanPart(rf.configPath), " declaring "+caps+" for ", field(o.display()))
 	default:
 		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in your models.json")
 	}
@@ -716,7 +728,7 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 	}
 	var in []textPart // the loaded config, when one was
 	if rf.edits() {
-		in = parts("in ", pathPart(rf.configPath), ", ")
+		in = parts("in ", cleanPart(rf.configPath), ", ")
 	}
 	switch {
 	case action == actionSetRole:

@@ -2346,13 +2346,13 @@ func TestHostileNamesInWriters(t *testing.T) {
 	}}}
 	facts := newRepairFacts(nil, origin, true, false, false, nil)
 	sess := &replSession{configOrigin: origin, configLoaded: true}
-	const fix = `Fix: in /cfg/models.json, set evil\nrole\u202e to a model name p lists`
+	const fix = `Fix: in /cfg/models.json, set "evil\nrole\u202e" to a model name p lists`
 	for _, tc := range []struct{ name, got, want string }{
-		{"main", fatalLine(oe, facts, consoleStyle{false, 200}), `golem: the agent chain failed its tool-capability check p doesn't list model m\x1b[31m Golem does not start. ` + fix},
+		{"main", fatalLine(oe, facts, consoleStyle{false, 200}), `golem: the agent chain failed its tool-capability check p doesn't list model "m\x1b[31m" Golem does not start. ` + fix},
 		{"model set", refusalText(t.Context(), sess, "model unchanged: ", "the chain failed its tool-capability check", callerSwitchRefused, oe),
-			`model unchanged: p doesn't list model m\x1b[31m Golem keeps the current model. ` + fix},
+			`model unchanged: p doesn't list model "m\x1b[31m" Golem keeps the current model. ` + fix},
 		{"recipe", refusalText(t.Context(), sess, "recipes: ", "the hinted chain failed its tool-capability check", callerRecipeRefused, &recipeHintRefusedError{err: oe}),
-			`recipes: p doesn't list model m\x1b[31m The recipe's goal does not run; the current model stays. ` + fix},
+			`recipes: p doesn't list model "m\x1b[31m" The recipe's goal does not run; the current model stays. ` + fix},
 	} {
 		if flat(tc.got) != tc.want {
 			t.Errorf("%s =\n%q\nwant\n%q", tc.name, tc.got, tc.want)
