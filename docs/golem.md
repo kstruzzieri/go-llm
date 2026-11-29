@@ -192,7 +192,15 @@ that declare the capabilities or have golem test the model point here; the
 others (not listed, lookup, key, unbound and store repairs, and `set
 defaults.agent in <config> to a role whose model calls tools` when model
 recommendation confirmed no model, `defaults.planning` under `-goal`) name
-their own fix. The declare-or-test repairs come in two kinds.
+their own fix. A provider that is down is one entry naming the models it
+affects, and says how the request failed: `refused the connection`, `host was
+not found`, `certificate was not accepted`, `could not be reached`, an HTTP
+status or no answer in time. A run with no models.json is never told to edit
+one: its repairs name the server and `-ollama-url`, or the file golem would
+read, to create. A name that could read as part of the repair (a space, a
+quote, a comma or another symbol) is shown in quotes. When the output is not
+a terminal, each entry line is printed whole rather than wrapped. The
+declare-or-test repairs come in two kinds.
 
 **Declare it.** An explicit `capabilities` list on a role is authoritative:
 golem sends no check for it and skips it. The list replaces the capability
