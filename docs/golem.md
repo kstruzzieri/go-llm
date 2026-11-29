@@ -1,6 +1,6 @@
 # Golem terminal agent
 
-Golem is the local coding agent bundled with go-llm. This is the full guide;
+Golem is the coding agent bundled with go-llm. This is the full guide;
 the [README](../README.md#terminal-quick-start) keeps the short version.
 Related: [consulting an external subscription CLI](consult.md),
 [recipes](recipes.md), [agent memory](memory.md), [model backends](backends.md).
@@ -40,6 +40,8 @@ Choose the profile with `-profile inspect|trusted`:
 - **Preview is reserved.** `-profile preview` exits with `Preview unavailable: staged-workspace runtime requires #388/#389` and starts no session.
 - **Independent of the profile, `-credential-screen-budget` bounds the credential read before each command.** Default `5s`, range `5s` to `5m`; raise it only for a very large workspace. See [Interceptors and secret detection](#interceptors-and-secret-detection).
 - **`-sandbox` chooses where Trusted commands run.** The default is the host. `-sandbox seatbelt` (macOS) or `-sandbox bwrap` (Linux) runs commands and post-write verification in a native sandbox, and `-sandbox-network denied|allowed` sets its network policy. `-profile inspect` with either flag is a usage error. See [Native command sandbox](#native-command-sandbox--sandbox).
+
+An interactive terminal session (stdin and stderr both a terminal) opens with a banner on stderr: a six-line half-block "golem" wordmark with the tagline `coding agent · v<version>` (`dev` for an unreleased build), and the Golem head beside it when the terminal is wide enough. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`, and the banner never shows for piped input, one-shot runs or AgentFlow modes. Startup blocks are separated by one blank line.
 
 Every interactive or one-shot session (AgentFlow modes excepted) prints a startup line to stderr with the effective permissions, after any `profile: trusted (selected by ...)` line. For example, with no flags and then with `-allow-exec -no-rag -no-memory`; the Trusted tool list varies with the flags and also includes `retrieve`, `memory_search` and the other tools whose features are on. A native `-sandbox` adds `network=` and `limits=` after `commands=` ([example](#what-each-backend-enforces)):
 
@@ -180,6 +182,29 @@ restarts and is not the thread id. OpenCode gets the raw thread id as
 `x-opencode-session`, which its endpoint requires. Every other host, local
 llama.cpp and Ollama included, gets none of them. Set `"cache_affinity": "none"`
 on a provider to send nothing.
+
+### Capability checks
+
+When a model's tool-call support is not declared, golem checks it by itself
+(see `-no-cap-probe` above). When a check cannot settle it, golem says what
+happened and one repair, and each repair points here. The repairs come in two
+kinds.
+
+**Declare it.** An explicit `capabilities` list on a role is authoritative:
+golem sends no check for it and skips it. The list replaces the capability
+mask, so it must name `chat`, `stream` and `tool_call`, for example
+`"capabilities": ["chat", "stream", "tool_call"]`. A role may omit the list,
+but every explicit list for the same provider and model must resolve to the
+same mask, or the config fails to load. With no config file, write a minimal
+one: a provider and a role naming the model. Restart golem afterwards.
+
+**Have golem test it.** `golem models -probe-all` sends the same streamed
+check to every agent-chain entry that has no fresh answer, and skips entries
+with an explicit declaration. It runs as a separate process, so give it the
+same `-config`, the same server override flags (`-base-url`, `-ollama-url`) and
+the same `-allow-destination` as the run that failed; otherwise it checks
+different servers or is refused. It prints its plan before sending and each
+result after, on stderr, and its answers are kept for the next run.
 
 ## Opt in to write and exec
 
@@ -748,14 +773,15 @@ switches it for the rest of the process. Every other form prints
 read-only — no registry lookup, capability probe, or model call:
 
 ```text
-model: coding
+role: coding
 chain: local/big -> local/small (strict; use case: agent)
 input ceiling: 28672 tokens (chain minimum)
 think: high
 last routed: not yet routed
 ```
 
-`chain:` is the ordered fallback chain the session routes under, not the
+The first line is `role: <name>` when the session runs a configured role and
+`model: <name>` when `set` was given a model id. `chain:` is the ordered fallback chain the session routes under, not the
 serving model; `last routed:` is the model that actually served a turn and
 reads `not yet routed` until one has. `input ceiling:` comes from the
 smallest context window in the chain. An entry its provider answers for but
@@ -769,6 +795,13 @@ successful `set` prints this same block, preceded by any thinking notice and
 per-entry preflight warnings.
 Resolution, admission, cancellation, and publication failures print
 `model unchanged:` with the reason and change nothing.
+When the chain fails its tool-capability check, the refusal names each entry
+that failed (`primary` or `fallback N` when the chain has more than one entry),
+says what happened (for example `was not checked` when the run's automatic
+checks are used up, or `is not confirmed to call tools`), says that golem keeps
+the current model, and gives one `Fix:` line that points to
+[Capability checks](#capability-checks). Two or more failing entries are
+numbered under a summary line.
 
 `set` resolves its argument against the configuration the process started
 with, in three steps. An exact configured role — a key of `models` — wins and

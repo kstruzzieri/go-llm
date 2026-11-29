@@ -334,6 +334,11 @@ the config elsewhere. Literal keys and the user config are unchanged.
   print the plan before sending and each result after, on stderr, and delete
   nothing. Use these when checking provenance with `golem models`; they are not
   top-level `golem` flags.
+  They run as a separate process, so pass the same `-config`, server override
+  flags and `-allow-destination` as the run you are checking. Models with an
+  explicit `capabilities` list are skipped; a role's list replaces the mask, so
+  it must name `chat`, `stream` and `tool_call`. See
+  [Capability checks](golem.md#capability-checks).
 
 ### Capabilities the agent loop needs
 

@@ -899,7 +899,7 @@ func printsFailureLine(err error) bool {
 	if _, ok := auditExitCode(err); ok {
 		return false
 	}
-	return !(errors.Is(err, errIndexFailed) || errors.Is(err, errOneShotFailed) || errors.Is(err, errAgentflowTaskFailed) || errors.Is(err, errSourceFailed))
+	return !errors.Is(err, errIndexFailed) && !errors.Is(err, errOneShotFailed) && !errors.Is(err, errAgentflowTaskFailed) && !errors.Is(err, errSourceFailed)
 }
 
 // cliFailureLine is the text of main's stderr line for err. A question that
