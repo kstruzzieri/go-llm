@@ -70,7 +70,11 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv(dataHomeChosenEnv, "1"); err != nil {
 		panic(err)
 	}
-	isolateTestHome(filepath.Join(dir, "home"))
+	// E1's parent is launched with an exact environment and checks that its
+	// exec child gets that HOME: it brings its own home.
+	if !slices.Contains(os.Args, "-test.run=^TestContainmentE1Parent$") {
+		isolateTestHome(filepath.Join(dir, "home"))
+	}
 	// A race-built child sleeps 1s at exit (GORACE atexit_sleep_ms), and these
 	// tests start over a hundred of them. Children inherit this; races are still
 	// reported while they run, and this process keeps its own exit sleep.
