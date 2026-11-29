@@ -1002,6 +1002,8 @@ func TestServerAutoDiscoverRefusesWorkingDirKey(t *testing.T) {
 // folder named after the raw URI text in the working directory, and must
 // create nothing for a URI whose file cannot be predicted (#886).
 func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
+	// No query-parameter limit, so an ambient GODEBUG cannot fail the opens.
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
 	defer mock.Close()
 	// uri spells dir/nested/rag.db as a file: URI, escaped so a temp dir
@@ -1032,8 +1034,15 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 		{name: "unpredictable URI", input: func(t *testing.T, dir string) string { return uri(t, dir) + "?vfs=unix" }, wantErr: "selects a VFS"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			cwd := t.TempDir()
+			// Absolute, so a relative $TMPDIR still names them after the Chdir.
+			dir, err := filepath.Abs(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cwd, err := filepath.Abs(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			t.Chdir(cwd)
 			base := dir
 			if tc.inCwd {
@@ -1065,7 +1074,7 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 					t.Errorf("RAG database not at %s: %v", filepath.Join(base, "nested", "rag.db"), err)
 				}
 			}
-			entries, err := os.ReadDir(cwd)
+			entries, err := os.ReadDir(".")
 			if err != nil {
 				t.Fatal(err)
 			}

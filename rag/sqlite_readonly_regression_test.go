@@ -2,6 +2,7 @@ package rag
 
 import (
 	"database/sql"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -193,11 +194,14 @@ func TestOpenSQLiteStoreReadOnlyRefusesAQueryItCannotRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// No query-parameter limit, so the refusal can only come from the escape.
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	store, err := OpenSQLiteStoreReadOnly(u.String() + "?_pragma=%zz")
 	if store != nil {
 		_ = store.Close()
 	}
-	if err == nil || !strings.Contains(err.Error(), "query") {
-		t.Fatalf("OpenSQLiteStoreReadOnly(?_pragma=%%zz) err = %v, want a query error", err)
+	var escape url.EscapeError
+	if !errors.As(err, &escape) {
+		t.Fatalf("OpenSQLiteStoreReadOnly(?_pragma=%%zz) err = %v, want the query's escape error", err)
 	}
 }

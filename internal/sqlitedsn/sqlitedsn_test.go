@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -146,9 +147,12 @@ func TestLinkedSQLiteHasWALResetFix(t *testing.T) {
 // (#886). GODEBUG pins a small limit so the ambient setting cannot hide it.
 func TestWithBusyTimeoutRefusesAQueryItCannotRead(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
+	// file::memory: names no file, so FileURL accepts it on every OS and
+	// working directory and the error can only come from the query.
 	for _, query := range []string{"mode=memory&a=1&b=2", "mode=memory&x=%zz", "mode=memory&x=1;y=2"} {
-		if dsn, err := WithBusyTimeout("file:x.db?"+query, 5*time.Second); err == nil {
-			t.Errorf("WithBusyTimeout(?%s) = %q, want a query error", query, dsn)
+		dsn, err := WithBusyTimeout("file::memory:?"+query, 5*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "has a query Go cannot read") {
+			t.Errorf("WithBusyTimeout(?%s) = %q, %v; want a query error", query, dsn, err)
 		}
 	}
 }
