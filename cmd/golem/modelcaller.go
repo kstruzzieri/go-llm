@@ -379,7 +379,7 @@ func isPreflightCapabilityError(err error) bool {
 // registry and resolver calls are exactly those of the string-only preflight.
 func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute, resolveEndpoint endpointResolver, resolver toolCallResolver) (warnings []string, outcomes []chainOutcome, err error) {
 	if len(route.chain) == 0 {
-		warnings, outcomes, err = preflightRecommendToolCapable(ctx, reg, resolver)
+		warnings, outcomes, err = preflightRecommendToolCapable(ctx, reg, resolveEndpoint, resolver)
 		return warnings, outcomes, withOutcomes(err, outcomes)
 	}
 
@@ -428,7 +428,8 @@ func withOutcomes(err error, outcomes []chainOutcome) error {
 // passing on the first that already declares tool_call or probes yes. When no
 // candidate does and any resolution was refused (resolutionRefusals), the error
 // gives those reasons instead of claiming no tool-capable model exists.
-func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolver toolCallResolver) ([]string, []chainOutcome, error) {
+// resolveEndpoint names a failed check's endpoint in its outcome.
+func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveEndpoint endpointResolver, resolver toolCallResolver) ([]string, []chainOutcome, error) {
 	// Recommendation-level outcomes have no position; a candidate's names its key.
 	outcome := func(cause outcomeCause, key provider.ModelKey) []chainOutcome {
 		return []chainOutcome{{chain: chainRecommend, key: key, position: -1, cause: cause}}
@@ -456,24 +457,43 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolver
 			return nil, outcome(outcomePassed, p.Key), nil
 		}
 	}
-	// Only a refused candidate keeps an outcome of its own: a candidate that
-	// answered is summed up by outcomeNoCandidate.
+	// Only a refused or failed check keeps an outcome of its own, and only the
+	// first per (cause, provider): a server listing fifty models names its
+	// problem once. A candidate that answered is summed up by outcomeNoCandidate.
 	var outcomes []chainOutcome
+	type causeAt struct {
+		cause    outcomeCause
+		provider string
+	}
+	seen := map[causeAt]bool{}
+	record := func(o chainOutcome) {
+		if k := (causeAt{o.cause, o.key.Provider}); !seen[k] {
+			seen[k] = true
+			outcomes = append(outcomes, o)
+		}
+	}
 	var refused [len(resolutionRefusals)]bool
 	for _, p := range profs {
 		state, err := resolver.ResolveToolCall(ctx, p.Key)
 		if err == nil && state == fingerprint.CapProbeYes {
 			return nil, append(outcomes, outcome(outcomePassed, p.Key)...), nil
 		}
-		first := true
+		if err == nil {
+			continue
+		}
+		o, matched := outcome(outcomeCheckFailed, p.Key)[0], false
 		for i, r := range resolutionRefusals {
 			if errors.Is(err, r.err) {
 				refused[i] = true
-				if first {
-					outcomes, first = append(outcomes, outcome(r.cause, p.Key)...), false
+				if !matched {
+					o.cause, matched = r.cause, true
 				}
 			}
 		}
+		if !matched { // worded like the chain's failed tool check
+			o.lookup = lookupDetailFor(resolveEndpoint, p.Key.Provider, "tool check", err)
+		}
+		record(o)
 	}
 	var reasons []string
 	for i, r := range resolutionRefusals {
@@ -484,7 +504,10 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolver
 	if len(reasons) > 0 {
 		return nil, outcomes, fmt.Errorf("golem: no recommended model could be confirmed tool-capable: %s", strings.Join(reasons, "; "))
 	}
-	return nil, outcome(outcomeNoCandidate, provider.ModelKey{}), fmt.Errorf("golem: no tool-capable model available (require chat|stream|tool_call)")
+	if len(outcomes) == 0 {
+		outcomes = outcome(outcomeNoCandidate, provider.ModelKey{})
+	}
+	return nil, outcomes, fmt.Errorf("golem: no tool-capable model available (require chat|stream|tool_call)")
 }
 
 // evidenceUnreadableReason says why nothing could be resolved or checked while

@@ -45,7 +45,7 @@ const (
 	outcomeUnbound                             // ErrEvidenceUnbound
 	outcomeLookupFailed                        // any other lookup error
 	outcomeCheckFailed                         // any other resolver error
-	outcomeNoCandidate                         // recommendation confirmed nothing, refused nothing
+	outcomeNoCandidate                         // recommendation confirmed nothing; no check was refused or failed
 )
 
 // lookupKind classifies a failed request. lookupOther is the zero value.

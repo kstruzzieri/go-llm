@@ -508,9 +508,8 @@ func TestRecommendNoCandidateOutcome(t *testing.T) {
 	var calls []string
 	cand := provider.ModelKey{Provider: "p", Model: "c"}
 	for name, res := range map[string]toolCallResolver{
-		"no resolver":   nil,
-		"answered no":   &fakeToolResolver{states: map[provider.ModelKey]fingerprint.CapProbeState{cand: fingerprint.CapProbeNo}},
-		"probe errored": &fakeToolResolver{errs: map[provider.ModelKey]error{cand: errors.New("boom")}},
+		"no resolver": nil,
+		"answered no": &fakeToolResolver{states: map[provider.ModelKey]fingerprint.CapProbeState{cand: fingerprint.CapProbeNo}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			reg := ocReg{calls: &calls}
@@ -523,6 +522,86 @@ func TestRecommendNoCandidateOutcome(t *testing.T) {
 				t.Errorf("outcomes = %+v, %v; want %+v", outs, err, want)
 			}
 		})
+	}
+}
+
+// TestRecommendOutcomesCapped pins recommendation mode's outcomes: one per
+// (cause, provider), the first candidate seen; a failed check recorded as a
+// failed check, not as "no candidate"; and the machine error text as before.
+func TestRecommendOutcomesCapped(t *testing.T) {
+	const (
+		refusedErr = "golem: no recommended model could be confirmed tool-capable: the automatic capability checks for this run are used up; the next golem run has a fresh allowance, and golem models -probe-all checks the configured agent chain"
+		noneErr    = "golem: no tool-capable model available (require chat|stream|tool_call)"
+	)
+	cands := func(prov string, n int) []provider.ModelKey {
+		var keys []provider.ModelKey
+		for i := range n {
+			keys = append(keys, provider.ModelKey{Provider: prov, Model: fmt.Sprintf("c%d", i)})
+		}
+		return keys
+	}
+	rec := func(prov, model string, c outcomeCause, l lookupDetail) chainOutcome {
+		return chainOutcome{chain: chainRecommend, key: provider.ModelKey{Provider: prov, Model: model}, position: -1, cause: c, lookup: l}
+	}
+	spent := wrapped(provider.ErrAutomaticProbeBudgetExhausted)
+	check401 := lookupDetail{kind: lookupHTTP, operation: "tool check", status: 401, endpoint: "http://127.0.0.1:1"}
+	for _, tt := range []struct {
+		name    string
+		keys    []provider.ModelKey
+		err     error
+		want    []chainOutcome
+		wantErr string
+	}{
+		{"three refused on one provider", cands("p", 3), spent, []chainOutcome{rec("p", "c0", outcomeNotChecked, lookupDetail{})}, refusedErr},
+		{"refused on two providers", append(cands("p", 3), cands("q", 2)...), spent,
+			[]chainOutcome{rec("p", "c0", outcomeNotChecked, lookupDetail{}), rec("q", "c0", outcomeNotChecked, lookupDetail{})}, refusedErr},
+		{"401 on every candidate", cands("p", 3), wrapped(connStatusErr{code: 401}), []chainOutcome{rec("p", "c0", outcomeCheckFailed, check401)}, noneErr},
+		{"another check error", cands("p", 1), errors.New("boom"),
+			[]chainOutcome{rec("p", "c0", outcomeCheckFailed, lookupDetail{kind: lookupOther, operation: "tool check", endpoint: "http://127.0.0.1:1"})}, noneErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			errs := map[provider.ModelKey]error{}
+			for _, k := range tt.keys {
+				errs[k] = tt.err
+			}
+			_, outs, err := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: tt.keys}, chainRoute{label: "agent"}, endpoint, &fakeToolResolver{errs: errs})
+			if err == nil || err.Error() != tt.wantErr {
+				t.Fatalf("err = %v\nwant %q", err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(outs, tt.want) {
+				t.Errorf("outcomes =\n%+v\nwant\n%+v", outs, tt.want)
+			}
+		})
+	}
+
+	// A 401 on every candidate is one key repair, never "no model calls tools".
+	keys := cands("p", 3)
+	errs := map[provider.ModelKey]error{}
+	for _, k := range keys {
+		errs[k] = wrapped(connStatusErr{code: 401})
+	}
+	var calls []string
+	_, outs, _ := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: keys}, chainRoute{label: "agent"}, endpoint, &fakeToolResolver{errs: errs})
+	rf := copyFacts(t, true, false, false)
+	if got := entryTextOf(outcomeEntry(outs, callerFatal, rf)); got.headline != "p refused the tool check for p/c0 (HTTP 401)" || got.fix != "check its api key in ~/proj/models.json" {
+		t.Errorf("401 entry = %+v", got)
+	}
+
+	// Fifty refused candidates render as a few lines, not one entry each.
+	keys = cands("p", 50)
+	errs = map[provider.ModelKey]error{}
+	for _, k := range keys {
+		errs[k] = spent
+	}
+	_, _, err := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: keys}, chainRoute{label: "agent"}, endpoint, &fakeToolResolver{errs: errs})
+	oe, ok := preflightOutcomesOf(err)
+	if !ok || err.Error() != refusedErr {
+		t.Fatalf("err = %v", err)
+	}
+	oe.facts = rf
+	if out := renderFatalPreflight(oe); strings.Count(out, "\n") >= 15 {
+		t.Errorf("fifty refused candidates render %d lines:\n%s", strings.Count(out, "\n"), out)
 	}
 }
 
