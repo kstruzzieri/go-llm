@@ -156,7 +156,7 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 	// into a live caller. Every output below carries this owned copy.
 	in.plan.chain = slices.Clone(in.plan.chain)
 	warnings, outcomes, err := preflightToolCapable(ctx, in.models, chainRoute{
-		chain: in.plan.chain, roles: in.plan.roles, useCase: in.plan.useCase, label: in.plan.useCase, kind: chainAgent,
+		chain: in.plan.chain, roles: in.plan.roles, label: in.plan.useCase, kind: chainAgent,
 	}, in.resolveEndpoint, in.resolver)
 	if err != nil {
 		return preparedModel{plan: in.plan, warnings: warnings, outcomes: outcomes}, err

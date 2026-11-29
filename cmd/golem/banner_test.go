@@ -31,7 +31,7 @@ const bannerNoColorGolden = `   ▄█████▄                  █
 `
 
 func TestRenderBannerNoColorGolden(t *testing.T) {
-	got := renderBanner(consoleStyle{false, 80}, 80, "0.9.0")
+	got := renderBanner(consoleStyle{false, 80}, "0.9.0")
 	if got != bannerNoColorGolden {
 		t.Errorf("banner =\n%s\nwant\n%s", got, bannerNoColorGolden)
 	}
@@ -48,7 +48,7 @@ func TestRenderBannerColor(t *testing.T) {
 ▀▀▀▀▀▀▀▀▀▀▀▀▀   ▄▄▄▄▀
  ▀▀▀▀▀▀▀▀▀▀▀    coding agent · v0.9.0
 `
-	got := renderBanner(consoleStyle{true, 80}, 80, "0.9.0")
+	got := renderBanner(consoleStyle{true, 80}, "0.9.0")
 	if plain := sgrSeq.ReplaceAllString(got, ""); plain != wantPlain {
 		t.Errorf("banner without SGR =\n%s\nwant\n%s", plain, wantPlain)
 	}
@@ -85,7 +85,7 @@ func TestBannerHeadDropThreshold(t *testing.T) {
 		{"0.10.0-rc1", 41, false}, {"0.10.0-rc1", 42, true},
 		{"0.9.0", 80, true}, {"0.10.0-rc1", 80, true},
 	} {
-		got := renderBanner(consoleStyle{false, 80}, c.width, c.version)
+		got := renderBanner(consoleStyle{false, c.width}, c.version)
 		if n := strings.Count(got, "\n"); n != 6 {
 			t.Errorf("%s@%d: %d lines, want 6", c.version, c.width, n)
 		}
@@ -146,19 +146,24 @@ func (o widthOps) IsTerminal(int) bool           { return o.term }
 func (o widthOps) GetSize(int) (int, int, error) { return o.width, 24, o.err }
 func (o widthOps) supportsANSI(int) bool         { return true }
 
-func TestRawTermWidth(t *testing.T) {
-	for _, c := range []struct {
-		ops  widthOps
-		want int
-	}{
-		{widthOps{true, 0, errors.New("no size")}, 80},
-		{widthOps{true, 0, nil}, 80},
-		{widthOps{true, 30, nil}, 30},
-		{widthOps{true, 120, nil}, 120},
-		{widthOps{false, 120, nil}, 80},
-	} {
-		if got := rawTermWidth(c.ops, os.Stderr); got != c.want {
-			t.Errorf("rawTermWidth(%+v) = %d, want %d", c.ops, got, c.want)
+// TestBannerHeadCutoffFromStyleWidth pins that the style's width (clamped
+// to 40) drops the head at exactly the widths the raw terminal width would:
+// the threshold is above the clamp. A size error or a non-terminal reads 80.
+func TestBannerHeadCutoffFromStyleWidth(t *testing.T) {
+	hasHead := func(ops widthOps, version string) bool {
+		return !strings.HasPrefix(renderBanner(styleForOps(ops, os.Stderr, true), version), "            █")
+	}
+	for _, v := range []string{"0.9.0", "0.10.0-rc1", "v0.8.1-0.20261129120346-56663223c2f0"} {
+		threshold := bannerHeadWidth + 3 + max(25, utf8.RuneCountInString(bannerTagline(v)))
+		for w := 1; w < 300; w++ {
+			if got := hasHead(widthOps{true, w, nil}, v); got != (w >= threshold) {
+				t.Errorf("%s at width %d: head = %v, want %v", v, w, got, w >= threshold)
+			}
+		}
+		for _, ops := range []widthOps{{true, 0, errors.New("no size")}, {true, 0, nil}, {false, 120, nil}} {
+			if got := hasHead(ops, v); got != (80 >= threshold) {
+				t.Errorf("%s with %+v: head = %v, want the 80-column answer %v", v, ops, got, 80 >= threshold)
+			}
 		}
 	}
 }
@@ -174,7 +179,7 @@ func TestRenderBannerColorGolden(t *testing.T) {
 		"\x1b[38;5;251;48;5;251m▀\x1b[0m\x1b[38;5;251;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;253m▀\x1b[0m\x1b[38;5;253;48;5;251m▀\x1b[0m\x1b[38;5;251;48;5;38m▀\x1b[0m\x1b[38;5;251;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;249;48;5;249m▀\x1b[0m\x1b[38;5;246;48;5;246m▀\x1b[0m\x1b[38;5;246;48;5;246m▀\x1b[0m   ▄▄▄▄▀",
 		" \x1b[38;5;251m▀\x1b[0m\x1b[38;5;253m▀\x1b[0m\x1b[38;5;253;48;5;246m▀\x1b[0m\x1b[38;5;251;48;5;251m▀\x1b[0m\x1b[38;5;38;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;38m▀\x1b[0m\x1b[38;5;38;48;5;38m▀\x1b[0m\x1b[38;5;249;48;5;246m▀\x1b[0m\x1b[38;5;249;48;5;246m▀\x1b[0m\x1b[38;5;246m▀\x1b[0m\x1b[38;5;246m▀\x1b[0m    coding agent · v0.9.0",
 	}
-	got := renderBanner(consoleStyle{true, 80}, 80, "0.9.0")
+	got := renderBanner(consoleStyle{true, 80}, "0.9.0")
 	if want := strings.Join(want, "\n") + "\n"; got != want {
 		t.Errorf("colored banner =\n%q\nwant\n%q", got, want)
 	}

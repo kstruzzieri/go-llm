@@ -560,7 +560,7 @@ func TestBareSelectorOutcomes(t *testing.T) {
 func TestDispatchLabelKept(t *testing.T) {
 	var calls []string
 	warns, outs, err := preflightToolCapable(t.Context(), ocReg{calls: &calls},
-		chainRoute{chain: []string{"p/m"}, useCase: dispatchUseCase, label: dispatchPreflightLabel, kind: chainDispatch}, noEndpoints, nil)
+		chainRoute{chain: []string{"p/m"}, label: dispatchPreflightLabel, kind: chainDispatch}, noEndpoints, nil)
 	want := `dispatch fallback "p/m" is not tool-capable (chat|stream|tool_call); if it supports function calling, add "capabilities": ["chat","generate","stream","tool_call"] to the model entry for "p/m" in models.json`
 	if err == nil || len(warns) != 1 || warns[0] != want {
 		t.Errorf("warnings = %q, %v", warns, err)
@@ -1013,8 +1013,12 @@ func TestAttentionEntriesCleanHostileNames(t *testing.T) {
 	}
 }
 
-// TestUsedUpProgressLine pins the converted progress line, its key cleaned.
+// TestUsedUpProgressLine pins the converted progress line, its key cleaned,
+// and that the entry's reason is the same wording as a sentence.
 func TestUsedUpProgressLine(t *testing.T) {
+	if want := "T" + automaticChecksUsedUpProgress[1:] + "."; automaticChecksUsedUpSentence != want {
+		t.Errorf("the reason %q and the progress line %q word a spent allowance two ways", automaticChecksUsedUpSentence, automaticChecksUsedUpProgress)
+	}
 	for _, tt := range []struct {
 		model, want string
 	}{

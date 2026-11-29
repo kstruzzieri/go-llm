@@ -69,19 +69,6 @@ func styleForOps(ops consoleOps, f *os.File, noColor bool) consoleStyle {
 	return consoleStyle{colorPermitted(noColor) && ops.supportsANSI(fd), max(40, width)}
 }
 
-// rawTermWidth is f's terminal width with no clamp, or 80 when f is not a
-// terminal, the size cannot be read, or the width is under 1.
-func rawTermWidth(ops consoleOps, f *os.File) int {
-	fd := int(f.Fd())
-	if !ops.IsTerminal(fd) {
-		return 80
-	}
-	if w, _, err := ops.GetSize(fd); err == nil && w >= 1 {
-		return w
-	}
-	return 80
-}
-
 // paint wraps text in the SGR sequence when color is on.
 func (s consoleStyle) paint(sgr, text string) string {
 	if !s.color {

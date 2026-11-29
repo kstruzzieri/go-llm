@@ -1200,7 +1200,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	stdinTerm := realTermOps{}.IsTerminal(int(stdin.Fd()))
 	if bannerEligible(f, stdinTerm, realTermOps{}.IsTerminal(int(stderr.Fd()))) {
 		// Not a consent surface: a failed write is ignored.
-		_ = spacer.writeBlock(stderr, renderBanner(styleFor(stderr, f.noColor), rawTermWidth(consoleTermOps{}, stderr), baseVersion()))
+		_ = spacer.writeBlock(stderr, renderBanner(styleFor(stderr, f.noColor), baseVersion()))
 	}
 
 	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f, spacer)
@@ -1314,8 +1314,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 
 	gate := provider.NewDestinationGate()
-	stdinTerminal := stdinTerm
-	interactive := destinationAdmissionInteractive(f, stdinTerminal)
+	interactive := destinationAdmissionInteractive(f, stdinTerm)
 	keySources := keySourceLines(cfg)
 	adm, err := newDestinationAdmission(destinationAdmissionConfig{
 		Gate:        gate,
@@ -1669,7 +1668,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			// Labelled "dispatch", not the routing use case, so a dispatch-only
 			// entry is not reported as an agent fallback.
 			dwarns, _, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
-				chain: dchain, roles: droles, useCase: dispatchUseCase, label: dispatchPreflightLabel, kind: chainDispatch,
+				chain: dchain, roles: droles, label: dispatchPreflightLabel, kind: chainDispatch,
 			}, resolveEndpoint, resolver)
 			warns = append(warns, dwarns...)
 			if perr != nil {
@@ -2138,7 +2137,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		tools:            tools,
 		baseSystem:       baseSystem,
 		root:             root,
-		stdinTerminal:    stdinTerminal,
+		stdinTerminal:    stdinTerm,
 		sysInputs:        sysIn,
 		gitSnapshot:      gitSnap,
 		noGitContext:     f.noGitContext,

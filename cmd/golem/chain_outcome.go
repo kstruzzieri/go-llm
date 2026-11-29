@@ -100,12 +100,12 @@ func (o chainOutcome) display() string {
 
 // chainRoute is the chain a preflight checks. label is the frozen warning
 // label (the use case for the active chain, dispatchPreflightLabel for
-// dispatch); useCase is the routing use case. Human copy never uses label.
+// dispatch). Human copy never uses label.
 type chainRoute struct {
-	chain          []string
-	roles          [][]string // empty, or parallel to chain (BuildNetworkPlan enforces it)
-	useCase, label string
-	kind           chainKind
+	chain []string
+	roles [][]string // empty, or parallel to chain (BuildNetworkPlan enforces it)
+	label string
+	kind  chainKind
 }
 
 // classifyLookup gives a failed request's kind and, for an HTTP answer, its
@@ -512,7 +512,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 	case outcomeInconclusive:
 		e.headline, e.reason, e.fix = parts(sel, " is not confirmed to call tools"), "The tool-call check was inconclusive.", declareFix(o, rf)
 	case outcomeNotChecked:
-		e.headline, e.reason, e.fix = parts(sel, " was not checked"), "This run's automatic checks are used up.", declareFix(o, rf)
+		e.headline, e.reason, e.fix = parts(sel, " was not checked"), automaticChecksUsedUpSentence, declareFix(o, rf)
 	case outcomeNotDeclared:
 		e.headline, e.fix = parts(sel, " is not declared with chat, stream and tool_call"), declareFix(o, rf)
 	case outcomeStoreUnreadable:
@@ -767,8 +767,3 @@ func lookupDetailText(l lookupDetail) string {
 	}
 	return l.operation + ": " + tail
 }
-
-// automaticChecksUsedUpProgress is the budget_exhausted progress line's
-// reason: a self-contained fact, since a route-time refusal has no command
-// response after it. automaticChecksUsedUp still feeds the frozen warnings.
-const automaticChecksUsedUpProgress = "this run's automatic checks are used up"

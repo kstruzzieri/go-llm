@@ -37,6 +37,15 @@ var openModelsStore = openCapProbeStore
 // automaticChecksUsedUpProgress instead.
 const automaticChecksUsedUp = "the automatic capability checks for this run are used up; the next golem run has a fresh allowance, and golem models -probe-all checks the configured agent chain"
 
+// automaticChecksUsedUpProgress is the one human wording of a spent
+// allowance: the budget_exhausted progress line's reason, a self-contained
+// fact since a route-time refusal has no command response after it, and, as
+// automaticChecksUsedUpSentence, a not-checked entry's reason.
+const (
+	automaticChecksUsedUpProgress = "this run's automatic checks are used up"
+	automaticChecksUsedUpSentence = "This run's automatic checks are used up."
+)
+
 // probeProgressPrinter renders a log-bound registry's automatic capability
 // check progress on w, one line per event: before the check's first request,
 // when it finishes or is cancelled, and when the run's allowance cannot fund

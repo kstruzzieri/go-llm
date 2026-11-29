@@ -76,9 +76,9 @@ func bannerCell(style consoleStyle, t, b byte) string {
 
 // renderBanner draws the six-line banner. The head is left out when the
 // terminal is too narrow to hold it beside the wordmark and tagline.
-func renderBanner(style consoleStyle, termWidth int, version string) string {
+func renderBanner(style consoleStyle, version string) string {
 	tagline := bannerTagline(version)
-	withHead := termWidth >= bannerHeadWidth+3+max(25, utf8.RuneCountInString(tagline))
+	withHead := style.width >= bannerHeadWidth+3+max(25, utf8.RuneCountInString(tagline))
 	var b strings.Builder
 	for i := 0; i < 6; i++ {
 		if withHead {
