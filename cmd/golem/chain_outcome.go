@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -180,14 +181,20 @@ func lookupOutcome(o chainOutcome, resolve endpointResolver, err error) chainOut
 	return o
 }
 
-// repairFacts is what a repair line may name: the config to edit, the
-// override that set a provider's URL, a key's source (never its value), and
-// which models the config declares or puts in the agent chain.
+// repairFacts is what a repair line may name: the config to edit (only when
+// one was loaded) or the file to create (a configless run), the configured
+// providers and their endpoints, the override that set a provider's URL or
+// the flag that can, a key's source (never its value), and which models the
+// config declares or puts in the agent chain. A zero repairFacts names none
+// of them, and no repair prints an empty slot for a missing fact.
 type repairFacts struct {
-	configPath      string // shortHome(configRepairPath(origin, loaded))
-	loaded          bool
+	configPath      string // shortHome(configRepairPath(origin, loaded)); "" when unknown
+	loaded          bool   // configPath was loaded; otherwise it is where golem would read one
 	defaultsKey     string // defaults.agent, or defaults.planning for -goal
+	providers       []string
+	endpointFor     func(provider string) string // display endpoint, or ""
 	overrideFor     func(provider string) string
+	flagFor         func(provider string) string                        // the flag that sets the URL of a configless provider
 	keySourceFor    func(provider string) (source string, literal bool) // env names, or a literal api_key in configPath
 	explicitCapsFor func(provider.ModelKey) bool
 	inAgentChain    func(provider.ModelKey) bool
@@ -195,14 +202,22 @@ type repairFacts struct {
 }
 
 // The accessors below read repairFacts' function fields. A nil func is "no
-// fact": no roles, no override, no key source, not explicit, not in the agent
-// chain. So a zero repairFacts renders, naming nothing it cannot back.
+// fact": no roles, no endpoint, no override or flag, no key source, not
+// explicit, not in the agent chain. So a zero repairFacts renders, naming
+// nothing it cannot back.
 
 func (rf repairFacts) roles(o chainOutcome) []string {
 	if rf.rolesFor == nil {
 		return nil
 	}
 	return rf.rolesFor(o)
+}
+
+func (rf repairFacts) endpoint(p string) string {
+	if rf.endpointFor == nil {
+		return ""
+	}
+	return rf.endpointFor(p)
 }
 
 func (rf repairFacts) override(p string) string {
@@ -212,6 +227,13 @@ func (rf repairFacts) override(p string) string {
 	return rf.overrideFor(p)
 }
 
+func (rf repairFacts) flag(p string) string {
+	if rf.flagFor == nil {
+		return ""
+	}
+	return rf.flagFor(p)
+}
+
 func (rf repairFacts) keySource(p string) (source string, literal bool) {
 	if rf.keySourceFor == nil {
 		return "", false
@@ -219,17 +241,48 @@ func (rf repairFacts) keySource(p string) (source string, literal bool) {
 	return rf.keySourceFor(p)
 }
 
+// edits says a loaded config can be named for an edit; creates says a
+// configless run can name the file golem would read.
+func (rf repairFacts) edits() bool   { return rf.loaded && rf.configPath != "" }
+func (rf repairFacts) creates() bool { return !rf.loaded && rf.configPath != "" }
+
 // probeAllPointer says the -probe-all pointer applies: an undeclared
 // agent-chain model (the checker skips explicit declarations).
 func (rf repairFacts) probeAllPointer(k provider.ModelKey) bool {
 	return rf.inAgentChain != nil && rf.inAgentChain(k) && (rf.explicitCapsFor == nil || !rf.explicitCapsFor(k))
 }
 
-// newRepairFacts captures the repair facts for one run. keySources is the map
-// the startup admission renders (keySourceLines); resolve supplies the
-// OpenAI-compatible override source. ollamaOverride says -ollama-url was
-// passed; it targets only a provider named ollama speaking the ollama format.
-func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, planning bool, ollamaOverride bool, keySources map[string]string, resolve endpointResolver) repairFacts {
+// urlFix is how p's URL is changed: the override that set it, its base_url
+// in the loaded config, or the flag a configless run takes; nil when no fact
+// backs one.
+func (rf repairFacts) urlFix(p string) []textPart {
+	switch ov := rf.override(p); {
+	case ov != "":
+		return parts("fix ", field(ov))
+	case rf.edits():
+		return parts("fix its base_url in ", pathPart(rf.configPath))
+	case rf.flag(p) != "":
+		return parts("pass ", field(rf.flag(p)))
+	}
+	return nil
+}
+
+// runningFix asks for p to be running at ep, or its URL fixed.
+func (rf repairFacts) runningFix(p, ep string) []textPart {
+	fix := parts("check that ", field(p), " is running", atEndpoint(ep))
+	if u := rf.urlFix(p); u != nil {
+		return parts(fix, ", or ", u)
+	}
+	return fix
+}
+
+// newRepairFacts captures the repair facts for one run. cfg is the effective
+// config (a configless run's default provider included); its providers, model
+// declarations and key references back the repairs. resolve supplies each
+// provider's endpoint and the OpenAI-compatible override source.
+// ollamaOverride says -ollama-url was passed; it targets only a provider named
+// ollama speaking the ollama format.
+func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, planning bool, ollamaOverride bool, resolve endpointResolver) repairFacts {
 	rf := repairFacts{configPath: shortHome(configRepairPath(origin, loaded)), loaded: loaded, defaultsKey: "defaults.agent"}
 	if planning {
 		rf.defaultsKey = "defaults.planning"
@@ -252,6 +305,13 @@ func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, plann
 		}
 		pc, ok := cfg.Providers["ollama"]
 		ollamaFormat = ok && (pc.APIFormat == "" || pc.APIFormat == "ollama")
+		rf.providers = slices.Sorted(maps.Keys(cfg.Providers))
+	}
+	rf.endpointFor = func(p string) string {
+		if ep, ok := resolvePreflightEndpoint(resolve, p); ok && ep.BaseURL != "" {
+			return displayBaseURL(ep.BaseURL)
+		}
+		return ""
 	}
 	rf.overrideFor = func(p string) string {
 		if ep, ok := resolvePreflightEndpoint(resolve, p); ok && ep.Source != "" {
@@ -262,12 +322,19 @@ func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, plann
 		}
 		return ""
 	}
-	rf.keySourceFor = func(p string) (string, bool) {
-		line := keySources[p]
-		if names, ok := strings.CutPrefix(line, "sends api_key from "); ok {
-			return names, false
+	rf.flagFor = func(p string) string {
+		if !loaded && p == "ollama" && ollamaFormat {
+			return "-ollama-url"
 		}
-		return "", line == "sends a literal api_key"
+		return ""
+	}
+	// From the config itself, as keySourceLines reads it, never from the
+	// consent lines' wording.
+	rf.keySourceFor = func(p string) (string, bool) {
+		if names := cfg.APIKeyRefNames(p); len(names) > 0 {
+			return "$" + strings.Join(names, ", $"), false
+		}
+		return "", cfg != nil && cfg.Providers[p].APIKey != ""
 	}
 	rf.explicitCapsFor = func(k provider.ModelKey) bool { return explicit[k] }
 	rf.inAgentChain = func(k provider.ModelKey) bool { return agentChain[k] }
@@ -276,14 +343,13 @@ func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, plann
 }
 
 // preflightOutcomeError is the outermost wrapper of every preflight error. It
-// keeps Error and Unwrap byte-identical and carries the outcomes, plus what a
-// human writer needs to render them.
+// keeps Error and Unwrap byte-identical and carries the outcomes and the
+// backend warnings folded into the message. The repair facts and the style
+// are the renderer's arguments, never the error's.
 type preflightOutcomeError struct {
 	err      error
 	outcomes []chainOutcome
 	legacy   []string // backend warnings folded into the fatal message
-	noColor  bool
-	facts    repairFacts
 }
 
 func (e *preflightOutcomeError) Error() string { return e.err.Error() }
@@ -387,6 +453,9 @@ func (c callerKind) consequence(cause outcomeCause) string {
 // field is an untrusted name, cleaned and kept whole.
 func field(s string) textPart { return keep(displayField(s)) }
 
+// pathPart is a config path, cleaned and kept whole.
+func pathPart(s string) textPart { return keep(displayField(s)) }
+
 // parts flattens strings (plain), parts and part slices into one line.
 func parts(items ...any) []textPart {
 	var out []textPart
@@ -417,7 +486,10 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		}
 		sel = append(sel, plain(pos))
 	}
-	cfg, prov := field(rf.configPath), field(o.key.Provider)
+	prov := field(o.key.Provider)
+	if o.key.Provider == "" { // providerless: never an empty name
+		prov = plain("its provider")
+	}
 	switch o.cause {
 	case outcomeNotListed:
 		e.headline, e.fix = notListedEntry(group, rf)
@@ -435,10 +507,13 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		e.headline, e.fix = parts(sel, " was not checked: the capability store could not be read"), parts("run golem again")
 	case outcomeUnbound:
 		e.headline = parts(sel, " was not checked: ", prov, " has no evidence binding")
-		if ov := rf.override(o.key.Provider); ov != "" {
-			e.fix = parts("fix ", field(ov))
-		} else {
-			e.fix = parts("check ", prov, "'s base_url in ", cfg)
+		switch u := rf.urlFix(o.key.Provider); {
+		case rf.override(o.key.Provider) == "" && rf.edits():
+			e.fix = parts("check ", prov, "'s base_url in ", pathPart(rf.configPath))
+		case u != nil:
+			e.fix = u
+		default:
+			e.fix = parts("check ", prov, "'s base_url")
 		}
 	case outcomeLookupFailed:
 		e.headline, e.fix = lookupEntry(group, sel, rf)
@@ -450,7 +525,14 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		}
 	case outcomeNoCandidate:
 		e.headline = parts("no recommended model could be confirmed to call tools")
-		e.fix = parts("set "+rf.defaultsKey+" in ", cfg, " to a role whose model calls tools")
+		switch dk := rf.defaultsKey; {
+		case dk != "" && rf.edits():
+			e.fix = parts("set "+dk+" in ", pathPart(rf.configPath), " to a role whose model calls tools")
+		case dk != "" && rf.creates():
+			e.fix = parts("create ", pathPart(rf.configPath), " with a role whose model calls tools and set "+dk+" to it")
+		default:
+			e.fix = parts("set a default role whose model calls tools")
+		}
 	}
 	return e
 }
@@ -480,13 +562,22 @@ func atEndpoint(ep string) []textPart {
 // affected models once.
 func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline, fix []textPart) {
 	o := group[0]
-	cfg := field(rf.configPath)
 	if o.key.Provider == "" {
 		headline = parts("model recommendation could not list any models")
 		if o.position >= 0 {
 			headline = parts("no configured provider could look up ", sel)
 		}
-		return headline, parts("check that the model servers in ", cfg, " are running")
+		// Each configured provider, at its endpoint, with its own URL fix.
+		for i, p := range rf.providers {
+			if i > 0 {
+				fix = append(fix, plain("; "))
+			}
+			fix = append(fix, rf.runningFix(p, rf.endpoint(p))...)
+		}
+		if fix == nil {
+			fix = parts("check that the model servers are running")
+		}
+		return headline, fix
 	}
 	subject := sel
 	if len(group) > 1 {
@@ -500,6 +591,9 @@ func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline
 		subject = parts(fmt.Sprintf("%d models: ", len(group)), models)
 	}
 	l, prov := o.lookup, field(o.key.Provider)
+	if l.operation == "" {
+		l.operation = "lookup"
+	}
 	switch {
 	case authFailure(l):
 		return parts(prov, " refused the "+l.operation+" request for ", subject, " (", keep(fmt.Sprintf("HTTP %d", l.status)), ")"), keyFix(o, rf)
@@ -528,22 +622,22 @@ func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline
 		}
 		return parts(prov, "'s "+l.operation+" for ", subject, " failed"), parts(server, ", or run golem again")
 	}
-	fix = parts("check that ", prov, " is running", atEndpoint(l.endpoint), ", or fix ")
-	if ov := rf.override(o.key.Provider); ov != "" {
-		return headline, parts(fix, field(ov))
-	}
-	return headline, parts(fix, "its base_url in ", cfg)
+	return headline, rf.runningFix(o.key.Provider, l.endpoint)
 }
 
 // keyFix names where the provider's api key comes from, never its value.
 func keyFix(o chainOutcome, rf repairFacts) []textPart {
 	switch src, literal := rf.keySource(o.key.Provider); {
-	case literal:
-		return parts("check its api key (the literal api_key in ", field(rf.configPath), ")")
-	case src == "":
-		return parts("check its api key in ", field(rf.configPath))
-	default:
+	case literal && rf.edits():
+		return parts("check its api key (the literal api_key in ", pathPart(rf.configPath), ")")
+	case src != "":
 		return parts("check its api key (", field(src), ")")
+	case rf.edits():
+		return parts("check its api key in ", pathPart(rf.configPath))
+	case rf.creates():
+		return parts("create ", pathPart(rf.configPath), " with ", field(o.key.Provider), "'s api_key")
+	default:
+		return parts("check its api key")
 	}
 }
 
@@ -555,8 +649,17 @@ func declareFix(o chainOutcome, rf repairFacts) []textPart {
 
 // declareFixLed is declareFix with its condition clause replaced by lead.
 func declareFixLed(o chainOutcome, rf repairFacts, lead string) []textPart {
-	fix := parts(lead+`, declare "chat", "stream" and "tool_call" for `, field(o.display()),
-		" in ", field(rf.configPath), ", then restart golem (see docs/golem.md, Capability checks)")
+	const caps = `"chat", "stream" and "tool_call"`
+	var fix []textPart
+	switch {
+	case rf.edits():
+		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in ", pathPart(rf.configPath))
+	case rf.creates():
+		fix = parts(lead+", create ", pathPart(rf.configPath), " declaring "+caps+" for ", field(o.display()))
+	default:
+		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in your models.json")
+	}
+	fix = parts(fix, ", then restart golem (see docs/golem.md, Capability checks)")
 	if rf.probeAllPointer(o.key) {
 		fix = parts(fix, "; or have golem test it: ", keep("golem models -probe-all"),
 			", run with the same config and server flags (see docs/golem.md, Capability checks)")
@@ -611,14 +714,17 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 		lister = plain("one of the configured providers")
 		headline = parts("no configured provider lists ", names)
 	}
-	cfg := field(rf.configPath)
+	var in []textPart // the loaded config, when one was
+	if rf.edits() {
+		in = parts("in ", pathPart(rf.configPath), ", ")
+	}
 	switch {
 	case action == actionSetRole:
-		fix = parts("in ", cfg, ", set ", roles, " to a model name ", lister, " lists")
+		fix = parts(in, "set ", roles, " to a model name ", lister, " lists")
 	case action == actionSetOrRemove && len(roleNames) == 1:
-		fix = parts("in ", cfg, ", set ", roles, " to a model name ", lister, " lists, or remove it from the fallback lists")
+		fix = parts(in, "set ", roles, " to a model name ", lister, " lists, or remove it from the fallback lists")
 	case action == actionSetOrRemove:
-		fix = parts("in ", cfg, ", set ", roles, " to model names ", lister, " lists, or remove them from the fallback lists")
+		fix = parts(in, "set ", roles, " to model names ", lister, " lists, or remove them from the fallback lists")
 	default:
 		fix = parts("pick a model name ", lister, " lists")
 	}

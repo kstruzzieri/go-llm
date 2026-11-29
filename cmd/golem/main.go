@@ -859,7 +859,8 @@ func nonNilVerifier(v agent.Verifier) agent.Verifier {
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+	var fc fatalContext
+	if err := runCLI(&fc, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		// -h / -help: the flag package already printed usage to stderr; help
 		// is not a failure, so exit cleanly without a spurious "golem:" line.
 		if errors.Is(err, flag.ErrHelp) {
@@ -879,7 +880,7 @@ func main() {
 		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
-		_, _ = io.WriteString(os.Stderr, fatalLine(err))
+		_, _ = io.WriteString(os.Stderr, fatalLine(err, fc.facts, styleFor(os.Stderr, fc.noColor)))
 		os.Exit(exitCodeFor(err))
 	}
 }
@@ -913,17 +914,25 @@ func escapedFailureLine(err error) string {
 	return displayField(strings.ReplaceAll(runFailureMessage("", err), "\n", "; "))
 }
 
+// fatalContext is what main's final line needs from the run that failed: its
+// repair facts and its -no-color choice. run fills it once they are known; a
+// failure before then renders with none, and names nothing it cannot back.
+type fatalContext struct {
+	facts   repairFacts
+	noColor bool
+}
+
 // fatalLine is main's final human text for err, newline included. A consent
 // surface that could not be shown and a destination denial, a subcommand's
 // included, keep today's text on one line, escaped. A failed chain check is
-// drawn from its outcomes. Anything else is today's line. Only the text
-// changes, never err.
-func fatalLine(err error) string {
+// drawn from its outcomes, with rf's repairs, in style. Anything else is
+// today's line. Only the text changes, never err.
+func fatalLine(err error, rf repairFacts, style consoleStyle) string {
 	if errors.Is(err, errConsentNotShown) {
 		return "golem: " + escapedFailureLine(err) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
-		return renderFatalPreflight(oe)
+		return renderFatalPreflight(oe, rf, style)
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
 		return "golem: " + escapedFailureLine(err) + "\n"
@@ -934,18 +943,18 @@ func fatalLine(err error) string {
 // renderFatalPreflight is main's final text for a failed chain check: the
 // backend warnings folded into it, as today, then one summary and every entry,
 // worded for a startup that does not happen.
-func renderFatalPreflight(oe *preflightOutcomeError) string {
+func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle) string {
 	text := ""
 	if len(oe.legacy) > 0 {
 		text = "golem: " + strings.Join(oe.legacy, "\n") + "\n"
 	}
-	entries := outcomeEntries(groupOutcomes(oe.outcomes, oe.facts, false), callerFatal, oe.facts)
+	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
 	// ponytail: verbose is false; PR 2b's -v passes it.
-	return text + renderCommandResponse(styleFor(os.Stderr, oe.noColor), "golem: ", fatalSummary(oe), entries, false, true) + "\n"
+	return text + renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, false, true) + "\n"
 }
 
 // fatalSummary names the chain whose check failed.
-func fatalSummary(oe *preflightOutcomeError) string {
+func fatalSummary(oe *preflightOutcomeError, rf repairFacts) string {
 	const failed = " chain failed its tool-capability check"
 	chain := chainAgent
 	if len(oe.outcomes) > 0 {
@@ -961,7 +970,7 @@ func fatalSummary(oe *preflightOutcomeError) string {
 			}
 		}
 		return "model recommendation could not list any models"
-	case oe.facts.defaultsKey == "defaults.planning": // a -goal run
+	case rf.defaultsKey == "defaults.planning": // a -goal run
 		return "the planning" + failed
 	}
 	return "the agent" + failed
@@ -1039,7 +1048,14 @@ func formatFeedbackReport(report feedbackReport) string {
 		report.attempted, report.completed, report.dropped, dropReasons, report.presentationDuplicates, report.presentationJoinMisses)
 }
 
-func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) (runErr error) {
+// run is runCLI with no fatal context, as the in-process tests call it.
+func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) error {
+	return runCLI(nil, args, stdin, stdout, stderr, testHooks...)
+}
+
+// runCLI is golem's whole run. fc, when not nil, receives what main's final
+// line needs as soon as run knows it.
+func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) (runErr error) {
 	// Registered first so it runs last: withLineSource has closed the line
 	// source, so the terminal is cooked again, before queued input is dropped.
 	defer func() {
@@ -1434,6 +1450,12 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	if !f.noCapProbe && evidenceLog != nil {
 		resolver = bundle.Models // concrete *provider.ModelRegistry; always non-nil after bootstrap
 	}
+	repairs := func() repairFacts {
+		return newRepairFacts(bundle.Config, origin, loaded, f.goalSet, f.ollamaURL != "", resolveEndpoint)
+	}
+	if fc != nil {
+		fc.facts, fc.noColor = repairs(), f.noColor
+	}
 	// The ONE post-admission preparation sequence (#376 M4): preflight,
 	// thinking, ceiling, budget, caller — shared with /model set so the two
 	// paths cannot drift. It runs HERE, after admission installed the gate,
@@ -1453,12 +1475,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		pressureWarn:    f.pressureWarn,
 	})
 	warns := append(backendRes.warns, prep.warnings...)
-	repairs := func() repairFacts {
-		return newRepairFacts(cfg, origin, loaded, f.goalSet, f.ollamaURL != "", keySources, resolveEndpoint)
-	}
 	if err != nil {
 		if po, ok := preflightOutcomesOf(err); ok {
-			po.legacy, po.noColor, po.facts = backendRes.warns, f.noColor, repairs()
+			po.legacy = backendRes.warns
 		}
 		if len(backendRes.warns) > 0 {
 			err = fmt.Errorf("%s\n%w", strings.Join(backendRes.warns, "\n"), err)
@@ -1654,9 +1673,6 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			}, resolveEndpoint, resolver)
 			warns = append(warns, dwarns...)
 			if perr != nil {
-				if po, ok := preflightOutcomesOf(perr); ok {
-					po.noColor, po.facts = f.noColor, repairs()
-				}
 				if isPreflightCapabilityError(perr) {
 					return maybeUsageError(perr, headlessExitApplies(f))
 				}

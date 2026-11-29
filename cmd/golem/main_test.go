@@ -2454,8 +2454,8 @@ func TestFatalSummary(t *testing.T) {
 		{"recommend with no listing", "defaults.agent", []chainOutcome{listing, listing}, "model recommendation could not list any models"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			oe := &preflightOutcomeError{outcomes: tt.outcomes, facts: repairFacts{defaultsKey: tt.defaultsKey}}
-			if got := fatalSummary(oe); got != tt.want {
+			oe := &preflightOutcomeError{outcomes: tt.outcomes}
+			if got := fatalSummary(oe, repairFacts{defaultsKey: tt.defaultsKey}); got != tt.want {
 				t.Errorf("fatalSummary = %q, want %q", got, tt.want)
 			}
 		})
@@ -2466,13 +2466,14 @@ func TestFatalSummary(t *testing.T) {
 // summary is drawn inline, once: every provider's listing failed in
 // recommendation mode.
 func TestFatalSummaryNotRepeated(t *testing.T) {
-	oe := &preflightOutcomeError{err: errors.New("golem: tool-capability preflight (recommend): down"), noColor: true,
-		outcomes: []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}},
-		facts:    repairFacts{configPath: "~/proj/models.json", defaultsKey: "defaults.agent"}}
+	oe := &preflightOutcomeError{err: errors.New("golem: tool-capability preflight (recommend): down"),
+		outcomes: []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}}}
+	rf := repairFacts{configPath: "~/proj/models.json", loaded: true, defaultsKey: "defaults.agent", providers: []string{"p"},
+		endpointFor: func(string) string { return "http://127.0.0.1:1" }}
 	const want = "golem: model recommendation could not list any models\n" +
 		"   Golem does not start.\n" +
-		"   Fix: check that the model servers in ~/proj/models.json are running\n"
-	if got := renderFatalPreflight(oe); got != want {
+		"   Fix: check that p is running at http://127.0.0.1:1, or fix its base_url in ~/proj/models.json\n"
+	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}); got != want {
 		t.Errorf("rendered =\n%q\nwant\n%q", got, want)
 	}
 }

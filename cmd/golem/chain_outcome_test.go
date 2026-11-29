@@ -448,12 +448,14 @@ func TestProviderlessCopy(t *testing.T) {
 		recErr: errors.New("provider: recommend: provider: model registry: all 2 providers failed")}
 	_, outs, _ := preflightToolCapable(t.Context(), reg, chainRoute{chain: []string{"bare"}, label: "agent"}, endpoint, nil)
 	got := entryTextOf(outcomeEntry(outs, callerFatal, rf))
-	if got.headline != "no configured provider could look up bare" || got.fix != "check that the model servers in ~/proj/models.json are running" {
+	servers := "check that lit is running, or fix its base_url in ~/proj/models.json; check that oc is running at https://oc.example/v1, or fix -base-url; " +
+		"check that ollama is running at http://127.0.0.1:11434, or fix its base_url in ~/proj/models.json; check that p is running at http://127.0.0.1:1, or fix its base_url in ~/proj/models.json"
+	if got.headline != "no configured provider could look up bare" || got.fix != servers {
 		t.Errorf("aggregate lookup entry = %+v", got)
 	}
 	_, outs, _ = preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, endpoint, &fakeToolResolver{})
 	got = entryTextOf(outcomeEntry(outs, callerFatal, rf))
-	if got.headline != "model recommendation could not list any models" || got.fix != "check that the model servers in ~/proj/models.json are running" {
+	if got.headline != "model recommendation could not list any models" || got.fix != servers {
 		t.Errorf("recommendation entry = %+v", got)
 	}
 }
@@ -470,8 +472,8 @@ func TestProbeAuthFailure(t *testing.T) {
 	if err == nil || len(outs) != 1 || outs[0].cause != outcomeCheckFailed || outs[0].lookup.kind != lookupHTTP || outs[0].lookup.status != 401 {
 		t.Fatalf("preflight = %+v, %v; want a 401 check failure", outs, err)
 	}
-	rf := newRepairFacts(lcConfig(srv.URL, "openai-compat", nil), config.Origin{Path: "/x/models.json"}, true, false, false,
-		map[string]string{"lc": "sends api_key from $LC_KEY"}, noEndpoints)
+	rf := newRepairFacts(lcConfig(srv.URL, "openai-compat", nil), config.Origin{Path: "/x/models.json"}, true, false, false, noEndpoints)
+	rf.keySourceFor = func(string) (string, bool) { return "$LC_KEY", false }
 	got := entryTextOf(outcomeEntry(outs, callerFatal, rf))
 	if got.headline != "lc refused the tool check for lc/a (HTTP 401)" || got.fix != "check its api key ($LC_KEY)" {
 		t.Errorf("entry = %+v", got)
@@ -492,17 +494,17 @@ func TestDirectSelectorRepairs(t *testing.T) {
 	}
 	origin := config.Origin{Path: filepath.Join(home, "proj", "models.json")}
 	missing := chainOutcome{chain: chainAgent, selector: "p/m", key: keyPM, chainLen: 1, cause: outcomeNotListed}
-	if got := entryTextOf(outcomeEntry([]chainOutcome{missing}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, false, false, nil, noEndpoints))); got.fix != "pick a model name p lists" || strings.Contains(got.fix, "swap") {
+	if got := entryTextOf(outcomeEntry([]chainOutcome{missing}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, false, false, noEndpoints))); got.fix != "pick a model name p lists" || strings.Contains(got.fix, "swap") {
 		t.Errorf("missing direct selector fix = %q", got.fix)
 	}
 	noTool := missing
 	noTool.cause = outcomeNoToolCall
 	decl := `if you know it calls tools, declare "chat", "stream" and "tool_call" for p/m in ~/proj/models.json, then restart golem (see docs/golem.md, Capability checks)`
 	pointer := "; or have golem test it: golem models -probe-all, run with the same config and server flags (see docs/golem.md, Capability checks)"
-	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, false, false, nil, noEndpoints))); got.fix != decl+pointer {
+	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg(nil), origin, true, false, false, noEndpoints))); got.fix != decl+pointer {
 		t.Errorf("undeclared fix = %q", got.fix)
 	}
-	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg([]string{"chat", "stream"}), origin, true, false, false, nil, noEndpoints))); got.fix != decl {
+	if got := entryTextOf(outcomeEntry([]chainOutcome{noTool}, callerSwitchRefused, newRepairFacts(cfg([]string{"chat", "stream"}), origin, true, false, false, noEndpoints))); got.fix != decl {
 		t.Errorf("declared fix = %q; want no pointer", got.fix)
 	}
 }
@@ -699,36 +701,105 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 	if !ok || err.Error() != refusedErr {
 		t.Fatalf("err = %v", err)
 	}
-	oe.facts = rf
-	if out := renderFatalPreflight(oe); strings.Count(out, "\n") >= 15 {
+	if out := renderFatalPreflight(oe, rf, consoleStyle{false, 80}); strings.Count(out, "\n") >= 15 {
 		t.Errorf("fifty refused candidates render %d lines:\n%s", strings.Count(out, "\n"), out)
 	}
 }
 
-// copyFacts is the repair facts for copyConfig: config ~/proj/models.json
-// (or the configless path), agent chain p/m -> p/f, p/f and p/d declared.
+// copyFacts is the repair facts for a config loaded from ~/proj/models.json
+// (or, not loaded, the configless path): providers p, oc (key from $OC_KEY),
+// lit (a literal key) and ollama; agent chain p/m -> p/f; p/f and p/d
+// declared.
 func copyFacts(t *testing.T, loaded, planning, ollamaOverride bool) repairFacts {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	cfg := &config.Config{
-		Providers: map[string]config.ProviderConfig{
-			"p":      {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
-			"oc":     {BaseURL: "https://oc.example/v1", APIFormat: "openai-compat"},
-			"lit":    {BaseURL: "https://lit.example/v1", APIFormat: "openai-compat", APIKey: "sk-synthetic-857"},
-			"ollama": {BaseURL: "http://127.0.0.1:11434", APIFormat: "ollama"},
-		},
-		Models: map[string]config.ModelConfig{
-			"main": {Name: "m", Provider: "p", Type: "dense", Fallbacks: []string{"fb"}},
-			"fb":   {Name: "f", Provider: "p", Type: "dense", Capabilities: []string{"chat", "stream"}},
-			"decl": {Name: "d", Provider: "p", Type: "dense", Capabilities: []string{"chat", "stream"}},
-		},
-		Defaults: map[string]string{"agent": "main"},
+	t.Setenv("OC_KEY", "synthetic-857")
+	path := filepath.Join(t.TempDir(), "models.json")
+	if err := os.WriteFile(path, []byte(`{
+  "providers": {
+    "p": {"base_url": "http://127.0.0.1:1", "api_format": "openai-compat"},
+    "oc": {"base_url": "https://oc.example/v1", "api_format": "openai-compat", "api_key": "${OC_KEY}"},
+    "lit": {"base_url": "https://lit.example/v1", "api_format": "openai-compat", "api_key": "sk-synthetic-857"},
+    "ollama": {"base_url": "http://127.0.0.1:11434", "api_format": "ollama"}
+  },
+  "models": {
+    "main": {"name": "m", "provider": "p", "type": "dense", "fallbacks": ["fb"]},
+    "fb": {"name": "f", "provider": "p", "type": "dense", "capabilities": ["chat", "stream"]},
+    "decl": {"name": "d", "provider": "p", "type": "dense", "capabilities": ["chat", "stream"]}
+  },
+  "defaults": {"agent": "main"}
+}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	keys := keySourceLines(cfg)
-	keys["oc"] = "sends api_key from $OC_KEY"
-	return newRepairFacts(cfg, config.Origin{Path: filepath.Join(home, "proj", "models.json")}, loaded, planning, ollamaOverride, keys, endpoint)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newRepairFacts(cfg, config.Origin{Path: filepath.Join(home, "proj", "models.json")}, loaded, planning, ollamaOverride, endpoint)
+}
+
+// configlessFacts is the repair facts of a run with no models.json: the one
+// default ollama provider, at ollamaURL when -ollama-url passed it.
+func configlessFacts(t *testing.T, ollamaURL string) repairFacts {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	url := ollamaURL
+	if url == "" {
+		url = "http://127.0.0.1:11434"
+	}
+	eff := &config.Config{Providers: map[string]config.ProviderConfig{"ollama": {BaseURL: url, APIFormat: "ollama"}}}
+	return newRepairFacts(eff, config.Origin{}, false, false, ollamaURL != "", newPreflightEndpointResolver(eff, ollamaURL, "", ""))
+}
+
+// TestConfiglessRepairs pins that a run with no models.json is never told to
+// edit one: it names the endpoint and -ollama-url, or the file to create.
+func TestConfiglessRepairs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the configless path is per-OS")
+	}
+	create := "~/.config/go-llm/models.json"
+	if runtime.GOOS == "darwin" {
+		create = "~/Library/Application Support/go-llm/models.json"
+	}
+	key := provider.ModelKey{Provider: "ollama", Model: "m"}
+	at := func(c outcomeCause, l lookupDetail) []chainOutcome {
+		return []chainOutcome{{chain: chainAgent, selector: key.String(), key: key, chainLen: 1, cause: c, lookup: l}}
+	}
+	down := lookupDetail{kind: lookupTransport, operation: "model list (GET /api/tags)", endpoint: "http://127.0.0.1:11434"}
+	for _, tt := range []struct {
+		name, ollamaURL string
+		group           []chainOutcome
+		want            string
+	}{
+		{"recommendation could not list, -ollama-url", "http://127.0.0.1:9", []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}},
+			"check that ollama is running at http://127.0.0.1:9, or fix -ollama-url"},
+		{"recommendation could not list, default URL", "", []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}},
+			"check that ollama is running at http://127.0.0.1:11434, or pass -ollama-url"},
+		{"server down", "", at(outcomeLookupFailed, down), "check that ollama is running at http://127.0.0.1:11434, or pass -ollama-url"},
+		{"no model confirmed", "", []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeNoCandidate}},
+			"create " + create + " with a role whose model calls tools and set defaults.agent to it"},
+		{"undeclared", "", at(outcomeNotDeclared, lookupDetail{}),
+			`if you know it calls tools, create ` + create + ` declaring "chat", "stream" and "tool_call" for ollama/m, then restart golem (see docs/golem.md, Capability checks)`},
+		{"key refused", "", at(outcomeLookupFailed, lookupDetail{kind: lookupHTTP, operation: "model list (GET /api/tags)", status: 401}),
+			"create " + create + " with ollama's api_key"},
+		{"unbound", "", at(outcomeUnbound, lookupDetail{}), "pass -ollama-url"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := entryTextOf(outcomeEntry(tt.group, callerFatal, configlessFacts(t, tt.ollamaURL))).fix
+			if got != tt.want {
+				t.Errorf("fix =\n%q\nwant\n%q", got, tt.want)
+			}
+			if strings.Contains(got, " in "+create) {
+				t.Errorf("a configless run is told to edit %s: %q", create, got)
+			}
+		})
+	}
 }
 
 // entryText is an attention entry flattened to its text.
@@ -810,10 +881,6 @@ func TestOutcomeEntryCopy(t *testing.T) {
 	}
 	list := "model list (GET /v1/models)"
 	rec := func(c outcomeCause) chainOutcome { return chainOutcome{chain: chainRecommend, position: -1, cause: c} }
-	configless := "~/.config/go-llm/models.json"
-	if runtime.GOOS == "darwin" {
-		configless = "~/Library/Application Support/go-llm/models.json"
-	}
 	type facts struct{ loaded, planning, ollama bool }
 	for _, tt := range []struct {
 		name   string
@@ -851,7 +918,7 @@ func TestOutcomeEntryCopy(t *testing.T) {
 		{"unbound with an override", []chainOutcome{at("oc/m", 0, 1, outcomeUnbound)}, callerFatal, facts{loaded: true},
 			entryText{headline: "oc/m was not checked: oc has no evidence binding", consequence: fatal, fix: "fix -base-url"}},
 		{"unbound configless", []chainOutcome{at("p/m", 0, 1, outcomeUnbound)}, callerFatal, facts{},
-			entryText{headline: "p/m was not checked: p has no evidence binding", consequence: fatal, fix: "check p's base_url in " + configless}},
+			entryText{headline: "p/m was not checked: p has no evidence binding", consequence: fatal, fix: "check p's base_url"}},
 		{"lookup 401 from an env key", []chainOutcome{failed("oc/m", lookupHTTP, list, 401, "https://oc.example/v1")}, callerFatal, facts{loaded: true},
 			entryText{headline: "oc refused the model list (GET /v1/models) request for oc/m (HTTP 401)", consequence: fatal, fix: "check its api key ($OC_KEY)",
 				detail: "model list (GET /v1/models) at https://oc.example/v1: HTTP 401 Unauthorized"}},
@@ -892,7 +959,7 @@ func TestOutcomeEntryCopy(t *testing.T) {
 		{"lookup other with no endpoint", []chainOutcome{failed("p/m", lookupOther, list, 0, "")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p's model list (GET /v1/models) for p/m failed", consequence: fatal, fix: "check p's server, or run golem again"}},
 		{"providerless lookup", []chainOutcome{{chain: chainAgent, selector: "bare", key: provider.ModelKey{Model: "bare"}, chainLen: 1, cause: outcomeLookupFailed}}, callerFatal, facts{loaded: true},
-			entryText{headline: "no configured provider could look up bare", consequence: fatal, fix: "check that the model servers in " + cp + " are running"}},
+			entryText{headline: "no configured provider could look up bare", consequence: fatal, fix: "check that lit is running, or fix its base_url in " + cp + "; check that oc is running at https://oc.example/v1, or fix -base-url; check that ollama is running at http://127.0.0.1:11434, or fix its base_url in " + cp + "; check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp}},
 		{"check failed 401", []chainOutcome{checkFailed("oc/m", 401, "https://oc.example/v1")}, callerSwitchRefused, facts{loaded: true},
 			entryText{headline: "oc refused the tool check for oc/m (HTTP 401)", consequence: "Golem keeps the current model.", fix: "check its api key ($OC_KEY)",
 				detail: "tool check at https://oc.example/v1: HTTP 401 Unauthorized"}},
@@ -904,7 +971,7 @@ func TestOutcomeEntryCopy(t *testing.T) {
 		{"none confirmed for planning", []chainOutcome{rec(outcomeNoCandidate)}, callerFatal, facts{loaded: true, planning: true},
 			entryText{headline: "no recommended model could be confirmed to call tools", consequence: fatal, fix: "set defaults.planning in " + cp + " to a role whose model calls tools"}},
 		{"inventory unavailable", []chainOutcome{rec(outcomeLookupFailed)}, callerFatal, facts{loaded: true},
-			entryText{headline: "model recommendation could not list any models", consequence: fatal, fix: "check that the model servers in " + cp + " are running"}},
+			entryText{headline: "model recommendation could not list any models", consequence: fatal, fix: "check that lit is running, or fix its base_url in " + cp + "; check that oc is running at https://oc.example/v1, or fix -base-url; check that ollama is running at http://127.0.0.1:11434, or fix its base_url in " + cp + "; check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if runtime.GOOS == "windows" && !tt.facts.loaded {
@@ -1092,11 +1159,19 @@ func TestOutcomeEntryZeroFacts(t *testing.T) {
 		{kind: lookupHTTP, operation: "model list (GET /v1/models)", status: 401, endpoint: "http://127.0.0.1:1"},
 		{kind: lookupHTTP, operation: "model list (GET /v1/models)", status: 404, endpoint: "http://127.0.0.1:1"},
 		{kind: lookupTransport, operation: "model list (GET /v1/models)", endpoint: "http://127.0.0.1:1"},
+		{kind: lookupRefused, operation: "model list (GET /v1/models)", endpoint: "http://127.0.0.1:1"},
+		{kind: lookupHostNotFound, operation: "model list (GET /v1/models)"},
+		{kind: lookupCertificate, operation: "tool check"},
+		{kind: lookupTimeout, operation: "model detail"},
 	}
 	for cause := outcomePassed; cause <= outcomeNoCandidate; cause++ {
 		for _, d := range details {
-			for _, pos := range []int{0, 1} {
-				o := chainOutcome{chain: chainAgent, selector: "p/m", key: keyPM, position: pos, chainLen: 2,
+			for _, pos := range []int{-1, 0, 1} {
+				key := keyPM
+				if pos < 0 { // a recommendation-level outcome has no provider
+					key = provider.ModelKey{}
+				}
+				o := chainOutcome{chain: chainAgent, selector: "p/m", key: key, position: pos, chainLen: 2,
 					roles: []string{"SOMEROLE"}, cause: cause, lookup: d}
 				var e attentionEntry
 				func() {
@@ -1111,6 +1186,14 @@ func TestOutcomeEntryZeroFacts(t *testing.T) {
 				for _, bad := range []string{"SOMEROLE", "fix -", "-probe-all", "api key ("} {
 					if strings.Contains(got.headline+got.fix, bad) {
 						t.Errorf("cause %d, lookup %+v, position %d: %q names %q", cause, d, pos, got.fix, bad)
+					}
+				}
+				// No empty slot: a missing path, key, flag or defaults key
+				// leaves no hole in the sentence.
+				text := got.headline + "\n" + got.fix
+				for _, hole := range []string{"in ,", "in )", "in ;", "in \n", "  ", "set  in", "''s", " 's", "( ", " )"} {
+					if strings.Contains(text, hole) || strings.HasSuffix(got.fix, " in") {
+						t.Errorf("cause %d, lookup %+v, position %d: %q has an empty slot (%q)", cause, d, pos, text, hole)
 					}
 				}
 			}

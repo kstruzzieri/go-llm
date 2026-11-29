@@ -2054,7 +2054,7 @@ func configlessRepairPath(t *testing.T) string {
 // model-level declaration in the config golem loaded, plus the -probe-all
 // pointer only for an undeclared model in the configured agent chain. A role
 // with no capability list gets the full list, and a run with no loaded config
-// names the path golem would load first. No role is ever named.
+// is told to create the file golem would load first. No role is ever named.
 func TestModelSetRefusedNotCheckedRepairs(t *testing.T) {
 	const (
 		declare = `if you know it calls tools, declare "chat", "stream" and "tool_call" for `
@@ -2093,6 +2093,9 @@ func TestModelSetRefusedNotCheckedRepairs(t *testing.T) {
 					t.Fatalf("%s =\n%s\nwant it to start\n%s", tc.command, got, head)
 				}
 				fix := declare + tc.model + " in " + cfgPath + restart
+				if tc.configless {
+					fix = `if you know it calls tools, create ` + cfgPath + ` declaring "chat", "stream" and "tool_call" for ` + tc.model + restart
+				}
 				if tc.inChain {
 					fix += pointer
 				}
@@ -2195,14 +2198,14 @@ func TestSwitchOutcomesShapes(t *testing.T) {
 				"note: p/c (fallback 2) will be checked before golem first routes to it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := renderSwitchOutcomes(consoleStyle{false, 80}, "", tc.outs, repairFacts{configPath: "~/m.json"}, callerSwitchWarned)
+			got := renderSwitchOutcomes(consoleStyle{false, 80}, "", tc.outs, repairFacts{configPath: "~/m.json", loaded: true}, callerSwitchWarned)
 			if got != tc.want {
 				t.Errorf("got\n%q\nwant\n%q", got, tc.want)
 			}
 		})
 	}
 	two := renderSwitchOutcomes(consoleStyle{false, 80}, "", []chainOutcome{at("a", 0, 3, outcomePassed), at("b", 1, 3, outcomeNotDeclared), at("c", 2, 3, outcomeNotDeclared)},
-		repairFacts{configPath: "~/m.json"}, callerSwitchWarned)
+		repairFacts{configPath: "~/m.json", loaded: true}, callerSwitchWarned)
 	if !strings.HasPrefix(two, "2 chain entries need attention\n   1  p/b (fallback 1) is not declared") {
 		t.Errorf("two problems =\n%s", two)
 	}
@@ -2213,7 +2216,7 @@ func TestSwitchOutcomesShapes(t *testing.T) {
 		return o
 	}
 	three := renderSwitchOutcomes(consoleStyle{false, 80}, "", []chainOutcome{roled(at("m", 0, 4, 0), "main"), roled(at("f", 1, 4, 0), "fb1"),
-		roled(at("g", 2, 4, 0), "fb2"), at("ok", 3, 4, outcomePassed)}, repairFacts{configPath: "~/m.json", rolesFor: func(o chainOutcome) []string { return o.roles }}, callerSwitchWarned)
+		roled(at("g", 2, 4, 0), "fb2"), at("ok", 3, 4, outcomePassed)}, repairFacts{configPath: "~/m.json", loaded: true, rolesFor: func(o chainOutcome) []string { return o.roles }}, callerSwitchWarned)
 	if first, _, _ := strings.Cut(three, "\n"); first != "3 chain entries need attention" {
 		t.Errorf("three missing entries =\n%s", three)
 	}
@@ -2222,7 +2225,7 @@ func TestSwitchOutcomesShapes(t *testing.T) {
 		return chainOutcome{chain: chainAgent, selector: "bare", key: provider.ModelKey{Provider: prov, Model: "bare"}, chainLen: 2, cause: cause}
 	}
 	one := renderSwitchOutcomes(consoleStyle{false, 80}, "", []chainOutcome{bare("p", outcomeNoToolCall), bare("q", outcomeInconclusive), at("ok", 1, 2, outcomePassed)},
-		repairFacts{configPath: "~/m.json"}, callerSwitchWarned)
+		repairFacts{configPath: "~/m.json", loaded: true}, callerSwitchWarned)
 	if first, _, _ := strings.Cut(one, "\n"); first != "1 chain entry needs attention" {
 		t.Errorf("bare selector on two providers =\n%s", one)
 	}
@@ -2258,7 +2261,7 @@ func TestConsentNotShownBeatsDenial(t *testing.T) {
 			return errors.New("tcflush:\tinput/output error")
 		})
 		want := escaped + `; typed-ahead input could not be discarded and may reach the shell: tcflush:\tinput/output error`
-		if got := fatalLine(joined); got != "golem: "+want+"\n" {
+		if got := fatalLine(joined, repairFacts{}, consoleStyle{false, 80}); got != "golem: "+want+"\n" {
 			t.Errorf("main's final line =\n%q\nwant\n%q", got, "golem: "+want+"\n")
 		}
 	})
@@ -2338,14 +2341,14 @@ func TestDenialLinesEscaped(t *testing.T) {
 func TestHostileNamesInWriters(t *testing.T) {
 	key := provider.ModelKey{Provider: "p", Model: "m\x1b[31m"}
 	origin := config.Origin{Source: config.OriginExplicit, Path: "/cfg/models.json"}
-	oe := &preflightOutcomeError{err: errors.New("frozen machine text"), noColor: true, outcomes: []chainOutcome{{
+	oe := &preflightOutcomeError{err: errors.New("frozen machine text"), outcomes: []chainOutcome{{
 		chain: chainAgent, selector: key.String(), key: key, chainLen: 1, roles: []string{"evil\nrole\u202e"}, cause: outcomeNotListed,
 	}}}
-	oe.facts = newRepairFacts(nil, origin, true, false, false, nil, nil)
+	facts := newRepairFacts(nil, origin, true, false, false, nil)
 	sess := &replSession{configOrigin: origin, configLoaded: true}
 	const fix = `Fix: in /cfg/models.json, set evil\nrole\u202e to a model name p lists`
 	for _, tc := range []struct{ name, got, want string }{
-		{"main", fatalLine(oe), `golem: the agent chain failed its tool-capability check p doesn't list model m\x1b[31m Golem does not start. ` + fix},
+		{"main", fatalLine(oe, facts, consoleStyle{false, 200}), `golem: the agent chain failed its tool-capability check p doesn't list model m\x1b[31m Golem does not start. ` + fix},
 		{"model set", refusalText(t.Context(), sess, "model unchanged: ", "the chain failed its tool-capability check", callerSwitchRefused, oe),
 			`model unchanged: p doesn't list model m\x1b[31m Golem keeps the current model. ` + fix},
 		{"recipe", refusalText(t.Context(), sess, "recipes: ", "the hinted chain failed its tool-capability check", callerRecipeRefused, &recipeHintRefusedError{err: oe}),
@@ -2372,7 +2375,7 @@ func TestConsentNotShownDenialEscaped(t *testing.T) {
 	err := fmt.Errorf("%w; the model-server section %w: %w", denied, errConsentNotShown, errors.New("section write failed"))
 	const want = `provider: destination provider cl\x1b]0;pwn\aoud not admitted for agent; the model-server section could not be shown: section write failed`
 	for _, tc := range []struct{ name, got, want string }{
-		{"main", fatalLine(err), "golem: " + want + "\n"},
+		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
 		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
 	} {
 		if tc.got != tc.want {
@@ -2404,7 +2407,7 @@ func TestJoinedDenialOneLine(t *testing.T) {
 	err := errors.Join(&provider.DestinationDeniedError{Provider: "cl\u202eoud", Purpose: "agent"}, errors.New("second cause"))
 	const want = `provider: destination provider cl` + `\u202eoud not admitted for agent; second cause`
 	for _, tc := range []struct{ name, got, want string }{
-		{"main", fatalLine(err), "golem: " + want + "\n"},
+		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
 		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
 	} {
 		if tc.got != tc.want {
