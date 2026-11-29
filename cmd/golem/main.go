@@ -902,32 +902,22 @@ func printsFailureLine(err error) bool {
 	return !errors.Is(err, errIndexFailed) && !errors.Is(err, errOneShotFailed) && !errors.Is(err, errAgentflowTaskFailed) && !errors.Is(err, errSourceFailed)
 }
 
-// cliFailureLine is the text of main's stderr line for err. A question that
-// could not be shown promises one line, but errors.Join (a runtime
-// cancellation, an editor restore failure, a failed discard of typed-ahead
-// input) can add causes on lines of their own, so those are joined with "; ".
-// Only the text changes, never err.
-func cliFailureLine(err error) string {
-	msg := runFailureMessage("", err)
-	if errors.Is(err, errConsentNotShown) {
-		msg = strings.ReplaceAll(msg, "\n", "; ")
-	}
-	return msg
-}
-
 // escapedFailureLine is the one-line text of an error that can name untrusted
-// values (a destination denial, a consent surface that could not be shown):
-// joined causes are joined with "; " before displayField, so a line break
-// prints neither raw nor as a literal \n. Only the text changes, never err.
+// values (a destination denial, a consent surface that could not be shown).
+// Such a line promises one line, but errors.Join (a runtime cancellation, an
+// editor restore failure, a failed discard of typed-ahead input) can add
+// causes on lines of their own, so those are joined with "; " before
+// displayField: a line break prints neither raw nor as a literal \n. Only the
+// text changes, never err.
 func escapedFailureLine(err error) string {
 	return displayField(strings.ReplaceAll(runFailureMessage("", err), "\n", "; "))
 }
 
 // fatalLine is main's final human text for err, newline included. A consent
-// surface that could not be shown keeps today's line, joined causes and all,
-// escaped. A failed chain check is drawn from its outcomes, and a destination
-// denial, a subcommand's included, keeps its text, escaped. Anything else is
-// today's line. Only the text changes, never err.
+// surface that could not be shown and a destination denial, a subcommand's
+// included, keep today's text on one line, escaped. A failed chain check is
+// drawn from its outcomes. Anything else is today's line. Only the text
+// changes, never err.
 func fatalLine(err error) string {
 	if errors.Is(err, errConsentNotShown) {
 		return "golem: " + escapedFailureLine(err) + "\n"
@@ -935,11 +925,10 @@ func fatalLine(err error) string {
 	if oe, ok := preflightOutcomesOf(err); ok {
 		return renderFatalPreflight(oe)
 	}
-	var denied *provider.DestinationDeniedError
-	if errors.As(err, &denied) {
-		return "golem: " + displayField(cliFailureLine(err)) + "\n"
+	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
+		return "golem: " + escapedFailureLine(err) + "\n"
 	}
-	return "golem: " + cliFailureLine(err) + "\n"
+	return "golem: " + runFailureMessage("", err) + "\n"
 }
 
 // renderFatalPreflight is main's final text for a failed chain check: the

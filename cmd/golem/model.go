@@ -395,15 +395,10 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 	}
 	var denied *provider.DestinationDeniedError
 	if errors.As(err, &denied) {
-		return lead + deniedLine(err) + "\n"
+		return lead + escapedFailureLine(err) + "\n"
 	}
 	return lead + runFailureMessage("", err) + "\n"
 }
-
-// deniedLine is a destination denial's text as today, the -allow-destination
-// hint included, cleaned for display: a bidi or control rune in a provider
-// key comes out escaped.
-func deniedLine(err error) string { return displayField(runFailureMessage("", err)) }
 
 // renderSwitchOutcomes is what a successful switch reports about its chain
 // check (no trailing newline): the problem entries worded for caller, then a

@@ -2363,6 +2363,31 @@ func TestConsentNotShownDenialEscaped(t *testing.T) {
 	}
 }
 
+// TestJoinedDenialOneLine pins that a joined denial reads like main's fatal
+// line at every denial writer: its causes joined with "; ", never a literal \n.
+func TestJoinedDenialOneLine(t *testing.T) {
+	err := errors.Join(&provider.DestinationDeniedError{Provider: "cl\u202eoud", Purpose: "agent"}, errors.New("second cause"))
+	const want = `provider: destination provider cl` + `\u202eoud not admitted for agent; second cause`
+	for _, tc := range []struct{ name, got, want string }{
+		{"main", fatalLine(err), "golem: " + want + "\n"},
+		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s =\n%q\nwant\n%q", tc.name, tc.got, tc.want)
+		}
+	}
+	// The question's reader is the one seam that hands ensure an error as is.
+	adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cloud", "https://x.invalid/v1")}}, nil, true, &fakePrompt{err: err})
+	var out strings.Builder
+	src := &countingModelSource{inner: newScannerSource(strings.NewReader("hello\n"), io.Discard)}
+	if rerr := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if got, w := out.String(), "destination admission: "+want+"\nThe goal does not run; the REPL continues.\n\n"; got != w {
+		t.Errorf("pre-turn denial =\n%q\nwant\n%q", got, w)
+	}
+}
+
 // TestRefusalTextCancelled: an interrupt must not unescape a denial, and a
 // cancelled check says it was interrupted, never an earlier server's text.
 func TestRefusalTextCancelled(t *testing.T) {

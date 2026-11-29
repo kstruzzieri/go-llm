@@ -297,7 +297,7 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 					_, _ = fmt.Fprintf(out, "destination admission: %s\n", escapedFailureLine(err))
 					return err
 				case errors.As(err, &denied):
-					_, _ = fmt.Fprintf(out, "destination admission: %s\n", displayField(err.Error()))
+					_, _ = fmt.Fprintf(out, "destination admission: %s\n", escapedFailureLine(err))
 				default:
 					_, _ = fmt.Fprintf(out, "destination admission: %v\n", err)
 				}

@@ -80,16 +80,16 @@ func TestExitCodeTaxonomy(t *testing.T) {
 // keep their text.
 func TestCLIFailureLineConsentNotShownIsOneLine(t *testing.T) {
 	err := errors.Join(questionNotShown(errors.New("write /dev/stdout: broken pipe")), context.Canceled)
-	const want = "the question could not be shown: write /dev/stdout: broken pipe; context canceled"
-	if got := cliFailureLine(err); got != want {
-		t.Errorf("cliFailureLine = %q, want %q", got, want)
+	const want = "golem: the question could not be shown: write /dev/stdout: broken pipe; context canceled\n"
+	if got := fatalLine(err); got != want {
+		t.Errorf("fatalLine = %q, want %q", got, want)
 	}
 	if !errors.Is(err, errConsentNotShown) || !errors.Is(err, context.Canceled) || exitCodeFor(err) != 1 {
 		t.Errorf("chain or exit code changed: %v (exit %d)", err, exitCodeFor(err))
 	}
 	other := errors.Join(errors.New("a"), errors.New("b"))
-	if got := cliFailureLine(other); got != "a\nb" {
-		t.Errorf("cliFailureLine(other) = %q, want it unchanged", got)
+	if got := fatalLine(other); got != "golem: a\nb\n" {
+		t.Errorf("fatalLine(other) = %q, want it unchanged", got)
 	}
 }
 
