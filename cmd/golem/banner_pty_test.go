@@ -3,13 +3,11 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -221,63 +219,60 @@ func TestBannerThenSetupFailureSeparator(t *testing.T) {
 	}
 }
 
-// statusJSONWant is what a JSON status run prints: AgentFlow's projection of
-// the uninitialized root, or Golem's own version refusal (main prints a
-// VersionError as "golem: ..."). With no agentflow to launch, a JSON status
-// prints nothing at all (runAgentflowStatusWithRunner keeps other runner
-// errors silent), so nil wants a terminal that holds only the end marker. A
-// broken agentflow on PATH (one whose --version fails) is silent too. The
-// probe runs agentflow the way Golem launches it: a fresh HOME and only PATH,
-// USER, TMPDIR and LANG from this environment, under a timeout, so a shim that
-// needs the real HOME, or waits for input, counts as broken here as it does
-// for Golem.
-func statusJSONWant(t *testing.T) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "agentflow", "--version")
-	cmd.Env = []string{"HOME=" + t.TempDir()}
-	for _, k := range []string{"PATH", "USER", "TMPDIR", "LANG"} {
-		if v, ok := os.LookupEnv(k); ok {
-			cmd.Env = append(cmd.Env, k+"="+v)
-		}
+// stubAgentflowPath is a PATH holding only a stub agentflow that answers
+// Golem's version check and next-action call with fixed output, so a status
+// run does not depend on the host's AgentFlow.
+func stubAgentflowPath(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"--version) echo 'agentflow 1.3.0' ;;\n" +
+		"next-action) echo '" + stubNextAction + "' ;;\n" +
+		"*) exit 2 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "agentflow"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if err := cmd.Run(); err != nil {
-		return nil
-	}
-	return []string{`"state": "uninitialized"`, "golem: agentflow ", "golem: cannot parse agentflow version"}
+	return "PATH=" + dir
 }
+
+// stubNextAction is the stub's projection of an uninitialized root.
+const stubNextAction = `{"state": "uninitialized", "reason": "stub"}`
 
 func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 	cfg := bannerBackend(t)
 	root := t.TempDir()
+	stub := stubAgentflowPath(t)
 	cases := map[string]struct {
 		args     []string
+		env      []string // added to bannerEnv
 		wantExit int
 		wantAny  []string // the output holds one of these: proof it got past startup (Agentflow is installed on some hosts only)
+		want     string   // when set, the whole terminal before wait's end marker
 	}{
-		"prompt":       {[]string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-p", "hi"}, 0, []string{"done"}},
-		"models":       {[]string{"models", "-config", cfg}, 0, []string{"agent-model"}},
-		"status":       {[]string{"-config", cfg, "-root", root, "-agentflow-status"}, 3, []string{"state: uninitialized", "agentflow status unavailable"}},
-		"status json":  {[]string{"-config", cfg, "-root", root, "-agentflow-status", "-json"}, 3, statusJSONWant(t)},
-		"goal approve": {[]string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-goal", "g", "-approve-plan-lock"}, 1, []string{"the planner did not submit a plan", "golem: agentflow unavailable"}},
+		"prompt":       {args: []string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-p", "hi"}, wantAny: []string{"done"}},
+		"models":       {args: []string{"models", "-config", cfg}, wantAny: []string{"agent-model"}},
+		"status":       {args: []string{"-config", cfg, "-root", root, "-agentflow-status"}, env: []string{stub}, wantExit: 3, wantAny: []string{"state: uninitialized"}},
+		"status json":  {args: []string{"-config", cfg, "-root", root, "-agentflow-status", "-json"}, env: []string{stub}, wantExit: 3, want: stubNextAction + "\n"},
+		"goal approve": {args: []string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-goal", "g", "-approve-plan-lock"}, wantExit: 1, wantAny: []string{"the planner did not submit a plan", "golem: agentflow unavailable"}},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			p := openPTY(t)
-			r := startBannerRun(t, p, p.slave, p.slave, p.slave, bannerEnv, c.args...)
+			r := startBannerRun(t, p, p.slave, p.slave, p.slave, append(append([]string(nil), bannerEnv...), c.env...), c.args...)
 			code := r.wait()
 			if code != c.wantExit {
 				t.Errorf("exit = %d, want %d", code, c.wantExit)
 			}
-			// nil: a run that prints nothing before wait's end marker. The
-			// marker's trailing newline can arrive in a later PTY read than
-			// the marker, so only that trailing end is trimmed.
-			found := c.wantAny == nil && strings.TrimRight(r.norm(), "\r\n") == "\nEND-OF-RUN"
+			// The marker's trailing newline can arrive in a later PTY read
+			// than the marker, so only that trailing end is trimmed.
+			found := c.want != "" && strings.TrimRight(r.norm(), "\r\n") == c.want+"\nEND-OF-RUN"
 			for _, w := range c.wantAny {
 				found = found || strings.Contains(r.norm(), w)
 			}
 			if !found {
-				t.Errorf("terminal lacks any of %q (the run did not get past startup): %q", c.wantAny, r.norm())
+				t.Errorf("terminal = %q; want %q or any of %q (the run did not get past startup)", r.norm(), c.want, c.wantAny)
 			}
 			if out := r.norm(); strings.Contains(out, "coding agent") || strings.Contains(out, bannerO) {
 				t.Errorf("headless or subcommand run printed the banner: %q", out)
