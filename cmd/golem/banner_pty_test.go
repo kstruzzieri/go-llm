@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -225,9 +226,22 @@ func TestBannerThenSetupFailureSeparator(t *testing.T) {
 // VersionError as "golem: ..."). With no agentflow to launch, a JSON status
 // prints nothing at all (runAgentflowStatusWithRunner keeps other runner
 // errors silent), so nil wants a terminal that holds only the end marker. A
-// broken agentflow on PATH (one whose --version fails) is silent too.
-func statusJSONWant() []string {
-	if err := exec.Command("agentflow", "--version").Run(); err != nil {
+// broken agentflow on PATH (one whose --version fails) is silent too. The
+// probe runs agentflow the way Golem launches it: a fresh HOME and only PATH,
+// USER, TMPDIR and LANG from this environment, under a timeout, so a shim that
+// needs the real HOME, or waits for input, counts as broken here as it does
+// for Golem.
+func statusJSONWant(t *testing.T) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "agentflow", "--version")
+	cmd.Env = []string{"HOME=" + t.TempDir()}
+	for _, k := range []string{"PATH", "USER", "TMPDIR", "LANG"} {
+		if v, ok := os.LookupEnv(k); ok {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
+	if err := cmd.Run(); err != nil {
 		return nil
 	}
 	return []string{`"state": "uninitialized"`, "golem: agentflow ", "golem: cannot parse agentflow version"}
@@ -244,7 +258,7 @@ func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 		"prompt":       {[]string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-p", "hi"}, 0, []string{"done"}},
 		"models":       {[]string{"models", "-config", cfg}, 0, []string{"agent-model"}},
 		"status":       {[]string{"-config", cfg, "-root", root, "-agentflow-status"}, 3, []string{"state: uninitialized", "agentflow status unavailable"}},
-		"status json":  {[]string{"-config", cfg, "-root", root, "-agentflow-status", "-json"}, 3, statusJSONWant()},
+		"status json":  {[]string{"-config", cfg, "-root", root, "-agentflow-status", "-json"}, 3, statusJSONWant(t)},
 		"goal approve": {[]string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-goal", "g", "-approve-plan-lock"}, 1, []string{"the planner did not submit a plan", "golem: agentflow unavailable"}},
 	}
 	for name, c := range cases {
@@ -257,8 +271,8 @@ func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 			}
 			// nil: a run that prints nothing before wait's end marker. The
 			// marker's trailing newline can arrive in a later PTY read than
-			// the marker, so compare trimmed.
-			found := c.wantAny == nil && strings.TrimSpace(r.norm()) == "END-OF-RUN"
+			// the marker, so only that trailing end is trimmed.
+			found := c.wantAny == nil && strings.TrimRight(r.norm(), "\r\n") == "\nEND-OF-RUN"
 			for _, w := range c.wantAny {
 				found = found || strings.Contains(r.norm(), w)
 			}
