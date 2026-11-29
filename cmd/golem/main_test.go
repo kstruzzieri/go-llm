@@ -45,22 +45,25 @@ const dataHomeChosenEnv = "GOLEM_TEST_DATA_HOME_CHOSEN"
 // them touches the data directory: two report exactly what they inherit, and
 // three end in os.Exit, which would strand a temp dir made here.
 func TestMain(m *testing.M) {
+	// Helpers report exactly what they inherit, and every child inherits the
+	// environment cleaned below, so nothing is changed before this exit.
+	scrubbed := slices.ContainsFunc([]string{"TestContainmentHelper", "TestMCPEnvProbeProcess", "TestMCPTrustStdioProcess", "TestProjectTrustAgentflowProcess", "TestEnvReportHelper"}, func(name string) bool {
+		return slices.Contains(os.Args, "-test.run=^"+name+"$")
+	})
+	if scrubbed || os.Getenv(dataHomeChosenEnv) != "" {
+		os.Exit(m.Run())
+	}
 	// The developer's backend, config and proxies never reach a test: every
-	// in-process run and every child that inherits this environment sees none
-	// (http.ProxyFromEnvironment reads the proxies once, so a remote test
-	// endpoint would otherwise be worded as the proxy's failure). A test that
-	// wants one sets it with t.Setenv.
+	// in-process run and every child that inherits this environment sees
+	// none. A test that wants a backend or config sets it with t.Setenv.
+	// Proxies are cleared here or not at all: http.ProxyFromEnvironment reads
+	// them once per process, so a t.Setenv never reaches it, and a remote test
+	// endpoint would otherwise be worded as the proxy's failure.
 	for _, name := range []string{sourceEnvBaseURL, "GO_LLM_CONFIG",
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
 		if err := os.Unsetenv(name); err != nil {
 			panic(err)
 		}
-	}
-	scrubbed := slices.ContainsFunc([]string{"TestContainmentHelper", "TestMCPEnvProbeProcess", "TestMCPTrustStdioProcess", "TestProjectTrustAgentflowProcess"}, func(name string) bool {
-		return slices.Contains(os.Args, "-test.run=^"+name+"$")
-	})
-	if scrubbed || os.Getenv(dataHomeChosenEnv) != "" {
-		os.Exit(m.Run())
 	}
 	dir, err := os.MkdirTemp("", "golem-test-data-*")
 	if err != nil {
@@ -87,6 +90,38 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+// TestEnvReportHelper is not a test. Re-executed with GOLEM_ENV_REPORT set,
+// as a scrubbed helper, it prints the cleaned names it inherited.
+func TestEnvReportHelper(t *testing.T) {
+	if os.Getenv("GOLEM_ENV_REPORT") == "" {
+		return
+	}
+	for _, name := range []string{"HTTPS_PROXY", "GO_LLM_CONFIG"} {
+		if v, ok := os.LookupEnv(name); ok {
+			fmt.Printf("%s=%s\n", name, v)
+		}
+	}
+	os.Exit(0)
+}
+
+// TestScrubbedHelpersSeeWhatTheyInherit pins that TestMain changes nothing
+// before a scrubbed helper runs: a helper that reports its environment must
+// report what it was launched with, a proxy or a config included.
+func TestScrubbedHelpersSeeWhatTheyInherit(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEnvReportHelper$")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GOLEM_ENV_REPORT=1",
+		"HTTPS_PROXY=http://canary.invalid:1", "GO_LLM_CONFIG=/canary/models.json"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"HTTPS_PROXY=http://canary.invalid:1", "GO_LLM_CONFIG=/canary/models.json"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the helper did not inherit %s; it reported %q", want, out)
+		}
+	}
 }
 
 // TestHomeIsUnderTempDir pins that an in-process run, or a child inheriting
