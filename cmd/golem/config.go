@@ -24,7 +24,7 @@ import (
 // unrepresentable (#476 I5).
 type chainPlan struct {
 	chain             []string   // strict PreferredChain when non-empty
-	roles             [][]string // parallel to chain: the roles that named each entry
+	roles             [][]string // empty, or parallel to chain (BuildNetworkPlan enforces it): the roles that named each entry
 	useRecommend      bool       // true => empty-Model recommend (no applicable default, or nil cfg)
 	useCase           string     // the routing use case this plan was resolved FOR
 	suppliedByUseCase string     // Defaults key that supplied the active role

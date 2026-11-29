@@ -136,7 +136,7 @@ func resolveDispatchChain(cfg *config.Config, role string, parent providerbootst
 		entries := make([]config.ChainEntry, len(parent.Chain))
 		for i, sel := range parent.Chain {
 			entries[i].Selector = sel
-			if i < len(parent.Roles) {
+			if len(parent.Roles) > 0 { // empty or parallel to Chain (BuildNetworkPlan)
 				entries[i].Roles = parent.Roles[i]
 			}
 		}

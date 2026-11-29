@@ -393,7 +393,7 @@ func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute,
 		// are deferred to route time.
 		allowProbe := capable == 0
 		base := chainOutcome{chain: route.kind, selector: sel, position: i, chainLen: len(route.chain)}
-		if i < len(route.roles) {
+		if len(route.roles) > 0 { // empty or parallel to chain (BuildNetworkPlan)
 			base.roles = route.roles[i]
 		}
 		res := evalChainEntry(ctx, reg, base, route.label, resolveEndpoint, resolver, allowProbe)

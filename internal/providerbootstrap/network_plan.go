@@ -182,6 +182,11 @@ func BuildNetworkPlan(eff *Effective, routes []PlannedRoute, opts PlanOptions) (
 		if r.UseCase == "" {
 			return nil, fmt.Errorf("providerbootstrap: planned route with empty use case")
 		}
+		// The one check of the roles invariant every route passes: Roles is
+		// empty or parallel to Chain, so a consumer indexes it without a guard.
+		if len(r.Roles) != 0 && len(r.Roles) != len(r.Chain) {
+			return nil, fmt.Errorf("providerbootstrap: internal error: route %q carries %d role lists for %d chain entries", r.UseCase, len(r.Roles), len(r.Chain))
+		}
 		switch {
 		case r.Recommend:
 			if len(r.Chain) != 0 {

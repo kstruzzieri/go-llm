@@ -103,7 +103,7 @@ func (o chainOutcome) display() string {
 // dispatch); useCase is the routing use case. Human copy never uses label.
 type chainRoute struct {
 	chain          []string
-	roles          [][]string // parallel to chain
+	roles          [][]string // empty, or parallel to chain (BuildNetworkPlan enforces it)
 	useCase, label string
 	kind           chainKind
 }
