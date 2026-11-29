@@ -65,7 +65,7 @@ const (
 	lookupRefused                        // the connection was refused (ECONNREFUSED)
 	lookupHostNotFound                   // the resolver answered that the host does not exist (*net.DNSError.IsNotFound)
 	lookupCertificate                    // the TLS handshake or certificate failed
-	lookupProxy                          // the proxy could not be reached (a "proxyconnect" *net.OpError)
+	lookupProxy                          // a proxy failed: a "proxyconnect" *net.OpError, HTTP 407, or a proxied request with no answer
 )
 
 // lookupDetail is a failed request's safe detail: a known operation, the
@@ -110,14 +110,22 @@ type chainRoute struct {
 }
 
 // classifyLookup gives a failed request's kind and, for an HTTP answer, its
-// status. Every kind comes from Go's own error types, never from text.
+// status. Every kind comes from Go's own error types, never from text. A
+// failed proxy comes first: whatever failed inside it, timeouts included, is
+// never the provider's fault, and only a proxy answers 407.
 func classifyLookup(err error) (lookupKind, int) {
+	if viaProxy(err) {
+		return lookupProxy, 0
+	}
 	var ne net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
 		return lookupTimeout, 0
 	}
 	var hs httpStatuser
 	if errors.As(err, &hs) {
+		if hs.HTTPStatusCode() == http.StatusProxyAuthRequired {
+			return lookupProxy, 0
+		}
 		return lookupHTTP, hs.HTTPStatusCode()
 	}
 	var (
@@ -129,8 +137,6 @@ func classifyLookup(err error) (lookupKind, int) {
 		invalid x509.CertificateInvalidError
 	)
 	switch {
-	case viaProxy(err): // whatever failed inside, the proxy did: never the provider's fault
-		return lookupProxy, 0
 	// Windows reports a refused connection as WSAECONNREFUSED (10061).
 	case errors.Is(err, syscall.ECONNREFUSED), runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10061)):
 		return lookupRefused, 0
@@ -160,6 +166,26 @@ func viaProxy(err error) bool {
 	return false
 }
 
+// proxiedKind rewords a request that failed with no kind of its own (no
+// answer, no answer in time, or a CONNECT the proxy refused, which net/http
+// reports only as text) as the proxy's failure when proxy sends requests for
+// baseURL through one. Production passes http.ProxyFromEnvironment, the
+// function the remote transports use; loopback transports strip the proxy,
+// and ProxyFromEnvironment never proxies a loopback host either.
+func proxiedKind(kind lookupKind, baseURL string, proxy func(*http.Request) (*url.URL, error)) lookupKind {
+	if (kind != lookupTransport && kind != lookupTimeout) || baseURL == "" || proxy == nil {
+		return kind
+	}
+	req, err := http.NewRequest(http.MethodGet, baseURL, nil)
+	if err != nil {
+		return kind
+	}
+	if u, err := proxy(req); err == nil && u != nil {
+		return lookupProxy
+	}
+	return kind
+}
+
 // lookupDetailFor builds the detail of a failed request to prov. An empty op
 // is the model list, named with the provider's discovery path when known.
 func lookupDetailFor(resolve endpointResolver, prov, op string, err error) lookupDetail {
@@ -175,6 +201,9 @@ func lookupDetailFor(resolve endpointResolver, prov, op string, err error) looku
 		d.endpoint = displayBaseURL(ep.BaseURL)
 	}
 	d.kind, d.status = classifyLookup(err)
+	if ok {
+		d.kind = proxiedKind(d.kind, ep.BaseURL, http.ProxyFromEnvironment)
+	}
 	return d
 }
 

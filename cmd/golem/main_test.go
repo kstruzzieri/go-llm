@@ -45,10 +45,13 @@ const dataHomeChosenEnv = "GOLEM_TEST_DATA_HOME_CHOSEN"
 // them touches the data directory: two report exactly what they inherit, and
 // three end in os.Exit, which would strand a temp dir made here.
 func TestMain(m *testing.M) {
-	// The developer's backend and config never reach a test: every in-process
-	// run and every child that inherits this environment sees neither. A test
-	// that wants one sets it with t.Setenv.
-	for _, name := range []string{sourceEnvBaseURL, "GO_LLM_CONFIG"} {
+	// The developer's backend, config and proxies never reach a test: every
+	// in-process run and every child that inherits this environment sees none
+	// (http.ProxyFromEnvironment reads the proxies once, so a remote test
+	// endpoint would otherwise be worded as the proxy's failure). A test that
+	// wants one sets it with t.Setenv.
+	for _, name := range []string{sourceEnvBaseURL, "GO_LLM_CONFIG",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
 		if err := os.Unsetenv(name); err != nil {
 			panic(err)
 		}

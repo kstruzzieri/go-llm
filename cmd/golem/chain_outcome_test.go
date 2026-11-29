@@ -308,6 +308,10 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 	_ = ln.Close()
 	tlsSrv := httptest.NewTLSServer(http.NotFoundHandler())
 	t.Cleanup(tlsSrv.Close)
+	loginProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	t.Cleanup(loginProxy.Close)
 	// Every request is proxy-free unless a row names its proxy: a proxy from
 	// the developer's environment could answer for any of these hosts.
 	direct := &http.Client{Transport: &http.Transport{Proxy: nil}}
@@ -335,6 +339,25 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 		{"proxy port closed", func(t *testing.T) error {
 			return get(t, via(strings.TrimSuffix(closed, "/v1/models")), "http://127.0.0.1:1/v1/models")
 		}, lookupProxy},
+		{"proxy dial timed out", func(*testing.T) error {
+			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &net.OpError{Op: "dial", Net: "tcp", Err: timeoutErr{}}}}
+		}, lookupProxy},
+		// Only a proxy answers 407: an http request through a proxy that wants
+		// a login gets the status as the provider's answer.
+		{"proxy 407 on a plain GET", func(t *testing.T) error {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:1/v1/models", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := via(loginProxy.URL).Do(req)
+			if err != nil {
+				t.Fatalf("GET through the proxy: %v", err)
+			}
+			_ = resp.Body.Close()
+			return connStatusErr{code: resp.StatusCode} // as a provider reports a non-2xx answer
+		}, lookupProxy},
 		{"other transport", func(*testing.T) error {
 			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}}
 		}, lookupTransport},
@@ -353,6 +376,58 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 				t.Errorf("classifyLookup(%v) = %d, want %d", e, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestProxiedEndpointIsTheProxysFailure pins that a request the transport
+// sent through a proxy and that failed without a kind of its own (no answer,
+// no time, or a CONNECT the proxy refused, which net/http reports as text) is
+// the proxy's failure. The proxy func is a parameter: http.ProxyFromEnvironment
+// reads the environment once per process, so a test cannot set it.
+func TestProxiedEndpointIsTheProxysFailure(t *testing.T) {
+	loginProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	t.Cleanup(loginProxy.Close)
+	pu, err := url.Parse(loginProxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	through := http.ProxyURL(pu)
+	direct := func(*http.Request) (*url.URL, error) { return nil, nil }
+
+	// A CONNECT the proxy refuses (https target): an error with no type of its own.
+	client := &http.Client{Transport: &http.Transport{Proxy: through}}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://golem-857.example/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, connectErr := client.Do(req)
+	if connectErr == nil {
+		_ = resp.Body.Close()
+		t.Fatal("CONNECT through a proxy that wants a login succeeded")
+	}
+	for _, tt := range []struct {
+		name     string
+		kind     lookupKind
+		endpoint string
+		proxy    func(*http.Request) (*url.URL, error)
+		want     lookupKind
+	}{
+		{"CONNECT refused, https endpoint", func() lookupKind { k, _ := classifyLookup(connectErr); return k }(), "https://golem-857.example/v1", through, lookupProxy},
+		{"no answer through the proxy", lookupTransport, "https://api.example/v1", through, lookupProxy},
+		{"no answer in time through the proxy", lookupTimeout, "https://api.example/v1", through, lookupProxy},
+		{"no answer, no proxy", lookupTransport, "https://api.example/v1", direct, lookupTransport},
+		{"no answer in time, no proxy", lookupTimeout, "https://api.example/v1", direct, lookupTimeout},
+		{"refused is the server's own", lookupRefused, "https://api.example/v1", through, lookupRefused},
+		{"an HTTP answer is the server's own", lookupHTTP, "https://api.example/v1", through, lookupHTTP},
+		{"no endpoint", lookupTransport, "", through, lookupTransport},
+	} {
+		if got := proxiedKind(tt.kind, tt.endpoint, tt.proxy); got != tt.want {
+			t.Errorf("%s: proxiedKind = %d, want %d", tt.name, got, tt.want)
+		}
 	}
 }
 
