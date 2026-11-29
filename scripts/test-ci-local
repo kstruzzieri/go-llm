@@ -92,7 +92,7 @@ for pin in ci.yml:linux:BWRAP:11 darwin-smoke.yml:darwin:SEATBELT:11; do
     "          if grep -q -- '--- SKIP' $log; then" \
     "          passed=\$(grep -cE -- '^--- PASS: TestNativeWiring[A-Za-z]+ ' $log || true)" \
     "          if [ \"\$passed\" -ne $count ]; then"
-  require_step "$wf" 'Upload native wiring evidence' "        if: always() && steps.scope.outputs.tier != 'skip'" "$upload" \
+  require_step "$wf" 'Upload native wiring evidence' "        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier != 'skip'" "$upload" \
     "          name: native-wiring-$os" "          path: \${{ runner.temp }}/native-wiring-$os.txt"
 done
 # Declared toolchain roots (#722) run with the standalone Command Line Tools.
@@ -224,7 +224,7 @@ setup_go='uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7'
 skipg="steps.scope.outputs.tier != 'skip'"
 fullg="steps.scope.outputs.tier != 'skip' \&\& steps.scope.outputs.tier != 'docs'"
 docsg="steps.scope.outputs.tier == 'docs'"
-upg="always() \&\& steps.scope.outputs.tier != 'skip'"
+upg="always() \&\& steps.scope.outcome == 'success' \&\& steps.scope.outputs.tier != 'skip'"
 rt='${{ runner.temp }}'
 sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@SKIPG@%$skipg%" \
   -e "s%@FULLG@%$fullg%" -e "s%@DOCSG@%$docsg%" -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-ci" <<'EOF'

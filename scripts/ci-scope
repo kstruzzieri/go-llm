@@ -53,8 +53,8 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 # Into files first, so a git failure stops the script before any parsing.
 git diff --raw -z --no-renames --ignore-submodules=none HEAD^1 HEAD >"$work/diff"
-git ls-tree -r -t --name-only -z HEAD >"$work/entries"
-git ls-tree -r -z HEAD >"$work/files"
+git ls-tree --full-tree -r -t --name-only -z HEAD >"$work/entries"
+git ls-tree --full-tree -r -z HEAD >"$work/files"
 
 # Whole-tree checks that refuse every reduced tier.
 tree_refusal=''

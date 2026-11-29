@@ -287,7 +287,7 @@ jobs:
           fi
 
       - name: Upload native wiring evidence
-        if: always() && steps.scope.outputs.tier != 'skip'
+        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier != 'skip'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-wiring-darwin
@@ -307,7 +307,7 @@ jobs:
           GO_LLM_CI_TREE="$tree" go run ./internal/containmentinv/check -inventory docs/security/containment-inventory.json -profile seatbelt -evidence-out "$RUNNER_TEMP/containment-seatbelt.json"
 
       - name: Upload containment evidence
-        if: always() && steps.scope.outputs.tier != 'skip'
+        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier != 'skip'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: containment-darwin

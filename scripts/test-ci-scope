@@ -128,6 +128,11 @@ start docs-go; branch; put 100644 docs/x.go 'package docs'; merge; expect develo
 start go-in-ancestor; put 100644 docs/releases/embed.go 'package releases'; branch; del docs/releases/v1.md; merge; expect develop full
 start go-in-docs; put 100644 docs/embed.go 'package docs'; branch; edit docs/releases/v1.md; merge; expect develop full
 start go-in-root; put 100644 root.go 'package m'; branch; edit README.md; merge; expect develop full
+# Invoking ci-scope from a subdirectory still inspects the full tree.
+start subdir-full-tree; put 100644 docs/embed.go 'package docs'; branch; edit docs/releases/v1.md; merge
+mkdir -p "$repo/docs/releases"
+cd "$repo/docs/releases"
+expect develop full
 start docs-llm; branch; edit docs/llm/x.md; merge; expect develop full
 start nested-readme; branch; put 100644 cmd/x/README.md x; merge; expect develop full
 start nested-gomod; branch; put 100644 docs/sub/go.mod x; merge; expect develop full
