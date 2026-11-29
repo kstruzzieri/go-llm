@@ -270,7 +270,11 @@ func (rf repairFacts) urlFix(p string) []textPart {
 
 // runningFix asks for p to be running at ep, or its URL fixed.
 func (rf repairFacts) runningFix(p, ep string) []textPart {
-	fix := parts("check that ", field(p), " is running", atEndpoint(ep))
+	return rf.orURLFix(p, parts("check that ", field(p), " is running", atEndpoint(ep)))
+}
+
+// orURLFix is fix, then ", or " and p's urlFix when a fact backs one.
+func (rf repairFacts) orURLFix(p string, fix []textPart) []textPart {
 	if u := rf.urlFix(p); u != nil {
 		return parts(fix, ", or ", u)
 	}
@@ -610,15 +614,25 @@ func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline
 	case authFailure(l):
 		return parts(prov, " refused the "+l.operation+" request for ", subject, " (", keep(fmt.Sprintf("HTTP %d", l.status)), ")"), keyFix(o, rf)
 	case l.kind == lookupRefused:
-		return parts(prov, " refused the connection", atEndpoint(l.endpoint), " for ", subject), parts("check that ", prov, " is running", atEndpoint(l.endpoint))
+		return parts(prov, " refused the connection", atEndpoint(l.endpoint), " for ", subject), rf.runningFix(o.key.Provider, l.endpoint)
 	case l.kind == lookupHostNotFound:
 		headline = parts(prov, "'s host was not found", atEndpoint(l.endpoint), " for ", subject)
-		if ov := rf.override(o.key.Provider); ov != "" {
+		switch ov := rf.override(o.key.Provider); {
+		case ov != "":
 			return headline, parts("check the host name in ", field(ov))
+		case rf.edits():
+			return headline, parts("check the host name in ", prov, "'s base_url")
 		}
-		return headline, parts("check the host name in ", prov, "'s base_url")
+		return headline, rf.orURLFix(o.key.Provider, parts("check ", prov, "'s host name"))
 	case l.kind == lookupCertificate:
-		return parts(prov, "'s certificate was not accepted", atEndpoint(l.endpoint), " for ", subject), parts("check ", prov, "'s certificate or base_url scheme")
+		headline = parts(prov, "'s certificate was not accepted", atEndpoint(l.endpoint), " for ", subject)
+		switch ov := rf.override(o.key.Provider); {
+		case ov != "":
+			return headline, parts("check ", prov, "'s certificate or the URL scheme in ", field(ov))
+		case rf.edits():
+			return headline, parts("check ", prov, "'s certificate or base_url scheme")
+		}
+		return headline, rf.orURLFix(o.key.Provider, parts("check ", prov, "'s certificate"))
 	case l.kind == lookupHTTP && l.status == http.StatusNotFound && strings.HasPrefix(l.operation, "model list"):
 		headline = parts(prov, " has no model list", atEndpoint(l.endpoint), " for ", subject)
 	case l.kind == lookupHTTP:

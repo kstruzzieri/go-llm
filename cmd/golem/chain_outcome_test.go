@@ -774,26 +774,52 @@ func TestConfiglessRepairs(t *testing.T) {
 		return []chainOutcome{{chain: chainAgent, selector: key.String(), key: key, chainLen: 1, cause: c, lookup: l}}
 	}
 	down := lookupDetail{kind: lookupTransport, operation: "model list (GET /api/tags)", endpoint: "http://127.0.0.1:11434"}
+	failedAt := func(k provider.ModelKey, kind lookupKind, ep string) []chainOutcome {
+		return []chainOutcome{{chain: chainAgent, selector: k.String(), key: k, chainLen: 1, cause: outcomeLookupFailed,
+			lookup: lookupDetail{kind: kind, operation: "model list (GET /v1/models)", endpoint: ep}}}
+	}
+	// loaded rows run on copyFacts with -ollama-url passed: a loaded config
+	// whose oc provider was set by -base-url.
+	oc := provider.ModelKey{Provider: "oc", Model: "m"}
 	for _, tt := range []struct {
 		name, ollamaURL string
+		loaded          bool
 		group           []chainOutcome
 		want            string
 	}{
-		{"recommendation could not list, -ollama-url", "http://127.0.0.1:9", []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}},
-			"check that ollama is running at http://127.0.0.1:9, or fix -ollama-url"},
-		{"recommendation could not list, default URL", "", []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}},
-			"check that ollama is running at http://127.0.0.1:11434, or pass -ollama-url"},
-		{"server down", "", at(outcomeLookupFailed, down), "check that ollama is running at http://127.0.0.1:11434, or pass -ollama-url"},
-		{"no model confirmed", "", []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeNoCandidate}},
-			"create " + create + " with a role whose model calls tools and set defaults.agent to it"},
-		{"undeclared", "", at(outcomeNotDeclared, lookupDetail{}),
-			`if you know it calls tools, create ` + create + ` declaring "chat", "stream" and "tool_call" for ollama/m, then restart golem (see docs/golem.md, Capability checks)`},
-		{"key refused", "", at(outcomeLookupFailed, lookupDetail{kind: lookupHTTP, operation: "model list (GET /api/tags)", status: 401}),
-			"create " + create + " with ollama's api_key"},
-		{"unbound", "", at(outcomeUnbound, lookupDetail{}), "pass -ollama-url"},
+		{name: "refused, default URL", group: failedAt(key, lookupRefused, "http://127.0.0.1:11434"),
+			want: "check that ollama is running at http://127.0.0.1:11434, or pass -ollama-url"},
+		{name: "refused, -ollama-url", ollamaURL: "http://127.0.0.1:9", group: failedAt(key, lookupRefused, "http://127.0.0.1:9"),
+			want: "check that ollama is running at http://127.0.0.1:9, or fix -ollama-url"},
+		{name: "refused, loaded with -ollama-url", loaded: true, group: failedAt(key, lookupRefused, "http://127.0.0.1:11434"),
+			want: "check that ollama is running at http://127.0.0.1:11434, or fix -ollama-url"},
+		{name: "certificate, -ollama-url", ollamaURL: "https://127.0.0.1:9", group: failedAt(key, lookupCertificate, "https://127.0.0.1:9"),
+			want: "check ollama's certificate or the URL scheme in -ollama-url"},
+		{name: "certificate, default URL", group: failedAt(key, lookupCertificate, "http://127.0.0.1:11434"),
+			want: "check ollama's certificate, or pass -ollama-url"},
+		{name: "certificate, loaded with -base-url", loaded: true, group: failedAt(oc, lookupCertificate, "https://oc.example/v1"),
+			want: "check oc's certificate or the URL scheme in -base-url"},
+		{name: "host not found, default URL", group: failedAt(key, lookupHostNotFound, "http://127.0.0.1:11434"),
+			want: "check ollama's host name, or pass -ollama-url"},
+		{name: "recommendation could not list, -ollama-url", ollamaURL: "http://127.0.0.1:9", group: []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}},
+			want: "check that ollama is running at http://127.0.0.1:9, or fix -ollama-url"},
+		{name: "recommendation could not list, default URL", group: []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}},
+			want: "check that ollama is running at http://127.0.0.1:11434, or pass -ollama-url"},
+		{name: "server down", group: at(outcomeLookupFailed, down), want: "check that ollama is running at http://127.0.0.1:11434, or pass -ollama-url"},
+		{name: "no model confirmed", group: []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeNoCandidate}},
+			want: "create " + create + " with a role whose model calls tools and set defaults.agent to it"},
+		{name: "undeclared", group: at(outcomeNotDeclared, lookupDetail{}),
+			want: `if you know it calls tools, create ` + create + ` declaring "chat", "stream" and "tool_call" for ollama/m, then restart golem (see docs/golem.md, Capability checks)`},
+		{name: "key refused", group: at(outcomeLookupFailed, lookupDetail{kind: lookupHTTP, operation: "model list (GET /api/tags)", status: 401}),
+			want: "create " + create + " with ollama's api_key"},
+		{name: "unbound", group: at(outcomeUnbound, lookupDetail{}), want: "pass -ollama-url"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := entryTextOf(outcomeEntry(tt.group, callerFatal, configlessFacts(t, tt.ollamaURL))).fix
+			facts := configlessFacts(t, tt.ollamaURL)
+			if tt.loaded {
+				facts = copyFacts(t, true, false, true)
+			}
+			got := entryTextOf(outcomeEntry(tt.group, callerFatal, facts)).fix
 			if got != tt.want {
 				t.Errorf("fix =\n%q\nwant\n%q", got, tt.want)
 			}
@@ -943,7 +969,7 @@ func TestOutcomeEntryCopy(t *testing.T) {
 			entryText{headline: "ollama could not be reached at http://127.0.0.1:11434 for ollama/m", consequence: fatal, fix: "check that ollama is running at http://127.0.0.1:11434, or fix -ollama-url",
 				detail: "model list (GET /api/tags) at http://127.0.0.1:11434: no response"}},
 		{"connection refused", []chainOutcome{failed("p/m", lookupRefused, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
-			entryText{headline: "p refused the connection at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1",
+			entryText{headline: "p refused the connection at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
 				detail: "model list (GET /v1/models) at http://127.0.0.1:1: connection refused"}},
 		{"host not found", []chainOutcome{failed("p/m", lookupHostNotFound, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p's host was not found at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check the host name in p's base_url",
