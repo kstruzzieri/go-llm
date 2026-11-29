@@ -20,30 +20,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 3
+          fetch-depth: 2
 
       - name: Classify changed paths
         id: scope
         shell: bash
         env:
           BASE: ${{ github.base_ref }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          # PROBE, temporary (remove before merge): classify only the PR head's
-          # last commit, through a throwaway merge of it onto its parent.
           if [ -z "$BASE" ] || [ "$BASE" = main ]; then
             tier=full
           else
             rc=0
-            git diff --quiet --no-renames "$PR_HEAD^1" "$PR_HEAD" -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
             case "$rc" in
               0)
                 # The base commit's classifier, never the checkout's copy.
                 scope="$(mktemp)"
-                git cat-file blob "$PR_HEAD:scripts/ci-scope" >"$scope"
-                m="$(git -c user.name=probe -c user.email=probe@example.invalid commit-tree "$PR_HEAD^{tree}" -p "$PR_HEAD^1" -p "$PR_HEAD" -m probe)"
-                git worktree add -q --detach "$RUNNER_TEMP/probe-tree" "$m"
-                (cd "$RUNNER_TEMP/probe-tree" && bash "$scope" "$BASE") >"$scope.out"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
                 tier=''
                 for t in skip docs full; do
                   if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
