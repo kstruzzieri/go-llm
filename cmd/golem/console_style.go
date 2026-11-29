@@ -36,6 +36,16 @@ func styleFor(w io.Writer, noColor bool) consoleStyle {
 	return styleForOps(consoleTermOps{}, f, noColor)
 }
 
+// responseStyle is styleFor for a command response: on a writer that is not
+// a terminal, no color and width 0, so each logical line stays whole for grep
+// and logs.
+func responseStyle(w io.Writer, noColor bool) consoleStyle {
+	if f, ok := w.(*os.File); ok && (consoleTermOps{}).IsTerminal(int(f.Fd())) {
+		return styleFor(w, noColor)
+	}
+	return consoleStyle{false, 0}
+}
+
 // consoleTermOps adds output styling to the terminal operations used by the renderer.
 type consoleTermOps struct{ realTermOps }
 

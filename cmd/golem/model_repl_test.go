@@ -526,12 +526,9 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 			name:    "preflight capability gap",
 			command: "/model set weak",
 			// The chain check's entry, worded for a refused switch (#857).
-			wantOut: "model unchanged: primary/weak-model is not declared with chat, stream and\n" +
-				"   tool_call\n" +
+			wantOut: "model unchanged: primary/weak-model is not declared with chat, stream and tool_call\n" +
 				"   Golem keeps the current model.\n" +
-				"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for\n" +
-				"        primary/weak-model in ~/models.json, then restart golem (see\n" +
-				"        docs/golem.md, Capability checks)\n",
+				"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for primary/weak-model in ~/models.json, then restart golem (see docs/golem.md, Capability checks)\n",
 		},
 		{
 			name:    "tool validation at publication",
@@ -2022,9 +2019,7 @@ func TestModelSetRefusedInconclusive(t *testing.T) {
 		want := "model unchanged: cloud/remote-model is not confirmed to call tools\n" +
 			"   The tool-call check was inconclusive.\n" +
 			"   Golem keeps the current model.\n" +
-			"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for\n" +
-			"        cloud/remote-model in ~/models.json, then restart golem (see\n" +
-			"        docs/golem.md, Capability checks)\n" +
+			"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for cloud/remote-model in ~/models.json, then restart golem (see docs/golem.md, Capability checks)\n" +
 			destinationGrantRetainedNotice + "\n"
 		if got := slash(t, sess, "/model set cloud/remote-model"); got != want {
 			t.Fatalf("/model set cloud/remote-model =\n%s\nwant\n%s", got, want)
@@ -2126,16 +2121,12 @@ func TestModelSetPrimaryOnlyAndTwoEntry(t *testing.T) {
 			t.Errorf("/model set weak =\n%s", one)
 		}
 		want := "model unchanged: the chain failed its tool-capability check\n" +
-			"   1  primary/weak-model (primary) is not declared with chat, stream and\n" +
-			"      tool_call\n" +
+			"   1  primary/weak-model (primary) is not declared with chat, stream and tool_call\n" +
 			"      Golem keeps the current model.\n" +
-			"      Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\"\n" +
-			"           for primary/weak-model in ~/models.json, then restart golem (see\n" +
-			"           docs/golem.md, Capability checks)\n" +
+			"      Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for primary/weak-model in ~/models.json, then restart golem (see docs/golem.md, Capability checks)\n" +
 			"   2  primary doesn't list fallback model plain-model\n" +
 			"      Golem keeps the current model.\n" +
-			"      Fix: in ~/models.json, set nolist to a model name primary lists, or remove\n" +
-			"           it from the fallback lists\n"
+			"      Fix: in ~/models.json, set nolist to a model name primary lists, or remove it from the fallback lists\n"
 		if got := slash(t, sess, "/model set weakpair"); got != want {
 			t.Errorf("/model set weakpair =\n%s\nwant\n%s", got, want)
 		}
@@ -2157,8 +2148,7 @@ func TestModelSetSuccessWithWarnings(t *testing.T) {
 		want := "primary doesn't list the primary model plain-model\n" +
 			"   The chain passed its check; /model shows it.\n" +
 			"   Fix: in ~/models.json, set mixed to a model name primary lists\n" +
-			"note: primary/weak-model (fallback 2) will be checked before golem first routes\n" +
-			"   to it\n" +
+			"note: primary/weak-model (fallback 2) will be checked before golem first routes to it\n" +
 			"role: mixed\n"
 		if !strings.HasPrefix(got, want) {
 			t.Errorf("/model set mixed =\n%s\nwant it to start\n%s", got, want)

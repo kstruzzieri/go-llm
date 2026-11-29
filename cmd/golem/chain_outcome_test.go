@@ -1108,6 +1108,32 @@ func TestFieldQuotesSpoofingNames(t *testing.T) {
 	}
 }
 
+// TestResponseUnwrappedOffTerminal pins that a command response written to a
+// file or pipe keeps each logical line whole, for grep and CI logs, while an
+// explicit width still wraps.
+func TestResponseUnwrappedOffTerminal(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	o := chainOutcome{chain: chainAgent, selector: "p/m", key: keyPM, chainLen: 1, cause: outcomeNoToolCall}
+	sess := &replSession{stdoutFile: f, configOrigin: config.Origin{Path: "/cfg/models.json"}, configLoaded: true}
+	got := refusalText(t.Context(), sess, "model unchanged: ", "summary", callerSwitchRefused, &preflightOutcomeError{err: errors.New("x"), outcomes: []chainOutcome{o}})
+	const want = "model unchanged: p/m is recorded as not calling tools\n" +
+		"   Golem keeps the current model.\n" +
+		`   Fix: if you know it calls tools, declare "chat", "stream" and "tool_call" for p/m in /cfg/models.json, then restart golem (see docs/golem.md, Capability checks)` + "\n"
+	if got != want {
+		t.Errorf("response to a file =\n%q\nwant\n%q", got, want)
+	}
+	if s := responseStyle(f, false); s != (consoleStyle{false, 0}) {
+		t.Errorf("responseStyle(file) = %+v; want no color, no wrap", s)
+	}
+	if lines := wrapParts(parts("a b c"), 1, "", ""); len(lines) != 3 {
+		t.Errorf("an explicit width no longer wraps: %q", lines)
+	}
+}
+
 // TestFieldBoundaryCleaning pins that invalid UTF-8 and a mark flood are
 // cleaned inside one keep part, at a headline and in a fix.
 func TestFieldBoundaryCleaning(t *testing.T) {

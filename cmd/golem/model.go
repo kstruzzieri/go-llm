@@ -365,7 +365,7 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	if sw.thinkNotice != "" {
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)
 	}
-	if report := renderSwitchOutcomes(styleFor(sess.stdoutFile, sess.noColor), "", sw.outcomes, sess.repairFacts(), callerSwitchWarned); report != "" {
+	if report := renderSwitchOutcomes(responseStyle(sess.stdoutFile, sess.noColor), "", sw.outcomes, sess.repairFacts(), callerSwitchWarned); report != "" {
 		_, _ = fmt.Fprintln(out, report)
 	}
 	writeModelStatus(out, sess)
@@ -389,7 +389,7 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 		}
 		rf := sess.repairFacts()
 		if groups := groupOutcomes(oe.outcomes, rf, false); len(groups) > 0 {
-			return renderCommandResponse(styleFor(sess.stdoutFile, sess.noColor), lead, summary, outcomeEntries(groups, caller, rf), false, false) + "\n"
+			return renderCommandResponse(responseStyle(sess.stdoutFile, sess.noColor), lead, summary, outcomeEntries(groups, caller, rf), false, false) + "\n"
 		}
 	}
 	var denied *provider.DestinationDeniedError

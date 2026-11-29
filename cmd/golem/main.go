@@ -880,7 +880,7 @@ func main() {
 		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
-		_, _ = io.WriteString(os.Stderr, fatalLine(err, fc.facts, styleFor(os.Stderr, fc.noColor)))
+		_, _ = io.WriteString(os.Stderr, fatalLine(err, fc.facts, responseStyle(os.Stderr, fc.noColor)))
 		os.Exit(exitCodeFor(err))
 	}
 }

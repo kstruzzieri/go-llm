@@ -85,7 +85,7 @@ func applyRecipeModelHint(ctx context.Context, out io.Writer, sess *replSession,
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)
 	}
 	lead := "recipes: model hint " + displayField(role) + ": "
-	if report := renderSwitchOutcomes(styleFor(sess.stdoutFile, sess.noColor), lead, sw.outcomes, sess.repairFacts(), callerRecipeWarned); report != "" {
+	if report := renderSwitchOutcomes(responseStyle(sess.stdoutFile, sess.noColor), lead, sw.outcomes, sess.repairFacts(), callerRecipeWarned); report != "" {
 		_, _ = fmt.Fprintln(out, report)
 	}
 	return func(ctx context.Context) error { return saved.publishRecipeModel(ctx, sess) }, nil

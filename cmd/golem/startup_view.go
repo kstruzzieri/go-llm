@@ -33,7 +33,8 @@ func partsText(parts []textPart) string {
 
 // wrapParts fills lines greedily to width columns, breaking only at spaces
 // outside keep parts. A token wider than the line stands alone, whole. first
-// prefixes line 1 and cont the rest; both count toward width.
+// prefixes line 1 and cont the rest; both count toward width. A width of 0 or
+// less never breaks.
 func wrapParts(parts []textPart, width int, first, cont string) []string {
 	var sb strings.Builder
 	for _, p := range parts {
@@ -47,7 +48,7 @@ func wrapParts(parts []textPart, width int, first, cont string) []string {
 	empty := true
 	for _, tok := range strings.FieldsFunc(sb.String(), func(r rune) bool { return r == ' ' }) {
 		tok = strings.ReplaceAll(tok, keepSpace, " ")
-		if !empty && displayCols(line)+1+displayCols(tok) > width {
+		if !empty && width > 0 && displayCols(line)+1+displayCols(tok) > width {
 			lines = append(lines, line)
 			line, empty = cont, true
 		}

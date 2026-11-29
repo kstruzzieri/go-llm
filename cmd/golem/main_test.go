@@ -2404,8 +2404,7 @@ func TestFatalDispatchSingleEntry(t *testing.T) {
 	want := "golem: " + summary + "\n" +
 		"   local/dispatch-model is not declared with chat, stream and tool_call\n" +
 		"   Golem does not start.\n" +
-		"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for\n" +
-		"        local/dispatch-model in"
+		"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for local/dispatch-model in"
 	if !strings.HasPrefix(part, want) || flat(part[len(want):]) != flat(cfg+", then restart golem (see docs/golem.md, Capability checks)") {
 		t.Errorf("fatal rendering =\n%s\nwant\n%s %s, then restart golem ...", part, want, cfg)
 	}
