@@ -163,7 +163,7 @@ type repairFacts struct {
 	loaded          bool
 	defaultsKey     string // defaults.agent, or defaults.planning for -goal
 	overrideFor     func(provider string) string
-	keySourceFor    func(provider string) string
+	keySourceFor    func(provider string) (source string, literal bool) // env names, or a literal api_key in configPath
 	explicitCapsFor func(provider.ModelKey) bool
 	inAgentChain    func(provider.ModelKey) bool
 	rolesFor        func(chainOutcome) []string
@@ -187,9 +187,9 @@ func (rf repairFacts) override(p string) string {
 	return rf.overrideFor(p)
 }
 
-func (rf repairFacts) keySource(p string) string {
+func (rf repairFacts) keySource(p string) (source string, literal bool) {
 	if rf.keySourceFor == nil {
-		return ""
+		return "", false
 	}
 	return rf.keySourceFor(p)
 }
@@ -199,9 +199,6 @@ func (rf repairFacts) keySource(p string) string {
 func (rf repairFacts) probeAllPointer(k provider.ModelKey) bool {
 	return rf.inAgentChain != nil && rf.inAgentChain(k) && (rf.explicitCapsFor == nil || !rf.explicitCapsFor(k))
 }
-
-// literalKeySource opens the key source of a literal api_key.
-const literalKeySource = "the literal api_key in "
 
 // newRepairFacts captures the repair facts for one run. keySources is the map
 // the startup admission renders (keySourceLines); resolve supplies the
@@ -240,15 +237,12 @@ func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, plann
 		}
 		return ""
 	}
-	rf.keySourceFor = func(p string) string {
+	rf.keySourceFor = func(p string) (string, bool) {
 		line := keySources[p]
 		if names, ok := strings.CutPrefix(line, "sends api_key from "); ok {
-			return names
+			return names, false
 		}
-		if line == "sends a literal api_key" {
-			return literalKeySource + rf.configPath
-		}
-		return ""
+		return "", line == "sends a literal api_key"
 	}
 	rf.explicitCapsFor = func(k provider.ModelKey) bool { return explicit[k] }
 	rf.inAgentChain = func(k provider.ModelKey) bool { return agentChain[k] }
@@ -491,14 +485,14 @@ func lookupEntry(o chainOutcome, sel []textPart, rf repairFacts) (headline, fix 
 
 // keyFix names where the provider's api key comes from, never its value.
 func keyFix(o chainOutcome, rf repairFacts) []textPart {
-	src := rf.keySource(o.key.Provider)
-	if src == "" {
+	switch src, literal := rf.keySource(o.key.Provider); {
+	case literal:
+		return parts("check its api key (the literal api_key in ", field(rf.configPath), ")")
+	case src == "":
 		return parts("check its api key in ", field(rf.configPath))
+	default:
+		return parts("check its api key (", field(src), ")")
 	}
-	if path, ok := strings.CutPrefix(src, literalKeySource); ok {
-		return parts("check its api key ("+literalKeySource, field(path), ")")
-	}
-	return parts("check its api key (", field(src), ")")
 }
 
 // declareFix is the model-level declaration repair, plus the -probe-all

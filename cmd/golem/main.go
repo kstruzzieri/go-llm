@@ -1048,7 +1048,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// One per run: startup blocks on stderr are one blank line apart. On a
 	// failure, a last separator sets main's fatal line one block below them.
 	spacer := &blockSpacer{}
-	turnStarted := false // set just before a turn, plan or REPL runs: its failures are rendered already
+	turnStarted := false // set just before a turn, plan or REPL runs: output after it is not a startup block, so no separator
 	defer func() {
 		if runErr != nil && !turnStarted && printsFailureLine(runErr) {
 			spacer.separate(stderr)

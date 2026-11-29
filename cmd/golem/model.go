@@ -312,8 +312,7 @@ type modelSwitch struct {
 	newOrch     func() *agent.Orchestrator
 	options     provider.ModelOptions
 	budget      agent.Budget
-	warnings    []string
-	outcomes    []chainOutcome // the chain checks behind warnings, for the human writers
+	outcomes    []chainOutcome // the chain checks, for the human writers
 	thinkNotice string
 }
 
@@ -520,7 +519,6 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		newOrch:     newOrch,
 		options:     applyThinkOptions(sess.runtime.ModelOptions(), prep.thinkOpts),
 		budget:      prep.budget,
-		warnings:    prep.warnings,
 		outcomes:    prep.outcomes,
 		thinkNotice: prep.thinkNotice,
 	}, newGrantAdmitted, nil

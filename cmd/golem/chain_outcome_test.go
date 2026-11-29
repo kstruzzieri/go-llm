@@ -942,8 +942,8 @@ func TestModelSwitchCarriesOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(sw.warnings) != 1 || len(sw.outcomes) != 2 {
-			t.Fatalf("warnings %q outcomes %+v", sw.warnings, sw.outcomes)
+		if len(sw.outcomes) != 2 {
+			t.Fatalf("outcomes %+v", sw.outcomes)
 		}
 		o := sw.outcomes[1]
 		if o.cause != outcomeNotListed || o.position != 1 || o.chainLen != 2 || !reflect.DeepEqual(o.roles, []string{"gone"}) {
