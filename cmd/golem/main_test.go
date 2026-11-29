@@ -2202,6 +2202,11 @@ func TestGolemMainArgsHelper(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &args); err != nil {
 		os.Exit(99)
 	}
+	if dir := os.Getenv("GOLEM_MAIN_DIR"); dir != "" { // the working directory golem starts in
+		if err := os.Chdir(dir); err != nil {
+			os.Exit(98)
+		}
+	}
 	os.Args = append([]string{"golem"}, args...)
 	main()
 	os.Exit(0)
@@ -2474,6 +2479,37 @@ func TestFatalSummaryNotRepeated(t *testing.T) {
 		"   Fix: check that p is running at http://127.0.0.1:1, or fix its base_url in ~/proj/models.json\n"
 	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}); got != want {
 		t.Errorf("rendered =\n%q\nwant\n%q", got, want)
+	}
+}
+
+// TestConfiglessFatalNamesEndpointAndFlag runs main with no models.json
+// anywhere (isolated home and config dirs, an empty working directory, no
+// GO_LLM_CONFIG) and -ollama-url at a closed port: the fatal repair names that
+// endpoint and -ollama-url, from the effective config, and no file to edit.
+func TestConfiglessFatalNamesEndpointAndFlag(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "http://" + ln.Addr().String()
+	_ = ln.Close()
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	_, out, errOut := runTestFiles(t)
+	exit := runGolemMainFiles(t, in, out, errOut, []string{"GOLEM_MAIN_DIR=" + t.TempDir()},
+		"-ollama-url", url, "-no-session", "-no-memory", "-no-rag", "-no-project-context", "-p", "hi")
+	stderr := readRunTestFile(t, errOut)
+	if want := "Fix: check that ollama is running at " + url + ", or fix -ollama-url"; !strings.Contains(flat(stderr), want) {
+		t.Errorf("stderr =\n%s\nwant it to hold %q", stderr, want)
+	}
+	if strings.Contains(stderr, "models.json") {
+		t.Errorf("a configless run is told about a models.json:\n%s", stderr)
+	}
+	if exit != 1 {
+		t.Errorf("exit = %d, want 1 (a provider failure)", exit)
 	}
 }
 
