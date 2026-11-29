@@ -1861,7 +1861,7 @@ func TestRoleIntentOptsInvalidUTF8Refused(t *testing.T) {
 		name string
 		opts SetRoleModelOpts
 	}{
-		{"description", SetRoleModelOpts{Description: provider.Ptr("bad \xff")}},
+		{"description", SetRoleModelOpts{Description: provider.Ptr("private-note-marker\xff")}},
 		{"fallback", SetRoleModelOpts{Fallbacks: provider.Ptr([]string{"\xff"})}},
 		{"think_tags open", SetRoleModelOpts{ThinkTags: &ThinkTagsConfig{Open: "<t\xff>", Close: "</t>"}}},
 		{"think_tags close", SetRoleModelOpts{ThinkTags: &ThinkTagsConfig{Open: "<t>", Close: "</t\xff>"}}},
@@ -1880,6 +1880,9 @@ func TestRoleIntentOptsInvalidUTF8Refused(t *testing.T) {
 				assertDiag(t, err, CodeModelInvalid, SubjectRole, op.target)
 				if !strings.Contains(err.Error(), "not valid UTF-8") {
 					t.Fatalf("refused for the wrong reason: %v", err)
+				}
+				if strings.Contains(err.Error(), "private-note-marker") {
+					t.Fatalf("error echoes the rejected description: %v", err)
 				}
 				before.assertUnchanged(t, d)
 			})
