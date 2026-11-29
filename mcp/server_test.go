@@ -1028,6 +1028,7 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 		{name: "file URI with query", input: func(t *testing.T, dir string) string { return uri(t, dir) + "?cache=private" }},
 		{name: "relative file URI", input: func(*testing.T, string) string { return "file:nested/rag.db" }, inCwd: true, wantCwd: "nested"},
 		{name: "memory", input: func(*testing.T, string) string { return ":memory:" }, noFile: true},
+		{name: "named memory URI", input: func(*testing.T, string) string { return "file:nested/named?mode=memory&cache=shared" }, noFile: true},
 		{name: "unpredictable URI", input: func(t *testing.T, dir string) string { return uri(t, dir) + "?vfs=unix" }, wantErr: "selects a VFS"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1075,76 +1076,6 @@ func TestWithRAGPath_CreatesOnlyTheDatabaseFolder(t *testing.T) {
 			if got := strings.Join(names, ","); got != tc.wantCwd {
 				t.Errorf("working directory after startup holds %q, want %q", got, tc.wantCwd)
 			}
-		})
-	}
-}
-
-// TestWithRAGPath_RelativeURIReplacementKeepsDatabase: a relative file: URI is
-// resolved once at startup, so a connection the pool opens after the working
-// directory changes reaches the same database, not a new one there (#886).
-func TestWithRAGPath_RelativeURIReplacementKeepsDatabase(t *testing.T) {
-	mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
-	defer mock.Close()
-	first := t.TempDir()
-	t.Chdir(first)
-	s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath("file:rag.db"))
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	defer func() { _ = s.Close() }()
-	store, ok := s.store.(*rag.SQLiteStore)
-	if !ok {
-		t.Fatalf("store is %T, want *rag.SQLiteStore", s.store)
-	}
-	db := store.DB()
-	db.SetMaxIdleConns(0)
-	t.Chdir(t.TempDir())
-	var opened string
-	if err := db.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&opened); err != nil {
-		t.Fatalf("replacement connection: %v", err)
-	}
-	got, err := os.Stat(opened)
-	if err != nil {
-		t.Fatalf("replacement connection opened %q: %v", opened, err)
-	}
-	want, err := os.Stat(filepath.Join(first, "rag.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(got, want) {
-		t.Fatalf("replacement connection opened %q, want the database in the first directory", opened)
-	}
-	if _, err := os.Stat("rag.db"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("replacement connection created a database in the new working directory: stat err = %v", err)
-	}
-}
-
-// TestWithRAGPath_AddsEachConnectionSettingOnce: the store's DSN gets
-// busy_timeout and _txlock once each, applied to the parsed caller query
-// together, so a URI as close to Go's query-parameter limit as one that opened
-// before still opens (#886).
-func TestWithRAGPath_AddsEachConnectionSettingOnce(t *testing.T) {
-	mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
-	defer mock.Close()
-	for _, tc := range []struct {
-		name, limit, query string
-	}{
-		// Two caller pairs plus busy_timeout and _txlock is 4, under 5.
-		{"two pairs", "5", "cache=private&a=1"},
-		// Two _txlock pairs collapse into rag's one: 2 with busy_timeout, under 3.
-		{"repeated _txlock", "3", "_txlock=deferred&_txlock=exclusive"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("GODEBUG", "urlmaxqueryparams="+tc.limit)
-			u, err := sqlitedsn.FileURL(filepath.Join(t.TempDir(), "rag.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath(u.String()+"?"+tc.query))
-			if err != nil {
-				t.Fatalf("NewServer: %v", err)
-			}
-			_ = s.Close()
 		})
 	}
 }

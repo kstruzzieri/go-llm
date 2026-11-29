@@ -476,8 +476,6 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 		// for a file: URI that is a "file:..." folder in the working directory
 		// (#886). Resolve runs before anything is created, so an input it
 		// refuses leaves nothing behind; an in-memory database needs no folder.
-		// NewSQLiteStore resolves the same input again, so its DSN carries its
-		// own settings in one pass.
 		_, disk, err := sqlitedsn.Resolve(s.ragPath, 0)
 		if err != nil {
 			cleanupStartupFailure()

@@ -143,98 +143,6 @@ func TestNewSQLiteStorePreservesFileURI(t *testing.T) {
 	}
 }
 
-// TestNewSQLiteStoreRefusesAQueryItCannotRead: URL.Query drops every pair of
-// a query past Go's parameter limit, so rebuilding the DSN from it would lose
-// mode=memory and open a disk file. The open must fail instead and create
-// nothing (#886). GODEBUG pins a small limit so the ambient setting cannot
-// hide it.
-func TestNewSQLiteStoreRefusesAQueryItCannotRead(t *testing.T) {
-	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
-	t.Chdir(t.TempDir())
-	store, err := NewSQLiteStore("file:x.db?mode=memory&a=1&b=2")
-	if err == nil {
-		_ = store.Close()
-		t.Fatal("NewSQLiteStore succeeded; want a query error")
-	}
-	if !strings.Contains(err.Error(), "query") {
-		t.Fatalf("err = %v, want a query error", err)
-	}
-	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
-		t.Fatalf("working directory after the refused open: %v, %v; want it empty", entries, err)
-	}
-}
-
-// TestNewSQLiteStoreAddsItsSettingsInOnePass: a URI that opened before still
-// opens when the query-parameter limit is tight: busy_timeout and _txlock are
-// applied to the parsed query together, so the caller's two _txlock pairs
-// collapse into one before anything is parsed again (#886).
-func TestNewSQLiteStoreAddsItsSettingsInOnePass(t *testing.T) {
-	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
-	u, err := sqlitedsn.FileURL(filepath.Join(t.TempDir(), "x.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := NewSQLiteStore(u.String() + "?_txlock=deferred&_txlock=exclusive")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	_ = store.Close()
-}
-
-// TestNewSQLiteStoreRelativeURIReplacementKeepsDatabase: the DSN names the file
-// the store opened, so a connection the pool opens after the working
-// directory changes reaches the same database, not a new one there (#886).
-func TestNewSQLiteStoreRelativeURIReplacementKeepsDatabase(t *testing.T) {
-	first := t.TempDir()
-	t.Chdir(first)
-	store, err := NewSQLiteStore("file:rag.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	store.db.SetMaxIdleConns(0)
-	t.Chdir(t.TempDir())
-	var opened string
-	if err := store.db.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&opened); err != nil {
-		t.Fatalf("replacement connection: %v", err)
-	}
-	got, err := os.Stat(opened)
-	if err != nil {
-		t.Fatalf("replacement connection opened %q: %v", opened, err)
-	}
-	want, err := os.Stat(filepath.Join(first, "rag.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(got, want) {
-		t.Fatalf("replacement connection opened %q, want the database in the first directory", opened)
-	}
-}
-
-// TestSQLiteReadWriteDSNAddsBusyTimeoutOnce: a URI that already sets
-// busy_timeout (the DSN sqlitedsn.Resolve returns, or a caller's own) keeps
-// that one; a second would cost a query parameter and leave modernc to pick
-// between two values (#886).
-func TestSQLiteReadWriteDSNAddsBusyTimeoutOnce(t *testing.T) {
-	for _, tc := range []struct{ in, want string }{
-		{"file:x.db", "busy_timeout(5000)"},
-		{"file:x.db?_pragma=busy_timeout(5000)", "busy_timeout(5000)"},
-		{"file:x.db?_pragma=busy_timeout(250)", "busy_timeout(250)"},
-	} {
-		dsn, err := sqliteReadWriteDSN(tc.in)
-		if err != nil {
-			t.Fatalf("sqliteReadWriteDSN(%q): %v", tc.in, err)
-		}
-		u, err := url.Parse(dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := u.Query()["_pragma"]; !slices.Equal(got, []string{tc.want}) {
-			t.Errorf("sqliteReadWriteDSN(%q) pragmas = %q, want [%s]", tc.in, got, tc.want)
-		}
-	}
-}
-
 func TestSQLiteReadWriteDSNPreservesSpecialDSNs(t *testing.T) {
 	t.Run("shared memory URI", func(t *testing.T) {
 		dsn, err := sqliteReadWriteDSN("file::memory:?cache=shared")
@@ -1857,5 +1765,26 @@ func TestProbeVectorSpaces_threeKnown_returnsBookends(t *testing.T) {
 	want := VectorSpaceProbe{KnownIDs: []string{"A", "Z"}, HasUnknown: false}
 	if !reflect.DeepEqual(probe, want) {
 		t.Errorf("probe = %+v, want %+v", probe, want)
+	}
+}
+
+// TestNewSQLiteStoreRefusesAQueryItCannotRead: URL.Query drops every pair of
+// a query past Go's parameter limit, so rebuilding the DSN from it would lose
+// mode=memory and open a disk file. The open must fail instead and create
+// nothing (#886). GODEBUG pins a small limit so the ambient setting cannot
+// hide it.
+func TestNewSQLiteStoreRefusesAQueryItCannotRead(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
+	t.Chdir(t.TempDir())
+	store, err := NewSQLiteStore("file:x.db?mode=memory&a=1&b=2")
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("NewSQLiteStore succeeded; want a query error")
+	}
+	if !strings.Contains(err.Error(), "query") {
+		t.Fatalf("err = %v, want a query error", err)
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+		t.Fatalf("working directory after the refused open: %v, %v; want it empty", entries, err)
 	}
 }

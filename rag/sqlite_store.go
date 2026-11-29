@@ -84,11 +84,7 @@ type replaceSourceOptions struct {
 
 // NewSQLiteStore creates a vector store backed by SQLite.
 // Use ":memory:" for dbPath to create an in-memory database (for testing).
-// dbPath may be a file: URI. The file it names is worked out when the store
-// opens, so connections opened later reach the same database even if the
-// working directory changes; a URI whose file cannot be worked out (a vfs or
-// repeated mode parameter, a fragment, a NUL in the filename, a query Go
-// cannot parse) is refused. A file-backed store is switched to WAL and the
+// dbPath may be a file: URI. A file-backed store is switched to WAL and the
 // open fails if the connection cannot use it (immutable=1, nolock=1, or
 // mode=ro on a rollback-journal file); use OpenSQLiteStoreReadOnly for
 // read-only access.
@@ -164,15 +160,31 @@ func (s *SQLiteStore) setWriteEmbeddingState(err error, scan bool) {
 // to one connection (the routing-feedback store's alternative) because
 // retrieval reads are in the user-facing latency path and rely on WAL read
 // concurrency.
-// The DSN comes from sqlitedsn.ResolveWith in one pass: on Unix it names the
-// file SQLite opens itself, so a pooled connection opened after the working
-// directory changes reaches the same database; a URI keeps its query,
-// including a _pragma that assigns busy_timeout; and inputs whose file cannot
-// be predicted (a vfs, a repeated mode, a fragment, a query Go cannot read)
-// are refused, as the other go-llm store openers refuse them (#886).
+// Plain paths and file: URIs go through sqlitedsn.FileURL, which makes plain
+// paths absolute, keeps a URI's path and query, and renders Windows paths
+// SQLite accepts (rejecting UNC and device paths).
 func sqliteReadWriteDSN(dbPath string) (string, error) {
-	dsn, _, err := sqlitedsn.ResolveWith(dbPath, 5*time.Second, url.Values{"_txlock": {"immediate"}})
-	return dsn, err
+	if dbPath == "" || dbPath == ":memory:" {
+		return dbPath, nil
+	}
+	u, err := sqlitedsn.FileURL(dbPath)
+	if err != nil {
+		return "", err
+	}
+	// Not u.Query(): it drops pairs it cannot parse, and past Go's parameter
+	// limit every pair, so the DSN rebuilt from it could lose a mode such as
+	// memory or ro and open the file read-write (#886). An empty query is not
+	// parsed, since Go counts it as one parameter.
+	q := url.Values{}
+	if u.RawQuery != "" {
+		if q, err = url.ParseQuery(u.RawQuery); err != nil {
+			return "", fmt.Errorf("URI %q has a query Go cannot read: %w", dbPath, err)
+		}
+	}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Set("_txlock", "immediate")
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
 // OpenSQLiteStoreReadOnly opens an existing SQLite vector store as an immutable

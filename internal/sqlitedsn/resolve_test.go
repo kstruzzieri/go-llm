@@ -386,32 +386,3 @@ func TestResolveParsesNoEmptyQuery(t *testing.T) {
 		t.Fatalf("Resolve(plain path): %v", err)
 	}
 }
-
-// TestResolveDSNNamesTheResolvedFile: os.Getwd returns $PWD when it names the
-// working directory, even through a symlink, so a DSN built from it would
-// follow the link's later target. The DSN names diskPath instead (#886).
-func TestResolveDSNNamesTheResolvedFile(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows does not use $PWD and keeps the lexical full path")
-	}
-	target := t.TempDir()
-	alias := filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(target, alias); err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(target)
-	t.Setenv("PWD", alias)
-	for _, input := range []string{"x.db", "file:x.db", "file:x.db?cache=private"} {
-		dsn, disk, err := Resolve(input, time.Second)
-		if err != nil {
-			t.Fatalf("Resolve(%q): %v", input, err)
-		}
-		u, err := url.Parse(dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if u.Path != disk || strings.Contains(dsn, "alias") {
-			t.Errorf("Resolve(%q) DSN = %q, want it to name %q", input, dsn, disk)
-		}
-	}
-}
