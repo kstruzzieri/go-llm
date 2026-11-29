@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"os"
 	"reflect"
 	"slices"
@@ -1391,4 +1393,338 @@ func TestForkRoleModelNilIntentGolden(t *testing.T) {
 	if string(got) != forkNilIntentGolden {
 		t.Fatalf("nil-intent fork bytes differ from the frozen capture:\n%s", got)
 	}
+}
+
+// roleIntentFixture is roleFixture plus an embedding role (for the
+// fallback kind rule) and an unknown member inside agent's options (for
+// the stated nested-unknown behavior, #739).
+const roleIntentFixture = `{
+  "providers": {
+    "local": {"base_url": "http://localhost:1", "api_format": "openai-compat",
+      "slot_discovery": true, "future_provider_field": true}
+  },
+  "models": {
+    "agent": {"name": "m1", "provider": "local", "type": "moe",
+      "description": "keep me", "parameters": "30B", "context_window": 32768,
+      "capabilities": ["chat", "stream"], "fallbacks": ["fast"],
+      "options": {"temperature": 0.2, "future_opt": 1}, "slots": 2,
+      "think_mode": "always", "think_tags": {"open": "<t>", "close": "</t>"},
+      "future_role_field": {"nested": [1, 2], "dup": 1, "dup": 2}},
+    "fast": {"name": "m2", "provider": "local", "type": "dense"},
+    "spare": {"name": "m3", "provider": "local", "type": "dense",
+      "stale_spare_field": true},
+    "emb": {"name": "e1", "provider": "local", "type": "embedding"}
+  },
+  "defaults": {"agent": "agent", "chat": "fast"}
+}`
+
+// intentOp is one of the three setters #739 extends, run with intent opts
+// on roleIntentFixture. target is the role the setter writes.
+type intentOp struct {
+	name, target string
+	run          func(d *Document, opts SetRoleModelOpts) error
+}
+
+func intentOps() []intentOp {
+	return []intentOp{
+		{"add", "new", func(d *Document, o SetRoleModelOpts) error {
+			return d.AddRoleModel("new", forkFacts(), o)
+		}},
+		{"set", "agent", func(d *Document, o SetRoleModelOpts) error {
+			_, err := d.SetRoleModel("agent", forkFacts(), o)
+			return err
+		}},
+		{"fork", "agent-m", func(d *Document, o SetRoleModelOpts) error {
+			return forkIntent(d, forkFacts(), o)
+		}},
+	}
+}
+
+// forkIntent forks agent to agent-m with o as the embedded options and the
+// drop confirmations agent needs, so the drop gate never refuses first.
+func forkIntent(d *Document, facts ModelFacts, o SetRoleModelOpts) error {
+	fo := forkOpts("slots", "think_tags")
+	o.ConfirmUnknown = true
+	fo.SetRoleModelOpts = o
+	return d.ForkRoleModel("agent", "agent-m", facts, fo)
+}
+
+// savedEntry saves d and returns the saved role entry decoded to its keys.
+func savedEntry(t *testing.T, d *Document, role string) map[string]json.RawMessage {
+	t.Helper()
+	path := d.Origin().Path
+	if err := d.SaveReplace(path, d.Revision()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(renderedModelEntries(t, data)[role], &fields); err != nil {
+		t.Fatal(err)
+	}
+	return fields
+}
+
+func optionKeys(t *testing.T, entry map[string]json.RawMessage) []string {
+	t.Helper()
+	raw, ok := entry["options"]
+	if !ok {
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// docSnapshot is the state a refused mutation must leave unchanged. The
+// render alone cannot see a leaked fork seed for a refused role, so the
+// raw bookkeeping maps are compared directly.
+type docSnapshot struct {
+	authored *Config
+	render   string
+	seeds    map[string]json.RawMessage
+	drops    map[string]struct{}
+}
+
+func snapshotDoc(t *testing.T, d *Document) docSnapshot {
+	t.Helper()
+	return docSnapshot{d.authored.clone(), renderToString(t, d),
+		maps.Clone(d.modelRawSeeds), maps.Clone(d.modelDrops)}
+}
+
+func (s docSnapshot) assertUnchanged(t *testing.T, d *Document) {
+	t.Helper()
+	if !reflect.DeepEqual(s.authored, d.authored) || s.render != renderToString(t, d) ||
+		!reflect.DeepEqual(s.seeds, d.modelRawSeeds) || !reflect.DeepEqual(s.drops, d.modelDrops) {
+		t.Fatal("refused mutation changed authored, rendered or raw bookkeeping state")
+	}
+}
+
+func TestRoleIntentOptsSetOnEveryOperation(t *testing.T) {
+	for _, op := range intentOps() {
+		t.Run(op.name, func(t *testing.T) {
+			d := loadTestDoc(t, roleIntentFixture)
+			err := op.run(d, SetRoleModelOpts{
+				ConfirmUnknown: true,
+				Description:    provider.Ptr("routed"),
+				Fallbacks:      provider.Ptr([]string{"spare"}),
+				Options:        provider.Ptr(SamplingOptions{TopP: provider.Ptr(0.9)}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := d.authored.Models[op.target]
+			if m.Description != "routed" || !slices.Equal(m.Fallbacks, []string{"spare"}) {
+				t.Fatalf("description/fallbacks not set: %+v", m)
+			}
+			if m.Options == nil || m.Options.TopP == nil || *m.Options.TopP != 0.9 ||
+				m.Options.Temperature != nil || m.Options.TopK != nil {
+				t.Fatalf("options not replaced: %+v", m.Options)
+			}
+		})
+	}
+}
+
+// D3: an emptied value clears, and the fork's raw seed (agent's entry,
+// which has all three) cannot bring the key back at save.
+func TestRoleIntentOptsEmptyClearsPublishedEntry(t *testing.T) {
+	d := loadTestDoc(t, roleIntentFixture)
+	agentBefore := append(json.RawMessage(nil),
+		renderedModelEntries(t, []byte(renderToString(t, d)))["agent"]...)
+	if err := forkIntent(d, forkFacts(), SetRoleModelOpts{
+		Description: provider.Ptr(""),
+		Fallbacks:   provider.Ptr([]string{}),
+		Options:     provider.Ptr(SamplingOptions{}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m := d.authored.Models["agent-m"]
+	if m.Description != "" || m.Fallbacks != nil || m.Options != nil {
+		t.Fatalf("authored not cleared to \"\", nil, nil: %+v", m)
+	}
+	entry := savedEntry(t, d, "agent-m")
+	for _, k := range []string{"description", "fallbacks", "options"} {
+		if _, ok := entry[k]; ok {
+			t.Fatalf("saved agent-m kept %q: %s", k, entry[k])
+		}
+	}
+	if _, ok := entry["future_role_field"]; !ok {
+		t.Fatal("saved agent-m lost the unknown sibling member")
+	}
+	data, err := os.ReadFile(d.Origin().Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := renderedModelEntries(t, data)["agent"]; !bytes.Equal(got, agentBefore) {
+		t.Fatalf("source entry changed:\n%s\nwant:\n%s", got, agentBefore)
+	}
+}
+
+// Stated behavior (A9): replacing options keeps unknown members of the raw
+// options object and drops known ones not set; clearing removes the whole
+// object; a clear is final only once saved.
+func TestRoleIntentOptsUnknownOptionMembers(t *testing.T) {
+	t.Run("replace", func(t *testing.T) {
+		d := loadTestDoc(t, roleIntentFixture)
+		if err := forkIntent(d, forkFacts(), SetRoleModelOpts{
+			Options: provider.Ptr(SamplingOptions{TopP: provider.Ptr(0.9)}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := optionKeys(t, savedEntry(t, d, "agent-m")); !slices.Equal(got, []string{"future_opt", "top_p"}) {
+			t.Fatalf("saved options keys = %v, want [future_opt top_p]", got)
+		}
+	})
+	t.Run("clear", func(t *testing.T) {
+		d := loadTestDoc(t, roleIntentFixture)
+		if err := forkIntent(d, forkFacts(), SetRoleModelOpts{
+			Options: provider.Ptr(SamplingOptions{}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := savedEntry(t, d, "agent-m")["options"]; ok {
+			t.Fatal("cleared options saved an options object")
+		}
+	})
+	t.Run("clear then set before save", func(t *testing.T) {
+		d := loadTestDoc(t, roleIntentFixture)
+		same := ModelFacts{Key: provider.ModelKey{Provider: "local", Model: "m1"}, Type: "moe"}
+		for _, so := range []SamplingOptions{{}, {TopP: provider.Ptr(0.9)}} {
+			if _, err := d.SetRoleModel("agent", same, SetRoleModelOpts{
+				ConfirmUnknown: true, Options: provider.Ptr(so),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := optionKeys(t, savedEntry(t, d, "agent")); !slices.Equal(got, []string{"future_opt", "top_p"}) {
+			t.Fatalf("saved options keys = %v, want [future_opt top_p]", got)
+		}
+	})
+}
+
+// D3: an options value with an explicit zero is kept, not treated as empty.
+func TestRoleIntentOptsExplicitZeroSurvives(t *testing.T) {
+	d := loadTestDoc(t, roleIntentFixture)
+	if err := forkIntent(d, forkFacts(), SetRoleModelOpts{
+		Options: provider.Ptr(SamplingOptions{Temperature: provider.Ptr(0.0), TopK: provider.Ptr(0)}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	savedEntry(t, d, "agent-m")
+	data, err := os.ReadFile(d.Origin().Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := loadTestDoc(t, string(data)).authored.Models["agent-m"].Options
+	if o == nil || o.Temperature == nil || *o.Temperature != 0 || o.TopK == nil || *o.TopK != 0 {
+		t.Fatalf("explicit zeros lost across save and reload: %+v", o)
+	}
+}
+
+func TestRoleIntentOptsDeepCopied(t *testing.T) {
+	d := loadTestDoc(t, roleIntentFixture)
+	fb := []string{"spare"}
+	so := SamplingOptions{Temperature: provider.Ptr(0.3), TopP: provider.Ptr(0.9), TopK: provider.Ptr(40)}
+	desc := "routed"
+	if err := forkIntent(d, forkFacts(), SetRoleModelOpts{
+		Description: &desc, Fallbacks: &fb, Options: &so,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fb[0] = "mutated"
+	*so.Temperature, *so.TopP, *so.TopK = 1.5, 0.1, 1
+	m := d.authored.Models["agent-m"]
+	if m.Fallbacks[0] != "spare" || *m.Options.Temperature != 0.3 ||
+		*m.Options.TopP != 0.9 || *m.Options.TopK != 40 {
+		t.Fatalf("authored state aliases the caller's values: %+v %+v", m.Fallbacks, *m.Options)
+	}
+}
+
+func TestRoleIntentOptsFallbackRefusals(t *testing.T) {
+	cases := []struct {
+		name, subject string
+		run           func(d *Document) error
+	}{
+		{"self", "agent-m", func(d *Document) error {
+			return forkIntent(d, forkFacts(), SetRoleModelOpts{Fallbacks: provider.Ptr([]string{"agent-m"})})
+		}},
+		{"unknown", "agent-m", func(d *Document) error {
+			return forkIntent(d, forkFacts(), SetRoleModelOpts{Fallbacks: provider.Ptr([]string{"nope"})})
+		}},
+		{"kind", "agent-m", func(d *Document) error {
+			return forkIntent(d, forkFacts(), SetRoleModelOpts{Fallbacks: provider.Ptr([]string{"emb"})})
+		}},
+		// The sorted cycle search starts at agent, though the setter edits fast.
+		{"cycle", "agent", func(d *Document) error {
+			_, err := d.SetRoleModel("fast",
+				ModelFacts{Key: provider.ModelKey{Provider: "local", Model: "m2"}, Type: "dense"},
+				SetRoleModelOpts{ConfirmUnknown: true, Fallbacks: provider.Ptr([]string{"agent"})})
+			return err
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := loadTestDoc(t, roleIntentFixture)
+			before := snapshotDoc(t, d)
+			assertDiag(t, c.run(d), CodeModelInvalid, SubjectRole, c.subject)
+			before.assertUnchanged(t, d)
+		})
+	}
+}
+
+// Review Focus 1 (A2): a value json.Marshal cannot encode must be refused
+// before mutateCommit's clone sees it, which would panic.
+func TestRoleIntentOptsInvalidSamplingRefused(t *testing.T) {
+	bad := []struct {
+		name string
+		so   SamplingOptions
+	}{
+		{"temperature NaN", SamplingOptions{Temperature: provider.Ptr(math.NaN())}},
+		{"temperature +Inf", SamplingOptions{Temperature: provider.Ptr(math.Inf(1))}},
+		{"top_p 0", SamplingOptions{TopP: provider.Ptr(0.0)}},
+		{"top_k -1", SamplingOptions{TopK: provider.Ptr(-1)}},
+	}
+	for _, op := range intentOps() {
+		for _, b := range bad {
+			t.Run(op.name+"/"+b.name, func(t *testing.T) {
+				d := loadTestDoc(t, roleIntentFixture)
+				before := snapshotDoc(t, d)
+				err := op.run(d, SetRoleModelOpts{ConfirmUnknown: true, Options: provider.Ptr(b.so)})
+				assertDiag(t, err, CodeModelInvalid, SubjectRole, op.target)
+				before.assertUnchanged(t, d)
+			})
+		}
+	}
+}
+
+// Review Focus 5 (A10): roles on one selector share sampling defaults, so
+// different non-nil options are a selector conflict; equal ones are fine.
+func TestRoleIntentOptsSameSelectorOptions(t *testing.T) {
+	same := ModelFacts{Key: provider.ModelKey{Provider: "local", Model: "m1"}, Type: "moe"}
+	t.Run("different", func(t *testing.T) {
+		d := loadTestDoc(t, roleIntentFixture)
+		before := snapshotDoc(t, d)
+		err := forkIntent(d, same, SetRoleModelOpts{
+			Options: provider.Ptr(SamplingOptions{TopP: provider.Ptr(0.9)}),
+		})
+		assertDiag(t, err, CodeSelectorConflict, SubjectRole, "agent")
+		before.assertUnchanged(t, d)
+	})
+	t.Run("equal", func(t *testing.T) {
+		d := loadTestDoc(t, roleIntentFixture)
+		if err := forkIntent(d, same, SetRoleModelOpts{
+			Options: provider.Ptr(SamplingOptions{Temperature: provider.Ptr(0.2)}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

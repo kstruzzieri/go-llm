@@ -1,0 +1,12 @@
+### Added — Set a role's description, fallbacks and sampling options when creating, retargeting or forking it (#739)
+
+A host that forks a shared role onto a different model no longer has to keep the old model's note, sampling options and fallback chain. `config.SetRoleModelOpts` gains three optional fields, `Description *string`, `Fallbacks *[]string` and `Options *SamplingOptions`, which `AddRoleModel`, `SetRoleModel` and `ForkRoleModel` (through `ForkRoleModelOpts`) apply.
+
+- `nil` keeps today's behavior: zero on create, kept on retarget, copied from the source on fork. A fork with all three `nil` saves the same bytes as before.
+- A non-nil value replaces the role's value and is deep-copied. An empty value (`""`, an empty list, `SamplingOptions{}`) clears it, so the saved entry has no `description`, `fallbacks` or `options` key. An options value with any field set, including an explicit `temperature: 0`, is kept.
+- Fallbacks are validated as in `models.json` (known role, no self-reference, no cycle, compatible kind) and options likewise (finite `temperature` of at least 0, `0 < top_p <= 1`, `top_k` of at least 0). A refusal is `model_invalid` with the role as subject and leaves the document unchanged; a NaN or infinite value is refused, not a panic. Roles sharing one provider/model must have equal options, so different options there are `selector_conflict`.
+- Replacing `options` keeps members of the saved `options` object that this version does not know (written by a newer go-llm) and drops known ones the new value does not set. Clearing `options` and saving removes the object.
+
+#### Upgrading
+
+- A positional (unkeyed) `SetRoleModelOpts{...}` literal no longer compiles; use field names.

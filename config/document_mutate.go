@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -106,6 +107,18 @@ type SetRoleModelOpts struct {
 	Capabilities []string
 	ThinkMode    string
 	ThinkTags    *ThinkTagsConfig
+	// Description, Fallbacks and Options are role-level intent. nil keeps
+	// today's behavior: zero on AddRoleModel, kept on SetRoleModel, copied
+	// from the source on ForkRoleModel. Non-nil replaces the value,
+	// deep-copied; an empty value clears it (stored as "", nil, nil). Unlike
+	// Capabilities, absence never clears. Options are validated as
+	// models.json options are, and fallbacks by the finalize gate (known
+	// roles, no self-reference, no cycle, compatible kind); both refusals
+	// are model_invalid. Roles sharing one provider/model must have equal
+	// non-nil Options (selector_conflict otherwise).
+	Description *string
+	Fallbacks   *[]string
+	Options     *SamplingOptions
 }
 
 // SetRoleModelResult reports non-fatal outcomes. Zero value on any error.
@@ -213,7 +226,26 @@ func gateRoleEligibility(a *Config, op, role string, facts ModelFacts, opts SetR
 
 // applyRoleOverridesFromOpts installs the deep-copied re-assertions per the
 // cleared-unless-re-asserted preservation table; Slots is always cleared.
-func applyRoleOverridesFromOpts(m *ModelConfig, opts SetRoleModelOpts) {
+// The role-level intent fields replace only when non-nil (#739). Options
+// are validated before m changes: mutateCommit clones the authored config
+// (a JSON round trip) before finalize, and that clone panics on NaN or
+// infinity, so a bad value must be refused here as NewDocument does.
+func applyRoleOverridesFromOpts(role string, m *ModelConfig, opts SetRoleModelOpts) error {
+	if err := validateSamplingOptions(role, opts.Options); err != nil {
+		return err
+	}
+	if opts.Description != nil {
+		m.Description = *opts.Description
+	}
+	if opts.Fallbacks != nil {
+		m.Fallbacks = nil
+		if len(*opts.Fallbacks) > 0 {
+			m.Fallbacks = slices.Clone(*opts.Fallbacks)
+		}
+	}
+	if opts.Options != nil {
+		m.Options = cloneSamplingOptions(*opts.Options)
+	}
 	if len(opts.Capabilities) > 0 {
 		m.Capabilities = append([]string(nil), opts.Capabilities...)
 	} else {
@@ -227,10 +259,32 @@ func applyRoleOverridesFromOpts(m *ModelConfig, opts SetRoleModelOpts) {
 		m.ThinkTags = nil
 	}
 	m.Slots = 0
+	return nil
+}
+
+// cloneSamplingOptions deep-copies so with fresh pointees; the zero value
+// (no field set) becomes nil, so the saved entry has no options key. An
+// explicit zero such as temperature 0 is a set field and is kept.
+func cloneSamplingOptions(so SamplingOptions) *SamplingOptions {
+	if so == (SamplingOptions{}) {
+		return nil
+	}
+	var out SamplingOptions
+	if so.Temperature != nil {
+		out.Temperature = provider.Ptr(*so.Temperature)
+	}
+	if so.TopP != nil {
+		out.TopP = provider.Ptr(*so.TopP)
+	}
+	if so.TopK != nil {
+		out.TopK = provider.Ptr(*so.TopK)
+	}
+	return &out
 }
 
 // SetRoleModel points role at a different provider/model. Preservation:
-// Fallbacks/Description/Options preserved (role-level intent); identity and
+// Fallbacks/Description/Options preserved (role-level intent) unless opts
+// sets them (non-nil replaces, an empty value clears; #739); identity and
 // capacity replaced from facts (empty = unknown, never stale);
 // Capabilities, ThinkMode, ThinkTags CLEARED unless re-asserted; Slots
 // CLEARED unconditionally; QualityCtxCeiling and Price CLEARED only when the
@@ -287,7 +341,9 @@ func (d *Document) SetRoleModel(role string, facts ModelFacts, opts SetRoleModel
 			m.Price = nil           // a price belongs to one model; never carried to another
 		}
 		m.Dimensions = facts.Dimensions
-		applyRoleOverridesFromOpts(&m, opts)
+		if err := applyRoleOverridesFromOpts(role, &m, opts); err != nil {
+			return err
+		}
 		a.Models[role] = m
 		res = drops
 		return nil
