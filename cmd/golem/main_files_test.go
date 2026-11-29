@@ -20,6 +20,9 @@ import (
 // data directory is read. It waits for the child and returns its exit code.
 func runGolemMainFiles(t *testing.T, stdin, stdout, stderr *os.File, env []string, args ...string) (exit int) {
 	t.Helper()
+	if stdin == nil || stdout == nil || stderr == nil {
+		t.Fatal("runGolemMainFiles: stdin, stdout and stderr must all be non-nil (a nil file reaches the child as a closed descriptor)")
+	}
 	raw, err := json.Marshal(args)
 	if err != nil {
 		t.Fatal(err)
@@ -57,14 +60,12 @@ var runIDField857 = regexp.MustCompile(`"runId":"([^"]*)"`)
 // normalize857 replaces the dynamic values a test created itself (subs maps an
 // exact value to a fixed token such as <ROOT>, <PORT> or <CFG>) and every
 // run ID, wherever that exact value appears (a messageId prefix included), with
-// <RUN>. The messageId step suffix and every other field stay as emitted.
+// <RUN>. A second, different run ID stays raw. The messageId step suffix and every other field stay as emitted.
 func normalize857(b []byte, subs map[string]string) []byte {
 	out := string(b)
-	var ids []string
-	for _, m := range runIDField857.FindAllStringSubmatch(out, -1) {
-		if m[1] != "" {
-			ids = append(ids, m[1])
-		}
+	runID := ""
+	if m := runIDField857.FindStringSubmatch(out); m != nil {
+		runID = m[1]
 	}
 	keys := make([]string, 0, len(subs))
 	for k := range subs {
@@ -79,8 +80,8 @@ func normalize857(b []byte, subs map[string]string) []byte {
 			out = strings.ReplaceAll(out, k, subs[k])
 		}
 	}
-	for _, id := range ids {
-		out = strings.ReplaceAll(out, id, "<RUN>")
+	if runID != "" {
+		out = strings.ReplaceAll(out, runID, "<RUN>")
 	}
 	return []byte(out)
 }

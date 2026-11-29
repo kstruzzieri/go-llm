@@ -184,7 +184,11 @@ func TestMachineBytes857_PreRunRecords(t *testing.T) {
 			build: func(t *testing.T) ([]string, map[string]string, func(*testing.T)) {
 				m := newMock857(t, "agent-model")
 				cfg := cfg857(t, prov857("local", m.URL), model857("agent", "agent-model", "local", weak857), `"agent":"agent"`)
-				return headless857(t, cfg, "-no-cap-probe"), m.subs(), nil
+				return headless857(t, cfg, "-no-cap-probe"), m.subs(), func(t *testing.T) {
+					if m.lists.Load() == 0 {
+						t.Error("the mock never received the listing request")
+					}
+				}
 			},
 			wantExit: 2,
 		},
@@ -193,7 +197,11 @@ func TestMachineBytes857_PreRunRecords(t *testing.T) {
 			build: func(t *testing.T) ([]string, map[string]string, func(*testing.T)) {
 				m := newMock857(t, "m1", "m2")
 				cfg := cfg857(t, prov857("local", m.URL), model857("r1", "m1", "local", "")+","+model857("r2", "m2", "local", ""), ``)
-				return headless857(t, cfg, "-no-cap-probe"), m.subs(), nil
+				return headless857(t, cfg, "-no-cap-probe"), m.subs(), func(t *testing.T) {
+					if m.lists.Load() == 0 {
+						t.Error("the mock never received the listing request")
+					}
+				}
 			},
 			wantExit: 2,
 		},
@@ -281,7 +289,11 @@ func TestMachineBytes857_PreRunRecords(t *testing.T) {
 			build: func(t *testing.T) ([]string, map[string]string, func(*testing.T)) {
 				m := newMock857(t, "agent-model")
 				cfg := cfg857(t, prov857("local", m.URL), model857("agent", "agent-model", "local", full857), `"agent":"agent"`)
-				return headless857(t, cfg, "-no-cap-probe", "-base-url", "http://127.0.0.1:1/?k=x"), m.subs(), nil
+				return headless857(t, cfg, "-no-cap-probe", "-base-url", "http://127.0.0.1:1/?k=x"), m.subs(), func(t *testing.T) {
+					if n := m.lists.Load() + m.probes.Load() + m.turns.Load(); n != 0 {
+						t.Errorf("the mock was contacted %d times; a rejected -base-url must stop first", n)
+					}
+				}
 			},
 			wantExit: 2,
 		},
@@ -459,12 +471,22 @@ func (r res857) ResolveToolCall(_ context.Context, key provider.ModelKey) (finge
 	return r.states[key], nil
 }
 
+// notFound857 reproduces the registry's absent-model error: its text and its
+// match with provider.ErrModelNotFound.
+type notFound857 struct{ key provider.ModelKey }
+
+func (e notFound857) Error() string {
+	return fmt.Sprintf("model %q not found on %q", e.key.Model, e.key.Provider)
+}
+func (notFound857) Unwrap() error { return provider.ErrModelNotFound }
+
 // TestPreflightWarningsSlice857 pins the ordered warnings slice, the error
 // text, and every call the preflight makes, for a chain that mixes a missing
 // fallback, an inconclusive check, a used-up allowance and a bare selector
 // served by two providers.
 func TestPreflightWarningsSlice857(t *testing.T) {
 	var calls []string
+	down := provider.ModelKey{Provider: "p", Model: "down"}
 	missing := provider.ModelKey{Provider: "p", Model: "missing"}
 	inconc := provider.ModelKey{Provider: "p", Model: "inconc"}
 	spent := provider.ModelKey{Provider: "p", Model: "spent"}
@@ -472,7 +494,7 @@ func TestPreflightWarningsSlice857(t *testing.T) {
 	bareQ := provider.ModelKey{Provider: "q", Model: "bare"}
 	reg := reg857{
 		calls:   &calls,
-		lookups: map[provider.ModelKey]error{missing: connStatusErr{code: 503}},
+		lookups: map[provider.ModelKey]error{down: connStatusErr{code: 503}, missing: notFound857{missing}},
 		any:     map[string][]provider.ModelKey{"bare": {bareP, bareQ}},
 	}
 	resolver := res857{
@@ -487,10 +509,11 @@ func TestPreflightWarningsSlice857(t *testing.T) {
 	endpoints := fixedEndpoints(map[string]preflightEndpoint{
 		"p": {BaseURL: "http://127.0.0.1:1", ModelsPath: "/v1/models"},
 	})
-	warns, err := preflightToolCapable(t.Context(), reg, []string{"p/missing", "p/inconc", "p/spent", "bare"}, "agent", endpoints, resolver)
+	warns, err := preflightToolCapable(t.Context(), reg, []string{"p/down", "p/missing", "p/inconc", "p/spent", "bare"}, "agent", endpoints, resolver)
 
 	wantWarns := []string{
-		`agent fallback "p/missing": cannot reach provider "p" at "http://127.0.0.1:1" (GET /v1/models -> 503 Service Unavailable); check server/base_url`,
+		`agent fallback "p/down": cannot reach provider "p" at "http://127.0.0.1:1" (GET /v1/models -> 503 Service Unavailable); check server/base_url`,
+		`agent fallback "p/missing": provider lookup failed: "model \"missing\" not found on \"p\""`,
 		`agent fallback "p/inconc": tool-capability check was inconclusive; golem models -probe-all checks the configured agent chain, or declare capabilities to override: if it supports function calling, add "capabilities": ["chat","generate","stream","tool_call"] to the model entry for "p/inconc" in models.json`,
 		`agent fallback "p/spent": tool capability unknown: the automatic capability checks for this run are used up; the next golem run has a fresh allowance, and golem models -probe-all checks the configured agent chain`,
 		`agent fallback "bare": tool-capability check was inconclusive; golem models -probe-all checks the configured agent chain, or declare capabilities to override: if it supports function calling, add "capabilities": ["chat","generate","stream","tool_call"] to the model entry for "bare" in models.json`,
@@ -506,6 +529,7 @@ func TestPreflightWarningsSlice857(t *testing.T) {
 		t.Error("a chain that depended on the provider was marked a capability error")
 	}
 	wantCalls := []string{
+		"Lookup p/down",
 		"Lookup p/missing",
 		"Lookup p/inconc", "ResolveToolCall p/inconc",
 		"Lookup p/spent", "ResolveToolCall p/spent",
