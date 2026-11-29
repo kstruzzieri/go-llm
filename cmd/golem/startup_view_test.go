@@ -151,15 +151,46 @@ func TestAttentionWidths(t *testing.T) {
 				{headline: []textPart{plain(h)}, reason: h, consequence: h, fix: []textPart{plain(h)}},
 				{headline: []textPart{plain(h)}},
 			}
-			for _, l := range strings.Split(renderCommandResponse(consoleStyle{false, eff}, "golem: ", h, es, false, false), "\n") {
-				// The summary line is not wrapped; skip it.
-				if strings.HasPrefix(l, "golem: ") {
-					continue
+			lines := strings.Split(renderCommandResponse(consoleStyle{false, eff}, "golem: ", h, es, false, false), "\n")
+			if len(lines) < 6 {
+				t.Fatalf("width %d: only %d lines for %q", eff, len(lines), h)
+			}
+			joined := strings.Join(strings.Fields(strings.Join(lines, " ")), " ")
+			for _, word := range strings.Fields(h) {
+				if !strings.Contains(joined, word) {
+					t.Errorf("width %d: word %q lost", eff, word)
 				}
+			}
+			for _, l := range lines {
 				if displayCols(l) > eff {
 					t.Errorf("width %d: line %d cols: %q", eff, displayCols(l), l)
 				}
 			}
+		}
+	}
+}
+
+// A keep part is held whole at every kind of space, and its bytes survive.
+func TestAttentionKeepPartsStayWhole(t *testing.T) {
+	cmd := "golem models -probe-all"
+	nb := "model\u00a0name"
+	ideo := "path\u3000dir/file"
+	// "   Fix: " (8) + "aaaa bbbb cccc " (15) + "golem models" (12) fits in 40
+	// columns, so only keep stops the command splitting before "-probe-all".
+	es := []attentionEntry{{
+		headline: []textPart{plain("h")},
+		fix:      []textPart{plain("aaaa bbbb cccc "), keep(cmd), plain(" and "), keep(nb), plain(" and aaaa bbbb cccc dddd "), keep(ideo)},
+	}}
+	got := renderCommandResponse(consoleStyle{false, 40}, "l: ", "s", es, false, false)
+	for _, k := range []string{cmd, nb, ideo} {
+		var n int
+		for _, l := range strings.Split(got, "\n") {
+			if strings.Contains(l, k) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("keep %q not intact on exactly one line (%d) in:\n%s", k, n, got)
 		}
 	}
 }

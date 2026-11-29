@@ -10,7 +10,7 @@ const sgrGreenBold = "1;32"
 
 // keepSpace stands in for a space inside a keep part while tokenizing.
 // displayField escapes U+FFFF, so cleaned text never contains it.
-const keepSpace = "￿"
+const keepSpace = "\uffff"
 
 // textPart is a piece of a line. A keep part (a URL, digest, path, selector
 // or copyable command) is never split across lines.
@@ -36,7 +36,7 @@ func wrapParts(parts []textPart, width int, first, cont string) []string {
 	}
 	line, lines := first, []string(nil)
 	empty := true
-	for _, tok := range strings.Fields(sb.String()) {
+	for _, tok := range strings.FieldsFunc(sb.String(), func(r rune) bool { return r == ' ' }) {
 		tok = strings.ReplaceAll(tok, keepSpace, " ")
 		if !empty && displayCols(line)+1+displayCols(tok) > width {
 			lines = append(lines, line)
@@ -70,7 +70,7 @@ func renderCommandResponse(style consoleStyle, lead, summary string, entries []a
 	var out []string
 	numbered := len(entries) > 1
 	if numbered || alwaysSummary {
-		out = append(out, lead+summary)
+		out = append(out, wrapParts([]textPart{plain(lead + summary)}, style.width, "", base)...)
 	}
 	for i, e := range entries {
 		first, ind, num := lead, base, ""
