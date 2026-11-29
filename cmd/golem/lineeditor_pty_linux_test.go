@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/recipe"
 	"golang.org/x/sys/unix"
 )
 
@@ -751,4 +752,88 @@ func TestConsentNotShownDiscardsTypedAhead(t *testing.T) {
 		t.Fatalf("golem did not exit\nstderr:\n%s", readRunTestFile(t, stderr))
 	}
 	checkQueueEmpty(t, p)
+}
+
+// TestRecipeStyleMeasuresStdout: recipe output goes through the renderer's
+// raw writer, which is not a file, so the entry is styled from the session's
+// stdout file. With that a 50-column terminal, the entry wraps at 50 and is
+// painted; measured on the writer it would be plain at 80 columns.
+func TestRecipeStyleMeasuresStdout(t *testing.T) {
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "")
+	// Under $HOME, so the repair's path is short enough to fit 50 columns; a
+	// longer one would stand alone on its own line, wider than the terminal.
+	fx := newModelSwitchFixture(t, "").underHome(t)
+	fx.addRoles(t, `"swapfb": {"name": "alt-model", "provider": "alt", "type": "dense", "context_window": 16384, "think_mode": "none", "capabilities": ["chat", "generate", "stream", "tool_call"], "fallbacks": ["weak"]}`)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		p := openPTY(t)
+		if err := unix.IoctlSetWinsize(int(p.slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 24, Col: 50}); err != nil {
+			t.Fatalf("TIOCSWINSZ: %v", err)
+		}
+		sess.stdoutFile, sess.noColor = p.slave, false
+		installModelRecipe(sess, &recipe.ModelHint{Role: "swapfb"})
+		var out strings.Builder
+		if err := runREPL(t.Context(), newCountingSource(sess, "/review project\n"), &out, nil, sess); err != nil {
+			t.Fatal(err)
+		}
+		got := out.String()
+		i := strings.Index(got, "recipes: model hint swapfb:")
+		j := strings.Index(got, "alt answer")
+		if i < 0 || j < i {
+			t.Fatalf("no entry before the recipe's answer:\n%q", got)
+		}
+		entry := got[i:j]
+		if !strings.Contains(entry, "\x1b[1;32mFix:\x1b[0m") {
+			t.Errorf("the entry is not painted:\n%q", entry)
+		}
+		if !strings.HasPrefix(entry, "recipes: model hint swapfb: primary/weak-model\n") {
+			t.Errorf("the headline does not wrap at the terminal's 50 columns:\n%q", entry)
+		}
+		for _, line := range strings.Split(strings.TrimRight(sgr.ReplaceAllString(entry, ""), "\n"), "\n") {
+			if displayCols(line) > 50 {
+				t.Errorf("line wider than the terminal: %q", line)
+			}
+		}
+	})
+}
+
+// TestRecipeConsentNotShownDiscardsTypedAhead is TestConsentNotShownDiscards
+// TypedAhead for a recipe hint: the hint's consent section cannot be shown
+// (stdout is /dev/full), so the REPL ends, run discards "y" and "hello" from
+// the terminal, and no goal runs.
+func TestRecipeConsentNotShownDiscardsTypedAhead(t *testing.T) {
+	fx := newModelSwitchFixture(t, remoteModelURL)
+	dir := t.TempDir()
+	r := reviewRecipe()
+	r.ModelHint = &recipe.ModelHint{Role: "cloudrole"}
+	writeRecipe(t, dir, "review.recipe.json", r)
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open /dev/full: %v", err)
+	}
+	t.Cleanup(func() { _ = full.Close() })
+	p := openPTY(t)
+	seen := drainMaster(p)
+	_, _, stderr := runTestFiles(t)
+
+	typeAhead(t, p, seen, "/review project\ny\nhello\n", "hello\r\n")
+	done := make(chan error, 1)
+	go func() {
+		done <- run(replArgs(fx.configPath, t.TempDir()), p.slave, full, stderr, runHooks{
+			afterSessionReady: func(s *replSession) error { s.commandsDir = dir; return nil },
+		})
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errConsentNotShown) || !errors.Is(err, errRecipeHintRefused) {
+			t.Fatalf("run = %v, want errConsentNotShown and errRecipeHintRefused\nstderr:\n%s", err, readRunTestFile(t, stderr))
+		}
+	case <-time.After(20 * time.Second):
+		p.close()
+		t.Fatalf("golem did not exit\nstderr:\n%s", readRunTestFile(t, stderr))
+	}
+	checkQueueEmpty(t, p)
+	if fx.primary.chats.Load() != 0 || fx.alt.chats.Load() != 0 {
+		t.Error("a goal ran")
+	}
 }

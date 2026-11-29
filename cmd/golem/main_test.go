@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -2292,4 +2294,296 @@ func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
 	if !slices.Contains(got, `workspace: /r\x1b]0;owned\a next`) {
 		t.Errorf("startup notices = %q, want the escapes shown as text", got)
 	}
+}
+
+// runMainOutputs runs the real main with null stdin, as run857 does, and
+// returns the exit code, stdout and stderr.
+func runMainOutputs(t *testing.T, args ...string) (exit int, stdout, stderr string) {
+	t.Helper()
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	_, out, errOut := runTestFiles(t)
+	exit = runGolemMainFiles(t, in, out, errOut, nil, args...)
+	return exit, readRunTestFile(t, out), readRunTestFile(t, errOut)
+}
+
+// fatalFrom is main's fatal rendering in stderr: from its summary line on.
+func fatalFrom(t *testing.T, stderr, summary string) string {
+	t.Helper()
+	i := strings.Index(stderr, "golem: "+summary+"\n")
+	if i < 0 {
+		t.Fatalf("stderr has no fatal summary %q:\n%s", summary, stderr)
+	}
+	return stderr[i:]
+}
+
+// flat collapses every run of whitespace, so wrapped text compares as one line.
+func flat(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// fallbacks857 gives a model857 role a fallback list.
+func fallbacks857(role string, names ...string) string {
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = fmt.Sprintf("%q", n)
+	}
+	return strings.Replace(role, `"type":"dense"`, `"type":"dense","fallbacks":[`+strings.Join(q, ",")+`]`, 1)
+}
+
+// TestFatalPreflightRenderedOnce pins main's fatal line for a failed agent
+// chain: one summary, then each entry numbered and worded for a startup
+// failure, with none of the frozen machine message on stderr, while the
+// machine output keeps Task 0's golden (exit 2, no record).
+func TestFatalPreflightRenderedOnce(t *testing.T) {
+	m := newMock857(t, "agent-model", "fb-model")
+	cfg := cfg857(t, prov857("local", m.URL),
+		fallbacks857(model857("agent", "agent-model", "local", weak857), "fb")+","+model857("fb", "fb-model", "local", weak857), `"agent":"agent"`)
+	for _, format := range machineFormats857 {
+		t.Run(format, func(t *testing.T) {
+			exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", format)...)
+			if exit != 2 || stdout != "" {
+				t.Errorf("exit = %d, stdout = %q; want Task 0's capability-gap golden: exit 2, no record", exit, stdout)
+			}
+			const summary = "the agent chain failed its tool-capability check"
+			if n := strings.Count(stderr, summary); n != 1 {
+				t.Errorf("summary printed %d times, want once:\n%s", n, stderr)
+			}
+			part := fatalFrom(t, stderr, summary)
+			if !strings.HasPrefix(part, "golem: "+summary+"\n   1  local/agent-model (primary) is not declared with chat,") {
+				t.Errorf("the first entry does not follow the summary, numbered:\n%s", part)
+			}
+			if !strings.Contains(part, "\n   2  local/fb-model (fallback 1) is not declared with chat,") {
+				t.Errorf("the second entry is not numbered with its position:\n%s", part)
+			}
+			if n := strings.Count(part, "\n      Golem does not start.\n"); n != 2 {
+				t.Errorf("%d entries say Golem does not start, want 2:\n%s", n, part)
+			}
+			for _, legacy := range []string{"agent fallback", "tool-capability preflight failed:"} {
+				if strings.Contains(stderr, legacy) {
+					t.Errorf("stderr carries the machine text %q:\n%s", legacy, stderr)
+				}
+			}
+		})
+	}
+}
+
+// TestFatalDispatchSingleEntry pins a one-entry -dispatch-role failure: the
+// dispatch summary, then the entry unnumbered and with no position.
+func TestFatalDispatchSingleEntry(t *testing.T) {
+	m := newMock857(t, "agent-model", "dispatch-model")
+	cfg := cfg857(t, prov857("local", m.URL),
+		model857("agent", "agent-model", "local", full857)+","+model857("analysis", "dispatch-model", "local", weak857),
+		`"agent":"agent","analysis":"analysis"`)
+	exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-dispatch", "-dispatch-role", "analysis", "-output-format", "json")...)
+	if exit != 2 || stdout != "" {
+		t.Errorf("exit = %d, stdout = %q; want exit 2 and no record", exit, stdout)
+	}
+	const summary = "the dispatch chain failed its tool-capability check"
+	part := fatalFrom(t, stderr, summary)
+	want := "golem: " + summary + "\n" +
+		"   local/dispatch-model is not declared with chat, stream and tool_call\n" +
+		"   Golem does not start.\n" +
+		"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for\n" +
+		"        local/dispatch-model in"
+	if !strings.HasPrefix(part, want) || flat(part[len(want):]) != flat(cfg+", then restart golem (see docs/golem.md, Capability checks)") {
+		t.Errorf("fatal rendering =\n%s\nwant\n%s %s, then restart golem ...", part, want, cfg)
+	}
+}
+
+// recommend857 is a config with two undeclared models and no defaults, so
+// golem recommends and, under -no-cap-probe, confirms nothing.
+func recommend857(t *testing.T) string {
+	t.Helper()
+	m := newMock857(t, "m1", "m2")
+	return cfg857(t, prov857("local", m.URL), model857("r1", "m1", "local", "")+","+model857("r2", "m2", "local", ""), ``)
+}
+
+// TestFatalRecommendationThroughMain pins a recommendation that found
+// nothing: its summary and the defaults.agent repair naming the loaded config.
+func TestFatalRecommendationThroughMain(t *testing.T) {
+	cfg := recommend857(t)
+	exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", "json")...)
+	if exit != 2 || stdout != "" {
+		t.Errorf("exit = %d, stdout = %q; want exit 2 and no record", exit, stdout)
+	}
+	const summary = "model recommendation found no model that calls tools"
+	part := fatalFrom(t, stderr, summary)
+	if !strings.HasPrefix(part, "golem: "+summary+"\n   no recommended model could be confirmed to call tools\n   Golem does not start.\n   Fix: set defaults.agent in") {
+		t.Errorf("layout:\n%s", part)
+	}
+	if got, want := flat(part), flat("golem: "+summary+" no recommended model could be confirmed to call tools Golem does not start. Fix: set defaults.agent in "+cfg+" to a role whose model calls tools"); got != want {
+		t.Errorf("fatal rendering =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestFatalPreflightKeepsLegacyWarnings pins a backend warning folded into a
+// fatal preflight: today's "golem: <warning>" line, then the summary.
+func TestFatalPreflightKeepsLegacyWarnings(t *testing.T) {
+	cfg := recommend857(t)
+	_, _, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-base-url", "http://127.0.0.1:1", "-output-format", "json")...)
+	want := "golem: -base-url ignored: no openai-compat agent provider to apply it to (no applicable agent route, unresolvable, or primary model's provider is not openai-compat)\n" +
+		"golem: model recommendation found no model that calls tools\n   no recommended model"
+	if !strings.Contains(stderr, want) {
+		t.Errorf("stderr =\n%s\nwant it to contain\n%s", stderr, want)
+	}
+}
+
+// markerServer answers every request 500 with reason phrase MARKREASON and
+// body MARKBODY, and counts the requests.
+func markerServer(t *testing.T) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 500 MARKREASON\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nMARKBODY")
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// portSubs maps srv's loopback address to the <PORT> token, as mock857.subs.
+func portSubs(srv *httptest.Server) map[string]string {
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	return map[string]string{"127.0.0.1:" + port: "127.0.0.1:<PORT>"}
+}
+
+// markCfg writes a config into a directory named MARKCFG and returns its path.
+func markCfg(t *testing.T, body string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "MARKCFG")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestSafeTextMarkers pins section 9 at the converted writers: a listing that
+// answers 500 with its own reason phrase and body reaches main's fatal
+// rendering and a /model set response as the numeric status only, while the
+// repair names the config golem loaded and the machine record is Task 0's.
+func TestSafeTextMarkers(t *testing.T) {
+	t.Run("main", func(t *testing.T) {
+		srv, hits := markerServer(t)
+		cfg := markCfg(t, `{"providers":{`+prov857("local", srv.URL)+`},"models":{`+model857("agent", "agent-model", "local", full857)+`},"defaults":{"agent":"agent"}}`)
+		exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", "json")...)
+		if hits.Load() == 0 {
+			t.Fatal("the marker server was never reached")
+		}
+		if exit != 1 {
+			t.Errorf("exit = %d, want 1", exit)
+		}
+		const wantMsg = "golem: tool-capability preflight failed:\nagent fallback \"local/agent-model\": cannot reach provider \"local\" at \"http://127.0.0.1:<PORT>\" (GET /v1/models -> 500 Internal Server Error); check server/base_url"
+		if msg := recordMessage857(t, string(normalize857([]byte(stdout), portSubs(srv)))); msg != wantMsg {
+			t.Errorf("decoded message =\n%q\nwant Task 0's\n%q", msg, wantMsg)
+		}
+		part := fatalFrom(t, stderr, "the agent chain failed its tool-capability check")
+		for _, marker := range []string{"MARKBODY", "MARKREASON"} {
+			if strings.Contains(part, marker) {
+				t.Errorf("the fatal rendering carries %s:\n%s", marker, part)
+			}
+		}
+		if !strings.Contains(part, "MARKCFG") || !strings.Contains(part, "HTTP 500") {
+			t.Errorf("the fatal rendering does not name the status and the loaded config:\n%s", part)
+		}
+	})
+	t.Run("model set", func(t *testing.T) {
+		srv, hits := markerServer(t)
+		fx := newModelSwitchFixture(t, "")
+		fx.configPath = markCfg(t, fmt.Sprintf(`{"providers": {
+    "primary": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"},
+    "bad": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"}},
+  "models": {
+    "agent": {"name": "agent-model", "provider": "primary", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream", "tool_call"]},
+    "badrole": {"name": "bad-model", "provider": "bad", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream", "tool_call"]}},
+  "defaults": {"agent": "agent"}}`, fx.primary.url, srv.URL))
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			got := slash(t, sess, "/model set badrole")
+			if hits.Load() == 0 {
+				t.Fatal("the marker server was never reached")
+			}
+			if !strings.HasPrefix(flat(got), "model unchanged: bad answered the model list (GET /v1/models) request with HTTP 500 Golem keeps the current model. Fix:") {
+				t.Errorf("/model set badrole =\n%s", got)
+			}
+			for _, marker := range []string{"MARKBODY", "MARKREASON"} {
+				if strings.Contains(got, marker) {
+					t.Errorf("the response carries %s:\n%s", marker, got)
+				}
+			}
+			if !strings.Contains(got, "MARKCFG") {
+				t.Errorf("the repair does not name the loaded config:\n%s", got)
+			}
+		})
+	})
+}
+
+// TestProbePathMarkers is the probe path: a good listing, then a tool check
+// answering 500 with body MARKBODY. Neither converted writer shows the body,
+// and the machine record is Task 0's probe-path pin.
+func TestProbePathMarkers(t *testing.T) {
+	t.Run("main", func(t *testing.T) {
+		m := newMock857(t, "agent-model")
+		m.probe = func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "MARKBODY", http.StatusInternalServerError)
+		}
+		cfg := cfg857(t, prov857("local", m.URL), model857("agent", "agent-model", "local", ""), `"agent":"agent"`)
+		exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-output-format", "json")...)
+		if m.probes.Load() == 0 {
+			t.Fatal("the mock never received the capability check")
+		}
+		if exit != 1 {
+			t.Errorf("exit = %d, want 1", exit)
+		}
+		const wantMsg = "golem: tool-capability preflight failed:\nagent fallback \"local/agent-model\": tool-capability probe failed: \"fingerprint: openaicompat chat-stream-tools probe \\\"agent-model\\\": provider: openaicompat: chat stream: openaicompat: 500 Internal Server Error: MARKBODY\"; if it supports function calling, add \"capabilities\": [\"chat\",\"generate\",\"stream\",\"tool_call\"] to the model entry for \"local/agent-model\" in models.json"
+		if msg := recordMessage857(t, string(normalize857([]byte(stdout), m.subs()))); msg != wantMsg {
+			t.Errorf("decoded message =\n%q\nwant Task 0's\n%q", msg, wantMsg)
+		}
+		part := fatalFrom(t, stderr, "the agent chain failed its tool-capability check")
+		if strings.Contains(part, "MARKBODY") || !strings.Contains(part, "local/agent-model's tool-call check failed") {
+			t.Errorf("the fatal rendering:\n%s", part)
+		}
+	})
+	t.Run("model set", func(t *testing.T) {
+		srv := newMCServer(t)
+		srv.ids = []string{"a", "b"}
+		srv.reply = func(w http.ResponseWriter, _ *http.Request, model string, _ int) {
+			if model == "b" {
+				http.Error(w, "MARKBODY", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, mcCalled)
+		}
+		e := newMCEnv(t, fmt.Sprintf(`{"providers": {"lc": {"base_url": %q, "api_format": "openai-compat"}},
+  "models": {"r0": {"name": "a", "provider": "lc", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream", "tool_call"]},
+    "rb": {"name": "b", "provider": "lc", "type": "dense", "context_window": 32768}},
+  "defaults": {"agent": "r0"}}`, srv.URL))
+		var got string
+		stderr, err := autoRun(t, e, nil, func(sess *replSession) error {
+			var out strings.Builder
+			_, _ = dispatchSlash(t.Context(), &out, sess, "/model set rb")
+			got = out.String()
+			return errAutoReady
+		})
+		if !errors.Is(err, errAutoReady) {
+			t.Fatalf("run = %v\nstderr:\n%s", err, stderr)
+		}
+		if srv.checksOf("b") == 0 {
+			t.Fatal("the mock never received b's capability check")
+		}
+		if strings.Contains(got, "MARKBODY") || !strings.HasPrefix(got, "model unchanged: lc/b's tool-call check failed\n   Golem keeps the current model.\n") {
+			t.Errorf("/model set rb =\n%s", got)
+		}
+	})
 }

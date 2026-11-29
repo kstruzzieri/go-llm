@@ -879,7 +879,7 @@ func main() {
 		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
-		_, _ = fmt.Fprintf(os.Stderr, "golem: %s\n", cliFailureLine(err))
+		_, _ = io.WriteString(os.Stderr, fatalLine(err))
 		os.Exit(exitCodeFor(err))
 	}
 }
@@ -913,6 +913,60 @@ func cliFailureLine(err error) string {
 		msg = strings.ReplaceAll(msg, "\n", "; ")
 	}
 	return msg
+}
+
+// fatalLine is main's final human text for err, newline included. A consent
+// surface that could not be shown keeps today's line, joined causes and all.
+// A failed chain check is drawn from its outcomes, and a destination denial,
+// a subcommand's included, keeps its text, escaped. Anything else is today's
+// line. Only the text changes, never err.
+func fatalLine(err error) string {
+	if !errors.Is(err, errConsentNotShown) {
+		if oe, ok := preflightOutcomesOf(err); ok {
+			return renderFatalPreflight(oe)
+		}
+		var denied *provider.DestinationDeniedError
+		if errors.As(err, &denied) {
+			return "golem: " + displayField(cliFailureLine(err)) + "\n"
+		}
+	}
+	return "golem: " + cliFailureLine(err) + "\n"
+}
+
+// renderFatalPreflight is main's final text for a failed chain check: the
+// backend warnings folded into it, as today, then one summary and every entry,
+// worded for a startup that does not happen.
+func renderFatalPreflight(oe *preflightOutcomeError) string {
+	text := ""
+	if len(oe.legacy) > 0 {
+		text = "golem: " + strings.Join(oe.legacy, "\n") + "\n"
+	}
+	entries := outcomeEntries(groupOutcomes(oe.outcomes, oe.facts, false), callerFatal, oe.facts)
+	// ponytail: verbose is false; PR 2b's -v passes it.
+	return text + renderCommandResponse(styleFor(os.Stderr, oe.noColor), "golem: ", fatalSummary(oe), entries, false, true) + "\n"
+}
+
+// fatalSummary names the chain whose check failed.
+func fatalSummary(oe *preflightOutcomeError) string {
+	const failed = " chain failed its tool-capability check"
+	chain := chainAgent
+	if len(oe.outcomes) > 0 {
+		chain = oe.outcomes[0].chain // one check, one chain
+	}
+	switch {
+	case chain == chainDispatch:
+		return "the dispatch" + failed
+	case chain == chainRecommend:
+		for _, o := range oe.outcomes {
+			if o.cause != outcomeLookupFailed || o.key.Provider != "" {
+				return "model recommendation found no model that calls tools"
+			}
+		}
+		return "model recommendation could not list any models"
+	case oe.facts.defaultsKey == "defaults.planning": // a -goal run
+		return "the planning" + failed
+	}
+	return "the agent" + failed
 }
 
 // discardIfConsentNotShown is run's last step when a consent surface could not
@@ -2095,6 +2149,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		destAdmission:    adm,
 		headlessApprover: headlessApproverFor(allowTools).withNotices(stderr),
 		machine:          newMachineWriter(stdout, outFormat),
+		configOrigin:     origin,
+		configLoaded:     loaded,
+		stdoutFile:       stdout,
 		allowWrite:       f.allowWrite,
 		allowExec:        f.allowExec,
 		mcpAttached:      mcpAttached,

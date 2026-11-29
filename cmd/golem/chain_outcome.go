@@ -432,6 +432,15 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 	return e
 }
 
+// outcomeEntries words every group for caller.
+func outcomeEntries(groups [][]chainOutcome, caller callerKind, rf repairFacts) []attentionEntry {
+	entries := make([]attentionEntry, len(groups))
+	for i, g := range groups {
+		entries[i] = outcomeEntry(g, caller, rf)
+	}
+	return entries
+}
+
 func authFailure(l lookupDetail) bool {
 	return l.kind == lookupHTTP && (l.status == http.StatusUnauthorized || l.status == http.StatusForbidden)
 }

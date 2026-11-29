@@ -346,7 +346,7 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 		}
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "model unchanged: %s\n", runFailureMessage("", err))
+		_, _ = io.WriteString(out, refusalText(ctx, sess, "model unchanged: ", "the chain failed its tool-capability check", callerSwitchRefused, err))
 		if newGrantAdmitted {
 			_, _ = fmt.Fprintln(out, destinationGrantRetainedNotice)
 		}
@@ -366,10 +366,59 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	if sw.thinkNotice != "" {
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)
 	}
-	for _, w := range sw.warnings {
-		_, _ = fmt.Fprintln(out, w)
+	if report := renderSwitchOutcomes(styleFor(sess.stdoutFile, sess.noColor), "", sw.outcomes, sess.repairFacts(), callerSwitchWarned); report != "" {
+		_, _ = fmt.Fprintln(out, report)
 	}
 	writeModelStatus(out, sess)
+}
+
+// refusalText is a refused command's response after lead, newline included.
+// A consent surface that could not be shown, and a command the user
+// interrupted, keep today's line: the outcomes of a cancelled check would
+// misreport the interrupt. Chain outcomes are drawn as entries worded for
+// caller, styled on the session's stdout; a destination denial keeps its
+// text, escaped; anything else is today's line.
+func refusalText(ctx context.Context, sess *replSession, lead, summary string, caller callerKind, err error) string {
+	if errors.Is(err, errConsentNotShown) || ctx.Err() != nil {
+		return lead + runFailureMessage("", err) + "\n"
+	}
+	if oe, ok := preflightOutcomesOf(err); ok {
+		rf := sess.repairFacts()
+		if groups := groupOutcomes(oe.outcomes, rf, false); len(groups) > 0 {
+			return renderCommandResponse(styleFor(sess.stdoutFile, sess.noColor), lead, summary, outcomeEntries(groups, caller, rf), false, false) + "\n"
+		}
+	}
+	var denied *provider.DestinationDeniedError
+	if errors.As(err, &denied) {
+		return lead + deniedLine(err) + "\n"
+	}
+	return lead + runFailureMessage("", err) + "\n"
+}
+
+// deniedLine is a destination denial's text as today, the -allow-destination
+// hint included, cleaned for display: a bidi or control rune in a provider
+// key comes out escaped.
+func deniedLine(err error) string { return displayField(runFailureMessage("", err)) }
+
+// renderSwitchOutcomes is what a successful switch reports about its chain
+// check (no trailing newline): the problem entries worded for caller, then a
+// note per deferred entry. A clean switch reports nothing.
+func renderSwitchOutcomes(style consoleStyle, lead string, outs []chainOutcome, rf repairFacts, caller callerKind) string {
+	var problems [][]chainOutcome
+	var lines []string
+	for _, g := range groupOutcomes(outs, rf, true) {
+		if g[0].cause != outcomeDeferred {
+			problems = append(problems, g)
+			continue
+		}
+		note := append([]textPart{plain("note: ")}, outcomeEntry(g, caller, rf).headline...)
+		lines = append(lines, wrapParts(note, style.width, "", "   ")...)
+	}
+	if len(problems) > 0 {
+		summary := fmt.Sprintf("%d chain entries need attention", len(problems))
+		lines = append([]string{renderCommandResponse(style, lead, summary, outcomeEntries(problems, caller, rf), false, false)}, lines...)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // prepareModelSwitch resolves, admits, and builds a complete candidate

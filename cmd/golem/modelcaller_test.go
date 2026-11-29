@@ -469,7 +469,7 @@ func TestGolemAutomaticBudget_SharedAcrossTurnsAndCandidates(t *testing.T) {
 		t.Fatalf("run = %v\nstderr:\n%s", err, stderr)
 	}
 	for _, out := range outs {
-		if !strings.Contains(out, exhaustedReason) {
+		if !strings.Contains(out, "\n   This run's automatic checks are used up.\n") {
 			t.Fatalf("/model set rb = %q; want the exhaustion reason", out)
 		}
 	}
