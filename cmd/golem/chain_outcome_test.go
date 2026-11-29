@@ -321,6 +321,14 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 		{"other transport", func(*testing.T) error {
 			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}}
 		}, lookupTransport},
+		// A resolver that answered "no such host" is a wrong name; one that
+		// could not answer (offline, SERVFAIL) says nothing about the name.
+		{"name not found", func(*testing.T) error {
+			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "x", IsNotFound: true}}}
+		}, lookupHostNotFound},
+		{"resolver failed", func(*testing.T) error {
+			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "server misbehaving", Name: "x", IsTemporary: true}}}
+		}, lookupTransport},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			e := tt.err(t)

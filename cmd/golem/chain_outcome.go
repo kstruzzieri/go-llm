@@ -63,7 +63,7 @@ const (
 	lookupHTTP                           // the server answered with a status
 	lookupTransport                      // a *net.OpError or *url.Error none of the below
 	lookupRefused                        // the connection was refused (ECONNREFUSED)
-	lookupHostNotFound                   // the host name did not resolve (*net.DNSError)
+	lookupHostNotFound                   // the resolver answered that the host does not exist (*net.DNSError.IsNotFound)
 	lookupCertificate                    // the TLS handshake or certificate failed
 )
 
@@ -131,7 +131,7 @@ func classifyLookup(err error) (lookupKind, int) {
 	// Windows reports a refused connection as WSAECONNREFUSED (10061).
 	case errors.Is(err, syscall.ECONNREFUSED), runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10061)):
 		return lookupRefused, 0
-	case errors.As(err, &dns):
+	case errors.As(err, &dns) && dns.IsNotFound: // a resolver that could not answer says nothing about the name
 		return lookupHostNotFound, 0
 	case errors.As(err, &verify), errors.As(err, &record), errors.As(err, &unknown), errors.As(err, &host), errors.As(err, &invalid):
 		return lookupCertificate, 0
