@@ -147,12 +147,16 @@ func resolveJudgeCachePath(path string) (dsn, diskPath string, err error) {
 	if path == ":memory:" {
 		return path, "", nil
 	}
+	if sqlitedsn.IsFileURI(path) {
+		// SQLite ignores fragments, so the cache does too; sqlitedsn refuses
+		// one because modernc would read it into the last query value. Cut at
+		// the first "#", as url.Parse does. In a plain path "#" is file name.
+		path, _, _ = strings.Cut(path, "#")
+	}
 	u, err := sqlitedsn.FileURLPreservingPath(path)
 	if err != nil {
 		return "", "", err
 	}
-	// SQLite ignores fragments; modernc would include one in the last pragma.
-	u.Fragment, u.RawFragment = "", ""
 	return sqlitedsn.Resolve(u.String(), 5*time.Second)
 }
 
