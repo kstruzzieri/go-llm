@@ -262,8 +262,9 @@ func applyRoleOverridesFromOpts(role string, m *ModelConfig, opts SetRoleModelOp
 	}
 	for _, s := range text {
 		if !utf8.ValidString(s) {
+			// The rejected text is not echoed: a description may be private.
 			return diagWrap(CodeModelInvalid, SubjectRole, role,
-				fmt.Errorf("config: model %q: description, fallback or think_tags %q is not valid UTF-8", role, s))
+				fmt.Errorf("config: model %q: description, fallback or think_tags is not valid UTF-8", role))
 		}
 	}
 	if opts.Description != nil {

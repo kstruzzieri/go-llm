@@ -1726,13 +1726,18 @@ func TestRoleIntentOptsPartialKeepsOthers(t *testing.T) {
 			return forkIntent(d, forkFacts(), o)
 		}},
 	}
+	// Each row sets one field to a value distinct from agent's, so a
+	// setter that ignores the edit fails too; want is its saved JSON.
 	fields := []struct {
-		name, key string
-		opts      SetRoleModelOpts
+		name, key, want string
+		opts            SetRoleModelOpts
 	}{
-		{"description only", "description", SetRoleModelOpts{Description: provider.Ptr("routed")}},
-		{"fallbacks only", "fallbacks", SetRoleModelOpts{Fallbacks: provider.Ptr([]string{"spare"})}},
-		{"options only", "options", SetRoleModelOpts{Options: provider.Ptr(SamplingOptions{Temperature: provider.Ptr(0.2)})}},
+		{"description only", "description", `"routed"`,
+			SetRoleModelOpts{Description: provider.Ptr("routed")}},
+		{"fallbacks only", "fallbacks", `["spare","fast"]`,
+			SetRoleModelOpts{Fallbacks: provider.Ptr([]string{"spare", "fast"})}},
+		{"options only", "options", `{"future_opt":1,"top_p":0.5}`,
+			SetRoleModelOpts{Options: provider.Ptr(SamplingOptions{TopP: provider.Ptr(0.5)})}},
 	}
 	for _, op := range ops {
 		for _, f := range fields {
@@ -1747,6 +1752,16 @@ func TestRoleIntentOptsPartialKeepsOthers(t *testing.T) {
 					if k != f.key && !bytes.Equal(got[k], want[k]) {
 						t.Fatalf("%s changed: %s, want %s", k, got[k], want[k])
 					}
+				}
+				var gotSet, wantSet any
+				if err := json.Unmarshal(got[f.key], &gotSet); err != nil {
+					t.Fatalf("%s not saved: %v", f.key, err)
+				}
+				if err := json.Unmarshal([]byte(f.want), &wantSet); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(gotSet, wantSet) {
+					t.Fatalf("%s = %s, want %s", f.key, got[f.key], f.want)
 				}
 			})
 		}
@@ -1848,7 +1863,8 @@ func TestRoleIntentOptsInvalidUTF8Refused(t *testing.T) {
 	}{
 		{"description", SetRoleModelOpts{Description: provider.Ptr("bad \xff")}},
 		{"fallback", SetRoleModelOpts{Fallbacks: provider.Ptr([]string{"\xff"})}},
-		{"think_tags", SetRoleModelOpts{ThinkTags: &ThinkTagsConfig{Open: "<t\xff>", Close: "</t>"}}},
+		{"think_tags open", SetRoleModelOpts{ThinkTags: &ThinkTagsConfig{Open: "<t\xff>", Close: "</t>"}}},
+		{"think_tags close", SetRoleModelOpts{ThinkTags: &ThinkTagsConfig{Open: "<t>", Close: "</t\xff>"}}},
 	}
 	for _, op := range intentOps() {
 		for _, b := range bad {
@@ -1894,6 +1910,9 @@ func TestRoleModelInvalidUTF8ArgumentsRefused(t *testing.T) {
 			fo := forkOpts("slots", "think_tags")
 			fo.SetRoleModelOpts = o
 			return d.ForkRoleModel("agent", "\x80", forkFacts(), fo)
+		}},
+		{"add provider", func(d *Document) error {
+			return d.AddRoleModel("new", badFacts(func(f *ModelFacts) { f.Key.Provider = "local\xff" }), eligibleAddOpts())
 		}},
 		{"add model", func(d *Document) error {
 			return d.AddRoleModel("new", badFacts(func(f *ModelFacts) { f.Key.Model = "m\x80" }), eligibleAddOpts())
