@@ -251,6 +251,42 @@ func TestLoadConfigOrigin(t *testing.T) {
 	}
 }
 
+// TestLoadConfigKeepsCredentialBytes pins that an auto-discovered config's
+// env-expanded api_key reaches golem byte for byte: a non-UTF-8 byte must not
+// become U+FFFD, or the key sent and the secret matcher's components change.
+func TestLoadConfigKeepsCredentialBytes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX environment values carry raw bytes")
+	}
+	isolateConfigEnv(t)
+	t.Chdir(t.TempDir())
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		t.Skip("no user config dir")
+	}
+	path := filepath.Join(dir, "go-llm", "models.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const raw = `{"providers":{"p":{"base_url":"http://127.0.0.1:1","api_format":"openai-compat","api_key":"${GOLEM_857_RAW_KEY}"}},` +
+		`"models":{"m":{"name":"x","provider":"p","type":"dense"}},"defaults":{"agent":"m"}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const key = "sk-synthetic-\xff\xfe-857"
+	t.Setenv("GOLEM_857_RAW_KEY", key)
+	cfg, o, err := loadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Source != config.OriginUserConfig {
+		t.Fatalf("origin = %+v, want the user config", o)
+	}
+	if got := cfg.Providers["p"].APIKey; got != key {
+		t.Errorf("api_key bytes = %q, want %q", got, key)
+	}
+}
+
 func TestLoadConfigRelativeOrigins(t *testing.T) {
 	isolateConfigEnv(t)
 	dir := t.TempDir()

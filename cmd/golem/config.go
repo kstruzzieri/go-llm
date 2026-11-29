@@ -43,16 +43,15 @@ func loadConfig(path string) (*config.Config, config.Origin, error) {
 		}
 		return cfg, config.Origin{Source: config.OriginExplicit, Path: absoluteConfigPath(path)}, nil
 	}
-	doc, err := config.DefaultDocument()
+	cfg, origin, err := config.DefaultWithOrigin()
 	if err != nil {
 		if errors.Is(err, config.ErrConfigNotFound) {
 			return nil, config.Origin{}, nil
 		}
 		return nil, config.Origin{}, withKeyRefusalRemedy(fmt.Errorf("golem: discover config: %w", err))
 	}
-	origin := doc.Origin()
 	origin.Path = absoluteConfigPath(origin.Path)
-	return doc.Config(), origin, nil
+	return cfg, origin, nil
 }
 
 // absoluteConfigPath makes a relative config path absolute at load time. On
