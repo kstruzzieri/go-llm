@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -387,36 +388,64 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 	}
 }
 
-// TestProxiedEndpointIsTheProxysFailure pins that a request the transport
-// sent through a proxy and that failed without a kind of its own (no answer,
-// no time, or a CONNECT the proxy refused, which net/http reports as text) is
-// the proxy's failure. The proxy func is a parameter: http.ProxyFromEnvironment
-// reads the environment once per process, so a test cannot set it.
-func TestProxiedEndpointIsTheProxysFailure(t *testing.T) {
-	loginProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusProxyAuthRequired)
-	}))
-	t.Cleanup(loginProxy.Close)
-	pu, err := url.Parse(loginProxy.URL)
-	if err != nil {
-		t.Fatal(err)
+// A rejected CONNECT loses its status type in net/http. A successful CONNECT
+// can also be followed by an upstream TLS handshake that never finishes.
+func TestProxyCONNECTOutcomes(t *testing.T) {
+	const endpoint = "https://api.example/v1"
+	proxy := http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:3128"})
+	resolve := fixedEndpoints(map[string]preflightEndpoint{"remote": {BaseURL: endpoint, Proxy: proxy}})
+	for _, tt := range []struct {
+		connectStatus int
+		want          lookupKind
+	}{
+		{http.StatusProxyAuthRequired, lookupTransportViaProxy},
+		{http.StatusOK, lookupTimeoutViaProxy},
+	} {
+		t.Run(http.StatusText(tt.connectStatus), func(t *testing.T) {
+			clientSide, proxySide := net.Pipe()
+			t.Cleanup(func() { _ = proxySide.Close() })
+			client := &http.Client{Transport: &http.Transport{
+				Proxy: proxy, TLSHandshakeTimeout: 250 * time.Millisecond,
+				DialContext: func(context.Context, string, string) (net.Conn, error) { return clientSide, nil },
+			}}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/models", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				resp, err := client.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				done <- err
+			}()
+			if err := proxySide.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			connect, err := http.ReadRequest(bufio.NewReader(proxySide))
+			if err != nil || connect.Method != http.MethodConnect {
+				t.Fatalf("expected CONNECT, got %v, %v", connect, err)
+			}
+			if _, err := fmt.Fprintf(proxySide, "HTTP/1.1 %d %s\r\n\r\n", tt.connectStatus, http.StatusText(tt.connectStatus)); err != nil {
+				t.Fatal(err)
+			}
+			if tt.connectStatus == http.StatusOK {
+				_, _ = io.Copy(io.Discard, proxySide) // accept the ClientHello; the upstream never answers
+			}
+			requestErr := <-done
+			if got := lookupDetailFor(resolve, "remote", "", requestErr); got.kind != tt.want {
+				t.Errorf("lookup kind = %d, want %d (request error %v)", got.kind, tt.want, requestErr)
+			}
+		})
 	}
-	through := http.ProxyURL(pu)
-	direct := func(*http.Request) (*url.URL, error) { return nil, nil }
+}
 
-	// A CONNECT the proxy refuses (https target): an error with no type of its own.
-	client := &http.Client{Transport: &http.Transport{Proxy: through}}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://golem-857.example/v1/models", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, connectErr := client.Do(req)
-	if connectErr == nil {
-		_ = resp.Body.Close()
-		t.Fatal("CONNECT through a proxy that wants a login succeeded")
-	}
+func TestProxiedLookupKind(t *testing.T) {
+	through := http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:3128"})
+	direct := func(*http.Request) (*url.URL, error) { return nil, nil }
 	for _, tt := range []struct {
 		name     string
 		kind     lookupKind
@@ -424,9 +453,9 @@ func TestProxiedEndpointIsTheProxysFailure(t *testing.T) {
 		proxy    func(*http.Request) (*url.URL, error)
 		want     lookupKind
 	}{
-		{"CONNECT refused, https endpoint", func() lookupKind { k, _ := classifyLookup(connectErr); return k }(), "https://golem-857.example/v1", through, lookupProxy},
-		{"no answer through the proxy", lookupTransport, "https://api.example/v1", through, lookupProxy},
-		{"no answer in time through the proxy", lookupTimeout, "https://api.example/v1", through, lookupProxy},
+		{"no answer through the proxy", lookupTransport, "https://api.example/v1", through, lookupTransportViaProxy},
+		{"no answer in time through the proxy", lookupTimeout, "https://api.example/v1", through, lookupTimeoutViaProxy},
+		{"confirmed proxy failure", lookupProxy, "https://api.example/v1", through, lookupProxy},
 		{"no answer, no proxy", lookupTransport, "https://api.example/v1", direct, lookupTransport},
 		{"no answer in time, no proxy", lookupTimeout, "https://api.example/v1", direct, lookupTimeout},
 		{"refused is the server's own", lookupRefused, "https://api.example/v1", through, lookupRefused},
@@ -446,8 +475,8 @@ func TestProxiedEndpointIsTheProxysFailure(t *testing.T) {
 
 // TestLookupDetailUsesTheEndpointsProxy pins the wiring: a failed lookup's
 // kind is decided with the proxy func its endpoint carries, so a remote
-// endpoint sent through a proxy is the proxy's failure and a loopback one,
-// whose transport strips the proxy, keeps its kind.
+// endpoint sent through a proxy records that route and a loopback one, whose
+// transport strips the proxy, keeps its original kind.
 func TestLookupDetailUsesTheEndpointsProxy(t *testing.T) {
 	through := func(*http.Request) (*url.URL, error) {
 		return &url.URL{Scheme: "http", Host: "proxy.example:3128"}, nil
@@ -457,7 +486,7 @@ func TestLookupDetailUsesTheEndpointsProxy(t *testing.T) {
 		"local":  {BaseURL: "http://Localhost:8080", ModelsPath: "/v1/models", Proxy: through},
 	})
 	noAnswer := &url.Error{Op: "Get", URL: "https://api.example/v1/models", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}}
-	for prov, want := range map[string]lookupKind{"remote": lookupProxy, "local": lookupTransport} {
+	for prov, want := range map[string]lookupKind{"remote": lookupTransportViaProxy, "local": lookupTransport} {
 		o := lookupOutcome(chainOutcome{selector: prov + "/m", key: provider.ModelKey{Provider: prov, Model: "m"}, chainLen: 1}, resolve, noAnswer)
 		if o.cause != outcomeLookupFailed || o.lookup.kind != want {
 			t.Errorf("%s: lookup = %+v, want kind %d", prov, o.lookup, want)
@@ -760,6 +789,30 @@ func TestRecommendNoCandidateOutcome(t *testing.T) {
 				t.Errorf("outcomes = %+v, %v; want %+v", outs, err, want)
 			}
 		})
+	}
+}
+
+func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
+	first := provider.ModelKey{Provider: "p", Model: "first"}
+	second := provider.ModelKey{Provider: "p", Model: "second"}
+	var calls []string
+	reg := ocReg{calls: &calls, rec: []provider.ModelKey{first, second}}
+	resolver := &fakeToolResolver{states: map[provider.ModelKey]fingerprint.CapProbeState{
+		first: fingerprint.CapProbeInconclusive, second: fingerprint.CapProbeInconclusive,
+	}}
+	_, outcomes, err := preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, endpoint, resolver)
+	const machineError = "golem: no tool-capable model available (require chat|stream|tool_call)"
+	if err == nil || err.Error() != machineError {
+		t.Fatalf("machine error = %v, want %q", err, machineError)
+	}
+	if len(outcomes) != 1 || outcomes[0].key != first || outcomes[0].cause != outcomeInconclusive {
+		t.Fatalf("recommendation outcomes = %+v", outcomes)
+	}
+	got := fatalLine(err, copyFacts(t, true, false, false), consoleStyle{})
+	for _, want := range []string{"no recommended model could be confirmed", "p/first is not confirmed to call tools", "The tool-call check was inconclusive."} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
+		}
 	}
 }
 
@@ -1127,6 +1180,12 @@ func TestOutcomeEntryCopy(t *testing.T) {
 		{"proxy", []chainOutcome{failed("p/m", lookupProxy, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p could not be reached through the proxy at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check the proxy settings (HTTPS_PROXY, HTTP_PROXY, NO_PROXY)",
 				detail: "model list (GET /v1/models) at http://127.0.0.1:1: proxy connection failed"}},
+		{"unanswered proxied request", []chainOutcome{failed("p/m", lookupTransportViaProxy, list, 0, "https://p.example")}, callerFatal, facts{loaded: true},
+			entryText{headline: "the model list (GET /v1/models) request for p/m received no response through the proxy", consequence: fatal, fix: "check that p at https://p.example is reachable through the configured proxy",
+				detail: "model list (GET /v1/models) at https://p.example: no response through the proxy"}},
+		{"proxied timeout", []chainOutcome{failed("p/m", lookupTimeoutViaProxy, list, 0, "https://p.example")}, callerFatal, facts{loaded: true},
+			entryText{headline: "the model list (GET /v1/models) request for p/m timed out through the proxy", consequence: fatal, fix: "check that p at https://p.example is reachable through the configured proxy",
+				detail: "model list (GET /v1/models) at https://p.example: timed out through the proxy"}},
 		{"lookup other", []chainOutcome{failed("p/m", lookupOther, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p's model list (GET /v1/models) for p/m failed", consequence: fatal, fix: "check the server at http://127.0.0.1:1, or run golem again"}},
 		{"providerless not listed", []chainOutcome{{chain: chainAgent, selector: "bare", key: provider.ModelKey{Model: "bare"}, chainLen: 1, cause: outcomeNotListed}}, callerFatal, facts{loaded: true},
@@ -1138,8 +1197,11 @@ func TestOutcomeEntryCopy(t *testing.T) {
 		{"check failed 401", []chainOutcome{checkFailed("oc/m", 401, "https://oc.example/v1")}, callerSwitchRefused, facts{loaded: true},
 			entryText{headline: "oc refused the tool check for oc/m (HTTP 401)", consequence: "Golem keeps the current model.", fix: "check its api key ($OC_KEY)",
 				detail: "tool check at https://oc.example/v1: HTTP 401 Unauthorized"}},
+		{"check rate limited", []chainOutcome{checkFailed("p/m", 429, "http://127.0.0.1:1")}, callerSwitchRefused, facts{loaded: true},
+			entryText{headline: "p/m's tool-call check failed (HTTP 429)", consequence: "Golem keeps the current model.", fix: "wait for p's rate limit to reset, then try again",
+				detail: "tool check at http://127.0.0.1:1: HTTP 429 Too Many Requests"}},
 		{"check failed", []chainOutcome{checkFailed("p/m", 500, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
-			entryText{headline: "p/m's tool-call check failed", consequence: fatal, fix: "run golem again; if it keeps failing and you know it calls tools" + declTail + "p/m" + restart + pointer,
+			entryText{headline: "p/m's tool-call check failed (HTTP 500)", consequence: fatal, fix: "check p's service status, then retry the tool check",
 				detail: "tool check at http://127.0.0.1:1: HTTP 500 Internal Server Error"}},
 		{"none confirmed", []chainOutcome{rec(outcomeNoCandidate)}, callerFatal, facts{loaded: true},
 			entryText{headline: "no recommended model could be confirmed to call tools", consequence: fatal, fix: "set defaults.agent in " + cp + " to a role whose model calls tools"}},
@@ -1421,32 +1483,98 @@ func TestReadsSavedAnswers(t *testing.T) {
 	}
 }
 
-// TestProbeAllElsewhere pins which providers golem models -probe-all reaches
-// at another endpoint: -base-url (or discovery) went to this run's route's
-// provider, while golem models sends it to the agent route's.
-func TestProbeAllElsewhere(t *testing.T) {
+// An override ignored by the planning primary can still be picked up by the
+// models command. Exercise the actual resolutions and the rendered repair.
+func TestProbeAllIgnoredPlanningOverride(t *testing.T) {
+	const configured = "http://127.0.0.1:8111"
+	const override = "http://127.0.0.1:8222"
 	cfg := &config.Config{
 		Providers: map[string]config.ProviderConfig{
-			"a": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
-			"b": {BaseURL: "http://127.0.0.1:2", APIFormat: "openai-compat"},
+			"native": {BaseURL: "http://127.0.0.1:11434", APIFormat: "ollama"},
+			"compat": {BaseURL: configured, APIFormat: "openai-compat"},
 		},
 		Models: map[string]config.ModelConfig{
-			"agent": {Name: "am", Provider: "a", Type: "dense"},
-			"plan":  {Name: "pm", Provider: "b", Type: "dense"},
+			"plan":   {Name: "planner", Provider: "native", Fallbacks: []string{"worker"}},
+			"worker": {Name: "m", Provider: "compat"},
 		},
-		Defaults: map[string]string{"agent": "agent", "planning": "plan"},
+		Defaults: map[string]string{"planning": "plan", "agent": "worker"},
 	}
-	for _, tt := range []struct {
-		runTarget string
+	plan, err := providerbootstrap.PlanOptionalUseCaseRoute(cfg, "planning")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := providerbootstrap.PlanAgentRoute(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		url         string
+		wantPointer bool
+	}{
+		{override, false},
+		{configured + "/", true}, // equivalent canonical endpoint
+	} {
+		opts := backendResolveOpts{activeRoute: &plan, flagSet: true, flagBaseURL: tc.url}
+		run, err := resolveBackend(t.Context(), cfg, opts)
+		if err != nil || run.providerKey != "" {
+			t.Fatalf("planning override: provider = %q, err = %v", run.providerKey, err)
+		}
+		opts.activeRoute = &agent
+		models, err := resolveBackend(t.Context(), cfg, opts)
+		if err != nil || models.providerKey != "compat" || models.baseURL != tc.url {
+			t.Fatalf("models override = (%q, %q), err = %v", models.providerKey, models.baseURL, err)
+		}
+		rf := newRepairFacts(cfg, config.Origin{Path: "/x/models.json"}, true, repairRun{
+			readsSaved: true, probeAllElsewhere: probeAllElsewhere(cfg, plan, run, tc.url, false),
+		}, nil)
+		o := chainOutcome{cause: outcomeInconclusive, key: provider.ModelKey{Provider: "compat", Model: "m"}}
+		fix := entryTextOf(outcomeEntry([]chainOutcome{o}, callerFatal, rf)).fix
+		if strings.Contains(fix, "golem models -probe-all") != tc.wantPointer {
+			t.Errorf("override %s: fix %q, want pointer = %t", tc.url, fix, tc.wantPointer)
+		}
+	}
+}
+
+func TestProbeAllElsewhere(t *testing.T) {
+	const localA = "http://127.0.0.1:1"
+	const override = "http://127.0.0.1:3"
+	cfg := &config.Config{
+		Providers: map[string]config.ProviderConfig{
+			"a": {BaseURL: localA, APIFormat: "openai-compat"},
+			"b": {BaseURL: "http://127.0.0.1:2", APIFormat: "openai-compat"},
+		},
+		Models:   map[string]config.ModelConfig{"agent": {Name: "am", Provider: "a"}},
+		Defaults: map[string]string{"agent": "agent"},
+	}
+	for _, tc := range []struct {
+		name      string
+		primary   string
+		specified string
+		resolved  string
+		agentURL  string
+		agentKey  string
+		noProbe   bool
 		want      []string
 	}{
-		{"", nil},
-		{"a", nil},
-		{"b", []string{"b", "a"}},
+		{name: "both override the same provider", primary: "a/pm", specified: override, resolved: "a", agentURL: localA},
+		{name: "override different providers", primary: "b/pm", specified: override, resolved: "b", agentURL: localA, want: []string{"b", "a"}},
+		{name: "different discovery providers", primary: "b/pm", resolved: "b", agentURL: localA, want: []string{"b", "a"}},
+		{name: "models alone may scan", primary: "b/pm", agentURL: localA, want: []string{"a"}},
+		{name: "different models on one discovery provider", primary: "a/pm", agentURL: localA, want: []string{"a"}},
+		{name: "same discovery primary", primary: "a/am", resolved: "a", agentURL: localA},
+		{name: "no port discovery", primary: "b/pm", agentURL: localA, noProbe: true},
+		{name: "remote provider never scans", primary: "b/pm", agentURL: "https://example.com"},
+		{name: "provider with a key never scans", primary: "b/pm", agentURL: localA, agentKey: "synthetic"},
 	} {
-		if got := probeAllElsewhere(cfg, tt.runTarget); !reflect.DeepEqual(got, tt.want) {
-			t.Errorf("probeAllElsewhere(%q) = %q, want %q", tt.runTarget, got, tt.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			cfg.Providers["a"] = config.ProviderConfig{BaseURL: tc.agentURL, APIKey: tc.agentKey, APIFormat: "openai-compat"}
+			active := providerbootstrap.PlannedRoute{UseCase: "planning", Chain: []string{tc.primary}}
+			run := backendResolution{providerKey: tc.resolved, baseURL: override}
+			got := probeAllElsewhere(cfg, active, run, tc.specified, tc.noProbe)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("providers = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

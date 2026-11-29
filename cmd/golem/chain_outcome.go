@@ -52,21 +52,25 @@ const (
 	outcomeUnbound                             // ErrEvidenceUnbound
 	outcomeLookupFailed                        // any other lookup error
 	outcomeCheckFailed                         // any other resolver error
-	outcomeNoCandidate                         // recommendation confirmed nothing; no check was refused or failed
+	outcomeNoCandidate                         // recommendation found no candidate and has no specific check outcome
 )
+
+const recommendationUnconfirmed = "no recommended model could be confirmed to call tools"
 
 // lookupKind classifies a failed request. lookupOther is the zero value.
 type lookupKind uint8
 
 const (
-	lookupOther        lookupKind = iota // malformed replies, missing data, policy errors
-	lookupTimeout                        // a deadline or a net.Error timeout
-	lookupHTTP                           // the server answered with a status
-	lookupTransport                      // a *net.OpError or *url.Error none of the below
-	lookupRefused                        // the connection was refused (ECONNREFUSED)
-	lookupHostNotFound                   // the resolver answered that the host does not exist (*net.DNSError.IsNotFound)
-	lookupCertificate                    // the TLS handshake or certificate failed
-	lookupProxy                          // a proxy failed: a "proxyconnect" *net.OpError, HTTP 407, or a proxied request with no answer
+	lookupOther             lookupKind = iota // malformed replies, missing data, policy errors
+	lookupTimeout                             // a deadline or a net.Error timeout
+	lookupHTTP                                // the server answered with a status
+	lookupTransport                           // a *net.OpError or *url.Error none of the below
+	lookupRefused                             // the connection was refused (ECONNREFUSED)
+	lookupHostNotFound                        // the resolver answered that the host does not exist (*net.DNSError.IsNotFound)
+	lookupCertificate                         // the TLS handshake or certificate failed
+	lookupProxy                               // the proxy dial failed or the proxy answered 407
+	lookupTransportViaProxy                   // no provider response through a proxy; either hop may have failed
+	lookupTimeoutViaProxy                     // the proxied request timed out; the failing hop is unknown
 )
 
 // lookupDetail is a failed request's safe detail: a known operation, the
@@ -172,14 +176,10 @@ func viaProxy(err error) bool {
 	return false
 }
 
-// proxiedKind rewords a request that failed with no kind of its own (no
-// answer, no answer in time, or a CONNECT the proxy refused, which net/http
-// reports only as text) as the proxy's failure when proxy sends requests for
-// baseURL through one. The endpoint's proxy is http.ProxyFromEnvironment in
-// production, what a remote destination's transport uses. A local
-// destination's transport strips the proxy (its canonical host decides, so
-// "Localhost" too, which ProxyFromEnvironment alone would proxy), and a
-// base_url golem refuses is never dialed: neither is worded as the proxy's.
+// proxiedKind records the route of an ambiguous transport failure. A timeout,
+// a lost upstream connection and a rejected HTTPS CONNECT (which net/http
+// may report without a typed cause) cannot identify the failing hop. A local
+// destination bypasses the proxy even if the environment would select one.
 func proxiedKind(kind lookupKind, baseURL string, proxy func(*http.Request) (*url.URL, error)) lookupKind {
 	if (kind != lookupTransport && kind != lookupTimeout) || baseURL == "" || proxy == nil {
 		return kind
@@ -192,7 +192,10 @@ func proxiedKind(kind lookupKind, baseURL string, proxy func(*http.Request) (*ur
 		return kind
 	}
 	if u, err := proxy(req); err == nil && u != nil {
-		return lookupProxy
+		if kind == lookupTimeout {
+			return lookupTimeoutViaProxy
+		}
+		return lookupTransportViaProxy
 	}
 	return kind
 }
@@ -268,8 +271,8 @@ type repairRun struct {
 	planning       bool // a -goal run: the repair names defaults.planning
 	ollamaOverride bool // -ollama-url was passed
 	readsSaved     bool // readsSavedAnswers: a resolver and a store on disk
-	// probeAllElsewhere are the providers golem models -probe-all would reach
-	// at another endpoint than this run (probeAllElsewhere).
+	// probeAllElsewhere lists providers where golem models -probe-all could
+	// check a different endpoint from this run (probeAllElsewhere).
 	probeAllElsewhere []string
 }
 
@@ -341,26 +344,49 @@ func readsSavedAnswers(resolver toolCallResolver, status fingerprint.StoreStatus
 	return resolver != nil && status == fingerprint.StoreFile
 }
 
-// probeAllElsewhere names the providers golem models -probe-all would reach
-// at another endpoint than this run: this run's server override (or
-// discovered backend) went to runTarget, while golem models applies the same
-// flags to the agent route's openai-compat provider. Both differ then.
-func probeAllElsewhere(cfg *config.Config, runTarget string) []string {
-	if runTarget == "" {
-		return nil
-	}
+// probeAllElsewhere names providers for which golem models -probe-all would
+// use a different endpoint, or could discover one when scanning for the agent
+// primary. An explicit override may be ignored by either route. Compare the
+// endpoints that received it, including when one route has no target.
+func probeAllElsewhere(cfg *config.Config, active providerbootstrap.PlannedRoute, run backendResolution, explicitURL string, noProbe bool) []string {
 	agent, err := providerbootstrap.PlanAgentRoute(cfg)
 	if err != nil {
-		return []string{runTarget}
+		return nil // no agent-chain entry can qualify for a pointer
 	}
-	switch modelsTarget, _, ok := openAICompatTargetFromRoute(cfg, agent); {
-	case !ok:
-		return []string{runTarget}
-	case modelsTarget == runTarget:
-		return nil
-	default:
-		return []string{runTarget, modelsTarget}
+	modelsTarget, modelsModel, _ := openAICompatTargetFromRoute(cfg, agent)
+	var elsewhere []string
+	if run.providerKey != "" && run.providerKey != modelsTarget && !sameProbeEndpoint(run.baseURL, cfg.Providers[run.providerKey].BaseURL) {
+		// Only the active route changed this provider's endpoint.
+		elsewhere = append(elsewhere, run.providerKey)
 	}
+	if modelsTarget == "" {
+		return elsewhere
+	}
+	pc := cfg.Providers[modelsTarget]
+	if explicitURL != "" {
+		if run.providerKey != modelsTarget && !sameProbeEndpoint(explicitURL, pc.BaseURL) {
+			// Only the models command applies the override to this provider.
+			elsewhere = append(elsewhere, modelsTarget)
+		}
+		return elsewhere
+	}
+	// Discovery can relocate only a loopback provider with no key. It looks
+	// for a specific model, so even two routes with the same primary
+	// provider may find different servers when their primary models differ.
+	if !noProbe && pc.APIKey == "" && isLoopbackURL(pc.BaseURL) {
+		runTarget, runModel, _ := openAICompatTargetFromRoute(cfg, active)
+		if runTarget != modelsTarget || runModel != modelsModel {
+			elsewhere = append(elsewhere, modelsTarget)
+		}
+	}
+	return elsewhere
+}
+
+// sameProbeEndpoint compares the canonical endpoint used to bind saved answers.
+func sameProbeEndpoint(a, b string) bool {
+	ac, _, aerr := provider.CanonicalEndpoint(a)
+	bc, _, berr := provider.CanonicalEndpoint(b)
+	return aerr == nil && berr == nil && ac == bc
 }
 
 // urlFix is how p's URL is changed: the override that set it, its base_url
@@ -646,13 +672,26 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 	case outcomeLookupFailed:
 		e.headline, e.fix = lookupEntry(group, sel, rf)
 	case outcomeCheckFailed:
-		if authFailure(o.lookup) {
+		switch {
+		case authFailure(o.lookup):
 			e.headline, e.fix = parts(prov, " refused the tool check for ", sel, " (", keep(fmt.Sprintf("HTTP %d", o.lookup.status)), ")"), keyFix(o, rf)
-		} else {
+		case o.lookup.kind == lookupHTTP:
+			e.headline = parts(sel, "'s tool-call check failed (", keep(fmt.Sprintf("HTTP %d", o.lookup.status)), ")")
+			switch status := o.lookup.status; {
+			case status == http.StatusTooManyRequests:
+				e.fix = parts("wait for ", prov, "'s rate limit to reset, then try again")
+			case status == http.StatusRequestTimeout || status >= 500:
+				e.fix = parts("check ", prov, "'s service status, then retry the tool check")
+			default:
+				e.fix = parts("check that ", prov, " accepts tool-call requests for ", field(o.display()))
+			}
+		case o.lookup.kind != lookupOther:
+			e.headline, e.fix = lookupEntry(group, sel, rf)
+		default:
 			e.headline, e.fix = parts(sel, "'s tool-call check failed"), declareFixLed(o, rf, "run golem again; if it keeps failing and you know it calls tools")
 		}
 	case outcomeNoCandidate:
-		e.headline = parts("no recommended model could be confirmed to call tools")
+		e.headline = parts(recommendationUnconfirmed)
 		switch dk := rf.defaultsKey; {
 		case dk != "" && rf.edits():
 			e.fix = parts("set "+dk+" in ", cleanPart(rf.configPath), " to a role whose model calls tools")
@@ -727,6 +766,12 @@ func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline
 		return parts(prov, " refused the "+l.operation+" request for ", subject, " (", keep(fmt.Sprintf("HTTP %d", l.status)), ")"), keyFix(o, rf)
 	case l.kind == lookupProxy:
 		return parts(prov, " could not be reached through the proxy", atEndpoint(l.endpoint), " for ", subject), parts("check the proxy settings (HTTPS_PROXY, HTTP_PROXY, NO_PROXY)")
+	case l.kind == lookupTransportViaProxy, l.kind == lookupTimeoutViaProxy:
+		result := " received no response"
+		if l.kind == lookupTimeoutViaProxy {
+			result = " timed out"
+		}
+		return parts("the "+l.operation+" request for ", subject, result+" through the proxy"), parts("check that ", prov, atEndpoint(l.endpoint), " is reachable through the configured proxy")
 	case l.kind == lookupRefused:
 		return parts(prov, " refused the connection", atEndpoint(l.endpoint), " for ", subject), rf.runningFix(o.key.Provider, l.endpoint)
 	case l.kind == lookupHostNotFound:
@@ -889,6 +934,10 @@ func lookupDetailText(l lookupDetail) string {
 		tail = "certificate not accepted"
 	case lookupProxy:
 		tail = "proxy connection failed"
+	case lookupTransportViaProxy:
+		tail = "no response through the proxy"
+	case lookupTimeoutViaProxy:
+		tail = "timed out through the proxy"
 	default:
 		return ""
 	}

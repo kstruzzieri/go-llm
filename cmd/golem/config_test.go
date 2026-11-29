@@ -221,6 +221,7 @@ func isolateConfigEnv(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
 	t.Setenv("AppData", filepath.Join(home, "appdata"))
 	t.Setenv("GO_LLM_CONFIG", "") // registers restore of the developer's value
@@ -247,7 +248,7 @@ func TestLoadConfigOrigin(t *testing.T) {
 	t.Chdir(empty)
 	cfg, o, err = loadConfig("")
 	if cfg != nil || o != (config.Origin{}) || err != nil {
-		t.Fatalf("no config: got (%v, %+v, %v), want (nil, Origin{}, nil)", cfg, o, err)
+		t.Fatalf("config present = %t, origin = %+v, err = %v; want absent config, Origin{}, nil", cfg != nil, o, err)
 	}
 }
 
@@ -385,7 +386,6 @@ func TestConfigRepairPath(t *testing.T) {
 
 func TestShortHome(t *testing.T) {
 	home := isolateConfigEnv(t)
-	t.Setenv("USERPROFILE", home)
 	sep := string(filepath.Separator)
 	if got := shortHome(home + sep + "a" + sep + "m.json"); got != "~/a/m.json" {
 		t.Errorf("under home: got %q", got)

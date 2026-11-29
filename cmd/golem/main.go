@@ -966,7 +966,7 @@ func fatalSummary(oe *preflightOutcomeError, rf repairFacts) string {
 	case chain == chainRecommend:
 		for _, o := range oe.outcomes {
 			if o.cause != outcomeLookupFailed || o.key.Provider != "" {
-				return "model recommendation found no model that calls tools"
+				return recommendationUnconfirmed
 			}
 		}
 		return "model recommendation could not list any models"
@@ -1454,7 +1454,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	repairs := func() repairFacts {
 		return newRepairFacts(bundle.Config, origin, loaded, repairRun{
 			planning: f.goalSet, ollamaOverride: f.ollamaURL != "", readsSaved: readsSavedAnswers(resolver, capStatus),
-			probeAllElsewhere: probeAllElsewhere(cfg, backendRes.providerKey),
+			probeAllElsewhere: probeAllElsewhere(cfg, activeRoute, backendRes, explicitURL, f.noProbe),
 		}, resolveEndpoint)
 	}
 	if fc != nil {

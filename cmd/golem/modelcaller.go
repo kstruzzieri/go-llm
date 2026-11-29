@@ -463,11 +463,8 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveE
 			return nil, outcome(outcomePassed, p.Key), nil
 		}
 	}
-	// Only a refused or failed check keeps an outcome of its own, and only the
-	// first per (cause, provider): a server listing fifty models names its
-	// problem once. A candidate that answered other than yes keeps none; a yes
-	// ends the search with outcomePassed. outcomeNoCandidate is recorded only
-	// when no check was refused or failed.
+	// Keep the first inconclusive, refused or failed check per cause and
+	// provider, so a long listing names a shared problem once.
 	var outcomes []chainOutcome
 	type causeAt struct {
 		cause    outcomeCause
@@ -483,10 +480,13 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveE
 	var refused [len(resolutionRefusals)]bool
 	for _, p := range profs {
 		state, err := resolver.ResolveToolCall(ctx, p.Key)
-		if err == nil && state == fingerprint.CapProbeYes {
-			return nil, append(outcomes, outcome(outcomePassed, p.Key)...), nil
-		}
 		if err == nil {
+			switch state {
+			case fingerprint.CapProbeYes:
+				return nil, append(outcomes, outcome(outcomePassed, p.Key)...), nil
+			case fingerprint.CapProbeInconclusive:
+				record(outcome(outcomeInconclusive, p.Key)[0])
+			}
 			continue
 		}
 		o, matched := outcome(outcomeCheckFailed, p.Key)[0], false

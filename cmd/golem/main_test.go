@@ -2551,12 +2551,12 @@ func TestFatalRecommendationThroughMain(t *testing.T) {
 	if exit != 2 || stdout != "" {
 		t.Errorf("exit = %d, stdout = %q; want exit 2 and no record", exit, stdout)
 	}
-	const summary = "model recommendation found no model that calls tools"
+	const summary = "no recommended model could be confirmed to call tools"
 	part := fatalFrom(t, stderr, summary)
-	if !strings.HasPrefix(part, "golem: "+summary+"\n   no recommended model could be confirmed to call tools\n   Golem does not start.\n   Fix: set defaults.agent in") {
+	if !strings.HasPrefix(part, "golem: "+summary+"\n   Golem does not start.\n   Fix: set defaults.agent in") {
 		t.Errorf("layout:\n%s", part)
 	}
-	if got, want := flat(part), flat("golem: "+summary+" no recommended model could be confirmed to call tools Golem does not start. Fix: set defaults.agent in "+cfg+" to a role whose model calls tools"); got != want {
+	if got, want := flat(part), flat("golem: "+summary+" Golem does not start. Fix: set defaults.agent in "+cfg+" to a role whose model calls tools"); got != want {
 		t.Errorf("fatal rendering =\n%s\nwant\n%s", got, want)
 	}
 }
@@ -2574,7 +2574,7 @@ func TestFatalSummary(t *testing.T) {
 		{"no outcomes", "defaults.agent", nil, "the agent chain failed its tool-capability check"},
 		{"planning", "defaults.planning", []chainOutcome{{chain: chainAgent, cause: outcomeNotDeclared}}, "the planning chain failed its tool-capability check"},
 		{"dispatch under -goal", "defaults.planning", []chainOutcome{{chain: chainDispatch, cause: outcomeNotDeclared}}, "the dispatch chain failed its tool-capability check"},
-		{"recommend with a candidate", "defaults.agent", []chainOutcome{listing, refused}, "model recommendation found no model that calls tools"},
+		{"recommend with a candidate", "defaults.agent", []chainOutcome{listing, refused}, "no recommended model could be confirmed to call tools"},
 		{"recommend with no listing", "defaults.agent", []chainOutcome{listing, listing}, "model recommendation could not list any models"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2676,7 +2676,7 @@ func TestFatalPreflightKeepsLegacyWarnings(t *testing.T) {
 	cfg := recommend857(t)
 	_, _, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-base-url", "http://127.0.0.1:1", "-output-format", "json")...)
 	want := "golem: -base-url ignored: no openai-compat agent provider to apply it to (no applicable agent route, unresolvable, or primary model's provider is not openai-compat)\n" +
-		"golem: model recommendation found no model that calls tools\n   no recommended model"
+		"golem: no recommended model could be confirmed to call tools\n   Golem does not start."
 	if !strings.Contains(stderr, want) {
 		t.Errorf("stderr =\n%s\nwant it to contain\n%s", stderr, want)
 	}
@@ -2780,9 +2780,8 @@ func TestSafeTextMarkers(t *testing.T) {
 	})
 }
 
-// TestProbePathMarkers is the probe path: a good listing, then a tool check
-// answering 500 with body MARKBODY. Neither converted writer shows the body,
-// and the machine record is Task 0's probe-path pin.
+// A good listing followed by a failed tool check keeps the HTTP status on
+// human surfaces. Only the frozen machine record includes the response body.
 func TestProbePathMarkers(t *testing.T) {
 	t.Run("main", func(t *testing.T) {
 		m := newMock857(t, "agent-model")
@@ -2802,7 +2801,7 @@ func TestProbePathMarkers(t *testing.T) {
 			t.Errorf("decoded message =\n%q\nwant Task 0's\n%q", msg, wantMsg)
 		}
 		part := fatalFrom(t, stderr, "the agent chain failed its tool-capability check")
-		if strings.Contains(part, "MARKBODY") || !strings.Contains(part, "local/agent-model's tool-call check failed") {
+		if strings.Contains(part, "MARKBODY") || !strings.Contains(part, "local/agent-model's tool-call check failed (HTTP 500)") {
 			t.Errorf("the fatal rendering:\n%s", part)
 		}
 	})
@@ -2811,7 +2810,7 @@ func TestProbePathMarkers(t *testing.T) {
 		srv.ids = []string{"a", "b"}
 		srv.reply = func(w http.ResponseWriter, _ *http.Request, model string, _ int) {
 			if model == "b" {
-				http.Error(w, "MARKBODY", http.StatusInternalServerError)
+				http.Error(w, "MARKBODY", http.StatusTooManyRequests)
 				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -2834,7 +2833,7 @@ func TestProbePathMarkers(t *testing.T) {
 		if srv.checksOf("b") == 0 {
 			t.Fatal("the mock never received b's capability check")
 		}
-		if strings.Contains(got, "MARKBODY") || !strings.HasPrefix(got, "model unchanged: lc/b's tool-call check failed\n   Golem keeps the current model.\n") {
+		if strings.Contains(got, "MARKBODY") || !strings.HasPrefix(got, "model unchanged: lc/b's tool-call check failed (HTTP 429)\n   Golem keeps the current model.\n   Fix: wait for lc's rate limit to reset") {
 			t.Errorf("/model set rb =\n%s", got)
 		}
 	})

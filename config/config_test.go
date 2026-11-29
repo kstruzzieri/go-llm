@@ -881,18 +881,8 @@ func TestDefault_WorkingDir(t *testing.T) {
 		t.Fatalf("failed to write models.json: %v", err)
 	}
 
-	// Unset env var so it doesn't take precedence.
-	_ = os.Unsetenv("GO_LLM_CONFIG")
-
-	// Chdir into the temp dir.
-	origDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get working dir: %v", err)
-	}
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatalf("failed to chdir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origDir) })
+	isolateDiscovery(t)
+	t.Chdir(tmpDir)
 
 	cfg, err := Default()
 	if err != nil {
@@ -904,24 +894,10 @@ func TestDefault_WorkingDir(t *testing.T) {
 }
 
 func TestDefault_NotFound(t *testing.T) {
-	tmpDir := t.TempDir()
+	isolateDiscovery(t)
+	t.Chdir(t.TempDir())
 
-	// Unset env var.
-	_ = os.Unsetenv("GO_LLM_CONFIG")
-	// Set HOME to empty temp dir so ~/.config/go-llm/models.json won't be found.
-	t.Setenv("HOME", tmpDir)
-
-	// Chdir into the empty temp dir.
-	origDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get working dir: %v", err)
-	}
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatalf("failed to chdir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origDir) })
-
-	_, err = Default()
+	_, err := Default()
 	if err == nil {
 		t.Fatal("expected Default() to return error when no config found")
 	}
@@ -1301,18 +1277,8 @@ func TestDefaultWithOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Isolate the user config and legacy locations from the real home.
-	isolate := func(t *testing.T) (home string) {
-		home = t.TempDir()
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
-		t.Setenv("AppData", filepath.Join(home, "appdata"))
-		_ = os.Unsetenv("GO_LLM_CONFIG")
-		return home
-	}
-
 	t.Run("env", func(t *testing.T) {
-		isolate(t)
+		isolateDiscovery(t)
 		p := filepath.Join(t.TempDir(), "env.json")
 		if err := os.WriteFile(p, valid, 0o644); err != nil {
 			t.Fatal(err)
@@ -1327,7 +1293,7 @@ func TestDefaultWithOrigin(t *testing.T) {
 		}
 	})
 	t.Run("working dir", func(t *testing.T) {
-		isolate(t)
+		isolateDiscovery(t)
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "models.json"), valid, 0o644); err != nil {
 			t.Fatal(err)
@@ -1342,12 +1308,7 @@ func TestDefaultWithOrigin(t *testing.T) {
 		}
 	})
 	t.Run("user config", func(t *testing.T) {
-		isolate(t)
-		cdir, err := os.UserConfigDir()
-		if err != nil {
-			t.Skip("no user config dir")
-		}
-		p := filepath.Join(cdir, "go-llm", "models.json")
+		p := isolateDiscovery(t)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1364,11 +1325,23 @@ func TestDefaultWithOrigin(t *testing.T) {
 		}
 	})
 	t.Run("none", func(t *testing.T) {
-		isolate(t)
+		// Simulate a developer with a legacy config, including on Windows
+		// where os.UserHomeDir uses USERPROFILE.
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		legacy := filepath.Join(home, ".config", "go-llm", "models.json")
+		if err := os.MkdirAll(filepath.Dir(legacy), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacy, valid, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		isolateDiscovery(t)
 		t.Chdir(t.TempDir())
 		cfg, o, err := DefaultWithOrigin()
 		if !errors.Is(err, ErrConfigNotFound) || cfg != nil || o != (Origin{}) {
-			t.Fatalf("got (%v, %+v, %v), want (nil, Origin{}, ErrConfigNotFound)", cfg, o, err)
+			t.Fatalf("config present = %t, origin = %+v, err = %v; want absent config, Origin{}, ErrConfigNotFound", cfg != nil, o, err)
 		}
 	})
 }

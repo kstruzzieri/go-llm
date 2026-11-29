@@ -32,10 +32,15 @@ func partsText(parts []textPart) string {
 }
 
 // wrapParts fills lines greedily to width columns, breaking only at spaces
-// outside keep parts. A token wider than the line stands alone, whole. first
-// prefixes line 1 and cont the rest; both count toward width. A width of 0 or
-// less never breaks.
+// outside keep parts. first prefixes line 1; cont is the space indentation
+// for later lines. Indentation shrinks when a token needs those columns.
+// A token wider than the line stands alone. A width of 0 or less never breaks.
 func wrapParts(parts []textPart, width int, first, cont string) []string {
+	// A recipe's lead can contain a long role name. Wrap that label too.
+	if label := strings.TrimRight(first, " "); width > 0 && displayCols(label) > width {
+		lines := wrapParts([]textPart{plain(label)}, width, "", cont)
+		return append(lines, wrapParts(parts, width, cont, cont)...)
+	}
 	var sb strings.Builder
 	for _, p := range parts {
 		if p.keep {
@@ -44,21 +49,39 @@ func wrapParts(parts []textPart, width int, first, cont string) []string {
 			sb.WriteString(p.s)
 		}
 	}
-	line, lines := first, []string(nil)
-	empty := true
-	for _, tok := range strings.FieldsFunc(sb.String(), func(r rune) bool { return r == ' ' }) {
-		tok = strings.ReplaceAll(tok, keepSpace, " ")
-		if !empty && width > 0 && displayCols(line)+1+displayCols(tok) > width {
-			lines = append(lines, line)
-			line, empty = cont, true
-		}
-		if !empty {
-			line += " "
-		}
-		line += tok
-		empty = false
+	var lines []string
+	var line strings.Builder
+	if width <= 0 {
+		line.Grow(len(first) + sb.Len())
 	}
-	return append(lines, line)
+	line.WriteString(first)
+	cols, hasWord := displayCols(first), false
+	for tok := range strings.FieldsFuncSeq(sb.String(), func(r rune) bool { return r == ' ' }) {
+		tok = strings.ReplaceAll(tok, keepSpace, " ")
+		wordCols := displayCols(tok)
+		space := 0
+		if hasWord {
+			space = 1
+		}
+		if width > 0 && cols+space+wordCols > width {
+			if hasWord {
+				lines = append(lines, line.String())
+			} else if label := strings.TrimRight(first, " "); label != "" {
+				lines = append(lines, label)
+			}
+			line.Reset()
+			cols = min(len(cont), max(0, width-wordCols))
+			line.WriteString(cont[:cols])
+			space = 0
+		}
+		if space != 0 {
+			line.WriteByte(' ')
+		}
+		line.WriteString(tok)
+		cols += space + wordCols
+		hasWord = true
+	}
+	return append(lines, line.String())
 }
 
 // attentionEntry is one problem. Every field is already cleaned by its

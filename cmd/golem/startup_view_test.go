@@ -170,6 +170,37 @@ func TestAttentionWidths(t *testing.T) {
 	}
 }
 
+func TestAttentionFitsPrefixesAndIndents(t *testing.T) {
+	const model = "llamacpp/qwen3.6:35b-a3b"
+	provider := strings.Repeat("p", 39)
+	e := attentionEntry{headline: []textPart{keep(model)}, fix: []textPart{keep(provider)}}
+	got := renderCommandResponse(consoleStyle{false, 40}, "model unchanged: ", "", []attentionEntry{e}, false, false)
+	want := "model unchanged:\n   " + model + "\n   Fix:\n " + provider
+	if got != want {
+		t.Errorf("response = %q, want %q", got, want)
+	}
+	lead := "recipes: model hint " + provider + ": "
+	got = renderCommandResponse(consoleStyle{false, 40}, lead, "", []attentionEntry{e}, false, false)
+	want = "recipes: model hint\n" + provider + ":\n   " + model + "\n   Fix:\n " + provider
+	if got != want {
+		t.Errorf("recipe response = %q, want %q", got, want)
+	}
+}
+
+func TestWrapPartsLongRedirectedLine(t *testing.T) {
+	parts := []textPart{plain(strings.Repeat("model ", 2048)), keep("golem models")}
+	want := "note: " + partsText(parts)
+	var got []string
+	allocs := testing.AllocsPerRun(3, func() { got = wrapParts(parts, 0, "note: ", "   ") })
+	if len(got) != 1 || got[0] != want {
+		t.Fatal("redirected response lost text or introduced a line break")
+	}
+	// Rebuilding the line for every word takes thousands of allocations.
+	if allocs > 100 {
+		t.Errorf("assembling one redirected line took %.0f allocations", allocs)
+	}
+}
+
 // A keep part is held whole at every kind of space, and its bytes survive.
 func TestAttentionKeepPartsStayWhole(t *testing.T) {
 	cmd := "golem models -probe-all"

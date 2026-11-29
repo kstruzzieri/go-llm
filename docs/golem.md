@@ -187,18 +187,20 @@ on a provider to send nothing.
 
 When a model's tool-call support is not declared, golem checks it by itself
 (see `-no-cap-probe` under [What Golem calls](#what-golem-calls)). When a
-check cannot settle it, golem says what happened and one repair. The repairs
-that declare the capabilities or have golem test the model point here; the
-others (not listed, lookup, key, unbound and store repairs, and `set
-defaults.agent in <config> to a role whose model calls tools` when model
-recommendation confirmed no model, `defaults.planning` under `-goal`) name
-their own fix. A provider that is down is one entry naming the models it
-affects, and says how the request failed: `refused the connection`, `host was
-not found`, `certificate was not accepted`, `could not be reached through the
-proxy` (fix the proxy settings, not the server), `could not be reached`, an
-HTTP status or no answer in time. A run with no models.json is never told to edit
-one: its repairs name the server and `-ollama-url`, or the file golem would
-read, to create. A name that could read as part of the repair (a space, a
+check cannot settle it, golem says what happened and gives a repair.
+An inconclusive recommendation names the model whose check was inconclusive.
+If the recommendation finds no suitable candidate, golem points to
+`defaults.agent` or, for a planning run, `defaults.planning`.
+When the provider rate-limits a tool check, golem shows HTTP 429 and asks
+you to wait for the limit to reset.
+
+A failed provider lookup groups the affected models in one entry and reports
+the available cause, such as a refused connection, a missing host, a
+certificate error, or an HTTP status. A failed proxy connection points to
+the proxy settings. If a request times out through
+a proxy, check whether the provider is reachable through it. A configless run
+names the server and its flag, or the config file you can create.
+A name that could read as part of the repair (a space, a
 quote, a comma or another symbol) is shown in quotes. When the output is not
 a terminal, each entry line is printed whole rather than wrapped. The
 declare-or-test repairs come in two kinds.
@@ -233,9 +235,10 @@ or failed; the model is an undeclared entry of the agent chain; the run reads
 saved answers (not `-no-cap-probe`, whose runs ignore them); and `golem models`
 would reach that model's server at the same address. It is not suggested for a
 model recorded as not calling tools (that answer is fresh, so there is nothing
-to check), nor for a `-goal` run whose `-base-url` went to a different provider
-than `golem models` sends it to (`golem models` applies `-base-url` to the agent
-route's provider).
+to check). In a `-goal` run, the planning route can ignore `-base-url` or
+apply it to a different provider than the agent route used by `golem models`.
+The suggestion also accounts for local discovery when the routes look for
+different models.
 
 ## Opt in to write and exec
 
