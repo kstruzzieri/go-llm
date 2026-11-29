@@ -75,9 +75,15 @@ func bannerCell(style consoleStyle, t, b byte) string {
 }
 
 // renderBanner draws the six-line banner. The head is left out when the
-// terminal is too narrow to hold it beside the wordmark and tagline.
-func renderBanner(style consoleStyle, termWidth int, version string) string {
+// terminal is too narrow to hold it beside the wordmark and tagline. textOnly
+// gives one text line instead, for terminals that draw block characters from
+// the font: macOS Terminal.app's fonts make them one em tall in a taller row,
+// so the pixel art would show seams between rows.
+func renderBanner(style consoleStyle, termWidth int, version string, textOnly bool) string {
 	tagline := bannerTagline(version)
+	if textOnly {
+		return style.paint(sgrBold, "g") + style.paint(sgrBold+";"+sgrTeal, "o") + style.paint(sgrBold, "lem") + "  " + tagline + "\n"
+	}
 	withHead := termWidth >= bannerHeadWidth+3+max(25, utf8.RuneCountInString(tagline))
 	var b strings.Builder
 	for i := 0; i < 6; i++ {

@@ -1,6 +1,6 @@
 ### Changed — Golem prints a banner, spaces its startup blocks, and says what to do when a model fails its tool check (#857)
 
-An interactive terminal session now opens with a banner on stderr: the "golem" wordmark, the tagline `coding agent · v<version>` and, on a wide enough terminal, the Golem head. It shows only when both stdin and stderr are terminals in the REPL; piped input, one-shot runs and AgentFlow modes print none. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`. One blank line now separates the startup blocks.
+An interactive terminal session now opens with a banner on stderr: the "golem" wordmark, the tagline `coding agent · v<version>` and, on a wide enough terminal, the Golem head. In macOS Terminal.app, which would draw the pixel art with seams between rows, it is one text line instead. It shows only when both stdin and stderr are terminals in the REPL; piped input, one-shot runs and AgentFlow modes print none. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`. One blank line now separates the startup blocks.
 
 `/model` prints `role: <name>` when the session runs a configured role and `model: <name>` when it runs a model id.
 
