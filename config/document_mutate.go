@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -113,9 +114,10 @@ type SetRoleModelOpts struct {
 	// deep-copied; an empty value clears it (stored as "", nil, nil). Unlike
 	// Capabilities, absence never clears. Options are validated as
 	// models.json options are, and fallbacks by the finalize gate (known
-	// roles, no self-reference, no cycle, compatible kind); both refusals
-	// are model_invalid. Roles sharing one provider/model must have equal
-	// non-nil Options (selector_conflict otherwise).
+	// roles, no self-reference, no cycle, compatible kind); a description
+	// or fallback name must be valid UTF-8. Each refusal is model_invalid.
+	// Two roles sharing one provider/model with different non-nil Options
+	// are a selector_conflict.
 	Description *string
 	Fallbacks   *[]string
 	Options     *SamplingOptions
@@ -233,6 +235,20 @@ func gateRoleEligibility(a *Config, op, role string, facts ModelFacts, opts SetR
 func applyRoleOverridesFromOpts(role string, m *ModelConfig, opts SetRoleModelOpts) error {
 	if err := validateSamplingOptions(role, opts.Options); err != nil {
 		return err
+	}
+	// The clone also rewrites invalid UTF-8 to U+FFFD before finalize, so an
+	// unchecked fallback name could resolve to a different role.
+	if opts.Description != nil && !utf8.ValidString(*opts.Description) {
+		return diagWrap(CodeModelInvalid, SubjectRole, role,
+			fmt.Errorf("config: model %q: description is not valid UTF-8", role))
+	}
+	if opts.Fallbacks != nil {
+		for _, fb := range *opts.Fallbacks {
+			if !utf8.ValidString(fb) {
+				return diagWrap(CodeModelInvalid, SubjectRole, role,
+					fmt.Errorf("config: model %q: fallback %q is not valid UTF-8", role, fb))
+			}
+		}
 	}
 	if opts.Description != nil {
 		m.Description = *opts.Description
