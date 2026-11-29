@@ -222,7 +222,20 @@ discovery can reach a different server) and the same `-allow-destination` as
 the run that failed; otherwise it checks different servers or is refused. A
 remote you approved at the REPL prompt must be passed with
 `-allow-destination`, because this command never prompts. It prints its plan before sending and each
-result after, on stderr, and its answers are kept for the next run.
+result after, on stderr. A result line ending `saved` is kept in the capability
+store, and the next run with capability checks on reads it; `saved (memory only)`
+means the store could not be opened on disk, so that answer is gone when the
+command exits.
+
+A repair suggests `golem models -probe-all` only when it can help: the check
+was inconclusive, was not sent because the run's automatic checks were used up,
+or failed; the model is an undeclared entry of the agent chain; the run reads
+saved answers (not `-no-cap-probe`, whose runs ignore them); and `golem models`
+would reach that model's server at the same address. It is not suggested for a
+model recorded as not calling tools (that answer is fresh, so there is nothing
+to check), nor for a `-goal` run whose `-base-url` went to a different provider
+than `golem models` sends it to (`golem models` applies `-base-url` to the agent
+route's provider).
 
 ## Opt in to write and exec
 
