@@ -8,11 +8,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -272,6 +275,102 @@ func TestLookupKinds(t *testing.T) {
 			if len(res.outcomes) != 1 || res.outcomes[0].cause != outcomeLookupFailed ||
 				res.outcomes[0].lookup != tt.want || res.outcomes[0].key.Provider != tt.wantPv {
 				t.Fatalf("outcomes = %+v; want lookup %+v", res.outcomes, tt.want)
+			}
+		})
+	}
+}
+
+// TestLookupKindsFromRealErrors pins the transport sub-kinds against the
+// errors Go itself returns: a closed port, a name that cannot resolve and an
+// untrusted certificate. Unknown transport errors stay lookupTransport.
+func TestLookupKindsFromRealErrors(t *testing.T) {
+	get := func(t *testing.T, client *http.Client, u string) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("GET %s succeeded", u)
+		}
+		return err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := "http://" + ln.Addr().String() + "/v1/models"
+	_ = ln.Close()
+	tlsSrv := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(tlsSrv.Close)
+	for _, tt := range []struct {
+		name string
+		err  func(t *testing.T) error
+		want lookupKind
+	}{
+		{"closed port", func(t *testing.T) error { return get(t, http.DefaultClient, closed) }, lookupRefused},
+		{"unresolvable host", func(t *testing.T) error {
+			return get(t, http.DefaultClient, "http://golem-857-nowhere.invalid/v1/models")
+		}, lookupHostNotFound},
+		{"untrusted certificate", func(t *testing.T) error { return get(t, &http.Client{}, tlsSrv.URL) }, lookupCertificate},
+		{"other transport", func(*testing.T) error {
+			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}}
+		}, lookupTransport},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := tt.err(t)
+			if got, _ := classifyLookup(fmt.Errorf("provider: list: %w", e)); got != tt.want {
+				t.Errorf("classifyLookup(%v) = %d, want %d", e, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLookupFailuresGroupByProvider pins that a down provider's entries are
+// one entry naming its models, while two providers stay two entries.
+func TestLookupFailuresGroupByProvider(t *testing.T) {
+	refused := &url.Error{Op: "Get", URL: "http://127.0.0.1:1/v1/models", Err: &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}}
+	chainOf := func(prov func(i int) string, n int) ([]string, map[provider.ModelKey]error) {
+		var chain []string
+		errs := map[provider.ModelKey]error{}
+		for i := range n {
+			k := provider.ModelKey{Provider: prov(i), Model: fmt.Sprintf("m%d", i)}
+			chain, errs[k] = append(chain, k.String()), refused
+		}
+		return chain, errs
+	}
+	onP := func(int) string { return "p" }
+	rf := copyFacts(t, true, false, false)
+	for _, tt := range []struct {
+		name  string
+		chain func() ([]string, map[provider.ModelKey]error)
+		want  []string
+	}{
+		{"two on one provider", func() ([]string, map[provider.ModelKey]error) { return chainOf(onP, 2) },
+			[]string{"p refused the connection at http://127.0.0.1:1 for 2 models: m0, m1"}},
+		{"ten on one provider", func() ([]string, map[provider.ModelKey]error) { return chainOf(onP, 10) },
+			[]string{"p refused the connection at http://127.0.0.1:1 for 10 models: m0, m1, m2, m3, m4, m5, m6, m7, m8, m9"}},
+		{"two providers", func() ([]string, map[provider.ModelKey]error) {
+			return chainOf(func(i int) string { return []string{"p", "oc"}[i] }, 2)
+		}, []string{"p refused the connection at http://127.0.0.1:1 for p/m0 (primary)", "oc refused the connection at https://oc.example/v1 for oc/m1 (fallback 1)"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chain, errs := tt.chain()
+			var calls []string
+			_, outs, err := preflightToolCapable(t.Context(), ocReg{calls: &calls, errs: errs}, chainRoute{chain: chain, label: "agent"}, endpoint, nil)
+			if err == nil {
+				t.Fatal("preflight passed")
+			}
+			var got []string
+			for _, e := range outcomeEntries(groupOutcomes(outs, rf, false), callerFatal, rf) {
+				got = append(got, partsText(e.headline))
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("headlines =\n%q\nwant\n%q", got, tt.want)
 			}
 		})
 	}
@@ -763,17 +862,29 @@ func TestOutcomeEntryCopy(t *testing.T) {
 			entryText{headline: "p refused the model list (GET /v1/models) request for p/m (HTTP 401)", consequence: fatal, fix: "check its api key in " + cp,
 				detail: "model list (GET /v1/models) at http://127.0.0.1:1: HTTP 401 Unauthorized"}},
 		{"listing 404", []chainOutcome{failed("p/m", lookupHTTP, list, 404, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
-			entryText{headline: "p has no model list at http://127.0.0.1:1", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
+			entryText{headline: "p has no model list at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
 				detail: "model list (GET /v1/models) at http://127.0.0.1:1: HTTP 404 Not Found"}},
 		{"detail 500", []chainOutcome{failed("p/m", lookupHTTP, "model detail", 500, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
-			entryText{headline: "p answered the model detail request with HTTP 500", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
+			entryText{headline: "p answered the model detail request for p/m with HTTP 500", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
 				detail: "model detail at http://127.0.0.1:1: HTTP 500 Internal Server Error"}},
 		{"timeout", []chainOutcome{failed("p/m", lookupTimeout, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
-			entryText{headline: "p did not answer the model list (GET /v1/models) request in time", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
+			entryText{headline: "p did not answer the model list (GET /v1/models) request for p/m in time", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1, or fix its base_url in " + cp,
 				detail: "model list (GET /v1/models) at http://127.0.0.1:1: timed out"}},
 		{"transport with -ollama-url", []chainOutcome{failed("ollama/m", lookupTransport, "model list (GET /api/tags)", 0, "http://127.0.0.1:11434")}, callerFatal, facts{loaded: true, ollama: true},
-			entryText{headline: "ollama could not be reached at http://127.0.0.1:11434", consequence: fatal, fix: "check that ollama is running at http://127.0.0.1:11434, or fix -ollama-url",
+			entryText{headline: "ollama could not be reached at http://127.0.0.1:11434 for ollama/m", consequence: fatal, fix: "check that ollama is running at http://127.0.0.1:11434, or fix -ollama-url",
 				detail: "model list (GET /api/tags) at http://127.0.0.1:11434: no response"}},
+		{"connection refused", []chainOutcome{failed("p/m", lookupRefused, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p refused the connection at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check that p is running at http://127.0.0.1:1",
+				detail: "model list (GET /v1/models) at http://127.0.0.1:1: connection refused"}},
+		{"host not found", []chainOutcome{failed("p/m", lookupHostNotFound, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p's host was not found at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check the host name in p's base_url",
+				detail: "model list (GET /v1/models) at http://127.0.0.1:1: host not found"}},
+		{"host not found with an override", []chainOutcome{failed("oc/m", lookupHostNotFound, list, 0, "https://oc.example/v1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "oc's host was not found at https://oc.example/v1 for oc/m", consequence: fatal, fix: "check the host name in -base-url",
+				detail: "model list (GET /v1/models) at https://oc.example/v1: host not found"}},
+		{"certificate", []chainOutcome{failed("p/m", lookupCertificate, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
+			entryText{headline: "p's certificate was not accepted at http://127.0.0.1:1 for p/m", consequence: fatal, fix: "check p's certificate or base_url scheme",
+				detail: "model list (GET /v1/models) at http://127.0.0.1:1: certificate not accepted"}},
 		{"lookup other", []chainOutcome{failed("p/m", lookupOther, list, 0, "http://127.0.0.1:1")}, callerFatal, facts{loaded: true},
 			entryText{headline: "p's model list (GET /v1/models) for p/m failed", consequence: fatal, fix: "check the server at http://127.0.0.1:1, or run golem again"}},
 		{"providerless not listed", []chainOutcome{{chain: chainAgent, selector: "bare", key: provider.ModelKey{Model: "bare"}, chainLen: 1, cause: outcomeNotListed}}, callerFatal, facts{loaded: true},

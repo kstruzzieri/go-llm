@@ -2572,7 +2572,7 @@ func TestSafeTextMarkers(t *testing.T) {
 			if hits.Load() == 0 {
 				t.Fatal("the marker server was never reached")
 			}
-			if !strings.HasPrefix(flat(got), "model unchanged: bad answered the model list (GET /v1/models) request with HTTP 500 Golem keeps the current model. Fix:") {
+			if !strings.HasPrefix(flat(got), "model unchanged: bad answered the model list (GET /v1/models) request for bad/bad-model with HTTP 500 Golem keeps the current model. Fix:") {
 				t.Errorf("/model set badrole =\n%s", got)
 			}
 			for _, marker := range []string{"MARKBODY", "MARKREASON"} {

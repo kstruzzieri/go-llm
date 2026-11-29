@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
@@ -52,10 +56,13 @@ const (
 type lookupKind uint8
 
 const (
-	lookupOther     lookupKind = iota // malformed replies, missing data, policy errors
-	lookupTimeout                     // a deadline or a net.Error timeout
-	lookupHTTP                        // the server answered with a status
-	lookupTransport                   // a *net.OpError or *url.Error that is neither
+	lookupOther        lookupKind = iota // malformed replies, missing data, policy errors
+	lookupTimeout                        // a deadline or a net.Error timeout
+	lookupHTTP                           // the server answered with a status
+	lookupTransport                      // a *net.OpError or *url.Error none of the below
+	lookupRefused                        // the connection was refused (ECONNREFUSED)
+	lookupHostNotFound                   // the host name did not resolve (*net.DNSError)
+	lookupCertificate                    // the TLS handshake or certificate failed
 )
 
 // lookupDetail is a failed request's safe detail: a known operation, the
@@ -99,7 +106,8 @@ type chainRoute struct {
 	kind           chainKind
 }
 
-// classifyLookup gives a failed request's kind and, for an HTTP answer, its status.
+// classifyLookup gives a failed request's kind and, for an HTTP answer, its
+// status. Every kind comes from Go's own error types, never from text.
 func classifyLookup(err error) (lookupKind, int) {
 	var ne net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
@@ -108,6 +116,23 @@ func classifyLookup(err error) (lookupKind, int) {
 	var hs httpStatuser
 	if errors.As(err, &hs) {
 		return lookupHTTP, hs.HTTPStatusCode()
+	}
+	var (
+		dns     *net.DNSError
+		verify  *tls.CertificateVerificationError
+		record  tls.RecordHeaderError
+		unknown x509.UnknownAuthorityError
+		host    x509.HostnameError
+		invalid x509.CertificateInvalidError
+	)
+	switch {
+	// Windows reports a refused connection as WSAECONNREFUSED (10061).
+	case errors.Is(err, syscall.ECONNREFUSED), runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10061)):
+		return lookupRefused, 0
+	case errors.As(err, &dns):
+		return lookupHostNotFound, 0
+	case errors.As(err, &verify), errors.As(err, &record), errors.As(err, &unknown), errors.As(err, &host), errors.As(err, &invalid):
+		return lookupCertificate, 0
 	}
 	var oe *net.OpError
 	var ue *url.Error
@@ -295,16 +320,20 @@ func repairActionOf(o chainOutcome, rf repairFacts) repairAction {
 	}
 }
 
-// groupOutcomes groups outcomes for display (section 10). Only not-listed
-// outcomes of a known provider group, by chain, provider and repair action, in
-// first-seen order; every other outcome, a providerless one (a bare selector)
-// included, stands alone. Passed is dropped, and deferred unless
-// keepDeferred (the successful-switch writers).
+// groupOutcomes groups outcomes for display (section 10), in first-seen
+// order. Outcomes of a known provider group: not-listed ones by chain,
+// provider and repair action, failed lookups by chain, provider and the
+// failure (kind, status, operation), so a provider that is down is one entry.
+// Every other outcome, a providerless one (a bare selector) included, stands
+// alone. Passed is dropped, and deferred unless keepDeferred (the
+// successful-switch writers).
 func groupOutcomes(outs []chainOutcome, rf repairFacts, keepDeferred bool) [][]chainOutcome {
 	type groupKey struct {
 		chain    chainKind
 		provider string
+		cause    outcomeCause
 		action   repairAction
+		lookup   lookupDetail
 	}
 	var groups [][]chainOutcome
 	at := map[groupKey]int{}
@@ -312,8 +341,8 @@ func groupOutcomes(outs []chainOutcome, rf repairFacts, keepDeferred bool) [][]c
 		if o.cause == outcomePassed || (o.cause == outcomeDeferred && !keepDeferred) {
 			continue
 		}
-		if o.cause == outcomeNotListed && o.key.Provider != "" {
-			k := groupKey{o.chain, o.key.Provider, repairActionOf(o, rf)}
+		if (o.cause == outcomeNotListed || o.cause == outcomeLookupFailed) && o.key.Provider != "" {
+			k := groupKey{o.chain, o.key.Provider, o.cause, repairActionOf(o, rf), o.lookup}
 			if i, ok := at[k]; ok {
 				groups[i] = append(groups[i], o)
 				continue
@@ -412,7 +441,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 			e.fix = parts("check ", prov, "'s base_url in ", cfg)
 		}
 	case outcomeLookupFailed:
-		e.headline, e.fix = lookupEntry(o, sel, rf)
+		e.headline, e.fix = lookupEntry(group, sel, rf)
 	case outcomeCheckFailed:
 		if authFailure(o.lookup) {
 			e.headline, e.fix = parts(prov, " refused the tool check for ", sel, " (", keep(fmt.Sprintf("HTTP %d", o.lookup.status)), ")"), keyFix(o, rf)
@@ -447,8 +476,10 @@ func atEndpoint(ep string) []textPart {
 	return parts(" at ", keep(ep))
 }
 
-// lookupEntry words a lookup failure by its kind.
-func lookupEntry(o chainOutcome, sel []textPart, rf repairFacts) (headline, fix []textPart) {
+// lookupEntry words a group of lookup failures by its kind, naming the
+// affected models once.
+func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline, fix []textPart) {
+	o := group[0]
 	cfg := field(rf.configPath)
 	if o.key.Provider == "" {
 		headline = parts("model recommendation could not list any models")
@@ -457,24 +488,45 @@ func lookupEntry(o chainOutcome, sel []textPart, rf repairFacts) (headline, fix 
 		}
 		return headline, parts("check that the model servers in ", cfg, " are running")
 	}
+	subject := sel
+	if len(group) > 1 {
+		var models []textPart
+		for i, m := range group {
+			if i > 0 {
+				models = append(models, plain(", "))
+			}
+			models = append(models, field(m.key.Model))
+		}
+		subject = parts(fmt.Sprintf("%d models: ", len(group)), models)
+	}
 	l, prov := o.lookup, field(o.key.Provider)
 	switch {
 	case authFailure(l):
-		return parts(prov, " refused the "+l.operation+" request for ", sel, " (", keep(fmt.Sprintf("HTTP %d", l.status)), ")"), keyFix(o, rf)
+		return parts(prov, " refused the "+l.operation+" request for ", subject, " (", keep(fmt.Sprintf("HTTP %d", l.status)), ")"), keyFix(o, rf)
+	case l.kind == lookupRefused:
+		return parts(prov, " refused the connection", atEndpoint(l.endpoint), " for ", subject), parts("check that ", prov, " is running", atEndpoint(l.endpoint))
+	case l.kind == lookupHostNotFound:
+		headline = parts(prov, "'s host was not found", atEndpoint(l.endpoint), " for ", subject)
+		if ov := rf.override(o.key.Provider); ov != "" {
+			return headline, parts("check the host name in ", field(ov))
+		}
+		return headline, parts("check the host name in ", prov, "'s base_url")
+	case l.kind == lookupCertificate:
+		return parts(prov, "'s certificate was not accepted", atEndpoint(l.endpoint), " for ", subject), parts("check ", prov, "'s certificate or base_url scheme")
 	case l.kind == lookupHTTP && l.status == http.StatusNotFound && strings.HasPrefix(l.operation, "model list"):
-		headline = parts(prov, " has no model list", atEndpoint(l.endpoint))
+		headline = parts(prov, " has no model list", atEndpoint(l.endpoint), " for ", subject)
 	case l.kind == lookupHTTP:
-		headline = parts(prov, " answered the "+l.operation+" request with ", keep(fmt.Sprintf("HTTP %d", l.status)))
+		headline = parts(prov, " answered the "+l.operation+" request for ", subject, " with ", keep(fmt.Sprintf("HTTP %d", l.status)))
 	case l.kind == lookupTimeout:
-		headline = parts(prov, " did not answer the "+l.operation+" request in time")
+		headline = parts(prov, " did not answer the "+l.operation+" request for ", subject, " in time")
 	case l.kind == lookupTransport:
-		headline = parts(prov, " could not be reached", atEndpoint(l.endpoint))
+		headline = parts(prov, " could not be reached", atEndpoint(l.endpoint), " for ", subject)
 	default:
 		server := parts("check the server", atEndpoint(l.endpoint))
 		if l.endpoint == "" {
 			server = parts("check ", prov, "'s server")
 		}
-		return parts(prov, "'s "+l.operation+" for ", sel, " failed"), parts(server, ", or run golem again")
+		return parts(prov, "'s "+l.operation+" for ", subject, " failed"), parts(server, ", or run golem again")
 	}
 	fix = parts("check that ", prov, " is running", atEndpoint(l.endpoint), ", or fix ")
 	if ov := rf.override(o.key.Provider); ov != "" {
@@ -583,6 +635,12 @@ func lookupDetailText(l lookupDetail) string {
 		tail = "timed out"
 	case lookupTransport:
 		tail = "no response"
+	case lookupRefused:
+		tail = "connection refused"
+	case lookupHostNotFound:
+		tail = "host not found"
+	case lookupCertificate:
+		tail = "certificate not accepted"
 	default:
 		return ""
 	}
