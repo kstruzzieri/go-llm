@@ -1767,3 +1767,81 @@ func TestProbeVectorSpaces_threeKnown_returnsBookends(t *testing.T) {
 		t.Errorf("probe = %+v, want %+v", probe, want)
 	}
 }
+
+// A file: URI fragment is refused before modernc opens, and so creates, the
+// file (#680).
+func TestNewSQLiteStoreRejectsURIFragment(t *testing.T) {
+	dir := t.TempDir()
+	u, err := sqlitedsn.FileURL(filepath.Join(dir, "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewSQLiteStore(u.String() + "#frag")
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("NewSQLiteStore accepted a URI fragment")
+	}
+	if !strings.Contains(err.Error(), "has a fragment") {
+		t.Errorf("NewSQLiteStore error = %v, want a \"has a fragment\" error", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("refused open left %d entries in %s, first %q", len(entries), dir, entries[0].Name())
+	}
+}
+
+// The read-only opener refuses a fragment with the early diagnostic and leaves
+// an existing database and its directory untouched (#680).
+func TestOpenSQLiteStoreReadOnlyRejectsURIFragment(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "r.db")
+	rw, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	listing := func() []string {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		return names
+	}
+	beforeNames := listing()
+	beforeBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := sqlitedsn.FileURL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenSQLiteStoreReadOnly(u.String() + "#frag")
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("OpenSQLiteStoreReadOnly accepted a URI fragment")
+	}
+	if !strings.Contains(err.Error(), "has a fragment") {
+		t.Errorf("OpenSQLiteStoreReadOnly error = %v, want a \"has a fragment\" error", err)
+	}
+	if got := listing(); !slices.Equal(got, beforeNames) {
+		t.Errorf("directory listing = %q, want %q", got, beforeNames)
+	}
+	afterBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(afterBytes, beforeBytes) {
+		t.Error("refused read-only open changed the database file")
+	}
+}
