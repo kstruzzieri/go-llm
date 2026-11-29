@@ -1279,3 +1279,116 @@ func TestForkRoleModelSameModelKeepsQualityCtxCeiling(t *testing.T) {
 		t.Errorf("source QualityCtxCeiling = %d, want 32768 untouched", got)
 	}
 }
+
+// forkNilIntentGolden is the canonical saved models.json for a nil-intent
+// fork of roleFixture's agent (#739 acceptance: "a fork with nil options is
+// byte-identical to today's"). Captured on origin/develop 43bc5e5d, whose
+// config/ package is unchanged since f4a52382 (the S1 plan's baseline), so
+// these are the bytes f4a52382 writes. It must never be regenerated from a
+// revision that changes fork or save behavior.
+const forkNilIntentGolden = `{
+  "defaults": {
+    "agent": "agent",
+    "chat": "fast"
+  },
+  "models": {
+    "agent": {
+      "capabilities": [
+        "chat",
+        "stream"
+      ],
+      "context_window": 32768,
+      "description": "keep me",
+      "fallbacks": [
+        "fast"
+      ],
+      "future_role_field": {
+        "nested": [
+          1,
+          2
+        ],
+        "dup": 1,
+        "dup": 2
+      },
+      "name": "m1",
+      "options": {
+        "temperature": 0.2
+      },
+      "parameters": "30B",
+      "provider": "local",
+      "slots": 2,
+      "think_mode": "always",
+      "think_tags": {
+        "close": "\u003c/t\u003e",
+        "open": "\u003ct\u003e"
+      },
+      "type": "moe"
+    },
+    "agent-m": {
+      "context_window": 4096,
+      "description": "keep me",
+      "fallbacks": [
+        "fast"
+      ],
+      "future_role_field": {
+        "nested": [
+          1,
+          2
+        ],
+        "dup": 1,
+        "dup": 2
+      },
+      "name": "m7",
+      "options": {
+        "temperature": 0.2
+      },
+      "parameters": "7B",
+      "provider": "local",
+      "type": "moe"
+    },
+    "fast": {
+      "name": "m2",
+      "provider": "local",
+      "type": "dense"
+    },
+    "spare": {
+      "name": "m3",
+      "provider": "local",
+      "stale_spare_field": true,
+      "type": "dense"
+    }
+  },
+  "providers": {
+    "local": {
+      "api_format": "openai-compat",
+      "base_url": "http://localhost:1",
+      "future_provider_field": true,
+      "slot_discovery": true,
+      "timeout": "0s"
+    }
+  }
+}
+`
+
+// A fork that leaves Description, Fallbacks and Options nil saves exactly
+// the bytes the pre-#739 implementation saved. Unlike
+// TestForkRoleModelByteStability, which compares two saves by one
+// implementation, this pins the output against a frozen capture.
+func TestForkRoleModelNilIntentGolden(t *testing.T) {
+	d := loadTestDoc(t, roleFixture)
+	if err := d.ForkRoleModel("agent", "agent-m", forkFacts(),
+		forkOpts("slots", "think_tags")); err != nil {
+		t.Fatal(err)
+	}
+	path := d.Origin().Path
+	if err := d.SaveReplace(path, d.Revision()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != forkNilIntentGolden {
+		t.Fatalf("nil-intent fork bytes differ from the frozen capture:\n%s", got)
+	}
+}
