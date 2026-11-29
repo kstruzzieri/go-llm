@@ -163,7 +163,7 @@ func WithBusyTimeout(path string, timeout time.Duration) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return withBusyTimeout(u, timeout), nil
+	return withBusyTimeout(u, timeout)
 }
 
 // EnableWAL switches db's database to WAL journal mode. The switch upgrades a

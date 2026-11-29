@@ -74,7 +74,8 @@ func Resolve(input string, busy time.Duration) (dsn, diskPath string, err error)
 	case !isURI:
 		name = u.Path
 	case memory:
-		return withBusyTimeout(u, busy), "", nil
+		dsn, err := withBusyTimeout(u, busy)
+		return dsn, "", err
 	default:
 		if err := absolutizeURI(u, &name); err != nil {
 			return "", "", err
@@ -93,7 +94,10 @@ func Resolve(input string, busy time.Duration) (dsn, diskPath string, err error)
 			return "", diskPath, fmt.Errorf("sqlitedsn: URI %q requires an existing database for mode=%s: %w", input, mode, err)
 		}
 	}
-	return withBusyTimeout(u, busy), diskPath, nil
+	if dsn, err = withBusyTimeout(u, busy); err != nil {
+		return "", "", err
+	}
+	return dsn, diskPath, nil
 }
 
 // checkURI validates a parsed file: URI and returns its decoded filename and
@@ -275,15 +279,20 @@ func CheckMainFile(ctx context.Context, db *sql.DB, diskPath string) error {
 }
 
 // withBusyTimeout renders u with a busy_timeout pragma unless its query
-// already carries one; WithBusyTimeout documents the rule.
-func withBusyTimeout(u *url.URL, timeout time.Duration) string {
-	q := u.Query()
+// already carries one; WithBusyTimeout documents the rule. A query Go cannot
+// parse is an error: URL.Query would drop the unreadable pairs, and past Go's
+// parameter limit every pair, losing a mode such as memory or ro (#886).
+func withBusyTimeout(u *url.URL, timeout time.Duration) (string, error) {
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("sqlitedsn: URI %q has a query Go cannot read: %w", u.String(), err)
+	}
 	for _, p := range q["_pragma"] {
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(p)), "busy_timeout") {
-			return u.String()
+			return u.String(), nil
 		}
 	}
 	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", timeout.Milliseconds()))
 	u.RawQuery = q.Encode()
-	return u.String()
+	return u.String(), nil
 }

@@ -146,11 +146,12 @@ func TestNewSQLiteStorePreservesFileURI(t *testing.T) {
 // TestNewSQLiteStoreRefusesAQueryItCannotRead: URL.Query drops every pair of
 // a query past Go's parameter limit, so rebuilding the DSN from it would lose
 // mode=memory and open a disk file. The open must fail instead and create
-// nothing (#886).
+// nothing (#886). GODEBUG pins a small limit so the ambient setting cannot
+// hide it.
 func TestNewSQLiteStoreRefusesAQueryItCannotRead(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
 	t.Chdir(t.TempDir())
-	uri := "file:x.db?mode=memory" + strings.Repeat("&x=1", 10000)
-	store, err := NewSQLiteStore(uri)
+	store, err := NewSQLiteStore("file:x.db?mode=memory&a=1&b=2")
 	if err == nil {
 		_ = store.Close()
 		t.Fatal("NewSQLiteStore succeeded; want a query error")
@@ -160,6 +161,30 @@ func TestNewSQLiteStoreRefusesAQueryItCannotRead(t *testing.T) {
 	}
 	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
 		t.Fatalf("working directory after the refused open: %v, %v; want it empty", entries, err)
+	}
+}
+
+// TestSQLiteReadWriteDSNAddsBusyTimeoutOnce: a URI that already sets
+// busy_timeout (the DSN sqlitedsn.Resolve returns, or a caller's own) keeps
+// that one; a second would cost a query parameter and leave modernc to pick
+// between two values (#886).
+func TestSQLiteReadWriteDSNAddsBusyTimeoutOnce(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"file:x.db", "busy_timeout(5000)"},
+		{"file:x.db?_pragma=busy_timeout(5000)", "busy_timeout(5000)"},
+		{"file:x.db?_pragma=busy_timeout(250)", "busy_timeout(250)"},
+	} {
+		dsn, err := sqliteReadWriteDSN(tc.in)
+		if err != nil {
+			t.Fatalf("sqliteReadWriteDSN(%q): %v", tc.in, err)
+		}
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := u.Query()["_pragma"]; !slices.Equal(got, []string{tc.want}) {
+			t.Errorf("sqliteReadWriteDSN(%q) pragmas = %q, want [%s]", tc.in, got, tc.want)
+		}
 	}
 }
 

@@ -182,3 +182,22 @@ func seedReadOnlyMarkerStore(t *testing.T, path, marker string) {
 		t.Fatalf("insert marker in %q: %v", path, err)
 	}
 }
+
+// TestOpenSQLiteStoreReadOnlyRefusesAQueryItCannotRead: URL.Query drops a pair
+// it cannot parse, so a caller _pragma spelled that way slipped past the
+// _pragma refusal; the open fails on the query instead (#886).
+func TestOpenSQLiteStoreReadOnlyRefusesAQueryItCannotRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source.db")
+	seedReadOnlyMarkerStore(t, path, "original")
+	u, err := sqlitedsn.FileURL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenSQLiteStoreReadOnly(u.String() + "?_pragma=%zz")
+	if store != nil {
+		_ = store.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "query") {
+		t.Fatalf("OpenSQLiteStoreReadOnly(?_pragma=%%zz) err = %v, want a query error", err)
+	}
+}

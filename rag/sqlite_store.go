@@ -160,25 +160,30 @@ func (s *SQLiteStore) setWriteEmbeddingState(err error, scan bool) {
 // to one connection (the routing-feedback store's alternative) because
 // retrieval reads are in the user-facing latency path and rely on WAL read
 // concurrency.
-// Plain paths and file: URIs go through sqlitedsn.FileURL, which makes plain
-// paths absolute, keeps a URI's path and query, and renders Windows paths
-// SQLite accepts (rejecting UNC and device paths).
+// Plain paths and file: URIs go through sqlitedsn.WithBusyTimeout, which uses
+// sqlitedsn.FileURL: plain paths become absolute, a URI keeps its path, query
+// and any busy_timeout of its own, and Windows paths are rendered as SQLite
+// accepts them (UNC and device paths are rejected).
 func sqliteReadWriteDSN(dbPath string) (string, error) {
 	if dbPath == "" || dbPath == ":memory:" {
 		return dbPath, nil
 	}
-	u, err := sqlitedsn.FileURL(dbPath)
+	// WithBusyTimeout keeps a busy_timeout the URI already sets, such as the
+	// one in a DSN sqlitedsn.Resolve returned, and refuses a query Go cannot
+	// parse instead of dropping pairs, which could lose a mode such as memory
+	// or ro and open the file read-write (#886).
+	dsn, err := sqlitedsn.WithBusyTimeout(dbPath, 5*time.Second)
 	if err != nil {
 		return "", err
 	}
-	// Not u.Query(): it drops every pair of a query it cannot parse (one past
-	// Go's parameter limit), and the DSN rebuilt from it would lose a mode
-	// such as memory or ro and open the file read-write (#886).
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "", err
+	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
 		return "", fmt.Errorf("URI %q has a query Go cannot read: %w", dbPath, err)
 	}
-	q.Add("_pragma", "busy_timeout(5000)")
 	q.Set("_txlock", "immediate")
 	u.RawQuery = q.Encode()
 	return u.String(), nil
@@ -199,7 +204,12 @@ func OpenSQLiteStoreReadOnly(dbPath string) (*SQLiteStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 	}
-	q := u.Query()
+	// Not u.Query(), which drops pairs it cannot parse: a caller _pragma
+	// spelled that way would pass the check below unseen (#886).
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("rag: open sqlite read-only: URI %q has a query Go cannot read: %w", dbPath, err)
+	}
 	// modernc executes _pragma values as SQL during connection setup. Even
 	// mode=ro on the main database cannot prevent an appended ATTACH from
 	// opening another writable handle to the same file.

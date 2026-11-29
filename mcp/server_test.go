@@ -1118,3 +1118,22 @@ func TestWithRAGPath_RelativeURIReplacementKeepsDatabase(t *testing.T) {
 		t.Fatalf("replacement connection created a database in the new working directory: stat err = %v", err)
 	}
 }
+
+// TestWithRAGPath_AddsEachConnectionSettingOnce: the store's DSN gets
+// busy_timeout from Resolve and _txlock from rag, once each, so a URI as close
+// to Go's query-parameter limit as one that opened before still opens (#886).
+func TestWithRAGPath_AddsEachConnectionSettingOnce(t *testing.T) {
+	// Two caller pairs plus busy_timeout and _txlock is 4, under a limit of 5.
+	t.Setenv("GODEBUG", "urlmaxqueryparams=5")
+	mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
+	defer mock.Close()
+	u, err := sqlitedsn.FileURL(filepath.Join(t.TempDir(), "rag.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(context.Background(), WithOllamaURL(mock.URL), WithRAGPath(u.String()+"?cache=private&a=1"))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	_ = s.Close()
+}
