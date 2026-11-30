@@ -51,9 +51,8 @@ func TestAddProvider(t *testing.T) {
 	}
 }
 
-// A negative Timeout must be rejected as invalid_argument, not allowed to
-// travel into the clone round-trip where Duration.UnmarshalJSON's invariant
-// turns it into a process panic.
+// A negative Timeout must be rejected as invalid_argument before the
+// mutation builds a candidate, and leave the draft unchanged.
 func TestAddUpdateProviderRejectNegativeTimeout(t *testing.T) {
 	d := newTestDoc(t)
 	neg := Duration{Duration: -5 * time.Second}
