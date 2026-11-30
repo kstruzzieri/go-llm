@@ -369,6 +369,40 @@ func TestSetProviderAPIKeyKeepsNonUTF8Bytes(t *testing.T) {
 	}
 }
 
+// AddProvider and BindUseCase accept names that are not valid UTF-8. Each
+// edit copies the document, so such a name must survive the copies: it shows
+// in Config() as given, and the next edit can still find it by that name.
+func TestNonUTF8NamesStayAddressableAcrossEdits(t *testing.T) {
+	const prov, useCase = "syn\xffprov", "syn\xffcase"
+	raw, _ := json.Marshal(validBaseConfigMap())
+	d, err := ParseDocument(raw, Origin{Source: OriginExplicit}, DocumentOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := ProviderSpec{BaseURL: "http://127.0.0.1:9", APIFormat: "openai-compat"}
+	if err := d.AddProvider(prov, spec); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.Config().Providers[prov]; !ok {
+		t.Error("Config() lists the provider under a rewritten name")
+	}
+	if err := d.UpdateProvider(prov, spec); err != nil {
+		t.Errorf("UpdateProvider by its own name: %v", err)
+	}
+	if err := d.RemoveProvider(prov); err != nil {
+		t.Errorf("RemoveProvider by its own name: %v", err)
+	}
+	if err := d.BindUseCase(useCase, "agent"); err != nil {
+		t.Fatal(err)
+	}
+	if d.Config().Defaults[useCase] != "agent" {
+		t.Error("Config() lists the use case under a rewritten name")
+	}
+	if err := d.UnbindUseCase(useCase); err != nil {
+		t.Errorf("UnbindUseCase by its own name: %v", err)
+	}
+}
+
 // cloneFixture populates every map, slice and pointer reachable from
 // Config, with non-UTF-8 bytes in keys, cross-references and credentials.
 // It is not a valid config; clone does not validate.
