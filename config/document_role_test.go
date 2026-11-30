@@ -502,7 +502,7 @@ func TestAddRoleModelFinalizeFailureTransactional(t *testing.T) {
 }
 
 // A providers-only document (validate requires only >= 1 provider) has a
-// nil Models map after the clone round-trip; AddRoleModel materializes it.
+// nil Models map after cloning; AddRoleModel materializes it.
 func TestAddRoleModelMaterializesNilModels(t *testing.T) {
 	body := `{"providers": {"local": {"base_url": "http://localhost:1"}}}`
 	d := loadTestDoc(t, body)
@@ -1891,10 +1891,10 @@ func TestRoleIntentOptsInvalidUTF8Refused(t *testing.T) {
 	}
 }
 
-// The same clone rewrite through the role name and facts: "\x80" is a
-// different Go string from an existing "\uFFFD" role, so it passes the
-// existence check and then collides with that role in the validated clone
-// (its unknown fallback is never seen, and the new role vanishes on save).
+// Saving applies the same U+FFFD rewrite to role names and facts: "\x80"
+// is a different Go string from an existing "\uFFFD" role, so without this
+// guard it passes the existence check and then collides with that role on
+// save (and facts would be saved rewritten).
 func TestRoleModelInvalidUTF8ArgumentsRefused(t *testing.T) {
 	fixture := strings.Replace(roleIntentFixture, `"fast": {`,
 		`"\ufffd": {"name": "m9", "provider": "local", "type": "dense"},

@@ -439,7 +439,7 @@ func referenceFields(t reflect.Type) []string {
 	seen := map[reflect.Type]bool{}
 	var walk func(reflect.Type)
 	walk = func(t reflect.Type) {
-		for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Map {
+		for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Map || t.Kind() == reflect.Array {
 			t = t.Elem()
 		}
 		if t.Kind() != reflect.Struct || seen[t] {
@@ -483,10 +483,18 @@ func TestConfigCloneIsByteExactAndSharesNothing(t *testing.T) {
 			switch a.Kind() {
 			case reflect.Pointer:
 				walk(path, a.Elem(), b.Elem())
+			case reflect.Slice:
+				for i := range a.Len() {
+					walk(path, a.Index(i), b.Index(i))
+				}
 			case reflect.Map:
 				for it := a.MapRange(); it.Next(); {
 					walk(path, it.Value(), b.MapIndex(it.Key()))
 				}
+			}
+		case reflect.Array:
+			for i := range a.Len() {
+				walk(path, a.Index(i), b.Index(i))
 			}
 		case reflect.Struct:
 			for i := range a.NumField() {
