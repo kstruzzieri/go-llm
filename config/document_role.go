@@ -456,8 +456,9 @@ func (d *Document) forkSeedSourceLocked(sourceRole string) (json.RawMessage, boo
 	var raw struct {
 		Models map[string]json.RawMessage `json:"models"`
 	}
-	// rawBytes is parse-valid by Document invariant. Mirror Config.clone's
-	// bug backstop: never silently turn invariant corruption into a lossy fork.
+	// rawBytes is parse-valid by Document invariant, so a parse failure is a
+	// bug: panic rather than silently turn invariant corruption into a lossy
+	// fork.
 	if err := json.Unmarshal(d.rawBytes, &raw); err != nil {
 		panic(fmt.Sprintf("config: fork seed parse raw: %v", err))
 	}
