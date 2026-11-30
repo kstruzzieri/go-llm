@@ -35,7 +35,25 @@ type recipeInvocationHint struct {
 	hint    recipe.ModelHint
 }
 
+// discoverRecipes is dir's catalog and a diagnostic line per problem
+// candidate, as /recipes reload prints them.
 func discoverRecipes(dir string) (map[string]recipe.Recipe, []string, error) {
+	catalog, problems, err := scanRecipes(dir)
+	var diagnostics []string
+	for _, p := range problems {
+		diagnostics = append(diagnostics, p.line)
+	}
+	return catalog, diagnostics, err
+}
+
+// recipeProblem is one problem candidate: its diagnostic line, and the
+// collision when its name is a built-in command's (a duplicate included).
+type recipeProblem struct {
+	line      string
+	collision *recipeCollision
+}
+
+func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) {
 	catalog := make(map[string]recipe.Recipe)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -85,34 +103,60 @@ func discoverRecipes(dir string) (map[string]recipe.Recipe, []string, error) {
 		}
 		candidates = append(candidates, c)
 	}
-	var diagnostics []string
+	var problems []recipeProblem
 	for _, c := range candidates {
 		if c.r.Name != "" && claims[c.r.Name] > 1 {
 			c.problem = "/" + c.r.Name + " has duplicate recipe names"
 		}
-		if c.problem != "" {
-			diagnostics = append(diagnostics, fmt.Sprintf("recipes: %s: %s", quotedField(c.filename), gitContextText(c.problem)))
-		} else {
+		if c.problem == "" {
 			catalog[c.r.Name] = c.r
+			continue
 		}
+		p := recipeProblem{line: fmt.Sprintf("recipes: %s: %s", quotedField(c.filename), gitContextText(c.problem))}
+		if reserved[c.r.Name] {
+			p.collision = &recipeCollision{name: c.r.Name, file: filepath.Join(dir, c.filename)}
+		}
+		problems = append(problems, p)
 	}
-	return catalog, diagnostics, nil
+	return catalog, problems, nil
 }
 
-func loadRecipes(out io.Writer, sess *replSession) {
+// recipeCollision is a recipe whose name is a built-in command's: the name
+// and the recipe file's path.
+type recipeCollision struct{ name, file string }
+
+// problem is the startup needs-attention entry for c.
+func (c recipeCollision) problem() attentionEntry {
+	return attentionEntry{
+		headline:    parts("recipe ", field("/"+c.name), " clashes with a built-in command"),
+		consequence: "Golem works; the recipe cannot run.",
+		fix:         parts(`change "name" in `, cleanPart(shortHome(c.file)), ", then run ", keep("/recipes reload")),
+	}
+}
+
+// loadRecipes loads the startup catalog and prints its diagnostics, except
+// for recipes named like built-in commands, which it returns for the startup
+// view to count. /recipes reload prints every diagnostic.
+func loadRecipes(out io.Writer, sess *replSession) []recipeCollision {
 	if sess.commandsDir == "" {
 		_, _ = fmt.Fprintln(out, "recipes: directory unavailable")
-		return
+		return nil
 	}
-	catalog, diagnostics, err := discoverRecipes(sess.commandsDir)
+	catalog, problems, err := scanRecipes(sess.commandsDir)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "recipes: directory unavailable: %s\n", gitContextText(err.Error()))
-		return
+		return nil
 	}
 	sess.recipes = catalog
-	for _, diagnostic := range diagnostics {
-		_, _ = fmt.Fprintln(out, diagnostic)
+	var collisions []recipeCollision
+	for _, p := range problems {
+		if p.collision != nil {
+			collisions = append(collisions, *p.collision)
+			continue
+		}
+		_, _ = fmt.Fprintln(out, p.line)
 	}
+	return collisions
 }
 
 func handleRecipes(out io.Writer, sess *replSession, fields []string) {

@@ -122,38 +122,50 @@ func renderCommandResponse(style consoleStyle, lead, summary string, entries []a
 		out = append(out, wrapParts([]textPart{plain(lead + summary)}, style.width, "", base)...)
 	}
 	for i, e := range entries {
-		first, ind, num := lead, base, ""
 		switch {
 		case numbered:
-			num = strconv.Itoa(i + 1)
-			first = base + num + "  "
-			ind = base + strings.Repeat(" ", len(num)+2)
+			out = append(out, numberedEntry(style, e, verbose, base, strconv.Itoa(i+1), "  ")...)
 		case alwaysSummary:
-			first = base
-		}
-		hl := wrapParts(e.headline, style.width, first, ind)
-		if num != "" { // paint the number after wrapping, so colour never counts as width
-			hl[0] = base + style.paint(sgrYellowBold, num) + hl[0][len(base)+len(num):]
-		}
-		out = append(out, hl...)
-		if e.reason != "" {
-			out = append(out, wrapParts([]textPart{plain(e.reason)}, style.width, ind, ind)...)
-		}
-		if e.consequence != "" {
-			out = append(out, wrapParts([]textPart{plain(e.consequence)}, style.width, ind, ind)...)
-		}
-		if len(e.fix) > 0 {
-			fx := wrapParts(e.fix, style.width, ind+"Fix: ", ind+"     ")
-			fx[0] = ind + style.paint(sgrGreenBold, "Fix:") + fx[0][len(ind)+4:]
-			out = append(out, fx...)
-		}
-		if verbose && e.detail != "" {
-			for _, l := range wrapParts([]textPart{plain(e.detail)}, style.width, ind+"Detail: ", ind+"        ") {
-				out = append(out, style.paint(sgrDim, l))
-			}
+			out = append(out, renderEntryBody(style, e, verbose, base, base)...)
+		default:
+			out = append(out, renderEntryBody(style, e, verbose, lead, base)...)
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// renderEntryBody draws one entry: its headline after first, then its reason,
+// consequence, Fix: and (when verbose) Detail: lines at the continuation
+// indent ind, each wrapped at style.width.
+func renderEntryBody(style consoleStyle, e attentionEntry, verbose bool, first, ind string) []string {
+	out := wrapParts(e.headline, style.width, first, ind)
+	if e.reason != "" {
+		out = append(out, wrapParts([]textPart{plain(e.reason)}, style.width, ind, ind)...)
+	}
+	if e.consequence != "" {
+		out = append(out, wrapParts([]textPart{plain(e.consequence)}, style.width, ind, ind)...)
+	}
+	if len(e.fix) > 0 {
+		fx := wrapParts(e.fix, style.width, ind+"Fix: ", ind+"     ")
+		fx[0] = ind + style.paint(sgrGreenBold, "Fix:") + fx[0][len(ind)+4:]
+		out = append(out, fx...)
+	}
+	if verbose && e.detail != "" {
+		for _, l := range wrapParts([]textPart{plain(e.detail)}, style.width, ind+"Detail: ", ind+"        ") {
+			out = append(out, style.paint(sgrDim, l))
+		}
+	}
+	return out
+}
+
+// numberedEntry draws e numbered: num at column len(base), the text after
+// gap, continuation lines under the text. The number is painted after
+// wrapping, so colour never counts as width.
+func numberedEntry(style consoleStyle, e attentionEntry, verbose bool, base, num, gap string) []string {
+	first := base + num + gap
+	lines := renderEntryBody(style, e, verbose, first, strings.Repeat(" ", len(first)))
+	lines[0] = base + style.paint(sgrYellowBold, num) + lines[0][len(base)+len(num):]
+	return lines
 }
 
 // startupView holds what startup decided for the golem section and the -v
@@ -174,6 +186,125 @@ type startupView struct {
 	profileReason string
 	// printed is set by transition before it writes, so it never runs twice.
 	printed bool
+	// problems are the non-chain needs-attention entries, in recorded order.
+	problems []attentionEntry
+	// chain and dispatch are the startup chain checks that passed: the agent
+	// chain's and the -dispatch-role chain's. A failed check is main's.
+	chain, dispatch []chainOutcome
+	// collisions are the startup recipes named like built-in commands.
+	collisions []recipeCollision
+}
+
+// attention is every startup problem: the non-chain problems in recorded
+// order, the agent chain's entries, the dispatch chain's, then one per recipe
+// collision. Deferred chain entries are notes, never problems.
+func (v *startupView) attention(rf repairFacts) []attentionEntry {
+	out := slices.Clone(v.problems)
+	out = append(out, outcomeEntries(groupOutcomes(v.chain, rf, false), callerStartup, rf)...)
+	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
+	for _, c := range v.collisions {
+		out = append(out, c.problem())
+	}
+	return out
+}
+
+// editUnavailableProblem is /edit with no data directory to keep its drafts.
+func editUnavailableProblem() attentionEntry {
+	return attentionEntry{
+		headline:    parts("/edit is unavailable"),
+		reason:      "golem could not find its data directory.",
+		consequence: "Golem works; /edit does not.",
+		fix:         parts("set HOME or XDG_DATA_HOME, then restart golem"),
+	}
+}
+
+// needAttention is the count title: "1 needs attention", "N need attention".
+func needAttention(n int) string {
+	if n == 1 {
+		return "1 needs attention"
+	}
+	return strconv.Itoa(n) + " need attention"
+}
+
+// renderNeedsAttention is the REPL's needs-attention section (spec section
+// 6): a yellow bold title in the rule, then each entry numbered, the number at
+// column 0 and the text and its continuations at column 3. No entries give
+// "". There is no trailing newline.
+func renderNeedsAttention(style consoleStyle, entries []attentionEntry, verbose bool, subtitle string) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	out := []string{style.ruleSGR(sgrYellowBold, needAttention(len(entries)), subtitle)}
+	for i, e := range entries {
+		num := strconv.Itoa(i + 1)
+		out = append(out, numberedEntry(style, e, verbose, "", num, strings.Repeat(" ", max(1, 3-len(num))))...)
+	}
+	return strings.Join(out, "\n")
+}
+
+// renderHeadlessAttention is a headless run's needs-attention block: "golem:"
+// and the count, then every entry numbered, a lone one too, the number at
+// column 3. No entries give "". There is no trailing newline.
+func renderHeadlessAttention(style consoleStyle, entries []attentionEntry, verbose bool) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	out := []string{"golem: " + needAttention(len(entries))}
+	for i, e := range entries {
+		out = append(out, numberedEntry(style, e, verbose, "   ", strconv.Itoa(i+1), "  ")...)
+	}
+	return strings.Join(out, "\n")
+}
+
+// attentionBlock is the mode's needs-attention block; "" for none.
+func (v *startupView) attentionBlock(style consoleStyle, rf repairFacts, f flags) string {
+	if isREPLMode(f) {
+		return renderNeedsAttention(style, v.attention(rf), f.verbose, "")
+	}
+	return renderHeadlessAttention(style, v.attention(rf), f.verbose)
+}
+
+// flush is the failure path's view: when setup fails before the transition,
+// the problems recorded so far print once, without the golem section, so the
+// fatal line that follows is not the only thing the user learns. facts gives
+// the repair facts, nil before bundle bootstrap. Best-effort, as transition.
+func (v *startupView) flush(stderr *os.File, spacer *blockSpacer, facts func() repairFacts, f flags) {
+	if v.printed {
+		return
+	}
+	var rf repairFacts
+	if facts != nil {
+		rf = facts()
+	}
+	block := v.attentionBlock(styleFor(stderr, f.noColor), rf, f)
+	if block == "" {
+		return
+	}
+	v.printed = true
+	_ = spacer.writeBlock(stderr, block+"\n")
+}
+
+// chainLines are the -v model chain: each startup check under its heading.
+// Recommendation mode with no outcomes (no resolver) says a candidate was
+// found, never which one serves.
+func (v *startupView) chainLines(sess *replSession) []string {
+	var out []string
+	if sel := sess.selection; len(v.chain) > 0 || sel.useRecommend {
+		out = append(out, "tool-capability check at startup")
+		if len(v.chain) == 0 {
+			out = append(out, "  model recommendation (use case: "+displayField(sel.useCase)+"): a candidate was found; its tool calls were not checked at startup")
+		}
+		for _, o := range v.chain {
+			out = append(out, outcomeChainLine(o))
+		}
+	}
+	if len(v.dispatch) > 0 {
+		out = append(out, "tool-capability check at startup (dispatch)")
+		for _, o := range v.dispatch {
+			out = append(out, outcomeChainLine(o))
+		}
+	}
+	return out
 }
 
 // golemRow is one labeled row of the golem section.
@@ -327,6 +458,13 @@ func noteParts(sess *replSession, v *startupView, headless bool) [][]textPart {
 		notes = append(notes, []textPart{plain("summarize uses the same model as chat ("), keep(displayField(sess.summarizeModel)),
 			plain("); set defaults.summarize to a cheaper model to lower compression cost")})
 	}
+	// A deferred chain entry has nothing to fix yet (Decision 2), worded as
+	// renderSwitchOutcomes words it. Grouping reads no repair fact for it.
+	for _, g := range groupOutcomes(slices.Concat(v.chain, v.dispatch), repairFacts{}, true) {
+		if g[0].cause == outcomeDeferred {
+			notes = append(notes, outcomeEntry(g, callerStartup, repairFacts{}).headline)
+		}
+	}
 	return notes
 }
 
@@ -366,7 +504,6 @@ func liveDetails(sess *replSession, includeEmptyProjectContext bool) []string {
 
 // renderDetails draws the -v details: the rule, each line unwrapped, then the
 // chain lines. There is no trailing newline.
-// ponytail: chain is nil until Task 3 renders the model chain.
 func renderDetails(style consoleStyle, lines []string, chain []string) string {
 	return strings.Join(slices.Concat([]string{style.rule("details", "")}, lines, chain), "\n")
 }
@@ -382,20 +519,25 @@ func (v *startupView) details(sess *replSession, f flags) []string {
 }
 
 // transition prints the startup view once, at the mode's switch from setup to
-// work. The REPL gets the golem section, the -v details, then a separator
-// before the prompt; a headless run gets the commands disclosure and notes,
-// then the -v details. It marks itself printed first and writes best-effort:
-// a failed write changes nothing else.
-func (v *startupView) transition(stderr *os.File, spacer *blockSpacer, sess *replSession, f flags) {
+// work. The REPL gets the golem section, the -v details, needs attention,
+// then a separator before the prompt; a headless run gets the commands
+// disclosure and notes, the -v details, then needs attention. rf names the
+// repairs. It marks itself printed first and writes best-effort: a failed
+// write changes nothing else.
+func (v *startupView) transition(stderr *os.File, spacer *blockSpacer, sess *replSession, f flags, rf repairFacts) {
 	if v.printed {
 		return
 	}
 	v.printed = true
 	style := styleFor(stderr, f.noColor)
+	attention := v.attentionBlock(style, rf, f)
 	if isREPLMode(f) {
 		_ = spacer.writeBlock(stderr, renderGolemSection(style, golemRows(sess, v, sess.stdinTerminal))+"\n")
 		if f.verbose {
-			_ = spacer.writeBlock(stderr, renderDetails(style, v.details(sess, f), nil)+"\n")
+			_ = spacer.writeBlock(stderr, renderDetails(style, v.details(sess, f), v.chainLines(sess))+"\n")
+		}
+		if attention != "" {
+			_ = spacer.writeBlock(stderr, attention+"\n")
 		}
 		spacer.separate(stderr)
 		return
@@ -418,6 +560,9 @@ func (v *startupView) transition(stderr *os.File, spacer *blockSpacer, sess *rep
 	}
 	if f.verbose {
 		details := append([]string{"workspace: " + displayField(sess.root)}, v.details(sess, f)...)
-		_ = spacer.writeBlock(stderr, renderDetails(style, details, nil)+"\n")
+		_ = spacer.writeBlock(stderr, renderDetails(style, details, v.chainLines(sess))+"\n")
+	}
+	if attention != "" {
+		_ = spacer.writeBlock(stderr, attention+"\n")
 	}
 }

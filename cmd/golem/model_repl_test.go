@@ -2254,7 +2254,7 @@ func TestConsentNotShownBeatsDenial(t *testing.T) {
 			return errors.New("tcflush:\tinput/output error")
 		})
 		want := escaped + `; typed-ahead input could not be discarded and may reach the shell: tcflush:\tinput/output error`
-		if got := fatalLine(joined, repairFacts{}, consoleStyle{false, 80}); got != "golem: "+want+"\n" {
+		if got := fatalLine(joined, repairFacts{}, consoleStyle{false, 80}, false); got != "golem: "+want+"\n" {
 			t.Errorf("main's final line =\n%q\nwant\n%q", got, "golem: "+want+"\n")
 		}
 	})
@@ -2341,7 +2341,7 @@ func TestHostileNamesInWriters(t *testing.T) {
 	sess := &replSession{configOrigin: origin, configLoaded: true}
 	const fix = `Fix: in /cfg/models.json, set "evil\nrole\u202e" to a model name p lists`
 	for _, tc := range []struct{ name, got, want string }{
-		{"main", fatalLine(oe, facts, consoleStyle{false, 200}), `golem: the agent chain failed its tool-capability check p doesn't list model "m\x1b[31m" Golem does not start. ` + fix},
+		{"main", fatalLine(oe, facts, consoleStyle{false, 200}, false), `golem: the agent chain failed its tool-capability check p doesn't list model "m\x1b[31m" Golem does not start. ` + fix},
 		{"model set", refusalText(t.Context(), sess, "model unchanged: ", "the chain failed its tool-capability check", callerSwitchRefused, oe),
 			`model unchanged: p doesn't list model "m\x1b[31m" Golem keeps the current model. ` + fix},
 		{"recipe", refusalText(t.Context(), sess, "recipes: ", "the hinted chain failed its tool-capability check", callerRecipeRefused, &recipeHintRefusedError{err: oe}),
@@ -2368,7 +2368,7 @@ func TestConsentNotShownDenialEscaped(t *testing.T) {
 	err := fmt.Errorf("%w; the model-server section %w: %w", denied, errConsentNotShown, errors.New("section write failed"))
 	const want = `provider: destination provider cl\x1b]0;pwn\aoud not admitted for agent; the model-server section could not be shown: section write failed`
 	for _, tc := range []struct{ name, got, want string }{
-		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
+		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}, false), "golem: " + want + "\n"},
 		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
 	} {
 		if tc.got != tc.want {
@@ -2400,7 +2400,7 @@ func TestJoinedDenialOneLine(t *testing.T) {
 	err := errors.Join(&provider.DestinationDeniedError{Provider: "cl\u202eoud", Purpose: "agent"}, errors.New("second cause"))
 	const want = `provider: destination provider cl` + `\u202eoud not admitted for agent; second cause`
 	for _, tc := range []struct{ name, got, want string }{
-		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
+		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}, false), "golem: " + want + "\n"},
 		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
 	} {
 		if tc.got != tc.want {

@@ -456,3 +456,107 @@ func TestProfileReason(t *testing.T) {
 		})
 	}
 }
+
+// startupEntry is the spec section 6 sample problem, worded for a startup
+// that goes on.
+func startupEntry() attentionEntry {
+	e := twoEntries()[0]
+	e.consequence = "Golem works without them."
+	return e
+}
+
+// The needs-attention section from spec section 6: a yellow bold title in the
+// rule, each number at column 0, its text and continuations at column 3.
+func TestNeedsAttentionGolden(t *testing.T) {
+	style := consoleStyle{false, 75}
+	got := renderNeedsAttention(style, []attentionEntry{startupEntry()}, false, "")
+	want := style.rule("1 needs attention", "") + "\n" +
+		"1  opencode doesn't list 2 fallback models: deepseek-v4-flash, mimo-v2.5\n" +
+		"   Golem works without them.\n" +
+		"   Fix: in ~/.config/go-llm/models.json, set cloud-flash and cloud-mimo to\n" +
+		"        model names opencode lists, or remove them from the fallback lists"
+	if got != want {
+		t.Errorf("needs attention:\n%s\nwant:\n%s", got, want)
+	}
+	if got := renderNeedsAttention(style, nil, false, ""); got != "" {
+		t.Errorf("no entries rendered %q, want nothing", got)
+	}
+	// Two or more: "need", and every number at column 0 with its text at 3.
+	es := []attentionEntry{startupEntry(), {headline: []textPart{plain("second")}, consequence: "c"}}
+	two := strings.Split(renderNeedsAttention(style, es, false, ""), "\n")
+	if len(two) != 7 || !strings.HasPrefix(two[0], "── 2 need attention ") || two[5] != "2  second" || two[6] != "   c" {
+		t.Errorf("two entries:\n%s", strings.Join(two, "\n"))
+	}
+	// Color: the title and each number yellow bold, Fix: green bold, the
+	// text under the color unchanged.
+	colored := renderNeedsAttention(consoleStyle{true, 75}, es, false, "")
+	for _, w := range []string{"\x1b[" + sgrYellowBold + "m2 need attention\x1b[0m", "\x1b[" + sgrYellowBold + "m1\x1b[0m  opencode", "\x1b[" + sgrYellowBold + "m2\x1b[0m  second", "\x1b[" + sgrGreenBold + "mFix:\x1b[0m"} {
+		if !strings.Contains(colored, w) {
+			t.Errorf("colored section lacks %q:\n%q", w, colored)
+		}
+	}
+	if s := sgrRE.ReplaceAllString(colored, ""); s != renderNeedsAttention(style, es, false, "") {
+		t.Errorf("color changed the text:\n%s", s)
+	}
+	// Ten or more keep the text at column 3.
+	var ten []attentionEntry
+	for range 10 {
+		ten = append(ten, attentionEntry{headline: []textPart{plain("h")}, consequence: "c"})
+	}
+	if lines := strings.Split(renderNeedsAttention(style, ten, false, ""), "\n"); len(lines) != 21 || lines[19] != "10 h" || lines[20] != "   c" {
+		t.Errorf("ten entries = %q", lines)
+	}
+}
+
+// Verbose entries add their dim Detail: line under the text.
+func TestNeedsAttentionVerboseDetail(t *testing.T) {
+	es := []attentionEntry{{headline: []textPart{plain("h")}, consequence: "c", detail: "model list at http://x: HTTP 500 Internal Server Error"}}
+	if got := renderNeedsAttention(consoleStyle{false, 80}, es, false, ""); strings.Contains(got, "Detail:") {
+		t.Errorf("detail without -v:\n%s", got)
+	}
+	if got := renderNeedsAttention(consoleStyle{false, 80}, es, true, ""); !strings.Contains(got, "\n   Detail: model list at http://x: HTTP 500 Internal Server Error") {
+		t.Errorf("detail with -v:\n%s", got)
+	}
+	if got := renderHeadlessAttention(consoleStyle{false, 80}, es, true); !strings.Contains(got, "\n      Detail: model list") {
+		t.Errorf("headless detail with -v:\n%s", got)
+	}
+}
+
+// Headless output numbers a lone problem too, its number at column 3 (spec
+// Decision 5); the block opens with golem: and the count.
+func TestHeadlessAttentionNumbered(t *testing.T) {
+	style := consoleStyle{false, 80}
+	e := attentionEntry{headline: []textPart{plain("head")}, consequence: "Golem works without it.", fix: []textPart{plain("do it")}}
+	if got, want := renderHeadlessAttention(style, []attentionEntry{e}, false),
+		"golem: 1 needs attention\n   1  head\n      Golem works without it.\n      Fix: do it"; got != want {
+		t.Errorf("one entry:\n%q\nwant\n%q", got, want)
+	}
+	if got := renderHeadlessAttention(style, []attentionEntry{e, e}, false); !strings.HasPrefix(got, "golem: 2 need attention\n   1  head\n") || !strings.Contains(got, "\n   2  head\n") {
+		t.Errorf("two entries:\n%s", got)
+	}
+	if got := renderHeadlessAttention(style, nil, false); got != "" {
+		t.Errorf("no entries rendered %q", got)
+	}
+	// Through a -p run with a missing fallback.
+	spacingEnv(t)
+	m := newMock857(t, "agent-model")
+	_, stderr, err := runView(t, "", runHooks{}, viewArgs(missingFallbackCfg(t, m.URL, "gone-model"), t.TempDir(), "-p", "say done")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stderr, "\ngolem: 1 needs attention\n   1  local doesn't list fallback model gone-model\n      Golem works without it.\n") {
+		t.Errorf("-p stderr:\n%s", stderr)
+	}
+}
+
+// ruleSGR paints the title in the given color; rule is ruleSGR with bold.
+func TestRuleSGR(t *testing.T) {
+	s := consoleStyle{true, 40}
+	if got := s.ruleSGR(sgrYellowBold, "t", ""); !strings.Contains(got, "\x1b["+sgrYellowBold+"mt\x1b[0m") ||
+		sgrRE.ReplaceAllString(got, "") != sgrRE.ReplaceAllString(s.rule("t", ""), "") {
+		t.Errorf("ruleSGR = %q", got)
+	}
+	if s.rule("t", "sub") != s.ruleSGR(sgrBold, "t", "sub") {
+		t.Error("rule is not ruleSGR with bold")
+	}
+}

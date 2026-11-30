@@ -24,6 +24,53 @@ type inputCeilingResolution struct {
 	ceiling      int
 	source       inputCeilingSource
 	fallbackFrom string // the chain entries that put the safe default in, comma-separated
+	// The safe fallback's cause: why the default binds, the entries that put
+	// it in (unjoined), and whether -output-reserve was passed.
+	fallbackReason    fallbackReason
+	fallbackSelectors []string
+	explicitReserve   bool
+}
+
+// fallbackReason is why a safe-fallback ceiling binds.
+type fallbackReason uint8
+
+const (
+	fallbackNamed     fallbackReason = iota // configured entries lack context metadata
+	fallbackRecommend                       // recommendation candidates have unknown windows
+	fallbackReserve                         // the output reserve consumes every known window
+)
+
+// problem is the startup needs-attention entry for a safe-fallback ceiling,
+// its repair named from rf.
+func (r inputCeilingResolution) problem(rf repairFacts) attentionEntry {
+	head := fmt.Sprintf("the input ceiling fell back to %d tokens: ", r.ceiling)
+	e := attentionEntry{consequence: "Golem works with the smaller ceiling.", fix: parts("pass ", keep("-input-ceiling"), " with the model's context size")}
+	switch {
+	case r.fallbackReason == fallbackRecommend:
+		e.headline = parts(head + "the recommended models' context sizes are unknown")
+	case r.fallbackReason == fallbackReserve:
+		// Raising -input-ceiling cannot make these models routable.
+		e.headline = parts(head + "the output reserve uses every model's whole context window")
+		e.fix = parts("use models with larger context windows, or set a smaller ", keep("-output-reserve"))
+		if r.explicitReserve {
+			e.fix = parts("lower ", keep("-output-reserve"), ", or use models with larger context windows")
+		}
+	case len(r.fallbackSelectors) == 0: // nothing resolved, and nothing to name
+		e.headline = parts(head + "model context metadata unavailable")
+	default:
+		var sels []textPart
+		for i, s := range r.fallbackSelectors {
+			if i > 0 {
+				sels = append(sels, plain(", "))
+			}
+			sels = append(sels, field(s))
+		}
+		e.headline = parts(head+"model context metadata unavailable for ", sels)
+		if rf.edits() {
+			e.fix = parts(`set "context_window" for `, sels, " in ", cleanPart(rf.configPath))
+		}
+	}
+	return e
 }
 
 type toolCallExplainer interface {
@@ -66,6 +113,7 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 	ceiling := 0
 	knownMin := 0 // smallest window with real metadata; 0 when none
 	usedFallback := false
+	reserveConsumed := false // a known window the output reserve used up
 	var fallbackFrom []string
 	// entry names the chain entry in the line when it falls back; "" when
 	// no single entry is to blame.
@@ -98,6 +146,7 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 				// admitted, so routing always serves from other chain entries.
 				// Letting it set the chain minimum would crush the ceiling for
 				// the models that actually carry the session.
+				reserveConsumed = true
 				return
 			}
 			if outputReserve <= 0 {
@@ -202,7 +251,8 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 			}
 		}
 	}
-	if ceiling == 0 {
+	nothingAdmitted := ceiling == 0
+	if nothingAdmitted {
 		add(nil, "")
 	}
 
@@ -210,7 +260,16 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 	// or below it sets the ceiling whatever the other entries do, and naming
 	// them would point at a fix that cannot raise the budget.
 	if usedFallback && (knownMin == 0 || knownMin > agent.DefaultInputCeiling) {
-		return inputCeilingResolution{ceiling: ceiling, source: inputCeilingSafeFallback, fallbackFrom: strings.Join(fallbackFrom, ", ")}
+		res := inputCeilingResolution{ceiling: ceiling, source: inputCeilingSafeFallback, fallbackFrom: strings.Join(fallbackFrom, ", "),
+			fallbackSelectors: fallbackFrom, explicitReserve: outputReserve > 0}
+		switch {
+		case len(fallbackFrom) > 0: // named entries are the fix, whatever else applies
+		case nothingAdmitted && reserveConsumed:
+			res.fallbackReason = fallbackReserve
+		case len(chain) == 0:
+			res.fallbackReason = fallbackRecommend
+		}
+		return res
 	}
 	return inputCeilingResolution{ceiling: ceiling, source: inputCeilingChainMinimum}
 }

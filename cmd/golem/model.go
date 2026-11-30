@@ -128,14 +128,14 @@ type modelPreparation struct {
 // caller validates this whole value first and only then publishes, so a
 // failed preparation installs nothing.
 type preparedModel struct {
-	plan        chainPlan              // the plan these outputs were resolved for
-	warnings    []string               // per-entry preflight diagnostics, in chain order
-	outcomes    []chainOutcome         // the same checks, typed, for the human writers
-	thinkOpts   provider.ModelOptions  // ONLY Think/ThinkEffort are meaningful
-	thinkNotice string                 // one-line explanation when thinking was cleared
-	ceiling     inputCeilingResolution // value + source, for the startup/status line
-	budget      agent.Budget           // derived from the ceiling, reserve, and warn percent
-	caller      agent.ModelCaller      // strict chain caller for the orchestrator factory
+	plan         chainPlan              // the plan these outputs were resolved for
+	warnings     []string               // per-entry preflight diagnostics, in chain order
+	outcomes     []chainOutcome         // the same checks, typed, for the human writers
+	thinkOpts    provider.ModelOptions  // ONLY Think/ThinkEffort are meaningful
+	thinkIgnored *thinkIgnored          // set when thinking was cleared
+	ceiling      inputCeilingResolution // value + source, for the startup/status line
+	budget       agent.Budget           // derived from the ceiling, reserve, and warn percent
+	caller       agent.ModelCaller      // strict chain caller for the orchestrator factory
 }
 
 // prepareModel runs the post-admission preparation for one already-admitted
@@ -161,7 +161,7 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 	if err != nil {
 		return preparedModel{plan: in.plan, warnings: warnings, outcomes: outcomes}, err
 	}
-	thinkOpts, thinkNotice := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
+	thinkOpts, ignored := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
 	ceiling := resolveInputCeiling(ctx, in.models, in.plan.chain, in.plan.useCase,
 		in.inputCeiling, in.outputReserve, in.resolver != nil)
 	budget := agent.Budget{InputCeiling: ceiling.ceiling, OutputReserve: in.outputReserve}
@@ -171,14 +171,14 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 		budget.Pressure = agent.PressureThresholdsForWarn(float64(in.pressureWarn) / 100)
 	}
 	return preparedModel{
-		plan:        in.plan,
-		warnings:    warnings,
-		outcomes:    outcomes,
-		thinkOpts:   thinkOpts,
-		thinkNotice: thinkNotice,
-		ceiling:     ceiling,
-		budget:      budget,
-		caller:      newActiveChainCaller(in.router, in.plan),
+		plan:         in.plan,
+		warnings:     warnings,
+		outcomes:     outcomes,
+		thinkOpts:    thinkOpts,
+		thinkIgnored: ignored,
+		ceiling:      ceiling,
+		budget:       budget,
+		caller:       newActiveChainCaller(in.router, in.plan),
 	}, nil
 }
 
@@ -390,7 +390,7 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 	if oe, ok := preflightOutcomesOf(err); ok {
 		if ctx.Err() != nil {
 			// Any cause but outcomeNotChecked: the caller's plain consequence.
-			return lead + "the check was interrupted. " + caller.consequence(outcomeCheckFailed) + "\n"
+			return lead + "the check was interrupted. " + caller.consequenceFor(outcomeCheckFailed, 1) + "\n"
 		}
 		rf := sess.repairFacts()
 		if groups := groupOutcomes(oe.outcomes, rf, false); len(groups) > 0 {
@@ -529,7 +529,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		options:     applyThinkOptions(sess.runtime.ModelOptions(), prep.thinkOpts),
 		budget:      prep.budget,
 		outcomes:    prep.outcomes,
-		thinkNotice: prep.thinkNotice,
+		thinkNotice: prep.thinkIgnored.notice(),
 	}, newGrantAdmitted, nil
 }
 

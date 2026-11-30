@@ -652,18 +652,21 @@ func TestAgentMemoryRequest(t *testing.T) {
 	}
 }
 
+// #857: a session that did not open no longer bends the detail line; the
+// caller is told working notes are disabled and records a problem for it.
 func TestAgentMemoryNotice(t *testing.T) {
 	cases := []struct {
 		enabled, sessionUp bool
 		want               string
+		notesDisabled      bool
 	}{
-		{false, true, ""},
-		{true, true, "agent memory: enabled"},
-		{true, false, "agent memory: enabled (session unavailable; working notes disabled)"},
+		{false, true, "", false},
+		{true, true, "agent memory: enabled", false},
+		{true, false, "agent memory: enabled", true},
 	}
 	for _, c := range cases {
-		if got := agentMemoryNotice(c.enabled, c.sessionUp); got != c.want {
-			t.Errorf("agentMemoryNotice(%v, %v) = %q, want %q", c.enabled, c.sessionUp, got, c.want)
+		if got, disabled := agentMemoryNotice(c.enabled, c.sessionUp); got != c.want || disabled != c.notesDisabled {
+			t.Errorf("agentMemoryNotice(%v, %v) = %q, %v; want %q, %v", c.enabled, c.sessionUp, got, disabled, c.want, c.notesDisabled)
 		}
 	}
 }

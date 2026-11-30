@@ -728,3 +728,56 @@ func TestRecipeDiscoveryNeverProbesHints(t *testing.T) {
 		}
 	})
 }
+
+// R12-6: startup returns every reserved-name recipe as a collision, a
+// duplicated reserved name included, and prints the other diagnostics as
+// today; /recipes reload still prints today's diagnostic for every problem
+// candidate.
+func TestLoadRecipesSplitsReservedCollisions(t *testing.T) {
+	dir := t.TempDir()
+	r := reviewRecipe()
+	writeRecipe(t, dir, "review.recipe.json", r)
+	r.Name = "quit"
+	writeRecipe(t, dir, "quit.recipe.json", r)
+	r.Name = "help"
+	writeRecipe(t, dir, "h1.recipe.json", r)
+	writeRecipe(t, dir, "h2.recipe.json", r)
+	r.Name = "dupe"
+	writeRecipe(t, dir, "d1.recipe.json", r)
+	writeRecipe(t, dir, "d2.recipe.json", r)
+	sess := &replSession{commandsDir: dir}
+	var startup strings.Builder
+	got := loadRecipes(&startup, sess)
+	want := []recipeCollision{
+		{"help", filepath.Join(dir, "h1.recipe.json")},
+		{"help", filepath.Join(dir, "h2.recipe.json")},
+		{"quit", filepath.Join(dir, "quit.recipe.json")},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("collisions = %+v, want %+v", got, want)
+	}
+	if want := "recipes: \"d1.recipe.json\": /dupe has duplicate recipe names\nrecipes: \"d2.recipe.json\": /dupe has duplicate recipe names\n"; startup.String() != want {
+		t.Errorf("startup diagnostics =\n%s\nwant\n%s", startup.String(), want)
+	}
+	if names := catalogNames(sess.recipes); !reflect.DeepEqual(names, []string{"review"}) {
+		t.Errorf("catalog = %v", names)
+	}
+	reload := slash(t, sess, "/recipes reload")
+	for _, line := range []string{
+		`recipes: "d1.recipe.json": /dupe has duplicate recipe names`, `recipes: "d2.recipe.json": /dupe has duplicate recipe names`,
+		`recipes: "h1.recipe.json": /help has duplicate recipe names`, `recipes: "h2.recipe.json": /help has duplicate recipe names`,
+		`recipes: "quit.recipe.json": /quit is reserved by a built-in command`,
+	} {
+		if strings.Count(reload, line+"\n") != 1 {
+			t.Errorf("/recipes reload lacks %q:\n%s", line, reload)
+		}
+	}
+	// The entry names the file, shortened under the home directory and cleaned.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	e := entryTextOf(recipeCollision{name: "help", file: filepath.Join(home, "c\x1bd", "help.recipe.json")}.problem())
+	if want := (entryText{headline: "recipe /help clashes with a built-in command", consequence: "Golem works; the recipe cannot run.",
+		fix: `change "name" in ~/c\x1bd/help.recipe.json, then run /recipes reload`}); e != want {
+		t.Errorf("entry = %+v, want %+v", e, want)
+	}
+}

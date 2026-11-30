@@ -604,25 +604,19 @@ type startupInfo struct {
 	suppliedByUseCase string // Defaults key that supplied the active role
 	bootstrapWarns    []error
 	preflightWarns    []string
-	retrieveLine      string
-	retrievePartial   bool // retrieveLine is the partial-index warning
+	retrieveLine      string // "" for a partial index, which is a problem
 	retrieveOmitted   bool
-	retrieveRequested bool // -rag-db, -no-rag, or auto suppress the generic no-index notice
-	// thinkLine is only ever the "-think ignored" notice: resolveThinkOptions
-	// has no healthy line to show.
-	thinkLine            string
-	inputCeilingLine     string
-	inputCeilingFallback bool // inputCeilingLine is the safe fallback
-	sessionLine          string
-	memoryLine           string
-	agentMemoryLine      string
-	agentMemoryDegraded  bool // agentMemoryLine says working notes are disabled
-	mcpLine              string
-	delegateLine         string
-	scratchLine          string
-	dispatchLine         string // set only for -dispatch-role; a parent-following dispatch is a live detail
-	interceptorLine      string
-	consultLine          string
+	retrieveRequested bool   // -rag-db, -no-rag, or auto suppress the generic no-index notice
+	inputCeilingLine  string // "" for a safe fallback, which is a problem
+	sessionLine       string
+	memoryLine        string
+	agentMemoryLine   string
+	mcpLine           string
+	delegateLine      string
+	scratchLine       string
+	dispatchLine      string // set only for -dispatch-role; a parent-following dispatch is a live detail
+	interceptorLine   string
+	consultLine       string
 }
 
 // summarizeNoticeInputs derives the three summarize-notice fields from the
@@ -646,22 +640,11 @@ func summarizeNoticeInputs(summarize, active []string, prices map[provider.Model
 }
 
 // startupNotices renders the startup lines still printed in the batch on
-// stderr, in today's order: the degraded forms Task 3 turns into problems,
-// then the warnings. Every other line moved to the startup view.
+// stderr, in today's order: the bootstrap and preflight warnings PR 3
+// converts. Every other line moved to the startup view, its degraded forms
+// to its problems.
 func startupNotices(info startupInfo) []string {
 	var out []string
-	if info.agentMemoryDegraded && info.agentMemoryLine != "" {
-		out = append(out, info.agentMemoryLine)
-	}
-	if info.retrievePartial && info.retrieveLine != "" {
-		out = append(out, info.retrieveLine)
-	}
-	if info.thinkLine != "" {
-		out = append(out, info.thinkLine)
-	}
-	if info.inputCeilingFallback && info.inputCeilingLine != "" {
-		out = append(out, info.inputCeilingLine)
-	}
 	for _, w := range info.bootstrapWarns {
 		out = append(out, "warning: "+w.Error())
 	}
@@ -682,15 +665,7 @@ func startupNotices(info startupInfo) []string {
 // line was built.
 func startupFixedDetails(info startupInfo) []string {
 	var out []string
-	for _, l := range []string{info.backendLine, info.memoryLine} {
-		if l != "" {
-			out = append(out, l)
-		}
-	}
-	if !info.agentMemoryDegraded && info.agentMemoryLine != "" {
-		out = append(out, info.agentMemoryLine)
-	}
-	for _, l := range []string{info.mcpLine, info.delegateLine, info.scratchLine, info.dispatchLine, info.interceptorLine, info.consultLine} {
+	for _, l := range []string{info.backendLine, info.memoryLine, info.agentMemoryLine, info.mcpLine, info.delegateLine, info.scratchLine, info.dispatchLine, info.interceptorLine, info.consultLine} {
 		if l != "" {
 			out = append(out, l)
 		}
@@ -711,14 +686,10 @@ func startupFixedDetails(info startupInfo) []string {
 // session, retrieval as it started, and a healthy input ceiling.
 func startupStartDetails(info startupInfo) []string {
 	var out []string
-	if info.sessionLine != "" {
-		out = append(out, info.sessionLine)
-	}
-	if !info.retrievePartial && info.retrieveLine != "" {
-		out = append(out, info.retrieveLine)
-	}
-	if !info.inputCeilingFallback && info.inputCeilingLine != "" {
-		out = append(out, info.inputCeilingLine)
+	for _, l := range []string{info.sessionLine, info.retrieveLine, info.inputCeilingLine} {
+		if l != "" {
+			out = append(out, l)
+		}
 	}
 	return out
 }
@@ -902,7 +873,7 @@ func main() {
 		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
-		_, _ = io.WriteString(os.Stderr, fatalLine(err, fc.facts, responseStyle(os.Stderr, fc.noColor)))
+		_, _ = io.WriteString(os.Stderr, fatalLine(err, fc.facts, responseStyle(os.Stderr, fc.noColor), fc.verbose))
 		os.Exit(exitCodeFor(err))
 	}
 }
@@ -942,19 +913,21 @@ func escapedFailureLine(err error) string {
 type fatalContext struct {
 	facts   repairFacts
 	noColor bool
+	verbose bool // -v: a fatal chain check shows its entries' Detail: lines
 }
 
 // fatalLine is main's final human text for err, newline included. A consent
 // surface that could not be shown and a destination denial, a subcommand's
 // included, keep today's text on one line, escaped. A failed chain check is
-// drawn from its outcomes, with rf's repairs, in style. Anything else is
-// today's line. Only the text changes, never err.
-func fatalLine(err error, rf repairFacts, style consoleStyle) string {
+// drawn from its outcomes, with rf's repairs, in style, and their Detail:
+// lines when verbose. Anything else is today's line. Only the text changes,
+// never err.
+func fatalLine(err error, rf repairFacts, style consoleStyle, verbose bool) string {
 	if errors.Is(err, errConsentNotShown) {
 		return "golem: " + escapedFailureLine(err) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
-		return renderFatalPreflight(oe, rf, style)
+		return renderFatalPreflight(oe, rf, style, verbose)
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
 		return "golem: " + escapedFailureLine(err) + "\n"
@@ -964,15 +937,15 @@ func fatalLine(err error, rf repairFacts, style consoleStyle) string {
 
 // renderFatalPreflight is main's final text for a failed chain check: the
 // backend warnings folded into it, as today, then one summary and every entry,
-// worded for a startup that does not happen.
-func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle) string {
+// worded for a startup that does not happen, with their Detail: lines when
+// verbose.
+func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle, verbose bool) string {
 	text := ""
 	if len(oe.legacy) > 0 {
 		text = "golem: " + strings.Join(oe.legacy, "\n") + "\n"
 	}
 	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
-	// ponytail: verbose is false; PR 2b's -v passes it.
-	return text + renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, false, true) + "\n"
+	return text + renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, verbose, true) + "\n"
 }
 
 // fatalSummary names the chain whose check failed.
@@ -1363,6 +1336,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		reportPreRunFailure(stdout, outFormat, resultCodeDestDenied, err)
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
+	// The failure flush (#857): a setup step that fails after admission
+	// prints the problems recorded so far, once, before main's fatal line.
+	// Registered after the separator defer, so it runs first and the fatal
+	// line keeps its blank line. flushFacts is set once bootstrap can name
+	// repairs; problems recorded before then need none.
+	var flushFacts func() repairFacts
+	defer func() {
+		if runErr != nil {
+			view.flush(stderr, spacer, flushFacts, f)
+		}
+	}()
 
 	// Keep admitted sessions through tool assembly, and close them on every
 	// later startup failure as well as normal exit. No provider probe precedes this.
@@ -1483,8 +1467,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			probeAllElsewhere: probeAllElsewhere(cfg, activeRoute, backendRes, explicitURL, f.noProbe),
 		}, resolveEndpoint)
 	}
+	flushFacts = repairs
 	if fc != nil {
-		fc.facts, fc.noColor = repairs(), f.noColor
+		fc.facts, fc.noColor, fc.verbose = repairs(), f.noColor, f.verbose
 	}
 	// The ONE post-admission preparation sequence (#376 M4): preflight,
 	// thinking, ceiling, budget, caller — shared with /model set so the two
@@ -1504,7 +1489,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		outputReserve:   f.outputReserve,
 		pressureWarn:    f.pressureWarn,
 	})
-	warns := append(backendRes.warns, prep.warnings...)
+	// The chain checks are the view's (#857); prep.warnings stays the
+	// machine text the failure below folds into its error.
+	warns := slices.Clone(backendRes.warns)
 	if err != nil {
 		if po, ok := preflightOutcomesOf(err); ok {
 			po.legacy = backendRes.warns
@@ -1525,8 +1512,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		warns = append(warns, capStoreWarn)
 	}
 
-	thinkOpts, thinkLine := prep.thinkOpts, prep.thinkNotice
+	view.chain = prep.outcomes
+	thinkOpts := prep.thinkOpts
+	if prep.thinkIgnored != nil {
+		view.problems = append(view.problems, prep.thinkIgnored.problem())
+	}
 	inputCeiling := prep.ceiling
+	inputCeilingLine := inputCeiling.line()
+	if inputCeiling.source == inputCeilingSafeFallback {
+		view.problems = append(view.problems, inputCeiling.problem(repairs()))
+		inputCeilingLine = ""
+	}
 
 	if autoErr != nil && retrievalEnabled && f.ragDB == "" {
 		warns = append(warns, "retrieve auto-index disabled: "+autoErr.Error())
@@ -1572,7 +1568,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	// #477 D8: embChain/embChainErr resolved once at plan time above.
 	var retrieve agent.Tool
-	retrieveLine, retrievePartial := "", false
+	retrieveLine := ""
 	retrieveRequested := f.ragDB != "" || f.noRag
 	var ready *readyRetrieve
 	if autoIndexEnabled(f, autoErr, embChainErr) {
@@ -1596,7 +1592,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		warns = append(warns, rr.warns...)
 		if rr.reader != nil {
 			ready.install(rr.reader, rr.line)
-			retrieveLine, retrievePartial = rr.line+"; refresh in background", rr.partial
+			retrieveLine = rr.line + "; refresh in background"
+			if rr.partial != nil {
+				view.problems = append(view.problems, rr.partial.problem())
+				retrieveLine = ""
+			}
 		} else {
 			retrieveLine = "retrieve: auto-index warming in background"
 		}
@@ -1636,7 +1636,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			}()
 		}
 		warns = append(warns, rr.warns...)
-		retrieveLine, retrievePartial = rr.line, rr.partial
+		retrieveLine = rr.line
+		if rr.partial != nil {
+			view.problems = append(view.problems, rr.partial.problem())
+			retrieveLine = ""
+		}
 		retrieveRequested = retrieveRequested || rr.suppressNotice
 	}
 	tools, err := buildTools(root, nil)
@@ -1698,10 +1702,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			// own context-derived ceiling.
 			// Labelled "dispatch", not the routing use case, so a dispatch-only
 			// entry is not reported as an agent fallback.
-			dwarns, _, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
+			// A failed check is main's to draw; a passing one is the view's.
+			_, douts, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
 				chain: dchain, roles: droles, label: dispatchPreflightLabel, kind: chainDispatch,
 			}, resolveEndpoint, resolver)
-			warns = append(warns, dwarns...)
 			if perr != nil {
 				if isPreflightCapabilityError(perr) {
 					return maybeUsageError(perr, headlessExitApplies(f))
@@ -1709,6 +1713,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, perr)
 				return perr
 			}
+			view.dispatch = douts
 			// Same constant the dispatch caller below routes with, so the
 			// child's ceiling and the child's route can never disagree.
 			childCeiling = resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil).ceiling
@@ -2016,31 +2021,30 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if memoryEnabled {
 		memoryLine = "memory: enabled"
 	}
-	agentMemoryLine := agentMemoryNotice(agentMemoryEnabled, sessn != nil)
+	agentMemoryLine, notesDisabled := agentMemoryNotice(agentMemoryEnabled, sessn != nil)
+	if notesDisabled {
+		view.problems = append(view.problems, workingNotesProblem())
+	}
 	summarizeModel, _, summarizePriced := summarizeNoticeInputs(summarizeRoute.Chain, plan.chain, bundle.Prices)
 	info := startupInfo{
-		backendLine:          backendRes.notice,
-		activeUseCase:        plan.useCase,
-		suppliedByUseCase:    plan.suppliedByUseCase,
-		bootstrapWarns:       bundle.Warnings,
-		preflightWarns:       warns,
-		retrieveLine:         retrieveLine,
-		retrievePartial:      retrievePartial,
-		retrieveOmitted:      retrieveOmitted,
-		retrieveRequested:    retrieveRequested,
-		thinkLine:            thinkLine,
-		inputCeilingLine:     inputCeiling.line(),
-		inputCeilingFallback: inputCeiling.source == inputCeilingSafeFallback,
-		sessionLine:          sessionLine,
-		memoryLine:           memoryLine,
-		agentMemoryLine:      agentMemoryLine,
-		agentMemoryDegraded:  agentMemoryEnabled && sessn == nil,
-		mcpLine:              mcpLine,
-		delegateLine:         delegateLine,
-		scratchLine:          scratchLine,
-		dispatchLine:         dispatchLine,
-		interceptorLine:      interceptorLine,
-		consultLine:          consultLine,
+		backendLine:       backendRes.notice,
+		activeUseCase:     plan.useCase,
+		suppliedByUseCase: plan.suppliedByUseCase,
+		bootstrapWarns:    bundle.Warnings,
+		preflightWarns:    warns,
+		retrieveLine:      retrieveLine,
+		retrieveOmitted:   retrieveOmitted,
+		retrieveRequested: retrieveRequested,
+		inputCeilingLine:  inputCeilingLine,
+		sessionLine:       sessionLine,
+		memoryLine:        memoryLine,
+		agentMemoryLine:   agentMemoryLine,
+		mcpLine:           mcpLine,
+		delegateLine:      delegateLine,
+		scratchLine:       scratchLine,
+		dispatchLine:      dispatchLine,
+		interceptorLine:   interceptorLine,
+		consultLine:       consultLine,
 	}
 	var notices strings.Builder
 	for _, line := range startupNotices(info) {
@@ -2360,7 +2364,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// then the auto-index job, so its notices never interleave the view.
 	// stop is deferred by the caller; it is a no-op when nothing started.
 	beginWork := func(mode lineSourceMode) (stop func(), err error) {
-		view.transition(stderr, spacer, sess, f)
+		view.transition(stderr, spacer, sess, f, repairs())
 		if startAutoIndex == nil {
 			return func() {}, nil
 		}
@@ -2435,7 +2439,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		return runOneShot(ctx, stdout, stderr, interrupts, sess, f.prompt)
 	}
 
-	loadRecipes(stderr, sess)
+	view.collisions = loadRecipes(stderr, sess)
 
 	// /edit is wired regardless of -no-editor: the flag disables the inline
 	// line editor, not external composition. Availability is still gated on
@@ -2444,8 +2448,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if derr != nil {
 		// Reported, not discarded. Leaving goalEditor nil rendered "/edit
 		// requires an interactive terminal", which sends a user with a HOME-less
-		// environment hunting a terminal problem that does not exist.
-		_, _ = fmt.Fprintf(stderr, "golem: /edit unavailable: %v\n", derr)
+		// environment hunting a terminal problem that does not exist. The
+		// error's own text names nothing the repair needs.
+		view.problems = append(view.problems, editUnavailableProblem())
 	} else {
 		sess.goalEditor = &ttyGoalEditor{
 			stdin: stdin, stdout: stdout, stderr: stderr,

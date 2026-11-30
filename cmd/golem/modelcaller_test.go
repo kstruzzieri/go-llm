@@ -412,12 +412,11 @@ func TestGolemPreflight_ServerErrorFirstEntryThenNextRunChecksSecond(t *testing.
 	if a, b := srv.checksOf("a"), srv.checksOf("b"); a != 1 || b != 1 {
 		t.Fatalf("after the second run checks a=%d b=%d; want 1 and 1", a, b)
 	}
-	hinted := false
-	for _, l := range lines(stderr, `"lc/a"`) {
-		hinted = hinted || strings.Contains(l, "golem models -probe-all")
-	}
-	if !hinted {
-		t.Fatalf("no line for \"lc/a\" names golem models -probe-all\nstderr:\n%s", stderr)
+	// #857: a's outcome is a counted entry (the run stops before the
+	// transition, so the failure flush prints it), its repair the pointer.
+	if entry := flat(attentionOf(stderr)); !strings.Contains(entry, "1 lc/a (primary) is not confirmed to call tools") ||
+		!strings.Contains(entry, "or have golem test it: golem models -probe-all") {
+		t.Fatalf("no entry for lc/a names golem models -probe-all\nstderr:\n%s", stderr)
 	}
 }
 

@@ -39,9 +39,24 @@ type retrieveOpts struct {
 type retrieveResult struct {
 	reader         *retrievalReader
 	line           string
-	partial        bool // line is the partial-index warning, not the healthy notice
+	partial        *indexPartial // set when the auto index's last run was partial
 	warns          []string
 	suppressNotice bool
+}
+
+// indexPartial is an auto index whose last run did not finish cleanly: the
+// sources it holds and the errors that run recorded.
+type indexPartial struct{ sources, errors int }
+
+// problem is the startup needs-attention entry for p.
+// The repair builds no command line (Decision 4): golem index is its own
+// process with its own config discovery, overrides and embedding model.
+func (p indexPartial) problem() attentionEntry {
+	return attentionEntry{
+		headline:    parts("the auto index is partial: " + plural(p.sources, "source", "sources") + ", " + plural(p.errors, "error", "errors") + " in the last run"),
+		consequence: "Retrieval uses the partial index.",
+		fix:         parts("rerun ", keep("golem index"), " for this workspace (see docs/golem.md, Workspace RAG index)"),
+	}
 }
 
 // enableRetrieve resolves the retrieve tool per spec §6.
@@ -86,7 +101,11 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		return retrieveResult{warns: []string{autoMismatchWarning(dec, expected)}, suppressNotice: true}
 	}
 	reader.bindGeneration(opts.autoDBPath, opts.workspaceID, gen)
-	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), partial: gen.metadata.Status == "partial", warns: legacyWarnIfAny(dec)}
+	var partial *indexPartial
+	if gen.metadata.Status == "partial" { // as autoGenerationLine reads it
+		partial = &indexPartial{sources: stats.TotalSources, errors: gen.metadata.ErrorCount}
+	}
+	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), partial: partial, warns: legacyWarnIfAny(dec)}
 }
 
 // expectedVectorSpaces returns the provider-qualified vsid set the current

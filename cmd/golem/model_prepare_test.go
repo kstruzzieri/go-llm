@@ -139,14 +139,16 @@ func TestStartupModelPreparationHonorsExplicitCeilingReserveAndPressure(t *testi
 		return strings.Replace(raw, `"type": "dense", "context_window": 32768`,
 			`"type": "dense", "context_window": 32768, "think_mode": "none"`, 1)
 	})
-	sess, stderrText := runStartupPrep(t, configPath, root,
+	sess, _ := runStartupPrep(t, configPath, root,
 		"-input-ceiling", "4096", "-output-reserve", "512", "-pressure-warn", "60", "-think", "high")
 
-	if details := startupPrepDetails(t, configPath, root, "-input-ceiling", "4096", "-output-reserve", "512", "-pressure-warn", "60", "-think", "high"); !strings.Contains(details, "input ceiling: 4096 tokens (explicit)") {
+	details := startupPrepDetails(t, configPath, root, "-input-ceiling", "4096", "-output-reserve", "512", "-pressure-warn", "60", "-think", "high")
+	if !strings.Contains(details, "input ceiling: 4096 tokens (explicit)") {
 		t.Errorf("stderr missing the explicit ceiling line:\n%s", details)
 	}
-	if want := "think: model test/agent-model does not support thinking; -think ignored"; !strings.Contains(stderrText, want) {
-		t.Errorf("stderr missing %q:\n%s", want, stderrText)
+	// #857: the explanation is a counted problem, printed once.
+	if want := "1  -think was ignored: test/agent-model does not support thinking\n"; strings.Count(details, want) != 1 || strings.Contains(details, "-think ignored") {
+		t.Errorf("stderr does not explain the ignored -think once, as a problem:\n%s", details)
 	}
 	want := agent.Budget{
 		InputCeiling:  4_096,
@@ -237,6 +239,7 @@ func TestPrepareModelResolvesCeilingWarningsAndBudget(t *testing.T) {
 		wantSource    inputCeilingSource
 		wantLine      string
 		wantWarnings  []string
+		wantSelectors []string
 	}{
 		{
 			name:        "explicit ceiling overrides model metadata",
@@ -271,6 +274,8 @@ func TestPrepareModelResolvesCeilingWarningsAndBudget(t *testing.T) {
 			wantCeiling: 8_192,
 			wantSource:  inputCeilingSafeFallback,
 			wantLine:    "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for test/unknown)",
+			// #857: the entry startup names, unjoined, for its problem.
+			wantSelectors: []string{"test/unknown"},
 		},
 		{
 			name: "a fallback without tool_call warns and is excluded from the ceiling",
@@ -305,6 +310,9 @@ func TestPrepareModelResolvesCeilingWarningsAndBudget(t *testing.T) {
 			}
 			if !reflect.DeepEqual(prep.warnings, tt.wantWarnings) {
 				t.Errorf("warnings = %#v, want %#v", prep.warnings, tt.wantWarnings)
+			}
+			if !reflect.DeepEqual(prep.ceiling.fallbackSelectors, tt.wantSelectors) {
+				t.Errorf("fallback selectors = %q, want %q", prep.ceiling.fallbackSelectors, tt.wantSelectors)
 			}
 			wantBudget := agent.Budget{InputCeiling: tt.wantCeiling, OutputReserve: tt.outputReserve}
 			if prep.budget != wantBudget {
@@ -424,7 +432,7 @@ func TestPrepareModelPreservesPreflightErrorClassification(t *testing.T) {
 			if len(prep.warnings) != 1 {
 				t.Errorf("warnings = %#v, want exactly one diagnostic", prep.warnings)
 			}
-			if prep.ceiling != (inputCeilingResolution{}) || prep.caller != nil {
+			if !reflect.DeepEqual(prep.ceiling, inputCeilingResolution{}) || prep.caller != nil {
 				t.Errorf("failed preflight produced ceiling %+v and caller %v, want neither", prep.ceiling, prep.caller)
 			}
 		})
@@ -558,8 +566,8 @@ func TestPrepareModelRoundTripsAcceptedThinkingOntoTheCandidate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("prepareModel: %v", err)
 			}
-			if prep.thinkNotice != "" {
-				t.Errorf("notice = %q, want none for a thinking-capable chain", prep.thinkNotice)
+			if prep.thinkIgnored.notice() != "" {
+				t.Errorf("notice = %q, want none for a thinking-capable chain", prep.thinkIgnored.notice())
 			}
 			candidate := applyThinkOptions(accepted, prep.thinkOpts)
 			if got := thinkFlagValue(candidate); got != value {
@@ -583,8 +591,8 @@ func TestPrepareModelClearsThinkingForAnAllThinkNoneCandidate(t *testing.T) {
 		t.Fatalf("prepareModel: %v", err)
 	}
 	want := "think: model test/none-a does not support thinking; -think ignored"
-	if prep.thinkNotice != want {
-		t.Errorf("notice = %q, want %q", prep.thinkNotice, want)
+	if prep.thinkIgnored.notice() != want {
+		t.Errorf("notice = %q, want %q", prep.thinkIgnored.notice(), want)
 	}
 	if prep.thinkOpts.Think != nil || prep.thinkOpts.ThinkEffort != "" {
 		t.Errorf("resolved options = %+v, want the thinking controls cleared", prep.thinkOpts)
@@ -613,8 +621,8 @@ func TestPrepareModelKeepsThinkingOnAMixedCandidateChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepareModel: %v", err)
 	}
-	if prep.thinkNotice != "" {
-		t.Errorf("notice = %q, want none for a mixed chain", prep.thinkNotice)
+	if prep.thinkIgnored.notice() != "" {
+		t.Errorf("notice = %q, want none for a mixed chain", prep.thinkIgnored.notice())
 	}
 	if prep.thinkOpts.Think == nil || !*prep.thinkOpts.Think || prep.thinkOpts.ThinkEffort != "high" {
 		t.Errorf("resolved options = %+v, want Think=true effort=high", prep.thinkOpts)
@@ -655,9 +663,9 @@ func TestPrepareModelNeverResurrectsARejectedThinkValue(t *testing.T) {
 
 // writeFallbackWarningConfig writes a config whose agent role falls back to a
 // model the provider lists but that declares no tool_call. Preflight passes
-// (the head is capable) and emits exactly one per-entry warning, which is the
-// only startup-observable proof that the shared preparation's diagnostics are
-// folded into the startup notices.
+// (the head is capable) and records exactly one per-entry outcome, which is
+// the only startup-observable proof that the shared preparation's checks
+// reach the startup view.
 func writeFallbackWarningConfig(t *testing.T) (string, string) {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
@@ -687,19 +695,22 @@ func writeFallbackWarningConfig(t *testing.T) (string, string) {
 	return configPath, t.TempDir()
 }
 
-func TestStartupModelPreparationFoldsPreflightWarningsIntoTheNotices(t *testing.T) {
+func TestStartupModelPreparationShowsPreflightOutcomesAsProblems(t *testing.T) {
 	configPath, root := writeFallbackWarningConfig(t)
 	sess, stderrText := runStartupPrep(t, configPath, root, "-no-rag")
 
-	want := `warning: agent fallback "test/weak-model" is not tool-capable (chat|stream|tool_call); ` +
-		`if it supports function calling, add "capabilities": ["chat","generate","stream","tool_call"] ` +
-		`to the model entry for "test/weak-model" in models.json`
-	if !strings.Contains(stderrText, want) {
-		t.Errorf("stderr missing the preflight warning\nwant: %s\ngot:\n%s", want, stderrText)
+	// #857: the check is a counted entry at the transition, never today's
+	// machine warning on stderr.
+	details := startupPrepDetails(t, configPath, root, "-no-rag")
+	if want := "1  test/weak-model (fallback 1) is not declared with chat, stream and tool_call\n   Golem works without it.\n"; strings.Count(details, want) != 1 {
+		t.Errorf("stderr missing the entry once\nwant: %s\ngot:\n%s", want, details)
+	}
+	if strings.Contains(stderrText+details, "agent fallback") {
+		t.Errorf("stderr carries the machine warning:\n%s", stderrText+details)
 	}
 	// The incapable fallback is excluded from the ceiling, so the 32768 head
 	// sets it rather than the larger 65536 fallback.
-	if details := startupPrepDetails(t, configPath, root, "-no-rag"); !strings.Contains(details, "input ceiling: 30720 tokens (chain minimum)") {
+	if !strings.Contains(details, "input ceiling: 30720 tokens (chain minimum)") {
 		t.Errorf("stderr missing the derived ceiling line:\n%s", details)
 	}
 	if wantChain := []string{"test/agent-model", "test/weak-model"}; !reflect.DeepEqual(sess.selection.chain, wantChain) {

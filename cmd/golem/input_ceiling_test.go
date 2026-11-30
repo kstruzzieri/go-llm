@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -468,25 +469,25 @@ func TestResolveInputCeiling_NotFoundEntryDoesNotSetCeiling(t *testing.T) {
 		{
 			name:     "unreachable fallback keeps the safe default and is named",
 			chain:    []string{"test/big", "test/gone", "test/down"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "test/down"},
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "test/down", fallbackSelectors: []string{"test/down"}},
 			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for test/down)",
 		},
 		{
 			name:     "every safe-default entry is named in chain order",
 			chain:    []string{"down-any", "test/big", "nowin"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "down-any, test/nowin"},
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "down-any, test/nowin", fallbackSelectors: []string{"down-any", "test/nowin"}},
 			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for down-any, test/nowin)",
 		},
 		{
 			name:     "an entry resolving to no profile keeps the safe default and is named",
 			chain:    []string{"test/big", "nilprof"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "nilprof"},
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "nilprof", fallbackSelectors: []string{"nilprof"}},
 			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for nilprof)",
 		},
 		{
 			name:     "a model reached by two selectors is named once",
 			chain:    []string{"test/nowin", "nowin"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "test/nowin"},
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "test/nowin", fallbackSelectors: []string{"test/nowin"}},
 			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for test/nowin)",
 		},
 		{
@@ -515,14 +516,14 @@ func TestResolveInputCeiling_NotFoundEntryDoesNotSetCeiling(t *testing.T) {
 		// recommendation can hold any number of models without a window.
 		rec := inputCeilingTestRegistry{recommended: []*provider.ModelProfile{reg.profiles[key("big")], reg.profiles[key("nowin")]}}
 		got := resolveInputCeiling(context.Background(), rec, nil, "agent", 0, 0, false)
-		if want := (inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback}); got != want {
+		if want := (inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackRecommend}); !reflect.DeepEqual(got, want) {
 			t.Errorf("resolveInputCeiling() = %+v, want %+v", got, want)
 		}
 	})
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := resolveInputCeiling(context.Background(), reg, tt.chain, "agent", 0, 0, false)
-			if got != tt.want {
+			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("resolveInputCeiling() = %+v, want %+v", got, tt.want)
 			}
 			if line := got.line(); line != tt.wantLine {
@@ -541,7 +542,7 @@ func TestResolveInputCeiling_RealRegistrySkipsModelTheProviderDoesNotList(t *tes
 	})
 	got := resolveInputCeiling(context.Background(), models, []string{"yarn/big", "yarn/gone"}, "agent", 0, 0, false)
 	want := inputCeilingResolution{ceiling: 256_000 - 2_048, source: inputCeilingChainMinimum}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("resolveInputCeiling() = %+v, want %+v", got, want)
 	}
 }
@@ -555,5 +556,94 @@ func TestInputCeilingLineRendersEntryNamesInert(t *testing.T) {
 	}
 	if !strings.Contains(got, `\x1b[2J`) {
 		t.Errorf("line = %q, want the escape shown as text", got)
+	}
+}
+
+// The safe fallback carries its cause where it is decided (C10-7, C11-P7,
+// R12-5): the entries without metadata, unjoined; recommendation candidates
+// with unknown windows; or every known window consumed by the output reserve,
+// with whether -output-reserve was passed.
+func TestInputCeilingFallbackReason(t *testing.T) {
+	key := func(model string) provider.ModelKey { return provider.ModelKey{Provider: "test", Model: model} }
+	small := &provider.ModelProfile{Key: key("small"), ContextWindow: 1_024, Caps: agent.ModelCallCapabilities(true)}
+	nowin := &provider.ModelProfile{Key: key("nowin"), Caps: agent.ModelCallCapabilities(true)}
+	reg := inputCeilingTestRegistry{profiles: map[provider.ModelKey]*provider.ModelProfile{key("small"): small, key("nowin"): nowin},
+		recommended: []*provider.ModelProfile{nowin}}
+	for _, tt := range []struct {
+		name    string
+		chain   []string
+		reserve int
+		reg     inputCeilingTestRegistry
+		want    inputCeilingResolution
+	}{
+		{"named", []string{"test/nowin"}, 0, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback,
+			fallbackFrom: "test/nowin", fallbackSelectors: []string{"test/nowin"}, fallbackReason: fallbackNamed}},
+		{"recommendation", nil, 0, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackRecommend}},
+		{"reserve by default", []string{"test/small"}, 0, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackReserve}},
+		{"reserve passed", []string{"test/small"}, 2_048, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackReserve, explicitReserve: true}},
+		{"recommendation, reserve", nil, 2_048, inputCeilingTestRegistry{recommended: []*provider.ModelProfile{small}},
+			inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackReserve, explicitReserve: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := resolveInputCeiling(context.Background(), tt.reg, tt.chain, "agent", 0, tt.reserve, false)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("resolveInputCeiling() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestInputCeilingSafeFallbackProblem pins the entry per cause: named
+// selectors (one, and two with a comma in one) with a loaded config or none,
+// unknown recommendation windows, and a reserve that uses every window, with
+// -output-reserve passed or not. A reserve repair never says -input-ceiling,
+// and an unset reserve is never told to be lowered.
+func TestInputCeilingSafeFallbackProblem(t *testing.T) {
+	loaded := repairFacts{configPath: "~/proj/models.json", loaded: true}
+	configless := repairFacts{configPath: "~/.config/go-llm/models.json"}
+	const (
+		head    = "the input ceiling fell back to 8192 tokens: "
+		works   = "Golem works with the smaller ceiling."
+		passFix = "pass -input-ceiling with the model's context size"
+	)
+	named := func(sel ...string) inputCeilingResolution {
+		return inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: strings.Join(sel, ", "), fallbackSelectors: sel}
+	}
+	reserve := func(explicit bool) inputCeilingResolution {
+		return inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackReserve, explicitReserve: explicit}
+	}
+	for _, tt := range []struct {
+		name          string
+		r             inputCeilingResolution
+		rf            repairFacts
+		headline, fix string
+	}{
+		{"one selector, loaded", named("local/a"), loaded, head + "model context metadata unavailable for local/a",
+			`set "context_window" for local/a in ~/proj/models.json`},
+		{"two selectors, loaded", named("local/a", "x,y"), loaded, head + `model context metadata unavailable for local/a, "x,y"`,
+			`set "context_window" for local/a, "x,y" in ~/proj/models.json`},
+		{"configless", named("local/a"), configless, head + "model context metadata unavailable for local/a", passFix},
+		{"no facts", named("local/a"), repairFacts{}, head + "model context metadata unavailable for local/a", passFix},
+		{"no entry to name", named(), loaded, head + "model context metadata unavailable", passFix},
+		{"recommendation", inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackRecommend}, loaded,
+			head + "the recommended models' context sizes are unknown", passFix},
+		{"reserve passed", reserve(true), loaded, head + "the output reserve uses every model's whole context window",
+			"lower -output-reserve, or use models with larger context windows"},
+		{"reserve unset", reserve(false), loaded, head + "the output reserve uses every model's whole context window",
+			"use models with larger context windows, or set a smaller -output-reserve"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := entryTextOf(tt.r.problem(tt.rf))
+			if want := (entryText{headline: tt.headline, consequence: works, fix: tt.fix}); got != want {
+				t.Errorf("entry =\n%+v\nwant\n%+v", got, want)
+			}
+			if tt.r.fallbackReason == fallbackReserve && (strings.Contains(got.fix, "-input-ceiling") || !tt.r.explicitReserve && strings.Contains(got.fix, "lower -output-reserve")) {
+				t.Errorf("reserve repair = %q", got.fix)
+			}
+		})
+	}
+	// A hostile selector is cleaned and kept whole.
+	if got := partsText(named("evil/\x1b[2Jm\nx").problem(loaded).headline); strings.ContainsAny(got, "\x1b\n") || !strings.Contains(got, `"evil/\x1b[2Jm\nx"`) {
+		t.Errorf("hostile headline = %q", got)
 	}
 }

@@ -2441,17 +2441,24 @@ func TestAgentflowEnvValidationKeepsModeExitCodes(t *testing.T) {
 // which may come from an untrusted checkout; none reaches the terminal raw.
 func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
 	got := startupNotices(startupInfo{
-		inputCeilingLine:     "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for x)",
-		inputCeilingFallback: true,
-		thinkLine:            "think: model tag\nvariant/\x1b[2J does not support thinking; -think ignored",
-		bootstrapWarns:       []error{errors.New("first line\nsecond line")},
+		bootstrapWarns: []error{errors.New("first line\nsecond line")},
+		preflightWarns: []string{"cache at /r\x1b]0;owned\x07"},
 	})
-	if len(got) != 3 {
-		t.Fatalf("startup notices = %q, want the three lines", got)
+	if len(got) != 2 {
+		t.Fatalf("startup notices = %q, want the two lines", got)
 	}
 	for _, line := range got {
 		if strings.ContainsAny(line, "\x1b\x07\n") {
 			t.Fatalf("startup notice = %q, want one inert line", line)
+		}
+	}
+	// #857: the safe-fallback ceiling and the think ignore are problems now;
+	// the names they carry reach their entries cleaned.
+	ceiling := inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "x\ny", fallbackSelectors: []string{"x\ny"}}
+	think := thinkIgnored{model: "tag\nvariant/\x1b[2J"}
+	for _, e := range []attentionEntry{ceiling.problem(repairFacts{configPath: "~/m.json", loaded: true}), think.problem()} {
+		if text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{e}, false, ""); strings.ContainsAny(text, "\x1b\x07") || strings.Count(text, "\n") != 3 {
+			t.Errorf("entry = %q, want three inert lines under the rule", text)
 		}
 	}
 	// #857: the workspace moved to the golem section, cleaned per field.
@@ -2617,7 +2624,7 @@ func TestFatalSummaryNotRepeated(t *testing.T) {
 	const want = "golem: model recommendation could not list any models\n" +
 		"   Golem does not start.\n" +
 		"   Fix: check that p is running at http://127.0.0.1:1, or fix its base_url in ~/proj/models.json\n"
-	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}); got != want {
+	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}, false); got != want {
 		t.Errorf("rendered =\n%q\nwant\n%q", got, want)
 	}
 }

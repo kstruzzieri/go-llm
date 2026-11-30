@@ -39,18 +39,28 @@ func agentMemorySystemFragment(enabled, sessionUp bool) string {
 	}
 }
 
-// agentMemoryNotice renders the startup line for agent memory. When the
-// session failed to open at runtime, working-note creation is guaranteed to
-// error (no session id), so the notice must say so instead of a bare
-// "enabled" that contradicts observable behavior.
-func agentMemoryNotice(enabled, sessionUp bool) string {
+// agentMemoryNotice renders the startup line for agent memory, and reports
+// notesDisabled when the session failed to open: working-note creation is
+// then guaranteed to error (no session id), which the caller must say instead
+// of a bare "enabled" that contradicts observable behavior.
+func agentMemoryNotice(enabled, sessionUp bool) (line string, notesDisabled bool) {
 	switch {
 	case !enabled:
-		return ""
+		return "", false
 	case !sessionUp:
-		return "agent memory: enabled (session unavailable; working notes disabled)"
+		return "agent memory: enabled", true
 	default:
-		return "agent memory: enabled"
+		return "agent memory: enabled", false
+	}
+}
+
+// workingNotesProblem is the startup needs-attention entry for agent memory
+// whose session did not open.
+func workingNotesProblem() attentionEntry {
+	return attentionEntry{
+		headline:    parts("agent memory can't save working notes: the session store did not open"),
+		consequence: "Golem works without working notes.",
+		fix:         parts("fix the session warning above, or drop ", keep("-agent-memory")),
 	}
 }
 
