@@ -1768,6 +1768,27 @@ func TestProbeVectorSpaces_threeKnown_returnsBookends(t *testing.T) {
 	}
 }
 
+// TestNewSQLiteStoreRefusesAQueryItCannotRead: URL.Query drops every pair of
+// a query past Go's parameter limit, so rebuilding the DSN from it would lose
+// mode=memory and open a disk file. The open must fail instead and create
+// nothing (#886). GODEBUG pins a small limit so the ambient setting cannot
+// hide it.
+func TestNewSQLiteStoreRefusesAQueryItCannotRead(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
+	t.Chdir(t.TempDir())
+	store, err := NewSQLiteStore("file:x.db?mode=memory&a=1&b=2")
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("NewSQLiteStore succeeded; want a query error")
+	}
+	if !strings.Contains(err.Error(), "query") {
+		t.Fatalf("err = %v, want a query error", err)
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+		t.Fatalf("working directory after the refused open: %v, %v; want it empty", entries, err)
+	}
+}
+
 // A file: URI fragment is refused before modernc opens, and so creates, the
 // file (#680).
 func TestNewSQLiteStoreRejectsURIFragment(t *testing.T) {

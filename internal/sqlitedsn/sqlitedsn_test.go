@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,5 +138,21 @@ func TestLinkedSQLiteHasWALResetFix(t *testing.T) {
 	}
 	if slices.Compare([]int{major, minor, patch}, []int{3, 51, 3}) < 0 {
 		t.Fatalf("linked SQLite %s predates 3.51.3 (WAL-reset corruption fix); keep modernc.org/sqlite at v1.46.2 or later", version)
+	}
+}
+
+// TestWithBusyTimeoutRefusesAQueryItCannotRead: URL.Query drops pairs it
+// cannot parse, and past Go's parameter limit every pair, so a DSN rebuilt
+// from it could lose mode=memory or mode=ro and open the file read-write
+// (#886). GODEBUG pins a small limit so the ambient setting cannot hide it.
+func TestWithBusyTimeoutRefusesAQueryItCannotRead(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
+	// file::memory: names no file, so FileURL accepts it on every OS and
+	// working directory and the error can only come from the query.
+	for _, query := range []string{"mode=memory&a=1&b=2", "mode=memory&x=%zz", "mode=memory&x=1;y=2"} {
+		dsn, err := WithBusyTimeout("file::memory:?"+query, 5*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "has a query Go cannot read") {
+			t.Errorf("WithBusyTimeout(?%s) = %q, %v; want a query error", query, dsn, err)
+		}
 	}
 }

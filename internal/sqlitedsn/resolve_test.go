@@ -376,3 +376,13 @@ func TestResolveRequiresExistingFileForReadModes(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveParsesNoEmptyQuery: Go counts an empty query as one parameter, so
+// parsing it fails under GODEBUG=urlmaxqueryparams=1; a plain path has no
+// query to lose and must still resolve (#886).
+func TestResolveParsesNoEmptyQuery(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=1")
+	if _, _, err := Resolve(filepath.Join(t.TempDir(), "x.db"), time.Second); err != nil {
+		t.Fatalf("Resolve(plain path): %v", err)
+	}
+}

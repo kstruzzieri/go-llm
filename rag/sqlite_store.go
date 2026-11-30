@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -170,7 +171,16 @@ func sqliteReadWriteDSN(dbPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	q := u.Query()
+	// Not u.Query(): it drops pairs it cannot parse, and past Go's parameter
+	// limit every pair, so the DSN rebuilt from it could lose a mode such as
+	// memory or ro and open the file read-write (#886). An empty query is not
+	// parsed, since Go counts it as one parameter.
+	q := url.Values{}
+	if u.RawQuery != "" {
+		if q, err = url.ParseQuery(u.RawQuery); err != nil {
+			return "", fmt.Errorf("URI %q has a query Go cannot read: %w", dbPath, err)
+		}
+	}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Set("_txlock", "immediate")
 	u.RawQuery = q.Encode()
@@ -192,7 +202,15 @@ func OpenSQLiteStoreReadOnly(dbPath string) (*SQLiteStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 	}
-	q := u.Query()
+	// Not u.Query(), which drops pairs it cannot parse: a caller _pragma
+	// spelled that way would pass the check below unseen (#886). An empty
+	// query is not parsed, since Go counts it as one parameter.
+	q := url.Values{}
+	if u.RawQuery != "" {
+		if q, err = url.ParseQuery(u.RawQuery); err != nil {
+			return nil, fmt.Errorf("rag: open sqlite read-only: URI %q has a query Go cannot read: %w", dbPath, err)
+		}
+	}
 	// modernc executes _pragma values as SQL during connection setup. Even
 	// mode=ro on the main database cannot prevent an appended ATTACH from
 	// opening another writable handle to the same file.
