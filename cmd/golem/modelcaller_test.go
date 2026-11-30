@@ -596,8 +596,10 @@ func TestGolemNoCapProbe_AttachesNoLog(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stderr, err := autoRun(t, e, []string{"-no-cap-probe"}, stopWhenReady)
-	if !errors.Is(err, errAutoReady) {
+	// #857: the ceiling is a -v detail drawn at the transition, so this run
+	// goes on to the REPL's scripted EOF.
+	stderr, err := autoRun(t, e, []string{"-no-cap-probe", "-v"}, func(*replSession) error { return nil })
+	if err != nil {
 		t.Fatalf("-no-cap-probe: run = %v\nstderr:\n%s", err, stderr)
 	}
 	if !strings.Contains(stderr, "input ceiling: 22528 tokens (chain minimum)") {

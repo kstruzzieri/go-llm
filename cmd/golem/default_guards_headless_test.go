@@ -122,8 +122,9 @@ func TestDefaultGuardsHeadlessContracts(t *testing.T) {
 				configPath, root, requests := fenceWireHarness(t, headlessScript(tc.calls))
 				writeCredentialFiles(t, root)
 				writeTestFile(t, filepath.Join(root, "hello.txt"), "hi\n", 0o600)
+				// #857: -v, where the guards line is now.
 				args := []string{"-config", configPath, "-root", root, "-p", "go", "-output-format", format,
-					"-allow-tool", "run_command", "-no-probe", "-no-cap-probe", "-no-rag", "-no-project-context"}
+					"-allow-tool", "run_command", "-no-probe", "-no-cap-probe", "-no-rag", "-no-project-context", "-v"}
 				stdin, stdout, stderr := runTestFiles(t)
 				runErr := run(args, stdin, stdout, stderr)
 				out, errOut := readRunTestFile(t, stdout), readRunTestFile(t, stderr)

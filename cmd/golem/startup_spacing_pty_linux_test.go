@@ -42,7 +42,8 @@ func TestStartupAskingPromptNoDoubleBlank(t *testing.T) {
 	norm := func() string { return strings.ReplaceAll(seen.String(), "\r\n", "\n") }
 	wait("the consent question", func() bool { return strings.Contains(norm(), question) })
 	writeMaster(t, p, "y\r")
-	wait("the notices after the answer", func() bool { return strings.Contains(norm(), "workspace: ") })
+	// #857: the batch is empty here, so the next block is the golem section.
+	wait("the golem section after the answer", func() bool { return strings.Contains(norm(), "── golem") })
 	// Input goes only to a prompt the terminal has shown: one written earlier
 	// can reach the REPL and end it before the reader sees the prompt.
 	wait("the prompt", func() bool { return strings.Contains(norm(), promptText) })
@@ -59,7 +60,7 @@ func TestStartupAskingPromptNoDoubleBlank(t *testing.T) {
 	if got := out[q-2 : q]; got != "\n\n" || out[q-3] == '\n' {
 		t.Errorf("bytes before the question = %q after %q, want the manifest's one blank line", got, out[q-3:q-2])
 	}
-	w := strings.Index(out, "workspace: ")
+	w := strings.Index(out, "── golem")
 	after := out[q+len(question) : w]
 	if strings.Count(after, "\n") != 2 || !strings.HasSuffix(after, "\n\n") {
 		t.Errorf("between the answer and the next block = %q, want the echoed newline then exactly one blank line", after)

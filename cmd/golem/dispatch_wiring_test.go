@@ -103,8 +103,9 @@ func TestRunOneShot_DispatchRegistration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath, root, chatBodies := dispatchOneShotHarness(t)
+			// #857: -v, where the dispatch line (a live detail) is now.
 			args := []string{"-config", configPath, "-root", root, "-p", "say done",
-				"-no-probe", "-no-cap-probe", "-no-rag", "-no-project-context"}
+				"-no-probe", "-no-cap-probe", "-no-rag", "-no-project-context", "-v"}
 			if tc.dispatch {
 				args = append(args, "-dispatch")
 			}

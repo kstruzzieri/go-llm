@@ -423,6 +423,23 @@ func (a *destinationAdmission) pinLoopback(providerKey string, d provider.Destin
 	return nil
 }
 
+// providerLocal reports whether the admitted manifest's destination for the
+// named provider is on this machine; known is false when the manifest has no
+// destination for it, or there is no admission.
+func (a *destinationAdmission) providerLocal(name string) (local, known bool) {
+	if a == nil {
+		return false, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, d := range a.manifest.Destinations() {
+		if d.Provider() == name {
+			return d.IsLocal(), true
+		}
+	}
+	return false, false
+}
+
 // purposeReaching returns one purpose in m whose edge reaches d —
 // deterministic, for diagnostics that must name the use case that made the
 // destination reachable. It takes the manifest rather than reading the

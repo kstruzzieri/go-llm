@@ -73,6 +73,24 @@ func runStartupPrep(t *testing.T, configPath, root string, extra ...string) (*re
 	return captured, readRunTestFile(t, stderr)
 }
 
+// startupPrepDetails runs the startup runStartupPrep runs, with -v, past the
+// transition and returns stderr: #857 moved the input ceiling and planning
+// route lines to the -v details, which print there. What runs after the
+// transition (a REPL's scripted EOF, an AgentFlow invocation) is not under
+// test.
+func startupPrepDetails(t *testing.T, configPath, root string, extra ...string) string {
+	t.Helper()
+	stdin, stdout, stderr := runTestFiles(t)
+	args := append([]string{"-config", configPath, "-root", root,
+		"-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index", "-v"}, extra...)
+	_ = run(args, stdin, stdout, stderr)
+	got := readRunTestFile(t, stderr)
+	if !strings.Contains(got, "── details") {
+		t.Fatalf("the run never reached the transition:\n%s", got)
+	}
+	return got
+}
+
 // assertStartupBudget pins the budget startup PUBLISHED (the live runtime
 // snapshot every REPL reader consults) and the frozen copy the AgentFlow
 // consumers keep. The two agree at startup and diverge only after a /model
@@ -95,8 +113,8 @@ func TestStartupModelPreparationDerivesCeilingBudgetAndThinkDefaults(t *testing.
 	configPath, root := startupPrepConfig(t, nil)
 	sess, stderrText := runStartupPrep(t, configPath, root)
 
-	if !strings.Contains(stderrText, "input ceiling: 30720 tokens (chain minimum)") {
-		t.Errorf("stderr missing the derived ceiling line:\n%s", stderrText)
+	if details := startupPrepDetails(t, configPath, root); !strings.Contains(details, "input ceiling: 30720 tokens (chain minimum)") {
+		t.Errorf("stderr missing the derived ceiling line:\n%s", details)
 	}
 	if strings.Contains(stderrText, "think:") {
 		t.Errorf("unset -think printed a thinking notice:\n%s", stderrText)
@@ -124,8 +142,8 @@ func TestStartupModelPreparationHonorsExplicitCeilingReserveAndPressure(t *testi
 	sess, stderrText := runStartupPrep(t, configPath, root,
 		"-input-ceiling", "4096", "-output-reserve", "512", "-pressure-warn", "60", "-think", "high")
 
-	if !strings.Contains(stderrText, "input ceiling: 4096 tokens (explicit)") {
-		t.Errorf("stderr missing the explicit ceiling line:\n%s", stderrText)
+	if details := startupPrepDetails(t, configPath, root, "-input-ceiling", "4096", "-output-reserve", "512", "-pressure-warn", "60", "-think", "high"); !strings.Contains(details, "input ceiling: 4096 tokens (explicit)") {
+		t.Errorf("stderr missing the explicit ceiling line:\n%s", details)
 	}
 	if want := "think: model test/agent-model does not support thinking; -think ignored"; !strings.Contains(stderrText, want) {
 		t.Errorf("stderr missing %q:\n%s", want, stderrText)
@@ -164,15 +182,16 @@ func TestStartupModelPreparationCarriesAcceptedThinkingToTheRuntime(t *testing.T
 
 func TestStartupModelPreparationUsesThePlanningUseCaseInGoalMode(t *testing.T) {
 	configPath, root := startupPrepConfig(t, nil)
-	sess, stderrText := runStartupPrep(t, configPath, root, "-goal", "ship the thing")
+	sess, _ := runStartupPrep(t, configPath, root, "-goal", "ship the thing")
 
 	// The planning route falls through to defaults.agent; preparation runs
 	// under use case "planning", which is what the notice names.
-	if want := "planning route: using defaults.agent"; !strings.Contains(stderrText, want) {
-		t.Errorf("stderr missing %q:\n%s", want, stderrText)
+	details := startupPrepDetails(t, configPath, root, "-goal", "ship the thing")
+	if want := "planning route: using defaults.agent"; !strings.Contains(details, want) {
+		t.Errorf("stderr missing %q:\n%s", want, details)
 	}
-	if !strings.Contains(stderrText, "input ceiling: 30720 tokens (chain minimum)") {
-		t.Errorf("stderr missing the derived ceiling line:\n%s", stderrText)
+	if !strings.Contains(details, "input ceiling: 30720 tokens (chain minimum)") {
+		t.Errorf("stderr missing the derived ceiling line:\n%s", details)
 	}
 	want := agent.Budget{InputCeiling: 30_720, Pressure: defaultPressureBand}
 	assertStartupBudget(t, sess, want)
@@ -680,8 +699,8 @@ func TestStartupModelPreparationFoldsPreflightWarningsIntoTheNotices(t *testing.
 	}
 	// The incapable fallback is excluded from the ceiling, so the 32768 head
 	// sets it rather than the larger 65536 fallback.
-	if !strings.Contains(stderrText, "input ceiling: 30720 tokens (chain minimum)") {
-		t.Errorf("stderr missing the derived ceiling line:\n%s", stderrText)
+	if details := startupPrepDetails(t, configPath, root, "-no-rag"); !strings.Contains(details, "input ceiling: 30720 tokens (chain minimum)") {
+		t.Errorf("stderr missing the derived ceiling line:\n%s", details)
 	}
 	if wantChain := []string{"test/agent-model", "test/weak-model"}; !reflect.DeepEqual(sess.selection.chain, wantChain) {
 		t.Errorf("selection chain = %v, want %v", sess.selection.chain, wantChain)

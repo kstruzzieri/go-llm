@@ -273,19 +273,22 @@ func validateProfile(f flags) error {
 // -profile wins (validateProfile already rejected bad values and conflicts);
 // AgentFlow modes are Trusted; otherwise a surviving legacy opt-in selects
 // Trusted and names itself in the returned notice, and nothing selects Inspect.
-// The notice is "" except for that legacy selection.
-func resolveProfile(f flags) (golemruntime.Profile, string) {
+// The notice is "" except for that legacy selection. reason is how the
+// profile was selected, for the golem section: "(-profile)", "(<flag>)" for
+// the opt-in, "(default)", or "" in AgentFlow modes, which make no profile
+// claim.
+func resolveProfile(f flags) (p golemruntime.Profile, notice, reason string) {
 	if f.profileSet {
 		p, _ := golemruntime.ParseProfile(f.profile)
-		return p, ""
+		return p, "", "(-profile)"
 	}
 	if agentflowMode(f) {
-		return golemruntime.ProfileTrusted, ""
+		return golemruntime.ProfileTrusted, "", ""
 	}
 	if opt := trustedOptIn(f); opt != "" {
-		return golemruntime.ProfileTrusted, "profile: trusted (selected by " + opt + ")"
+		return golemruntime.ProfileTrusted, "profile: trusted (selected by " + opt + ")", "(" + opt + ")"
 	}
-	return golemruntime.ProfileInspect, ""
+	return golemruntime.ProfileInspect, "", "(default)"
 }
 
 // applyProfileGates records the capability decision the profile and sandbox

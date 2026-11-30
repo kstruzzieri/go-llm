@@ -323,7 +323,8 @@ func TestMCPStartupSummary(t *testing.T) {
 				f.server.RemoveTools("read")
 			}
 			in, out, diag := runTestFiles(t)
-			args := []string{"-config", config, "-root", root, "-mcp-http", "fs=" + f.url, "-no-probe", "-no-cap-probe", "-no-git-context", "-no-project-context", "-no-rag", "-no-memory", "-no-session", "-no-auto-index"}
+			// #857: -v, where the mcp line is now.
+			args := []string{"-config", config, "-root", root, "-mcp-http", "fs=" + f.url, "-no-probe", "-no-cap-probe", "-no-git-context", "-no-project-context", "-no-rag", "-no-memory", "-no-session", "-no-auto-index", "-v"}
 			if err := run(args, in, out, diag); err != nil {
 				t.Fatal(err)
 			}
@@ -412,7 +413,8 @@ func TestMCPStdioRunsInRootWithNamedEnv(t *testing.T) {
 	}
 	spec := "probe=" + strconv.Quote(executable) + " -test.run=^TestMCPEnvProbeProcess$ -- " + mcpEnvProbeMarker
 	in, out, diag := runTestFiles(t)
-	if err := run([]string{"-config", config, "-root", root, "-mcp-stdio", spec, "-mcp-env", "probe=PROBE_TOKEN", "-no-probe", "-no-cap-probe", "-no-git-context", "-no-project-context", "-no-rag", "-no-memory", "-no-session", "-no-auto-index"}, in, out, diag); err != nil {
+	// #857: -v, where the mcp line is now.
+	if err := run([]string{"-config", config, "-root", root, "-mcp-stdio", spec, "-mcp-env", "probe=PROBE_TOKEN", "-no-probe", "-no-cap-probe", "-no-git-context", "-no-project-context", "-no-rag", "-no-memory", "-no-session", "-no-auto-index", "-v"}, in, out, diag); err != nil {
 		t.Fatal(err)
 	}
 	if got := readRunTestFile(t, diag); !strings.Contains(got, "mcp: attached 1 tool(s) from 1 configured server(s)\n") {
@@ -798,7 +800,8 @@ func TestMCPToolsRunWiring(t *testing.T) {
 	config, root := writeRunLifecycleConfig(t)
 	f := newTrustHTTPFixture(t)
 	in, out, diag := runTestFiles(t)
-	args := []string{"-config", config, "-root", root, "-mcp-http", "fs=" + f.url, "-mcp-tools", "fs=", "-no-probe", "-no-cap-probe", "-no-git-context", "-no-project-context", "-no-rag", "-no-memory", "-no-session", "-no-auto-index"}
+	// #857: -v, where the mcp line is now.
+	args := []string{"-config", config, "-root", root, "-mcp-http", "fs=" + f.url, "-mcp-tools", "fs=", "-no-probe", "-no-cap-probe", "-no-git-context", "-no-project-context", "-no-rag", "-no-memory", "-no-session", "-no-auto-index", "-v"}
 	if err := run(args, in, out, diag); err != nil {
 		t.Fatal(err)
 	}

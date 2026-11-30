@@ -231,7 +231,9 @@ func TestHeadlessSpacingWithWarning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
-	i := strings.Index(stderr, "workspace: ")
+	// #857: the batch now starts with its first warning (workspace moved to
+	// the startup view).
+	i := strings.Index(stderr, "warning: ")
 	if i < 3 || stderr[i-2:i] != "\n\n" || stderr[i-3] == '\n' {
 		t.Fatalf("batch is not one blank line below the previous block:\n%q", stderr)
 	}
@@ -298,15 +300,23 @@ func TestTrustCommandUnspaced(t *testing.T) {
 func TestNoticeBatchIsOneBlock(t *testing.T) {
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
+	// #857: the batch holds only what the view does not convert, so this run
+	// gives it two lines: a flag one-shot ignores, and a capability store
+	// that cannot open under a data directory that is a file.
+	data := t.TempDir()
+	if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_DATA_HOME", data)
 	root := t.TempDir()
 	_, stderr, err := runSpacing(t, "-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
-		"-no-rag", "-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-p", "say done")
+		"-no-rag", "-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-p", "say done", "-allow-write")
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
-	i := strings.Index(stderr, "workspace: ")
-	if i < 0 {
-		t.Fatalf("no notice batch on stderr:\n%q", stderr)
+	i := strings.Index(stderr, "warning: ")
+	if i < 0 || strings.Count(stderr[i:], "warning: ") < 2 {
+		t.Fatalf("no two-line notice batch on stderr:\n%q", stderr)
 	}
 	if !strings.HasPrefix(stderr, "── model servers") || !strings.HasSuffix(stderr[:i], "checks    model list\n\n") || strings.HasSuffix(stderr[:i], "\n\n\n") {
 		t.Errorf("the batch does not follow the model-server section by exactly one blank line:\n%q", stderr[:i])

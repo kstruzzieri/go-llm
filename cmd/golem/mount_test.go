@@ -1107,8 +1107,10 @@ func TestAllowWriteLateSetFailureDisablesVisibly(t *testing.T) {
 	if got := slotState(sess); got != "disabled" {
 		t.Fatalf("slot state = %q, want disabled", got)
 	}
-	if len(notices) != 1 || !strings.HasSuffix(notices[0], " verification=disabled") {
-		t.Fatalf("permissions notices = %q, want one ending verification=disabled", notices)
+	// #857: the commands row precedes the permissions line; a disabled
+	// verifier runs nothing, so no commands are mounted.
+	if len(notices) != 2 || notices[0] != "commands: none mounted (/allow-exec enables them)" || !strings.HasSuffix(notices[1], " verification=disabled") {
+		t.Fatalf("notices = %q, want the commands row, then permissions ending verification=disabled", notices)
 	}
 }
 

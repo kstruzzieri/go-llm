@@ -95,8 +95,9 @@ func TestVersionPrintsNoChainNotice(t *testing.T) {
 
 // TestStartupNoticeInEveryExecutionMode (#575): every agent-execution mode
 // that reaches startup prints the guards line on stderr and never on stdout.
-// The AgentFlow modes reach invokeAgentflow only after afterSessionReady, so
-// stopping there pins their notice without the runtime.
+// #857: the line is a -v detail printed at each mode's transition, so every
+// run passes -v and goes past it; the AgentFlow invocation after it may fail,
+// which is not under test.
 func TestStartupNoticeInEveryExecutionMode(t *testing.T) {
 	plan := filepath.Join(t.TempDir(), "plan.json")
 	if err := os.WriteFile(plan, []byte("{}"), 0o600); err != nil {
@@ -123,13 +124,12 @@ func TestStartupNoticeInEveryExecutionMode(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			stdin, stdout, stderr := runTestFiles(t)
-			errStop := errors.New("stop at session ready")
 			args := append([]string{"-config", configPath, "-root", root, "-base-url", server.URL,
 				"-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-rag",
-				"-no-project-context", "-no-auto-index"}, tc.args...)
-			err := run(args, stdin, stdout, stderr, runHooks{afterSessionReady: func(*replSession) error { return errStop }})
-			if !errors.Is(err, errStop) {
-				t.Fatalf("run = %v, want the session-ready stop\nstderr:\n%s", err, readRunTestFile(t, stderr))
+				"-no-project-context", "-no-auto-index", "-v"}, tc.args...)
+			_ = run(args, stdin, stdout, stderr)
+			if !strings.Contains(readRunTestFile(t, stderr), "── details") {
+				t.Fatalf("the run never reached the transition:\n%s", readRunTestFile(t, stderr))
 			}
 			if lines := strings.Split(strings.TrimSpace(readRunTestFile(t, stderr)), "\n"); !slices.Contains(lines, guardsNoticeLine) {
 				t.Fatalf("stderr lines = %q, want %q", lines, guardsNoticeLine)

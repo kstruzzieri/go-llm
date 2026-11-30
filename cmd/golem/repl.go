@@ -22,6 +22,7 @@ import (
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
@@ -55,6 +56,17 @@ type replSession struct {
 	root          string
 	stdinTerminal bool // real stdin is a TTY; required for live privilege expansion
 	sysInputs     systemInputs
+
+	// Live sources of the startup view's notes (#857), set at startup:
+	// undoPending is the interrupted-undo checkpoint count (negative when it
+	// may exist but is unknown); summarizeModel and summarizePriced are
+	// summarizeNoticeInputs' summarize head and price. routes is the startup
+	// network plan's routes.
+	undoPending     int
+	summarizeModel  string
+	summarizePriced bool
+	routes          []providerbootstrap.PlannedRoute
+
 	// Observed evidence is separate from the last successful publication so a
 	// failed removal remains pending even after the new evidence is observed.
 	projectContext         *projectContextState

@@ -231,7 +231,10 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	}
 	_, _ = fmt.Fprintln(out, "writes enabled (approval per change; /auto-edits, /undo, /checkpoints available)")
 	if sess.notice != nil {
-		sess.notice(renderPermissions(sess.runtime.EffectivePermissions()))
+		ep := sess.runtime.EffectivePermissions()
+		row, _ := commandsRow(ep, sess.stdinTerminal)
+		sess.notice("commands: " + row)
+		sess.notice(renderPermissions(ep))
 	}
 	if undoing > 0 {
 		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /undo resumes it\n", undoing)
@@ -330,6 +333,9 @@ func handleAllowExec(ctx context.Context, out io.Writer, sess *replSession, fiel
 	sess.lateStop = context.AfterFunc(ctx, manager.Shutdown)
 	_, _ = fmt.Fprintln(out, "exec enabled (approval per command; /jobs available)")
 	if sess.notice != nil {
-		sess.notice(renderPermissions(sess.runtime.EffectivePermissions()))
+		ep := sess.runtime.EffectivePermissions()
+		row, _ := commandsRow(ep, sess.stdinTerminal)
+		sess.notice("commands: " + row)
+		sess.notice(renderPermissions(ep))
 	}
 }

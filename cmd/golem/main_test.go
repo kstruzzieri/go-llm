@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -319,40 +320,45 @@ func openTestTerminal(t *testing.T) *os.File {
 	return terminal
 }
 
+// #857: the warnings stay in the batch; the no-index line is a fixed -v
+// detail, the recommendation notice a live one, and the workspace a golem row.
 func TestStartupNotices(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:       "/abs/root",
-		useRecommend:    true,
+	info := startupInfo{
 		bootstrapWarns:  []error{errors.New("provider lab: refresh models failed")},
 		preflightWarns:  []string{`agent fallback "ollama/m1" is not tool-capable (chat|stream|tool_call)`},
 		retrieveOmitted: true,
-	})
-	joined := strings.Join(got, "\n")
-	for _, want := range []string{
-		"workspace: /abs/root",
-		"no defaults.agent configured; using model recommendation",
-		"warning: provider lab: refresh models failed",
-		"ollama/m1",
-		"retrieve unavailable: no RAG index configured; using file/search tools",
+	}
+	sess := &replSession{selection: modelSelection{useRecommend: true, useCase: "agent"}}
+	for _, tc := range []struct {
+		where string
+		lines []string
+		want  []string
+	}{
+		{"batch", startupNotices(info), []string{"warning: provider lab: refresh models failed", "ollama/m1"}},
+		{"fixed details", startupFixedDetails(info), []string{"retrieve unavailable: no RAG index configured; using file/search tools"}},
+		{"live details", liveDetails(sess, false), []string{"no defaults.agent configured; using model recommendation"}},
+		{"workspace row", []string{partsText(workspaceParts("/abs/root", "new session"))}, []string{"/abs/root  (new session)"}},
 	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("notices missing %q in:\n%s", want, joined)
+		joined := strings.Join(tc.lines, "\n")
+		for _, want := range tc.want {
+			if !strings.Contains(joined, want) {
+				t.Errorf("%s missing %q in:\n%s", tc.where, want, joined)
+			}
 		}
 	}
 }
 
 func TestStartupNotices_PlanningFallbackSource(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:         "/r",
+	// #857: a fixed -v detail.
+	got := startupFixedDetails(startupInfo{
 		activeUseCase:     config.UseCasePlanning,
 		suppliedByUseCase: "analysis",
 	})
 	if joined := strings.Join(got, "\n"); !strings.Contains(joined, "planning route: using defaults.analysis") {
-		t.Fatalf("startup notices missing planning fallback source:\n%s", joined)
+		t.Fatalf("startup details missing planning fallback source:\n%s", joined)
 	}
 
-	got = startupNotices(startupInfo{
-		workspace:         "/r",
+	got = startupFixedDetails(startupInfo{
 		activeUseCase:     config.UseCasePlanning,
 		suppliedByUseCase: config.UseCasePlanning,
 	})
@@ -362,13 +368,13 @@ func TestStartupNotices_PlanningFallbackSource(t *testing.T) {
 }
 
 func TestStartupNotices_RequestedRetrieveSuppressesGenericLine(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:         "/r",
+	info := startupInfo{
 		retrieveOmitted:   true,
 		retrieveRequested: true,
 		preflightWarns:    []string{`retrieve disabled: rag-db "/x.db": no such file or directory`},
-	})
-	joined := strings.Join(got, "\n")
+	}
+	// #857: the warning stays in the batch; the generic line would be a detail.
+	joined := strings.Join(append(startupNotices(info), startupFixedDetails(info)...), "\n")
 	if !strings.Contains(joined, "retrieve disabled:") {
 		t.Errorf("expected the specific retrieve-disabled reason, got:\n%s", joined)
 	}
@@ -377,42 +383,42 @@ func TestStartupNotices_RequestedRetrieveSuppressesGenericLine(t *testing.T) {
 	}
 }
 
-// summarizeSharedNotice is the exact line (ruling in the Task 4.4 brief) that
-// names the shared model.
+// summarizeSharedNotice is the exact note (ruling in the Task 4.4 brief, as a
+// #857 note without its old "notice: " prefix) that names the shared model.
 func summarizeSharedNotice(sel string) string {
-	return "notice: summarize uses the same model as chat (" + sel + "); set defaults.summarize to a cheaper model to lower compression cost"
+	return "summarize uses the same model as chat (" + sel + "); set defaults.summarize to a cheaper model to lower compression cost"
 }
 
-// The notice fires only when all three hold: a summarize model exists, it is
-// the active chat model, and it has a price to lower. Each row isolates one
+// The note shows only when all three hold: a summarize model exists, it is
+// the current chain head, and it has a price to lower. Each row isolates one
 // conjunct so dropping any of them turns a row red.
 func TestStartupNotices_SummarizeSharesChatModel(t *testing.T) {
+	type in struct {
+		summarize string
+		chain     []string
+		priced    bool
+	}
 	for _, tc := range []struct {
 		name string
-		info startupInfo
+		in   in
 		want bool
 	}{
-		{name: "same model and priced",
-			info: startupInfo{summarizeModel: "primary/m", activeModel: "primary/m", summarizePriced: true}, want: true},
-		{name: "same model and unpriced",
-			info: startupInfo{summarizeModel: "primary/m", activeModel: "primary/m"}},
-		{name: "different models",
-			info: startupInfo{summarizeModel: "alt/m", activeModel: "primary/m", summarizePriced: true}},
-		{name: "no summarize route",
-			info: startupInfo{activeModel: "primary/m", summarizePriced: true}},
-		{name: "recommendation mode: no active chain",
-			info: startupInfo{summarizeModel: "primary/m", summarizePriced: true}},
-		{name: "neither side has a model",
-			info: startupInfo{summarizePriced: true}},
+		{name: "same model and priced", in: in{"primary/m", []string{"primary/m"}, true}, want: true},
+		{name: "same model and unpriced", in: in{"primary/m", []string{"primary/m"}, false}},
+		{name: "different models", in: in{"alt/m", []string{"primary/m"}, true}},
+		{name: "no summarize route", in: in{"", []string{"primary/m"}, true}},
+		{name: "recommendation mode: no active chain", in: in{"primary/m", nil, true}},
+		{name: "neither side has a model", in: in{"", nil, true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.info.workspace = "/r"
-			got := strings.Join(startupNotices(tc.info), "\n")
-			if has := strings.Contains(got, "notice: summarize uses the same model"); has != tc.want {
-				t.Fatalf("notice present = %v, want %v:\n%s", has, tc.want, got)
+			sess := &replSession{summarizeModel: tc.in.summarize, summarizePriced: tc.in.priced, selection: modelSelection{chain: tc.in.chain}}
+			notes := liveNotes(sess, &startupView{}, false)
+			got := strings.Join(notes, "\n")
+			if has := strings.Contains(got, "summarize uses the same model"); has != tc.want {
+				t.Fatalf("note present = %v, want %v:\n%s", has, tc.want, got)
 			}
-			if tc.want && !slices.Contains(startupNotices(tc.info), summarizeSharedNotice(tc.info.summarizeModel)) {
-				t.Fatalf("notice line not exact:\n%s", got)
+			if tc.want && !slices.Contains(notes, summarizeSharedNotice(tc.in.summarize)) {
+				t.Fatalf("note not exact:\n%s", got)
 			}
 		})
 	}
@@ -471,15 +477,16 @@ func TestSummarizeNoticeInputs(t *testing.T) {
 	}
 }
 
-// Through run(): the notice reaches stderr only when the summarize route and
-// the active route resolve to the same priced model.
+// Through run(): the note reaches stderr only when the summarize route and
+// the active route resolve to the same priced model. #857: it is a golem
+// section note drawn at the transition, so each run goes to its scripted EOF.
 func TestRunStartupNoticeSummarizeSharesChat(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		edit  func(string) string
 		extra []string
 		want  bool
-		also  string // a startup line the run must also print, proving the mode under test
+		also  string // a golem row the run must also print, proving the mode under test
 	}{
 		{name: "shared and priced", edit: priceAgentRole, want: true},
 		{name: "shared and unpriced", edit: func(s string) string { return s }},
@@ -494,7 +501,7 @@ func TestRunStartupNoticeSummarizeSharesChat(t *testing.T) {
 		// model to share. Building the notice inputs must not index it.
 		{name: "priced in recommendation mode", edit: func(s string) string {
 			return strings.Replace(priceAgentRole(s), `"agent": "agent", `, "", 1)
-		}, also: "no defaults.agent configured; using model recommendation"},
+		}, also: `^primary +model recommendation \(use case: agent\)$`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newModelSwitchFixture(t, "")
@@ -505,16 +512,17 @@ func TestRunStartupNoticeSummarizeSharesChat(t *testing.T) {
 			if err := os.WriteFile(fx.configPath, []byte(tc.edit(string(raw))), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			stderr := fx.withSession(t, tc.extra, func(*testing.T, *replSession) {})
-			// Absent rows look for the prefix, not one exact line: a notice
+			stderr := fx.toEOF(t, tc.extra)
+			// Absent rows look for the prefix, not one exact line: a note
 			// that named any other model must fail them too.
-			if has := strings.Contains(stderr, "notice: summarize uses the same model"); has != tc.want {
-				t.Fatalf("notice present = %v, want %v; stderr:\n%s", has, tc.want, stderr)
+			if has := strings.Contains(stderr, "summarize uses the same model"); has != tc.want {
+				t.Fatalf("note present = %v, want %v; stderr:\n%s", has, tc.want, stderr)
 			}
-			if tc.want && !strings.Contains(stderr, summarizeSharedNotice("primary/agent-model")) {
-				t.Fatalf("notice line not exact; stderr:\n%s", stderr)
+			exact := regexp.MustCompile(`^note +` + regexp.QuoteMeta(summarizeSharedNotice("primary/agent-model")) + `$`)
+			if got := placements(stderr, exact); tc.want && (len(got) != 1 || got[0] != "golem") {
+				t.Fatalf("note row not exact (in %v); stderr:\n%s", got, stderr)
 			}
-			if !strings.Contains(stderr, tc.also) {
+			if tc.also != "" && len(placements(stderr, regexp.MustCompile(tc.also))) != 1 {
 				t.Fatalf("stderr missing %q:\n%s", tc.also, stderr)
 			}
 		})
@@ -643,7 +651,9 @@ func TestRunReportsDerivedInputCeilingFromConfig(t *testing.T) {
 	configPath, root := writeRunLifecycleConfig(t)
 	stdin, stdout, stderr := runTestFiles(t)
 	errStop := errors.New("stop after startup")
-	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
+	// #857: -v, where the ceiling line is now; the details print before the
+	// auto-index hook this run stops at.
+	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
 		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
 			return errStop
@@ -692,7 +702,7 @@ func TestRunReportsDerivedInputCeilingFromFingerprint(t *testing.T) {
 
 	stdin, stdout, stderr := runTestFiles(t)
 	errStop := errors.New("stop after startup")
-	err = run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
+	err = run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
 		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
 			return errStop
@@ -1121,8 +1131,8 @@ func TestValidateFlags(t *testing.T) {
 }
 
 func TestStartupNotices_SessionLine(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:   "/r",
+	// #857: a start detail.
+	got := startupStartDetails(startupInfo{
 		sessionLine: "session: workspace:abcd (new)",
 	})
 	joined := strings.Join(got, "\n")
@@ -1132,9 +1142,9 @@ func TestStartupNotices_SessionLine(t *testing.T) {
 }
 
 func TestStartupNotices_MCPLine(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace: "/r",
-		mcpLine:   "mcp: attached 3 tool(s) from 2 configured server(s)",
+	// #857: a fixed -v detail.
+	got := startupFixedDetails(startupInfo{
+		mcpLine: "mcp: attached 3 tool(s) from 2 configured server(s)",
 	})
 	joined := strings.Join(got, "\n")
 	if !strings.Contains(joined, "mcp: attached 3 tool(s) from 2 configured server(s)") {
@@ -1208,17 +1218,16 @@ func TestParseFlagsAllowExec(t *testing.T) {
 	}
 }
 
+// #857: the project-context detail (a discovery that found no documents) is
+// informational, never rendered as a warning.
 func TestStartupNoticesProjectContextLineIsInformational(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:          "/abs/root",
-		projectContextLine: "project context: loaded 2 file(s)",
-	})
-	joined := strings.Join(got, "\n")
-	if !strings.Contains(joined, "project context: loaded 2 file(s)") {
-		t.Fatalf("startup notices missing project context line:\n%s", joined)
+	sess := &replSession{projectContext: &projectContextState{}}
+	joined := strings.Join(liveDetails(sess, true), "\n")
+	if !strings.Contains(joined, "project context: no documents") {
+		t.Fatalf("startup details missing project context line:\n%s", joined)
 	}
 	if strings.Contains(joined, "warning: project context") {
-		t.Fatalf("project context loaded line must not be rendered as a warning:\n%s", joined)
+		t.Fatalf("project context line must not be rendered as a warning:\n%s", joined)
 	}
 }
 
@@ -1280,7 +1289,8 @@ func TestAgentMemoryFlag(t *testing.T) {
 }
 
 func TestStartupNoticesAgentMemoryLine(t *testing.T) {
-	lines := startupNotices(startupInfo{workspace: "/w", agentMemoryLine: "agent memory: enabled"})
+	// #857: the healthy line is a fixed -v detail.
+	lines := startupFixedDetails(startupInfo{agentMemoryLine: "agent memory: enabled"})
 	joined := strings.Join(lines, "\n")
 	if !strings.Contains(joined, "agent memory: enabled") {
 		t.Errorf("notices missing agent memory line: %v", lines)
@@ -1288,7 +1298,8 @@ func TestStartupNoticesAgentMemoryLine(t *testing.T) {
 }
 
 func TestStartupNotices_DelegateLine(t *testing.T) {
-	lines := startupNotices(startupInfo{workspace: "/w", delegateLine: "delegate: enabled -> local/coder"})
+	// #857: a fixed -v detail.
+	lines := startupFixedDetails(startupInfo{delegateLine: startupDelegateLine("local/coder")})
 	found := false
 	for _, l := range lines {
 		if l == "delegate: enabled -> local/coder" {
@@ -1438,13 +1449,14 @@ func TestAutoIndexEnabled(t *testing.T) {
 }
 
 func TestStartupNotices_AutoWarmingSuppressesGenericLine(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:         "/abs/root",
+	info := startupInfo{
 		retrieveLine:      "retrieve: auto-index warming in background",
 		retrieveOmitted:   false,
 		retrieveRequested: true,
-	})
-	joined := strings.Join(got, "\n")
+	}
+	// #857: the warming line is a start detail; the generic line would be a
+	// fixed one.
+	joined := strings.Join(append(startupStartDetails(info), startupFixedDetails(info)...), "\n")
 	if !strings.Contains(joined, "retrieve: auto-index warming in background") {
 		t.Errorf("missing warming line in %q", joined)
 	}
@@ -1751,10 +1763,11 @@ func TestAgentflowStartupHintOnlyInOrdinaryInteractiveMode(t *testing.T) {
 		})
 	}
 
-	lines := startupNotices(startupInfo{workspace: "/work", agentflowState: true})
+	// #857: a note (the REPL records it; see shouldShowAgentflowHint above).
+	lines := liveNotes(&replSession{}, &startupView{agentflowNote: true}, false)
 	want := "agentflow state detected: inspect with -agentflow-status; resume with -agentflow-resume -plan <plan>"
 	if !strings.Contains(strings.Join(lines, "\n"), want) {
-		t.Fatalf("startup notices missing %q: %v", want, lines)
+		t.Fatalf("startup notes missing %q: %v", want, lines)
 	}
 }
 
@@ -2074,7 +2087,8 @@ func TestApplyGoalMode_ThinkIsClearedLoudly(t *testing.T) {
 }
 
 func TestStartupNotices_DispatchLine(t *testing.T) {
-	lines := startupNotices(startupInfo{workspace: "/w", dispatchLine: "dispatch: enabled -> local/speedy"})
+	// #857: an explicit -dispatch-role's line is a fixed -v detail.
+	lines := startupFixedDetails(startupInfo{dispatchLine: startupDispatchLine([]string{"local/speedy"})})
 	found := false
 	for _, l := range lines {
 		if l == "dispatch: enabled -> local/speedy" {
@@ -2241,19 +2255,20 @@ func TestParseFlagsGitContextOptOut(t *testing.T) {
 }
 
 // The Git line is informational and follows the project-context line; when
-// there is no repository (or the flag is set) no line appears at all.
+// there is no repository (or the flag is set) no line appears at all. #857:
+// both are live -v details.
 func TestStartupNoticesGitContextAfterProjectContext(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:          "/r",
-		projectContextLine: "project context: loaded 1 file(s)",
-		gitContextLine:     "git context: main, clean, 5 recent commits",
-	})
-	joined := strings.Join(got, "\n")
-	p, g := strings.Index(joined, "project context: loaded"), strings.Index(joined, "git context: main, clean, 5 recent commits")
+	sess := &replSession{
+		projectContext: &projectContextState{},
+		gitSnapshot:    gitContextSnapshot{Block: "x", State: gitState{Branch: "main", TotalCommits: 5}},
+	}
+	joined := strings.Join(liveDetails(sess, true), "\n")
+	p, g := strings.Index(joined, "project context: no documents"), strings.Index(joined, "git context: main, clean, 5 recent commits")
 	if p < 0 || g < 0 || g < p {
 		t.Fatalf("want project context then git context, got:\n%s", joined)
 	}
-	if joined := strings.Join(startupNotices(startupInfo{workspace: "/r"}), "\n"); strings.Contains(joined, "git context") {
+	sess.gitSnapshot = gitContextSnapshot{}
+	if joined := strings.Join(liveDetails(sess, true), "\n"); strings.Contains(joined, "git context") {
 		t.Fatalf("absent Git context must print nothing, got:\n%s", joined)
 	}
 }
@@ -2382,7 +2397,8 @@ func TestMainHelpPrintsUsageToStderr(t *testing.T) {
 	for _, arg := range []string{"-h", "-help", "--help"} {
 		exit, stdout, stderr := runGolemMain(t, arg)
 		if exit != 0 || stdout != "" || !strings.HasPrefix(stderr, "Usage of golem:\n") ||
-			!strings.Contains(stderr, "  -agentflow-env value\n") || strings.Contains(stderr, "golem: ") {
+			!strings.Contains(stderr, "  -agentflow-env value\n") || strings.Contains(stderr, "golem: ") ||
+			!strings.Contains(stderr, "  -v\tprint startup details (sessions, memory, guards, model chain, permissions)\n") {
 			t.Fatalf("%s: exit/stdout/stderr = %d / %q / %q", arg, exit, stdout, stderr)
 		}
 		if first == "" {
@@ -2425,18 +2441,22 @@ func TestAgentflowEnvValidationKeepsModeExitCodes(t *testing.T) {
 // which may come from an untrusted checkout; none reaches the terminal raw.
 func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
 	got := startupNotices(startupInfo{
-		workspace:        "/r\x1b]0;owned\x07\nnext",
-		inputCeilingLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for x)",
-		thinkLine:        "think: model tag\nvariant/\x1b[2J does not support thinking; -think ignored",
-		bootstrapWarns:   []error{errors.New("first line\nsecond line")},
+		inputCeilingLine:     "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for x)",
+		inputCeilingFallback: true,
+		thinkLine:            "think: model tag\nvariant/\x1b[2J does not support thinking; -think ignored",
+		bootstrapWarns:       []error{errors.New("first line\nsecond line")},
 	})
+	if len(got) != 3 {
+		t.Fatalf("startup notices = %q, want the three lines", got)
+	}
 	for _, line := range got {
 		if strings.ContainsAny(line, "\x1b\x07\n") {
 			t.Fatalf("startup notice = %q, want one inert line", line)
 		}
 	}
-	if !slices.Contains(got, `workspace: /r\x1b]0;owned\a next`) {
-		t.Errorf("startup notices = %q, want the escapes shown as text", got)
+	// #857: the workspace moved to the golem section, cleaned per field.
+	if row := partsText(workspaceParts("/r\x1b]0;owned\x07\nnext", "new session")); row != `/r\x1b]0;owned\a\nnext  (new session)` {
+		t.Errorf("workspace row = %q, want the escapes shown as text", row)
 	}
 }
 

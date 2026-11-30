@@ -39,6 +39,7 @@ type retrieveOpts struct {
 type retrieveResult struct {
 	reader         *retrievalReader
 	line           string
+	partial        bool // line is the partial-index warning, not the healthy notice
 	warns          []string
 	suppressNotice bool
 }
@@ -59,7 +60,7 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		if reader == nil {
 			return retrieveResult{warns: []string{explicitMismatchWarning(opts.ragDB, dec, expected)}, suppressNotice: true}
 		}
-		return retrieveResult{reader: reader, line: "retrieve: rag-db " + opts.ragDB, suppressNotice: true,
+		return retrieveResult{reader: reader, line: "retrieve: rag-db " + displayField(opts.ragDB), suppressNotice: true,
 			warns: legacyWarnIfAny(dec)}
 	}
 
@@ -85,7 +86,7 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		return retrieveResult{warns: []string{autoMismatchWarning(dec, expected)}, suppressNotice: true}
 	}
 	reader.bindGeneration(opts.autoDBPath, opts.workspaceID, gen)
-	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), warns: legacyWarnIfAny(dec)}
+	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), partial: gen.metadata.Status == "partial", warns: legacyWarnIfAny(dec)}
 }
 
 // expectedVectorSpaces returns the provider-qualified vsid set the current
@@ -109,7 +110,7 @@ func autoGenerationLine(metadata generationMetadata, stats rag.StoreStats) strin
 	if metadata.Status == "partial" {
 		return fmt.Sprintf("retrieve: auto index is partial, %d sources, %d errors from last run; rerun \"golem index\"", stats.TotalSources, metadata.ErrorCount)
 	}
-	return fmt.Sprintf("retrieve: auto index, %d sources, %s, updated %s", stats.TotalSources, metadata.VectorSpaceID, metadata.IndexedAt)
+	return fmt.Sprintf("retrieve: auto index, %d sources, %s, updated %s", stats.TotalSources, displayField(metadata.VectorSpaceID), displayField(metadata.IndexedAt))
 }
 
 func autoMismatchWarning(dec vsDecision, expected []string) string {
