@@ -2633,12 +2633,10 @@ func TestConfiglessFatalNamesEndpointAndFlag(t *testing.T) {
 	}
 }
 
-// TestGoalBaseURLKeepsProbeAllOff runs main for a -goal whose -base-url goes
-// to the planning primary's provider b, which golem models would not send it
-// to (it targets the agent route's provider a). b's model is also an agent
-// fallback, undeclared, and its check is inconclusive: the repair must not
-// suggest golem models -probe-all, which would check b at its configured URL.
-func TestGoalBaseURLKeepsProbeAllOff(t *testing.T) {
+// A goal applies -base-url to b, while golem models applies it to a and
+// checks its fallback b/bm at b's configured URL. The repair is useful
+// only if the goal checked b/bm at that same endpoint.
+func TestGoalBaseURLProbeAllEndpoint(t *testing.T) {
 	ma := newMock857(t, "am")
 	mb := newMock857(t, "bm")
 	mb.probe = func(w http.ResponseWriter, _ *http.Request) { // answers in words, never with the tool
@@ -2646,27 +2644,41 @@ func TestGoalBaseURLKeepsProbeAllOff(t *testing.T) {
 			`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\n"+
 			`data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":4,"total_tokens":44}}`+"\n\ndata: [DONE]\n\n")
 	}
+	override := newMock857(t, "bm")
+	override.probe = mb.probe
 	cfg := cfg857(t, prov857("a", ma.URL)+","+prov857("b", mb.URL),
 		`"agent":{"name":"am","provider":"a","type":"dense","context_window":32768,"capabilities":`+full857+`,"fallbacks":["planb"]},`+
 			model857("planb", "bm", "b", ""),
 		`"agent":"agent","planning":"planb"`)
-	run := func(extra ...string) string {
-		t.Helper()
-		args := append([]string{"-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-session", "-no-memory", "-no-rag",
-			"-no-project-context"}, extra...)
-		exit, _, stderr := runMainOutputs(t, append(args, "-goal", "plan it")...)
-		if !strings.Contains(stderr, "b/bm is not confirmed to call tools") {
-			t.Fatalf("exit %d, stderr =\n%s\nwant the inconclusive entry for b/bm", exit, stderr)
-		}
-		return stderr
-	}
-	// The control: the same run with no -base-url, its store on disk, does
-	// suggest it, so the absence below is the override's doing.
-	if stderr := run(); !strings.Contains(stderr, "golem models -probe-all") {
-		t.Errorf("without -base-url the repair does not suggest golem models -probe-all:\n%s", stderr)
-	}
-	if stderr := run("-base-url", mb.URL); strings.Contains(stderr, "golem models -probe-all") {
-		t.Errorf("the repair suggests golem models -probe-all, which would check b elsewhere:\n%s", stderr)
+	for _, tc := range []struct {
+		name        string
+		baseURL     string
+		wantPointer bool
+	}{
+		{"no override", "", true},
+		{"same endpoint", mb.URL, true},
+		{"different endpoint", override.URL, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configuredBefore, overrideBefore := mb.probes.Load(), override.probes.Load()
+			args := []string{"-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-session", "-no-memory", "-no-rag",
+				"-no-project-context", "-goal", "plan it"}
+			if tc.baseURL != "" {
+				args = append(args, "-base-url", tc.baseURL)
+			}
+			exit, _, stderr := runMainOutputs(t, args...)
+			if exit != 1 || !strings.Contains(stderr, "b/bm is not confirmed to call tools") {
+				t.Fatalf("exit %d, want exit 1 and an inconclusive check for b/bm:\n%s", exit, stderr)
+			}
+			configuredHit := mb.probes.Load() > configuredBefore
+			overrideHit := override.probes.Load() > overrideBefore
+			if configuredHit != (tc.baseURL != override.URL) || overrideHit != (tc.baseURL == override.URL) {
+				t.Fatalf("unexpected probe destination: configured hit = %t, override hit = %t", configuredHit, overrideHit)
+			}
+			if got := strings.Contains(stderr, "golem models -probe-all"); got != tc.wantPointer {
+				t.Errorf("probe-all suggestion = %t, want %t:\n%s", got, tc.wantPointer, stderr)
+			}
+		})
 	}
 }
 
