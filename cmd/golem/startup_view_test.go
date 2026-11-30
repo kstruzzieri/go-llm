@@ -307,7 +307,7 @@ func TestGolemSectionGolden(t *testing.T) {
 
 // Review Focus 4: at 40 columns a 70-column workspace path and a long
 // selector stay whole, nothing passes 40 columns but a lone token, and the
-// session state is still shown.
+// session state is still shown, at the 11-column continuation indent.
 func TestGolemSectionNarrowLongTokens(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -339,6 +339,17 @@ func TestGolemSectionNarrowLongTokens(t *testing.T) {
 	}
 	if !sawRoot || !sawModel || !sawState {
 		t.Errorf("root=%v model=%v state=%v in:\n%s", sawRoot, sawModel, sawState, got)
+	}
+	want := []string{"workspace", root, "           (resumed session)"}
+	if len(lines) < 4 || strings.Join(lines[1:4], "\n") != strings.Join(want, "\n") {
+		t.Errorf("workspace row = %q, want %q", lines[1:min(4, len(lines))], want)
+	}
+	// A path that fits beside the label wraps only the state, also at 11.
+	short := "/" + strings.Repeat("s", 24)
+	got = renderGolemSection(consoleStyle{false, 40}, []golemRow{{label: "workspace", value: workspaceParts(short, "resumed session")}})
+	narrow := consoleStyle{false, 40}
+	if want := narrow.rule("golem", "") + "\nworkspace  " + short + "\n           (resumed session)"; got != want {
+		t.Errorf("wrapped state:\n%q\nwant\n%q", got, want)
 	}
 }
 

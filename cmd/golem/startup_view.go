@@ -39,7 +39,8 @@ func partsText(parts []textPart) string {
 
 // wrapParts fills lines greedily to width columns, breaking only at spaces
 // outside keep parts. first prefixes line 1; cont is the space indentation
-// for later lines. Indentation shrinks when a token needs those columns.
+// for later lines, where a token starts without its own leading spaces.
+// Indentation shrinks when a token needs those columns.
 // A token wider than the line stands alone. A width of 0 or less never breaks.
 func wrapParts(parts []textPart, width int, first, cont string) []string {
 	// A recipe's lead can contain a long role name. Wrap that label too.
@@ -75,6 +76,10 @@ func wrapParts(parts []textPart, width int, first, cont string) []string {
 			} else if label := strings.TrimRight(first, " "); label != "" {
 				lines = append(lines, label)
 			}
+			// A keep part's leading space only separates it from the token
+			// before; a token that starts a line starts at the indent.
+			tok = strings.TrimLeft(tok, " ")
+			wordCols = displayCols(tok)
 			line.Reset()
 			cols = min(len(cont), max(0, width-wordCols))
 			line.WriteString(cont[:cols])

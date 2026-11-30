@@ -792,31 +792,42 @@ func TestStartupNoticeInspectNamesTrustedRestore(t *testing.T) {
 
 func TestStartupNoticeTrustedHost(t *testing.T) {
 	const host = "commands=host (unsandboxed; runs with the host user's filesystem and network authority)"
-	// #857: the REPL discloses the selection in the golem section's profile
-	// row and the permissions line as a -v detail, both at the transition, so
-	// the run goes to its scripted EOF with -v.
+	// #857: the REPL discloses host commands and the selection in the golem
+	// section's commands and profile rows, in the default view, and the full
+	// permissions line as a -v detail; both print at the transition, so each
+	// run goes to its scripted EOF.
 	t.Run("selected by -allow-exec", func(t *testing.T) {
-		isolateRunEnv(t)
-		configPath, root := writeRunLifecycleConfig(t)
-		stdin, stdout, stderr := runTestFiles(t)
-		var got golemruntime.Profile
-		err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe",
-			"-no-session", "-no-memory", "-no-rag", "-no-project-context", "-allow-exec", "-v"}, stdin, stdout, stderr,
-			runHooks{afterSessionReady: func(s *replSession) error { got = s.profile; return nil }, startAutoIndex: func() func() { return func() {} }})
-		if err != nil {
-			t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
+		start := func(t *testing.T, extra ...string) []string {
+			t.Helper()
+			isolateRunEnv(t)
+			configPath, root := writeRunLifecycleConfig(t)
+			stdin, stdout, stderr := runTestFiles(t)
+			var got golemruntime.Profile
+			err := run(append([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe",
+				"-no-session", "-no-memory", "-no-rag", "-no-project-context", "-allow-exec"}, extra...), stdin, stdout, stderr,
+				runHooks{afterSessionReady: func(s *replSession) error { got = s.profile; return nil }, startAutoIndex: func() func() { return func() {} }})
+			if err != nil {
+				t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
+			}
+			if got != golemruntime.ProfileTrusted {
+				t.Fatalf("session profile = %s, want trusted", got)
+			}
+			return stderrLines(t, stderr)
 		}
-		if got != golemruntime.ProfileTrusted {
-			t.Fatalf("session profile = %s, want trusted", got)
-		}
-		lines := stderrLines(t, stderr)
+		// The default view: the required host disclosure and the selection.
+		lines := start(t)
 		for _, want := range []string{
+			"commands   not sandboxed: commands run with your files and network",
 			"profile    trusted (-allow-exec)",
-			"permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command " + host + " scratch=off verification=absent",
 		} {
 			if !slices.Contains(lines, want) {
-				t.Errorf("stderr lines = %q, want %q", lines, want)
+				t.Errorf("default stderr lines = %q, want %q", lines, want)
 			}
+		}
+		// -v adds the full permissions line.
+		lines = start(t, "-v")
+		if want := "permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command " + host + " scratch=off verification=absent"; !slices.Contains(lines, want) {
+			t.Errorf("-v stderr lines = %q, want %q", lines, want)
 		}
 	})
 	t.Run("one-shot json keeps the record clean", func(t *testing.T) {
