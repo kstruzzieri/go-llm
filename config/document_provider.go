@@ -24,9 +24,8 @@ func (d *Document) AddProvider(name string, p ProviderSpec) error {
 			return diagWrap(CodeProviderNameInvalid, SubjectProvider, name,
 				fmt.Errorf("config: %w", err))
 		}
-		// Duration's non-negative invariant otherwise only lives in
-		// UnmarshalJSON, where the mutate clone round-trip turns it into a
-		// process panic.
+		// Refuse a negative timeout as an argument error before it reaches
+		// the candidate; validate would also refuse it, naming the provider.
 		if p.Timeout.Duration < 0 {
 			return diagWrap(CodeInvalidArgument, SubjectNone, "",
 				fmt.Errorf("config: provider timeout must not be negative"))
