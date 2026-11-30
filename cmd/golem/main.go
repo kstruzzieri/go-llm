@@ -1722,7 +1722,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if agentMemoryWarn != "" {
 		warns = append(warns, agentMemoryWarn)
 	}
-	mrt := openMemoryRuntime(ctx, os.Getenv, root, !f.noMemory, wantAgentMemory)
+	// Durable receipts are immediate stderr lines, outside the spacer and the
+	// notice batch: a later startup failure must not drop them.
+	receipt := func(line string) { _, _ = fmt.Fprintln(stderr, line) }
+	mrt := openMemoryRuntime(ctx, os.Getenv, root, !f.noMemory, wantAgentMemory, receipt)
 	warns = append(warns, mrt.warns...)
 	// Human memory (/remember, /forget, /memories) stays open under Inspect;
 	// only the model-facing tool and its prompt fragment are gated (#387).
@@ -1791,19 +1794,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				return err
 			}
 		}
-		wt, j, identityNotice, werr := buildWriteTools(root, cpStore, os.Getenv)
+		wt, j, werr := buildWriteTools(root, cpStore, os.Getenv, receipt)
 		if werr != nil {
 			return werr
 		}
-		if identityNotice != "" {
-			warns = append(warns, identityNotice)
-		}
-		notice, rerr := j.recoverStartup(ctx)
-		if rerr != nil {
+		if rerr := j.recoverStartup(ctx, receipt); rerr != nil {
 			return fmt.Errorf("golem: checkpoint recovery: %w", rerr)
-		}
-		if notice != "" {
-			warns = append(warns, notice)
 		}
 		if n, ierr := cpStore.countState(ctx, checkpointUndoing); ierr != nil {
 			return fmt.Errorf("golem: checkpoint state: %w", ierr)
@@ -1994,9 +1990,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		memoryLine = "memory: enabled"
 	}
 	agentMemoryLine := agentMemoryNotice(agentMemoryEnabled, sessn != nil)
-	if agentMemoryEnabled && mrt.records.CreatedKeyID() != "" {
-		agentMemoryLine += "; created signing identity " + mrt.records.CreatedKeyID()
-	}
 	summarizeModel, activeModel, summarizePriced := summarizeNoticeInputs(summarizeRoute.Chain, plan.chain, bundle.Prices)
 	var notices strings.Builder
 	for _, line := range startupNotices(startupInfo{

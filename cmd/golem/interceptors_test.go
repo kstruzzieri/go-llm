@@ -424,7 +424,7 @@ func TestRunOnce_ApprovalPromptShowsInterceptorRisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := openTestStore(t, root)
-	writeTools, journal, _, err := buildWriteTools(root, store, testStoreGetenv(store))
+	writeTools, journal, err := buildWriteTools(root, store, testStoreGetenv(store), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

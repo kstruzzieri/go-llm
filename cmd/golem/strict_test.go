@@ -750,7 +750,7 @@ func newStrictSessionOpts(t *testing.T, caller agent.ModelCaller, base golemrunt
 	sess.root = root
 	sess.grants = newApprovalGrants()
 	store := openTestStore(t, root)
-	writeTools, journal, _, err := buildWriteTools(root, store, testStoreGetenv(store))
+	writeTools, journal, err := buildWriteTools(root, store, testStoreGetenv(store), nil)
 	if err != nil {
 		t.Fatalf("buildWriteTools: %v", err)
 	}

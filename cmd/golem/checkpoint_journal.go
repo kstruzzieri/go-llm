@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -351,29 +350,31 @@ func (j *checkpointJournal) sealTurn(ctx context.Context) error {
 // recoverStartup classifies interrupted forward writes conservatively for
 // undo bookkeeping. It authenticates evidence but never signs historical success:
 // even live == prior could hide a same-byte write, so unresolved intents survive.
-func (j *checkpointJournal) recoverStartup(ctx context.Context) (string, error) {
+// Each group's result goes to emit (nil is allowed) right after that group is
+// sealed: the seal is durable and one-shot, so a later group's failure must not
+// hide it.
+func (j *checkpointJournal) recoverStartup(ctx context.Context, emit func(string)) error {
 	groups, err := j.store.loadGroups(ctx, checkpointOpen, 0, false)
 	if err != nil {
-		return "", err
+		return err
 	}
-	notices := []string{}
 	for _, g := range groups {
 		// Authenticate the whole group before changing any recovery progress.
 		unconfirmed := 0
 		for _, f := range g.files {
 			if !f.forwardMutationID.Valid || f.forwardMutationID.String == "" {
-				return "", errors.New("golem: checkpoint has no verifiable forward intent")
+				return errors.New("golem: checkpoint has no verifiable forward intent")
 			}
 			entry, err := j.store.loadReceipt(ctx, f.forwardMutationID.String)
 			if err != nil {
-				return "", mutationHistoryError{cause: err}
+				return mutationHistoryError{cause: err}
 			}
 			intent, err := authenticateCheckpointReceipt(ctx, j.verifier, entry)
 			if err != nil {
-				return "", mutationHistoryError{cause: err}
+				return mutationHistoryError{cause: err}
 			}
 			if err := j.store.bindForwardReceipt(f, intent); err != nil {
-				return "", err
+				return err
 			}
 			if entry.appliedJSON == nil {
 				unconfirmed++
@@ -387,30 +388,33 @@ func (j *checkpointJournal) recoverStartup(ctx context.Context) (string, error) 
 			}
 			live, err := j.liveState(f.path)
 			if err != nil {
-				return "", fmt.Errorf("golem: checkpoint recovery cannot classify %s: %w", checkpointDisplayText(f.path), checkpointDisplayError{cause: err})
+				return fmt.Errorf("golem: checkpoint recovery cannot classify %s: %w", checkpointDisplayText(f.path), checkpointDisplayError{cause: err})
 			}
 			if live.equal(undoTargetFrom(live, f)) {
 				if err := j.store.recoverDropIntent(ctx, f.id); err != nil {
-					return "", err
+					return err
 				}
 				continue
 			}
 			if err := j.store.recoverCommitIntent(ctx, f.id); err != nil {
-				return "", err
+				return err
 			}
 			kept++
 		}
 		if err := j.store.seal(ctx, g.id); err != nil {
-			return "", err
+			return err
+		}
+		if emit == nil {
+			continue
 		}
 		if kept > 0 {
-			notices = append(notices, fmt.Sprintf("recovered an interrupted turn as a checkpoint (%d file(s)); /undo can revert it", kept))
+			emit(fmt.Sprintf("recovered an interrupted turn as a checkpoint (%d file(s)); /undo can revert it", kept))
 		}
 		if unconfirmed > 0 {
-			notices = append(notices, fmt.Sprintf("recovered %d unconfirmed mutation attempt(s); no applied receipt", unconfirmed))
+			emit(fmt.Sprintf("recovered %d unconfirmed mutation attempt(s); no applied receipt", unconfirmed))
 		}
 	}
-	return strings.Join(notices, "\n"), nil
+	return nil
 }
 
 // checkpointUndoRefusal is the exact refusal text shared with the RAM

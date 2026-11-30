@@ -554,7 +554,7 @@ func TestCheckpointRecoveryForwardWindows(t *testing.T) {
 	}
 
 	j := newTestCheckpointJournal(t, ws, s)
-	notice, err := j.recoverStartup(ctx)
+	notice, err := recoverJoined(ctx, j)
 	if err != nil {
 		t.Fatalf("recoverStartup: %v", err)
 	}
@@ -593,7 +593,7 @@ func TestCheckpointRecoveryDropsAllNeverLandedIntents(t *testing.T) {
 		t.Fatalf("prepare: %v", err)
 	}
 	j := newTestCheckpointJournal(t, ws, s)
-	notice, err := j.recoverStartup(ctx)
+	notice, err := recoverJoined(ctx, j)
 	if err != nil {
 		t.Fatalf("recoverStartup: %v", err)
 	}
@@ -627,7 +627,7 @@ func TestCheckpointRecoveryReadErrorFailsStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := newTestCheckpointJournal(t, ws, s)
-	if _, err := j.recoverStartup(ctx); err == nil {
+	if err := j.recoverStartup(ctx, nil); err == nil {
 		t.Fatal("recoverStartup must fail on an unclassifiable path")
 	}
 	// The row stays open for a later, informed decision.
@@ -648,7 +648,7 @@ func TestCheckpointRecoveryPathErrorIsControlSafe(t *testing.T) {
 		return &os.PathError{Op: "open", Path: rel, Err: os.ErrPermission}
 	})
 
-	_, err := j.recoverStartup(ctx)
+	err := j.recoverStartup(ctx, nil)
 	if err == nil {
 		t.Fatal("recoverStartup succeeded despite the path error")
 	}
@@ -1599,7 +1599,7 @@ func TestCheckpointRecoveryAuthenticatesBeforeProgress(t *testing.T) {
 			case "missing-reference":
 				checkpointSQL(t, j.store.db, `UPDATE checkpoint_files SET forward_mutation_id = NULL`)
 			}
-			if _, err := j.recoverStartup(context.Background()); err == nil {
+			if err := j.recoverStartup(context.Background(), nil); err == nil {
 				t.Fatal("untrusted checkpoint recovered")
 			}
 			groups, err := j.store.loadGroups(context.Background(), checkpointOpen, 0, false)

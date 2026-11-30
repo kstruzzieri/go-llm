@@ -37,7 +37,7 @@ func TestCheckpointCrashHelper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("helper open: %v", err)
 	}
-	signer, verifier, _, err := loadMutationSigning(ctx, testGetenv(dataDir), root, s)
+	signer, verifier, err := loadMutationSigning(ctx, testGetenv(dataDir), root, s, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,12 +235,12 @@ func TestCheckpointForwardCrashWindows(t *testing.T) {
 			if err != nil {
 				t.Fatalf("workspace: %v", err)
 			}
-			signer, verifier, _, err := loadMutationSigning(ctx, testGetenv(dataDir), root, s)
+			signer, verifier, err := loadMutationSigning(ctx, testGetenv(dataDir), root, s, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			j := newCheckpointJournal(ws, s, signer, verifier)
-			notice, err := j.recoverStartup(ctx)
+			notice, err := recoverJoined(ctx, j)
 			if err != nil {
 				t.Fatalf("recoverStartup: %v", err)
 			}
@@ -259,7 +259,7 @@ func TestCheckpointForwardCrashWindows(t *testing.T) {
 				t.Fatal("recovery signed historical success")
 				return nil
 			}}
-			if next, err := j.recoverStartup(ctx); next != "" || err != nil {
+			if next, err := recoverJoined(ctx, j); next != "" || err != nil {
 				t.Fatalf("repeated recovery = %q,%v", next, err)
 			}
 			entries, err = s.scanReceipts(ctx, 0, 100)
@@ -307,7 +307,7 @@ func TestCheckpointUndoCrashResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	signer, verifier, _, err := loadMutationSigning(ctx, testGetenv(dataDir), root, s)
+	signer, verifier, err := loadMutationSigning(ctx, testGetenv(dataDir), root, s, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestCheckpointUndoCrashResume(t *testing.T) {
 		}
 	}
 
-	signer2, verifier2, _, err := loadMutationSigning(ctx, testGetenv(dataDir), root, s2)
+	signer2, verifier2, err := loadMutationSigning(ctx, testGetenv(dataDir), root, s2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +444,7 @@ func TestCheckpointCrashRecoveryConservativeStates(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = s.Close() }()
-			_, j, _, err := buildWriteTools(root, s, testGetenv(data))
+			_, j, err := buildWriteTools(root, s, testGetenv(data), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -457,7 +457,7 @@ func TestCheckpointCrashRecoveryConservativeStates(t *testing.T) {
 				t.Fatal("missing crash intent")
 			}
 			for range 2 {
-				notice, err := j.recoverStartup(ctx)
+				notice, err := recoverJoined(ctx, j)
 				if (err != nil) != (state == "unreadable") {
 					t.Fatalf("classify %s: %q,%v", state, notice, err)
 				}
@@ -496,7 +496,7 @@ func TestCheckpointUndoCrashBeforeMutationAndAfterCommit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			mutators, j, _, err := buildWriteTools(root, s, testGetenv(data))
+			mutators, j, err := buildWriteTools(root, s, testGetenv(data), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -512,7 +512,7 @@ func TestCheckpointUndoCrashBeforeMutationAndAfterCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = s.Close() }()
-			_, j, _, err = buildWriteTools(root, s, testGetenv(data))
+			_, j, err = buildWriteTools(root, s, testGetenv(data), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -778,7 +778,7 @@ func TestAllowWriteReportsRecoveryEvenWhenTheMountFails(t *testing.T) {
 	if err := os.WriteFile(target, []byte("C0"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wt, journal, _, err := buildWriteTools(root, staged, os.Getenv)
+	wt, journal, err := buildWriteTools(root, staged, os.Getenv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -864,7 +864,7 @@ func TestAllowWriteReportsInterruptedUndo(t *testing.T) {
 	if err := os.WriteFile(target, []byte("U0"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wt, journal, _, err := buildWriteTools(root, staged, os.Getenv)
+	wt, journal, err := buildWriteTools(root, staged, os.Getenv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -872,7 +872,7 @@ func TestAllowWriteReportsInterruptedUndo(t *testing.T) {
 	if res := applyTool(t, wt, "write_file", map[string]any{"path": "u.txt", "content": "U1"}); res.IsError {
 		t.Fatal(res.Content)
 	}
-	if _, err := journal.recoverStartup(ctx); err != nil {
+	if err := journal.recoverStartup(ctx, nil); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
 	groups, err := staged.newestCompleted(ctx, 1)
@@ -1132,7 +1132,7 @@ func TestAllowWriteSigningFailurePreservesRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tools, journal, _, err := buildWriteTools(root, store, os.Getenv)
+	tools, journal, err := buildWriteTools(root, store, os.Getenv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

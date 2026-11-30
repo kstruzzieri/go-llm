@@ -95,13 +95,19 @@ type memoryRuntime struct {
 	warns   []string
 }
 
+// chmodMemoryDBFiles is the hardening step openMemoryRuntime ends with; a
+// variable so a test can fail it after the record store has been created.
+var chmodMemoryDBFiles = chmodDBFiles
+
 // openMemoryRuntime opens the shared memories.db once and constructs the
 // requested stores on the same hardened handle. Fail-open: every failure is a
 // warning plus a disabled feature, never a startup error. A DB open failure
 // disables all requested features sharing the handle; once the user store is
 // constructed, an agent-memory failure disables agent memory only (optional
-// wiring must not turn a healthy user-memory feature off).
-func openMemoryRuntime(ctx context.Context, getenv func(string) string, root string, wantUser, wantRecords bool) memoryRuntime {
+// wiring must not turn a healthy user-memory feature off). A newly created
+// agent-memory signing identity is announced through emit (nil is allowed) as
+// soon as the record store exists, before the final hardening step.
+func openMemoryRuntime(ctx context.Context, getenv func(string) string, root string, wantUser, wantRecords bool, emit func(string)) memoryRuntime {
 	var rt memoryRuntime
 	if !wantUser && !wantRecords {
 		return rt
@@ -148,6 +154,9 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 			rt.warns = append(rt.warns, "agent memory disabled: "+rerr.Error())
 		} else {
 			rt.records = rs
+			if kid := rs.CreatedKeyID(); kid != "" && emit != nil {
+				emit("agent memory: created signing identity " + kid)
+			}
 		}
 	}
 	if rt.user == nil && rt.records == nil {
@@ -157,7 +166,7 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 	// A -wal/-shm sidecar left with looser bits keeps them; re-secure.
 	// Warn only still-live features: one that already warned above (e.g. record
 	// store construction failed) must not warn a second time.
-	if cerr := chmodDBFiles(dbPath); cerr != nil {
+	if cerr := chmodMemoryDBFiles(dbPath); cerr != nil {
 		if rt.user != nil {
 			rt.warns = append(rt.warns, "memory disabled: "+cerr.Error())
 		}
