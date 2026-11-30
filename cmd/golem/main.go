@@ -862,7 +862,7 @@ func main() {
 		var statusErr *agentflowStatusExit
 		if errors.As(err, &statusErr) {
 			if statusErr.diagnostic != "" {
-				_, _ = fmt.Fprintf(os.Stderr, "golem: %s\n", statusErr.diagnostic)
+				_, _ = io.WriteString(os.Stderr, golemLine(statusErr.diagnostic)+"\n")
 			}
 			os.Exit(statusErr.ExitCode())
 		}
@@ -873,7 +873,7 @@ func main() {
 		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
-		_, _ = io.WriteString(os.Stderr, fatalLine(err, fc.facts, responseStyle(os.Stderr, fc.noColor), fc.verbose))
+		_, _ = io.WriteString(os.Stderr, fatalText(err, fc.facts, responseStyle(os.Stderr, fc.noColor), fc.verbose))
 		os.Exit(exitCodeFor(err))
 	}
 }
@@ -919,20 +919,33 @@ type fatalContext struct {
 // fatalLine is main's final human text for err, newline included. A consent
 // surface that could not be shown and a destination denial, a subcommand's
 // included, keep today's text on one line, escaped. A failed chain check is
-// drawn from its outcomes, with rf's repairs, in style, and their Detail:
-// lines when verbose. Anything else is today's line. Only the text changes,
-// never err.
-func fatalLine(err error, rf repairFacts, style consoleStyle, verbose bool) string {
+// drawn from its outcomes, with rf's repairs, in style. Anything else is
+// today's line. Each opens with one "golem: " (golemLine). Only the text
+// changes, never err. It is fatalText without -v.
+func fatalLine(err error, rf repairFacts, style consoleStyle) string {
+	return fatalText(err, rf, style, false)
+}
+
+// fatalText is fatalLine with -v: a failed chain check's entries also show
+// their Detail: lines when verbose (#857 Decision 11).
+func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) string {
 	if errors.Is(err, errConsentNotShown) {
-		return "golem: " + escapedFailureLine(err) + "\n"
+		return golemLine(escapedFailureLine(err)) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
 		return renderFatalPreflight(oe, rf, style, verbose)
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
-		return "golem: " + escapedFailureLine(err) + "\n"
+		return golemLine(escapedFailureLine(err)) + "\n"
 	}
-	return "golem: " + runFailureMessage("", err) + "\n"
+	return golemLine(runFailureMessage("", err)) + "\n"
+}
+
+// golemLine is s behind one "golem: ". Many errors are built as
+// "golem: ...", and main must not print the prefix twice. Only the text
+// changes, never err.
+func golemLine(s string) string {
+	return "golem: " + strings.TrimPrefix(s, "golem: ")
 }
 
 // renderFatalPreflight is main's final text for a failed chain check: the
@@ -942,7 +955,7 @@ func fatalLine(err error, rf repairFacts, style consoleStyle, verbose bool) stri
 func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle, verbose bool) string {
 	text := ""
 	if len(oe.legacy) > 0 {
-		text = "golem: " + strings.Join(oe.legacy, "\n") + "\n"
+		text = golemLine(strings.Join(oe.legacy, "\n")) + "\n"
 	}
 	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
 	return text + renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, verbose, true) + "\n"

@@ -809,7 +809,7 @@ func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
 	if len(outcomes) != 1 || outcomes[0].key != first || outcomes[0].cause != outcomeInconclusive {
 		t.Fatalf("recommendation outcomes = %+v", outcomes)
 	}
-	got := fatalLine(err, copyFacts(t, true, false, false), consoleStyle{}, false)
+	got := fatalLine(err, copyFacts(t, true, false, false), consoleStyle{})
 	for _, want := range []string{"no recommended model could be confirmed", "p/first is not confirmed to call tools", "The tool-call check was inconclusive."} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)

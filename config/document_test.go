@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/kstruzzieri/go-llm/provider"
 )
 
 func writeTempConfig(t *testing.T, body string) string {
@@ -311,4 +314,200 @@ func TestNilLookupRechecksAmbientOnMutation(t *testing.T) {
 	}
 	t.Setenv("AMBIENT_KEY", "")
 	assertDiag(t, d.BindUseCase("chat", "agent"), CodeKeyReferenceUnavailable, SubjectProvider, "p")
+}
+
+// synLookup serves synthetic environment values to a Document.
+func synLookup(env map[string]string) DocumentOptions {
+	return DocumentOptions{LookupEnv: func(k string) (string, bool) { v, ok := env[k]; return v, ok }}
+}
+
+// An api_key expanded from the environment can hold bytes that are not
+// UTF-8 (POSIX allows them). Document.Config must return them exactly, so
+// a caller dials with the configured key and the SecretMatcher keeps the
+// values each ${NAME} resolved to. Failures never print the key.
+func TestDocumentConfigKeepsNonUTF8EnvKeyBytes(t *testing.T) {
+	const partA, partB = "syn\xff\xfe-key-part-a", "syn-key-part-b\x80" // synthetic
+	base := validBaseConfigMap()
+	base["providers"].(map[string]any)["p"].(map[string]any)["api_key"] = "${SYN_A}.${SYN_B}"
+	raw, _ := json.Marshal(base)
+	d, err := ParseDocument(raw, Origin{Source: OriginExplicit},
+		synLookup(map[string]string{"SYN_A": partA, "SYN_B": partB}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := d.Config()
+	if cfg.Providers["p"].APIKey != partA+"."+partB {
+		t.Fatal("Document.Config rewrote the api_key bytes")
+	}
+	wantMatch(t, "Document.Config components", cfg.SecretMatcher(), true, partA, partB)
+	if got := cfg.APIKeyRefNames("p"); !slices.Equal(got, []string{"SYN_A", "SYN_B"}) {
+		t.Fatalf("APIKeyRefNames = %v, want [SYN_A SYN_B] (record went stale)", got)
+	}
+}
+
+// mutate clones the authored view before the edit and again to derive the
+// effective view, so a literal key set through the API must keep its bytes
+// through both, and through a later unrelated mutation.
+func TestSetProviderAPIKeyKeepsNonUTF8Bytes(t *testing.T) {
+	const key = "syn-literal-\xff\xfe-key" // synthetic
+	raw, _ := json.Marshal(validBaseConfigMap())
+	d, err := ParseDocument(raw, Origin{Source: OriginExplicit}, DocumentOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetProviderAPIKey("p", key); err != nil {
+		t.Fatal(err)
+	}
+	if d.Config().Providers["p"].APIKey != key {
+		t.Fatal("SetProviderAPIKey: effective api_key bytes rewritten")
+	}
+	if err := d.UpdateProvider("p", ProviderSpec{BaseURL: "http://localhost:4321"}); err != nil {
+		t.Fatal(err)
+	}
+	if d.Config().Providers["p"].APIKey != key {
+		t.Fatal("later mutation rewrote the api_key bytes")
+	}
+}
+
+// AddProvider and BindUseCase accept names that are not valid UTF-8. Each
+// edit copies the document, so such a name must survive the copies: it shows
+// in Config() as given, and the next edit can still find it by that name.
+func TestNonUTF8NamesStayAddressableAcrossEdits(t *testing.T) {
+	const prov, useCase = "syn\xffprov", "syn\xffcase"
+	raw, _ := json.Marshal(validBaseConfigMap())
+	d, err := ParseDocument(raw, Origin{Source: OriginExplicit}, DocumentOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := ProviderSpec{BaseURL: "http://127.0.0.1:9", APIFormat: "openai-compat"}
+	if err := d.AddProvider(prov, spec); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.Config().Providers[prov]; !ok {
+		t.Error("Config() lists the provider under a rewritten name")
+	}
+	if err := d.UpdateProvider(prov, spec); err != nil {
+		t.Errorf("UpdateProvider by its own name: %v", err)
+	}
+	if err := d.RemoveProvider(prov); err != nil {
+		t.Errorf("RemoveProvider by its own name: %v", err)
+	}
+	if err := d.BindUseCase(useCase, "agent"); err != nil {
+		t.Fatal(err)
+	}
+	if d.Config().Defaults[useCase] != "agent" {
+		t.Error("Config() lists the use case under a rewritten name")
+	}
+	if err := d.UnbindUseCase(useCase); err != nil {
+		t.Errorf("UnbindUseCase by its own name: %v", err)
+	}
+}
+
+// cloneFixture populates every map, slice and pointer reachable from
+// Config, with non-UTF-8 bytes in keys, cross-references and credentials.
+// It is not a valid config; clone does not validate.
+func cloneFixture() *Config {
+	const prov, role, key = "syn\xffprov", "role\xfe", "syn-key-\xfe\xff-0001"
+	return &Config{
+		Providers: map[string]ProviderConfig{prov: {
+			BaseURL: "http://u:p\xff@localhost:1", Timeout: Duration{5}, APIKey: key,
+			APIFormat: "openai-compat", SlotDiscovery: true, CacheAffinity: "none",
+		}},
+		Models: map[string]ModelConfig{role: {
+			Name: "m\xff", Provider: prov, Description: "d\x80", Type: "dense",
+			Capabilities: []string{"chat"}, Fallbacks: []string{role},
+			Options: &SamplingOptions{
+				Temperature: provider.Ptr(0.2), TopP: provider.Ptr(0.9), TopK: provider.Ptr(40),
+			},
+			ThinkTags: &ThinkTagsConfig{Open: "<t\xff>", Close: "</t>"},
+			Price: &ModelPrice{
+				Input: 1, Output: 2, CachedInput: provider.Ptr(0.1), CacheWrite: provider.Ptr(0.2),
+				problem: "kept",
+			},
+		}},
+		Defaults: map[string]string{"agent": role},
+		resolved: map[string]resolvedKey{prov: {
+			effective: key, components: []string{key}, names: []string{"SYN"},
+		}},
+	}
+}
+
+// referenceFields lists, as Type.Field, every map, slice, pointer,
+// interface, chan or func field reachable from t.
+func referenceFields(t reflect.Type) []string {
+	var out []string
+	seen := map[reflect.Type]bool{}
+	var walk func(reflect.Type)
+	walk = func(t reflect.Type) {
+		for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Map || t.Kind() == reflect.Array {
+			t = t.Elem()
+		}
+		if t.Kind() != reflect.Struct || seen[t] {
+			return
+		}
+		seen[t] = true
+		for i := range t.NumField() {
+			f := t.Field(i)
+			switch f.Type.Kind() {
+			case reflect.Map, reflect.Slice, reflect.Pointer, reflect.Interface, reflect.Chan, reflect.Func:
+				out = append(out, t.Name()+"."+f.Name)
+			}
+			walk(f.Type)
+		}
+	}
+	walk(t)
+	return out
+}
+
+// Config.clone must be byte-exact and share no reference with its source.
+// A map, slice or pointer field added anywhere under Config fails here
+// until cloneFixture populates it, and then until clone deep-copies it.
+func TestConfigCloneIsByteExactAndSharesNothing(t *testing.T) {
+	orig := cloneFixture()
+	cp := orig.clone()
+	if !reflect.DeepEqual(orig, cp) {
+		t.Fatal("clone is not an exact copy (bytes or fields changed)")
+	}
+	covered := map[string]bool{}
+	var walk func(path string, a, b reflect.Value)
+	walk = func(path string, a, b reflect.Value) {
+		switch a.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Map:
+			if a.IsNil() || (a.Kind() != reflect.Pointer && a.Len() == 0) {
+				return
+			}
+			covered[path] = true
+			if a.Pointer() == b.Pointer() {
+				t.Errorf("%s: clone shares memory with the original", path)
+			}
+			switch a.Kind() {
+			case reflect.Pointer:
+				walk(path, a.Elem(), b.Elem())
+			case reflect.Slice:
+				for i := range a.Len() {
+					walk(path, a.Index(i), b.Index(i))
+				}
+			case reflect.Map:
+				for it := a.MapRange(); it.Next(); {
+					walk(path, it.Value(), b.MapIndex(it.Key()))
+				}
+			}
+		case reflect.Array:
+			for i := range a.Len() {
+				walk(path, a.Index(i), b.Index(i))
+			}
+		case reflect.Struct:
+			for i := range a.NumField() {
+				walk(a.Type().Name()+"."+a.Type().Field(i).Name, a.Field(i), b.Field(i))
+			}
+		case reflect.Interface, reflect.Chan, reflect.Func:
+			t.Errorf("%s: clone cannot deep-copy a %s", path, a.Kind())
+		}
+	}
+	walk("Config", reflect.ValueOf(orig).Elem(), reflect.ValueOf(cp).Elem())
+	for _, f := range referenceFields(reflect.TypeOf(Config{})) {
+		if !covered[f] {
+			t.Errorf("cloneFixture leaves %s nil or empty: populate it so this test checks clone copies it", f)
+		}
+	}
 }

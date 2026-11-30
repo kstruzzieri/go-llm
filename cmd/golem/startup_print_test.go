@@ -592,7 +592,7 @@ func TestAgentflowTrustRefreshBeforeTransition(t *testing.T) {
 	if !strings.Contains(stderr, "not injected") || strings.Contains(stderr, "── details") {
 		t.Errorf("want the changed manifest and no details block:\n%s", stderr)
 	}
-	if all := stderr + fatalLine(err, repairFacts{}, consoleStyle{false, 80}, false); strings.Count(all, "project context untrusted") != 1 {
+	if all := stderr + fatalLine(err, repairFacts{}, consoleStyle{false, 80}); strings.Count(all, "project context untrusted") != 1 {
 		t.Errorf("the trust failure is reported %d times:\n%s", strings.Count(all, "project context untrusted"), all)
 	}
 }

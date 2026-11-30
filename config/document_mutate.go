@@ -144,10 +144,10 @@ type SetRoleModelResult struct {
 // validateRoleFacts applies the shared facts argument checks. op names the
 // calling operation for pinned message compatibility.
 func validateRoleFacts(op, role string, facts ModelFacts) error {
-	// mutateCommit validates a JSON clone, which rewrites invalid UTF-8 to
-	// U+FFFD, while committing the caller's strings: a role name could
-	// collide with an existing U+FFFD role after the existence check, and a
-	// name or fact would be saved differently from what was validated.
+	// The saved file is JSON, and encoding it rewrites invalid UTF-8 to
+	// U+FFFD: a role name could collide on save with an existing U+FFFD
+	// role, and a name or fact would be saved differently from what was
+	// validated.
 	for _, s := range []string{role, facts.Key.Provider, facts.Key.Model, facts.Parameters} {
 		if !utf8.ValidString(s) {
 			return diagWrap(CodeInvalidArgument, SubjectNone, "",
@@ -239,16 +239,15 @@ func gateRoleEligibility(a *Config, op, role string, facts ModelFacts, opts SetR
 // applyRoleOverridesFromOpts installs the deep-copied re-assertions per the
 // cleared-unless-re-asserted preservation table; Slots is always cleared.
 // The role-level intent fields replace only when non-nil (#739). Options
-// are validated before m changes: mutateCommit clones the authored config
-// (a JSON round trip) before finalize, and that clone panics on NaN or
-// infinity, so a bad value must be refused here as NewDocument does.
+// are validated before m changes, as NewDocument does: the saved file is
+// JSON, which cannot hold NaN or infinity.
 func applyRoleOverridesFromOpts(role string, m *ModelConfig, opts SetRoleModelOpts) error {
 	if err := validateSamplingOptions(role, opts.Options); err != nil {
 		return err
 	}
-	// The clone also rewrites invalid UTF-8 to U+FFFD before finalize (see
-	// validateRoleFacts), so an unchecked fallback name could resolve to a
-	// different role and free-form text would be saved rewritten. Closed
+	// Saving also rewrites invalid UTF-8 to U+FFFD (see validateRoleFacts),
+	// so an unchecked fallback name could resolve to a different role once
+	// reloaded, and free-form text would be saved rewritten. Closed
 	// vocabularies (capabilities, think_mode) are refused by finalize.
 	var text []string
 	if opts.Description != nil {
