@@ -9,16 +9,20 @@
 // is omitted, a surviving legacy opt-in (-allow-write, -allow-exec, -scratch,
 // -allow-tool, -rag-db, -agent-memory, -delegate, -dispatch, -mcp-stdio,
 // -mcp-http, -progressive, -grounding, or -sandbox with any value) selects
-// Trusted and a "profile: trusted (selected by <flag>)" notice goes to stderr;
+// Trusted and the startup golem section's profile row names the flag (a
+// headless run's "profile: trusted (selected by <flag>)" is a -v detail);
 // an explicit -profile inspect with one of them is a usage error. In Trusted,
 // -allow-write and -allow-exec opt into approval-gated mutation and command
 // execution (commands run unsandboxed on the host unless -sandbox selects a
 // native backend; see below), and retrieve can be enabled for a prebuilt RAG
 // index. The REPL's /allow-write and /allow-exec work only in Trusted and are
-// refused in Inspect with restart guidance. Startup prints a "permissions:"
-// line to stderr naming the profile, mounted tools, command runtime (with a
-// native backend's network policy and limits), scratch and verification
-// state. Session, memory, and agent-memory features write per-user databases
+// refused in Inspect with restart guidance. Startup prints a golem section to
+// stderr (workspace, primary model, where commands run, profile), then a
+// numbered needs-attention list whose entries each carry a Fix: line; the
+// REPL adds a hint that /status redraws the view from current state. With -v
+// the details come first, including the "permissions:" line naming the
+// profile, mounted tools, command runtime (with a native backend's network
+// policy and limits), scratch and verification state. Session, memory, and agent-memory features write per-user databases
 // outside the workspace. For thinking-capable models, -think off|on|low|medium|high
 // drives reasoning behavior and captured thinking renders dim above the
 // answer (a no-op with a notice when the model does not support thinking).
