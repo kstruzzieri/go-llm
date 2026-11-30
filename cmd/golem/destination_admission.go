@@ -472,6 +472,31 @@ func (a *destinationAdmission) render(w io.Writer, style consoleStyle) {
 		manifestOpts{style: style, cleared: !a.admitted})
 }
 
+// renderStatus writes /status's model-server section in style: every edge the
+// session's manifest knows, each remote in its state as render shows it. The
+// fallback marks come from current, the edges of the routes as they now
+// stand: an edge current holds (by purpose and provider) takes its mark, and
+// one no current route reaches shows none (Decision 13).
+func (a *destinationAdmission) renderStatus(w io.Writer, style consoleStyle, current []provider.DestinationEdge) error {
+	type key struct{ purpose, provider string }
+	fallback := make(map[key]bool, len(current))
+	for _, e := range current {
+		fallback[key{e.Purpose, e.Destination.Provider()}] = e.IsFallback
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	edges := a.manifest.Edges()
+	for i, e := range edges {
+		edges[i].IsFallback = fallback[key{e.Purpose, e.Destination.Provider()}]
+	}
+	m, err := provider.NewDestinationManifest(edges...)
+	if err != nil {
+		return err
+	}
+	return renderManifest(w, m, a.keySources, remoteStates(m, provider.NewDestinationPolicy(a.allowed...), a.baselineLocked(), renderListing),
+		manifestOpts{style: style, cleared: !a.admitted})
+}
+
 // baselineLocked is the policy a consent decision and its rendering are judged
 // against: the grant while admitted, else only the exact allow flags (plus the
 // loopback rule inside Permits). Once revoked, granted is authority the user

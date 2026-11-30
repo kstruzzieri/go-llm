@@ -1624,8 +1624,8 @@ func TestRouteTimeRefusalProgressLineAlone(t *testing.T) {
 	}
 }
 
-// TestModelSwitchCarriesOutcomes pins that a successful switch carries a
-// failed fallback's outcome, with its roles.
+// TestModelSwitchCarriesOutcomes pins that a successful switch carries, on
+// its selection, a failed fallback's outcome, with its roles.
 func TestModelSwitchCarriesOutcomes(t *testing.T) {
 	fx := newModelSwitchFixture(t, "")
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
@@ -1635,10 +1635,10 @@ func TestModelSwitchCarriesOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(sw.outcomes) != 2 {
-			t.Fatalf("outcomes %+v", sw.outcomes)
+		if len(sw.selection.checkOutcomes) != 2 {
+			t.Fatalf("outcomes %+v", sw.selection.checkOutcomes)
 		}
-		o := sw.outcomes[1]
+		o := sw.selection.checkOutcomes[1]
 		if o.cause != outcomeNotListed || o.position != 1 || o.chainLen != 2 || !reflect.DeepEqual(o.roles, []string{"gone"}) {
 			t.Errorf("fallback outcome = %+v", o)
 		}

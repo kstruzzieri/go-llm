@@ -236,7 +236,7 @@ func TestRunREPLOutputIsByteIdenticalToPreSeam(t *testing.T) {
 		"  /clear\n  /compact\n  /consult\n  /context\n  /edit\n  /exit\n" +
 		"  /forget\n  /git-context\n  /grants\n  /help\n  /jobs\n  /memories\n" +
 		"  /model\n  /new\n  /quit\n  /recipes\n  /records\n  /remember\n" +
-		"  /resume\n  /search-sessions\n  /sessions\n  /think\n  /tools\n  /trust\n  /undo\n" +
+		"  /resume\n  /search-sessions\n  /sessions\n  /status\n  /think\n  /tools\n  /trust\n  /undo\n" +
 		"golem> ok two\n" +
 		"? · 0.0s · ctx 10% · step 1/16\n" + // 10%: the #430 base contract plus the #627 search description
 		"done · 1 step · 0.0s · 0 tok\n" +

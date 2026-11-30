@@ -236,6 +236,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		sess.notice("commands: " + row)
 		sess.notice(renderPermissions(ep))
 	}
+	sess.undoPending = undoing
 	if undoing > 0 {
 		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /undo resumes it\n", undoing)
 	}

@@ -21,7 +21,7 @@ var recipeReservedCommands = []string{
 	"/sessions", "/search-sessions", "/resume", "/consult", "/model", "/undo",
 	"/checkpoints", "/jobs", "/remember", "/forget", "/memories", "/records",
 	"/tools", "/auto-edits", "/grants", "/edit", "/allow-write", "/allow-exec",
-	"/git-context", "/compact", "/think",
+	"/git-context", "/compact", "/think", "/status",
 }
 
 // recipeContextSeparator joins an expanded goal and its nonempty context into
@@ -181,14 +181,19 @@ func handleRecipes(out io.Writer, sess *replSession, fields []string) {
 		_, _ = fmt.Fprintln(out, "recipes: reload failed; previous commands kept: directory unavailable")
 		return
 	}
-	catalog, diagnostics, err := discoverRecipes(sess.commandsDir)
+	catalog, problems, err := scanRecipes(sess.commandsDir)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "recipes: reload failed; previous commands kept: %s\n", gitContextText(err.Error()))
 		return
 	}
 	sess.recipes = catalog
-	for _, diagnostic := range diagnostics {
-		_, _ = fmt.Fprintln(out, diagnostic)
+	// /status's collisions are the reloaded set; a failed reload keeps them.
+	sess.collisions = nil
+	for _, p := range problems {
+		if p.collision != nil {
+			sess.collisions = append(sess.collisions, *p.collision)
+		}
+		_, _ = fmt.Fprintln(out, p.line)
 	}
 	_, _ = fmt.Fprintf(out, "recipes: reloaded (%s available)\n", plural(len(catalog), "command", "commands"))
 }

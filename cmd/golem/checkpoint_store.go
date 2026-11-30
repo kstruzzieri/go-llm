@@ -741,8 +741,15 @@ func (s *checkpointStore) undoingGroups(ctx context.Context) ([]checkpointGroup,
 	return s.loadGroups(ctx, checkpointUndoing, 0, true)
 }
 
+// checkpointQueryObserver, when set, is told of every countState query. It is
+// nil in production; a test sets it to see a query whose result is discarded.
+var checkpointQueryObserver func(op string)
+
 // countState reports how many checkpoints sit in the given state.
 func (s *checkpointStore) countState(ctx context.Context, state checkpointState) (int, error) {
+	if checkpointQueryObserver != nil {
+		checkpointQueryObserver("count " + string(state))
+	}
 	var n int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM checkpoints WHERE state = ?`, state).Scan(&n); err != nil {

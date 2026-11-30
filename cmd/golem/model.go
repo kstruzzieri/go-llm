@@ -209,6 +209,14 @@ type modelSelection struct {
 	// The chain entries behind a safe-fallback ceiling, as the ceiling line
 	// names them; "" otherwise.
 	ceilingFallbackFrom string
+	// The safe fallback's cause, as inputCeilingResolution records it, so
+	// /status names its repair (#857).
+	ceilingReason          fallbackReason
+	ceilingSelectors       []string
+	ceilingExplicitReserve bool
+	// checkOutcomes are this selection's last published tool-capability
+	// check: what /status and the startup notes read (#857).
+	checkOutcomes []chainOutcome
 
 	// Frozen preparation inputs: the exact bundle and flag values startup
 	// passed to BuildNetworkPlan, prepareModel, newDispatchTool, and
@@ -317,8 +325,11 @@ type modelSwitch struct {
 	newOrch     func() *agent.Orchestrator
 	options     provider.ModelOptions
 	budget      agent.Budget
-	outcomes    []chainOutcome // the chain checks, for the human writers
 	thinkNotice string
+	// routes are the candidate's planned routes: the active route, then the
+	// parent-following dispatch route when dispatch follows the parent.
+	// handleModelSet publishes them to the session's route slots.
+	routes []providerbootstrap.PlannedRoute
 }
 
 // handleModelSet runs the whole switch synchronously inside slash dispatch
@@ -362,6 +373,7 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	// Infallible CLI bookkeeping, in the synchronous handler, before the next
 	// prompt (#376 M4 step 8).
 	sess.selection = sw.selection
+	sess.routes = switchedRoutes(sess, sw.routes)
 	sess.tools = sw.tools
 	sess.orch = sw.orch
 	sess.newOrchestrator = sw.newOrch
@@ -370,7 +382,7 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	if sw.thinkNotice != "" {
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)
 	}
-	if report := renderSwitchOutcomes(responseStyle(sess.stdoutFile, sess.noColor), "", sw.outcomes, sess.repairFacts(), callerSwitchWarned); report != "" {
+	if report := renderSwitchOutcomes(responseStyle(sess.stdoutFile, sess.noColor), "", sw.selection.checkOutcomes, sess.repairFacts(), callerSwitchWarned); report != "" {
 		_, _ = fmt.Fprintln(out, report)
 	}
 	writeModelStatus(out, sess)
@@ -521,6 +533,10 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 	next.useRecommend = false // the first successful set is strict for the process lifetime
 	next.ceilingSource = prep.ceiling.source
 	next.ceilingFallbackFrom = prep.ceiling.fallbackFrom
+	next.ceilingReason = prep.ceiling.fallbackReason
+	next.ceilingSelectors = prep.ceiling.fallbackSelectors
+	next.ceilingExplicitReserve = prep.ceiling.explicitReserve
+	next.checkOutcomes = prep.outcomes
 	return modelSwitch{
 		selection:   next,
 		tools:       newTools,
@@ -528,9 +544,26 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		newOrch:     newOrch,
 		options:     applyThinkOptions(sess.runtime.ModelOptions(), prep.thinkOpts),
 		budget:      prep.budget,
-		outcomes:    prep.outcomes,
 		thinkNotice: prep.thinkIgnored.notice(),
+		routes:      routes,
 	}, newGrantAdmitted, nil
+}
+
+// switchedRoutes is sess.routes with the active route's slot, and the
+// parent-following dispatch route's when there is one, replaced by a
+// published switch's routes: a fresh slice, so nothing sharing the old one
+// changes. A session without route slots keeps its routes.
+func switchedRoutes(sess *replSession, routes []providerbootstrap.PlannedRoute) []providerbootstrap.PlannedRoute {
+	i, j := sess.activeRoute, sess.dispatchRoute
+	if i < 0 || i >= len(sess.routes) || len(routes) == 0 {
+		return sess.routes
+	}
+	next := slices.Clone(sess.routes)
+	next[i] = routes[0]
+	if j >= 0 && j < len(next) && len(routes) > 1 {
+		next[j] = routes[1]
+	}
+	return next
 }
 
 // dispatchToolIndex locates the single registered dispatch tool. Exactly one

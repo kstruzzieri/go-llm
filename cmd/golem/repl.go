@@ -67,6 +67,19 @@ type replSession struct {
 	summarizePriced bool
 	routes          []providerbootstrap.PlannedRoute
 
+	// What /status reads beside the live state (#857). startup is the facts
+	// startup recorded. retrieval is the mounted retrieve wrapper, nil when
+	// none is mounted; retrievalExplicit is -rag-db. activeRoute and
+	// dispatchRoute are routes' slots for the active route and its
+	// parent-following dispatch route (-1 when absent), which /model set
+	// replaces at publication. collisions are the recipes named like built-in
+	// commands, replaced by a /recipes reload whose discovery succeeds.
+	startup                    *startupView
+	retrieval                  *readyRetrieve
+	retrievalExplicit          bool
+	activeRoute, dispatchRoute int
+	collisions                 []recipeCollision
+
 	// Observed evidence is separate from the last successful publication so a
 	// failed removal remains pending even after the new evidence is observed.
 	projectContext         *projectContextState
@@ -893,6 +906,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleConsult(ctx, out, sess, line)
 	case "/model":
 		handleModel(ctx, out, sess, fields)
+	case "/status":
+		handleStatus(out, sess)
 	case "/undo":
 		if sess.journal == nil {
 			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
@@ -913,6 +928,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			return "", false
 		}
 		sess.journal.undo(ctx, out, n)
+		// The interrupted-undo note reads this count; -1 says one may exist.
+		// Counted even when the undo was interrupted, since that is when an
+		// undoing group is most likely.
+		if c, err := sess.journal.store.countState(context.WithoutCancel(ctx), checkpointUndoing); err != nil {
+			sess.undoPending = -1
+		} else {
+			sess.undoPending = c
+		}
 	case "/checkpoints":
 		if sess.journal == nil {
 			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
@@ -1208,6 +1231,7 @@ func strictExposure(ctx context.Context, sess *replSession) (line string, suspen
 
 const golemHelp = `commands:
   /help          show this help
+  /status        show destinations, guards, permissions and the model chain
   /recipes [reload]
                  list recipe commands or reload the user command directory
   /tools         list registered tools and their effect class

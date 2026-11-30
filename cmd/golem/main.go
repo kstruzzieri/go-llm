@@ -1280,6 +1280,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	var dchain []string
 	var droles [][]string
+	// The dispatch route's slot when it follows the parent (a /model set
+	// replaces it); -dispatch-role keeps its own route.
+	dispatchSlot := -1
 	if f.dispatch {
 		// -dispatch is rejected in goal mode at validation, so whenever this
 		// branch runs the active route IS the agent route the children
@@ -1290,6 +1293,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		droute := dispatchRoute(dentries)
 		dchain, droles = droute.Chain, droute.Roles
+		if f.dispatchRole == "" {
+			dispatchSlot = len(routes)
+		}
 		routes = append(routes, droute)
 	}
 	var delegateChain []string
@@ -1534,6 +1540,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	inputCeilingLine := inputCeiling.line()
 	if inputCeiling.source == inputCeilingSafeFallback {
 		view.problems = append(view.problems, inputCeiling.problem(repairs()))
+		view.ceilingEntry = len(view.problems)
 		inputCeilingLine = ""
 	}
 
@@ -1584,6 +1591,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	retrieveLine := ""
 	retrieveRequested := f.ragDB != "" || f.noRag
 	var ready *readyRetrieve
+	var mounted *readyRetrieve // whichever branch below mounts, for /status
 	if autoIndexEnabled(f, autoErr, embChainErr) {
 		// Install a valid prior immutable generation before the background
 		// refresh starts. The wrapper remains warming only on a true first run.
@@ -1596,7 +1604,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				hooks.closed("retrieval")
 			}
 		}()
-		retrieve = ready
+		retrieve, mounted = ready, ready
 		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrieveOpts{
 			autoDBPath:  autoDBPath,
 			workspaceID: autoWorkspaceID, weighter: feedbackWeighter, progressive: f.progressive, recorder: groundingRec,
@@ -1638,7 +1646,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			// -rag-db run must never start.
 			wrapped := newReadyRetrieve(warmingRetrieveMessage)
 			wrapped.install(rr.reader, rr.line)
-			retrieve = wrapped
+			retrieve, mounted = wrapped, wrapped
 			defer func() {
 				if closeErr := wrapped.close(); closeErr != nil {
 					_, _ = fmt.Fprintln(stderr, closeErr)
@@ -2250,6 +2258,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		projectContext:         &projectState,
 		projectContextScripted: scriptedProjectContext(f),
 	}
+	// What /status reads beside the live state (#857).
+	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mounted, f.ragDB != ""
+	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
+	sess.selection.checkOutcomes = prep.outcomes
+	sess.selection.ceilingReason, sess.selection.ceilingSelectors, sess.selection.ceilingExplicitReserve =
+		inputCeiling.fallbackReason, inputCeiling.fallbackSelectors, inputCeiling.explicitReserve
 	if pendingTrust {
 		projectState.approve(grants, projectState.digest)
 		sess.publishedProjectKey = projectState.grantKey
@@ -2453,6 +2467,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 
 	view.collisions = loadRecipes(stderr, sess)
+	sess.collisions = view.collisions
 
 	// /edit is wired regardless of -no-editor: the flag disables the inline
 	// line editor, not external composition. Availability is still gated on

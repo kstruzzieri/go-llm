@@ -126,6 +126,13 @@ func pricedSharedConfig(t *testing.T, url string) string {
 // state, as a crashed /undo would.
 func stageInterruptedUndo(t *testing.T, root string) {
 	t.Helper()
+	stageCheckpoint(t, root, true)
+}
+
+// stageCheckpoint leaves one completed checkpoint group of root, marked
+// undoing when undoing is set.
+func stageCheckpoint(t *testing.T, root string, undoing bool) {
+	t.Helper()
 	ctx := context.Background()
 	staged, err := openCheckpointStore(ctx, os.Getenv, root)
 	if err != nil {
@@ -149,8 +156,10 @@ func stageInterruptedUndo(t *testing.T, root string) {
 	if err != nil || len(groups) != 1 {
 		t.Fatalf("newestCompleted: %v (%d groups)", err, len(groups))
 	}
-	if err := staged.markUndoing(ctx, []int64{groups[0].id}); err != nil {
-		t.Fatal(err)
+	if undoing {
+		if err := staged.markUndoing(ctx, []int64{groups[0].id}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := staged.Close(); err != nil {
 		t.Fatal(err)
@@ -519,8 +528,9 @@ func TestVerboseDetailsOnlyWithV(t *testing.T) {
 }
 
 // C10-14: with stdout and stderr on one file, a REPL on scripted EOF prints
-// the model-server section, the golem section, one blank line, then the
-// stdout prompt; the auto-index job starts after the golem section.
+// the model-server section, the golem section, the /status hint one block
+// below it, one blank line, then the stdout prompt; the auto-index job starts
+// after the golem section.
 func TestSuccessPrintOrder(t *testing.T) {
 	spacingEnv(t)
 	configPath, root, _ := admissionHarness(t, "https://opencode.invalid/zen/go")
@@ -539,8 +549,8 @@ func TestSuccessPrintOrder(t *testing.T) {
 	if servers < 0 || golem < servers || prompt < golem {
 		t.Fatalf("order servers=%d golem=%d prompt=%d:\n%s", servers, golem, prompt, out)
 	}
-	if section := out[golem:prompt]; !strings.HasSuffix(section, "\n\n") || strings.HasSuffix(section, "\n\n\n") || strings.Contains(section, "\n\n") && strings.Index(section, "\n\n") != len(section)-2 {
-		t.Errorf("golem section is not followed by exactly one blank line before the prompt:\n%q", section)
+	if section := out[golem:prompt]; !strings.HasSuffix(section, "\n\n"+hintText+"\n\n") || strings.Count(section, "\n\n") != 2 || strings.Contains(section, "\n\n\n") {
+		t.Errorf("golem section is not followed by the hint, then exactly one blank line before the prompt:\n%q", section)
 	}
 	if atStart < int64(golem) || atStart > int64(prompt) {
 		t.Errorf("auto-index started at byte %d, want after the golem section (%d) and before the prompt (%d)", atStart, golem, prompt)

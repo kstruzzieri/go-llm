@@ -188,6 +188,10 @@ type startupView struct {
 	printed bool
 	// problems are the non-chain needs-attention entries, in recorded order.
 	problems []attentionEntry
+	// ceilingEntry is 1 + the index in problems of the safe-fallback input
+	// ceiling entry, 0 for none: /status draws the current selection's
+	// ceiling instead.
+	ceilingEntry int
 	// chain and dispatch are the startup chain checks that passed: the agent
 	// chain's and the -dispatch-role chain's. A failed check is main's.
 	chain, dispatch []chainOutcome
@@ -202,11 +206,26 @@ type startupView struct {
 // no chain to fall short of (spec section 5); -v still lists them.
 func (v *startupView) attention(rf repairFacts) []attentionEntry {
 	out := slices.Clone(v.problems)
-	configured := slices.DeleteFunc(slices.Clone(v.chain), func(o chainOutcome) bool { return o.chain == chainRecommend })
-	out = append(out, outcomeEntries(groupOutcomes(configured, rf, false), callerStartup, rf)...)
+	out = append(out, outcomeEntries(groupOutcomes(configuredOutcomes(v.chain), rf, false), callerStartup, rf)...)
 	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
 	for _, c := range v.collisions {
 		out = append(out, c.problem())
+	}
+	return out
+}
+
+// configuredOutcomes are outs without a recommendation's: the candidates a
+// recommendation skipped are never problems (Task 3's ruling).
+func configuredOutcomes(outs []chainOutcome) []chainOutcome {
+	return slices.DeleteFunc(slices.Clone(outs), func(o chainOutcome) bool { return o.chain == chainRecommend })
+}
+
+// problemsBesideCeiling are the startup problems without the safe-fallback
+// input ceiling entry.
+func (v *startupView) problemsBesideCeiling() []attentionEntry {
+	out := slices.Clone(v.problems)
+	if v.ceilingEntry > 0 {
+		out = slices.Delete(out, v.ceilingEntry-1, v.ceilingEntry)
 	}
 	return out
 }
@@ -288,22 +307,27 @@ func (v *startupView) flush(stderr *os.File, spacer *blockSpacer, facts func() r
 }
 
 // chainLines are the -v model chain: each startup check under its heading.
-// Recommendation mode with no outcomes (no resolver) says a candidate was
-// found, never which one serves.
 func (v *startupView) chainLines(sess *replSession) []string {
+	return chainLines(sess.selection, v.chain, v.dispatch, "at startup")
+}
+
+// chainLines lists chain, the agent chain's check, headed by when it ran,
+// then dispatch, the startup -dispatch-role check. Recommendation mode with no
+// outcomes (no resolver) says a candidate was found, never which one serves.
+func chainLines(sel modelSelection, chain, dispatch []chainOutcome, when string) []string {
 	var out []string
-	if sel := sess.selection; len(v.chain) > 0 || sel.useRecommend {
-		out = append(out, "tool-capability check at startup")
-		if len(v.chain) == 0 {
+	if len(chain) > 0 || sel.useRecommend {
+		out = append(out, "tool-capability check "+when)
+		if len(chain) == 0 {
 			out = append(out, "  model recommendation (use case: "+displayField(sel.useCase)+"): a candidate was found; its tool calls were not checked at startup")
 		}
-		for _, o := range v.chain {
+		for _, o := range chain {
 			out = append(out, outcomeChainLine(o))
 		}
 	}
-	if len(v.dispatch) > 0 {
+	if len(dispatch) > 0 {
 		out = append(out, "tool-capability check at startup (dispatch)")
-		for _, o := range v.dispatch {
+		for _, o := range dispatch {
 			out = append(out, outcomeChainLine(o))
 		}
 	}
@@ -463,7 +487,9 @@ func noteParts(sess *replSession, v *startupView, headless bool) [][]textPart {
 	}
 	// A deferred chain entry has nothing to fix yet (Decision 2), worded as
 	// renderSwitchOutcomes words it. Grouping reads no repair fact for it.
-	for _, g := range groupOutcomes(slices.Concat(v.chain, v.dispatch), repairFacts{}, true) {
+	// The agent chain's are the selection's last check, so the transition and
+	// /status read one source.
+	for _, g := range groupOutcomes(slices.Concat(sess.selection.checkOutcomes, v.dispatch), repairFacts{}, true) {
 		if g[0].cause == outcomeDeferred {
 			notes = append(notes, outcomeEntry(g, callerStartup, repairFacts{}).headline)
 		}
@@ -522,9 +548,9 @@ func (v *startupView) details(sess *replSession, f flags) []string {
 }
 
 // transition prints the startup view once, at the mode's switch from setup to
-// work. The REPL gets the golem section, the -v details, needs attention,
-// then a separator before the prompt; a headless run gets the commands
-// disclosure and notes, the -v details, then needs attention. rf names the
+// work. The REPL gets the golem section, the -v details, needs attention, the
+// /status hint, then a separator before the prompt; a headless run gets the
+// commands disclosure and notes, the -v details, then needs attention. rf names the
 // repairs. It marks itself printed first and writes best-effort: a failed
 // write changes nothing else.
 func (v *startupView) transition(stderr *os.File, spacer *blockSpacer, sess *replSession, f flags, rf repairFacts) {
@@ -542,6 +568,7 @@ func (v *startupView) transition(stderr *os.File, spacer *blockSpacer, sess *rep
 		if attention != "" {
 			_ = spacer.writeBlock(stderr, attention+"\n")
 		}
+		_ = spacer.writeBlock(stderr, renderHint(style)+"\n")
 		spacer.separate(stderr)
 		return
 	}
