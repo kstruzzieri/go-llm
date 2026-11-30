@@ -23,13 +23,15 @@ import (
 // ErrNoViableCandidate is returned when the router cannot find any
 // provider/model that satisfies the request's capability requirements. When
 // a chain route also had candidates refused for the request's token budget,
-// the returned error wraps it with each refused model and its reason.
+// the returned error wraps it with the refused models and their reasons, as
+// a bounded list that counts the rest.
 var ErrNoViableCandidate = errors.New("router: no viable candidate for request")
 
 // ErrAllBreakersOpen is returned when every candidate provider has its
 // circuit breaker in the open state. On a non-strict chain whose
 // recommendation tail had candidates refused for the request's token budget,
-// the returned error wraps it with each refused model and its reason.
+// the returned error wraps it with the refused models and their reasons, as
+// a bounded list that counts the rest.
 var ErrAllBreakersOpen = errors.New("router: all circuit breakers are open")
 
 // ErrBudgetAdaptationRequired is returned when the request's token budget
@@ -37,8 +39,9 @@ var ErrAllBreakersOpen = errors.New("router: all circuit breakers are open")
 var ErrBudgetAdaptationRequired = errors.New("router: budget adaptation required")
 
 // ErrBudgetExceeded is returned when a request would exceed the configured
-// token budget and cannot be routed. The returned error wraps it with each
-// refused model and its reason, such as a missing context window.
+// token budget and cannot be routed. The returned error wraps it with the
+// refused models and their reasons, such as a missing context window, as a
+// bounded list that counts the rest.
 var ErrBudgetExceeded = errors.New("router: budget exceeded")
 
 // Bounds on the budget-refusal detail withBudgetRefusals appends (#890).
@@ -50,8 +53,9 @@ const (
 	// maxRefusalKeyRunes caps one displayed model key.
 	maxRefusalKeyRunes = 128
 	// maxRefusalDetailBytes bounds the whole appended detail, suffixes
-	// included. It stays under Golem's 8 KiB display cap with room for the
-	// sentinel and lookup diagnostics, so the omission count is never cut.
+	// included, so a long chain or a large gateway cannot grow the error
+	// without limit. It is half of Golem's 8 KiB display cap; lookup
+	// diagnostics that can precede the detail are not bounded by it.
 	maxRefusalDetailBytes = 4096
 )
 
@@ -111,10 +115,18 @@ func withBudgetRefusals(err error, chain, other []scoredCandidate, blocked map[M
 	}
 	omittedSuffix := func(n int) string { return fmt.Sprintf("and %d more refused for budget", n) }
 	breakerSuffix := fmt.Sprintf("and %d more blocked by a circuit breaker", breakers)
-	// Room for both suffixes at their longest, separators included.
-	reserve := 2 + len(omittedSuffix(total))
-	if breakers > 0 {
-		reserve += 2 + len(breakerSuffix)
+	// suffixRoom is what the detail still needs after an entry when
+	// remaining refusals stay unlisted: an omission count only if any do.
+	// Checking it before each entry keeps the final suffixes within bound.
+	suffixRoom := func(remaining int) int {
+		n := 0
+		if remaining > 0 {
+			n += 2 + len(omittedSuffix(remaining))
+		}
+		if breakers > 0 {
+			n += 2 + len(breakerSuffix)
+		}
+		return n
 	}
 
 	parts := make([]string, 0, len(listed)+2)
@@ -125,7 +137,7 @@ func withBudgetRefusals(err error, chain, other []scoredCandidate, blocked map[M
 		if len(parts) > 0 {
 			grow += 2
 		}
-		if size+grow+reserve > maxRefusalDetailBytes {
+		if size+grow+suffixRoom(total-len(parts)-1) > maxRefusalDetailBytes {
 			break
 		}
 		parts = append(parts, entry)

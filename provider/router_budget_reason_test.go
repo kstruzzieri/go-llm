@@ -345,3 +345,58 @@ func TestScoreRecommendTail_RejectedSnapshotDoesNotHideExecutableOne(t *testing.
 		t.Fatalf("tail = %d candidates, want only the usable test/dup snapshot", len(tail))
 	}
 }
+
+// TestRoute_BudgetRefusals_FullListNeedsNoSuffixRoom: 24 entries of 168
+// bytes fill 4078 of the 4096-byte bound. Nothing is left to count, so no
+// entry may be dropped to make room for an omission suffix.
+func TestRoute_BudgetRefusals_FullListNeedsNoSuffixRoom(t *testing.T) {
+	var profiles []*ModelProfile
+	var chain, entries []string
+	for i := range 24 {
+		m := fmt.Sprintf("%02d", i) + strings.Repeat("m", 119) // "test/"+m is 126 bytes
+		profiles = append(profiles, refusalProfile("test", m, 0, TierGood))
+		chain = append(chain, "test/"+m)
+		entries = append(entries, refusalEntry("test/"+m, noWindowReason))
+	}
+	detail := strings.Join(entries, "; ")
+	if len(detail) != 4078 {
+		t.Fatalf("fixture detail is %d bytes, want 4078", len(detail))
+	}
+	r := newRefusalRouter(t, nil, profiles...)
+	msg := routeRefusalErr(t, r, refusalRequest(chain, true), ErrBudgetExceeded)
+	if want := "router: budget exceeded: " + detail; msg != want {
+		t.Errorf("error =\n%s\nwant all 24 entries and no omission count", msg)
+	}
+}
+
+// TestRoute_BudgetRefusals_BlockedCountsDistinctModels guards the breaker
+// count against counting listing rows: down/a is listed twice.
+func TestRoute_BudgetRefusals_BlockedCountsDistinctModels(t *testing.T) {
+	a := refusalProfile("down", "a", 262_144, TierGood)
+	r := newRefusalRouter(t, nil, a, a,
+		refusalProfile("down", "b", 262_144, TierGood),
+		refusalProfile("test", "nowin", 0, TierGood),
+	)
+	tripProviderBreaker(t, r, "down")
+	msg := routeRefusalErr(t, r, refusalRequest(nil, false), ErrBudgetExceeded)
+	if !strings.HasSuffix(msg, "; and 2 more blocked by a circuit breaker") {
+		t.Errorf("want two distinct blocked models:\n%s", msg)
+	}
+}
+
+// TestWithBudgetRefusals_BlockedKeyAlreadyRefusedCountsOnce: a key both
+// refused (here among the omitted) and blocked is counted as a refusal only.
+func TestWithBudgetRefusals_BlockedKeyAlreadyRefusedCountsOnce(t *testing.T) {
+	var other []scoredCandidate
+	for i := 1; i <= 7; i++ {
+		other = append(other, scoredCandidate{
+			profile: refusalProfile("test", fmt.Sprintf("m%d", i), 0, TierGood),
+			budget:  BudgetResult{Decision: BudgetReject, Reason: noWindowReason},
+		})
+	}
+	blocked := map[ModelKey]bool{{Provider: "test", Model: "m7"}: true, {Provider: "down", Model: "x"}: true}
+	err := withBudgetRefusals(ErrBudgetExceeded, nil, other, blocked)
+	if want := "; and 2 more refused for budget; and 1 more blocked by a circuit breaker"; !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("error = %v\nwant suffix %q", err, want)
+	}
+}
