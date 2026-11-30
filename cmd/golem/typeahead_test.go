@@ -57,7 +57,7 @@ func TestDiscardIfConsentNotShown(t *testing.T) {
 			if !errors.Is(got, errConsentNotShown) || !errors.Is(got, tc.discardErr) {
 				t.Fatalf("error = %v, want the refusal joined with the discard failure", got)
 			}
-			line := cliFailureLine(got)
+			line := strings.TrimSuffix(fatalLine(got, repairFacts{}, consoleStyle{false, 80}), "\n")
 			if strings.Contains(line, "\n") || !strings.Contains(line, "typed-ahead input could not be discarded and may reach the shell") {
 				t.Errorf("failure line = %q, want one line saying the input may reach the shell", line)
 			}

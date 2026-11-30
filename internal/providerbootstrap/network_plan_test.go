@@ -3,6 +3,7 @@ package providerbootstrap
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/config"
@@ -445,6 +446,35 @@ func TestNetworkPlanRejectsEmptyAndConflictingRoutes(t *testing.T) {
 	}
 }
 
+// TestNetworkPlanRejectsMismatchedRoles pins the one place the roles
+// invariant is enforced: a route's Roles are empty or parallel to its Chain.
+func TestNetworkPlanRejectsMismatchedRoles(t *testing.T) {
+	eff := mustEff(t, planFixtureConfig())
+	agent, err := PlanAgentRoute(planFixtureConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, roles := range map[string][][]string{
+		"one short": agent.Roles[:len(agent.Roles)-1],
+		"one long":  append(slices.Clone(agent.Roles), []string{"extra"}),
+	} {
+		bad := agent
+		bad.Roles = roles
+		if _, err := BuildNetworkPlan(eff, []PlannedRoute{bad}, PlanOptions{}); err == nil || !strings.Contains(err.Error(), "internal error") {
+			t.Errorf("%s: err = %v; want an internal error", name, err)
+		}
+	}
+	rec := PlannedRoute{UseCase: "summarize", Recommend: true, Roles: [][]string{{"r"}}}
+	if _, err := BuildNetworkPlan(eff, []PlannedRoute{rec}, PlanOptions{}); err == nil {
+		t.Error("a recommend route with roles was accepted")
+	}
+	none := agent
+	none.Roles = nil
+	if _, err := BuildNetworkPlan(eff, []PlannedRoute{none}, PlanOptions{}); err != nil {
+		t.Errorf("a route with no roles: %v", err)
+	}
+}
+
 // PlanAgentRoute mirrors resolveAgentChain exactly: the literal
 // defaults["agent"] check, not RoleForUseCase.
 func TestPlanAgentRouteMirrorsResolveAgentChain(t *testing.T) {
@@ -500,5 +530,47 @@ func TestNetworkPlanEdgesInstallAgainstGate(t *testing.T) {
 
 	if err := gate.Install(provider.NewDestinationPolicy(eff.dests["opencode"]), m); err != nil {
 		t.Fatalf("Install with the remote granted: %v", err)
+	}
+}
+
+func TestPlannedRouteRoles(t *testing.T) {
+	cfg := planFixtureConfig()
+	agent, err := PlanAgentRoute(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optional, err := PlanOptionalUseCaseRoute(cfg, "analysis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := PlanRoleRoute(cfg, "cloud-pro", "dispatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, r := range map[string]PlannedRoute{"agent": agent, "optional": optional, "role": role} {
+		if len(r.Chain) == 0 || len(r.Roles) != len(r.Chain) {
+			t.Errorf("%s: len(Roles)=%d len(Chain)=%d, want equal and non-empty", name, len(r.Roles), len(r.Chain))
+		}
+	}
+	if want := [][]string{{"fast"}, {"cloud-coder"}}; !slices.EqualFunc(agent.Roles, want, slices.Equal[[]string]) {
+		t.Errorf("agent Roles = %v, want %v", agent.Roles, want)
+	}
+
+	rec, err := PlanOptionalUseCaseRoute(cfg, "nonexistent-usecase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Recommend || rec.Roles != nil {
+		t.Errorf("recommend route Roles = %v, want nil", rec.Roles)
+	}
+
+	// The frozen plan owns a deep copy of Roles.
+	plan, err := BuildNetworkPlan(mustEff(t, cfg), []PlannedRoute{agent}, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.Roles[0][0] = "hijacked"
+	if plan.Routes[0].Roles[0][0] != "fast" {
+		t.Error("plan Roles mutated through the caller's slice")
 	}
 }

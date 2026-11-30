@@ -22,7 +22,8 @@ import (
 // fragment is rejected: the client builds requests by string concatenation
 // (base + "/v1/..."), so "http://h:8080?x=1" would swallow the API path into
 // the query string and every call would silently hit "/". URLs in error
-// messages are userinfo-redacted (never leak credentials into logs).
+// messages are in display form (displayBaseURL: no userinfo, query or
+// fragment), and only a human reads them.
 func validateBaseURLOverride(raw, source string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -30,18 +31,28 @@ func validateBaseURLOverride(raw, source string) (string, error) {
 	}
 	u, err := url.ParseRequestURI(v)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("golem: %s: URL %q must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, redactBaseURL(v))
+		return "", fmt.Errorf("golem: %s: URL %s must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v))
 	}
 	// ParseRequestURI keeps "#" as a literal path byte (request-URIs carry no
 	// fragment), but the client's own url.Parse of the final concatenated URL
 	// WOULD treat it as a fragment delimiter — so check the raw value too.
 	if u.RawQuery != "" || u.ForceQuery || strings.Contains(v, "#") {
-		return "", fmt.Errorf("golem: %s: URL %q must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, redactBaseURL(v))
+		return "", fmt.Errorf("golem: %s: URL %s (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v))
 	}
 	if p := strings.TrimRight(u.Path, "/"); strings.HasSuffix(p, "/v1") {
-		return "", fmt.Errorf("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %q", source, redactBaseURL(v))
+		return "", fmt.Errorf("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %s", source, quotedBaseURL(v))
 	}
 	return v, nil
+}
+
+// quotedBaseURL is a rejected -base-url value as shown: its display form in
+// quotes (already escaped by displayBaseURL), or the bare placeholder, which
+// must not read as what was typed.
+func quotedBaseURL(raw string) string {
+	if d := displayBaseURL(raw); d != invalidBaseURL {
+		return `"` + d + `"`
+	}
+	return invalidBaseURL
 }
 
 const (
@@ -165,7 +176,7 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 			baseURL:     explicitURL,
 			source:      source,
 			notice: fmt.Sprintf("openai-compat backend: using %s from %s (discovery disabled)",
-				redactBaseURL(explicitURL), source),
+				displayBaseURL(explicitURL), source),
 		}, nil
 	}
 
@@ -228,8 +239,8 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 		providerKey: key,
 		baseURL:     hit,
 		source:      "discovered",
-		notice: fmt.Sprintf("openai-compat backend: resolved to %s (configured %s did not serve %q)",
-			redactBaseURL(hit), redactBaseURL(pc.BaseURL), model),
+		notice: fmt.Sprintf("openai-compat backend: resolved to %s (configured %s did not serve %s)",
+			displayBaseURL(hit), displayBaseURL(pc.BaseURL), quotedField(model)),
 	}, nil
 }
 

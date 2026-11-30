@@ -124,6 +124,10 @@ func TestRecipeModelConsentRefusal(t *testing.T) {
 				if strings.Contains(out.String(), "unavailable; using current model") || strings.Contains(out.String(), destinationGrantRetainedNotice) != (answer == "yes") {
 					t.Fatalf("consent incorrectly fell back or wrong retention notice: %s", out.String())
 				}
+				// The retained-grant line follows the diagnostic, as /model set's does.
+				if i, j := strings.Index(out.String(), "recipes: "), strings.Index(out.String(), destinationGrantRetainedNotice); i < 0 || (answer == "yes" && j < i) {
+					t.Fatalf("the grant line does not follow the diagnostic: %s", out.String())
+				}
 				if fx.primary.chats.Load() != 1 || fx.alt.chats.Load() != 0 {
 					t.Fatal("refused hint executed a fallback goal")
 				}
@@ -231,7 +235,7 @@ func TestRecipeModelThinkingBudgetTraceAndPressure(t *testing.T) {
 			t.Fatalf("hinted pressure budget %+v", sample)
 		}
 		modelStatus := slash(t, sess, "/model")
-		if !strings.Contains(modelStatus, "model: agent\nchain: primary/agent-model (strict; use case: agent)\n") || !strings.Contains(modelStatus, "last routed: alt/alt-model\n") {
+		if !strings.Contains(modelStatus, "role: agent\nchain: primary/agent-model (strict; use case: agent)\n") || !strings.Contains(modelStatus, "last routed: alt/alt-model\n") {
 			t.Fatalf("persistent selection / last route: %s", modelStatus)
 		}
 		status := slash(t, sess, "/context")
@@ -1030,6 +1034,86 @@ func TestRecipeModelUseCaseFallbackResolves(t *testing.T) {
 		}
 		if status := slash(t, sess, "/model"); !strings.Contains(status, "chain: primary/agent-model (strict; use case: agent)\n") {
 			t.Fatalf("persistent selection not restored after fallback hint: %s", status)
+		}
+	})
+}
+
+// TestRecipeSuccessWithWarnings: a role hint whose chain passed with a
+// failed fallback names the hinted chain and says it passed for this goal,
+// then the recipe's goal runs on it.
+func TestRecipeSuccessWithWarnings(t *testing.T) {
+	fx := newModelSwitchFixture(t, "").underHome(t)
+	fx.addRoles(t, `"swapfb": {"name": "alt-model", "provider": "alt", "type": "dense", "context_window": 16384, "think_mode": "none", "capabilities": ["chat", "generate", "stream", "tool_call"], "fallbacks": ["weak"]}`)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		installModelRecipe(sess, &recipe.ModelHint{Role: "swapfb"})
+		src := newCountingSource(sess, "/review project\n")
+		var out strings.Builder
+		if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
+			t.Fatal(err)
+		}
+		got := out.String()
+		want := "recipes: model hint swapfb: primary/weak-model (fallback 1) is not declared with chat, stream and tool_call " +
+			"The hinted chain passed its check for this goal. Fix: if you know it calls tools,"
+		if !strings.Contains(flat(got), want) {
+			t.Fatalf("output =\n%s\nwant it to contain\n%s", got, want)
+		}
+		if i, j := strings.Index(got, "The hinted chain passed"), strings.Index(got, "alt answer"); j < 0 || j < i || fx.alt.chats.Load() != 1 {
+			t.Fatalf("the recipe did not run on the hinted chain after the entry (alt %d):\n%s", fx.alt.chats.Load(), got)
+		}
+		if strings.Contains(got, "agent fallback") {
+			t.Errorf("the raw warning is printed:\n%s", got)
+		}
+	})
+}
+
+// TestRecipeRefusedGrantLineAfterDiagnostic: an approved remote whose chain
+// then fails prints the recipes diagnostic, worded for the recipe, and only
+// then the retained-grant line.
+func TestRecipeRefusedGrantLineAfterDiagnostic(t *testing.T) {
+	fx := newModelSwitchFixture(t, remoteModelURL)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		installModelRecipe(sess, &recipe.ModelHint{Role: "cloudrole"})
+		src := newCountingSource(sess, "/review project\nyes\n")
+		var out strings.Builder
+		if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
+			t.Fatal(err)
+		}
+		got := out.String()
+		i, j := strings.Index(got, "recipes: "), strings.Index(got, destinationGrantRetainedNotice)
+		if i < 0 || j < i {
+			t.Fatalf("the grant line does not follow the diagnostic:\n%s", got)
+		}
+		if diag := got[i:j]; strings.Contains(diag, "recipe model hint refused") || !strings.Contains(diag, "\n   The recipe's goal does not run; the current model stays.\n") {
+			t.Errorf("diagnostic =\n%s", diag)
+		}
+	})
+}
+
+// TestRecipeConsentNotShownKeepsSentinel: a hint whose consent section could
+// not be shown keeps both sentinels, ends the REPL, and prints today's line
+// escaped: the tab in the closed writer's name prints as \t.
+func TestRecipeConsentNotShownKeepsSentinel(t *testing.T) {
+	fx := newModelSwitchFixture(t, remoteModelURL)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		installModelRecipe(sess, &recipe.ModelHint{Role: "cloudrole"})
+		closed, err := os.Create(filepath.Join(t.TempDir(), "repl\tout"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = closed.Close()
+		sess.destAdmission.setReplOut(closed)
+		src := newCountingSource(sess, "/review project\nyes\nhello\n")
+		var out strings.Builder
+		err = runREPL(t.Context(), src, &out, nil, sess)
+		checkREPLEndedUnshown(t, err, src, 0, "yes")
+		if !errors.Is(err, errConsentNotShown) || !errors.Is(err, errRecipeHintRefused) {
+			t.Fatalf("err = %v, want both errConsentNotShown and errRecipeHintRefused", err)
+		}
+		if want := "recipes: " + strings.ReplaceAll(err.Error(), "\t", `\t`) + "\n"; !strings.Contains(out.String(), want) {
+			t.Errorf("output =\n%q\nwant today's line, escaped\n%q", out.String(), want)
+		}
+		if fx.primary.chats.Load() != 0 || fx.alt.chats.Load() != 0 {
+			t.Error("a goal ran")
 		}
 	})
 }

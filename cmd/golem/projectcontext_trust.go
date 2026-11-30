@@ -25,7 +25,7 @@ func (e *projectContextTrustError) Error() string { return e.message }
 
 func scriptedProjectContext(f flags) bool { return f.promptSet || f.goalSet || f.planPath != "" }
 
-func preflightProjectContext(ctx context.Context, out io.Writer, root string, f flags) (projectContextState, bool, error) {
+func preflightProjectContext(ctx context.Context, out io.Writer, root string, f flags, spacer *blockSpacer) (projectContextState, bool, error) {
 	if f.noProjectContext {
 		return projectContextState{disabled: true}, false, nil
 	}
@@ -35,7 +35,7 @@ func preflightProjectContext(ctx context.Context, out io.Writer, root string, f 
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
 		state.requiredDigest = &digest
 	}
-	showProjectContext(out, state, loadErr, scriptedProjectContext(f))
+	showProjectContext(out, state, loadErr, scriptedProjectContext(f), spacer)
 	pending := false
 	if f.trustProjectContextSet {
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
@@ -65,13 +65,14 @@ func (s projectContextState) requirementError(expected [32]byte, cause error) er
 	return &projectContextTrustError{message: fmt.Sprintf("project context untrusted: expected %s; actual %s", formatProjectContextDigest(expected), actual)}
 }
 
-func showProjectContext(out io.Writer, state projectContextState, cause error, scripted bool) {
+// showProjectContext writes the manifest (or the load-error line) as one
+// startup block through spacer; a nil spacer (the REPL) writes it unspaced.
+func showProjectContext(out io.Writer, state projectContextState, cause error, scripted bool, spacer *blockSpacer) {
 	if cause != nil {
-		_, _ = fmt.Fprintln(out, "project context unavailable: "+gitContextText(cause.Error()))
+		_ = spacer.writeBlock(out, "project context unavailable: "+gitContextText(cause.Error())+"\n")
 		return
 	}
-	manifest := projectContextManifest(state.docs, state.digest, nil, scripted)
-	_, _ = io.WriteString(out, manifest)
+	_ = spacer.writeBlock(out, projectContextManifest(state.docs, state.digest, nil, scripted))
 }
 
 // observeProjectContext revokes authority immediately; publication may still fail
@@ -87,7 +88,7 @@ func observeProjectContext(ctx context.Context, out io.Writer, sess *replSession
 	}
 	s.replace(sess.root, docs, sess.grants)
 	if err != nil || !s.trusted(sess.grants) {
-		showProjectContext(out, *s, err, sess.projectContextScripted)
+		showProjectContext(out, *s, err, sess.projectContextScripted, nil)
 	}
 	return err
 }
@@ -172,7 +173,7 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 		}
 		s.approve(sess.grants, digest)
 	}
-	showPublishedProjectContext(out, sess, cause)
+	showPublishedProjectContext(out, sess, cause, nil)
 	if consentErr != nil {
 		_, _ = fmt.Fprintln(out, consentErr)
 	}
@@ -181,10 +182,10 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 // Read retention from the actual published frame. The keyed headers cannot be
 // reproduced by captured file bytes, and full content comparison avoids treating
 // a document-authored truncation notice as a renderer decision.
-func showPublishedProjectContext(out io.Writer, sess *replSession, cause error) {
+func showPublishedProjectContext(out io.Writer, sess *replSession, cause error, spacer *blockSpacer) {
 	s := sess.projectContext
 	if cause != nil || !s.trusted(sess.grants) {
-		showProjectContext(out, *s, cause, sess.projectContextScripted)
+		showProjectContext(out, *s, cause, sess.projectContextScripted, spacer)
 		return
 	}
 	frame := sess.sysInputs.projectContext
@@ -205,8 +206,7 @@ func showPublishedProjectContext(out io.Writer, sess *replSession, cause error) 
 		}
 	}
 	manifest := projectContextManifest(s.docs, s.digest, statuses, sess.projectContextScripted)
-	_, _ = io.WriteString(out, manifest)
-	_, _ = fmt.Fprintln(out, "project context approved: "+formatProjectContextDigest(s.digest))
+	_ = spacer.writeBlock(out, manifest+"project context approved: "+formatProjectContextDigest(s.digest)+"\n")
 }
 
 const (

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -199,9 +200,32 @@ type replSession struct {
 	// session with it before reading another goal.
 	consentNotShown error
 
+	// configOrigin and configLoaded are what startup loaded, for the config a
+	// repair line names. stdoutFile is the file command output is written to:
+	// command writers measure their style on it, never on the writer they are
+	// handed (rendererRawWriter is not a file).
+	configOrigin config.Origin
+	configLoaded bool
+	stdoutFile   *os.File
+
 	// goalEditor backs /edit. nil outside the default REPL and in narrow
 	// tests that never dispatch it; nil renders the unavailable message.
 	goalEditor goalEditor
+}
+
+// repairFacts is what a command response's repair lines may name: the
+// config startup loaded, and the live selection's config and endpoints.
+func (s *replSession) repairFacts() repairFacts {
+	var cfg *config.Config
+	if s.selection.effective != nil {
+		cfg = s.selection.effective.Config()
+	}
+	f := s.selection.flags
+	// A REPL routes the agent route, which golem models -probe-all reaches
+	// with the same server flags: nothing is elsewhere.
+	return newRepairFacts(cfg, s.configOrigin, s.configLoaded, repairRun{
+		planning: f.goalSet, ollamaOverride: f.ollamaURL != "", readsSaved: s.selection.readsSaved,
+	}, s.selection.resolveEndpoint)
 }
 
 // runREPL reads lines from in, dispatching slash commands and running every
@@ -271,10 +295,17 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 		// ends the session.
 		if sess.destAdmission != nil {
 			if err := sess.destAdmission.ensure(ctx); err != nil {
-				_, _ = fmt.Fprintf(out, "destination admission: %v\n", err)
-				if errors.Is(err, errConsentNotShown) {
+				var denied *provider.DestinationDeniedError
+				switch {
+				case errors.Is(err, errConsentNotShown):
+					_, _ = fmt.Fprintf(out, "destination admission: %s\n", escapedFailureLine(err))
 					return err
+				case errors.As(err, &denied):
+					_, _ = fmt.Fprintf(out, "destination admission: %s\n", escapedFailureLine(err))
+				default:
+					_, _ = fmt.Fprintf(out, "destination admission: %v\n", err)
 				}
+				_, _ = fmt.Fprintln(out, "The goal does not run; the REPL continues.")
 				continue
 			}
 		}
@@ -440,7 +471,11 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	if hint != nil {
 		restore, err := applyRecipeModelHint(runCtx, renderOut, sess, *hint)
 		if err != nil {
-			writeRunLine("recipes: %s", runFailureMessage("", err))
+			_ = rend.breakLine()
+			_, _ = io.WriteString(renderOut, refusalText(runCtx, sess, "recipes: ", "the hinted chain failed its tool-capability check", callerRecipeRefused, err))
+			if refused := (*recipeHintRefusedError)(nil); errors.As(err, &refused) && refused.grantRetained {
+				_, _ = fmt.Fprintln(renderOut, destinationGrantRetainedNotice)
+			}
 			return agent.Result{}, err
 		}
 		if restore != nil {

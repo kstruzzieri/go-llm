@@ -200,7 +200,7 @@ func sourceEmbedderFor(ctx context.Context, configPath, ollamaURL string, allowD
 	if deps.embedder != nil {
 		return deps.embedder, deps.embChain, func() {}, nil
 	}
-	cfg, err := loadConfig(configPath)
+	cfg, _, err := loadConfig(configPath)
 	if err != nil {
 		return nil, nil, nil, err
 	}

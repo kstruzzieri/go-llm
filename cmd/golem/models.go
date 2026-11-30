@@ -66,7 +66,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	fs.StringVar(&baseURL, "base-url", "", "override the openai-compat backend base URL (server root, without /v1); used as given, disables discovery")
 	fs.BoolVar(&noProbe, "no-probe", false, "disable openai-compat backend port discovery; explicit and configured URLs are still used as resolved")
 	fs.StringVar(&ollamaURL, "ollama-url", "", "override Ollama base URL")
-	fs.BoolVar(&probeAll, "probe-all", false, "check every agent-chain entry without fresh answers; prints the plan and results on stderr")
+	fs.BoolVar(&probeAll, "probe-all", false, "check every agent-chain entry without a fresh yes or no answer (inconclusive ones are checked again); prints the plan and results on stderr")
 	fs.BoolVar(&reprobe, "reprobe", false, "check every agent-chain entry again, fresh answers included; deletes nothing")
 	fs.BoolVar(&jsonOut, "json", false, "emit the configview snapshot as JSON (no probing; excludes -probe-all/-reprobe)")
 	var allowDest stringSliceFlag
@@ -102,7 +102,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		}
 		cfg = doc.Config()
 	} else {
-		cfg, err = loadConfig(configPath)
+		cfg, _, err = loadConfig(configPath)
 		if err != nil {
 			return err
 		}
@@ -313,7 +313,7 @@ func renderModelLine(sel string, key provider.ModelKey, exp provider.ToolCallExp
 	}
 
 	if role, ok := declaringRole(cfg, key); ok {
-		line += fmt.Sprintf(" (declared by model entry %q)", role)
+		line += " (declared by model entry " + quotedField(role) + ")"
 	}
 	if !exp.Has {
 		line += "\n  " + remediationHint(sel)

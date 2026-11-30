@@ -13,6 +13,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -231,11 +232,11 @@ func TestResolveDispatchChain_ExplicitRole(t *testing.T) {
 			"lightweight": {Name: "speedy", Provider: "local"},
 		},
 	}
-	chain, err := resolveDispatchChain(cfg, "lightweight", []string{"local/parent"})
+	chain, err := resolveDispatchChain(cfg, "lightweight", providerbootstrap.PlannedRoute{Chain: []string{"local/parent"}})
 	if err != nil {
 		t.Fatalf("resolveDispatchChain: %v", err)
 	}
-	if len(chain) != 1 || chain[0] != "local/speedy" {
+	if len(chain) != 1 || chain[0].Selector != "local/speedy" {
 		t.Fatalf("explicit role must resolve its own chain, not the parent's: %v", chain)
 	}
 }
@@ -244,18 +245,18 @@ func TestResolveDispatchChain_DefaultFollowsParentChain(t *testing.T) {
 	// No role: the child chain IS the parent chain (no-swap by construction).
 	// Config deliberately lacks any role so a regression to role resolution errors.
 	cfg := &config.Config{Models: map[string]config.ModelConfig{}}
-	chain, err := resolveDispatchChain(cfg, "", []string{"local/parent-a", "local/parent-b"})
+	chain, err := resolveDispatchChain(cfg, "", providerbootstrap.PlannedRoute{Chain: []string{"local/parent-a", "local/parent-b"}})
 	if err != nil {
 		t.Fatalf("resolveDispatchChain: %v", err)
 	}
-	if len(chain) != 2 || chain[0] != "local/parent-a" || chain[1] != "local/parent-b" {
+	if len(chain) != 2 || chain[0].Selector != "local/parent-a" || chain[1].Selector != "local/parent-b" {
 		t.Fatalf("default must follow parent chain verbatim: %v", chain)
 	}
 }
 
 func TestResolveDispatchChain_DefaultWithEmptyParentChainIsRecommendMode(t *testing.T) {
 	// Recommend-mode parents have no chain; dispatch mirrors that instead of erroring.
-	chain, err := resolveDispatchChain(&config.Config{}, "", nil)
+	chain, err := resolveDispatchChain(&config.Config{}, "", providerbootstrap.PlannedRoute{Recommend: true})
 	if err != nil {
 		t.Fatalf("resolveDispatchChain: %v", err)
 	}
@@ -265,7 +266,7 @@ func TestResolveDispatchChain_DefaultWithEmptyParentChainIsRecommendMode(t *test
 }
 
 func TestResolveDispatchChain_ExplicitRoleNilConfig(t *testing.T) {
-	_, err := resolveDispatchChain(nil, "lightweight", nil)
+	_, err := resolveDispatchChain(nil, "lightweight", providerbootstrap.PlannedRoute{})
 	if err == nil {
 		t.Fatal("explicit role with nil config should fail loudly, not no-op")
 	}
@@ -276,7 +277,7 @@ func TestResolveDispatchChain_ExplicitRoleNilConfig(t *testing.T) {
 
 func TestResolveDispatchChain_ExplicitUnknownRole(t *testing.T) {
 	cfg := &config.Config{Models: map[string]config.ModelConfig{}}
-	_, err := resolveDispatchChain(cfg, "lightweight", nil)
+	_, err := resolveDispatchChain(cfg, "lightweight", providerbootstrap.PlannedRoute{})
 	if err == nil {
 		t.Fatal("unknown role should error")
 	}
@@ -470,5 +471,77 @@ func TestScratchExecOptionsJournalGate(t *testing.T) {
 	opts, line = scratchExecOptions(true, j)
 	if opts.PromotionJournal == nil || !strings.Contains(line, "prompts per artifact") {
 		t.Fatalf("a real journal must enable promotion: %+v %q", opts, line)
+	}
+}
+
+func TestDispatchChainProvenance(t *testing.T) {
+	cfg := &config.Config{
+		Models: map[string]config.ModelConfig{
+			"a": {Name: "m", Provider: "p", Fallbacks: []string{"b"}},
+			"b": {Name: "m", Provider: "p"},
+		},
+	}
+	got, err := resolveDispatchChain(cfg, "a", providerbootstrap.PlannedRoute{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []config.ChainEntry{{Selector: "p/m", Roles: []string{"a", "b"}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("explicit role entries = %+v, want %+v", got, want)
+	}
+
+	parent := providerbootstrap.PlannedRoute{
+		Chain: []string{"x/one", "x/two"},
+		Roles: [][]string{{"agent"}, {"fb", "fb2"}},
+	}
+	got, err = resolveDispatchChain(cfg, "", parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sels []string
+	var roles [][]string
+	for _, e := range got {
+		sels = append(sels, e.Selector)
+		roles = append(roles, e.Roles)
+	}
+	if !reflect.DeepEqual(sels, parent.Chain) || !reflect.DeepEqual(roles, parent.Roles) {
+		t.Fatalf("inherited entries = %v / %v, want parent's %v / %v", sels, roles, parent.Chain, parent.Roles)
+	}
+}
+
+func TestDispatchRouteRoles(t *testing.T) {
+	cfg := &config.Config{
+		Models: map[string]config.ModelConfig{
+			"a": {Name: "m", Provider: "p", Fallbacks: []string{"b"}},
+			"b": {Name: "m", Provider: "p"},
+		},
+	}
+	entries, err := resolveDispatchChain(cfg, "a", providerbootstrap.PlannedRoute{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := dispatchRoute(entries)
+	if r.UseCase != dispatchUseCase || r.Recommend ||
+		!reflect.DeepEqual(r.Chain, []string{"p/m"}) || !reflect.DeepEqual(r.Roles, [][]string{{"a", "b"}}) {
+		t.Fatalf("explicit route = %+v", r)
+	}
+
+	parent := providerbootstrap.PlannedRoute{Chain: []string{"x/one", "x/two"}, Roles: [][]string{{"agent"}, {"fb", "fb2"}}}
+	entries, _ = resolveDispatchChain(cfg, "", parent)
+	r = dispatchRoute(entries)
+	if !reflect.DeepEqual(r.Chain, parent.Chain) || !reflect.DeepEqual(r.Roles, parent.Roles) {
+		t.Fatalf("inherited route = %+v, want parent's chain and roles", r)
+	}
+
+	// A parent with a chain but no Roles keeps Roles nil, not [][]string{nil, nil}.
+	entries, _ = resolveDispatchChain(cfg, "", providerbootstrap.PlannedRoute{Chain: []string{"x/one", "x/two"}})
+	if r = dispatchRoute(entries); r.Roles != nil || len(r.Chain) != 2 {
+		t.Fatalf("roleless parent route = %+v, want nil Roles", r)
+	}
+
+	// Recommend parent: empty chain, recommend route.
+	entries, _ = resolveDispatchChain(cfg, "", providerbootstrap.PlannedRoute{Recommend: true})
+	if r = dispatchRoute(entries); !r.Recommend || r.Chain != nil || r.Roles != nil {
+		t.Fatalf("recommend route = %+v", r)
 	}
 }

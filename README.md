@@ -9,7 +9,7 @@
 
 A local-first LLM toolkit and terminal coding agent for Go. Run models through **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — the recommended, primary backend for best local performance, via its OpenAI-compatible server — or through [Ollama](https://ollama.com). go-llm provides the plumbing for model management, routing, RAG-powered retrieval, MCP integration, and domain-specific analysis — local-first by default, no cloud account required — with optional bring-your-own-key access to hosted OpenAI-compatible APIs (see [Use a hosted API](#use-a-hosted-api-bring-your-own-key)).
 
-Use it directly in a terminal through **Golem**, the bundled local coding agent ([full guide](docs/golem.md)); expose it as a standalone [MCP server](#mcp-server); or embed the Go packages in your own application ([library reference](docs/library.md)). Pure Go with minimal dependencies (no CGo).
+Use it directly in a terminal through **Golem**, the bundled coding agent ([full guide](docs/golem.md)); expose it as a standalone [MCP server](#mcp-server); or embed the Go packages in your own application ([library reference](docs/library.md)). Pure Go with minimal dependencies (no CGo).
 
 **Current release: v0.8.0** — [binaries](https://github.com/kstruzzieri/go-llm/releases/tag/v0.8.0) · [changelog](CHANGELOG.md#080---2026-11-19) · [consumer upgrade notes](https://github.com/kstruzzieri/go-llm/blob/v0.8.0/docs/releases/v0.8.0.md).
 

@@ -95,7 +95,7 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		_, err = fmt.Fprint(stdout, inspection.String())
 		return err
 	}
-	line := fmt.Sprintf("mcp: approved server %q %s", inspection.Alias, inspection.CandidateDigest)
+	line := fmt.Sprintf("mcp: approved server %s %s", quotedField(inspection.Alias), inspection.CandidateDigest)
 	if diff := inspection.Diff.String(); diff != "" {
 		line += "; " + diff
 	}

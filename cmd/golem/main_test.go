@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -43,11 +45,25 @@ const dataHomeChosenEnv = "GOLEM_TEST_DATA_HOME_CHOSEN"
 // them touches the data directory: two report exactly what they inherit, and
 // three end in os.Exit, which would strand a temp dir made here.
 func TestMain(m *testing.M) {
-	scrubbed := slices.ContainsFunc([]string{"TestContainmentHelper", "TestMCPEnvProbeProcess", "TestMCPTrustStdioProcess", "TestProjectTrustAgentflowProcess"}, func(name string) bool {
+	// Helpers report exactly what they inherit, and every child inherits the
+	// environment cleaned below, so nothing is changed before this exit.
+	scrubbed := slices.ContainsFunc([]string{"TestContainmentHelper", "TestMCPEnvProbeProcess", "TestMCPTrustStdioProcess", "TestProjectTrustAgentflowProcess", "TestEnvReportHelper"}, func(name string) bool {
 		return slices.Contains(os.Args, "-test.run=^"+name+"$")
 	})
 	if scrubbed || os.Getenv(dataHomeChosenEnv) != "" {
 		os.Exit(m.Run())
+	}
+	// The developer's backend, config and proxies never reach a test: every
+	// in-process run and every child that inherits this environment sees
+	// none. A test that wants a backend or config sets it with t.Setenv.
+	// Proxies are cleared here or not at all: http.ProxyFromEnvironment reads
+	// them once per process, so a t.Setenv never reaches it, and a remote test
+	// endpoint would otherwise be worded as the proxy's failure.
+	for _, name := range []string{sourceEnvBaseURL, "GO_LLM_CONFIG",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		if err := os.Unsetenv(name); err != nil {
+			panic(err)
+		}
 	}
 	dir, err := os.MkdirTemp("", "golem-test-data-*")
 	if err != nil {
@@ -60,6 +76,11 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv(dataHomeChosenEnv, "1"); err != nil {
 		panic(err)
 	}
+	// E1's parent is launched with an exact environment and checks that its
+	// exec child gets that HOME: it brings its own home.
+	if !slices.Contains(os.Args, "-test.run=^TestContainmentE1Parent$") {
+		isolateTestHome(filepath.Join(dir, "home"))
+	}
 	// A race-built child sleeps 1s at exit (GORACE atexit_sleep_ms), and these
 	// tests start over a hundred of them. Children inherit this; races are still
 	// reported while they run, and this process keeps its own exit sleep.
@@ -71,6 +92,115 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// TestEnvReportHelper is not a test. Re-executed with GOLEM_ENV_REPORT set,
+// as a scrubbed helper, it prints the cleaned names it inherited.
+func TestEnvReportHelper(t *testing.T) {
+	if os.Getenv("GOLEM_ENV_REPORT") == "" {
+		return
+	}
+	for _, name := range []string{"HTTPS_PROXY", "GO_LLM_CONFIG"} {
+		if v, ok := os.LookupEnv(name); ok {
+			fmt.Printf("%s=%s\n", name, v)
+		}
+	}
+	os.Exit(0)
+}
+
+// TestScrubbedHelpersSeeWhatTheyInherit pins that TestMain changes nothing
+// before a scrubbed helper runs: a helper that reports its environment must
+// report what it was launched with, a proxy or a config included.
+func TestScrubbedHelpersSeeWhatTheyInherit(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEnvReportHelper$")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GOLEM_ENV_REPORT=1",
+		"HTTPS_PROXY=http://canary.invalid:1", "GO_LLM_CONFIG=/canary/models.json"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"HTTPS_PROXY=http://canary.invalid:1", "GO_LLM_CONFIG=/canary/models.json"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the helper did not inherit %s; it reported %q", want, out)
+		}
+	}
+}
+
+// TestHomeIsUnderTempDir pins that an in-process run, or a child inheriting
+// this process's environment, finds no developer home: HOME and
+// XDG_CONFIG_HOME on POSIX, USERPROFILE, APPDATA and LOCALAPPDATA on Windows
+// all point under TestMain's temp dir, while go keeps its own caches.
+func TestHomeIsUnderTempDir(t *testing.T) {
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"} {
+		v := os.Getenv(name)
+		if rel, err := filepath.Rel(testDataHome, v); v == "" || err != nil || !filepath.IsLocal(rel) {
+			t.Errorf("%s = %q; want it under %q", name, v, testDataHome)
+		}
+	}
+	for _, name := range []string{"GOCACHE", "GOPATH", "GOMODCACHE"} {
+		if v := os.Getenv(name); v == "" || strings.HasPrefix(v, testDataHome) {
+			t.Errorf("%s = %q; want it pinned where go had it, outside the test home", name, v)
+		}
+	}
+	for _, f := range []func() (string, error){os.UserHomeDir, os.UserConfigDir} {
+		if d, err := f(); err != nil || !strings.HasPrefix(d, testDataHome) {
+			t.Errorf("user dir = %q, %v; want it under %q", d, err, testDataHome)
+		}
+	}
+}
+
+// isolateTestHome points the test process's home at home, so an in-process
+// run, and every child inheriting this environment, reads no developer
+// config, recipes or consultants: HOME and XDG_CONFIG_HOME on POSIX,
+// USERPROFILE, APPDATA and LOCALAPPDATA on Windows. go keeps its caches,
+// toolchains and settings: GOCACHE, GOPATH, GOMODCACHE and GOENV are pinned
+// first to what `go env` reports. A test that wants a home of its own sets it
+// with t.Setenv.
+func isolateTestHome(home string) {
+	// What go itself resolves, `go env -w` settings included; the platform
+	// defaults only when go cannot be run.
+	names := []string{"GOCACHE", "GOPATH", "GOMODCACHE", "GOENV"}
+	values := make([]string, len(names))
+	if out, err := exec.Command("go", append([]string{"env"}, names...)...).Output(); err == nil {
+		if lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n"); len(lines) == len(names) {
+			for i, l := range lines {
+				values[i] = strings.TrimRight(l, "\r")
+			}
+		}
+	}
+	defaults := []func() (string, error){
+		func() (string, error) { d, err := os.UserCacheDir(); return filepath.Join(d, "go-build"), err },
+		func() (string, error) { d, err := os.UserHomeDir(); return filepath.Join(d, "go"), err },
+		func() (string, error) { d, err := os.UserHomeDir(); return filepath.Join(d, "go", "pkg", "mod"), err },
+		func() (string, error) { d, err := os.UserConfigDir(); return filepath.Join(d, "go", "env"), err },
+	}
+	for i, name := range names {
+		if _, set := os.LookupEnv(name); set {
+			continue
+		}
+		v := values[i]
+		if v == "" {
+			d, err := defaults[i]()
+			if err != nil {
+				continue
+			}
+			v = d
+		}
+		if err := os.Setenv(name, v); err != nil {
+			panic(err)
+		}
+	}
+	for name, v := range map[string]string{
+		"HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"APPDATA": filepath.Join(home, "AppData", "Roaming"), "LOCALAPPDATA": filepath.Join(home, "AppData", "Local"),
+	} {
+		if err := os.MkdirAll(v, 0o700); err != nil {
+			panic(err)
+		}
+		if err := os.Setenv(name, v); err != nil {
+			panic(err)
+		}
+	}
+}
+
 func TestDataHomeIsUnderTempDir(t *testing.T) {
 	got := os.Getenv("XDG_DATA_HOME")
 	rel, err := filepath.Rel(os.TempDir(), got)
@@ -79,6 +209,17 @@ func TestDataHomeIsUnderTempDir(t *testing.T) {
 	}
 	if info, err := os.Stat(got); err != nil || !info.IsDir() {
 		t.Fatalf("data home is not a directory: %v", err)
+	}
+}
+
+// TestDeveloperEnvScrubbed pins that no in-process run and no child that
+// inherits this process's environment sees the developer's GO_LLM_BASE_URL or
+// GO_LLM_CONFIG: either would point golem at a real server or config.
+func TestDeveloperEnvScrubbed(t *testing.T) {
+	for _, name := range []string{sourceEnvBaseURL, "GO_LLM_CONFIG"} {
+		if v, ok := os.LookupEnv(name); ok {
+			t.Errorf("%s is set in the test process (%d bytes)", name, len(v))
+		}
 	}
 }
 
@@ -2181,6 +2322,11 @@ func TestGolemMainArgsHelper(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &args); err != nil {
 		os.Exit(99)
 	}
+	if dir := os.Getenv("GOLEM_MAIN_DIR"); dir != "" { // the working directory golem starts in
+		if err := os.Chdir(dir); err != nil {
+			os.Exit(98)
+		}
+	}
 	os.Args = append([]string{"golem"}, args...)
 	main()
 	os.Exit(0)
@@ -2292,4 +2438,415 @@ func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
 	if !slices.Contains(got, `workspace: /r\x1b]0;owned\a next`) {
 		t.Errorf("startup notices = %q, want the escapes shown as text", got)
 	}
+}
+
+// runMainOutputs runs the real main with null stdin, as run857 does, and
+// returns the exit code, stdout and stderr.
+func runMainOutputs(t *testing.T, args ...string) (exit int, stdout, stderr string) {
+	t.Helper()
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	_, out, errOut := runTestFiles(t)
+	exit = runGolemMainFiles(t, in, out, errOut, nil, args...)
+	return exit, readRunTestFile(t, out), readRunTestFile(t, errOut)
+}
+
+// fatalFrom is main's fatal rendering in stderr: from its summary line on.
+func fatalFrom(t *testing.T, stderr, summary string) string {
+	t.Helper()
+	i := strings.Index(stderr, "golem: "+summary+"\n")
+	if i < 0 {
+		t.Fatalf("stderr has no fatal summary %q:\n%s", summary, stderr)
+	}
+	return stderr[i:]
+}
+
+// flat collapses every run of whitespace, so wrapped text compares as one line.
+func flat(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// fallbacks857 gives a model857 role a fallback list.
+func fallbacks857(role string, names ...string) string {
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = fmt.Sprintf("%q", n)
+	}
+	return strings.Replace(role, `"type":"dense"`, `"type":"dense","fallbacks":[`+strings.Join(q, ",")+`]`, 1)
+}
+
+// TestFatalPreflightRenderedOnce pins main's fatal line for a failed agent
+// chain: one summary, then each entry numbered and worded for a startup
+// failure, with none of the frozen machine message on stderr, while the
+// machine output keeps Task 0's golden (exit 2, no record).
+func TestFatalPreflightRenderedOnce(t *testing.T) {
+	m := newMock857(t, "agent-model", "fb-model")
+	cfg := cfg857(t, prov857("local", m.URL),
+		fallbacks857(model857("agent", "agent-model", "local", weak857), "fb")+","+model857("fb", "fb-model", "local", weak857), `"agent":"agent"`)
+	for _, format := range machineFormats857 {
+		t.Run(format, func(t *testing.T) {
+			exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", format)...)
+			if exit != 2 || stdout != "" {
+				t.Errorf("exit = %d, stdout = %q; want Task 0's capability-gap golden: exit 2, no record", exit, stdout)
+			}
+			const summary = "the agent chain failed its tool-capability check"
+			if n := strings.Count(stderr, summary); n != 1 {
+				t.Errorf("summary printed %d times, want once:\n%s", n, stderr)
+			}
+			part := fatalFrom(t, stderr, summary)
+			if !strings.HasPrefix(part, "golem: "+summary+"\n   1  local/agent-model (primary) is not declared with chat,") {
+				t.Errorf("the first entry does not follow the summary, numbered:\n%s", part)
+			}
+			if !strings.Contains(part, "\n   2  local/fb-model (fallback 1) is not declared with chat,") {
+				t.Errorf("the second entry is not numbered with its position:\n%s", part)
+			}
+			if n := strings.Count(part, "\n      Golem does not start.\n"); n != 2 {
+				t.Errorf("%d entries say Golem does not start, want 2:\n%s", n, part)
+			}
+			for _, legacy := range []string{"agent fallback", "tool-capability preflight failed:"} {
+				if strings.Contains(stderr, legacy) {
+					t.Errorf("stderr carries the machine text %q:\n%s", legacy, stderr)
+				}
+			}
+		})
+	}
+}
+
+// TestFatalDispatchSingleEntry pins a one-entry -dispatch-role failure: the
+// dispatch summary, then the entry unnumbered and with no position.
+func TestFatalDispatchSingleEntry(t *testing.T) {
+	m := newMock857(t, "agent-model", "dispatch-model")
+	cfg := cfg857(t, prov857("local", m.URL),
+		model857("agent", "agent-model", "local", full857)+","+model857("analysis", "dispatch-model", "local", weak857),
+		`"agent":"agent","analysis":"analysis"`)
+	exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-dispatch", "-dispatch-role", "analysis", "-output-format", "json")...)
+	if exit != 2 || stdout != "" {
+		t.Errorf("exit = %d, stdout = %q; want exit 2 and no record", exit, stdout)
+	}
+	const summary = "the dispatch chain failed its tool-capability check"
+	part := fatalFrom(t, stderr, summary)
+	want := "golem: " + summary + "\n" +
+		"   local/dispatch-model is not declared with chat, stream and tool_call\n" +
+		"   Golem does not start.\n" +
+		"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for local/dispatch-model in"
+	if !strings.HasPrefix(part, want) || flat(part[len(want):]) != flat(cfg+", then restart golem (see docs/golem.md, Capability checks)") {
+		t.Errorf("fatal rendering =\n%s\nwant\n%s %s, then restart golem ...", part, want, cfg)
+	}
+}
+
+// recommend857 is a config with two undeclared models and no defaults, so
+// golem recommends and, under -no-cap-probe, confirms nothing.
+func recommend857(t *testing.T) string {
+	t.Helper()
+	m := newMock857(t, "m1", "m2")
+	return cfg857(t, prov857("local", m.URL), model857("r1", "m1", "local", "")+","+model857("r2", "m2", "local", ""), ``)
+}
+
+// TestFatalRecommendationThroughMain pins a recommendation that found
+// nothing: its summary and the defaults.agent repair naming the loaded config.
+func TestFatalRecommendationThroughMain(t *testing.T) {
+	cfg := recommend857(t)
+	exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", "json")...)
+	if exit != 2 || stdout != "" {
+		t.Errorf("exit = %d, stdout = %q; want exit 2 and no record", exit, stdout)
+	}
+	const summary = "no recommended model could be confirmed to call tools"
+	part := fatalFrom(t, stderr, summary)
+	if !strings.HasPrefix(part, "golem: "+summary+"\n   Golem does not start.\n   Fix: set defaults.agent in") {
+		t.Errorf("layout:\n%s", part)
+	}
+	if got, want := flat(part), flat("golem: "+summary+" Golem does not start. Fix: set defaults.agent in "+cfg+" to a role whose model calls tools"); got != want {
+		t.Errorf("fatal rendering =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestFatalSummary pins main's summary for each chain a check runs on.
+func TestFatalSummary(t *testing.T) {
+	listing := chainOutcome{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}
+	refused := chainOutcome{chain: chainRecommend, key: provider.ModelKey{Provider: "p", Model: "c"}, position: -1, cause: outcomeNotChecked}
+	for _, tt := range []struct {
+		name, defaultsKey string
+		outcomes          []chainOutcome
+		want              string
+	}{
+		{"agent", "defaults.agent", []chainOutcome{{chain: chainAgent, cause: outcomeNotDeclared}}, "the agent chain failed its tool-capability check"},
+		{"no outcomes", "defaults.agent", nil, "the agent chain failed its tool-capability check"},
+		{"planning", "defaults.planning", []chainOutcome{{chain: chainAgent, cause: outcomeNotDeclared}}, "the planning chain failed its tool-capability check"},
+		{"dispatch under -goal", "defaults.planning", []chainOutcome{{chain: chainDispatch, cause: outcomeNotDeclared}}, "the dispatch chain failed its tool-capability check"},
+		{"recommend with a candidate", "defaults.agent", []chainOutcome{listing, refused}, "no recommended model could be confirmed to call tools"},
+		{"recommend with no listing", "defaults.agent", []chainOutcome{listing, listing}, "model recommendation could not list any models"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			oe := &preflightOutcomeError{outcomes: tt.outcomes}
+			if got := fatalSummary(oe, repairFacts{defaultsKey: tt.defaultsKey}); got != tt.want {
+				t.Errorf("fatalSummary = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestFatalSummaryNotRepeated pins that a lone entry whose headline is the
+// summary is drawn inline, once: every provider's listing failed in
+// recommendation mode.
+func TestFatalSummaryNotRepeated(t *testing.T) {
+	oe := &preflightOutcomeError{err: errors.New("golem: tool-capability preflight (recommend): down"),
+		outcomes: []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}}}
+	rf := repairFacts{configPath: "~/proj/models.json", loaded: true, defaultsKey: "defaults.agent", providers: []string{"p"},
+		endpointFor: func(string) string { return "http://127.0.0.1:1" }}
+	const want = "golem: model recommendation could not list any models\n" +
+		"   Golem does not start.\n" +
+		"   Fix: check that p is running at http://127.0.0.1:1, or fix its base_url in ~/proj/models.json\n"
+	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}); got != want {
+		t.Errorf("rendered =\n%q\nwant\n%q", got, want)
+	}
+}
+
+// TestConfiglessFatalNamesEndpointAndFlag runs main with no models.json
+// anywhere (isolated home and config dirs, an empty working directory, no
+// GO_LLM_CONFIG) and -ollama-url at a closed port: the fatal repair names that
+// endpoint and -ollama-url, from the effective config, and no file to edit.
+func TestConfiglessFatalNamesEndpointAndFlag(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "http://" + ln.Addr().String()
+	_ = ln.Close()
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	_, out, errOut := runTestFiles(t)
+	exit := runGolemMainFiles(t, in, out, errOut, []string{"GOLEM_MAIN_DIR=" + t.TempDir()},
+		"-ollama-url", url, "-no-session", "-no-memory", "-no-rag", "-no-project-context", "-p", "hi")
+	stderr := readRunTestFile(t, errOut)
+	if want := "Fix: check that ollama is running at " + url + ", or fix -ollama-url"; !strings.Contains(flat(stderr), want) {
+		t.Errorf("stderr =\n%s\nwant it to hold %q", stderr, want)
+	}
+	if strings.Contains(stderr, "models.json") {
+		t.Errorf("a configless run is told about a models.json:\n%s", stderr)
+	}
+	if exit != 1 {
+		t.Errorf("exit = %d, want 1 (a provider failure)", exit)
+	}
+}
+
+// A goal applies -base-url to b, while golem models applies it to a and
+// checks its fallback b/bm at b's configured URL. The repair is useful
+// only if the goal checked b/bm at that same endpoint.
+func TestGoalBaseURLProbeAllEndpoint(t *testing.T) {
+	ma := newMock857(t, "am")
+	mb := newMock857(t, "bm")
+	mb.probe = func(w http.ResponseWriter, _ *http.Request) { // answers in words, never with the tool
+		_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"no tools here"}}]}`+"\n\n"+
+			`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\n"+
+			`data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":4,"total_tokens":44}}`+"\n\ndata: [DONE]\n\n")
+	}
+	override := newMock857(t, "bm")
+	override.probe = mb.probe
+	cfg := cfg857(t, prov857("a", ma.URL)+","+prov857("b", mb.URL),
+		`"agent":{"name":"am","provider":"a","type":"dense","context_window":32768,"capabilities":`+full857+`,"fallbacks":["planb"]},`+
+			model857("planb", "bm", "b", ""),
+		`"agent":"agent","planning":"planb"`)
+	for _, tc := range []struct {
+		name        string
+		baseURL     string
+		wantPointer bool
+	}{
+		{"no override", "", true},
+		{"same endpoint", mb.URL, true},
+		{"different endpoint", override.URL, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configuredBefore, overrideBefore := mb.probes.Load(), override.probes.Load()
+			args := []string{"-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-session", "-no-memory", "-no-rag",
+				"-no-project-context", "-goal", "plan it"}
+			if tc.baseURL != "" {
+				args = append(args, "-base-url", tc.baseURL)
+			}
+			exit, _, stderr := runMainOutputs(t, args...)
+			if exit != 1 || !strings.Contains(stderr, "b/bm is not confirmed to call tools") {
+				t.Fatalf("exit %d, want exit 1 and an inconclusive check for b/bm:\n%s", exit, stderr)
+			}
+			configuredHit := mb.probes.Load() > configuredBefore
+			overrideHit := override.probes.Load() > overrideBefore
+			if configuredHit != (tc.baseURL != override.URL) || overrideHit != (tc.baseURL == override.URL) {
+				t.Fatalf("unexpected probe destination: configured hit = %t, override hit = %t", configuredHit, overrideHit)
+			}
+			if got := strings.Contains(stderr, "golem models -probe-all"); got != tc.wantPointer {
+				t.Errorf("probe-all suggestion = %t, want %t:\n%s", got, tc.wantPointer, stderr)
+			}
+		})
+	}
+}
+
+// TestFatalPreflightKeepsLegacyWarnings pins a backend warning folded into a
+// fatal preflight: today's "golem: <warning>" line, then the summary.
+func TestFatalPreflightKeepsLegacyWarnings(t *testing.T) {
+	cfg := recommend857(t)
+	_, _, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-base-url", "http://127.0.0.1:1", "-output-format", "json")...)
+	want := "golem: -base-url ignored: no openai-compat agent provider to apply it to (no applicable agent route, unresolvable, or primary model's provider is not openai-compat)\n" +
+		"golem: no recommended model could be confirmed to call tools\n   Golem does not start."
+	if !strings.Contains(stderr, want) {
+		t.Errorf("stderr =\n%s\nwant it to contain\n%s", stderr, want)
+	}
+}
+
+// markerServer answers every request 500 with reason phrase MARKREASON and
+// body MARKBODY, and counts the requests.
+func markerServer(t *testing.T) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 500 MARKREASON\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nMARKBODY")
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// portSubs maps srv's loopback address to the <PORT> token, as mock857.subs.
+func portSubs(srv *httptest.Server) map[string]string {
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	return map[string]string{"127.0.0.1:" + port: "127.0.0.1:<PORT>"}
+}
+
+// markCfg writes a config into a directory named MARKCFG and returns its path.
+func markCfg(t *testing.T, body string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "MARKCFG")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestSafeTextMarkers pins section 9 at the converted writers: a listing that
+// answers 500 with its own reason phrase and body reaches main's fatal
+// rendering and a /model set response as the numeric status only, while the
+// repair names the config golem loaded and the machine record is Task 0's.
+func TestSafeTextMarkers(t *testing.T) {
+	t.Run("main", func(t *testing.T) {
+		srv, hits := markerServer(t)
+		cfg := markCfg(t, `{"providers":{`+prov857("local", srv.URL)+`},"models":{`+model857("agent", "agent-model", "local", full857)+`},"defaults":{"agent":"agent"}}`)
+		exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", "json")...)
+		if hits.Load() == 0 {
+			t.Fatal("the marker server was never reached")
+		}
+		if exit != 1 {
+			t.Errorf("exit = %d, want 1", exit)
+		}
+		const wantMsg = "golem: tool-capability preflight failed:\nagent fallback \"local/agent-model\": cannot reach provider \"local\" at \"http://127.0.0.1:<PORT>\" (GET /v1/models -> 500 Internal Server Error); check server/base_url"
+		if msg := recordMessage857(t, string(normalize857([]byte(stdout), portSubs(srv)))); msg != wantMsg {
+			t.Errorf("decoded message =\n%q\nwant Task 0's\n%q", msg, wantMsg)
+		}
+		part := fatalFrom(t, stderr, "the agent chain failed its tool-capability check")
+		for _, marker := range []string{"MARKBODY", "MARKREASON"} {
+			if strings.Contains(part, marker) {
+				t.Errorf("the fatal rendering carries %s:\n%s", marker, part)
+			}
+		}
+		if !strings.Contains(part, "MARKCFG") || !strings.Contains(part, "HTTP 500") {
+			t.Errorf("the fatal rendering does not name the status and the loaded config:\n%s", part)
+		}
+	})
+	t.Run("model set", func(t *testing.T) {
+		srv, hits := markerServer(t)
+		fx := newModelSwitchFixture(t, "")
+		fx.configPath = markCfg(t, fmt.Sprintf(`{"providers": {
+    "primary": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"},
+    "bad": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"}},
+  "models": {
+    "agent": {"name": "agent-model", "provider": "primary", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream", "tool_call"]},
+    "badrole": {"name": "bad-model", "provider": "bad", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream", "tool_call"]}},
+  "defaults": {"agent": "agent"}}`, fx.primary.url, srv.URL))
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			got := slash(t, sess, "/model set badrole")
+			if hits.Load() == 0 {
+				t.Fatal("the marker server was never reached")
+			}
+			if !strings.HasPrefix(flat(got), "model unchanged: bad answered the model list (GET /v1/models) request for bad/bad-model with HTTP 500 Golem keeps the current model. Fix:") {
+				t.Errorf("/model set badrole =\n%s", got)
+			}
+			for _, marker := range []string{"MARKBODY", "MARKREASON"} {
+				if strings.Contains(got, marker) {
+					t.Errorf("the response carries %s:\n%s", marker, got)
+				}
+			}
+			if !strings.Contains(got, "MARKCFG") {
+				t.Errorf("the repair does not name the loaded config:\n%s", got)
+			}
+		})
+	})
+}
+
+// A good listing followed by a failed tool check keeps the HTTP status on
+// human surfaces. Only the frozen machine record includes the response body.
+func TestProbePathMarkers(t *testing.T) {
+	t.Run("main", func(t *testing.T) {
+		m := newMock857(t, "agent-model")
+		m.probe = func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "MARKBODY", http.StatusInternalServerError)
+		}
+		cfg := cfg857(t, prov857("local", m.URL), model857("agent", "agent-model", "local", ""), `"agent":"agent"`)
+		exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-output-format", "json")...)
+		if m.probes.Load() == 0 {
+			t.Fatal("the mock never received the capability check")
+		}
+		if exit != 1 {
+			t.Errorf("exit = %d, want 1", exit)
+		}
+		const wantMsg = "golem: tool-capability preflight failed:\nagent fallback \"local/agent-model\": tool-capability probe failed: \"fingerprint: openaicompat chat-stream-tools probe \\\"agent-model\\\": provider: openaicompat: chat stream: openaicompat: 500 Internal Server Error: MARKBODY\"; if it supports function calling, add \"capabilities\": [\"chat\",\"generate\",\"stream\",\"tool_call\"] to the model entry for \"local/agent-model\" in models.json"
+		if msg := recordMessage857(t, string(normalize857([]byte(stdout), m.subs()))); msg != wantMsg {
+			t.Errorf("decoded message =\n%q\nwant Task 0's\n%q", msg, wantMsg)
+		}
+		part := fatalFrom(t, stderr, "the agent chain failed its tool-capability check")
+		if strings.Contains(part, "MARKBODY") || !strings.Contains(part, "local/agent-model's tool-call check failed (HTTP 500)") {
+			t.Errorf("the fatal rendering:\n%s", part)
+		}
+	})
+	t.Run("model set", func(t *testing.T) {
+		srv := newMCServer(t)
+		srv.ids = []string{"a", "b"}
+		srv.reply = func(w http.ResponseWriter, _ *http.Request, model string, _ int) {
+			if model == "b" {
+				http.Error(w, "MARKBODY", http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, mcCalled)
+		}
+		e := newMCEnv(t, fmt.Sprintf(`{"providers": {"lc": {"base_url": %q, "api_format": "openai-compat"}},
+  "models": {"r0": {"name": "a", "provider": "lc", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream", "tool_call"]},
+    "rb": {"name": "b", "provider": "lc", "type": "dense", "context_window": 32768}},
+  "defaults": {"agent": "r0"}}`, srv.URL))
+		var got string
+		stderr, err := autoRun(t, e, nil, func(sess *replSession) error {
+			var out strings.Builder
+			_, _ = dispatchSlash(t.Context(), &out, sess, "/model set rb")
+			got = out.String()
+			return errAutoReady
+		})
+		if !errors.Is(err, errAutoReady) {
+			t.Fatalf("run = %v\nstderr:\n%s", err, stderr)
+		}
+		if srv.checksOf("b") == 0 {
+			t.Fatal("the mock never received b's capability check")
+		}
+		if strings.Contains(got, "MARKBODY") || !strings.HasPrefix(got, "model unchanged: lc/b's tool-call check failed (HTTP 429)\n   Golem keeps the current model.\n   Fix: wait for lc's rate limit to reset") {
+			t.Errorf("/model set rb =\n%s", got)
+		}
+	})
 }
