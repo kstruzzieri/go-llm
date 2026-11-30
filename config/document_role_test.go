@@ -1824,7 +1824,7 @@ func TestRoleIntentOptsFallbackRefusals(t *testing.T) {
 }
 
 // Review Focus 1 (A2): a value json.Marshal cannot encode must be refused
-// before mutateCommit's clone sees it, which would panic.
+// before it enters the document, which could no longer be saved.
 func TestRoleIntentOptsInvalidSamplingRefused(t *testing.T) {
 	bad := []struct {
 		name string
@@ -1850,9 +1850,10 @@ func TestRoleIntentOptsInvalidSamplingRefused(t *testing.T) {
 	}
 }
 
-// The clone before finalize rewrites invalid UTF-8 to U+FFFD, so without a
-// guard the fallback "\xff" would validate against, and save as, the
-// existing role "\uFFFD", and the description would be silently rewritten.
+// Saving rewrites invalid UTF-8 to U+FFFD, so such text is refused up
+// front: a description would be saved silently rewritten, and a fallback
+// "\xff" would name a different role in the saved file (the existing
+// "\uFFFD") than in memory.
 func TestRoleIntentOptsInvalidUTF8Refused(t *testing.T) {
 	fixture := strings.Replace(roleIntentFixture, `"fast": {`,
 		`"\ufffd": {"name": "m9", "provider": "local", "type": "dense"},
