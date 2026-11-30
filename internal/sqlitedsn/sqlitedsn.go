@@ -158,9 +158,9 @@ func SharedMemoryURI(name string) string {
 // statement run outside a transaction. "" and ":memory:" are returned
 // unchanged. Any other path goes through FileURL: a "file:" URI keeps its query
 // parameters, including its own busy_timeout pragma, which then replaces
-// timeout (modernc leaves the order of two busy_timeout pragmas undefined); a
-// plain path is made absolute and escaped, so '?', '#', and '%' in a file name
-// stay part of the path.
+// timeout (modernc leaves the order of two busy_timeout pragmas undefined), and
+// a query Go cannot parse is an error; a plain path is made absolute and
+// escaped, so '?', '#', and '%' in a file name stay part of the path.
 func WithBusyTimeout(path string, timeout time.Duration) (string, error) {
 	if path == "" || path == ":memory:" {
 		return path, nil
@@ -169,7 +169,7 @@ func WithBusyTimeout(path string, timeout time.Duration) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return withBusyTimeout(u, timeout), nil
+	return withBusyTimeout(u, timeout)
 }
 
 // EnableWAL switches db's database to WAL journal mode. The switch upgrades a
