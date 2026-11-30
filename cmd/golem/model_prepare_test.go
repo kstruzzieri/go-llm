@@ -116,11 +116,13 @@ func TestStartupModelPreparationDerivesCeilingBudgetAndThinkDefaults(t *testing.
 	if details := startupPrepDetails(t, configPath, root); !strings.Contains(details, "input ceiling: 30720 tokens (chain minimum)") {
 		t.Errorf("stderr missing the derived ceiling line:\n%s", details)
 	}
-	if strings.Contains(stderrText, "think:") {
-		t.Errorf("unset -think printed a thinking notice:\n%s", stderrText)
+	// #857: either would now be a counted entry, which the failure flush
+	// prints because the run stops at afterSessionReady.
+	if strings.Contains(stderrText, "think:") || attentionOf(stderrText) != "" {
+		t.Errorf("unset -think printed a thinking notice or problem:\n%s", stderrText)
 	}
-	if strings.Contains(stderrText, "agent fallback") {
-		t.Errorf("a tool-capable chain produced a preflight warning:\n%s", stderrText)
+	if strings.Contains(stderrText, "agent fallback") || attentionOf(stderrText) != "" {
+		t.Errorf("a tool-capable chain produced a preflight warning or problem:\n%s", stderrText)
 	}
 	want := agent.Budget{InputCeiling: 30_720, OutputReserve: 0, Pressure: defaultPressureBand}
 	assertStartupBudget(t, sess, want)

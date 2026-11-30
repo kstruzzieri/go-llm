@@ -910,8 +910,8 @@ func TestFailureAfterAdmissionPrintsProblems(t *testing.T) {
 	if strings.Contains(stderr, "── golem") {
 		t.Errorf("a failed startup printed the golem section:\n%s", stderr)
 	}
-	fatal := strings.Index(stderr, "golem: golem: observability setup: ")
-	if strings.Count(stderr, "observability setup") != 1 || fatal < strings.Index(stderr, block)+len(block) || !strings.HasSuffix(stderr[:fatal], block+"\n") {
+	fatal := strings.Index(stderr, "\ngolem: observability setup: ") + 1 // one prefix (#896)
+	if strings.Count(stderr, "observability setup") != 1 || strings.Contains(stderr, "golem: golem: ") || fatal < strings.Index(stderr, block)+len(block) || !strings.HasSuffix(stderr[:fatal], block+"\n") {
 		t.Errorf("want the section, one blank line, then main's fatal line once:\n%q", stderr)
 	}
 }
