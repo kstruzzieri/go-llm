@@ -55,14 +55,14 @@ profile    trusted (-allow-exec)
 ── 1 needs attention ───────────────────────────────────────────────────────────
 1  opencode doesn't list 2 fallback models: deepseek-v4-flash, mimo-v2.5
    Golem works without them.
-   Fix: in ~/.config/go-llm/models.json, set cloud-flash and cloud-mimo to
-        model names opencode lists, or remove them from the fallback lists
+   Fix: in ~/.config/go-llm/models.json, set cloud-flash and cloud-mimo to model
+        names opencode lists, or remove them from the fallback lists
 
 /status shows destinations, guards, permissions and the model chain
 ```
 
-- **The golem section** lists `workspace` (with `new session`, `resumed session` or `persistence off`), `primary` (the head of the active route, with whether it is local or remote), `commands`, `profile` and one `note` row for state that needs no fix, such as an interrupted undo. The `commands` row is the required disclosure of where commands run: a host runtime reads `not sandboxed: commands run with your files and network`, in every mode. AgentFlow runs show neither `commands` nor `profile`.
-- **Needs attention** appears only when something needs you. Each numbered problem says what is wrong, whether Golem still works, and a `Fix:` line naming the repair and where to make it. With `-v` each problem also gets a dim `Detail:` line.
+- **The golem section** lists `workspace` (with `new session`, `resumed session` or `persistence off`), `primary` (the head of the active route, with whether it is local or remote), `commands`, `profile` and a `note` row for each piece of state that needs no fix, such as an interrupted undo. The `commands` row is the required disclosure of where commands run: a host runtime reads `not sandboxed: commands run with your files and network`, in every mode. AgentFlow runs show neither `commands` nor `profile`.
+- **Needs attention** appears only when something needs you. Each numbered problem says what is wrong, whether Golem still works, and a `Fix:` line naming the repair and where to make it. With `-v`, a model-chain problem whose check failed on a request also gets a dim `Detail:` line naming the request and how it failed (an HTTP status, a timeout, a refused connection), never the server's text; other problems have none.
 - **The hint** is the last line, in the REPL only, and points at `/status`.
 - **`-v` prints the details** between the golem section and needs attention: the session, memory, guards, MCP, delegate, dispatch, scratch and consultant lines, git and project context, the input ceiling, the full `permissions:` line, and the model chain under `tool-capability check at startup`. The `permissions:` line is the same text as before; it moved behind `-v`, and `/status` shows it too. The `profile: trusted (selected by <flag>)` text of a headless run is a detail as well.
 - **Receipts print when they happen**, not in a batch at the end: a new signing identity and its backup instruction, a new agent-memory identity, each recovered checkpoint group, and a later `/allow-write` or `/allow-exec`, which prints its `commands:` row and the updated `permissions:` line. Repeated, refused or failed mounts print neither. A setup failure after one of them cannot drop it.
@@ -71,7 +71,7 @@ profile    trusted (-allow-exec)
 
 Result JSON, stream events, exit codes and the text of every error are unchanged; the startup view goes to stderr only. No index, memory database or stored conversation is migrated or deleted: Inspect only stops mounting the tools that read them. Library hosts get the same information from `Runtime.EffectivePermissions()`; see [least privilege](least-privilege.md#runtime-profiles-387).
 
-Color follows the same rules as the banner (`NO_COLOR`, `TERM=dumb`, `-no-color`): labels are cyan, rules and the hint are dim, the problem number and the needs-attention title are yellow bold, and `Fix:` is green bold.
+Color follows the same rules as the banner (`NO_COLOR`, `TERM=dumb`, `-no-color`): labels are cyan, rules and the hint are dim, the problem number and the needs-attention title are yellow bold, as is the `commands` value when it reads `not sandboxed`, and `Fix:` is green bold.
 
 The `permissions:` lines look like this, with no flags and then with `-allow-exec -no-rag -no-memory`, under `-v` (the Trusted tool list varies with the flags and also includes `retrieve`, `memory_search` and the other tools whose features are on; a native `-sandbox` adds `network=` and `limits=` after `commands=`, [example](#what-each-backend-enforces)):
 
@@ -658,7 +658,7 @@ Counters are clamped per request: a negative counter counts as 0, cached never e
 When the summarize route and the active chat route start with the same model and that model has a nonzero `input` or `output` price, Golem shows this as a `note` row in the startup golem section (a `note:` line on stderr in a headless run). It is a note, not a numbered problem, because nothing is broken. `/status` re-reads it against the current chat model:
 
 ```text
-note      summarize uses the same model as chat (<provider/model>); set defaults.summarize to a cheaper model to lower compression cost
+note       summarize uses the same model as chat (<provider/model>); set defaults.summarize to a cheaper model to lower compression cost
 ```
 
 The summarize model serves compression and `-progressive` source summaries, so a cheaper one lowers both. The notice is not printed when the models differ, when the model is unpriced or priced at 0 (there is no cost to lower), when no summarize route is planned, when the summarize route names no model (no `summarize`, `analysis` or `chat` default), or when the active chain is empty (no `defaults.agent`).
