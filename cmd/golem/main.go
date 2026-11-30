@@ -673,20 +673,22 @@ func startupFixedDetails(info startupInfo) []string {
 	if info.activeUseCase == config.UseCasePlanning && info.suppliedByUseCase != "" && info.suppliedByUseCase != info.activeUseCase {
 		out = append(out, "planning route: using defaults."+info.suppliedByUseCase)
 	}
-	// The generic no-index notice is only meaningful when retrieve was NOT
-	// requested. When -rag-db was given but failed, a specific "retrieve
-	// disabled: ..." warning already explains why.
-	if info.retrieveOmitted && !info.retrieveRequested {
-		out = append(out, "retrieve unavailable: no RAG index configured; using file/search tools")
-	}
 	return out
 }
 
 // startupStartDetails are the -v detail lines true at startup only: the
-// session, retrieval as it started, and a healthy input ceiling.
+// session, retrieval as it started, and a healthy input ceiling. /status
+// shows its own retrieve row instead.
 func startupStartDetails(info startupInfo) []string {
+	// The generic no-index notice is only meaningful when retrieve was NOT
+	// requested. When -rag-db was given but failed, a specific "retrieve
+	// disabled: ..." warning already explains why.
+	noIndex := ""
+	if info.retrieveOmitted && !info.retrieveRequested {
+		noIndex = "retrieve unavailable: no RAG index configured; using file/search tools"
+	}
 	var out []string
-	for _, l := range []string{info.sessionLine, info.retrieveLine, info.inputCeilingLine} {
+	for _, l := range []string{info.sessionLine, info.retrieveLine, noIndex, info.inputCeilingLine} {
 		if l != "" {
 			out = append(out, l)
 		}

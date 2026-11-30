@@ -118,28 +118,23 @@ func retrieveStatus(sess *replSession) string {
 	return "retrieve: " + text
 }
 
-// statusAttention is /status's needs attention, "" with no problems: the
-// startup problems other than the input ceiling, the current selection's
-// safe-fallback ceiling, the current recipe collisions, the selection's last
-// check (a recommendation's skipped candidates excluded, as at startup) and
-// the startup dispatch check. A dim qualifier says which moment each comes
-// from.
+// statusAttention is /status's needs attention, "" with no problems, in
+// startup's order (attentionOrder): the startup problems with the current
+// selection's safe-fallback ceiling in the input ceiling's place, the
+// selection's last check, the startup dispatch check, then the current recipe
+// collisions. A dim qualifier says which moment each comes from.
 func statusAttention(style consoleStyle, sess *replSession, v *startupView) string {
 	rf := sess.repairFacts()
 	sel := sess.selection
-	entries := v.problemsBesideCeiling()
+	var ceiling *attentionEntry
 	if sel.ceilingSource == inputCeilingSafeFallback {
-		entries = append(entries, inputCeilingResolution{
+		e := inputCeilingResolution{
 			ceiling: sess.runtime.Budget().InputCeiling, source: inputCeilingSafeFallback,
 			fallbackReason: sel.ceilingReason, fallbackSelectors: sel.ceilingSelectors, explicitReserve: sel.ceilingExplicitReserve,
-		}.problem(rf))
+		}.problem(rf)
+		ceiling = &e
 	}
-	for _, c := range sess.collisions {
-		entries = append(entries, c.problem())
-	}
-	entries = append(entries, outcomeEntries(groupOutcomes(configuredOutcomes(sel.checkOutcomes), rf, false), callerStartup, rf)...)
-	entries = append(entries, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
-	block := renderNeedsAttention(style, entries, true, "")
+	block := renderNeedsAttention(style, v.attentionOrder(rf, ceiling, sel.checkOutcomes, sess.collisions), true, "")
 	if block == "" {
 		return ""
 	}

@@ -60,8 +60,9 @@ type replSession struct {
 	// Live sources of the startup view's notes (#857), set at startup:
 	// undoPending is the interrupted-undo checkpoint count (negative when it
 	// may exist but is unknown); summarizeModel and summarizePriced are
-	// summarizeNoticeInputs' summarize head and price. routes is the startup
-	// network plan's routes.
+	// summarizeNoticeInputs' summarize head and price. routes are the
+	// session's planned routes: the startup network plan's, with the active
+	// and dispatch slots replaced at each published /model set.
 	undoPending     int
 	summarizeModel  string
 	summarizePriced bool

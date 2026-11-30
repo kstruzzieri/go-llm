@@ -351,8 +351,8 @@ func (j *checkpointJournal) sealTurn(ctx context.Context) error {
 // undo bookkeeping. It authenticates evidence but never signs historical success:
 // even live == prior could hide a same-byte write, so unresolved intents survive.
 // Each group's result goes to emit (nil is allowed) right after that group is
-// sealed: the seal is durable and one-shot, so a later group's failure must not
-// hide it.
+// sealed: the seal is durable and one-shot, so its receipt prints when the
+// seal lands. The checkpoints_one_open index allows one open group.
 func (j *checkpointJournal) recoverStartup(ctx context.Context, emit func(string)) error {
 	groups, err := j.store.loadGroups(ctx, checkpointOpen, 0, false)
 	if err != nil {

@@ -321,3 +321,14 @@ func TestResolveModelSelectionPerformsNoProviderIO(t *testing.T) {
 		t.Errorf("provider received %d requests during resolution, want 0", got)
 	}
 }
+
+// A dispatch slot equal to the active slot never overwrites the active
+// route a switch published (final review, deferred minor 23).
+func TestSwitchedRoutesDispatchSlotNeverActive(t *testing.T) {
+	r := func(u string) providerbootstrap.PlannedRoute { return providerbootstrap.PlannedRoute{UseCase: u} }
+	sess := &replSession{routes: []providerbootstrap.PlannedRoute{r("old agent"), r("other")}, activeRoute: 0, dispatchRoute: 0}
+	got := switchedRoutes(sess, []providerbootstrap.PlannedRoute{r("new agent"), r("new dispatch")})
+	if got[0].UseCase != "new agent" || got[1].UseCase != "other" {
+		t.Errorf("routes = %+v", got)
+	}
+}

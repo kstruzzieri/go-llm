@@ -320,7 +320,7 @@ func openTestTerminal(t *testing.T) *os.File {
 	return terminal
 }
 
-// #857: the warnings stay in the batch; the no-index line is a fixed -v
+// #857: the warnings stay in the batch; the no-index line is a start -v
 // detail, the recommendation notice a live one, and the workspace a golem row.
 func TestStartupNotices(t *testing.T) {
 	info := startupInfo{
@@ -335,7 +335,7 @@ func TestStartupNotices(t *testing.T) {
 		want  []string
 	}{
 		{"batch", startupNotices(info), []string{"warning: provider lab: refresh models failed", "ollama/m1"}},
-		{"fixed details", startupFixedDetails(info), []string{"retrieve unavailable: no RAG index configured; using file/search tools"}},
+		{"start details", startupStartDetails(info), []string{"retrieve unavailable: no RAG index configured; using file/search tools"}},
 		{"live details", liveDetails(sess, false), []string{"no defaults.agent configured; using model recommendation"}},
 		{"workspace row", []string{partsText(workspaceParts("/abs/root", "new session"))}, []string{"/abs/root  (new session)"}},
 	} {
@@ -374,7 +374,7 @@ func TestStartupNotices_RequestedRetrieveSuppressesGenericLine(t *testing.T) {
 		preflightWarns:    []string{`retrieve disabled: rag-db "/x.db": no such file or directory`},
 	}
 	// #857: the warning stays in the batch; the generic line would be a detail.
-	joined := strings.Join(append(startupNotices(info), startupFixedDetails(info)...), "\n")
+	joined := strings.Join(slices.Concat(startupNotices(info), startupFixedDetails(info), startupStartDetails(info)), "\n")
 	if !strings.Contains(joined, "retrieve disabled:") {
 		t.Errorf("expected the specific retrieve-disabled reason, got:\n%s", joined)
 	}
@@ -1454,8 +1454,7 @@ func TestStartupNotices_AutoWarmingSuppressesGenericLine(t *testing.T) {
 		retrieveOmitted:   false,
 		retrieveRequested: true,
 	}
-	// #857: the warming line is a start detail; the generic line would be a
-	// fixed one.
+	// #857: the warming line is a start detail, as the generic line would be.
 	joined := strings.Join(append(startupStartDetails(info), startupFixedDetails(info)...), "\n")
 	if !strings.Contains(joined, "retrieve: auto-index warming in background") {
 		t.Errorf("missing warming line in %q", joined)

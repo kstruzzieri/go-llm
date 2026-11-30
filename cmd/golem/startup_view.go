@@ -190,7 +190,7 @@ type startupView struct {
 	problems []attentionEntry
 	// ceilingEntry is 1 + the index in problems of the safe-fallback input
 	// ceiling entry, 0 for none: /status draws the current selection's
-	// ceiling instead.
+	// ceiling in that slot instead, or none.
 	ceilingEntry int
 	// chain and dispatch are the startup chain checks that passed: the agent
 	// chain's and the -dispatch-role chain's. A failed check is main's.
@@ -199,16 +199,36 @@ type startupView struct {
 	collisions []recipeCollision
 }
 
-// attention is every startup problem: the non-chain problems in recorded
-// order, the agent chain's entries, the dispatch chain's, then one per recipe
-// collision. Deferred chain entries are notes, never problems, and so are the
-// candidates a recommendation skipped before one passed: the user configured
-// no chain to fall short of (spec section 5); -v still lists them.
+// attention is every startup problem, in attentionOrder's order.
 func (v *startupView) attention(rf repairFacts) []attentionEntry {
+	var ceiling *attentionEntry
+	if v.ceilingEntry > 0 {
+		ceiling = &v.problems[v.ceilingEntry-1]
+	}
+	return v.attentionOrder(rf, ceiling, v.chain, v.collisions)
+}
+
+// attentionOrder is the one needs-attention order, shared by startup and
+// /status so both number a problem the same: the non-chain problems in
+// recorded order with ceiling (nil for none) at the startup ceiling's slot,
+// or after them when startup had none; then chain's entries, the startup
+// dispatch chain's, and one per collision. Deferred chain entries are notes,
+// never problems, and so are the candidates a recommendation skipped before
+// one passed: the user configured no chain to fall short of (spec section 5);
+// -v still lists them.
+func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, chain []chainOutcome, collisions []recipeCollision) []attentionEntry {
 	out := slices.Clone(v.problems)
-	out = append(out, outcomeEntries(groupOutcomes(configuredOutcomes(v.chain), rf, false), callerStartup, rf)...)
+	switch {
+	case v.ceilingEntry > 0 && ceiling != nil:
+		out[v.ceilingEntry-1] = *ceiling
+	case v.ceilingEntry > 0:
+		out = slices.Delete(out, v.ceilingEntry-1, v.ceilingEntry)
+	case ceiling != nil:
+		out = append(out, *ceiling)
+	}
+	out = append(out, outcomeEntries(groupOutcomes(configuredOutcomes(chain), rf, false), callerStartup, rf)...)
 	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
-	for _, c := range v.collisions {
+	for _, c := range collisions {
 		out = append(out, c.problem())
 	}
 	return out
@@ -220,23 +240,13 @@ func configuredOutcomes(outs []chainOutcome) []chainOutcome {
 	return slices.DeleteFunc(slices.Clone(outs), func(o chainOutcome) bool { return o.chain == chainRecommend })
 }
 
-// problemsBesideCeiling are the startup problems without the safe-fallback
-// input ceiling entry.
-func (v *startupView) problemsBesideCeiling() []attentionEntry {
-	out := slices.Clone(v.problems)
-	if v.ceilingEntry > 0 {
-		out = slices.Delete(out, v.ceilingEntry-1, v.ceilingEntry)
-	}
-	return out
-}
-
 // editUnavailableProblem is /edit with no data directory to keep its drafts.
 func editUnavailableProblem() attentionEntry {
 	return attentionEntry{
 		headline:    parts("/edit is unavailable"),
 		reason:      "golem could not find its data directory.",
 		consequence: "Golem works; /edit does not.",
-		fix:         parts("set HOME or XDG_DATA_HOME, then restart golem"),
+		fix:         parts("set HOME or XDG_DATA_HOME to an absolute path, then restart golem"),
 	}
 }
 

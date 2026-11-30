@@ -348,6 +348,7 @@ func TestClassification(t *testing.T) {
 	}{
 		{"consult", consult, "fixed", startupInfo{consultLine: consult}},
 		{"mcp", mcp, "fixed", startupInfo{mcpLine: mcp}},
+		{"retrieve unavailable", "retrieve unavailable: no RAG index configured", "start", startupInfo{retrieveOmitted: true}},
 		{"retrieve healthy", healthy, "start", startupInfo{retrieveLine: healthy}},
 		{"retrieve warming", warming, "start", startupInfo{retrieveLine: warming}},
 		{"bootstrap warning", bootstrap, "batch", startupInfo{bootstrapWarns: []error{errors.New("provider lab: refresh models failed")}}},
@@ -1150,7 +1151,7 @@ func TestEditUnavailableProblem(t *testing.T) {
 	}
 	block := attentionOf(stderr)
 	if want := "── 1 needs attention"; !strings.HasPrefix(block, want) ||
-		!strings.Contains(block, "\n1  /edit is unavailable\n   golem could not find its data directory.\n   Golem works; /edit does not.\n   Fix: set HOME or XDG_DATA_HOME, then restart golem\n") {
+		!strings.Contains(block, "\n1  /edit is unavailable\n   golem could not find its data directory.\n   Golem works; /edit does not.\n   Fix: set HOME or XDG_DATA_HOME to an absolute path, then restart golem\n") {
 		t.Errorf("entry:\n%s", stderr)
 	}
 	if strings.Contains(stderr, "cannot locate") || strings.Contains(stderr, "/edit unavailable") {

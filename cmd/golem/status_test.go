@@ -927,6 +927,16 @@ func TestStatusReaders(t *testing.T) {
 			}
 		})
 	})
+	t.Run("no index configured", func(t *testing.T) {
+		spacingEnv(t)
+		root := t.TempDir()
+		readerRun(t, root, dropFlags(viewArgs(cfgFor(t), root, "-profile", "trusted"), "-no-rag"), func(sess *replSession) {
+			out := statusOut(t, sess)
+			if got := retrieveRow.FindAllString(out, -1); !slices.Equal(got, []string{"retrieve: off"}) || strings.Contains(out, "retrieve unavailable") {
+				t.Errorf("retrieve rows = %q:\n%s", got, out)
+			}
+		})
+	})
 	t.Run("failed embed message", func(t *testing.T) {
 		fx := newModelSwitchFixture(t, "")
 		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
@@ -1049,4 +1059,84 @@ func TestStatusHostileNames(t *testing.T) {
 			t.Errorf("/status:\n%s", out)
 		}
 	})
+}
+
+// An immediate /status numbers the startup problems as startup did (final
+// review, Important 1): the safe-fallback ceiling at its startup slot, then
+// the agent chain's entries, then recipe collisions. The run is degraded six
+// ways: -think ignored, a ceiling fallback, a partial index, working notes
+// disabled, a fallback that cannot call tools and a recipe named like a
+// built-in command.
+func TestStatusNumbersProblemsAsStartup(t *testing.T) {
+	spacingEnv(t)
+	brokenSessionStore(t)
+	m := newMock857(t, "agent-model", "fb-model", "qwen3-embedding:8b")
+	root := t.TempDir()
+	seedAutoIndex(t, root, 2)
+	dir := filepath.Join(t.TempDir(), "commands")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := reviewRecipe()
+	r.Name = "help"
+	writeRecipe(t, dir, "help.recipe.json", r)
+	agent := fallbacks857(`"agent":{"name":"agent-model","provider":"local","type":"dense","think_mode":"none","capabilities":`+full857+`}`, "fb1")
+	cfg := cfg857(t, prov857("local", m.URL), agent+`,"fb1":{"name":"fb-model","provider":"local","type":"dense","think_mode":"none","context_window":32768,"capabilities":`+weak857+`}`+
+		`,"embedding":{"name":"qwen3-embedding:8b","provider":"local","type":"embedding","dimensions":768,"capabilities":["embed"]}`,
+		`"agent":"agent","embedding":"embedding"`)
+	hooks := runHooks{startAutoIndex: noHooks.startAutoIndex, afterSessionReady: func(s *replSession) error {
+		s.commandsDir = dir
+		return nil
+	}}
+	stdout, stderr, err := runView(t, "/status\n", hooks, producerArgs(cfg, root, "-think", "high", "-agent-memory")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	numbered := regexp.MustCompile(`(?m)^\d+ +\S.*$`)
+	startup, status := numbered.FindAllString(attentionOf(stderr), -1), numbered.FindAllString(attentionOf(stdout), -1)
+	want := []string{thinkProblem, "the input ceiling fell back to", partialProblem, notesProblem, "local/fb-model (fallback 1) is not declared", "recipe /help clashes with a built-in command"}
+	if len(startup) != len(want) {
+		t.Fatalf("startup has %d entries, want %d:\n%s", len(startup), len(want), stderr)
+	}
+	at, block := -1, flat(attentionOf(stderr))
+	for i, h := range want {
+		j := strings.Index(block, flat(fmt.Sprintf("%d  %s", i+1, h)))
+		if j <= at {
+			t.Errorf("startup entry %d %q missing or out of order:\n%s", i+1, h, stderr)
+		}
+		at = j
+	}
+	if !slices.Equal(startup, status) {
+		t.Errorf("/status numbers the problems differently:\nstartup: %q\n/status: %q\n%s", startup, status, stdout)
+	}
+}
+
+// attentionOrder puts /status's live ceiling in the startup ceiling's slot,
+// drops it when it is no longer a safe fallback, appends one that is new
+// since startup after the other problems, and keeps collisions last.
+func TestAttentionOrderCeilingSlot(t *testing.T) {
+	e := func(h string) attentionEntry { return attentionEntry{headline: parts(h)} }
+	clash := []recipeCollision{{name: "help", file: "/c/help.recipe.json"}}
+	live := e("live ceiling")
+	for _, tc := range []struct {
+		name    string
+		v       startupView
+		ceiling *attentionEntry
+		want    []string
+	}{
+		{"kept in its slot", startupView{problems: []attentionEntry{e("a"), e("startup ceiling"), e("b")}, ceilingEntry: 2}, &live,
+			[]string{"a", "live ceiling", "b", "recipe /help clashes with a built-in command"}},
+		{"dropped", startupView{problems: []attentionEntry{e("a"), e("startup ceiling"), e("b")}, ceilingEntry: 2}, nil,
+			[]string{"a", "b", "recipe /help clashes with a built-in command"}},
+		{"new since startup", startupView{problems: []attentionEntry{e("a"), e("b")}}, &live,
+			[]string{"a", "b", "live ceiling", "recipe /help clashes with a built-in command"}},
+	} {
+		var got []string
+		for _, x := range tc.v.attentionOrder(repairFacts{}, tc.ceiling, nil, clash) {
+			got = append(got, partsText(x.headline))
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
 }

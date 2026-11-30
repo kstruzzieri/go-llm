@@ -550,9 +550,10 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 }
 
 // switchedRoutes is sess.routes with the active route's slot, and the
-// parent-following dispatch route's when there is one, replaced by a
-// published switch's routes: a fresh slice, so nothing sharing the old one
-// changes. A session without route slots keeps its routes.
+// parent-following dispatch route's when there is one (never the active
+// slot), replaced by a published switch's routes: a fresh slice, so nothing
+// sharing the old one changes. A session without route slots keeps its
+// routes.
 func switchedRoutes(sess *replSession, routes []providerbootstrap.PlannedRoute) []providerbootstrap.PlannedRoute {
 	i, j := sess.activeRoute, sess.dispatchRoute
 	if i < 0 || i >= len(sess.routes) || len(routes) == 0 {
@@ -560,7 +561,7 @@ func switchedRoutes(sess *replSession, routes []providerbootstrap.PlannedRoute) 
 	}
 	next := slices.Clone(sess.routes)
 	next[i] = routes[0]
-	if j >= 0 && j < len(next) && len(routes) > 1 {
+	if j >= 0 && j < len(next) && j != i && len(routes) > 1 {
 		next[j] = routes[1]
 	}
 	return next
