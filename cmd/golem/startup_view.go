@@ -197,10 +197,13 @@ type startupView struct {
 
 // attention is every startup problem: the non-chain problems in recorded
 // order, the agent chain's entries, the dispatch chain's, then one per recipe
-// collision. Deferred chain entries are notes, never problems.
+// collision. Deferred chain entries are notes, never problems, and so are the
+// candidates a recommendation skipped before one passed: the user configured
+// no chain to fall short of (spec section 5); -v still lists them.
 func (v *startupView) attention(rf repairFacts) []attentionEntry {
 	out := slices.Clone(v.problems)
-	out = append(out, outcomeEntries(groupOutcomes(v.chain, rf, false), callerStartup, rf)...)
+	configured := slices.DeleteFunc(slices.Clone(v.chain), func(o chainOutcome) bool { return o.chain == chainRecommend })
+	out = append(out, outcomeEntries(groupOutcomes(configured, rf, false), callerStartup, rf)...)
 	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
 	for _, c := range v.collisions {
 		out = append(out, c.problem())

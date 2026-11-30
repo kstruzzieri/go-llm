@@ -1416,3 +1416,41 @@ func TestRecommendationChainDetail(t *testing.T) {
 		t.Errorf("-v chain listing:\n%s", d)
 	}
 }
+
+// Spec section 5: in recommendation mode the user configured no chain, so a
+// candidate the check skipped before one passed is not a problem. A failed
+// check of a (a 500) spends the run's allowance, so the first run fails; the
+// next runs leave a on its cooldown, check b and start. Default output counts
+// nothing; -v lists the skipped candidate as recommended with its short cause.
+func TestRecommendationSkipsAreNotProblems(t *testing.T) {
+	srv := newMCServer(t)
+	srv.ids = []string{"a", "b"}
+	srv.reply = failChecks("a", http.StatusInternalServerError)
+	cfg := strings.Replace(mcConfig(srv.URL, "openai-compat", "a", "b"), `"defaults": {"agent": "r0"}`, `"defaults": {}`, 1)
+	e := newMCEnv(t, cfg)
+	toEOF := func(*replSession) error { return nil }
+	if stderr, err := autoRun(t, e, nil, stopWhenReady); err == nil || errors.Is(err, errAutoReady) {
+		t.Fatalf("first run = %v; want the spent allowance to fail it\nstderr:\n%s", err, stderr)
+	}
+	stderr, err := autoRun(t, e, []string{"-v"}, toEOF)
+	if err != nil {
+		t.Fatalf("second run = %v\nstderr:\n%s", err, stderr)
+	}
+	if srv.checksOf("b") == 0 {
+		t.Fatalf("b was never checked:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc/a is") {
+		t.Errorf("-v: a skipped recommendation candidate is counted:\n%s", stderr)
+	}
+	d := detailsOf(stderr)
+	if !regexp.MustCompile(`(?m)^  recommended lc/a  \S`).MatchString(d) || !strings.Contains(d, "\n  recommended lc/b  passed\n") || strings.Contains(d, "serving") {
+		t.Errorf("-v chain listing:\n%s", d)
+	}
+	stderr, err = autoRun(t, e, nil, toEOF)
+	if err != nil {
+		t.Fatalf("third run = %v\nstderr:\n%s", err, stderr)
+	}
+	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc/a") {
+		t.Errorf("default: a skipped recommendation candidate is reported:\n%s", stderr)
+	}
+}
