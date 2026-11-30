@@ -445,6 +445,11 @@ func (r *Router) Route(ctx context.Context, req RoutingRequest) (*RoutePlan, err
 	var executable, truncatable []scoredCandidate
 	var allBreakered, allBudgeted bool
 	breakerCount, budgetCount := 0, 0
+	// Diagnostics only (#890): what the budget refused and which keys a
+	// breaker blocked, for the error; selection and counts above are
+	// unaffected.
+	var refused []scoredCandidate
+	blocked := make(map[ModelKey]bool)
 
 	for _, sc := range scored {
 		if !sc.bd.capabilityGate {
@@ -452,6 +457,7 @@ func (r *Router) Route(ctx context.Context, req RoutingRequest) (*RoutePlan, err
 		}
 		if math.IsInf(sc.bd.breakerPenalty, -1) {
 			breakerCount++
+			blocked[sc.profile.Key] = true
 			continue
 		}
 		switch sc.budget.Decision {
@@ -461,6 +467,7 @@ func (r *Router) Route(ctx context.Context, req RoutingRequest) (*RoutePlan, err
 			truncatable = append(truncatable, sc)
 		case BudgetReject:
 			budgetCount++
+			refused = append(refused, sc)
 		}
 	}
 
@@ -484,7 +491,7 @@ func (r *Router) Route(ctx context.Context, req RoutingRequest) (*RoutePlan, err
 			return nil, ErrAllBreakersOpen
 		}
 		if allBudgeted {
-			return nil, ErrBudgetExceeded
+			return nil, withBudgetRefusals(ErrBudgetExceeded, nil, refused, blocked)
 		}
 		return nil, joinNoViableCandidate(probeDiags)
 	}

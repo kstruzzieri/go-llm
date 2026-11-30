@@ -9,7 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------------------------------------------------------------------------
@@ -17,11 +21,15 @@ import (
 // ---------------------------------------------------------------------------
 
 // ErrNoViableCandidate is returned when the router cannot find any
-// provider/model that satisfies the request's capability requirements.
+// provider/model that satisfies the request's capability requirements. When
+// a chain route also had candidates refused for the request's token budget,
+// the returned error wraps it with each refused model and its reason.
 var ErrNoViableCandidate = errors.New("router: no viable candidate for request")
 
 // ErrAllBreakersOpen is returned when every candidate provider has its
-// circuit breaker in the open state.
+// circuit breaker in the open state. On a non-strict chain whose
+// recommendation tail had candidates refused for the request's token budget,
+// the returned error wraps it with each refused model and its reason.
 var ErrAllBreakersOpen = errors.New("router: all circuit breakers are open")
 
 // ErrBudgetAdaptationRequired is returned when the request's token budget
@@ -29,8 +37,108 @@ var ErrAllBreakersOpen = errors.New("router: all circuit breakers are open")
 var ErrBudgetAdaptationRequired = errors.New("router: budget adaptation required")
 
 // ErrBudgetExceeded is returned when a request would exceed the configured
-// token budget and cannot be routed.
+// token budget and cannot be routed. The returned error wraps it with each
+// refused model and its reason, such as a missing context window.
 var ErrBudgetExceeded = errors.New("router: budget exceeded")
+
+// Bounds on the budget-refusal detail withBudgetRefusals appends (#890).
+const (
+	// maxOtherRefusals caps the refusals named from outside a configured
+	// chain (global scoring or the recommendation tail), which can be every
+	// model a large gateway lists.
+	maxOtherRefusals = 5
+	// maxRefusalKeyRunes caps one displayed model key.
+	maxRefusalKeyRunes = 128
+	// maxRefusalDetailBytes bounds the whole appended detail, suffixes
+	// included. It stays under Golem's 8 KiB display cap with room for the
+	// sentinel and lookup diagnostics, so the omission count is never cut.
+	maxRefusalDetailBytes = 4096
+)
+
+// refusalKey renders a model key as one printable ASCII token. Model IDs can
+// come from a provider's listing, so an escape sequence, line break or
+// combining-mark flood must not reach a terminal; a cut key is a display
+// abbreviation, not an identifier.
+func refusalKey(k ModelKey) string {
+	s := k.String()
+	if utf8.RuneCountInString(s) > maxRefusalKeyRunes {
+		s = string([]rune(s)[:maxRefusalKeyRunes]) + "..."
+	}
+	return strconv.QuoteToASCII(s)
+}
+
+// withBudgetRefusals wraps err, the error a routing path already chose, with
+// why each budget-refused candidate was refused: `"provider/model": reason`
+// entries joined by "; ". Chain refusals come first in the order collected;
+// other refusals follow sorted by key, at most maxOtherRefusals of them. A key
+// is named once. Entries stop before the detail would pass
+// maxRefusalDetailBytes, and the rest are counted. blocked holds the keys a
+// circuit breaker kept out; those not also refused are counted last. With no
+// refusal err is returned unchanged, so a breaker-only failure stays bare.
+func withBudgetRefusals(err error, chain, other []scoredCandidate, blocked map[ModelKey]bool) error {
+	refused := make(map[ModelKey]bool, len(chain)+len(other))
+	dedup := func(in []scoredCandidate) []scoredCandidate {
+		var out []scoredCandidate
+		for _, sc := range in {
+			if !refused[sc.profile.Key] {
+				refused[sc.profile.Key] = true
+				out = append(out, sc)
+			}
+		}
+		return out
+	}
+	chain, other = dedup(chain), dedup(other)
+	total := len(chain) + len(other)
+	if total == 0 {
+		return err
+	}
+	sort.SliceStable(other, func(i, j int) bool {
+		a, b := other[i].profile.Key, other[j].profile.Key
+		if a.Provider != b.Provider {
+			return a.Provider < b.Provider
+		}
+		return a.Model < b.Model
+	})
+	listed := make([]scoredCandidate, 0, len(chain)+maxOtherRefusals)
+	listed = append(listed, chain...)
+	listed = append(listed, other[:min(len(other), maxOtherRefusals)]...)
+
+	breakers := 0
+	for k := range blocked {
+		if !refused[k] {
+			breakers++
+		}
+	}
+	omittedSuffix := func(n int) string { return fmt.Sprintf("and %d more refused for budget", n) }
+	breakerSuffix := fmt.Sprintf("and %d more blocked by a circuit breaker", breakers)
+	// Room for both suffixes at their longest, separators included.
+	reserve := 2 + len(omittedSuffix(total))
+	if breakers > 0 {
+		reserve += 2 + len(breakerSuffix)
+	}
+
+	parts := make([]string, 0, len(listed)+2)
+	size := 0
+	for _, sc := range listed {
+		entry := refusalKey(sc.profile.Key) + ": " + sc.budget.Reason
+		grow := len(entry)
+		if len(parts) > 0 {
+			grow += 2
+		}
+		if size+grow+reserve > maxRefusalDetailBytes {
+			break
+		}
+		parts = append(parts, entry)
+		size += grow
+	}
+	if omitted := total - len(parts); omitted > 0 {
+		parts = append(parts, omittedSuffix(omitted))
+	}
+	if breakers > 0 {
+		parts = append(parts, breakerSuffix)
+	}
+	return fmt.Errorf("%w: %s", err, strings.Join(parts, "; "))
+}
 
 // ErrRouterClosed is returned when Route is called on a shut-down router.
 var ErrRouterClosed = errors.New("router: router is closed")
