@@ -11,6 +11,10 @@ import (
 	"github.com/kstruzzieri/go-llm/signing"
 )
 
+// loadOrCreateSigningKey is the key creation step; a variable so a test can
+// fail it after the key file is published.
+var loadOrCreateSigningKey = signing.LoadOrCreateEd25519
+
 // loadMutationSigning initializes one write-enabled runtime. Current-workspace
 // history requires the existing key; it can never silently create a replacement.
 // A newly created key is announced through emit (nil is allowed) the moment it
@@ -30,6 +34,11 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 	}
 	var signer *signing.Ed25519Signer
 	created := false
+	identityReceipt := func(kid string) {
+		if emit != nil {
+			emit(fmt.Sprintf("new signing identity: kid %s (key file %s)\nBack up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history.", kid, displayField(keyPath)))
+		}
+	}
 	if len(entries) > 0 {
 		signer, err = signing.LoadEd25519(keyPath)
 		if errors.Is(err, os.ErrNotExist) {
@@ -37,13 +46,22 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 			return nil, nil, fmt.Errorf("golem: signing key missing: key file %s is required by receipt %s claiming kid %s; restore the matching key from backup; writes disabled to preserve receipt integrity", checkpointDisplayText(keyPath), intent.Body.MutationID, intent.Body.AgentID)
 		}
 	} else {
-		signer, created, err = signing.LoadOrCreateEd25519(keyPath)
+		signer, created, err = loadOrCreateSigningKey(keyPath)
 	}
 	if err != nil {
+		// The key file can be published and a later durability step fail; the
+		// next run then loads it as existing and never announces it. Re-read it
+		// to announce now; if that fails nothing more is said. The original
+		// error is returned unchanged.
+		if created {
+			if onDisk, lerr := signing.LoadEd25519(keyPath); lerr == nil {
+				identityReceipt(onDisk.KeyID())
+			}
+		}
 		return nil, nil, fmt.Errorf("golem: signing key: %w", checkpointDisplayError{cause: err})
 	}
-	if created && emit != nil {
-		emit(fmt.Sprintf("new signing identity: kid %s (key file %s)\nBack up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history.", signer.KeyID(), displayField(keyPath)))
+	if created {
+		identityReceipt(signer.KeyID())
 	}
 	verifier := signer.Verifier()
 	// Bounded pages include retained evidence after snapshot pruning and undo.

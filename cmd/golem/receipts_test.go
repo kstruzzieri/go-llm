@@ -13,6 +13,8 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/signing"
 )
 
 // recoverJoined runs recoverStartup and returns every emitted receipt line
@@ -287,5 +289,110 @@ func TestReceiptsPrintOnceOnSuccess(t *testing.T) {
 	if strings.Contains(out, "warning: new signing") || strings.Contains(out, "warning: agent memory: created") ||
 		strings.Contains(out, "; created signing identity") {
 		t.Fatalf("receipt in the warning or notice batch: %s", out)
+	}
+}
+
+// failAfterPublish makes the key creation step really publish the key, then
+// report the post-publish failure signing.LoadOrCreateEd25519 can return.
+func failAfterPublish(t *testing.T, cause error) {
+	t.Helper()
+	old := loadOrCreateSigningKey
+	loadOrCreateSigningKey = func(path string) (*signing.Ed25519Signer, bool, error) {
+		if _, created, err := signing.LoadOrCreateEd25519(path); err != nil || !created {
+			t.Fatalf("stub could not create the key: created=%v err=%v", created, err)
+		}
+		return nil, true, cause
+	}
+	t.Cleanup(func() { loadOrCreateSigningKey = old })
+}
+
+// A key published and then failing a durability step is already on disk, so it
+// is announced once and the original error comes back unchanged.
+func TestSigningReceiptWhenCreationFailsAfterPublish(t *testing.T) {
+	root, data := t.TempDir(), t.TempDir()
+	ctx := context.Background()
+	s, err := openCheckpointStore(ctx, testGetenv(data), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	cause := errors.New("stub directory sync failure")
+	failAfterPublish(t, cause)
+	var lines []string
+	_, _, err = loadMutationSigning(ctx, testGetenv(data), root, s, func(l string) { lines = append(lines, l) })
+	if err == nil || !errors.Is(err, cause) || err.Error() != "golem: signing key: "+cause.Error() {
+		t.Fatalf("error = %v, want the original unchanged", err)
+	}
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], "new signing identity: kid ") || !strings.Contains(lines[0], signingReceiptTail) {
+		t.Fatalf("receipts = %q, want the one two-line identity text", lines)
+	}
+}
+
+// Through run: startup fails on the key step after the key is published; the
+// identity is on stderr once, and the next run, which loads the file as
+// existing, does not announce it again.
+func TestRunSigningReceiptSurvivesCreationFailure(t *testing.T) {
+	configPath, root := writeRunLifecycleConfig(t)
+	cause := errors.New("stub directory sync failure")
+	args := []string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-rag",
+		"-no-project-context", "-no-session", "-no-memory", "-allow-write"}
+	hooks := runHooks{startAutoIndex: func() func() { return func() {} }}
+	old := loadOrCreateSigningKey
+	failAfterPublish(t, cause)
+	stdin, stdout, stderr := runTestFiles(t)
+	err := run(args, stdin, stdout, stderr, hooks)
+	out := readRunTestFile(t, stderr)
+	if err == nil || !errors.Is(err, cause) {
+		t.Fatalf("run = %v, want the key failure", err)
+	}
+	if strings.Count(out, "new signing identity: kid ") != 1 || strings.Count(out, signingReceiptTail) != 1 {
+		t.Fatalf("identity not announced once: %q err=%v", out, err)
+	}
+	loadOrCreateSigningKey = old
+	errStop := errors.New("stop after startup")
+	hooks.afterSessionReady = func(*replSession) error { return errStop }
+	stdin, stdout, stderr = runTestFiles(t)
+	err = run(args, stdin, stdout, stderr, hooks)
+	out = readRunTestFile(t, stderr)
+	if !errors.Is(err, errStop) || strings.Contains(out, "new signing identity") {
+		t.Fatalf("second run = %v, stderr %q; want no second announcement", err, out)
+	}
+}
+
+// The record store can create its key and then fail on a later step (here a
+// retained-verifier directory that is a file). The identity is announced once;
+// the retry refuses the unmarked key and says nothing new.
+func TestAgentMemoryReceiptWhenStoreFailsAfterKeyCreation(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	dbPath, err := memoryDBPathForWorkspace(getenv, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDir, err := memory.DefaultRecordKeyDir(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, "trusted"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	emit := func(l string) { lines = append(lines, l) }
+	for attempt := 1; attempt <= 2; attempt++ {
+		rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, emit)
+		if rt.records != nil || len(rt.warns) != 1 || !strings.HasPrefix(rt.warns[0], "agent memory disabled:") {
+			t.Fatalf("attempt %d: %+v", attempt, rt)
+		}
+		if len(lines) != 1 || !strings.HasPrefix(lines[0], "agent memory: created signing identity ") {
+			t.Fatalf("after attempt %d: receipts %q, want one from the first", attempt, lines)
+		}
 	}
 }
