@@ -2850,3 +2850,49 @@ func TestProbePathMarkers(t *testing.T) {
 		}
 	})
 }
+
+// TestFatalLineOneGolemPrefix pins main's fatal line to one "golem: " prefix.
+// Many errors already open with "golem: " (the -base-url check, the
+// positional-argument check); main used to add a second. An error without the
+// prefix (the flag package's) still gets exactly one.
+func TestFatalLineOneGolemPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string // main's last stderr line
+	}{
+		{"base-url without scheme", []string{"-base-url", "localhost:8081", "-p", "hi"},
+			"golem: -base-url: URL <invalid base_url> must include scheme and host (server root, e.g. http://127.0.0.1:8081)"},
+		{"positional argument", []string{"-p", "hi", "stray"},
+			"golem: 1 unexpected positional argument(s); every option must be a -flag"},
+		{"unprefixed flag error", []string{"-no-such-flag"},
+			"golem: invalid command-line flags in 1 argument(s); run with -help for usage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exit, stdout, stderr := runMainOutputs(t, tc.args...)
+			lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+			if exit == 0 || stdout != "" || lines[len(lines)-1] != tc.want || strings.Contains(stderr, "golem: golem: ") {
+				t.Errorf("exit = %d, stdout = %q, stderr =\n%s\nwant a failure whose last line is %q, with one prefix", exit, stdout, stderr, tc.want)
+			}
+		})
+	}
+}
+
+// fatalLine's escaped branches, a question that could not be shown and a
+// destination denial, also print one "golem: " when a caller wrapped the
+// error as "golem: ...".
+func TestFatalLineEscapedBranchesOneGolemPrefix(t *testing.T) {
+	denied := &provider.DestinationDeniedError{Provider: "oc", Purpose: "agent"}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("golem: /compact: %w", questionNotShown(errors.New("broken pipe"))),
+			"golem: /compact: the question could not be shown: broken pipe\n"},
+		{fmt.Errorf("golem: %w", denied), "golem: " + denied.Error() + "\n"},
+	} {
+		if got := fatalLine(tc.err, repairFacts{}, consoleStyle{false, 80}); got != tc.want {
+			t.Errorf("fatalLine(%q) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}

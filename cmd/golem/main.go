@@ -869,7 +869,7 @@ func main() {
 		var statusErr *agentflowStatusExit
 		if errors.As(err, &statusErr) {
 			if statusErr.diagnostic != "" {
-				_, _ = fmt.Fprintf(os.Stderr, "golem: %s\n", statusErr.diagnostic)
+				_, _ = io.WriteString(os.Stderr, golemLine(statusErr.diagnostic)+"\n")
 			}
 			os.Exit(statusErr.ExitCode())
 		}
@@ -926,18 +926,26 @@ type fatalContext struct {
 // surface that could not be shown and a destination denial, a subcommand's
 // included, keep today's text on one line, escaped. A failed chain check is
 // drawn from its outcomes, with rf's repairs, in style. Anything else is
-// today's line. Only the text changes, never err.
+// today's line. Each opens with one "golem: " (golemLine). Only the text
+// changes, never err.
 func fatalLine(err error, rf repairFacts, style consoleStyle) string {
 	if errors.Is(err, errConsentNotShown) {
-		return "golem: " + escapedFailureLine(err) + "\n"
+		return golemLine(escapedFailureLine(err)) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
 		return renderFatalPreflight(oe, rf, style)
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
-		return "golem: " + escapedFailureLine(err) + "\n"
+		return golemLine(escapedFailureLine(err)) + "\n"
 	}
-	return "golem: " + runFailureMessage("", err) + "\n"
+	return golemLine(runFailureMessage("", err)) + "\n"
+}
+
+// golemLine is s behind one "golem: ". Many errors are built as
+// "golem: ...", and main must not print the prefix twice. Only the text
+// changes, never err.
+func golemLine(s string) string {
+	return "golem: " + strings.TrimPrefix(s, "golem: ")
 }
 
 // renderFatalPreflight is main's final text for a failed chain check: the
@@ -946,7 +954,7 @@ func fatalLine(err error, rf repairFacts, style consoleStyle) string {
 func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle) string {
 	text := ""
 	if len(oe.legacy) > 0 {
-		text = "golem: " + strings.Join(oe.legacy, "\n") + "\n"
+		text = golemLine(strings.Join(oe.legacy, "\n")) + "\n"
 	}
 	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
 	// ponytail: verbose is false; PR 2b's -v passes it.
