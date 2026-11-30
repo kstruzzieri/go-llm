@@ -244,13 +244,13 @@ func TestGolemPreflight_ReasonsForSentinels(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			wrapped := fmt.Errorf("provider: resolve: %w", sentinel)
 			reg := fakeReg{byKey: map[provider.ModelKey]provider.Capability{key: provider.CapChat | provider.CapStream}}
-			_, err := preflightToolCapable(t.Context(), reg, []string{"p/m"}, "agent", noEndpoints,
+			_, _, err := preflightToolCapable(t.Context(), reg, chainRoute{chain: []string{"p/m"}, label: "agent"}, noEndpoints,
 				&fakeToolResolver{errs: map[provider.ModelKey]error{key: wrapped}})
 			if err == nil || !strings.Contains(err.Error(), reason) || isPreflightCapabilityError(err) {
 				t.Fatalf("chain path: %v (capability error %v); want %q", err, isPreflightCapabilityError(err), reason)
 			}
 			reg.recommend = []provider.Capability{provider.CapChat | provider.CapStream}
-			_, err = preflightToolCapable(t.Context(), reg, nil, "agent", noEndpoints,
+			_, _, err = preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, noEndpoints,
 				&fakeToolResolver{errs: map[provider.ModelKey]error{{}: wrapped}})
 			if err == nil || !strings.Contains(err.Error(), reason) || strings.Contains(err.Error(), "no tool-capable model available") || isPreflightCapabilityError(err) {
 				t.Fatalf("empty-chain path: %v; want %q and not a capability error", err, reason)
@@ -259,7 +259,7 @@ func TestGolemPreflight_ReasonsForSentinels(t *testing.T) {
 	}
 	t.Run("a plain no keeps today's message", func(t *testing.T) {
 		reg := fakeReg{recommend: []provider.Capability{provider.CapChat | provider.CapStream}}
-		_, err := preflightToolCapable(t.Context(), reg, nil, "agent", noEndpoints,
+		_, _, err := preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, noEndpoints,
 			&fakeToolResolver{states: map[provider.ModelKey]fingerprint.CapProbeState{{}: fingerprint.CapProbeNo}})
 		if err == nil || !strings.Contains(err.Error(), "no tool-capable model available") {
 			t.Fatalf("err = %v; want today's message", err)
@@ -301,11 +301,11 @@ func TestGolemPreflight_BudgetExhaustionIsNotACapabilityError(t *testing.T) {
 	if state, err := b.Models.ResolveToolCall(t.Context(), provider.ModelKey{Provider: "lc", Model: "a"}); err != nil || state != fingerprint.CapProbeInconclusive {
 		t.Fatalf("spending check = %q, %v; want inconclusive", state, err)
 	}
-	_, err := preflightToolCapable(t.Context(), b.Models, []string{"lc/b"}, "agent", noEndpoints, b.Models)
+	_, _, err := preflightToolCapable(t.Context(), b.Models, chainRoute{chain: []string{"lc/b"}, label: "agent"}, noEndpoints, b.Models)
 	if err == nil || isPreflightCapabilityError(err) || !strings.Contains(err.Error(), exhaustedReason) {
 		t.Fatalf("chain path: %v", err)
 	}
-	_, err = preflightToolCapable(t.Context(), b.Models, nil, "agent", noEndpoints, b.Models)
+	_, _, err = preflightToolCapable(t.Context(), b.Models, chainRoute{label: "agent"}, noEndpoints, b.Models)
 	if err == nil || isPreflightCapabilityError(err) || !strings.Contains(err.Error(), exhaustedReason) {
 		t.Fatalf("empty-chain path: %v", err)
 	}
@@ -469,7 +469,7 @@ func TestGolemAutomaticBudget_SharedAcrossTurnsAndCandidates(t *testing.T) {
 		t.Fatalf("run = %v\nstderr:\n%s", err, stderr)
 	}
 	for _, out := range outs {
-		if !strings.Contains(out, exhaustedReason) {
+		if !strings.Contains(out, "\n   This run's automatic checks are used up.\n") {
 			t.Fatalf("/model set rb = %q; want the exhaustion reason", out)
 		}
 	}
@@ -537,7 +537,7 @@ func TestGolemAutomaticCancel_StopsR2AndPreservesCommittedRows(t *testing.T) {
 	mcSeed(t, e.root, kept...)
 	var progress strings.Builder
 	b := activatedBundle(t, e, srv, &progress, "mystery", "kept")
-	_, err := preflightToolCapable(ctx, b.Models, []string{"lc/mystery"}, "agent", noEndpoints, b.Models)
+	_, _, err := preflightToolCapable(ctx, b.Models, chainRoute{chain: []string{"lc/mystery"}, label: "agent"}, noEndpoints, b.Models)
 	if err == nil {
 		t.Fatal("preflight passed a cancelled check")
 	}
@@ -620,7 +620,7 @@ func TestGolemPreflight_ProbeErrorTextIsQuoted(t *testing.T) {
 	}
 	e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "a"))
 	b := activatedBundle(t, e, srv, io.Discard, "a")
-	warns, err := preflightToolCapable(t.Context(), b.Models, []string{"lc/a"}, "agent", noEndpoints, b.Models)
+	warns, _, err := preflightToolCapable(t.Context(), b.Models, chainRoute{chain: []string{"lc/a"}, label: "agent"}, noEndpoints, b.Models)
 	if err == nil || len(warns) != 1 || !strings.Contains(warns[0], "tool-capability probe failed: ") {
 		t.Fatalf("preflight = %q, %v; want the failed check's warning", warns, err)
 	}
@@ -641,7 +641,7 @@ func TestGolemPreflight_LookupErrorTextIsQuoted(t *testing.T) {
 	t.Cleanup(srv.Close)
 	e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "a"))
 	b := activatedBundle(t, e, &mcServer{Server: srv}, io.Discard, "a")
-	warns, err := preflightToolCapable(t.Context(), b.Models, []string{"lc/a"}, "agent", noEndpoints, b.Models)
+	warns, _, err := preflightToolCapable(t.Context(), b.Models, chainRoute{chain: []string{"lc/a"}, label: "agent"}, noEndpoints, b.Models)
 	if err == nil || len(warns) != 1 || !strings.Contains(warns[0], "provider lookup failed: ") {
 		t.Fatalf("preflight = %q, %v; want the lookup failure's warning", warns, err)
 	}

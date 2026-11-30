@@ -330,10 +330,20 @@ the config elsewhere. Literal keys and the user config are unchanged.
   Server root, without `/v1`, used exactly as given; also disables discovery.
 - `golem models -probe-all` / `golem models -reprobe` — subcommand flags for
   explicit capability checks: `-probe-all` checks every agent-chain entry
-  without fresh answers, `-reprobe` checks them again even when fresh. Both
+  without a fresh yes or no answer, so an inconclusive one is checked again;
+  `-reprobe` checks them again even when fresh. Both
   print the plan before sending and each result after, on stderr, and delete
   nothing. Use these when checking provenance with `golem models`; they are not
   top-level `golem` flags.
+  They run as a separate process, so pass the same `-config`, server override
+  flags (`-base-url` or `$GO_LLM_BASE_URL`, `-ollama-url`), `-no-probe` if you
+  used it (without it, discovery can reach a different server) and
+  `-allow-destination` as the run you are checking; a remote approved at the
+  REPL prompt must be passed with `-allow-destination`, because this command
+  never prompts. Models with an
+  explicit `capabilities` list are skipped; a role's list replaces the mask, so
+  it must name `chat`, `stream` and `tool_call`. See
+  [Capability checks](golem.md#capability-checks).
 
 ### Capabilities the agent loop needs
 

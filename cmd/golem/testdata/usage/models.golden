@@ -12,7 +12,7 @@ Usage of golem models:
   -ollama-url string
     	override Ollama base URL
   -probe-all
-    	check every agent-chain entry without fresh answers; prints the plan and results on stderr
+    	check every agent-chain entry without a fresh yes or no answer (inconclusive ones are checked again); prints the plan and results on stderr
   -reprobe
     	check every agent-chain entry again, fresh answers included; deletes nothing
   -root string

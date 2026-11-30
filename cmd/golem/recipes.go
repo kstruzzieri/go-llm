@@ -91,7 +91,7 @@ func discoverRecipes(dir string) (map[string]recipe.Recipe, []string, error) {
 			c.problem = "/" + c.r.Name + " has duplicate recipe names"
 		}
 		if c.problem != "" {
-			diagnostics = append(diagnostics, fmt.Sprintf("recipes: %q: %s", gitContextText(c.filename), gitContextText(c.problem)))
+			diagnostics = append(diagnostics, fmt.Sprintf("recipes: %s: %s", quotedField(c.filename), gitContextText(c.problem)))
 		} else {
 			catalog[c.r.Name] = c.r
 		}

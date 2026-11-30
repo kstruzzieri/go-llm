@@ -32,8 +32,19 @@ func openCapProbeStore(ctx context.Context, getenv func(string) string, root str
 var openModelsStore = openCapProbeStore
 
 // automaticChecksUsedUp says why an automatic check was not sent: the run's
-// allowance is spent. It holds for any chain, configured or recommended.
+// allowance is spent. It holds for any chain, configured or recommended. It
+// feeds the frozen preflight warnings; the progress line says
+// automaticChecksUsedUpProgress instead.
 const automaticChecksUsedUp = "the automatic capability checks for this run are used up; the next golem run has a fresh allowance, and golem models -probe-all checks the configured agent chain"
+
+// automaticChecksUsedUpProgress is the one human wording of a spent
+// allowance: the budget_exhausted progress line's reason, a self-contained
+// fact since a route-time refusal has no command response after it, and, as
+// automaticChecksUsedUpSentence, a not-checked entry's reason.
+const (
+	automaticChecksUsedUpProgress = "this run's automatic checks are used up"
+	automaticChecksUsedUpSentence = "This run's automatic checks are used up."
+)
 
 // probeProgressPrinter renders a log-bound registry's automatic capability
 // check progress on w, one line per event: before the check's first request,
@@ -51,13 +62,14 @@ func probeProgressPrinter(w io.Writer) func(provider.CapabilityProbeProgress) {
 	return func(p provider.CapabilityProbeProgress) {
 		switch p.Stage {
 		case "started":
-			// The host comes from config: quoted, so no control rune reaches the terminal.
-			_, _ = fmt.Fprintf(w, "capability check: %q at %q via %s: reserving %s, each requesting up to %d output tokens\n",
-				p.Key.String(), p.EndpointHost, p.Method, plural(p.ReservedRequests, "request", "requests"), p.MaxOutputTokensPerRequest)
+			// The key and host come from config: cleaned and quoted, so no control rune reaches the terminal.
+			_, _ = fmt.Fprintf(w, "capability check: %s at %s via %s: reserving %s, each requesting up to %d output tokens\n",
+				quotedField(p.Key.String()), quotedField(p.EndpointHost), p.Method, plural(p.ReservedRequests, "request", "requests"), p.MaxOutputTokensPerRequest)
 		case "finished", "cancelled":
-			_, _ = fmt.Fprintf(w, "capability check: %q %s: %s sent\n", p.Key.String(), p.Stage, plural(p.Requests, "request", "requests"))
+			_, _ = fmt.Fprintf(w, "capability check: %s %s: %s sent\n", quotedField(p.Key.String()), p.Stage, plural(p.Requests, "request", "requests"))
 		case "budget_exhausted":
-			_, _ = fmt.Fprintf(w, "capability check: %q not checked: %s\n", p.Key.String(), automaticChecksUsedUp)
+			// A self-contained fact: a route-time refusal has no command response after it.
+			_, _ = fmt.Fprintf(w, "capability check: %s not checked: %s\n", quotedField(p.Key.String()), automaticChecksUsedUpProgress)
 		}
 	}
 }

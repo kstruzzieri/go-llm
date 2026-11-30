@@ -148,6 +148,9 @@ type preflightEndpoint struct {
 	BaseURL    string // provider base_url from config ("" if unknown)
 	ModelsPath string // "/v1/models" (openai-compat) or "/api/tags" (ollama)
 	Source     string // explicit override source ("-base-url"/"GO_LLM_BASE_URL"); "" for config-sourced URLs
+	// Proxy is the proxy func the provider's transport would use for a
+	// remote destination (http.ProxyFromEnvironment); nil names none.
+	Proxy func(*http.Request) (*url.URL, error)
 }
 
 // endpointResolver maps a provider name to its discovery endpoint. It returns
@@ -168,6 +171,29 @@ func statusLabel(code int) string {
 		return fmt.Sprintf("%d %s", code, text)
 	}
 	return fmt.Sprintf("HTTP %d", code)
+}
+
+// invalidBaseURL is the value-free placeholder for a base_url that cannot be
+// shown.
+const invalidBaseURL = "<invalid base_url>"
+
+// displayBaseURL is the one display form of a raw base_url: userinfo, query
+// and fragment dropped, then validated and canonicalized by
+// provider.CanonicalEndpoint, which refuses what url.Parse accepts (other
+// schemes, no host, dot segments). Non-ASCII is escaped as destinationURL
+// does. Anything that fails is the value-free placeholder.
+func displayBaseURL(raw string) string {
+	u, err := url.Parse(raw)
+	if raw == "" || err != nil {
+		return invalidBaseURL
+	}
+	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
+	canonical, _, err := provider.CanonicalEndpoint(u.String())
+	if err != nil {
+		return invalidBaseURL
+	}
+	q := strconv.QuoteToASCII(canonical)
+	return q[1 : len(q)-1]
 }
 
 // redactBaseURL strips any userinfo (user:pass@) from a base_url before it is
@@ -224,7 +250,7 @@ func newPreflightEndpointResolver(cfg *config.Config, ollamaURLOverride, ocSourc
 		if apiFormat == "openai-compat" {
 			path = "/v1/models"
 		}
-		ep := preflightEndpoint{BaseURL: pc.BaseURL, ModelsPath: path}
+		ep := preflightEndpoint{BaseURL: pc.BaseURL, ModelsPath: path, Proxy: http.ProxyFromEnvironment}
 		if name == ocSourceProvider && ocSource != "" {
 			ep.Source = ocSource
 		}
@@ -352,33 +378,52 @@ func isPreflightCapabilityError(err error) bool {
 // proves ONE usable model then stops loading fallbacks (llama-swap load cost);
 // unknown entries reached after that resolve lazily at route time, reported here
 // as a non-fatal "probed on first use" line.
-func preflightToolCapable(ctx context.Context, reg capChecker, chain []string, useCase string, resolveEndpoint endpointResolver, resolver toolCallResolver) (warnings []string, err error) {
-	if len(chain) == 0 {
-		return preflightRecommendToolCapable(ctx, reg, resolver)
+//
+// Beside the warnings it returns one typed outcome per decision, in decision
+// order, for the human writers (#857); a returned error's outermost wrapper is
+// a *preflightOutcomeError carrying them. The warnings, err.Error() and the
+// registry and resolver calls are exactly those of the string-only preflight.
+func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute, resolveEndpoint endpointResolver, resolver toolCallResolver) (warnings []string, outcomes []chainOutcome, err error) {
+	if len(route.chain) == 0 {
+		warnings, outcomes, err = preflightRecommendToolCapable(ctx, reg, resolveEndpoint, resolver)
+		return warnings, outcomes, withOutcomes(err, outcomes)
 	}
 
 	capable := 0
 	providerDependent := false
-	for _, sel := range chain {
+	for i, sel := range route.chain {
 		// Probe only until the first capable entry is proven; later unknowns
 		// are deferred to route time.
 		allowProbe := capable == 0
-		ok, warn, dynamic := evalChainEntry(ctx, reg, sel, useCase, resolveEndpoint, resolver, allowProbe)
-		if ok {
+		base := chainOutcome{chain: route.kind, selector: sel, position: i, chainLen: len(route.chain)}
+		if len(route.roles) > 0 { // empty or parallel to chain (BuildNetworkPlan)
+			base.roles = route.roles[i]
+		}
+		res := evalChainEntry(ctx, reg, base, route.label, resolveEndpoint, resolver, allowProbe)
+		outcomes = append(outcomes, res.outcomes...)
+		if res.capable {
 			capable++
 			continue
 		}
-		providerDependent = providerDependent || dynamic
-		warnings = append(warnings, warn)
+		providerDependent = providerDependent || res.providerDependent
+		warnings = append(warnings, res.warning)
 	}
 	if capable == 0 {
 		err := fmt.Errorf("golem: tool-capability preflight failed:\n%s", strings.Join(warnings, "\n"))
 		if !providerDependent {
 			err = &preflightCapabilityError{err: err}
 		}
-		return warnings, err
+		return warnings, outcomes, withOutcomes(err, outcomes)
 	}
-	return warnings, nil
+	return warnings, outcomes, nil
+}
+
+// withOutcomes makes the outcome carrier the outermost wrapper of err.
+func withOutcomes(err error, outcomes []chainOutcome) error {
+	if err == nil {
+		return nil
+	}
+	return &preflightOutcomeError{err: err, outcomes: outcomes}
 }
 
 // preflightRecommendToolCapable handles the empty-chain case: no explicit
@@ -389,39 +434,74 @@ func preflightToolCapable(ctx context.Context, reg capChecker, chain []string, u
 // passing on the first that already declares tool_call or probes yes. When no
 // candidate does and any resolution was refused (resolutionRefusals), the error
 // gives those reasons instead of claiming no tool-capable model exists.
-func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolver toolCallResolver) ([]string, error) {
+// resolveEndpoint names a failed check's endpoint in its outcome.
+func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveEndpoint endpointResolver, resolver toolCallResolver) ([]string, []chainOutcome, error) {
+	// Recommendation-level outcomes have no position; a candidate's names its key.
+	outcome := func(cause outcomeCause, key provider.ModelKey) []chainOutcome {
+		return []chainOutcome{{chain: chainRecommend, key: key, position: -1, cause: cause}}
+	}
 	if resolver == nil {
 		profs, rerr := reg.Recommend(ctx, provider.RecommendOpts{RequiredCaps: agent.ModelCallCapabilities(true)})
 		if rerr != nil {
-			return nil, fmt.Errorf("golem: tool-capability preflight (recommend): %w", rerr)
+			return nil, outcome(outcomeLookupFailed, provider.ModelKey{}), fmt.Errorf("golem: tool-capability preflight (recommend): %w", rerr)
 		}
 		if len(profs) == 0 {
-			return nil, &preflightCapabilityError{err: fmt.Errorf("golem: no tool-capable model available (require chat|stream|tool_call)")}
+			return nil, outcome(outcomeNoCandidate, provider.ModelKey{}), &preflightCapabilityError{err: fmt.Errorf("golem: no tool-capable model available (require chat|stream|tool_call)")}
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	profs, rerr := reg.Recommend(ctx, provider.RecommendOpts{RequiredCaps: agent.ModelCallCapabilities(false)})
 	if rerr != nil {
-		return nil, fmt.Errorf("golem: tool-capability preflight (recommend): %w", rerr)
+		return nil, outcome(outcomeLookupFailed, provider.ModelKey{}), fmt.Errorf("golem: tool-capability preflight (recommend): %w", rerr)
 	}
 	// Two passes, deliberately not fused: exhaust the cheap declared-capability
 	// check across ALL candidates before doing any probe I/O, so a later
 	// already-capable model is preferred over probing an earlier one.
 	for _, p := range profs {
 		if p.Caps.Has(provider.CapToolCall) {
-			return nil, nil
+			return nil, outcome(outcomePassed, p.Key), nil
+		}
+	}
+	// Keep the first inconclusive, refused or failed check per cause and
+	// provider, so a long listing names a shared problem once.
+	var outcomes []chainOutcome
+	type causeAt struct {
+		cause    outcomeCause
+		provider string
+	}
+	seen := map[causeAt]bool{}
+	record := func(o chainOutcome) {
+		if k := (causeAt{o.cause, o.key.Provider}); !seen[k] {
+			seen[k] = true
+			outcomes = append(outcomes, o)
 		}
 	}
 	var refused [len(resolutionRefusals)]bool
 	for _, p := range profs {
 		state, err := resolver.ResolveToolCall(ctx, p.Key)
-		if err == nil && state == fingerprint.CapProbeYes {
-			return nil, nil
+		if err == nil {
+			switch state {
+			case fingerprint.CapProbeYes:
+				return nil, append(outcomes, outcome(outcomePassed, p.Key)...), nil
+			case fingerprint.CapProbeInconclusive:
+				record(outcome(outcomeInconclusive, p.Key)[0])
+			}
+			continue
 		}
+		o, matched := outcome(outcomeCheckFailed, p.Key)[0], false
 		for i, r := range resolutionRefusals {
-			refused[i] = refused[i] || errors.Is(err, r.err)
+			if errors.Is(err, r.err) {
+				refused[i] = true
+				if !matched {
+					o.cause, matched = r.cause, true
+				}
+			}
 		}
+		if !matched { // worded like the chain's failed tool check
+			o.lookup = lookupDetailFor(resolveEndpoint, p.Key.Provider, "tool check", err)
+		}
+		record(o)
 	}
 	var reasons []string
 	for i, r := range resolutionRefusals {
@@ -430,9 +510,12 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolver
 		}
 	}
 	if len(reasons) > 0 {
-		return nil, fmt.Errorf("golem: no recommended model could be confirmed tool-capable: %s", strings.Join(reasons, "; "))
+		return nil, outcomes, fmt.Errorf("golem: no recommended model could be confirmed tool-capable: %s", strings.Join(reasons, "; "))
 	}
-	return nil, fmt.Errorf("golem: no tool-capable model available (require chat|stream|tool_call)")
+	if len(outcomes) == 0 {
+		outcomes = outcome(outcomeNoCandidate, provider.ModelKey{})
+	}
+	return nil, outcomes, fmt.Errorf("golem: no tool-capable model available (require chat|stream|tool_call)")
 }
 
 // evidenceUnreadableReason says why nothing could be resolved or checked while
@@ -445,10 +528,11 @@ const evidenceUnreadableReason = "the capability store could not be read; run ag
 var resolutionRefusals = [...]struct {
 	err    error
 	reason string
+	cause  outcomeCause
 }{
-	{provider.ErrAutomaticProbeBudgetExhausted, automaticChecksUsedUp},
-	{provider.ErrEvidenceUnreadable, evidenceUnreadableReason},
-	{provider.ErrEvidenceUnbound, "the provider has no evidence binding; check its base_url"},
+	{provider.ErrAutomaticProbeBudgetExhausted, automaticChecksUsedUp, outcomeNotChecked},
+	{provider.ErrEvidenceUnreadable, evidenceUnreadableReason, outcomeStoreUnreadable},
+	{provider.ErrEvidenceUnbound, "the provider has no evidence binding; check its base_url", outcomeUnbound},
 }
 
 // evalChainEntry classifies one active-chain selector. It returns capable=true
@@ -456,49 +540,65 @@ var resolutionRefusals = [...]struct {
 // bare warning string: a connectivity diagnostic when the registry lookup
 // errored, or a capability message (possibly a probe outcome) when the model
 // resolved without a declared tool_call. allowProbe gates active probing per the
-// bounded-eager policy.
-func evalChainEntry(ctx context.Context, reg capChecker, sel, useCase string, resolveEndpoint endpointResolver, resolver toolCallResolver, allowProbe bool) (capable bool, warning string, providerDependent bool) {
+// bounded-eager policy. base carries the entry's chain, selector, position and
+// roles into each outcome: one per provider decided, in decision order.
+func evalChainEntry(ctx context.Context, reg capChecker, base chainOutcome, label string, resolveEndpoint endpointResolver, resolver toolCallResolver, allowProbe bool) entryResult {
+	sel := base.selector
 	if key, parsed := parseSelector(sel); parsed {
+		base.key = key
 		p, lerr := reg.Lookup(ctx, key)
 		if lerr != nil {
-			return false, preflightConnectivityWarn(useCase, sel, key.Provider, resolveEndpoint, lerr), true
+			return entryResult{warning: preflightConnectivityWarn(label, sel, key.Provider, resolveEndpoint, lerr), providerDependent: true,
+				outcomes: []chainOutcome{lookupOutcome(base, resolveEndpoint, lerr)}}
 		}
 		if profileToolCapable(p) {
-			return true, "", false
+			return entryResult{capable: true, outcomes: base.as(outcomePassed)}
 		}
-		return classifyToolCapability(ctx, sel, useCase, key, resolver, allowProbe)
+		return classifyToolCapability(ctx, base, label, resolveEndpoint, resolver, allowProbe)
 	}
 
 	// A bare selector has no provider of its own. A detail error still
-	// identifies the provider that handled the request.
+	// identifies the provider that handled the request; until then the
+	// outcome is providerless.
+	base.key = provider.ModelKey{Model: sel}
 	profs, lerr := reg.LookupAny(ctx, sel)
 	if lerr != nil {
-		return false, preflightConnectivityWarn(useCase, sel, "", resolveEndpoint, lerr), true
+		return entryResult{warning: preflightConnectivityWarn(label, sel, "", resolveEndpoint, lerr), providerDependent: true,
+			outcomes: []chainOutcome{lookupOutcome(base, resolveEndpoint, lerr)}}
 	}
 	for _, p := range profs {
 		if profileToolCapable(p) {
-			return true, "", false
+			base.key = p.Key
+			return entryResult{capable: true, outcomes: base.as(outcomePassed)}
 		}
 	}
 	if len(profs) == 0 {
 		// No matching provider: nothing to probe, and no single provider to name.
-		return false, notToolCapableWarn(useCase, sel), false
+		return entryResult{warning: notToolCapableWarn(label, sel), outcomes: base.as(outcomeNotDeclared)}
 	}
-	warning = notToolCapableWarn(useCase, sel)
+	res := entryResult{warning: notToolCapableWarn(label, sel)}
 	for _, p := range profs {
 		if p == nil {
 			continue
 		}
-		capable, w, dynamic := classifyToolCapability(ctx, sel, useCase, p.Key, resolver, allowProbe)
-		if capable {
-			return true, "", false
+		base.key = p.Key
+		r := classifyToolCapability(ctx, base, label, resolveEndpoint, resolver, allowProbe)
+		res.outcomes = append(res.outcomes, r.outcomes...)
+		if r.capable {
+			return entryResult{capable: true, outcomes: res.outcomes}
 		}
-		providerDependent = providerDependent || dynamic
-		if w != "" {
-			warning = w
+		res.providerDependent = res.providerDependent || r.providerDependent
+		if r.warning != "" {
+			res.warning = r.warning
 		}
 	}
-	return false, warning, providerDependent
+	return res
+}
+
+// as is o decided with cause, as a one-outcome slice.
+func (o chainOutcome) as(cause outcomeCause) []chainOutcome {
+	o.cause = cause
+	return []chainOutcome{o}
 }
 
 // classifyToolCapability resolves a chain entry that looked up cleanly but does
@@ -508,30 +608,41 @@ func evalChainEntry(ctx context.Context, reg capChecker, sel, useCase string, re
 // probes and maps the tri-state verdict to a capable flag + diagnostic; a
 // refused resolution (resolutionRefusals) leaves the capability unknown and
 // says why.
-func classifyToolCapability(ctx context.Context, sel, useCase string, key provider.ModelKey, resolver toolCallResolver, allowProbe bool) (bool, string, bool) {
+func classifyToolCapability(ctx context.Context, base chainOutcome, label string, resolveEndpoint endpointResolver, resolver toolCallResolver, allowProbe bool) entryResult {
+	sel := base.selector
 	if resolver == nil {
-		return false, notToolCapableWarn(useCase, sel), false
+		return entryResult{warning: notToolCapableWarn(label, sel), outcomes: base.as(outcomeNotDeclared)}
 	}
 	if !allowProbe {
-		return false, fmt.Sprintf("%s %q: tool capability unknown; probed on first use", fallbackLabel(useCase), sel), false
+		return entryResult{warning: fmt.Sprintf("%s %q: tool capability unknown; probed on first use", fallbackLabel(label), sel), outcomes: base.as(outcomeDeferred)}
 	}
-	state, err := resolver.ResolveToolCall(ctx, key)
+	state, err := resolver.ResolveToolCall(ctx, base.key)
 	for _, r := range resolutionRefusals {
 		if errors.Is(err, r.err) {
-			return false, fmt.Sprintf("%s %q: tool capability unknown: %s", fallbackLabel(useCase), sel, r.reason), true
+			return entryResult{warning: fmt.Sprintf("%s %q: tool capability unknown: %s", fallbackLabel(label), sel, r.reason), providerDependent: true, outcomes: base.as(r.cause)}
 		}
 	}
 	switch {
 	case err != nil:
+		base.lookup = lookupDetailFor(resolveEndpoint, base.key.Provider, "tool check", err)
 		// Quoted: the error may carry a server's body, control characters included.
-		return false, fmt.Sprintf("%s %q: tool-capability probe failed: %q; %s", fallbackLabel(useCase), sel, err, remediationHint(sel)), true
+		return entryResult{warning: fmt.Sprintf("%s %q: tool-capability probe failed: %q; %s", fallbackLabel(label), sel, err, remediationHint(sel)), providerDependent: true, outcomes: base.as(outcomeCheckFailed)}
 	case state == fingerprint.CapProbeYes:
-		return true, "", true
+		return entryResult{capable: true, providerDependent: true, outcomes: base.as(outcomePassed)}
 	case state == fingerprint.CapProbeNo:
-		return false, fmt.Sprintf("%s %q: model did not produce a tool call when probed; %s", fallbackLabel(useCase), sel, remediationHint(sel)), true
+		return entryResult{warning: fmt.Sprintf("%s %q: model did not produce a tool call when probed; %s", fallbackLabel(label), sel, remediationHint(sel)), providerDependent: true, outcomes: base.as(outcomeNoToolCall)}
 	case state == fingerprint.CapProbeInconclusive:
-		return false, fmt.Sprintf("%s %q: tool-capability check was inconclusive; golem models -probe-all checks the configured agent chain, or declare capabilities to override: %s", fallbackLabel(useCase), sel, remediationHint(sel)), true
+		return entryResult{warning: fmt.Sprintf("%s %q: tool-capability check was inconclusive; golem models -probe-all checks the configured agent chain, or declare capabilities to override: %s", fallbackLabel(label), sel, remediationHint(sel)), providerDependent: true, outcomes: base.as(outcomeInconclusive)}
 	default: // "" unknown: resolution disabled for this provider (no prober/store)
-		return false, notToolCapableWarn(useCase, sel), true
+		return entryResult{warning: notToolCapableWarn(label, sel), providerDependent: true, outcomes: base.as(outcomeNotDeclared)}
 	}
+}
+
+// entryResult is one chain entry's verdict: the frozen warning for machine
+// messages and the typed outcomes the human writers render.
+type entryResult struct {
+	capable           bool
+	warning           string
+	providerDependent bool
+	outcomes          []chainOutcome
 }

@@ -16,6 +16,7 @@ const (
 	sgrYellow     = "33"
 	sgrYellowBold = "1;33"
 	sgrGreen      = "32"
+	sgrTeal       = "38;5;38"
 )
 
 // consoleStyle is how startup console output is drawn: color on or off and
@@ -33,6 +34,16 @@ func styleFor(w io.Writer, noColor bool) consoleStyle {
 		return consoleStyle{false, 80}
 	}
 	return styleForOps(consoleTermOps{}, f, noColor)
+}
+
+// responseStyle is styleFor for a command response: on a writer that is not
+// a terminal, no color and width 0, so each logical line stays whole for grep
+// and logs.
+func responseStyle(w io.Writer, noColor bool) consoleStyle {
+	if f, ok := w.(*os.File); ok && (consoleTermOps{}).IsTerminal(int(f.Fd())) {
+		return styleFor(w, noColor)
+	}
+	return consoleStyle{false, 0}
 }
 
 // consoleTermOps adds output styling to the terminal operations used by the renderer.
@@ -155,3 +166,14 @@ func escapeNonGraphic(s string) string {
 func displayField(s string) string {
 	return escapeNonGraphic(quoteMarkFloods(s))
 }
+
+// quotedField is the one quoted form of an untrusted name on the console:
+// its quotes and backslashes escaped, so it cannot close its own quotes or
+// pass for an escape, then displayField, between double quotes. Never %q of a
+// name: %q passes a mark flood, and %q of cleaned text escapes its escapes a
+// second time.
+func quotedField(s string) string {
+	return `"` + displayField(quoteEscaper.Replace(s)) + `"`
+}
+
+var quoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)

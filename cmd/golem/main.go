@@ -859,7 +859,8 @@ func nonNilVerifier(v agent.Verifier) agent.Verifier {
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+	var fc fatalContext
+	if err := runCLI(&fc, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		// -h / -help: the flag package already printed usage to stderr; help
 		// is not a failure, so exit cleanly without a spurious "golem:" line.
 		if errors.Is(err, flag.ErrHelp) {
@@ -876,25 +877,103 @@ func main() {
 			os.Exit(code)
 		}
 		// runIndex/runOneShot already rendered their own output; just exit non-zero.
-		if errors.Is(err, errIndexFailed) || errors.Is(err, errOneShotFailed) || errors.Is(err, errAgentflowTaskFailed) || errors.Is(err, errSourceFailed) {
+		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
-		_, _ = fmt.Fprintf(os.Stderr, "golem: %s\n", cliFailureLine(err))
+		_, _ = io.WriteString(os.Stderr, fatalLine(err, fc.facts, responseStyle(os.Stderr, fc.noColor)))
 		os.Exit(exitCodeFor(err))
 	}
 }
 
-// cliFailureLine is the text of main's stderr line for err. A question that
-// could not be shown promises one line, but errors.Join (a runtime
-// cancellation, an editor restore failure, a failed discard of typed-ahead
-// input) can add causes on lines of their own, so those are joined with "; ".
-// Only the text changes, never err.
-func cliFailureLine(err error) string {
-	msg := runFailureMessage("", err)
-	if errors.Is(err, errConsentNotShown) {
-		msg = strings.ReplaceAll(msg, "\n", "; ")
+// printsFailureLine reports whether main writes a "golem: ..." line for err.
+// It is false for help, an agentflow status exit with no diagnostic, an audit
+// exit, and the failures whose own output is already rendered. run uses it so
+// the blank line that sets that line off is written only when a line follows.
+func printsFailureLine(err error) bool {
+	if errors.Is(err, flag.ErrHelp) {
+		return false
 	}
-	return msg
+	var statusErr *agentflowStatusExit
+	if errors.As(err, &statusErr) {
+		return statusErr.diagnostic != ""
+	}
+	if _, ok := auditExitCode(err); ok {
+		return false
+	}
+	return !errors.Is(err, errIndexFailed) && !errors.Is(err, errOneShotFailed) && !errors.Is(err, errAgentflowTaskFailed) && !errors.Is(err, errSourceFailed)
+}
+
+// escapedFailureLine is the one-line text of an error that can name untrusted
+// values (a destination denial, a consent surface that could not be shown).
+// Such a line promises one line, but errors.Join (a runtime cancellation, an
+// editor restore failure, a failed discard of typed-ahead input) can add
+// causes on lines of their own, so those are joined with "; " before
+// displayField: a line break prints neither raw nor as a literal \n. Only the
+// text changes, never err.
+func escapedFailureLine(err error) string {
+	return displayField(strings.ReplaceAll(runFailureMessage("", err), "\n", "; "))
+}
+
+// fatalContext is what main's final line needs from the run that failed: its
+// repair facts and its -no-color choice. run fills it once they are known; a
+// failure before then renders with none, and names nothing it cannot back.
+type fatalContext struct {
+	facts   repairFacts
+	noColor bool
+}
+
+// fatalLine is main's final human text for err, newline included. A consent
+// surface that could not be shown and a destination denial, a subcommand's
+// included, keep today's text on one line, escaped. A failed chain check is
+// drawn from its outcomes, with rf's repairs, in style. Anything else is
+// today's line. Only the text changes, never err.
+func fatalLine(err error, rf repairFacts, style consoleStyle) string {
+	if errors.Is(err, errConsentNotShown) {
+		return "golem: " + escapedFailureLine(err) + "\n"
+	}
+	if oe, ok := preflightOutcomesOf(err); ok {
+		return renderFatalPreflight(oe, rf, style)
+	}
+	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
+		return "golem: " + escapedFailureLine(err) + "\n"
+	}
+	return "golem: " + runFailureMessage("", err) + "\n"
+}
+
+// renderFatalPreflight is main's final text for a failed chain check: the
+// backend warnings folded into it, as today, then one summary and every entry,
+// worded for a startup that does not happen.
+func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle) string {
+	text := ""
+	if len(oe.legacy) > 0 {
+		text = "golem: " + strings.Join(oe.legacy, "\n") + "\n"
+	}
+	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
+	// ponytail: verbose is false; PR 2b's -v passes it.
+	return text + renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, false, true) + "\n"
+}
+
+// fatalSummary names the chain whose check failed.
+func fatalSummary(oe *preflightOutcomeError, rf repairFacts) string {
+	const failed = " chain failed its tool-capability check"
+	chain := chainAgent
+	if len(oe.outcomes) > 0 {
+		chain = oe.outcomes[0].chain // one check, one chain
+	}
+	switch {
+	case chain == chainDispatch:
+		return "the dispatch" + failed
+	case chain == chainRecommend:
+		for _, o := range oe.outcomes {
+			if o.cause != outcomeLookupFailed || o.key.Provider != "" {
+				return recommendationUnconfirmed
+			}
+		}
+		return "model recommendation could not list any models"
+	case rf.defaultsKey == "defaults.planning": // a -goal run
+		return "the planning" + failed
+	}
+	return "the agent" + failed
 }
 
 // discardIfConsentNotShown is run's last step when a consent surface could not
@@ -969,11 +1048,27 @@ func formatFeedbackReport(report feedbackReport) string {
 		report.attempted, report.completed, report.dropped, dropReasons, report.presentationDuplicates, report.presentationJoinMisses)
 }
 
-func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) (runErr error) {
+// run is runCLI with no fatal context, as the in-process tests call it.
+func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) error {
+	return runCLI(nil, args, stdin, stdout, stderr, testHooks...)
+}
+
+// runCLI is golem's whole run. fc, when not nil, receives what main's final
+// line needs as soon as run knows it.
+func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) (runErr error) {
 	// Registered first so it runs last: withLineSource has closed the line
 	// source, so the terminal is cooked again, before queued input is dropped.
 	defer func() {
 		runErr = discardIfConsentNotShown(runErr, stdin, realTermOps{}.IsTerminal, discardTypedAhead)
+	}()
+	// One per run: startup blocks on stderr are one blank line apart. On a
+	// failure, a last separator sets main's fatal line one block below them.
+	spacer := &blockSpacer{}
+	turnStarted := false // set just before a turn, plan or REPL runs: output after it is not a startup block, so no separator
+	defer func() {
+		if runErr != nil && !turnStarted && printsFailureLine(runErr) {
+			spacer.separate(stderr)
+		}
 	}()
 	var hooks runHooks
 	if len(testHooks) > 0 {
@@ -1102,7 +1197,13 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		return runAgentflowStatus(ctx, stdout, root, f.agentflowSrc, f.agentflowEnv, f.jsonOutput)
 	}
 
-	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f)
+	stdinTerm := realTermOps{}.IsTerminal(int(stdin.Fd()))
+	if bannerEligible(f, stdinTerm, realTermOps{}.IsTerminal(int(stderr.Fd()))) {
+		// Not a consent surface: a failed write is ignored.
+		_ = spacer.writeBlock(stderr, renderBanner(styleFor(stderr, f.noColor), baseVersion()))
+	}
+
+	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f, spacer)
 	if err != nil {
 		reportPreRunFailure(stdout, outFormat, "project_context_untrusted", err)
 		return err
@@ -1113,10 +1214,11 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// headless surface; the classification stops at these pure-config sites —
 	// provider bootstrap, discovery, and probing below stay exit 1 (a provider
 	// failure is never caller misuse).
-	cfg, err := loadConfig(f.configPath)
+	cfg, origin, err := loadConfig(f.configPath)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
+	loaded := cfg != nil
 	autoDBPath, autoWorkspaceID, autoErr := indexDBPathForWorkspace(os.Getenv, root)
 
 	// #477 required ordering: resolve every enabled route and build the
@@ -1165,17 +1267,18 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		routes = append(routes, groundingRoutes...)
 	}
 	var dchain []string
+	var droles [][]string
 	if f.dispatch {
 		// -dispatch is rejected in goal mode at validation, so whenever this
 		// branch runs the active route IS the agent route the children
 		// default to.
-		dchain, err = resolveDispatchChain(cfg, f.dispatchRole, activeRoute.Chain)
-		if err != nil {
-			return maybeUsageError(err, headlessExitApplies(f))
+		dentries, derr := resolveDispatchChain(cfg, f.dispatchRole, activeRoute)
+		if derr != nil {
+			return maybeUsageError(derr, headlessExitApplies(f))
 		}
-		routes = append(routes, providerbootstrap.PlannedRoute{
-			UseCase: dispatchUseCase, Chain: dchain, Recommend: len(dchain) == 0,
-		})
+		droute := dispatchRoute(dentries)
+		dchain, droles = droute.Chain, droute.Roles
+		routes = append(routes, droute)
 	}
 	var delegateChain []string
 	if f.delegate {
@@ -1211,8 +1314,8 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	}
 
 	gate := provider.NewDestinationGate()
-	stdinTerminal := realTermOps{}.IsTerminal(int(stdin.Fd()))
-	interactive := destinationAdmissionInteractive(f, stdinTerminal)
+	interactive := destinationAdmissionInteractive(f, stdinTerm)
+	keySources := keySourceLines(cfg)
 	adm, err := newDestinationAdmission(destinationAdmissionConfig{
 		Gate:        gate,
 		Edges:       netPlan.Edges,
@@ -1220,8 +1323,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		Interactive: interactive,
 		PromptYN:    startupPromptYN(stdin, stderr),
 		Out:         stderr,
-		KeySources:  keySourceLines(cfg),
+		KeySources:  keySources,
 		NoColor:     f.noColor,
+		Spacer:      spacer,
 	})
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
@@ -1295,9 +1399,11 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	var evidenceLog fingerprint.EvidenceStore
 	var profileStore fingerprint.Store
 	capStoreWarn := ""
+	capStatus := fingerprint.StoreDisabled
 	if !f.noCapProbe || f.inputCeiling <= 0 {
 		capHandle, warning := openCapProbeStore(ctx, os.Getenv, root)
 		if capHandle != nil {
+			capStatus = capHandle.Status()
 			profileStore = capHandle.Profiles()
 			if !f.noCapProbe {
 				evidenceLog = capHandle.Log()
@@ -1345,6 +1451,15 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	if !f.noCapProbe && evidenceLog != nil {
 		resolver = bundle.Models // concrete *provider.ModelRegistry; always non-nil after bootstrap
 	}
+	repairs := func() repairFacts {
+		return newRepairFacts(bundle.Config, origin, loaded, repairRun{
+			planning: f.goalSet, ollamaOverride: f.ollamaURL != "", readsSaved: readsSavedAnswers(resolver, capStatus),
+			probeAllElsewhere: probeAllElsewhere(cfg, activeRoute, backendRes, explicitURL, f.noProbe),
+		}, resolveEndpoint)
+	}
+	if fc != nil {
+		fc.facts, fc.noColor = repairs(), f.noColor
+	}
 	// The ONE post-admission preparation sequence (#376 M4): preflight,
 	// thinking, ceiling, budget, caller — shared with /model set so the two
 	// paths cannot drift. It runs HERE, after admission installed the gate,
@@ -1365,6 +1480,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	})
 	warns := append(backendRes.warns, prep.warnings...)
 	if err != nil {
+		if po, ok := preflightOutcomesOf(err); ok {
+			po.legacy = backendRes.warns
+		}
 		if len(backendRes.warns) > 0 {
 			err = fmt.Errorf("%s\n%w", strings.Join(backendRes.warns, "\n"), err)
 		}
@@ -1554,7 +1672,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			// own context-derived ceiling.
 			// Labelled "dispatch", not the routing use case, so a dispatch-only
 			// entry is not reported as an agent fallback.
-			dwarns, perr := preflightToolCapable(ctx, bundle.Models, dchain, dispatchPreflightLabel, resolveEndpoint, resolver)
+			dwarns, _, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
+				chain: dchain, roles: droles, label: dispatchPreflightLabel, kind: chainDispatch,
+			}, resolveEndpoint, resolver)
 			warns = append(warns, dwarns...)
 			if perr != nil {
 				if isPreflightCapabilityError(perr) {
@@ -1878,6 +1998,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		agentMemoryLine += "; created signing identity " + mrt.records.CreatedKeyID()
 	}
 	summarizeModel, activeModel, summarizePriced := summarizeNoticeInputs(summarizeRoute.Chain, plan.chain, bundle.Prices)
+	var notices strings.Builder
 	for _, line := range startupNotices(startupInfo{
 		workspace:         root,
 		agentflowState:    shouldShowAgentflowHint(f) && agentflowStateDetected(root),
@@ -1906,8 +2027,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		activeModel:       activeModel,
 		summarizePriced:   summarizePriced,
 	}) {
-		_, _ = fmt.Fprintln(stderr, line)
+		notices.WriteString(line + "\n")
 	}
+	_ = spacer.writeBlock(stderr, notices.String())
 
 	// #477 D8: the summarize chain comes from the frozen route resolved
 	// before admission — never re-resolved here. A recommend route is the
@@ -2020,7 +2142,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		tools:            tools,
 		baseSystem:       baseSystem,
 		root:             root,
-		stdinTerminal:    stdinTerminal,
+		stdinTerminal:    stdinTerm,
 		sysInputs:        sysIn,
 		gitSnapshot:      gitSnap,
 		noGitContext:     f.noGitContext,
@@ -2045,6 +2167,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		destAdmission:    adm,
 		headlessApprover: headlessApproverFor(allowTools).withNotices(stderr),
 		machine:          newMachineWriter(stdout, outFormat),
+		configOrigin:     origin,
+		configLoaded:     loaded,
+		stdoutFile:       stdout,
 		allowWrite:       f.allowWrite,
 		allowExec:        f.allowExec,
 		mcpAttached:      mcpAttached,
@@ -2064,6 +2189,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		thinkModels:      bundle.Models,
 		selection: modelSelection{
 			requested:           startupSelector(cfg, activeRoute),
+			requestedKind:       startupSelectorKind(cfg, activeRoute),
 			chain:               slices.Clone(plan.chain),
 			useCase:             plan.useCase,
 			useRecommend:        plan.useRecommend,
@@ -2076,6 +2202,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			router:          bundle.Router,
 			resolveEndpoint: resolveEndpoint,
 			resolver:        resolver,
+			readsSaved:      readsSavedAnswers(resolver, capStatus),
 			planOpts:        planOpts,
 			flags:           f,
 			orchVerifier:    orchVerifier,
@@ -2089,7 +2216,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	if pendingTrust {
 		projectState.approve(grants, projectState.digest)
 		sess.publishedProjectKey = projectState.grantKey
-		showPublishedProjectContext(stderr, sess, nil)
+		showPublishedProjectContext(stderr, sess, nil, spacer)
 	}
 
 	if sess.maxSteps == 0 {
@@ -2256,6 +2383,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			Root:        root,
 			OnInterrupt: onInterrupt,
 		}), func(src lineSource) error {
+			turnStarted = true
 			return invokeAgentflow(src)
 		})
 	case sourceNone:
@@ -2269,11 +2397,14 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			}
 		}
 		if f.goalSet {
+			turnStarted = true
 			return invokeAgentflow(nil)
 		}
 		if f.planPath != "" {
+			turnStarted = true
 			return invokeAgentflow(nil)
 		}
+		turnStarted = true
 		return runOneShot(ctx, stdout, stderr, interrupts, sess, f.prompt)
 	}
 
@@ -2339,6 +2470,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 				}
 			}
 		}
+		turnStarted = true
 		return runREPL(replCtx, src, stdout, interrupts, sess)
 	})
 }

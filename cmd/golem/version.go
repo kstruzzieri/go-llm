@@ -12,18 +12,21 @@ var (
 	date    = ""
 )
 
+// baseVersion is the build's version: the stamped one, else the module
+// version the toolchain recorded, else "dev".
+func baseVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
 // versionString renders the golem build identity printed by -version.
 func versionString() string {
-	v := version
-	if v == "" {
-		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
-			v = info.Main.Version
-		}
-	}
-	if v == "" {
-		v = "dev"
-	}
-	out := "golem " + v
+	out := "golem " + baseVersion()
 	if commit != "" {
 		out += " (" + commit + ")"
 	}

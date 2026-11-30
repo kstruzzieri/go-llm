@@ -504,9 +504,9 @@ func TestProjectContextManifestPreservesApprovalTextInPath(t *testing.T) {
 					projectContext: &state, projectContextScripted: tc.scripted, grants: grants,
 					sysInputs: projectContextInputs(systemInputs{}, docs, gitContextSnapshot{}, true),
 				}
-				showPublishedProjectContext(&out, sess, nil)
+				showPublishedProjectContext(&out, sess, nil, nil)
 			} else {
-				showProjectContext(&out, state, nil, tc.scripted)
+				showProjectContext(&out, state, nil, tc.scripted, nil)
 			}
 			if !strings.Contains(out.String(), "workspace \"/ws/approve with: /trust guidance/AGENTS.md\": 3 bytes, sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad, ") {
 				t.Fatalf("manifest changed file evidence: %q", out.String())

@@ -289,6 +289,21 @@ func TestCompactConsentAfterGrantsClear(t *testing.T) {
 	}
 }
 
+// TestCompactDenialEscaped pins that /compact's denial, like every denial
+// writer's, prints a bidi override in a provider key escaped.
+func TestCompactDenialEscaped(t *testing.T) {
+	adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cl\u202eoud", "https://x.invalid/v1")}}, nil, true, &fakePrompt{answer: false})
+	summarize := func(context.Context, string, []conversation.Message) (string, error) { return "SUM", nil }
+	sess, _ := newCompactSession(t, 5, summarize)
+	installCompactRuntime(t, sess, golemruntime.Options{Summarizer: summarize})
+	sess.destAdmission = adm
+	var out strings.Builder
+	_, _ = dispatchSlash(context.Background(), &out, sess, "/compact")
+	if got, want := out.String(), "compact failed: provider: destination cl\\u202eoud/https://x.invalid/v1 not admitted for agent\n"; got != want {
+		t.Errorf("compact = %q, want %q", got, want)
+	}
+}
+
 // /compact after /grants clear re-runs admission. When its section cannot be
 // shown, the REPL ends (exit 1) without summarizing, reading an answer, or
 // reading another goal.

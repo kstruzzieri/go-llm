@@ -217,7 +217,7 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 		return fmt.Errorf("golem: resolve root: %w", err)
 	}
 
-	cfg, err := loadConfig(configPath)
+	cfg, _, err := loadConfig(configPath)
 	if err != nil {
 		return err
 	}

@@ -243,7 +243,7 @@ Inspect and refresh answers with the `golem models` subcommand:
 
 ```bash
 golem models              # list models, capabilities, and tool-call provenance
-golem models -probe-all   # check every agent-chain entry without fresh answers
+golem models -probe-all   # check every agent-chain entry without a fresh yes or no answer
 golem models -reprobe     # check them again, fresh answers included; deletes nothing
 ```
 

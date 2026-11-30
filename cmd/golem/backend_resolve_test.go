@@ -715,3 +715,43 @@ func TestIsLoopbackURL(t *testing.T) {
 		})
 	}
 }
+
+// TestRejectedOverrideMessages pins that a rejected -base-url names its URL
+// through displayBaseURL: a query, a fragment and an unparsable value never
+// reach the message, which only a human reads (#857).
+func TestRejectedOverrideMessages(t *testing.T) {
+	const queryOrFragment = `golem: -base-url: URL "http://127.0.0.1:1" (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)`
+	for _, tt := range []struct{ raw, want string }{
+		{"http://127.0.0.1:1/?k=SECRETQ", queryOrFragment},
+		{"http://127.0.0.1:1/#SECRETF", queryOrFragment},
+		{"http://127.0.0.1:1/v1", `golem: -base-url: pass the server root without the /v1 suffix (the client appends API paths): got "http://127.0.0.1:1/v1"`},
+		{"SECRETBAD::", `golem: -base-url: URL <invalid base_url> must include scheme and host (server root, e.g. http://127.0.0.1:8081)`},
+		{"localhost:8081", `golem: -base-url: URL <invalid base_url> must include scheme and host (server root, e.g. http://127.0.0.1:8081)`},
+		{"http://h:1/a/%2e%2e/b?x=SECRETQ", `golem: -base-url: URL <invalid base_url> (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)`},
+		{"http://h:1/a/%2e%2e/v1", `golem: -base-url: pass the server root without the /v1 suffix (the client appends API paths): got <invalid base_url>`},
+	} {
+		_, err := validateBaseURLOverride(tt.raw, "-base-url")
+		if err == nil || err.Error() != tt.want || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("validateBaseURLOverride(%q) = %v\nwant %q", tt.raw, err, tt.want)
+		}
+	}
+}
+
+// TestDiscoveredNoticeEscapesModel pins the discovered-backend notice: both
+// URLs in display form, and the model cleaned and quoted once, so a
+// combining-mark flood cannot draw over the lines around it (#857, C9-6).
+func TestDiscoveredNoticeEscapesModel(t *testing.T) {
+	model := "m" + strings.Repeat("́", 4)
+	fp := &fakeProber{returnURL: "http://127.0.0.1:8083"}
+	res, err := resolveBackend(context.Background(), ocConfig("llamacpp", model, "http://127.0.0.1:8080"), backendResolveOpts{
+		lookupEnv: noEnv, prober: fp.probe,
+	})
+	if err != nil {
+		t.Fatalf("resolveBackend: %v", err)
+	}
+	want := `openai-compat backend: resolved to http://127.0.0.1:8083 (configured http://127.0.0.1:8080 did not serve "m` +
+		"\u0301\u0301" + `\u0301\u0301")`
+	if res.notice != want {
+		t.Errorf("notice =\n%q\nwant\n%q", res.notice, want)
+	}
+}
