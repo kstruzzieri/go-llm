@@ -21,8 +21,8 @@ import (
 // frozen on the tree before #857's startup view moves any human text. Every
 // expectation is a literal written from the output of the unmodified tree and
 // read line by line. Only values a case first verifies are substituted (the
-// resolved temp root, a mock server's host:port, a run ID, and the two
-// approved-handoff file names). Each case runs twice with fresh roots, homes
+// resolved temp root and the two approved -goal brief and handoff file names);
+// the trust digest is a literal. Each case runs twice with fresh roots, homes
 // and servers and must give the same bytes both times.
 
 // seen857b is what a case's check can inspect after the run.
@@ -144,7 +144,7 @@ func calls857b(t *testing.T, state string) []string {
 // capability probe's "<subcommand> --help" calls do not count.
 func served857b(calls []string, subcommand string) bool {
 	for _, c := range calls {
-		if c == subcommand || strings.HasPrefix(c, subcommand+" ") && !strings.HasPrefix(c, subcommand+" --help") {
+		if c == subcommand || (strings.HasPrefix(c, subcommand+" ") && !strings.HasPrefix(c, subcommand+" --help")) {
 			return true
 		}
 	}
@@ -494,7 +494,7 @@ func TestMachineBytes857b_GoalApproval(t *testing.T) {
 			strings.Contains(e.stdout, "locked approved plan") || strings.Contains(e.stdout, "execute separately") || strings.Contains(e.stdout, "golem -plan") {
 			t.Errorf("denial did not stop at the preview, or handed off execution: %q", e.stdout)
 		}
-		if served857b(calls, "init") || served857b(calls, "lock-plan") || served857b(calls, "workflow-contract") {
+		if served857b(calls, "init") || served857b(calls, "init-execution") || served857b(calls, "lock-plan") || served857b(calls, "workflow-contract") {
 			t.Errorf("denial still changed AgentFlow state: calls=%v", calls)
 		}
 		if briefs, handoffs := glob857b(t, e.root, "golem-task-brief-*.json"), glob857b(t, e.root, "golem-workflow-handoff-*.json"); len(briefs)+len(handoffs) != 0 {
@@ -534,7 +534,7 @@ func TestMachineBytes857b_TrustMismatchPreRun(t *testing.T) {
 				setup: func(t *testing.T, _ string) (string, []string) {
 					root := root857b(t)
 					writeTrustDocument(t, root, "unapproved")
-					return root, []string{"-root", root, "-config", filepath.Join(root, "does-not-exist"), "-p", "hello", "-output-format", format, "-trust-project-context", required}
+					return root, []string{"-root", root, "-config", newAnswerer857b(t, nil).config(t), "-p", "hello", "-output-format", format, "-trust-project-context", required}
 				},
 				check: func(t *testing.T, e seen857b) map[string]string {
 					if !strings.Contains(e.stderr, required) || !strings.Contains(e.stderr, trustDigest857b) || !strings.Contains(e.stderr, "not injected") {
@@ -561,9 +561,10 @@ func TestMachineBytes857b_TrustMismatchPreRun(t *testing.T) {
 	}
 }
 
-// trustRecord857b is the one record both machine formats write. The digest is
-// a literal: it hashes only the document's source, base name and content, so it
-// is the same under every fresh root.
+// trustDigest857b is the digest of the unapproved AGENTS.md. It is a literal:
+// it hashes only the document's source, base name and content, so it is the
+// same under every fresh root.
 const trustDigest857b = "sha256:e94a084da5c97c9fdc61c9d48136084e31a763d44769f0b8f7c60614f3e96b1a"
 
+// trustRecord857b is the one record both machine formats write on rejection.
 const trustRecord857b = `{"schema":"golem.result.v1","status":"error","answer":null,"stopReason":null,"model":null,"error":{"code":"project_context_untrusted","message":"project context untrusted: expected sha256:0000000000000000000000000000000000000000000000000000000000000000; actual sha256:e94a084da5c97c9fdc61c9d48136084e31a763d44769f0b8f7c60614f3e96b1a (local approval required)"},"grounding":null}` + "\n"
