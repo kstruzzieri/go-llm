@@ -537,7 +537,7 @@ func TestMachineBytes857b_TrustMismatchPreRun(t *testing.T) {
 					return root, []string{"-root", root, "-config", filepath.Join(root, "does-not-exist"), "-p", "hello", "-output-format", format, "-trust-project-context", required}
 				},
 				check: func(t *testing.T, e seen857b) map[string]string {
-					if !strings.Contains(e.stderr, required) || !strings.Contains(e.stderr, trustFixtureDigest(t, e.root)) || !strings.Contains(e.stderr, "not injected") {
+					if !strings.Contains(e.stderr, required) || !strings.Contains(e.stderr, trustDigest857b) || !strings.Contains(e.stderr, "not injected") {
 						t.Errorf("run was not rejected for the digest mismatch: stderr=%q", e.stderr)
 					}
 					if format == "text" {
@@ -552,7 +552,7 @@ func TestMachineBytes857b_TrustMismatchPreRun(t *testing.T) {
 					if err := json.Unmarshal([]byte(strings.TrimSuffix(e.stdout, "\n")), &rec); err != nil || rec.Schema != "golem.result.v1" || rec.Error.Code != "project_context_untrusted" {
 						t.Errorf("stdout is not one project_context_untrusted record (%v): %q", err, e.stdout)
 					}
-					return map[string]string{trustFixtureDigest(t, e.root): "<DIGEST>"}
+					return map[string]string{}
 				},
 				wantExit: 1,
 				want:     want,
@@ -561,6 +561,9 @@ func TestMachineBytes857b_TrustMismatchPreRun(t *testing.T) {
 	}
 }
 
-// trustRecord857b is the one record both machine formats write; <DIGEST> is the
-// AGENTS.md digest each run verifies against the one it computes itself.
-const trustRecord857b = `{"schema":"golem.result.v1","status":"error","answer":null,"stopReason":null,"model":null,"error":{"code":"project_context_untrusted","message":"project context untrusted: expected sha256:0000000000000000000000000000000000000000000000000000000000000000; actual <DIGEST> (local approval required)"},"grounding":null}` + "\n"
+// trustRecord857b is the one record both machine formats write. The digest is
+// a literal: it hashes only the document's source, base name and content, so it
+// is the same under every fresh root.
+const trustDigest857b = "sha256:e94a084da5c97c9fdc61c9d48136084e31a763d44769f0b8f7c60614f3e96b1a"
+
+const trustRecord857b = `{"schema":"golem.result.v1","status":"error","answer":null,"stopReason":null,"model":null,"error":{"code":"project_context_untrusted","message":"project context untrusted: expected sha256:0000000000000000000000000000000000000000000000000000000000000000; actual sha256:e94a084da5c97c9fdc61c9d48136084e31a763d44769f0b8f7c60614f3e96b1a (local approval required)"},"grounding":null}` + "\n"
