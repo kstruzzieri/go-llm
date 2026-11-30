@@ -64,9 +64,9 @@ Consultants are declared in a JSON file, found in one of two ways:
 A file that loads but declares no consultants also leaves `/consult`
 unavailable: an empty list is nothing to consult, not a usable configuration.
 
-When at least one consultant loads, the startup banner carries a
-`consult: 1 consultant` line (`consult: 3 consultants` for more than one).
-There is no line when `/consult` is disabled.
+When at least one consultant loads, the startup details (shown with `-v`)
+carry a `consult: 1 consultant` line (`consult: 3 consultants` for more than
+one); `/status` shows it too. There is no line when `/consult` is disabled.
 
 ## `consultants.json`
 
