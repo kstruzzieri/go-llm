@@ -129,7 +129,11 @@
 // has no mutex.
 //
 // LoadOrCreateEd25519 / LoadOrCreateHMAC return created=true only to the
-// process that publishes a new identity. Callers that require a pre-existing
+// process that publishes a new identity. When a step after publication fails
+// (temp removal or the final directory sync) they still return a nil signer,
+// and the error is a *PublishedKeyError: PublishedKeyIDOf reports the new
+// key's ID, computed from the bytes just written, so the creator can announce
+// a key it must not sign with yet. Callers that require a pre-existing
 // identity must use LoadEd25519 or LoadHMAC, or treat unexpected creation as a
 // fail-closed bootstrap event. Creation requires a writable filesystem with
 // same-directory hard links and directory-sync support; unsupported
