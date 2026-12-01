@@ -4,9 +4,92 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
+
+// nonUTF8BootstrapSpec is a valid spec; each refusal case below replaces one
+// of its strings. ThinkTags is a fresh pointer per call.
+func nonUTF8BootstrapSpec() BootstrapSpec {
+	return BootstrapSpec{
+		ProviderName: "p",
+		Provider:     ProviderSpec{BaseURL: "http://localhost:1"},
+		Role:         "r",
+		Model: ModelSpec{Name: "m", Type: "dense",
+			ThinkTags: &ThinkTagsConfig{Open: "<t>", Close: "</t>"}},
+	}
+}
+
+// NewDocument renders before it validates, and rendering rewrites invalid
+// UTF-8 to U+FFFD, so every spec string, closed vocabularies included, is
+// refused up front without echoing it (#894).
+func TestNewDocumentRefusesNonUTF8(t *testing.T) {
+	cases := []struct {
+		name   string
+		code   ErrorCode
+		mutate func(*BootstrapSpec)
+	}{
+		{"provider name", CodeProviderNameInvalid, func(s *BootstrapSpec) { s.ProviderName = "SYNMARK\xff" }},
+		{"provider name with slash", CodeProviderNameInvalid, func(s *BootstrapSpec) { s.ProviderName = "a/SYNMARK\xff" }},
+		{"base_url", CodeInvalidArgument, func(s *BootstrapSpec) { s.Provider.BaseURL = "http://u:SYNMARK@localhost:1/\xff" }},
+		{"role", CodeInvalidArgument, func(s *BootstrapSpec) { s.Role = "SYNMARK\xff" }},
+		{"model name", CodeInvalidArgument, func(s *BootstrapSpec) { s.Model.Name = "SYNMARK\xff" }},
+		{"description", CodeInvalidArgument, func(s *BootstrapSpec) { s.Model.Description = "SYNMARK\x80" }},
+		{"parameters", CodeInvalidArgument, func(s *BootstrapSpec) { s.Model.Parameters = "7B\x80SYNMARK" }},
+		{"think_tags open", CodeInvalidArgument, func(s *BootstrapSpec) { s.Model.ThinkTags.Open = "<SYNMARK\xff>" }},
+		{"think_tags close", CodeInvalidArgument, func(s *BootstrapSpec) { s.Model.ThinkTags.Close = "</SYNMARK\xff>" }},
+		{"api_format", CodeInvalidArgument, func(s *BootstrapSpec) { s.Provider.APIFormat = "SYNMARK\xff" }},
+		{"type", CodeInvalidArgument, func(s *BootstrapSpec) { s.Model.Type = "SYNMARK\xff" }},
+		{"think_mode", CodeInvalidArgument, func(s *BootstrapSpec) { s.Model.ThinkMode = "SYNMARK\xff" }},
+		{"capabilities", CodeInvalidArgument, func(s *BootstrapSpec) { s.Model.Capabilities = []string{"chat", "SYNMARK\xff"} }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			spec := nonUTF8BootstrapSpec()
+			c.mutate(&spec)
+			d, err := NewDocument(spec, DocumentOptions{})
+			if d != nil {
+				t.Fatal("NewDocument returned a document for a refused spec")
+			}
+			assertDiag(t, err, c.code, SubjectNone, "")
+			if !strings.Contains(err.Error(), "not valid UTF-8") {
+				t.Fatalf("error = %q, want it to say the value is not valid UTF-8", err)
+			}
+			assertNoEcho(t, err, "SYNMARK")
+		})
+	}
+}
+
+// A genuine U+FFFD is valid UTF-8 and survives construction in every free-
+// form field. U+FFFD sits in the base_url path (url.ParseRequestURI refuses
+// it in userinfo) and inside the tags (finalize requires a leading "<").
+func TestNewDocumentKeepsGenuineReplacementChar(t *testing.T) {
+	const r = "\uFFFD"
+	spec := BootstrapSpec{
+		ProviderName: "p" + r,
+		Provider:     ProviderSpec{BaseURL: "http://localhost:1/" + r},
+		Role:         "r" + r,
+		Model: ModelSpec{Name: "m" + r, Type: "dense", Description: "d" + r, Parameters: "7B" + r,
+			ThinkTags: &ThinkTagsConfig{Open: "<t" + r + ">", Close: "</t" + r + ">"}},
+	}
+	d, err := NewDocument(spec, DocumentOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := d.Config()
+	if p, ok := cfg.Providers["p"+r]; !ok || p.BaseURL != spec.Provider.BaseURL {
+		t.Fatalf("provider p%s: present=%v base_url=%q", r, ok, p.BaseURL)
+	}
+	m, ok := cfg.Models["r"+r]
+	if !ok || m.Provider != "p"+r || m.Name != "m"+r || m.Description != "d"+r || m.Parameters != "7B"+r ||
+		m.ThinkTags == nil || *m.ThinkTags != *spec.Model.ThinkTags {
+		t.Fatalf("role r%s: present=%v got %+v", r, ok, m)
+	}
+	if cfg.Defaults["agent"] != "r"+r {
+		t.Fatalf("agent routes to %q, want r%s", cfg.Defaults["agent"], r)
+	}
+}
 
 func TestNewDocumentBootstrap(t *testing.T) {
 	spec := BootstrapSpec{

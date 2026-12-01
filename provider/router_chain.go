@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 )
 
@@ -134,6 +135,11 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 	seen := make(map[ModelKey]bool)
 	breakerCount, budgetCount := 0, 0
 	resolvedAny := false
+	// Diagnostics only (#890): budget refusals and breaker-blocked keys for
+	// the exhaustion error. They never touch seen or the counts that
+	// classify it.
+	var chainRefused, tailRefused []scoredCandidate
+	blocked := make(map[ModelKey]bool)
 	for _, profiles := range chainSteps {
 		stepSurvivors := r.scoreChainStep(ctx, profiles, req, snap)
 		for _, sc := range stepSurvivors {
@@ -147,6 +153,7 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 			seen[sc.profile.Key] = true
 			if math.IsInf(sc.bd.breakerPenalty, -1) {
 				breakerCount++
+				blocked[sc.profile.Key] = true
 				continue
 			}
 			switch sc.budget.Decision {
@@ -156,14 +163,17 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 				truncatable = append(truncatable, sc)
 			case BudgetReject:
 				budgetCount++
+				chainRefused = append(chainRefused, sc)
 				continue
 			}
 		}
 	}
 
 	if !req.StrictChain && len(tailProfiles) > 0 {
-		tail := r.scoreRecommendTail(ctx, tailProfiles, req, seen, snap)
+		tail, refused, tailBlocked := r.scoreRecommendTail(ctx, tailProfiles, req, seen, snap)
 		working = append(working, tail...)
+		tailRefused = refused
+		maps.Copy(blocked, tailBlocked)
 	}
 
 	if len(working) == 0 {
@@ -176,7 +186,8 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 			plan.Degraded = true
 			return plan, ErrBudgetAdaptationRequired
 		}
-		return nil, r.classifyChainExhaustion(resolvedAny, breakerCount, budgetCount, lookupErrs)
+		return nil, withBudgetRefusals(r.classifyChainExhaustion(resolvedAny, breakerCount, budgetCount, lookupErrs),
+			chainRefused, tailRefused, blocked)
 	}
 
 	maxFb := r.defaultOpts.maxFallbacks
@@ -359,10 +370,13 @@ func (r *Router) scoreRecommendTail(
 	req RoutingRequest,
 	seen map[ModelKey]bool,
 	snap *feedbackSnapshot,
-) []scoredCandidate {
+) (tail, refused []scoredCandidate, blocked map[ModelKey]bool) {
 	scored := r.scoreChainStep(ctx, profiles, req, snap)
 
-	tail := make([]scoredCandidate, 0, len(scored))
+	// refused and blocked are diagnostics for the exhaustion error (#890).
+	// Only a selected candidate marks its key seen: a refused snapshot must
+	// not hide a lower-scoring executable snapshot of the same key.
+	tail = make([]scoredCandidate, 0, len(scored))
 	for _, sc := range scored {
 		if seen[sc.profile.Key] {
 			continue
@@ -371,15 +385,22 @@ func (r *Router) scoreRecommendTail(
 			continue
 		}
 		if math.IsInf(sc.bd.breakerPenalty, -1) {
+			if blocked == nil {
+				blocked = make(map[ModelKey]bool)
+			}
+			blocked[sc.profile.Key] = true
 			continue
 		}
 		if sc.budget.Decision != BudgetOK {
+			if sc.budget.Decision == BudgetReject {
+				refused = append(refused, sc)
+			}
 			continue
 		}
 		seen[sc.profile.Key] = true
 		tail = append(tail, sc)
 	}
-	return tail
+	return tail, refused, blocked
 }
 
 // classifyChainExhaustion picks the most informative error when chain routing

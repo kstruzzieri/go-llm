@@ -1488,12 +1488,17 @@ func savedOptions(t *testing.T, entry map[string]json.RawMessage) map[string]any
 
 // docSnapshot is the state a refused mutation must leave unchanged. The
 // render alone cannot see a leaked fork seed for a refused role, so the
-// raw bookkeeping maps are compared directly.
+// raw bookkeeping maps are compared directly, as are the effective config
+// (expanded keys never reach the render) and the save identity.
 type docSnapshot struct {
-	authored *Config
-	render   string
-	seeds    map[string]json.RawMessage
-	drops    map[string]struct{}
+	authored      *Config
+	effective     *Config
+	render        string
+	seeds         map[string]json.RawMessage
+	drops         map[string]struct{}
+	providerDrops map[string]struct{}
+	revision      string
+	origin        Origin
 }
 
 func snapshotDoc(t *testing.T, d *Document) docSnapshot {
@@ -1505,7 +1510,11 @@ func snapshotDoc(t *testing.T, d *Document) docSnapshot {
 			seeds[k] = append(json.RawMessage(nil), v...)
 		}
 	}
-	return docSnapshot{d.authored.clone(), renderToString(t, d), seeds, maps.Clone(d.modelDrops)}
+	return docSnapshot{
+		authored: d.authored.clone(), effective: d.effective.clone(),
+		render: renderToString(t, d), seeds: seeds, drops: maps.Clone(d.modelDrops),
+		providerDrops: maps.Clone(d.providerDrops), revision: d.revision, origin: d.origin,
+	}
 }
 
 // loadPendingDoc loads roleIntentFixture with unsaved raw bookkeeping in
@@ -1540,9 +1549,12 @@ func renderedFields(t *testing.T, d *Document, role string) map[string]json.RawM
 
 func (s docSnapshot) assertUnchanged(t *testing.T, d *Document) {
 	t.Helper()
-	if !reflect.DeepEqual(s.authored, d.authored) || s.render != renderToString(t, d) ||
-		!reflect.DeepEqual(s.seeds, d.modelRawSeeds) || !reflect.DeepEqual(s.drops, d.modelDrops) {
-		t.Fatal("refused mutation changed authored, rendered or raw bookkeeping state")
+	if !reflect.DeepEqual(s.authored, d.authored) || !reflect.DeepEqual(s.effective, d.effective) ||
+		s.render != renderToString(t, d) ||
+		!reflect.DeepEqual(s.seeds, d.modelRawSeeds) || !reflect.DeepEqual(s.drops, d.modelDrops) ||
+		!reflect.DeepEqual(s.providerDrops, d.providerDrops) ||
+		s.revision != d.revision || !reflect.DeepEqual(s.origin, d.origin) {
+		t.Fatal("refused mutation changed authored, effective, rendered, raw bookkeeping or save identity state")
 	}
 }
 

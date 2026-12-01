@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"unicode/utf8"
 )
 
 // ErrDurabilityUncertain marks a save whose bytes ARE published (rename or
@@ -311,13 +312,56 @@ func mergeNode(raw, auth json.RawMessage, n *schemaNode) (json.RawMessage, error
 	}
 }
 
+// checkAuthoredUTF8 refuses an authored configuration holding a string that
+// is not valid UTF-8: json.Marshal would save U+FFFD in its place, and a
+// rewritten name could collapse onto an existing entry. Loaded files decode
+// to valid UTF-8 and the setters and NewDocument refuse such strings up
+// front, so this fires only if a future path bypasses them. The error never
+// names the field or value.
+func checkAuthoredUTF8(a *Config) error {
+	if a == nil {
+		return nil
+	}
+	valid := func(vs ...string) bool {
+		for _, v := range vs {
+			if !utf8.ValidString(v) {
+				return false
+			}
+		}
+		return true
+	}
+	ok := true
+	for name, p := range a.Providers {
+		ok = ok && valid(name, p.BaseURL, p.APIKey, p.APIFormat, p.CacheAffinity)
+	}
+	for role, m := range a.Models {
+		ok = ok && valid(role, m.Name, m.Provider, m.Description, m.Type, m.Parameters, m.ThinkMode) &&
+			valid(m.Capabilities...) && valid(m.Fallbacks...)
+		if m.ThinkTags != nil {
+			ok = ok && valid(m.ThinkTags.Open, m.ThinkTags.Close)
+		}
+	}
+	for useCase, role := range a.Defaults {
+		ok = ok && valid(useCase, role)
+	}
+	if ok {
+		return nil
+	}
+	return diagWrap(CodeRenderError, SubjectNone, "",
+		errors.New("config: render: authored configuration contains invalid UTF-8"))
+}
+
 // renderCanonical merges authored onto raw under the shared schema and
 // emits the canonical form: MarshalIndent(2) + trailing newline, so repeated
 // calls are byte-identical. Known schema fields mirror the authored struct
 // (cleared = deleted); unknown fields survive at top, entry, and nested
 // levels; ${ENV} api_key literals never expand. rawBytes may be []byte("{}")
-// for from-scratch documents.
+// for from-scratch documents. An authored string that is not valid UTF-8
+// fails closed (checkAuthoredUTF8) instead of being saved rewritten.
 func renderCanonical(rawBytes []byte, authored *Config) ([]byte, error) {
+	if err := checkAuthoredUTF8(authored); err != nil {
+		return nil, err
+	}
 	authBytes, err := json.Marshal(authored)
 	if err != nil {
 		return nil, diagWrap(CodeRenderError, SubjectNone, "", fmt.Errorf("config: render marshal: %w", err))

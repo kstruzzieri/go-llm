@@ -203,7 +203,8 @@ func (d *Document) Config() *Config {
 
 // clone deep-copies field by field. A JSON round trip would rewrite bytes
 // that are not UTF-8 to U+FFFD, and an api_key expanded from the
-// environment, or any name set through the API, can hold such bytes. Struct
+// environment, or a Config built in Go, can hold such bytes (Document
+// setters refuse them up front). Struct
 // assignment copies every value field, exported or not; each map, slice
 // and pointer is copied here by hand (TestConfigCloneIsByteExactAndSharesNothing
 // fails for one that is not). Expansion is NOT re-triggered: it lives in

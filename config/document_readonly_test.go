@@ -187,6 +187,16 @@ func TestReadOnlyGatesExistingMutatorsAndEverySave(t *testing.T) {
 		{"RemoveProvider", func(d *Document) error { return d.RemoveProvider("p") }},
 		{"SetProviderAPIKey", func(d *Document) error { return d.SetProviderAPIKey("p", "k") }},
 		{"SetProviderAPIKey-empty", func(d *Document) error { return d.SetProviderAPIKey("p", "") }},
+		// The read-only refusal wins over the UTF-8 refusal (#894).
+		{"AddProvider-non-UTF-8-name", func(d *Document) error { return d.AddProvider("q\xff", ProviderSpec{BaseURL: "http://h"}) }},
+		{"AddProvider-non-UTF-8-base-url", func(d *Document) error {
+			return d.AddProvider("q", ProviderSpec{BaseURL: "http://h/\xff"})
+		}},
+		{"UpdateProvider-non-UTF-8-base-url", func(d *Document) error {
+			return d.UpdateProvider("p", ProviderSpec{BaseURL: "http://h/\xff"})
+		}},
+		{"SetProviderAPIKey-non-UTF-8", func(d *Document) error { return d.SetProviderAPIKey("p", "k\xff") }},
+		{"BindUseCase-non-UTF-8", func(d *Document) error { return d.BindUseCase("chat\xff", "agent") }},
 		{"ClearProviderAPIKey", func(d *Document) error { return d.ClearProviderAPIKey("p") }},
 		{"AddRoleModel", func(d *Document) error {
 			return d.AddRoleModel("x", facts, SetRoleModelOpts{ConfirmUnknown: true})
