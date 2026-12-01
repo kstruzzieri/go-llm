@@ -141,6 +141,20 @@ type SetRoleModelResult struct {
 	Verdict      provider.CapVerdict
 }
 
+// refuseNonUTF8 refuses a caller string that is not valid UTF-8: the saved
+// file is JSON, and encoding rewrites such bytes to U+FFFD, so the value
+// would be saved differently from what was passed, and a name could collide
+// with an existing U+FFFD entry. op and field are fixed labels, never
+// caller values, so the error cannot echo what was refused; the subject is
+// SubjectNone because diagWrap would repair it to U+FFFD, which can name a
+// different, real entry.
+func refuseNonUTF8(code ErrorCode, op, field, value string) error {
+	if utf8.ValidString(value) {
+		return nil
+	}
+	return diagWrap(code, SubjectNone, "", fmt.Errorf("config: %s: %s is not valid UTF-8", op, field))
+}
+
 // validateRoleFacts applies the shared facts argument checks. op names the
 // calling operation for pinned message compatibility.
 func validateRoleFacts(op, role string, facts ModelFacts) error {
@@ -482,6 +496,9 @@ func sortedStringKeys[V any](m map[string]V) []string {
 
 // BindUseCase points a use case at an EXISTING role (edits defaults). Role
 // existence is checked explicitly; chain validity rides the finalize gate.
+// A use case that is not valid UTF-8 is refused with CodeInvalidArgument,
+// without echoing it: saving would rewrite it, possibly onto an existing
+// binding.
 func (d *Document) BindUseCase(useCase, role string) error {
 	return d.mutate(func(a *Config) error {
 		// Inside the closure so the central read-only gate wins for invalid
@@ -489,6 +506,9 @@ func (d *Document) BindUseCase(useCase, role string) error {
 		if useCase == "" || role == "" {
 			return diagWrap(CodeInvalidArgument, SubjectNone, "",
 				fmt.Errorf("config: bind use case: empty use case or role"))
+		}
+		if err := refuseNonUTF8(CodeInvalidArgument, "bind use case", "use case", useCase); err != nil {
+			return err
 		}
 		if _, ok := a.Models[role]; !ok {
 			return diagWrap(CodeRoleNotFound, SubjectRole, role,

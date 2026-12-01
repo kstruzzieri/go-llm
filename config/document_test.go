@@ -345,61 +345,212 @@ func TestDocumentConfigKeepsNonUTF8EnvKeyBytes(t *testing.T) {
 	}
 }
 
-// mutate clones the authored view before the edit and again to derive the
-// effective view, so a literal key set through the API must keep its bytes
-// through both, and through a later unrelated mutation.
-func TestSetProviderAPIKeyKeepsNonUTF8Bytes(t *testing.T) {
-	const key = "syn-literal-\xff\xfe-key" // synthetic
-	raw, _ := json.Marshal(validBaseConfigMap())
-	d, err := ParseDocument(raw, Origin{Source: OriginExplicit}, DocumentOptions{})
-	if err != nil {
-		t.Fatal(err)
+// assertNoEcho fails unless err is a refusal whose message and diagnostic
+// subject both omit marker, so a refused value cannot leak through either
+// channel, whether quoted, escaped or repaired to U+FFFD.
+func assertNoEcho(t *testing.T, err error, marker string) {
+	t.Helper()
+	if marker == "" {
+		t.Fatal("assertNoEcho: an empty marker matches every error")
 	}
-	if err := d.SetProviderAPIKey("p", key); err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("assertNoEcho: want a refusal, got nil")
 	}
-	if d.Config().Providers["p"].APIKey != key {
-		t.Fatal("SetProviderAPIKey: effective api_key bytes rewritten")
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("error echoes the refused value: %q", err)
 	}
-	if err := d.UpdateProvider("p", ProviderSpec{BaseURL: "http://localhost:4321"}); err != nil {
-		t.Fatal(err)
-	}
-	if d.Config().Providers["p"].APIKey != key {
-		t.Fatal("later mutation rewrote the api_key bytes")
+	if d, ok := DiagnosticOf(err); ok && strings.Contains(d.Subject, marker) {
+		t.Fatalf("diagnostic subject echoes the refused value: %q", d.Subject)
 	}
 }
 
-// AddProvider and BindUseCase accept names that are not valid UTF-8. Each
-// edit copies the document, so such a name must survive the copies: it shows
-// in Config() as given, and the next edit can still find it by that name.
-func TestNonUTF8NamesStayAddressableAcrossEdits(t *testing.T) {
-	const prov, useCase = "syn\xffprov", "syn\xffcase"
-	raw, _ := json.Marshal(validBaseConfigMap())
-	d, err := ParseDocument(raw, Origin{Source: OriginExplicit}, DocumentOptions{})
+// p� and chat� decode to genuine U+FFFD names (valid UTF-8; ASCII
+// escapes here keep tool-call serializers from stripping literal U+FFFD);
+// "fast" gives BindUseCase a distinct target from chat�'s "agent" so
+// route clobbering is observable; "gone" and "spare" plus a fork of "agent"
+// let setup populate providerDrops, modelDrops and modelRawSeeds together.
+const nonUTF8Fixture = `{
+  "providers": {
+    "p": {"base_url": "http://localhost:1234"},
+    "p�": {"base_url": "http://localhost:1", "api_format": "openai-compat",
+      "api_key": "syn-old-test", "cache_affinity": "openai"},
+    "gone": {"base_url": "http://localhost:3"}
+  },
+  "models": {
+    "agent": {"name": "m", "type": "dense", "provider": "p", "future_role_field": true},
+    "fast": {"name": "m2", "type": "dense", "provider": "p"},
+    "spare": {"name": "m3", "type": "dense", "provider": "p"}
+  },
+  "defaults": {"agent": "agent", "chat�": "agent"}
+}`
+
+// loadAllPendingNonUTF8Doc loads nonUTF8Fixture with unsaved bookkeeping in
+// all three raw maps (a provider tombstone, a fork seed, a role tombstone),
+// so a refusal that resets any of them fails the unchanged-state check.
+func loadAllPendingNonUTF8Doc(t *testing.T) *Document {
+	t.Helper()
+	d := loadTestDoc(t, nonUTF8Fixture)
+	if err := d.RemoveProvider("gone"); err != nil {
+		t.Fatal(err)
+	}
+	facts := ModelFacts{Key: provider.ModelKey{Provider: "p", Model: "m4"}, Type: "dense"}
+	if err := d.ForkRoleModel("agent", "agent-fork", facts,
+		ForkRoleModelOpts{SetRoleModelOpts: SetRoleModelOpts{ConfirmUnknown: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RemoveRole("spare"); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.providerDrops) == 0 || len(d.modelDrops) == 0 || len(d.modelRawSeeds) == 0 {
+		t.Fatalf("setup: want pending provider drops, model drops and seeds, got %d, %d and %d",
+			len(d.providerDrops), len(d.modelDrops), len(d.modelRawSeeds))
+	}
+	return d
+}
+
+// A string that is not valid UTF-8 would be saved with U+FFFD in place of
+// the bad bytes, so the provider and binding setters refuse it up front,
+// without echoing it and with the document unchanged (#894).
+func TestProviderSettersRefuseNonUTF8(t *testing.T) {
+	spec := ProviderSpec{BaseURL: "http://localhost:2", APIFormat: "openai-compat"}
+	const leakyURL = "http://u:SYNMARK@localhost:2/\xff"
+	cases := []struct {
+		name      string
+		code      ErrorCode
+		hasMarker bool
+		run       func(*Document) error
+	}{
+		{"add provider name collides with p�", CodeProviderNameInvalid, false,
+			func(d *Document) error { return d.AddProvider("p\xff", spec) }},
+		{"add provider name", CodeProviderNameInvalid, true,
+			func(d *Document) error { return d.AddProvider("SYNMARK\xff", spec) }},
+		{"add provider name with slash", CodeProviderNameInvalid, true,
+			func(d *Document) error { return d.AddProvider("a/SYNMARK\xff", spec) }},
+		{"add provider base_url", CodeInvalidArgument, true,
+			func(d *Document) error { return d.AddProvider("q", ProviderSpec{BaseURL: leakyURL}) }},
+		{"update provider base_url", CodeInvalidArgument, true,
+			func(d *Document) error { return d.UpdateProvider("p", ProviderSpec{BaseURL: leakyURL}) }},
+		{"update missing provider base_url", CodeInvalidArgument, true,
+			func(d *Document) error { return d.UpdateProvider("missing", ProviderSpec{BaseURL: leakyURL}) }},
+		{"set api key literal", CodeInvalidArgument, true,
+			func(d *Document) error { return d.SetProviderAPIKey("p", "syn-SYNMARK-\xff\xfe-key") }},
+		{"set api key on missing provider", CodeInvalidArgument, true,
+			func(d *Document) error { return d.SetProviderAPIKey("missing", "syn-SYNMARK-\xff") }},
+		{"bind use case collides with chat�", CodeInvalidArgument, false,
+			func(d *Document) error { return d.BindUseCase("chat\xff", "fast") }},
+		{"bind use case", CodeInvalidArgument, true,
+			func(d *Document) error { return d.BindUseCase("SYNMARK\xff", "fast") }},
+		{"bind use case, missing role", CodeInvalidArgument, true,
+			func(d *Document) error { return d.BindUseCase("SYNMARK\xff", "missing") }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := loadAllPendingNonUTF8Doc(t)
+			before := snapshotDoc(t, d)
+			err := c.run(d)
+			assertDiag(t, err, c.code, SubjectNone, "")
+			if !strings.Contains(err.Error(), "not valid UTF-8") {
+				t.Fatalf("error = %q, want it to say the value is not valid UTF-8", err)
+			}
+			if c.hasMarker {
+				assertNoEcho(t, err, "SYNMARK")
+			}
+			before.assertUnchanged(t, d)
+		})
+	}
+}
+
+// Before #894, AddProvider("p\xff") was saved as "p�" and replaced the
+// existing provider of that name, erasing its api_key and cache_affinity;
+// BindUseCase("chat\xff") likewise rerouted "chat�". Refused, the save
+// keeps both, and the genuine U+FFFD names stay usable.
+func TestAddProviderNonUTF8KeepsExistingProviderOnSave(t *testing.T) {
+	path := writeTempConfig(t, nonUTF8Fixture)
+	d, err := LoadDocument(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec := ProviderSpec{BaseURL: "http://127.0.0.1:9", APIFormat: "openai-compat"}
-	if err := d.AddProvider(prov, spec); err != nil {
+	spec := ProviderSpec{BaseURL: "http://localhost:2", APIFormat: "openai-compat"}
+	if err := d.AddProvider("p\xff", spec); err == nil {
+		t.Error(`AddProvider("p\xff") accepted`)
+	}
+	if err := d.BindUseCase("chat\xff", "fast"); err == nil {
+		t.Error(`BindUseCase("chat\xff") accepted`)
+	}
+	if err := d.SaveReplace(path, d.Revision()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := d.Config().Providers[prov]; !ok {
-		t.Error("Config() lists the provider under a rewritten name")
-	}
-	if err := d.UpdateProvider(prov, spec); err != nil {
-		t.Errorf("UpdateProvider by its own name: %v", err)
-	}
-	if err := d.RemoveProvider(prov); err != nil {
-		t.Errorf("RemoveProvider by its own name: %v", err)
-	}
-	if err := d.BindUseCase(useCase, "agent"); err != nil {
+	re, err := LoadDocument(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Config().Defaults[useCase] != "agent" {
-		t.Error("Config() lists the use case under a rewritten name")
+	cfg := re.Config()
+	got, ok := cfg.Providers["p�"]
+	if !ok || got.APIKey != "syn-old-test" || got.CacheAffinity != "openai" || got.BaseURL != "http://localhost:1" {
+		t.Fatalf("saved p� lost fields: present=%v key kept=%v affinity=%q base_url=%q",
+			ok, got.APIKey == "syn-old-test", got.CacheAffinity, got.BaseURL)
 	}
-	if err := d.UnbindUseCase(useCase); err != nil {
-		t.Errorf("UnbindUseCase by its own name: %v", err)
+	if cfg.Defaults["chat�"] != "agent" {
+		t.Fatalf("saved chat� routes to %q, want agent", cfg.Defaults["chat�"])
+	}
+	assertDiag(t, re.AddProvider("p�", spec), CodeProviderExists, SubjectProvider, "p�")
+	if err := re.BindUseCase("chat�", "fast"); err != nil {
+		t.Fatalf("BindUseCase on a genuine U+FFFD name: %v", err)
+	}
+	if got := re.Config().Defaults["chat�"]; got != "fast" {
+		t.Fatalf("chat� routes to %q after rebinding, want fast", got)
+	}
+	assertNoEcho(t, re.AddProvider("SYNMARK\xff", spec), "�")
+}
+
+// The check applies to the api_key as passed: a ${NAME} reference followed
+// by a stray byte is refused before the environment is read, while a plain
+// reference whose environment value is not UTF-8 keeps its exact bytes.
+func TestSetProviderAPIKeyChecksValueAsPassed(t *testing.T) {
+	const envVal = "syn-env-\xff\xfe-value" // synthetic
+	calls := 0
+	lookup := func(name string) (string, bool) {
+		calls++
+		if name == "SYN" {
+			return envVal, true
+		}
+		return "", false
+	}
+	raw, _ := json.Marshal(validBaseConfigMap())
+	d, err := ParseDocument(raw, Origin{Source: OriginExplicit}, DocumentOptions{LookupEnv: lookup})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls = 0
+	before := snapshotDoc(t, d)
+	err = d.SetProviderAPIKey("p", "${SYN}\xff")
+	assertDiag(t, err, CodeInvalidArgument, SubjectNone, "")
+	if !strings.Contains(err.Error(), "not valid UTF-8") {
+		t.Fatalf("error = %q, want it to say the value is not valid UTF-8", err)
+	}
+	assertNoEcho(t, err, "SYN")
+	if calls != 0 {
+		t.Fatalf("LookupEnv called %d times; want the refusal before any lookup", calls)
+	}
+	before.assertUnchanged(t, d)
+
+	if err := d.SetProviderAPIKey("p", "${SYN}"); err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 {
+		t.Fatal("the ${SYN} reference was not resolved through LookupEnv")
+	}
+	cfg := d.Config()
+	if cfg.Providers["p"].APIKey != envVal {
+		t.Fatal("expanded api_key bytes were rewritten")
+	}
+	wantMatch(t, "SecretMatcher", cfg.SecretMatcher(), true, envVal)
+	if got := cfg.APIKeyRefNames("p"); !slices.Equal(got, []string{"SYN"}) {
+		t.Fatalf("APIKeyRefNames = %v, want [SYN]", got)
+	}
+	if out := renderToString(t, d); !strings.Contains(out, `"${SYN}"`) || strings.Contains(out, "syn-env-") {
+		t.Fatal("render must hold the ${SYN} template and never the expanded value")
 	}
 }
 
