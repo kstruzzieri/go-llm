@@ -10,9 +10,12 @@ import (
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
-// statusQualifier heads /status's needs attention: its problems were recorded
-// at startup, its chain entries at the selection's last check.
-const statusQualifier = "at startup, and the model chain at its last check"
+// statusQualifier heads /status's needs attention with when each kind of
+// entry was found: the other problems at startup; the chain entries, and the
+// safe-fallback ceiling that follows the selection they checked, at the
+// selection's last check; recipe name clashes now, from the last successful
+// /recipes reload or startup's scan.
+const statusQualifier = "at startup, the model chain at its last check, and recipe names now"
 
 // handleStatus implements /status (#857 spec section 12): the startup view
 // redrawn on stdout from the session's current state, styled by the file

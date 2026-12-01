@@ -27,7 +27,7 @@ import (
 const (
 	statusHelpLine = "  /status        show destinations, guards, permissions and the model chain\n"
 	hintText       = "/status shows destinations, guards, permissions and the model chain"
-	qualifierText  = "at startup, and the model chain at its last check"
+	qualifierText  = "at startup, the model chain at its last check, and recipe names now"
 )
 
 func statusOut(t *testing.T, sess *replSession) string {
@@ -812,8 +812,8 @@ func TestStatusGitAndProjectContext(t *testing.T) {
 }
 
 // A repaired collision leaves needs attention after /recipes reload, an
-// unchanged one stays, a failed reload keeps the set, and a recipe named
-// status is a collision.
+// unchanged one stays, one the reload found is added, a failed reload keeps
+// the set, and a recipe named status is a collision.
 func TestStatusRecipeCollisions(t *testing.T) {
 	spacingEnv(t)
 	dir := filepath.Join(t.TempDir(), "commands")
@@ -834,11 +834,17 @@ func TestStatusRecipeCollisions(t *testing.T) {
 	if out := attentionOf(live.cmd("/status")); !strings.HasPrefix(out, "── 2 need attention") || !strings.Contains(out, statusClash) || !strings.Contains(out, helpClash) {
 		t.Fatalf("setup: collisions:\n%s", out)
 	}
+	// One clash repaired and a new one added: the reload's set is listed,
+	// under the qualifier that says recipe names are current.
 	r.Name = "helper"
 	writeRecipe(t, dir, "help.recipe.json", r)
+	r.Name = "new"
+	writeRecipe(t, dir, "new.recipe.json", r)
 	live.cmd("/recipes reload")
-	if out := attentionOf(live.cmd("/status")); !strings.HasPrefix(out, "── 1 needs attention") || !strings.Contains(out, statusClash) || strings.Contains(out, helpClash) {
-		t.Errorf("after the repair and a reload:\n%s", out)
+	const newClash = "recipe /new clashes with a built-in command"
+	if out := attentionOf(live.cmd("/status")); !strings.HasPrefix(out, "── 2 need attention") || !strings.Contains(out, "\n"+qualifierText+"\n") ||
+		!strings.Contains(out, statusClash) || !strings.Contains(out, newClash) || strings.Contains(out, helpClash) {
+		t.Errorf("after the repair, a new clash and a reload:\n%s", out)
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
@@ -849,7 +855,7 @@ func TestStatusRecipeCollisions(t *testing.T) {
 	if got := live.cmd("/recipes reload"); !strings.Contains(got, "reload failed") {
 		t.Fatalf("setup: the reload did not fail: %q", got)
 	}
-	if out := attentionOf(live.cmd("/status")); !strings.HasPrefix(out, "── 1 needs attention") || !strings.Contains(out, statusClash) {
+	if out := attentionOf(live.cmd("/status")); !strings.HasPrefix(out, "── 2 need attention") || !strings.Contains(out, statusClash) || !strings.Contains(out, newClash) {
 		t.Errorf("a failed reload changed the set:\n%s", out)
 	}
 	live.close()
