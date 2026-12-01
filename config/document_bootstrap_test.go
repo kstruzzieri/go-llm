@@ -65,7 +65,7 @@ func TestNewDocumentRefusesNonUTF8(t *testing.T) {
 // form field. U+FFFD sits in the base_url path (url.ParseRequestURI refuses
 // it in userinfo) and inside the tags (finalize requires a leading "<").
 func TestNewDocumentKeepsGenuineReplacementChar(t *testing.T) {
-	const r = "�"
+	const r = "\uFFFD"
 	spec := BootstrapSpec{
 		ProviderName: "p" + r,
 		Provider:     ProviderSpec{BaseURL: "http://localhost:1/" + r},

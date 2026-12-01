@@ -912,25 +912,32 @@ func utf8JoinPath(path, name string) string {
 // authoredStringPaths lists, by type, every place a Config holds a string
 // that rendering encodes: string fields, slice elements and map keys and
 // values, through pointers and nested structs. Unexported fields (resolved,
-// ModelPrice.problem) are never rendered and are skipped.
-func authoredStringPaths(typ reflect.Type, path string) []string {
+// ModelPrice.problem) are never rendered and are skipped. Any other kind
+// (an array, an interface) fails the test: setNthAuthoredString cannot
+// reach strings inside it, so it must be classified first.
+func authoredStringPaths(t *testing.T, typ reflect.Type, path string) []string {
+	t.Helper()
 	switch typ.Kind() {
 	case reflect.String:
 		return []string{path}
 	case reflect.Pointer:
-		return authoredStringPaths(typ.Elem(), path)
+		return authoredStringPaths(t, typ.Elem(), path)
 	case reflect.Slice:
-		return authoredStringPaths(typ.Elem(), path+"[]")
+		return authoredStringPaths(t, typ.Elem(), path+"[]")
 	case reflect.Map:
-		return append(authoredStringPaths(typ.Key(), path+"{key}"), authoredStringPaths(typ.Elem(), path+"{}")...)
+		return append(authoredStringPaths(t, typ.Key(), path+"{key}"), authoredStringPaths(t, typ.Elem(), path+"{}")...)
 	case reflect.Struct:
 		var out []string
 		for i := range typ.NumField() {
 			if f := typ.Field(i); f.IsExported() {
-				out = append(out, authoredStringPaths(f.Type, utf8JoinPath(path, f.Name))...)
+				out = append(out, authoredStringPaths(t, f.Type, utf8JoinPath(path, f.Name))...)
 			}
 		}
 		return out
+	}
+	if !isScalarKind(typ.Kind()) {
+		t.Fatalf("unclassified Config field kind %s at %s: teach authoredStringPaths, setNthAuthoredString "+
+			"and checkAuthoredUTF8 about it", typ.Kind(), path)
 	}
 	return nil
 }
@@ -1022,7 +1029,7 @@ func TestRenderCanonicalRefusesNonUTF8Authored(t *testing.T) {
 			assertNoEcho(t, err, "SYNMARK")
 		})
 	}
-	want := authoredStringPaths(reflect.TypeOf(Config{}), "")
+	want := authoredStringPaths(t, reflect.TypeOf(Config{}), "")
 	slices.Sort(got)
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
@@ -1040,7 +1047,7 @@ func TestRenderCanonicalRefusesNonUTF8Authored(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Simulates a setter that skipped its check: saved, "p\xff" would
-		// become "p�" and replace the existing provider of that name.
+		// become "p\uFFFD" and replace the existing provider of that name.
 		d.authored.Providers["p\xff"] = ProviderConfig{BaseURL: "http://localhost:9"}
 		assertDiag(t, d.SaveReplace(path, d.Revision()), CodeRenderError, SubjectNone, "")
 		after, err := os.ReadFile(path)

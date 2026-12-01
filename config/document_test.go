@@ -364,15 +364,15 @@ func assertNoEcho(t *testing.T, err error, marker string) {
 	}
 }
 
-// p� and chat� decode to genuine U+FFFD names (valid UTF-8; ASCII
+// p\uFFFD and chat\uFFFD decode to genuine U+FFFD names (valid UTF-8; ASCII
 // escapes here keep tool-call serializers from stripping literal U+FFFD);
-// "fast" gives BindUseCase a distinct target from chat�'s "agent" so
+// "fast" gives BindUseCase a distinct target from chat\uFFFD's "agent" so
 // route clobbering is observable; "gone" and "spare" plus a fork of "agent"
 // let setup populate providerDrops, modelDrops and modelRawSeeds together.
 const nonUTF8Fixture = `{
   "providers": {
     "p": {"base_url": "http://localhost:1234"},
-    "p�": {"base_url": "http://localhost:1", "api_format": "openai-compat",
+    "p\uFFFD": {"base_url": "http://localhost:1", "api_format": "openai-compat",
       "api_key": "syn-old-test", "cache_affinity": "openai"},
     "gone": {"base_url": "http://localhost:3"}
   },
@@ -381,7 +381,7 @@ const nonUTF8Fixture = `{
     "fast": {"name": "m2", "type": "dense", "provider": "p"},
     "spare": {"name": "m3", "type": "dense", "provider": "p"}
   },
-  "defaults": {"agent": "agent", "chat�": "agent"}
+  "defaults": {"agent": "agent", "chat\uFFFD": "agent"}
 }`
 
 // loadAllPendingNonUTF8Doc loads nonUTF8Fixture with unsaved bookkeeping in
@@ -420,7 +420,7 @@ func TestProviderSettersRefuseNonUTF8(t *testing.T) {
 		hasMarker bool
 		run       func(*Document) error
 	}{
-		{"add provider name collides with p�", CodeProviderNameInvalid, false,
+		{"add provider name collides with p\uFFFD", CodeProviderNameInvalid, false,
 			func(d *Document) error { return d.AddProvider("p\xff", spec) }},
 		{"add provider name", CodeProviderNameInvalid, true,
 			func(d *Document) error { return d.AddProvider("SYNMARK\xff", spec) }},
@@ -428,15 +428,17 @@ func TestProviderSettersRefuseNonUTF8(t *testing.T) {
 			func(d *Document) error { return d.AddProvider("a/SYNMARK\xff", spec) }},
 		{"add provider base_url", CodeInvalidArgument, true,
 			func(d *Document) error { return d.AddProvider("q", ProviderSpec{BaseURL: leakyURL}) }},
+		// The refused edits target p\uFFFD, which holds a key and a
+		// cache_affinity, so a refusal that disturbs the target shows.
 		{"update provider base_url", CodeInvalidArgument, true,
-			func(d *Document) error { return d.UpdateProvider("p", ProviderSpec{BaseURL: leakyURL}) }},
+			func(d *Document) error { return d.UpdateProvider("p\uFFFD", ProviderSpec{BaseURL: leakyURL}) }},
 		{"update missing provider base_url", CodeInvalidArgument, true,
 			func(d *Document) error { return d.UpdateProvider("missing", ProviderSpec{BaseURL: leakyURL}) }},
 		{"set api key literal", CodeInvalidArgument, true,
-			func(d *Document) error { return d.SetProviderAPIKey("p", "syn-SYNMARK-\xff\xfe-key") }},
+			func(d *Document) error { return d.SetProviderAPIKey("p\uFFFD", "syn-SYNMARK-\xff\xfe-key") }},
 		{"set api key on missing provider", CodeInvalidArgument, true,
 			func(d *Document) error { return d.SetProviderAPIKey("missing", "syn-SYNMARK-\xff") }},
-		{"bind use case collides with chat�", CodeInvalidArgument, false,
+		{"bind use case collides with chat\uFFFD", CodeInvalidArgument, false,
 			func(d *Document) error { return d.BindUseCase("chat\xff", "fast") }},
 		{"bind use case", CodeInvalidArgument, true,
 			func(d *Document) error { return d.BindUseCase("SYNMARK\xff", "fast") }},
@@ -460,9 +462,9 @@ func TestProviderSettersRefuseNonUTF8(t *testing.T) {
 	}
 }
 
-// Before #894, AddProvider("p\xff") was saved as "p�" and replaced the
+// Before #894, AddProvider("p\xff") was saved as "p\uFFFD" and replaced the
 // existing provider of that name, erasing its api_key and cache_affinity;
-// BindUseCase("chat\xff") likewise rerouted "chat�". Refused, the save
+// BindUseCase("chat\xff") likewise rerouted "chat\uFFFD". Refused, the save
 // keeps both, and the genuine U+FFFD names stay usable.
 func TestAddProviderNonUTF8KeepsExistingProviderOnSave(t *testing.T) {
 	path := writeTempConfig(t, nonUTF8Fixture)
@@ -485,22 +487,22 @@ func TestAddProviderNonUTF8KeepsExistingProviderOnSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := re.Config()
-	got, ok := cfg.Providers["p�"]
+	got, ok := cfg.Providers["p\uFFFD"]
 	if !ok || got.APIKey != "syn-old-test" || got.CacheAffinity != "openai" || got.BaseURL != "http://localhost:1" {
-		t.Fatalf("saved p� lost fields: present=%v key kept=%v affinity=%q base_url=%q",
+		t.Fatalf("saved p\uFFFD lost fields: present=%v key kept=%v affinity=%q base_url=%q",
 			ok, got.APIKey == "syn-old-test", got.CacheAffinity, got.BaseURL)
 	}
-	if cfg.Defaults["chat�"] != "agent" {
-		t.Fatalf("saved chat� routes to %q, want agent", cfg.Defaults["chat�"])
+	if cfg.Defaults["chat\uFFFD"] != "agent" {
+		t.Fatalf("saved chat\uFFFD routes to %q, want agent", cfg.Defaults["chat\uFFFD"])
 	}
-	assertDiag(t, re.AddProvider("p�", spec), CodeProviderExists, SubjectProvider, "p�")
-	if err := re.BindUseCase("chat�", "fast"); err != nil {
+	assertDiag(t, re.AddProvider("p\uFFFD", spec), CodeProviderExists, SubjectProvider, "p\uFFFD")
+	if err := re.BindUseCase("chat\uFFFD", "fast"); err != nil {
 		t.Fatalf("BindUseCase on a genuine U+FFFD name: %v", err)
 	}
-	if got := re.Config().Defaults["chat�"]; got != "fast" {
-		t.Fatalf("chat� routes to %q after rebinding, want fast", got)
+	if got := re.Config().Defaults["chat\uFFFD"]; got != "fast" {
+		t.Fatalf("chat\uFFFD routes to %q after rebinding, want fast", got)
 	}
-	assertNoEcho(t, re.AddProvider("SYNMARK\xff", spec), "�")
+	assertNoEcho(t, re.AddProvider("SYNMARK\xff", spec), "\uFFFD")
 }
 
 // The check applies to the api_key as passed: a ${NAME} reference followed

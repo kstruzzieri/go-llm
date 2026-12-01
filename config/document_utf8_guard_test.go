@@ -255,7 +255,7 @@ func maps2Keys(m map[string]bool) []string {
 // echoing it, or it is accepted and survives a save and reload byte for
 // byte. There is no third outcome where a value is saved rewritten.
 func FuzzDocumentSettersUTF8Dichotomy(f *testing.F) {
-	for _, s := range []string{"", "ascii", "unicodé", "\U0001F701", "p�", "\x80", "\xff",
+	for _, s := range []string{"", "ascii", "unicod\u00e9", "\U0001F701", "p\uFFFD", "\x80", "\xff",
 		"\xc0\x80", "\xed\xa0\x80", "\xf0\x9f\x9c", "SYNMARK\xff", "a/SYNMARK\xff", "${SYN}\xff",
 		"http://u:SYNMARK@localhost:1/\xff"} {
 		f.Add(s)
