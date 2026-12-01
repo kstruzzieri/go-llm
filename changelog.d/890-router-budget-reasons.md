@@ -1,0 +1,3 @@
+### Fixed — Routing exhaustion reports per-model budget reasons (#890)
+
+When routing fails and some models were refused for the request's token budget, the error now names each refused model and why, for example `"opencode/kimi-k2.7-code": model has no context window configured`, instead of a bare `router: budget exceeded`. The detail is appended to the error the router already returned, so the message prefix, `errors.Is` checks, the compat HTTP status and the headless machine code are unchanged. Model names are escaped to printable ASCII and long ones are shortened. Models from outside a configured chain are listed five at most, and the whole detail stays under 4 KiB; whatever is left out is counted, as are models a circuit breaker blocked.
