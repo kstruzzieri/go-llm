@@ -99,9 +99,13 @@ func projectContextStatus(sess *replSession) string {
 }
 
 // retrieveStatus is the retrieve row: the mounted wrapper's state and reader
-// read together, never its stored message; off when none is mounted.
+// read together, never its stored message. With none mounted it is
+// unavailable when an explicit -rag-db was tried and did not open, else off.
 func retrieveStatus(sess *replSession) string {
 	if sess.retrieval == nil {
+		if sess.retrievalExplicit {
+			return "retrieve: unavailable (explicit -rag-db)"
+		}
 		return "retrieve: off"
 	}
 	state, hasReader := sess.retrieval.snapshot()

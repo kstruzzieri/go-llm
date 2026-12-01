@@ -70,7 +70,8 @@ type replSession struct {
 
 	// What /status reads beside the live state (#857). startup is the facts
 	// startup recorded. retrieval is the mounted retrieve wrapper, nil when
-	// none is mounted; retrievalExplicit is -rag-db. activeRoute and
+	// none is mounted; retrievalExplicit is set when retrieval was attempted
+	// from an explicit -rag-db, whether or not it opened. activeRoute and
 	// dispatchRoute are routes' slots for the active route and its
 	// parent-following dispatch route (-1 when absent), which /model set
 	// replaces at publication. collisions are the recipes named like built-in

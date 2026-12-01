@@ -856,8 +856,9 @@ func TestStatusRecipeCollisions(t *testing.T) {
 }
 
 // The retrieve row is the mounted wrapper's state, read with its reader:
-// ready, warming or unavailable, qualified for an explicit -rag-db, off with
-// none mounted, and never the stored message.
+// ready, warming or unavailable, qualified for an explicit -rag-db; with none
+// mounted, unavailable for an explicit -rag-db that did not open and off
+// otherwise; never the stored message.
 func TestStatusReaders(t *testing.T) {
 	retrieveRow := regexp.MustCompile(`(?m)^retrieve: .*$`)
 	readerRun := func(t *testing.T, root string, args []string, body func(*replSession)) {
@@ -906,6 +907,29 @@ func TestStatusReaders(t *testing.T) {
 			}
 		})
 	})
+	// An explicit -rag-db that does not open (another vector space, or a
+	// path that is not a database) reads as unavailable, never as off.
+	for _, tc := range []struct {
+		name string
+		db   func(t *testing.T) string
+	}{
+		{"explicit -rag-db in another vector space", func(t *testing.T) string {
+			db := filepath.Join(t.TempDir(), "other.db")
+			seedIndex(t, db, "workspace:ignored", "local/other-embedding")
+			return db
+		}},
+		{"explicit -rag-db that is a directory", func(t *testing.T) string { return t.TempDir() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spacingEnv(t)
+			root := t.TempDir()
+			readerRun(t, root, producerArgs(cfgFor(t), root, "-rag-db", tc.db(t)), func(sess *replSession) {
+				if got := retrieveRow.FindString(statusOut(t, sess)); got != "retrieve: unavailable (explicit -rag-db)" {
+					t.Errorf("failed explicit row = %q", got)
+				}
+			})
+		})
+	}
 	t.Run("managed index under -no-auto-index", func(t *testing.T) {
 		spacingEnv(t)
 		root := t.TempDir()
