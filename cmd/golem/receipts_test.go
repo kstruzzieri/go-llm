@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -293,17 +294,26 @@ func TestReceiptsPrintOnceOnSuccess(t *testing.T) {
 }
 
 // failAfterPublish makes the key creation step really publish the key, then
-// report the post-publish failure signing.LoadOrCreateEd25519 can return.
-func failAfterPublish(t *testing.T, cause error) {
+// report the post-publish failure signing.LoadOrCreateEd25519 can return: a
+// *signing.PublishedKeyError naming the published key. after, when non-nil,
+// runs between the publish and the return. It returns the published key ID.
+func failAfterPublish(t *testing.T, cause error, after func(path string)) *string {
 	t.Helper()
+	published := new(string)
 	old := loadOrCreateSigningKey
 	loadOrCreateSigningKey = func(path string) (*signing.Ed25519Signer, bool, error) {
-		if _, created, err := signing.LoadOrCreateEd25519(path); err != nil || !created {
+		s, created, err := signing.LoadOrCreateEd25519(path)
+		if err != nil || !created {
 			t.Fatalf("stub could not create the key: created=%v err=%v", created, err)
 		}
-		return nil, true, cause
+		*published = s.KeyID()
+		if after != nil {
+			after(path)
+		}
+		return nil, true, &signing.PublishedKeyError{KeyID: s.KeyID(), Err: cause}
 	}
 	t.Cleanup(func() { loadOrCreateSigningKey = old })
+	return published
 }
 
 // A key published and then failing a durability step is already on disk, so it
@@ -317,14 +327,50 @@ func TestSigningReceiptWhenCreationFailsAfterPublish(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	cause := errors.New("stub directory sync failure")
-	failAfterPublish(t, cause)
+	published := failAfterPublish(t, cause, nil)
 	var lines []string
 	_, _, err = loadMutationSigning(ctx, testGetenv(data), root, s, func(l string) { lines = append(lines, l) })
 	if err == nil || !errors.Is(err, cause) || err.Error() != "golem: signing key: "+cause.Error() {
 		t.Fatalf("error = %v, want the original unchanged", err)
 	}
-	if len(lines) != 1 || !strings.HasPrefix(lines[0], "new signing identity: kid ") || !strings.Contains(lines[0], signingReceiptTail) {
-		t.Fatalf("receipts = %q, want the one two-line identity text", lines)
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], "new signing identity: kid "+*published+" ") || !strings.Contains(lines[0], signingReceiptTail) {
+		t.Fatalf("receipts = %q, want the one two-line identity text for kid %s", lines, *published)
+	}
+}
+
+// #902: the receipt names the key the creation step reports as published,
+// never what the key file holds afterwards. Here the file is replaced by
+// another key between the publish and the failure: a re-read of the file
+// would announce a key this run did not create.
+func TestSigningReceiptNamesThePublishedKey(t *testing.T) {
+	root, data := t.TempDir(), t.TempDir()
+	ctx := context.Background()
+	s, err := openCheckpointStore(ctx, testGetenv(data), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	var replacement string
+	published := failAfterPublish(t, errors.New("stub directory sync failure"), func(path string) {
+		other := filepath.Join(filepath.Dir(path), "other.pem")
+		k, created, err := signing.LoadOrCreateEd25519(other)
+		if err != nil || !created {
+			t.Fatalf("replacement key: created=%v err=%v", created, err)
+		}
+		replacement = k.KeyID()
+		if err := os.Rename(other, path); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var lines []string
+	if _, _, err = loadMutationSigning(ctx, testGetenv(data), root, s, func(l string) { lines = append(lines, l) }); err == nil {
+		t.Fatal("the failed creation step succeeded")
+	}
+	if replacement == "" || replacement == *published {
+		t.Fatalf("setup: replacement %q, published %q", replacement, *published)
+	}
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], "new signing identity: kid "+*published+" ") {
+		t.Fatalf("receipts = %q, want one naming the published kid %s (the file now holds %s)", lines, *published, replacement)
 	}
 }
 
@@ -338,7 +384,7 @@ func TestRunSigningReceiptSurvivesCreationFailure(t *testing.T) {
 		"-no-project-context", "-no-session", "-no-memory", "-allow-write"}
 	hooks := runHooks{startAutoIndex: func() func() { return func() {} }}
 	old := loadOrCreateSigningKey
-	failAfterPublish(t, cause)
+	failAfterPublish(t, cause, nil)
 	stdin, stdout, stderr := runTestFiles(t)
 	err := run(args, stdin, stdout, stderr, hooks)
 	out := readRunTestFile(t, stderr)
@@ -360,8 +406,10 @@ func TestRunSigningReceiptSurvivesCreationFailure(t *testing.T) {
 }
 
 // The record store can create its key and then fail on a later step (here a
-// retained-verifier directory that is a file). The identity is announced once;
-// the retry refuses the unmarked key and says nothing new.
+// retained-verifier directory that is a file). The identity the store
+// published is announced once; the retry refuses the unmarked key and says
+// nothing new, and with the blocker gone the next start's refusal names that
+// same key rather than announcing another.
 func TestAgentMemoryReceiptWhenStoreFailsAfterKeyCreation(t *testing.T) {
 	home := t.TempDir()
 	getenv := func(k string) string {
@@ -394,5 +442,67 @@ func TestAgentMemoryReceiptWhenStoreFailsAfterKeyCreation(t *testing.T) {
 		if len(lines) != 1 || !strings.HasPrefix(lines[0], "agent memory: created signing identity ") {
 			t.Fatalf("after attempt %d: receipts %q, want one from the first", attempt, lines)
 		}
+	}
+	current, err := signing.LoadEd25519(filepath.Join(keyDir, "current.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := current.KeyID()
+	if lines[0] != "agent memory: created signing identity "+kid {
+		t.Fatalf("receipt %q, want the published key %s", lines[0], kid)
+	}
+	if err := os.Remove(filepath.Join(keyDir, "trusted")); err != nil {
+		t.Fatal(err)
+	}
+	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, emit)
+	if len(lines) != 1 || rt.records != nil || len(rt.warns) != 1 || !strings.HasSuffix(rt.warns[0], "(key "+kid+")") {
+		t.Fatalf("next start: receipts %q, warns %q; want no new receipt and a refusal naming %s", lines, rt.warns, kid)
+	}
+}
+
+// #902, round 1 finding A2: another opener initializes agent memory between
+// this open's start and its record store, then this open fails on a later
+// step. The key is the other opener's, so this open announces nothing.
+func TestAgentMemoryNoReceiptForAnotherOpenersKey(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	dbPath, err := memoryDBPathForWorkspace(getenv, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDir, err := memory.DefaultRecordKeyDir(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var theirs string
+	old := newMemoryRecordStore
+	newMemoryRecordStore = func(ctx context.Context, db *sql.DB, config memory.RecordStoreConfig) (*memory.MemoryRecordStore, error) {
+		other, err := memory.OpenRecordStore(ctx, dbPath, memory.RecordStoreConfig{Writer: memory.WriterGolem,
+			OnKeyCreated: func(id string) { theirs = id }})
+		if err != nil {
+			t.Fatalf("the other opener: %v", err)
+		}
+		if err := other.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// This open then fails loading retained verifiers.
+		if err := os.WriteFile(filepath.Join(keyDir, "trusted"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return old(ctx, db, config)
+	}
+	t.Cleanup(func() { newMemoryRecordStore = old })
+	var lines []string
+	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, func(l string) { lines = append(lines, l) })
+	if theirs == "" || rt.records != nil || len(rt.warns) != 1 || !strings.HasPrefix(rt.warns[0], "agent memory disabled:") {
+		t.Fatalf("setup: other key %q, runtime %+v", theirs, rt)
+	}
+	if len(lines) != 0 {
+		t.Fatalf("receipts %q, want none: key %s is the other opener's", lines, theirs)
 	}
 }

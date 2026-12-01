@@ -17,8 +17,11 @@ var loadOrCreateSigningKey = signing.LoadOrCreateEd25519
 
 // loadMutationSigning initializes one write-enabled runtime. Current-workspace
 // history requires the existing key; it can never silently create a replacement.
-// A newly created key is announced through emit (nil is allowed) the moment it
-// exists, before the history scan, so a later failure cannot drop the receipt.
+// A key this call created is announced through emit (nil is allowed) the moment
+// it exists, before the history scan, so a later failure cannot drop the
+// receipt: on success with the new signer's ID, and when the creation step
+// published the key and then failed with the ID it reports
+// (signing.PublishedKeyIDOf).
 func loadMutationSigning(ctx context.Context, getenv func(string) string, root string, store *checkpointStore, emit func(string)) (signing.Signer, signing.Verifier, error) {
 	base, err := dataDirBase(getenv)
 	if err != nil {
@@ -50,13 +53,11 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 	}
 	if err != nil {
 		// The key file can be published and a later durability step fail; the
-		// next run then loads it as existing and never announces it. Re-read it
-		// to announce now; if that fails nothing more is said. The original
-		// error is returned unchanged.
-		if created {
-			if onDisk, lerr := signing.LoadEd25519(keyPath); lerr == nil {
-				identityReceipt(onDisk.KeyID())
-			}
+		// next run then loads it as existing and never announces it. Announce
+		// the key the creation step reports as published (never what the file
+		// holds now); the original error is returned unchanged.
+		if kid := signing.PublishedKeyIDOf(err); kid != "" {
+			identityReceipt(kid)
 		}
 		return nil, nil, fmt.Errorf("golem: signing key: %w", checkpointDisplayError{cause: err})
 	}
