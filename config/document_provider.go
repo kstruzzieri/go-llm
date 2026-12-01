@@ -15,14 +15,22 @@ type ProviderSpec struct {
 
 // AddProvider adds a new provider entry. The full finalize gate (including
 // static slot policy) validates the candidate; failure leaves the document
-// unchanged.
+// unchanged. A name or base_url that is not valid UTF-8 is refused without
+// echoing it; saving would rewrite it.
 func (d *Document) AddProvider(name string, p ProviderSpec) error {
 	return d.mutate(func(a *Config) error {
 		// Keep argument validation inside mutate so the central read-only
-		// guard always wins on an ambiguous document.
+		// guard always wins on an ambiguous document. The UTF-8 check runs
+		// first: the name rule's error quotes the name.
+		if err := refuseNonUTF8(CodeProviderNameInvalid, "add provider", "name", name); err != nil {
+			return err
+		}
 		if err := ValidateProviderName(name); err != nil {
 			return diagWrap(CodeProviderNameInvalid, SubjectProvider, name,
 				fmt.Errorf("config: %w", err))
+		}
+		if err := refuseNonUTF8(CodeInvalidArgument, "add provider", "base_url", p.BaseURL); err != nil {
+			return err
 		}
 		// Refuse a negative timeout as an argument error before it reaches
 		// the candidate; validate would also refuse it, naming the provider.
@@ -51,9 +59,13 @@ func (d *Document) AddProvider(name string, p ProviderSpec) error {
 // value in place; CacheAffinity is kept only while the updated api_format is
 // "openai-compat" (empty means ollama), since it is invalid on any other
 // format. Callers needing the current authored base use AuthoredProvider and
-// overlay their edits.
+// overlay their edits. A base_url that is not valid UTF-8 is refused without
+// echoing it; saving would rewrite it.
 func (d *Document) UpdateProvider(name string, p ProviderSpec) error {
 	return d.mutate(func(a *Config) error {
+		if err := refuseNonUTF8(CodeInvalidArgument, "update provider", "base_url", p.BaseURL); err != nil {
+			return err
+		}
 		if p.Timeout.Duration < 0 {
 			return diagWrap(CodeInvalidArgument, SubjectNone, "",
 				fmt.Errorf("config: provider timeout must not be negative"))
@@ -117,7 +129,10 @@ func (d *Document) AuthoredProvider(name string) (ProviderSpec, error) {
 // a template; raw literals containing "${" are not representable). The
 // finalize gate validates templates against the document's environment
 // lookup; failure leaves the document unchanged. An empty value is
-// rejected — clearing is a distinct operation, ClearProviderAPIKey.
+// rejected — clearing is a distinct operation, ClearProviderAPIKey. A value
+// that is not valid UTF-8 is rejected with CodeInvalidArgument, since saving
+// would rewrite it; the check applies to the value as passed, so a ${NAME}
+// reference whose environment value is not UTF-8 keeps its exact bytes.
 // On an OriginWorkingDir document any ${NAME} template is refused with
 // CodeKeyReferenceRefused before the environment is read (#776); saving the
 // document to another path moves its origin and lifts the refusal (see
@@ -130,6 +145,9 @@ func (d *Document) SetProviderAPIKey(name, value string) error {
 		if value == "" {
 			return diagWrap(CodeInvalidArgument, SubjectNone, "",
 				fmt.Errorf("config: set provider api key: empty value (use ClearProviderAPIKey)"))
+		}
+		if err := refuseNonUTF8(CodeInvalidArgument, "set provider api key", "value", value); err != nil {
+			return err
 		}
 		cur, ok := a.Providers[name]
 		if !ok {
