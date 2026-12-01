@@ -1593,7 +1593,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	retrieveLine := ""
 	retrieveRequested := f.ragDB != "" || f.noRag
 	var ready *readyRetrieve
-	var mounted *readyRetrieve // whichever branch below mounts, for /status
+	var mountedRetrieval *readyRetrieve // whichever branch below mounts, for /status
 	if autoIndexEnabled(f, autoErr, embChainErr) {
 		// Install a valid prior immutable generation before the background
 		// refresh starts. The wrapper remains warming only on a true first run.
@@ -1606,7 +1606,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				hooks.closed("retrieval")
 			}
 		}()
-		retrieve, mounted = ready, ready
+		retrieve, mountedRetrieval = ready, ready
 		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrieveOpts{
 			autoDBPath:  autoDBPath,
 			workspaceID: autoWorkspaceID, weighter: feedbackWeighter, progressive: f.progressive, recorder: groundingRec,
@@ -1648,7 +1648,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			// -rag-db run must never start.
 			wrapped := newReadyRetrieve(warmingRetrieveMessage)
 			wrapped.install(rr.reader, rr.line)
-			retrieve, mounted = wrapped, wrapped
+			retrieve, mountedRetrieval = wrapped, wrapped
 			defer func() {
 				if closeErr := wrapped.close(); closeErr != nil {
 					_, _ = fmt.Fprintln(stderr, closeErr)
@@ -2261,7 +2261,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		projectContextScripted: scriptedProjectContext(f),
 	}
 	// What /status reads beside the live state (#857).
-	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mounted, f.ragDB != ""
+	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mountedRetrieval, f.ragDB != ""
 	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
 	sess.selection.checkOutcomes = prep.outcomes
 	sess.selection.ceilingReason, sess.selection.ceilingSelectors, sess.selection.ceilingExplicitReserve =
