@@ -1,10 +1,13 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +17,7 @@ import (
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/signing"
 )
 
 // listToolNames returns the set of tool names the server advertises.
@@ -58,6 +62,74 @@ func TestWithAgentMemoryPathOpenFailureIsFatal(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("NewServer() error = nil, want fatal error for unopenable agent-memory path")
+	}
+}
+
+// A first start that creates the agent-memory signing key and then fails
+// still logs the key, once; the refused restart names it and logs nothing.
+// Not parallel: it swaps the process-global log output, like
+// TestHTTPBearerRequestsLogNothing.
+func TestAgentMemoryCreatedKeyAnnouncedWhenOpenFails(t *testing.T) {
+	var buf bytes.Buffer
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
+	ctx := context.Background()
+	const announce = "agent memory: created signing identity "
+	// NewServer lists models at startup; keep it off any live local server.
+	mock := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(mock.Close)
+	opts := func(dbPath string) []Option {
+		return []Option{WithOllamaURL(mock.URL), WithRAGDisabled(), WithAgentMemoryPath(dbPath)}
+	}
+
+	path := filepath.Join(t.TempDir(), "records.db")
+	keyDir, err := memory.DefaultRecordKeyDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A regular file where the retained-verifier directory belongs fails the
+	// open after the key is created.
+	if err := os.WriteFile(filepath.Join(keyDir, "trusted"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewServer(ctx, opts(path)...)
+	if want := "mcp: open agent memory store: signing: key directory is not an owner-only real directory"; err == nil || err.Error() != want {
+		t.Fatalf("NewServer() error = %v, want %q", err, want)
+	}
+	key, err := signing.LoadEd25519(filepath.Join(keyDir, "current.pem"))
+	if err != nil {
+		t.Fatalf("created key: %v", err)
+	}
+	kid := key.KeyID()
+	if got := buf.String(); strings.Count(got, announce) != 1 || !strings.Contains(got, announce+kid+"\n") {
+		t.Fatalf("log = %q, want one announcement of %s", got, kid)
+	}
+
+	_, err = NewServer(ctx, opts(path)...)
+	if !errors.Is(err, memory.ErrIncompleteInitialization) || !strings.Contains(err.Error(), "(key "+kid+")") {
+		t.Fatalf("restart error = %v, want ErrIncompleteInitialization naming %s", err, kid)
+	}
+	if got := buf.String(); strings.Count(got, announce) != 1 {
+		t.Fatalf("restart announced again: log = %q", got)
+	}
+
+	buf.Reset()
+	s, err := NewServer(ctx, opts(filepath.Join(t.TempDir(), "ok.db"))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	okKid := s.agentMemorySnapshot().Store().CreatedKeyID()
+	if got := buf.String(); len(okKid) != 64 || strings.Count(got, announce) != 1 || !strings.Contains(got, announce+okKid+"\n") {
+		t.Fatalf("log = %q, want one announcement of %q", got, okKid)
 	}
 }
 
