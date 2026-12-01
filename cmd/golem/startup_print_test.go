@@ -187,6 +187,10 @@ func TestClassification(t *testing.T) {
 		re            string
 		dflt, verbose string // block kind; "" means the line is absent
 		input         string // the REPL's scripted input before EOF
+		// fails marks a run meant to end in an error after the view; every
+		// other run must succeed, so an absent line is never a run that
+		// stopped before the view.
+		fails bool
 	}
 	repl := func(extra ...string) func(*testing.T, string, string, string) []string {
 		return func(_ *testing.T, cfg, root, _ string) []string { return viewArgs(cfg, root, extra...) }
@@ -249,7 +253,7 @@ func TestClassification(t *testing.T) {
 		}, input: "say done\n", re: `^project context: no documents$`, verbose: "details"},
 		{name: "project context, no documents, AgentFlow", args: func(_ *testing.T, cfg, root, _ string) []string {
 			return dropFlags(viewArgs(cfg, root, "-plan", filepath.Join(root, "missing-plan"), "-approve-plan-edits", "-approve-plan-gates"), "-no-project-context")
-		}, re: `^project context: no documents$`, verbose: "details"},
+		}, re: `^project context: no documents$`, verbose: "details", fails: true},
 		{name: "dispatch by role", args: repl("-dispatch", "-dispatch-role", "agent"), re: `^dispatch: enabled -> local/agent-model$`, verbose: "details"},
 		{name: "dispatch following the parent", args: repl("-dispatch"), re: `^dispatch: enabled -> local/agent-model$`, verbose: "details"},
 		{name: "retrieve unavailable", args: func(_ *testing.T, cfg, root, _ string) []string {
@@ -280,7 +284,7 @@ func TestClassification(t *testing.T) {
 		{name: "interrupted undo headless", args: func(t *testing.T, cfg, root, _ string) []string {
 			stageInterruptedUndo(t, root)
 			return viewArgs(cfg, root, "-p", "say done", "-allow-tool", "write_file")
-		}, re: `^note: an interrupted undo exists; run golem interactively with -allow-write and use /undo$`, dflt: "headless", verbose: "headless"},
+		}, re: `^note: an interrupted undo exists; run golem interactively with -allow-write and use /undo$`, dflt: "headless", verbose: "headless", fails: true},
 		{name: "profile", args: repl("-allow-exec"), re: `^profile +trusted \(-allow-exec\)$`, dflt: "golem", verbose: "golem"},
 		{name: "profile line in the REPL", args: repl("-allow-exec"), re: `^profile: `},
 		{name: "profile headless", args: headless("-allow-tool", "run_command"), re: `^profile: trusted \(selected by -allow-tool\)$`, verbose: "details"},
@@ -292,7 +296,7 @@ func TestClassification(t *testing.T) {
 		{name: "commands headless, trusted without commands", args: headless("-profile", "trusted"), re: `^commands: `},
 		{name: "planning route", args: func(_ *testing.T, cfg, root, _ string) []string {
 			return viewArgs(cfg, root, "-goal", "fix it", "-approve-plan-lock")
-		}, re: `^planning route: using defaults.agent$`, verbose: "details"},
+		}, re: `^planning route: using defaults.agent$`, verbose: "details", fails: true},
 		{name: "recommendation", args: func(t *testing.T, _, root, url string) []string {
 			cfg := cfg857(t, prov857("local", url), model857("agent", "agent-model", "local", full857), ``)
 			return viewArgs(cfg, root)
@@ -308,7 +312,10 @@ func TestClassification(t *testing.T) {
 				if verbose {
 					args = append(args, "-v")
 				}
-				_, stderr, _ := runView(t, r.input, runHooks{startAutoIndex: func() func() { return func() {} }}, args...)
+				_, stderr, err := runView(t, r.input, runHooks{startAutoIndex: func() func() { return func() {} }}, args...)
+				if err != nil && !r.fails {
+					t.Fatalf("%s: run = %v, want success; stderr:\n%s", r.name, err, stderr)
+				}
 				want := r.dflt
 				if verbose {
 					want = r.verbose
@@ -1382,9 +1389,10 @@ func bad500Cfg(t *testing.T) string {
 	return cfg857(t, prov857("local", m.URL)+","+prov857("bad", bad.URL), agent+","+model857("fb1", "fb-model", "bad", full857), `"agent":"agent"`)
 }
 
-// C1: a late setup failure's flush shows the failed fallback's Detail: line
-// with -v and none without it. The run is headless, so the flush's headless
-// branch is the one pinned (the REPL branch is TestSafeTextMarkersConverted's).
+// C1: a late setup failure's flush, not the transition, shows the failed
+// fallback's Detail: line with -v and none without it. The run is headless,
+// so the flush's headless branch is the one pinned (the REPL branch is
+// TestSafeTextMarkersConverted's).
 func TestFailureFlushVerboseDetail(t *testing.T) {
 	cfg := bad500Cfg(t)
 	for _, verbose := range []bool{false, true} {
@@ -1397,7 +1405,9 @@ func TestFailureFlushVerboseDetail(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(data, "golem", "traces"), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			args := viewArgs(cfg, t.TempDir(), "-p", "say done", "-trace")
+			// run_command makes a transition print a commands: line, which
+			// the flush never does: its absence proves the flush printed.
+			args := viewArgs(cfg, t.TempDir(), "-p", "say done", "-trace", "-allow-tool", "run_command")
 			if verbose {
 				args = append(args, "-v")
 			}

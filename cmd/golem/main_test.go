@@ -989,24 +989,32 @@ func (t runBorrowingTool) Invoke(ctx context.Context, _ json.RawMessage) (agent.
 	return agent.ToolResult{Content: "done"}, err
 }
 
-// isolateUserDirs points HOME (USERPROFILE on Windows) and XDG_CONFIG_HOME
-// at temp dirs: run() reads os.UserConfigDir (consultants.json, REPL
-// commands), so the developer's real files stay out of the run.
+// isolateUserDirs gives one test its own home and config dirs, as
+// isolateTestHome does for the whole package: HOME and XDG_CONFIG_HOME on
+// POSIX, USERPROFILE, APPDATA and LOCALAPPDATA on Windows. TestMain already
+// keeps every test off the developer's real dirs; this stops tests sharing
+// TestMain's one temp home, so a file one test leaves where run() reads
+// os.UserConfigDir (consultants.json, REPL commands) never reaches another's.
 func isolateUserDirs(t *testing.T) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir()) // os.UserConfigDir on Windows
+	t.Setenv("LOCALAPPDATA", t.TempDir())
 }
 
-// C6: a malformed consultants.json in the user config dir a test started with
+// C6: a malformed consultants.json in the config dir a test starts with (in
+// the package, TestMain's shared temp home; here a dir of the test's own)
 // never reaches a run set up by writeRunLifecycleConfig.
 func TestRunLifecycleConfigIsolatesUserDirs(t *testing.T) {
 	poisoned := t.TempDir()
 	t.Setenv("HOME", poisoned)
 	t.Setenv("USERPROFILE", poisoned)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(poisoned, ".config"))
+	t.Setenv("APPDATA", filepath.Join(poisoned, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(poisoned, "AppData", "Local"))
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		t.Fatal(err)
@@ -1025,9 +1033,9 @@ func writeRunLifecycleConfig(t *testing.T) (string, string) {
 	t.Helper()
 	// run() opens the shared fingerprint DB whenever the ceiling is derived,
 	// even under -no-cap-probe; isolate every lifecycle test from the
-	// developer's real $XDG_DATA_HOME/golem/fingerprints.db, and the home and
-	// config dirs (isolateUserDirs). Tests that need a custom location
-	// override after calling this helper.
+	// developer's real $XDG_DATA_HOME/golem/fingerprints.db, and give the run
+	// its own home and config dirs (isolateUserDirs). Tests that need a custom
+	// location override after calling this helper.
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	isolateUserDirs(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
