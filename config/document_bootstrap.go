@@ -35,11 +35,37 @@ type BootstrapSpec struct {
 // an agent route (spec §4, #410 criterion 10). "Initially valid" means
 // go-llm schema-valid — consumer capability floors (e.g. Firn's
 // chat|stream|tool_call agent requirement) remain host-owned. No
-// filesystem I/O; pair with SaveNew for managed-file creation.
+// filesystem I/O; pair with SaveNew for managed-file creation. Every
+// string in spec that is not valid UTF-8 is refused before rendering,
+// without echoing it: CodeProviderNameInvalid for ProviderName,
+// CodeInvalidArgument otherwise.
 func NewDocument(spec BootstrapSpec, opts DocumentOptions) (*Document, error) {
 	if spec.ProviderName == "" || spec.Role == "" {
 		return nil, diagWrap(CodeInvalidArgument, SubjectNone, "",
 			fmt.Errorf("config: new document: provider name and role are required"))
+	}
+	if err := refuseNonUTF8(CodeProviderNameInvalid, "new document", "provider name", spec.ProviderName); err != nil {
+		return nil, err
+	}
+	// Rendering rewrites invalid UTF-8 to U+FFFD before finalize runs, so
+	// closed vocabularies are checked here too: the vocabulary gate would
+	// otherwise see, and quote, the rewritten value.
+	fields := [][2]string{
+		{"base_url", spec.Provider.BaseURL}, {"role", spec.Role},
+		{"model name", spec.Model.Name}, {"description", spec.Model.Description},
+		{"parameters", spec.Model.Parameters}, {"api_format", spec.Provider.APIFormat},
+		{"type", spec.Model.Type}, {"think_mode", spec.Model.ThinkMode},
+	}
+	if tt := spec.Model.ThinkTags; tt != nil {
+		fields = append(fields, [2]string{"think_tags open", tt.Open}, [2]string{"think_tags close", tt.Close})
+	}
+	for _, c := range spec.Model.Capabilities {
+		fields = append(fields, [2]string{"capabilities", c})
+	}
+	for _, f := range fields {
+		if err := refuseNonUTF8(CodeInvalidArgument, "new document", f[0], f[1]); err != nil {
+			return nil, err
+		}
 	}
 	// Reject before the render→reparse boundary, where Duration's
 	// UnmarshalJSON invariant would surface as an empty-path parse_error.
