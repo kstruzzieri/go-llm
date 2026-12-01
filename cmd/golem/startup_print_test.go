@@ -288,6 +288,8 @@ func TestClassification(t *testing.T) {
 		{name: "permissions headless", args: headless("-allow-tool", "run_command"), re: `^permissions: profile=trusted `, verbose: "details"},
 		{name: "commands", args: repl(), re: `^commands +none \(inspect profile\)$`, dflt: "golem", verbose: "golem"},
 		{name: "commands headless", args: headless("-allow-tool", "run_command"), re: `^commands: not sandboxed: commands run with your files and network$`, dflt: "headless", verbose: "headless"},
+		{name: "commands headless, inspect", args: headless(), re: `^commands: `},
+		{name: "commands headless, trusted without commands", args: headless("-profile", "trusted"), re: `^commands: `},
 		{name: "planning route", args: func(_ *testing.T, cfg, root, _ string) []string {
 			return viewArgs(cfg, root, "-goal", "fix it", "-approve-plan-lock")
 		}, re: `^planning route: using defaults.agent$`, verbose: "details"},
@@ -874,6 +876,23 @@ func TestDispatchEntryAtSuccessfulStartup(t *testing.T) {
 		"tool-capability check at startup (dispatch)\n  primary    analysis · local/dispatch-model  passed\n  fallback 1 dfb · local/gone-d  not listed\n") {
 		t.Errorf("-v chain listing:\n%s", d)
 	}
+	// Spec section 6 step 5: golem section, details, needs attention, hint.
+	inOrder(t, stderr, "── golem", "── details", "── 2 need attention", hintText)
+}
+
+// inOrder fails unless each of firsts starts a line of s, each after the
+// one before it.
+func inOrder(t *testing.T, s string, firsts ...string) {
+	t.Helper()
+	prev := -1
+	for _, f := range firsts {
+		i := strings.Index("\n"+s, "\n"+f)
+		if i <= prev {
+			t.Errorf("%q starts no line after the one before it (want %q in order):\n%s", f, firsts, s)
+			return
+		}
+		prev = i
+	}
 }
 
 // Review Focus 2: the agent chain passes with a missing fallback, then the
@@ -1301,24 +1320,120 @@ func TestStartupViewHostileNames(t *testing.T) {
 }
 
 // Decision 11: a fatal preflight shows its entries' Detail: lines with -v,
-// never the server's own text.
+// never the server's own text. Each of 2a's markers (C10-12: a reason phrase
+// and body, a redirect's query and fragment, a malformed redirect URL) is
+// answered by the only agent model's server, and none reaches the fatal
+// output, with or without -v.
 func TestFatalPreflightVerboseDetail(t *testing.T) {
-	srv, _ := markerServer(t)
-	cfg := cfg857(t, prov857("local", srv.URL), model857("agent", "agent-model", "local", full857), `"agent":"agent"`)
-	_, _, plain := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe")...)
-	_, _, verbose := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-v")...)
-	if strings.Contains(plain, "Detail:") {
-		t.Errorf("Detail: without -v:\n%s", plain)
-	}
-	if !regexp.MustCompile(`\n   Detail: model list \(GET /v1/models\) at http://127\.0\.0\.1:\d+: HTTP 500 Internal Server Error\n`).MatchString(verbose) {
-		t.Errorf("no Detail: line with -v:\n%s", verbose)
-	}
-	for _, marker := range []string{"MARKREASON", "MARKBODY"} {
-		if strings.Contains(plain+verbose, marker) {
-			t.Errorf("a fatal rendering carries %s", marker)
-		}
+	for _, tc := range []struct {
+		name    string
+		reply   func(w http.ResponseWriter, r *http.Request, n int64)
+		markers []string
+	}{
+		{"reason phrase and body", func(w http.ResponseWriter, _ *http.Request, _ int64) {
+			markerReply(w, "HTTP/1.1 500 MARKREASON\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nMARKBODY")
+		}, []string{"MARKREASON", "MARKBODY"}},
+		{"query and fragment", func(w http.ResponseWriter, r *http.Request, n int64) {
+			if n == 1 { // the bootstrap refresh
+				http.Error(w, "down", http.StatusInternalServerError)
+				return
+			}
+			http.Redirect(w, r, "/v1/models?MARKQUERY=1#MARKFRAG", http.StatusTemporaryRedirect)
+		}, []string{"MARKQUERY", "MARKFRAG"}},
+		{"malformed URL", func(w http.ResponseWriter, _ *http.Request, _ int64) {
+			markerReply(w, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://[MARKMALFORMED\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		}, []string{"MARKMALFORMED"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// One server per run, so each run's first request is its refresh.
+			fatal := func(extra ...string) string {
+				srv, hits := markedServer(t, tc.reply)
+				cfg := cfg857(t, prov857("local", srv.URL), model857("agent", "agent-model", "local", full857), `"agent":"agent"`)
+				exit, _, stderr := runMainOutputs(t, headless857(t, cfg, append([]string{"-no-cap-probe"}, extra...)...)...)
+				if exit != 1 || hits.Load() < 2 {
+					t.Fatalf("exit %d after %d requests, want 1 after the refresh and the check's:\n%s", exit, hits.Load(), stderr)
+				}
+				fatalFrom(t, stderr, "the agent chain failed its tool-capability check")
+				return stderr
+			}
+			plain, verbose := fatal(), fatal("-v")
+			if strings.Contains(plain, "Detail:") {
+				t.Errorf("Detail: without -v:\n%s", plain)
+			}
+			if tc.name == "reason phrase and body" && !regexp.MustCompile(`\n   Detail: model list \(GET /v1/models\) at http://127\.0\.0\.1:\d+: HTTP 500 Internal Server Error\n`).MatchString(verbose) {
+				t.Errorf("no Detail: line with -v:\n%s", verbose)
+			}
+			for _, marker := range tc.markers {
+				if strings.Contains(plain, marker) || strings.Contains(verbose, marker) {
+					t.Errorf("a fatal rendering carries %s:\n%s\n----\n%s", marker, plain, verbose)
+				}
+			}
+		})
 	}
 }
+
+// bad500Cfg is a local agent role on agent-model whose fallback fb-model is
+// on the provider bad, whose every request answers 500 with marked text.
+func bad500Cfg(t *testing.T) string {
+	t.Helper()
+	bad, _ := markerServer(t)
+	m := newMock857(t, "agent-model")
+	agent := fallbacks857(model857("agent", "agent-model", "local", full857), "fb1")
+	return cfg857(t, prov857("local", m.URL)+","+prov857("bad", bad.URL), agent+","+model857("fb1", "fb-model", "bad", full857), `"agent":"agent"`)
+}
+
+// C1: a late setup failure's flush shows the failed fallback's Detail: line
+// with -v and none without it. The run is headless, so the flush's headless
+// branch is the one pinned (the REPL branch is TestSafeTextMarkersConverted's).
+func TestFailureFlushVerboseDetail(t *testing.T) {
+	cfg := bad500Cfg(t)
+	for _, verbose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v=%v", verbose), func(t *testing.T) {
+			data := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(data, "golem"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// The trace directory is a file: setup fails after admission.
+			if err := os.WriteFile(filepath.Join(data, "golem", "traces"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := viewArgs(cfg, t.TempDir(), "-p", "say done", "-trace")
+			if verbose {
+				args = append(args, "-v")
+			}
+			in, out, errOut := runTestFiles(t)
+			exit := runGolemMainFiles(t, in, out, errOut, []string{"XDG_DATA_HOME=" + data}, args...)
+			stderr := readRunTestFile(t, errOut)
+			block := attentionOf(stderr)
+			if exit != 1 || !strings.HasPrefix(block, "golem: ") || !strings.Contains(stderr, "observability setup") || strings.Contains(stderr, "commands: ") {
+				t.Fatalf("exit %d, want the flush and then the setup failure:\n%s", exit, stderr)
+			}
+			if got := lookup500Detail.MatchString(flat(block)); got != verbose {
+				t.Errorf("Detail: line in the flush = %v, want %v:\n%s", got, verbose, block)
+			}
+		})
+	}
+}
+
+// C1: /status draws its needs attention with the Detail: lines whether or
+// not -v was given; startup without -v shows none.
+func TestStatusDetailWithoutV(t *testing.T) {
+	spacingEnv(t)
+	stdout, stderr, err := runView(t, "/status\n", noHooks, viewArgs(bad500Cfg(t), t.TempDir())...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	if strings.Contains(stderr, "Detail:") || attentionOf(stderr) == "" {
+		t.Errorf("startup without -v: want needs attention and no Detail: line:\n%s", stderr)
+	}
+	if block := attentionOf(stdout); !lookup500Detail.MatchString(flat(block)) {
+		t.Errorf("no Detail: line in /status's needs attention:\n%s", stdout)
+	}
+}
+
+// lookup500Detail is the Detail: line of a fallback whose model list
+// answered 500, as flat reads it.
+var lookup500Detail = regexp.MustCompile(`Detail: model list \(GET /v1/models\) at http://127\.0\.0\.1:\d+: HTTP 500 Internal Server Error`)
 
 // C10-12: 2a's markers (a reason phrase and body, a redirect's query and
 // fragment, a malformed redirect URL) in a failure the view converts: the
@@ -1363,6 +1478,13 @@ func TestSafeTextMarkersConverted(t *testing.T) {
 					if strings.Contains(converted, marker) {
 						t.Errorf("%s reached a converted block:\n%s", marker, converted)
 					}
+				}
+				// The entry's Detail: line is a -v line (C1).
+				if !verbose && strings.Contains(stderr, "Detail:") {
+					t.Errorf("Detail: without -v:\n%s", stderr)
+				}
+				if verbose && tc.name == "reason phrase and body" && !lookup500Detail.MatchString(flat(block)) {
+					t.Errorf("no Detail: line under the entry with -v:\n%s", block)
 				}
 			})
 		}

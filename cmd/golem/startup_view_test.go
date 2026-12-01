@@ -572,6 +572,13 @@ func TestHeadlessAttentionNumbered(t *testing.T) {
 	if !strings.Contains(stderr, "\ngolem: 1 needs attention\n   1  local doesn't list fallback model gone-model\n      Golem works without it.\n") {
 		t.Errorf("-p stderr:\n%s", stderr)
 	}
+	// With -v: the commands and notes block, the details, then needs attention.
+	spacingEnv(t)
+	_, stderr, err = runView(t, "", runHooks{}, viewArgs(missingFallbackCfg(t, m.URL, "gone-model"), t.TempDir(), "-p", "say done", "-allow-tool", "run_command", "-v")...)
+	if err != nil {
+		t.Fatalf("run -v: %v\n%s", err, stderr)
+	}
+	inOrder(t, stderr, "commands: ", "── details", "golem: 1 needs attention")
 }
 
 // ruleSGR paints the title in the given color; rule is ruleSGR with bold.
