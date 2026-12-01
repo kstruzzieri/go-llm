@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -362,5 +363,46 @@ func TestRecordCreatedKeyReportedOnceAcrossConcurrentOpens(t *testing.T) {
 	}
 	if creators != 1 || refused != 3 {
 		t.Fatalf("creators %d, refused %d; want 1 and 3", creators, refused)
+	}
+}
+
+// sqlOpeners counts live *sql.DB handles by their connection-opener
+// goroutine, which exits only when the handle is closed.
+func sqlOpeners() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "database/sql.(*DB).connectionOpener")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// A panic in OnKeyCreated propagates, but OpenRecordStore still closes the
+// database it opened, and the rolled-back claim leaves the key named by the
+// next open.
+func TestRecordOpenClosesDatabaseWhenKeyCallbackPanics(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.db")
+	before := sqlOpeners()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("OnKeyCreated panic did not propagate")
+			}
+		}()
+		_, _ = OpenRecordStore(context.Background(), path, RecordStoreConfig{
+			Writer:       WriterMCP,
+			OnKeyCreated: func(string) { panic("host callback bug") },
+		})
+	}()
+	for deadline := time.Now().Add(3 * time.Second); sqlOpeners() > before; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("database handle still open after the panic: %d opener goroutines, want %d", sqlOpeners(), before)
+		}
+	}
+	_, err := openRuntime(path)(context.Background(), nil)
+	if want := ErrIncompleteInitialization.Error() + " (key " + onDiskKeyID(t, path) + ")"; err == nil || err.Error() != want {
+		t.Fatalf("reopen error = %v, want %q", err, want)
 	}
 }

@@ -21,6 +21,12 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config")); err != nil {
 		panic(err)
 	}
+	// Windows config discovery reads %AppData% and %USERPROFILE%, not HOME.
+	for _, name := range []string{"AppData", "USERPROFILE"} {
+		if err := os.Setenv(name, home); err != nil {
+			panic(err)
+		}
+	}
 
 	code := m.Run()
 	_ = os.RemoveAll(home)

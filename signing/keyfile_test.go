@@ -357,9 +357,15 @@ func TestLoadOrCreateReportsPostPublishDurabilityFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "keys", "key.pem")
 			keyDir := filepath.Dir(path)
+			moved := path + ".moved"
 			original := syncKeyDirectory
 			syncKeyDirectory = func(dir string) error {
 				if dir == keyDir {
+					// Move the published file away, so only an ID computed
+					// from the bytes in memory can match it.
+					if err := os.Rename(path, moved); err != nil {
+						return err
+					}
 					return errors.New("injected sync failure")
 				}
 				return original(dir)
@@ -370,7 +376,7 @@ func TestLoadOrCreateReportsPostPublishDurabilityFailure(t *testing.T) {
 			if !signerIsNil || !created || !errors.Is(err, ErrKeyFileDurability) {
 				t.Fatalf("first call = nil signer %v, created %v, err %v; want nil signer + created + ErrKeyFileDurability", signerIsNil, created, err)
 			}
-			want, loadErr := tc.loadID(path)
+			want, loadErr := tc.loadID(moved)
 			if loadErr != nil {
 				t.Fatal(loadErr)
 			}
@@ -382,6 +388,9 @@ func TestLoadOrCreateReportsPostPublishDurabilityFailure(t *testing.T) {
 			}
 
 			syncKeyDirectory = original
+			if err := os.Rename(moved, path); err != nil {
+				t.Fatal(err)
+			}
 			if _, created, err := tc.create(path); err != nil || created {
 				t.Fatalf("retry = created %v, err %v; want existing complete key", created, err)
 			}

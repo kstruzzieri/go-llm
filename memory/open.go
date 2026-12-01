@@ -188,23 +188,29 @@ func (r *RecordRuntime) Secure() error { return SecureDBFiles(r.dbPath) }
 // Close closes the underlying database handle.
 func (r *RecordRuntime) Close() error { return r.db.Close() }
 
+// secureRecordFiles re-secures the database files after a successful build;
+// injectable only for tests of a failure after initialization commits.
+var secureRecordFiles = secureDiskFiles
+
 // OpenRecordStore opens path hardened, runs the package migrations, and
 // re-secures the files migrations may have (re)created. Any failure closes
 // the handle and returns the error. Without an explicit KeyDir or injected
 // credentials, the signing keys live in a ".keys" directory beside the
 // database file SQLite opens, so an input naming no file is refused.
-// secureRecordFiles re-secures the database files after a successful build;
-// injectable only for tests of a failure after initialization commits.
-var secureRecordFiles = secureDiskFiles
-
-func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig) (*RecordRuntime, error) {
+func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig) (rt *RecordRuntime, err error) {
 	db, disk, err := openHardenedDB(ctx, path)
 	if err != nil {
 		return nil, err
 	}
+	// Until the runtime owns db, close it on every exit, including a panic
+	// from config.OnKeyCreated.
+	defer func() {
+		if rt == nil {
+			_ = db.Close()
+		}
+	}()
 	if config.KeyDir == "" && config.Signer == nil && config.Verifiers == nil {
 		if config.KeyDir, err = DefaultRecordKeyDir(path); err != nil {
-			_ = db.Close()
 			return nil, err
 		}
 	}
@@ -216,7 +222,6 @@ func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig)
 		return nil, err
 	}
 	if err := secureRecordFiles(disk); err != nil {
-		_ = db.Close()
 		return nil, err
 	}
 	return &RecordRuntime{store: store, db: db, dbPath: disk}, nil
