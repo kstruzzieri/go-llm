@@ -379,26 +379,44 @@ func sqlOpeners() int {
 	}
 }
 
-// A panic in OnKeyCreated propagates, but OpenRecordStore still closes the
-// database it opened, and the rolled-back claim leaves the key named by the
-// next open.
+// A panic in OnKeyCreated propagates, but OpenRecordStore still closes and
+// re-secures the database it opened, and the rolled-back claim leaves the key
+// named by the next open.
 func TestRecordOpenClosesDatabaseWhenKeyCallbackPanics(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "records.db")
 	before := sqlOpeners()
+	var chmodErr error
 	func() {
 		defer func() {
-			if recover() == nil {
-				t.Fatal("OnKeyCreated panic did not propagate")
+			if r := recover(); r != "host callback bug" {
+				t.Fatalf("OnKeyCreated panic = %v, want %q", r, "host callback bug")
 			}
 		}()
 		_, _ = OpenRecordStore(context.Background(), path, RecordStoreConfig{
-			Writer:       WriterMCP,
-			OnKeyCreated: func(string) { panic("host callback bug") },
+			Writer: WriterMCP,
+			OnKeyCreated: func(string) {
+				if runtime.GOOS != "windows" {
+					chmodErr = os.Chmod(path, 0o644)
+				}
+				panic("host callback bug")
+			},
 		})
 	}()
+	if chmodErr != nil {
+		t.Fatalf("loosen db mode before panic: %v", chmodErr)
+	}
 	for deadline := time.Now().Add(3 * time.Second); sqlOpeners() > before; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("database handle still open after the panic: %d opener goroutines, want %d", sqlOpeners(), before)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat db after panic: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("db perm after panic = %04o, want 0600", perm)
 		}
 	}
 	_, err := openRuntime(path)(context.Background(), nil)

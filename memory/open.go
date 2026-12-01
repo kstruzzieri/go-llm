@@ -202,11 +202,13 @@ func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig)
 	if err != nil {
 		return nil, err
 	}
-	// Until the runtime owns db, close it on every exit, including a panic
-	// from config.OnKeyCreated.
+	// Until the runtime owns db, close it and best-effort re-secure disk
+	// files on every exit, including a panic from config.OnKeyCreated:
+	// migrations may have created loose sidecars before failing.
 	defer func() {
 		if rt == nil {
 			_ = db.Close()
+			_ = secureDiskFiles(disk)
 		}
 	}()
 	if config.KeyDir == "" && config.Signer == nil && config.Verifiers == nil {
@@ -216,9 +218,6 @@ func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig)
 	}
 	store, err := NewMemoryRecordStore(ctx, db, config)
 	if err != nil {
-		_ = db.Close()
-		// Best-effort: migrations may have created loose sidecars before failing.
-		_ = secureDiskFiles(disk)
 		return nil, err
 	}
 	if err := secureRecordFiles(disk); err != nil {
