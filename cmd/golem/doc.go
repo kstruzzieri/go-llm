@@ -22,12 +22,14 @@
 // whose entries each carry a Fix: line, then a hint that /status redraws the
 // view from current state. A headless run prints no golem section and no hint:
 // a "commands:" line when commands or a verifier can run, any "note:" lines,
-// then the needs-attention list when there is one. With -v the details,
-// including the "permissions:" line naming the profile, mounted tools, command
-// runtime (with a native backend's network policy and limits), scratch and
-// verification state, print just before needs attention: after the golem
-// section, or after a headless run's commands and note lines. Session, memory,
-// and agent-memory features write per-user databases outside the workspace.
+// then the needs-attention list when there is one. With -v the details print
+// just before needs attention: after the golem section, or after a headless
+// run's commands and note lines. They include the "permissions:" line naming
+// the profile, mounted tools, command runtime (with a native backend's network
+// policy and limits), scratch and verification state. AgentFlow -plan and
+// -goal runs print neither the "commands:" line nor "permissions:". Session,
+// memory, and agent-memory features write per-user databases outside the
+// workspace.
 // For thinking-capable models, -think off|on|low|medium|high drives reasoning
 // behavior and captured thinking renders dim above the answer (a no-op with a
 // notice when the model does not support thinking). In the REPL,
