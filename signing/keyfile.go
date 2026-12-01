@@ -32,6 +32,42 @@ var (
 	syncKeyFile      = func(f *os.File) error { return f.Sync() }
 )
 
+// PublishedKeyError reports that LoadOrCreateEd25519 or LoadOrCreateHMAC
+// published a new key file and then failed a later step, such as the final
+// directory sync. The key is on disk, so its KeyID is reported, but the
+// signer is withheld: the key's directory entry may not survive a crash.
+// Error returns the underlying error's text unchanged.
+type PublishedKeyError struct {
+	KeyID string // computed from the published bytes
+	Err   error
+}
+
+// Error returns the underlying error's text, or "" for a nil or zero value.
+func (e *PublishedKeyError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying error.
+func (e *PublishedKeyError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// PublishedKeyIDOf returns the key ID of the key file err reports as
+// published before failing, or "" when err published none.
+func PublishedKeyIDOf(err error) string {
+	var p *PublishedKeyError
+	if errors.As(err, &p) && p != nil && p.Err != nil {
+		return p.KeyID
+	}
+	return ""
+}
+
 // LoadOrCreateEd25519 loads the PKCS#8 PEM Ed25519 private key at path,
 // generating and atomically publishing one when the file does not exist.
 // created reports identity creation so callers cannot mistake key loss for
@@ -54,6 +90,11 @@ func LoadOrCreateEd25519(path string) (*Ed25519Signer, bool, error) {
 		return pem.EncodeToMemory(&pem.Block{Type: pemPrivateKey, Bytes: der}), nil
 	})
 	if err != nil {
+		if created {
+			if s, perr := parseEd25519Signer(raw, path); perr == nil {
+				err = &PublishedKeyError{KeyID: s.KeyID(), Err: err}
+			}
+		}
 		return nil, created, err
 	}
 	signer, err := parseEd25519Signer(raw, path)
@@ -77,6 +118,11 @@ func LoadOrCreateHMAC(path string) (*HMACSigner, bool, error) {
 		return pem.EncodeToMemory(&pem.Block{Type: pemHMACKey, Bytes: key}), nil
 	})
 	if err != nil {
+		if created {
+			if s, perr := parseHMACSigner(raw, path); perr == nil {
+				err = &PublishedKeyError{KeyID: s.KeyID(), Err: err}
+			}
+		}
 		return nil, created, err
 	}
 	signer, err := parseHMACSigner(raw, path)
