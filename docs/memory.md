@@ -151,7 +151,7 @@ The singleton `memory_record_signing(id = 1, initialized_at)` row is the authori
 | Database and credentials | Result |
 | --- | --- |
 | No marker; fresh filesystem identity; zero or unsigned rows | Sign existing rows as legacy records and atomically commit them with the marker. |
-| No marker; filesystem identity already exists | Return `ErrIncompleteInitialization`; do not import, replace the key, or establish a new baseline. |
+| No marker; filesystem identity already exists | Return `ErrIncompleteInitialization`, naming the existing key as `(key <key-id>)`; do not import, replace the key, or establish a new baseline. |
 | No marker; injected credentials; `Initialize: false` | Fail because first initialization was not authorized. |
 | No marker; injected credentials; `Initialize: true`; zero or unsigned rows | Perform the explicitly authorized initialization/import. |
 | No marker; any row has signature material | Fail as inconsistent state; never re-sign it as legacy. |
@@ -165,7 +165,7 @@ The 128-row batch size bounds the record buffer, not transaction duration or WAL
 
 Concurrent first opens of one database wait for the opener that is initializing, up to the connection's busy timeout (5 s with `OpenRecordStore`), and then open the initialized store.
 
-If the first attempt creates `current.pem` but fails before commit, later filesystem opens return `ErrIncompleteInitialization`. A failed import and a removed initialization marker cannot be safely distinguished from those two files alone. Recovery requires an operator:
+An open that creates `current.pem` calls `RecordStoreConfig.OnKeyCreated` with the new key ID as soon as the signing package reports the file published, even if its final directory sync failed, and before retained verifiers load, the identity is challenged, or legacy records import. A host can therefore report the key even when that open fails or the process is killed during import. A process killed between publishing the file and that call leaves the key unannounced; the next open's refusal still names it. If the first attempt creates `current.pem` but fails before commit, later filesystem opens return `ErrIncompleteInitialization`, whose text ends with `(key <key-id>)` naming that file's key. A failed import and a removed initialization marker cannot be safely distinguished from those two files alone. Recovery requires an operator:
 
 1. Stop writers and preserve a consistent database snapshot and the complete key directory before changing either.
 2. Restore matching initialized database and key backups when available.
@@ -206,7 +206,7 @@ Old records verify through retained public keys; new writes use the new current 
 
 Golem treats agent memory as optional. A signing or key failure warns and disables agent memory while leaving an already healthy user-memory store available. User-memory-only startup does not create `<database path>.keys`.
 
-MCP agent memory is explicitly enabled with `WithAgentMemoryPath` or `--agent-memory-db`. If that store cannot open safely, MCP startup fails rather than omitting requested tools. First filesystem identity creation is reported by key ID only.
+MCP agent memory is explicitly enabled with `WithAgentMemoryPath` or `--agent-memory-db`. If that store cannot open safely, MCP startup fails rather than omitting requested tools. First filesystem identity creation is reported by key ID only, also when startup then fails.
 
 ## Recall and MCP compatibility
 

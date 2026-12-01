@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -315,24 +316,111 @@ func TestLoadOrCreateHMACConcurrentCreatorsConverge(t *testing.T) {
 	}
 }
 
+// A key published before a failed directory sync is on disk, so the creator
+// gets its key ID (computed from the bytes it wrote) but never a signer.
 func TestLoadOrCreateReportsPostPublishDurabilityFailure(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "keys", "hmac.pem")
-	keyDir := filepath.Dir(path)
-	original := syncKeyDirectory
-	syncKeyDirectory = func(dir string) error {
-		if dir == keyDir {
-			return errors.New("injected sync failure")
-		}
-		return original(dir)
+	cases := []struct {
+		name   string
+		create func(path string) (signerIsNil, created bool, err error)
+		loadID func(path string) (string, error)
+	}{
+		{
+			name: "hmac",
+			create: func(p string) (bool, bool, error) {
+				s, created, err := LoadOrCreateHMAC(p)
+				return s == nil, created, err
+			},
+			loadID: func(p string) (string, error) {
+				s, err := LoadHMAC(p)
+				if err != nil {
+					return "", err
+				}
+				return s.KeyID(), nil
+			},
+		},
+		{
+			name: "ed25519",
+			create: func(p string) (bool, bool, error) {
+				s, created, err := LoadOrCreateEd25519(p)
+				return s == nil, created, err
+			},
+			loadID: func(p string) (string, error) {
+				s, err := LoadEd25519(p)
+				if err != nil {
+					return "", err
+				}
+				return s.KeyID(), nil
+			},
+		},
 	}
-	t.Cleanup(func() { syncKeyDirectory = original })
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "keys", "key.pem")
+			keyDir := filepath.Dir(path)
+			moved := path + ".moved"
+			original := syncKeyDirectory
+			syncKeyDirectory = func(dir string) error {
+				if dir == keyDir {
+					// Move the published file away, so only an ID computed
+					// from the bytes in memory can match it.
+					if err := os.Rename(path, moved); err != nil {
+						return err
+					}
+					return errors.New("injected sync failure")
+				}
+				return original(dir)
+			}
+			t.Cleanup(func() { syncKeyDirectory = original })
 
-	if _, created, err := LoadOrCreateHMAC(path); !created || !errors.Is(err, ErrKeyFileDurability) {
-		t.Fatalf("first call = created %v, err %v; want created + ErrKeyFileDurability", created, err)
+			signerIsNil, created, err := tc.create(path)
+			if !signerIsNil || !created || !errors.Is(err, ErrKeyFileDurability) {
+				t.Fatalf("first call = nil signer %v, created %v, err %v; want nil signer + created + ErrKeyFileDurability", signerIsNil, created, err)
+			}
+			want, loadErr := tc.loadID(moved)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			if got := PublishedKeyIDOf(err); got != want || len(got) != 64 {
+				t.Fatalf("PublishedKeyIDOf = %q, want on-disk key ID %q", got, want)
+			}
+			if wantText := ErrKeyFileDurability.Error() + ": " + path + ": injected sync failure"; err.Error() != wantText {
+				t.Fatalf("error text = %q, want unchanged %q", err.Error(), wantText)
+			}
+
+			syncKeyDirectory = original
+			if err := os.Rename(moved, path); err != nil {
+				t.Fatal(err)
+			}
+			if _, created, err := tc.create(path); err != nil || created {
+				t.Fatalf("retry = created %v, err %v; want existing complete key", created, err)
+			}
+		})
 	}
-	syncKeyDirectory = original
-	if _, created, err := LoadOrCreateHMAC(path); err != nil || created {
-		t.Fatalf("retry = created %v, err %v; want existing complete key", created, err)
+}
+
+func TestPublishedKeyErrorZeroValues(t *testing.T) {
+	var nilErr *PublishedKeyError
+	if nilErr.Error() != "" || nilErr.Unwrap() != nil {
+		t.Fatal("nil *PublishedKeyError must report empty text and no cause")
+	}
+	if (&PublishedKeyError{}).Error() != "" {
+		t.Fatal("zero PublishedKeyError must report empty text")
+	}
+	if got := PublishedKeyIDOf(&PublishedKeyError{KeyID: "abc"}); got != "" {
+		t.Fatalf("PublishedKeyIDOf(no cause) = %q, want empty", got)
+	}
+	if got := PublishedKeyIDOf(nilErr); got != "" {
+		t.Fatalf("PublishedKeyIDOf(nil pointer) = %q, want empty", got)
+	}
+	if got := PublishedKeyIDOf(nil); got != "" {
+		t.Fatalf("PublishedKeyIDOf(nil) = %q, want empty", got)
+	}
+	if got := PublishedKeyIDOf(errors.New("plain")); got != "" {
+		t.Fatalf("PublishedKeyIDOf(plain) = %q, want empty", got)
+	}
+	wrapped := fmt.Errorf("outer: %w", &PublishedKeyError{KeyID: "abc", Err: ErrKeyFileDurability})
+	if got := PublishedKeyIDOf(wrapped); got != "abc" {
+		t.Fatalf("PublishedKeyIDOf(wrapped) = %q, want abc", got)
 	}
 }
 
@@ -351,8 +439,8 @@ func TestLoadOrCreateWritesNothingBeforeParentSync(t *testing.T) {
 	}
 	t.Cleanup(func() { syncKeyDirectory = original })
 
-	if _, created, err := LoadOrCreateHMAC(path); created || !errors.Is(err, ErrKeyFileDurability) {
-		t.Fatalf("first call = created %v, err %v; want not-created + ErrKeyFileDurability", created, err)
+	if _, created, err := LoadOrCreateHMAC(path); created || !errors.Is(err, ErrKeyFileDurability) || PublishedKeyIDOf(err) != "" {
+		t.Fatalf("first call = created %v, err %v; want not-created + ErrKeyFileDurability with no published key", created, err)
 	}
 	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 0 {
 		t.Fatalf("key directory written before parent sync: entries %v, err %v", entries, err)
@@ -554,8 +642,8 @@ func TestLoadOrCreateExistingKeyRetriesDirectorySync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, created, err := LoadOrCreateHMAC(path); created || !errors.Is(err, ErrKeyFileDurability) {
-		t.Fatalf("retry while sync still fails = created %v, err %v; want not-created + ErrKeyFileDurability", created, err)
+	if _, created, err := LoadOrCreateHMAC(path); created || !errors.Is(err, ErrKeyFileDurability) || PublishedKeyIDOf(err) != "" {
+		t.Fatalf("retry while sync still fails = created %v, err %v; want not-created + ErrKeyFileDurability with no published key", created, err)
 	}
 	failing = false
 	signer, created, err := LoadOrCreateHMAC(path)
