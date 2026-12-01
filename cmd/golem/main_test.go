@@ -989,13 +989,47 @@ func (t runBorrowingTool) Invoke(ctx context.Context, _ json.RawMessage) (agent.
 	return agent.ToolResult{Content: "done"}, err
 }
 
+// isolateUserDirs points HOME (USERPROFILE on Windows) and XDG_CONFIG_HOME
+// at temp dirs: run() reads os.UserConfigDir (consultants.json, REPL
+// commands), so the developer's real files stay out of the run.
+func isolateUserDirs(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+}
+
+// C6: a malformed consultants.json in the user config dir a test started with
+// never reaches a run set up by writeRunLifecycleConfig.
+func TestRunLifecycleConfigIsolatesUserDirs(t *testing.T) {
+	poisoned := t.TempDir()
+	t.Setenv("HOME", poisoned)
+	t.Setenv("USERPROFILE", poisoned)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(poisoned, ".config"))
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "go-llm"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go-llm", "consultants.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath, root := writeRunLifecycleConfig(t)
+	runStartupPrep(t, configPath, root)
+}
+
 func writeRunLifecycleConfig(t *testing.T) (string, string) {
 	t.Helper()
 	// run() opens the shared fingerprint DB whenever the ceiling is derived,
 	// even under -no-cap-probe; isolate every lifecycle test from the
-	// developer's real $XDG_DATA_HOME/golem/fingerprints.db. Tests that need
-	// a custom location override after calling this helper.
+	// developer's real $XDG_DATA_HOME/golem/fingerprints.db, and the home and
+	// config dirs (isolateUserDirs). Tests that need a custom location
+	// override after calling this helper.
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateUserDirs(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {

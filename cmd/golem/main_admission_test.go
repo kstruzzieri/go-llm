@@ -36,6 +36,7 @@ func admissionHarness(t *testing.T, remoteURL string) (configPath, root string, 
 // real run()).
 func admissionHarnessWithBystander(t *testing.T, remoteURL string) (configPath, root string, requests, bystander *atomic.Int64) {
 	t.Helper()
+	isolateUserDirs(t)
 	requests = &atomic.Int64{}
 	bystander = &atomic.Int64{}
 	bystanderSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

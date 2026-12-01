@@ -671,6 +671,7 @@ func TestPrepareModelNeverResurrectsARejectedThinkValue(t *testing.T) {
 func writeFallbackWarningConfig(t *testing.T) (string, string) {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateUserDirs(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path != "/v1/models" {

@@ -114,10 +114,7 @@ func TestStartupNoticeInEveryExecutionMode(t *testing.T) {
 		{"resume", []string{"-agentflow-resume", "-plan", plan, "-approve-plan-edits", "-approve-plan-gates"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Startup reads the user's consultants.json through
-			// os.UserConfigDir; keep the developer's real file out of the run.
-			t.Setenv("HOME", t.TempDir())
-			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			// The helper keeps the developer's real consultants.json out.
 			configPath, root := writeRunLifecycleConfig(t)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				serveCompat(w, r, "agent-model", nil)

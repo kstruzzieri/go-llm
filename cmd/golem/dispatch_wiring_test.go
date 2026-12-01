@@ -41,6 +41,7 @@ type dispatchTestEnvelope struct {
 func dispatchOneShotHarness(t *testing.T) (configPath, root string, chatBodies func() []string) {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateUserDirs(t)
 	var mu sync.Mutex
 	var bodies []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
