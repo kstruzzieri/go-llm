@@ -474,6 +474,17 @@ func commandsRow(ep golemruntime.EffectivePermissions, replTerminal bool) (text 
 	return text, emphasize
 }
 
+// commandsLine is the commands disclosure as one "commands: " line, for the
+// headless view and the late-mount notices: the text is yellow bold when
+// commandsRow emphasizes it and style has color.
+func commandsLine(ep golemruntime.EffectivePermissions, replTerminal bool, style consoleStyle) string {
+	text, emph := commandsRow(ep, replTerminal)
+	if emph {
+		text = style.paint(sgrYellowBold, text)
+	}
+	return "commands: " + text
+}
+
 // noteParts is liveNotes as wrap parts, so a model name or a copyable command
 // stays whole in a golem row.
 func noteParts(sess *replSession, v *startupView, headless bool) [][]textPart {
@@ -562,13 +573,15 @@ func (v *startupView) details(sess *replSession, f flags) []string {
 // /status hint, then a separator before the prompt; a headless run gets the
 // commands disclosure and notes, the -v details, then needs attention. rf names the
 // repairs. It marks itself printed first and writes best-effort: a failed
-// write changes nothing else.
+// write changes nothing else. It stores stderr's style on sess for the
+// late-mount commands notice.
 func (v *startupView) transition(stderr *os.File, spacer *blockSpacer, sess *replSession, f flags, rf repairFacts) {
 	if v.printed {
 		return
 	}
 	v.printed = true
 	style := styleFor(stderr, f.noColor)
+	sess.noticeStyle = style
 	attention := v.attentionBlock(style, rf, f)
 	if isREPLMode(f) {
 		_ = spacer.writeBlock(stderr, renderGolemSection(style, golemRows(sess, v, sess.stdinTerminal))+"\n")
@@ -585,11 +598,7 @@ func (v *startupView) transition(stderr *os.File, spacer *blockSpacer, sess *rep
 	var lines []string
 	if ep := sess.runtime.EffectivePermissions(); !agentflowMode(f) {
 		if cmd, ver := commandsCan(ep); cmd || ver {
-			text, emph := commandsRow(ep, false)
-			if emph {
-				text = style.paint(sgrYellowBold, text)
-			}
-			lines = append(lines, "commands: "+text)
+			lines = append(lines, commandsLine(ep, false, style))
 		}
 	}
 	for _, n := range liveNotes(sess, v, true) {

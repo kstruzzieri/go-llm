@@ -232,8 +232,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	_, _ = fmt.Fprintln(out, "writes enabled (approval per change; /auto-edits, /undo, /checkpoints available)")
 	if sess.notice != nil {
 		ep := sess.runtime.EffectivePermissions()
-		row, _ := commandsRow(ep, sess.stdinTerminal)
-		sess.notice("commands: " + row)
+		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
 		sess.notice(renderPermissions(ep))
 	}
 	sess.undoPending = undoing
@@ -335,8 +334,7 @@ func handleAllowExec(ctx context.Context, out io.Writer, sess *replSession, fiel
 	_, _ = fmt.Fprintln(out, "exec enabled (approval per command; /jobs available)")
 	if sess.notice != nil {
 		ep := sess.runtime.EffectivePermissions()
-		row, _ := commandsRow(ep, sess.stdinTerminal)
-		sess.notice("commands: " + row)
+		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
 		sess.notice(renderPermissions(ep))
 	}
 }

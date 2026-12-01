@@ -14,7 +14,8 @@ import (
 
 // /status on real terminals (#857): styled and wrapped by the file it is
 // written to, and the commands that need a terminal (/allow-write, an
-// interactive remote grant) driven through one.
+// interactive remote grant) driven through one. The commands disclosure the
+// startup view and a late mount print on stderr is checked here too.
 
 var statusEnv = []string{"TERM=xterm", "NO_COLOR="}
 
@@ -131,6 +132,60 @@ func TestStatusStyledByItsWriter(t *testing.T) {
 			t.Errorf("startup golem rule is %d columns, want 40", got)
 		}
 	})
+}
+
+// hostDisclosure is the host runtime's commands text, which every mode
+// emphasizes.
+const hostDisclosure = "not sandboxed: commands run with your files and network"
+
+// The headless commands: line paints the host disclosure yellow bold when
+// stderr is a terminal and leaves it plain when it is not.
+func TestHeadlessCommandsLineEmphasis(t *testing.T) {
+	cfg, _ := spacingConfig(t)
+	args := append(replArgs(cfg, t.TempDir()), "-p", "say done", "-allow-tool", "run_command")
+	t.Run("stderr a terminal", func(t *testing.T) {
+		p := openPTY(t)
+		stdin, stdout := statusTempFile(t, ""), statusTempFile(t, "")
+		r := startBannerRun(t, p, stdin, stdout, p.slave, statusEnv, args...)
+		if code := r.wait(); code != 0 {
+			t.Fatalf("exit = %d\nterminal:\n%q", code, r.norm())
+		}
+		if want := "\ncommands: \x1b[1;33m" + hostDisclosure + "\x1b[0m\n"; !strings.Contains(r.norm(), want) {
+			t.Errorf("no emphasized %q on the terminal:\n%q", want, r.norm())
+		}
+	})
+	t.Run("stderr redirected", func(t *testing.T) {
+		stdin, stdout, stderr := statusTempFile(t, ""), statusTempFile(t, ""), statusTempFile(t, "")
+		if code := runGolemMainFiles(t, stdin, stdout, stderr, statusEnv, args...); code != 0 {
+			t.Fatalf("exit = %d\nstderr:\n%s", code, readFile(t, stderr.Name()))
+		}
+		got := readFile(t, stderr.Name())
+		if !strings.Contains(got, "\ncommands: "+hostDisclosure+"\n") || strings.Contains(got, "\x1b") {
+			t.Errorf("want a plain commands: line and no ESC:\n%q", got)
+		}
+	})
+}
+
+// A late /allow-exec on a terminal REPL prints its commands notice in the
+// stderr style the startup view stored: yellow bold on the host runtime.
+func TestLateMountCommandsNoticeOnTerminal(t *testing.T) {
+	cfg, _ := spacingConfig(t)
+	p := openPTY(t)
+	stdout := statusTempFile(t, "")
+	r := startBannerRun(t, p, p.slave, stdout, p.slave, statusEnv, append(replArgs(cfg, t.TempDir()), "-profile", "trusted")...)
+	r.waitPrompts(stdout, 1)
+	r.send("/allow-exec\n")
+	r.waitPrompts(stdout, 2)
+	r.send("/exit\n")
+	if code := r.wait(); code != 0 {
+		t.Fatalf("exit = %d\nterminal:\n%q", code, r.norm())
+	}
+	if !strings.Contains(readFile(t, stdout.Name()), "exec enabled") {
+		t.Fatalf("the mount did not succeed:\n%s", readFile(t, stdout.Name()))
+	}
+	if want := "commands: \x1b[1;33m" + hostDisclosure + "\x1b[0m"; !strings.Contains(r.norm(), want) {
+		t.Errorf("no emphasized %q on the terminal:\n%q", want, r.norm())
+	}
 }
 
 // /allow-write needs a terminal: after it mounts, /status shows its tools

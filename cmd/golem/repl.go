@@ -80,6 +80,10 @@ type replSession struct {
 	retrievalExplicit          bool
 	activeRoute, dispatchRoute int
 	collisions                 []recipeCollision
+	// noticeStyle is stderr's style, stored by the startup view when it
+	// prints, so the late-mount commands notice (sess.notice writes to stderr)
+	// is emphasized as the startup view's is. Zero (plain) until then.
+	noticeStyle consoleStyle
 
 	// Observed evidence is separate from the last successful publication so a
 	// failed removal remains pending even after the new evidence is observed.

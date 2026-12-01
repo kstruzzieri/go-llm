@@ -397,6 +397,31 @@ func TestCommandsRowCases(t *testing.T) {
 	}
 }
 
+// commandsLine paints the disclosure yellow bold only when commandsRow
+// emphasizes it and the style has color.
+func TestCommandsLine(t *testing.T) {
+	host := golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: []golemruntime.ToolPermission{{Name: "run_command"}},
+		Command: golemruntime.CommandPermissions{Runtime: "host", Network: "unrestricted"}}
+	native := host
+	native.Command = golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "denied"}
+	color, plain := consoleStyle{color: true, width: 80}, consoleStyle{width: 80}
+	for _, tc := range []struct {
+		name  string
+		ep    golemruntime.EffectivePermissions
+		style consoleStyle
+		want  string
+	}{
+		{"host, color", host, color, "commands: \x1b[1;33mnot sandboxed: commands run with your files and network\x1b[0m"},
+		{"host, no color", host, plain, "commands: not sandboxed: commands run with your files and network"},
+		{"native, color", native, color, "commands: seatbelt sandbox · network denied"},
+		{"native, no color", native, plain, "commands: seatbelt sandbox · network denied"},
+	} {
+		if got := commandsLine(tc.ep, false, tc.style); got != tc.want {
+			t.Errorf("%s: commandsLine = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestPrimaryRowCases(t *testing.T) {
 	adm := testAdmission(t)
 	for _, tc := range []struct {

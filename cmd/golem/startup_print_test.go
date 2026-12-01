@@ -626,24 +626,38 @@ func TestIndexerAfterTransition(t *testing.T) {
 }
 
 // /allow-write and /allow-exec on a terminal REPL print the commands row
-// above their permissions line.
+// above their permissions line. On the host runtime the row is the
+// emphasized disclosure, yellow bold in the stderr style the startup view
+// stored, and plain before any was stored.
 func TestLateMountCommandsRow(t *testing.T) {
-	sess := newMountSession(t, &captureCaller{answer: "ok"}, t.TempDir())
-	var notices []string
-	sess.notice = func(line string) { notices = append(notices, line) }
-	for _, cmd := range []string{"/allow-write", "/allow-exec"} {
-		notices = nil
-		_ = slash(t, sess, cmd)
-		if len(notices) != 2 || !strings.HasPrefix(notices[0], "commands: ") || !strings.HasPrefix(notices[1], "permissions: ") {
-			t.Fatalf("%s notices = %q, want commands: then permissions:", cmd, notices)
-		}
-		text, _ := commandsRow(sess.runtime.EffectivePermissions(), true)
-		if notices[0] != "commands: "+text {
-			t.Errorf("%s commands notice = %q, want %q", cmd, notices[0], "commands: "+text)
-		}
-	}
-	if notices[0] != "commands: not sandboxed: commands run with your files and network" {
-		t.Errorf("after /allow-exec: %q", notices[0])
+	const (
+		verifierOnly = "post-write verifier only · not sandboxed: commands run with your files and network"
+		host         = "not sandboxed: commands run with your files and network"
+	)
+	for _, tc := range []struct {
+		name        string
+		style       consoleStyle
+		write, exec string
+	}{
+		{"colored stderr", consoleStyle{color: true, width: 80}, "commands: \x1b[1;33m" + verifierOnly + "\x1b[0m", "commands: \x1b[1;33m" + host + "\x1b[0m"},
+		{"no style stored", consoleStyle{}, "commands: " + verifierOnly, "commands: " + host},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			// An armed verifier, so /allow-write alone runs commands on the host.
+			writeGolemJSON(t, root, `{"verify":{"argv":["/bin/sh","-c","true"]}}`)
+			sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
+			sess.noticeStyle = tc.style
+			var notices []string
+			sess.notice = func(line string) { notices = append(notices, line) }
+			for _, step := range []struct{ cmd, want string }{{"/allow-write", tc.write}, {"/allow-exec", tc.exec}} {
+				notices = nil
+				_ = slash(t, sess, step.cmd)
+				if len(notices) != 2 || notices[0] != step.want || !strings.HasPrefix(notices[1], "permissions: ") {
+					t.Errorf("%s notices = %q, want %q then permissions:", step.cmd, notices, step.want)
+				}
+			}
+		})
 	}
 }
 
