@@ -193,6 +193,10 @@ func (r *RecordRuntime) Close() error { return r.db.Close() }
 // the handle and returns the error. Without an explicit KeyDir or injected
 // credentials, the signing keys live in a ".keys" directory beside the
 // database file SQLite opens, so an input naming no file is refused.
+// secureRecordFiles re-secures the database files after a successful build;
+// injectable only for tests of a failure after initialization commits.
+var secureRecordFiles = secureDiskFiles
+
 func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig) (*RecordRuntime, error) {
 	db, disk, err := openHardenedDB(ctx, path)
 	if err != nil {
@@ -211,7 +215,7 @@ func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig)
 		_ = secureDiskFiles(disk)
 		return nil, err
 	}
-	if err := secureDiskFiles(disk); err != nil {
+	if err := secureRecordFiles(disk); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
