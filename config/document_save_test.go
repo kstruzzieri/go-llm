@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -898,4 +899,156 @@ func TestRewriteRawSectionMissingSection(t *testing.T) {
 	if string(raw["models"]) != `{"reused":{"from_source":true}}` {
 		t.Fatalf("seed did not replace stale target: %s", raw["models"])
 	}
+}
+
+// utf8JoinPath appends a struct field name to a reflection path label.
+func utf8JoinPath(path, name string) string {
+	if path == "" {
+		return name
+	}
+	return path + "." + name
+}
+
+// authoredStringPaths lists, by type, every place a Config holds a string
+// that rendering encodes: string fields, slice elements and map keys and
+// values, through pointers and nested structs. Unexported fields (resolved,
+// ModelPrice.problem) are never rendered and are skipped.
+func authoredStringPaths(typ reflect.Type, path string) []string {
+	switch typ.Kind() {
+	case reflect.String:
+		return []string{path}
+	case reflect.Pointer:
+		return authoredStringPaths(typ.Elem(), path)
+	case reflect.Slice:
+		return authoredStringPaths(typ.Elem(), path+"[]")
+	case reflect.Map:
+		return append(authoredStringPaths(typ.Key(), path+"{key}"), authoredStringPaths(typ.Elem(), path+"{}")...)
+	case reflect.Struct:
+		var out []string
+		for i := range typ.NumField() {
+			if f := typ.Field(i); f.IsExported() {
+				out = append(out, authoredStringPaths(f.Type, utf8JoinPath(path, f.Name))...)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// setNthAuthoredString sets the n-th string site reachable from v, labeled
+// as authoredStringPaths labels it, to bad and returns its path; ok is false
+// once n is past the last site. Map values are copied, edited and stored
+// back, since they are not addressable.
+func setNthAuthoredString(v reflect.Value, path string, n *int, bad string) (string, bool) {
+	switch v.Kind() {
+	case reflect.String:
+		if *n == 0 {
+			v.SetString(bad)
+			return path, true
+		}
+		*n--
+	case reflect.Pointer:
+		if !v.IsNil() {
+			return setNthAuthoredString(v.Elem(), path, n, bad)
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			if p, ok := setNthAuthoredString(v.Index(i), path+"[]", n, bad); ok {
+				return p, true
+			}
+		}
+	case reflect.Map:
+		for _, k := range v.MapKeys() {
+			val := v.MapIndex(k)
+			nk := reflect.New(k.Type()).Elem()
+			nk.Set(k)
+			if p, ok := setNthAuthoredString(nk, path+"{key}", n, bad); ok {
+				v.SetMapIndex(k, reflect.Value{})
+				v.SetMapIndex(nk, val)
+				return p, true
+			}
+			nv := reflect.New(val.Type()).Elem()
+			nv.Set(val)
+			if p, ok := setNthAuthoredString(nv, path+"{}", n, bad); ok {
+				v.SetMapIndex(k, nv)
+				return p, true
+			}
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if f := v.Type().Field(i); f.IsExported() {
+				if p, ok := setNthAuthoredString(v.Field(i), utf8JoinPath(path, f.Name), n, bad); ok {
+					return p, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// renderCanonical is the last point before encoding/json rewrites invalid
+// UTF-8 to U+FFFD and collapses names that then collide, so it refuses an
+// authored string that is not valid UTF-8 (#894). The setters and
+// NewDocument refuse such strings first; this covers a future path that
+// bypasses them. Every string site in Config, found by reflection, is tried.
+func TestRenderCanonicalRefusesNonUTF8Authored(t *testing.T) {
+	baseline := func() *Config {
+		return &Config{
+			Providers: map[string]ProviderConfig{"p": {BaseURL: "http://localhost:1", APIKey: "syn-key",
+				APIFormat: "openai-compat", CacheAffinity: "openai"}},
+			Models: map[string]ModelConfig{"r": {Name: "m", Provider: "p", Description: "d", Type: "dense",
+				Parameters: "7B", Capabilities: []string{"chat"}, Fallbacks: []string{"r2"}, ThinkMode: "toggle",
+				ThinkTags: &ThinkTagsConfig{Open: "<t>", Close: "</t>"}, Options: &SamplingOptions{}, Price: &ModelPrice{}}},
+			Defaults: map[string]string{"agent": "r"},
+		}
+	}
+	if _, err := renderCanonical([]byte("{}"), baseline()); err != nil {
+		t.Fatalf("baseline render: %v", err)
+	}
+	var got []string
+	for n := 0; ; n++ {
+		cfg, k := baseline(), n
+		path, ok := setNthAuthoredString(reflect.ValueOf(cfg).Elem(), "", &k, "<SYNMARK\xff>")
+		if !ok {
+			break
+		}
+		got = append(got, path)
+		t.Run(path, func(t *testing.T) {
+			_, err := renderCanonical([]byte("{}"), cfg)
+			assertDiag(t, err, CodeRenderError, SubjectNone, "")
+			if !strings.Contains(err.Error(), "invalid UTF-8") {
+				t.Fatalf("error = %q, want it to name invalid UTF-8", err)
+			}
+			assertNoEcho(t, err, "SYNMARK")
+		})
+	}
+	want := authoredStringPaths(reflect.TypeOf(Config{}), "")
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("string sites tried %v, want every authored string %v: populate the baseline", got, want)
+	}
+
+	t.Run("save leaves the file untouched", func(t *testing.T) {
+		path := writeTempConfig(t, nonUTF8Fixture)
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := LoadDocument(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulates a setter that skipped its check: saved, "p\xff" would
+		// become "p�" and replace the existing provider of that name.
+		d.authored.Providers["p\xff"] = ProviderConfig{BaseURL: "http://localhost:9"}
+		assertDiag(t, d.SaveReplace(path, d.Revision()), CodeRenderError, SubjectNone, "")
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("a refused save changed the file")
+		}
+	})
 }
