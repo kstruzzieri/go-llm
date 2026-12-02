@@ -421,17 +421,18 @@ func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute,
 	return warnings, outcomes, nil
 }
 
-// recommendationProblems keeps the first failed check per provider and cause.
+// recommendationProblems keeps the first candidate for each distinct provider failure.
 // If all candidates simply lack tool support, the repair is to configure a role.
 func recommendationProblems(outcomes []chainOutcome) []chainOutcome {
 	type causeAt struct {
 		cause    outcomeCause
 		provider string
+		lookup   lookupDetail
 	}
 	seen := map[causeAt]bool{}
 	var problems []chainOutcome
 	for _, o := range outcomes {
-		k := causeAt{o.cause, o.key.Provider}
+		k := causeAt{o.cause, o.key.Provider, o.lookup}
 		if o.cause == outcomeNoToolCall || o.cause == outcomeNotDeclared || seen[k] {
 			continue
 		}

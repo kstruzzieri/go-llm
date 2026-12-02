@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
@@ -102,6 +103,37 @@ type countingResolver struct {
 func (c countingResolver) ResolveToolCall(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, error) {
 	c.n.Add(1)
 	return c.toolCallResolver.ResolveToolCall(ctx, key)
+}
+
+// countingSessionStore observes every operation on the real persistent store.
+type countingSessionStore struct {
+	store conversation.Store
+	calls atomic.Int64
+}
+
+func (s *countingSessionStore) Load(ctx context.Context, id string) (*conversation.Conversation, error) {
+	s.calls.Add(1)
+	return s.store.Load(ctx, id)
+}
+
+func (s *countingSessionStore) Save(ctx context.Context, conv conversation.Conversation) (int64, error) {
+	s.calls.Add(1)
+	return s.store.Save(ctx, conv)
+}
+
+func (s *countingSessionStore) Delete(ctx context.Context, id string) error {
+	s.calls.Add(1)
+	return s.store.Delete(ctx, id)
+}
+
+func (s *countingSessionStore) List(ctx context.Context) ([]conversation.Summary, error) {
+	s.calls.Add(1)
+	return s.store.List(ctx)
+}
+
+func (s *countingSessionStore) Search(ctx context.Context, query string, opts conversation.SearchOptions) ([]conversation.SearchResult, error) {
+	s.calls.Add(1)
+	return s.store.Search(ctx, query, opts)
 }
 
 // liveREPL is golem's REPL run in process on a pipe, so a test can change
@@ -302,25 +334,62 @@ func TestStatusRepeatedBytes(t *testing.T) {
 
 // Review Focus 3: /status after /grants clear, with an uncovered remote and a
 // never-checked model, asks nothing, probes and looks up nothing, queries no
-// checkpoint and sends no request. Each counting seam is shown live first.
+// checkpoint or session store and sends no request. Each counter is exercised first.
 func TestStatusMakesNoCalls(t *testing.T) {
-	fx := newModelSwitchFixture(t, remoteModelURL)
-	fx.withSession(t, []string{"-allow-write"}, func(t *testing.T, sess *replSession) {
+	spacingEnv(t)
+	var requests atomic.Int64
+	server := mcServer{ids: []string{"agent-model"}}
+	serveViewHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		server.serve(w, r)
+	})
+	cfg := cfg857(t, prov857("local", "http://127.0.0.1")+","+prov857("cloud", "http://cloud.invalid"),
+		model857("agent", "agent-model", "local", full857)+","+model857("cloudrole", "remote-model", "cloud", weak857), `"agent":"agent","summarize":"agent"`)
+	fx := modelSwitchFixture{root: t.TempDir(), configPath: cfg}
+	fx.withSessionOpts(t, false, []string{"-allow-write", "-no-cap-probe=false"}, func(t *testing.T, sess *replSession) {
+		if sess.session == nil || sess.selection.resolver == nil {
+			t.Fatalf("missing live dependencies: session=%t resolver=%t", sess.session != nil, sess.selection.resolver != nil)
+		}
+		var lookups, thinkLookups, resolutions, checkpoints atomic.Int64
+		sess.selection.models = countingCaps{sess.selection.models, &lookups}
+		sess.thinkModels = countingCaps{sess.thinkModels, &thinkLookups}
+		sess.selection.resolver = countingResolver{sess.selection.resolver, &resolutions}
+		if err := sess.session.record(t.Context(), "first turn", "done"); err != nil {
+			t.Fatal(err)
+		}
+		store := &countingSessionStore{store: sess.session.store}
+		sess.session.store = store
+		checkpointQueryObserver = func(string) { checkpoints.Add(1) }
+		t.Cleanup(func() { checkpointQueryObserver = nil })
 		src := newCountingSource(sess, "yes\nno\n")
-		if got := slash(t, sess, "/model set cloudrole"); !strings.Contains(got, destinationGrantRetainedNotice) || src.answers.Load() != 1 {
-			t.Fatalf("setup: the remote grant was not taken: %q (%d answers)", got, src.answers.Load())
+
+		// Exercise each installed dependency before measuring the redraw.
+		requests.Store(0)
+		if got := slash(t, sess, "/model set cloudrole"); !strings.Contains(got, destinationGrantRetainedNotice) {
+			t.Fatalf("setup: the remote grant was not taken: %q", got)
 		}
 		slash(t, sess, "/grants clear")
-		var lookups, queries atomic.Int64
-		sess.selection.models = countingCaps{sess.selection.models, &lookups}
-		sess.thinkModels = countingCaps{sess.thinkModels, &lookups}
-		if sess.selection.resolver != nil {
-			sess.selection.resolver = countingResolver{sess.selection.resolver, &lookups}
+		slash(t, sess, "/think high")
+		if _, err := sess.session.switchTo(t.Context(), sess.session.id); err != nil {
+			t.Fatalf("reload persistent session: %v", err)
 		}
-		checkpointQueryObserver = func(string) { queries.Add(1) }
-		t.Cleanup(func() { checkpointQueryObserver = nil })
+		if _, err := sess.journal.store.countState(t.Context(), checkpointUndoing); err != nil {
+			t.Fatal(err)
+		}
+		key := provider.ModelKey{Provider: "local", Model: "agent-model"}
+		if _, err := sess.selection.resolver.ResolveToolCall(t.Context(), key); err != nil {
+			t.Fatal(err)
+		}
+		counters := map[string]*atomic.Int64{
+			"provider request": &requests, "prompt": &src.answers, "registry read": &lookups,
+			"think lookup": &thinkLookups, "capability resolution": &resolutions, "session-store access": &store.calls, "checkpoint query": &checkpoints,
+		}
+		for name, c := range counters {
+			if c.Swap(0) == 0 {
+				t.Fatalf("control missed %s", name)
+			}
+		}
 		sess.undoPending = 2
-		requests := fx.primary.requests() + fx.alt.requests()
 
 		out := statusOut(t, sess)
 		if !strings.Contains(out, "an interrupted undo exists (2 checkpoint(s)); /undo resumes it") {
@@ -329,30 +398,10 @@ func TestStatusMakesNoCalls(t *testing.T) {
 		if !strings.Contains(destBlock(statusBlock(out, "── model servers"), "cloud"), remoteNotAllowed.text()) {
 			t.Errorf("the cleared remote is not listed as not allowed:\n%s", out)
 		}
-		if n := queries.Load(); n != 0 {
-			t.Errorf("/status ran %d checkpoint queries", n)
-		}
-		if n := lookups.Load(); n != 0 {
-			t.Errorf("/status made %d registry reads", n)
-		}
-		if n := src.answers.Load(); n != 1 {
-			t.Errorf("/status asked %d questions", n-1)
-		}
-		if n := fx.primary.requests() + fx.alt.requests(); n != requests {
-			t.Errorf("/status sent %d requests", n-requests)
-		}
-
-		// Each seam sees a call made outside /status.
-		if _, err := sess.journal.store.countState(t.Context(), checkpointUndoing); err != nil || queries.Load() != 1 {
-			t.Errorf("the checkpoint observer missed a query (%v, %d)", err, queries.Load())
-		}
-		slash(t, sess, "/think high")
-		if lookups.Load() == 0 {
-			t.Error("the counting registry is not the session's")
-		}
-		slash(t, sess, "/model set cloudrole")
-		if src.answers.Load() != 2 {
-			t.Error("the counting prompt is not the session's")
+		for name, c := range counters {
+			if n := c.Load(); n != 0 {
+				t.Errorf("/status: %s count = %d, want zero", name, n)
+			}
 		}
 	})
 }
@@ -649,15 +698,31 @@ func localStatusConfig(t *testing.T) string {
 }
 
 func TestStatusWorkingNotesRepair(t *testing.T) {
-	spacingEnv(t)
-	brokenSessionStore(t)
-	args := dropFlags(viewArgs(localStatusConfig(t), t.TempDir(), "-agent-memory"), "-no-session")
-	stdout, stderr, err := runView(t, "/status\n", noHooks, args...)
-	if err != nil || !strings.Contains(stderr, "\nwarning: session disabled:") {
-		t.Fatalf("startup: %v\n%s", err, stderr)
-	}
-	if !strings.Contains(flat(attentionOf(stdout)), `Fix: fix the sessions database (golem printed "session disabled:" on stderr at startup), or drop -agent-memory`) {
-		t.Errorf("/status working-notes repair:\n%s", stdout)
+	for _, tc := range []struct {
+		name, session, diagnostic string
+	}{
+		{"blocked database", "", "session disabled:"},
+		{"invalid session", "bad/id", `session disabled: golem: invalid -session "bad/id"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spacingEnv(t)
+			args := dropFlags(viewArgs(localStatusConfig(t), t.TempDir(), "-agent-memory"), "-no-session")
+			if tc.session == "" {
+				brokenSessionStore(t)
+			} else {
+				args = append(args, "-session", tc.session)
+			}
+			stdout, stderr, err := runView(t, "/status\n", noHooks, args...)
+			if err != nil || !strings.Contains(stderr, "\nwarning: "+tc.diagnostic) {
+				t.Fatalf("startup: %v\n%s", err, stderr)
+			}
+			const repair = `Fix: fix what golem printed after "session disabled:" on stderr at startup, or drop -agent-memory`
+			for _, output := range []string{stderr, stdout} {
+				if !strings.Contains(flat(attentionOf(output)), repair) {
+					t.Errorf("missing working-notes repair:\n%s", output)
+				}
+			}
+		})
 	}
 }
 

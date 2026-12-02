@@ -909,6 +909,31 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 	}
 }
 
+func TestRecommendProblemsGroupByRepair(t *testing.T) {
+	keys := []provider.ModelKey{{Provider: "p", Model: "one"}, {Provider: "p", Model: "two"}, {Provider: "p", Model: "three"}}
+	for _, tc := range []struct {
+		name           string
+		lastStatus     int
+		wantRateLimits int
+	}{
+		{"same status", 401, 0},
+		{"different status", 429, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			resolver := &fakeToolResolver{errs: map[provider.ModelKey]error{
+				keys[0]: connStatusErr{code: 401}, keys[1]: connStatusErr{code: 401}, keys[2]: connStatusErr{code: tc.lastStatus},
+			}}
+			_, _, err := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: keys}, chainRoute{label: "agent"}, endpoint, resolver)
+			got := flat(fatalLine(err, copyFacts(t, true, false, false), consoleStyle{}))
+			if strings.Count(got, "HTTP 401") != 1 || strings.Count(got, "check its api key") != 1 ||
+				strings.Count(got, "HTTP 429") != tc.wantRateLimits || strings.Count(got, "rate limit to reset") != tc.wantRateLimits {
+				t.Errorf("fatal repairs: %s", got)
+			}
+		})
+	}
+}
+
 // copyFactsConfig is a loaded config under a fresh home: providers p, oc
 // (key from $OC_KEY), lit (a literal key) and ollama; agent chain p/m -> p/f;
 // p/f and p/d declared.

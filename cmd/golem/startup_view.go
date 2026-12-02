@@ -457,14 +457,14 @@ func commandsRow(ep golemruntime.EffectivePermissions, replTerminal bool) (text 
 	case agenttools.SandboxRuntimeSeatbelt:
 		text = "seatbelt sandbox · network " + ep.Command.Network
 		if narrows {
-			text += " · strict approval denies network to commands once exposed"
+			text += " · strict approval denies network to commands approved after exposure"
 		}
 	case agenttools.SandboxRuntimeBwrap:
 		text = "bwrap sandbox · network allowed"
 		if ep.Command.Network == "ip-denied" {
 			text = "bwrap sandbox · IP network denied (Unix sockets allowed)"
 		} else if narrows {
-			text += " · strict approval denies IP network to commands once exposed (Unix sockets allowed)"
+			text += " · strict approval denies IP network to commands approved after exposure (Unix sockets allowed)"
 		}
 	default:
 		emphasize = true

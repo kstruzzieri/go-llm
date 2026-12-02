@@ -181,6 +181,99 @@ func TestDurableReceiptSurvivesLaterFailure(t *testing.T) {
 	}
 }
 
+// An earlier recovery classified a landed write without an applied receipt,
+// then stopped before the seal. Both receipt lines belong to that seal.
+func TestRecoveryReceiptsOnSealHardeningFailure(t *testing.T) {
+	for _, mode := range []string{"startup", "late mount"} {
+		t.Run(mode, func(t *testing.T) {
+			spacingEnv(t)
+			root := t.TempDir()
+			// Resolved, since the store reports the path it hardens (macOS
+			// /var is a symlink to /private/var).
+			badPath, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sess *replSession
+			if mode == "late mount" {
+				sess = newMountSession(t, &captureCaller{answer: "ok"}, root)
+			}
+			ctx := t.Context()
+			store, err := openCheckpointStore(ctx, os.Getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, journal, err := buildWriteTools(root, store, os.Getenv, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beginTestTurn(t, journal, "crashed")
+			prepared, err := journal.Prepare(testRec("file", "", false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "file"), []byte("after-file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.recoverCommitIntent(ctx, prepared.(*checkpointPrepared).fileID); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// The open DB stays valid. Only the chmod performed after commit fails.
+			wantErr := fmt.Sprintf("checkpoint recovery: memory: %q is a directory", badPath)
+			var output string
+			if mode == "startup" {
+				hooks := runHooks{startAutoIndex: noHooks.startAutoIndex, afterCheckpointOpen: func(s *checkpointStore) error {
+					s.dbPath = badPath
+					return nil
+				}}
+				_, output, err = runView(t, "", hooks, viewArgs(localStatusConfig(t), root, "-allow-write")...)
+				if err == nil || err.Error() != "golem: "+wantErr {
+					t.Fatalf("startup error = %v, want %q", err, "golem: "+wantErr)
+				}
+			} else {
+				old := openCheckpointStoreFn
+				t.Cleanup(func() { openCheckpointStoreFn = old })
+				openCheckpointStoreFn = func(ctx context.Context, getenv func(string) string, root string) (*checkpointStore, error) {
+					s, err := old(ctx, getenv, root)
+					if err == nil {
+						s.dbPath = badPath
+					}
+					return s, err
+				}
+				output = slash(t, sess, "/allow-write")
+				if !strings.HasSuffix(output, "writes not enabled: "+wantErr+"\n") || sess.allowWrite {
+					t.Fatalf("late mount: %q", output)
+				}
+			}
+			const receipts = "recovered an interrupted turn as a checkpoint (1 file(s)); /undo can revert it\n" +
+				"recovered 1 unconfirmed mutation attempt(s); no applied receipt\n"
+			if !strings.Contains(output, receipts) || strings.Count(output, "recovered ") != 2 {
+				t.Errorf("recovery receipts: %q", output)
+			}
+
+			store, err = openCheckpointStore(ctx, os.Getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = store.Close() }()
+			_, journal, err = buildWriteTools(root, store, os.Getenv, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := recoverJoined(ctx, journal); err != nil || got != "" {
+				t.Fatalf("retry: receipts %q, error %v", got, err)
+			}
+			if n, err := store.countState(ctx, checkpointCompleted); err != nil || n != 1 {
+				t.Fatalf("completed checkpoints: %d, %v", n, err)
+			}
+		})
+	}
+}
+
 func TestRecoveryReceiptLineCounts(t *testing.T) {
 	cases := []struct {
 		name  string

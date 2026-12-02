@@ -20,7 +20,9 @@
 // golem section to stderr (workspace, primary model, where commands run,
 // profile), then, when something needs action, a numbered needs-attention list
 // whose entries each carry a Fix: line, then a hint that /status redraws the
-// view from current state. A headless run prints no golem section and no hint:
+// view from current state. Some startup warnings, such as failure to open
+// an explicit -rag-db, still print outside the count.
+// A headless run prints no golem section and no hint:
 // a "commands:" line when commands or a verifier can run, any "note:" lines,
 // then the needs-attention list when there is one. With -v the details print
 // just before needs attention: after the golem section, or after a headless
@@ -28,6 +30,7 @@
 // the profile, mounted tools, command runtime (with a native backend's network
 // policy and limits), scratch and verification state. In recommendation mode,
 // -v and /status list each candidate the tool check evaluated and its result.
+// When recommendation fails, distinct HTTP statuses get separate repairs.
 // /status also reports whether the current project guidance or an earlier
 // snapshot is still published. AgentFlow -plan and
 // -goal runs print neither the "commands:" line nor "permissions:". Session,

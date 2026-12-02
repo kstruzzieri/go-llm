@@ -497,6 +497,17 @@ func TestNativeProbeBeforeResources(t *testing.T) {
 	}
 }
 
+func TestPermissionsQuoteMarkFloods(t *testing.T) {
+	path := "/toolchain/b" + strings.Repeat("\u0301", 8)
+	got := renderPermissions(golemruntime.EffectivePermissions{Command: golemruntime.CommandPermissions{
+		Runtime: "seatbelt", ReadOnlyRoots: []string{path}, DeveloperDirectory: path, Env: []string{"GOMODCACHE=" + path},
+	}})
+	want := "/toolchain/b\u0301\u0301" + strings.Repeat(`\u0301`, 6)
+	if strings.Count(got, want) != 3 || strings.Contains(got, path) {
+		t.Errorf("permissions = %s", got)
+	}
+}
+
 // TestRunDeclaresToolchainOnce: run resolves each -sandbox-read-root to its
 // canonical spelling (a symlink to the real directory), respells a GOMODCACHE
 // typed through a root the same way, and asks for the active developer

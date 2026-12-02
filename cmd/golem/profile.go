@@ -319,16 +319,15 @@ func renderPermissions(ep golemruntime.EffectivePermissions) string {
 	// came without limits must still show its network policy.
 	if rt := agenttools.SandboxRuntime(ep.Command.Runtime); rt == agenttools.SandboxRuntimeSeatbelt || rt == agenttools.SandboxRuntimeBwrap {
 		line += " network=" + ep.Command.Network + " limits=" + strings.Join(ep.Command.Limits, "; ")
-		// The declared toolchain (#722), quoted like the approval preview and
-		// shown only when set, so earlier lines are unchanged.
+		// Quote each declared toolchain field before assembling the human notice.
 		if len(ep.Command.ReadOnlyRoots) > 0 {
-			line += " read-only-roots=" + previewValues(ep.Command.ReadOnlyRoots)
+			line += " read-only-roots=" + quotedFields(ep.Command.ReadOnlyRoots)
 		}
 		if ep.Command.DeveloperDirectory != "" {
-			line += " developer-dir=" + previewText(ep.Command.DeveloperDirectory)
+			line += " developer-dir=" + quotedField(ep.Command.DeveloperDirectory)
 		}
 		if len(ep.Command.Env) > 0 {
-			line += " env=" + previewValues(ep.Command.Env)
+			line += " env=" + quotedFields(ep.Command.Env)
 		}
 	}
 	scratch := "off"
@@ -343,4 +342,13 @@ func renderPermissions(ep golemruntime.EffectivePermissions) string {
 		line += "; restart with -profile trusted to enable retrieval, memory tools, writes or commands"
 	}
 	return line
+}
+
+// quotedFields formats the list-valued permissions fields.
+func quotedFields(values []string) string {
+	quoted := make([]string, len(values))
+	for i, value := range values {
+		quoted[i] = quotedField(value)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }
