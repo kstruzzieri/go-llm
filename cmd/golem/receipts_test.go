@@ -249,10 +249,21 @@ func TestRecoveryReceiptsOnSealHardeningFailure(t *testing.T) {
 					t.Fatalf("late mount: %q", output)
 				}
 			}
-			const receipts = "recovered an interrupted turn as a checkpoint (1 file(s)); /undo can revert it\n" +
-				"recovered 1 unconfirmed mutation attempt(s); no applied receipt\n"
-			if !strings.Contains(output, receipts) || strings.Count(output, "recovered ") != 2 {
-				t.Errorf("recovery receipts: %q", output)
+			// Whole lines, so a temp path containing "recovered " cannot count.
+			lines := strings.Split(output, "\n")
+			for _, want := range []string{
+				"recovered an interrupted turn as a checkpoint (1 file(s)); /undo can revert it",
+				"recovered 1 unconfirmed mutation attempt(s); no applied receipt",
+			} {
+				n := 0
+				for _, l := range lines {
+					if l == want {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Errorf("receipt %q printed %d times: %q", want, n, output)
+				}
 			}
 
 			store, err = openCheckpointStore(ctx, os.Getenv, root)
