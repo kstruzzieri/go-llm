@@ -62,10 +62,7 @@ func statusDetails(sess *replSession, v *startupView) []string {
 	} else {
 		d = append(d, "session: persistence off")
 	}
-	if l := projectContextStatus(sess); l != "" {
-		d = append(d, l)
-	}
-	d = append(d, retrieveStatus(sess), formatThinkOptions(sess.runtime.ModelOptions()))
+	d = append(d, projectContextStatus(sess), retrieveStatus(sess), formatThinkOptions(sess.runtime.ModelOptions()))
 	if src := sess.selection.ceilingSource; src == inputCeilingExplicit || src == inputCeilingChainMinimum {
 		d = append(d, inputCeilingResolution{ceiling: sess.runtime.Budget().InputCeiling, source: src}.line())
 	}
@@ -76,29 +73,30 @@ func statusDetails(sess *replSession, v *startupView) []string {
 	return append(d, "last routed: "+displayField(last), renderPermissions(sess.runtime.EffectivePermissions()))
 }
 
-// projectContextStatus is the one project-context row: disabled, unavailable
-// (never inferred as "no documents"), no documents, else approval now and
-// whether a context is published. "" without project-context state.
+// projectContextStatus reports the latest observation alongside the last
+// successfully published grant key. Revocation can precede removal.
 func projectContextStatus(sess *replSession) string {
 	s := sess.projectContext
-	switch {
-	case s == nil:
-		return ""
-	case s.disabled:
+	if s != nil && s.disabled {
 		return "project context: disabled (-no-project-context)"
-	case s.unavailable:
-		return "project context: unavailable"
-	case len(s.docs) == 0:
-		return "project context: no documents"
 	}
-	state, published := "not approved", "not published"
-	if s.trusted(sess.grants) {
-		state = "approved"
-	}
+	published := "not published"
 	if sess.publishedProjectKey != "" {
-		published = "published"
+		published = "an earlier context is still published"
+		if s != nil && len(s.docs) > 0 && sess.publishedProjectKey == s.grantKey {
+			published = "published"
+		}
 	}
-	return "project context: " + state + ", " + published
+	switch {
+	case s == nil || s.unavailable:
+		return "project context: unavailable; " + published
+	case len(s.docs) == 0:
+		return "project context: no documents; " + published
+	case s.trusted(sess.grants):
+		return "project context: approved, " + published
+	default:
+		return "project context: not approved, " + published
+	}
 }
 
 // retrieveStatus is the retrieve row: the mounted wrapper's state and reader
@@ -137,7 +135,8 @@ func statusAttention(style consoleStyle, sess *replSession, v *startupView) stri
 	if sel.ceilingSource == inputCeilingSafeFallback {
 		e := inputCeilingResolution{
 			ceiling: sess.runtime.Budget().InputCeiling, source: inputCeilingSafeFallback,
-			fallbackReason: sel.ceilingReason, fallbackSelectors: sel.ceilingSelectors, explicitReserve: sel.ceilingExplicitReserve,
+			fallbackReason: sel.ceilingReason, fallbackSelectors: sel.ceilingSelectors,
+			failedLookups: sel.ceilingFailedLookups, explicitReserve: sel.ceilingExplicitReserve,
 		}.problem(rf)
 		ceiling = &e
 	}

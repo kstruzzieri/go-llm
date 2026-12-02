@@ -26,7 +26,10 @@
 // just before needs attention: after the golem section, or after a headless
 // run's commands and note lines. They include the "permissions:" line naming
 // the profile, mounted tools, command runtime (with a native backend's network
-// policy and limits), scratch and verification state. AgentFlow -plan and
+// policy and limits), scratch and verification state. In recommendation mode,
+// -v and /status list each candidate the tool check evaluated and its result.
+// /status also reports whether the current project guidance or an earlier
+// snapshot is still published. AgentFlow -plan and
 // -goal runs print neither the "commands:" line nor "permissions:". Session,
 // memory, and agent-memory features write per-user databases outside the
 // workspace.

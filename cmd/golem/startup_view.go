@@ -452,24 +452,26 @@ func commandsRow(ep golemruntime.EffectivePermissions, replTerminal bool) (text 
 		}
 		return "none mounted", false
 	}
-	native := true
+	narrows := ep.StrictApproval && ep.Command.Network == "allowed"
 	switch agenttools.SandboxRuntime(ep.Command.Runtime) {
 	case agenttools.SandboxRuntimeSeatbelt:
 		text = "seatbelt sandbox · network " + ep.Command.Network
+		if narrows {
+			text += " · strict approval denies network to commands once exposed"
+		}
 	case agenttools.SandboxRuntimeBwrap:
 		text = "bwrap sandbox · network allowed"
 		if ep.Command.Network == "ip-denied" {
 			text = "bwrap sandbox · IP network denied (Unix sockets allowed)"
+		} else if narrows {
+			text += " · strict approval denies IP network to commands once exposed (Unix sockets allowed)"
 		}
 	default:
-		native, emphasize = false, true
+		emphasize = true
 		text = "not sandboxed: commands run with your files and network"
 	}
 	if !cmd {
 		text = "post-write verifier only · " + text
-	}
-	if ep.StrictApproval && native && ep.Command.Network == "allowed" {
-		text += " · strict approval denies network once exposed"
 	}
 	return text, emphasize
 }

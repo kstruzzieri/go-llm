@@ -57,7 +57,7 @@ func workingNotesProblem() attentionEntry {
 	return attentionEntry{
 		headline:    parts("agent memory can't save working notes: the session store did not open"),
 		consequence: "Golem works without working notes.",
-		fix:         parts("fix the session warning above, or drop ", keep("-agent-memory")),
+		fix:         parts(`fix the sessions database (golem printed "session disabled:" on stderr at startup), or drop `, keep("-agent-memory")),
 	}
 }
 

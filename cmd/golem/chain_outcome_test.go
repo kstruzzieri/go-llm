@@ -786,8 +786,15 @@ func TestRecommendNoCandidateOutcome(t *testing.T) {
 			}
 			_, outs, err := preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, noEndpoints, res)
 			want := []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeNoCandidate}}
+			if res != nil {
+				want[0].cause, want[0].key = outcomeNoToolCall, cand
+			}
 			if err == nil || !reflect.DeepEqual(outs, want) {
 				t.Errorf("outcomes = %+v, %v; want %+v", outs, err, want)
+			}
+			oe, ok := preflightOutcomesOf(err)
+			if !ok || len(oe.outcomes) != 1 || oe.outcomes[0].cause != outcomeNoCandidate {
+				t.Errorf("failed recommendation lost the no-candidate repair: %+v", oe)
 			}
 		})
 	}
@@ -806,10 +813,14 @@ func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
 	if err == nil || err.Error() != machineError {
 		t.Fatalf("machine error = %v, want %q", err, machineError)
 	}
-	if len(outcomes) != 1 || outcomes[0].key != first || outcomes[0].cause != outcomeInconclusive {
+	if len(outcomes) != 2 || outcomes[0].key != first || outcomes[1].key != second ||
+		outcomes[0].cause != outcomeInconclusive || outcomes[1].cause != outcomeInconclusive {
 		t.Fatalf("recommendation outcomes = %+v", outcomes)
 	}
 	got := fatalLine(err, copyFacts(t, true, false, false), consoleStyle{})
+	if strings.Contains(got, "p/second") {
+		t.Errorf("fatal diagnostic repeats a shared problem:\n%s", got)
+	}
 	for _, want := range []string{"no recommended model could be confirmed", "p/first is not confirmed to call tools", "The tool-call check was inconclusive."} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
@@ -817,9 +828,7 @@ func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
 	}
 }
 
-// TestRecommendOutcomesCapped pins recommendation mode's outcomes: one per
-// (cause, provider), the first candidate seen; a failed check recorded as a
-// failed check, not as "no candidate"; and the machine error text as before.
+// Details retain each candidate. Problems name the first per cause and provider.
 func TestRecommendOutcomesCapped(t *testing.T) {
 	const (
 		refusedErr = "golem: no recommended model could be confirmed tool-capable: the automatic capability checks for this run are used up; the next golem run has a fresh allowance, and golem models -probe-all checks the configured agent chain"
@@ -861,8 +870,12 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 			if err == nil || err.Error() != tt.wantErr {
 				t.Fatalf("err = %v\nwant %q", err, tt.wantErr)
 			}
-			if !reflect.DeepEqual(outs, tt.want) {
-				t.Errorf("outcomes =\n%+v\nwant\n%+v", outs, tt.want)
+			if len(outs) != len(tt.keys) {
+				t.Errorf("got %d outcomes for %d candidates", len(outs), len(tt.keys))
+			}
+			oe, ok := preflightOutcomesOf(err)
+			if !ok || !reflect.DeepEqual(oe.outcomes, tt.want) {
+				t.Errorf("problem outcomes = %+v, want %+v", oe, tt.want)
 			}
 		})
 	}

@@ -382,9 +382,9 @@ func TestCommandsRowCases(t *testing.T) {
 		{"bwrap allowed", golemruntime.EffectivePermissions{Profile: trusted, Tools: cmd, Command: golemruntime.CommandPermissions{Runtime: "bwrap", Network: "allowed"}}, true, "bwrap sandbox · network allowed", false},
 		{"host", golemruntime.EffectivePermissions{Profile: trusted, Tools: cmd, Command: host}, true, "not sandboxed: commands run with your files and network", true},
 		{"strict approval narrows allowed network", golemruntime.EffectivePermissions{Profile: trusted, Tools: cmd, StrictApproval: true, Command: golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "allowed"}}, true,
-			"seatbelt sandbox · network allowed · strict approval denies network once exposed", false},
+			"seatbelt sandbox · network allowed · strict approval denies network to commands once exposed", false},
 		{"strict approval, bwrap allowed", golemruntime.EffectivePermissions{Profile: trusted, Tools: cmd, StrictApproval: true, Command: golemruntime.CommandPermissions{Runtime: "bwrap", Network: "allowed"}}, true,
-			"bwrap sandbox · network allowed · strict approval denies network once exposed", false},
+			"bwrap sandbox · network allowed · strict approval denies IP network to commands once exposed (Unix sockets allowed)", false},
 		{"strict approval, network already denied", golemruntime.EffectivePermissions{Profile: trusted, Tools: cmd, StrictApproval: true, Command: golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "denied"}}, true, "seatbelt sandbox · network denied", false},
 		{"strict approval on host", golemruntime.EffectivePermissions{Profile: trusted, Tools: cmd, StrictApproval: true, Command: host}, true, "not sandboxed: commands run with your files and network", true},
 	} {

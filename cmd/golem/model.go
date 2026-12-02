@@ -213,6 +213,7 @@ type modelSelection struct {
 	// /status names its repair (#857).
 	ceilingReason          fallbackReason
 	ceilingSelectors       []string
+	ceilingFailedLookups   []string
 	ceilingExplicitReserve bool
 	// checkOutcomes are this selection's last published tool-capability
 	// check: what /status and the startup notes read (#857).
@@ -535,6 +536,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 	next.ceilingFallbackFrom = prep.ceiling.fallbackFrom
 	next.ceilingReason = prep.ceiling.fallbackReason
 	next.ceilingSelectors = prep.ceiling.fallbackSelectors
+	next.ceilingFailedLookups = prep.ceiling.failedLookups
 	next.ceilingExplicitReserve = prep.ceiling.explicitReserve
 	next.checkOutcomes = prep.outcomes
 	return modelSwitch{

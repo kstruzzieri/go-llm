@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -596,6 +597,70 @@ func TestStatusCeilingFollowsSelection(t *testing.T) {
 	})
 }
 
+func TestStatusCeilingRepairsModelLookupAndMissingWindow(t *testing.T) {
+	spacingEnv(t)
+	healthy := &mcServer{ids: []string{"big", "unknown"}}
+	serveViewHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "127.0.0.2" {
+			http.Error(w, "private provider diagnostic", http.StatusServiceUnavailable)
+			return
+		}
+		healthy.serve(w, r)
+	})
+	providers := prov857("local", "http://127.0.0.1") + "," + prov857("down", "http://127.0.0.2")
+	fallback := model857("offline", "configured", "down", full857) // already has context_window
+	unknown := `"nowin":{"name":"unknown","provider":"local","type":"dense","capabilities":` + full857 + `}`
+	for _, tc := range []struct {
+		name      string
+		fallbacks []string
+	}{
+		{"lookup failed", []string{"offline"}},
+		{"missing window", []string{"nowin"}},
+		{"both", []string{"nowin", "offline"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := fallbacks857(model857("agent", "big", "local", full857), tc.fallbacks...)
+			cfg := cfg857(t, providers, primary+","+fallback+","+unknown, `"agent":"agent"`)
+			stdout, stderr, err := runView(t, "/status\n", noHooks, viewArgs(cfg, t.TempDir())...)
+			if err != nil {
+				t.Fatalf("run: %v\n%s", err, stderr)
+			}
+			for _, out := range []string{stderr, stdout} {
+				first, _, _ := strings.Cut(attentionOf(out), "\n2  ")
+				entry := flat(first)
+				lookup := slices.Contains(tc.fallbacks, "offline")
+				window := slices.Contains(tc.fallbacks, "nowin")
+				if strings.Contains(entry, "model lookup failed for down/configured") != lookup ||
+					strings.Contains(entry, "fix the model lookup for down/configured") != lookup ||
+					strings.Contains(entry, `set "context_window" for local/unknown in `+cfg) != window ||
+					strings.Contains(entry, `"context_window"`) != window ||
+					strings.Contains(entry, "private provider diagnostic") {
+					t.Errorf("unexpected ceiling entry:\n%s", entry)
+				}
+			}
+		})
+	}
+}
+
+func localStatusConfig(t *testing.T) string {
+	t.Helper()
+	serveViewHTTP(t, (&mcServer{ids: []string{"agent-model"}}).serve)
+	return cfg857(t, prov857("local", "http://127.0.0.1"), model857("agent", "agent-model", "local", full857), `"agent":"agent"`)
+}
+
+func TestStatusWorkingNotesRepair(t *testing.T) {
+	spacingEnv(t)
+	brokenSessionStore(t)
+	args := dropFlags(viewArgs(localStatusConfig(t), t.TempDir(), "-agent-memory"), "-no-session")
+	stdout, stderr, err := runView(t, "/status\n", noHooks, args...)
+	if err != nil || !strings.Contains(stderr, "\nwarning: session disabled:") {
+		t.Fatalf("startup: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(flat(attentionOf(stdout)), `Fix: fix the sessions database (golem printed "session disabled:" on stderr at startup), or drop -agent-memory`) {
+		t.Errorf("/status working-notes repair:\n%s", stdout)
+	}
+}
+
 // After /grants clear a granted remote reads not allowed, and an approved
 // project context reads not approved while its publication stays.
 func TestStatusAfterGrantsClear(t *testing.T) {
@@ -734,11 +799,11 @@ func TestStatusUndoNoteClears(t *testing.T) {
 // row: disabled, unavailable (never "no documents"), no documents (once),
 // and approval and publication separately.
 func TestStatusGitAndProjectContext(t *testing.T) {
+	cfg := localStatusConfig(t)
 	t.Run("git refresh", func(t *testing.T) {
 		spacingEnv(t)
 		repo := gitContextTestRepo(t)
 		gitContextTestCommit(t, repo, "tracked.go", "package x\n", "base")
-		cfg, _ := spacingConfig(t)
 		r := startLiveREPL(t, runHooks{}, dropFlags(viewArgs(cfg, repo), "-no-git-context")...)
 		if out := r.cmd("/status"); !strings.Contains(out, "\ngit context: main, clean, 1 recent commit\n") {
 			t.Fatalf("setup: git row:\n%s", out)
@@ -756,7 +821,6 @@ func TestStatusGitAndProjectContext(t *testing.T) {
 	})
 	project := func(t *testing.T, root string, extra ...string) string {
 		t.Helper()
-		cfg, _ := spacingConfig(t)
 		stdout, stderr, err := runView(t, "/status\n", noHooks, append(dropFlags(viewArgs(cfg, root), "-no-project-context"), extra...)...)
 		if err != nil {
 			t.Fatalf("run: %v\n%s", err, stderr)
@@ -769,7 +833,6 @@ func TestStatusGitAndProjectContext(t *testing.T) {
 	}
 	t.Run("disabled", func(t *testing.T) {
 		spacingEnv(t)
-		cfg, _ := spacingConfig(t)
 		stdout, _, err := runView(t, "/status\n", noHooks, viewArgs(cfg, t.TempDir())...)
 		if err != nil || !strings.Contains(stdout, "\nproject context: disabled (-no-project-context)\n") {
 			t.Errorf("run = %v:\n%s", err, stdout)
@@ -783,13 +846,13 @@ func TestStatusGitAndProjectContext(t *testing.T) {
 			t.Skipf("symlink: %v", err)
 		}
 		out := project(t, t.TempDir())
-		if !strings.Contains(out, "\nproject context: unavailable\n") || strings.Contains(out, "no documents") {
+		if !strings.Contains(out, "\nproject context: unavailable; not published\n") || strings.Contains(out, "no documents") {
 			t.Errorf("discovery failure:\n%s", out)
 		}
 	})
 	t.Run("no documents", func(t *testing.T) {
 		spacingEnv(t)
-		if out := project(t, t.TempDir()); strings.Count(out, "project context:") != 1 || !strings.Contains(out, "\nproject context: no documents\n") {
+		if out := project(t, t.TempDir()); strings.Count(out, "project context:") != 1 || !strings.Contains(out, "\nproject context: no documents; not published\n") {
 			t.Errorf("empty workspace:\n%s", out)
 		}
 	})
@@ -1100,7 +1163,7 @@ func TestStatusHostileNames(t *testing.T) {
 func TestStatusNumbersProblemsAsStartup(t *testing.T) {
 	spacingEnv(t)
 	brokenSessionStore(t)
-	m := newMock857(t, "agent-model", "fb-model", "qwen3-embedding:8b")
+	serveViewHTTP(t, (&mcServer{ids: []string{"agent-model", "fb-model", "qwen3-embedding:8b"}}).serve)
 	root := t.TempDir()
 	seedAutoIndex(t, root, 2)
 	dir := filepath.Join(t.TempDir(), "commands")
@@ -1111,7 +1174,7 @@ func TestStatusNumbersProblemsAsStartup(t *testing.T) {
 	r.Name = "help"
 	writeRecipe(t, dir, "help.recipe.json", r)
 	agent := fallbacks857(`"agent":{"name":"agent-model","provider":"local","type":"dense","think_mode":"none","capabilities":`+full857+`}`, "fb1")
-	cfg := cfg857(t, prov857("local", m.URL), agent+`,"fb1":{"name":"fb-model","provider":"local","type":"dense","think_mode":"none","context_window":32768,"capabilities":`+weak857+`}`+
+	cfg := cfg857(t, prov857("local", "http://127.0.0.1"), agent+`,"fb1":{"name":"fb-model","provider":"local","type":"dense","think_mode":"none","context_window":32768,"capabilities":`+weak857+`}`+
 		`,"embedding":{"name":"qwen3-embedding:8b","provider":"local","type":"embedding","dimensions":768,"capabilities":["embed"]}`,
 		`"agent":"agent","embedding":"embedding"`)
 	hooks := runHooks{startAutoIndex: noHooks.startAutoIndex, afterSessionReady: func(s *replSession) error {

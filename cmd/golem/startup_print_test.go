@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,6 +59,30 @@ func runView(t *testing.T, input string, hooks runHooks, args ...string) (stdout
 	}
 	err = run(args, in, out, errf, hooks)
 	return readRunTestFile(t, out), readRunTestFile(t, errf), err
+}
+
+// serveViewHTTP runs the CLI's provider requests against a handler in memory.
+func serveViewHTTP(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	http.DefaultTransport = &http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer func() { _ = server.Close() }()
+			req, err := http.ReadRequest(bufio.NewReader(server))
+			if err != nil {
+				return
+			}
+			defer func() { _ = req.Body.Close() }()
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			resp := rec.Result()
+			defer func() { _ = resp.Body.Close() }()
+			_ = resp.Write(server)
+		}()
+		return client, nil
+	}}
 }
 
 // blockKind names a stderr block by its first line.
@@ -1571,6 +1597,29 @@ func TestRecommendationChainDetail(t *testing.T) {
 	}
 	if d := detailsOf(stderr); !strings.Contains(d, "\ntool-capability check at startup\n  model recommendation (use case: agent): a candidate was found; its tool calls were not checked at startup\n") || strings.Contains(d, "serving") {
 		t.Errorf("-v chain listing:\n%s", d)
+	}
+}
+
+func TestRecommendationDetailsIncludeNegativeCandidates(t *testing.T) {
+	spacingEnv(t)
+	srv := &mcServer{ids: []string{"a", "a2", "b"}, checks: map[string]int{}}
+	serveViewHTTP(t, srv.serve)
+	cfg := cfg857(t, prov857("lc", "http://127.0.0.1"), model857("first", "a", "lc", weak857)+","+
+		model857("second", "a2", "lc", weak857)+","+model857("third", "b", "lc", ""), "")
+	stdout, stderr, err := runView(t, "/status\n", noHooks, dropFlags(viewArgs(cfg, t.TempDir(), "-v"), "-no-cap-probe")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	for _, out := range []string{stderr, stdout} {
+		d := detailsOf(out)
+		for _, row := range []string{"recommended lc/a  no tool call", "recommended lc/a2  no tool call", "recommended lc/b  passed"} {
+			if !strings.Contains(d, "\n  "+row+"\n") {
+				t.Errorf("missing %q in details:\n%s", row, d)
+			}
+		}
+		if attentionOf(out) != "" {
+			t.Errorf("skipped recommendations counted:\n%s", attentionOf(out))
+		}
 	}
 }
 

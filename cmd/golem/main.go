@@ -2235,13 +2235,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		grounding:        groundingSvc,
 		thinkModels:      bundle.Models,
 		selection: modelSelection{
-			requested:           startupSelector(cfg, activeRoute),
-			requestedKind:       startupSelectorKind(cfg, activeRoute),
-			chain:               slices.Clone(plan.chain),
-			useCase:             plan.useCase,
-			useRecommend:        plan.useRecommend,
-			ceilingSource:       inputCeiling.source,
-			ceilingFallbackFrom: inputCeiling.fallbackFrom,
+			requested:              startupSelector(cfg, activeRoute),
+			requestedKind:          startupSelectorKind(cfg, activeRoute),
+			chain:                  slices.Clone(plan.chain),
+			useCase:                plan.useCase,
+			useRecommend:           plan.useRecommend,
+			ceilingSource:          inputCeiling.source,
+			ceilingFallbackFrom:    inputCeiling.fallbackFrom,
+			ceilingReason:          inputCeiling.fallbackReason,
+			ceilingSelectors:       inputCeiling.fallbackSelectors,
+			ceilingFailedLookups:   inputCeiling.failedLookups,
+			ceilingExplicitReserve: inputCeiling.explicitReserve,
 			// The frozen inputs a later /model set re-prepares from: exactly
 			// the values used above, never re-resolved (#376 M2).
 			effective:       bundle.Effective,
@@ -2264,8 +2268,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mountedRetrieval, f.ragDB != "" && retrievalEnabled
 	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
 	sess.selection.checkOutcomes = prep.outcomes
-	sess.selection.ceilingReason, sess.selection.ceilingSelectors, sess.selection.ceilingExplicitReserve =
-		inputCeiling.fallbackReason, inputCeiling.fallbackSelectors, inputCeiling.explicitReserve
 	if pendingTrust {
 		projectState.approve(grants, projectState.digest)
 		sess.publishedProjectKey = projectState.grantKey

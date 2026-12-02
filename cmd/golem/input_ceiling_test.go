@@ -469,19 +469,19 @@ func TestResolveInputCeiling_NotFoundEntryDoesNotSetCeiling(t *testing.T) {
 		{
 			name:     "unreachable fallback keeps the safe default and is named",
 			chain:    []string{"test/big", "test/gone", "test/down"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "test/down", fallbackSelectors: []string{"test/down"}},
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "test/down", failedLookups: []string{"test/down"}},
 			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for test/down)",
 		},
 		{
 			name:     "every safe-default entry is named in chain order",
 			chain:    []string{"down-any", "test/big", "nowin"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "down-any, test/nowin", fallbackSelectors: []string{"down-any", "test/nowin"}},
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "down-any, test/nowin", failedLookups: []string{"down-any"}, fallbackSelectors: []string{"test/nowin"}},
 			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for down-any, test/nowin)",
 		},
 		{
 			name:     "an entry resolving to no profile keeps the safe default and is named",
 			chain:    []string{"test/big", "nilprof"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "nilprof", fallbackSelectors: []string{"nilprof"}},
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "nilprof", failedLookups: []string{"nilprof"}},
 			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for nilprof)",
 		},
 		{
@@ -634,7 +634,11 @@ func TestInputCeilingSafeFallbackProblem(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := entryTextOf(tt.r.problem(tt.rf))
-			if want := (entryText{headline: tt.headline, consequence: works, fix: tt.fix}); got != want {
+			consequence := works
+			if tt.r.fallbackReason == fallbackReserve {
+				consequence = "Golem starts, but goals on this route are refused until the reserve or the models change."
+			}
+			if want := (entryText{headline: tt.headline, consequence: consequence, fix: tt.fix}); got != want {
 				t.Errorf("entry =\n%+v\nwant\n%+v", got, want)
 			}
 			if tt.r.fallbackReason == fallbackReserve && (strings.Contains(got.fix, "-input-ceiling") || !tt.r.explicitReserve && strings.Contains(got.fix, "lower -output-reserve")) {
