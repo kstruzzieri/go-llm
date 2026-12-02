@@ -118,13 +118,9 @@ var newMemoryRecordStore = memory.NewMemoryRecordStore
 // warning plus a disabled feature, never a startup error. A DB open failure
 // disables all requested features sharing the handle; once the user store is
 // constructed, an agent-memory failure disables agent memory only (optional
-// wiring must not turn a healthy user-memory feature off). A signing identity
-// this open created is announced through emit (nil is allowed) once the
-// record store constructor returns, before the final hardening step: on
-// success, and also when the constructor published the key and then failed.
-// The ID is the one the store reports (RecordStoreConfig.OnKeyCreated), never
-// a guess from the key file, so a key another process created is not
-// announced.
+// wiring must not turn a healthy user-memory feature off). When this open
+// publishes a signing key, emit receives its creation receipt immediately.
+// It runs under the store's initialization lock and may be nil.
 func openMemoryRuntime(ctx context.Context, getenv func(string) string, root string, wantUser, wantRecords bool, emit func(string)) memoryRuntime {
 	var rt memoryRuntime
 	if !wantUser && !wantRecords {
@@ -166,16 +162,13 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 		keyDir, rerr := memory.DefaultRecordKeyDir(dbPath)
 		var rs *memory.MemoryRecordStore
 		if rerr == nil {
-			// The store reports a key only this open published, also when the
-			// open then fails (the retry refuses the unmarked key); the
-			// callback runs under the database write lock, so it only records
-			// the ID and the receipt prints once the constructor returns.
-			created := ""
-			rs, rerr = newMemoryRecordStore(ctx, db, memory.RecordStoreConfig{KeyDir: keyDir, Writer: memory.WriterGolem,
-				OnKeyCreated: func(id string) { created = id }})
-			if created != "" && emit != nil {
-				emit("agent memory: created signing identity " + created)
+			cfg := memory.RecordStoreConfig{KeyDir: keyDir, Writer: memory.WriterGolem}
+			if emit != nil {
+				cfg.OnKeyCreated = func(id string) {
+					emit("agent memory: created signing identity " + id)
+				}
 			}
+			rs, rerr = newMemoryRecordStore(ctx, db, cfg)
 		}
 		if rerr != nil {
 			rt.warns = append(rt.warns, "agent memory disabled: "+rerr.Error())

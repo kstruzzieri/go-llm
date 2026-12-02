@@ -530,14 +530,15 @@ func TestAgentMemoryReceiptWhenStoreFailsAfterKeyCreation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(keyDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(keyDir, "trusted"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	var lines []string
-	emit := func(l string) { lines = append(lines, l) }
+	emit := func(line string) {
+		lines = append(lines, line)
+		// Loading retained verifiers is the next step after key publication.
+		// If Golem defers the receipt until open returns, this failure is too late.
+		if err := os.WriteFile(filepath.Join(keyDir, "trusted"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for attempt := 1; attempt <= 2; attempt++ {
 		rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, emit)
 		if rt.records != nil || len(rt.warns) != 1 || !strings.HasPrefix(rt.warns[0], "agent memory disabled:") {
