@@ -576,8 +576,9 @@ func discoveryMisses(issues []backendIssue, chain []chainOutcome) (problems []at
 
 // bootstrapIssue is one provider bootstrap warning as facts (#857 C4-C6):
 // op "register" is a provider that could not be set up, cause its safe
-// words; any other op is a failed model listing, lookup its failure.
-// purposes are the request purposes the provider was admitted for.
+// words; an empty op is a warning golem cannot classify; any other op is a
+// failed model listing, lookup its failure. purposes are the request
+// purposes the provider was admitted for.
 type bootstrapIssue struct {
 	provider, op string
 	lookup       lookupDetail
@@ -592,7 +593,8 @@ func bootstrapIssues(warns []error, purposes func(provider string) []string, res
 	for _, w := range warns {
 		pw := (*providerbootstrap.ProviderWarning)(nil)
 		if !errors.As(w, &pw) {
-			continue // ponytail: bootstrap reports only ProviderWarning values
+			out = append(out, bootstrapIssue{}) // never dropped; no text survives
+			continue
 		}
 		bi := bootstrapIssue{provider: pw.Provider, op: pw.Op}
 		if pw.Op == "register" {
@@ -615,6 +617,14 @@ func bootstrapIssues(warns []error, purposes func(provider string) []string, res
 func bootstrapProblems(issues []bootstrapIssue, chain []chainOutcome, rf repairFacts) (problems []attentionEntry, details []string) {
 	for _, bi := range issues {
 		name := displayField(bi.provider)
+		if bi.op == "" {
+			problems = append(problems, attentionEntry{
+				headline:    parts("provider setup reported a problem golem cannot describe"),
+				consequence: "Some requests may fail.",
+				fix:         parts("check the providers", inConfig(rf), ", then restart golem"),
+			})
+			continue
+		}
 		if bi.op == "register" {
 			problems = append(problems, attentionEntry{
 				headline:    parts(field(bi.provider), " could not be set up"),

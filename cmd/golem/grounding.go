@@ -599,11 +599,10 @@ func groundingProblem(f flags, retrievalAvailable, retrievalProblem, noEmbedding
 		return nil
 	case !retrievalAvailable:
 		e.headline = parts(keep("-grounding"), " had no effect: retrieval is off")
+		// ponytail: no suppressAutoTools branch. Inspect and a native
+		// sandbox, the two that keep retrieval off, refuse -grounding at
+		// validation (validateProfile, validateSandboxFlags).
 		switch {
-		case f.suppressAutoTools:
-			// A native sandbox session turns retrieval off whatever the flags
-			// say, so no index or flag change brings it back.
-			e.fix = parts("drop ", keep("-grounding"))
 		case f.noRag:
 			e.fix = parts("drop ", keep("-no-rag"), ", or drop ", keep("-grounding"))
 		case retrievalProblem:

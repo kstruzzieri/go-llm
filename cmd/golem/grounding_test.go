@@ -1038,7 +1038,6 @@ func TestGroundingStartupWarning(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		enabled     bool
-		suppressed  bool // a native sandbox session
 		available   bool
 		noEmbedding bool
 		missing     string
@@ -1052,14 +1051,14 @@ func TestGroundingStartupWarning(t *testing.T) {
 		// Both broken: one problem, and it names the cause the user can act on
 		// first. Two entries about one disabled flag read like two problems.
 		{name: "retrieval takes precedence over chain", enabled: true, missing: config.UseCaseVerify, want: noRetrieval},
-		// An index cannot be built without an embedding model, and a native
-		// sandbox keeps retrieval off whatever is configured.
+		// An index cannot be built without an embedding model. (Inspect and a
+		// native sandbox, which keep retrieval off, refuse -grounding before
+		// startup: TestValidateFlagsProfile, TestValidateFlagsSandbox.)
 		{name: "no embedding model", enabled: true, noEmbedding: true, want: noRetrieval, wantFix: "set defaults.embedding in ~/models.json, or drop -grounding"},
-		{name: "native sandbox", enabled: true, suppressed: true, noEmbedding: true, want: noRetrieval, wantFix: "drop -grounding"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, fix := "", ""
-			if p := groundingProblem(flags{grounding: tc.enabled, suppressAutoTools: tc.suppressed}, tc.available, false, tc.noEmbedding, tc.missing, loadedFacts); p != nil {
+			if p := groundingProblem(flags{grounding: tc.enabled}, tc.available, false, tc.noEmbedding, tc.missing, loadedFacts); p != nil {
 				got, fix = partsText(p.headline), partsText(p.fix)
 			}
 			if got != tc.want {

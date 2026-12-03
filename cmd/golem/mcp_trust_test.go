@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/mcpclient"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -831,5 +832,30 @@ func TestMCPTrustRejectsToolSelection(t *testing.T) {
 	}
 	if f.deletes.Load() != 0 {
 		t.Fatal("a rejected -mcp-tools command contacted the server")
+	}
+}
+
+// A pin store failure of any type reaches a pinUnavailableError as a
+// *pinStoreError, never a typed nil: errors.Is through its Unwrap must not
+// panic, and still matches the data-directory sentinels its cause matches.
+func TestPinStoreFailureNeverTypedNil(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		noDir bool
+	}{
+		{"already typed", &pinStoreError{cause: datadir.ErrNoDataDir}, true},
+		{"foreign, no data directory", fmt.Errorf("x: %w", datadir.ErrNoDataDir), true},
+		{"foreign, other", errors.New("MARK"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &pinUnavailableError{refusal: &mcpclient.AdmissionError{Alias: "fs", Reason: "pin_unavailable"}, store: asPinStoreError(tc.err)}
+			if got := errors.Is(e, datadir.ErrNoDataDir); got != tc.noDir {
+				t.Errorf("errors.Is(ErrNoDataDir) = %t, want %t", got, tc.noDir)
+			}
+			if strings.Contains(e.Error(), "MARK") {
+				t.Errorf("the cause leaked: %q", e.Error())
+			}
+		})
 	}
 }

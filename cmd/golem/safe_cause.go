@@ -39,5 +39,5 @@ func localDetail(err error) string {
 	if !errors.As(pe.Err, &errno) {
 		return ""
 	}
-	return pe.Op + " " + displayField(pe.Path) + ": " + errno.Error()
+	return displayField(pe.Op) + " " + displayField(pe.Path) + ": " + errno.Error()
 }

@@ -49,6 +49,15 @@ func (e *pinUnavailableError) Unwrap() []error {
 	return []error{e.refusal, e.store}
 }
 
+// asPinStoreError is err as the store failure a pinUnavailableError carries,
+// wrapped when it is not one already, so Unwrap never yields a typed nil.
+func asPinStoreError(err error) *pinStoreError {
+	if ps, ok := err.(*pinStoreError); ok && ps != nil {
+		return ps
+	}
+	return &pinStoreError{cause: err}
+}
+
 func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 || (args[0] != "inspect" && args[0] != "approve") {
 		return errors.New("usage: golem mcp inspect|approve [-root .] -mcp-stdio 'alias=command args'|-mcp-http 'alias=https://endpoint' [-mcp-env 'alias=NAME,...'] [-digest sha256:… -connection hmac-sha256:…]")
@@ -136,7 +145,7 @@ func connectMCP(ctx context.Context, root string, servers []mcpclient.Server, re
 	}
 	pins, err := openMCPPins(root)
 	if err != nil {
-		store, _ := err.(*pinStoreError)
+		store := asPinStoreError(err)
 		failures := make([]error, 0, len(servers))
 		for _, server := range servers {
 			failures = append(failures, &pinUnavailableError{refusal: &mcpclient.AdmissionError{Alias: server.Alias, Reason: "pin_unavailable"}, store: store})

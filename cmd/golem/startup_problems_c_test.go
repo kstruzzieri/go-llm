@@ -266,6 +266,17 @@ func TestBootstrapListingDispatchChain(t *testing.T) {
 // warning: providerbootstrap returns it as an error
 // (TestNewGatedDenialIsFatalWithZeroRequests), and a startup denial stays
 // main's fatal line with no provider problem.
+// A bootstrap warning that is not a ProviderWarning is never dropped: it is
+// a fixed-sentence problem with no error text.
+func TestBootstrapUnknownWarningIsAProblem(t *testing.T) {
+	warns := []error{errors.New("MARK unknown")}
+	problems, details := bootstrapProblems(bootstrapIssues(warns, func(string) []string { return nil }, nil), nil, repairFacts{configPath: "~/m.json", loaded: true})
+	const want = "provider setup reported a problem golem cannot describe | Some requests may fail. | check the providers in ~/m.json, then restart golem"
+	if len(problems) != 1 || problemText(problems[0]) != want || problems[0].detail != "" || problems[0].reason != "" || len(details) != 0 {
+		t.Errorf("problems %+v, details %q; want %q", problems, details, want)
+	}
+}
+
 func TestBootstrapRegisterAndDenial(t *testing.T) {
 	warns := []error{&providerbootstrap.ProviderWarning{Provider: "p x", Op: "register", Err: errors.New("MARK duplicate")}}
 	problems, details := bootstrapProblems(bootstrapIssues(warns, func(string) []string { return nil }, nil), nil, repairFacts{configPath: "~/m.json", loaded: true})
