@@ -21,6 +21,16 @@ type unixStarter struct{ spawn spawnFunc }
 func newPlatformStarter() backgroundStarter { return unixStarter{} }
 
 func (s unixStarter) Start(spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
+	p, err := s.start(spec, stdout, stderr)
+	if err != nil {
+		return nil, err // never a typed-nil *unixProcess in the interface
+	}
+	return p, nil
+}
+
+// start is Start's body, returning the concrete process so a foreground
+// runner can reach its group gate (runGroupContained, darwin).
+func (s unixStarter) start(spec execSpec, stdout, stderr io.Writer) (*unixProcess, error) {
 	spawn := s.spawn
 	if spawn == nil {
 		spawn = osExecSpawn
@@ -32,10 +42,13 @@ func (s unixStarter) Start(spec execSpec, stdout, stderr io.Writer) (backgroundP
 	pid := cmd.Pid()
 	observer, err := newProcessExitObserver(pid)
 	if err != nil {
-		// The child is still ours and unreaped, so this group signal cannot
-		// target a reused PGID. Fail closed when safe exit observation is not
-		// available on a shipped Unix platform.
-		_ = signalProcessGroup(pid)
+		// The child is still ours and unreaped, so neither signal can target a
+		// reused PID or PGID. The leader's own PID is killed too: one that
+		// moved itself out of its group would otherwise block the reap. Fail
+		// closed when safe exit observation is not available on a shipped
+		// Unix platform.
+		g := processGroupGuard{pgid: pid}
+		_ = g.seal(true)
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("observe background process exit: %w", err)
 	}
@@ -57,13 +70,15 @@ type unixProcess struct {
 
 func (p *unixProcess) PID() int { return p.pgid }
 
-// Wait observes the direct child's exit without reaping it, closes the group
+// Wait observes the direct child's exit without reaping it, seals the group
 // signal gate with one residual SIGKILL while the child still pins the PGID,
-// and only then calls cmd.Wait. A concurrent or later Kill therefore either
-// linearizes before reap or becomes a no-op; it can never signal a reused ID.
+// and only then calls cmd.Wait. A concurrent or later Kill or cancel therefore
+// either linearizes before reap or becomes a no-op; it can never signal a
+// reused ID. When observation failed, the seal also kills the unreaped
+// leader's PID, so a leader that left its group cannot block the reap.
 func (p *unixProcess) Wait() (int, bool, error) {
 	observeErr := p.observer.Wait()
-	_ = p.group.close(false)
+	_ = p.group.seal(observeErr != nil)
 	_ = p.observer.Close()
 	waitErr := p.cmd.Wait()
 	state := p.cmd.State()
@@ -107,27 +122,60 @@ func (p *unixProcess) Wait() (int, bool, error) {
 // unsignalable, so EPERM then masks it and the process lingers until it
 // exits on its own.
 func (p *unixProcess) Kill() error {
-	return p.group.close(true)
+	return p.group.close()
 }
 
+// processGroupGuard gates every signal to a process group, and to its leader,
+// while the unreaped leader pins both IDs. Once closed, nothing is sent.
 type processGroupGuard struct {
 	mu              sync.Mutex
 	pgid            int
 	closed          bool
 	managerSignaled bool
+	// signal is kill(2); nil means syscall.Kill. Set only by tests.
+	signal func(pid int, sig syscall.Signal) error
 }
 
-func (g *processGroupGuard) close(manager bool) error {
+// send delivers SIGKILL to pid (negative for the group) and returns the raw
+// error. Callers hold mu.
+func (g *processGroupGuard) send(pid int) error {
+	if g.signal != nil {
+		return g.signal(pid, syscall.SIGKILL)
+	}
+	return syscall.Kill(pid, syscall.SIGKILL)
+}
+
+// close is the manager's Kill: it signals the group and closes the gate only
+// on success, so a failed Kill can be retried until Wait seals.
+func (g *processGroupGuard) close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
 		return nil
 	}
-	err := signalProcessGroup(g.pgid)
+	err := groupGone(g.send(-g.pgid))
 	if err == nil {
 		g.closed = true
-		g.managerSignaled = manager
+		g.managerSignaled = true
 	}
+	return err
+}
+
+// seal is the last signal before the reap. When leader is set it first kills
+// the leader's PID (a failed observation: the leader may have left its group).
+// It then signals the group and closes the gate whatever the sends returned:
+// the reap follows either way, so nothing may go through the gate after it.
+func (g *processGroupGuard) seal(leader bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return nil
+	}
+	if leader {
+		_ = g.send(g.pgid)
+	}
+	err := groupGone(g.send(-g.pgid))
+	g.closed = true
 	return err
 }
 
@@ -137,8 +185,9 @@ func (g *processGroupGuard) wasManagerKill(exitCode int) bool {
 	return g.managerSignaled && exitCode == -1
 }
 
-func signalProcessGroup(pgid int) error {
-	err := syscall.Kill(-pgid, syscall.SIGKILL)
+// groupGone maps a group signal's ESRCH (group gone) and EPERM (on darwin, a
+// zombie-only group; see Kill) to success.
+func groupGone(err error) error {
 	if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM) {
 		return nil
 	}
