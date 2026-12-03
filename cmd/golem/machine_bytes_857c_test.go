@@ -177,12 +177,13 @@ func TestMachineBytes857c_ModelsJSONInventoryFailure(t *testing.T) {
 	if out != "" {
 		t.Errorf("stdout = %q, want empty", out)
 	}
-	if badLists.Load() == 0 {
-		t.Error("the failing provider never received the listing request")
+	// Bootstrap's own refresh lists once; the -json inventory sweep is the second.
+	if n := badLists.Load(); n != 2 {
+		t.Errorf("failing provider listing requests = %d, want 2 (bootstrap refresh + inventory sweep)", n)
 	}
 }
 
-// ollamaMock857c lists nothing and refuses /api/show, so the qualified
+// ollamaMock857c omits the primary from its listing and refuses /api/show, so the qualified
 // primary "local/agent-model" is neither listed nor recoverable by direct lookup.
 func ollamaMock857c(t *testing.T) (srv *httptest.Server, tags, shows *atomic.Int64) {
 	t.Helper()
@@ -245,31 +246,4 @@ func TestMachineBytes857c_OneShotAllowWriteStdout(t *testing.T) {
 	if got := string(normalize857([]byte(out), m.subs())); got != want {
 		t.Errorf("stdout =\n%q\nwant\n%q", got, want)
 	}
-}
-
-// run857cEnv is run857 with extra child environment entries.
-func run857cEnv(t *testing.T, env []string, args ...string) (exit int, stdout string) {
-	t.Helper()
-	dir := t.TempDir()
-	in, err := os.Open(os.DevNull)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = in.Close() }()
-	out, err := os.Create(filepath.Join(dir, "stdout"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = out.Close() }()
-	errOut, err := os.Create(filepath.Join(dir, "stderr"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = errOut.Close() }()
-	exit = runGolemMainFiles(t, in, out, errOut, env, args...)
-	b, err := os.ReadFile(out.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return exit, string(b)
 }
