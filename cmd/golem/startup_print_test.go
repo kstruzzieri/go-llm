@@ -731,13 +731,13 @@ func TestStoreWarnsAreProblems(t *testing.T) {
 	block := flat(attentionOf(stderr))
 	for _, want := range []string{
 		"── 3 need attention",
-		// The automatic index's path is settled before admission, so its
-		// entry is recorded first.
+		// The automatic index's and the feedback store's paths are settled
+		// before admission, so their entries are recorded first.
 		entryFlat("1  the automatic workspace index is off: "+index+" could not be opened", "Golem uses file and search tools instead.",
 			"check that "+filepath.Dir(index)+" is writable, then restart golem"),
-		entryFlat("2  capability check results last for this run only: "+filepath.Join(data, "golem", "fingerprints.db")+" could not be opened",
+		entryFlat("2  behavioral feedback is off: "+fb+" could not be opened", "Golem works without feedback ranking.", "check "+fb+", or drop -feedback"),
+		entryFlat("3  capability check results last for this run only: "+filepath.Join(data, "golem", "fingerprints.db")+" could not be opened",
 			"Check results are not kept after this run.", "check that "+filepath.Join(data, "golem")+" is writable, then restart golem"),
-		entryFlat("3  behavioral feedback is off: "+fb+" could not be opened", "Golem works without feedback ranking.", "check "+fb+", or drop -feedback"),
 	} {
 		if !strings.Contains(block, flat(want)) {
 			t.Errorf("needs attention lacks %q:\n%s", want, stderr)

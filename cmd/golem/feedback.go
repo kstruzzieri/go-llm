@@ -180,35 +180,53 @@ func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB 
 	if !enabled {
 		return nil, storeIssue{}
 	}
-	// shown is what a problem names: the file SQLite opens, never an
-	// explicit value, whose URI user or query can carry credentials.
-	dbPath, shown := explicitDB, ""
-	if dbPath == "" {
-		var err error
-		if dbPath, err = feedbackDBPathForWorkspace(getenv, root); err != nil {
-			p, _ := feedbackDBPath(getenv, root)
-			return nil, storeIssueFor(getenv, root, featureFeedback, p, err)
-		}
-		shown = dbPath
-	} else {
-		// Guard the file SQLite opens, not the raw input: a file: URI or a
-		// ".." after a symlink can name a file inside the workspace while
-		// the raw string looks outside it (#648). Keep the URI options for
-		// the opener while checking its resolved file.
-		disk, err := feedbackDiskPath(dbPath)
-		if err != nil {
-			return nil, storeIssue{feature: featureFeedback, cause: storeFlagUnusable, detail: safeCause(err)}
-		}
-		shown = disk
-		if err := validatePathOutsideWorkspace(disk, root); errors.Is(err, pathguard.ErrInsideRoot) {
-			return nil, storeIssue{feature: featureFeedback, cause: storeFlagInside}
-		} else if err != nil {
-			return nil, storeIssue{feature: featureFeedback, cause: storeOpen, resource: disk, detail: safeCause(err)}
-		}
+	fp, issue := resolveFeedbackPath(getenv, root, explicitDB)
+	if issue.feature != 0 {
+		return nil, issue
 	}
-	svc, err := open(ctx, root, dbPath, warn)
+	return openFeedbackAt(ctx, root, fp, getenv, warn, open)
+}
+
+// feedbackPath is the feedback store's location: db is what the opener gets
+// (an explicit value keeps its URI options) and shown what a problem names,
+// the file SQLite opens, never an explicit value, whose URI user or query can
+// carry credentials.
+type feedbackPath struct{ db, shown string }
+
+// resolveFeedbackPath resolves and guards the feedback store's path, or
+// returns the issue that keeps it off. It opens nothing, so startup settles
+// it before any store opens (#857).
+func resolveFeedbackPath(getenv func(string) string, root, explicitDB string) (feedbackPath, storeIssue) {
+	if explicitDB == "" {
+		dbPath, err := feedbackDBPathForWorkspace(getenv, root)
+		if err != nil {
+			p, _ := feedbackDBPath(getenv, root)
+			return feedbackPath{}, storeIssueFor(getenv, root, featureFeedback, p, err)
+		}
+		return feedbackPath{db: dbPath, shown: dbPath}, storeIssue{}
+	}
+	// Guard the file SQLite opens, not the raw input: a file: URI or a ".."
+	// after a symlink can name a file inside the workspace while the raw
+	// string looks outside it (#648). Keep the URI options for the opener
+	// while checking its resolved file.
+	disk, err := feedbackDiskPath(explicitDB)
 	if err != nil {
-		return nil, storeIssueFor(getenv, root, featureFeedback, shown, err)
+		return feedbackPath{}, storeIssue{feature: featureFeedback, cause: storeFlagUnusable, detail: safeCause(err)}
+	}
+	if err := validatePathOutsideWorkspace(disk, root); errors.Is(err, pathguard.ErrInsideRoot) {
+		return feedbackPath{}, storeIssue{feature: featureFeedback, cause: storeFlagInside}
+	} else if err != nil {
+		return feedbackPath{}, storeIssue{feature: featureFeedback, cause: storeOpen, resource: disk, detail: safeCause(err)}
+	}
+	return feedbackPath{db: explicitDB, shown: disk}, storeIssue{}
+}
+
+// openFeedbackAt opens the feedback store at a path resolveFeedbackPath
+// returned.
+func openFeedbackAt(ctx context.Context, root string, fp feedbackPath, getenv func(string) string, warn func(string), open func(context.Context, string, string, func(string)) (*feedbackService, error)) (*feedbackService, storeIssue) {
+	svc, err := open(ctx, root, fp.db, warn)
+	if err != nil {
+		return nil, storeIssueFor(getenv, root, featureFeedback, fp.shown, err)
 	}
 	return svc, storeIssue{}
 }

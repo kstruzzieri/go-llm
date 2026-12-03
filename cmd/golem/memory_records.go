@@ -130,27 +130,49 @@ var newMemoryRecordStore = memory.NewMemoryRecordStore
 // open publishes a signing key, emit receives its creation receipt
 // immediately. It runs under the store's initialization lock and may be nil.
 func openMemoryRuntime(ctx context.Context, getenv func(string) string, root string, wantUser, wantRecords bool, emit func(string)) memoryRuntime {
-	var rt memoryRuntime
 	if !wantUser && !wantRecords {
-		return rt
+		return memoryRuntime{}
 	}
-	// both records si for each requested feature.
-	both := func(si storeIssue) memoryRuntime {
-		for _, f := range []struct {
-			want    bool
-			feature storeFeature
-		}{{wantUser, featureMemory}, {wantRecords, featureAgentMemory}} {
-			if f.want {
-				si.feature = f.feature
-				rt.issues = append(rt.issues, si)
-			}
-		}
-		return memoryRuntime{issues: rt.issues}
+	dbPath, issues := memoryPath(getenv, root, wantUser, wantRecords)
+	if issues != nil {
+		return memoryRuntime{issues: issues}
 	}
+	return openMemoryAt(ctx, getenv, root, dbPath, wantUser, wantRecords, emit)
+}
+
+// memoryPath is the shared memories.db path, or, when the data directory
+// cannot hold it, its issue for each requested feature. It opens nothing, so
+// startup settles it before any store opens (#857).
+func memoryPath(getenv func(string) string, root string, wantUser, wantRecords bool) (string, []storeIssue) {
 	dbPath, err := memoryDBPathForWorkspace(getenv, root)
 	if err != nil {
 		p, _ := memoryDBPath(getenv)
-		return both(storeIssueFor(getenv, root, 0, p, err))
+		return "", forMemoryFeatures(storeIssueFor(getenv, root, 0, p, err), wantUser, wantRecords)
+	}
+	return dbPath, nil
+}
+
+// forMemoryFeatures is si once for each requested memory feature.
+func forMemoryFeatures(si storeIssue, wantUser, wantRecords bool) []storeIssue {
+	var out []storeIssue
+	for _, f := range []struct {
+		want    bool
+		feature storeFeature
+	}{{wantUser, featureMemory}, {wantRecords, featureAgentMemory}} {
+		if f.want {
+			si.feature = f.feature
+			out = append(out, si)
+		}
+	}
+	return out
+}
+
+// openMemoryAt is openMemoryRuntime on a path memoryPath resolved.
+func openMemoryAt(ctx context.Context, getenv func(string) string, root, dbPath string, wantUser, wantRecords bool, emit func(string)) memoryRuntime {
+	var rt memoryRuntime
+	// both records si for each feature still requested.
+	both := func(si storeIssue) memoryRuntime {
+		return memoryRuntime{issues: append(rt.issues, forMemoryFeatures(si, wantUser, wantRecords)...)}
 	}
 	db, err := openMemoryDB(ctx, dbPath)
 	if err != nil {
