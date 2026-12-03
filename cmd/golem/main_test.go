@@ -560,7 +560,7 @@ func TestMainFeedbackConstructionGate(t *testing.T) {
 	}
 	db := filepath.Join(t.TempDir(), "feedback.db")
 	service, issue = openConfiguredFeedback(context.Background(), true, root, db, getenv, func(string) {}, opener)
-	if want := (storeIssue{feature: featureFeedback, cause: storeOpen, resource: db}); service != nil || opens != 1 || issue != want {
+	if want := (storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, db)}); service != nil || opens != 1 || issue != want {
 		t.Fatalf("open failure: service=%v issue=%+v opens=%d; want %+v", service, issue, opens, want)
 	}
 }

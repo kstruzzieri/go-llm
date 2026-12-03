@@ -269,6 +269,7 @@ const (
 	storeKeysCreate                          // B6: new signing keys could not be created
 	storeKeysLegacy                          // B6: the keys are where go-llm kept them before #648
 	storeFlagInside                          // B8: an explicit -feedback-db inside the workspace
+	storeFlagUnusable                        // an explicit -feedback-db that names no file golem can resolve
 )
 
 // storeIssue is one feature's store failure, as facts: no error survives.
@@ -427,6 +428,11 @@ func storeEntry(g []storeIssue) attentionEntry {
 	case storeFlagInside:
 		e.headline = parts(keep("-feedback-db"), " must name a file outside the workspace")
 		e.fix = parts("point ", keep("-feedback-db"), " at a file outside the workspace")
+	case storeFlagUnusable:
+		// The value can carry credentials (a URI's user or query): the
+		// flag alone is named.
+		e.headline = parts(subject, keep("-feedback-db"), " could not be used")
+		e.fix = parts("check ", keep("-feedback-db"), ", or drop ", keep("-feedback"))
 	}
 	return e
 }
@@ -702,12 +708,14 @@ const (
 	retrieveLegacy                                // C9: no recorded vector space at all; retrieval still runs
 )
 
-// retrieveIssue is a startup retrieval outcome as facts. path is the -rag-db
-// path, "" for the automatic workspace index; stored and expected are the
-// index's vector space and the current chain's (C8); detail is safeCause's
-// words for an open failure.
+// retrieveIssue is a startup retrieval outcome as facts. explicit is a
+// -rag-db index, and path the file SQLite opens for it ("" when the value
+// names none golem can resolve, and for the automatic workspace index);
+// stored and expected are the index's vector space and the current chain's
+// (C8); detail is safeCause's words for an open failure.
 type retrieveIssue struct {
 	kind     retrieveIssueKind
+	explicit bool
 	path     string
 	stored   string
 	expected []string
@@ -725,9 +733,10 @@ type retrieveStageError struct {
 func (e *retrieveStageError) Error() string { return e.err.Error() }
 func (e *retrieveStageError) Unwrap() error { return e.err }
 
-// stageIssue is the C7 issue for err, a failure opening the index at path.
-func stageIssue(err error, path string) *retrieveIssue {
-	ri := &retrieveIssue{kind: retrieveUnreadable, path: path, detail: safeCause(err)}
+// stageIssue is the C7 issue for err, a failure opening the index at path
+// (explicit for -rag-db).
+func stageIssue(err error, explicit bool, path string) *retrieveIssue {
+	ri := &retrieveIssue{kind: retrieveUnreadable, explicit: explicit, path: path, detail: safeCause(err)}
 	if se := (*retrieveStageError)(nil); errors.As(err, &se) {
 		ri.kind = se.kind
 	}
@@ -736,14 +745,14 @@ func stageIssue(err error, path string) *retrieveIssue {
 
 // gateIssue is the C8 or C9 issue for the vector-space gate's decision, or
 // nil when the index matches or is empty.
-func gateIssue(dec vsDecision, path string, expected []string) *retrieveIssue {
+func gateIssue(dec vsDecision, explicit bool, path string, expected []string) *retrieveIssue {
 	switch dec.kind {
 	case vsMismatch:
-		return &retrieveIssue{kind: retrieveMismatch, path: path, stored: dec.stored, expected: expected}
+		return &retrieveIssue{kind: retrieveMismatch, explicit: explicit, path: path, stored: dec.stored, expected: expected}
 	case vsInconsistent:
-		return &retrieveIssue{kind: retrieveInconsistent, path: path}
+		return &retrieveIssue{kind: retrieveInconsistent, explicit: explicit, path: path}
 	case vsLegacy:
-		return &retrieveIssue{kind: retrieveLegacy, path: path}
+		return &retrieveIssue{kind: retrieveLegacy, explicit: explicit, path: path}
 	}
 	return nil
 }
@@ -751,11 +760,18 @@ func gateIssue(dec vsDecision, path string, expected []string) *retrieveIssue {
 // problem words ri (#857 C7-C9). An explicit -rag-db is named and its repair
 // leaves golem's read-only handling alone; the automatic index is rebuilt.
 func (ri retrieveIssue) problem(rf repairFacts) attentionEntry {
-	explicit := ri.path != ""
+	explicit := ri.explicit
 	subject, rebuild := parts("the automatic workspace index"), parts("rebuild it with ", keep("golem index -full"))
+	// target is the -rag-db index: its file, or, when the value names none
+	// golem can resolve, the flag alone (a URI's user or query can carry
+	// credentials).
+	target := parts("the index ", keep("-rag-db"), " names")
 	if explicit {
-		subject = parts(keep("-rag-db"), " ", field(ri.path))
-		rebuild = parts("rebuild ", field(ri.path), " with the current embedding config, or drop ", keep("-rag-db"), " to use the auto index")
+		subject = parts(keep("-rag-db"))
+		if ri.path != "" {
+			subject, target = parts(keep("-rag-db"), " ", field(ri.path)), parts(field(ri.path))
+		}
+		rebuild = parts("rebuild ", target, " with the current embedding config, or drop ", keep("-rag-db"), " to use the auto index")
 	}
 	e := attentionEntry{consequence: "Golem uses file and search tools instead.", detail: ri.detail}
 	switch ri.kind {
@@ -782,14 +798,14 @@ func (ri retrieveIssue) problem(rf repairFacts) attentionEntry {
 		e = attentionEntry{headline: parts("the index has no recorded embedding model"),
 			consequence: "Retrieval uses it without checking that it matches.", fix: parts("rebuild it with ", keep("golem index -full"))}
 		if explicit {
-			e.fix = parts("rebuild ", field(ri.path))
+			e.fix = parts("rebuild ", target)
 		}
 		return e
 	}
 	e.headline = parts("retrieval is off: ", subject, " could not be opened")
 	e.fix = parts("rebuild it with ", keep("golem index -full"))
 	if explicit {
-		e.fix = parts("check ", field(ri.path), ", or drop ", keep("-rag-db"))
+		e.fix = parts("check ", target, ", or drop ", keep("-rag-db"))
 	}
 	switch ri.kind {
 	case retrieveNotFound:
@@ -803,7 +819,7 @@ func (ri retrieveIssue) problem(rf repairFacts) attentionEntry {
 	case retrieveFormat:
 		e.reason = "Its embeddings use a format golem will not migrate."
 		if explicit {
-			e.fix = parts("rebuild ", field(ri.path), " deliberately, or drop ", keep("-rag-db"), " to use the packed auto index")
+			e.fix = parts("rebuild ", target, " deliberately, or drop ", keep("-rag-db"), " to use the packed auto index")
 		}
 	}
 	return e

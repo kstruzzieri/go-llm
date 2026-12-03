@@ -579,6 +579,9 @@ func TestStoreEntryCopy(t *testing.T) {
 			resource: filepath.Join(home, "g", "m.db.keys"), dest: filepath.Join(home, "t", "m.db.keys")}},
 			"agent memory is off: its signing keys are still in ~/g/m.db.keys", "", "Golem works without agent memory.",
 			"move ~/g/m.db.keys to ~/t/m.db.keys, then restart golem"},
+		{"flag unusable", []storeIssue{is(featureFeedback, storeFlagUnusable, "")},
+			"behavioral feedback is off: -feedback-db could not be used", "", "Golem works without feedback ranking.",
+			"check -feedback-db, or drop -feedback"},
 		{"flag inside", []storeIssue{is(featureFeedback, storeFlagInside, "")},
 			"-feedback-db must name a file outside the workspace", "", "Golem works without feedback ranking.",
 			"point -feedback-db at a file outside the workspace"},
@@ -891,4 +894,61 @@ func TestCapStoreDispositions(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A SQLite URI given to -feedback-db or -rag-db can carry credentials in its
+// user information or query. No entry, detail or /status line prints the
+// value: each names the file SQLite opens, or the flag alone when the value
+// names none golem can resolve. Both a value the resolver rejects and one
+// that resolves but then fails to open, at default verbosity and -v.
+func TestDBFlagValueNeverPrinted(t *testing.T) {
+	const secret = "SYNTHSECRET"
+	spacingEnv(t)
+	m := newMock857(t, "agent-model", "embed-model")
+	cfg := cfg857(t, prov857("local", m.URL), model857("agent", "agent-model", "local", full857)+
+		`,"embedding":{"name":"embed-model","provider":"local","type":"embedding","dimensions":768,"capabilities":["embed"]}`,
+		`"agent":"agent","embedding":"embedding"`)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(dir, "a-folder.db") // a folder: resolves, then fails to open
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uri := "file:" + filepath.ToSlash(folder)
+	for _, tc := range []struct {
+		name, flag, value, entry string
+	}{
+		{"feedback rejected", "-feedback-db", "file://user:" + secret + "@localhost" + filepath.ToSlash(filepath.Join(dir, "f.db")),
+			"behavioral feedback is off: -feedback-db could not be used Golem works without feedback ranking. Fix: check -feedback-db, or drop -feedback"},
+		{"feedback open fails", "-feedback-db", uri + "?cache=private&" + secret,
+			"behavioral feedback is off: " + folder + " could not be opened Golem works without feedback ranking. Fix: check " + folder + ", or drop -feedback"},
+		{"rag-db rejected", "-rag-db", "file://user:" + secret + "@localhost" + filepath.ToSlash(filepath.Join(dir, "r.db")),
+			"retrieval is off: -rag-db could not be opened"},
+		{"rag-db open fails", "-rag-db", uri + "?cache=private&" + secret,
+			"retrieval is off: -rag-db " + folder + " could not be opened"},
+	} {
+		for _, verbose := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s verbose=%v", tc.name, verbose), func(t *testing.T) {
+				extra := []string{"-profile", "trusted", tc.flag, tc.value}
+				if tc.flag == "-feedback-db" {
+					extra = append(extra, "-feedback")
+				}
+				if verbose {
+					extra = append(extra, "-v")
+				}
+				stdout, stderr, err := runView(t, "/status\n", storeHooks(t), dropFlags(viewArgs(cfg, t.TempDir(), extra...), "-no-rag")...)
+				if err != nil {
+					t.Fatalf("run: %v\n%s", err, stderr)
+				}
+				if strings.Contains(stderr+stdout, secret) {
+					t.Errorf("the value's secret is printed:\nstderr:\n%s\nstdout:\n%s", stderr, stdout)
+				}
+				if a := flat(attentionOf(stderr)); !strings.Contains(a, tc.entry) {
+					t.Errorf("needs attention lacks %q:\n%s", tc.entry, stderr)
+				}
+			})
+		}
+	}
 }

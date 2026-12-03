@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -69,15 +70,22 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 	}
 
 	if opts.ragDB != "" {
+		// The opener gets the value; what golem shows is the file SQLite
+		// opens for it, never the value, whose URI user or query can carry
+		// credentials.
+		_, shown, _ := sqlitedsn.Resolve(opts.ragDB, 0)
 		reader, dec, _, err := buildGatedRetriever(ctx, cfg, router, opts.ragDB, expected, opts.weighter, opts.progressive, opts.recorder, opts.usage)
 		if err != nil {
-			return retrieveResult{issue: stageIssue(err, opts.ragDB), suppressNotice: true}
+			return retrieveResult{issue: stageIssue(err, true, shown), suppressNotice: true}
 		}
 		if reader == nil {
-			return retrieveResult{issue: gateIssue(dec, opts.ragDB, expected), suppressNotice: true}
+			return retrieveResult{issue: gateIssue(dec, true, shown, expected), suppressNotice: true}
 		}
-		return retrieveResult{reader: reader, line: "retrieve: rag-db " + displayField(opts.ragDB), suppressNotice: true,
-			issue: gateIssue(dec, opts.ragDB, expected)}
+		line := "retrieve: rag-db"
+		if shown != "" {
+			line += " " + displayField(shown)
+		}
+		return retrieveResult{reader: reader, line: line, suppressNotice: true, issue: gateIssue(dec, true, shown, expected)}
 	}
 
 	// An automatic-index path that failed validation is no path: its
@@ -93,26 +101,26 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		if errors.Is(err, errNoActiveGeneration) {
 			return retrieveResult{}
 		}
-		return retrieveResult{issue: stageIssue(err, ""), suppressNotice: true}
+		return retrieveResult{issue: stageIssue(err, false, ""), suppressNotice: true}
 	}
 	reader, dec, stats, err := buildGatedRetriever(ctx, cfg, router, gen.dbPath, expected, opts.weighter, opts.progressive, opts.recorder, opts.usage)
 	if err != nil {
 		// An index exists but could not be opened/probed: the issue already
 		// explains why, so suppress the contradictory generic "no index"
 		// notice (mirrors the explicit -rag-db branches above).
-		return retrieveResult{issue: stageIssue(err, ""), suppressNotice: true}
+		return retrieveResult{issue: stageIssue(err, false, ""), suppressNotice: true}
 	}
 	if reader == nil {
 		// Index exists but the vector-space gate disabled it: the mismatch issue
 		// stands alone; suppress the generic "no index" notice.
-		return retrieveResult{issue: gateIssue(dec, "", expected), suppressNotice: true}
+		return retrieveResult{issue: gateIssue(dec, false, "", expected), suppressNotice: true}
 	}
 	reader.bindGeneration(opts.autoDBPath, opts.workspaceID, gen)
 	var partial *indexPartial
 	if gen.metadata.Status == "partial" { // as autoGenerationLine reads it
 		partial = &indexPartial{sources: stats.TotalSources, errors: gen.metadata.ErrorCount}
 	}
-	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), partial: partial, issue: gateIssue(dec, "", expected)}
+	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), partial: partial, issue: gateIssue(dec, false, "", expected)}
 }
 
 // expectedVectorSpaces returns the provider-qualified vsid set the current

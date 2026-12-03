@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -40,6 +41,16 @@ func TestEnableRetrieve_NoRagSuppressesNotice(t *testing.T) {
 	if !got.suppressNotice {
 		t.Error("no-rag should suppress the generic no-index notice")
 	}
+}
+
+// resolvedDisk is the file SQLite opens for p, the path a problem names.
+func resolvedDisk(t *testing.T, p string) string {
+	t.Helper()
+	_, disk, err := sqlitedsn.Resolve(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return disk
 }
 
 // An automatic-index path that failed validation is no path: discovery must
@@ -142,7 +153,7 @@ func TestEnableRetrieve_ExplicitMismatchHintHasNoFull(t *testing.T) {
 	if got.reader != nil {
 		t.Error("explicit -rag-db with mismatched vsid must not register")
 	}
-	want := retrieveIssue{kind: retrieveMismatch, path: dbPath, stored: "ollama/OLD", expected: []string{"ollama/nomic"}}
+	want := retrieveIssue{kind: retrieveMismatch, explicit: true, path: resolvedDisk(t, dbPath), stored: "ollama/OLD", expected: []string{"ollama/nomic"}}
 	if got.issue == nil || !reflect.DeepEqual(*got.issue, want) {
 		t.Fatalf("issue = %+v, want %+v", got.issue, want)
 	}
@@ -161,7 +172,7 @@ func TestEnableRetrieve_ExplicitLegacyEmbeddingFormatRefusesWithoutMutation(t *t
 	}
 
 	got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: dbPath})
-	if got.reader != nil || got.issue == nil || !reflect.DeepEqual(*got.issue, retrieveIssue{kind: retrieveFormat, path: dbPath}) {
+	if got.reader != nil || got.issue == nil || !reflect.DeepEqual(*got.issue, retrieveIssue{kind: retrieveFormat, explicit: true, path: resolvedDisk(t, dbPath)}) {
 		t.Fatalf("explicit legacy result = %+v, issue %+v", got, got.issue)
 	}
 	if reason := got.issue.problem(repairFacts{}).reason; !strings.Contains(reason, "will not migrate") {

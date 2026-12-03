@@ -6,6 +6,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -29,10 +30,12 @@ func safeCause(err error) string {
 }
 
 // localDetail is "<op> <path>: <errno words>" for a *fs.PathError whose Err is
-// a syscall.Errno, and "" for anything else.
+// a syscall.Errno, and "" for anything else. A path that is a SQLite file:
+// URI (an -rag-db value stat'ed as given) is not a file path: its user or
+// query can carry credentials, so it gets no text either.
 func localDetail(err error) string {
 	var pe *fs.PathError
-	if !errors.As(err, &pe) {
+	if !errors.As(err, &pe) || sqlitedsn.IsFileURI(pe.Path) {
 		return ""
 	}
 	// The immediate Err only: an errno wrapped or joined beside other

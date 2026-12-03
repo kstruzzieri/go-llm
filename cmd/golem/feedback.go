@@ -180,32 +180,35 @@ func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB 
 	if !enabled {
 		return nil, storeIssue{}
 	}
-	dbPath := explicitDB
+	// shown is what a problem names: the file SQLite opens, never an
+	// explicit value, whose URI user or query can carry credentials.
+	dbPath, shown := explicitDB, explicitDB
 	if dbPath == "" {
 		var err error
 		if dbPath, err = feedbackDBPathForWorkspace(getenv, root); err != nil {
 			p, _ := feedbackDBPath(getenv, root)
 			return nil, storeIssueFor(getenv, root, featureFeedback, p, err)
 		}
+		shown = dbPath
 	} else {
 		// Guard the file SQLite opens, not the raw input: a file: URI or a
 		// ".." after a symlink can name a file inside the workspace while
 		// the raw string looks outside it (#648). Keep the URI options for
 		// the opener while checking its resolved file.
 		disk, err := feedbackDiskPath(dbPath)
-		if err == nil {
-			err = validatePathOutsideWorkspace(disk, root)
-		}
-		if errors.Is(err, pathguard.ErrInsideRoot) {
-			return nil, storeIssue{feature: featureFeedback, cause: storeFlagInside}
-		}
 		if err != nil {
-			return nil, storeIssue{feature: featureFeedback, cause: storeOpen, resource: dbPath, detail: safeCause(err)}
+			return nil, storeIssue{feature: featureFeedback, cause: storeFlagUnusable, detail: safeCause(err)}
+		}
+		shown = disk
+		if err := validatePathOutsideWorkspace(disk, root); errors.Is(err, pathguard.ErrInsideRoot) {
+			return nil, storeIssue{feature: featureFeedback, cause: storeFlagInside}
+		} else if err != nil {
+			return nil, storeIssue{feature: featureFeedback, cause: storeOpen, resource: disk, detail: safeCause(err)}
 		}
 	}
 	svc, err := open(ctx, root, dbPath, warn)
 	if err != nil {
-		return nil, storeIssueFor(getenv, root, featureFeedback, dbPath, err)
+		return nil, storeIssueFor(getenv, root, featureFeedback, shown, err)
 	}
 	return svc, storeIssue{}
 }

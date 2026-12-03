@@ -108,7 +108,7 @@ func TestRetrieveStartupStages(t *testing.T) {
 		{name: "not found", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
 			return embedCfg(), retrieveOpts{ragDB: filepath.Join(t.TempDir(), "missing.db")}
 		}, kind: retrieveNotFound, want: func(p string) entryText {
-			return entryText{headline: opened(p), reason: "It does not exist.", consequence: retrievalOff, fix: checkFix(p), detail: "stat " + p + ": no such file or directory"}
+			return entryText{headline: opened(p), reason: "It does not exist.", consequence: retrievalOff, fix: checkFix(p)}
 		}},
 		{name: "directory", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
 			return embedCfg(), retrieveOpts{ragDB: t.TempDir()}
@@ -149,11 +149,19 @@ func TestRetrieveStartupStages(t *testing.T) {
 			if rr.reader != nil {
 				t.Fatal("retrieval registered")
 			}
-			if rr.issue == nil || rr.issue.kind != tc.kind || rr.issue.path != opts.ragDB {
-				t.Fatalf("issue = %+v, want kind %d at %q", rr.issue, tc.kind, opts.ragDB)
+			shown := ""
+			if opts.ragDB != "" {
+				shown = resolvedDisk(t, opts.ragDB) // the file SQLite opens
+			}
+			if rr.issue == nil || rr.issue.kind != tc.kind || rr.issue.explicit != (opts.ragDB != "") || rr.issue.path != shown {
+				t.Fatalf("issue = %+v, want kind %d at %q", rr.issue, tc.kind, shown)
 			}
 			got := retrieveEntry(t, rr)
-			if want := tc.want(opts.ragDB); got != want {
+			want := tc.want(shown)
+			if tc.kind == retrieveNotFound { // the stat ran on the value as given
+				want.detail = "stat " + opts.ragDB + ": no such file or directory"
+			}
+			if got != want {
 				t.Errorf("entry =\n%+v\nwant\n%+v", got, want)
 			}
 			if all := got.headline + got.reason + got.fix + got.detail; strings.Contains(all, "MARK") || strings.Contains(all, "rag:") || strings.Contains(all, "golem:") {
@@ -163,9 +171,10 @@ func TestRetrieveStartupStages(t *testing.T) {
 	}
 	t.Run("explicit through run", func(t *testing.T) {
 		configPath, root := writeGroundingRunConfig(t, true)
-		missing := filepath.Join(t.TempDir(), "missing.db")
+		raw := filepath.Join(t.TempDir(), "missing.db")
+		missing := resolvedDisk(t, raw)
 		_, stderr, err := runView(t, "", noHooks, "-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
-			"-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-no-editor", "-rag-db", missing)
+			"-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-no-editor", "-rag-db", raw)
 		if err != nil {
 			t.Fatalf("run: %v\n%s", err, stderr)
 		}
@@ -238,7 +247,11 @@ func TestVectorSpaceRows(t *testing.T) {
 			if (rr.reader != nil) != tc.register {
 				t.Fatalf("registered = %v, want %v; issue=%+v", rr.reader != nil, tc.register, rr.issue)
 			}
-			want := tc.want(opts.ragDB)
+			shown := ""
+			if opts.ragDB != "" {
+				shown = resolvedDisk(t, opts.ragDB) // the file SQLite opens
+			}
+			want := tc.want(shown)
 			if want == nil {
 				if rr.issue != nil {
 					t.Fatalf("issue = %+v, want none", *rr.issue)
