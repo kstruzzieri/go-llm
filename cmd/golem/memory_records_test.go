@@ -16,6 +16,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/memory"
 )
 
@@ -208,6 +209,22 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 	}
 }
 
+// requireLegacyKeyFolder skips unless the .keys folder beside the symlinked
+// dbPath is not the current key folder, the one beside the file SQLite
+// opens. On Unix SQLite opens the link's target, so the folder beside the
+// link is where go-llm kept keys before #648. Windows SQLite opens the
+// link's own path, so that folder is the current one: no legacy case exists.
+func requireLegacyKeyFolder(t *testing.T, dbPath string) {
+	t.Helper()
+	_, disk, err := sqlitedsn.Resolve(dbPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(disk + ".keys"); err == nil {
+		t.Skipf("SQLite opens %s at its own path here: its .keys folder is current, not legacy", dbPath)
+	}
+}
+
 // Keys left where go-llm kept them before #648 (beside a symlinked
 // memories.db, not its target) are their own issue: the repair is the move.
 func TestRecordLegacyKeyDirIsTheMove(t *testing.T) {
@@ -235,6 +252,7 @@ func TestRecordLegacyKeyDirIsTheMove(t *testing.T) {
 	if err := os.Mkdir(dbPath+".keys", 0o700); err != nil {
 		t.Fatal(err)
 	}
+	requireLegacyKeyFolder(t, dbPath)
 	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", true, true, nil)
 	defer func() {
 		if rt.db != nil {
@@ -279,6 +297,7 @@ func TestRecordsOnlyLegacyKeyDirLeavesSchemaAlone(t *testing.T) {
 	if err := os.Mkdir(dbPath+".keys", 0o700); err != nil {
 		t.Fatal(err)
 	}
+	requireLegacyKeyFolder(t, dbPath)
 	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, nil)
 	if rt.db != nil {
 		_ = rt.db.Close()

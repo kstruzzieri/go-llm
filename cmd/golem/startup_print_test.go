@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -701,6 +702,13 @@ func TestLateMountCommandsRow(t *testing.T) {
 // The capability, auto-index and feedback stores, once batch warnings, are
 // problems (#857 PR 3): each its own entry, nothing left in the batch.
 func TestStoreWarnsAreProblems(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// The order below needs the automatic index's path refused before
+		// admission, by the path guard's error for a path through a regular
+		// file. Windows reports that path as not found, which the guard walks
+		// past, so the index fails later, at its open.
+		t.Skip("a path through a regular file is not a path-guard error on Windows")
+	}
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
 	// A data directory that is a file: the capability store degrades and the
