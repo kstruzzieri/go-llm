@@ -640,7 +640,7 @@ func TestResolveBackend_IgnoredOverrideWarningNamesTheActiveUseCase(t *testing.T
 }
 
 // #857: the backend line is the first -v detail (workspace became a golem
-// row, and the first headless detail ahead of these), never a batch line.
+// row, and the first headless detail ahead of these); PR 3 retired the batch.
 func TestStartupNotices_BackendLine(t *testing.T) {
 	info := startupInfo{
 		backendLine: "openai-compat backend: resolved to http://127.0.0.1:8083 (configured http://127.0.0.1:8080 did not serve \"gemma4:31b\")",
@@ -649,9 +649,6 @@ func TestStartupNotices_BackendLine(t *testing.T) {
 	lines := startupFixedDetails(info)
 	if len(lines) != 2 || !strings.Contains(lines[0], "openai-compat backend: resolved to") {
 		t.Fatalf("details = %q, want the backend line first", lines)
-	}
-	if batch := startupNotices(info); len(batch) != 0 {
-		t.Fatalf("batch = %q, want the backend line only in the details", batch)
 	}
 }
 

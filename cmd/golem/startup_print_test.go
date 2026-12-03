@@ -366,16 +366,15 @@ func TestClassification(t *testing.T) {
 	})
 
 	// The rows checked on the classifiers: each line goes to exactly one of the
-	// batch, the fixed details and the start details. (The consult row's run is
+	// fixed details and the start details (#857 PR 3 retired the batch). (The consult row's run is
 	// consult_test.go's, which needs a Unix fixture.) The degraded forms are
 	// recorded as problems where golem decides them, so no classifier sees
 	// them; the rows above run them.
 	const (
-		consult   = "consult: 1 consultant"
-		mcp       = "mcp: attached 1 tool(s) from 1 configured server(s)"
-		healthy   = "retrieve: auto index, 3 sources, ollama/nomic, updated 2026-01-01; refresh in background"
-		warming   = "retrieve: auto-index warming in background"
-		preflight = `warning: agent fallback "ollama/m1" is not tool-capable`
+		consult = "consult: 1 consultant"
+		mcp     = "mcp: attached 1 tool(s) from 1 configured server(s)"
+		healthy = "retrieve: auto index, 3 sources, ollama/nomic, updated 2026-01-01; refresh in background"
+		warming = "retrieve: auto-index warming in background"
 	)
 	for _, tc := range []struct {
 		name, line, want string
@@ -386,10 +385,9 @@ func TestClassification(t *testing.T) {
 		{"retrieve unavailable", "retrieve unavailable: no RAG index configured", "start", startupInfo{retrieveOmitted: true}},
 		{"retrieve healthy", healthy, "start", startupInfo{retrieveLine: healthy}},
 		{"retrieve warming", warming, "start", startupInfo{retrieveLine: warming}},
-		{"preflight warning", preflight, "batch", startupInfo{preflightWarns: []string{`agent fallback "ollama/m1" is not tool-capable`}}},
 	} {
 		t.Run("classifier/"+tc.name, func(t *testing.T) {
-			got := map[string][]string{"batch": startupNotices(tc.info), "fixed": startupFixedDetails(tc.info), "start": startupStartDetails(tc.info)}
+			got := map[string][]string{"fixed": startupFixedDetails(tc.info), "start": startupStartDetails(tc.info)}
 			for kind, lines := range got {
 				n := 0
 				for _, l := range lines {

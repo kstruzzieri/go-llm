@@ -723,7 +723,7 @@ func TestInspectStartupCapabilities(t *testing.T) {
 	if strings.Contains(sess.baseSystem, fragment) || sess.sysInputs.memory {
 		t.Fatalf("inspect system prompt advertises memory_search:\n%s", sess.baseSystem)
 	}
-	for _, unwanted := range []string{"retrieve unavailable", "retrieve:", "retrieve auto-index", "retrieve disabled"} {
+	for _, unwanted := range []string{"retrieve unavailable", "retrieve:", "retrieve auto-index", "retrieve disabled", "retrieval is off"} {
 		if strings.Contains(errOut, unwanted) {
 			t.Errorf("stderr carries %q under inspect:\n%s", unwanted, errOut)
 		}

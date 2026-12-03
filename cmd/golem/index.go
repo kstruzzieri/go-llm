@@ -263,7 +263,7 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 	if progressive {
 		// #477 D8: the chain comes from the admitted route above.
 		if len(summarizeChain) == 0 {
-			_, _ = fmt.Fprintln(errOut, "golem index: warning: "+progressiveNoChainWarning(false))
+			_, _ = fmt.Fprintln(errOut, "golem index: warning: "+progressiveNoChainIndexWarning)
 		}
 		summarize = routerSourceSummaryGenerator(bundle.Router, summarizeChain, nil)
 	}

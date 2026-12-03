@@ -615,3 +615,131 @@ func edgePurposes(edges []provider.DestinationEdge, p string) []string {
 	}
 	return out
 }
+
+// retrieveIssueKind is why retrieval is off or unchecked at startup (#857
+// C7-C9). The open stages are kinds of their own, so no stage string is kept.
+type retrieveIssueKind int
+
+const (
+	retrieveUnreadable   retrieveIssueKind = iota // C7: open, stats, vector-space probe or the active pointer failed
+	retrieveNoEmbedding                           // C7: no embedding chain resolves
+	retrieveNotFound                              // C7: the file does not exist
+	retrieveDirectory                             // C7: the path is a directory
+	retrieveFormat                                // C7: an embedding format read-only indexes do not migrate
+	retrieveMismatch                              // C8: one recorded vector space, not the current chain's
+	retrieveInconsistent                          // C8: mixed or partly unrecorded vector spaces
+	retrieveLegacy                                // C9: no recorded vector space at all; retrieval still runs
+)
+
+// retrieveIssue is a startup retrieval outcome as facts. path is the -rag-db
+// path, "" for the automatic workspace index; stored and expected are the
+// index's vector space and the current chain's (C8); detail is safeCause's
+// words for an open failure.
+type retrieveIssue struct {
+	kind     retrieveIssueKind
+	path     string
+	stored   string
+	expected []string
+	detail   string
+}
+
+// retrieveStageError is a buildGatedRetriever failure and the stage it
+// failed at. Its text and chain are err's, so every machine reader (the
+// readyRetrieve failed state served to the model) keeps its bytes.
+type retrieveStageError struct {
+	kind retrieveIssueKind
+	err  error
+}
+
+func (e *retrieveStageError) Error() string { return e.err.Error() }
+func (e *retrieveStageError) Unwrap() error { return e.err }
+
+// stageIssue is the C7 issue for err, a failure opening the index at path.
+func stageIssue(err error, path string) *retrieveIssue {
+	ri := &retrieveIssue{kind: retrieveUnreadable, path: path, detail: safeCause(err)}
+	if se := (*retrieveStageError)(nil); errors.As(err, &se) {
+		ri.kind = se.kind
+	}
+	return ri
+}
+
+// gateIssue is the C8 or C9 issue for the vector-space gate's decision, or
+// nil when the index matches or is empty.
+func gateIssue(dec vsDecision, path string, expected []string) *retrieveIssue {
+	switch dec.kind {
+	case vsMismatch:
+		return &retrieveIssue{kind: retrieveMismatch, path: path, stored: dec.stored, expected: expected}
+	case vsInconsistent:
+		return &retrieveIssue{kind: retrieveInconsistent, path: path}
+	case vsLegacy:
+		return &retrieveIssue{kind: retrieveLegacy, path: path}
+	}
+	return nil
+}
+
+// problem words ri (#857 C7-C9). An explicit -rag-db is named and its repair
+// leaves golem's read-only handling alone; the automatic index is rebuilt.
+func (ri retrieveIssue) problem(rf repairFacts) attentionEntry {
+	explicit := ri.path != ""
+	subject, rebuild := parts("the automatic workspace index"), parts("rebuild it with ", keep("golem index -full"))
+	if explicit {
+		subject = parts(keep("-rag-db"), " ", field(ri.path))
+		rebuild = parts("rebuild ", field(ri.path), " with the current embedding config, or drop ", keep("-rag-db"), " to use the auto index")
+	}
+	e := attentionEntry{consequence: "Golem uses file and search tools instead.", detail: ri.detail}
+	switch ri.kind {
+	case retrieveNoEmbedding:
+		e.headline, e.fix = parts("retrieval is off: no embedding model is configured"), parts("set defaults.embedding", inConfig(rf))
+		return e
+	case retrieveMismatch:
+		e.headline, e.fix = parts("retrieval is off: ", subject, " was built with another embedding model"), rebuild
+		if ri.stored != "" && len(ri.expected) > 0 {
+			current := make([]textPart, 0, 2*len(ri.expected))
+			for i, x := range ri.expected {
+				if i > 0 {
+					current = append(current, plain(", "))
+				}
+				current = append(current, field(x))
+			}
+			e.reason = partsText(parts("Index: ", field(ri.stored), "; current: ", current, "."))
+		}
+		return e
+	case retrieveInconsistent:
+		e.headline, e.fix = parts("retrieval is off: ", subject, " has vector spaces golem can't verify"), rebuild
+		return e
+	case retrieveLegacy:
+		e = attentionEntry{headline: parts("the index has no recorded embedding model"),
+			consequence: "Retrieval uses it without checking that it matches.", fix: parts("rebuild it with ", keep("golem index -full"))}
+		if explicit {
+			e.fix = parts("rebuild ", field(ri.path))
+		}
+		return e
+	}
+	e.headline = parts("retrieval is off: ", subject, " could not be opened")
+	e.fix = parts("rebuild it with ", keep("golem index -full"))
+	if explicit {
+		e.fix = parts("check ", field(ri.path), ", or drop ", keep("-rag-db"))
+	}
+	switch ri.kind {
+	case retrieveNotFound:
+		e.reason = "It does not exist."
+	case retrieveDirectory:
+		e.reason = "It is a directory, not an index file."
+	case retrieveFormat:
+		e.reason = "Its embeddings use a format golem will not migrate."
+		if explicit {
+			e.fix = parts("rebuild ", field(ri.path), " deliberately, or drop ", keep("-rag-db"), " to use the packed auto index")
+		}
+	}
+	return e
+}
+
+// progressivePartialProblem is -progressive with no summarize route (#857
+// C12): mixed context assembly still runs, without generated summaries.
+func progressivePartialProblem(rf repairFacts) attentionEntry {
+	return attentionEntry{
+		headline:    parts(keep("-progressive"), " is partial: no summarize model is configured"),
+		consequence: "Golem uses mixed context without generated summaries.",
+		fix:         parts("set defaults.summarize", inConfig(rf), ", then restart golem, or drop ", keep("-progressive")),
+	}
+}

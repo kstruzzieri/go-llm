@@ -131,9 +131,6 @@ func TestStartupNotices_Interceptors(t *testing.T) {
 		if got := strings.Join(startupFixedDetails(info), "\n"); got != tc.want {
 			t.Fatalf("%s: details = %q, want %q", tc.name, got, tc.want)
 		}
-		if got := startupNotices(info); len(got) != 0 {
-			t.Fatalf("%s: batch = %q, want none", tc.name, got)
-		}
 	}
 }
 

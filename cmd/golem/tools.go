@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 	"time"
@@ -449,19 +450,26 @@ func embeddingChain(cfg *config.Config) ([]string, error) {
 // -rag-db generation, the discovered auto index, and every background
 // auto-index replacement alike.
 func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provider.Router, dbPath string, expected []string, weighter rag.BehavioralWeighter, progressive bool, rec *evidenceRecorder, usage *usageLedger) (*retrievalReader, vsDecision, rag.StoreStats, error) {
+	// A stage the startup problem names is a *retrieveStageError (#857 C7);
+	// any other failure is unreadable. The text is unchanged either way.
+	stage := func(kind retrieveIssueKind, err error) error { return &retrieveStageError{kind: kind, err: err} }
 	if cfg == nil || router == nil {
-		return nil, vsDecision{}, rag.StoreStats{}, fmt.Errorf("golem: no provider configured for embeddings")
+		return nil, vsDecision{}, rag.StoreStats{}, stage(retrieveNoEmbedding, fmt.Errorf("golem: no provider configured for embeddings"))
 	}
 	embChain, err := embeddingChain(cfg)
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, err
+		return nil, vsDecision{}, rag.StoreStats{}, stage(retrieveNoEmbedding, err)
 	}
 	info, err := os.Stat(dbPath)
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, fmt.Errorf("golem: rag-db %q: %w", dbPath, err)
+		err = fmt.Errorf("golem: rag-db %q: %w", dbPath, err)
+		if errors.Is(err, fs.ErrNotExist) {
+			err = stage(retrieveNotFound, err)
+		}
+		return nil, vsDecision{}, rag.StoreStats{}, err
 	}
 	if info.IsDir() {
-		return nil, vsDecision{}, rag.StoreStats{}, fmt.Errorf("golem: rag-db %q is a directory, not a SQLite file", dbPath)
+		return nil, vsDecision{}, rag.StoreStats{}, stage(retrieveDirectory, fmt.Errorf("golem: rag-db %q is a directory, not a SQLite file", dbPath))
 	}
 	store, err := rag.OpenSQLiteStoreReadOnly(dbPath)
 	if err != nil {
@@ -478,9 +486,9 @@ func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provid
 		return nil, vsDecision{}, rag.StoreStats{}, closeStore(fmt.Errorf("golem: read index stats %q: %w", dbPath, err))
 	}
 	if stats.EmbeddingFormat != rag.EmbeddingFormatEmpty && stats.EmbeddingFormat != rag.EmbeddingFormatPackedFloat32 {
-		return nil, vsDecision{}, stats, closeStore(fmt.Errorf(
+		return nil, vsDecision{}, stats, closeStore(stage(retrieveFormat, fmt.Errorf(
 			"golem: rag-db %q uses embedding format %s; explicit indexes are read-only and will not be migrated; rebuild it deliberately or remove -rag-db to use the packed auto index",
-			dbPath, stats.EmbeddingFormat))
+			dbPath, stats.EmbeddingFormat)))
 	}
 	probe, err := store.ProbeVectorSpaces(ctx)
 	if err != nil {

@@ -32,7 +32,9 @@ type retrieveOpts struct {
 // reader.inflight (readyRetrieve) -- exposing reader.tool raw would let
 // shutdown close the store and feedback service under an active retrieval.
 // line is the positive disclosure to show when retrieve is registered; warns
-// are problems to surface; suppressNotice silences the generic "no index" line
+// keep each problem's former notice text, which nothing prints since #857;
+// issue is the same problem as facts, for the startup view (C7-C9);
+// suppressNotice silences the generic "no index" line
 // whenever a more specific outcome already explains the situation (-no-rag,
 // explicit -rag-db, or an existing-but-disabled auto index). It stays false
 // only when there genuinely is no usable index.
@@ -41,6 +43,7 @@ type retrieveResult struct {
 	line           string
 	partial        *indexPartial // set when the auto index's last run was partial
 	warns          []string
+	issue          *retrieveIssue
 	suppressNotice bool
 }
 
@@ -70,13 +73,13 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 	if opts.ragDB != "" {
 		reader, dec, _, err := buildGatedRetriever(ctx, cfg, router, opts.ragDB, expected, opts.weighter, opts.progressive, opts.recorder, opts.usage)
 		if err != nil {
-			return retrieveResult{warns: []string{"retrieve disabled: " + err.Error()}, suppressNotice: true}
+			return retrieveResult{warns: []string{"retrieve disabled: " + err.Error()}, issue: stageIssue(err, opts.ragDB), suppressNotice: true}
 		}
 		if reader == nil {
-			return retrieveResult{warns: []string{explicitMismatchWarning(opts.ragDB, dec, expected)}, suppressNotice: true}
+			return retrieveResult{warns: []string{explicitMismatchWarning(opts.ragDB, dec, expected)}, issue: gateIssue(dec, opts.ragDB, expected), suppressNotice: true}
 		}
 		return retrieveResult{reader: reader, line: "retrieve: rag-db " + displayField(opts.ragDB), suppressNotice: true,
-			warns: legacyWarnIfAny(dec)}
+			warns: legacyWarnIfAny(dec), issue: gateIssue(dec, opts.ragDB, expected)}
 	}
 
 	// Auto-discovery resolves the atomic pointer first and falls back to the
@@ -86,26 +89,26 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		if errors.Is(err, errNoActiveGeneration) {
 			return retrieveResult{}
 		}
-		return retrieveResult{warns: []string{"retrieve disabled: " + err.Error()}, suppressNotice: true}
+		return retrieveResult{warns: []string{"retrieve disabled: " + err.Error()}, issue: stageIssue(err, ""), suppressNotice: true}
 	}
 	reader, dec, stats, err := buildGatedRetriever(ctx, cfg, router, gen.dbPath, expected, opts.weighter, opts.progressive, opts.recorder, opts.usage)
 	if err != nil {
 		// An index exists but could not be opened/probed: a specific warning
 		// already explains why, so suppress the contradictory generic "no index"
 		// notice (mirrors the explicit -rag-db branches above).
-		return retrieveResult{warns: []string{"retrieve disabled: " + err.Error()}, suppressNotice: true}
+		return retrieveResult{warns: []string{"retrieve disabled: " + err.Error()}, issue: stageIssue(err, ""), suppressNotice: true}
 	}
 	if reader == nil {
 		// Index exists but the vector-space gate disabled it: the mismatch warning
 		// stands alone; suppress the generic "no index" notice.
-		return retrieveResult{warns: []string{autoMismatchWarning(dec, expected)}, suppressNotice: true}
+		return retrieveResult{warns: []string{autoMismatchWarning(dec, expected)}, issue: gateIssue(dec, "", expected), suppressNotice: true}
 	}
 	reader.bindGeneration(opts.autoDBPath, opts.workspaceID, gen)
 	var partial *indexPartial
 	if gen.metadata.Status == "partial" { // as autoGenerationLine reads it
 		partial = &indexPartial{sources: stats.TotalSources, errors: gen.metadata.ErrorCount}
 	}
-	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), partial: partial, warns: legacyWarnIfAny(dec)}
+	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), partial: partial, warns: legacyWarnIfAny(dec), issue: gateIssue(dec, "", expected)}
 }
 
 // expectedVectorSpaces returns the provider-qualified vsid set the current

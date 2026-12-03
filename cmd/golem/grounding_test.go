@@ -1031,25 +1031,31 @@ func TestGroundingIgnoredInModesThatRunNoAnswerTurn(t *testing.T) {
 }
 
 func TestGroundingStartupWarning(t *testing.T) {
+	const (
+		noRetrieval = "-grounding had no effect: retrieval is off"
+		noVerify    = "-grounding had no effect: no verify model is configured"
+	)
 	for _, tc := range []struct {
 		name      string
 		enabled   bool
 		available bool
-		chainWarn string
+		missing   string
 		want      string
 	}{
 		{name: "off is silent", available: true},
 		{name: "on and usable is silent", enabled: true, available: true},
-		{name: "no retrieval", enabled: true, want: groundingNoRetrieveWarning},
-		{name: "no chain", enabled: true, available: true,
-			chainWarn: groundingNoChainWarning, want: groundingNoChainWarning},
-		// Both broken: one warning, and it names the cause the user can act on
-		// first. Two lines about one disabled flag reads like two problems.
-		{name: "retrieval takes precedence over chain", enabled: true,
-			chainWarn: groundingNoChainWarning, want: groundingNoRetrieveWarning},
+		{name: "no retrieval", enabled: true, want: noRetrieval},
+		{name: "no chain", enabled: true, available: true, missing: config.UseCaseVerify, want: noVerify},
+		// Both broken: one problem, and it names the cause the user can act on
+		// first. Two entries about one disabled flag read like two problems.
+		{name: "retrieval takes precedence over chain", enabled: true, missing: config.UseCaseVerify, want: noRetrieval},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := groundingStartupWarning(tc.enabled, tc.available, tc.chainWarn); got != tc.want {
+			got := ""
+			if p := groundingProblem(flags{grounding: tc.enabled}, tc.available, false, tc.missing, repairFacts{}); p != nil {
+				got = partsText(p.headline)
+			}
+			if got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
@@ -1234,9 +1240,9 @@ func TestRunWiresGroundingThroughStartup(t *testing.T) {
 			args: []string{"-grounding"}, wantService: true, wantWrapped: true},
 		{name: "flag off wraps nothing", chatDefault: true, seedRagDB: true},
 		{name: "no retrieval disables the service", chatDefault: true,
-			args: []string{"-grounding", "-no-rag"}, wantWarn: groundingNoRetrieveWarning},
+			args: []string{"-grounding", "-no-rag"}, wantWarn: "-grounding had no effect: retrieval is off"},
 		{name: "no verifier chain disables the service", seedRagDB: true,
-			args: []string{"-grounding"}, wantWarn: groundingNoChainWarning},
+			args: []string{"-grounding"}, wantWarn: "-grounding had no effect: no extract model is configured"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath, root := writeGroundingRunConfig(t, tc.chatDefault)

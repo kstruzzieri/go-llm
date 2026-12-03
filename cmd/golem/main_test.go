@@ -320,22 +320,17 @@ func openTestTerminal(t *testing.T) *os.File {
 	return terminal
 }
 
-// #857: the warnings stay in the batch; the no-index line is a start -v
-// detail, the recommendation notice a live one, and the workspace a golem row.
+// #857: the no-index line is a start -v detail, the recommendation notice a
+// live one, and the workspace a golem row. PR 3 retired the batch: its
+// warnings are problems or details (TestNoLegacyBatchMatrix).
 func TestStartupNotices(t *testing.T) {
-	// Bootstrap warnings are problems or details (#857 C4-C6,
-	// TestBootstrapListingFailure), never batch lines.
-	info := startupInfo{
-		preflightWarns:  []string{`agent fallback "ollama/m1" is not tool-capable (chat|stream|tool_call)`},
-		retrieveOmitted: true,
-	}
+	info := startupInfo{retrieveOmitted: true}
 	sess := &replSession{selection: modelSelection{useRecommend: true, useCase: "agent"}}
 	for _, tc := range []struct {
 		where string
 		lines []string
 		want  []string
 	}{
-		{"batch", startupNotices(info), []string{"ollama/m1"}},
 		{"start details", startupStartDetails(info), []string{"retrieve unavailable: no RAG index configured; using file/search tools"}},
 		{"live details", liveDetails(sess, false), []string{"no defaults.agent configured; using model recommendation"}},
 		{"workspace row", []string{partsText(workspaceParts("/abs/root", "new session"))}, []string{"/abs/root  (new session)"}},
@@ -369,18 +364,14 @@ func TestStartupNotices_PlanningFallbackSource(t *testing.T) {
 }
 
 func TestStartupNotices_RequestedRetrieveSuppressesGenericLine(t *testing.T) {
-	info := startupInfo{
-		retrieveOmitted:   true,
-		retrieveRequested: true,
-		preflightWarns:    []string{`retrieve disabled: rag-db "/x.db": no such file or directory`},
-	}
-	// #857: the warning stays in the batch; the generic line would be a detail.
-	joined := strings.Join(slices.Concat(startupNotices(info), startupFixedDetails(info), startupStartDetails(info)), "\n")
-	if !strings.Contains(joined, "retrieve disabled:") {
-		t.Errorf("expected the specific retrieve-disabled reason, got:\n%s", joined)
-	}
-	if strings.Contains(joined, "no RAG index configured") {
-		t.Errorf("generic no-index line must be suppressed when -rag-db was requested, got:\n%s", joined)
+	// #857: the specific reason is a problem (TestRetrieveStartupStages); the
+	// generic line, a detail, is suppressed only when retrieval was requested.
+	for _, requested := range []bool{false, true} {
+		info := startupInfo{retrieveOmitted: true, retrieveRequested: requested}
+		joined := strings.Join(slices.Concat(startupFixedDetails(info), startupStartDetails(info)), "\n")
+		if got := strings.Contains(joined, "no RAG index configured"); got == requested {
+			t.Errorf("requested=%v: generic no-index line shown=%v:\n%s", requested, got, joined)
+		}
 	}
 }
 
@@ -2482,25 +2473,19 @@ func TestAgentflowEnvValidationKeepsModeExitCodes(t *testing.T) {
 // #856: startup notices carry names from models.json and the workspace path,
 // which may come from an untrusted checkout; none reaches the terminal raw.
 func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
-	got := startupNotices(startupInfo{
-		preflightWarns: []string{"first line\nsecond line", "cache at /r\x1b]0;owned\x07"},
-	})
-	if len(got) != 2 {
-		t.Fatalf("startup notices = %q, want the two lines", got)
-	}
-	for _, line := range got {
-		if strings.ContainsAny(line, "\x1b\x07\n") {
-			t.Fatalf("startup notice = %q, want one inert line", line)
-		}
-	}
-	// #857: the safe-fallback ceiling and the think ignore are problems now;
-	// the names they carry reach their entries cleaned.
+	// #857: the safe-fallback ceiling, the think ignore and the retrieval
+	// problems (PR 3 retired the batch) are entries; the names they carry
+	// reach them cleaned.
 	ceiling := inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "x\ny", fallbackSelectors: []string{"x\ny"}}
 	think := thinkIgnored{model: "tag\nvariant/\x1b[2J"}
 	for _, e := range []attentionEntry{ceiling.problem(repairFacts{configPath: "~/m.json", loaded: true}), think.problem()} {
 		if text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{e}, false, ""); strings.ContainsAny(text, "\x1b\x07") || strings.Count(text, "\n") != 3 {
 			t.Errorf("entry = %q, want three inert lines under the rule", text)
 		}
+	}
+	hostile := retrieveIssue{kind: retrieveMismatch, path: "/r\x1b]0;owned\x07.db", stored: "first line\nsecond line", expected: []string{"x\x1b[2J"}}
+	if text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{hostile.problem(repairFacts{})}, false, ""); strings.ContainsAny(text, "\x1b\x07") || strings.Contains(text, "line\nsecond") {
+		t.Errorf("retrieval entry = %q, want its path and vector spaces inert", text)
 	}
 	// #857: the workspace moved to the golem section, cleaned per field.
 	if row := partsText(workspaceParts("/r\x1b]0;owned\x07\nnext", "new session")); row != `/r\x1b]0;owned\a\nnext  (new session)` {

@@ -603,13 +603,12 @@ func normalizeFlags(asked flags) (f flags, ignored []ignoredFlags, wantAgentMemo
 }
 
 // startupInfo is the startup lines decided before the session is built. The
-// classifiers below split them: startupNotices is the batch printed at once,
-// startupFixedDetails and startupStartDetails go to the -v details.
+// classifiers below split them: startupFixedDetails and startupStartDetails
+// go to the -v details.
 type startupInfo struct {
 	backendLine       string
 	activeUseCase     string // the mode's routing use case (#476 D5)
 	suppliedByUseCase string // Defaults key that supplied the active role
-	preflightWarns    []string
 	retrieveLine      string // "" for a partial index, which is a problem
 	retrieveOmitted   bool
 	retrieveRequested bool   // -rag-db, -no-rag, or auto suppress the generic no-index notice
@@ -643,24 +642,6 @@ func summarizeNoticeInputs(summarize, active []string, prices map[provider.Model
 		priced = p.Input != 0 || p.Output != 0
 	}
 	return summarizeModel, activeModel, priced
-}
-
-// startupNotices renders the startup lines still printed in the batch on
-// stderr, in today's order: the retrieval and grounding warnings PR 3
-// converts. Every other line moved to the startup view, its degraded forms
-// to its problems.
-func startupNotices(info startupInfo) []string {
-	var out []string
-	for _, w := range info.preflightWarns {
-		out = append(out, "warning: "+w)
-	}
-	// Notices carry model names from models.json (which may come from the
-	// working directory) and provider error text: none reaches the terminal
-	// raw.
-	for i := range out {
-		out[i] = rawArgsLine(out[i])
-	}
-	return out
 }
 
 // startupFixedDetails are the -v detail lines that cannot change after
@@ -1543,7 +1524,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// backendRes.warns stay the machine text the failure below folds into
 	// its error. The human view draws the failed check's entries and, in the
 	// flush, the provider problems they leave.
-	var warns []string
 	if err != nil {
 		if po, ok := preflightOutcomesOf(err); ok {
 			reconcileProviders(po.outcomes)
@@ -1574,7 +1554,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		inputCeilingLine = ""
 	}
 
-	if autoErr != nil && retrievalEnabled && f.ragDB == "" {
+	// retrievalProblem says a retrieval problem is listed, so -grounding's
+	// own entry can point at it.
+	retrievalProblem := autoErr != nil && retrievalEnabled && f.ragDB == ""
+	if retrievalProblem {
 		p, _, _ := indexDBPath(os.Getenv, root)
 		view.addStore(storeIssueFor(os.Getenv, root, featureAutoIndex, p, autoErr))
 	}
@@ -1600,17 +1583,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	feedbackWeighter := feedbackSvc.behavioralWeighter()
 
 	// Grounding (#348) is resolved BEFORE retrieval so its recorder can be
-	// threaded into every retriever generation golem builds. The chain warning
-	// is held rather than emitted: if retrieval also turns out to be
-	// unavailable, that is the one warning worth printing.
+	// threaded into every retriever generation golem builds. The missing
+	// route is held rather than reported: if retrieval also turns out to be
+	// unavailable, that is the one problem worth listing.
 	var (
-		groundingRec       *evidenceRecorder
-		groundingSvc       *groundingService
-		groundingChainWarn string
+		groundingRec     *evidenceRecorder
+		groundingSvc     *groundingService
+		groundingMissing string
 	)
 	if f.grounding {
 		groundingRec = newEvidenceRecorder(groundingEvidenceMaxBytes)
-		groundingSvc, groundingChainWarn = newGroundingService(bundle.Config, bundle.Router, groundingRec, usage)
+		groundingSvc, groundingMissing = newGroundingService(bundle.Config, bundle.Router, groundingRec, usage)
 		if groundingSvc == nil {
 			groundingRec = nil // no verifier: capture nothing and wrap nothing
 		}
@@ -1639,7 +1622,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			workspaceID: autoWorkspaceID, weighter: feedbackWeighter, progressive: f.progressive, recorder: groundingRec,
 			usage: usage,
 		})
-		warns = append(warns, rr.warns...)
+		if rr.issue != nil {
+			view.problems = append(view.problems, rr.issue.problem(repairs()))
+			retrievalProblem = true
+		}
 		if rr.reader != nil {
 			ready.install(rr.reader, rr.line)
 			retrieveLine = rr.line + "; refresh in background"
@@ -1685,7 +1671,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				}
 			}()
 		}
-		warns = append(warns, rr.warns...)
+		if rr.issue != nil {
+			view.problems = append(view.problems, rr.issue.problem(repairs()))
+			retrievalProblem = true
+		}
 		retrieveLine = rr.line
 		if rr.partial != nil {
 			view.problems = append(view.problems, rr.partial.problem())
@@ -1711,8 +1700,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	// A warming readyRetrieve counts as available: its later generation is built
 	// through the same recorder.
-	if warn := groundingStartupWarning(f.grounding, retrieve != nil, groundingChainWarn); warn != "" {
-		warns = append(warns, warn)
+	if p := groundingProblem(f, retrieve != nil, retrievalProblem, groundingMissing, repairs()); p != nil {
+		view.problems = append(view.problems, *p)
 		groundingSvc = nil
 	}
 
@@ -2090,7 +2079,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		backendLine:       backendRes.notice,
 		activeUseCase:     plan.useCase,
 		suppliedByUseCase: plan.suppliedByUseCase,
-		preflightWarns:    warns,
 		retrieveLine:      retrieveLine,
 		retrieveOmitted:   retrieveOmitted,
 		retrieveRequested: retrieveRequested,
@@ -2105,10 +2093,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		interceptorLine:   interceptorLine,
 		consultLine:       consultLine,
 	}
-	var notices strings.Builder
-	for _, line := range startupNotices(info) {
-		notices.WriteString(line + "\n")
-	}
 	view.fixedDetails = append(append(view.fixedDetails, startupFixedDetails(info)...), providerDetails...)
 	view.startDetails = append(view.startDetails, startupStartDetails(info)...)
 	// A headless run has no golem section, so its profile selection is a
@@ -2117,7 +2101,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		view.startDetails = append(view.startDetails, profileNotice)
 	}
 	view.agentflowNote = shouldShowAgentflowHint(f) && agentflowStateDetected(root)
-	_ = spacer.writeBlock(stderr, notices.String())
 
 	// #477 D8: the summarize chain comes from the frozen route resolved
 	// before admission — never re-resolved here. A recommend route is the
@@ -2126,7 +2109,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var sourceSummarizer rag.SourceSummaryGenerator
 	if f.progressive && autoIndexEnabled(f, autoErr, embChainErr) {
 		if len(summarizeChain) == 0 {
-			_, _ = fmt.Fprintln(stderr, "golem: warning: "+progressiveNoChainWarning(true))
+			view.problems = append(view.problems, progressivePartialProblem(repairs()))
 		}
 		sourceSummarizer = routerSourceSummaryGenerator(bundle.Router, summarizeChain, usage)
 	}
