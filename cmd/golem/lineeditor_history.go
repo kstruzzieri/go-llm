@@ -165,9 +165,10 @@ func historyFilePath(getenv func(string) string, root string) (string, error) {
 // A record that fails to decode is skipped rather than fatal: a torn or
 // hand-edited file must not cost the user the rest of their history.
 func (h *goalHistory) load() {
+	// A failure here is a read, not an open: the file is already open.
 	size, err := h.fileSize()
 	if err != nil {
-		h.degrade(err)
+		h.degrade(&storeStageError{stage: storeRead, err: err})
 		return
 	}
 
@@ -224,7 +225,7 @@ func (h *goalHistory) load() {
 		h.warn(fmt.Sprintf("goal history: skipped %d oversized record(s)", skipped))
 	}
 	if readErr != nil {
-		h.degrade(readErr)
+		h.degrade(&storeStageError{stage: storeRead, err: readErr})
 	}
 }
 

@@ -39,7 +39,7 @@ func TestVerifierProblemKeepsDisableText(t *testing.T) {
 		{"not valid", `{"verify":`, "verification disabled: .golem.json: invalid JSON: unexpected EOF",
 			"post-write verification is off: .golem.json is not valid", "fix .golem.json (see docs/golem.md, post-write verification), then restart golem", false},
 		{"command not prepared", `{"verify":{"argv":["definitely-not-on-path-347"]}}`, missing,
-			"post-write verification is off: its command could not be prepared", "check the verify command in .golem.json", false},
+			"post-write verification is off: its command could not be prepared", "check the verify command in .golem.json, then restart golem", false},
 		{"unreadable", `{"verify":{"argv":["true"]}}`, "",
 			"post-write verification is off: .golem.json could not be read", "check .golem.json, then restart golem", true},
 	} {

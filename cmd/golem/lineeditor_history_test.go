@@ -912,6 +912,23 @@ func TestGoalHistoryDegradeReportsCloseFailure(t *testing.T) {
 	}
 }
 
+// #857 B1: a history that opened but cannot be read is "could not be read",
+// not "could not be opened".
+func TestGoalHistoryReadFailureIsARead(t *testing.T) {
+	root := t.TempDir()
+	getenv, path := historyEnv(t, root)
+	h := openGoalHistory(getenv, root, nil, func(storeIssue) { t.Fatal("a healthy open reported an issue") })
+	var issues []storeIssue
+	h.opening = func(err error) { issues = append(issues, storeIssueFor(getenv, root, featureHistory, path, err)) }
+	if err := h.file.Close(); err != nil { // every read now fails
+		t.Fatal(err)
+	}
+	h.load()
+	if want := []storeIssue{{feature: featureHistory, cause: storeRead, resource: path}}; !slices.Equal(issues, want) {
+		t.Fatalf("issues %+v, want %+v", issues, want)
+	}
+}
+
 // #857 B1: a history that cannot open at startup is a store issue for the
 // startup view, not a warning line; recall keeps this session's goals.
 func TestGoalHistoryOpenFailureIsAnIssue(t *testing.T) {

@@ -198,7 +198,7 @@ func TestMCPPinStoreShownOnce(t *testing.T) {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
 	a := attentionOf(stderr)
-	if strings.Count(stderr, "MCP pins are off: the pin store could not be opened") != 1 || !strings.Contains(a, "MCP pins are off") {
+	if strings.Count(stderr, "MCP server pins are off: the pin store could not be opened") != 1 || !strings.Contains(a, "MCP server pins are off") {
 		t.Errorf("the pin store is not one entry:\n%s", stderr)
 	}
 	if strings.Contains(stderr, "pin_unavailable") || strings.Contains(stderr, "was not attached") || strings.Contains(stderr, "warning: mcp") {

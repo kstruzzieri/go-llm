@@ -590,3 +590,25 @@ func TestRuleSGR(t *testing.T) {
 		t.Error("rule is not ruleSGR with bold")
 	}
 }
+
+// A headless run has no session to restart: its repairs say to run again,
+// and golem models' to run golem models again. Kept parts are never
+// rewritten.
+func TestHeadlessRepairsSayRunAgain(t *testing.T) {
+	e := attentionEntry{headline: parts("x"), consequence: "y.",
+		fix: parts("check ", keep("then restart golem"), ", then restart golem (see docs)")}
+	got := partsText(rewordRestart([]attentionEntry{e}, "then run again")[0].fix)
+	if want := "check then restart golem, then run again (see docs)"; got != want {
+		t.Errorf("fix = %q, want %q", got, want)
+	}
+	if partsText(e.fix) != "check then restart golem, then restart golem (see docs)" {
+		t.Errorf("the entry itself was rewritten: %q", partsText(e.fix))
+	}
+	block := renderHeadlessAttention(consoleStyle{}, []attentionEntry{e}, false)
+	if !strings.Contains(block, ", then run again (see docs)") || strings.Contains(block, ", then restart golem") {
+		t.Errorf("headless block:\n%s", block)
+	}
+	if block := renderNeedsAttention(consoleStyle{}, []attentionEntry{e}, false, ""); !strings.Contains(block, ", then restart golem (see docs)") {
+		t.Errorf("REPL block:\n%s", block)
+	}
+}

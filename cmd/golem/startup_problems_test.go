@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/fingerprint"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 )
 
 // These cover the ignored-flag problems (#857 PR 3, rows A1-A10): each names
@@ -401,6 +402,42 @@ func TestNoDataDirOneEntry(t *testing.T) {
 	}
 }
 
+// B2b, a symlinked folder: when a folder between the golem folder and the
+// store file resolves inside the workspace, that folder is what to move.
+func TestSymlinkedStoreFolderIsNamed(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := t.TempDir()
+	getenv := func(k string) string {
+		if k == "XDG_DATA_HOME" {
+			return data
+		}
+		return ""
+	}
+	dir := filepath.Join(data, "golem")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "hist"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(dir, "history")
+	if err := os.Symlink(filepath.Join(root, "hist"), folder); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	file := filepath.Join(folder, "ws")
+	guard := validatePathOutsideWorkspace(file, root)
+	if !errors.Is(guard, pathguard.ErrInsideRoot) {
+		t.Fatalf("fixture: %v, want the file inside the workspace", guard)
+	}
+	want := storeIssue{feature: featureHistory, cause: storeFileInside, resource: folder}
+	if got := storeIssueFor(getenv, root, featureHistory, file, guard); got != want {
+		t.Fatalf("storeIssueFor = %+v, want %+v", got, want)
+	}
+}
+
 // B2b: a store file that resolves inside the workspace, while the data
 // directory does not, is that store's own entry, never the data-directory
 // group.
@@ -509,13 +546,16 @@ func TestStoreEntryCopy(t *testing.T) {
 		{"no data directory, several", []storeIssue{is(featureCapMemoryOnly, storeNoDataDir, ""), is(featureFeedback, storeNoDataDir, ""), is(featureMemory, storeNoDataDir, "")},
 			noDir, "Off: memory and behavioral feedback. Capability check results last for this run only.", "Golem works without them.", noDirFix},
 		{"no data directory, capability store only", []storeIssue{is(featureCapDisabled, storeNoDataDir, "")},
-			noDir, "Capability checks are not saved; golem relies on declared capabilities.", "", noDirFix},
+			noDir, "Capability checks are not saved; golem relies on declared capabilities.", "Golem works.", noDirFix},
 		{"data directory inside, /edit drafts", []storeIssue{is(featureEditDrafts, storeDataDirInside, ws)},
 			inside, "Off: /edit drafts.", "Golem works without them.", insideFix},
-		{"data directory inside, MCP pins", []storeIssue{is(featureMCPPins, storeDataDirInside, ws)},
-			inside, "Off: MCP pins.", "Golem works without them.", insideFix},
+		{"data directory inside, MCP server pins", []storeIssue{is(featureMCPPins, storeDataDirInside, ws)},
+			inside, "Off: MCP server pins.", "Golem works without them.", insideFix},
 		{"data directory inside, goal history", []storeIssue{is(featureHistory, storeDataDirInside, ws)},
 			inside, "Off: saved goal history.", "Golem works without it.", insideFix},
+		{"read", []storeIssue{is(featureHistory, storeRead, dir+"/history/ws")},
+			"saved goal history is off: " + dir + "/history/ws could not be read", "", "Arrow-key recall keeps this session's goals only.",
+			"check " + dir + "/history/ws, then restart golem"},
 		{"file inside", []storeIssue{is(featureSessions, storeFileInside, sess)},
 			"saved sessions are off: " + sess + " resolves inside this workspace", "", "Golem works; this session is not saved.",
 			"move " + sess + " outside the workspace, then restart golem"},
@@ -536,8 +576,8 @@ func TestStoreEntryCopy(t *testing.T) {
 		{"flag inside", []storeIssue{is(featureFeedback, storeFlagInside, "")},
 			"-feedback-db must name a file outside the workspace", "", "Golem works without feedback ranking.",
 			"point -feedback-db at a file outside the workspace"},
-		{"MCP pins", []storeIssue{is(featureMCPPins, storeOpen, "")},
-			"MCP pins are off: the pin store could not be opened", "", "Golem works without MCP servers.",
+		{"MCP server pins", []storeIssue{is(featureMCPPins, storeOpen, "")},
+			"MCP server pins are off: the pin store could not be opened", "", "Golem works without MCP servers.",
 			"check -root and the user data directory (golem/mcp-pins, including connection-hmac.pem), then restart golem"},
 		{"B9 memory-only", []storeIssue{is(featureCapMemoryOnly, storeOpen, fp)},
 			"capability check results last for this run only: " + fp + " could not be opened", "", "Check results are not kept after this run.", writable},
@@ -785,6 +825,25 @@ func TestCapStoreDispositions(t *testing.T) {
 		noRawStoreLines(t, stderr)
 	})
 
+	// A headless run has no session to restart: the same repair says to
+	// run again.
+	t.Run("-p, memory-only", func(t *testing.T) {
+		spacingEnv(t)
+		cfg, _ := spacingConfig(t)
+		data := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(data, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_DATA_HOME", data)
+		_, stderr, _ := runView(t, "", storeHooks(t), viewArgs(cfg, t.TempDir(), "-p", "hi")...)
+		fp := filepath.Join(data, "golem", "fingerprints.db")
+		want := flat("golem: 1 needs attention 1  capability check results last for this run only: " + fp + " could not be opened " +
+			"Check results are not kept after this run. Fix: check that " + filepath.Dir(fp) + " is writable, then run again")
+		if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, want) || strings.Contains(stderr, "restart golem") {
+			t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+		}
+	})
+
 	t.Run("golem models", func(t *testing.T) {
 		srv := newMCServer(t)
 		srv.ids = []string{"mystery"}
@@ -795,10 +854,10 @@ func TestCapStoreDispositions(t *testing.T) {
 		}{
 			{"memory-only", storeIssue{feature: featureCapMemoryOnly, cause: storeOpen, resource: path},
 				"warning: capability check results last for this run only: " + path + " could not be opened\n" +
-					"   Check results are not kept after this run.\n   Fix: check that " + dir + " is writable, then restart golem\n"},
+					"   Check results are not kept after this run.\n   Fix: check that " + dir + " is writable, then run golem models again\n"},
 			{"disabled", storeIssue{feature: featureCapDisabled, cause: storeOpen, resource: path},
 				"warning: capability checks are not saved: " + path + " could not be opened\n" +
-					"   Golem relies on declared capabilities.\n   Fix: check that " + dir + " is writable, then restart golem\n"},
+					"   Golem relies on declared capabilities.\n   Fix: check that " + dir + " is writable, then run golem models again\n"},
 			{"prune-only", storeIssue{feature: featureCapPrune, cause: storeOpen, resource: path},
 				"warning: the capability store " + path + " could not be pruned and may be damaged\n" +
 					"   Golem keeps using it.\n   Fix: if checks misbehave, move " + path + " aside; golem starts a new store\n"},

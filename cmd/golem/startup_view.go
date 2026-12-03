@@ -323,10 +323,28 @@ func renderHeadlessAttention(style consoleStyle, entries []attentionEntry, verbo
 		return ""
 	}
 	out := []string{"golem: " + needAttention(len(entries))}
-	for i, e := range entries {
+	for i, e := range rewordRestart(entries, "then run again") {
 		out = append(out, numberedEntry(style, e, verbose, "   ", strconv.Itoa(i+1), "  ")...)
 	}
 	return strings.Join(out, "\n")
+}
+
+// rewordRestart is entries with "then restart golem" in each Fix said as
+// again instead, for a run with no session to restart (a headless run, golem
+// models). Only golem's own words change: kept parts (paths, names,
+// commands) are never rewritten, and entries itself is left alone.
+func rewordRestart(entries []attentionEntry, again string) []attentionEntry {
+	out := slices.Clone(entries)
+	for i := range out {
+		fix := slices.Clone(out[i].fix)
+		for j := range fix {
+			if !fix[j].keep {
+				fix[j].s = strings.ReplaceAll(fix[j].s, "then restart golem", again)
+			}
+		}
+		out[i].fix = fix
+	}
+	return out
 }
 
 // attentionBlock is the mode's needs-attention block; "" for none.

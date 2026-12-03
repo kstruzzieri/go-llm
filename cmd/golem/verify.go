@@ -52,7 +52,7 @@ func buildVerifier(root string, policy agenttools.SandboxConfig, screenBudget ti
 		e := attentionEntry{
 			headline:    parts("post-write verification is off: its command could not be prepared"),
 			consequence: "Writes are not verified.",
-			fix:         parts("check the verify command in ", keep(".golem.json")),
+			fix:         parts("check the verify command in ", keep(".golem.json"), ", then restart golem"),
 			detail:      safeCause(err),
 		}
 		if pe := (*fs.PathError)(nil); invalid && errors.As(err, &pe) {

@@ -245,7 +245,7 @@ var storeFeatureText = map[storeFeature]struct {
 	featureAgentMemory:   {"agent memory", false, "Golem works without agent memory."},
 	featureFeedback:      {"behavioral feedback", false, "Golem works without feedback ranking."},
 	featureAutoIndex:     {"the automatic workspace index", false, "Golem uses file and search tools instead."},
-	featureMCPPins:       {"MCP pins", true, "Golem works without MCP servers."},
+	featureMCPPins:       {"MCP server pins", true, "Golem works without MCP servers."},
 	featureHistory:       {"saved goal history", false, "Arrow-key recall keeps this session's goals only."},
 	featureEditDrafts:    {"/edit drafts", true, "Golem works; /edit does not."},
 	featureCapMemoryOnly: {"capability check results last for this run only", false, "Check results are not kept after this run."},
@@ -262,6 +262,7 @@ const (
 	storeNoDataDir                           // B1: datadir.ErrNoDataDir
 	storeDataDirInside                       // B2: the data directory is inside the workspace
 	storeFileInside                          // B2b: one store file resolves inside the workspace
+	storeRead                                // opened, it could not be read
 	storeSchema                              // opened, its schema could not be updated
 	storeSecure                              // opened, its permissions could not be secured
 	storeKeys                                // B6: existing signing keys could not be opened
@@ -305,8 +306,16 @@ func storeIssueFor(getenv func(string) string, root string, feature storeFeature
 		// The golem folder, not the base: a workspace that is the golem
 		// folder holds every store too.
 		if base, berr := dataDirBase(getenv); berr == nil {
-			if dir := filepath.Join(base, "golem"); errors.Is(validatePathOutsideWorkspace(dir, root), pathguard.ErrInsideRoot) {
+			dir := filepath.Join(base, "golem")
+			if errors.Is(validatePathOutsideWorkspace(dir, root), pathguard.ErrInsideRoot) {
 				return storeIssue{feature: feature, cause: storeDataDirInside, resource: dir}
+			}
+			// The highest folder below it that resolves inside (a
+			// symlinked golem/history) is what to move, not the file in it.
+			for d := filepath.Dir(path); strings.HasPrefix(d, dir+string(filepath.Separator)); d = filepath.Dir(d) {
+				if errors.Is(validatePathOutsideWorkspace(d, root), pathguard.ErrInsideRoot) {
+					path = d
+				}
 			}
 		}
 		return storeIssue{feature: feature, cause: storeFileInside, resource: path}
@@ -383,7 +392,7 @@ func storeEntry(g []storeIssue) attentionEntry {
 		return e
 	case featureMCPPins:
 		// The pin store's path can carry credentials: name its folder only.
-		e.headline = parts("MCP pins are off: the pin store could not be opened")
+		e.headline = parts("MCP server pins are off: the pin store could not be opened")
 		e.fix = pinStoreFix()
 		return e
 	case featureSessions:
@@ -394,6 +403,9 @@ func storeEntry(g []storeIssue) attentionEntry {
 	switch si.cause {
 	case storeOpen:
 		e.headline = parts(subject, path, " could not be opened")
+	case storeRead:
+		e.headline = parts(subject, path, " could not be read")
+		e.fix = parts("check ", path, ", then restart golem")
 	case storeSchema:
 		e.headline = parts(subject, path, " opened, but its schema could not be updated")
 	case storeSecure:
@@ -434,7 +446,8 @@ func dataDirEntry(g []storeIssue) attentionEntry {
 			plural = plural || storeFeatureText[f].plural || len(words) > 1
 		}
 	}
-	e := attentionEntry{}
+	// An entry for the capability store alone turns no feature off.
+	e := attentionEntry{consequence: "Golem works."}
 	if len(words) > 0 {
 		sentences = append([]string{"Off: " + joinAnd(words) + "."}, sentences...)
 		// By the nouns' number: "Off: /edit drafts." is "them".

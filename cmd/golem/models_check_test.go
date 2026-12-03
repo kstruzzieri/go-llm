@@ -716,7 +716,7 @@ func TestGolemModels_StoreDisabledCannotProbe(t *testing.T) {
 		stdout, stderr := e.mustRun(t, srv, flag)
 		warning := "warning: capability checks are not saved: " + path + " could not be opened\n"
 		want := "cannot probe: capability-probe store unavailable; showing cached provenance only\n"
-		if !strings.Contains(stderr.String(), warning+"   Golem relies on declared capabilities.\n   Fix: check that "+filepath.Dir(path)+" is writable, then restart golem\n") || !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "check plan") {
+		if !strings.Contains(stderr.String(), warning+"   Golem relies on declared capabilities.\n   Fix: check that "+filepath.Dir(path)+" is writable, then run golem models again\n") || !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "check plan") {
 			t.Fatalf("%s stderr:\n%s", flag, stderr)
 		}
 		if !strings.Contains(stdout.String(), "lc/mystery\t") {

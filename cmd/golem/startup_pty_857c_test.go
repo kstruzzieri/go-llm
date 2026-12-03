@@ -32,7 +32,7 @@ func TestDataDirInsideWorkspaceOneEntryPTY(t *testing.T) {
 	}
 	out := readFile(t, stderr.Name())
 	want := flat("1  golem's data directory is inside this workspace: ~/.local/share/golem " +
-		"Off: saved sessions, memory, agent memory, behavioral feedback, the automatic workspace index, MCP pins, saved goal history and /edit drafts. " +
+		"Off: saved sessions, memory, agent memory, behavioral feedback, the automatic workspace index, MCP server pins, saved goal history and /edit drafts. " +
 		"Capability check results last for this run only. Golem works without them. " +
 		"Fix: run golem from a project folder, or set XDG_DATA_HOME to a folder outside it, then restart golem")
 	if got := flat(attentionOf(out)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {

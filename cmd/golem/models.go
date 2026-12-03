@@ -178,7 +178,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	if capIssue.feature != 0 {
 		// Rows B9-B11, drawn as one warning; no error text.
 		_, _ = fmt.Fprintln(errOut, renderCommandResponse(responseStyle(errOut, false), "warning: ", "",
-			[]attentionEntry{storeEntry([]storeIssue{capIssue})}, false, false))
+			rewordRestart([]attentionEntry{storeEntry([]storeIssue{capIssue})}, "then run golem models again"), false, false))
 	}
 	// Store fully unavailable (not even the in-memory fallback): a check could
 	// save nothing. Tell the operator why nothing gets checked, then drop the
