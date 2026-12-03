@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -51,7 +52,7 @@ func TestEnableRetrieve_AutoRegistersOnMatch(t *testing.T) {
 		autoDBPath: dbPath, workspaceID: "workspace:k",
 	})
 	if got.reader == nil {
-		t.Fatalf("auto index with matching vsid should register; warns=%v", got.warns)
+		t.Fatalf("auto index with matching vsid should register; issue=%+v", got.issue)
 	}
 	if !strings.Contains(got.line, "auto index") {
 		t.Errorf("startup line = %q, want auto-index disclosure", got.line)
@@ -70,8 +71,12 @@ func TestEnableRetrieve_AutoDisablesOnMismatch(t *testing.T) {
 	if got.reader != nil {
 		t.Error("mismatched auto index must not register retrieve")
 	}
-	if len(got.warns) == 0 || !strings.Contains(got.warns[0], "golem index -full") {
-		t.Errorf("auto mismatch warning should suggest -full: %v", got.warns)
+	want := retrieveIssue{kind: retrieveMismatch, stored: "ollama/OLD", expected: []string{"ollama/nomic"}}
+	if got.issue == nil || !reflect.DeepEqual(*got.issue, want) {
+		t.Fatalf("issue = %+v, want %+v", got.issue, want)
+	}
+	if fix := partsText(got.issue.problem(repairFacts{}).fix); !strings.Contains(fix, "golem index -full") {
+		t.Errorf("auto mismatch repair should suggest -full: %q", fix)
 	}
 	if !got.suppressNotice {
 		t.Error("a disabled-but-present auto index must suppress the contradictory generic no-index notice")
@@ -92,8 +97,13 @@ func TestEnableRetrieve_AutoRejectsIncompleteLegacyIndex(t *testing.T) {
 	if got.reader != nil {
 		t.Error("auto-discovery without a valid sidecar must not register")
 	}
-	if len(got.warns) != 1 || !strings.Contains(got.warns[0], "incomplete legacy index") {
-		t.Errorf("warning = %v, want incomplete legacy index", got.warns)
+	// The stage is the generation lookup, refused as an incomplete legacy
+	// index; the issue keeps no machine text.
+	if _, err := resolveActiveGeneration(context.Background(), dbPath, "workspace:k"); err == nil || !strings.Contains(err.Error(), "incomplete legacy index") {
+		t.Fatalf("lookup err = %v, want incomplete legacy index", err)
+	}
+	if got.issue == nil || !reflect.DeepEqual(*got.issue, retrieveIssue{kind: retrieveUnreadable}) {
+		t.Errorf("issue = %+v, want the automatic index unreadable", got.issue)
 	}
 	if !got.suppressNotice {
 		t.Error("specific invalid-index warning must suppress the contradictory generic notice")
@@ -111,11 +121,12 @@ func TestEnableRetrieve_ExplicitMismatchHintHasNoFull(t *testing.T) {
 	if got.reader != nil {
 		t.Error("explicit -rag-db with mismatched vsid must not register")
 	}
-	if len(got.warns) == 0 {
-		t.Fatal("explicit mismatch should warn")
+	want := retrieveIssue{kind: retrieveMismatch, path: dbPath, stored: "ollama/OLD", expected: []string{"ollama/nomic"}}
+	if got.issue == nil || !reflect.DeepEqual(*got.issue, want) {
+		t.Fatalf("issue = %+v, want %+v", got.issue, want)
 	}
-	if strings.Contains(got.warns[0], "golem index -full") {
-		t.Errorf("explicit -rag-db mismatch must NOT suggest golem index -full: %q", got.warns[0])
+	if e := entryTextOf(got.issue.problem(repairFacts{})); strings.Contains(e.headline+e.reason+e.fix, "golem index -full") {
+		t.Errorf("explicit -rag-db mismatch must NOT suggest golem index -full: %+v", e)
 	}
 }
 
@@ -129,11 +140,15 @@ func TestEnableRetrieve_ExplicitLegacyEmbeddingFormatRefusesWithoutMutation(t *t
 	}
 
 	got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: dbPath})
-	if got.reader != nil || len(got.warns) != 1 {
-		t.Fatalf("explicit legacy result = %+v", got)
+	if got.reader != nil || got.issue == nil || !reflect.DeepEqual(*got.issue, retrieveIssue{kind: retrieveFormat, path: dbPath}) {
+		t.Fatalf("explicit legacy result = %+v, issue %+v", got, got.issue)
 	}
-	if warning := got.warns[0]; !strings.Contains(warning, "legacy-json-f64") || !strings.Contains(warning, "will not") {
-		t.Fatalf("warning = %q, want format and no-migration guidance", warning)
+	if reason := got.issue.problem(repairFacts{}).reason; !strings.Contains(reason, "will not migrate") {
+		t.Fatalf("reason = %q, want no-migration guidance", reason)
+	}
+	// The stage's machine text still names the format.
+	if _, _, _, err := buildGatedRetriever(context.Background(), embedCfg(), &provider.Router{}, dbPath, expectedVectorSpaces(embedCfg()), nil, false, nil, nil); err == nil || !strings.Contains(err.Error(), "legacy-json-f64") || !strings.Contains(err.Error(), "will not") {
+		t.Fatalf("stage err = %v, want format and no-migration guidance", err)
 	}
 	after, err := os.ReadFile(dbPath)
 	if err != nil {
@@ -327,7 +342,7 @@ func TestEnableRetrievePartialIsTyped(t *testing.T) {
 		}
 		got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{autoDBPath: dbPath, workspaceID: "workspace:k"})
 		if got.reader == nil {
-			t.Fatalf("index not admitted: %v", got.warns)
+			t.Fatalf("index not admitted: %+v", got.issue)
 		}
 		t.Cleanup(func() { _ = got.reader.closeAfterDrain() })
 		switch {

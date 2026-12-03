@@ -197,7 +197,7 @@ func TestEnableRetrieve_ProgressiveRenderingIsOptIn(t *testing.T) {
 				ragDB: dbPath, progressive: enabled,
 			})
 			if got.reader == nil {
-				t.Fatalf("retrieve disabled: %v", got.warns)
+				t.Fatalf("retrieve disabled: %+v", got.issue)
 			}
 			defer func() {
 				if err := got.reader.closeAfterDrain(); err != nil {
@@ -316,7 +316,7 @@ func TestEnableRetrieve_FeedbackWeighterSharedByExplicitAndExistingAutoIndexes(t
 			opts.weighter = weighter
 			got := enableRetrieve(context.Background(), cfg, router, opts)
 			if got.reader == nil {
-				t.Fatalf("retrieve disabled: %v", got.warns)
+				t.Fatalf("retrieve disabled: %+v", got.issue)
 			}
 			defer func() {
 				if err := got.reader.closeAfterDrain(); err != nil {

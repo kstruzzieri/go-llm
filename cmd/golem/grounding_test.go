@@ -1036,27 +1036,37 @@ func TestGroundingStartupWarning(t *testing.T) {
 		noVerify    = "-grounding had no effect: no verify model is configured"
 	)
 	for _, tc := range []struct {
-		name      string
-		enabled   bool
-		available bool
-		missing   string
-		want      string
+		name        string
+		enabled     bool
+		suppressed  bool // a native sandbox session
+		available   bool
+		noEmbedding bool
+		missing     string
+		want        string
+		wantFix     string
 	}{
 		{name: "off is silent", available: true},
 		{name: "on and usable is silent", enabled: true, available: true},
-		{name: "no retrieval", enabled: true, want: noRetrieval},
+		{name: "no retrieval", enabled: true, want: noRetrieval, wantFix: "build the workspace index with golem index, or drop -grounding"},
 		{name: "no chain", enabled: true, available: true, missing: config.UseCaseVerify, want: noVerify},
 		// Both broken: one problem, and it names the cause the user can act on
 		// first. Two entries about one disabled flag read like two problems.
 		{name: "retrieval takes precedence over chain", enabled: true, missing: config.UseCaseVerify, want: noRetrieval},
+		// An index cannot be built without an embedding model, and a native
+		// sandbox keeps retrieval off whatever is configured.
+		{name: "no embedding model", enabled: true, noEmbedding: true, want: noRetrieval, wantFix: "set defaults.embedding in ~/models.json, or drop -grounding"},
+		{name: "native sandbox", enabled: true, suppressed: true, noEmbedding: true, want: noRetrieval, wantFix: "drop -grounding"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ""
-			if p := groundingProblem(flags{grounding: tc.enabled}, tc.available, false, tc.missing, repairFacts{}); p != nil {
-				got = partsText(p.headline)
+			got, fix := "", ""
+			if p := groundingProblem(flags{grounding: tc.enabled, suppressAutoTools: tc.suppressed}, tc.available, false, tc.noEmbedding, tc.missing, loadedFacts); p != nil {
+				got, fix = partsText(p.headline), partsText(p.fix)
 			}
 			if got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if tc.wantFix != "" && fix != tc.wantFix {
+				t.Errorf("fix = %q, want %q", fix, tc.wantFix)
 			}
 		})
 	}
@@ -1078,7 +1088,7 @@ func TestGroundingRecorderReachesEveryRetrievalConstructionPath(t *testing.T) {
 		{name: "explicit -rag-db", open: func(t *testing.T, cfg *config.Config, router *provider.Router, dbPath string, rec *evidenceRecorder) *retrievalReader {
 			got := enableRetrieve(context.Background(), cfg, router, retrieveOpts{ragDB: dbPath, recorder: rec})
 			if got.reader == nil {
-				t.Fatalf("retrieve disabled: %v", got.warns)
+				t.Fatalf("retrieve disabled: %+v", got.issue)
 			}
 			return got.reader
 		}},
@@ -1086,7 +1096,7 @@ func TestGroundingRecorderReachesEveryRetrievalConstructionPath(t *testing.T) {
 			got := enableRetrieve(context.Background(), cfg, router, retrieveOpts{
 				autoDBPath: dbPath, workspaceID: "workspace:k", recorder: rec})
 			if got.reader == nil {
-				t.Fatalf("retrieve disabled: %v", got.warns)
+				t.Fatalf("retrieve disabled: %+v", got.issue)
 			}
 			return got.reader
 		}},

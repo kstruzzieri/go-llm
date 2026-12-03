@@ -589,9 +589,10 @@ func newGroundingService(cfg *config.Config, router *provider.Router, rec *evide
 // recorder. Retrieval being off wins over an unresolved verifier route: two
 // entries about one disabled flag read like two problems, and retrieval is
 // the one the user acts on first. retrievalProblem says a retrieval problem
-// is already listed above this one; missing is the use case
+// is already listed above this one; noEmbedding says no embedding chain
+// resolves, so no index can be built; missing is the use case
 // newGroundingService could not route ("" for none).
-func groundingProblem(f flags, retrievalAvailable, retrievalProblem bool, missing string, rf repairFacts) *attentionEntry {
+func groundingProblem(f flags, retrievalAvailable, retrievalProblem, noEmbedding bool, missing string, rf repairFacts) *attentionEntry {
 	e := attentionEntry{consequence: "Answers are not checked against retrieved evidence."}
 	switch {
 	case !f.grounding:
@@ -599,10 +600,16 @@ func groundingProblem(f flags, retrievalAvailable, retrievalProblem bool, missin
 	case !retrievalAvailable:
 		e.headline = parts(keep("-grounding"), " had no effect: retrieval is off")
 		switch {
+		case f.suppressAutoTools:
+			// A native sandbox session turns retrieval off whatever the flags
+			// say, so no index or flag change brings it back.
+			e.fix = parts("drop ", keep("-grounding"))
 		case f.noRag:
 			e.fix = parts("drop ", keep("-no-rag"), ", or drop ", keep("-grounding"))
 		case retrievalProblem:
 			e.fix = parts("fix the retrieval problem above, or drop ", keep("-grounding"))
+		case noEmbedding:
+			e.fix = parts("set defaults.embedding", inConfig(rf), ", or drop ", keep("-grounding"))
 		default:
 			e.fix = parts("build the workspace index with ", keep("golem index"), ", or drop ", keep("-grounding"))
 		}

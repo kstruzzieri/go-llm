@@ -1723,7 +1723,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	// A warming readyRetrieve counts as available: its later generation is built
 	// through the same recorder.
-	if p := groundingProblem(f, retrieve != nil, retrievalProblem, groundingMissing, repairs()); p != nil {
+	if p := groundingProblem(f, retrieve != nil, retrievalProblem, embChainErr != nil, groundingMissing, repairs()); p != nil {
 		view.problems = append(view.problems, *p)
 		groundingSvc = nil
 	}

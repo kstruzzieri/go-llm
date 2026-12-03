@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -25,7 +24,7 @@ var loadedFacts = repairFacts{configPath: "~/models.json", loaded: true}
 func retrieveEntry(t *testing.T, rr retrieveResult) entryText {
 	t.Helper()
 	if rr.issue == nil {
-		t.Fatalf("no retrieval issue; warns=%q", rr.warns)
+		t.Fatal("no retrieval issue")
 	}
 	return entryTextOf(rr.issue.problem(loadedFacts))
 }
@@ -63,6 +62,23 @@ func execIndex(t *testing.T, p string, mutate func(*rag.SQLiteStore), stmts ...s
 
 const retrievalOff = "Golem uses file and search tools instead."
 
+// sqliteWith is a SQLite file named name holding only what ddl creates.
+func sqliteWith(t *testing.T, name, ddl string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ddl); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 // C7: each stage that keeps retrieval off at startup is one problem naming
 // the index the user can act on; the stage's machine text never reaches it.
 func TestRetrieveStartupStages(t *testing.T) {
@@ -72,12 +88,12 @@ func TestRetrieveStartupStages(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		setup func(t *testing.T) (*config.Config, retrieveOpts)
-		stage string // the machine warn's words for the stage reached
+		kind  retrieveIssueKind // the stage reached
 		want  func(path string) entryText
 	}{
 		{name: "no embedding config", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
 			return &config.Config{Models: embedCfg().Models}, retrieveOpts{ragDB: seededExplicit(t, "ollama/nomic")}
-		}, stage: "no embedding model configured", want: func(string) entryText {
+		}, kind: retrieveNoEmbedding, want: func(string) entryText {
 			return entryText{headline: "retrieval is off: no embedding model is configured", consequence: retrievalOff, fix: "set defaults.embedding in ~/models.json"}
 		}},
 		{name: "pointer lookup", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
@@ -86,17 +102,17 @@ func TestRetrieveStartupStages(t *testing.T) {
 				t.Fatal(err)
 			}
 			return embedCfg(), retrieveOpts{autoDBPath: db, workspaceID: "workspace:k"}
-		}, stage: "is not a regular file", want: func(string) entryText {
+		}, kind: retrieveUnreadable, want: func(string) entryText {
 			return entryText{headline: "retrieval is off: the automatic workspace index could not be opened", consequence: retrievalOff, fix: autoFix}
 		}},
 		{name: "not found", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
 			return embedCfg(), retrieveOpts{ragDB: filepath.Join(t.TempDir(), "missing.db")}
-		}, stage: "no such file or directory", want: func(p string) entryText {
+		}, kind: retrieveNotFound, want: func(p string) entryText {
 			return entryText{headline: opened(p), reason: "It does not exist.", consequence: retrievalOff, fix: checkFix(p), detail: "stat " + p + ": no such file or directory"}
 		}},
 		{name: "directory", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
 			return embedCfg(), retrieveOpts{ragDB: t.TempDir()}
-		}, stage: "is a directory", want: func(p string) entryText {
+		}, kind: retrieveDirectory, want: func(p string) entryText {
 			return entryText{headline: opened(p), reason: "It is a directory, not an index file.", consequence: retrievalOff, fix: checkFix(p)}
 		}},
 		{name: "unreadable", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
@@ -105,32 +121,26 @@ func TestRetrieveStartupStages(t *testing.T) {
 				t.Fatal(err)
 			}
 			return embedCfg(), retrieveOpts{ragDB: p}
-		}, stage: "index db|index stats", want: func(p string) entryText {
+		}, kind: retrieveUnreadable, want: func(p string) entryText {
 			return entryText{headline: opened(p), consequence: retrievalOff, fix: checkFix(p)}
+		}},
+		{name: "stats", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
+			return embedCfg(), retrieveOpts{ragDB: sqliteWith(t, "stats.db", `CREATE TABLE other (x TEXT)`)}
+		}, kind: retrieveStats, want: func(p string) entryText {
+			return entryText{headline: opened(p), reason: "Its stats could not be read.", consequence: retrievalOff, fix: checkFix(p)}
 		}},
 		{name: "wrong format", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
 			p := seededExplicit(t, "ollama/nomic")
 			rewriteEmbeddingsAsLegacyJSON(t, p)
 			return embedCfg(), retrieveOpts{ragDB: p}
-		}, stage: "uses embedding format", want: func(p string) entryText {
+		}, kind: retrieveFormat, want: func(p string) entryText {
 			return entryText{headline: opened(p), reason: "Its embeddings use a format golem will not migrate.", consequence: retrievalOff,
 				fix: "rebuild " + p + " deliberately, or drop -rag-db to use the packed auto index"}
 		}},
 		{name: "vector-space probe", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
-			p := filepath.Join(t.TempDir(), "probe.db")
-			db, err := sql.Open("sqlite", p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.Exec(`CREATE TABLE chunks (id TEXT, source TEXT, embedding BLOB)`); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			return embedCfg(), retrieveOpts{ragDB: p}
-		}, stage: "probe index db", want: func(p string) entryText {
-			return entryText{headline: opened(p), consequence: retrievalOff, fix: checkFix(p)}
+			return embedCfg(), retrieveOpts{ragDB: sqliteWith(t, "probe.db", `CREATE TABLE chunks (id TEXT, source TEXT, embedding BLOB)`)}
+		}, kind: retrieveVectorSpaces, want: func(p string) entryText {
+			return entryText{headline: opened(p), reason: "Its vector spaces could not be read.", consequence: retrievalOff, fix: checkFix(p)}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,8 +149,8 @@ func TestRetrieveStartupStages(t *testing.T) {
 			if rr.reader != nil {
 				t.Fatal("retrieval registered")
 			}
-			if len(rr.warns) != 1 || !regexp.MustCompile(tc.stage).MatchString(rr.warns[0]) {
-				t.Fatalf("the run did not reach the %q stage: %q", tc.stage, rr.warns)
+			if rr.issue == nil || rr.issue.kind != tc.kind || rr.issue.path != opts.ragDB {
+				t.Fatalf("issue = %+v, want kind %d at %q", rr.issue, tc.kind, opts.ragDB)
 			}
 			got := retrieveEntry(t, rr)
 			if want := tc.want(opts.ragDB); got != want {
@@ -226,7 +236,7 @@ func TestVectorSpaceRows(t *testing.T) {
 				t.Cleanup(func() { _ = rr.reader.closeAfterDrain() })
 			}
 			if (rr.reader != nil) != tc.register {
-				t.Fatalf("registered = %v, want %v; warns=%q", rr.reader != nil, tc.register, rr.warns)
+				t.Fatalf("registered = %v, want %v; issue=%+v", rr.reader != nil, tc.register, rr.issue)
 			}
 			want := tc.want(opts.ragDB)
 			if want == nil {
@@ -315,6 +325,22 @@ func TestGroundingRows(t *testing.T) {
 		{name: "no index", config: func(t *testing.T) (string, string) { return writeGroundingRunConfig(t, true) },
 			args: func(*testing.T) []string { return []string{"-no-auto-index", "-grounding"} },
 			want: "-grounding had no effect: retrieval is off " + noEffect + " Fix: build the workspace index with golem index, or drop -grounding"},
+		{name: "no embedding model", config: func(t *testing.T) (string, string) {
+			configPath, root := writeGroundingRunConfig(t, true)
+			raw, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := strings.Replace(string(raw), `, "embedding": "embedding"`, ``, 1)
+			if body == string(raw) {
+				t.Fatal("the config has no embedding default to drop")
+			}
+			if err := os.WriteFile(configPath, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return configPath, root
+		}, args: func(*testing.T) []string { return []string{"-grounding"} },
+			want: "-grounding had no effect: retrieval is off " + noEffect + " Fix: set defaults.embedding in <CFG>, or drop -grounding"},
 		{name: "auto index store problem", config: func(t *testing.T) (string, string) {
 			configPath, root := writeGroundingRunConfig(t, true)
 			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data")) // inside the workspace: no auto index

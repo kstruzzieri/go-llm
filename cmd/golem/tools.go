@@ -483,7 +483,7 @@ func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provid
 	}
 	stats, err := store.Stats(ctx)
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, closeStore(fmt.Errorf("golem: read index stats %q: %w", dbPath, err))
+		return nil, vsDecision{}, rag.StoreStats{}, closeStore(stage(retrieveStats, fmt.Errorf("golem: read index stats %q: %w", dbPath, err)))
 	}
 	if stats.EmbeddingFormat != rag.EmbeddingFormatEmpty && stats.EmbeddingFormat != rag.EmbeddingFormatPackedFloat32 {
 		return nil, vsDecision{}, stats, closeStore(stage(retrieveFormat, fmt.Errorf(
@@ -492,7 +492,7 @@ func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provid
 	}
 	probe, err := store.ProbeVectorSpaces(ctx)
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, closeStore(fmt.Errorf("golem: probe index db %q: %w", dbPath, err))
+		return nil, vsDecision{}, rag.StoreStats{}, closeStore(stage(retrieveVectorSpaces, fmt.Errorf("golem: probe index db %q: %w", dbPath, err)))
 	}
 	dec := vsGateDecision(probe.KnownIDs, probe.HasUnknown, expected)
 	if !dec.register {

@@ -416,7 +416,7 @@ func TestDetailFieldsCleaned(t *testing.T) {
 		seedIndex(t, db, "workspace:ignored", "ollama/nomic")
 		got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: db})
 		if got.reader == nil {
-			t.Fatalf("explicit index not admitted: %v", got.warns)
+			t.Fatalf("explicit index not admitted: %+v", got.issue)
 		}
 		t.Cleanup(func() { _ = got.reader.closeAfterDrain() })
 		if strings.ContainsAny(got.line, "\x1b\u202e") || !strings.Contains(got.line, escaped) {

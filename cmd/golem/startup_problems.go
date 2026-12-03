@@ -623,10 +623,12 @@ func edgePurposes(edges []provider.DestinationEdge, p string) []string {
 type retrieveIssueKind int
 
 const (
-	retrieveUnreadable   retrieveIssueKind = iota // C7: open, stats, vector-space probe or the active pointer failed
+	retrieveUnreadable   retrieveIssueKind = iota // C7: the open or the active pointer failed
 	retrieveNoEmbedding                           // C7: no embedding chain resolves
 	retrieveNotFound                              // C7: the file does not exist
 	retrieveDirectory                             // C7: the path is a directory
+	retrieveStats                                 // C7: the index stats could not be read
+	retrieveVectorSpaces                          // C7: the vector-space probe failed
 	retrieveFormat                                // C7: an embedding format read-only indexes do not migrate
 	retrieveMismatch                              // C8: one recorded vector space, not the current chain's
 	retrieveInconsistent                          // C8: mixed or partly unrecorded vector spaces
@@ -727,6 +729,10 @@ func (ri retrieveIssue) problem(rf repairFacts) attentionEntry {
 		e.reason = "It does not exist."
 	case retrieveDirectory:
 		e.reason = "It is a directory, not an index file."
+	case retrieveStats:
+		e.reason = "Its stats could not be read."
+	case retrieveVectorSpaces:
+		e.reason = "Its vector spaces could not be read."
 	case retrieveFormat:
 		e.reason = "Its embeddings use a format golem will not migrate."
 		if explicit {
