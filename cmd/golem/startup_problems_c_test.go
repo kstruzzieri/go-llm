@@ -273,7 +273,7 @@ func TestBootstrapUnknownWarningIsAProblem(t *testing.T) {
 	warns := []error{errors.New("MARK unknown")}
 	problems, details := bootstrapProblems(bootstrapIssues(warns, func(string) []string { return nil }, nil), nil, repairFacts{configPath: "~/m.json", loaded: true})
 	const want = "provider setup reported a problem golem cannot describe | Some requests may fail. | check the providers in ~/m.json, then restart golem"
-	if len(problems) != 1 || problemText(problems[0]) != want || problems[0].detail != "" || problems[0].reason != "" || len(details) != 0 {
+	if len(problems) != 1 || problemText(problems[0]) != want || problems[0].detail != "" || len(problems[0].reason) != 0 || len(details) != 0 {
 		t.Errorf("problems %+v, details %q; want %q", problems, details, want)
 	}
 }

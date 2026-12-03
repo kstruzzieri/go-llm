@@ -202,7 +202,7 @@ func TestGitContextProblemKinds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := gitContextProblem(tc.err)
-			got := []string{partsText(e.headline), e.reason, e.consequence, partsText(e.fix), e.detail}
+			got := []string{partsText(e.headline), partsText(e.reason), e.consequence, partsText(e.fix), e.detail}
 			if want := []string{tc.headline, tc.reason, off, tc.fixTxt, ""}; !slices.Equal(got, want) {
 				t.Errorf("entry\n got %q\nwant %q", got, want)
 			}

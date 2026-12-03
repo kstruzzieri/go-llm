@@ -471,7 +471,7 @@ func gitContextProblem(err error) attentionEntry {
 			what = " defines a content filter driver"
 		}
 		e.headline = parts("git context is off: " + config + what)
-		e.reason = partsText(parts("It sets ", field(ge.key), "."))
+		e.reason = parts("It sets ", field(ge.key), ".")
 		e.fix = parts("remove it from ", file, ", or pass ", noGit)
 	case gitRefusedRelocated:
 		e.headline = parts("git context is off: the repository's config moves the work tree (", keep("core.worktree"), ")")

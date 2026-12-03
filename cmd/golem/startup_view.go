@@ -96,11 +96,12 @@ func wrapParts(parts []textPart, width int, first, cont string) []string {
 }
 
 // attentionEntry is one problem. Every field is already cleaned by its
-// producer. consequence may be empty (an information entry); detail is safe
-// detail shown only when verbose.
+// producer. reason keeps its fields as parts, so wrapping never splits one;
+// consequence may be empty (an information entry); detail is safe detail
+// shown only when verbose.
 type attentionEntry struct {
 	headline    []textPart
-	reason      string
+	reason      []textPart
 	consequence string
 	fix         []textPart
 	detail      string
@@ -139,8 +140,8 @@ func renderCommandResponse(style consoleStyle, lead, summary string, entries []a
 // indent ind, each wrapped at style.width.
 func renderEntryBody(style consoleStyle, e attentionEntry, verbose bool, first, ind string) []string {
 	out := wrapParts(e.headline, style.width, first, ind)
-	if e.reason != "" {
-		out = append(out, wrapParts([]textPart{plain(e.reason)}, style.width, ind, ind)...)
+	if len(e.reason) > 0 {
+		out = append(out, wrapParts(e.reason, style.width, ind, ind)...)
 	}
 	if e.consequence != "" {
 		out = append(out, wrapParts([]textPart{plain(e.consequence)}, style.width, ind, ind)...)

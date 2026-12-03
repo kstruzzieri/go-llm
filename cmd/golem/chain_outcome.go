@@ -675,9 +675,9 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 	case outcomeDeferred:
 		e.headline = parts(sel, " will be checked before golem first routes to it")
 	case outcomeInconclusive:
-		e.headline, e.reason, e.fix = parts(sel, " is not confirmed to call tools"), "The tool-call check was inconclusive.", declareFix(o, rf)
+		e.headline, e.reason, e.fix = parts(sel, " is not confirmed to call tools"), parts("The tool-call check was inconclusive."), declareFix(o, rf)
 	case outcomeNotChecked:
-		e.headline, e.reason, e.fix = parts(sel, " was not checked"), automaticChecksUsedUpSentence, declareFix(o, rf)
+		e.headline, e.reason, e.fix = parts(sel, " was not checked"), parts(automaticChecksUsedUpSentence), declareFix(o, rf)
 	case outcomeNotDeclared:
 		e.headline, e.fix = parts(sel, " is not declared with chat, stream and tool_call"), declareFix(o, rf)
 	case outcomeStoreUnreadable:

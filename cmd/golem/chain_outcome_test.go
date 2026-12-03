@@ -1076,7 +1076,7 @@ func TestConfiglessRepairs(t *testing.T) {
 type entryText struct{ headline, reason, consequence, fix, detail string }
 
 func entryTextOf(e attentionEntry) entryText {
-	return entryText{partsText(e.headline), e.reason, e.consequence, partsText(e.fix), e.detail}
+	return entryText{partsText(e.headline), partsText(e.reason), e.consequence, partsText(e.fix), e.detail}
 }
 
 // TestGroupOutcomes pins section 10's grouping.

@@ -175,7 +175,7 @@ func TestEnableRetrieve_ExplicitLegacyEmbeddingFormatRefusesWithoutMutation(t *t
 	if got.reader != nil || got.issue == nil || !reflect.DeepEqual(*got.issue, retrieveIssue{kind: retrieveFormat, explicit: true, path: resolvedDisk(t, dbPath)}) {
 		t.Fatalf("explicit legacy result = %+v, issue %+v", got, got.issue)
 	}
-	if reason := got.issue.problem(repairFacts{}).reason; !strings.Contains(reason, "will not migrate") {
+	if reason := partsText(got.issue.problem(repairFacts{}).reason); !strings.Contains(reason, "will not migrate") {
 		t.Fatalf("reason = %q, want no-migration guidance", reason)
 	}
 	// The stage's machine text still names the format.

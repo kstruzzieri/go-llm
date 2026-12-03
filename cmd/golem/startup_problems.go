@@ -469,7 +469,7 @@ func dataDirEntry(g []storeIssue) attentionEntry {
 			e.consequence = "Golem works without them."
 		}
 	}
-	e.reason = strings.Join(sentences, " ")
+	e.reason = parts(strings.Join(sentences, " "))
 	if g[0].cause == storeNoDataDir {
 		e.headline = parts("golem could not find its data directory")
 		e.fix = parts("set ", keep("HOME"), " or ", keep("XDG_DATA_HOME"), " to an absolute path, then restart golem")
@@ -794,7 +794,7 @@ func (ri retrieveIssue) problem(rf repairFacts) attentionEntry {
 				}
 				current = append(current, field(x))
 			}
-			e.reason = partsText(parts("Index: ", field(ri.stored), "; current: ", current, "."))
+			e.reason = parts("Index: ", field(ri.stored), "; current: ", current, ".")
 		}
 		return e
 	case retrieveInconsistent:
@@ -815,15 +815,15 @@ func (ri retrieveIssue) problem(rf repairFacts) attentionEntry {
 	}
 	switch ri.kind {
 	case retrieveNotFound:
-		e.reason = "It does not exist."
+		e.reason = parts("It does not exist.")
 	case retrieveDirectory:
-		e.reason = "It is a directory, not an index file."
+		e.reason = parts("It is a directory, not an index file.")
 	case retrieveStats:
-		e.reason = "Its stats could not be read."
+		e.reason = parts("Its stats could not be read.")
 	case retrieveVectorSpaces:
-		e.reason = "Its vector spaces could not be read."
+		e.reason = parts("Its vector spaces could not be read.")
 	case retrieveFormat:
-		e.reason = "Its embeddings use a format golem will not migrate."
+		e.reason = parts("Its embeddings use a format golem will not migrate.")
 		if explicit {
 			e.fix = parts("rebuild ", target, " deliberately, or drop ", keep("-rag-db"), " to use the packed auto index")
 		}
@@ -926,8 +926,8 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 		words = parts(list(ae.Names), verb)
 		e.fix = parts("set ", list(ae.Names), " for ", alias)
 	case ae.NeedsReview():
-		e.fix = parts("review with golem mcp inspect using the same ", keep("-root"), ", server and ", keep("-mcp-env"),
-			" arguments and explicit alias=", alias, ", then golem mcp approve with the ", keep("-digest"), " and ", keep("-connection"), " it prints")
+		e.fix = parts("review with ", keep("golem mcp inspect"), " using the same ", keep("-root"), ", server and ", keep("-mcp-env"),
+			" arguments and explicit alias=", alias, ", then ", keep("golem mcp approve"), " with the ", keep("-digest"), " and ", keep("-connection"), " it prints")
 	case ae.Reason == "pin_unavailable":
 		e.fix = pinStoreFix()
 	case ae.Reason == "selection_missing":
@@ -940,12 +940,18 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 		e.fix = parts("check ", alias, "'s server, then restart golem")
 	}
 	e.headline = parts("MCP server ", alias, " was not attached: ", words)
-	var facts []string
+	// Each fact keeps its fields as parts, so wrapping never splits one.
+	addFact := func(fact ...any) {
+		if len(e.reason) > 0 {
+			e.reason = append(e.reason, plain(" "))
+		}
+		e.reason = append(e.reason, parts(fact...)...)
+	}
 	if ae.Reason == "selection_missing" && len(ae.Names) > 0 {
-		facts = append(facts, partsText(parts("Missing: ", list(ae.Names), ".")))
+		addFact("Missing: ", list(ae.Names), ".")
 	}
 	if len(ae.ConnectionChanges) > 0 {
-		facts = append(facts, partsText(parts("Changed: ", list(ae.ConnectionChanges), ".")))
+		addFact("Changed: ", list(ae.ConnectionChanges), ".")
 	}
 	if ae.CandidateDigest != "" {
 		digests := parts("Candidate ", field(ae.CandidateDigest))
@@ -953,13 +959,13 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 			digests = parts("Pinned ", field(ae.PinnedDigest), "; candidate ", field(ae.CandidateDigest))
 		}
 		if diff := ae.Diff.String(); diff != "" {
-			digests = parts(digests, "; ", cleanPart(diff))
+			// The diff is a list, not one name: it wraps like prose.
+			digests = parts(digests, "; ", plain(displayField(diff)))
 		}
-		facts = append(facts, partsText(parts(digests, ".")))
+		addFact(digests, ".")
 	}
 	if ae.Reason == "pin_durability" {
-		facts = append(facts, "Its bytes may already be published; durability is unconfirmed.")
+		addFact("Its bytes may already be published; durability is unconfirmed.")
 	}
-	e.reason = strings.Join(facts, " ")
 	return e
 }

@@ -602,7 +602,7 @@ func TestStoreEntryCopy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := storeEntry(tc.g)
-			got := []string{partsText(e.headline), e.reason, e.consequence, partsText(e.fix)}
+			got := []string{partsText(e.headline), partsText(e.reason), e.consequence, partsText(e.fix)}
 			if want := []string{tc.headline, tc.reason, tc.consequence, tc.fix}; !slices.Equal(got, want) {
 				t.Errorf("entry\n got %q\nwant %q", got, want)
 			}
@@ -808,7 +808,7 @@ func TestCapStoreDispositions(t *testing.T) {
 			if e.detail != tc.issue.detail {
 				t.Errorf("detail = %q, want %q", e.detail, tc.issue.detail)
 			}
-			if strings.Contains(e.reason+e.consequence+partsText(e.headline), " off") {
+			if strings.Contains(partsText(e.reason)+e.consequence+partsText(e.headline), " off") {
 				t.Errorf("the capability store is never off: %+v", e)
 			}
 		})
