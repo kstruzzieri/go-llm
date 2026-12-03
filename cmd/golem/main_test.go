@@ -2497,14 +2497,7 @@ func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
 // returns the exit code, stdout and stderr.
 func runMainOutputs(t *testing.T, args ...string) (exit int, stdout, stderr string) {
 	t.Helper()
-	in, err := os.Open(os.DevNull)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = in.Close() }()
-	_, out, errOut := runTestFiles(t)
-	exit = runGolemMainFiles(t, in, out, errOut, nil, args...)
-	return exit, readRunTestFile(t, out), readRunTestFile(t, errOut)
+	return runMainEnv(t, nil, args...)
 }
 
 // fatalFrom is main's fatal rendering in stderr: from its summary line on.

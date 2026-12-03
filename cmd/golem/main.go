@@ -1388,7 +1388,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		case errors.As(warning, &refusal):
 			view.problems = append(view.problems, mcpRefusalProblem(refusal))
 		default:
-			_, _ = fmt.Fprintln(stderr, "warning: mcp: "+warning.Error())
+			// Unreachable today (mcpclient reports notices and refusals only);
+			// fixed text, since an unknown error's text is not known safe.
+			_, _ = fmt.Fprintln(stderr, "warning: mcp: a server reported a problem golem does not recognize")
 		}
 	}
 	mcpBlocked := mcpBlockedAliases(mcpWarns)

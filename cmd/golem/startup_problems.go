@@ -381,7 +381,7 @@ func storeEntry(g []storeIssue) attentionEntry {
 	case featureMCPPins:
 		// The pin store's path can carry credentials: name its folder only.
 		e.headline = parts("MCP pins are off: the pin store could not be opened")
-		e.fix = parts("check ", keep("-root"), " and the user data directory (golem/mcp-pins, including connection-hmac.pem), then restart golem")
+		e.fix = pinStoreFix()
 		return e
 	case featureSessions:
 		e.fix = parts("check that ", dir, " is writable, or pass ", keep("-no-session"))
@@ -746,6 +746,10 @@ func progressivePartialProblem(rf repairFacts) attentionEntry {
 	}
 }
 
+// pinStoreFix is the repair for a pin store golem could not use, the store
+// entry's and a per-alias pin_unavailable refusal's.
+func pinStoreFix() []textPart { return parts(mcpPinStoreHint + ", then restart golem") }
+
 // mcpFirstPinLine is the immediate line for a first pin (#857 C13), in
 // neutral words: nothing is wrong, and the pin is already on disk, so a later
 // startup failure must not hide it.
@@ -794,10 +798,6 @@ var mcpReasonWords = map[string]string{
 	"canceled":            "startup was canceled",
 }
 
-// mcpReviewReasons are the refusals inspect and approve resolve, as
-// mcpclient's reviewReasons; a candidate digest also needs a review.
-var mcpReviewReasons = map[string]bool{"pin_missing": true, "connection_missing": true, "connection_changed": true, "connection_mismatch": true}
-
 // mcpRefusalProblem words an alias the REPL started without (#857 C15,
 // Decision 5) from AdmissionError's public facts. The repair is inspect and
 // approve only for the reasons approval fixes.
@@ -830,11 +830,11 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 		}
 		words = parts(list(ae.Names), verb)
 		e.fix = parts("set ", list(ae.Names), " for ", alias)
-	case ae.CandidateDigest != "" || mcpReviewReasons[ae.Reason]:
+	case ae.NeedsReview():
 		e.fix = parts("review with golem mcp inspect using the same ", keep("-root"), ", server and ", keep("-mcp-env"),
 			" arguments and explicit alias=", alias, ", then golem mcp approve with the ", keep("-digest"), " and ", keep("-connection"), " it prints")
 	case ae.Reason == "pin_unavailable":
-		e.fix = parts("check ", keep("-root"), " and the user data directory (golem/mcp-pins, including connection-hmac.pem), then restart golem")
+		e.fix = pinStoreFix()
 	case ae.Reason == "selection_missing":
 		e.fix = parts("check ", keep("-mcp-tools"), " for ", alias)
 	case ae.Reason == "invalid_config" || ae.Reason == "launch_invalid":

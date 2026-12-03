@@ -55,13 +55,21 @@ func (e *AdmissionError) Error() string {
 	}
 	// Approval needs the connection fingerprint, which only inspect shows, so
 	// the hint never offers a ready-made digest.
-	if e.CandidateDigest != "" || reviewReasons[e.Reason] {
+	if e.NeedsReview() {
 		text += fmt.Sprintf("; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=%s, then golem mcp approve with the -digest and -connection it prints", e.Alias)
 	}
 	if e.Reason == "pin_durability" {
 		text += "; published bytes may already be present; durability is unconfirmed"
 	}
 	return text
+}
+
+// NeedsReview reports whether an operator resolves this refusal by
+// reviewing the server with golem mcp inspect and approving it with golem mcp
+// approve: a reason approval fixes, or a candidate catalog to review. Error
+// adds the review hint exactly when it is true.
+func (e *AdmissionError) NeedsReview() bool {
+	return e.CandidateDigest != "" || reviewReasons[e.Reason]
 }
 
 // Unwrap permits cancellation/conflict checks without displaying the cause.
