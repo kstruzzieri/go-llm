@@ -1175,6 +1175,7 @@ func TestGroundingRetrieverWrappedOnlyWhenRecording(t *testing.T) {
 func writeGroundingRunConfig(t *testing.T, withChatDefault bool) (string, string) {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateUserDirs(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {

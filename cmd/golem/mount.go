@@ -177,24 +177,18 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		fail(fmt.Errorf("checkpoint store: %w", err), nil)
 		return
 	}
-	writeTools, journal, identityNotice, err := buildWriteTools(sess.root, store, os.Getenv)
+	receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+	writeTools, journal, err := buildWriteTools(sess.root, store, os.Getenv, receipt)
 	if err != nil {
 		fail(err, store)
 		return
 	}
-	if identityNotice != "" {
-		_, _ = fmt.Fprintln(out, identityNotice)
-	}
-	notice, err := journal.recoverStartup(ctx)
-	if err != nil {
+	// Recovery is durable and one-shot (each interrupted turn is sealed into
+	// a checkpoint as it is recovered) and reports each result NOW: a later
+	// failure must not hide work a retry can never rediscover.
+	if err := journal.recoverStartup(ctx, receipt); err != nil {
 		fail(fmt.Errorf("checkpoint recovery: %w", err), store)
 		return
-	}
-	// Recovery is durable and one-shot (the interrupted turn is sealed into
-	// a checkpoint right there), so it is reported NOW: a later failure must
-	// not hide work a retry can never rediscover.
-	if notice != "" {
-		_, _ = fmt.Fprintln(out, notice)
 	}
 	undoing, err := store.countState(ctx, checkpointUndoing)
 	if err != nil {
@@ -237,8 +231,11 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	}
 	_, _ = fmt.Fprintln(out, "writes enabled (approval per change; /auto-edits, /undo, /checkpoints available)")
 	if sess.notice != nil {
-		sess.notice(renderPermissions(sess.runtime.EffectivePermissions()))
+		ep := sess.runtime.EffectivePermissions()
+		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
+		sess.notice(renderPermissions(ep))
 	}
+	sess.undoPending = undoing
 	if undoing > 0 {
 		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /undo resumes it\n", undoing)
 	}
@@ -336,6 +333,8 @@ func handleAllowExec(ctx context.Context, out io.Writer, sess *replSession, fiel
 	sess.lateStop = context.AfterFunc(ctx, manager.Shutdown)
 	_, _ = fmt.Fprintln(out, "exec enabled (approval per command; /jobs available)")
 	if sess.notice != nil {
-		sess.notice(renderPermissions(sess.runtime.EffectivePermissions()))
+		ep := sess.runtime.EffectivePermissions()
+		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
+		sess.notice(renderPermissions(ep))
 	}
 }

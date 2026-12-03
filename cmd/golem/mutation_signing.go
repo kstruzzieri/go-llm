@@ -11,41 +11,65 @@ import (
 	"github.com/kstruzzieri/go-llm/signing"
 )
 
+// loadOrCreateSigningKey is the key creation step; a variable so a test can
+// fail it after the key file is published.
+var loadOrCreateSigningKey = signing.LoadOrCreateEd25519
+
 // loadMutationSigning initializes one write-enabled runtime. Current-workspace
 // history requires the existing key; it can never silently create a replacement.
-func loadMutationSigning(ctx context.Context, getenv func(string) string, root string, store *checkpointStore) (signing.Signer, signing.Verifier, string, error) {
+// A key this call created is announced through emit (nil is allowed) the moment
+// it exists, before the history scan, so a later failure cannot drop the
+// receipt: on success with the new signer's ID, and when the creation step
+// published the key and then failed with the ID it reports
+// (signing.PublishedKeyIDOf).
+func loadMutationSigning(ctx context.Context, getenv func(string) string, root string, store *checkpointStore, emit func(string)) (signing.Signer, signing.Verifier, error) {
 	base, err := dataDirBase(getenv)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, err
 	}
 	keyPath := filepath.Join(base, "golem", "signing", "agent-ed25519.pem")
 	if err := validatePathOutsideWorkspace(keyPath, root); err != nil {
-		return nil, nil, "", fmt.Errorf("golem: signing key path: %w", checkpointDisplayError{cause: err})
+		return nil, nil, fmt.Errorf("golem: signing key path: %w", checkpointDisplayError{cause: err})
 	}
 	entries, err := store.scanReceipts(ctx, 0, 1)
 	if err != nil {
-		return nil, nil, "", mutationHistoryError{cause: err}
+		return nil, nil, mutationHistoryError{cause: err}
 	}
 	var signer *signing.Ed25519Signer
 	created := false
+	identityReceipt := func(kid string) {
+		if emit != nil {
+			emit(fmt.Sprintf("new signing identity: kid %s (key file %s)\nBack up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history.", kid, displayField(keyPath)))
+		}
+	}
 	if len(entries) > 0 {
 		signer, err = signing.LoadEd25519(keyPath)
 		if errors.Is(err, os.ErrNotExist) {
 			intent := entries[0].intent // scan validated structure, not the claim
-			return nil, nil, "", fmt.Errorf("golem: signing key missing: key file %s is required by receipt %s claiming kid %s; restore the matching key from backup; writes disabled to preserve receipt integrity", checkpointDisplayText(keyPath), intent.Body.MutationID, intent.Body.AgentID)
+			return nil, nil, fmt.Errorf("golem: signing key missing: key file %s is required by receipt %s claiming kid %s; restore the matching key from backup; writes disabled to preserve receipt integrity", checkpointDisplayText(keyPath), intent.Body.MutationID, intent.Body.AgentID)
 		}
 	} else {
-		signer, created, err = signing.LoadOrCreateEd25519(keyPath)
+		signer, created, err = loadOrCreateSigningKey(keyPath)
 	}
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("golem: signing key: %w", checkpointDisplayError{cause: err})
+		// The key file can be published and a later durability step fail; the
+		// next run then loads it as existing and never announces it. Announce
+		// the key the creation step reports as published (never what the file
+		// holds now); the original error is returned unchanged.
+		if kid := signing.PublishedKeyIDOf(err); kid != "" {
+			identityReceipt(kid)
+		}
+		return nil, nil, fmt.Errorf("golem: signing key: %w", checkpointDisplayError{cause: err})
+	}
+	if created {
+		identityReceipt(signer.KeyID())
 	}
 	verifier := signer.Verifier()
 	// Bounded pages include retained evidence after snapshot pruning and undo.
 	for cursor := int64(0); ; {
 		entries, err := store.scanReceipts(ctx, cursor, 100)
 		if err != nil {
-			return nil, nil, "", mutationHistoryError{cause: err}
+			return nil, nil, mutationHistoryError{cause: err}
 		}
 		if len(entries) == 0 {
 			break
@@ -53,22 +77,18 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 		for _, entry := range entries {
 			intent := entry.intent
 			if intent.Body.AgentID != signer.KeyID() {
-				return nil, nil, "", fmt.Errorf("golem: signing key mismatch: receipt %s names kid %s, but key file %s has kid %s; writes disabled to preserve receipt integrity", intent.Body.MutationID, intent.Body.AgentID, checkpointDisplayText(keyPath), signer.KeyID())
+				return nil, nil, fmt.Errorf("golem: signing key mismatch: receipt %s names kid %s, but key file %s has kid %s; writes disabled to preserve receipt integrity", intent.Body.MutationID, intent.Body.AgentID, checkpointDisplayText(keyPath), signer.KeyID())
 			}
 			if _, err := authenticateCheckpointReceipt(ctx, verifier, entry); err != nil {
-				return nil, nil, "", mutationHistoryError{cause: err}
+				return nil, nil, mutationHistoryError{cause: err}
 			}
 			if intent.Body.WorkspaceHash != store.workspaceHash {
-				return nil, nil, "", mutationHistoryError{cause: errors.New("workspace identity mismatch")}
+				return nil, nil, mutationHistoryError{cause: errors.New("workspace identity mismatch")}
 			}
 			cursor = entry.sequence
 		}
 	}
-	notice := ""
-	if created {
-		notice = fmt.Sprintf("new signing identity: kid %s (key file %s)\nBack up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history.", signer.KeyID(), checkpointDisplayText(keyPath))
-	}
-	return signer, verifier, notice, nil
+	return signer, verifier, nil
 }
 
 // authenticateCheckpointReceipt authenticates both phases before callers rely

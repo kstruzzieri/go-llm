@@ -85,3 +85,28 @@ func TestNativeWiringToolchainNotice(t *testing.T) {
 		})
 	}
 }
+
+func TestPermissionsMarkFloodInVerboseAndStatus(t *testing.T) {
+	spacingEnv(t)
+	root := canonicalDir(t, t.TempDir())
+	nativePolicyForTest(t, root)
+	parent := canonicalDir(t, t.TempDir())
+	path := filepath.Join(parent, "b"+strings.Repeat("\u0301", 8))
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args := viewArgs(localStatusConfig(t), root, "-v", "-profile", "trusted", "-sandbox", "seatbelt", "-sandbox-read-root", path)
+	stdout, stderr, err := runView(t, "/status\n", noHooks, args...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	// The basename is expected independently of how the temp parent is
+	// quoted: two marks kept, the other six escaped.
+	base := string(filepath.Separator) + "b\u0301\u0301" + strings.Repeat(`\u0301`, 6) + `"]`
+	for _, output := range []string{stderr, stdout} {
+		i := strings.Index(output, "read-only-roots=[")
+		if i < 0 || !strings.Contains(output[i:], base) || strings.Contains(output, path) {
+			t.Errorf("missing cleaned read root:\n%s", output)
+		}
+	}
+}

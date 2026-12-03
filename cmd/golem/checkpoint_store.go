@@ -322,6 +322,16 @@ func canonicalCheckpointPath(p string) string {
 
 func formatCheckpointTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
+// checkpointHardeningError is returned only after a successful commit.
+type checkpointHardeningError struct{ error }
+
+func (e *checkpointHardeningError) Unwrap() error { return e.error }
+
+func checkpointCommitted(err error) bool {
+	var hardeningErr *checkpointHardeningError
+	return err == nil || errors.As(err, &hardeningErr)
+}
+
 // execTx runs fn inside one transaction and re-secures the DB files afterward
 // on every path (a WAL/SHM sidecar left with looser bits keeps them). A
 // hardening failure is an operation failure, never ignored.
@@ -340,7 +350,10 @@ func (s *checkpointStore) execTx(ctx context.Context, fn func(*sql.Tx) error) er
 	if err := tx.Commit(); err != nil {
 		return errors.Join(fmt.Errorf("golem: checkpoint tx commit: %w", err), s.secure())
 	}
-	return s.secure()
+	if err := s.secure(); err != nil {
+		return &checkpointHardeningError{err}
+	}
+	return nil
 }
 
 // requireOneRow converts a conditional UPDATE/DELETE result into a hard state
@@ -741,8 +754,15 @@ func (s *checkpointStore) undoingGroups(ctx context.Context) ([]checkpointGroup,
 	return s.loadGroups(ctx, checkpointUndoing, 0, true)
 }
 
+// checkpointQueryObserver, when set, is told of every countState query. It is
+// nil in production; a test sets it to see a query whose result is discarded.
+var checkpointQueryObserver func(op string)
+
 // countState reports how many checkpoints sit in the given state.
 func (s *checkpointStore) countState(ctx context.Context, state checkpointState) (int, error) {
+	if checkpointQueryObserver != nil {
+		checkpointQueryObserver("count " + string(state))
+	}
 	var n int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM checkpoints WHERE state = ?`, state).Scan(&n); err != nil {

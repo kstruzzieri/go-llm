@@ -42,7 +42,10 @@ func TestStartupAskingPromptNoDoubleBlank(t *testing.T) {
 	norm := func() string { return strings.ReplaceAll(seen.String(), "\r\n", "\n") }
 	wait("the consent question", func() bool { return strings.Contains(norm(), question) })
 	writeMaster(t, p, "y\r")
-	wait("the notices after the answer", func() bool { return strings.Contains(norm(), "workspace: ") })
+	// #857: the golem section ends startup; it is only a sync point here. The
+	// block after the answer is whatever startup prints next (a batch warning
+	// that depends on the environment's DNS, or the golem section).
+	wait("the golem section", func() bool { return strings.Contains(norm(), "── golem") })
 	// Input goes only to a prompt the terminal has shown: one written earlier
 	// can reach the REPL and end it before the reader sees the prompt.
 	wait("the prompt", func() bool { return strings.Contains(norm(), promptText) })
@@ -59,9 +62,12 @@ func TestStartupAskingPromptNoDoubleBlank(t *testing.T) {
 	if got := out[q-2 : q]; got != "\n\n" || out[q-3] == '\n' {
 		t.Errorf("bytes before the question = %q after %q, want the manifest's one blank line", got, out[q-3:q-2])
 	}
-	w := strings.Index(out, "workspace: ")
-	after := out[q+len(question) : w]
-	if strings.Count(after, "\n") != 2 || !strings.HasSuffix(after, "\n\n") {
+	// The next block starts at the first byte after the echoed answer's line
+	// that is not a newline.
+	rest := out[q+len(question):]
+	echo, tail, _ := strings.Cut(rest, "\n")
+	next := len(rest) - len(strings.TrimLeft(tail, "\n"))
+	if after := rest[:next]; echo != "y" || len(tail)-len(strings.TrimLeft(tail, "\n")) != 1 || next == len(rest) {
 		t.Errorf("between the answer and the next block = %q, want the echoed newline then exactly one blank line", after)
 	}
 }

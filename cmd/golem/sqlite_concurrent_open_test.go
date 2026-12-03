@@ -264,7 +264,7 @@ func TestOpenMemoryRuntimeKeysBesideTheFileSQLiteOpens(t *testing.T) {
 	if err := os.Symlink(target, dbPath); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	rt := openMemoryRuntime(t.Context(), getenv, "/some/workspace/root", false, true)
+	rt := openMemoryRuntime(t.Context(), getenv, "/some/workspace/root", false, true, nil)
 	if rt.records == nil {
 		t.Fatalf("agent memory not opened: %v", rt.warns)
 	}

@@ -196,13 +196,14 @@ func gitContextBody(st gitState, maxBytes int, lead string) (bodyText string, pa
 // gitContextNotice is the human summary shared by the startup notice and the
 // refresh report: branch, entry count or "clean", recent commit count. Counts are the
 // exact observed totals, not the retained record counts, and the branch text
-// is control-safe.
+// is control-safe: displayField caps mark floods and escapes non-graphic runes,
+// and fence sentinels are neutralized as in the prompt.
 func gitContextNotice(st gitState) string {
 	tree := "clean"
 	if st.TotalEntries > 0 {
 		tree = fmt.Sprintf("%d %s", st.TotalEntries, pluralNoun(st.TotalEntries, "status entry", "status entries"))
 	}
-	return fmt.Sprintf("%s, %s, %d recent %s", gitContextText(st.Branch), tree, st.TotalCommits, pluralNoun(st.TotalCommits, "commit", "commits"))
+	return fmt.Sprintf("%s, %s, %d recent %s", neutralizeFence(displayField(st.Branch)), tree, st.TotalCommits, pluralNoun(st.TotalCommits, "commit", "commits"))
 }
 
 // Capture bounds (#354 D4, D6). gitContextRawCap is a variable so tests can

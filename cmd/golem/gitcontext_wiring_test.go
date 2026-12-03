@@ -57,6 +57,21 @@ func startupSession(t *testing.T, root string, extra ...string) (system string, 
 	return system, sess, readRunTestFile(t, stderrFile)
 }
 
+// startupStderr runs the startup startupSession runs, with -v, to the REPL's
+// scripted EOF and returns stderr: #857 moved the Git line to the -v details,
+// which print at the transition, after the session is ready.
+func startupStderr(t *testing.T, root string, extra ...string) string {
+	t.Helper()
+	configPath, _ := writeRunLifecycleConfig(t)
+	stdin, stdout, stderrFile := runTestFiles(t)
+	args := append([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session",
+		"-no-memory", "-no-auto-index", "-v"}, extra...)
+	if err := run(args, stdin, stdout, stderrFile, runHooks{startAutoIndex: func() func() { return func() {} }}); err != nil {
+		t.Fatalf("run = %v (stderr: %s)", err, readRunTestFile(t, stderrFile))
+	}
+	return readRunTestFile(t, stderrFile)
+}
+
 // Startup captures the repository, composes project context THEN Git context
 // into the one prompt the runtime and every request surface receive, and
 // retains the project documents and the snapshot for refresh. -no-git-context
@@ -67,7 +82,7 @@ func TestStartupComposesGitContextIntoSystem(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("repo rule: keep it short\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	system, sess, stderr := startupSession(t, repo, "-trust-project-context", trustFixtureDigest(t, repo))
+	system, sess, _ := startupSession(t, repo, "-trust-project-context", trustFixtureDigest(t, repo))
 	if sess.sysInputs.gitContext == "" || !strings.Contains(system, gitContextOpen) || !strings.Contains(system, "branch: main\n") {
 		t.Fatalf("Git context missing from the composed prompt:\n%s", system)
 	}
@@ -83,7 +98,7 @@ func TestStartupComposesGitContextIntoSystem(t *testing.T) {
 	if len(sess.projectContext.docs) != 1 || !strings.Contains(sess.projectContext.docs[0].Content, "repo rule") {
 		t.Fatalf("project documents not retained for refresh: %+v", sess.projectContext.docs)
 	}
-	if !strings.Contains(stderr, "git context: main, 1 status entry, 1 recent commit") {
+	if stderr := startupStderr(t, repo, "-trust-project-context", trustFixtureDigest(t, repo)); !strings.Contains(stderr, "git context: main, 1 status entry, 1 recent commit") {
 		t.Fatalf("startup notice missing on stderr:\n%s", stderr)
 	}
 
@@ -92,8 +107,9 @@ func TestStartupComposesGitContextIntoSystem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	optOut, optOutSess, optOutErr := startupSession(t, repo, "-no-git-context", "-no-project-context")
-	plain, plainSess, plainErr := startupSession(t, noRepo, "-no-project-context")
+	optOut, optOutSess, _ := startupSession(t, repo, "-no-git-context", "-no-project-context")
+	plain, plainSess, _ := startupSession(t, noRepo, "-no-project-context")
+	optOutErr, plainErr := startupStderr(t, repo, "-no-git-context", "-no-project-context"), startupStderr(t, noRepo, "-no-project-context")
 	if optOut != plain {
 		t.Fatalf("-no-git-context prompt differs from the non-repository prompt:\n opt-out=%q\n plain=%q", optOut, plain)
 	}
@@ -167,8 +183,9 @@ func TestRunOneShotGitContextInjection(t *testing.T) {
 	}
 	gitContextTestRun(t, root, "-c", "init.defaultBranch=main", "init", "-q")
 	gitContextTestCommit(t, root, "tracked.go", "package x\n", "base")
+	// #857: -v, where the Git line is now.
 	base := []string{"-config", configPath, "-root", root, "-p", "say done", "-no-probe", "-no-cap-probe",
-		"-no-session", "-no-memory", "-no-auto-index", "-no-project-context"}
+		"-no-session", "-no-memory", "-no-auto-index", "-no-project-context", "-v"}
 	for _, tc := range []struct {
 		name  string
 		extra []string

@@ -128,14 +128,14 @@ type modelPreparation struct {
 // caller validates this whole value first and only then publishes, so a
 // failed preparation installs nothing.
 type preparedModel struct {
-	plan        chainPlan              // the plan these outputs were resolved for
-	warnings    []string               // per-entry preflight diagnostics, in chain order
-	outcomes    []chainOutcome         // the same checks, typed, for the human writers
-	thinkOpts   provider.ModelOptions  // ONLY Think/ThinkEffort are meaningful
-	thinkNotice string                 // one-line explanation when thinking was cleared
-	ceiling     inputCeilingResolution // value + source, for the startup/status line
-	budget      agent.Budget           // derived from the ceiling, reserve, and warn percent
-	caller      agent.ModelCaller      // strict chain caller for the orchestrator factory
+	plan         chainPlan              // the plan these outputs were resolved for
+	warnings     []string               // per-entry preflight diagnostics, in chain order
+	outcomes     []chainOutcome         // the same checks, typed, for the human writers
+	thinkOpts    provider.ModelOptions  // ONLY Think/ThinkEffort are meaningful
+	thinkIgnored *thinkIgnored          // set when thinking was cleared
+	ceiling      inputCeilingResolution // value + source, for the startup/status line
+	budget       agent.Budget           // derived from the ceiling, reserve, and warn percent
+	caller       agent.ModelCaller      // strict chain caller for the orchestrator factory
 }
 
 // prepareModel runs the post-admission preparation for one already-admitted
@@ -161,7 +161,7 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 	if err != nil {
 		return preparedModel{plan: in.plan, warnings: warnings, outcomes: outcomes}, err
 	}
-	thinkOpts, thinkNotice := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
+	thinkOpts, ignored := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
 	ceiling := resolveInputCeiling(ctx, in.models, in.plan.chain, in.plan.useCase,
 		in.inputCeiling, in.outputReserve, in.resolver != nil)
 	budget := agent.Budget{InputCeiling: ceiling.ceiling, OutputReserve: in.outputReserve}
@@ -171,14 +171,14 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 		budget.Pressure = agent.PressureThresholdsForWarn(float64(in.pressureWarn) / 100)
 	}
 	return preparedModel{
-		plan:        in.plan,
-		warnings:    warnings,
-		outcomes:    outcomes,
-		thinkOpts:   thinkOpts,
-		thinkNotice: thinkNotice,
-		ceiling:     ceiling,
-		budget:      budget,
-		caller:      newActiveChainCaller(in.router, in.plan),
+		plan:         in.plan,
+		warnings:     warnings,
+		outcomes:     outcomes,
+		thinkOpts:    thinkOpts,
+		thinkIgnored: ignored,
+		ceiling:      ceiling,
+		budget:       budget,
+		caller:       newActiveChainCaller(in.router, in.plan),
 	}, nil
 }
 
@@ -209,6 +209,15 @@ type modelSelection struct {
 	// The chain entries behind a safe-fallback ceiling, as the ceiling line
 	// names them; "" otherwise.
 	ceilingFallbackFrom string
+	// The safe fallback's cause, as inputCeilingResolution records it, so
+	// /status names its repair (#857).
+	ceilingReason          fallbackReason
+	ceilingSelectors       []string
+	ceilingFailedLookups   []string
+	ceilingExplicitReserve bool
+	// checkOutcomes are this selection's last published tool-capability
+	// check: what /status and the startup notes read (#857).
+	checkOutcomes []chainOutcome
 
 	// Frozen preparation inputs: the exact bundle and flag values startup
 	// passed to BuildNetworkPlan, prepareModel, newDispatchTool, and
@@ -317,8 +326,11 @@ type modelSwitch struct {
 	newOrch     func() *agent.Orchestrator
 	options     provider.ModelOptions
 	budget      agent.Budget
-	outcomes    []chainOutcome // the chain checks, for the human writers
 	thinkNotice string
+	// routes are the candidate's planned routes: the active route, then the
+	// parent-following dispatch route when dispatch follows the parent.
+	// handleModelSet publishes them to the session's route slots.
+	routes []providerbootstrap.PlannedRoute
 }
 
 // handleModelSet runs the whole switch synchronously inside slash dispatch
@@ -362,6 +374,7 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	// Infallible CLI bookkeeping, in the synchronous handler, before the next
 	// prompt (#376 M4 step 8).
 	sess.selection = sw.selection
+	sess.routes = switchedRoutes(sess, sw.routes)
 	sess.tools = sw.tools
 	sess.orch = sw.orch
 	sess.newOrchestrator = sw.newOrch
@@ -370,7 +383,7 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	if sw.thinkNotice != "" {
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)
 	}
-	if report := renderSwitchOutcomes(responseStyle(sess.stdoutFile, sess.noColor), "", sw.outcomes, sess.repairFacts(), callerSwitchWarned); report != "" {
+	if report := renderSwitchOutcomes(responseStyle(sess.stdoutFile, sess.noColor), "", sw.selection.checkOutcomes, sess.repairFacts(), callerSwitchWarned); report != "" {
 		_, _ = fmt.Fprintln(out, report)
 	}
 	writeModelStatus(out, sess)
@@ -390,7 +403,7 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 	if oe, ok := preflightOutcomesOf(err); ok {
 		if ctx.Err() != nil {
 			// Any cause but outcomeNotChecked: the caller's plain consequence.
-			return lead + "the check was interrupted. " + caller.consequence(outcomeCheckFailed) + "\n"
+			return lead + "the check was interrupted. " + caller.consequenceFor(outcomeCheckFailed, 1) + "\n"
 		}
 		rf := sess.repairFacts()
 		if groups := groupOutcomes(oe.outcomes, rf, false); len(groups) > 0 {
@@ -521,6 +534,11 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 	next.useRecommend = false // the first successful set is strict for the process lifetime
 	next.ceilingSource = prep.ceiling.source
 	next.ceilingFallbackFrom = prep.ceiling.fallbackFrom
+	next.ceilingReason = prep.ceiling.fallbackReason
+	next.ceilingSelectors = prep.ceiling.fallbackSelectors
+	next.ceilingFailedLookups = prep.ceiling.failedLookups
+	next.ceilingExplicitReserve = prep.ceiling.explicitReserve
+	next.checkOutcomes = prep.outcomes
 	return modelSwitch{
 		selection:   next,
 		tools:       newTools,
@@ -528,9 +546,27 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		newOrch:     newOrch,
 		options:     applyThinkOptions(sess.runtime.ModelOptions(), prep.thinkOpts),
 		budget:      prep.budget,
-		outcomes:    prep.outcomes,
-		thinkNotice: prep.thinkNotice,
+		thinkNotice: prep.thinkIgnored.notice(),
+		routes:      routes,
 	}, newGrantAdmitted, nil
+}
+
+// switchedRoutes is sess.routes with the active route's slot, and the
+// parent-following dispatch route's when there is one (never the active
+// slot), replaced by a published switch's routes: a fresh slice, so nothing
+// sharing the old one changes. A session without route slots keeps its
+// routes.
+func switchedRoutes(sess *replSession, routes []providerbootstrap.PlannedRoute) []providerbootstrap.PlannedRoute {
+	i, j := sess.activeRoute, sess.dispatchRoute
+	if i < 0 || i >= len(sess.routes) || len(routes) == 0 {
+		return sess.routes
+	}
+	next := slices.Clone(sess.routes)
+	next[i] = routes[0]
+	if j >= 0 && j < len(next) && j != i && len(routes) > 1 {
+		next[j] = routes[1]
+	}
+	return next
 }
 
 // dispatchToolIndex locates the single registered dispatch tool. Exactly one

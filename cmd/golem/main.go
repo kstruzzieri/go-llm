@@ -32,6 +32,7 @@ import (
 
 type flags struct {
 	version             bool // -version: print build identity and exit
+	verbose             bool // -v: print startup details
 	configPath          string
 	root                string
 	prompt              string
@@ -160,6 +161,7 @@ func parseFlags(args []string) (flags, error) {
 	var f flags
 	fs := flag.NewFlagSet("golem", flag.ContinueOnError)
 	fs.BoolVar(&f.version, "version", false, "print golem build version and exit")
+	fs.BoolVar(&f.verbose, "v", false, "print startup details (sessions, memory, guards, model chain, permissions)")
 	fs.StringVar(&f.configPath, "config", "", "path to models.json (default: auto-discover)")
 	fs.StringVar(&f.root, "root", ".", "workspace root the tools are scoped to")
 	fs.StringVar(&f.ollamaURL, "ollama-url", "", "override Ollama base URL")
@@ -593,37 +595,28 @@ func applyOneShotMode(f flags) (flags, []string) {
 	return f, warns
 }
 
+// startupInfo is the startup lines decided before the session is built. The
+// classifiers below split them: startupNotices is the batch printed at once,
+// startupFixedDetails and startupStartDetails go to the -v details.
 type startupInfo struct {
-	workspace          string
-	agentflowState     bool
-	backendLine        string
-	useRecommend       bool
-	activeUseCase      string // the mode's routing use case; names the recommend notice (#476 D5)
-	suppliedByUseCase  string // Defaults key that supplied the active role
-	bootstrapWarns     []error
-	preflightWarns     []string
-	retrieveLine       string
-	retrieveOmitted    bool
-	retrieveRequested  bool // -rag-db, -no-rag, or auto suppress the generic no-index notice
-	thinkLine          string
-	inputCeilingLine   string
-	sessionLine        string
-	projectContextLine string
-	gitContextLine     string
-	memoryLine         string
-	agentMemoryLine    string
-	mcpLine            string
-	delegateLine       string
-	scratchLine        string
-	dispatchLine       string
-	interceptorLine    string
-	consultLine        string
-	// summarizeModel and activeModel are the first strict selectors of the
-	// summarize and active routes ("" when a route has no chain); with
-	// summarizePriced they drive the shared-model notice.
-	summarizeModel  string
-	activeModel     string
-	summarizePriced bool
+	backendLine       string
+	activeUseCase     string // the mode's routing use case (#476 D5)
+	suppliedByUseCase string // Defaults key that supplied the active role
+	bootstrapWarns    []error
+	preflightWarns    []string
+	retrieveLine      string // "" for a partial index, which is a problem
+	retrieveOmitted   bool
+	retrieveRequested bool   // -rag-db, -no-rag, or auto suppress the generic no-index notice
+	inputCeilingLine  string // "" for a safe fallback, which is a problem
+	sessionLine       string
+	memoryLine        string
+	agentMemoryLine   string
+	mcpLine           string
+	delegateLine      string
+	scratchLine       string
+	dispatchLine      string // set only for -dispatch-role; a parent-following dispatch is a live detail
+	interceptorLine   string
+	consultLine       string
 }
 
 // summarizeNoticeInputs derives the three summarize-notice fields from the
@@ -646,86 +639,88 @@ func summarizeNoticeInputs(summarize, active []string, prices map[provider.Model
 	return summarizeModel, activeModel, priced
 }
 
-// startupNotices renders the human-facing startup lines (written to stderr).
+// startupNotices renders the startup lines still printed in the batch on
+// stderr, in today's order: the bootstrap and preflight warnings PR 3
+// converts. Every other line moved to the startup view, its degraded forms
+// to its problems.
 func startupNotices(info startupInfo) []string {
 	var out []string
-	out = append(out, "workspace: "+info.workspace)
-	if info.agentflowState {
-		out = append(out, "agentflow state detected: inspect with -agentflow-status; resume with -agentflow-resume -plan <plan>")
-	}
-	if info.backendLine != "" {
-		out = append(out, info.backendLine)
-	}
-	if info.sessionLine != "" {
-		out = append(out, info.sessionLine)
-	}
-	if info.memoryLine != "" {
-		out = append(out, info.memoryLine)
-	}
-	if info.agentMemoryLine != "" {
-		out = append(out, info.agentMemoryLine)
-	}
-	if info.mcpLine != "" {
-		out = append(out, info.mcpLine)
-	}
-	if info.delegateLine != "" {
-		out = append(out, info.delegateLine)
-	}
-	if info.scratchLine != "" {
-		out = append(out, info.scratchLine)
-	}
-	if info.dispatchLine != "" {
-		out = append(out, info.dispatchLine)
-	}
-	if info.interceptorLine != "" {
-		out = append(out, info.interceptorLine)
-	}
-	if info.consultLine != "" {
-		out = append(out, info.consultLine)
-	}
-	if info.projectContextLine != "" {
-		out = append(out, info.projectContextLine)
-	}
-	if info.gitContextLine != "" {
-		out = append(out, info.gitContextLine)
-	}
-	if info.retrieveLine != "" {
-		out = append(out, info.retrieveLine)
-	}
-	if info.activeUseCase == config.UseCasePlanning && info.suppliedByUseCase != "" && info.suppliedByUseCase != info.activeUseCase {
-		out = append(out, "planning route: using defaults."+info.suppliedByUseCase)
-	}
-	if info.useRecommend {
-		out = append(out, recommendNotice(info.activeUseCase))
-	}
-	if info.thinkLine != "" {
-		out = append(out, info.thinkLine)
-	}
-	if info.inputCeilingLine != "" {
-		out = append(out, info.inputCeilingLine)
-	}
-	if info.summarizeModel != "" && info.summarizeModel == info.activeModel && info.summarizePriced {
-		out = append(out, "notice: summarize uses the same model as chat ("+info.summarizeModel+"); set defaults.summarize to a cheaper model to lower compression cost")
-	}
 	for _, w := range info.bootstrapWarns {
 		out = append(out, "warning: "+w.Error())
 	}
 	for _, w := range info.preflightWarns {
 		out = append(out, "warning: "+w)
 	}
-	// The generic no-index notice is only meaningful when retrieve was NOT
-	// requested. When -rag-db was given but failed, a specific "retrieve
-	// disabled: ..." warning above already explains why.
-	if info.retrieveOmitted && !info.retrieveRequested {
-		out = append(out, "retrieve unavailable: no RAG index configured; using file/search tools")
-	}
 	// Notices carry model names from models.json (which may come from the
-	// working directory), the workspace path, and provider error text: none
-	// reaches the terminal raw.
+	// working directory) and provider error text: none reaches the terminal
+	// raw.
 	for i := range out {
 		out[i] = rawArgsLine(out[i])
 	}
 	return out
+}
+
+// startupFixedDetails are the -v detail lines that cannot change after
+// startup, in today's order. Their untrusted fields were cleaned where each
+// line was built.
+func startupFixedDetails(info startupInfo) []string {
+	var out []string
+	for _, l := range []string{info.backendLine, info.memoryLine, info.agentMemoryLine, info.mcpLine, info.delegateLine, info.scratchLine, info.dispatchLine, info.interceptorLine, info.consultLine} {
+		if l != "" {
+			out = append(out, l)
+		}
+	}
+	if info.activeUseCase == config.UseCasePlanning && info.suppliedByUseCase != "" && info.suppliedByUseCase != info.activeUseCase {
+		out = append(out, "planning route: using defaults."+info.suppliedByUseCase)
+	}
+	return out
+}
+
+// startupStartDetails are the -v detail lines true at startup only: the
+// session, retrieval as it started, and a healthy input ceiling. /status
+// shows its own retrieve row instead.
+func startupStartDetails(info startupInfo) []string {
+	// The generic no-index notice is only meaningful when retrieve was NOT
+	// requested. When -rag-db was given but failed, a specific "retrieve
+	// disabled: ..." warning already explains why.
+	noIndex := ""
+	if info.retrieveOmitted && !info.retrieveRequested {
+		noIndex = "retrieve unavailable: no RAG index configured; using file/search tools"
+	}
+	var out []string
+	for _, l := range []string{info.sessionLine, info.retrieveLine, noIndex, info.inputCeilingLine} {
+		if l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// startupDispatchLine is the dispatch detail for chain, its head cleaned.
+func startupDispatchLine(chain []string) string {
+	head := "model recommendation"
+	if len(chain) > 0 {
+		head = displayField(chain[0])
+	}
+	return "dispatch: enabled -> " + head
+}
+
+// startupDelegateLine is the delegate detail, its selector cleaned.
+func startupDelegateLine(head string) string {
+	return "delegate: enabled -> " + displayField(head)
+}
+
+// startupMCPLine is the MCP detail, each blocked alias cleaned.
+func startupMCPLine(attached, configured int, blocked []string) string {
+	line := fmt.Sprintf("mcp: attached %d tool(s) from %d configured server(s)", attached, configured)
+	if len(blocked) > 0 {
+		cleaned := make([]string, len(blocked))
+		for i, b := range blocked {
+			cleaned[i] = displayField(b)
+		}
+		line += fmt.Sprintf("; blocked %d alias(es): %s", len(blocked), strings.Join(cleaned, ", "))
+	}
+	return line
 }
 
 // interceptorsFor is the ONE place the flag becomes a chain (#514 D2, #575):
@@ -880,7 +875,7 @@ func main() {
 		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
-		_, _ = io.WriteString(os.Stderr, fatalLine(err, fc.facts, responseStyle(os.Stderr, fc.noColor)))
+		_, _ = io.WriteString(os.Stderr, fatalText(err, fc.facts, responseStyle(os.Stderr, fc.noColor), fc.verbose))
 		os.Exit(exitCodeFor(err))
 	}
 }
@@ -920,6 +915,7 @@ func escapedFailureLine(err error) string {
 type fatalContext struct {
 	facts   repairFacts
 	noColor bool
+	verbose bool // -v: a fatal chain check shows its entries' Detail: lines
 }
 
 // fatalLine is main's final human text for err, newline included. A consent
@@ -927,13 +923,19 @@ type fatalContext struct {
 // included, keep today's text on one line, escaped. A failed chain check is
 // drawn from its outcomes, with rf's repairs, in style. Anything else is
 // today's line. Each opens with one "golem: " (golemLine). Only the text
-// changes, never err.
+// changes, never err. It is fatalText without -v.
 func fatalLine(err error, rf repairFacts, style consoleStyle) string {
+	return fatalText(err, rf, style, false)
+}
+
+// fatalText is fatalLine with -v: a failed chain check's entries also show
+// their Detail: lines when verbose (#857 Decision 11).
+func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) string {
 	if errors.Is(err, errConsentNotShown) {
 		return golemLine(escapedFailureLine(err)) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
-		return renderFatalPreflight(oe, rf, style)
+		return renderFatalPreflight(oe, rf, style, verbose)
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
 		return golemLine(escapedFailureLine(err)) + "\n"
@@ -950,15 +952,15 @@ func golemLine(s string) string {
 
 // renderFatalPreflight is main's final text for a failed chain check: the
 // backend warnings folded into it, as today, then one summary and every entry,
-// worded for a startup that does not happen.
-func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle) string {
+// worded for a startup that does not happen, with their Detail: lines when
+// verbose.
+func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle, verbose bool) string {
 	text := ""
 	if len(oe.legacy) > 0 {
 		text = golemLine(strings.Join(oe.legacy, "\n")) + "\n"
 	}
 	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
-	// ponytail: verbose is false; PR 2b's -v passes it.
-	return text + renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, false, true) + "\n"
+	return text + renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, verbose, true) + "\n"
 }
 
 // fatalSummary names the chain whose check failed.
@@ -1072,6 +1074,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// One per run: startup blocks on stderr are one blank line apart. On a
 	// failure, a last separator sets main's fatal line one block below them.
 	spacer := &blockSpacer{}
+	// The startup view: recorded as setup decides, printed once at the mode's
+	// transition (startupView.transition).
+	view := &startupView{}
 	turnStarted := false // set just before a turn, plan or REPL runs: output after it is not a startup block, so no separator
 	defer func() {
 		if runErr != nil && !turnStarted && printsFailureLine(runErr) {
@@ -1157,7 +1162,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	f, oneShotWarns := applyOneShotMode(f)
 	oneShotWarns = append(taskWarns, oneShotWarns...)
 	// #387: resolved after normalization, so a dropped flag selects nothing.
-	profile, profileNotice := resolveProfile(f)
+	profile, profileNotice, profileReason := resolveProfile(f)
+	view.profileReason = profileReason
 	// #576: the one frozen policy every exec mount, verifier, slot and the
 	// runtime receive; validateFlags already rejected bad values.
 	sandbox := resolveSandbox(f)
@@ -1276,6 +1282,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	var dchain []string
 	var droles [][]string
+	// The dispatch route's slot when it follows the parent (a /model set
+	// replaces it); -dispatch-role keeps its own route.
+	dispatchSlot := -1
 	if f.dispatch {
 		// -dispatch is rejected in goal mode at validation, so whenever this
 		// branch runs the active route IS the agent route the children
@@ -1286,6 +1295,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		droute := dispatchRoute(dentries)
 		dchain, droles = droute.Chain, droute.Roles
+		if f.dispatchRole == "" {
+			dispatchSlot = len(routes)
+		}
 		routes = append(routes, droute)
 	}
 	var delegateChain []string
@@ -1345,6 +1357,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		reportPreRunFailure(stdout, outFormat, resultCodeDestDenied, err)
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
+	// The failure flush (#857): a setup step that fails after admission
+	// prints the problems recorded so far, once, before main's fatal line.
+	// Registered after the separator defer, so it runs first and the fatal
+	// line keeps its blank line. flushFacts is set once bootstrap can name
+	// repairs; problems recorded before then need none.
+	var flushFacts func() repairFacts
+	defer func() {
+		if runErr != nil {
+			view.flush(stderr, spacer, flushFacts, f)
+		}
+	}()
 
 	// Keep admitted sessions through tool assembly, and close them on every
 	// later startup failure as well as normal exit. No provider probe precedes this.
@@ -1465,8 +1488,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			probeAllElsewhere: probeAllElsewhere(cfg, activeRoute, backendRes, explicitURL, f.noProbe),
 		}, resolveEndpoint)
 	}
+	flushFacts = repairs
 	if fc != nil {
-		fc.facts, fc.noColor = repairs(), f.noColor
+		fc.facts, fc.noColor, fc.verbose = repairs(), f.noColor, f.verbose
 	}
 	// The ONE post-admission preparation sequence (#376 M4): preflight,
 	// thinking, ceiling, budget, caller — shared with /model set so the two
@@ -1486,7 +1510,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		outputReserve:   f.outputReserve,
 		pressureWarn:    f.pressureWarn,
 	})
-	warns := append(backendRes.warns, prep.warnings...)
+	// The chain checks are the view's (#857); prep.warnings stays the
+	// machine text the failure below folds into its error.
+	warns := slices.Clone(backendRes.warns)
 	if err != nil {
 		if po, ok := preflightOutcomesOf(err); ok {
 			po.legacy = backendRes.warns
@@ -1507,8 +1533,18 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		warns = append(warns, capStoreWarn)
 	}
 
-	thinkOpts, thinkLine := prep.thinkOpts, prep.thinkNotice
+	view.chain = prep.outcomes
+	thinkOpts := prep.thinkOpts
+	if prep.thinkIgnored != nil {
+		view.problems = append(view.problems, prep.thinkIgnored.problem())
+	}
 	inputCeiling := prep.ceiling
+	inputCeilingLine := inputCeiling.line()
+	if inputCeiling.source == inputCeilingSafeFallback {
+		view.problems = append(view.problems, inputCeiling.problem(repairs()))
+		view.ceilingEntry = len(view.problems)
+		inputCeilingLine = ""
+	}
 
 	if autoErr != nil && retrievalEnabled && f.ragDB == "" {
 		warns = append(warns, "retrieve auto-index disabled: "+autoErr.Error())
@@ -1557,6 +1593,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	retrieveLine := ""
 	retrieveRequested := f.ragDB != "" || f.noRag
 	var ready *readyRetrieve
+	var mountedRetrieval *readyRetrieve // whichever branch below mounts, for /status
 	if autoIndexEnabled(f, autoErr, embChainErr) {
 		// Install a valid prior immutable generation before the background
 		// refresh starts. The wrapper remains warming only on a true first run.
@@ -1569,7 +1606,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				hooks.closed("retrieval")
 			}
 		}()
-		retrieve = ready
+		retrieve, mountedRetrieval = ready, ready
 		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrieveOpts{
 			autoDBPath:  autoDBPath,
 			workspaceID: autoWorkspaceID, weighter: feedbackWeighter, progressive: f.progressive, recorder: groundingRec,
@@ -1579,6 +1616,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		if rr.reader != nil {
 			ready.install(rr.reader, rr.line)
 			retrieveLine = rr.line + "; refresh in background"
+			if rr.partial != nil {
+				view.problems = append(view.problems, rr.partial.problem())
+				retrieveLine = ""
+			}
 		} else {
 			retrieveLine = "retrieve: auto-index warming in background"
 		}
@@ -1607,7 +1648,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			// -rag-db run must never start.
 			wrapped := newReadyRetrieve(warmingRetrieveMessage)
 			wrapped.install(rr.reader, rr.line)
-			retrieve = wrapped
+			retrieve, mountedRetrieval = wrapped, wrapped
 			defer func() {
 				if closeErr := wrapped.close(); closeErr != nil {
 					_, _ = fmt.Fprintln(stderr, closeErr)
@@ -1619,6 +1660,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		warns = append(warns, rr.warns...)
 		retrieveLine = rr.line
+		if rr.partial != nil {
+			view.problems = append(view.problems, rr.partial.problem())
+			retrieveLine = ""
+		}
 		retrieveRequested = retrieveRequested || rr.suppressNotice
 	}
 	tools, err := buildTools(root, nil)
@@ -1680,10 +1725,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			// own context-derived ceiling.
 			// Labelled "dispatch", not the routing use case, so a dispatch-only
 			// entry is not reported as an agent fallback.
-			dwarns, _, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
+			// A failed check is main's to draw; a passing one is the view's.
+			_, douts, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
 				chain: dchain, roles: droles, label: dispatchPreflightLabel, kind: chainDispatch,
 			}, resolveEndpoint, resolver)
-			warns = append(warns, dwarns...)
 			if perr != nil {
 				if isPreflightCapabilityError(perr) {
 					return maybeUsageError(perr, headlessExitApplies(f))
@@ -1691,6 +1736,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, perr)
 				return perr
 			}
+			view.dispatch = douts
 			// Same constant the dispatch caller below routes with, so the
 			// child's ceiling and the child's route can never disagree.
 			childCeiling = resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil).ceiling
@@ -1705,11 +1751,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return derr
 		}
 		tools = append(tools, dpt)
-		head := "model recommendation"
-		if len(dchain) > 0 {
-			head = dchain[0]
+		// A parent-following dispatch is a live detail (it follows /model
+		// set); only an explicit role's line is fixed.
+		if f.dispatchRole != "" {
+			dispatchLine = startupDispatchLine(dchain)
 		}
-		dispatchLine = fmt.Sprintf("dispatch: enabled -> %s", head)
 	}
 	interceptorLine := interceptorsNotice(f.interceptors, interceptorsFor(f, canary))
 	// #575 D5: /consult admits staged advice only under the FULL chain. The
@@ -1730,7 +1776,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if agentMemoryWarn != "" {
 		warns = append(warns, agentMemoryWarn)
 	}
-	mrt := openMemoryRuntime(ctx, os.Getenv, root, !f.noMemory, wantAgentMemory)
+	// Durable receipts are immediate stderr lines, outside the spacer and the
+	// notice batch: a later startup failure must not drop them.
+	receipt := func(line string) { _, _ = fmt.Fprintln(stderr, line) }
+	mrt := openMemoryRuntime(ctx, os.Getenv, root, !f.noMemory, wantAgentMemory, receipt)
 	warns = append(warns, mrt.warns...)
 	// Human memory (/remember, /forget, /memories) stays open under Inspect;
 	// only the model-facing tool and its prompt fragment are gated (#387).
@@ -1783,6 +1832,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	writeToolCount := 0
 
 	var journal *checkpointJournal
+	undoPending := 0
 	var verifyCmd *agenttools.VerifyCommand
 	var verifyNotice string
 	if buildWrite {
@@ -1799,25 +1849,18 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				return err
 			}
 		}
-		wt, j, identityNotice, werr := buildWriteTools(root, cpStore, os.Getenv)
+		wt, j, werr := buildWriteTools(root, cpStore, os.Getenv, receipt)
 		if werr != nil {
 			return werr
 		}
-		if identityNotice != "" {
-			warns = append(warns, identityNotice)
-		}
-		notice, rerr := j.recoverStartup(ctx)
-		if rerr != nil {
+		if rerr := j.recoverStartup(ctx, receipt); rerr != nil {
 			return fmt.Errorf("golem: checkpoint recovery: %w", rerr)
 		}
-		if notice != "" {
-			warns = append(warns, notice)
-		}
-		if n, ierr := cpStore.countState(ctx, checkpointUndoing); ierr != nil {
+		n, ierr := cpStore.countState(ctx, checkpointUndoing)
+		if ierr != nil {
 			return fmt.Errorf("golem: checkpoint state: %w", ierr)
-		} else if n > 0 {
-			warns = append(warns, fmt.Sprintf("an interrupted undo exists (%d checkpoint(s)); /undo resumes it", n))
 		}
+		undoPending = n
 		mounted := wt
 		if !f.allowWrite {
 			mounted = filterAllowedTools(wt, allowTools)
@@ -1900,7 +1943,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return derr
 		}
 		tools = append(tools, dt)
-		delegateLine = fmt.Sprintf("delegate: enabled -> %s", dchain[0])
+		delegateLine = startupDelegateLine(dchain[0])
 	}
 
 	mcpAttached := false
@@ -1913,10 +1956,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			count = len(mcpTools)
 			mcpAttached = count > 0
 		}
-		mcpLine = fmt.Sprintf("mcp: attached %d tool(s) from %d configured server(s)", count, len(mcpServers))
-		if len(mcpBlocked) > 0 {
-			mcpLine += fmt.Sprintf("; blocked %d alias(es): %s", len(mcpBlocked), strings.Join(mcpBlocked, ", "))
-		}
+		mcpLine = startupMCPLine(count, len(mcpServers), mcpBlocked)
 	}
 
 	// #372: replSession owns composition. These are the same inputs the
@@ -1951,7 +1991,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// and injects nothing (D8). The composed order is project then Git
 	// regardless of capture order (injectedContext).
 	var gitSnap gitContextSnapshot
-	gitContextLine := ""
 	if !f.noGitContext {
 		if snap, gerr := loadGitContext(ctx, "git", root); gerr != nil {
 			warns = append(warns, "git context disabled: "+gitContextText(gerr.Error()))
@@ -1959,7 +1998,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			gitSnap = snap
 			if snap.Absence == gitContextPresent {
 				sysIn.gitContext = snap.Block
-				gitContextLine = "git context: " + gitContextNotice(snap.State)
 			}
 		}
 	}
@@ -1968,6 +2006,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	var sessn *session
 	var sessionLine string
+	view.sessionState = "persistence off"
 	if !f.noSession {
 		switch dbPath, derr := sessionDBPathForWorkspace(os.Getenv, root); {
 		case derr != nil:
@@ -1980,6 +2019,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			} else {
 				sessn = s
 				sessionLine = info.line()
+				view.sessionState = "new session"
+				if info.resumed {
+					view.sessionState = "resumed session"
+				}
 			}
 		}
 	}
@@ -2001,17 +2044,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if memoryEnabled {
 		memoryLine = "memory: enabled"
 	}
-	agentMemoryLine := agentMemoryNotice(agentMemoryEnabled, sessn != nil)
-	if agentMemoryEnabled && mrt.records.CreatedKeyID() != "" {
-		agentMemoryLine += "; created signing identity " + mrt.records.CreatedKeyID()
+	agentMemoryLine, notesDisabled := agentMemoryNotice(agentMemoryEnabled, sessn != nil)
+	if notesDisabled {
+		view.problems = append(view.problems, workingNotesProblem())
 	}
-	summarizeModel, activeModel, summarizePriced := summarizeNoticeInputs(summarizeRoute.Chain, plan.chain, bundle.Prices)
-	var notices strings.Builder
-	for _, line := range startupNotices(startupInfo{
-		workspace:         root,
-		agentflowState:    shouldShowAgentflowHint(f) && agentflowStateDetected(root),
+	summarizeModel, _, summarizePriced := summarizeNoticeInputs(summarizeRoute.Chain, plan.chain, bundle.Prices)
+	info := startupInfo{
 		backendLine:       backendRes.notice,
-		useRecommend:      plan.useRecommend,
 		activeUseCase:     plan.useCase,
 		suppliedByUseCase: plan.suppliedByUseCase,
 		bootstrapWarns:    bundle.Warnings,
@@ -2019,10 +2058,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		retrieveLine:      retrieveLine,
 		retrieveOmitted:   retrieveOmitted,
 		retrieveRequested: retrieveRequested,
-		thinkLine:         thinkLine,
-		inputCeilingLine:  inputCeiling.line(),
+		inputCeilingLine:  inputCeilingLine,
 		sessionLine:       sessionLine,
-		gitContextLine:    gitContextLine,
 		memoryLine:        memoryLine,
 		agentMemoryLine:   agentMemoryLine,
 		mcpLine:           mcpLine,
@@ -2031,12 +2068,19 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		dispatchLine:      dispatchLine,
 		interceptorLine:   interceptorLine,
 		consultLine:       consultLine,
-		summarizeModel:    summarizeModel,
-		activeModel:       activeModel,
-		summarizePriced:   summarizePriced,
-	}) {
+	}
+	var notices strings.Builder
+	for _, line := range startupNotices(info) {
 		notices.WriteString(line + "\n")
 	}
+	view.fixedDetails = startupFixedDetails(info)
+	view.startDetails = startupStartDetails(info)
+	// A headless run has no golem section, so its profile selection is a
+	// start detail; AgentFlow modes make no profile claim (profileNotice "").
+	if !isREPLMode(f) && profileNotice != "" {
+		view.startDetails = append(view.startDetails, profileNotice)
+	}
+	view.agentflowNote = shouldShowAgentflowHint(f) && agentflowStateDetected(root)
 	_ = spacer.writeBlock(stderr, notices.String())
 
 	// #477 D8: the summarize chain comes from the frozen route resolved
@@ -2127,15 +2171,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			hooks.closed("runtime")
 		}
 	}()
-	// #387: stderr only, so machine output keeps its schema. AgentFlow modes
-	// keep their own tool policy and make no profile claim.
-	if !agentflowMode(f) {
-		if profileNotice != "" {
-			_, _ = fmt.Fprintln(stderr, profileNotice)
-		}
-		_, _ = fmt.Fprintln(stderr, renderPermissions(runtime.EffectivePermissions()))
-	}
-
 	renderOut := stdout
 	if f.promptSet {
 		renderOut = stderr
@@ -2151,6 +2186,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		baseSystem:       baseSystem,
 		root:             root,
 		stdinTerminal:    stdinTerm,
+		undoPending:      undoPending,
+		summarizeModel:   summarizeModel,
+		summarizePriced:  summarizePriced,
+		routes:           routes,
 		sysInputs:        sysIn,
 		gitSnapshot:      gitSnap,
 		noGitContext:     f.noGitContext,
@@ -2196,13 +2235,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		grounding:        groundingSvc,
 		thinkModels:      bundle.Models,
 		selection: modelSelection{
-			requested:           startupSelector(cfg, activeRoute),
-			requestedKind:       startupSelectorKind(cfg, activeRoute),
-			chain:               slices.Clone(plan.chain),
-			useCase:             plan.useCase,
-			useRecommend:        plan.useRecommend,
-			ceilingSource:       inputCeiling.source,
-			ceilingFallbackFrom: inputCeiling.fallbackFrom,
+			requested:              startupSelector(cfg, activeRoute),
+			requestedKind:          startupSelectorKind(cfg, activeRoute),
+			chain:                  slices.Clone(plan.chain),
+			useCase:                plan.useCase,
+			useRecommend:           plan.useRecommend,
+			ceilingSource:          inputCeiling.source,
+			ceilingFallbackFrom:    inputCeiling.fallbackFrom,
+			ceilingReason:          inputCeiling.fallbackReason,
+			ceilingSelectors:       inputCeiling.fallbackSelectors,
+			ceilingFailedLookups:   inputCeiling.failedLookups,
+			ceilingExplicitReserve: inputCeiling.explicitReserve,
 			// The frozen inputs a later /model set re-prepares from: exactly
 			// the values used above, never re-resolved (#376 M2).
 			effective:       bundle.Effective,
@@ -2221,6 +2264,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		projectContext:         &projectState,
 		projectContextScripted: scriptedProjectContext(f),
 	}
+	// What /status reads beside the live state (#857).
+	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mountedRetrieval, f.ragDB != "" && retrievalEnabled
+	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
+	sess.selection.checkOutcomes = prep.outcomes
 	if pendingTrust {
 		projectState.approve(grants, projectState.digest)
 		sess.publishedProjectKey = projectState.grantKey
@@ -2344,14 +2391,39 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		startAutoIndex = hooks.startAutoIndex
 	}
 
-	// One boundary for both AgentFlow routes, after setup hooks and immediately
-	// before invocation. Internal planner/task steps keep this captured snapshot.
-	invokeAgentflow := func(src lineSource) error {
+	// beginWork is every mode's switch from setup to work: the startup view,
+	// then the auto-index job, so its notices never interleave the view.
+	// stop is deferred by the caller; it is a no-op when nothing started.
+	beginWork := func(mode lineSourceMode) (stop func(), err error) {
+		view.transition(stderr, spacer, sess, f, repairs())
+		if startAutoIndex == nil {
+			return func() {}, nil
+		}
+		stop = startAutoIndex()
+		if hooks.afterAutoIndexStart != nil {
+			if err := hooks.afterAutoIndexStart(mode, retrieve, feedbackSvc); err != nil {
+				return stop, err
+			}
+		}
+		return stop, nil
+	}
+
+	// One boundary for both AgentFlow routes, after setup hooks: the project
+	// context refresh runs first, inside the invocation's interrupt context, so
+	// a trust failure is reported before the startup view (C10-14). Internal
+	// planner/task steps keep this captured snapshot.
+	runAgentflow := func(mode lineSourceMode, src lineSource) error {
 		runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 		defer cancel()
 		if err := refreshProjectContext(runCtx, stderr, sess); err != nil {
 			return err
 		}
+		stop, err := beginWork(mode)
+		defer stop()
+		if err != nil {
+			return err
+		}
+		turnStarted = true
 		if f.goalSet {
 			return runAgentflowAuthor(runCtx, src, stdout, stderr, interrupts, sess, f, root)
 		}
@@ -2362,26 +2434,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// can actually happen, so the modes that never read stdin open no reader.
 	//
 	// Auto-indexing is orthogonal to input and every branch must start it when
-	// enabled: shouldStartAutoIndex excludes only -p and -goal, so -plan wants
-	// the background refresh without wanting a reader. Only the REPL has to
-	// bind the idle display first, which is why it starts the job itself rather
-	// than here. Keeping the guarded call in all three branches makes that
+	// enabled (through beginWork): shouldStartAutoIndex excludes only -p and
+	// -goal, so -plan wants the background refresh without wanting a reader.
+	// Only the REPL has to bind the idle display first, which is why it begins
+	// work inside its source. Keeping the call in all three branches makes that
 	// invariant structural -- a branch that forgets it leaves the retrieve
-	// wrapper on its warming message for the whole run while the startup banner
+	// wrapper on its warming message for the whole run while the startup view
 	// has already announced a refresh that never starts.
 	switch lineSourceModeFor(f) {
 	case sourceAnswerOnly:
 		// Interactive -goal reads only the plan-lock approval: a source, but
 		// no idle display and no history.
-		if startAutoIndex != nil {
-			stopAutoIndex := startAutoIndex()
-			defer stopAutoIndex()
-			if hooks.afterAutoIndexStart != nil {
-				if err := hooks.afterAutoIndexStart(sourceAnswerOnly, retrieve, feedbackSvc); err != nil {
-					return err
-				}
-			}
-		}
 		return withLineSource(newInput(inputConfig{
 			Stdin:       stdin,
 			Stdout:      stdout,
@@ -2391,32 +2454,24 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			Root:        root,
 			OnInterrupt: onInterrupt,
 		}), func(src lineSource) error {
-			turnStarted = true
-			return invokeAgentflow(src)
+			return runAgentflow(sourceAnswerOnly, src)
 		})
 	case sourceNone:
-		if startAutoIndex != nil {
-			stopAutoIndex := startAutoIndex()
-			defer stopAutoIndex()
-			if hooks.afterAutoIndexStart != nil {
-				if err := hooks.afterAutoIndexStart(sourceNone, retrieve, feedbackSvc); err != nil {
-					return err
-				}
-			}
+		if f.goalSet || f.planPath != "" {
+			return runAgentflow(sourceNone, nil)
 		}
-		if f.goalSet {
-			turnStarted = true
-			return invokeAgentflow(nil)
-		}
-		if f.planPath != "" {
-			turnStarted = true
-			return invokeAgentflow(nil)
+		// runOneShot refreshes project context itself, after the view.
+		stop, err := beginWork(sourceNone)
+		defer stop()
+		if err != nil {
+			return err
 		}
 		turnStarted = true
 		return runOneShot(ctx, stdout, stderr, interrupts, sess, f.prompt)
 	}
 
-	loadRecipes(stderr, sess)
+	view.collisions = loadRecipes(stderr, sess)
+	sess.collisions = view.collisions
 
 	// /edit is wired regardless of -no-editor: the flag disables the inline
 	// line editor, not external composition. Availability is still gated on
@@ -2425,8 +2480,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if derr != nil {
 		// Reported, not discarded. Leaving goalEditor nil rendered "/edit
 		// requires an interactive terminal", which sends a user with a HOME-less
-		// environment hunting a terminal problem that does not exist.
-		_, _ = fmt.Fprintf(stderr, "golem: /edit unavailable: %v\n", derr)
+		// environment hunting a terminal problem that does not exist. The
+		// error's own text names nothing the repair needs.
+		view.problems = append(view.problems, editUnavailableProblem())
 	} else {
 		sess.goalEditor = &ttyGoalEditor{
 			stdin: stdin, stdout: stdout, stderr: stderr,
@@ -2467,16 +2523,14 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			// and signal.Stop cannot render through a closed source.
 			defer sess.control.setIdleDisplay(nil)
 		}
-		if startAutoIndex != nil {
-			stopAutoIndex := startAutoIndex()
-			// Cancels and joins the writer before withLineSource closes the
-			// source, so no notice can reach a closed source.
-			defer stopAutoIndex()
-			if hooks.afterAutoIndexStart != nil {
-				if err := hooks.afterAutoIndexStart(sourceREPL, retrieve, feedbackSvc); err != nil {
-					return err
-				}
-			}
+		// After the recipe, editor and source setup, so their output lands
+		// above the view. stop cancels and joins the auto-index writer before
+		// withLineSource closes the source, so no notice can reach a closed
+		// source.
+		stop, err := beginWork(sourceREPL)
+		defer stop()
+		if err != nil {
+			return err
 		}
 		turnStarted = true
 		return runREPL(replCtx, src, stdout, interrupts, sess)

@@ -639,19 +639,19 @@ func TestResolveBackend_IgnoredOverrideWarningNamesTheActiveUseCase(t *testing.T
 	}
 }
 
+// #857: the backend line is the first -v detail (workspace became a golem
+// row, and the first headless detail ahead of these), never a batch line.
 func TestStartupNotices_BackendLine(t *testing.T) {
-	lines := startupNotices(startupInfo{
-		workspace:   "/w",
+	info := startupInfo{
 		backendLine: "openai-compat backend: resolved to http://127.0.0.1:8083 (configured http://127.0.0.1:8080 did not serve \"gemma4:31b\")",
-	})
-	if len(lines) < 2 {
-		t.Fatalf("lines = %v", lines)
+		memoryLine:  "memory: enabled",
 	}
-	if lines[0] != "workspace: /w" {
-		t.Fatalf("lines[0] = %q", lines[0])
+	lines := startupFixedDetails(info)
+	if len(lines) != 2 || !strings.Contains(lines[0], "openai-compat backend: resolved to") {
+		t.Fatalf("details = %q, want the backend line first", lines)
 	}
-	if !strings.Contains(lines[1], "openai-compat backend: resolved to") {
-		t.Fatalf("lines[1] = %q, want the backend line directly after workspace", lines[1])
+	if batch := startupNotices(info); len(batch) != 0 {
+		t.Fatalf("batch = %q, want the backend line only in the details", batch)
 	}
 }
 

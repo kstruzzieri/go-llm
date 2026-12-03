@@ -24,6 +24,77 @@ type inputCeilingResolution struct {
 	ceiling      int
 	source       inputCeilingSource
 	fallbackFrom string // the chain entries that put the safe default in, comma-separated
+	// The safe fallback's cause: why the default binds, the entries that put
+	// it in (unjoined), and whether -output-reserve was passed.
+	fallbackReason    fallbackReason
+	fallbackSelectors []string // resolved models without a usable window
+	failedLookups     []string // selectors whose profiles could not be read
+	explicitReserve   bool
+}
+
+// fallbackReason is why a safe-fallback ceiling binds.
+type fallbackReason uint8
+
+const (
+	fallbackNamed     fallbackReason = iota // configured entries have unknown windows
+	fallbackRecommend                       // recommendation candidates have unknown windows
+	fallbackReserve                         // the output reserve consumes every known window
+)
+
+// problem is the startup needs-attention entry for a safe-fallback ceiling,
+// its repair named from rf.
+func (r inputCeilingResolution) problem(rf repairFacts) attentionEntry {
+	head := fmt.Sprintf("the input ceiling fell back to %d tokens: ", r.ceiling)
+	e := attentionEntry{
+		consequence: "Golem starts with the smaller ceiling. Goals are refused if no eligible model has a usable context window.",
+		fix:         parts("choose a model with a known context window, or configure a role with ", keep("context_window"), " and select it"),
+	}
+	switch {
+	case r.fallbackReason == fallbackRecommend:
+		e.headline = parts(head + "the recommended models' context sizes are unknown")
+	case r.fallbackReason == fallbackReserve:
+		// Raising -input-ceiling cannot make these models routable.
+		e.headline = parts(head + "the output reserve uses every model's whole context window")
+		e.consequence = "Golem starts, but goals on this route are refused until the reserve or the models change."
+		e.fix = parts("use models with larger context windows, or set a smaller ", keep("-output-reserve"))
+		if r.explicitReserve {
+			e.fix = parts("lower ", keep("-output-reserve"), ", or use models with larger context windows")
+		}
+	case len(r.fallbackSelectors) == 0 && len(r.failedLookups) == 0:
+		e.headline = parts(head + "model context metadata unavailable")
+	default:
+		e.headline = parts(head)
+		if len(r.fallbackSelectors) > 0 {
+			sels := selectorParts(r.fallbackSelectors)
+			e.headline = parts(e.headline, "model context metadata unavailable for ", sels)
+			if rf.edits() {
+				e.fix = parts(`set "context_window" for `, sels, " in ", cleanPart(rf.configPath))
+			}
+		}
+		if len(r.failedLookups) > 0 {
+			sels := selectorParts(r.failedLookups)
+			if len(r.fallbackSelectors) > 0 {
+				e.headline = parts(e.headline, ", and ")
+				e.fix = parts(e.fix, ", and ")
+			} else {
+				e.fix = nil
+			}
+			e.headline = parts(e.headline, "the context size could not be read because the model lookup failed for ", sels)
+			e.fix = parts(e.fix, "fix the model lookup for ", sels, ", then restart golem")
+		}
+	}
+	return e
+}
+
+func selectorParts(selectors []string) []textPart {
+	var out []textPart
+	for i, s := range selectors {
+		if i > 0 {
+			out = append(out, plain(", "))
+		}
+		out = append(out, field(s))
+	}
+	return out
 }
 
 type toolCallExplainer interface {
@@ -66,10 +137,17 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 	ceiling := 0
 	knownMin := 0 // smallest window with real metadata; 0 when none
 	usedFallback := false
-	var fallbackFrom []string
+	reserveConsumed := false // a known window the output reserve used up
+	var fallbackFrom, missingWindows, failedLookups []string
+	appendName := func(names []string, name string) []string {
+		if slices.Contains(names, name) {
+			return names
+		}
+		return append(names, name)
+	}
 	// entry names the chain entry in the line when it falls back; "" when
 	// no single entry is to blame.
-	add := func(profile *provider.ModelProfile, entry string) {
+	add := func(profile *provider.ModelProfile, entry string, lookupErr error) {
 		window := agent.DefaultInputCeiling
 		eff := 0
 		if profile != nil {
@@ -98,6 +176,7 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 				// admitted, so routing always serves from other chain entries.
 				// Letting it set the chain minimum would crush the ceiling for
 				// the models that actually carry the session.
+				reserveConsumed = true
 				return
 			}
 			if outputReserve <= 0 {
@@ -108,8 +187,17 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 			}
 		} else {
 			usedFallback = true
-			if entry != "" && !slices.Contains(fallbackFrom, entry) {
-				fallbackFrom = append(fallbackFrom, entry)
+			if entry != "" {
+				fallbackFrom = appendName(fallbackFrom, entry)
+				if profile == nil {
+					var detail *provider.ModelDetailError
+					if errors.As(lookupErr, &detail) && detail.Key.Provider != "" {
+						entry = detail.Key.String()
+					}
+					failedLookups = appendName(failedLookups, entry)
+				} else {
+					missingWindows = appendName(missingWindows, entry)
+				}
 			}
 		}
 		if ceiling == 0 || window < ceiling {
@@ -150,7 +238,7 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 	}
 
 	if reg == nil {
-		add(nil, "")
+		add(nil, "", nil)
 	} else if len(chain) == 0 {
 		requiredCaps := agent.ModelCallCapabilities(true)
 		if canResolveToolCall {
@@ -158,13 +246,13 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 		}
 		profiles, err := reg.Recommend(ctx, provider.RecommendOpts{RequiredCaps: requiredCaps})
 		if err != nil || len(profiles) == 0 {
-			add(nil, "")
+			add(nil, "", nil)
 		} else {
 			for _, profile := range profiles {
 				if eligible(profile) {
 					// No configured entry to name: the recommendation is
 					// unbounded and not the user's to fix.
-					add(profile, "")
+					add(profile, "", nil)
 				}
 			}
 		}
@@ -187,7 +275,7 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 				// Any other lookup error keeps the safe default below, since
 				// an unreachable provider may come back mid-session.
 			case err != nil || len(profiles) == 0:
-				add(nil, selector)
+				add(nil, selector, err)
 			default:
 				for _, profile := range profiles {
 					if !eligible(profile) {
@@ -197,20 +285,30 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 					if profile != nil {
 						entry = profile.Key.String()
 					}
-					add(profile, entry)
+					add(profile, entry, nil)
 				}
 			}
 		}
 	}
-	if ceiling == 0 {
-		add(nil, "")
+	nothingAdmitted := ceiling == 0
+	if nothingAdmitted {
+		add(nil, "", nil)
 	}
 
 	// The safe default is the reason only when it binds: a known window at
 	// or below it sets the ceiling whatever the other entries do, and naming
 	// them would point at a fix that cannot raise the budget.
 	if usedFallback && (knownMin == 0 || knownMin > agent.DefaultInputCeiling) {
-		return inputCeilingResolution{ceiling: ceiling, source: inputCeilingSafeFallback, fallbackFrom: strings.Join(fallbackFrom, ", ")}
+		res := inputCeilingResolution{ceiling: ceiling, source: inputCeilingSafeFallback, fallbackFrom: strings.Join(fallbackFrom, ", "),
+			fallbackSelectors: missingWindows, failedLookups: failedLookups, explicitReserve: outputReserve > 0}
+		switch {
+		case len(fallbackFrom) > 0: // named entries are the fix, whatever else applies
+		case nothingAdmitted && reserveConsumed:
+			res.fallbackReason = fallbackReserve
+		case len(chain) == 0:
+			res.fallbackReason = fallbackRecommend
+		}
+		return res
 	}
 	return inputCeilingResolution{ceiling: ceiling, source: inputCeilingChainMinimum}
 }

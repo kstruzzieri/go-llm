@@ -22,6 +22,7 @@ import (
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
@@ -55,6 +56,36 @@ type replSession struct {
 	root          string
 	stdinTerminal bool // real stdin is a TTY; required for live privilege expansion
 	sysInputs     systemInputs
+
+	// Live sources of the startup view's notes (#857), set at startup:
+	// undoPending is the interrupted-undo checkpoint count (negative when it
+	// may exist but is unknown); summarizeModel and summarizePriced are
+	// summarizeNoticeInputs' summarize head and price. routes are the
+	// session's planned routes: the startup network plan's, with the active
+	// and dispatch slots replaced at each published /model set.
+	undoPending     int
+	summarizeModel  string
+	summarizePriced bool
+	routes          []providerbootstrap.PlannedRoute
+
+	// What /status reads beside the live state (#857). startup is the facts
+	// startup recorded. retrieval is the mounted retrieve wrapper, nil when
+	// none is mounted; retrievalExplicit is set when retrieval was attempted
+	// from an explicit -rag-db, whether or not it opened. activeRoute and
+	// dispatchRoute are routes' slots for the active route and its
+	// parent-following dispatch route (-1 when absent), which /model set
+	// replaces at publication. collisions are the recipes named like built-in
+	// commands, replaced by a /recipes reload whose discovery succeeds.
+	startup                    *startupView
+	retrieval                  *readyRetrieve
+	retrievalExplicit          bool
+	activeRoute, dispatchRoute int
+	collisions                 []recipeCollision
+	// noticeStyle is stderr's style, stored by the startup view when it
+	// prints, so the late-mount commands notice (sess.notice writes to stderr)
+	// is emphasized as the startup view's is. Zero (plain) until then.
+	noticeStyle consoleStyle
+
 	// Observed evidence is separate from the last successful publication so a
 	// failed removal remains pending even after the new evidence is observed.
 	projectContext         *projectContextState
@@ -881,6 +912,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleConsult(ctx, out, sess, line)
 	case "/model":
 		handleModel(ctx, out, sess, fields)
+	case "/status":
+		handleStatus(out, sess)
 	case "/undo":
 		if sess.journal == nil {
 			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
@@ -901,6 +934,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			return "", false
 		}
 		sess.journal.undo(ctx, out, n)
+		// The interrupted-undo note reads this count; -1 says one may exist.
+		// Counted even when the undo was interrupted, since that is when an
+		// undoing group is most likely.
+		if c, err := sess.journal.store.countState(context.WithoutCancel(ctx), checkpointUndoing); err != nil {
+			sess.undoPending = -1
+		} else {
+			sess.undoPending = c
+		}
 	case "/checkpoints":
 		if sess.journal == nil {
 			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
@@ -1196,6 +1237,7 @@ func strictExposure(ctx context.Context, sess *replSession) (line string, suspen
 
 const golemHelp = `commands:
   /help          show this help
+  /status        show destinations, guards, permissions and the model chain
   /recipes [reload]
                  list recipe commands or reload the user command directory
   /tools         list registered tools and their effect class

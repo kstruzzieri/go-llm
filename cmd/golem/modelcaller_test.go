@@ -412,12 +412,11 @@ func TestGolemPreflight_ServerErrorFirstEntryThenNextRunChecksSecond(t *testing.
 	if a, b := srv.checksOf("a"), srv.checksOf("b"); a != 1 || b != 1 {
 		t.Fatalf("after the second run checks a=%d b=%d; want 1 and 1", a, b)
 	}
-	hinted := false
-	for _, l := range lines(stderr, `"lc/a"`) {
-		hinted = hinted || strings.Contains(l, "golem models -probe-all")
-	}
-	if !hinted {
-		t.Fatalf("no line for \"lc/a\" names golem models -probe-all\nstderr:\n%s", stderr)
+	// #857: a's outcome is a counted entry (the run stops before the
+	// transition, so the failure flush prints it), its repair the pointer.
+	if entry := flat(attentionOf(stderr)); !strings.Contains(entry, "1 lc/a (primary) is not confirmed to call tools") ||
+		!strings.Contains(entry, "or have golem test it: golem models -probe-all") {
+		t.Fatalf("no entry for lc/a names golem models -probe-all\nstderr:\n%s", stderr)
 	}
 }
 
@@ -596,8 +595,10 @@ func TestGolemNoCapProbe_AttachesNoLog(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stderr, err := autoRun(t, e, []string{"-no-cap-probe"}, stopWhenReady)
-	if !errors.Is(err, errAutoReady) {
+	// #857: the ceiling is a -v detail drawn at the transition, so this run
+	// goes on to the REPL's scripted EOF.
+	stderr, err := autoRun(t, e, []string{"-no-cap-probe", "-v"}, func(*replSession) error { return nil })
+	if err != nil {
 		t.Fatalf("-no-cap-probe: run = %v\nstderr:\n%s", err, stderr)
 	}
 	if !strings.Contains(stderr, "input ceiling: 22528 tokens (chain minimum)") {

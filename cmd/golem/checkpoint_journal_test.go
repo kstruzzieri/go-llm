@@ -371,6 +371,9 @@ func TestCheckpointMarkRestoredHardeningFailureLatches(t *testing.T) {
 	if j.restoreGroups(ctx, &out, []checkpointGroup{group}) {
 		t.Fatal("restoreFile reported success despite hardening failure")
 	}
+	if !strings.HasPrefix(out.String(), "undid a.txt\nundo failed for a.txt: ") || strings.Count(out.String(), "undid a.txt\n") != 1 {
+		t.Errorf("committed file receipt missing before failure: %q", out.String())
+	}
 	if got, ok := readWorkspace(t, root, "a.txt"); !ok || string(got) != "A0\n" {
 		t.Fatalf("a.txt = %q,%v, want restored A0", got, ok)
 	}
@@ -415,14 +418,52 @@ func TestCheckpointDeleteRestoredHardeningFailureLatches(t *testing.T) {
 	if j.restoreGroups(ctx, &out, groups) {
 		t.Fatal("restoreGroups reported success despite hardening failure")
 	}
-	if !strings.Contains(out.String(), "undo failed") {
-		t.Fatalf("output = %q, want undo failure", out.String())
+	if !strings.HasPrefix(out.String(), "undid checkpoint: turn [receipts verified]\nundo failed: ") {
+		t.Errorf("committed group receipt missing before failure: %q", out.String())
 	}
 	if ids := listIDs(t, j.store); len(ids) != 0 {
 		t.Fatalf("delete did not commit before hardening failed: %v", ids)
 	}
 	if err := j.beginTurn(context.Background(), "next", func() {}); err == nil {
 		t.Fatal("post-delete hardening failure must latch")
+	}
+}
+
+func TestCheckpointResumeReceiptsOnHardeningFailure(t *testing.T) {
+	for _, reconciled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("completed-inverse=%t", reconciled), func(t *testing.T) {
+			j, tools, root := newJournalFixture(t)
+			beginTestTurn(t, j, "turn")
+			if res := applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "x"}); res.IsError {
+				t.Fatal(res.Content)
+			}
+			mustSealTurn(t, j)
+			ctx := t.Context()
+			groups, err := j.store.newestCompleted(ctx, 1)
+			if err != nil || len(groups) != 1 {
+				t.Fatalf("completed groups: %v, %v", groups, err)
+			}
+			if err := j.store.markUndoing(ctx, []int64{groups[0].id}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(root, "a.txt")); err != nil {
+				t.Fatal(err)
+			}
+			want := "undo target reached; no applied receipt\nundid a.txt\n"
+			if reconciled {
+				f := groups[0].files[0]
+				if err := j.store.testCommitInverse(ctx, f.id); err != nil {
+					t.Fatal(err)
+				}
+				checkpointSQL(t, j.store.db, `UPDATE checkpoint_files SET restored=0, inverse_mutation_id=NULL WHERE id=?`, f.id)
+				want = "undid a.txt (reconciled applied receipt)\n"
+			}
+			j.store.dbPath = t.TempDir()
+			out := runUndo(t, j, 1)
+			if !strings.HasPrefix(out, want+"undo failed for a.txt: ") || strings.Count(out, want) != 1 {
+				t.Errorf("committed undo receipt missing before failure: %q", out)
+			}
+		})
 	}
 }
 
@@ -554,7 +595,7 @@ func TestCheckpointRecoveryForwardWindows(t *testing.T) {
 	}
 
 	j := newTestCheckpointJournal(t, ws, s)
-	notice, err := j.recoverStartup(ctx)
+	notice, err := recoverJoined(ctx, j)
 	if err != nil {
 		t.Fatalf("recoverStartup: %v", err)
 	}
@@ -593,7 +634,7 @@ func TestCheckpointRecoveryDropsAllNeverLandedIntents(t *testing.T) {
 		t.Fatalf("prepare: %v", err)
 	}
 	j := newTestCheckpointJournal(t, ws, s)
-	notice, err := j.recoverStartup(ctx)
+	notice, err := recoverJoined(ctx, j)
 	if err != nil {
 		t.Fatalf("recoverStartup: %v", err)
 	}
@@ -627,7 +668,7 @@ func TestCheckpointRecoveryReadErrorFailsStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := newTestCheckpointJournal(t, ws, s)
-	if _, err := j.recoverStartup(ctx); err == nil {
+	if err := j.recoverStartup(ctx, nil); err == nil {
 		t.Fatal("recoverStartup must fail on an unclassifiable path")
 	}
 	// The row stays open for a later, informed decision.
@@ -648,7 +689,7 @@ func TestCheckpointRecoveryPathErrorIsControlSafe(t *testing.T) {
 		return &os.PathError{Op: "open", Path: rel, Err: os.ErrPermission}
 	})
 
-	_, err := j.recoverStartup(ctx)
+	err := j.recoverStartup(ctx, nil)
 	if err == nil {
 		t.Fatal("recoverStartup succeeded despite the path error")
 	}
@@ -1599,7 +1640,7 @@ func TestCheckpointRecoveryAuthenticatesBeforeProgress(t *testing.T) {
 			case "missing-reference":
 				checkpointSQL(t, j.store.db, `UPDATE checkpoint_files SET forward_mutation_id = NULL`)
 			}
-			if _, err := j.recoverStartup(context.Background()); err == nil {
+			if err := j.recoverStartup(context.Background(), nil); err == nil {
 				t.Fatal("untrusted checkpoint recovered")
 			}
 			groups, err := j.store.loadGroups(context.Background(), checkpointOpen, 0, false)

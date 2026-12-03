@@ -1,8 +1,13 @@
 package main
 
 import (
+	"os"
+	"slices"
 	"strconv"
 	"strings"
+
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	golemruntime "github.com/kstruzzieri/go-llm/golem"
 )
 
 // sgrGreenBold paints the "Fix:" label.
@@ -22,18 +27,20 @@ type textPart struct {
 func plain(s string) textPart { return textPart{s: s} }
 func keep(s string) textPart  { return textPart{s: s, keep: true} }
 
-// partsText is parts' text, joined as drawn on one line.
+// partsText is parts' text, joined as drawn on one line (a keepSpace draws
+// as a space).
 func partsText(parts []textPart) string {
 	var b strings.Builder
 	for _, p := range parts {
-		b.WriteString(p.s)
+		b.WriteString(strings.ReplaceAll(p.s, keepSpace, " "))
 	}
 	return b.String()
 }
 
 // wrapParts fills lines greedily to width columns, breaking only at spaces
 // outside keep parts. first prefixes line 1; cont is the space indentation
-// for later lines. Indentation shrinks when a token needs those columns.
+// for later lines, where a token starts without its own leading spaces.
+// Indentation shrinks when a token needs those columns.
 // A token wider than the line stands alone. A width of 0 or less never breaks.
 func wrapParts(parts []textPart, width int, first, cont string) []string {
 	// A recipe's lead can contain a long role name. Wrap that label too.
@@ -69,6 +76,10 @@ func wrapParts(parts []textPart, width int, first, cont string) []string {
 			} else if label := strings.TrimRight(first, " "); label != "" {
 				lines = append(lines, label)
 			}
+			// A keep part's leading space only separates it from the token
+			// before; a token that starts a line starts at the indent.
+			tok = strings.TrimLeft(tok, " ")
+			wordCols = displayCols(tok)
 			line.Reset()
 			cols = min(len(cont), max(0, width-wordCols))
 			line.WriteString(cont[:cols])
@@ -111,36 +122,498 @@ func renderCommandResponse(style consoleStyle, lead, summary string, entries []a
 		out = append(out, wrapParts([]textPart{plain(lead + summary)}, style.width, "", base)...)
 	}
 	for i, e := range entries {
-		first, ind, num := lead, base, ""
 		switch {
 		case numbered:
-			num = strconv.Itoa(i + 1)
-			first = base + num + "  "
-			ind = base + strings.Repeat(" ", len(num)+2)
+			out = append(out, numberedEntry(style, e, verbose, base, strconv.Itoa(i+1), "  ")...)
 		case alwaysSummary:
-			first = base
-		}
-		hl := wrapParts(e.headline, style.width, first, ind)
-		if num != "" { // paint the number after wrapping, so colour never counts as width
-			hl[0] = base + style.paint(sgrYellowBold, num) + hl[0][len(base)+len(num):]
-		}
-		out = append(out, hl...)
-		if e.reason != "" {
-			out = append(out, wrapParts([]textPart{plain(e.reason)}, style.width, ind, ind)...)
-		}
-		if e.consequence != "" {
-			out = append(out, wrapParts([]textPart{plain(e.consequence)}, style.width, ind, ind)...)
-		}
-		if len(e.fix) > 0 {
-			fx := wrapParts(e.fix, style.width, ind+"Fix: ", ind+"     ")
-			fx[0] = ind + style.paint(sgrGreenBold, "Fix:") + fx[0][len(ind)+4:]
-			out = append(out, fx...)
-		}
-		if verbose && e.detail != "" {
-			for _, l := range wrapParts([]textPart{plain(e.detail)}, style.width, ind+"Detail: ", ind+"        ") {
-				out = append(out, style.paint(sgrDim, l))
-			}
+			out = append(out, renderEntryBody(style, e, verbose, base, base)...)
+		default:
+			out = append(out, renderEntryBody(style, e, verbose, lead, base)...)
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// renderEntryBody draws one entry: its headline after first, then its reason,
+// consequence, Fix: and (when verbose) Detail: lines at the continuation
+// indent ind, each wrapped at style.width.
+func renderEntryBody(style consoleStyle, e attentionEntry, verbose bool, first, ind string) []string {
+	out := wrapParts(e.headline, style.width, first, ind)
+	if e.reason != "" {
+		out = append(out, wrapParts([]textPart{plain(e.reason)}, style.width, ind, ind)...)
+	}
+	if e.consequence != "" {
+		out = append(out, wrapParts([]textPart{plain(e.consequence)}, style.width, ind, ind)...)
+	}
+	if len(e.fix) > 0 {
+		fx := wrapParts(e.fix, style.width, ind+"Fix: ", ind+"     ")
+		fx[0] = ind + style.paint(sgrGreenBold, "Fix:") + fx[0][len(ind)+4:]
+		out = append(out, fx...)
+	}
+	if verbose && e.detail != "" {
+		for _, l := range wrapParts([]textPart{plain(e.detail)}, style.width, ind+"Detail: ", ind+"        ") {
+			out = append(out, style.paint(sgrDim, l))
+		}
+	}
+	return out
+}
+
+// numberedEntry draws e numbered: num at column len(base), the text after
+// gap, continuation lines under the text. The number is painted after
+// wrapping, so colour never counts as width.
+func numberedEntry(style consoleStyle, e attentionEntry, verbose bool, base, num, gap string) []string {
+	first := base + num + gap
+	lines := renderEntryBody(style, e, verbose, first, strings.Repeat(" ", len(first)))
+	lines[0] = base + style.paint(sgrYellowBold, num) + lines[0][len(base)+len(num):]
+	return lines
+}
+
+// startupView holds what startup decided for the golem section and the -v
+// details. Startup records it as it goes; transition prints it once.
+type startupView struct {
+	// fixedDetails are -v lines that cannot change after startup, in today's
+	// text with their untrusted fields cleaned.
+	fixedDetails []string
+	// startDetails are true at startup only (the session, retrieval and input
+	// ceiling as they started, and headless profile selection); /status never
+	// shows them.
+	startDetails []string
+	// agentflowNote is set in the REPL when the workspace holds AgentFlow state.
+	agentflowNote bool
+	// sessionState is "new session", "resumed session" or "persistence off".
+	sessionState string
+	// profileReason says how the profile was selected; "" in AgentFlow modes.
+	profileReason string
+	// printed is set by transition before it writes, so it never runs twice.
+	printed bool
+	// problems are the non-chain needs-attention entries, in recorded order.
+	problems []attentionEntry
+	// ceilingEntry is 1 + the index in problems of the safe-fallback input
+	// ceiling entry, 0 for none: /status draws the current selection's
+	// ceiling in that slot instead, or none.
+	ceilingEntry int
+	// chain and dispatch are the startup chain checks that passed: the agent
+	// chain's and the -dispatch-role chain's. A failed check is main's.
+	chain, dispatch []chainOutcome
+	// collisions are the startup recipes named like built-in commands.
+	collisions []recipeCollision
+}
+
+// attention is every startup problem, in attentionOrder's order.
+func (v *startupView) attention(rf repairFacts) []attentionEntry {
+	var ceiling *attentionEntry
+	if v.ceilingEntry > 0 {
+		ceiling = &v.problems[v.ceilingEntry-1]
+	}
+	return v.attentionOrder(rf, ceiling, v.chain, v.collisions)
+}
+
+// attentionOrder is the one needs-attention order, shared by startup and
+// /status so both number a problem the same: the non-chain problems in
+// recorded order with ceiling (nil for none) at the startup ceiling's slot,
+// or after them when startup had none; then chain's entries, the startup
+// dispatch chain's, and one per collision. Deferred chain entries are notes,
+// never problems, and so are the candidates a recommendation skipped before
+// one passed: the user configured no chain to fall short of (spec section 5);
+// -v still lists them.
+func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, chain []chainOutcome, collisions []recipeCollision) []attentionEntry {
+	out := slices.Clone(v.problems)
+	switch {
+	case v.ceilingEntry > 0 && ceiling != nil:
+		out[v.ceilingEntry-1] = *ceiling
+	case v.ceilingEntry > 0:
+		out = slices.Delete(out, v.ceilingEntry-1, v.ceilingEntry)
+	case ceiling != nil:
+		out = append(out, *ceiling)
+	}
+	out = append(out, outcomeEntries(groupOutcomes(configuredOutcomes(chain), rf, false), callerStartup, rf)...)
+	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
+	for _, c := range collisions {
+		out = append(out, c.problem())
+	}
+	return out
+}
+
+// configuredOutcomes are outs without a recommendation's: the candidates a
+// recommendation skipped are never problems (Task 3's ruling).
+func configuredOutcomes(outs []chainOutcome) []chainOutcome {
+	return slices.DeleteFunc(slices.Clone(outs), func(o chainOutcome) bool { return o.chain == chainRecommend })
+}
+
+// editUnavailableProblem is /edit with no data directory to keep its drafts.
+func editUnavailableProblem() attentionEntry {
+	return attentionEntry{
+		headline:    parts("/edit is unavailable"),
+		reason:      "golem could not find its data directory.",
+		consequence: "Golem works; /edit does not.",
+		fix:         parts("set HOME or XDG_DATA_HOME to an absolute path, then restart golem"),
+	}
+}
+
+// needAttention is the count title: "1 needs attention", "N need attention".
+func needAttention(n int) string {
+	if n == 1 {
+		return "1 needs attention"
+	}
+	return strconv.Itoa(n) + " need attention"
+}
+
+// renderNeedsAttention is the REPL's needs-attention section (spec section
+// 6): a yellow bold title in the rule, then each entry numbered, the number at
+// column 0 and the text and its continuations at column 3. No entries give
+// "". There is no trailing newline.
+func renderNeedsAttention(style consoleStyle, entries []attentionEntry, verbose bool, subtitle string) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	out := []string{style.ruleSGR(sgrYellowBold, needAttention(len(entries)), subtitle)}
+	for i, e := range entries {
+		num := strconv.Itoa(i + 1)
+		out = append(out, numberedEntry(style, e, verbose, "", num, strings.Repeat(" ", max(1, 3-len(num))))...)
+	}
+	return strings.Join(out, "\n")
+}
+
+// renderHeadlessAttention is a headless run's needs-attention block: "golem:"
+// and the count, then every entry numbered, a lone one too, the number at
+// column 3. No entries give "". There is no trailing newline.
+func renderHeadlessAttention(style consoleStyle, entries []attentionEntry, verbose bool) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	out := []string{"golem: " + needAttention(len(entries))}
+	for i, e := range entries {
+		out = append(out, numberedEntry(style, e, verbose, "   ", strconv.Itoa(i+1), "  ")...)
+	}
+	return strings.Join(out, "\n")
+}
+
+// attentionBlock is the mode's needs-attention block; "" for none.
+func (v *startupView) attentionBlock(style consoleStyle, rf repairFacts, f flags) string {
+	if isREPLMode(f) {
+		return renderNeedsAttention(style, v.attention(rf), f.verbose, "")
+	}
+	return renderHeadlessAttention(style, v.attention(rf), f.verbose)
+}
+
+// flush is the failure path's view: when setup fails before the transition,
+// the problems recorded so far print once, without the golem section, so the
+// fatal line that follows is not the only thing the user learns. facts gives
+// the repair facts, nil before bundle bootstrap. Best-effort, as transition.
+func (v *startupView) flush(stderr *os.File, spacer *blockSpacer, facts func() repairFacts, f flags) {
+	if v.printed {
+		return
+	}
+	var rf repairFacts
+	if facts != nil {
+		rf = facts()
+	}
+	block := v.attentionBlock(styleFor(stderr, f.noColor), rf, f)
+	if block == "" {
+		return
+	}
+	v.printed = true
+	_ = spacer.writeBlock(stderr, block+"\n")
+}
+
+// chainLines are the -v model chain: each startup check under its heading.
+func (v *startupView) chainLines(sess *replSession) []string {
+	return chainLines(sess.selection, v.chain, v.dispatch, "at startup")
+}
+
+// chainLines lists chain, the agent chain's check, headed by when it ran,
+// then dispatch, the startup -dispatch-role check. Recommendation mode with no
+// outcomes (no resolver) says a candidate was found, never which one serves.
+func chainLines(sel modelSelection, chain, dispatch []chainOutcome, when string) []string {
+	var out []string
+	if len(chain) > 0 || sel.useRecommend {
+		out = append(out, "tool-capability check "+when)
+		if len(chain) == 0 {
+			out = append(out, "  model recommendation (use case: "+displayField(sel.useCase)+"): a candidate was found; its tool calls were not checked at startup")
+		}
+		for _, o := range chain {
+			out = append(out, outcomeChainLine(o))
+		}
+	}
+	if len(dispatch) > 0 {
+		out = append(out, "tool-capability check at startup (dispatch)")
+		for _, o := range dispatch {
+			out = append(out, outcomeChainLine(o))
+		}
+	}
+	return out
+}
+
+// golemRow is one labeled row of the golem section.
+type golemRow struct {
+	label     string
+	value     []textPart
+	emphasize bool
+}
+
+// renderGolemSection draws the golem section: its rule, then one line per
+// row with the label padded to 9 columns plus 2 spaces and the value wrapped
+// under it. Labels are cyan; an emphasized value is yellow bold. Color is
+// added after wrapping. There is no trailing newline.
+func renderGolemSection(style consoleStyle, rows []golemRow) string {
+	const labelCols = 9
+	cont := strings.Repeat(" ", labelCols+2)
+	out := []string{style.rule("golem", "")}
+	for _, r := range rows {
+		first := r.label + strings.Repeat(" ", max(0, labelCols-displayCols(r.label))) + "  "
+		for i, l := range wrapParts(r.value, style.width, first, cont) {
+			lead := ""
+			if rest, ok := strings.CutPrefix(l, r.label); i == 0 && ok {
+				lead, l = style.paint(sgrCyan, r.label), rest
+			}
+			if body := strings.TrimLeft(l, " "); r.emphasize && body != "" {
+				l = l[:len(l)-len(body)] + style.paint(sgrYellowBold, body)
+			}
+			out = append(out, lead+l)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// golemRows builds the golem section's rows from the session's current state.
+// replTerminal is whether the REPL's stdin is a terminal, which /allow-exec
+// requires.
+func golemRows(sess *replSession, v *startupView, replTerminal bool) []golemRow {
+	rows := []golemRow{
+		{label: "workspace", value: workspaceParts(sess.root, v.sessionState)},
+		{label: "primary", value: primaryParts(sess)},
+	}
+	if !agentflowMode(sess.selection.flags) {
+		text, emph := commandsRow(sess.runtime.EffectivePermissions(), replTerminal)
+		rows = append(rows,
+			golemRow{label: "commands", value: []textPart{plain(text)}, emphasize: emph},
+			golemRow{label: "profile", value: []textPart{plain(sess.profile.String() + " " + v.profileReason)}})
+	}
+	for _, n := range noteParts(sess, v, false) {
+		rows = append(rows, golemRow{label: "note", value: n})
+	}
+	return rows
+}
+
+// workspaceParts is the workspace row: the cleaned, ~-shortened root, kept
+// whole, then two spaces and the session state. wrapParts joins tokens with
+// one space, so the state's own part starts with the second (a keepSpace).
+func workspaceParts(root, state string) []textPart {
+	return []textPart{keep(displayField(shortHome(root))), plain(" "), keep(keepSpace + "(" + state + ")")}
+}
+
+// primaryParts is the primary row: the head of the active route with its
+// role, model, provider and locality, each name cleaned and kept whole. A
+// providerless bare head omits the provider; recommendation mode names its
+// use case.
+func primaryParts(sess *replSession) []textPart {
+	sel := sess.selection
+	if len(sel.chain) == 0 {
+		return []textPart{plain("model recommendation (use case: " + sel.useCase + ")")}
+	}
+	var parts []textPart
+	if sel.requestedKind == selectorRole && sel.requested != "" {
+		parts = append(parts, keep(displayField(sel.requested)), plain(" · "))
+	}
+	key, ok := parseSelector(sel.chain[0])
+	if !ok {
+		return append(parts, keep(displayField(sel.chain[0])))
+	}
+	parts = append(parts, keep(displayField(key.Model)), plain(" on "), keep(displayField(key.Provider)))
+	if local, known := sess.destAdmission.providerLocal(key.Provider); known {
+		where := " (remote)"
+		if local {
+			where = " (local)"
+		}
+		parts = append(parts, plain(where))
+	}
+	return parts
+}
+
+// commandsCan reports what can run commands: a mounted run_command or
+// start_command, and a post-write verifier that is armed (or a host one).
+func commandsCan(ep golemruntime.EffectivePermissions) (cmd, ver bool) {
+	for _, t := range ep.Tools {
+		cmd = cmd || t.Name == "run_command" || t.Name == "start_command"
+	}
+	return cmd, ep.Verification.State == "armed" || ep.Verification.State == "host-verifier"
+}
+
+// commandsRow is the commands disclosure: whether and where commands run.
+// emphasize is set for the host runtime, which runs commands unsandboxed.
+func commandsRow(ep golemruntime.EffectivePermissions, replTerminal bool) (text string, emphasize bool) {
+	if ep.Profile == golemruntime.ProfileInspect {
+		return "none (inspect profile)", false
+	}
+	cmd, ver := commandsCan(ep)
+	if !cmd && !ver {
+		if replTerminal {
+			return "none mounted (/allow-exec enables them)", false
+		}
+		return "none mounted", false
+	}
+	narrows := ep.StrictApproval && ep.Command.Network == "allowed"
+	switch agenttools.SandboxRuntime(ep.Command.Runtime) {
+	case agenttools.SandboxRuntimeSeatbelt:
+		text = "seatbelt sandbox · network " + ep.Command.Network
+		if narrows {
+			text += " · strict approval denies network to commands approved after exposure"
+		}
+	case agenttools.SandboxRuntimeBwrap:
+		text = "bwrap sandbox · network allowed"
+		if ep.Command.Network == "ip-denied" {
+			text = "bwrap sandbox · IP network denied (Unix sockets allowed)"
+		} else if narrows {
+			text += " · strict approval denies IP network to commands approved after exposure (Unix sockets allowed)"
+		}
+	default:
+		emphasize = true
+		text = "not sandboxed: commands run with your files and network"
+	}
+	if !cmd {
+		text = "post-write verifier only · " + text
+	}
+	return text, emphasize
+}
+
+// commandsLine is the commands disclosure as one "commands: " line, for the
+// headless view and the late-mount notices: the text is yellow bold when
+// commandsRow emphasizes it and style has color.
+func commandsLine(ep golemruntime.EffectivePermissions, replTerminal bool, style consoleStyle) string {
+	text, emph := commandsRow(ep, replTerminal)
+	if emph {
+		text = style.paint(sgrYellowBold, text)
+	}
+	return "commands: " + text
+}
+
+// noteParts is liveNotes as wrap parts, so a model name or a copyable command
+// stays whole in a golem row.
+func noteParts(sess *replSession, v *startupView, headless bool) [][]textPart {
+	var notes [][]textPart
+	if v.agentflowNote {
+		notes = append(notes, []textPart{plain("agentflow state detected: inspect with "), keep("-agentflow-status"),
+			plain("; resume with "), keep("-agentflow-resume -plan <plan>")})
+	}
+	switch {
+	case sess.undoPending > 0 && headless:
+		notes = append(notes, []textPart{plain("an interrupted undo exists; run golem interactively with -allow-write and use /undo")})
+	case sess.undoPending > 0:
+		notes = append(notes, []textPart{plain("an interrupted undo exists (" + strconv.Itoa(sess.undoPending) + " checkpoint(s)); /undo resumes it")})
+	case sess.undoPending < 0:
+		notes = append(notes, []textPart{plain("an interrupted undo may exist; /undo resumes it")})
+	}
+	// summarizeNoticeInputs' rule, against the current chain head.
+	if chain := sess.selection.chain; sess.summarizeModel != "" && len(chain) > 0 && chain[0] == sess.summarizeModel && sess.summarizePriced {
+		notes = append(notes, []textPart{plain("summarize uses the same model as chat ("), keep(displayField(sess.summarizeModel)),
+			plain("); set defaults.summarize to a cheaper model to lower compression cost")})
+	}
+	// A deferred chain entry has nothing to fix yet (Decision 2), worded as
+	// renderSwitchOutcomes words it. Grouping reads no repair fact for it.
+	// The agent chain's are the selection's last check, so the transition and
+	// /status read one source.
+	for _, g := range groupOutcomes(slices.Concat(sess.selection.checkOutcomes, v.dispatch), repairFacts{}, true) {
+		if g[0].cause == outcomeDeferred {
+			notes = append(notes, outcomeEntry(g, callerStartup, repairFacts{}).headline)
+		}
+	}
+	return notes
+}
+
+// liveNotes are the notes: pending state with nothing to fix, worded for the
+// mode (headless runs get no REPL-only advice).
+func liveNotes(sess *replSession, v *startupView, headless bool) []string {
+	var out []string
+	for _, n := range noteParts(sess, v, headless) {
+		out = append(out, partsText(n))
+	}
+	return out
+}
+
+// liveDetails are the -v details derived from the session's current state:
+// a parent-following dispatch, recommendation mode, when
+// includeEmptyProjectContext a project-context discovery that found no
+// documents (never inferred from an error or an unapproved context), and the
+// Git snapshot.
+func liveDetails(sess *replSession, includeEmptyProjectContext bool) []string {
+	var out []string
+	sel := sess.selection
+	if sel.followsParentDispatch() {
+		out = append(out, startupDispatchLine(sel.chain))
+	}
+	if sel.useRecommend {
+		out = append(out, recommendNotice(sel.useCase))
+	}
+	// Project context first, then Git, as the prompt composes them.
+	if s := sess.projectContext; includeEmptyProjectContext && s != nil && !s.disabled && !s.unavailable && len(s.docs) == 0 {
+		out = append(out, "project context: no documents")
+	}
+	if g := sess.gitSnapshot; g.Absence == gitContextPresent && g.Block != "" {
+		out = append(out, "git context: "+gitContextNotice(g.State))
+	}
+	return out
+}
+
+// renderDetails draws the -v details: the rule, each line unwrapped, then the
+// chain lines. There is no trailing newline.
+func renderDetails(style consoleStyle, lines []string, chain []string) string {
+	return strings.Join(slices.Concat([]string{style.rule("details", "")}, lines, chain), "\n")
+}
+
+// details is every -v detail line of this run, in order: fixed, live, then
+// start details, then the permissions line outside AgentFlow modes.
+func (v *startupView) details(sess *replSession, f flags) []string {
+	d := slices.Concat(v.fixedDetails, liveDetails(sess, true), v.startDetails)
+	if !agentflowMode(f) {
+		d = append(d, renderPermissions(sess.runtime.EffectivePermissions()))
+	}
+	return d
+}
+
+// transition prints the startup view once, at the mode's switch from setup to
+// work. The REPL gets the golem section, the -v details, needs attention, the
+// /status hint, then a separator before the prompt; a headless run gets the
+// commands disclosure and notes, the -v details, then needs attention. rf names the
+// repairs. It marks itself printed first and writes best-effort: a failed
+// write changes nothing else. It stores stderr's style on sess for the
+// late-mount commands notice.
+func (v *startupView) transition(stderr *os.File, spacer *blockSpacer, sess *replSession, f flags, rf repairFacts) {
+	if v.printed {
+		return
+	}
+	v.printed = true
+	style := styleFor(stderr, f.noColor)
+	sess.noticeStyle = style
+	attention := v.attentionBlock(style, rf, f)
+	if isREPLMode(f) {
+		_ = spacer.writeBlock(stderr, renderGolemSection(style, golemRows(sess, v, sess.stdinTerminal))+"\n")
+		if f.verbose {
+			_ = spacer.writeBlock(stderr, renderDetails(style, v.details(sess, f), v.chainLines(sess))+"\n")
+		}
+		if attention != "" {
+			_ = spacer.writeBlock(stderr, attention+"\n")
+		}
+		_ = spacer.writeBlock(stderr, renderHint(style)+"\n")
+		spacer.separate(stderr)
+		return
+	}
+	var lines []string
+	if ep := sess.runtime.EffectivePermissions(); !agentflowMode(f) {
+		if cmd, ver := commandsCan(ep); cmd || ver {
+			lines = append(lines, commandsLine(ep, false, style))
+		}
+	}
+	for _, n := range liveNotes(sess, v, true) {
+		lines = append(lines, "note: "+n)
+	}
+	if len(lines) > 0 {
+		_ = spacer.writeBlock(stderr, strings.Join(lines, "\n")+"\n")
+	}
+	if f.verbose {
+		details := append([]string{"workspace: " + displayField(sess.root)}, v.details(sess, f)...)
+		_ = spacer.writeBlock(stderr, renderDetails(style, details, v.chainLines(sess))+"\n")
+	}
+	if attention != "" {
+		_ = spacer.writeBlock(stderr, attention+"\n")
+	}
 }

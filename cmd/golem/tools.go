@@ -307,18 +307,19 @@ func buildExecMount(root string, sandbox agenttools.SandboxConfig, opts agenttoo
 // checkpoint journal that backs /undo and /checkpoints (#355), both bound to
 // one Workspace over root and the workspace's leased store. Built for
 // startup -allow-write, one-shot -allow-tool write_file/edit_file, and the
-// REPL's /allow-write (#372).
-func buildWriteTools(root string, store *checkpointStore, getenv func(string) string) ([]agent.Tool, *checkpointJournal, string, error) {
+// REPL's /allow-write (#372). emit receives the signing-identity receipt when
+// a key is created (nil is allowed).
+func buildWriteTools(root string, store *checkpointStore, getenv func(string) string, emit func(string)) ([]agent.Tool, *checkpointJournal, error) {
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("golem: build write tools: %w", err)
+		return nil, nil, fmt.Errorf("golem: build write tools: %w", err)
 	}
-	signer, verifier, notice, err := loadMutationSigning(context.Background(), getenv, root, store)
+	signer, verifier, err := loadMutationSigning(context.Background(), getenv, root, store, emit)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, err
 	}
 	journal := newCheckpointJournal(ws, store, signer, verifier)
-	return agenttools.NewMutatingTools(ws, journal), journal, notice, nil
+	return agenttools.NewMutatingTools(ws, journal), journal, nil
 }
 
 // buildTools returns golem's read-only tool set: the file tools

@@ -273,19 +273,22 @@ func validateProfile(f flags) error {
 // -profile wins (validateProfile already rejected bad values and conflicts);
 // AgentFlow modes are Trusted; otherwise a surviving legacy opt-in selects
 // Trusted and names itself in the returned notice, and nothing selects Inspect.
-// The notice is "" except for that legacy selection.
-func resolveProfile(f flags) (golemruntime.Profile, string) {
+// The notice is "" except for that legacy selection. reason is how the
+// profile was selected, for the golem section: "(-profile)", "(<flag>)" for
+// the opt-in, "(default)", or "" in AgentFlow modes, which make no profile
+// claim.
+func resolveProfile(f flags) (p golemruntime.Profile, notice, reason string) {
 	if f.profileSet {
 		p, _ := golemruntime.ParseProfile(f.profile)
-		return p, ""
+		return p, "", "(-profile)"
 	}
 	if agentflowMode(f) {
-		return golemruntime.ProfileTrusted, ""
+		return golemruntime.ProfileTrusted, "", ""
 	}
 	if opt := trustedOptIn(f); opt != "" {
-		return golemruntime.ProfileTrusted, "profile: trusted (selected by " + opt + ")"
+		return golemruntime.ProfileTrusted, "profile: trusted (selected by " + opt + ")", "(" + opt + ")"
 	}
-	return golemruntime.ProfileInspect, ""
+	return golemruntime.ProfileInspect, "", "(default)"
 }
 
 // applyProfileGates records the capability decision the profile and sandbox
@@ -316,16 +319,15 @@ func renderPermissions(ep golemruntime.EffectivePermissions) string {
 	// came without limits must still show its network policy.
 	if rt := agenttools.SandboxRuntime(ep.Command.Runtime); rt == agenttools.SandboxRuntimeSeatbelt || rt == agenttools.SandboxRuntimeBwrap {
 		line += " network=" + ep.Command.Network + " limits=" + strings.Join(ep.Command.Limits, "; ")
-		// The declared toolchain (#722), quoted like the approval preview and
-		// shown only when set, so earlier lines are unchanged.
+		// Quote each declared toolchain field before assembling the human notice.
 		if len(ep.Command.ReadOnlyRoots) > 0 {
-			line += " read-only-roots=" + previewValues(ep.Command.ReadOnlyRoots)
+			line += " read-only-roots=" + quotedFields(ep.Command.ReadOnlyRoots)
 		}
 		if ep.Command.DeveloperDirectory != "" {
-			line += " developer-dir=" + previewText(ep.Command.DeveloperDirectory)
+			line += " developer-dir=" + quotedField(ep.Command.DeveloperDirectory)
 		}
 		if len(ep.Command.Env) > 0 {
-			line += " env=" + previewValues(ep.Command.Env)
+			line += " env=" + quotedFields(ep.Command.Env)
 		}
 	}
 	scratch := "off"
@@ -340,4 +342,13 @@ func renderPermissions(ep golemruntime.EffectivePermissions) string {
 		line += "; restart with -profile trusted to enable retrieval, memory tools, writes or commands"
 	}
 	return line
+}
+
+// quotedFields formats the list-valued permissions fields.
+func quotedFields(values []string) string {
+	quoted := make([]string, len(values))
+	for i, value := range values {
+		quoted[i] = quotedField(value)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }

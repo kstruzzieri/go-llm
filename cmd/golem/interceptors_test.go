@@ -122,13 +122,17 @@ func TestStartupNotices_Interceptors(t *testing.T) {
 		want string
 	}{
 		{"full chain", interceptorsNotice(true, interceptorsFor(flags{interceptors: true}, testConfiguredBinding(t, func(string) bool { return false }))),
-			"workspace: /w\n" + fullNoticeLine},
+			fullNoticeLine},
 		{"guards only", interceptorsNotice(false, interceptorsFor(flags{}, nil)),
-			"workspace: /w\n" + guardsNoticeLine},
+			guardsNoticeLine},
 	} {
-		got := strings.Join(startupNotices(startupInfo{workspace: "/w", interceptorLine: tc.line}), "\n")
-		if got != tc.want {
-			t.Fatalf("%s: notices = %q, want %q", tc.name, got, tc.want)
+		// #857: the chain line is a -v detail, exactly as before.
+		info := startupInfo{interceptorLine: tc.line}
+		if got := strings.Join(startupFixedDetails(info), "\n"); got != tc.want {
+			t.Fatalf("%s: details = %q, want %q", tc.name, got, tc.want)
+		}
+		if got := startupNotices(info); len(got) != 0 {
+			t.Fatalf("%s: batch = %q, want none", tc.name, got)
 		}
 	}
 }
@@ -155,13 +159,18 @@ func TestRunWiresInterceptors(t *testing.T) {
 			t.Cleanup(server.Close)
 			stdin, stdout, stderr := runTestFiles(t)
 			errStop := errors.New("stop after wiring checks")
+			// #857: the chain line is a -v detail printed at the transition,
+			// so the run stops at the auto-index hook after it, not at
+			// session ready.
 			args := append([]string{
 				"-config", configPath, "-root", root, "-base-url", server.URL,
 				"-dispatch", "-dispatch-role", "agent", "-no-compress",
 				"-no-probe", "-no-cap-probe", "-no-session", "-no-memory",
-				"-no-rag", "-no-project-context", "-no-auto-index",
+				"-no-rag", "-no-project-context", "-no-auto-index", "-v",
 			}, tc.flag...)
 			err := run(args, stdin, stdout, stderr, runHooks{
+				startAutoIndex:      func() func() { return func() {} },
+				afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error { return errStop },
 				afterSessionReady: func(sess *replSession) error {
 					t.Run("parent", func(t *testing.T) {
 						res, err := sess.runtime.Run(t.Context(), golemruntime.Turn{RunID: "wiring-test", Message: goal}, sess.machine.sink())
@@ -214,7 +223,7 @@ func TestRunWiresInterceptors(t *testing.T) {
 							t.Errorf("dispatch Invoke(%q) = %s, want risk_score omitted", goal, out.Content)
 						}
 					})
-					return errStop
+					return nil
 				},
 			})
 			if !errors.Is(err, errStop) {
@@ -424,7 +433,7 @@ func TestRunOnce_ApprovalPromptShowsInterceptorRisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := openTestStore(t, root)
-	writeTools, journal, _, err := buildWriteTools(root, store, testStoreGetenv(store))
+	writeTools, journal, err := buildWriteTools(root, store, testStoreGetenv(store), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

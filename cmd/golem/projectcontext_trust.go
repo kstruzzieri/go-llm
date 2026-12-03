@@ -31,6 +31,7 @@ func preflightProjectContext(ctx context.Context, out io.Writer, root string, f 
 	}
 	docs, loadErr := loadProjectContextDocs(ctx, root, os.Getenv)
 	state := newProjectContextState(root, docs, false, nil)
+	state.unavailable = loadErr != nil
 	if f.trustProjectContextSet && scriptedProjectContext(f) {
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
 		state.requiredDigest = &digest
@@ -67,9 +68,14 @@ func (s projectContextState) requirementError(expected [32]byte, cause error) er
 
 // showProjectContext writes the manifest (or the load-error line) as one
 // startup block through spacer; a nil spacer (the REPL) writes it unspaced.
+// A discovery that found no documents writes nothing: startup shows it as a
+// -v detail, and an explicit /trust prints it itself (R12-1).
 func showProjectContext(out io.Writer, state projectContextState, cause error, scripted bool, spacer *blockSpacer) {
 	if cause != nil {
 		_ = spacer.writeBlock(out, "project context unavailable: "+gitContextText(cause.Error())+"\n")
+		return
+	}
+	if len(state.docs) == 0 {
 		return
 	}
 	_ = spacer.writeBlock(out, projectContextManifest(state.docs, state.digest, nil, scripted))
@@ -87,6 +93,7 @@ func observeProjectContext(ctx context.Context, out io.Writer, sess *replSession
 		docs = nil
 	}
 	s.replace(sess.root, docs, sess.grants)
+	s.unavailable = err != nil
 	if err != nil || !s.trusted(sess.grants) {
 		showProjectContext(out, *s, err, sess.projectContextScripted, nil)
 	}
@@ -173,7 +180,12 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 		}
 		s.approve(sess.grants, digest)
 	}
-	showPublishedProjectContext(out, sess, cause, nil)
+	if cause == nil && len(s.docs) == 0 {
+		// Asked for explicitly, so the empty result is shown.
+		_, _ = io.WriteString(out, projectContextManifest(nil, s.digest, nil, sess.projectContextScripted))
+	} else {
+		showPublishedProjectContext(out, sess, cause, nil)
+	}
 	if consentErr != nil {
 		_, _ = fmt.Fprintln(out, consentErr)
 	}
@@ -229,6 +241,7 @@ type projectContextState struct {
 	digest         [32]byte
 	grantKey       string
 	disabled       bool
+	unavailable    bool // the last discovery failed: "no documents" is never inferred from an error
 	requiredDigest *[32]byte
 	// Diagnostic history only; live authority always comes from approvalGrants.
 	lastApprovedGrantKey string

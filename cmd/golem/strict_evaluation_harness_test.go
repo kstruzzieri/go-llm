@@ -89,7 +89,7 @@ func newEvalRuntime(t *testing.T, o evalOpts) *evalRuntime {
 	sess := newSessionedTestSession(t, r.model, root, "user:active")
 	sess.root, sess.grants = root, newApprovalGrants()
 	store := openTestStore(t, root)
-	writeTools, journal, _, err := buildWriteTools(root, store, testStoreGetenv(store))
+	writeTools, journal, err := buildWriteTools(root, store, testStoreGetenv(store), nil)
 	if err != nil {
 		t.Fatalf("buildWriteTools: %v", err)
 	}

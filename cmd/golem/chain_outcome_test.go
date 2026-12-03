@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/config"
@@ -785,8 +786,15 @@ func TestRecommendNoCandidateOutcome(t *testing.T) {
 			}
 			_, outs, err := preflightToolCapable(t.Context(), reg, chainRoute{label: "agent"}, noEndpoints, res)
 			want := []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeNoCandidate}}
+			if res != nil {
+				want[0].cause, want[0].key = outcomeNoToolCall, cand
+			}
 			if err == nil || !reflect.DeepEqual(outs, want) {
 				t.Errorf("outcomes = %+v, %v; want %+v", outs, err, want)
+			}
+			oe, ok := preflightOutcomesOf(err)
+			if !ok || len(oe.outcomes) != 1 || oe.outcomes[0].cause != outcomeNoCandidate {
+				t.Errorf("failed recommendation lost the no-candidate repair: %+v", oe)
 			}
 		})
 	}
@@ -805,10 +813,14 @@ func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
 	if err == nil || err.Error() != machineError {
 		t.Fatalf("machine error = %v, want %q", err, machineError)
 	}
-	if len(outcomes) != 1 || outcomes[0].key != first || outcomes[0].cause != outcomeInconclusive {
+	if len(outcomes) != 2 || outcomes[0].key != first || outcomes[1].key != second ||
+		outcomes[0].cause != outcomeInconclusive || outcomes[1].cause != outcomeInconclusive {
 		t.Fatalf("recommendation outcomes = %+v", outcomes)
 	}
 	got := fatalLine(err, copyFacts(t, true, false, false), consoleStyle{})
+	if strings.Contains(got, "p/second") {
+		t.Errorf("fatal diagnostic repeats a shared problem:\n%s", got)
+	}
 	for _, want := range []string{"no recommended model could be confirmed", "p/first is not confirmed to call tools", "The tool-call check was inconclusive."} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
@@ -816,9 +828,7 @@ func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
 	}
 }
 
-// TestRecommendOutcomesCapped pins recommendation mode's outcomes: one per
-// (cause, provider), the first candidate seen; a failed check recorded as a
-// failed check, not as "no candidate"; and the machine error text as before.
+// Details retain each candidate. Problems name the first per cause and provider.
 func TestRecommendOutcomesCapped(t *testing.T) {
 	const (
 		refusedErr = "golem: no recommended model could be confirmed tool-capable: the automatic capability checks for this run are used up; the next golem run has a fresh allowance, and golem models -probe-all checks the configured agent chain"
@@ -860,8 +870,12 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 			if err == nil || err.Error() != tt.wantErr {
 				t.Fatalf("err = %v\nwant %q", err, tt.wantErr)
 			}
-			if !reflect.DeepEqual(outs, tt.want) {
-				t.Errorf("outcomes =\n%+v\nwant\n%+v", outs, tt.want)
+			if len(outs) != len(tt.keys) {
+				t.Errorf("got %d outcomes for %d candidates", len(outs), len(tt.keys))
+			}
+			oe, ok := preflightOutcomesOf(err)
+			if !ok || !reflect.DeepEqual(oe.outcomes, tt.want) {
+				t.Errorf("problem outcomes = %+v, want %+v", oe, tt.want)
 			}
 		})
 	}
@@ -890,8 +904,33 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 	if !ok || err.Error() != refusedErr {
 		t.Fatalf("err = %v", err)
 	}
-	if out := renderFatalPreflight(oe, rf, consoleStyle{false, 80}); strings.Count(out, "\n") >= 15 {
+	if out := renderFatalPreflight(oe, rf, consoleStyle{false, 80}, false); strings.Count(out, "\n") >= 15 {
 		t.Errorf("fifty refused candidates render %d lines:\n%s", strings.Count(out, "\n"), out)
+	}
+}
+
+func TestRecommendProblemsGroupByRepair(t *testing.T) {
+	keys := []provider.ModelKey{{Provider: "p", Model: "one"}, {Provider: "p", Model: "two"}, {Provider: "p", Model: "three"}}
+	for _, tc := range []struct {
+		name           string
+		lastStatus     int
+		wantRateLimits int
+	}{
+		{"same status", 401, 0},
+		{"different status", 429, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			resolver := &fakeToolResolver{errs: map[provider.ModelKey]error{
+				keys[0]: connStatusErr{code: 401}, keys[1]: connStatusErr{code: 401}, keys[2]: connStatusErr{code: tc.lastStatus},
+			}}
+			_, _, err := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: keys}, chainRoute{label: "agent"}, endpoint, resolver)
+			got := flat(fatalLine(err, copyFacts(t, true, false, false), consoleStyle{}))
+			if strings.Count(got, "HTTP 401") != 1 || strings.Count(got, "check its api key") != 1 ||
+				strings.Count(got, "HTTP 429") != tc.wantRateLimits || strings.Count(got, "rate limit to reset") != tc.wantRateLimits {
+				t.Errorf("fatal repairs: %s", got)
+			}
+		})
 	}
 }
 
@@ -1623,8 +1662,8 @@ func TestRouteTimeRefusalProgressLineAlone(t *testing.T) {
 	}
 }
 
-// TestModelSwitchCarriesOutcomes pins that a successful switch carries a
-// failed fallback's outcome, with its roles.
+// TestModelSwitchCarriesOutcomes pins that a successful switch carries, on
+// its selection, a failed fallback's outcome, with its roles.
 func TestModelSwitchCarriesOutcomes(t *testing.T) {
 	fx := newModelSwitchFixture(t, "")
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
@@ -1634,10 +1673,10 @@ func TestModelSwitchCarriesOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(sw.outcomes) != 2 {
-			t.Fatalf("outcomes %+v", sw.outcomes)
+		if len(sw.selection.checkOutcomes) != 2 {
+			t.Fatalf("outcomes %+v", sw.selection.checkOutcomes)
 		}
-		o := sw.outcomes[1]
+		o := sw.selection.checkOutcomes[1]
 		if o.cause != outcomeNotListed || o.position != 1 || o.chainLen != 2 || !reflect.DeepEqual(o.roles, []string{"gone"}) {
 			t.Errorf("fallback outcome = %+v", o)
 		}
@@ -1717,5 +1756,82 @@ func TestHTTPStatusNeverSplits(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The startup callers (#857 PR 2b) say golem goes on without the entry, in
+// the plural when the group names two or more models, and that a model whose
+// check was not run may be refused at its first route; every earlier caller
+// answers as it did.
+func TestStartupConsequences(t *testing.T) {
+	for _, tt := range []struct {
+		caller  callerKind
+		cause   outcomeCause
+		members int
+		want    string
+	}{
+		{callerStartup, outcomeNotListed, 1, "Golem works without it."},
+		{callerStartup, outcomeNotListed, 2, "Golem works without them."},
+		{callerStartup, outcomeLookupFailed, 3, "Golem works without them."},
+		{callerStartup, outcomeNotChecked, 1, "Golem works; golem may refuse it when it first routes to it."},
+		{callerStartupDispatch, outcomeNoToolCall, 1, "Dispatched children work without it."},
+		{callerStartupDispatch, outcomeNotListed, 2, "Dispatched children work without them."},
+		{callerStartupDispatch, outcomeNotChecked, 1, "Dispatched children work; golem may refuse it when it first routes to it."},
+		{callerFatal, outcomeNotListed, 2, "Golem does not start."},
+		{callerSwitchRefused, outcomeNotChecked, 1, "It may still work; golem keeps the current model."},
+		{callerSwitchRefused, outcomeNotListed, 2, "Golem keeps the current model."},
+		{callerSwitchWarned, outcomeNotListed, 2, "The chain passed its check; /model shows it."},
+		{callerRecipeWarned, outcomeNotListed, 1, "The hinted chain passed its check for this goal."},
+		{callerRecipeRefused, outcomeNotListed, 1, "The recipe's goal does not run; the current model stays."},
+	} {
+		if got := tt.caller.consequenceFor(tt.cause, tt.members); got != tt.want {
+			t.Errorf("caller %d consequenceFor(%d, %d) = %q, want %q", tt.caller, tt.cause, tt.members, got, tt.want)
+		}
+	}
+	// outcomeEntry counts the models a group names.
+	two := []chainOutcome{
+		{chain: chainAgent, selector: "p/a", key: provider.ModelKey{Provider: "p", Model: "a"}, position: 1, chainLen: 3, roles: []string{"fa"}, cause: outcomeNotListed},
+		{chain: chainAgent, selector: "p/b", key: provider.ModelKey{Provider: "p", Model: "b"}, position: 2, chainLen: 3, roles: []string{"fb"}, cause: outcomeNotListed},
+	}
+	rf := copyFacts(t, true, false, false)
+	if got := outcomeEntry(two, callerStartup, rf).consequence; got != "Golem works without them." {
+		t.Errorf("two-model group consequence = %q", got)
+	}
+	if got := outcomeEntry(two[:1], callerStartup, rf).consequence; got != "Golem works without it." {
+		t.Errorf("one-model group consequence = %q", got)
+	}
+}
+
+// outcomeChainLine is one -v line: two spaces, the position padded to 11
+// columns, the roles and selector (each cleaned, " · " only when a role names
+// it), two spaces and the outcome's code.
+func TestOutcomeChainLine(t *testing.T) {
+	k := provider.ModelKey{Provider: "local", Model: "m"}
+	for _, tt := range []struct {
+		o    chainOutcome
+		want string
+	}{
+		{chainOutcome{selector: "local/m", key: k, position: 0, roles: []string{"agent"}, cause: outcomePassed}, "  primary    agent · local/m  passed"},
+		{chainOutcome{selector: "local/m", key: k, position: 2, roles: []string{"fb"}, cause: outcomeDeferred}, "  fallback 2 fb · local/m  deferred"},
+		{chainOutcome{selector: "local/m", key: k, position: 1, cause: outcomeNotListed}, "  fallback 1 local/m  not listed"},
+		{chainOutcome{selector: "m", key: provider.ModelKey{Model: "m"}, position: 1, cause: outcomeLookupFailed}, "  fallback 1 m  lookup failed"},
+		{chainOutcome{chain: chainRecommend, key: k, position: -1, cause: outcomePassed}, "  recommended local/m  passed"},
+		{chainOutcome{selector: "local/m", key: k, position: 1, roles: []string{"a", "b"}, cause: outcomeNoToolCall}, "  fallback 1 a, b · local/m  no tool call"},
+	} {
+		if got := outcomeChainLine(tt.o); got != tt.want {
+			t.Errorf("outcomeChainLine(%+v) =\n%q\nwant\n%q", tt.o, got, tt.want)
+		}
+	}
+	// Every cause has a short code, and none is empty.
+	for c := outcomePassed; c <= outcomeNoCandidate; c++ {
+		line := outcomeChainLine(chainOutcome{selector: "local/m", key: k, position: 1, cause: c})
+		if code := strings.TrimPrefix(line, "  fallback 1 local/m  "); code == "" || code == line {
+			t.Errorf("cause %d has no short code: %q", c, line)
+		}
+	}
+	// Hostile role and model names stay on one escaped line.
+	hostile := chainOutcome{selector: "p/m", key: provider.ModelKey{Provider: "p\u202e", Model: "m\n\xff"}, position: 0, roles: []string{"r\x1b[2J"}, cause: outcomePassed}
+	if got := outcomeChainLine(hostile); strings.ContainsAny(got, "\n\x1b\u202e") || !utf8.ValidString(got) || !strings.Contains(got, `r\x1b[2J · p\u202e/m\n`+"\ufffd") {
+		t.Errorf("hostile line = %q", got)
 	}
 }

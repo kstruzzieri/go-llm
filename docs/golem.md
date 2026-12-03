@@ -34,7 +34,7 @@ A profile fixes the authority Golem grants the model. There is no in-session pro
 Choose the profile with `-profile inspect|trusted`:
 
 - **Explicit profile wins.** `-profile inspect` with any Trusted opt-in below is a usage error, never silently promoted to Trusted. `-profile trusted` chooses a ceiling, not an approval: writes and commands still need `-allow-write` / `-allow-exec` (or the matching `/allow-*` command) and each call still needs approval.
-- **No profile means Inspect, unless a legacy opt-in survives.** These flags select Trusted when `-profile` is omitted: `-allow-write`, `-allow-exec`, `-scratch`, `-allow-tool`, `-rag-db`, `-agent-memory` (with a session), `-delegate`, `-dispatch`, `-mcp-stdio`, `-mcp-http`, `-progressive`, `-grounding` and `-sandbox` (any value, `host` included). Startup then prints `profile: trusted (selected by <flag>)` to stderr. `-feedback` selects nothing.
+- **No profile means Inspect, unless a legacy opt-in survives.** These flags select Trusted when `-profile` is omitted: `-allow-write`, `-allow-exec`, `-scratch`, `-allow-tool`, `-rag-db`, `-agent-memory` (with a session), `-delegate`, `-dispatch`, `-mcp-stdio`, `-mcp-http`, `-progressive`, `-grounding` and `-sandbox` (any value, `host` included). Startup then shows `trusted (<flag>)` in the golem section's `profile` row; a headless run prints `profile: trusted (selected by <flag>)` under `-v`. `-feedback` selects nothing.
 - **One-shot normalization runs first.** In `-p`, `-allow-write` and `-allow-exec` (and the `-scratch` that goes with them) are dropped with a warning and select nothing, so the run stays Inspect; a surviving `-allow-tool` selects Trusted. `-profile inspect -p ... -allow-write` is still a usage error.
 - **AgentFlow modes keep their own tool policy.** `-plan`, `-goal`, `-agentflow-status` and `-agentflow-resume` run as Trusted without a notice, and `-profile` is rejected alongside them.
 - **Preview is reserved.** `-profile preview` exits with `Preview unavailable: staged-workspace runtime requires #388/#389` and starts no session.
@@ -43,16 +43,42 @@ Choose the profile with `-profile inspect|trusted`:
 
 An interactive terminal session (stdin and stderr both a terminal) opens with a six-line banner on stderr: a half-block "golem" wordmark over the tagline `coding agent · v<version>`, and the Golem head beside it when the terminal is wide enough. The tagline says `dev` only when the build carries no version; a `go build` from a source checkout shows its pseudo-version (such as `v0.8.1-0.20261129120346-56663223c2f0`), so the head needs a wider terminal. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`, and the banner never shows for piped input, one-shot runs or AgentFlow modes. Startup blocks are separated by one blank line.
 
-Every interactive or one-shot session (AgentFlow modes excepted) prints a startup line to stderr with the effective permissions, after any `profile: trusted (selected by ...)` line. For example, with no flags and then with `-allow-exec -no-rag -no-memory`; the Trusted tool list varies with the flags and also includes `retrieve`, `memory_search` and the other tools whose features are on. A native `-sandbox` adds `network=` and `limits=` after `commands=` ([example](#what-each-backend-enforces)):
+At startup the REPL prints what Golem is working with, then what needs your action, so a problem is not buried in a list of facts. For example, with `-allow-exec`:
+
+```text
+── golem ───────────────────────────────────────────────────────────────────────
+workspace  ~/projects/ws  (new session)
+primary    agent-m-2 · qwen3.6:35b-a3b on llamacpp (local)
+commands   not sandboxed: commands run with your files and network
+profile    trusted (-allow-exec)
+
+── 1 needs attention ───────────────────────────────────────────────────────────
+1  opencode doesn't list 2 fallback models: deepseek-v4-flash, mimo-v2.5
+   Golem works without them.
+   Fix: in ~/.config/go-llm/models.json, set cloud-flash and cloud-mimo to model
+        names opencode lists, or remove them from the fallback lists
+
+/status shows destinations, guards, permissions and the model chain
+```
+
+- **The golem section** lists `workspace` (with `new session`, `resumed session` or `persistence off`), `primary` (the head of the active route, with whether it is local or remote), `commands`, `profile` and a `note` row for each piece of state that needs no fix, such as an interrupted undo. The `commands` row is the required disclosure of where commands run: a host runtime reads `not sandboxed: commands run with your files and network`, in every mode. With strict approval and network access allowed, the row explains what happens to commands approved after exposure. Seatbelt says `strict approval denies network to commands approved after exposure`. Bubblewrap says `strict approval denies IP network to commands approved after exposure (Unix sockets allowed)`. AgentFlow runs show neither `commands` nor `profile`.
+- **Needs attention** appears only when something needs you. Each numbered problem says what is wrong, whether Golem still works, and a `Fix:` line naming the repair and where to make it. Some startup warnings, including failure to open an explicit `-rag-db`, still print outside the count. With `-v`, a model-chain problem whose check failed on a request also gets a dim `Detail:` line naming the request and how it failed (an HTTP status, a timeout, a refused connection), never the server's text; other problems have none.
+- **The hint** is the last line, in the REPL only, and points at `/status`.
+- **`-v` prints the details** between the golem section and needs attention: the session, memory, guards, MCP, delegate, dispatch, scratch and consultant lines, git and project context, the input ceiling, the full `permissions:` line (not in AgentFlow `-plan` and `-goal` runs), and the model chain under `tool-capability check at startup`. In recommendation mode the list includes each candidate the tool check evaluated and its result. The `permissions:` line quotes each read-only root, developer directory and environment entry, escaping excess combining marks. `/status` shows the same line. The `profile: trusted (selected by <flag>)` text of a headless run is a detail as well.
+- **Receipts print when they happen**, not in a batch at the end: a new signing identity and its backup instruction, a new agent-memory identity (also when agent memory then fails to open), each recovered checkpoint group, and a later `/allow-write` or `/allow-exec`, which prints its `commands:` row and the updated `permissions:` line. Repeated, refused or failed mounts print neither. A group whose seal committed prints its recovery receipts even if securing the database files then fails.
+- **Headless runs** (`-p`, `-plan`, `-goal`) print no golem section and no hint. Their stderr gets receipts as they happen, then a `commands:` line when commands or a verifier can run (AgentFlow `-plan` and `-goal` runs print neither it nor `permissions:`), `note:` lines, and, when something needs you, `golem: N need attention` followed by the numbered entries, with repairs worded for a run that has no REPL. `-v` adds the details.
+- **If setup fails**, the problems found so far print once before the fatal line, without the golem section.
+
+Result JSON, stream events, exit codes and the text of every error are unchanged; the startup view goes to stderr only. No index, memory database or stored conversation is migrated or deleted: Inspect only stops mounting the tools that read them. Library hosts get the same information from `Runtime.EffectivePermissions()`; see [least privilege](least-privilege.md#runtime-profiles-387).
+
+Color follows the same rules as the banner (`NO_COLOR`, `TERM=dumb`, `-no-color`): labels are cyan, rules and the hint are dim, the problem number and the needs-attention title are yellow bold, as is the `commands` value when it reads `not sandboxed`, and `Fix:` is green bold.
+
+The `permissions:` lines look like this, with no flags and then with `-allow-exec -no-rag -no-memory`, under `-v` (the Trusted tool list varies with the flags and also includes `retrieve`, `memory_search` and the other tools whose features are on; a native `-sandbox` adds `network=` and `limits=` after `commands=`, [example](#what-each-backend-enforces)):
 
 ```text
 permissions: profile=inspect tools=read_file,search,glob,list commands=n/a scratch=off verification=none; restart with -profile trusted to enable retrieval, memory tools, writes or commands
 permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command commands=host (unsandboxed; runs with the host user's filesystem and network authority) scratch=off verification=absent
 ```
-
-A successful `/allow-write` or `/allow-exec` prints the updated permissions to stderr. Repeated, refused or failed mounts print no additional permissions line.
-
-Result JSON and stream events are unchanged; the notices go to stderr only. No index, memory database or stored conversation is migrated or deleted: Inspect only stops mounting the tools that read them. Library hosts get the same information from `Runtime.EffectivePermissions()`; see [least privilege](least-privilege.md#runtime-profiles-387).
 
 ## Workspace RAG index
 
@@ -188,9 +214,11 @@ on a provider to send nothing.
 When a model's tool-call support is not declared, golem checks it by itself
 (see `-no-cap-probe` under [What Golem calls](#what-golem-calls)). When a
 check cannot settle it, golem says what happened and gives a repair.
-An inconclusive recommendation names the model whose check was inconclusive.
-If the recommendation finds no suitable candidate, golem points to
-`defaults.agent` or, for a planning run, `defaults.planning`.
+An inconclusive recommendation names the model whose check was inconclusive. Failed candidates on one provider share a problem when the check fails the same way. HTTP 401 and HTTP 429 get separate repairs.
+If the recommendation finds no suitable candidate, golem says so and the
+repair names `defaults.agent` (`defaults.planning` for a planning run) in your
+`models.json`: set it to a role whose model calls tools, or create the file
+with such a role when there is none.
 When the provider rate-limits a tool check, golem shows HTTP 429 and asks
 you to wait for the limit to reset.
 
@@ -242,7 +270,7 @@ different models.
 
 ## Opt in to write and exec
 
-Opt in to project mutation explicitly. Either flag selects the Trusted [profile](#runtime-profiles) when `-profile` is omitted and prints `profile: trusted (selected by <flag>)`; add `-profile trusted` to say so explicitly.
+Opt in to project mutation explicitly. Either flag selects the Trusted [profile](#runtime-profiles) when `-profile` is omitted and shows `profile    trusted (<flag>)` in the startup golem section; add `-profile trusted` to say so explicitly.
 
 ```bash
 # Show diffs and apply write/edit tool calls only after approval.
@@ -276,11 +304,11 @@ reusable approvals suspended: this conversation's provenance is unknown (history
 
 The source is shown as one line with terminal controls made visible, because an MCP tool name comes from the server; `history` means history Golem has no record for, and foreign content with no recorded source shows no parentheses. On the host runtime the prompt for `run_command`, `start_command` or post-write verification adds `network is not confined`: an approved command there still has your network authority. The preview, the interceptor risk line and the harness file notice appear as they would otherwise.
 
-**Network narrowing on a native sandbox.** With `-sandbox seatbelt` or `-sandbox bwrap` and `-sandbox-network allowed`, an exposed conversation's commands run with network denied. A `run_command` (scratch included), a `start_command` or a post-write verification approved while the conversation is exposed runs on a copy of the session's policy with network denied, and its prompt's `sandbox:` line shows that copy: `network=denied` on Seatbelt, `network=ip-denied` on Bubblewrap, where a pathname Unix socket inside the workspace stays reachable as it does for every `ip-denied` command. Nothing else changes, and nothing falls back to the original policy: if the copy cannot be built, the call fails. A command approved while the conversation was clean runs as approved, network included, and a background job that is already running keeps its network. A command whose conversation changed state between its prompt and its run is refused with `approval state changed; retry`. Startup checks the copy as it checks the backend itself: with `-strict-approval` and `-sandbox-network allowed`, a host that cannot run the network-denied copy stops startup with an error before any config, store or session is touched. The `permissions:` line's `limits=` then ends with `strict approval denies network to commands once a conversation is exposed`, and on Bubblewrap with `pathname Unix sockets reachable inside the shared workspace remain a channel` after it. A native session with network denied has nothing to narrow, and a host session has no OS boundary to narrow, so only the host session's prompt says `network is not confined`.
+**Network narrowing on a native sandbox.** With `-sandbox seatbelt` or `-sandbox bwrap` and `-sandbox-network allowed`, strict approval narrows the network policy for commands approved after exposure. A `run_command` (scratch included), a `start_command` or a post-write verification approved while the conversation is exposed runs on a copy of the session's policy with network denied, and its prompt's `sandbox:` line shows that copy: `network=denied` on Seatbelt, `network=ip-denied` on Bubblewrap, where a pathname Unix socket inside the workspace stays reachable as it does for every `ip-denied` command. Nothing else changes, and nothing falls back to the original policy: if the copy cannot be built, the call fails. A command approved while the conversation was clean runs as approved, network included, and a background job that is already running keeps its network. A command whose conversation changed state between its prompt and its run is refused with `approval state changed; retry`. Startup checks the copy as it checks the backend itself: with `-strict-approval` and `-sandbox-network allowed`, a host that cannot run the network-denied copy stops startup with an error before any config, store or session is touched. The `permissions:` line's `limits=` then ends with `strict approval denies network to commands once a conversation is exposed`, and on Bubblewrap with `pathname Unix sockets reachable inside the shared workspace remain a channel` after it. A native session with network denied has nothing to narrow, and a host session has no OS boundary to narrow, so only the host session's prompt says `network is not confined`.
 
 For library hosts, narrowing follows each command tool's own backend, not the runtime's option: a natively sandboxed command tool whose policy allows network narrows in any strict run that is exposed. That includes a tool named in `agent.Request.StrictExempt`, which changes only whether a tool that declares it needs no approval is asked, not where a command runs. `golem.New` validates the copy only when `StrictApproval` is set and its own `Sandbox` is native and allows network; with strict approval off, a native session is not refused for it. A runtime whose own policy is host validates none of its tools' copies at start, so such a tool whose copy cannot be built fails at its first narrowed command, again without falling back.
 
-The flag does not select the Trusted profile, because it only narrows what approvals can do. Startup's `permissions:` line adds `strict-approval=on (exposed by MCP results, accepted /consult advice or unrecorded history)` after `verification=`. There is no in-session toggle in this version. `-p` and the AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) accept the flag, where it has no effect today beyond the startup check of the network-denied variant, which can still refuse startup on a host that cannot build it (see the second table below).
+The flag does not select the Trusted profile, because it only narrows what approvals can do. The `permissions:` line (under `-v` and in `/status`) adds `strict-approval=on (exposed by MCP results, accepted /consult advice or unrecorded history)` after `verification=`. There is no in-session toggle in this version. `-p` and the AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) accept the flag, where it has no effect today beyond the startup check of the network-denied variant, which can still refuse startup on a host that cannot build it (see the second table below).
 
 **Seeing the state.** With the flag, `/grants` adds one line after the grant count:
 
@@ -373,7 +401,7 @@ golem -root /path/to/project -sandbox bwrap -sandbox-network allowed -allow-exec
 
 ### What each backend enforces
 
-After `commands=`, the `permissions:` line shows the runtime and, for a native backend, its `network=` value and `limits=`, projected from the policy the commands run under. Under a native backend, the approval previews for `run_command`, `start_command` and verification add a `sandbox:` line for the same policy.
+After `commands=`, the `permissions:` line (printed under `-v` and shown by `/status`) shows the runtime and, for a native backend, its `network=` value and `limits=`, projected from the policy the commands run under. Under a native backend, the approval previews for `run_command`, `start_command` and verification add a `sandbox:` line for the same policy.
 
 | Selection | `commands=` and `network=` | `limits=` |
 |---|---|---|
@@ -395,7 +423,7 @@ permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_
 
 Read the limits literally:
 
-- **The host is unsandboxed.** Host commands and a host verifier run with your filesystem and network authority. The sanitized environment is not confinement. The `permissions:` line says so even when verification is the only thing that runs commands.
+- **The host is unsandboxed.** Host commands and a host verifier run with your filesystem and network authority. The sanitized environment is not confinement. The `commands` row of the startup golem section and the `permissions:` line say so even when verification is the only thing that runs commands.
 - **Seatbelt has no memory or CPU quota.** Nothing bounds how much memory or CPU a Seatbelt command uses.
 - **Bubblewrap's `ip-denied` isolates IP networking only.** A pathname Unix socket inside the shared workspace stays reachable from a sandboxed command, so a host process listening on one is a channel out of the sandbox.
 - **`allowed` is permission, not a connectivity guarantee.** It lifts the backend's network denial; whether anything is reachable depends on your network. The filesystem limits stay.
@@ -539,7 +567,9 @@ Native confinement through Golem's own startup and late-mount paths is exercised
 
 ## REPL commands
 
-Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/grants`, `/auto-edits`, and `/allow-write` / `/allow-exec` to enable the guarded tools mid-session without restarting, Trusted profile only; Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), plus `/context`, `/think`, `/model`, `/tools`, `/edit`, and `/exit`. Any other line is sent to the agent as the current goal.
+Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/grants`, `/auto-edits`, and `/allow-write` / `/allow-exec` to enable the guarded tools mid-session without restarting, Trusted profile only; Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), plus `/status`, `/context`, `/think`, `/model`, `/tools`, `/edit`, and `/exit`. Any other line is sent to the agent as the current goal.
+
+`/status` redraws the startup view from the session's current state: the golem section, the details, the model-server section and needs attention. It reads local state only: it makes no network request, opens no database and asks no question. Its needs-attention block carries the dim qualifier `at startup, the model chain at its last check, and recipe names now`: most problems were recorded at startup; the model chain, and an input ceiling that fell back for it, is the one from the last tool-capability check; and recipe name clashes are the current set, which a successful `/recipes reload` replaces. Things you changed since startup show as they are now: `/allow-write` and `/allow-exec` mounts, an approved or cleared project-context trust, a completed `/undo`. The project-context row also says whether the current documents are published or an earlier snapshot is still installed. `status` is a reserved recipe name: a recipe called `status` is listed under needs attention as clashing with a built-in command, with a `Fix:` to change its `name` and run `/recipes reload`.
 
 `/context` accepts no arguments and reads the last assembled request from the latest attempted runtime turn, without calling a model, summarizer, registry, or session store. It shows estimated input tokens against that assembly's retained budget, pressure classification, and the five retained bucket estimates when available. These are estimates, not provider-measured usage. The configured input ceiling and explicit output reserve are printed separately; a zero explicit reserve does not imply that the provider reserves no output. The command works with `--no-session` and pressure warnings disabled. Successful `/new`, `/clear`, and `/resume` clear the sample; failed or disabled session commands preserve it. A runtime turn that fails before assembly has no sample. Manual or automatic compaction, `/think`, and system/tool changes leave the historical sample intact, so it may predate the current configuration and cannot predict the next goal. The next real turn replaces it with its actual assembly estimate. `/compact` reports its separate stored-history estimates, and `/git-context refresh` retains its existing meaning.
 
@@ -625,10 +655,10 @@ Counters are clamped per request: a negative counter counts as 0, cached never e
 
 ### Startup notice
 
-When the summarize route and the active chat route start with the same model and that model has a nonzero `input` or `output` price, Golem prints this line at startup:
+When the summarize route and the active chat route start with the same model and that model has a nonzero `input` or `output` price, Golem shows this as a `note` row in the startup golem section (a `note:` line on stderr in a headless run). It is a note, not a numbered problem, because nothing is broken. `/status` re-reads it against the current chat model:
 
 ```text
-notice: summarize uses the same model as chat (<provider/model>); set defaults.summarize to a cheaper model to lower compression cost
+note       summarize uses the same model as chat (<provider/model>); set defaults.summarize to a cheaper model to lower compression cost
 ```
 
 The summarize model serves compression and `-progressive` source summaries, so a cheaper one lowers both. The notice is not printed when the models differ, when the model is unpriced or priced at 0 (there is no cost to lower), when no summarize route is planned, when the summarize route names no model (no `summarize`, `analysis` or `chat` default), or when the active chain is empty (no `defaults.agent`).
@@ -652,7 +682,7 @@ The per-user Ed25519 identity lives outside the workspace at
 `<dataDirBase>/golem/signing/agent-ed25519.pem`, in an owner-only directory/file
 with symlink checks. It is loaded once per write-enabled runtime; read-only
 sessions do not touch the key. A first creation prints a new-identity notice and
-backup guidance. **Back up this shared key securely:** losing it disables writes
+backup guidance at that moment, not batched with later startup output. **Back up this shared key securely:** losing it disables writes
 and authenticated undo for existing receipt history in every workspace using
 that identity. Keep backups private; the key authorizes receipt signing.
 `agent_id` is the key ID, not a model or session identity. Retained receipt history
@@ -824,8 +854,17 @@ entry whose window is unknown, or whose provider cannot be reached, counts as
 8192 tokens. When that 8192 is the smallest, the line reads `safe fallback`
 and names those entries, as in `input ceiling: 8192 tokens (safe fallback;
 model context metadata unavailable for remote/big-model)` when the `remote`
-server is down; a known window at or below 8192 reads `chain minimum`. A
-successful `set` prints this same block, preceded by any thinking notice, then
+server is down; a known window at or below 8192 reads `chain minimum`.
+Startup and `/status` name the repair for each affected model. Fix a failed
+lookup and restart Golem. Set `context_window` in the config for a model
+that resolved without a usable window. In recommendation mode or without an
+editable config, choose a model with a known window or configure a role with
+`context_window` and select it. If no eligible model has a usable window,
+goals are refused even with an explicit `-input-ceiling`. If the output reserve consumes every
+eligible window, Golem starts but refuses goals on that route until you
+lower the reserve or use models with larger windows.
+
+A successful `set` prints this same block, preceded by any thinking notice, then
 any chain entries that need attention (worded as in the refusal below, with
 `The chain passed its check; /model shows it.` in place of the refusal's
 consequence, and numbered under `N chain entries need attention` when there
@@ -1538,7 +1577,7 @@ The aggregate digest covers the complete logical document set: source (`global` 
 
 For reproducible CI, set `XDG_CONFIG_HOME` to a controlled absolute directory before inspection and execution. Keep global `golem/AGENTS.md` presence and bytes identical wherever the digest is used. A controlled configuration directory with no `golem/AGENTS.md` creates a workspace-only set. `-config` selects the model configuration; unsetting `XDG_CONFIG_HOME` falls back to `$HOME/.config`, so neither isolates global guidance.
 
-A trust grant never enables tools, edits, commands, destinations, plan actions, or restored sessions. It is cleared by `/new`, `/clear`, successful `/resume`, `/grants clear`, and process exit. Changed content, source, path, order, document presence, a read/discovery failure, or an empty set also removes the grant and project block. Golem checks this before each operator goal and each AgentFlow authoring or task invocation; internal provider calls and workflow steps reuse that captured snapshot. `/git-context refresh` also validates project guidance. Use `-no-project-context` to disable discovery, hashing, approval, and injection; then `/trust` reports that project context is disabled.
+A trust grant never enables tools, edits, commands, destinations, plan actions, or restored sessions. It is cleared by `/new`, `/clear`, successful `/resume`, `/grants clear`, and process exit. Changed content, source, path, order, document presence, a read/discovery failure, or an empty set revokes the grant. If refresh is interrupted or the runtime cannot remove the published block, the goal stops and `/status` identifies the earlier publication. Golem checks this before each operator goal and each AgentFlow authoring or task invocation; internal provider calls and workflow steps reuse that captured snapshot. `/git-context refresh` also validates project guidance. Use `-no-project-context` to disable discovery, hashing, approval, and injection; then `/trust` reports that project context is disabled.
 
 For a script, supply exact consent with `-trust-project-context sha256:<64 lowercase hex digits>`. The flag is optional: without it, an unapproved snapshot is skipped and the run continues without project guidance. In `-p`, `-goal`, and `-plan`, a supplied digest is a required precondition. A mismatch, no documents, unavailable snapshot, or loss of the approved local snapshot before invocation writes a diagnostic to stderr and exits 1 before provider, planner, or task execution. This is distinct from malformed flag syntax and combining the flag with `-no-project-context`, which remain usage errors. The startup flag is consumed once and does not reapprove a snapshot after a reset or later change. Scripts that depend on project guidance should pass the exact flag and enforce safety through tool and destination permissions; guidance is advisory.
 
@@ -1565,10 +1604,12 @@ A one-shot run starts in the read-only Inspect [profile](#runtime-profiles)
 unless a surviving explicit opt-in selects Trusted: `-allow-write` and
 `-allow-exec` (with their `-scratch`) are dropped with a warning and select
 nothing, while `-allow-tool` (and the other Trusted opt-ins) select Trusted and print
-`profile: trusted (selected by <flag>)`. The profile notice and the
-`permissions:` line go to stderr, so captured stdout and the JSON and
+`profile: trusted (selected by <flag>)` under `-v`. The startup view
+goes to stderr, so captured stdout and the JSON and
 stream-JSON outputs keep their schema. `-profile inspect` combined with a flag
 that would select Trusted is a usage error.
+
+A headless run (`-p`, `-plan`, `-goal`, including `-goal -approve-plan-lock`) prints its startup output to stderr in this order, and stdout stays byte-identical: consent and trust output where it applies; receipts and other immediate events as they happen; a `commands:` line with the backend and network policy when commands or a verifier can run (AgentFlow `-plan` and `-goal` runs print neither it nor the `-v` `permissions:` line); `note:` lines worded for a run with no REPL, such as `note: an interrupted undo exists; run golem interactively with -allow-write and use /undo`; then `golem: N need attention` with the numbered problems, each with a `Fix:` that works in that mode. There is no golem section, no hint and no REPL-only advice. `-v` adds the details.
 
 Generate a commit message from a staged diff:
 

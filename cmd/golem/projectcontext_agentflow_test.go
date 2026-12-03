@@ -71,6 +71,23 @@ func TestProjectTrustAgentflowProcess(t *testing.T) {
 		reply = `{"state":"run_unverified"}`
 	case args[0] == "finish-run":
 		reply = `{"ok":true}`
+		// A case that pins the proof pack names where finish-run writes it; the
+		// real agentflow creates the file before replying.
+		if path, err := os.ReadFile(filepath.Join(stateDir, "proof-path")); err == nil {
+			if err := os.MkdirAll(filepath.Dir(string(path)), 0700); err != nil {
+				os.Exit(2)
+			}
+			if err := os.WriteFile(string(path), []byte(`{"checks":[{"id":"unit-tests","status":"passed"}]}`), 0600); err != nil {
+				os.Exit(2)
+			}
+		}
+	}
+	// A case may script one subcommand's reply with <state>/reply.<subcommand>;
+	// capability probes (--help, --version) keep the fixture's own answers.
+	if args[0] != "--version" && args[0] != "--help" && (len(args) < 2 || args[1] != "--help") {
+		if data, err := os.ReadFile(filepath.Join(stateDir, "reply."+args[0])); err == nil {
+			reply = string(data)
+		}
 	}
 	fmt.Print(reply)
 	os.Exit(0)
