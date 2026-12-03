@@ -15,8 +15,13 @@ import (
 // unixStarter starts detached background processes as leaders of their own
 // process group. Unlike unixRunner it spawns with no context
 // (context.Background): the manager owns lifetime after publication, so no
-// context may kill the child behind its back. spawn nil means osExecSpawn.
-type unixStarter struct{ spawn spawnFunc }
+// context may kill the child behind its back. A Seatbelt foreground run
+// (runGroupContained, darwin) starts through it too and routes its context to
+// the group gate instead.
+type unixStarter struct {
+	spawn   spawnFunc                                  // nil means osExecSpawn
+	observe func(pid int) (processExitObserver, error) // nil means newProcessExitObserver
+}
 
 func newPlatformStarter() backgroundStarter { return unixStarter{} }
 
@@ -25,11 +30,17 @@ func (s unixStarter) Start(spec execSpec, stdout, stderr io.Writer) (backgroundP
 	if err != nil {
 		return nil, err // never a typed-nil *unixProcess in the interface
 	}
+	if fo, ok := p.observer.(failedObserver); ok {
+		_, _, _ = p.Wait()
+		return nil, fmt.Errorf("observe background process exit: %w", fo.err)
+	}
 	return p, nil
 }
 
 // start is Start's body, returning the concrete process so a foreground
-// runner can reach its group gate (runGroupContained, darwin).
+// runner can reach its group gate. It returns every spawned process for its
+// caller to Wait on, even when exit observation could not be set up: Wait then
+// reports the observer error with the reaped exit status.
 func (s unixStarter) start(spec execSpec, stdout, stderr io.Writer) (*unixProcess, error) {
 	spawn := s.spawn
 	if spawn == nil {
@@ -40,17 +51,15 @@ func (s unixStarter) start(spec execSpec, stdout, stderr io.Writer) (*unixProces
 		return nil, err
 	}
 	pid := cmd.Pid()
-	observer, err := newProcessExitObserver(pid)
+	observe := s.observe
+	if observe == nil {
+		observe = newProcessExitObserver
+	}
+	observer, err := observe(pid)
 	if err != nil {
-		// The child is still ours and unreaped, so neither signal can target a
-		// reused PID or PGID. The leader's own PID is killed too: one that
-		// moved itself out of its group would otherwise block the reap. Fail
-		// closed when safe exit observation is not available on a shipped
-		// Unix platform.
-		g := processGroupGuard{pgid: pid}
-		_ = g.seal(true)
-		_ = cmd.Wait()
-		return nil, fmt.Errorf("observe background process exit: %w", err)
+		// Wait kills the unreaped leader and its group, then reaps the
+		// leader so its exit status accompanies the observer error.
+		observer = failedObserver{err}
 	}
 	// Remember the PGID now (== child PID: the spawner makes it a group leader).
 	return &unixProcess{
@@ -198,3 +207,11 @@ type processExitObserver interface {
 	Wait() error
 	Close() error
 }
+
+// failedObserver stands in for an exit observer that could not be set up.
+// Its Wait fails at once, so unixProcess.Wait kills the unreaped leader's PID
+// and group, reaps it, and reports the error.
+type failedObserver struct{ err error }
+
+func (o failedObserver) Wait() error { return o.err }
+func (failedObserver) Close() error  { return nil }

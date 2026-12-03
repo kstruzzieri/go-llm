@@ -15,10 +15,16 @@ import (
 // while the unreaped leader still pins the group ID, then reaps. A done ctx
 // spawns nothing.
 func runGroupContained(ctx context.Context, spawn spawnFunc, spec execSpec, stdout, stderr io.Writer) (exitCode int, waitErr, startErr error) {
+	return containGroup(ctx, unixStarter{spawn: spawn}, spec, stdout, stderr)
+}
+
+// containGroup is runGroupContained over a given starter, so tests can inject
+// an exit observer that fails.
+func containGroup(ctx context.Context, s unixStarter, spec execSpec, stdout, stderr io.Writer) (exitCode int, waitErr, startErr error) {
 	if err := ctx.Err(); err != nil {
 		return -1, nil, err
 	}
-	p, err := unixStarter{spawn: spawn}.start(spec, stdout, stderr)
+	p, err := s.start(spec, stdout, stderr)
 	if err != nil {
 		return -1, nil, err
 	}
