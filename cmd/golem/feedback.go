@@ -182,7 +182,7 @@ func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB 
 	}
 	// shown is what a problem names: the file SQLite opens, never an
 	// explicit value, whose URI user or query can carry credentials.
-	dbPath, shown := explicitDB, explicitDB
+	dbPath, shown := explicitDB, ""
 	if dbPath == "" {
 		var err error
 		if dbPath, err = feedbackDBPathForWorkspace(getenv, root); err != nil {
