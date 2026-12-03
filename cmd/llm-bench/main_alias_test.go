@@ -289,6 +289,12 @@ func TestMainOutputAliasGuardsAllModes(t *testing.T) {
 		// compare the trimmed path; "<labels> " overwrote -labels.
 		{"discrimination manifest-out aliasing labels with a trailing space", "-discriminator-manifest-out must differ from -labels",
 			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", labels + " "}},
+		// #907 review: the report must differ from the manifest under the
+		// spelling typed as well as the trimmed one the writer opens; on
+		// Windows "x " and "x" are one file, so dropping the typed
+		// spelling would approve a pair develop refused.
+		{"discrimination report aliasing a padded manifest-out", "-report must differ from -discriminator-manifest-out",
+			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", discOut + " ", "-report", discOut + " "}},
 		{"discrimination report aliasing manifest-out", "-report must differ from -discriminator-manifest-out",
 			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", discOut, "-report", discOut}},
 		{"blind-render report aliasing artifacts", "-report must differ from -artifacts",

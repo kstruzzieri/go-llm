@@ -819,8 +819,12 @@ func main() {
 			refuseOutputAlias("discrimination-report", "-discriminator-manifest-out", manifestOut, discriminationInputs)
 		}
 		// Output/output collision: both files are written by this invocation.
+		// Compare the spelling typed as well as the trimmed one the writer
+		// opens: on Windows "x " and "x" name one file.
 		refuseReportAlias("discrimination-report", *reportPath,
-			append(discriminationInputs, [2]string{"-discriminator-manifest-out", manifestOut}))
+			append(discriminationInputs,
+				[2]string{"-discriminator-manifest-out", *discriminatorManifestOut},
+				[2]string{"-discriminator-manifest-out", manifestOut}))
 		report, err := runDiscriminationReport(discriminationOptions{
 			LabelsPath:               *labelsPath,
 			ArtifactsPath:            *artifactsPath,
