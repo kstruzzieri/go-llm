@@ -209,7 +209,7 @@ func New(ctx context.Context, opts Options) (*Bundle, error) {
 	listings := make(map[string][]provider.ModelInfo)
 	for _, p := range provs {
 		if err := pReg.Register(p); err != nil {
-			warnings = append(warnings, fmt.Errorf("providerbootstrap: register %q: %w", p.Name(), err))
+			warnings = append(warnings, &ProviderWarning{Provider: p.Name(), Op: "register", Err: err})
 			continue
 		}
 		registered++
@@ -236,7 +236,7 @@ func New(ctx context.Context, opts Options) (*Bundle, error) {
 			if errors.Is(err, provider.ErrDestinationDenied) {
 				return nil, fmt.Errorf("providerbootstrap: refresh %q: %w", p.Name(), err)
 			}
-			warnings = append(warnings, fmt.Errorf("providerbootstrap: refresh %q: %w", p.Name(), err))
+			warnings = append(warnings, &ProviderWarning{Provider: p.Name(), Op: "refresh", Err: err})
 			continue
 		}
 		listings[p.Name()] = listed
@@ -407,3 +407,19 @@ func evidenceBinder(cfg *config.Config) func(string) (provider.EvidenceBinding, 
 		return b, ok
 	}
 }
+
+// ProviderWarning is a non-fatal bootstrap failure of one provider. Op is
+// "register" or "refresh".
+type ProviderWarning struct {
+	Provider string
+	Op       string
+	Err      error
+}
+
+// Error returns providerbootstrap: <op> "<provider>": <err>.
+func (w *ProviderWarning) Error() string {
+	return fmt.Sprintf("providerbootstrap: %s %q: %v", w.Op, w.Provider, w.Err)
+}
+
+// Unwrap returns the underlying failure.
+func (w *ProviderWarning) Unwrap() error { return w.Err }

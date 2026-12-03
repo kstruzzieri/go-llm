@@ -1,6 +1,8 @@
 package pathguard
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -86,5 +88,42 @@ func TestValidateOutsideNonexistentRootUsesLexicalCheck(t *testing.T) {
 	}
 	if err := ValidateOutside(filepath.Join(base, "elsewhere", "sessions.db"), root); err != nil {
 		t.Fatalf("path outside nonexistent root rejected: %v", err)
+	}
+}
+
+func TestValidateOutsideInsideIsErrInsideRoot(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "ws")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(resolvedRoot, "a.db")
+	err = ValidateOutside(inside, root)
+	if !errors.Is(err, ErrInsideRoot) {
+		t.Fatalf("inside: %v", err)
+	}
+	if want := fmt.Sprintf("pathguard: data path %q must be outside root %q", inside, resolvedRoot); err.Error() != want {
+		t.Errorf("Error() = %q, want %q", err.Error(), want)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	err = ValidateOutside(filepath.Join(link, "b.db"), root)
+	if !errors.Is(err, ErrInsideRoot) {
+		t.Errorf("symlink inside: %v", err)
+	}
+	// A resolve error is not an inside-root error.
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = ValidateOutside(filepath.Join(file, "x", "y"), root)
+	if err == nil || errors.Is(err, ErrInsideRoot) {
+		t.Errorf("resolve error = %v, must be non-nil and not ErrInsideRoot", err)
 	}
 }

@@ -1,0 +1,43 @@
+package main
+
+import (
+	"errors"
+	"io/fs"
+	"strings"
+	"syscall"
+
+	"github.com/kstruzzieri/go-llm/provider"
+)
+
+// safeCause turns an error into words that are safe to print: the bounded
+// words of a remote failure, an OS file error's op, path and errno, otherwise
+// nothing. A chain exhaustion with exactly one cause speaks for that cause; with
+// several it says nothing, and the caller uses its fixed generic sentence.
+func safeCause(err error) string {
+	var ce *provider.ChainExhaustedError
+	if errors.As(err, &ce) {
+		if causes := ce.Causes(); len(causes) == 1 {
+			return safeCause(causes[0])
+		}
+		return ""
+	}
+	if kind, status := classifyLookup(err); kind != lookupOther {
+		// No operation or endpoint is known here, so only the words after ": " remain.
+		return strings.TrimPrefix(lookupDetailText(lookupDetail{kind: kind, status: status}), ": ")
+	}
+	return localDetail(err)
+}
+
+// localDetail is "<op> <path>: <errno words>" for a *fs.PathError whose Err is
+// a syscall.Errno, and "" for anything else.
+func localDetail(err error) string {
+	var pe *fs.PathError
+	if !errors.As(err, &pe) {
+		return ""
+	}
+	var errno syscall.Errno
+	if !errors.As(pe.Err, &errno) {
+		return ""
+	}
+	return pe.Op + " " + displayField(pe.Path) + ": " + errno.Error()
+}

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
@@ -588,5 +589,35 @@ func TestPruneWarning(t *testing.T) {
 				t.Fatalf("pruneWarning = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSharedStoreCause(t *testing.T) {
+	root := t.TempDir()
+	s := openShared(t, xdg(filepath.Join(root, "data")), root)
+	if s.Status() != StoreMemoryOnly || s.Cause() == nil {
+		t.Fatalf("memory-only: status %q cause %v", s.Status(), s.Cause())
+	}
+	if want := "fingerprint cache degraded to in-memory: " + s.Cause().Error(); s.Warning() != want {
+		t.Errorf("warning %q, want %q", s.Warning(), want)
+	}
+	if !errors.Is(s.Cause(), pathguard.ErrInsideRoot) {
+		t.Errorf("cause %v is not ErrInsideRoot", s.Cause())
+	}
+
+	old := openMemoryStore
+	openMemoryStore = func(context.Context) (*sql.DB, *SQLiteStore, *memoryPin, error) {
+		return nil, nil, nil, errors.New("no memory")
+	}
+	t.Cleanup(func() { openMemoryStore = old })
+	d := openShared(t, xdg(filepath.Join(root, "data")), root)
+	if d.Status() != StoreDisabled || !errors.Is(d.Cause(), pathguard.ErrInsideRoot) {
+		t.Errorf("disabled: status %q cause %v", d.Status(), d.Cause())
+	}
+
+	openMemoryStore = old
+	f := openShared(t, xdg(t.TempDir()), "")
+	if f.Cause() != nil {
+		t.Errorf("file store cause = %v, want nil", f.Cause())
 	}
 }
