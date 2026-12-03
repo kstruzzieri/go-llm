@@ -813,12 +813,14 @@ func main() {
 		}
 		discriminationInputs := [][2]string{
 			{"-labels", *labelsPath}, {"-artifacts", *artifactsPath}, {"-corpus-manifest", *corpusManifestPath}}
-		if strings.TrimSpace(*discriminatorManifestOut) != "" {
-			refuseOutputAlias("discrimination-report", "-discriminator-manifest-out", *discriminatorManifestOut, discriminationInputs)
+		// The manifest writer trims its path; guard and write the same string (#907).
+		manifestOut := strings.TrimSpace(*discriminatorManifestOut)
+		if manifestOut != "" {
+			refuseOutputAlias("discrimination-report", "-discriminator-manifest-out", manifestOut, discriminationInputs)
 		}
 		// Output/output collision: both files are written by this invocation.
 		refuseReportAlias("discrimination-report", *reportPath,
-			append(discriminationInputs, [2]string{"-discriminator-manifest-out", *discriminatorManifestOut}))
+			append(discriminationInputs, [2]string{"-discriminator-manifest-out", manifestOut}))
 		report, err := runDiscriminationReport(discriminationOptions{
 			LabelsPath:               *labelsPath,
 			ArtifactsPath:            *artifactsPath,
@@ -826,7 +828,7 @@ func main() {
 			TopModels:                splitCommaList(*topModels),
 			FloorModel:               *floorModel,
 			GateSource:               *gateSource,
-			DiscriminatorManifestOut: *discriminatorManifestOut,
+			DiscriminatorManifestOut: manifestOut,
 		})
 		if err != nil {
 			log.Fatalf("llm-bench: discrimination-report: %v", err)
@@ -1490,12 +1492,17 @@ func trimTrailingPathSeparators(path string) string {
 // Mirrors the hardened -blind-ingest -labels-out guard across EVERY output
 // flag (external PR review P1: -report could clobber the artifacts JSONL);
 // inputs are ordered (flag, path) pairs so the failure is deterministic.
-// Blank input paths (unset optional flags) are skipped so call sites can
-// list every mode input unconditionally.
+// Empty input paths (unset optional flags) are skipped so call sites can
+// list every mode input unconditionally. A whitespace-only input is compared
+// like any other path, because its consumer may read a file of that name
+// (#907); the exception is -judge-cache, whose own rule turns the cache off
+// for whitespace. Refusing a whitespace input its consumer would ignore is
+// deliberately conservative: refusing an odd pair is safe, overwriting an
+// input is not.
 func refuseOutputAlias(mode, outFlag, outPath string, inputs [][2]string) {
 	for _, in := range inputs {
 		inFlag, inPath := in[0], in[1]
-		if strings.TrimSpace(inPath) == "" {
+		if inPath == "" || inFlag == "-judge-cache" && strings.TrimSpace(inPath) == "" {
 			continue
 		}
 		if inFlag == "-judge-cache" {
@@ -1522,9 +1529,11 @@ func refuseOutputAlias(mode, outFlag, outPath string, inputs [][2]string) {
 }
 
 // refuseReportAlias applies refuseOutputAlias to the -report flag when it is
-// set (an empty -report writes to stdout and can alias nothing).
+// set (an empty -report writes to stdout and can alias nothing). "Set" is the
+// report writers' own test, reportPath != "": they write a whitespace-only
+// -report to a file of that name (#907).
 func refuseReportAlias(mode, reportPath string, inputs [][2]string) {
-	if strings.TrimSpace(reportPath) == "" {
+	if reportPath == "" {
 		return
 	}
 	refuseOutputAlias(mode, "-report", reportPath, inputs)

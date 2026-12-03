@@ -285,6 +285,10 @@ func TestMainOutputAliasGuardsAllModes(t *testing.T) {
 			[]string{"-paired-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-report", corpus}},
 		{"discrimination manifest-out aliasing corpus manifest", "-discriminator-manifest-out must differ from -corpus-manifest",
 			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", corpus}},
+		// #907: the manifest writer trims its path, so the guard must
+		// compare the trimmed path; "<labels> " overwrote -labels.
+		{"discrimination manifest-out aliasing labels with a trailing space", "-discriminator-manifest-out must differ from -labels",
+			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", labels + " "}},
 		{"discrimination report aliasing manifest-out", "-report must differ from -discriminator-manifest-out",
 			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", discOut, "-report", discOut}},
 		{"blind-render report aliasing artifacts", "-report must differ from -artifacts",
