@@ -337,6 +337,47 @@ func TestEarlyFailureFlushesRecordedProblems(t *testing.T) {
 			t.Errorf("the -allow-write entry is not flushed once before the fatal line:\n%s", stderr)
 		}
 	})
+	// Problems conclusive before the chain check are recorded before it, so
+	// a check that fails flushes them once, ahead of main's fatal line: the
+	// automatic index's data-directory problem, -progressive's missing
+	// summarize route, and -grounding under -no-rag.
+	t.Run("problems known before the check", func(t *testing.T) {
+		m := newMock857(t, "agent-model", "embed-model")
+		cfg := cfg857(t, prov857("local", m.URL), model857("agent", "agent-model", "local", weak857)+
+			`,"embedding":{"name":"embed-model","provider":"local","type":"embedding","dimensions":768,"capabilities":["embed"]}`,
+			`"agent":"agent","embedding":"embedding"`)
+		for _, tc := range []struct {
+			name  string
+			args  func(root string) []string
+			env   func(root string) []string
+			entry string
+		}{
+			{"automatic index", func(root string) []string { return dropFlags(viewArgs(cfg, root, "-profile", "trusted"), "-no-rag") },
+				func(root string) []string { return []string{"XDG_DATA_HOME=" + filepath.Join(root, "data")} },
+				"Off: the automatic workspace index."},
+			{"-progressive", func(root string) []string {
+				return dropFlags(viewArgs(cfg, root, "-progressive"), "-no-rag", "-no-auto-index")
+			}, nil, "-progressive is partial: no summarize model is configured"},
+			{"-grounding -no-rag", func(root string) []string { return viewArgs(cfg, root, "-grounding") }, nil,
+				"-grounding had no effect: retrieval is off"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var env []string
+				if tc.env != nil {
+					env = tc.env(root)
+				}
+				exit, _, stderr := runMainEnv(t, env, tc.args(root)...)
+				flushed, fatal, ok := strings.Cut(stderr, "golem: the agent chain failed its tool-capability check")
+				if exit != 1 || !ok || strings.Count(flat(flushed), tc.entry) != 1 || strings.Contains(flat(fatal), tc.entry) {
+					t.Errorf("exit %d; %q is not flushed once before the fatal line:\n%s", exit, tc.entry, stderr)
+				}
+			})
+		}
+	})
 	// The failed check's own lookup entry is the one entry: the flush does
 	// not repeat the same provider's listing failure (Decision 4).
 	t.Run("the failed check is the listing", func(t *testing.T) {

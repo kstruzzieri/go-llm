@@ -80,6 +80,12 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 			issue: gateIssue(dec, opts.ragDB, expected)}
 	}
 
+	// An automatic-index path that failed validation is no path: its
+	// data-directory problem explains retrieval, and an empty path would
+	// discover a pointer relative to the working directory.
+	if opts.autoDBPath == "" {
+		return retrieveResult{suppressNotice: true}
+	}
 	// Auto-discovery resolves the atomic pointer first and falls back to the
 	// immutable legacy DB/sidecar pair only when no pointer exists.
 	gen, err := resolveActiveGeneration(ctx, opts.autoDBPath, opts.workspaceID)

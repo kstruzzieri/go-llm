@@ -1369,6 +1369,27 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			view.flush(stderr, spacer, flushFacts, f)
 		}
 	}()
+	// Problems whose inputs were settled before admission are recorded now,
+	// so any later setup failure flushes them. Their repairs need only the
+	// config's path, known before bootstrap.
+	earlyFacts := repairFacts{configPath: shortHome(configRepairPath(origin, loaded)), loaded: loaded}
+	// retrievalProblem says a retrieval problem is listed, so -grounding's
+	// own entry can point at it.
+	retrievalProblem := autoErr != nil && retrievalEnabled && f.ragDB == ""
+	if retrievalProblem {
+		p, _, _ := indexDBPath(os.Getenv, root)
+		view.addStore(storeIssueFor(os.Getenv, root, featureAutoIndex, p, autoErr))
+	}
+	// #477 D8: the summarize chain is the frozen route resolved before
+	// admission; a recommend route is the empty chain.
+	if f.progressive && autoIndexEnabled(f, autoErr, embChainErr) && len(summarizeRoute.Chain) == 0 {
+		view.problems = append(view.problems, progressivePartialProblem(earlyFacts))
+	}
+	// -no-rag keeps retrieval off whatever is built below; the other
+	// -grounding problems wait for the retrieval build.
+	if p := groundingProblem(f, false, false, false, "", earlyFacts); p != nil && f.noRag {
+		view.problems = append(view.problems, *p)
+	}
 
 	// Keep admitted sessions through tool assembly, and close them on every
 	// later startup failure as well as normal exit. No provider probe precedes this.
@@ -1450,7 +1471,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// #857 C1-C3: recorded now, so a failure before bootstrap names them;
 	// C1 is redrawn with the full repair facts once bootstrap returns.
 	view.backendIssues = backendRes.issues
-	view.backend, _ = backendProblems(backendRes.issues, repairFacts{configPath: shortHome(configRepairPath(origin, loaded)), loaded: loaded})
+	view.backend, _ = backendProblems(backendRes.issues, earlyFacts)
 	if backendRes.source == "discovered" {
 		pinned, perr := provider.NewDestination(backendRes.providerKey, backendRes.baseURL)
 		if perr != nil {
@@ -1587,13 +1608,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		inputCeilingLine = ""
 	}
 
-	// retrievalProblem says a retrieval problem is listed, so -grounding's
-	// own entry can point at it.
-	retrievalProblem := autoErr != nil && retrievalEnabled && f.ragDB == ""
-	if retrievalProblem {
-		p, _, _ := indexDBPath(os.Getenv, root)
-		view.addStore(storeIssueFor(os.Getenv, root, featureAutoIndex, p, autoErr))
-	}
 	feedbackOpener := hooks.openFeedback
 	if feedbackOpener == nil {
 		feedbackOpener = openFeedbackService
@@ -1734,7 +1748,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// A warming readyRetrieve counts as available: its later generation is built
 	// through the same recorder.
 	if p := groundingProblem(f, retrieve != nil, retrievalProblem, embChainErr != nil, groundingMissing, repairs()); p != nil {
-		view.problems = append(view.problems, *p)
+		if !f.noRag { // -no-rag's was recorded after admission
+			view.problems = append(view.problems, *p)
+		}
 		groundingSvc = nil
 	}
 
@@ -2146,9 +2162,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	summarizeChain := summarizeRoute.Chain
 	var sourceSummarizer rag.SourceSummaryGenerator
 	if f.progressive && autoIndexEnabled(f, autoErr, embChainErr) {
-		if len(summarizeChain) == 0 {
-			view.problems = append(view.problems, progressivePartialProblem(repairs()))
-		}
+		// With no summarize route, its problem was recorded after admission.
 		sourceSummarizer = routerSourceSummaryGenerator(bundle.Router, summarizeChain, usage)
 	}
 

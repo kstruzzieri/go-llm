@@ -42,6 +42,27 @@ func TestEnableRetrieve_NoRagSuppressesNotice(t *testing.T) {
 	}
 }
 
+// An automatic-index path that failed validation is no path: discovery must
+// not read an index pointer relative to the working directory (an unrelated
+// .active.json there), and the data-directory problem stands alone. An
+// explicit -rag-db is still opened.
+func TestEnableRetrieve_RefusedAutoPathSkipsDiscovery(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile(".active.json", []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{})
+	if got.reader != nil || got.issue != nil || !got.suppressNotice {
+		t.Errorf("refused auto path = reader %v, issue %+v, suppressNotice %v; want nothing but a suppressed notice",
+			got.reader != nil, got.issue, got.suppressNotice)
+	}
+	missing := filepath.Join(t.TempDir(), "missing.db")
+	got = enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: missing})
+	if got.issue == nil || got.issue.kind != retrieveNotFound {
+		t.Errorf("explicit -rag-db issue = %+v, want not found", got.issue)
+	}
+}
+
 func TestEnableRetrieve_AutoRegistersOnMatch(t *testing.T) {
 	dataDir := t.TempDir()
 	dbPath := filepath.Join(dataDir, "indexes", "k.db")
