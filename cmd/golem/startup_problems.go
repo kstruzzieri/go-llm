@@ -347,12 +347,12 @@ func storeEntry(g []storeIssue) attentionEntry {
 	path := cleanPart(shortHome(si.resource))
 	dir := cleanPart(shortHome(filepath.Dir(si.resource)))
 	var words, consequences []string
-	plural := len(g) > 1
+	plural := false
 	for _, f := range storeFeatures(g) {
 		t := storeFeatureText[f]
 		words = append(words, t.words)
 		consequences = append(consequences, t.consequence)
-		plural = plural || t.plural
+		plural = plural || t.plural || len(words) > 1
 	}
 	e := attentionEntry{consequence: strings.Join(consequences, " "), fix: parts("check that ", dir, " is writable, then restart golem")}
 	for _, m := range g {

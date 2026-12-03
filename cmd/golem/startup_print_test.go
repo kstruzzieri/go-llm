@@ -1233,7 +1233,9 @@ func TestEditUnavailableProblem(t *testing.T) {
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
 	cfg, _ := spacingConfig(t)
-	_, stderr, err := runView(t, "", runHooks{}, viewArgs(cfg, t.TempDir(), "-input-ceiling", "4096")...)
+	// Recipes from a folder of their own: without HOME, macOS has no config
+	// folder, which is a problem of its own (B16).
+	_, stderr, err := runView(t, "", storeHooks(t), viewArgs(cfg, t.TempDir(), "-input-ceiling", "4096")...)
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}

@@ -19,9 +19,9 @@ func stubVerifierBudget(t *testing.T) *[]time.Duration {
 	orig := buildVerifierFn
 	t.Cleanup(func() { buildVerifierFn = orig })
 	var got []time.Duration
-	buildVerifierFn = func(_ string, _ agenttools.SandboxConfig, budget time.Duration) (*agenttools.VerifyCommand, string, error) {
+	buildVerifierFn = func(_ string, _ agenttools.SandboxConfig, budget time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
 		got = append(got, budget)
-		return nil, "", nil
+		return nil, verifierNotice{}, nil
 	}
 	return &got
 }

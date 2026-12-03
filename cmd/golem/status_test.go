@@ -231,7 +231,9 @@ func TestRecipeReservedIncludesStatus(t *testing.T) {
 	r := reviewRecipe()
 	r.Name = "status"
 	writeRecipe(t, dir, "status.recipe.json", r)
-	got := loadRecipes(io.Discard, &replSession{commandsDir: dir})
+	sess := &replSession{commandsDir: dir}
+	loadRecipes(sess)
+	got := sess.collisions
 	if want := []recipeCollision{{"status", filepath.Join(dir, "status.recipe.json")}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("collisions = %+v, want %+v", got, want)
 	}
@@ -1290,7 +1292,7 @@ func TestAttentionOrderCeilingSlot(t *testing.T) {
 			[]string{"a", "b", "live ceiling", "recipe /help clashes with a built-in command"}},
 	} {
 		var got []string
-		for _, x := range tc.v.attentionOrder(repairFacts{}, tc.ceiling, nil, clash) {
+		for _, x := range tc.v.attentionOrder(repairFacts{}, tc.ceiling, nil, clash, nil) {
 			got = append(got, partsText(x.headline))
 		}
 		if !slices.Equal(got, tc.want) {

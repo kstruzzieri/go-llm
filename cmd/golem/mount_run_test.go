@@ -588,9 +588,9 @@ func TestStartupVerifierPolicyErrorAbortsStartup(t *testing.T) {
 	orig := buildVerifierFn
 	t.Cleanup(func() { buildVerifierFn = orig })
 	calls := 0
-	buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, string, error) {
+	buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
 		calls++
-		return nil, "", fmt.Errorf("stub backend: %w", agenttools.ErrSandboxPolicy)
+		return nil, verifierNotice{}, fmt.Errorf("stub backend: %w", agenttools.ErrSandboxPolicy)
 	}
 	stdin, stdout, stderr := runTestFiles(t)
 	ready := false

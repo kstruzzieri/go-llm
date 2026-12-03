@@ -103,7 +103,7 @@ func TestGitLocalFilterDriverRequiresCompleteRecords(t *testing.T) {
 				t.Cleanup(func() { gitContextRawCap = saved })
 			}
 			fake := fakeGit(t, "printf '"+tc.output+"'\n")
-			key, err := gitLocalFilterDriver(context.Background(), fake, t.TempDir())
+			key, _, err := gitLocalFilterDriver(context.Background(), fake, t.TempDir())
 			if (err != nil) != tc.wantErr || key != tc.wantKey {
 				t.Fatalf("gitLocalFilterDriver(%q) = %q, %v; want key %q, error %v", tc.name, key, err, tc.wantKey, tc.wantErr)
 			}

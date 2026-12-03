@@ -195,8 +195,10 @@ type startupView struct {
 	// chain and dispatch are the startup chain checks that passed: the agent
 	// chain's and the -dispatch-role chain's. A failed check is main's.
 	chain, dispatch []chainOutcome
-	// collisions are the startup recipes named like built-in commands.
+	// collisions are the startup recipes named like built-in commands, and
+	// recipes the startup recipe problems after them.
 	collisions []recipeCollision
+	recipes    []recipeIssue
 	// stores are the store failures addStore recorded, by entry.
 	stores []storeGroup
 }
@@ -207,18 +209,19 @@ func (v *startupView) attention(rf repairFacts) []attentionEntry {
 	if v.ceilingEntry > 0 {
 		ceiling = &v.problems[v.ceilingEntry-1]
 	}
-	return v.attentionOrder(rf, ceiling, v.chain, v.collisions)
+	return v.attentionOrder(rf, ceiling, v.chain, v.collisions, v.recipes)
 }
 
 // attentionOrder is the one needs-attention order, shared by startup and
 // /status so both number a problem the same: the non-chain problems in
 // recorded order with ceiling (nil for none) at the startup ceiling's slot,
 // or after them when startup had none; then chain's entries, the startup
-// dispatch chain's, and one per collision. Deferred chain entries are notes,
-// never problems, and so are the candidates a recommendation skipped before
-// one passed: the user configured no chain to fall short of (spec section 5);
+// dispatch chain's, one per collision, then the other recipe problems.
+// Deferred chain entries are notes, never problems, and so are the
+// candidates a recommendation skipped before one passed: the user configured
+// no chain to fall short of (spec section 5);
 // -v still lists them.
-func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, chain []chainOutcome, collisions []recipeCollision) []attentionEntry {
+func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, chain []chainOutcome, collisions []recipeCollision, recipes []recipeIssue) []attentionEntry {
 	out := slices.Clone(v.problems)
 	switch {
 	case v.ceilingEntry > 0 && ceiling != nil:
@@ -232,6 +235,9 @@ func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, ch
 	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
 	for _, c := range collisions {
 		out = append(out, c.problem())
+	}
+	for _, r := range recipes {
+		out = append(out, r.problem())
 	}
 	return out
 }

@@ -1,0 +1,262 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+)
+
+// These cover the remaining local problems (#857 PR 3, rows B12-B18): the
+// verifier, git context and recipes. Each names its repair; none prints git,
+// SQLite or JSON error text.
+
+// B12: a .golem.json that is not valid, or whose command cannot be prepared,
+// is a problem at startup, while the slot's disabled reason, which reaches
+// the model, keeps its bytes at startup and after /allow-write.
+func TestVerifierProblemKeepsDisableText(t *testing.T) {
+	var reasons []string
+	old := disableVerifierFn
+	disableVerifierFn = func(s *agenttools.VerifierSlot, reason string) {
+		reasons = append(reasons, reason)
+		old(s, reason)
+	}
+	t.Cleanup(func() { disableVerifierFn = old })
+	const missing = `verification disabled: tools: verify command: resolve "definitely-not-on-path-347": executable "definitely-not-on-path-347" not found in PATH`
+	for _, tc := range []struct {
+		name, body, reason, headline, fix string
+	}{
+		{"not valid", `{"verify":`, "verification disabled: .golem.json: invalid JSON: unexpected EOF",
+			"post-write verification is off: .golem.json is not valid", "fix .golem.json (see docs/golem.md, post-write verification), then restart golem"},
+		{"command not prepared", `{"verify":{"argv":["definitely-not-on-path-347"]}}`, missing,
+			"post-write verification is off: its command could not be prepared", "check the verify command in .golem.json"},
+	} {
+		t.Run("startup/"+tc.name, func(t *testing.T) {
+			spacingEnv(t)
+			cfg, _ := spacingConfig(t)
+			root := t.TempDir()
+			writeGolemJSON(t, root, tc.body)
+			reasons = nil
+			_, stderr, err := runView(t, "", storeHooks(t), viewArgs(cfg, root, "-allow-write", "-input-ceiling", "4096")...)
+			if err != nil {
+				t.Fatalf("run: %v\n%s", err, stderr)
+			}
+			if !slices.Equal(reasons, []string{tc.reason}) {
+				t.Errorf("slot reasons = %q, want [%q]", reasons, tc.reason)
+			}
+			want := entryFlat("1  "+tc.headline, "Writes are not verified.", tc.fix)
+			if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
+				t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+			}
+			if strings.Contains(stderr, "verification disabled") || strings.Contains(stderr, "invalid JSON") || strings.Contains(stderr, "not found in PATH") {
+				t.Errorf("the raw notice printed:\n%s", stderr)
+			}
+		})
+		t.Run("/allow-write/"+tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeGolemJSON(t, root, tc.body)
+			sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
+			reasons = nil
+			var out strings.Builder
+			_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
+			if !slices.Equal(reasons, []string{tc.reason}) || !strings.Contains(out.String(), tc.reason+"\n") {
+				t.Errorf("slot reasons = %q, out = %q; want [%q] and the notice", reasons, out.String(), tc.reason)
+			}
+		})
+	}
+}
+
+// gitProblemRun runs a REPL in repo with git context on and returns stderr.
+func gitProblemRun(t *testing.T, repo string, verbose bool) string {
+	t.Helper()
+	cfg, _ := spacingConfig(t)
+	args := dropFlags(viewArgs(cfg, repo, "-input-ceiling", "4096"), "-no-git-context")
+	if verbose {
+		args = append(args, "-v")
+	}
+	_, stderr, err := runView(t, "", storeHooks(t), args...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	return stderr
+}
+
+// B13: a repository-local config include refuses git context; the entry
+// says which config holds it and how to remove it, and never git's text.
+func TestGitConfigRefusedProblem(t *testing.T) {
+	for _, verbose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v=%t", verbose), func(t *testing.T) {
+			spacingEnv(t)
+			repo := gitContextTestRepo(t)
+			gitContextTestCommit(t, repo, "a.go", "package a\n", "base")
+			gitContextTestRun(t, repo, "config", "include.path", "extra.cfg")
+			stderr := gitProblemRun(t, repo, verbose)
+			want := entryFlat("1  git context is off: the repository's local config includes another file",
+				"Golem works without git status in its prompt.", "remove it from .git/config (or the worktree config), or pass -no-git-context")
+			if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
+				t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+			}
+			// A git failure has no safe text: no Detail line, even under -v.
+			if strings.Contains(stderr, "Detail:") || strings.Contains(stderr, "git context disabled") || strings.Contains(stderr, "include.path") {
+				t.Errorf("git text, a detail or the old line printed:\n%s", stderr)
+			}
+		})
+	}
+}
+
+// B13, worktree config: the refusal says which config holds the key.
+func TestGitWorktreeConfigRefusedProblem(t *testing.T) {
+	spacingEnv(t)
+	repo := gitContextTestRepo(t)
+	gitContextTestCommit(t, repo, "a.go", "package a\n", "base")
+	gitContextTestRun(t, repo, "config", "extensions.worktreeConfig", "true")
+	gitContextTestRun(t, repo, "config", "--worktree", "include.path", "extra.cfg")
+	stderr := gitProblemRun(t, repo, false)
+	want := entryFlat("1  git context is off: the worktree's config includes another file",
+		"Golem works without git status in its prompt.", "remove it from .git/config (or the worktree config), or pass -no-git-context")
+	if got := flat(attentionOf(stderr)); !strings.Contains(got, want) {
+		t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+	}
+}
+
+// B14: a failed git log (a missing parent commit) is a problem naming the
+// command to run, with no detail.
+func TestGitLogFailedProblem(t *testing.T) {
+	spacingEnv(t)
+	repo := gitContextTestRepo(t)
+	gitContextTestCommit(t, repo, "a.go", "package a\n", "base")
+	parent := strings.TrimSpace(gitContextTestRun(t, repo, "rev-parse", "HEAD"))
+	gitContextTestCommit(t, repo, "b.go", "package a\n", "second")
+	if err := os.Remove(filepath.Join(repo, ".git", "objects", parent[:2], parent[2:])); err != nil {
+		t.Fatal(err)
+	}
+	stderr := gitProblemRun(t, repo, true)
+	want := entryFlat("1  git context is off: git log failed", "Golem works without git status in its prompt.",
+		"run git log in the workspace to see why, or pass -no-git-context")
+	if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
+		t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+	}
+	if strings.Contains(stderr, "Detail:") || strings.Contains(stderr, parent) || strings.Contains(stderr, "fatal:") {
+		t.Errorf("git text or a detail printed:\n%s", stderr)
+	}
+}
+
+// B18 and decision 7: recipe problems are counted REPL problems; a
+// successful /recipes reload replaces them (a fixed recipe leaves /status),
+// a failed one keeps the catalog and the problems.
+func TestRecipeProblemsReplacedOnReload(t *testing.T) {
+	spacingEnv(t)
+	cfg, _ := spacingConfig(t)
+	dir := filepath.Join(t.TempDir(), "commands")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(dir, "bad.recipe.json")
+	if err := os.WriteFile(bad, []byte(`{"version":1`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := reviewRecipe()
+	r.Name = "dupe"
+	writeRecipe(t, dir, "d1.recipe.json", r)
+	writeRecipe(t, dir, "d2.recipe.json", r)
+	live := startLiveREPL(t, runHooks{afterSessionReady: func(s *replSession) error {
+		s.commandsDir = dir
+		return nil
+	}}, viewArgs(cfg, t.TempDir())...)
+	invalid := entryFlat("recipe bad.recipe.json was not loaded: it is not a valid recipe", "Golem works without it.", "fix "+bad+", then /recipes reload")
+	dupe := func(file string) string {
+		return entryFlat("recipe "+file+" was not loaded: another recipe is named /dupe", "Golem works without it.",
+			"fix "+filepath.Join(dir, file)+", then /recipes reload")
+	}
+	startup := flat(attentionOf(readRunTestFile(t, live.err)))
+	for _, want := range []string{flat("── 3 need attention"), invalid, dupe("d1.recipe.json"), dupe("d2.recipe.json")} {
+		if !strings.Contains(startup, want) {
+			t.Errorf("startup lacks %q:\n%s", want, readRunTestFile(t, live.err))
+		}
+	}
+	if stderr := readRunTestFile(t, live.err); strings.Contains(stderr, "recipes: ") || strings.Contains(stderr, "decode:") {
+		t.Errorf("a recipes: line or a decode error printed at startup:\n%s", stderr)
+	}
+	// Fix the invalid one: the reload drops it from /status.
+	writeRecipe(t, dir, "bad.recipe.json", reviewRecipe())
+	live.cmd("/recipes reload")
+	if out := flat(attentionOf(live.cmd("/status"))); !strings.HasPrefix(out, flat("── 2 need attention")) || strings.Contains(out, invalid) ||
+		!strings.Contains(out, dupe("d1.recipe.json")) {
+		t.Errorf("after fixing and reloading:\n%s", out)
+	}
+	// A failed reload keeps the catalog and the problems.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := live.cmd("/recipes reload"); !strings.Contains(got, "reload failed") {
+		t.Fatalf("setup: the reload did not fail: %q", got)
+	}
+	if out := flat(attentionOf(live.cmd("/status"))); !strings.HasPrefix(out, flat("── 2 need attention")) || !strings.Contains(out, dupe("d2.recipe.json")) {
+		t.Errorf("a failed reload changed the problems:\n%s", out)
+	}
+	if got := live.cmd("/recipes"); !strings.Contains(got, "/review") {
+		t.Errorf("a failed reload changed the catalog:\n%s", got)
+	}
+	live.close()
+}
+
+// B16 and B17: with no config folder recipes are off until a restart; an
+// unreadable folder is off until a /recipes reload, its detail the OS error
+// under -v only.
+func TestRecipesLocationUnavailable(t *testing.T) {
+	t.Run("no config folder", func(t *testing.T) {
+		spacingEnv(t)
+		cfg, _ := spacingConfig(t)
+		_, stderr, err := runView(t, "", runHooks{startAutoIndex: noHooks.startAutoIndex, afterSessionReady: func(s *replSession) error {
+			s.commandsDir = ""
+			return nil
+		}}, viewArgs(cfg, t.TempDir(), "-input-ceiling", "4096")...)
+		if err != nil {
+			t.Fatalf("run: %v\n%s", err, stderr)
+		}
+		want := entryFlat("1  recipes are off: golem could not find its config folder", "Golem works without recipes.",
+			"set HOME (or XDG_CONFIG_HOME on Linux) to an absolute path, then restart golem")
+		if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
+			t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+		}
+		if strings.Contains(stderr, "recipes: ") {
+			t.Errorf("the old line printed:\n%s", stderr)
+		}
+	})
+	t.Run("unreadable folder", func(t *testing.T) {
+		spacingEnv(t)
+		cfg, _ := spacingConfig(t)
+		file := filepath.Join(t.TempDir(), "commands")
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, verbose := range []bool{false, true} {
+			args := viewArgs(cfg, t.TempDir(), "-input-ceiling", "4096")
+			if verbose {
+				args = append(args, "-v")
+			}
+			_, stderr, err := runView(t, "", runHooks{startAutoIndex: noHooks.startAutoIndex, afterSessionReady: func(s *replSession) error {
+				s.commandsDir = file
+				return nil
+			}}, args...)
+			if err != nil {
+				t.Fatalf("run: %v\n%s", err, stderr)
+			}
+			want := entryFlat("1  recipes are off: "+file+" could not be read", "Golem works without recipes.", "check "+file+", then /recipes reload")
+			if got := flat(attentionOf(stderr)); !strings.Contains(got, want) {
+				t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+			}
+			if detail := strings.Contains(flat(stderr), flat("Detail: open "+file+": not a directory")); detail != verbose {
+				t.Errorf("-v=%t: Detail shown = %t:\n%s", verbose, detail, stderr)
+			}
+		}
+	})
+}

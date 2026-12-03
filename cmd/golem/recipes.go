@@ -47,10 +47,59 @@ func discoverRecipes(dir string) (map[string]recipe.Recipe, []string, error) {
 }
 
 // recipeProblem is one problem candidate: its diagnostic line, and the
-// collision when its name is a built-in command's (a duplicate included).
+// collision when its name is a built-in command's (a duplicate included),
+// else its problem.
 type recipeProblem struct {
 	line      string
 	collision *recipeCollision
+	issue     recipeIssue
+}
+
+// recipeIssueKind is a recipe problem that is not a collision (rows
+// B16-B18).
+type recipeIssueKind int
+
+const (
+	recipeNoLocation       recipeIssueKind = iota + 1 // B16: no config folder
+	recipeFolderUnreadable                            // B17: the folder could not be read
+	recipeInvalid                                     // B18: not a valid recipe
+	recipeNotRegular                                  // B18: not a regular file
+	recipeDuplicate                                   // B18: another recipe has its name
+	recipeUnreadable                                  // B18: the file could not be read
+)
+
+// recipeIssue is a recipe problem as facts: path is the file or the folder,
+// name the name a duplicate shares, detail safeCause's words.
+type recipeIssue struct {
+	kind   recipeIssueKind
+	path   string
+	name   string
+	detail string
+}
+
+// problem is the needs-attention entry for r.
+func (r recipeIssue) problem() attentionEntry {
+	path := cleanPart(shortHome(r.path))
+	switch r.kind {
+	case recipeNoLocation:
+		return attentionEntry{headline: parts("recipes are off: golem could not find its config folder"),
+			consequence: "Golem works without recipes.",
+			fix:         parts("set ", keep("HOME"), " (or ", keep("XDG_CONFIG_HOME"), " on Linux) to an absolute path, then restart golem")}
+	case recipeFolderUnreadable:
+		return attentionEntry{headline: parts("recipes are off: ", path, " could not be read"),
+			consequence: "Golem works without recipes.", fix: parts("check ", path, ", then ", keep("/recipes reload")), detail: r.detail}
+	}
+	why := parts("it is not a valid recipe")
+	switch r.kind {
+	case recipeNotRegular:
+		why = parts("it is not a regular file")
+	case recipeDuplicate:
+		why = parts("another recipe is named ", field("/"+r.name))
+	case recipeUnreadable:
+		why = parts("it could not be read")
+	}
+	return attentionEntry{headline: parts("recipe ", field(filepath.Base(r.path)), " was not loaded: ", why),
+		consequence: "Golem works without it.", fix: parts("fix ", path, ", then ", keep("/recipes reload")), detail: r.detail}
 }
 
 func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) {
@@ -72,6 +121,8 @@ func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) 
 		filename string
 		r        recipe.Recipe
 		problem  string
+		kind     recipeIssueKind
+		detail   string
 	}
 	var candidates []candidate
 	claims := make(map[string]int)
@@ -84,20 +135,20 @@ func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) 
 		info, err := os.Lstat(path)
 		switch {
 		case err != nil:
-			c.problem = err.Error()
+			c.problem, c.kind, c.detail = err.Error(), recipeUnreadable, safeCause(err)
 		case info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular():
-			c.problem = "candidate is not a regular file (symlinks are not allowed)"
+			c.problem, c.kind = "candidate is not a regular file (symlinks are not allowed)", recipeNotRegular
 		default:
 			c.r, err = recipe.Load(path)
 			if err != nil {
 				cause := strings.TrimPrefix(err.Error(), fmt.Sprintf("recipe: load %q: ", path))
-				c.problem = "invalid recipe: " + strings.TrimPrefix(cause, "recipe: ")
+				c.problem, c.kind = "invalid recipe: "+strings.TrimPrefix(cause, "recipe: "), recipeInvalid
 			} else {
 				claims[c.r.Name]++
 				if reserved[c.r.Name] {
 					c.problem = "/" + c.r.Name + " is reserved by a built-in command"
 				} else if err := recipe.ValidateTemplates(c.r); err != nil {
-					c.problem = "invalid recipe: " + strings.TrimPrefix(err.Error(), "recipe: ")
+					c.problem, c.kind = "invalid recipe: "+strings.TrimPrefix(err.Error(), "recipe: "), recipeInvalid
 				}
 			}
 		}
@@ -106,13 +157,14 @@ func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) 
 	var problems []recipeProblem
 	for _, c := range candidates {
 		if c.r.Name != "" && claims[c.r.Name] > 1 {
-			c.problem = "/" + c.r.Name + " has duplicate recipe names"
+			c.problem, c.kind = "/"+c.r.Name+" has duplicate recipe names", recipeDuplicate
 		}
 		if c.problem == "" {
 			catalog[c.r.Name] = c.r
 			continue
 		}
-		p := recipeProblem{line: fmt.Sprintf("recipes: %s: %s", quotedField(c.filename), gitContextText(c.problem))}
+		p := recipeProblem{line: fmt.Sprintf("recipes: %s: %s", quotedField(c.filename), gitContextText(c.problem)),
+			issue: recipeIssue{kind: c.kind, path: filepath.Join(dir, c.filename), name: c.r.Name, detail: c.detail}}
 		if reserved[c.r.Name] {
 			p.collision = &recipeCollision{name: c.r.Name, file: filepath.Join(dir, c.filename)}
 		}
@@ -134,29 +186,35 @@ func (c recipeCollision) problem() attentionEntry {
 	}
 }
 
-// loadRecipes loads the startup catalog and prints its diagnostics, except
-// for recipes named like built-in commands, which it returns for the startup
-// view to count. /recipes reload prints every diagnostic.
-func loadRecipes(out io.Writer, sess *replSession) []recipeCollision {
+// loadRecipes loads the startup catalog into sess, with its problems for the
+// startup view and /status to count: the recipes named like built-in
+// commands (collisions) and every other one, a folder golem has no name for
+// or cannot read included. It prints nothing; /recipes reload prints every
+// diagnostic.
+func loadRecipes(sess *replSession) {
 	if sess.commandsDir == "" {
-		_, _ = fmt.Fprintln(out, "recipes: directory unavailable")
-		return nil
+		sess.recipeIssues = []recipeIssue{{kind: recipeNoLocation}}
+		return
 	}
 	catalog, problems, err := scanRecipes(sess.commandsDir)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "recipes: directory unavailable: %s\n", gitContextText(err.Error()))
-		return nil
+		sess.recipeIssues = []recipeIssue{{kind: recipeFolderUnreadable, path: sess.commandsDir, detail: safeCause(err)}}
+		return
 	}
 	sess.recipes = catalog
-	var collisions []recipeCollision
+	sess.collisions, sess.recipeIssues = splitRecipeProblems(problems)
+}
+
+// splitRecipeProblems is problems' collisions and their other problems.
+func splitRecipeProblems(problems []recipeProblem) (collisions []recipeCollision, issues []recipeIssue) {
 	for _, p := range problems {
 		if p.collision != nil {
 			collisions = append(collisions, *p.collision)
-			continue
+		} else {
+			issues = append(issues, p.issue)
 		}
-		_, _ = fmt.Fprintln(out, p.line)
 	}
-	return collisions
+	return collisions, issues
 }
 
 func handleRecipes(out io.Writer, sess *replSession, fields []string) {
@@ -187,12 +245,10 @@ func handleRecipes(out io.Writer, sess *replSession, fields []string) {
 		return
 	}
 	sess.recipes = catalog
-	// /status's collisions are the reloaded set; a failed reload keeps them.
-	sess.collisions = nil
+	// /status's recipe problems are the reloaded set; a failed reload keeps
+	// them.
+	sess.collisions, sess.recipeIssues = splitRecipeProblems(problems)
 	for _, p := range problems {
-		if p.collision != nil {
-			sess.collisions = append(sess.collisions, *p.collision)
-		}
 		_, _ = fmt.Fprintln(out, p.line)
 	}
 	_, _ = fmt.Fprintf(out, "recipes: reloaded (%s available)\n", plural(len(catalog), "command", "commands"))

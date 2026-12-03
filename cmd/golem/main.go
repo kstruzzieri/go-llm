@@ -1850,7 +1850,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var journal *checkpointJournal
 	undoPending := 0
 	var verifyCmd *agenttools.VerifyCommand
-	var verifyNotice string
+	var verifyNotice verifierNotice
 	if buildWrite {
 		// D6: -allow-write fails closed on ANY checkpoint lifecycle failure
 		// (store, lease, migration, recovery, state query, hardening) rather
@@ -1899,8 +1899,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			if verifyCmd, verifyNotice, verr = buildVerifierFn(root, sandbox, f.screenBudget); verr != nil {
 				return fmt.Errorf("golem: verifier: %w", verr)
 			}
-			if verifyNotice != "" {
-				warns = append(warns, verifyNotice)
+			if verifyNotice.text != "" {
+				view.problems = append(view.problems, verifyNotice.problem)
 			}
 		}
 	}
@@ -2018,7 +2018,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var gitSnap gitContextSnapshot
 	if !f.noGitContext {
 		if snap, gerr := loadGitContext(ctx, "git", root); gerr != nil {
-			warns = append(warns, "git context disabled: "+gitContextText(gerr.Error()))
+			view.problems = append(view.problems, gitContextProblem(gerr))
 		} else {
 			gitSnap = snap
 			if snap.Absence == gitContextPresent {
@@ -2142,8 +2142,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		if serr != nil {
 			return fmt.Errorf("golem: verifier slot: %w", serr)
 		}
-		if verifyNotice != "" {
-			slot.Disable(verifyNotice)
+		if verifyNotice.text != "" {
+			disableVerifierFn(slot, verifyNotice.text)
 		}
 		if serr := slot.Set(verifyCmd); serr != nil {
 			return fmt.Errorf("golem: verifier: %w", serr)
@@ -2496,8 +2496,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		return runOneShot(ctx, stdout, stderr, interrupts, sess, f.prompt)
 	}
 
-	view.collisions = loadRecipes(stderr, sess)
-	sess.collisions = view.collisions
+	loadRecipes(sess)
+	view.collisions, view.recipes = sess.collisions, sess.recipeIssues
 
 	// /edit is wired regardless of -no-editor: the flag disables the inline
 	// line editor, not external composition. Availability is still gated on

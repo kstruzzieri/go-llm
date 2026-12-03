@@ -225,14 +225,14 @@ func TestGitLocalFilterDriverUsesRepositoryConfig(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", global)
 	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
 	root := gitContextTestRepo(t)
-	if key, err := gitLocalFilterDriver(context.Background(), "git", root); err != nil || key != "" {
+	if key, _, err := gitLocalFilterDriver(context.Background(), "git", root); err != nil || key != "" {
 		t.Fatalf("trusted global definition: key=%q err=%v", key, err)
 	}
 	// Only the config precheck runs; no file is assigned a filter and no
 	// status or driver is executed. GIT_CONFIG must not redirect this query.
 	gitContextTestRun(t, root, "config", "--local", "filter.sample name.clean", "unused")
 	t.Setenv("GIT_CONFIG", os.DevNull)
-	if key, err := gitLocalFilterDriver(context.Background(), "git", root); err != nil || key != "filter.sample name.clean" {
+	if key, worktree, err := gitLocalFilterDriver(context.Background(), "git", root); err != nil || key != "filter.sample name.clean" || worktree {
 		t.Fatalf("repository definition: key=%q err=%v", key, err)
 	}
 }

@@ -140,7 +140,7 @@ func statusAttention(style consoleStyle, sess *replSession, v *startupView) stri
 		}.problem(rf)
 		ceiling = &e
 	}
-	block := renderNeedsAttention(style, v.attentionOrder(rf, ceiling, sel.checkOutcomes, sess.collisions), true, "")
+	block := renderNeedsAttention(style, v.attentionOrder(rf, ceiling, sel.checkOutcomes, sess.collisions, sess.recipeIssues), true, "")
 	if block == "" {
 		return ""
 	}

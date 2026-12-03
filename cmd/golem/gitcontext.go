@@ -383,40 +383,85 @@ func nearestGitEntry(root string) string {
 // precheck and status are separate processes. Global, system and command
 // definitions (git-lfs installs there) are the user's own trust roots and are
 // not reported. `git config --get-regexp` exits 1 when nothing matches.
-func gitLocalFilterDriver(ctx context.Context, gitPath, root string) (string, error) {
+// worktree says the key is in the worktree's config.
+func gitLocalFilterDriver(ctx context.Context, gitPath, root string) (key string, worktree bool, err error) {
 	out, err := runGit(ctx, gitPath, root, "--no-pager", "config", "--null", "--show-scope", "--name-only", "--get-regexp", `^(filter\..*\.(clean|process)|include\.path|includeif\..*\.path)$`)
 	if err != nil {
 		var exit *gitExitError
 		if errors.As(err, &exit) && exit.code == 1 {
-			return "", nil
+			return "", false, nil
 		}
-		return "", err
+		return "", false, err
 	}
 	// This is a safety precheck: a retained prefix cannot establish that no
 	// local driver exists. NUL-delimited scope/key pairs avoid interpreting
 	// whitespace in subsection names or newlines in values as record bounds.
 	raw := out.String()
 	if out.Truncated || !strings.HasSuffix(raw, "\x00") {
-		return "", errors.New("git config: incomplete filter-driver precheck")
+		return "", false, errors.New("git config: incomplete filter-driver precheck")
 	}
 	fields := strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00")
 	if len(fields)%2 != 0 {
-		return "", errors.New("git config: malformed filter-driver precheck")
+		return "", false, errors.New("git config: malformed filter-driver precheck")
 	}
 	for i := 0; i < len(fields); i += 2 {
 		scope, key := fields[i], fields[i+1]
 		if key == "" {
-			return "", errors.New("git config: missing filter-driver key")
+			return "", false, errors.New("git config: missing filter-driver key")
 		}
 		switch scope {
 		case "local", "worktree":
-			return gitContextText(key), nil
+			return gitContextText(key), scope == "worktree", nil
 		case "system", "global", "command":
 		default:
-			return "", errors.New("git config: unknown filter-driver scope")
+			return "", false, errors.New("git config: unknown filter-driver scope")
 		}
 	}
-	return "", nil
+	return "", false, nil
+}
+
+// gitContextError is a failed git context load: the git step that failed
+// (log, or status for every step before it) and, for a refused local
+// config, what it holds and where. Its text and chain are err's.
+type gitContextError struct {
+	err      error
+	log      bool
+	refused  string // "include" or "filter"; "" when git itself failed
+	worktree bool   // the refused key is in the worktree's config
+}
+
+func (e *gitContextError) Error() string { return e.err.Error() }
+func (e *gitContextError) Unwrap() error { return e.err }
+
+// gitContextProblem is the startup entry for a failed load (rows B13, B14).
+// Git's own output is never shown, so it has no detail.
+func gitContextProblem(err error) attentionEntry {
+	ge := &gitContextError{}
+	if !errors.As(err, &ge) {
+		ge = &gitContextError{err: err}
+	}
+	e := attentionEntry{consequence: "Golem works without git status in its prompt."}
+	config := "the repository's local config"
+	if ge.worktree {
+		config = "the worktree's config"
+	}
+	switch ge.refused {
+	case "include":
+		e.headline = parts("git context is off: " + config + " includes another file")
+	case "filter":
+		e.headline = parts("git context is off: " + config + " defines a content filter driver")
+	}
+	if ge.refused != "" {
+		e.fix = parts("remove it from ", keep(".git/config"), " (or the worktree config), or pass ", keep("-no-git-context"))
+		return e
+	}
+	step := "git status"
+	if ge.log {
+		step = "git log"
+	}
+	e.headline = parts("git context is off: " + step + " failed")
+	e.fix = parts("run ", keep(step), " in the workspace to see why, or pass ", keep("-no-git-context"))
+	return e
 }
 
 // loadGitContext captures the repository snapshot for the workspace at root
@@ -425,7 +470,15 @@ func gitLocalFilterDriver(ctx context.Context, gitPath, root string) (string, er
 // other failure (deadline, dubious ownership, bare or corrupt repository,
 // malformed output, other nonzero exit) is returned as an error and the caller
 // decides whether to warn or retain a previous block.
-func loadGitContext(ctx context.Context, gitPath, root string) (gitContextSnapshot, error) {
+func loadGitContext(ctx context.Context, gitPath, root string) (snap gitContextSnapshot, err error) {
+	// Every failure names its step for the startup problem; until git log
+	// runs, that step is status.
+	logStep := false
+	defer func() {
+		if ge := (*gitContextError)(nil); err != nil && !errors.As(err, &ge) {
+			err = &gitContextError{err: err, log: logStep}
+		}
+	}()
 	// Executable availability is decided here, before any process starts: a
 	// start failure after this point is a genuine error. (A vanished
 	// workspace also fails at start with fs.ErrNotExist, and Go reports the
@@ -473,12 +526,14 @@ func loadGitContext(ctx context.Context, gitPath, root string) (gitContextSnapsh
 	// An include in that config can pull in a file a sandboxed command could
 	// have written. Such a repository is refused as a genuine error: startup
 	// warns once and injects nothing, refresh retains the previous block.
-	if key, err := gitLocalFilterDriver(ctx, gitPath, root); err != nil {
+	if key, worktree, err := gitLocalFilterDriver(ctx, gitPath, root); err != nil {
 		return gitContextSnapshot{}, err
 	} else if strings.HasPrefix(key, "include.") || strings.HasPrefix(key, "includeif.") {
-		return gitContextSnapshot{}, fmt.Errorf("git status skipped: repository-local config includes another file (%s)", key)
+		return gitContextSnapshot{}, &gitContextError{refused: "include", worktree: worktree,
+			err: fmt.Errorf("git status skipped: repository-local config includes another file (%s)", key)}
 	} else if key != "" {
-		return gitContextSnapshot{}, fmt.Errorf("git status skipped: repository-local config defines content filter driver %s", key)
+		return gitContextSnapshot{}, &gitContextError{refused: "filter", worktree: worktree,
+			err: fmt.Errorf("git status skipped: repository-local config defines content filter driver %s", key)}
 	}
 
 	out, err = runGit(ctx, gitPath, root, "--no-pager", "--no-optional-locks",
@@ -498,6 +553,7 @@ func loadGitContext(ctx context.Context, gitPath, root string) (gitContextSnapsh
 	st.TotalEntries = out.Lines - 1
 
 	if !st.Unborn {
+		logStep = true
 		out, err = runGit(ctx, gitPath, root, "--no-pager", "log", "--no-color", "--no-show-signature", "--no-decorate",
 			"-n", strconv.Itoa(gitContextCommits), "--format=%h %cs %s")
 		if err != nil {

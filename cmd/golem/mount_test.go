@@ -932,19 +932,19 @@ func TestAllowWritePolicyFailurePublishesNothing(t *testing.T) {
 	valid := `{"verify":{"argv":["` + self + `","__golem_exec_helper__","echo","ok"]}}`
 	for _, tc := range []struct {
 		name  string
-		build func(t *testing.T, root string, policy agenttools.SandboxConfig) (*agenttools.VerifyCommand, string, error)
+		build func(t *testing.T, root string, policy agenttools.SandboxConfig) (*agenttools.VerifyCommand, verifierNotice, error)
 		want  string
 	}{
 		{
 			name: "unsupported backend",
-			build: func(_ *testing.T, root string, _ agenttools.SandboxConfig) (*agenttools.VerifyCommand, string, error) {
+			build: func(_ *testing.T, root string, _ agenttools.SandboxConfig) (*agenttools.VerifyCommand, verifierNotice, error) {
 				return buildVerifier(root, otherOSBackend(), 0)
 			},
 			want: "writes not enabled: verifier: tools: verify command backend: tools: sandbox policy unavailable: ",
 		},
 		{
 			name: "command bound to another root",
-			build: func(t *testing.T, _ string, policy agenttools.SandboxConfig) (*agenttools.VerifyCommand, string, error) {
+			build: func(t *testing.T, _ string, policy agenttools.SandboxConfig) (*agenttools.VerifyCommand, verifierNotice, error) {
 				other := t.TempDir()
 				writeGolemJSON(t, other, valid)
 				return buildVerifier(other, policy, 0)
@@ -960,7 +960,7 @@ func TestAllowWritePolicyFailurePublishesNothing(t *testing.T) {
 			orig := buildVerifierFn
 			t.Cleanup(func() { buildVerifierFn = orig })
 			calls := 0
-			buildVerifierFn = func(r string, p agenttools.SandboxConfig, _ time.Duration) (*agenttools.VerifyCommand, string, error) {
+			buildVerifierFn = func(r string, p agenttools.SandboxConfig, _ time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
 				calls++
 				return tc.build(t, r, p)
 			}

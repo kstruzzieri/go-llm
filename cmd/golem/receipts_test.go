@@ -160,8 +160,8 @@ func TestDurableReceiptSurvivesLaterFailure(t *testing.T) {
 	}
 	orig := buildVerifierFn
 	t.Cleanup(func() { buildVerifierFn = orig })
-	buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, string, error) {
-		return nil, "", errors.New("stub verifier failure")
+	buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
+		return nil, verifierNotice{}, errors.New("stub verifier failure")
 	}
 	args := []string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-rag",
 		"-no-project-context", "-no-session", "-no-memory", "-allow-write"}
