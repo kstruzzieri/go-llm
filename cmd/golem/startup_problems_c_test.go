@@ -361,25 +361,6 @@ func TestEarlyFailureFlushesRecordedProblems(t *testing.T) {
 			}, nil, "-progressive is partial: no summarize model is configured"},
 			{"-grounding -no-rag", func(root string) []string { return viewArgs(cfg, root, "-grounding") }, nil,
 				"-grounding had no effect: retrieval is off"},
-			// Store paths and flag values settle before any store opens.
-			{"invalid -session", func(root string) []string {
-				return dropFlags(viewArgs(cfg, root, "-session", "bad id!"), "-no-session")
-			}, nil, `-session "bad id!" is not a valid session id`},
-			{"session data directory", func(root string) []string { return dropFlags(viewArgs(cfg, root), "-no-session") },
-				func(root string) []string { return []string{"XDG_DATA_HOME=" + filepath.Join(root, "data")} },
-				"Off: saved sessions."},
-			{"memory data directory", func(root string) []string { return dropFlags(viewArgs(cfg, root), "-no-memory") },
-				func(root string) []string { return []string{"XDG_DATA_HOME=" + filepath.Join(root, "data")} },
-				"Off: memory."},
-			{"feedback data directory", func(root string) []string { return dropFlags(viewArgs(cfg, root, "-feedback"), "-no-rag") },
-				func(root string) []string { return []string{"XDG_DATA_HOME=" + filepath.Join(root, "data")} },
-				"Off: behavioral feedback"},
-			{"-feedback-db inside the workspace", func(root string) []string {
-				return dropFlags(viewArgs(cfg, root, "-feedback", "-feedback-db", filepath.Join(root, "fb.db")), "-no-rag")
-			}, nil, "-feedback-db must name a file outside the workspace"},
-			{"-feedback-db unusable", func(root string) []string {
-				return dropFlags(viewArgs(cfg, root, "-feedback", "-feedback-db", ":memory:"), "-no-rag")
-			}, nil, "behavioral feedback is off: -feedback-db could not be used"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root, err := filepath.EvalSymlinks(t.TempDir())

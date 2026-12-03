@@ -1390,41 +1390,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if p := groundingProblem(f, false, false, false, "", earlyFacts); p != nil && f.noRag {
 		view.problems = append(view.problems, *p)
 	}
-	// Store paths and flag values settle before any store opens: a data
-	// directory, -feedback-db or -session that fails is recorded here, and
-	// its store is not opened below. Opening and schema failures stay where
-	// each store opens.
-	feedbackOn := f.feedback && !f.noRag
-	var feedbackAt feedbackPath
-	if feedbackOn {
-		var issue storeIssue
-		if feedbackAt, issue = resolveFeedbackPath(os.Getenv, root, f.feedbackDB); issue.feature != 0 {
-			view.addStore(issue)
-			feedbackOn = false
-		}
-	}
-	var memoryAt string
-	if !f.noMemory || wantAgentMemory {
-		var issues []storeIssue
-		memoryAt, issues = memoryPath(os.Getenv, root, !f.noMemory, wantAgentMemory)
-		for _, si := range issues {
-			view.addStore(si)
-		}
-	}
-	var sessionAt, sessionID string
-	if !f.noSession {
-		switch p, derr := sessionDBPathForWorkspace(os.Getenv, root); {
-		case derr != nil:
-			dp, _ := sessionDBPath(os.Getenv)
-			view.addStore(storeIssueFor(os.Getenv, root, featureSessions, dp, derr))
-		default:
-			if id, ierr := resolveSessionID(sessionIDOpts{fresh: f.fresh, explicit: f.sessionID, root: root}); ierr != nil {
-				view.problems = append(view.problems, invalidSessionProblem(f.sessionID))
-			} else {
-				sessionAt, sessionID = p, id
-			}
-		}
-	}
 
 	// Keep admitted sessions through tool assembly, and close them on every
 	// later startup failure as well as normal exit. No provider probe precedes this.
@@ -1647,13 +1612,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if feedbackOpener == nil {
 		feedbackOpener = openFeedbackService
 	}
-	var feedbackSvc *feedbackService
-	if feedbackOn {
-		var feedbackIssue storeIssue
-		feedbackSvc, feedbackIssue = openFeedbackAt(ctx, root, feedbackAt, os.Getenv,
-			func(line string) { _, _ = fmt.Fprintln(stderr, line) }, feedbackOpener)
-		view.addStore(feedbackIssue)
-	}
+	feedbackSvc, feedbackIssue := openConfiguredFeedback(ctx, f.feedback && !f.noRag, root, f.feedbackDB, os.Getenv,
+		func(line string) { _, _ = fmt.Fprintln(stderr, line) }, feedbackOpener)
+	view.addStore(feedbackIssue)
 	defer func() {
 		report, closeErr := feedbackSvc.close()
 		if line := formatFeedbackReport(report); line != "" {
@@ -1883,10 +1844,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// Durable receipts are immediate stderr lines, outside the spacer and the
 	// startup view: a later startup failure must not drop them.
 	receipt := func(line string) { _, _ = fmt.Fprintln(stderr, line) }
-	var mrt memoryRuntime
-	if memoryAt != "" { // a path that failed was recorded with the early problems
-		mrt = openMemoryAt(ctx, os.Getenv, root, memoryAt, !f.noMemory, wantAgentMemory, receipt)
-	}
+	mrt := openMemoryRuntime(ctx, os.Getenv, root, !f.noMemory, wantAgentMemory, receipt)
 	for _, si := range mrt.issues {
 		view.addStore(si)
 	}
@@ -2126,15 +2084,23 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var sessn *session
 	var sessionLine string
 	view.sessionState = "persistence off"
-	if sessionAt != "" { // a path or id that failed was recorded with the early problems
-		if s, info, oerr := openSession(ctx, sessionAt, sessionID); oerr != nil {
-			view.addStore(storeIssueFor(os.Getenv, root, featureSessions, sessionAt, oerr))
-		} else {
-			sessn = s
-			sessionLine = info.line()
-			view.sessionState = "new session"
-			if info.resumed {
-				view.sessionState = "resumed session"
+	if !f.noSession {
+		switch dbPath, derr := sessionDBPathForWorkspace(os.Getenv, root); {
+		case derr != nil:
+			p, _ := sessionDBPath(os.Getenv)
+			view.addStore(storeIssueFor(os.Getenv, root, featureSessions, p, derr))
+		default:
+			if id, ierr := resolveSessionID(sessionIDOpts{fresh: f.fresh, explicit: f.sessionID, root: root}); ierr != nil {
+				view.problems = append(view.problems, invalidSessionProblem(f.sessionID))
+			} else if s, info, oerr := openSession(ctx, dbPath, id); oerr != nil {
+				view.addStore(storeIssueFor(os.Getenv, root, featureSessions, dbPath, oerr))
+			} else {
+				sessn = s
+				sessionLine = info.line()
+				view.sessionState = "new session"
+				if info.resumed {
+					view.sessionState = "resumed session"
+				}
 			}
 		}
 	}

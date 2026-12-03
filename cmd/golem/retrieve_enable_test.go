@@ -162,26 +162,6 @@ func TestEnableRetrieve_ExplicitMismatchHintHasNoFull(t *testing.T) {
 	}
 }
 
-// An explicit -rag-db file: URI naming an existing index is checked at the
-// file SQLite opens: it is not reported missing, and no entry text carries the
-// value (its query can hold credentials).
-func TestEnableRetrieve_ExplicitURIIsNotMissing(t *testing.T) {
-	const secret = "SYNTHSECRET"
-	dbPath := filepath.Join(t.TempDir(), "explicit.db")
-	seedIndex(t, dbPath, "workspace:ignored", "ollama/OLD")
-	uri := "file:/" + strings.TrimPrefix(filepath.ToSlash(dbPath), "/") + "?cache=private&" + secret
-
-	got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: uri})
-	want := retrieveIssue{kind: retrieveMismatch, explicit: true, path: resolvedDisk(t, dbPath), stored: "ollama/OLD", expected: []string{"ollama/nomic"}}
-	if got.issue == nil || !reflect.DeepEqual(*got.issue, want) {
-		t.Fatalf("issue = %+v, want %+v", got.issue, want)
-	}
-	e := entryTextOf(got.issue.problem(repairFacts{}))
-	if all := e.headline + e.reason + e.consequence + e.fix + e.detail; strings.Contains(all, secret) || strings.Contains(all, "file:") {
-		t.Errorf("the entry carries the -rag-db value: %+v", e)
-	}
-}
-
 func TestEnableRetrieve_ExplicitLegacyEmbeddingFormatRefusesWithoutMutation(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "explicit.db")
 	seedIndex(t, dbPath, "workspace:ignored", "ollama/nomic")

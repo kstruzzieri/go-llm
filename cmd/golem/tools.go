@@ -14,7 +14,6 @@ import (
 	"github.com/kstruzzieri/go-llm/config"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
-	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -461,14 +460,7 @@ func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provid
 	if err != nil {
 		return nil, vsDecision{}, rag.StoreStats{}, stage(retrieveNoEmbedding, err)
 	}
-	// Stat the file SQLite opens: os.Stat reads a file: URI as a relative
-	// path, so an existing index would read as missing. A value Resolve
-	// cannot place is stat'd as given, as before.
-	statPath := dbPath
-	if _, disk, _ := sqlitedsn.Resolve(dbPath, 0); disk != "" {
-		statPath = disk
-	}
-	info, err := os.Stat(statPath)
+	info, err := os.Stat(dbPath)
 	if err != nil {
 		err = fmt.Errorf("golem: rag-db %q: %w", dbPath, err)
 		if errors.Is(err, fs.ErrNotExist) {
