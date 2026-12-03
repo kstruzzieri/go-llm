@@ -371,11 +371,8 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 		{"other transport", func(*testing.T) error {
 			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}}
 		}, lookupTransport},
-		// A URL that does not parse never left the machine.
-		{"malformed URL", func(*testing.T) error {
-			_, err := url.Parse("file:///tmp/%zz")
-			return err
-		}, lookupOther},
+		// A URL that does not parse (url.Parse's *url.Error, Op "parse")
+		// never left the machine.
 		{"request with a malformed URL", func(*testing.T) error {
 			_, err := http.NewRequest(http.MethodGet, "http://x/%zz", nil)
 			return err
