@@ -1366,9 +1366,30 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 	}()
 	// Emit trust decisions now: a later provider failure must not hide a pin
-	// already created at first contact. Package diagnostics exclude raw errors.
+	// already created at first contact (#857 C13-C15). In -p every refusal
+	// keeps its frozen line: it can be the only explanation of the fatal
+	// refusal below. In the REPL a refused alias is a problem, and one the pin
+	// store blocked is the store's entry, recorded below.
 	for _, warning := range mcpWarns {
-		_, _ = fmt.Fprintln(stderr, "warning: mcp: "+warning.Error())
+		var (
+			first   *mcpclient.FirstPinNotice
+			cut     *mcpclient.TruncationNotice
+			blocked *pinUnavailableError
+			refusal *mcpclient.AdmissionError
+		)
+		switch {
+		case errors.As(warning, &first):
+			_, _ = fmt.Fprintln(stderr, mcpFirstPinLine(first))
+		case errors.As(warning, &cut):
+			view.fixedDetails = append(view.fixedDetails, mcpTruncationDetail(cut))
+		case f.promptSet:
+			_, _ = fmt.Fprintln(stderr, "warning: mcp: "+warning.Error())
+		case errors.As(warning, &blocked):
+		case errors.As(warning, &refusal):
+			view.problems = append(view.problems, mcpRefusalProblem(refusal))
+		default:
+			_, _ = fmt.Fprintln(stderr, "warning: mcp: "+warning.Error())
+		}
 	}
 	mcpBlocked := mcpBlockedAliases(mcpWarns)
 	if mcpErr != nil || (f.promptSet && len(mcpBlocked) > 0) {

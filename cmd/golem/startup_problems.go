@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/mcpclient"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -742,4 +744,127 @@ func progressivePartialProblem(rf repairFacts) attentionEntry {
 		consequence: "Golem uses mixed context without generated summaries.",
 		fix:         parts("set defaults.summarize", inConfig(rf), ", then restart golem, or drop ", keep("-progressive")),
 	}
+}
+
+// mcpFirstPinLine is the immediate line for a first pin (#857 C13), in
+// neutral words: nothing is wrong, and the pin is already on disk, so a later
+// startup failure must not hide it.
+func mcpFirstPinLine(n *mcpclient.FirstPinNotice) string {
+	tools := "no tools"
+	if len(n.Tools) > 0 {
+		names := make([]textPart, 0, 2*len(n.Tools))
+		for i, name := range n.Tools {
+			if i > 0 {
+				names = append(names, plain(", "))
+			}
+			names = append(names, field(name))
+		}
+		tools = partsText(parts("tools: ", names))
+	}
+	return partsText(parts("mcp: pinned ", field(n.Alias), " on first contact (", field(n.Digest), "); "+tools+". Use alias= values for stable pins."))
+}
+
+// mcpTruncationDetail is the -v detail for a tool description cut short
+// (#857 C14).
+func mcpTruncationDetail(n *mcpclient.TruncationNotice) string {
+	return partsText(parts("mcp: ", field(n.Alias), ": tool ", field(n.Tool), fmt.Sprintf(" description truncated to %d bytes", n.Bytes)))
+}
+
+// mcpReasonWords are the refusal reasons in plain words (#857 C15). A reason
+// not listed is shown as its identifier.
+var mcpReasonWords = map[string]string{
+	"pin_missing":         "it has no approved pin",
+	"connection_missing":  "its pin records no connection",
+	"connection_changed":  "its connection changed",
+	"connection_mismatch": "its connection does not match its pin",
+	"catalog_changed":     "its tool catalog changed",
+	"digest_mismatch":     "its tool catalog does not match the approved digest",
+	"selection_missing":   "tools -mcp-tools selects are missing",
+	"pin_unavailable":     "its pin could not be read",
+	"unavailable":         "its server could not be reached",
+	"invalid_catalog":     "its tool catalog is not valid",
+	"incomplete_catalog":  "its tool catalog was incomplete",
+	"invalid_config":      "its server specification is not valid",
+	"launch_invalid":      "its command cannot be launched",
+	"redirect_refused":    "its server redirected golem elsewhere",
+	"destination_refused": "its server is not an allowed destination",
+	"pin_durability":      "its pin may not have been saved",
+	"pin_conflict":        "another golem changed its pin",
+	"pin_contention":      "its pin was busy",
+	"canceled":            "startup was canceled",
+}
+
+// mcpReviewReasons are the refusals inspect and approve resolve, as
+// mcpclient's reviewReasons; a candidate digest also needs a review.
+var mcpReviewReasons = map[string]bool{"pin_missing": true, "connection_missing": true, "connection_changed": true, "connection_mismatch": true}
+
+// mcpRefusalProblem words an alias the REPL started without (#857 C15,
+// Decision 5) from AdmissionError's public facts. The repair is inspect and
+// approve only for the reasons approval fixes.
+func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
+	alias := field(ae.Alias)
+	list := func(names []string) []textPart {
+		out := make([]textPart, 0, 2*len(names))
+		for i, n := range names {
+			switch {
+			case i == 0:
+			case i == len(names)-1:
+				out = append(out, plain(" and "))
+			default:
+				out = append(out, plain(", "))
+			}
+			out = append(out, field(n))
+		}
+		return out
+	}
+	words := parts(field(ae.Reason))
+	if w, ok := mcpReasonWords[ae.Reason]; ok {
+		words = parts(w)
+	}
+	e := attentionEntry{consequence: "Golem works without its tools."}
+	switch {
+	case ae.Reason == "env_unset" && len(ae.Names) > 0:
+		verb := " is not set"
+		if len(ae.Names) > 1 {
+			verb = " are not set"
+		}
+		words = parts(list(ae.Names), verb)
+		e.fix = parts("set ", list(ae.Names), " for ", alias)
+	case ae.CandidateDigest != "" || mcpReviewReasons[ae.Reason]:
+		e.fix = parts("review with golem mcp inspect using the same ", keep("-root"), ", server and ", keep("-mcp-env"),
+			" arguments and explicit alias=", alias, ", then golem mcp approve with the ", keep("-digest"), " and ", keep("-connection"), " it prints")
+	case ae.Reason == "pin_unavailable":
+		e.fix = parts("check ", keep("-root"), " and the user data directory (golem/mcp-pins, including connection-hmac.pem), then restart golem")
+	case ae.Reason == "selection_missing":
+		e.fix = parts("check ", keep("-mcp-tools"), " for ", alias)
+	case ae.Reason == "invalid_config" || ae.Reason == "launch_invalid":
+		e.fix = parts("check ", alias, "'s ", keep("-mcp-stdio"), " or ", keep("-mcp-http"), " value")
+	case ae.Reason == "pin_durability" || ae.Reason == "pin_conflict" || ae.Reason == "pin_contention" || ae.Reason == "canceled":
+		e.fix = parts("run golem again")
+	default:
+		e.fix = parts("check ", alias, "'s server, then restart golem")
+	}
+	e.headline = parts("MCP server ", alias, " was not attached: ", words)
+	var facts []string
+	if ae.Reason == "selection_missing" && len(ae.Names) > 0 {
+		facts = append(facts, partsText(parts("Missing: ", list(ae.Names), ".")))
+	}
+	if len(ae.ConnectionChanges) > 0 {
+		facts = append(facts, partsText(parts("Changed: ", list(ae.ConnectionChanges), ".")))
+	}
+	if ae.CandidateDigest != "" {
+		digests := parts("Candidate ", field(ae.CandidateDigest))
+		if ae.PinnedDigest != "" {
+			digests = parts("Pinned ", field(ae.PinnedDigest), "; candidate ", field(ae.CandidateDigest))
+		}
+		if diff := ae.Diff.String(); diff != "" {
+			digests = parts(digests, "; ", cleanPart(diff))
+		}
+		facts = append(facts, partsText(parts(digests, ".")))
+	}
+	if ae.Reason == "pin_durability" {
+		facts = append(facts, "Its bytes may already be published; durability is unconfirmed.")
+	}
+	e.reason = strings.Join(facts, " ")
+	return e
 }

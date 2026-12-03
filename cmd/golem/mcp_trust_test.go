@@ -333,10 +333,11 @@ func TestMCPStartupSummary(t *testing.T) {
 			if empty {
 				count = 0
 			}
-			if !strings.Contains(got, fmt.Sprintf("mcp: attached %d tool(s) from 1 configured server(s)\n", count)) || !strings.Contains(got, "use explicit alias= values for stable pins") || strings.Contains(got, "blocked") {
+			// #857 C13: the first pin is a neutral immediate line.
+			if !strings.Contains(got, fmt.Sprintf("mcp: attached %d tool(s) from 1 configured server(s)\n", count)) || !strings.Contains(got, "mcp: pinned fs on first contact (") || strings.Contains(got, "blocked") {
 				t.Fatalf("first pin: %q", got)
 			}
-			if strings.Contains(readRunTestFile(t, out), "first pin") {
+			if strings.Contains(readRunTestFile(t, out), "pinned") {
 				t.Fatal("notice on stdout")
 			}
 			f.set("changed", map[string]any{"type": "object"})
@@ -720,7 +721,7 @@ func TestMCPFirstPinNoticeSurvivesBootstrapFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected bootstrap failure")
 	}
-	if got := readRunTestFile(t, diag); !strings.Contains(got, "first pin "+mcpDigestA) {
+	if got := readRunTestFile(t, diag); !strings.Contains(got, "mcp: pinned fs on first contact ("+mcpDigestA+")") { // #857 C13
 		t.Fatalf("lost first-pin notice on failure: %q", got)
 	}
 	for range f.server.Sessions() {

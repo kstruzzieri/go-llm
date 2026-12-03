@@ -296,6 +296,24 @@ func TestEarlyFailureFlushesRecordedProblems(t *testing.T) {
 			}
 		}
 	})
+	// Review Focus 3: a flag -p ignored, recorded before an MCP server -p
+	// refuses, is flushed once before main's fatal line; the record and the
+	// per-alias line keep their bytes.
+	t.Run("ignored flag, then a refused MCP server", func(t *testing.T) {
+		config, root := writeRunLifecycleConfig(t)
+		f := newTrustHTTPFixture(t)
+		exit, stdout, stderr := runMainEnv(t, nil, "-config", config, "-root", root, "-no-probe", "-no-cap-probe", "-no-git-context",
+			"-no-project-context", "-no-rag", "-p", "hi", "-allow-write", "-output-format", "json", "-mcp-http", "fs="+f.url)
+		if exit != 1 || stdout != mcpUntrustedRecord {
+			t.Fatalf("exit %d, stdout %q:\n%s", exit, stdout, stderr)
+		}
+		entry := "-allow-write was ignored: -p cannot ask for approval"
+		flushed, fatal, ok := strings.Cut(stderr, "golem: MCP catalog admission failed")
+		if !ok || strings.Count(flat(flushed), entry) != 1 || strings.Contains(fatal, entry) ||
+			!strings.Contains(flushed, "warning: mcp: server \"fs\": pin_missing") {
+			t.Errorf("the -allow-write entry is not flushed once before the fatal line:\n%s", stderr)
+		}
+	})
 	// The failed check's own lookup entry is the one entry: the flush does
 	// not repeat the same provider's listing failure (Decision 4).
 	t.Run("the failed check is the listing", func(t *testing.T) {
