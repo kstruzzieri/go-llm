@@ -625,10 +625,12 @@ func TestSharedFileDifferentRepairsSeparate(t *testing.T) {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
 	block := flat(attentionOf(stderr))
+	// -feedback-db's entry names the file its value resolves to (X1).
+	shown := resolvedDisk(t, db)
 	for _, want := range []string{
 		flat("── 2 need attention"),
-		entryFlat("1  behavioral feedback is off: "+db+" could not be opened", "Golem works without feedback ranking.",
-			"check "+db+", or drop -feedback"),
+		entryFlat("1  behavioral feedback is off: "+shown+" could not be opened", "Golem works without feedback ranking.",
+			"check "+shown+", or drop -feedback"),
 		entryFlat("2  memory and agent memory are off: "+db+" could not be opened",
 			"/remember and memory_search are unavailable. Golem works without agent memory.", "check that "+dir+" is writable, then restart golem"),
 	} {
