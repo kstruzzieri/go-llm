@@ -2,6 +2,32 @@
 
 package tools
 
+import (
+	"context"
+	"io"
+)
+
+// runGroupContained is the Seatbelt foreground runner's lifecycle (#908): the
+// one background jobs use. It starts the command through the background
+// starter's code (no context reaches the spawn), routes ctx's cancellation to
+// the gate's cancel, and waits through unixProcess.Wait, which observes the
+// leader's exit without reaping it, seals the gate with a final group SIGKILL
+// while the unreaped leader still pins the group ID, then reaps. A done ctx
+// spawns nothing.
+func runGroupContained(ctx context.Context, spawn spawnFunc, spec execSpec, stdout, stderr io.Writer) (exitCode int, waitErr, startErr error) {
+	if err := ctx.Err(); err != nil {
+		return -1, nil, err
+	}
+	p, err := unixStarter{spawn: spawn}.start(spec, stdout, stderr)
+	if err != nil {
+		return -1, nil, err
+	}
+	stop := context.AfterFunc(ctx, p.group.cancel)
+	code, _, err := p.Wait()
+	stop()
+	return code, err, nil
+}
+
 // cancel is a foreground run's context cancellation (#908): it kills the
 // leader's PID, then its group, and leaves the gate open. While the gate is
 // open the leader is unreaped, so both IDs are still ours; killing the PID

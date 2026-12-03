@@ -268,6 +268,9 @@ var seatbeltDefaultSystemRoots = []string{
 // loses them. The guard and spawn run under syscall.ForkLock; a fork from C
 // code that skips that lock, concurrent with a spawn, can hand the command the
 // host's launchd connection.
+//
+// A foreground run sends its process group SIGKILL when the leader exits,
+// before the reap, through the same gate background jobs use (#908).
 type seatbeltBackend struct {
 	execPath     string
 	allowNetwork bool
@@ -312,7 +315,7 @@ func newSeatbeltExecBackendAt(execPath string, probe seatbeltProbeFunc, cfg Sand
 	b := &seatbeltBackend{
 		execPath:     execPath,
 		allowNetwork: cfg.AllowNetwork,
-		runner:       unixRunner{spawn: nativeSpawn},
+		runner:       unixRunner{spawn: nativeSpawn, contain: runGroupContained},
 		starter:      unixStarter{spawn: nativeSpawn},
 		tempBase:     seatbeltTempBase,
 		systemRoots: func(workspaceRoot string) ([]string, error) {

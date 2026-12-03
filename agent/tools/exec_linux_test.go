@@ -242,8 +242,12 @@ func TestBwrapConstructorBuildsUnixSeams(t *testing.T) {
 	if !ok {
 		t.Fatalf("backend = %T, want *bwrapBackend", backend)
 	}
-	if _, ok := b.runner.(unixRunner); !ok {
+	runner, ok := b.runner.(unixRunner)
+	if !ok {
 		t.Fatalf("runner = %T, want unixRunner", b.runner)
+	}
+	if runner.contain != nil {
+		t.Error("bwrap runner has a contain hook; its PID namespace ends the command's processes (#908)")
 	}
 	if _, ok := b.starter.(unixStarter); !ok {
 		t.Fatalf("starter = %T, want unixStarter", b.starter)

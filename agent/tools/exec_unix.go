@@ -87,6 +87,11 @@ type unixRunner struct {
 	// Bubblewrap also screens names during its post-run check. It takes this
 	// snapshot after that check so the match count includes those names.
 	deferScreenNotes bool
+	// contain, when set, replaces spawn, Start and Wait: it runs the command
+	// to completion under its own process-group lifecycle and returns the
+	// leader's exit code and wait error, or startErr when the command never
+	// ran. Only the Seatbelt backend sets it (runGroupContained, #908).
+	contain func(ctx context.Context, spawn spawnFunc, spec execSpec, stdout, stderr io.Writer) (exitCode int, waitErr, startErr error)
 }
 
 func newPlatformRunner() commandRunner { return unixRunner{} }
@@ -102,11 +107,22 @@ func (r unixRunner) Run(ctx context.Context, spec execSpec) (execResult, error) 
 	stdout := &cappedBuffer{cap: execStdoutCap}
 	stderr := &cappedBuffer{cap: execStderrCap}
 	outScreen, errScreen := spec.Screen.stream(stdout), spec.Screen.stream(stderr)
-	cmd := spawn(ctx, spec, outScreen, errScreen)
-	if err := cmd.Start(); err != nil {
-		return execResult{TimedOut: errors.Is(err, context.DeadlineExceeded)}, err
+	var exitCode int
+	var waitErr error
+	if r.contain != nil {
+		code, werr, startErr := r.contain(ctx, spawn, spec, outScreen, errScreen)
+		if startErr != nil {
+			return execResult{TimedOut: errors.Is(startErr, context.DeadlineExceeded)}, startErr
+		}
+		exitCode, waitErr = code, werr
+	} else {
+		cmd := spawn(ctx, spec, outScreen, errScreen)
+		if err := cmd.Start(); err != nil {
+			return execResult{TimedOut: errors.Is(err, context.DeadlineExceeded)}, err
+		}
+		waitErr = cmd.Wait()
+		exitCode = cmd.State().ExitCode()
 	}
-	waitErr := cmd.Wait()
 	// A stream holds an unterminated last line until finish; the caller that
 	// owns the screen releases it after this returns.
 	outScreen.finish()
@@ -117,7 +133,7 @@ func (r unixRunner) Run(ctx context.Context, spec execSpec) (execResult, error) 
 		Stderr:          stderr.buf,
 		StdoutTruncated: stdout.truncated,
 		StderrTruncated: stderr.truncated,
-		ExitCode:        cmd.State().ExitCode(),
+		ExitCode:        exitCode,
 	}
 	if !r.deferScreenNotes {
 		res.Notes = spec.Screen.notes()
