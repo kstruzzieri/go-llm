@@ -1011,25 +1011,20 @@ func TestGroundingFlagParsesAndDefaultsOff(t *testing.T) {
 func TestGroundingIgnoredInModesThatRunNoAnswerTurn(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		apply func(flags) (flags, []string)
+		apply func(asked, f flags) (flags, []ignoredFlags)
 		in    flags
+		want  string
 	}{
-		{"task mode", applyTaskMode, flags{planPath: "plan.json", grounding: true}},
-		{"planning mode", applyGoalMode, flags{goalSet: true, grounding: true}},
+		{"task mode", applyTaskMode, flags{planPath: "plan.json", grounding: true}, "-grounding was ignored: task mode runs no answer turns"},
+		{"planning mode", applyGoalMode, flags{goalSet: true, grounding: true}, "-grounding was ignored: planning mode runs no answer turns"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, warns := tc.apply(tc.in)
+			out, ignored := tc.apply(tc.in, tc.in)
 			if out.grounding {
 				t.Fatal("grounding must be cleared: these modes never reach runOnce")
 			}
-			hits := 0
-			for _, w := range warns {
-				if strings.Contains(w, "-grounding") {
-					hits++
-				}
-			}
-			if hits != 1 {
-				t.Fatalf("want exactly one -grounding warning, got %d in %v", hits, warns)
+			if len(ignored) != 1 || partsText(ignored[0].problem().headline) != tc.want {
+				t.Fatalf("want exactly the problem %q, got %+v", tc.want, ignored)
 			}
 		})
 	}

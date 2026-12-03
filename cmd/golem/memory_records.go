@@ -61,14 +61,20 @@ func workingNotesProblem() attentionEntry {
 	}
 }
 
-// agentMemoryRequest applies the flag-level gate: agent memory needs sessions
-// (working records are session-scoped), so -no-session forces it off with a
-// warning instead of an error (fail-open, mirroring the other memory features).
-func agentMemoryRequest(agentMemory, noSession bool) (want bool, warn string) {
-	if agentMemory && noSession {
-		return false, "agent memory disabled: requires a session (drop -no-session)"
+// agentMemoryRequest applies the flag-level gate to f, the normalized flags:
+// agent memory needs sessions (working records are session-scoped), so
+// -no-session or -p forces it off with a problem instead of an error
+// (fail-open, mirroring the other memory features). asked, the flags as
+// passed, picks the problem's wording.
+func agentMemoryRequest(asked, f flags) (want bool, ignored *ignoredFlags) {
+	if !f.agentMemory || !f.noSession {
+		return f.agentMemory, nil
 	}
-	return agentMemory, ""
+	mode := "-no-session"
+	if asked.promptSet {
+		mode = modeOneShot
+	}
+	return false, &ignoredFlags{mode: mode, kind: ignoredAgentMemorySession, flags: []string{"-agent-memory"}}
 }
 
 func appendAgentMemoryTools(tools []agent.Tool, records *memory.MemoryRecordStore, dbPath, workspaceID string, sessn *session) []agent.Tool {

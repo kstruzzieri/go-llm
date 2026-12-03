@@ -631,23 +631,24 @@ func TestAgentMemoryRequest(t *testing.T) {
 	cases := []struct {
 		agentMemory, noSession bool
 		want                   bool
-		warnContains           string
+		headline               string
 	}{
 		{false, false, false, ""},
 		{true, false, true, ""},
-		{true, true, false, "requires a session"},
+		{true, true, false, "-agent-memory was ignored: -no-session turns sessions off"},
 		{false, true, false, ""},
 	}
 	for _, c := range cases {
-		got, warn := agentMemoryRequest(c.agentMemory, c.noSession)
+		f := flags{agentMemory: c.agentMemory, noSession: c.noSession}
+		got, ignored := agentMemoryRequest(f, f)
 		if got != c.want {
 			t.Errorf("agentMemoryRequest(%v, %v) = %v, want %v", c.agentMemory, c.noSession, got, c.want)
 		}
-		if c.warnContains == "" && warn != "" {
-			t.Errorf("agentMemoryRequest(%v, %v) warn = %q, want empty", c.agentMemory, c.noSession, warn)
+		if c.headline == "" && ignored != nil {
+			t.Errorf("agentMemoryRequest(%v, %v) ignored = %+v, want nil", c.agentMemory, c.noSession, ignored)
 		}
-		if c.warnContains != "" && !strings.Contains(warn, c.warnContains) {
-			t.Errorf("agentMemoryRequest(%v, %v) warn = %q, want contains %q", c.agentMemory, c.noSession, warn, c.warnContains)
+		if c.headline != "" && (ignored == nil || partsText(ignored.problem().headline) != c.headline) {
+			t.Errorf("agentMemoryRequest(%v, %v) ignored = %+v, want headline %q", c.agentMemory, c.noSession, ignored, c.headline)
 		}
 	}
 }

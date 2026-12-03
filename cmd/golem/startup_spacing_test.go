@@ -301,8 +301,9 @@ func TestNoticeBatchIsOneBlock(t *testing.T) {
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
 	// #857: the batch holds only what the view does not convert, so this run
-	// gives it two lines: a flag one-shot ignores, and a capability store
-	// that cannot open under a data directory that is a file.
+	// gives it two lines: -grounding with no retrieval, and a capability
+	// store that cannot open under a data directory that is a file. The flag
+	// one-shot ignores (-allow-write) is a problem, not a batch line.
 	data := t.TempDir()
 	if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -310,7 +311,7 @@ func TestNoticeBatchIsOneBlock(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", data)
 	root := t.TempDir()
 	_, stderr, err := runSpacing(t, "-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
-		"-no-rag", "-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-p", "say done", "-allow-write")
+		"-no-rag", "-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-p", "say done", "-allow-write", "-grounding")
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
@@ -321,8 +322,12 @@ func TestNoticeBatchIsOneBlock(t *testing.T) {
 	if !strings.HasPrefix(stderr, "── model servers") || !strings.HasSuffix(stderr[:i], "checks    model list\n\n") || strings.HasSuffix(stderr[:i], "\n\n\n") {
 		t.Errorf("the batch does not follow the model-server section by exactly one blank line:\n%q", stderr[:i])
 	}
-	if strings.Contains(stderr[i:], "\n\n") {
-		t.Errorf("the batch is split by a blank line:\n%q", stderr[i:])
+	batch, _, _ := strings.Cut(stderr[i:], "\n\n")
+	if !strings.HasPrefix(stderr[i+len(batch):], "\n\ngolem: 1 needs attention\n") {
+		t.Errorf("the batch is split by a blank line, or needs attention does not follow it:\n%q", stderr[i:])
+	}
+	if strings.Contains(batch, "allow-write") || !strings.Contains(flat(attentionOf(stderr)), "1 -allow-write was ignored: -p cannot ask for approval") {
+		t.Errorf("-allow-write is a batch line or not the problem:\n%q", stderr)
 	}
 }
 

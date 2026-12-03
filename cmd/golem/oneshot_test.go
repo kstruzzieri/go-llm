@@ -60,35 +60,38 @@ func TestRun_OneShotEmptyPromptErrors(t *testing.T) {
 }
 
 func TestApplyOneShotMode(t *testing.T) {
-	got, warns := applyOneShotMode(flags{promptSet: true, prompt: "x", allowWrite: true, allowExec: true})
+	asked := flags{promptSet: true, prompt: "x", allowWrite: true, allowExec: true}
+	got, ignored := applyOneShotMode(asked, asked)
 	if !got.noSession || !got.noCompress || !got.noMemory {
 		t.Errorf("one-shot must force -no-session, -no-compress, and -no-memory, got %+v", got)
 	}
 	if got.allowWrite || got.allowExec {
 		t.Errorf("one-shot must drop -allow-write/-allow-exec (no interactive approver), got %+v", got)
 	}
-	if len(warns) == 0 || !strings.Contains(strings.Join(warns, "\n"), "one-shot") {
-		t.Errorf("dropping approval-gated tools must warn, got %v", warns)
+	if len(ignored) != 1 || partsText(ignored[0].problem().headline) != "-allow-write and -allow-exec were ignored: -p cannot ask for approval" {
+		t.Errorf("dropping approval-gated tools must be a problem, got %+v", ignored)
 	}
 
-	plain, warns := applyOneShotMode(flags{promptSet: true, prompt: "x"})
-	if !plain.noSession || !plain.noCompress || !plain.noMemory || len(warns) != 0 {
-		t.Errorf("plain one-shot: noSession/noCompress/noMemory forced without warnings, got %+v %v", plain, warns)
+	asked = flags{promptSet: true, prompt: "x"}
+	plain, ignored := applyOneShotMode(asked, asked)
+	if !plain.noSession || !plain.noCompress || !plain.noMemory || len(ignored) != 0 {
+		t.Errorf("plain one-shot: noSession/noCompress/noMemory forced without problems, got %+v %v", plain, ignored)
 	}
 
 	repl := flags{allowWrite: true}
-	if got, warns := applyOneShotMode(repl); !reflect.DeepEqual(got, repl) || len(warns) != 0 {
-		t.Errorf("without -p, flags must pass through untouched, got %+v %v", got, warns)
+	if got, ignored := applyOneShotMode(repl, repl); !reflect.DeepEqual(got, repl) || len(ignored) != 0 {
+		t.Errorf("without -p, flags must pass through untouched, got %+v %v", got, ignored)
 	}
 }
 
 // One-shot forcing -no-session must ripple into the #261 agent-memory gate:
 // no session means the create/promote record tools are never registered.
 func TestOneShotDisablesAgentMemoryWrites(t *testing.T) {
-	f, _ := applyOneShotMode(flags{promptSet: true, prompt: "x", agentMemory: true})
-	want, warn := agentMemoryRequest(f.agentMemory, f.noSession)
-	if want || warn == "" {
-		t.Errorf("agent memory must be refused in one-shot mode (want=%v warn=%q)", want, warn)
+	asked := flags{promptSet: true, prompt: "x", agentMemory: true}
+	f, _ := applyOneShotMode(asked, asked)
+	want, ignored := agentMemoryRequest(asked, f)
+	if want || ignored == nil || partsText(ignored.problem().headline) != "-agent-memory was ignored: -p keeps no session" {
+		t.Errorf("agent memory must be refused in one-shot mode (want=%v ignored=%+v)", want, ignored)
 	}
 }
 

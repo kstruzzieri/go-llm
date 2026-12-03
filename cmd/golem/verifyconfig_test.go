@@ -368,11 +368,12 @@ func TestBuildVerifierClassification(t *testing.T) {
 // so no separate gate can drift away from the flag rules.
 func TestVerificationArmedOnlyInInteractiveWriteMode(t *testing.T) {
 	t.Run("one-shot clears allow-write before anything is loaded", func(t *testing.T) {
-		got, warns := applyOneShotMode(flags{promptSet: true, prompt: "hi", allowWrite: true})
+		asked := flags{promptSet: true, prompt: "hi", allowWrite: true}
+		got, ignored := applyOneShotMode(asked, asked)
 		if got.allowWrite {
 			t.Fatal("one-shot must clear allowWrite")
 		}
-		if len(warns) == 0 {
+		if len(ignored) == 0 {
 			t.Fatal("one-shot must explain that write mode was dropped")
 		}
 	})

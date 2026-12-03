@@ -456,18 +456,23 @@ func TestHeadlessApproverSatisfiesBothContracts(t *testing.T) {
 	}
 }
 
-func TestApplyOneShotModeKeepsExistingAllowFlagWarningVerbatim(t *testing.T) {
-	// -allow-write/-allow-exec keep being dropped with the byte-identical
-	// pre-#352 warning; -allow-tool is the only headless authorization path.
-	_, warns := applyOneShotMode(flags{promptSet: true, prompt: "x", allowWrite: true, allowExec: true, allowTools: stringSliceFlag{"run_command"}})
-	const want = "one-shot: -allow-write/-allow-exec ignored (approval prompts need the REPL); write/exec tools unavailable"
-	if len(warns) != 1 || warns[0] != want {
-		t.Fatalf("warns = %q, want exactly [%q]", warns, want)
+func TestApplyOneShotModeAllowFlagsProblem(t *testing.T) {
+	// -allow-write/-allow-exec are dropped as one problem (#857 A7) that names
+	// both; -allow-tool is the only headless authorization path. Before the
+	// gated tools are built, the entry says none mounted.
+	asked := flags{promptSet: true, prompt: "x", allowWrite: true, allowExec: true, allowTools: stringSliceFlag{"run_command"}}
+	_, ignored := applyOneShotMode(asked, asked)
+	const want = "-allow-write and -allow-exec were ignored: -p cannot ask for approval | " +
+		"Read tools stay mounted; no write or command tools are. | " +
+		"name tools with -allow-tool (for example -allow-tool write_file), or run golem interactively with -allow-write and -allow-exec"
+	if len(ignored) != 1 || problemText(ignored[0].problem()) != want {
+		t.Fatalf("ignored = %+v, want exactly [%q]", ignored, want)
 	}
 }
 
 func TestApplyOneShotModeDoesNotClearAllowTools(t *testing.T) {
-	got, _ := applyOneShotMode(flags{promptSet: true, prompt: "x", allowTools: stringSliceFlag{"run_command"}})
+	asked := flags{promptSet: true, prompt: "x", allowTools: stringSliceFlag{"run_command"}}
+	got, _ := applyOneShotMode(asked, asked)
 	if len(got.allowTools) != 1 || got.allowTools[0] != "run_command" {
 		t.Fatalf("allowTools = %v, want it preserved through one-shot normalization", got.allowTools)
 	}

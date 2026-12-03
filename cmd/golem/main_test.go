@@ -1450,17 +1450,17 @@ func TestShouldPlanSummarize(t *testing.T) {
 }
 
 func applyOneShotForTest(f flags) flags {
-	f, _ = applyOneShotMode(f)
+	f, _ = applyOneShotMode(f, f)
 	return f
 }
 
 func applyTaskForTest(f flags) flags {
-	f, _ = applyTaskMode(f)
+	f, _ = applyTaskMode(f, f)
 	return f
 }
 
 func applyGoalForTest(f flags) flags {
-	f, _ = applyGoalMode(f)
+	f, _ = applyGoalMode(f, f)
 	return f
 }
 
@@ -1896,7 +1896,8 @@ func TestValidateFlags_PlanRejectsAmbientToolFlags(t *testing.T) {
 }
 
 func TestApplyTaskMode_DisablesPersistentAndAmbientState(t *testing.T) {
-	f, _ := applyTaskMode(flags{planPath: "plan.json", agentMemory: true})
+	asked := flags{planPath: "plan.json", agentMemory: true}
+	f, _ := applyTaskMode(asked, asked)
 	if !f.noSession || !f.noCompress || !f.noMemory || !f.noAutoIndex || !f.noRag || f.agentMemory {
 		t.Fatalf("task-mode defaults not applied: %+v", f)
 	}
@@ -1919,17 +1920,19 @@ func TestValidateFlags_PlanRequiresBothApprovals(t *testing.T) {
 }
 
 func TestApplyTaskMode_WarnsOnIgnoredFlags(t *testing.T) {
-	f, warns := applyTaskMode(flags{planPath: "plan.json", trace: true})
-	if len(warns) == 0 {
-		t.Fatal("expected a warning when -trace is set in task mode")
+	asked := flags{planPath: "plan.json", trace: true}
+	f, ignored := applyTaskMode(asked, asked)
+	if len(ignored) != 1 || partsText(ignored[0].problem().headline) != "-trace was ignored for task mode's work" {
+		t.Fatalf("expected one problem when -trace is set in task mode, got %+v", ignored)
 	}
 	if !f.noSession {
 		t.Fatalf("task-mode defaults should still apply: %+v", f)
 	}
 
-	_, warns = applyTaskMode(flags{planPath: "plan.json"})
-	if len(warns) != 0 {
-		t.Fatalf("expected no warnings when no ignored flags are set, got %v", warns)
+	asked = flags{planPath: "plan.json"}
+	_, ignored = applyTaskMode(asked, asked)
+	if len(ignored) != 0 {
+		t.Fatalf("expected no problems when no ignored flags are set, got %v", ignored)
 	}
 }
 
@@ -2073,7 +2076,8 @@ func TestParseFlags_AgentflowWorkflowRouting(t *testing.T) {
 }
 
 func TestApplyGoalMode_DisablesAmbientStateButKeepsProjectContext(t *testing.T) {
-	f, _ := applyGoalMode(flags{goalSet: true, agentMemory: true, feedback: true, feedbackDB: "x.db"})
+	asked := flags{goalSet: true, agentMemory: true, feedback: true, feedbackDB: "x.db"}
+	f, _ := applyGoalMode(asked, asked)
 	if !f.noSession || !f.noCompress || !f.noMemory || !f.noAutoIndex || !f.noRag || f.agentMemory {
 		t.Fatalf("planning-mode ambient shutdown not applied: %+v", f)
 	}
@@ -2084,46 +2088,46 @@ func TestApplyGoalMode_DisablesAmbientStateButKeepsProjectContext(t *testing.T) 
 		t.Fatal("planning mode must leave project context enabled")
 	}
 	// Non-goal flags flow through untouched.
-	g, warns := applyGoalMode(flags{})
-	if g.noSession || g.noRag || len(warns) != 0 {
-		t.Fatalf("applyGoalMode must be a no-op without -goal: %+v warns=%v", g, warns)
+	g, ignored := applyGoalMode(flags{}, flags{})
+	if g.noSession || g.noRag || len(ignored) != 0 {
+		t.Fatalf("applyGoalMode must be a no-op without -goal: %+v ignored=%v", g, ignored)
 	}
 }
 
 func TestApplyGoalMode_WarnsOnIgnoredFlags(t *testing.T) {
-	_, warns := applyGoalMode(flags{goalSet: true, sessionID: "chat"})
-	if len(warns) == 0 {
-		t.Fatal("expected a warning when -session is set in planning mode")
+	for _, tc := range []struct {
+		asked flags
+		want  string
+	}{
+		{flags{goalSet: true, sessionID: "chat"}, "-session was ignored: planning mode keeps no session"},
+		{flags{goalSet: true, trace: true}, "-trace was ignored for planning mode's work"},
+	} {
+		_, ignored := applyGoalMode(tc.asked, tc.asked)
+		if len(ignored) != 1 || partsText(ignored[0].problem().headline) != tc.want {
+			t.Fatalf("applyGoalMode(%+v) = %+v, want one problem %q", tc.asked, ignored, tc.want)
+		}
 	}
-	_, warns = applyGoalMode(flags{goalSet: true, trace: true})
-	if len(warns) == 0 {
-		t.Fatal("expected a warning when -trace is set in planning mode")
-	}
-	_, warns = applyGoalMode(flags{goalSet: true})
-	if len(warns) != 0 {
-		t.Fatalf("expected no warnings when no ignored flags are set, got %v", warns)
+	_, ignored := applyGoalMode(flags{goalSet: true}, flags{goalSet: true})
+	if len(ignored) != 0 {
+		t.Fatalf("expected no problems when no ignored flags are set, got %v", ignored)
 	}
 }
 
 func TestApplyGoalMode_ThinkIsClearedLoudly(t *testing.T) {
 	// -think cannot take effect in planning mode: the planner force-disables
 	// extended thinking, and the flag sets nothing else. It must be IGNORED
-	// LOUDLY -- a warning plus a cleared flag -- and the cleared flag is also
+	// LOUDLY -- a problem plus a cleared flag -- and the cleared flag is also
 	// what guarantees the startup think lookup performs no registry reads in
 	// goal mode (#476 D4): resolveThinkOptions with an empty flag value
 	// returns before touching the chain.
-	f, warns := applyGoalMode(flags{goalSet: true, think: "hard"})
+	asked := flags{goalSet: true, think: "hard"}
+	f, ignored := applyGoalMode(asked, asked)
 	if f.think != "" {
 		t.Errorf("think = %q, want cleared", f.think)
 	}
-	found := false
-	for _, w := range warns {
-		if strings.Contains(w, "-think ignored") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("no -think warning surfaced; a silently dead flag is worse than a rejected one: %v", warns)
+	const want = "-think was ignored: the planner turns thinking off | The plan is written without extended thinking. | drop -think"
+	if len(ignored) != 1 || problemText(ignored[0].problem()) != want {
+		t.Errorf("no -think problem surfaced; a silently dead flag is worse than a rejected one: want %q, got %+v", want, ignored)
 	}
 }
 
@@ -2266,18 +2270,13 @@ func TestScratchFlagRequiresAllowExec(t *testing.T) {
 
 func TestScratchFlagDroppedInOneShotMode(t *testing.T) {
 	f := flags{promptSet: true, allowExec: true, scratch: true}
-	out, warns := applyOneShotMode(f)
+	out, ignored := applyOneShotMode(f, f)
 	if out.scratch || out.allowExec {
 		t.Fatalf("one-shot must drop scratch with exec: %+v", out)
 	}
-	found := false
-	for _, w := range warns {
-		if strings.Contains(w, "-scratch") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("dropping -scratch in one-shot mode must warn about -scratch specifically")
+	const want = "-scratch was ignored: it needs an interactive -allow-exec"
+	if len(ignored) != 2 || partsText(ignored[1].problem().headline) != want {
+		t.Fatalf("dropping -scratch in one-shot mode must be its own problem %q, got %+v", want, ignored)
 	}
 }
 

@@ -130,9 +130,9 @@ func resolveArgs(t *testing.T, args ...string) (golemruntime.Profile, string) {
 	if err != nil {
 		t.Fatalf("parseFlags(%q) = %v", args, err)
 	}
-	f, _ = applyTaskMode(f)
-	f, _ = applyGoalMode(f)
-	f, _ = applyOneShotMode(f)
+	f, _ = applyTaskMode(f, f)
+	f, _ = applyGoalMode(f, f)
+	f, _ = applyOneShotMode(f, f)
 	p, notice, _ := resolveProfile(f)
 	return p, notice
 }

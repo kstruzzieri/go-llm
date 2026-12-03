@@ -501,31 +501,20 @@ func validateFlags(f flags) error {
 // AgentFlow task mode (-plan) that one-shot mode forces for -p, plus disabling
 // RAG/auto-index: task mode drives a locked plan with a step-scoped toolset and
 // must not open sessions, memory, compression, RAG, or the auto-index worker.
-func applyTaskMode(f flags) (flags, []string) {
+// It reports the flags in asked (the flags as passed) that it ignores.
+func applyTaskMode(asked, f flags) (flags, []ignoredFlags) {
 	if f.planPath == "" {
 		return f, nil
 	}
-	var warns []string
-	if f.sessionID != "" || f.fresh {
-		warns = append(warns, "task mode: -session/-fresh ignored (task mode does not persist a session)")
-	}
-	if f.feedback {
-		warns = append(warns, "task mode: -feedback ignored (task mode does not use RAG or feedback ranking)")
-	}
-	if f.trace || f.telemetry {
-		warns = append(warns, "task mode: -trace/-telemetry are not wired for the task run; the AgentFlow proof pack is the durable record")
-	}
-	if f.grounding {
-		warns = append(warns, "task mode: -grounding ignored (task mode runs a locked plan, not answer turns)")
-		f.grounding = false
-	}
+	ignored := agentflowIgnored(asked, modeTask)
+	f.grounding = false
 	f.noSession = true
 	f.noCompress = true
 	f.noMemory = true
 	f.agentMemory = false
 	f.noAutoIndex = true
 	f.noRag = true
-	return f, warns
+	return f, ignored
 }
 
 // applyGoalMode forces the same non-interactive, ambient-state-free defaults for
@@ -533,32 +522,18 @@ func applyTaskMode(f flags) (flags, []string) {
 // runs read-only with no session, memory, compression, RAG, auto-index, or
 // feedback. Project-context (-no-project-context) is deliberately left untouched:
 // AGENTS.md instructions are planning input, not ambient conversational state.
-func applyGoalMode(f flags) (flags, []string) {
+// It reports the flags in asked (the flags as passed) that it ignores.
+func applyGoalMode(asked, f flags) (flags, []ignoredFlags) {
 	if !f.goalSet {
 		return f, nil
 	}
-	var warns []string
-	if f.sessionID != "" || f.fresh {
-		warns = append(warns, "planning mode: -session/-fresh ignored (planning mode does not persist a session)")
-	}
-	if f.feedback {
-		warns = append(warns, "planning mode: -feedback ignored (planning mode does not use RAG or feedback ranking)")
-	}
-	if f.trace || f.telemetry {
-		warns = append(warns, "planning mode: -trace/-telemetry are not wired for the planner run; the locked plan is the durable record")
-	}
-	if f.grounding {
-		warns = append(warns, "planning mode: -grounding ignored (planning mode authors a plan, it runs no answer turn)")
-		f.grounding = false
-	}
-	if f.think != "" {
-		// The planner force-disables extended thinking on its request, and
-		// -think sets nothing else, so the flag cannot take effect. Clearing
-		// it here also skips the think chain lookup entirely -- registry
-		// metadata reads for a mode that authors one plan and exits (#476 D4).
-		warns = append(warns, "planning mode: -think ignored (the planner disables extended thinking)")
-		f.think = ""
-	}
+	ignored := agentflowIgnored(asked, modePlanning)
+	f.grounding = false
+	// The planner force-disables extended thinking on its request, and
+	// -think sets nothing else, so the flag cannot take effect. Clearing
+	// it here also skips the think chain lookup entirely -- registry
+	// metadata reads for a mode that authors one plan and exits (#476 D4).
+	f.think = ""
 	f.noSession = true
 	f.noCompress = true
 	f.noMemory = true
@@ -567,32 +542,40 @@ func applyGoalMode(f flags) (flags, []string) {
 	f.noRag = true
 	f.feedback = false
 	f.feedbackDB = ""
-	return f, warns
+	return f, ignored
 }
 
 // applyOneShotMode forces the scripting-safe defaults -p implies: no session
 // persistence, no post-turn compression, no memory DB, and no approval-gated
 // tools (there is no interactive approver to answer the prompt, so
-// -allow-write/-allow-exec are dropped with a warning instead of dangling
-// unanswerable approvals).
-func applyOneShotMode(f flags) (flags, []string) {
+// -allow-write/-allow-exec are dropped as a problem instead of dangling
+// unanswerable approvals). It reports the flags in asked (the flags as
+// passed) that it ignores.
+func applyOneShotMode(asked, f flags) (flags, []ignoredFlags) {
 	if !f.promptSet {
 		return f, nil
 	}
-	var warns []string
+	var ignored []ignoredFlags
 	f.noSession = true
 	f.noCompress = true
 	f.noMemory = true
 	if f.allowWrite || f.allowExec {
-		warns = append(warns, "one-shot: -allow-write/-allow-exec ignored (approval prompts need the REPL); write/exec tools unavailable")
+		var names []string
+		if asked.allowWrite {
+			names = append(names, "-allow-write")
+		}
+		if asked.allowExec {
+			names = append(names, "-allow-exec")
+		}
+		ignored = append(ignored, ignoredFlags{mode: modeOneShot, kind: ignoredApproval, flags: names})
 		f.allowWrite = false
 		f.allowExec = false
 		if f.scratch {
-			warns = append(warns, "one-shot: -scratch ignored (it requires interactive -allow-exec)")
+			ignored = append(ignored, ignoredFlags{mode: modeOneShot, kind: ignoredScratch, flags: []string{"-scratch"}})
 			f.scratch = false
 		}
 	}
-	return f, warns
+	return f, ignored
 }
 
 // startupInfo is the startup lines decided before the session is built. The
@@ -1156,11 +1139,30 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if merr != nil {
 		return maybeUsageError(fmt.Errorf("golem: %w", merr), headlessExitApplies(f))
 	}
-	f, taskWarns := applyTaskMode(f)
-	f, goalWarns := applyGoalMode(f)
-	taskWarns = append(taskWarns, goalWarns...)
-	f, oneShotWarns := applyOneShotMode(f)
-	oneShotWarns = append(taskWarns, oneShotWarns...)
+	// #857: the ignored-flag problems name only flags in asked, the flags as
+	// passed. They are recorded now, so the failure flush prints them; the
+	// -allow-write/-allow-exec entry (approval) learns what -allow-tool
+	// mounted once the gated tools are built.
+	asked := f
+	f, ignored := applyTaskMode(asked, f)
+	f, goalIgnored := applyGoalMode(asked, f)
+	f, oneShotIgnored := applyOneShotMode(asked, f)
+	ignored = append(append(ignored, goalIgnored...), oneShotIgnored...)
+	wantAgentMemory, agentMemoryIgnored := agentMemoryRequest(asked, f)
+	if agentMemoryIgnored != nil {
+		ignored = append(ignored, *agentMemoryIgnored)
+	}
+	if fb := feedbackIgnoredByNoRag(asked); fb != nil {
+		ignored = append(ignored, *fb)
+	}
+	approvalAt := -1 // the approval entry's index in view.problems
+	var approval ignoredFlags
+	for _, ig := range ignored {
+		if ig.kind == ignoredApproval {
+			approvalAt, approval = len(view.problems), ig
+		}
+		view.problems = append(view.problems, ig.problem())
+	}
 	// #387: resolved after normalization, so a dropped flag selects nothing.
 	profile, profileNotice, profileReason := resolveProfile(f)
 	view.profileReason = profileReason
@@ -1497,8 +1499,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// paths cannot drift. It runs HERE, after admission installed the gate,
 	// because it reads model metadata and may probe.
 	//
-	// In goal mode f.think is always "" (applyGoalMode clears it with a
-	// warning), so thinking performs no chain lookups there by construction.
+	// In goal mode f.think is always "" (applyGoalMode clears it and records
+	// a problem), so thinking performs no chain lookups there by construction.
 	prep, err := prepareModel(ctx, modelPreparation{
 		models:          bundle.Models,
 		router:          bundle.Router,
@@ -1528,7 +1530,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, err)
 		return err
 	}
-	warns = append(warns, oneShotWarns...)
 	if capStoreWarn != "" {
 		warns = append(warns, capStoreWarn)
 	}
@@ -1772,10 +1773,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		consultLine = fmt.Sprintf("consult: %s", plural(len(consultants), "consultant", "consultants"))
 	}
 
-	wantAgentMemory, agentMemoryWarn := agentMemoryRequest(f.agentMemory, f.noSession)
-	if agentMemoryWarn != "" {
-		warns = append(warns, agentMemoryWarn)
-	}
 	// Durable receipts are immediate stderr lines, outside the spacer and the
 	// notice batch: a later startup failure must not drop them.
 	receipt := func(line string) { _, _ = fmt.Fprintln(stderr, line) }
@@ -1830,6 +1827,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// startup order (and toolSchemaHash) exactly.
 	mountAt := len(tools)
 	writeToolCount := 0
+	var gatedMounted []agent.Tool // what -allow-tool mounted, for the approval entry
 
 	var journal *checkpointJournal
 	undoPending := 0
@@ -1864,6 +1862,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		mounted := wt
 		if !f.allowWrite {
 			mounted = filterAllowedTools(wt, allowTools)
+			gatedMounted = append(gatedMounted, mounted...)
 		}
 		tools = append(tools, mounted...)
 		writeToolCount = len(mounted)
@@ -1932,8 +1931,16 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		if f.allowExec {
 			tools = append(tools, et...)
 		} else {
-			tools = append(tools, filterAllowedTools(et, allowTools)...)
+			filtered := filterAllowedTools(et, allowTools)
+			tools = append(tools, filtered...)
+			gatedMounted = append(gatedMounted, filtered...)
 		}
+	}
+	if approvalAt >= 0 {
+		for _, t := range gatedMounted {
+			approval.mounted = append(approval.mounted, t.Spec().Name)
+		}
+		view.problems[approvalAt] = approval.problem()
 	}
 
 	delegateLine := ""

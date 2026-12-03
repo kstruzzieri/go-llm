@@ -471,9 +471,9 @@ func TestProfileReason(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			f, _ = applyTaskMode(f)
-			f, _ = applyGoalMode(f)
-			f, _ = applyOneShotMode(f)
+			f, _ = applyTaskMode(f, f)
+			f, _ = applyGoalMode(f, f)
+			f, _ = applyOneShotMode(f, f)
 			got, _, reason := resolveProfile(f)
 			if got != tc.want || reason != tc.reason {
 				t.Errorf("resolveProfile(%q) = (%s, %q), want (%s, %q)", tc.args, got, reason, tc.want, tc.reason)
