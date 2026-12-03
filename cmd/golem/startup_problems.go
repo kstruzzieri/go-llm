@@ -263,6 +263,7 @@ const (
 	storeDataDirInside                       // B2: the data directory is inside the workspace
 	storeFileInside                          // B2b: one store file resolves inside the workspace
 	storeRead                                // opened, it could not be read
+	storeLoad                                // opened, the selected saved session could not be read
 	storeSchema                              // opened, its schema could not be updated
 	storeSecure                              // opened, its permissions could not be secured
 	storeKeys                                // B6: existing signing keys could not be opened
@@ -407,6 +408,11 @@ func storeEntry(g []storeIssue) attentionEntry {
 	case storeRead:
 		e.headline = parts(subject, path, " could not be read")
 		e.fix = parts("check ", path, ", then restart golem")
+	case storeLoad:
+		// The database works (-fresh opens it); one saved conversation
+		// does not decode. -fresh leaves its row in place.
+		e.headline = parts(subject, "the saved session in ", path, " could not be read")
+		e.fix = parts("pass ", keep("-fresh"), " to start a new session (the saved one is kept), or pass ", keep("-no-session"))
 	case storeSchema:
 		e.headline = parts(subject, path, " opened, but its schema could not be updated")
 	case storeSecure:

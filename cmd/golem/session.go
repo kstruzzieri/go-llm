@@ -187,7 +187,7 @@ func openSession(ctx context.Context, dbPath, id string) (*session, sessionInfo,
 		// new session; nothing to load
 	default:
 		_ = db.Close()
-		return nil, sessionInfo{}, fmt.Errorf("golem: load session %q: %w", id, lerr)
+		return nil, sessionInfo{}, &storeStageError{stage: storeLoad, err: fmt.Errorf("golem: load session %q: %w", id, lerr)}
 	}
 	return s, info, nil
 }

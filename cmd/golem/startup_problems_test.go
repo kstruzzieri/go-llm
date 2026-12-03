@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -558,6 +559,9 @@ func TestStoreEntryCopy(t *testing.T) {
 		{"read", []storeIssue{is(featureHistory, storeRead, dir+"/history/ws")},
 			"saved goal history is off: " + dir + "/history/ws could not be read", "", "Arrow-key recall keeps this session's goals only.",
 			"check " + dir + "/history/ws, then restart golem"},
+		{"load", []storeIssue{is(featureSessions, storeLoad, sess)},
+			"saved sessions are off: the saved session in " + sess + " could not be read", "", "Golem works; this session is not saved.",
+			"pass -fresh to start a new session (the saved one is kept), or pass -no-session"},
 		{"file inside", []storeIssue{is(featureSessions, storeFileInside, sess)},
 			"saved sessions are off: " + sess + " resolves inside this workspace", "", "Golem works; this session is not saved.",
 			"move " + sess + " outside the workspace, then restart golem"},
@@ -950,5 +954,63 @@ func TestDBFlagValueNeverPrinted(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// One saved conversation that cannot be decoded is that session's problem,
+// not the database's: the entry offers -fresh, which opens the same database,
+// keeps the stored row, and has no detail (a decode error has no safe text).
+func TestSavedSessionUnreadable(t *testing.T) {
+	spacingEnv(t)
+	cfg, _ := spacingConfig(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath, err := sessionDBPathForWorkspace(os.Getenv, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := openSession(t.Context(), dbPath, workspaceID(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.record(t.Context(), "hi", "there"); err != nil {
+		t.Fatal(err)
+	}
+	const broken = `[{"role":`
+	if _, err := s.db.Exec(`UPDATE conversations SET messages = ? WHERE id = ?`, broken, workspaceID(root)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	args := func(extra ...string) []string {
+		return dropFlags(viewArgs(cfg, root, extra...), "-no-session")
+	}
+	_, stderr, err := runView(t, "", storeHooks(t), args("-v")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	want := entryFlat("1  saved sessions are off: the saved session in "+shortHome(dbPath)+" could not be read",
+		"Golem works; this session is not saved.", "pass -fresh to start a new session (the saved one is kept), or pass -no-session")
+	if a := flat(attentionOf(stderr)); !strings.Contains(a, flat(want)) || strings.Contains(a, "Detail:") {
+		t.Errorf("needs attention lacks %q, or has a detail:\n%s", want, stderr)
+	}
+	_, stderr, err = runView(t, "", storeHooks(t), args("-fresh")...)
+	if err != nil {
+		t.Fatalf("run -fresh: %v\n%s", err, stderr)
+	}
+	if strings.Contains(stderr, "saved sessions are off") {
+		t.Errorf("-fresh does not open the same database:\n%s", stderr)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var kept string
+	if err := db.QueryRow(`SELECT messages FROM conversations WHERE id = ?`, workspaceID(root)).Scan(&kept); err != nil || kept != broken {
+		t.Errorf("the stored row = %q, %v; want it kept", kept, err)
 	}
 }
