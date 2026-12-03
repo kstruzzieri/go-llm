@@ -563,9 +563,10 @@ func loadGitContext(ctx context.Context, gitPath, root string) (snap gitContextS
 	}
 	// Repository identity is never inferred from a partial path: the value
 	// must be complete and newline-terminated. An embedded newline is a legal
-	// path byte, so only the final terminator is removed.
+	// path byte, so only the final terminator is removed. A NUL is never a
+	// path byte: output holding one is malformed, not a relocation.
 	raw := out.String()
-	if out.Truncated || !strings.HasSuffix(raw, "\n") {
+	if out.Truncated || !strings.HasSuffix(raw, "\n") || strings.IndexByte(raw, 0) >= 0 {
 		return gitContextSnapshot{}, errors.New("git rev-parse: malformed toplevel output")
 	}
 	var st gitState

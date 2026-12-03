@@ -298,9 +298,10 @@ esac
 	}
 }
 
-// A successful rev-parse whose output is relative, outside the workspace, or
-// unterminated is rejected before status runs. No line-count check: embedded
-// newlines are legal path bytes and are validated as part of the path.
+// A successful rev-parse whose output is relative, outside the workspace,
+// unterminated or holds a NUL is rejected before status runs. No line-count
+// check: embedded newlines are legal path bytes and are validated as part of
+// the path; a NUL never is.
 func TestLoadGitContextRejectsMalformedToplevelShapes(t *testing.T) {
 	root := fakeGitRoot(t)
 	for _, tc := range []struct{ name, printf string }{
@@ -308,6 +309,7 @@ func TestLoadGitContextRejectsMalformedToplevelShapes(t *testing.T) {
 		{"outside root", `printf '/definitely/elsewhere\n'`},
 		{"unterminated", `printf '/x'`},
 		{"trailing slash (not clean)", `printf '%s/\n' "$PWD"`},
+		{"embedded NUL", `printf '/tmp/bad\000name\n'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sentinel := filepath.Join(t.TempDir(), "status-ran")
