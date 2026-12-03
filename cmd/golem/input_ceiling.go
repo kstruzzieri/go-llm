@@ -45,7 +45,10 @@ const (
 // its repair named from rf.
 func (r inputCeilingResolution) problem(rf repairFacts) attentionEntry {
 	head := fmt.Sprintf("the input ceiling fell back to %d tokens: ", r.ceiling)
-	e := attentionEntry{consequence: "Golem works with the smaller ceiling.", fix: parts("pass ", keep("-input-ceiling"), " with the model's context size")}
+	e := attentionEntry{
+		consequence: "Golem starts with the smaller ceiling. Goals are refused if no eligible model has a usable context window.",
+		fix:         parts("choose a model with a known context window, or configure a role with ", keep("context_window"), " and select it"),
+	}
 	switch {
 	case r.fallbackReason == fallbackRecommend:
 		e.headline = parts(head + "the recommended models' context sizes are unknown")

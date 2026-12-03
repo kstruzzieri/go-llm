@@ -602,9 +602,9 @@ func TestInputCeilingSafeFallbackProblem(t *testing.T) {
 	loaded := repairFacts{configPath: "~/proj/models.json", loaded: true}
 	configless := repairFacts{configPath: "~/.config/go-llm/models.json"}
 	const (
-		head    = "the input ceiling fell back to 8192 tokens: "
-		works   = "Golem works with the smaller ceiling."
-		passFix = "pass -input-ceiling with the model's context size"
+		head          = "the input ceiling fell back to 8192 tokens: "
+		unknownWindow = "Golem starts with the smaller ceiling. Goals are refused if no eligible model has a usable context window."
+		selectFix     = "choose a model with a known context window, or configure a role with context_window and select it"
 	)
 	named := func(sel ...string) inputCeilingResolution {
 		return inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: strings.Join(sel, ", "), fallbackSelectors: sel}
@@ -622,11 +622,11 @@ func TestInputCeilingSafeFallbackProblem(t *testing.T) {
 			`set "context_window" for local/a in ~/proj/models.json`},
 		{"two selectors, loaded", named("local/a", "x,y"), loaded, head + `model context metadata unavailable for local/a, "x,y"`,
 			`set "context_window" for local/a, "x,y" in ~/proj/models.json`},
-		{"configless", named("local/a"), configless, head + "model context metadata unavailable for local/a", passFix},
-		{"no facts", named("local/a"), repairFacts{}, head + "model context metadata unavailable for local/a", passFix},
-		{"no entry to name", named(), loaded, head + "model context metadata unavailable", passFix},
+		{"configless", named("local/a"), configless, head + "model context metadata unavailable for local/a", selectFix},
+		{"no facts", named("local/a"), repairFacts{}, head + "model context metadata unavailable for local/a", selectFix},
+		{"no entry to name", named(), loaded, head + "model context metadata unavailable", selectFix},
 		{"recommendation", inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackRecommend}, loaded,
-			head + "the recommended models' context sizes are unknown", passFix},
+			head + "the recommended models' context sizes are unknown", selectFix},
 		{"reserve passed", reserve(true), loaded, head + "the output reserve uses every model's whole context window",
 			"lower -output-reserve, or use models with larger context windows"},
 		{"reserve unset", reserve(false), loaded, head + "the output reserve uses every model's whole context window",
@@ -634,7 +634,7 @@ func TestInputCeilingSafeFallbackProblem(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := entryTextOf(tt.r.problem(tt.rf))
-			consequence := works
+			consequence := unknownWindow
 			if tt.r.fallbackReason == fallbackReserve {
 				consequence = "Golem starts, but goals on this route are refused until the reserve or the models change."
 			}

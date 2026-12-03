@@ -857,7 +857,10 @@ model context metadata unavailable for remote/big-model)` when the `remote`
 server is down; a known window at or below 8192 reads `chain minimum`.
 Startup and `/status` name the repair for each affected model. Fix a failed
 lookup and restart Golem. Set `context_window` in the config for a model
-that resolved without a usable window. If the output reserve consumes every
+that resolved without a usable window. In recommendation mode or without an
+editable config, choose a model with a known window or configure a role with
+`context_window` and select it. If no eligible model has a usable window,
+goals are refused even with an explicit `-input-ceiling`. If the output reserve consumes every
 eligible window, Golem starts but refuses goals on that route until you
 lower the reserve or use models with larger windows.
 
