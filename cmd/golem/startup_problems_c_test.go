@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -112,7 +114,7 @@ func TestBaseURLIgnoredNamesItsSource(t *testing.T) {
 			{repairFacts{configPath: "~/.config/go-llm/models.json"}, head},
 			{repairFacts{configPath: "~/proj/models.json", loaded: true}, head + " in ~/proj/models.json"},
 		} {
-			problems, details := backendProblems(res.issues, nil, tc.rf)
+			problems, details := backendProblems(res.issues, tc.rf)
 			if len(problems) != 1 || problemText(problems[0]) != tc.want || len(details) != 0 {
 				t.Errorf("loaded=%v: problems = %+v, details = %q; want %q", tc.rf.loaded, problems, details, tc.want)
 			}
@@ -120,9 +122,10 @@ func TestBaseURLIgnoredNamesItsSource(t *testing.T) {
 	})
 }
 
-// C2 is always a -v detail. C3 is a problem until the active route's check
-// has an outcome for the model (Decision 3): a diagnosis says what is wrong,
-// and a pass means the configured URL served after all.
+// C2 is always a -v detail, whatever the checks. C3 is a problem until the
+// active route's check has an outcome for the model (Decision 3): a
+// diagnosis says what is wrong, and a pass means the configured URL served
+// after all.
 func TestDiscoveryOutcomes(t *testing.T) {
 	rf := repairFacts{configPath: "~/m.json", loaded: true}
 	t.Run("keyed provider", func(t *testing.T) {
@@ -131,11 +134,12 @@ func TestDiscoveryOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, chain := range [][]chainOutcome{nil, {{chain: chainAgent, key: provider.ModelKey{Provider: "llamacpp", Model: "gemma4:31b"}, cause: outcomeLookupFailed}}} {
-			problems, details := backendProblems(res.issues, chain, rf)
-			if len(problems) != 0 || !slices.Equal(details, []string{"openai-compat discovery: port scan skipped for llamacpp (it has an api_key)"}) {
-				t.Errorf("chain %v: problems %+v, details %q", chain, problems, details)
-			}
+		problems, details := backendProblems(res.issues, rf)
+		if len(problems) != 0 || !slices.Equal(details, []string{"openai-compat discovery: port scan skipped for llamacpp (it has an api_key)"}) {
+			t.Errorf("problems %+v, details %q", problems, details)
+		}
+		if problems, details := discoveryMisses(res.issues, nil); len(problems)+len(details) != 0 {
+			t.Errorf("a scan skip is a discovery miss: %+v, %q", problems, details)
 		}
 	})
 	res, err := resolveBackend(context.Background(), ocConfig("llamacpp", "gemma4:31b", "http://127.0.0.1:8080"), backendResolveOpts{lookupEnv: noEnv,
@@ -158,7 +162,10 @@ func TestDiscoveryOutcomes(t *testing.T) {
 		{"the dispatch chain", []chainOutcome{{chain: chainDispatch, key: key, cause: outcomeLookupFailed}}, problem},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			problems, details := backendProblems(res.issues, tc.chain, rf)
+			if problems, details := backendProblems(res.issues, rf); len(problems)+len(details) != 0 {
+				t.Fatalf("a discovery miss is a chain-free backend issue: %+v, %q", problems, details)
+			}
+			problems, details := discoveryMisses(res.issues, tc.chain)
 			var got []string
 			for _, p := range problems {
 				got = append(got, problemText(p))
@@ -395,5 +402,81 @@ func TestBootstrapListingPassingDispatchChain(t *testing.T) {
 	if strings.Count(att, "dsp answered the model list") != 1 || !strings.Contains(att, "dsp answered the model list (GET /v1/models) request for dsp/dispatch-model") ||
 		strings.Count(detailsOf(stderr), "bootstrap: dsp: model list") != 1 {
 		t.Errorf("want the dispatch check's entry alone and the listing as its detail:\n%s", stderr)
+	}
+}
+
+// Decision 3 in /status: a discovery that found no server (C3) is weighed
+// against the check /status draws, as at startup against the startup check,
+// so one cause is one entry or one detail, never both. The miss is seeded on
+// the view: real discovery scans fixed localhost ports.
+func TestStatusDiscoveryMissFollowsCheck(t *testing.T) {
+	const ghost = `"ghost": {"name": "ghost-model", "provider": "primary", "type": "dense", "context_window": 32768,
+      "fallbacks": ["agent"], "capabilities": ["chat", "generate", "stream", "tool_call"]}`
+	problem := func(m string) string { return "no local openai-compat server served " + m }
+	detail := func(m string) string { return "openai-compat discovery: no local server served " + m }
+	t.Run("a problem at startup, then a check that diagnoses it", func(t *testing.T) {
+		fx := newModelSwitchFixture(t, "")
+		fx.addRoles(t, ghost)
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			sess.startup.backendIssues = []backendIssue{{kind: backendNoServer, provider: "primary", model: "ghost-model"}}
+			if out := statusOut(t, sess); strings.Count(flat(attentionOf(out)), problem("ghost-model")) != 1 || strings.Contains(out, detail("ghost-model")) {
+				t.Fatalf("setup: /status before the switch:\n%s", out)
+			}
+			if got := slash(t, sess, "/model set ghost"); !strings.Contains(got, "role: ghost\n") {
+				t.Fatalf("setup: /model set ghost = %q", got)
+			}
+			out := statusOut(t, sess)
+			if att := flat(attentionOf(out)); strings.Contains(att, problem("ghost-model")) || !strings.Contains(att, "ghost-model") || strings.Count(out, detail("ghost-model")) != 1 {
+				t.Errorf("/status after the switch: want the check's entry and the miss as one detail:\n%s", out)
+			}
+		})
+	})
+	t.Run("a detail at startup, then a check that leaves it", func(t *testing.T) {
+		fx := newModelSwitchFixture(t, "")
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			sess.startup.backendIssues = []backendIssue{{kind: backendNoServer, provider: "primary", model: "agent-model"}}
+			if out := statusOut(t, sess); strings.Contains(flat(attentionOf(out)), problem("agent-model")) || strings.Count(out, detail("agent-model")) != 1 {
+				t.Fatalf("setup: /status before the switch:\n%s", out)
+			}
+			if got := slash(t, sess, "/model set swap"); !strings.HasPrefix(got, "role: swap\n") {
+				t.Fatalf("setup: /model set swap = %q", got)
+			}
+			out := statusOut(t, sess)
+			if strings.Count(flat(attentionOf(out)), problem("agent-model")) != 1 || strings.Contains(out, detail("agent-model")) {
+				t.Errorf("/status after the switch: want the miss as one problem and no stale detail:\n%s", out)
+			}
+		})
+	})
+}
+
+// The same through the real run: discovery finds no server for the agent
+// model (the scan band aimed at a listener this test owns, serving no
+// models), the startup check diagnoses that model so the miss is a -v
+// detail, and after /model set to another provider /status lists it as one
+// problem with no stale detail.
+func TestStatusDiscoveryMissThroughRun(t *testing.T) {
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	t.Cleanup(empty.Close)
+	port := empty.Listener.Addr().(*net.TCPAddr).Port
+	oldLow, oldHigh := backendScanPortLow, backendScanPortHigh
+	backendScanPortLow, backendScanPortHigh = port, port
+	t.Cleanup(func() { backendScanPortLow, backendScanPortHigh = oldLow, oldHigh })
+	alt := newMock857(t, "alt-model")
+	cfg := cfg857(t, prov857("lc", "http://127.0.0.1:1")+","+prov857("alt", alt.URL),
+		fallbacks857(model857("agent", "agent-model", "lc", full857), "swap")+","+model857("swap", "alt-model", "alt", full857),
+		`"agent":"agent"`)
+	stdout, stderr, err := runView(t, "/model set swap\n/status\n", noHooks, append(dropFlags(viewArgs(cfg, t.TempDir()), "-no-probe"), "-v")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	const problem, detail = "no local openai-compat server served agent-model", "openai-compat discovery: no local server served agent-model"
+	if strings.Contains(flat(attentionOf(stderr)), problem) || strings.Count(detailsOf(stderr), detail) != 1 {
+		t.Fatalf("setup: startup does not hold the miss as one detail:\n%s", stderr)
+	}
+	if strings.Count(flat(attentionOf(stdout)), problem) != 1 || strings.Contains(stdout, detail) {
+		t.Errorf("/status after the switch: want the miss as one problem and no stale detail:\n%s", stdout)
 	}
 }

@@ -521,12 +521,10 @@ type backendIssue struct {
 	source, provider, model, useCase string
 }
 
-// backendProblems words issues (#857 C1-C3, Decision 3). An ignored override
-// is a problem and a skipped port scan a -v detail. A discovery that found no
-// server is a problem until chain, the startup chain checks, holds an
-// outcome for its model on the active route: that check passed, or its entry
-// says what is wrong, so the miss is a detail.
-func backendProblems(issues []backendIssue, chain []chainOutcome, rf repairFacts) (problems []attentionEntry, details []string) {
+// backendProblems words the issues no chain check changes (#857 C1, C2): an
+// ignored override is a problem and a skipped port scan a -v detail. A
+// discovery that found no server (C3) is discoveryMisses'.
+func backendProblems(issues []backendIssue, rf repairFacts) (problems []attentionEntry, details []string) {
 	for _, bi := range issues {
 		switch bi.kind {
 		case backendOverrideIgnored:
@@ -541,18 +539,31 @@ func backendProblems(issues []backendIssue, chain []chainOutcome, rf repairFacts
 			})
 		case backendScanSkipped:
 			details = append(details, "openai-compat discovery: port scan skipped for "+displayField(bi.provider)+" (it has an api_key)")
-		case backendNoServer:
-			key := provider.ModelKey{Provider: bi.provider, Model: bi.model}
-			if slices.ContainsFunc(chain, func(o chainOutcome) bool { return o.chain == chainAgent && o.key == key }) {
-				details = append(details, "openai-compat discovery: no local server served "+displayField(bi.model))
-				continue
-			}
-			problems = append(problems, attentionEntry{
-				headline:    parts("no local openai-compat server served ", field(bi.model)),
-				consequence: "Golem uses " + displayField(bi.provider) + "'s configured URL.",
-				fix:         parts("start the server, or pass ", keep(sourceFlagBaseURL), " with its address"),
-			})
 		}
+	}
+	return problems, details
+}
+
+// discoveryMisses words the discoveries in issues that found no server
+// (#857 C3, Decision 3) against chain, the chain checks drawn beside them.
+// A miss is a problem until chain holds an outcome for its model on the
+// active route: that check passed, or its entry says what is wrong, so the
+// miss is a -v detail.
+func discoveryMisses(issues []backendIssue, chain []chainOutcome) (problems []attentionEntry, details []string) {
+	for _, bi := range issues {
+		if bi.kind != backendNoServer {
+			continue
+		}
+		key := provider.ModelKey{Provider: bi.provider, Model: bi.model}
+		if slices.ContainsFunc(chain, func(o chainOutcome) bool { return o.chain == chainAgent && o.key == key }) {
+			details = append(details, "openai-compat discovery: no local server served "+displayField(bi.model))
+			continue
+		}
+		problems = append(problems, attentionEntry{
+			headline:    parts("no local openai-compat server served ", field(bi.model)),
+			consequence: "Golem uses " + displayField(bi.provider) + "'s configured URL.",
+			fix:         parts("start the server, or pass ", keep(sourceFlagBaseURL), " with its address"),
+		})
 	}
 	return problems, details
 }

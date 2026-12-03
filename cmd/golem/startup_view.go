@@ -172,10 +172,11 @@ func numberedEntry(style consoleStyle, e attentionEntry, verbose bool, base, num
 // details. Startup records it as it goes; transition prints it once.
 type startupView struct {
 	// fixedDetails are -v lines that cannot change after startup, in today's
-	// text with their untrusted fields cleaned. The bootstrap details, which
-	// follow the check drawn beside them, go in at bootstrapAt (fixed).
+	// text with their untrusted fields cleaned. The discovery and bootstrap
+	// details, which follow the check drawn beside them, go in at providerAt
+	// (fixed).
 	fixedDetails []string
-	bootstrapAt  int
+	providerAt   int
 	// startDetails are true at startup only (the session, retrieval and input
 	// ceiling as they started, and headless profile selection); /status never
 	// shows them.
@@ -203,10 +204,11 @@ type startupView struct {
 	recipes    []recipeIssue
 	// stores are the store failures addStore recorded, by entry.
 	stores []storeGroup
-	// backend are the backend resolution problems (#857 C1-C3), redrawn as
-	// each startup chain check finishes, since a check can make one of them a
-	// detail.
-	backend []attentionEntry
+	// backend are the backend resolution problems no chain check changes
+	// (#857 C1); backendIssues are all its outcomes as facts, so a discovery
+	// miss (C3) is worded against the checks drawn beside it (Decision 3).
+	backend       []attentionEntry
+	backendIssues []backendIssue
 	// bootstrap are provider bootstrap's warnings as facts (#857 C4-C6),
 	// worded where the entries are assembled, against the checks drawn
 	// beside them (Decision 4).
@@ -224,18 +226,20 @@ func (v *startupView) checked(chain []chainOutcome) []chainOutcome {
 }
 
 // addFixedDetails appends info's fixed -v details after any recorded
-// earlier, and marks the bootstrap slot right after info's backend group.
+// earlier, and marks the provider slot right after info's backend group.
 func (v *startupView) addFixedDetails(info startupInfo) {
-	v.bootstrapAt = len(v.fixedDetails) + len(startupFixedDetails(startupInfo{backendLine: info.backendLine, backendDetails: info.backendDetails}))
+	v.providerAt = len(v.fixedDetails) + len(startupFixedDetails(startupInfo{backendLine: info.backendLine, backendDetails: info.backendDetails}))
 	v.fixedDetails = append(v.fixedDetails, startupFixedDetails(info)...)
 }
 
-// fixed are the fixed -v details with the bootstrap details for chain, the
-// agent check drawn beside them, in their slot after the backend's: a
-// listing failure that check explains is a detail, never also a problem.
+// fixed are the fixed -v details with the discovery and bootstrap details
+// for chain, the agent check drawn beside them, in their slot after the
+// backend's: a problem that check explains is a detail, never also a
+// problem.
 func (v *startupView) fixed(chain []chainOutcome) []string {
-	_, details := bootstrapProblems(v.bootstrap, v.checked(chain), repairFacts{})
-	return slices.Insert(slices.Clone(v.fixedDetails), v.bootstrapAt, details...)
+	_, misses := discoveryMisses(v.backendIssues, v.checked(chain))
+	_, boot := bootstrapProblems(v.bootstrap, v.checked(chain), repairFacts{})
+	return slices.Insert(slices.Clone(v.fixedDetails), v.providerAt, slices.Concat(misses, boot)...)
 }
 
 // attention is every startup problem, in attentionOrder's order.
@@ -267,9 +271,9 @@ func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, ch
 	case ceiling != nil:
 		out = append(out, *ceiling)
 	}
-	out = append(out, v.backend...)
+	misses, _ := discoveryMisses(v.backendIssues, v.checked(chain))
 	bootstrap, _ := bootstrapProblems(v.bootstrap, v.checked(chain), rf)
-	out = append(out, bootstrap...)
+	out = slices.Concat(out, v.backend, misses, bootstrap)
 	out = append(out, outcomeEntries(groupOutcomes(configuredOutcomes(chain), rf, false), callerStartup, rf)...)
 	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
 	for _, c := range collisions {
