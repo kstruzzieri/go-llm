@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -203,6 +205,94 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".keys/current.pem"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("lost identity recreated: %v", err)
+	}
+}
+
+// Keys left where go-llm kept them before #648 (beside a symlinked
+// memories.db, not its target) are their own issue: the repair is the move.
+func TestRecordLegacyKeyDirIsTheMove(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	dbPath, err := memoryDBPathForWorkspace(getenv, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "elsewhere.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, dbPath); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if err := os.Mkdir(dbPath+".keys", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", true, true, nil)
+	defer func() {
+		if rt.db != nil {
+			_ = rt.db.Close()
+		}
+	}()
+	dir, err := filepath.EvalSymlinks(filepath.Dir(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := storeIssue{feature: featureAgentMemory, cause: storeKeysLegacy, resource: dbPath + ".keys", dest: filepath.Join(dir, "elsewhere.db.keys")}
+	if rt.user == nil || rt.records != nil || !slices.Equal(rt.issues, []storeIssue{want}) {
+		t.Fatalf("runtime %+v, want user memory and the one issue %+v", rt, want)
+	}
+}
+
+// A record store that fails on something other than its signing identity
+// (the database, a cancellation) is the shared file's problem, never worded
+// as a key problem.
+func TestRecordNonKeyFailureIsTheStores(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	dbPath, err := memoryDBPathForWorkspace(getenv, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDir, err := memory.DefaultRecordKeyDir(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want storeIssue
+	}{
+		{"database", errors.New("memory: commit record import: MARK"), storeIssue{feature: featureAgentMemory, cause: storeSchema, resource: dbPath}},
+		{"canceled", fmt.Errorf("memory: initialize record signing: %w", context.Canceled), storeIssue{feature: featureAgentMemory, cause: storeOpen, resource: dbPath}},
+		{"keys", fmt.Errorf("MARK: %w", memory.ErrSigningIdentity), storeIssue{feature: featureAgentMemory, cause: storeKeysCreate, resource: keyDir}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := newMemoryRecordStore
+			newMemoryRecordStore = func(context.Context, *sql.DB, memory.RecordStoreConfig) (*memory.MemoryRecordStore, error) {
+				return nil, tc.err
+			}
+			t.Cleanup(func() { newMemoryRecordStore = old })
+			rt := openMemoryRuntime(context.Background(), getenv, "/workspace", true, true, nil)
+			if rt.db != nil {
+				_ = rt.db.Close()
+			}
+			if rt.user == nil || !slices.Equal(rt.issues, []storeIssue{tc.want}) {
+				t.Fatalf("runtime %+v, want user memory and %+v", rt, tc.want)
+			}
+		})
 	}
 }
 

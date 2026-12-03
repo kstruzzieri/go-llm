@@ -266,16 +266,19 @@ const (
 	storeSecure                              // opened, its permissions could not be secured
 	storeKeys                                // B6: existing signing keys could not be opened
 	storeKeysCreate                          // B6: new signing keys could not be created
+	storeKeysLegacy                          // B6: the keys are where go-llm kept them before #648
 	storeFlagInside                          // B8: an explicit -feedback-db inside the workspace
 )
 
 // storeIssue is one feature's store failure, as facts: no error survives.
 // resource is the failed file or folder ("" when there is none to name);
-// detail is safeCause's words.
+// dest is where storeKeysLegacy's resource belongs; detail is safeCause's
+// words.
 type storeIssue struct {
 	feature  storeFeature
 	cause    storeCause
 	resource string
+	dest     string
 	detail   string
 }
 
@@ -405,6 +408,9 @@ func storeEntry(g []storeIssue) attentionEntry {
 		}
 		e.headline = parts(subject, "its signing keys in ", path, verb)
 		e.fix = parts("check ", path, ", then restart golem")
+	case storeKeysLegacy:
+		e.headline = parts(subject, "its signing keys are still in ", field(si.resource))
+		e.fix = parts("move ", field(si.resource), " to ", field(si.dest), ", then restart golem")
 	case storeFlagInside:
 		e.headline = parts(keep("-feedback-db"), " must name a file outside the workspace")
 		e.fix = parts("point ", keep("-feedback-db"), " at a file outside the workspace")

@@ -53,6 +53,21 @@ type RecordStoreConfig struct {
 // The returned error wraps it and names that identity's key ID.
 var ErrIncompleteInitialization = errors.New("memory: signing initialization incomplete; operator recovery required")
 
+// ErrSigningIdentity is matched (errors.Is) by a NewMemoryRecordStore or
+// OpenRecordStore failure in its signing identity: loading, creating or
+// checking the keys in KeyDir and their retained verifiers, or the injected
+// credentials. A database or context failure never matches it. Matching it
+// changes no error's text.
+var ErrSigningIdentity = errors.New("memory: signing identity failure")
+
+// signingIdentityError marks err for ErrSigningIdentity, keeping its text and
+// chain.
+type signingIdentityError struct{ err error }
+
+func (e *signingIdentityError) Error() string        { return e.err.Error() }
+func (e *signingIdentityError) Unwrap() error        { return e.err }
+func (e *signingIdentityError) Is(target error) bool { return target == ErrSigningIdentity }
+
 // loadOrCreateRecordKey is injectable only for tests of failures after a key
 // is published.
 var loadOrCreateRecordKey = signing.LoadOrCreateEd25519
@@ -150,7 +165,12 @@ func (s *MemoryRecordStore) initializeSigning(ctx context.Context, config Record
 // configureSigning loads or creates the filesystem identity, or takes the
 // injected pair, challenges it, and installs it on s. It reports whether it
 // created the identity. It must not use s.db; see initializeSigning.
-func (s *MemoryRecordStore) configureSigning(ctx context.Context, config RecordStoreConfig, initialized bool) (bool, error) {
+func (s *MemoryRecordStore) configureSigning(ctx context.Context, config RecordStoreConfig, initialized bool) (_ bool, err error) {
+	defer func() {
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			err = &signingIdentityError{err: err}
+		}
+	}()
 	if initialized && config.Initialize {
 		return false, errors.New("memory: record signing initialization already complete")
 	}

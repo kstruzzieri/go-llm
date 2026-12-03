@@ -168,29 +168,8 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 		rt.user = store
 	}
 	if wantRecords {
-		// The keys live beside the file SQLite opens, as with OpenRecordStore
-		// (#648): a symlinked memories.db keeps them beside its target.
-		keyDir, rerr := memory.DefaultRecordKeyDir(dbPath)
-		cause := storeKeys
-		var rs *memory.MemoryRecordStore
-		if rerr != nil {
-			keyDir = dbPath + ".keys"
-		} else {
-			if _, lerr := os.Lstat(keyDir); errors.Is(lerr, fs.ErrNotExist) {
-				cause = storeKeysCreate
-			}
-			cfg := memory.RecordStoreConfig{KeyDir: keyDir, Writer: memory.WriterGolem}
-			if emit != nil {
-				cfg.OnKeyCreated = func(id string) {
-					emit("agent memory: created signing identity " + id)
-				}
-			}
-			rs, rerr = newMemoryRecordStore(ctx, db, cfg)
-		}
-		if rerr != nil {
-			rt.issues = append(rt.issues, storeIssue{feature: featureAgentMemory, cause: cause, resource: keyDir, detail: safeCause(rerr)})
-		} else {
-			rt.records = rs
+		if si := openRecords(ctx, getenv, root, db, dbPath, emit, &rt); si.feature != 0 {
+			rt.issues = append(rt.issues, si)
 		}
 	}
 	if rt.user == nil && rt.records == nil {
@@ -207,6 +186,43 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 	}
 	rt.db, rt.dbPath = db, dbPath
 	return rt
+}
+
+// openRecords constructs the agent-memory store on db into rt.records, or
+// returns its issue. The keys live beside the file SQLite opens, as with
+// OpenRecordStore (#648): a symlinked memories.db keeps them beside its
+// target. Keys still where go-llm kept them before #648 are a move; a
+// failure that is not the signing identity's (the database, a cancellation)
+// is the shared file's, never worded as a key problem.
+func openRecords(ctx context.Context, getenv func(string) string, root string, db *sql.DB, dbPath string, emit func(string), rt *memoryRuntime) storeIssue {
+	keyDir, err := memory.DefaultRecordKeyDir(dbPath)
+	if le := (*memory.LegacyKeyDirError)(nil); errors.As(err, &le) {
+		return storeIssue{feature: featureAgentMemory, cause: storeKeysLegacy, resource: le.Legacy, dest: le.KeyDir}
+	}
+	if err != nil {
+		return storeIssue{feature: featureAgentMemory, cause: storeKeys, resource: dbPath + ".keys", detail: safeCause(err)}
+	}
+	cause := storeKeys
+	if _, lerr := os.Lstat(keyDir); errors.Is(lerr, fs.ErrNotExist) {
+		cause = storeKeysCreate
+	}
+	cfg := memory.RecordStoreConfig{KeyDir: keyDir, Writer: memory.WriterGolem}
+	if emit != nil {
+		cfg.OnKeyCreated = func(id string) {
+			emit("agent memory: created signing identity " + id)
+		}
+	}
+	rs, err := newMemoryRecordStore(ctx, db, cfg)
+	switch {
+	case err == nil:
+		rt.records = rs
+		return storeIssue{}
+	case errors.Is(err, memory.ErrSigningIdentity):
+		return storeIssue{feature: featureAgentMemory, cause: cause, resource: keyDir, detail: safeCause(err)}
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return storeIssueFor(getenv, root, featureAgentMemory, dbPath, err)
+	}
+	return storeIssueFor(getenv, root, featureAgentMemory, dbPath, &storeStageError{stage: storeSchema, err: err})
 }
 
 // recordAccess is the visibility scope golem presents for record reads and
