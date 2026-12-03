@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -143,6 +144,10 @@ func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) 
 			if err != nil {
 				cause := strings.TrimPrefix(err.Error(), fmt.Sprintf("recipe: load %q: ", path))
 				c.problem, c.kind = "invalid recipe: "+strings.TrimPrefix(cause, "recipe: "), recipeInvalid
+				// A stat or open failure is the file's access, not its JSON.
+				if pe := (*fs.PathError)(nil); errors.As(err, &pe) {
+					c.kind, c.detail = recipeUnreadable, safeCause(err)
+				}
 			} else {
 				claims[c.r.Name]++
 				if reserved[c.r.Name] {

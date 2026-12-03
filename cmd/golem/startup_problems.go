@@ -325,8 +325,11 @@ func (v *startupView) addStore(si storeIssue) {
 		return
 	}
 	if si.resource != "" || si.cause == storeNoDataDir {
+		// The repair is the rendered Fix: features on one file can differ.
+		fix := partsText(storeEntry([]storeIssue{si}).fix)
 		for i := range v.stores {
-			if g := &v.stores[i]; g.issues[0].cause == si.cause && g.issues[0].resource == si.resource {
+			if g := &v.stores[i]; g.issues[0].cause == si.cause && g.issues[0].resource == si.resource &&
+				partsText(storeEntry(g.issues[:1]).fix) == fix {
 				g.issues = append(g.issues, si)
 				v.problems[g.at] = storeEntry(g.issues)
 				return
@@ -337,8 +340,8 @@ func (v *startupView) addStore(si storeIssue) {
 	v.problems = append(v.problems, storeEntry([]storeIssue{si}))
 }
 
-// storeEntry is the needs-attention entry for g, issues that share one cause
-// and resource (rows B1-B11).
+// storeEntry is the needs-attention entry for g, issues that share one cause,
+// resource and repair (rows B1-B11).
 func storeEntry(g []storeIssue) attentionEntry {
 	si := g[0]
 	if si.cause == storeNoDataDir || si.cause == storeDataDirInside {
@@ -409,6 +412,7 @@ func storeEntry(g []storeIssue) attentionEntry {
 // directory failed, the capability store a sentence of its own.
 func dataDirEntry(g []storeIssue) attentionEntry {
 	var words, sentences []string
+	plural := false
 	for _, f := range storeFeatures(g) {
 		switch f {
 		case featureCapMemoryOnly:
@@ -417,19 +421,19 @@ func dataDirEntry(g []storeIssue) attentionEntry {
 			sentences = append(sentences, "Capability checks are not saved; golem relies on declared capabilities.")
 		default:
 			words = append(words, storeFeatureText[f].words)
+			plural = plural || storeFeatureText[f].plural || len(words) > 1
 		}
 	}
+	e := attentionEntry{}
 	if len(words) > 0 {
 		sentences = append([]string{"Off: " + joinAnd(words) + "."}, sentences...)
-	}
-	e := attentionEntry{reason: strings.Join(sentences, " ")}
-	switch len(words) {
-	case 0:
-	case 1:
+		// By the nouns' number: "Off: /edit drafts." is "them".
 		e.consequence = "Golem works without it."
-	default:
-		e.consequence = "Golem works without them."
+		if plural {
+			e.consequence = "Golem works without them."
+		}
 	}
+	e.reason = strings.Join(sentences, " ")
 	if g[0].cause == storeNoDataDir {
 		e.headline = parts("golem could not find its data directory")
 		e.fix = parts("set ", keep("HOME"), " or ", keep("XDG_DATA_HOME"), " to an absolute path, then restart golem")
@@ -468,30 +472,22 @@ func invalidSessionProblem(value string) attentionEntry {
 	}
 }
 
-// capStoreDisposition is how the capability store opened.
-type capStoreDisposition int
-
-const (
-	capStoreFile       capStoreDisposition = iota // saved to its file
-	capStoreMemoryOnly                            // B9: kept for this run only
-	capStoreDisabled                              // B10: not kept at all
-	capStorePruneOnly                             // B11: saved, but its prune failed
-)
-
-// capStoreOutcome is the disposition of a store opened with status and cause
-// (fingerprint.SharedStore's), and its problem: rows B9-B11.
-func capStoreOutcome(status fingerprint.StoreStatus, cause error, getenv func(string) string, root string) (capStoreDisposition, storeIssue) {
+// capStoreOutcome is the problem of a store opened with status and cause
+// (fingerprint.SharedStore's), rows B9-B11: its feature says whether the
+// results last for this run only, are not kept at all, or the store's prune
+// failed. The zero issue is a store saved to its file.
+func capStoreOutcome(status fingerprint.StoreStatus, cause error, getenv func(string) string, root string) storeIssue {
 	path := ""
 	if base, err := dataDirBase(getenv); err == nil {
 		path = filepath.Join(base, "golem", "fingerprints.db")
 	}
 	switch {
 	case status == fingerprint.StoreMemoryOnly:
-		return capStoreMemoryOnly, storeIssueFor(getenv, root, featureCapMemoryOnly, path, cause)
+		return storeIssueFor(getenv, root, featureCapMemoryOnly, path, cause)
 	case status == fingerprint.StoreDisabled:
-		return capStoreDisabled, storeIssueFor(getenv, root, featureCapDisabled, path, cause)
+		return storeIssueFor(getenv, root, featureCapDisabled, path, cause)
 	case cause != nil:
-		return capStorePruneOnly, storeIssue{feature: featureCapPrune, cause: storeOpen, resource: path, detail: safeCause(cause)}
+		return storeIssue{feature: featureCapPrune, cause: storeOpen, resource: path, detail: safeCause(cause)}
 	}
-	return capStoreFile, storeIssue{}
+	return storeIssue{}
 }

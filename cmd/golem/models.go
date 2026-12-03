@@ -170,7 +170,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	// The shared store's evidence log holds the answers the listing reads and
 	// the checks write, mirroring run()'s handle lifecycle.
 	var evidenceLog fingerprint.EvidenceStore
-	capHandle, _, capIssue := openModelsStore(ctx, os.Getenv, root)
+	capHandle, capIssue := openModelsStore(ctx, os.Getenv, root)
 	if capHandle != nil {
 		evidenceLog = capHandle.Log()
 		defer func() { _ = capHandle.Close() }()

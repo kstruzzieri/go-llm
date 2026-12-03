@@ -683,7 +683,7 @@ func TestRunReportsDerivedInputCeilingFromFingerprint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handle, _, issue := openCapProbeStore(context.Background(), os.Getenv, root)
+	handle, issue := openCapProbeStore(context.Background(), os.Getenv, root)
 	if handle == nil || issue != (storeIssue{}) {
 		t.Fatalf("open fingerprint store = %v, issue %+v", handle, issue)
 	}

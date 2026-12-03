@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -463,6 +464,157 @@ func TestMemoriesDBOneEntryBothFeatures(t *testing.T) {
 	noRawStoreLines(t, stderr)
 }
 
+// Every cause's rendered copy, and the standalone MCP-pins and capability
+// entries (B9-B11): headline, reason, consequence and Fix exactly. A data
+// directory entry says "it" or "them" by the feature noun's number.
+func TestStoreEntryCopy(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // no test path is shortened to ~
+	const (
+		dir  = "/d/golem"
+		mem  = dir + "/memories.db"
+		keys = mem + ".keys"
+		sess = dir + "/sessions.db"
+		fb   = "/f/feedback.db"
+		fp   = dir + "/fingerprints.db"
+		ws   = "/w/.local/share/golem"
+	)
+	is := func(f storeFeature, c storeCause, resource string) storeIssue {
+		return storeIssue{feature: f, cause: c, resource: resource}
+	}
+	const (
+		noDir     = "golem could not find its data directory"
+		noDirFix  = "set HOME or XDG_DATA_HOME to an absolute path, then restart golem"
+		inside    = "golem's data directory is inside this workspace: " + ws
+		insideFix = "run golem from a project folder, or set XDG_DATA_HOME to a folder outside it, then restart golem"
+		memOff    = "/remember and memory_search are unavailable."
+		writable  = "check that " + dir + " is writable, then restart golem"
+	)
+	for _, tc := range []struct {
+		name                               string
+		g                                  []storeIssue
+		headline, reason, consequence, fix string
+	}{
+		{"open", []storeIssue{is(featureMemory, storeOpen, mem)},
+			"memory is off: " + mem + " could not be opened", "", memOff, writable},
+		{"open, sessions", []storeIssue{is(featureSessions, storeOpen, sess)},
+			"saved sessions are off: " + sess + " could not be opened", "", "Golem works; this session is not saved.",
+			"check that " + dir + " is writable, or pass -no-session"},
+		{"open, feedback", []storeIssue{is(featureFeedback, storeOpen, fb)},
+			"behavioral feedback is off: " + fb + " could not be opened", "", "Golem works without feedback ranking.",
+			"check " + fb + ", or drop -feedback"},
+		{"no data directory, one singular", []storeIssue{is(featureMemory, storeNoDataDir, "")},
+			noDir, "Off: memory.", "Golem works without it.", noDirFix},
+		{"no data directory, one plural", []storeIssue{is(featureSessions, storeNoDataDir, "")},
+			noDir, "Off: saved sessions.", "Golem works without them.", noDirFix},
+		{"no data directory, several", []storeIssue{is(featureCapMemoryOnly, storeNoDataDir, ""), is(featureFeedback, storeNoDataDir, ""), is(featureMemory, storeNoDataDir, "")},
+			noDir, "Off: memory and behavioral feedback. Capability check results last for this run only.", "Golem works without them.", noDirFix},
+		{"no data directory, capability store only", []storeIssue{is(featureCapDisabled, storeNoDataDir, "")},
+			noDir, "Capability checks are not saved; golem relies on declared capabilities.", "", noDirFix},
+		{"data directory inside, /edit drafts", []storeIssue{is(featureEditDrafts, storeDataDirInside, ws)},
+			inside, "Off: /edit drafts.", "Golem works without them.", insideFix},
+		{"data directory inside, MCP pins", []storeIssue{is(featureMCPPins, storeDataDirInside, ws)},
+			inside, "Off: MCP pins.", "Golem works without them.", insideFix},
+		{"data directory inside, goal history", []storeIssue{is(featureHistory, storeDataDirInside, ws)},
+			inside, "Off: saved goal history.", "Golem works without it.", insideFix},
+		{"file inside", []storeIssue{is(featureSessions, storeFileInside, sess)},
+			"saved sessions are off: " + sess + " resolves inside this workspace", "", "Golem works; this session is not saved.",
+			"move " + sess + " outside the workspace, then restart golem"},
+		{"schema", []storeIssue{is(featureMemory, storeSchema, mem), is(featureAgentMemory, storeSchema, mem)},
+			"memory and agent memory are off: " + mem + " opened, but its schema could not be updated", "",
+			memOff + " Golem works without agent memory.", writable},
+		{"secure", []storeIssue{is(featureMemory, storeSecure, mem)},
+			"memory is off: " + mem + " opened, but its permissions could not be secured", "", memOff, writable},
+		{"keys", []storeIssue{is(featureAgentMemory, storeKeys, keys)},
+			"agent memory is off: its signing keys in " + keys + " could not be opened", "", "Golem works without agent memory.",
+			"check " + keys + ", then restart golem"},
+		{"keys create", []storeIssue{is(featureAgentMemory, storeKeysCreate, keys)},
+			"agent memory is off: its signing keys in " + keys + " could not be created", "", "Golem works without agent memory.",
+			"check " + keys + ", then restart golem"},
+		{"flag inside", []storeIssue{is(featureFeedback, storeFlagInside, "")},
+			"-feedback-db must name a file outside the workspace", "", "Golem works without feedback ranking.",
+			"point -feedback-db at a file outside the workspace"},
+		{"MCP pins", []storeIssue{is(featureMCPPins, storeOpen, "")},
+			"MCP pins are off: the pin store could not be opened", "", "Golem works without MCP servers.",
+			"check -root and the user data directory (golem/mcp-pins, including connection-hmac.pem), then restart golem"},
+		{"B9 memory-only", []storeIssue{is(featureCapMemoryOnly, storeOpen, fp)},
+			"capability check results last for this run only: " + fp + " could not be opened", "", "Check results are not kept after this run.", writable},
+		{"B10 disabled", []storeIssue{is(featureCapDisabled, storeOpen, fp)},
+			"capability checks are not saved: " + fp + " could not be opened", "", "Golem relies on declared capabilities.", writable},
+		{"B11 prune", []storeIssue{is(featureCapPrune, storeOpen, fp)},
+			"the capability store " + fp + " could not be pruned and may be damaged", "", "Golem keeps using it.",
+			"if checks misbehave, move " + fp + " aside; golem starts a new store"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := storeEntry(tc.g)
+			got := []string{partsText(e.headline), e.reason, e.consequence, partsText(e.fix)}
+			if want := []string{tc.headline, tc.reason, tc.consequence, tc.fix}; !slices.Equal(got, want) {
+				t.Errorf("entry\n got %q\nwant %q", got, want)
+			}
+		})
+	}
+}
+
+// Two features that fail on one file but repair differently are two
+// entries, each with its own Fix: -feedback-db naming memory's file.
+func TestSharedFileDifferentRepairsSeparate(t *testing.T) {
+	spacingEnv(t)
+	cfg, _ := spacingConfig(t)
+	dir := filepath.Join(os.Getenv("XDG_DATA_HOME"), "golem")
+	db := filepath.Join(dir, "memories.db")
+	if err := os.MkdirAll(db, 0o700); err != nil { // a folder: neither store opens it
+		t.Fatal(err)
+	}
+	_, stderr, err := runView(t, "", storeHooks(t), storeArgs(cfg, t.TempDir(), "-feedback-db", db, "-input-ceiling", "4096")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	block := flat(attentionOf(stderr))
+	for _, want := range []string{
+		flat("── 2 need attention"),
+		entryFlat("1  behavioral feedback is off: "+db+" could not be opened", "Golem works without feedback ranking.",
+			"check "+db+", or drop -feedback"),
+		entryFlat("2  memory and agent memory are off: "+db+" could not be opened",
+			"/remember and memory_search are unavailable. Golem works without agent memory.", "check that "+dir+" is writable, then restart golem"),
+	} {
+		if !strings.Contains(block, want) {
+			t.Errorf("needs attention lacks %q:\n%s", want, stderr)
+		}
+	}
+	noRawStoreLines(t, stderr)
+}
+
+// A group's later members join it in its first member's slot across a
+// problem recorded between them (the capability store, then -think ignored,
+// then the other stores); /status numbers the entries the same.
+func TestStoreGroupKeepsSlotAcrossGap(t *testing.T) {
+	spacingEnv(t)
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	m := newMock857(t, "agent-model")
+	cfg := cfg857(t, prov857("local", m.URL),
+		`"agent":{"name":"agent-model","provider":"local","type":"dense","think_mode":"none","context_window":32768,"capabilities":`+full857+`}`, `"agent":"agent"`)
+	stdout, stderr, err := runView(t, "/status\n", storeHooks(t), storeArgs(cfg, t.TempDir(), "-think", "high")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	group := flat("1  golem could not find its data directory " +
+		"Off: saved sessions, memory, agent memory, behavioral feedback, the automatic workspace index and /edit drafts. " +
+		"Capability check results last for this run only. Golem works without them. " +
+		"Fix: set HOME or XDG_DATA_HOME to an absolute path, then restart golem")
+	think := flat("2  " + thinkProblem)
+	for name, block := range map[string]string{"startup": attentionOf(stderr), "/status": attentionOf(stdout)} {
+		got := flat(block)
+		if !strings.HasPrefix(got, flat("── 2 need attention")) || !strings.Contains(got, group) || !strings.Contains(got, think) {
+			t.Errorf("%s:\n%s\nwant\n%s\n%s", name, block, group, think)
+		}
+	}
+	numbered := regexp.MustCompile(`(?m)^\d+ +\S.*$`)
+	if startup, status := numbered.FindAllString(attentionOf(stderr), -1), numbered.FindAllString(attentionOf(stdout), -1); !slices.Equal(startup, status) {
+		t.Errorf("/status numbers the problems differently:\nstartup: %q\n/status: %q", startup, status)
+	}
+	noRawStoreLines(t, stderr)
+}
+
 // B4: an invalid -session value is its own problem, the value escaped; the
 // repair keeps the session flag's purpose (-fresh), never "drop -session".
 func TestInvalidSessionIDProblem(t *testing.T) {
@@ -575,36 +727,38 @@ func TestCapStoreDispositions(t *testing.T) {
 		name   string
 		status fingerprint.StoreStatus
 		cause  error
-		disp   capStoreDisposition
+		issue  storeIssue
 		want   string
-		detail string
 	}{
-		{"memory-only", fingerprint.StoreMemoryOnly, denied, capStoreMemoryOnly,
+		{"memory-only", fingerprint.StoreMemoryOnly, denied,
+			storeIssue{feature: featureCapMemoryOnly, cause: storeOpen, resource: path, detail: "open " + path + ": permission denied"},
 			entryFlat("capability check results last for this run only: "+path+" could not be opened", "Check results are not kept after this run.",
-				"check that "+dir+" is writable, then restart golem"), "open " + path + ": permission denied"},
-		{"disabled", fingerprint.StoreDisabled, denied, capStoreDisabled,
+				"check that "+dir+" is writable, then restart golem")},
+		{"disabled", fingerprint.StoreDisabled, denied,
+			storeIssue{feature: featureCapDisabled, cause: storeOpen, resource: path, detail: "open " + path + ": permission denied"},
 			entryFlat("capability checks are not saved: "+path+" could not be opened", "Golem relies on declared capabilities.",
-				"check that "+dir+" is writable, then restart golem"), "open " + path + ": permission denied"},
-		{"prune-only", fingerprint.StoreFile, errors.New("database disk image is malformed"), capStorePruneOnly,
+				"check that "+dir+" is writable, then restart golem")},
+		{"prune-only", fingerprint.StoreFile, errors.New("database disk image is malformed"),
+			storeIssue{feature: featureCapPrune, cause: storeOpen, resource: path},
 			entryFlat("the capability store "+path+" could not be pruned and may be damaged", "Golem keeps using it.",
-				"if checks misbehave, move "+path+" aside; golem starts a new store"), ""},
+				"if checks misbehave, move "+path+" aside; golem starts a new store")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			disp, si := capStoreOutcome(tc.status, tc.cause, getenv, t.TempDir())
+			si := capStoreOutcome(tc.status, tc.cause, getenv, t.TempDir())
 			e := storeEntry([]storeIssue{si})
-			if got := entryFlat(partsText(e.headline), e.consequence, partsText(e.fix)); disp != tc.disp || got != tc.want {
-				t.Errorf("disposition %v, entry %q; want %v, %q", disp, got, tc.disp, tc.want)
+			if got := entryFlat(partsText(e.headline), e.consequence, partsText(e.fix)); si != tc.issue || got != tc.want {
+				t.Errorf("issue %+v, entry %q; want %+v, %q", si, got, tc.issue, tc.want)
 			}
-			if e.detail != tc.detail {
-				t.Errorf("detail = %q, want %q", e.detail, tc.detail)
+			if e.detail != tc.issue.detail {
+				t.Errorf("detail = %q, want %q", e.detail, tc.issue.detail)
 			}
 			if strings.Contains(e.reason+e.consequence+partsText(e.headline), " off") {
 				t.Errorf("the capability store is never off: %+v", e)
 			}
 		})
 	}
-	if disp, si := capStoreOutcome(fingerprint.StoreFile, nil, getenv, t.TempDir()); disp != capStoreFile || si != (storeIssue{}) {
-		t.Errorf("a healthy store = %v, %+v; want no issue", disp, si)
+	if si := capStoreOutcome(fingerprint.StoreFile, nil, getenv, t.TempDir()); si != (storeIssue{}) {
+		t.Errorf("a healthy store = %+v; want no issue", si)
 	}
 
 	t.Run("run, memory-only", func(t *testing.T) {
@@ -633,35 +787,38 @@ func TestCapStoreDispositions(t *testing.T) {
 		srv.ids = []string{"mystery"}
 		for _, tc := range []struct {
 			name string
-			disp capStoreDisposition
 			si   storeIssue
 			want string
 		}{
-			{"memory-only", capStoreMemoryOnly, storeIssue{feature: featureCapMemoryOnly, cause: storeOpen, resource: path},
-				"warning: capability check results last for this run only: " + path + " could not be opened"},
-			{"disabled", capStoreDisabled, storeIssue{feature: featureCapDisabled, cause: storeOpen, resource: path},
-				"warning: capability checks are not saved: " + path + " could not be opened"},
-			{"prune-only", capStorePruneOnly, storeIssue{feature: featureCapPrune, cause: storeOpen, resource: path},
-				"warning: the capability store " + path + " could not be pruned and may be damaged"},
+			{"memory-only", storeIssue{feature: featureCapMemoryOnly, cause: storeOpen, resource: path},
+				"warning: capability check results last for this run only: " + path + " could not be opened\n" +
+					"   Check results are not kept after this run.\n   Fix: check that " + dir + " is writable, then restart golem\n"},
+			{"disabled", storeIssue{feature: featureCapDisabled, cause: storeOpen, resource: path},
+				"warning: capability checks are not saved: " + path + " could not be opened\n" +
+					"   Golem relies on declared capabilities.\n   Fix: check that " + dir + " is writable, then restart golem\n"},
+			{"prune-only", storeIssue{feature: featureCapPrune, cause: storeOpen, resource: path},
+				"warning: the capability store " + path + " could not be pruned and may be damaged\n" +
+					"   Golem keeps using it.\n   Fix: if checks misbehave, move " + path + " aside; golem starts a new store\n"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				// Only a disabled store is nil: the others open for real.
+				disabled := tc.si.feature == featureCapDisabled
 				old := openModelsStore
-				openModelsStore = func(ctx context.Context, getenv func(string) string, root string) (*fingerprint.SharedStore, capStoreDisposition, storeIssue) {
-					if tc.disp == capStoreDisabled {
-						return nil, tc.disp, tc.si
+				openModelsStore = func(ctx context.Context, getenv func(string) string, root string) (*fingerprint.SharedStore, storeIssue) {
+					if disabled {
+						return nil, tc.si
 					}
-					s, _, _ := old(ctx, getenv, root)
-					return s, tc.disp, tc.si
+					s, _ := old(ctx, getenv, root)
+					return s, tc.si
 				}
 				t.Cleanup(func() { openModelsStore = old })
 				e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "mystery"))
 				_, stderr := e.mustRun(t, srv, "-probe-all")
-				if !strings.Contains(stderr.String(), tc.want+"\n") || strings.Contains(stderr.String(), "fingerprint cache") {
+				if !strings.Contains(stderr.String(), tc.want) || strings.Contains(stderr.String(), "fingerprint cache") {
 					t.Errorf("stderr:\n%s\nwant %q", stderr, tc.want)
 				}
-				if cannot := strings.Contains(stderr.String(), "cannot probe: capability-probe store unavailable; showing cached provenance only"); cannot != (tc.disp == capStoreDisabled) {
-					t.Errorf("cannot-probe line = %t, want %t:\n%s", cannot, tc.disp == capStoreDisabled, stderr)
+				if cannot := strings.Contains(stderr.String(), "cannot probe: capability-probe store unavailable; showing cached provenance only"); cannot != disabled {
+					t.Errorf("cannot-probe line = %t, want %t:\n%s", cannot, disabled, stderr)
 				}
 			})
 		}

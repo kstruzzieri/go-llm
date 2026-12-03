@@ -1454,7 +1454,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var profileStore fingerprint.Store
 	capStatus := fingerprint.StoreDisabled
 	if !f.noCapProbe || f.inputCeiling <= 0 {
-		capHandle, _, capIssue := openCapProbeStore(ctx, os.Getenv, root)
+		capHandle, capIssue := openCapProbeStore(ctx, os.Getenv, root)
 		if capHandle != nil {
 			capStatus = capHandle.Status()
 			profileStore = capHandle.Profiles()

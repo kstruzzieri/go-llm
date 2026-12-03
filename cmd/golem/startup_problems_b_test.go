@@ -260,3 +260,54 @@ func TestRecipesLocationUnavailable(t *testing.T) {
 		}
 	})
 }
+
+// B18: a recipe file golem cannot read is unreadable, its Detail the OS
+// error under -v only; one that does not decode is invalid, with no Detail.
+func TestRecipeUnreadableIsNotInvalid(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	spacingEnv(t)
+	cfg, _ := spacingConfig(t)
+	dir := filepath.Join(t.TempDir(), "commands")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(dir, "bad.recipe.json")
+	if err := os.WriteFile(bad, []byte(`{"version":1`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeRecipe(t, dir, "locked.recipe.json", reviewRecipe())
+	locked := filepath.Join(dir, "locked.recipe.json")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o600) })
+	invalid := entryFlat("1  recipe bad.recipe.json was not loaded: it is not a valid recipe", "Golem works without it.", "fix "+bad+", then /recipes reload")
+	unreadable := entryFlat("2  recipe locked.recipe.json was not loaded: it could not be read", "Golem works without it.",
+		"fix "+locked+", then /recipes reload")
+	detail := flat("Detail: open " + locked + ": permission denied")
+	for _, verbose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v=%t", verbose), func(t *testing.T) {
+			args := viewArgs(cfg, t.TempDir(), "-input-ceiling", "4096")
+			if verbose {
+				args = append(args, "-v")
+			}
+			_, stderr, err := runView(t, "", runHooks{startAutoIndex: noHooks.startAutoIndex, afterSessionReady: func(s *replSession) error {
+				s.commandsDir = dir
+				return nil
+			}}, args...)
+			if err != nil {
+				t.Fatalf("run: %v\n%s", err, stderr)
+			}
+			got := flat(attentionOf(stderr))
+			if !strings.HasPrefix(got, flat("── 2 need attention")) || !strings.Contains(got, invalid) || !strings.Contains(got, unreadable) ||
+				strings.Contains(got, unreadable+" "+detail) != verbose {
+				t.Errorf("needs attention:\n%s\nwant\n%s\n%s (Detail %q under -v only)", attentionOf(stderr), invalid, unreadable, detail)
+			}
+			if n, wantN := strings.Count(stderr, "Detail:"), map[bool]int{false: 0, true: 1}[verbose]; n != wantN {
+				t.Errorf("%d Detail lines, want %d (the invalid recipe has none):\n%s", n, wantN, stderr)
+			}
+		})
+	}
+}

@@ -20,13 +20,13 @@ func TestOpenCapProbeStore_CreatesHardenedFile(t *testing.T) {
 		}
 		return ""
 	}
-	h, disp, issue := openCapProbeStore(context.Background(), getenv, root)
+	h, issue := openCapProbeStore(context.Background(), getenv, root)
 	if h == nil || h.Probes() == nil {
 		t.Fatalf("want non-nil handle, got %#v (issue=%+v)", h, issue)
 	}
 	defer func() { _ = h.Close() }()
-	if disp != capStoreFile || issue != (storeIssue{}) {
-		t.Errorf("unexpected disposition %v, issue %+v", disp, issue)
+	if issue != (storeIssue{}) {
+		t.Errorf("unexpected issue %+v", issue)
 	}
 	dbPath := filepath.Join(base, "golem", "fingerprints.db")
 	info, err := os.Stat(dbPath)
@@ -77,7 +77,7 @@ func TestOpenCapProbeStore_SaveCapProbeSecuresSidecars(t *testing.T) {
 		return ""
 	}
 	ctx := context.Background()
-	h, _, issue := openCapProbeStore(ctx, getenv, root)
+	h, issue := openCapProbeStore(ctx, getenv, root)
 	if h == nil || h.Probes() == nil {
 		t.Fatalf("want non-nil handle, got %#v (issue=%+v)", h, issue)
 	}
@@ -119,13 +119,13 @@ func TestOpenCapProbeStore_FallsBackToMemoryOnFailure(t *testing.T) {
 		return ""
 	}
 	ctx := context.Background()
-	h, disp, issue := openCapProbeStore(ctx, getenv, t.TempDir())
+	h, issue := openCapProbeStore(ctx, getenv, t.TempDir())
 	if h == nil || h.Probes() == nil {
 		t.Fatalf("want in-memory fallback store, got nil (issue=%+v)", issue)
 	}
 	defer func() { _ = h.Close() }()
-	if disp != capStoreMemoryOnly || issue.feature != featureCapMemoryOnly {
-		t.Errorf("want a memory-only problem, got %v, %+v", disp, issue)
+	if issue.feature != featureCapMemoryOnly {
+		t.Errorf("want a memory-only problem, got %+v", issue)
 	}
 	// The fallback store must actually work for this run: save + read back.
 	row := fingerprint.CapProbe{
@@ -157,7 +157,7 @@ func TestGolemOpensThroughSharedStore(t *testing.T) {
 		}
 		return ""
 	}
-	h, _, issue := openCapProbeStore(context.Background(), getenv, root)
+	h, issue := openCapProbeStore(context.Background(), getenv, root)
 	if h == nil || issue != (storeIssue{}) {
 		t.Fatalf("handle %v issue %+v, want a file-backed store and no problem", h, issue)
 	}
@@ -178,14 +178,14 @@ func TestGolemOpensThroughSharedStore(t *testing.T) {
 		}
 		return ""
 	}
-	h2, disp2, issue2 := openCapProbeStore(context.Background(), inside, root)
+	h2, issue2 := openCapProbeStore(context.Background(), inside, root)
 	if h2 == nil {
 		t.Fatal("inside-workspace open returned no store; want the in-memory fallback")
 	}
 	defer func() { _ = h2.Close() }()
 	want := storeIssue{feature: featureCapMemoryOnly, cause: storeDataDirInside, resource: filepath.Join(root, "data", "golem")}
-	if disp2 != capStoreMemoryOnly || issue2 != want {
-		t.Errorf("disposition %v, issue %+v; want memory-only, %+v", disp2, issue2, want)
+	if issue2 != want {
+		t.Errorf("issue %+v; want %+v", issue2, want)
 	}
 	// The shared store's own warning text is unchanged.
 	if !strings.HasPrefix(h2.Warning(), "fingerprint cache degraded to in-memory: ") {

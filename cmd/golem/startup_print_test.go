@@ -1241,7 +1241,7 @@ func TestEditUnavailableProblem(t *testing.T) {
 	}
 	block := attentionOf(stderr)
 	if want := "── 1 needs attention"; !strings.HasPrefix(block, want) ||
-		!strings.Contains(block, "\n1  golem could not find its data directory\n   Off: /edit drafts.\n   Golem works without it.\n   Fix: set HOME or XDG_DATA_HOME to an absolute path, then restart golem\n") {
+		!strings.Contains(block, "\n1  golem could not find its data directory\n   Off: /edit drafts.\n   Golem works without them.\n   Fix: set HOME or XDG_DATA_HOME to an absolute path, then restart golem\n") {
 		t.Errorf("entry:\n%s", stderr)
 	}
 	if strings.Contains(stderr, "cannot locate") || strings.Contains(stderr, "/edit unavailable") {

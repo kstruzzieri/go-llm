@@ -293,7 +293,7 @@ func mcConfig(url, format string, models ...string) string {
 // mcOpen opens the shared store golem uses for root.
 func mcOpen(t *testing.T, root string) *fingerprint.SharedStore {
 	t.Helper()
-	h, _, issue := openCapProbeStore(context.Background(), os.Getenv, root)
+	h, issue := openCapProbeStore(context.Background(), os.Getenv, root)
 	if h == nil || issue != (storeIssue{}) {
 		t.Fatalf("openCapProbeStore: %v, %+v", h, issue)
 	}
@@ -705,8 +705,8 @@ func TestGolemModels_PlanAndResultsOnStderr(t *testing.T) {
 func TestGolemModels_StoreDisabledCannotProbe(t *testing.T) {
 	old := openModelsStore
 	path := filepath.Join(t.TempDir(), "golem", "fingerprints.db")
-	openModelsStore = func(context.Context, func(string) string, string) (*fingerprint.SharedStore, capStoreDisposition, storeIssue) {
-		return nil, capStoreDisabled, storeIssue{feature: featureCapDisabled, cause: storeOpen, resource: path}
+	openModelsStore = func(context.Context, func(string) string, string) (*fingerprint.SharedStore, storeIssue) {
+		return nil, storeIssue{feature: featureCapDisabled, cause: storeOpen, resource: path}
 	}
 	t.Cleanup(func() { openModelsStore = old })
 	srv := newMCServer(t)
@@ -716,7 +716,7 @@ func TestGolemModels_StoreDisabledCannotProbe(t *testing.T) {
 		stdout, stderr := e.mustRun(t, srv, flag)
 		warning := "warning: capability checks are not saved: " + path + " could not be opened\n"
 		want := "cannot probe: capability-probe store unavailable; showing cached provenance only\n"
-		if !strings.Contains(stderr.String(), warning+"   Golem relies on declared capabilities.") || !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "check plan") {
+		if !strings.Contains(stderr.String(), warning+"   Golem relies on declared capabilities.\n   Fix: check that "+filepath.Dir(path)+" is writable, then restart golem\n") || !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "check plan") {
 			t.Fatalf("%s stderr:\n%s", flag, stderr)
 		}
 		if !strings.Contains(stdout.String(), "lc/mystery\t") {
