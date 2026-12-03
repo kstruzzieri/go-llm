@@ -158,6 +158,7 @@ func TestDiscoveryOutcomes(t *testing.T) {
 		{"no chain check", nil, problem},
 		{"a diagnosis", []chainOutcome{{chain: chainAgent, key: key, cause: outcomeLookupFailed}}, ""},
 		{"after recovery", []chainOutcome{{chain: chainAgent, key: key, cause: outcomePassed}}, ""},
+		{"a deferred check", []chainOutcome{{chain: chainAgent, key: key, cause: outcomeDeferred}}, problem},
 		{"another model", []chainOutcome{{chain: chainAgent, key: provider.ModelKey{Provider: "llamacpp", Model: "other"}, cause: outcomeLookupFailed}}, problem},
 		{"the dispatch chain", []chainOutcome{{chain: chainDispatch, key: key, cause: outcomeLookupFailed}}, problem},
 	} {
@@ -480,6 +481,29 @@ func TestStatusDiscoveryMissFollowsCheck(t *testing.T) {
 			out := statusOut(t, sess)
 			if att := flat(attentionOf(out)); strings.Contains(att, problem("ghost-model")) || !strings.Contains(att, "ghost-model") || strings.Count(out, detail("ghost-model")) != 1 {
 				t.Errorf("/status after the switch: want the check's entry and the miss as one detail:\n%s", out)
+			}
+		})
+	})
+	// A deferred fallback has neither passed its check nor been diagnosed:
+	// the miss stays a problem (Decision 3).
+	t.Run("a problem at startup, then a check that defers its model", func(t *testing.T) {
+		fx := newModelSwitchFixture(t, "")
+		fx.addRoles(t, `"lead": {"name": "agent-model-b", "provider": "primary", "type": "dense", "context_window": 8192,
+      "fallbacks": ["weak"], "capabilities": ["chat", "generate", "stream", "tool_call"]}`)
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			sess.startup.backendIssues = []backendIssue{{kind: backendNoServer, provider: "primary", model: "weak-model"}}
+			sess.selection.resolver = &fakeToolResolver{}
+			if got := slash(t, sess, "/model set lead"); !strings.Contains(got, "role: lead\n") {
+				t.Fatalf("setup: /model set lead = %q", got)
+			}
+			if !slices.ContainsFunc(sess.selection.checkOutcomes, func(o chainOutcome) bool {
+				return o.key.Model == "weak-model" && o.cause == outcomeDeferred
+			}) {
+				t.Fatalf("setup: weak-model's check is not deferred: %+v", sess.selection.checkOutcomes)
+			}
+			out := statusOut(t, sess)
+			if strings.Count(flat(attentionOf(out)), problem("weak-model")) != 1 || strings.Contains(out, detail("weak-model")) {
+				t.Errorf("/status after the switch: want the miss as one problem and no detail:\n%s", out)
 			}
 		})
 	})

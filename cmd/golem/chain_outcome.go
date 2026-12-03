@@ -95,6 +95,11 @@ type chainOutcome struct {
 	lookup             lookupDetail
 }
 
+// settled reports whether o is a check that passed or a diagnosis an entry
+// draws: every cause but a deferred one, which groupOutcomes drops from
+// needs attention with the passed ones.
+func (o chainOutcome) settled() bool { return o.cause != outcomeDeferred }
+
 // display is the selector as shown: qualified whenever the provider is known,
 // so a bare selector's per-provider outcome names its provider.
 func (o chainOutcome) display() string {

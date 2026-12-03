@@ -573,15 +573,15 @@ func backendProblems(issues []backendIssue, rf repairFacts) (problems []attentio
 // discoveryMisses words the discoveries in issues that found no server
 // (#857 C3, Decision 3) against chain, the chain checks drawn beside them.
 // A miss is a problem until chain holds an outcome for its model on the
-// active route: that check passed, or its entry says what is wrong, so the
-// miss is a -v detail.
+// active route that settles it: that check passed, or its entry says what is
+// wrong, so the miss is a -v detail. A deferred check did neither.
 func discoveryMisses(issues []backendIssue, chain []chainOutcome) (problems []attentionEntry, details []string) {
 	for _, bi := range issues {
 		if bi.kind != backendNoServer {
 			continue
 		}
 		key := provider.ModelKey{Provider: bi.provider, Model: bi.model}
-		if slices.ContainsFunc(chain, func(o chainOutcome) bool { return o.chain == chainAgent && o.key == key }) {
+		if slices.ContainsFunc(chain, func(o chainOutcome) bool { return o.chain == chainAgent && o.key == key && o.settled() }) {
 			details = append(details, "openai-compat discovery: no local server served "+displayField(bi.model))
 			continue
 		}
