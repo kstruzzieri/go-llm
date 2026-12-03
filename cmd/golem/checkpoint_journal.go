@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -351,29 +350,31 @@ func (j *checkpointJournal) sealTurn(ctx context.Context) error {
 // recoverStartup classifies interrupted forward writes conservatively for
 // undo bookkeeping. It authenticates evidence but never signs historical success:
 // even live == prior could hide a same-byte write, so unresolved intents survive.
-func (j *checkpointJournal) recoverStartup(ctx context.Context) (string, error) {
+// Each group's result goes to emit (nil is allowed) right after that group is
+// sealed: the seal is durable and one-shot, so its receipt prints when the
+// seal lands. The checkpoints_one_open index allows one open group.
+func (j *checkpointJournal) recoverStartup(ctx context.Context, emit func(string)) error {
 	groups, err := j.store.loadGroups(ctx, checkpointOpen, 0, false)
 	if err != nil {
-		return "", err
+		return err
 	}
-	notices := []string{}
 	for _, g := range groups {
 		// Authenticate the whole group before changing any recovery progress.
 		unconfirmed := 0
 		for _, f := range g.files {
 			if !f.forwardMutationID.Valid || f.forwardMutationID.String == "" {
-				return "", errors.New("golem: checkpoint has no verifiable forward intent")
+				return errors.New("golem: checkpoint has no verifiable forward intent")
 			}
 			entry, err := j.store.loadReceipt(ctx, f.forwardMutationID.String)
 			if err != nil {
-				return "", mutationHistoryError{cause: err}
+				return mutationHistoryError{cause: err}
 			}
 			intent, err := authenticateCheckpointReceipt(ctx, j.verifier, entry)
 			if err != nil {
-				return "", mutationHistoryError{cause: err}
+				return mutationHistoryError{cause: err}
 			}
 			if err := j.store.bindForwardReceipt(f, intent); err != nil {
-				return "", err
+				return err
 			}
 			if entry.appliedJSON == nil {
 				unconfirmed++
@@ -387,30 +388,33 @@ func (j *checkpointJournal) recoverStartup(ctx context.Context) (string, error) 
 			}
 			live, err := j.liveState(f.path)
 			if err != nil {
-				return "", fmt.Errorf("golem: checkpoint recovery cannot classify %s: %w", checkpointDisplayText(f.path), checkpointDisplayError{cause: err})
+				return fmt.Errorf("golem: checkpoint recovery cannot classify %s: %w", checkpointDisplayText(f.path), checkpointDisplayError{cause: err})
 			}
 			if live.equal(undoTargetFrom(live, f)) {
 				if err := j.store.recoverDropIntent(ctx, f.id); err != nil {
-					return "", err
+					return err
 				}
 				continue
 			}
 			if err := j.store.recoverCommitIntent(ctx, f.id); err != nil {
-				return "", err
+				return err
 			}
 			kept++
 		}
-		if err := j.store.seal(ctx, g.id); err != nil {
-			return "", err
+		err := j.store.seal(ctx, g.id)
+		if emit != nil && checkpointCommitted(err) {
+			if kept > 0 {
+				emit(fmt.Sprintf("recovered an interrupted turn as a checkpoint (%d file(s)); /undo can revert it", kept))
+			}
+			if unconfirmed > 0 {
+				emit(fmt.Sprintf("recovered %d unconfirmed mutation attempt(s); no applied receipt", unconfirmed))
+			}
 		}
-		if kept > 0 {
-			notices = append(notices, fmt.Sprintf("recovered an interrupted turn as a checkpoint (%d file(s)); /undo can revert it", kept))
-		}
-		if unconfirmed > 0 {
-			notices = append(notices, fmt.Sprintf("recovered %d unconfirmed mutation attempt(s); no applied receipt", unconfirmed))
+		if err != nil {
+			return err
 		}
 	}
-	return strings.Join(notices, "\n"), nil
+	return nil
 }
 
 // checkpointUndoRefusal is the exact refusal text shared with the RAM
@@ -693,16 +697,19 @@ func (j *checkpointJournal) restoreGroups(ctx context.Context, out io.Writer, gr
 			}
 			unconfirmed = unconfirmed || e.unconfirmed
 		}
-		if err := j.store.deleteRestored(context.Background(), g.id); err != nil {
+		err := j.store.deleteRestored(context.Background(), g.id)
+		if checkpointCommitted(err) {
+			label := "[receipts verified]"
+			if unconfirmed {
+				label = "[unconfirmed]"
+			}
+			_, _ = fmt.Fprintf(out, "undid checkpoint: %s %s\n", g.goal, label)
+		}
+		if err != nil {
 			j.latch(err)
 			_, _ = fmt.Fprintf(out, "undo failed: %s\n", checkpointDisplayText(err.Error()))
 			return false
 		}
-		label := "[receipts verified]"
-		if unconfirmed {
-			label = "[unconfirmed]"
-		}
-		_, _ = fmt.Fprintf(out, "undid checkpoint: %s %s\n", g.goal, label)
 	}
 	return true
 }
@@ -720,12 +727,18 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 		_, _ = fmt.Fprintf(out, "undo failed for %s: %s\n", checkpointDisplayText(f.path), checkpointDisplayText(err.Error()))
 		return false
 	}
-	if e.completedInverse != "" {
-		if err := j.store.reconcileInverseIntent(ctx, f.id, e.completedInverse); err != nil {
+	finish := func(err error, receipt string) bool {
+		if checkpointCommitted(err) {
+			_, _ = fmt.Fprintln(out, receipt)
+		}
+		if err != nil {
 			return fail(err)
 		}
-		_, _ = fmt.Fprintf(out, "undid %s (reconciled applied receipt)\n", checkpointDisplayText(f.path))
 		return true
+	}
+	undid := "undid " + checkpointDisplayText(f.path)
+	if e.completedInverse != "" {
+		return finish(j.store.reconcileInverseIntent(ctx, f.id, e.completedInverse), undid+" (reconciled applied receipt)")
 	}
 	cur, err := j.liveState(f.path)
 	if err != nil {
@@ -734,17 +747,15 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 	}
 	target := undoTargetFrom(cur, f)
 	if cur.equal(target) {
-		if err := j.store.recoverRestored(ctx, f.id); err != nil {
-			return fail(err)
-		}
-		e.unconfirmed = true
+		notice := "undo target reached; no applied receipt"
 		if f.inverseMutationID.Valid {
-			_, _ = fmt.Fprintln(out, "undo target reached; interrupted attempt has no applied receipt")
-		} else {
-			_, _ = fmt.Fprintln(out, "undo target reached; no applied receipt")
+			notice = "undo target reached; interrupted attempt has no applied receipt"
 		}
-		_, _ = fmt.Fprintf(out, "undid %s\n", checkpointDisplayText(f.path))
-		return true
+		err := j.store.recoverRestored(ctx, f.id)
+		if checkpointCommitted(err) {
+			e.unconfirmed = true
+		}
+		return finish(err, notice+"\n"+undid)
 	}
 	if !matchesAfter(cur, f) {
 		_, _ = fmt.Fprintf(out, checkpointUndoRefusal, checkpointDisplayText(f.path))
@@ -814,11 +825,7 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 	if err != nil {
 		return fail(err)
 	}
-	if err := j.store.commitInverseIntent(ctx, f.id, raw); err != nil {
-		return fail(err)
-	}
-	_, _ = fmt.Fprintf(out, "undid %s\n", checkpointDisplayText(f.path))
-	return true
+	return finish(j.store.commitInverseIntent(ctx, f.id, raw), undid)
 }
 
 // formatCheckpointBytes renders a prior-content byte count for /checkpoints.

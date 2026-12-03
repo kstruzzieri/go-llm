@@ -308,3 +308,39 @@ func TestRun_ManagedReaderAdmissionWithNoAutoIndex(t *testing.T) {
 		})
 	}
 }
+
+// #857: a partial auto index is typed where autoGenerationLine reads it, with
+// the same source and error counts; a complete one is not partial.
+func TestEnableRetrievePartialIsTyped(t *testing.T) {
+	for _, errs := range []int{0, 3} {
+		dbPath := filepath.Join(t.TempDir(), "indexes", "k.db")
+		seedIndex(t, dbPath, "workspace:k", "ollama/nomic")
+		if errs > 0 {
+			sc, err := readSidecar(sidecarPath(dbPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc.Status, sc.ErrorCount = "partial", errs
+			if err := writeSidecar(sidecarPath(dbPath), sc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{autoDBPath: dbPath, workspaceID: "workspace:k"})
+		if got.reader == nil {
+			t.Fatalf("index not admitted: %v", got.warns)
+		}
+		t.Cleanup(func() { _ = got.reader.closeAfterDrain() })
+		switch {
+		case errs == 0 && got.partial != nil:
+			t.Errorf("complete index reported partial: %+v", *got.partial)
+		case errs > 0 && (got.partial == nil || *got.partial != indexPartial{sources: 1, errors: errs}):
+			t.Errorf("partial = %v, want {1 %d}; line %q", got.partial, errs, got.line)
+		}
+	}
+	// The entry: counts, the consequence and a repair with no path or flag.
+	e := entryTextOf(indexPartial{sources: 1, errors: 2}.problem())
+	if want := (entryText{headline: "the auto index is partial: 1 source, 2 errors in the last run", consequence: "Retrieval uses the partial index.",
+		fix: "rerun golem index for this workspace (see docs/golem.md, Workspace RAG index)"}); e != want {
+		t.Errorf("entry = %+v, want %+v", e, want)
+	}
+}

@@ -9,23 +9,40 @@
 // is omitted, a surviving legacy opt-in (-allow-write, -allow-exec, -scratch,
 // -allow-tool, -rag-db, -agent-memory, -delegate, -dispatch, -mcp-stdio,
 // -mcp-http, -progressive, -grounding, or -sandbox with any value) selects
-// Trusted and a "profile: trusted (selected by <flag>)" notice goes to stderr;
+// Trusted and the startup golem section's profile row names the flag (a
+// headless run's "profile: trusted (selected by <flag>)" is a -v detail);
 // an explicit -profile inspect with one of them is a usage error. In Trusted,
 // -allow-write and -allow-exec opt into approval-gated mutation and command
 // execution (commands run unsandboxed on the host unless -sandbox selects a
 // native backend; see below), and retrieve can be enabled for a prebuilt RAG
 // index. The REPL's /allow-write and /allow-exec work only in Trusted and are
-// refused in Inspect with restart guidance. Startup prints a "permissions:"
-// line to stderr naming the profile, mounted tools, command runtime (with a
-// native backend's network policy and limits), scratch and verification
-// state. Session, memory, and agent-memory features write per-user databases
-// outside the workspace. For thinking-capable models, -think off|on|low|medium|high
-// drives reasoning behavior and captured thinking renders dim above the
-// answer (a no-op with a notice when the model does not support thinking).
-// In the REPL, /think off|on|low|medium|high applies the same support gate to
-// subsequent turns. /think reports the runtime setting; /think default removes
-// the override so the model decides. Active turns, history, and pending input
-// are preserved. The setting survives /new, /clear, and /resume within this
+// refused in Inspect with restart guidance. In the REPL, startup prints a
+// golem section to stderr (workspace, primary model, where commands run,
+// profile), then, when something needs action, a numbered needs-attention list
+// whose entries each carry a Fix: line, then a hint that /status redraws the
+// view from current state. Some startup warnings, such as failure to open
+// an explicit -rag-db, still print outside the count.
+// A headless run prints no golem section and no hint:
+// a "commands:" line when commands or a verifier can run, any "note:" lines,
+// then the needs-attention list when there is one. With -v the details print
+// just before needs attention: after the golem section, or after a headless
+// run's commands and note lines. They include the "permissions:" line naming
+// the profile, mounted tools, command runtime (with a native backend's network
+// policy and limits), scratch and verification state. In recommendation mode,
+// -v and /status list each candidate the tool check evaluated and its result.
+// When recommendation fails, distinct HTTP statuses get separate repairs.
+// /status also reports whether the current project guidance or an earlier
+// snapshot is still published. AgentFlow -plan and
+// -goal runs print neither the "commands:" line nor "permissions:". Session,
+// memory, and agent-memory features write per-user databases outside the
+// workspace.
+// For thinking-capable models, -think off|on|low|medium|high drives reasoning
+// behavior and captured thinking renders dim above the answer (a no-op with a
+// notice when the model does not support thinking). In the REPL,
+// /think off|on|low|medium|high applies the same support gate to subsequent
+// turns. /think reports the runtime setting; /think default removes the
+// override so the model decides. Active turns, history, and pending input are
+// preserved. The setting survives /new, /clear, and /resume within this
 // process, but is not stored across restarts. The -goal planner still disables
 // extended thinking.
 //

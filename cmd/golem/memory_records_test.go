@@ -49,7 +49,7 @@ func TestOpenMemoryRuntimeDualStores(t *testing.T) {
 		}
 		return ""
 	}
-	rt := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true)
+	rt := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true, nil)
 	if len(rt.warns) != 0 {
 		t.Fatalf("warns: %v", rt.warns)
 	}
@@ -79,7 +79,7 @@ func TestOpenMemoryRuntimeRecordsOnly(t *testing.T) {
 		}
 		return ""
 	}
-	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", false, true)
+	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", false, true, nil)
 	if len(rt.warns) != 0 {
 		t.Fatalf("warns: %v", rt.warns)
 	}
@@ -94,7 +94,7 @@ func TestOpenMemoryRuntimeRecordsOnly(t *testing.T) {
 
 func TestOpenMemoryRuntimeFailOpen(t *testing.T) {
 	getenv := func(string) string { return "" } // no HOME, no XDG => path resolution fails
-	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", true, true)
+	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", true, true, nil)
 	if rt.user != nil || rt.records != nil || rt.db != nil {
 		t.Fatalf("expected everything disabled: %+v", rt)
 	}
@@ -117,7 +117,7 @@ func TestOpenMemoryRuntimeDBOpenFailure(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, ".local", "share", "golem", "memories.db"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", true, true)
+	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", true, true, nil)
 	if rt.user != nil || rt.records != nil || rt.db != nil {
 		t.Fatalf("expected everything disabled: %+v", rt)
 	}
@@ -128,7 +128,7 @@ func TestOpenMemoryRuntimeDBOpenFailure(t *testing.T) {
 }
 
 func TestOpenMemoryRuntimeNothingRequested(t *testing.T) {
-	rt := openMemoryRuntime(context.Background(), func(string) string { return "" }, "/r", false, false)
+	rt := openMemoryRuntime(context.Background(), func(string) string { return "" }, "/r", false, false, nil)
 	if rt.db != nil || rt.user != nil || rt.records != nil || len(rt.warns) != 0 {
 		t.Fatalf("expected zero value: %+v", rt)
 	}
@@ -142,7 +142,7 @@ func TestOpenMemoryRuntimeUserOnlyNoAgentWarn(t *testing.T) {
 		}
 		return ""
 	}
-	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", true, false)
+	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", true, false, nil)
 	if len(rt.warns) != 0 || rt.user == nil || rt.records != nil {
 		t.Fatalf("user-only open wrong: %+v", rt)
 	}
@@ -161,7 +161,7 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 		return ""
 	}
 	ctx := context.Background()
-	rt := openMemoryRuntime(ctx, getenv, "/workspace", true, true)
+	rt := openMemoryRuntime(ctx, getenv, "/workspace", true, true, nil)
 	if rt.records == nil || rt.user == nil || len(rt.warns) != 0 {
 		t.Fatalf("initial runtime: %+v", rt)
 	}
@@ -182,7 +182,7 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 	if err := os.Remove(path + ".keys/current.pem"); err != nil {
 		t.Fatal(err)
 	}
-	rt = openMemoryRuntime(ctx, getenv, "/workspace", true, true)
+	rt = openMemoryRuntime(ctx, getenv, "/workspace", true, true, nil)
 	if rt.user == nil || rt.records != nil || rt.db == nil || len(rt.warns) != 1 || !strings.HasPrefix(rt.warns[0], "agent memory disabled:") {
 		t.Fatalf("key loss disabled wrong feature: %+v", rt)
 	}
@@ -589,7 +589,7 @@ func TestAgentMemoryPersistsAcrossReopen(t *testing.T) {
 		return ""
 	}
 	const sid = "workspace:stable" // default session id is stable across restarts
-	rt := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true)
+	rt := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true, nil)
 	if rt.records == nil {
 		t.Fatalf("first open failed: %v", rt.warns)
 	}
@@ -605,7 +605,7 @@ func TestAgentMemoryPersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	rt2 := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true)
+	rt2 := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true, nil)
 	if rt2.records == nil {
 		t.Fatalf("reopen failed: %v", rt2.warns)
 	}
@@ -652,18 +652,21 @@ func TestAgentMemoryRequest(t *testing.T) {
 	}
 }
 
+// #857: a session that did not open no longer bends the detail line; the
+// caller is told working notes are disabled and records a problem for it.
 func TestAgentMemoryNotice(t *testing.T) {
 	cases := []struct {
 		enabled, sessionUp bool
 		want               string
+		notesDisabled      bool
 	}{
-		{false, true, ""},
-		{true, true, "agent memory: enabled"},
-		{true, false, "agent memory: enabled (session unavailable; working notes disabled)"},
+		{false, true, "", false},
+		{true, true, "agent memory: enabled", false},
+		{true, false, "agent memory: enabled", true},
 	}
 	for _, c := range cases {
-		if got := agentMemoryNotice(c.enabled, c.sessionUp); got != c.want {
-			t.Errorf("agentMemoryNotice(%v, %v) = %q, want %q", c.enabled, c.sessionUp, got, c.want)
+		if got, disabled := agentMemoryNotice(c.enabled, c.sessionUp); got != c.want || disabled != c.notesDisabled {
+			t.Errorf("agentMemoryNotice(%v, %v) = %q, %v; want %q, %v", c.enabled, c.sessionUp, got, disabled, c.want, c.notesDisabled)
 		}
 	}
 }

@@ -778,7 +778,7 @@ func TestAllowWriteReportsRecoveryEvenWhenTheMountFails(t *testing.T) {
 	if err := os.WriteFile(target, []byte("C0"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wt, journal, _, err := buildWriteTools(root, staged, os.Getenv)
+	wt, journal, err := buildWriteTools(root, staged, os.Getenv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -864,7 +864,7 @@ func TestAllowWriteReportsInterruptedUndo(t *testing.T) {
 	if err := os.WriteFile(target, []byte("U0"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wt, journal, _, err := buildWriteTools(root, staged, os.Getenv)
+	wt, journal, err := buildWriteTools(root, staged, os.Getenv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -872,7 +872,7 @@ func TestAllowWriteReportsInterruptedUndo(t *testing.T) {
 	if res := applyTool(t, wt, "write_file", map[string]any{"path": "u.txt", "content": "U1"}); res.IsError {
 		t.Fatal(res.Content)
 	}
-	if _, err := journal.recoverStartup(ctx); err != nil {
+	if err := journal.recoverStartup(ctx, nil); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
 	groups, err := staged.newestCompleted(ctx, 1)
@@ -1107,8 +1107,10 @@ func TestAllowWriteLateSetFailureDisablesVisibly(t *testing.T) {
 	if got := slotState(sess); got != "disabled" {
 		t.Fatalf("slot state = %q, want disabled", got)
 	}
-	if len(notices) != 1 || !strings.HasSuffix(notices[0], " verification=disabled") {
-		t.Fatalf("permissions notices = %q, want one ending verification=disabled", notices)
+	// #857: the commands row precedes the permissions line; a disabled
+	// verifier runs nothing, so no commands are mounted.
+	if len(notices) != 2 || notices[0] != "commands: none mounted (/allow-exec enables them)" || !strings.HasSuffix(notices[1], " verification=disabled") {
+		t.Fatalf("notices = %q, want the commands row, then permissions ending verification=disabled", notices)
 	}
 }
 
@@ -1132,7 +1134,7 @@ func TestAllowWriteSigningFailurePreservesRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tools, journal, _, err := buildWriteTools(root, store, os.Getenv)
+	tools, journal, err := buildWriteTools(root, store, os.Getenv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

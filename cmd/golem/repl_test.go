@@ -1021,7 +1021,7 @@ func newWriteEnabledTestSession(t *testing.T, caller agent.ModelCaller, root str
 		t.Fatalf("buildTools: %v", err)
 	}
 	store := openTestStore(t, root)
-	writeTools, journal, _, err := buildWriteTools(root, store, testStoreGetenv(store))
+	writeTools, journal, err := buildWriteTools(root, store, testStoreGetenv(store), nil)
 	if err != nil {
 		t.Fatalf("buildWriteTools: %v", err)
 	}
@@ -2057,7 +2057,7 @@ func (c *errAfterCaller) Chat(ctx context.Context, req provider.ChatRequest, onT
 func newCheckpointWriteSession(t *testing.T, caller agent.ModelCaller, root string) (*replSession, *checkpointJournal) {
 	t.Helper()
 	store := openTestStore(t, root)
-	writeTools, journal, _, err := buildWriteTools(root, store, testStoreGetenv(store))
+	writeTools, journal, err := buildWriteTools(root, store, testStoreGetenv(store), nil)
 	if err != nil {
 		t.Fatalf("buildWriteTools: %v", err)
 	}

@@ -36,18 +36,28 @@ func agentMemorySystemFragment(enabled, sessionUp bool) string {
 	}
 }
 
-// agentMemoryNotice renders the startup line for agent memory. When the
-// session failed to open at runtime, working-note creation is guaranteed to
-// error (no session id), so the notice must say so instead of a bare
-// "enabled" that contradicts observable behavior.
-func agentMemoryNotice(enabled, sessionUp bool) string {
+// agentMemoryNotice renders the startup line for agent memory, and reports
+// notesDisabled when the session failed to open: working-note creation is
+// then guaranteed to error (no session id), which the caller must say instead
+// of a bare "enabled" that contradicts observable behavior.
+func agentMemoryNotice(enabled, sessionUp bool) (line string, notesDisabled bool) {
 	switch {
 	case !enabled:
-		return ""
+		return "", false
 	case !sessionUp:
-		return "agent memory: enabled (session unavailable; working notes disabled)"
+		return "agent memory: enabled", true
 	default:
-		return "agent memory: enabled"
+		return "agent memory: enabled", false
+	}
+}
+
+// workingNotesProblem is the startup needs-attention entry for agent memory
+// whose session did not open.
+func workingNotesProblem() attentionEntry {
+	return attentionEntry{
+		headline:    parts("agent memory can't save working notes: the session store did not open"),
+		consequence: "Golem works without working notes.",
+		fix:         parts(`fix what golem printed after "session disabled:" on stderr at startup, or drop `, keep("-agent-memory")),
 	}
 }
 
@@ -95,13 +105,23 @@ type memoryRuntime struct {
 	warns   []string
 }
 
+// chmodMemoryDBFiles is the hardening step openMemoryRuntime ends with; a
+// variable so a test can fail it after the record store has been created.
+var chmodMemoryDBFiles = chmodDBFiles
+
+// newMemoryRecordStore is the record store constructor; a variable so a test
+// can let another opener initialize agent memory right before it runs.
+var newMemoryRecordStore = memory.NewMemoryRecordStore
+
 // openMemoryRuntime opens the shared memories.db once and constructs the
 // requested stores on the same hardened handle. Fail-open: every failure is a
 // warning plus a disabled feature, never a startup error. A DB open failure
 // disables all requested features sharing the handle; once the user store is
 // constructed, an agent-memory failure disables agent memory only (optional
-// wiring must not turn a healthy user-memory feature off).
-func openMemoryRuntime(ctx context.Context, getenv func(string) string, root string, wantUser, wantRecords bool) memoryRuntime {
+// wiring must not turn a healthy user-memory feature off). When this open
+// publishes a signing key, emit receives its creation receipt immediately.
+// It runs under the store's initialization lock and may be nil.
+func openMemoryRuntime(ctx context.Context, getenv func(string) string, root string, wantUser, wantRecords bool, emit func(string)) memoryRuntime {
 	var rt memoryRuntime
 	if !wantUser && !wantRecords {
 		return rt
@@ -142,7 +162,13 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 		keyDir, rerr := memory.DefaultRecordKeyDir(dbPath)
 		var rs *memory.MemoryRecordStore
 		if rerr == nil {
-			rs, rerr = memory.NewMemoryRecordStore(ctx, db, memory.RecordStoreConfig{KeyDir: keyDir, Writer: memory.WriterGolem})
+			cfg := memory.RecordStoreConfig{KeyDir: keyDir, Writer: memory.WriterGolem}
+			if emit != nil {
+				cfg.OnKeyCreated = func(id string) {
+					emit("agent memory: created signing identity " + id)
+				}
+			}
+			rs, rerr = newMemoryRecordStore(ctx, db, cfg)
 		}
 		if rerr != nil {
 			rt.warns = append(rt.warns, "agent memory disabled: "+rerr.Error())
@@ -157,7 +183,7 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 	// A -wal/-shm sidecar left with looser bits keeps them; re-secure.
 	// Warn only still-live features: one that already warned above (e.g. record
 	// store construction failed) must not warn a second time.
-	if cerr := chmodDBFiles(dbPath); cerr != nil {
+	if cerr := chmodMemoryDBFiles(dbPath); cerr != nil {
 		if rt.user != nil {
 			rt.warns = append(rt.warns, "memory disabled: "+cerr.Error())
 		}

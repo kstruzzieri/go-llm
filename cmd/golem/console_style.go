@@ -85,7 +85,10 @@ func (s consoleStyle) paint(sgr, text string) string {
 // on its own is dropped. There is no trailing newline.
 // ponytail: each box-drawing dash counts as one column; ambiguous-width
 // terminals (CJK) can wrap it.
-func (s consoleStyle) rule(title, subtitle string) string {
+func (s consoleStyle) rule(title, subtitle string) string { return s.ruleSGR(sgrBold, title, subtitle) }
+
+// ruleSGR is rule with the title painted in sgr instead of bold.
+func (s consoleStyle) ruleSGR(sgr, title, subtitle string) string {
 	const dashes = "\u2500\u2500 "
 	cols := func(t string) int { return displayCols(strings.ReplaceAll(t, "\u2500", "-")) }
 	head, tail, below := dashes+title+" ", "", ""
@@ -97,7 +100,7 @@ func (s consoleStyle) rule(title, subtitle string) string {
 		below = "\n" + s.paint(sgrDim, subtitle)
 	}
 	fill := strings.Repeat("\u2500", max(3, s.width-cols(head+tail)))
-	return s.paint(sgrDim, dashes) + s.paint(sgrBold, title) + " " + s.paint(sgrDim, tail+fill) + below
+	return s.paint(sgrDim, dashes) + s.paint(sgr, title) + " " + s.paint(sgrDim, tail+fill) + below
 }
 
 // wrapList joins items with ", " under firstPrefix, breaking only between

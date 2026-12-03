@@ -133,7 +133,8 @@ func resolveArgs(t *testing.T, args ...string) (golemruntime.Profile, string) {
 	f, _ = applyTaskMode(f)
 	f, _ = applyGoalMode(f)
 	f, _ = applyOneShotMode(f)
-	return resolveProfile(f)
+	p, notice, _ := resolveProfile(f)
+	return p, notice
 }
 
 func TestResolveProfile(t *testing.T) {
@@ -496,6 +497,17 @@ func TestNativeProbeBeforeResources(t *testing.T) {
 	}
 }
 
+func TestPermissionsQuoteMarkFloods(t *testing.T) {
+	path := "/toolchain/b" + strings.Repeat("\u0301", 8)
+	got := renderPermissions(golemruntime.EffectivePermissions{Command: golemruntime.CommandPermissions{
+		Runtime: "seatbelt", ReadOnlyRoots: []string{path}, DeveloperDirectory: path, Env: []string{"GOMODCACHE=" + path},
+	}})
+	want := "/toolchain/b\u0301\u0301" + strings.Repeat(`\u0301`, 6)
+	if strings.Count(got, want) != 3 || strings.Contains(got, path) {
+		t.Errorf("permissions = %s", got)
+	}
+}
+
 // TestRunDeclaresToolchainOnce: run resolves each -sandbox-read-root to its
 // canonical spelling (a symlink to the real directory), respells a GOMODCACHE
 // typed through a root the same way, and asks for the active developer
@@ -677,7 +689,9 @@ func TestInspectStartupCapabilities(t *testing.T) {
 	stdin, stdout, stderr := stdinFileWith(t, "/remember x\n/tools\n")
 	var sess *replSession
 	var perms golemruntime.EffectivePermissions
-	err = run(args, stdin, stdout, stderr, runHooks{
+	// #857: -v, so the memory line and any retrieve line (both details now)
+	// are on stderr for the checks below.
+	err = run(append(append([]string{}, args...), "-v"), stdin, stdout, stderr, runHooks{
 		afterSessionReady: func(s *replSession) error {
 			sess = s
 			perms = s.runtime.EffectivePermissions()
@@ -760,15 +774,16 @@ func TestInspectSilencesAutoIndexPathWarning(t *testing.T) {
 	}
 }
 
+// #857: the permissions line is a -v detail printed at the transition, so the
+// REPL runs to its scripted EOF with -v.
 func TestStartupNoticeInspectNamesTrustedRestore(t *testing.T) {
 	isolateRunEnv(t)
 	configPath, root := writeRunLifecycleConfig(t)
 	stdin, stdout, stderr := runTestFiles(t)
-	errStop := errors.New("stop at session ready")
 	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe",
-		"-no-session", "-no-memory", "-no-project-context"}, stdin, stdout, stderr,
-		runHooks{afterSessionReady: func(*replSession) error { return errStop }})
-	if !errors.Is(err, errStop) {
+		"-no-session", "-no-memory", "-no-project-context", "-v"}, stdin, stdout, stderr,
+		runHooks{startAutoIndex: func() func() { return func() {} }})
+	if err != nil {
 		t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
 	}
 	lines := stderrLines(t, stderr)
@@ -788,29 +803,42 @@ func TestStartupNoticeInspectNamesTrustedRestore(t *testing.T) {
 
 func TestStartupNoticeTrustedHost(t *testing.T) {
 	const host = "commands=host (unsandboxed; runs with the host user's filesystem and network authority)"
+	// #857: the REPL discloses host commands and the selection in the golem
+	// section's commands and profile rows, in the default view, and the full
+	// permissions line as a -v detail; both print at the transition, so each
+	// run goes to its scripted EOF.
 	t.Run("selected by -allow-exec", func(t *testing.T) {
-		isolateRunEnv(t)
-		configPath, root := writeRunLifecycleConfig(t)
-		stdin, stdout, stderr := runTestFiles(t)
-		errStop := errors.New("stop at session ready")
-		var got golemruntime.Profile
-		err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe",
-			"-no-session", "-no-memory", "-no-rag", "-no-project-context", "-allow-exec"}, stdin, stdout, stderr,
-			runHooks{afterSessionReady: func(s *replSession) error { got = s.profile; return errStop }})
-		if !errors.Is(err, errStop) {
-			t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
+		start := func(t *testing.T, extra ...string) []string {
+			t.Helper()
+			isolateRunEnv(t)
+			configPath, root := writeRunLifecycleConfig(t)
+			stdin, stdout, stderr := runTestFiles(t)
+			var got golemruntime.Profile
+			err := run(append([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe",
+				"-no-session", "-no-memory", "-no-rag", "-no-project-context", "-allow-exec"}, extra...), stdin, stdout, stderr,
+				runHooks{afterSessionReady: func(s *replSession) error { got = s.profile; return nil }, startAutoIndex: func() func() { return func() {} }})
+			if err != nil {
+				t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
+			}
+			if got != golemruntime.ProfileTrusted {
+				t.Fatalf("session profile = %s, want trusted", got)
+			}
+			return stderrLines(t, stderr)
 		}
-		if got != golemruntime.ProfileTrusted {
-			t.Fatalf("session profile = %s, want trusted", got)
-		}
-		lines := stderrLines(t, stderr)
+		// The default view: the required host disclosure and the selection.
+		lines := start(t)
 		for _, want := range []string{
-			"profile: trusted (selected by -allow-exec)",
-			"permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command " + host + " scratch=off verification=absent",
+			"commands   not sandboxed: commands run with your files and network",
+			"profile    trusted (-allow-exec)",
 		} {
 			if !slices.Contains(lines, want) {
-				t.Errorf("stderr lines = %q, want %q", lines, want)
+				t.Errorf("default stderr lines = %q, want %q", lines, want)
 			}
+		}
+		// -v adds the full permissions line.
+		lines = start(t, "-v")
+		if want := "permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command " + host + " scratch=off verification=absent"; !slices.Contains(lines, want) {
+			t.Errorf("-v stderr lines = %q, want %q", lines, want)
 		}
 	})
 	t.Run("one-shot json keeps the record clean", func(t *testing.T) {
@@ -821,8 +849,9 @@ func TestStartupNoticeTrustedHost(t *testing.T) {
 		}))
 		t.Cleanup(server.Close)
 		stdin, stdout, stderr := runTestFiles(t)
+		// #857: -v, where the permissions line is now.
 		err := run([]string{"-config", configPath, "-root", root, "-base-url", server.URL, "-no-probe", "-no-cap-probe",
-			"-no-rag", "-no-project-context", "-profile", "trusted", "-p", "hi", "-output-format", "json"},
+			"-no-rag", "-no-project-context", "-profile", "trusted", "-p", "hi", "-output-format", "json", "-v"},
 			stdin, stdout, stderr)
 		if err != nil {
 			t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
@@ -873,19 +902,21 @@ func TestAgentflowModesPrintNoProfileNotice(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			stdin, stdout, stderr := runTestFiles(t)
-			errStop := errors.New("stop at session ready")
 			var got golemruntime.Profile
+			// #857: the profile and permissions lines would print at the
+			// transition, with -v, so the run goes past it; the AgentFlow
+			// invocation after it may fail, which is not under test.
 			args := append([]string{"-config", configPath, "-root", root, "-base-url", server.URL,
-				"-no-probe", "-no-cap-probe", "-no-project-context"}, tc.args...)
-			err := run(args, stdin, stdout, stderr, runHooks{afterSessionReady: func(s *replSession) error {
+				"-no-probe", "-no-cap-probe", "-no-project-context", "-v"}, tc.args...)
+			_ = run(args, stdin, stdout, stderr, runHooks{afterSessionReady: func(s *replSession) error {
 				got = s.runtime.EffectivePermissions().Profile
-				return errStop
-			}})
-			if !errors.Is(err, errStop) {
-				t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
-			}
+				return nil
+			}, startAutoIndex: func() func() { return func() {} }})
 			if got != golemruntime.ProfileTrusted {
-				t.Fatalf("agentflow runtime profile = %s, want trusted", got)
+				t.Fatalf("agentflow runtime profile = %s, want trusted\nstderr:\n%s", got, readRunTestFile(t, stderr))
+			}
+			if !strings.Contains(readRunTestFile(t, stderr), "── details") {
+				t.Fatalf("the run never reached the transition:\n%s", readRunTestFile(t, stderr))
 			}
 			for _, line := range stderrLines(t, stderr) {
 				if strings.HasPrefix(line, "permissions:") || strings.HasPrefix(line, "profile:") {

@@ -572,11 +572,26 @@ const (
 	callerSwitchWarned
 	callerRecipeWarned
 	callerRecipeRefused
+	callerStartup         // a startup that goes on: the agent chain
+	callerStartupDispatch // a startup that goes on: the -dispatch-role chain
 )
 
-// consequence says what the group's outcome means for this caller.
-func (c callerKind) consequence(cause outcomeCause) string {
+// consequenceFor says what a group's outcome means for this caller. members
+// is how many models the group names; only the startup callers read it.
+func (c callerKind) consequenceFor(cause outcomeCause, members int) string {
 	switch c {
+	case callerStartup, callerStartupDispatch:
+		works := "Golem works"
+		if c == callerStartupDispatch {
+			works = "Dispatched children work"
+		}
+		switch {
+		case cause == outcomeNotChecked:
+			return works + "; golem may refuse it when it first routes to it."
+		case members >= 2:
+			return works + " without them."
+		}
+		return works + " without it."
 	case callerSwitchRefused:
 		if cause == outcomeNotChecked {
 			return "It may still work; golem keeps the current model."
@@ -631,7 +646,7 @@ func parts(items ...any) []textPart {
 // outcomeEntry words one group for caller (the copy table, #857 18.5).
 func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) attentionEntry {
 	o := group[0]
-	e := attentionEntry{consequence: caller.consequence(o.cause), detail: lookupDetailText(o.lookup)}
+	e := attentionEntry{consequence: caller.consequenceFor(o.cause, len(group)), detail: lookupDetailText(o.lookup)}
 	sel := []textPart{field(o.display())}
 	if o.chainLen > 1 {
 		pos := " (primary)"
@@ -914,6 +929,60 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 		fix = parts("pick a model name ", lister, " lists")
 	}
 	return headline, fix
+}
+
+// outcomeChainLine is one -v line of a startup chain check: the entry's
+// position padded to 11 columns, its roles and selector (each cleaned; " · "
+// only when a role names it), then the outcome's short code.
+func outcomeChainLine(o chainOutcome) string {
+	pos := "primary"
+	switch {
+	case o.position < 0:
+		pos = "recommended"
+	case o.position > 0:
+		pos = "fallback " + strconv.Itoa(o.position)
+	}
+	var roles []string
+	for _, r := range o.roles {
+		roles = append(roles, displayField(r))
+	}
+	who := displayField(o.display())
+	if len(roles) > 0 {
+		who = strings.Join(roles, ", ") + " · " + who
+	}
+	// A position as wide as the column ("recommended", "fallback 10") still
+	// keeps one space before the name.
+	return "  " + pos + strings.Repeat(" ", max(1, 11-len(pos))) + who + "  " + outcomeCode(o.cause)
+}
+
+// outcomeCode is a cause's short form for the -v chain listing.
+func outcomeCode(c outcomeCause) string {
+	switch c {
+	case outcomePassed:
+		return "passed"
+	case outcomeDeferred:
+		return "deferred"
+	case outcomeNotListed:
+		return "not listed"
+	case outcomeNoToolCall:
+		return "no tool call"
+	case outcomeInconclusive:
+		return "inconclusive"
+	case outcomeNotChecked:
+		return "not checked"
+	case outcomeNotDeclared:
+		return "not declared"
+	case outcomeStoreUnreadable:
+		return "store unreadable"
+	case outcomeUnbound:
+		return "no evidence binding"
+	case outcomeLookupFailed:
+		return "lookup failed"
+	case outcomeCheckFailed:
+		return "check failed"
+	default:
+		return "no candidate"
+	}
 }
 
 // lookupDetailText is the -v detail of a failed request, from bounded facts only.

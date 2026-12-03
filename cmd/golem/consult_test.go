@@ -690,12 +690,13 @@ func TestStartupNoticesConsultLine(t *testing.T) {
 		{"consult: 1 consultant", "consult: 1 consultant"},
 		{"consult: 2 consultants", "consult: 2 consultants"},
 	} {
-		joined := strings.Join(startupNotices(startupInfo{workspace: "/r", consultLine: tc.line}), "\n")
+		// #857: a -v detail, no longer a batch line.
+		joined := strings.Join(startupFixedDetails(startupInfo{consultLine: tc.line}), "\n")
 		if !strings.Contains(joined, tc.want) {
-			t.Fatalf("notices missing %q in:\n%s", tc.want, joined)
+			t.Fatalf("details missing %q in:\n%s", tc.want, joined)
 		}
 	}
-	if joined := strings.Join(startupNotices(startupInfo{workspace: "/r"}), "\n"); strings.Contains(joined, "consult:") {
+	if joined := strings.Join(startupFixedDetails(startupInfo{}), "\n"); strings.Contains(joined, "consult:") {
 		t.Fatalf("disabled /consult still announced:\n%s", joined)
 	}
 }
@@ -722,7 +723,8 @@ func TestRunLoadsConsultantsAndReportsConfigFailures(t *testing.T) {
 	// A valid file is loaded and announced on stderr.
 	path := fakeConsultantsFile(t, "claude", "", 0)
 	in, out, diag := runTestFiles(t)
-	if err := run(append(append([]string{}, base...), "-consultants-config", path, "-p", "hi"), in, out, diag); err != nil {
+	// #857: the consult line is a -v detail.
+	if err := run(append(append([]string{}, base...), "-consultants-config", path, "-p", "hi", "-v"), in, out, diag); err != nil {
 		t.Fatalf("run with a valid consultants file: %v", err)
 	}
 	if !strings.Contains(readRunTestFile(t, diag), "consult: 1 consultant") {

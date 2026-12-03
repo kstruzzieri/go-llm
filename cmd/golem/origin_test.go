@@ -152,7 +152,7 @@ func TestGolemStandardLocalAssemblyDeclaresTaggedClass(t *testing.T) {
 		t.Fatal(err)
 	}
 	tools = appendAgentMemoryTools(tools, &memory.MemoryRecordStore{}, filepath.Join(root, "memories.db"), "ws", &session{id: "s"})
-	writeTools, journal, _, err := buildWriteTools(root, store, testStoreGetenv(store))
+	writeTools, journal, err := buildWriteTools(root, store, testStoreGetenv(store), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -423,6 +423,23 @@ func (a *destinationAdmission) pinLoopback(providerKey string, d provider.Destin
 	return nil
 }
 
+// providerLocal reports whether the admitted manifest's destination for the
+// named provider is on this machine; known is false when the manifest has no
+// destination for it, or there is no admission.
+func (a *destinationAdmission) providerLocal(name string) (local, known bool) {
+	if a == nil {
+		return false, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, d := range a.manifest.Destinations() {
+		if d.Provider() == name {
+			return d.IsLocal(), true
+		}
+	}
+	return false, false
+}
+
 // purposeReaching returns one purpose in m whose edge reaches d —
 // deterministic, for diagnostics that must name the use case that made the
 // destination reachable. It takes the manifest rather than reading the
@@ -452,6 +469,31 @@ func (a *destinationAdmission) render(w io.Writer, style consoleStyle) {
 	// A listing asks nothing, so a failed write admits nothing; like the rest
 	// of the slash command's output, it is not reported.
 	_ = renderManifest(w, a.manifest, a.keySources, remoteStates(a.manifest, flags, baseline, renderListing),
+		manifestOpts{style: style, cleared: !a.admitted})
+}
+
+// renderStatus writes /status's model-server section in style: every edge the
+// session's manifest knows, each remote in its state as render shows it. The
+// fallback marks come from current, the edges of the routes as they now
+// stand: an edge current holds (by purpose and provider) takes its mark, and
+// one no current route reaches shows none (Decision 13).
+func (a *destinationAdmission) renderStatus(w io.Writer, style consoleStyle, current []provider.DestinationEdge) error {
+	type key struct{ purpose, provider string }
+	fallback := make(map[key]bool, len(current))
+	for _, e := range current {
+		fallback[key{e.Purpose, e.Destination.Provider()}] = e.IsFallback
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	edges := a.manifest.Edges()
+	for i, e := range edges {
+		edges[i].IsFallback = fallback[key{e.Purpose, e.Destination.Provider()}]
+	}
+	m, err := provider.NewDestinationManifest(edges...)
+	if err != nil {
+		return err
+	}
+	return renderManifest(w, m, a.keySources, remoteStates(m, provider.NewDestinationPolicy(a.allowed...), a.baselineLocked(), renderListing),
 		manifestOpts{style: style, cleared: !a.admitted})
 }
 

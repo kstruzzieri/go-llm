@@ -528,13 +528,14 @@ func TestConfiguredSecretsEmptySetSessionRuns(t *testing.T) {
 	value := configuredSecretFixture()
 	writeConfiguredProbe(t, fx.root, value)
 	fx.primary.chatResponse = configuredScript(value)
-	stderr := fx.withSession(t, []string{"-interceptors", "-dispatch"}, func(t *testing.T, sess *replSession) {
+	fx.withSession(t, []string{"-interceptors", "-dispatch"}, func(t *testing.T, sess *replSession) {
 		for _, o := range sessionSurfaces(t, sess, fx.primary) {
 			checkConfiguredRun(t, o, exposesResult, "")
 		}
 		checkConfiguredRun(t, dispatchObservation(t, sess, fx.primary), exposesScore, "")
 	})
-	if lines := strings.Split(strings.TrimSpace(stderr), "\n"); !slices.Contains(lines, fullNoticeLine) {
+	// #857: the chain line is a -v detail printed at the transition.
+	if lines := strings.Split(strings.TrimSpace(fx.toEOF(t, []string{"-interceptors", "-dispatch", "-v"})), "\n"); !slices.Contains(lines, fullNoticeLine) {
 		t.Errorf("startup lines = %q, want the line %q", lines, fullNoticeLine)
 	}
 }
@@ -613,7 +614,9 @@ func TestInterceptorsNoticeNamesConfiguredSecrets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newModelSwitchFixture(t, "")
 			withConfiguredKey(t, fx, configuredSecretFixture())
-			stderr := fx.withSession(t, tc.args, func(*testing.T, *replSession) {})
+			// #857: the chain line is a -v detail printed at the transition,
+			// so the run goes to its scripted EOF with -v.
+			stderr := fx.toEOF(t, append(slices.Clone(tc.args), "-v"))
 			if leaksFixture(stderr) || strings.Contains(stderr, "GOLEM_T_KEY") {
 				t.Fatal("startup output names the credential or its variable")
 			}

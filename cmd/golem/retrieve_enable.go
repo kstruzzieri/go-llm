@@ -39,8 +39,24 @@ type retrieveOpts struct {
 type retrieveResult struct {
 	reader         *retrievalReader
 	line           string
+	partial        *indexPartial // set when the auto index's last run was partial
 	warns          []string
 	suppressNotice bool
+}
+
+// indexPartial is an auto index whose last run did not finish cleanly: the
+// sources it holds and the errors that run recorded.
+type indexPartial struct{ sources, errors int }
+
+// problem is the startup needs-attention entry for p.
+// The repair builds no command line (Decision 4): golem index is its own
+// process with its own config discovery, overrides and embedding model.
+func (p indexPartial) problem() attentionEntry {
+	return attentionEntry{
+		headline:    parts("the auto index is partial: " + plural(p.sources, "source", "sources") + ", " + plural(p.errors, "error", "errors") + " in the last run"),
+		consequence: "Retrieval uses the partial index.",
+		fix:         parts("rerun ", keep("golem index"), " for this workspace (see docs/golem.md, Workspace RAG index)"),
+	}
 }
 
 // enableRetrieve resolves the retrieve tool per spec §6.
@@ -59,7 +75,7 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		if reader == nil {
 			return retrieveResult{warns: []string{explicitMismatchWarning(opts.ragDB, dec, expected)}, suppressNotice: true}
 		}
-		return retrieveResult{reader: reader, line: "retrieve: rag-db " + opts.ragDB, suppressNotice: true,
+		return retrieveResult{reader: reader, line: "retrieve: rag-db " + displayField(opts.ragDB), suppressNotice: true,
 			warns: legacyWarnIfAny(dec)}
 	}
 
@@ -85,7 +101,11 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		return retrieveResult{warns: []string{autoMismatchWarning(dec, expected)}, suppressNotice: true}
 	}
 	reader.bindGeneration(opts.autoDBPath, opts.workspaceID, gen)
-	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), warns: legacyWarnIfAny(dec)}
+	var partial *indexPartial
+	if gen.metadata.Status == "partial" { // as autoGenerationLine reads it
+		partial = &indexPartial{sources: stats.TotalSources, errors: gen.metadata.ErrorCount}
+	}
+	return retrieveResult{reader: reader, line: autoGenerationLine(gen.metadata, stats), partial: partial, warns: legacyWarnIfAny(dec)}
 }
 
 // expectedVectorSpaces returns the provider-qualified vsid set the current
@@ -109,7 +129,7 @@ func autoGenerationLine(metadata generationMetadata, stats rag.StoreStats) strin
 	if metadata.Status == "partial" {
 		return fmt.Sprintf("retrieve: auto index is partial, %d sources, %d errors from last run; rerun \"golem index\"", stats.TotalSources, metadata.ErrorCount)
 	}
-	return fmt.Sprintf("retrieve: auto index, %d sources, %s, updated %s", stats.TotalSources, metadata.VectorSpaceID, metadata.IndexedAt)
+	return fmt.Sprintf("retrieve: auto index, %d sources, %s, updated %s", stats.TotalSources, displayField(metadata.VectorSpaceID), displayField(metadata.IndexedAt))
 }
 
 func autoMismatchWarning(dec vsDecision, expected []string) string {

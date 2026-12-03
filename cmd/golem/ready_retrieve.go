@@ -217,6 +217,14 @@ func (r *readyRetrieve) markFailed(message string) {
 	r.message = message
 }
 
+// snapshot is the state and whether a reader is installed, read together
+// under the lock. A detached reader keeps its state with no reader.
+func (r *readyRetrieve) snapshot() (state retrieveReadyState, hasReader bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.state, r.reader != nil
+}
+
 func (r *readyRetrieve) hasReader() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
