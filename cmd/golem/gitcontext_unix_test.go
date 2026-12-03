@@ -77,6 +77,46 @@ fi
 	}
 }
 
+// Git older than 2.45 rejects --no-lazy-fetch (a 2.38 to 2.44 git exits
+// 129; an older one is refused before it runs). Either way the error names
+// the version, parsed from git --version, which runs only after the failure.
+func TestLoadGitContextNamesOldGit(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("/bin/sh not available")
+	}
+	for _, tc := range []struct {
+		name, version string
+		major, minor  int
+	}{
+		{"2.44 rejects the option", "2.44.0", 2, 44},
+		{"2.34 is refused", "2.34.1", 2, 34},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// argv[1] is --version for requireHostGit's probe; argv[5] is
+			// --version for golem's own, after the host prefix.
+			script := "#!/bin/sh\n" +
+				`if [ "$1" = "--version" ] || [ "$5" = "--version" ]; then echo 'git version ` + tc.version + `'; exit 0; fi` + "\n" +
+				`if [ "$5" = "--no-lazy-fetch" ]; then printf 'unknown option: --no-lazy-fetch\n' >&2; exit 129; fi` + "\n"
+			fake := filepath.Join(t.TempDir(), "git")
+			if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_, err := loadGitContext(t.Context(), fake, t.TempDir())
+			ge := (*gitContextError)(nil)
+			if !errors.As(err, &ge) || ge.kind != gitTooOld || ge.major != tc.major || ge.minor != tc.minor {
+				t.Fatalf("loadGitContext = %#v, want a gitContextError of kind %q for %d.%d", err, gitTooOld, tc.major, tc.minor)
+			}
+		})
+	}
+	// A supported git that fails the same way is not called old.
+	fake := fakeGit(t, `if [ "$5" = "--no-lazy-fetch" ]; then exit 129; fi
+`)
+	_, err := loadGitContext(t.Context(), fake, t.TempDir())
+	if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != "" {
+		t.Fatalf("loadGitContext(2.56 failing) = %#v, want a plain status failure", err)
+	}
+}
+
 // Exercise the precheck alone with inert records; no status or filter driver
 // is invoked. A successful process must still provide complete scoped keys.
 func TestGitLocalFilterDriverRequiresCompleteRecords(t *testing.T) {
@@ -87,7 +127,7 @@ func TestGitLocalFilterDriverRequiresCompleteRecords(t *testing.T) {
 	}{
 		{name: "trusted scopes", output: `system\000filter.one.clean\000global\000filter.two.process\000`},
 		{name: "local", output: `local\000filter.sample.clean\000`, wantKey: "filter.sample.clean"},
-		{name: "worktree whitespace", output: `worktree\000filter.sample name\tpart.process\000`, wantKey: `filter.sample name\tpart.process`},
+		{name: "worktree whitespace", output: `worktree\000filter.sample name\tpart.process\000`, wantKey: "filter.sample name\tpart.process"},
 		{name: "unterminated", output: `global\000filter.sample.clean`, wantErr: true},
 		{name: "missing key", output: `global\000`, wantErr: true},
 		{name: "empty key", output: `global\000\000`, wantErr: true},
@@ -224,6 +264,10 @@ func TestLoadGitContextDeadlineWithPipeHoldingGrandchild(t *testing.T) {
 	}
 	if elapsed > time.Second {
 		t.Fatalf("capture took %v after a 200ms deadline; the grandchild's pipe was waited on", elapsed)
+	}
+	// The startup entry says git did not answer in time.
+	if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != gitTimedOut {
+		t.Fatalf("err=%#v, want a gitContextError of kind %q", err, gitTimedOut)
 	}
 }
 

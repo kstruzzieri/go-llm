@@ -1123,16 +1123,24 @@ submodule content is not), and a refusal when the repository's own `.git/config`
 defines a content filter driver (`filter.<name>.clean`/`.process`; git-lfs's
 global definitions are fine), relocates the work tree with `core.worktree`, or
 includes another file (`include.path` or `includeIf.<condition>.path`).
-Capture also passes `--no-lazy-fetch`, which needs Git 2.45 or later; older
-versions stop capture, which startup lists under needs attention. Missing objects cause a capture error rather than a
-fetch from a configured remote.
+Capture also passes `--no-lazy-fetch`, which needs Git 2.45 or later; with an
+older Git, startup lists `git context is off: Git <X.Y> is older than 2.45`
+with the repair `install Git 2.45 or later, or pass -no-git-context` (Golem
+asks `git --version` for this only after capture fails). Missing
+objects cause a capture error rather than a fetch from a configured remote.
 Linked worktrees, submodules, and subdirectory roots report the workspace
 actually opened. Status covers the whole repository; file tools can access only
 paths beneath the workspace `prefix:` and use those paths with the prefix removed.
 A non-repository or a missing `git` is silent; any other capture failure,
 including those refusals, injects nothing and is one entry under needs
-attention, such as `git context is off: git status failed` with the repair
-`run git status in the workspace to see why, or pass -no-git-context`.
+attention that names its cause. A refused include or filter driver names the
+config that holds it and the key (`It sets include.path.`), with a repair that
+names that config. A relocated work tree reads
+`git context is off: the repository's config moves the work tree (core.worktree)`
+with the repair `remove core.worktree from .git/config, or pass -no-git-context`.
+The 2 s deadline reads `git context is off: git did not answer in time`. Any
+other failure names the step, such as `git context is off: git status failed`
+with the repair `run git status in the workspace to see why, or pass -no-git-context`.
 `-no-git-context` disables capture and refresh and leaves the prompt
 byte-identical to a non-repository run. Inside the REPL, `/git-context refresh`
 re-captures and replaces the block atomically for the next turn, reporting
@@ -1279,7 +1287,8 @@ the fourth applies only to the snapshot:
 - Only the snapshot refuses a repository whose local or worktree config includes
   another file (`include.path` or `includeIf.<condition>.path`). Startup lists
   `git context is off: the repository's local config includes another file`
-  (or `the worktree's config`) under needs attention. `/git-context refresh` prints
+  (or `the worktree's config`), and the key it sets, under needs attention.
+  `/git-context refresh` prints
   `git context refresh failed: ...` and keeps the previous block.
 
 Parallel task mode still runs the repository's own hooks, filters (so git-lfs

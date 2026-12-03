@@ -377,13 +377,14 @@ func nearestGitEntry(root string) string {
 // gitLocalFilterDriver reports the first content filter driver
 // (filter.<name>.clean or .process) or config include (include.path,
 // includeIf.<condition>.path) defined in the repository's local or worktree
-// config scope, or "" when there is none; the caller tells them apart by the
-// key's include. prefix. An include is refused because local config is
-// read-only to a sandboxed command but an included file may not be, and this
-// precheck and status are separate processes. Global, system and command
-// definitions (git-lfs installs there) are the user's own trust roots and are
-// not reported. `git config --get-regexp` exits 1 when nothing matches.
-// worktree says the key is in the worktree's config.
+// config scope, as git printed it (uncleaned), or "" when there is none; the
+// caller tells them apart by the key's include. prefix. An include is refused
+// because local config is read-only to a sandboxed command but an included
+// file may not be, and this precheck and status are separate processes.
+// Global, system and command definitions (git-lfs installs there) are the
+// user's own trust roots and are not reported. `git config --get-regexp`
+// exits 1 when nothing matches. worktree says the key is in the worktree's
+// config.
 func gitLocalFilterDriver(ctx context.Context, gitPath, root string) (key string, worktree bool, err error) {
 	out, err := runGit(ctx, gitPath, root, "--no-pager", "config", "--null", "--show-scope", "--name-only", "--get-regexp", `^(filter\..*\.(clean|process)|include\.path|includeif\..*\.path)$`)
 	if err != nil {
@@ -411,7 +412,7 @@ func gitLocalFilterDriver(ctx context.Context, gitPath, root string) (key string
 		}
 		switch scope {
 		case "local", "worktree":
-			return gitContextText(key), scope == "worktree", nil
+			return key, scope == "worktree", nil
 		case "system", "global", "command":
 		default:
 			return "", false, errors.New("git config: unknown filter-driver scope")
@@ -420,48 +421,99 @@ func gitLocalFilterDriver(ctx context.Context, gitPath, root string) (key string
 	return "", false, nil
 }
 
+// The kinds of a gitContextError that are not a failed git command.
+const (
+	gitRefusedInclude   = "include"   // the local or worktree config includes another file
+	gitRefusedFilter    = "filter"    // the local or worktree config defines a content filter driver
+	gitRefusedRelocated = "relocated" // core.worktree moves the work tree off the discovered repository
+	gitTooOld           = "version"   // git is older than 2.45, which --no-lazy-fetch needs
+	gitTimedOut         = "timeout"   // the shared deadline expired
+)
+
 // gitContextError is a failed git context load: the git step that failed
-// (log, or status for every step before it) and, for a refused local
-// config, what it holds and where. Its text and chain are err's.
+// (log, or status for every step before it), or a kind that names the cause:
+// for a refused local config, what it holds (key, as git printed it) and
+// where; for an old git, its parsed version. Its text and chain are err's.
 type gitContextError struct {
-	err      error
-	log      bool
-	refused  string // "include" or "filter"; "" when git itself failed
-	worktree bool   // the refused key is in the worktree's config
+	err          error
+	log          bool
+	kind         string // a git* kind above; "" when a git command failed
+	worktree     bool   // the refused key is in the worktree's config
+	key          string
+	major, minor int
 }
 
 func (e *gitContextError) Error() string { return e.err.Error() }
 func (e *gitContextError) Unwrap() error { return e.err }
 
 // gitContextProblem is the startup entry for a failed load (rows B13, B14).
-// Git's own output is never shown, so it has no detail.
+// Git's own output is never shown, so it has no detail; a refused key is
+// cleaned, and a version is rebuilt from its parsed numbers.
 func gitContextProblem(err error) attentionEntry {
 	ge := &gitContextError{}
 	if !errors.As(err, &ge) {
 		ge = &gitContextError{err: err}
 	}
 	e := attentionEntry{consequence: "Golem works without git status in its prompt."}
-	config := "the repository's local config"
-	if ge.worktree {
-		config = "the worktree's config"
+	noGit := keep("-no-git-context")
+	switch ge.kind {
+	case gitRefusedInclude, gitRefusedFilter:
+		config, file := "the repository's local config", parts(keep(".git/config"))
+		if ge.worktree {
+			config, file = "the worktree's config", parts("the worktree's ", keep("config.worktree"))
+		}
+		what := " includes another file"
+		if ge.kind == gitRefusedFilter {
+			what = " defines a content filter driver"
+		}
+		e.headline = parts("git context is off: " + config + what)
+		e.reason = partsText(parts("It sets ", field(ge.key), "."))
+		e.fix = parts("remove it from ", file, ", or pass ", noGit)
+	case gitRefusedRelocated:
+		e.headline = parts("git context is off: the repository's config moves the work tree (", keep("core.worktree"), ")")
+		e.fix = parts("remove ", keep("core.worktree"), " from ", keep(".git/config"), ", or pass ", noGit)
+	case gitTooOld:
+		e.headline = parts(fmt.Sprintf("git context is off: Git %d.%d is older than 2.45", ge.major, ge.minor))
+		e.fix = parts("install Git 2.45 or later, or pass ", noGit)
+	case gitTimedOut:
+		e.headline = parts("git context is off: git did not answer in time")
+		e.fix = parts("run golem again, or pass ", noGit)
+	default:
+		step := "git status"
+		if ge.log {
+			step = "git log"
+		}
+		e.headline = parts("git context is off: " + step + " failed")
+		e.fix = parts("run ", keep(step), " in the workspace to see why, or pass ", noGit)
 	}
-	switch ge.refused {
-	case "include":
-		e.headline = parts("git context is off: " + config + " includes another file")
-	case "filter":
-		e.headline = parts("git context is off: " + config + " defines a content filter driver")
-	}
-	if ge.refused != "" {
-		e.fix = parts("remove it from ", keep(".git/config"), " (or the worktree config), or pass ", keep("-no-git-context"))
-		return e
-	}
-	step := "git status"
-	if ge.log {
-		step = "git log"
-	}
-	e.headline = parts("git context is off: " + step + " failed")
-	e.fix = parts("run ", keep(step), " in the workspace to see why, or pass ", keep("-no-git-context"))
 	return e
+}
+
+// oldGit reports the version of the git at gitPath when it is older than
+// 2.45, the first to accept --no-lazy-fetch, so failed (the first capture
+// call's error) is that rejection. Only that failure path calls it, so a
+// healthy capture never pays for it. A git refused as older than 2.38 already
+// carries its version; any other git ran and failed, and is asked with
+// git --version, whose text is parsed, never shown.
+func oldGit(ctx context.Context, gitPath, root string, failed error) (major, minor int, ok bool) {
+	if hv := (*hostGitVersionError)(nil); errors.As(failed, &hv) {
+		return hv.major, hv.minor, hv.parsed
+	}
+	if ge := (*gitExitError)(nil); !errors.As(failed, &ge) {
+		return 0, 0, false
+	}
+	cmd, err := hostGitCommand(ctx, gitPath, root, root, gitContextEnv(), "--version")
+	if err != nil {
+		return 0, 0, false
+	}
+	out := &capWriter{max: gitContextStderrCap}
+	cmd.Stdout = out
+	cmd.WaitDelay = gitContextWaitDelay
+	if cmd.Run() != nil {
+		return 0, 0, false
+	}
+	major, minor, err = parseGitVersion(out.String())
+	return major, minor, err == nil && (major < 2 || (major == 2 && minor < 45))
 }
 
 // loadGitContext captures the repository snapshot for the workspace at root
@@ -476,7 +528,11 @@ func loadGitContext(ctx context.Context, gitPath, root string) (snap gitContextS
 	logStep := false
 	defer func() {
 		if ge := (*gitContextError)(nil); err != nil && !errors.As(err, &ge) {
-			err = &gitContextError{err: err, log: logStep}
+			ge = &gitContextError{err: err, log: logStep}
+			if errors.Is(err, context.DeadlineExceeded) {
+				ge.kind = gitTimedOut
+			}
+			err = ge
 		}
 	}()
 	// Executable availability is decided here, before any process starts: a
@@ -496,6 +552,9 @@ func loadGitContext(ctx context.Context, gitPath, root string) (snap gitContextS
 	case gitNotRepository(err):
 		return gitContextSnapshot{Absence: gitContextNotRepository}, nil
 	default:
+		if major, minor, ok := oldGit(ctx, gitPath, root, err); ok {
+			return gitContextSnapshot{}, &gitContextError{err: err, kind: gitTooOld, major: major, minor: minor}
+		}
 		return gitContextSnapshot{}, err
 	}
 	// Repository identity is never inferred from a partial path: the value
@@ -518,7 +577,8 @@ func loadGitContext(ctx context.Context, gitPath, root string) (snap gitContextS
 	// the intermediate path in the prefix line and let status enumerate the
 	// ancestor's entries into the prompt.
 	if discovered := nearestGitEntry(root); discovered != st.Toplevel {
-		return gitContextSnapshot{}, fmt.Errorf("git rev-parse: toplevel %q is not the repository discovered from the workspace (%q)", gitContextText(st.Toplevel), gitContextText(discovered))
+		return gitContextSnapshot{}, &gitContextError{kind: gitRefusedRelocated,
+			err: fmt.Errorf("git rev-parse: toplevel %q is not the repository discovered from the workspace (%q)", gitContextText(st.Toplevel), gitContextText(discovered))}
 	}
 	// A content filter driver defined in the repository's own config would be
 	// executed by the index refresh status performs on a stale-stat tracked
@@ -529,11 +589,11 @@ func loadGitContext(ctx context.Context, gitPath, root string) (snap gitContextS
 	if key, worktree, err := gitLocalFilterDriver(ctx, gitPath, root); err != nil {
 		return gitContextSnapshot{}, err
 	} else if strings.HasPrefix(key, "include.") || strings.HasPrefix(key, "includeif.") {
-		return gitContextSnapshot{}, &gitContextError{refused: "include", worktree: worktree,
-			err: fmt.Errorf("git status skipped: repository-local config includes another file (%s)", key)}
+		return gitContextSnapshot{}, &gitContextError{kind: gitRefusedInclude, worktree: worktree, key: key,
+			err: fmt.Errorf("git status skipped: repository-local config includes another file (%s)", gitContextText(key))}
 	} else if key != "" {
-		return gitContextSnapshot{}, &gitContextError{refused: "filter", worktree: worktree,
-			err: fmt.Errorf("git status skipped: repository-local config defines content filter driver %s", key)}
+		return gitContextSnapshot{}, &gitContextError{kind: gitRefusedFilter, worktree: worktree, key: key,
+			err: fmt.Errorf("git status skipped: repository-local config defines content filter driver %s", gitContextText(key))}
 	}
 
 	out, err = runGit(ctx, gitPath, root, "--no-pager", "--no-optional-locks",

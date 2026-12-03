@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -132,7 +133,8 @@ func gitProblemRun(t *testing.T, repo string, verbose bool) string {
 }
 
 // B13: a repository-local config include refuses git context; the entry
-// says which config holds it and how to remove it, and never git's text.
+// says which config holds it, names the key, and says how to remove it,
+// never with git's text.
 func TestGitConfigRefusedProblem(t *testing.T) {
 	for _, verbose := range []bool{false, true} {
 		t.Run(fmt.Sprintf("v=%t", verbose), func(t *testing.T) {
@@ -141,20 +143,21 @@ func TestGitConfigRefusedProblem(t *testing.T) {
 			gitContextTestCommit(t, repo, "a.go", "package a\n", "base")
 			gitContextTestRun(t, repo, "config", "include.path", "extra.cfg")
 			stderr := gitProblemRun(t, repo, verbose)
-			want := entryFlat("1  git context is off: the repository's local config includes another file",
-				"Golem works without git status in its prompt.", "remove it from .git/config (or the worktree config), or pass -no-git-context")
+			want := flat("1  git context is off: the repository's local config includes another file It sets include.path. " +
+				"Golem works without git status in its prompt. Fix: remove it from .git/config, or pass -no-git-context")
 			if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
 				t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
 			}
 			// A git failure has no safe text: no Detail line, even under -v.
-			if strings.Contains(stderr, "Detail:") || strings.Contains(stderr, "git context disabled") || strings.Contains(stderr, "include.path") {
+			if strings.Contains(stderr, "Detail:") || strings.Contains(stderr, "git context disabled") || strings.Contains(stderr, "extra.cfg") {
 				t.Errorf("git text, a detail or the old line printed:\n%s", stderr)
 			}
 		})
 	}
 }
 
-// B13, worktree config: the refusal says which config holds the key.
+// B13, worktree config: the refusal says which config holds the key, and
+// its repair names that config.
 func TestGitWorktreeConfigRefusedProblem(t *testing.T) {
 	spacingEnv(t)
 	repo := gitContextTestRepo(t)
@@ -162,10 +165,47 @@ func TestGitWorktreeConfigRefusedProblem(t *testing.T) {
 	gitContextTestRun(t, repo, "config", "extensions.worktreeConfig", "true")
 	gitContextTestRun(t, repo, "config", "--worktree", "include.path", "extra.cfg")
 	stderr := gitProblemRun(t, repo, false)
-	want := entryFlat("1  git context is off: the worktree's config includes another file",
-		"Golem works without git status in its prompt.", "remove it from .git/config (or the worktree config), or pass -no-git-context")
+	want := flat("1  git context is off: the worktree's config includes another file It sets include.path. " +
+		"Golem works without git status in its prompt. Fix: remove it from the worktree's config.worktree, or pass -no-git-context")
 	if got := flat(attentionOf(stderr)); !strings.Contains(got, want) {
 		t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+	}
+}
+
+// B13 and B14 per kind: each refusal and failure names its own cause and
+// repair. Versions are rebuilt from parsed numbers; a key is cleaned.
+func TestGitContextProblemKinds(t *testing.T) {
+	const off = "Golem works without git status in its prompt."
+	for _, tc := range []struct {
+		name                     string
+		err                      error
+		headline, reason, fixTxt string
+	}{
+		{"status failed", errors.New("git rev-parse: MARK"), "git context is off: git status failed", "",
+			"run git status in the workspace to see why, or pass -no-git-context"},
+		{"log failed", &gitContextError{err: errors.New("MARK"), log: true}, "git context is off: git log failed", "",
+			"run git log in the workspace to see why, or pass -no-git-context"},
+		{"include", &gitContextError{err: errors.New("MARK"), kind: gitRefusedInclude, key: "include.path"},
+			"git context is off: the repository's local config includes another file", "It sets include.path.",
+			"remove it from .git/config, or pass -no-git-context"},
+		{"filter in worktree config", &gitContextError{err: errors.New("MARK"), kind: gitRefusedFilter, worktree: true, key: "filter.a b\x1b.clean"},
+			"git context is off: the worktree's config defines a content filter driver", `It sets "filter.a b\x1b.clean".`,
+			"remove it from the worktree's config.worktree, or pass -no-git-context"},
+		{"core.worktree", &gitContextError{err: errors.New("MARK"), kind: gitRefusedRelocated},
+			"git context is off: the repository's config moves the work tree (core.worktree)", "",
+			"remove core.worktree from .git/config, or pass -no-git-context"},
+		{"version", &gitContextError{err: errors.New("MARK"), kind: gitTooOld, major: 2, minor: 39},
+			"git context is off: Git 2.39 is older than 2.45", "", "install Git 2.45 or later, or pass -no-git-context"},
+		{"timeout", &gitContextError{err: fmt.Errorf("git rev-parse: %w", context.DeadlineExceeded), kind: gitTimedOut},
+			"git context is off: git did not answer in time", "", "run golem again, or pass -no-git-context"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := gitContextProblem(tc.err)
+			got := []string{partsText(e.headline), e.reason, e.consequence, partsText(e.fix), e.detail}
+			if want := []string{tc.headline, tc.reason, off, tc.fixTxt, ""}; !slices.Equal(got, want) {
+				t.Errorf("entry\n got %q\nwant %q", got, want)
+			}
+		})
 	}
 }
 

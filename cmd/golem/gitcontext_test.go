@@ -691,6 +691,10 @@ func TestLoadGitContextRejectsRedirectedWorktree(t *testing.T) {
 	if !strings.Contains(err.Error(), "discovered") {
 		t.Fatalf("err=%v, want a toplevel/discovery mismatch", err)
 	}
+	// The startup entry names core.worktree, not a failed git status.
+	if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != gitRefusedRelocated {
+		t.Fatalf("err=%#v, want a gitContextError of kind %q", err, gitRefusedRelocated)
+	}
 	if strings.Contains(snap.Block, "sibling-secret") {
 		t.Fatalf("ancestor content reached the block:\n%s", snap.Block)
 	}
