@@ -108,12 +108,17 @@ func TestLoadGitContextNamesOldGit(t *testing.T) {
 			}
 		})
 	}
-	// A supported git that fails the same way is not called old.
-	fake := fakeGit(t, `if [ "$5" = "--no-lazy-fetch" ]; then exit 129; fi
+	// A supported git that fails the same way is not called old. Its own
+	// --version (argv[5], after the host prefix) answers, so the floor
+	// comparison runs; 2.45 is the floor itself.
+	for _, version := range []string{"2.45.0", "2.56.0"} {
+		fake := fakeGit(t, `if [ "$5" = "--version" ]; then echo 'git version `+version+`'; exit 0; fi
+if [ "$5" = "--no-lazy-fetch" ]; then exit 129; fi
 `)
-	_, err := loadGitContext(t.Context(), fake, t.TempDir())
-	if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != "" {
-		t.Fatalf("loadGitContext(2.56 failing) = %#v, want a plain status failure", err)
+		_, err := loadGitContext(t.Context(), fake, t.TempDir())
+		if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != "" {
+			t.Fatalf("loadGitContext(%s failing) = %#v, want a plain status failure", version, err)
+		}
 	}
 }
 
@@ -317,6 +322,15 @@ esac
 			}
 			if _, statErr := os.Stat(sentinel); statErr == nil {
 				t.Fatalf("status ran after a rejected toplevel (%v)", err)
+			}
+			// A clean absolute toplevel elsewhere is a relocated work tree;
+			// a malformed one stays a plain failure.
+			want := ""
+			if tc.name == "outside root" {
+				want = gitRefusedRelocated
+			}
+			if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != want {
+				t.Fatalf("err=%#v, want a gitContextError of kind %q", err, want)
 			}
 		})
 	}

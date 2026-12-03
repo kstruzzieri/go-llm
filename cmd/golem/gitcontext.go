@@ -426,9 +426,13 @@ const (
 	gitRefusedInclude   = "include"   // the local or worktree config includes another file
 	gitRefusedFilter    = "filter"    // the local or worktree config defines a content filter driver
 	gitRefusedRelocated = "relocated" // core.worktree moves the work tree off the discovered repository
-	gitTooOld           = "version"   // git is older than 2.45, which --no-lazy-fetch needs
+	gitTooOld           = "version"   // git is older than the --no-lazy-fetch floor below
 	gitTimedOut         = "timeout"   // the shared deadline expired
 )
+
+// gitLazyFetchMajor.gitLazyFetchMinor is the first Git to accept
+// --no-lazy-fetch, which every capture call passes.
+const gitLazyFetchMajor, gitLazyFetchMinor = 2, 45
 
 // gitContextError is a failed git context load: the git step that failed
 // (log, or status for every step before it), or a kind that names the cause:
@@ -473,8 +477,8 @@ func gitContextProblem(err error) attentionEntry {
 		e.headline = parts("git context is off: the repository's config moves the work tree (", keep("core.worktree"), ")")
 		e.fix = parts("remove ", keep("core.worktree"), " from ", keep(".git/config"), ", or pass ", noGit)
 	case gitTooOld:
-		e.headline = parts(fmt.Sprintf("git context is off: Git %d.%d is older than 2.45", ge.major, ge.minor))
-		e.fix = parts("install Git 2.45 or later, or pass ", noGit)
+		e.headline = parts(fmt.Sprintf("git context is off: Git %d.%d is older than %d.%d", ge.major, ge.minor, gitLazyFetchMajor, gitLazyFetchMinor))
+		e.fix = parts(fmt.Sprintf("install Git %d.%d or later, or pass ", gitLazyFetchMajor, gitLazyFetchMinor), noGit)
 	case gitTimedOut:
 		e.headline = parts("git context is off: git did not answer in time")
 		e.fix = parts("run golem again, or pass ", noGit)
@@ -490,7 +494,7 @@ func gitContextProblem(err error) attentionEntry {
 }
 
 // oldGit reports the version of the git at gitPath when it is older than
-// 2.45, the first to accept --no-lazy-fetch; failed, the first capture
+// the --no-lazy-fetch floor; failed, the first capture
 // call's error, is then that rejection. Only that failure path calls it, so
 // a healthy capture never pays for it. A git refused as older than 2.38
 // already carries its version; a git that ran and exited nonzero is asked
@@ -513,7 +517,7 @@ func oldGit(ctx context.Context, gitPath, root string, failed error) (major, min
 		return 0, 0, false
 	}
 	major, minor, err = parseGitVersion(out.String())
-	return major, minor, err == nil && (major < 2 || (major == 2 && minor < 45))
+	return major, minor, err == nil && (major < gitLazyFetchMajor || (major == gitLazyFetchMajor && minor < gitLazyFetchMinor))
 }
 
 // loadGitContext captures the repository snapshot for the workspace at root
@@ -568,17 +572,21 @@ func loadGitContext(ctx context.Context, gitPath, root string) (snap gitContextS
 	// Git for Windows emits slashes; both path validation and discovery
 	// comparison below use native separators without cleaning away bad input.
 	st.Toplevel = filepath.FromSlash(strings.TrimSuffix(raw, "\n"))
-	if st.Prefix, err = workspacePrefix(st.Toplevel, root); err != nil {
-		return gitContextSnapshot{}, err
-	}
 	// The toplevel must be the repository discovered from root. A
 	// repository-local core.worktree can relocate Git's work tree to an
-	// ancestor that still contains root; containment alone would then render
+	// ancestor that still contains root, where containment alone would render
 	// the intermediate path in the prefix line and let status enumerate the
-	// ancestor's entries into the prompt.
-	if discovered := nearestGitEntry(root); discovered != st.Toplevel {
-		return gitContextSnapshot{}, &gitContextError{kind: gitRefusedRelocated,
-			err: fmt.Errorf("git rev-parse: toplevel %q is not the repository discovered from the workspace (%q)", gitContextText(st.Toplevel), gitContextText(discovered))}
+	// ancestor's entries into the prompt, or to a sibling that does not
+	// contain it. Either is a relocation; output that is not a clean absolute
+	// path is malformed, and workspacePrefix refuses it.
+	if filepath.IsAbs(st.Toplevel) && filepath.Clean(st.Toplevel) == st.Toplevel {
+		if discovered := nearestGitEntry(root); discovered != st.Toplevel {
+			return gitContextSnapshot{}, &gitContextError{kind: gitRefusedRelocated,
+				err: fmt.Errorf("git rev-parse: toplevel %q is not the repository discovered from the workspace (%q)", gitContextText(st.Toplevel), gitContextText(discovered))}
+		}
+	}
+	if st.Prefix, err = workspacePrefix(st.Toplevel, root); err != nil {
+		return gitContextSnapshot{}, err
 	}
 	// A content filter driver defined in the repository's own config would be
 	// executed by the index refresh status performs on a stale-stat tracked
