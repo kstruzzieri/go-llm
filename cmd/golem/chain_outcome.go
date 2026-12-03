@@ -151,12 +151,17 @@ func classifyLookup(err error) (lookupKind, int) {
 		return lookupCertificate, 0
 	}
 	// golem's own refusals (a denied destination, a refused redirect, an
-	// invalid one) arrive inside *url.Error but are not the network's.
+	// invalid one) arrive inside *url.Error but are not the network's, and
+	// neither is a URL that did not parse (url.Parse's Op is "parse"; a
+	// request's is its method): a local typo such as a malformed SQLite URI.
 	if errors.Is(err, provider.ErrDestinationDenied) || errors.Is(err, provider.ErrDestinationInvalid) {
 		return lookupOther, 0
 	}
 	var oe *net.OpError
 	var ue *url.Error
+	if errors.As(err, &ue) && ue.Op == "parse" {
+		return lookupOther, 0
+	}
 	if errors.As(err, &oe) || errors.As(err, &ue) {
 		return lookupTransport, 0
 	}

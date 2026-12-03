@@ -371,6 +371,15 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 		{"other transport", func(*testing.T) error {
 			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}}
 		}, lookupTransport},
+		// A URL that does not parse never left the machine.
+		{"malformed URL", func(*testing.T) error {
+			_, err := url.Parse("file:///tmp/%zz")
+			return err
+		}, lookupOther},
+		{"request with a malformed URL", func(*testing.T) error {
+			_, err := http.NewRequest(http.MethodGet, "http://x/%zz", nil)
+			return err
+		}, lookupOther},
 		// A resolver that answered "no such host" is a wrong name; one that
 		// could not answer (offline, SERVFAIL) says nothing about the name.
 		{"name not found", func(*testing.T) error {

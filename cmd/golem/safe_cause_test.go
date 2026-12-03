@@ -8,12 +8,19 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
 func TestSafeCauseWithholdsUntypedText(t *testing.T) {
 	const marker = "BODY-MARKER"
 	http500 := &provider.HTTPStatusError{StatusCode: 500, Status: "500 Internal Server Error"}
+	// A local SQLite URI typo (-feedback-db 'file:///tmp/%zz') is a
+	// *url.Error from url.Parse: never the network's "no response".
+	_, _, uriTypo := sqlitedsn.Resolve("file:///tmp/%zz", 0)
+	if uriTypo == nil {
+		t.Fatal("sqlitedsn.Resolve accepted a malformed URI")
+	}
 	tests := []struct {
 		name string
 		err  error
@@ -28,6 +35,7 @@ func TestSafeCauseWithholdsUntypedText(t *testing.T) {
 		{"exhaustion one untyped cause", provider.NewChainExhaustedError([]error{errors.New(marker)}), ""},
 		{"exhaustion two causes", provider.NewChainExhaustedError([]error{http500, errors.New(marker)}), ""},
 		{"timeout", context.DeadlineExceeded, "timed out"},
+		{"local URI typo", uriTypo, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
