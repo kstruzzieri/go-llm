@@ -172,8 +172,10 @@ func numberedEntry(style consoleStyle, e attentionEntry, verbose bool, base, num
 // details. Startup records it as it goes; transition prints it once.
 type startupView struct {
 	// fixedDetails are -v lines that cannot change after startup, in today's
-	// text with their untrusted fields cleaned.
+	// text with their untrusted fields cleaned. The bootstrap details, which
+	// follow the check drawn beside them, go in at bootstrapAt (fixed).
 	fixedDetails []string
+	bootstrapAt  int
 	// startDetails are true at startup only (the session, retrieval and input
 	// ceiling as they started, and headless profile selection); /status never
 	// shows them.
@@ -201,10 +203,32 @@ type startupView struct {
 	recipes    []recipeIssue
 	// stores are the store failures addStore recorded, by entry.
 	stores []storeGroup
-	// providers are the backend and provider bootstrap problems (#857
-	// C1-C6), redrawn as each chain check finishes, since a check can make
-	// one of them a detail.
-	providers []attentionEntry
+	// backend are the backend resolution problems (#857 C1-C3), redrawn as
+	// each startup chain check finishes, since a check can make one of them a
+	// detail.
+	backend []attentionEntry
+	// bootstrap are provider bootstrap's warnings as facts (#857 C4-C6),
+	// worded where the entries are assembled, against the checks drawn
+	// beside them (Decision 4).
+	bootstrap []bootstrapIssue
+	// failedCheck is a startup check that failed: main draws its entries,
+	// and the bootstrap problems give way to them as to a passed check's.
+	failedCheck []chainOutcome
+}
+
+// checked are the chain outcomes drawn beside the provider problems when
+// chain is the agent check's: its configured outcomes, the startup dispatch
+// check's, and a failed startup check's.
+func (v *startupView) checked(chain []chainOutcome) []chainOutcome {
+	return slices.Concat(configuredOutcomes(chain), v.dispatch, v.failedCheck)
+}
+
+// fixed are the fixed -v details with the bootstrap details for chain, the
+// agent check drawn beside them, in their slot after the backend's: a
+// listing failure that check explains is a detail, never also a problem.
+func (v *startupView) fixed(chain []chainOutcome) []string {
+	_, details := bootstrapProblems(v.bootstrap, v.checked(chain), repairFacts{})
+	return slices.Insert(slices.Clone(v.fixedDetails), v.bootstrapAt, details...)
 }
 
 // attention is every startup problem, in attentionOrder's order.
@@ -236,7 +260,9 @@ func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, ch
 	case ceiling != nil:
 		out = append(out, *ceiling)
 	}
-	out = append(out, v.providers...)
+	out = append(out, v.backend...)
+	bootstrap, _ := bootstrapProblems(v.bootstrap, v.checked(chain), rf)
+	out = append(out, bootstrap...)
 	out = append(out, outcomeEntries(groupOutcomes(configuredOutcomes(chain), rf, false), callerStartup, rf)...)
 	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
 	for _, c := range collisions {
@@ -567,7 +593,7 @@ func renderDetails(style consoleStyle, lines []string, chain []string) string {
 // details is every -v detail line of this run, in order: fixed, live, then
 // start details, then the permissions line outside AgentFlow modes.
 func (v *startupView) details(sess *replSession, f flags) []string {
-	d := slices.Concat(v.fixedDetails, liveDetails(sess, true), v.startDetails)
+	d := slices.Concat(v.fixed(v.chain), liveDetails(sess, true), v.startDetails)
 	if !agentflowMode(f) {
 		d = append(d, renderPermissions(sess.runtime.EffectivePermissions()))
 	}

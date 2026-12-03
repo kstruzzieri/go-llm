@@ -203,7 +203,7 @@ func TestBootstrapListingFailure(t *testing.T) {
 				t.Fatal("the summarize provider was never listed")
 			}
 			att := flat(attentionOf(stderr))
-			for _, want := range []string{"sum answered the model list (GET /v1/models) request for its model list with HTTP 500",
+			for _, want := range []string{"sum answered the model list (GET /v1/models) request for provider setup with HTTP 500",
 				"Requests for summaries may fail.", "Fix: check that sum is running at http://127.0.0.1:"} {
 				if !strings.Contains(att, want) {
 					t.Errorf("v=%v: needs attention lacks %q:\n%s", verbose, want, stderr)
@@ -219,11 +219,16 @@ func TestBootstrapListingFailure(t *testing.T) {
 		for _, verbose := range []bool{false, true} {
 			stderr := markedRun(t, bad.URL, verbose)
 			att := flat(attentionOf(stderr))
-			if strings.Count(att, "bad answered the model list") != 1 || strings.Contains(att, "for its model list") {
+			if strings.Count(att, "bad answered the model list") != 1 || strings.Contains(att, "for provider setup") {
 				t.Errorf("v=%v: want the chain's entry alone for provider bad:\n%s", verbose, stderr)
 			}
 			if got := strings.Contains(detailsOf(stderr), "bootstrap: bad: model list (GET /v1/models) at http://127.0.0.1:"); got != verbose {
 				t.Errorf("v=%v: bootstrap detail present = %v:\n%s", verbose, got, stderr)
+			}
+			// With no backend line, the bootstrap detail is the first: the
+			// provider details come before the other fixed details.
+			if lines := strings.Split(detailsOf(stderr), "\n"); verbose && (len(lines) < 3 || !strings.HasPrefix(lines[1], "bootstrap: bad: ")) {
+				t.Errorf("the bootstrap detail is not the first detail:\n%s", stderr)
 			}
 			if strings.Contains(stderr, "MARKBODY") || strings.Contains(stderr, "MARKREASON") || strings.Contains(stderr, "providerbootstrap") {
 				t.Errorf("v=%v: server text or the legacy line reached stderr:\n%s", verbose, stderr)
@@ -244,7 +249,7 @@ func TestBootstrapListingDispatchChain(t *testing.T) {
 	exit, _, stderr := runMainOutputs(t, viewArgs(cfg, t.TempDir(), "-dispatch", "-dispatch-role", "analysis")...)
 	_, fatal, ok := strings.Cut(stderr, "golem: the dispatch chain failed its tool-capability check")
 	if exit != 1 || !ok || !strings.Contains(flat(fatal), "dsp answered the model list (GET /v1/models) request for dsp/dispatch-model with HTTP 500") ||
-		strings.Contains(stderr, "for its model list") || strings.Contains(stderr, "MARK") {
+		strings.Contains(stderr, "for provider setup") || strings.Contains(stderr, "MARK") {
 		t.Errorf("exit %d; want main's dispatch entry alone:\n%s", exit, stderr)
 	}
 }
@@ -256,7 +261,7 @@ func TestBootstrapListingDispatchChain(t *testing.T) {
 // main's fatal line with no provider problem.
 func TestBootstrapRegisterAndDenial(t *testing.T) {
 	warns := []error{&providerbootstrap.ProviderWarning{Provider: "p x", Op: "register", Err: errors.New("MARK duplicate")}}
-	problems, details := bootstrapProblems(warns, nil, func(string) []string { return nil }, nil, repairFacts{configPath: "~/m.json", loaded: true})
+	problems, details := bootstrapProblems(bootstrapIssues(warns, func(string) []string { return nil }, nil), nil, repairFacts{configPath: "~/m.json", loaded: true})
 	const want = `"p x" could not be set up | Requests routed to p x fail. | check "p x"'s entry in ~/m.json`
 	if len(problems) != 1 || problemText(problems[0]) != want || problems[0].detail != "" || len(details) != 0 {
 		t.Errorf("problems %+v, details %q; want %q", problems, details, want)
@@ -285,7 +290,7 @@ func TestEarlyFailureFlushesRecordedProblems(t *testing.T) {
 		if exit != 1 {
 			t.Fatalf("exit = %d, want 1:\n%s", exit, stderr)
 		}
-		headline := "sum answered the model list (GET /v1/models) request for its model list with HTTP 500"
+		headline := "sum answered the model list (GET /v1/models) request for provider setup with HTTP 500"
 		flushed, fatal, ok := strings.Cut(stderr, "golem: the agent chain failed its tool-capability check")
 		if !ok || strings.Count(flat(flushed), headline) != 1 || strings.Contains(fatal, "sum answered") {
 			t.Errorf("the bootstrap problem is not flushed once before the fatal line:\n%s", stderr)
@@ -322,8 +327,73 @@ func TestEarlyFailureFlushesRecordedProblems(t *testing.T) {
 		exit, _, stderr := runMainOutputs(t, viewArgs(cfg, t.TempDir())...)
 		_, fatal, ok := strings.Cut(stderr, "golem: the agent chain failed its tool-capability check")
 		if exit != 1 || !ok || !strings.Contains(flat(fatal), "bad answered the model list (GET /v1/models) request for bad/agent-model") ||
-			strings.Contains(stderr, "for its model list") {
+			strings.Contains(stderr, "for provider setup") {
 			t.Errorf("exit %d; want main's entry alone:\n%s", exit, stderr)
 		}
 	})
+}
+
+// Decision 4 in /status: a provider's bootstrap listing failure gives way to
+// the current selection's lookup entry for that provider, as it gives way to
+// the startup check's, so one cause is one entry.
+func TestStatusBootstrapListingGivesWayToCheck(t *testing.T) {
+	m := newMock857(t, "agent-model")
+	bad, _ := markerServer(t)
+	cfg := cfg857(t, prov857("local", m.URL)+","+prov857("sum", bad.URL),
+		model857("agent", "agent-model", "local", full857)+","+model857("summ", "sum-model", "sum", full857)+","+
+			fallbacks857(model857("swing", "sum-model", "sum", full857), "agent"),
+		`"agent":"agent","summarize":"summ"`)
+	stdout, stderr, err := runView(t, "/model set swing\n/status\n", noHooks, viewArgs(cfg, t.TempDir())...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	const listing, detail = "sum answered the model list (GET /v1/models) request for", "bootstrap: sum: model list (GET /v1/models) at http://127.0.0.1:"
+	if got := strings.Count(flat(attentionOf(stderr)), listing); got != 1 {
+		t.Fatalf("setup: startup lists the sum listing failure %d times:\n%s", got, stderr)
+	}
+	// /status after the switch: the check's entry for sum alone, and the
+	// listing failure its detail.
+	att := flat(attentionOf(stdout))
+	if strings.Count(att, listing) != 1 || !strings.Contains(att, listing+" sum/sum-model (primary) with HTTP 500") {
+		t.Errorf("/status does not list the sum listing failure once, as the check's entry:\n%s", stdout)
+	}
+	if strings.Count(stdout, detail) != 1 {
+		t.Errorf("/status does not hold the listing failure as one detail:\n%s", stdout)
+	}
+	// The other way: a startup check explained the listing failure, the
+	// switch leaves it unexplained, so /status lists it as a problem and not
+	// also as the startup detail.
+	cfg = cfg857(t, prov857("local", m.URL)+","+prov857("sum", bad.URL),
+		model857("agent", "agent-model", "local", full857)+","+model857("summ", "sum-model", "sum", full857)+","+
+			fallbacks857(model857("swing", "sum-model", "sum", full857), "agent"),
+		`"agent":"swing","summarize":"summ"`)
+	stdout, stderr, err = runView(t, "/model set agent\n/status\n", noHooks, append(viewArgs(cfg, t.TempDir()), "-v")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	if strings.Count(flat(attentionOf(stderr)), listing+" provider setup") != 0 || strings.Count(detailsOf(stderr), detail) != 1 {
+		t.Fatalf("setup: startup does not hold the listing failure as a detail alone:\n%s", stderr)
+	}
+	if att := flat(attentionOf(stdout)); strings.Count(att, listing) != 1 || !strings.Contains(att, listing+" provider setup with HTTP 500") || strings.Contains(stdout, detail) {
+		t.Errorf("/status does not list the listing failure once, as a problem:\n%s", stdout)
+	}
+}
+
+// Decision 4 with a passing -dispatch-role check: its lookup entry for a
+// provider is the one entry, and the bootstrap listing failure its detail.
+func TestBootstrapListingPassingDispatchChain(t *testing.T) {
+	m := newMock857(t, "agent-model")
+	bad, _ := markerServer(t)
+	cfg := cfg857(t, prov857("local", m.URL)+","+prov857("dsp", bad.URL),
+		model857("agent", "agent-model", "local", full857)+","+fallbacks857(model857("analysis", "dispatch-model", "dsp", full857), "agent"),
+		`"agent":"agent","analysis":"analysis"`)
+	_, stderr, err := runView(t, "", noHooks, viewArgs(cfg, t.TempDir(), "-dispatch", "-dispatch-role", "analysis", "-v")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	att := flat(attentionOf(stderr))
+	if strings.Count(att, "dsp answered the model list") != 1 || !strings.Contains(att, "dsp answered the model list (GET /v1/models) request for dsp/dispatch-model") ||
+		strings.Count(detailsOf(stderr), "bootstrap: dsp: model list") != 1 {
+		t.Errorf("want the dispatch check's entry alone and the listing as its detail:\n%s", stderr)
+	}
 }

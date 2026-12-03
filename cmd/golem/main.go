@@ -622,6 +622,11 @@ type startupInfo struct {
 	dispatchLine      string // set only for -dispatch-role; a parent-following dispatch is a live detail
 	interceptorLine   string
 	consultLine       string
+	// backendDetails are the backend details the chain checks left (#857 C2,
+	// C3); mcpDetails the MCP truncation details (C14). Each sits with the
+	// line it explains.
+	backendDetails []string
+	mcpDetails     []string
 }
 
 // summarizeNoticeInputs derives the three summarize-notice fields from the
@@ -645,13 +650,21 @@ func summarizeNoticeInputs(summarize, active []string, prices map[provider.Model
 }
 
 // startupFixedDetails are the -v detail lines that cannot change after
-// startup, in today's order. Their untrusted fields were cleaned where each
-// line was built.
+// startup: the backend line first, its details after it, the MCP details
+// after the MCP line. The bootstrap details are not fixed: the view inserts
+// them after the backend's (startupView.fixed). Their untrusted fields were
+// cleaned where each line was built.
 func startupFixedDetails(info startupInfo) []string {
 	var out []string
-	for _, l := range []string{info.backendLine, info.memoryLine, info.agentMemoryLine, info.mcpLine, info.delegateLine, info.scratchLine, info.dispatchLine, info.interceptorLine, info.consultLine} {
-		if l != "" {
-			out = append(out, l)
+	for _, group := range [][]string{
+		{info.backendLine}, info.backendDetails,
+		{info.memoryLine, info.agentMemoryLine, info.mcpLine}, info.mcpDetails,
+		{info.delegateLine, info.scratchLine, info.dispatchLine, info.interceptorLine, info.consultLine},
+	} {
+		for _, l := range group {
+			if l != "" {
+				out = append(out, l)
+			}
 		}
 	}
 	if info.activeUseCase == config.UseCasePlanning && info.suppliedByUseCase != "" && info.suppliedByUseCase != info.activeUseCase {
@@ -1360,6 +1373,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// Keep admitted sessions through tool assembly, and close them on every
 	// later startup failure as well as normal exit. No provider probe precedes this.
 	mcpManager, mcpWarns, mcpErr := connectMCP(ctx, root, mcpServers, f.promptSet)
+	var mcpDetails []string // C14, placed with the MCP line in the -v details
 	defer func() {
 		if mcpManager != nil {
 			_ = mcpManager.Close()
@@ -1381,7 +1395,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		case errors.As(warning, &first):
 			_, _ = fmt.Fprintln(stderr, mcpFirstPinLine(first))
 		case errors.As(warning, &cut):
-			view.fixedDetails = append(view.fixedDetails, mcpTruncationDetail(cut))
+			mcpDetails = append(mcpDetails, mcpTruncationDetail(cut))
 		case f.promptSet:
 			_, _ = fmt.Fprintln(stderr, "warning: mcp: "+warning.Error())
 		case errors.As(warning, &blocked):
@@ -1435,7 +1449,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	// #857 C1-C3: recorded now, so a failure before bootstrap names them;
 	// redrawn with the full repair facts once bootstrap returns.
-	view.providers, _ = backendProblems(backendRes.issues, nil, repairFacts{configPath: shortHome(configRepairPath(origin, loaded)), loaded: loaded})
+	view.backend, _ = backendProblems(backendRes.issues, nil, repairFacts{configPath: shortHome(configRepairPath(origin, loaded)), loaded: loaded})
 	if backendRes.source == "discovered" {
 		pinned, perr := provider.NewDestination(backendRes.providerKey, backendRes.baseURL)
 		if perr != nil {
@@ -1510,18 +1524,19 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}, resolveEndpoint)
 	}
 	flushFacts = repairs
-	// The provider problems (#857 C1-C6), redrawn as each chain check
-	// finishes: an entry that check makes says what is wrong, and a
-	// problem it explains becomes a -v detail. The details returned by the
-	// last call are this run's.
-	reconcileProviders := func(chain []chainOutcome) []string {
-		rf := repairs()
-		bp, bd := backendProblems(backendRes.issues, chain, rf)
-		pp, pd := bootstrapProblems(bundle.Warnings, chain, func(p string) []string { return edgePurposes(netPlan.Edges, p) }, resolveEndpoint, rf)
-		view.providers = append(bp, pp...)
-		return append(bd, pd...)
+	// The backend problems (#857 C1-C3) and their -v details, redrawn as
+	// each chain check finishes: an entry that check makes says what is
+	// wrong, and a problem it explains becomes a detail. The details returned
+	// by the last call are this run's. The bootstrap problems (C4-C6) are
+	// facts, worded where the entries and details are assembled, so /status
+	// weighs them against its own check (Decision 4).
+	view.bootstrap = bootstrapIssues(bundle.Warnings, func(p string) []string { return edgePurposes(netPlan.Edges, p) }, resolveEndpoint)
+	reconcileBackend := func() []string {
+		bp, bd := backendProblems(backendRes.issues, view.checked(view.chain), repairs())
+		view.backend = bp
+		return bd
 	}
-	reconcileProviders(nil)
+	reconcileBackend()
 	if fc != nil {
 		fc.facts, fc.noColor, fc.verbose = repairs(), f.noColor, f.verbose
 	}
@@ -1549,7 +1564,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// flush, the provider problems they leave.
 	if err != nil {
 		if po, ok := preflightOutcomesOf(err); ok {
-			reconcileProviders(po.outcomes)
+			view.failedCheck = po.outcomes
+			reconcileBackend()
 		}
 		if len(backendRes.warns) > 0 {
 			err = fmt.Errorf("%s\n%w", strings.Join(backendRes.warns, "\n"), err)
@@ -1564,7 +1580,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 
 	view.chain = prep.outcomes
-	providerDetails := reconcileProviders(configuredOutcomes(prep.outcomes))
+	backendDetails := reconcileBackend()
 	thinkOpts := prep.thinkOpts
 	if prep.thinkIgnored != nil {
 		view.problems = append(view.problems, prep.thinkIgnored.problem())
@@ -1768,7 +1784,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			_, douts, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
 				chain: dchain, roles: droles, label: dispatchPreflightLabel, kind: chainDispatch,
 			}, resolveEndpoint, resolver)
-			providerDetails = reconcileProviders(slices.Concat(configuredOutcomes(prep.outcomes), douts))
+			if perr != nil {
+				view.failedCheck = douts
+			} else {
+				view.dispatch = douts
+			}
+			backendDetails = reconcileBackend()
 			if perr != nil {
 				if isPreflightCapabilityError(perr) {
 					return maybeUsageError(perr, headlessExitApplies(f))
@@ -1776,7 +1797,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, perr)
 				return perr
 			}
-			view.dispatch = douts
 			// Same constant the dispatch caller below routes with, so the
 			// child's ceiling and the child's route can never disagree.
 			childCeiling = resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil).ceiling
@@ -2115,8 +2135,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		dispatchLine:      dispatchLine,
 		interceptorLine:   interceptorLine,
 		consultLine:       consultLine,
+		backendDetails:    backendDetails,
+		mcpDetails:        mcpDetails,
 	}
-	view.fixedDetails = append(append(view.fixedDetails, startupFixedDetails(info)...), providerDetails...)
+	// The bootstrap details go in after the backend line and its details.
+	view.fixedDetails = startupFixedDetails(info)
+	view.bootstrapAt = len(startupFixedDetails(startupInfo{backendLine: info.backendLine, backendDetails: info.backendDetails}))
 	view.startDetails = append(view.startDetails, startupStartDetails(info)...)
 	// A headless run has no golem section, so its profile selection is a
 	// start detail; AgentFlow modes make no profile claim (profileNotice "").

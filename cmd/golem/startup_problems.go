@@ -557,35 +557,60 @@ func backendProblems(issues []backendIssue, chain []chainOutcome, rf repairFacts
 	return problems, details
 }
 
-// bootstrapProblems words provider bootstrap's warnings (#857 C4-C6,
-// Decision 4). A provider that could not be registered is a problem. A
-// listing failure is a problem worded as a lookup failure of "its model
-// list", naming the purposes the provider was admitted for, unless chain (the
-// startup chain checks, dispatch included) holds a lookup failure for that
-// provider, or a providerless one, which names every provider: that entry is
-// the one entry, and the listing failure is its -v detail.
-func bootstrapProblems(warns []error, chain []chainOutcome, purposes func(provider string) []string, resolve endpointResolver, rf repairFacts) (problems []attentionEntry, details []string) {
+// bootstrapIssue is one provider bootstrap warning as facts (#857 C4-C6):
+// op "register" is a provider that could not be set up, cause its safe
+// words; any other op is a failed model listing, lookup its failure.
+// purposes are the request purposes the provider was admitted for.
+type bootstrapIssue struct {
+	provider, op string
+	lookup       lookupDetail
+	cause        string
+	purposes     []string
+}
+
+// bootstrapIssues are warns, provider bootstrap's warnings, as facts. No
+// error is kept: the view holds only what it may print.
+func bootstrapIssues(warns []error, purposes func(provider string) []string, resolve endpointResolver) []bootstrapIssue {
+	var out []bootstrapIssue
 	for _, w := range warns {
 		pw := (*providerbootstrap.ProviderWarning)(nil)
 		if !errors.As(w, &pw) {
 			continue // ponytail: bootstrap reports only ProviderWarning values
 		}
-		name := displayField(pw.Provider)
+		bi := bootstrapIssue{provider: pw.Provider, op: pw.Op}
 		if pw.Op == "register" {
+			bi.cause = safeCause(pw.Err)
+		} else {
+			bi.lookup, bi.purposes = lookupDetailFor(resolve, pw.Provider, "", pw.Err), purposes(pw.Provider)
+		}
+		out = append(out, bi)
+	}
+	return out
+}
+
+// bootstrapProblems words issues (#857 C4-C6, Decision 4) against chain,
+// the chain checks drawn beside them. A provider that could not be
+// registered is a problem. A listing failure is a problem worded as a lookup
+// failure, naming the purposes the provider was admitted for, unless chain
+// holds a lookup failure for that provider, or a providerless one, which
+// names every provider: that entry is the one entry, and the listing failure
+// is its -v detail.
+func bootstrapProblems(issues []bootstrapIssue, chain []chainOutcome, rf repairFacts) (problems []attentionEntry, details []string) {
+	for _, bi := range issues {
+		name := displayField(bi.provider)
+		if bi.op == "register" {
 			problems = append(problems, attentionEntry{
-				headline:    parts(field(pw.Provider), " could not be set up"),
+				headline:    parts(field(bi.provider), " could not be set up"),
 				consequence: "Requests routed to " + name + " fail.",
-				fix:         parts("check ", field(pw.Provider), "'s entry", inConfig(rf)),
-				detail:      safeCause(pw.Err),
+				fix:         parts("check ", field(bi.provider), "'s entry", inConfig(rf)),
+				detail:      bi.cause,
 			})
 			continue
 		}
-		o := chainOutcome{key: provider.ModelKey{Provider: pw.Provider}, cause: outcomeLookupFailed,
-			lookup: lookupDetailFor(resolve, pw.Provider, "", pw.Err)}
 		if slices.ContainsFunc(chain, func(c chainOutcome) bool {
-			return c.cause == outcomeLookupFailed && (c.key.Provider == pw.Provider || c.key.Provider == "")
+			return c.cause == outcomeLookupFailed && (c.key.Provider == bi.provider || c.key.Provider == "")
 		}) {
-			text := lookupDetailText(o.lookup)
+			text := lookupDetailText(bi.lookup)
 			if text == "" {
 				text = "model list failed"
 			}
@@ -593,11 +618,12 @@ func bootstrapProblems(warns []error, chain []chainOutcome, purposes func(provid
 			continue
 		}
 		consequence := "Requests to " + name + " may fail."
-		if ps := purposes(pw.Provider); len(ps) > 0 {
-			consequence = "Requests for " + joinAnd(ps) + " may fail."
+		if len(bi.purposes) > 0 {
+			consequence = "Requests for " + joinAnd(bi.purposes) + " may fail."
 		}
-		headline, fix := lookupEntry([]chainOutcome{o}, parts("its model list"), rf)
-		problems = append(problems, attentionEntry{headline: headline, consequence: consequence, fix: fix, detail: lookupDetailText(o.lookup)})
+		o := chainOutcome{key: provider.ModelKey{Provider: bi.provider}, cause: outcomeLookupFailed, lookup: bi.lookup}
+		headline, fix := lookupEntry([]chainOutcome{o}, parts("provider setup"), rf)
+		problems = append(problems, attentionEntry{headline: headline, consequence: consequence, fix: fix, detail: lookupDetailText(bi.lookup)})
 	}
 	return problems, details
 }
