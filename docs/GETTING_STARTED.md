@@ -306,10 +306,12 @@ the config elsewhere. Literal keys and the user config are unchanged.
   scanned regardless, so this flag just silences local discovery when you are
   not running a local backend. A provider with an `api_key` is never scanned
   either, so its key cannot reach another local port: only its configured URL
-  is probed, and if that does not serve the model Golem prints
-  `openai-compat backend discovery skipped: provider "<key>" has an api_key;
-  pass -base-url to use another port`. Keyless providers still find a moved
-  local backend.
+  is probed, and if that does not serve the model, `-v` shows
+  `openai-compat discovery: port scan skipped for <key> (it has an api_key)`
+  among the startup details (`golem models` prints
+  `warning: openai-compat backend discovery skipped: provider "<key>" has an
+  api_key; pass -base-url to use another port`). Keyless providers still find
+  a moved local backend.
 - `-no-cap-probe` — turns off automatic tool-capability checks. For a model
   with no declared or catalog-known `tool_call` capability and no stored
   answer, golem sends the streamed `chat-stream-tools` check: up to two real

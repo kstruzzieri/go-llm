@@ -204,7 +204,7 @@ Old records verify through retained public keys; new writes use the new current 
 
 ## Host behavior
 
-Golem treats agent memory as optional. A signing or key failure warns and disables agent memory while leaving an already healthy user-memory store available. User-memory-only startup does not create `<database path>.keys`.
+Golem treats agent memory as optional. A signing or key failure turns agent memory off, listed under needs attention at startup (`agent memory is off: its signing keys in <folder> could not be opened`), while leaving an already healthy user-memory store available. User-memory-only startup does not create `<database path>.keys`.
 
 MCP agent memory is explicitly enabled with `WithAgentMemoryPath` or `--agent-memory-db`. If that store cannot open safely, MCP startup fails rather than omitting requested tools. First filesystem identity creation is reported by key ID only, also when startup then fails.
 
