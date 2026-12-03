@@ -162,11 +162,11 @@ func TestRetrieveStartupStages(t *testing.T) {
 			}
 			got := retrieveEntry(t, rr)
 			want := tc.want(partsText([]textPart{field(shown)}))
-			if tc.kind == retrieveNotFound { // the OS's words for a stat of the value as given
-				_, serr := os.Stat(opts.ragDB)
+			if tc.kind == retrieveNotFound { // the OS's words for a stat of the file the value names
+				_, serr := os.Stat(shown)
 				pe := (*fs.PathError)(nil)
 				if !errors.As(serr, &pe) {
-					t.Fatalf("os.Stat(%q) = %v, want a path error", opts.ragDB, serr)
+					t.Fatalf("os.Stat(%q) = %v, want a path error", shown, serr)
 				}
 				want.detail = pe.Op + " " + pe.Path + ": " + pe.Err.Error()
 			}
