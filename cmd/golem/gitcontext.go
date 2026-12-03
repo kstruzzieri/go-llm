@@ -490,11 +490,11 @@ func gitContextProblem(err error) attentionEntry {
 }
 
 // oldGit reports the version of the git at gitPath when it is older than
-// 2.45, the first to accept --no-lazy-fetch, so failed (the first capture
-// call's error) is that rejection. Only that failure path calls it, so a
-// healthy capture never pays for it. A git refused as older than 2.38 already
-// carries its version; any other git ran and failed, and is asked with
-// git --version, whose text is parsed, never shown.
+// 2.45, the first to accept --no-lazy-fetch; failed, the first capture
+// call's error, is then that rejection. Only that failure path calls it, so
+// a healthy capture never pays for it. A git refused as older than 2.38
+// already carries its version; a git that ran and exited nonzero is asked
+// with git --version, whose text is parsed, never shown.
 func oldGit(ctx context.Context, gitPath, root string, failed error) (major, minor int, ok bool) {
 	if hv := (*hostGitVersionError)(nil); errors.As(failed, &hv) {
 		return hv.major, hv.minor, hv.parsed
