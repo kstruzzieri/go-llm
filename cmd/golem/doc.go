@@ -23,11 +23,14 @@
 // view from current state. The list covers ignored flags (naming only the
 // flags passed), local stores that could not open (one entry per file and
 // repair; a missing data directory, or one inside the workspace, is one entry
-// naming every feature that is off), providers that could not be set up,
-// retrieval, -grounding and -progressive problems (an explicit -rag-db that
-// does not open included), git context, post-write verification, recipes, and
-// MCP servers the REPL did not attach. An MCP first pin prints one line when
-// it happens.
+// naming every feature that is off), a -base-url or GO_LLM_BASE_URL that did
+// not apply, a model no local openai-compat server served, providers that
+// could not be set up or whose model list failed (unless a model-chain entry
+// already reports it), retrieval, -grounding and -progressive problems (an
+// explicit -rag-db that does not open included), git context, post-write
+// verification, recipes, and MCP servers the REPL did not attach. A headless
+// run's repairs say "then run again" where the REPL's say "then restart
+// golem". An MCP first pin prints one line when it happens.
 // A headless run prints no golem section and no hint:
 // a "commands:" line when commands or a verifier can run, any "note:" lines,
 // then the needs-attention list when there is one. With -v the details print
