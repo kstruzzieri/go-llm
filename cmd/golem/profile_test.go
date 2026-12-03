@@ -121,7 +121,7 @@ func TestValidateFlagsProfile(t *testing.T) {
 	}
 }
 
-// resolveArgs mirrors run: parse, then task/goal/one-shot normalization, then
+// resolveArgs mirrors run: parse, then normalizeFlags, then
 // resolution. It skips validateFlags on purpose so a selector can be set alone
 // (-scratch without -allow-exec), which isolates each trustedOptIn row.
 func resolveArgs(t *testing.T, args ...string) (golemruntime.Profile, string) {
@@ -130,9 +130,7 @@ func resolveArgs(t *testing.T, args ...string) (golemruntime.Profile, string) {
 	if err != nil {
 		t.Fatalf("parseFlags(%q) = %v", args, err)
 	}
-	f, _ = applyTaskMode(f, f)
-	f, _ = applyGoalMode(f, f)
-	f, _ = applyOneShotMode(f, f)
+	f, _, _ = normalizeFlags(f)
 	p, notice, _ := resolveProfile(f)
 	return p, notice
 }

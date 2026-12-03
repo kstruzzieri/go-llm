@@ -70,7 +70,7 @@ func agentMemoryRequest(asked, f flags) (want bool, ignored *ignoredFlags) {
 	if !f.agentMemory || !f.noSession {
 		return f.agentMemory, nil
 	}
-	mode := "-no-session"
+	mode := modeNoSession
 	if asked.promptSet {
 		mode = modeOneShot
 	}

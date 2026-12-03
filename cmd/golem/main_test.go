@@ -1919,7 +1919,7 @@ func TestValidateFlags_PlanRequiresBothApprovals(t *testing.T) {
 	}
 }
 
-func TestApplyTaskMode_WarnsOnIgnoredFlags(t *testing.T) {
+func TestApplyTaskMode_ReportsIgnoredFlags(t *testing.T) {
 	asked := flags{planPath: "plan.json", trace: true}
 	f, ignored := applyTaskMode(asked, asked)
 	if len(ignored) != 1 || partsText(ignored[0].problem().headline) != "-trace was ignored for task mode's work" {
@@ -2094,7 +2094,7 @@ func TestApplyGoalMode_DisablesAmbientStateButKeepsProjectContext(t *testing.T) 
 	}
 }
 
-func TestApplyGoalMode_WarnsOnIgnoredFlags(t *testing.T) {
+func TestApplyGoalMode_ReportsIgnoredFlags(t *testing.T) {
 	for _, tc := range []struct {
 		asked flags
 		want  string

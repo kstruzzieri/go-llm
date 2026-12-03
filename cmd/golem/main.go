@@ -550,7 +550,9 @@ func applyGoalMode(asked, f flags) (flags, []ignoredFlags) {
 // tools (there is no interactive approver to answer the prompt, so
 // -allow-write/-allow-exec are dropped as a problem instead of dangling
 // unanswerable approvals). It reports the flags in asked (the flags as
-// passed) that it ignores.
+// passed) that it ignores; the gates and the names both read asked, so an
+// entry always names a flag. No earlier mode changes the allow flags or
+// -scratch, so f and asked agree on them.
 func applyOneShotMode(asked, f flags) (flags, []ignoredFlags) {
 	if !f.promptSet {
 		return f, nil
@@ -559,7 +561,7 @@ func applyOneShotMode(asked, f flags) (flags, []ignoredFlags) {
 	f.noSession = true
 	f.noCompress = true
 	f.noMemory = true
-	if f.allowWrite || f.allowExec {
+	if asked.allowWrite || asked.allowExec {
 		var names []string
 		if asked.allowWrite {
 			names = append(names, "-allow-write")
@@ -570,12 +572,33 @@ func applyOneShotMode(asked, f flags) (flags, []ignoredFlags) {
 		ignored = append(ignored, ignoredFlags{mode: modeOneShot, kind: ignoredApproval, flags: names})
 		f.allowWrite = false
 		f.allowExec = false
-		if f.scratch {
+		if asked.scratch {
 			ignored = append(ignored, ignoredFlags{mode: modeOneShot, kind: ignoredScratch, flags: []string{"-scratch"}})
 			f.scratch = false
 		}
 	}
 	return f, ignored
+}
+
+// normalizeFlags applies the mode rules to asked, the flags as passed, in
+// run's order: task mode, planning mode, one-shot, then agent memory's session
+// gate and -feedback's -no-rag check. It returns the effective flags, every
+// flag a mode or gate ignored (rows A1-A10, in recorded order, each naming
+// only flags in asked), and whether agent memory survives its gate.
+// Normalization is the mode functions'; nothing here changes a flag.
+func normalizeFlags(asked flags) (f flags, ignored []ignoredFlags, wantAgentMemory bool) {
+	f, ignored = applyTaskMode(asked, asked)
+	f, goal := applyGoalMode(asked, f)
+	f, oneShot := applyOneShotMode(asked, f)
+	ignored = append(append(ignored, goal...), oneShot...)
+	wantAgentMemory, agentMemory := agentMemoryRequest(asked, f)
+	if agentMemory != nil {
+		ignored = append(ignored, *agentMemory)
+	}
+	if fb := feedbackIgnoredByNoRag(asked); fb != nil {
+		ignored = append(ignored, *fb)
+	}
+	return f, ignored, wantAgentMemory
 }
 
 // startupInfo is the startup lines decided before the session is built. The
@@ -1139,22 +1162,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if merr != nil {
 		return maybeUsageError(fmt.Errorf("golem: %w", merr), headlessExitApplies(f))
 	}
-	// #857: the ignored-flag problems name only flags in asked, the flags as
-	// passed. They are recorded now, so the failure flush prints them; the
+	// #857: the ignored-flag problems name only flags as passed. They are
+	// recorded now, so the failure flush prints them; the
 	// -allow-write/-allow-exec entry (approval) learns what -allow-tool
 	// mounted once the gated tools are built.
-	asked := f
-	f, ignored := applyTaskMode(asked, f)
-	f, goalIgnored := applyGoalMode(asked, f)
-	f, oneShotIgnored := applyOneShotMode(asked, f)
-	ignored = append(append(ignored, goalIgnored...), oneShotIgnored...)
-	wantAgentMemory, agentMemoryIgnored := agentMemoryRequest(asked, f)
-	if agentMemoryIgnored != nil {
-		ignored = append(ignored, *agentMemoryIgnored)
-	}
-	if fb := feedbackIgnoredByNoRag(asked); fb != nil {
-		ignored = append(ignored, *fb)
-	}
+	f, ignored, wantAgentMemory := normalizeFlags(f)
 	approvalAt := -1 // the approval entry's index in view.problems
 	var approval ignoredFlags
 	for _, ig := range ignored {

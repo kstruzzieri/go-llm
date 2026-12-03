@@ -4,9 +4,10 @@ import "strings"
 
 // The modes an ignored flag is ignored by, as the problems name them.
 const (
-	modeTask     = "task mode"
-	modePlanning = "planning mode"
-	modeOneShot  = "-p"
+	modeTask      = "task mode"
+	modePlanning  = "planning mode"
+	modeOneShot   = "-p"
+	modeNoSession = "-no-session" // A9 only: sessions are off by flag, not by mode
 )
 
 // ignoredKind is the row (#857 A1-A10) of a flag a mode ignored.
@@ -26,7 +27,7 @@ const (
 )
 
 // ignoredFlags is flags the user passed that a mode ignored. mode is the mode
-// the entry names (modeTask, modePlanning, modeOneShot, or "-no-session" for
+// the entry names (modeTask, modePlanning, modeOneShot, or modeNoSession for
 // A9; unset for A10); flags are the asked flags the entry names, in order; mounted, for A7,
 // is the gated tools -allow-tool mounted after both filters.
 type ignoredFlags struct {

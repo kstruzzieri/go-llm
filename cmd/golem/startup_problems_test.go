@@ -21,8 +21,8 @@ func entryFlat(headline, consequence, fix string) string {
 	return flat(headline + " " + consequence + " Fix: " + fix)
 }
 
-// ignoredFor parses and validates args, normalizes them as run does, and
-// returns each ignored-flag problem as problemText.
+// ignoredFor parses and validates args, normalizes them with run's
+// normalizeFlags, and returns each ignored-flag problem as problemText.
 func ignoredFor(t *testing.T, args ...string) []string {
 	t.Helper()
 	f, err := parseFlags(args)
@@ -32,17 +32,7 @@ func ignoredFor(t *testing.T, args ...string) []string {
 	if err := validateFlags(f); err != nil {
 		t.Fatalf("validateFlags(%q) = %v", args, err)
 	}
-	asked := f
-	f, ignored := applyTaskMode(asked, f)
-	f, goal := applyGoalMode(asked, f)
-	f, oneShot := applyOneShotMode(asked, f)
-	ignored = append(append(ignored, goal...), oneShot...)
-	if _, am := agentMemoryRequest(asked, f); am != nil {
-		ignored = append(ignored, *am)
-	}
-	if fb := feedbackIgnoredByNoRag(asked); fb != nil {
-		ignored = append(ignored, *fb)
-	}
+	_, ignored, _ := normalizeFlags(f)
 	var out []string
 	for _, ig := range ignored {
 		out = append(out, problemText(ig.problem()))
@@ -118,6 +108,9 @@ func TestIgnoredFlagsNameOnlyAsked(t *testing.T) {
 			"-trace was ignored for task mode's work | The trace sink opens, but task activity is not recorded there. | drop -trace",
 			"-grounding was ignored: task mode runs no answer turns | Nothing is checked against retrieved evidence. | drop -grounding",
 			"-agent-memory was ignored: task mode keeps no memory | Golem works without agent memory. | drop -agent-memory"}},
+		{"A9 before A10", []string{"-no-session", "-agent-memory", "-feedback", "-no-rag"}, []string{
+			"-agent-memory was ignored: -no-session turns sessions off | Golem works without agent memory. | drop -no-session, or drop -agent-memory",
+			"-feedback was ignored: -no-rag turns off the retrieval it ranks | Golem works without feedback ranking. | drop -no-rag, or drop -feedback"}},
 		{"task mode alone", taskModeArgs, nil},
 		{"planning mode alone", planningModeArgs, nil},
 		{"REPL flags that apply", []string{"-trace", "-feedback", "-agent-memory", "-allow-write"}, nil},
