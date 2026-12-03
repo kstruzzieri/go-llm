@@ -2138,9 +2138,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		backendDetails:    backendDetails,
 		mcpDetails:        mcpDetails,
 	}
-	// The bootstrap details go in after the backend line and its details.
-	view.fixedDetails = startupFixedDetails(info)
-	view.bootstrapAt = len(startupFixedDetails(startupInfo{backendLine: info.backendLine, backendDetails: info.backendDetails}))
+	view.addFixedDetails(info)
 	view.startDetails = append(view.startDetails, startupStartDetails(info)...)
 	// A headless run has no golem section, so its profile selection is a
 	// start detail; AgentFlow modes make no profile claim (profileNotice "").

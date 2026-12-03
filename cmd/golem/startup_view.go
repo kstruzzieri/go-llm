@@ -223,6 +223,13 @@ func (v *startupView) checked(chain []chainOutcome) []chainOutcome {
 	return slices.Concat(configuredOutcomes(chain), v.dispatch, v.failedCheck)
 }
 
+// addFixedDetails appends info's fixed -v details after any recorded
+// earlier, and marks the bootstrap slot right after info's backend group.
+func (v *startupView) addFixedDetails(info startupInfo) {
+	v.bootstrapAt = len(v.fixedDetails) + len(startupFixedDetails(startupInfo{backendLine: info.backendLine, backendDetails: info.backendDetails}))
+	v.fixedDetails = append(v.fixedDetails, startupFixedDetails(info)...)
+}
+
 // fixed are the fixed -v details with the bootstrap details for chain, the
 // agent check drawn beside them, in their slot after the backend's: a
 // listing failure that check explains is a detail, never also a problem.

@@ -12,6 +12,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 )
 
@@ -658,6 +659,21 @@ func TestStartupNotices_BackendLine(t *testing.T) {
 		"memory: enabled", "mcp: 1 tool from 1 server", "mcp: fs: tool read description truncated to 7 bytes", "delegate: enabled -> agent"}
 	if lines := startupFixedDetails(info); !slices.Equal(lines, want) {
 		t.Fatalf("details =\n%q\nwant\n%q", lines, want)
+	}
+}
+
+// The startup fixed details are appended, never assigned over: a detail
+// recorded earlier survives, and the bootstrap details still sit right after
+// the backend line and its details.
+func TestFixedDetailsAppendAfterEarlierDetails(t *testing.T) {
+	const backend, scan = "openai-compat backend: using http://127.0.0.1:8083 from -base-url (discovery disabled)",
+		"openai-compat discovery: port scan skipped for p (it has an api_key)"
+	v := &startupView{fixedDetails: []string{"early: detail"}, bootstrap: []bootstrapIssue{{provider: "sum", op: "list"}}}
+	v.addFixedDetails(startupInfo{backendLine: backend, backendDetails: []string{scan}, memoryLine: "memory: enabled"})
+	chain := []chainOutcome{{chain: chainAgent, key: provider.ModelKey{Provider: "sum", Model: "m"}, cause: outcomeLookupFailed}}
+	want := []string{"early: detail", backend, scan, "bootstrap: sum: model list failed", "memory: enabled"}
+	if got := v.fixed(chain); !slices.Equal(got, want) {
+		t.Errorf("details =\n%q\nwant\n%q", got, want)
 	}
 }
 
