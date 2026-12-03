@@ -87,7 +87,10 @@ func showProjectContext(out io.Writer, state projectContextState, cause error, s
 }
 
 // observeProjectContext revokes authority immediately; publication may still fail
-// and must be retried against the last successfully installed inputs.
+// and must be retried against the last successfully installed inputs. A caller
+// that must stay silent passes io.Discard itself: showProjectContext counts a
+// write to any other writer (a buffer, a wrapper around io.Discard) as shown,
+// which would hide the manifest of a grant key the user never saw (K1).
 func observeProjectContext(ctx context.Context, out io.Writer, sess *replSession) error {
 	s := sess.projectContext
 	if s == nil || s.disabled {
@@ -264,8 +267,9 @@ type projectContextState struct {
 	lastApprovedGrantKey string
 	// shown marks that the untrusted manifest for grantKey reached a visible
 	// writer, so later observations of the same review stay quiet (K1). Only
-	// the live state carries it: replace drops it with a changed key, and
-	// approval, a trusted observation and a load error clear it.
+	// the live state carries it: replace drops it with a changed key, and it is
+	// cleared by approval, a trusted observation, a load error, and a /trust
+	// whose publication failed (handleTrust).
 	shown struct {
 		grantKey string
 		set      bool

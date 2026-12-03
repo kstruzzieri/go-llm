@@ -739,7 +739,7 @@ func TestProjectContextNoticeOncePerReview(t *testing.T) {
 
 	// The same rule through run's real wiring, every mode: one manifest across
 	// stderr and stdout, with the turn or AgentFlow stage shown to have run.
-	for _, mode := range []string{"repl", "-p", "-goal", "-plan", "-agentflow-resume"} {
+	for _, mode := range []string{"repl", "repl approved at startup then /grants clear", "-p", "-goal", "-plan", "-agentflow-resume"} {
 		t.Run(mode, func(t *testing.T) {
 			config, root, bodies := dispatchOneShotHarness(t)
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -748,9 +748,14 @@ func TestProjectContextNoticeOncePerReview(t *testing.T) {
 			in, out, diag := runTestFiles(t)
 			state, wantBodies := "", 1
 			switch mode {
-			case "repl":
+			case "repl", "repl approved at startup then /grants clear":
 				args = append(args, "-no-memory", "-no-session")
-				if _, err := in.WriteString("first\nsecond\n"); err != nil {
+				script := "first\nsecond\n"
+				if mode != "repl" {
+					args = append(args, "-trust-project-context", trustFixtureDigest(t, root))
+					script = "/grants clear\n" + script
+				}
+				if _, err := in.WriteString(script); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := in.Seek(0, 0); err != nil {
@@ -791,6 +796,18 @@ func TestProjectContextNoticeOncePerReview(t *testing.T) {
 				if rerr != nil || !regexp.MustCompile(`(?m)^next-action `).Match(calls) {
 					t.Fatalf("resume never reached AgentFlow next-action (%v): %s", rerr, calls)
 				}
+			}
+			if mode == "repl approved at startup then /grants clear" {
+				// main.go's startup approval, then a revocation before any turn:
+				// startup's manifest and receipt on stderr, and the first turn
+				// after the revocation shows the manifest again (K1).
+				cleared := strings.Index(stdout, "session grants cleared")
+				manifest := untrustedManifestRE.FindStringIndex(stdout)
+				if untrustedManifests(stderr) != 1 || !strings.Contains(stderr, "project context approved: ") ||
+					untrustedManifests(stdout) != 1 || cleared < 0 || manifest[0] < cleared {
+					t.Errorf("want startup's manifest and receipt, then one manifest after the revocation:\nstderr=%s\nstdout=%s", stderr, stdout)
+				}
+				return
 			}
 			if got := untrustedManifests(stderr) + untrustedManifests(stdout); got != 1 {
 				t.Errorf("%d untrusted manifests, want 1:\nstderr=%s\nstdout=%s", got, stderr, stdout)
