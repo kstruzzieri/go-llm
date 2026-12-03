@@ -505,7 +505,9 @@ func TestMemoriesDBOneEntryBothFeatures(t *testing.T) {
 // entries (B9-B11): headline, reason, consequence and Fix exactly. A data
 // directory entry says "it" or "them" by the feature noun's number.
 func TestStoreEntryCopy(t *testing.T) {
-	t.Setenv("HOME", t.TempDir()) // no test path is shortened to ~
+	home := t.TempDir()
+	t.Setenv("HOME", home) // only the rows built from home are shortened to ~
+	t.Setenv("USERPROFILE", home)
 	const (
 		dir  = "/d/golem"
 		mem  = dir + "/memories.db"
@@ -572,7 +574,11 @@ func TestStoreEntryCopy(t *testing.T) {
 			"check " + keys + ", then restart golem"},
 		{"keys in the legacy folder", []storeIssue{{feature: featureAgentMemory, cause: storeKeysLegacy, resource: keys, dest: "/r/my memories.db.keys"}},
 			"agent memory is off: its signing keys are still in " + keys, "", "Golem works without agent memory.",
-			"move " + keys + ` to "/r/my memories.db.keys", then restart golem`},
+			"move " + keys + " to /r/my memories.db.keys, then restart golem"},
+		{"keys in the legacy folder, under home", []storeIssue{{feature: featureAgentMemory, cause: storeKeysLegacy,
+			resource: filepath.Join(home, "g", "m.db.keys"), dest: filepath.Join(home, "t", "m.db.keys")}},
+			"agent memory is off: its signing keys are still in ~/g/m.db.keys", "", "Golem works without agent memory.",
+			"move ~/g/m.db.keys to ~/t/m.db.keys, then restart golem"},
 		{"flag inside", []storeIssue{is(featureFeedback, storeFlagInside, "")},
 			"-feedback-db must name a file outside the workspace", "", "Golem works without feedback ranking.",
 			"point -feedback-db at a file outside the workspace"},

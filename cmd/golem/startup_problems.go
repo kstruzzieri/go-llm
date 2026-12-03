@@ -421,8 +421,9 @@ func storeEntry(g []storeIssue) attentionEntry {
 		e.headline = parts(subject, "its signing keys in ", path, verb)
 		e.fix = parts("check ", path, ", then restart golem")
 	case storeKeysLegacy:
-		e.headline = parts(subject, "its signing keys are still in ", field(si.resource))
-		e.fix = parts("move ", field(si.resource), " to ", field(si.dest), ", then restart golem")
+		dest := cleanPart(shortHome(si.dest))
+		e.headline = parts(subject, "its signing keys are still in ", path)
+		e.fix = parts("move ", path, " to ", dest, ", then restart golem")
 	case storeFlagInside:
 		e.headline = parts(keep("-feedback-db"), " must name a file outside the workspace")
 		e.fix = parts("point ", keep("-feedback-db"), " at a file outside the workspace")

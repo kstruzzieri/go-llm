@@ -251,6 +251,95 @@ func TestRecordLegacyKeyDirIsTheMove(t *testing.T) {
 	}
 }
 
+// A records-only start (-no-memory -agent-memory) refuses legacy keys before
+// any migration runs: the schema of the database they belong to is left as
+// it was.
+func TestRecordsOnlyLegacyKeyDirLeavesSchemaAlone(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	dbPath, err := memoryDBPathForWorkspace(getenv, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "elsewhere.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, nil, 0o600); err != nil { // version 0: every migration pending
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, dbPath); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if err := os.Mkdir(dbPath+".keys", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, nil)
+	if rt.db != nil {
+		_ = rt.db.Close()
+	}
+	if rt.records != nil || len(rt.issues) != 1 || rt.issues[0].cause != storeKeysLegacy {
+		t.Fatalf("runtime %+v, want the legacy-key move alone", rt)
+	}
+	db, err := openMemoryDB(context.Background(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var tables int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'`).Scan(&tables); err != nil {
+		t.Fatal(err)
+	}
+	if tables != 0 {
+		t.Fatalf("legacy-key refusal migrated the database first: %d tables", tables)
+	}
+}
+
+// An initialized store whose key folder was moved aside is opened, not
+// created: the store loads current.pem, and restoring the folder is the
+// repair. A real reopen, no injected error.
+func TestRecordKeyDirMovedAsideIsNotCreated(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	ctx := context.Background()
+	rt := openMemoryRuntime(ctx, getenv, "/workspace", false, true, nil)
+	if rt.records == nil || len(rt.issues) != 0 {
+		t.Fatalf("initial runtime: %+v", rt)
+	}
+	path := rt.dbPath
+	if err := rt.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	keyDir, err := memory.DefaultRecordKeyDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(keyDir, keyDir+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	rt = openMemoryRuntime(ctx, getenv, "/workspace", false, true, nil)
+	if rt.db != nil {
+		_ = rt.db.Close()
+	}
+	want := storeIssue{feature: featureAgentMemory, cause: storeKeys, resource: keyDir}
+	if len(rt.issues) != 1 || rt.issues[0].feature != want.feature || rt.issues[0].cause != want.cause || rt.issues[0].resource != want.resource {
+		t.Fatalf("issues %+v, want %+v", rt.issues, want)
+	}
+	if _, err := os.Stat(filepath.Join(keyDir, "current.pem")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("moved identity recreated: %v", err)
+	}
+}
+
 // A record store that fails on something other than its signing identity
 // (the database, a cancellation) is the shared file's problem, never worded
 // as a key problem.

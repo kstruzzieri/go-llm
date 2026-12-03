@@ -157,14 +157,16 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 		return both(storeIssueFor(getenv, root, 0, dbPath, err))
 	}
 	defer func() { _ = chmodDBFiles(dbPath) }()
-	// Both stores run the same migration chain: run it once, for either, so
-	// a schema failure is the shared file's, never the record store's keys.
-	store, serr := memory.NewStore(ctx, db)
-	if serr != nil {
-		_ = db.Close()
-		return both(storeIssueFor(getenv, root, 0, dbPath, &storeStageError{stage: storeSchema, err: serr}))
-	}
 	if wantUser {
+		// Both stores run the same migration chain; a failure here is the
+		// shared file's, and the record store is not retried on it. A
+		// records-only start migrates in the record store's constructor,
+		// after its key-location check (#648), never before.
+		store, serr := memory.NewStore(ctx, db)
+		if serr != nil {
+			_ = db.Close()
+			return both(storeIssueFor(getenv, root, 0, dbPath, &storeStageError{stage: storeSchema, err: serr}))
+		}
 		rt.user = store
 	}
 	if wantRecords {
@@ -202,10 +204,8 @@ func openRecords(ctx context.Context, getenv func(string) string, root string, d
 	if err != nil {
 		return storeIssue{feature: featureAgentMemory, cause: storeKeys, resource: dbPath + ".keys", detail: safeCause(err)}
 	}
-	cause := storeKeys
-	if _, lerr := os.Lstat(keyDir); errors.Is(lerr, fs.ErrNotExist) {
-		cause = storeKeysCreate
-	}
+	_, lerr := os.Lstat(keyDir)
+	missing := errors.Is(lerr, fs.ErrNotExist)
 	cfg := memory.RecordStoreConfig{KeyDir: keyDir, Writer: memory.WriterGolem}
 	if emit != nil {
 		cfg.OnKeyCreated = func(id string) {
@@ -218,6 +218,13 @@ func openRecords(ctx context.Context, getenv func(string) string, root string, d
 		rt.records = rs
 		return storeIssue{}
 	case errors.Is(err, memory.ErrSigningIdentity):
+		// A missing folder is a creation only when the store tried to create
+		// keys: an initialized store loads current.pem, and its absence
+		// (fs.ErrNotExist) is keys that could not be opened.
+		cause := storeKeys
+		if missing && !errors.Is(err, fs.ErrNotExist) {
+			cause = storeKeysCreate
+		}
 		return storeIssue{feature: featureAgentMemory, cause: cause, resource: keyDir, detail: safeCause(err)}
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return storeIssueFor(getenv, root, featureAgentMemory, dbPath, err)
