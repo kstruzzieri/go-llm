@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"strings"
 	"syscall"
@@ -31,6 +32,8 @@ func TestSafeCauseWithholdsUntypedText(t *testing.T) {
 		{"join http and marker", errors.Join(http500, errors.New(marker)), "HTTP 500 Internal Server Error"},
 		{"path error non-errno", &fs.PathError{Op: "open", Path: "/x", Err: errors.New(marker)}, ""},
 		{"path error errno", &fs.PathError{Op: "open", Path: "/tmp/p", Err: syscall.EACCES}, "open /tmp/p: permission denied"},
+		{"path error wrapped errno", &fs.PathError{Op: "open", Path: marker, Err: fmt.Errorf("wrapped: %w", syscall.EACCES)}, ""},
+		{"path error joined errno", &fs.PathError{Op: "open", Path: marker, Err: errors.Join(errors.New("other failure"), syscall.EACCES)}, ""},
 		{"path error op cleaned", &fs.PathError{Op: "open\x1b[31m", Path: "/tmp/p", Err: syscall.EACCES}, `open\x1b[31m /tmp/p: permission denied`},
 		{"exhaustion one http cause", provider.NewChainExhaustedError([]error{http500}), "HTTP 500 Internal Server Error"},
 		{"exhaustion one untyped cause", provider.NewChainExhaustedError([]error{errors.New(marker)}), ""},

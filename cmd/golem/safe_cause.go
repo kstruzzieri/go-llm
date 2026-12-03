@@ -35,8 +35,10 @@ func localDetail(err error) string {
 	if !errors.As(err, &pe) {
 		return ""
 	}
-	var errno syscall.Errno
-	if !errors.As(pe.Err, &errno) {
+	// The immediate Err only: an errno wrapped or joined beside other
+	// failures does not vouch for them.
+	errno, ok := pe.Err.(syscall.Errno)
+	if !ok {
 		return ""
 	}
 	return displayField(pe.Op) + " " + displayField(pe.Path) + ": " + errno.Error()
