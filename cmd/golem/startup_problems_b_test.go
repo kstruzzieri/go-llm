@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -16,9 +17,11 @@ import (
 // verifier, git context and recipes. Each names its repair; none prints git,
 // SQLite or JSON error text.
 
-// B12: a .golem.json that is not valid, or whose command cannot be prepared,
-// is a problem at startup, while the slot's disabled reason, which reaches
-// the model, keeps its bytes at startup and after /allow-write.
+// B12: a .golem.json that is not valid, cannot be read, or whose command
+// cannot be prepared, is a problem at startup, while the slot's disabled
+// reason, which reaches the model, keeps its bytes at startup and after
+// /allow-write. Only an unreadable file has a Detail (the OS error), under
+// -v and in /status.
 func TestVerifierProblemKeepsDisableText(t *testing.T) {
 	var reasons []string
 	old := disableVerifierFn
@@ -30,42 +33,84 @@ func TestVerifierProblemKeepsDisableText(t *testing.T) {
 	const missing = `verification disabled: tools: verify command: resolve "definitely-not-on-path-347": executable "definitely-not-on-path-347" not found in PATH`
 	for _, tc := range []struct {
 		name, body, reason, headline, fix string
+		locked                            bool // mode 000: golem cannot read the file
 	}{
 		{"not valid", `{"verify":`, "verification disabled: .golem.json: invalid JSON: unexpected EOF",
-			"post-write verification is off: .golem.json is not valid", "fix .golem.json (see docs/golem.md, post-write verification), then restart golem"},
+			"post-write verification is off: .golem.json is not valid", "fix .golem.json (see docs/golem.md, post-write verification), then restart golem", false},
 		{"command not prepared", `{"verify":{"argv":["definitely-not-on-path-347"]}}`, missing,
-			"post-write verification is off: its command could not be prepared", "check the verify command in .golem.json"},
+			"post-write verification is off: its command could not be prepared", "check the verify command in .golem.json", false},
+		{"unreadable", `{"verify":{"argv":["true"]}}`, "",
+			"post-write verification is off: .golem.json could not be read", "check .golem.json, then restart golem", true},
 	} {
-		t.Run("startup/"+tc.name, func(t *testing.T) {
-			spacingEnv(t)
-			cfg, _ := spacingConfig(t)
-			root := t.TempDir()
+		// setup writes root's .golem.json, locked when tc says, and returns
+		// the slot reason and the Detail golem reports for it.
+		setup := func(t *testing.T, root string) (reason, detail string) {
 			writeGolemJSON(t, root, tc.body)
-			reasons = nil
-			_, stderr, err := runView(t, "", storeHooks(t), viewArgs(cfg, root, "-allow-write", "-input-ceiling", "4096")...)
-			if err != nil {
-				t.Fatalf("run: %v\n%s", err, stderr)
+			if !tc.locked {
+				return tc.reason, ""
 			}
-			if !slices.Equal(reasons, []string{tc.reason}) {
-				t.Errorf("slot reasons = %q, want [%q]", reasons, tc.reason)
+			if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+				t.Skip("mode 000 does not deny reading here")
 			}
-			want := entryFlat("1  "+tc.headline, "Writes are not verified.", tc.fix)
-			if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
-				t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+			path := filepath.Join(root, verifyConfigName)
+			if err := os.Chmod(path, 0); err != nil {
+				t.Fatal(err)
 			}
-			if strings.Contains(stderr, "verification disabled") || strings.Contains(stderr, "invalid JSON") || strings.Contains(stderr, "not found in PATH") {
-				t.Errorf("the raw notice printed:\n%s", stderr)
-			}
-		})
+			t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+			// Today's bytes: fail("%v", err) on the open error.
+			return "verification disabled: .golem.json: open " + path + ": permission denied", "open " + path + ": permission denied"
+		}
+		for _, view := range []struct {
+			name, input string
+			extra       []string
+		}{{"default", "", nil}, {"-v", "", []string{"-v"}}, {"/status", "/status\n", nil}} {
+			t.Run("startup/"+tc.name+"/"+view.name, func(t *testing.T) {
+				spacingEnv(t)
+				cfg, _ := spacingConfig(t)
+				root, err := filepath.EvalSymlinks(t.TempDir()) // the root run names
+				if err != nil {
+					t.Fatal(err)
+				}
+				reason, detail := setup(t, root)
+				reasons = nil
+				stdout, stderr, err := runView(t, view.input, storeHooks(t), append(viewArgs(cfg, root, "-allow-write", "-input-ceiling", "4096"), view.extra...)...)
+				if err != nil {
+					t.Fatalf("run: %v\n%s", err, stderr)
+				}
+				if !slices.Equal(reasons, []string{reason}) {
+					t.Errorf("slot reasons = %q, want [%q]", reasons, reason)
+				}
+				want := entryFlat("1  "+tc.headline, "Writes are not verified.", tc.fix)
+				if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
+					t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+				}
+				if strings.Contains(stderr, "verification disabled") || strings.Contains(stderr, "invalid JSON") || strings.Contains(stderr, "not found in PATH") {
+					t.Errorf("the raw notice printed:\n%s", stderr)
+				}
+				shown := flat(attentionOf(stderr))
+				if view.input != "" {
+					shown = flat(attentionOf(stdout))
+				}
+				switch {
+				case detail == "":
+					if strings.Contains(stderr+stdout, "Detail:") {
+						t.Errorf("a detail printed:\n%s\n%s", stderr, stdout)
+					}
+				case strings.Contains(shown, want+" "+flat("Detail: "+detail)) != (view.name != "default"),
+					view.input != "" && strings.Contains(stderr, "Detail:"):
+					t.Errorf("Detail %q shown wrongly for %s:\nstderr:\n%s\nstdout:\n%s", detail, view.name, stderr, stdout)
+				}
+			})
+		}
 		t.Run("/allow-write/"+tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			writeGolemJSON(t, root, tc.body)
+			reason, _ := setup(t, root)
 			sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
 			reasons = nil
 			var out strings.Builder
 			_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-			if !slices.Equal(reasons, []string{tc.reason}) || !strings.Contains(out.String(), tc.reason+"\n") {
-				t.Errorf("slot reasons = %q, out = %q; want [%q] and the notice", reasons, out.String(), tc.reason)
+			if !slices.Equal(reasons, []string{reason}) || !strings.Contains(out.String(), reason+"\n") {
+				t.Errorf("slot reasons = %q, out = %q; want [%q] and the notice", reasons, out.String(), reason)
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"time"
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
@@ -54,7 +55,11 @@ func buildVerifier(root string, policy agenttools.SandboxConfig, screenBudget ti
 			fix:         parts("check the verify command in ", keep(".golem.json")),
 			detail:      safeCause(err),
 		}
-		if invalid {
+		if pe := (*fs.PathError)(nil); invalid && errors.As(err, &pe) {
+			// A stat, open or read failure: the file's access, not its content.
+			e.headline = parts("post-write verification is off: ", keep(".golem.json"), " could not be read")
+			e.fix = parts("check ", keep(".golem.json"), ", then restart golem")
+		} else if invalid {
 			e.headline = parts("post-write verification is off: ", keep(".golem.json"), " is not valid")
 			e.fix = parts("fix ", keep(".golem.json"), " (see docs/golem.md, post-write verification), then restart golem")
 		}
