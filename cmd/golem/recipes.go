@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -78,6 +79,16 @@ type recipeIssue struct {
 	detail string
 }
 
+// recipeLocationFix is B16's repair on goos: the variable os.UserConfigDir
+// reads there, %AppData% on Windows and $HOME (or $XDG_CONFIG_HOME on other
+// Unix systems) elsewhere.
+func recipeLocationFix(goos string) []textPart {
+	if goos == "windows" {
+		return parts("set ", keep("AppData"), " to an absolute path, then restart golem")
+	}
+	return parts("set ", keep("HOME"), " (or ", keep("XDG_CONFIG_HOME"), " on Linux) to an absolute path, then restart golem")
+}
+
 // problem is the needs-attention entry for r.
 func (r recipeIssue) problem() attentionEntry {
 	path := cleanPart(shortHome(r.path))
@@ -85,7 +96,7 @@ func (r recipeIssue) problem() attentionEntry {
 	case recipeNoLocation:
 		return attentionEntry{headline: parts("recipes are off: golem could not find its config folder"),
 			consequence: "Golem works without recipes.",
-			fix:         parts("set ", keep("HOME"), " (or ", keep("XDG_CONFIG_HOME"), " on Linux) to an absolute path, then restart golem")}
+			fix:         recipeLocationFix(runtime.GOOS)}
 	case recipeFolderUnreadable:
 		return attentionEntry{headline: parts("recipes are off: ", path, " could not be read"),
 			consequence: "Golem works without recipes.", fix: parts("check ", path, ", then ", keep("/recipes reload")), detail: r.detail}

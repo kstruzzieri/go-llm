@@ -293,6 +293,33 @@ func TestRecipeProblemsReplacedOnReload(t *testing.T) {
 	live.close()
 }
 
+// B16's repair names the variable os.UserConfigDir reads on each OS: unset,
+// the folder cannot be found; set to an absolute path, it can.
+func TestRecipeLocationFixNamesWhatResolutionReads(t *testing.T) {
+	for goos, want := range map[string]string{
+		"windows": "set AppData to an absolute path, then restart golem",
+		"darwin":  "set HOME (or XDG_CONFIG_HOME on Linux) to an absolute path, then restart golem",
+		"linux":   "set HOME (or XDG_CONFIG_HOME on Linux) to an absolute path, then restart golem",
+	} {
+		if got := partsText(recipeLocationFix(goos)); got != want {
+			t.Errorf("%s: fix %q, want %q", goos, got, want)
+		}
+	}
+	variable := recipeLocationFix(runtime.GOOS)[1]
+	if !variable.keep {
+		t.Fatalf("the fix's variable is not a kept part: %+v", recipeLocationFix(runtime.GOOS))
+	}
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv(variable.s, "")
+	if dir, err := os.UserConfigDir(); err == nil {
+		t.Fatalf("%s unset: os.UserConfigDir = %q; the fix names a variable it does not need", variable.s, dir)
+	}
+	t.Setenv(variable.s, t.TempDir())
+	if _, err := os.UserConfigDir(); err != nil {
+		t.Fatalf("%s set: os.UserConfigDir: %v; the fix does not repair it", variable.s, err)
+	}
+}
+
 // B16 and B17: with no config folder recipes are off until a restart; an
 // unreadable folder is off until a /recipes reload, its detail the OS error
 // under -v only.
@@ -308,7 +335,7 @@ func TestRecipesLocationUnavailable(t *testing.T) {
 			t.Fatalf("run: %v\n%s", err, stderr)
 		}
 		want := entryFlat("1  recipes are off: golem could not find its config folder", "Golem works without recipes.",
-			"set HOME (or XDG_CONFIG_HOME on Linux) to an absolute path, then restart golem")
+			partsText(recipeLocationFix(runtime.GOOS))) // each OS's text: TestRecipeLocationFixNamesWhatResolutionReads
 		if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
 			t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
 		}
