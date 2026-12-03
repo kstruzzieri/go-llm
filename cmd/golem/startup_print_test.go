@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -374,7 +375,6 @@ func TestClassification(t *testing.T) {
 		mcp       = "mcp: attached 1 tool(s) from 1 configured server(s)"
 		healthy   = "retrieve: auto index, 3 sources, ollama/nomic, updated 2026-01-01; refresh in background"
 		warming   = "retrieve: auto-index warming in background"
-		bootstrap = "warning: provider lab: refresh models failed"
 		preflight = `warning: agent fallback "ollama/m1" is not tool-capable`
 	)
 	for _, tc := range []struct {
@@ -386,7 +386,6 @@ func TestClassification(t *testing.T) {
 		{"retrieve unavailable", "retrieve unavailable: no RAG index configured", "start", startupInfo{retrieveOmitted: true}},
 		{"retrieve healthy", healthy, "start", startupInfo{retrieveLine: healthy}},
 		{"retrieve warming", warming, "start", startupInfo{retrieveLine: warming}},
-		{"bootstrap warning", bootstrap, "batch", startupInfo{bootstrapWarns: []error{errors.New("provider lab: refresh models failed")}}},
 		{"preflight warning", preflight, "batch", startupInfo{preflightWarns: []string{`agent fallback "ollama/m1" is not tool-capable`}}},
 	} {
 		t.Run("classifier/"+tc.name, func(t *testing.T) {
@@ -564,9 +563,10 @@ func TestVerboseDetailsOnlyWithV(t *testing.T) {
 }
 
 // C10-14: with stdout and stderr on one file, a REPL on scripted EOF prints
-// the model-server section, the golem section, the /status hint one block
-// below it, one blank line, then the stdout prompt; the auto-index job starts
-// after the golem section.
+// the model-server section, the golem section, the needs-attention block (the
+// summarize provider at opencode.invalid fails its model list, #857 C5), the
+// /status hint one block below it, one blank line, then the stdout prompt; the
+// auto-index job starts after the golem section.
 func TestSuccessPrintOrder(t *testing.T) {
 	spacingEnv(t)
 	configPath, root, _ := admissionHarness(t, "https://opencode.invalid/zen/go")
@@ -585,8 +585,12 @@ func TestSuccessPrintOrder(t *testing.T) {
 	if servers < 0 || golem < servers || prompt < golem {
 		t.Fatalf("order servers=%d golem=%d prompt=%d:\n%s", servers, golem, prompt, out)
 	}
-	if section := out[golem:prompt]; !strings.HasSuffix(section, "\n\n"+hintText+"\n\n") || strings.Count(section, "\n\n") != 2 || strings.Contains(section, "\n\n\n") {
-		t.Errorf("golem section is not followed by the hint, then exactly one blank line before the prompt:\n%q", section)
+	section := out[golem:prompt]
+	if !strings.HasSuffix(section, "\n\n"+hintText+"\n\n") || strings.Count(section, "\n\n") != 3 || strings.Contains(section, "\n\n\n") {
+		t.Errorf("golem section is not followed by one attention block, the hint, then exactly one blank line before the prompt:\n%q", section)
+	}
+	if a := attentionOf(section); !strings.HasPrefix(a, "── 1 needs attention") || !strings.Contains(a, "opencode") || !strings.Contains(a, "Requests for summaries may fail.") {
+		t.Errorf("attention block:\n%s", a)
 	}
 	if atStart < int64(golem) || atStart > int64(prompt) {
 		t.Errorf("auto-index started at byte %d, want after the golem section (%d) and before the prompt (%d)", atStart, golem, prompt)
@@ -1591,21 +1595,24 @@ func markedRun(t *testing.T, url string, verbose bool) string {
 	return stderr
 }
 
-// The bootstrap refresh warning is a legacy line this PR does not convert: it
-// prints in the batch as today, one inert line outside the count, and never
-// in a converted block (PR 3 converts it).
-func TestSafeTextMarkersLegacyBatch(t *testing.T) {
+// The bootstrap refresh failure of a provider whose chain entry is itself a
+// lookup failure (#857 Decision 4) is that entry's -v detail: no batch line,
+// no second entry, and no server text in either block.
+func TestSafeTextMarkersBootstrapDetail(t *testing.T) {
 	spacingEnv(t)
 	bad, _ := markedServer(t, func(w http.ResponseWriter, _ *http.Request, _ int64) {
 		markerReply(w, "HTTP/1.1 500 MARKREASON\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nMARKBODY")
 	})
-	stderr := markedRun(t, bad.URL, false)
-	re := regexp.MustCompile(`^warning: providerbootstrap: refresh "bad": `)
-	if got := placements(stderr, re); len(got) != 1 || got[0] != "batch" {
-		t.Errorf("the refresh warning is in %v, want [batch]:\n%s", got, stderr)
-	}
-	if strings.Contains(attentionOf(stderr), "providerbootstrap") || !strings.HasPrefix(attentionOf(stderr), "── 2 need attention") {
-		t.Errorf("the legacy line is counted:\n%s", stderr)
+	for _, verbose := range []bool{false, true} {
+		stderr := markedRun(t, bad.URL, verbose)
+		re := regexp.MustCompile(`^bootstrap: bad: model list \(GET /v1/models\) at http://127\.0\.0\.1:\d+: HTTP 500 Internal Server Error$`)
+		want := map[bool][]string{false: nil, true: {"details"}}[verbose]
+		if got := placements(stderr, re); !slices.Equal(got, want) {
+			t.Errorf("v=%v: the bootstrap detail is in %v, want %v:\n%s", verbose, got, want, stderr)
+		}
+		if strings.Contains(stderr, "providerbootstrap") || strings.Contains(stderr, "MARK") || !strings.HasPrefix(attentionOf(stderr), "── 2 need attention") {
+			t.Errorf("v=%v: a legacy line, server text, or a third entry:\n%s", verbose, stderr)
+		}
 	}
 }
 

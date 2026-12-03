@@ -609,7 +609,6 @@ type startupInfo struct {
 	backendLine       string
 	activeUseCase     string // the mode's routing use case (#476 D5)
 	suppliedByUseCase string // Defaults key that supplied the active role
-	bootstrapWarns    []error
 	preflightWarns    []string
 	retrieveLine      string // "" for a partial index, which is a problem
 	retrieveOmitted   bool
@@ -647,14 +646,11 @@ func summarizeNoticeInputs(summarize, active []string, prices map[provider.Model
 }
 
 // startupNotices renders the startup lines still printed in the batch on
-// stderr, in today's order: the bootstrap and preflight warnings PR 3
+// stderr, in today's order: the retrieval and grounding warnings PR 3
 // converts. Every other line moved to the startup view, its degraded forms
 // to its problems.
 func startupNotices(info startupInfo) []string {
 	var out []string
-	for _, w := range info.bootstrapWarns {
-		out = append(out, "warning: "+w.Error())
-	}
 	for _, w := range info.preflightWarns {
 		out = append(out, "warning: "+w)
 	}
@@ -957,17 +953,13 @@ func golemLine(s string) string {
 	return "golem: " + strings.TrimPrefix(s, "golem: ")
 }
 
-// renderFatalPreflight is main's final text for a failed chain check: the
-// backend warnings folded into it, as today, then one summary and every entry,
-// worded for a startup that does not happen, with their Detail: lines when
-// verbose.
+// renderFatalPreflight is main's final text for a failed chain check: one
+// summary and every entry, worded for a startup that does not happen, with
+// their Detail: lines when verbose. The backend warnings folded into the
+// error are machine text; the failure flush draws them as problems (#857).
 func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle, verbose bool) string {
-	text := ""
-	if len(oe.legacy) > 0 {
-		text = golemLine(strings.Join(oe.legacy, "\n")) + "\n"
-	}
 	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
-	return text + renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, verbose, true) + "\n"
+	return renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, verbose, true) + "\n"
 }
 
 // fatalSummary names the chain whose check failed.
@@ -1437,6 +1429,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if err != nil {
 		return err
 	}
+	// #857 C1-C3: recorded now, so a failure before bootstrap names them;
+	// redrawn with the full repair facts once bootstrap returns.
+	view.providers, _ = backendProblems(backendRes.issues, nil, repairFacts{configPath: shortHome(configRepairPath(origin, loaded)), loaded: loaded})
 	if backendRes.source == "discovered" {
 		pinned, perr := provider.NewDestination(backendRes.providerKey, backendRes.baseURL)
 		if perr != nil {
@@ -1511,6 +1506,18 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}, resolveEndpoint)
 	}
 	flushFacts = repairs
+	// The provider problems (#857 C1-C6), redrawn as each chain check
+	// finishes: an entry that check makes says what is wrong, and a
+	// problem it explains becomes a -v detail. The details returned by the
+	// last call are this run's.
+	reconcileProviders := func(chain []chainOutcome) []string {
+		rf := repairs()
+		bp, bd := backendProblems(backendRes.issues, chain, rf)
+		pp, pd := bootstrapProblems(bundle.Warnings, chain, func(p string) []string { return edgePurposes(netPlan.Edges, p) }, resolveEndpoint, rf)
+		view.providers = append(bp, pp...)
+		return append(bd, pd...)
+	}
+	reconcileProviders(nil)
 	if fc != nil {
 		fc.facts, fc.noColor, fc.verbose = repairs(), f.noColor, f.verbose
 	}
@@ -1532,12 +1539,14 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		outputReserve:   f.outputReserve,
 		pressureWarn:    f.pressureWarn,
 	})
-	// The chain checks are the view's (#857); prep.warnings stays the
-	// machine text the failure below folds into its error.
-	warns := slices.Clone(backendRes.warns)
+	// The chain checks are the view's (#857); prep.warnings and
+	// backendRes.warns stay the machine text the failure below folds into
+	// its error. The human view draws the failed check's entries and, in the
+	// flush, the provider problems they leave.
+	var warns []string
 	if err != nil {
 		if po, ok := preflightOutcomesOf(err); ok {
-			po.legacy = backendRes.warns
+			reconcileProviders(po.outcomes)
 		}
 		if len(backendRes.warns) > 0 {
 			err = fmt.Errorf("%s\n%w", strings.Join(backendRes.warns, "\n"), err)
@@ -1552,6 +1561,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 
 	view.chain = prep.outcomes
+	providerDetails := reconcileProviders(configuredOutcomes(prep.outcomes))
 	thinkOpts := prep.thinkOpts
 	if prep.thinkIgnored != nil {
 		view.problems = append(view.problems, prep.thinkIgnored.problem())
@@ -1746,6 +1756,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			_, douts, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
 				chain: dchain, roles: droles, label: dispatchPreflightLabel, kind: chainDispatch,
 			}, resolveEndpoint, resolver)
+			providerDetails = reconcileProviders(slices.Concat(configuredOutcomes(prep.outcomes), douts))
 			if perr != nil {
 				if isPreflightCapabilityError(perr) {
 					return maybeUsageError(perr, headlessExitApplies(f))
@@ -2079,7 +2090,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		backendLine:       backendRes.notice,
 		activeUseCase:     plan.useCase,
 		suppliedByUseCase: plan.suppliedByUseCase,
-		bootstrapWarns:    bundle.Warnings,
 		preflightWarns:    warns,
 		retrieveLine:      retrieveLine,
 		retrieveOmitted:   retrieveOmitted,
@@ -2099,8 +2109,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	for _, line := range startupNotices(info) {
 		notices.WriteString(line + "\n")
 	}
-	view.fixedDetails = startupFixedDetails(info)
-	view.startDetails = startupStartDetails(info)
+	view.fixedDetails = append(append(view.fixedDetails, startupFixedDetails(info)...), providerDetails...)
+	view.startDetails = append(view.startDetails, startupStartDetails(info)...)
 	// A headless run has no golem section, so its profile selection is a
 	// start detail; AgentFlow modes make no profile claim (profileNotice "").
 	if !isREPLMode(f) && profileNotice != "" {

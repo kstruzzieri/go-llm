@@ -201,6 +201,10 @@ type startupView struct {
 	recipes    []recipeIssue
 	// stores are the store failures addStore recorded, by entry.
 	stores []storeGroup
+	// providers are the backend and provider bootstrap problems (#857
+	// C1-C6), redrawn as each chain check finishes, since a check can make
+	// one of them a detail.
+	providers []attentionEntry
 }
 
 // attention is every startup problem, in attentionOrder's order.
@@ -215,8 +219,9 @@ func (v *startupView) attention(rf repairFacts) []attentionEntry {
 // attentionOrder is the one needs-attention order, shared by startup and
 // /status so both number a problem the same: the non-chain problems in
 // recorded order with ceiling (nil for none) at the startup ceiling's slot,
-// or after them when startup had none; then chain's entries, the startup
-// dispatch chain's, one per collision, then the other recipe problems.
+// or after them when startup had none; then the provider problems, chain's
+// entries, the startup dispatch chain's, one per collision, then the other
+// recipe problems.
 // Deferred chain entries are notes, never problems, and so are the
 // candidates a recommendation skipped before one passed: the user configured
 // no chain to fall short of (spec section 5);
@@ -231,6 +236,7 @@ func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, ch
 	case ceiling != nil:
 		out = append(out, *ceiling)
 	}
+	out = append(out, v.providers...)
 	out = append(out, outcomeEntries(groupOutcomes(configuredOutcomes(chain), rf, false), callerStartup, rf)...)
 	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
 	for _, c := range collisions {

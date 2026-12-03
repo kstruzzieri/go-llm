@@ -9,6 +9,8 @@ import (
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/provider"
 )
 
 // The modes an ignored flag is ignored by, as the problems name them.
@@ -490,4 +492,126 @@ func capStoreOutcome(status fingerprint.StoreStatus, cause error, getenv func(st
 		return storeIssue{feature: featureCapPrune, cause: storeOpen, resource: path, detail: safeCause(cause)}
 	}
 	return storeIssue{}
+}
+
+// inConfig is " in <config>" when a config file was loaded, else nothing.
+func inConfig(rf repairFacts) []textPart {
+	if rf.edits() {
+		return parts(" in ", cleanPart(rf.configPath))
+	}
+	return nil
+}
+
+// backendIssueKind is a backend resolution outcome (#857 C1-C3).
+type backendIssueKind int
+
+const (
+	backendOverrideIgnored backendIssueKind = iota + 1 // C1: -base-url or GO_LLM_BASE_URL had no target
+	backendScanSkipped                                 // C2: a keyed provider's configured URL did not answer
+	backendNoServer                                    // C3: discovery found no server for the model
+)
+
+// backendIssue is one backend resolution outcome as facts. source is the
+// override's label (C1); provider and model the discovery target (C2, C3);
+// useCase the active route's (C1).
+type backendIssue struct {
+	kind                             backendIssueKind
+	source, provider, model, useCase string
+}
+
+// backendProblems words issues (#857 C1-C3, Decision 3). An ignored override
+// is a problem and a skipped port scan a -v detail. A discovery that found no
+// server is a problem until chain, the startup chain checks, holds an
+// outcome for its model on the active route: that check passed, or its entry
+// says what is wrong, so the miss is a detail.
+func backendProblems(issues []backendIssue, chain []chainOutcome, rf repairFacts) (problems []attentionEntry, details []string) {
+	for _, bi := range issues {
+		switch bi.kind {
+		case backendOverrideIgnored:
+			drop := parts("drop ", keep(sourceFlagBaseURL))
+			if bi.source == sourceEnvBaseURL {
+				drop = parts("unset ", keep(sourceEnvBaseURL))
+			}
+			problems = append(problems, attentionEntry{
+				headline:    parts(keep(bi.source), " was ignored: the active primary is not an openai-compat "+bi.useCase+" provider"),
+				consequence: "Golem uses the configured URLs.",
+				fix:         parts(drop, ", or set defaults."+bi.useCase+" to a role on an openai-compat provider", inConfig(rf)),
+			})
+		case backendScanSkipped:
+			details = append(details, "openai-compat discovery: port scan skipped for "+displayField(bi.provider)+" (it has an api_key)")
+		case backendNoServer:
+			key := provider.ModelKey{Provider: bi.provider, Model: bi.model}
+			if slices.ContainsFunc(chain, func(o chainOutcome) bool { return o.chain == chainAgent && o.key == key }) {
+				details = append(details, "openai-compat discovery: no local server served "+displayField(bi.model))
+				continue
+			}
+			problems = append(problems, attentionEntry{
+				headline:    parts("no local openai-compat server served ", field(bi.model)),
+				consequence: "Golem uses " + displayField(bi.provider) + "'s configured URL.",
+				fix:         parts("start the server, or pass ", keep(sourceFlagBaseURL), " with its address"),
+			})
+		}
+	}
+	return problems, details
+}
+
+// bootstrapProblems words provider bootstrap's warnings (#857 C4-C6,
+// Decision 4). A provider that could not be registered is a problem. A
+// listing failure is a problem worded as a lookup failure of "its model
+// list", naming the purposes the provider was admitted for, unless chain (the
+// startup chain checks, dispatch included) holds a lookup failure for that
+// provider, or a providerless one, which names every provider: that entry is
+// the one entry, and the listing failure is its -v detail.
+func bootstrapProblems(warns []error, chain []chainOutcome, purposes func(provider string) []string, resolve endpointResolver, rf repairFacts) (problems []attentionEntry, details []string) {
+	for _, w := range warns {
+		pw := (*providerbootstrap.ProviderWarning)(nil)
+		if !errors.As(w, &pw) {
+			continue // ponytail: bootstrap reports only ProviderWarning values
+		}
+		name := displayField(pw.Provider)
+		if pw.Op == "register" {
+			problems = append(problems, attentionEntry{
+				headline:    parts(field(pw.Provider), " could not be set up"),
+				consequence: "Requests routed to " + name + " fail.",
+				fix:         parts("check ", field(pw.Provider), "'s entry", inConfig(rf)),
+				detail:      safeCause(pw.Err),
+			})
+			continue
+		}
+		o := chainOutcome{key: provider.ModelKey{Provider: pw.Provider}, cause: outcomeLookupFailed,
+			lookup: lookupDetailFor(resolve, pw.Provider, "", pw.Err)}
+		if slices.ContainsFunc(chain, func(c chainOutcome) bool {
+			return c.cause == outcomeLookupFailed && (c.key.Provider == pw.Provider || c.key.Provider == "")
+		}) {
+			text := lookupDetailText(o.lookup)
+			if text == "" {
+				text = "model list failed"
+			}
+			details = append(details, "bootstrap: "+name+": "+text)
+			continue
+		}
+		consequence := "Requests to " + name + " may fail."
+		if ps := purposes(pw.Provider); len(ps) > 0 {
+			consequence = "Requests for " + joinAnd(ps) + " may fail."
+		}
+		headline, fix := lookupEntry([]chainOutcome{o}, parts("its model list"), rf)
+		problems = append(problems, attentionEntry{headline: headline, consequence: consequence, fix: fix, detail: lookupDetailText(o.lookup)})
+	}
+	return problems, details
+}
+
+// edgePurposes are the labels of the request purposes edges admit for p, in
+// first-seen order; metadata purposes (model list, capabilities) are not
+// requests a user makes.
+func edgePurposes(edges []provider.DestinationEdge, p string) []string {
+	var out []string
+	for _, e := range edges {
+		if e.Destination.Provider() != p {
+			continue
+		}
+		if label, meta := purposeLabel(e.Purpose); !meta && !slices.Contains(out, label) {
+			out = append(out, label)
+		}
+	}
+	return out
 }

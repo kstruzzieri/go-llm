@@ -1,0 +1,311 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/provider"
+)
+
+// These cover the provider, retrieval and MCP problems (#857 PR 3, rows
+// C1-C15): each is a problem, a -v detail or an immediate line decided where
+// golem knows the cause, and none prints a server's text.
+
+// runMainEnv runs the real main with null stdin and extra environment
+// entries, and returns the exit code, stdout and stderr.
+func runMainEnv(t *testing.T, env []string, args ...string) (exit int, stdout, stderr string) {
+	t.Helper()
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	_, out, errOut := runTestFiles(t)
+	exit = runGolemMainFiles(t, in, out, errOut, env, args...)
+	return exit, readRunTestFile(t, out), readRunTestFile(t, errOut)
+}
+
+// ollamaPrimaryCfg is a config whose agent primary is on an ollama-format
+// provider at url, so an explicit openai-compat override has nothing to apply
+// to.
+func ollamaPrimaryCfg(t *testing.T, url string) string {
+	t.Helper()
+	cfg := filepath.Join(t.TempDir(), "models.json")
+	body := `{"providers":{"local":{"base_url":` + fmt.Sprintf("%q", url) + `,"api_format":"ollama","timeout":"5s"}},` +
+		`"models":{"agent":{"name":"agent-model","provider":"local","type":"dense","context_window":32768,"capabilities":` + full857 + `}},` +
+		`"defaults":{"agent":"agent"}}`
+	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// C1: an override that did not apply is a problem naming the source the user
+// set, flushed before main's fatal line, which no longer repeats it.
+func TestBaseURLIgnoredNamesItsSource(t *testing.T) {
+	srv, _, _ := ollamaMock857c(t)
+	cfg := ollamaPrimaryCfg(t, srv.URL)
+	const rest = ", or set defaults.agent to a role on an openai-compat provider in "
+	for _, tc := range []struct {
+		name, source, fix string
+		env, extra        []string
+	}{
+		{name: "env", source: "GO_LLM_BASE_URL", fix: "unset GO_LLM_BASE_URL" + rest + cfg, env: []string{"GO_LLM_BASE_URL=" + srv.URL}},
+		{name: "flag", source: "-base-url", fix: "drop -base-url" + rest + cfg, extra: []string{"-base-url", srv.URL}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exit, _, stderr := runMainEnv(t, tc.env, headless857(t, cfg, tc.extra...)...)
+			if exit != 1 {
+				t.Fatalf("exit = %d, want 1:\n%s", exit, stderr)
+			}
+			want := entryFlat(tc.source+" was ignored: the active primary is not an openai-compat agent provider",
+				"Golem uses the configured URLs.", tc.fix)
+			att := flat(attentionOf(stderr))
+			if !strings.Contains(att, want) {
+				t.Errorf("needs attention lacks\n%s\nstderr:\n%s", want, stderr)
+			}
+			if strings.Contains(stderr, tc.source+" ignored:") {
+				t.Errorf("the legacy line is still printed:\n%s", stderr)
+			}
+			if i, j := strings.Index(stderr, "was ignored"), strings.Index(stderr, "golem: the agent chain failed"); i < 0 || j < 0 || i > j {
+				t.Errorf("the problem is not flushed before main's fatal line:\n%s", stderr)
+			}
+		})
+	}
+	// A compatible fallback does not make the override apply: the active
+	// primary decides. With no config file loaded the repair names none.
+	t.Run("compatible fallback, no config file", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"ol": {APIFormat: "ollama", BaseURL: "http://127.0.0.1:11434"},
+				"oc": {APIFormat: "openai-compat", BaseURL: "http://127.0.0.1:8080"},
+			},
+			Models: map[string]config.ModelConfig{
+				"agent-role": {Name: "m", Provider: "ol", Type: "dense", Fallbacks: []string{"fb"}},
+				"fb":         {Name: "m2", Provider: "oc", Type: "dense"},
+			},
+			Defaults: map[string]string{"agent": "agent-role"},
+		}
+		fp := &fakeProber{}
+		res, err := resolveBackend(context.Background(), cfg, backendResolveOpts{flagBaseURL: "http://127.0.0.1:8083", flagSet: true, lookupEnv: noEnv, prober: fp.probe})
+		if err != nil || fp.calls != 0 {
+			t.Fatalf("resolveBackend = %v, %d probes", err, fp.calls)
+		}
+		want := []backendIssue{{kind: backendOverrideIgnored, source: "-base-url", useCase: "agent"}}
+		if !slices.Equal(res.issues, want) {
+			t.Fatalf("issues = %+v, want %+v", res.issues, want)
+		}
+		const head = "-base-url was ignored: the active primary is not an openai-compat agent provider | Golem uses the configured URLs. | drop -base-url, or set defaults.agent to a role on an openai-compat provider"
+		for _, tc := range []struct {
+			rf   repairFacts
+			want string
+		}{
+			{repairFacts{configPath: "~/.config/go-llm/models.json"}, head},
+			{repairFacts{configPath: "~/proj/models.json", loaded: true}, head + " in ~/proj/models.json"},
+		} {
+			problems, details := backendProblems(res.issues, nil, tc.rf)
+			if len(problems) != 1 || problemText(problems[0]) != tc.want || len(details) != 0 {
+				t.Errorf("loaded=%v: problems = %+v, details = %q; want %q", tc.rf.loaded, problems, details, tc.want)
+			}
+		}
+	})
+}
+
+// C2 is always a -v detail. C3 is a problem until the active route's check
+// has an outcome for the model (Decision 3): a diagnosis says what is wrong,
+// and a pass means the configured URL served after all.
+func TestDiscoveryOutcomes(t *testing.T) {
+	rf := repairFacts{configPath: "~/m.json", loaded: true}
+	t.Run("keyed provider", func(t *testing.T) {
+		res, err := resolveBackend(context.Background(), keyedConfig("k"), backendResolveOpts{lookupEnv: noEnv,
+			prober: (&fakeProber{returnErr: errors.New("MARK down")}).probe})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, chain := range [][]chainOutcome{nil, {{chain: chainAgent, key: provider.ModelKey{Provider: "llamacpp", Model: "gemma4:31b"}, cause: outcomeLookupFailed}}} {
+			problems, details := backendProblems(res.issues, chain, rf)
+			if len(problems) != 0 || !slices.Equal(details, []string{"openai-compat discovery: port scan skipped for llamacpp (it has an api_key)"}) {
+				t.Errorf("chain %v: problems %+v, details %q", chain, problems, details)
+			}
+		}
+	})
+	res, err := resolveBackend(context.Background(), ocConfig("llamacpp", "gemma4:31b", "http://127.0.0.1:8080"), backendResolveOpts{lookupEnv: noEnv,
+		prober: (&fakeProber{returnErr: errors.New("no candidate serves: MARK")}).probe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := provider.ModelKey{Provider: "llamacpp", Model: "gemma4:31b"}
+	const problem = "no local openai-compat server served gemma4:31b | Golem uses llamacpp's configured URL. | start the server, or pass -base-url with its address"
+	const detail = "openai-compat discovery: no local server served gemma4:31b"
+	for _, tc := range []struct {
+		name  string
+		chain []chainOutcome
+		want  string // problemText, or "" for the detail
+	}{
+		{"no chain check", nil, problem},
+		{"a diagnosis", []chainOutcome{{chain: chainAgent, key: key, cause: outcomeLookupFailed}}, ""},
+		{"after recovery", []chainOutcome{{chain: chainAgent, key: key, cause: outcomePassed}}, ""},
+		{"another model", []chainOutcome{{chain: chainAgent, key: provider.ModelKey{Provider: "llamacpp", Model: "other"}, cause: outcomeLookupFailed}}, problem},
+		{"the dispatch chain", []chainOutcome{{chain: chainDispatch, key: key, cause: outcomeLookupFailed}}, problem},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			problems, details := backendProblems(res.issues, tc.chain, rf)
+			var got []string
+			for _, p := range problems {
+				got = append(got, problemText(p))
+			}
+			switch {
+			case tc.want != "" && (!slices.Equal(got, []string{tc.want}) || len(details) != 0):
+				t.Errorf("problems %q, details %q; want the problem", got, details)
+			case tc.want == "" && (len(got) != 0 || !slices.Equal(details, []string{detail})):
+				t.Errorf("problems %q, details %q; want the detail", got, details)
+			}
+		})
+	}
+}
+
+// bootstrapMarkerCfg is a local agent role on the mock at agentURL and a
+// summarize role on provider sum at sumURL.
+func bootstrapMarkerCfg(t *testing.T, agentURL, sumURL string) string {
+	t.Helper()
+	return cfg857(t, prov857("local", agentURL)+","+prov857("sum", sumURL),
+		model857("agent", "agent-model", "local", full857)+","+model857("summ", "sum-model", "sum", ""),
+		`"agent":"agent","summarize":"summ"`)
+}
+
+// C5/C6 (Decision 4): a listing failure is a problem naming the provider's
+// purposes, unless that provider's chain entry is itself a lookup failure;
+// no server text reaches any line.
+func TestBootstrapListingFailure(t *testing.T) {
+	spacingEnv(t)
+	t.Run("summarize-only provider", func(t *testing.T) {
+		for _, verbose := range []bool{false, true} {
+			m := newMock857(t, "agent-model")
+			bad, hits := markerServer(t)
+			args := viewArgs(bootstrapMarkerCfg(t, m.URL, bad.URL), t.TempDir())
+			if verbose {
+				args = append(args, "-v")
+			}
+			_, stderr, err := runView(t, "", noHooks, args...)
+			if err != nil {
+				t.Fatalf("run: %v\n%s", err, stderr)
+			}
+			if hits.Load() == 0 {
+				t.Fatal("the summarize provider was never listed")
+			}
+			att := flat(attentionOf(stderr))
+			for _, want := range []string{"sum answered the model list (GET /v1/models) request for its model list with HTTP 500",
+				"Requests for summaries may fail.", "Fix: check that sum is running at http://127.0.0.1:"} {
+				if !strings.Contains(att, want) {
+					t.Errorf("v=%v: needs attention lacks %q:\n%s", verbose, want, stderr)
+				}
+			}
+			if strings.Contains(stderr, "MARKBODY") || strings.Contains(stderr, "MARKREASON") || strings.Contains(stderr, "providerbootstrap") {
+				t.Errorf("v=%v: server text or the legacy line reached stderr:\n%s", verbose, stderr)
+			}
+		}
+	})
+	t.Run("agent-chain provider", func(t *testing.T) {
+		bad, _ := markerServer(t)
+		for _, verbose := range []bool{false, true} {
+			stderr := markedRun(t, bad.URL, verbose)
+			att := flat(attentionOf(stderr))
+			if strings.Count(att, "bad answered the model list") != 1 || strings.Contains(att, "for its model list") {
+				t.Errorf("v=%v: want the chain's entry alone for provider bad:\n%s", verbose, stderr)
+			}
+			if got := strings.Contains(detailsOf(stderr), "bootstrap: bad: model list (GET /v1/models) at http://127.0.0.1:"); got != verbose {
+				t.Errorf("v=%v: bootstrap detail present = %v:\n%s", verbose, got, stderr)
+			}
+			if strings.Contains(stderr, "MARKBODY") || strings.Contains(stderr, "MARKREASON") || strings.Contains(stderr, "providerbootstrap") {
+				t.Errorf("v=%v: server text or the legacy line reached stderr:\n%s", verbose, stderr)
+			}
+		}
+	})
+}
+
+// Dispatch chains count as chains (#857 Decision 4): a -dispatch-role
+// provider whose failed check is a lookup failure is main's entry, not a
+// second, flushed one.
+func TestBootstrapListingDispatchChain(t *testing.T) {
+	m := newMock857(t, "agent-model")
+	bad, _ := markerServer(t)
+	cfg := cfg857(t, prov857("local", m.URL)+","+prov857("dsp", bad.URL),
+		model857("agent", "agent-model", "local", full857)+","+model857("analysis", "dispatch-model", "dsp", full857),
+		`"agent":"agent","analysis":"analysis"`)
+	exit, _, stderr := runMainOutputs(t, viewArgs(cfg, t.TempDir(), "-dispatch", "-dispatch-role", "analysis")...)
+	_, fatal, ok := strings.Cut(stderr, "golem: the dispatch chain failed its tool-capability check")
+	if exit != 1 || !ok || !strings.Contains(flat(fatal), "dsp answered the model list (GET /v1/models) request for dsp/dispatch-model with HTTP 500") ||
+		strings.Contains(stderr, "for its model list") || strings.Contains(stderr, "MARK") {
+		t.Errorf("exit %d; want main's dispatch entry alone:\n%s", exit, stderr)
+	}
+}
+
+// C4: a provider that could not be registered is a problem naming its entry;
+// its cause shows only as safe detail. A destination denial is never a
+// warning: providerbootstrap returns it as an error
+// (TestNewGatedDenialIsFatalWithZeroRequests), and a startup denial stays
+// main's fatal line with no provider problem.
+func TestBootstrapRegisterAndDenial(t *testing.T) {
+	warns := []error{&providerbootstrap.ProviderWarning{Provider: "p x", Op: "register", Err: errors.New("MARK duplicate")}}
+	problems, details := bootstrapProblems(warns, nil, func(string) []string { return nil }, nil, repairFacts{configPath: "~/m.json", loaded: true})
+	const want = `"p x" could not be set up | Requests routed to p x fail. | check "p x"'s entry in ~/m.json`
+	if len(problems) != 1 || problemText(problems[0]) != want || problems[0].detail != "" || len(details) != 0 {
+		t.Errorf("problems %+v, details %q; want %q", problems, details, want)
+	}
+	cfg := cfg857(t, prov857("opencode", "https://opencode.invalid/zen/go"), model857("agent", "remote-model", "opencode", full857), `"agent":"agent"`)
+	exit, _, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe")...)
+	if exit != 2 || !strings.Contains(stderr, "not admitted") || attentionOf(stderr) != "" {
+		t.Errorf("exit %d; want 2 and the denial alone:\n%s", exit, stderr)
+	}
+}
+
+// Review Focus 3: problems recorded before a setup step fails print once, in
+// the failure flush, before main's fatal line.
+func TestEarlyFailureFlushesRecordedProblems(t *testing.T) {
+	t.Run("bootstrap listing, then a failed chain check", func(t *testing.T) {
+		m := newMock857(t, "agent-model")
+		m.probe = func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "MARKBODY", http.StatusInternalServerError)
+		}
+		bad, _ := markerServer(t)
+		cfg := cfg857(t, prov857("local", m.URL)+","+prov857("sum", bad.URL),
+			model857("agent", "agent-model", "local", "")+","+model857("summ", "sum-model", "sum", ""),
+			`"agent":"agent","summarize":"summ"`)
+		args := dropFlags(viewArgs(cfg, t.TempDir()), "-no-cap-probe")
+		exit, _, stderr := runMainEnv(t, nil, args...)
+		if exit != 1 {
+			t.Fatalf("exit = %d, want 1:\n%s", exit, stderr)
+		}
+		headline := "sum answered the model list (GET /v1/models) request for its model list with HTTP 500"
+		flushed, fatal, ok := strings.Cut(stderr, "golem: the agent chain failed its tool-capability check")
+		if !ok || strings.Count(flat(flushed), headline) != 1 || strings.Contains(fatal, "sum answered") {
+			t.Errorf("the bootstrap problem is not flushed once before the fatal line:\n%s", stderr)
+		}
+		for _, marker := range []string{"MARKBODY", "MARKREASON", "providerbootstrap"} {
+			if strings.Contains(stderr, marker) {
+				t.Errorf("stderr carries %q:\n%s", marker, stderr)
+			}
+		}
+	})
+	// The failed check's own lookup entry is the one entry: the flush does
+	// not repeat the same provider's listing failure (Decision 4).
+	t.Run("the failed check is the listing", func(t *testing.T) {
+		bad, _ := markerServer(t)
+		cfg := cfg857(t, prov857("bad", bad.URL), model857("agent", "agent-model", "bad", full857), `"agent":"agent"`)
+		exit, _, stderr := runMainOutputs(t, viewArgs(cfg, t.TempDir())...)
+		_, fatal, ok := strings.Cut(stderr, "golem: the agent chain failed its tool-capability check")
+		if exit != 1 || !ok || !strings.Contains(flat(fatal), "bad answered the model list (GET /v1/models) request for bad/agent-model") ||
+			strings.Contains(stderr, "for its model list") {
+			t.Errorf("exit %d; want main's entry alone:\n%s", exit, stderr)
+		}
+	})
+}

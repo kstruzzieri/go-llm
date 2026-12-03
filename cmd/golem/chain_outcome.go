@@ -486,13 +486,11 @@ func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, run r
 }
 
 // preflightOutcomeError is the outermost wrapper of every preflight error. It
-// keeps Error and Unwrap byte-identical and carries the outcomes and the
-// backend warnings folded into the message. The repair facts and the style
-// are the renderer's arguments, never the error's.
+// keeps Error and Unwrap byte-identical and carries the outcomes. The repair
+// facts and the style are the renderer's arguments, never the error's.
 type preflightOutcomeError struct {
 	err      error
 	outcomes []chainOutcome
-	legacy   []string // backend warnings folded into the fatal message
 }
 
 func (e *preflightOutcomeError) Error() string { return e.err.Error() }

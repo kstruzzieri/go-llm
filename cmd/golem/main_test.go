@@ -323,8 +323,9 @@ func openTestTerminal(t *testing.T) *os.File {
 // #857: the warnings stay in the batch; the no-index line is a start -v
 // detail, the recommendation notice a live one, and the workspace a golem row.
 func TestStartupNotices(t *testing.T) {
+	// Bootstrap warnings are problems or details (#857 C4-C6,
+	// TestBootstrapListingFailure), never batch lines.
 	info := startupInfo{
-		bootstrapWarns:  []error{errors.New("provider lab: refresh models failed")},
 		preflightWarns:  []string{`agent fallback "ollama/m1" is not tool-capable (chat|stream|tool_call)`},
 		retrieveOmitted: true,
 	}
@@ -334,7 +335,7 @@ func TestStartupNotices(t *testing.T) {
 		lines []string
 		want  []string
 	}{
-		{"batch", startupNotices(info), []string{"warning: provider lab: refresh models failed", "ollama/m1"}},
+		{"batch", startupNotices(info), []string{"ollama/m1"}},
 		{"start details", startupStartDetails(info), []string{"retrieve unavailable: no RAG index configured; using file/search tools"}},
 		{"live details", liveDetails(sess, false), []string{"no defaults.agent configured; using model recommendation"}},
 		{"workspace row", []string{partsText(workspaceParts("/abs/root", "new session"))}, []string{"/abs/root  (new session)"}},
@@ -2482,8 +2483,7 @@ func TestAgentflowEnvValidationKeepsModeExitCodes(t *testing.T) {
 // which may come from an untrusted checkout; none reaches the terminal raw.
 func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
 	got := startupNotices(startupInfo{
-		bootstrapWarns: []error{errors.New("first line\nsecond line")},
-		preflightWarns: []string{"cache at /r\x1b]0;owned\x07"},
+		preflightWarns: []string{"first line\nsecond line", "cache at /r\x1b]0;owned\x07"},
 	})
 	if len(got) != 2 {
 		t.Fatalf("startup notices = %q, want the two lines", got)
@@ -2750,15 +2750,16 @@ func TestGoalBaseURLProbeAllEndpoint(t *testing.T) {
 	}
 }
 
-// TestFatalPreflightKeepsLegacyWarnings pins a backend warning folded into a
-// fatal preflight: today's "golem: <warning>" line, then the summary.
-func TestFatalPreflightKeepsLegacyWarnings(t *testing.T) {
+// TestFatalPreflightFlushesBackendProblem: a backend warning folded into a
+// fatal preflight's error (machine text) is a problem in the failure flush,
+// before main's summary, and never a "golem: <warning>" line (#857 C1).
+func TestFatalPreflightFlushesBackendProblem(t *testing.T) {
 	cfg := recommend857(t)
 	_, _, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-base-url", "http://127.0.0.1:1", "-output-format", "json")...)
-	want := "golem: -base-url ignored: no openai-compat agent provider to apply it to (no applicable agent route, unresolvable, or primary model's provider is not openai-compat)\n" +
-		"golem: no recommended model could be confirmed to call tools\n   Golem does not start."
-	if !strings.Contains(stderr, want) {
-		t.Errorf("stderr =\n%s\nwant it to contain\n%s", stderr, want)
+	flushed, fatal, ok := strings.Cut(stderr, "golem: no recommended model could be confirmed to call tools\n   Golem does not start.")
+	want := "golem: 1 needs attention 1 -base-url was ignored: the active primary is not an openai-compat agent provider"
+	if !ok || !strings.Contains(flat(flushed), want) || strings.Contains(stderr, "-base-url ignored:") || strings.Contains(fatal, "-base-url") {
+		t.Errorf("stderr =\n%s\nwant the flush to hold %q before the summary, and no legacy line", stderr, want)
 	}
 }
 
