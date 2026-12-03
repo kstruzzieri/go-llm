@@ -7,15 +7,24 @@ import (
 	"testing"
 )
 
+// Literals below were printed by the pre-change fmt.Errorf("%w: %s", ...) code.
+const (
+	wantTwoCauses = "router: no viable candidate for request: chain entry \"p/m\": context deadline exceeded\n500 Internal Server Error"
+	wantNilCause  = "router: no viable candidate for request: %!s(<nil>)"
+)
+
+func exhaustionFixture() (status *HTTPStatusError, causes []error, timeout error) {
+	timeout = fmt.Errorf("chain entry %q: %w", "p/m", context.DeadlineExceeded)
+	status = &HTTPStatusError{StatusCode: 500, Status: "500 Internal Server Error"}
+	return status, []error{timeout, status}, timeout
+}
+
 func TestChainExhaustionBytesAndTypes(t *testing.T) {
-	timeout := fmt.Errorf("chain entry %q: %w", "p/m", context.DeadlineExceeded)
-	status := &HTTPStatusError{StatusCode: 500, Status: "500 Internal Server Error"}
+	_, causes, timeout := exhaustionFixture()
 	r := &Router{}
-	lookups := []error{timeout, status}
-	err := r.classifyChainExhaustion(false, 0, 0, lookups)
-	want := fmt.Errorf("%w: %s", ErrNoViableCandidate, errors.Join(lookups...)).Error()
-	if err.Error() != want {
-		t.Errorf("Error() = %q, want %q", err.Error(), want)
+	err := r.classifyChainExhaustion(false, 0, 0, causes)
+	if err.Error() != wantTwoCauses {
+		t.Errorf("Error() = %q, want %q", err.Error(), wantTwoCauses)
 	}
 	if !errors.Is(err, ErrNoViableCandidate) {
 		t.Error("not ErrNoViableCandidate")
@@ -33,19 +42,44 @@ func TestChainExhaustionBytesAndTypes(t *testing.T) {
 	if wrapped == err || !errors.As(wrapped, &ce) {
 		t.Fatalf("wrapped = %v, errors.As to *ChainExhaustedError failed", wrapped)
 	}
-	causes := ce.Causes()
-	if len(causes) != 2 || causes[0] != timeout {
-		t.Fatalf("causes = %v", causes)
+	got := ce.Causes()
+	if len(got) != 2 || got[0] != timeout {
+		t.Fatalf("causes = %v", got)
 	}
-	if !errors.As(causes[1], &hs) || hs.HTTPStatusCode() != 500 {
+	if !errors.As(got[1], &hs) || hs.HTTPStatusCode() != 500 {
 		t.Error("httpStatuser not reachable through Causes()")
 	}
-	// The all-nil edge keeps today's bytes.
-	nilErr := r.classifyChainExhaustion(false, 0, 0, []error{nil})
-	if w := fmt.Errorf("%w: %s", ErrNoViableCandidate, errors.Join([]error{nil}...)).Error(); nilErr.Error() != w {
-		t.Errorf("nil edge %q, want %q", nilErr.Error(), w)
+	if nilErr := r.classifyChainExhaustion(false, 0, 0, []error{nil}); nilErr.Error() != wantNilCause {
+		t.Errorf("nil edge %q, want %q", nilErr.Error(), wantNilCause)
 	}
 	if got := r.classifyChainExhaustion(false, 0, 0, nil); got != ErrNoViableCandidate {
 		t.Errorf("no lookups = %v", got)
+	}
+}
+
+func TestJoinNoViableCandidateIsChainExhaustedError(t *testing.T) {
+	_, diags, _ := exhaustionFixture()
+	err := joinNoViableCandidate(diags)
+	if err.Error() != wantTwoCauses {
+		t.Errorf("Error() = %q, want %q", err.Error(), wantTwoCauses)
+	}
+	if !errors.Is(err, ErrNoViableCandidate) || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Is: NoViable=%v Deadline=%v, want true, false", errors.Is(err, ErrNoViableCandidate), errors.Is(err, context.DeadlineExceeded))
+	}
+	var ce *ChainExhaustedError
+	if !errors.As(err, &ce) || len(ce.Causes()) != 2 {
+		t.Errorf("errors.As to *ChainExhaustedError failed: %v", err)
+	}
+	if got := joinNoViableCandidate(nil); got != ErrNoViableCandidate {
+		t.Errorf("no diags = %v, want ErrNoViableCandidate", got)
+	}
+}
+
+func TestNewChainExhaustedErrorEmpty(t *testing.T) {
+	if got := NewChainExhaustedError(nil); got != ErrNoViableCandidate {
+		t.Errorf("nil causes = %v", got)
+	}
+	if got := NewChainExhaustedError([]error{}); got != ErrNoViableCandidate {
+		t.Errorf("empty causes = %v", got)
 	}
 }

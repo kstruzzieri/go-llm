@@ -2,7 +2,6 @@ package pathguard
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -75,8 +74,21 @@ func TestValidateOutsideRejectsCaseAliasOfRoot(t *testing.T) {
 	if err != nil || !os.SameFile(rootInfo, aliasInfo) {
 		t.Skip("filesystem is case-sensitive; alias does not resolve to root")
 	}
-	if err := ValidateOutside(filepath.Join(alias, "golem", "sessions.db"), root); err == nil {
-		t.Fatal("want case-variant path into root rejected")
+	err = ValidateOutside(filepath.Join(alias, "golem", "sessions.db"), root)
+	if !errors.Is(err, ErrInsideRoot) {
+		t.Fatalf("case-variant path into root: err = %v, want ErrInsideRoot", err)
+	}
+	// Whichever check caught it, the text is one of the two inside-root messages.
+	resolvedAlias, rerr := filepath.EvalSymlinks(alias)
+	resolvedRoot, rerr2 := filepath.EvalSymlinks(root)
+	if rerr != nil || rerr2 != nil {
+		t.Fatalf("resolve: %v, %v", rerr, rerr2)
+	}
+	path := filepath.Join(resolvedAlias, "golem", "sessions.db")
+	lexical := `pathguard: data path "` + path + `" must be outside root "` + resolvedRoot + `"`
+	identity := `pathguard: data path "` + path + `" resolves inside root "` + resolvedRoot + `"`
+	if got := err.Error(); got != lexical && got != identity {
+		t.Errorf("Error() = %q, want %q or %q", got, lexical, identity)
 	}
 }
 
@@ -106,7 +118,7 @@ func TestValidateOutsideInsideIsErrInsideRoot(t *testing.T) {
 	if !errors.Is(err, ErrInsideRoot) {
 		t.Fatalf("inside: %v", err)
 	}
-	if want := fmt.Sprintf("pathguard: data path %q must be outside root %q", inside, resolvedRoot); err.Error() != want {
+	if want := `pathguard: data path "` + inside + `" must be outside root "` + resolvedRoot + `"`; err.Error() != want {
 		t.Errorf("Error() = %q, want %q", err.Error(), want)
 	}
 	link := filepath.Join(base, "link")

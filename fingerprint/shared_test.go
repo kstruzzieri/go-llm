@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/memory"
 )
 
@@ -462,6 +462,9 @@ func TestOpenSharedStore_DamagedStoreWarns(t *testing.T) {
 	if !strings.HasPrefix(s.Warning(), sentence) || !strings.Contains(s.Warning(), "malformed") {
 		t.Fatalf("warning %q, want %q and the error", s.Warning(), sentence)
 	}
+	if s.Cause() == nil || !strings.Contains(s.Cause().Error(), "malformed") || s.Warning() != sentence+s.Cause().Error() {
+		t.Fatalf("Cause() = %v, want the prune error behind %q", s.Cause(), s.Warning())
+	}
 }
 
 func TestOpenSharedStore_BusyPruneStaysSilent(t *testing.T) {
@@ -492,6 +495,9 @@ func TestOpenSharedStore_BusyPruneStaysSilent(t *testing.T) {
 	s = openShared(t, xdg(base), root)
 	if s.Status() != StoreFile || s.Warning() != "" {
 		t.Fatalf("status %q warning %q, want file and none", s.Status(), s.Warning())
+	}
+	if s.Cause() != nil {
+		t.Fatalf("busy prune Cause() = %v, want nil", s.Cause())
 	}
 	rows, err := s.Log().EvidenceRows(ctx, evEndpoint, evModel)
 	if err != nil || len(rows) != 2 {

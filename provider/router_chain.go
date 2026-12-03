@@ -433,9 +433,13 @@ type ChainExhaustedError struct {
 }
 
 // NewChainExhaustedError builds the error for the given lookup errors, in chain
-// order. Its text is what fmt.Errorf("%w: %s", ErrNoViableCandidate,
+// order. causes must be non-empty: with none it returns ErrNoViableCandidate
+// itself. Its text is what fmt.Errorf("%w: %s", ErrNoViableCandidate,
 // errors.Join(causes...)) prints, including when every cause is nil.
-func NewChainExhaustedError(causes []error) *ChainExhaustedError {
+func NewChainExhaustedError(causes []error) error {
+	if len(causes) == 0 {
+		return ErrNoViableCandidate
+	}
 	return &ChainExhaustedError{
 		text:   fmt.Errorf("%w: %s", ErrNoViableCandidate, errors.Join(causes...)).Error(),
 		causes: slices.Clone(causes),
