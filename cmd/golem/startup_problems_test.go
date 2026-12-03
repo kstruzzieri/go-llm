@@ -920,18 +920,20 @@ func TestDBFlagValueNeverPrinted(t *testing.T) {
 	if err := os.Mkdir(folder, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	uri := "file:" + filepath.ToSlash(folder)
+	// A URI path starts with a slash on every OS (/C:/... on Windows).
+	uriPath := func(p string) string { return "/" + strings.TrimPrefix(filepath.ToSlash(p), "/") }
+	uri := "file:" + uriPath(folder)
 	for _, tc := range []struct {
 		name, flag, value, entry string
 	}{
-		{"feedback rejected", "-feedback-db", "file://user:" + secret + "@localhost" + filepath.ToSlash(filepath.Join(dir, "f.db")),
+		{"feedback rejected", "-feedback-db", "file://user:" + secret + "@localhost" + uriPath(filepath.Join(dir, "f.db")),
 			"behavioral feedback is off: -feedback-db could not be used Golem works without feedback ranking. Fix: check -feedback-db, or drop -feedback"},
 		{"feedback open fails", "-feedback-db", uri + "?cache=private&" + secret,
 			"behavioral feedback is off: " + folder + " could not be opened Golem works without feedback ranking. Fix: check " + folder + ", or drop -feedback"},
-		{"rag-db rejected", "-rag-db", "file://user:" + secret + "@localhost" + filepath.ToSlash(filepath.Join(dir, "r.db")),
+		{"rag-db rejected", "-rag-db", "file://user:" + secret + "@localhost" + uriPath(filepath.Join(dir, "r.db")),
 			"retrieval is off: -rag-db could not be opened"},
 		{"rag-db open fails", "-rag-db", uri + "?cache=private&" + secret,
-			"retrieval is off: -rag-db " + folder + " could not be opened"},
+			"retrieval is off: -rag-db " + partsText([]textPart{field(folder)}) + " could not be opened"},
 	} {
 		for _, verbose := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s verbose=%v", tc.name, verbose), func(t *testing.T) {

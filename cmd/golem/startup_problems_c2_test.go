@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -85,6 +87,8 @@ func TestRetrieveStartupStages(t *testing.T) {
 	autoFix := "rebuild it with golem index -full"
 	checkFix := func(p string) string { return "check " + p + ", or drop -rag-db" }
 	opened := func(p string) string { return "retrieval is off: -rag-db " + p + " could not be opened" }
+	// The entry names the path as field shows it (quoted when it holds a
+	// backslash or a space, as a Windows path does).
 	for _, tc := range []struct {
 		name  string
 		setup func(t *testing.T) (*config.Config, retrieveOpts)
@@ -157,9 +161,14 @@ func TestRetrieveStartupStages(t *testing.T) {
 				t.Fatalf("issue = %+v, want kind %d at %q", rr.issue, tc.kind, shown)
 			}
 			got := retrieveEntry(t, rr)
-			want := tc.want(shown)
-			if tc.kind == retrieveNotFound { // the stat ran on the value as given
-				want.detail = "stat " + opts.ragDB + ": no such file or directory"
+			want := tc.want(partsText([]textPart{field(shown)}))
+			if tc.kind == retrieveNotFound { // the OS's words for a stat of the value as given
+				_, serr := os.Stat(opts.ragDB)
+				pe := (*fs.PathError)(nil)
+				if !errors.As(serr, &pe) {
+					t.Fatalf("os.Stat(%q) = %v, want a path error", opts.ragDB, serr)
+				}
+				want.detail = pe.Op + " " + pe.Path + ": " + pe.Err.Error()
 			}
 			if got != want {
 				t.Errorf("entry =\n%+v\nwant\n%+v", got, want)
@@ -172,7 +181,7 @@ func TestRetrieveStartupStages(t *testing.T) {
 	t.Run("explicit through run", func(t *testing.T) {
 		configPath, root := writeGroundingRunConfig(t, true)
 		raw := filepath.Join(t.TempDir(), "missing.db")
-		missing := resolvedDisk(t, raw)
+		missing := partsText([]textPart{field(resolvedDisk(t, raw))})
 		_, stderr, err := runView(t, "", noHooks, "-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
 			"-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-no-editor", "-rag-db", raw)
 		if err != nil {
@@ -250,6 +259,9 @@ func TestVectorSpaceRows(t *testing.T) {
 			shown := ""
 			if opts.ragDB != "" {
 				shown = resolvedDisk(t, opts.ragDB) // the file SQLite opens
+			}
+			if shown != "" {
+				shown = partsText([]textPart{field(shown)}) // as the entry shows it
 			}
 			want := tc.want(shown)
 			if want == nil {

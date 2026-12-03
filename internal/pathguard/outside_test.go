@@ -2,8 +2,10 @@ package pathguard
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -85,8 +87,10 @@ func TestValidateOutsideRejectsCaseAliasOfRoot(t *testing.T) {
 		t.Fatalf("resolve: %v, %v", rerr, rerr2)
 	}
 	path := filepath.Join(resolvedAlias, "golem", "sessions.db")
-	lexical := `pathguard: data path "` + path + `" must be outside root "` + resolvedRoot + `"`
-	identity := `pathguard: data path "` + path + `" resolves inside root "` + resolvedRoot + `"`
+	// %q, as ValidateOutside quotes them: a Windows path's backslashes are
+	// escaped.
+	lexical := fmt.Sprintf("pathguard: data path %q must be outside root %q", path, resolvedRoot)
+	identity := fmt.Sprintf("pathguard: data path %q resolves inside root %q", path, resolvedRoot)
 	if got := err.Error(); got != lexical && got != identity {
 		t.Errorf("Error() = %q, want %q or %q", got, lexical, identity)
 	}
@@ -118,7 +122,7 @@ func TestValidateOutsideInsideIsErrInsideRoot(t *testing.T) {
 	if !errors.Is(err, ErrInsideRoot) {
 		t.Fatalf("inside: %v", err)
 	}
-	if want := `pathguard: data path "` + inside + `" must be outside root "` + resolvedRoot + `"`; err.Error() != want {
+	if want := fmt.Sprintf("pathguard: data path %q must be outside root %q", inside, resolvedRoot); err.Error() != want {
 		t.Errorf("Error() = %q, want %q", err.Error(), want)
 	}
 	link := filepath.Join(base, "link")
@@ -129,7 +133,12 @@ func TestValidateOutsideInsideIsErrInsideRoot(t *testing.T) {
 	if !errors.Is(err, ErrInsideRoot) {
 		t.Errorf("symlink inside: %v", err)
 	}
-	// A resolve error is not an inside-root error.
+	// A resolve error is not an inside-root error. The fixture is Unix's
+	// ENOTDIR: Windows reports a path through a file as not found, which
+	// the resolver walks past.
+	if runtime.GOOS == "windows" {
+		return
+	}
 	file := filepath.Join(base, "file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)

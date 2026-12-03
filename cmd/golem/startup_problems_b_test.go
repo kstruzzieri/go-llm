@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -293,6 +294,18 @@ func TestRecipeProblemsReplacedOnReload(t *testing.T) {
 	live.close()
 }
 
+// readDirError is the OS's own "<op> <path>: <errno words>" for reading p
+// as a folder, as safeCause words it, so the expectation holds on every OS.
+func readDirError(t *testing.T, p string) string {
+	t.Helper()
+	_, err := os.ReadDir(p)
+	pe := (*fs.PathError)(nil)
+	if !errors.As(err, &pe) {
+		t.Fatalf("os.ReadDir(%q) = %v, want a path error", p, err)
+	}
+	return pe.Op + " " + pe.Path + ": " + pe.Err.Error()
+}
+
 // B16's repair names the variable os.UserConfigDir reads on each OS: unset,
 // the folder cannot be found; set to an absolute path, it can.
 func TestRecipeLocationFixNamesWhatResolutionReads(t *testing.T) {
@@ -366,7 +379,7 @@ func TestRecipesLocationUnavailable(t *testing.T) {
 			if got := flat(attentionOf(stderr)); !strings.Contains(got, want) {
 				t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
 			}
-			if detail := strings.Contains(flat(stderr), flat("Detail: open "+file+": not a directory")); detail != verbose {
+			if detail := strings.Contains(flat(stderr), flat("Detail: "+readDirError(t, file))); detail != verbose {
 				t.Errorf("-v=%t: Detail shown = %t:\n%s", verbose, detail, stderr)
 			}
 		}
@@ -378,6 +391,9 @@ func TestRecipesLocationUnavailable(t *testing.T) {
 func TestRecipeUnreadableIsNotInvalid(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores file permissions")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("a zero mode does not make a file unreadable on Windows")
 	}
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
