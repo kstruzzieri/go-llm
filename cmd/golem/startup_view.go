@@ -197,6 +197,8 @@ type startupView struct {
 	chain, dispatch []chainOutcome
 	// collisions are the startup recipes named like built-in commands.
 	collisions []recipeCollision
+	// stores are the store failures addStore recorded, by entry.
+	stores []storeGroup
 }
 
 // attention is every startup problem, in attentionOrder's order.
@@ -238,16 +240,6 @@ func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, ch
 // recommendation skipped are never problems (Task 3's ruling).
 func configuredOutcomes(outs []chainOutcome) []chainOutcome {
 	return slices.DeleteFunc(slices.Clone(outs), func(o chainOutcome) bool { return o.chain == chainRecommend })
-}
-
-// editUnavailableProblem is /edit with no data directory to keep its drafts.
-func editUnavailableProblem() attentionEntry {
-	return attentionEntry{
-		headline:    parts("/edit is unavailable"),
-		reason:      "golem could not find its data directory.",
-		consequence: "Golem works; /edit does not.",
-		fix:         parts("set HOME or XDG_DATA_HOME to an absolute path, then restart golem"),
-	}
 }
 
 // needAttention is the count title: "1 needs attention", "N need attention".

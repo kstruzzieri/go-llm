@@ -165,11 +165,11 @@ func openSession(ctx context.Context, dbPath, id string) (*session, sessionInfo,
 	store, err := conversation.NewStore(ctx, db) // runs migrations (may create -wal/-shm)
 	if err != nil {
 		_ = db.Close()
-		return nil, sessionInfo{}, fmt.Errorf("golem: init session store: %w", err)
+		return nil, sessionInfo{}, &storeStageError{stage: storeSchema, err: fmt.Errorf("golem: init session store: %w", err)}
 	}
 	if err := chmodDBFiles(disk); err != nil {
 		_ = db.Close()
-		return nil, sessionInfo{}, err
+		return nil, sessionInfo{}, &storeStageError{stage: storeSecure, err: err}
 	}
 
 	s := &session{db: db, dbPath: disk, store: store, id: id}

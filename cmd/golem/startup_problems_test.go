@@ -1,10 +1,18 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/kstruzzieri/go-llm/fingerprint"
 )
 
 // These cover the ignored-flag problems (#857 PR 3, rows A1-A10): each names
@@ -325,4 +333,337 @@ func TestIgnoredFlagsHeadlessStderr(t *testing.T) {
 	if strings.Contains(string(stderr), "warning: one-shot:") {
 		t.Errorf("stderr carries the old line:\n%s", stderr)
 	}
+}
+
+// These cover the store problems (#857 PR 3, rows B1-B11): a failed local
+// store is one entry with a working repair, grouped only with failures that
+// share its resource and its repair, and no raw error reaches the line.
+
+// storeArgs is a trusted REPL run with sessions, memory, agent memory,
+// feedback and retrieval on (no index, so the auto index only resolves its
+// path) and the capability store opened; extra flags follow.
+func storeArgs(cfg, root string, extra ...string) []string {
+	return dropFlags(viewArgs(cfg, root, append([]string{"-profile", "trusted", "-agent-memory", "-feedback"}, extra...)...),
+		"-no-session", "-no-memory", "-no-cap-probe", "-no-rag")
+}
+
+// storeHooks runs past the transition with no auto-index job and recipes
+// from an empty folder, so no recipe problem depends on the test's HOME.
+func storeHooks(t *testing.T) runHooks {
+	dir := t.TempDir()
+	return runHooks{startAutoIndex: noHooks.startAutoIndex, afterSessionReady: func(s *replSession) error {
+		s.commandsDir = dir
+		return nil
+	}}
+}
+
+// noRawStoreLines fails when stderr carries an old store line or a raw
+// data-directory or path-guard error.
+func noRawStoreLines(t *testing.T, stderr string) {
+	t.Helper()
+	for _, old := range []string{"disabled:", "cannot locate", "pathguard:", "fingerprint cache", "degraded to in-memory"} {
+		if strings.Contains(stderr, old) {
+			t.Errorf("stderr carries %q:\n%s", old, stderr)
+		}
+	}
+}
+
+// B1: with no data directory every store that tried is one entry, the
+// capability store a sentence in it, never a member that is "off".
+func TestNoDataDirOneEntry(t *testing.T) {
+	for _, verbose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v=%t", verbose), func(t *testing.T) {
+			spacingEnv(t)
+			t.Setenv("HOME", "")
+			t.Setenv("XDG_DATA_HOME", "")
+			cfg, _ := spacingConfig(t)
+			args := storeArgs(cfg, t.TempDir())
+			if verbose {
+				args = append(args, "-v")
+			}
+			_, stderr, err := runView(t, "", storeHooks(t), args...)
+			if err != nil {
+				t.Fatalf("run: %v\n%s", err, stderr)
+			}
+			want := flat("1  golem could not find its data directory " +
+				"Off: saved sessions, memory, agent memory, behavioral feedback, the automatic workspace index and /edit drafts. " +
+				"Capability check results last for this run only. Golem works without them. " +
+				"Fix: set HOME or XDG_DATA_HOME to an absolute path, then restart golem")
+			if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
+				t.Errorf("needs attention:\n%s\nwant the entry\n%s", attentionOf(stderr), want)
+			}
+			if strings.Contains(stderr, "Detail:") {
+				t.Errorf("a data-directory entry has a detail:\n%s", stderr)
+			}
+			noRawStoreLines(t, stderr)
+		})
+	}
+}
+
+// B2b: a store file that resolves inside the workspace, while the data
+// directory does not, is that store's own entry, never the data-directory
+// group.
+func TestSymlinkedStoreFileIsItsOwnEntry(t *testing.T) {
+	spacingEnv(t)
+	cfg, _ := spacingConfig(t)
+	root := t.TempDir()
+	target := filepath.Join(root, "sessions-here.db")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(os.Getenv("XDG_DATA_HOME"), "golem")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "sessions.db")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	_, stderr, err := runView(t, "", storeHooks(t), dropFlags(viewArgs(cfg, root, "-input-ceiling", "4096"), "-no-session", "-no-memory")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	want := entryFlat("1  saved sessions are off: "+link+" resolves inside this workspace", "Golem works; this session is not saved.",
+		"move "+link+" outside the workspace, then restart golem")
+	if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
+		t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+	}
+	if strings.Contains(stderr, "data directory is inside") {
+		t.Errorf("one store file joined the data-directory group:\n%s", stderr)
+	}
+	noRawStoreLines(t, stderr)
+}
+
+// B5: a memories.db that is not a database fails both features that share
+// it, in one entry naming both.
+func TestMemoriesDBOneEntryBothFeatures(t *testing.T) {
+	spacingEnv(t)
+	cfg, _ := spacingConfig(t)
+	dir := filepath.Join(os.Getenv("XDG_DATA_HOME"), "golem")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(dir, "memories.db")
+	if err := os.WriteFile(db, []byte(strings.Repeat("not a database ", 512)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, err := runView(t, "", storeHooks(t), dropFlags(viewArgs(cfg, t.TempDir(), "-agent-memory", "-input-ceiling", "4096", "-v"), "-no-session", "-no-memory")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	block := attentionOf(stderr)
+	if !strings.HasPrefix(block, "── 1 needs attention") || !strings.Contains(flat(block), flat("1  memory and agent memory are off: "+db)) ||
+		!strings.Contains(flat(block), flat("/remember and memory_search are unavailable. Golem works without agent memory. Fix: check that "+dir+" is writable, then restart golem")) {
+		t.Errorf("needs attention:\n%s", stderr)
+	}
+	// A SQLite failure has no safe text: no Detail line, even under -v.
+	if strings.Contains(block, "Detail:") {
+		t.Errorf("a SQLite failure has a detail:\n%s", block)
+	}
+	noRawStoreLines(t, stderr)
+}
+
+// B4: an invalid -session value is its own problem, the value escaped; the
+// repair keeps the session flag's purpose (-fresh), never "drop -session".
+func TestInvalidSessionIDProblem(t *testing.T) {
+	spacingEnv(t)
+	cfg, _ := spacingConfig(t)
+	_, stderr, err := runView(t, "", storeHooks(t), dropFlags(viewArgs(cfg, t.TempDir(), "-session", "bad\u202eid"), "-no-session")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	want := entryFlat(`1  -session "bad\u202eid" is not a valid session id`, "Golem works; this session is not saved.",
+		"fix the -session value (a printed id, or a name using A-Z a-z 0-9 . _ -), or pass -fresh for a new session")
+	if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
+		t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+	}
+	if strings.Contains(stderr, "\u202e") || strings.Contains(stderr, "drop -session") || strings.Contains(stderr, "invalid -session") {
+		t.Errorf("a raw value, the old line or a drop repair printed:\n%s", stderr)
+	}
+}
+
+// B7: working notes point at the saved-sessions problem, which is now an
+// entry above them, not a stderr line.
+func TestWorkingNotesPointsAtSession(t *testing.T) {
+	spacingEnv(t)
+	brokenSessionStore(t)
+	cfg, _ := spacingConfig(t)
+	_, stderr, err := runView(t, "", storeHooks(t), dropFlags(viewArgs(cfg, t.TempDir(), "-agent-memory", "-input-ceiling", "4096"), "-no-session", "-no-memory")...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	session := filepath.Join(os.Getenv("XDG_DATA_HOME"), "golem", "sessions.db")
+	block := flat(attentionOf(stderr))
+	for _, want := range []string{
+		"── 2 need attention",
+		entryFlat("1  saved sessions are off: "+session+" could not be opened", "Golem works; this session is not saved.",
+			"check that "+filepath.Dir(session)+" is writable, or pass -no-session"),
+		entryFlat("2  "+notesProblem, "Golem works without working notes.", "fix the saved-sessions problem above, or drop -agent-memory"),
+	} {
+		if !strings.Contains(block, flat(want)) {
+			t.Errorf("needs attention lacks %q:\n%s", want, stderr)
+		}
+	}
+	noRawStoreLines(t, stderr)
+}
+
+// K2: a store failure's Detail is the OS file error only (op, path, errno
+// words), shown under -v and in /status, never by default.
+func TestStoreDetailIsPathErrorOnly(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	spacingEnv(t)
+	cfg, _ := spacingConfig(t)
+	dir := filepath.Join(os.Getenv("XDG_DATA_HOME"), "golem")
+	if err := os.MkdirAll(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	session := filepath.Join(dir, "sessions.db")
+	// The OS error names the file SQLite opens: the resolved path.
+	disk, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := flat("Detail: open " + filepath.Join(disk, "sessions.db") + ": permission denied")
+	args := dropFlags(viewArgs(cfg, t.TempDir(), "-input-ceiling", "4096"), "-no-session")
+	for _, tc := range []struct {
+		name       string
+		extra      []string
+		input      string
+		wantDetail bool
+	}{
+		{"default", nil, "", false},
+		{"-v", []string{"-v"}, "", true},
+		{"/status", nil, "/status\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, err := runView(t, tc.input, storeHooks(t), append(slices.Clone(args), tc.extra...)...)
+			if err != nil {
+				t.Fatalf("run: %v\n%s", err, stderr)
+			}
+			startup := flat(attentionOf(stderr))
+			if !strings.Contains(startup, flat("1  saved sessions are off: "+session+" could not be opened")) {
+				t.Fatalf("no session entry:\n%s", stderr)
+			}
+			got := startup
+			if tc.input != "" {
+				got = flat(attentionOf(stdout))
+			}
+			if strings.Contains(got, detail) != tc.wantDetail || strings.Contains(startup, "Detail:") != (tc.wantDetail && tc.input == "") {
+				t.Errorf("Detail %q shown = %t, want %t\nstderr:\n%s\nstdout:\n%s", detail, strings.Contains(got, detail), tc.wantDetail, stderr, stdout)
+			}
+			noRawStoreLines(t, stderr)
+		})
+	}
+}
+
+// B9-B11: each capability-store disposition says its consequence once, in
+// its own entry, through run and through golem models.
+func TestCapStoreDispositions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data", "golem", "fingerprints.db")
+	getenv := func(k string) string {
+		if k == "XDG_DATA_HOME" {
+			return filepath.Dir(filepath.Dir(path))
+		}
+		return ""
+	}
+	denied := &fs.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+	dir := filepath.Dir(path)
+	for _, tc := range []struct {
+		name   string
+		status fingerprint.StoreStatus
+		cause  error
+		disp   capStoreDisposition
+		want   string
+		detail string
+	}{
+		{"memory-only", fingerprint.StoreMemoryOnly, denied, capStoreMemoryOnly,
+			entryFlat("capability check results last for this run only: "+path+" could not be opened", "Check results are not kept after this run.",
+				"check that "+dir+" is writable, then restart golem"), "open " + path + ": permission denied"},
+		{"disabled", fingerprint.StoreDisabled, denied, capStoreDisabled,
+			entryFlat("capability checks are not saved: "+path+" could not be opened", "Golem relies on declared capabilities.",
+				"check that "+dir+" is writable, then restart golem"), "open " + path + ": permission denied"},
+		{"prune-only", fingerprint.StoreFile, errors.New("database disk image is malformed"), capStorePruneOnly,
+			entryFlat("the capability store "+path+" could not be pruned and may be damaged", "Golem keeps using it.",
+				"if checks misbehave, move "+path+" aside; golem starts a new store"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disp, si := capStoreOutcome(tc.status, tc.cause, getenv, t.TempDir())
+			e := storeEntry([]storeIssue{si})
+			if got := entryFlat(partsText(e.headline), e.consequence, partsText(e.fix)); disp != tc.disp || got != tc.want {
+				t.Errorf("disposition %v, entry %q; want %v, %q", disp, got, tc.disp, tc.want)
+			}
+			if e.detail != tc.detail {
+				t.Errorf("detail = %q, want %q", e.detail, tc.detail)
+			}
+			if strings.Contains(e.reason+e.consequence+partsText(e.headline), " off") {
+				t.Errorf("the capability store is never off: %+v", e)
+			}
+		})
+	}
+	if disp, si := capStoreOutcome(fingerprint.StoreFile, nil, getenv, t.TempDir()); disp != capStoreFile || si != (storeIssue{}) {
+		t.Errorf("a healthy store = %v, %+v; want no issue", disp, si)
+	}
+
+	t.Run("run, memory-only", func(t *testing.T) {
+		spacingEnv(t)
+		cfg, _ := spacingConfig(t)
+		data := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(data, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_DATA_HOME", data)
+		_, stderr, err := runView(t, "", storeHooks(t), viewArgs(cfg, t.TempDir())...)
+		if err != nil {
+			t.Fatalf("run: %v\n%s", err, stderr)
+		}
+		fp := filepath.Join(data, "golem", "fingerprints.db")
+		want := entryFlat("1  capability check results last for this run only: "+fp+" could not be opened", "Check results are not kept after this run.",
+			"check that "+filepath.Dir(fp)+" is writable, then restart golem")
+		if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
+			t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
+		}
+		noRawStoreLines(t, stderr)
+	})
+
+	t.Run("golem models", func(t *testing.T) {
+		srv := newMCServer(t)
+		srv.ids = []string{"mystery"}
+		for _, tc := range []struct {
+			name string
+			disp capStoreDisposition
+			si   storeIssue
+			want string
+		}{
+			{"memory-only", capStoreMemoryOnly, storeIssue{feature: featureCapMemoryOnly, cause: storeOpen, resource: path},
+				"warning: capability check results last for this run only: " + path + " could not be opened"},
+			{"disabled", capStoreDisabled, storeIssue{feature: featureCapDisabled, cause: storeOpen, resource: path},
+				"warning: capability checks are not saved: " + path + " could not be opened"},
+			{"prune-only", capStorePruneOnly, storeIssue{feature: featureCapPrune, cause: storeOpen, resource: path},
+				"warning: the capability store " + path + " could not be pruned and may be damaged"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Only a disabled store is nil: the others open for real.
+				old := openModelsStore
+				openModelsStore = func(ctx context.Context, getenv func(string) string, root string) (*fingerprint.SharedStore, capStoreDisposition, storeIssue) {
+					if tc.disp == capStoreDisabled {
+						return nil, tc.disp, tc.si
+					}
+					s, _, _ := old(ctx, getenv, root)
+					return s, tc.disp, tc.si
+				}
+				t.Cleanup(func() { openModelsStore = old })
+				e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "mystery"))
+				_, stderr := e.mustRun(t, srv, "-probe-all")
+				if !strings.Contains(stderr.String(), tc.want+"\n") || strings.Contains(stderr.String(), "fingerprint cache") {
+					t.Errorf("stderr:\n%s\nwant %q", stderr, tc.want)
+				}
+				if cannot := strings.Contains(stderr.String(), "cannot probe: capability-probe store unavailable; showing cached provenance only"); cannot != (tc.disp == capStoreDisabled) {
+					t.Errorf("cannot-probe line = %t, want %t:\n%s", cannot, tc.disp == capStoreDisabled, stderr)
+				}
+			})
+		}
+	})
 }

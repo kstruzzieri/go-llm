@@ -255,7 +255,7 @@ func TestClassification(t *testing.T) {
 		{name: "agent memory, working notes disabled", args: func(t *testing.T, cfg, root, _ string) []string {
 			brokenSessionStore(t)
 			return dropFlags(viewArgs(cfg, root, "-agent-memory"), "-no-session")
-		}, re: `^1  ` + regexp.QuoteMeta(notesProblem) + `$`, dflt: "attention", verbose: "attention"},
+		}, re: `^2  ` + regexp.QuoteMeta(notesProblem) + `$`, dflt: "attention", verbose: "attention"},
 		{name: "agent memory, working notes disabled, detail", args: func(t *testing.T, cfg, root, _ string) []string {
 			brokenSessionStore(t)
 			return dropFlags(viewArgs(cfg, root, "-agent-memory"), "-no-session")
@@ -696,31 +696,52 @@ func TestLateMountCommandsRow(t *testing.T) {
 	}
 }
 
-// Lines this task does not convert keep printing as "warning: …" in the
-// batch, before the golem section.
-func TestUnconvertedWarnsUnchanged(t *testing.T) {
+// The capability, auto-index and feedback stores, once batch warnings, are
+// problems (#857 PR 3): each its own entry, nothing left in the batch.
+func TestStoreWarnsAreProblems(t *testing.T) {
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
-	// A data directory that is a file: the capability store degrades
-	// (capStoreWarn) and the feedback store cannot open (feedbackWarning).
+	// A data directory that is a file: the capability store degrades and the
+	// feedback store cannot open.
 	data := t.TempDir()
 	if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("XDG_DATA_HOME", data)
-	_, stderr, err := runView(t, "", runHooks{}, dropFlags(viewArgs(cfg, t.TempDir(), "-feedback", "-profile", "trusted"), "-no-cap-probe", "-no-rag")...)
+	root := t.TempDir()
+	_, stderr, err := runView(t, "", runHooks{}, dropFlags(viewArgs(cfg, root, "-feedback", "-profile", "trusted"), "-no-cap-probe", "-no-rag")...)
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
-	golem := strings.Index(stderr, "── golem")
-	for _, re := range []string{`^warning: fingerprint cache degraded`, `^warning: behavioral feedback disabled`} {
-		loc := regexp.MustCompile(`(?m)` + re).FindStringIndex(stderr)
-		if loc == nil || golem < 0 || loc[0] > golem {
-			t.Errorf("%s not in the batch before the golem section:\n%s", re, stderr)
-			continue
+	// The stores are keyed by the canonical workspace.
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err := feedbackDBPath(func(string) string { return data }, canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, _, err := indexDBPath(func(string) string { return data }, canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := flat(attentionOf(stderr))
+	for _, want := range []string{
+		"── 3 need attention",
+		entryFlat("1  capability check results last for this run only: "+filepath.Join(data, "golem", "fingerprints.db")+" could not be opened",
+			"Check results are not kept after this run.", "check that "+filepath.Join(data, "golem")+" is writable, then restart golem"),
+		entryFlat("2  the automatic workspace index is off: "+index+" could not be opened", "Golem uses file and search tools instead.",
+			"check that "+filepath.Dir(index)+" is writable, then restart golem"),
+		entryFlat("3  behavioral feedback is off: "+fb+" could not be opened", "Golem works without feedback ranking.", "check "+fb+", or drop -feedback"),
+	} {
+		if !strings.Contains(block, flat(want)) {
+			t.Errorf("needs attention lacks %q:\n%s", want, stderr)
 		}
-		if got := placements(stderr, regexp.MustCompile(re)); len(got) != 1 || got[0] != "batch" {
-			t.Errorf("%s in %v, want [batch]", re, got)
+	}
+	for _, old := range []string{"warning: fingerprint cache", "warning: retrieve auto-index", "warning: behavioral feedback"} {
+		if strings.Contains(stderr, old) {
+			t.Errorf("%q still prints:\n%s", old, stderr)
 		}
 	}
 }
@@ -1092,15 +1113,16 @@ func degradedRun(t *testing.T, root string, extra ...string) string {
 
 // C11-4: each of the four degraded forms is now a counted entry, still
 // visible by default and printed exactly once, in recorded order; none stays
-// in the batch in its old text.
+// in the batch in its old text. The session store that working notes need is
+// its own entry, before them (#857 PR 3).
 func TestDegradedLinesStayVisible(t *testing.T) {
 	stderr := degradedRun(t, t.TempDir())
 	block := attentionOf(stderr)
-	if !strings.HasPrefix(block, "── 4 need attention ") {
-		t.Fatalf("want four counted entries:\n%s", stderr)
+	if !strings.HasPrefix(block, "── 5 need attention ") {
+		t.Fatalf("want five counted entries:\n%s", stderr)
 	}
 	at := -1
-	for i, h := range []string{thinkProblem, ceilingProblem, partialProblem, notesProblem} {
+	for i, h := range []string{thinkProblem, ceilingProblem, partialProblem, "saved sessions are off:", notesProblem} {
 		n := fmt.Sprintf("%d  ", i+1)
 		j := strings.Index(flat(block), flat(n+h))
 		if j < at || strings.Count(flat(stderr), flat(h)) != 1 {
@@ -1108,7 +1130,7 @@ func TestDegradedLinesStayVisible(t *testing.T) {
 		}
 		at = j
 	}
-	for _, old := range []string{thinkDegraded, notesDegraded, partialDegraded, "safe fallback"} {
+	for _, old := range []string{thinkDegraded, notesDegraded, partialDegraded, "safe fallback", "session disabled"} {
 		if strings.Contains(stderr, old) {
 			t.Errorf("the degraded line %q still prints:\n%s", old, stderr)
 		}
@@ -1217,7 +1239,7 @@ func TestEditUnavailableProblem(t *testing.T) {
 	}
 	block := attentionOf(stderr)
 	if want := "── 1 needs attention"; !strings.HasPrefix(block, want) ||
-		!strings.Contains(block, "\n1  /edit is unavailable\n   golem could not find its data directory.\n   Golem works; /edit does not.\n   Fix: set HOME or XDG_DATA_HOME to an absolute path, then restart golem\n") {
+		!strings.Contains(block, "\n1  golem could not find its data directory\n   Off: /edit drafts.\n   Golem works without it.\n   Fix: set HOME or XDG_DATA_HOME to an absolute path, then restart golem\n") {
 		t.Errorf("entry:\n%s", stderr)
 	}
 	if strings.Contains(stderr, "cannot locate") || strings.Contains(stderr, "/edit unavailable") {

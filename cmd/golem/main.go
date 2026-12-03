@@ -23,6 +23,7 @@ import (
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/mcpclient"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -1410,6 +1411,14 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		reportPreRunFailure(stdout, outFormat, "mcp_untrusted", err)
 		return err
 	}
+	// A pin store that cannot open blocks every alias, each named above; the
+	// store is one problem, in the data-directory entry when that is why.
+	for _, w := range mcpWarns {
+		if pse := (*pinStoreError)(nil); errors.As(w, &pse) {
+			view.addStore(storeIssueFor(os.Getenv, root, featureMCPPins, "", pse))
+			break
+		}
+	}
 
 	// Guarded, loopback-only discovery runs strictly after admission: each
 	// probe (scan candidate, or the configured URL alone for a provider with
@@ -1443,10 +1452,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// answers, and still opens the store for a derived input ceiling.
 	var evidenceLog fingerprint.EvidenceStore
 	var profileStore fingerprint.Store
-	capStoreWarn := ""
 	capStatus := fingerprint.StoreDisabled
 	if !f.noCapProbe || f.inputCeiling <= 0 {
-		capHandle, warning := openCapProbeStore(ctx, os.Getenv, root)
+		capHandle, _, capIssue := openCapProbeStore(ctx, os.Getenv, root)
 		if capHandle != nil {
 			capStatus = capHandle.Status()
 			profileStore = capHandle.Profiles()
@@ -1455,7 +1463,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			}
 			defer func() { _ = capHandle.Close() }()
 		}
-		capStoreWarn = warning
+		view.addStore(capIssue)
 	}
 
 	// The usage ledger exists before bootstrap so bootstrap-time model calls
@@ -1542,9 +1550,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, err)
 		return err
 	}
-	if capStoreWarn != "" {
-		warns = append(warns, capStoreWarn)
-	}
 
 	view.chain = prep.outcomes
 	thinkOpts := prep.thinkOpts
@@ -1560,17 +1565,16 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 
 	if autoErr != nil && retrievalEnabled && f.ragDB == "" {
-		warns = append(warns, "retrieve auto-index disabled: "+autoErr.Error())
+		p, _, _ := indexDBPath(os.Getenv, root)
+		view.addStore(storeIssueFor(os.Getenv, root, featureAutoIndex, p, autoErr))
 	}
 	feedbackOpener := hooks.openFeedback
 	if feedbackOpener == nil {
 		feedbackOpener = openFeedbackService
 	}
-	feedbackSvc, feedbackWarning := openConfiguredFeedback(ctx, f.feedback && !f.noRag, root, f.feedbackDB, os.Getenv,
+	feedbackSvc, feedbackIssue := openConfiguredFeedback(ctx, f.feedback && !f.noRag, root, f.feedbackDB, os.Getenv,
 		func(line string) { _, _ = fmt.Fprintln(stderr, line) }, feedbackOpener)
-	if feedbackWarning != "" {
-		warns = append(warns, feedbackWarning)
-	}
+	view.addStore(feedbackIssue)
 	defer func() {
 		report, closeErr := feedbackSvc.close()
 		if line := formatFeedbackReport(report); line != "" {
@@ -1789,7 +1793,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// notice batch: a later startup failure must not drop them.
 	receipt := func(line string) { _, _ = fmt.Fprintln(stderr, line) }
 	mrt := openMemoryRuntime(ctx, os.Getenv, root, !f.noMemory, wantAgentMemory, receipt)
-	warns = append(warns, mrt.warns...)
+	for _, si := range mrt.issues {
+		view.addStore(si)
+	}
 	// Human memory (/remember, /forget, /memories) stays open under Inspect;
 	// only the model-facing tool and its prompt fragment are gated (#387).
 	memoryEnabled := mrt.user != nil
@@ -2029,12 +2035,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if !f.noSession {
 		switch dbPath, derr := sessionDBPathForWorkspace(os.Getenv, root); {
 		case derr != nil:
-			warns = append(warns, "session disabled: "+derr.Error())
+			p, _ := sessionDBPath(os.Getenv)
+			view.addStore(storeIssueFor(os.Getenv, root, featureSessions, p, derr))
 		default:
 			if id, ierr := resolveSessionID(sessionIDOpts{fresh: f.fresh, explicit: f.sessionID, root: root}); ierr != nil {
-				warns = append(warns, "session disabled: "+ierr.Error())
+				view.problems = append(view.problems, invalidSessionProblem(f.sessionID))
 			} else if s, info, oerr := openSession(ctx, dbPath, id); oerr != nil {
-				warns = append(warns, "session disabled: "+oerr.Error())
+				view.addStore(storeIssueFor(os.Getenv, root, featureSessions, dbPath, oerr))
 			} else {
 				sessn = s
 				sessionLine = info.line()
@@ -2501,8 +2508,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// requires an interactive terminal", which sends a user with a HOME-less
 		// environment hunting a terminal problem that does not exist. The
 		// error's own text names nothing the repair needs.
-		view.problems = append(view.problems, editUnavailableProblem())
+		view.addStore(storeIssueFor(os.Getenv, root, featureEditDrafts, "", derr))
 	} else {
+		// A read-only look at the drafts location: inside the workspace it is
+		// a problem now, and Compose's own guard still refuses each draft.
+		if dir := filepath.Join(base, "golem"); errors.Is(validatePathOutsideWorkspace(dir, root), pathguard.ErrInsideRoot) {
+			view.addStore(storeIssueFor(os.Getenv, root, featureEditDrafts, dir, pathguard.ErrInsideRoot))
+		}
 		sess.goalEditor = &ttyGoalEditor{
 			stdin: stdin, stdout: stdout, stderr: stderr,
 			getenv:  os.Getenv,
@@ -2518,8 +2530,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		Stderr:     stderr,
 		NoEditor:   f.noEditor,
 		UseHistory: true, // only the default REPL reads goals worth recalling
-		Getenv:     os.Getenv,
-		Root:       root,
+		// A history that cannot open joins the startup problems; recall
+		// keeps this session's goals.
+		HistoryIssue: view.addStore,
+		Getenv:       os.Getenv,
+		Root:         root,
 		// Raw mode disables ISIG, so the editor sees Ctrl-C as an in-band
 		// byte; it delivers the event to the same policy owner the SIGINT
 		// handler uses, keeping one interrupt taxonomy for both modes.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,8 +51,8 @@ func TestOpenMemoryRuntimeDualStores(t *testing.T) {
 		return ""
 	}
 	rt := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true, nil)
-	if len(rt.warns) != 0 {
-		t.Fatalf("warns: %v", rt.warns)
+	if len(rt.issues) != 0 {
+		t.Fatalf("issues: %+v", rt.issues)
 	}
 	if rt.user == nil || rt.records == nil || rt.db == nil {
 		t.Fatalf("stores not constructed: %+v", rt)
@@ -80,8 +81,8 @@ func TestOpenMemoryRuntimeRecordsOnly(t *testing.T) {
 		return ""
 	}
 	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", false, true, nil)
-	if len(rt.warns) != 0 {
-		t.Fatalf("warns: %v", rt.warns)
+	if len(rt.issues) != 0 {
+		t.Fatalf("issues: %+v", rt.issues)
 	}
 	if rt.user != nil {
 		t.Error("user store constructed though not requested")
@@ -98,9 +99,9 @@ func TestOpenMemoryRuntimeFailOpen(t *testing.T) {
 	if rt.user != nil || rt.records != nil || rt.db != nil {
 		t.Fatalf("expected everything disabled: %+v", rt)
 	}
-	joined := strings.Join(rt.warns, "\n")
-	if !strings.Contains(joined, "memory disabled:") || !strings.Contains(joined, "agent memory disabled:") {
-		t.Errorf("both features must warn: %v", rt.warns)
+	want := []storeIssue{{feature: featureMemory, cause: storeNoDataDir}, {feature: featureAgentMemory, cause: storeNoDataDir}}
+	if !slices.Equal(rt.issues, want) {
+		t.Errorf("both features must fail: %+v, want %+v", rt.issues, want)
 	}
 }
 
@@ -121,15 +122,20 @@ func TestOpenMemoryRuntimeDBOpenFailure(t *testing.T) {
 	if rt.user != nil || rt.records != nil || rt.db != nil {
 		t.Fatalf("expected everything disabled: %+v", rt)
 	}
-	joined := strings.Join(rt.warns, "\n")
-	if !strings.Contains(joined, "memory disabled:") || !strings.Contains(joined, "agent memory disabled:") {
-		t.Errorf("both features must warn: %v", rt.warns)
+	db := filepath.Join(home, ".local", "share", "golem", "memories.db")
+	if len(rt.issues) != 2 || rt.issues[0].feature != featureMemory || rt.issues[1].feature != featureAgentMemory {
+		t.Fatalf("both features must fail: %+v", rt.issues)
+	}
+	for _, si := range rt.issues {
+		if si.cause != storeOpen || si.resource != db {
+			t.Errorf("issue %+v, want the open of %s", si, db)
+		}
 	}
 }
 
 func TestOpenMemoryRuntimeNothingRequested(t *testing.T) {
 	rt := openMemoryRuntime(context.Background(), func(string) string { return "" }, "/r", false, false, nil)
-	if rt.db != nil || rt.user != nil || rt.records != nil || len(rt.warns) != 0 {
+	if rt.db != nil || rt.user != nil || rt.records != nil || len(rt.issues) != 0 {
 		t.Fatalf("expected zero value: %+v", rt)
 	}
 }
@@ -143,7 +149,7 @@ func TestOpenMemoryRuntimeUserOnlyNoAgentWarn(t *testing.T) {
 		return ""
 	}
 	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", true, false, nil)
-	if len(rt.warns) != 0 || rt.user == nil || rt.records != nil {
+	if len(rt.issues) != 0 || rt.user == nil || rt.records != nil {
 		t.Fatalf("user-only open wrong: %+v", rt)
 	}
 	if _, err := os.Stat(rt.dbPath + ".keys"); !errors.Is(err, os.ErrNotExist) {
@@ -162,7 +168,7 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 	}
 	ctx := context.Background()
 	rt := openMemoryRuntime(ctx, getenv, "/workspace", true, true, nil)
-	if rt.records == nil || rt.user == nil || len(rt.warns) != 0 {
+	if rt.records == nil || rt.user == nil || len(rt.issues) != 0 {
 		t.Fatalf("initial runtime: %+v", rt)
 	}
 	if len(rt.records.CreatedKeyID()) != 64 {
@@ -183,7 +189,12 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt = openMemoryRuntime(ctx, getenv, "/workspace", true, true, nil)
-	if rt.user == nil || rt.records != nil || rt.db == nil || len(rt.warns) != 1 || !strings.HasPrefix(rt.warns[0], "agent memory disabled:") {
+	keyDir, err := memory.DefaultRecordKeyDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.user == nil || rt.records != nil || rt.db == nil || len(rt.issues) != 1 ||
+		rt.issues[0].feature != featureAgentMemory || rt.issues[0].cause != storeKeys || rt.issues[0].resource != keyDir {
 		t.Fatalf("key loss disabled wrong feature: %+v", rt)
 	}
 	defer func() { _ = rt.db.Close() }()
@@ -591,7 +602,7 @@ func TestAgentMemoryPersistsAcrossReopen(t *testing.T) {
 	const sid = "workspace:stable" // default session id is stable across restarts
 	rt := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true, nil)
 	if rt.records == nil {
-		t.Fatalf("first open failed: %v", rt.warns)
+		t.Fatalf("first open failed: %+v", rt.issues)
 	}
 	rec, err := rt.records.Create(ctx, memory.CreateRecordParams{
 		Kind: memory.KindWorking, Content: "survives restart",
@@ -607,7 +618,7 @@ func TestAgentMemoryPersistsAcrossReopen(t *testing.T) {
 
 	rt2 := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true, nil)
 	if rt2.records == nil {
-		t.Fatalf("reopen failed: %v", rt2.warns)
+		t.Fatalf("reopen failed: %+v", rt2.issues)
 	}
 	t.Cleanup(func() { _ = rt2.db.Close() })
 	got, err := rt2.records.Search(ctx, "restart", memory.RecordSearchOptions{

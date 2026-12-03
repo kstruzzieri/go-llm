@@ -701,8 +701,8 @@ func TestStatusWorkingNotesRepair(t *testing.T) {
 	for _, tc := range []struct {
 		name, session, diagnostic string
 	}{
-		{"blocked database", "", "session disabled:"},
-		{"invalid session", "bad/id", `session disabled: golem: invalid -session "bad/id"`},
+		{"blocked database", "", "1  saved sessions are off: "},
+		{"invalid session", "bad/id", "1  -session bad/id is not a valid session id"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spacingEnv(t)
@@ -713,13 +713,13 @@ func TestStatusWorkingNotesRepair(t *testing.T) {
 				args = append(args, "-session", tc.session)
 			}
 			stdout, stderr, err := runView(t, "/status\n", noHooks, args...)
-			if err != nil || !strings.Contains(stderr, "\nwarning: "+tc.diagnostic) {
+			if err != nil || strings.Contains(stderr, "session disabled") {
 				t.Fatalf("startup: %v\n%s", err, stderr)
 			}
-			const repair = `Fix: fix what golem printed after "session disabled:" on stderr at startup, or drop -agent-memory`
+			const repair = "2  " + notesProblem + " Golem works without working notes. Fix: fix the saved-sessions problem above, or drop -agent-memory"
 			for _, output := range []string{stderr, stdout} {
-				if !strings.Contains(flat(attentionOf(output)), repair) {
-					t.Errorf("missing working-notes repair:\n%s", output)
+				if got := flat(attentionOf(output)); !strings.Contains(got, flat(tc.diagnostic)) || !strings.Contains(got, flat(repair)) {
+					t.Errorf("missing the session problem or the working-notes repair:\n%s", output)
 				}
 			}
 		})
@@ -1222,9 +1222,9 @@ func TestStatusHostileNames(t *testing.T) {
 // An immediate /status numbers the startup problems as startup did (final
 // review, Important 1): the safe-fallback ceiling at its startup slot, then
 // the agent chain's entries, then recipe collisions. The run is degraded six
-// ways: -think ignored, a ceiling fallback, a partial index, working notes
-// disabled, a fallback that cannot call tools and a recipe named like a
-// built-in command.
+// ways: -think ignored, a ceiling fallback, a partial index, a session store
+// that cannot open, working notes disabled, a fallback that cannot call tools
+// and a recipe named like a built-in command.
 func TestStatusNumbersProblemsAsStartup(t *testing.T) {
 	spacingEnv(t)
 	brokenSessionStore(t)
@@ -1252,7 +1252,7 @@ func TestStatusNumbersProblemsAsStartup(t *testing.T) {
 	}
 	numbered := regexp.MustCompile(`(?m)^\d+ +\S.*$`)
 	startup, status := numbered.FindAllString(attentionOf(stderr), -1), numbered.FindAllString(attentionOf(stdout), -1)
-	want := []string{thinkProblem, "the input ceiling fell back to", partialProblem, notesProblem, "local/fb-model (fallback 1) is not declared", "recipe /help clashes with a built-in command"}
+	want := []string{thinkProblem, "the input ceiling fell back to", partialProblem, "saved sessions are off:", notesProblem, "local/fb-model (fallback 1) is not declared", "recipe /help clashes with a built-in command"}
 	if len(startup) != len(want) {
 		t.Fatalf("startup has %d entries, want %d:\n%s", len(startup), len(want), stderr)
 	}

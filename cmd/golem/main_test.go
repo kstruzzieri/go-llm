@@ -562,13 +562,14 @@ func TestMainFeedbackConstructionGate(t *testing.T) {
 		return nil, errors.New("open failed")
 	}
 
-	service, warning := openConfiguredFeedback(context.Background(), false, root, "", getenv, func(string) {}, opener)
-	if service != nil || warning != "" || paths != 0 || opens != 0 {
-		t.Fatalf("flag-off gate: service=%v warning=%q paths=%d opens=%d", service, warning, paths, opens)
+	service, issue := openConfiguredFeedback(context.Background(), false, root, "", getenv, func(string) {}, opener)
+	if service != nil || issue != (storeIssue{}) || paths != 0 || opens != 0 {
+		t.Fatalf("flag-off gate: service=%v issue=%+v paths=%d opens=%d", service, issue, paths, opens)
 	}
-	service, warning = openConfiguredFeedback(context.Background(), true, root, filepath.Join(t.TempDir(), "feedback.db"), getenv, func(string) {}, opener)
-	if service != nil || opens != 1 || strings.Count(warning, "behavioral feedback disabled") != 1 {
-		t.Fatalf("open failure: service=%v warning=%q opens=%d", service, warning, opens)
+	db := filepath.Join(t.TempDir(), "feedback.db")
+	service, issue = openConfiguredFeedback(context.Background(), true, root, db, getenv, func(string) {}, opener)
+	if want := (storeIssue{feature: featureFeedback, cause: storeOpen, resource: db}); service != nil || opens != 1 || issue != want {
+		t.Fatalf("open failure: service=%v issue=%+v opens=%d; want %+v", service, issue, opens, want)
 	}
 }
 
@@ -616,7 +617,7 @@ func TestRunFeedbackConstructionGate(t *testing.T) {
 				t.Fatalf("feedback opens = %d, want %d", opens, tc.wantOpens)
 			}
 			warningText := readRunTestFile(t, stderr)
-			if got := strings.Count(warningText, "behavioral feedback disabled"); got != tc.wantWarnings {
+			if got := strings.Count(warningText, "behavioral feedback is off:"); got != tc.wantWarnings {
 				t.Fatalf("feedback warnings = %d, want %d; stderr:\n%s", got, tc.wantWarnings, warningText)
 			}
 			if strings.Contains(warningText, "behavioral feedback: attempted=") {
@@ -682,9 +683,9 @@ func TestRunReportsDerivedInputCeilingFromFingerprint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handle, warning := openCapProbeStore(context.Background(), os.Getenv, root)
-	if handle == nil || warning != "" {
-		t.Fatalf("open fingerprint store = %v, warning %q", handle, warning)
+	handle, _, issue := openCapProbeStore(context.Background(), os.Getenv, root)
+	if handle == nil || issue != (storeIssue{}) {
+		t.Fatalf("open fingerprint store = %v, issue %+v", handle, issue)
 	}
 	if err := handle.Profiles().Save(context.Background(), fingerprint.Profile{
 		BackendID:        "test",
@@ -737,7 +738,7 @@ func TestRunWarnsWhenFingerprintCacheDegradesWithCapProbeDisabled(t *testing.T) 
 	if !errors.Is(err, errStop) {
 		t.Fatalf("run error = %v, want test stop", err)
 	}
-	if got := readRunTestFile(t, stderr); !strings.Contains(got, "fingerprint cache degraded to in-memory") {
+	if got := readRunTestFile(t, stderr); !strings.Contains(flat(got), "capability check results last for this run only: "+filepath.Join(blocker, "golem", "fingerprints.db")+" could not be opened") {
 		t.Fatalf("stderr missing fingerprint degradation warning:\n%s", got)
 	}
 }

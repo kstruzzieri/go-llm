@@ -1664,9 +1664,9 @@ func TestFeedbackConfiguredFalseDoesNothing(t *testing.T) {
 		opens++
 		return nil, nil
 	}
-	svc, warning := openConfiguredFeedback(context.Background(), false, dir, "", getenv, feedbackTestWarn(t), opener)
-	if svc != nil || warning != "" || paths != 0 || opens != 0 {
-		t.Fatalf("svc=%v warning=%q path calls=%d open calls=%d", svc, warning, paths, opens)
+	svc, issue := openConfiguredFeedback(context.Background(), false, dir, "", getenv, feedbackTestWarn(t), opener)
+	if svc != nil || issue != (storeIssue{}) || paths != 0 || opens != 0 {
+		t.Fatalf("svc=%v issue=%+v path calls=%d open calls=%d", svc, issue, paths, opens)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 0 {

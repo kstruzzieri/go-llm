@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"strings"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -57,7 +59,7 @@ func workingNotesProblem() attentionEntry {
 	return attentionEntry{
 		headline:    parts("agent memory can't save working notes: the session store did not open"),
 		consequence: "Golem works without working notes.",
-		fix:         parts(`fix what golem printed after "session disabled:" on stderr at startup, or drop `, keep("-agent-memory")),
+		fix:         parts("fix the saved-sessions problem above, or drop ", keep("-agent-memory")),
 	}
 }
 
@@ -108,7 +110,7 @@ type memoryRuntime struct {
 	records *memory.MemoryRecordStore // nil => agent memory disabled
 	db      *sql.DB                   // shared handle; nil when nothing opened
 	dbPath  string
-	warns   []string
+	issues  []storeIssue // one per requested feature that failed
 }
 
 // chmodMemoryDBFiles is the hardening step openMemoryRuntime ends with; a
@@ -121,53 +123,62 @@ var newMemoryRecordStore = memory.NewMemoryRecordStore
 
 // openMemoryRuntime opens the shared memories.db once and constructs the
 // requested stores on the same hardened handle. Fail-open: every failure is a
-// warning plus a disabled feature, never a startup error. A DB open failure
-// disables all requested features sharing the handle; once the user store is
-// constructed, an agent-memory failure disables agent memory only (optional
-// wiring must not turn a healthy user-memory feature off). When this open
-// publishes a signing key, emit receives its creation receipt immediately.
-// It runs under the store's initialization lock and may be nil.
+// store issue plus a disabled feature, never a startup error. A DB open or
+// schema failure disables all requested features sharing the handle; once the
+// schema is current, an agent-memory failure disables agent memory only
+// (optional wiring must not turn a healthy user-memory feature off). When this
+// open publishes a signing key, emit receives its creation receipt
+// immediately. It runs under the store's initialization lock and may be nil.
 func openMemoryRuntime(ctx context.Context, getenv func(string) string, root string, wantUser, wantRecords bool, emit func(string)) memoryRuntime {
 	var rt memoryRuntime
 	if !wantUser && !wantRecords {
 		return rt
 	}
-	warnBoth := func(msg string) {
-		if wantUser {
-			rt.warns = append(rt.warns, "memory disabled: "+msg)
+	// both records si for each requested feature.
+	both := func(si storeIssue) memoryRuntime {
+		for _, f := range []struct {
+			want    bool
+			feature storeFeature
+		}{{wantUser, featureMemory}, {wantRecords, featureAgentMemory}} {
+			if f.want {
+				si.feature = f.feature
+				rt.issues = append(rt.issues, si)
+			}
 		}
-		if wantRecords {
-			rt.warns = append(rt.warns, "agent memory disabled: "+msg)
-		}
+		return memoryRuntime{issues: rt.issues}
 	}
 	dbPath, err := memoryDBPathForWorkspace(getenv, root)
 	if err != nil {
-		warnBoth(err.Error())
-		return rt
+		p, _ := memoryDBPath(getenv)
+		return both(storeIssueFor(getenv, root, 0, p, err))
 	}
 	db, err := openMemoryDB(ctx, dbPath)
 	if err != nil {
-		warnBoth(err.Error())
-		return rt
+		return both(storeIssueFor(getenv, root, 0, dbPath, err))
 	}
 	defer func() { _ = chmodDBFiles(dbPath) }()
+	// Both stores run the same migration chain: run it once, for either, so
+	// a schema failure is the shared file's, never the record store's keys.
+	store, serr := memory.NewStore(ctx, db)
+	if serr != nil {
+		_ = db.Close()
+		return both(storeIssueFor(getenv, root, 0, dbPath, &storeStageError{stage: storeSchema, err: serr}))
+	}
 	if wantUser {
-		store, serr := memory.NewStore(ctx, db)
-		if serr != nil {
-			// Both stores run the same migration chain; do not retry the record
-			// store on a handle whose migrations just failed.
-			warnBoth(serr.Error())
-			_ = db.Close()
-			return memoryRuntime{warns: rt.warns}
-		}
 		rt.user = store
 	}
 	if wantRecords {
 		// The keys live beside the file SQLite opens, as with OpenRecordStore
 		// (#648): a symlinked memories.db keeps them beside its target.
 		keyDir, rerr := memory.DefaultRecordKeyDir(dbPath)
+		cause := storeKeys
 		var rs *memory.MemoryRecordStore
-		if rerr == nil {
+		if rerr != nil {
+			keyDir = dbPath + ".keys"
+		} else {
+			if _, lerr := os.Lstat(keyDir); errors.Is(lerr, fs.ErrNotExist) {
+				cause = storeKeysCreate
+			}
 			cfg := memory.RecordStoreConfig{KeyDir: keyDir, Writer: memory.WriterGolem}
 			if emit != nil {
 				cfg.OnKeyCreated = func(id string) {
@@ -177,27 +188,22 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 			rs, rerr = newMemoryRecordStore(ctx, db, cfg)
 		}
 		if rerr != nil {
-			rt.warns = append(rt.warns, "agent memory disabled: "+rerr.Error())
+			rt.issues = append(rt.issues, storeIssue{feature: featureAgentMemory, cause: cause, resource: keyDir, detail: safeCause(rerr)})
 		} else {
 			rt.records = rs
 		}
 	}
 	if rt.user == nil && rt.records == nil {
 		_ = db.Close()
-		return memoryRuntime{warns: rt.warns}
+		return memoryRuntime{issues: rt.issues}
 	}
 	// A -wal/-shm sidecar left with looser bits keeps them; re-secure.
-	// Warn only still-live features: one that already warned above (e.g. record
-	// store construction failed) must not warn a second time.
+	// Report only still-live features: one that already failed above (e.g.
+	// record store construction) must not be reported a second time.
 	if cerr := chmodMemoryDBFiles(dbPath); cerr != nil {
-		if rt.user != nil {
-			rt.warns = append(rt.warns, "memory disabled: "+cerr.Error())
-		}
-		if rt.records != nil {
-			rt.warns = append(rt.warns, "agent memory disabled: "+cerr.Error())
-		}
+		wantUser, wantRecords = rt.user != nil, rt.records != nil
 		_ = db.Close()
-		return memoryRuntime{warns: rt.warns}
+		return both(storeIssueFor(getenv, root, 0, dbPath, &storeStageError{stage: storeSecure, err: cerr}))
 	}
 	rt.db, rt.dbPath = db, dbPath
 	return rt

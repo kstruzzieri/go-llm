@@ -765,7 +765,7 @@ func TestInspectSilencesAutoIndexPathWarning(t *testing.T) {
 			if !errors.Is(err, errStop) {
 				t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
 			}
-			if got := strings.Contains(readRunTestFile(t, stderr), "retrieve auto-index disabled"); got != tc.want {
+			if got := strings.Contains(flat(readRunTestFile(t, stderr)), "the automatic workspace index"); got != tc.want {
 				t.Fatalf("auto-index path warning = %t, want %t\nstderr:\n%s", got, tc.want, readRunTestFile(t, stderr))
 			}
 		})

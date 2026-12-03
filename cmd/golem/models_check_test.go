@@ -293,9 +293,9 @@ func mcConfig(url, format string, models ...string) string {
 // mcOpen opens the shared store golem uses for root.
 func mcOpen(t *testing.T, root string) *fingerprint.SharedStore {
 	t.Helper()
-	h, warn := openCapProbeStore(context.Background(), os.Getenv, root)
-	if h == nil || warn != "" {
-		t.Fatalf("openCapProbeStore: %v, %q", h, warn)
+	h, _, issue := openCapProbeStore(context.Background(), os.Getenv, root)
+	if h == nil || issue != (storeIssue{}) {
+		t.Fatalf("openCapProbeStore: %v, %+v", h, issue)
 	}
 	return h
 }
@@ -699,12 +699,14 @@ func TestGolemModels_PlanAndResultsOnStderr(t *testing.T) {
 	}
 }
 
-// TestGolemModels_StoreDisabledCannotProbe pins today's message when the store
-// cannot be opened at all: no check is sent and the listing still prints.
+// TestGolemModels_StoreDisabledCannotProbe pins the message when the store
+// cannot be opened at all: the B10 warning, then no check is sent and the
+// listing still prints. No error text reaches either line (#857).
 func TestGolemModels_StoreDisabledCannotProbe(t *testing.T) {
 	old := openModelsStore
-	openModelsStore = func(context.Context, func(string) string, string) (*fingerprint.SharedStore, string) {
-		return nil, "fingerprint cache disabled: test"
+	path := filepath.Join(t.TempDir(), "golem", "fingerprints.db")
+	openModelsStore = func(context.Context, func(string) string, string) (*fingerprint.SharedStore, capStoreDisposition, storeIssue) {
+		return nil, capStoreDisabled, storeIssue{feature: featureCapDisabled, cause: storeOpen, resource: path}
 	}
 	t.Cleanup(func() { openModelsStore = old })
 	srv := newMCServer(t)
@@ -712,8 +714,9 @@ func TestGolemModels_StoreDisabledCannotProbe(t *testing.T) {
 	e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "mystery"))
 	for _, flag := range []string{"-probe-all", "-reprobe"} {
 		stdout, stderr := e.mustRun(t, srv, flag)
-		want := "cannot probe: capability-probe store unavailable (fingerprint cache disabled: test); showing cached provenance only"
-		if !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "check plan") {
+		warning := "warning: capability checks are not saved: " + path + " could not be opened\n"
+		want := "cannot probe: capability-probe store unavailable; showing cached provenance only\n"
+		if !strings.Contains(stderr.String(), warning+"   Golem relies on declared capabilities.") || !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "check plan") {
 			t.Fatalf("%s stderr:\n%s", flag, stderr)
 		}
 		if !strings.Contains(stdout.String(), "lc/mystery\t") {

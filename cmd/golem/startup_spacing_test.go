@@ -218,16 +218,12 @@ func TestPostPublicationReceiptSpacing(t *testing.T) {
 func TestHeadlessSpacingWithWarning(t *testing.T) {
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
-	// A session store that cannot open puts "session disabled" in the batch.
-	data := t.TempDir()
-	if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("XDG_DATA_HOME", data)
+	// -grounding with no retrieval puts a line in the batch (#857 PR 3: a
+	// session store that cannot open is a problem now, not a batch line).
 	root := t.TempDir()
 	writeTrustDocument(t, root, "guidance")
 	_, stderr, err := runSpacing(t, "-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
-		"-no-rag", "-no-git-context", "-no-auto-index", "-p", "say done", "-trust-project-context", trustFixtureDigest(t, root))
+		"-no-rag", "-no-git-context", "-no-auto-index", "-p", "say done", "-grounding", "-trust-project-context", trustFixtureDigest(t, root))
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
@@ -301,17 +297,13 @@ func TestNoticeBatchIsOneBlock(t *testing.T) {
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
 	// #857: the batch holds only what the view does not convert, so this run
-	// gives it two lines: -grounding with no retrieval, and a capability
-	// store that cannot open under a data directory that is a file. The flag
-	// one-shot ignores (-allow-write) is a problem, not a batch line.
-	data := t.TempDir()
-	if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("XDG_DATA_HOME", data)
+	// gives it two lines: an explicit -rag-db that does not open, and
+	// -grounding with no retrieval. The flag one-shot ignores (-allow-write)
+	// is a problem, not a batch line; so is a store that cannot open (PR 3).
 	root := t.TempDir()
-	_, stderr, err := runSpacing(t, "-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
-		"-no-rag", "-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-p", "say done", "-allow-write", "-grounding")
+	_, stderr, err := runSpacing(t, "-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory", "-profile", "trusted",
+		"-rag-db", filepath.Join(t.TempDir(), "missing", "index.db"), "-no-git-context", "-no-auto-index", "-no-session", "-no-project-context",
+		"-p", "say done", "-allow-write", "-grounding")
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}

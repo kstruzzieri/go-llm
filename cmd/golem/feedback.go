@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/feedback"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -174,33 +176,38 @@ func normalizeFeedbackPath(root, name string) (string, bool) {
 	return filepath.ToSlash(rel), true
 }
 
-func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB string, getenv func(string) string, warn func(string), open func(context.Context, string, string, func(string)) (*feedbackService, error)) (*feedbackService, string) {
+func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB string, getenv func(string) string, warn func(string), open func(context.Context, string, string, func(string)) (*feedbackService, error)) (*feedbackService, storeIssue) {
 	if !enabled {
-		return nil, ""
+		return nil, storeIssue{}
 	}
 	dbPath := explicitDB
-	var err error
 	if dbPath == "" {
-		dbPath, err = feedbackDBPathForWorkspace(getenv, root)
+		var err error
+		if dbPath, err = feedbackDBPathForWorkspace(getenv, root); err != nil {
+			p, _ := feedbackDBPath(getenv, root)
+			return nil, storeIssueFor(getenv, root, featureFeedback, p, err)
+		}
 	} else {
 		// Guard the file SQLite opens, not the raw input: a file: URI or a
 		// ".." after a symlink can name a file inside the workspace while
 		// the raw string looks outside it (#648). Keep the URI options for
 		// the opener while checking its resolved file.
-		var disk string
-		disk, err = feedbackDiskPath(dbPath)
+		disk, err := feedbackDiskPath(dbPath)
 		if err == nil {
 			err = validatePathOutsideWorkspace(disk, root)
 		}
-	}
-	if err != nil {
-		return nil, "behavioral feedback disabled: " + err.Error()
+		if errors.Is(err, pathguard.ErrInsideRoot) {
+			return nil, storeIssue{feature: featureFeedback, cause: storeFlagInside}
+		}
+		if err != nil {
+			return nil, storeIssue{feature: featureFeedback, cause: storeOpen, resource: dbPath, detail: safeCause(err)}
+		}
 	}
 	svc, err := open(ctx, root, dbPath, warn)
 	if err != nil {
-		return nil, "behavioral feedback disabled: " + err.Error()
+		return nil, storeIssueFor(getenv, root, featureFeedback, dbPath, err)
 	}
-	return svc, ""
+	return svc, storeIssue{}
 }
 
 // feedbackDiskPath is the file SQLite opens for a -feedback-db value. The
@@ -789,14 +796,22 @@ func (s *feedbackService) close() (feedbackReport, error) {
 // indexDBPathForWorkspace. It is validated to live outside the workspace so it
 // is never indexed or edited.
 func feedbackDBPathForWorkspace(getenv func(string) string, root string) (string, error) {
+	dbPath, err := feedbackDBPath(getenv, root)
+	if err != nil {
+		return "", err
+	}
+	if err := validatePathOutsideWorkspace(dbPath, root); err != nil {
+		return "", err
+	}
+	return dbPath, nil
+}
+
+// feedbackDBPath is feedbackDBPathForWorkspace's path, not yet validated.
+func feedbackDBPath(getenv func(string) string, root string) (string, error) {
 	base, err := dataDirBase(getenv)
 	if err != nil {
 		return "", err
 	}
 	key := strings.TrimPrefix(workspaceID(root), "workspace:")
-	dbPath := filepath.Join(base, "golem", "retrieval-feedback", key+".db")
-	if err := validatePathOutsideWorkspace(dbPath, root); err != nil {
-		return "", err
-	}
-	return dbPath, nil
+	return filepath.Join(base, "golem", "retrieval-feedback", key+".db"), nil
 }
