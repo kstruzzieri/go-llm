@@ -1826,7 +1826,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 
 	// Durable receipts are immediate stderr lines, outside the spacer and the
-	// notice batch: a later startup failure must not drop them.
+	// startup view: a later startup failure must not drop them.
 	receipt := func(line string) { _, _ = fmt.Fprintln(stderr, line) }
 	mrt := openMemoryRuntime(ctx, os.Getenv, root, !f.noMemory, wantAgentMemory, receipt)
 	for _, si := range mrt.issues {

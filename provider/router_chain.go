@@ -424,9 +424,11 @@ func (r *Router) classifyChainExhaustion(resolvedAny bool, breakerCount, budgetC
 }
 
 // ChainExhaustedError is the no-viable-candidate error of a chain route whose
-// entries failed to resolve. Its text is the joined lookup errors' text, and
-// errors.Is/As see only ErrNoViableCandidate, never the causes, so no reader of
-// a route error changes behavior; Causes hands them to a caller that asks.
+// entries failed to resolve. The non-chain Route path returns it too, when
+// capability probes leave no viable candidate; Causes are then the probe
+// diagnostics. Its text is the joined causes' text, and errors.Is/As see only
+// ErrNoViableCandidate, never the causes, so no reader of a route error
+// changes behavior; Causes hands them to a caller that asks.
 type ChainExhaustedError struct {
 	text   string
 	causes []error
@@ -452,5 +454,5 @@ func (e *ChainExhaustedError) Error() string { return e.text }
 // Unwrap exposes ErrNoViableCandidate alone.
 func (e *ChainExhaustedError) Unwrap() error { return ErrNoViableCandidate }
 
-// Causes returns the lookup errors in chain order.
+// Causes returns the lookup errors in chain order, or the probe diagnostics.
 func (e *ChainExhaustedError) Causes() []error { return slices.Clone(e.causes) }

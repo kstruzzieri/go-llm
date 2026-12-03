@@ -3,11 +3,12 @@ package main
 import "io"
 
 // blockSpacer keeps startup's stderr blocks one blank line apart: never one at
-// the top, never two in a row. Every startup block is written through
-// writeBlock, the batch of legacy warnings included; immediate lines (durable
-// receipts, MCP trust warnings, capability-check progress, the "destination
-// pinned: ... (discovered)" receipt) bypass it; the project-context receipt
-// after publication goes through it. It is not safe for concurrent use: all startup
+// the top, never two in a row. Every startup block (the banner, the golem
+// section, the -v details, needs attention and the hint) is written through
+// writeBlock; immediate lines (durable receipts, the MCP first-pin line, -p's
+// MCP refusal lines, capability-check progress, the "destination pinned: ...
+// (discovered)" receipt) bypass it; the project-context receipt after
+// publication goes through it. It is not safe for concurrent use: all startup
 // blocks print from run's goroutine.
 type blockSpacer struct{ wrote bool }
 
