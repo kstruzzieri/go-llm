@@ -1001,12 +1001,24 @@ func TestSavedSessionUnreadable(t *testing.T) {
 	if a := flat(attentionOf(stderr)); !strings.Contains(a, flat(want)) || strings.Contains(a, "Detail:") {
 		t.Errorf("needs attention lacks %q, or has a detail:\n%s", want, stderr)
 	}
-	_, stderr, err = runView(t, "", storeHooks(t), args("-fresh")...)
+	// -fresh persists a new session in the same database: a run that skipped
+	// persistence would print no problem either, so the session is checked.
+	hooks := storeHooks(t)
+	setCommandsDir := hooks.afterSessionReady
+	var fresh *session
+	hooks.afterSessionReady = func(s *replSession) error {
+		fresh = s.session
+		return setCommandsDir(s)
+	}
+	_, stderr, err = runView(t, "", hooks, args("-fresh")...)
 	if err != nil {
 		t.Fatalf("run -fresh: %v\n%s", err, stderr)
 	}
 	if strings.Contains(stderr, "saved sessions are off") {
 		t.Errorf("-fresh does not open the same database:\n%s", stderr)
+	}
+	if disk := resolvedDisk(t, dbPath); fresh == nil || fresh.id == workspaceID(root) || fresh.dbPath != disk {
+		t.Errorf("-fresh session = %+v; want a new session in %s", fresh, disk)
 	}
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
