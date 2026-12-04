@@ -43,7 +43,7 @@ func containGroup(ctx context.Context, s unixStarter, spec execSpec, stdout, std
 func (g *processGroupGuard) cancel() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closed {
+	if g.sealed {
 		return
 	}
 	_ = g.send(g.pgid)

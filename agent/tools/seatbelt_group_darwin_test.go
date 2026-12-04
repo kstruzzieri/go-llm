@@ -61,13 +61,13 @@ func TestSeatbeltGroupGateCancelThenSeal(t *testing.T) {
 	g, rec := newRecordedGuard(t)
 	g.cancel()
 	wantSends(t, rec, 4242, -4242)
-	if err := g.seal(false); err != nil {
+	if err := g.seal(nil); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	wantSends(t, rec, 4242, -4242, -4242)
 	g.cancel()
-	_ = g.close()
-	_ = g.seal(true)
+	_ = g.kill()
+	_ = g.seal(syscall.EIO)
 	wantSends(t, rec, 4242, -4242, -4242)
 }
 
@@ -75,12 +75,12 @@ func TestSeatbeltGroupGateCancelThenSeal(t *testing.T) {
 // second seal reaches neither ID.
 func TestSeatbeltGroupGateSealedSendsNothing(t *testing.T) {
 	g, rec := newRecordedGuard(t)
-	if err := g.seal(false); err != nil {
+	if err := g.seal(nil); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	g.cancel()
-	_ = g.close()
-	_ = g.seal(true)
+	_ = g.kill()
+	_ = g.seal(syscall.EIO)
 	wantSends(t, rec, -4242)
 }
 
@@ -88,11 +88,11 @@ func TestSeatbeltGroupGateSealedSendsNothing(t *testing.T) {
 // seals the gate, since the reap follows it either way.
 func TestSeatbeltGroupGateFailedSealStillCloses(t *testing.T) {
 	g, rec := newRecordedGuard(t, syscall.EINVAL)
-	if err := g.seal(false); !errors.Is(err, syscall.EINVAL) {
+	if err := g.seal(nil); !errors.Is(err, syscall.EINVAL) {
 		t.Fatalf("seal = %v, want EINVAL", err)
 	}
 	g.cancel()
-	_ = g.close()
+	_ = g.kill()
 	wantSends(t, rec, -4242)
 }
 
@@ -100,20 +100,20 @@ func TestSeatbeltGroupGateFailedSealStillCloses(t *testing.T) {
 // seal kills the unreaped leader by PID before the group.
 func TestSeatbeltGroupGateSealKillsLeaderWhenAsked(t *testing.T) {
 	g, rec := newRecordedGuard(t)
-	if err := g.seal(true); err != nil {
+	if err := g.seal(syscall.EIO); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	wantSends(t, rec, 4242, -4242)
 }
 
 // TestSeatbeltGroupGateFailedKillRetries pins the background Kill's retry: a
-// failed close leaves the gate open for the next attempt.
+// failed group signal can be retried before the reap.
 func TestSeatbeltGroupGateFailedKillRetries(t *testing.T) {
 	g, rec := newRecordedGuard(t, syscall.EINVAL)
-	if err := g.close(); !errors.Is(err, syscall.EINVAL) {
+	if err := g.kill(); !errors.Is(err, syscall.EINVAL) {
 		t.Fatalf("first close = %v, want EINVAL", err)
 	}
-	if err := g.close(); err != nil {
+	if err := g.kill(); err != nil {
 		t.Fatalf("second close = %v, want nil", err)
 	}
 	wantSends(t, rec, -4242, -4242)
@@ -216,6 +216,10 @@ func TestSeatbeltObserverWaitFailureKillsMovedLeader(t *testing.T) {
 				pgid:     pid,
 				observer: failedObserver{errors.New("injected")},
 				group:    processGroupGuard{pgid: pid},
+			}
+			// A manager Stop may have already signaled the original group.
+			if err := p.Kill(); err != nil {
+				t.Fatalf("Kill before observer failure: %v", err)
 			}
 			done := make(chan error, 1)
 			waitStarted = true
@@ -553,11 +557,10 @@ func TestSeatbeltContainedRunTimeoutEndsGroup(t *testing.T) {
 		t.Run(sc.name, func(t *testing.T) {
 			pidfile := t.TempDir() + "/grandchild.pid"
 			spec := helperSpec(t, "groupkill", pidfile)
-			// Two nested -race helper starts must fit before the deadline.
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
+			ctx, expire := fixtureDeadline(t)
 			done := goRun(ctx, containedRunner(sc), spec)
 			grandchild := killPIDOnCleanup(t, waitForPidfile(t, pidfile))
+			expire()
 			res, err := awaitRun(t, done)
 			if !errors.Is(err, context.DeadlineExceeded) || !res.TimedOut {
 				t.Errorf("Run = (TimedOut %v, %v), want (true, DeadlineExceeded)", res.TimedOut, err)

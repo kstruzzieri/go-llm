@@ -106,6 +106,8 @@ type backgroundJob struct {
 // rings, reaping, retention of completed jobs, and a serialized shutdown that
 // leaves no process behind. Model tools use the package-private start/status/
 // tail operations; hosts use the exported List, Stop, and Shutdown.
+// On Unix the host must leave this manager's children for it to reap. Its
+// group signals rely on the unreaped leader pinning the process group ID.
 type BackgroundManager struct {
 	backend resolvedExecBackend
 	random  io.Reader

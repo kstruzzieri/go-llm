@@ -57,8 +57,7 @@ func (s unixStarter) start(spec execSpec, stdout, stderr io.Writer) (*unixProces
 	}
 	observer, err := observe(pid)
 	if err != nil {
-		// Wait kills the unreaped leader and its group, then reaps the
-		// leader so its exit status accompanies the observer error.
+		// Report the observer error through Wait along with any exit status.
 		observer = failedObserver{err}
 	}
 	// Remember the PGID now (== child PID: the spawner makes it a group leader).
@@ -66,7 +65,9 @@ func (s unixStarter) start(spec execSpec, stdout, stderr io.Writer) (*unixProces
 		cmd:      cmd,
 		pgid:     pid,
 		observer: observer,
-		group:    processGroupGuard{pgid: pid},
+		// If ownership was already lost, even a cancel racing the first
+		// Wait must see a sealed gate.
+		group: processGroupGuard{pgid: pid, sealed: errors.Is(err, syscall.ECHILD)},
 	}, nil
 }
 
@@ -79,21 +80,18 @@ type unixProcess struct {
 
 func (p *unixProcess) PID() int { return p.pgid }
 
-// Wait observes the direct child's exit without reaping it, seals the group
-// signal gate with one residual SIGKILL while the child still pins the PGID,
-// and only then calls cmd.Wait. A concurrent or later Kill or cancel therefore
-// either linearizes before reap or becomes a no-op; it can never signal a
-// reused ID. When observation failed, the seal also kills the unreaped
-// leader's PID, so a leader that left its group cannot block the reap.
+// Wait observes exit, seals the signal gate, then reaps. An ECHILD from the
+// observer means the numeric IDs can no longer be trusted. Other observation
+// failures require stopping the still-owned leader even if a manager stop
+// already signaled its original group.
 func (p *unixProcess) Wait() (int, bool, error) {
 	observeErr := p.observer.Wait()
-	_ = p.group.seal(observeErr != nil)
+	_ = p.group.seal(observeErr)
 	_ = p.observer.Close()
 	waitErr := p.cmd.Wait()
 	state := p.cmd.State()
 	if state == nil {
-		// ECHILD-class wait failure: no exit status exists. Not reachable in
-		// tests without faking wait(2); the guard is documented instead.
+		// No exit status is available after a failed reap.
 		if observeErr != nil {
 			return -1, false, fmt.Errorf("observe background process exit: %w", observeErr)
 		}
@@ -131,15 +129,15 @@ func (p *unixProcess) Wait() (int, bool, error) {
 // unsignalable, so EPERM then masks it and the process lingers until it
 // exits on its own.
 func (p *unixProcess) Kill() error {
-	return p.group.close()
+	return p.group.kill()
 }
 
 // processGroupGuard gates every signal to a process group, and to its leader,
-// while the unreaped leader pins both IDs. Once closed, nothing is sent.
+// while the unreaped leader pins both IDs. A sealed gate sends nothing.
 type processGroupGuard struct {
 	mu              sync.Mutex
 	pgid            int
-	closed          bool
+	sealed          bool
 	managerSignaled bool
 	// signal is kill(2); nil means syscall.Kill. Set only by tests.
 	signal func(pid int, sig syscall.Signal) error
@@ -154,38 +152,41 @@ func (g *processGroupGuard) send(pid int) error {
 	return syscall.Kill(pid, syscall.SIGKILL)
 }
 
-// close is the manager's Kill: it signals the group and closes the gate only
-// on success, so a failed Kill can be retried until Wait seals.
-func (g *processGroupGuard) close() error {
+// kill records a successful manager stop so repeated stops are idempotent.
+// Wait still owns the final seal and any observer-error recovery.
+func (g *processGroupGuard) kill() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closed {
+	if g.sealed || g.managerSignaled {
 		return nil
 	}
 	err := groupGone(g.send(-g.pgid))
 	if err == nil {
-		g.closed = true
 		g.managerSignaled = true
 	}
 	return err
 }
 
-// seal is the last signal before the reap. When leader is set it first kills
-// the leader's PID (a failed observation: the leader may have left its group).
-// It then signals the group and closes the gate whatever the sends returned:
-// the reap follows either way, so nothing may go through the gate after it.
-func (g *processGroupGuard) seal(leader bool) error {
+// seal permanently closes the gate. With ECHILD the process may already
+// have been reaped elsewhere, so neither numeric ID is safe to signal.
+func (g *processGroupGuard) seal(observeErr error) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closed {
+	if g.sealed {
 		return nil
 	}
-	if leader {
-		_ = g.send(g.pgid)
+	g.sealed = true
+	if errors.Is(observeErr, syscall.ECHILD) {
+		return nil
 	}
-	err := groupGone(g.send(-g.pgid))
-	g.closed = true
-	return err
+	if observeErr != nil {
+		// A prior manager stop targeted only the group. Its leader may
+		// still be alive outside that group and would block the reap.
+		_ = g.send(g.pgid)
+	} else if g.managerSignaled {
+		return nil
+	}
+	return groupGone(g.send(-g.pgid))
 }
 
 func (g *processGroupGuard) wasManagerKill(exitCode int) bool {
@@ -209,8 +210,7 @@ type processExitObserver interface {
 }
 
 // failedObserver stands in for an exit observer that could not be set up.
-// Its Wait fails at once, so unixProcess.Wait kills the unreaped leader's PID
-// and group, reaps it, and reports the error.
+// Its Wait immediately returns the setup error to the normal cleanup path.
 type failedObserver struct{ err error }
 
 func (o failedObserver) Wait() error { return o.err }

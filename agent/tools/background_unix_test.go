@@ -4,6 +4,8 @@ package tools
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -43,6 +45,47 @@ func waitForPidfile(t *testing.T, path string) int {
 	}
 	t.Fatalf("timed out waiting for pidfile %s", path)
 	return 0
+}
+
+// Model loss of child ownership at either observer stage. Only the signal
+// recorder sees the targets; cmd.Wait still collects the short-lived fixture.
+func TestBackgroundProcessLostOwnershipSuppressesSignals(t *testing.T) {
+	for _, atSetup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("atSetup=%t", atSetup), func(t *testing.T) {
+			lost := fmt.Errorf("waitid: %w", syscall.ECHILD)
+			starter := unixStarter{observe: func(int) (processExitObserver, error) {
+				if atSetup {
+					return nil, lost
+				}
+				return failedObserver{lost}, nil
+			}}
+			p, err := starter.start(helperSpec(t, "echo", "done"), io.Discard, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var targets []int
+			p.group.signal = func(pid int, _ syscall.Signal) error {
+				targets = append(targets, pid)
+				return nil
+			}
+			if atSetup {
+				// The error is already known when start returns.
+				if err := p.Kill(); err != nil {
+					t.Errorf("Kill before Wait: %v", err)
+				}
+			}
+			_, _, err = p.Wait()
+			if !errors.Is(err, syscall.ECHILD) {
+				t.Errorf("Wait error = %v, want ECHILD", err)
+			}
+			if err := p.Kill(); err != nil {
+				t.Errorf("Kill after Wait: %v", err)
+			}
+			if len(targets) != 0 {
+				t.Errorf("signal targets after ECHILD = %v, want none", targets)
+			}
+		})
+	}
 }
 
 // TestBackgroundProcessNilStdinEOF proves direct execution with the nil-stdin
