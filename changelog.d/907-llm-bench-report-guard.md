@@ -1,0 +1,3 @@
+### Fixed — llm-bench no longer lets -report overwrite an input it should protect (#907)
+
+The output guard now compares a file that does not exist yet by the directory it would be created in, not by how that directory is spelled. A run started from a folder reached through a symlink (on macOS, any folder under `/tmp` or `/var`) or a bind mount could otherwise write its report over the judge cache it had just created. Inputs whose names are only whitespace, and a `-report` of only whitespace, are now checked like any other path. A whitespace `-judge-cache` still turns the cache off. `-discriminator-manifest-out` is now checked under the trimmed name it is written to, so a trailing space can no longer let it overwrite `-labels`.

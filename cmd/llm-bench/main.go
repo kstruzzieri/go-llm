@@ -813,12 +813,19 @@ func main() {
 		}
 		discriminationInputs := [][2]string{
 			{"-labels", *labelsPath}, {"-artifacts", *artifactsPath}, {"-corpus-manifest", *corpusManifestPath}}
-		if strings.TrimSpace(*discriminatorManifestOut) != "" {
-			refuseOutputAlias("discrimination-report", "-discriminator-manifest-out", *discriminatorManifestOut, discriminationInputs)
+		// The manifest writer trims its path; guard and write the same string (#907).
+		manifestOut := strings.TrimSpace(*discriminatorManifestOut)
+		reportInputs := discriminationInputs
+		if manifestOut != "" {
+			refuseOutputAlias("discrimination-report", "-discriminator-manifest-out", manifestOut, discriminationInputs)
+			// Output/output collision: both files are written by this invocation.
+			// Compare the spelling typed as well as the trimmed one the writer
+			// opens: on Windows "x " and "x" name one file.
+			reportInputs = append(reportInputs,
+				[2]string{"-discriminator-manifest-out", *discriminatorManifestOut},
+				[2]string{"-discriminator-manifest-out", manifestOut})
 		}
-		// Output/output collision: both files are written by this invocation.
-		refuseReportAlias("discrimination-report", *reportPath,
-			append(discriminationInputs, [2]string{"-discriminator-manifest-out", *discriminatorManifestOut}))
+		refuseReportAlias("discrimination-report", *reportPath, reportInputs)
 		report, err := runDiscriminationReport(discriminationOptions{
 			LabelsPath:               *labelsPath,
 			ArtifactsPath:            *artifactsPath,
@@ -826,7 +833,7 @@ func main() {
 			TopModels:                splitCommaList(*topModels),
 			FloorModel:               *floorModel,
 			GateSource:               *gateSource,
-			DiscriminatorManifestOut: *discriminatorManifestOut,
+			DiscriminatorManifestOut: manifestOut,
 		})
 		if err != nil {
 			log.Fatalf("llm-bench: discrimination-report: %v", err)
@@ -1376,30 +1383,63 @@ func mustLoadVerifiedFCSidemap(mode, path, committedDigest string) fcSidemapFile
 }
 
 // pathsAlias reports whether two paths name the same existing or future file.
-// Future paths are resolved through their nearest existing ancestor so a
-// symlinked parent cannot bypass an output/input collision check.
+// Existing files compare by identity (os.SameFile), so hardlinks and symlinks
+// match. A file that does not exist yet compares by the identity of its
+// nearest existing ancestor plus the components below it (sameFuture), so any
+// spelling of that directory (a symlinked parent, a bind mount, a $PWD alias)
+// matches (#907).
 func pathsAlias(a, b string) (bool, error) {
-	ac, ai, err := canonicalFuturePath(a)
+	af, err := canonicalFuturePath(a)
 	if err != nil {
 		return false, err
 	}
-	bc, bi, err := canonicalFuturePath(b)
+	bf, err := canonicalFuturePath(b)
 	if err != nil {
 		return false, err
 	}
-	if ac == bc {
+	if af.abs == bf.abs {
 		return true, nil
 	}
-	if ai != nil && bi != nil {
-		return os.SameFile(ai, bi), nil
+	if af.info != nil && bf.info != nil {
+		return os.SameFile(af.info, bf.info), nil
 	}
-	if ai != nil || bi != nil {
+	if af.info != nil || bf.info != nil {
 		return false, nil
 	}
-	return strings.EqualFold(ac, bc), nil
+	return sameFuture(af, bf), nil
 }
 
-func canonicalFuturePath(path string) (string, os.FileInfo, error) {
+// futurePath is a path's canonical spelling plus what identifies the file it
+// names: the file's own identity when it exists, else the identity of its
+// nearest existing ancestor and the components below that ancestor. The
+// spelling alone cannot identify a missing file: a relative path is spelled
+// through $PWD, which may name the working directory through a symlink or a
+// bind mount (#907).
+type futurePath struct {
+	abs      string      // canonical spelling: symlinks resolved down to the nearest existing ancestor
+	info     os.FileInfo // os.Stat of the path when it exists, else nil
+	ancestor os.FileInfo // when the path is missing: os.Stat of its nearest existing ancestor
+	rest     string      // when the path is missing: the components below ancestor, filepath.Join'ed
+}
+
+// child returns the missing file leaf directly below p.
+func (p futurePath) child(leaf string) futurePath {
+	if p.info != nil {
+		return futurePath{abs: filepath.Join(p.abs, leaf), ancestor: p.info, rest: leaf}
+	}
+	return futurePath{abs: filepath.Join(p.abs, leaf), ancestor: p.ancestor, rest: filepath.Join(p.rest, leaf)}
+}
+
+// sameFuture reports whether two missing files are the same future file: the
+// same spelling, or the same nearest existing ancestor with the same
+// components below it. Names that differ only in case are treated as the same
+// file, as on a case-insensitive file system.
+func sameFuture(a, b futurePath) bool {
+	return strings.EqualFold(a.abs, b.abs) ||
+		os.SameFile(a.ancestor, b.ancestor) && strings.EqualFold(a.rest, b.rest)
+}
+
+func canonicalFuturePath(path string) (futurePath, error) {
 	if path == "" {
 		path = "."
 	}
@@ -1407,37 +1447,37 @@ func canonicalFuturePath(path string) (string, os.FileInfo, error) {
 	if _, err := os.Lstat(path); err == nil {
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
-			return "", nil, fmt.Errorf("unresolved symlink %q: %w", path, err)
+			return futurePath{}, fmt.Errorf("unresolved symlink %q: %w", path, err)
 		}
 		abs, err := filepath.Abs(resolved)
 		if err != nil {
-			return "", nil, err
+			return futurePath{}, err
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			return "", nil, err
+			return futurePath{}, err
 		}
-		return abs, info, nil
+		return futurePath{abs: abs, info: info}, nil
 	} else if !os.IsNotExist(err) {
-		return "", nil, err
+		return futurePath{}, err
 	}
 
 	parent, leaf := filepath.Split(path)
 	parent = trimTrailingPathSeparators(parent)
 	if leaf == ".." {
-		return "", nil, fmt.Errorf("cannot resolve %q through a missing path component", path)
+		return futurePath{}, fmt.Errorf("cannot resolve %q through a missing path component", path)
 	}
 	if parent == "" {
 		parent = "."
 	}
 	if parent == path {
-		return "", nil, fmt.Errorf("no existing ancestor for %q", path)
+		return futurePath{}, fmt.Errorf("no existing ancestor for %q", path)
 	}
-	canonicalParent, _, err := canonicalFuturePath(parent)
+	canonicalParent, err := canonicalFuturePath(parent)
 	if err != nil {
-		return "", nil, err
+		return futurePath{}, err
 	}
-	return filepath.Join(canonicalParent, leaf), nil, nil
+	return canonicalParent.child(leaf), nil
 }
 
 func trimTrailingPathSeparators(path string) string {
@@ -1457,12 +1497,17 @@ func trimTrailingPathSeparators(path string) string {
 // Mirrors the hardened -blind-ingest -labels-out guard across EVERY output
 // flag (external PR review P1: -report could clobber the artifacts JSONL);
 // inputs are ordered (flag, path) pairs so the failure is deterministic.
-// Blank input paths (unset optional flags) are skipped so call sites can
-// list every mode input unconditionally.
+// Empty input paths (unset optional flags) are skipped so call sites can
+// list every mode input unconditionally. A whitespace-only input is compared
+// like any other path, because its consumer may read a file of that name
+// (#907); the exception is -judge-cache, whose own rule turns the cache off
+// for whitespace. Refusing a whitespace input its consumer would ignore is
+// deliberately conservative: refusing an odd pair is safe, overwriting an
+// input is not.
 func refuseOutputAlias(mode, outFlag, outPath string, inputs [][2]string) {
 	for _, in := range inputs {
 		inFlag, inPath := in[0], in[1]
-		if strings.TrimSpace(inPath) == "" {
+		if inPath == "" || inFlag == "-judge-cache" && strings.TrimSpace(inPath) == "" {
 			continue
 		}
 		if inFlag == "-judge-cache" {
@@ -1489,9 +1534,11 @@ func refuseOutputAlias(mode, outFlag, outPath string, inputs [][2]string) {
 }
 
 // refuseReportAlias applies refuseOutputAlias to the -report flag when it is
-// set (an empty -report writes to stdout and can alias nothing).
+// set (an empty -report writes to stdout and can alias nothing). "Set" is the
+// report writers' own test, reportPath != "": they write a whitespace-only
+// -report to a file of that name (#907).
 func refuseReportAlias(mode, reportPath string, inputs [][2]string) {
-	if strings.TrimSpace(reportPath) == "" {
+	if reportPath == "" {
 		return
 	}
 	refuseOutputAlias(mode, "-report", reportPath, inputs)
