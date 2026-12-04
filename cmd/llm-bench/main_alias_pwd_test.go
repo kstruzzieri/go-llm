@@ -117,3 +117,41 @@ func TestMainWhitespaceJudgeCacheIsNotGuarded(t *testing.T) {
 		t.Fatalf("whitespace -judge-cache should disable the cache unguarded and reach the trace load: %v\n%s", err, out)
 	}
 }
+
+// TestMainWhitespaceDiscriminatorManifestOutIsNotGuarded pins the matching rule
+// for -discriminator-manifest-out: a whitespace-only value disables manifest
+// writing (manifestOut == ""), so it must not be added to -report's collision
+// list and refuse -report " ".
+func TestMainWhitespaceDiscriminatorManifestOutIsNotGuarded(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkInvalid := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("invalid jsonl\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	labels := mkInvalid("labels.jsonl")
+	arts := mkInvalid("artifacts.jsonl")
+	corpus := mkInvalid("corpus.jsonl")
+	cmd := exec.Command(os.Args[0],
+		"-discrimination-report",
+		"-labels", labels,
+		"-artifacts", arts,
+		"-corpus-manifest", corpus,
+		"-discriminator-manifest-out", " ",
+		"-report", " ")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "LLM_BENCH_TEST_MAIN=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "discrimination: -top-models is required") ||
+		strings.Contains(string(out), "-discriminator-manifest-out") {
+		t.Fatalf("whitespace -discriminator-manifest-out should disable the manifest unguarded and reach runDiscriminationReport: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, " ")); !os.IsNotExist(err) {
+		t.Fatalf("invalid inputs should fail before -report is written: stat err = %v", err)
+	}
+}

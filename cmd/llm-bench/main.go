@@ -815,16 +815,17 @@ func main() {
 			{"-labels", *labelsPath}, {"-artifacts", *artifactsPath}, {"-corpus-manifest", *corpusManifestPath}}
 		// The manifest writer trims its path; guard and write the same string (#907).
 		manifestOut := strings.TrimSpace(*discriminatorManifestOut)
+		reportInputs := discriminationInputs
 		if manifestOut != "" {
 			refuseOutputAlias("discrimination-report", "-discriminator-manifest-out", manifestOut, discriminationInputs)
-		}
-		// Output/output collision: both files are written by this invocation.
-		// Compare the spelling typed as well as the trimmed one the writer
-		// opens: on Windows "x " and "x" name one file.
-		refuseReportAlias("discrimination-report", *reportPath,
-			append(discriminationInputs,
+			// Output/output collision: both files are written by this invocation.
+			// Compare the spelling typed as well as the trimmed one the writer
+			// opens: on Windows "x " and "x" name one file.
+			reportInputs = append(reportInputs,
 				[2]string{"-discriminator-manifest-out", *discriminatorManifestOut},
-				[2]string{"-discriminator-manifest-out", manifestOut}))
+				[2]string{"-discriminator-manifest-out", manifestOut})
+		}
+		refuseReportAlias("discrimination-report", *reportPath, reportInputs)
 		report, err := runDiscriminationReport(discriminationOptions{
 			LabelsPath:               *labelsPath,
 			ArtifactsPath:            *artifactsPath,
