@@ -68,6 +68,7 @@ type publicationTarget struct {
 	path      string
 	canonical string
 	info      os.FileInfo
+	future    futurePath // identifies the target while it does not exist (#907)
 }
 
 type filePublicationOps struct {
@@ -90,7 +91,7 @@ func inspectFilePublicationTarget(path string) (publicationTarget, error) {
 	if parent == "" {
 		parent = "."
 	}
-	canonicalParent, _, err := canonicalFuturePath(parent)
+	canonicalParent, err := canonicalFuturePath(parent)
 	if err != nil {
 		return publicationTarget{}, err
 	}
@@ -101,7 +102,8 @@ func inspectFilePublicationTarget(path string) (publicationTarget, error) {
 	if os.IsNotExist(err) {
 		info = nil
 	}
-	return publicationTarget{path: path, canonical: filepath.Join(canonicalParent, leaf), info: info}, nil
+	future := canonicalParent.child(leaf)
+	return publicationTarget{path: path, canonical: future.abs, info: info, future: future}, nil
 }
 
 func publicationTargetsAlias(left, right publicationTarget) bool {
@@ -111,7 +113,7 @@ func publicationTargetsAlias(left, right publicationTarget) bool {
 	if left.info != nil && right.info != nil {
 		return os.SameFile(left.info, right.info)
 	}
-	return left.info == nil && right.info == nil && strings.EqualFold(left.canonical, right.canonical)
+	return left.info == nil && right.info == nil && sameFuture(left.future, right.future)
 }
 
 func publishFileSet(replacements []filePublication, removals []string) (filePublicationOutcome, error) {
