@@ -462,9 +462,9 @@ func gitContextProblem(err error) attentionEntry {
 	noGit := keep("-no-git-context")
 	switch ge.kind {
 	case gitRefusedInclude, gitRefusedFilter:
-		config, file := "the repository's local config", parts(keep(".git/config"))
+		config, edit := "the repository's local config", "git config --local --edit"
 		if ge.worktree {
-			config, file = "the worktree's config", parts("the worktree's ", keep("config.worktree"))
+			config, edit = "the worktree's config", "git config --worktree --edit"
 		}
 		what := " includes another file"
 		if ge.kind == gitRefusedFilter {
@@ -472,10 +472,10 @@ func gitContextProblem(err error) attentionEntry {
 		}
 		e.headline = parts("git context is off: " + config + what)
 		e.reason = parts("It sets ", field(ge.key), ".")
-		e.fix = parts("remove it from ", file, ", or pass ", noGit)
+		e.fix = parts("remove the setting with ", keep(edit), ", or pass ", noGit)
 	case gitRefusedRelocated:
 		e.headline = parts("git context is off: the repository's config moves the work tree (", keep("core.worktree"), ")")
-		e.fix = parts("remove ", keep("core.worktree"), " from ", keep(".git/config"), ", or pass ", noGit)
+		e.fix = parts("find the setting with ", keep("git config --show-origin --get core.worktree"), " and remove it from that config, or pass ", noGit)
 	case gitTooOld:
 		e.headline = parts(fmt.Sprintf("git context is off: Git %d.%d is older than %d.%d", ge.major, ge.minor, gitLazyFetchMajor, gitLazyFetchMinor))
 		e.fix = parts(fmt.Sprintf("install Git %d.%d or later, or pass ", gitLazyFetchMajor, gitLazyFetchMinor), noGit)

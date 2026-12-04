@@ -111,6 +111,9 @@ func TestPrepareStdioRejectsPathExtSeparatorsBeforeLookup(t *testing.T) {
 			if err.Error() != want {
 				t.Errorf("prepare(PATHEXT=%q) error = %q, want fixed text %q without the value", tt.pathExt, err.Error(), want)
 			}
+			if rule, repair := failure.LaunchRule(); rule != "PATHEXT must not contain path delimiters" || repair != "remove path delimiters from PATHEXT" {
+				t.Errorf("LaunchRule() = %q, %q", rule, repair)
+			}
 		})
 	}
 }

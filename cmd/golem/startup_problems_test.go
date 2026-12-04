@@ -33,7 +33,7 @@ func entryFlat(headline, consequence, fix string) string {
 }
 
 // ignoredFor parses and validates args, normalizes them with run's
-// normalizeFlags, and returns each ignored-flag problem as problemText.
+// normalizeFlags, and renders the ignored flags under the resolved policy.
 func ignoredFor(t *testing.T, args ...string) []string {
 	t.Helper()
 	f, err := parseFlags(args)
@@ -43,10 +43,14 @@ func ignoredFor(t *testing.T, args ...string) []string {
 	if err := validateFlags(f); err != nil {
 		t.Fatalf("validateFlags(%q) = %v", args, err)
 	}
-	_, ignored, _ := normalizeFlags(f)
+	f, ignored, _ := normalizeFlags(f)
 	var out []string
 	for _, ig := range ignored {
 		out = append(out, problemText(ig.problem()))
+	}
+	profile, _, _ := resolveProfile(f)
+	if p := feedbackNoRagProblem(applyProfileGates(f, profile, resolveSandbox(f))); p != nil {
+		out = append(out, problemText(*p))
 	}
 	return out
 }
@@ -109,9 +113,9 @@ func TestIgnoredFlagsNameOnlyAsked(t *testing.T) {
 		{"A9 -no-session", []string{"-no-session", "-agent-memory"}, []string{
 			"-agent-memory was ignored: -no-session turns sessions off | Golem works without agent memory. | drop -no-session, or drop -agent-memory"}},
 		{"A10 REPL", []string{"-feedback", "-no-rag"}, []string{
-			"-feedback was ignored: -no-rag turns off the retrieval it ranks | Golem works without feedback ranking. | drop -no-rag, or drop -feedback"}},
+			"-feedback was ignored: -no-rag turns off the retrieval it ranks | Golem works without feedback ranking. | drop -feedback"}},
 		{"A10 -p -feedback-db", []string{"-p", "x", "-feedback", "-feedback-db", "fb.db", "-no-rag"}, []string{
-			"-feedback was ignored: -no-rag turns off the retrieval it ranks | Golem works without feedback ranking. | drop -no-rag, or drop -feedback and -feedback-db"}},
+			"-feedback was ignored: -no-rag turns off the retrieval it ranks | Golem works without feedback ranking. | drop -feedback and -feedback-db"}},
 		{"A10 not in task mode, which has A2", withArgs(taskModeArgs, "-feedback", "-no-rag"), []string{
 			"-feedback was ignored: task mode does not rank retrieval | Golem works without feedback ranking. | drop -feedback"}},
 		{"recorded in row order", withArgs(taskModeArgs, "-agent-memory", "-grounding", "-trace", "-session", "s"), []string{
@@ -119,9 +123,13 @@ func TestIgnoredFlagsNameOnlyAsked(t *testing.T) {
 			"-trace was ignored for task mode's work | The trace sink opens, but task activity is not recorded there. | drop -trace",
 			"-grounding was ignored: task mode runs no answer turns | Nothing is checked against retrieved evidence. | drop -grounding",
 			"-agent-memory was ignored: task mode keeps no memory | Golem works without agent memory. | drop -agent-memory"}},
+		{"A10 native sandbox", []string{"-sandbox", "seatbelt", "-feedback", "-no-rag"}, []string{
+			"-feedback was ignored: -no-rag turns off the retrieval it ranks | Golem works without feedback ranking. | drop -feedback"}},
+		{"A10 trusted without auto-index", []string{"-profile", "trusted", "-feedback", "-no-rag", "-no-auto-index"}, []string{
+			"-feedback was ignored: -no-rag turns off the retrieval it ranks | Golem works without feedback ranking. | drop -no-rag to rank results when a compatible index is available, or drop -feedback"}},
 		{"A9 before A10", []string{"-no-session", "-agent-memory", "-feedback", "-no-rag"}, []string{
 			"-agent-memory was ignored: -no-session turns sessions off | Golem works without agent memory. | drop -no-session, or drop -agent-memory",
-			"-feedback was ignored: -no-rag turns off the retrieval it ranks | Golem works without feedback ranking. | drop -no-rag, or drop -feedback"}},
+			"-feedback was ignored: -no-rag turns off the retrieval it ranks | Golem works without feedback ranking. | drop -feedback"}},
 		{"task mode alone", taskModeArgs, nil},
 		{"planning mode alone", planningModeArgs, nil},
 		{"REPL flags that apply", []string{"-trace", "-feedback", "-agent-memory", "-allow-write"}, nil},
@@ -247,12 +255,14 @@ func TestFeedbackNoRagIgnored(t *testing.T) {
 		want  string
 	}{
 		{"REPL", func(*testing.T) []string { return []string{"-feedback"} },
-			entryFlat(head, cons, "drop -no-rag, or drop -feedback")},
+			entryFlat(head, cons, "drop -feedback")},
 		{"-p", func(*testing.T) []string { return []string{"-p", "say done", "-feedback"} },
-			entryFlat(head, cons, "drop -no-rag, or drop -feedback")},
+			entryFlat(head, cons, "drop -feedback")},
+		{"trusted -p", func(*testing.T) []string { return []string{"-profile", "trusted", "-p", "say done", "-feedback"} },
+			entryFlat(head, cons, "drop -no-rag to rank results when a compatible index is available, or drop -feedback")},
 		{"REPL -feedback-db", func(t *testing.T) []string {
 			return []string{"-feedback", "-feedback-db", filepath.Join(t.TempDir(), "fb.db")}
-		}, entryFlat(head, cons, "drop -no-rag, or drop -feedback and -feedback-db")},
+		}, entryFlat(head, cons, "drop -feedback and -feedback-db")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spacingEnv(t)
@@ -583,9 +593,9 @@ func TestStoreEntryCopy(t *testing.T) {
 			resource: filepath.Join(home, "g", "m.db.keys"), dest: filepath.Join(home, "t", "m.db.keys")}},
 			"agent memory is off: its signing keys are still in ~/g/m.db.keys", "", "Golem works without agent memory.",
 			"move ~/g/m.db.keys to ~/t/m.db.keys, then restart golem"},
-		{"flag unusable", []storeIssue{is(featureFeedback, storeFlagUnusable, "")},
+		{"flag unusable", []storeIssue{{feature: featureFeedback, cause: storeFlagUnusable, explicit: true}},
 			"behavioral feedback is off: -feedback-db could not be used", "", "Golem works without feedback ranking.",
-			"check -feedback-db, or drop -feedback"},
+			"check -feedback-db, or drop -feedback and -feedback-db"},
 		{"flag inside", []storeIssue{is(featureFeedback, storeFlagInside, "")},
 			"-feedback-db must name a file outside the workspace", "", "Golem works without feedback ranking.",
 			"point -feedback-db at a file outside the workspace"},
@@ -610,6 +620,40 @@ func TestStoreEntryCopy(t *testing.T) {
 	}
 }
 
+// Following the drop instruction should disable feedback and leave a valid
+// command, both with the default database and with an explicit value.
+func TestFeedbackStoreDropRepair(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	failOpen := func(context.Context, string, string, func(string)) (*feedbackService, error) {
+		return nil, fs.ErrPermission
+	}
+	for _, db := range []string{"", ":memory:", filepath.Join(t.TempDir(), "feedback.db")} {
+		args := []string{"-v", "-feedback"}
+		if db != "" {
+			args = append(args, "-feedback-db="+db)
+		}
+		_, issue := openConfiguredFeedback(t.Context(), true, root, db, os.Getenv, nil, failOpen)
+		fix := partsText(storeEntry([]storeIssue{issue}).fix)
+		_, drop, ok := strings.Cut(fix, ", or drop ")
+		if !ok {
+			t.Fatalf("missing drop instruction in %q", fix)
+		}
+		flagsToDrop := strings.Split(drop, " and ")
+		repaired := slices.DeleteFunc(args, func(arg string) bool {
+			flagName, _, _ := strings.Cut(arg, "=")
+			return slices.Contains(flagsToDrop, flagName)
+		})
+		f, err := parseFlags(repaired)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateFlags(f); err != nil || f.feedback || f.feedbackDB != "" || !f.verbose {
+			t.Errorf("database %q, repair %q leaves %q: %v", db, drop, repaired, err)
+		}
+	}
+}
+
 // Two features that fail on one file but repair differently are two
 // entries, each with its own Fix: -feedback-db naming memory's file.
 func TestSharedFileDifferentRepairsSeparate(t *testing.T) {
@@ -630,7 +674,7 @@ func TestSharedFileDifferentRepairsSeparate(t *testing.T) {
 	for _, want := range []string{
 		flat("── 2 need attention"),
 		entryFlat("1  behavioral feedback is off: "+shown+" could not be opened", "Golem works without feedback ranking.",
-			"check "+shown+", or drop -feedback"),
+			"check "+shown+", or drop -feedback and -feedback-db"),
 		entryFlat("2  memory and agent memory are off: "+db+" could not be opened",
 			"/remember and memory_search are unavailable. Golem works without agent memory.", "check that "+dir+" is writable, then restart golem"),
 	} {
@@ -683,7 +727,7 @@ func TestInvalidSessionIDProblem(t *testing.T) {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
 	want := entryFlat(`1  -session "bad\u202eid" is not a valid session id`, "Golem works; this session is not saved.",
-		"fix the -session value (a printed id, or a name using A-Z a-z 0-9 . _ -), or pass -fresh for a new session")
+		"fix the -session value (a printed id, or a name using A-Z a-z 0-9 . _ -), or replace -session <id> with -fresh for a new session")
 	if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
 		t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
 	}
@@ -929,9 +973,9 @@ func TestDBFlagValueNeverPrinted(t *testing.T) {
 		name, flag, value, entry string
 	}{
 		{"feedback rejected", "-feedback-db", "file://user:" + secret + "@localhost" + uriPath(filepath.Join(dir, "f.db")),
-			"behavioral feedback is off: -feedback-db could not be used Golem works without feedback ranking. Fix: check -feedback-db, or drop -feedback"},
+			"behavioral feedback is off: -feedback-db could not be used Golem works without feedback ranking. Fix: check -feedback-db, or drop -feedback and -feedback-db"},
 		{"feedback open fails", "-feedback-db", uri + "?cache=private&" + secret,
-			"behavioral feedback is off: " + folder + " could not be opened Golem works without feedback ranking. Fix: check " + folder + ", or drop -feedback"},
+			"behavioral feedback is off: " + folder + " could not be opened Golem works without feedback ranking. Fix: check " + folder + ", or drop -feedback and -feedback-db"},
 		{"rag-db rejected", "-rag-db", "file://user:" + secret + "@localhost" + uriPath(filepath.Join(dir, "r.db")),
 			"retrieval is off: -rag-db could not be opened"},
 		{"rag-db open fails", "-rag-db", uri + "?cache=private&" + secret,
@@ -1000,6 +1044,15 @@ func TestSavedSessionUnreadable(t *testing.T) {
 		"Golem works; this session is not saved.", "pass -fresh to start a new session (the saved one is kept), or pass -no-session")
 	if a := flat(attentionOf(stderr)); !strings.Contains(a, flat(want)) || strings.Contains(a, "Detail:") {
 		t.Errorf("needs attention lacks %q, or has a detail:\n%s", want, stderr)
+	}
+	// Select the very same row by its printed ID: adding -fresh to that
+	// command would fail flag validation, so the repair must replace -session.
+	_, stderr, err = runView(t, "", storeHooks(t), args("-session", workspaceID(root))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := flat(attentionOf(stderr)); !strings.Contains(got, "replace -session <id> with -fresh to start a new session") {
+		t.Errorf("named session repair:\n%s", got)
 	}
 	// -fresh persists a new session in the same database: a run that skipped
 	// persistence would print no problem either, so the session is checked.

@@ -197,18 +197,20 @@ func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB 
 		// the opener while checking its resolved file.
 		disk, err := feedbackDiskPath(dbPath)
 		if err != nil {
-			return nil, storeIssue{feature: featureFeedback, cause: storeFlagUnusable, detail: safeCause(err)}
+			return nil, storeIssue{feature: featureFeedback, cause: storeFlagUnusable, detail: safeCause(err), explicit: true}
 		}
 		shown = disk
 		if err := validatePathOutsideWorkspace(disk, root); errors.Is(err, pathguard.ErrInsideRoot) {
 			return nil, storeIssue{feature: featureFeedback, cause: storeFlagInside}
 		} else if err != nil {
-			return nil, storeIssue{feature: featureFeedback, cause: storeOpen, resource: disk, detail: safeCause(err)}
+			return nil, storeIssue{feature: featureFeedback, cause: storeOpen, resource: disk, detail: safeCause(err), explicit: true}
 		}
 	}
 	svc, err := open(ctx, root, dbPath, warn)
 	if err != nil {
-		return nil, storeIssueFor(getenv, root, featureFeedback, shown, err)
+		issue := storeIssueFor(getenv, root, featureFeedback, shown, err)
+		issue.explicit = explicitDB != ""
+		return nil, issue
 	}
 	return svc, storeIssue{}
 }

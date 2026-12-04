@@ -26,7 +26,8 @@ type AdmissionError struct {
 	// ConnectionChanges lists fixed labels for a changed connection identity
 	// (connection_changed). Never values, paths or fingerprints.
 	ConnectionChanges []string
-	detail            string // fixed text naming the rule, shown after Reason
+	detail            string // fixed text naming the launch rule, shown after Reason
+	launchRepair      string // fixed action for the failed rule
 	cause             error
 }
 
@@ -70,6 +71,13 @@ func (e *AdmissionError) Error() string {
 // adds the review hint exactly when it is true.
 func (e *AdmissionError) NeedsReview() bool {
 	return e.CandidateDigest != "" || reviewReasons[e.Reason]
+}
+
+// LaunchRule returns the failed launch rule and its repair, or two empty
+// strings when no launch rule failed. Both are fixed text and contain no
+// paths, arguments, environment values or underlying error text.
+func (e *AdmissionError) LaunchRule() (rule, repair string) {
+	return strings.TrimPrefix(e.detail, "mcpclient: "), e.launchRepair
 }
 
 // Unwrap permits cancellation/conflict checks without displaying the cause.
@@ -327,7 +335,7 @@ func inspectOrApprove(ctx context.Context, impl Implementation, server Server, p
 	conn, err := pins.digestConnection(ctx, prepared.identity)
 	if err != nil {
 		// As in connectOne: an unfingerprintable identity is an unusable launch.
-		return nil, launchInvalid(server.Alias, invalidIdentity, err)
+		return nil, launchInvalid(server.Alias, invalidIdentity, repairIdentity, err)
 	}
 	if want != nil && !equalTag(conn.fingerprint, want.Connection) {
 		return nil, admissionFailure(server.Alias, "connection_mismatch", nil)

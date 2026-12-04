@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -181,6 +183,54 @@ func TestMCPRefusedAliasRepairs(t *testing.T) {
 			t.Errorf("want %q once and no entry:\n%s", line, stderr)
 		}
 	})
+}
+
+func TestMCPLaunchAndCancellationRepairs(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateUserDirs(t)
+	missing := mcpclient.StdioServer("fs", []string{filepath.Join(root, "private-fixture-executable")}).WithDir(root)
+	server := mcpclient.HTTPServer("fs", "http://127.0.0.1:9/mcp")
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithTimeout(t.Context(), 0)
+	defer stop()
+	for _, tc := range []struct {
+		name     string
+		ctx      context.Context
+		server   mcpclient.Server
+		headline string
+		fix      string
+		headless string
+	}{
+		{"missing executable", t.Context(), missing, "executable not found or not executable",
+			"set the server command to the absolute path of an executable program, then restart golem",
+			`server "fs": launch_invalid: mcpclient: executable not found or not executable`},
+		{"deadline", expired, server, "attaching the server timed out",
+			"check that MCP server fs is ready and responding, then restart golem", `server "fs": canceled`},
+		{"cancellation", canceled, server, "startup was canceled", "run golem again", `server "fs": canceled`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, warnings, err := connectMCP(tc.ctx, root, []mcpclient.Server{tc.server}, false)
+			if manager != nil {
+				defer func() { _ = manager.Close() }()
+			}
+			var refused *mcpclient.AdmissionError
+			if err != nil || len(warnings) != 1 || !errors.As(warnings[0], &refused) {
+				t.Fatalf("connectMCP: warnings=%v, err=%v", warnings, err)
+			}
+			if got := refused.Error(); got != tc.headless {
+				t.Errorf("headless refusal = %q, want %q", got, tc.headless)
+			}
+			entry := mcpRefusalProblem(refused)
+			if got := partsText(entry.headline); got != "MCP server fs was not attached: "+tc.headline {
+				t.Errorf("headline = %q", got)
+			}
+			if got := partsText(entry.fix); got != tc.fix {
+				t.Errorf("fix = %q, want %q", got, tc.fix)
+			}
+		})
+	}
 }
 
 // Ruling 4: a pin store that cannot open is said once in the REPL, by its

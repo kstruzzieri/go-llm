@@ -73,18 +73,18 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		// The opener gets the value; what golem shows is the file SQLite
 		// opens for it, never the value, whose URI user or query can carry
 		// credentials.
-		_, shown, _ := sqlitedsn.Resolve(opts.ragDB, 0)
-		reader, dec, _, err := buildGatedRetriever(ctx, cfg, router, opts.ragDB, expected, opts.weighter, opts.progressive, opts.recorder, opts.usage)
+		shown, err := sqlitedsn.ReadOnlyDiskPath(opts.ragDB)
+		if err != nil {
+			return retrieveResult{issue: stageIssue(err, true, ""), suppressNotice: true}
+		}
+		reader, dec, _, err := buildGatedRetrieverAt(ctx, cfg, router, shown, expected, opts)
 		if err != nil {
 			return retrieveResult{issue: stageIssue(err, true, shown), suppressNotice: true}
 		}
 		if reader == nil {
 			return retrieveResult{issue: gateIssue(dec, true, shown, expected), suppressNotice: true}
 		}
-		line := "retrieve: rag-db"
-		if shown != "" {
-			line += " " + displayField(shown)
-		}
+		line := "retrieve: rag-db " + displayField(shown)
 		return retrieveResult{reader: reader, line: line, suppressNotice: true, issue: gateIssue(dec, true, shown, expected)}
 	}
 
@@ -103,7 +103,7 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		}
 		return retrieveResult{issue: stageIssue(err, false, ""), suppressNotice: true}
 	}
-	reader, dec, stats, err := buildGatedRetriever(ctx, cfg, router, gen.dbPath, expected, opts.weighter, opts.progressive, opts.recorder, opts.usage)
+	reader, dec, stats, err := buildGatedRetrieverAt(ctx, cfg, router, gen.dbPath, expected, opts)
 	if err != nil {
 		// An index exists but could not be opened/probed: the issue already
 		// explains why, so suppress the contradictory generic "no index"

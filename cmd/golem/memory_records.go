@@ -213,10 +213,13 @@ func openRecords(ctx context.Context, getenv func(string) string, root string, d
 		}
 	}
 	rs, err := newMemoryRecordStore(ctx, db, cfg)
+	var incomplete *memory.IncompleteInitializationError
 	switch {
 	case err == nil:
 		rt.records = rs
 		return storeIssue{}
+	case errors.As(err, &incomplete):
+		return storeIssue{feature: featureAgentMemory, cause: storeMissingMarker, resource: dbPath, keyID: incomplete.KeyID}
 	case errors.Is(err, memory.ErrSigningIdentity):
 		// A missing folder is a creation only when the store tried to create
 		// keys: an initialized store loads current.pem, and its absence

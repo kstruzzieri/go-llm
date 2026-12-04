@@ -583,8 +583,8 @@ func applyOneShotMode(asked, f flags) (flags, []ignoredFlags) {
 
 // normalizeFlags applies the mode rules to asked, the flags as passed, in
 // run's order: task mode, planning mode, one-shot, then agent memory's session
-// gate and -feedback's -no-rag check. It returns the effective flags, every
-// flag a mode or gate ignored (rows A1-A10, in recorded order, each naming
+// gate. It returns the effective flags, every
+// flag a mode or gate ignored (rows A1-A9, in recorded order, each naming
 // only flags in asked), and whether agent memory survives its gate.
 // Normalization is the mode functions'; nothing here changes a flag.
 func normalizeFlags(asked flags) (f flags, ignored []ignoredFlags, wantAgentMemory bool) {
@@ -595,9 +595,6 @@ func normalizeFlags(asked flags) (f flags, ignored []ignoredFlags, wantAgentMemo
 	wantAgentMemory, agentMemory := agentMemoryRequest(asked, f)
 	if agentMemory != nil {
 		ignored = append(ignored, *agentMemory)
-	}
-	if fb := feedbackIgnoredByNoRag(asked); fb != nil {
-		ignored = append(ignored, *fb)
 	}
 	return f, ignored, wantAgentMemory
 }
@@ -1169,6 +1166,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// runtime receive; validateFlags already rejected bad values.
 	sandbox := resolveSandbox(f)
 	f = applyProfileGates(f, profile, sandbox)
+	if p := feedbackNoRagProblem(f); p != nil {
+		view.problems = append(view.problems, *p)
+	}
 	retrievalEnabled := !f.suppressAutoTools && !f.noRag
 
 	root, err := filepath.Abs(f.root)
@@ -2093,7 +2093,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			if id, ierr := resolveSessionID(sessionIDOpts{fresh: f.fresh, explicit: f.sessionID, root: root}); ierr != nil {
 				view.problems = append(view.problems, invalidSessionProblem(f.sessionID))
 			} else if s, info, oerr := openSession(ctx, dbPath, id); oerr != nil {
-				view.addStore(storeIssueFor(os.Getenv, root, featureSessions, dbPath, oerr))
+				issue := storeIssueFor(os.Getenv, root, featureSessions, dbPath, oerr)
+				issue.explicit = f.sessionID != ""
+				view.addStore(issue)
 			} else {
 				sessn = s
 				sessionLine = info.line()

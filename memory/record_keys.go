@@ -53,6 +53,20 @@ type RecordStoreConfig struct {
 // The returned error wraps it and names that identity's key ID.
 var ErrIncompleteInitialization = errors.New("memory: signing initialization incomplete; operator recovery required")
 
+// IncompleteInitializationError identifies the existing filesystem key when
+// the database has no committed signing initialization.
+type IncompleteInitializationError struct {
+	KeyID string // public ID of the existing signing key
+}
+
+// Error names the incomplete initialization and the key that needs recovery.
+func (e *IncompleteInitializationError) Error() string {
+	return fmt.Sprintf("%s (key %s)", ErrIncompleteInitialization, e.KeyID)
+}
+
+// Unwrap preserves the ErrIncompleteInitialization sentinel for callers.
+func (e *IncompleteInitializationError) Unwrap() error { return ErrIncompleteInitialization }
+
 // ErrSigningIdentity is matched (errors.Is) by a NewMemoryRecordStore or
 // OpenRecordStore failure in its signing identity: loading, creating or
 // checking the keys in KeyDir and their retained verifiers, or the injected
@@ -199,7 +213,7 @@ func (s *MemoryRecordStore) configureSigning(ctx context.Context, config RecordS
 			return false, fmt.Errorf("memory: load signing identity: %w", err)
 		}
 		if !initialized && !created {
-			return false, fmt.Errorf("%w (key %s)", ErrIncompleteInitialization, current.KeyID())
+			return false, &IncompleteInitializationError{KeyID: current.KeyID()}
 		}
 		config.Signer = current
 		config.Verifiers, err = loadRecordVerifiers(config.KeyDir, current.Verifier())

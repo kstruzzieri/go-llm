@@ -239,7 +239,7 @@ func connectOne(ctx context.Context, impl Implementation, s Server, opts Connect
 	if err != nil {
 		// An identity that cannot be fingerprinted (non-UTF-8 argv or path)
 		// is an unusable launch, not a pin store fault.
-		return nil, nil, []error{launchInvalid(s.Alias, invalidIdentity, err)}
+		return nil, nil, []error{launchInvalid(s.Alias, invalidIdentity, repairIdentity, err)}
 	}
 	// Preflight (spec §5.8 step 3): nothing is launched or contacted unless
 	// this is permitted first contact or the pinned connection matches.

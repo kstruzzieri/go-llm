@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -23,7 +24,7 @@ const (
 	modeNoSession = "-no-session" // A9 only: sessions are off by flag, not by mode
 )
 
-// ignoredKind is the row (#857 A1-A10) of a flag a mode ignored.
+// ignoredKind is the row (#857 A1-A9) of a flag a mode ignored.
 type ignoredKind int
 
 const (
@@ -36,12 +37,11 @@ const (
 	ignoredApproval                                  // A7: -allow-write/-allow-exec under -p
 	ignoredScratch                                   // A8: -scratch under -p, with A7
 	ignoredAgentMemorySession                        // A9: -agent-memory without a session
-	ignoredFeedbackNoRag                             // A10: -feedback with -no-rag
 )
 
 // ignoredFlags is flags the user passed that a mode ignored. mode is the mode
 // the entry names (modeTask, modePlanning, modeOneShot, or modeNoSession for
-// A9; unset for A10); flags are the asked flags the entry names, in order; mounted, for A7,
+// A9); flags are the asked flags the entry names, in order; mounted, for A7,
 // is the gated tools -allow-tool mounted after both filters.
 type ignoredFlags struct {
 	mode    string
@@ -63,7 +63,7 @@ func flagParts(flags []string) []textPart {
 	return out
 }
 
-// problem is the needs-attention entry for i, copy as #857 rows A1-A10.
+// problem is the needs-attention entry for i, copy as #857 rows A1-A9.
 func (i ignoredFlags) problem() attentionEntry {
 	names := flagParts(i.flags)
 	verb := " was ignored"
@@ -116,10 +116,6 @@ func (i ignoredFlags) problem() attentionEntry {
 		return attentionEntry{headline: parts("-agent-memory was ignored: -no-session turns sessions off"),
 			consequence: "Golem works without agent memory.",
 			fix:         parts("drop ", keep("-no-session"), ", or drop ", keep("-agent-memory"))}
-	case ignoredFeedbackNoRag:
-		return attentionEntry{headline: parts("-feedback was ignored: -no-rag turns off the retrieval it ranks"),
-			consequence: "Golem works without feedback ranking.",
-			fix:         parts("drop ", keep("-no-rag"), ", or drop ", names)}
 	}
 	panic("ignoredFlags: unknown kind")
 }
@@ -203,13 +199,17 @@ func feedbackFlags(asked flags) []string {
 	return []string{"-feedback"}
 }
 
-// feedbackIgnoredByNoRag is row A10: -feedback with -no-rag outside task and
-// planning mode, where feedback has no retrieval to rank and never opens.
-func feedbackIgnoredByNoRag(asked flags) *ignoredFlags {
-	if !asked.feedback || !asked.noRag || agentflowMode(asked) {
+// feedbackNoRagProblem is row A10 after profile and sandbox resolution.
+func feedbackNoRagProblem(f flags) *attentionEntry {
+	if !f.feedback || !f.noRag || agentflowMode(f) {
 		return nil
 	}
-	return &ignoredFlags{kind: ignoredFeedbackNoRag, flags: feedbackFlags(asked)}
+	fix := parts("drop ", flagParts(feedbackFlags(f)))
+	if !f.suppressAutoTools {
+		fix = parts("drop ", keep("-no-rag"), " to rank results when a compatible index is available, or ", fix)
+	}
+	return &attentionEntry{headline: parts("-feedback was ignored: -no-rag turns off the retrieval it ranks"),
+		consequence: "Golem works without feedback ranking.", fix: fix}
 }
 
 // storeFeature is a feature that keeps its state in golem's data directory,
@@ -269,6 +269,7 @@ const (
 	storeKeys                                // B6: existing signing keys could not be opened
 	storeKeysCreate                          // B6: new signing keys could not be created
 	storeKeysLegacy                          // B6: the keys are where go-llm kept them before #648
+	storeMissingMarker                       // an existing key has no matching database initialization marker
 	storeFlagInside                          // B8: an explicit -feedback-db inside the workspace
 	storeFlagUnusable                        // an explicit -feedback-db that names no file golem can resolve
 )
@@ -282,7 +283,9 @@ type storeIssue struct {
 	cause    storeCause
 	resource string
 	dest     string
+	keyID    string // public ID of the existing key for storeMissingMarker
 	detail   string
+	explicit bool // the repair must account for a supplied -session or -feedback-db
 }
 
 // storeStageError carries the stage at which an opened store failed, keeping
@@ -400,7 +403,14 @@ func storeEntry(g []storeIssue) attentionEntry {
 	case featureSessions:
 		e.fix = parts("check that ", dir, " is writable, or pass ", keep("-no-session"))
 	case featureFeedback:
+		if si.cause == storeFlagUnusable {
+			// A rejected URI can carry credentials. Name only the flag.
+			path = keep("-feedback-db")
+		}
 		e.fix = parts("check ", path, ", or drop ", keep("-feedback"))
+		if si.explicit {
+			e.fix = append(e.fix, plain(" and "), keep("-feedback-db"))
+		}
 	}
 	switch si.cause {
 	case storeOpen:
@@ -412,7 +422,7 @@ func storeEntry(g []storeIssue) attentionEntry {
 		// The database works (-fresh opens it); one saved conversation
 		// does not decode. -fresh leaves its row in place.
 		e.headline = parts(subject, "the saved session in ", path, " could not be read")
-		e.fix = parts("pass ", keep("-fresh"), " to start a new session (the saved one is kept), or pass ", keep("-no-session"))
+		e.fix = parts(freshSessionFix(si.explicit), " to start a new session (the saved one is kept), or pass ", keep("-no-session"))
 	case storeSchema:
 		e.headline = parts(subject, path, " opened, but its schema could not be updated")
 	case storeSecure:
@@ -431,14 +441,16 @@ func storeEntry(g []storeIssue) attentionEntry {
 		dest := cleanPart(shortHome(si.dest))
 		e.headline = parts(subject, "its signing keys are still in ", path)
 		e.fix = parts("move ", path, " to ", dest, ", then restart golem")
+	case storeMissingMarker:
+		e.headline = parts(subject, "its signing key exists, but ", path, " has no signing initialization marker")
+		e.reason = parts("Existing key ID: ", cleanPart(si.keyID))
+		e.fix = parts("stop writers, preserve a consistent copy of the database and the full signing-key directory, then follow ",
+			keep("Initialization and recovery"), " in ", keep("docs/memory.md"))
 	case storeFlagInside:
 		e.headline = parts(keep("-feedback-db"), " must name a file outside the workspace")
 		e.fix = parts("point ", keep("-feedback-db"), " at a file outside the workspace")
 	case storeFlagUnusable:
-		// The value can carry credentials (a URI's user or query): the
-		// flag alone is named.
-		e.headline = parts(subject, keep("-feedback-db"), " could not be used")
-		e.fix = parts("check ", keep("-feedback-db"), ", or drop ", keep("-feedback"))
+		e.headline = parts(subject, path, " could not be used")
 	}
 	return e
 }
@@ -498,13 +510,21 @@ func joinAnd(words []string) string {
 	return strings.Join(words[:len(words)-1], ", ") + " and " + words[len(words)-1]
 }
 
+// freshSessionFix replaces an explicit -session because -fresh excludes it.
+func freshSessionFix(named bool) []textPart {
+	if named {
+		return parts("replace ", keep("-session <id>"), " with ", keep("-fresh"))
+	}
+	return parts("pass ", keep("-fresh"))
+}
+
 // invalidSessionProblem is row B4: a -session value that is not a session id.
 func invalidSessionProblem(value string) attentionEntry {
 	return attentionEntry{
 		headline:    parts(keep("-session"), " ", field(value), " is not a valid session id"),
 		consequence: storeFeatureText[featureSessions].consequence,
-		fix: parts("fix the ", keep("-session"), " value (a printed id, or a name using A-Z a-z 0-9 . _ -), or pass ",
-			keep("-fresh"), " for a new session"),
+		fix: parts("fix the ", keep("-session"), " value (a printed id, or a name using A-Z a-z 0-9 . _ -), or ",
+			freshSessionFix(true), " for a new session"),
 	}
 }
 
@@ -777,7 +797,7 @@ func (ri retrieveIssue) problem(rf repairFacts) attentionEntry {
 		if ri.path != "" {
 			subject, target = parts(keep("-rag-db"), " ", field(ri.path)), parts(field(ri.path))
 		}
-		rebuild = parts("rebuild ", target, " with the current embedding config, or drop ", keep("-rag-db"), " to use the auto index")
+		rebuild = parts("rebuild ", target, " with the current embedding config")
 	}
 	e := attentionEntry{consequence: "Golem uses file and search tools instead.", detail: ri.detail}
 	switch ri.kind {
@@ -825,7 +845,7 @@ func (ri retrieveIssue) problem(rf repairFacts) attentionEntry {
 	case retrieveFormat:
 		e.reason = parts("Its embeddings use a format golem will not migrate.")
 		if explicit {
-			e.fix = parts("rebuild ", target, " deliberately, or drop ", keep("-rag-db"), " to use the packed auto index")
+			e.fix = parts("rebuild ", target, " in packed float32 format")
 		}
 	}
 	return e
@@ -932,7 +952,17 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 		e.fix = pinStoreFix()
 	case ae.Reason == "selection_missing":
 		e.fix = parts("check ", keep("-mcp-tools"), " for ", alias)
-	case ae.Reason == "invalid_config" || ae.Reason == "launch_invalid":
+	case ae.Reason == "canceled" && errors.Is(ae, context.DeadlineExceeded):
+		words = parts("attaching the server timed out")
+		e.fix = parts("check that MCP server ", alias, " is ready and responding, then restart golem")
+	case ae.Reason == "launch_invalid":
+		if rule, repair := ae.LaunchRule(); rule != "" {
+			words = parts(rule)
+			e.fix = parts(repair, ", then restart golem")
+		} else {
+			e.fix = parts("check ", alias, "'s ", keep("-mcp-stdio"), " command")
+		}
+	case ae.Reason == "invalid_config":
 		e.fix = parts("check ", alias, "'s ", keep("-mcp-stdio"), " or ", keep("-mcp-http"), " value")
 	case ae.Reason == "pin_durability" || ae.Reason == "pin_conflict" || ae.Reason == "pin_contention" || ae.Reason == "canceled":
 		e.fix = parts("run golem again")

@@ -1119,7 +1119,7 @@ and helper-resistant: argv-only `git` with `--no-optional-locks` and
 [Golem's own git calls](#golems-own-git-calls)) that enforces
 `GIT_NO_LAZY_FETCH=1`, one 2 s deadline, no status inside submodules (a changed
 submodule HEAD is reported, modified
-submodule content is not), and a refusal when the repository's own `.git/config`
+submodule content is not), and a refusal when the repository's local or worktree config
 defines a content filter driver (`filter.<name>.clean`/`.process`; git-lfs's
 global definitions are fine), relocates the work tree with `core.worktree`, or
 includes another file (`include.path` or `includeIf.<condition>.path`).
@@ -1134,10 +1134,11 @@ paths beneath the workspace `prefix:` and use those paths with the prefix remove
 A non-repository or a missing `git` is silent; any other capture failure,
 including those refusals, injects nothing and is one entry under needs
 attention that names its cause. A refused include or filter driver names the
-config that holds it and the key (`It sets include.path.`), with a repair that
-names that config. A relocated work tree reads
-`git context is off: the repository's config moves the work tree (core.worktree)`
-with the repair `remove core.worktree from .git/config, or pass -no-git-context`.
+key (`It sets include.path.`) and opens the relevant configuration when you
+run the suggested `git config --local --edit` or `git config --worktree --edit`
+command. Both commands also work in linked checkouts. For a relocated work tree,
+`git config --show-origin --get core.worktree` locates the setting to remove.
+You can also pass `-no-git-context` to disable capture.
 The 2 s deadline reads `git context is off: git did not answer in time`. Any
 other failure names the step, such as `git context is off: git status failed`
 with the repair `run git status in the workspace to see why, or pass -no-git-context`.

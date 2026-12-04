@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -71,6 +73,92 @@ func TestEnableRetrieve_RefusedAutoPathSkipsDiscovery(t *testing.T) {
 	got = enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: missing})
 	if got.issue == nil || got.issue.kind != retrieveNotFound {
 		t.Errorf("explicit -rag-db issue = %+v, want not found", got.issue)
+	}
+}
+
+func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	const file = "source #1%.db"
+	target := filepath.Join(dir, file)
+	seedIndex(t, target, "workspace:k", "ollama/nomic")
+	removeSQLiteSidecars(t, target)
+	u, err := sqlitedsn.FileURL(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The read-only opener overrides mode (including duplicates) and cache.
+	u.RawQuery = "mode=memory&mode=rwc&cache=shared&opaque=SYNTH_OPTION"
+	for _, input := range []string{file, u.String(), "file:" + url.PathEscape(file) + "?mode=ro"} {
+		result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: input})
+		if result.reader == nil {
+			t.Fatalf("open %q: issue %+v", input, result.issue)
+		}
+		if err := result.reader.closeAfterDrain(); err != nil {
+			t.Fatal(err)
+		}
+		if result.issue != nil || result.line != "retrieve: rag-db "+displayField(target) {
+			t.Errorf("open %q: issue %+v, disclosure %q; want only the resolved path", input, result.issue, result.line)
+		}
+	}
+	u.RawQuery = "_pragma=busy_timeout(100)&opaque=SYNTH_OPTION"
+	result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: u.String()})
+	if result.reader != nil || result.issue == nil || result.issue.kind != retrieveUnreadable ||
+		result.issue.path != target || strings.Contains(result.issue.detail, "SYNTH_OPTION") {
+		t.Errorf("the read-only opener must still reject caller pragmas: %+v", result)
+	}
+	for _, tc := range []struct {
+		name string
+		kind retrieveIssueKind
+	}{{"missing.db", retrieveNotFound}, {".", retrieveDirectory}} {
+		path := filepath.Join(dir, tc.name)
+		u, err := sqlitedsn.FileURL(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.RawQuery = "mode=ro&opaque=SYNTH_OPTION"
+		result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: u.String()})
+		if result.reader != nil || result.issue == nil || result.issue.kind != tc.kind ||
+			result.issue.path != path || strings.Contains(result.issue.detail, "SYNTH_OPTION") {
+			t.Errorf("open %q: issue %+v; want kind %v at %q", u.String(), result.issue, tc.kind, path)
+		}
+	}
+	assertNoSQLiteSidecars(t, target)
+}
+
+func TestEnableRetrieve_ExplicitSymlinkBeforeParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves parent components lexically")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	nested := filepath.Join(root, "physical", "nested")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(nested, "link"); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "physical", "source.db")
+	seedIndex(t, target, "workspace:k", "ollama/nomic")
+	// Lexical cleaning would instead open root/source.db.
+	for _, input := range []string{"link/../source.db", "file:link/../source.db?mode=ro"} {
+		result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: input})
+		if result.reader == nil {
+			t.Fatalf("open %q: issue %+v", input, result.issue)
+		}
+		if err := result.reader.closeAfterDrain(); err != nil {
+			t.Fatal(err)
+		}
+		if result.line != "retrieve: rag-db "+displayField(target) {
+			t.Errorf("open %q: disclosure %q, want target %q", input, result.line, target)
+		}
 	}
 }
 

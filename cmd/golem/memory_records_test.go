@@ -18,6 +18,7 @@ import (
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/signing"
 )
 
 func TestAgentMemorySystemFragment(t *testing.T) {
@@ -206,6 +207,56 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".keys/current.pem"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("lost identity recreated: %v", err)
+	}
+}
+
+// A first open can publish the key and exit before committing the marker.
+func TestRecordIncompleteSigningReportsRecovery(t *testing.T) {
+	data, root := t.TempDir(), t.TempDir()
+	getenv := func(name string) string {
+		if name == "XDG_DATA_HOME" {
+			return data
+		}
+		return ""
+	}
+	rt := openMemoryRuntime(t.Context(), getenv, root, true, false, nil)
+	if rt.db == nil {
+		t.Fatalf("open user memory: %+v", rt.issues)
+	}
+	dbPath := rt.dbPath
+	if err := rt.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	keyDir, err := memory.DefaultRecordKeyDir(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _, err := signing.LoadOrCreateEd25519(filepath.Join(keyDir, "current.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rt = openMemoryRuntime(t.Context(), getenv, root, true, true, nil)
+	if rt.user == nil || rt.records != nil || len(rt.issues) != 1 {
+		t.Fatalf("expected just agent memory to be unavailable: %+v", rt)
+	}
+	defer func() { _ = rt.db.Close() }()
+	e := storeEntry(rt.issues)
+	if got := partsText(e.headline); !strings.Contains(got, shortHome(dbPath)+" has no signing initialization marker") {
+		t.Errorf("headline = %q", got)
+	}
+	if got := partsText(e.reason); got != "Existing key ID: "+key.KeyID() {
+		t.Errorf("reason = %q", got)
+	}
+	fix := partsText(e.fix)
+	for _, want := range []string{"stop writers", "consistent copy of the database", "full signing-key directory", "Initialization and recovery", "docs/memory.md"} {
+		if !strings.Contains(fix, want) {
+			t.Errorf("fix %q is missing %q", fix, want)
+		}
+	}
+	var markers int
+	if err := rt.db.QueryRow("SELECT COUNT(*) FROM memory_record_signing").Scan(&markers); err != nil || markers != 0 {
+		t.Errorf("signing markers after reopen = %d, %v", markers, err)
 	}
 }
 

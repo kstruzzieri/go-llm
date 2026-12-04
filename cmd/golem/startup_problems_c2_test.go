@@ -139,7 +139,7 @@ func TestRetrieveStartupStages(t *testing.T) {
 			return embedCfg(), retrieveOpts{ragDB: p}
 		}, kind: retrieveFormat, want: func(p string) entryText {
 			return entryText{headline: opened(p), reason: "Its embeddings use a format golem will not migrate.", consequence: retrievalOff,
-				fix: "rebuild " + p + " deliberately, or drop -rag-db to use the packed auto index"}
+				fix: "rebuild " + p + " in packed float32 format"}
 		}},
 		{name: "vector-space probe", setup: func(t *testing.T) (*config.Config, retrieveOpts) {
 			return embedCfg(), retrieveOpts{ragDB: sqliteWith(t, "probe.db", `CREATE TABLE chunks (id TEXT, source TEXT, embedding BLOB)`)}
@@ -162,11 +162,11 @@ func TestRetrieveStartupStages(t *testing.T) {
 			}
 			got := retrieveEntry(t, rr)
 			want := tc.want(partsText([]textPart{field(shown)}))
-			if tc.kind == retrieveNotFound { // the OS's words for a stat of the value as given
-				_, serr := os.Stat(opts.ragDB)
+			if tc.kind == retrieveNotFound { // the OS's words for a stat of the index file
+				_, serr := os.Stat(shown)
 				pe := (*fs.PathError)(nil)
 				if !errors.As(serr, &pe) {
-					t.Fatalf("os.Stat(%q) = %v, want a path error", opts.ragDB, serr)
+					t.Fatalf("os.Stat(%q) = %v, want a path error", shown, serr)
 				}
 				want.detail = pe.Op + " " + pe.Path + ": " + pe.Err.Error()
 			}
@@ -201,7 +201,7 @@ func TestRetrieveStartupStages(t *testing.T) {
 // is neither.
 func TestVectorSpaceRows(t *testing.T) {
 	rebuildExplicit := func(p string) string {
-		return "rebuild " + p + " with the current embedding config, or drop -rag-db to use the auto index"
+		return "rebuild " + p + " with the current embedding config"
 	}
 	for _, tc := range []struct {
 		name     string

@@ -62,7 +62,7 @@ func Resolve(input string, busy time.Duration) (dsn, diskPath string, err error)
 		if err != nil {
 			return "", "", fmt.Errorf("sqlitedsn: parse URI %q: %w", input, err)
 		}
-		if name, memory, err = checkURI(pu); err != nil {
+		if name, memory, err = checkURI(pu, false); err != nil {
 			return "", "", err
 		}
 	}
@@ -85,6 +85,9 @@ func Resolve(input string, busy time.Duration) (dsn, diskPath string, err error)
 		diskPath, err = windowsDiskPath(name)
 	} else {
 		diskPath, err = sqliteUnixFullPath(name)
+		if err == nil && diskPath == "/" {
+			err = errors.New("path names the root directory")
+		}
 	}
 	if err != nil {
 		return "", "", fmt.Errorf("sqlitedsn: resolve %q: %w", input, err)
@@ -100,9 +103,35 @@ func Resolve(input string, busy time.Duration) (dsn, diskPath string, err error)
 	return dsn, diskPath, nil
 }
 
+// ReadOnlyDiskPath returns the filesystem target of an immutable read-only
+// snapshot, including a target that does not exist yet. The opener forces
+// mode=ro regardless of the URI's mode parameters. Its other URI options
+// still belong to the opener; the returned path is for stat and display.
+func ReadOnlyDiskPath(input string) (string, error) {
+	u, err := FileURLPreservingPath(input)
+	if err != nil {
+		return "", err
+	}
+	name, memory, err := checkURI(u, true)
+	if err != nil {
+		return "", err
+	}
+	if memory {
+		return "", errors.New("sqlitedsn: read-only snapshot requires a database file")
+	}
+	if runtime.GOOS == "windows" {
+		return windowsDiskPath(name)
+	}
+	if err := absolutizeURI(u, &name); err != nil {
+		return "", err
+	}
+	return sqliteUnixFullPath(name)
+}
+
 // checkURI validates a parsed file: URI and returns its decoded filename and
-// whether it names no file (memory or temporary database).
-func checkURI(u *url.URL) (name string, memory bool, err error) {
+// whether it names no file (memory or temporary database). A read-only
+// snapshot overrides the supplied mode when it opens the file.
+func checkURI(u *url.URL, readOnly bool) (name string, memory bool, err error) {
 	if u.User != nil || u.Host != "" && u.Host != "localhost" {
 		return "", false, fmt.Errorf("sqlitedsn: URI %q names host %q; only localhost is allowed", u.String(), u.Host)
 	}
@@ -128,10 +157,10 @@ func checkURI(u *url.URL) (name string, memory bool, err error) {
 		return "", false, fmt.Errorf("sqlitedsn: URI %q selects a VFS; the opened file could not be predicted", u.String())
 	}
 	modes := q["mode"]
-	if len(modes) > 1 {
+	if !readOnly && len(modes) > 1 {
 		return "", false, fmt.Errorf("sqlitedsn: URI %q repeats mode; give it once", u.String())
 	}
-	memory = name == "" || name == ":memory:" || len(modes) == 1 && modes[0] == "memory"
+	memory = name == "" || name == ":memory:" || !readOnly && len(modes) == 1 && modes[0] == "memory"
 	return name, memory, nil
 }
 
@@ -233,9 +262,6 @@ func sqliteUnixFullPath(name string) (string, error) {
 	}
 	if err := walk(name); err != nil {
 		return "", err
-	}
-	if len(out) == 0 {
-		return "", errors.New("path names the root directory")
 	}
 	return "/" + strings.Join(out, "/"), nil
 }

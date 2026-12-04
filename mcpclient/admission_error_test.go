@@ -32,7 +32,7 @@ func TestAdmissionErrorText(t *testing.T) {
 		{"invalid_catalog", &AdmissionError{Alias: "fs", Reason: "invalid_catalog"}, `server "fs": invalid_catalog`},
 		{"incomplete_catalog", &AdmissionError{Alias: "fs", Reason: "incomplete_catalog"}, `server "fs": incomplete_catalog`},
 		{"invalid_config", &AdmissionError{Alias: "fs", Reason: "invalid_config"}, `server "fs": invalid_config`},
-		{"launch_invalid", launchInvalid("fs", invalidIdentity, nil), `server "fs": launch_invalid: ` + invalidIdentity},
+		{"launch_invalid", launchInvalid("fs", invalidIdentity, repairIdentity, nil), `server "fs": launch_invalid: ` + invalidIdentity},
 		{"redirect_refused", &AdmissionError{Alias: "fs", Reason: "redirect_refused"}, `server "fs": redirect_refused`},
 		{"destination_refused", &AdmissionError{Alias: "fs", Reason: "destination_refused"}, `server "fs": destination_refused`},
 		{"pin_durability", &AdmissionError{Alias: "fs", Reason: "pin_durability"}, `server "fs": pin_durability; published bytes may already be present; durability is unconfirmed`},
