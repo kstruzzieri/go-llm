@@ -205,8 +205,10 @@ host when that URL is `https` ([Cache affinity](backends.md#cache-affinity)). Op
 `prompt_cache_key` and OpenRouter an `x-session-id`; each is an HMAC of the
 thread id under a random secret minted per process, so it changes when Golem
 restarts and is not the thread id. OpenCode gets the raw thread id as
-`x-opencode-session`, which its endpoint requires. Every other host, local
-llama.cpp and Ollama included, gets none of them. Set `"cache_affinity": "none"`
+`x-opencode-session`, which its endpoint requires. A turn with no session
+(`-p`, `-no-session`) uses a random id minted for that turn in place of the
+thread id, so it is never stored and ties the request to nothing else. Every
+other host, local llama.cpp and Ollama included, gets none of them. Set `"cache_affinity": "none"`
 on a provider to send nothing.
 
 ### Capability checks
