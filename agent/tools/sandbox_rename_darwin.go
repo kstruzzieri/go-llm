@@ -63,6 +63,7 @@ var (
 	errHoldUnverified = errors.New("the temporary access entry could not be verified")
 	errHoldStopped    = errors.New("the check stopped after a temporary permission check failed")
 	errHoldConflict   = errors.New("its access list is neither the saved one nor the one the check set")
+	errHoldRace       = errors.New("it changed during the check")
 )
 
 // holdAccess is one hold's access to the pinned workspace. stop latches when
@@ -131,7 +132,7 @@ func (a *holdAccess) retryRename(ctx context.Context, dir int, dirRel, name stri
 	if a.stop {
 		return errHoldStopped
 	}
-	to, err := op(a.view.FD().rename)
+	to, err := op(nativeRename(a.view.FD().rename))
 	if !renameRefused(err) {
 		if err != nil {
 			return err
@@ -141,11 +142,11 @@ func (a *holdAccess) retryRename(ctx context.Context, dir int, dirRel, name stri
 	j := &renameJournal{a: a, ctx: ctx, dir: dir, dirRel: dirRel, name: name, id: id,
 		src: renameObject{fd: -1, rel: path.Join(dirRel, name)}, parent: renameObject{fd: -1, rel: dirRel}}
 	held, checked := "", false
-	defer func() { // also on a panic: undo, report, release
-		j.rollback()
-		j.report(note, held, checked)
-		j.close()
-	}()
+	// Also on a panic, each apart, so one that panics leaves the next to
+	// run: undo, then report, then release.
+	defer j.close()
+	defer func() { j.report(note, held, checked) }()
+	defer j.rollback()
 	to, err = j.escalate(op, err)
 	j.rollback()
 	if err != nil {
@@ -157,9 +158,29 @@ func (a *holdAccess) retryRename(ctx context.Context, dir int, dirRel, name stri
 	return err
 }
 
-// renameRefused reports whether err is the kernel refusing a rename's
-// access.
-func renameRefused(err error) bool { return errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) }
+// renameDenial marks the kernel's refusal (EACCES, EPERM) of the exclusive
+// rename itself, the one error that escalates: the same errno from a lookup,
+// a lift or anything else an attempt does before the rename is the hold's
+// failure as it stands.
+type renameDenial struct{ err error }
+
+func (d renameDenial) Error() string { return d.err.Error() }
+func (d renameDenial) Unwrap() error { return d.err }
+
+// nativeRename is rename with its own refusals marked (renameDenial).
+func nativeRename(rename exclusiveRename) exclusiveRename {
+	return func(srcFD int, src string, dstFD int, dst string) error {
+		err := rename(srcFD, src, dstFD, dst)
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return renameDenial{err}
+		}
+		return err
+	}
+}
+
+// renameRefused reports whether err carries the exclusive rename's own
+// refusal (nativeRename).
+func renameRefused(err error) bool { return errors.As(err, new(renameDenial)) }
 
 // restore has nothing to put back: each rename restores its own changes.
 func (*holdAccess) restore() []string { return nil }
@@ -257,28 +278,30 @@ func (a *holdAccess) reserve(objs ...*renameObject) error {
 
 // lifted runs call with the user locks of each of objs lifted, their other
 // saved flags kept, then puts back and reads back every lifted object's saved
-// flags at once, whatever call returned, and returns call's result. A lift
-// that fails partway puts back the ones already lifted and runs nothing.
+// flags at once, whatever call returned or if it panicked, and returns
+// call's result. A lift that fails partway puts back the ones already lifted
+// and runs nothing.
 func (a *holdAccess) lifted(objs []*renameObject, call func() error, restoring bool) error {
 	var up []*renameObject
+	complete := false
+	defer func() { a.relock(up, complete, restoring) }()
 	for _, o := range objs {
 		o.changed = true
 		if err := a.meta().chflags(o.fd, int(o.saved.flags&^userLocks)); err != nil {
-			a.relock(up, false, restoring)
 			return fmt.Errorf("lift its lock: %w", err)
 		}
 		a.objects[o.key] = true
 		up = append(up, o)
 	}
-	err := call()
-	a.relock(up, true, restoring)
-	return err
+	complete = true
+	return call()
 }
 
 // relock puts back and reads back each object's saved flags, newest first.
-// A failed or unequal re-lock latches the stop; a complete lift's verified
-// re-lock is one observation.
+// A failed or unequal re-lock latches the stop; once every object is put
+// back, each verified re-lock of a complete lift is one observation.
 func (a *holdAccess) relock(objs []*renameObject, complete, restoring bool) {
+	var back []*renameObject
 	for i := len(objs) - 1; i >= 0; i-- {
 		o := objs[i]
 		err := a.meta().chflags(o.fd, int(o.saved.flags))
@@ -297,53 +320,66 @@ func (a *holdAccess) relock(objs []*renameObject, complete, restoring bool) {
 			o.fail(err)
 			continue
 		}
-		if complete {
+		back = append(back, o)
+	}
+	if complete {
+		for _, o := range back {
 			observe(o.fd, o.rel, "lift", restoring)
 		}
 	}
 }
 
-// restoreRename undoes o's grant, if one is installed, and reads back o's
-// saved mode, flags and ACL on its own descriptor. The ACL is written only
-// while the descriptor holds the expected grant, compared with the saved
-// locks still set and again once the setter is prepared, right before its
-// window; an ACL that is already the saved one is verified with no write.
-// Any other ACL, or a read failure, is left alone. Every failure latches the
-// stop; the first is returned.
+// restoreRename undoes o's grant, if one is installed, and then, whatever the
+// undo did, reads back o's saved mode, flags and ACL on its own descriptor.
+// The ACL is written only while the descriptor holds the saved flags and the
+// expected grant, compared with the saved locks still set and again once the
+// setter is prepared, right before its window; an ACL that is already the
+// saved one is verified with no write. Any other ACL or flags, or a read
+// failure, is left alone. A grant stays owed until its undo succeeds. Every
+// failure latches the stop; the first is returned.
 func (a *holdAccess) restoreRename(o *renameObject) error {
+	var first error
 	if o.installed {
-		o.installed = false
-		if err := a.undoGrant(o); err != nil {
-			a.stop = true
-			return err
+		if first = a.undoGrant(o); first == nil {
+			o.installed = false
 		}
 	}
 	var st unix.Stat_t
-	if err := a.view.FD().fstat(o.fd, &st); err != nil {
-		a.stop = true
-		return fmt.Errorf("reading it back failed: %w", err)
-	}
-	acl, err := a.meta().read(o.fd)
+	serr := a.view.FD().fstat(o.fd, &st)
+	acl, aerr := a.meta().read(o.fd)
+	var err error
 	switch {
+	case serr != nil:
+		err = fmt.Errorf("reading it back failed: %w", serr)
 	case uint32(st.Mode) != o.saved.mode:
 		err = fmt.Errorf("its mode reads back as %04o", st.Mode&0o7777)
 	case st.Flags != o.saved.flags:
 		err = fmt.Errorf("its flags read back as %s", flagNames(st.Flags))
-	case err != nil:
-		err = fmt.Errorf("reading its access list back failed: %w", err)
+	case aerr != nil:
+		err = fmt.Errorf("reading its access list back failed: %w", aerr)
 	case !acl.sameACL(o.saved.acl):
 		err = errHoldConflict
 	}
-	if err != nil {
+	if first == nil {
+		first = err
+	}
+	if first != nil {
 		a.stop = true
 	}
-	return err
+	return first
 }
 
 // undoGrant puts o's saved ACL back in place of the expected grant
 // (restoreRename).
 func (a *holdAccess) undoGrant(o *renameObject) error {
 	classify := func() (expected bool, err error) {
+		var st unix.Stat_t
+		if err := a.view.FD().fstat(o.fd, &st); err != nil {
+			return false, fmt.Errorf("reading it back failed: %w", err)
+		}
+		if st.Flags != o.saved.flags { // a lock still down, or a third party's
+			return false, fmt.Errorf("its flags read back as %s", flagNames(st.Flags))
+		}
 		cur, err := a.meta().read(o.fd)
 		switch {
 		case err != nil:
@@ -423,8 +459,9 @@ type renameObject struct {
 	refused  error // why it may not be changed
 	saved    renameSnapshot
 	expected rawACL // the grant, while installed
-	// installed is a grant in place and not yet undone; granted, that one was
-	// attempted; changed, that anything was written, so it is read back.
+	// installed is a grant in place and not yet undone; granted, that a
+	// setter installed one; changed, that anything was written, so it is
+	// read back.
 	installed, granted, changed bool
 	done, reported              bool  // read back once, reported once
 	failure                     error // the first failure to undo or verify a change
@@ -447,7 +484,7 @@ type renameJournal struct {
 	id          gitEntryID
 	src, parent renameObject
 	grants      []*renameObject // installed grants, oldest first
-	lifts       []*renameObject // the objects whose user locks each attempt lifts
+	lifts       []*renameObject // the objects whose user locks each attempt lifts (reconcile)
 	why         error           // the first refusal, reported beside a rename still refused
 }
 
@@ -464,7 +501,16 @@ func (j *renameJournal) escalate(op func(exclusiveRename) (string, error), refus
 		}
 		return "", fmt.Errorf("%w; %w", refused, err)
 	}
+	// again tries op once more, lifting what the validated snapshots call
+	// for; a refusal goes on to the next step. A stop ends it first.
 	again := func() (to string, done bool, err error) {
+		if j.a.stop {
+			return "", true, errHoldStopped
+		}
+		if err := j.reconcile(); err != nil {
+			_, err = fail(err)
+			return "", true, err
+		}
 		to, err = op(j.attempt)
 		if renameRefused(err) && !j.a.stop {
 			refused = err
@@ -475,7 +521,8 @@ func (j *renameJournal) escalate(op func(exclusiveRename) (string, error), refus
 	if err := j.open(); err != nil {
 		return fail(err)
 	}
-	// 1. The user locks, lifted around each attempt from here on.
+	// 1. The user locks seen at open, lifted around each attempt from here
+	// on.
 	var locked []*renameObject
 	for _, o := range []*renameObject{&j.src, &j.parent} {
 		if o.seen&userLocks != 0 {
@@ -486,7 +533,6 @@ func (j *renameJournal) escalate(op func(exclusiveRename) (string, error), refus
 		if err := j.prepareLift(locked); err != nil {
 			return fail(err)
 		}
-		j.lifts = locked
 		if to, done, err := again(); done {
 			return to, err
 		}
@@ -567,15 +613,14 @@ func (j *renameJournal) open() error {
 		j.src.openErr = err
 		return nil
 	}
+	j.src.fd = sfd // the journal's to close from here, bound or not
 	var sst unix.Stat_t
-	if err := ops.fstat(sfd, &sst); err != nil || !sameStat(&sst, j.id) {
-		_ = ops.closeFD(sfd)
-		if err == nil {
-			err = errHeldChanged
-		}
+	if err := ops.fstat(sfd, &sst); err != nil {
 		return err
 	}
-	j.src.fd = sfd
+	if !sameStat(&sst, j.id) {
+		return errHeldChanged
+	}
 	return nil
 }
 
@@ -592,10 +637,10 @@ func (j *renameJournal) ready(o *renameObject) error {
 }
 
 // check is ready's decision (§5.2): a descriptor; the effective user as
-// owner; no system lock; still the object its path from the root reaches; a
-// local volume that honors ownership, has access lists and does not
-// authorize opaquely; the user's checked UUID; and a snapshot whose ACL the
-// check can restore exactly.
+// owner; no system lock; the journal still bound to what the path from the
+// root reaches (bound); a local volume that honors ownership, has access
+// lists and does not authorize opaquely; the user's checked UUID; and a
+// snapshot whose ACL the check can restore exactly.
 func (j *renameJournal) check(o *renameObject) error {
 	if o.fd < 0 {
 		return fmt.Errorf("open it: %w", o.openErr)
@@ -612,8 +657,9 @@ func (j *renameJournal) check(o *renameObject) error {
 		return errAccessNotOwned
 	case st.Flags&systemLocks != 0:
 		return errHoldSystemLock
-	case !j.reaches(o, &st):
-		return errAccessMoved
+	}
+	if err := j.bound(); err != nil {
+		return err
 	}
 	if err := j.a.volume(o.fd); err != nil {
 		return err
@@ -629,40 +675,97 @@ func (j *renameJournal) check(o *renameObject) error {
 	return nil
 }
 
-// reaches reports whether o, described by st, is still what the parent's path
-// from the root reaches: the parent itself, or the recorded entry under that
-// same parent by name (its link text too).
-func (j *renameJournal) reaches(o *renameObject, st *unix.Stat_t) bool {
+// bound checks that the journal's parent descriptor is still the folder the
+// parent's path from the root reaches, and that the recorded entry is still
+// there by name (its link text too); the entry itself is never opened, so an
+// unreadable one still lets the parent be changed. A difference seen, or a
+// path that no longer resolves, is errAccessMoved; any other failure to
+// look is returned as it is.
+func (j *renameJournal) bound() error {
 	ops := j.a.view.FD()
 	fd, err := j.a.open(j.a.root, ".", j.dirRel)
 	if err != nil {
-		return false
+		return movedOr(err)
 	}
 	defer func() { _ = ops.closeFD(fd) }()
-	var p, held unix.Stat_t
-	if ops.fstat(fd, &p) != nil || ops.fstat(j.parent.fd, &held) != nil || p.Dev != held.Dev || p.Ino != held.Ino {
-		return false
+	var p, held, e unix.Stat_t
+	if err := ops.fstat(fd, &p); err != nil {
+		return err
 	}
-	if o == &j.parent {
-		return p.Dev == st.Dev && p.Ino == st.Ino
+	if err := ops.fstat(j.parent.fd, &held); err != nil {
+		return err
 	}
-	var e unix.Stat_t
+	if p.Dev != held.Dev || p.Ino != held.Ino {
+		return errAccessMoved
+	}
 	name := holdComponent(fd, j.name)
-	if ops.fstatat(fd, name, &e, unix.AT_SYMLINK_NOFOLLOW) != nil || e.Dev != st.Dev || e.Ino != st.Ino || !sameStat(st, j.id) {
-		return false
+	if err := ops.fstatat(fd, name, &e, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return movedOr(err)
+	}
+	if !sameStat(&e, j.id) {
+		return errAccessMoved
 	}
 	if j.id.Mode&fs.ModeSymlink != 0 {
 		buf := make([]byte, unix.PathMax+1)
 		n, err := ops.readlinkat(fd, name, buf)
-		if err != nil || n > unix.PathMax || string(buf[:n]) != j.id.Target {
-			return false
+		if err != nil {
+			return movedOr(err)
+		}
+		if n > unix.PathMax || string(buf[:n]) != j.id.Target {
+			return errAccessMoved
 		}
 	}
-	return true
+	return nil
 }
 
-// prepareLift readies every object a joint lift needs, admits each one's
-// saved flags (call 24) and reserves them all, before the first write.
+// movedOr is errAccessMoved for a lookup that failed because the path no
+// longer leads where it did, err otherwise.
+func movedOr(err error) error {
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+		return errAccessMoved
+	}
+	return err
+}
+
+// fresh rechecks, right before a write to o that moves the rename forward (a
+// lift, a grant's setter), that the pass may still make it: not stopped,
+// within the budget, the journal still bound, and o still the user's with
+// its saved mode and flags and, before its ACL is written, its saved ACL. The
+// race between this read and the write remains (§5.2).
+func (j *renameJournal) fresh(o *renameObject, acl bool) error {
+	if j.a.stop {
+		return errHoldStopped
+	}
+	if err := j.ctx.Err(); err != nil {
+		return err
+	}
+	if err := j.bound(); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := j.a.view.FD().fstat(o.fd, &st); err != nil {
+		return err
+	}
+	switch {
+	case int(st.Uid) != ownerAccessEuid():
+		return errAccessNotOwned
+	case uint32(st.Mode) != o.saved.mode || st.Flags != o.saved.flags:
+		return errHoldRace
+	case !acl:
+		return nil
+	}
+	cur, err := j.a.meta().read(o.fd)
+	if err != nil {
+		return fmt.Errorf("read its access list: %w", err)
+	}
+	if !cur.sameACL(o.saved.acl) {
+		return errHoldRace
+	}
+	return nil
+}
+
+// prepareLift readies every object the open saw locked, before the first
+// write, and reconciles the lifts with what they hold now.
 func (j *renameJournal) prepareLift(objs []*renameObject) error {
 	for _, o := range objs {
 		if o.fd < 0 {
@@ -671,31 +774,57 @@ func (j *renameJournal) prepareLift(objs []*renameObject) error {
 		if err := j.ready(o); err != nil {
 			return err
 		}
+	}
+	return j.reconcile()
+}
+
+// reconcile sets the lifts every attempt from here makes from the validated
+// snapshots, not the flags seen at open: each object found eligible whose
+// saved flags hold a user lock, those flags admitted (call 24), all of them
+// reserved.
+func (j *renameJournal) reconcile() error {
+	var up []*renameObject
+	for _, o := range []*renameObject{&j.src, &j.parent} {
+		if !o.checked || o.refused != nil || o.saved.flags&userLocks == 0 {
+			continue
+		}
 		if o.saved.flags&^liftAdmits != 0 {
 			return errHoldFlags
 		}
+		up = append(up, o)
 	}
-	return j.a.reserve(objs...)
+	if err := j.a.reserve(up...); err != nil {
+		return err
+	}
+	j.lifts = up
+	return nil
 }
 
 // attempt is one exclusive rename with the user locks of j.lifts lifted
-// around it alone. Once the pass has stopped it refuses, whatever the last
-// errno was, so a stop also ends the collision retries.
+// around it alone, each lifted object fresh first. Once the pass has stopped
+// it refuses, whatever the last errno was, so a stop also ends the collision
+// retries.
 func (j *renameJournal) attempt(srcFD int, src string, dstFD int, dst string) error {
 	if j.a.stop {
 		return errHoldStopped
 	}
-	rename := func() error { return j.a.view.FD().rename(srcFD, src, dstFD, dst) }
+	rename := func() error { return nativeRename(j.a.view.FD().rename)(srcFD, src, dstFD, dst) }
 	if len(j.lifts) == 0 {
 		return rename()
+	}
+	for _, o := range j.lifts {
+		if err := j.fresh(o, false); err != nil {
+			return err
+		}
 	}
 	return j.a.lifted(j.lifts, rename, false)
 }
 
 // grant prepends the owner-only allow of rights to o's saved ACL through o's
-// descriptor, lifting only o's own user locks around the setter (the other
-// object stays locked), records the change at once and verifies the
-// installed ACL. A grant that does not verify latches the stop.
+// descriptor once o is fresh, lifting only o's own user locks around the
+// setter (the other object stays locked); the setter records its grant the
+// moment it succeeds, so rollback owes its undo whatever follows, and the
+// installed ACL is verified. A grant that does not verify latches the stop.
 func (j *renameJournal) grant(o *renameObject, rights uint32) error {
 	if err := j.ctx.Err(); err != nil {
 		return err
@@ -720,8 +849,19 @@ func (j *renameJournal) grant(o *renameObject, rights uint32) error {
 		return fmt.Errorf("prepare its access entry: %w", err)
 	}
 	defer p.free()
-	set := func() error { return j.a.meta().set(p, o.fd) }
-	o.changed, o.granted = true, true
+	if err := j.fresh(o, true); err != nil {
+		return err
+	}
+	set := func() error {
+		if err := j.a.meta().set(p, o.fd); err != nil {
+			return err
+		}
+		o.installed, o.expected, o.granted = true, exp, true
+		j.a.objects[o.key] = true
+		j.grants = append(j.grants, o)
+		return nil
+	}
+	o.changed = true
 	if locked {
 		err = j.a.lifted([]*renameObject{o}, set, false)
 	} else {
@@ -730,9 +870,6 @@ func (j *renameJournal) grant(o *renameObject, rights uint32) error {
 	if err != nil {
 		return fmt.Errorf("add its access entry: %w", err)
 	}
-	o.installed, o.expected = true, exp
-	j.a.objects[o.key] = true
-	j.grants = append(j.grants, o)
 	if got, err := j.a.meta().read(o.fd); err != nil || !got.sameACL(exp) {
 		j.a.stop = true
 		return errHoldUnverified

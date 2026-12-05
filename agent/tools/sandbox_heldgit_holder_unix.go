@@ -491,8 +491,9 @@ func sameStat(st *unix.Stat_t, id gitEntryID) bool {
 // free one of its -2, -3, ... forms (heldNameTries names in all), and returns
 // the name used. Each try is attempt, an exclusive rename (renameat2 with
 // RENAME_NOREPLACE, renameatx_np with RENAME_EXCL), so nothing is ever
-// replaced; only a taken name (EEXIST) moves on to the next. check runs
-// before every try, so each try renames only an entry it accepted.
+// replaced; only a taken name (EEXIST) moves on to the next, and not once
+// the pass has stopped. check runs before every try, so each try renames
+// only an entry it accepted.
 func (h *holder) renameAside(dir int, name, runID string, check func() error, attempt exclusiveRename) (string, error) {
 	held := name + ".golem-held-" + runID
 	for n := 1; n <= heldNameTries; n++ {
@@ -507,7 +508,7 @@ func (h *holder) renameAside(dir int, name, runID string, check func() error, at
 		if err == nil {
 			return to, nil
 		}
-		if !errors.Is(err, unix.EEXIST) {
+		if !errors.Is(err, unix.EEXIST) || h.acc.stopped() {
 			return "", err
 		}
 	}

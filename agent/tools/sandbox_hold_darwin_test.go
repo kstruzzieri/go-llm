@@ -174,6 +174,32 @@ func setters(r *opRecorder, p string) (acl, flags int) {
 // deniedRename reports whether err is the kernel's refusal of a rename.
 func deniedRename(err error) bool { return errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) }
 
+// The Darwin values a temporary entry and a lift must carry (sys/kauth.h,
+// sys/stat.h), written out so that a wrong constant in the code under test
+// is not also the expectation.
+const (
+	abiPermit      = 0x01 // KAUTH_ACE_PERMIT
+	abiDelete      = 0x10 // KAUTH_VNODE_DELETE
+	abiFileChild   = 0x44 // KAUTH_VNODE_DELETE_CHILD | KAUTH_VNODE_ADD_FILE
+	abiFolderChild = 0x60 // KAUTH_VNODE_DELETE_CHILD | KAUTH_VNODE_ADD_SUBDIRECTORY
+	abiUserLocks   = 0x06 // UF_IMMUTABLE | UF_APPEND
+)
+
+// flagSpelling is a restore WARNING's spelling of the saved flags a fixture
+// uses, as chflags(1) names them, written out rather than derived from the
+// code under test.
+func flagSpelling(f uint32) string {
+	switch f {
+	case 0:
+		return "none"
+	case 0x2:
+		return "uchg"
+	case 0x4:
+		return "uappnd"
+	}
+	panic(fmt.Sprintf("no spelling for fixture flags %#x", f))
+}
+
 // lockedRun is one locked-rename fixture: a workspace walked before the
 // "run", then changed by the run's shell snippet.
 type lockedRun struct {
@@ -258,13 +284,17 @@ func inoOf(t *testing.T, p string) uint64 {
 	return st.Ino
 }
 
-// holdWrites counts r's successful hold-phase ACL setters and flag changes
-// on descriptors at or under p.
+// holdWrites counts r's hold-phase ACL setters and flag changes on
+// descriptors at or under p, each one attempted: refused calls included, and
+// every blocked one wherever it pointed.
 func holdWrites(r *opRecorder, p string) (acl, flags int) {
-	for _, o := range holdOpsUnder(r, p) {
-		if o.err != nil {
-			continue
+	ops := holdOpsUnder(r, p)
+	for _, o := range r.blocked {
+		if o.phase == "hold" {
+			ops = append(ops, o)
 		}
+	}
+	for _, o := range ops {
 		switch o.op {
 		case "setACL":
 			acl++
@@ -337,6 +367,21 @@ func setAt(r *opRecorder, p string) bool {
 	return ok > 0
 }
 
+// lookupsAfterStop counts r's lookups of name in the directory at dir after
+// the first failed flag change there, the re-lock that latched the stop.
+func lookupsAfterStop(r *opRecorder, dir, name string) int {
+	n, stopped := 0, false
+	for _, o := range r.ops {
+		switch {
+		case o.op == "chflags" && o.at == dir && o.err != nil:
+			stopped = true
+		case stopped && o.op == "fstatat" && o.at == dir && o.name == name:
+			n++
+		}
+	}
+	return n
+}
+
 // shIn runs snippet in dir, for a hook that may not end the test.
 func shIn(dir, snippet string) error {
 	cmd := exec.Command("/bin/sh", "-c", snippet)
@@ -369,7 +414,7 @@ func restoreWarning(name string, s objState, why string, granted bool) string {
 		remains = "; a temporary allow entry for your user may remain"
 	}
 	return fmt.Sprintf("WARNING: could not restore the permissions of %s to mode %04o, flags %s and %s (%s)%s; set them back by hand before using git",
-		name, s.mode&0o7777, flagNames(s.flags), acl, why, remains)
+		name, s.mode&0o7777, flagSpelling(s.flags), acl, why, remains)
 }
 
 // holdWarning is the WARNING for an entry at rel the hold could not set
@@ -450,8 +495,8 @@ func runLockRow(t *testing.T, row lockRow) {
 			if now.acl.count() != want.acl.count()+1 || now.acl.aclFlags() != want.acl.aclFlags() {
 				t.Fatalf("%s granted: %d entries under %#x, want one more than %d under %#x", rel, now.acl.count(), now.acl.aclFlags(), want.acl.count(), want.acl.aclFlags())
 			}
-			if who, f, r := leadingEntry(now.acl); who != me || f != acePermit || r != rights {
-				t.Errorf("%s leading entry %x flags %#x rights %#x, want %x %#x %#x", rel, who, f, r, me, acePermit, rights)
+			if who, f, r := leadingEntry(now.acl); who != me || f != abiPermit || r != rights {
+				t.Errorf("%s leading entry %x flags %#x rights %#x, want %x %#x %#x", rel, who, f, r, me, abiPermit, rights)
 			}
 			if want.acl != nil && !bytes.Equal(now.acl[filesecHeader+aceSize:], want.acl[filesecHeader:]) {
 				t.Errorf("%s entries after the grant %x, want the saved %x", rel, now.acl[filesecHeader+aceSize:], want.acl[filesecHeader:])
@@ -479,7 +524,7 @@ func runLockRow(t *testing.T, row lockRow) {
 					}
 					wantFlags := want.flags
 					if retry && lift {
-						wantFlags &^= userLocks
+						wantFlags &^= abiUserLocks
 					}
 					if now.flags != wantFlags {
 						t.Errorf("rename window (retry %v): %s flags %#x, want %#x", retry, rel, now.flags, wantFlags)
@@ -570,7 +615,7 @@ func runLockRow(t *testing.T, row lockRow) {
 func TestDarwinHoldUnlocksAndRestores(t *testing.T) {
 	const bare = "mkdir -p bare/objects bare/refs && " + validHEADBody + " > bare/HEAD"
 	const dotgit = "mkdir -p sub/.git/objects sub/.git/refs && " + validHEADBody + " > sub/.git/HEAD"
-	const file, folder = rightDeleteChild | rightAddFile, rightDeleteChild | rightAddSubdir
+	const file, folder, rightDelete = abiFileChild, abiFolderChild, abiDelete // the expected rights, as the ABI spells them
 	head := func(name, during string) lockRow {
 		return lockRow{name: name, during: bare + " && " + during, entry: "bare/HEAD", parent: "bare"}
 	}
@@ -763,7 +808,7 @@ func testHoldExtraAuthorization(t *testing.T) {
 			return nil
 		}
 	})
-	if want := []grant{{"sub", me, acePermit, rightDeleteChild | rightAddSubdir}}; !slices.Equal(grants, want) {
+	if want := []grant{{"sub", me, abiPermit, abiFolderChild}}; !slices.Equal(grants, want) {
 		t.Errorf("grants %+v, want only %+v", grants, want)
 	}
 	if rn := renamesOf(r, ".git"); len(rn) != 2 || !deniedRename(rn[0].err) || !deniedRename(rn[1].err) {
@@ -891,6 +936,9 @@ func TestDarwinGrantRevalidates(t *testing.T) {
 		// same path by a hard link: its path no longer reaches its parent.
 		{"parent-relinked", "check", "bare/HEAD", ` && chmod +a "$(id -un) deny delete" bare/HEAD`,
 			"mv bare bare.was && mkdir bare && ln bare.was/HEAD bare/HEAD && chmod 0555 bare", moved},
+		// The entry replaced after it was found eligible, as its parent is
+		// checked: the parent is still what its path reaches, the entry is not.
+		{"source-at-parent", "check", "bare", "", unlock + "mv bare/HEAD bare/HEAD.was && " + validHEADBody + " > bare/HEAD" + relock, moved},
 		{"lookup-symlink", "lookup", "HEAD", "", unlock + "mv bare/HEAD bare/HEAD.was && ln -s HEAD.was bare/HEAD" + relock, changed},
 		{"open-file", "open", "HEAD", "", unlock + "mv bare/HEAD bare/HEAD.was && " + validHEADBody + " > bare/HEAD" + relock, changed},
 		{"open-fifo", "open", "HEAD", "", unlock + "mv bare/HEAD bare/HEAD.was && mkfifo bare/HEAD" + relock, changed},
@@ -1002,6 +1050,65 @@ func TestDarwinGrantRevalidates(t *testing.T) {
 			t.Errorf("warnings %q, want one for den/HEAD naming %q", w, errHoldFlags.Error())
 		}
 	})
+	t.Run("locked-after-open-admitted", func(t *testing.T) {
+		// An admitted lock set on the parent after the journal opened it:
+		// the grant lifts it around its setter, and the try after the grant
+		// lifts it too, so the entry is held and the parent ends as it was
+		// once locked.
+		l := newLockedRun(t, bareRepo("den")+" && chmod 0555 den")
+		den, ino, locks, old := l.path("den"), inoOf(t, l.path("den/HEAD")), 0, ownerAccessBeforeChange
+		var lockErr error
+		ownerAccessBeforeChange = func(rel string) {
+			if rel == "den" && locks == 0 {
+				locks++
+				lockErr = shIn(l.root, "chflags uchg den")
+			}
+		}
+		t.Cleanup(func() { ownerAccessBeforeChange = old })
+		pfd := heldFD(t, den)
+		before := stateFD(t, pfd)
+		notes, _ := l.check(t, nil)
+		if locks != 1 || lockErr != nil {
+			t.Fatalf("fixture: %d locks (%v)", locks, lockErr)
+		}
+		if held := heldAt(l.root, notes, "den/HEAD"); held == "" || inoOf(t, held) != ino {
+			t.Errorf("den/HEAD not held as inode %d; notes %q", ino, notes)
+		}
+		if got := stateFD(t, pfd); got.flags != before.flags|0x2 || got.mode != before.mode || !got.acl.sameACL(before.acl) {
+			t.Errorf("den after %+v, want its state before with uchg added %+v", got, before)
+		}
+		if w := warnings(notes); len(w) != 0 {
+			t.Errorf("warnings %q, want none", w)
+		}
+	})
+	t.Run("verify-error", func(t *testing.T) {
+		// The journal's lookup from the root fails for a reason that is not a
+		// move: that reason is the WARNING's, untagged, and nothing changes.
+		l := newLockedRun(t, bareRepo("bare")+" && chmod 0555 bare")
+		ino, injected := inoOf(t, l.path("bare/HEAD")), 0
+		notes, r := l.check(t, func(r *opRecorder) {
+			r.fail = func(o fdOp) error {
+				if o.phase == "hold" && o.op == "openat" && o.at == l.root && o.name == "bare" && len(renamesOf(r, "HEAD")) == 1 {
+					injected++
+					return unix.EMFILE
+				}
+				return nil
+			}
+		})
+		if injected == 0 {
+			t.Fatal("fixture: the journal never looked the parent up from the root")
+		}
+		if w := warnings(notes); len(w) != 1 || !strings.HasPrefix(w[0], "WARNING: could not set aside new git metadata at bare/HEAD (") ||
+			!strings.Contains(w[0], "too many open files") || strings.Contains(w[0], "moved or replaced") {
+			t.Errorf("warnings %q, want one for bare/HEAD naming the failed lookup, untagged", w)
+		}
+		if acl, flags := holdWrites(r, l.root); acl+flags != 0 {
+			t.Errorf("%d setters and %d flag changes, want none", acl, flags)
+		}
+		if inoOf(t, l.path("bare/HEAD")) != ino {
+			t.Error("bare/HEAD moved")
+		}
+	})
 }
 
 // TestDarwinGrantEligibility: an object the check may not change (another
@@ -1078,17 +1185,23 @@ func TestDarwinGrantEligibility(t *testing.T) {
 				t.Cleanup(func() { holdUserUUID = old })
 			}
 			l := newLockedRun(t, bareRepo("den")+" && "+bareRepo("twin")+" && chmod 0555 den && chflags uchg den") // the lift needs eligibility too
-			den, ino := l.path("den"), inoOf(t, l.path("den/HEAD"))
+			den, twin, ino, twinIno := l.path("den"), l.path("twin"), inoOf(t, l.path("den/HEAD")), inoOf(t, l.path("twin/HEAD"))
 			notes, r := l.check(t, func(r *opRecorder) {
-				if c.edit != nil {
+				if c.edit != nil { // both folders report the condition
 					r.rewrite = func(o fdOp) {
 						if o.phase == "hold" {
 							c.edit(o, den)
+							c.edit(o, twin)
 						}
 					}
 				}
 				if c.fail != nil {
-					r.fail = func(o fdOp) error { return c.fail(o, den) }
+					r.fail = func(o fdOp) error {
+						if err := c.fail(o, den); err != nil {
+							return err
+						}
+						return c.fail(o, twin)
+					}
 				}
 			})
 			if rn := renamesAt(r, den, "HEAD"); len(rn) != 1 || !deniedRename(rn[0].err) {
@@ -1104,8 +1217,9 @@ func TestDarwinGrantEligibility(t *testing.T) {
 				!strings.Contains(w[0], why) {
 				t.Errorf("warnings %q, want one for den/HEAD naming %q", w, why)
 			}
-			if rn := renamesAt(r, l.path("twin"), "HEAD"); len(rn) != 1 || rn[0].err != nil || heldAt(l.root, notes, "twin/HEAD") == "" {
-				t.Errorf("twin: renames %+v, want one ordinary move; notes %q", rn, notes)
+			held := heldAt(l.root, notes, "twin/HEAD")
+			if rn := renamesAt(r, twin, "HEAD"); len(rn) != 1 || rn[0].err != nil || held == "" || inoOf(t, held) != twinIno {
+				t.Errorf("twin: renames %+v, held %q, want one ordinary move of inode %d; notes %q", rn, held, twinIno, notes)
 			}
 		})
 	}
@@ -1244,7 +1358,7 @@ func TestDarwinRenameLimit(t *testing.T) {
 		observeHold(t, func(_ int, rel, op string, _ bool) { seen = append(seen, rel+" "+op) })
 		notes, r := l.check(t, func(r *opRecorder) {
 			r.fail = func(o fdOp) error {
-				if o.phase == "hold" && o.op == "chflags" && o.at == l.path("b") && uint32(o.flags) == bSaved.flags&^userLocks {
+				if o.phase == "hold" && o.op == "chflags" && o.at == l.path("b") && uint32(o.flags) == bSaved.flags&^abiUserLocks {
 					return unix.EIO // the parent's lift fails, after the entry's
 				}
 				return nil
@@ -1256,7 +1370,7 @@ func TestDarwinRenameLimit(t *testing.T) {
 				headFlags = append(headFlags, uint32(o.flags))
 			}
 		}
-		if want := []uint32{hSaved.flags &^ userLocks, hSaved.flags}; !slices.Equal(headFlags, want) {
+		if want := []uint32{hSaved.flags &^ abiUserLocks, hSaved.flags}; !slices.Equal(headFlags, want) {
 			t.Errorf("b/HEAD flag changes %#x, want lifted then put back %#x", headFlags, want)
 		}
 		if ok, refused := opsAt(r, 0, "chflags", l.path("b")); ok != 0 || refused != 1 {
@@ -1493,6 +1607,157 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			}
 			stoppedAfter(t, b, notes, r)
 		})
+		t.Run("failed-lift-no-escalation", func(t *testing.T) {
+			// The lift around the first try is refused (EPERM): the rename was
+			// never tried, so no entry is added; the lift's error is the hold's.
+			b := newBare(t, "chmod 0555 bare && chflags uchg bare")
+			failed := 0
+			notes, r := b.check(t, func(r *opRecorder) {
+				r.fail = func(o fdOp) error {
+					if failed == 0 && o.phase == "hold" && o.op == "chflags" && o.at == b.path("bare") && uint32(o.flags) == b.pSaved.flags&^abiUserLocks {
+						failed++
+						return unix.EPERM
+					}
+					return nil
+				}
+			})
+			if failed != 1 {
+				t.Fatalf("fixture: %d failed lifts", failed)
+			}
+			if rn := renamesAt(r, b.path("bare"), "HEAD"); len(rn) != 1 || !deniedRename(rn[0].err) {
+				t.Errorf("renames in bare %+v, want only the ordinary denial", rn)
+			}
+			if ok, refused := opsAt(r, 0, "setACL", b.path("bare")); ok+refused != 0 {
+				t.Errorf("bare: %d setters, want none", ok+refused)
+			}
+			restored(t, b)
+			refusedOnce(t, b, notes, "lift its lock: operation not permitted")
+		})
+		for _, c := range []struct{ name, act string }{
+			{"budget-ends", ""},
+			{"parent-moved", "mv bare bare.was && mkdir bare"},
+			{"acl-changed", `chmod +a "nobody allow list" bare`},
+			{"mode-changed", "chmod 0705 bare"},
+			{"lock-added", "chflags uchg bare"},
+			{"owner-changed", "true"}, // reported through the hold's own stat calls
+		} {
+			t.Run("grant-window-"+c.name, func(t *testing.T) {
+				// The window between preparing the parent's entry and its
+				// setter: the budget ends, the parent moves, or a writer
+				// changes its access list. Nothing is written.
+				b := newBare(t, "chmod 0555 bare")
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+				b.ctx = ctx
+				old, calls := holdPrepareACL, 0
+				var actErr error
+				var wrote objState
+				holdPrepareACL = func(a rawACL) (*preparedACL, error) {
+					if calls++; calls == 1 { // bare's grant
+						if c.act == "" {
+							cancel()
+						} else {
+							actErr = shIn(b.root, c.act)
+							wrote = stateFD(t, b.pfd)
+						}
+					}
+					return old(a)
+				}
+				t.Cleanup(func() { holdPrepareACL = old })
+				notes, r := b.check(t, func(r *opRecorder) {
+					if c.name == "owner-changed" {
+						r.rewrite = func(o fdOp) {
+							if st, ok := o.out.(*unix.Stat_t); ok && calls > 0 && o.phase == "hold" && o.op == "fstat" && o.at == b.path("bare") {
+								st.Uid++
+							}
+						}
+					}
+				})
+				if calls == 0 || actErr != nil {
+					t.Fatalf("fixture: %d preparations (%v)", calls, actErr)
+				}
+				for _, p := range []string{b.path("bare"), b.path("bare.was")} {
+					if acl, flags := holdWrites(r, p); acl+flags != 0 {
+						t.Errorf("%s: %d setters and %d flag changes, want none", p, acl, flags)
+					}
+				}
+				if got := stateFD(t, b.hfd); !got.same(b.hSaved) {
+					t.Errorf("bare/HEAD after %+v, want %+v", got, b.hSaved)
+				}
+				switch c.name {
+				case "budget-ends":
+					restored(t, b)
+					if len(notes) == 0 || notes[0] != incompleteGitCheck {
+						t.Errorf("notes %q, want the incomplete-check line first", notes)
+					}
+				case "parent-moved":
+					restored(t, b)
+					if w := warnings(notes); len(w) != 1 || !strings.HasPrefix(w[0], "WARNING: could not set aside new git metadata at bare/HEAD (") ||
+						!strings.Contains(w[0], errAccessMoved.Error()) {
+						t.Errorf("warnings %q, want one for bare/HEAD naming %q", w, errAccessMoved.Error())
+					}
+				case "acl-changed":
+					if got := stateFD(t, b.pfd); !got.same(wrote) || got.acl.sameACL(b.pSaved.acl) {
+						t.Errorf("bare after %+v, want the writer's %+v left alone", got, wrote)
+					}
+					refusedOnce(t, b, notes, "it changed during the check")
+				case "mode-changed", "lock-added":
+					if got := stateFD(t, b.pfd); !got.same(wrote) {
+						t.Errorf("bare after %+v, want the writer's %+v left alone", got, wrote)
+					}
+					refusedOnce(t, b, notes, "it changed during the check")
+				case "owner-changed":
+					restored(t, b)
+					refusedOnce(t, b, notes, errAccessNotOwned.Error())
+				}
+			})
+		}
+		t.Run("flags-changed-before-lift", func(t *testing.T) {
+			// A third party adds a flag between two lifted tries (the first
+			// collides): the second lift would clear it, so it is not made.
+			b := newBare(t, "chflags uchg bare")
+			taken, writes := 0, 0
+			var writeErr error
+			var wrote objState
+			old := heldGitBeforeRename
+			heldGitBeforeRename = func(rel string) {
+				if old != nil {
+					old(rel)
+				}
+				if rel == "bare/HEAD" && taken == 1 && writes == 0 {
+					writes++
+					writeErr = shIn(b.root, "chflags uchg,nodump bare")
+					wrote = stateFD(t, b.pfd)
+				}
+			}
+			t.Cleanup(func() { heldGitBeforeRename = old })
+			notes, r := b.check(t, func(r *opRecorder) {
+				r.fail = func(o fdOp) error {
+					if o.phase == "hold" && o.op == "rename" && o.at == b.path("bare") && taken == 0 && len(renamesAt(r, b.path("bare"), "HEAD")) == 1 {
+						taken++
+						return unix.EEXIST // the lifted try's held name is taken
+					}
+					return nil
+				}
+			})
+			if taken != 1 || writes != 1 || writeErr != nil {
+				t.Fatalf("fixture: %d collisions, %d writes (%v)", taken, writes, writeErr)
+			}
+			if ok, _ := opsAt(r, 0, "chflags", b.path("bare")); ok != 2 {
+				t.Errorf("bare: %d flag changes, want only the first lift and its re-lock", ok)
+			}
+			if got := stateFD(t, b.pfd); !got.same(wrote) {
+				t.Errorf("bare after %+v, want the third party's %+v", got, wrote)
+			}
+			// The readback sees the third party's flags too: a restore
+			// WARNING, and the stop.
+			stoppedAfter(t, b, notes, r)
+			if w := warnings(notes); !slices.ContainsFunc(w, func(s string) bool {
+				return strings.HasPrefix(s, "WARNING: could not set aside new git metadata at bare/HEAD (") && strings.Contains(s, "it changed during the check")
+			}) {
+				t.Errorf("warnings %q, want bare/HEAD's naming the change", w)
+			}
+		})
 		t.Run("collision-after-stop", func(t *testing.T) {
 			b := newBare(t, "chmod 0555 bare && chflags uchg bare")
 			taken, relockFailed := 0, 0
@@ -1517,6 +1782,9 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			}
 			if rn := renamesAt(r, b.path("bare"), "HEAD"); len(rn) != 3 || !deniedRename(rn[0].err) || !deniedRename(rn[1].err) || !errors.Is(rn[2].err, unix.EEXIST) {
 				t.Errorf("renames in bare %+v, want the denial, the lift's retry and the collision, no try after the stop", rn)
+			}
+			if n := lookupsAfterStop(r, b.path("bare"), "HEAD"); n != 0 {
+				t.Errorf("%d lookups of HEAD after the stop, want none: no next held name is checked", n)
 			}
 			if len(notes) == 0 || notes[0] != stoppedGitCheck {
 				t.Errorf("notes %q, want the stop line first", notes)
@@ -1860,7 +2128,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			if op == "grant" && rel == "bare" {
 				g := stateFD(t, pfd).acl
 				who, f, rights := leadingEntry(g)
-				granted = g.count() == 1 && g.aclFlags() == aclNoInherit && who == me && f == acePermit && rights == rightDeleteChild|rightAddFile
+				granted = g.count() == 1 && g.aclFlags() == aclNoInherit && who == me && f == abiPermit && rights == abiFileChild
 			}
 		})
 		notes, r := l.check(t, nil)
@@ -2001,6 +2269,243 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			}
 			restored(t, b)
 		})
+		// unwound runs b's check, which must panic with the value "unwind",
+		// and returns its recorder.
+		unwound := func(t *testing.T, b *bareRun) *opRecorder {
+			t.Helper()
+			var r *opRecorder
+			func() {
+				defer func() {
+					if v := recover(); v != "unwind" {
+						t.Errorf("recovered %v, want the injected panic", v)
+					}
+				}()
+				_, r = b.check(t, func(rec *opRecorder) { r = rec })
+			}()
+			return r
+		}
+		t.Run("unwind-in-lifted-rename", func(t *testing.T) {
+			// A panic inside the lifted try: the lock is put back.
+			b := newBare(t, "chflags uchg bare")
+			func() {
+				defer func() {
+					if v := recover(); v != "unwind" {
+						t.Errorf("recovered %v, want the injected panic", v)
+					}
+				}()
+				b.check(t, func(r *opRecorder) {
+					r.fail = func(o fdOp) error {
+						if o.phase == "hold" && o.op == "rename" && o.at == b.path("bare") && o.name == "HEAD" && len(renamesAt(r, b.path("bare"), "HEAD")) == 1 {
+							if s := stateFD(t, b.pfd); s.flags == b.pSaved.flags {
+								t.Error("fixture: the try after the denial is not lifted")
+							}
+							panic("unwind")
+						}
+						return nil
+					}
+				})
+			}()
+			restored(t, b)
+		})
+		t.Run("unwind-in-joint-relock", func(t *testing.T) {
+			// A panic in the observer of a joint re-lock: every lifted object
+			// is re-locked and read back before any is observed.
+			b := newBare(t, "chflags uchg bare/HEAD bare")
+			panicked := false
+			observeHold(t, func(_ int, rel, op string, _ bool) {
+				if op == "lift" && !panicked {
+					panicked = true
+					if s := stateFD(t, b.hfd); s.flags != b.hSaved.flags {
+						t.Errorf("bare/HEAD observed unlocked (%#x) during the re-lock", s.flags)
+					}
+					panic("unwind")
+				}
+			})
+			unwound(t, b)
+			restored(t, b)
+		})
+		t.Run("unwind-in-grant-relock", func(t *testing.T) {
+			// A panic in the observer of the re-lock around the grant's
+			// setter: the grant is already recorded, so it is taken back.
+			b := newBare(t, "chmod 0555 bare && chflags uchg bare")
+			var r *opRecorder
+			panicked := false
+			observeHold(t, func(_ int, rel, op string, _ bool) {
+				if op == "lift" && rel == "bare" && r != nil && setAt(r, b.path("bare")) && !panicked {
+					panicked = true
+					panic("unwind")
+				}
+			})
+			func() {
+				defer func() {
+					if v := recover(); v != "unwind" {
+						t.Errorf("recovered %v, want the injected panic", v)
+					}
+				}()
+				_, r = b.check(t, func(rec *opRecorder) { r = rec })
+			}()
+			if acl, _ := setters(r, b.path("bare")); acl != 2 {
+				t.Errorf("bare: %d setters, want its entry set and taken back", acl)
+			}
+			restored(t, b)
+		})
+		t.Run("unwind-in-restore-prepare-once", func(t *testing.T) {
+			// The restore's preparation panics once: the undo is still owed,
+			// and the unwinding rollback takes the entry back.
+			b := newBare(t, "chmod 0555 bare")
+			old, calls := holdPrepareACL, 0
+			holdPrepareACL = func(a rawACL) (*preparedACL, error) {
+				if calls++; calls == 2 { // bare's restore, after its grant
+					panic("unwind")
+				}
+				return old(a)
+			}
+			t.Cleanup(func() { holdPrepareACL = old })
+			r := unwound(t, b)
+			if acl, _ := setters(r, b.path("bare")); acl != 2 {
+				t.Errorf("bare: %d setters, want its entry set and taken back", acl)
+			}
+			restored(t, b)
+		})
+		t.Run("unwind-in-restore-prepare-always", func(t *testing.T) {
+			// Every restore preparation panics: the journal's descriptors are
+			// still released.
+			b := newBare(t, "chmod 0555 bare")
+			old, calls := holdPrepareACL, 0
+			holdPrepareACL = func(a rawACL) (*preparedACL, error) {
+				if calls++; calls >= 2 {
+					panic("unwind")
+				}
+				return old(a)
+			}
+			t.Cleanup(func() { holdPrepareACL = old })
+			open := fdCount(t)
+			unwound(t, b)
+			if now := fdCount(t); now != open {
+				t.Errorf("%d descriptors open after the unwind, %d before", now, open)
+			}
+		})
+		t.Run("unwind-in-open", func(t *testing.T) {
+			// A panic as the journal binds the entry's new descriptor: that
+			// descriptor is the journal's already, and released.
+			b := newBare(t, "chmod 0555 bare")
+			open, hit := fdCount(t), 0
+			func() {
+				defer func() {
+					if v := recover(); v != "unwind" {
+						t.Errorf("recovered %v, want the injected panic", v)
+					}
+				}()
+				b.check(t, func(r *opRecorder) {
+					r.fail = func(o fdOp) error {
+						if hit == 0 && o.phase == "hold" && o.op == "fstat" && o.at == b.path("bare/HEAD") {
+							hit++
+							panic("unwind")
+						}
+						return nil
+					}
+				})
+			}()
+			if hit != 1 {
+				t.Fatalf("fixture: the entry's descriptor was bound %d times", hit)
+			}
+			if now := fdCount(t); now != open {
+				t.Errorf("%d descriptors open after the unwind, %d before", now, open)
+			}
+		})
+		t.Run("grant-relock-fails", func(t *testing.T) {
+			// The re-lock around the grant's setter fails: the stop latches,
+			// nothing more is tried, and the restore does not write while the
+			// lock is down; the entry may remain, and the WARNING says so.
+			b := newBare(t, "chmod 0555 bare && chflags uchg bare")
+			failed := 0
+			notes, r := b.check(t, func(r *opRecorder) {
+				r.fail = func(o fdOp) error {
+					if failed == 0 && o.phase == "hold" && o.op == "chflags" && o.at == b.path("bare") && uint32(o.flags) == b.pSaved.flags {
+						if ok, _ := opsAt(r, 0, "setACL", b.path("bare")); ok == 1 {
+							failed++
+							return unix.EIO
+						}
+					}
+					return nil
+				}
+			})
+			if failed != 1 {
+				t.Fatalf("fixture: %d failed re-locks", failed)
+			}
+			if acl, _ := setters(r, b.path("bare")); acl != 1 {
+				t.Errorf("bare: %d setters, want only the grant", acl)
+			}
+			if got := stateFD(t, b.pfd); got.acl.count() != b.pSaved.acl.count()+1 || got.flags != b.pSaved.flags&^abiUserLocks {
+				t.Errorf("bare after %+v, want the grant left in place, unlocked", got)
+			}
+			if n := lookupsAfterStop(r, b.path("bare"), "HEAD"); n != 0 {
+				t.Errorf("%d lookups of HEAD after the stop, want none", n)
+			}
+			stoppedAfter(t, b, notes, r)
+			if w := warnings(notes[1:]); len(w) == 0 || w[0] != restoreWarning("bare", b.pSaved, "re-locking it failed: input/output error", true) {
+				t.Errorf("warnings %q, want bare's restore WARNING first", w)
+			}
+		})
+		t.Run("readback-after-failed-restore", func(t *testing.T) {
+			// The restore setter fails: the object is still read back.
+			b := newBare(t, "chmod 0555 bare")
+			mark := -1
+			notes, r := b.check(t, func(r *opRecorder) {
+				r.fail = func(o fdOp) error {
+					if mark < 0 && o.phase == "hold" && o.op == "setACL" && o.at == b.path("bare") && setAt(r, b.path("bare")) {
+						mark = len(r.ops) // this call's index
+						return unix.ENOSPC
+					}
+					return nil
+				}
+			})
+			if mark < 0 {
+				t.Fatal("fixture: the restore setter was never reached")
+			}
+			if ok, _ := opsAt(r, mark+1, "fstat", b.path("bare")); ok == 0 {
+				t.Error("bare's mode and flags were not read back after the failed restore")
+			}
+			if ok, _ := opsAt(r, mark+1, "readACL", b.path("bare")); ok == 0 {
+				t.Error("bare's access list was not read back after the failed restore")
+			}
+			stoppedAfter(t, b, notes, r)
+		})
+		t.Run("setter-never-ran", func(t *testing.T) {
+			// The lift around the grant's setter fails and the readback fails:
+			// no entry was ever set, so the WARNING does not say one may remain.
+			b := newBare(t, "chmod 0555 bare && chflags uchg bare")
+			lifts, liftFailed, readFailed := 0, 0, 0
+			notes, r := b.check(t, func(r *opRecorder) {
+				r.fail = func(o fdOp) error {
+					if o.phase != "hold" || o.at != b.path("bare") {
+						return nil
+					}
+					switch {
+					case o.op == "chflags" && uint32(o.flags) == b.pSaved.flags&^abiUserLocks:
+						if lifts++; lifts == 2 { // the grant's, after the try's
+							liftFailed++
+							return unix.EIO
+						}
+					case o.op == "readACL" && liftFailed == 1 && readFailed == 0:
+						readFailed++
+						return unix.EIO
+					}
+					return nil
+				}
+			})
+			if liftFailed != 1 || readFailed != 1 {
+				t.Fatalf("fixture: %d failed lifts, %d failed reads", liftFailed, readFailed)
+			}
+			if ok, refused := opsAt(r, 0, "setACL", b.path("bare")); ok+refused != 0 {
+				t.Errorf("bare: %d setters, want none", ok+refused)
+			}
+			stoppedAfter(t, b, notes, r)
+			want := restoreWarning("bare", b.pSaved, "reading its access list back failed: input/output error", false)
+			if w := warnings(notes[1:]); !slices.Contains(w, want) {
+				t.Errorf("warnings %q, want %q", w, want)
+			}
+		})
 		t.Run("two-renames", func(t *testing.T) {
 			l := newLockedRun(t, dotGit("sub")+" && "+denyDelete("sub/.git/HEAD"))
 			hfd := heldFD(t, l.path("sub/.git/HEAD"))
@@ -2021,7 +2526,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			grants := 0
 			observeHold(t, func(_ int, rel, op string, _ bool) {
 				if op == "grant" && rel == "sub/.git/HEAD" {
-					if _, f, rights := leadingEntry(stateFD(t, hfd).acl); f == acePermit && rights == rightDelete {
+					if _, f, rights := leadingEntry(stateFD(t, hfd).acl); f == abiPermit && rights == abiDelete {
 						grants++
 					}
 				}
@@ -2056,5 +2561,48 @@ func TestDarwinRetryRenameAfterStop(t *testing.T) {
 		func(string, bool) { called = true })
 	if !errors.Is(err, errHoldStopped) || called {
 		t.Errorf("retryRename after a stop: %v (called: %v), want errHoldStopped and nothing called", err, called)
+	}
+}
+
+// TestDarwinEscalationNeedsTheRenamesRefusal: only the exclusive rename's own
+// refusal escalates. The same errno from anything the attempt does before the
+// rename (the holder's recheck) is the hold's failure as it stands, with no
+// change tried; the native refusal does enter the journal.
+func TestDarwinEscalationNeedsTheRenamesRefusal(t *testing.T) {
+	root := lockedWorkspace(t)
+	runIn(t, root, bareRepo("den")+" && chmod 0555 den")
+	pin, err := pinWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pin.Close() }()
+	a := newHoldAccess(pin, newPinRootView(pin, root))
+	defer a.close()
+	dir, err := a.open(a.root, ".", "den")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(dir) }()
+	noted := func(string, bool) { t.Error("a note was made") }
+	moved := func(string) error { t.Error("a destination was checked"); return nil }
+	for _, errno := range []unix.Errno{unix.EACCES, unix.EPERM} {
+		calls := 0
+		recheck := fmt.Errorf("recheck HEAD: %w", errno)
+		err := a.retryRename(context.Background(), dir, "den", "HEAD", gitEntryID{},
+			func(exclusiveRename) (string, error) { calls++; return "", recheck }, moved, noted)
+		if err == nil || err.Error() != recheck.Error() || calls != 1 {
+			t.Errorf("%v from the recheck: %v after %d attempts, want it unchanged after one", errno, err, calls)
+		}
+	}
+	// The native refusal: the journal opens and finds the recorded entry
+	// (here a zero identity) is not the one in place.
+	calls := 0
+	err = a.retryRename(context.Background(), dir, "den", "HEAD", gitEntryID{},
+		func(rename exclusiveRename) (string, error) {
+			calls++
+			return "", rename(dir, "HEAD", dir, "HEAD.aside")
+		}, moved, noted)
+	if !deniedRename(err) || !errors.Is(err, errHeldChanged) || calls != 1 {
+		t.Errorf("the native refusal: %v after %d attempts, want the journal's errHeldChanged beside the denial", err, calls)
 	}
 }
