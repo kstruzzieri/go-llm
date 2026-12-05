@@ -836,41 +836,63 @@ func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
 
 // Inconclusive candidates on one provider whose stored reason or cooldown
 // differ are separate problems; identical ones still collapse into the first.
-// Only the human diagnostic changes: the machine error is the same (#857 X8).
+// Only the human diagnostic changes: the machine error is the same (#857 X8,
+// Y1: the exact expiry, since entries drawn at one instant can differ even
+// when the expiries share a minute).
 func TestRecommendationKeepsDistinctInconclusiveEvidence(t *testing.T) {
-	keys := []provider.ModelKey{{Provider: "p", Model: "first"}, {Provider: "p", Model: "second"}, {Provider: "p", Model: "third"}, {Provider: "p", Model: "fourth"}, {Provider: "p", Model: "fifth"}}
-	soon := time.Now().Truncate(time.Minute).Add(time.Hour)
-	later := soon.Add(time.Hour)
-	cutOff := provider.ToolCallEvidence{Detail: fingerprint.DetailCutOff, ExpiresAt: soon, Known: true}
-	states := map[provider.ModelKey]fingerprint.CapProbeState{}
-	for _, k := range keys {
-		states[k] = fingerprint.CapProbeInconclusive
-	}
-	resolver := evidenceResolver{
-		fakeToolResolver: &fakeToolResolver{states: states},
-		checks: map[provider.ModelKey]provider.ToolCallEvidence{
-			keys[0]: cutOff,
-			keys[1]: {Detail: fingerprint.DetailRequestRejected, ExpiresAt: soon, Known: true},
-			keys[2]: cutOff, // identical to first: collapses into it
-			keys[3]: {Detail: fingerprint.DetailCutOff, ExpiresAt: later, Known: true},
-			keys[4]: {Detail: fingerprint.DetailCutOff, ExpiresAt: soon.Add(10 * time.Second), Known: true}, // the minute first shows
-		},
-	}
-	var calls []string
-	_, _, err := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: keys}, chainRoute{label: "agent"}, endpoint, resolver)
-	const machineError = "golem: no tool-capable model available (require chat|stream|tool_call)"
-	if err == nil || err.Error() != machineError {
-		t.Fatalf("machine error = %v, want %q", err, machineError)
-	}
-	got := fatalText(err, copyFacts(t, true, false, false), consoleStyle{}, true)
-	for _, want := range []string{"p/first", "p/second", "p/fourth", "the reply hit its length limit", "the server rejected both test requests"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
+	// diagnose fails a recommendation whose candidates on p hold checks, and
+	// returns main's -v fatal text drawn with rf.
+	diagnose := func(t *testing.T, models []string, checks []provider.ToolCallEvidence, rf repairFacts) string {
+		t.Helper()
+		var keys []provider.ModelKey
+		states := map[provider.ModelKey]fingerprint.CapProbeState{}
+		evidence := map[provider.ModelKey]provider.ToolCallEvidence{}
+		for i, m := range models {
+			k := provider.ModelKey{Provider: "p", Model: m}
+			keys = append(keys, k)
+			states[k] = fingerprint.CapProbeInconclusive
+			evidence[k] = checks[i]
 		}
+		var calls []string
+		resolver := evidenceResolver{fakeToolResolver: &fakeToolResolver{states: states}, checks: evidence}
+		_, _, err := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: keys}, chainRoute{label: "agent"}, endpoint, resolver)
+		const machineError = "golem: no tool-capable model available (require chat|stream|tool_call)"
+		if err == nil || err.Error() != machineError {
+			t.Fatalf("machine error = %v, want %q", err, machineError)
+		}
+		return fatalText(err, rf, consoleStyle{}, true)
 	}
-	if strings.Contains(got, "p/third") || strings.Contains(got, "p/fifth") {
-		t.Errorf("fatal diagnostic repeats an identical problem:\n%s", got)
-	}
+	t.Run("reasons and expiries", func(t *testing.T) {
+		soon := time.Now().Truncate(time.Minute).Add(time.Hour)
+		cutOff := provider.ToolCallEvidence{Detail: fingerprint.DetailCutOff, ExpiresAt: soon, Known: true}
+		got := diagnose(t, []string{"first", "second", "third", "fourth", "fifth"}, []provider.ToolCallEvidence{
+			cutOff,
+			{Detail: fingerprint.DetailRequestRejected, ExpiresAt: soon, Known: true},
+			cutOff, // identical to first: collapses into it
+			{Detail: fingerprint.DetailCutOff, ExpiresAt: soon.Add(time.Hour), Known: true},
+			{Detail: fingerprint.DetailCutOff, ExpiresAt: soon.Add(10 * time.Second), Known: true}, // the minute first shows, another expiry
+		}, copyFacts(t, true, false, false))
+		for _, want := range []string{"p/first", "p/second", "p/fourth", "p/fifth", "the reply hit its length limit", "the server rejected both test requests"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "p/third") {
+			t.Errorf("fatal diagnostic repeats an identical problem:\n%s", got)
+		}
+	})
+	t.Run("one minute, drawn between the expiries", func(t *testing.T) {
+		rf := copyFacts(t, true, false, false)
+		rf.now = time.Date(2026, 12, 6, 10, 30, 20, 0, time.Local)
+		at := func(sec int) time.Time { return time.Date(2026, 12, 6, 10, 30, sec, 0, time.Local) }
+		got := diagnose(t, []string{"early", "late"}, []provider.ToolCallEvidence{
+			{Detail: fingerprint.DetailCutOff, ExpiresAt: at(5), Known: true},  // expired when drawn
+			{Detail: fingerprint.DetailCutOff, ExpiresAt: at(55), Known: true}, // still holds
+		}, rf)
+		if !strings.Contains(got, "p/late") || !strings.Contains(got, "Its cooldown expires at 10:30.") {
+			t.Errorf("the cooldown that still holds is not shown:\n%s", got)
+		}
+	})
 }
 
 // Details retain each candidate. Problems name the first per cause and provider.
