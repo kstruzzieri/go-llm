@@ -99,8 +99,8 @@ func TestOpenConfiguredFeedbackPreservesURIOptions(t *testing.T) {
 				t.Cleanup(func() { _, _ = svc.close() })
 			}
 			if tc.wantError != "" {
-				// The problem names the file SQLite opens, never the URI.
-				want := storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, input)}
+				// The notice names the resolved file and can direct the user to drop -feedback-db.
+				want := storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, input), explicit: true}
 				if svc != nil || openErr == nil || !strings.Contains(openErr.Error(), tc.wantError) || issue != want {
 					t.Fatalf("openConfiguredFeedback(%q): service=%v, open error %v, issue=%+v; want disabled with %q, %+v", input, svc != nil, openErr, issue, tc.wantError, want)
 				}

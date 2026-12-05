@@ -630,8 +630,10 @@ func TestNarrowWidthKeepsProtectedText(t *testing.T) {
 			[]string{`"old digest"`, `"new digest"`}},
 		{"vector spaces", retrieveIssue{kind: retrieveMismatch, stored: "old model", expected: []string{"new model", "next model"}}.problem(repairFacts{}),
 			[]string{`"old model"`, `"new model"`, `"next model"`}},
-		{"git key", gitContextProblem(&gitContextError{err: errors.New("refused"), kind: gitRefusedInclude, key: "include.my path"}),
-			[]string{`"include.my path"`}},
+		{"local git key", gitContextProblem(&gitContextError{err: errors.New("refused"), kind: gitRefusedInclude, key: "include.my path"}),
+			[]string{`"include.my path"`, "git config --local -e"}},
+		{"worktree git key", gitContextProblem(&gitContextError{err: errors.New("refused"), kind: gitRefusedFilter, worktree: true, key: "filter.my name.clean"}),
+			[]string{`"filter.my name.clean"`, "git config --worktree -e"}},
 	} {
 		for width := 24; width <= 160; width++ {
 			lines := renderEntryBody(consoleStyle{false, width}, tc.e, true, "", "   ")

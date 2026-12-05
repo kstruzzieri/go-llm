@@ -1135,7 +1135,7 @@ A non-repository or a missing `git` is silent; any other capture failure,
 including those refusals, injects nothing and is one entry under needs
 attention that names its cause. A refused include or filter driver names the
 key (`It sets include.path.`) and opens the relevant configuration when you
-run the suggested `git config --local --edit` or `git config --worktree --edit`
+run the suggested `git config --local -e` or `git config --worktree -e`
 command. Both commands also work in linked checkouts. For a relocated work tree,
 `git config --show-origin --get core.worktree` locates the setting to remove.
 You can also pass `-no-git-context` to disable capture.

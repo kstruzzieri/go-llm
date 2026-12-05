@@ -540,40 +540,34 @@ func TestAgentMemoryReceiptWhenStoreFailsAfterKeyCreation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for attempt := 1; attempt <= 2; attempt++ {
-		rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, emit)
-		if rt.records != nil || len(rt.issues) != 1 || rt.issues[0].feature != featureAgentMemory || rt.issues[0].resource != keyDir {
-			t.Fatalf("attempt %d: %+v", attempt, rt)
-		}
-		if len(lines) != 1 || !strings.HasPrefix(lines[0], "agent memory: created signing identity ") {
-			t.Fatalf("after attempt %d: receipts %q, want one from the first", attempt, lines)
-		}
+	rt := openMemoryRuntime(t.Context(), getenv, "/workspace", false, true, emit)
+	if rt.records != nil || len(rt.issues) != 1 || rt.issues[0].feature != featureAgentMemory || rt.issues[0].resource != keyDir {
+		t.Fatalf("first open: %+v", rt)
 	}
 	current, err := signing.LoadEd25519(filepath.Join(keyDir, "current.pem"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	kid := current.KeyID()
-	if lines[0] != "agent memory: created signing identity "+kid {
-		t.Fatalf("receipt %q, want the published key %s", lines[0], kid)
+	wantReceipts := []string{"agent memory: created signing identity " + kid}
+	if !slices.Equal(lines, wantReceipts) {
+		t.Fatalf("first open: receipts %q, want %q", lines, wantReceipts)
 	}
+	// Once the key exists, both retries require database recovery. Removing
+	// the original verifier blocker cannot commit the missing marker.
+	want := storeIssue{feature: featureAgentMemory, cause: storeMissingMarker, resource: dbPath, keyID: kid}
+	checkRetry := func() {
+		t.Helper()
+		rt := openMemoryRuntime(t.Context(), getenv, "/workspace", false, true, emit)
+		if !slices.Equal(lines, wantReceipts) || rt.records != nil || !slices.Equal(rt.issues, []storeIssue{want}) {
+			t.Fatalf("retry: receipts %q, issues %+v; want the original receipt and recovery for key %s", lines, rt.issues, kid)
+		}
+	}
+	checkRetry()
 	if err := os.Remove(filepath.Join(keyDir, "trusted")); err != nil {
 		t.Fatal(err)
 	}
-	// The refusal's text is read at the constructor: the problem carries none.
-	var refusal error
-	old := newMemoryRecordStore
-	newMemoryRecordStore = func(ctx context.Context, db *sql.DB, config memory.RecordStoreConfig) (*memory.MemoryRecordStore, error) {
-		rs, err := old(ctx, db, config)
-		refusal = err
-		return rs, err
-	}
-	t.Cleanup(func() { newMemoryRecordStore = old })
-	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, emit)
-	want := storeIssue{feature: featureAgentMemory, cause: storeKeys, resource: keyDir, detail: safeCause(refusal)}
-	if len(lines) != 1 || rt.records != nil || !slices.Equal(rt.issues, []storeIssue{want}) || refusal == nil || !strings.HasSuffix(refusal.Error(), "(key "+kid+")") {
-		t.Fatalf("next start: receipts %q, issues %+v, refusal %v; want no new receipt and a refusal naming %s", lines, rt.issues, refusal, kid)
-	}
+	checkRetry()
 }
 
 // #902, round 1 finding A2: another opener initializes agent memory between

@@ -145,7 +145,7 @@ func TestGitConfigRefusedProblem(t *testing.T) {
 			gitContextTestRun(t, repo, "config", "include.path", "extra.cfg")
 			stderr := gitProblemRun(t, repo, verbose)
 			want := flat("1  git context is off: the repository's local config includes another file It sets include.path. " +
-				"Golem works without git status in its prompt. Fix: remove the setting with git config --local --edit, or pass -no-git-context")
+				"Golem works without git status in its prompt. Fix: run git config --local -e and remove the setting, or pass -no-git-context")
 			if got := flat(attentionOf(stderr)); !strings.HasPrefix(got, flat("── 1 needs attention")) || !strings.Contains(got, want) {
 				t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
 			}
@@ -175,7 +175,7 @@ func TestGitWorktreeConfigRefusedProblem(t *testing.T) {
 			t.Cleanup(func() { gitContextTestRun(t, linked, "config", tc.scope, "--unset", "include.path") })
 			stderr := gitProblemRun(t, linked, false)
 			want := flat("1  git context is off: " + tc.label + " includes another file It sets include.path. " +
-				"Golem works without git status in its prompt. Fix: remove the setting with git config " + tc.scope + " --edit, or pass -no-git-context")
+				"Golem works without git status in its prompt. Fix: run git config " + tc.scope + " -e and remove the setting, or pass -no-git-context")
 			if got := flat(attentionOf(stderr)); !strings.Contains(got, want) {
 				t.Errorf("needs attention:\n%s\nwant\n%s", attentionOf(stderr), want)
 			}
@@ -198,10 +198,10 @@ func TestGitContextProblemKinds(t *testing.T) {
 			"run git log in the workspace to see why, or pass -no-git-context"},
 		{"include", &gitContextError{err: errors.New("MARK"), kind: gitRefusedInclude, key: "include.path"},
 			"git context is off: the repository's local config includes another file", "It sets include.path.",
-			"remove the setting with git config --local --edit, or pass -no-git-context"},
+			"run git config --local -e and remove the setting, or pass -no-git-context"},
 		{"filter in worktree config", &gitContextError{err: errors.New("MARK"), kind: gitRefusedFilter, worktree: true, key: "filter.a b\x1b.clean"},
 			"git context is off: the worktree's config defines a content filter driver", `It sets "filter.a b\x1b.clean".`,
-			"remove the setting with git config --worktree --edit, or pass -no-git-context"},
+			"run git config --worktree -e and remove the setting, or pass -no-git-context"},
 		{"core.worktree", &gitContextError{err: errors.New("MARK"), kind: gitRefusedRelocated},
 			"git context is off: the repository's config moves the work tree (core.worktree)", "",
 			"find the setting with git config --show-origin --get core.worktree and remove it from that config, or pass -no-git-context"},

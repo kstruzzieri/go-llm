@@ -462,9 +462,9 @@ func gitContextProblem(err error) attentionEntry {
 	noGit := keep("-no-git-context")
 	switch ge.kind {
 	case gitRefusedInclude, gitRefusedFilter:
-		config, edit := "the repository's local config", "git config --local --edit"
+		config, edit := "the repository's local config", "git config --local -e"
 		if ge.worktree {
-			config, edit = "the worktree's config", "git config --worktree --edit"
+			config, edit = "the worktree's config", "git config --worktree -e"
 		}
 		what := " includes another file"
 		if ge.kind == gitRefusedFilter {
@@ -472,7 +472,7 @@ func gitContextProblem(err error) attentionEntry {
 		}
 		e.headline = parts("git context is off: " + config + what)
 		e.reason = parts("It sets ", field(ge.key), ".")
-		e.fix = parts("remove the setting with ", keep(edit), ", or pass ", noGit)
+		e.fix = parts("run ", keep(edit), " and remove the setting, or pass ", noGit)
 	case gitRefusedRelocated:
 		e.headline = parts("git context is off: the repository's config moves the work tree (", keep("core.worktree"), ")")
 		e.fix = parts("find the setting with ", keep("git config --show-origin --get core.worktree"), " and remove it from that config, or pass ", noGit)
