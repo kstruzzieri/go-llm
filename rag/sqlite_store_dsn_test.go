@@ -431,6 +431,29 @@ func TestDSNCreatingDirQueryLimit(t *testing.T) {
 	}
 }
 
+// TestDSNReadOnlyAtTheDriverLimit is the read-only half of the driver-boundary
+// check (#891, spec §6.4). The Snapshot DSN of a plain path has exactly three
+// fields (mode=ro, immutable=1, cache=private). At urlmaxqueryparams=4
+// modernc's own parse accepts three and refuses a fourth, so the seeded file
+// opens and reads its marker, while a field added at the sql.Open call, after
+// the store records its DSN, fails the open. Mutation: sql.Open(dsn+"&x=1").
+func TestDSNReadOnlyAtTheDriverLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.db")
+	seedMarkerDB(t, path, "x")
+	t.Setenv("GODEBUG", "urlmaxqueryparams=4")
+	store, err := OpenSQLiteStoreReadOnly(path)
+	if err != nil {
+		t.Fatalf("OpenSQLiteStoreReadOnly: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if _, query, _ := strings.Cut(store.dsn, "?"); len(strings.Split(query, "&")) != 3 {
+		t.Errorf("opened DSN %q: want exactly three query fields", store.dsn)
+	}
+	if m := markerOf(t, store.db); m != "x" {
+		t.Errorf("marker = %q, want x", m)
+	}
+}
+
 // TestOpenSQLiteStoreReadOnlySnapshotMissing is the opener half of §12's
 // "Plain, Snapshot, missing" row (#891, D16, r3 P3): the resolver does not
 // stat under Snapshot, so the read-only opener does, after resolving. A
