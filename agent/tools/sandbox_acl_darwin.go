@@ -288,15 +288,19 @@ func (a rawACL) deniesDelete(user [16]byte, member func([16]byte, [16]byte) (boo
 	return false
 }
 
-// aclFDOps are the ACL calls a pinned view makes on a descriptor, so a
-// recorded view sees each one with the descriptor it names.
+// aclFDOps are the metadata calls a hold makes through a pinned view on a
+// descriptor, so a recorded view sees each one with the descriptor it names:
+// the ACL read and setter, the volume query (fstatfs) and the flag setter
+// (fchflags).
 type aclFDOps struct {
-	read func(fd int) (rawACL, error)
-	set  func(p *preparedACL, fd int) error
+	read    func(fd int) (rawACL, error)
+	set     func(p *preparedACL, fd int) error
+	statfs  func(fd int, st *unix.Statfs_t) error
+	chflags func(fd int, flags int) error
 }
 
 // sysACL is the native calls.
-var sysACL = aclFDOps{read: readACL, set: (*preparedACL).set}
+var sysACL = aclFDOps{read: readACL, set: (*preparedACL).set, statfs: unix.Fstatfs, chflags: unix.Fchflags}
 
 // preparedACL is a native setter argument made before the setter's window:
 // an imported ACL for a present one, or a filesec removing the ACL for an

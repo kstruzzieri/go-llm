@@ -249,6 +249,15 @@ func (h *holder) hold(it heldItem, r string) error {
 			continue
 		}
 		if err := h.holdHEAD(dir, r, hr, observed); err != nil {
+			// After a stop the HEAD's own failure is its WARNING, even once
+			// the budget has ended: returned, it would blame the item, whose
+			// rename the stop skips.
+			if h.acc.stopped() {
+				if !errors.Is(err, h.ctx.Err()) {
+					h.warn(path.Join(r, hr), err)
+				}
+				return nil
+			}
 			if h.ctx.Err() != nil {
 				return err
 			}

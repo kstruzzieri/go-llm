@@ -524,6 +524,26 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 					t.Fatalf("%s: installed %x, %v; want %x", c.name, got, err, want)
 				}
 			}
+			// The volume questions and a flag change and its undo, each
+			// read back on the same descriptor.
+			var sfs unix.Statfs_t
+			if err := v.acl.statfs(fd, &sfs); err != nil || sfs.Flags&unix.MNT_LOCAL == 0 || sfs.Flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
+				t.Errorf("%s: volume flags %#x, %v; want local and honoring ownership", c.name, sfs.Flags, err)
+			}
+			for _, q := range []struct{ name, want int }{{pcExtendedSecurity, 1}, {pcAuthOpaque, 0}} {
+				if n, err := v.fd.pathconf(fd, q.name); err != nil || n != q.want {
+					t.Errorf("%s: pathconf %d = %d, %v; want %d", c.name, q.name, n, err, q.want)
+				}
+			}
+			for _, f := range []uint32{st.Flags | unix.UF_NODUMP, st.Flags} {
+				if err := v.acl.chflags(fd, int(f)); err != nil {
+					t.Fatalf("%s: chflags %#x: %v", c.name, f, err)
+				}
+				var back unix.Stat_t
+				if err := v.fd.fstat(fd, &back); err != nil || back.Flags != f {
+					t.Fatalf("%s: flags read back %#x, %v; want %#x", c.name, back.Flags, err, f)
+				}
+			}
 			_ = v.fd.closeFD(fd)
 		}
 		if n := r.count("hold", "readACL", "*"); n != 6 {
@@ -532,8 +552,13 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 		if n := r.count("hold", "setACL", "*"); n != 4 {
 			t.Errorf("%d recorded ACL setters, want 4", n)
 		}
-		if n := r.count("hold", "fstat", "*"); n != 2 {
-			t.Errorf("%d recorded identity checks, want 2", n)
+		if n := r.count("hold", "fstat", "*"); n != 6 {
+			t.Errorf("%d recorded identity checks and readbacks, want 6", n)
+		}
+		for op, want := range map[string]int{"statfs": 2, "pathconf": 4, "chflags": 4} {
+			if n := r.count("hold", op, "*"); n != want {
+				t.Errorf("%d recorded %s calls, want %d", n, op, want)
+			}
 		}
 		for _, o := range r.ops {
 			if o.dev != uint64(rootSt.Dev) || o.ino == 0 || !r.under(o.at) { //nolint:unconvert // Dev's width differs by architecture
@@ -561,8 +586,23 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 			t.Errorf("ACL setter outside: %v, want the recorder's block", err)
 		}
 		p.free()
-		if len(r.blocked) != 2 || r.blocked[0].op != "readACL" || r.blocked[1].op != "setACL" {
-			t.Errorf("blocked %+v, want the outside read and setter", r.blocked)
+		var ost unix.Stat_t
+		if err := unix.Fstat(ofd, &ost); err != nil {
+			t.Fatal(err)
+		}
+		var sfs unix.Statfs_t
+		if err := v.acl.statfs(ofd, &sfs); !errors.Is(err, unix.EPERM) {
+			t.Errorf("volume query outside: %v, want the recorder's block", err)
+		}
+		if err := v.acl.chflags(ofd, int(ost.Flags)); !errors.Is(err, unix.EPERM) { // the same flags: harmless if the block failed
+			t.Errorf("flag change outside: %v, want the recorder's block", err)
+		}
+		var blocked []string
+		for _, o := range r.blocked {
+			blocked = append(blocked, o.op)
+		}
+		if want := []string{"readACL", "setACL", "statfs", "chflags"}; !slices.Equal(blocked, want) {
+			t.Errorf("blocked %q, want the outside %q", blocked, want)
 		}
 		if after, err := readACL(ofd); err != nil || !after.sameACL(before) {
 			t.Errorf("outside ACL %x, %v; want unchanged %x", after, err, before)

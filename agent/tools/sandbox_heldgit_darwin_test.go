@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -150,6 +151,7 @@ type fdOp struct {
 	fd        int    // the descriptor a successful openat or dup returned
 	fdAt      string // its F_GETPATH
 	err       error
+	out       any // the call's result for rewrite: *unix.Stat_t, *unix.Statfs_t, *int (pathconf; readlinkat's length) or *rawACL
 }
 
 // opRecorder records every primitive of a pinned view, by phase, and checks
@@ -163,6 +165,7 @@ type opRecorder struct {
 	refused []fdOp
 	blocked []fdOp
 	fail    func(op fdOp) error // an injected result for a call that passed the check
+	rewrite func(op fdOp)       // edits op.out, a successful call's result, before the caller sees it
 	streams map[uintptr]string  // each open directory stream's descriptor path
 }
 
@@ -223,6 +226,10 @@ func (r *opRecorder) call(o fdOp, fd int, do func() error, result func() int) er
 		return err
 	}
 	err := do()
+	if err == nil && o.out != nil && r.rewrite != nil {
+		o.phase = r.phase
+		r.rewrite(o)
+	}
 	if err == nil && result != nil {
 		o.fd = result()
 		o.fdAt, _ = fdPath(o.fd)
@@ -244,13 +251,13 @@ func (r *opRecorder) wrap(v *pinRootView) {
 		return fd, nil
 	}
 	v.fd.fstatat = func(dir int, name string, st *unix.Stat_t, flags int) error {
-		return r.call(fdOp{op: "fstatat", name: name, flags: flags}, dir, func() error { return f.fstatat(dir, name, st, flags) }, nil)
+		return r.call(fdOp{op: "fstatat", name: name, flags: flags, out: st}, dir, func() error { return f.fstatat(dir, name, st, flags) }, nil)
 	}
 	v.fd.fstat = func(fd int, st *unix.Stat_t) error {
-		return r.call(fdOp{op: "fstat"}, fd, func() error { return f.fstat(fd, st) }, nil)
+		return r.call(fdOp{op: "fstat", out: st}, fd, func() error { return f.fstat(fd, st) }, nil)
 	}
 	v.fd.readlinkat = func(dir int, name string, buf []byte) (n int, err error) {
-		err = r.call(fdOp{op: "readlinkat", name: name}, dir, func() error { n, err = f.readlinkat(dir, name, buf); return err }, nil)
+		err = r.call(fdOp{op: "readlinkat", name: name, out: &n}, dir, func() error { n, err = f.readlinkat(dir, name, buf); return err }, nil)
 		return n, err
 	}
 	v.fd.accessat = func(dir int, name string, mode uint32, flags int) error {
@@ -276,7 +283,7 @@ func (r *opRecorder) wrap(v *pinRootView) {
 		return r.call(fdOp{op: "close:" + filepath.Base(file.Name())}, int(file.Fd()), func() error { return f.closeFile(file) }, nil)
 	}
 	v.fd.pathconf = func(fd, name int) (n int, err error) {
-		err = r.call(fdOp{op: "pathconf"}, fd, func() error { n, err = f.pathconf(fd, name); return err }, nil)
+		err = r.call(fdOp{op: "pathconf", flags: name, out: &n}, fd, func() error { n, err = f.pathconf(fd, name); return err }, nil)
 		return n, err
 	}
 	v.fd.refused = func(p string, err error) {
@@ -285,11 +292,17 @@ func (r *opRecorder) wrap(v *pinRootView) {
 	}
 	a := v.acl
 	v.acl.read = func(fd int) (acl rawACL, err error) {
-		err = r.call(fdOp{op: "readACL"}, fd, func() error { acl, err = a.read(fd); return err }, nil)
+		err = r.call(fdOp{op: "readACL", out: &acl}, fd, func() error { acl, err = a.read(fd); return err }, nil)
 		return acl, err
 	}
 	v.acl.set = func(p *preparedACL, fd int) error {
 		return r.call(fdOp{op: "setACL"}, fd, func() error { return a.set(p, fd) }, nil)
+	}
+	v.acl.statfs = func(fd int, st *unix.Statfs_t) error {
+		return r.call(fdOp{op: "statfs", out: st}, fd, func() error { return a.statfs(fd, st) }, nil)
+	}
+	v.acl.chflags = func(fd int, flags int) error {
+		return r.call(fdOp{op: "chflags", flags: flags}, fd, func() error { return a.chflags(fd, flags) }, nil)
 	}
 	d := v.dir
 	v.dir.fdopendir = func(fd int) (dir uintptr, err error) {
@@ -933,13 +946,25 @@ func TestDarwinWalkMount(t *testing.T) {
 			t.Fatal(err)
 		}
 		runIn(t, mnt, "mkdir -p bare/objects bare/refs locked/.git/hooks && "+validHEADBody+" > bare/HEAD && chmod 0555 locked")
+		lfd := heldFD(t, filepath.Join(mnt, "locked"))
+		lSaved := stateFD(t, lfd)
+		var grants []string
+		observeHold(t, func(_ int, rel, op string, _ bool) { grants = append(grants, rel+" "+op) })
 		r := &opRecorder{inside: root, phase: "after"}
 		notes := liveCheck(t, root, before, r)
 		if _, err := os.Lstat(filepath.Join(mnt, "bare/HEAD")); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("bare/HEAD on the mount was not held: %v; notes %q", err, notes)
 		}
-		if _, err := os.Lstat(filepath.Join(mnt, "locked/.git")); err != nil {
-			t.Errorf("locked/.git moved without a change: %v", err)
+		// The locked folder's entry, asked of the mount's own volume, lets
+		// locked/.git move; the folder reads back as it was.
+		if _, err := os.Lstat(filepath.Join(mnt, "locked/.git")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("locked/.git on the mount was not held: %v; notes %q", err, notes)
+		}
+		if want := []string{"mnt/locked grant", "mnt/locked restore"}; !slices.Equal(grants, want) {
+			t.Errorf("observed %q, want %q", grants, want)
+		}
+		if got := stateFD(t, lfd); !got.same(lSaved) {
+			t.Errorf("locked after %+v, want %+v", got, lSaved)
 		}
 		denied, moved := 0, 0
 		for _, o := range r.ops {
@@ -954,11 +979,11 @@ func TestDarwinWalkMount(t *testing.T) {
 				}
 			}
 		}
-		if denied != 1 || moved != 1 {
-			t.Errorf("renames: %d denied, %d moved; want 1 and 1 (%+v)", denied, moved, r.ops)
+		if denied != 1 || moved != 2 {
+			t.Errorf("renames: %d denied, %d moved; want 1 and 2 (%+v)", denied, moved, r.ops)
 		}
-		if !slices.ContainsFunc(notes, func(n string) bool { return strings.HasPrefix(n, "WARNING") && strings.Contains(n, "mnt/locked/.git") }) {
-			t.Errorf("no warning for the denied hold: %q", notes)
+		if w := warnings(notes); len(w) != 0 {
+			t.Errorf("warnings %q, want none", w)
 		}
 	})
 }
@@ -1079,6 +1104,177 @@ func TestDarwinDiscoveryCoverage(t *testing.T) {
 		}
 		if len(r.blocked) != 0 || l.access.hasTemporaryGrants() {
 			t.Errorf("blocked %+v, grants %v", r.blocked, l.access.hasTemporaryGrants())
+		}
+	})
+}
+
+// TestDarwinStoppedGitCheck: a hold whose temporary permission change cannot
+// be verified or undone stops the pass (§7.3). The rename's destination
+// check and its restore WARNING still report; nothing after the stop is
+// attempted; the workspace WARNING takes the first slot, whatever ends the
+// budget after it.
+func TestDarwinStoppedGitCheck(t *testing.T) {
+	denyDelete := func(p string) string { return `chmod +a "$(id -un) deny delete" ` + p }
+	// verifyFails makes the read that verifies the first grant on the
+	// descriptor at p fail once, then runs then.
+	verifyFails := func(p string, then func()) func(r *opRecorder) {
+		return func(r *opRecorder) {
+			hit := false
+			r.fail = func(o fdOp) error {
+				if !hit && o.phase == "hold" && o.op == "readACL" && o.at == p && setAt(r, p) {
+					hit = true
+					if then != nil {
+						then()
+					}
+					return unix.EIO
+				}
+				return nil
+			}
+		}
+	}
+	t.Run("destination-mismatch", func(t *testing.T) {
+		for _, c := range []struct {
+			name, during string
+			at           string // the object whose restore fails
+			mismatch     bool
+		}{
+			{"source-moved", dotGit("src") + " && " + denyDelete("src/.git"), "src/.git", true},
+			{"source-checked", dotGit("src") + " && " + denyDelete("src/.git"), "src/.git", false},
+			{"parent", dotGit("src") + " && chmod 0555 src", "src", false},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				l := newLockedRun(t, c.during)
+				saved := stateOf(t, l.path(c.at))
+				src := l.path("src")
+				notes, r := l.check(t, func(r *opRecorder) {
+					moved := func() bool { return movedFrom(r, src, ".git") }
+					r.fail = func(o fdOp) error {
+						if o.phase == "hold" && o.op == "setACL" && moved() && (o.at == l.path(c.at) || strings.HasPrefix(o.at, src+"/.git.golem-held-")) {
+							return unix.ENOSPC // the restore fails
+						}
+						return nil
+					}
+					if c.mismatch {
+						r.rewrite = func(o fdOp) {
+							if st, ok := o.out.(*unix.Stat_t); ok && o.phase == "hold" && o.op == "fstatat" && o.at == src && strings.HasPrefix(o.name, ".git.golem-held-") {
+								st.Ino++ // something else is at the held name after the syscall
+							}
+						}
+					}
+				})
+				held := heldAt(l.root, notes, "src/.git")
+				if held == "" || !movedFrom(r, src, ".git") {
+					t.Fatalf("src/.git not moved; notes %q", notes)
+				}
+				if len(notes) == 0 || notes[0] != stoppedGitCheck {
+					t.Errorf("notes %q, want the stop line first", notes)
+				}
+				heldRel, _ := filepath.Rel(l.root, held)
+				name := map[string]string{
+					"source-moved":   "src/.git (it was moved or replaced during the run)",
+					"source-checked": heldRel,
+					"parent":         "src",
+				}[c.name]
+				want := []string{restoreWarning(name, saved, "restoring its access list failed: no space left on device", true)}
+				if c.mismatch { // the restore is noted as the rename ends, the mismatch by the holder after it
+					want = append(want, "WARNING: could not set aside new git metadata at src/.git (it was moved or replaced during the run) (a different entry is there now; what was renamed is not what was checked); do not run git in that directory until you have checked it")
+				}
+				if w := warnings(notes[1:]); !slices.Equal(w, want) {
+					t.Errorf("warnings %q, want %q", w, want)
+				}
+			})
+		}
+	})
+	t.Run("inner-HEAD", func(t *testing.T) {
+		l := newLockedRun(t, dotGit("sub")+" && "+bareRepo("sub/.git/modules/m")+" && "+denyDelete("sub/.git/HEAD")+
+			" && chflags uchg sub/.git/HEAD && "+dotGit("zz")+" && mkdir locked && chmod 0000 locked")
+		head := l.path("sub/.git/HEAD")
+		hfd := heldFD(t, head)
+		hSaved := stateFD(t, hfd)
+		var seen []string
+		observeHold(t, func(_ int, rel, op string, restoring bool) {
+			if rel == "sub/.git/HEAD" && restoring {
+				seen = append(seen, op)
+				if got := stateFD(t, hfd); got.flags != hSaved.flags || got.mode != hSaved.mode {
+					t.Errorf("sub/.git/HEAD at %s: flags %#x mode %o, want the saved ones", op, got.flags, got.mode)
+				}
+			}
+		})
+		notes, r := l.check(t, verifyFails(head, nil))
+		if want := []string{"lift", "restore"}; !slices.Equal(seen, want) {
+			t.Errorf("rollback observed %q, want a rollback-only lift, then the setter", seen)
+		}
+		if got := stateFD(t, hfd); !got.same(hSaved) {
+			t.Errorf("sub/.git/HEAD after %+v, want %+v", got, hSaved)
+		}
+		if rn := renamesAt(r, l.path("sub/.git/modules/m"), "HEAD"); len(rn) != 0 {
+			t.Errorf("the sibling HEAD was attempted: %+v", rn)
+		}
+		if rn := renamesOf(r, ".git"); len(rn) != 0 {
+			t.Errorf("a .git rename was attempted: %+v", rn)
+		}
+		if ops := holdOpsUnder(r, l.path("zz")); len(ops) != 0 {
+			t.Errorf("forward work on the later item: %+v", ops)
+		}
+		if len(notes) == 0 || notes[0] != stoppedGitCheck {
+			t.Errorf("notes %q, want the stop line first", notes)
+		}
+		want := []string{
+			holdWarning("sub/.git/HEAD", errHoldUnverified.Error()),
+			"WARNING: could not check locked for new git metadata (permission denied); do not run git in it or below it until you have checked it",
+		}
+		if w := warnings(notes[1:]); !slices.Equal(w, want) {
+			t.Errorf("warnings %q, want %q", w, want)
+		}
+	})
+	t.Run("budget-after-stop-at-HEAD", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		l := newLockedRun(t, bareRepo("z")+" && chmod 0555 z")
+		l.ctx = ctx
+		notes, _ := l.check(t, verifyFails(l.path("z"), cancel))
+		if ctx.Err() == nil {
+			t.Fatal("fixture: the budget did not end")
+		}
+		want := []string{stoppedGitCheck, holdWarning("z/HEAD", errHoldUnverified.Error())}
+		if !slices.Equal(notes, want) {
+			t.Errorf("notes %q, want %q: the HEAD's own WARNING, none for the item", notes, want)
+		}
+	})
+	t.Run("budget-after-stop", func(t *testing.T) {
+		var b strings.Builder
+		for i := range heldNotesMax {
+			b.WriteString(bareRepo("a"+strconv.Itoa(100+i)) + " && ")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		l := newLockedRun(t, b.String()+"chmod 0555 a1* && "+bareRepo("z")+" && chmod 0555 z")
+		l.ctx = ctx
+		euid := uint32(os.Geteuid())
+		notes, _ := l.check(t, func(r *opRecorder) {
+			verifyFails(l.path("z"), cancel)(r)
+			r.rewrite = func(o fdOp) {
+				rel, _ := filepath.Rel(l.root, o.at)
+				if st, ok := o.out.(*unix.Stat_t); ok && o.phase == "hold" && o.op == "fstat" && len(rel) == 4 && rel[0] == 'a' {
+					st.Uid = euid + 1 // each earlier parent warns as another user's
+				}
+			}
+		})
+		if ctx.Err() == nil {
+			t.Fatal("fixture: the budget did not end")
+		}
+		if len(notes) != heldNotesMax || notes[0] != stoppedGitCheck || !strings.HasPrefix(notes[len(notes)-1], "… and ") {
+			t.Fatalf("%d notes, first %q, last %q; want %d with the stop line first and the count last",
+				len(notes), notes[0], notes[len(notes)-1], heldNotesMax)
+		}
+		earlier := 0
+		for _, n := range notes[1 : len(notes)-1] {
+			if strings.HasPrefix(n, "WARNING: could not set aside new git metadata at a1") && strings.Contains(n, errAccessNotOwned.Error()) {
+				earlier++
+			}
+		}
+		if earlier != heldNotesMax-2 {
+			t.Errorf("%d earlier WARNINGs shown, want %d", earlier, heldNotesMax-2)
 		}
 	})
 }
