@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 )
 
 // routeChain is the chain-first counterpart to the global-scoring branch in
@@ -409,7 +410,7 @@ func (r *Router) scoreRecommendTail(
 func (r *Router) classifyChainExhaustion(resolvedAny bool, breakerCount, budgetCount int, lookupErrs []error) error {
 	if !resolvedAny {
 		if len(lookupErrs) > 0 {
-			return fmt.Errorf("%w: %s", ErrNoViableCandidate, errors.Join(lookupErrs...))
+			return NewChainExhaustedError(lookupErrs)
 		}
 		return ErrNoViableCandidate
 	}
@@ -421,3 +422,37 @@ func (r *Router) classifyChainExhaustion(resolvedAny bool, breakerCount, budgetC
 	}
 	return ErrNoViableCandidate
 }
+
+// ChainExhaustedError is the no-viable-candidate error of a chain route whose
+// entries failed to resolve. The non-chain Route path returns it too, when
+// capability probes leave no viable candidate; Causes are then the probe
+// diagnostics. Its text is the joined causes' text, and errors.Is/As see only
+// ErrNoViableCandidate, never the causes, so no reader of a route error
+// changes behavior; Causes hands them to a caller that asks.
+type ChainExhaustedError struct {
+	text   string
+	causes []error
+}
+
+// NewChainExhaustedError builds the error for the given lookup errors, in chain
+// order. causes must be non-empty: with none it returns ErrNoViableCandidate
+// itself. Its text is what fmt.Errorf("%w: %s", ErrNoViableCandidate,
+// errors.Join(causes...)) prints, including when every cause is nil.
+func NewChainExhaustedError(causes []error) error {
+	if len(causes) == 0 {
+		return ErrNoViableCandidate
+	}
+	return &ChainExhaustedError{
+		text:   fmt.Errorf("%w: %s", ErrNoViableCandidate, errors.Join(causes...)).Error(),
+		causes: slices.Clone(causes),
+	}
+}
+
+// Error returns the text, which names ErrNoViableCandidate and the causes.
+func (e *ChainExhaustedError) Error() string { return e.text }
+
+// Unwrap exposes ErrNoViableCandidate alone.
+func (e *ChainExhaustedError) Unwrap() error { return ErrNoViableCandidate }
+
+// Causes returns the lookup errors in chain order, or the probe diagnostics.
+func (e *ChainExhaustedError) Causes() []error { return slices.Clone(e.causes) }

@@ -239,7 +239,7 @@ func connectOne(ctx context.Context, impl Implementation, s Server, opts Connect
 	if err != nil {
 		// An identity that cannot be fingerprinted (non-UTF-8 argv or path)
 		// is an unusable launch, not a pin store fault.
-		return nil, nil, []error{launchInvalid(s.Alias, invalidIdentity, err)}
+		return nil, nil, []error{launchInvalid(s.Alias, invalidIdentity, repairIdentity, err)}
 	}
 	// Preflight (spec §5.8 step 3): nothing is launched or contacted unless
 	// this is permitted first contact or the pinned connection matches.
@@ -264,7 +264,7 @@ func connectOne(ctx context.Context, impl Implementation, s Server, opts Connect
 	// created can accompany an error (the store joins ctx.Err() and lease
 	// cleanup after the rename): the pin is on disk either way, so report it.
 	if created {
-		notices = append(notices, fmt.Errorf("server %q: first pin %s; connection pinned; tools: %s; use explicit alias= values for stable pins", s.Alias, catalog.digest(), strings.Join(catalogNames(catalog), ", ")))
+		notices = append(notices, &FirstPinNotice{Alias: s.Alias, Digest: catalog.digest(), Tools: catalogNames(catalog)})
 	}
 	if err != nil {
 		closeErr := session.Close()
@@ -391,7 +391,7 @@ func validateCatalog(alias string, remote []*gomcp.Tool) (toolCatalog, []error, 
 		}
 		desc, truncated := normalizeDescription(rt.Description)
 		if truncated {
-			notices = append(notices, fmt.Errorf("server %q: tool %q description truncated to %d bytes", alias, rt.Name, len(desc)))
+			notices = append(notices, &TruncationNotice{Alias: alias, Tool: rt.Name, Bytes: len(desc)})
 		}
 		entries = append(entries, catalogEntry{Name: name, Description: desc, InputSchema: schema})
 		seen[name] = true
@@ -415,4 +415,28 @@ func adapters(caller toolCaller, alias string, remote []*gomcp.Tool, catalog too
 		out = append(out, &toolAdapter{caller: caller, remoteName: rt.Name, prefixedName: name, description: entry.Description, schema: entry.InputSchema, timeout: defaultToolTimeout, outputCap: defaultToolOutputCap})
 	}
 	return out
+}
+
+// FirstPinNotice reports that a server's tool catalog was pinned for the first
+// time. Match it with errors.As on a *FirstPinNotice.
+type FirstPinNotice struct {
+	Alias, Digest string
+	Tools         []string
+}
+
+// Error returns the notice text.
+func (n *FirstPinNotice) Error() string {
+	return fmt.Sprintf("server %q: first pin %s; connection pinned; tools: %s; use explicit alias= values for stable pins", n.Alias, n.Digest, strings.Join(n.Tools, ", "))
+}
+
+// TruncationNotice reports that a tool description was cut to Bytes bytes.
+// Match it with errors.As on a *TruncationNotice.
+type TruncationNotice struct {
+	Alias, Tool string
+	Bytes       int
+}
+
+// Error returns the notice text.
+func (n *TruncationNotice) Error() string {
+	return fmt.Sprintf("server %q: tool %q description truncated to %d bytes", n.Alias, n.Tool, n.Bytes)
 }

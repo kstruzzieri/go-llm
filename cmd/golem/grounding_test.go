@@ -1011,51 +1011,61 @@ func TestGroundingFlagParsesAndDefaultsOff(t *testing.T) {
 func TestGroundingIgnoredInModesThatRunNoAnswerTurn(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		apply func(flags) (flags, []string)
+		apply func(asked, f flags) (flags, []ignoredFlags)
 		in    flags
+		want  string
 	}{
-		{"task mode", applyTaskMode, flags{planPath: "plan.json", grounding: true}},
-		{"planning mode", applyGoalMode, flags{goalSet: true, grounding: true}},
+		{"task mode", applyTaskMode, flags{planPath: "plan.json", grounding: true}, "-grounding was ignored: task mode runs no answer turns"},
+		{"planning mode", applyGoalMode, flags{goalSet: true, grounding: true}, "-grounding was ignored: planning mode runs no answer turns"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, warns := tc.apply(tc.in)
+			out, ignored := tc.apply(tc.in, tc.in)
 			if out.grounding {
 				t.Fatal("grounding must be cleared: these modes never reach runOnce")
 			}
-			hits := 0
-			for _, w := range warns {
-				if strings.Contains(w, "-grounding") {
-					hits++
-				}
-			}
-			if hits != 1 {
-				t.Fatalf("want exactly one -grounding warning, got %d in %v", hits, warns)
+			if len(ignored) != 1 || partsText(ignored[0].problem().headline) != tc.want {
+				t.Fatalf("want exactly the problem %q, got %+v", tc.want, ignored)
 			}
 		})
 	}
 }
 
 func TestGroundingStartupWarning(t *testing.T) {
+	const (
+		noRetrieval = "-grounding had no effect: retrieval is off"
+		noVerify    = "-grounding had no effect: no verify model is configured"
+	)
 	for _, tc := range []struct {
-		name      string
-		enabled   bool
-		available bool
-		chainWarn string
-		want      string
+		name        string
+		enabled     bool
+		available   bool
+		noEmbedding bool
+		missing     string
+		want        string
+		wantFix     string
 	}{
 		{name: "off is silent", available: true},
 		{name: "on and usable is silent", enabled: true, available: true},
-		{name: "no retrieval", enabled: true, want: groundingNoRetrieveWarning},
-		{name: "no chain", enabled: true, available: true,
-			chainWarn: groundingNoChainWarning, want: groundingNoChainWarning},
-		// Both broken: one warning, and it names the cause the user can act on
-		// first. Two lines about one disabled flag reads like two problems.
-		{name: "retrieval takes precedence over chain", enabled: true,
-			chainWarn: groundingNoChainWarning, want: groundingNoRetrieveWarning},
+		{name: "no retrieval", enabled: true, want: noRetrieval, wantFix: "build the workspace index with golem index, or drop -grounding"},
+		{name: "no chain", enabled: true, available: true, missing: config.UseCaseVerify, want: noVerify},
+		// Both broken: one problem, and it names the cause the user can act on
+		// first. Two entries about one disabled flag read like two problems.
+		{name: "retrieval takes precedence over chain", enabled: true, missing: config.UseCaseVerify, want: noRetrieval},
+		// An index cannot be built without an embedding model. (Inspect and a
+		// native sandbox, which keep retrieval off, refuse -grounding before
+		// startup: TestValidateFlagsProfile, TestValidateFlagsSandbox.)
+		{name: "no embedding model", enabled: true, noEmbedding: true, want: noRetrieval, wantFix: "set defaults.embedding in ~/models.json, or drop -grounding"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := groundingStartupWarning(tc.enabled, tc.available, tc.chainWarn); got != tc.want {
+			got, fix := "", ""
+			if p := groundingProblem(flags{grounding: tc.enabled}, tc.available, false, tc.noEmbedding, tc.missing, loadedFacts); p != nil {
+				got, fix = partsText(p.headline), partsText(p.fix)
+			}
+			if got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if tc.wantFix != "" && fix != tc.wantFix {
+				t.Errorf("fix = %q, want %q", fix, tc.wantFix)
 			}
 		})
 	}
@@ -1077,7 +1087,7 @@ func TestGroundingRecorderReachesEveryRetrievalConstructionPath(t *testing.T) {
 		{name: "explicit -rag-db", open: func(t *testing.T, cfg *config.Config, router *provider.Router, dbPath string, rec *evidenceRecorder) *retrievalReader {
 			got := enableRetrieve(context.Background(), cfg, router, retrieveOpts{ragDB: dbPath, recorder: rec})
 			if got.reader == nil {
-				t.Fatalf("retrieve disabled: %v", got.warns)
+				t.Fatalf("retrieve disabled: %+v", got.issue)
 			}
 			return got.reader
 		}},
@@ -1085,7 +1095,7 @@ func TestGroundingRecorderReachesEveryRetrievalConstructionPath(t *testing.T) {
 			got := enableRetrieve(context.Background(), cfg, router, retrieveOpts{
 				autoDBPath: dbPath, workspaceID: "workspace:k", recorder: rec})
 			if got.reader == nil {
-				t.Fatalf("retrieve disabled: %v", got.warns)
+				t.Fatalf("retrieve disabled: %+v", got.issue)
 			}
 			return got.reader
 		}},
@@ -1239,9 +1249,9 @@ func TestRunWiresGroundingThroughStartup(t *testing.T) {
 			args: []string{"-grounding"}, wantService: true, wantWrapped: true},
 		{name: "flag off wraps nothing", chatDefault: true, seedRagDB: true},
 		{name: "no retrieval disables the service", chatDefault: true,
-			args: []string{"-grounding", "-no-rag"}, wantWarn: groundingNoRetrieveWarning},
+			args: []string{"-grounding", "-no-rag"}, wantWarn: "-grounding had no effect: retrieval is off"},
 		{name: "no verifier chain disables the service", seedRagDB: true,
-			args: []string{"-grounding"}, wantWarn: groundingNoChainWarning},
+			args: []string{"-grounding"}, wantWarn: "-grounding had no effect: no extract model is configured"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath, root := writeGroundingRunConfig(t, tc.chatDefault)

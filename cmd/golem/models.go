@@ -170,24 +170,22 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	// The shared store's evidence log holds the answers the listing reads and
 	// the checks write, mirroring run()'s handle lifecycle.
 	var evidenceLog fingerprint.EvidenceStore
-	capHandle, capStoreWarn := openModelsStore(ctx, os.Getenv, root)
+	capHandle, capIssue := openModelsStore(ctx, os.Getenv, root)
 	if capHandle != nil {
 		evidenceLog = capHandle.Log()
 		defer func() { _ = capHandle.Close() }()
 	}
-	if capStoreWarn != "" {
-		_, _ = fmt.Fprintln(errOut, "warning: "+capStoreWarn)
+	if capIssue.feature != 0 {
+		// Rows B9-B11, drawn as one warning; no error text.
+		_, _ = fmt.Fprintln(errOut, renderCommandResponse(responseStyle(errOut, false), "warning: ", "",
+			rewordRestart([]attentionEntry{storeEntry([]storeIssue{capIssue})}, "then run golem models again"), false, false))
 	}
 	// Store fully unavailable (not even the in-memory fallback): a check could
 	// save nothing. Tell the operator why nothing gets checked, then drop the
 	// switches so runModelsWith renders what the runtime and config say.
 	if evidenceLog == nil {
 		if probeAll || reprobe {
-			reason := capStoreWarn
-			if reason == "" {
-				reason = "no capability-probe store"
-			}
-			_, _ = fmt.Fprintf(errOut, "cannot probe: capability-probe store unavailable (%s); showing cached provenance only\n", reason)
+			_, _ = fmt.Fprintln(errOut, "cannot probe: capability-probe store unavailable; showing cached provenance only")
 			probeAll = false
 			reprobe = false
 		}

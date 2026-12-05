@@ -95,6 +95,11 @@ type chainOutcome struct {
 	lookup             lookupDetail
 }
 
+// settled reports whether o is a check that passed or a diagnosis an entry
+// draws: every cause but a deferred one, which groupOutcomes drops from
+// needs attention with the passed ones.
+func (o chainOutcome) settled() bool { return o.cause != outcomeDeferred }
+
 // display is the selector as shown: qualified whenever the provider is known,
 // so a bare selector's per-provider outcome names its provider.
 func (o chainOutcome) display() string {
@@ -151,12 +156,17 @@ func classifyLookup(err error) (lookupKind, int) {
 		return lookupCertificate, 0
 	}
 	// golem's own refusals (a denied destination, a refused redirect, an
-	// invalid one) arrive inside *url.Error but are not the network's.
+	// invalid one) arrive inside *url.Error but are not the network's, and
+	// neither is a URL that did not parse (url.Parse's Op is "parse"; a
+	// request's is its method): a local typo such as a malformed SQLite URI.
 	if errors.Is(err, provider.ErrDestinationDenied) || errors.Is(err, provider.ErrDestinationInvalid) {
 		return lookupOther, 0
 	}
 	var oe *net.OpError
 	var ue *url.Error
+	if errors.As(err, &ue) && ue.Op == "parse" {
+		return lookupOther, 0
+	}
 	if errors.As(err, &oe) || errors.As(err, &ue) {
 		return lookupTransport, 0
 	}
@@ -486,13 +496,11 @@ func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, run r
 }
 
 // preflightOutcomeError is the outermost wrapper of every preflight error. It
-// keeps Error and Unwrap byte-identical and carries the outcomes and the
-// backend warnings folded into the message. The repair facts and the style
-// are the renderer's arguments, never the error's.
+// keeps Error and Unwrap byte-identical and carries the outcomes. The repair
+// facts and the style are the renderer's arguments, never the error's.
 type preflightOutcomeError struct {
 	err      error
 	outcomes []chainOutcome
-	legacy   []string // backend warnings folded into the fatal message
 }
 
 func (e *preflightOutcomeError) Error() string { return e.err.Error() }
@@ -667,9 +675,9 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 	case outcomeDeferred:
 		e.headline = parts(sel, " will be checked before golem first routes to it")
 	case outcomeInconclusive:
-		e.headline, e.reason, e.fix = parts(sel, " is not confirmed to call tools"), "The tool-call check was inconclusive.", declareFix(o, rf)
+		e.headline, e.reason, e.fix = parts(sel, " is not confirmed to call tools"), parts("The tool-call check was inconclusive."), declareFix(o, rf)
 	case outcomeNotChecked:
-		e.headline, e.reason, e.fix = parts(sel, " was not checked"), automaticChecksUsedUpSentence, declareFix(o, rf)
+		e.headline, e.reason, e.fix = parts(sel, " was not checked"), parts(automaticChecksUsedUpSentence), declareFix(o, rf)
 	case outcomeNotDeclared:
 		e.headline, e.fix = parts(sel, " is not declared with chat, stream and tool_call"), declareFix(o, rf)
 	case outcomeStoreUnreadable:

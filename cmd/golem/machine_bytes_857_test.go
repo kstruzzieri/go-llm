@@ -111,6 +111,12 @@ func cfg857(t *testing.T, providers, models, defaults string) string {
 // stdout bytes. Stderr is human text and is not pinned here.
 func run857(t *testing.T, args ...string) (exit int, stdout string) {
 	t.Helper()
+	return run857cEnv(t, nil, args...)
+}
+
+// run857cEnv is run857 with extra child environment entries.
+func run857cEnv(t *testing.T, env []string, args ...string) (exit int, stdout string) {
+	t.Helper()
 	dir := t.TempDir()
 	in, err := os.Open(os.DevNull)
 	if err != nil {
@@ -127,7 +133,7 @@ func run857(t *testing.T, args ...string) (exit int, stdout string) {
 		t.Fatal(err)
 	}
 	defer func() { _ = errOut.Close() }()
-	exit = runGolemMainFiles(t, in, out, errOut, nil, args...)
+	exit = runGolemMainFiles(t, in, out, errOut, env, args...)
 	b, err := os.ReadFile(out.Name())
 	if err != nil {
 		t.Fatal(err)

@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/mcpclient"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -333,10 +334,11 @@ func TestMCPStartupSummary(t *testing.T) {
 			if empty {
 				count = 0
 			}
-			if !strings.Contains(got, fmt.Sprintf("mcp: attached %d tool(s) from 1 configured server(s)\n", count)) || !strings.Contains(got, "use explicit alias= values for stable pins") || strings.Contains(got, "blocked") {
+			// #857 C13: the first pin is a neutral immediate line.
+			if !strings.Contains(got, fmt.Sprintf("mcp: attached %d tool(s) from 1 configured server(s)\n", count)) || !strings.Contains(got, "mcp: pinned fs on first contact (") || strings.Contains(got, "blocked") {
 				t.Fatalf("first pin: %q", got)
 			}
-			if strings.Contains(readRunTestFile(t, out), "first pin") {
+			if strings.Contains(readRunTestFile(t, out), "pinned") {
 				t.Fatal("notice on stdout")
 			}
 			f.set("changed", map[string]any{"type": "object"})
@@ -720,7 +722,7 @@ func TestMCPFirstPinNoticeSurvivesBootstrapFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected bootstrap failure")
 	}
-	if got := readRunTestFile(t, diag); !strings.Contains(got, "first pin "+mcpDigestA) {
+	if got := readRunTestFile(t, diag); !strings.Contains(got, "mcp: pinned fs on first contact ("+mcpDigestA+")") { // #857 C13
 		t.Fatalf("lost first-pin notice on failure: %q", got)
 	}
 	for range f.server.Sessions() {
@@ -830,5 +832,30 @@ func TestMCPTrustRejectsToolSelection(t *testing.T) {
 	}
 	if f.deletes.Load() != 0 {
 		t.Fatal("a rejected -mcp-tools command contacted the server")
+	}
+}
+
+// A pin store failure of any type reaches a pinUnavailableError as a
+// *pinStoreError, never a typed nil: errors.Is through its Unwrap must not
+// panic, and still matches the data-directory sentinels its cause matches.
+func TestPinStoreFailureNeverTypedNil(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		noDir bool
+	}{
+		{"already typed", &pinStoreError{cause: datadir.ErrNoDataDir}, true},
+		{"foreign, no data directory", fmt.Errorf("x: %w", datadir.ErrNoDataDir), true},
+		{"foreign, other", errors.New("MARK"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &pinUnavailableError{refusal: &mcpclient.AdmissionError{Alias: "fs", Reason: "pin_unavailable"}, store: asPinStoreError(tc.err)}
+			if got := errors.Is(e, datadir.ErrNoDataDir); got != tc.noDir {
+				t.Errorf("errors.Is(ErrNoDataDir) = %t, want %t", got, tc.noDir)
+			}
+			if strings.Contains(e.Error(), "MARK") {
+				t.Errorf("the cause leaked: %q", e.Error())
+			}
+		})
 	}
 }

@@ -154,13 +154,24 @@ func requireHostGit(ctx context.Context, path, workspace string, env []string) (
 	}
 	major, minor, perr := parseGitVersion(stdout.String())
 	if perr != nil || !gitVersionSupported(major, minor) {
-		return "", fmt.Errorf("git: %s reports %s; Golem needs git 2.38 or later", gitContextText(resolved), gitContextText(strings.TrimSpace(stdout.String())))
+		return "", &hostGitVersionError{major: major, minor: minor, parsed: perr == nil,
+			text: fmt.Sprintf("git: %s reports %s; Golem needs git 2.38 or later", gitContextText(resolved), gitContextText(strings.TrimSpace(stdout.String())))}
 	}
 	hostGitMu.Lock()
 	hostGitVerified[resolved] = before
 	hostGitMu.Unlock()
 	return resolved, nil
 }
+
+// hostGitVersionError is requireHostGit's refusal of a git older than 2.38 or
+// whose version did not parse. parsed says major and minor hold the version.
+type hostGitVersionError struct {
+	text         string
+	major, minor int
+	parsed       bool
+}
+
+func (e *hostGitVersionError) Error() string { return e.text }
 
 // pathWithin reports whether path lies inside root: path itself is root or
 // below it by spelling, or path's directory is root or a descendant of root by

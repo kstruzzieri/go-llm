@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,6 +82,7 @@ type replSession struct {
 	retrievalExplicit          bool
 	activeRoute, dispatchRoute int
 	collisions                 []recipeCollision
+	recipeIssues               []recipeIssue // the other recipe problems; reload replaces both
 	// noticeStyle is stderr's style, stored by the startup view when it
 	// prints, so the late-mount commands notice (sess.notice writes to stderr)
 	// is emphasized as the startup view's is. Zero (plain) until then.
@@ -586,9 +588,15 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		// pins both (two requests sent, and the trace says true) (#767).
 		RecoverThinkingOnlyAnswer: true,
 	}
-	threadID := ""
+	// A session's id is its provider session id (#533). Without one (-p,
+	// -no-session) the turn gets a fresh random id that only keys provider
+	// cache affinity: OpenCode Go refuses a request without one (#911), and
+	// the runtime loads and saves nothing for it.
+	threadID, sessionID := "", ""
 	if sess.session != nil {
 		threadID = sess.session.id
+	} else {
+		sessionID = rand.Text()
 	}
 	// The capture is composed FIRST, ahead of the renderer/sink/feedback/
 	// grounding fanout above: that fanout stops at the first observer error,
@@ -598,12 +606,13 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	sess.pressure = &pressureCapture{runID: runID}
 	observer = composeObserver(sess.pressure, nil, observer)
 	res, runErr := sess.runtime.Run(runCtx, golemruntime.Turn{
-		ThreadID: threadID,
-		RunID:    runID,
-		Message:  line,
-		Approver: approver, // nil when read-only => runtime fail-safe denies Write/Exec
-		Observer: observer,
-		Advisory: sess.advisory, // staged by /consult; consumed by this turn only (#382)
+		ThreadID:  threadID,
+		SessionID: sessionID,
+		RunID:     runID,
+		Message:   line,
+		Approver:  approver, // nil when read-only => runtime fail-safe denies Write/Exec
+		Observer:  observer,
+		Advisory:  sess.advisory, // staged by /consult; consumed by this turn only (#382)
 		// The Run rotates the snapshot key if its text exposes it (#430).
 		SystemKeys: sess.sysInputs.systemKeys(),
 	}, sess.machine.sink())

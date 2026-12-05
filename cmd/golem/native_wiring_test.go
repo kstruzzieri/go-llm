@@ -642,7 +642,7 @@ func TestNativeWiringToolchainMatrix(t *testing.T) {
 			t.Fatalf("%s: buildVerifier: %v", tc.argv[0], err)
 		}
 		if cmd == nil {
-			t.Logf("%s: path=%s host=%q refused: %s", tc.argv[0], path, strings.TrimSpace(string(version)), notice)
+			t.Logf("%s: path=%s host=%q refused: %s", tc.argv[0], path, strings.TrimSpace(string(version)), notice.text)
 			continue
 		}
 		if err := sess.verifier.Set(cmd); err != nil {

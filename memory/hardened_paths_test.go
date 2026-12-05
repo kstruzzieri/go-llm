@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -83,6 +84,15 @@ func TestOpenRecordStoreRefusesLegacyKeyDir(t *testing.T) {
 	want := fmt.Sprintf("(mv %q %q)", legacy, keyDir)
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("OpenRecordStore = %v, want an error containing %s", err, want)
+	}
+	// Typed for a host that words the move itself; the text is unchanged.
+	le := (*LegacyKeyDirError)(nil)
+	if !errors.As(err, &le) || *le != (LegacyKeyDirError{Path: input, Legacy: legacy, KeyDir: keyDir}) {
+		t.Fatalf("OpenRecordStore = %#v, want a *LegacyKeyDirError for %q, %q", err, legacy, keyDir)
+	}
+	text := fmt.Sprintf("memory: signing keys for %q are in %q, where go-llm kept them before it resolved database paths (#648); move that directory to %q (mv %q %q) and reopen", input, legacy, keyDir, legacy, keyDir)
+	if err.Error() != text {
+		t.Fatalf("text = %q, want %q", err.Error(), text)
 	}
 	if _, err := os.Stat(keyDir); !os.IsNotExist(err) {
 		t.Fatalf("a new key directory was created beside the database: %v", err)

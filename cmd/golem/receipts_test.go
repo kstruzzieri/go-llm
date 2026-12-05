@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -78,8 +79,8 @@ func TestAgentMemoryReceiptBeforeChmodFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { chmodMemoryDBFiles = old })
 	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", true, true, func(line string) { log = append(log, line) })
-	if len(rt.warns) != 2 || !strings.HasPrefix(rt.warns[1], "agent memory disabled:") {
-		t.Fatalf("warns = %q", rt.warns)
+	if len(rt.issues) != 2 || rt.issues[1].feature != featureAgentMemory || rt.issues[1].cause != storeSecure {
+		t.Fatalf("issues = %+v", rt.issues)
 	}
 	var receipts int
 	for i, l := range log {
@@ -108,7 +109,7 @@ func TestAgentMemoryReopenNoReceipt(t *testing.T) {
 	for run := 1; run <= 2; run++ {
 		rt := openMemoryRuntime(context.Background(), getenv, "/workspace", true, true, emit)
 		if rt.records == nil {
-			t.Fatalf("run %d: records disabled: %q", run, rt.warns)
+			t.Fatalf("run %d: records disabled: %+v", run, rt.issues)
 		}
 		_ = rt.db.Close()
 		if len(lines) != 1 {
@@ -159,8 +160,8 @@ func TestDurableReceiptSurvivesLaterFailure(t *testing.T) {
 	}
 	orig := buildVerifierFn
 	t.Cleanup(func() { buildVerifierFn = orig })
-	buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, string, error) {
-		return nil, "", errors.New("stub verifier failure")
+	buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
+		return nil, verifierNotice{}, errors.New("stub verifier failure")
 	}
 	args := []string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-rag",
 		"-no-project-context", "-no-session", "-no-memory", "-allow-write"}
@@ -539,30 +540,34 @@ func TestAgentMemoryReceiptWhenStoreFailsAfterKeyCreation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for attempt := 1; attempt <= 2; attempt++ {
-		rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, emit)
-		if rt.records != nil || len(rt.warns) != 1 || !strings.HasPrefix(rt.warns[0], "agent memory disabled:") {
-			t.Fatalf("attempt %d: %+v", attempt, rt)
-		}
-		if len(lines) != 1 || !strings.HasPrefix(lines[0], "agent memory: created signing identity ") {
-			t.Fatalf("after attempt %d: receipts %q, want one from the first", attempt, lines)
-		}
+	rt := openMemoryRuntime(t.Context(), getenv, "/workspace", false, true, emit)
+	if rt.records != nil || len(rt.issues) != 1 || rt.issues[0].feature != featureAgentMemory || rt.issues[0].resource != keyDir {
+		t.Fatalf("first open: %+v", rt)
 	}
 	current, err := signing.LoadEd25519(filepath.Join(keyDir, "current.pem"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	kid := current.KeyID()
-	if lines[0] != "agent memory: created signing identity "+kid {
-		t.Fatalf("receipt %q, want the published key %s", lines[0], kid)
+	wantReceipts := []string{"agent memory: created signing identity " + kid}
+	if !slices.Equal(lines, wantReceipts) {
+		t.Fatalf("first open: receipts %q, want %q", lines, wantReceipts)
 	}
+	// Once the key exists, both retries require database recovery. Removing
+	// the original verifier blocker cannot commit the missing marker.
+	want := storeIssue{feature: featureAgentMemory, cause: storeMissingMarker, resource: dbPath, keyID: kid}
+	checkRetry := func() {
+		t.Helper()
+		rt := openMemoryRuntime(t.Context(), getenv, "/workspace", false, true, emit)
+		if !slices.Equal(lines, wantReceipts) || rt.records != nil || !slices.Equal(rt.issues, []storeIssue{want}) {
+			t.Fatalf("retry: receipts %q, issues %+v; want the original receipt and recovery for key %s", lines, rt.issues, kid)
+		}
+	}
+	checkRetry()
 	if err := os.Remove(filepath.Join(keyDir, "trusted")); err != nil {
 		t.Fatal(err)
 	}
-	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, emit)
-	if len(lines) != 1 || rt.records != nil || len(rt.warns) != 1 || !strings.HasSuffix(rt.warns[0], "(key "+kid+")") {
-		t.Fatalf("next start: receipts %q, warns %q; want no new receipt and a refusal naming %s", lines, rt.warns, kid)
-	}
+	checkRetry()
 }
 
 // #902, round 1 finding A2: another opener initializes agent memory between
@@ -604,7 +609,7 @@ func TestAgentMemoryNoReceiptForAnotherOpenersKey(t *testing.T) {
 	t.Cleanup(func() { newMemoryRecordStore = old })
 	var lines []string
 	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, func(l string) { lines = append(lines, l) })
-	if theirs == "" || rt.records != nil || len(rt.warns) != 1 || !strings.HasPrefix(rt.warns[0], "agent memory disabled:") {
+	if theirs == "" || rt.records != nil || len(rt.issues) != 1 || rt.issues[0].feature != featureAgentMemory {
 		t.Fatalf("setup: other key %q, runtime %+v", theirs, rt)
 	}
 	if len(lines) != 0 {

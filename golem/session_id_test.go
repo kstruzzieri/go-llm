@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -179,5 +180,68 @@ func TestTurnSystemKeysReachTheRun(t *testing.T) {
 	}
 	if want := strings.ReplaceAll(system, key, res.SystemKeys[0]); !strings.HasPrefix(rec.systems[0], want) {
 		t.Errorf("system message:\n got %q\nwant prefix %q", rec.systems[0], want)
+	}
+}
+
+// trapStore fails the test on any use: a turn with no ThreadID must never load
+// or save a thread.
+type trapStore struct{ t *testing.T }
+
+func (s trapStore) Load(context.Context, string) (*conversation.Conversation, error) {
+	s.t.Error("stateless turn loaded a thread")
+	return nil, errors.New("unexpected load")
+}
+
+func (s trapStore) Save(context.Context, conversation.Conversation) (int64, error) {
+	s.t.Error("stateless turn saved a thread")
+	return 0, errors.New("unexpected save")
+}
+
+// TestStatelessTurnSessionIDIsAffinityOnly pins #911: Turn.SessionID reaches
+// the provider as the session id of a turn with no ThreadID, without turning
+// the turn stateful. A turn naming both is refused: a thread's id is already
+// its session id (#533).
+func TestStatelessTurnSessionIDIsAffinityOnly(t *testing.T) {
+	rec := &sessionRecorder{}
+	runtime, err := golem.New(context.Background(), golem.Options{
+		Root:         t.TempDir(),
+		Orchestrator: agent.New(rec, agent.ContextManager{}),
+		SessionStore: trapStore{t},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+
+	var threadIDs []string
+	if _, err := runtime.Run(context.Background(), golem.Turn{
+		RunID:     "run-1",
+		SessionID: "oneshot-1",
+		Message:   "hi",
+	}, func(e golem.Event) error { threadIDs = append(threadIDs, e.ThreadID); return nil }); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := rec.seen(); len(got) != 1 || got[0] != "oneshot-1" {
+		t.Errorf("provider session ids = %q, want [oneshot-1]", got)
+	}
+	for _, id := range threadIDs {
+		if id != "" {
+			t.Errorf("event ThreadID = %q, want empty for a stateless turn", id)
+		}
+	}
+
+	for _, bad := range []string{"abc\r\nX-Injected: evil", " lead", "trail\t"} {
+		_, err := runtime.Run(context.Background(), golem.Turn{
+			RunID: "run-bad", SessionID: bad, Message: "hi",
+		}, func(golem.Event) error { return nil })
+		if !errors.Is(err, golem.ErrInvalidRequest) {
+			t.Errorf("SessionID %q: Run error = %v, want ErrInvalidRequest", bad, err)
+		}
+	}
+	_, err = runtime.Run(context.Background(), golem.Turn{
+		RunID: "run-both", ThreadID: "thread-1", SessionID: "oneshot-2", Message: "hi",
+	}, func(golem.Event) error { return nil })
+	if !errors.Is(err, golem.ErrInvalidRequest) {
+		t.Errorf("ThreadID with SessionID: Run error = %v, want ErrInvalidRequest", err)
 	}
 }

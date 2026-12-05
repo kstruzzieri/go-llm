@@ -142,6 +142,9 @@ type inputConfig struct {
 
 	NoEditor   bool
 	UseHistory bool // true only for the default REPL; -goal reads answers only
+	// HistoryIssue, when set, takes a history that could not open, in place
+	// of its warning line.
+	HistoryIssue func(storeIssue)
 
 	// OnInterrupt delivers an in-band Ctrl-C to the interrupt policy owner
 	// (replControl.interrupt in production). Raw mode disables ISIG, so the

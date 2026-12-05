@@ -215,34 +215,29 @@ func TestPostPublicationReceiptSpacing(t *testing.T) {
 	}
 }
 
-func TestHeadlessSpacingWithWarning(t *testing.T) {
+// #857 PR 3 retired the notice batch: -grounding with no retrieval is a
+// problem, and the headless needs-attention block is one blank line below the
+// project-context receipt, whole.
+func TestHeadlessSpacingWithProblem(t *testing.T) {
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
-	// A session store that cannot open puts "session disabled" in the batch.
-	data := t.TempDir()
-	if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("XDG_DATA_HOME", data)
 	root := t.TempDir()
 	writeTrustDocument(t, root, "guidance")
 	_, stderr, err := runSpacing(t, "-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
-		"-no-rag", "-no-git-context", "-no-auto-index", "-p", "say done", "-trust-project-context", trustFixtureDigest(t, root))
+		"-no-rag", "-no-git-context", "-no-auto-index", "-p", "say done", "-grounding", "-trust-project-context", trustFixtureDigest(t, root))
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
-	// #857: the batch now starts with its first warning (workspace moved to
-	// the startup view).
-	i := strings.Index(stderr, "warning: ")
-	if i < 3 || stderr[i-2:i] != "\n\n" || stderr[i-3] == '\n' {
-		t.Fatalf("batch is not one blank line below the previous block:\n%q", stderr)
+	const block = "golem: 1 needs attention\n" +
+		"   1  -grounding had no effect: retrieval is off\n" +
+		"      Answers are not checked against retrieved evidence.\n" +
+		"      Fix: drop -no-rag, or drop -grounding\n"
+	i := strings.Index(stderr, block)
+	if i < 3 || stderr[i-2:i] != "\n\n" || stderr[i-3] == '\n' || !strings.HasPrefix(stderr[strings.LastIndex(stderr[:i-2], "\n")+1:], "project context approved: ") {
+		t.Errorf("the attention block is not whole, one blank line below the receipt:\n%q", stderr)
 	}
-	batch, _, _ := strings.Cut(stderr[i:], "\n\nproject context")
-	if !strings.Contains(batch, "warning: ") {
-		t.Fatalf("the batch carries no warning, so the test does not cover one:\n%q", batch)
-	}
-	if strings.Contains(batch, "\n\n") {
-		t.Errorf("the batch is not one block:\n%q", batch)
+	if strings.Contains(stderr, "warning: ") {
+		t.Errorf("a batch line:\n%q", stderr)
 	}
 }
 
@@ -297,32 +292,42 @@ func TestTrustCommandUnspaced(t *testing.T) {
 	}
 }
 
-func TestNoticeBatchIsOneBlock(t *testing.T) {
+// #857 PR 3 retired the notice batch: an ignored flag, an explicit -rag-db
+// that cannot open, and -grounding with no retrieval are one needs-attention
+// block, one blank line below the model-server section, in recorded order.
+func TestHeadlessProblemsAreOneBlock(t *testing.T) {
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
-	// #857: the batch holds only what the view does not convert, so this run
-	// gives it two lines: a flag one-shot ignores, and a capability store
-	// that cannot open under a data directory that is a file.
-	data := t.TempDir()
-	if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("XDG_DATA_HOME", data)
 	root := t.TempDir()
-	_, stderr, err := runSpacing(t, "-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
-		"-no-rag", "-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-p", "say done", "-allow-write")
+	_, stderr, err := runSpacing(t, "-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory", "-profile", "trusted",
+		"-rag-db", filepath.Join(t.TempDir(), "missing", "index.db"), "-no-git-context", "-no-auto-index", "-no-session", "-no-project-context",
+		"-p", "say done", "-allow-write", "-grounding")
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
-	i := strings.Index(stderr, "warning: ")
-	if i < 0 || strings.Count(stderr[i:], "warning: ") < 2 {
-		t.Fatalf("no two-line notice batch on stderr:\n%q", stderr)
+	i := strings.Index(stderr, "golem: 3 need attention\n")
+	if i < 0 || !strings.HasPrefix(stderr, "── model servers") || !strings.HasSuffix(stderr[:i], "checks    model list\n\n") || strings.HasSuffix(stderr[:i], "\n\n\n") {
+		t.Fatalf("the attention block does not follow the model-server section by exactly one blank line:\n%q", stderr)
 	}
-	if !strings.HasPrefix(stderr, "── model servers") || !strings.HasSuffix(stderr[:i], "checks    model list\n\n") || strings.HasSuffix(stderr[:i], "\n\n\n") {
-		t.Errorf("the batch does not follow the model-server section by exactly one blank line:\n%q", stderr[:i])
+	block := stderr[i:]
+	if end := strings.Index(block, "\ndone\n"); end >= 0 {
+		block = block[:end+1]
 	}
-	if strings.Contains(stderr[i:], "\n\n") {
-		t.Errorf("the batch is split by a blank line:\n%q", stderr[i:])
+	if strings.Contains(block, "\n\n") {
+		t.Errorf("the attention block is split:\n%q", block)
+	}
+	got := flat(block)
+	order := []string{"1 -allow-write was ignored: -p cannot ask for approval", "2 retrieval is off:", "3 -grounding had no effect: retrieval is off", "Fix: fix the retrieval problem above, or drop -grounding"}
+	at := 0
+	for _, w := range order {
+		j := strings.Index(got[at:], w)
+		if j < 0 {
+			t.Fatalf("attention lacks %q after byte %d:\n%s", w, at, block)
+		}
+		at += j + len(w)
+	}
+	if strings.Contains(stderr, "warning: ") {
+		t.Errorf("a batch line:\n%q", stderr)
 	}
 }
 

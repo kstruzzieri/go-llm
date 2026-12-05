@@ -119,6 +119,7 @@ var (
 	openCheckpointStoreFn = openCheckpointStore
 	buildVerifierFn       = buildVerifier
 	setVerifierFn         = (*agenttools.VerifierSlot).Set
+	disableVerifierFn     = (*agenttools.VerifierSlot).Disable
 )
 
 // refuseLateMountOutsideTrusted prints the restart guidance and reports true
@@ -198,7 +199,8 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	// #347: .golem.json is read only once writes are enabled, as at startup.
 	// A repository mistake is a notice (vwarn); a policy failure, or a command
 	// the slot would refuse, fails the mount here, before anything publishes.
-	verifier, vwarn, err := buildVerifierFn(sess.root, sess.sandbox, sess.screenBudget)
+	verifier, notice, err := buildVerifierFn(sess.root, sess.sandbox, sess.screenBudget)
+	vwarn := notice.text
 	if err != nil {
 		fail(fmt.Errorf("verifier: %w", err), store)
 		return
@@ -227,7 +229,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		}
 	}
 	if vwarn != "" {
-		sess.verifier.Disable(vwarn)
+		disableVerifierFn(sess.verifier, vwarn)
 	}
 	_, _ = fmt.Fprintln(out, "writes enabled (approval per change; /auto-edits, /undo, /checkpoints available)")
 	if sess.notice != nil {

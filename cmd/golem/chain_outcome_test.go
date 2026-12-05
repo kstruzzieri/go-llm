@@ -371,6 +371,12 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 		{"other transport", func(*testing.T) error {
 			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")}}
 		}, lookupTransport},
+		// A URL that does not parse (url.Parse's *url.Error, Op "parse")
+		// never left the machine.
+		{"request with a malformed URL", func(*testing.T) error {
+			_, err := http.NewRequest(http.MethodGet, "http://x/%zz", nil)
+			return err
+		}, lookupOther},
 		// A resolver that answered "no such host" is a wrong name; one that
 		// could not answer (offline, SERVFAIL) says nothing about the name.
 		{"name not found", func(*testing.T) error {
@@ -1070,7 +1076,7 @@ func TestConfiglessRepairs(t *testing.T) {
 type entryText struct{ headline, reason, consequence, fix, detail string }
 
 func entryTextOf(e attentionEntry) entryText {
-	return entryText{partsText(e.headline), e.reason, e.consequence, partsText(e.fix), e.detail}
+	return entryText{partsText(e.headline), partsText(e.reason), e.consequence, partsText(e.fix), e.detail}
 }
 
 // TestGroupOutcomes pins section 10's grouping.

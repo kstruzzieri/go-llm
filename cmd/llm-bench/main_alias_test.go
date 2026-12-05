@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -32,6 +33,62 @@ func TestPathsAliasResolvesNonexistentLeavesThroughSymlinkedParents(t *testing.T
 	}
 	if !got {
 		t.Fatal("pathsAlias = false, want true for future leaves below the same symlinked parent")
+	}
+}
+
+// makePWDAliasFixture makes a physical directory work and a symlink alias to
+// it, enters work, and points PWD at alias, so os.Getwd (and filepath.Abs)
+// spell the working directory through the symlink while the kernel's working
+// directory is work (#907). PWD is set after Chdir, which resets it on Unix.
+func makePWDAliasFixture(t *testing.T) (real, alias string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("PWD does not name the working directory on Windows")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real = filepath.Join(root, "work")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alias = filepath.Join(root, "alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Skipf("symlink unsupported here: %v", err)
+	}
+	t.Chdir(real)
+	t.Setenv("PWD", alias)
+	if wd, err := os.Getwd(); err != nil || wd != alias {
+		t.Fatalf("os.Getwd() = %q, %v; want the PWD alias %q", wd, err, alias)
+	}
+	return real, alias
+}
+
+// TestPathsAliasComparesFutureFilesByAncestorIdentity pins #907: two files
+// that do not exist yet are the same file when their nearest existing
+// ancestors are the same directory and the components below it match, however
+// that directory is spelled. A relative future path is spelled through $PWD,
+// an absolute one through the physical directory.
+func TestPathsAliasComparesFutureFilesByAncestorIdentity(t *testing.T) {
+	real, _ := makePWDAliasFixture(t)
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"new.db", filepath.Join(real, "new.db"), true},
+		{filepath.Join("sub", "new.db"), filepath.Join(real, "sub", "new.db"), true}, // sub absent
+		{"new.db", filepath.Join(real, "other.db"), false},
+		{filepath.Join("sub", "new.db"), filepath.Join(real, "new.db"), false},
+		{"new.db", filepath.Join(real, "sub", "new.db"), false},
+	} {
+		got, err := pathsAlias(tc.a, tc.b)
+		if err != nil {
+			t.Fatalf("pathsAlias(%q, %q): %v", tc.a, tc.b, err)
+		}
+		if got != tc.want {
+			t.Errorf("pathsAlias(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
 	}
 }
 
@@ -228,6 +285,16 @@ func TestMainOutputAliasGuardsAllModes(t *testing.T) {
 			[]string{"-paired-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-report", corpus}},
 		{"discrimination manifest-out aliasing corpus manifest", "-discriminator-manifest-out must differ from -corpus-manifest",
 			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", corpus}},
+		// #907: the manifest writer trims its path, so the guard must
+		// compare the trimmed path; "<labels> " overwrote -labels.
+		{"discrimination manifest-out aliasing labels with a trailing space", "-discriminator-manifest-out must differ from -labels",
+			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", labels + " "}},
+		// #907 review: the report must differ from the manifest under the
+		// spelling typed as well as the trimmed one the writer opens; on
+		// Windows "x " and "x" are one file, so dropping the typed
+		// spelling would approve a pair develop refused.
+		{"discrimination report aliasing a padded manifest-out", "-report must differ from -discriminator-manifest-out",
+			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", discOut + " ", "-report", discOut + " "}},
 		{"discrimination report aliasing manifest-out", "-report must differ from -discriminator-manifest-out",
 			[]string{"-discrimination-report", "-labels", labels, "-artifacts", arts, "-corpus-manifest", corpus, "-discriminator-manifest-out", discOut, "-report", discOut}},
 		{"blind-render report aliasing artifacts", "-report must differ from -artifacts",

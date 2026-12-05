@@ -16,7 +16,7 @@ import (
 // Trusted profile when -profile is omitted (spec section 4), or "" when none is
 // set. An explicit -sandbox counts whatever runtime it names, host included
 // (spec section 4). -agent-memory counts only with a session, since without
-// one it is dropped with a warning (agentMemoryRequest). resolveProfile calls it after
+// one it is dropped as a problem (agentMemoryRequest). resolveProfile calls it after
 // normalization, so a flag one-shot mode dropped selects nothing; validateFlags
 // calls it before, with -no-session cleared, so an explicit -profile inspect
 // still conflicts with every one of them.
@@ -121,7 +121,7 @@ func validateSandboxFlags(f flags) error {
 	}
 	// One-shot normalization drops sessionless -agent-memory, so only the
 	// surviving request is refused.
-	survives, _ := applyOneShotMode(f)
+	survives, _ := applyOneShotMode(f, f)
 	for _, req := range []struct {
 		set  bool
 		flag string

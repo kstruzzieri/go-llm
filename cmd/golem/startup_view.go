@@ -96,11 +96,12 @@ func wrapParts(parts []textPart, width int, first, cont string) []string {
 }
 
 // attentionEntry is one problem. Every field is already cleaned by its
-// producer. consequence may be empty (an information entry); detail is safe
-// detail shown only when verbose.
+// producer. reason keeps its fields as parts, so wrapping never splits one;
+// consequence may be empty (an information entry); detail is safe detail
+// shown only when verbose.
 type attentionEntry struct {
 	headline    []textPart
-	reason      string
+	reason      []textPart
 	consequence string
 	fix         []textPart
 	detail      string
@@ -139,8 +140,8 @@ func renderCommandResponse(style consoleStyle, lead, summary string, entries []a
 // indent ind, each wrapped at style.width.
 func renderEntryBody(style consoleStyle, e attentionEntry, verbose bool, first, ind string) []string {
 	out := wrapParts(e.headline, style.width, first, ind)
-	if e.reason != "" {
-		out = append(out, wrapParts([]textPart{plain(e.reason)}, style.width, ind, ind)...)
+	if len(e.reason) > 0 {
+		out = append(out, wrapParts(e.reason, style.width, ind, ind)...)
 	}
 	if e.consequence != "" {
 		out = append(out, wrapParts([]textPart{plain(e.consequence)}, style.width, ind, ind)...)
@@ -172,8 +173,11 @@ func numberedEntry(style consoleStyle, e attentionEntry, verbose bool, base, num
 // details. Startup records it as it goes; transition prints it once.
 type startupView struct {
 	// fixedDetails are -v lines that cannot change after startup, in today's
-	// text with their untrusted fields cleaned.
+	// text with their untrusted fields cleaned. The discovery and bootstrap
+	// details, which follow the check drawn beside them, go in at providerAt
+	// (fixed).
 	fixedDetails []string
+	providerAt   int
 	// startDetails are true at startup only (the session, retrieval and input
 	// ceiling as they started, and headless profile selection); /status never
 	// shows them.
@@ -195,8 +199,48 @@ type startupView struct {
 	// chain and dispatch are the startup chain checks that passed: the agent
 	// chain's and the -dispatch-role chain's. A failed check is main's.
 	chain, dispatch []chainOutcome
-	// collisions are the startup recipes named like built-in commands.
+	// collisions are the startup recipes named like built-in commands, and
+	// recipes the startup recipe problems after them.
 	collisions []recipeCollision
+	recipes    []recipeIssue
+	// stores are the store failures addStore recorded, by entry.
+	stores []storeGroup
+	// backend are the backend resolution problems no chain check changes
+	// (#857 C1); backendIssues are all its outcomes as facts, so a discovery
+	// miss (C3) is worded against the checks drawn beside it (Decision 3).
+	backend       []attentionEntry
+	backendIssues []backendIssue
+	// bootstrap are provider bootstrap's warnings as facts (#857 C4-C6),
+	// worded where the entries are assembled, against the checks drawn
+	// beside them (Decision 4).
+	bootstrap []bootstrapIssue
+	// failedCheck is a startup check that failed: main draws its entries,
+	// and the bootstrap problems give way to them as to a passed check's.
+	failedCheck []chainOutcome
+}
+
+// checked are the chain outcomes drawn beside the provider problems when
+// chain is the agent check's: its configured outcomes, the startup dispatch
+// check's, and a failed startup check's.
+func (v *startupView) checked(chain []chainOutcome) []chainOutcome {
+	return slices.Concat(configuredOutcomes(chain), v.dispatch, v.failedCheck)
+}
+
+// addFixedDetails appends info's fixed -v details after any recorded
+// earlier, and marks the provider slot right after info's backend group.
+func (v *startupView) addFixedDetails(info startupInfo) {
+	v.providerAt = len(v.fixedDetails) + len(startupFixedDetails(startupInfo{backendLine: info.backendLine, backendDetails: info.backendDetails}))
+	v.fixedDetails = append(v.fixedDetails, startupFixedDetails(info)...)
+}
+
+// fixed are the fixed -v details with the discovery and bootstrap details
+// for chain, the agent check drawn beside them, in their slot after the
+// backend's: a problem that check explains is a detail, never also a
+// problem.
+func (v *startupView) fixed(chain []chainOutcome) []string {
+	_, misses := discoveryMisses(v.backendIssues, v.checked(chain))
+	_, boot := bootstrapProblems(v.bootstrap, v.checked(chain), repairFacts{})
+	return slices.Insert(slices.Clone(v.fixedDetails), v.providerAt, slices.Concat(misses, boot)...)
 }
 
 // attention is every startup problem, in attentionOrder's order.
@@ -205,18 +249,20 @@ func (v *startupView) attention(rf repairFacts) []attentionEntry {
 	if v.ceilingEntry > 0 {
 		ceiling = &v.problems[v.ceilingEntry-1]
 	}
-	return v.attentionOrder(rf, ceiling, v.chain, v.collisions)
+	return v.attentionOrder(rf, ceiling, v.chain, v.collisions, v.recipes)
 }
 
 // attentionOrder is the one needs-attention order, shared by startup and
 // /status so both number a problem the same: the non-chain problems in
 // recorded order with ceiling (nil for none) at the startup ceiling's slot,
-// or after them when startup had none; then chain's entries, the startup
-// dispatch chain's, and one per collision. Deferred chain entries are notes,
-// never problems, and so are the candidates a recommendation skipped before
-// one passed: the user configured no chain to fall short of (spec section 5);
+// or after them when startup had none; then the provider problems, chain's
+// entries, the startup dispatch chain's, one per collision, then the other
+// recipe problems.
+// Deferred chain entries are notes, never problems, and so are the
+// candidates a recommendation skipped before one passed: the user configured
+// no chain to fall short of (spec section 5);
 // -v still lists them.
-func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, chain []chainOutcome, collisions []recipeCollision) []attentionEntry {
+func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, chain []chainOutcome, collisions []recipeCollision, recipes []recipeIssue) []attentionEntry {
 	out := slices.Clone(v.problems)
 	switch {
 	case v.ceilingEntry > 0 && ceiling != nil:
@@ -226,10 +272,16 @@ func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, ch
 	case ceiling != nil:
 		out = append(out, *ceiling)
 	}
+	misses, _ := discoveryMisses(v.backendIssues, v.checked(chain))
+	bootstrap, _ := bootstrapProblems(v.bootstrap, v.checked(chain), rf)
+	out = slices.Concat(out, v.backend, misses, bootstrap)
 	out = append(out, outcomeEntries(groupOutcomes(configuredOutcomes(chain), rf, false), callerStartup, rf)...)
 	out = append(out, outcomeEntries(groupOutcomes(v.dispatch, rf, false), callerStartupDispatch, rf)...)
 	for _, c := range collisions {
 		out = append(out, c.problem())
+	}
+	for _, r := range recipes {
+		out = append(out, r.problem())
 	}
 	return out
 }
@@ -238,16 +290,6 @@ func (v *startupView) attentionOrder(rf repairFacts, ceiling *attentionEntry, ch
 // recommendation skipped are never problems (Task 3's ruling).
 func configuredOutcomes(outs []chainOutcome) []chainOutcome {
 	return slices.DeleteFunc(slices.Clone(outs), func(o chainOutcome) bool { return o.chain == chainRecommend })
-}
-
-// editUnavailableProblem is /edit with no data directory to keep its drafts.
-func editUnavailableProblem() attentionEntry {
-	return attentionEntry{
-		headline:    parts("/edit is unavailable"),
-		reason:      "golem could not find its data directory.",
-		consequence: "Golem works; /edit does not.",
-		fix:         parts("set HOME or XDG_DATA_HOME to an absolute path, then restart golem"),
-	}
 }
 
 // needAttention is the count title: "1 needs attention", "N need attention".
@@ -282,10 +324,28 @@ func renderHeadlessAttention(style consoleStyle, entries []attentionEntry, verbo
 		return ""
 	}
 	out := []string{"golem: " + needAttention(len(entries))}
-	for i, e := range entries {
+	for i, e := range rewordRestart(entries, "then run again") {
 		out = append(out, numberedEntry(style, e, verbose, "   ", strconv.Itoa(i+1), "  ")...)
 	}
 	return strings.Join(out, "\n")
+}
+
+// rewordRestart is entries with "then restart golem" in each Fix said as
+// again instead, for a run with no session to restart (a headless run, golem
+// models). Only golem's own words change: kept parts (paths, names,
+// commands) are never rewritten, and entries itself is left alone.
+func rewordRestart(entries []attentionEntry, again string) []attentionEntry {
+	out := slices.Clone(entries)
+	for i := range out {
+		fix := slices.Clone(out[i].fix)
+		for j := range fix {
+			if !fix[j].keep {
+				fix[j].s = strings.ReplaceAll(fix[j].s, "then restart golem", again)
+			}
+		}
+		out[i].fix = fix
+	}
+	return out
 }
 
 // attentionBlock is the mode's needs-attention block; "" for none.
@@ -563,7 +623,7 @@ func renderDetails(style consoleStyle, lines []string, chain []string) string {
 // details is every -v detail line of this run, in order: fixed, live, then
 // start details, then the permissions line outside AgentFlow modes.
 func (v *startupView) details(sess *replSession, f flags) []string {
-	d := slices.Concat(v.fixedDetails, liveDetails(sess, true), v.startDetails)
+	d := slices.Concat(v.fixed(v.chain), liveDetails(sess, true), v.startDetails)
 	if !agentflowMode(f) {
 		d = append(d, renderPermissions(sess.runtime.EffectivePermissions()))
 	}

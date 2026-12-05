@@ -299,7 +299,8 @@ func providerDiscoveryFailure(err error) bool {
 // failure, it surfaces the underlying error under a neutral "provider lookup
 // failed" framing. The error and the base_url are quoted: either can carry a
 // server's body or config text, control characters included.
-// The returned string is bare: the startup renderer prepends "warning: ".
+// The returned string is bare: golem models prints it in its own column, and
+// the preflight error joins it, one per line, under its fixed first line.
 func preflightConnectivityWarn(useCase, sel, providerName string, resolve endpointResolver, lookupErr error) string {
 	var detail *provider.ModelDetailError
 	if errors.As(lookupErr, &detail) {

@@ -36,7 +36,9 @@ func preflightProjectContext(ctx context.Context, out io.Writer, root string, f 
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
 		state.requiredDigest = &digest
 	}
-	showProjectContext(out, state, loadErr, scriptedProjectContext(f), spacer)
+	// state is what run keeps as the live state, so the mark set here is the
+	// one the first observation consults.
+	state.noteShown(showProjectContext(out, state, loadErr, scriptedProjectContext(f), spacer))
 	pending := false
 	if f.trustProjectContextSet {
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
@@ -69,20 +71,26 @@ func (s projectContextState) requirementError(expected [32]byte, cause error) er
 // showProjectContext writes the manifest (or the load-error line) as one
 // startup block through spacer; a nil spacer (the REPL) writes it unspaced.
 // A discovery that found no documents writes nothing: startup shows it as a
-// -v detail, and an explicit /trust prints it itself (R12-1).
-func showProjectContext(out io.Writer, state projectContextState, cause error, scripted bool, spacer *blockSpacer) {
+// -v detail, and an explicit /trust prints it itself (R12-1). It reports
+// whether the untrusted manifest reached a visible writer: a failed write or
+// io.Discard (the silent observation in /trust) never counts as shown (K1).
+// state is a copy, so the caller records the result on the live state.
+func showProjectContext(out io.Writer, state projectContextState, cause error, scripted bool, spacer *blockSpacer) bool {
 	if cause != nil {
 		_ = spacer.writeBlock(out, "project context unavailable: "+gitContextText(cause.Error())+"\n")
-		return
+		return false
 	}
 	if len(state.docs) == 0 {
-		return
+		return false
 	}
-	_ = spacer.writeBlock(out, projectContextManifest(state.docs, state.digest, nil, scripted))
+	return spacer.writeBlock(out, projectContextManifest(state.docs, state.digest, nil, scripted)) == nil && out != io.Discard
 }
 
 // observeProjectContext revokes authority immediately; publication may still fail
-// and must be retried against the last successfully installed inputs.
+// and must be retried against the last successfully installed inputs. A caller
+// that must stay silent passes io.Discard itself: showProjectContext counts a
+// write to any other writer (a buffer, a wrapper around io.Discard) as shown,
+// which would hide the manifest of a grant key the user never saw (K1).
 func observeProjectContext(ctx context.Context, out io.Writer, sess *replSession) error {
 	s := sess.projectContext
 	if s == nil || s.disabled {
@@ -94,8 +102,16 @@ func observeProjectContext(ctx context.Context, out io.Writer, sess *replSession
 	}
 	s.replace(sess.root, docs, sess.grants)
 	s.unavailable = err != nil
-	if err != nil || !s.trusted(sess.grants) {
+	// K1: the untrusted manifest prints once per review of one grant key. A
+	// load error or trust ends the review, so the next untrusted sight prints.
+	switch {
+	case err != nil:
+		s.shown.set = false
 		showProjectContext(out, *s, err, sess.projectContextScripted, nil)
+	case s.trusted(sess.grants):
+		s.shown.set = false
+	case !s.shown.set || s.shown.grantKey != s.grantKey:
+		s.noteShown(showProjectContext(out, *s, nil, sess.projectContextScripted, nil))
 	}
 	return err
 }
@@ -172,6 +188,9 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 	}
 	if err := publishProjectContext(sess, sess.gitSnapshot, consent || s.trusted(sess.grants)); err != nil {
 		_, _ = fmt.Fprintln(out, "project context refresh failed: "+gitContextText(err.Error()))
+		// No manifest printed and no approval took: the next turn shows the
+		// manifest again rather than trust an earlier sight of it (K1).
+		s.shown.set = false
 		return
 	}
 	if consent {
@@ -197,7 +216,8 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 func showPublishedProjectContext(out io.Writer, sess *replSession, cause error, spacer *blockSpacer) {
 	s := sess.projectContext
 	if cause != nil || !s.trusted(sess.grants) {
-		showProjectContext(out, *s, cause, sess.projectContextScripted, spacer)
+		// Always prints; a visible manifest still counts as this review's sight.
+		s.noteShown(showProjectContext(out, *s, cause, sess.projectContextScripted, spacer))
 		return
 	}
 	frame := sess.sysInputs.projectContext
@@ -245,6 +265,15 @@ type projectContextState struct {
 	requiredDigest *[32]byte
 	// Diagnostic history only; live authority always comes from approvalGrants.
 	lastApprovedGrantKey string
+	// shown marks that the untrusted manifest for grantKey reached a visible
+	// writer, so later observations of the same review stay quiet (K1). Only
+	// the live state carries it: replace drops it with a changed key, and it is
+	// cleared by approval, a trusted observation, a load error, and a /trust
+	// whose publication failed (handleTrust).
+	shown struct {
+		grantKey string
+		set      bool
+	}
 }
 
 func newProjectContextState(root string, docs []projectcontext.Document, disabled bool, requiredDigest *[32]byte) projectContextState {
@@ -271,9 +300,22 @@ func (s *projectContextState) approve(grants *approvalGrants, digest [32]byte) b
 	}
 	grants.grant(grantScopeProjectContext, s.grantKey)
 	s.lastApprovedGrantKey = s.grantKey
+	// A later revocation (/grants clear, /new, /clear, /resume) needs a fresh
+	// review, even before any observation sees the approval.
+	s.shown.set = false
 	return true
 }
 
+// noteShown records a visible untrusted-manifest write (showProjectContext's
+// result) against the current grant key.
+func (s *projectContextState) noteShown(wrote bool) {
+	if wrote {
+		s.shown.grantKey, s.shown.set = s.grantKey, true
+	}
+}
+
+// replace keeps the state, shown mark included, when the grant key is unchanged;
+// a changed key (a move, an edit, or no documents) starts with no mark.
 func (s *projectContextState) replace(root string, docs []projectcontext.Document, grants *approvalGrants) bool {
 	next := newProjectContextState(root, docs, s.disabled, s.requiredDigest)
 	if next.grantKey == s.grantKey {
