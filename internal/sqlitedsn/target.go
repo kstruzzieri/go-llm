@@ -45,6 +45,71 @@ type Target struct {
 	Disk string // the file SQLite opens; "" when the input names no file
 }
 
+// reason names the rule a refused input broke, as a fixed phrase. It is its
+// own type so only constants reach it: no part of an input (path, user, host
+// or query field) can.
+type reason string
+
+// The resolver's reasons (Reason).
+const (
+	reasonOptions        reason = "the opener's options are invalid"
+	reasonEmpty          reason = "the database path is empty"
+	reasonNUL            reason = "the input has a NUL"
+	reasonURIParse       reason = "the URI does not parse as a URL"
+	reasonUser           reason = "the URI names a user"
+	reasonHost           reason = "the URI names a host other than localhost"
+	reasonAuthority      reason = "the URI has an authority and no path"
+	reasonFragment       reason = "the URI has a fragment"
+	reasonDecode         reason = "the URI filename does not decode"
+	reasonSemicolon      reason = "a query field has a raw ';'"
+	reasonEscape         reason = "a query field has an invalid %-escape"
+	reasonVFS            reason = "a query field selects a VFS"
+	reasonModeRepeat     reason = "the query repeats mode"
+	reasonModeValue      reason = "mode is not exactly ro, rw, rwc or memory"
+	reasonSnapshotPragma reason = "a read-only snapshot refuses _pragma"
+	reasonBusyForm       reason = "a _pragma that mentions busy_timeout is not an accepted form"
+	reasonBusyRepeat     reason = "more than one _pragma sets busy_timeout"
+	reasonFinalQuery     reason = "the final query does not pass Go's query parser, which modernc runs at open (for example the urlmaxqueryparams limit)"
+	reasonNamesNoFile    reason = "a read-only snapshot needs a database file, and the input names none"
+	reasonWorkingDir     reason = "the working directory cannot be read"
+	reasonWalk           reason = "the path cannot be walked as SQLite walks it"
+	reasonRoot           reason = "the path names the root directory"
+	reasonMustExist      reason = "mode=ro and mode=rw need an existing database"
+	reasonUTF8           reason = "the path is not valid UTF-8, which Go and SQLite turn into different Windows names"
+	reasonFullPath       reason = "the Windows full path cannot be computed"
+	reasonDirectory      reason = "the path names a directory"
+	reasonRendered       reason = "SQLite would read the rendered path as a different file"
+	reasonUNC            reason = "UNC and device paths are not supported"
+)
+
+// refusal is a resolver error that carries its reason. Its message is the
+// detailed one, which may quote the input.
+type refusal struct {
+	reason reason
+	err    error
+}
+
+func (r *refusal) Error() string { return r.err.Error() }
+func (r *refusal) Unwrap() error { return r.err }
+
+// refuse returns a refusal for r whose message is fmt.Errorf(format, args...).
+func refuse(r reason, format string, args ...any) error {
+	return &refusal{reason: r, err: fmt.Errorf(format, args...)}
+}
+
+// Reason returns the rule a ResolveTarget error says the input broke, as a
+// fixed phrase that holds no part of the input (no path, user, host or query
+// field), or "" for an error ResolveTarget did not return. A caller that must
+// not print the input, which may carry credentials, prints Reason in place of
+// the error (#891: llm-bench's D13 stop).
+func Reason(err error) string {
+	var r *refusal
+	if errors.As(err, &r) {
+		return string(r.reason)
+	}
+	return ""
+}
+
 // ResolveTarget answers, once, which DSN go-llm opens for input and which file
 // SQLite opens for that DSN (#891, spec §5). An opener hands the one Target
 // to every check, preparation and open that uses it.
@@ -95,7 +160,7 @@ func resolveTarget(input string, opts Options) (Target, error) {
 		return Target{DSN: input}, nil
 	}
 	if input == "" {
-		return Target{}, errors.New("empty database path")
+		return Target{}, refuse(reasonEmpty, "empty database path")
 	}
 	// 2. URI or plain. 3. URI checks. A plain path has no query: a '?' in it
 	// is part of the filename. Its NUL is refused before anything cleans it
@@ -108,7 +173,7 @@ func resolveTarget(input string, opts Options) (Target, error) {
 			return Target{}, err
 		}
 	} else if strings.ContainsRune(input, 0) {
-		return Target{}, errors.New("path has a NUL")
+		return Target{}, refuse(reasonNUL, "path has a NUL")
 	}
 	// 4. Query fields: every original field validated, the input rules, then
 	// the policy's edits.
@@ -151,7 +216,7 @@ func resolveTarget(input string, opts Options) (Target, error) {
 		return Target{}, err
 	}
 	if runtime.GOOS != "windows" && opts.Policy == ReadWrite && disk == "/" {
-		return Target{}, errors.New("path names the root directory")
+		return Target{}, refuse(reasonRoot, "path names the root directory")
 	}
 	// 7. Final query check.
 	if err := finalCheck(final); err != nil {
@@ -160,7 +225,7 @@ func resolveTarget(input string, opts Options) (Target, error) {
 	// 8. Must-exist, ReadWrite only (D16).
 	if opts.Policy == ReadWrite && (mode == "ro" || mode == "rw") {
 		if _, err := os.Stat(disk); err != nil {
-			return Target{}, fmt.Errorf("mode=%s needs an existing database: %w", mode, err)
+			return Target{}, refuse(reasonMustExist, "mode=%s needs an existing database: %w", mode, err)
 		}
 	}
 	// 9. Render from Disk; url.URL escapes '?', '#', '%' and spaces, which
@@ -168,7 +233,7 @@ func resolveTarget(input string, opts Options) (Target, error) {
 	p := disk
 	if runtime.GOOS == "windows" {
 		if p, err = windowsURIPath(disk); err != nil {
-			return Target{}, err
+			return Target{}, refuse(reasonUNC, "%w", err)
 		}
 	}
 	return Target{DSN: (&url.URL{Scheme: "file", Path: p, RawQuery: final}).String(), Disk: disk}, nil
@@ -176,7 +241,7 @@ func resolveTarget(input string, opts Options) (Target, error) {
 
 // errNamesNoFile refuses a Sentinel or a URI that names no file under
 // Snapshot: SQLite would open an empty in-memory database with no tables.
-var errNamesNoFile = errors.New("a read-only snapshot needs a database file, and the input names none")
+var errNamesNoFile = refuse(reasonNamesNoFile, "a read-only snapshot needs a database file, and the input names none")
 
 // parseFileURI is step 3 (#891, spec §5.2) for a "file:" input: a Go parse error
 // (a control byte included), a user, a host other than localhost, an
@@ -192,28 +257,28 @@ var errNamesNoFile = errors.New("a read-only snapshot needs a database file, and
 func parseFileURI(input string) (name, rawQuery string, err error) {
 	u, err := url.Parse(input)
 	if err != nil {
-		return "", "", err
+		return "", "", refuse(reasonURIParse, "%w", err)
 	}
 	if u.User != nil {
-		return "", "", errors.New("URI names a user; only an empty authority or localhost is allowed")
+		return "", "", refuse(reasonUser, "URI names a user; only an empty authority or localhost is allowed")
 	}
 	if u.Host != "" && u.Host != "localhost" {
-		return "", "", fmt.Errorf("URI names host %q; only localhost is allowed", u.Host)
+		return "", "", refuse(reasonHost, "URI names host %q; only localhost is allowed", u.Host)
 	}
 	if strings.HasPrefix(input, "file://") && u.Path == "" {
-		return "", "", errors.New("URI has an authority and no path, which SQLite reads differently once options are appended")
+		return "", "", refuse(reasonAuthority, "URI has an authority and no path, which SQLite reads differently once options are appended")
 	}
 	if u.Fragment != "" {
-		return "", "", errors.New("URI has a fragment, which modernc would read into the query")
+		return "", "", refuse(reasonFragment, "URI has a fragment, which modernc would read into the query")
 	}
 	name = u.Path
 	if u.Opaque != "" {
 		if name, err = url.PathUnescape(u.Opaque); err != nil {
-			return "", "", fmt.Errorf("decode URI filename: %w", err)
+			return "", "", refuse(reasonDecode, "decode URI filename: %w", err)
 		}
 	}
 	if strings.ContainsRune(name, 0) {
-		return "", "", errors.New("URI filename has a NUL")
+		return "", "", refuse(reasonNUL, "URI filename has a NUL")
 	}
 	return name, u.RawQuery, nil
 }
@@ -238,17 +303,21 @@ func fileDisk(name string, isURI bool, form Form) (string, error) {
 	case form == Lexical && !isURI:
 		wd, err := lexicalWorkingDir()
 		if err != nil {
-			return "", fmt.Errorf("read the working directory: %w", err)
+			return "", refuse(reasonWorkingDir, "read the working directory: %w", err)
 		}
 		p = filepath.Join(wd, name)
 	default:
 		wd, err := kernelGetwd()
 		if err != nil {
-			return "", fmt.Errorf("read the working directory: %w", err)
+			return "", refuse(reasonWorkingDir, "read the working directory: %w", err)
 		}
 		p = wd + "/" + name // no cleaning: SQLite applies ".." after symlinks
 	}
-	return sqliteUnixFullPath(p)
+	disk, err := sqliteUnixFullPath(p)
+	if err != nil {
+		return "", refuse(reasonWalk, "%w", err)
+	}
+	return disk, nil
 }
 
 // lexicalWorkingDir is the anchor of a relative Lexical path (#891, D12):
@@ -286,7 +355,7 @@ func lexicalWorkingDir() (string, error) {
 // never re-implemented: fullPath is only ever compared with itself.
 func windowsDisk(name string, isURI bool, fullPath, abs func(string) (string, error)) (string, error) {
 	if !utf8.ValidString(name) {
-		return "", fmt.Errorf("path %q is not valid UTF-8, which Go and SQLite turn into different Windows names", name)
+		return "", refuse(reasonUTF8, "path %q is not valid UTF-8, which Go and SQLite turn into different Windows names", name)
 	}
 	var disk string
 	var err error
@@ -296,27 +365,27 @@ func windowsDisk(name string, isURI bool, fullPath, abs func(string) (string, er
 		disk, err = abs(name)
 	}
 	if err != nil {
-		return "", fmt.Errorf("full path: %w", err)
+		return "", refuse(reasonFullPath, "full path: %w", err)
 	}
 	if !utf8.ValidString(disk) {
-		return "", fmt.Errorf("full path %q is not valid UTF-8, which Go and SQLite turn into different Windows names", disk)
+		return "", refuse(reasonUTF8, "full path %q is not valid UTF-8, which Go and SQLite turn into different Windows names", disk)
 	}
 	if strings.HasSuffix(disk, `\`) || strings.HasSuffix(disk, "/") {
-		return "", fmt.Errorf("full path %q ends in a separator, so it names a directory", disk)
+		return "", refuse(reasonDirectory, "full path %q ends in a separator, so it names a directory", disk)
 	}
 	p, err := windowsURIPath(disk)
 	if err != nil {
-		return "", err
+		return "", refuse(reasonUNC, "%w", err)
 	}
 	back, err := fullPath(sqliteWindowsName(p))
 	if err != nil {
-		return "", fmt.Errorf("full path of the rendered name %q: %w", p, err)
+		return "", refuse(reasonFullPath, "full path of the rendered name %q: %w", p, err)
 	}
 	if back != disk {
-		return "", fmt.Errorf("SQLite would read the rendered path %q as %q, not %q", p, back, disk)
+		return "", refuse(reasonRendered, "SQLite would read the rendered path %q as %q, not %q", p, back, disk)
 	}
 	if isURI && strings.HasPrefix(strings.ReplaceAll(name, `\`, "/"), "//") {
-		return "", fmt.Errorf("URI filename %q starts with two separators, a UNC or device path; use a local drive path (SQLite WAL does not work on network filesystems)", name)
+		return "", refuse(reasonUNC, "URI filename %q starts with two separators, a UNC or device path; use a local drive path (SQLite WAL does not work on network filesystems)", name)
 	}
 	return disk, nil
 }

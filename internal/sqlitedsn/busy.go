@@ -1,7 +1,6 @@
 package sqlitedsn
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 )
@@ -34,14 +33,14 @@ func classifyBusyPragmas(fields []queryField) (setters int, err error) {
 		}
 		m := busyGrammar.FindStringSubmatch(asciiLower(f.value))
 		if m == nil {
-			return 0, fmt.Errorf("query field %q is not an accepted busy_timeout form (%s)", f.raw, busyForms)
+			return 0, refuse(reasonBusyForm, "query field %q is not an accepted busy_timeout form (%s)", f.raw, busyForms)
 		}
 		if m[1] != "" {
 			set = append(set, f.raw)
 		}
 	}
 	if len(set) > 1 {
-		return 0, fmt.Errorf("more than one _pragma sets busy_timeout (%q), and modernc runs them in no defined order; give one (%s)", set, busyForms)
+		return 0, refuse(reasonBusyRepeat, "more than one _pragma sets busy_timeout (%q), and modernc runs them in no defined order; give one (%s)", set, busyForms)
 	}
 	return len(set), nil
 }

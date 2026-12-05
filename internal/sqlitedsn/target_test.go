@@ -111,6 +111,49 @@ func checkRefused(t *testing.T, input string, opts Options, reason string) {
 	if prefix := fmt.Sprintf("sqlitedsn: resolve %q: ", input); !strings.HasPrefix(err.Error(), prefix) || !strings.Contains(err.Error(), reason) {
 		t.Errorf("ResolveTarget(%q, %+v): %v; want %q followed by reason %q", input, opts, err, prefix, reason)
 	}
+	if Reason(err) == "" {
+		t.Errorf("ResolveTarget(%q, %+v): %v carries no Reason; every refusal needs one", input, opts, err)
+	}
+}
+
+// TestReasonHoldsNoPartOfTheInput: a refusal's Reason names the broken rule
+// with a fixed phrase, so a caller that must not print the input (llm-bench's
+// D13 stop) can still say why (#891). The inputs carry canaries in the user
+// info and the query; the full error quotes them, Reason must not. Mutation:
+// return the error's message from Reason.
+func TestReasonHoldsNoPartOfTheInput(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	inEmptyWorkDir(t)
+	missing := (&url.URL{Scheme: "file", Path: uriPath(filepath.Join(t.TempDir(), "missing.db")), RawQuery: "token=QUERY_CANARY&mode=ro"}).String()
+	for _, tc := range []struct {
+		input string
+		want  reason
+	}{
+		{"file://user:PASS_CANARY@localhost/cache.db?token=QUERY_CANARY", reasonUser},
+		{"file:cache.db?token=QUERY_CANARY&x=a\tb", reasonURIParse},
+		{"file:cache.db?token=QUERY_CANARY&_pragma=busy_timeout(1)&_pragma=busy_timeout(2)", reasonBusyRepeat},
+		{"file:cache.db?token=QUERY_CANARY;x=1", reasonSemicolon},
+		{"file:cache.db?token=QUERY_CANARY&vfs=unix", reasonVFS},
+		{missing, reasonMustExist},
+	} {
+		_, err := ResolveTarget(tc.input, Options{Form: Preserving, Busy: 5 * time.Second})
+		if !strings.Contains(fmt.Sprint(err), "CANARY") {
+			t.Fatalf("ResolveTarget(%q) = %v; the fixture expects the full error to quote the input", tc.input, err)
+		}
+		if got := Reason(err); got != string(tc.want) || strings.Contains(got, "CANARY") {
+			t.Errorf("Reason(ResolveTarget(%q)) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+	t.Setenv("GODEBUG", "urlmaxqueryparams=1")
+	_, err := ResolveTarget("file:cache.db?token=QUERY_CANARY", Options{Form: Preserving, Busy: 5 * time.Second})
+	if got := Reason(err); got != string(reasonFinalQuery) {
+		t.Errorf("Reason at the query limit = %q (err %v), want %q", got, err, reasonFinalQuery)
+	}
+	for _, err := range []error{nil, errors.New("not the resolver's")} {
+		if got := Reason(err); got != "" {
+			t.Errorf("Reason(%v) = %q, want \"\"", err, got)
+		}
+	}
 }
 
 // TestResolveTargetSnapshotMissing is D16's resolver half (#891, spec §5.2

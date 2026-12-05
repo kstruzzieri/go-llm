@@ -165,8 +165,8 @@ func checkBusyRefused(t *testing.T, query, reason string) {
 	// The chain's error carries the rule's whole message: its reason and the
 	// accepted forms, with room for context a caller wraps around it.
 	for _, opts := range []Options{ragOptions, {}} {
-		if _, final, chainErr := buildQuery(query, opts); chainErr == nil || !strings.Contains(chainErr.Error(), msg) {
-			t.Errorf("query %q with %+v = %q, %v; want the rule's refusal %q", query, opts, final, chainErr, msg)
+		if _, final, chainErr := buildQuery(query, opts); chainErr == nil || !strings.Contains(chainErr.Error(), msg) || Reason(chainErr) == "" {
+			t.Errorf("query %q with %+v = %q, %v; want the rule's refusal %q, with a Reason", query, opts, final, chainErr, msg)
 		}
 	}
 }

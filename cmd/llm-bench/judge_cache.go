@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -181,7 +182,10 @@ type judgeCacheRun struct {
 func resolveRunJudgeCache(reportPath, cacheRaw string) judgeCacheRun {
 	t, disabled, err := resolveJudgeCacheTarget(cacheRaw)
 	if err != nil && reportPath != "" {
-		log.Fatalf("llm-bench: run: cannot check that -report will not overwrite -judge-cache: %v; pass -judge-cache '' to run without a judge cache", err)
+		// The resolver's fixed reason only: the input, which the error
+		// quotes, may carry credentials in a URI's user info or query.
+		log.Fatalf("llm-bench: run: cannot check that -report will not overwrite -judge-cache, which does not resolve: %s; pass -judge-cache '' to run without a judge cache",
+			cmp.Or(sqlitedsn.Reason(err), "the resolver refused it"))
 	}
 	refuseReportCacheAlias("run", reportPath, cacheRaw, t, disabled)
 	return judgeCacheRun{raw: cacheRaw, target: t, disabled: disabled, err: err}

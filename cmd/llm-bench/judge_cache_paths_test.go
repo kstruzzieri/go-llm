@@ -44,6 +44,7 @@ func TestOpenJudgeCache_URIPathCreatesOnlyTargetParent(t *testing.T) {
 }
 
 func TestOpenJudgeCache_MissingParentAfterSymlinkDotDot(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	if runtime.GOOS == "windows" {
 		t.Skip("SQLite resolves Windows paths lexically")
 	}
@@ -71,6 +72,7 @@ func TestOpenJudgeCache_MissingParentAfterSymlinkDotDot(t *testing.T) {
 }
 
 func TestResolveJudgeCacheTarget_KeepsCallerBusyTimeoutOnce(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	input := judgeCacheFileURI(t, filepath.Join(t.TempDir(), "judge.db")) + "?_pragma=busy_timeout(17)&_pragma=foreign_keys(1)"
 	tgt, disabled, err := resolveJudgeCacheTarget(input)
 	if err != nil || disabled {
@@ -242,7 +244,7 @@ func TestOpenJudgeCache_PreservesUnderlyingErrors(t *testing.T) {
 	})
 	t.Run("migration", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "judge.db")
-		db, err := sql.Open("sqlite", path)
+		db, err := sql.Open("sqlite", judgeCacheFileURI(t, path))
 		if err != nil {
 			t.Fatal(err)
 		}

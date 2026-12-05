@@ -446,7 +446,8 @@ const judgeCacheVersionsQuery = "SELECT COALESCE(group_concat(version), '') FROM
 // entry, without the judge_provider column v2 adds.
 func seedJudgeCacheV1(t *testing.T, path string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	// An escaped absolute URI: modernc cuts a plain DSN at its first '?'.
+	db, err := sql.Open("sqlite", judgeCacheFileURI(t, path))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,6 @@
 package sqlitedsn
 
 import (
-	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -34,7 +33,7 @@ func readQuery(rawQuery string) ([]queryField, error) {
 			continue
 		}
 		if strings.Contains(raw, ";") {
-			return nil, fmt.Errorf("query field %q has a raw ';', which Go's query parser refuses", raw)
+			return nil, refuse(reasonSemicolon, "query field %q has a raw ';', which Go's query parser refuses", raw)
 		}
 		k, v, _ := strings.Cut(raw, "=")
 		var value string
@@ -47,10 +46,10 @@ func readQuery(rawQuery string) ([]queryField, error) {
 			value, err = url.PathUnescape(v)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("query field %q: %w", raw, err)
+			return nil, refuse(reasonEscape, "query field %q: %w", raw, err)
 		}
 		if strings.ContainsRune(key, 0) || strings.ContainsRune(value, 0) {
-			return nil, fmt.Errorf("query field %q has a NUL", raw)
+			return nil, refuse(reasonNUL, "query field %q has a NUL", raw)
 		}
 		fields = append(fields, queryField{raw: raw, key: key, value: value})
 	}
@@ -69,19 +68,19 @@ func applyInputRules(fields []queryField, p Policy) (setters int, err error) {
 	for _, f := range fields {
 		switch f.key {
 		case "vfs":
-			return 0, fmt.Errorf("query field %q selects a VFS; the opened file could not be predicted", f.raw)
+			return 0, refuse(reasonVFS, "query field %q selects a VFS; the opened file could not be predicted", f.raw)
 		case "mode":
 			if modes++; modes > 1 {
-				return 0, fmt.Errorf("query repeats mode (%q); give it once", f.raw)
+				return 0, refuse(reasonModeRepeat, "query repeats mode (%q); give it once", f.raw)
 			}
 			switch f.value {
 			case "ro", "rw", "rwc", "memory":
 			default:
-				return 0, fmt.Errorf("query field %q: mode must be exactly ro, rw, rwc or memory", f.raw)
+				return 0, refuse(reasonModeValue, "query field %q: mode must be exactly ro, rw, rwc or memory", f.raw)
 			}
 		case "_pragma":
 			if p == Snapshot {
-				return 0, fmt.Errorf("query field %q: a read-only snapshot refuses _pragma, which modernc runs as SQL", f.raw)
+				return 0, refuse(reasonSnapshotPragma, "query field %q: a read-only snapshot refuses _pragma, which modernc runs as SQL", f.raw)
 			}
 		}
 	}
@@ -134,21 +133,21 @@ func applyPolicy(fields []queryField, opts Options, setters int) ([]queryField, 
 // forced field passes the field checks again on a second resolution.
 func checkOptions(opts Options) error {
 	if opts.Form != Lexical && opts.Form != Preserving {
-		return fmt.Errorf("unknown form %d", opts.Form)
+		return refuse(reasonOptions, "unknown form %d", opts.Form)
 	}
 	switch opts.TxLock {
 	case "", "deferred", "immediate", "exclusive":
 	default:
-		return fmt.Errorf("TxLock %q must be deferred, immediate or exclusive", opts.TxLock)
+		return refuse(reasonOptions, "TxLock %q must be deferred, immediate or exclusive", opts.TxLock)
 	}
 	switch opts.Policy {
 	case ReadWrite:
 	case Snapshot:
 		if opts.Busy != 0 || opts.TxLock != "" {
-			return errors.New("a Snapshot policy refuses Busy and TxLock; they apply only under ReadWrite")
+			return refuse(reasonOptions, "a Snapshot policy refuses Busy and TxLock; they apply only under ReadWrite")
 		}
 	default:
-		return fmt.Errorf("unknown policy %d", opts.Policy)
+		return refuse(reasonOptions, "unknown policy %d", opts.Policy)
 	}
 	return nil
 }
@@ -174,7 +173,7 @@ func renderQuery(fields []queryField) string {
 // still reject a value it reads itself (_txlock=bogus).
 func finalCheck(rawQuery string) error {
 	if _, err := url.ParseQuery(rawQuery); err != nil {
-		return fmt.Errorf("final query %q, which modernc parses at open: %w", rawQuery, err)
+		return refuse(reasonFinalQuery, "final query %q, which modernc parses at open: %w", rawQuery, err)
 	}
 	return nil
 }
