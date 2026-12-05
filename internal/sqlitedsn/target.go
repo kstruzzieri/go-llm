@@ -1,6 +1,15 @@
 package sqlitedsn
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
 
 // Form says how a non-URI input is read.
 type Form int
@@ -33,4 +42,223 @@ type Options struct {
 type Target struct {
 	DSN  string // the DSN to open
 	Disk string // the file SQLite opens; "" when the input names no file
+}
+
+// ResolveTarget answers, once, which DSN go-llm opens for input and which file
+// SQLite opens for that DSN (#891, spec §5). An opener hands the one Target
+// to every check, preparation and open that uses it.
+//
+// input is a plain path or a case-sensitive "file:" URI, and falls into one
+// row. A Sentinel ("" or ":memory:" under Lexical) comes back unchanged with
+// no Disk. A plain path, and a URI that names a file, get Disk: the absolute
+// path SQLite's own walk reaches (symlinks resolved, ".." applied after
+// them), from which the DSN is rendered, so the DSN names that file. A URI
+// that names no file (filename "" or ":memory:", or mode=memory after the
+// policy's edits) keeps its filename's bytes and has no Disk. A relative URI
+// filename or Preserving path is anchored at the kernel working directory, as
+// SQLite anchors it; a relative Lexical path at $PWD when $PWD is absolute,
+// clean and names the current directory, else at the kernel's (D1, D9, D12).
+//
+// The query is read once, go-llm's settings are applied in that pass, and the
+// final query is checked as modernc will check it (spec §6, §7). Under
+// ReadWrite a mode=ro or mode=rw target must exist; under Snapshot the
+// read-only opener checks that itself. ResolveTarget creates and changes
+// nothing on disk. Every error returns Target{} (D13).
+func ResolveTarget(input string, opts Options) (Target, error) {
+	t, err := resolveTarget(input, opts)
+	if err != nil {
+		return Target{}, fmt.Errorf("sqlitedsn: resolve %q: %w", input, err)
+	}
+	return t, nil
+}
+
+// resolveTarget is ResolveTarget without the error prefix; its numbered
+// steps are spec §5.2's.
+func resolveTarget(input string, opts Options) (Target, error) {
+	if err := checkOptions(opts); err != nil {
+		return Target{}, err
+	}
+	// 1. Form. A Sentinel takes no input query and no go-llm settings, but
+	// its empty final query is still checked (step 7).
+	if opts.Form == Lexical && (input == "" || input == ":memory:") {
+		if opts.Policy == Snapshot {
+			return Target{}, errNamesNoFile
+		}
+		if err := finalCheck(""); err != nil {
+			return Target{}, err
+		}
+		return Target{DSN: input}, nil
+	}
+	if input == "" {
+		return Target{}, errors.New("empty database path")
+	}
+	// 2. URI or plain. 3. URI checks. A plain path has no query: a '?' in it
+	// is part of the filename. Its NUL is refused before anything cleans it
+	// away (filepath.Clean drops a "foo\x00bar/.." component).
+	isURI := IsFileURI(input)
+	name, rawQuery := input, ""
+	if isURI {
+		var err error
+		if name, rawQuery, err = parseFileURI(input); err != nil {
+			return Target{}, err
+		}
+	} else if strings.ContainsRune(input, 0) {
+		return Target{}, errors.New("path has a NUL")
+	}
+	// 4. Query fields: every original field validated, the input rules, then
+	// the policy's edits.
+	fields, err := readQuery(rawQuery)
+	if err != nil {
+		return Target{}, err
+	}
+	setters, err := applyInputRules(fields, opts.Policy)
+	if err != nil {
+		return Target{}, err
+	}
+	if fields, err = applyPolicy(fields, opts, setters); err != nil {
+		return Target{}, err
+	}
+	final := renderQuery(fields)
+	mode, _ := effectiveMode(fields)
+	// 5. Classify a URI, after the edits.
+	if isURI && (name == "" || name == ":memory:" || mode == "memory") {
+		if opts.Policy == Snapshot {
+			return Target{}, errNamesNoFile
+		}
+		if err := finalCheck(final); err != nil { // 7
+			return Target{}, err
+		}
+		// 9. The filename's bytes are copied, never re-encoded; a raw '#'
+		// starts the (empty) fragment step 3 allowed, so cutting there drops
+		// only its delimiter.
+		dsn := input
+		if i := strings.IndexAny(input, "?#"); i >= 0 {
+			dsn = input[:i]
+		}
+		if final != "" {
+			dsn += "?" + final
+		}
+		return Target{DSN: dsn}, nil
+	}
+	// 6. Anchor and walk a file target.
+	disk, err := fileDisk(name, isURI, opts.Form)
+	if err != nil {
+		return Target{}, err
+	}
+	if runtime.GOOS != "windows" && opts.Policy == ReadWrite && disk == "/" {
+		return Target{}, errors.New("path names the root directory")
+	}
+	// 7. Final query check.
+	if err := finalCheck(final); err != nil {
+		return Target{}, err
+	}
+	// 8. Must-exist, ReadWrite only (D16).
+	if opts.Policy == ReadWrite && (mode == "ro" || mode == "rw") {
+		if _, err := os.Stat(disk); err != nil {
+			return Target{}, fmt.Errorf("mode=%s needs an existing database: %w", mode, err)
+		}
+	}
+	// 9. Render from Disk; url.URL escapes '?', '#', '%' and spaces, which
+	// SQLite's %HH decoding turns back into the same bytes.
+	p := disk
+	if runtime.GOOS == "windows" {
+		if p, err = windowsURIPath(disk); err != nil {
+			return Target{}, err
+		}
+	}
+	return Target{DSN: (&url.URL{Scheme: "file", Path: p, RawQuery: final}).String(), Disk: disk}, nil
+}
+
+// errNamesNoFile refuses a Sentinel or a URI that names no file under
+// Snapshot: SQLite would open an empty in-memory database with no tables.
+var errNamesNoFile = errors.New("a read-only snapshot needs a database file, and the input names none")
+
+// parseFileURI is step 3 (#891, spec §5.2) for a "file:" input: a Go parse error
+// (a control byte included), a user, a host other than localhost, an
+// authority with no path, a non-empty fragment (#680), a filename that does
+// not decode, and a NUL in it are refused. It returns the decoded filename
+// and the raw query.
+//
+// The authority rule is a deliberate restriction (r3 P2-2): SQLite reads bare
+// file:// and file://localhost as a temporary database but fails once a
+// query is appended, as go-llm's openers do. It is tested on the input's
+// literal "file://" prefix with an empty Path: Go also parses file:x.db and
+// file:?mode=ro with an empty Path and OmitHost false.
+func parseFileURI(input string) (name, rawQuery string, err error) {
+	u, err := url.Parse(input)
+	if err != nil {
+		return "", "", err
+	}
+	if u.User != nil {
+		return "", "", errors.New("URI names a user; only an empty authority or localhost is allowed")
+	}
+	if u.Host != "" && u.Host != "localhost" {
+		return "", "", fmt.Errorf("URI names host %q; only localhost is allowed", u.Host)
+	}
+	if strings.HasPrefix(input, "file://") && u.Path == "" {
+		return "", "", errors.New("URI has an authority and no path, which SQLite reads differently once options are appended")
+	}
+	if u.Fragment != "" {
+		return "", "", errors.New("URI has a fragment, which modernc would read into the query")
+	}
+	name = u.Path
+	if u.Opaque != "" {
+		if name, err = url.PathUnescape(u.Opaque); err != nil {
+			return "", "", fmt.Errorf("decode URI filename: %w", err)
+		}
+	}
+	if strings.ContainsRune(name, 0) {
+		return "", "", errors.New("URI filename has a NUL")
+	}
+	return name, u.RawQuery, nil
+}
+
+// fileDisk is step 6 for a file target (#891, spec §5.3, §5.4): anchor name,
+// then walk it as SQLite's unixFullPathname does. A URI filename or a
+// Preserving path is anchored at the kernel working directory with no
+// cleaning, so ".." still follows symlinks (D1, D9); a Lexical path is made
+// absolute and cleaned as filepath.Abs does, against lexicalWorkingDir (D12).
+func fileDisk(name string, isURI bool, form Form) (string, error) {
+	if runtime.GOOS == "windows" {
+		// #891 §5.4: SQLite's own full path, not built yet.
+		return "", errors.New("file targets on Windows are not resolved yet")
+	}
+	abs := strings.HasPrefix(name, "/")
+	var p string
+	switch {
+	case abs && form == Lexical && !isURI:
+		p = filepath.Clean(name)
+	case abs:
+		p = name
+	case form == Lexical && !isURI:
+		wd, err := lexicalWorkingDir()
+		if err != nil {
+			return "", fmt.Errorf("read the working directory: %w", err)
+		}
+		p = filepath.Join(wd, name)
+	default:
+		wd, err := kernelGetwd()
+		if err != nil {
+			return "", fmt.Errorf("read the working directory: %w", err)
+		}
+		p = wd + "/" + name // no cleaning: SQLite applies ".." after symlinks
+	}
+	return sqliteUnixFullPath(p)
+}
+
+// lexicalWorkingDir is the anchor of a relative Lexical path (#891, D12):
+// $PWD when it is absolute, clean (no "." or ".." parts, no trailing slash)
+// and the same directory as ".", else the kernel working directory. Unlike
+// os.Getwd it never uses an unclean $PWD, whose validity can depend on a
+// folder the opener itself creates. The os.SameFile check needs no path, so
+// a qualifying $PWD still anchors when the kernel cannot read the directory.
+func lexicalWorkingDir() (string, error) {
+	if pwd := os.Getenv("PWD"); filepath.IsAbs(pwd) && filepath.Clean(pwd) == pwd {
+		dot, errDot := os.Stat(".")
+		dir, errDir := os.Stat(pwd)
+		if errDot == nil && errDir == nil && os.SameFile(dot, dir) {
+			return pwd, nil
+		}
+	}
+	return kernelGetwd()
 }

@@ -42,11 +42,11 @@ func buildQuery(rawQuery string, opts Options) ([]queryField, string, error) {
 	return fields, final, nil
 }
 
-// inEmptyWorkDir moves the test into a new, empty working directory and fails
-// it if anything is there when it ends: a refusal must leave the filesystem
-// unchanged (#891, spec §12, Refusals). The check runs before the directory
-// change is undone and before the directory is removed.
-func inEmptyWorkDir(t *testing.T) {
+// inEmptyWorkDir moves the test into a new, empty working directory, returns
+// it, and fails the test if anything is there when it ends: a refusal must
+// leave the filesystem unchanged (#891, spec §12, Refusals). The check runs
+// before the directory change is undone and before the directory is removed.
+func inEmptyWorkDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -60,6 +60,7 @@ func inEmptyWorkDir(t *testing.T) {
 			t.Errorf("the working directory gained %q; a refusal must create nothing", e.Name())
 		}
 	})
+	return dir
 }
 
 // TestReadQueryValidatesEveryField: every original field is checked before
