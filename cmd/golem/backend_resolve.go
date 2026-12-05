@@ -234,9 +234,15 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 		hit, derr = o.prober(ctx, candidates, model, copts...)
 	}
 	if derr != nil {
-		return backendResolution{warns: []string{
+		res := backendResolution{warns: []string{
 			fmt.Sprintf("openai-compat backend discovery: %q", derr), // quoted: may carry a candidate server's text
-		}, issues: []backendIssue{{kind: backendNoServer, provider: key, model: model}}}, nil
+		}}
+		// A canceled scan stopped; it did not find that no server serves
+		// the model, so no caller draws a miss with a start-the-server fix.
+		if ctx.Err() == nil {
+			res.issues = []backendIssue{{kind: backendNoServer, provider: key, model: model}}
+		}
+		return res, nil
 	}
 	if hit == strings.TrimRight(pc.BaseURL, "/") {
 		return backendResolution{}, nil // configured URL serves; nothing to do

@@ -777,3 +777,38 @@ func TestDiscoveredNoticeEscapesModel(t *testing.T) {
 		t.Errorf("notice =\n%q\nwant\n%q", res.notice, want)
 	}
 }
+
+// TestResolveBackendCanceledScanIsNoMiss: a scan the caller canceled found
+// nothing because it stopped, not because no server serves the model, so it
+// records no discovery miss for any caller to draw (startup's problem, golem
+// models' warning). Its machine warning keeps its text, guarded or not
+// (#857 X5).
+func TestResolveBackendCanceledScanIsNoMiss(t *testing.T) {
+	cfg := ocConfig("llamacpp", "gemma4:31b", "http://127.0.0.1:8080")
+	for _, guarded := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		probes := 0
+		prober := func(_ context.Context, _ []string, _ string, _ ...openaicompat.ClientOption) (string, error) {
+			probes++
+			cancel() // Ctrl-C arrives mid-scan
+			return "", fmt.Errorf("openaicompat: discover: %w", context.Canceled)
+		}
+		o := backendResolveOpts{lookupEnv: noEnv, prober: prober}
+		if guarded {
+			o.guardCandidate = func(string) (*http.Client, context.Context, error) { return &http.Client{}, ctx, nil }
+		}
+		res, err := resolveBackend(ctx, cfg, o)
+		if err != nil {
+			t.Fatalf("guarded=%v: resolveBackend: %v", guarded, err)
+		}
+		if probes != 1 {
+			t.Errorf("guarded=%v: probes = %d, want the scan to stop at the cancel", guarded, probes)
+		}
+		if len(res.issues) != 0 {
+			t.Errorf("guarded=%v: issues = %+v, want none for a canceled scan", guarded, res.issues)
+		}
+		if len(res.warns) != 1 || !strings.HasPrefix(res.warns[0], "openai-compat backend discovery: ") {
+			t.Errorf("guarded=%v: warns = %q, want the discovery warning kept", guarded, res.warns)
+		}
+	}
+}

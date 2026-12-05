@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -522,4 +523,30 @@ func TestModelsBackendWarningsSafe(t *testing.T) {
 		}
 		noRaw(t, errOut.String())
 	})
+}
+
+// TestModelsCanceledScanPrintsOnlyCancelled: golem models canceled during
+// backend discovery stops there. It prints "cancelled", not a discovery miss
+// telling the user to start a server, nor a store repair, and sends no
+// request (#857 X5).
+func TestModelsCanceledScanPrintsOnlyCancelled(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	t.Cleanup(srv.Close)
+	cfg := cfg857(t, prov857("a", srv.URL), model857("agent", "agent-model", "a", full857), `"agent":"agent"`)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "data"))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var out, errOut bytes.Buffer
+	err := runModels(ctx, []string{"-config", cfg, "-root", t.TempDir()}, &out, &errOut)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+	if got := errOut.String(); strings.Contains(got, "no local openai-compat server") || strings.Contains(got, "Fix:") || !strings.HasSuffix(got, "cancelled\n") {
+		t.Errorf("stderr =\n%s\nwant no discovery miss and no repair, ending with cancelled", got)
+	}
+	if out.Len() != 0 || requests.Load() != 0 {
+		t.Errorf("stdout = %q, requests = %d; want none", out.String(), requests.Load())
+	}
 }

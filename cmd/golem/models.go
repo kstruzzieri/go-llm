@@ -159,6 +159,9 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err // canceled: runModels says so; no store or backend line first
+	}
 	if backendRes.source == "discovered" {
 		pinned, perr := provider.NewDestination(backendRes.providerKey, backendRes.baseURL)
 		if perr != nil {
