@@ -36,7 +36,7 @@ func (f *fakeModelsReg) Lookup(_ context.Context, key provider.ModelKey) (*provi
 	if p, ok := f.profiles[key]; ok {
 		return p, nil
 	}
-	return nil, context.Canceled // any non-nil error stands in for not-found
+	return nil, context.Canceled // an unclassified failure: the generic "lookup failed:" row, not "not listed"
 }
 
 func (f *fakeModelsReg) ExplainToolCall(_ context.Context, key provider.ModelKey) (provider.ToolCallExplanation, error) {
@@ -499,12 +499,18 @@ func TestModelsBackendWarningsSafe(t *testing.T) {
 	t.Run("C1 ignored override, json", func(t *testing.T) {
 		srv := newMCServer(t)
 		srv.tags = []mcTag{{"agent-model", "sha256:a"}}
-		cfg := filepath.Join(t.TempDir(), "models.json")
-		if err := os.WriteFile(cfg, []byte(mcConfig(srv.URL, "ollama", "agent-model")), 0o600); err != nil {
+		// A relative -config: the repair names the file absolute, as text mode does.
+		t.Chdir(t.TempDir())
+		if err := os.WriteFile("models.json", []byte(mcConfig(srv.URL, "ollama", "agent-model")), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := filepath.Join(wd, "models.json")
 		var out, errOut bytes.Buffer
-		if err := runModels(context.Background(), []string{"-json", "-config", cfg, "-root", t.TempDir(), "-base-url", "http://127.0.0.1:1"}, &out, &errOut); err != nil {
+		if err := runModels(context.Background(), []string{"-json", "-config", "models.json", "-root", t.TempDir(), "-base-url", "http://127.0.0.1:1"}, &out, &errOut); err != nil {
 			t.Fatalf("runModels: %v\nstderr:\n%s", err, errOut.String())
 		}
 		want := "warning: -base-url was ignored: the active primary is not an openai-compat agent provider\n" +

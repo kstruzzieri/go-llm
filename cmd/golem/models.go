@@ -102,6 +102,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 			return renderModelsJSON(out, modelsJSONInput(nil, configview.Inventory{}))
 		}
 		cfg, origin = doc.Config(), doc.Origin()
+		origin.Path = absoluteConfigPath(origin.Path) // as loadConfig does for the text listing
 	} else {
 		cfg, origin, err = loadConfig(configPath)
 		if err != nil {
@@ -372,7 +373,8 @@ func renderModelLine(sel string, key provider.ModelKey, exp provider.ToolCallExp
 	}
 	if !exp.Has {
 		// remediationHint's %q is machine text in the preflight warnings;
-		// this human line quotes the selector cleaned (same bytes for a plain one).
+		// this human line quotes the selector cleaned (same bytes for a plain
+		// one). Keep the two sentences in step: the goldens pin both.
 		line += "\n  if it supports function calling, add " + remediationCaps + " to the model entry for " + quotedField(sel) + " in models.json"
 	}
 	return line

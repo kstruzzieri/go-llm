@@ -94,8 +94,8 @@ type backendResolution struct {
 	source      string // sourceFlagBaseURL | sourceEnvBaseURL | "discovered" | ""
 	notice      string // positive startup line ("" => none)
 	// warns are the non-fatal problems as machine text: the primary
-	// preflight error and golem models carry them. issues are the same
-	// problems as facts, for the human view (#857 C1-C3).
+	// preflight error carries them. issues are the same problems as facts,
+	// for the human view: startup and golem models draw those (#857 C1-C3).
 	warns  []string
 	issues []backendIssue
 }
