@@ -58,6 +58,7 @@ func TestWithBusyTimeoutOpensExactFile(t *testing.T) {
 }
 
 func TestWithBusyTimeoutKeepsURIParameters(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	path := filepath.ToSlash(filepath.Join(t.TempDir(), "uri.db"))
 	dsn, err := WithBusyTimeout("file:"+path+"?mode=rwc", 2*time.Second)
 	if err != nil {

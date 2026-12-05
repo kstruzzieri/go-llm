@@ -64,6 +64,7 @@ func uriPath(p string) string {
 // opens for the DSN Resolve returns, for every input form the store openers
 // accept. Each case runs from its own working directory under a fresh tree.
 func TestResolveMatchesSQLite(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	cases := []struct {
 		name  string
 		setup func(t *testing.T, base string) string // returns the input; cwd is base/cwd
@@ -161,6 +162,7 @@ func TestResolveAbsolutizesRelativeURI(t *testing.T) {
 // TestResolveKeepsMemoryURISpelling: a memory URI names no file and keeps its
 // spelling, which shared-cache identity depends on.
 func TestResolveKeepsMemoryURISpelling(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	dsn, disk, err := Resolve("file::memory:?cache=shared", time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -177,6 +179,7 @@ func TestResolveKeepsMemoryURISpelling(t *testing.T) {
 // TestResolveRejects: inputs whose target cannot be predicted, or that SQLite
 // reads differently from Go, are refused before an opener creates anything.
 func TestResolveRejects(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	t.Chdir(t.TempDir())
 	for name, tc := range map[string]struct{ input, want string }{
 		"NUL in filename":    {"file:a%00b.db", "NUL in its filename"},
@@ -334,6 +337,7 @@ func TestResolveWindowsDriveRelative(t *testing.T) {
 }
 
 func TestResolveRequiresExistingFileForReadModes(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	for _, mode := range []string{"ro", "rw"} {
 		for _, name := range []string{"missing.db", "missing-parent/missing.db"} {
 			t.Run(mode+"/"+name, func(t *testing.T) {

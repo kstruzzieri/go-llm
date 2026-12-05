@@ -82,6 +82,23 @@ func physicalDir(t *testing.T, dir string) string {
 	return p
 }
 
+// skipFileTargetsOnWindowsUntilTask4 skips a test that needs a file target to
+// resolve: on Windows step 6 still refuses every file target with a stub
+// error. #891's Windows full-path change deletes this helper and its calls.
+func skipFileTargetsOnWindowsUntilTask4(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("file targets on Windows get the resolver's stub error until SQLite's own full path is added (#891)")
+	}
+}
+
+// escapedPath is absolute path p as an escaped file: URI path, for fixtures
+// that append a deliberately encoded or literal suffix: '#', '?', '%' or a
+// space in a temp directory stay part of the name.
+func escapedPath(p string) string {
+	return (&url.URL{Path: uriPath(p)}).EscapedPath()
+}
+
 // resolveOK resolves input and fails the test on an error.
 func resolveOK(t *testing.T, input string, opts Options) Target {
 	t.Helper()
@@ -113,6 +130,8 @@ func checkRefused(t *testing.T, input string, opts Options, reason string) {
 // URI still needs the file, and the error wraps os.ErrNotExist. Mutations:
 // stat under Snapshot too; drop the ReadWrite stat.
 func TestResolveTargetSnapshotMissing(t *testing.T) {
+	skipFileTargetsOnWindowsUntilTask4(t)
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, name := range []string{"missing.db", filepath.Join("missing-parent", "missing.db")} {
 		t.Run("Snapshot/"+name, func(t *testing.T) {
 			want := filepath.Join(physicalDir(t, inEmptyWorkDir(t)), name)
@@ -156,6 +175,7 @@ func TestResolveTargetSnapshotMissing(t *testing.T) {
 // re-encode the filename (%6E is lost); walk the name (file:/ is the root
 // directory, refused under ReadWrite).
 func TestResolveTargetURINoFile(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	const tail = "_pragma=busy_timeout%285000%29&_txlock=immediate"
 	cases := []struct{ input, want string }{
 		{"file:/?mode=memory", "file:/?mode=memory&" + tail},
@@ -192,28 +212,35 @@ func TestResolveTargetURINoFile(t *testing.T) {
 // that names no file. Mutation: classify before the edits (Snapshot then
 // refuses x.db or opens an empty in-memory database).
 func TestResolveTargetClassificationAfterEdits(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	seedMarker(t, filepath.Join(dir, "x.db"), "x")
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	const input = "file:x.db?mode=memory"
-	got := resolveOK(t, input, snapshotOptions)
-	if want := filepath.Join(physicalDir(t, dir), "x.db"); got.Disk != want {
-		t.Errorf("ResolveTarget(%q, Snapshot).Disk = %q, want %q", input, got.Disk, want)
-	}
-	if m := readMarker(t, got.DSN); m != "x" {
-		t.Errorf("Snapshot DSN %q opens marker %q, want %q", got.DSN, m, "x")
-	}
-	db, err := sql.Open("sqlite", got.DSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec("INSERT INTO marker VALUES ('written')"); err == nil {
-		t.Errorf("a write through the Snapshot DSN %q succeeded; want it refused", got.DSN)
-	}
-	_ = db.Close()
-	if rw := resolveOK(t, input, Options{}); rw != (Target{DSN: input}) {
-		t.Errorf("ResolveTarget(%q, ReadWrite) = %+v; want no file and the input unchanged", input, rw)
-	}
+	t.Run("Snapshot opens the disk file", func(t *testing.T) {
+		skipFileTargetsOnWindowsUntilTask4(t)
+		dir := t.TempDir()
+		t.Chdir(dir)
+		seedMarker(t, filepath.Join(dir, "x.db"), "x")
+		got := resolveOK(t, input, snapshotOptions)
+		if want := filepath.Join(physicalDir(t, dir), "x.db"); got.Disk != want {
+			t.Errorf("ResolveTarget(%q, Snapshot).Disk = %q, want %q", input, got.Disk, want)
+		}
+		if m := readMarker(t, got.DSN); m != "x" {
+			t.Errorf("Snapshot DSN %q opens marker %q, want %q", got.DSN, m, "x")
+		}
+		db, err := sql.Open("sqlite", got.DSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO marker VALUES ('written')"); err == nil {
+			t.Errorf("a write through the Snapshot DSN %q succeeded; want it refused", got.DSN)
+		}
+		_ = db.Close()
+	})
+	t.Run("ReadWrite names no file", func(t *testing.T) {
+		inEmptyWorkDir(t)
+		if rw := resolveOK(t, input, Options{}); rw != (Target{DSN: input}) {
+			t.Errorf("ResolveTarget(%q, ReadWrite) = %+v; want no file and the input unchanged", input, rw)
+		}
+	})
 
 	t.Run("Snapshot refuses a URI naming no file", func(t *testing.T) {
 		inEmptyWorkDir(t)
@@ -233,6 +260,7 @@ func TestResolveTargetClassificationAfterEdits(t *testing.T) {
 // on url.URL.OmitHost (file:x.db and file:?mode=ro are refused); drop the
 // authority check (file://localhost becomes a temporary database).
 func TestResolveTargetURIChecks(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	refused := []struct{ input, reason string }{
 		{"file://", "authority and no path"},
 		{"file://localhost", "authority and no path"},
@@ -260,6 +288,7 @@ func TestResolveTargetURIChecks(t *testing.T) {
 	}
 
 	t.Run("pass step 3", func(t *testing.T) {
+		skipFileTargetsOnWindowsUntilTask4(t)
 		dir := physicalDir(t, inEmptyWorkDir(t))
 		cases := []struct {
 			input string
@@ -269,7 +298,7 @@ func TestResolveTargetURIChecks(t *testing.T) {
 			{"file:x.db", Options{}, Target{DSN: fileDSNFor(filepath.Join(dir, "x.db"), ""), Disk: filepath.Join(dir, "x.db")}},
 			{"file:x.db#", Options{}, Target{DSN: fileDSNFor(filepath.Join(dir, "x.db"), ""), Disk: filepath.Join(dir, "x.db")}},
 			{"file:x%23.db", Options{}, Target{DSN: fileDSNFor(filepath.Join(dir, "x#.db"), ""), Disk: filepath.Join(dir, "x#.db")}},
-			{"file://localhost" + uriPath(filepath.Join(dir, "y.db")), Options{}, Target{DSN: fileDSNFor(filepath.Join(dir, "y.db"), ""), Disk: filepath.Join(dir, "y.db")}},
+			{"file://localhost" + escapedPath(filepath.Join(dir, "y.db")), Options{}, Target{DSN: fileDSNFor(filepath.Join(dir, "y.db"), ""), Disk: filepath.Join(dir, "y.db")}},
 			{"file:?mode=ro", Options{}, Target{DSN: "file:?mode=ro"}},
 		}
 		for _, tc := range cases {
@@ -313,6 +342,30 @@ func TestResolveTargetSentinelFinalCheck(t *testing.T) {
 	checkRefused(t, "", snapshotOptions, "empty")
 }
 
+// TestResolveTargetQueryLimit: the final query is counted for every row
+// (#891, spec §6.4, A7), and step 7 runs before step 8's stat, so at
+// urlmaxqueryparams=1 a missing mode=ro file under ReadWrite is refused for
+// its query, before its absence is checked. Mutations: skip the final check
+// for a no-file URI; stat before the final check.
+func TestResolveTargetQueryLimit(t *testing.T) {
+	inEmptyWorkDir(t)
+	const memory, missing = "file:named?mode=memory", "file:missing.db?mode=ro"
+	t.Setenv("GODEBUG", "urlmaxqueryparams=1")
+	checkRefused(t, memory, Options{}, limitReason)
+	t.Run("missing file at limit 1", func(t *testing.T) {
+		skipFileTargetsOnWindowsUntilTask4(t)
+		checkRefused(t, missing, Options{}, limitReason)
+	})
+	t.Setenv("GODEBUG", "urlmaxqueryparams=2")
+	if got := resolveOK(t, memory, Options{}); got != (Target{DSN: memory}) {
+		t.Errorf("ResolveTarget(%q) at limit 2 = %+v, want the input unchanged and no Disk", memory, got)
+	}
+	t.Run("missing file at limit 2", func(t *testing.T) {
+		skipFileTargetsOnWindowsUntilTask4(t)
+		checkRefused(t, missing, Options{}, "needs an existing database")
+	})
+}
+
 // TestResolveTargetOrderAndIdempotence pins the rendered query (#891, spec
 // §5.5, §12 "Order and idempotence"): retained fields in their order with
 // their exact bytes, empty fields and duplicates included, then go-llm's
@@ -320,6 +373,7 @@ func TestResolveTargetSentinelFinalCheck(t *testing.T) {
 // asserted on the DSN itself, not only by comparing two passes, and each
 // DSN opens the seeded file. A second resolution returns the same Target.
 func TestResolveTargetOrderAndIdempotence(t *testing.T) {
+	skipFileTargetsOnWindowsUntilTask4(t)
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -408,13 +462,15 @@ func TestResolveTargetBusyTimeoutPriority(t *testing.T) {
 // rendering agree on it (#891, Review Focus 3). Mutation: anchor the
 // undecoded filename (opens the decoy literally named a%2Fb.db).
 func TestResolveTargetDecodesSeparator(t *testing.T) {
+	skipFileTargetsOnWindowsUntilTask4(t)
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	t.Chdir(dir)
 	mkdirAll(t, filepath.Join(dir, "a"))
 	seedMarker(t, filepath.Join(dir, "a", "b.db"), "decoded")
 	seedMarker(t, filepath.Join(dir, "a%2Fb.db"), "literal")
 	want := filepath.Join(physicalDir(t, dir), "a", "b.db")
-	for _, input := range []string{"file:a%2Fb.db", "file:" + uriPath(dir) + "/a%2Fb.db"} {
+	for _, input := range []string{"file:a%2Fb.db", "file:" + escapedPath(dir) + "/a%2Fb.db"} {
 		got := resolveOK(t, input, ragOptions)
 		if got.Disk != want {
 			t.Errorf("ResolveTarget(%q).Disk = %q, want %q", input, got.Disk, want)

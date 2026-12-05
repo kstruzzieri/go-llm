@@ -312,6 +312,7 @@ func TestEnableWALZeroTimeoutTriesOnce(t *testing.T) {
 }
 
 func TestEnableWALReturnsOtherErrorsAtOnce(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	path := filepath.Join(t.TempDir(), "ro.db")
 	seed, err := sql.Open("sqlite", path)
 	if err != nil {

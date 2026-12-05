@@ -5,7 +5,6 @@ package sqlitedsn
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -17,6 +16,7 @@ import (
 // lands. Mutation: filepath.Join(wd, input) for an absolute input (or the
 // kernel cwd prepended) opens the decoy.
 func TestResolveTargetPlainAbsolute(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	root := physicalDir(t, t.TempDir())
 	input := filepath.Join(root, "data", "rag.db")
 	cwd := t.TempDir()
@@ -35,7 +35,7 @@ func TestResolveTargetPlainAbsolute(t *testing.T) {
 		{input, Options{Form: Preserving}},
 		{input, snapshotOptions},
 		{root + "/data//./missing/../rag.db", snapshotOptions},
-		{"file:" + uriPath(input), Options{}},
+		{"file:" + escapedPath(input), Options{}},
 	}
 	for _, tc := range cases {
 		got := resolveOK(t, tc.input, tc.opts)
@@ -55,6 +55,7 @@ func TestResolveTargetPlainAbsolute(t *testing.T) {
 // clean a URI or Preserving path (opens the cwd's decoy); walk a Lexical path
 // uncleaned (opens the link target's sibling).
 func TestResolveTargetDotDotAfterSymlink(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	r := physicalDir(t, t.TempDir())
 	cwd := filepath.Join(r, "work")
 	mkdirAll(t, cwd)
@@ -69,7 +70,7 @@ func TestResolveTargetDotDotAfterSymlink(t *testing.T) {
 		want  string
 	}{
 		{"file:link/../x.db", Options{}, "walked"},
-		{"file:" + cwd + "/link/../x.db", ragOptions, "walked"},
+		{"file:" + escapedPath(cwd) + "/link/../x.db", ragOptions, "walked"},
 		{"link/../x.db", Options{Form: Preserving}, "walked"},
 		{cwd + "/link/../x.db", snapshotOptions, "walked"},
 		{"link/../x.db", Options{}, "cleaned"},
@@ -91,6 +92,7 @@ func TestResolveTargetDotDotAfterSymlink(t *testing.T) {
 // own directory reason. Mutations: no root refusal; the refusal under
 // Snapshot too; the check on the input instead of Disk ("/.." passes).
 func TestResolveTargetRootDirectory(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	inEmptyWorkDir(t)
 	for _, input := range []string{"/", "/..", "//", "file:///", "file://localhost/", "file:/", "file:/.."} {
 		for _, opts := range []Options{{}, ragOptions, {Form: Preserving}} {
@@ -107,6 +109,7 @@ func TestResolveTargetRootDirectory(t *testing.T) {
 // Preserving :memory:", r2 P1-2): under Preserving, ":memory:" is an ordinary
 // file of that name; under Lexical it is a Sentinel.
 func TestResolveTargetPreservingMemoryName(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	t.Chdir(dir)
 	seedMarker(t, filepath.Join(dir, ":memory:"), "a file named :memory:")
@@ -132,6 +135,7 @@ func TestResolveTargetPreservingMemoryName(t *testing.T) {
 // where a wrong reading lands: "we" for an unescaped '?', "a+b.db" for a
 // space escaped as '+', "x.db" for FILE: read as a URI.
 func TestResolveTargetPlainNamesKeepURIMetacharacters(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	t.Chdir(dir)
 	cases := []struct{ name, decoy string }{
@@ -183,7 +187,9 @@ func TestResolveTargetPlainNUL(t *testing.T) {
 // path). Mutations: read the kernel cwd for every input; read it before
 // checking $PWD in lexicalWorkingDir; fall back as os.Getwd does.
 func TestResolveTargetRemovedCwd(t *testing.T) {
-	abs := filepath.Join(physicalDir(t, t.TempDir()), "abs.db")
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	elsewhere := physicalDir(t, t.TempDir())
+	abs := filepath.Join(elsewhere, "abs.db")
 	seedMarker(t, abs, "abs")
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -207,7 +213,7 @@ func TestResolveTargetRemovedCwd(t *testing.T) {
 	for _, tc := range []struct {
 		input string
 		opts  Options
-	}{{abs, Options{}}, {abs, Options{Form: Preserving}}, {abs, snapshotOptions}, {"file:" + uriPath(abs), ragOptions}} {
+	}{{abs, Options{}}, {abs, Options{Form: Preserving}}, {abs, snapshotOptions}, {"file:" + escapedPath(abs), ragOptions}} {
 		got := resolveOK(t, tc.input, tc.opts)
 		if got.Disk != abs || readMarker(t, got.DSN) != "abs" {
 			t.Errorf("ResolveTarget(%q, %+v) = %+v, want Disk %q and its marker", tc.input, tc.opts, got, abs)
@@ -220,8 +226,12 @@ func TestResolveTargetRemovedCwd(t *testing.T) {
 		checkRefused(t, tc.input, tc.opts, "working directory")
 	}
 
+	// A clean $PWD that is a symlink to /proc/self/cwd (Linux) names the
+	// removed directory, so it qualifies; Lexical "../abs.db" then cleans to
+	// the alias's parent, which holds the marker: only the $PWD anchor reaches it.
 	t.Run("Lexical with a qualifying PWD", func(t *testing.T) {
-		const pwd = "/proc/self/cwd" // Linux: names the process's cwd, removed or not
+		pwd := filepath.Join(elsewhere, "cwd-alias")
+		symlinkOrSkip(t, "/proc/self/cwd", pwd)
 		a, errA := os.Stat(pwd)
 		b, errB := os.Stat(".")
 		if errA != nil || errB != nil || !os.SameFile(a, b) {
@@ -229,13 +239,14 @@ func TestResolveTargetRemovedCwd(t *testing.T) {
 		}
 		t.Setenv("PWD", pwd)
 		for _, opts := range []Options{{}, ragOptions} {
-			if got := resolveOK(t, "x.db", opts); !strings.HasSuffix(got.Disk, "/x.db") {
-				t.Errorf("ResolveTarget(x.db, %+v) = %+v, want a Disk anchored at $PWD", opts, got)
+			got := resolveOK(t, "../abs.db", opts)
+			if got.Disk != abs || readMarker(t, got.DSN) != "abs" {
+				t.Errorf("ResolveTarget(../abs.db, %+v) = %+v; want Disk %q and its marker", opts, got, abs)
 			}
 		}
 		// $PWD is for Lexical paths only (D1, D9).
-		checkRefused(t, "x.db", Options{Form: Preserving}, "working directory")
-		checkRefused(t, "file:x.db", Options{}, "working directory")
+		checkRefused(t, "../abs.db", Options{Form: Preserving}, "working directory")
+		checkRefused(t, "file:../abs.db", Options{}, "working directory")
 	})
 }
 
@@ -244,6 +255,7 @@ func TestResolveTargetRemovedCwd(t *testing.T) {
 // is absolute, clean and names ".", else at the kernel working directory;
 // relative URIs and Preserving paths always use the kernel's (D1, D9).
 func TestResolveTargetLexicalUsesCleanPWDOnly(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	// The spec's example: kernel cwd A, B/link -> A/sub,
 	// PWD=B/link/../missing/.., input missing/rag.db, with A/missing present
 	// so that Go's os.Getwd accepts that $PWD and lexical cleaning lands on

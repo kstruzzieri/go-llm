@@ -144,6 +144,7 @@ func TestFileURLRejectsEmptyPath(t *testing.T) {
 }
 
 func TestFileURLKeepsURIQuery(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	path := filepath.ToSlash(filepath.Join(t.TempDir(), "q.db"))
 	u, err := FileURL("file:" + path + "?mode=ro&_pragma=foreign_keys(1)")
 	if err != nil {
@@ -234,6 +235,7 @@ func mustParse(t *testing.T, s string) *url.URL {
 // an empty query and an escaped "#" inside a query value are accepted, and the
 // DSN they produce has no "#".
 func TestFileURLFragmentRule(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	// Build the base URI from the plain path so a "#" in the temp root is
 	// escaped and cannot become the fragment under test.
 	base, err := FileURL(filepath.Join(t.TempDir(), "x.db"))
