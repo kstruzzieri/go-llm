@@ -14,15 +14,18 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-// openWithTimeout opens path through WithBusyTimeout on one connection that
-// database/sql keeps idle, so a test sees the same physical connection again.
+// openWithTimeout opens path, resolved with timeout as go-llm's default
+// busy_timeout, on one connection that database/sql keeps idle, so a test
+// sees the same physical connection again. No caller tests the query limit,
+// so it pins the limit off.
 func openWithTimeout(t *testing.T, path string, timeout time.Duration) *sql.DB {
 	t.Helper()
-	dsn, err := WithBusyTimeout(path, timeout)
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	got, err := ResolveTarget(path, readWrite(timeout))
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", got.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}

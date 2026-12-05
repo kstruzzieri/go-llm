@@ -19,19 +19,26 @@ import (
 // and checks the file landed at exactly that name.
 func seedMarker(t *testing.T, path, marker string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: uriPath(path)}).String())
+	writeMarker(t, (&url.URL{Scheme: "file", Path: uriPath(path)}).String(), marker)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("seeded database is not at %q: %v", path, err)
+	}
+}
+
+// writeMarker creates the marker table in the database dsn opens and writes
+// marker into it: a creation case's write through the DSN under test.
+func writeMarker(t *testing.T, dsn, marker string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
 	if _, err := db.Exec("CREATE TABLE marker(v TEXT)"); err != nil {
-		t.Fatalf("seed %q: %v", path, err)
+		t.Fatalf("write a marker through %q: %v", dsn, err)
 	}
 	if _, err := db.Exec("INSERT INTO marker VALUES (?)", marker); err != nil {
-		t.Fatalf("seed %q: %v", path, err)
-	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("seeded database is not at %q: %v", path, err)
+		t.Fatalf("write a marker through %q: %v", dsn, err)
 	}
 }
 

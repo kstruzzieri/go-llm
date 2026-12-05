@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,12 +19,17 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
-// openWAL opens path the way a converted store opener does.
+// openWAL opens path, which the harness makes absolute, the way a converted
+// store opener does: a 5s busy_timeout in the DSN, then EnableWAL. The DSN is
+// built here with net/url, not by sqlitedsn's resolver, so the harness stays
+// independent of the code it helps test (#891, spec §8); escaping keeps '#',
+// '?', '%' and spaces in a temp path part of the name.
 func openWAL(ctx context.Context, path string) (io.Closer, error) {
-	dsn, err := sqlitedsn.WithBusyTimeout(path, 5*time.Second)
-	if err != nil {
-		return nil, err
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p // a Windows drive path renders as file:///C:/...
 	}
+	dsn := (&url.URL{Scheme: "file", Path: p, RawQuery: url.Values{"_pragma": {"busy_timeout(5000)"}}.Encode()}).String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

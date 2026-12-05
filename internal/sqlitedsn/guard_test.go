@@ -17,15 +17,16 @@ import (
 )
 
 // Store openers must switch to WAL through EnableWAL and build file: URLs
-// through FileURL. EnableWAL retries the switch's SQLITE_BUSY, which
-// busy_timeout cannot; FileURL renders Windows paths SQLite accepts and
-// rejects UNC paths. A raw switch, a hand-built file: URL, or a "file:" URI
-// literal elsewhere reintroduces the bugs of #619, so this test fails on any
-// of them in a non-test Go file outside this package. It reads string
-// literals and tokens, not comments, and cannot see a switch or URI assembled
-// at run time or spelled another way. AssertWAL in the per-opener
-// cross-process tests still catches an opener that never switches; one that
-// switches without retrying is caught there only statistically.
+// through ResolveTarget, or FileURL for a literal file name. EnableWAL
+// retries the switch's SQLITE_BUSY, which busy_timeout cannot; both render
+// Windows paths SQLite accepts and reject UNC paths. A raw switch, a
+// hand-built file: URL, or a "file:" URI literal elsewhere reintroduces the
+// bugs of #619, so this test fails on any of them in a non-test Go file
+// outside this package. It reads string literals and tokens, not comments,
+// and cannot see a switch or URI assembled at run time or spelled another
+// way. AssertWAL in the per-opener cross-process tests still catches an
+// opener that never switches; one that switches without retrying is caught
+// there only statistically.
 func TestStoreOpenersUseSharedHelpers(t *testing.T) {
 	root := moduleRoot(t)
 	self, err := filepath.Abs(".")
@@ -69,7 +70,7 @@ func TestStoreOpenersUseSharedHelpers(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(hits) > 0 {
-		t.Errorf("raw SQLite setup outside internal/sqlitedsn (#619): switch to WAL with sqlitedsn.EnableWAL (a raw switch fails at once with SQLITE_BUSY when openers race), and build DSNs with sqlitedsn.WithBusyTimeout or sqlitedsn.FileURL (hand-built file: URLs break on Windows):\n%s", strings.Join(hits, "\n"))
+		t.Errorf("raw SQLite setup outside internal/sqlitedsn (#619): switch to WAL with sqlitedsn.EnableWAL (a raw switch fails at once with SQLITE_BUSY when openers race), and build DSNs with sqlitedsn.ResolveTarget, or sqlitedsn.FileURL for a literal file name (hand-built file: URLs break on Windows):\n%s", strings.Join(hits, "\n"))
 	}
 	// The walk scans nothing if a skip rule swallows the root or an opener's
 	// directory, and then the guard passes with a raw switch planted anywhere.
@@ -208,18 +209,17 @@ func isFile(path string) bool {
 // (D14). Golem -rag-db calls no sqlitedsn function: it resolves once, in
 // the checked read-only opener, which hands its check the file it opens
 // (D16). No opener hands its resolved file to a helper that resolves it
-// again (PrepareDBFile, SecureDBFiles and Golem's wrappers of them). A
-// WithBusyTimeout DSN paired with the raw path is the bug: the two name
-// different files for file: URIs, ".." after a symlink, and a symlinked final
-// component. This is a static check of calls and their source order in each
-// opener, plus the one resolver argument openConfiguredFeedback passes, not a
-// proof of control flow or argument identity. RunHardenedPaths exercises the
-// openers.
+// again (PrepareDBFile, SecureDBFiles and Golem's wrappers of them). A DSN
+// paired with the raw path is the bug: the two name different files for
+// file: URIs, ".." after a symlink, and a symlinked final component. This is
+// a static check of calls and their source order in each opener, plus the
+// one resolver argument openConfiguredFeedback passes, not a proof of control
+// flow or argument identity. RunHardenedPaths exercises the openers.
 func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	root := moduleRoot(t)
 	resolveOpen := []string{"sqlitedsn.ResolveTarget", "sqlitedsn.CheckMainFile", "sqlitedsn.EnableWAL"}
-	reresolve := []string{"sqlitedsn.WithBusyTimeout", "memory.PrepareDBFile", "memory.SecureDBFiles", "PrepareDBFile", "SecureDBFiles", "prepareDBFile", "chmodDBFiles"}
-	resolvers := append([]string{"sqlitedsn.Resolve", "sqlitedsn.ResolveTarget"}, reresolve...)
+	reresolve := []string{"memory.PrepareDBFile", "memory.SecureDBFiles", "PrepareDBFile", "SecureDBFiles", "prepareDBFile", "chmodDBFiles"}
+	resolvers := append([]string{"sqlitedsn.ResolveTarget"}, reresolve...)
 	for _, opener := range []struct {
 		file, function string
 		want           []string // calls it makes outside closures, in source order

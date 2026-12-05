@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -64,27 +63,6 @@ func FileURL(path string) (*url.URL, error) {
 		}
 	}
 	return &url.URL{Scheme: "file", Path: abs}, nil
-}
-
-// FileURLPreservingPath is FileURL without lexical path cleaning on Unix.
-// Plain relative paths are made absolute by prepending the working directory,
-// keeping symlinks and ".." for SQLite to resolve in filesystem order. This
-// lets read-only callers open the same file as os.Stat of the original path.
-// File URIs are kept as given; Windows uses FileURL's native path resolution
-// and UNC/device-path checks.
-func FileURLPreservingPath(path string) (*url.URL, error) {
-	if path == "" || strings.HasPrefix(path, "file:") || runtime.GOOS == "windows" {
-		return FileURL(path)
-	}
-	if !filepath.IsAbs(path) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return nil, fmt.Errorf("sqlitedsn: resolve path %q: %w", path, err)
-		}
-		// filepath.Join would erase symlink/.. before SQLite sees it.
-		path = wd + string(filepath.Separator) + path
-	}
-	return &url.URL{Scheme: "file", Path: path}, nil
 }
 
 // windowsURIPath turns an absolute Windows path into the path of a file: URL
@@ -149,27 +127,6 @@ func isASCIILetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <
 // replacing a connection as long as another one holds it open.
 func SharedMemoryURI(name string) string {
 	return "file:" + name + "?mode=memory&cache=shared"
-}
-
-// WithBusyTimeout returns a DSN for path whose every connection starts with the
-// given busy_timeout, including connections database/sql opens to replace a
-// discarded one. A one-off PRAGMA configures only the connection that ran it,
-// and database/sql discards a modernc connection after a context-cancelled
-// statement run outside a transaction. "" and ":memory:" are returned
-// unchanged. Any other path goes through FileURL: a "file:" URI keeps its query
-// parameters, including its own busy_timeout pragma, which then replaces
-// timeout (modernc leaves the order of two busy_timeout pragmas undefined), and
-// a query Go cannot parse is an error; a plain path is made absolute and
-// escaped, so '?', '#', and '%' in a file name stay part of the path.
-func WithBusyTimeout(path string, timeout time.Duration) (string, error) {
-	if path == "" || path == ":memory:" {
-		return path, nil
-	}
-	u, err := FileURL(path)
-	if err != nil {
-		return "", err
-	}
-	return withBusyTimeout(u, timeout)
 }
 
 // EnableWAL switches db's database to WAL journal mode. The switch upgrades a
