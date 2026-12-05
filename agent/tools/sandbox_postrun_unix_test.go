@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"golang.org/x/sys/unix"
 )
@@ -17,48 +18,50 @@ import (
 // post-run check gives up with its own context's error while the lock is
 // held, and that the lock is taken again once it is free.
 func TestPostRunCheckerWaitCancellation(t *testing.T) {
-	var c postRunChecker
-	if err := c.lockHeld(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	waiting := make(chan struct{})
-	c.heldContended = func() { close(waiting) }
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- c.lockHeld(ctx) }()
-	<-waiting
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("queued wait: %v, want %v", err, context.Canceled)
-	}
-	c.unlockHeld()
-	c.heldContended = func() { t.Error("the free lock was contended") }
-	if err := c.lockHeld(context.Background()); err != nil {
-		t.Fatalf("reacquire: %v", err)
-	}
-	c.unlockHeld()
+	synctest.Test(t, func(t *testing.T) {
+		var c postRunChecker
+		if err := c.lockHeld(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		waiting := make(chan struct{})
+		c.heldContended = func() { close(waiting) }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.lockHeld(ctx) }()
+		<-waiting
+		synctest.Wait() // the waiter is now blocked for good, or has returned
+		select {
+		case err := <-done:
+			t.Fatalf("the waiter returned %v before its context ended", err)
+		default:
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued wait: %v, want %v", err, context.Canceled)
+		}
+		c.unlockHeld()
+		c.heldContended = func() { t.Error("the free lock was contended") }
+		if err := c.lockHeld(context.Background()); err != nil {
+			t.Fatalf("reacquire: %v", err)
+		}
+		c.unlockHeld()
+	})
 }
 
-// renameRefusingView is a path view whose exclusive rename fails with err
-// and counts its attempts.
-type renameRefusingView struct {
+// fdOpsView is a path view whose descriptor operations a test replaces.
+type fdOpsView struct {
 	sandboxRootView
-	fd       gitFDOps
-	attempts int
+	fd gitFDOps
 }
 
-// FD is the path view's operations with the refusing rename.
-func (v *renameRefusingView) FD() *gitFDOps { return &v.fd }
+// FD is the path view's operations with the test's replacements.
+func (v *fdOpsView) FD() *gitFDOps { return &v.fd }
 
-func newRenameRefusingView(root string, err error) *renameRefusingView {
+// newFDOpsView is the path view of root, ready for replacements.
+func newFDOpsView(root string) *fdOpsView {
 	base := newPathRootView(root, filepath.WalkDir)
-	v := &renameRefusingView{sandboxRootView: base, fd: *base.FD()}
-	v.fd.rename = func(int, string, int, string) error {
-		v.attempts++
-		return err
-	}
-	return v
+	return &fdOpsView{sandboxRootView: base, fd: *base.FD()}
 }
 
 // TestPostRunExclusiveCollision checks the shared holder's exclusive rename
@@ -118,7 +121,11 @@ func TestPostRunExclusiveCollision(t *testing.T) {
 
 	t.Run("unsupported rename", func(t *testing.T) {
 		root, entry, id, after := setup(t, false)
-		view := newRenameRefusingView(root, unix.ENOTSUP)
+		view, attempts := newFDOpsView(root), 0
+		view.fd.rename = func(int, string, int, string) error {
+			attempts++
+			return unix.ENOTSUP
+		}
 		after.view = view
 		notes, stopped := hold(after, entry, id)
 		want := []string{"WARNING: could not set aside new git metadata at .git (" + unix.ENOTSUP.Error() +
@@ -126,8 +133,8 @@ func TestPostRunExclusiveCollision(t *testing.T) {
 		if !slices.Equal(notes, want) || stopped {
 			t.Fatalf("notes %q stopped %v, want %q", notes, stopped, want)
 		}
-		if view.attempts != 1 {
-			t.Errorf("rename attempts %d, want 1", view.attempts)
+		if attempts != 1 {
+			t.Errorf("rename attempts %d, want 1", attempts)
 		}
 		if got := entryIDOf(t, entry); got != id {
 			t.Errorf("source is %v, want %v", got, id)

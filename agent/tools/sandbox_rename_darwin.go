@@ -23,7 +23,8 @@ type holdAccess struct {
 	root    int // a close-on-exec duplicate of the pin; -1 when rootErr
 	rootErr error
 	view    sandboxRootView
-	screen  *outputScreen // the command's credential screen, for each path a warning shows
+	screen  *outputScreen      // the command's credential screen, for each path a warning shows
+	objects map[[2]uint64]bool // the distinct objects (device, inode) this pass changed; none yet
 	stop    bool
 }
 
@@ -47,8 +48,11 @@ func newHoldAccess(pin *os.File, view sandboxRootView) *holdAccess {
 func (a *holdAccess) open(dir int, _, rel string) (int, error) {
 	ops := a.view.FD()
 	fd, err := ops.dup(dir)
-	if err != nil || rel == "." {
-		return fd, err
+	if err != nil {
+		return -1, err // the refused call's number is no descriptor of the hold's
+	}
+	if rel == "." {
+		return fd, nil
 	}
 	for _, c := range strings.Split(rel, "/") {
 		next, err := ops.openat(fd, holdComponent(fd, c), workspaceSearchFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
