@@ -211,7 +211,7 @@ func seatbeltGit(t *testing.T, cfg SandboxConfig, root string, argv ...string) (
 }
 
 func TestSeatbeltPostRunGitAcceptance(t *testing.T) {
-	// containment: GITMETA-POSTRUN-WIRING
+	// containment: GITMETA-POSTRUN-WIRING-SEATBELT
 	root, cfg := seatbeltPostRunWorkspace(t)
 	outer := entryIDOf(t, filepath.Join(root, ".git"))
 	outerHEAD := entryIDOf(t, filepath.Join(root, ".git/HEAD"))
@@ -267,7 +267,7 @@ func TestSeatbeltPostRunGitAcceptance(t *testing.T) {
 // replacement, made in the private temp, at its old location: the baseline
 // keeps its identity and the replacement is held.
 func TestSeatbeltPostRunMovedCheckout(t *testing.T) {
-	// containment: GITMETA-POSTRUN-WIRING
+	// containment: GITMETA-POSTRUN-WIRING-SEATBELT
 	root, cfg := seatbeltPostRunWorkspace(t)
 	runIn(t, root, "git init -q --template= nested")
 	before := entryIDOf(t, filepath.Join(root, "nested/.git"))
@@ -290,7 +290,7 @@ func TestSeatbeltPostRunMovedCheckout(t *testing.T) {
 // from comparing listed names; long-s objects and refs sit beside a literal
 // HEAD; an uppercase CONFIG lands in a workspace that is itself a git dir.
 func TestSeatbeltPostRunNames(t *testing.T) {
-	// containment: GITMETA-POSTRUN-WIRING
+	// containment: GITMETA-POSTRUN-WIRING-SEATBELT
 	const longS = "\u017f"
 	for _, c := range []struct {
 		name, make, made, hold string
@@ -417,7 +417,7 @@ func lockedPostRunWorkspace(t *testing.T) (root string, cfg SandboxConfig) {
 // start canceled at admission whose private temp cleanup is refused keeps
 // both diagnostics, with no Git note for the operator.
 func TestSeatbeltPostRunNotes(t *testing.T) {
-	// containment: GITMETA-POSTRUN-WIRING
+	// containment: GITMETA-POSTRUN-WIRING-SEATBELT
 	t.Run("stopped", seatbeltStoppedNotes)
 	t.Run("screened-path", func(t *testing.T) {
 		root, cfg := seatbeltPostRunWorkspace(t)
@@ -578,7 +578,7 @@ func seatbeltRefused(t *testing.T, cfg SandboxConfig, root string, argv ...strin
 // repository below a parent locked during the run is held while its
 // existing sibling stays; and an unknown baseline keeps its warning.
 func TestSeatbeltPostRunExisting(t *testing.T) {
-	// containment: GITMETA-POSTRUN-WIRING
+	// containment: GITMETA-POSTRUN-WIRING-SEATBELT
 	t.Run("protected", func(t *testing.T) {
 		root, cfg := seatbeltPostRunWorkspace(t)
 		runIn(t, root, bareRepo(".git/modules/m")+" && "+bareRepo(".git/worktrees/w")+
@@ -783,7 +783,7 @@ func exitedStatus(t *testing.T, byName map[string]agent.Tool, handle string) str
 // queued behind a check and canceled, a check whose budget ends, a workspace
 // replaced during the run, and a same-group child that outlives its leader.
 func TestSeatbeltPostRunLifecycle(t *testing.T) {
-	// containment: GITMETA-POSTRUN-WIRING
+	// containment: GITMETA-POSTRUN-WIRING-SEATBELT
 	seatbeltOf := func(t *testing.T, b *resolvedExecBackend) *seatbeltBackend {
 		sb, ok := b.execBackend.(*seatbeltBackend)
 		if !ok {
@@ -957,6 +957,16 @@ func TestSeatbeltPostRunLifecycle(t *testing.T) {
 // to run the Task 6-7 rows through the decorated public route.
 var lockedRunPublic bool
 
+// runDirect runs f as the subtest name only when the test calls the check
+// itself: a row that needs the checker-budget seam or injects a panic into
+// the check is never created on the public route, where neither reaches it.
+func runDirect(t *testing.T, name string, f func(*testing.T)) {
+	t.Helper()
+	if !lockedRunPublic {
+		t.Run(name, f)
+	}
+}
+
 // publicLockedRun is a locked-rename fixture's command, waiting after its
 // invocation baseline until check releases it.
 type publicLockedRun struct {
@@ -983,7 +993,7 @@ type publicRunResult struct {
 func newPublicLockedRun(t *testing.T, during string) *lockedRun {
 	t.Helper()
 	if strings.Contains(t.Name(), "/unwind") { // before the row's recover closure
-		t.Skip("a panic injected into the check cannot reach the row's recover from the run's goroutine; direct only")
+		t.Fatal("a panic injected into the check cannot reach the row's recover from the run's goroutine: create this row with runDirect")
 	}
 	return newPublicLockedRunAt(t, lockedWorkspace(t), during)
 }
@@ -1062,7 +1072,7 @@ func newPublicLockedRunAt(t *testing.T, root, during string) *lockedRun {
 func (p *publicLockedRun) check(t *testing.T, l *lockedRun, prep func(*opRecorder)) ([]string, *opRecorder) {
 	t.Helper()
 	if l.ctx != nil {
-		t.Skip("the checker-budget seam is direct only; Lifecycle/expiry ends the real budget")
+		t.Fatal("the checker-budget seam is direct only (Lifecycle/expiry ends the real budget): create this row with runDirect")
 	}
 	lctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -1120,7 +1130,7 @@ func phaseWrites(r *opRecorder, phase string) (n int) {
 // invocation baseline and before the command exits, and the rows' own
 // independent assertions read the notes the model received.
 func TestSeatbeltPostRunLocks(t *testing.T) {
-	// containment: GITMETA-POSTRUN-WIRING
+	// containment: GITMETA-POSTRUN-WIRING-SEATBELT
 	requireSeatbeltCapability(t)
 	if os.Geteuid() == 0 {
 		t.Fatal("the checker must run as an ordinary user")
@@ -1469,7 +1479,6 @@ func TestSeatbeltPostRunLocks(t *testing.T) {
 // (§7.3). Optional: an image that does not attach skips with hdiutil's
 // exact output.
 func TestDarwinSeatbeltACLlessImage(t *testing.T) {
-	// containment: GITMETA-POSTRUN-WIRING
 	requireSeatbeltCapability(t)
 	dir := canonGitTempDir(t)
 	img := filepath.Join(dir, "fat.dmg")

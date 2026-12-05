@@ -199,6 +199,7 @@ func grantRestore(t *testing.T, p string, open func(string) (int, error), fd int
 }
 
 func TestDarwinACLDescriptorRoundTrip(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	me := oracleUUID(t, "-u", strconv.Itoa(os.Geteuid()))
 	base := aclTempDir(t)
 	user, err := exec.Command("id", "-un").Output()
@@ -340,6 +341,7 @@ func TestDarwinACLDescriptorRoundTrip(t *testing.T) {
 }
 
 func TestDarwinACLValidation(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	me := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	one := filesecOf(0, testACE{me, aceDeny, rightDelete})
 	full := make([]testACE, aclMaxEntries)
@@ -514,6 +516,7 @@ func TestDarwinACLValidation(t *testing.T) {
 }
 
 func TestDarwinDeletePrincipal(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	me := [16]byte{0x11, 1}
 	group := [16]byte{0x22, 2}
 	other := [16]byte{0x33, 3}

@@ -622,6 +622,7 @@ func runLockRow(t *testing.T, row lockRow) {
 // least change that lets it through, one step at a time, and every changed
 // object reads back its exact state afterwards (§5.2).
 func TestDarwinHoldUnlocksAndRestores(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	const bare = "mkdir -p bare/objects bare/refs && " + validHEADBody + " > bare/HEAD"
 	const dotgit = "mkdir -p sub/.git/objects sub/.git/refs && " + validHEADBody + " > sub/.git/HEAD"
 	const file, folder, rightDelete = abiFileChild, abiFolderChild, abiDelete // the expected rights, as the ABI spells them
@@ -929,6 +930,7 @@ func testHoldBSDLift(t *testing.T) {
 // text reads back as another's, and a parent locked after the journal saw it
 // unlocked beside a flag no lift admits.
 func TestDarwinGrantRevalidates(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	const unlock, relock = "chmod 0755 bare && ", " && chmod 0555 bare"
 	moved, changed := errAccessMoved.Error(), errHeldChanged.Error()
 	// hook says when the swap runs: "check", as the object at the path at is
@@ -1127,6 +1129,7 @@ func TestDarwinGrantRevalidates(t *testing.T) {
 // setter, while a writable twin still moves. The states are reported
 // through seams on the denied parent's own calls; Task 9 adds native ones.
 func TestDarwinGrantEligibility(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	me, euid := myUUID(t), uint32(os.Geteuid())
 	stat := func(f func(*unix.Stat_t)) func(fdOp, string) {
 		return func(o fdOp, den string) {
@@ -1265,6 +1268,7 @@ func TestDarwinGrantEligibility(t *testing.T) {
 // lift that fails partway puts back what it lifted and attempts nothing; a
 // descriptor the system will not give warns and leaks none.
 func TestDarwinRenameLimit(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	limit := func(t *testing.T, n int) {
 		old := ownerAccessLimit
 		ownerAccessLimit = n
@@ -1442,6 +1446,7 @@ func TestDarwinRenameLimit(t *testing.T) {
 // cannot classify as its own grant is never overwritten; a restore it cannot
 // verify is one WARNING and stops the pass (§5.2, call 22).
 func TestDarwinRestoreReadback(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	me := myUUID(t)
 	denyDelete := func(p string) string { return `chmod +a "$(id -un) deny delete" ` + p }
 	later := " && " + bareRepo("c") + " && chmod 0555 c" // a later item the pass would hold
@@ -1686,6 +1691,9 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			{"lock-added", "chflags uchg bare"},
 			{"owner-changed", "true"}, // reported through the hold's own stat calls
 		} {
+			if c.act == "" && lockedRunPublic {
+				continue // the ending budget needs the checker-budget seam, reachable only directly
+			}
 			t.Run("grant-window-"+c.name, func(t *testing.T) {
 				// The window between preparing the parent's entry and its
 				// setter: the budget ends, the parent moves, or a writer
@@ -2240,7 +2248,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			{"cancel", func(cancel context.CancelFunc, _ context.Context) { cancel() }, context.Canceled},
 			{"deadline", func(_ context.CancelFunc, ctx context.Context) { <-ctx.Done() }, context.DeadlineExceeded},
 		} {
-			t.Run(c.name, func(t *testing.T) {
+			runDirect(t, c.name, func(t *testing.T) {
 				b := newBare(t, "chmod 0555 bare")
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				t.Cleanup(cancel)
@@ -2270,7 +2278,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			{"cancel-before-grant", "chmod 0555 bare"},
 			{"cancel-before-lift", "chflags uchg bare"},
 		} {
-			t.Run(c.name, func(t *testing.T) {
+			runDirect(t, c.name, func(t *testing.T) {
 				b := newBare(t, c.during)
 				ctx, cancel := context.WithCancel(context.Background())
 				t.Cleanup(cancel)
@@ -2295,7 +2303,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 				}
 			})
 		}
-		t.Run("unwind", func(t *testing.T) {
+		runDirect(t, "unwind", func(t *testing.T) {
 			b := newBare(t, "chmod 0555 bare")
 			observeHold(t, func(_ int, rel, op string, _ bool) {
 				if op == "grant" && rel == "bare" {
@@ -2331,7 +2339,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			}()
 			return r
 		}
-		t.Run("unwind-in-lifted-rename", func(t *testing.T) {
+		runDirect(t, "unwind-in-lifted-rename", func(t *testing.T) {
 			// A panic inside the lifted try: the lock is put back.
 			b := newBare(t, "chflags uchg bare")
 			func() {
@@ -2354,7 +2362,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			}()
 			restored(t, b)
 		})
-		t.Run("unwind-in-joint-relock", func(t *testing.T) {
+		runDirect(t, "unwind-in-joint-relock", func(t *testing.T) {
 			// A panic in the observer of a joint re-lock: every lifted object
 			// is re-locked and read back before any is observed.
 			b := newBare(t, "chflags uchg bare/HEAD bare")
@@ -2371,7 +2379,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			unwound(t, b)
 			restored(t, b)
 		})
-		t.Run("unwind-in-grant-relock", func(t *testing.T) {
+		runDirect(t, "unwind-in-grant-relock", func(t *testing.T) {
 			// A panic in the observer of the re-lock around the grant's
 			// setter: the grant is already recorded, so it is taken back.
 			b := newBare(t, "chmod 0555 bare && chflags uchg bare")
@@ -2396,7 +2404,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			}
 			restored(t, b)
 		})
-		t.Run("unwind-in-restore-prepare-once", func(t *testing.T) {
+		runDirect(t, "unwind-in-restore-prepare-once", func(t *testing.T) {
 			// The restore's preparation panics once: the undo is still owed,
 			// and the unwinding rollback takes the entry back.
 			b := newBare(t, "chmod 0555 bare")
@@ -2414,7 +2422,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			}
 			restored(t, b)
 		})
-		t.Run("unwind-in-restore-prepare-always", func(t *testing.T) {
+		runDirect(t, "unwind-in-restore-prepare-always", func(t *testing.T) {
 			// Every restore preparation panics: the journal's descriptors are
 			// still released.
 			b := newBare(t, "chmod 0555 bare")
@@ -2432,7 +2440,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 				t.Errorf("%d descriptors open after the unwind, %d before", now, open)
 			}
 		})
-		t.Run("unwind-in-open", func(t *testing.T) {
+		runDirect(t, "unwind-in-open", func(t *testing.T) {
 			// A panic as the journal binds the entry's new descriptor: that
 			// descriptor is the journal's already, and released.
 			b := newBare(t, "chmod 0555 bare")

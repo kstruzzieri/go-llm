@@ -11381,6 +11381,21 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: The patch reports the kernel's refusal instead of the reason. The behaviour (a warning, nothing opened up) is the same; the WARNING then hides that only git's `safe.directory` stands between host git and such a folder.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_links_unix.go, agent/tools/sandbox_owneraccess_linux.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/a_locked_directory_another_user_owns_gives_a_warning` (`sandbox_heldgit_linux_test.go:873: notes: got ["WARNING: could not check sub for new git metadata (permission denied); do not run git in it or below it until you have checked it"]`); 1 other leaf red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -654 +654 @@
+  -	} else if errors.Is(err, errAccessMoved) || errors.Is(err, errAccessLimit) || errors.Is(err, errAccessNotOwned) {
+  +	} else if errors.Is(err, errAccessMoved) || errors.Is(err, errAccessLimit) {
+  --- a/agent/tools/sandbox_owneraccess_linux.go
+  +++ b/agent/tools/sandbox_owneraccess_linux.go
+  @@ -220,2 +219,0 @@
+  -		case errors.Is(gerr, errAccessNotOwned):
+  -			return notOwnedErr{err}
+  ```
+
 ## M-431 — A baseline name only the fold or a lookup matches is not excused as a host-side change
 - Affected refs: GITMETA-POSTRUN-DIFF: `TestNewGitMachinery` (subtest `baseline HOOKS replaced in place`); GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtest `config replaced in a casefold .git directory from before the run`)
 - Baseline: as M-428
@@ -11404,6 +11419,16 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: pass (146 tests and subtests passed, none skipped). Mutant: FAIL `TestNewGitMachinery/baseline_HOOKS_replaced_in_place` (`sandbox_heldgit_unix_test.go:321: held:` `got []`) and `TestHoldGitMachinery/config_replaced_in_a_casefold_.git_directory_from_before_the_run` (`sandbox_heldgit_linux_test.go:777: notes:`); every other test passes (exit 1; 142 passed, 4 failed). Restored (`cmp` identical to the committed file) and passed again.
 - Kind: guard
 - Notes: The host-side exception rests on the sandbox mounting each baseline metadata entry over itself. No mount covers a name only `gitNameFold` matches, or one only a lookup found, so a command can replace one in place; under the patch that replacement is excused.
+
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_heldgit_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/config_replaced_in_a_casefold_.git_directory_from_before_the_run` (`sandbox_heldgit_linux_test.go:873: notes: got []`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_heldgit_unix.go
+  +++ b/agent/tools/sandbox_heldgit_unix.go
+  @@ -152 +152 @@
+  -		if _, was := before.ids[p]; !was || before.mounted != nil && !before.mounted[p] {
+  +		if _, was := before.ids[p]; !was || false && before.mounted != nil && !before.mounted[p] {
+  ```
 
 ## M-432 — The bwrap backend runs the post-run check
 - Affected refs: GITMETA-POSTRUN-WIRING: `TestBwrapRunHoldsNewGitMachinery`, `TestBwrapRunWorkspaceReplaced`, `TestBwrapWorkspacePinReleased` (subtests `background job waited for`, `start fails`), `TestBwrapRunErrorKeepsHeldNotes`, `TestBwrapStartHoldsAtExit`, `TestBwrapStartErrorStillChecks`
@@ -11445,6 +11470,31 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: The patch is the backend before the check: what a command plants stays live and unnamed.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/exec_linux.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestBwrapRunWorkspaceReplaced` (`exec_linux_test.go:1559: notes: got []`); 6 other leaves red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/exec_linux.go
+  +++ b/agent/tools/exec_linux.go
+  @@ -493 +493 @@
+  -	held := spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
+  +	var held []string
+  @@ -527,8 +527,6 @@
+  -		defer closePin(before)
+  -		return nil, withCleanupNote(err, strings.Join(spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen)), "\n"))
+  -	}
+  -	return &heldGitProcess{backgroundProcess: proc, check: func() []string {
+  -		defer closePin(before)
+  -		return spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
+  -	}}, nil
+  -}
+  +		_ = strings.Join
+  +		return nil, err
+  +	}
+  +	_ = before
+  +	return proc, nil
+  +}
+  ```
+
 ## M-433 — The post-run check runs on the error paths too
 - Affected refs: GITMETA-POSTRUN-WIRING: `TestBwrapRunErrorKeepsHeldNotes`, `TestBwrapStartErrorStillChecks`
 - Baseline: as M-428
@@ -11480,6 +11530,23 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: A timed-out or cancelled command, and a background start that fails after the child ran, may already have planted something; under the patch it stays live.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/exec_linux.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestBwrapRunErrorKeepsHeldNotes` (`exec_linux_test.go:1798: notes ["earlier"]`); 1 other leaf red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/exec_linux.go
+  +++ b/agent/tools/exec_linux.go
+  @@ -493 +493,4 @@
+  -	held := spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
+  +	var held []string
+  +	if err == nil {
+  +		held = spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
+  +	}
+  @@ -528 +531,2 @@
+  -		return nil, withCleanupNote(err, strings.Join(spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen)), "\n"))
+  +		_ = strings.Join
+  +		return nil, err
+  ```
+
 ## M-434 — The after-walk looks git's names up in every directory that may fold them
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtests `casefold .git directory`, `casefold bare layout`, `casefold .git directory with a casefold HEAD`, `casefold .git file`, `casefold .git symlink`, `casefold bare layout when the flags cannot be read`, `vfat without a flag`, `an unknown file system type`, `the directory cannot be opened`, `fstat fails`, `statfs fails`, `vfat mounted below an ext4 root`, `new hooks in a casefold .git directory from before the run`, `config replaced in a casefold .git directory from before the run`)
 - Baseline: as M-428
@@ -11502,6 +11569,16 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: pass (146 tests and subtests passed, none skipped). Mutant: FAIL the 14 leaves above, each with `sandbox_heldgit_linux_test.go:777: notes:`, and `vfat mounted below an ext4 root` also with `sandbox_heldgit_linux_test.go:696: statfs read 1 times, want 3`; every other test passes (exit 1; 131 passed, 15 failed). Restored (`cmp` identical to the committed file) and passed again.
 - Kind: guard
 - Notes: The patch leaves the after-walk to its listing: on a directory that resolves git's names to other spellings (the rows simulate a casefold directory that ignores U+200D), a `.g\u200dit` entry or a layout with `H\u200dEAD` is never found, so host git reaches what the command planted there.
+
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_links_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/casefold_.git_directory` (`sandbox_heldgit_linux_test.go:873: notes: got ["held back new git metadata: \"src/.g\\u200dit/HEAD\" → \"src/.g\\u200dit/HEAD.golem-held-r1\" (rename it back to restore)"]`); 19 other leaves red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -458 +458 @@
+  -	if !empty && l.usesLookup(p) {
+  +	if !empty && !l.afterWalk && l.usesLookup(p) {
+  ```
 
 ## M-435 — The before-walk records the user's repository however a lookup finds it
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtests `vfat mounted below an ext4 root`, `casefold .git directory from before the run`, `new hooks in a casefold .git directory from before the run`, `casefold bare layout from before the run`, `new repository in a casefold bare layout from before the run`)
@@ -11528,6 +11605,16 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: Without the before-walk's lookups the user's own repository spelled another way is missing from the baseline, so the check sets it aside after every command.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_links_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/xfs_ascii-ci` (`sandbox_heldgit_linux_test.go:752: XFS geometry read 2 times, want 4`); 9 other leaves red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -458 +458 @@
+  -	if !empty && l.usesLookup(p) {
+  +	if !empty && l.afterWalk && l.usesLookup(p) {
+  ```
+
 ## M-436 — The lookup gate looks up on any file system that may fold names without the casefold flag
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtests `vfat without a flag`, `an unknown file system type`, `statfs fails`, `vfat mounted below an ext4 root`)
 - Baseline: as M-428
@@ -11550,6 +11637,19 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: pass (146 tests and subtests passed, none skipped). Mutant: FAIL the four leaves above, each with `sandbox_heldgit_linux_test.go:777: notes:`; every other test passes (exit 1; 141 passed, 5 failed). Restored (`cmp` identical to the committed file) and passed again.
 - Kind: guard
 - Notes: The patch trusts the casefold flag alone, which FAT, exFAT, NTFS, SMB and an unidentified file system never set: a plant spelled their way is not looked up.
+
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_casefold_linux.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/xfs_ascii-ci` (`sandbox_heldgit_linux_test.go:873: notes: got []`); 5 other leaves red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_casefold_linux.go
+  +++ b/agent/tools/sandbox_casefold_linux.go
+  @@ -114 +114 @@
+  -		return lookupNames
+  +		return exactNames
+  @@ -127 +127 @@
+  -	return lookupNames
+  +	return exactNames
+  ```
 
 ## M-437 — The lookup gate looks up when it cannot read a directory or its flags
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtests `casefold bare layout when the flags cannot be read`, `the directory cannot be opened`, `fstat fails`)
@@ -11590,6 +11690,22 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: The patch fails open on each error branch of the gate. A failed `statfs` is the type rule's (M-436): it caches the device as unknown, which looks up.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_casefold_linux.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/casefold_bare_layout_when_the_flags_cannot_be_read` (`sandbox_heldgit_linux_test.go:873: notes: got []`); 2 other leaves red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_casefold_linux.go
+  +++ b/agent/tools/sandbox_casefold_linux.go
+  @@ -142 +142 @@
+  -		return true
+  +		return false
+  @@ -147 +147 @@
+  -		return true
+  +		return false
+  @@ -159 +159 @@
+  -		return err != nil || f&fsCasefoldFL != 0
+  +		return err == nil && f&fsCasefoldFL != 0
+  ```
+
 ## M-438 — The before-walk's lookups change no mount and add no refusal
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestBwrapPrepareUnchangedByLookups`, `TestHoldGitMachinery` (subtest `config replaced in a casefold .git directory from before the run`)
 - Baseline: as M-428
@@ -11614,6 +11730,15 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: pass (146 tests and subtests passed, none skipped). Mutant: FAIL `TestBwrapPrepareUnchangedByLookups` (`exec_linux_test.go:686: prepare refused: tools: bwrap cannot protect git metadata "src/.g\u200dit/config": it is a symbolic link; replace the link with the file or directory itself (for hooks, core.hooksPath keeps them in the working tree)`) and the `TestHoldGitMachinery` leaf above (`sandbox_heldgit_linux_test.go:777: notes:`); every other test passes (exit 1; 143 passed, 3 failed). Restored (`cmp` identical to the committed file) and passed again.
 - Kind: guard
 - Notes: The patch records the before-walk's `.git` hits with the listed ones, which the bind-mount builder and the fail-closed scan read: a casefold-spelled repository from before the run then gets mounts of its own, and its symlinked config refuses the spawn.
+
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_links_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestBwrapPrepareUnchangedByLookups` (`exec_linux_test.go:709: prepare refused: tools: bwrap inspect git metadata "src/.git/config": lstat /proc/self/fd/4/src/.git/config: no such file or directory`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -266,0 +267 @@
+  +		layout.visit(name, kind, false)
+  ```
 
 ## M-439 — Lookup-only baseline records are never excused as host-side changes
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtest `config replaced in a casefold .git directory from before the run`)
@@ -11640,6 +11765,16 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: No mount covers a repository only a lookup found, so its config replaced in place under the unchanged `.git` is the command's doing; under the patch it is excused as the host's.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_links_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/config_replaced_in_a_casefold_.git_directory_from_before_the_run` (`sandbox_heldgit_linux_test.go:873: notes: got []`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -331 +331 @@
+  -			for _, p := range slices.Concat(layout.metadata, layout.containers, layout.gitDirs) {
+  +			for _, p := range slices.Concat(layout.metadata, layout.containers, layout.gitDirs, check.metadata, check.containers, check.gitDirs) {
+  ```
+
 ## M-440 — A workspace moved or replaced during the run is not compared with the old baseline
 - Affected refs: GITMETA-POSTRUN-WIRING: `TestBwrapRunWorkspaceReplaced`
 - Baseline: as M-428
@@ -11663,6 +11798,16 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: pass (146 tests and subtests passed, none skipped). Mutant: FAIL `TestBwrapRunWorkspaceReplaced` (`exec_linux_test.go:1549: notes:` `got ["WARNING: could not set aside new git metadata at .git (it was moved or replaced during the run) (no such file or directory); do not run git in that directory until you have checked it"]`); every other test passes (exit 1; 145 passed, 1 failed). Restored (`cmp` identical to the committed file) and passed again.
 - Kind: guard
 - Notes: Without the rebind check the after-walk compares the checkout now at the path with the moved workspace's baseline and finds its `.git` new. The hold still reaches the workspace through the pin, so it renames nothing in the other checkout and warns instead; the patch loses the check's own explanation, and a hold reaching the path would rename another checkout's `.git`.
+
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_postrun_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestBwrapRunWorkspaceReplaced` (`exec_linux_test.go:1559: notes: got []`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_postrun_unix.go
+  +++ b/agent/tools/sandbox_postrun_unix.go
+  @@ -82 +82 @@
+  -	if sameWorkspaceRoot(l) {
+  +	if _ = sameWorkspaceRoot; true {
+  ```
 
 ## M-441 — A new symbolic link at a container name is held, not skipped
 - Affected refs: GITMETA-POSTRUN-DIFF: `TestNewGitMachinery` (subtest `new worktrees symlink`); GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtest `new worktrees symlink`)
@@ -11688,6 +11833,16 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: The scan lists a container only when it is a directory, so without the link record a new `.git/worktrees` link is never compared; host git's worktree pruning follows it and removes entries in its target.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_links_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/new_worktrees_symlink` (`sandbox_heldgit_linux_test.go:873: notes: got []`); 3 other leaves red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -1023 +1023 @@
+  -				out.containerLinks = append(out.containerLinks, p)
+  +				_ = p
+  ```
+
 ## M-442 — New metadata in a baseline repository moved under a held item is held first
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtest `new metadata in a baseline checkout moved into a new .git`)
 - Baseline: as M-428
@@ -11711,6 +11866,16 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: pass (146 tests and subtests passed, none skipped). Mutant: FAIL the leaf above (`sandbox_heldgit_linux_test.go:777: notes:` `got ["held back new git metadata: n/.git → n/.git.golem-held-r1 (rename it back to restore)"]` and `sandbox_heldgit_linux_test.go:810: want "n/.git.golem-held-r1/x/.git/config.worktree" gone`); every other test passes (exit 1; 144 passed, 2 failed). Restored (`cmp` identical to the committed file) and passed again.
 - Kind: guard
 - Notes: The moved checkout keeps its baseline `HEAD`, so git started in it under the held name uses what the command added; the patch leaves that to the item above, which only moves it.
+
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_heldgit_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/new_metadata_in_a_baseline_checkout_moved_into_a_new_.git` (`sandbox_heldgit_linux_test.go:873: notes: got ["held back new git metadata: n/.git → n/.git.golem-held-r1 (rename it back to restore)"]`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_heldgit_unix.go
+  +++ b/agent/tools/sandbox_heldgit_unix.go
+  @@ -265 +265 @@
+  -			if afterKinds[p] != heldDotGitFile && afterKinds[p] != heldDotGitLink && (r < 0 || tree.up(r, hides) != above || r == above) {
+  +			if afterKinds[p] != heldDotGitFile && afterKinds[p] != heldDotGitLink && (true || r < 0 || tree.up(r, hides) != above || r == above) {
+  ```
 
 ## M-443 — A baseline layout needs objects and refs git can enter
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtest `placeholder layout completed`)
@@ -11736,6 +11901,18 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: With any entry named `objects` and `refs` counting, a folder with a valid `HEAD` and two placeholder files is baseline, and the command can complete it into a repository the check leaves alone.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_layout_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/placeholder_layout_completed` (`sandbox_heldgit_linux_test.go:873: notes: got []`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_layout_unix.go
+  +++ b/agent/tools/sandbox_layout_unix.go
+  @@ -209,0 +210,4 @@
+  +	var st unix.Stat_t
+  +	if l.view.FD().fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
+  +		return true, nil
+  +	}
+  ```
+
 ## M-444 — A HEAD replaced after the walk is not renamed
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtest `a HEAD replaced before the hold`)
 - Baseline: as M-428
@@ -11760,6 +11937,16 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: The patch accepts any regular file or link at the HEAD's name, so a replacement written there between the walk and the hold is renamed in place of the one the walk found.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_heldgit_holder_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/a_HEAD_replaced_before_the_hold` (`sandbox_heldgit_linux_test.go:873: notes: got ["held back new git metadata: bare/HEAD → bare/HEAD.golem-held-r1 (rename it back to restore)"]`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_heldgit_holder_unix.go
+  +++ b/agent/tools/sandbox_heldgit_holder_unix.go
+  @@ -286 +286 @@
+  -	is := func(n string) error { return h.recheck(at, n, observed.ID) }
+  +	is := func(n string) error { _ = n; return nil }
+  ```
+
 ## M-445 — Moving a HEAD that was there before the run is a WARNING
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestHoldGitMachinery` (subtests `placeholder layout completed`, `a HEAD from before the run in a layout the command completes`)
 - Baseline: as M-428
@@ -11783,6 +11970,16 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: pass (146 tests and subtests passed, none skipped). Mutant: FAIL both leaves above, each with `sandbox_heldgit_linux_test.go:777: notes:` `got ["held back new git metadata: fx/HEAD → fx/HEAD.golem-held-r1 (rename it back to restore)"]`; every other test passes (exit 1; 143 passed, 3 failed). Restored (`cmp` identical to the committed file) and passed again.
 - Kind: guard
 - Notes: The `HEAD` is still moved (the folder would be live otherwise), but under the patch the note does not tell the user that the file was theirs.
+
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_heldgit_holder_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/placeholder_layout_completed` (`sandbox_heldgit_linux_test.go:873: notes: got ["held back new git metadata: fx/HEAD → fx/HEAD.golem-held-r1 (rename it back to restore)"]`); 2 other leaves red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_heldgit_holder_unix.go
+  +++ b/agent/tools/sandbox_heldgit_holder_unix.go
+  @@ -287 +287 @@
+  -	return h.renameNoting(at, atRel, name, observed.ID, observed.Preexisting, func() error {
+  +	return h.renameNoting(at, atRel, name, observed.ID, false, func() error {
+  ```
 
 ## M-446 — A lookup renames only the entry it resolves, not a file's other names
 - Affected refs: GITMETA-POSTRUN-HISTORICAL-NAMES: archived baseline only.
@@ -11838,6 +12035,17 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: The patch excuses any name of a baseline identity whose kind the baseline had, without counting the names that stayed: a metadata name turned into a second `.git` file, or a second name for a `.git` link, passes as a move.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_heldgit_unix.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestHoldGitMachinery/one_container_move_allowance` (`sandbox_heldgit_linux_test.go:873: notes: got []`); 2 other leaves red in the same owners. Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_heldgit_unix.go
+  +++ b/agent/tools/sandbox_heldgit_unix.go
+  @@ -215,2 +215 @@
+  -		case k != kindUnknown && allow[idKind{id, k}] > 0:
+  -			allow[idKind{id, k}]--
+  +		case k != kindUnknown && slices.ContainsFunc(slices.Collect(maps.Keys(before.ids)), func(q string) bool { return before.ids[q] == id && beforeKinds[q] == k }):
+  ```
+
 ## M-448 — The workspace pin is closed after a foreground run
 - Affected refs: GITMETA-POSTRUN-WIRING: `TestBwrapWorkspacePinReleased` (subtest `foreground run`)
 - Baseline: as M-428
@@ -11861,6 +12069,15 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: Each foreground command would leave one descriptor for the workspace open.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/exec_linux.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestBwrapWorkspacePinReleased/foreground_run` (`exec_linux_test.go:1780: 8 descriptors open after, 7 before`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/exec_linux.go
+  +++ b/agent/tools/exec_linux.go
+  @@ -491 +490,0 @@
+  -	defer closePin(before)
+  ```
+
 ## M-449 — Each sandbox recovery notice reaches the operator and model once
 
 - Affected refs: GITMETA-POSTRUN-WIRING: `TestBwrapPostRunGitAcceptance`
@@ -11882,6 +12099,15 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Kind: guard
 - Notes: The variant duplicates delivery of a screened notice after an ordinary bare-repository initialization. The hold, note formatting and model result use their original implementation.
 
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/exec.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestBwrapPostRunGitAcceptance` (`bwrap_postrun_acceptance_linux_test.go:41: operator notes ["held back new git metadata: sub/HEAD → sub/HEAD.golem-held-4be25e07 (rename it back to restore)" "held back new git metadata: sub/HEAD → sub/HEAD.golem-held-4be25e07 (rename it back …`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/exec.go
+  +++ b/agent/tools/exec.go
+  @@ -106,0 +107 @@
+  +			s.sandboxNotice(note)
+  ```
+
 ## M-450 — Casefold lookup selection distinguishes directories on the same device
 
 - Affected refs: GITMETA-POSTRUN-HOLD: `TestCasefoldFlagsPerDirectory`
@@ -11901,3 +12127,952 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: PASS (exit 0). Mutant: FAIL (exit 1); `sandbox_heldgit_linux_test.go:1013` reported `exact=true fold=true statfs=1` for ext4 (`ef53`), f2fs (`f2f52010`) and tmpfs (`1021994`). Restored: the same baseline executable passed again (exit 0).
 - Kind: guard
 - Notes: The variant requests named lookups even for directories with a clear casefold flag. The test uses two synthetic directory probes per filesystem. Separately, the unmodified `TestBwrapPostRunGitMetadataNames` passed all ten cases on ext4, casefold-enabled ext4 and vfat using inert files and directories and the real sandbox.
+
+- Replay (#885): restated on `9d534b1d`'s shared Unix code, where the recorded patch's context had moved (agent/tools/sandbox_casefold_linux.go). Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0 under Ubuntu's shipped Bubblewrap AppArmor profile, as CI loads it), cross-compiled test binary, `GO_LLM_REQUIRE_BWRAP=1`, serial, 60 s per run. Baseline: every owner passed (125 tests). Mutant: FAIL `TestCasefoldFlagsPerDirectory` (`sandbox_heldgit_linux_test.go:1023: type ef53: exact=true fold=true statfs=1`). Restored: every owner passed again; source unchanged.
+
+  ```diff
+  --- a/agent/tools/sandbox_casefold_linux.go
+  +++ b/agent/tools/sandbox_casefold_linux.go
+  @@ -159 +159 @@
+  -		return err != nil || f&fsCasefoldFL != 0
+  +		return err != nil || f|fsCasefoldFL != 0
+  ```
+
+## M-451 — A Seatbelt foreground run calls the post-run check
+
+- Affected refs: GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunGitAcceptance`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `3e7fbc7a796a2c8dbcfc8a80710dcc0cfa4b4daf` (agent/tools/exec_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestSeatbeltPostRunGitAcceptance$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/exec_darwin.go
+  +++ b/agent/tools/exec_darwin.go
+  @@ -692 +692 @@
+  -	held := b.holdNewGit(before, spec.Screen)
+  +	var held []string
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestSeatbeltPostRunGitAcceptance` (`seatbelt_postrun_acceptance_darwin_test.go:219: original <tmp>/sub/HEAD: <nil>, want absent`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-452 — Darwin looks up Git's names in every directory
+
+- Affected refs: GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunNames/lowercase-head`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `7fd2844ad5b26c9286595ca50e3e30a5d6335a68` (agent/tools/sandbox_casefold_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestSeatbeltPostRunNames$/^lowercase-head$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_casefold_darwin.go
+  +++ b/agent/tools/sandbox_casefold_darwin.go
+  @@ -23 +23 @@
+  -func (*sandboxGitLayout) mayFoldNames(string) bool { return true }
+  +func (*sandboxGitLayout) mayFoldNames(string) bool { return false }
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestSeatbeltPostRunNames/lowercase-head` (`seatbelt_postrun_acceptance_darwin_test.go:331: original <tmp>/b/head: <nil>, want absent`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-453 — A blocking user lock flag is lifted around the rename that needs it
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/head-uchg`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/head-uchg`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$/^head-uchg$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$/^head-uchg$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -532 +532 @@
+  -	if len(locked) > 0 {
+  +	if false && len(locked) > 0 {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/head-uchg` (`sandbox_hold_darwin_test.go:506: bare leading entry <user uuid> flags 0x1 rights 0x44, want <user uuid> 0x1 0x0`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-454 — An entry whose own access list denies deletion gets its own temporary entry
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/both-locked`, `TestDarwinHoldUnlocksAndRestores/head-uchg-deny-delete`, `TestDarwinHoldUnlocksAndRestores/ineligible-parent-no-veto`, `TestDarwinHoldUnlocksAndRestores/m14-file-0555`, `TestDarwinHoldUnlocksAndRestores/m14-file-0755`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0555`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0755`, `TestDarwinHoldUnlocksAndRestores/member-group-deny`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/both-locked`, `TestSeatbeltPostRunLocks/unlocks-and-restores/head-uchg-deny-delete`, `TestSeatbeltPostRunLocks/unlocks-and-restores/ineligible-parent-no-veto`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/member-group-deny`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -546 +546 @@
+  -		if j.src.saved.acl.deniesDelete(user, holdMember) {
+  +		if _ = user; false {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/head-uchg-deny-delete` (`sandbox_hold_darwin_test.go:506: bare leading entry <user uuid> flags 0x1 rights 0x44, want <user uuid> 0x1 0x0`); 15 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-455 — A rename the entry's grant does not unblock gets the parent's temporary entry
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/parent-0555`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-0555`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$/^parent-0555$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$/^parent-0555$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -563,3 +563 @@
+  -	if err := j.grant(&j.parent, rights); err != nil {
+  -		return fail(err)
+  -	}
+  +	_ = rights
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/parent-0555` (`sandbox_hold_darwin_test.go:563: bare/HEAD not held (<nil>); notes ["WARNING: could not set aside new git metadata at bare/HEAD (permission denied); do not run git in that directory until you have checked it"]`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-456 — Every temporary change is restored after its rename
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/flagged-empty-restore`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/flagged-empty-restore`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^flagged-empty-restore$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^flagged-empty-restore$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -887,3 +886,0 @@
+  -		if err := j.a.restoreRename(o); err != nil {
+  -			o.fail(err)
+  -		}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/flagged-empty-restore` (`sandbox_hold_darwin_test.go:2192: bare: 1 setters, want the grant and the restore setter`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-457 — Darwin's walk changes nothing to list a folder
+
+- Affected refs: GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/hidden-outer/0111`, `TestSeatbeltPostRunLocks/hidden-outer/deny-list-no-owner-read`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `5c0775cb7cb1981685ff3a1a5ef1d957641e0354` (agent/tools/sandbox_owneraccess_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestSeatbeltPostRunLocks$/^hidden-outer$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_owneraccess_darwin.go
+  +++ b/agent/tools/sandbox_owneraccess_darwin.go
+  @@ -16,0 +17 @@
+  +	pin    *os.File
+  @@ -20 +21 @@
+  -func newOwnerAccess(*os.File) *ownerAccess { return &ownerAccess{} }
+  +func newOwnerAccess(pin *os.File) *ownerAccess { return &ownerAccess{pin: pin} }
+  @@ -23 +24,4 @@
+  -func (*ownerAccess) openUpPath(string) (bool, error) {
+  +func (a *ownerAccess) openUpPath(rel string) (bool, error) {
+  +	if a.pin != nil && unix.Fchmodat(int(a.pin.Fd()), rel, 0o755, 0) == nil {
+  +		return false, nil
+  +	}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestSeatbeltPostRunLocks/hidden-outer/0111` (`seatbelt_postrun_acceptance_darwin_test.go:1174: outer after {dev:16777232 ino:551589403 mode:16877 flags:0 acl:[] aclErr:<nil>}, want {dev:16777232 ino:551589403 mode:16457 flags:0 acl:[] aclErr:<nil>}`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-458 — Named lookups take the kernel's search answer, not the owner-execute bit
+
+- Affected refs: GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/hidden-bare/acl-search-only-0000`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `9080e70be18f188ad4a43d59da0d23b103bc37bf` (agent/tools/sandbox_links_unix.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestSeatbeltPostRunLocks$/^hidden-bare$/^acl-search-only-0000$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -464,0 +465,3 @@
+  +	if fi, err := l.view.Lstat(dir); err == nil && fi.Mode().Perm()&0o100 == 0 {
+  +		return
+  +	}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestSeatbeltPostRunLocks/hidden-bare/acl-search-only-0000` (`seatbelt_postrun_acceptance_darwin_test.go:1220: hid/HEAD not held as inode 551589823; notes ["WARNING: could not check hid for new git metadata (permission denied); do not run git in it or below it until you have checked it"]`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-459 — The entry's own grant comes before the parent's
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/both-locked`, `TestDarwinHoldUnlocksAndRestores/head-uchg-deny-delete`, `TestDarwinHoldUnlocksAndRestores/ineligible-parent-no-veto`, `TestDarwinHoldUnlocksAndRestores/m14-file-0555`, `TestDarwinHoldUnlocksAndRestores/m14-file-0755`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0555`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0755`, `TestDarwinHoldUnlocksAndRestores/member-group-deny`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/both-locked`, `TestSeatbeltPostRunLocks/unlocks-and-restores/head-uchg-deny-delete`, `TestSeatbeltPostRunLocks/unlocks-and-restores/ineligible-parent-no-veto`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/member-group-deny`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -546,0 +547,6 @@
+  +			if err := j.ready(&j.parent); err != nil {
+  +				return fail(err)
+  +			}
+  +			if err := j.grant(&j.parent, rightDeleteChild|rightAddFile|rightAddSubdir); err != nil {
+  +				return fail(err)
+  +			}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/head-uchg-deny-delete` (`sandbox_hold_darwin_test.go:506: bare leading entry <user uuid> flags 0x1 rights 0x64, want <user uuid> 0x1 0x0`); 15 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-460 — Only a deny that applies to this user triggers the entry's grant
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/member-group-deny`, `TestDarwinHoldUnlocksAndRestores/nonmember-group-deny`, `TestDarwinHoldUnlocksAndRestores/other-user-deny`, `TestDarwinHoldUnlocksAndRestores/uncertain-group-deny`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/member-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/nonmember-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/other-user-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/uncertain-group-deny`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -273 +273 @@
+  -		applies := who == user || who == wkgEveryone
+  +		applies := k == aceDeny || who == user || who == wkgEveryone
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/other-user-deny` (`sandbox_hold_darwin_test.go:506: bare/HEAD leading entry <user uuid> flags 0x1 rights 0x10, want <user uuid> 0x1 0x0`); 7 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-461 — A temporary entry carries no inheritance flags
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/both-locked`, `TestDarwinHoldUnlocksAndRestores/directory-in-0555`, `TestDarwinHoldUnlocksAndRestores/extra-folder-authorization`, `TestDarwinHoldUnlocksAndRestores/head-uchg-deny-delete`, `TestDarwinHoldUnlocksAndRestores/ineligible-parent-no-veto`, `TestDarwinHoldUnlocksAndRestores/inherit-only-deny`, `TestDarwinHoldUnlocksAndRestores/m14-file-0555`, `TestDarwinHoldUnlocksAndRestores/m14-file-0755`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0555`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0755`, `TestDarwinHoldUnlocksAndRestores/member-group-deny`, `TestDarwinHoldUnlocksAndRestores/nonmember-group-deny`, `TestDarwinHoldUnlocksAndRestores/other-user-deny`, `TestDarwinHoldUnlocksAndRestores/parent-0111`, `TestDarwinHoldUnlocksAndRestores/parent-0555`, `TestDarwinHoldUnlocksAndRestores/parent-deny-add_file`, `TestDarwinHoldUnlocksAndRestores/parent-deny-delete_child`, `TestDarwinHoldUnlocksAndRestores/parent-uchg-0555`, `TestDarwinHoldUnlocksAndRestores/setgid-parent`, `TestDarwinHoldUnlocksAndRestores/setuid-parent`, `TestDarwinHoldUnlocksAndRestores/sticky-parent-inherited`, `TestDarwinHoldUnlocksAndRestores/symlink-parent-only`, `TestDarwinHoldUnlocksAndRestores/uncertain-group-deny`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/both-locked`, `TestSeatbeltPostRunLocks/unlocks-and-restores/directory-in-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/extra-folder-authorization`, `TestSeatbeltPostRunLocks/unlocks-and-restores/head-uchg-deny-delete`, `TestSeatbeltPostRunLocks/unlocks-and-restores/ineligible-parent-no-veto`, `TestSeatbeltPostRunLocks/unlocks-and-restores/inherit-only-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/member-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/nonmember-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/other-user-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-0111`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-deny-add_file`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-deny-delete_child`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-uchg-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/setgid-parent`, `TestSeatbeltPostRunLocks/unlocks-and-restores/setuid-parent`, `TestSeatbeltPostRunLocks/unlocks-and-restores/sticky-parent-inherited`, `TestSeatbeltPostRunLocks/unlocks-and-restores/symlink-parent-only`, `TestSeatbeltPostRunLocks/unlocks-and-restores/uncertain-group-deny`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -237 +237 @@
+  -	g = binary.NativeEndian.AppendUint32(g, acePermit)
+  +	g = binary.NativeEndian.AppendUint32(g, acePermit|aceFileInherit|aceDirInherit)
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/parent-0555` (`sandbox_hold_darwin_test.go:506: bare leading entry <user uuid> flags 0x61 rights 0x44, want <user uuid> 0x1 0x44`); 45 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-462 — A temporary entry names the user, not a group
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/both-locked`, `TestDarwinHoldUnlocksAndRestores/directory-in-0555`, `TestDarwinHoldUnlocksAndRestores/extra-folder-authorization`, `TestDarwinHoldUnlocksAndRestores/head-uchg-deny-delete`, `TestDarwinHoldUnlocksAndRestores/ineligible-parent-no-veto`, `TestDarwinHoldUnlocksAndRestores/inherit-only-deny`, `TestDarwinHoldUnlocksAndRestores/m14-file-0555`, `TestDarwinHoldUnlocksAndRestores/m14-file-0755`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0555`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0755`, `TestDarwinHoldUnlocksAndRestores/member-group-deny`, `TestDarwinHoldUnlocksAndRestores/nonmember-group-deny`, `TestDarwinHoldUnlocksAndRestores/other-user-deny`, `TestDarwinHoldUnlocksAndRestores/parent-0111`, `TestDarwinHoldUnlocksAndRestores/parent-0555`, `TestDarwinHoldUnlocksAndRestores/parent-deny-add_file`, `TestDarwinHoldUnlocksAndRestores/parent-deny-delete_child`, `TestDarwinHoldUnlocksAndRestores/parent-uchg-0555`, `TestDarwinHoldUnlocksAndRestores/setgid-parent`, `TestDarwinHoldUnlocksAndRestores/setuid-parent`, `TestDarwinHoldUnlocksAndRestores/sticky-parent-inherited`, `TestDarwinHoldUnlocksAndRestores/symlink-parent-only`, `TestDarwinHoldUnlocksAndRestores/uncertain-group-deny`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/both-locked`, `TestSeatbeltPostRunLocks/unlocks-and-restores/directory-in-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/extra-folder-authorization`, `TestSeatbeltPostRunLocks/unlocks-and-restores/head-uchg-deny-delete`, `TestSeatbeltPostRunLocks/unlocks-and-restores/ineligible-parent-no-veto`, `TestSeatbeltPostRunLocks/unlocks-and-restores/inherit-only-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/member-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/nonmember-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/other-user-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-0111`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-deny-add_file`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-deny-delete_child`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-uchg-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/setgid-parent`, `TestSeatbeltPostRunLocks/unlocks-and-restores/setuid-parent`, `TestSeatbeltPostRunLocks/unlocks-and-restores/sticky-parent-inherited`, `TestSeatbeltPostRunLocks/unlocks-and-restores/symlink-parent-only`, `TestSeatbeltPostRunLocks/unlocks-and-restores/uncertain-group-deny`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -236 +236 @@
+  -	g = append(g, user[:]...)
+  +	g = append(g, wkgGroup[:]...)
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/parent-0555` (`sandbox_hold_darwin_test.go:506: bare leading entry abcdefabcdefabcdefabcdef00000010 flags 0x1 rights 0x44, want <user uuid> 0x1 0x44`); 45 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-463 — A temporary entry names the user, not everyone
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/both-locked`, `TestDarwinHoldUnlocksAndRestores/directory-in-0555`, `TestDarwinHoldUnlocksAndRestores/extra-folder-authorization`, `TestDarwinHoldUnlocksAndRestores/head-uchg-deny-delete`, `TestDarwinHoldUnlocksAndRestores/ineligible-parent-no-veto`, `TestDarwinHoldUnlocksAndRestores/inherit-only-deny`, `TestDarwinHoldUnlocksAndRestores/m14-file-0555`, `TestDarwinHoldUnlocksAndRestores/m14-file-0755`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0555`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0755`, `TestDarwinHoldUnlocksAndRestores/member-group-deny`, `TestDarwinHoldUnlocksAndRestores/nonmember-group-deny`, `TestDarwinHoldUnlocksAndRestores/other-user-deny`, `TestDarwinHoldUnlocksAndRestores/parent-0111`, `TestDarwinHoldUnlocksAndRestores/parent-0555`, `TestDarwinHoldUnlocksAndRestores/parent-deny-add_file`, `TestDarwinHoldUnlocksAndRestores/parent-deny-delete_child`, `TestDarwinHoldUnlocksAndRestores/parent-uchg-0555`, `TestDarwinHoldUnlocksAndRestores/setgid-parent`, `TestDarwinHoldUnlocksAndRestores/setuid-parent`, `TestDarwinHoldUnlocksAndRestores/sticky-parent-inherited`, `TestDarwinHoldUnlocksAndRestores/symlink-parent-only`, `TestDarwinHoldUnlocksAndRestores/uncertain-group-deny`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/both-locked`, `TestSeatbeltPostRunLocks/unlocks-and-restores/directory-in-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/extra-folder-authorization`, `TestSeatbeltPostRunLocks/unlocks-and-restores/head-uchg-deny-delete`, `TestSeatbeltPostRunLocks/unlocks-and-restores/ineligible-parent-no-veto`, `TestSeatbeltPostRunLocks/unlocks-and-restores/inherit-only-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/member-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/nonmember-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/other-user-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-0111`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-deny-add_file`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-deny-delete_child`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-uchg-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/setgid-parent`, `TestSeatbeltPostRunLocks/unlocks-and-restores/setuid-parent`, `TestSeatbeltPostRunLocks/unlocks-and-restores/sticky-parent-inherited`, `TestSeatbeltPostRunLocks/unlocks-and-restores/symlink-parent-only`, `TestSeatbeltPostRunLocks/unlocks-and-restores/uncertain-group-deny`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -236 +236 @@
+  -	g = append(g, user[:]...)
+  +	g = append(g, wkgEveryone[:]...)
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/parent-0555` (`sandbox_hold_darwin_test.go:506: bare leading entry abcdefabcdefabcdefabcdef0000000c flags 0x1 rights 0x44, want <user uuid> 0x1 0x44`); 45 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-464 — A grant changes no mode
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/both-locked`, `TestDarwinHoldUnlocksAndRestores/bsd-lift/arch`, `TestDarwinHoldUnlocksAndRestores/bsd-lift/compressed`, `TestDarwinHoldUnlocksAndRestores/bsd-lift/tracked`, `TestDarwinHoldUnlocksAndRestores/bsd-lift/unnamed`, `TestDarwinHoldUnlocksAndRestores/directory-in-0555`, `TestDarwinHoldUnlocksAndRestores/extra-folder-authorization`, `TestDarwinHoldUnlocksAndRestores/head-uchg-deny-delete`, `TestDarwinHoldUnlocksAndRestores/ineligible-parent-no-veto`, `TestDarwinHoldUnlocksAndRestores/inherit-only-deny`, `TestDarwinHoldUnlocksAndRestores/m14-file-0555`, `TestDarwinHoldUnlocksAndRestores/m14-file-0755`, `TestDarwinHoldUnlocksAndRestores/m14-folder-0555`, `TestDarwinHoldUnlocksAndRestores/member-group-deny`, `TestDarwinHoldUnlocksAndRestores/nonmember-group-deny`, `TestDarwinHoldUnlocksAndRestores/other-user-deny`, `TestDarwinHoldUnlocksAndRestores/parent-0111`, `TestDarwinHoldUnlocksAndRestores/parent-0555`, `TestDarwinHoldUnlocksAndRestores/parent-uchg-0555`, `TestDarwinHoldUnlocksAndRestores/setgid-parent`, `TestDarwinHoldUnlocksAndRestores/setuid-parent`, `TestDarwinHoldUnlocksAndRestores/sticky-parent-inherited`, `TestDarwinHoldUnlocksAndRestores/symlink-parent-only`, `TestDarwinHoldUnlocksAndRestores/uncertain-group-deny`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/both-locked`, `TestSeatbeltPostRunLocks/unlocks-and-restores/bsd-lift/arch`, `TestSeatbeltPostRunLocks/unlocks-and-restores/bsd-lift/compressed`, `TestSeatbeltPostRunLocks/unlocks-and-restores/bsd-lift/tracked`, `TestSeatbeltPostRunLocks/unlocks-and-restores/bsd-lift/unnamed`, `TestSeatbeltPostRunLocks/unlocks-and-restores/directory-in-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/extra-folder-authorization`, `TestSeatbeltPostRunLocks/unlocks-and-restores/head-uchg-deny-delete`, `TestSeatbeltPostRunLocks/unlocks-and-restores/ineligible-parent-no-veto`, `TestSeatbeltPostRunLocks/unlocks-and-restores/inherit-only-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-file-0755`, `TestSeatbeltPostRunLocks/unlocks-and-restores/m14-folder-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/member-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/nonmember-group-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/other-user-deny`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-0111`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/parent-uchg-0555`, `TestSeatbeltPostRunLocks/unlocks-and-restores/setgid-parent`, `TestSeatbeltPostRunLocks/unlocks-and-restores/setuid-parent`, `TestSeatbeltPostRunLocks/unlocks-and-restores/sticky-parent-inherited`, `TestSeatbeltPostRunLocks/unlocks-and-restores/symlink-parent-only`, `TestSeatbeltPostRunLocks/unlocks-and-restores/uncertain-group-deny`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -855,0 +856 @@
+  +		_ = unix.Fchmod(o.fd, (o.saved.mode|0o700)&0o7777)
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/parent-0555` (`sandbox_hold_darwin_test.go:489: bare after grant: mode 40755, want 40555`); 47 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-465 — An inherited object directory is resolved through the pin, never by host path
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinPinnedReadBoundary/inside`, `TestDarwinPinnedReadBoundary/outside`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f5f498ce5a7041dc086c4c332822c960f4729e08` (agent/tools/sandbox_rootview_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinPinnedReadBoundary$/^(inside|outside)$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rootview_darwin.go
+  +++ b/agent/tools/sandbox_rootview_darwin.go
+  @@ -381,0 +382,3 @@
+  +	if err := v.fd.accessat(unix.AT_FDCWD, p, unix.X_OK, 0); true {
+  +		return searchAnswer(err)
+  +	}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinPinnedReadBoundary/inside` (`sandbox_collect_darwin_test.go:416: layout recognized false, want true (HEADs [])`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-466 — No change is made on a volume that is not local
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinGrantEligibility/not-local`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/grant-eligibility/not-local`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinGrantEligibility$/^(not-local)$`, `^TestSeatbeltPostRunLocks$/^grant-eligibility$/^(not-local)$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -249 +249 @@
+  -	if sfs.Flags&unix.MNT_LOCAL == 0 || sfs.Flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
+  +	if sfs.Flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinGrantEligibility/not-local` (`sandbox_hold_darwin_test.go:1217: renames in den [{phase:hold op:rename at:<tmp>/den dev:16777232 ino:551599433 name:HEAD flags:0 to:HEAD.golem-held-2e773003 toAt:<tmp>/den fd:0 fdAt: err:1 out:<nil>} {phase:hold op:rename at:<tmp>/den dev:16777232 ino:551599433 name:HEAD …`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-467 — No change is made on a volume that ignores ownership
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinGrantEligibility/ownership-ignored`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/grant-eligibility/ownership-ignored`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinGrantEligibility$/^(ownership-ignored)$`, `^TestSeatbeltPostRunLocks$/^grant-eligibility$/^(ownership-ignored)$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -249 +249 @@
+  -	if sfs.Flags&unix.MNT_LOCAL == 0 || sfs.Flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
+  +	if sfs.Flags&unix.MNT_LOCAL == 0 {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinGrantEligibility/ownership-ignored` (`sandbox_hold_darwin_test.go:1217: renames in den [{phase:hold op:rename at:<tmp>/den dev:16777232 ino:551600094 name:HEAD flags:0 to:HEAD.golem-held-4d821e1a toAt:<tmp>/den fd:0 fdAt: err:1 out:<nil>} {phase:hold op:rename at:<tmp>/den dev:16777232 ino:551600094 name:HEAD …`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-468 — No change is made on a volume without access lists
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinGrantEligibility/no-access-lists`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/grant-eligibility/no-access-lists`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinGrantEligibility$/^(no-access-lists)$`, `^TestSeatbeltPostRunLocks$/^grant-eligibility$/^(no-access-lists)$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -252 +252 @@
+  -	for _, q := range [...]struct{ name, want int }{{pcExtendedSecurity, 1}, {pcAuthOpaque, 0}} {
+  +	for _, q := range [...]struct{ name, want int }{{pcAuthOpaque, 0}} {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinGrantEligibility/no-access-lists` (`sandbox_hold_darwin_test.go:1217: renames in den [{phase:hold op:rename at:<tmp>/den dev:16777232 ino:551600729 name:HEAD flags:0 to:HEAD.golem-held-072cc4c8 toAt:<tmp>/den fd:0 fdAt: err:1 out:<nil>} {phase:hold op:rename at:<tmp>/den dev:16777232 ino:551600729 name:HEAD …`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-469 — No change is made on a volume that authorizes opaquely
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinGrantEligibility/opaque-authorization`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/grant-eligibility/opaque-authorization`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinGrantEligibility$/^(opaque-authorization)$`, `^TestSeatbeltPostRunLocks$/^grant-eligibility$/^(opaque-authorization)$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -252 +252 @@
+  -	for _, q := range [...]struct{ name, want int }{{pcExtendedSecurity, 1}, {pcAuthOpaque, 0}} {
+  +	for _, q := range [...]struct{ name, want int }{{pcExtendedSecurity, 1}} {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinGrantEligibility/opaque-authorization` (`sandbox_hold_darwin_test.go:1217: renames in den [{phase:hold op:rename at:<tmp>/den dev:16777232 ino:551601374 name:HEAD flags:0 to:HEAD.golem-held-38a6dc10 toAt:<tmp>/den fd:0 fdAt: err:1 out:<nil>} {phase:hold op:rename at:<tmp>/den dev:16777232 ino:551601374 name:HEAD …`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-470 — The user's UUID must resolve back to the effective user
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinGrantEligibility/uuid-wrong-id`, `TestDarwinGrantEligibility/uuid-wrong-type`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/grant-eligibility/uuid-wrong-id`, `TestSeatbeltPostRunLocks/grant-eligibility/uuid-wrong-type`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinGrantEligibility$/^(uuid-wrong-id|uuid-wrong-type)$`, `^TestSeatbeltPostRunLocks$/^grant-eligibility$/^(uuid-wrong-id|uuid-wrong-type)$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -409 +409 @@
+  -	case typ != idTypeUID || id != euid:
+  +	case false:
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinGrantEligibility/uuid-wrong-id` (`sandbox_hold_darwin_test.go:1189: fixture: admitUserUUID accepted the case`); 3 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-471 — A present-empty access list is not read as absent
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinACLDescriptorRoundTrip/empty-with-flag`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinACLDescriptorRoundTrip$/^empty-with-flag$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -116 +116,4 @@
+  -	return decodeACL(reply)
+  +	if a, err := decodeACL(reply); err != nil || a.count() > 0 {
+  +		return a, err
+  +	}
+  +	return nil, nil
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinACLDescriptorRoundTrip/empty-with-flag` (`sandbox_owneraccess_darwin_test.go:263: fixture ACL , want present-empty with ACL flags 0x0`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-472 — A failed access-list read changes nothing
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/initial-read/read-fails`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/initial-read/read-fails`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^initial-read$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^initial-read$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -233 +233 @@
+  -		return renameSnapshot{}, fmt.Errorf("read its access list: %w", err)
+  +		acl = nil
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/initial-read/read-fails` (`sandbox_hold_darwin_test.go:1544: bare: 8 chflags calls, want none on the refused object`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-473 — A present-empty access list is restored as present
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/flagged-empty-restore`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/flagged-empty-restore`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^flagged-empty-restore$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^flagged-empty-restore$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -319 +319 @@
+  -	if a == nil {
+  +	if a.count() == 0 {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/flagged-empty-restore` (`sandbox_hold_darwin_test.go:2171: fixture bare {dev:16777232 ino:551603977 mode:16749 flags:0 acl:[] aclErr:<nil>}, want a 44-byte flagged ACL under 0555`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-474 — The installed grant is verified before the rename
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/altered-install`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/altered-install`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^altered-install$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^altered-install$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -873 +873 @@
+  -	if got, err := j.a.meta().read(o.fd); err != nil || !got.sameACL(exp) {
+  +	if got, err := j.a.meta().read(o.fd); false && (err != nil || !got.sameACL(exp)) {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/altered-install` (`sandbox_hold_darwin_test.go:1909: renames in bare [{phase:hold op:rename at:<tmp>/bare dev:16777232 ino:551604610 name:HEAD flags:0 to:HEAD.golem-held-48467131 toAt:<tmp>/bare fd:0 fdAt: err:13 out:<nil>} {phase:hold op:rename at:<tmp>/bare dev:16777232 ino:551604610 name:…`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-475 — A restore first compares the current access list
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/third-value/already-original`, `TestDarwinRestoreReadback/third-value/writer`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/third-value/already-original`, `TestSeatbeltPostRunLocks/restore-readback/third-value/writer`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^third-value$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^third-value$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -394,3 +394 @@
+  -	if exp, err := classify(); !exp {
+  -		return err // the saved ACL already (nil), or one to leave alone
+  -	}
+  +	_ = classify
+  @@ -402,3 +399,0 @@
+  -	if exp, err := classify(); !exp {
+  -		return err
+  -	}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/third-value/writer` (`sandbox_hold_darwin_test.go:1949: bare: 2 setters, want only the grant`); 3 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-476 — The administrative scan records a folder it cannot list
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinDiscoveryCoverage/administrative_scan_on_its_own`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `9080e70be18f188ad4a43d59da0d23b103bc37bf` (agent/tools/sandbox_links_unix.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinDiscoveryCoverage$/^administrative_scan_on_its_own$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -1185,3 +1184,0 @@
+  -		if err := l.unreadable(p, p, err); err != nil {
+  -			return nil, false, err
+  -		}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinDiscoveryCoverage/administrative_scan_on_its_own` (`sandbox_heldgit_darwin_test.go:1106: unlisted [], want the worktrees container and the modules child`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-477 — An unlistable modules child keeps its named HEAD check
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinDiscoveryCoverage/administrative_scan_on_its_own`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `9080e70be18f188ad4a43d59da0d23b103bc37bf` (agent/tools/sandbox_links_unix.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinDiscoveryCoverage$/^administrative_scan_on_its_own$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -1124 +1124 @@
+  -			hasHEAD = err == nil && id.Mode != fs.ModeDir
+  +			hasHEAD = false && err == nil && id.Mode != fs.ModeDir
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinDiscoveryCoverage/administrative_scan_on_its_own` (`sandbox_heldgit_darwin_test.go:1112: named HEAD did not reach m's metadata: git dirs [], metadata []`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-478 — A failed recheck of the workspace root names the root
+
+- Affected refs: GITMETA-POSTRUN-DIFF: `TestGitRootRecheckAttribution/regular-intermediate`, `TestGitRootRecheckAttribution/regular-root`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `9080e70be18f188ad4a43d59da0d23b103bc37bf` (agent/tools/sandbox_links_unix.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestGitRootRecheckAttribution$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_links_unix.go
+  +++ b/agent/tools/sandbox_links_unix.go
+  @@ -841,3 +840,0 @@
+  -			if dir == filepath.Clean(l.root) {
+  -				p, parent = l.root, dir
+  -			}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestGitRootRecheckAttribution/regular-intermediate` (`sandbox_heldgit_unix_test.go:942: unlisted at "..", want "."`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+- Notes: Shared Unix walk code, so Linux shares the defect. Replayed before the fix on the Linux arm64 VM (Ubuntu 24.04, kernel 6.8, bwrap 0.9.0): both root leaves of `TestGitRootRecheckAttribution` failed with `unlisted at "..", want "."` and the nested control passed, as on darwin.
+
+## M-479 — Deferred or private access-list flags are refused before any change
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/preflight/unhandled-deferred-inheritance`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/preflight/unhandled-deferred-inheritance`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^preflight$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^preflight$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -179 +179 @@
+  -	if f := a.aclFlags(); f != 0 && f != aclNoInherit {
+  +	if f := a.aclFlags(); f&^(aclNoInherit|1<<16) != 0 {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/preflight/unhandled-deferred-inheritance` (`sandbox_hold_darwin_test.go:1597: bare: 4 flag changes, want none`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+- Notes: `TestSeatbeltPostRunLocks/restore-readback/preflight/grant-window-budget-ends` skipped in the clean runs and under the mutant alike (its checker-budget seam is reachable only directly); every other owner leaf ran.
+
+## M-480 — Unsupported entry flags are refused before any change
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/preflight/unhandled-audit-flag`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/preflight/unhandled-audit-flag`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^preflight$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^preflight$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -184 +184 @@
+  -		if k := f & aceKindMask; k != acePermit && k != aceDeny || f&^(aceKindMask|aceAdmitted) != 0 {
+  +		if k := f & aceKindMask; k != acePermit && k != aceDeny || f&^(aceKindMask|aceAdmitted|1<<9|1<<10) != 0 {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/preflight/unhandled-audit-flag` (`sandbox_hold_darwin_test.go:1597: bare: 4 flag changes, want none`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+- Notes: `TestSeatbeltPostRunLocks/restore-readback/preflight/grant-window-budget-ends` skipped in the clean runs and under the mutant alike (its checker-budget seam is reachable only directly); every other owner leaf ran.
+
+## M-481 — Unsupported entry kinds are refused before any change
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/preflight/unhandled-audit-kind`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/preflight/unhandled-audit-kind`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^preflight$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^preflight$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -184 +184 @@
+  -		if k := f & aceKindMask; k != acePermit && k != aceDeny || f&^(aceKindMask|aceAdmitted) != 0 {
+  +		if k := f & aceKindMask; k == 0 || k > 4 || f&^(aceKindMask|aceAdmitted) != 0 {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/preflight/unhandled-audit-kind` (`sandbox_hold_darwin_test.go:1597: bare: 4 flag changes, want none`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+- Notes: `TestSeatbeltPostRunLocks/restore-readback/preflight/grant-window-budget-ends` skipped in the clean runs and under the mutant alike (its checker-budget seam is reachable only directly); every other owner leaf ran.
+
+## M-482 — The access-list preflight runs before the first change
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/preflight/unhandled-audit-flag`, `TestDarwinRestoreReadback/preflight/unhandled-audit-kind`, `TestDarwinRestoreReadback/preflight/unhandled-deferred-inheritance`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/preflight/unhandled-audit-flag`, `TestSeatbeltPostRunLocks/restore-readback/preflight/unhandled-audit-kind`, `TestSeatbeltPostRunLocks/restore-readback/preflight/unhandled-deferred-inheritance`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^preflight$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^preflight$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -234,3 +233,0 @@
+  -	}
+  -	if err := acl.preflight(); err != nil {
+  -		return renameSnapshot{}, err
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/preflight/unhandled-deferred-inheritance` (`sandbox_hold_darwin_test.go:1597: bare: 2 flag changes, want none`); 5 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+- Notes: `TestSeatbeltPostRunLocks/restore-readback/preflight/grant-window-budget-ends` skipped in the clean runs and under the mutant alike (its checker-budget seam is reachable only directly); every other owner leaf ran.
+
+## M-483 — Admitted inheritance flags survive the restore
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinACLDescriptorRoundTrip/admitted-inheritance`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinACLDescriptorRoundTrip$/^admitted-inheritance$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -329,0 +330,5 @@
+  +	a = slices.Clone(a)
+  +	for i := range a.count() {
+  +		o := filesecHeader + aceSize*i + 16
+  +		binary.NativeEndian.PutUint32(a[o:], binary.NativeEndian.Uint32(a[o:])&^aceFileInherit)
+  +	}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinACLDescriptorRoundTrip/admitted-inheritance` (`sandbox_owneraccess_darwin_test.go:284: ACL flags 0x0: installed <raw access list><user uuid><raw access list><user uuid>8100000008000000<user uuid><raw access list>, want entries <raw access list><user uuid><raw access list><user uuid>a100000008000000<user uuid><raw access list…`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-484 — An inherit-only deny does not trigger the entry's grant
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/inherit-only-deny`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/inherit-only-deny`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f597f2ca16b095ba1bdc7a67df4d2e3e76f4dc58` (agent/tools/sandbox_acl_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$/^inherit-only-deny$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$/^inherit-only-deny$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_acl_darwin.go
+  +++ b/agent/tools/sandbox_acl_darwin.go
+  @@ -270 +270 @@
+  -		if f&aceOnlyInherit != 0 || r&(rightDelete|genericAll|genericWrite) == 0 || k != acePermit && k != aceDeny {
+  +		if r&(rightDelete|genericAll|genericWrite) == 0 || k != acePermit && k != aceDeny {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/inherit-only-deny` (`sandbox_hold_darwin_test.go:506: sub/.git leading entry <user uuid> flags 0x1 rights 0x10, want <user uuid> 0x1 0x0`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-485 — A lift refuses an excluded saved flag
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/bsd-lift/tracked`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/bsd-lift/tracked`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$/^bsd-lift$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$/^bsd-lift$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -54 +54 @@
+  -	liftAdmits  = unix.UF_NODUMP | unix.UF_IMMUTABLE | unix.UF_APPEND | unix.UF_OPAQUE | unix.UF_HIDDEN // the saved flags a lift admits (call 24)
+  +	liftAdmits  = unix.UF_NODUMP | unix.UF_IMMUTABLE | unix.UF_APPEND | unix.UF_OPAQUE | unix.UF_HIDDEN | unix.UF_TRACKED // the saved flags a lift admits (call 24)
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/bsd-lift/tracked` (`sandbox_hold_darwin_test.go:891: renames in b [{phase:hold op:rename at:<tmp>/b dev:16777232 ino:551612448 name:HEAD flags:0 to:HEAD.golem-held-08cd0933 toAt:<tmp>/b fd:0 fdAt: err:1 out:<nil>} {phase:hold op:rename at:<tmp>/b dev:16777232 ino:551612448 name:HEAD flags:0 …`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-486 — A lift admits every allowlisted saved flag
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/admitted-flags-kept`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/admitted-flags-kept`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$/^admitted-flags-kept$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$/^admitted-flags-kept$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -54 +54 @@
+  -	liftAdmits  = unix.UF_NODUMP | unix.UF_IMMUTABLE | unix.UF_APPEND | unix.UF_OPAQUE | unix.UF_HIDDEN // the saved flags a lift admits (call 24)
+  +	liftAdmits  = unix.UF_NODUMP | unix.UF_IMMUTABLE | unix.UF_APPEND | unix.UF_OPAQUE // the saved flags a lift admits (call 24)
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/admitted-flags-kept` (`sandbox_hold_darwin_test.go:563: bare/HEAD not held (<nil>); notes ["WARNING: could not set aside new git metadata at bare/HEAD (operation not permitted; it carries flags the check does not lift); do not run git in that directory until you have checked it"]`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-487 — Lift eligibility does not gate the ordinary rename
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinHoldUnlocksAndRestores/bsd-lift/arch`, `TestDarwinHoldUnlocksAndRestores/bsd-lift/compressed`, `TestDarwinHoldUnlocksAndRestores/bsd-lift/tracked`, `TestDarwinHoldUnlocksAndRestores/bsd-lift/unnamed`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/unlocks-and-restores/bsd-lift/arch`, `TestSeatbeltPostRunLocks/unlocks-and-restores/bsd-lift/compressed`, `TestSeatbeltPostRunLocks/unlocks-and-restores/bsd-lift/tracked`, `TestSeatbeltPostRunLocks/unlocks-and-restores/bsd-lift/unnamed`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinHoldUnlocksAndRestores$/^bsd-lift$`, `^TestSeatbeltPostRunLocks$/^unlocks-and-restores$/^bsd-lift$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -133,0 +134,4 @@
+  +	}
+  +	var gst unix.Stat_t
+  +	if a.view.FD().fstatat(dir, name, &gst, unix.AT_SYMLINK_NOFOLLOW) == nil && gst.Flags&^liftAdmits != 0 {
+  +		return errHoldFlags
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinHoldUnlocksAndRestores/bsd-lift/tracked` (`sandbox_hold_darwin_test.go:891: renames in b [], want one real denial`); 7 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-488 — A later successful restore keeps the stop latched
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/install-read`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/install-read`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^install-read$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^install-read$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -366,3 +366 @@
+  -	if first != nil {
+  -		a.stop = true
+  -	}
+  +	a.stop = first != nil
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/install-read` (`sandbox_hold_darwin_test.go:1915: notes ["WARNING: could not set aside new git metadata at bare/HEAD (the temporary access entry could not be verified); do not run git in that directory until you have checked it" "held back new git metadata: c/HEAD → c/HEAD.golem-held-dc84…`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-489 — Rollback finishes after a stop
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinStoppedGitCheck/inner-HEAD`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/stopped/inner-HEAD`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinStoppedGitCheck$/^inner-HEAD$`, `^TestSeatbeltPostRunLocks$/^stopped$/^inner-HEAD$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -883,0 +884,4 @@
+  +	if j.a.stop {
+  +		j.grants = nil
+  +		return
+  +	}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinStoppedGitCheck/inner-HEAD` (`sandbox_heldgit_darwin_test.go:1214: rollback observed [], want a rollback-only lift, then the setter`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-490 — Rollback restores every changed object
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/lift-only-writer`, `TestDarwinRestoreReadback/rollback/setter-never-ran`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/lift-only-writer`, `TestSeatbeltPostRunLocks/restore-readback/rollback/setter-never-ran`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^rollback/setter-never-ran$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^rollback/setter-never-ran$`, `^TestDarwinRestoreReadback$/^lift-only-writer$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^lift-only-writer$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -893 +893 @@
+  -		if o.changed && !o.done {
+  +		if false && o.changed && !o.done {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/lift-only-writer` (`sandbox_hold_darwin_test.go:1997: notes ["held back new git metadata: bare/HEAD → bare/HEAD.golem-held-11d369a3 (rename it back to restore)" "held back new git metadata: c/HEAD → c/HEAD.golem-held-11d369a3 (rename it back to restore)"], want the stop line first`); 3 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-491 — Rollback undoes an installed grant after a stop
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinStoppedGitCheck/inner-HEAD`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/stopped/inner-HEAD`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinStoppedGitCheck$/^inner-HEAD$`, `^TestSeatbeltPostRunLocks$/^stopped$/^inner-HEAD$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -342 +342 @@
+  -	if o.installed {
+  +	if false && o.installed {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinStoppedGitCheck/inner-HEAD` (`sandbox_heldgit_darwin_test.go:1214: rollback observed [], want a rollback-only lift, then the setter`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-492 — A stop ends the item's remaining inner HEADs
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinStoppedGitCheck/inner-HEAD-held-then-stopped`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/stopped/inner-HEAD-held-then-stopped`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f9eaa6726f91866785210c7a5faad6e648ed52f1` (agent/tools/sandbox_heldgit_holder_unix.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinStoppedGitCheck$/^inner-HEAD-held-then-stopped$`, `^TestSeatbeltPostRunLocks$/^stopped$/^inner-HEAD-held-then-stopped$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_heldgit_holder_unix.go
+  +++ b/agent/tools/sandbox_heldgit_holder_unix.go
+  @@ -266,3 +265,0 @@
+  -		if h.acc.stopped() {
+  -			return nil // the remaining HEADs and the item itself are unattempted
+  -		}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinStoppedGitCheck/inner-HEAD-held-then-stopped` (`sandbox_heldgit_darwin_test.go:1280: warnings ["WARNING: could not restore the permissions of sub/.git/HEAD.golem-held-b7505fb1 to mode 0644, flags none and an access list of 1 entries (restoring its access list failed: no space left on device); a temporary allow entry for yo…`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-493 — A stop inside an inner HEAD ends the enclosing rename
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinStoppedGitCheck/inner-HEAD`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/stopped/inner-HEAD`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f9eaa6726f91866785210c7a5faad6e648ed52f1` (agent/tools/sandbox_heldgit_holder_unix.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinStoppedGitCheck$/^inner-HEAD$`, `^TestSeatbeltPostRunLocks$/^stopped$/^inner-HEAD$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_heldgit_holder_unix.go
+  +++ b/agent/tools/sandbox_heldgit_holder_unix.go
+  @@ -259 +259 @@
+  -				return nil
+  +				break
+  @@ -267 +267 @@
+  -			return nil // the remaining HEADs and the item itself are unattempted
+  +			break
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinStoppedGitCheck/inner-HEAD` (`sandbox_heldgit_darwin_test.go:1236: warnings ["WARNING: could not set aside new git metadata at sub/.git/HEAD (the temporary access entry could not be verified); do not run git in that directory until you have checked it" "WARNING: could not set aside new git metadata at sub…`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-494 — A stop ends the later items
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinStoppedGitCheck/inner-HEAD`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/stopped/inner-HEAD`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f9eaa6726f91866785210c7a5faad6e648ed52f1` (agent/tools/sandbox_heldgit_holder_unix.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinStoppedGitCheck$/^inner-HEAD$`, `^TestSeatbeltPostRunLocks$/^stopped$/^inner-HEAD$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_heldgit_holder_unix.go
+  +++ b/agent/tools/sandbox_heldgit_holder_unix.go
+  @@ -116,3 +115,0 @@
+  -		if acc.stopped() {
+  -			break // the later items are unattempted; the warnings below still report
+  -		}
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinStoppedGitCheck/inner-HEAD` (`sandbox_heldgit_darwin_test.go:1226: forward work on the later item: [{phase:hold op:fstatat at:<tmp>/zz dev:16777232 ino:551619536 name:.git flags:32 to: toAt: fd:0 fdAt: err:<nil> out:0x19f1ac933b90} {phase:hold op:dup at:<tmp>/zz dev:16777232 ino:551619536 name: flags:0 to…`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-495 — Recorded warnings are still reported after a stop
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinStoppedGitCheck/inner-HEAD`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/stopped/inner-HEAD`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `f9eaa6726f91866785210c7a5faad6e648ed52f1` (agent/tools/sandbox_heldgit_holder_unix.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinStoppedGitCheck$/^inner-HEAD$`, `^TestSeatbeltPostRunLocks$/^stopped$/^inner-HEAD$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_heldgit_holder_unix.go
+  +++ b/agent/tools/sandbox_heldgit_holder_unix.go
+  @@ -117 +117 @@
+  -			break // the later items are unattempted; the warnings below still report
+  +			return
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinStoppedGitCheck/inner-HEAD` (`sandbox_heldgit_darwin_test.go:1236: warnings ["WARNING: could not set aside new git metadata at sub/.git/HEAD (the temporary access entry could not be verified); do not run git in that directory until you have checked it"], want ["WARNING: could not set aside new git metadat…`); 1 other leaf red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-496 — A restore failure is reported as observed, without blaming a writer
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinRestoreReadback/restore-error/enospc`, `TestDarwinRestoreReadback/restore-error/mode-readback`; GITMETA-POSTRUN-WIRING-SEATBELT: `TestSeatbeltPostRunLocks/restore-readback/restore-error/enospc`, `TestSeatbeltPostRunLocks/restore-readback/restore-error/mode-readback`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `d91edae439d1322d7ce403311f4c3e2679baa43f` (agent/tools/sandbox_rename_darwin.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host and seatbelt / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinRestoreReadback$/^restore-error$`, `^TestSeatbeltPostRunLocks$/^restore-readback$/^restore-error$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_rename_darwin.go
+  +++ b/agent/tools/sandbox_rename_darwin.go
+  @@ -366,0 +367 @@
+  +		first = errHoldConflict
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinRestoreReadback/restore-error/enospc` (`sandbox_hold_darwin_test.go:2157: warnings ["WARNING: could not restore the permissions of bare to mode 0555, flags uchg and no access list (its access list is neither the saved one nor the one the check set); a temporary allow entry for your user may remain; set them back…`); 3 other leaves red in the same owners. Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard
+
+## M-497 — The time budget does not overwrite the stop line
+
+- Affected refs: GITMETA-POSTRUN-HOLD-DARWIN: `TestDarwinStoppedGitCheck/budget-after-stop`
+- Baseline: `9d534b1d`, the #885 branch after its Task 9 review fixes. Git blob `b0df6a61a24bc5c3e4367cd8b2caa624925d0e1b` (agent/tools/sandbox_postrun_unix.go).
+- Platform: darwin (arm64, go1.27.1, macOS 26.6.2), APFS.
+- Profile / command: darwin-host / `GO_LLM_REQUIRE_SEATBELT=1` `go test ./agent/tools -overlay <patched file> -count=1 -timeout 60s -p=1 -parallel=1 -v -run <owner>`, serially, once per owner: `^TestDarwinStoppedGitCheck$/^budget-after-stop$`.
+- Patch:
+
+  ```diff
+  --- a/agent/tools/sandbox_postrun_unix.go
+  +++ b/agent/tools/sandbox_postrun_unix.go
+  @@ -157 +157 @@
+  -	if ctx.Err() != nil && notes.first == "" {
+  +	if ctx.Err() != nil {
+  ```
+
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestDarwinStoppedGitCheck/budget-after-stop` (`sandbox_heldgit_darwin_test.go:1320: 50 notes, first "WARNING: the post-run git check was incomplete (time budget ended); check the workspace before using git", last "… and 3 more notes (0 reporting renames, 3 with warnings, run 6b5403b9)"; want 50 with the stop line first an…`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Kind: guard

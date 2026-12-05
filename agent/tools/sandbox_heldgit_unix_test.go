@@ -914,6 +914,7 @@ func TestFinalLayoutLookupErrors(t *testing.T) {
 // root is reported at the root itself, never at its parent, while a nested
 // failure still names the directory that holds it (call 21).
 func TestGitRootRecheckAttribution(t *testing.T) {
+	// containment: GITMETA-POSTRUN-DIFF
 	base := canonGitTempDir(t)
 	runIn(t, base, "touch file && mkdir ws && touch ws/file")
 	for _, c := range []struct {

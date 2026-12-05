@@ -780,6 +780,7 @@ func TestSeatbeltCheckContention(t *testing.T) {
 // observation, with the new HEAD held as the same inode. The command records
 // HEAD's inode in a file of its own.
 func TestSeatbeltVerifierChecks(t *testing.T) {
+	// containment: GITMETA-POSTRUN-WIRING-SEATBELT
 	requireSeatbeltCapability(t)
 	argv := []string{"/bin/sh", "-c", "mkdir -p bare/objects bare/refs && " + validHEADBody + " > bare/HEAD && ls -i bare/HEAD > ino"}
 	heldInode := func(t *testing.T, root string, notes []string) {

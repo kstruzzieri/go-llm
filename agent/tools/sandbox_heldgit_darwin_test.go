@@ -458,6 +458,7 @@ func setSelector(v *pinRootView, n int, err error, s *selector) {
 // recognized by the pinned root's own name, ignoring ASCII case only where
 // the volume folds, and an unanswered case rule stays local to that slot.
 func TestDarwinAdministrativeRoot(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	repo := "mkdir -p objects refs && " + validHEADBody + " > HEAD"
 	t.Run("folding-apfs", func(t *testing.T) {
 		root := filepath.Join(foldingWorkspace(t), ".GIT")
@@ -635,6 +636,7 @@ func TestDarwinAdministrativeRoot(t *testing.T) {
 // case-sensitive APFS the variants stay distinct while the literal names are
 // still found.
 func TestDarwinGitLookups(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	const kelvin, longS = "K", "ſ"
 	base := "mkdir -p r/.git/objects r/.git/refs && " + validHEADBody + " > r/.git/HEAD"
 	change := "echo '[core]' > r/.git/CONFIG && " + // an individual config
@@ -680,6 +682,7 @@ func TestDarwinGitLookups(t *testing.T) {
 // through the pin when a proven spelling of the workspace prefixes it, and is
 // otherwise left unknown with a screened reason, without any host lookup.
 func TestDarwinObjectDirectory(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	base := foldingWorkspace(t)
 	parent := filepath.Join(base, "Anc", "p") // Anc: the third spelling's case variant
 	root := filepath.Join(parent, "ws")
@@ -849,6 +852,7 @@ func TestDarwinObjectDirectory(t *testing.T) {
 // so a host rewrite of config in an unchanged .git is new and held alone,
 // with the new contents.
 func TestDarwinProtectedReplacement(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	root := canonGitTempDir(t)
 	writeGitFixture(t, root)
 	before, err := inspectSandboxWorkspace(root)
@@ -945,6 +949,7 @@ func requireEligibleMount(t *testing.T, root, mnt string) {
 // spelled under the workspace, on a volume that is local and honors
 // ownership.
 func TestDarwinWalkMount(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	t.Run("eligible-nested-mount", func(t *testing.T) {
 		root := canonGitTempDir(t)
 		mnt := apfsVolume(t, root, false)
@@ -1001,6 +1006,7 @@ func TestDarwinWalkMount(t *testing.T) {
 // reported, its siblings still walked, and the administrative scan, run on
 // its own, keeps both its coverage warnings and what a named lookup reaches.
 func TestDarwinDiscoveryCoverage(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -1123,6 +1129,7 @@ func TestDarwinDiscoveryCoverage(t *testing.T) {
 // attempted; the workspace WARNING takes the first slot, whatever ends the
 // budget after it.
 func TestDarwinStoppedGitCheck(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	denyDelete := func(p string) string { return `chmod +a "$(id -un) deny delete" ` + p }
 	// verifyFails makes the read that verifies the first grant on the
 	// descriptor at p fail once, then runs then.
@@ -1280,7 +1287,7 @@ func TestDarwinStoppedGitCheck(t *testing.T) {
 			t.Errorf("warnings %q, want %q", w, want)
 		}
 	})
-	t.Run("budget-after-stop-at-HEAD", func(t *testing.T) {
+	runDirect(t, "budget-after-stop-at-HEAD", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
 		l := newLockedRun(t, bareRepo("z")+" && chmod 0555 z")
@@ -1294,7 +1301,7 @@ func TestDarwinStoppedGitCheck(t *testing.T) {
 			t.Errorf("notes %q, want %q: the HEAD's own WARNING, none for the item", notes, want)
 		}
 	})
-	t.Run("budget-after-stop", func(t *testing.T) {
+	runDirect(t, "budget-after-stop", func(t *testing.T) {
 		var b strings.Builder
 		for i := range heldNotesMax {
 			b.WriteString(bareRepo("a"+strconv.Itoa(100+i)) + " && ")

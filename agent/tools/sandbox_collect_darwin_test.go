@@ -42,6 +42,7 @@ func (v *failRootID) LookupID(p string) (gitEntryID, error) {
 // is recorded with the path its descriptor resolves to, and nothing resolves
 // outside the workspace.
 func TestDarwinPinnedReadBoundary(t *testing.T) {
+	// containment: GITMETA-POSTRUN-HOLD-DARWIN
 	t.Run("baseline-required", func(t *testing.T) {
 		root := canonGitTempDir(t)
 		writeGitFixture(t, root)
