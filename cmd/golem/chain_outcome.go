@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	"github.com/kstruzzieri/go-llm/config"
@@ -93,6 +94,7 @@ type chainOutcome struct {
 	roles              []string // the traversal roles that named the selector
 	cause              outcomeCause
 	lookup             lookupDetail
+	check              provider.ToolCallEvidence // an inconclusive check's stored reason and cooldown
 }
 
 // settled reports whether o is a check that passed or a diagnosis an entry
@@ -273,6 +275,9 @@ type repairFacts struct {
 	// -probe-all can help (repairRun).
 	readsSaved        bool
 	probeAllElsewhere []string
+	// now is the display clock an inconclusive check's cooldown is judged
+	// against; zero is time.Now() when the entry is drawn.
+	now time.Time
 }
 
 // repairRun is what a run or session adds to its repair facts beyond the
@@ -290,6 +295,14 @@ type repairRun struct {
 // fact": no roles, no endpoint, no override or flag, no key source, not
 // explicit, not in the agent chain. So a zero repairFacts renders, naming
 // nothing it cannot back.
+
+// clock is the display clock: rf.now, else the time it is drawn.
+func (rf repairFacts) clock() time.Time {
+	if rf.now.IsZero() {
+		return time.Now()
+	}
+	return rf.now
+}
 
 func (rf repairFacts) roles(o chainOutcome) []string {
 	if rf.rolesFor == nil {
@@ -675,7 +688,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 	case outcomeDeferred:
 		e.headline = parts(sel, " will be checked before golem first routes to it")
 	case outcomeInconclusive:
-		e.headline, e.reason, e.fix = parts(sel, " is not confirmed to call tools"), parts("The tool-call check was inconclusive."), declareFix(o, rf)
+		e.headline, e.reason, e.fix = parts(sel, " is not confirmed to call tools"), inconclusiveReason(o.check, rf.clock()), declareFix(o, rf)
 	case outcomeNotChecked:
 		e.headline, e.reason, e.fix = parts(sel, " was not checked"), parts(automaticChecksUsedUpSentence), declareFix(o, rf)
 	case outcomeNotDeclared:
@@ -941,8 +954,9 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 
 // outcomeChainLine is one -v line of a startup chain check: the entry's
 // position padded to 11 columns, its roles and selector (each cleaned; " · "
-// only when a role names it), then the outcome's short code.
-func outcomeChainLine(o chainOutcome) string {
+// only when a role names it), then the outcome's short code. An inconclusive
+// code adds its stored reason and, while it holds at now, its cooldown's end.
+func outcomeChainLine(o chainOutcome, now time.Time) string {
 	pos := "primary"
 	switch {
 	case o.position < 0:
@@ -958,9 +972,71 @@ func outcomeChainLine(o chainOutcome) string {
 	if len(roles) > 0 {
 		who = strings.Join(roles, ", ") + " · " + who
 	}
+	code := outcomeCode(o.cause)
+	if o.cause == outcomeInconclusive {
+		if words := inconclusiveWords(o.check); words != "" {
+			code += ": " + words
+		}
+		if at := cooldownAt(o.check.ExpiresAt, now); at != "" {
+			code += "; cooldown expires at " + at
+		}
+	}
 	// A position as wide as the column ("recommended", "fallback 10") still
 	// keeps one space before the name.
-	return "  " + pos + strings.Repeat(" ", max(1, 11-len(pos))) + who + "  " + outcomeCode(o.cause)
+	return "  " + pos + strings.Repeat(" ", max(1, 11-len(pos))) + who + "  " + code
+}
+
+// inconclusiveReason is an inconclusive entry's reason: the check's stored
+// reason when the provider knows it, then when its cooldown ends while it
+// holds at now.
+func inconclusiveReason(check provider.ToolCallEvidence, now time.Time) []textPart {
+	reason := parts("The tool-call check was inconclusive.")
+	if words := inconclusiveWords(check); words != "" {
+		reason = parts("The tool-call check was inconclusive: " + words + ".")
+	}
+	if at := cooldownAt(check.ExpiresAt, now); at != "" {
+		reason = append(reason, plain(" Its cooldown expires at "), keep(at), plain("."))
+	}
+	return reason
+}
+
+// inconclusiveWords says what an inconclusive check found, "" unless the
+// provider marked its stored reason known and golem has words for it.
+func inconclusiveWords(check provider.ToolCallEvidence) string {
+	if !check.Known {
+		return ""
+	}
+	switch check.Detail {
+	case fingerprint.DetailToolIgnored:
+		return "the model did not call the test tool"
+	case fingerprint.DetailToolNotCalled:
+		return "the model did not call the test tool on the retried request"
+	case fingerprint.DetailRequestRejected:
+		return "the server rejected both test requests"
+	case fingerprint.DetailCutOff:
+		return "the reply hit its length limit before a complete call"
+	case fingerprint.DetailToolCallInvalid:
+		return "the model's call did not match the check's rules"
+	case fingerprint.DetailCheckFailed:
+		return "the check request failed before it settled anything"
+	}
+	return ""
+}
+
+// cooldownAt is when a check's cooldown ends, in local time: "15:04" on now's
+// calendar day, "Jan 2 15:04" on another. It is "" when the cooldown has no
+// end or does not end after now. Both times are made local first, since a
+// stored time may be in another zone.
+func cooldownAt(expires, now time.Time) string {
+	if expires.IsZero() || !expires.After(now) {
+		return ""
+	}
+	e := expires.Local()
+	ey, em, ed := e.Date()
+	if ny, nm, nd := now.Local().Date(); ey == ny && em == nm && ed == nd {
+		return e.Format("15:04")
+	}
+	return e.Format("Jan 2 15:04")
 }
 
 // outcomeCode is a cause's short form for the -v chain listing.

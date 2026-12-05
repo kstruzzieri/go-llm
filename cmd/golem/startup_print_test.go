@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/provider"
@@ -1359,7 +1360,7 @@ func TestStartupViewHostileNames(t *testing.T) {
 		section := renderNeedsAttention(consoleStyle{false, 200}, outcomeEntries(groupOutcomes([]chainOutcome{o}, rf, false), callerStartup, rf), true, "")
 		sess := &replSession{selection: modelSelection{requested: role, requestedKind: selectorRole, chain: []string{"p/" + model}}}
 		for name, text := range map[string]string{
-			"section": section, "chain line": outcomeChainLine(o), "primary row": partsText(primaryParts(sess)),
+			"section": section, "chain line": outcomeChainLine(o, time.Time{}), "primary row": partsText(primaryParts(sess)),
 			"headless": renderHeadlessAttention(consoleStyle{false, 200}, outcomeEntries(groupOutcomes([]chainOutcome{o}, rf, false), callerStartup, rf), true),
 		} {
 			if !utf8.ValidString(text) || strings.Contains(text, "m\n") || strings.Contains(text, "r\nx") || !strings.Contains(text, `\n`) {

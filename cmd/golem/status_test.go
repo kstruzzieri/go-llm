@@ -1300,3 +1300,53 @@ func TestAttentionOrderCeilingSlot(t *testing.T) {
 		}
 	}
 }
+
+// /status after startup shows an inconclusive entry's stored reason and
+// cooldown from the selection's last check, with no registry lookup,
+// capability resolution or request. The first run checks a (both requests
+// rejected) and spends the allowance; the second holds a's cooldown and checks b.
+func TestStatusShowsStoredReasonNoLookups(t *testing.T) {
+	srv := newMCServer(t)
+	srv.ids = []string{"a", "b"}
+	srv.reply = rejectChecks("a")
+	e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "a", "b"))
+	if stderr, err := autoRun(t, e, nil, stopWhenReady); err == nil || errors.Is(err, errAutoReady) {
+		t.Fatalf("first run = %v; want the spent allowance to fail it\nstderr:\n%s", err, stderr)
+	}
+	var out string
+	stderr, err := autoRun(t, e, nil, func(sess *replSession) error {
+		var lookups, resolutions atomic.Int64
+		sess.selection.models = countingCaps{sess.selection.models, &lookups}
+		sess.selection.resolver = countingResolver{sess.selection.resolver, &resolutions}
+		key := provider.ModelKey{Provider: "lc", Model: "a"}
+		if _, err := sess.selection.models.Lookup(t.Context(), key); err != nil {
+			return err
+		}
+		if _, err := sess.selection.resolver.ResolveToolCall(t.Context(), key); err != nil {
+			return err
+		}
+		if lookups.Swap(0) == 0 || resolutions.Swap(0) == 0 {
+			return errors.New("control: a counter missed its call")
+		}
+		checks := srv.totalChecks()
+		var b strings.Builder
+		dispatchSlash(t.Context(), &b, sess, "/status")
+		out = b.String()
+		if n, m, c := lookups.Load(), resolutions.Load(), srv.totalChecks()-checks; n != 0 || m != 0 || c != 0 {
+			return fmt.Errorf("/status made %d lookups, %d resolutions and %d checks; want none", n, m, c)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("second run = %v\nstderr:\n%s", err, stderr)
+	}
+	at := `(?:[A-Z][a-z]{2} \d{1,2} )?\d{2}:\d{2}`
+	entry := regexp.MustCompile(`lc/a \(primary\) is not confirmed to call tools The tool-call check was inconclusive: the server rejected both test requests\. Its cooldown expires at ` + at + `\.`)
+	if !entry.MatchString(flat(attentionOf(out))) {
+		t.Errorf("/status entry lacks the stored reason and cooldown:\n%s", out)
+	}
+	line := regexp.MustCompile(`(?m)lc/a  inconclusive: the server rejected both test requests; cooldown expires at ` + at + `$`)
+	if !line.MatchString(statusBlock(out, "── details")) {
+		t.Errorf("/status chain line lacks the short reason:\n%s", out)
+	}
+}

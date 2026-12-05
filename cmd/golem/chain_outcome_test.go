@@ -1824,20 +1824,149 @@ func TestOutcomeChainLine(t *testing.T) {
 		{chainOutcome{chain: chainRecommend, key: k, position: -1, cause: outcomePassed}, "  recommended local/m  passed"},
 		{chainOutcome{selector: "local/m", key: k, position: 1, roles: []string{"a", "b"}, cause: outcomeNoToolCall}, "  fallback 1 a, b · local/m  no tool call"},
 	} {
-		if got := outcomeChainLine(tt.o); got != tt.want {
+		if got := outcomeChainLine(tt.o, time.Time{}); got != tt.want {
 			t.Errorf("outcomeChainLine(%+v) =\n%q\nwant\n%q", tt.o, got, tt.want)
 		}
 	}
 	// Every cause has a short code, and none is empty.
 	for c := outcomePassed; c <= outcomeNoCandidate; c++ {
-		line := outcomeChainLine(chainOutcome{selector: "local/m", key: k, position: 1, cause: c})
+		line := outcomeChainLine(chainOutcome{selector: "local/m", key: k, position: 1, cause: c}, time.Time{})
 		if code := strings.TrimPrefix(line, "  fallback 1 local/m  "); code == "" || code == line {
 			t.Errorf("cause %d has no short code: %q", c, line)
 		}
 	}
 	// Hostile role and model names stay on one escaped line.
 	hostile := chainOutcome{selector: "p/m", key: provider.ModelKey{Provider: "p\u202e", Model: "m\n\xff"}, position: 0, roles: []string{"r\x1b[2J"}, cause: outcomePassed}
-	if got := outcomeChainLine(hostile); strings.ContainsAny(got, "\n\x1b\u202e") || !utf8.ValidString(got) || !strings.Contains(got, `r\x1b[2J · p\u202e/m\n`+"\ufffd") {
+	if got := outcomeChainLine(hostile, time.Time{}); strings.ContainsAny(got, "\n\x1b\u202e") || !utf8.ValidString(got) || !strings.Contains(got, `r\x1b[2J · p\u202e/m\n`+"\ufffd") {
 		t.Errorf("hostile line = %q", got)
+	}
+}
+
+// evidenceResolver is a fakeToolResolver that also returns check evidence, as
+// *provider.ModelRegistry does (toolCallEvidenceResolver).
+type evidenceResolver struct {
+	*fakeToolResolver
+	checks map[provider.ModelKey]provider.ToolCallEvidence
+}
+
+func (f evidenceResolver) ResolveToolCallEvidence(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, provider.ToolCallEvidence, error) {
+	state, err := f.ResolveToolCall(ctx, key)
+	return state, f.checks[key], err
+}
+
+// An inconclusive check's evidence reaches its outcome on both call sites: a
+// chain entry and a recommendation candidate.
+func TestInconclusiveEvidenceReachesOutcomes(t *testing.T) {
+	key := provider.ModelKey{Provider: "p", Model: "m"}
+	check := provider.ToolCallEvidence{Detail: fingerprint.DetailCutOff, ExpiresAt: time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC), Known: true}
+	resolver := func() evidenceResolver {
+		return evidenceResolver{
+			fakeToolResolver: &fakeToolResolver{states: map[provider.ModelKey]fingerprint.CapProbeState{key: fingerprint.CapProbeInconclusive}},
+			checks:           map[provider.ModelKey]provider.ToolCallEvidence{key: check},
+		}
+	}
+	reg := fakeReg{byKey: map[provider.ModelKey]provider.Capability{key: provider.CapChat | provider.CapStream}}
+	_, chain, _ := preflightToolCapable(t.Context(), reg, chainRoute{chain: []string{"p/m"}, label: "agent"}, noEndpoints, resolver())
+	if len(chain) != 1 || chain[0].cause != outcomeInconclusive || chain[0].check != check {
+		t.Errorf("chain outcomes = %+v; want one inconclusive carrying %+v", chain, check)
+	}
+	rec := ocReg{calls: &[]string{}, rec: []provider.ModelKey{key}}
+	_, recommended, _ := preflightToolCapable(t.Context(), rec, chainRoute{label: "agent"}, noEndpoints, resolver())
+	if len(recommended) != 1 || recommended[0].cause != outcomeInconclusive || recommended[0].check != check {
+		t.Errorf("recommendation outcomes = %+v; want one inconclusive carrying %+v", recommended, check)
+	}
+}
+
+// inconclusiveAt is an inconclusive fallback outcome carrying check.
+func inconclusiveAt(check provider.ToolCallEvidence) chainOutcome {
+	return chainOutcome{selector: "local/m", key: provider.ModelKey{Provider: "local", Model: "m"}, position: 1, cause: outcomeInconclusive, check: check}
+}
+
+// Each stored reason has its words on the entry and the -v line; an unknown
+// or empty reason, or one the provider did not mark known, keeps today's
+// sentence and the bare code.
+func TestInconclusiveReasonWords(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.Local)
+	for _, tt := range []struct {
+		detail string
+		known  bool
+		words  string
+	}{
+		{fingerprint.DetailToolIgnored, true, "the model did not call the test tool"},
+		{fingerprint.DetailToolNotCalled, true, "the model did not call the test tool on the retried request"},
+		{fingerprint.DetailRequestRejected, true, "the server rejected both test requests"},
+		{fingerprint.DetailCutOff, true, "the reply hit its length limit before a complete call"},
+		{fingerprint.DetailToolCallInvalid, true, "the model's call did not match the check's rules"},
+		{fingerprint.DetailCheckFailed, true, "the check request failed before it settled anything"},
+		{"", false, ""},
+		{"other", false, ""},
+		{fingerprint.DetailRunRefused, false, ""},
+		{fingerprint.DetailCutOff, false, ""},
+		{"new_reason", true, ""},
+	} {
+		o := inconclusiveAt(provider.ToolCallEvidence{Detail: tt.detail, Known: tt.known})
+		reason, code := "The tool-call check was inconclusive.", "inconclusive"
+		if tt.words != "" {
+			reason, code = "The tool-call check was inconclusive: "+tt.words+".", "inconclusive: "+tt.words
+		}
+		if got := partsText(outcomeEntry([]chainOutcome{o}, callerStartup, repairFacts{now: now}).reason); got != reason {
+			t.Errorf("%q known %v: reason = %q; want %q", tt.detail, tt.known, got, reason)
+		}
+		if got, want := outcomeChainLine(o, now), "  fallback 1 local/m  "+code; got != want {
+			t.Errorf("%q known %v: -v line = %q; want %q", tt.detail, tt.known, got, want)
+		}
+	}
+}
+
+// The cooldown sentence names the expiry in local time, the date only when it
+// is not today's, and only while the cooldown holds at the display clock.
+// Expiries are given in UTC, so the local conversion is what is tested.
+func TestInconclusiveCooldownClock(t *testing.T) {
+	morning := time.Date(2026, 12, 5, 10, 0, 0, 0, time.Local)
+	lateNight := time.Date(2026, 12, 5, 23, 30, 0, 0, time.Local)
+	for _, tt := range []struct {
+		name       string
+		now        time.Time
+		expires    time.Time
+		at         string // "" for no sentence
+		dayChanged bool
+	}{
+		{"same day", morning, morning.Add(5 * time.Minute).UTC(), "10:05", false},
+		{"another day, one hour away", lateNight, lateNight.Add(time.Hour).UTC(), "Dec 6 00:30", true},
+		{"another day, 24 hours away", morning, morning.Add(24 * time.Hour).UTC(), "Dec 6 10:00", true},
+		{"expired", morning, morning.Add(-time.Minute).UTC(), "", false},
+		{"at the expiry", morning, morning.UTC(), "", false},
+		{"no expiry", morning, time.Time{}, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := cooldownAt(tt.expires, tt.now); got != tt.at {
+				t.Errorf("cooldownAt = %q; want %q", got, tt.at)
+			}
+			known := inconclusiveAt(provider.ToolCallEvidence{Detail: fingerprint.DetailRequestRejected, ExpiresAt: tt.expires, Known: true})
+			native := inconclusiveAt(provider.ToolCallEvidence{ExpiresAt: tt.expires})
+			reason := "The tool-call check was inconclusive: the server rejected both test requests."
+			line, nativeLine := "  fallback 1 local/m  inconclusive: the server rejected both test requests", "  fallback 1 local/m  inconclusive"
+			if tt.at != "" {
+				reason += " Its cooldown expires at " + tt.at + "."
+				line += "; cooldown expires at " + tt.at
+				nativeLine += "; cooldown expires at " + tt.at
+			}
+			if got := partsText(outcomeEntry([]chainOutcome{known}, callerStartup, repairFacts{now: tt.now}).reason); got != reason {
+				t.Errorf("reason = %q; want %q", got, reason)
+			}
+			if got := outcomeChainLine(known, tt.now); got != line {
+				t.Errorf("-v line = %q; want %q", got, line)
+			}
+			if got := outcomeChainLine(native, tt.now); got != nativeLine {
+				t.Errorf("native -v line = %q; want %q", got, nativeLine)
+			}
+		})
+	}
+	// The time is one field, so a narrow wrap never splits it.
+	known := inconclusiveAt(provider.ToolCallEvidence{Detail: fingerprint.DetailRequestRejected, ExpiresAt: lateNight.Add(time.Hour), Known: true})
+	for _, l := range wrapParts(outcomeEntry([]chainOutcome{known}, callerStartup, repairFacts{now: lateNight}).reason, 40, "", "") {
+		if strings.HasSuffix(l, "Dec") || strings.HasSuffix(l, "Dec 6") {
+			t.Errorf("the cooldown time split across lines at %q", l)
+		}
 	}
 }

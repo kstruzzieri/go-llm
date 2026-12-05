@@ -116,6 +116,23 @@ type toolCallResolver interface {
 	ResolveToolCall(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, error)
 }
 
+// toolCallEvidenceResolver is a toolCallResolver that also returns the stored
+// row behind a state, as *provider.ModelRegistry does.
+type toolCallEvidenceResolver interface {
+	ResolveToolCallEvidence(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, provider.ToolCallEvidence, error)
+}
+
+// resolveToolCall resolves key through resolver, with the check's evidence when
+// resolver can return it; otherwise it calls ResolveToolCall, so a resolver
+// with only that method sees the same calls as before.
+func resolveToolCall(ctx context.Context, resolver toolCallResolver, key provider.ModelKey) (fingerprint.CapProbeState, provider.ToolCallEvidence, error) {
+	if r, ok := resolver.(toolCallEvidenceResolver); ok {
+		return r.ResolveToolCallEvidence(ctx, key)
+	}
+	state, err := resolver.ResolveToolCall(ctx, key)
+	return state, provider.ToolCallEvidence{}, err
+}
+
 // remediationCaps is the exact models.json fix fragment surfaced in remediation
 // hints: the capability list a tool-capable model entry must declare.
 const remediationCaps = `"capabilities": ["chat","generate","stream","tool_call"]`
@@ -495,7 +512,7 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveE
 	for _, p := range profs {
 		o := base
 		o.key = p.Key
-		state, err := resolver.ResolveToolCall(ctx, p.Key)
+		state, check, err := resolveToolCall(ctx, resolver, p.Key)
 		if err == nil {
 			switch state {
 			case fingerprint.CapProbeYes:
@@ -504,7 +521,7 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveE
 			case fingerprint.CapProbeNo:
 				o.cause = outcomeNoToolCall
 			case fingerprint.CapProbeInconclusive:
-				o.cause = outcomeInconclusive
+				o.cause, o.check = outcomeInconclusive, check
 			default:
 				o.cause = outcomeNotDeclared
 			}
@@ -638,7 +655,7 @@ func classifyToolCapability(ctx context.Context, base chainOutcome, label string
 	if !allowProbe {
 		return entryResult{warning: fmt.Sprintf("%s %q: tool capability unknown; probed on first use", fallbackLabel(label), sel), outcomes: base.as(outcomeDeferred)}
 	}
-	state, err := resolver.ResolveToolCall(ctx, base.key)
+	state, check, err := resolveToolCall(ctx, resolver, base.key)
 	for _, r := range resolutionRefusals {
 		if errors.Is(err, r.err) {
 			return entryResult{warning: fmt.Sprintf("%s %q: tool capability unknown: %s", fallbackLabel(label), sel, r.reason), providerDependent: true, outcomes: base.as(r.cause)}
@@ -654,6 +671,7 @@ func classifyToolCapability(ctx context.Context, base chainOutcome, label string
 	case state == fingerprint.CapProbeNo:
 		return entryResult{warning: fmt.Sprintf("%s %q: model did not produce a tool call when probed; %s", fallbackLabel(label), sel, remediationHint(sel)), providerDependent: true, outcomes: base.as(outcomeNoToolCall)}
 	case state == fingerprint.CapProbeInconclusive:
+		base.check = check
 		return entryResult{warning: fmt.Sprintf("%s %q: tool-capability check was inconclusive; golem models -probe-all checks the configured agent chain, or declare capabilities to override: %s", fallbackLabel(label), sel, remediationHint(sel)), providerDependent: true, outcomes: base.as(outcomeInconclusive)}
 	default: // "" unknown: resolution disabled for this provider (no prober/store)
 		return entryResult{warning: notToolCapableWarn(label, sel), providerDependent: true, outcomes: base.as(outcomeNotDeclared)}
