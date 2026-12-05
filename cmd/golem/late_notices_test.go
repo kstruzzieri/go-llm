@@ -428,8 +428,15 @@ func TestReadyLineCleansFields(t *testing.T) {
 		t.Errorf("ready line = %q\nwant         %q", got, want)
 	}
 	got = autoIndexReadyLine(indexSidecar{Status: "partial", ErrorCount: 1}, stats)
-	if want := `warning: retrieve auto-index partial, 1 sources, 1 errors; retrieval enabled; rerun "golem index"`; got != want {
+	if want := `warning: retrieve auto-index partial, 1 sources, 1 errors; retrieval enabled; rerun "golem index" for this workspace`; got != want {
 		t.Errorf("partial line = %q\nwant           %q", got, want)
+	}
+	// An adopted partial generation names the same workspace: golem may run
+	// with -root elsewhere, and golem index from the shell's directory would
+	// index that one (#857 X12).
+	got = autoGenerationLine(generationMetadata{Status: "partial", ErrorCount: 2}, stats)
+	if want := `retrieve: auto index is partial, 1 sources, 2 errors from last run; rerun "golem index" for this workspace`; got != want {
+		t.Errorf("adopted partial line = %q\nwant                   %q", got, want)
 	}
 }
 

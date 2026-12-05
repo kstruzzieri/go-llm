@@ -274,7 +274,7 @@ func adoptActiveGeneration(ctx context.Context, job autoIndexJob) bool {
 // line for a complete sidecar, the partial warning for a partial one.
 func autoIndexReadyLine(sc indexSidecar, stats rag.StoreStats) string {
 	if sc.Status == "partial" {
-		return fmt.Sprintf("warning: retrieve auto-index partial, %d sources, %d errors; retrieval enabled; rerun \"golem index\"",
+		return fmt.Sprintf("warning: retrieve auto-index partial, %d sources, %d errors; retrieval enabled; rerun \"golem index\" for this workspace",
 			stats.TotalSources, sc.ErrorCount)
 	}
 	return fmt.Sprintf("retrieve: auto-index ready, %d sources, %s, updated %s",

@@ -487,7 +487,7 @@ func TestRunAutoIndex_PartialRunMarksReadyWithWarning(t *testing.T) {
 	if got := retrieveStateOf(job.ready); got != retrieveReady {
 		t.Fatalf("partial usable run must end ready, state = %d; notices = %v", got, notices)
 	}
-	want := `warning: retrieve auto-index partial, 1 sources, 1 errors; retrieval enabled; rerun "golem index"`
+	want := `warning: retrieve auto-index partial, 1 sources, 1 errors; retrieval enabled; rerun "golem index" for this workspace`
 	if len(notices) != 1 || notices[0] != want {
 		t.Fatalf("notices = %v, want exactly [%q]", notices, want)
 	}

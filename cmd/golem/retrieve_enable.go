@@ -135,7 +135,7 @@ func expectedVectorSpaces(cfg *config.Config) []string {
 
 func autoGenerationLine(metadata generationMetadata, stats rag.StoreStats) string {
 	if metadata.Status == "partial" {
-		return fmt.Sprintf("retrieve: auto index is partial, %d sources, %d errors from last run; rerun \"golem index\"", stats.TotalSources, metadata.ErrorCount)
+		return fmt.Sprintf("retrieve: auto index is partial, %d sources, %d errors from last run; rerun \"golem index\" for this workspace", stats.TotalSources, metadata.ErrorCount)
 	}
 	return fmt.Sprintf("retrieve: auto index, %d sources, %s, updated %s", stats.TotalSources, displayField(metadata.VectorSpaceID), displayField(metadata.IndexedAt))
 }
