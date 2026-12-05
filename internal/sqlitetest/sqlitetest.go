@@ -5,6 +5,7 @@ package sqlitetest
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,5 +89,41 @@ func AssertNewConnectionDeferredTx(t testing.TB, db *sql.DB, writerDSN string) {
 	}
 	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// AssertNewConnectionImmediateTx checks that a transaction db begins on a
+// connection it opens after discarding its current one takes the write lock
+// at BEGIN (_txlock=immediate or exclusive): before that transaction writes
+// anything, a separate private-cache writer opened with writerDSN, which must
+// name the same database file and set no busy_timeout, is refused with
+// SQLITE_BUSY. A deferred BEGIN takes no lock, and the writer then gets it.
+// It stops db from keeping idle connections.
+func AssertNewConnectionImmediateTx(t testing.TB, db *sql.DB, writerDSN string) {
+	t.Helper()
+	ctx := context.Background()
+	db.SetMaxIdleConns(0)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin a transaction on a new connection: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	writer, err := sql.Open("sqlite", writerDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	conn, err := writer.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE")
+	if err == nil {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		t.Fatal("a separate writer took the write lock during db's new, unwritten transaction; want SQLITE_BUSY (an immediate BEGIN)")
+	}
+	if !strings.Contains(err.Error(), "SQLITE_BUSY") {
+		t.Fatalf("a separate writer during db's new, unwritten transaction: %v; want SQLITE_BUSY (an immediate BEGIN)", err)
 	}
 }

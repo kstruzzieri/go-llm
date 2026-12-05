@@ -373,28 +373,18 @@ func TestDSNCountsOnlyTheFinalQuery(t *testing.T) {
 	if m := markerOf(t, store.db); m != "x" {
 		t.Errorf("marker = %q, want x", m)
 	}
-	store.db.SetMaxIdleConns(0) // BeginTx runs on a new connection
-	tx, err := store.db.BeginTx(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	other, err := sql.Open("sqlite", fileURI(t, path, ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = other.Close() }()
-	if _, err := other.Exec("CREATE TABLE probe(x)"); err == nil || !strings.Contains(err.Error(), "SQLITE_BUSY") {
-		t.Errorf("a separate writer during the store's open transaction: %v; want SQLITE_BUSY (BEGIN IMMEDIATE)", err)
-	}
+	sqlitetest.AssertNewConnectionImmediateTx(t, store.db, fileURI(t, path, ""))
 }
 
 // TestDSNCreatingDirQueryLimit is A7's RAG boundary (#891, spec §6.4, §12,
 // g P2-3): RAG adds two fields (the timeout and _txlock), so at
 // urlmaxqueryparams=2 a plain path and a file: URI, each under a missing
 // parent, are refused with the limit reason and the parent stays absent; at
-// 3 both open, and a marker written through the store reads back from the
-// expected file.
+// 3 both open, a marker written through the store reads back from the
+// expected file, and replacement connections keep the read-write settings
+// (busy_timeout 5000, BEGIN IMMEDIATE): NewSQLiteStoreCreatingDir is public,
+// so its own resolution is pinned here, not only through NewSQLiteStore.
+// Mutations: resolve it without Busy, or with TxLock "deferred".
 func TestDSNCreatingDirQueryLimit(t *testing.T) {
 	root := t.TempDir()
 	cases := func(limit string) map[string]string { // input -> its expected file
@@ -424,6 +414,8 @@ func TestDSNCreatingDirQueryLimit(t *testing.T) {
 			continue
 		}
 		writeMarker(t, store.db, "limit3")
+		sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 5*time.Second)
+		sqlitetest.AssertNewConnectionImmediateTx(t, store.db, fileURI(t, file, ""))
 		_ = store.Close()
 		if m := markerAt(t, file); m != "limit3" {
 			t.Errorf("marker at %q after opening %q = %q, want limit3", file, input, m)

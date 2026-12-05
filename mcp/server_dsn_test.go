@@ -15,7 +15,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/rag"
 )
 
@@ -124,6 +126,16 @@ func dirNames(t *testing.T, dir string) []string {
 	return names
 }
 
+// assertRAGSettings reads the read-write settings of s's RAG store on
+// replacement connections: busy_timeout 5000 and BEGIN IMMEDIATE (a separate
+// writer on path, its file, is refused before the transaction writes).
+func assertRAGSettings(t *testing.T, s *Server, path string) {
+	t.Helper()
+	db := ragDB(t, s)
+	sqlitetest.AssertNewConnectionBusyTimeout(t, db, 5*time.Second)
+	sqlitetest.AssertNewConnectionImmediateTx(t, db, dsnFileURI(path, ""))
+}
+
 // assertDirNames fails unless dir holds exactly want (sorted).
 func assertDirNames(t *testing.T, dir string, want ...string) {
 	t.Helper()
@@ -150,9 +162,11 @@ func newDSNServer(t *testing.T, ragPath string) (*Server, error) {
 // missing/rag.db, decoy seeded at B/missing/rag.db. Not seeded at the target:
 // creating A/missing is what makes Go's os.Getwd accept that $PWD, so the
 // first start creates one folder, on the kernel side, and a second start,
-// when os.Getwd would follow $PWD to the decoy, opens the same file. Named
-// mutation: anchor at an unclean $PWD (drop D12's clean check, or use
-// os.Getwd); the second start then opens the decoy.
+// when os.Getwd would follow $PWD to the decoy, opens the same file. The
+// first start's replacement connections keep busy_timeout 5000 and BEGIN
+// IMMEDIATE. Named mutations: anchor at an unclean $PWD (drop D12's clean
+// check, or use os.Getwd), and the second start opens the decoy; resolve the
+// creating-dir opener without Busy, or with TxLock "deferred".
 func TestDSNRAGPathA8UncleanPWD(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	r := dsnTempDir(t)
@@ -180,6 +194,7 @@ func TestDSNRAGPathA8UncleanPWD(t *testing.T) {
 		t.Fatalf("first start: %v", err)
 	}
 	writeRAGMarker(t, s, "first start")
+	assertRAGSettings(t, s, want)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +231,9 @@ func TestDSNRAGPathA8UncleanPWD(t *testing.T) {
 // so the one resolution anchors at the kernel cwd: the folder and the open
 // both land in A/new. Two resolutions, MCP's own for the folder and the
 // store's for the open, would open B/new/rag.db (the seeded decoy) once
-// mkdir makes the alias valid.
+// mkdir makes the alias valid. Replacement connections keep busy_timeout 5000
+// and BEGIN IMMEDIATE. Named mutations: two resolutions (develop's MCP);
+// resolve the creating-dir opener without Busy, or with TxLock "deferred".
 func TestDSNRAGPathA8OneResolution(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	r := dsnTempDir(t)
@@ -244,6 +261,7 @@ func TestDSNRAGPathA8OneResolution(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 	writeRAGMarker(t, s, "A/new")
+	assertRAGSettings(t, s, want)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -351,4 +369,21 @@ func TestDSNRetrievalFeedbackChecksMainFile(t *testing.T) {
 	if err := conn.QueryRowContext(ctx, "SELECT group_concat(name) FROM sqlite_schema").Scan(&tables); err != nil || tables != "marker" {
 		t.Errorf("held database tables = %q, %v; want only marker", tables, err)
 	}
+}
+
+// TestDSNRetrievalFeedbackDeferredTx reads the weighter's transaction mode on
+// a replacement connection (#891, spec §8: Lexical, ReadWrite, 5 s, no
+// _txlock): BEGIN stays deferred, so a separate writer still gets the write
+// lock before the transaction writes. Its busy_timeout is read on a
+// replacement connection by TestOpenRetrievalFeedbackWeighterWaitsForLockedWALFile.
+// Named mutation: resolve with TxLock "immediate".
+func TestDSNRetrievalFeedbackDeferredTx(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	path := filepath.Join(dsnTempDir(t), "feedback.db")
+	db, _, err := openRetrievalFeedbackWeighter(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	sqlitetest.AssertNewConnectionDeferredTx(t, db, dsnFileURI(path, ""))
 }
