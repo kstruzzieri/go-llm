@@ -1691,7 +1691,7 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			{"lock-added", "chflags uchg bare"},
 			{"owner-changed", "true"}, // reported through the hold's own stat calls
 		} {
-			if c.act == "" && lockedRunPublic {
+			if c.name == "budget-ends" && lockedRunPublic {
 				continue // the ending budget needs the checker-budget seam, reachable only directly
 			}
 			t.Run("grant-window-"+c.name, func(t *testing.T) {
