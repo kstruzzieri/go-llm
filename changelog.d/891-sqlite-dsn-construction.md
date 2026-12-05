@@ -1,6 +1,6 @@
-### Changed — Every SQLite store works out which file to open the same way, and keeps opening that file (#891)
+### Changed — Every SQLite store works out which file to open the same way, and keeps using the path it worked out (#891)
 
-go-llm's stores, Golem, the MCP server and llm-bench now decide which database file a name means in one shared place, once per open. The file a store checks, prepares and opens is the same file, and the store keeps opening that file while it runs, even after the program changes folder. A relative name is read from the folder the operating system says the program is in, as SQLite itself reads it. From an ordinary folder every database opens where it did before. One uncommon Linux setup can find a different database after upgrading; Upgrading below says who and what to do.
+go-llm's stores, Golem, the MCP server and llm-bench now decide which database file a name means in one shared place, once per open. A store checks, prepares and opens the same resolved path, and its later connections reuse that path, so changing folder after the open no longer moves the store. A relative `file:` name, and a relative path given to the read-only index opener (Golem's `-rag-db`) or to llm-bench's `-judge-cache`, is read from the folder the operating system says the program is in, as SQLite itself reads it. Other stores still read a relative path from the folder the shell reports (`$PWD`) when it names that same folder cleanly. From an ordinary folder every database opens where it did before. One uncommon Linux setup can find a different database after upgrading; Upgrading below says who and what to do.
 
 #### Upgrading
 
@@ -28,7 +28,7 @@ A relative plain path given while `$PWD` is absolute but not clean (it has `.` o
 
 #### Other changes
 
-- Every file-backed open names the resolved file. A working-folder change no longer moves a store opened with a relative URI. On macOS and Linux a symlink retargeted after the open is no longer followed by later connections; Windows paths stay as written, links and junctions included.
+- Every file-backed open names the resolved path, and later connections reuse it: a working-folder change no longer moves a store opened with a relative URI, and on macOS and Linux a symlink retargeted after the open is no longer followed. The path is pinned, not the file: replacing the file, or a folder in its path, at that path still changes what a later connection opens. Windows paths stay as written, links and junctions included, so retargeting one still changes the file.
 - `rag.NewSQLiteStore`: a caller's `busy_timeout` setter now replaces go-llm's default instead of sitting beside it, and query fields go-llm does not change keep their exact bytes.
 - `rag.NewSQLiteStore`, `rag.OpenSQLiteStoreReadOnly` and `provider.OpenSQLiteFeedbackStore` refuse the open when the first connection reports a file other than the one resolved, as the other stores already did.
 - Newly refused by `rag.NewSQLiteStore` and `provider.OpenSQLiteFeedbackStore`, as the other stores and MCP's RAG folder already refused them: `vfs`, a repeated `mode`, a NUL, a user or a host other than `localhost`, and on macOS and Linux a filename that does not decode, such as `file:x%zz.db`, which SQLite used to open.
@@ -38,21 +38,21 @@ A relative plain path given while `$PWD` is absolute but not clean (it has `.` o
 - With `GODEBUG=urlmaxqueryparams=1`, `""` and `":memory:"` are refused before the open (modernc refused them at the open).
 - Newly accepted: a URI whose final query fits Go's parameter limit though an intermediate step did not; on Windows, an in-memory URI (`file:n?mode=memory`) from a working folder on a network share.
 - `rag.OpenSQLiteStoreReadOnly` and `-judge-cache`: a missing file is reported with new wording. An ordinary missing judge-cache file is still created.
-- Golem feedback, the default database and `-feedback-db`: the workspace guard and the writer check and open the same file.
-- Golem `-rag-db`: the file Golem checks and names is the one it opens. It now refuses a repeated `mode` (`mode=memory&mode=rwc`). A value refused before the open (a caller `_pragma`, `vfs`, a repeated or unknown `mode`, a URI naming no file) gets a problem that names no file; its detail can still show a path from a failed walk, never the URI's user or query. Missing files and folders still name the file. A Windows drive root (`C:\`) is refused before the check.
-- #886's first limit is fixed on macOS and Linux: the MCP RAG folder and the open come from one resolution at the operating system's folder, so a bind mount `$PWD` names can no longer put the folder where SQLite does not open. On Windows, an embedder that sets SQLite's `data_store_directory` is still not followed.
+- Golem feedback, the default database and `-feedback-db`: the workspace guard and the writer check and open the same resolved path.
+- Golem `-rag-db`: the path Golem checks and names is the one it opens. It now refuses a repeated `mode` (`mode=memory&mode=rwc`). A value refused before the open (a caller `_pragma`, `vfs`, a repeated or unknown `mode`, a URI naming no file) gets a problem that names no file; its detail can still show a path from a failed walk, never the URI's user or query. Missing files and folders still name the file. A Windows drive root (`C:\`) is refused before the check.
+- #886's limit is fixed on macOS and Linux: the MCP RAG folder and the open come from one resolution, and a relative `file:` URI is read from the operating system's folder for both, so a bind mount that `$PWD` names can no longer put the folder where SQLite does not open, and a `mode=rw` URI whose file exists opens. On Windows, an embedder that sets SQLite's `data_store_directory` is still not followed.
 - Error wording changes in places.
 
 #### llm-bench
 
 - With `-report` set, a `-judge-cache` that cannot be resolved stops the run before any request (the guard cannot tell which file it would open). The message gives the fixed reason, never the value, whose URI can carry credentials, and names `-judge-cache ''` as the way to run without a cache. This includes a `mode=ro` or `mode=rw` cache file that does not exist yet, which used to let the run go on without a cache. A missing cache file without `mode=ro` or `mode=rw` is still created.
 - Without `-report` the run never stops for the cache, but the newly refused values above now turn off a cache that used to open, for example one whose URI has two `busy_timeout` setters.
-- The `-report` guard and the cache open use one resolution, so a symlink changed between them cannot move the cache onto the report.
+- The `-report` guard and the cache open use one resolution, so on macOS and Linux a symlink retargeted between them cannot move the cache onto the report. The resolution pins a path, not a file: replacing the file at that path, or retargeting a Windows junction or link in it, between the guard and the open can still change the file opened.
 
 #### Library
 
 New, additive; no existing signature changes:
 
 - `rag.NewSQLiteStoreCreatingDir`: `rag.NewSQLiteStore` that first creates the folder of the file it resolved (MCP's RAG store uses it).
-- `rag.OpenSQLiteStoreReadOnlyChecked`: `rag.OpenSQLiteStoreReadOnly` that calls a caller's check with the file it is about to open, then opens that same file.
-- `memory.PrepareResolvedDBFile` and `memory.SecureResolvedDBFiles`: `PrepareDBFile` and `SecureDBFiles` for a file that is already resolved, prepared or secured as given, never resolved again.
+- `rag.OpenSQLiteStoreReadOnlyChecked`: `rag.OpenSQLiteStoreReadOnly` that calls a caller's check with the path it is about to open, then opens that same path.
+- `memory.PrepareResolvedDBFile` and `memory.SecureResolvedDBFiles`: `PrepareDBFile` and `SecureDBFiles` for a path that is already resolved, prepared or secured as given, never resolved again.

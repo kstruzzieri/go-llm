@@ -19,17 +19,30 @@ import (
 // report and then opened (D14), and -calibrate's unguarded open.
 type judgeCacheOpener struct {
 	name string
-	open func(t *testing.T, input string) (*sqliteJudgeCache, error)
+	// guarded: the -report guard stops the run with log.Fatalf when the
+	// cache does not resolve (D13), so each row runs in a process of its own
+	// (isolate) and a regression there fails only that row.
+	guarded bool
+	open    func(t *testing.T, input string) (*sqliteJudgeCache, error)
 }
 
 // judgeCacheOpeners is every judge-cache opener, in a fixed order.
 func judgeCacheOpeners() []judgeCacheOpener {
 	return []judgeCacheOpener{
-		{"run", func(t *testing.T, in string) (*sqliteJudgeCache, error) {
+		{name: "run", guarded: true, open: func(t *testing.T, in string) (*sqliteJudgeCache, error) {
 			return resolveRunJudgeCache(filepath.Join(t.TempDir(), "report.json"), in).open()
 		}},
-		{"calibrate", func(_ *testing.T, in string) (*sqliteJudgeCache, error) { return openJudgeCache(in) }},
+		{name: "calibrate", open: func(_ *testing.T, in string) (*sqliteJudgeCache, error) { return openJudgeCache(in) }},
 	}
+}
+
+// isolate reports whether the calling row should run here: false in the
+// parent of a guarded opener's row, which ran the row in a process of its own
+// (sqlitetest.InOwnProcess) and took its result; true otherwise. Call it
+// first in the row.
+func (o judgeCacheOpener) isolate(t *testing.T) bool {
+	t.Helper()
+	return !o.guarded || sqlitetest.InOwnProcess(t)
 }
 
 // benchMarkerAt reads the marker of the database at absolute path through an
@@ -122,13 +135,17 @@ func enterOrdinaryDir(t *testing.T) (cwd, parent string) {
 // resolution and through -calibrate's open: its marker reads back through
 // the cache on a replacement connection with the 5 s busy_timeout, the
 // decoy one level up, where an anchor at the wrong root lands, keeps its
-// bytes, and its folder gains nothing. Named mutation: anchor a relative
+// bytes, and its folder gains nothing. Each run row runs in a process of its
+// own, so D13's stop fails only that row. Named mutation: anchor a relative
 // input at the working directory's parent (every row opens the decoy).
 func TestOrdinaryRelativeInputsDoNotMove(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, o := range judgeCacheOpeners() {
 		for _, in := range []string{"x.db", "file:x.db"} {
 			t.Run(o.name+"/"+in, func(t *testing.T) {
+				if !o.isolate(t) {
+					return
+				}
 				cwd, parent := enterOrdinaryDir(t)
 				want, decoy := filepath.Join(cwd, "x.db"), filepath.Join(parent, "x.db")
 				seedMarkerDB(t, want, "cwd")
@@ -162,6 +179,9 @@ func TestA2SymlinkRetargetIsNotFollowed(t *testing.T) {
 	for _, o := range judgeCacheOpeners() {
 		for _, in := range []string{"link.db", "file:link.db"} {
 			t.Run(o.name+"/"+in, func(t *testing.T) {
+				if !o.isolate(t) {
+					return
+				}
 				dir, err := filepath.EvalSymlinks(t.TempDir())
 				if err != nil {
 					t.Fatal(err)

@@ -31,11 +31,13 @@ import (
 //     report at $PWD's, and the guard still refuses the run as one file
 //     (#907's future-file comparison), before anything is created.
 //
-// Elsewhere it skips with the reason (InMountNamespace, EnterBindMountAlias).
-// Named mutations: anchor relative URIs and Preserving paths at os.Getwd
-// ($PWD), as #648's openers did (the two-marker rows open the alias side;
-// mode=rw is refused as missing); compare a future file by its spelling
-// only (the run is not refused).
+// Each run row runs in a process of its own inside the namespace, so D13's
+// stop fails only that row and every other row still reports. Elsewhere it
+// skips with the reason (InMountNamespace; bindmount_other_test.go off
+// Linux). Named mutations: anchor relative URIs and Preserving paths at
+// os.Getwd ($PWD), as #648's openers did (the two-marker rows open the alias
+// side; mode=rw is refused as missing, the run row by D13's stop); compare a
+// future file by its spelling only (the run is not refused).
 func TestBindMountA2(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	if !sqlitetest.InMountNamespace(t) {
@@ -45,6 +47,9 @@ func TestBindMountA2(t *testing.T) {
 		t.Run(o.name, func(t *testing.T) {
 			for _, in := range []string{"file:../x.db", "../x.db"} {
 				t.Run(in, func(t *testing.T) {
+					if !o.isolate(t) {
+						return
+					}
 					real, aliasWD := sqlitetest.EnterBindMountAlias(t)
 					kernel, alias := filepath.Join(filepath.Dir(real), "x.db"), filepath.Join(filepath.Dir(aliasWD), "x.db")
 					seedMarkerDB(t, kernel, "kernel")
@@ -67,6 +72,9 @@ func TestBindMountA2(t *testing.T) {
 				})
 			}
 			t.Run("mode=rw kernel side only", func(t *testing.T) {
+				if !o.isolate(t) {
+					return
+				}
 				real, aliasWD := sqlitetest.EnterBindMountAlias(t)
 				kernel, alias := filepath.Join(filepath.Dir(real), "only.db"), filepath.Join(filepath.Dir(aliasWD), "only.db")
 				seedMarkerDB(t, kernel, "kernel")

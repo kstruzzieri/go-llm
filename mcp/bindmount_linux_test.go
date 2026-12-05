@@ -20,16 +20,20 @@ import (
 //   - two markers: a relative URI opens the kernel side, as SQLite always
 //     has (D1); a relative plain path opens the kernel side for the read-only
 //     snapshot (D9) and the $PWD side for every Lexical opener (D12, which
-//     moves nothing); the other side is untouched and its folder gains
-//     nothing (agent memory's keys included);
+//     moves nothing); the opened side's marker, or a unique record stored
+//     there for an opener exposing no database, reads back through the
+//     opener; the other side is untouched and its folder gains nothing
+//     (agent memory's keys included);
 //   - mode=rw with only the kernel-side file: accepted, and the $PWD side
 //     stays absent;
 //
 // and MCP's RAG folder for a missing parent is created on the kernel side,
 // where the store's marker reads back. Elsewhere it skips with the reason
-// (InMountNamespace, EnterBindMountAlias). Named mutation: anchor relative
-// URIs and Preserving paths at os.Getwd ($PWD), as #648's openers did (the
-// kernel rows open the alias side; mode=rw is refused as missing).
+// (InMountNamespace; a namespace refusing mounts skips the whole test, and
+// bindmount_other_test.go names the requirement off Linux). Named mutation:
+// anchor relative URIs and Preserving paths at os.Getwd ($PWD), as #648's
+// openers did (the kernel rows open the alias side; mode=rw is refused as
+// missing).
 func TestBindMountA2(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	if !sqlitetest.InMountNamespace(t) {
@@ -65,11 +69,12 @@ func TestBindMountA2(t *testing.T) {
 					if !tc.kernelOpens {
 						opened, other, marker, otherMarker = alias, kernel, "alias", "kernel"
 					}
-					db, closeFn, err := o.open(t, tc.input)
+					token := seedStore(t, o, opened)
+					h, err := o.open(t, tc.input)
 					if err != nil {
 						t.Fatalf("%s(%q): %v", o.name, tc.input, err)
 					}
-					assertOpened(t, o, db, closeFn, opened, marker)
+					assertOpened(t, o, h, opened, marker, token)
 					assertUntouched(t, other, otherMarker)
 					assertDirNames(t, filepath.Dir(other), "work", "x.db")
 				})
@@ -77,11 +82,12 @@ func TestBindMountA2(t *testing.T) {
 			t.Run("mode=rw kernel side only", func(t *testing.T) {
 				kernel, alias := sides(t, "only.db", false)
 				input := "file:../only.db?mode=rw"
-				db, closeFn, err := o.open(t, input)
+				token := seedStore(t, o, kernel)
+				h, err := o.open(t, input)
 				if err != nil {
 					t.Fatalf("%s(%q) with only the kernel-side file: %v; want it opened", o.name, input, err)
 				}
-				assertOpened(t, o, db, closeFn, kernel, "kernel")
+				assertOpened(t, o, h, kernel, "kernel", token)
 				if _, err := os.Lstat(alias); !errors.Is(err, fs.ErrNotExist) {
 					t.Errorf("the $PWD side %s: %v; want it absent", alias, err)
 				}
