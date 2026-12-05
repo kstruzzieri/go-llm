@@ -291,6 +291,17 @@ func originOf(d provider.Destination) string {
 	return u.Scheme + "://" + u.Host
 }
 
+// InitialObservations returns a detached, timestamped snapshot of configured
+// backend classifications without performing any network I/O. Callers such as
+// golem workbench publish it before Tick 1 completes so initial renders list
+// every configured backend with honest no_sample / remote_endpoint states and
+// non-zero collection timestamps.
+func (c *Collector) InitialObservations() Observations {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.snapshot()
+}
+
 // Tick observes every backend once (subject to per-surface backoff) and
 // returns a detached snapshot. Each backend is read in its own goroutine with
 // the whole TickTimeout from the tick's start, so one backend's slow or hung
