@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -41,6 +42,26 @@ func buildQuery(rawQuery string, opts Options) ([]queryField, string, error) {
 	return fields, final, nil
 }
 
+// inEmptyWorkDir moves the test into a new, empty working directory and fails
+// it if anything is there when it ends: a refusal must leave the filesystem
+// unchanged (#891, spec §12, Refusals). The check runs before the directory
+// change is undone and before the directory is removed.
+func inEmptyWorkDir(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Cleanup(func() {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Errorf("read the working directory: %v", err)
+			return
+		}
+		for _, e := range entries {
+			t.Errorf("the working directory gained %q; a refusal must create nothing", e.Name())
+		}
+	})
+}
+
 // TestReadQueryValidatesEveryField: every original field is checked before
 // any policy edit, so a field the policy drops cannot hide a ';', a bad
 // escape or a NUL (#891, spec §6.1 and §12 "Also"); untouched fields keep
@@ -70,6 +91,7 @@ func TestReadQueryValidatesEveryField(t *testing.T) {
 	for _, tc := range refused {
 		for pos, query := range map[string]string{"first": tc.field, "second": "ok=1&" + tc.field} {
 			t.Run(tc.name+"/"+pos, func(t *testing.T) {
+				inEmptyWorkDir(t)
 				fields, err := readQuery(query)
 				if err == nil {
 					t.Fatalf("readQuery(%q) = %+v, nil; want refused", query, fields)
@@ -83,9 +105,9 @@ func TestReadQueryValidatesEveryField(t *testing.T) {
 					t.Fatalf("readQuery(%q): %v; want reason %q", query, err, tc.reason)
 				}
 				// The reader's refusal stands under every policy, including
-				// one that drops the bad field.
+				// one that drops the bad field; a caller may wrap it.
 				for pname, opts := range policies {
-					if _, final, chainErr := buildQuery(query, opts); chainErr == nil || chainErr.Error() != err.Error() {
+					if _, final, chainErr := buildQuery(query, opts); chainErr == nil || !strings.Contains(chainErr.Error(), err.Error()) {
 						t.Errorf("query %q under %s = %q, %v; want the reader's refusal %v", query, pname, final, chainErr, err)
 					}
 				}
@@ -131,6 +153,7 @@ func TestReadQueryValidatesEveryField(t *testing.T) {
 // TestInputRules: one rule set for every policy (#891, spec §6.3). Snapshot
 // applies the rules even to fields it then replaces.
 func TestInputRules(t *testing.T) {
+	inEmptyWorkDir(t)
 	both := []Policy{ReadWrite, Snapshot}
 	cases := []struct {
 		query    string
@@ -227,6 +250,7 @@ func TestPolicyEdits(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			inEmptyWorkDir(t)
 			fields, final, err := buildQuery(tc.query, tc.opts)
 			if tc.reasonErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.reasonErr) {
@@ -288,6 +312,7 @@ func TestFinalCheckCountsLikeModernc(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.limit+"/"+tc.query, func(t *testing.T) {
+			inEmptyWorkDir(t)
 			t.Setenv("GODEBUG", "urlmaxqueryparams="+tc.limit)
 			err := finalCheck(tc.query)
 			oracle := moderncOpen(t, tc.query)
@@ -325,6 +350,7 @@ func TestFinalCheckCountsLikeModernc(t *testing.T) {
 	// A7: the input query is split by hand, never counted; the final query is
 	// counted even when empty, so at limit 1 every input is refused.
 	t.Run("A7", func(t *testing.T) {
+		inEmptyWorkDir(t)
 		t.Setenv("GODEBUG", "urlmaxqueryparams=1")
 		for _, q := range []string{"", "a=1&b=2&c=3"} {
 			if _, err := readQuery(q); err != nil {

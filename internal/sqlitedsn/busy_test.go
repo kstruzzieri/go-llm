@@ -10,18 +10,25 @@ import (
 )
 
 // moderncBusyTimeout opens an in-memory database whose DSN carries query and
-// returns the busy_timeout its connection reports: modernc and SQLite are the
-// oracle for what an accepted form does.
+// returns the busy_timeout a replacement connection reports: modernc and
+// SQLite are the oracle for what an accepted form does. The first connection
+// is forced and, with no idle connections kept, closed on release, so a
+// setting that reached only the first connection is not seen.
 func moderncBusyTimeout(t *testing.T, query string) int {
 	t.Helper()
+	ctx := context.Background()
 	db, err := sql.Open("sqlite", "file::memory:?"+query)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
+	db.SetMaxIdleConns(0)
+	if err := db.PingContext(ctx); err != nil {
+		t.Fatalf("modernc with query %q: first connection: %v", query, err)
+	}
 	var ms int
-	if err := db.QueryRowContext(context.Background(), "PRAGMA busy_timeout").Scan(&ms); err != nil {
-		t.Fatalf("modernc with query %q: %v", query, err)
+	if err := db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&ms); err != nil {
+		t.Fatalf("modernc with query %q: replacement connection: %v", query, err)
 	}
 	return ms
 }
@@ -132,10 +139,12 @@ func TestBusyTimeoutRule(t *testing.T) {
 }
 
 // checkBusyRefused asserts the busy_timeout rule refuses query with reason,
-// names the accepted forms, and that the refusal stands in the resolver's
-// chain under ReadWrite whether or not go-llm adds a default.
+// names the accepted forms, leaves the working directory empty, and that the
+// refusal stands in the resolver's chain under ReadWrite whether or not
+// go-llm adds a default.
 func checkBusyRefused(t *testing.T, query, reason string) {
 	t.Helper()
+	inEmptyWorkDir(t)
 	fields, err := readQuery(query)
 	if err != nil {
 		t.Fatalf("readQuery(%q): %v", query, err)
@@ -153,9 +162,11 @@ func checkBusyRefused(t *testing.T, query, reason string) {
 			t.Errorf("classifyBusyPragmas(%q): %v; the reason must name the accepted forms (%q)", query, err, form)
 		}
 	}
+	// The chain's error carries the rule's whole message: its reason and the
+	// accepted forms, with room for context a caller wraps around it.
 	for _, opts := range []Options{ragOptions, {}} {
-		if _, final, chainErr := buildQuery(query, opts); chainErr == nil || chainErr.Error() != msg {
-			t.Errorf("query %q with %+v = %q, %v; want the rule's refusal", query, opts, final, chainErr)
+		if _, final, chainErr := buildQuery(query, opts); chainErr == nil || !strings.Contains(chainErr.Error(), msg) {
+			t.Errorf("query %q with %+v = %q, %v; want the rule's refusal %q", query, opts, final, chainErr, msg)
 		}
 	}
 }
