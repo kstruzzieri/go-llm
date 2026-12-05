@@ -480,9 +480,11 @@ func TestCrossOpenerFragmentsA9(t *testing.T) {
 	}
 }
 
-// refuseSymlinksEnv, set to 1, makes TestA2SymlinkRetargetIsNotFollowed find
-// its fixture symlink refused, as a filesystem without symlinks refuses it.
-const refuseSymlinksEnv = "GO_LLM_MCP_TEST_REFUSE_SYMLINKS"
+// retargetSeamEnv changes one run of TestA2SymlinkRetargetIsNotFollowed:
+// "no-symlinks" makes it find its fixture symlink refused, as a filesystem
+// without symlinks refuses it; "stray-skip" makes its first row with a
+// database skip for a reason of no kind the case has.
+const retargetSeamEnv = "GO_LLM_MCP_TEST_RETARGET_SEAM"
 
 // TestA2SymlinkRetargetIsNotFollowed is the issue's Unix symlink-retarget
 // case (#891, D2, spec §9.2, §12 A2), portable to every Unix: the input
@@ -495,8 +497,8 @@ const refuseSymlinksEnv = "GO_LLM_MCP_TEST_REFUSE_SYMLINKS"
 // follows the link to A.db; the replacement connection reads B.db).
 func TestA2SymlinkRetargetIsNotFollowed(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
-	symlink := os.Symlink
-	if os.Getenv(refuseSymlinksEnv) == "1" {
+	symlink, stray := os.Symlink, os.Getenv(retargetSeamEnv) == "stray-skip"
+	if os.Getenv(retargetSeamEnv) == "no-symlinks" {
 		symlink = func(oldname, newname string) error {
 			return &os.LinkError{Op: "symlink", Old: oldname, New: newname, Err: errors.ErrUnsupported}
 		}
@@ -520,6 +522,10 @@ func TestA2SymlinkRetargetIsNotFollowed(t *testing.T) {
 				if h.db == nil {
 					t.Skipf("%s exposes no database to open a replacement connection on", o.name)
 				}
+				if stray {
+					stray = false
+					t.Skip("a skip for a reason of no kind the retarget case has")
+				}
 				next := link + ".next"
 				if err := os.Symlink(b, next); err != nil {
 					t.Fatal(err)
@@ -537,15 +543,44 @@ func TestA2SymlinkRetargetIsNotFollowed(t *testing.T) {
 	}
 }
 
+// skippedRows returns, from a test binary's -test.v output, each skipped
+// test or row by name with what it logged, its skip reason included: a log
+// line belongs to the test the last "=== RUN", "=== NAME" or "=== CONT" line
+// names.
+func skippedRows(out []byte) map[string]string {
+	logs, skipped, cur := map[string]string{}, map[string]string{}, ""
+	header := regexp.MustCompile(`^=== (?:RUN|NAME|CONT)\s+(\S+)$`)
+	skip := regexp.MustCompile(`^\s*--- SKIP: (\S+) \(`)
+	log := regexp.MustCompile(`^\s+\S+\.go:\d+: (.*)$`)
+	lines := strings.Split(string(out), "\n")
+	for _, line := range lines {
+		if m := header.FindStringSubmatch(line); m != nil {
+			cur = m[1]
+		} else if m := log.FindStringSubmatch(line); m != nil {
+			logs[cur] += m[1] + "\n"
+		}
+	}
+	for _, line := range lines {
+		if m := skip.FindStringSubmatch(line); m != nil {
+			skipped[m[1]] = logs[m[1]]
+		}
+	}
+	return skipped
+}
+
 // TestA2RetargetRowSkipsSurviveRequiredMode shows that sqlitetest's
 // RequireA2Env=1, which fails every skip meaning the A2 harness could not
 // run, leaves the retarget case's own per-row skips as skips (#891): a run of
 // TestA2SymlinkRetargetIsNotFollowed under it exits successfully and passes
 // at its top level, with the rows of openers exposing no database skipped.
-// A row skipped for any other reason (this filesystem refuses the fixture's
-// symlink) is the environment's, and leaves nothing to show: this test then
-// skips at its top level with that reason, and fails only when its caller
-// set RequireA2Env=1 (TestA2RetargetEnvironmentSkipReachesTheTopLevel).
+//
+// It judges that one run, and each skipped row by the reason the row gave:
+// an opener exposing no database is the accepted skip; a refused fixture
+// symlink is the environment's, leaves nothing to show, and skips this test
+// at its top level with that reason, or fails it when its caller set
+// RequireA2Env=1; a row skipped for any other reason, or for none found,
+// fails this test naming the row, as does a run with no accepted skip
+// (TestA2RetargetParentJudgesEachSkippedRow).
 func TestA2RetargetRowSkipsSurviveRequiredMode(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestA2SymlinkRetargetIsNotFollowed$", "-test.v", "-test.count=1")
 	cmd.Env = append(os.Environ(), sqlitetest.RequireA2Env+"=1")
@@ -554,53 +589,67 @@ func TestA2RetargetRowSkipsSurviveRequiredMode(t *testing.T) {
 	if err != nil || !pass.Match(out) {
 		t.Fatalf("under %s=1: exit %v; want a successful exit and a top-level PASS:\n%s", sqlitetest.RequireA2Env, err, out)
 	}
-	skips := len(regexp.MustCompile(`(?m)^    --- SKIP: TestA2SymlinkRetargetIsNotFollowed/\S+ \(`).FindAll(out, -1))
-	noDB := strings.Count(string(out), "exposes no database to open a replacement connection on")
-	if skips != noDB {
-		// The first skip reason that is not an opener's: a -test.v log line.
-		why := "no reason found"
-		for _, m := range regexp.MustCompile(`(?m)^\s+\S+\.go:\d+: (.*)$`).FindAllStringSubmatch(string(out), -1) {
-			if !strings.Contains(m[1], "exposes no database") {
-				why = m[1]
-				break
-			}
+	skipped := skippedRows(out)
+	var accepted int
+	var noSymlinks, other []string
+	for _, row := range slices.Sorted(maps.Keys(skipped)) {
+		switch why := skipped[row]; {
+		case strings.Contains(why, "exposes no database to open a replacement connection on"):
+			accepted++
+		case strings.HasPrefix(why, "symlinks unavailable: "):
+			noSymlinks = append(noSymlinks, row+": "+strings.TrimSpace(why))
+		default:
+			other = append(other, row+": "+strings.TrimSpace(why))
 		}
-		const what = "%d retarget rows skipped, %d of them for an opener exposing no database; the others' reason: %s:\n%s"
-		if os.Getenv(sqlitetest.RequireA2Env) == "1" {
-			t.Fatalf("%s=1, but the retarget case cannot run here: "+what, sqlitetest.RequireA2Env, skips, noDB, why, out)
-		}
-		t.Skipf("the retarget case cannot run here: "+what, skips, noDB, why, out)
 	}
-	if skips == 0 {
+	switch {
+	case other != nil:
+		t.Fatalf("under %s=1: rows skipped for a reason that is neither an opener exposing no database nor a refused symlink: %q:\n%s", sqlitetest.RequireA2Env, other, out)
+	case noSymlinks != nil && os.Getenv(sqlitetest.RequireA2Env) == "1":
+		t.Fatalf("%s=1, but the retarget case cannot run here: %q:\n%s", sqlitetest.RequireA2Env, noSymlinks, out)
+	case noSymlinks != nil:
+		t.Skipf("the retarget case cannot run here: %q:\n%s", noSymlinks, out)
+	case accepted == 0:
 		t.Fatalf("under %s=1: no row skipped; want the rows of openers exposing no database skipped:\n%s", sqlitetest.RequireA2Env, out)
 	}
 }
 
-// TestA2RetargetEnvironmentSkipReachesTheTopLevel shows what
-// TestA2RetargetRowSkipsSurviveRequiredMode reports where the retarget
-// case's rows skip for the environment's reason (#891): SKIP at its top
-// level, naming that reason, when its caller left RequireA2Env unset, and
-// FAIL only when the caller set it to 1. It runs that test as a child whose
-// retarget case finds its symlink refused (refuseSymlinksEnv). Named
-// mutation: fail on such a skip whatever the caller set (the unset row
-// fails).
-func TestA2RetargetEnvironmentSkipReachesTheTopLevel(t *testing.T) {
+// TestA2RetargetParentJudgesEachSkippedRow shows how
+// TestA2RetargetRowSkipsSurviveRequiredMode judges the retarget case's
+// skipped rows (#891), running it as a child with the case changed through
+// retargetSeamEnv. Symlinks refused: SKIP at its top level, naming that
+// reason, when its caller left RequireA2Env unset, and FAIL only when the
+// caller set it to 1. One row with a database skipped for an unrelated
+// reason while symlinks work: FAIL naming that row, whatever the caller set.
+// Named mutations: fail on a refused symlink whatever the caller set (the
+// unset row fails); compare the count of skips with the count of accepted
+// reasons and skip on a mismatch (the unrelated row skips).
+func TestA2RetargetParentJudgesEachSkippedRow(t *testing.T) {
 	const name = "TestA2RetargetRowSkipsSurviveRequiredMode"
 	const cannot = "the retarget case cannot run here: "
-	const reason = " retarget rows skipped, 0 of them for an opener exposing no database; the others' reason: symlinks unavailable: symlink "
+	const noSymlinks = "/link.db: symlinks unavailable: symlink "
+	const strayRow = `rows skipped for a reason that is neither an opener exposing no database nor a refused symlink: ["TestA2SymlinkRetargetIsNotFollowed/rag.NewSQLiteStore/link.db: a skip for a reason of no kind the retarget case has"]`
 	for _, tc := range []struct {
-		name, require, want, cannot string
+		name, seam, require, want string
+		reasons                   []string
 	}{
-		{"symlinks refused", "", "SKIP", cannot},
-		{"symlinks refused, required", "1", "FAIL", sqlitetest.RequireA2Env + "=1, but " + cannot},
+		{"symlinks refused", "no-symlinks", "", "SKIP", []string{cannot, noSymlinks}},
+		{"symlinks refused, required", "no-symlinks", "1", "FAIL", []string{sqlitetest.RequireA2Env + "=1, but " + cannot, noSymlinks}},
+		{"one row with a database skips for an unrelated reason", "stray-skip", "", "FAIL", []string{strayRow}},
+		{"the same, required", "stray-skip", "1", "FAIL", []string{strayRow}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+name+"$", "-test.v", "-test.count=1")
-			cmd.Env = append(os.Environ(), refuseSymlinksEnv+"=1", sqlitetest.RequireA2Env+"="+tc.require)
+			cmd.Env = append(os.Environ(), retargetSeamEnv+"="+tc.seam, sqlitetest.RequireA2Env+"="+tc.require)
 			out, err := cmd.CombinedOutput()
 			verdict := regexp.MustCompile(`(?m)^--- ` + tc.want + `: ` + name + ` \(`)
-			if (err == nil) != (tc.want == "SKIP") || !verdict.Match(out) || !strings.Contains(string(out), tc.cannot) || !strings.Contains(string(out), reason) {
-				t.Fatalf("exit %v; want %s at the test's top level, naming %q and %q:\n%s", err, tc.want, tc.cannot, reason, out)
+			if (err == nil) != (tc.want == "SKIP") || !verdict.Match(out) {
+				t.Fatalf("exit %v; want %s at the test's top level:\n%s", err, tc.want, out)
+			}
+			for _, r := range tc.reasons {
+				if !strings.Contains(string(out), r) {
+					t.Errorf("the output does not name %q:\n%s", r, out)
+				}
 			}
 		})
 	}

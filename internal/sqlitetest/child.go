@@ -1,11 +1,13 @@
 package sqlitetest
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -82,8 +84,12 @@ func InOwnProcess(t *testing.T) bool {
 // reportChild passes, skips or fails t as the child process that ran t by
 // name did, from its -test.v output and its exit: PASS or SKIP only when the
 // child exited 0 and printed that verdict for t's full name; anything else,
-// an exit before the verdict included, fails t with the child's output.
-func reportChild(t *testing.T, what string, out []byte, err error) {
+// an exit before the verdict included, fails t with the child's output. With
+// reasons, a SKIP is taken only from a child whose output names one of them,
+// and a skip for any other reason fails t: InMountNamespace's child may skip
+// only because the A2 harness cannot run. Without them t mirrors the child,
+// which is t itself run again (InOwnProcess).
+func reportChild(t *testing.T, what string, out []byte, err error, reasons ...string) {
 	t.Helper()
 	verdict := func(v string) bool {
 		return regexp.MustCompile(`(?m)^\s*--- ` + v + `: ` + regexp.QuoteMeta(t.Name()) + ` \(`).Match(out)
@@ -92,6 +98,9 @@ func reportChild(t *testing.T, what string, out []byte, err error) {
 	case err == nil && verdict("PASS"):
 		t.Logf("%s:\n%s", what, out)
 	case err == nil && verdict("SKIP"):
+		if len(reasons) > 0 && !slices.ContainsFunc(reasons, func(r string) bool { return bytes.Contains(out, []byte(r)) }) {
+			t.Fatalf("%s skipped for a reason other than %q:\n%s", what, reasons, out)
+		}
 		t.Skipf("%s skipped:\n%s", what, out)
 	default:
 		t.Fatalf("%s did not pass (exit: %v):\n%s", what, err, out)

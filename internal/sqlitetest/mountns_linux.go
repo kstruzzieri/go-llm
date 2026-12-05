@@ -31,6 +31,14 @@ const mountNSEnv = "GO_LLM_SQLITETEST_MOUNTNS"
 // namespaces refuse to stat even a passed namespace descriptor.
 const proofFD = 3
 
+// proofDenied and mountsDenied are in the reasons InMountNamespace's child
+// skips for (requireOwnMountNamespace, probeMounts): the only skips its
+// parent takes from it (reportChild).
+const (
+	proofDenied  = "A2 cannot read its isolation proof"
+	mountsDenied = "in its user namespace"
+)
+
 // proof is the proof this process read and checked, set only once
 // requireOwnMountNamespace passed: InOwnProcess passes it on, and
 // EnterBindMountAlias mounts only after it.
@@ -66,6 +74,7 @@ var (
 // It skips t when the namespaced start is refused (namespaceRefused), and the
 // child skips t, at its top level, when the namespace denies the proof's
 // reads or refuses mounts; RequireA2Env=1 fails t instead of each such skip.
+// A child that skips for any other reason fails t.
 // A failure to start the test binary fails t. Call it first, after any
 // t.Setenv the child must inherit.
 func InMountNamespace(t *testing.T) bool {
@@ -109,7 +118,7 @@ func InMountNamespace(t *testing.T) bool {
 		}
 		t.Fatalf("start the A2 child in a new user and mount namespace: %v (not a namespace refusal: the test binary did not start)", err)
 	}
-	reportChild(t, "the A2 child, in its own user and mount namespace", out, err)
+	reportChild(t, "the A2 child, in its own user and mount namespace", out, err, proofDenied, mountsDenied)
 	return false
 }
 
@@ -215,7 +224,7 @@ func requireOwnMountNamespace(t *testing.T) {
 	denied := func(what string, err error) {
 		t.Helper()
 		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
-			skipA2(t, "A2 cannot read its isolation proof (%s: %v), so nothing was mounted: unprivileged user namespaces are restricted here, for example by AppArmor's kernel.apparmor_restrict_unprivileged_userns", what, err)
+			skipA2(t, proofDenied+" (%s: %v), so nothing was mounted: unprivileged user namespaces are restricted here, for example by AppArmor's kernel.apparmor_restrict_unprivileged_userns", what, err)
 		}
 	}
 	nonce, ino, _ := strings.Cut(marker, ":")
@@ -278,7 +287,7 @@ func probeMounts(t *testing.T) {
 		switch {
 		case err == nil:
 		case errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES):
-			skipA2(t, "A2 cannot %s in its user namespace (%v): unprivileged user namespaces are restricted here, for example by AppArmor's kernel.apparmor_restrict_unprivileged_userns", what, err)
+			skipA2(t, "A2 cannot %s "+mountsDenied+" (%v): unprivileged user namespaces are restricted here, for example by AppArmor's kernel.apparmor_restrict_unprivileged_userns", what, err)
 		default:
 			t.Fatalf("A2 mount probe: %s: %v", what, err)
 		}
