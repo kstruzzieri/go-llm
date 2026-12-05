@@ -667,15 +667,23 @@ func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
 // after the check has screened the names it reports), the loader note, the
 // temp note, then the check's, which alone also reach the operator's sink.
 // An admission refusal spawns nothing and runs no check; its result keeps
-// the refusal's class (TimedOut for an ended deadline) and a refused
-// cleanup's note.
+// the refusal's class (TimedOut for an ended deadline). A refused cleanup's
+// note is always on the error, and also in the result's notes for a
+// cancellation or a deadline, whose rendering shows the class, not the error.
 func (b *seatbeltBackend) Run(ctx context.Context, spec execSpec) (execResult, error) {
 	wrapped, before, cleanup, err := b.prepareContext(ctx, spec)
 	if err == nil {
 		err = b.dispatch(ctx, before, cleanup)
 	}
 	if err != nil {
-		return execResult{TimedOut: errors.Is(err, context.DeadlineExceeded), Notes: notesOf(err)}, err
+		// Cancellation and deadline results render their class, not the
+		// error, so a refused cleanup's note rides in Notes there; any other
+		// refusal renders the error, which already ends with it.
+		refused := execResult{TimedOut: errors.Is(err, context.DeadlineExceeded)}
+		if refused.TimedOut || errors.Is(err, context.Canceled) {
+			refused.Notes = notesOf(err)
+		}
+		return refused, err
 	}
 	defer closePin(before)
 	res, runErr := b.runner.Run(ctx, wrapped)

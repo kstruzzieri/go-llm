@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +33,22 @@ type seatbeltRunFunc func(context.Context, execSpec) (execResult, error)
 // Run invokes the function.
 func (f seatbeltRunFunc) Run(ctx context.Context, spec execSpec) (execResult, error) {
 	return f(ctx, spec)
+}
+
+// cancelingView ends the admission context at the scan's first visit, from
+// inside the real walk.
+type cancelingView struct {
+	sandboxRootView
+	once sync.Once
+	end  func()
+}
+
+// WalkDir calls end before the walk's first callback.
+func (v *cancelingView) WalkDir(start string, fn fs.WalkDirFunc) error {
+	return v.sandboxRootView.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
+		v.once.Do(v.end)
+		return fn(p, d, err)
+	})
 }
 
 // inodeOf is p's inode, read with lstat.
@@ -88,7 +106,9 @@ func TestSeatbeltRunChecksOnEveryPath(t *testing.T) {
 			spec.Screen = newOutputScreen([][]byte{[]byte(screenKey)})
 			var sink []string
 			spec.sandboxNotice = func(n string) { sink = append(sink, n) }
-			res, err := b.Run(ctx, spec)
+			var res execResult
+			var err error
+			noFDLeak(t, func() { res, err = b.Run(ctx, spec) }) // the pin closes on every path
 			if !errors.Is(err, c.err) || (c.err == nil) != (err == nil) {
 				t.Fatalf("error %v, want the runner's %v", err, c.err)
 			}
@@ -130,6 +150,29 @@ func TestSeatbeltRunChecksOnEveryPath(t *testing.T) {
 	}
 }
 
+// TestSeatbeltRunCleansTempBeforeCheck: the private temp is cleaned before
+// the check walks, so git metadata a command left in its temp is never held,
+// even with the temp base inside the workspace.
+func TestSeatbeltRunCleansTempBeforeCheck(t *testing.T) {
+	ws := canonGitTempDir(t)
+	b, _ := testSeatbeltBackend(t, seatbeltRunFunc(func(_ context.Context, s execSpec) (execResult, error) {
+		runIn(t, tmpdirOf(t, s.Env), "mkdir -p sub/.git && "+validHEADBody+" > sub/.git/HEAD")
+		return execResult{}, nil
+	}))
+	b.tempBase = filepath.Join(ws, "tmp")
+	if err := os.Mkdir(b.tempBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var sink []string
+	spec := seatbeltSpec(t, ws)
+	spec.sandboxNotice = func(n string) { sink = append(sink, n) }
+	res, err := b.Run(context.Background(), spec)
+	if err != nil || len(res.Notes) != 0 || len(sink) != 0 {
+		t.Fatalf("Run = %v, notes %q, sink %q; want a clean run with no notes", err, res.Notes, sink)
+	}
+	assertEmptyDir(t, b.tempBase)
+}
+
 // privateTemp is the one private temp prepare made under base.
 func privateTemp(t *testing.T, base string) string {
 	t.Helper()
@@ -166,13 +209,20 @@ func TestSeatbeltAdmission(t *testing.T) {
 		t.Cleanup(h.b.unlockHeld)
 		h.b.heldContended = h.end
 	}
+	// A scan-time refusal is prepare's own: dispatch is never reached.
+	noDispatch := func(t *testing.T, h hooks) {
+		h.b.beforeLaunch = func() { t.Error("dispatch reached after a refusal during the scan") }
+	}
 	midScan := func(t *testing.T, h hooks) {
 		h.b.inspect = func(ctx context.Context, v sandboxRootView, root string) (sandboxGitLayout, error) {
-			h.end()
-			l, err := inspectSandboxWorkspaceNamed(ctx, v, root)
+			l, err := inspectSandboxWorkspaceNamed(ctx, &cancelingView{sandboxRootView: v, end: h.end}, root)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("the scan returned %v after its context ended at its first visit, want the cancellation", err)
+			}
 			plantLate(t, h.ws)
 			return l, err
 		}
+		noDispatch(t, h)
 	}
 	beforeLaunch := func(t *testing.T, h hooks) {
 		h.b.beforeLaunch = func() {
@@ -215,6 +265,7 @@ func TestSeatbeltAdmission(t *testing.T) {
 				plantLate(t, h.ws)
 				return l, err
 			}
+			noDispatch(t, h)
 		}},
 		{name: "replaced before dispatch", text: "moved or replaced before spawn", steal: true, arrange: func(t *testing.T, h hooks) {
 			h.b.beforeLaunch = func() {
@@ -279,18 +330,21 @@ func TestSeatbeltAdmission(t *testing.T) {
 				if lifetime == "foreground" && res.TimedOut != (c.want == context.DeadlineExceeded) {
 					t.Fatalf("timed out %v for %v", res.TimedOut, err)
 				}
-				var wantNotes []string
+				var wantNotes, wantResNotes []string // the error's notes; a foreground result's
 				if c.steal {
 					note := replacedNote(t, temp)
 					if !strings.HasSuffix(err.Error(), "; "+note) || strings.Count(err.Error(), note) != 1 {
 						t.Fatalf("error %q, want the refused cleanup's note once at its end", err)
 					}
 					wantNotes = []string{note}
+					if c.want != nil { // only a cancellation or deadline renders its class, not the error
+						wantResNotes = wantNotes
+					}
 				} else {
 					assertEmptyDir(t, base)
 				}
-				if !slices.Equal(notesOf(err), wantNotes) || (lifetime == "foreground" && !slices.Equal(res.Notes, wantNotes)) {
-					t.Fatalf("notes %q, error notes %q; want %q", res.Notes, notesOf(err), wantNotes)
+				if !slices.Equal(notesOf(err), wantNotes) || (lifetime == "foreground" && !slices.Equal(res.Notes, wantResNotes)) {
+					t.Fatalf("notes %q, error notes %q; want %q and %q", res.Notes, notesOf(err), wantResNotes, wantNotes)
 				}
 				if len(sink) != 0 {
 					t.Fatalf("a refused admission reported %q", sink)
@@ -336,6 +390,33 @@ func TestSeatbeltAdmission(t *testing.T) {
 			}
 		})
 	}
+	// A refusal of its own renders its error, which already ends with the
+	// refused cleanup's note: the note appears once.
+	t.Run("run_command/rebound", func(t *testing.T) {
+		ws := filepath.Join(canonGitTempDir(t), "ws")
+		if err := os.Mkdir(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b, base := testSeatbeltBackend(t, &captureRunner{})
+		var temp string
+		b.beforeLaunch = func() {
+			temp = replacePrivateTemp(t, privateTemp(t, base))
+			replace(t, ws)
+		}
+		rc := NewRunCommand(mustWorkspace(t, ws), b)
+		raw := json.RawMessage(`{"argv":["/bin/echo","hi"]}`)
+		if _, err := rc.Plan(context.Background(), raw); err != nil {
+			t.Fatal(err)
+		}
+		res, err := rc.Invoke(context.Background(), raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "command failed to run: " + errSeatbeltWorkspaceMoved.Error() + "; " + replacedNote(t, temp)
+		if !res.IsError || res.Content != want {
+			t.Fatalf("result %+v\nwant error %q", res, want)
+		}
+	})
 }
 
 // TestSeatbeltScratchPinsExecutionWorkspace: under scratch the check pins
@@ -402,6 +483,22 @@ func TestSeatbeltBackgroundOwnership(t *testing.T) {
 		runIn(t, ws, "mkdir -p sub/.git && "+validHEADBody+" > sub/.git/HEAD")
 		return inodeOf(t, filepath.Join(ws, "sub/.git/HEAD"))
 	}
+	// heldOnDisk is the one held name of sub/.git, found on disk, with its
+	// HEAD checked to be head; the expected notes are built from it.
+	heldOnDisk := func(t *testing.T, ws string, head uint64) string {
+		t.Helper()
+		found, err := filepath.Glob(filepath.Join(ws, "sub/.git.golem-held-*"))
+		if err != nil || len(found) != 1 {
+			t.Fatalf("held sub/.git on disk: %q, %v; want exactly one", found, err)
+		}
+		if _, err := os.Lstat(filepath.Join(ws, "sub/.git")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("sub/.git still at its original name: %v", err)
+		}
+		if got := inodeOf(t, filepath.Join(found[0], "HEAD")); got != head {
+			t.Fatalf("held HEAD is inode %d, want %d", got, head)
+		}
+		return "sub/" + filepath.Base(found[0])
+	}
 	t.Run("start fails", func(t *testing.T) {
 		ws := canonGitTempDir(t)
 		b, _ := testSeatbeltBackend(t, nil)
@@ -423,11 +520,11 @@ func TestSeatbeltBackgroundOwnership(t *testing.T) {
 		if st.Handle != "" || !errors.Is(err, context.Canceled) {
 			t.Fatalf("start = %+v, %v; want no job and the cancellation", st, err)
 		}
-		held := heldAt(ws, sink, "sub/.git")
-		if held == "" || inodeOf(t, filepath.Join(held, "HEAD")) != head {
-			t.Fatalf("sub/.git not held with HEAD as inode %d; sink %q", head, sink)
+		wantSink := []string{heldNote("sub/.git", heldOnDisk(t, ws, head))}
+		if !slices.Equal(sink, wantSink) {
+			t.Fatalf("operator notices %q, want %q", sink, wantSink)
 		}
-		want := append([]string{replacedNote(t, temp)}, sink...)
+		want := []string{replacedNote(t, temp), wantSink[0]}
 		if got := notesOf(err); len(got) != 1 || got[0] != strings.Join(want, "\n") {
 			t.Fatalf("error notes %q, want the temp note then the git notes %q", got, want)
 		}
@@ -442,8 +539,10 @@ func TestSeatbeltBackgroundOwnership(t *testing.T) {
 		inner := &fakeProcess{pid: 4242, code: 7, killErr: killErr}
 		var temp string
 		var head uint64
+		// The repository appears as the delegate's Wait returns: a check run
+		// any earlier would not find it.
+		inner.onWait = func() { head = plant(t, ws) }
 		b.starter = &captureStarter{proc: inner, during: func(s execSpec) {
-			head = plant(t, ws)
 			temp = replacePrivateTemp(t, tmpdirOf(t, s.Env))
 		}}
 		spec := seatbeltSpec(t, ws)
@@ -465,11 +564,11 @@ func TestSeatbeltBackgroundOwnership(t *testing.T) {
 				}
 				notes = append(notes, cleanupNoteOf(proc))
 			}
-			held := heldAt(ws, sink, "sub/.git")
-			if held == "" || inodeOf(t, filepath.Join(held, "HEAD")) != head {
-				t.Fatalf("sub/.git not held with HEAD as inode %d; sink %q", head, sink)
+			wantSink := []string{heldNote("sub/.git", heldOnDisk(t, ws, head))}
+			if !slices.Equal(sink, wantSink) {
+				t.Fatalf("operator notices %q, want %q once", sink, wantSink)
 			}
-			want := strings.Join(append([]string{replacedNote(t, temp)}, sink...), "\n")
+			want := replacedNote(t, temp) + "\n" + wantSink[0]
 			if notes[0] != want || notes[1] != want {
 				t.Fatalf("notes after two Waits %q, want %q twice", notes, want)
 			}
@@ -483,16 +582,21 @@ func TestSeatbeltBackgroundOwnership(t *testing.T) {
 	})
 	for _, ok := range []bool{true, false} {
 		t.Run(fmt.Sprintf("probe ok=%v", ok), func(t *testing.T) {
-			body := "exit 0\n"
+			// The probe command makes a repository; with no check it stays.
+			body := "mkdir -p sub/.git && " + validHEADBody + " > sub/.git/HEAD\nexit 0\n"
 			if !ok {
-				body = "exit 3\n"
+				body = "mkdir -p sub/.git && " + validHEADBody + " > sub/.git/HEAD\nexit 3\n"
 			}
 			b := probeBackend(t, writeFakeSandboxExec(t, body))
+			ws := canonTempDirT(t)
 			noFDLeak(t, func() {
-				if err := b.runProbe(context.Background(), canonTempDirT(t)); (err == nil) != ok {
+				if err := b.runProbe(context.Background(), ws); (err == nil) != ok {
 					t.Fatalf("probe: %v", err)
 				}
 			})
+			if _, err := os.Lstat(filepath.Join(ws, "sub/.git/HEAD")); err != nil {
+				t.Fatalf("the probe's repository was moved: %v", err)
+			}
 			assertEmptyDir(t, b.tempBase)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
@@ -557,8 +661,15 @@ func TestSeatbeltCheckContention(t *testing.T) {
 		}()
 		<-granted
 		during := stateOf(t, filepath.Join(ws, "bare"))
-		if during.mode&0o7777 != 0o555 || during.acl.sameACL(original.acl) {
-			t.Fatalf("during the grant: mode %o, access list unchanged %v", during.mode&0o7777, during.acl.sameACL(original.acl))
+		if original.aclErr != nil || during.aclErr != nil {
+			t.Fatalf("reading bare's access list: before %v, during %v", original.aclErr, during.aclErr)
+		}
+		if during.mode&0o7777 != 0o555 || during.acl.count() != original.acl.count()+1 {
+			t.Fatalf("during the grant: mode %o, %d entries; want 0555 and one more than %d", during.mode&0o7777, during.acl.count(), original.acl.count())
+		}
+		// Renaming bare/HEAD inside bare needs delete-child and add-file there.
+		if who, f, r := leadingEntry(during.acl); who != myUUID(t) || f != abiPermit || r != abiFileChild {
+			t.Fatalf("bare's leading entry %x flags %#x rights %#x, want %x %#x %#x", who, f, r, myUUID(t), abiPermit, abiFileChild)
 		}
 		bDone, runDone := make(chan struct{}), make(chan struct{})
 		go func() {
@@ -582,7 +693,8 @@ func TestSeatbeltCheckContention(t *testing.T) {
 		close(release1)
 		<-restored
 		after := stateOf(t, filepath.Join(ws, "bare"))
-		if after.mode != original.mode || after.flags != original.flags || !after.acl.sameACL(original.acl) {
+		if after.aclErr != nil || after.mode != original.mode || after.flags != original.flags ||
+			(after.acl == nil) != (original.acl == nil) || !slices.Equal(after.acl, original.acl) {
 			t.Fatalf("restored state %+v, want %+v", after, original)
 		}
 		select {
@@ -629,9 +741,12 @@ func TestSeatbeltCheckContention(t *testing.T) {
 		if after.mode != original.mode || after.flags != original.flags || !after.acl.sameACL(original.acl) {
 			t.Fatalf("restored state %+v, want %+v", after, original)
 		}
+		if after.aclErr != nil || original.aclErr != nil || (after.acl == nil) != (original.acl == nil) || !slices.Equal(after.acl, original.acl) {
+			t.Fatalf("bare's access list after %x (%v), want %x (%v)", after.acl, after.aclErr, original.acl, original.aclErr)
+		}
 		afterHEAD := stateOf(t, filepath.Join(ws, "bare/HEAD")) // fails if HEAD left its original name
 		if afterHEAD.ino != originalHEAD.ino || afterHEAD.mode != originalHEAD.mode || afterHEAD.flags != originalHEAD.flags ||
-			!afterHEAD.acl.sameACL(originalHEAD.acl) {
+			afterHEAD.aclErr != nil || !slices.Equal(afterHEAD.acl, originalHEAD.acl) {
 			t.Fatalf("bare/HEAD after %+v, want %+v", afterHEAD, originalHEAD)
 		}
 	})
@@ -647,10 +762,15 @@ func TestSeatbeltCheckContention(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer b.unlockHeld()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
+		var live, contended bool // the waiter met the occupied lock while its context was live
+		b.heldContended = func() { contended, live = true, ctx.Err() == nil }
 		if got := b.holdNewGitContext(ctx, before, testScreen()); !slices.Equal(got, []string{incompleteGitCheck}) {
 			t.Fatalf("notes %q, want only the incomplete-check warning", got)
+		}
+		if !contended || !live || ctx.Err() == nil {
+			t.Fatalf("contended %v while live %v, context ended %v; want a live wait that then expired", contended, live, ctx.Err() != nil)
 		}
 	})
 }
@@ -672,6 +792,9 @@ func TestSeatbeltVerifierChecks(t *testing.T) {
 		held := heldAt(root, notes, "bare/HEAD")
 		if held == "" || strconv.FormatUint(inodeOf(t, held), 10) != ino {
 			t.Fatalf("bare/HEAD (inode %s) not held; notes %q", ino, notes)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "bare/HEAD")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("bare/HEAD still at its original name: %v", err)
 		}
 	}
 	t.Run("verify command", func(t *testing.T) {
@@ -696,9 +819,10 @@ func TestSeatbeltVerifierChecks(t *testing.T) {
 		if err := slot.Set(cmd); err != nil {
 			t.Fatal(err)
 		}
-		out, err := slot.Verify(context.Background(), approved())
-		if err != nil || !strings.Contains(out, "status: passed\n") {
-			t.Fatalf("observation %q, %v", out, err)
+		// One approved write with the slot attached and the verifier approved.
+		out := runStrictVerifiedOn(t, mustWorkspace(t, root), slot, nil, &freshYes{})
+		if !strings.Contains(out, "status: passed\n") {
+			t.Fatalf("observation %q", out)
 		}
 		var notes []string
 		for _, line := range strings.Split(out, "\n") {

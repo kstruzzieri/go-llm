@@ -765,11 +765,20 @@ type fakeProcess struct {
 	waitErr       error
 	killErr       error
 	killCalls     int
+	onWait        func() // run inside the first Wait, as the process exits
 }
 
-func (f *fakeProcess) PID() int                 { return f.pid }
-func (f *fakeProcess) Wait() (int, bool, error) { return f.code, f.managerKilled, f.waitErr }
-func (f *fakeProcess) Kill() error              { f.killCalls++; return f.killErr }
+func (f *fakeProcess) PID() int { return f.pid }
+
+func (f *fakeProcess) Wait() (int, bool, error) {
+	if f.onWait != nil {
+		f.onWait()
+		f.onWait = nil
+	}
+	return f.code, f.managerKilled, f.waitErr
+}
+
+func (f *fakeProcess) Kill() error { f.killCalls++; return f.killErr }
 
 func TestSeatbeltStartWrapsSpecAndCleansAfterWait(t *testing.T) {
 	starter := &captureStarter{proc: &fakeProcess{pid: 42, code: 7, managerKilled: true}}
