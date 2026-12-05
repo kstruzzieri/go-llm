@@ -323,7 +323,9 @@ the config elsewhere. Literal keys and the user config are unchanged.
   minutes for the `check_failed` attempt a check leaves when it sent a request
   and then failed with a server error, its own timeout, or a broken or
   oversized reply; a 4xx leaves none); answers in the old `capability_probes`
-  table no longer count. With `-no-cap-probe`, routing
+  table no longer count. The startup view, `-v` and `/status` name the reason
+  an inconclusive attempt recorded and when its cooldown ends (see
+  [Capability checks](golem.md#capability-checks)). With `-no-cap-probe`, routing
   also ignores stored answers. Declaring `capabilities` explicitly (as in the
   example above) makes the check unnecessary: an explicit declaration is
   authoritative and no check is sent.
