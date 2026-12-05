@@ -9,8 +9,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 // dsnURI is absolute path as an escaped file: URI with rawQuery appended,
@@ -60,9 +62,13 @@ func rawDSNMarker(dsn string) (string, error) {
 // (#891, spec §6.4, §12): the opener adds one field (the busy_timeout), so
 // at urlmaxqueryparams=1 a plain path and a file: URI, each under a fresh
 // missing parent, are refused with the final-query limit reason before the
-// parent is created; at 2 both open, and a marker written through the
+// parent is created; at 2 both open, a replacement connection has the 5 s
+// busy_timeout and begins deferred transactions (a separate writer takes the
+// write lock before the first write), and a marker written through the
 // opener reads back from the expected file through an independent URI. Red
 // on develop, which created the parent before modernc refused the query.
+// Mutations: drop Busy (the limits alone cannot tell an empty final query
+// from one holding only the timeout); force _txlock=immediate.
 func TestOpenHardenedDBDSNQueryLimitA7(t *testing.T) {
 	root := t.TempDir()
 	cases := func(limit string) map[string]string { // input -> its expected file
@@ -91,6 +97,8 @@ func TestOpenHardenedDBDSNQueryLimitA7(t *testing.T) {
 			t.Errorf("OpenHardenedDB(%q) at limit 2: %v", input, err)
 			continue
 		}
+		sqlitetest.AssertNewConnectionBusyTimeout(t, db, 5*time.Second)
+		sqlitetest.AssertNewConnectionDeferredTx(t, db, dsnURI(t, file, ""))
 		for _, q := range []string{"CREATE TABLE marker(v TEXT)", "INSERT INTO marker VALUES ('limit2')"} {
 			if _, err := db.Exec(q); err != nil {
 				t.Fatal(err)
@@ -110,12 +118,18 @@ func TestOpenHardenedDBDSNQueryLimitA7(t *testing.T) {
 // counts as one field, spec §6.4), so the raw-input PrepareDBFile and
 // SecureDBFiles refuse while the resolved forms create a 0700 parent and a
 // 0600 file and re-secure loose sidecars. "" is a no-op that creates
-// nothing. Mutations: route either resolved form, or RecordRuntime.Secure,
-// through the raw-input form.
+// nothing and touches nothing, not even a "-wal" directory in the working
+// directory. Mutations: route either resolved form, or RecordRuntime.Secure,
+// through the raw-input form; drop either "" guard.
 func TestResolvedDBFileHelpersDoNotResolve(t *testing.T) {
 	unix := runtime.GOOS != "windows" // mode bits are not portable on Windows
 	dir, cwd := t.TempDir(), t.TempDir()
 	t.Chdir(cwd)
+	// "" + "-wal" names this directory, so securing "" without the no-op
+	// guard fails with "is a directory".
+	if err := os.Mkdir(filepath.Join(cwd, "-wal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	rt, err := OpenRecordStore(t.Context(), filepath.Join(dir, "records.db"), RecordStoreConfig{})
 	if err != nil {
@@ -164,7 +178,7 @@ func TestResolvedDBFileHelpersDoNotResolve(t *testing.T) {
 	if err := SecureResolvedDBFiles(""); err != nil {
 		t.Errorf(`SecureResolvedDBFiles(""): %v; want a no-op`, err)
 	}
-	if entries, err := os.ReadDir(cwd); err != nil || len(entries) != 0 {
-		t.Errorf("working directory after the helpers: %v, %v; want it empty", entries, err)
+	if entries, err := os.ReadDir(cwd); err != nil || len(entries) != 1 || entries[0].Name() != "-wal" {
+		t.Errorf("working directory after the helpers: %v, %v; want only the -wal directory", entries, err)
 	}
 }

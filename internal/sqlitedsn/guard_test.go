@@ -200,7 +200,8 @@ func isFile(path string) bool {
 // TestHardenedOpenersResolveDiskPath: the openers that promise private
 // database files must take the file they prepare and chmod from the resolver
 // (ResolveTarget, or Resolve while it exists), and confirm before switching
-// to WAL that SQLite opened it (#648, #891). A WithBusyTimeout DSN paired with
+// to WAL that SQLite opened it (#648, #891). provider's feedback store
+// prepares no file but makes the same check in the same order (#891). A WithBusyTimeout DSN paired with
 // the raw path is the bug: the two name different files for file: URIs, ".."
 // after a symlink, and a symlinked final component. This is a static check of
 // calls and their source order in each opener, not a proof of control flow or
@@ -212,6 +213,7 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"cmd/golem/session.go", "openSession"},
 		{"mcp/server.go", "openRetrievalFeedbackWeighter"},
 		{"memory/open.go", "openHardenedDB"},
+		{"provider/routing_feedback_sqlite.go", "OpenSQLiteFeedbackStore"},
 		{"transcript/store.go", "Open"},
 	} {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {

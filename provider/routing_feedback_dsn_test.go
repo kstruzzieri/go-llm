@@ -61,8 +61,10 @@ func dsnMarker(t *testing.T, db *sql.DB) string {
 // provider.OpenSQLiteFeedbackStore (#891, spec §9.2, §12): a relative file:
 // URI is resolved once, at open, so a connection the pool opens after a
 // Chdir still reaches the first file, not the decoy in the new working
-// directory, and keeps the 5 s busy_timeout. Red on develop, which handed
-// SQLite the relative URI (mutation: open the input instead of t.DSN).
+// directory, keeps the 5 s busy_timeout and begins deferred transactions (a
+// separate writer takes the write lock before the first write). Red on
+// develop, which handed SQLite the relative URI. Mutations: open develop's
+// relative DSN instead of t.DSN; force _txlock=immediate.
 func TestOpenSQLiteFeedbackStoreDSNRelativeURI(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	first, other := t.TempDir(), t.TempDir()
@@ -79,6 +81,7 @@ func TestOpenSQLiteFeedbackStoreDSNRelativeURI(t *testing.T) {
 	}
 	t.Chdir(other)
 	sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 5*time.Second) // drops idle connections
+	sqlitetest.AssertNewConnectionDeferredTx(t, store.db, dsnFileURI(t, filepath.Join(first, "x.db"), ""))
 	if m := dsnMarker(t, store.db); m != "first" {
 		t.Errorf("a connection opened after the Chdir read marker %q, want first", m)
 	}
@@ -158,11 +161,18 @@ func TestOpenSQLiteFeedbackStoreDSNChecksMainFile(t *testing.T) {
 		}
 		names = append(names, n)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	if err := rows.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(names, []string{"marker"}) {
 		t.Errorf("the held database holds %q after the refused open, want only marker", names)
+	}
+	var m string
+	if err := conn.QueryRowContext(ctx, "SELECT v FROM marker").Scan(&m); err != nil || m != "memory" {
+		t.Errorf("held marker = %q, %v after the refused open; want memory", m, err)
 	}
 	if _, err := os.Lstat(abs); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("disk file after the refused open: %v; want none", err)

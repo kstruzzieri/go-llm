@@ -146,9 +146,11 @@ func OpenSQLiteFeedbackStore(ctx context.Context, path string, cfg SQLiteFeedbac
 	// keeps :memory: from opening a private database per connection.
 	db.SetMaxOpenConns(1)
 
-	// The first connection must have opened t.Disk ("" for none) before
-	// anything writes: a shared cache can hand a disk URI another database
-	// of the same name (#891).
+	// Verify that the first connection opened t.Disk ("" for none) before
+	// switching to WAL or running migrations: a shared cache can hand a disk
+	// URI another database of the same name (#891). Opening that connection
+	// has already run the DSN's pragmas, so a caller's
+	// _pragma=application_id=7 can write the header before this check.
 	if err := sqlitedsn.CheckMainFile(ctx, db, t.Disk); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("provider: open sqlite %q: %w", path, err)
