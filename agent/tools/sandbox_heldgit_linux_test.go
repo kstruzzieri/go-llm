@@ -27,6 +27,42 @@ import (
 // (kernels before 6.12).
 const zwj = "\u200d"
 
+// replacementsHeldInPlace: bwrap mounts git metadata over itself, so a
+// replacement at the same path came from the host and is excused.
+const replacementsHeldInPlace = false
+
+// outsideObjectsUnknown: Linux keeps Git's own access test on an object
+// directory override wherever it points.
+const outsideObjectsUnknown = false
+
+// afterRootView is the view the Unix after-walk helper reads through: the
+// path view, as bwrap's after-walk reads its /proc pin path.
+func afterRootView(root string, _ *os.File) sandboxRootView {
+	return newPathRootView(root, filepath.WalkDir)
+}
+
+// failGitReads makes the path view's lookups fail with err for the entry at
+// p: its link target and its HEAD contents. It returns the restore.
+func failGitReads(t *testing.T, p string, err error) func() {
+	t.Helper()
+	link, open := gitReadlink, openGitHEAD
+	gitReadlink = func(q string) (string, error) {
+		if q == p {
+			return "", err
+		}
+		return link(q)
+	}
+	openGitHEAD = func(q string, flag int, mode fs.FileMode) (*os.File, error) {
+		if q == p {
+			return nil, err
+		}
+		return open(q, flag, mode)
+	}
+	restore := func() { gitReadlink, openGitHEAD = link, open }
+	t.Cleanup(restore)
+	return restore
+}
+
 // casefoldLookup stands for gitLookupPath on a casefold directory: when dir
 // has no entry named name, a listed name that equals it once U+200D is
 // dropped and case is folded is the one the lookup resolves to.

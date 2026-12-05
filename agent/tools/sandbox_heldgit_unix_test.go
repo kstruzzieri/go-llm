@@ -131,6 +131,7 @@ func TestNewGitMachinery(t *testing.T) {
 		name, setup, change string
 		changeFn            func(t *testing.T, root string) // runs after change
 		want                []held
+		replaced            []held // want instead where a replacement in place is held (replacementsHeldInPlace)
 		unlisted            []string
 	}{
 		{name: "unchanged"},
@@ -250,9 +251,11 @@ func TestNewGitMachinery(t *testing.T) {
 			change: `mkdir X && mv bare.git X/.git`,
 			want:   []held{{"X/.git", heldDotGitDir, []string{"X/.git/HEAD"}}}},
 		// Host git rewrites config by lock and rename: a new inode at the same
-		// path, in a .git that is still the baseline one.
+		// path, in a .git that is still the baseline one. bwrap mounted it, so
+		// the host made the change; Seatbelt did not, so it is held there.
 		{name: "host rewrite of a baseline config",
-			change: `cp .git/config .git/config.lock && echo '[x]' >> .git/config.lock && mv .git/config.lock .git/config`},
+			change:   `cp .git/config .git/config.lock && echo '[x]' >> .git/config.lock && mv .git/config.lock .git/config`,
+			replaced: []held{{".git/config", heldGitMetadata, nil}}},
 		{name: "planted .git with config at a moved checkout's path",
 			change: `mv nested n2 && mkdir -p nested/.git && echo '[core]' > nested/.git/config`,
 			want:   []held{{"nested/.git", heldDotGitDir, nil}}},
@@ -294,8 +297,12 @@ func TestNewGitMachinery(t *testing.T) {
 					t.Errorf("%s: ID %+v, want its current identity %+v", r, h.ID, want)
 				}
 			}
-			if !reflect.DeepEqual(gotHeld, c.want) {
-				t.Errorf("held:\n got %+v\nwant %+v", gotHeld, c.want)
+			want := c.want
+			if replacementsHeldInPlace && c.replaced != nil {
+				want = c.replaced
+			}
+			if !reflect.DeepEqual(gotHeld, want) {
+				t.Errorf("held:\n got %+v\nwant %+v", gotHeld, want)
 			}
 			if u := relAll(t, root, after.unlisted); !slices.Equal(u, c.unlisted) {
 				t.Errorf("unlisted = %q, want %q", u, c.unlisted)
@@ -582,6 +589,9 @@ func TestInspectSandboxWorkspaceAfterBestEffort(t *testing.T) {
 		if !slices.Equal(got.unlisted, []string{root}) || len(got.ids) != 0 {
 			t.Errorf("unlisted %q, ids %v; want only the root unlisted", got.unlisted, got.ids)
 		}
+		if why := got.unlistedWhy[root]; why != unix.ENOENT.Error() {
+			t.Errorf("root reason %q, want %q", why, unix.ENOENT.Error())
+		}
 	})
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
@@ -820,13 +830,24 @@ func validHEAD(p string) bool {
 	return err == nil && valid
 }
 
-// inspectSandboxWorkspaceAfter inspects a test workspace using an empty credential screen.
+// inspectSandboxWorkspaceAfter inspects a test workspace using an empty
+// credential screen, through the platform's view (afterRootView). A view
+// that needs a pin it could not take leaves the root unlisted with the pin's
+// error and no identities.
 func inspectSandboxWorkspaceAfter(root string) sandboxGitLayout {
 	pin, err := os.OpenFile(root, workspaceSearchFlags|unix.O_NOFOLLOW, 0)
 	if err == nil {
 		defer func() { _ = pin.Close() }()
+	} else {
+		pin = nil
 	}
-	return inspectSandboxWorkspaceAfterPinned(context.Background(), newPathRootView(root, filepath.WalkDir), pin, testScreen())
+	view := afterRootView(root, pin)
+	if view == nil {
+		l := sandboxGitLayout{root: root, afterWalk: true}
+		l.unlist(root, err)
+		return l
+	}
+	return inspectSandboxWorkspaceAfterPinned(context.Background(), view, pin, testScreen())
 }
 
 // BenchmarkGitMachineryHardLinks measures unchanged names sharing one identity.
@@ -985,17 +1006,29 @@ func TestLookupKeysIgnoreListedHardLinks(t *testing.T) {
 	}
 }
 
-// TestLayoutWithExternalObjects recognizes host discovery when an object directory is configured.
+// TestLayoutWithExternalObjects recognizes host discovery when an object
+// directory is configured: an empty one leaves no layout, one inside the
+// workspace counts as Git would, and one outside does where the check may
+// look there (Linux) and is left unknown, with its reason, where it may not
+// (macOS, outsideObjectsUnknown).
 func TestLayoutWithExternalObjects(t *testing.T) {
 	root := canonGitTempDir(t)
-	runIn(t, root, "mkdir refs && "+validHEADBody+" > HEAD")
+	runIn(t, root, "mkdir refs objs && "+validHEADBody+" > HEAD")
+	outside := 1
+	if outsideObjectsUnknown {
+		outside = 0
+	}
 	for _, tc := range []struct {
 		objects string
 		count   int
-	}{{"", 0}, {t.TempDir(), 1}} {
+	}{{"", 0}, {filepath.Join(root, "objs"), 1}, {t.TempDir(), outside}} {
 		t.Setenv("GIT_OBJECT_DIRECTORY", tc.objects)
-		if got := inspectSandboxWorkspaceAfter(root); len(got.layoutHEADs) != tc.count {
-			t.Errorf("HEADs %v, want %d", got.layoutHEADs, tc.count)
+		got := inspectSandboxWorkspaceAfter(root)
+		if len(got.layoutHEADs) != tc.count {
+			t.Errorf("%q: HEADs %v, want %d", tc.objects, got.layoutHEADs, tc.count)
+		}
+		if unknown := len(got.unlisted) > 0; unknown != (tc.count == 0 && tc.objects != "") {
+			t.Errorf("%q: unlisted %v", tc.objects, got.unlisted)
 		}
 	}
 }
@@ -1061,26 +1094,15 @@ func TestUnknownGitBaselineKeepsEntries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := canonGitTempDir(t)
 			runIn(t, root, tc.setup)
-			path := filepath.Join(root, tc.path)
-			link, open := gitReadlink, openGitHEAD
-			t.Cleanup(func() { gitReadlink, openGitHEAD = link, open })
-			gitReadlink = func(p string) (string, error) {
-				if p == path {
-					return "", unix.EIO
-				}
-				return link(p)
-			}
-			openGitHEAD = func(p string, flag int, mode fs.FileMode) (*os.File, error) {
-				if p == path {
-					return nil, unix.EIO
-				}
-				return open(p, flag, mode)
-			}
+			restore := failGitReads(t, filepath.Join(root, tc.path), unix.EIO)
 			before, err := inspectSandboxWorkspace(root)
 			if err != nil {
 				t.Fatal(err)
 			}
-			gitReadlink, openGitHEAD = link, open
+			if why := before.baseline.unknown[filepath.Join(root, tc.path)]; why != unix.EIO.Error() {
+				t.Fatalf("baseline unknown %v, want %s with %q", before.baseline.unknown, tc.path, unix.EIO.Error())
+			}
+			restore()
 			runIn(t, root, tc.change)
 			runIn(t, root, "mkdir other && touch other/.git")
 			got := newGitMachinery(before, inspectSandboxWorkspaceAfter(root))

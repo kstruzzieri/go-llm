@@ -9,13 +9,18 @@ package tools
 // prefix or by "..", is refused before any lookup.
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
+	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,9 +28,21 @@ import (
 // errPinOutside refuses a path that is not spelled under the view's root.
 var errPinOutside = errors.New("path is outside the pinned workspace")
 
-// errPinObjectSearch refuses the object directory override until the pinned
-// view can check it.
-var errPinObjectSearch = errors.New("the configured Git object directory cannot be checked through the pinned workspace")
+// The object directory override's diagnostics; none names a path.
+var (
+	errObjectsAmbiguous = errors.New("could not establish that the Git object directory is inside the workspace")
+	//nolint:staticcheck // ST1005: shown as a sentence; Git is a proper noun
+	errObjectsOutside = errors.New("Git object directory set by GIT_OBJECT_DIRECTORY is outside the workspace")
+	errObjectsEscape  = errors.New("the configured Git object directory leaves the workspace")
+	errObjectsSymlink = errors.New("the configured Git object directory crosses a symbolic link")
+)
+
+// errCaseRuleUnknown is a volume that did not say whether it ignores case.
+var errCaseRuleUnknown = errors.New("the volume did not report whether it ignores case")
+
+// pcCaseSensitive is _PC_CASE_SENSITIVE (sys/unistd.h): 0 for a volume that
+// ignores case, positive for one that does not.
+const pcCaseSensitive = 11
 
 // pinRootView reads the workspace relative to its pin. It borrows the pin:
 // the caller closes it, after which every lookup fails. Its pointer is the
@@ -35,6 +52,10 @@ type pinRootView struct {
 	root string
 	fd   gitFDOps
 	dir  dirSys // the listing's own reads; its duplicate and close go through fd
+	// spellings are the root's proven absolute spellings, by component: the
+	// admitted one and the kernel's own path for the pin, read twice alike
+	// when the view was made (ObjectSearch).
+	spellings [][]string
 }
 
 // newPinRootView is the view that reads root, spelled as root, through pin.
@@ -43,7 +64,64 @@ func newPinRootView(pin *os.File, root string) sandboxRootView {
 	v.dir.dup = func(fd int) (int, error) { return v.fd.dup(fd) }
 	v.dir.closeFD = func(fd int) error { return v.fd.closeFD(fd) }
 	v.fd.list = func(f *os.File, emit func(string, uint8)) error { return v.dir.read(f, emit) }
+	if filepath.IsAbs(root) {
+		v.spellings = append(v.spellings, pathComps(root))
+	}
+	if rc, err := pin.SyscallConn(); err == nil {
+		var first, second string
+		var err1, err2 error
+		if rc.Control(func(fd uintptr) {
+			first, err1 = fcntlGetPath(int(fd))
+			second, err2 = fcntlGetPath(int(fd))
+		}) == nil && err1 == nil && err2 == nil && first == second && filepath.IsAbs(first) {
+			if k := pathComps(first); len(v.spellings) == 0 || !slices.Equal(k, v.spellings[0]) {
+				v.spellings = append(v.spellings, k)
+			}
+		}
+	}
 	return v
+}
+
+// fcntlGetPath is fcntl(F_GETPATH) on fd: the path the kernel now records for
+// it, each name in its stored case. The kernel writes through the buffer's
+// address, so the buffer is a heap object (getPathBuf), which never moves.
+func fcntlGetPath(fd int) (string, error) {
+	buf := getPathBuf()
+	_, err := unix.FcntlInt(uintptr(fd), unix.F_GETPATH, int(uintptr(unsafe.Pointer(buf))))
+	runtime.KeepAlive(buf)
+	if err != nil {
+		return "", err
+	}
+	n := bytes.IndexByte(buf[:], 0)
+	if n < 0 {
+		return "", unix.ENAMETOOLONG
+	}
+	return string(buf[:n]), nil
+}
+
+// getPathBuf allocates F_GETPATH's buffer; not inlined, so it escapes to the
+// heap.
+//
+//go:noinline
+func getPathBuf() *[unix.PathMax]byte { return new([unix.PathMax]byte) }
+
+// pathComps is p's components, without empty and "." ones.
+func pathComps(p string) []string {
+	return slices.DeleteFunc(strings.Split(p, "/"), func(c string) bool { return c == "" || c == "." })
+}
+
+// newRootStringView is the view root-string inspection reads through; a test
+// replaces it to record or fail the view's operations.
+var newRootStringView = newPinRootView
+
+// openRootStringView pins root for an inspection given only its path. The
+// pin is held until release, which the caller defers to its return.
+func openRootStringView(root string) (view sandboxRootView, release func(), err error) {
+	pin, err := pinWorkspace(root)
+	if err != nil {
+		return nil, nil, &fs.PathError{Op: "open", Path: root, Err: err}
+	}
+	return newRootStringView(pin, root), func() { _ = pin.Close() }, nil
 }
 
 func (v *pinRootView) Root() string  { return v.root }
@@ -63,15 +141,21 @@ func (v *pinRootView) rel(p string) ([]string, error) {
 	}
 	rest, ok := strings.CutPrefix(p, prefix)
 	if !ok {
-		return nil, &fs.PathError{Op: "lookup", Path: p, Err: errPinOutside}
+		return nil, v.refuse(p, &fs.PathError{Op: "lookup", Path: p, Err: errPinOutside})
 	}
 	comps := strings.Split(rest, "/")
 	for _, c := range comps {
 		if c == "" || c == "." || c == ".." {
-			return nil, &fs.PathError{Op: "lookup", Path: p, Err: errPinOutside}
+			return nil, v.refuse(p, &fs.PathError{Op: "lookup", Path: p, Err: errPinOutside})
 		}
 	}
 	return comps, nil
+}
+
+// refuse reports the refusal err of p, before any lookup, and returns it.
+func (v *pinRootView) refuse(p string, err error) error {
+	v.fd.refused(p, err)
+	return err
 }
 
 // dupPin duplicates the pin inside its SyscallConn, so the duplicate is
@@ -247,12 +331,172 @@ func (v *pinRootView) OpenDir(p string) (int, error) {
 	return fd, nil
 }
 
-// AdminRoot recognizes only the exact name .git.
-func (v *pinRootView) AdminRoot(base string) (bool, error) { return base == ".git", nil }
+// AdminRoot recognizes a root named .git and, on a volume that ignores case,
+// any ASCII spelling of it, as git's own lookup of .git finds one. The pin's
+// volume answers the case rule; no answer leaves the name unclassified. (Four
+// bytes that fold to .git are ASCII: no other character folds to one of its
+// letters.)
+func (v *pinRootView) AdminRoot(base string) (bool, error) {
+	if base == ".git" {
+		return true, nil
+	}
+	if len(base) != len(".git") || !strings.EqualFold(base, ".git") {
+		return false, nil
+	}
+	rc, err := v.pin.SyscallConn()
+	if err != nil {
+		return false, &fs.PathError{Op: "pathconf", Path: v.root, Err: err}
+	}
+	n, qErr := -1, error(nil)
+	if err := rc.Control(func(fd uintptr) { n, qErr = v.fd.pathconf(int(fd), pcCaseSensitive) }); err != nil {
+		return false, &fs.PathError{Op: "pathconf", Path: v.root, Err: os.ErrClosed}
+	}
+	switch {
+	case qErr != nil:
+		return false, &fs.PathError{Op: "pathconf", Path: v.root, Err: qErr}
+	case n < 0:
+		return false, &fs.PathError{Op: "pathconf", Path: v.root, Err: errCaseRuleUnknown}
+	}
+	return n == 0, nil
+}
 
-// ObjectSearch cannot yet check the override through the pin.
-func (v *pinRootView) ObjectSearch(string, *ownerAccess) (bool, error) {
-	return false, errPinObjectSearch
+// ObjectSearch applies Git's search test to the object directory override p
+// through the pin, never by host path. p must be spelled under one of the
+// root's proven spellings (spellings), component by component. A spelling
+// that differs from them only by case, or in a non-ASCII name, may still name
+// the workspace on a volume that folds names, which the root volume's rule
+// cannot settle for its ancestors: it is reported as unestablished, as is a
+// ".." among the root's own components; one that differs otherwise is
+// outside. Both are refused before any lookup. The rest of p is resolved from
+// the pin one directory at a time with the kernel's search check at each,
+// never following a symbolic link; ".." returns to the directory before it,
+// after the one it leaves is checked, and may not leave the root. A missing,
+// unsearchable or non-directory component is a negative answer, as Git's
+// access(2) gives; the override itself may be a file Git can execute.
+func (v *pinRootView) ObjectSearch(p string, _ *ownerAccess) (bool, error) {
+	if p == "" {
+		return false, nil
+	}
+	comps := pathComps(p)
+	if !filepath.IsAbs(p) {
+		return false, v.refuse(p, errObjectsAmbiguous)
+	}
+	var rest []string
+	refusal := errObjectsOutside
+	for _, s := range v.spellings {
+		r, err := underSpelling(s, comps)
+		if err == nil {
+			rest, refusal = r, nil
+			break
+		}
+		if err == errObjectsAmbiguous {
+			refusal = err
+		}
+	}
+	if refusal != nil {
+		return false, v.refuse(p, refusal)
+	}
+	fd, err := v.dupPin()
+	if err != nil {
+		return false, err
+	}
+	stack := []int{fd}
+	defer func() {
+		for _, d := range stack {
+			_ = v.fd.closeFD(d)
+		}
+	}()
+	for i, name := range rest {
+		top := stack[len(stack)-1]
+		if err := v.fd.accessat(top, ".", unix.X_OK, 0); err != nil {
+			return searchAnswer(err)
+		}
+		if name == ".." {
+			if len(stack) == 1 {
+				return false, errObjectsEscape
+			}
+			stack = stack[:len(stack)-1]
+			_ = v.fd.closeFD(top)
+			continue
+		}
+		var st unix.Stat_t
+		if err := v.fd.fstatat(top, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return searchAnswer(err)
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFLNK:
+			return false, errObjectsSymlink
+		case unix.S_IFDIR:
+		default:
+			if i < len(rest)-1 {
+				return false, nil // a lookup through it fails: ENOTDIR
+			}
+			return searchAnswer(v.fd.accessat(top, name, unix.X_OK, unix.AT_SYMLINK_NOFOLLOW))
+		}
+		child, err := v.fd.openat(top, name, workspaceSearchFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return searchAnswer(err)
+		}
+		stack = append(stack, child)
+		var held unix.Stat_t
+		if err := v.fd.fstat(child, &held); err != nil {
+			return false, err
+		}
+		if held.Dev != st.Dev || held.Ino != st.Ino {
+			return false, errFileChanged
+		}
+	}
+	return searchAnswer(v.fd.accessat(stack[len(stack)-1], ".", unix.X_OK, 0))
+}
+
+// underSpelling is comps below the root spelling s, or the refusal:
+// errObjectsAmbiguous or errObjectsOutside (see ObjectSearch).
+func underSpelling(s, comps []string) ([]string, error) {
+	if slices.Contains(comps[:min(len(s), len(comps))], "..") {
+		return nil, errObjectsAmbiguous
+	}
+	if len(comps) < len(s) {
+		return nil, errObjectsOutside // an ancestor of the root, however spelled
+	}
+	unsure := false
+	for i, want := range s {
+		switch got := comps[i]; {
+		case got == want:
+		case strings.EqualFold(got, want) || !isASCII(got) || !isASCII(want):
+			unsure = true
+		default:
+			return nil, errObjectsOutside
+		}
+	}
+	if unsure {
+		return nil, errObjectsAmbiguous
+	}
+	return comps[len(s):], nil
+}
+
+// isASCII reports whether s is all ASCII.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// searchAnswer is Git's answer for a search that ended in err: yes for none,
+// no for a missing, unsearchable or non-directory component, and unknown for
+// anything else (a symbolic link met by O_NOFOLLOW included).
+func searchAnswer(err error) (bool, error) {
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR):
+		return false, nil
+	case errors.Is(err, unix.ELOOP):
+		return false, errObjectsSymlink
+	}
+	return false, err
 }
 
 // ReadDir lists directory p, sorted by name. Each listing reads a fresh open

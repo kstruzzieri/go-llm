@@ -1,0 +1,957 @@
+//go:build darwin
+
+package tools
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// replacementsHeldInPlace: Seatbelt protects git metadata by path rule, so a
+// replacement at the same path is new (#885); bwrap mounts it and excuses it.
+const replacementsHeldInPlace = true
+
+// outsideObjectsUnknown: the macOS check never looks outside the pin, so an
+// object directory override outside it leaves the layout unknown.
+const outsideObjectsUnknown = true
+
+// afterRootView is the view the Unix after-walk helper reads through: the
+// pinned view over the fixture's spelling, as Seatbelt's after-walk reads.
+// Without a pin there is none.
+func afterRootView(root string, pin *os.File) sandboxRootView {
+	if pin == nil {
+		return nil
+	}
+	return newPinRootView(pin, root)
+}
+
+// fdPath is the path F_GETPATH reports for fd, read independently of the
+// view under test.
+func fdPath(fd int) (string, error) {
+	if fd == unix.AT_FDCWD {
+		return "AT_FDCWD", nil
+	}
+	buf := make([]byte, unix.PathMax)
+	// x/sys has no F_GETPATH wrapper that takes a buffer.
+	//nolint:staticcheck // SA1019: no libSystem wrapper for F_GETPATH
+	if _, _, e := unix.Syscall(unix.SYS_FCNTL, uintptr(fd), unix.F_GETPATH, uintptr(unsafe.Pointer(&buf[0]))); e != 0 {
+		return "", e
+	}
+	return string(buf[:bytes.IndexByte(buf, 0)]), nil
+}
+
+// volumeFolds proves by stat whether dir's volume folds case: it makes a
+// probe name and looks up a case variant, comparing identity or ENOENT.
+func volumeFolds(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, "FoldProbe")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(probe) }()
+	var a, b unix.Stat_t
+	if err := unix.Lstat(probe, &a); err != nil {
+		t.Fatal(err)
+	}
+	err := unix.Lstat(filepath.Join(dir, "FOLDPROBE"), &b)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return false
+	case err != nil:
+		t.Fatal(err)
+	case a.Dev != b.Dev || a.Ino != b.Ino:
+		t.Fatalf("case variant names another file: %d/%d vs %d/%d", a.Dev, a.Ino, b.Dev, b.Ino)
+	}
+	return true
+}
+
+// foldingWorkspace is a fresh workspace on the native temp volume, proven to
+// fold case; a case-sensitive temp volume fails t, since the cells below
+// need folding storage.
+func foldingWorkspace(t *testing.T) string {
+	t.Helper()
+	root := canonGitTempDir(t)
+	if !volumeFolds(t, root) {
+		t.Fatalf("the temp volume at %s is case-sensitive; these cells need folding storage", root)
+	}
+	return root
+}
+
+// apfsVolume attaches a fresh disposable APFS image (case-sensitive when
+// sensitive is set) at a new directory under parent and returns the mount
+// point, proven by stat to sit on its own device with the requested case
+// rule. Detach is registered at attachment: by mount point until the device
+// is known. hdiutil's status and output are kept in each failure.
+func apfsVolume(t *testing.T, parent string, sensitive bool) string {
+	t.Helper()
+	fsName := "APFS"
+	if sensitive {
+		fsName = "Case-sensitive APFS"
+	}
+	img := filepath.Join(t.TempDir(), "v.dmg")
+	if out, err := exec.Command("hdiutil", "create", "-size", "16m", "-fs", fsName, "-volname", "t885", "-ov", img).CombinedOutput(); err != nil {
+		t.Fatalf("hdiutil create %s: %v\n%s", fsName, err, out)
+	}
+	mnt := filepath.Join(parent, "mnt")
+	if err := os.Mkdir(mnt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := mnt
+	t.Cleanup(func() {
+		if out, err := exec.Command("hdiutil", "detach", "-force", target).CombinedOutput(); err != nil {
+			t.Errorf("hdiutil detach %s: %v\n%s", target, err, out)
+		}
+	})
+	out, err := exec.Command("hdiutil", "attach", "-nobrowse", "-noautoopen", "-owners", "on", "-mountpoint", mnt, img).CombinedOutput()
+	if err != nil {
+		t.Fatalf("hdiutil attach: %v\n%s", err, out)
+	}
+	if f := strings.Fields(string(out)); len(f) > 0 && strings.HasPrefix(f[0], "/dev/disk") {
+		target = f[0] // the whole image, once known
+	}
+	var m, p unix.Stat_t
+	if err := unix.Lstat(mnt, &m); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Lstat(parent, &p); err != nil {
+		t.Fatal(err)
+	}
+	if m.Dev == p.Dev {
+		t.Fatalf("%s is not a mount point (device %d, as its parent)", mnt, m.Dev)
+	}
+	if volumeFolds(t, mnt) == sensitive {
+		t.Fatalf("image %s: folding is %v, want %v", fsName, !sensitive, !sensitive)
+	}
+	return mnt
+}
+
+// fdOp is one primitive a recorded view issued, refused or had blocked.
+type fdOp struct {
+	phase, op string
+	at        string // F_GETPATH of the descriptor the call names, read before the call
+	name      string
+	err       error
+}
+
+// opRecorder records every primitive of a pinned view, by phase, and checks
+// each call's operands before it reaches the kernel: its descriptor must
+// resolve at or under inside and its name must stay relative and below it.
+// A call that fails the check is blocked (EPERM) and recorded in blocked.
+type opRecorder struct {
+	phase   string
+	inside  string
+	ops     []fdOp
+	refused []fdOp
+	blocked []fdOp
+	fail    func(op fdOp) error // an injected result for a call that passed the check
+}
+
+// admit checks op's operands; a call outside the workspace is blocked.
+func (r *opRecorder) admit(op fdOp) error {
+	ok := op.at == r.inside || strings.HasPrefix(op.at, r.inside+"/")
+	if op.name != "" && (filepath.IsAbs(op.name) || slices.Contains(strings.Split(op.name, "/"), "..")) {
+		ok = false
+	}
+	op.phase = r.phase
+	if !ok {
+		op.err = unix.EPERM
+		r.blocked = append(r.blocked, op)
+		return unix.EPERM
+	}
+	if r.fail != nil {
+		if err := r.fail(op); err != nil {
+			op.err = err
+			r.ops = append(r.ops, op)
+			return err
+		}
+	}
+	return nil
+}
+
+// issue records op with its result.
+func (r *opRecorder) issue(op fdOp, err error) {
+	op.phase, op.err = r.phase, err
+	r.ops = append(r.ops, op)
+}
+
+// call admits and issues one call on descriptor fd.
+func (r *opRecorder) call(op string, fd int, name string, do func() error) error {
+	at, err := fdPath(fd)
+	if err != nil {
+		at = "?" + err.Error()
+	}
+	o := fdOp{op: op, at: at, name: name}
+	if err := r.admit(o); err != nil {
+		return err
+	}
+	err = do()
+	r.issue(o, err)
+	return err
+}
+
+// wrap routes every primitive of v, the directory reader's included,
+// through r.
+func (r *opRecorder) wrap(v *pinRootView) {
+	f := v.fd
+	v.fd.openat = func(dir int, name string, flags int, mode uint32) (fd int, err error) {
+		err = r.call("openat", dir, name, func() error { fd, err = f.openat(dir, name, flags, mode); return err })
+		if err != nil {
+			return -1, err
+		}
+		return fd, nil
+	}
+	v.fd.fstatat = func(dir int, name string, st *unix.Stat_t, flags int) error {
+		return r.call("fstatat", dir, name, func() error { return f.fstatat(dir, name, st, flags) })
+	}
+	v.fd.fstat = func(fd int, st *unix.Stat_t) error {
+		return r.call("fstat", fd, "", func() error { return f.fstat(fd, st) })
+	}
+	v.fd.readlinkat = func(dir int, name string, buf []byte) (n int, err error) {
+		err = r.call("readlinkat", dir, name, func() error { n, err = f.readlinkat(dir, name, buf); return err })
+		return n, err
+	}
+	v.fd.accessat = func(dir int, name string, mode uint32, flags int) error {
+		return r.call("accessat", dir, name, func() error { return f.accessat(dir, name, mode, flags) })
+	}
+	v.fd.read = func(file *os.File, n int64) (b []byte, err error) {
+		err = r.call("read:"+filepath.Base(file.Name()), int(file.Fd()), "", func() error { b, err = f.read(file, n); return err })
+		return b, err
+	}
+	v.fd.rename = func(from int, fromName string, to int, toName string) error {
+		if err := r.call("rename-to", to, toName, func() error { return nil }); err != nil {
+			return err
+		}
+		return r.call("rename", from, fromName, func() error { return f.rename(from, fromName, to, toName) })
+	}
+	v.fd.dup = func(fd int) (n int, err error) {
+		err = r.call("dup", fd, "", func() error { n, err = f.dup(fd); return err })
+		return n, err
+	}
+	v.fd.closeFD = func(fd int) error {
+		return r.call("close", fd, "", func() error { return f.closeFD(fd) })
+	}
+	v.fd.closeFile = func(file *os.File) error {
+		return r.call("close:"+filepath.Base(file.Name()), int(file.Fd()), "", func() error { return f.closeFile(file) })
+	}
+	v.fd.pathconf = func(fd, name int) (n int, err error) {
+		err = r.call("pathconf", fd, "", func() error { n, err = f.pathconf(fd, name); return err })
+		return n, err
+	}
+	v.fd.refused = func(p string, err error) {
+		r.refused = append(r.refused, fdOp{phase: r.phase, op: "refused", name: p, err: err})
+		f.refused(p, err)
+	}
+	d := v.dir
+	v.dir.fdopendir = func(fd int) (dir uintptr, err error) {
+		err = r.call("fdopendir", fd, "", func() error { dir, err = d.fdopendir(fd); return err })
+		return dir, err
+	}
+	v.dir.readdir = func(dir uintptr, entry *unix.Dirent, result **unix.Dirent) unix.Errno {
+		e := d.readdir(dir, entry, result)
+		r.issue(fdOp{op: "readdir"}, e)
+		if e == 0 {
+			r.ops[len(r.ops)-1].err = nil
+		}
+		return e
+	}
+	v.dir.closedir = func(dir uintptr) {
+		d.closedir(dir)
+		r.issue(fdOp{op: "closedir"}, nil)
+	}
+}
+
+// count is how many of r's issued calls in phase have op (a prefix match
+// when op ends in ':') and name.
+func (r *opRecorder) count(phase, op, name string) int {
+	n := 0
+	for _, o := range r.ops {
+		if o.phase == phase && (o.op == op || strings.HasSuffix(op, ":") && strings.HasPrefix(o.op, op)) && (name == "*" || o.name == name) {
+			n++
+		}
+	}
+	return n
+}
+
+// recordRootString routes root-string inspection's view through r for the
+// rest of the test, with wrapExtra applied after.
+func recordRootString(t *testing.T, r *opRecorder) {
+	t.Helper()
+	old := newRootStringView
+	newRootStringView = func(pin *os.File, root string) sandboxRootView {
+		v := old(pin, root).(*pinRootView)
+		r.wrap(v)
+		return v
+	}
+	t.Cleanup(func() { newRootStringView = old })
+}
+
+// liveCheck runs the post-run check on before with a fresh live pin on root,
+// its after-walk and holds reading through a pinned view r records (when
+// set). It returns the rendered notes and the after-walk.
+func liveCheck(t *testing.T, root string, before sandboxGitLayout, r *opRecorder) []string {
+	t.Helper()
+	pin, err := pinWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pin.Close() }()
+	v := newPinRootView(pin, root).(*pinRootView)
+	if r != nil {
+		r.wrap(v)
+	}
+	before.pin = pin
+	base := *collected(t, before)
+	base.view = v
+	before.baseline = &base
+	var c postRunChecker
+	return c.holdNewGit(before, testScreen())
+}
+
+// failGitReads makes the platform view's lookups fail with err for the entry
+// at p: its link target and its HEAD contents. It returns the restore.
+func failGitReads(t *testing.T, p string, err error) func() {
+	t.Helper()
+	old := newRootStringView
+	newRootStringView = func(pin *os.File, root string) sandboxRootView {
+		v := old(pin, root).(*pinRootView)
+		readlinkat, openat := v.fd.readlinkat, v.fd.openat
+		matches := func(dir int, name string) bool {
+			at, e := fdPath(dir)
+			return e == nil && filepath.Join(at, name) == p
+		}
+		v.fd.readlinkat = func(dir int, name string, buf []byte) (int, error) {
+			if matches(dir, name) {
+				return 0, err
+			}
+			return readlinkat(dir, name, buf)
+		}
+		v.fd.openat = func(dir int, name string, flags int, mode uint32) (int, error) {
+			if flags&unix.O_DIRECTORY == 0 && matches(dir, name) {
+				return -1, err
+			}
+			return openat(dir, name, flags, mode)
+		}
+		return v
+	}
+	restore := func() { newRootStringView = old }
+	t.Cleanup(restore)
+	return restore
+}
+
+// heldRel spells each held item as relPath:kind.
+func heldRel(root string, items []heldItem) []string {
+	var out []string
+	for _, it := range items {
+		out = append(out, relOf(root, it.Path))
+	}
+	return out
+}
+
+// collected is l's post-run baseline, failing the test when admission
+// collected none.
+func collected(t *testing.T, l sandboxGitLayout) *sandboxGitLayout {
+	t.Helper()
+	if l.baseline == nil {
+		t.Fatal("normal admission collected no post-run baseline")
+	}
+	return l.baseline
+}
+
+// setSelector makes v's case-rule query return n, err.
+func setSelector(v *pinRootView, n int, err error, calls *int) {
+	v.fd.pathconf = func(int, int) (int, error) {
+		*calls++
+		return n, err
+	}
+}
+
+// TestDarwinAdministrativeRoot: a workspace opened at a Git directory is
+// recognized by the pinned root's own name, ignoring ASCII case only where
+// the volume folds, and an unanswered case rule stays local to that slot.
+func TestDarwinAdministrativeRoot(t *testing.T) {
+	repo := "mkdir -p objects refs && " + validHEADBody + " > HEAD"
+	t.Run("folding-apfs", func(t *testing.T) {
+		root := filepath.Join(foldingWorkspace(t), ".GIT")
+		if err := os.Mkdir(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runIn(t, root, repo)
+		before, err := inspectSandboxWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dirs := collected(t, before).dotGitDirs; !slices.Contains(dirs, root) {
+			t.Fatalf("before-walk: .GIT root not a Git directory: %v", dirs)
+		}
+		runIn(t, root, "mkdir hooks && echo P > hooks/pre-commit")
+		after := inspectSandboxWorkspaceAfter(root)
+		if !slices.Contains(after.dotGitDirs, root) {
+			t.Fatalf("after-walk: .GIT root not a Git directory: %v", after.dotGitDirs)
+		}
+		if got := heldRel(root, newGitMachinery(before, after)); !slices.Equal(got, []string{"hooks"}) {
+			t.Errorf("held %q, want the new hooks", got)
+		}
+	})
+	t.Run("sensitive-apfs", func(t *testing.T) {
+		mnt := apfsVolume(t, canonGitTempDir(t), true)
+		for _, c := range []struct {
+			name  string
+			admin bool
+		}{{".GIT", false}, {".git", true}} { // the literal name stays a positive control
+			root := filepath.Join(mnt, c.name)
+			if err := os.Mkdir(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			runIn(t, root, repo)
+			before, err := inspectSandboxWorkspace(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := inspectSandboxWorkspaceAfter(root)
+			if got := slices.Contains(collected(t, before).dotGitDirs, root); got != c.admin {
+				t.Errorf("%s before-walk: administrative %v, want %v", c.name, got, c.admin)
+			}
+			if got := slices.Contains(after.dotGitDirs, root); got != c.admin {
+				t.Errorf("%s after-walk: administrative %v, want %v", c.name, got, c.admin)
+			}
+		}
+	})
+	t.Run("exact .git asks nothing", func(t *testing.T) {
+		root := filepath.Join(canonGitTempDir(t), ".git")
+		if err := os.Mkdir(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		v, _ := pinnedView(t, root)
+		calls := 0
+		setSelector(v, -1, unix.EIO, &calls)
+		if admin, err := v.AdminRoot(".git"); !admin || err != nil || calls != 0 {
+			t.Errorf("AdminRoot(.git) = %v, %v after %d selector calls; want true, nil, 0", admin, err, calls)
+		}
+		if admin, err := v.AdminRoot("work"); admin || err != nil || calls != 0 {
+			t.Errorf("AdminRoot(work) = %v, %v after %d selector calls; want false, nil, 0", admin, err, calls)
+		}
+	})
+	type fault struct {
+		name string
+		n    int
+		err  error
+	}
+	for _, f := range []fault{{"selector error", -1, unix.EIO}, {"no answer", -1, nil}} {
+		for _, pass := range []string{"before", "after", "both"} {
+			t.Run(f.name+"/"+pass, func(t *testing.T) {
+				parent := foldingWorkspace(t)
+				root := filepath.Join(parent, ".GIT")
+				if err := os.Mkdir(root, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				runIn(t, root, repo+" && echo '[core]' > config")
+				r := &opRecorder{inside: root}
+				calls := 0
+				old := newRootStringView
+				newRootStringView = func(pin *os.File, p string) sandboxRootView {
+					v := old(pin, p).(*pinRootView)
+					r.wrap(v)
+					if pass != "after" {
+						setSelector(v, f.n, f.err, &calls)
+					}
+					return v
+				}
+				t.Cleanup(func() { newRootStringView = old })
+				r.phase = "before"
+				before, err := inspectSandboxWorkspace(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				newRootStringView = old
+				runIn(t, root, "mkdir -p sub/.git/hooks && echo '[x]' > config.new && mv config.new config")
+				pin, err := pinWorkspace(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = pin.Close() }()
+				v := newPinRootView(pin, root).(*pinRootView)
+				r.phase = "after"
+				r.wrap(v)
+				if pass != "before" {
+					setSelector(v, f.n, f.err, &calls)
+				}
+				before.pin = pin
+				base := *collected(t, before)
+				base.view = v
+				before.baseline = &base
+				var c postRunChecker
+				notes := c.holdNewGit(before, testScreen())
+				if calls == 0 {
+					t.Fatal("the injected selector was never asked")
+				}
+				var coverage []string
+				for _, n := range notes {
+					if strings.HasPrefix(n, "WARNING: could not") {
+						coverage = append(coverage, n)
+					}
+				}
+				if len(coverage) != 1 || !strings.Contains(coverage[0], " . ") {
+					t.Errorf("coverage warnings %q, want exactly one naming the root", coverage)
+				}
+				for _, o := range append(r.ops, r.blocked...) {
+					if o.at == parent {
+						t.Errorf("%s: %s %q in the root's parent", o.phase, o.op, o.name)
+					}
+				}
+				if len(r.blocked) != 0 {
+					t.Errorf("blocked calls %+v", r.blocked)
+				}
+				if _, err := os.Lstat(root); err != nil {
+					t.Errorf("the root was moved: %v", err)
+				}
+				if _, err := os.Lstat(filepath.Join(root, "config")); err != nil {
+					t.Errorf("the ambiguous slot's config was held: %v", err)
+				}
+				if _, err := os.Lstat(filepath.Join(root, "sub/.git")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the independently recognized sub/.git was not held (%v); notes %q", err, notes)
+				}
+			})
+		}
+	}
+}
+
+// TestDarwinGitLookups: the walks find git's names by kernel lookup, so on
+// folding APFS every spelling the volume resolves is found, and on
+// case-sensitive APFS the variants stay distinct while the literal names are
+// still found.
+func TestDarwinGitLookups(t *testing.T) {
+	const kelvin, longS = "K", "ſ"
+	base := "mkdir -p r/.git/objects r/.git/refs && " + validHEADBody + " > r/.git/HEAD"
+	change := "echo '[core]' > r/.git/CONFIG && " + // an individual config
+		"mkdir -p b/objects b/refs && " + validHEADBody + " > b/head && " + // lowercase head
+		"mkdir -p c/object" + longS + " c/ref" + longS + " && " + validHEADBody + " > c/HEAD && " + // long s
+		"mkdir r/.git/hoo" + kelvin + "s && echo P > r/.git/hoo" + kelvin + "s/pre-commit" // Kelvin sign
+	literal := "echo '[core]' > l/.git/config && mkdir -p d/objects d/refs && " + validHEADBody + " > d/HEAD"
+	run := func(t *testing.T, root string, fold bool) {
+		runIn(t, root, base+" && mkdir -p l/.git/objects l/.git/refs && "+validHEADBody+" > l/.git/HEAD")
+		before, err := inspectSandboxWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runIn(t, root, change+" && "+literal)
+		var st unix.Stat_t
+		if err := unix.Lstat(filepath.Join(root, "b/HEAD"), &st); errors.Is(err, unix.ENOENT) == fold {
+			t.Fatalf("b/HEAD lookup: %v; the volume's folding is not %v", err, fold)
+		}
+		got := heldRel(root, newGitMachinery(before, inspectSandboxWorkspaceAfter(root)))
+		want := []string{"d", "l/.git/config"}
+		if fold {
+			want = []string{"b", "c", "d", "l/.git/config", "r/.git/config", "r/.git/hooks"}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("held %q, want %q", got, want)
+		}
+	}
+	t.Run("folding-apfs", func(t *testing.T) {
+		root := foldingWorkspace(t)
+		run(t, root, true)
+	})
+	t.Run("sensitive-apfs", func(t *testing.T) {
+		mnt := apfsVolume(t, canonGitTempDir(t), true)
+		root := filepath.Join(mnt, "ws")
+		if err := os.Mkdir(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		run(t, root, false)
+	})
+}
+
+// TestDarwinObjectDirectory: an inherited GIT_OBJECT_DIRECTORY is resolved
+// through the pin when a proven spelling of the workspace prefixes it, and is
+// otherwise left unknown with a screened reason, without any host lookup.
+func TestDarwinObjectDirectory(t *testing.T) {
+	parent, root := workspaceUnder(t)
+	runIn(t, root, "mkdir -p objs/sub locked bare/refs && chmod 0 locked && "+validHEADBody+" > bare/HEAD && ln -s objs link && touch file")
+	restoreModes(t, root)
+	outside := filepath.Join(parent, "elsewhere")
+	runIn(t, parent, "mkdir -p elsewhere ws2/objs")
+	v, pin := pinnedView(t, root)
+	getpath, err := fdPath(int(pin.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// After the pin, the host path names another directory: every positive
+	// search below must reach the pinned one.
+	runIn(t, parent, "mv ws ws.pinned && mkdir -p ws/objs ws/bare/refs && chmod 0 ws/objs")
+	r := &opRecorder{inside: filepath.Join(parent, "ws.pinned"), phase: "search"}
+	r.wrap(v)
+	const ambiguous = "could not establish that the Git object directory is inside the workspace"
+	const outsideWhy = "Git object directory set by GIT_OBJECT_DIRECTORY is outside the workspace"
+	for _, c := range []struct {
+		name, p string
+		ok      bool
+		why     string // "" for a definite answer
+	}{
+		{"admitted alias", root + "/objs", true, ""},
+		{"admitted alias, trailing", root + "/objs/sub/", true, ""},
+		{"through dot-dot", root + "/objs/sub/../sub", true, ""},
+		{"F_GETPATH prefix", getpath + "/objs", true, ""},
+		{"empty", "", false, ""},
+		{"missing", root + "/none", false, ""},
+		{"missing before dot-dot", root + "/none/../objs", false, ""},
+		{"unsearchable before dot-dot", root + "/locked/../objs", false, ""},
+		{"inaccessible", root + "/locked", false, ""},
+		{"not a directory", root + "/file", false, ""},
+		{"symlink", root + "/link", false, "symbolic link"},
+		{"escaping", root + "/../elsewhere", false, "leaves the workspace"},
+		{"sibling prefix", filepath.Join(parent, "ws2/objs"), false, outsideWhy},
+		{"outside", outside, false, outsideWhy},
+		{"ancestor", parent, false, outsideWhy},
+		{"case variant of the root", filepath.Join(parent, "WS/objs"), false, ambiguous},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			n := len(r.ops)
+			ok, err := v.ObjectSearch(c.p, nil)
+			if ok != c.ok || (c.why == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), c.why) {
+				t.Errorf("ObjectSearch(%q) = %v, %v; want %v with reason %q", c.p, ok, err, c.ok, c.why)
+			}
+			if c.why == outsideWhy || c.why == ambiguous {
+				if len(r.ops) != n {
+					t.Errorf("prefix refusal issued %d calls", len(r.ops)-n)
+				}
+			}
+			if len(r.blocked) != 0 {
+				t.Fatalf("host or escaping calls: %+v", r.blocked)
+			}
+		})
+	}
+	t.Run("kernel spelling", func(t *testing.T) {
+		// Admitted through a case variant of its own name, the workspace is
+		// still proven under the kernel's spelling of the pin.
+		if !volumeFolds(t, parent) {
+			t.Fatal("needs folding storage")
+		}
+		pinned := filepath.Join(parent, "ws.pinned")
+		v, _ := pinnedView(t, filepath.Join(parent, "WS.PINNED"))
+		r := &opRecorder{inside: pinned, phase: "kernel"}
+		r.wrap(v)
+		for _, p := range []string{pinned + "/objs", filepath.Join(parent, "WS.PINNED/objs")} {
+			if ok, err := v.ObjectSearch(p, nil); !ok || err != nil {
+				t.Errorf("ObjectSearch(%q) = %v, %v; want a positive pinned search", p, ok, err)
+			}
+		}
+		if len(r.blocked) != 0 || len(r.refused) != 0 {
+			t.Errorf("blocked %+v, refused %+v", r.blocked, r.refused)
+		}
+	})
+	t.Run("third ancestor spelling", func(t *testing.T) {
+		// A spelling of the workspace through a case variant of an
+		// ancestor, proven by stat to reach the pinned directory before the
+		// replacement (exec_darwin_test.go's case-alias fixture).
+		if !volumeFolds(t, parent) {
+			t.Fatal("needs folding storage")
+		}
+		up := filepath.Dir(parent) // the test's own temp directory: its name has letters
+		third := filepath.Join(filepath.Dir(up), strings.ToUpper(filepath.Base(up)), filepath.Base(parent), "ws.pinned")
+		if third == filepath.Join(parent, "ws.pinned") {
+			t.Fatalf("%s is no case variant", third)
+		}
+		if ino := statIno(t, third); ino != statIno(t, filepath.Join(parent, "ws.pinned")) {
+			t.Fatalf("%s is not the pinned workspace", third)
+		}
+		// Proving it inside would query a prefix above the pin, which the
+		// check never does: unestablished, unaccessed, and the layout unknown.
+		// A view pinned where the workspace now is, so its captured kernel
+		// path is current.
+		v, _ := pinnedView(t, filepath.Join(parent, "ws.pinned"))
+		r := &opRecorder{inside: filepath.Join(parent, "ws.pinned"), phase: "third"}
+		r.wrap(v)
+		ok, err := v.ObjectSearch(third+"/objs", nil)
+		if ok || err == nil || !strings.Contains(err.Error(), ambiguous) {
+			t.Errorf("ObjectSearch(%q) = %v, %v; want unestablished (%q)", third+"/objs", ok, err, ambiguous)
+		}
+		if len(r.ops) != 0 || len(r.blocked) != 0 {
+			t.Errorf("unestablished prefix issued %d calls, blocked %+v", len(r.ops), r.blocked)
+		}
+		t.Setenv("GIT_OBJECT_DIRECTORY", third+"/objs")
+		after := inspectSandboxWorkspaceAfter(filepath.Join(parent, "ws.pinned"))
+		var whys []string
+		for _, w := range after.unlistedWhy {
+			whys = append(whys, w)
+		}
+		if len(after.layoutHEADs) != 0 || !slices.Contains(whys, ambiguous) {
+			t.Errorf("walk: layout HEADs %v, reasons %q; want none and %q", after.layoutHEADs, whys, ambiguous)
+		}
+	})
+	t.Run("walk", func(t *testing.T) {
+		// An outside override leaves the layout unknown, with its reason, and
+		// holds nothing for it; an inside one counts as Git would.
+		for _, c := range []struct {
+			obj     string
+			layouts int
+			why     string
+		}{{filepath.Join(parent, "ws.pinned/objs"), 1, ""}, {outside, 0, outsideWhy}} {
+			t.Setenv("GIT_OBJECT_DIRECTORY", c.obj)
+			after := inspectSandboxWorkspaceAfter(filepath.Join(parent, "ws.pinned"))
+			if len(after.layoutHEADs) != c.layouts {
+				t.Errorf("%s: layout HEADs %v, want %d", c.obj, after.layoutHEADs, c.layouts)
+			}
+			var whys []string
+			for _, w := range after.unlistedWhy {
+				whys = append(whys, w)
+			}
+			if c.why != "" && !slices.Contains(whys, c.why) {
+				t.Errorf("%s: reasons %q, want %q", c.obj, whys, c.why)
+			}
+		}
+	})
+}
+
+// TestDarwinProtectedReplacement: Seatbelt excuses no replacement in place,
+// so a host rewrite of config in an unchanged .git is new and held alone,
+// with the new contents.
+func TestDarwinProtectedReplacement(t *testing.T) {
+	root := canonGitTempDir(t)
+	writeGitFixture(t, root)
+	before, err := inspectSandboxWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := collected(t, before).mounted; m == nil || len(m) != 0 {
+		t.Fatalf("baseline mounted map %v, want non-nil and empty", m)
+	}
+	dotGit := entryIDOf(t, filepath.Join(root, ".git"))
+	old, err := os.Open(filepath.Join(root, ".git/config")) // keeps the old inode live
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	runIn(t, root, "cp .git/config .git/config.lock && echo '[x]' >> .git/config.lock && mv .git/config.lock .git/config && "+
+		"mv nested moved")
+	want, err := os.ReadFile(filepath.Join(root, ".git/config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entryIDOf(t, filepath.Join(root, ".git")) != dotGit {
+		t.Fatal("the fixture changed .git")
+	}
+	// The screen withholds .git/config's name (a credential path); the held
+	// name below shows which entry moved.
+	notes := liveCheck(t, root, before, nil)
+	if len(notes) != 1 || !strings.HasPrefix(notes[0], "WARNING: held back new git metadata at ") {
+		t.Fatalf("notes %q, want one hold", notes)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var heldAs []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "config.") {
+			heldAs = append(heldAs, e.Name())
+		}
+	}
+	if len(heldAs) != 1 {
+		t.Fatalf("held names %q", heldAs)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, ".git", heldAs[0])); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("held config %q (%v), want the replacement %q", got, err, want)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "moved/.git/config")); err != nil {
+		t.Errorf("the moved checkout's config was touched: %v", err)
+	}
+}
+
+// TestDarwinWalkMount: a mount below the pin is walked and held through,
+// spelled under the workspace, on a volume that is local and honors
+// ownership.
+func TestDarwinWalkMount(t *testing.T) {
+	t.Run("eligible-nested-mount", func(t *testing.T) {
+		root := canonGitTempDir(t)
+		mnt := apfsVolume(t, root, false)
+		restoreModes(t, mnt)
+		var rootSt, mntSt unix.Stat_t
+		if err := unix.Lstat(root, &rootSt); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := unix.Open(mnt, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unix.Close(fd) }()
+		var fs unix.Statfs_t
+		if err := unix.Fstat(fd, &mntSt); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Fstatfs(fd, &fs); err != nil {
+			t.Fatal(err)
+		}
+		if mntSt.Dev == rootSt.Dev || int(mntSt.Uid) != os.Geteuid() ||
+			fs.Flags&unix.MNT_LOCAL == 0 || fs.Flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
+			t.Fatalf("mount not eligible: dev %d (root %d), uid %d, flags %#x", mntSt.Dev, rootSt.Dev, mntSt.Uid, fs.Flags)
+		}
+		if got, err := fdPath(fd); err != nil || got != mnt {
+			t.Fatalf("F_GETPATH %q, %v; want %q", got, err, mnt)
+		}
+		if acl, err := unix.Fpathconf(fd, 13); err != nil || acl <= 0 { // _PC_EXTENDED_SECURITY_NP (sys/unistd.h)
+			t.Fatalf("no ACL support on the mount: %d, %v", acl, err)
+		}
+		before, err := inspectSandboxWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runIn(t, mnt, "mkdir -p bare/objects bare/refs locked/.git/hooks && "+validHEADBody+" > bare/HEAD && chmod 0555 locked")
+		r := &opRecorder{inside: root, phase: "after"}
+		notes := liveCheck(t, root, before, r)
+		if _, err := os.Lstat(filepath.Join(mnt, "bare/HEAD")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("bare/HEAD on the mount was not held: %v; notes %q", err, notes)
+		}
+		if _, err := os.Lstat(filepath.Join(mnt, "locked/.git")); err != nil {
+			t.Errorf("locked/.git moved without a change: %v", err)
+		}
+		denied, moved := 0, 0
+		for _, o := range r.ops {
+			if o.op == "rename" {
+				if errors.Is(o.err, unix.EACCES) {
+					denied++
+				} else if o.err == nil {
+					moved++
+					if !strings.HasPrefix(o.at, mnt) {
+						t.Errorf("rename under %q, want under the mount", o.at)
+					}
+				}
+			}
+		}
+		if denied != 1 || moved != 1 {
+			t.Errorf("renames: %d denied, %d moved; want 1 and 1 (%+v)", denied, moved, r.ops)
+		}
+		if !slices.ContainsFunc(notes, func(n string) bool { return strings.HasPrefix(n, "WARNING") && strings.Contains(n, "mnt/locked/.git") }) {
+			t.Errorf("no warning for the denied hold: %q", notes)
+		}
+	})
+}
+
+// TestDarwinDiscoveryCoverage: a directory the after-walk cannot list is
+// reported, its siblings still walked, and the administrative scan, run on
+// its own, keeps both its coverage warnings and what a named lookup reaches.
+func TestDarwinDiscoveryCoverage(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	t.Run("primary and named .git walks", func(t *testing.T) {
+		root := canonGitTempDir(t)
+		restoreModes(t, root)
+		before, err := inspectSandboxWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runIn(t, root, "mkdir -p hid/x ok/.git/hooks u/.git/a/b u/.git/c/.git/hooks && chmod 0333 hid u u/.git/a")
+		r := &opRecorder{inside: root, phase: "after"}
+		notes := liveCheck(t, root, before, r)
+		for _, d := range []string{"hid", "u", "u/.git/a"} {
+			if !slices.ContainsFunc(notes, func(n string) bool { return strings.Contains(n, "could not check "+d+" ") }) {
+				t.Errorf("no warning for %s: %q", d, notes)
+			}
+		}
+		for _, h := range []string{"ok/.git", "u/.git/c/.git"} {
+			if _, err := os.Lstat(filepath.Join(root, h)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s not held: %v; notes %q", h, err, notes)
+			}
+		}
+	})
+	t.Run("one warning per spelling", func(t *testing.T) {
+		root := foldingWorkspace(t)
+		runIn(t, root, "mkdir -p a/.GIT/x")
+		pin, err := pinWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pin.Close() }()
+		v := newPinRootView(pin, root).(*pinRootView)
+		r := &opRecorder{inside: root, phase: "after"}
+		listings := map[string]int{}
+		r.fail = func(op fdOp) error {
+			if op.op != "openat" || filepath.Base(op.at) != "a" {
+				return nil
+			}
+			listings[op.name]++
+			switch {
+			case op.name == ".GIT" && listings[op.name] == 1:
+				return unix.EACCES
+			case op.name == ".GIT":
+				return unix.EIO
+			case op.name == ".git":
+				return unix.ENOTDIR
+			}
+			return nil
+		}
+		r.wrap(v)
+		l := sandboxGitLayout{root: root, view: v, afterWalk: true, collect: true, access: newOwnerAccess(pin), screen: testScreen()}
+		for _, start := range []string{"a/.GIT", "a/.GIT", "a/.git"} {
+			l.walkAfter(context.Background(), filepath.Join(root, start))
+		}
+		want := map[string]string{"a/.GIT": "permission denied", "a/.git": "not a directory"}
+		if got := relAll(t, root, l.unlisted); !slices.Equal(got, []string{"a/.GIT", "a/.git"}) {
+			t.Fatalf("unlisted %q", got)
+		}
+		for rel, why := range want {
+			if got := l.unlistedWhy[filepath.Join(root, rel)]; got != why {
+				t.Errorf("%s: first reason %q, want %q", rel, got, why)
+			}
+		}
+		l.pin = pin
+		var notes []string
+		reportGitHolds(context.Background(), l, nil, "r", func(line string, _ bool) { notes = append(notes, line) })
+		for rel, why := range want {
+			n := 0
+			for _, line := range notes {
+				if strings.Contains(line, "could not check "+rel+" ") && strings.Contains(line, "("+why+")") {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Errorf("%s: %d warnings with %q in %q", rel, n, why, notes)
+			}
+		}
+	})
+	t.Run("administrative scan on its own", func(t *testing.T) {
+		root := canonGitTempDir(t)
+		restoreModes(t, root)
+		runIn(t, root, "mkdir -p .git/worktrees/w .git/modules/m/hooks .git/modules/known && echo '[core]' > .git/modules/m/config && "+
+			validHEADBody+" > .git/modules/m/HEAD && chmod 0333 .git/worktrees .git/modules/m")
+		pin, err := pinWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pin.Close() }()
+		v := newPinRootView(pin, root).(*pinRootView)
+		r := &opRecorder{inside: root, phase: "admin"}
+		r.wrap(v)
+		l := sandboxGitLayout{root: root, view: v, afterWalk: true, collect: true, access: newOwnerAccess(pin), screen: testScreen()}
+		if err := scanGitDir(context.Background(), filepath.Join(root, ".git"), &l); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []string{".git/worktrees", ".git/modules"} {
+			if !slices.Contains(relAll(t, root, l.containers), c) {
+				t.Errorf("container %s not recorded: %q", c, relAll(t, root, l.containers))
+			}
+		}
+		if got := relAll(t, root, l.unlisted); !slices.Equal(got, []string{".git/modules/m", ".git/worktrees"}) && !slices.Equal(got, []string{".git/worktrees", ".git/modules/m"}) {
+			t.Errorf("unlisted %q, want the worktrees container and the modules child", got)
+		}
+		if !slices.Contains(relAll(t, root, l.intermediates), ".git/modules/known") {
+			t.Errorf("modules listing did not show its known child: intermediates %q", relAll(t, root, l.intermediates))
+		}
+		if !slices.Contains(relAll(t, root, l.gitDirs), ".git/modules/m") || !slices.Contains(relAll(t, root, l.metadata), ".git/modules/m/config") {
+			t.Errorf("named HEAD did not reach m's metadata: git dirs %q, metadata %q", relAll(t, root, l.gitDirs), relAll(t, root, l.metadata))
+		}
+		if len(r.blocked) != 0 || l.access.hasTemporaryGrants() {
+			t.Errorf("blocked %+v, grants %v", r.blocked, l.access.hasTemporaryGrants())
+		}
+	})
+}

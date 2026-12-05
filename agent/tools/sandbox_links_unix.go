@@ -82,6 +82,10 @@ type sandboxGitLayout struct {
 	// unlistedWhy is the first reason the after-walk recorded for a
 	// directory, by path, with no path in its text.
 	unlistedWhy map[string]string
+	// adminUnknown is why the walk could not tell whether the root's own name
+	// makes it a Git directory (noteAdministrativeRoot); empty when it could.
+	// Only the root's administrative slot is left uncompared.
+	adminUnknown string
 	// warnings are the after-walk's own warnings: a mode it opened up and
 	// could not put back.
 	warnings []string
@@ -106,7 +110,7 @@ type sandboxGitLayout struct {
 	// collect records what only the post-run check uses: .git links, layouts
 	// and their HEADs (whose contents it reads), container links
 	// and identities. The before-walk does so where that check runs
-	// (postRunCollect); macOS's Seatbelt inspection reads only what it mounts.
+	// (postRunCollect).
 	collect bool
 }
 
@@ -144,7 +148,12 @@ type gitDirKey struct {
 // of the pass limit fails the spawn. An unsandboxed same-UID process can
 // still race this final host check under the documented threat model.
 func inspectSandboxWorkspace(root string) (sandboxGitLayout, error) {
-	return inspectSandboxWorkspaceWithWalk(root, filepath.WalkDir)
+	view, release, err := openRootStringView(root)
+	if err != nil {
+		return sandboxGitLayout{}, fmt.Errorf("tools: sandbox inspect workspace entry %q: %w", ".", err)
+	}
+	defer release()
+	return inspectSandboxWorkspaceNamed(context.Background(), view, root)
 }
 
 // sandboxInspectPasses bounds the workspace passes inspectSandboxWorkspace
@@ -314,10 +323,14 @@ func inspectSandboxWorkspaceOnce(ctx context.Context, view sandboxRootView, work
 		if err := check.scanObservedDirs(ctx); err != nil {
 			return sandboxGitLayout{}, err
 		}
+		// Non-nil on every host: a nil map would excuse every replacement
+		// (hostSide); only a host that mounts these fills it.
 		check.mounted = make(map[string]bool)
-		names := make(map[string]string)
-		for _, p := range slices.Concat(layout.metadata, layout.containers, layout.gitDirs) {
-			check.mounted[check.canonical(p, names)] = true
+		if mountedExemptions {
+			names := make(map[string]string)
+			for _, p := range slices.Concat(layout.metadata, layout.containers, layout.gitDirs) {
+				check.mounted[check.canonical(p, names)] = true
+			}
 		}
 		check.finish(ctx)
 	}
@@ -396,11 +409,18 @@ func (l *sandboxGitLayout) walkAfter(ctx context.Context, start string) {
 // as a casefold directory would, so the lookup finds another spelling.
 var gitLookupPath = func(dir, name string) string { return filepath.Join(dir, name) }
 
-// noteAdministrativeRoot recognizes a workspace opened directly at a Git directory.
+// noteAdministrativeRoot recognizes a workspace opened directly at a Git
+// directory. When the root's name cannot be classified, the walk records why
+// (adminUnknown) and goes on: the comparison leaves only that slot out, and
+// the after-walk reports the root as unchecked. The before-walk records no
+// unknown root, which would enclose, and so leave out, the whole workspace.
 func (l *sandboxGitLayout) noteAdministrativeRoot(base string) {
 	admin, err := l.view.AdminRoot(base)
 	if err != nil {
-		l.inspectionError(l.root, l.root, err)
+		l.adminUnknown = inspectionReason(err)
+		if l.afterWalk {
+			l.inspectionError(l.root, l.root, err)
+		}
 		return
 	}
 	if !admin {

@@ -73,6 +73,8 @@ type heldItem struct {
 // HEAD, so its new items are held on their own, before the item above. Its
 // walks cost the entries times their depth (pathTree). An unknown baseline
 // excludes the affected entry and reports its path and reason to unchecked.
+// A root name either walk could not classify (adminUnknown) excludes only the
+// root's administrative slot, reported once.
 func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, unchecked func(string, string)) []heldItem {
 	if ctx.Err() != nil {
 		return nil
@@ -102,6 +104,17 @@ func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, un
 			}
 		}
 	}
+	// A walk that could not classify the root's own name (adminUnknown)
+	// leaves out the root and what that classification alone recognizes:
+	// the metadata, containers and git dirs whose nearest .git is the root.
+	// Everything recognized on its own, a nested .git included, is compared.
+	adminRoot := -1
+	if before.adminUnknown != "" || after.adminUnknown != "" {
+		adminRoot = tree.node(filepath.Clean(after.root))
+		if before.adminUnknown != "" && after.adminUnknown == "" && unchecked != nil {
+			unchecked(after.root, before.adminUnknown) // the after-walk reports its own
+		}
+	}
 	// An unknown slot also prevents a comparison of anything it encloses.
 	reportUnknown := func(p string) bool {
 		if len(unknown) == 0 {
@@ -119,6 +132,20 @@ func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, un
 		return why != ""
 	}
 	dotGit := tree.marks(after.dotGitDirs)
+	adminSlot := func(p string) bool {
+		if adminRoot < 0 {
+			return false
+		}
+		i := tree.index[p]
+		if i == adminRoot {
+			return true
+		}
+		switch afterKinds[p] {
+		case heldGitMetadata, heldGitContainer, kindGitDir:
+			return tree.up(tree.parent[i], dotGit) == adminRoot
+		}
+		return false
+	}
 	// hostSide reports a baseline metadata entry, container or git dir at p
 	// (that kind both before and after) with a new identity, whose nearest
 	// .git is still at its path with its baseline identity. The sandbox mounts
@@ -179,7 +206,7 @@ func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, un
 			return nil
 		}
 		id, k := after.ids[p], afterKinds[p]
-		if reportUnknown(p) {
+		if adminSlot(p) || reportUnknown(p) {
 			continue
 		}
 		was, existed := before.ids[p]
