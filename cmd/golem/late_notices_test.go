@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -223,7 +224,40 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 		if len(notices) != 2 {
 			t.Fatalf("notices = %q, want the ready line and one summaries line", notices)
 		}
-		assertLateLine(t, notices[1], "warning: retrieve auto-index progressive summaries incomplete: the summarize model failed")
+		assertLateLine(t, notices[1], "warning: retrieve auto-index progressive summaries incomplete")
+	})
+	t.Run("summaries store", func(t *testing.T) {
+		root, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "indexes", "k.db")
+		writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
+		var notices []string
+		job := newAutoIndexTestJob(root, dbPath, autoIndexTestEmbedder("ollama/nomic", ""), &notices)
+		called := false
+		// The model answers; the staging store then refuses the write.
+		job.summarize = func(ctx context.Context, in rag.SourceSummaryInput) (rag.GeneratedSourceSummary, error) {
+			called = true
+			staged, err := filepath.Glob(filepath.Join(generationsPath(dbPath), "*", "index.db"))
+			if err != nil || len(staged) != 1 {
+				t.Fatalf("staging databases = %v (%v), want one", staged, err)
+			}
+			db, err := sql.Open("sqlite", staged[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			if _, err := db.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS refuse BEFORE INSERT ON source_summaries BEGIN SELECT RAISE(ABORT, '`+plainMarker+`'); END`); err != nil {
+				t.Fatal(err)
+			}
+			return rag.GeneratedSourceSummary{Abstract: "a", Overview: "o", Model: "m"}, nil
+		}
+		runAutoIndex(context.Background(), job)
+		t.Cleanup(func() { _ = job.ready.close() })
+		if !called {
+			t.Fatal("the summarizer was not called")
+		}
+		if len(notices) != 2 {
+			t.Fatalf("notices = %q, want the ready line and one summaries line", notices)
+		}
+		assertLateLine(t, notices[1], "warning: retrieve auto-index progressive summaries incomplete")
 	})
 	t.Run("cleanup", func(t *testing.T) {
 		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
@@ -246,9 +280,10 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 		}
 		assertLateLine(t, notices[0], "warning: retrieve auto-index superseded generation cleanup incomplete")
 	})
-	t.Run("compression", func(t *testing.T) {
-		t.Setenv("XDG_DATA_HOME", t.TempDir())
-		router, chain, failed := failingRouter(t, "summarize", false)
+	// compress drives the real runtime's compression through golem's router
+	// summarizer over chain, returning the stderr lines and summarizer calls.
+	compress := func(t *testing.T, router *provider.Router, chain []string) ([]string, int64) {
+		t.Helper()
 		var calls atomic.Int64
 		summarize := agent.NewRouterSummarizerWithUsage(router, chain, nil)
 		var stderr strings.Builder
@@ -278,15 +313,33 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 		if err := rt.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if calls.Load() == 0 || failed.Load() == 0 {
-			t.Fatalf("summarizer calls = %d, failed requests = %d; want both", calls.Load(), failed.Load())
-		}
 		lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
 		if len(lines) == 0 || lines[0] == "" {
 			t.Fatalf("no compression warning; stderr %q", stderr.String())
 		}
+		return lines, calls.Load()
+	}
+	t.Run("compression", func(t *testing.T) {
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		router, chain, failed := failingRouter(t, "summarize", false)
+		lines, calls := compress(t, router, chain)
+		if calls == 0 || failed.Load() == 0 {
+			t.Fatalf("summarizer calls = %d, failed requests = %d; want both", calls, failed.Load())
+		}
 		for _, line := range lines {
 			assertLateLine(t, line, "warning: conversation compression failed: HTTP 500 Internal Server Error")
+		}
+	})
+	t.Run("compression routing refusal", func(t *testing.T) {
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		router, _, failed := failingRouter(t, "summarize", false)
+		// The router refuses a chat-less embedding model before any request.
+		lines, calls := compress(t, router, []string{"lc/embed-model"})
+		if calls == 0 || failed.Load() != 0 {
+			t.Fatalf("summarizer calls = %d, failed requests = %d; want calls and no request", calls, failed.Load())
+		}
+		for _, line := range lines {
+			assertLateLine(t, line, "warning: conversation compression failed")
 		}
 	})
 	t.Run("feedback disable", func(t *testing.T) {
@@ -471,7 +524,7 @@ func TestRuntimeWarningLines(t *testing.T) {
 		err  error
 		want string
 	}{
-		{"compression", &golemruntime.CompressionWarning{Err: errors.New(lateMarker)}, "warning: conversation compression failed: the summarize model failed"},
+		{"compression", &golemruntime.CompressionWarning{Err: errors.New(lateMarker)}, "warning: conversation compression failed"},
 		// A Ctrl-C after the answer cancels the run context compression uses:
 		// in flight, net/http wraps the cancel in *url.Error ("no response" to
 		// safeCause); before the request, the router returns it raw.

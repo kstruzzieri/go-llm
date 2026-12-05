@@ -205,11 +205,12 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	}
 	job.notice(line)
 	if built.summaryErr != nil {
-		detail := causeOr(built.summaryErr, "the summarize model failed")
+		const incomplete = "warning: retrieve auto-index progressive summaries incomplete"
+		line := withCause(incomplete, built.summaryErr)
 		if built.index.policyAffected {
-			detail = "sensitive-content policy affected this index"
+			line = incomplete + ": sensitive-content policy affected this index"
 		}
-		job.notice("warning: retrieve auto-index progressive summaries incomplete: " + detail)
+		job.notice(line)
 	}
 	return nil
 }

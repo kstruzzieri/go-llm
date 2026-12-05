@@ -49,7 +49,7 @@ func localDetail(err error) string {
 }
 
 // causeOr is safeCause(err), or fallback when err has no safe words: the
-// clause a late line prints after its colon, never empty. A cancelled context
+// clause a late line prints after its colon. A cancelled context
 // anywhere in err reads "interrupted": the work was stopped, so neither a
 // fallback that blames a model or database nor safeCause's "no response" for
 // a cancelled request would be true.
@@ -61,4 +61,15 @@ func causeOr(err error, fallback string) string {
 		return cause
 	}
 	return fallback
+}
+
+// withCause is line, then ": " and err's cause when causeOr finds one, else
+// line alone: for a late line whose only fallback would guess which part
+// failed (the model, the router before any request, or the store before or
+// after it).
+func withCause(line string, err error) string {
+	if cause := causeOr(err, ""); cause != "" {
+		return line + ": " + cause
+	}
+	return line
 }

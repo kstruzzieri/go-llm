@@ -1074,7 +1074,7 @@ func runtimeWarning(stderr io.Writer) func(error) {
 		case errors.As(err, &compression) && compression.Saving:
 			line = "warning: the compressed conversation was not saved: " + causeOr(err, "the session database reported an error")
 		case errors.As(err, &compression):
-			line = "warning: conversation compression failed: " + causeOr(err, "the summarize model failed")
+			line = withCause("warning: conversation compression failed", err)
 		case errors.As(err, &hardening):
 			line = "warning: session files could not be secured: " + causeOr(err, "their permissions could not be set")
 		}
