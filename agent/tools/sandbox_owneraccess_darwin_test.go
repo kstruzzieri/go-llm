@@ -51,6 +51,17 @@ func getReply(data []byte) []byte {
 	return b
 }
 
+// getReplyAt is getReply with the data at offset off from the reference,
+// zero-padded before it.
+func getReplyAt(off int, data []byte) []byte {
+	b := make([]byte, 4+off, 4+off+len(data))
+	binary.NativeEndian.PutUint32(b[4:], uint32(off))
+	binary.NativeEndian.PutUint32(b[8:], uint32(len(data)))
+	b = append(b, data...)
+	binary.NativeEndian.PutUint32(b, uint32(len(b)))
+	return b
+}
+
 // put32 returns a copy of b with v at offset at.
 func put32(b []byte, at int, v uint32) []byte {
 	c := bytes.Clone(b)
@@ -146,7 +157,7 @@ func grantRestore(t *testing.T, p string, open func(string) (int, error), fd int
 	if len(saved) != wantSaved || (wantSaved == 0) != (saved == nil) {
 		t.Fatalf("saved ACL length %d (nil %v), want %d", len(saved), saved == nil, wantSaved)
 	}
-	frozen := bytes.Clone(saved)
+	frozen := rawACL(bytes.Clone(saved))
 	exp, err := saved.withAllow(me, rights)
 	if err != nil {
 		t.Fatalf("withAllow: %v", err)
@@ -164,6 +175,17 @@ func grantRestore(t *testing.T, p string, open func(string) (int, error), fd int
 	got := readFresh(t, p, open)
 	if !got.sameACL(exp) || len(got) != wantGranted {
 		t.Fatalf("installed ACL (%d bytes) differs from the expected grant (%d bytes)", len(got), len(exp))
+	}
+	// Independently of withAllow: one more entry, the snapshot's ACL flags,
+	// the user's allow first, then the snapshot's own entries byte for byte.
+	if got.count() != frozen.count()+1 || got.aclFlags() != frozen.aclFlags() {
+		t.Fatalf("installed %d entries under flags %#x, want %d under %#x", got.count(), got.aclFlags(), frozen.count()+1, frozen.aclFlags())
+	}
+	if w, f, r := got.ace(0); w != me || f != acePermit || r != rights {
+		t.Fatalf("installed leading entry %x flags %#x rights %#x", w, f, r)
+	}
+	if frozen != nil && !bytes.Equal(got[filesecHeader+aceSize:], frozen[filesecHeader:]) {
+		t.Fatalf("installed entries after the grant %x, want the snapshot's %x", got[filesecHeader+aceSize:], frozen[filesecHeader:])
 	}
 	install(t, fd, saved)
 	after := readFresh(t, p, open)
@@ -203,10 +225,11 @@ func TestDarwinACLDescriptorRoundTrip(t *testing.T) {
 		if a := readFresh(t, p, searchFD); a == nil || len(a) != filesecHeader || a.count() != 0 {
 			t.Fatalf("after an empty set: %x, want a present-empty 44-byte filesec", a)
 		}
-		p2, _ := folder(t, "o2", `chmod +a "$U allow list" o2 && chmod -a "$U allow list" o2`)
+		p2, fd2 := folder(t, "o2", `chmod +a "$U allow list" o2 && chmod -a "$U allow list" o2`)
 		if a := readFresh(t, p2, searchFD); a == nil || len(a) != filesecHeader || a.count() != 0 {
 			t.Fatalf("after chmod +a/-a: %x, want a present-empty 44-byte filesec", a)
 		}
+		grantRestore(t, p2, searchFD, fd2, me, rightListDirectory, 44, 68)
 	})
 	t.Run("grant-absent", func(t *testing.T) { // m13 P, absent snapshot: 0 -> 68 -> 0
 		p, fd := folder(t, "p1", "")
@@ -215,7 +238,10 @@ func TestDarwinACLDescriptorRoundTrip(t *testing.T) {
 	t.Run("grant-present", func(t *testing.T) { // m13 P, two entries one inherited: 92 -> 116 -> 92
 		p, fd := folder(t, "p2", `chmod +a "everyone deny delete" p2 && chmod +ai "$U allow search" p2`)
 		a := readFresh(t, p, searchFD)
-		if _, f, _ := a.ace(1); a.count() != 2 || f&aceInherited == 0 {
+		if a.count() != 2 {
+			t.Fatalf("fixture ACL %x, want two entries", a)
+		}
+		if _, f, _ := a.ace(1); f&aceInherited == 0 {
 			t.Fatalf("fixture ACL %x, want two entries, the second inherited", a)
 		}
 		grantRestore(t, p, searchFD, fd, me, rightListDirectory, 92, 116)
@@ -255,14 +281,17 @@ func TestDarwinACLDescriptorRoundTrip(t *testing.T) {
 			install(t, fd, want)
 			got := readFresh(t, p, searchFD)
 			if !got.sameACL(rawACL(want)) || !bytes.Equal(got[36:], want[36:]) {
-				t.Fatalf("ACL flags %#x: installed %x, want entries %x in order", flags, got[36:], want[36:])
+				t.Fatalf("ACL flags %#x: installed %x, want entries %x in order", flags, got, want)
 			}
 			n := len(want)
 			grantRestore(t, p, searchFD, fd, me, rightDelete, n, n+aceSize)
 		}
 		p, fd := folder(t, "native", `chmod +a "$U allow list,search,file_inherit,directory_inherit" native`)
 		a := readFresh(t, p, searchFD)
-		if w, f, r := a.ace(0); a.count() != 1 || w != me || f != acePermit|aceFileInherit|aceDirInherit || r != rightListDirectory|rightSearch {
+		if a.count() != 1 {
+			t.Fatalf("native fixture ACL %x, want one entry", a)
+		}
+		if w, f, r := a.ace(0); w != me || f != acePermit|aceFileInherit|aceDirInherit || r != rightListDirectory|rightSearch {
 			t.Fatalf("native entry %x, want one allow for the user with file and directory inheritance", a)
 		}
 		grantRestore(t, p, searchFD, fd, me, rightDelete, 68, 92)
@@ -297,6 +326,16 @@ func TestDarwinACLDescriptorRoundTrip(t *testing.T) {
 		if m, err := mbrMember(u, everyoneUUID); err != nil || !m {
 			t.Errorf("mbrMember(everyone) = %v, %v; want true", m, err)
 		}
+		// The principals deniesDelete classifies by UUID are the directory's
+		// everyone, owner and group groups.
+		for gid, u := range map[string][16]byte{"12": wkgEveryone, "10": wkgOwner, "16": wkgGroup} {
+			if want := oracleUUID(t, "-g", gid); u != want {
+				t.Errorf("gid %s: classified UUID %x, directory says %x", gid, u, want)
+			}
+		}
+		if wkgEveryone != everyoneUUID {
+			t.Error("the test's everyone UUID differs from the code's")
+		}
 	})
 }
 
@@ -327,6 +366,9 @@ func TestDarwinACLValidation(t *testing.T) {
 			{"KAUTH_FILESEC_NOACL", getReply(put32(filesecOf(0), 36, filesecNoACL))},
 			{"zero-length attribute at a negative offset", put32(getReply(nil), 4, 0xfffffff8)},
 			{"zero-length attribute past the reply", put32(getReply(nil), 4, 12)},
+			{"zero-length attribute overlapping the fixed data", put32(getReply(nil), 4, 4)},
+			{"zero-length attribute inside a longer reply", put32(getReply(filesecOf(0)), 8, 0)},
+			{"unaligned offset", getReplyAt(9, one)},
 		} {
 			if a, err := decodeACL(c.reply); err == nil {
 				t.Errorf("%s: decodeACL = %x, nil; want an error", c.name, a)
@@ -349,13 +391,8 @@ func TestDarwinACLValidation(t *testing.T) {
 		}
 	})
 	t.Run("syscall error", func(t *testing.T) {
-		fd, err := unix.Open(t.TempDir(), unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = unix.Close(fd)
-		if a, err := readACL(fd); err == nil || a != nil {
-			t.Errorf("readACL on a closed descriptor = %x, %v; want an error", a, err)
+		if a, err := readACL(-1); a != nil || !errors.Is(err, unix.EBADF) {
+			t.Errorf("readACL(-1) = %x, %v; want nil and EBADF", a, err)
 		}
 	})
 	t.Run("full", func(t *testing.T) {
@@ -439,10 +476,16 @@ func TestDarwinACLValidation(t *testing.T) {
 			{"other ACL flags", rawACL(put32(one, 40, aclNoInherit)), false},
 			{"other entry flags", rawACL(put32(one, 60, aceDeny|aceInherited)), false},
 			{"other rights", rawACL(put32(one, 64, rightDeleteChild)), false},
+			{"other qualifier", rawACL(put32(one, 44, 7)), false},
 		} {
 			if got := a.sameACL(c.b); got != c.want {
 				t.Errorf("%s: sameACL = %v, want %v", c.name, got, c.want)
 			}
+		}
+		two := rawACL(filesecOf(0, testACE{me, aceDeny, rightDelete}, testACE{everyoneUUID, acePermit, rightSearch}))
+		swapped := rawACL(filesecOf(0, testACE{everyoneUUID, acePermit, rightSearch}, testACE{me, aceDeny, rightDelete}))
+		if two.sameACL(swapped) {
+			t.Error("sameACL ignores entry order")
 		}
 		if !rawACL(nil).sameACL(nil) || rawACL(nil).sameACL(rawACL(filesecOf(0))) {
 			t.Error("absent must equal only absent")
@@ -475,6 +518,8 @@ func TestDarwinDeletePrincipal(t *testing.T) {
 	group := [16]byte{0x22, 2}
 	other := [16]byte{0x33, 3}
 	errUnknown := errors.New("membership unknown")
+	ownerAt := [16]byte{0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0, 0, 0, 0x0a}
+	groupAt := [16]byte{0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0, 0, 0, 0x10}
 	member := func(answers map[[16]byte]bool, fail bool, calls *int) func([16]byte, [16]byte) (bool, error) {
 		return func(u, g [16]byte) (bool, error) {
 			*calls++
@@ -510,6 +555,13 @@ func TestDarwinDeletePrincipal(t *testing.T) {
 		{"indeterminate before the user's deny", []testACE{{group, acePermit, rightDelete}, {me, aceDeny, rightDelete}}, nil, true, false, 1},
 		{"no delete bit asks nothing", []testACE{{group, aceDeny, rightSearch}, {me, aceDeny, rightDelete}}, nil, true, true, 0},
 		{"nonmember allow, then the user's deny", []testACE{{group, acePermit, rightDelete}, {me, aceDeny, rightDelete}}, nil, false, true, 1},
+		// OWNER@ and GROUP@ apply by the object's owner and group, which
+		// membership cannot answer: unknown, so no source remedy.
+		{"owner@ allow before the user's deny", []testACE{{ownerAt, acePermit, rightDelete}, {me, aceDeny, rightDelete}}, nil, false, false, 0},
+		{"owner@ deny", []testACE{{ownerAt, aceDeny, rightDelete}}, nil, false, false, 0},
+		{"group@ deny", []testACE{{groupAt, aceDeny, rightDelete}}, nil, false, false, 0},
+		{"everyone deny", []testACE{{everyoneUUID, aceDeny, rightDelete}}, nil, false, true, 0},
+		{"everyone allow before the user's deny", []testACE{{everyoneUUID, acePermit, rightDelete}, {me, aceDeny, rightDelete}}, nil, false, false, 0},
 	} {
 		calls := 0
 		got := rawACL(filesecOf(0, c.aces...)).deniesDelete(me, member(c.answers, c.fail, &calls))

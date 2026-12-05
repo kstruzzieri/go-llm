@@ -129,10 +129,13 @@ func decodeACL(reply []byte) (rawACL, error) {
 	off := int64(int32(binary.NativeEndian.Uint32(reply[4:])))
 	n := int64(binary.NativeEndian.Uint32(reply[8:]))
 	start := 4 + off // the reference's offset counts from the reference itself
-	if off < 8 || start+n > total {
+	if off < 8 || off%4 != 0 || start+n > total {
 		return nil, aclUnhandled("attribute at %d+%d outside its reply of %d", off, n, total)
 	}
-	if n == 0 { // measured: reply length 12, offset 8
+	if n == 0 {
+		if total != 12 || off != 8 { // measured: reply length 12, offset 8
+			return nil, aclUnhandled("empty attribute at %d in a reply of %d", off, total)
+		}
 		return nil, nil
 	}
 	data := rawACL(slices.Clone(reply[start : start+n]))
@@ -253,8 +256,10 @@ func (a rawACL) sameACL(other rawACL) bool {
 // evaluated as XNU does for the delete right alone: entries in order,
 // inherit-only ones skipped, generic rights expanded; the first entry that
 // applies to user (by GUID, or a group member confirms) and carries delete
-// decides. An indeterminate membership answers false: the entry's ACL is
-// then left alone (§5.2 step 2).
+// decides; everyone applies to all. An indeterminate membership answers
+// false, and so does an OWNER@ or GROUP@ entry, which applies by the
+// object's owner and group, not by membership: the entry's ACL is then left
+// alone (§5.2 step 2).
 func (a rawACL) deniesDelete(user [16]byte, member func([16]byte, [16]byte) (bool, error)) bool {
 	if a.check() != nil {
 		return false
@@ -265,8 +270,11 @@ func (a rawACL) deniesDelete(user [16]byte, member func([16]byte, [16]byte) (boo
 		if f&aceOnlyInherit != 0 || r&(rightDelete|genericAll|genericWrite) == 0 || k != acePermit && k != aceDeny {
 			continue
 		}
-		applies := who == user
+		applies := who == user || who == wkgEveryone
 		if !applies {
+			if who == wkgOwner || who == wkgGroup {
+				return false // applies by the object's owner or group: unknown here
+			}
 			m, err := member(user, who)
 			if err != nil {
 				return false
@@ -368,6 +376,23 @@ func checkedUserUUID(euid uint32) ([16]byte, error) {
 // wellKnownPrefix starts every well-known group UUID (everyone, owner@ and
 // the like).
 var wellKnownPrefix = []byte{0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef}
+
+// The principals XNU classifies by exact UUID (kern_credential.c,
+// kauth_wellknown_guid) whose applicability is not membership: everyone
+// applies to every caller; OWNER@ and GROUP@ to the object's owner and
+// owning group.
+var (
+	wkgEveryone = wellKnown(0x0c)
+	wkgOwner    = wellKnown(0x0a)
+	wkgGroup    = wellKnown(0x10)
+)
+
+// wellKnown is the well-known UUID with code c.
+func wellKnown(c byte) (u [16]byte) {
+	copy(u[:], wellKnownPrefix)
+	u[15] = c
+	return u
+}
 
 // admitUserUUID accepts u for euid only when it is neither null nor well
 // known and maps back to euid as a user.
