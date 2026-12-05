@@ -95,6 +95,9 @@ func (c countingCaps) Recommend(ctx context.Context, opts provider.RecommendOpts
 	return c.capChecker.Recommend(ctx, opts)
 }
 
+// countingResolver counts every resolution through the resolver it wraps. It
+// exposes ResolveToolCallEvidence, as the real registry does, so code that
+// prefers the evidence method is counted rather than hidden from the test.
 type countingResolver struct {
 	toolCallResolver
 	n *atomic.Int64
@@ -103,6 +106,31 @@ type countingResolver struct {
 func (c countingResolver) ResolveToolCall(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, error) {
 	c.n.Add(1)
 	return c.toolCallResolver.ResolveToolCall(ctx, key)
+}
+
+func (c countingResolver) ResolveToolCallEvidence(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, provider.ToolCallEvidence, error) {
+	c.n.Add(1)
+	return resolveToolCall(ctx, c.toolCallResolver, key)
+}
+
+// resolveBothCounted is a positive control: each resolver method on resolver
+// is called once and counted in n.
+func resolveBothCounted(ctx context.Context, resolver toolCallResolver, key provider.ModelKey, n *atomic.Int64) error {
+	before := n.Load()
+	if _, err := resolver.ResolveToolCall(ctx, key); err != nil {
+		return err
+	}
+	ev, ok := resolver.(toolCallEvidenceResolver)
+	if !ok {
+		return errors.New("control: the resolver hides ResolveToolCallEvidence")
+	}
+	if _, _, err := ev.ResolveToolCallEvidence(ctx, key); err != nil {
+		return err
+	}
+	if got := n.Load() - before; got != 2 {
+		return fmt.Errorf("control: %d of 2 resolver calls counted", got)
+	}
+	return nil
 }
 
 // countingSessionStore observes every operation on the real persistent store.
@@ -379,7 +407,7 @@ func TestStatusMakesNoCalls(t *testing.T) {
 			t.Fatal(err)
 		}
 		key := provider.ModelKey{Provider: "local", Model: "agent-model"}
-		if _, err := sess.selection.resolver.ResolveToolCall(t.Context(), key); err != nil {
+		if err := resolveBothCounted(t.Context(), sess.selection.resolver, key, &resolutions); err != nil {
 			t.Fatal(err)
 		}
 		counters := map[string]*atomic.Int64{
@@ -1298,5 +1326,55 @@ func TestAttentionOrderCeilingSlot(t *testing.T) {
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// /status after startup shows an inconclusive entry's stored reason and
+// cooldown from the selection's last check, with no registry lookup,
+// capability resolution or request. The first run checks a (both requests
+// rejected) and spends the allowance; the second holds a's cooldown and checks b.
+func TestStatusShowsStoredReasonNoLookups(t *testing.T) {
+	srv := newMCServer(t)
+	srv.ids = []string{"a", "b"}
+	srv.reply = rejectChecks("a")
+	e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "a", "b"))
+	if stderr, err := autoRun(t, e, nil, stopWhenReady); err == nil || errors.Is(err, errAutoReady) {
+		t.Fatalf("first run = %v; want the spent allowance to fail it\nstderr:\n%s", err, stderr)
+	}
+	var out string
+	stderr, err := autoRun(t, e, nil, func(sess *replSession) error {
+		var lookups, resolutions atomic.Int64
+		sess.selection.models = countingCaps{sess.selection.models, &lookups}
+		sess.selection.resolver = countingResolver{sess.selection.resolver, &resolutions}
+		key := provider.ModelKey{Provider: "lc", Model: "a"}
+		if _, err := sess.selection.models.Lookup(t.Context(), key); err != nil {
+			return err
+		}
+		if err := resolveBothCounted(t.Context(), sess.selection.resolver, key, &resolutions); err != nil {
+			return err
+		}
+		if lookups.Swap(0) == 0 || resolutions.Swap(0) == 0 {
+			return errors.New("control: a counter missed its call")
+		}
+		checks := srv.totalChecks()
+		var b strings.Builder
+		dispatchSlash(t.Context(), &b, sess, "/status")
+		out = b.String()
+		if n, m, c := lookups.Load(), resolutions.Load(), srv.totalChecks()-checks; n != 0 || m != 0 || c != 0 {
+			return fmt.Errorf("/status made %d lookups, %d resolutions and %d checks; want none", n, m, c)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("second run = %v\nstderr:\n%s", err, stderr)
+	}
+	at := `(?:[A-Z][a-z]{2} \d{1,2} )?\d{2}:\d{2}`
+	entry := regexp.MustCompile(`lc/a \(primary\) is not confirmed to call tools The tool-call check was inconclusive: the server rejected both test requests\. Its cooldown expires at ` + at + `\.`)
+	if !entry.MatchString(flat(attentionOf(out))) {
+		t.Errorf("/status entry lacks the stored reason and cooldown:\n%s", out)
+	}
+	line := regexp.MustCompile(`(?m)lc/a  inconclusive: the server rejected both test requests; cooldown expires at ` + at + `$`)
+	if !line.MatchString(statusBlock(out, "── details")) {
+		t.Errorf("/status chain line lacks the short reason:\n%s", out)
 	}
 }

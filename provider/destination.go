@@ -26,6 +26,10 @@ var ErrDestinationInvalid = errors.New("provider: invalid destination")
 // denied destination is a policy outcome, not an unreachable server.
 var ErrDestinationDenied = errors.New("provider: destination denied")
 
+// ErrRedirectRefused marks a redirect the destination guard refused. It wraps
+// ErrDestinationDenied and carries no address from the response.
+var ErrRedirectRefused = fmt.Errorf("%w: redirect refused by destination guard", ErrDestinationDenied)
+
 // Destination is the canonical identity of one reachable model endpoint:
 // a provider key plus its normalized base URL. Credentials, model names, and
 // use cases are deliberately excluded, so the identity is safe to render and

@@ -256,6 +256,17 @@ Provenance in the listing tells you *why* a model has (or lacks) tool support:
 `explicit` (config), `catalog`, `probe` (with a tested-at timestamp),
 `runtime`, or `unknown`.
 
+An entry its provider does not list is marked `not listed by <provider>`,
+with the roles that name it. An entry whose lookup failed shows
+`lookup failed:` and the request, the endpoint and the failure (or a fixed
+sentence when the failure cannot be classified), never the server's text:
+
+```text
+llamacpp/gemma4:31b	caps=chat|generate|stream|tool_call	tool_call=yes (explicit) (declared by model entry "agent")
+llamacpp/qwen3-coder	not listed by llamacpp (role "coder")
+spare/qwen3.6:35b	lookup failed: model list (GET /v1/models) at http://127.0.0.1:8082: HTTP 500 Internal Server Error
+```
+
 ### Router weight profiles
 
 `provider/router_score.go` ships default profiles for `fim`, `chat`,

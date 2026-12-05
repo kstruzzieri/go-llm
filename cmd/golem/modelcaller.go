@@ -116,6 +116,23 @@ type toolCallResolver interface {
 	ResolveToolCall(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, error)
 }
 
+// toolCallEvidenceResolver is a toolCallResolver that also returns the stored
+// row behind a state, as *provider.ModelRegistry does.
+type toolCallEvidenceResolver interface {
+	ResolveToolCallEvidence(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, provider.ToolCallEvidence, error)
+}
+
+// resolveToolCall resolves key through resolver, with the check's evidence when
+// resolver can return it; otherwise it calls ResolveToolCall, so a resolver
+// with only that method sees the same calls as before.
+func resolveToolCall(ctx context.Context, resolver toolCallResolver, key provider.ModelKey) (fingerprint.CapProbeState, provider.ToolCallEvidence, error) {
+	if r, ok := resolver.(toolCallEvidenceResolver); ok {
+		return r.ResolveToolCallEvidence(ctx, key)
+	}
+	state, err := resolver.ResolveToolCall(ctx, key)
+	return state, provider.ToolCallEvidence{}, err
+}
+
 // remediationCaps is the exact models.json fix fragment surfaced in remediation
 // hints: the capability list a tool-capable model entry must declare.
 const remediationCaps = `"capabilities": ["chat","generate","stream","tool_call"]`
@@ -364,10 +381,10 @@ func isPreflightCapabilityError(err error) bool {
 // For each configured entry it classifies the outcome as capable,
 // not-tool-capable (resolved but lacks tool_call), or lookup-errored
 // (provider unreachable / config failure). It returns a bare warning per
-// non-capable entry, and an error only when NO entry — or, for an empty chain,
-// the recommend set — can satisfy chat|stream|tool_call. On that failure the
-// error INLINES every per-entry diagnostic, because the caller returns on the
-// error and would otherwise drop the warnings. A failure made entirely of
+// non-capable entry, and an error when no entry (or recommended model) can
+// satisfy chat|stream|tool_call. That error inlines the per-entry diagnostics
+// because the caller returns on failure. A refused redirect immediately
+// returns ErrRedirectRefused without the server's address. A failure made entirely of
 // resolved capability gaps is marked preflightCapabilityError; any lookup or
 // active-probe dependency keeps it an ordinary provider failure. Pure registry
 // lookup unless a resolver is supplied; never makes a live chat call. resolveEndpoint supplies
@@ -381,12 +398,15 @@ func isPreflightCapabilityError(err error) bool {
 // as a non-fatal "probed on first use" line.
 //
 // Beside the warnings it returns one typed outcome per decision, in decision
-// order, for the human writers (#857); a returned error's outermost wrapper is
-// a *preflightOutcomeError carrying the problem outcomes. The warnings,
+// order, for the human writers (#857). A chain failure is wrapped in a
+// *preflightOutcomeError carrying the problem outcomes. The warnings,
 // err.Error() and registry and resolver calls match the string-only preflight.
 func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute, resolveEndpoint endpointResolver, resolver toolCallResolver) (warnings []string, outcomes []chainOutcome, err error) {
 	if len(route.chain) == 0 {
 		warnings, outcomes, err = preflightRecommendToolCapable(ctx, reg, resolveEndpoint, resolver)
+		if errors.Is(err, provider.ErrRedirectRefused) {
+			return nil, nil, provider.ErrRedirectRefused
+		}
 		if err != nil {
 			err = withOutcomes(err, recommendationProblems(outcomes))
 		}
@@ -404,6 +424,9 @@ func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute,
 			base.roles = route.roles[i]
 		}
 		res := evalChainEntry(ctx, reg, base, route.label, resolveEndpoint, resolver, allowProbe)
+		if res.refusedRedirect {
+			return nil, nil, provider.ErrRedirectRefused
+		}
 		outcomes = append(outcomes, res.outcomes...)
 		if res.capable {
 			capable++
@@ -423,17 +446,25 @@ func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute,
 }
 
 // recommendationProblems keeps the first candidate for each distinct provider failure.
-// If all candidates simply lack tool support, the repair is to configure a role.
+// An inconclusive check's stored reason and exact cooldown end are part of the
+// failure: two ends within one minute still draw differently at an instant
+// between them. If all candidates simply lack tool support, the repair is to
+// configure a role. Only the human writers read the result.
 func recommendationProblems(outcomes []chainOutcome) []chainOutcome {
 	type causeAt struct {
 		cause    outcomeCause
 		provider string
 		lookup   lookupDetail
+		reason   string
+		cooldown int64
 	}
 	seen := map[causeAt]bool{}
 	var problems []chainOutcome
 	for _, o := range outcomes {
-		k := causeAt{o.cause, o.key.Provider, o.lookup}
+		k := causeAt{o.cause, o.key.Provider, o.lookup, inconclusiveWords(o.check), 0}
+		if !o.check.ExpiresAt.IsZero() {
+			k.cooldown = o.check.ExpiresAt.UnixNano()
+		}
 		if o.cause == outcomeNoToolCall || o.cause == outcomeNotDeclared || seen[k] {
 			continue
 		}
@@ -495,7 +526,7 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveE
 	for _, p := range profs {
 		o := base
 		o.key = p.Key
-		state, err := resolver.ResolveToolCall(ctx, p.Key)
+		state, check, err := resolveToolCall(ctx, resolver, p.Key)
 		if err == nil {
 			switch state {
 			case fingerprint.CapProbeYes:
@@ -504,12 +535,15 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveE
 			case fingerprint.CapProbeNo:
 				o.cause = outcomeNoToolCall
 			case fingerprint.CapProbeInconclusive:
-				o.cause = outcomeInconclusive
+				o.cause, o.check = outcomeInconclusive, check
 			default:
 				o.cause = outcomeNotDeclared
 			}
 			outcomes = append(outcomes, o)
 			continue
+		}
+		if errors.Is(err, provider.ErrRedirectRefused) {
+			return nil, nil, provider.ErrRedirectRefused
 		}
 		o.cause = outcomeCheckFailed
 		for i, r := range resolutionRefusals {
@@ -570,8 +604,7 @@ func evalChainEntry(ctx context.Context, reg capChecker, base chainOutcome, labe
 		base.key = key
 		p, lerr := reg.Lookup(ctx, key)
 		if lerr != nil {
-			return entryResult{warning: preflightConnectivityWarn(label, sel, key.Provider, resolveEndpoint, lerr), providerDependent: true,
-				outcomes: []chainOutcome{lookupOutcome(base, resolveEndpoint, lerr)}}
+			return failedChainLookup(base, label, resolveEndpoint, lerr)
 		}
 		if profileToolCapable(p) {
 			return entryResult{capable: true, outcomes: base.as(outcomePassed)}
@@ -585,8 +618,7 @@ func evalChainEntry(ctx context.Context, reg capChecker, base chainOutcome, labe
 	base.key = provider.ModelKey{Model: sel}
 	profs, lerr := reg.LookupAny(ctx, sel)
 	if lerr != nil {
-		return entryResult{warning: preflightConnectivityWarn(label, sel, "", resolveEndpoint, lerr), providerDependent: true,
-			outcomes: []chainOutcome{lookupOutcome(base, resolveEndpoint, lerr)}}
+		return failedChainLookup(base, label, resolveEndpoint, lerr)
 	}
 	for _, p := range profs {
 		if profileToolCapable(p) {
@@ -605,6 +637,9 @@ func evalChainEntry(ctx context.Context, reg capChecker, base chainOutcome, labe
 		}
 		base.key = p.Key
 		r := classifyToolCapability(ctx, base, label, resolveEndpoint, resolver, allowProbe)
+		if r.refusedRedirect {
+			return r
+		}
 		res.outcomes = append(res.outcomes, r.outcomes...)
 		if r.capable {
 			return entryResult{capable: true, outcomes: res.outcomes}
@@ -615,6 +650,20 @@ func evalChainEntry(ctx context.Context, reg capChecker, base chainOutcome, labe
 		}
 	}
 	return res
+}
+
+// failedChainLookup keeps ordinary lookup errors eligible for fallback. A
+// refused redirect stops preflight before the next entry and before any
+// diagnostic can include the address carried by net/http's error.
+func failedChainLookup(base chainOutcome, label string, resolveEndpoint endpointResolver, err error) entryResult {
+	if errors.Is(err, provider.ErrRedirectRefused) {
+		return entryResult{refusedRedirect: true}
+	}
+	return entryResult{
+		warning:           preflightConnectivityWarn(label, base.selector, base.key.Provider, resolveEndpoint, err),
+		providerDependent: true,
+		outcomes:          []chainOutcome{lookupOutcome(base, resolveEndpoint, err)},
+	}
 }
 
 // as is o decided with cause, as a one-outcome slice.
@@ -638,7 +687,10 @@ func classifyToolCapability(ctx context.Context, base chainOutcome, label string
 	if !allowProbe {
 		return entryResult{warning: fmt.Sprintf("%s %q: tool capability unknown; probed on first use", fallbackLabel(label), sel), outcomes: base.as(outcomeDeferred)}
 	}
-	state, err := resolver.ResolveToolCall(ctx, base.key)
+	state, check, err := resolveToolCall(ctx, resolver, base.key)
+	if errors.Is(err, provider.ErrRedirectRefused) {
+		return entryResult{refusedRedirect: true}
+	}
 	for _, r := range resolutionRefusals {
 		if errors.Is(err, r.err) {
 			return entryResult{warning: fmt.Sprintf("%s %q: tool capability unknown: %s", fallbackLabel(label), sel, r.reason), providerDependent: true, outcomes: base.as(r.cause)}
@@ -654,6 +706,7 @@ func classifyToolCapability(ctx context.Context, base chainOutcome, label string
 	case state == fingerprint.CapProbeNo:
 		return entryResult{warning: fmt.Sprintf("%s %q: model did not produce a tool call when probed; %s", fallbackLabel(label), sel, remediationHint(sel)), providerDependent: true, outcomes: base.as(outcomeNoToolCall)}
 	case state == fingerprint.CapProbeInconclusive:
+		base.check = check
 		return entryResult{warning: fmt.Sprintf("%s %q: tool-capability check was inconclusive; golem models -probe-all checks the configured agent chain, or declare capabilities to override: %s", fallbackLabel(label), sel, remediationHint(sel)), providerDependent: true, outcomes: base.as(outcomeInconclusive)}
 	default: // "" unknown: resolution disabled for this provider (no prober/store)
 		return entryResult{warning: notToolCapableWarn(label, sel), providerDependent: true, outcomes: base.as(outcomeNotDeclared)}
@@ -663,6 +716,7 @@ func classifyToolCapability(ctx context.Context, base chainOutcome, label string
 // entryResult is one chain entry's verdict: the frozen warning for machine
 // messages and the typed outcomes the human writers render.
 type entryResult struct {
+	refusedRedirect   bool
 	capable           bool
 	warning           string
 	providerDependent bool

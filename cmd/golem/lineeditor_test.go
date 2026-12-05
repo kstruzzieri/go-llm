@@ -614,7 +614,7 @@ func TestEditorSourceMakeRawFailureFallsBackOnce(t *testing.T) {
 	if *f.fallbacks != 1 {
 		t.Fatalf("fallback factory called %d times, want 1", *f.fallbacks)
 	}
-	if got := strings.Count(f.errOut.String(), "no raw mode here"); got != 1 {
+	if got := strings.Count(f.errOut.String(), "golem: line editing unavailable (terminal setup failed); using basic input\n"); got != 1 {
 		t.Fatalf("stderr warned %d times in %q, want exactly 1", got, f.errOut.String())
 	}
 	if *f.stops != 1 {

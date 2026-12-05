@@ -122,6 +122,7 @@ func (r inputCeilingResolution) line() string {
 
 // resolveInputCeiling derives the per-turn input ceiling for the chain that
 // will actually serve, under the use case it will actually be routed as.
+// A refused redirect stops preparation; unavailable metadata uses the safe fallback.
 //
 // useCase is a parameter rather than a literal because both inputs below are
 // use-case dependent, and the router applies the CALLER's use case, not
@@ -129,9 +130,9 @@ func (r inputCeilingResolution) line() string {
 // quality-sensitive use cases, and DefaultExpectedOutput varies per use case.
 // A ceiling derived under one use case and spent under another sizes context
 // against a budget the router never applies (#476 D4).
-func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, useCase string, explicit, outputReserve int, canResolveToolCall bool) inputCeilingResolution {
+func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, useCase string, explicit, outputReserve int, canResolveToolCall bool) (inputCeilingResolution, error) {
 	if explicit > 0 {
-		return inputCeilingResolution{ceiling: explicit, source: inputCeilingExplicit}
+		return inputCeilingResolution{ceiling: explicit, source: inputCeilingExplicit}, nil
 	}
 
 	ceiling := 0
@@ -204,37 +205,47 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 			ceiling = window
 		}
 	}
-	eligible := func(profile *provider.ModelProfile) bool {
+	eligible := func(profile *provider.ModelProfile) (bool, error) {
 		if profile == nil {
-			return true
+			return true, nil
 		}
 		if !profile.Caps.Has(agent.ModelCallCapabilities(false)) {
-			return false
+			return false, nil
 		}
 		if profileToolCapable(profile) {
-			return true
+			return true, nil
 		}
 		if !canResolveToolCall {
-			return false
+			return false, nil
 		}
 		explainer, ok := reg.(toolCallExplainer)
 		if !ok {
-			return true
+			return true, nil
 		}
 		explanation, err := explainer.ExplainToolCall(ctx, profile.Key)
+		if errors.Is(err, provider.ErrRedirectRefused) {
+			return false, provider.ErrRedirectRefused
+		}
 		if err != nil {
-			return true
+			return true, nil
 		}
 		if explanation.Source == "explicit" {
-			return explanation.Has
+			return explanation.Has, nil
 		}
 		if explanation.Source == "probe" && explanation.Valid {
-			return explanation.State == fingerprint.CapProbeYes
+			return explanation.State == fingerprint.CapProbeYes, nil
 		}
 		if explanation.Source == "runtime" && !explanation.Has {
-			return false // the provider said no, stored or live: routing rejects it
+			return false, nil // the provider said no, stored or live: routing rejects it
 		}
-		return true
+		return true, nil
+	}
+	addEligible := func(profile *provider.ModelProfile, entry string) error {
+		ok, err := eligible(profile)
+		if ok {
+			add(profile, entry, nil)
+		}
+		return err
 	}
 
 	if reg == nil {
@@ -245,14 +256,16 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 			requiredCaps &^= provider.CapToolCall
 		}
 		profiles, err := reg.Recommend(ctx, provider.RecommendOpts{RequiredCaps: requiredCaps})
+		if errors.Is(err, provider.ErrRedirectRefused) {
+			return inputCeilingResolution{}, provider.ErrRedirectRefused
+		}
 		if err != nil || len(profiles) == 0 {
 			add(nil, "", nil)
 		} else {
 			for _, profile := range profiles {
-				if eligible(profile) {
-					// No configured entry to name: the recommendation is
-					// unbounded and not the user's to fix.
-					add(profile, "", nil)
+				// Recommendation has no configured entry to name.
+				if err := addEligible(profile, ""); err != nil {
+					return inputCeilingResolution{}, err
 				}
 			}
 		}
@@ -268,6 +281,8 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 				profiles, err = reg.LookupAny(ctx, selector)
 			}
 			switch {
+			case errors.Is(err, provider.ErrRedirectRefused):
+				return inputCeilingResolution{}, provider.ErrRedirectRefused
 			case errors.Is(err, provider.ErrModelNotFound):
 				// The provider answered and does not list it, so routing
 				// cannot pick it while that stays true: like a window the
@@ -278,14 +293,13 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 				add(nil, selector, err)
 			default:
 				for _, profile := range profiles {
-					if !eligible(profile) {
-						continue
-					}
 					entry := selector
 					if profile != nil {
 						entry = profile.Key.String()
 					}
-					add(profile, entry, nil)
+					if err := addEligible(profile, entry); err != nil {
+						return inputCeilingResolution{}, err
+					}
 				}
 			}
 		}
@@ -308,7 +322,7 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 		case len(chain) == 0:
 			res.fallbackReason = fallbackRecommend
 		}
-		return res
+		return res, nil
 	}
-	return inputCeilingResolution{ceiling: ceiling, source: inputCeilingChainMinimum}
+	return inputCeilingResolution{ceiling: ceiling, source: inputCeilingChainMinimum}, nil
 }
