@@ -18,6 +18,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	feedbackpkg "github.com/kstruzzieri/go-llm/feedback"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -295,7 +296,7 @@ func TestFeedbackObserverRecordsFirstPresentationAndLaterRead(t *testing.T) {
 	if againErr != err || again.attempted != report.attempted || again.completed != report.completed || again.dropped != report.dropped {
 		t.Fatalf("repeated close changed report: first=%+v second=%+v errors=%v/%v", report, again, err, againErr)
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,7 +509,7 @@ func TestFeedbackServiceReadIsAtomicAcrossRetrievalWindows(t *testing.T) {
 	if report.attempted != 5 || report.completed != 4 || report.dropped != 1 || report.reasons[dropOperationFailed] != 1 {
 		t.Fatalf("report = %+v", report)
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +625,7 @@ func TestFeedbackObserverCreditsEachRetrievalOncePerKey(t *testing.T) {
 	_ = results.OnToolResult(context.Background(), agent.ToolResultEvent{Step: 6, Call: feedbackCall("read-2", "read_file", `{"path":"a.go"}`), Invoked: true})
 	_ = results.OnToolResult(context.Background(), agent.ToolResultEvent{Step: 7, Call: feedbackCall("read-3", "read_file", `{"path":"a.go"}`), Invoked: true})
 	_, _ = svc.close()
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -729,7 +730,7 @@ func TestFeedbackServiceUsesCallbackEventTime(t *testing.T) {
 
 func assertFeedbackSignalCount(t *testing.T, dbPath, kind string, want int) {
 	t.Helper()
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

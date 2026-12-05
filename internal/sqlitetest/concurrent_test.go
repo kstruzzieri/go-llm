@@ -49,7 +49,11 @@ func TestRunConcurrentFirstOpens(t *testing.T) {
 
 // openWithoutWAL creates the database file and never switches it to WAL.
 func openWithoutWAL(ctx context.Context, path string) (io.Closer, error) {
-	db, err := sql.Open("sqlite", path)
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: p}).String())
 	if err != nil {
 		return nil, err
 	}

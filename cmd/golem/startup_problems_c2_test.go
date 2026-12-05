@@ -13,6 +13,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -69,7 +70,7 @@ const retrievalOff = "Golem uses file and search tools instead."
 func sqliteWith(t *testing.T, name, ddl string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), name)
-	db, err := sql.Open("sqlite", p)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, p, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

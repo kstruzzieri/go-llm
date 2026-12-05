@@ -17,6 +17,7 @@ import (
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 // These cover the ignored-flag problems (#857 PR 3, rows A1-A10): each names
@@ -1075,7 +1076,7 @@ func TestSavedSessionUnreadable(t *testing.T) {
 	if disk := resolvedDisk(t, dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite}); fresh == nil || fresh.id == workspaceID(root) || fresh.dbPath != disk {
 		t.Errorf("-fresh session = %+v; want a new session in %s", fresh, disk)
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

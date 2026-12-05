@@ -145,8 +145,7 @@ func TestFileURLRejectsEmptyPath(t *testing.T) {
 
 func TestFileURLKeepsURIQuery(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
-	path := filepath.ToSlash(filepath.Join(t.TempDir(), "q.db"))
-	u, err := FileURL("file:" + path + "?mode=ro&_pragma=foreign_keys(1)")
+	u, err := FileURL("file:" + escapedPath(filepath.Join(t.TempDir(), "q.db")) + "?mode=ro&_pragma=foreign_keys(1)")
 	if err != nil {
 		t.Fatal(err)
 	}

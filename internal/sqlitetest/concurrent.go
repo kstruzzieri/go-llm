@@ -26,8 +26,7 @@ import (
 // waits up to 5s for locks: another process may be recovering the WAL.
 func AssertWAL(t testing.TB, path string) {
 	t.Helper()
-	// A plain path with a query: modernc applies and strips the query.
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", FileURI(t, path, "_pragma=busy_timeout%285000%29"))
 	if err != nil {
 		t.Fatalf("open %q to check journal mode: %v", path, err)
 	}

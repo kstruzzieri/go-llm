@@ -98,7 +98,7 @@ func assertBusy(t *testing.T, err error) {
 
 func journalMode(t *testing.T, path string) string {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", fileDSNFor(path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestEnableWALCapsLockWaitsToBudget(t *testing.T) {
 // executing, one attempt spends the remaining budget twice.
 func TestEnableWALRefreshesCapBeforeExecute(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "refresh.db")
-	seed, err := sql.Open("sqlite", path)
+	seed, err := sql.Open("sqlite", fileDSNFor(path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestEnableWALZeroTimeoutTriesOnce(t *testing.T) {
 func TestEnableWALReturnsOtherErrorsAtOnce(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	path := filepath.Join(t.TempDir(), "ro.db")
-	seed, err := sql.Open("sqlite", path)
+	seed, err := sql.Open("sqlite", fileDSNFor(path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,10 +18,11 @@ import (
 
 // HardenedPathsOptions configures RunHardenedPaths.
 type HardenedPathsOptions struct {
-	// URI renders a file: URI for a filename as written, without cleaning, so
-	// "file:" literals stay in the caller's _test.go (the sqlitedsn guard
-	// rejects them in ordinary .go files). Typically
-	// func(name string) string { return "file:" + name }.
+	// URI renders a file: URI for a URI filename as written, without
+	// cleaning or escaping (RunHardenedPaths escapes the temp paths it
+	// passes, and fails a URI that escapes again), so "file:" literals stay
+	// in the caller's _test.go (the sqlitedsn guard rejects them in ordinary
+	// .go files): func(name string) string { return "file:" + name }.
 	URI func(name string) string
 	// MemoryOK says whether the opener accepts an input that names no file
 	// (a mode=memory URI). When false the open must fail and create nothing.
@@ -43,6 +45,11 @@ type HardenedPathsOptions struct {
 // creating anything. Symlink cases skip where symlinks are unavailable.
 func RunHardenedPaths(t *testing.T, opts HardenedPathsOptions) {
 	t.Helper()
+	// A URI that escapes again turns the escaped temp paths' '%' into %25: a
+	// file outside the temp directory when it holds '?' or '#'.
+	if got := opts.URI("a%3Fb"); !strings.HasSuffix(got, ":a%3Fb") {
+		t.Fatalf("HardenedPathsOptions.URI(%q) = %q; want the name as written after the scheme, not escaped again", "a%3Fb", got)
+	}
 	type hardenedCase struct {
 		name  string
 		setup func(t *testing.T, base string) (input, want string)
@@ -56,12 +63,13 @@ func RunHardenedPaths(t *testing.T, opts HardenedPathsOptions) {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
 	}
-	slash := func(p string) string { // a URI filename for an absolute path
+	slash := func(p string) string { // a URI filename for an absolute path, escaped
 		p = filepath.ToSlash(p)
 		if !strings.HasPrefix(p, "/") {
 			p = "/" + p
 		}
-		return p
+		// '?', '#' and '%' in a temp directory stay part of the name (#891).
+		return (&url.URL{Path: p}).EscapedPath()
 	}
 	cases := []hardenedCase{
 		{"absolute file URI", func(t *testing.T, base string) (string, string) {
@@ -175,7 +183,7 @@ func RunHardenedPaths(t *testing.T, opts HardenedPathsOptions) {
 // opens it, which would hide an opener that never secures them.
 func seedLooseWAL(t *testing.T, path string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

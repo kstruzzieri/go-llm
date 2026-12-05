@@ -24,6 +24,7 @@ import (
 	"github.com/kstruzzieri/go-llm/conversation"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -239,7 +240,7 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 			if err != nil || len(staged) != 1 {
 				t.Fatalf("staging databases = %v (%v), want one", staged, err)
 			}
-			db, err := sql.Open("sqlite", staged[0])
+			db, err := sql.Open("sqlite", sqlitetest.FileURI(t, staged[0], ""))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -10,7 +10,36 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
+
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 )
+
+// FileURI is path, made absolute, as an escaped file: URI with rawQuery
+// appended: the DSN for a test's own connection to a database file (#891).
+// modernc cuts a bare path at its first '?', and an unescaped URI ends its
+// filename at '?' or '#', so a temp directory spelled with either would open
+// another file, outside the test's directory. It renders through
+// sqlitedsn.FileURL, never the resolver under test. A path that is already a
+// file: URI keeps its own query, and adding rawQuery to it fails the test. ""
+// and ":memory:" name no file and fail the test: as a path they would create
+// one in the working directory.
+func FileURI(t testing.TB, path, rawQuery string) string {
+	t.Helper()
+	if path == "" || path == ":memory:" {
+		t.Fatalf("FileURI needs a database file; %q names none", path)
+	}
+	u, err := sqlitedsn.FileURL(path)
+	if err != nil {
+		t.Fatalf("build the URI for %q: %v", path, err)
+	}
+	if rawQuery != "" {
+		if u.RawQuery != "" {
+			t.Fatalf("FileURI: %q already has a query; add %q to it there", path, rawQuery)
+		}
+		u.RawQuery = rawQuery
+	}
+	return u.String()
+}
 
 // LockFileFor holds path's database file lock from another connection and
 // releases it after d, which must stay below the busy_timeout of the opener
@@ -20,7 +49,7 @@ import (
 // whether or not it waits.
 func LockFileFor(t testing.TB, path string, d time.Duration) {
 	t.Helper()
-	holder, err := sql.Open("sqlite", path)
+	holder, err := sql.Open("sqlite", FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open lock holder: %v", err)
 	}

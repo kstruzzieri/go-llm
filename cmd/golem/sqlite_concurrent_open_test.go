@@ -160,7 +160,7 @@ func golemFileURI(name string) string {
 // the 0600 promise covers the file SQLite opens for every input form (#648).
 func TestOpenSessionHardensTheFileSQLiteOpens(t *testing.T) {
 	sqlitetest.RunHardenedPaths(t, sqlitetest.HardenedPathsOptions{
-		URI:      golemFileURI,
+		URI:      func(name string) string { return "file:" + name }, // RunHardenedPaths escapes its paths
 		MemoryOK: true,
 		Open: func(ctx context.Context, input string) (io.Closer, error) {
 			s, _, err := openSession(ctx, input, "hardened")
@@ -180,7 +180,7 @@ func TestOpenSessionHardensTheFileSQLiteOpens(t *testing.T) {
 func TestOpenFeedbackServiceHardensTheFileSQLiteOpens(t *testing.T) {
 	root := t.TempDir()
 	sqlitetest.RunHardenedPaths(t, sqlitetest.HardenedPathsOptions{
-		URI:      golemFileURI,
+		URI:      func(name string) string { return "file:" + name }, // RunHardenedPaths escapes its paths
 		MemoryOK: false,
 		Open: func(ctx context.Context, input string) (io.Closer, error) {
 			var openErr error
