@@ -513,7 +513,7 @@ func TestModelsJSONFailureFatalLineSafe(t *testing.T) {
 	// A failure with no bounded words reads as the fixed sentence, and the
 	// provider's name is cleaned once.
 	odd := &modelsInventoryError{provider: "b\x1b\nc", err: errors.New("RAW-MARKER")}
-	if got, want := fatalLine(odd, repairFacts{}, consoleStyle{}), `golem: could not list provider "b\x1b\nc"'s models for the -json inventory: the provider could not be reached or answered with an error`+"\n"; got != want {
+	if got, want := fatalLine(odd, repairFacts{}, consoleStyle{}), `golem: could not list provider "b\x1b\nc"'s models for the -json inventory: the model listing could not be determined`+"\n"; got != want {
 		t.Errorf("fatal line = %q, want %q", got, want)
 	}
 	// A listing the gate denied keeps the denial's escaped one-line form.

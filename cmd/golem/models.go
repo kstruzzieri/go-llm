@@ -331,12 +331,14 @@ func runModelsWith(
 }
 
 // modelsLookupText is a failed request's bounded detail, or a fixed sentence
-// when it has none: never the error's text.
+// when it has none: never the error's text. The sentence claims no network
+// outcome: an HTTP 200 without a listing and a local failure that sent no
+// request both reach it.
 func modelsLookupText(l lookupDetail) string {
 	if detail := lookupDetailText(l); detail != "" {
 		return detail
 	}
-	return "the provider could not be reached or answered with an error"
+	return "the model listing could not be determined"
 }
 
 // modelsFailedRow is the row of an entry whose lookup failed (#857 spec

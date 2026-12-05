@@ -354,7 +354,7 @@ func TestGolemEvidenceActivation_AllCommandPathsUseLog(t *testing.T) {
 
 // modelsGeneric is the row golem models prints for a lookup failure it has no
 // bounded words for.
-const modelsGeneric = "lookup failed: the provider could not be reached or answered with an error"
+const modelsGeneric = "lookup failed: the model listing could not be determined"
 
 // TestModelsTextNotListedAndSafe pins golem models' error rows (#857 spec
 // section 13): a model its provider does not list is marked "not listed by"
@@ -365,9 +365,13 @@ func TestModelsTextNotListedAndSafe(t *testing.T) {
 	t.Run("real registry", func(t *testing.T) {
 		a := newMock857(t, "agent-model")
 		bad, _ := reasonServer857c(t, "BODY-MARKER-T7\x1b[31mX", "REASON-MARKER-T7")
-		models := `"agent":{"name":"agent-model","provider":"a","type":"dense","context_window":32768,"capabilities":` + full857 + `,"fallbacks":["fb","gone"]},` +
-			model857("fb", "other-model", "b", full857) + "," + model857("gone", "missing-model", "a", full857)
-		cfg := cfg857(t, prov857("a", a.URL)+","+prov857("b", bad.URL), models, `"agent":"agent"`)
+		// HTTP 200 with no listing: reached, answered without an error, and
+		// still no listing to read (#857 X7).
+		empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{}`)) }))
+		t.Cleanup(empty.Close)
+		models := `"agent":{"name":"agent-model","provider":"a","type":"dense","context_window":32768,"capabilities":` + full857 + `,"fallbacks":["fb","gone","empty"]},` +
+			model857("fb", "other-model", "b", full857) + "," + model857("gone", "missing-model", "a", full857) + "," + model857("empty", "empty-model", "c", full857)
+		cfg := cfg857(t, prov857("a", a.URL)+","+prov857("b", bad.URL)+","+prov857("c", empty.URL), models, `"agent":"agent"`)
 		var out, errOut bytes.Buffer
 		if err := runModels(context.Background(), []string{"-config", cfg, "-root", t.TempDir(), "-no-probe"}, &out, &errOut); err != nil {
 			t.Fatalf("runModels: %v\nstderr:\n%s", err, errOut.String())
@@ -375,6 +379,7 @@ func TestModelsTextNotListedAndSafe(t *testing.T) {
 		for _, want := range []string{
 			"b/other-model\tlookup failed: model list (GET /v1/models) at " + bad.URL + ": HTTP 500 Internal Server Error\n",
 			"a/missing-model\tnot listed by a (role \"gone\")\n",
+			"c/empty-model\t" + modelsGeneric + "\n",
 		} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("listing missing %q:\n%s", want, out.String())
