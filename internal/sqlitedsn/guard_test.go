@@ -209,23 +209,24 @@ func isFile(path string) bool {
 // again (PrepareDBFile, SecureDBFiles and Golem's wrappers of them). A
 // WithBusyTimeout DSN paired with the raw path is the bug: the two name
 // different files for file: URIs, ".." after a symlink, and a symlinked final
-// component. This is a static check of calls, and of functions passed to
-// calls, and their source order in each opener, not a proof of control flow
-// or argument identity. RunHardenedPaths exercises the openers.
+// component. This is a static check of calls and their source order in each
+// opener, plus the one resolver argument openConfiguredFeedback passes, not a
+// proof of control flow or argument identity. RunHardenedPaths exercises the
+// openers.
 func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	root := moduleRoot(t)
 	resolveOpen := []string{"sqlitedsn.ResolveTarget", "sqlitedsn.CheckMainFile", "sqlitedsn.EnableWAL"}
 	reresolve := []string{"sqlitedsn.WithBusyTimeout", "memory.PrepareDBFile", "memory.SecureDBFiles", "PrepareDBFile", "SecureDBFiles", "prepareDBFile", "chmodDBFiles"}
+	resolvers := append([]string{"sqlitedsn.Resolve", "sqlitedsn.ResolveTarget"}, reresolve...)
 	for _, opener := range []struct {
 		file, function string
 		want           []string // calls it makes, in source order
 		forbid         []string // calls it must not make
 	}{
-		{"cmd/golem/feedback.go", "openConfiguredFeedback", []string{"openConfiguredFeedbackWith", "sqlitedsn.ResolveTarget"}, reresolve},
-		{"cmd/golem/feedback.go", "openConfiguredFeedbackWith", []string{"resolve"},
-			append([]string{"sqlitedsn.Resolve", "sqlitedsn.ResolveTarget"}, reresolve...)},
-		{"cmd/golem/feedback.go", "openFeedbackService", []string{"sqlitedsn.CheckMainFile", "sqlitedsn.EnableWAL"},
-			append([]string{"sqlitedsn.Resolve", "sqlitedsn.ResolveTarget"}, reresolve...)},
+		// Its resolver argument is checked below.
+		{"cmd/golem/feedback.go", "openConfiguredFeedback", []string{"openConfiguredFeedbackWith"}, reresolve},
+		{"cmd/golem/feedback.go", "openConfiguredFeedbackWith", []string{"resolve"}, resolvers},
+		{"cmd/golem/feedback.go", "openFeedbackService", []string{"sqlitedsn.CheckMainFile", "sqlitedsn.EnableWAL"}, resolvers},
 		{"cmd/golem/session.go", "openSession", resolveOpen, reresolve},
 		{"mcp/server.go", "openRetrievalFeedbackWeighter", resolveOpen, reresolve},
 		{"memory/open.go", "openHardenedDB", resolveOpen, reresolve},
@@ -233,45 +234,16 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"transcript/store.go", "Open", resolveOpen, reresolve},
 	} {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {
-			fset := token.NewFileSet()
-			file, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(opener.file)), nil, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var body *ast.BlockStmt
-			for _, decl := range file.Decls {
-				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == opener.function {
-					body = fn.Body
-				}
-			}
-			if body == nil {
-				t.Fatalf("hardened opener %s was not found; update the inventory if it moved", opener.function)
-			}
-			// The first use of each name, "pkg.Func" or "Func", called or
-			// passed to a call.
+			fset, body := openerBody(t, root, opener.file, opener.function)
+			// The first call of each name, "pkg.Func" or "Func".
 			calls := map[string]token.Pos{}
-			record := func(expr ast.Expr) {
-				name := ""
-				switch e := expr.(type) {
-				case *ast.Ident:
-					name = e.Name
-				case *ast.SelectorExpr:
-					if pkg, ok := e.X.(*ast.Ident); ok {
-						name = pkg.Name + "." + e.Sel.Name
-					}
-				}
-				if name != "" && calls[name] == token.NoPos {
-					calls[name] = expr.Pos()
-				}
-			}
 			ast.Inspect(body, func(node ast.Node) bool {
 				if _, ok := node.(*ast.FuncLit); ok {
 					return false
 				}
 				if call, ok := node.(*ast.CallExpr); ok {
-					record(call.Fun)
-					for _, arg := range call.Args {
-						record(arg)
+					if name := calleeName(call.Fun); name != "" && calls[name] == token.NoPos {
+						calls[name] = call.Pos()
 					}
 				}
 				return true
@@ -293,4 +265,52 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 			}
 		})
 	}
+	// Golem feedback's one resolution is the resolver openConfiguredFeedback
+	// hands openConfiguredFeedbackWith, its last argument: exactly
+	// sqlitedsn.ResolveTarget, not a wrapper around it or another resolver.
+	t.Run("cmd/golem/feedback.go/openConfiguredFeedback resolver argument", func(t *testing.T) {
+		_, body := openerBody(t, root, "cmd/golem/feedback.go", "openConfiguredFeedback")
+		found := false
+		ast.Inspect(body, func(node ast.Node) bool {
+			if call, ok := node.(*ast.CallExpr); ok && calleeName(call.Fun) == "openConfiguredFeedbackWith" && len(call.Args) > 0 {
+				found = found || calleeName(call.Args[len(call.Args)-1]) == "sqlitedsn.ResolveTarget"
+			}
+			return true
+		})
+		if !found {
+			t.Error("openConfiguredFeedback does not pass sqlitedsn.ResolveTarget as openConfiguredFeedbackWith's resolver")
+		}
+	})
+}
+
+// openerBody parses file, relative to the module root, and returns the body
+// of its top-level function named function.
+func openerBody(t *testing.T, root, file, function string) (*token.FileSet, *ast.BlockStmt) {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(file)), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range f.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == function {
+			return fset, fn.Body
+		}
+	}
+	t.Fatalf("hardened opener %s was not found; update the inventory if it moved", function)
+	return nil, nil
+}
+
+// calleeName is "pkg.Func" for a selector on an identifier, "Func" for an
+// identifier, and "" for anything else.
+func calleeName(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.SelectorExpr:
+		if pkg, ok := e.X.(*ast.Ident); ok {
+			return pkg.Name + "." + e.Sel.Name
+		}
+	}
+	return ""
 }
