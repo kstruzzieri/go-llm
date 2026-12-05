@@ -1,0 +1,386 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/agent/interceptor"
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/agentflow"
+	"github.com/kstruzzieri/go-llm/conversation"
+	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/provider"
+)
+
+// noViableText is the ErrNoViableCandidate sentence, as a literal.
+const noViableText = "no configured model could take the request"
+
+// stubFacter is a golem error type with its own human facts, beside no
+// admission fact.
+type stubFacter struct{ facts []string }
+
+func (s stubFacter) Error() string        { return hostileText }
+func (s stubFacter) humanFacts() []string { return s.facts }
+
+// hostileWriter fails every write with hostile text, as a stream whose
+// error a foreign layer chose.
+type hostileWriter struct{}
+
+func (hostileWriter) Write([]byte) (int, error) { return 0, errors.New(hostileText) }
+
+func TestDescribeFailureCorpus(t *testing.T) {
+	for _, c := range hostileCorpus() {
+		t.Run(c.name, func(t *testing.T) {
+			got := describeFailure(c.err).line("x")
+			assertNoHostile(t, got)
+			if got != c.want {
+				t.Errorf("line = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestDescribeFailureProtectedFirst: a protected run's line is exactly
+// runFailureMessage's fixed text, whatever rides beside it, a failed discard
+// included.
+func TestDescribeFailureProtectedFirst(t *testing.T) {
+	canary := &agent.BlockedError{Findings: []agent.Finding{{Interceptor: "canary", Verdict: agent.VerdictAbort}}}
+	sensitive := &agent.BlockedError{Findings: []agent.Finding{{Interceptor: interceptor.Secrets{}.Name(), Verdict: agent.VerdictBlock}}}
+	discard := &typeaheadDiscardError{cause: errors.New(hostileText)}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"canary", errors.Join(canary, errors.New(hostileText)), "run aborted: canary detected outside system instructions"},
+		{"sensitive", errors.Join(errors.New("sensitive checkpoint error"), sensitive), "run blocked: sensitive content detected"},
+		{"canary with a failed discard", errors.Join(canary, discard), "run aborted: canary detected outside system instructions"},
+		{"sensitive with a failed discard", errors.Join(sensitive, discard), "run blocked: sensitive content detected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := describeFailure(tc.err)
+			if got := v.line("x"); got != tc.want || got != runFailureMessage("", tc.err) {
+				t.Errorf("line = %q, want %q", got, tc.want)
+			}
+			if got := runFailureText(tc.err); got != tc.want {
+				t.Errorf("runFailureText = %q, want %q", got, tc.want)
+			}
+			if !v.recognized() {
+				t.Error("a protected view is not recognized")
+			}
+		})
+	}
+}
+
+// TestAdmissionFamilyRealConstructors drives each real producer of an
+// admission error: the two branches of consent never share one error.
+func TestAdmissionFamilyRealConstructors(t *testing.T) {
+	edges := []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cloud", "https://x.invalid/v1")}}
+	const denial = "destination cloud/https://x.invalid/v1 not admitted for agent"
+	noninteractive := func(t *testing.T) error {
+		adm, _ := newTestAdmission(t, edges, nil, false, &fakePrompt{})
+		err := adm.ensure(t.Context())
+		if err == nil {
+			t.Fatal("noninteractive ensure admitted a remote")
+		}
+		return err
+	}
+	interactive := func(t *testing.T) error {
+		adm, err := newDestinationAdmission(destinationAdmissionConfig{
+			Gate: provider.NewDestinationGate(), Edges: edges, Interactive: true,
+			PromptYN: (&fakePrompt{answer: true}).ask, Out: hostileWriter{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = adm.ensure(t.Context())
+		if !errors.Is(err, errConsentNotShown) || !strings.Contains(err.Error(), hostileMarker) {
+			t.Fatalf("interactive ensure = %v, want a consent surface not shown with the render error", err)
+		}
+		return err
+	}
+	for _, tc := range []struct {
+		name string
+		err  func(*testing.T) error
+		want string
+	}{
+		{"interactive render failure", interactive, denial + "; the question could not be shown, so no answer was accepted"},
+		{"noninteractive", noninteractive, denial + `; pass -allow-destination "cloud/https://x.invalid/v1" to permit it`},
+		{"headless under a usage error", func(t *testing.T) error { return wrapUsageError(noninteractive(t)) },
+			denial + `; pass -allow-destination "cloud/https://x.invalid/v1" to permit it`},
+		{"zero destination, empty purpose", func(*testing.T) error {
+			return errors.Join(&provider.DestinationDeniedError{Provider: "cloud"}, errors.New(hostileText))
+		}, "destination provider cloud not admitted for unknown purpose"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := describeFailure(tc.err(t))
+			got := v.line("x")
+			assertNoHostile(t, got)
+			if got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
+			}
+			if !v.recognized() {
+				t.Error("an admission view is not recognized")
+			}
+		})
+	}
+}
+
+// TestHumanFactsContinuesBelowEmpty: a golem type with no facts (a bare
+// usage wrapper) does not stop the search below it or beside it.
+func TestHumanFactsContinuesBelowEmpty(t *testing.T) {
+	stub := stubFacter{facts: []string{"stub fact"}}
+	for _, err := range []error{
+		wrapUsageError(stub),
+		errors.Join(wrapUsageError(errors.New(hostileText)), stub),
+	} {
+		v := describeFailure(err)
+		got := v.line("x")
+		assertNoHostile(t, got)
+		if got != "stub fact" || !slices.Equal(firstHumanFacts(err), []string{"stub fact"}) {
+			t.Errorf("line = %q, want %q", got, "stub fact")
+		}
+		if !v.recognized() {
+			t.Error("a golem-facts view is not recognized")
+		}
+	}
+	if describeFailure(wrapUsageError(errors.New(hostileText))).recognized() {
+		t.Error("an empty usage wrapper is recognized")
+	}
+}
+
+func TestCollectDenialsJoined(t *testing.T) {
+	a := &provider.DestinationDeniedError{Provider: "a", Purpose: "agent"}
+	b := &provider.DestinationDeniedError{Provider: "b", Purpose: "summarize"}
+	again := &provider.DestinationDeniedError{Provider: "a", Purpose: "agent"}
+	err := errors.Join(a, fmt.Errorf("refresh: %w", b), again)
+	if got := collectDenials(err); len(got) != 2 || got[0] != a || got[1] != b {
+		t.Errorf("collectDenials = %v, want [a b]", got)
+	}
+	const want = "destination provider a not admitted for agent; destination provider b not admitted for summarize"
+	if got := describeFailure(err).line("x"); got != want {
+		t.Errorf("line = %q, want %q", got, want)
+	}
+}
+
+func TestLifecycleFactsAppend(t *testing.T) {
+	hostile := errors.New(hostileText)
+	err := errors.Join(hostile, &typeaheadDiscardError{cause: hostile}, &lineSourceCloseError{cause: hostile}, errModelRestoreFailed, hostile)
+	got := describeFailure(err).line("x")
+	assertNoHostile(t, got)
+	const want = "x; typed-ahead input could not be discarded and may reach the shell; the terminal may not have been restored; the recipe's model could not be restored"
+	if got != want {
+		t.Errorf("line = %q, want %q", got, want)
+	}
+	if describeFailure(err).recognized() {
+		t.Error("lifecycle facts alone are recognized")
+	}
+}
+
+func TestDescribeFailureOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"cancelled request inside url.Error", &url.Error{Op: "Post", URL: hostileText, Err: context.Canceled}, "interrupted"},
+		{"cancellation beside a server error", errors.Join(httpStatus500(hostileText), context.Canceled), "interrupted"},
+		{"content refusal inside url.Error", &url.Error{Op: "Post", Err: provider.ErrContentDenied}, "run blocked: sensitive content detected"},
+		{"router refusal inside url.Error", &url.Error{Op: "Post", URL: hostileText, Err: provider.ErrBudgetExceeded}, "the request would exceed the configured budget"},
+		{"server error beside a restore failure", errors.Join(httpStatus500(hostileText), errModelRestoreFailed, errors.New(hostileText)),
+			"HTTP 500 Internal Server Error; the recipe's model could not be restored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := describeFailure(tc.err).line("x")
+			assertNoHostile(t, got)
+			if got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDescribeFailureChainExhaustion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		causes []error
+		want   string
+	}{
+		{"one server error", []error{httpStatus500(hostileText)}, "HTTP 500 Internal Server Error"},
+		{"one refused redirect", []error{&url.Error{Op: "Get", URL: hostileText, Err: provider.ErrRedirectRefused}}, redirectRefusedText},
+		{"one cancelled", []error{fmt.Errorf("%s: %w", hostileText, context.Canceled)}, "interrupted"},
+		{"one unrecognized", []error{errors.New(hostileText)}, noViableText},
+		{"two causes", []error{httpStatus500(hostileText), errors.New(hostileText)}, noViableText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := describeFailure(provider.NewChainExhaustedError(tc.causes)).line("x")
+			assertNoHostile(t, got)
+			if got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestErrnoCauseHidesPathAndOp(t *testing.T) {
+	err := &fs.PathError{Op: hostileText, Path: hostileText, Err: syscall.ENOENT}
+	if got := errnoCause(err); got != syscall.ENOENT.Error() {
+		t.Errorf("errnoCause = %q, want %q", got, syscall.ENOENT.Error())
+	}
+	if got := errnoCause(errors.New(hostileText)); got != "" {
+		t.Errorf("errnoCause(no errno) = %q, want empty", got)
+	}
+}
+
+// TestChangedErrorChains: each golem type that replaced an fmt.Errorf keeps
+// its Error() bytes and unwrap shape, and every module consumer's errors.Is
+// or errors.As target keeps its result, positive and negative.
+func TestChangedErrorChains(t *testing.T) {
+	t.Run("admission denial", func(t *testing.T) {
+		adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cloud", "https://x.invalid/v1")}}, nil, false, &fakePrompt{})
+		err := adm.ensure(t.Context())
+		var typed *admissionDeniedError
+		if !errors.As(err, &typed) {
+			t.Fatalf("ensure = %T, want *admissionDeniedError", err)
+		}
+		const want = `provider: destination cloud/https://x.invalid/v1 not admitted for agent; pass -allow-destination "cloud/https://x.invalid/v1" to permit it`
+		if old := fmt.Errorf("%w; pass -allow-destination %q to permit it", typed.denied, "cloud/https://x.invalid/v1"); err.Error() != want || old.Error() != want {
+			t.Errorf("Error() = %q, want %q", err, want)
+		}
+		var denied *provider.DestinationDeniedError
+		if errors.Unwrap(err) != error(typed.denied) || !errors.As(err, &denied) || denied != typed.denied {
+			t.Errorf("unwrap = %v, want the denial alone", errors.Unwrap(err))
+		}
+		if !errors.Is(err, provider.ErrDestinationDenied) || errors.Is(err, errConsentNotShown) {
+			t.Error("ErrDestinationDenied must match and errConsentNotShown must not")
+		}
+		if exitCodeFor(err) != 1 || exitCodeFor(wrapUsageError(err)) != 2 {
+			t.Errorf("exit codes = %d, %d; want 1, 2", exitCodeFor(err), exitCodeFor(wrapUsageError(err)))
+		}
+	})
+
+	t.Run("typed-ahead discard", func(t *testing.T) {
+		stdin, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = stdin.Close() }()
+		consent := questionNotShown(errors.New("write failed"))
+		cause := errors.New("tcflush: input/output error")
+		joined := discardIfConsentNotShown(consent, stdin, func(int) bool { return true }, func(*os.File) error { return cause })
+		old := errors.Join(consent, fmt.Errorf("typed-ahead input could not be discarded and may reach the shell: %w", cause))
+		if joined.Error() != old.Error() {
+			t.Errorf("Error() = %q, want %q", joined, old)
+		}
+		var typed *typeaheadDiscardError
+		if !errors.As(joined, &typed) || errors.Unwrap(typed) != cause {
+			t.Fatalf("joined = %v, want a *typeaheadDiscardError unwrapping to the cause", joined)
+		}
+		if !errors.Is(joined, errConsentNotShown) || !errors.Is(joined, cause) || errors.Is(typed, errConsentNotShown) || errors.Is(joined, provider.ErrDestinationDenied) {
+			t.Error("consumer targets changed")
+		}
+		if exitCodeFor(joined) != 1 {
+			t.Errorf("exit code = %d, want 1", exitCodeFor(joined))
+		}
+	})
+
+	t.Run("line source close", func(t *testing.T) {
+		fnErr, closeErr := errors.New("from fn"), errors.New("close failed")
+		err := withLineSource(&countingSource{closeIn: closeErr}, func(lineSource) error { return fnErr })
+		if old := errors.Join(fnErr, closeErr); err.Error() != old.Error() {
+			t.Errorf("Error() = %q, want %q", err, old)
+		}
+		var typed *lineSourceCloseError
+		if !errors.As(err, &typed) || errors.Unwrap(typed) != closeErr || typed.Error() != closeErr.Error() {
+			t.Fatalf("err = %v, want a *lineSourceCloseError unwrapping to the close error", err)
+		}
+		if !errors.Is(err, fnErr) || !errors.Is(err, closeErr) || errors.Is(err, errConsentNotShown) {
+			t.Error("consumer targets changed")
+		}
+	})
+
+	t.Run("usage errors", func(t *testing.T) {
+		const marks = "a\u0301\u0302\u0303"
+		_, allowErr := newAllowToolSet([]string{marks})
+		stdin, stdout, stderr := runTestFiles(t)
+		for _, tc := range []struct {
+			name  string
+			err   error
+			old   string
+			human string
+		}{
+			{"unknown -allow-tool", allowErr,
+				fmt.Sprintf("golem: unknown -allow-tool %q (want one of: write_file, edit_file, run_command, start_command, stop_command)", marks),
+				`unknown -allow-tool "a` + "\u0301\u0302" + `\u0303" (want one of: write_file, edit_file, run_command, start_command, stop_command)`},
+			{"stdin is a terminal", func() error { _, err := resolveStdinPrompt(strings.NewReader(""), true); return err }(),
+				`golem: -p - reads the prompt from stdin; pipe or redirect input (e.g. echo "..." | golem -p -)`,
+				`-p - reads the prompt from stdin; pipe or redirect input (e.g. echo "..." | golem -p -)`},
+			{"stdin prompt too large", func() error {
+				_, err := resolveStdinPrompt(strings.NewReader(strings.Repeat("a", maxGoalBytes+1)), false)
+				return err
+			}(), "golem: -p - prompt exceeds 1048576 bytes", "-p - prompt exceeds 1048576 bytes"},
+			{"stdin prompt empty", func() error { _, err := resolveStdinPrompt(strings.NewReader(" \n"), false); return err }(),
+				"golem: -p requires a non-empty prompt", "-p requires a non-empty prompt"},
+			{"prompt too large", run([]string{"-p", strings.Repeat("a", maxGoalBytes+1)}, stdin, stdout, stderr),
+				"golem: -p prompt exceeds 1048576 bytes", "-p prompt exceeds 1048576 bytes"},
+			{"prompt not UTF-8", run([]string{"-p", "\xff"}, stdin, stdout, stderr),
+				"golem: -p prompt must be valid UTF-8", "-p prompt must be valid UTF-8"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var ue *usageError
+				if !errors.As(tc.err, &ue) || tc.err.Error() != tc.old {
+					t.Fatalf("err = %#v (%v), want a usage error reading %q", tc.err, tc.err, tc.old)
+				}
+				if errors.Unwrap(ue) == nil || errors.Unwrap(ue).Error() != tc.old {
+					t.Errorf("usage error unwraps to %v, want its formatted cause", errors.Unwrap(ue))
+				}
+				if exitCodeFor(tc.err) != 2 {
+					t.Errorf("exit code = %d, want 2", exitCodeFor(tc.err))
+				}
+				if got := describeFailure(tc.err).line("x"); got != tc.human {
+					t.Errorf("human = %q, want %q", got, tc.human)
+				}
+			})
+		}
+	})
+}
+
+// TestSentinelTableComplete: every sentinel spec §6.3 names reads a fixed
+// sentence, matched by type, never by its text.
+func TestSentinelTableComplete(t *testing.T) {
+	for _, s := range []error{
+		agent.ErrContextExhausted, golemruntime.ErrInvalidRequest, golemruntime.ErrRunConflict, golemruntime.ErrClosed,
+		golemruntime.ErrSessionPersistence, agent.ErrAdvisoryBlocked,
+		&agent.BlockedError{Hook: agent.HookOutput, Findings: []agent.Finding{{Interceptor: "i", Rule: "r", Verdict: agent.VerdictBlock, Detail: hostileText}}},
+		provider.ErrBudgetExceeded, provider.ErrBudgetAdaptationRequired, provider.ErrAllBreakersOpen, provider.ErrNoViableCandidate,
+		provider.ErrRouterClosed, provider.ErrProviderMismatch, provider.ErrContentDenied, provider.ErrDestinationInvalid,
+		agenttools.ErrSandboxPolicy, errInterruptedUndoPending, errCheckpointLeaseHeld,
+		memory.ErrNotFound, memory.ErrAmbiguous, memory.ErrBadScope, memory.ErrRecordIntegrity, memory.ErrRecordNotFound,
+		conversation.ErrNotFound, &agentflow.EnvNotSetError{Name: "API_TOKEN"},
+	} {
+		got, ok := sentinelText(fmt.Errorf("%s: %w", hostileText, s))
+		if !ok || got == "" {
+			t.Errorf("sentinelText(%v) = %q, %v; want a sentence", s, got, ok)
+		}
+		assertNoHostile(t, got)
+	}
+	if got, _ := sentinelText(agent.ErrContextExhausted); !strings.Contains(got, "/compact or /new") {
+		t.Errorf("context exhausted = %q, want the /compact or /new repair", got)
+	}
+	if got, _ := sentinelText(provider.ErrNoViableCandidate); got != noViableText {
+		t.Errorf("no viable candidate = %q, want %q", got, noViableText)
+	}
+	if _, ok := sentinelText(errors.New(hostileText)); ok {
+		t.Error("an unrecognized error matched a sentinel")
+	}
+}

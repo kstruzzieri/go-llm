@@ -896,17 +896,6 @@ func printsFailureLine(err error) bool {
 	return !errors.Is(err, errIndexFailed) && !errors.Is(err, errOneShotFailed) && !errors.Is(err, errAgentflowTaskFailed) && !errors.Is(err, errSourceFailed)
 }
 
-// escapedFailureLine is the one-line text of an error that can name untrusted
-// values (a destination denial, a consent surface that could not be shown).
-// Such a line promises one line, but errors.Join (a runtime cancellation, an
-// editor restore failure, a failed discard of typed-ahead input) can add
-// causes on lines of their own, so those are joined with "; " before
-// displayField: a line break prints neither raw nor as a literal \n. Only the
-// text changes, never err.
-func escapedFailureLine(err error) string {
-	return displayField(strings.ReplaceAll(runFailureMessage("", err), "\n", "; "))
-}
-
 // fatalContext is what main's final line needs from the run that failed: its
 // repair facts and its -no-color choice. run fills it once they are known; a
 // failure before then renders with none, and names nothing it cannot back.
@@ -918,7 +907,7 @@ type fatalContext struct {
 
 // fatalLine is main's final human text for err, newline included. A consent
 // surface that could not be shown and a destination denial, a subcommand's
-// included, keep today's text on one line, escaped. A failed chain check is
+// included, read the failure view's facts on one line (#917). A failed chain check is
 // drawn from its outcomes, with rf's repairs, in style. A failed golem models
 // -json listing names its provider and bounded detail. A refused redirect is
 // a fixed sentence: its text holds the server's Location. Anything else is
@@ -932,13 +921,13 @@ func fatalLine(err error, rf repairFacts, style consoleStyle) string {
 // their Detail: lines when verbose (#857 Decision 11).
 func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) string {
 	if errors.Is(err, errConsentNotShown) {
-		return golemLine(escapedFailureLine(err)) + "\n"
+		return golemLine(describeFailure(err).line(consentNotShownText)) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
 		return renderFatalPreflight(oe, rf, style, verbose)
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
-		return golemLine(escapedFailureLine(err)) + "\n"
+		return golemLine(describeFailure(err).line(destinationNotAdmittedText)) + "\n"
 	}
 	if errors.Is(err, provider.ErrRedirectRefused) {
 		return golemLine(redirectRefusedText) + "\n"
@@ -1005,7 +994,7 @@ func discardIfConsentNotShown(runErr error, stdin *os.File, isTerminal func(int)
 		return runErr
 	}
 	if err := discard(stdin); err != nil {
-		return errors.Join(runErr, fmt.Errorf("typed-ahead input could not be discarded and may reach the shell: %w", err))
+		return errors.Join(runErr, &typeaheadDiscardError{cause: err})
 	}
 	return runErr
 }
@@ -1169,10 +1158,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	if f.promptSet {
 		if len(f.prompt) > maxGoalBytes {
-			return newUsageError("golem: -p prompt exceeds %d bytes", maxGoalBytes)
+			return newUsageError([]string{fmt.Sprintf("-p prompt exceeds %d bytes", maxGoalBytes)}, "golem: -p prompt exceeds %d bytes", maxGoalBytes)
 		}
 		if !utf8.ValidString(f.prompt) {
-			return newUsageError("golem: -p prompt must be valid UTF-8")
+			return newUsageError([]string{"-p prompt must be valid UTF-8"}, "golem: -p prompt must be valid UTF-8")
 		}
 	}
 	// #352: the value was validated above, so this cannot fail; the error is

@@ -2926,7 +2926,7 @@ func TestFatalLineOneGolemPrefix(t *testing.T) {
 	}
 }
 
-// fatalLine's escaped branches, a question that could not be shown and a
+// fatalLine's admission branches, a question that could not be shown and a
 // destination denial, also print one "golem: " when a caller wrapped the
 // error as "golem: ...".
 func TestFatalLineEscapedBranchesOneGolemPrefix(t *testing.T) {
@@ -2936,8 +2936,8 @@ func TestFatalLineEscapedBranchesOneGolemPrefix(t *testing.T) {
 		want string
 	}{
 		{fmt.Errorf("golem: /compact: %w", questionNotShown(errors.New("broken pipe"))),
-			"golem: /compact: the question could not be shown: broken pipe\n"},
-		{fmt.Errorf("golem: %w", denied), "golem: " + denied.Error() + "\n"},
+			"golem: the question could not be shown, so no answer was accepted\n"},
+		{fmt.Errorf("golem: %w", denied), "golem: destination provider oc not admitted for agent\n"},
 	} {
 		if got := fatalLine(tc.err, repairFacts{}, consoleStyle{false, 80}); got != tc.want {
 			t.Errorf("fatalLine(%q) = %q, want %q", tc.err, got, tc.want)

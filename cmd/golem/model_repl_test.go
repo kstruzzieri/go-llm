@@ -1104,7 +1104,7 @@ func TestModelSetRetentionNoticeTracksNewGrantAdmitted(t *testing.T) {
 		{
 			name: "denied remote consent grants nothing", script: "no\n",
 			interactive: true, command: "/model set cloudrole", wantAnswers: 1, wantNotice: false,
-			wantContains: "model unchanged: provider: destination cloud/" + remoteModelURL + " not admitted for agent\n",
+			wantContains: "model unchanged: destination cloud/" + remoteModelURL + " not admitted for agent\n",
 		},
 		{
 			name:        "noninteractive uncovered remote fails closed without reading",
@@ -2221,8 +2221,8 @@ func TestSwitchOutcomesShapes(t *testing.T) {
 
 // TestConsentNotShownBeatsDenial: a /model set whose consent section fails to
 // write wraps a denial and errConsentNotShown. The consent path wins at the
-// REPL line and at main's final line: today's text on one line, escaped, so
-// the tab in the closed writer's name prints as \t. The REPL ends before the
+// REPL line and at main's final line: the denial and the consent sentence,
+// never the write error naming the closed writer. The REPL ends before the
 // typed-ahead answer or goal is read.
 func TestConsentNotShownBeatsDenial(t *testing.T) {
 	fx := newModelSwitchFixture(t, remoteModelURL)
@@ -2241,14 +2241,14 @@ func TestConsentNotShownBeatsDenial(t *testing.T) {
 		if !errors.As(err, &denied) || !strings.Contains(err.Error(), "\t") {
 			t.Fatalf("err = %v, want a denial whose text carries the tab", err)
 		}
-		escaped := strings.ReplaceAll(err.Error(), "\t", `\t`)
-		if got, want := out.String(), "model unchanged: "+escaped+"\n"; got != want {
-			t.Errorf("REPL output =\n%q\nwant today's line, escaped\n%q", got, want)
+		line := "destination cloud/" + remoteModelURL + " not admitted for agent; the question could not be shown, so no answer was accepted"
+		if got, want := out.String(), "model unchanged: "+line+"\n"; got != want {
+			t.Errorf("REPL output =\n%q\nwant\n%q", got, want)
 		}
 		joined := discardIfConsentNotShown(err, closed, func(int) bool { return true }, func(*os.File) error {
 			return errors.New("tcflush:\tinput/output error")
 		})
-		want := escaped + `; typed-ahead input could not be discarded and may reach the shell: tcflush:\tinput/output error`
+		want := line + "; typed-ahead input could not be discarded and may reach the shell"
 		if got := fatalLine(joined, repairFacts{}, consoleStyle{false, 80}); got != "golem: "+want+"\n" {
 			t.Errorf("main's final line =\n%q\nwant\n%q", got, "golem: "+want+"\n")
 		}
@@ -2265,13 +2265,13 @@ func hostileRemoteFixture(t *testing.T) modelSwitchFixture {
 	return fx
 }
 
-// TestDenialLinesEscaped pins that a denial keeps today's text, the
-// -allow-destination hint included, with a bidi override in a provider key
+// TestDenialLinesEscaped pins that a denial names its destination, purpose
+// and -allow-destination hint, with a bidi override in a provider key
 // escaped at every human writer, while the machine record keeps the raw bytes.
 func TestDenialLinesEscaped(t *testing.T) {
 	const bidi = "\u202e"
 	denial := func(url string) string {
-		return `provider: destination cl\u202eoud/` + url + ` not admitted for agent; pass -allow-destination "cl\u202eoud/` + url + `" to permit it`
+		return `destination cl\u202eoud/` + url + ` not admitted for agent; pass -allow-destination "cl\u202eoud/` + url + `" to permit it`
 	}
 	t.Run("destination admission", func(t *testing.T) {
 		adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cl"+bidi+"oud", "https://x.invalid/v1")}}, nil, false, &fakePrompt{})
@@ -2301,7 +2301,7 @@ func TestDenialLinesEscaped(t *testing.T) {
 			if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 				t.Fatal(err)
 			}
-			if want := "recipes: recipe model hint refused: " + denial(remoteModelURL) + "\n"; !strings.Contains(out.String(), want) || strings.Contains(out.String(), bidi) {
+			if want := "recipes: " + denial(remoteModelURL) + "\n"; !strings.Contains(out.String(), want) || strings.Contains(out.String(), bidi) {
 				t.Errorf("output =\n%q\nwant it to contain\n%q", out.String(), want)
 			}
 		})
@@ -2361,7 +2361,7 @@ func TestHostileNamesInWriters(t *testing.T) {
 func TestConsentNotShownDenialEscaped(t *testing.T) {
 	denied := &provider.DestinationDeniedError{Provider: "cl\x1b]0;pwn\x07oud", Purpose: "agent"}
 	err := fmt.Errorf("%w; the model-server section %w: %w", denied, errConsentNotShown, errors.New("section write failed"))
-	const want = `provider: destination provider cl\x1b]0;pwn\aoud not admitted for agent; the model-server section could not be shown: section write failed`
+	const want = `destination provider cl\x1b]0;pwn\aoud not admitted for agent; the question could not be shown, so no answer was accepted`
 	for _, tc := range []struct{ name, got, want string }{
 		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
 		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
@@ -2384,16 +2384,17 @@ func TestConsentNotShownDenialEscaped(t *testing.T) {
 	if err := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); !errors.Is(err, errConsentNotShown) {
 		t.Fatalf("runREPL = %v, want the consent surface not shown", err)
 	}
-	if got, want := out.String(), `destination admission: provider: destination cl\u202eoud/https://x.invalid/v1 not admitted for agent; the model-server section could not be shown: section write failed`+"\n"; got != want {
+	if got, want := out.String(), `destination admission: destination cl\u202eoud/https://x.invalid/v1 not admitted for agent; the question could not be shown, so no answer was accepted`+"\n"; got != want {
 		t.Errorf("destination admission =\n%q\nwant\n%q", got, want)
 	}
 }
 
 // TestJoinedDenialOneLine pins that a joined denial reads like main's fatal
-// line at every denial writer: its causes joined with "; ", never a literal \n.
+// line at every denial writer: one line naming the denial, never its foreign
+// sibling or a literal \n.
 func TestJoinedDenialOneLine(t *testing.T) {
 	err := errors.Join(&provider.DestinationDeniedError{Provider: "cl\u202eoud", Purpose: "agent"}, errors.New("second cause"))
-	const want = `provider: destination provider cl` + `\u202eoud not admitted for agent; second cause`
+	const want = `destination provider cl` + `\u202eoud not admitted for agent`
 	for _, tc := range []struct{ name, got, want string }{
 		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
 		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
@@ -2441,7 +2442,7 @@ func TestRefusalTextCancelled(t *testing.T) {
 		}
 	}
 	unshown := &preflightOutcomeError{err: fmt.Errorf("the question %w", errConsentNotShown), outcomes: oe.outcomes}
-	if got, want := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, unshown), "model unchanged: the question could not be shown\n"; got != want {
+	if got, want := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, unshown), "model unchanged: the question could not be shown, so no answer was accepted\n"; got != want {
 		t.Errorf("consent not shown = %q, want %q", got, want)
 	}
 }
@@ -2456,7 +2457,7 @@ func TestPreTurnDenialConsequence(t *testing.T) {
 	if err := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); err != nil {
 		t.Fatal(err)
 	}
-	const denied = "destination admission: provider: destination cloud/https://x.invalid/v1 not admitted for agent\n" +
+	const denied = "destination admission: destination cloud/https://x.invalid/v1 not admitted for agent\n" +
 		"The goal does not run; the REPL continues.\n"
 	if got, want := out.String(), denied+denied+"\n"; got != want {
 		t.Errorf("output =\n%q\nwant\n%q", got, want)

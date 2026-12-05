@@ -1,0 +1,353 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/agent/interceptor"
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/agentflow"
+	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/conversation"
+	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/provider"
+)
+
+// The fixed sentences of the admission family and the lifecycle facts.
+const (
+	consentNotShownText = "the question could not be shown, so no answer was accepted"
+	// destinationNotAdmittedText is a denial writer's fallback.
+	destinationNotAdmittedText = "a model server destination was not admitted"
+	typeaheadDiscardText       = "typed-ahead input could not be discarded and may reach the shell"
+	lineSourceCloseText        = "the terminal may not have been restored"
+	modelRestoreText           = "the recipe's model could not be restored"
+)
+
+// failureView is what a human line may say about a failure (#917): golem's
+// words, typed facts golem matched and at most a safe cause, never text a
+// server, model, subprocess or database chose. Each writer adds its own
+// sentence and calls line.
+type failureView struct {
+	protected string   // runFailureMessage's fixed text for a protected run; nothing else prints
+	main      string   // the first matched fact, "" when none matched
+	lifecycle []string // the discard, terminal and model-restore sentences, each once
+	vouched   bool     // main came from the admission family or golem's own types
+}
+
+// describeFailure reads err in spec §6.1's order: a protected run, the
+// admission family, golem's own facts, cancellation, chain exhaustion, a
+// refused redirect, sentinels and config diagnostics, remote outcomes, then
+// errno words. Only the first match is the main fact; lifecycle facts follow
+// it wherever they sit in the tree. err itself is never changed.
+func describeFailure(err error) failureView {
+	if err == nil {
+		return failureView{}
+	}
+	if canaryAborted(err) || interceptor.SensitiveBlocked(err) {
+		return failureView{protected: runFailureMessage("", err)}
+	}
+	v := failureView{lifecycle: lifecycleFacts(err)}
+	facts := admissionFacts(err)
+	if len(facts) == 0 {
+		facts = firstHumanFacts(err)
+	}
+	if len(facts) > 0 {
+		v.main, v.vouched = strings.Join(facts, "; "), true
+		return v
+	}
+	v.main = causeFact(err)
+	return v
+}
+
+// line is the view's facts joined with "; ": the main fact, or fallback when
+// none matched, then the lifecycle facts. A protected view is its fixed text
+// alone. fallback names what failed at the writer's site.
+func (v failureView) line(fallback string) string {
+	if v.protected != "" {
+		return v.protected
+	}
+	main := v.main
+	if main == "" {
+		main = fallback
+	}
+	return strings.Join(append([]string{main}, v.lifecycle...), "; ")
+}
+
+// recognized reports a view whose main text golem vouches for: a protected
+// run, an admission fact or golem's own facts. A cause or a lifecycle fact
+// alone is not enough: it can ride beside an untyped error whose repair lives
+// only in its text.
+func (v failureView) recognized() bool { return v.protected != "" || v.vouched }
+
+// humanFacter is a golem error type that carries its own human words: facts
+// built from literals, typed fields and counts, never from a child's Error().
+// Only error types declared in cmd/golem implement it.
+type humanFacter interface{ humanFacts() []string }
+
+// walkErrors visits err and everything below it in tree order: a node, then
+// each child of its Unwrap() error or Unwrap() []error, in order, as
+// checkpointQuotaOnly walks. visit sees each node itself, never a match found
+// somewhere below it; it returns true to stop the walk.
+func walkErrors(err error, visit func(error) bool) bool {
+	if err == nil {
+		return false
+	}
+	if visit(err) {
+		return true
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range u.Unwrap() {
+			if walkErrors(child, visit) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return walkErrors(u.Unwrap(), visit)
+	}
+	return false
+}
+
+// collectDenials is every destination denial in err's tree, in tree order,
+// once per target and purpose. errors.As alone would find only the first.
+func collectDenials(err error) []*provider.DestinationDeniedError {
+	var denials []*provider.DestinationDeniedError
+	seen := map[string]bool{}
+	walkErrors(err, func(e error) bool {
+		if d, ok := e.(*provider.DestinationDeniedError); ok && d != nil {
+			if key := denialFact(d); !seen[key] {
+				seen[key] = true
+				denials = append(denials, d)
+			}
+		}
+		return false
+	})
+	return denials
+}
+
+// firstHumanFacts is the first nonempty humanFacts() in err's tree. A golem
+// type with no facts (a bare usage wrapper) does not stop the search: its
+// children and its join siblings are searched too. A type with facts speaks
+// for everything below it.
+func firstHumanFacts(err error) []string {
+	var facts []string
+	walkErrors(err, func(e error) bool {
+		if f, ok := e.(humanFacter); ok {
+			facts = f.humanFacts()
+		}
+		return len(facts) > 0
+	})
+	return facts
+}
+
+// denialFact names a denial's target and purpose, each cleaned once:
+// "provider <name>" when the denial has no destination to name, "unknown
+// purpose" when it has no purpose, as the denial's own text does.
+func denialFact(d *provider.DestinationDeniedError) string {
+	target := displayField(d.Destination.String())
+	if d.Destination.IsZero() {
+		target = "provider " + displayField(d.Provider)
+	}
+	purpose := "unknown purpose"
+	if d.Purpose != "" {
+		purpose = displayField(d.Purpose)
+	}
+	return "destination " + target + " not admitted for " + purpose
+}
+
+// admissionFacts is the admission family, composed: every denial in err's
+// tree, each -allow-destination repair golem's admissionDeniedError carries,
+// and the consent sentence when a consent surface could not be shown. It is
+// nil when err holds neither a denial nor errConsentNotShown.
+func admissionFacts(err error) []string {
+	consent := errors.Is(err, errConsentNotShown)
+	denials := collectDenials(err)
+	if !consent && len(denials) == 0 {
+		return nil
+	}
+	facts := make([]string, 0, len(denials)+2)
+	for _, d := range denials {
+		facts = append(facts, denialFact(d))
+	}
+	walkErrors(err, func(e error) bool {
+		if a, ok := e.(*admissionDeniedError); ok && a != nil {
+			if repair := a.repair(); !slices.Contains(facts, repair) {
+				facts = append(facts, repair)
+			}
+		}
+		return false
+	})
+	if consent {
+		facts = append(facts, consentNotShownText)
+	}
+	return facts
+}
+
+// lifecycleFacts are the sentences of the failures joined beside a main one,
+// wherever they sit: a typed-ahead discard (run's last step), a line-source
+// close (withLineSource) and a recipe model restore (runOnceWithRecipeHint).
+func lifecycleFacts(err error) []string {
+	var facts []string
+	if discard := (*typeaheadDiscardError)(nil); errors.As(err, &discard) {
+		facts = append(facts, typeaheadDiscardText)
+	}
+	if closeErr := (*lineSourceCloseError)(nil); errors.As(err, &closeErr) {
+		facts = append(facts, lineSourceCloseText)
+	}
+	if errors.Is(err, errModelRestoreFailed) {
+		facts = append(facts, modelRestoreText)
+	}
+	return facts
+}
+
+// causeFact is steps 4-9 of describeFailure: the one safe cause golem can
+// name for err, or "" when it has none. Cancellation comes first: net/http
+// wraps a cancelled request in *url.Error, which classifyLookup would call
+// "no response". Sentinels and config diagnostics come before remote
+// classification, so a refusal carried inside *url.Error keeps its sentence.
+func causeFact(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "interrupted"
+	}
+	// A chain exhaustion unwraps only to ErrNoViableCandidate: its one cause
+	// speaks for it, several causes read the generic sentence.
+	if ce := (*provider.ChainExhaustedError)(nil); errors.As(err, &ce) {
+		if causes := ce.Causes(); len(causes) == 1 {
+			if fact := causeFact(causes[0]); fact != "" {
+				return fact
+			}
+		}
+		text, _ := sentinelText(provider.ErrNoViableCandidate)
+		return text
+	}
+	if errors.Is(err, provider.ErrRedirectRefused) {
+		return redirectRefusedText
+	}
+	if text, ok := sentinelText(err); ok {
+		return text
+	}
+	if d, ok := config.DiagnosticOf(err); ok {
+		return "models.json: " + configDiagnosticText(d)
+	}
+	if kind, status := classifyLookup(err); kind != lookupOther {
+		// No operation or endpoint is known here, so only the words after ": " remain.
+		return strings.TrimPrefix(lookupDetailText(lookupDetail{kind: kind, status: status}), ": ")
+	}
+	return errnoCause(err)
+}
+
+// sentinelSentences maps the sentinels spec §6.3 names to golem's fixed
+// sentences, in match order. A content refusal reads the protected text
+// runFailureMessage gives it, wherever it is matched.
+var sentinelSentences = []struct {
+	err  error
+	text string
+}{
+	{agent.ErrContextExhausted, "the conversation no longer fits the model's context; use /compact or /new"},
+	{golemruntime.ErrInvalidRequest, "golem refused the request as malformed or too large"},
+	{golemruntime.ErrRunConflict, "another run is already active for this session"},
+	{golemruntime.ErrClosed, "golem's runtime has already shut down"},
+	{golemruntime.ErrSessionPersistence, "the session could not be saved"},
+	{agent.ErrAdvisoryBlocked, "an interceptor blocked the staged advisory"},
+	{provider.ErrBudgetExceeded, "the request would exceed the configured budget"},
+	{provider.ErrBudgetAdaptationRequired, "the request is larger than any available model can take"},
+	{provider.ErrAllBreakersOpen, "every model is paused after repeated failures; try again shortly"},
+	{provider.ErrNoViableCandidate, "no configured model could take the request"},
+	{provider.ErrRouterClosed, "the model router has already shut down"},
+	{provider.ErrProviderMismatch, "a model's provider does not match its qualified name"},
+	{provider.ErrContentDenied, secretsBlockedMessage},
+	{provider.ErrDestinationInvalid, "a provider's name or base_url is not a valid destination"},
+	{agenttools.ErrSandboxPolicy, "the sandbox policy is unavailable"},
+	{errInterruptedUndoPending, "an interrupted undo exists; run /undo to resume it before new work"},
+	{errCheckpointLeaseHeld, "another golem process holds this workspace's checkpoint store"},
+	{memory.ErrNotFound, "no memory matches that id"},
+	{memory.ErrAmbiguous, "the id prefix matches more than one memory"},
+	{memory.ErrBadScope, "the memory scope is not valid"},
+	{memory.ErrRecordIntegrity, "record integrity verification failed"},
+	{memory.ErrRecordNotFound, "no record matches that id"},
+	{conversation.ErrNotFound, "no saved session matches"},
+}
+
+// sentinelText is golem's fixed sentence for a sentinel or typed refusal in
+// err, matched with errors.Is and errors.As, never by text. An interceptor
+// block names the interceptor and rule of its deciding finding, never its
+// Detail; an unset approved variable names its validated name.
+func sentinelText(err error) (string, bool) {
+	for _, s := range sentinelSentences {
+		if errors.Is(err, s.err) {
+			return s.text, true
+		}
+	}
+	if blocked := (*agent.BlockedError)(nil); errors.As(err, &blocked) && blocked != nil {
+		return blockedText(blocked), true
+	}
+	if unset := (*agentflow.EnvNotSetError)(nil); errors.As(err, &unset) && unset != nil {
+		return "approved environment variable " + quotedField(unset.Name) + " is not set", true
+	}
+	return "", false
+}
+
+// blockedText names a block's hook and the interceptor and rule of its first
+// finding at the highest verdict, the one its Error() names, each cleaned.
+func blockedText(b *agent.BlockedError) string {
+	var top *agent.Finding
+	for i := range b.Findings {
+		if top == nil || b.Findings[i].Verdict > top.Verdict {
+			top = &b.Findings[i]
+		}
+	}
+	if top == nil || top.Interceptor == "" {
+		return b.Hook.String() + " blocked by an interceptor"
+	}
+	return b.Hook.String() + " blocked by interceptor " + displayField(top.Interceptor) + " (" + displayField(top.Rule) + ")"
+}
+
+// admissionDeniedError is a noninteractive destination refusal: the denial
+// and the -allow-destination value that would cover it. Its Error() is the
+// "%w; pass -allow-destination %q to permit it" text it replaced, and it
+// unwraps to the denial alone.
+type admissionDeniedError struct {
+	denied *provider.DestinationDeniedError
+	allow  string
+}
+
+func (e *admissionDeniedError) Error() string {
+	return fmt.Sprintf("%s; pass -allow-destination %q to permit it", e.denied.Error(), e.allow)
+}
+
+func (e *admissionDeniedError) Unwrap() error { return e.denied }
+
+// repair is the flag that would admit the denied destination.
+func (e *admissionDeniedError) repair() string {
+	return "pass -allow-destination " + quotedField(e.allow) + " to permit it"
+}
+
+// humanFacts is the denial and its repair.
+func (e *admissionDeniedError) humanFacts() []string {
+	return []string{denialFact(e.denied), e.repair()}
+}
+
+// typeaheadDiscardError is run's failed discard of input typed ahead for a
+// question that was not shown. Its Error() is the text it replaced; its
+// sentence is a lifecycle fact.
+type typeaheadDiscardError struct{ cause error }
+
+func (e *typeaheadDiscardError) Error() string {
+	return typeaheadDiscardText + ": " + e.cause.Error()
+}
+
+func (e *typeaheadDiscardError) Unwrap() error { return e.cause }
+
+// lineSourceCloseError is a line source that failed to close, joined beside
+// the interactive mode's own error. Its Error() is the close error's text, as
+// before; its sentence is a lifecycle fact.
+type lineSourceCloseError struct{ cause error }
+
+func (e *lineSourceCloseError) Error() string { return e.cause.Error() }
+
+func (e *lineSourceCloseError) Unwrap() error { return e.cause }

@@ -15,3 +15,10 @@ func runFailureMessage(_ string, err error) string {
 	}
 	return err.Error()
 }
+
+// runFailureText is a failed run's human words (#917): the failure view, with
+// "the run failed" when golem can name nothing. runFailureMessage stays the
+// runtime's hook and the machine text.
+func runFailureText(err error) string {
+	return describeFailure(err).line("the run failed")
+}

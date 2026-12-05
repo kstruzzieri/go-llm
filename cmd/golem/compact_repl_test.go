@@ -253,7 +253,7 @@ func TestCompactConsentAfterGrantsClear(t *testing.T) {
 		calls  int
 	}{
 		{"yes", true, nil, "compact: history token estimate 100 -> 121 (changed)\n", 1},
-		{"no", false, nil, "compact failed: provider: destination opencode/https://opencode.ai/zen/go not admitted for agent\n", 0},
+		{"no", false, nil, "compact failed: destination opencode/https://opencode.ai/zen/go not admitted for agent\n", 0},
 		{"canceled", false, context.Canceled, "compact: canceled; session unchanged\n", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -299,7 +299,7 @@ func TestCompactDenialEscaped(t *testing.T) {
 	sess.destAdmission = adm
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/compact")
-	if got, want := out.String(), "compact failed: provider: destination cl\\u202eoud/https://x.invalid/v1 not admitted for agent\n"; got != want {
+	if got, want := out.String(), "compact failed: destination cl\\u202eoud/https://x.invalid/v1 not admitted for agent\n"; got != want {
 		t.Errorf("compact = %q, want %q", got, want)
 	}
 }
@@ -634,7 +634,7 @@ func TestCompactSaveFailurePreservesHistory(t *testing.T) {
 	installCompactRuntime(t, sess, golemruntime.Options{SessionStore: store, Summarizer: summarize})
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/compact")
-	if out.String() != "compact failed: golem: session persistence failed: compact thread \"user:compact\": disk full\n" {
+	if out.String() != "compact failed: the session could not be saved\n" {
 		t.Errorf("save failure = %q", out.String())
 	}
 	after, err := sess.session.store.Load(context.Background(), sess.session.id)
@@ -697,7 +697,7 @@ func TestCompactSessionConflictDoesNotRefreshCache(t *testing.T) {
 	store.Store = sess.session.store.(*compactTestStore).Store
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/compact")
-	if got := out.String(); !strings.Contains(got, "compact failed:") || !strings.Contains(got, "snapshot not saved") || strings.Contains(got, "unexpected cache refresh") {
+	if got := out.String(); got != "compact failed: the session could not be saved\n" {
 		t.Fatalf("compact conflict = %q", got)
 	}
 	if !reflect.DeepEqual(*sess.session, before) || loads != 0 || store.saves != 1 {

@@ -232,7 +232,7 @@ func selectsEditor(goos string, cfg inputConfig) bool {
 func withLineSource(src lineSource, fn func(lineSource) error) (err error) {
 	defer func() {
 		if cerr := src.Close(); cerr != nil {
-			err = errors.Join(err, cerr)
+			err = errors.Join(err, &lineSourceCloseError{cause: cerr})
 		}
 	}()
 	return fn(src)

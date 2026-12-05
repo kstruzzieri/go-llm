@@ -1090,8 +1090,8 @@ func TestRecipeRefusedGrantLineAfterDiagnostic(t *testing.T) {
 }
 
 // TestRecipeConsentNotShownKeepsSentinel: a hint whose consent section could
-// not be shown keeps both sentinels, ends the REPL, and prints today's line
-// escaped: the tab in the closed writer's name prints as \t.
+// not be shown keeps both sentinels, ends the REPL, and prints the denial and
+// the consent sentence, never the write error naming the closed writer.
 func TestRecipeConsentNotShownKeepsSentinel(t *testing.T) {
 	fx := newModelSwitchFixture(t, remoteModelURL)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
@@ -1109,8 +1109,8 @@ func TestRecipeConsentNotShownKeepsSentinel(t *testing.T) {
 		if !errors.Is(err, errConsentNotShown) || !errors.Is(err, errRecipeHintRefused) {
 			t.Fatalf("err = %v, want both errConsentNotShown and errRecipeHintRefused", err)
 		}
-		if want := "recipes: " + strings.ReplaceAll(err.Error(), "\t", `\t`) + "\n"; !strings.Contains(out.String(), want) {
-			t.Errorf("output =\n%q\nwant today's line, escaped\n%q", out.String(), want)
+		if want := "recipes: destination cloud/" + remoteModelURL + " not admitted for agent; the question could not be shown, so no answer was accepted\n"; out.String() != want {
+			t.Errorf("output =\n%q\nwant\n%q", out.String(), want)
 		}
 		if fx.primary.chats.Load() != 0 || fx.alt.chats.Load() != 0 {
 			t.Error("a goal ran")

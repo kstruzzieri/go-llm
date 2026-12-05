@@ -46,7 +46,7 @@ func handleCompact(ctx context.Context, out io.Writer, sess *replSession, fields
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 			_, _ = fmt.Fprintln(out, "compact: canceled; session unchanged")
 		default:
-			_, _ = fmt.Fprintf(out, "compact failed: %s\n", escapedFailureLine(err))
+			_, _ = fmt.Fprintf(out, "compact failed: %s\n", describeFailure(err).line("the summary could not be written"))
 		}
 		return
 	}

@@ -86,8 +86,10 @@ func newAllowToolSet(values []string) (allowToolSet, error) {
 	set := allowToolSet{names: make(map[string]struct{}, len(values))}
 	for _, v := range values {
 		if _, ok := allowed[v]; !ok {
+			want := strings.Join(allowToolNames, ", ")
 			return allowToolSet{}, newUsageError(
-				"golem: unknown -allow-tool %q (want one of: %s)", v, strings.Join(allowToolNames, ", "))
+				[]string{"unknown -allow-tool " + quotedField(v) + " (want one of: " + want + ")"},
+				"golem: unknown -allow-tool %q (want one of: %s)", v, want)
 		}
 		set.names[v] = struct{}{}
 	}
@@ -127,7 +129,8 @@ func stdinPromptRequested(f flags) bool {
 // and only the emptiness check trims.
 func resolveStdinPrompt(stdin io.Reader, isTTY bool) (string, error) {
 	if isTTY {
-		return "", newUsageError(`golem: -p - reads the prompt from stdin; pipe or redirect input (e.g. echo "..." | golem -p -)`)
+		const text = `-p - reads the prompt from stdin; pipe or redirect input (e.g. echo "..." | golem -p -)`
+		return "", newUsageError([]string{text}, "golem: "+text)
 	}
 	// cap+1 so a prompt exactly at the cap is admitted and the first byte over
 	// it is observable.
@@ -136,10 +139,10 @@ func resolveStdinPrompt(stdin io.Reader, isTTY bool) (string, error) {
 		return "", wrapUsageError(fmt.Errorf("golem: read prompt from stdin: %w", err))
 	}
 	if len(buf) > maxGoalBytes {
-		return "", newUsageError("golem: -p - prompt exceeds %d bytes", maxGoalBytes)
+		return "", newUsageError([]string{fmt.Sprintf("-p - prompt exceeds %d bytes", maxGoalBytes)}, "golem: -p - prompt exceeds %d bytes", maxGoalBytes)
 	}
 	if strings.TrimSpace(string(buf)) == "" {
-		return "", newUsageError("golem: -p requires a non-empty prompt")
+		return "", newUsageError([]string{"-p requires a non-empty prompt"}, "golem: -p requires a non-empty prompt")
 	}
 	return string(buf), nil
 }

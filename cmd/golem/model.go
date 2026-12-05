@@ -396,15 +396,15 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 }
 
 // refusalText is a refused command's response after lead, newline included.
-// A consent surface that could not be shown keeps today's line, escaped on one
-// line. A check the user interrupted says so in a fixed line: its outcomes
+// A consent surface that could not be shown reads the failure view's facts on
+// one line (#917). A check the user interrupted says so in a fixed line: its outcomes
 // would misreport the interrupt, and its error can carry an earlier server's
 // text. Chain outcomes are drawn as entries worded for caller, styled on the
-// session's stdout; a destination denial keeps its text, escaped; a refused
+// session's stdout; a destination denial reads the failure view; a refused
 // redirect is a fixed sentence; anything else is today's line.
 func refusalText(ctx context.Context, sess *replSession, lead, summary string, caller callerKind, err error) string {
 	if errors.Is(err, errConsentNotShown) {
-		return lead + escapedFailureLine(err) + "\n"
+		return lead + describeFailure(err).line(consentNotShownText) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
 		if ctx.Err() != nil {
@@ -418,7 +418,7 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 	}
 	var denied *provider.DestinationDeniedError
 	if errors.As(err, &denied) {
-		return lead + escapedFailureLine(err) + "\n"
+		return lead + describeFailure(err).line(destinationNotAdmittedText) + "\n"
 	}
 	if errors.Is(err, provider.ErrRedirectRefused) {
 		return lead + redirectRefusedText + "\n"
