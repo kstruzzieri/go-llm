@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/config"
@@ -440,17 +441,21 @@ func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute,
 }
 
 // recommendationProblems keeps the first candidate for each distinct provider failure.
-// If all candidates simply lack tool support, the repair is to configure a role.
+// An inconclusive check's stored reason and cooldown (to the minute its entry
+// shows) are part of the failure. If all candidates simply lack tool support,
+// the repair is to configure a role. Only the human writers read the result.
 func recommendationProblems(outcomes []chainOutcome) []chainOutcome {
 	type causeAt struct {
 		cause    outcomeCause
 		provider string
 		lookup   lookupDetail
+		reason   string
+		cooldown int64
 	}
 	seen := map[causeAt]bool{}
 	var problems []chainOutcome
 	for _, o := range outcomes {
-		k := causeAt{o.cause, o.key.Provider, o.lookup}
+		k := causeAt{o.cause, o.key.Provider, o.lookup, inconclusiveWords(o.check), o.check.ExpiresAt.Truncate(time.Minute).Unix()}
 		if o.cause == outcomeNoToolCall || o.cause == outcomeNotDeclared || seen[k] {
 			continue
 		}

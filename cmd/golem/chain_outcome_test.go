@@ -834,6 +834,45 @@ func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
 	}
 }
 
+// Inconclusive candidates on one provider whose stored reason or cooldown
+// differ are separate problems; identical ones still collapse into the first.
+// Only the human diagnostic changes: the machine error is the same (#857 X8).
+func TestRecommendationKeepsDistinctInconclusiveEvidence(t *testing.T) {
+	keys := []provider.ModelKey{{Provider: "p", Model: "first"}, {Provider: "p", Model: "second"}, {Provider: "p", Model: "third"}, {Provider: "p", Model: "fourth"}, {Provider: "p", Model: "fifth"}}
+	soon := time.Now().Truncate(time.Minute).Add(time.Hour)
+	later := soon.Add(time.Hour)
+	cutOff := provider.ToolCallEvidence{Detail: fingerprint.DetailCutOff, ExpiresAt: soon, Known: true}
+	states := map[provider.ModelKey]fingerprint.CapProbeState{}
+	for _, k := range keys {
+		states[k] = fingerprint.CapProbeInconclusive
+	}
+	resolver := evidenceResolver{
+		fakeToolResolver: &fakeToolResolver{states: states},
+		checks: map[provider.ModelKey]provider.ToolCallEvidence{
+			keys[0]: cutOff,
+			keys[1]: {Detail: fingerprint.DetailRequestRejected, ExpiresAt: soon, Known: true},
+			keys[2]: cutOff, // identical to first: collapses into it
+			keys[3]: {Detail: fingerprint.DetailCutOff, ExpiresAt: later, Known: true},
+			keys[4]: {Detail: fingerprint.DetailCutOff, ExpiresAt: soon.Add(10 * time.Second), Known: true}, // the minute first shows
+		},
+	}
+	var calls []string
+	_, _, err := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: keys}, chainRoute{label: "agent"}, endpoint, resolver)
+	const machineError = "golem: no tool-capable model available (require chat|stream|tool_call)"
+	if err == nil || err.Error() != machineError {
+		t.Fatalf("machine error = %v, want %q", err, machineError)
+	}
+	got := fatalText(err, copyFacts(t, true, false, false), consoleStyle{}, true)
+	for _, want := range []string{"p/first", "p/second", "p/fourth", "the reply hit its length limit", "the server rejected both test requests"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "p/third") || strings.Contains(got, "p/fifth") {
+		t.Errorf("fatal diagnostic repeats an identical problem:\n%s", got)
+	}
+}
+
 // Details retain each candidate. Problems name the first per cause and provider.
 func TestRecommendOutcomesCapped(t *testing.T) {
 	const (
