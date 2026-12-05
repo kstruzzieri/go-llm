@@ -19,7 +19,7 @@ import (
 func TestLayoutMarkerPOSIXACL(t *testing.T) {
 	const childFlag = "GOLEM_TEST_MARKER_ACL_CHILD"
 	if os.Getenv(childFlag) == "1" {
-		layout := sandboxGitLayout{root: "/proc/self/fd/3/."}
+		layout := sandboxGitLayout{root: "/proc/self/fd/3/.", view: newPathRootView("/proc/self/fd/3/.", filepath.WalkDir)}
 		for name, want := range map[string]bool{"user-granted": true, "user-denied": false, "group-granted": true, "group-denied": false} {
 			ok, err := layout.searchableLayoutMarker(3, name)
 			if err != nil || ok != want {
@@ -141,12 +141,12 @@ func TestCommonDirTraversalPermissions(t *testing.T) {
 					if err := unix.Access(filepath.Join(root, "locked"), unix.X_OK); err != nil {
 						t.Fatal("fixture did not acquire temporary search access", err)
 					}
-					layout := sandboxGitLayout{root: root, access: access}
-					if ok, err := layout.objectDirectorySearch(filepath.Join(root, "locked", "inner", "objects")); err != nil || ok {
+					layout := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir), access: access}
+					if ok, err := layout.view.ObjectSearch(filepath.Join(root, "locked", "inner", "objects"), layout.access); err != nil || ok {
 						t.Fatalf("object override traversed the temporary grant: searchable %t, err %v", ok, err)
 					}
 				}
-				layout := sandboxGitLayout{root: root, access: access}
+				layout := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir), access: access}
 				layout.noteLayout(work)
 				unknown := layout.unknown[filepath.Join(work, "HEAD")] != ""
 				if (len(layout.layoutHEADs) > 0) != tc.valid || unknown == tc.valid {

@@ -5,6 +5,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -1040,7 +1041,8 @@ func TestLayoutUsesOriginalSearchMode(t *testing.T) {
 	old := gitLookupPath
 	gitLookupPath = casefoldLookup
 	t.Cleanup(func() { gitLookupPath = old })
-	l := sandboxGitLayout{root: root, access: acc, lookupDirs: map[string]bool{root: true}}
+	l := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir), access: acc,
+		lookupDirs: map[string]bool{root: true}}
 	l.noteLayout(root)
 	if len(l.layoutHEADs) != 0 {
 		t.Fatal("temporary search grant activated the layout")
@@ -1373,5 +1375,157 @@ func TestHeldRenameRecoverySuffix(t *testing.T) {
 				t.Error("the reported suffix does not locate the original entry")
 			}
 		})
+	}
+}
+
+// pathViewFDLimitResult is what pathViewLookups saw, by path relative to the root.
+type pathViewFDLimitResult struct {
+	EMFILE   bool // a fresh open failed with EMFILE while the lookups ran
+	IDs      map[string]gitEntryID
+	Errs     map[string]string
+	Recorded map[string]gitEntryID // finish's identities
+	Unlisted []string
+	Why      map[string]string
+}
+
+// pathViewLookups looks entries up through a path view rooted at root, the
+// literal /proc/self/fd/N/. spelling, then rechecks the root and two git dirs
+// as the after-walk's finish does.
+func pathViewLookups(root string) pathViewFDLimitResult {
+	view := newPathRootView(root, filepath.WalkDir)
+	r := pathViewFDLimitResult{IDs: map[string]gitEntryID{}, Errs: map[string]string{},
+		Recorded: map[string]gitEntryID{}, Why: map[string]string{}}
+	for _, rel := range []string{".", "dir", "link", "file/child"} {
+		p := root // "." keeps the literal spelling
+		if rel != "." {
+			p = filepath.Join(root, rel)
+		}
+		if id, err := view.LookupID(p); err != nil {
+			r.Errs[rel] = inspectionReason(err)
+		} else {
+			r.IDs[rel] = id
+		}
+	}
+	clean := filepath.Clean(root)
+	l := sandboxGitLayout{root: root, view: view, afterWalk: true, collect: true, ids: map[string]gitEntryID{},
+		gitDirs: []string{clean, filepath.Join(root, "dir"), filepath.Join(root, "file/child")}}
+	l.finish(context.Background())
+	rel := func(p string) string {
+		r, _ := filepath.Rel(clean, p)
+		return r
+	}
+	for p, id := range l.ids {
+		r.Recorded[rel(p)] = id
+	}
+	for _, u := range l.unlisted {
+		r.Unlisted = append(r.Unlisted, rel(u))
+		r.Why[rel(u)] = l.unlistedWhy[u]
+	}
+	return r
+}
+
+// TestPathViewLinuxLookupFDLimit runs the path view's lookups and finish's
+// rechecks with every descriptor in use, in a child with a reduced soft
+// limit: Linux identifies an entry by its full path, which needs none.
+func TestPathViewLinuxLookupFDLimit(t *testing.T) {
+	if ws := os.Getenv("GO_LLM_885_FDLIMIT"); ws != "" {
+		pathViewFDLimitChild(t, ws, os.Getenv("GO_LLM_885_FDLIMIT_OUT"))
+		return
+	}
+	ws := canonGitTempDir(t)
+	runIn(t, ws, "mkdir dir && ln -s some/target link && echo x > file")
+	pin, err := os.OpenFile(ws, workspaceSearchFlags|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean := pathViewLookups(procFd(int(pin.Fd())) + "/.")
+	_ = pin.Close()
+	want := map[string]gitEntryID{".": entryIDOf(t, ws), "dir": entryIDOf(t, filepath.Join(ws, "dir")),
+		"link": entryIDOf(t, filepath.Join(ws, "link"))}
+	if !maps.Equal(clean.IDs, want) || clean.IDs["link"].Target != "some/target" {
+		t.Fatalf("clean lookups %+v, want %+v", clean.IDs, want)
+	}
+	if why := unix.ENOTDIR.Error(); !maps.Equal(clean.Errs, map[string]string{"file/child": why}) ||
+		!slices.Equal(clean.Unlisted, []string{"file"}) || clean.Why["file"] != why {
+		t.Fatalf("clean failures %q, unlisted %q (%q), want ENOTDIR at file", clean.Errs, clean.Unlisted, clean.Why)
+	}
+	if !maps.Equal(clean.Recorded, map[string]gitEntryID{".": want["."], "dir": want["dir"]}) {
+		t.Fatalf("clean recorded %+v", clean.Recorded)
+	}
+
+	out := filepath.Join(t.TempDir(), "result.json")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestPathViewLinuxLookupFDLimit$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "GO_LLM_885_FDLIMIT="+ws, "GO_LLM_885_FDLIMIT_OUT="+out)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child: %v\n%s", err, b)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var limited pathViewFDLimitResult
+	if err := json.Unmarshal(b, &limited); err != nil {
+		t.Fatal(err)
+	}
+	if !limited.EMFILE {
+		t.Fatal("the child's fresh open did not fail with EMFILE")
+	}
+	limited.EMFILE = false
+	if !reflect.DeepEqual(limited, clean) {
+		t.Errorf("with every descriptor in use:\n got %+v\nwant %+v", limited, clean)
+	}
+}
+
+// pathViewFDLimitChild exhausts the child's descriptors, runs pathViewLookups
+// on ws through its own pin, and writes the result to out once it has
+// released them.
+func pathViewFDLimitChild(t *testing.T, ws, out string) {
+	pin, err := os.OpenFile(ws, workspaceSearchFlags|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pin.Close() }()
+	var lim unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &lim); err != nil {
+		t.Fatal(err)
+	}
+	lim.Cur = min(lim.Max, 64)
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &lim); err != nil {
+		t.Fatal(err)
+	}
+	var fill []int
+	defer func() {
+		for _, fd := range fill {
+			_ = unix.Close(fd)
+		}
+	}()
+	open := func() error {
+		fd, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err == nil {
+			fill = append(fill, fd)
+		}
+		return err
+	}
+	for open() == nil {
+		if len(fill) > 1<<12 {
+			t.Fatal("the soft limit did not stop the opens")
+		}
+	}
+	r := pathViewLookups(procFd(int(pin.Fd())) + "/.")
+	r.EMFILE = errors.Is(open(), unix.EMFILE)
+	for _, fd := range fill {
+		_ = unix.Close(fd)
+	}
+	fill = nil
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, b, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

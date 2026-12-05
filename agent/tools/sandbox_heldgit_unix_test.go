@@ -560,7 +560,7 @@ func TestInspectSandboxWorkspaceAfterMatchesBefore(t *testing.T) {
 	after.afterWalk = false
 	after.screen = nil
 	before.mounted = nil
-	if !reflect.DeepEqual(after, before) {
+	if !reflect.DeepEqual(layoutObservations(after), layoutObservations(before)) {
 		t.Errorf("after-walk differs on an unchanged tree:\n got %+v\nwant %+v", after, before)
 	}
 	if got := newGitMachinery(before, inspectSandboxWorkspaceAfter(root)); len(got) != 0 {
@@ -682,7 +682,7 @@ func BenchmarkGitLayoutFinishDeep(b *testing.B) {
 		b.Run(fmt.Sprintf("depth=%d", d), func(b *testing.B) {
 			_, after := syntheticMachinery(filepath.Join(b.TempDir(), "absent")+strings.Repeat("/c", d), 10_000)
 			for b.Loop() {
-				l := sandboxGitLayout{root: after.root, collect: true, dotGitDirs: slices.Clone(after.dotGitDirs),
+				l := sandboxGitLayout{root: after.root, view: newPathRootView(after.root, filepath.WalkDir), collect: true, dotGitDirs: slices.Clone(after.dotGitDirs),
 					layoutHEADs: slices.Clone(after.layoutHEADs)}
 				l.finish(context.Background())
 			}
@@ -742,7 +742,7 @@ func BenchmarkGitLayoutFinish(b *testing.B) {
 		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
 			_, after := syntheticMachinery(filepath.Join(b.TempDir(), "absent"), 2*n)
 			for b.Loop() {
-				l := sandboxGitLayout{root: after.root, collect: true, dotGitDirs: slices.Clone(after.dotGitDirs),
+				l := sandboxGitLayout{root: after.root, view: newPathRootView(after.root, filepath.WalkDir), collect: true, dotGitDirs: slices.Clone(after.dotGitDirs),
 					layoutHEADs: slices.Clone(after.layoutHEADs)}
 				l.finish(context.Background())
 				if len(l.repoLayouts) != n {
@@ -788,7 +788,7 @@ func TestGitInspectionFailures(t *testing.T) {
 	t.Cleanup(func() { gitReadlink = old })
 	for _, err := range []error{unix.ENOENT, unix.EIO} {
 		gitReadlink = func(string) (string, error) { return "", err }
-		l := sandboxGitLayout{root: root, afterWalk: true}
+		l := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir), afterWalk: true}
 		l.noteLayout(root)
 		if len(l.headIDs) != 0 || (len(l.unlisted) > 0) != (err == unix.EIO) {
 			t.Errorf("%v: ids %v, warnings %v", err, l.headIDs, l.unlisted)
@@ -803,18 +803,20 @@ func TestGitInspectionFailures(t *testing.T) {
 	open := openGitHEAD
 	t.Cleanup(func() { openGitHEAD = open })
 	openGitHEAD = func(string, int, fs.FileMode) (*os.File, error) { return os.Open(root) }
-	if valid, err := readGitHEAD(p, entryIDOf(t, p)); valid || err != nil {
+	l := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir)}
+	if valid, err := l.readGitHEAD(p, entryIDOf(t, p)); valid || err != nil {
 		t.Errorf("directory after open: %v, %v", valid, err)
 	}
 }
 
 // validHEAD reports whether the inspected path contains a Git-valid HEAD.
 func validHEAD(p string) bool {
-	id, err := lookupID(p)
+	l := sandboxGitLayout{root: filepath.Dir(p), view: newPathRootView(filepath.Dir(p), filepath.WalkDir)}
+	id, err := l.lookupID(p)
 	if err != nil {
 		return false
 	}
-	valid, err := readGitHEAD(p, id)
+	valid, err := l.readGitHEAD(p, id)
 	return err == nil && valid
 }
 
@@ -824,7 +826,7 @@ func inspectSandboxWorkspaceAfter(root string) sandboxGitLayout {
 	if err == nil {
 		defer func() { _ = pin.Close() }()
 	}
-	return inspectSandboxWorkspaceAfterPinned(context.Background(), root, pin, testScreen())
+	return inspectSandboxWorkspaceAfterPinned(context.Background(), newPathRootView(root, filepath.WalkDir), pin, testScreen())
 }
 
 // BenchmarkGitMachineryHardLinks measures unchanged names sharing one identity.
@@ -879,7 +881,7 @@ func TestFinalLayoutLookupErrors(t *testing.T) {
 		warned bool
 	}{{"missing", false}, {"file/child", true}} {
 		p := filepath.Join(root, c.path)
-		l := sandboxGitLayout{root: root, afterWalk: true, collect: true, gitDirs: []string{p}}
+		l := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir), afterWalk: true, collect: true, gitDirs: []string{p}}
 		l.finish(context.Background())
 		if _, ok := l.ids[p]; ok || (len(l.unlisted) > 0) != c.warned {
 			t.Errorf("lookup %q: ids %v, warnings %v", c.path, l.ids, l.unlisted)
@@ -905,7 +907,8 @@ func TestGitRootRecheckAttribution(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := filepath.Clean(filepath.Join(c.root, c.entry))
-			l := sandboxGitLayout{root: c.root, afterWalk: true, collect: true, ids: map[string]gitEntryID{}, gitDirs: []string{p}}
+			l := sandboxGitLayout{root: c.root, view: newPathRootView(c.root, filepath.WalkDir), afterWalk: true, collect: true,
+				ids: map[string]gitEntryID{}, gitDirs: []string{p}}
 			l.finish(context.Background())
 			if len(l.unlisted) != 1 {
 				t.Fatalf("unlisted %v, want one entry", l.unlisted)
@@ -944,7 +947,7 @@ func TestLookupKeysIgnoreListedHardLinks(t *testing.T) {
 		if links {
 			hardLinkNoFollow(".GIT", "ordinary")(t, root)
 		}
-		l := sandboxGitLayout{root: root, collect: true, lookupDirs: map[string]bool{root: true}}
+		l := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir), collect: true, lookupDirs: map[string]bool{root: true}}
 		l.lookupGitNames(root)
 		entries, err := os.ReadDir(root)
 		if err != nil {
@@ -1074,7 +1077,7 @@ func TestListedGitDirectoryMatchesLookupIdentity(t *testing.T) {
 		t.Run(listed, func(t *testing.T) {
 			root := canonGitTempDir(t)
 			runIn(t, root, "mkdir -p .git/refs .git/objects && "+validHEADBody+" > .git/HEAD")
-			l := sandboxGitLayout{root: root, collect: true, lookupDirs: map[string]bool{root: true}}
+			l := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir), collect: true, lookupDirs: map[string]bool{root: true}}
 			l.observeDotGit(root)
 			lookup := filepath.Join(root, ".git")
 			path := filepath.Join(root, listed)

@@ -5,7 +5,6 @@ package tools
 import (
 	"bytes"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,9 +33,10 @@ func (l *sandboxGitLayout) gitLayoutMarkers(dir string, lookup func(string) stri
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = unix.Close(admin) }()
+	ops := l.view.FD()
+	defer func() { _ = ops.closeFD(admin) }()
 
-	target, present, err := readCommonDir(admin, filepath.Base(lookup("commondir")))
+	target, present, err := l.readCommonDir(admin, filepath.Base(lookup("commondir")))
 	if err != nil {
 		return false, err
 	}
@@ -70,7 +70,7 @@ func (l *sandboxGitLayout) gitLayoutMarkers(dir string, lookup func(string) stri
 		if err != nil {
 			return false, err
 		}
-		defer func() { _ = unix.Close(common) }()
+		defer func() { _ = ops.closeFD(common) }()
 		commonPath := filepath.Join(l.root, prefix, rel)
 		lookup = func(name string) string { return gitLookupPath(commonPath, name) }
 	}
@@ -80,7 +80,7 @@ func (l *sandboxGitLayout) gitLayoutMarkers(dir string, lookup func(string) stri
 		if obj != "" && !filepath.IsAbs(obj) {
 			return false, errors.New("a relative Git object directory depends on the invoking directory")
 		}
-		if ok, err := l.objectDirectorySearch(obj); !ok || err != nil {
+		if ok, err := l.view.ObjectSearch(obj, l.access); !ok || err != nil {
 			return false, err
 		}
 	} else if ok, err := l.searchableLayoutMarker(common, filepath.Base(lookup("objects"))); !ok || err != nil {
@@ -91,37 +91,6 @@ func (l *sandboxGitLayout) gitLayoutMarkers(dir string, lookup func(string) stri
 		l.grantReachedHEADs = append(l.grantReachedHEADs, filepath.Join(dir, "HEAD"))
 	}
 	return ok, err
-}
-
-// objectDirectorySearch uses Git's access(2) test on the host-supplied
-// override. Only a walk that temporarily granted owner access also needs to
-// check the original search permission on each component. Keep raw prefixes:
-// in a/b/../c, Git still has to search b. A symlink could hide a temporarily
-// opened ancestor and leaves the result uncertain in that case.
-func (l *sandboxGitLayout) objectDirectorySearch(p string) (bool, error) {
-	if err := unix.Access(p, unix.X_OK); err != nil {
-		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
-			return false, nil
-		}
-		return false, err
-	}
-	if !l.access.hasTemporaryGrants() {
-		return true, nil
-	}
-	for prefix := strings.TrimRight(p, "/"); prefix != ""; {
-		var st unix.Stat_t
-		if err := unix.Fstatat(unix.AT_FDCWD, prefix, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return false, err
-		}
-		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-			return false, errors.New("the configured Git object directory crosses a symbolic link during a temporary permission grant")
-		}
-		if mode, changed := l.access.originalOwnerMode(&st); changed && mode&0o100 == 0 {
-			return false, nil
-		}
-		prefix = strings.TrimRight(prefix[:strings.LastIndexByte(prefix, '/')], "/")
-	}
-	return true, nil
 }
 
 var (
@@ -135,14 +104,15 @@ var (
 // A '..' uses the pinned ancestor. It cannot escape through the filesystem or
 // erase an invalid component such as a stale directory before '..'.
 func (l *sandboxGitLayout) openLayoutDir(scannerDir, rel string) (int, error) {
-	first, err := unix.Open(l.root, workspaceSearchFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	ops := l.view.FD()
+	first, err := l.view.OpenDir(l.root)
 	if err != nil {
 		return -1, err
 	}
 	stack := []int{first}
 	defer func() {
 		for _, fd := range stack {
-			_ = unix.Close(fd)
+			_ = ops.closeFD(fd)
 		}
 	}()
 	// Keep the pinned ancestors so a relative common directory can legitimately
@@ -152,7 +122,7 @@ func (l *sandboxGitLayout) openLayoutDir(scannerDir, rel string) (int, error) {
 			if name == "" || name == "." || name == ".." {
 				return -1, errLayoutOutside
 			}
-			fd, err := openLayoutChild(stack[len(stack)-1], name)
+			fd, err := l.openLayoutChild(stack[len(stack)-1], name)
 			if err != nil {
 				return -1, err
 			}
@@ -168,7 +138,7 @@ func (l *sandboxGitLayout) openLayoutDir(scannerDir, rel string) (int, error) {
 			if len(stack) == 1 {
 				return -1, errLayoutOutside
 			}
-			_ = unix.Close(at)
+			_ = ops.closeFD(at)
 			stack = stack[:len(stack)-1]
 			continue
 		}
@@ -179,7 +149,7 @@ func (l *sandboxGitLayout) openLayoutDir(scannerDir, rel string) (int, error) {
 		}
 		if i+1 < len(parts) && parts[i+1] == ".." {
 			var st unix.Stat_t
-			if err := unix.Fstatat(at, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if err := ops.fstatat(at, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 				return -1, err
 			}
 			if st.Mode&unix.S_IFMT == unix.S_IFLNK {
@@ -188,7 +158,7 @@ func (l *sandboxGitLayout) openLayoutDir(scannerDir, rel string) (int, error) {
 			i++
 			continue
 		}
-		fd, err := openLayoutChild(at, name)
+		fd, err := l.openLayoutChild(at, name)
 		if err != nil {
 			return -1, err
 		}
@@ -204,9 +174,10 @@ func (l *sandboxGitLayout) openLayoutDir(scannerDir, rel string) (int, error) {
 
 // openLayoutChild distinguishes a missing or non-directory entry from a
 // symlink that cannot be inspected. Both the lookup and open use one parent.
-func openLayoutChild(parent int, name string) (int, error) {
+func (l *sandboxGitLayout) openLayoutChild(parent int, name string) (int, error) {
+	ops := l.view.FD()
 	var st unix.Stat_t
-	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := ops.fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return -1, err
 	}
 	switch st.Mode & unix.S_IFMT {
@@ -216,17 +187,17 @@ func openLayoutChild(parent int, name string) (int, error) {
 	default:
 		return -1, unix.ENOTDIR
 	}
-	fd, err := unix.Openat(parent, name, workspaceSearchFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := ops.openat(parent, name, workspaceSearchFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}
 	var opened unix.Stat_t
-	err = unix.Fstat(fd, &opened)
+	err = ops.fstat(fd, &opened)
 	if err == nil && (st.Dev != opened.Dev || st.Ino != opened.Ino) {
 		err = errSandboxWorkspaceChanged
 	}
 	if err != nil {
-		_ = unix.Close(fd)
+		_ = ops.closeFD(fd)
 		return -1, err
 	}
 	return fd, nil
@@ -236,14 +207,14 @@ func openLayoutChild(parent int, name string) (int, error) {
 // can search the directory. Only a temporary grant to the owner needs undoing
 // in this decision: POSIX ACLs apply the owner entry first to the owner.
 func (l *sandboxGitLayout) searchableLayoutMarker(parent int, name string) (bool, error) {
-	fd, err := openLayoutChild(parent, name)
+	fd, err := l.openLayoutChild(parent, name)
 	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = unix.Close(fd) }()
+	defer func() { _ = l.view.FD().closeFD(fd) }()
 	return l.canSearchLayoutDir(fd)
 }
 
@@ -259,16 +230,17 @@ func (l *sandboxGitLayout) requireLayoutSearch(fd int) error {
 // canSearchLayoutDir applies the kernel's access check on the pinned directory,
 // except when this walk temporarily changed the owning user's search permission.
 func (l *sandboxGitLayout) canSearchLayoutDir(fd int) (bool, error) {
+	ops := l.view.FD()
 	if l.access != nil {
 		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
+		if err := ops.fstat(fd, &st); err != nil {
 			return false, err
 		}
 		if mode, changed := l.access.originalOwnerMode(&st); changed {
 			return mode&0o100 != 0, nil
 		}
 	}
-	err := unix.Faccessat(fd, ".", unix.X_OK, 0)
+	err := ops.accessat(fd, ".", unix.X_OK, 0)
 	if errors.Is(err, unix.EACCES) {
 		return false, nil
 	}
@@ -277,9 +249,10 @@ func (l *sandboxGitLayout) canSearchLayoutDir(fd int) (bool, error) {
 
 // readCommonDir reads only a bounded, regular commondir file, through its
 // pinned parent. Invalid content or type is a present but unusable pointer.
-func readCommonDir(parent int, name string) (target string, present bool, err error) {
+func (l *sandboxGitLayout) readCommonDir(parent int, name string) (target string, present bool, err error) {
+	ops := l.view.FD()
 	var st unix.Stat_t
-	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := ops.fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "", false, nil
 		}
@@ -292,20 +265,20 @@ func readCommonDir(parent int, name string) (target string, present bool, err er
 	default:
 		return "", true, nil
 	}
-	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := ops.openat(parent, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return "", true, err
 	}
 	f := os.NewFile(uintptr(fd), "commondir")
 	defer func() { _ = f.Close() }()
 	var opened unix.Stat_t
-	if err := unix.Fstat(fd, &opened); err != nil {
+	if err := ops.fstat(fd, &opened); err != nil {
 		return "", true, err
 	}
 	if opened.Mode&unix.S_IFMT != unix.S_IFREG || st.Dev != opened.Dev || st.Ino != opened.Ino {
 		return "", true, errSandboxWorkspaceChanged
 	}
-	b, err := io.ReadAll(io.LimitReader(f, unix.PathMax+1))
+	b, err := ops.read(f, unix.PathMax+1)
 	if err != nil {
 		return "", true, err
 	}

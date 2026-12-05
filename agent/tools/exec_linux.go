@@ -461,7 +461,7 @@ func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execS
 	if err := b.lockHeld(ctx); err != nil {
 		return fail(err)
 	}
-	layout, err := inspectSandboxWorkspaceNamed(ctx, pinnedRoot, spec.WorkspaceRoot, filepath.WalkDir)
+	layout, err := inspectSandboxWorkspaceNamed(ctx, newPathRootView(pinnedRoot, filepath.WalkDir), spec.WorkspaceRoot)
 	b.unlockHeld()
 	if err != nil {
 		return fail(err)
@@ -636,7 +636,7 @@ func (b *bwrapBackend) holdNewGitContext(ctx context.Context, before sandboxGitL
 		return []string{w}
 	}
 	runID := newHeldRunID()
-	after := inspectSandboxWorkspaceAfterPinned(ctx, before.baseline.root, before.pin, screen)
+	after := inspectSandboxWorkspaceAfterPinned(ctx, before.baseline.view, before.pin, screen)
 	if w := workspaceRebound(before, screen); w != "" {
 		var notes heldNotes
 		notes.add(w, false)
