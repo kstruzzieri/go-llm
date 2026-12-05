@@ -347,7 +347,7 @@ func TestLookupKindsFromRealErrors(t *testing.T) {
 			return &url.Error{Op: "Get", URL: "https://api.example/v1/models", Err: &provider.DestinationDeniedError{Provider: "oc", Purpose: "agent"}}
 		}, lookupOther},
 		{"redirect refused", func(*testing.T) error {
-			return &url.Error{Op: "Get", URL: "https://api.example/v1/models", Err: fmt.Errorf("%w: redirect refused by destination guard", provider.ErrDestinationDenied)}
+			return &url.Error{Op: "Get", URL: "https://api.example/v1/models", Err: provider.ErrRedirectRefused}
 		}, lookupOther},
 		{"proxy dial timed out", func(*testing.T) error {
 			return &url.Error{Op: "Get", URL: "http://x", Err: &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &net.OpError{Op: "dial", Net: "tcp", Err: timeoutErr{}}}}

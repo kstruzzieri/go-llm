@@ -90,7 +90,7 @@ func TestCheckCodes_Table(t *testing.T) {
 		{"a 3xx status", fmt.Errorf("x: %w", ccStatus(304)), CodeMalformedResponse},
 		{"over the byte limit", fmt.Errorf("decode: %w", responsebound.ErrExceeded), CodeResponseTooLarge},
 		{"a destination denial", ccURL(&provider.DestinationDeniedError{Provider: "p", Purpose: "capability-probe"}), CodeDestinationNotGranted},
-		{"a refused redirect", ccURL(fmt.Errorf("%w: redirect refused by destination guard", provider.ErrDestinationDenied)), CodeMalformedResponse},
+		{"a refused redirect", ccURL(provider.ErrRedirectRefused), CodeMalformedResponse},
 		{"a transport timeout", ccURL(context.DeadlineExceeded), CodeTimeout},
 		{"a refused connection", ccURL(&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}), CodeUnreachable},
 		{"a hang-up", ccURL(io.EOF), CodeUnreachable},
