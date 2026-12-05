@@ -95,6 +95,9 @@ func (c countingCaps) Recommend(ctx context.Context, opts provider.RecommendOpts
 	return c.capChecker.Recommend(ctx, opts)
 }
 
+// countingResolver counts every resolution through the resolver it wraps. It
+// exposes ResolveToolCallEvidence, as the real registry does, so code that
+// prefers the evidence method is counted rather than hidden from the test.
 type countingResolver struct {
 	toolCallResolver
 	n *atomic.Int64
@@ -103,6 +106,31 @@ type countingResolver struct {
 func (c countingResolver) ResolveToolCall(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, error) {
 	c.n.Add(1)
 	return c.toolCallResolver.ResolveToolCall(ctx, key)
+}
+
+func (c countingResolver) ResolveToolCallEvidence(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, provider.ToolCallEvidence, error) {
+	c.n.Add(1)
+	return resolveToolCall(ctx, c.toolCallResolver, key)
+}
+
+// resolveBothCounted is a positive control: each resolver method on resolver
+// is called once and counted in n.
+func resolveBothCounted(ctx context.Context, resolver toolCallResolver, key provider.ModelKey, n *atomic.Int64) error {
+	before := n.Load()
+	if _, err := resolver.ResolveToolCall(ctx, key); err != nil {
+		return err
+	}
+	ev, ok := resolver.(toolCallEvidenceResolver)
+	if !ok {
+		return errors.New("control: the resolver hides ResolveToolCallEvidence")
+	}
+	if _, _, err := ev.ResolveToolCallEvidence(ctx, key); err != nil {
+		return err
+	}
+	if got := n.Load() - before; got != 2 {
+		return fmt.Errorf("control: %d of 2 resolver calls counted", got)
+	}
+	return nil
 }
 
 // countingSessionStore observes every operation on the real persistent store.
@@ -379,7 +407,7 @@ func TestStatusMakesNoCalls(t *testing.T) {
 			t.Fatal(err)
 		}
 		key := provider.ModelKey{Provider: "local", Model: "agent-model"}
-		if _, err := sess.selection.resolver.ResolveToolCall(t.Context(), key); err != nil {
+		if err := resolveBothCounted(t.Context(), sess.selection.resolver, key, &resolutions); err != nil {
 			t.Fatal(err)
 		}
 		counters := map[string]*atomic.Int64{
@@ -1322,7 +1350,7 @@ func TestStatusShowsStoredReasonNoLookups(t *testing.T) {
 		if _, err := sess.selection.models.Lookup(t.Context(), key); err != nil {
 			return err
 		}
-		if _, err := sess.selection.resolver.ResolveToolCall(t.Context(), key); err != nil {
+		if err := resolveBothCounted(t.Context(), sess.selection.resolver, key, &resolutions); err != nil {
 			return err
 		}
 		if lookups.Swap(0) == 0 || resolutions.Swap(0) == 0 {
