@@ -196,6 +196,91 @@ func makeLongTree(t *testing.T, root string, comps, names []string) map[string]u
 	return inos
 }
 
+// reserveFD opens another directory at descriptor number n, which must be
+// free, so a lookup by that number reaches the wrong object. Cleanup closes
+// it.
+func reserveFD(t *testing.T, n int) {
+	t.Helper()
+	got, err := unix.Open(t.TempDir(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != n { // the open took a lower number: move the decoy up to n
+		decoy := got
+		got, err = unix.FcntlInt(uintptr(decoy), unix.F_DUPFD_CLOEXEC, n)
+		_ = unix.Close(decoy)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _ = unix.Close(got) })
+	if got != n {
+		t.Fatalf("descriptor %d is still in use (the decoy got %d)", n, got)
+	}
+}
+
+// TestPinViewPinCloseDuringDuplicate checks that the view duplicates the pin
+// while it holds the pin's file: a close that overlaps the duplicate, with
+// any freed number taken at once by another directory, still yields the
+// pinned directory, and the next lookup reports the pin closed.
+func TestPinViewPinCloseDuringDuplicate(t *testing.T) {
+	_, root := workspaceUnder(t)
+	decoyDir := t.TempDir()
+	v, pin := pinnedView(t, root)
+	dup, decoys := v.fd.dup, []int{}
+	t.Cleanup(func() {
+		for _, fd := range decoys {
+			_ = unix.Close(fd)
+		}
+	})
+	v.fd.dup = func(fd int) (int, error) {
+		if len(decoys) == 0 {
+			if err := pin.Close(); err != nil {
+				t.Error(err)
+			}
+			decoy, err := unix.Open(decoyDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Error(err) // not Fatal: this runs on the lookup's goroutine
+				return -1, err
+			}
+			// Hold the lowest free number from fd: fd itself if the close freed
+			// it (the open may already have taken it).
+			taken := decoy
+			if decoy != fd {
+				taken, err = unix.FcntlInt(uintptr(decoy), unix.F_DUPFD_CLOEXEC, fd)
+				_ = unix.Close(decoy)
+				if err != nil {
+					t.Error(err)
+					return -1, err
+				}
+			}
+			decoys = append(decoys, taken)
+		}
+		return dup(fd)
+	}
+	done := make(chan struct{})
+	var fi fs.FileInfo
+	var err error
+	go func() {
+		defer close(done)
+		fi, err = v.Lstat(root)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("closing the pin during its duplicate blocked")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ino, want := sysOf(t, fi).Ino, statIno(t, root); ino != want {
+		t.Errorf("duplicate during the close reached inode %d, want the pinned %d", ino, want)
+	}
+	if _, err := v.Lstat(root); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("lookup after the close: %v, want %v", err, os.ErrClosed)
+	}
+}
+
 // TestPinViewLongParent checks a parent path too long for one lookup: the
 // joined open fails, the view retries one component at a time, and its walk,
 // lstat and listings reach the deepest entries. A listed entry's lazy Info
@@ -294,25 +379,7 @@ func TestPinViewLongParent(t *testing.T) {
 	if err := pin.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var reused []*os.File
-	t.Cleanup(func() {
-		for _, f := range reused {
-			_ = f.Close()
-		}
-	})
-	for len(reused) < 8 {
-		f, err := os.Open(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		reused = append(reused, f)
-		if int(f.Fd()) == old {
-			break
-		}
-	}
-	if int(reused[len(reused)-1].Fd()) != old {
-		t.Fatalf("descriptor %d was not reused", old)
-	}
+	reserveFD(t, old)
 	if _, err := first[1].Info(); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("uncached Info after the pin closed: %v, want %v", err, os.ErrClosed)
 	}
@@ -505,9 +572,15 @@ func TestPinViewWalk(t *testing.T) {
 		readdir, force := v.dir.readdir, false
 		v.dir.readdir = func(dir uintptr, entry *unix.Dirent, result **unix.Dirent) syscall.Errno {
 			e := readdir(dir, entry, result)
-			if force && e == 0 && *result != nil {
-				if name := direntName(entry); name == "unkdir" || name == "unkfile" {
+			if e == 0 && *result != nil {
+				// The control reports both types itself, whatever the volume does.
+				switch name := direntName(entry); {
+				case force && (name == "unkdir" || name == "unkfile"):
 					entry.Type = unix.DT_UNKNOWN
+				case name == "unkdir":
+					entry.Type = unix.DT_DIR
+				case name == "unkfile":
+					entry.Type = unix.DT_REG
 				}
 			}
 			return e
@@ -545,9 +618,23 @@ func TestPinViewWalk(t *testing.T) {
 		}
 
 		tr.stats = make(map[string]int)
-		after := inspectSandboxWorkspaceAfterPinned(context.Background(), v, pin, testScreen())
+		spy := &pinWalkSpy{pinRootView: v}
+		after := inspectSandboxWorkspaceAfterPinned(context.Background(), spy, pin, testScreen())
 		if tr.stats["unkdir"] == 0 || tr.stats["unkfile"] == 0 || tr.stats["HEAD"] == 0 {
 			t.Errorf("after-walk stats %v, want unkdir, unkfile and HEAD", tr.stats)
+		}
+		var visited []string
+		for _, p := range spy.visits {
+			if rel := relOf(root, p); strings.HasPrefix(rel, "many/") {
+				visited = append(visited, rel)
+			}
+		}
+		var want []string
+		for i := range 1000 {
+			want = append(want, fmt.Sprintf("many/f%03d", i))
+		}
+		if !slices.Equal(visited, want) {
+			t.Errorf("after-walk visited %d ordinary files, want all %d", len(visited), len(want))
 		}
 		ordinary := 0
 		for name, n := range tr.stats {
@@ -561,6 +648,89 @@ func TestPinViewWalk(t *testing.T) {
 		if head := filepath.Join(root, "unkdir", "HEAD"); !slices.Contains(after.layoutHEADs, head) {
 			t.Errorf("layout HEADs %q, want %s", after.layoutHEADs, head)
 		}
+	})
+
+	t.Run("whiteouts", func(t *testing.T) {
+		_, root := workspaceUnder(t)
+		runIn(t, root, ": > wh && : > gone && : > plain")
+		v, _ := pinnedView(t, root)
+		readdir := v.dir.readdir
+		v.dir.readdir = func(dir uintptr, entry *unix.Dirent, result **unix.Dirent) syscall.Errno {
+			e := readdir(dir, entry, result)
+			if e == 0 && *result != nil {
+				if name := direntName(entry); name == "wh" || name == "gone" {
+					entry.Type = unix.DT_WHT
+				}
+			}
+			return e
+		}
+		fstatat := v.fd.fstatat
+		v.fd.fstatat = func(dir int, name string, st *unix.Stat_t, flags int) error {
+			switch name {
+			case "wh": // what a union mount's whiteout stats as
+				*st = unix.Stat_t{Mode: unix.S_IFWHT, Ino: 42, Nlink: 1}
+				return nil
+			case "gone":
+				return unix.ENOENT
+			}
+			return fstatat(dir, name, st, flags)
+		}
+		entries, err := v.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]fs.FileMode)
+		for _, e := range entries {
+			got[e.Name()] = e.Type()
+		}
+		if want := map[string]fs.FileMode{"plain": 0, "wh": fs.ModeDevice}; !reflect.DeepEqual(got, want) {
+			t.Errorf("listing types %v, want %v (os.Lstat types a whiteout as a device)", got, want)
+		}
+		wh := filepath.Join(root, "wh")
+		if fi, err := v.Lstat(wh); err != nil || fi.Mode().Type() != fs.ModeDevice {
+			t.Errorf("Lstat(wh) = %v, %v; want a device", fi, err)
+		}
+		if id, err := v.LookupID(wh); err != nil || id.Mode != fs.ModeDevice {
+			t.Errorf("LookupID(wh) = %+v, %v; want a device", id, err)
+		}
+	})
+
+	t.Run("malformed record", func(t *testing.T) {
+		_, root := workspaceUnder(t)
+		runIn(t, root, ": > aa && : > ab")
+		v, _ := pinnedView(t, root)
+		readdir := v.dir.readdir
+		v.dir.readdir = func(dir uintptr, entry *unix.Dirent, result **unix.Dirent) syscall.Errno {
+			e := readdir(dir, entry, result)
+			if e == 0 && *result != nil && direntName(entry) == "ab" {
+				entry.Name[1] = '/' // "a/", a name no listing can hold
+				entry.Type = unix.DT_UNKNOWN
+			}
+			return e
+		}
+		tr := tracePinView(v)
+		entries, err := v.ReadDir(root)
+		if !errors.Is(err, errBadDirent) || len(entries) != 0 {
+			t.Errorf("listing = %q, %v; want no entries and %v", entryNames(entries), err, errBadDirent)
+		}
+		if n := tr.stats["a/"]; n != 0 {
+			t.Errorf("looked up the malformed name %d times, want none", n)
+		}
+	})
+}
+
+// pinWalkSpy records every path a pinned view's walks visit.
+type pinWalkSpy struct {
+	*pinRootView
+	visits []string
+}
+
+func (s *pinWalkSpy) WalkDir(start string, fn fs.WalkDirFunc) error {
+	return s.pinRootView.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
+		if err == nil {
+			s.visits = append(s.visits, p)
+		}
+		return fn(p, d, err)
 	})
 }
 
@@ -657,29 +827,75 @@ func TestPinViewIdentity(t *testing.T) {
 
 	t.Run("symbolic link and outside paths", func(t *testing.T) {
 		parent, root := workspaceUnder(t)
-		runIn(t, root, "mkdir real && : > real/f && : > x && ln -s real link")
+		runIn(t, root, "mkdir -p real/sub && : > real/f && : > x && ln -s real link")
 		runIn(t, parent, ": > sibling && : > wsx")
+		var comps []string
+		for len(strings.Join(comps, "/")) <= 1100 {
+			comps = append(comps, fmt.Sprintf("long %02d %s", len(comps), strings.Repeat("y", 50)))
+		}
+		makeLongTree(t, filepath.Join(root, "real"), comps, []string{"leaf"})
 		v, _ := pinnedView(t, root)
+		long := func(dir string) string { return filepath.Join(append([]string{root, dir}, comps...)...) }
+		// The real spelling reaches each directory, by joined descent and by
+		// the long path's component fallback; the link's spelling reaches none.
+		for _, p := range []string{filepath.Join(root, "real", "sub"), long("real")} {
+			fd, err := v.OpenDir(p)
+			if err != nil {
+				t.Fatalf("OpenDir(%d-byte real spelling): %v", len(p), err)
+			}
+			_ = unix.Close(fd)
+		}
+		// The joined descent refuses the link with ELOOP (O_NOFOLLOW_ANY). One
+		// name at a time, Darwin reports O_NOFOLLOW|O_DIRECTORY on a link as
+		// ENOTDIR; the link's target is a directory the real spelling reaches,
+		// so either refusal means the link was not followed.
+		refused := func(err error) bool { return errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) }
+		if fd, err := v.OpenDir(filepath.Join(root, "link", "sub")); !errors.Is(err, unix.ELOOP) {
+			if err == nil {
+				_ = unix.Close(fd)
+			}
+			t.Errorf("OpenDir through the link, joined: %v, want ELOOP", err)
+		}
+		if fd, err := v.OpenDir(long("link")); !refused(err) {
+			if err == nil {
+				_ = unix.Close(fd)
+			}
+			t.Errorf("OpenDir through the link, one name at a time: %v, want a refusal", err)
+		}
+		if _, err := v.Lstat(filepath.Join(root, "link", "f")); !refused(err) {
+			t.Errorf("Lstat through the link: %v, want a refusal", err)
+		}
+		if _, err := v.ReadDir(filepath.Join(root, "link")); err == nil {
+			t.Errorf("listing the link succeeded")
+		}
+
+		// Paths not under the root are refused before any lookup.
+		tr := tracePinView(v)
 		for _, p := range []string{
-			filepath.Join(root, "link", "f"),
 			filepath.Join(parent, "sibling"),
 			root + "/../sibling",
 			root + "x",
+			root + "//x",
+			root + "/./x",
+			root + "/x/",
 			parent,
 		} {
-			if _, err := v.Lstat(p); err == nil {
-				t.Errorf("Lstat(%s) succeeded", p)
-			}
-			if _, err := v.LookupID(p); err == nil {
-				t.Errorf("LookupID(%s) succeeded", p)
-			}
-			if fd, err := v.OpenDir(p); err == nil {
+			_, lerr := v.Lstat(p)
+			_, ierr := v.LookupID(p)
+			fd, derr := v.OpenDir(p)
+			if derr == nil {
 				_ = unix.Close(fd)
-				t.Errorf("OpenDir(%s) succeeded", p)
+			}
+			_, rerr := v.ReadDir(p)
+			_, herr := v.OpenHEAD(p)
+			for op, err := range map[string]error{"Lstat": lerr, "LookupID": ierr, "OpenDir": derr, "ReadDir": rerr, "OpenHEAD": herr} {
+				if !errors.Is(err, errPinOutside) {
+					t.Errorf("%s(%s): %v, want %v", op, p, err, errPinOutside)
+				}
 			}
 		}
-		if _, err := v.ReadDir(filepath.Join(root, "link")); err == nil {
-			t.Errorf("listing through the link succeeded")
+		if len(tr.opens) != 0 || len(tr.stats) != 0 {
+			t.Errorf("refused paths reached the file system: opens %v, stats %v", tr.opens, tr.stats)
 		}
 	})
 
@@ -764,9 +980,52 @@ func TestPinViewIdentity(t *testing.T) {
 		if err != nil || len(entries) != 1 {
 			t.Fatalf("listing %q, %v", entryNames(entries), err)
 		}
-		runIn(t, root, "mv d d.old && mkdir d && : > d/a")
+		runIn(t, root, "mv d d.new && mkdir d && : > d/a")
 		if fi, err := entries[0].Info(); !errors.Is(err, errFileChanged) {
 			t.Errorf("Info = %v, %v; want %v", fi, err, errFileChanged)
+		}
+		runIn(t, root, "rm -r d && mv d.new d") // the listed directory is back
+		if fi, err := entries[0].Info(); !errors.Is(err, errFileChanged) {
+			t.Errorf("Info after the directory came back = %v, %v; want the first error kept", fi, err)
+		}
+	})
+
+	t.Run("content files close through the view", func(t *testing.T) {
+		_, root := workspaceUnder(t)
+		runIn(t, root, "mkdir g f && "+validHEADBody+" > g/HEAD && echo .. > g/commondir && mkfifo f/HEAD")
+		v, _ := pinnedView(t, root)
+		opened, closed := 0, 0
+		openat, closeFile := v.fd.openat, v.fd.closeFile
+		v.fd.openat = func(dir int, name string, flags int, mode uint32) (int, error) {
+			fd, err := openat(dir, name, flags, mode)
+			if err == nil && (name == "HEAD" || name == "commondir") {
+				opened++
+			}
+			return fd, err
+		}
+		v.fd.closeFile = func(f *os.File) error {
+			closed++
+			return closeFile(f)
+		}
+		l := sandboxGitLayout{root: root, view: v}
+		for _, rel := range []string{"g/HEAD", "f/HEAD"} { // a read, and an early return on a FIFO
+			p := filepath.Join(root, rel)
+			var st unix.Stat_t
+			if err := unix.Lstat(p, &st); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = l.readGitHEAD(p, gitEntryID{Dev: uint64(st.Dev), Ino: st.Ino})
+		}
+		dir, err := v.OpenDir(filepath.Join(root, "g"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unix.Close(dir) }()
+		if target, _, err := l.readCommonDir(dir, "commondir"); err != nil || target != ".." {
+			t.Errorf("commondir = %q, %v", target, err)
+		}
+		if opened != 3 || closed != 3 {
+			t.Errorf("%d content files opened and %d closed through the view, want 3 and 3", opened, closed)
 		}
 	})
 }

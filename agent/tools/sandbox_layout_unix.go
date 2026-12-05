@@ -270,7 +270,7 @@ func (l *sandboxGitLayout) readCommonDir(parent int, name string) (target string
 		return "", true, err
 	}
 	f := os.NewFile(uintptr(fd), "commondir")
-	defer func() { _ = f.Close() }()
+	defer func() { _ = ops.closeFile(f) }()
 	var opened unix.Stat_t
 	if err := ops.fstat(fd, &opened); err != nil {
 		return "", true, err

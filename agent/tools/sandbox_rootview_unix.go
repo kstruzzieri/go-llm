@@ -56,7 +56,8 @@ type gitFDOps struct {
 	rename     func(int, string, int, string) error
 	dup        func(int) (int, error)
 	closeFD    func(int) error
-	refused    func(string, error) // an operation the view refused; the path view refuses none
+	closeFile  func(*os.File) error // a content file the walks took from the view
+	refused    func(string, error)  // an operation the view refused; the path view refuses none
 }
 
 // pathFDOps are the plain system calls, with the walks' own exclusive rename
@@ -72,6 +73,7 @@ var pathFDOps = gitFDOps{
 	rename:     promoteRename, // never replaces the destination
 	dup:        func(fd int) (int, error) { return unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0) },
 	closeFD:    unix.Close,
+	closeFile:  (*os.File).Close,
 	refused:    func(string, error) {},
 }
 

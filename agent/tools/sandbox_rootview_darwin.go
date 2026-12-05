@@ -175,7 +175,7 @@ func (v *pinRootView) LookupID(p string) (gitEntryID, error) {
 		if err != nil {
 			return gitEntryID{}, pinPathError("lstat", p, err)
 		}
-		return gitEntryID{Dev: uint64(st.Dev), Ino: st.Ino, Mode: statType(uint32(st.Mode))}, nil
+		return gitEntryID{Dev: uint64(st.Dev), Ino: st.Ino, Mode: pinType(st.Mode)}, nil
 	}
 	dir, err := v.openDir(comps[:len(comps)-1])
 	if err != nil {
@@ -187,7 +187,7 @@ func (v *pinRootView) LookupID(p string) (gitEntryID, error) {
 	if err := v.fd.fstatat(dir, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return gitEntryID{}, pinPathError("lstat", p, err)
 	}
-	id := gitEntryID{Dev: uint64(st.Dev), Ino: st.Ino, Mode: statType(uint32(st.Mode))}
+	id := gitEntryID{Dev: uint64(st.Dev), Ino: st.Ino, Mode: pinType(st.Mode)}
 	if id.Mode == fs.ModeSymlink {
 		buf := make([]byte, unix.PathMax+1)
 		n, err := v.fd.readlinkat(dir, leaf, buf)
@@ -310,7 +310,7 @@ func (v *pinRootView) ReadDir(p string) ([]fs.DirEntry, error) {
 				}
 				return nil, pinPathError("lstat", filepath.Join(p, l.name), err)
 			}
-			typ = statType(uint32(st.Mode))
+			typ = pinType(st.Mode)
 		}
 		entries = append(entries, &pinDirEntry{v: v, path: filepath.Join(p, l.name), parent: comps,
 			dev: held.Dev, ino: held.Ino, name: l.name, typ: typ})
@@ -321,8 +321,17 @@ func (v *pinRootView) ReadDir(p string) ([]fs.DirEntry, error) {
 	return entries, nil
 }
 
+// pinType is statType for a Darwin mode, with a whiteout typed as os.Lstat
+// types it on macOS: a device.
+func pinType(mode uint16) fs.FileMode {
+	if mode&unix.S_IFMT == unix.S_IFWHT {
+		return fs.ModeDevice
+	}
+	return statType(uint32(mode))
+}
+
 // direntType is the file type a directory record reports, and whether it
-// reports one.
+// reports one; a whiteout's record (DT_WHT) is not one, so it is stat'ed.
 func direntType(typ uint8) (fs.FileMode, bool) {
 	switch typ {
 	case unix.DT_REG, unix.DT_DIR, unix.DT_LNK, unix.DT_FIFO, unix.DT_SOCK, unix.DT_CHR, unix.DT_BLK:
@@ -432,6 +441,17 @@ type pinInfo struct {
 }
 
 func (i *pinInfo) Sys() any { return &i.sys }
+
+// Mode is the walks' mapping, with a whiteout a device as in os.Lstat.
+func (i *pinInfo) Mode() fs.FileMode {
+	m := i.workspaceEntry.Mode()
+	if i.stat.Mode&unix.S_IFMT == unix.S_IFWHT {
+		m |= fs.ModeDevice
+	}
+	return m
+}
+
+func (i *pinInfo) IsDir() bool { return i.Mode().IsDir() }
 
 // newPinInfo is the FileInfo of st, named name.
 func newPinInfo(name string, st *unix.Stat_t) *pinInfo {

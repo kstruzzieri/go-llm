@@ -738,8 +738,8 @@ func (l *sandboxGitLayout) readGitHEAD(p string, id gitEntryID) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = f.Close() }()
 	ops := l.view.FD()
+	defer func() { _ = ops.closeFile(f) }()
 	var st unix.Stat_t
 	if err := ops.fstat(int(f.Fd()), &st); err != nil {
 		return false, err

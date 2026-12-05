@@ -116,8 +116,9 @@ func (s dirSys) readFD(held int, emit func(name string, typ uint8)) error {
 			return errBadDirent
 		}
 		name := string(unsafe.Slice((*byte)(unsafe.Pointer(&entry.Name[0])), entry.Namlen))
-		// No name the kernel's own listing can hold: fail closed, as the Linux parser does.
-		if name == "" || strings.IndexByte(name, 0) >= 0 {
+		// No name the kernel's own listing can hold (empty, a NUL, a
+		// separator): fail closed, as the Linux parser does.
+		if name == "" || strings.ContainsAny(name, "\x00/") {
 			return errBadDirent
 		}
 		if name == "." || name == ".." {
