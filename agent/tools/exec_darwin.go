@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -356,6 +357,9 @@ func newSeatbeltExecBackendAt(execPath string, probe seatbeltProbeFunc, cfg Sand
 // vanished or replaced path abandons cleanup rather than deleting a
 // replacement or claiming the original was reaped. The directory is 0700, so
 // an abandoned one leaks nothing and macOS temp cleanup reaps it eventually.
+//
+// Every error names dir, which go-llm created, and never a path inside it: a
+// failed removal reports only seatbeltRemoveFailure's operation and errno.
 func seatbeltTempCleanup(dir string, created os.FileInfo) func() error {
 	var once sync.Once
 	var err error
@@ -370,10 +374,29 @@ func seatbeltTempCleanup(dir string, created os.FileInfo) func() error {
 				err = fmt.Errorf("tools: seatbelt temp %s was replaced; cleanup abandoned", dir)
 				return
 			}
-			err = os.RemoveAll(dir)
+			if rmErr := os.RemoveAll(dir); rmErr != nil {
+				err = fmt.Errorf("tools: seatbelt temp %s not removed: %w", dir, seatbeltRemoveFailure(rmErr))
+			}
 		})
 		return err
 	}
+}
+
+// seatbeltRemoveFailure keeps a RemoveAll failure's operation and errno and
+// drops its pathname. That pathname names the child that failed, which the
+// command chose (a credential-shaped name, say), and cleanup notes reach the
+// model without passing the command's credential screen.
+func seatbeltRemoveFailure(err error) error {
+	op := "remove"
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		op = pe.Op
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return errors.New(op + ": failed")
+	}
+	return fmt.Errorf("%s: %w", op, errno)
 }
 
 // prepare builds the per-invocation private temp directory, SBPL profile, and
