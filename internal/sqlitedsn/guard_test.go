@@ -198,12 +198,13 @@ func isFile(path string) bool {
 }
 
 // TestHardenedOpenersResolveDiskPath: the openers that promise private
-// database files must take the file they prepare and chmod from Resolve, and
-// confirm before switching to WAL that SQLite opened it (#648). A WithBusyTimeout DSN
-// paired with the raw path is the bug: the two name different files for file:
-// URIs, ".." after a symlink, and a symlinked final component. This is a
-// static check of calls and their source order in each opener, not a proof of
-// control flow or argument identity. RunHardenedPaths exercises the openers.
+// database files must take the file they prepare and chmod from the resolver
+// (ResolveTarget, or Resolve while it exists), and confirm before switching
+// to WAL that SQLite opened it (#648, #891). A WithBusyTimeout DSN paired with
+// the raw path is the bug: the two name different files for file: URIs, ".."
+// after a symlink, and a symlinked final component. This is a static check of
+// calls and their source order in each opener, not a proof of control flow or
+// argument identity. RunHardenedPaths exercises the openers.
 func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	root := moduleRoot(t)
 	for _, opener := range []struct{ file, function string }{
@@ -247,13 +248,17 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 				}
 				return true
 			})
+			// Either resolver is the resolve call while both exist.
+			if calls["ResolveTarget"] == token.NoPos {
+				calls["ResolveTarget"] = calls["Resolve"]
+			}
 			var previous token.Pos
-			for _, name := range []string{"Resolve", "CheckMainFile", "EnableWAL"} {
+			for _, name := range []string{"ResolveTarget", "CheckMainFile", "EnableWAL"} {
 				pos := calls[name]
 				if pos == token.NoPos {
 					t.Errorf("hardened opener %s does not call sqlitedsn.%s", opener.function, name)
 				} else if pos < previous {
-					t.Errorf("hardened opener %s calls sqlitedsn.%s out of order at %s; want Resolve, CheckMainFile, EnableWAL", opener.function, name, fset.Position(pos))
+					t.Errorf("hardened opener %s calls sqlitedsn.%s out of order at %s; want ResolveTarget, CheckMainFile, EnableWAL", opener.function, name, fset.Position(pos))
 				}
 				previous = pos
 			}

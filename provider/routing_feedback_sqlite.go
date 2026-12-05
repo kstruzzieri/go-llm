@@ -112,11 +112,15 @@ func NewSQLiteFeedbackStore(ctx context.Context, db *sql.DB, cfg SQLiteFeedbackS
 // OpenSQLiteFeedbackStore opens a SQLite database at path (use ":memory:"
 // for in-process tests; explicit empty string is rejected to avoid the
 // default-string footgun) and returns a store that owns the *sql.DB.
-// Close on this store closes the DB. path may be a file: URI. The open
-// switches the database to WAL and fails if the connection cannot use it
-// (immutable=1, nolock=1, or mode=ro on a rollback-journal file); for
-// read-only access, open a *sql.DB yourself and pass it to
-// NewSQLiteFeedbackStore.
+// Close on this store closes the DB. path may be a file: URI. path is
+// resolved once, at open, to the file SQLite opens for it, so a relative
+// file: URI keeps naming that file after a working-directory change; inputs
+// the resolver refuses (a vfs or repeated mode parameter, a NUL, a foreign
+// host, a fragment) fail before anything is opened, and the open fails if
+// SQLite's first connection reports another file. The open switches the
+// database to WAL and fails if the connection cannot use it (immutable=1,
+// nolock=1, or mode=ro on a rollback-journal file); for read-only access,
+// open a *sql.DB yourself and pass it to NewSQLiteFeedbackStore.
 func OpenSQLiteFeedbackStore(ctx context.Context, path string, cfg SQLiteFeedbackStoreConfig) (*SQLiteFeedbackStore, error) {
 	if path == "" {
 		return nil, errors.New("provider: OpenSQLiteFeedbackStore requires non-empty path; pass \":memory:\" explicitly")
@@ -127,12 +131,14 @@ func OpenSQLiteFeedbackStore(ctx context.Context, path string, cfg SQLiteFeedbac
 	// (EnableWAL) cap it to the time left on ctx's deadline; the migrations do
 	// not. The DSN sets it on every connection: the WAL switch retries within
 	// it when another opener races it, and database/sql replaces a connection
-	// after a context-cancelled statement run outside a transaction.
-	dsn, err := sqlitedsn.WithBusyTimeout(path, 5*time.Second)
+	// after a context-cancelled statement run outside a transaction. path is
+	// resolved once: the DSN names the file SQLite opens for it, so a
+	// relative file: URI stays on that file after a Chdir (#891).
+	t, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
 	if err != nil {
 		return nil, fmt.Errorf("provider: open sqlite %q: %w", path, err)
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", t.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("provider: open sqlite %q: %w", path, err)
 	}
@@ -140,6 +146,13 @@ func OpenSQLiteFeedbackStore(ctx context.Context, path string, cfg SQLiteFeedbac
 	// keeps :memory: from opening a private database per connection.
 	db.SetMaxOpenConns(1)
 
+	// The first connection must have opened t.Disk ("" for none) before
+	// anything writes: a shared cache can hand a disk URI another database
+	// of the same name (#891).
+	if err := sqlitedsn.CheckMainFile(ctx, db, t.Disk); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("provider: open sqlite %q: %w", path, err)
+	}
 	if path != ":memory:" {
 		if err := sqlitedsn.EnableWAL(ctx, db); err != nil {
 			_ = db.Close()
