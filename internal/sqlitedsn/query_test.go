@@ -42,11 +42,14 @@ func buildQuery(rawQuery string, opts Options) ([]queryField, string, error) {
 // TestReadQueryValidatesEveryField: every original field is checked before
 // any policy edit, so a field the policy drops cannot hide a ';', a bad
 // escape or a NUL (#891, spec §6.1 and §12 "Also"); untouched fields keep
-// their exact bytes.
+// their exact bytes. Each refusal is asserted at readQuery itself, with the
+// bad field first and after a good one: finalCheck's ParseQuery would also
+// refuse most of them, so an assertion on the whole chain could pass with the
+// reader letting the field through.
 func TestReadQueryValidatesEveryField(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	refused := []struct {
-		name, query string
+		name, field string
 		reason      string // "" means a wrapped url.EscapeError
 	}{
 		{"raw semicolon in a _txlock field RAG drops", "_txlock=deferred;x=1", "raw ';'"},
@@ -63,19 +66,26 @@ func TestReadQueryValidatesEveryField(t *testing.T) {
 	}
 	policies := map[string]Options{"ReadWrite": {}, "RAG": ragOptions, "Snapshot": snapshotOptions}
 	for _, tc := range refused {
-		for pname, opts := range policies {
-			t.Run(tc.name+"/"+pname, func(t *testing.T) {
-				_, final, err := buildQuery(tc.query, opts)
+		for pos, query := range map[string]string{"first": tc.field, "second": "ok=1&" + tc.field} {
+			t.Run(tc.name+"/"+pos, func(t *testing.T) {
+				fields, err := readQuery(query)
 				if err == nil {
-					t.Fatalf("query %q = %q, nil; want refused", tc.query, final)
+					t.Fatalf("readQuery(%q) = %+v, nil; want refused", query, fields)
 				}
 				if tc.reason == "" {
 					var esc url.EscapeError
 					if !errors.As(err, &esc) {
-						t.Fatalf("query %q: %v; want a wrapped url.EscapeError", tc.query, err)
+						t.Fatalf("readQuery(%q): %v; want a wrapped url.EscapeError", query, err)
 					}
 				} else if !strings.Contains(err.Error(), tc.reason) {
-					t.Fatalf("query %q: %v; want reason %q", tc.query, err, tc.reason)
+					t.Fatalf("readQuery(%q): %v; want reason %q", query, err, tc.reason)
+				}
+				// The reader's refusal stands under every policy, including
+				// one that drops the bad field.
+				for pname, opts := range policies {
+					if _, final, chainErr := buildQuery(query, opts); chainErr == nil || chainErr.Error() != err.Error() {
+						t.Errorf("query %q under %s = %q, %v; want the reader's refusal %v", query, pname, final, chainErr, err)
+					}
 				}
 			})
 		}
