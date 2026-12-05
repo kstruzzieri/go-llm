@@ -331,20 +331,22 @@ func defaultRAGPath() string {
 // retrievals or outcomes. On any failure it closes the db and returns an error;
 // the caller logs and continues with neutral ranking (non-fatal).
 func openRetrievalFeedbackWeighter(ctx context.Context, path string) (*sql.DB, rag.BehavioralWeighter, error) {
-	// The DSN gives every connection a 5s busy_timeout, including
-	// replacements database/sql opens after a context-cancelled statement.
-	// disk is the file SQLite opens for it; feedback data is behavioral
-	// telemetry, so that file (0600, parent 0700) is the one prepared and
-	// secured, never the raw path (#648). Resolve runs before anything is
-	// created, so an input it rejects leaves nothing behind.
-	dsn, disk, err := sqlitedsn.Resolve(path, 5*time.Second)
+	// path is resolved once (#891). The DSN gives every connection a 5s
+	// busy_timeout, including replacements database/sql opens after a
+	// context-cancelled statement. Disk is the file SQLite opens for it;
+	// feedback data is behavioral telemetry, so that file (0600, parent
+	// 0700) is the one prepared, checked and secured, never the raw path
+	// (#648) and never a second resolution of it. Resolution runs before
+	// anything is created, so an input it rejects leaves nothing behind.
+	t, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
 	if err != nil {
 		return nil, nil, fmt.Errorf("open retrieval feedback db %q: %w", path, err)
 	}
-	if err := memory.PrepareDBFile(disk); err != nil {
+	disk := t.Disk
+	if err := memory.PrepareResolvedDBFile(disk); err != nil {
 		return nil, nil, err
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", t.DSN)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open retrieval feedback db %q: %w", path, err)
 	}
@@ -366,7 +368,7 @@ func openRetrievalFeedbackWeighter(ctx context.Context, path string) (*sql.DB, r
 	// SQLite creates WAL/SHM sidecars with the DB file's mode, but sidecars
 	// left by an earlier, looser DB keep theirs: re-secure all three to 0600.
 	// Telemetry must never leak through a sidecar.
-	if err := memory.SecureDBFiles(disk); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		_ = db.Close()
 		return nil, nil, err
 	}
@@ -472,23 +474,12 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 	// Step 4: Open RAG store if not disabled (before model resolution
 	// so that rebuildDerivedClients can wire up indexer/retriever).
 	if !s.ragDisabled && s.ragPath != "" {
-		// Create the folder of the file SQLite opens, never the raw input's:
-		// for a file: URI that is a "file:..." folder in the working directory
-		// (#886). Resolve runs before anything is created, so an input it
-		// refuses leaves nothing behind; an in-memory database needs no folder.
-		_, disk, err := sqlitedsn.Resolve(s.ragPath, 0)
-		if err != nil {
-			cleanupStartupFailure()
-			return nil, fmt.Errorf("mcp: open RAG store: %w", err)
-		}
-		if disk != "" {
-			parentDir := filepath.Dir(disk)
-			if err := os.MkdirAll(parentDir, 0o755); err != nil {
-				cleanupStartupFailure()
-				return nil, fmt.Errorf("mcp: create RAG directory %q: %w", parentDir, err)
-			}
-		}
-		store, err := rag.NewSQLiteStore(s.ragPath)
+		// One resolution gives both the folder and the open (#891, D5): the
+		// folder of the file SQLite opens, never the raw input's (for a
+		// file: URI that would be a "file:..." folder in the working
+		// directory, #886). An input the resolver refuses creates nothing;
+		// an in-memory database gets no folder.
+		store, err := rag.NewSQLiteStoreCreatingDir(s.ragPath)
 		if err != nil {
 			cleanupStartupFailure()
 			return nil, fmt.Errorf("mcp: open RAG store: %w", err)
