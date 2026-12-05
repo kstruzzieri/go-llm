@@ -405,6 +405,13 @@ func TestSeatbeltBackendUsesNativeSpawn(t *testing.T) {
 	if starter.spawn == nil || reflect.ValueOf(starter.spawn).Pointer() != native {
 		t.Error("starter does not spawn through nativeSpawn")
 	}
+	// #908: only the Seatbelt foreground runner ends its group on exit.
+	if runner.contain == nil || reflect.ValueOf(runner.contain).Pointer() != reflect.ValueOf(runGroupContained).Pointer() {
+		t.Error("runner does not run through runGroupContained")
+	}
+	if host, ok := newPlatformRunner().(unixRunner); !ok || host.contain != nil {
+		t.Errorf("host runner = %#v, want a unixRunner with no contain hook", newPlatformRunner())
+	}
 }
 
 // TestSeatbeltConstructionFailsWhenRegisteredPortsStay: the probe is the

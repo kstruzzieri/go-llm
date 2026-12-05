@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -65,9 +66,15 @@ func platformSpawnerCases() []spawnerCase { return []spawnerCase{{"native", nati
 //	["reattach"]     -> install the first non-null registered port as the
 //	                    bootstrap port and exec launchctl managername; with
 //	                    none, print HELPER-REATTACH: no-slot and exit 3
+//	["leavegroup", <pidfile>]
+//	                 -> move into the parent's process group (exit 1 if that
+//	                    fails), then write this PID to <pidfile>, so a
+//	                    published PID proves the move, and sleep 30s
 func platformHelperMain(args []string) (int, bool) {
 	var err error
 	switch args[0] {
+	case "leavegroup":
+		err = helperLeaveGroup(args[1:])
 	case "seatbeltmachdriver":
 		err = helperSeatbeltMachDriver(args[1:])
 	case "seatbeltreattachdriver":
@@ -100,6 +107,27 @@ func platformHelperMain(args []string) (int, bool) {
 		return 1, true
 	}
 	return 0, true
+}
+
+// helperLeaveGroup moves this leader into its parent's process group, as a
+// daemonizing tool might, so a signal to the group it was spawned leading no
+// longer reaches it. Only a signal to its PID does.
+func helperLeaveGroup(args []string) error {
+	if len(args) < 1 {
+		return errors.New("missing pidfile argument")
+	}
+	pgid, err := syscall.Getpgid(os.Getppid())
+	if err != nil {
+		return fmt.Errorf("getpgid of parent: %w", err)
+	}
+	if err := syscall.Setpgid(0, pgid); err != nil {
+		return fmt.Errorf("setpgid: %w", err)
+	}
+	if err := os.WriteFile(args[0], []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		return err
+	}
+	time.Sleep(30 * time.Second)
+	return nil
 }
 
 func helperMachRegClear() error {
