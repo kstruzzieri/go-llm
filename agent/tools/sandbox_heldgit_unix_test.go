@@ -926,6 +926,27 @@ func TestGitRootRecheckAttribution(t *testing.T) {
 			if _, ok := l.ids[p]; ok {
 				t.Errorf("identity recorded for a failed lookup: %v", l.ids)
 			}
+			// The warning a person reads names the same place. The root
+			// cases have no directory at the root path, so the pin is the
+			// live directory above it.
+			pin, err := pinWorkspace(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = pin.Close() }()
+			l.pin, l.screen = pin, testScreen()
+			var notes []string
+			reportGitHolds(context.Background(), l, nil, "r", func(line string, _ bool) { notes = append(notes, line) })
+			want := "WARNING: could not check " + c.wantRel + " for new git metadata (" + c.wantWhy +
+				"); do not run git in it or below it until you have checked it"
+			if !slices.Equal(notes, []string{want}) {
+				t.Errorf("notes %q, want %q", notes, want)
+			}
+			for _, n := range notes {
+				if strings.Contains(n, "..") || strings.Contains(n, filepath.Dir(c.root)) {
+					t.Errorf("note names the root's parent: %q", n)
+				}
+			}
 		})
 	}
 }

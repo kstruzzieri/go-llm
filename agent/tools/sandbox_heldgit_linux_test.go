@@ -1081,7 +1081,7 @@ func TestHoldWarningsAndContinuation(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = pin.Close() })
-			layout := sandboxGitLayout{root: root, pin: pin, screen: testScreen()}
+			layout := sandboxGitLayout{root: root, pin: pin, view: newPathRootView(root, filepath.WalkDir), screen: testScreen()}
 			dir := filepath.Join(root, "item")
 			head := dir + "/inner/HEAD"
 			later := dir + "/later"
@@ -1230,6 +1230,9 @@ func holdGitMachinery(after sandboxGitLayout, items []heldItem, runID string) (n
 			defer func() { _ = pin.Close() }()
 			after.pin = pin
 		}
+	}
+	if after.view == nil { // the after-walk's view, as holdNewGit passes it
+		after.view = newPathRootView(after.root, filepath.WalkDir)
 	}
 	reportGitHolds(context.Background(), after, items, runID, func(line string, _ bool) { notes = append(notes, line) })
 	return notes

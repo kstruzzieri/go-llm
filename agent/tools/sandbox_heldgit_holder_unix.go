@@ -1,14 +1,16 @@
-//go:build linux
+//go:build darwin || linux
 
 package tools
 
-// Setting aside the git machinery a sandboxed command created (#802). Each
-// item compareGitMachinery found is renamed in place, from a parent opened one
-// component at a time without following a symbolic link, after its identity
-// is rechecked, and never over an existing name. A directory whose mode
-// refuses the work (a command can chmod its own directories) is opened up
-// for one more try and given its exact mode back (ownerAccess). Nothing is
-// deleted or replaced; each rename is one note, and each failure one warning.
+// Setting aside the git machinery a sandboxed command created (#802), shared
+// by both sandbox backends (#885). Each item compareGitMachinery found is
+// renamed in place, from a parent opened one component at a time without
+// following a symbolic link, after its identity is rechecked, and never over
+// an existing name. Every recheck and rename goes through the after-walk's
+// view. A directory whose mode refuses the work (a command can chmod its own
+// directories) is opened up for one more try and given its exact mode back
+// (holdAccess). Nothing is deleted or replaced; each rename is one note, and
+// each failure one warning.
 
 import (
 	"context"
@@ -42,6 +44,11 @@ var holdComponent = func(_ int, name string) string { return name }
 // recorded.
 var errHeldChanged = errors.New("a different entry is there now")
 
+// exclusiveRename renames src in srcFD to dst in dstFD and never replaces an
+// existing dst (promoteRename's contract). A hold's renames all take this
+// shape, so holdAccess can supply the primitive for each attempt.
+type exclusiveRename func(srcFD int, src string, dstFD int, dst string) error
+
 // reportGitHolds sets aside items, compareGitMachinery's diff of the walks
 // ending in after (the after-walk of after.root), naming each held entry
 // <name>.golem-held-<runID>; runID must be one path component. Every item's
@@ -57,10 +64,10 @@ var errHeldChanged = errors.New("a different entry is there now")
 // repository even if its own rename then fails. Each rename is
 // renameAside's: no-replace, retrying the next name only when one is taken.
 // A lookup or rename the kernel refuses for a directory's mode is tried once
-// more after ownerAccess opens that directory up, and every mode it changed
-// is put back once the item is done, even on a panic. Two items with one
-// directory's identity are one directory under two spellings, held once
-// (mergeHeldDirs).
+// more after holdAccess opens that directory up, and every mode it changed
+// is put back (on Linux once the item is done, even on a panic). Two items
+// with one directory's identity are one directory under two spellings, held
+// once (mergeHeldDirs).
 //
 // It reports one note per rename, in order, so undoing them runs backwards;
 // one warning per failure, which skips the rest of that item but not the
@@ -68,7 +75,13 @@ var errHeldChanged = errors.New("a different entry is there now")
 // per directory the after-walk could not check, and the after-walk's own
 // warnings. Paths in notes are relative to the root, quoted when a name could
 // break or forge a line (noteName).
-func reportGitHolds(ctx context.Context, after sandboxGitLayout, items []heldItem, runID string, note func(string, bool)) {
+//
+// stopped reports holdAccess's latch: a temporary permission change it could
+// not verify or undo ended the forward work, so the holds it never attempted
+// are left unreported one by one. Linux never latches. The warnings already
+// recorded are still reported, and stopped survives a budget that ends while
+// they are.
+func reportGitHolds(ctx context.Context, after sandboxGitLayout, items []heldItem, runID string, note func(string, bool)) (stopped bool) {
 	// Restoration warnings survive an interrupted scan or hold.
 	defer func() {
 		for _, w := range after.warnings {
@@ -76,12 +89,13 @@ func reportGitHolds(ctx context.Context, after sandboxGitLayout, items []heldIte
 		}
 	}()
 	if ctx.Err() != nil {
-		return
+		return false
 	}
-	acc := newOwnerAccess(after.pin)
+	acc := newHoldAccess(after.pin, after.view)
 	defer acc.close()
+	defer func() { stopped = acc.stopped() }()
 	acc.screen = after.screen
-	h := &holder{ctx: ctx, acc: acc, rootPath: after.root, runID: runID, screen: after.screen, note: note}
+	h := &holder{ctx: ctx, acc: acc, fd: after.view.FD(), rootPath: after.root, runID: runID, screen: after.screen, note: note}
 	for _, it := range mergeHeldDirs(ctx, items) {
 		if ctx.Err() != nil {
 			return
@@ -98,6 +112,9 @@ func reportGitHolds(ctx context.Context, after sandboxGitLayout, items []heldIte
 		}
 		if err != nil && !errors.Is(err, ctx.Err()) {
 			h.warn(r, err)
+		}
+		if acc.stopped() {
+			break // the later items are unattempted; the warnings below still report
 		}
 	}
 	for _, u := range after.unlisted {
@@ -117,12 +134,14 @@ func reportGitHolds(ctx context.Context, after sandboxGitLayout, items []heldIte
 		h.note("WARNING: could not check "+name+" for new git metadata ("+why+
 			"); do not run git in it or below it until you have checked it", false)
 	}
+	return
 }
 
 // holder carries the pinned root, run ID and screened note sink for one check.
 type holder struct {
 	ctx      context.Context
-	acc      *ownerAccess
+	acc      *holdAccess
+	fd       *gitFDOps // the after-walk view's operations: every recheck, close and link read
 	rootPath string
 	runID    string
 	note     func(string, bool)
@@ -179,13 +198,13 @@ func (h *holder) hold(it heldItem, r string) error {
 	defer func() {
 		for _, fd := range []int{parent, dir} {
 			if fd >= 0 {
-				_ = unix.Close(fd)
+				_ = h.fd.closeFD(fd)
 			}
 		}
 	}()
 	dirRel, name := path.Dir(r), path.Base(r)
 	same := func() error {
-		return h.acc.retry(parent, dirRel, 0o500, func() error { return recheck(parent, name, it.ID) })
+		return h.acc.retry(parent, dirRel, 0o500, func() error { return h.recheck(parent, name, it.ID) })
 	}
 	if r != "." {
 		var err error
@@ -207,7 +226,7 @@ func (h *holder) hold(it heldItem, r string) error {
 			return err
 		}
 		var st unix.Stat_t
-		if err := unix.Fstat(dir, &st); err != nil {
+		if err := h.fd.fstat(dir, &st); err != nil {
 			return err
 		}
 		if !sameStat(&st, it.ID) {
@@ -235,11 +254,14 @@ func (h *holder) hold(it heldItem, r string) error {
 			}
 			h.warn(path.Join(r, hr), err)
 		}
+		if h.acc.stopped() {
+			return nil // the remaining HEADs and the item itself are unattempted
+		}
 	}
 	if it.Kind == heldRepoLayout {
 		return nil
 	}
-	return h.rename(parent, dirRel, name, same, func(n string) error { return recheck(parent, n, it.ID) })
+	return h.rename(parent, dirRel, name, it.ID, same, func(n string) error { return h.recheck(parent, n, it.ID) })
 }
 
 // holdHEAD renames the observed HEAD through its pinned parent. Every retry
@@ -250,33 +272,34 @@ func (h *holder) holdHEAD(dir int, r, hr string, observed heldHEAD) error {
 	if err != nil {
 		return fmt.Errorf("open the folder holding it: %w", err)
 	}
-	defer func() { _ = unix.Close(at) }()
+	defer func() { _ = h.fd.closeFD(at) }()
 	name := path.Base(hr)
-	is := func(n string) error { return recheck(at, n, observed.ID) }
-	return h.renameNoting(at, atRel, name, observed.Preexisting, func() error {
+	is := func(n string) error { return h.recheck(at, n, observed.ID) }
+	return h.renameNoting(at, atRel, name, observed.ID, observed.Preexisting, func() error {
 		return h.acc.retry(at, atRel, 0o500, func() error { return is(name) })
 	}, is)
 }
 
 // rename sets aside name in the directory open at dir, found at dirRel, once
-// check accepts what is there, and notes the rename. is checks that the entry
-// under a given name in dir is the one to hold, with no permission retry: it
-// runs before every rename attempt (after an opened-up parent, after a taken
-// name) and, on the held name, after the rename.
-func (h *holder) rename(dir int, dirRel, name string, check func() error, is func(name string) error) error {
-	return h.renameNoting(dir, dirRel, name, false, check, is)
+// check accepts what is there, and notes the rename. id is the entry's
+// recorded identity. is checks that the entry under a given name in dir is
+// the one to hold, with no permission retry: it runs before every rename
+// attempt (after an opened-up parent, after a taken name) and, on the held
+// name, after the rename.
+func (h *holder) rename(dir int, dirRel, name string, id gitEntryID, check func() error, is func(name string) error) error {
+	return h.renameNoting(dir, dirRel, name, id, false, check, is)
 }
 
 // renameNoting is rename; pre makes its note the WARNING for a HEAD that was
-// there before the run.
-func (h *holder) renameNoting(dir int, dirRel, name string, pre bool, check func() error, is func(string) error) error {
+// there before the run. holdAccess makes the attempts (retryRename) and
+// reports each successful one once, through moved.
+func (h *holder) renameNoting(dir int, dirRel, name string, id gitEntryID, pre bool, check func() error, is func(string) error) error {
 	if err := check(); err != nil {
 		return err
 	}
 	r := path.Join(dirRel, name)
-	var to string
-	err := h.acc.retry(dir, dirRel, 0o300, func() (err error) {
-		to, err = renameAside(dir, name, h.runID, func() error {
+	aside := func(attempt exclusiveRename) (string, error) {
+		return h.renameAside(dir, name, h.runID, func() error {
 			if err := h.ctx.Err(); err != nil {
 				return err
 			}
@@ -287,12 +310,16 @@ func (h *holder) renameNoting(dir int, dirRel, name string, pre bool, check func
 				heldGitBeforeRename(r)
 			}
 			return h.ctx.Err()
-		})
-		return err
-	})
-	if err != nil {
-		return err
+		}, attempt)
 	}
+	moved := func(to string) error { return h.noteMove(dirRel, name, to, pre, is) }
+	return h.acc.retryRename(h.ctx, dir, dirRel, name, id, aside, moved, h.note)
+}
+
+// noteMove notes the rename of name, in the directory found at dirRel, to
+// to, and checks that what is there now is the entry to hold.
+func (h *holder) noteMove(dirRel, name, to string, pre bool, is func(string) error) error {
+	r := path.Join(dirRel, name)
 	// Something swapped in between the last check and the rename was renamed
 	// in its place: the note says where it went, and the warning says so.
 	swapped := is(to)
@@ -424,10 +451,10 @@ func mergeHeldDirs(ctx context.Context, items []heldItem) []heldItem {
 // inode and type by fstatat without following it, and a symbolic link's
 // target by readlinkat, since a link recreated with another target can get
 // its old inode number back. A failed lookup returns its error.
-func recheck(dir int, name string, id gitEntryID) error {
+func (h *holder) recheck(dir int, name string, id gitEntryID) error {
 	var st unix.Stat_t
 	name = holdComponent(dir, name)
-	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := h.fd.fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
 	if !sameStat(&st, id) {
@@ -435,7 +462,7 @@ func recheck(dir int, name string, id gitEntryID) error {
 	}
 	if id.Mode&fs.ModeSymlink != 0 {
 		buf := make([]byte, unix.PathMax+1)
-		n, err := unix.Readlinkat(dir, name, buf)
+		n, err := h.fd.readlinkat(dir, name, buf)
 		if err != nil {
 			return err
 		}
@@ -448,15 +475,16 @@ func recheck(dir int, name string, id gitEntryID) error {
 
 // sameStat reports whether st has id's device, inode and type.
 func sameStat(st *unix.Stat_t, id gitEntryID) bool {
-	return uint64(st.Dev) == id.Dev && uint64(st.Ino) == id.Ino && statType(st.Mode) == id.Mode
+	return uint64(st.Dev) == id.Dev && uint64(st.Ino) == id.Ino && statType(uint32(st.Mode)) == id.Mode
 }
 
 // renameAside renames name in dir to name.golem-held-<runID>, or to the first
 // free one of its -2, -3, ... forms (heldNameTries names in all), and returns
-// the name used. Each try is promoteRename's renameat2(RENAME_NOREPLACE), so
-// nothing is ever replaced; only a taken name (EEXIST) moves on to the next.
-// check runs before every try, so each try renames only an entry it accepted.
-func renameAside(dir int, name, runID string, check func() error) (string, error) {
+// the name used. Each try is attempt, an exclusive rename (renameat2 with
+// RENAME_NOREPLACE, renameatx_np with RENAME_EXCL), so nothing is ever
+// replaced; only a taken name (EEXIST) moves on to the next. check runs
+// before every try, so each try renames only an entry it accepted.
+func (h *holder) renameAside(dir int, name, runID string, check func() error, attempt exclusiveRename) (string, error) {
 	held := name + ".golem-held-" + runID
 	for n := 1; n <= heldNameTries; n++ {
 		to := held
@@ -466,7 +494,7 @@ func renameAside(dir int, name, runID string, check func() error) (string, error
 		if err := check(); err != nil {
 			return "", err
 		}
-		err := promoteRename(dir, holdComponent(dir, name), dir, holdComponent(dir, to))
+		err := attempt(dir, holdComponent(dir, name), dir, holdComponent(dir, to))
 		if err == nil {
 			return to, nil
 		}
