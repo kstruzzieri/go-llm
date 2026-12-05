@@ -4,10 +4,12 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +17,24 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// failRootID is a pinned view whose identity lookup of the root fails with
+// err; every other call is the pinned view's own.
+type failRootID struct {
+	*pinRootView
+	root  string
+	err   error
+	calls int
+}
+
+// LookupID fails for the root and counts each such call.
+func (v *failRootID) LookupID(p string) (gitEntryID, error) {
+	if filepath.Clean(p) == v.root {
+		v.calls++
+		return gitEntryID{}, v.err
+	}
+	return v.pinRootView.LookupID(p)
+}
 
 // TestDarwinPinnedReadBoundary: on macOS the workspace walk Seatbelt runs
 // before a spawn collects the post-run check's baseline (#885), and every
@@ -49,7 +69,8 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		runIn(t, root, "mkdir g && echo 'gitdir: ../elsewhere' > g/.git")
+		// A file already at the first held name: the rename must not replace it.
+		runIn(t, root, "mkdir g && echo 'gitdir: ../elsewhere' > g/.git && echo keep > g/.git.golem-held-r")
 		pin, err := pinWorkspace(root)
 		if err != nil {
 			t.Fatal(err)
@@ -101,13 +122,68 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 			{"admin", "fstatat", "config", 1, -1},
 			{"admin", "rename", "*", 0, 0},
 			{"holder", "fstatat", ".git", 1, -1}, // the source recheck
-			{"holder", "rename-to", "*", 1, 1},
-			{"holder", "rename", ".git", 1, 1},
+			{"holder", "rename", ".git", 1, 2},   // one refused by the file at the first name
 			{"baseline", "rename", "*", 0, 0},
 		} {
-			got := r.count(c.phase, c.op, c.name)
-			if got < c.min || c.max >= 0 && got > c.max {
-				t.Errorf("%s: %d %s %q calls, want %d..%d", c.phase, got, c.op, c.name, c.min, c.max)
+			got, all := r.count(c.phase, c.op, c.name), r.attempts(c.phase, c.op, c.name)
+			if got < c.min || c.max >= 0 && all > c.max {
+				t.Errorf("%s: %d %s %q calls (%d attempted), want %d..%d", c.phase, got, c.op, c.name, all, c.min, c.max)
+			}
+		}
+		// The holder rechecks the source, renames it without replacing what is
+		// at the destination, then checks what it moved there.
+		errText := func(err error) string {
+			if err == nil {
+				return "nil"
+			}
+			return err.Error()
+		}
+		var seq []string
+		var dest string
+		for _, o := range r.ops {
+			switch {
+			case o.phase != "holder":
+			case o.op == "fstatat" && o.name == ".git" && o.err == nil && dest == "":
+				seq = append(seq, "source")
+			case o.op == "rename" && o.name == ".git" && o.to == ".git.golem-held-r":
+				seq = append(seq, "rename-taken:"+errText(o.err))
+			case o.op == "rename" && o.name == ".git" && o.err == nil:
+				seq, dest = append(seq, "rename"), o.to
+			case o.op == "fstatat" && dest != "" && o.name == dest && o.err == nil:
+				seq = append(seq, "destination")
+			}
+		}
+		want := []string{"source", "rename-taken:" + unix.EEXIST.Error(), "source", "rename", "destination"}
+		if got := slices.Compact(seq); !slices.Equal(got, want) {
+			t.Errorf("holder sequence %q, want %q", got, want)
+		}
+		if b, err := os.ReadFile(filepath.Join(root, "g/.git.golem-held-r")); err != nil || string(b) != "keep\n" {
+			t.Errorf("the file at the first held name was replaced: %q, %v", b, err)
+		}
+		var rootID unix.Stat_t
+		if err := unix.Lstat(root, &rootID); err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range r.ops {
+			if o.phase == "compare" || o.op == "readdir" || o.op == "closedir" {
+				continue
+			}
+			if o.dev != uint64(rootID.Dev) || o.ino == 0 { //nolint:unconvert // Dev's width differs by architecture
+				t.Errorf("%s %s %q: descriptor %d/%d, want one on the workspace's device", o.phase, o.op, o.name, o.dev, o.ino)
+			}
+			if o.err == nil && (o.op == "openat" || o.op == "dup") && !r.under(o.fdAt) {
+				t.Errorf("%s %s %q returned a descriptor at %q", o.phase, o.op, o.name, o.fdAt)
+			}
+			if o.op == "openat" && (o.flags&(unix.O_NOFOLLOW|unix.O_NOFOLLOW_ANY) == 0 || o.flags&unix.O_CLOEXEC == 0) {
+				t.Errorf("%s openat %q flags %#x, want O_NOFOLLOW or O_NOFOLLOW_ANY, and O_CLOEXEC", o.phase, o.name, o.flags)
+			}
+			if o.op == "fstatat" && o.flags&unix.AT_SYMLINK_NOFOLLOW == 0 {
+				t.Errorf("%s fstatat %q follows a final symbolic link", o.phase, o.name)
+			}
+		}
+		for _, o := range r.ops {
+			if (o.op == "readdir" || o.op == "closedir") && !r.under(o.at) {
+				t.Errorf("%s %s on a stream at %q", o.phase, o.op, o.at)
 			}
 		}
 		for _, phase := range []string{"after", "admin", "holder"} {
@@ -138,6 +214,7 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 		{"outside commondir", "mkdir -p b/objects b/refs && " + validHEADBody + " > b/HEAD && printf '%s\\n' \"$OUT\" > b/commondir", false},
 		{"outside object directory", "mkdir -p b/refs && " + validHEADBody + " > b/HEAD", true},
 	} {
+		c.setup += " && mkdir g && echo 'gitdir: ../x' > g/.git" // held on its own whatever b is
 		t.Run(c.name, func(t *testing.T) {
 			outside := canonGitTempDir(t)
 			runIn(t, outside, "mkdir -p objects refs")
@@ -155,6 +232,9 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 			notes := liveCheck(t, root, before, r)
 			if _, err := os.Lstat(filepath.Join(root, "b/HEAD")); err != nil {
 				t.Errorf("the uncertain layout was held: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(root, "g/.git")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the independent new gitfile was not held (%v): %q", err, notes)
 			}
 			if !slices.ContainsFunc(notes, func(n string) bool { return strings.Contains(n, "could not check b ") }) {
 				t.Errorf("no warning for the uncertain layout: %q", notes)
@@ -175,39 +255,25 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 		// up in its parent.
 		root := canonGitTempDir(t)
 		runIn(t, root, validHEADBody+" > HEAD && mkdir objects refs")
-		walk := func(r *opRecorder) sandboxGitLayout {
-			pin, err := pinWorkspace(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = pin.Close() })
-			v := newPinRootView(pin, root).(*pinRootView)
-			r.wrap(v)
-			after := inspectSandboxWorkspaceAfterPinned(context.Background(), v, pin, testScreen())
-			after.pin = pin
-			return after
+		pin, err := pinWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
 		}
-		dry := &opRecorder{inside: root, phase: "after"}
-		walk(dry)
-		var rootStats int
-		for _, o := range dry.ops {
-			if o.op == "fstat" && o.at == root {
-				rootStats++
-			}
+		defer func() { _ = pin.Close() }()
+		v := &failRootID{pinRootView: newPinRootView(pin, root).(*pinRootView), root: root, err: unix.EIO}
+		r := &opRecorder{inside: root, phase: "after"}
+		r.wrap(v.pinRootView)
+		after := inspectSandboxWorkspaceAfterPinned(context.Background(), v, pin, testScreen())
+		after.pin = pin
+		if v.calls == 0 {
+			t.Fatal("the walk never looked the root's identity up")
 		}
-		if rootStats == 0 {
-			t.Fatalf("no root identity lookup to fail: %+v", dry.ops)
+		if !slices.Contains(after.layoutHEADs, filepath.Join(root, "HEAD")) {
+			t.Errorf("layout HEADs %v, want the root's HEAD recognized first", after.layoutHEADs)
 		}
-		seen := 0
-		r := &opRecorder{inside: root, phase: "after", fail: func(o fdOp) error {
-			if o.op == "fstat" && o.at == root {
-				if seen++; seen == rootStats {
-					return unix.EIO
-				}
-			}
-			return nil
-		}}
-		after := walk(r)
+		if _, ok := after.ids[root]; ok {
+			t.Errorf("the root has an identity: %+v", after.ids[root])
+		}
 		var notes []string
 		reportGitHolds(context.Background(), after, nil, "r", func(line string, _ bool) { notes = append(notes, line) })
 		if len(notes) != 1 || !strings.HasPrefix(notes[0], "WARNING: could not check . for new git metadata ("+unix.EIO.Error()+")") {
@@ -241,7 +307,25 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 			"paths_unix.go":                  {"descendWithOpenat"},
 			"dirread_darwin.go":              {"read", "readFD"},
 		}
-		allowed := map[string]bool{"pinWorkspace": true, "sameWorkspaceRoot": true, "fcntlGetPath": true}
+		// The approved sites, by file, function and call: pin acquisition
+		// and release, the pin's kernel path read when the view is made, the
+		// approved host-root identity check, the descriptor number a recorded
+		// primitive is handed, and the view's own listing.
+		allowed := map[string][]string{
+			"sandbox_postrun_unix.go:pinWorkspace":          {"unix.Open"},
+			"sandbox_postrun_unix.go:sameWorkspaceRoot":     {"unix.Fstat", "unix.Lstat", ".Fd"},
+			"sandbox_postrun_unix.go:closePin":              {".Close"},
+			"sandbox_rootview_darwin.go:fcntlGetPath":       {"unix.FcntlInt"},
+			"sandbox_rootview_darwin.go:newPinRootView":     {".SyscallConn", ".Control"}, // fcntlGetPath on the pin
+			"sandbox_rootview_darwin.go:openRootStringView": {".Close"},
+			"sandbox_rootview_darwin.go:dupPin":             {".SyscallConn", ".Control"}, // fd.dup inside
+			"sandbox_rootview_darwin.go:AdminRoot":          {".SyscallConn", ".Control"}, // fd.pathconf inside
+			"sandbox_rootview_darwin.go:walkDir":            {".ReadDir"},                 // the view's own
+			"sandbox_rename_darwin.go:newHoldAccess":        {".Fd"},                      // handed to fd.dup
+			"sandbox_links_unix.go:readGitHEAD":             {".Fd"},                      // handed to fd.fstat
+			"sandbox_links_unix.go:listDir":                 {".ReadDir"},                 // the view's own
+			"dirread_darwin.go:read":                        {".Fd"},                      // handed to readFD, scanned here
+		}
 		ioNames := map[string]bool{}
 		for _, n := range strings.Fields("Open OpenFile Openat Fstat Fstatat Lstat Stat Access Faccessat Readlink Readlinkat " +
 			"Rename Renameat RenameatxNp Close Dup Dup2 FcntlInt Fpathconf Pathconf Getdirentries Mkdir MkdirAll Mkdirat Unlink " +
@@ -249,11 +333,26 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 			"ReadDir ReadFile WriteFile Create Getattrlist Fgetattrlist Statfs Fstatfs") {
 			ioNames[n] = true
 		}
+		// methods are *os.File's and syscall.RawConn's: called on any receiver,
+		// one reaches the kernel without a recorded primitive.
+		methods := map[string]bool{}
+		for _, n := range strings.Fields("Close Read ReadAt ReadDir Readdir Readdirnames Stat Chmod Chown Chdir Write WriteAt " +
+			"WriteString Seek Sync Truncate Fd SyscallConn Control") {
+			methods[n] = true
+		}
 		fset := token.NewFileSet()
 		for file, funcs := range scan {
 			f, err := parser.ParseFile(fset, file, nil, 0)
 			if err != nil {
 				t.Fatal(err)
+			}
+			imports := map[string]bool{}
+			for _, im := range f.Imports {
+				name := path.Base(strings.Trim(im.Path.Value, `"`))
+				if im.Name != nil {
+					name = im.Name.Name
+				}
+				imports[name] = true
 			}
 			seen := 0
 			for _, d := range f.Decls {
@@ -262,14 +361,22 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 					continue
 				}
 				seen++
+				site := file + ":" + fn.Name.Name
 				ast.Inspect(fn, func(n ast.Node) bool {
 					sel, ok := n.(*ast.SelectorExpr)
 					if !ok {
 						return true
 					}
-					pkg, ok := sel.X.(*ast.Ident)
-					if ok && (pkg.Name == "unix" || pkg.Name == "os" || pkg.Name == "syscall") && ioNames[sel.Sel.Name] && !allowed[fn.Name.Name] {
-						t.Errorf("%s: %s calls %s.%s directly", fset.Position(sel.Pos()), fn.Name.Name, pkg.Name, sel.Sel.Name)
+					call := ""
+					if pkg, ok := sel.X.(*ast.Ident); ok && imports[pkg.Name] {
+						if (pkg.Name == "unix" || pkg.Name == "os" || pkg.Name == "syscall") && ioNames[sel.Sel.Name] {
+							call = pkg.Name + "." + sel.Sel.Name
+						}
+					} else if methods[sel.Sel.Name] {
+						call = "." + sel.Sel.Name
+					}
+					if call != "" && !slices.Contains(allowed[site], call) {
+						t.Errorf("%s: %s calls %s directly", fset.Position(sel.Pos()), fn.Name.Name, call)
 					}
 					return true
 				})
@@ -320,19 +427,38 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 			if !inside && (searches != 0 || len(r.refused) == 0) {
 				t.Errorf("outside: %d searches, refusals %+v; want none and the prefix refusal", searches, r.refused)
 			}
-			// The recorder catches a substituted host operation on the
-			// fixture's path, and does so before the view's own prefix
-			// refusal would.
-			refused := len(r.refused)
-			if err := v.fd.accessat(unix.AT_FDCWD, obj, unix.X_OK, 0); err != unix.EPERM {
-				t.Errorf("host access on %s: %v, want the recorder's block", obj, err)
+			// The recorder catches a host operation on the fixture's path
+			// substituted into ObjectSearch's own search, before it reaches
+			// the kernel. Outside, ObjectSearch issues none before its prefix
+			// refusal; a host call made there is blocked all the same.
+			refused, ops := len(r.refused), len(r.ops)
+			recorded := v.fd.accessat
+			substituted := 0
+			v.fd.accessat = func(_ int, _ string, mode uint32, flags int) error {
+				substituted++
+				return recorded(unix.AT_FDCWD, obj, mode, flags)
 			}
-			if len(r.blocked) != 1 || r.blocked[0].name != obj || len(r.refused) != refused {
-				t.Errorf("blocked %+v, refusals %d (were %d)", r.blocked, len(r.refused), refused)
+			ok, err := v.ObjectSearch(obj, nil)
+			v.fd.accessat = recorded
+			if inside {
+				if substituted == 0 || ok || !errors.Is(err, unix.EPERM) {
+					t.Errorf("substituted search: %d host calls, %v, %v; want the recorder's block", substituted, ok, err)
+				}
+			} else {
+				if substituted != 0 || len(r.ops) != ops || len(r.refused) != refused+1 {
+					t.Errorf("outside: %d host calls, %d calls, refusals %+v; want only the prefix refusal", substituted, len(r.ops)-ops, r.refused)
+				}
+				if err := v.fd.accessat(unix.AT_FDCWD, obj, unix.X_OK, 0); err != unix.EPERM {
+					t.Errorf("host access on %s: %v, want the recorder's block", obj, err)
+				}
 			}
-			_, _ = v.ObjectSearch(obj, nil)
-			if !inside && len(r.refused) != refused+1 {
-				t.Errorf("the prefix refusal did not follow the blocked host call: refusals %+v", r.refused)
+			if len(r.blocked) != 1 || r.blocked[0].name != obj || r.blocked[0].op != "accessat" {
+				t.Errorf("blocked %+v, want the one host access on %s", r.blocked, obj)
+			}
+			for _, o := range r.ops[ops:] {
+				if o.name == obj {
+					t.Errorf("the host access reached the kernel: %+v", o)
+				}
 			}
 		})
 	}

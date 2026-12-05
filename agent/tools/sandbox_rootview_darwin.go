@@ -366,18 +366,20 @@ func (v *pinRootView) AdminRoot(base string) (bool, error) {
 // that differs from them only by case, or in a non-ASCII name, may still name
 // the workspace on a volume that folds names, which the root volume's rule
 // cannot settle for its ancestors: it is reported as unestablished, as is a
-// ".." among the root's own components; one that differs otherwise is
-// outside. Both are refused before any lookup. The rest of p is resolved from
-// the pin one directory at a time with the kernel's search check at each,
-// never following a symbolic link; ".." returns to the directory before it,
-// after the one it leaves is checked, and may not leave the root. A missing,
-// unsearchable or non-directory component is a negative answer, as Git's
-// access(2) gives; the override itself may be a file Git can execute.
+// ".." among the root's own components; one shorter than a spelling, or that
+// differs otherwise, is outside. Both are refused before any lookup. The rest
+// of p is resolved from the pin one directory at a time with the kernel's
+// search check at each, never following a symbolic link; ".." returns to the
+// directory before it, after the one it leaves is checked, and may not leave
+// the root. A missing, unsearchable or non-directory component is a negative
+// answer, as Git's access(2) gives; the override itself may be a file Git can
+// execute, unless a trailing "/" or "/." asks for a directory.
 func (v *pinRootView) ObjectSearch(p string, _ *ownerAccess) (bool, error) {
 	if p == "" {
 		return false, nil
 	}
 	comps := pathComps(p)
+	dirOnly := strings.HasSuffix(p, "/") || strings.HasSuffix(p, "/.")
 	if !filepath.IsAbs(p) {
 		return false, v.refuse(p, errObjectsAmbiguous)
 	}
@@ -428,8 +430,8 @@ func (v *pinRootView) ObjectSearch(p string, _ *ownerAccess) (bool, error) {
 			return false, errObjectsSymlink
 		case unix.S_IFDIR:
 		default:
-			if i < len(rest)-1 {
-				return false, nil // a lookup through it fails: ENOTDIR
+			if i < len(rest)-1 || dirOnly {
+				return false, nil // a lookup through it, or asking for a directory, fails: ENOTDIR
 			}
 			return searchAnswer(v.fd.accessat(top, name, unix.X_OK, unix.AT_SYMLINK_NOFOLLOW))
 		}
@@ -452,11 +454,11 @@ func (v *pinRootView) ObjectSearch(p string, _ *ownerAccess) (bool, error) {
 // underSpelling is comps below the root spelling s, or the refusal:
 // errObjectsAmbiguous or errObjectsOutside (see ObjectSearch).
 func underSpelling(s, comps []string) ([]string, error) {
-	if slices.Contains(comps[:min(len(s), len(comps))], "..") {
-		return nil, errObjectsAmbiguous
-	}
 	if len(comps) < len(s) {
 		return nil, errObjectsOutside // an ancestor of the root, however spelled
+	}
+	if slices.Contains(comps[:len(s)], "..") {
+		return nil, errObjectsAmbiguous
 	}
 	unsure := false
 	for i, want := range s {

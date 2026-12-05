@@ -419,7 +419,7 @@ func (l *sandboxGitLayout) noteAdministrativeRoot(base string) {
 	if err != nil {
 		l.adminUnknown = inspectionReason(err)
 		if l.afterWalk {
-			l.inspectionError(l.root, l.root, err)
+			l.unlist(l.root, err) // even ENOENT: the root itself is there
 		}
 		return
 	}
