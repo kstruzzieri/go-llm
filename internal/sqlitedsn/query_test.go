@@ -19,17 +19,19 @@ var ragOptions = Options{Form: Lexical, Policy: ReadWrite, Busy: 5 * time.Second
 var snapshotOptions = Options{Form: Preserving, Policy: Snapshot}
 
 // buildQuery runs the query steps in the resolver's order (#891, spec §5.2
-// steps 4 and 7): read and validate every field, apply the input rules, apply
-// the policy's edits, render, then check the final query.
+// steps 4 and 7): read and validate every field, apply the input rules (which
+// count the caller's busy_timeout setters), apply the policy's edits, render,
+// then check the final query.
 func buildQuery(rawQuery string, opts Options) ([]queryField, string, error) {
 	fields, err := readQuery(rawQuery)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := applyInputRules(fields, opts.Policy); err != nil {
+	setters, err := applyInputRules(fields, opts.Policy)
+	if err != nil {
 		return nil, "", err
 	}
-	if fields, err = applyPolicy(fields, opts); err != nil {
+	if fields, err = applyPolicy(fields, opts, setters); err != nil {
 		return nil, "", err
 	}
 	final := renderQuery(fields)
@@ -166,7 +168,7 @@ func TestInputRules(t *testing.T) {
 			t.Fatalf("readQuery(%q): %v", tc.query, err)
 		}
 		for _, p := range tc.policies {
-			err := applyInputRules(fields, p)
+			_, err := applyInputRules(fields, p)
 			switch {
 			case tc.reason == "" && err != nil:
 				t.Errorf("applyInputRules(%q, %v): %v; want accepted", tc.query, p, err)

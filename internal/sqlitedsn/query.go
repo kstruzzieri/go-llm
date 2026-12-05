@@ -60,47 +60,48 @@ func readQuery(rawQuery string) ([]queryField, error) {
 // applyInputRules applies the rules every policy shares (#891, spec §6.3): no
 // vfs field, at most one mode field, a mode of exactly ro, rw, rwc or memory,
 // and no _pragma under Snapshot (modernc runs _pragma values as SQL, so an
-// ATTACH would bypass mode=ro). cache values are not checked. Snapshot applies
-// these even to fields it then replaces.
-//
-// The busy_timeout rule for _pragma fields under ReadWrite (spec §7) is not
-// in place yet: every ReadWrite _pragma passes here.
-func applyInputRules(fields []queryField, p Policy) error {
+// ATTACH would bypass mode=ro). Under ReadWrite, _pragma fields follow the
+// busy_timeout rule (spec §7, classifyBusyPragmas), and the number of caller
+// setters it finds, 0 or 1, is returned for applyPolicy. cache values are not
+// checked. Snapshot applies these even to fields it then replaces.
+func applyInputRules(fields []queryField, p Policy) (setters int, err error) {
 	modes := 0
 	for _, f := range fields {
 		switch f.key {
 		case "vfs":
-			return fmt.Errorf("query field %q selects a VFS; the opened file could not be predicted", f.raw)
+			return 0, fmt.Errorf("query field %q selects a VFS; the opened file could not be predicted", f.raw)
 		case "mode":
 			if modes++; modes > 1 {
-				return fmt.Errorf("query repeats mode (%q); give it once", f.raw)
+				return 0, fmt.Errorf("query repeats mode (%q); give it once", f.raw)
 			}
 			switch f.value {
 			case "ro", "rw", "rwc", "memory":
 			default:
-				return fmt.Errorf("query field %q: mode must be exactly ro, rw, rwc or memory", f.raw)
+				return 0, fmt.Errorf("query field %q: mode must be exactly ro, rw, rwc or memory", f.raw)
 			}
 		case "_pragma":
 			if p == Snapshot {
-				return fmt.Errorf("query field %q: a read-only snapshot refuses _pragma, which modernc runs as SQL", f.raw)
+				return 0, fmt.Errorf("query field %q: a read-only snapshot refuses _pragma, which modernc runs as SQL", f.raw)
 			}
 		}
 	}
-	return nil
+	if p == ReadWrite {
+		return classifyBusyPragmas(fields)
+	}
+	return 0, nil
 }
 
 // applyPolicy applies the policy's edits in one pass and appends go-llm's
-// fields in rendering order (#891, spec §5.5, §6.3). ReadWrite: a Busy above
-// zero generates _pragma=busy_timeout(<ms>); a non-empty TxLock drops every
-// _txlock field (modernc reads only the first) and forces _txlock=<TxLock>.
-// Snapshot drops every mode, immutable and cache field and forces mode=ro,
-// immutable=1, cache=private. No other field is added, dropped or reordered.
-// Busy or TxLock with Snapshot, a TxLock outside go-llm's lowercase
-// vocabulary, and an unknown policy are refused.
-//
-// The generated timeout does not yet yield to a caller's own busy_timeout
-// setter: that waits on the spec §7 rule, which decides what a setter is.
-func applyPolicy(fields []queryField, opts Options) ([]queryField, error) {
+// fields in rendering order (#891, spec §5.5, §6.3). setters is the count
+// applyInputRules returned for the same fields. ReadWrite: a Busy above zero
+// generates _pragma=busy_timeout(<ms>) unless the caller has a setter, whose
+// value then wins; a non-empty TxLock drops every _txlock field (modernc reads
+// only the first) and forces _txlock=<TxLock>. Snapshot drops every mode,
+// immutable and cache field and forces mode=ro, immutable=1, cache=private.
+// No other field is added, dropped or reordered. Busy or TxLock with
+// Snapshot, a TxLock outside go-llm's lowercase vocabulary, and an unknown
+// policy are refused.
+func applyPolicy(fields []queryField, opts Options, setters int) ([]queryField, error) {
 	switch opts.TxLock {
 	case "", "deferred", "immediate", "exclusive":
 	default:
@@ -110,7 +111,7 @@ func applyPolicy(fields []queryField, opts Options) ([]queryField, error) {
 	var add []queryField
 	switch opts.Policy {
 	case ReadWrite:
-		if opts.Busy > 0 {
+		if opts.Busy > 0 && setters == 0 {
 			add = append(add, generatedField("_pragma", fmt.Sprintf("busy_timeout(%d)", opts.Busy.Milliseconds())))
 		}
 		if opts.TxLock != "" {
