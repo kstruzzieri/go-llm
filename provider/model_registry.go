@@ -940,7 +940,8 @@ func (r *ModelRegistry) ensureToolCallResolvedIndexed(ctx context.Context, profi
 }
 
 // LookupAny returns merged profiles for an unqualified model name across
-// all providers that advertise it. Returns one ModelProfile per provider.
+// all providers that advertise it. Returns one ModelProfile per provider. A
+// refused redirect stops the lookup even if another provider returned a match.
 func (r *ModelRegistry) LookupAny(ctx context.Context, model string) ([]*ModelProfile, error) {
 	providers, err := r.providers.ProvidersForModel(model)
 	if err != nil {
@@ -954,6 +955,9 @@ func (r *ModelRegistry) LookupAny(ctx context.Context, model string) ([]*ModelPr
 		key := ModelKey{Provider: p.Name(), Model: model}
 		profile, lookupErr := r.Lookup(ctx, key)
 		if lookupErr != nil {
+			if errors.Is(lookupErr, ErrRedirectRefused) {
+				return nil, lookupErr
+			}
 			// The model is not found only if every provider said so: one
 			// unreachable provider is the error to report (#856).
 			if firstErr == nil || (errors.Is(firstErr, ErrModelNotFound) && !errors.Is(lookupErr, ErrModelNotFound)) {
@@ -973,7 +977,7 @@ func (r *ModelRegistry) LookupAny(ctx context.Context, model string) ([]*ModelPr
 
 // All returns merged profiles for every model across every registered
 // provider. Individual lookup errors are skipped to provide best-effort
-// results, but if ALL providers fail, an error is returned.
+// results, but a refused redirect or a failure of every provider returns an error.
 func (r *ModelRegistry) All(ctx context.Context) ([]*ModelProfile, error) {
 	allProviders := r.providers.All()
 	if len(allProviders) == 0 {
@@ -992,6 +996,9 @@ func (r *ModelRegistry) All(ctx context.Context) ([]*ModelProfile, error) {
 			continue
 		}
 		models, err := p.Models(pctx)
+		if errors.Is(err, ErrRedirectRefused) {
+			return nil, err
+		}
 		if err != nil {
 			providerErrors++
 			continue
@@ -999,6 +1006,9 @@ func (r *ModelRegistry) All(ctx context.Context) ([]*ModelProfile, error) {
 		for _, mi := range models {
 			key := ModelKey{Provider: p.Name(), Model: mi.Name}
 			profile, err := r.Lookup(ctx, key)
+			if errors.Is(err, ErrRedirectRefused) {
+				return nil, err
+			}
 			if err != nil {
 				continue
 			}
@@ -1090,6 +1100,9 @@ func (r *ModelRegistry) recommendSourceProfiles(ctx context.Context, providerNam
 	profiles := make([]*ModelProfile, 0, len(models))
 	for _, mi := range models {
 		profile, lookupErr := r.Lookup(ctx, ModelKey{Provider: providerName, Model: mi.Name})
+		if errors.Is(lookupErr, ErrRedirectRefused) {
+			return nil, lookupErr
+		}
 		if lookupErr != nil {
 			continue
 		}
@@ -1433,8 +1446,12 @@ func (r *ModelRegistry) queryRuntime(ctx context.Context, key ModelKey) (*ModelI
 
 	models, err := p.Models(ctx)
 	if err != nil {
-		if direct != nil {
-			if detail, detailErr := direct.ModelInfo(ctx, key.Model); detailErr == nil {
+		if direct != nil && !errors.Is(err, ErrRedirectRefused) {
+			detail, detailErr := direct.ModelInfo(ctx, key.Model)
+			if errors.Is(detailErr, ErrRedirectRefused) {
+				return nil, detailErr
+			}
+			if detailErr == nil {
 				return detail, nil
 			}
 		}

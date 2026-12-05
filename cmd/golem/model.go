@@ -161,9 +161,15 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 	if err != nil {
 		return preparedModel{plan: in.plan, warnings: warnings, outcomes: outcomes}, err
 	}
-	thinkOpts, ignored := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
-	ceiling := resolveInputCeiling(ctx, in.models, in.plan.chain, in.plan.useCase,
+	thinkOpts, ignored, err := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
+	if err != nil {
+		return preparedModel{}, err
+	}
+	ceiling, err := resolveInputCeiling(ctx, in.models, in.plan.chain, in.plan.useCase,
 		in.inputCeiling, in.outputReserve, in.resolver != nil)
+	if err != nil {
+		return preparedModel{}, err
+	}
 	budget := agent.Budget{InputCeiling: ceiling.ceiling, OutputReserve: in.outputReserve}
 	if in.pressureWarn > 0 {
 		// The agent package owns the band layout (single source of truth for
@@ -414,7 +420,7 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 	if errors.As(err, &denied) {
 		return lead + escapedFailureLine(err) + "\n"
 	}
-	if errors.Is(err, provider.ErrDestinationDenied) { // after the typed denial: a refused redirect
+	if errors.Is(err, provider.ErrRedirectRefused) {
 		return lead + redirectRefusedText + "\n"
 	}
 	return lead + runFailureMessage("", err) + "\n"

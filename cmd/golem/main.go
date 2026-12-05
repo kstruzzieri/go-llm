@@ -865,7 +865,7 @@ func main() {
 		if code, ok := auditExitCode(err); ok {
 			os.Exit(code)
 		}
-		// runIndex/runOneShot already rendered their own output; just exit non-zero.
+		// A command that rendered its own failure only needs the exit status.
 		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
@@ -887,6 +887,10 @@ func printsFailureLine(err error) bool {
 		return statusErr.diagnostic != ""
 	}
 	if _, ok := auditExitCode(err); ok {
+		return false
+	}
+	var cancelled *reportedModelsCancellation
+	if errors.As(err, &cancelled) {
 		return false
 	}
 	return !errors.Is(err, errIndexFailed) && !errors.Is(err, errOneShotFailed) && !errors.Is(err, errAgentflowTaskFailed) && !errors.Is(err, errSourceFailed)
@@ -936,18 +940,17 @@ func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) stri
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
 		return golemLine(escapedFailureLine(err)) + "\n"
 	}
-	// After the denial: a denied listing keeps its escaped one-line form.
+	if errors.Is(err, provider.ErrRedirectRefused) {
+		return golemLine(redirectRefusedText) + "\n"
+	}
 	if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
 		return golemLine(failed.line()) + "\n"
-	}
-	if errors.Is(err, provider.ErrDestinationDenied) { // after the typed denial: a refused redirect
-		return golemLine(redirectRefusedText) + "\n"
 	}
 	return golemLine(runFailureMessage("", err)) + "\n"
 }
 
 // redirectRefusedText is the human text of a refused redirect. The guard
-// wraps only provider.ErrDestinationDenied, inside the *url.Error net/http
+// returns provider.ErrRedirectRefused inside the *url.Error net/http
 // builds from the server's Location header, so the error's text is the
 // server's and no configured name is typed beside it (#857 X1).
 const redirectRefusedText = "a model server answered with a redirect, which golem does not follow; check that the provider's base_url is the address the server serves"
@@ -1848,7 +1851,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			}
 			// Same constant the dispatch caller below routes with, so the
 			// child's ceiling and the child's route can never disagree.
-			childCeiling = resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil).ceiling
+			limit, err := resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil)
+			if err != nil {
+				reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, err)
+				return err
+			}
+			childCeiling = limit.ceiling
 		}
 		dispatchNotice = newFeedbackNotifier(func(line string) {
 			_, _ = fmt.Fprintln(stderr, line)

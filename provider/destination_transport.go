@@ -220,7 +220,7 @@ func GuardHTTPClient(gate *DestinationGate, dest Destination, base *http.Client)
 		// Refuse every redirect before the follow-up request is issued;
 		// the target — foreign or same-origin — receives zero requests.
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return fmt.Errorf("%w: redirect refused by destination guard", ErrDestinationDenied)
+			return ErrRedirectRefused
 		},
 	}, nil
 }

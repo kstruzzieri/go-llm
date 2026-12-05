@@ -525,7 +525,7 @@ func TestModelsJSONFailureFatalLineSafe(t *testing.T) {
 
 // TestRedirectOnFirstListingFatalLineSafe: a model server that answers the
 // first listing with a redirect is refused by the destination guard, which
-// wraps only provider.ErrDestinationDenied inside the *url.Error net/http
+// returns provider.ErrRedirectRefused inside the *url.Error net/http
 // builds from the server's Location header. main's final line, in golem
 // models text and -json modes and at an ordinary startup, is a fixed sentence
 // that repeats nothing the server sent; the exit code and empty stdout are
@@ -593,7 +593,7 @@ func TestRedirectOnFirstListingFatalLineSafe(t *testing.T) {
 func TestRedirectRefusalWritersFixedSentence(t *testing.T) {
 	const marker = "LOCATION-MARKER-X1"
 	redirect := fmt.Errorf("bootstrap providers: %w", &url.Error{Op: "Get", URL: "http://x/" + marker,
-		Err: fmt.Errorf("%w: redirect refused by destination guard", provider.ErrDestinationDenied)})
+		Err: provider.ErrRedirectRefused})
 	typed := fmt.Errorf("refresh: %w", &provider.DestinationDeniedError{Provider: "b", Purpose: "model_refresh"})
 	for _, tc := range []struct {
 		err        error

@@ -1185,8 +1185,8 @@ func TestMixedProducersSplit(t *testing.T) {
 	}
 
 	// The producers decide where golem does: typed, beside today's text.
-	_, ignored := resolveThinkOptions(context.Background(), &thinkFakeReg{byKey: map[provider.ModelKey]provider.ThinkMode{{Provider: "p", Model: "m"}: provider.ThinkNone}}, []string{"p/m"}, "on")
-	if ignored == nil || ignored.model != "p/m" || ignored.notice() != "think: model p/m does not support thinking; -think ignored" {
+	_, ignored, err := resolveThinkOptions(context.Background(), &thinkFakeReg{byKey: map[provider.ModelKey]provider.ThinkMode{{Provider: "p", Model: "m"}: provider.ThinkNone}}, []string{"p/m"}, "on")
+	if err != nil || ignored == nil || ignored.model != "p/m" || ignored.notice() != "think: model p/m does not support thinking; -think ignored" {
 		t.Errorf("think ignore = %+v", ignored)
 	}
 	if line, disabled := agentMemoryNotice(true, false); line != "agent memory: enabled" || !disabled {

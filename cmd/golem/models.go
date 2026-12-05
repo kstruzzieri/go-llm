@@ -30,6 +30,12 @@ type modelsRegistry interface {
 	ExplainToolCall(ctx context.Context, key provider.ModelKey) (provider.ToolCallExplanation, error)
 }
 
+// reportedModelsCancellation preserves the context error after runModels has
+// printed its cancellation line.
+type reportedModelsCancellation struct{ error }
+
+func (e *reportedModelsCancellation) Unwrap() error { return e.error }
+
 // runModels is the `golem models` entry point: resolve the agent chain and
 // print each entry's capabilities + tool_call provenance, after checking the
 // chain's entries with -probe-all (unforced) or -reprobe (forced). It runs
@@ -41,7 +47,7 @@ func runModels(ctx context.Context, args []string, out, errOut io.Writer) error 
 	err := runModelsCommand(ctx, args, out, errOut)
 	if cancelled := ctx.Err(); cancelled != nil && (err == nil || errors.Is(err, cancelled)) {
 		_, _ = fmt.Fprintln(errOut, "cancelled")
-		return cancelled
+		return &reportedModelsCancellation{cancelled}
 	}
 	return err
 }
@@ -309,17 +315,19 @@ func runModelsWith(
 
 		// Lookup first so a connectivity/config failure renders the same
 		// bounded detail the startup check uses, rather than a bare zero row.
-		if _, lerr := reg.Lookup(ctx, key); lerr != nil {
-			if err := ctx.Err(); err != nil {
-				return err // cancelled: not a connectivity failure, and no entry after it is read
+		var exp provider.ToolCallExplanation
+		_, err := reg.Lookup(ctx, key)
+		if err == nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
 			}
-			_, _ = fmt.Fprintln(out, modelsFailedRow(lookupOutcome(entry, resolveEndpoint, lerr)))
-			continue
+			exp, err = reg.ExplainToolCall(ctx, key)
 		}
-
-		exp, err := reg.ExplainToolCall(ctx, key)
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
+		}
+		if errors.Is(err, provider.ErrRedirectRefused) {
+			return provider.ErrRedirectRefused
 		}
 		if err != nil {
 			_, _ = fmt.Fprintln(out, modelsFailedRow(lookupOutcome(entry, resolveEndpoint, err)))
