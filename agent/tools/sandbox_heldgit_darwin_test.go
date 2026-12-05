@@ -283,6 +283,14 @@ func (r *opRecorder) wrap(v *pinRootView) {
 		r.refused = append(r.refused, fdOp{phase: r.phase, op: "refused", name: p, err: err})
 		f.refused(p, err)
 	}
+	a := v.acl
+	v.acl.read = func(fd int) (acl rawACL, err error) {
+		err = r.call(fdOp{op: "readACL"}, fd, func() error { acl, err = a.read(fd); return err }, nil)
+		return acl, err
+	}
+	v.acl.set = func(p *preparedACL, fd int) error {
+		return r.call(fdOp{op: "setACL"}, fd, func() error { return a.set(p, fd) }, nil)
+	}
 	d := v.dir
 	v.dir.fdopendir = func(fd int) (dir uintptr, err error) {
 		o := fdOp{op: "fdopendir"}

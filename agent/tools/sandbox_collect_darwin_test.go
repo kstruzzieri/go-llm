@@ -306,6 +306,9 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 			"sandbox_links_unix.go":          {"*"},
 			"paths_unix.go":                  {"descendWithOpenat"},
 			"dirread_darwin.go":              {"read", "readFD"},
+			// the ACL decisions are pure; readACL and the setter are the
+			// recorded primitives themselves (aclFDOps)
+			"sandbox_acl_darwin.go": {"decodeACL", "check", "preflight", "withAllow", "sameACL", "deniesDelete", "admitUserUUID"},
 		}
 		// The approved sites, by file, function and call: pin acquisition
 		// and release, the pin's kernel path read when the view is made, the
@@ -462,4 +465,107 @@ func TestDarwinPinnedReadBoundary(t *testing.T) {
 			}
 		})
 	}
+	// The ACL read, the native setter and the identity check go through the
+	// view on fixture descriptors (§5.2), and never reach a descriptor
+	// outside the workspace.
+	t.Run("acl-primitives", func(t *testing.T) {
+		root := canonGitTempDir(t)
+		writeGitFixture(t, root)
+		pin, err := pinWorkspace(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pin.Close() }()
+		var rootSt unix.Stat_t
+		if err := unix.Fstat(int(pin.Fd()), &rootSt); err != nil {
+			t.Fatal(err)
+		}
+		v := newPinRootView(pin, root).(*pinRootView)
+		r := &opRecorder{inside: root, phase: "hold"}
+		r.wrap(v)
+		me, err := checkedUserUUID(uint32(os.Geteuid()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct {
+			name  string
+			flags int
+		}{
+			{".git", workspaceSearchFlags | unix.O_NOFOLLOW | unix.O_CLOEXEC},
+			{".git/HEAD", unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOFOLLOW | unix.O_CLOEXEC},
+		} {
+			fd, err := v.fd.openat(int(pin.Fd()), c.name, c.flags, 0)
+			if err != nil {
+				t.Fatalf("open %s: %v", c.name, err)
+			}
+			var st unix.Stat_t
+			if err := v.fd.fstat(fd, &st); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := v.acl.read(fd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exp, err := saved.withAllow(me, rightDelete)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []rawACL{exp, saved} {
+				p, err := prepareACL(want)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = v.acl.set(p, fd)
+				p.free()
+				if err != nil {
+					t.Fatalf("%s: set: %v", c.name, err)
+				}
+				if got, err := v.acl.read(fd); err != nil || !got.sameACL(want) {
+					t.Fatalf("%s: installed %x, %v; want %x", c.name, got, err, want)
+				}
+			}
+			_ = v.fd.closeFD(fd)
+		}
+		if n := r.count("hold", "readACL", "*"); n != 6 {
+			t.Errorf("%d recorded ACL reads, want 6", n)
+		}
+		if n := r.count("hold", "setACL", "*"); n != 4 {
+			t.Errorf("%d recorded ACL setters, want 4", n)
+		}
+		if n := r.count("hold", "fstat", "*"); n != 2 {
+			t.Errorf("%d recorded identity checks, want 2", n)
+		}
+		for _, o := range r.ops {
+			if o.dev != uint64(rootSt.Dev) || o.ino == 0 || !r.under(o.at) { //nolint:unconvert // Dev's width differs by architecture
+				t.Errorf("%s on %q (dev %d ino %d), want a fixture descriptor", o.op, o.at, o.dev, o.ino)
+			}
+		}
+		outside := filepath.Dir(root)
+		ofd, err := unix.Open(outside, workspaceSearchFlags|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unix.Close(ofd) }()
+		before, err := readACL(ofd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.acl.read(ofd); !errors.Is(err, unix.EPERM) {
+			t.Errorf("ACL read outside: %v, want the recorder's block", err)
+		}
+		p, err := prepareACL(before) // the same ACL: harmless if the block failed
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v.acl.set(p, ofd); !errors.Is(err, unix.EPERM) {
+			t.Errorf("ACL setter outside: %v, want the recorder's block", err)
+		}
+		p.free()
+		if len(r.blocked) != 2 || r.blocked[0].op != "readACL" || r.blocked[1].op != "setACL" {
+			t.Errorf("blocked %+v, want the outside read and setter", r.blocked)
+		}
+		if after, err := readACL(ofd); err != nil || !after.sameACL(before) {
+			t.Errorf("outside ACL %x, %v; want unchanged %x", after, err, before)
+		}
+	})
 }

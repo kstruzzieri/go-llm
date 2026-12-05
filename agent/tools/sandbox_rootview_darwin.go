@@ -51,7 +51,8 @@ type pinRootView struct {
 	pin  *os.File
 	root string
 	fd   gitFDOps
-	dir  dirSys // the listing's own reads; its duplicate and close go through fd
+	dir  dirSys   // the listing's own reads; its duplicate and close go through fd
+	acl  aclFDOps // the holder's ACL read and setter, on descriptors the view opened
 	// spellings are the root's proven absolute spellings, by component: the
 	// admitted one and the kernel's own path for the pin, read twice alike
 	// when the view was made (ObjectSearch).
@@ -60,7 +61,7 @@ type pinRootView struct {
 
 // newPinRootView is the view that reads root, spelled as root, through pin.
 func newPinRootView(pin *os.File, root string) sandboxRootView {
-	v := &pinRootView{pin: pin, root: root, fd: pathFDOps, dir: sysDir}
+	v := &pinRootView{pin: pin, root: root, fd: pathFDOps, dir: sysDir, acl: sysACL}
 	v.dir.dup = func(fd int) (int, error) { return v.fd.dup(fd) }
 	v.dir.closeFD = func(fd int) error { return v.fd.closeFD(fd) }
 	v.fd.list = func(f *os.File, emit func(string, uint8)) error { return v.dir.read(f, emit) }
