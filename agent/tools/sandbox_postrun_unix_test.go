@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -148,4 +149,24 @@ func TestPostRunExclusiveCollision(t *testing.T) {
 			t.Errorf("workspace holds %v, want only .git (no fallback)", names)
 		}
 	})
+}
+
+// heldNote spells holdGitMachinery's note for a rename from one
+// root-relative path to another.
+func heldNote(from, to string) string {
+	return "held back new git metadata: " + from + " → " + to + " (rename it back to restore)"
+}
+
+// heldRunIDPattern finds the run id in a hold note's new name.
+var heldRunIDPattern = regexp.MustCompile(`\.golem-held-([^ ]*) \(`)
+
+// heldRunID returns the run id note names, failing the test unless it is
+// eight lowercase hex digits.
+func heldRunID(t *testing.T, note string) string {
+	t.Helper()
+	m := heldRunIDPattern.FindStringSubmatch(note)
+	if m == nil || !regexp.MustCompile(`^[0-9a-f]{8}$`).MatchString(m[1]) {
+		t.Fatalf("no hex run id in %q", note)
+	}
+	return m[1]
 }

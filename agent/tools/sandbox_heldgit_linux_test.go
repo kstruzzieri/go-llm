@@ -153,12 +153,6 @@ func (p fakeProbe) xfsGeometryFlags() (uint32, error) {
 // close does nothing.
 func (fakeProbe) close() {}
 
-// heldNote spells holdGitMachinery's note for a rename from one
-// root-relative path to another.
-func heldNote(from, to string) string {
-	return "held back new git metadata: " + from + " → " + to + " (rename it back to restore)"
-}
-
 // preHEADWarn spells holdGitMachinery's warning for a HEAD that was there
 // before the run, renamed from one root-relative path to another because the
 // command made its folder a repository.
