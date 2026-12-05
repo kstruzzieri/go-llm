@@ -323,10 +323,14 @@ func TestDSNBusyTimeoutForms(t *testing.T) {
 // The DSN the store passed to sql.Open carries exactly one timeout field,
 // and a replacement connection reports 250 ms. Both are needed: modernc runs
 // either of two setters first, so a DSN carrying both can still report 250,
-// and a DSN that lost the caller's setter reports 5000. Mutations: add the
-// default beside the setter; append a second setter just before sql.Open.
+// and a DSN that lost the caller's setter reports 5000. The opened DSN has
+// two fields (the setter and _txlock); under urlmaxqueryparams=3 modernc's
+// own parse accepts two and refuses a third, so a field added at the
+// sql.Open call itself, after s.dsn is recorded, fails the open. Mutations:
+// add the default beside the setter; append a second setter to dsn, or to
+// the sql.Open argument.
 func TestDSNCallerBusyTimeoutWins(t *testing.T) {
-	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
 	dir := t.TempDir()
 	seedMarkerDB(t, filepath.Join(dir, "x.db"), "x")
 	t.Chdir(dir)
@@ -349,8 +353,10 @@ func TestDSNCallerBusyTimeoutWins(t *testing.T) {
 // two fields, so the open is accepted and the DSN the store opened carries
 // one _txlock. On a replacement connection a normal read-write BeginTx then
 // takes the write lock at once: a separate writer is refused before the
-// transaction writes anything. Mutations: count the original fields; check
-// the query after adding the timeout but before collapsing _txlock.
+// transaction writes anything. The same limit makes modernc refuse a third
+// field added at the sql.Open call. Mutations: count the original fields;
+// check the query after adding the timeout but before collapsing _txlock;
+// append a field to the sql.Open argument.
 func TestDSNCountsOnlyTheFinalQuery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.db")
 	seedMarkerDB(t, path, "x")

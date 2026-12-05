@@ -213,9 +213,11 @@ func TestDSNChecksMainFile(t *testing.T) {
 // the other template's mode. The DSN the store passed to sql.Open keeps %20.
 // The database is absent at the start so SQLite creates it with the
 // template's mode, set and checked despite the umask; its marker, written
-// through the store, reads back through an independent URI.
+// through the store, reads back through an independent URI. The opened DSN
+// has three fields (modeof, the timeout, _txlock): urlmaxqueryparams=4 opens
+// it and makes modernc refuse a fourth added at the sql.Open call.
 func TestDSNKeepsUntouchedFieldBytes(t *testing.T) {
-	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	t.Setenv("GODEBUG", "urlmaxqueryparams=4")
 	dir := physicalDir(t, t.TempDir())
 	t.Chdir(dir)
 	for name, mode := range map[string]fs.FileMode{"private template": 0o600, "private+template": 0o640} {
