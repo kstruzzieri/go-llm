@@ -887,6 +887,46 @@ func TestFinalLayoutLookupErrors(t *testing.T) {
 	}
 }
 
+// TestGitRootRecheckAttribution checks that a failed recheck of the workspace
+// root is reported at the root itself, never at its parent, while a nested
+// failure still names the directory that holds it (call 21).
+func TestGitRootRecheckAttribution(t *testing.T) {
+	base := canonGitTempDir(t)
+	runIn(t, base, "touch file && mkdir ws && touch ws/file")
+	for _, c := range []struct {
+		name, root, entry, wantRel, wantWhy string
+	}{
+		// A regular file in the middle of the root's path fails the lookup.
+		{"regular-intermediate", filepath.Join(base, "file", "ws"), "", ".", unix.ENOTDIR.Error()},
+		// A regular file where the root directory should be.
+		{"regular-root", filepath.Join(base, "file"), "", ".", errSandboxWorkspaceChanged.Error()},
+		// Control: a bad entry below the root records its own parent.
+		{"nested", filepath.Join(base, "ws"), "file/child", "file", unix.ENOTDIR.Error()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := filepath.Clean(filepath.Join(c.root, c.entry))
+			l := sandboxGitLayout{root: c.root, afterWalk: true, collect: true, ids: map[string]gitEntryID{}, gitDirs: []string{p}}
+			l.finish(context.Background())
+			if len(l.unlisted) != 1 {
+				t.Fatalf("unlisted %v, want one entry", l.unlisted)
+			}
+			rel, err := filepath.Rel(c.root, l.unlisted[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rel != c.wantRel {
+				t.Errorf("unlisted at %q, want %q", rel, c.wantRel)
+			}
+			if why := l.unlistedWhy[l.unlisted[0]]; why != c.wantWhy {
+				t.Errorf("reason %q, want %q", why, c.wantWhy)
+			}
+			if _, ok := l.ids[p]; ok {
+				t.Errorf("identity recorded for a failed lookup: %v", l.ids)
+			}
+		})
+	}
+}
+
 // TestLookupKeysIgnoreListedHardLinks checks both the complete key set and the recorded link identity.
 func TestLookupKeysIgnoreListedHardLinks(t *testing.T) {
 	// containment: GITMETA-POSTRUN-DIFF

@@ -818,17 +818,20 @@ func (l *sandboxGitLayout) finish(ctx context.Context) {
 			if _, ok := l.ids[key]; ok {
 				return
 			}
-			p := dir
+			// A failure names the directory that holds the entry, except at
+			// the workspace root, whose failure is reported at the root
+			// itself: its parent is outside the workspace.
+			p, parent := dir, filepath.Dir(dir)
 			if dir == filepath.Clean(l.root) {
-				p = l.root
+				p, parent = l.root, dir
 			}
 			id, err := lookupID(p)
 			if err != nil {
-				l.inspectionError(dir, filepath.Dir(dir), err)
+				l.inspectionError(dir, parent, err)
 				return
 			}
 			if id.Mode != fs.ModeDir {
-				l.inspectionError(dir, filepath.Dir(dir), errSandboxWorkspaceChanged)
+				l.inspectionError(dir, parent, errSandboxWorkspaceChanged)
 				return
 			}
 			l.ids[key] = id
