@@ -64,6 +64,35 @@ func requireViewIdentity(t *testing.T, root string, view sandboxRootView, got sa
 	}
 }
 
+// TestPathViewFDOps pins the path view's descriptor contract: a duplicate is
+// close-on-exec and a rename never replaces its destination.
+func TestPathViewFDOps(t *testing.T) {
+	root := canonGitTempDir(t)
+	runIn(t, root, "echo a > a && echo b > b")
+	ops := newPathRootView(root, filepath.WalkDir).FD()
+	dir, err := ops.openat(unix.AT_FDCWD, root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ops.closeFD(dir) }()
+	dup, err := ops.dup(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ops.closeFD(dup) }()
+	if flags, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+		t.Errorf("duplicate flags %#x, %v; want close-on-exec", flags, err)
+	}
+	if err := ops.rename(dir, "a", dir, "b"); !errors.Is(err, unix.EEXIST) {
+		t.Errorf("rename onto an existing name: %v, want EEXIST", err)
+	}
+	for name, want := range map[string]string{"a": "a\n", "b": "b\n"} {
+		if b, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(b) != want {
+			t.Errorf("%s = %q, %v; want %q", name, b, err, want)
+		}
+	}
+}
+
 // TestPathViewInspection runs both before-walk entries, and the after-walk on
 // the baseline's view, over one tree, and their refusals and retried pass on
 // fresh trees.
@@ -71,6 +100,11 @@ func TestPathViewInspection(t *testing.T) {
 	collectForCheck(t)
 
 	t.Run("layout", func(t *testing.T) {
+		// An inherited object directory override would decide .git/HEAD.
+		t.Setenv("GIT_OBJECT_DIRECTORY", "")
+		if err := os.Unsetenv("GIT_OBJECT_DIRECTORY"); err != nil {
+			t.Fatal(err)
+		}
 		root := canonGitTempDir(t)
 		runIn(t, root, `mkdir -p .git/hooks .git/objects .git/refs junk/objects junk/refs link src && `+
 			validHEADBody+` > .git/HEAD && : > .git/config && echo 'not a head' > junk/HEAD && `+
@@ -92,7 +126,6 @@ func TestPathViewInspection(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", route.name, err)
 			}
-			slices.Sort(visits)
 			if !slices.Equal(visits, wantVisits) {
 				t.Errorf("%s visits\n got %q\nwant %q", route.name, visits, wantVisits)
 			}
@@ -125,10 +158,14 @@ func TestPathViewInspection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			visits = nil
 			after := inspectSandboxWorkspaceAfterPinned(context.Background(), got.baseline.view, pin, testScreen())
 			_ = pin.Close()
 			if after.view != got.baseline.view {
 				t.Errorf("%s after-walk read through another view", route.name)
+			}
+			if !slices.Equal(visits, wantVisits) {
+				t.Errorf("%s after-walk visits\n got %q\nwant %q", route.name, visits, wantVisits)
 			}
 			before := layoutObservations(*got.baseline)
 			seen := layoutObservations(after)
@@ -143,13 +180,16 @@ func TestPathViewInspection(t *testing.T) {
 		}
 	})
 
-	// Each refusal fixture is fresh per route; the outcomes must match.
+	// Each refusal fixture is fresh per route; the outcomes must match. A
+	// failed listing refuses in the first pass; a short link count must
+	// recur in a second.
 	for _, c := range []struct {
-		name  string
-		setup func(t *testing.T, root string)
-		check func(t *testing.T, err error)
+		name   string
+		passes int
+		setup  func(t *testing.T, root string)
+		check  func(t *testing.T, err error)
 	}{
-		{"blocked", func(t *testing.T, root string) {
+		{"blocked", 1, func(t *testing.T, root string) {
 			if os.Geteuid() == 0 {
 				t.Skip("root ignores directory permissions")
 			}
@@ -160,7 +200,7 @@ func TestPathViewInspection(t *testing.T) {
 				t.Errorf("err = %v, want EACCES at blocked", err)
 			}
 		}},
-		{"linked", func(t *testing.T, root string) {
+		{"linked", 2, func(t *testing.T, root string) {
 			outside := filepath.Join(t.TempDir(), "f")
 			if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
 				t.Fatal(err)
@@ -180,8 +220,19 @@ func TestPathViewInspection(t *testing.T) {
 			for _, route := range pathViewRoutes {
 				root := canonGitTempDir(t)
 				c.setup(t, root)
-				_, _, err := route.run(root, filepath.WalkDir)
+				passes := 0
+				_, _, err := route.run(root, func(start string, fn fs.WalkDirFunc) error {
+					return filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
+						if p == root && err == nil {
+							passes++
+						}
+						return fn(p, d, err)
+					})
+				})
 				c.check(t, err)
+				if passes != c.passes {
+					t.Errorf("%s: %d passes, want %d", route.name, passes, c.passes)
+				}
 				if err != nil {
 					outcomes = append(outcomes, strings.ReplaceAll(err.Error(), root, "$ROOT"))
 				}
@@ -196,13 +247,15 @@ func TestPathViewInspection(t *testing.T) {
 		for _, route := range pathViewRoutes {
 			root := canonGitTempDir(t)
 			writeGitFixture(t, root)
+			// The rename comes after the first pass recorded nested/.git.
 			target := filepath.Join(root, "nested")
+			trigger := filepath.Join(target, ".git", "config")
 			passes, fired := 0, false
 			view, got, err := route.run(root, hookWalk(func(name string) {
 				if name == root {
 					passes++
 				}
-				if name == target && !fired {
+				if name == trigger && !fired {
 					fired = true
 					if err := os.Rename(target, target+"-moved"); err != nil {
 						t.Error(err)

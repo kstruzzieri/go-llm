@@ -1390,9 +1390,13 @@ type pathViewFDLimitResult struct {
 
 // pathViewLookups looks entries up through a path view rooted at root, the
 // literal /proc/self/fd/N/. spelling, then rechecks the root and two git dirs
-// as the after-walk's finish does.
-func pathViewLookups(root string) pathViewFDLimitResult {
-	view := newPathRootView(root, filepath.WalkDir)
+// as the after-walk's finish does, spelling both as the view does.
+func pathViewLookups(t *testing.T, literal string) pathViewFDLimitResult {
+	view := newPathRootView(literal, filepath.WalkDir)
+	root := view.Root()
+	if root != literal {
+		t.Fatalf("view root %q, want the literal %q", root, literal)
+	}
 	r := pathViewFDLimitResult{IDs: map[string]gitEntryID{}, Errs: map[string]string{},
 		Recorded: map[string]gitEntryID{}, Why: map[string]string{}}
 	for _, rel := range []string{".", "dir", "link", "file/child"} {
@@ -1438,7 +1442,7 @@ func TestPathViewLinuxLookupFDLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clean := pathViewLookups(procFd(int(pin.Fd())) + "/.")
+	clean := pathViewLookups(t, procFd(int(pin.Fd()))+"/.")
 	_ = pin.Close()
 	want := map[string]gitEntryID{".": entryIDOf(t, ws), "dir": entryIDOf(t, filepath.Join(ws, "dir")),
 		"link": entryIDOf(t, filepath.Join(ws, "link"))}
@@ -1472,7 +1476,7 @@ func TestPathViewLinuxLookupFDLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !limited.EMFILE {
-		t.Fatal("the child's fresh open did not fail with EMFILE")
+		t.Fatal("the child's descriptors were not still exhausted after its lookups")
 	}
 	limited.EMFILE = false
 	if !reflect.DeepEqual(limited, clean) {
@@ -1510,12 +1514,16 @@ func pathViewFDLimitChild(t *testing.T, ws, out string) {
 		}
 		return err
 	}
-	for open() == nil {
+	last := open()
+	for ; last == nil; last = open() {
 		if len(fill) > 1<<12 {
 			t.Fatal("the soft limit did not stop the opens")
 		}
 	}
-	r := pathViewLookups(procFd(int(pin.Fd())) + "/.")
+	if !errors.Is(last, unix.EMFILE) {
+		t.Fatalf("a fresh open before the lookups: %v, want EMFILE", last)
+	}
+	r := pathViewLookups(t, procFd(int(pin.Fd()))+"/.")
 	r.EMFILE = errors.Is(open(), unix.EMFILE)
 	for _, fd := range fill {
 		_ = unix.Close(fd)

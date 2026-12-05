@@ -59,7 +59,8 @@ type gitFDOps struct {
 	refused    func(string, error) // an operation the view refused; the path view refuses none
 }
 
-// pathFDOps are the plain system calls.
+// pathFDOps are the plain system calls, with the walks' own exclusive rename
+// and a close-on-exec duplicate.
 var pathFDOps = gitFDOps{
 	openat:     unix.Openat,
 	fstatat:    unix.Fstatat,
@@ -68,8 +69,8 @@ var pathFDOps = gitFDOps{
 	accessat:   unix.Faccessat,
 	list:       sysDir.read,
 	read:       func(f *os.File, n int64) ([]byte, error) { return io.ReadAll(io.LimitReader(f, n)) },
-	rename:     unix.Renameat,
-	dup:        unix.Dup,
+	rename:     promoteRename, // never replaces the destination
+	dup:        func(fd int) (int, error) { return unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0) },
 	closeFD:    unix.Close,
 	refused:    func(string, error) {},
 }
