@@ -907,6 +907,40 @@ func TestDarwinProtectedReplacement(t *testing.T) {
 	}
 }
 
+// requireEligibleMount checks, independently of the code under test, that
+// mnt is a separate volume below root that a hold may change: owned by the
+// test user, local, honoring ownership, opened by its own spelling and
+// supporting access lists.
+func requireEligibleMount(t *testing.T, root, mnt string) {
+	t.Helper()
+	var rootSt, mntSt unix.Stat_t
+	if err := unix.Lstat(root, &rootSt); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(mnt, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var fs unix.Statfs_t
+	if err := unix.Fstat(fd, &mntSt); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Fstatfs(fd, &fs); err != nil {
+		t.Fatal(err)
+	}
+	if mntSt.Dev == rootSt.Dev || int(mntSt.Uid) != os.Geteuid() ||
+		fs.Flags&unix.MNT_LOCAL == 0 || fs.Flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
+		t.Fatalf("mount not eligible: dev %d (root %d), uid %d, flags %#x", mntSt.Dev, rootSt.Dev, mntSt.Uid, fs.Flags)
+	}
+	if got, err := fdPath(fd); err != nil || got != mnt {
+		t.Fatalf("F_GETPATH %q, %v; want %q", got, err, mnt)
+	}
+	if acl, err := unix.Fpathconf(fd, 13); err != nil || acl <= 0 { // _PC_EXTENDED_SECURITY_NP (sys/unistd.h)
+		t.Fatalf("no ACL support on the mount: %d, %v", acl, err)
+	}
+}
+
 // TestDarwinWalkMount: a mount below the pin is walked and held through,
 // spelled under the workspace, on a volume that is local and honors
 // ownership.
@@ -915,32 +949,7 @@ func TestDarwinWalkMount(t *testing.T) {
 		root := canonGitTempDir(t)
 		mnt := apfsVolume(t, root, false)
 		restoreModes(t, mnt)
-		var rootSt, mntSt unix.Stat_t
-		if err := unix.Lstat(root, &rootSt); err != nil {
-			t.Fatal(err)
-		}
-		fd, err := unix.Open(mnt, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = unix.Close(fd) }()
-		var fs unix.Statfs_t
-		if err := unix.Fstat(fd, &mntSt); err != nil {
-			t.Fatal(err)
-		}
-		if err := unix.Fstatfs(fd, &fs); err != nil {
-			t.Fatal(err)
-		}
-		if mntSt.Dev == rootSt.Dev || int(mntSt.Uid) != os.Geteuid() ||
-			fs.Flags&unix.MNT_LOCAL == 0 || fs.Flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
-			t.Fatalf("mount not eligible: dev %d (root %d), uid %d, flags %#x", mntSt.Dev, rootSt.Dev, mntSt.Uid, fs.Flags)
-		}
-		if got, err := fdPath(fd); err != nil || got != mnt {
-			t.Fatalf("F_GETPATH %q, %v; want %q", got, err, mnt)
-		}
-		if acl, err := unix.Fpathconf(fd, 13); err != nil || acl <= 0 { // _PC_EXTENDED_SECURITY_NP (sys/unistd.h)
-			t.Fatalf("no ACL support on the mount: %d, %v", acl, err)
-		}
+		requireEligibleMount(t, root, mnt)
 		before, err := inspectSandboxWorkspace(root)
 		if err != nil {
 			t.Fatal(err)
@@ -1233,6 +1242,7 @@ func TestDarwinStoppedGitCheck(t *testing.T) {
 		l := newLockedRun(t, dotGit("sub")+" && "+bareRepo("sub/.git/modules/m")+" && "+denyDelete("sub/.git/HEAD")+
 			" && "+dotGit("zz")+" && mkdir locked && chmod 0000 locked")
 		saved := stateOf(t, l.path("sub/.git/HEAD"))
+		headID := entryIDOf(t, l.path("sub/.git/HEAD"))
 		gitDir := l.path("sub/.git")
 		notes, r := l.check(t, func(r *opRecorder) {
 			r.fail = func(o fdOp) error {
@@ -1242,9 +1252,12 @@ func TestDarwinStoppedGitCheck(t *testing.T) {
 				return nil
 			}
 		})
-		held := heldAt(l.root, notes, "sub/.git/HEAD")
-		if held == "" || !movedFrom(r, gitDir, "HEAD") {
-			t.Fatalf("sub/.git/HEAD not moved; notes %q", notes)
+		held := requireHeldOnDisk(t, l.path("sub/.git/HEAD"), headID)
+		if !movedFrom(r, gitDir, "HEAD") {
+			t.Fatalf("the checker did not move sub/.git/HEAD; notes %q", notes)
+		}
+		if got := heldAt(l.root, notes, "sub/.git/HEAD"); got != held {
+			t.Errorf("notes name %q for sub/.git/HEAD, held on disk at %q", got, held)
 		}
 		if rn := renamesAt(r, l.path("sub/.git/modules/m"), "HEAD"); len(rn) != 0 {
 			t.Errorf("the sibling HEAD was attempted: %+v", rn)

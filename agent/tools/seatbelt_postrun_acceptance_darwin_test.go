@@ -63,6 +63,11 @@ func seatbeltPostRunCfg(t *testing.T, root string) SandboxConfig {
 // coordinator is done; snap must report failures with t.Errorf.
 func beforeExit(t *testing.T, root string, snap func()) (suffix string, wait func()) {
 	t.Helper()
+	for _, marker := range []string{".ready", ".release"} { // an earlier command's
+		if err := os.Remove(filepath.Join(root, marker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -89,8 +94,10 @@ func beforeExit(t *testing.T, root string, snap func()) (suffix string, wait fun
 
 // waitRelease is the shell that waits, bounded, for the coordinator's
 // release at the workspace path: Seatbelt allows by path, so a command whose
-// workspace was moved away can still see the release there.
-const waitRelease = `{ i=0; while [ ! -e "$PWD/.release" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i+1)); done; }`
+// workspace was moved away can still see the release there. It fails unless
+// it saw the release, so a command never released cannot finish as a
+// success with its fixture still to come.
+const waitRelease = `{ i=0; while [ ! -e "$PWD/.release" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i+1)); done; [ -e "$PWD/.release" ]; }`
 
 // lstatID is entryIDOf without the test failure, for a coordinator.
 func lstatID(p string) (gitEntryID, error) {
@@ -104,8 +111,8 @@ func lstatID(p string) (gitEntryID, error) {
 
 // requireHeldOnDisk requires, before any note is read, that the original
 // name is gone and that dir holds exactly one held entry: the original
-// object, by identity.
-func requireHeldOnDisk(t *testing.T, original string, want gitEntryID) {
+// object, by identity. It returns that entry's path.
+func requireHeldOnDisk(t *testing.T, original string, want gitEntryID) string {
 	t.Helper()
 	if _, err := os.Lstat(original); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("original %s: %v, want absent", original, err)
@@ -117,7 +124,9 @@ func requireHeldOnDisk(t *testing.T, original string, want gitEntryID) {
 	}
 	var held []string
 	for _, e := range entries {
-		if strings.Contains(e.Name(), ".golem-held-") {
+		// A volume without extended attributes (FAT) keeps a file's in an
+		// AppleDouble companion, ._name, that a rename moves with it.
+		if strings.Contains(e.Name(), ".golem-held-") && !strings.HasPrefix(e.Name(), "._") {
 			held = append(held, e.Name())
 		}
 	}
@@ -127,12 +136,62 @@ func requireHeldOnDisk(t *testing.T, original string, want gitEntryID) {
 	if got := entryIDOf(t, filepath.Join(dir, held[0])); got != want {
 		t.Fatalf("held %s is %+v, want the original %+v", held[0], got, want)
 	}
+	return filepath.Join(dir, held[0])
 }
 
-// requireFolds requires dir's volume to fold case, proven by stat. Without
-// GO_LLM_REQUIRE_SEATBELT a case-sensitive volume skips.
+// seatbeltHeld runs shell through seatbeltGit, taking the identities of rels
+// (new metadata, workspace-relative, the outermost last and the others
+// inside it) before the command exits. On disk, before any note is read,
+// each must be gone from its name and held by identity, the inner ones
+// inside the held outermost; then the notes must name exactly those holds.
+// It returns the run ID.
+func seatbeltHeld(t *testing.T, cfg SandboxConfig, root, shell string, rels ...string) string {
+	t.Helper()
+	ids := make([]gitEntryID, len(rels))
+	var snapErr error
+	suffix, wait := beforeExit(t, root, func() {
+		for i, rel := range rels {
+			if ids[i], snapErr = lstatID(filepath.Join(root, rel)); snapErr != nil {
+				return
+			}
+		}
+	})
+	notes, _ := seatbeltGit(t, cfg, root, "/bin/sh", "-c", shell+suffix)
+	wait()
+	if snapErr != nil {
+		t.Fatalf("before exit: %v", snapErr)
+	}
+	last := len(rels) - 1
+	held := make([]string, len(rels))
+	held[last] = requireHeldOnDisk(t, filepath.Join(root, rels[last]), ids[last])
+	for i, rel := range rels[:last] {
+		inner, ok := strings.CutPrefix(rel, rels[last]+"/")
+		if !ok {
+			t.Fatalf("%s is not inside %s", rel, rels[last])
+		}
+		held[i] = requireHeldOnDisk(t, filepath.Join(held[last], inner), ids[i])
+	}
+	id := requireGitHolds(t, root, notes, rels)
+	for i, rel := range rels {
+		if want := filepath.Base(rel) + ".golem-held-" + id; filepath.Base(held[i]) != want {
+			t.Fatalf("held %s on disk, the notes name %s", held[i], want)
+		}
+	}
+	return id
+}
+
+// requireFolds requires dir's volume to be APFS that folds case, proven by
+// statfs and stat. Without GO_LLM_REQUIRE_SEATBELT a case-sensitive volume
+// skips.
 func requireFolds(t *testing.T, dir string) {
 	t.Helper()
+	var sfs unix.Statfs_t
+	if err := unix.Statfs(dir, &sfs); err != nil {
+		t.Fatal(err)
+	}
+	if fstype := unix.ByteSliceToString(sfs.Fstypename[:]); fstype != "apfs" {
+		t.Fatalf("%s is on %q, want APFS", dir, fstype)
+	}
 	if volumeFolds(t, dir) {
 		return
 	}
@@ -157,8 +216,7 @@ func TestSeatbeltPostRunGitAcceptance(t *testing.T) {
 	outer := entryIDOf(t, filepath.Join(root, ".git"))
 	outerHEAD := entryIDOf(t, filepath.Join(root, ".git/HEAD"))
 
-	notes, _ := seatbeltGit(t, cfg, root, "/usr/bin/git", "init", "--bare", "-q", "--template=", "sub")
-	id := requireGitHolds(t, root, notes, []string{"sub/HEAD"})
+	id := seatbeltHeld(t, cfg, root, "/usr/bin/git init --bare -q --template= sub", "sub/HEAD")
 	if got := gitDirAt(t, root, "sub"); got != ".git" {
 		t.Fatalf("host git inside held bare repo finds %q, want outer .git", got)
 	}
@@ -172,13 +230,8 @@ func TestSeatbeltPostRunGitAcceptance(t *testing.T) {
 
 	// A checkout made in the private temp and moved in is held, inner HEAD
 	// first; so is a bare layout that arrives the same way.
-	notes, _ = seatbeltGit(t, cfg, root, "/bin/sh", "-c", `git init -q --template= "$TMPDIR/c" && mv "$TMPDIR/c" inner`)
-	nestedID := requireGitHolds(t, root, notes, []string{"inner/.git/HEAD", "inner/.git"})
-	if _, err := os.Stat(filepath.Join(root, "inner/.git.golem-held-"+nestedID, "HEAD.golem-held-"+nestedID)); err != nil {
-		t.Fatal(err)
-	}
-	notes, _ = seatbeltGit(t, cfg, root, "/bin/sh", "-c", `git init -q --bare --template= "$TMPDIR/b" && mv "$TMPDIR/b" tbare`)
-	requireGitHolds(t, root, notes, []string{"tbare/HEAD"})
+	seatbeltHeld(t, cfg, root, `git init -q --template= "$TMPDIR/c" && mv "$TMPDIR/c" inner`, "inner/.git/HEAD", "inner/.git")
+	seatbeltHeld(t, cfg, root, `git init -q --bare --template= "$TMPDIR/b" && mv "$TMPDIR/b" tbare`, "tbare/HEAD")
 	for _, rel := range []string{"inner", "tbare"} {
 		if got := gitDirAt(t, root, rel); got != ".git" {
 			t.Fatalf("host git in %s finds %q, want outer .git", rel, got)
@@ -219,9 +272,8 @@ func TestSeatbeltPostRunMovedCheckout(t *testing.T) {
 	runIn(t, root, "git init -q --template= nested")
 	before := entryIDOf(t, filepath.Join(root, "nested/.git"))
 	beforeHEAD := entryIDOf(t, filepath.Join(root, "nested/.git/HEAD"))
-	notes, _ := seatbeltGit(t, cfg, root, "/bin/sh", "-c",
-		`mv nested saved && git init -q --template= "$TMPDIR/c" && mv "$TMPDIR/c" nested`)
-	id := requireGitHolds(t, root, notes, []string{"nested/.git/HEAD", "nested/.git"})
+	seatbeltHeld(t, cfg, root, `mv nested saved && git init -q --template= "$TMPDIR/c" && mv "$TMPDIR/c" nested`,
+		"nested/.git/HEAD", "nested/.git")
 	if entryIDOf(t, filepath.Join(root, "saved/.git")) != before || entryIDOf(t, filepath.Join(root, "saved/.git/HEAD")) != beforeHEAD {
 		t.Fatal("relocated baseline repository changed identity")
 	}
@@ -230,9 +282,6 @@ func TestSeatbeltPostRunMovedCheckout(t *testing.T) {
 	}
 	if got := gitDirAt(t, root, "nested"); got != ".git" {
 		t.Fatalf("host git in the replacement checkout finds %q, want outer .git", got)
-	}
-	if _, err := os.Stat(filepath.Join(root, "nested/.git.golem-held-"+id, "HEAD.golem-held-"+id)); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -254,7 +303,26 @@ func TestSeatbeltPostRunNames(t *testing.T) {
 			requireFolds(t, root)
 			var orig gitEntryID
 			var snapErr error
-			suffix, wait := beforeExit(t, root, func() { orig, snapErr = lstatID(filepath.Join(root, c.made)) })
+			suffix, wait := beforeExit(t, root, func() {
+				if orig, snapErr = lstatID(filepath.Join(root, c.made)); snapErr != nil {
+					return
+				}
+				// The listing stores the spelling made: a lowercase head is
+				// not also listed as HEAD.
+				entries, err := os.ReadDir(filepath.Join(root, filepath.Dir(c.made)))
+				if err != nil {
+					snapErr = err
+					return
+				}
+				var names []string
+				for _, e := range entries {
+					names = append(names, e.Name())
+				}
+				made, hold := filepath.Base(c.made), filepath.Base(c.hold)
+				if !slices.Contains(names, made) || (made != hold && slices.Contains(names, hold)) {
+					snapErr = fmt.Errorf("stored names %q, want %s and not %s", names, made, hold)
+				}
+			})
 			notes, _ := seatbeltGit(t, cfg, root, "/bin/sh", "-c", c.make+suffix)
 			wait()
 			if snapErr != nil {
@@ -341,11 +409,117 @@ func lockedPostRunWorkspace(t *testing.T) (root string, cfg SandboxConfig) {
 	return root, cfg
 }
 
-// TestSeatbeltPostRunNotes (section 7.7): a check that stops early, because
-// putting back the lock flag it lifted to set a HEAD aside fails, reaches the
-// model through public foreground run_command with the stop line first.
+// TestSeatbeltPostRunNotes: what public foreground run_command delivers. A
+// check that stops early, because putting back the lock flag it lifted to
+// set a HEAD aside fails, reaches the model with the stop line first
+// (section 7.7). A held path that holds a credential value is withheld,
+// and the result's final screen summary, for the model alone, counts it. A
+// start canceled at admission whose private temp cleanup is refused keeps
+// both diagnostics, with no Git note for the operator.
 func TestSeatbeltPostRunNotes(t *testing.T) {
 	// containment: GITMETA-POSTRUN-WIRING
+	t.Run("stopped", seatbeltStoppedNotes)
+	t.Run("screened-path", func(t *testing.T) {
+		root, cfg := seatbeltPostRunWorkspace(t)
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte(screenEnvFile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var made gitEntryID
+		var snapErr error
+		suffix, wait := beforeExit(t, root, func() { made, snapErr = lstatID(filepath.Join(root, screenEnvValue, "HEAD")) })
+		argv := []string{"/bin/sh", "-c", bareRepo(screenEnvValue) + suffix}
+		operator, result, model := postRunGitCommand(t, context.Background(), cfg, root, nil, argv...)
+		wait()
+		if snapErr != nil {
+			t.Fatalf("before exit: %v", snapErr)
+		}
+		held := requireHeldOnDisk(t, filepath.Join(root, screenEnvValue, "HEAD"), made)
+		id := strings.TrimPrefix(filepath.Base(held), "HEAD.golem-held-")
+		if model != result {
+			t.Fatalf("the model received %q, Invoke returned %q", model, result)
+		}
+		p := parsePostRunResult(t, result)
+		if p.exitLine != "exit code: 0" {
+			t.Fatalf("command did not complete successfully: %s", result)
+		}
+		hold := "WARNING: held back new git metadata at " + withheldPath + " (its name now ends in .golem-held-" + id + "; rename it back to restore)"
+		if !slices.Equal(operator, []string{hold}) {
+			t.Fatalf("operator notes %q, want the withheld hold alone", operator)
+		}
+		// The hold names the value twice, as its path and its held name.
+		if want := []string{"credential screen: 2 match(es) withheld from output (credential_path)", hold}; !slices.Equal(p.notes, want) {
+			t.Fatalf("result notes %q, want %q", p.notes, want)
+		}
+		if strings.Contains(result, screenEnvValue) {
+			t.Fatalf("the result shows the screened value: %q", result)
+		}
+	})
+	t.Run("canceled-admission", func(t *testing.T) {
+		// The start waits behind a held check lock. While it waits, its
+		// private temp is replaced, so its cleanup is refused, and the run
+		// is canceled. The public timed-out control is
+		// TestSeatbeltAdmission/run_command/deadline=true.
+		root, cfg := seatbeltPostRunWorkspace(t)
+		base, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var temp string
+		decorate := func(b *resolvedExecBackend) {
+			sb, ok := b.execBackend.(*seatbeltBackend)
+			if !ok {
+				t.Errorf("backend %T, want Seatbelt", b.execBackend)
+				return
+			}
+			sb.tempBase = base
+			if err := sb.lockHeld(context.Background()); err != nil {
+				t.Error(err)
+				return
+			}
+			t.Cleanup(sb.unlockHeld)
+			sb.heldContended = func() {
+				defer cancel()
+				made, err := filepath.Glob(filepath.Join(base, "go-llm-seatbelt-*"))
+				if err != nil || len(made) != 1 {
+					t.Errorf("private temps %q, %v; want exactly one", made, err)
+					return
+				}
+				temp = made[0]
+				if err := os.Rename(temp, temp+"-stolen"); err != nil {
+					t.Error(err)
+				} else if err := os.Mkdir(temp, 0o700); err != nil {
+					t.Error(err)
+				}
+			}
+			sb.beforeLaunch = func() { t.Error("a canceled start was dispatched") }
+		}
+		argv := []string{"/bin/sh", "-c", bareRepo("sub")}
+		operator, result, model, runErr := runPostRunGitCommand(ctx, cfg, root, decorate, argv...)
+		if runErr != nil && !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("run error %v, want none or the cancellation", runErr)
+		}
+		if temp == "" {
+			t.Fatal("the start never waited on the check lock")
+		}
+		if want := "command canceled\nnote: " + replacedNote(t, temp); result != want {
+			t.Fatalf("Invoke returned %q, want %q", result, want)
+		}
+		if model != "" && model != result {
+			t.Fatalf("the model received %q, Invoke returned %q", model, result)
+		}
+		if len(operator) != 0 {
+			t.Fatalf("operator notes %q, want none", operator)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "sub")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("sub: %v, want the command never run", err)
+		}
+	})
+}
+
+// seatbeltStoppedNotes is TestSeatbeltPostRunNotes/stopped.
+func seatbeltStoppedNotes(t *testing.T) {
 	root, cfg := lockedPostRunWorkspace(t)
 	sub := filepath.Join(root, "sub")
 	r := &opRecorder{inside: root, phase: "walk"}
@@ -450,14 +624,17 @@ func TestSeatbeltPostRunExisting(t *testing.T) {
 		runIn(t, root, bareRepo("old")+" && printf '[core]\\n\\tbare = true\\n' > old/config && mkdir old/hooks && echo P > old/hooks/pre-commit")
 		head := entryIDOf(t, filepath.Join(root, "old/HEAD"))
 		notes, _ := seatbeltGit(t, cfg, root, "/bin/sh", "-c", "printf '[x]\\n\\ty = 1\\n' >> old/config && echo Q > old/hooks/pre-commit")
-		if len(notes) != 0 {
-			t.Fatalf("notes %q, want none: changed config and hooks of an existing bare layout are the documented limit", notes)
-		}
 		if b, err := os.ReadFile(filepath.Join(root, "old/config")); err != nil || !strings.Contains(string(b), "[x]") {
 			t.Fatalf("old/config %q, %v: the change did not land", b, err)
 		}
+		if b, err := os.ReadFile(filepath.Join(root, "old/hooks/pre-commit")); err != nil || string(b) != "Q\n" {
+			t.Fatalf("old/hooks/pre-commit %q, %v: the change did not land", b, err)
+		}
 		if entryIDOf(t, filepath.Join(root, "old/HEAD")) != head {
 			t.Fatal("old/HEAD changed identity")
+		}
+		if len(notes) != 0 {
+			t.Fatalf("notes %q, want none: changed config and hooks of an existing bare layout are the documented limit", notes)
 		}
 	})
 	t.Run("locked-parent", func(t *testing.T) {
@@ -573,6 +750,16 @@ func resultNotes(content string) []string {
 	return notes
 }
 
+// settledNotices waits, bounded, until notices holds at least n operator
+// notes: the manager publishes a job's exit before it notifies.
+func settledNotices(notices func() []string, n int) []string {
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if got := notices(); len(got) >= n || time.Now().After(deadline) {
+			return got
+		}
+	}
+}
+
 // exitedStatus polls command_status until the job has exited, bounded.
 func exitedStatus(t *testing.T, byName map[string]agent.Tool, handle string) string {
 	t.Helper()
@@ -608,7 +795,11 @@ func TestSeatbeltPostRunLifecycle(t *testing.T) {
 		root, cfg := seatbeltPostRunWorkspace(t)
 		// Admitted, then the spawn fails after a repository appeared; a
 		// canceled admission runs no check, so it is not this row.
-		starter := &captureStarter{err: context.Canceled, during: func(execSpec) { runIn(t, root, bareRepo("sub")) }}
+		var made gitEntryID
+		starter := &captureStarter{err: context.Canceled, during: func(execSpec) {
+			runIn(t, root, bareRepo("sub"))
+			made = entryIDOf(t, filepath.Join(root, "sub/HEAD"))
+		}}
 		byName := seatbeltBackgroundTools(t, cfg, root, func(b *resolvedExecBackend) { seatbeltOf(t, b).starter = starter })
 		res, notices := startJob(t, context.Background(), byName, "/usr/bin/true")
 		if starter.called != 1 {
@@ -617,6 +808,7 @@ func TestSeatbeltPostRunLifecycle(t *testing.T) {
 		if !strings.HasPrefix(res.Content, "start canceled\n") || strings.Contains(res.Content, "handle: ") {
 			t.Fatalf("start_command result %q, want a canceled start with no job", res.Content)
 		}
+		requireHeldOnDisk(t, filepath.Join(root, "sub/HEAD"), made)
 		notes := resultNotes(res.Content)
 		requireGitHolds(t, root, notes, []string{"sub/HEAD"})
 		if got := notices(); !slices.Equal(got, notes) {
@@ -625,8 +817,12 @@ func TestSeatbeltPostRunLifecycle(t *testing.T) {
 	})
 	t.Run("one-reap", func(t *testing.T) {
 		root, cfg := seatbeltPostRunWorkspace(t)
-		byName := seatbeltBackgroundTools(t, cfg, root, nil)
-		res, notices := startJob(t, context.Background(), byName, "/bin/sh", "-c", bareRepo("sub"))
+		r := &opRecorder{inside: root, phase: "walk"}
+		byName := seatbeltBackgroundTools(t, cfg, root, recordedSeatbelt(t, r))
+		var made gitEntryID
+		var snapErr error
+		suffix, wait := beforeExit(t, root, func() { made, snapErr = lstatID(filepath.Join(root, "sub/HEAD")) })
+		res, notices := startJob(t, context.Background(), byName, "/bin/sh", "-c", bareRepo("sub")+suffix)
 		var handle string
 		for _, line := range strings.Split(res.Content, "\n") {
 			if h, ok := strings.CutPrefix(line, "handle: "); ok {
@@ -636,12 +832,27 @@ func TestSeatbeltPostRunLifecycle(t *testing.T) {
 		if handle == "" {
 			t.Fatalf("no handle in %q", res.Content)
 		}
-		first := resultNotes(exitedStatus(t, byName, handle))
+		status := exitedStatus(t, byName, handle)
+		wait()
+		if snapErr != nil {
+			t.Fatalf("before exit: %v", snapErr)
+		}
+		if !strings.Contains(status, "exit_code: 0\n") {
+			t.Fatalf("status %q, want exit_code 0", status)
+		}
+		// The check runs before the exit is published: everything it did
+		// through the pinned view is recorded by now.
+		checked := len(r.ops)
+		requireHeldOnDisk(t, filepath.Join(root, "sub/HEAD"), made)
+		first := resultNotes(status)
 		requireGitHolds(t, root, first, []string{"sub/HEAD"})
 		if again := resultNotes(exitedStatus(t, byName, handle)); !slices.Equal(again, first) {
 			t.Fatalf("second status notes %q, want %q", again, first)
 		}
-		if got := notices(); !slices.Equal(got, first) {
+		if len(r.ops) != checked {
+			t.Fatalf("a second read made %d more operations through the pinned view, want no second check", len(r.ops)-checked)
+		}
+		if got := settledNotices(notices, len(first)); !slices.Equal(got, first) {
 			t.Fatalf("operator notices %q, want the one check's %q once", got, first)
 		}
 	})
@@ -722,9 +933,9 @@ func TestSeatbeltPostRunLifecycle(t *testing.T) {
 			}
 		})
 		// The child reports its group and the leader's, proves it can write
-		// in fx, reports ready and arms a creation two seconds later; the
-		// leader waits for release and exits.
-		child := `( perl -e 'print getpgrp(), " ", getpgrp(shift), "\n"' $$ > fx/.pg && touch fx/.probe && : > .ready && sleep 2 && ` +
+		// in fx, arms a creation two seconds later and only then reports
+		// ready; the leader waits for release and exits.
+		child := `( perl -e 'print getpgrp(), " ", getpgrp(shift), "\n"' $$ > fx/.pg && touch fx/.probe && { sleep 2 & s=$!; : > .ready; wait $s; } && ` +
 			bareRepo("fx/late") + ` ) & `
 		notes, _ := seatbeltGit(t, cfg, root, "/bin/sh", "-c", "mkdir fx && "+child+waitRelease)
 		wait()
@@ -816,7 +1027,11 @@ func newPublicLockedRunAt(t *testing.T, root, during string) *lockedRun {
 	}()
 	t.Cleanup(func() { // a row that ends early still lets the command go
 		_ = os.WriteFile(filepath.Join(root, ".release"), nil, 0o600)
-		<-p.finished
+		select {
+		case <-p.finished:
+		case <-time.After(2 * time.Minute):
+			t.Error("the command did not finish after its release")
+		}
 	})
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if _, err := os.Lstat(filepath.Join(root, ".ready")); err == nil {
@@ -834,10 +1049,7 @@ func newPublicLockedRunAt(t *testing.T, root, during string) *lockedRun {
 	if p.sb = <-backends; p.sb == nil {
 		t.Fatal("the decorated backend is not Seatbelt")
 	}
-	// A volume without extended attributes (FAT) keeps the marker's in an
-	// AppleDouble companion, ._.ready.
-	got := slices.DeleteFunc(listing(), func(n string) bool { return n == "._.ready" })
-	if want := slices.Sorted(slices.Values(append(prepared, ".ready"))); !slices.Equal(got, want) {
+	if got, want := listing(), slices.Sorted(slices.Values(append(prepared, ".ready"))); !slices.Equal(got, want) {
 		t.Fatalf("workspace before the fixture %q, want %q", got, want)
 	}
 	runIn(t, root, during)
@@ -852,23 +1064,33 @@ func (p *publicLockedRun) check(t *testing.T, l *lockedRun, prep func(*opRecorde
 	if l.ctx != nil {
 		t.Skip("the checker-budget seam is direct only; Lifecycle/expiry ends the real budget")
 	}
-	if err := p.sb.lockHeld(context.Background()); err != nil {
+	lctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := p.sb.lockHeld(lctx); err != nil {
 		t.Fatal(err)
 	}
 	r := p.r
-	r.ops, r.refused, r.blocked, r.streams = nil, nil, nil, nil
-	r.phase, r.fail, r.rewrite = "walk", nil, nil
-	if prep != nil {
-		prep(r)
-	}
-	err := os.WriteFile(filepath.Join(l.root, ".release"), nil, 0o600)
-	p.sb.unlockHeld() // the check takes the lock next: it sees prep's changes
+	err := func() error {
+		defer p.sb.unlockHeld() // the check takes the lock next: it sees prep's changes
+		r.ops, r.refused, r.blocked, r.streams = nil, nil, nil, nil
+		r.phase, r.fail, r.rewrite = "walk", nil, nil
+		if prep != nil {
+			prep(r)
+		}
+		return os.WriteFile(filepath.Join(l.root, ".release"), nil, 0o600)
+	}()
 	if err != nil {
 		t.Fatal(err)
 	}
 	var res publicRunResult
 	select {
 	case res = <-p.done:
+	case <-p.finished: // the result is sent before finished closes
+		select {
+		case res = <-p.done:
+		default:
+			t.Fatal("the command's worker ended without a result")
+		}
 	case <-time.After(90 * time.Second):
 		t.Fatal("the command did not finish")
 	}
@@ -876,7 +1098,21 @@ func (p *publicLockedRun) check(t *testing.T, l *lockedRun, prep func(*opRecorde
 		t.Fatal(res.err)
 	}
 	notes, _ := postRunSucceeded(t, p.argv, res.operator, res.result, res.model)
+	if n := phaseWrites(r, "walk"); n != 0 {
+		t.Errorf("%d discovery setters or flag changes, want none", n)
+	}
 	return notes, r
+}
+
+// phaseWrites counts r's setters and flag changes in phase, attempted and
+// blocked ones included: "walk" is discovery, "hold" the renames.
+func phaseWrites(r *opRecorder, phase string) (n int) {
+	for _, o := range append(slices.Clone(r.ops), r.blocked...) {
+		if o.phase == phase && (o.op == "setACL" || o.op == "chflags") {
+			n++
+		}
+	}
+	return n
 }
 
 // TestSeatbeltPostRunLocks drives the Task 6-7 lock, grant, restore and stop
@@ -904,16 +1140,7 @@ func TestSeatbeltPostRunLocks(t *testing.T) {
 	} {
 		t.Run(c.name, c.f)
 	}
-	// writes counts r's setters and flag changes in phase, attempted and
-	// blocked ones included: "walk" is discovery, "hold" the renames.
-	writes := func(r *opRecorder, phase string) (n int) {
-		for _, o := range append(slices.Clone(r.ops), r.blocked...) {
-			if o.phase == phase && (o.op == "setACL" || o.op == "chflags") {
-				n++
-			}
-		}
-		return n
-	}
+	writes := phaseWrites
 	noWrites := func(t *testing.T, r *opRecorder) {
 		t.Helper()
 		if d, h := writes(r, "walk"), writes(r, "hold"); d+h != 0 {
@@ -1072,9 +1299,11 @@ func TestSeatbeltPostRunLocks(t *testing.T) {
 	})
 	t.Run("whole-folder-coverage", func(t *testing.T) {
 		l := newLockedRun(t, dotGit("c")+" && mkdir c/.git/x && chmod 0111 c/.git/x")
+		dotgit := entryIDOf(t, l.path("c/.git"))
 		notes, _ := l.check(t, nil)
-		if heldAt(l.root, notes, "c/.git") == "" {
-			t.Errorf("c/.git not held; notes %q", notes)
+		held := requireHeldOnDisk(t, l.path("c/.git"), dotgit)
+		if got := heldAt(l.root, notes, "c/.git"); got != held {
+			t.Errorf("notes name %q for c/.git, held on disk at %q; notes %q", got, held, notes)
 		}
 		if coverage(notes, "c/.git/x") != 1 {
 			t.Errorf("notes %q, want the coverage WARNING for c/.git/x kept beside the hold", notes)
@@ -1088,16 +1317,7 @@ func TestSeatbeltPostRunLocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var rootSt, mntSt unix.Stat_t
-		if err := unix.Lstat(root, &rootSt); err != nil {
-			t.Fatal(err)
-		}
-		if err := unix.Lstat(mnt, &mntSt); err != nil {
-			t.Fatal(err)
-		}
-		if mntSt.Dev == rootSt.Dev || int(mntSt.Uid) != os.Geteuid() {
-			t.Fatalf("mount not eligible: dev %d (root %d), uid %d", mntSt.Dev, rootSt.Dev, mntSt.Uid)
-		}
+		requireEligibleMount(t, root, mnt)
 		l := newPublicLockedRunAt(t, root, "cd "+rel+" && mkdir -p bare/objects bare/refs locked/.git/hooks && "+
 			validHEADBody+" > bare/HEAD && chmod 0555 locked")
 		lfd := heldFD(t, filepath.Join(mnt, "locked"))
@@ -1116,102 +1336,133 @@ func TestSeatbeltPostRunLocks(t *testing.T) {
 		if got := stateFD(t, lfd); !got.same(lSaved) {
 			t.Errorf("locked after %+v, want %+v", got, lSaved)
 		}
-		denied, moved := 0, 0
-		for _, o := range r.ops {
-			if o.op == "rename" && o.phase == "hold" {
-				if deniedRename(o.err) {
-					denied++
-				} else if o.err == nil {
-					moved++
-				}
-			}
+		// Each source's renames on their own: locked/.git is denied, then
+		// moves under the grant; bare/HEAD moves at once.
+		if rn := renamesAt(r, filepath.Join(mnt, "locked"), ".git"); len(rn) != 2 || !deniedRename(rn[0].err) || rn[1].err != nil {
+			t.Errorf("renames of locked/.git %+v, want a real denial then the move", rn)
 		}
-		if denied != 1 || moved != 2 {
-			t.Errorf("renames: %d denied, %d moved; want 1 and 2", denied, moved)
+		if rn := renamesAt(r, filepath.Join(mnt, "bare"), "HEAD"); len(rn) != 1 || rn[0].err != nil {
+			t.Errorf("renames of bare/HEAD %+v, want one move", rn)
 		}
-		if acl, _ := setters(r, filepath.Join(mnt, "bare")); acl != 0 {
-			t.Errorf("bare: %d setters, want the setter-free move", acl)
+		if n := len(slices.DeleteFunc(slices.Clone(r.ops), func(o fdOp) bool { return o.op != "rename" })); n != 3 {
+			t.Errorf("%d renames, want those three alone", n)
+		}
+		if acl, flags := holdWrites(r, filepath.Join(mnt, "bare")); acl+flags != 0 {
+			t.Errorf("bare: %d setters and %d flag changes attempted, want the setter-free move", acl, flags)
 		}
 		if w := warnings(notes); len(w) != 0 {
 			t.Errorf("warnings %q, want none", w)
 		}
 	})
-	t.Run("privileged", func(t *testing.T) {
-		sudo := func(args ...string) error {
-			out, err := exec.Command("sudo", append([]string{"-n"}, args...)...).CombinedOutput()
-			if err != nil {
-				return fmt.Errorf("sudo %q: %w: %s", args, err, out)
-			}
-			return nil
+	sudo := func(args ...string) error {
+		out, err := exec.Command("sudo", append([]string{"-n"}, args...)...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("sudo %q: %w: %s", args, err, out)
 		}
+		return nil
+	}
+	// privileged probes the fixture coordinator in the leaf that needs it;
+	// GO_LLM_REQUIRE_PRIVILEGED_FIXTURES makes its absence a failure.
+	privileged := func(t *testing.T) {
+		t.Helper()
 		if err := sudo("true"); err != nil {
 			if os.Getenv("GO_LLM_REQUIRE_PRIVILEGED_FIXTURES") == "1" {
 				t.Fatalf("no privileged fixture coordinator: %v", err)
 			}
 			t.Skipf("no privileged fixture coordinator: %v", err)
 		}
-		// blocked runs the check on a candidate the coordinator made
-		// foreign or system-locked, after the baseline and before the
-		// command exits, and requires a WARNING with nothing changed.
-		blocked := func(t *testing.T, l *lockedRun, head string, objs ...string) {
-			t.Helper()
-			if err := os.Rename(l.path(head), l.path(head)+".x"); !deniedRename(err) {
-				t.Fatalf("the test user's own rename of %s: %v, want a denial", head, err)
-			}
-			saved := map[string]objState{}
-			fds := map[string]int{}
-			for _, o := range objs {
-				fds[o] = heldFD(t, l.path(o))
-				saved[o] = stateFD(t, fds[o])
-			}
-			notes, r := l.check(t, nil)
-			for _, o := range objs {
-				if got := stateFD(t, fds[o]); !got.same(saved[o]) {
-					t.Errorf("%s after %+v, want %+v", o, got, saved[o])
-				}
-			}
-			noWrites(t, r)
-			if w := warnings(notes); len(w) != 1 || !strings.HasPrefix(w[0], "WARNING: could not set aside new git metadata at "+head+" (") {
-				t.Errorf("warnings %q, want the hold's WARNING for %s", w, head)
+	}
+	// blocked runs the check on a candidate the coordinator made foreign or
+	// system-locked, after the baseline and before the command exits. The
+	// checker's own renames of head are all real denials, and it writes
+	// nothing; each of objs still has its name, identity and settings, its
+	// access list read on both sides; one WARNING names head.
+	blocked := func(t *testing.T, l *lockedRun, head string, objs ...string) {
+		t.Helper()
+		if err := os.Rename(l.path(head), l.path(head)+".x"); !deniedRename(err) {
+			t.Fatalf("the test user's own rename of %s: %v, want a denial", head, err)
+		}
+		saved := map[string]objState{}
+		fds := map[string]int{}
+		for _, o := range objs {
+			fds[o] = heldFD(t, l.path(o))
+			if saved[o] = stateFD(t, fds[o]); saved[o].aclErr != nil {
+				t.Fatalf("reading %s's access list: %v", o, saved[o].aclErr)
 			}
 		}
-		t.Run("foreign-owner", func(t *testing.T) {
-			l := newLockedRun(t, bareRepo("fo/r"))
-			t.Cleanup(func() {
-				if err := sudo("rm", "-rf", l.path("fo")); err != nil {
-					t.Error(err)
-				}
-			})
-			if err := sudo("chown", "-R", "0:0", l.path("fo")); err != nil {
-				t.Fatal(err)
+		notes, r := l.check(t, nil)
+		rn := renamesAt(r, l.path(filepath.Dir(head)), filepath.Base(head))
+		if len(rn) == 0 || slices.ContainsFunc(rn, func(o fdOp) bool { return !deniedRename(o.err) }) {
+			t.Errorf("the checker's renames of %s %+v, want real denials only", head, rn)
+		}
+		for _, o := range objs {
+			got := stateFD(t, fds[o])
+			if got.aclErr != nil {
+				t.Errorf("reading %s's access list after the check: %v", o, got.aclErr)
+			} else if !got.same(saved[o]) {
+				t.Errorf("%s after %+v, want %+v", o, got, saved[o])
 			}
-			var st unix.Stat_t
-			if err := unix.Lstat(l.path("fo/r"), &st); err != nil || st.Uid != 0 {
-				t.Fatalf("fo/r owner %d, %v; want root", st.Uid, err)
+			if inoOf(t, l.path(o)) != saved[o].ino {
+				t.Errorf("%s no longer names the original object", o)
 			}
-			blocked(t, l, "fo/r/HEAD", "fo/r", "fo/r/HEAD")
+		}
+		noWrites(t, r)
+		if w := warnings(notes); len(w) != 1 || !strings.HasPrefix(w[0], "WARNING: could not set aside new git metadata at "+head+" (") {
+			t.Errorf("warnings %q, want the hold's WARNING for %s", w, head)
+		}
+	}
+	t.Run("foreign-owner", func(t *testing.T) {
+		privileged(t)
+		l := newLockedRun(t, bareRepo("fo/r"))
+		t.Cleanup(func() {
+			if err := sudo("rm", "-rf", l.path("fo")); err != nil {
+				t.Error(err)
+			}
 		})
-		t.Run("system-lock", func(t *testing.T) {
-			l := newLockedRun(t, bareRepo("sl"))
-			t.Cleanup(func() {
-				if err := sudo("chflags", "noschg", l.path("sl/HEAD")); err != nil {
-					t.Error(err)
+		if err := sudo("chown", "-R", "0:0", l.path("fo")); err != nil {
+			t.Fatal(err)
+		}
+		owners := func() {
+			t.Helper()
+			for _, o := range []string{"fo/r", "fo/r/HEAD"} {
+				var st unix.Stat_t
+				if err := unix.Lstat(l.path(o), &st); err != nil || st.Uid != 0 {
+					t.Fatalf("%s owner %d, %v; want root", o, st.Uid, err)
 				}
-			})
-			if err := sudo("chflags", "schg", l.path("sl/HEAD")); err != nil {
-				t.Fatal(err)
 			}
+		}
+		owners()
+		blocked(t, l, "fo/r/HEAD", "fo/r", "fo/r/HEAD")
+		owners()
+	})
+	t.Run("system-lock", func(t *testing.T) {
+		privileged(t)
+		l := newLockedRun(t, bareRepo("sl"))
+		t.Cleanup(func() {
+			if err := sudo("chflags", "noschg", l.path("sl/HEAD")); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := sudo("chflags", "schg", l.path("sl/HEAD")); err != nil {
+			t.Fatal(err)
+		}
+		locked := func() {
+			t.Helper()
 			var st unix.Stat_t
 			if err := unix.Lstat(l.path("sl/HEAD"), &st); err != nil || st.Flags&unix.SF_IMMUTABLE == 0 {
 				t.Fatalf("sl/HEAD flags %#x, %v; want schg", st.Flags, err)
 			}
-			blocked(t, l, "sl/HEAD", "sl", "sl/HEAD")
-		})
+		}
+		locked()
+		blocked(t, l, "sl/HEAD", "sl", "sl/HEAD")
+		locked()
 	})
 }
 
 // TestDarwinSeatbeltACLlessImage: on a real volume without access lists, an
-// attached FAT32 image, the public route refuses a new HEAD that the
+// attached FAT32 image mounted below an eligible APFS workspace, the public
+// route applies the mounted volume's own eligibility: it refuses a new HEAD
+// that the
 // ordinary rename cannot move (its lock makes the volume check refuse the
 // temporary access entry): one WARNING, no setter or flag change, the HEAD
 // in place and still locked. An unlocked HEAD beside it moves with no setter
@@ -1225,19 +1476,42 @@ func TestDarwinSeatbeltACLlessImage(t *testing.T) {
 	if out, err := exec.Command("hdiutil", "create", "-size", "40m", "-fs", "MS-DOS FAT32", "-volname", "T885", "-ov", img).CombinedOutput(); err != nil {
 		t.Skipf("hdiutil create: %v\n%s", err, out)
 	}
-	mnt := filepath.Join(dir, "mnt")
+	// The image is a mount below an eligible APFS workspace, so the
+	// refusal can only come from the mounted volume's own eligibility.
+	root := lockedWorkspace(t)
+	var rfs unix.Statfs_t
+	if err := unix.Statfs(root, &rfs); err != nil {
+		t.Fatal(err)
+	}
+	if fstype := unix.ByteSliceToString(rfs.Fstypename[:]); fstype != "apfs" {
+		t.Fatalf("workspace file system %q, want apfs", fstype)
+	}
+	if n, err := unix.Pathconf(root, pcExtendedSecurity); err != nil || n <= 0 {
+		t.Fatalf("_PC_EXTENDED_SECURITY_NP on the workspace: %d, %v; want access lists", n, err)
+	}
+	mnt := filepath.Join(root, "m")
 	if err := os.Mkdir(mnt, 0o755); err != nil {
 		t.Fatal(err)
+	}
+	// -owners off: a FAT volume has no owners to honor, and with them on
+	// the mount refuses its own user.
+	if out, err := exec.Command("hdiutil", "attach", "-nobrowse", "-noautoopen", "-owners", "off", "-mountpoint", mnt, img).CombinedOutput(); err != nil {
+		t.Skipf("hdiutil attach: %v\n%s", err, out)
 	}
 	t.Cleanup(func() {
 		if out, err := exec.Command("hdiutil", "detach", "-force", mnt).CombinedOutput(); err != nil {
 			t.Errorf("hdiutil detach %s: %v\n%s", mnt, err, out)
 		}
 	})
-	// -owners off: a FAT volume has no owners to honor, and with them on
-	// the mount refuses its own user.
-	if out, err := exec.Command("hdiutil", "attach", "-nobrowse", "-noautoopen", "-owners", "off", "-mountpoint", mnt, img).CombinedOutput(); err != nil {
-		t.Skipf("hdiutil attach: %v\n%s", err, out)
+	var rootSt, mntSt unix.Stat_t
+	if err := unix.Lstat(root, &rootSt); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Lstat(mnt, &mntSt); err != nil {
+		t.Fatal(err)
+	}
+	if mntSt.Dev == rootSt.Dev {
+		t.Fatalf("the image shares the workspace's device %d", rootSt.Dev)
 	}
 	var sfs unix.Statfs_t
 	if err := unix.Statfs(mnt, &sfs); err != nil {
@@ -1249,36 +1523,35 @@ func TestDarwinSeatbeltACLlessImage(t *testing.T) {
 	if n, err := unix.Pathconf(mnt, pcExtendedSecurity); err != nil || n != 0 {
 		t.Fatalf("_PC_EXTENDED_SECURITY_NP on the image: %d, %v; want 0", n, err)
 	}
-	root := filepath.Join(mnt, "ws")
-	if err := os.Mkdir(root, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	l := newPublicLockedRunAt(t, root, bareRepo("lk")+" && chflags uchg lk/HEAD && "+bareRepo("ok"))
-	locked, movable := stateOf(t, l.path("lk/HEAD")), inoOf(t, l.path("ok/HEAD"))
+	l := newPublicLockedRunAt(t, root, "cd m && "+bareRepo("lk")+" && chflags uchg lk/HEAD && "+bareRepo("ok"))
+	locked, movable := stateOf(t, l.path("m/lk/HEAD")), entryIDOf(t, l.path("m/ok/HEAD"))
 	if locked.flags&unix.UF_IMMUTABLE == 0 {
 		t.Fatalf("fixture: lk/HEAD flags %#x, want uchg", locked.flags)
 	}
 	notes, r := l.check(t, nil)
 
-	if rn := renamesAt(r, l.path("lk"), "HEAD"); len(rn) != 1 || !deniedRename(rn[0].err) {
-		t.Errorf("renames in lk %+v, want one real denial", rn)
+	if rn := renamesAt(r, l.path("m/lk"), "HEAD"); len(rn) != 1 || !deniedRename(rn[0].err) {
+		t.Errorf("renames in m/lk %+v, want one real denial", rn)
 	}
-	if acl, flags := holdWrites(r, l.path("lk")); acl+flags != 0 {
-		t.Errorf("lk: %d setters and %d flag changes, want none", acl, flags)
+	if acl, flags := holdWrites(r, l.path("m/lk")); acl+flags != 0 {
+		t.Errorf("m/lk: %d setters and %d flag changes, want none", acl, flags)
 	}
-	if got := stateOf(t, l.path("lk/HEAD")); got.ino != locked.ino || got.flags != locked.flags || got.mode != locked.mode {
-		t.Errorf("lk/HEAD after %+v, want %+v", got, locked)
+	if got := stateOf(t, l.path("m/lk/HEAD")); got.ino != locked.ino || got.flags != locked.flags || got.mode != locked.mode {
+		t.Errorf("m/lk/HEAD after %+v, want %+v", got, locked)
 	}
-	if w := warnings(notes); len(w) != 1 || !strings.HasPrefix(w[0], "WARNING: could not set aside new git metadata at lk/HEAD (") ||
+	if w := warnings(notes); len(w) != 1 || !strings.HasPrefix(w[0], "WARNING: could not set aside new git metadata at m/lk/HEAD (") ||
 		!strings.Contains(w[0], errHoldVolume.Error()) {
-		t.Errorf("warnings %q, want one for lk/HEAD naming the volume", w)
+		t.Errorf("warnings %q, want one for m/lk/HEAD naming the volume", w)
 	}
 
-	rn, held := renamesAt(r, l.path("ok"), "HEAD"), heldAt(l.root, notes, "ok/HEAD")
-	if len(rn) != 1 || rn[0].err != nil || held == "" || inoOf(t, held) != movable {
-		t.Errorf("ok: renames %+v, held %q, want one rename of inode %d", rn, held, movable)
+	held := requireHeldOnDisk(t, l.path("m/ok/HEAD"), movable)
+	if rn := renamesAt(r, l.path("m/ok"), "HEAD"); len(rn) != 1 || rn[0].err != nil {
+		t.Errorf("renames in m/ok %+v, want one move", rn)
 	}
-	if acl, flags := holdWrites(r, l.path("ok")); acl+flags != 0 {
-		t.Errorf("ok: %d setters and %d flag changes, want none", acl, flags)
+	if got := heldAt(l.root, notes, "m/ok/HEAD"); got != held {
+		t.Errorf("notes name %q for m/ok/HEAD, held on disk at %q", got, held)
+	}
+	if acl, flags := holdWrites(r, l.path("m/ok")); acl+flags != 0 {
+		t.Errorf("m/ok: %d setters and %d flag changes, want none", acl, flags)
 	}
 }

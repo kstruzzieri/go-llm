@@ -1451,11 +1451,13 @@ func TestDarwinRestoreReadback(t *testing.T) {
 		*lockedRun
 		pfd, hfd       int
 		pSaved, hSaved objState
+		later          gitEntryID // c/HEAD
 	}
 	newBare := func(t *testing.T, during string) *bareRun {
 		l := newLockedRun(t, bareRepo("bare")+" && "+during+later)
 		b := &bareRun{lockedRun: l, pfd: heldFD(t, l.path("bare")), hfd: heldFD(t, l.path("bare/HEAD"))}
 		b.pSaved, b.hSaved = stateFD(t, b.pfd), stateFD(t, b.hfd)
+		b.later = entryIDOf(t, l.path("c/HEAD"))
 		return b
 	}
 	restored := func(t *testing.T, b *bareRun) {
@@ -1478,8 +1480,8 @@ func TestDarwinRestoreReadback(t *testing.T) {
 		if inoOf(t, b.path("bare/HEAD")) != b.hSaved.ino {
 			t.Error("bare/HEAD moved")
 		}
-		if heldAt(b.root, notes, "c/HEAD") == "" {
-			t.Errorf("c/HEAD not held; notes %q", notes)
+		if held := requireHeldOnDisk(t, b.path("c/HEAD"), b.later); heldAt(b.root, notes, "c/HEAD") != held {
+			t.Errorf("c/HEAD held on disk at %q, not as the notes say; notes %q", held, notes)
 		}
 	}
 	// stoppedAfter checks a stopped pass: the stop line first and nothing
@@ -1579,13 +1581,18 @@ func TestDarwinRestoreReadback(t *testing.T) {
 		} {
 			t.Run("unhandled-"+c.name, func(t *testing.T) {
 				b := newBare(t, "chmod 0555 bare && chflags uchg bare")
+				rewritten := 0
 				notes, r := b.check(t, func(r *opRecorder) {
 					r.rewrite = func(o fdOp) {
 						if acl, ok := o.out.(*rawACL); ok && o.phase == "hold" && o.at == b.path("bare") {
 							*acl = rawACL(slices.Clone(c.acl))
+							rewritten++
 						}
 					}
 				})
+				if rewritten == 0 {
+					t.Fatal("fixture: the hold never read bare's access list")
+				}
 				if ok, refused := opsAt(r, 0, "chflags", b.path("bare")); ok+refused != 0 {
 					t.Errorf("bare: %d flag changes, want none", ok+refused)
 				}
@@ -1686,7 +1693,9 @@ func TestDarwinRestoreReadback(t *testing.T) {
 				b := newBare(t, "chmod 0555 bare")
 				ctx, cancel := context.WithCancel(context.Background())
 				t.Cleanup(cancel)
-				b.ctx = ctx
+				if c.act == "" { // only the ending budget needs the checker-budget seam
+					b.ctx = ctx
+				}
 				old, calls := holdPrepareACL, 0
 				var actErr error
 				var wrote objState

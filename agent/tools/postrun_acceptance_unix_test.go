@@ -89,17 +89,32 @@ func runPostRunGitCommand(ctx context.Context, cfg SandboxConfig, root string, d
 	run, err := agent.New(caller, agent.ContextManager{}).Run(ctx, agent.Request{
 		Goal: "run it", Tools: []agent.Tool{tool}, Approver: approval, StrictApproval: true,
 	}, nil)
+	// A run that ends in an error (its context canceled, say) keeps what was
+	// observed: the operator's notes, Invoke's result and, when one reached
+	// the model, its framed payload.
+	if len(tool.returned) > 0 {
+		toolResult = tool.returned[0]
+	}
+	if len(caller.requests) >= 2 {
+		payload, ferr := framedToolResult(caller.requests[1])
+		if ferr != nil {
+			return operator, toolResult, "", ferr
+		}
+		modelResult = payload
+	}
 	if err != nil {
-		return nil, "", "", err
+		return operator, toolResult, modelResult, err
 	}
 	if len(run.ToolCalls) != 1 || !run.ToolCalls[0].Invoked || len(approval.previews) != 1 || len(tool.returned) != 1 {
 		return nil, "", "", fmt.Errorf("command %q: calls %+v, approvals %d, invocations %d", argv, run.ToolCalls, len(approval.previews), len(tool.returned))
 	}
+	if run.ToolCalls[0].IsError && strings.HasPrefix(toolResult, "exit code: 0\n") {
+		return nil, "", "", fmt.Errorf("command %q completed but its call is marked an error: %q", argv, toolResult)
+	}
 	if len(caller.requests) < 2 {
 		return nil, "", "", fmt.Errorf("command %q: the model saw %d requests, want the tool result in a second", argv, len(caller.requests))
 	}
-	payload, err := framedToolResult(caller.requests[1])
-	return operator, tool.returned[0], payload, err
+	return operator, toolResult, modelResult, nil
 }
 
 // deliveredToolResult is the payload of the last tool message in req, after
