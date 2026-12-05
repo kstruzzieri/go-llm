@@ -733,7 +733,7 @@ func TestRunAutoIndex_ContextCanceledStaysSilent(t *testing.T) {
 
 // refreshFailedLine is the late line for a failed refresh whose cause has no
 // safe words.
-const refreshFailedLine = "warning: automatic workspace index refresh failed: the index run failed; serving the previous index"
+const refreshFailedLine = "warning: automatic workspace index refresh failed: the index run failed"
 
 func TestRunAutoIndex_FailedRefreshPreservesActiveGenerationByteForByte(t *testing.T) {
 	root := t.TempDir()
@@ -954,8 +954,9 @@ func TestRunAutoIndex_LeaseContentionPreservesActiveAndLiveStaging(t *testing.T)
 	if embedCalls.Load() != 0 {
 		t.Fatal("contending writer reached embedding probe")
 	}
-	if len(notices) != 1 || !strings.Contains(notices[0], "writer lease already held") {
-		t.Fatalf("notices = %v", notices)
+	// The outcome only: which index retrieval serves is decided when it runs.
+	if len(notices) != 1 || notices[0] != "warning: retrieve auto-index writer lease already held; another golem process is indexing this workspace" {
+		t.Fatalf("notices = %q", notices)
 	}
 	if _, err := os.Stat(filepath.Dir(staging.dbPath)); err != nil {
 		t.Fatalf("contending writer removed live staging: %v", err)

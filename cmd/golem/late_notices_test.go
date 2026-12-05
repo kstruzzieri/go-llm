@@ -156,7 +156,7 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 		if len(notices) != 1 {
 			t.Fatalf("notices = %q, want one line", notices)
 		}
-		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: HTTP 500 Internal Server Error; serving the previous index")
+		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: HTTP 500 Internal Server Error")
 	})
 	t.Run("first run embed HTTP 500", func(t *testing.T) {
 		root, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "indexes", "k.db")
@@ -188,7 +188,7 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 		if len(notices) != 1 {
 			t.Fatalf("notices = %q, want one line", notices)
 		}
-		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: HTTP 500 Internal Server Error; serving the previous index")
+		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: HTTP 500 Internal Server Error")
 	})
 	t.Run("refresh index output", func(t *testing.T) {
 		root, dbPath := t.TempDir(), markedDBPath(t)
@@ -204,7 +204,7 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 		if len(notices) != 1 {
 			t.Fatalf("notices = %q, want one line", notices)
 		}
-		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: the index run failed; serving the previous index")
+		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: the index run failed")
 	})
 	t.Run("summaries", func(t *testing.T) {
 		root, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "indexes", "k.db")

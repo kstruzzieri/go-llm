@@ -89,7 +89,9 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 		}
 		why := causeOr(cause, "the index run failed")
 		if job.ready.hasReader() {
-			job.notice("warning: automatic workspace index refresh failed: " + why + "; serving the previous index")
+			// The outcome only: a pointer published before the failure, or a
+			// retirement, decides at retrieval which index (if any) serves.
+			job.notice("warning: automatic workspace index refresh failed: " + why)
 			return
 		}
 		job.ready.markFailed("retrieve: the workspace auto-index failed (" + indexDiagnostic(modelErr.Error()) + "); " +
@@ -107,7 +109,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	lease, err := acquireIndexWriterLease(job.dbPath)
 	if errors.Is(err, errIndexWriterLeaseHeld) {
 		if job.ready.hasReader() {
-			job.notice("warning: retrieve auto-index writer lease already held; serving active generation")
+			job.notice("warning: retrieve auto-index writer lease already held; another golem process is indexing this workspace")
 			return nil
 		}
 		// A first run waits for the competing writer, then adopts its generation.
