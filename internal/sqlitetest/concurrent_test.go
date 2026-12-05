@@ -43,6 +43,7 @@ func openWAL(ctx context.Context, path string) (io.Closer, error) {
 }
 
 func TestRunConcurrentFirstOpens(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; the children inherit it
 	sqlitetest.RunConcurrentFirstOpens(t, 4, 3, openWAL)
 }
 
@@ -66,6 +67,7 @@ const harnessModeEnv = "GO_LLM_SQLITETEST_HARNESS_MODE"
 // inputs it must reject and requires that child test to fail for the stated
 // reason, so the harness's own checks cannot be hollowed out unnoticed.
 func TestRunConcurrentFirstOpensFails(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; the children inherit it
 	if mode := os.Getenv(harnessModeEnv); mode != "" {
 		runFailingHarness(t, mode)
 		return
@@ -114,6 +116,7 @@ func runFailingHarness(t *testing.T, mode string) {
 // A child's stdout line longer than bufio.Scanner's 64 KiB token limit must
 // not stop the harness from reading the markers after it.
 func TestRunConcurrentFirstOpensLongOutput(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; the children inherit it
 	sqlitetest.RunConcurrentFirstOpens(t, 2, 1, func(ctx context.Context, path string) (io.Closer, error) {
 		fmt.Println(strings.Repeat("x", 128<<10))
 		return openWAL(ctx, path)
@@ -125,6 +128,7 @@ func TestRunConcurrentFirstOpensLongOutput(t *testing.T) {
 // the database and waits for all procs markers before opening, so a harness
 // that released children one at a time would time out here.
 func TestRunConcurrentFirstOpensOverlaps(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; the children inherit it
 	const procs = 3
 	sqlitetest.RunConcurrentFirstOpens(t, procs, 1, func(ctx context.Context, path string) (io.Closer, error) {
 		if err := os.WriteFile(fmt.Sprintf("%s.in-open.%d", path, os.Getpid()), nil, 0o600); err != nil {
@@ -155,6 +159,7 @@ const parentPIDEnv = "GO_LLM_SQLITETEST_PARENT_PID"
 // carried on would run it too, and a second harness call there would spawn
 // grandchildren recursively.
 func TestRunConcurrentFirstOpensEndsChildTest(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; the children inherit it
 	if os.Getenv(parentPIDEnv) == "" {
 		t.Setenv(parentPIDEnv, strconv.Itoa(os.Getpid()))
 	}

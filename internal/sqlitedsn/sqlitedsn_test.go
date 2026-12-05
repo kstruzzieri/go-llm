@@ -39,9 +39,10 @@ func TestResolveOpensExactFile(t *testing.T) {
 
 // TestResolveKeepsCallerQueryFields: a file: URI keeps its own query fields,
 // and its own busy_timeout setter replaces go-llm's default instead of
-// joining it, since modernc runs two setters in no defined order. The
-// rendered DSN is asserted exactly, opens the seeded file, and a replacement
-// connection reports the timeout that won.
+// joining it, since modernc runs two setters in no defined order. Each row
+// keeps the go-llm default its pre-#891 test used (2s with mode=rwc, 5s
+// against the caller's 250ms). The rendered DSN is asserted exactly, opens
+// the seeded file, and a replacement connection reports the timeout that won.
 func TestResolveKeepsCallerQueryFields(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	dir := t.TempDir()
@@ -49,14 +50,16 @@ func TestResolveKeepsCallerQueryFields(t *testing.T) {
 	seedMarker(t, path, "uri")
 	disk := filepath.Join(physicalDir(t, dir), "uri.db")
 	for _, tc := range []struct {
-		query, want string
-		busy        int
+		query string
+		dflt  time.Duration
+		want  string
+		busy  int
 	}{
-		{"mode=rwc", "mode=rwc&_pragma=busy_timeout%282000%29", 2000},
-		{"_pragma=busy_timeout(250)", "_pragma=busy_timeout(250)", 250},
+		{"mode=rwc", 2 * time.Second, "mode=rwc&_pragma=busy_timeout%282000%29", 2000},
+		{"_pragma=busy_timeout(250)", 5 * time.Second, "_pragma=busy_timeout(250)", 250},
 	} {
 		input := fileDSNFor(path, tc.query)
-		got := resolveOK(t, input, readWrite(2*time.Second))
+		got := resolveOK(t, input, readWrite(tc.dflt))
 		if want := (Target{DSN: fileDSNFor(disk, tc.want), Disk: disk}); got != want {
 			t.Errorf("ResolveTarget(%q) = %+v, want %+v", input, got, want)
 		}

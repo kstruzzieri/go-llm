@@ -5,8 +5,10 @@ package sqlitedsn
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -115,5 +117,79 @@ func TestResolveTargetWindowsFullPath(t *testing.T) {
 				t.Errorf("resolving %q again = %+v, want %+v", got.DSN, again, got)
 			}
 		}
+	}
+}
+
+// TestFileURLOnWindows runs in the windows-sqlite CI job. UNC and device
+// paths are refused, in either form, with the UNC reason, and a foreign host
+// with the host reason; nothing is created. A localhost URI with an escaped
+// space and a relative URI each create their database where the test
+// expects it: the marker written through the DSN reads back through an
+// escaped mode=ro URI the test spells.
+//
+// Each device row states the name windowsDisk hands Windows (filepath.Abs
+// for a plain path, GetFullPathNameW for a URI filename) and first requires
+// that Windows computes it to a full path that starts with two separators and
+// does not end in one. windowsDisk's earlier refusals (reasonFullPath,
+// reasonDirectory) then cannot fire, and windowsURIPath, which needs a drive
+// letter, refuses it with reasonUNC. A runner whose Windows computes one
+// differently fails on the precondition, naming it, instead of the row
+// accepting another reason.
+func TestFileURLOnWindows(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	opts := readWrite(time.Second)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, tc := range []struct {
+		input  string
+		plain  bool   // windowsDisk resolves native with filepath.Abs, else GetFullPathNameW
+		native string // the name windowsDisk hands Windows
+	}{
+		{`\\server\share\x.db`, true, `\\server\share\x.db`},
+		{`\\?\` + filepath.Join(dir, "x.db"), true, `\\?\` + filepath.Join(dir, "x.db")},
+		{`\\.\pipe\x`, true, `\\.\pipe\x`},
+		{"file:%5C%5Cserver%5Cshare%5Cx.db", false, `\\server\share\x.db`},
+		// sqliteWindowsName drops a "/" only before a drive letter, so the
+		// leading "/" stays: three separators, which Windows reads as UNC.
+		{"file:/%5C%5C%3F%5CUNC%5Cserver%5Cshare%5Cx.db", false, `/\\?\UNC\server\share\x.db`},
+		{"file:////server/share/x.db", false, "//server/share/x.db"},
+		// GetFullPathNameW turns NUL into the device path \\.\NUL.
+		{"file:NUL", false, "NUL"},
+	} {
+		full, err := filepath.Abs(tc.native)
+		if !tc.plain {
+			full, err = syscall.FullPath(tc.native)
+		}
+		if err != nil || !strings.HasPrefix(strings.ReplaceAll(full, "/", `\`), `\\`) || strings.HasSuffix(full, `\`) || strings.HasSuffix(full, "/") {
+			t.Errorf("precondition for %q: Windows computes %q to %q, %v; want a full path starting with two separators and not ending in one", tc.input, tc.native, full, err)
+			continue
+		}
+		checkReason(t, tc.input, opts, "UNC", reasonUNC)
+	}
+	checkReason(t, "file://server/share/x.db", opts, "names host", reasonHost)
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("after the refusals the directory holds %v, %v; want it empty", entries, err)
+	}
+
+	path := filepath.Join(dir, "local host.db")
+	got := resolveOK(t, "file://localhost"+escapedPath(path), opts)
+	writeMarker(t, got.DSN, "localhost")
+	if m := readMarker(t, fileDSNFor(path, "mode=ro")); m != "localhost" {
+		t.Errorf("the DSN %q wrote marker %q into %q, want %q", got.DSN, m, path, "localhost")
+	}
+	u, err := FileURL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(u.String(), "file:///") {
+		t.Errorf("FileURL(%q) = %q, want file:///<drive>:/...", path, u)
+	}
+
+	// A relative URI resolves against the working directory, as SQLite will,
+	// and the DSN opens that directory's file.
+	rel := resolveOK(t, "file:relative.db", opts)
+	writeMarker(t, rel.DSN, "relative")
+	if m := readMarker(t, fileDSNFor(filepath.Join(dir, "relative.db"), "mode=ro")); m != "relative" {
+		t.Errorf("the DSN %q wrote marker %q into relative.db, want %q", rel.DSN, m, "relative")
 	}
 }

@@ -1,11 +1,12 @@
 package sqlitedsn
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -155,64 +156,6 @@ func TestFileURLKeepsURIQuery(t *testing.T) {
 	}
 }
 
-// The windows-sqlite CI job runs this; elsewhere it skips. UNC and device
-// paths are refused, in either form, with the UNC reason (a GetFullPathNameW
-// result that starts with two separators), and a foreign host with the host
-// reason; nothing is created. A localhost URI with an escaped space and a
-// relative URI each create their database where the test expects it: the
-// marker written through the DSN reads back through an escaped mode=ro URI
-// the test spells.
-func TestFileURLOnWindows(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows path handling")
-	}
-	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
-	opts := readWrite(time.Second)
-	dir := t.TempDir()
-	t.Chdir(dir)
-	for _, tc := range []struct {
-		input, msg string
-		reason     reason
-	}{
-		{`\\server\share\x.db`, "UNC", reasonUNC},
-		{`\\?\` + filepath.Join(dir, "x.db"), "UNC", reasonUNC},
-		{`\\.\pipe\x`, "UNC", reasonUNC},
-		{"file:%5C%5Cserver%5Cshare%5Cx.db", "UNC", reasonUNC},
-		{"file:/%5C%5C%3F%5CUNC%5Cserver%5Cshare%5Cx.db", "UNC", reasonUNC},
-		{"file:////server/share/x.db", "UNC", reasonUNC},
-		// GetFullPathNameW turns NUL into the device path \\.\NUL.
-		{"file:NUL", "UNC", reasonUNC},
-		{"file://server/share/x.db", "names host", reasonHost},
-	} {
-		checkReason(t, tc.input, opts, tc.msg, tc.reason)
-	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatalf("after the refusals the directory holds %v, %v; want it empty", entries, err)
-	}
-
-	path := filepath.Join(dir, "local host.db")
-	got := resolveOK(t, "file://localhost"+escapedPath(path), opts)
-	writeMarker(t, got.DSN, "localhost")
-	if m := readMarker(t, fileDSNFor(path, "mode=ro")); m != "localhost" {
-		t.Errorf("the DSN %q wrote marker %q into %q, want %q", got.DSN, m, path, "localhost")
-	}
-	u, err := FileURL(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(u.String(), "file:///") {
-		t.Errorf("FileURL(%q) = %q, want file:///<drive>:/...", path, u)
-	}
-
-	// A relative URI resolves against the working directory, as SQLite will,
-	// and the DSN opens that directory's file.
-	rel := resolveOK(t, "file:relative.db", opts)
-	writeMarker(t, rel.DSN, "relative")
-	if m := readMarker(t, fileDSNFor(filepath.Join(dir, "relative.db"), "mode=ro")); m != "relative" {
-		t.Errorf("the DSN %q wrote marker %q into relative.db, want %q", rel.DSN, m, "relative")
-	}
-}
-
 func mustParse(t *testing.T, s string) *url.URL {
 	t.Helper()
 	u, err := url.Parse(s)
@@ -227,8 +170,10 @@ func mustParse(t *testing.T, s string) *url.URL {
 // and by ResolveTarget under the read-write options, RAG's, and the read-only
 // snapshot's. An empty fragment, an empty query and an escaped "#" inside a
 // query value are accepted: the DSN has no "#", keeps note=a%23b, and opens
-// the seeded file. A no-file URI drops an empty fragment too (file::memory:#,
-// under ReadWrite; Snapshot refuses it for naming no file). Mutation: drop the
+// the seeded file. A refusal leaves the directory and the seeded database as
+// they were. A no-file URI drops an empty fragment too (file::memory:#, and a
+// named memory database whose escaped "#" stays escaped, under ReadWrite;
+// Snapshot refuses file::memory:# for naming no file). Mutation: drop the
 // fragment check (the reject rows resolve).
 func TestFileURLFragmentRule(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
@@ -277,7 +222,11 @@ func TestFileURLFragmentRule(t *testing.T) {
 	}
 	for _, opts := range []Options{readWrite(time.Second), ragOptions, snapshotOptions} {
 		for _, in := range reject {
+			before := dirSnapshot(t, dir)
 			checkReason(t, in, opts, "has a fragment", reasonFragment)
+			if after := dirSnapshot(t, dir); !maps.Equal(before, after) {
+				t.Errorf("ResolveTarget(%q, %+v) changed %s: before %q, after %q", in, opts, dir, before, after)
+			}
 		}
 		for _, in := range accept {
 			check(fmt.Sprintf("ResolveTarget(%+v)", opts), in, resolveOK(t, in, opts).DSN)
@@ -288,4 +237,38 @@ func TestFileURLFragmentRule(t *testing.T) {
 		t.Errorf("ResolveTarget(file::memory:#) = %+v, want DSN %q and no Disk", got, memory)
 	}
 	checkReason(t, "file::memory:#", snapshotOptions, "names none", reasonNamesNoFile)
+	// A named memory database keeps its escaped "#": decoding it would name a
+	// different database, and re-rendering it bare would become a fragment.
+	const named = "file:n%23m?mode=memory&_pragma=busy_timeout%281000%29"
+	got := resolveOK(t, "file:n%23m?mode=memory#", readWrite(time.Second))
+	if got != (Target{DSN: named}) {
+		t.Errorf("ResolveTarget(file:n%%23m?mode=memory#) = %+v, want DSN %q and no Disk", got, named)
+	}
+	if f := openedFile(t, got.DSN); f != "" {
+		t.Errorf("ResolveTarget(file:n%%23m?mode=memory#) DSN %q opened main file %q, want none", got.DSN, f)
+	}
+}
+
+// dirSnapshot is every entry in dir with its size and the SHA-256 of its
+// bytes, so a refusal that creates, removes or writes anything there changes
+// it.
+func dirSnapshot(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			snap[e.Name()+"/"] = ""
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap[e.Name()] = fmt.Sprintf("%d bytes %x", len(b), sha256.Sum256(b))
+	}
+	return snap
 }

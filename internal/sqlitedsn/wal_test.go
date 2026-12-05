@@ -36,11 +36,13 @@ func openWithTimeout(t *testing.T, path string, timeout time.Duration) *sql.DB {
 }
 
 // pinnedHolder returns a pinned connection on path with a 5s busy_timeout,
-// for lock-holding fixtures. Its DSN is the plain path plus a query, which
-// modernc strips and applies, so it does not depend on FileURL.
+// for lock-holding fixtures. Its DSN is a file: URL the test escapes itself
+// (fileDSNFor), so a '?' or '#' in the temp directory stays part of the name
+// and the holder locks the same file as the code under test, without
+// depending on the resolver.
 func pinnedHolder(t *testing.T, path string) *sql.Conn {
 	t.Helper()
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", fileDSNFor(path, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +72,7 @@ func holdReserved(t *testing.T, path string) (release func()) {
 	t.Helper()
 	conn := pinnedHolder(t, path)
 	execConn(t, conn, "BEGIN IMMEDIATE")
-	probe, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	probe, err := sql.Open("sqlite", fileDSNFor(path, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}

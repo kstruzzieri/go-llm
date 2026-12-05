@@ -106,14 +106,15 @@ func resolveOK(t *testing.T, input string, opts Options) Target {
 	return got
 }
 
-// checkRefused asserts ResolveTarget refuses input with Target{} (D13) and an
-// error that carries reason under the resolver's prefix.
-func checkRefused(t *testing.T, input string, opts Options, reason string) {
+// refusedErr asserts ResolveTarget refuses input with Target{} (D13) and an
+// error that carries reason under the resolver's prefix, and returns that
+// error, so a caller checks its Reason and wrapped cause on the same result.
+func refusedErr(t *testing.T, input string, opts Options, reason string) error {
 	t.Helper()
 	got, err := ResolveTarget(input, opts)
 	if err == nil || got != (Target{}) {
 		t.Errorf("ResolveTarget(%q, %+v) = %+v, %v; want Target{} and an error", input, opts, got, err)
-		return
+		return err
 	}
 	if prefix := fmt.Sprintf("sqlitedsn: resolve %q: ", input); !strings.HasPrefix(err.Error(), prefix) || !strings.Contains(err.Error(), reason) {
 		t.Errorf("ResolveTarget(%q, %+v): %v; want %q followed by reason %q", input, opts, err, prefix, reason)
@@ -121,6 +122,14 @@ func checkRefused(t *testing.T, input string, opts Options, reason string) {
 	if Reason(err) == "" {
 		t.Errorf("ResolveTarget(%q, %+v): %v carries no Reason; every refusal needs one", input, opts, err)
 	}
+	return err
+}
+
+// checkRefused is refusedErr for a caller that needs nothing more from the
+// error.
+func checkRefused(t *testing.T, input string, opts Options, reason string) {
+	t.Helper()
+	_ = refusedErr(t, input, opts, reason)
 }
 
 // TestReasonHoldsNoPartOfTheInput: a refusal's Reason names the broken rule
@@ -186,8 +195,7 @@ func TestResolveTargetSnapshotMissing(t *testing.T) {
 				inEmptyWorkDir(t)
 				input := "file:" + filepath.ToSlash(name) + "?mode=" + mode
 				for _, opts := range []Options{{}, ragOptions} {
-					checkRefused(t, input, opts, "needs an existing database")
-					if _, err := ResolveTarget(input, opts); !errors.Is(err, os.ErrNotExist) {
+					if err := reasonErr(t, input, opts, "needs an existing database", reasonMustExist); !errors.Is(err, os.ErrNotExist) {
 						t.Errorf("ResolveTarget(%q): %v; want it to wrap os.ErrNotExist", input, err)
 					}
 				}
@@ -362,13 +370,15 @@ func fileDSNFor(disk, query string) string {
 // changes the DSN).
 func TestResolveTargetSentinelFinalCheck(t *testing.T) {
 	inEmptyWorkDir(t)
+	// readWrite(5s) is the busy default with no TxLock that the removed
+	// WithBusyTimeout's own Sentinel test used.
 	for _, input := range []string{"", ":memory:"} {
 		t.Setenv("GODEBUG", "urlmaxqueryparams=1")
-		for _, opts := range []Options{{}, ragOptions} {
+		for _, opts := range []Options{{}, ragOptions, readWrite(5 * time.Second)} {
 			checkRefused(t, input, opts, limitReason)
 		}
 		t.Setenv("GODEBUG", "urlmaxqueryparams=2")
-		for _, opts := range []Options{{}, ragOptions} {
+		for _, opts := range []Options{{}, ragOptions, readWrite(5 * time.Second)} {
 			if got := resolveOK(t, input, opts); got != (Target{DSN: input}) {
 				t.Errorf("ResolveTarget(%q, %+v) = %+v, want the input unchanged and no Disk", input, opts, got)
 			}

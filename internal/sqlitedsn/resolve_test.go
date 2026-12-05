@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,13 +21,23 @@ func readWrite(busy time.Duration) Options {
 	return Options{Form: Lexical, Policy: ReadWrite, Busy: busy}
 }
 
-// checkReason is checkRefused plus the specific Reason the refusal carries.
+// checkReason is checkRefused plus the specific Reason the refusal carries,
+// checked on the same error.
 func checkReason(t *testing.T, input string, opts Options, msg string, want reason) {
 	t.Helper()
-	checkRefused(t, input, opts, msg)
-	if _, err := ResolveTarget(input, opts); Reason(err) != string(want) {
+	_ = reasonErr(t, input, opts, msg, want)
+}
+
+// reasonErr is checkReason that returns the refusal, so a caller checks its
+// wrapped cause on the same result. (A checkReason that returned the error
+// would trip errcheck at every statement caller.)
+func reasonErr(t *testing.T, input string, opts Options, msg string, want reason) error {
+	t.Helper()
+	err := refusedErr(t, input, opts, msg)
+	if Reason(err) != string(want) {
 		t.Errorf("Reason(ResolveTarget(%q, %+v)) = %q (err %v), want %q", input, opts, Reason(err), err, want)
 	}
+	return err
 }
 
 // newConnBusyTimeout opens dsn and returns the busy_timeout of a connection
@@ -49,6 +60,28 @@ func newConnBusyTimeout(t *testing.T, dsn string) int {
 		t.Fatalf("read busy_timeout through %q on a replacement connection: %v", dsn, err)
 	}
 	return ms
+}
+
+// walMainFile opens dsn, switches it to WAL as the store openers do, and
+// returns the main database's file name as SQLite itself reports it ("" for a
+// temporary or in-memory database). A DSN SQLite opens read-only fails the
+// switch, so the oracle checks the access the openers need, not only the file.
+func walMainFile(t *testing.T, dsn string) string {
+	t.Helper()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	if err := EnableWAL(context.Background(), db); err != nil {
+		t.Fatalf("EnableWAL(%q): %v", dsn, err)
+	}
+	var file string
+	if err := db.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&file); err != nil {
+		t.Fatal(err)
+	}
+	return file
 }
 
 func symlinkOrSkip(t *testing.T, target, link string) {
@@ -167,7 +200,7 @@ func TestResolveMatchesSQLite(t *testing.T) {
 				if got != (Target{DSN: tc.dsn}) {
 					t.Errorf("ResolveTarget(%q) = %+v, want DSN %q and no Disk", input, got, tc.dsn)
 				}
-				if f := openedFile(t, got.DSN); f != "" {
+				if f := walMainFile(t, got.DSN); f != "" {
 					t.Errorf("SQLite opened file %q for %q, want none", f, got.DSN)
 				}
 				if entries, err := os.ReadDir(cwd); err != nil || len(entries) != 0 {
@@ -188,19 +221,21 @@ func TestResolveMatchesSQLite(t *testing.T) {
 			if m := readMarker(t, fileDSNFor(got.Disk, "mode=ro")); m != want {
 				t.Errorf("ResolveTarget(%q).Disk %q holds marker %q, want %q", input, got.Disk, m, want)
 			}
-			if f := openedFile(t, got.DSN); f != got.Disk {
-				t.Errorf("SQLite opened %q for DSN %q, want Disk %q", f, got.DSN, got.Disk)
+			if f := walMainFile(t, got.DSN); f != got.Disk {
+				t.Errorf("SQLite opened %q in WAL for DSN %q, want Disk %q", f, got.DSN, got.Disk)
 			}
 		})
 	}
 }
 
 // TestResolveAbsolutizesRelativeURI: a relative plain path or file: URI is
-// pinned to the working directory at resolve time, so a database
-// database/sql opens later, after the process changed directory, is created
-// in the first directory: the marker written through the DSN reads back from
-// there through an escaped mode=ro URI the test spells, and the new directory
-// stays empty.
+// pinned to the working directory at resolve time. The missing file resolves
+// to the absolute Disk in that directory and a hierarchical file: URL of it
+// (never the relative opaque spelling), so a database database/sql opens
+// later, after the process changed directory, is created in the first
+// directory: SQLite opens Disk and switches it to WAL as the openers do, the
+// marker written through the DSN reads back from there through an escaped
+// mode=ro URI the test spells, and the new directory stays empty.
 func TestResolveAbsolutizesRelativeURI(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, input := range []string{"file:rel.db", "rel.db"} {
@@ -208,7 +243,21 @@ func TestResolveAbsolutizesRelativeURI(t *testing.T) {
 			dir, later := t.TempDir(), t.TempDir()
 			t.Chdir(dir)
 			got := resolveOK(t, input, readWrite(time.Second))
+			disk := filepath.Join(physicalDir(t, dir), "rel.db")
+			if want := (Target{DSN: fileDSNFor(disk, "_pragma=busy_timeout%281000%29"), Disk: disk}); got != want {
+				t.Fatalf("ResolveTarget(%q) = %+v, want %+v", input, got, want)
+			}
+			u, err := url.Parse(got.DSN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if u.Opaque != "" {
+				t.Fatalf("ResolveTarget(%q) DSN %q keeps the relative opaque filename %q", input, got.DSN, u.Opaque)
+			}
 			t.Chdir(later)
+			if f := walMainFile(t, got.DSN); f != got.Disk {
+				t.Errorf("after chdir SQLite opened %q in WAL for DSN %q, want Disk %q", f, got.DSN, got.Disk)
+			}
 			writeMarker(t, got.DSN, "pinned")
 			if m := readMarker(t, fileDSNFor(filepath.Join(dir, "rel.db"), "mode=ro")); m != "pinned" {
 				t.Errorf("after chdir the DSN %q wrote marker %q into %s/rel.db, want %q", got.DSN, m, dir, "pinned")
@@ -241,8 +290,8 @@ func TestResolveRejects(t *testing.T) {
 		input, msg string
 		reason     reason
 	}{
-		"NUL in filename":    {"file:a%00b.db", "NUL", reasonNUL},
-		"NUL in query key":   {"file:x.db?mode=memory&mode%00x=rwc", "NUL", reasonNUL},
+		"NUL in filename":    {"file:a%00b.db", "URI filename has a NUL", reasonNUL},
+		"NUL in query key":   {"file:x.db?mode=memory&mode%00x=rwc", `query field "mode%00x=rwc" has a NUL`, reasonNUL},
 		"duplicate mode":     {"file:x.db?mode=ro&mode=rwc", "repeats mode", reasonModeRepeat},
 		"duplicate mode mem": {"file:x.db?mode=memory&mode=rwc", "repeats mode", reasonModeRepeat},
 		"vfs parameter":      {"file:x.db?vfs=unix-none", "selects a VFS", reasonVFS},
@@ -359,8 +408,8 @@ func TestCheckMainFileIgnoresShadowTable(t *testing.T) {
 }
 
 // TestResolveWindowsDriveRelative: C:dr.db is relative to the working
-// directory on drive C; the DSN reaches the seeded file there, and SQLite
-// reports Disk as its main file.
+// directory on drive C; the DSN reaches the seeded file there, and SQLite,
+// switched to WAL as the openers do, reports Disk as its main file.
 func TestResolveWindowsDriveRelative(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("drive-relative paths exist only on Windows")
@@ -374,8 +423,8 @@ func TestResolveWindowsDriveRelative(t *testing.T) {
 	if m := readMarker(t, got.DSN); m != "drive-relative" {
 		t.Errorf("ResolveTarget(%q) DSN %q opens marker %q, want %q", input, got.DSN, m, "drive-relative")
 	}
-	if f := openedFile(t, got.DSN); f != got.Disk {
-		t.Errorf("ResolveTarget(%q).Disk = %q, SQLite opened %q", input, got.Disk, f)
+	if f := walMainFile(t, got.DSN); f != got.Disk {
+		t.Errorf("ResolveTarget(%q).Disk = %q, SQLite opened %q in WAL", input, got.Disk, f)
 	}
 }
 
@@ -383,7 +432,8 @@ func TestResolveWindowsDriveRelative(t *testing.T) {
 // mode=rw URI needs an existing file, so preparing the target cannot create a
 // database the URI forbids. A missing file is refused with Target{} (D13: no
 // Disk either), an error wrapping os.ErrNotExist, and nothing created; an
-// existing one opens.
+// existing database, already in WAL as an opener leaves it, opens, and its
+// Disk is the file SQLite reports for both the seeded path and the DSN.
 func TestResolveRequiresExistingFileForReadModes(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	for _, mode := range []string{"ro", "rw"} {
@@ -391,8 +441,7 @@ func TestResolveRequiresExistingFileForReadModes(t *testing.T) {
 			t.Run(mode+"/"+name, func(t *testing.T) {
 				base := t.TempDir()
 				input := fileDSNFor(filepath.Join(base, filepath.FromSlash(name)), "mode="+mode)
-				checkReason(t, input, readWrite(time.Second), "needs an existing database", reasonMustExist)
-				if _, err := ResolveTarget(input, readWrite(time.Second)); !errors.Is(err, os.ErrNotExist) {
+				if err := reasonErr(t, input, readWrite(time.Second), "needs an existing database", reasonMustExist); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("ResolveTarget(%q) = %v, want it to wrap os.ErrNotExist", input, err)
 				}
 				if entries, err := os.ReadDir(base); err != nil || len(entries) != 0 {
@@ -403,13 +452,14 @@ func TestResolveRequiresExistingFileForReadModes(t *testing.T) {
 		t.Run(mode+"/existing", func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "existing.db")
 			seedMarker(t, path, "existing")
+			want := walMainFile(t, fileDSNFor(path, ""))
 			input := fileDSNFor(path, "mode="+mode)
 			got := resolveOK(t, input, readWrite(time.Second))
 			if m := readMarker(t, got.DSN); m != "existing" {
 				t.Errorf("ResolveTarget(%q) DSN %q opens marker %q, want %q", input, got.DSN, m, "existing")
 			}
-			if f := openedFile(t, got.DSN); f != got.Disk {
-				t.Errorf("ResolveTarget(%q).Disk = %q, SQLite opened %q", input, got.Disk, f)
+			if f := walMainFile(t, got.DSN); f != got.Disk || f != want {
+				t.Errorf("ResolveTarget(%q).Disk = %q, SQLite opened %q in WAL; want %q", input, got.Disk, f, want)
 			}
 		})
 	}
