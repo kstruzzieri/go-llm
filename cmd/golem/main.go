@@ -1056,12 +1056,10 @@ func runtimeWarning(stderr io.Writer) func(error) {
 		var hardening *golemruntime.SessionHardeningWarning
 		line := "warning: a background session step failed"
 		switch {
+		case errors.As(err, &compression) && compression.Saving:
+			line = "warning: the compressed conversation was not saved: " + causeOr(err, "the session database reported an error")
 		case errors.As(err, &compression):
-			fallback := "the summarize model failed"
-			if compression.Saving {
-				fallback = "the compressed conversation was not saved"
-			}
-			line = "warning: conversation compression failed: " + causeOr(err, fallback)
+			line = "warning: conversation compression failed: " + causeOr(err, "the summarize model failed")
 		case errors.As(err, &hardening):
 			line = "warning: session files could not be secured: " + causeOr(err, "their permissions could not be set")
 		}

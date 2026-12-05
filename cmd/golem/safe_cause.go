@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"strings"
@@ -48,8 +49,14 @@ func localDetail(err error) string {
 }
 
 // causeOr is safeCause(err), or fallback when err has no safe words: the
-// clause a late line prints after its colon, never empty.
+// clause a late line prints after its colon, never empty. A cancelled context
+// anywhere in err reads "interrupted": the work was stopped, so neither a
+// fallback that blames a model or database nor safeCause's "no response" for
+// a cancelled request would be true.
 func causeOr(err error, fallback string) string {
+	if errors.Is(err, context.Canceled) {
+		return "interrupted"
+	}
 	if cause := safeCause(err); cause != "" {
 		return cause
 	}

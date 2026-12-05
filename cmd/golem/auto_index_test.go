@@ -733,7 +733,7 @@ func TestRunAutoIndex_ContextCanceledStaysSilent(t *testing.T) {
 
 // refreshFailedLine is the late line for a failed refresh whose cause has no
 // safe words.
-const refreshFailedLine = "warning: automatic workspace index refresh failed: the index run failed; golem retries at its next start"
+const refreshFailedLine = "warning: automatic workspace index refresh failed: the index run failed; serving the previous index"
 
 func TestRunAutoIndex_FailedRefreshPreservesActiveGenerationByteForByte(t *testing.T) {
 	root := t.TempDir()

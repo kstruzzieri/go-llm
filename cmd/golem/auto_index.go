@@ -89,7 +89,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 		}
 		why := causeOr(cause, "the index run failed")
 		if job.ready.hasReader() {
-			job.notice("warning: automatic workspace index refresh failed: " + why + "; golem retries at its next start")
+			job.notice("warning: automatic workspace index refresh failed: " + why + "; serving the previous index")
 			return
 		}
 		job.ready.markFailed("retrieve: the workspace auto-index failed (" + indexDiagnostic(modelErr.Error()) + "); " +

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -154,7 +155,7 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 		if len(notices) != 1 {
 			t.Fatalf("notices = %q, want one line", notices)
 		}
-		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: HTTP 500 Internal Server Error; golem retries at its next start")
+		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: HTTP 500 Internal Server Error; serving the previous index")
 	})
 	t.Run("first run embed HTTP 500", func(t *testing.T) {
 		root, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "indexes", "k.db")
@@ -186,7 +187,7 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 		if len(notices) != 1 {
 			t.Fatalf("notices = %q, want one line", notices)
 		}
-		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: HTTP 500 Internal Server Error; golem retries at its next start")
+		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: HTTP 500 Internal Server Error; serving the previous index")
 	})
 	t.Run("refresh index output", func(t *testing.T) {
 		root, dbPath := t.TempDir(), markedDBPath(t)
@@ -202,7 +203,7 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 		if len(notices) != 1 {
 			t.Fatalf("notices = %q, want one line", notices)
 		}
-		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: the index run failed; golem retries at its next start")
+		assertLateLine(t, notices[0], "warning: automatic workspace index refresh failed: the index run failed; serving the previous index")
 	})
 	t.Run("summaries", func(t *testing.T) {
 		root, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "indexes", "k.db")
@@ -296,6 +297,17 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 			t.Fatalf("lines = %q, want one", lines)
 		}
 		assertLateLine(t, lines[0], "warning: behavioral feedback recording disabled (write): the feedback database reported an error")
+	})
+	t.Run("feedback disable at close timeout", func(t *testing.T) {
+		// close's timeout cancels the worker context, and SQLite returns
+		// ctx.Err() for the write it stopped: not the database's error.
+		var lines []string
+		svc := &feedbackService{warn: newFeedbackNotifier(func(s string) { lines = append(lines, s) })}
+		svc.disable("write", fmt.Errorf("record batch: %w", context.Canceled))
+		if len(lines) != 1 {
+			t.Fatalf("lines = %q, want one", lines)
+		}
+		assertLateLine(t, lines[0], "warning: behavioral feedback recording disabled (write): interrupted")
 	})
 	t.Run("history", func(t *testing.T) {
 		root := t.TempDir()
@@ -460,7 +472,13 @@ func TestRuntimeWarningLines(t *testing.T) {
 		want string
 	}{
 		{"compression", &golemruntime.CompressionWarning{Err: errors.New(lateMarker)}, "warning: conversation compression failed: the summarize model failed"},
-		{"compressed save", &golemruntime.CompressionWarning{Err: errors.New(lateMarker), Saving: true}, "warning: conversation compression failed: the compressed conversation was not saved"},
+		// A Ctrl-C after the answer cancels the run context compression uses:
+		// in flight, net/http wraps the cancel in *url.Error ("no response" to
+		// safeCause); before the request, the router returns it raw.
+		{"compression interrupted in flight", &golemruntime.CompressionWarning{Err: fmt.Errorf("golem: compress thread %q: %w", "t", &url.Error{Op: "Post", URL: "http://127.0.0.1:1/v1/chat/completions", Err: context.Canceled})}, "warning: conversation compression failed: interrupted"},
+		{"compression interrupted before request", &golemruntime.CompressionWarning{Err: fmt.Errorf("golem: compress thread %q: %w", "t", context.Canceled)}, "warning: conversation compression failed: interrupted"},
+		{"compressed save", &golemruntime.CompressionWarning{Err: errors.New(lateMarker), Saving: true}, "warning: the compressed conversation was not saved: the session database reported an error"},
+		{"compressed save interrupted", &golemruntime.CompressionWarning{Err: fmt.Errorf("save compressed conversation: %w", context.Canceled), Saving: true}, "warning: the compressed conversation was not saved: interrupted"},
 		{"hardening errno", &golemruntime.SessionHardeningWarning{Err: fmt.Errorf("golem: secure session database: %w", chmod)}, "warning: session files could not be secured: chmod /s/sessions.db: " + syscall.EPERM.Error()},
 		{"hardening text", &golemruntime.SessionHardeningWarning{Err: errors.New(lateMarker)}, "warning: session files could not be secured: their permissions could not be set"},
 		{"untyped", errors.New(lateMarker), "warning: a background session step failed"},
