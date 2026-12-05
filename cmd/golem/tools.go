@@ -432,8 +432,9 @@ func embeddingChain(cfg *config.Config) ([]string, error) {
 	return chain, nil
 }
 
-// buildGatedRetriever checks the embedding config, stats dbPath's file and
-// opens that same file (one resolution), probes its stored vector space,
+// buildGatedRetriever opens dbPath, an automatic index generation's path: it
+// checks the embedding config, stats dbPath's file and opens that same file
+// (one resolution), probes its stored vector space,
 // reads store stats for startup display, and applies the §6.1 gate against
 // expected. It returns (tool, decision, stats, err):
 //   - tool/decision/stats set, err nil when the corpus is registerable
@@ -446,13 +447,14 @@ func embeddingChain(cfg *config.Config) ([]string, error) {
 //
 // usage is the session's usage ledger for query embeddings, or nil.
 //
-// rec is the -grounding evidence recorder, or nil. It is the ONE place golem
-// builds a retrieve tool, so wrapping here is what reaches the explicit
-// -rag-db generation, the discovered auto index, and every background
-// auto-index replacement alike.
+// rec is the -grounding evidence recorder, or nil.
+//
+// A failed stat names dbPath as given, not as resolved (retrieveOpts.generation).
+// An explicit -rag-db goes through buildGatedRetrieverAt, which names the
+// resolved file.
 func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provider.Router, dbPath string, expected []string, weighter rag.BehavioralWeighter, progressive bool, rec *evidenceRecorder, usage *usageLedger) (*retrievalReader, vsDecision, rag.StoreStats, error) {
 	reader, dec, stats, _, err := buildGatedRetrieverAt(ctx, cfg, router, dbPath, expected, retrieveOpts{
-		weighter: weighter, progressive: progressive, recorder: rec, usage: usage,
+		weighter: weighter, progressive: progressive, recorder: rec, usage: usage, generation: true,
 	})
 	return reader, dec, stats, err
 }
@@ -463,6 +465,11 @@ func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provid
 // check records disk, the file it will open, then checks the embedding
 // config and stats disk, so an embedding failure opens nothing. It also
 // returns disk, "" when the resolver refused dbPath.
+//
+// It is the ONE place golem builds a retrieve tool, so wrapping in the
+// -grounding recorder here is what reaches the explicit -rag-db generation,
+// the discovered auto index, and every background auto-index replacement
+// alike.
 func buildGatedRetrieverAt(ctx context.Context, cfg *config.Config, router *provider.Router, dbPath string, expected []string, opts retrieveOpts) (*retrievalReader, vsDecision, rag.StoreStats, string, error) {
 	// A stage the startup problem names is a *retrieveStageError (#857 C7);
 	// any other failure is unreadable. The text is unchanged either way.
@@ -480,6 +487,9 @@ func buildGatedRetrieverAt(ctx context.Context, cfg *config.Config, router *prov
 		embChain = chain
 		info, err := os.Stat(disk)
 		if err != nil {
+			if pe := (*fs.PathError)(nil); opts.generation && errors.As(err, &pe) {
+				pe.Path = dbPath // the generation as golem found it; the errno stays
+			}
 			err = fmt.Errorf("golem: rag-db %q: %w", dbPath, err)
 			if errors.Is(err, fs.ErrNotExist) {
 				err = stage(retrieveNotFound, err)

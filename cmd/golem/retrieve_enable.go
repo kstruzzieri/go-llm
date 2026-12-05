@@ -24,6 +24,12 @@ type retrieveOpts struct {
 	recorder *evidenceRecorder
 	// usage records query embeddings; nil records nothing.
 	usage *usageLedger
+	// generation marks the path opened as an automatic index generation,
+	// golem's own: a failed stat of its file names the path as golem found
+	// it, as before #891, not as resolved. Only buildGatedRetriever sets it;
+	// an explicit -rag-db names the resolved file, and its value can be a
+	// URI carrying credentials.
+	generation bool
 }
 
 // retrieveResult is the startup outcome. reader owns the registered generation
@@ -99,7 +105,7 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		}
 		return retrieveResult{issue: stageIssue(err, false, ""), suppressNotice: true}
 	}
-	reader, dec, stats, _, err := buildGatedRetrieverAt(ctx, cfg, router, gen.dbPath, expected, opts)
+	reader, dec, stats, err := buildGatedRetriever(ctx, cfg, router, gen.dbPath, expected, opts.weighter, opts.progressive, opts.recorder, opts.usage)
 	if err != nil {
 		// An index exists but could not be opened/probed: the issue already
 		// explains why, so suppress the contradictory generic "no index"

@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/config"
@@ -113,8 +116,9 @@ func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
 	}
 	// refused asserts input is refused with kind at path (the file the check
 	// saw, "" when the resolver refused the value), and that its entry, at
-	// both verbose settings, never shows the value's query.
-	refused := func(cfg *config.Config, input string, kind retrieveIssueKind, path string) {
+	// both verbose settings, never shows the value's query. It returns the
+	// issue's detail.
+	refused := func(cfg *config.Config, input string, kind retrieveIssueKind, path string) string {
 		t.Helper()
 		result := enableRetrieve(t.Context(), cfg, &provider.Router{}, retrieveOpts{ragDB: input})
 		if result.reader != nil {
@@ -122,7 +126,7 @@ func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
 		}
 		if result.reader != nil || result.issue == nil || result.issue.kind != kind || result.issue.path != path {
 			t.Errorf("open %q: reader %v, issue %+v; want kind %v at %q", input, result.reader != nil, result.issue, kind, path)
-			return
+			return ""
 		}
 		for _, verbose := range []bool{false, true} {
 			text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{result.issue.problem(loadedFacts)}, verbose, "")
@@ -130,6 +134,7 @@ func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
 				t.Errorf("open %q, verbose %v: the entry shows the value's query:\n%s", input, verbose, text)
 			}
 		}
+		return result.issue.detail
 	}
 	// Values the resolver refuses name no file (spec section 9.2): a repeated
 	// mode, a caller pragma.
@@ -152,7 +157,13 @@ func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
 			t.Fatal(err)
 		}
 		u.RawQuery = "mode=ro&opaque=SYNTH_OPTION"
-		refused(embedCfg(), u.String(), tc.kind, path)
+		detail := refused(embedCfg(), u.String(), tc.kind, path)
+		// The stat's words name the resolved file, never the value.
+		if tc.kind == retrieveNotFound {
+			if want := statDetail(t, path); detail != want {
+				t.Errorf("open %q: detail %q, want %q", u.String(), detail, want)
+			}
+		}
 	}
 	if runtime.GOOS != "windows" { // a drive root ends in a separator; Windows walks nothing
 		// The root-directory refusal is ReadWrite-only: / resolves and is
@@ -160,12 +171,62 @@ func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
 		refused(embedCfg(), "/", retrieveDirectory, "/")
 		// A failed walk (lstat of regular/child: not a directory) names no
 		// file; its detail may show the walked pathname, never the query.
-		refused(embedCfg(), golemFileURI(filepath.Join(regular, "child"))+"?opaque=SYNTH_OPTION", retrieveUnreadable, "")
+		walk := golemFileURI(filepath.Join(regular, "child")) + "?opaque=SYNTH_OPTION"
+		refused(embedCfg(), walk, retrieveUnreadable, "")
+		// The refusal is the walk's, not an earlier refusal of the query.
+		if _, _, _, disk, err := buildGatedRetrieverAt(t.Context(), embedCfg(), &provider.Router{}, walk, nil, retrieveOpts{}); disk != "" || !errors.Is(err, syscall.ENOTDIR) {
+			t.Errorf("open %q: disk %q, error %v; want the walk's ENOTDIR and no file", walk, disk, err)
+		}
 	}
 	if after := dirNames(t, dir); !reflect.DeepEqual(after, before) {
 		t.Errorf("%s holds %v after the opens, want %v", dir, after, before)
 	}
 	assertNoSQLiteSidecars(t, target)
+}
+
+// statDetail is safeCause's words for a stat of p: the OS's op, path and
+// errno.
+func statDetail(t *testing.T, p string) string {
+	t.Helper()
+	_, err := os.Stat(p)
+	var pe *fs.PathError
+	if !errors.As(err, &pe) {
+		t.Fatalf("os.Stat(%q) = %v, want a path error", p, err)
+	}
+	return pe.Op + " " + pe.Path + ": " + pe.Err.Error()
+}
+
+// The automatic index's generation opener stats the file it resolved but
+// names a missing generation as golem found it, as before #891; an explicit
+// -rag-db names the resolved file, the one the check saw (D16).
+func TestBuildGatedRetriever_GenerationKeepsItsSpelling(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves paths lexically: the spellings agree")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := filepath.Join(root, "physical")
+	if err := os.Mkdir(physical, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(physical, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	gen := filepath.Join(root, "link", "missing.db") // a missing leaf under a symlinked parent
+	resolved := filepath.Join(physical, "missing.db")
+	_, _, _, err = buildGatedRetriever(t.Context(), embedCfg(), &provider.Router{}, gen, nil, nil, false, nil, nil)
+	if want := fmt.Sprintf("golem: rag-db %q: %s", gen, statDetail(t, gen)); err == nil || !errors.Is(err, fs.ErrNotExist) || err.Error() != want {
+		t.Errorf("generation error = %v, want %q wrapping fs.ErrNotExist", err, want)
+	}
+	if issue := stageIssue(err, false, ""); issue.kind != retrieveNotFound || issue.detail != statDetail(t, gen) {
+		t.Errorf("generation issue = %+v, want not found, detail %q", issue, statDetail(t, gen))
+	}
+	result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: gen})
+	if result.issue == nil || result.issue.kind != retrieveNotFound || result.issue.path != resolved || result.issue.detail != statDetail(t, resolved) {
+		t.Errorf("explicit issue = %+v, want not found at %q, detail %q", result.issue, resolved, statDetail(t, resolved))
+	}
 }
 
 // dirNames is the sorted names in dir.
