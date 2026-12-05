@@ -426,7 +426,7 @@ func (s *feedbackService) disable(class string, err error) {
 		if s.workerGate != nil {
 			s.workerGate("before-warning")
 		}
-		s.warn.notify("warning: behavioral feedback recording disabled (" + class + "): " + err.Error())
+		s.warn.notify("warning: behavioral feedback recording disabled (" + class + "): " + causeOr(err, "the feedback database reported an error"))
 	}
 }
 

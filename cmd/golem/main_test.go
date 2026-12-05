@@ -789,7 +789,7 @@ func TestRunRendersCumulativeFeedbackShutdownReport(t *testing.T) {
 		presentationDuplicates: 6,
 		presentationJoinMisses: 7,
 	}
-	closeErr := errors.New("close failed")
+	closeErr := errors.New("close failed " + plainMarker)
 	svc.closeWriter = func() error { return closeErr }
 	errStop := errors.New("stop after startup")
 
@@ -810,8 +810,9 @@ func TestRunRendersCumulativeFeedbackShutdownReport(t *testing.T) {
 	if !strings.Contains(got, want) {
 		t.Fatalf("stderr missing cumulative report %q:\n%s", want, got)
 	}
-	if count := strings.Count(got, "behavioral feedback close failed: close failed"); count != 1 {
-		t.Fatalf("close error count = %d, want 1; stderr:\n%s", count, got)
+	// An untyped close error has no safe words: the line names the database.
+	if count := strings.Count(got, "behavioral feedback close failed: the feedback database reported an error\n"); count != 1 || strings.Contains(got, plainMarker) {
+		t.Fatalf("close error count = %d, want 1 and no error text; stderr:\n%s", count, got)
 	}
 }
 

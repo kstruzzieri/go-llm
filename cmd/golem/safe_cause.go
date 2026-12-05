@@ -46,3 +46,12 @@ func localDetail(err error) string {
 	}
 	return displayField(pe.Op) + " " + displayField(pe.Path) + ": " + errno.Error()
 }
+
+// causeOr is safeCause(err), or fallback when err has no safe words: the
+// clause a late line prints after its colon, never empty.
+func causeOr(err error, fallback string) string {
+	if cause := safeCause(err); cause != "" {
+		return cause
+	}
+	return fallback
+}

@@ -751,7 +751,7 @@ func TestStoreWarnsAreProblems(t *testing.T) {
 			t.Errorf("needs attention lacks %q:\n%s", want, stderr)
 		}
 	}
-	for _, old := range []string{"warning: fingerprint cache", "warning: retrieve auto-index", "warning: behavioral feedback"} {
+	for _, old := range []string{"warning: fingerprint cache", "warning: retrieve auto-index", "warning: automatic workspace index", "warning: behavioral feedback"} {
 		if strings.Contains(stderr, old) {
 			t.Errorf("%q still prints:\n%s", old, stderr)
 		}

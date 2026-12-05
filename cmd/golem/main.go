@@ -1048,6 +1048,33 @@ func formatFeedbackReport(report feedbackReport) string {
 		report.attempted, report.completed, report.dropped, dropReasons, report.presentationDuplicates, report.presentationJoinMisses)
 }
 
+// runtimeWarning is the golem.Runtime OnWarning the CLI installs: each
+// warning is one stderr line worded from its type, never from its text.
+func runtimeWarning(stderr io.Writer) func(error) {
+	return func(err error) {
+		var compression *golemruntime.CompressionWarning
+		var hardening *golemruntime.SessionHardeningWarning
+		line := "warning: a background session step failed"
+		switch {
+		case errors.As(err, &compression):
+			fallback := "the summarize model failed"
+			if compression.Saving {
+				fallback = "the compressed conversation was not saved"
+			}
+			line = "warning: conversation compression failed: " + causeOr(err, fallback)
+		case errors.As(err, &hardening):
+			line = "warning: session files could not be secured: " + causeOr(err, "their permissions could not be set")
+		}
+		_, _ = fmt.Fprintln(stderr, line)
+	}
+}
+
+// retrievalCloseLine is the late line for a retrieval store that failed to
+// close at exit.
+func retrievalCloseLine(err error) string {
+	return "warning: retrieval close failed: " + causeOr(err, "the index database reported an error")
+}
+
 // run is runCLI with no fatal context, as the in-process tests call it.
 func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) error {
 	return runCLI(nil, args, stdin, stdout, stderr, testHooks...)
@@ -1621,7 +1648,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			_, _ = fmt.Fprintln(stderr, line)
 		}
 		if closeErr != nil {
-			_, _ = fmt.Fprintln(stderr, "behavioral feedback close failed: "+closeErr.Error())
+			_, _ = fmt.Fprintln(stderr, "behavioral feedback close failed: "+causeOr(closeErr, "the feedback database reported an error"))
 		}
 		if hooks.closed != nil {
 			hooks.closed("feedback")
@@ -1657,7 +1684,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		ready = newReadyRetrieve(warmingRetrieveMessage)
 		defer func() {
 			if closeErr := ready.close(); closeErr != nil {
-				_, _ = fmt.Fprintln(stderr, closeErr)
+				_, _ = fmt.Fprintln(stderr, retrievalCloseLine(closeErr))
 			}
 			if hooks.closed != nil {
 				hooks.closed("retrieval")
@@ -1711,7 +1738,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			retrieve, mountedRetrieval = wrapped, wrapped
 			defer func() {
 				if closeErr := wrapped.close(); closeErr != nil {
-					_, _ = fmt.Fprintln(stderr, closeErr)
+					_, _ = fmt.Fprintln(stderr, retrievalCloseLine(closeErr))
 				}
 				if hooks.closed != nil {
 					hooks.closed("retrieval")
@@ -2230,10 +2257,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		RetainReasoning:    true,
 		DisableCompression: f.noCompress,
 		StrictApproval:     f.strictApproval,
-		OnWarning: func(err error) {
-			_, _ = fmt.Fprintf(stderr, "warning: %v\n", err)
-		},
-		Orchestrator: orch,
+		OnWarning:          runtimeWarning(stderr),
+		Orchestrator:       orch,
 	})
 	if err != nil {
 		return err

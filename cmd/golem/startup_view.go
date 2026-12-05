@@ -569,13 +569,19 @@ func noteParts(sess *replSession, v *startupView, headless bool) [][]textPart {
 			plain("); set defaults.summarize to a cheaper model to lower compression cost")})
 	}
 	// A deferred chain entry has nothing to fix yet (Decision 2), worded as
-	// renderSwitchOutcomes words it. Grouping reads no repair fact for it.
+	// renderSwitchOutcomes words it; a -dispatch-role entry names its chain.
+	// Grouping reads no repair fact for it.
 	// The agent chain's are the selection's last check, so the transition and
 	// /status read one source.
 	for _, g := range groupOutcomes(slices.Concat(sess.selection.checkOutcomes, v.dispatch), repairFacts{}, true) {
-		if g[0].cause == outcomeDeferred {
-			notes = append(notes, outcomeEntry(g, callerStartup, repairFacts{}).headline)
+		if g[0].cause != outcomeDeferred {
+			continue
 		}
+		note := outcomeEntry(g, callerStartup, repairFacts{}).headline
+		if g[0].chain == chainDispatch {
+			note = parts(keep("-dispatch-role"), " chain: ", note)
+		}
+		notes = append(notes, note)
 	}
 	return notes
 }

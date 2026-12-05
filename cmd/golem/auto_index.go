@@ -81,18 +81,23 @@ func runAutoIndex(ctx context.Context, job autoIndexJob) {
 
 // executeAutoIndex retains internal causes separately from safe public notices.
 func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
-	fail := func(err error) error {
+	// failAs renders a failure: the human line from cause's safe words only,
+	// the message served to the model from modelErr's text, as it always was.
+	failAs := func(cause, modelErr error) {
 		if ctx.Err() != nil {
-			return err
+			return
 		}
-		reason := indexDiagnostic(err.Error())
+		why := causeOr(cause, "the index run failed")
 		if job.ready.hasReader() {
-			job.notice("warning: retrieve auto-index refresh failed: " + reason + "; serving active generation")
-			return err
+			job.notice("warning: automatic workspace index refresh failed: " + why + "; golem retries at its next start")
+			return
 		}
-		job.ready.markFailed("retrieve: the workspace auto-index failed (" + reason + "); " +
+		job.ready.markFailed("retrieve: the workspace auto-index failed (" + indexDiagnostic(modelErr.Error()) + "); " +
 			"use read_file, search, glob, and list instead.")
-		job.notice("warning: retrieve auto-index failed: " + reason + "; using file/search tools")
+		job.notice("warning: automatic workspace index failed: " + why + "; using file and search tools")
+	}
+	fail := func(err error) error {
+		failAs(err, err)
 		return err
 	}
 	if len(job.embChain) == 0 {
@@ -114,7 +119,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	}
 	defer func() {
 		if closeErr := lease.Close(); closeErr != nil && ctx.Err() == nil {
-			job.notice("warning: retrieve auto-index writer lease close failed: " + indexDiagnostic(closeErr.Error()))
+			job.notice("warning: retrieve auto-index writer lease close failed: " + causeOr(closeErr, "the writer lock was not released cleanly"))
 		}
 	}()
 	if contended && adoptActiveGeneration(ctx, job) {
@@ -155,23 +160,21 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 		return errors.Join(built.index.exitErr, cause)
 	}
 	if built.activeErr != nil && !errors.Is(built.activeErr, errNoActiveGeneration) && ctx.Err() == nil {
-		detail := indexDiagnostic(built.activeErr.Error())
-		if built.index.policyAffected {
-			detail = "prior index unavailable"
+		detail := "prior index unavailable"
+		if cause := safeCause(built.activeErr); cause != "" && !built.index.policyAffected {
+			detail += " (" + cause + ")"
 		}
 		job.notice("warning: retrieve auto-index rebuilding private store: " + detail)
 	}
 	if built.gcWarn != "" && ctx.Err() == nil {
-		warning := indexDiagnostic(built.gcWarn)
-		if built.index.policyAffected {
-			warning = "superseded generation cleanup incomplete"
-		}
-		job.notice("warning: retrieve auto-index " + warning)
+		// gcWarn is preformatted text carrying an OS error: never printed.
+		job.notice("warning: retrieve auto-index superseded generation cleanup incomplete")
 	}
 	if err != nil {
 		if !built.index.policyAffected {
-			// Retain ordinary background classification from executeIndex output.
-			_ = fail(errors.New(autoIndexFailReason(&buf, err))) // Render the concise reason; return the original tree.
+			// The model keeps the first line executeIndex printed; the human
+			// line reads only the original tree.
+			failAs(err, errors.New(autoIndexFailReason(&buf, err)))
 			return err
 		}
 		return failBuilt(err, false) // builder already attempted retirement
@@ -202,7 +205,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	}
 	job.notice(line)
 	if built.summaryErr != nil {
-		detail := indexDiagnostic(firstLine(built.summaryErr.Error()))
+		detail := causeOr(built.summaryErr, "the summarize model failed")
 		if built.index.policyAffected {
 			detail = "sensitive-content policy affected this index"
 		}
@@ -268,11 +271,11 @@ func adoptActiveGeneration(ctx context.Context, job autoIndexJob) bool {
 // line for a complete sidecar, the partial warning for a partial one.
 func autoIndexReadyLine(sc indexSidecar, stats rag.StoreStats) string {
 	if sc.Status == "partial" {
-		return fmt.Sprintf("warning: retrieve auto-index partial, %d sources, %d errors; retrieval enabled",
+		return fmt.Sprintf("warning: retrieve auto-index partial, %d sources, %d errors; retrieval enabled; rerun \"golem index\"",
 			stats.TotalSources, sc.ErrorCount)
 	}
 	return fmt.Sprintf("retrieve: auto-index ready, %d sources, %s, updated %s",
-		stats.TotalSources, sc.VectorSpaceID, sc.IndexedAt)
+		stats.TotalSources, displayField(sc.VectorSpaceID), displayField(sc.IndexedAt))
 }
 
 // autoIndexFailReason caps the background failure reason to one line: the
