@@ -2,6 +2,7 @@ package sqlitetest
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
@@ -12,10 +13,29 @@ import (
 // ownProcessEnv names, in InOwnProcess's child, the test that child runs.
 const ownProcessEnv = "GO_LLM_SQLITETEST_OWN_PROCESS"
 
-// passOnFiles returns the files InOwnProcess's child inherits: on Linux,
-// inside A2's mount namespace, the proof the child needs to show its own
-// isolation (passOnProof); otherwise none.
-var passOnFiles = func() ([]*os.File, error) { return nil, nil }
+// RequireA2Env, set to 1, turns every skip meaning the A2 harness could not
+// run here (a refused namespaced start, a denied mount or proof read, a
+// system other than Linux) into a failure that names the reason (#891), as
+// GO_LLM_REQUIRE_BWRAP does for bwrap. A test's own per-row skips are not
+// A2 harness skips and stay skips.
+const RequireA2Env = "GO_LLM_REQUIRE_A2"
+
+// skipA2 skips t with the reason the A2 harness cannot run here, or fails t
+// with it under RequireA2Env=1.
+func skipA2(t *testing.T, format string, args ...any) {
+	t.Helper()
+	reason := fmt.Sprintf(format, args...)
+	if os.Getenv(RequireA2Env) == "1" {
+		t.Fatalf("%s=1, but the A2 harness cannot run here: %s", RequireA2Env, reason)
+	}
+	t.Skip(reason)
+}
+
+// passOnFiles returns the files InOwnProcess's child inherits, and the
+// environment it needs to read them: on Linux, inside A2's mount namespace,
+// the proof the child needs to show its own isolation (passOnProof);
+// otherwise none.
+var passOnFiles = func() ([]*os.File, []string, error) { return nil, nil, nil }
 
 // InOwnProcess runs the calling test, a subtest included, again in a child
 // process of its own, so a log.Fatalf or os.Exit in the code under test ends
@@ -41,11 +61,11 @@ func InOwnProcess(t *testing.T) bool {
 		elems[i] = "^" + regexp.QuoteMeta(e) + "$"
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+strings.Join(elems, "/"), "-test.v", "-test.count=1")
-	cmd.Env = append(os.Environ(), ownProcessEnv+"="+t.Name())
-	files, err := passOnFiles()
+	files, env, err := passOnFiles()
 	if err != nil {
 		t.Fatal(err)
 	}
+	cmd.Env = append(append(os.Environ(), ownProcessEnv+"="+t.Name()), env...)
 	cmd.ExtraFiles = files
 	out, err := cmd.CombinedOutput()
 	for _, f := range files {

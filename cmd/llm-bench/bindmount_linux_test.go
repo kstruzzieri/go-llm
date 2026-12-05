@@ -100,7 +100,8 @@ func TestBindMountA2(t *testing.T) {
 		cmd.Dir = real
 		cmd.Env = append(os.Environ(), "LLM_BENCH_TEST_MAIN=1", "PWD="+aliasWD)
 		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "-report resolves to the same file as -judge-cache") {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(out), "-report resolves to the same file as -judge-cache") {
 			t.Fatalf("-judge-cache file:new.db -report new.db from the real path under the alias's $PWD was not refused as one file: %v\n%s", err, out)
 		}
 		if strings.Contains(string(out), "load traces") {

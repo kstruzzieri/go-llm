@@ -10,7 +10,9 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -522,5 +524,22 @@ func TestA2SymlinkRetargetIsNotFollowed(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestA2RetargetRowSkipsSurviveRequiredMode shows that sqlitetest's
+// RequireA2Env=1, which fails every skip meaning the A2 harness could not
+// run, leaves the retarget case's own per-row skips as skips (#891): a run of
+// TestA2SymlinkRetargetIsNotFollowed under it exits successfully and passes
+// at its top level, with the rows of openers exposing no database skipped.
+func TestA2RetargetRowSkipsSurviveRequiredMode(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestA2SymlinkRetargetIsNotFollowed$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), sqlitetest.RequireA2Env+"=1")
+	out, err := cmd.CombinedOutput()
+	pass := regexp.MustCompile(`(?m)^--- PASS: TestA2SymlinkRetargetIsNotFollowed \(`)
+	skips := regexp.MustCompile(`(?m)^    --- SKIP: TestA2SymlinkRetargetIsNotFollowed/\S+ \(`).FindAll(out, -1)
+	noDB := strings.Count(string(out), "exposes no database to open a replacement connection on")
+	if err != nil || !pass.Match(out) || len(skips) == 0 || len(skips) != noDB {
+		t.Fatalf("under %s=1: exit %v, %d row skips, %d naming an opener with no database; want a successful exit, a top-level PASS and those rows skipped:\n%s", sqlitetest.RequireA2Env, err, len(skips), noDB, out)
 	}
 }

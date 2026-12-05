@@ -9,16 +9,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 )
 
-// mountNSEnv carries, from InMountNamespace's parent to its child, a nonce
-// made for that one child. The child's proof on descriptor proofFD must
-// repeat it (requireOwnMountNamespace): an environment value alone, stale or
-// inherited, comes without the proof.
+// mountNSEnv carries, from InMountNamespace's parent to its child,
+// "<nonce>:<inode>": a nonce made for that one child, and the inode of the
+// pipe holding its proof at descriptor proofFD (requireOwnMountNamespace).
+// An environment value alone, stale or inherited, comes without that pipe.
 const mountNSEnv = "GO_LLM_SQLITETEST_MOUNTNS"
 
 // proofFD is the descriptor at which InMountNamespace's child reads its
@@ -41,10 +42,14 @@ func init() { passOnFiles = passOnProof }
 // never reaches a mount, and that a namespace refusing mounts skips A2.
 var mount = syscall.Mount
 
+// runChild runs InMountNamespace's child. A test replaces it to show what a
+// refused namespaced start reports.
+var runChild = (*exec.Cmd).CombinedOutput
+
 // readFD and readlink are the reads requireOwnMountNamespace's proof takes:
-// what proofFD is and the proof on it, and this process's own mount
-// namespace. A test replaces them to show that an environment denying any of
-// them skips A2.
+// what proofFD is, the proof on it, and this process's own mount namespace. A
+// test replaces them to show that an environment denying any of them skips
+// A2.
 var (
 	readFD   = syscall.Read
 	readlink = os.Readlink
@@ -58,10 +63,11 @@ var (
 // proving it has a mount namespace of its own (requireOwnMountNamespace) and
 // that the namespace can bind-mount (probeMounts).
 //
-// It skips t when the kernel refuses the new namespaces (namespaceRefused),
-// and the child skips t, at its top level, when the namespace denies the
-// proof's reads or refuses mounts. A failure to start the test binary fails
-// t. Call it first, after any t.Setenv the child must inherit.
+// It skips t when the namespaced start is refused (namespaceRefused), and the
+// child skips t, at its top level, when the namespace denies the proof's
+// reads or refuses mounts; RequireA2Env=1 fails t instead of each such skip.
+// A failure to start the test binary fails t. Call it first, after any
+// t.Setenv the child must inherit.
 func InMountNamespace(t *testing.T) bool {
 	t.Helper()
 	if os.Getenv(mountNSEnv) != "" {
@@ -78,25 +84,25 @@ func InMountNamespace(t *testing.T) bool {
 		t.Fatalf("read this process's mount namespace: %v", err)
 	}
 	nonce := rand.Text()
-	r, err := proofPipe(nonce + " " + self)
+	r, marker, err := proofPipe(nonce, nonce+" "+self)
 	if err != nil {
 		t.Fatalf("write the A2 child's proof: %v", err)
 	}
 	defer func() { _ = r.Close() }()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+regexp.QuoteMeta(name)+"$", "-test.v", "-test.count=1")
-	cmd.Env = append(os.Environ(), mountNSEnv+"="+nonce)
+	cmd.Env = append(os.Environ(), marker)
 	cmd.ExtraFiles = []*os.File{r} // proofFD in the child
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
 		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 	}
-	out, err := cmd.CombinedOutput()
+	out, err := runChild(cmd)
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {
 		var plain error
 		if namespaceRefused(err, func() error { plain = startsWithoutNamespaces(t); return plain }) {
-			t.Skipf("A2 needs a new user and mount namespace, which this system refuses to create: %v (the test binary starts without them)", err)
+			skipA2(t, "A2's start in a new user and mount namespace was refused (%v), while the test binary starts without the namespaces; Go reports a refused clone, a refused uid or gid map and an exec refused inside the namespace alike", err)
 		}
 		if plain != nil {
 			t.Fatalf("start the A2 child in a new user and mount namespace: %v; without them: %v (not a namespace refusal: the test binary does not start)", err, plain)
@@ -108,14 +114,16 @@ func InMountNamespace(t *testing.T) bool {
 }
 
 // namespaceRefused reports whether err, from starting InMountNamespace's
-// child, is the kernel refusing the new user or mount namespace: EPERM (user
-// namespaces disabled for this user, a seccomp filter refusing the clone, as
-// Docker's default profile does, or a refused uid or gid map), EINVAL (no
-// namespace support), ENOSPC or EUSERS (a namespace limit reached). execve
-// can return EPERM or EINVAL too, after the clone succeeded, so one of these
-// is a refusal only when the same binary starts without the namespaces
-// (startsPlain returns nil). Anything else, EACCES and ENOENT included, is a
-// failure to start the test binary.
+// child, can be the namespaced start refused: EPERM (user namespaces
+// disabled for this user, a seccomp filter refusing the clone, as Docker's
+// default profile does, a refused uid or gid map, or an exec refused inside
+// the new namespace), EINVAL (no namespace support), ENOSPC or EUSERS (a
+// namespace limit reached), and the same binary starts without the
+// namespaces (startsPlain returns nil). Go reports a refused clone and an
+// error after it alike (syscall.forkExec returns both as a bare Errno), so
+// this is all that can be known. Anything else, EACCES and ENOENT included,
+// or one of these when the binary does not start without the namespaces
+// either, is a failure to start the test binary.
 func namespaceRefused(err error, startsPlain func() error) bool {
 	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EINVAL, syscall.ENOSPC, syscall.EUSERS} {
 		if errors.Is(err, errno) {
@@ -138,38 +146,41 @@ func startsWithoutNamespaces(t *testing.T) error {
 }
 
 // proofPipe returns the read end of a pipe that holds text and is closed for
-// writing, to pass to a child at proofFD.
-func proofPipe(text string) (*os.File, error) {
+// writing, to pass to a child at proofFD, and the mountNSEnv entry naming
+// nonce and that pipe.
+func proofPipe(nonce, text string) (*os.File, string, error) {
 	r, w, err := os.Pipe()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	_, err = io.WriteString(w, text)
 	if cerr := w.Close(); err == nil {
 		err = cerr
 	}
+	var st syscall.Stat_t
+	if err == nil {
+		err = syscall.Fstat(int(r.Fd()), &st)
+	}
 	if err != nil {
 		_ = r.Close()
-		return nil, err
+		return nil, "", err
 	}
-	return r, nil
+	return r, fmt.Sprintf("%s=%s:%d", mountNSEnv, nonce, st.Ino), nil
 }
 
-// readProof reads descriptor proofFD to its end. It touches only a pipe: a
-// process given no proof can hold anything there, the Go runtime's own
-// cgroup file included, and that is refused unread. It reads without
-// blocking, so a pipe still open for writing elsewhere refuses (EAGAIN)
-// rather than waits, and refuses more than any proof holds.
-func readProof() (string, error) {
+// readProof reads the proof at descriptor proofFD, and touches that
+// descriptor only once its link names the pipe the marker records
+// (pipe:[<inode>]): an inherited descriptor, a foreign pipe or file or the Go
+// runtime's own cgroup file, is refused unread, its offset, queued bytes and
+// flags as they were. The proof's own pipe was closed for writing before
+// this process started, so the read ends.
+func readProof(pipe string) (string, error) {
 	kind, err := readlink(fmt.Sprintf("/proc/self/fd/%d", proofFD))
 	if err != nil {
 		return "", err
 	}
-	if !strings.HasPrefix(kind, "pipe:[") {
-		return "", fmt.Errorf("it is %s, not the proof's pipe", kind)
-	}
-	if err := syscall.SetNonblock(proofFD, true); err != nil {
-		return "", err
+	if kind != pipe {
+		return "", fmt.Errorf("it is %s, not the proof's %s; left untouched", kind, pipe)
 	}
 	var text []byte
 	buf := make([]byte, 512)
@@ -190,30 +201,35 @@ func readProof() (string, error) {
 
 // requireOwnMountNamespace ends t, before anything is mounted, unless this
 // process runs in a mount namespace other than the one its A2 parent was in.
-// Descriptor proofFD must hold the nonce mountNSEnv holds and a mount
-// namespace, and this process's own mount namespace must differ from it. A
-// stale or inherited value comes without the descriptor, or with one that
-// does not repeat it, or with this process's own namespace, and fails t. An
-// environment that denies either read (EACCES, EPERM: AppArmor's restricted
-// user namespaces) skips t, at the child's top level, with nothing mounted.
-// Never a mount without the proof.
+// mountNSEnv must name a nonce and the pipe at descriptor proofFD; that pipe
+// must hold the same nonce and a mount namespace, and this process's own
+// mount namespace must differ from it. A stale or inherited value comes
+// without that pipe, or with a proof that does not repeat it, or with this
+// process's own namespace, and fails t. An environment that denies one of
+// the reads (EACCES, EPERM: AppArmor's restricted user namespaces) skips t,
+// at the child's top level, with nothing mounted (skipA2). Never a mount
+// without the proof.
 func requireOwnMountNamespace(t *testing.T) {
 	t.Helper()
-	nonce := os.Getenv(mountNSEnv)
+	marker := os.Getenv(mountNSEnv)
 	denied := func(what string, err error) {
 		t.Helper()
 		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
-			t.Skipf("A2 cannot read its isolation proof (%s: %v), so nothing was mounted: unprivileged user namespaces are restricted here, for example by AppArmor's kernel.apparmor_restrict_unprivileged_userns", what, err)
+			skipA2(t, "A2 cannot read its isolation proof (%s: %v), so nothing was mounted: unprivileged user namespaces are restricted here, for example by AppArmor's kernel.apparmor_restrict_unprivileged_userns", what, err)
 		}
 	}
-	text, err := readProof()
+	nonce, ino, _ := strings.Cut(marker, ":")
+	if _, err := strconv.ParseUint(ino, 10, 64); nonce == "" || err != nil {
+		t.Fatalf("A2 refuses to mount: %s=%q does not name a nonce and the proof's pipe", mountNSEnv, marker)
+	}
+	text, err := readProof("pipe:[" + ino + "]")
 	if err != nil {
 		denied(fmt.Sprintf("descriptor %d", proofFD), err)
-		t.Fatalf("A2 refuses to mount: read descriptor %d, the proof %s=%q needs: %v", proofFD, mountNSEnv, nonce, err)
+		t.Fatalf("A2 refuses to mount: read descriptor %d, the proof %s=%q needs: %v", proofFD, mountNSEnv, marker, err)
 	}
 	got, parent, _ := strings.Cut(text, " ")
 	if got != nonce {
-		t.Fatalf("A2 refuses to mount: descriptor %d does not carry the nonce %s=%q holds", proofFD, mountNSEnv, nonce)
+		t.Fatalf("A2 refuses to mount: descriptor %d does not carry the nonce %s=%q holds", proofFD, mountNSEnv, marker)
 	}
 	_ = syscall.Close(proofFD) // the proof's own pipe, read to its end
 	if !strings.HasPrefix(parent, "mnt:[") || !strings.HasSuffix(parent, "]") {
@@ -231,18 +247,20 @@ func requireOwnMountNamespace(t *testing.T) {
 }
 
 // passOnProof gives a process InOwnProcess starts inside A2's namespace the
-// proof this process checked, at its own proofFD, so it can prove its
-// isolation as this process did; only from a process that proved its own.
-func passOnProof() ([]*os.File, error) {
+// proof this process checked, in a pipe of its own at its proofFD, and the
+// mountNSEnv entry naming it, so it can prove its isolation as this process
+// did; only from a process that proved its own.
+func passOnProof() ([]*os.File, []string, error) {
 	p := proof.Load()
 	if p == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	r, err := proofPipe(*p)
+	nonce, _, _ := strings.Cut(*p, " ")
+	r, marker, err := proofPipe(nonce, *p)
 	if err != nil {
-		return nil, fmt.Errorf("pass on the A2 proof: %w", err)
+		return nil, nil, fmt.Errorf("pass on the A2 proof: %w", err)
 	}
-	return []*os.File{r}, nil
+	return []*os.File{r}, []string{marker}, nil
 }
 
 // probeMounts makes the namespace's mounts private, then binds one new
@@ -250,8 +268,9 @@ func passOnProof() ([]*os.File, error) {
 // test. A namespace that withholds mounts (EPERM, EACCES: an unprivileged
 // user namespace whose capabilities a security module withholds, as Ubuntu's
 // AppArmor does under kernel.apparmor_restrict_unprivileged_userns) skips the
-// whole test with the reason, never one leaf at a time, so the parent reports
-// SKIP rather than a PASS over skipped rows. Any other mount error fails t.
+// whole test with the reason (skipA2), never one leaf at a time, so the
+// parent reports SKIP rather than a PASS over skipped rows. Any other mount
+// error fails t.
 func probeMounts(t *testing.T) {
 	t.Helper()
 	check := func(what string, err error) {
@@ -259,7 +278,7 @@ func probeMounts(t *testing.T) {
 		switch {
 		case err == nil:
 		case errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES):
-			t.Skipf("A2 cannot %s in its user namespace (%v): unprivileged user namespaces are restricted here, for example by AppArmor's kernel.apparmor_restrict_unprivileged_userns", what, err)
+			skipA2(t, "A2 cannot %s in its user namespace (%v): unprivileged user namespaces are restricted here, for example by AppArmor's kernel.apparmor_restrict_unprivileged_userns", what, err)
 		default:
 			t.Fatalf("A2 mount probe: %s: %v", what, err)
 		}

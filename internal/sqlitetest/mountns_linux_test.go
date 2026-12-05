@@ -2,7 +2,9 @@ package sqlitetest
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -27,26 +29,68 @@ func runSelf(t *testing.T, name string, files []*os.File, env ...string) (string
 	return string(out), err
 }
 
+// topVerdict reports whether a helper run of the top-level test name ended
+// as verdict ("SKIP" or "FAIL") at its top level, with the exit that verdict
+// gives: SKIP only with a successful exit, FAIL only with a failed one. A
+// helper's reasons are read only after this holds.
+func topVerdict(out string, err error, name, verdict string) bool {
+	if (err == nil) == (verdict == "FAIL") {
+		return false
+	}
+	return regexp.MustCompile(`(?m)^--- ` + verdict + `: ` + regexp.QuoteMeta(name) + ` \(`).MatchString(out)
+}
+
+// neverTried are the reasons for which A2's helper never reaches a mount:
+// the namespaced start was refused, or the namespace denied the proof.
+var neverTried = []string{"A2's start in a new user and mount namespace was refused", "A2 cannot read its isolation proof"}
+
+// mountsNeverTried reports whether a helper run of the top-level test name
+// ended as want at its top level, with the matching exit, and names a
+// neverTried reason: only then is there nothing for a mount test to show.
+func mountsNeverTried(out string, err error, name, want string) bool {
+	if !topVerdict(out, err, name, want) {
+		return false
+	}
+	for _, r := range neverTried {
+		if strings.Contains(out, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// fileFlags is the file status flags (F_GETFL) of descriptor fd.
+func fileFlags(t *testing.T, fd uintptr) uintptr {
+	t.Helper()
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETFL, 0)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	return flags
+}
+
 // TestA2ChildRefusesWithoutOwnNamespace is the fail-closed half of A2's
 // isolation (#891): a process that finds mountNSEnv set but was not given a
-// mount namespace of its own never mounts, whatever the value says. Each row
-// runs InMountNamespace's and EnterBindMountAlias's child path in a child
-// process started with no new namespace and mountNSEnv in its environment, as
-// an inherited or stale value would be, and with mount replaced by a
-// recorder, so nothing is mounted even when the check is broken.
+// mount namespace of its own never mounts, whatever the value says, and
+// never touches a descriptor that is not its proof. Each row runs
+// InMountNamespace's and EnterBindMountAlias's child path in a child process
+// started with no new namespace and mountNSEnv in its environment, as an
+// inherited or stale value would be, and with mount replaced by a recorder,
+// so nothing is mounted even when the check is broken.
 //
 // Refusing rows (FAIL, "A2 refuses to mount"): everything a real parent
-// passes (its nonce and its proof), so only the comparison with the child's
-// own namespace refuses; the nonce without the descriptor (where the Go
-// runtime keeps its cgroup file at 3, it is refused unread); a proof that
-// does not repeat the nonce; a proof naming no mount namespace; a pipe still
-// open for writing; the proof in a file, not a pipe; the value format before
-// #891's fix round 2. Denied rows (SKIP at the test's top level, nothing
-// mounted): the real proof, with the read of the descriptor's kind, of the
-// proof, or of this process's namespace denied, as AppArmor's restricted
-// user namespaces deny reads. Named mutations: drop the check in
-// requireOwnMountNamespace (every row calls mount); fail a denied read
-// instead of skipping it (the denied rows fail).
+// passes, so only the comparison with the child's own namespace refuses; the
+// value without the descriptor (where the Go runtime keeps its cgroup file at
+// 3, refused unread); a proof that does not repeat the nonce; a proof naming
+// no mount namespace; a foreign pipe with queued bytes and a foreign file,
+// each of which keeps its bytes, offset and flags; the value format of fix
+// round 2. Denied rows: the real proof, with the read of the descriptor's
+// link, of the proof, or of this process's namespace denied, as AppArmor's
+// restricted user namespaces deny reads: SKIP at the test's top level, and
+// FAIL naming the reason under RequireA2Env=1. Named mutations: drop the
+// check in requireOwnMountNamespace (every row calls mount); read or set
+// flags on descriptor 3 before its identity check (the foreign rows lose
+// bytes, offset or flags); fail a denied read instead of skipping it.
 func TestA2ChildRefusesWithoutOwnNamespace(t *testing.T) {
 	if role := os.Getenv(mountnsHelperEnv); strings.HasPrefix(role, "refusal") {
 		mount = func(source, target, _ string, _ uintptr, _ string) error {
@@ -80,67 +124,110 @@ func TestA2ChildRefusesWithoutOwnNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	nonce := rand.Text()
-	pipe := func(text string) []*os.File {
-		r, err := proofPipe(text)
+	// proofFor is a proof pipe holding text, and the mountNSEnv value naming
+	// nonce and that pipe.
+	proofFor := func(t *testing.T, text string) ([]*os.File, string) {
+		r, marker, err := proofPipe(nonce, text)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = r.Close() })
-		return []*os.File{r}
+		return []*os.File{r}, strings.TrimPrefix(marker, mountNSEnv+"=")
 	}
-	open := func() []*os.File {
+	real := func(t *testing.T) ([]*os.File, string, func(*testing.T)) {
+		files, marker := proofFor(t, nonce+" "+self)
+		return files, marker, nil
+	}
+	foreignPipe := func(t *testing.T) ([]*os.File, string, func(*testing.T)) {
 		r, w, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _, _ = r.Close(), w.Close() })
-		return []*os.File{r}
+		const queued = "bytes the pipe's owner still needs"
+		if _, err := io.WriteString(w, queued); err != nil {
+			t.Fatal(err)
+		}
+		// Fd leaves the pipe blocking, as the child gets it, and does so again
+		// on every call: read the flags afterwards through this fd, not Fd.
+		fd := r.Fd()
+		flags := fileFlags(t, fd)
+		_, marker := proofFor(t, nonce+" "+self)
+		return []*os.File{r}, marker, func(t *testing.T) {
+			if got := fileFlags(t, fd); got != flags {
+				t.Errorf("the foreign pipe's flags are %#x after the child, want %#x", got, flags)
+			}
+			_ = w.Close()
+			if got, err := io.ReadAll(r); err != nil || string(got) != queued {
+				t.Errorf("the foreign pipe holds %q (%v) after the child, want %q", got, err, queued)
+			}
+		}
 	}
-	file := func() []*os.File {
-		f, err := os.CreateTemp(t.TempDir(), "proof")
+	foreignFile := func(t *testing.T) ([]*os.File, string, func(*testing.T)) {
+		f, err := os.CreateTemp(t.TempDir(), "foreign")
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = f.Close() })
 		if _, err := f.WriteString(nonce + " " + self); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.Seek(0, 0); err != nil {
+		const offset = 5
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = f.Close() })
-		return []*os.File{f}
+		fd := f.Fd()
+		flags := fileFlags(t, fd)
+		_, marker := proofFor(t, nonce+" "+self)
+		return []*os.File{f}, marker, func(t *testing.T) {
+			if got := fileFlags(t, fd); got != flags {
+				t.Errorf("the foreign file's flags are %#x after the child, want %#x", got, flags)
+			}
+			if got, err := f.Seek(0, io.SeekCurrent); err != nil || got != offset {
+				t.Errorf("the foreign file's offset is %d (%v) after the child, want %d", got, err, offset)
+			}
+		}
 	}
 	for _, tc := range []struct {
-		name, role, marker string
-		files              func() []*os.File
-		reason             string
-		skip               bool
+		name, role, require string
+		setup               func(*testing.T) ([]*os.File, string, func(*testing.T))
+		want, reason        string
 	}{
-		{"a real parent's nonce and proof", "refusal", nonce, func() []*os.File { return pipe(nonce + " " + self) }, "shares mount namespace", false},
-		{"the nonce without the descriptor", "refusal", nonce, func() []*os.File { return nil }, "read descriptor 3", false},
-		{"a proof with another nonce", "refusal", nonce, func() []*os.File { return pipe(rand.Text() + " " + self) }, "does not carry the nonce", false},
-		{"a proof naming no mount namespace", "refusal", nonce, func() []*os.File { return pipe(nonce + " net:[1]") }, "not a mount namespace", false},
-		{"a descriptor still open for writing", "refusal", nonce, open, "resource temporarily unavailable", false},
-		{"a file holding the proof, not a pipe", "refusal", nonce, file, "not the proof's pipe", false},
-		{"the value before fix round 2", "refusal", fmt.Sprintf("%d:4:4026532585", os.Getpid()), func() []*os.File { return pipe(nonce + " " + self) }, "does not carry the nonce", false},
-		{"the descriptor's kind read denied", "refusal-deny-fd", nonce, func() []*os.File { return pipe(nonce + " " + self) }, "A2 cannot read its isolation proof (descriptor 3: readlink /proc/self/fd/3: permission denied)", true},
-		{"the proof's read denied", "refusal-deny-proof", nonce, func() []*os.File { return pipe(nonce + " " + self) }, "A2 cannot read its isolation proof (descriptor 3: permission denied)", true},
-		{"this process's namespace read denied", "refusal-deny-self", nonce, func() []*os.File { return pipe(nonce + " " + self) }, "A2 cannot read its isolation proof (this process's mount namespace: readlink /proc/self/ns/mnt: operation not permitted)", true},
+		{"a real parent's value and proof", "refusal", "", real, "FAIL", "A2 refuses to mount: this process shares mount namespace"},
+		{"the value without the descriptor", "refusal", "", func(t *testing.T) ([]*os.File, string, func(*testing.T)) {
+			_, marker := proofFor(t, nonce+" "+self)
+			return nil, marker, nil
+		}, "FAIL", "A2 refuses to mount: read descriptor 3"},
+		{"a proof with another nonce", "refusal", "", func(t *testing.T) ([]*os.File, string, func(*testing.T)) {
+			files, marker := proofFor(t, rand.Text()+" "+self)
+			return files, marker, nil
+		}, "FAIL", "A2 refuses to mount: descriptor 3 does not carry the nonce"},
+		{"a proof naming no mount namespace", "refusal", "", func(t *testing.T) ([]*os.File, string, func(*testing.T)) {
+			files, marker := proofFor(t, nonce+" net:[1]")
+			return files, marker, nil
+		}, "FAIL", "not a mount namespace"},
+		{"a foreign pipe with queued bytes", "refusal", "", foreignPipe, "FAIL", "not the proof's pipe:["},
+		{"a foreign file holding the proof", "refusal", "", foreignFile, "FAIL", "not the proof's pipe:["},
+		{"the value of fix round 2 (a bare nonce)", "refusal", "", func(t *testing.T) ([]*os.File, string, func(*testing.T)) {
+			files, _ := proofFor(t, nonce+" "+self)
+			return files, nonce, nil
+		}, "FAIL", "does not name a nonce and the proof's pipe"},
+		{"the descriptor's link read denied", "refusal-deny-fd", "", real, "SKIP", "A2 cannot read its isolation proof (descriptor 3: readlink /proc/self/fd/3: permission denied)"},
+		{"the proof's read denied", "refusal-deny-proof", "", real, "SKIP", "A2 cannot read its isolation proof (descriptor 3: permission denied)"},
+		{"this process's namespace read denied", "refusal-deny-self", "", real, "SKIP", "A2 cannot read its isolation proof (this process's mount namespace: readlink /proc/self/ns/mnt: operation not permitted)"},
+		{"the proof's read denied, required", "refusal-deny-proof", "1", real, "FAIL", RequireA2Env + "=1, but the A2 harness cannot run here: A2 cannot read its isolation proof (descriptor 3: permission denied)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := runSelf(t, name, tc.files(), mountnsHelperEnv+"="+tc.role, mountNSEnv+"="+tc.marker)
+			files, marker, after := tc.setup(t)
+			out, err := runSelf(t, name, files, mountnsHelperEnv+"="+tc.role, mountNSEnv+"="+marker, RequireA2Env+"="+tc.require)
 			if strings.Contains(out, "A2 MOUNT CALLED") {
-				t.Fatalf("%s=%q: the child called mount:\n%s", mountNSEnv, tc.marker, out)
+				t.Fatalf("%s=%q: the child called mount:\n%s", mountNSEnv, marker, out)
 			}
-			if tc.skip {
-				top := regexp.MustCompile(`(?m)^--- SKIP: ` + regexp.QuoteMeta(name) + ` \(`)
-				if err != nil || !top.MatchString(out) || !strings.Contains(out, tc.reason) {
-					t.Fatalf("%s=%q: exit %v; want the test skipped at its top level, naming %q:\n%s", mountNSEnv, tc.marker, err, tc.reason, out)
-				}
-				return
+			if !topVerdict(out, err, name, tc.want) || !strings.Contains(out, tc.reason) {
+				t.Fatalf("%s=%q: exit %v; want %s at the test's top level, naming %q:\n%s", mountNSEnv, marker, err, tc.want, tc.reason, out)
 			}
-			if err == nil || !strings.Contains(out, "A2 refuses to mount") || !strings.Contains(out, tc.reason) {
-				t.Fatalf("%s=%q: exit %v; want a refusal naming %q:\n%s", mountNSEnv, tc.marker, err, tc.reason, out)
+			if after != nil {
+				after(t)
 			}
 		})
 	}
@@ -148,14 +235,15 @@ func TestA2ChildRefusesWithoutOwnNamespace(t *testing.T) {
 
 // TestA2SkipsWholeTestWhenMountsAreRefused shows that a namespace which
 // refuses mounts skips an A2 test at its top level, with the mount reason,
-// rather than passing it over skipped rows (#891). Its helper is an A2 test
-// with one bind-mount row, whose mount always fails with EPERM, as an
-// unprivileged user namespace under AppArmor's restriction does; the helper
-// must report SKIP with that reason, and the row must not run. Where the
-// kernel refuses the namespace itself, or the namespace denies the isolation
-// proof, mounts are never tried, there is nothing to show, and it skips.
-// Named mutation: skip per row in EnterBindMountAlias instead of in
-// probeMounts (the helper reports PASS).
+// rather than passing it over skipped rows, and that RequireA2Env=1 fails it
+// with that reason instead (#891). Its helper is an A2 test with one
+// bind-mount row, whose mount always fails with EPERM, as an unprivileged
+// user namespace under AppArmor's restriction does; the row must not run.
+// Where the namespaced start is refused, or the namespace denies the
+// isolation proof, mounts are never tried, there is nothing to show, and it
+// skips (mountsNeverTried, which reads that reason only after the helper's
+// exit and top-level verdict). Named mutation: skip per row in
+// EnterBindMountAlias instead of in probeMounts (the helper reports PASS).
 func TestA2SkipsWholeTestWhenMountsAreRefused(t *testing.T) {
 	if os.Getenv(mountnsHelperEnv) == "deny-mount" {
 		mount = func(string, string, string, uintptr, string) error { return syscall.EPERM }
@@ -165,31 +253,85 @@ func TestA2SkipsWholeTestWhenMountsAreRefused(t *testing.T) {
 		t.Run("row", func(t *testing.T) { EnterBindMountAlias(t) })
 		return
 	}
-	out, err := runSelf(t, t.Name(), nil, mountnsHelperEnv+"=deny-mount")
-	for _, never := range []string{"which this system refuses to create", "A2 cannot read its isolation proof"} {
-		if strings.Contains(out, never) {
-			t.Skipf("mounts are never tried here:\n%s", out)
-		}
-	}
-	top := regexp.MustCompile(`(?m)^--- SKIP: ` + regexp.QuoteMeta(t.Name()) + ` \(`)
-	if err != nil || !top.MatchString(out) || !strings.Contains(out, "A2 cannot make the namespace's mounts private in its user namespace (operation not permitted)") {
-		t.Fatalf("exit %v; want the A2 test skipped at its top level with the mount reason:\n%s", err, out)
-	}
-	if strings.Contains(out, t.Name()+"/row") {
-		t.Fatalf("a row ran after the namespace refused mounts:\n%s", out)
+	name := t.Name()
+	const reason = "A2 cannot make the namespace's mounts private in its user namespace (operation not permitted)"
+	for _, tc := range []struct {
+		name, require, want, reason string
+	}{
+		{"mounts denied", "", "SKIP", reason},
+		{"mounts denied, required", "1", "FAIL", RequireA2Env + "=1, but the A2 harness cannot run here: " + reason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runSelf(t, name, nil, mountnsHelperEnv+"=deny-mount", RequireA2Env+"="+tc.require)
+			if mountsNeverTried(out, err, name, tc.want) {
+				skipA2(t, "mounts are never tried here:\n%s", out)
+			}
+			if !topVerdict(out, err, name, tc.want) || !strings.Contains(out, tc.reason) {
+				t.Fatalf("exit %v; want %s at the A2 test's top level with the mount reason %q:\n%s", err, tc.want, tc.reason, out)
+			}
+			if strings.Contains(out, name+"/row") {
+				t.Fatalf("a row ran after the namespace refused mounts:\n%s", out)
+			}
+		})
 	}
 }
 
-// TestNamespaceRefusedSeparatesStartFailures pins InMountNamespace's skip
-// rule (#891): a start error skips A2 only when it is the kernel refusing the
-// namespace (EPERM, EINVAL, ENOSPC, EUSERS) and the test binary starts
-// without the namespaces. The same errno from execve after the clone
-// succeeded (the binary does not start without them either) is a failure, as
-// is EACCES, ENOENT or ENOEXEC. Errors arrive as fork/exec path errors. It
-// also starts the real test binary without the namespaces. Named mutation:
-// skip on EPERM without starting the binary again (the exec rows fail).
+// TestMountsNeverTriedNeedsTheVerdictFirst pins how a helper's "nothing to
+// show" reason is accepted (#891): only from a run whose exit and top-level
+// verdict match what was wanted. A helper that prints the reason and then
+// fails, or never reaches a top-level verdict, or reports it on a row, is
+// not accepted. Named mutation: read the reason before the exit and the
+// verdict line (the failing rows are accepted).
+func TestMountsNeverTriedNeedsTheVerdictFirst(t *testing.T) {
+	const name = "TestA2Helper"
+	reason := "    x_test.go:1: A2 cannot read its isolation proof (descriptor 3: permission denied)\n"
+	failed := errors.New("exit status 1")
+	for _, tc := range []struct {
+		name, out string
+		err       error
+		want      string
+		accepted  bool
+	}{
+		{"the reason, a top-level SKIP and a successful exit", reason + "--- SKIP: TestA2Helper (0.00s)\nPASS\n", nil, "SKIP", true},
+		{"the reason, then a failed exit", reason + "--- FAIL: TestA2Helper (0.00s)\nFAIL\n", failed, "SKIP", false},
+		{"the reason and a top-level SKIP, but a failed exit", reason + "--- SKIP: TestA2Helper (0.00s)\n", failed, "SKIP", false},
+		{"the reason and no top-level verdict", reason, nil, "SKIP", false},
+		{"the reason on a row's SKIP", reason + "    --- SKIP: TestA2Helper/row (0.00s)\n--- PASS: TestA2Helper (0.00s)\n", nil, "SKIP", false},
+		{"no reason", "--- SKIP: TestA2Helper (0.00s)\n", nil, "SKIP", false},
+		{"required: the reason, a top-level FAIL and a failed exit", reason + "--- FAIL: TestA2Helper (0.00s)\n", failed, "FAIL", true},
+		{"required: a top-level FAIL with a successful exit", reason + "--- FAIL: TestA2Helper (0.00s)\n", nil, "FAIL", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mountsNeverTried(tc.out, tc.err, name, tc.want); got != tc.accepted {
+				t.Errorf("mountsNeverTried(exit %v, want %s) = %v, want %v:\n%s", tc.err, tc.want, got, tc.accepted, tc.out)
+			}
+		})
+	}
+}
+
+// TestNamespaceRefusedSeparatesStartFailures pins InMountNamespace's rule for
+// a failed start (#891). Go reports a refused clone, a refused uid or gid map
+// and an exec refused inside the new namespace alike, so EPERM, EINVAL,
+// ENOSPC or EUSERS counts as the namespaced start refused when the test
+// binary starts without the namespaces, and as a failure to start when it
+// does not; EACCES, ENOENT or ENOEXEC is always a failure. Then, through
+// InMountNamespace with its start replaced: a namespaced start refused with
+// EPERM while the binary starts without the namespaces skips, naming what is
+// known, and fails under RequireA2Env=1. It also starts the real test binary
+// without the namespaces. Named mutations: skip on EPERM without starting
+// the binary again (the "does not start without them" rows fail); skip the
+// refused start whatever RequireA2Env says (the required row fails).
 func TestNamespaceRefusedSeparatesStartFailures(t *testing.T) {
-	execFails := func(errno syscall.Errno) error {
+	if os.Getenv(mountnsHelperEnv) == "start-eperm" {
+		runChild = func(cmd *exec.Cmd) ([]byte, error) {
+			return nil, &os.PathError{Op: "fork/exec", Path: cmd.Path, Err: syscall.EPERM}
+		}
+		if InMountNamespace(t) {
+			t.Fatal("a helper with no namespace took the child's path")
+		}
+		t.Fatal("InMountNamespace returned after a refused start")
+	}
+	startFails := func(errno syscall.Errno) error {
 		return &os.PathError{Op: "fork/exec", Path: os.Args[0], Err: errno}
 	}
 	for _, tc := range []struct {
@@ -198,19 +340,35 @@ func TestNamespaceRefusedSeparatesStartFailures(t *testing.T) {
 		plain error // the start without the namespaces; nil: it started
 		want  bool
 	}{
-		{"clone refused (EPERM)", syscall.EPERM, nil, true},
-		{"exec refused after the clone (EPERM)", syscall.EPERM, execFails(syscall.EPERM), false},
-		{"no namespace support (EINVAL)", syscall.EINVAL, nil, true},
-		{"exec refused after the clone (EINVAL)", syscall.EINVAL, execFails(syscall.EINVAL), false},
-		{"namespace limit (ENOSPC)", syscall.ENOSPC, nil, true},
-		{"namespace limit (EUSERS)", syscall.EUSERS, nil, true},
+		{"EPERM, the binary starts without the namespaces", syscall.EPERM, nil, true},
+		{"EPERM, the binary does not start without them either", syscall.EPERM, startFails(syscall.EPERM), false},
+		{"EINVAL, the binary starts without the namespaces", syscall.EINVAL, nil, true},
+		{"EINVAL, the binary does not start without them either", syscall.EINVAL, startFails(syscall.EINVAL), false},
+		{"ENOSPC, the binary starts without the namespaces", syscall.ENOSPC, nil, true},
+		{"EUSERS, the binary starts without the namespaces", syscall.EUSERS, nil, true},
 		{"binary not executable (EACCES)", syscall.EACCES, nil, false},
 		{"binary missing (ENOENT)", syscall.ENOENT, nil, false},
 		{"binary not executable format (ENOEXEC)", syscall.ENOEXEC, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := namespaceRefused(execFails(tc.errno), func() error { return tc.plain }); got != tc.want {
+			if got := namespaceRefused(startFails(tc.errno), func() error { return tc.plain }); got != tc.want {
 				t.Errorf("namespaceRefused(%v) with the start without namespaces %v = %v, want %v", tc.errno, tc.plain, got, tc.want)
+			}
+		})
+	}
+	name := t.Name()
+	const refused = "A2's start in a new user and mount namespace was refused (fork/exec "
+	const known = "while the test binary starts without the namespaces; Go reports a refused clone, a refused uid or gid map and an exec refused inside the namespace alike"
+	for _, tc := range []struct {
+		name, require, want, reason string
+	}{
+		{"a namespaced start refused with EPERM, the binary starts without the namespaces", "", "SKIP", refused},
+		{"the same, required", "1", "FAIL", RequireA2Env + "=1, but the A2 harness cannot run here: " + refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runSelf(t, name, nil, mountnsHelperEnv+"=start-eperm", RequireA2Env+"="+tc.require)
+			if !topVerdict(out, err, name, tc.want) || !strings.Contains(out, tc.reason) || !strings.Contains(out, known) {
+				t.Fatalf("exit %v; want %s at the test's top level, naming %q and %q:\n%s", err, tc.want, tc.reason, known, out)
 			}
 		})
 	}
