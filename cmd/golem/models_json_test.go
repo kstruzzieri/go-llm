@@ -545,7 +545,8 @@ func TestRedirectOnFirstListingFatalLineSafe(t *testing.T) {
 	}{
 		{"models", []string{"models", "-config", cfg, "-root", t.TempDir(), "-no-probe"}},
 		{"models -json", []string{"models", "-json", "-config", cfg, "-root", t.TempDir(), "-no-probe"}},
-		{"startup", []string{"-p", "hi", "-config", cfg, "-root", t.TempDir(), "-no-auto-index"}},
+		// -no-probe: no port scan, so the first bootstrap listing is the mock's.
+		{"startup", []string{"-p", "hi", "-config", cfg, "-root", t.TempDir(), "-no-auto-index", "-no-probe"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := lists.Load()
