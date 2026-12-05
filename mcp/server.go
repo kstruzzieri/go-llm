@@ -375,6 +375,23 @@ func openRetrievalFeedbackWeighter(ctx context.Context, path string) (*sql.DB, r
 	return db, feedback.NewWeightReader(store, feedback.DefaultConfig()), nil
 }
 
+// StoreOpenError is NewServer's error when a database it was asked to open
+// fails (#891). Store names which: "RAG store", "transcript store" or
+// "agent memory store". Err is the opener's error, kept for errors.Is and
+// errors.As; its text, and so Error's, can quote the database input the
+// option was given, a file: URI's query included. A display that must not
+// print that input prints Store and a bounded cause of Err instead.
+type StoreOpenError struct {
+	Store string
+	Err   error
+}
+
+// Error is "mcp: open <Store>: " and Err's text.
+func (e *StoreOpenError) Error() string { return "mcp: open " + e.Store + ": " + e.Err.Error() }
+
+// Unwrap returns Err.
+func (e *StoreOpenError) Unwrap() error { return e.Err }
+
 // NewServer creates and initializes an MCP server with the given options.
 // Failures during initialization are non-fatal: the server starts in
 // degraded mode when Ollama is unavailable or configuration is missing.
@@ -482,12 +499,14 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 		store, err := rag.NewSQLiteStoreCreatingDir(s.ragPath)
 		if err != nil {
 			cleanupStartupFailure()
-			return nil, fmt.Errorf("mcp: open RAG store: %w", err)
+			return nil, &StoreOpenError{Store: "RAG store", Err: err}
 		}
 		s.store = store
 		if s.feedbackDBPath != "" {
 			if fdb, weighter, err := openRetrievalFeedbackWeighter(ctx, s.feedbackDBPath); err != nil {
-				log.Printf("mcp: behavioral feedback disabled: %v", err)
+				// The error can quote the database input, a URI query
+				// included (#891): log the stage and a bounded cause.
+				log.Printf("mcp: behavioral feedback disabled: open retrieval feedback db: %s", sqlitedsn.DisplayCause(err))
 			} else {
 				s.feedbackDB = fdb
 				store.SetBehavioralWeighter(weighter)
@@ -504,7 +523,7 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 		ts, err := transcript.Open(ctx, s.transcriptDBPath)
 		if err != nil {
 			cleanupStartupFailure()
-			return nil, fmt.Errorf("mcp: open transcript store: %w", err)
+			return nil, &StoreOpenError{Store: "transcript store", Err: err}
 		}
 		s.transcriptStore = ts
 	}
@@ -523,7 +542,7 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 		})
 		if err != nil {
 			cleanupStartupFailure()
-			return nil, fmt.Errorf("mcp: open agent memory store: %w", err)
+			return nil, &StoreOpenError{Store: "agent memory store", Err: err}
 		}
 		s.agentMemory = rt
 	}

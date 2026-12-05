@@ -41,6 +41,7 @@ A relative plain path given while `$PWD` is absolute but not clean (it has `.` o
 - Golem feedback, the default database and `-feedback-db`: the workspace guard and the writer check and open the same resolved path.
 - Golem `-rag-db`: the path Golem checks and names is the one it opens. It now refuses a repeated `mode` (`mode=memory&mode=rwc`). A value refused before the open (a caller `_pragma`, `vfs`, a repeated or unknown `mode`, a URI naming no file) gets a problem that names no file; its detail can still show a path from a failed walk, never the URI's user or query. Missing files and folders still name the file. A Windows drive root (`C:\`) is refused before the check.
 - #886's limit is fixed on macOS and Linux: the MCP RAG folder and the open come from one resolution, and a relative `file:` URI is read from the operating system's folder for both, so a bind mount that `$PWD` names can no longer put the folder where SQLite does not open, and a `mode=rw` URI whose file exists opens. On Windows, an embedder that sets SQLite's `data_store_directory` is still not followed.
+- The MCP server's log line for a retrieval-feedback database that does not open, and `go-llm-mcp`'s fatal message for a `-rag-db`, `-conversation-db` or `-agent-memory-db` that does not open, now name the store and a fixed reason (or an OS error on the resolved file) instead of printing the value, whose URI query can carry credentials.
 - Error wording changes in places.
 
 #### llm-bench
@@ -56,3 +57,4 @@ New, additive; no existing signature changes:
 - `rag.NewSQLiteStoreCreatingDir`: `rag.NewSQLiteStore` that first creates the folder of the file it resolved (MCP's RAG store uses it).
 - `rag.OpenSQLiteStoreReadOnlyChecked`: `rag.OpenSQLiteStoreReadOnly` that calls a caller's check with the path it is about to open, then opens that same path.
 - `memory.PrepareResolvedDBFile` and `memory.SecureResolvedDBFiles`: `PrepareDBFile` and `SecureDBFiles` for a path that is already resolved, prepared or secured as given, never resolved again.
+- `mcp.StoreOpenError`: `mcp.NewServer`'s error when the RAG, transcript or agent-memory database does not open. It names the store and wraps the opener's error, whose text can quote the database value; the error's text is unchanged.

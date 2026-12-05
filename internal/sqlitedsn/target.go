@@ -3,11 +3,14 @@ package sqlitedsn
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -108,6 +111,26 @@ func Reason(err error) string {
 		return string(r.reason)
 	}
 	return ""
+}
+
+// DisplayCause is words about an opener's err that are safe to print where
+// the database input may carry a credential (#891): Reason's phrase for a
+// resolver refusal; for an OS error whose immediate cause is an errno, on a
+// path that is not a file: URI (a file or folder an opener derived from the
+// resolved Disk), its operation, quoted path and errno; otherwise a fixed
+// sentence. It never reads err's text, which can quote the input, a URI's
+// query included.
+func DisplayCause(err error) string {
+	if r := Reason(err); r != "" {
+		return r
+	}
+	var pe *fs.PathError
+	if errors.As(err, &pe) && !IsFileURI(pe.Path) {
+		if errno, ok := pe.Err.(syscall.Errno); ok {
+			return pe.Op + " " + strconv.Quote(pe.Path) + ": " + errno.Error()
+		}
+	}
+	return "the database could not be opened"
 }
 
 // ResolveTarget answers, once, which DSN go-llm opens for input and which file

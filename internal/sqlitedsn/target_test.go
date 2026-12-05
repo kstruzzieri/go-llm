@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -168,6 +169,32 @@ func TestReasonHoldsNoPartOfTheInput(t *testing.T) {
 	for _, err := range []error{nil, errors.New("not the resolver's")} {
 		if got := Reason(err); got != "" {
 			t.Errorf("Reason(%v) = %q, want \"\"", err, got)
+		}
+	}
+}
+
+// TestDisplayCauseHoldsNoPartOfTheInput (#891, C1): DisplayCause gives a
+// refusal's Reason, an errno PathError's op, quoted path and errno when the
+// path is not a file: URI, and fixed words for anything else, including an
+// error whose text quotes the input. Mutations: return err's text in the
+// fallback; drop the file: URI check.
+func TestDisplayCauseHoldsNoPartOfTheInput(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	const fallback = "the database could not be opened"
+	_, refused := ResolveTarget("file:x.db?token=QUERY_CANARY&mode=bad", Options{})
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"refusal", fmt.Errorf("open %q: %w", "file:x.db?token=QUERY_CANARY", refused), string(reasonModeValue)},
+		{"path error", fmt.Errorf("x: %w", &os.PathError{Op: "mkdir", Path: "/a/b\n", Err: syscall.ENOTDIR}), `mkdir "/a/b\n": ` + syscall.ENOTDIR.Error()},
+		{"URI path error", &os.PathError{Op: "stat", Path: "file:x.db?token=QUERY_CANARY", Err: syscall.ENOENT}, fallback},
+		{"wrapped errno", &os.PathError{Op: "stat", Path: "/a", Err: fmt.Errorf("token=QUERY_CANARY: %w", syscall.ENOENT)}, fallback},
+		{"other", fmt.Errorf("open %q: boom", "file:x.db?token=QUERY_CANARY"), fallback},
+	} {
+		if got := DisplayCause(tc.err); got != tc.want || strings.Contains(got, "CANARY") {
+			t.Errorf("%s: DisplayCause(%v) = %q, want %q", tc.name, tc.err, got, tc.want)
 		}
 	}
 }

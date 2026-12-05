@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -386,4 +387,118 @@ func TestDSNRetrievalFeedbackDeferredTx(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	sqlitetest.AssertNewConnectionDeferredTx(t, db, dsnFileURI(path, ""))
+}
+
+// dsnCanary is a synthetic credential in a database input's query (#891,
+// C1): a display of an opener's error must never show it.
+const dsnCanary = "SYNTH_CANARY_C1"
+
+// captureLog sends the standard logger to a buffer until the test ends. Not
+// parallel: the logger is process-global.
+func captureLog(t *testing.T) *strings.Builder {
+	t.Helper()
+	var buf strings.Builder
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
+	return &buf
+}
+
+// holdSharedMemory holds open a shared-cache in-memory database named by
+// path's file: URI, so a disk URI with cache=shared for path joins it and
+// fails CheckMainFile after resolution.
+func holdSharedMemory(t *testing.T, path string) {
+	t.Helper()
+	held, err := sql.Open("sqlite", dsnFileURI(path, "mode=memory&cache=shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = held.Close() })
+	conn, err := held.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.ExecContext(t.Context(), "CREATE TABLE marker(v TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFeedbackLogShowsNoDatabaseInput is C1's nonfatal half (#891): when the
+// retrieval-feedback database fails to open, the degraded-startup log names
+// the stage and a bounded cause (the resolver's reason, or fixed words after
+// resolution), never the input, whose query can carry a credential. Rows: a
+// resolver refusal, and a first-connection mismatch after resolution, whose
+// wrapped error quotes the input. Mutation: log the error with %v.
+func TestFeedbackLogShowsNoDatabaseInput(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	dir := dsnTempDir(t)
+	collide := filepath.Join(dir, "collide.db")
+	holdSharedMemory(t, collide)
+	for _, tc := range []struct{ name, input, want string }{
+		{"refused", "file:x.db?token=" + dsnCanary + "&mode=bad", "mode is not exactly ro, rw, rwc or memory"},
+		{"after resolution", dsnFileURI(collide, "cache=shared&token="+dsnCanary), "the database could not be opened"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := captureLog(t)
+			t.Chdir(dsnTempDir(t))
+			mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
+			t.Cleanup(mock.Close)
+			s, err := NewServer(t.Context(), WithOllamaURL(mock.URL), WithRAGPath(filepath.Join(dir, tc.name, "rag.db")), WithRetrievalFeedback(tc.input))
+			if err != nil {
+				t.Fatalf("NewServer: %v; want a degraded start", err)
+			}
+			_ = s.Close()
+			out := buf.String()
+			if strings.Contains(out, dsnCanary) {
+				t.Errorf("log shows the database input's query: %q", out)
+			}
+			if want := "mcp: behavioral feedback disabled: open retrieval feedback db: " + tc.want; !strings.Contains(out, want) {
+				t.Errorf("log = %q; want %q", out, want)
+			}
+		})
+	}
+}
+
+// TestStoreOpenErrorKeepsTheDetail (#891, C1): NewServer's error for a
+// database it cannot open is a *StoreOpenError naming the store, and keeps
+// the opener's full error, input included, for library callers; the
+// display boundary (go-llm-mcp) bounds it. Every row is a resolver refusal.
+func TestStoreOpenErrorKeepsTheDetail(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	input := "file:x.db?token=" + dsnCanary + "&mode=bad"
+	for _, tc := range []struct {
+		store string
+		opt   Option
+	}{
+		{"RAG store", WithRAGPath(input)},
+		{"transcript store", WithTranscriptStore(input)},
+		{"agent memory store", WithAgentMemoryPath(input)},
+	} {
+		t.Run(tc.store, func(t *testing.T) {
+			t.Chdir(dsnTempDir(t))
+			mock := httptest.NewServer(routingFallbackHandler(http.HandlerFunc(http.NotFound)))
+			t.Cleanup(mock.Close)
+			opts := []Option{WithOllamaURL(mock.URL), tc.opt}
+			if tc.store != "RAG store" {
+				opts = append(opts, WithRAGDisabled())
+			}
+			s, err := NewServer(t.Context(), opts...)
+			if err == nil {
+				_ = s.Close()
+				t.Fatal("NewServer opened the store; want the mode refusal")
+			}
+			var se *StoreOpenError
+			if !errors.As(err, &se) || se.Store != tc.store {
+				t.Fatalf("NewServer err = %#v; want a *StoreOpenError for %q", err, tc.store)
+			}
+			if want := "mcp: open " + tc.store + ": "; !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), dsnCanary) {
+				t.Errorf("err = %q; want the prefix %q and the opener's full error", err, want)
+			}
+		})
+	}
 }

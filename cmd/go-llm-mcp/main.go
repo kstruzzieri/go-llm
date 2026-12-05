@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/mcp"
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -162,10 +163,17 @@ func main() {
 }
 
 // createServerErr appends the -config remedy to a working-directory key
-// refusal; every other error passes through unchanged.
+// refusal. A database the server could not open (-rag-db,
+// -conversation-db, -agent-memory-db) becomes its store and a bounded cause:
+// the opener's error can quote the flag's value, a file: URI's query
+// included (#891). Every other error passes through unchanged.
 func createServerErr(err error) error {
 	if d, ok := config.DiagnosticOf(err); ok && d.Code == config.CodeKeyReferenceRefused {
 		return fmt.Errorf("%w; pass -config ./models.json to use this file's key references, or set GO_LLM_CONFIG", err)
+	}
+	var store *mcp.StoreOpenError
+	if errors.As(err, &store) {
+		return fmt.Errorf("open %s: %s", store.Store, sqlitedsn.DisplayCause(store.Err))
 	}
 	return err
 }
