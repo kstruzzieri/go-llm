@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,46 +139,86 @@ type sqliteJudgeCache struct {
 	misses atomic.Int64
 }
 
-// resolveJudgeCachePath gives the opener and output guards the same target.
-// Convert plain paths to URIs before Resolve so symlink/.. is not cleaned.
-func resolveJudgeCachePath(path string) (dsn, diskPath string, err error) {
+// resolveJudgeCacheTarget resolves -judge-cache once (#891, spec §8). A
+// whitespace-only input disables the cache without resolving (the flag's own
+// rule). Exact ":memory:" resolves as a Lexical Sentinel, so it gets the
+// final query check. Anything else is a Preserving ReadWrite target with a
+// 5 s busy_timeout default: a relative plain path is anchored at the kernel
+// working directory and keeps its symlink/.. order, as SQLite reads it (D9).
+func resolveJudgeCacheTarget(path string) (t sqlitedsn.Target, disabled bool, err error) {
 	if strings.TrimSpace(path) == "" {
-		return "", "", nil
+		return sqlitedsn.Target{}, true, nil
 	}
+	opts := sqlitedsn.Options{Form: sqlitedsn.Preserving, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second}
 	if path == ":memory:" {
-		return path, "", nil
-	}
-	if sqlitedsn.IsFileURI(path) {
+		opts.Form = sqlitedsn.Lexical
+	} else if sqlitedsn.IsFileURI(path) {
 		// SQLite ignores fragments, so the cache does too; sqlitedsn refuses
 		// one because modernc would read it into the last query value. Cut at
 		// the first "#", as url.Parse does. In a plain path "#" is file name.
 		path, _, _ = strings.Cut(path, "#")
 	}
-	u, err := sqlitedsn.FileURLPreservingPath(path)
-	if err != nil {
-		return "", "", err
-	}
-	return sqlitedsn.Resolve(u.String(), 5*time.Second)
+	t, err = sqlitedsn.ResolveTarget(path, opts)
+	return t, false, err
 }
 
-// openJudgeCache opens (and migrates) the judge cache DB at path. Empty
-// path returns (nil, nil) so callers can disable the cache by passing "".
-// Callers MUST check for a nil concrete pointer before assigning to a
-// judgeCacheStore interface variable to avoid the typed-nil interface trap.
-func openJudgeCache(path string) (*sqliteJudgeCache, error) {
-	dsn, diskPath, err := resolveJudgeCachePath(path)
-	if err != nil {
-		return nil, fmt.Errorf("%w %q: %w", errJudgeCacheOpen, path, err)
+// judgeCacheRun is the run's one judge-cache resolution (D14): the -report
+// guard checked target, and open opens that same target.
+type judgeCacheRun struct {
+	raw      string // -judge-cache as given, for messages only
+	target   sqlitedsn.Target
+	disabled bool
+	err      error // a resolve error when no -report was given
+}
+
+// resolveRunJudgeCache resolves the run's -judge-cache once (D14, #891): the
+// -report guard checks that target, and the run's open opens the same one, so
+// a symlink retargeted in between cannot move the cache onto the report. When
+// a report is requested (reportPath != "", the writers' own test) and the
+// cache does not resolve, the run stops: a refused input names no file to
+// compare, and the flag has a default, so the user may never have passed it
+// (D13). Without a report a resolve error only disables the cache, at open.
+func resolveRunJudgeCache(reportPath, cacheRaw string) judgeCacheRun {
+	t, disabled, err := resolveJudgeCacheTarget(cacheRaw)
+	if err != nil && reportPath != "" {
+		log.Fatalf("llm-bench: run: cannot check that -report will not overwrite -judge-cache: %v; pass -judge-cache '' to run without a judge cache", err)
 	}
-	if dsn == "" {
+	refuseReportCacheAlias("run", reportPath, cacheRaw, t, disabled)
+	return judgeCacheRun{raw: cacheRaw, target: t, disabled: disabled, err: err}
+}
+
+// open opens the resolved cache, never resolving the input again. It returns
+// (nil, nil) when the cache is disabled, and the resolve error wrapped in
+// errJudgeCacheOpen when the input did not resolve.
+func (r judgeCacheRun) open() (*sqliteJudgeCache, error) {
+	if r.disabled {
 		return nil, nil
 	}
-	if diskPath != "" {
-		if err := os.MkdirAll(filepath.Dir(diskPath), 0o755); err != nil {
+	if r.err != nil {
+		return nil, fmt.Errorf("%w %q: %w", errJudgeCacheOpen, r.raw, r.err)
+	}
+	return openJudgeCacheTarget(r.raw, r.target)
+}
+
+// openJudgeCache resolves path and opens (and migrates) the judge cache it
+// names. A whitespace-only path returns (nil, nil) so callers can disable the
+// cache by passing "". Callers MUST check for a nil concrete pointer before
+// assigning to a judgeCacheStore interface variable to avoid the typed-nil
+// interface trap.
+func openJudgeCache(path string) (*sqliteJudgeCache, error) {
+	t, disabled, err := resolveJudgeCacheTarget(path)
+	return judgeCacheRun{raw: path, target: t, disabled: disabled, err: err}.open()
+}
+
+// openJudgeCacheTarget opens (and migrates) the judge cache at the resolved
+// t, creating Disk's parent. path is the input as given, for messages only.
+func openJudgeCacheTarget(path string, t sqlitedsn.Target) (*sqliteJudgeCache, error) {
+	if t.Disk != "" {
+		if err := os.MkdirAll(filepath.Dir(t.Disk), 0o755); err != nil {
 			return nil, fmt.Errorf("%w %q: mkdir parent: %w", errJudgeCacheOpen, path, err)
 		}
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", t.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("%w %q: %w", errJudgeCacheOpen, path, err)
 	}
@@ -186,7 +227,7 @@ func openJudgeCache(path string) (*sqliteJudgeCache, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("%w %q: %w", errJudgeCacheOpen, path, err)
 	}
-	if err := sqlitedsn.CheckMainFile(context.Background(), db, diskPath); err != nil {
+	if err := sqlitedsn.CheckMainFile(context.Background(), db, t.Disk); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("%w %q: %w", errJudgeCacheOpen, path, err)
 	}
