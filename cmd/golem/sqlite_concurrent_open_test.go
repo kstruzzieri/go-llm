@@ -1,14 +1,24 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
@@ -28,7 +38,7 @@ func TestOpenSessionConcurrentFirstOpens(t *testing.T) {
 
 func TestOpenFeedbackServiceConcurrentFirstOpens(t *testing.T) {
 	sqlitetest.RunConcurrentFirstOpens(t, 4, 5, func(ctx context.Context, path string) (io.Closer, error) {
-		svc, err := openFeedbackService(ctx, filepath.Dir(path), path, func(string) {})
+		svc, err := openFeedbackServiceAt(ctx, filepath.Dir(path), path, func(string) {})
 		if err != nil {
 			return nil, err
 		}
@@ -61,7 +71,7 @@ func TestOpenFeedbackServiceRejectsNonWAL(t *testing.T) {
 	path := filepath.ToSlash(filepath.Join(t.TempDir(), "x.db"))
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	svc, err := openFeedbackService(t.Context(), t.TempDir(), "file:"+path+"?nolock=1", func(string) {})
+	svc, err := openFeedbackServiceAt(t.Context(), t.TempDir(), "file:"+path+"?nolock=1", func(string) {})
 	if err == nil {
 		_, _ = svc.close()
 		t.Fatal("open of a nolock database succeeded; want a WAL-mode error")
@@ -72,24 +82,36 @@ func TestOpenFeedbackServiceRejectsNonWAL(t *testing.T) {
 	assertEmptyDir(t, cwd)
 }
 
+// TestOpenConfiguredFeedbackPreservesURIOptions: the Target the guard
+// resolved goes to the writer as it is, so a URI option and go-llm's 1s
+// default both reach every connection the writer opens.
 func TestOpenConfiguredFeedbackPreservesURIOptions(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, tc := range []struct {
 		name, query, wantError string
+		busy                   time.Duration
 	}{
-		{"no locking", "nolock=1", `journal_mode is "delete", want wal`},
-		{"read only", "mode=ro", "readonly"},
-		{"busy timeout", "_pragma=busy_timeout(37)", ""},
+		{"no locking", "nolock=1", `journal_mode is "delete", want wal`, 0},
+		{"read only", "mode=ro", "readonly", 0},
+		{"busy timeout", "_pragma=busy_timeout(37)", "", 37 * time.Millisecond},
+		{"default busy timeout", "", "", time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.ToSlash(filepath.Join(t.TempDir(), "feedback.db"))
 			if err := os.WriteFile(path, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			input := golemFileURI(path) + "?" + tc.query
-			// The opener's error is read here: the problem carries no error text.
+			input := golemFileURI((&url.URL{Path: path}).EscapedPath())
+			if tc.query != "" {
+				input += "?" + tc.query
+			}
+			// The opener's error is read here: the problem carries no error
+			// text. The Target goes straight to the writer, never through a
+			// helper that resolves again, which would hide a setting lost in
+			// the handoff.
 			var openErr error
-			opener := func(ctx context.Context, root, db string, warn func(string)) (*feedbackService, error) {
-				svc, err := openFeedbackService(ctx, root, db, warn)
+			opener := func(ctx context.Context, root string, target sqlitedsn.Target, db string, warn func(string)) (*feedbackService, error) {
+				svc, err := openFeedbackService(ctx, root, target, db, warn)
 				openErr = err
 				return svc, err
 			}
@@ -100,7 +122,7 @@ func TestOpenConfiguredFeedbackPreservesURIOptions(t *testing.T) {
 			}
 			if tc.wantError != "" {
 				// The notice names the resolved file and can direct the user to drop -feedback-db.
-				want := storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, input), explicit: true}
+				want := storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, input, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite}), explicit: true}
 				if svc != nil || openErr == nil || !strings.Contains(openErr.Error(), tc.wantError) || issue != want {
 					t.Fatalf("openConfiguredFeedback(%q): service=%v, open error %v, issue=%+v; want disabled with %q, %+v", input, svc != nil, openErr, issue, tc.wantError, want)
 				}
@@ -109,13 +131,7 @@ func TestOpenConfiguredFeedbackPreservesURIOptions(t *testing.T) {
 			if svc == nil || issue != (storeIssue{}) {
 				t.Fatalf("openConfiguredFeedback(%q): service=%v, issue=%+v, open error %v; want enabled", input, svc != nil, issue, openErr)
 			}
-			var timeout int
-			if err := svc.writer.QueryRowContext(t.Context(), "PRAGMA busy_timeout").Scan(&timeout); err != nil {
-				t.Fatal(err)
-			}
-			if timeout != 37 {
-				t.Errorf("configured feedback busy_timeout = %d, want URI option 37", timeout)
-			}
+			sqlitetest.AssertNewConnectionBusyTimeout(t, svc.writer, tc.busy)
 		})
 	}
 }
@@ -148,14 +164,23 @@ func TestOpenSessionHardensTheFileSQLiteOpens(t *testing.T) {
 // TestOpenFeedbackServiceHardensTheFileSQLiteOpens: the feedback writer and
 // its file-based weight reader must share the file SQLite opens; an input
 // naming no file has nothing for the reader to open and is refused (#648).
+// Each input goes through openConfiguredFeedback, the one resolution the
+// writer opens, with the workspace in a temp dir of its own.
 func TestOpenFeedbackServiceHardensTheFileSQLiteOpens(t *testing.T) {
+	root := t.TempDir()
 	sqlitetest.RunHardenedPaths(t, sqlitetest.HardenedPathsOptions{
 		URI:      golemFileURI,
 		MemoryOK: false,
 		Open: func(ctx context.Context, input string) (io.Closer, error) {
-			svc, err := openFeedbackService(ctx, t.TempDir(), input, func(string) {})
-			if err != nil {
-				return nil, err
+			var openErr error
+			opener := func(ctx context.Context, root string, target sqlitedsn.Target, db string, warn func(string)) (*feedbackService, error) {
+				svc, err := openFeedbackService(ctx, root, target, db, warn)
+				openErr = err
+				return svc, err
+			}
+			svc, issue := openConfiguredFeedback(ctx, true, root, input, func(string) string { return "" }, func(string) {}, opener)
+			if svc == nil {
+				return nil, fmt.Errorf("feedback refused: %+v (open error %v)", issue, openErr)
 			}
 			return closeFunc(func() error { _, err := svc.close(); return err }), nil
 		},
@@ -197,7 +222,7 @@ func TestFeedbackGuardChecksTheFileSQLiteOpens(t *testing.T) {
 			db := input(t)
 			t.Chdir(outside)
 			called := false
-			opener := func(context.Context, string, string, func(string)) (*feedbackService, error) {
+			opener := func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 				called = true
 				return nil, nil
 			}
@@ -210,6 +235,210 @@ func TestFeedbackGuardChecksTheFileSQLiteOpens(t *testing.T) {
 			}
 		})
 	}
+}
+
+// physicalTempDir is t.TempDir() with symlinks resolved, as the resolver
+// names files (macOS temp dirs sit under the /var link).
+func physicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// dataHomeEnv is a getenv whose only variable is XDG_DATA_HOME=base.
+func dataHomeEnv(base string) func(string) string {
+	return func(k string) string {
+		if k == "XDG_DATA_HOME" {
+			return base
+		}
+		return ""
+	}
+}
+
+// seedMarkerDB creates a SQLite database at path holding marker, so a test
+// can tell which file a store opened.
+func seedMarkerDB(t *testing.T, path, marker string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec("CREATE TABLE marker (v TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO marker VALUES (?)", marker); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFeedbackWriterOpensTheFileTheGuardChecked: openConfiguredFeedback
+// resolves -feedback-db once, and the writer opens that Target (D14). The
+// open seam moves the working directory, then calls the real writer: a
+// writer that resolved the relative file: input again would open the decoy
+// in the new directory, and the marker would say so.
+func TestFeedbackWriterOpensTheFileTheGuardChecked(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	root, checked, moved := t.TempDir(), t.TempDir(), t.TempDir()
+	seedMarkerDB(t, filepath.Join(checked, "feedback.db"), "checked")
+	decoy := filepath.Join(moved, "feedback.db")
+	seedMarkerDB(t, decoy, "decoy")
+	before, err := os.ReadFile(decoy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(checked)
+	opener := func(ctx context.Context, root string, target sqlitedsn.Target, db string, warn func(string)) (*feedbackService, error) {
+		t.Chdir(moved)
+		return openFeedbackService(ctx, root, target, db, warn)
+	}
+	input := golemFileURI("feedback.db")
+	svc, issue := openConfiguredFeedback(t.Context(), true, root, input, func(string) string { return "" }, func(string) {}, opener)
+	if svc == nil {
+		t.Fatalf("openConfiguredFeedback(%q): %+v; want the writer open", input, issue)
+	}
+	t.Cleanup(func() { _, _ = svc.close() })
+	var marker string
+	if err := svc.writer.QueryRowContext(t.Context(), "SELECT v FROM marker").Scan(&marker); err != nil || marker != "checked" {
+		t.Fatalf("the writer opened the file marked %q (%v); want %q, the one the guard checked", marker, err, "checked")
+	}
+	after, err := os.ReadFile(decoy)
+	if err != nil || !bytes.Equal(after, before) {
+		t.Fatalf("the decoy in the moved working directory changed (%v)", err)
+	}
+	if entries, err := os.ReadDir(moved); err != nil || len(entries) != 1 {
+		t.Fatalf("the moved working directory holds %v (%v); want only the decoy", entries, err)
+	}
+}
+
+// TestFeedbackRefusesBeforeTheWriter: inputs the guard refuses never reach
+// the writer, each for its own reason. The working directory is the
+// workspace, so the order shows: a workspace check run on the empty Disk of
+// an input naming no file would call it inside the workspace instead.
+func TestFeedbackRefusesBeforeTheWriter(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	opens := 0
+	opener := func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
+		opens++
+		return nil, errors.New("the writer ran")
+	}
+	t.Run("explicit input naming no file", func(t *testing.T) {
+		opens = 0
+		root := physicalTempDir(t)
+		t.Chdir(root)
+		input := golemFileURI("n") + "?mode=memory"
+		svc, issue := openConfiguredFeedback(t.Context(), true, root, input, dataHomeEnv(physicalTempDir(t)), func(string) {}, opener)
+		if want := (storeIssue{feature: featureFeedback, cause: storeFlagUnusable, explicit: true}); svc != nil || opens != 0 || issue != want {
+			t.Fatalf("openConfiguredFeedback(%q): service=%v, writer calls %d, issue %+v; want %+v before the writer", input, svc != nil, opens, issue, want)
+		}
+		assertEmptyDir(t, root)
+	})
+	t.Run("default path whose final component is a dangling symlink", func(t *testing.T) {
+		opens = 0
+		root, base, outside := physicalTempDir(t), physicalTempDir(t), physicalTempDir(t)
+		getenv := dataHomeEnv(base)
+		db, err := feedbackDBPath(getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		missing := filepath.Join(outside, "missing.db")
+		if err := os.Symlink(missing, db); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Chdir(root)
+		svc, issue := openConfiguredFeedback(t.Context(), true, root, "", getenv, func(string) {}, opener)
+		// The default path's own validation cannot resolve the link.
+		want := storeIssue{feature: featureFeedback, cause: storeOpen, resource: db,
+			detail: safeCause(&fs.PathError{Op: "lstat", Path: missing, Err: syscall.ENOENT})}
+		if svc != nil || opens != 0 || issue != want {
+			t.Fatalf("openConfiguredFeedback: service=%v, writer calls %d, issue %+v; want %+v before the writer", svc != nil, opens, issue, want)
+		}
+		assertEmptyDir(t, root)
+		assertEmptyDir(t, outside)
+	})
+}
+
+// TestFeedbackDefaultPathChecksTheFileItOpens: the default path's own
+// validation checks the path before it is resolved, so the workspace check
+// runs again on the Disk the writer opens (D14). No fixed tree shows the
+// difference: that validation resolves the path's existing folders as
+// SQLite's walk does, and refuses what the kernel cannot walk. A data folder
+// retargeted between the two does. A goroutine flips golem/retrieval-feedback
+// between a folder outside the workspace and the workspace itself while the
+// guard runs, and the writer must never receive a file inside the workspace.
+func TestFeedbackDefaultPathChecksTheFileItOpens(t *testing.T) {
+	root, base, outside := physicalTempDir(t), physicalTempDir(t), physicalTempDir(t)
+	getenv := dataHomeEnv(base)
+	db, err := feedbackDBPath(getenv, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Dir(db)
+	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	retarget := func(target string) error {
+		next := link + ".next"
+		_ = os.Remove(next)
+		if err := os.Symlink(target, next); err != nil {
+			return err
+		}
+		return os.Rename(next, link)
+	}
+	if err := retarget(outside); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	stop := make(chan struct{})
+	var flipper sync.WaitGroup
+	flipper.Go(func() {
+		for next, other := root, outside; ; next, other = other, next {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = retarget(next)
+			}
+		}
+	})
+	defer func() { close(stop); flipper.Wait() }()
+	var inside []string
+	opens, refusals := 0, 0
+	opener := func(_ context.Context, _ string, target sqlitedsn.Target, _ string, _ func(string)) (*feedbackService, error) {
+		opens++
+		if strings.HasPrefix(target.Disk, root+string(filepath.Separator)) {
+			inside = append(inside, target.Disk)
+		}
+		return nil, errors.New("the writer ran")
+	}
+	refusedAt := func(resource string) storeIssue {
+		return storeIssue{feature: featureFeedback, cause: storeFileInside, resource: resource}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for i := 0; i < 5000 || opens == 0 || refusals == 0; i++ {
+		if time.Now().After(deadline) {
+			t.Fatalf("after %d tries: %d opens, %d refusals; the retargeting never raced both ways", i, opens, refusals)
+		}
+		_, issue := openConfiguredFeedback(t.Context(), true, root, "", getenv, func(string) {}, opener)
+		switch {
+		case issue == refusedAt(link) || issue == refusedAt(db): // the default path's refusal
+			refusals++
+		case issue.feature == featureFeedback && issue.cause == storeOpen && issue.resource == db && !issue.explicit:
+			// The writer's error, or a lookup the retargeting interrupted
+			// (macOS lstat can fail with EINVAL mid-rename).
+		default:
+			t.Fatalf("issue = %+v; want the inside-workspace refusal or an open failure", issue)
+		}
+	}
+	if len(inside) > 0 {
+		t.Fatalf("the writer received %d files inside the workspace, e.g. %s: the guard checked the path, not the file it opens", len(inside), inside[0])
+	}
+	assertEmptyDir(t, root)
 }
 
 // TestChmodIndexDBFilesFollowsTheFileSQLiteOpens: when the index path is a

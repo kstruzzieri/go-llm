@@ -16,6 +16,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 )
 
 // These cover the ignored-flag problems (#857 PR 3, rows A1-A10): each names
@@ -625,7 +626,7 @@ func TestStoreEntryCopy(t *testing.T) {
 func TestFeedbackStoreDropRepair(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	failOpen := func(context.Context, string, string, func(string)) (*feedbackService, error) {
+	failOpen := func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 		return nil, fs.ErrPermission
 	}
 	for _, db := range []string{"", ":memory:", filepath.Join(t.TempDir(), "feedback.db")} {
@@ -670,7 +671,7 @@ func TestSharedFileDifferentRepairsSeparate(t *testing.T) {
 	}
 	block := flat(attentionOf(stderr))
 	// -feedback-db's entry names the file its value resolves to (X1).
-	shown := resolvedDisk(t, db)
+	shown := resolvedDisk(t, db, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite})
 	for _, want := range []string{
 		flat("── 2 need attention"),
 		entryFlat("1  behavioral feedback is off: "+shown+" could not be opened", "Golem works without feedback ranking.",
@@ -1070,7 +1071,7 @@ func TestSavedSessionUnreadable(t *testing.T) {
 	if strings.Contains(stderr, "saved sessions are off") {
 		t.Errorf("-fresh does not open the same database:\n%s", stderr)
 	}
-	if disk := resolvedDisk(t, dbPath); fresh == nil || fresh.id == workspaceID(root) || fresh.dbPath != disk {
+	if disk := resolvedDisk(t, dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite}); fresh == nil || fresh.id == workspaceID(root) || fresh.dbPath != disk {
 		t.Errorf("-fresh session = %+v; want a new session in %s", fresh, disk)
 	}
 	db, err := sql.Open("sqlite", dbPath)

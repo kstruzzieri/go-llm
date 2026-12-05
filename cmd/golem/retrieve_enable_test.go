@@ -45,14 +45,15 @@ func TestEnableRetrieve_NoRagSuppressesNotice(t *testing.T) {
 	}
 }
 
-// resolvedDisk is the file SQLite opens for p, the path a problem names.
-func resolvedDisk(t *testing.T, p string) string {
+// resolvedDisk is the file SQLite opens for p under o, the path a problem
+// names.
+func resolvedDisk(t *testing.T, p string, o sqlitedsn.Options) string {
 	t.Helper()
-	_, disk, err := sqlitedsn.Resolve(p, 0)
+	target, err := sqlitedsn.ResolveTarget(p, o)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return disk
+	return target.Disk
 }
 
 // An automatic-index path that failed validation is no path: discovery must
@@ -242,7 +243,7 @@ func TestEnableRetrieve_ExplicitMismatchHintHasNoFull(t *testing.T) {
 	if got.reader != nil {
 		t.Error("explicit -rag-db with mismatched vsid must not register")
 	}
-	want := retrieveIssue{kind: retrieveMismatch, explicit: true, path: resolvedDisk(t, dbPath), stored: "ollama/OLD", expected: []string{"ollama/nomic"}}
+	want := retrieveIssue{kind: retrieveMismatch, explicit: true, path: resolvedDisk(t, dbPath, sqlitedsn.Options{Form: sqlitedsn.Preserving, Policy: sqlitedsn.Snapshot}), stored: "ollama/OLD", expected: []string{"ollama/nomic"}}
 	if got.issue == nil || !reflect.DeepEqual(*got.issue, want) {
 		t.Fatalf("issue = %+v, want %+v", got.issue, want)
 	}
@@ -261,7 +262,7 @@ func TestEnableRetrieve_ExplicitLegacyEmbeddingFormatRefusesWithoutMutation(t *t
 	}
 
 	got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: dbPath})
-	if got.reader != nil || got.issue == nil || !reflect.DeepEqual(*got.issue, retrieveIssue{kind: retrieveFormat, explicit: true, path: resolvedDisk(t, dbPath)}) {
+	if got.reader != nil || got.issue == nil || !reflect.DeepEqual(*got.issue, retrieveIssue{kind: retrieveFormat, explicit: true, path: resolvedDisk(t, dbPath, sqlitedsn.Options{Form: sqlitedsn.Preserving, Policy: sqlitedsn.Snapshot})}) {
 		t.Fatalf("explicit legacy result = %+v, issue %+v", got, got.issue)
 	}
 	if reason := partsText(got.issue.problem(repairFacts{}).reason); !strings.Contains(reason, "will not migrate") {

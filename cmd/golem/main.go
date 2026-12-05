@@ -25,6 +25,7 @@ import (
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/mcpclient"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/provider/openaicompat"
@@ -1027,7 +1028,7 @@ func colorPermitted(noColor bool) bool {
 // path; it neither replaces composition nor coordinates shutdown.
 type runHooks struct {
 	canaryEntropy       io.Reader
-	openFeedback        func(context.Context, string, string, func(string)) (*feedbackService, error)
+	openFeedback        func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error)
 	startAutoIndex      func() func()
 	afterAutoIndexStart func(lineSourceMode, agent.Tool, *feedbackService) error
 	afterCheckpointOpen func(*checkpointStore) error

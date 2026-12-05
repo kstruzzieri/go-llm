@@ -308,7 +308,7 @@ func TestRunOnce_FinishesFeedbackRunOnErrorAndCancel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			dbPath := filepath.Join(t.TempDir(), "feedback.db")
-			svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+			svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -395,7 +395,7 @@ func TestRunOnce_FeedbackObserverChainWeightsOnlySuccessfulRead(t *testing.T) {
 				t.Fatal(err)
 			}
 			dbPath := filepath.Join(t.TempDir(), "feedback.db")
-			svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+			svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 			if err != nil {
 				t.Fatal(err)
 			}
