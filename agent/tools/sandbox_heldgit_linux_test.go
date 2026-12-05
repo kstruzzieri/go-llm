@@ -3,7 +3,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -179,27 +178,6 @@ func heldMoved(rel, why string) string {
 func checkWarn(rel, why string) string {
 	return "WARNING: could not check " + rel + " for new git metadata (" + why +
 		"); do not run git in it or below it until you have checked it"
-}
-
-// gitDirAt is the git dir real git finds from root/rel, relative to root, or
-// "" when it finds none. GIT_CEILING_DIRECTORIES, set to root by the caller,
-// keeps it from climbing out of the workspace; any other git failure fails
-// the test, so a refusal (dubious ownership, say) cannot pass as "none".
-func gitDirAt(t *testing.T, root, rel string) string {
-	t.Helper()
-	cmd := exec.Command("git", "rev-parse", "--absolute-git-dir")
-	cmd.Dir = filepath.Join(root, rel)
-	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		if strings.Contains(stderr.String(), "not a git repository") {
-			return ""
-		}
-		t.Fatalf("git rev-parse in %q: %v\n%s", rel, err, stderr.String())
-	}
-	return relAll(t, root, []string{strings.TrimSpace(string(out))})[0]
 }
 
 // treeEntry is one entry of snapshotTree: its inode, its mode and, for a

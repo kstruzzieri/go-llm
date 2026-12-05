@@ -205,12 +205,16 @@ func flagSpelling(f uint32) string {
 type lockedRun struct {
 	root   string
 	before sandboxGitLayout
-	ctx    context.Context // the check's budget when set; holdNewGit's own otherwise
+	ctx    context.Context  // the check's budget when set; holdNewGit's own otherwise
+	public *publicLockedRun // set when the fixture is delivered during a real Seatbelt run
 }
 
 // newLockedRun walks a fresh workspace and then runs during in it.
 func newLockedRun(t *testing.T, during string) *lockedRun {
 	t.Helper()
+	if lockedRunPublic {
+		return newPublicLockedRun(t, during)
+	}
 	root := lockedWorkspace(t)
 	before, err := inspectSandboxWorkspace(root)
 	if err != nil {
@@ -228,6 +232,9 @@ func (l *lockedRun) path(rel string) string { return filepath.Join(l.root, rel) 
 // recorder's injections first.
 func (l *lockedRun) check(t *testing.T, prep func(r *opRecorder)) ([]string, *opRecorder) {
 	t.Helper()
+	if l.public != nil {
+		return l.public.check(t, l, prep)
+	}
 	r := &opRecorder{inside: l.root, phase: "walk"}
 	old := heldGitBeforeRename
 	heldGitBeforeRename = func(rel string) {
@@ -546,7 +553,9 @@ func runLockRow(t *testing.T, row lockRow) {
 			row.prep(t, l, r)
 		}
 	})
-	if now := fdCount(t); now != open {
+	// Through the public route the run's own descriptors count before the
+	// check only; leaks there are the direct rows' and the backend tests'.
+	if now := fdCount(t); now != open && !lockedRunPublic {
 		t.Errorf("%d descriptors open after the check, %d before", now, open)
 	}
 	held := heldAt(l.root, notes, row.entry)
@@ -1412,7 +1421,7 @@ func TestDarwinRenameLimit(t *testing.T) {
 		if injected != 1 {
 			t.Fatalf("EMFILE injected %d times, want once", injected)
 		}
-		if after := fdCount(t); after != before {
+		if after := fdCount(t); after != before && !lockedRunPublic {
 			t.Errorf("%d descriptors open after the check, %d before", after, before)
 		}
 		if acl, flags := holdWrites(r, l.root); acl+flags != 0 {
@@ -1558,6 +1567,35 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			restored(t, b)
 			refusedOnce(t, b, notes, "read its access list: input/output error")
 		})
+		// An access list the check could not restore exactly is refused on
+		// its snapshot, before the lift or setter the hold needs (call 24).
+		for _, c := range []struct {
+			name string
+			acl  []byte
+		}{
+			{"deferred-inheritance", filesecOf(1<<16, testACE{me, aceDeny, rightDelete})},
+			{"audit-flag", filesecOf(0, testACE{me, aceDeny | 1<<9, rightDelete})},
+			{"audit-kind", filesecOf(0, testACE{me, 3, rightDelete})},
+		} {
+			t.Run("unhandled-"+c.name, func(t *testing.T) {
+				b := newBare(t, "chmod 0555 bare && chflags uchg bare")
+				notes, r := b.check(t, func(r *opRecorder) {
+					r.rewrite = func(o fdOp) {
+						if acl, ok := o.out.(*rawACL); ok && o.phase == "hold" && o.at == b.path("bare") {
+							*acl = rawACL(slices.Clone(c.acl))
+						}
+					}
+				})
+				if ok, refused := opsAt(r, 0, "chflags", b.path("bare")); ok+refused != 0 {
+					t.Errorf("bare: %d flag changes, want none", ok+refused)
+				}
+				if ok, refused := opsAt(r, 0, "setACL", b.path("bare")); ok+refused != 0 {
+					t.Errorf("bare: %d setters, want none", ok+refused)
+				}
+				restored(t, b)
+				refusedOnce(t, b, notes, errACLUnhandled.Error())
+			})
+		}
 		for _, e := range []error{
 			fmt.Errorf("acl_copy_int_native: %w", unix.EINVAL),
 			fmt.Errorf("filesec_init: %w", unix.ENOMEM),

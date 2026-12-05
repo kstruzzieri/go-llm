@@ -1227,6 +1227,46 @@ func TestDarwinStoppedGitCheck(t *testing.T) {
 			t.Errorf("warnings %q, want %q", w, want)
 		}
 	})
+	// A HEAD that is set aside but whose restore then fails latches the stop
+	// after a successful hold: the sibling HEAD and the item stay unattempted.
+	t.Run("inner-HEAD-held-then-stopped", func(t *testing.T) {
+		l := newLockedRun(t, dotGit("sub")+" && "+bareRepo("sub/.git/modules/m")+" && "+denyDelete("sub/.git/HEAD")+
+			" && "+dotGit("zz")+" && mkdir locked && chmod 0000 locked")
+		saved := stateOf(t, l.path("sub/.git/HEAD"))
+		gitDir := l.path("sub/.git")
+		notes, r := l.check(t, func(r *opRecorder) {
+			r.fail = func(o fdOp) error {
+				if o.phase == "hold" && o.op == "setACL" && movedFrom(r, gitDir, "HEAD") && strings.HasPrefix(o.at, gitDir+"/HEAD.golem-held-") {
+					return unix.ENOSPC // the restore after the rename fails
+				}
+				return nil
+			}
+		})
+		held := heldAt(l.root, notes, "sub/.git/HEAD")
+		if held == "" || !movedFrom(r, gitDir, "HEAD") {
+			t.Fatalf("sub/.git/HEAD not moved; notes %q", notes)
+		}
+		if rn := renamesAt(r, l.path("sub/.git/modules/m"), "HEAD"); len(rn) != 0 {
+			t.Errorf("the sibling HEAD was attempted: %+v", rn)
+		}
+		if rn := renamesOf(r, ".git"); len(rn) != 0 {
+			t.Errorf("a .git rename was attempted: %+v", rn)
+		}
+		if ops := holdOpsUnder(r, l.path("zz")); len(ops) != 0 {
+			t.Errorf("forward work on the later item: %+v", ops)
+		}
+		if len(notes) == 0 || notes[0] != stoppedGitCheck {
+			t.Errorf("notes %q, want the stop line first", notes)
+		}
+		heldRel, _ := filepath.Rel(l.root, held)
+		want := []string{
+			restoreWarning(heldRel, saved, "restoring its access list failed: no space left on device", true),
+			"WARNING: could not check locked for new git metadata (permission denied); do not run git in it or below it until you have checked it",
+		}
+		if w := warnings(notes[1:]); !slices.Equal(w, want) {
+			t.Errorf("warnings %q, want %q", w, want)
+		}
+	})
 	t.Run("budget-after-stop-at-HEAD", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
