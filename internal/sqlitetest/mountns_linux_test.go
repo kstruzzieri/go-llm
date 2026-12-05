@@ -17,6 +17,18 @@ import (
 // test runs itself again as a child process.
 const mountnsHelperEnv = "GO_LLM_SQLITETEST_MOUNTNS_HELPER"
 
+// refuseStartEnv, set to 1, makes the A2 helper of
+// TestA2SkipsWholeTestWhenMountsAreRefused find its namespaced start refused
+// (refusedStart), as a host that denies CLONE_NEWUSER does. It passes from
+// the test that sets it, through the test under test, to that helper.
+const refuseStartEnv = "GO_LLM_SQLITETEST_REFUSE_START"
+
+// refusedStart stands in for runChild where the namespaced start is refused:
+// it starts nothing and returns EPERM, as a refused clone does.
+func refusedStart(cmd *exec.Cmd) ([]byte, error) {
+	return nil, &os.PathError{Op: "fork/exec", Path: cmd.Path, Err: syscall.EPERM}
+}
+
 // runSelf runs the top-level test name again as a child process with env
 // added and files at descriptors 3 and up, and returns its combined -test.v
 // output and its exit.
@@ -240,13 +252,19 @@ func TestA2ChildRefusesWithoutOwnNamespace(t *testing.T) {
 // bind-mount row, whose mount always fails with EPERM, as an unprivileged
 // user namespace under AppArmor's restriction does; the row must not run.
 // Where the namespaced start is refused, or the namespace denies the
-// isolation proof, mounts are never tried, there is nothing to show, and it
-// skips (mountsNeverTried, which reads that reason only after the helper's
-// exit and top-level verdict). Named mutation: skip per row in
-// EnterBindMountAlias instead of in probeMounts (the helper reports PASS).
+// isolation proof, mounts are never tried and there is nothing to show: the
+// whole test skips, at its own top level and before any row, so it never
+// passes over skipped rows, and fails under RequireA2Env=1 (mountsNeverTried,
+// which reads that reason only after the helper's exit and top-level
+// verdict; TestA2MountRefusalTestSkipsAtItsTopLevel). Named mutation: skip
+// per row in EnterBindMountAlias instead of in probeMounts (the helper
+// reports PASS).
 func TestA2SkipsWholeTestWhenMountsAreRefused(t *testing.T) {
 	if os.Getenv(mountnsHelperEnv) == "deny-mount" {
 		mount = func(string, string, string, uintptr, string) error { return syscall.EPERM }
+		if os.Getenv(refuseStartEnv) == "1" {
+			runChild = refusedStart
+		}
 		if !InMountNamespace(t) {
 			return
 		}
@@ -255,6 +273,11 @@ func TestA2SkipsWholeTestWhenMountsAreRefused(t *testing.T) {
 	}
 	name := t.Name()
 	const reason = "A2 cannot make the namespace's mounts private in its user namespace (operation not permitted)"
+	// Asked once, of a helper that skips rather than fails, and answered on
+	// this test's own t: a row that skipped would leave this test a PASS.
+	if out, err := runSelf(t, name, nil, mountnsHelperEnv+"=deny-mount", RequireA2Env+"="); mountsNeverTried(out, err, name, "SKIP") {
+		skipA2(t, "mounts are never tried here:\n%s", out)
+	}
 	for _, tc := range []struct {
 		name, require, want, reason string
 	}{
@@ -263,14 +286,40 @@ func TestA2SkipsWholeTestWhenMountsAreRefused(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := runSelf(t, name, nil, mountnsHelperEnv+"=deny-mount", RequireA2Env+"="+tc.require)
-			if mountsNeverTried(out, err, name, tc.want) {
-				skipA2(t, "mounts are never tried here:\n%s", out)
-			}
 			if !topVerdict(out, err, name, tc.want) || !strings.Contains(out, tc.reason) {
 				t.Fatalf("exit %v; want %s at the A2 test's top level with the mount reason %q:\n%s", err, tc.want, tc.reason, out)
 			}
 			if strings.Contains(out, name+"/row") {
 				t.Fatalf("a row ran after the namespace refused mounts:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestA2MountRefusalTestSkipsAtItsTopLevel shows what
+// TestA2SkipsWholeTestWhenMountsAreRefused reports where mounts are never
+// tried (#891): SKIP at its top level with the reason, no row run, never a
+// PASS over skipped rows; and FAIL with that reason under RequireA2Env=1. It
+// runs that test as a child whose A2 helper finds its namespaced start
+// refused (refuseStartEnv), as on a host that denies CLONE_NEWUSER. Named
+// mutation: skip on each row's t instead of the test's own (the test passes
+// over two skipped rows).
+func TestA2MountRefusalTestSkipsAtItsTopLevel(t *testing.T) {
+	const name = "TestA2SkipsWholeTestWhenMountsAreRefused"
+	const refused = "A2's start in a new user and mount namespace was refused (fork/exec "
+	for _, tc := range []struct {
+		name, require, want, reason string
+	}{
+		{"the namespaced start refused", "", "SKIP", "mounts are never tried here:"},
+		{"the namespaced start refused, required", "1", "FAIL", RequireA2Env + "=1, but the A2 harness cannot run here: mounts are never tried here:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runSelf(t, name, nil, refuseStartEnv+"=1", RequireA2Env+"="+tc.require)
+			if !topVerdict(out, err, name, tc.want) || !strings.Contains(out, tc.reason) || !strings.Contains(out, refused) {
+				t.Fatalf("exit %v; want %s at the test's top level, naming %q and %q:\n%s", err, tc.want, tc.reason, refused, out)
+			}
+			if strings.Contains(out, name+"/") {
+				t.Fatalf("a row ran where mounts are never tried:\n%s", out)
 			}
 		})
 	}
@@ -323,9 +372,7 @@ func TestMountsNeverTriedNeedsTheVerdictFirst(t *testing.T) {
 // refused start whatever RequireA2Env says (the required row fails).
 func TestNamespaceRefusedSeparatesStartFailures(t *testing.T) {
 	if os.Getenv(mountnsHelperEnv) == "start-eperm" {
-		runChild = func(cmd *exec.Cmd) ([]byte, error) {
-			return nil, &os.PathError{Op: "fork/exec", Path: cmd.Path, Err: syscall.EPERM}
-		}
+		runChild = refusedStart
 		if InMountNamespace(t) {
 			t.Fatal("a helper with no namespace took the child's path")
 		}
