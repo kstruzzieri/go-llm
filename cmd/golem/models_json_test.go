@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -519,5 +520,95 @@ func TestModelsJSONFailureFatalLineSafe(t *testing.T) {
 	denied := &modelsInventoryError{provider: "b", err: &provider.DestinationDeniedError{Provider: "b\x1b", Purpose: "model_refresh"}}
 	if got, want := fatalLine(denied, repairFacts{}, consoleStyle{}), golemLine(escapedFailureLine(denied))+"\n"; got != want {
 		t.Errorf("denied listing line = %q, want the denial's %q", got, want)
+	}
+}
+
+// TestRedirectOnFirstListingFatalLineSafe: a model server that answers the
+// first listing with a redirect is refused by the destination guard, which
+// wraps only provider.ErrDestinationDenied inside the *url.Error net/http
+// builds from the server's Location header. main's final line, in golem
+// models text and -json modes and at an ordinary startup, is a fixed sentence
+// that repeats nothing the server sent; the exit code and empty stdout are
+// unchanged (#857 X1).
+func TestRedirectOnFirstListingFatalLineSafe(t *testing.T) {
+	const marker = "LOCATION-MARKER-X1"
+	var lists atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lists.Add(1)
+		http.Redirect(w, r, "http://127.0.0.1:1/"+marker+"?token="+marker, http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := cfg857(t, prov857("a", srv.URL), model857("agent", "agent-model", "a", full857), `"agent":"agent"`)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"models", []string{"models", "-config", cfg, "-root", t.TempDir(), "-no-probe"}},
+		{"models -json", []string{"models", "-json", "-config", cfg, "-root", t.TempDir(), "-no-probe"}},
+		{"startup", []string{"-p", "hi", "-config", cfg, "-root", t.TempDir(), "-no-auto-index"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := lists.Load()
+			dir := t.TempDir()
+			files := make([]*os.File, 3)
+			for i, name := range []string{"stdin", "stdout", "stderr"} {
+				f, err := os.Create(filepath.Join(dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = f.Close() }()
+				files[i] = f
+			}
+			exit := runGolemMainFiles(t, files[0], files[1], files[2], nil, tc.args...)
+			stdout, err := os.ReadFile(files[1].Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stderr, err := os.ReadFile(files[2].Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lists.Load() == before {
+				t.Fatal("the server saw no request; the redirect path was not exercised")
+			}
+			if exit != 1 || len(stdout) != 0 {
+				t.Errorf("exit = %d, stdout = %q; want 1 and empty", exit, stdout)
+			}
+			if strings.Contains(string(stderr), marker) {
+				t.Errorf("the server's Location reached stderr:\n%s", stderr)
+			}
+			if want := "\ngolem: " + redirectRefusedText + "\n"; !strings.HasSuffix(string(stderr), want) {
+				t.Errorf("stderr =\n%q\nwant it to end with %q", stderr, want)
+			}
+		})
+	}
+}
+
+// TestRedirectRefusalWritersFixedSentence: every human writer that renders a
+// destination denial (main's final line, a refused /model set or recipe hint)
+// prints the fixed sentence for a refused redirect, whose error text holds
+// the server's Location, and keeps the escaped text of golem's own typed
+// denial. The error itself is not touched (#857 X1).
+func TestRedirectRefusalWritersFixedSentence(t *testing.T) {
+	const marker = "LOCATION-MARKER-X1"
+	redirect := fmt.Errorf("bootstrap providers: %w", &url.Error{Op: "Get", URL: "http://x/" + marker,
+		Err: fmt.Errorf("%w: redirect refused by destination guard", provider.ErrDestinationDenied)})
+	typed := fmt.Errorf("refresh: %w", &provider.DestinationDeniedError{Provider: "b", Purpose: "model_refresh"})
+	for _, tc := range []struct {
+		err        error
+		want, lead string
+	}{
+		{redirect, redirectRefusedText, ""},
+		{typed, escapedFailureLine(typed), ""},
+	} {
+		if got, want := fatalLine(tc.err, repairFacts{}, consoleStyle{}), "golem: "+tc.want+"\n"; got != want {
+			t.Errorf("fatalLine(%q) = %q, want %q", tc.err, got, want)
+		}
+		if got, want := refusalText(t.Context(), nil, "model unchanged: ", "", callerSwitchRefused, tc.err), "model unchanged: "+tc.want+"\n"; got != want {
+			t.Errorf("refusalText(%q) = %q, want %q", tc.err, got, want)
+		}
+	}
+	if !strings.Contains(redirect.Error(), marker) || !errors.Is(redirect, provider.ErrDestinationDenied) {
+		t.Errorf("redirect error = %q; the fixture must carry the Location and the sentinel", redirect)
 	}
 }

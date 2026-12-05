@@ -916,7 +916,8 @@ type fatalContext struct {
 // surface that could not be shown and a destination denial, a subcommand's
 // included, keep today's text on one line, escaped. A failed chain check is
 // drawn from its outcomes, with rf's repairs, in style. A failed golem models
-// -json listing names its provider and bounded detail. Anything else is
+// -json listing names its provider and bounded detail. A refused redirect is
+// a fixed sentence: its text holds the server's Location. Anything else is
 // today's line. Each opens with one "golem: " (golemLine). Only the text
 // changes, never err. It is fatalText without -v.
 func fatalLine(err error, rf repairFacts, style consoleStyle) string {
@@ -939,8 +940,17 @@ func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) stri
 	if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
 		return golemLine(failed.line()) + "\n"
 	}
+	if errors.Is(err, provider.ErrDestinationDenied) { // after the typed denial: a refused redirect
+		return golemLine(redirectRefusedText) + "\n"
+	}
 	return golemLine(runFailureMessage("", err)) + "\n"
 }
+
+// redirectRefusedText is the human text of a refused redirect. The guard
+// wraps only provider.ErrDestinationDenied, inside the *url.Error net/http
+// builds from the server's Location header, so the error's text is the
+// server's and no configured name is typed beside it (#857 X1).
+const redirectRefusedText = "a model server answered with a redirect, which golem does not follow; check that the provider's base_url is the address the server serves"
 
 // golemLine is s behind one "golem: ". Many errors are built as
 // "golem: ...", and main must not print the prefix twice. Only the text
