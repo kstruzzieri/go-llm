@@ -59,7 +59,7 @@ func FileURL(path string) (*url.URL, error) {
 	}
 	if runtime.GOOS == "windows" {
 		if abs, err = windowsURIPath(abs); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("sqlitedsn: %w", err)
 		}
 	}
 	return &url.URL{Scheme: "file", Path: abs}, nil
@@ -68,11 +68,12 @@ func FileURL(path string) (*url.URL, error) {
 // windowsURIPath turns an absolute Windows path into the path of a file: URL
 // ("/C:/dir/x.db"). Only drive-letter paths qualify: UNC (\\server\share) and
 // device (\\?\, \\.\) paths start with two separators instead. It is plain
-// string handling so every OS can test it.
+// string handling so every OS can test it. Its error has no package prefix:
+// each caller adds the one it needs.
 func windowsURIPath(abs string) (string, error) {
 	p := strings.ReplaceAll(abs, `\`, "/")
 	if len(p) < 3 || !isASCIILetter(p[0]) || p[1] != ':' || p[2] != '/' {
-		return "", fmt.Errorf("sqlitedsn: %q is not a local drive-letter path; UNC and device paths are not supported (SQLite WAL does not work on network filesystems)", abs)
+		return "", fmt.Errorf("%q is not a local drive-letter path; UNC and device paths are not supported (SQLite WAL does not work on network filesystems)", abs)
 	}
 	return "/" + p, nil
 }

@@ -338,8 +338,9 @@ func TestDSNRAGPathPlainAbsolute(t *testing.T) {
 // weighter (#891, spec §8, §10 "Shared cache"): a disk URI with cache=shared
 // joins a held shared-cache in-memory database of the same name, and the
 // weighter's first-connection check refuses it before WAL or migrations touch
-// that database. Named mutation: drop the weighter's CheckMainFile (the WAL
-// switch then fails with another reason).
+// that database. Named mutation: drop the weighter's CheckMainFile
+// (EnableWAL then accepts the memory journal mode and the weighter opens
+// the held memory database).
 func TestDSNRetrievalFeedbackChecksMainFile(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := t.Context()

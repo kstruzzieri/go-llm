@@ -637,6 +637,9 @@ func TestWindowsDisk(t *testing.T) {
 			t.Errorf("windowsDisk(%q, URI %v) = %q, %v; want %q", tc.name, tc.isURI, got, err, tc.want)
 		case tc.reason != "" && (err == nil || got != "" || !strings.Contains(err.Error(), tc.reason)):
 			t.Errorf("windowsDisk(%q, URI %v) = %q, %v; want no Disk and reason %q", tc.name, tc.isURI, got, err, tc.reason)
+		case err != nil && strings.Contains(err.Error(), "sqlitedsn:"):
+			// ResolveTarget adds the one "sqlitedsn: resolve %q: " prefix.
+			t.Errorf("windowsDisk(%q, URI %v): %v; want no package prefix of its own", tc.name, tc.isURI, err)
 		}
 	}
 }

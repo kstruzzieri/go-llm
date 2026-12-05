@@ -148,7 +148,9 @@ func DisplayCause(err error) string {
 // SQLite anchors it; a relative Lexical path at $PWD when $PWD is absolute,
 // clean and names the current directory, else at the kernel's (D1, D9, D12).
 // On Windows Disk is the full path SQLite computes with GetFullPathNameW (a
-// plain path's filepath.Abs), against the process working directory. It is
+// plain path's filepath.Abs): a relative name against the process working
+// directory, a drive-relative one (D:x.db) against that drive's own current
+// directory, which need not be the process's. It is
 // lexical: links and junctions stay in the name, so Disk is a pathname, not
 // a file identity (spec §10).
 //
