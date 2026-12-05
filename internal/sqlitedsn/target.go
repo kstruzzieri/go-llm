@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Form says how a non-URI input is read.
@@ -58,6 +59,10 @@ type Target struct {
 // filename or Preserving path is anchored at the kernel working directory, as
 // SQLite anchors it; a relative Lexical path at $PWD when $PWD is absolute,
 // clean and names the current directory, else at the kernel's (D1, D9, D12).
+// On Windows Disk is the full path SQLite computes with GetFullPathNameW (a
+// plain path's filepath.Abs), against the process working directory. It is
+// lexical: links and junctions stay in the name, so Disk is a pathname, not
+// a file identity (spec §10).
 //
 // The query is read once, go-llm's settings are applied in that pass, and the
 // final query is checked as modernc will check it (spec §6, §7). Under
@@ -218,10 +223,10 @@ func parseFileURI(input string) (name, rawQuery string, err error) {
 // Preserving path is anchored at the kernel working directory with no
 // cleaning, so ".." still follows symlinks (D1, D9); a Lexical path is made
 // absolute and cleaned as filepath.Abs does, against lexicalWorkingDir (D12).
+// Windows has its own rules (windowsDisk).
 func fileDisk(name string, isURI bool, form Form) (string, error) {
 	if runtime.GOOS == "windows" {
-		// #891 §5.4: SQLite's own full path, not built yet.
-		return "", errors.New("file targets on Windows are not resolved yet")
+		return windowsTargetDisk(name, isURI)
 	}
 	abs := strings.HasPrefix(name, "/")
 	var p string
@@ -261,4 +266,68 @@ func lexicalWorkingDir() (string, error) {
 		}
 	}
 	return kernelGetwd()
+}
+
+// windowsDisk is step 6 on Windows (#891, spec §5.3, §5.4). Disk is computed
+// by the function SQLite itself calls, which makes that function the oracle:
+// fullPath is syscall.FullPath (GetFullPathNameW, which SQLite's
+// winFullPathname calls) and abs is filepath.Abs, passed in so every OS can
+// test these rules. A URI's Disk is fullPath of the decoded filename with the
+// "/" before a drive letter dropped, not cleaned: SQLite opens that exact
+// spelling. A plain path's Disk is abs, as go-llm has always made plain paths
+// absolute before SQLite saw them. Then, in order, it refuses invalid UTF-8
+// in the name or in Disk (Go and SQLite convert it to different Windows
+// names, and Disk can inherit it from the working directory); a Disk ending
+// in a separator (a directory, checked on the native result, never on the
+// input's spelling); a UNC or device Disk (windowsURIPath, which rendering
+// needs); a Disk that SQLite's own computation on the rendered DSN's filename
+// does not give back; and a URI filename starting with two separators, which
+// covers SQLite's other "/" drop (before "\\?\"). Windows' trimming rules are
+// never re-implemented: fullPath is only ever compared with itself.
+func windowsDisk(name string, isURI bool, fullPath, abs func(string) (string, error)) (string, error) {
+	if !utf8.ValidString(name) {
+		return "", fmt.Errorf("path %q is not valid UTF-8, which Go and SQLite turn into different Windows names", name)
+	}
+	var disk string
+	var err error
+	if isURI {
+		disk, err = fullPath(sqliteWindowsName(name))
+	} else {
+		disk, err = abs(name)
+	}
+	if err != nil {
+		return "", fmt.Errorf("full path: %w", err)
+	}
+	if !utf8.ValidString(disk) {
+		return "", fmt.Errorf("full path %q is not valid UTF-8, which Go and SQLite turn into different Windows names", disk)
+	}
+	if strings.HasSuffix(disk, `\`) || strings.HasSuffix(disk, "/") {
+		return "", fmt.Errorf("full path %q ends in a separator, so it names a directory", disk)
+	}
+	p, err := windowsURIPath(disk)
+	if err != nil {
+		return "", err
+	}
+	back, err := fullPath(sqliteWindowsName(p))
+	if err != nil {
+		return "", fmt.Errorf("full path of the rendered name %q: %w", p, err)
+	}
+	if back != disk {
+		return "", fmt.Errorf("SQLite would read the rendered path %q as %q, not %q", p, back, disk)
+	}
+	if isURI && strings.HasPrefix(strings.ReplaceAll(name, `\`, "/"), "//") {
+		return "", fmt.Errorf("URI filename %q starts with two separators, a UNC or device path; use a local drive path (SQLite WAL does not work on network filesystems)", name)
+	}
+	return disk, nil
+}
+
+// sqliteWindowsName is the name SQLite's winFullPathname hands to
+// GetFullPathNameW for filename: the "/" before an ASCII drive letter and
+// colon dropped ("/C:/x.db" becomes "C:/x.db"; sqlite_windows.go:98524).
+// SQLite also drops a "/" before "\\?\"; windowsDisk refuses that name.
+func sqliteWindowsName(filename string) string {
+	if len(filename) >= 3 && filename[0] == '/' && isASCIILetter(filename[1]) && filename[2] == ':' {
+		return filename[1:]
+	}
+	return filename
 }

@@ -82,16 +82,6 @@ func physicalDir(t *testing.T, dir string) string {
 	return p
 }
 
-// skipFileTargetsOnWindowsUntilTask4 skips a test that needs a file target to
-// resolve: on Windows step 6 still refuses every file target with a stub
-// error. #891's Windows full-path change deletes this helper and its calls.
-func skipFileTargetsOnWindowsUntilTask4(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("file targets on Windows get the resolver's stub error until SQLite's own full path is added (#891)")
-	}
-}
-
 // escapedPath is absolute path p as an escaped file: URI path, for fixtures
 // that append a deliberately encoded or literal suffix: '#', '?', '%' or a
 // space in a temp directory stay part of the name.
@@ -130,7 +120,6 @@ func checkRefused(t *testing.T, input string, opts Options, reason string) {
 // URI still needs the file, and the error wraps os.ErrNotExist. Mutations:
 // stat under Snapshot too; drop the ReadWrite stat.
 func TestResolveTargetSnapshotMissing(t *testing.T) {
-	skipFileTargetsOnWindowsUntilTask4(t)
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, name := range []string{"missing.db", filepath.Join("missing-parent", "missing.db")} {
 		t.Run("Snapshot/"+name, func(t *testing.T) {
@@ -215,7 +204,6 @@ func TestResolveTargetClassificationAfterEdits(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	const input = "file:x.db?mode=memory"
 	t.Run("Snapshot opens the disk file", func(t *testing.T) {
-		skipFileTargetsOnWindowsUntilTask4(t)
 		dir := t.TempDir()
 		t.Chdir(dir)
 		seedMarker(t, filepath.Join(dir, "x.db"), "x")
@@ -288,7 +276,6 @@ func TestResolveTargetURIChecks(t *testing.T) {
 	}
 
 	t.Run("pass step 3", func(t *testing.T) {
-		skipFileTargetsOnWindowsUntilTask4(t)
 		dir := physicalDir(t, inEmptyWorkDir(t))
 		cases := []struct {
 			input string
@@ -353,7 +340,6 @@ func TestResolveTargetQueryLimit(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=1")
 	checkRefused(t, memory, Options{}, limitReason)
 	t.Run("missing file at limit 1", func(t *testing.T) {
-		skipFileTargetsOnWindowsUntilTask4(t)
 		checkRefused(t, missing, Options{}, limitReason)
 	})
 	t.Setenv("GODEBUG", "urlmaxqueryparams=2")
@@ -361,7 +347,6 @@ func TestResolveTargetQueryLimit(t *testing.T) {
 		t.Errorf("ResolveTarget(%q) at limit 2 = %+v, want the input unchanged and no Disk", memory, got)
 	}
 	t.Run("missing file at limit 2", func(t *testing.T) {
-		skipFileTargetsOnWindowsUntilTask4(t)
 		checkRefused(t, missing, Options{}, "needs an existing database")
 	})
 }
@@ -373,7 +358,6 @@ func TestResolveTargetQueryLimit(t *testing.T) {
 // asserted on the DSN itself, not only by comparing two passes, and each
 // DSN opens the seeded file. A second resolution returns the same Target.
 func TestResolveTargetOrderAndIdempotence(t *testing.T) {
-	skipFileTargetsOnWindowsUntilTask4(t)
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -462,7 +446,6 @@ func TestResolveTargetBusyTimeoutPriority(t *testing.T) {
 // rendering agree on it (#891, Review Focus 3). Mutation: anchor the
 // undecoded filename (opens the decoy literally named a%2Fb.db).
 func TestResolveTargetDecodesSeparator(t *testing.T) {
-	skipFileTargetsOnWindowsUntilTask4(t)
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -480,6 +463,115 @@ func TestResolveTargetDecodesSeparator(t *testing.T) {
 		}
 		if again := resolveOK(t, got.DSN, ragOptions); again != got {
 			t.Errorf("resolving %q again = %+v, want %+v", got.DSN, again, got)
+		}
+	}
+}
+
+// TestWindowsDisk runs step 6's Windows rules on every OS (#891, spec §5.3,
+// §5.4) with models of the two platform functions, one machine whose working
+// directory is C:\cwd. fullPath answers from a table of GetFullPathNameW
+// results and fails on any other spelling, so each case also pins the
+// spelling SQLite's computation is handed; abs is filepath.Abs's result for a
+// plain name. The native results are source-derived (spec §5.4, Wine's
+// conformance table); TestResolveTargetWindowsFullPath confirms them in the
+// windows-sqlite job. Mutations: trim a URI's trailing separator ("/.. "
+// accepted; Windows' Clean does that too, which only the native test can
+// run); test the separator on the input's spelling ("x.db/" refused, "/.. "
+// accepted); compare Disk with itself instead of the rendered spelling (plain
+// "x.db /" accepted); check UTF-8 in only the name or only the result; skip
+// windowsURIPath's UNC and device refusal; drop the name-level two-separator
+// refusal; keep the "/" before a drive letter (no model answers
+// "/C:/data/x.db").
+func TestWindowsDisk(t *testing.T) {
+	native := map[string]string{
+		"C:/data/x.db":     `C:\data\x.db`,
+		"C:/data/x.db /":   `C:\data\x.db \`, // a trailing space is kept before a separator
+		"C:/data/x.db/.. ": `C:\data\x.db\`,  // Wine: "c:/test/.. " gives "c:\test\"
+		"C:/data/x.db/":    `C:\data\x.db\`,
+		"C:/":              `C:\`,
+		"x.db":             `C:\cwd\x.db`,
+		"C:/cwd/x.db":      `C:\cwd\x.db`,
+		"C:/cwd/x.db ":     `C:\cwd\x.db`, // trimmed at the end of a path
+		// A working directory whose name holds an unpaired surrogate, which
+		// Go reads back as WTF-8.
+		"y.db": "C:\\wd\xed\xa0\x80\\y.db",
+		// A UNC working directory.
+		"z.db":                `\\server\share\work\z.db`,
+		"//server/share/x.db": `\\server\share\x.db`,
+		// Not GetFullPathNameW's answer: a stand-in that passes every other
+		// check, so only the name-level refusal stands between it and SQLite,
+		// which drops this "/" and opens \\?\C:\x.db (sqlite_windows.go:98524).
+		`/\\?\C:\x.db`: `C:\x.db`,
+		`C:/x.db`:      `C:\x.db`,
+	}
+	fullPath := func(p string) (string, error) {
+		if full, ok := native[p]; ok {
+			return full, nil
+		}
+		return "", fmt.Errorf("no native result modeled for %q", p)
+	}
+	abs := map[string]string{ // filepath.Abs: GetFullPathNameW, then Clean
+		"x.db/":       `C:\cwd\x.db`,
+		"x.db /":      `C:\cwd\x.db `,
+		`\\?\C:\x.db`: `\\?\C:\x.db`,
+	}
+	absFn := func(p string) (string, error) {
+		if full, ok := abs[p]; ok {
+			return full, nil
+		}
+		return "", fmt.Errorf("no filepath.Abs result modeled for %q", p)
+	}
+	cases := []struct {
+		name   string
+		isURI  bool
+		want   string // the Disk when reason is ""
+		reason string
+	}{
+		{"/C:/data/x.db", true, `C:\data\x.db`, ""},
+		{"C:/data/x.db", true, `C:\data\x.db`, ""},
+		{"x.db", true, `C:\cwd\x.db`, ""},
+		{"x.db/", false, `C:\cwd\x.db`, ""},
+		{"/C:/data/x.db /", true, "", "ends in a separator"},
+		{"/C:/data/x.db/.. ", true, "", "ends in a separator"},
+		{"/C:/data/x.db/", true, "", "ends in a separator"},
+		{"/C:/", true, "", "ends in a separator"},
+		{"x.db /", false, "", `SQLite would read the rendered path "/C:/cwd/x.db " as "C:\\cwd\\x.db"`},
+		{"/C:/data/\xff.db", true, "", "not valid UTF-8"},
+		{"y.db", true, "", "not valid UTF-8"},
+		{"z.db", true, "", "not a local drive-letter path"},
+		{"//server/share/x.db", true, "", "not a local drive-letter path"},
+		{`\\?\C:\x.db`, false, "", "not a local drive-letter path"},
+		{`/\\?\C:\x.db`, true, "", "starts with two separators"},
+	}
+	for _, tc := range cases {
+		got, err := windowsDisk(tc.name, tc.isURI, fullPath, absFn)
+		switch {
+		case tc.reason == "" && (err != nil || got != tc.want):
+			t.Errorf("windowsDisk(%q, URI %v) = %q, %v; want %q", tc.name, tc.isURI, got, err, tc.want)
+		case tc.reason != "" && (err == nil || got != "" || !strings.Contains(err.Error(), tc.reason)):
+			t.Errorf("windowsDisk(%q, URI %v) = %q, %v; want no Disk and reason %q", tc.name, tc.isURI, got, err, tc.reason)
+		}
+	}
+}
+
+// TestSqliteWindowsName: SQLite's winFullPathname drops the "/" only before
+// an ASCII letter and a colon (sqlite3Isalpha; sqlite_windows.go:98524).
+func TestSqliteWindowsName(t *testing.T) {
+	for in, want := range map[string]string{
+		"/C:/x.db":      "C:/x.db",
+		"/z:x.db":       "z:x.db", // drive-relative, as SQLite hands it on
+		"/C:":           "C:",
+		"/C":            "/C",
+		"/1:/x.db":      "/1:/x.db",
+		"/\u00e9:/x.db": "/\u00e9:/x.db",
+		"C:/x.db":       "C:/x.db",
+		"/x.db":         "/x.db",
+		`/\\?\C:\x.db`:  `/\\?\C:\x.db`, // SQLite drops this "/" too; windowsDisk refuses the name
+		"//C:/x.db":     "//C:/x.db",
+		"":              "",
+	} {
+		if got := sqliteWindowsName(in); got != want {
+			t.Errorf("sqliteWindowsName(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
