@@ -526,6 +526,36 @@ func (r *ModelRegistry) Refresh(ctx context.Context, key ModelKey) (*ModelProfil
 // destination denial, a done caller or a check that sent nothing records
 // nothing, since evidence is shared by every key at the endpoint.
 func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fingerprint.CapProbeState, error) {
+	state, _, err := r.ResolveToolCallEvidence(ctx, key)
+	return state, err
+}
+
+// ToolCallEvidence is the stored row behind a tool_call state that
+// ResolveToolCallEvidence returns: the answer or attempt that settled it. The
+// zero value means no row did: a fast path, the no-log path, a resolution that
+// returned an error, or no row at all.
+type ToolCallEvidence struct {
+	// Detail is the row's detail as a bounded code, never a provider's text:
+	// one of the fingerprint.Detail* values or "", and "other" for anything
+	// else (the projection ExplainToolCall uses).
+	Detail string
+	// ExpiresAt is when the row stops counting: an inconclusive attempt's
+	// cooldown end. Zero when the row has none.
+	ExpiresAt time.Time
+	// Known reports that Detail is one of the six reasons an inconclusive
+	// check records (tool_ignored, tool_not_called, request_rejected,
+	// cut_off, tool_call_invalid, check_failed). It is false for a native
+	// attempt, which records no reason.
+	Known bool
+}
+
+// ResolveToolCallEvidence is ResolveToolCall that also returns the row that
+// settled the state: the answer or attempt the check that just ran wrote
+// (whether or not its append succeeded), or the one the log already held. A
+// singleflight follower gets its leader's evidence. States, errors, requests
+// and writes are ResolveToolCall's; every path that settles with no row,
+// including a failed check's original error, returns the zero evidence.
+func (r *ModelRegistry) ResolveToolCallEvidence(ctx context.Context, key ModelKey) (fingerprint.CapProbeState, ToolCallEvidence, error) {
 	r.syncGeneration(ctx)
 
 	// 1. Explicit declaration is authoritative both directions. A rejected
@@ -538,9 +568,9 @@ func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fing
 		if tokens := override(key); len(tokens) > 0 {
 			if caps, err := ParseCapsStrict(tokens); err == nil && caps != 0 {
 				if caps.Has(CapToolCall) {
-					return fingerprint.CapProbeYes, nil
+					return fingerprint.CapProbeYes, ToolCallEvidence{}, nil
 				}
-				return fingerprint.CapProbeNo, nil
+				return fingerprint.CapProbeNo, ToolCallEvidence{}, nil
 			}
 		}
 	}
@@ -548,15 +578,15 @@ func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fing
 	// 2. Merged profile short-circuit (cache READ only; Lookup never probes).
 	profile, err := r.Lookup(ctx, key)
 	if err != nil {
-		return "", err
+		return "", ToolCallEvidence{}, err
 	}
 	if profile.Caps.Has(CapToolCall) {
-		return fingerprint.CapProbeYes, nil
+		return fingerprint.CapProbeYes, ToolCallEvidence{}, nil
 	}
 
 	// 3. Resolution disabled: unknown is never a claim.
 	if !r.canResolveToolCall() {
-		return "", nil
+		return "", ToolCallEvidence{}, nil
 	}
 
 	// 4. Deduplicated slow path. The singleflight fn holds no registry
@@ -567,16 +597,28 @@ func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fing
 	// block until the shared flight completes and receive its result even
 	// if their own ctx was canceled meanwhile.
 	flightKey := strconv.Itoa(len(key.Provider)) + ":" + key.Provider + key.Model
+	// The flight's value is the state and its evidence, so a follower
+	// shares the leader's.
 	v, err, _ := r.capResolveGroup.Do(flightKey, func() (interface{}, error) {
 		if r.evidenceStore != nil {
-			return r.resolveToolCallFromLog(ctx, key)
+			state, row, err := r.resolveToolCallFromLog(ctx, key)
+			return toolCallResolution{state, toolCallEvidence(row)}, err
 		}
-		return r.resolveToolCallSlow(ctx, key)
+		state, err := r.resolveToolCallSlow(ctx, key)
+		return toolCallResolution{state: state}, err
 	})
 	if err != nil {
-		return "", err
+		return "", ToolCallEvidence{}, err
 	}
-	return v.(fingerprint.CapProbeState), nil
+	res := v.(toolCallResolution)
+	return res.state, res.evidence, nil
+}
+
+// toolCallResolution is the value ResolveToolCallEvidence's singleflight
+// shares.
+type toolCallResolution struct {
+	state    fingerprint.CapProbeState
+	evidence ToolCallEvidence
 }
 
 // setSlotAdmitter installs the admission gate live probes acquire
@@ -898,7 +940,8 @@ func (r *ModelRegistry) ensureToolCallResolvedIndexed(ctx context.Context, profi
 }
 
 // LookupAny returns merged profiles for an unqualified model name across
-// all providers that advertise it. Returns one ModelProfile per provider.
+// all providers that advertise it. Returns one ModelProfile per provider. A
+// refused redirect stops the lookup even if another provider returned a match.
 func (r *ModelRegistry) LookupAny(ctx context.Context, model string) ([]*ModelProfile, error) {
 	providers, err := r.providers.ProvidersForModel(model)
 	if err != nil {
@@ -912,6 +955,9 @@ func (r *ModelRegistry) LookupAny(ctx context.Context, model string) ([]*ModelPr
 		key := ModelKey{Provider: p.Name(), Model: model}
 		profile, lookupErr := r.Lookup(ctx, key)
 		if lookupErr != nil {
+			if errors.Is(lookupErr, ErrRedirectRefused) {
+				return nil, lookupErr
+			}
 			// The model is not found only if every provider said so: one
 			// unreachable provider is the error to report (#856).
 			if firstErr == nil || (errors.Is(firstErr, ErrModelNotFound) && !errors.Is(lookupErr, ErrModelNotFound)) {
@@ -931,7 +977,7 @@ func (r *ModelRegistry) LookupAny(ctx context.Context, model string) ([]*ModelPr
 
 // All returns merged profiles for every model across every registered
 // provider. Individual lookup errors are skipped to provide best-effort
-// results, but if ALL providers fail, an error is returned.
+// results, but a refused redirect or a failure of every provider returns an error.
 func (r *ModelRegistry) All(ctx context.Context) ([]*ModelProfile, error) {
 	allProviders := r.providers.All()
 	if len(allProviders) == 0 {
@@ -950,6 +996,9 @@ func (r *ModelRegistry) All(ctx context.Context) ([]*ModelProfile, error) {
 			continue
 		}
 		models, err := p.Models(pctx)
+		if errors.Is(err, ErrRedirectRefused) {
+			return nil, err
+		}
 		if err != nil {
 			providerErrors++
 			continue
@@ -957,6 +1006,9 @@ func (r *ModelRegistry) All(ctx context.Context) ([]*ModelProfile, error) {
 		for _, mi := range models {
 			key := ModelKey{Provider: p.Name(), Model: mi.Name}
 			profile, err := r.Lookup(ctx, key)
+			if errors.Is(err, ErrRedirectRefused) {
+				return nil, err
+			}
 			if err != nil {
 				continue
 			}
@@ -1048,6 +1100,9 @@ func (r *ModelRegistry) recommendSourceProfiles(ctx context.Context, providerNam
 	profiles := make([]*ModelProfile, 0, len(models))
 	for _, mi := range models {
 		profile, lookupErr := r.Lookup(ctx, ModelKey{Provider: providerName, Model: mi.Name})
+		if errors.Is(lookupErr, ErrRedirectRefused) {
+			return nil, lookupErr
+		}
 		if lookupErr != nil {
 			continue
 		}
@@ -1391,8 +1446,12 @@ func (r *ModelRegistry) queryRuntime(ctx context.Context, key ModelKey) (*ModelI
 
 	models, err := p.Models(ctx)
 	if err != nil {
-		if direct != nil {
-			if detail, detailErr := direct.ModelInfo(ctx, key.Model); detailErr == nil {
+		if direct != nil && !errors.Is(err, ErrRedirectRefused) {
+			detail, detailErr := direct.ModelInfo(ctx, key.Model)
+			if errors.Is(detailErr, ErrRedirectRefused) {
+				return nil, detailErr
+			}
+			if detailErr == nil {
 				return detail, nil
 			}
 		}

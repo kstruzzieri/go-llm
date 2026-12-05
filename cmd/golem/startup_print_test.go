@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/provider"
@@ -751,7 +752,7 @@ func TestStoreWarnsAreProblems(t *testing.T) {
 			t.Errorf("needs attention lacks %q:\n%s", want, stderr)
 		}
 	}
-	for _, old := range []string{"warning: fingerprint cache", "warning: retrieve auto-index", "warning: behavioral feedback"} {
+	for _, old := range []string{"warning: fingerprint cache", "warning: retrieve auto-index", "warning: automatic workspace index", "warning: behavioral feedback"} {
 		if strings.Contains(stderr, old) {
 			t.Errorf("%q still prints:\n%s", old, stderr)
 		}
@@ -1184,8 +1185,8 @@ func TestMixedProducersSplit(t *testing.T) {
 	}
 
 	// The producers decide where golem does: typed, beside today's text.
-	_, ignored := resolveThinkOptions(context.Background(), &thinkFakeReg{byKey: map[provider.ModelKey]provider.ThinkMode{{Provider: "p", Model: "m"}: provider.ThinkNone}}, []string{"p/m"}, "on")
-	if ignored == nil || ignored.model != "p/m" || ignored.notice() != "think: model p/m does not support thinking; -think ignored" {
+	_, ignored, err := resolveThinkOptions(context.Background(), &thinkFakeReg{byKey: map[provider.ModelKey]provider.ThinkMode{{Provider: "p", Model: "m"}: provider.ThinkNone}}, []string{"p/m"}, "on")
+	if err != nil || ignored == nil || ignored.model != "p/m" || ignored.notice() != "think: model p/m does not support thinking; -think ignored" {
 		t.Errorf("think ignore = %+v", ignored)
 	}
 	if line, disabled := agentMemoryNotice(true, false); line != "agent memory: enabled" || !disabled {
@@ -1359,7 +1360,7 @@ func TestStartupViewHostileNames(t *testing.T) {
 		section := renderNeedsAttention(consoleStyle{false, 200}, outcomeEntries(groupOutcomes([]chainOutcome{o}, rf, false), callerStartup, rf), true, "")
 		sess := &replSession{selection: modelSelection{requested: role, requestedKind: selectorRole, chain: []string{"p/" + model}}}
 		for name, text := range map[string]string{
-			"section": section, "chain line": outcomeChainLine(o), "primary row": partsText(primaryParts(sess)),
+			"section": section, "chain line": outcomeChainLine(o, time.Time{}), "primary row": partsText(primaryParts(sess)),
 			"headless": renderHeadlessAttention(consoleStyle{false, 200}, outcomeEntries(groupOutcomes([]chainOutcome{o}, rf, false), callerStartup, rf), true),
 		} {
 			if !utf8.ValidString(text) || strings.Contains(text, "m\n") || strings.Contains(text, "r\nx") || !strings.Contains(text, `\n`) {
@@ -1418,7 +1419,11 @@ func TestFatalPreflightVerboseDetail(t *testing.T) {
 			fatal := func(extra ...string) string {
 				srv, hits := markedServer(t, tc.reply)
 				cfg := cfg857(t, prov857("local", srv.URL), model857("agent", "agent-model", "local", full857), `"agent":"agent"`)
-				exit, _, stderr := runMainOutputs(t, headless857(t, cfg, append([]string{"-no-cap-probe"}, extra...)...)...)
+				exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, append([]string{"-no-cap-probe"}, extra...)...)...)
+				if tc.name == "query and fragment" {
+					checkMarkedRedirectFatal(t, exit, stdout, stderr, hits.Load(), slices.Contains(extra, "-v"))
+					return stderr
+				}
 				if exit != 1 || hits.Load() < 2 {
 					t.Fatalf("exit %d after %d requests, want 1 after the refresh and the check's:\n%s", exit, hits.Load(), stderr)
 				}
@@ -1510,9 +1515,8 @@ var lookup500Detail = regexp.MustCompile(`Detail: model list \(GET /v1/models\) 
 // C10-12: 2a's markers (a reason phrase and body, a redirect's query and
 // fragment, a malformed redirect URL) in a failure the view converts: the
 // server was reached, the bounded entry is present, and no marker reaches the
-// converted blocks, with or without -v. The bootstrap refresh is a legacy
-// line (TestSafeTextMarkersLegacyBatch); a refused redirect there would end
-// startup, so the query and fragment answer only the check's own listing.
+// converted blocks, with or without -v. The query and fragment arrive after
+// bootstrap: a refused redirect stops startup even with a healthy primary.
 func TestSafeTextMarkersConverted(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1537,6 +1541,11 @@ func TestSafeTextMarkersConverted(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/v=%v", tc.name, verbose), func(t *testing.T) {
 				spacingEnv(t)
 				bad, hits := markedServer(t, tc.reply)
+				if tc.name == "query and fragment" {
+					exit, stdout, stderr := runMainOutputs(t, markedArgs(t, bad.URL, verbose)...)
+					checkMarkedRedirectFatal(t, exit, stdout, stderr, hits.Load(), verbose)
+					return
+				}
 				stderr := markedRun(t, bad.URL, verbose)
 				if hits.Load() < 2 {
 					t.Fatalf("the marker server answered %d requests, want the refresh and the check's:\n%s", hits.Load(), stderr)
@@ -1560,6 +1569,24 @@ func TestSafeTextMarkersConverted(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// checkMarkedRedirectFatal checks the executable's output after the guard
+// refuses the second listing. The fixed line has no response-controlled
+// details, even with -v.
+func checkMarkedRedirectFatal(t *testing.T, exit int, stdout, stderr string, hits int64, verbose bool) {
+	t.Helper()
+	if exit != 1 || hits != 2 || stdout != "" {
+		t.Fatalf("exit=%d listings=%d stdout=%q, want exit 1 after two listings with empty stdout", exit, hits, stdout)
+	}
+	if !verbose && strings.Contains(stderr, "Detail:") {
+		t.Errorf("Detail: without -v:\n%s", stderr)
+	}
+	want := "golem: " + redirectRefusedText + "\n"
+	if !strings.HasSuffix(stderr, want) || strings.Count(stderr, want) != 1 ||
+		strings.Contains(stderr, "MARKQUERY") || strings.Contains(stderr, "MARKFRAG") {
+		t.Errorf("want one final redirect diagnostic without the query or fragment:\n%s", stderr)
 	}
 }
 
@@ -1589,6 +1616,15 @@ func markedServer(t *testing.T, reply func(http.ResponseWriter, *http.Request, i
 // bad at url, to its scripted EOF; it returns stderr.
 func markedRun(t *testing.T, url string, verbose bool) string {
 	t.Helper()
+	_, stderr, err := runView(t, "", noHooks, markedArgs(t, url, verbose)...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+	return stderr
+}
+
+func markedArgs(t *testing.T, url string, verbose bool) []string {
+	t.Helper()
 	m := newMock857(t, "agent-model")
 	agent := fallbacks857(model857("agent", "agent-model", "local", full857), "fb1")
 	cfg := cfg857(t, prov857("local", m.URL)+","+prov857("bad", url), agent+","+model857("fb1", "fb-model", "bad", full857), `"agent":"agent"`)
@@ -1596,11 +1632,7 @@ func markedRun(t *testing.T, url string, verbose bool) string {
 	if verbose {
 		args = append(args, "-v")
 	}
-	_, stderr, err := runView(t, "", noHooks, args...)
-	if err != nil {
-		t.Fatalf("run: %v\n%s", err, stderr)
-	}
-	return stderr
+	return args
 }
 
 // The bootstrap refresh failure of a provider whose chain entry is itself a

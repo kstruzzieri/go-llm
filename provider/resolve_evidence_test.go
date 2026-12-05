@@ -2843,3 +2843,272 @@ func TestCheckFailed_UnsavedAttemptStillHolds(t *testing.T) {
 		t.Fatalf("explanation = %+v, %v; want an unsaved inconclusive", exp, err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Check evidence beside the state (#857)
+// ---------------------------------------------------------------------------
+
+// TestResolveToolCallUnchanged characterizes ResolveToolCall's states and
+// errors on every path: the fast paths, the log path's fresh, held, unbound,
+// unreadable and failed checks, and the legacy no-log path. It calls only
+// ResolveToolCall, so it ran unchanged before ResolveToolCallEvidence existed.
+func TestResolveToolCallUnchanged(t *testing.T) {
+	cause := fmt.Errorf("probe: %w", &HTTPStatusError{StatusCode: 500, Status: "500 Internal Server Error"})
+	legacyErr := errors.New("legacy probe failed")
+	logged := func(t *testing.T, run func(context.Context, string) (fingerprint.CapabilityProbeResult, error), seed ...fingerprint.EvidenceRow) *ModelRegistry {
+		store := newEvidenceLog(t)
+		if len(seed) > 0 {
+			appendRows(t, store, seed...)
+		}
+		mr, _ := newLogResolver(t, store, &capProbeFake{run: run}, oneProv(t, infos(logModel)...))
+		return mr
+	}
+	legacy := func(t *testing.T, outcome fingerprint.CapProbeOutcome, err error) *ModelRegistry {
+		prober := newFakeToolCallProber()
+		prober.outcomes[logModel] = outcome
+		if err != nil {
+			prober.errs[logModel] = err
+		}
+		return newCapResolveRegistry(t, "local", []string{logModel}, newFakeCapProbeStore(), prober)
+	}
+	for _, tt := range []struct {
+		name  string
+		build func(t *testing.T) *ModelRegistry
+		state fingerprint.CapProbeState
+		err   error // compared with errors.Is; the prober's own error must be the same value
+		same  bool  // err is the very value the prober returned
+	}{
+		{"override yes", func(t *testing.T) *ModelRegistry {
+			mr := logged(t, nil)
+			mr.SetCapabilityOverride(func(ModelKey) []string { return []string{"chat", "tool_call"} })
+			return mr
+		}, fingerprint.CapProbeYes, nil, false},
+		{"override no", func(t *testing.T) *ModelRegistry {
+			mr := logged(t, nil)
+			mr.SetCapabilityOverride(func(ModelKey) []string { return []string{"chat"} })
+			return mr
+		}, fingerprint.CapProbeNo, nil, false},
+		{"resolution disabled", func(t *testing.T) *ModelRegistry {
+			return newCapResolveRegistry(t, "local", []string{logModel}, nil, nil)
+		}, "", nil, false},
+		{"fresh yes", func(t *testing.T) *ModelRegistry { return logged(t, nil) }, fingerprint.CapProbeYes, nil, false},
+		{"fresh no", func(t *testing.T) *ModelRegistry {
+			return logged(t, scripted(toolsResult(fingerprint.CapProbeNo, 1), nil))
+		}, fingerprint.CapProbeNo, nil, false},
+		{"fresh inconclusive", func(t *testing.T) *ModelRegistry {
+			return logged(t, scripted(toolsResult(fingerprint.CapProbeInconclusive, 1), nil))
+		}, fingerprint.CapProbeInconclusive, nil, false},
+		{"held inconclusive", func(t *testing.T) *ModelRegistry {
+			return logged(t, failWith(1, errors.New("no check expected")), attemptRow(openAIBinding(t), logDigest, logT0, fingerprint.DetailCutOff))
+		}, fingerprint.CapProbeInconclusive, nil, false},
+		{"held yes", func(t *testing.T) *ModelRegistry {
+			return logged(t, failWith(1, errors.New("no check expected")), logRow(openAIBinding(t), capabilityToolCall, fingerprint.CapProbeYes, logDigest, logT0))
+		}, fingerprint.CapProbeYes, nil, false},
+		{"server error", func(t *testing.T) *ModelRegistry { return logged(t, failWith(1, cause)) }, "", cause, true},
+		{"unbound", func(t *testing.T) *ModelRegistry {
+			store := newEvidenceLog(t)
+			mr, _ := newLogResolver(t, store, &capProbeFake{}, oneProv(t, infos(logModel)...),
+				WithEvidenceLog(store, func(string) (EvidenceBinding, bool) { return EvidenceBinding{}, false }))
+			return mr
+		}, "", ErrEvidenceUnbound, false},
+		{"unreadable", func(t *testing.T) *ModelRegistry {
+			log := &hookedLog{EvidenceStore: newEvidenceLog(t)}
+			log.failReads()
+			mr, _ := newLogResolver(t, log, &capProbeFake{}, oneProv(t, infos(logModel)...))
+			return mr
+		}, "", ErrEvidenceUnreadable, false},
+		{"no log yes", func(t *testing.T) *ModelRegistry {
+			return legacy(t, fingerprint.CapProbeOutcome{State: fingerprint.CapProbeYes}, nil)
+		}, fingerprint.CapProbeYes, nil, false},
+		{"no log inconclusive", func(t *testing.T) *ModelRegistry {
+			return legacy(t, fingerprint.CapProbeOutcome{State: fingerprint.CapProbeInconclusive}, nil)
+		}, fingerprint.CapProbeInconclusive, nil, false},
+		{"no log error", func(t *testing.T) *ModelRegistry { return legacy(t, fingerprint.CapProbeOutcome{}, legacyErr) }, "", legacyErr, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			state, err := tt.build(t).ResolveToolCall(t.Context(), localKey(logModel))
+			if state != tt.state || !errors.Is(err, tt.err) || (tt.err == nil) != (err == nil) {
+				t.Fatalf("ResolveToolCall = %q, %v; want %q, %v", state, err, tt.state, tt.err)
+			}
+			if tt.same && err != tt.err {
+				t.Fatalf("error = %#v; want the prober's own value %#v", err, tt.err)
+			}
+		})
+	}
+}
+
+// wantEvidence fails unless got is detail, known, expiring at expires.
+func wantEvidence(t *testing.T, label string, got ToolCallEvidence, detail string, known bool, expires time.Time) {
+	t.Helper()
+	if got.Detail != detail || got.Known != known || !got.ExpiresAt.Equal(expires) {
+		t.Fatalf("%s: evidence = %+v; want detail %q, known %v, expiring %s", label, got, detail, known, expires)
+	}
+}
+
+// TestResolveToolCallEvidenceFresh pins the evidence of the check that just
+// ran: the tool_call row it wrote, with its bounded detail and expiry, also
+// when the reply named another digest than the request's (the rows are filed
+// there, so a re-read at the runtime's digest would find nothing).
+func TestResolveToolCallEvidenceFresh(t *testing.T) {
+	for _, tt := range []struct {
+		name, detail, want string
+		known              bool
+	}{
+		{"tool ignored", fingerprint.DetailToolIgnored, fingerprint.DetailToolIgnored, true},
+		{"tool not called", fingerprint.DetailToolNotCalled, fingerprint.DetailToolNotCalled, true},
+		{"request rejected", fingerprint.DetailRequestRejected, fingerprint.DetailRequestRejected, true},
+		{"cut off", fingerprint.DetailCutOff, fingerprint.DetailCutOff, true},
+		{"call invalid", fingerprint.DetailToolCallInvalid, fingerprint.DetailToolCallInvalid, true},
+		{"check failed", fingerprint.DetailCheckFailed, fingerprint.DetailCheckFailed, true},
+		{"run refused", fingerprint.DetailRunRefused, fingerprint.DetailRunRefused, false},
+		{"no reason", "", "", false},
+		{"raw text", "server said: \x1b[2J nope", "other", false},
+	} {
+		for _, reply := range []string{"", "sha256:reply"} {
+			t.Run(tt.name+" reply digest "+reply, func(t *testing.T) {
+				res := toolsResult(fingerprint.CapProbeInconclusive, 1)
+				res.Answers[2].Detail, res.Digest = tt.detail, reply
+				store := newEvidenceLog(t)
+				mr, _ := newLogResolver(t, store, &capProbeFake{run: scripted(res, nil)}, oneProv(t, infos(logModel)...))
+				state, ev, err := mr.ResolveToolCallEvidence(t.Context(), localKey(logModel))
+				wantState(t, "check", state, err, fingerprint.CapProbeInconclusive)
+				rows := storedRows(t, store, openAIBinding(t), logModel)
+				i := slices.IndexFunc(rows, func(r fingerprint.EvidenceRow) bool { return r.Capability == capabilityToolCall })
+				if i < 0 {
+					t.Fatalf("stored rows = %+v; want a tool_call attempt", rows)
+				}
+				wantEvidence(t, "fresh", ev, tt.want, tt.known, rows[i].ExpiresAt)
+				if want := logT0.Add(fingerprint.CapProbeInconclusiveTTL); tt.detail != fingerprint.DetailCheckFailed && !ev.ExpiresAt.Equal(want) {
+					t.Fatalf("expires = %s; want %s", ev.ExpiresAt, want)
+				}
+			})
+		}
+	}
+	t.Run("a yes names its detail and is not an inconclusive reason", func(t *testing.T) {
+		mr, _ := newLogResolver(t, newEvidenceLog(t), &capProbeFake{}, oneProv(t, infos(logModel)...))
+		state, ev, err := mr.ResolveToolCallEvidence(t.Context(), localKey(logModel))
+		wantState(t, "check", state, err, fingerprint.CapProbeYes)
+		if ev.Detail != fingerprint.DetailToolCalled || ev.Known {
+			t.Fatalf("evidence = %+v; want tool_called, not known", ev)
+		}
+	})
+}
+
+// TestResolveToolCallEvidenceHeld pins the evidence of an attempt still in its
+// cooldown: no check is sent and the attempt's detail and expiry come back. A
+// native attempt has no detail, so its reason is not known, but its expiry is.
+func TestResolveToolCallEvidenceHeld(t *testing.T) {
+	native := mustBinding(t, "http://127.0.0.1:11434", "ollama")
+	nativeAttempt := showRow(native, capabilityToolCall, fingerprint.CapProbeInconclusive, logDigest, logT0)
+	nativeAttempt.Kind = fingerprint.EvidenceKindAttempt
+	nativeAttempt.FreshUntil, nativeAttempt.ExpiresAt = fingerprint.ExpiryFor(nativeAttempt, 0)
+	for _, tt := range []struct {
+		name    string
+		binding EvidenceBinding
+		row     fingerprint.EvidenceRow
+		detail  string
+		known   bool
+	}{
+		{"cut off", openAIBinding(t), attemptRow(openAIBinding(t), logDigest, logT0, fingerprint.DetailCutOff), fingerprint.DetailCutOff, true},
+		{"native, no reason", native, nativeAttempt, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newEvidenceLog(t)
+			appendRows(t, store, tt.row)
+			prober := &capProbeFake{}
+			mr, clock := newLogResolver(t, store, prober, []logProv{{name: "local", binding: tt.binding, models: infos(logModel)}})
+			clock.set(logT0.Add(time.Hour))
+			state, ev, err := mr.ResolveToolCallEvidence(t.Context(), localKey(logModel))
+			wantState(t, "held", state, err, fingerprint.CapProbeInconclusive)
+			wantCalls(t, "held", prober, 0)
+			if tt.row.ExpiresAt.IsZero() {
+				t.Fatal("precondition: the seeded attempt has no expiry")
+			}
+			wantEvidence(t, "held", ev, tt.detail, tt.known, tt.row.ExpiresAt)
+		})
+	}
+}
+
+// TestResolveToolCallEvidenceFailedAppend pins ruling T8-R3: a check whose
+// append fails returns its evidence, and the kept row returns the same
+// evidence to the next call in this process.
+func TestResolveToolCallEvidenceFailedAppend(t *testing.T) {
+	mr, clock, _, prober := lostWriteResolver(t, fingerprint.CapProbeInconclusive, oneProv(t, infos(logModel)...))
+	want := logT0.Add(fingerprint.CapProbeInconclusiveTTL)
+	state, ev, err := mr.ResolveToolCallEvidence(t.Context(), localKey(logModel))
+	wantState(t, "the check", state, err, fingerprint.CapProbeInconclusive)
+	wantEvidence(t, "the check", ev, fingerprint.DetailToolIgnored, true, want)
+	if kept := keptRows(mr); len(kept) == 0 {
+		t.Fatal("precondition: the append did not fail")
+	}
+	clock.set(logT0.Add(time.Hour))
+	state, ev, err = mr.ResolveToolCallEvidence(t.Context(), localKey(logModel))
+	wantState(t, "the kept row", state, err, fingerprint.CapProbeInconclusive)
+	wantEvidence(t, "the kept row", ev, fingerprint.DetailToolIgnored, true, want)
+	wantCalls(t, "both calls", prober, 1)
+}
+
+// TestResolveToolCallEvidenceImmediateErrorThenCooldown pins that a check that
+// fails on the server's side returns the original error and no evidence, and
+// the check_failed attempt it leaves is the next call's evidence.
+func TestResolveToolCallEvidenceImmediateErrorThenCooldown(t *testing.T) {
+	cause := fmt.Errorf("probe: %w", &HTTPStatusError{StatusCode: 500, Status: "500 Internal Server Error"})
+	prober := &capProbeFake{run: failWith(1, cause)}
+	mr, clock := newLogResolver(t, newEvidenceLog(t), prober, oneProv(t, infos(logModel)...))
+	state, ev, err := mr.ResolveToolCallEvidence(t.Context(), localKey(logModel))
+	if state != "" || err != cause || ev != (ToolCallEvidence{}) {
+		t.Fatalf("first call = %q, %+v, %v; want the original error and no evidence", state, ev, err)
+	}
+	setAllowance(mr, automaticProbeAllowance)
+	prober.setRun(nil) // a yes, were a check sent
+	clock.set(logT0.Add(time.Minute))
+	state, ev, err = mr.ResolveToolCallEvidence(t.Context(), localKey(logModel))
+	wantState(t, "second call", state, err, fingerprint.CapProbeInconclusive)
+	wantEvidence(t, "second call", ev, fingerprint.DetailCheckFailed, true, logT0.Add(fingerprint.CapProbeCheckFailedTTL))
+	wantCalls(t, "both calls", prober, 1)
+}
+
+// TestResolveToolCallEvidenceSharedFlight pins that a follower joined to the
+// leader's flight gets the leader's evidence, with one check sent. It runs in a
+// synctest bubble over an in-memory log, as TestLostWrite_FollowerAndDuplicateSeeIt.
+func TestResolveToolCallEvidenceSharedFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		release := make(chan struct{})
+		prober := &capProbeFake{run: func(context.Context, string) (fingerprint.CapabilityProbeResult, error) {
+			<-release
+			res := toolsResult(fingerprint.CapProbeInconclusive, 1)
+			res.Answers[2].Detail = fingerprint.DetailToolCallInvalid
+			return res, nil
+		}}
+		mr, _ := newLogResolver(t, &memLog{}, prober, oneProv(t, infos(logModel)...))
+		setAllowance(mr, 2*automaticProbeAllowance)
+		type result struct {
+			state fingerprint.CapProbeState
+			ev    ToolCallEvidence
+			err   error
+		}
+		resolve := func() <-chan result {
+			ch := make(chan result, 1)
+			go func() {
+				state, ev, err := mr.ResolveToolCallEvidence(ctx, localKey(logModel))
+				ch <- result{state, ev, err}
+			}()
+			return ch
+		}
+		leader := resolve()
+		synctest.Wait() // the leader is inside the check
+		follower := resolve()
+		synctest.Wait() // the follower has joined the flight or checked on its own
+		wantCalls(t, "while the leader is held", prober, 1)
+		close(release)
+		lead, follow := <-leader, <-follower
+		wantState(t, "leader", lead.state, lead.err, fingerprint.CapProbeInconclusive)
+		wantState(t, "follower", follow.state, follow.err, fingerprint.CapProbeInconclusive)
+		wantEvidence(t, "leader", lead.ev, fingerprint.DetailToolCallInvalid, true, logT0.Add(fingerprint.CapProbeInconclusiveTTL))
+		if follow.ev != lead.ev {
+			t.Fatalf("follower evidence = %+v; want the leader's %+v", follow.ev, lead.ev)
+		}
+		wantCalls(t, "leader and follower", prober, 1)
+	})
+}

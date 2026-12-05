@@ -172,9 +172,10 @@ type Options struct {
 	// false for untrusted embedders; reasoning never reaches events or the
 	// session database either way.
 	RetainReasoning bool
-	// OnWarning receives bootstrap/compression/hardening warnings. Concurrent
-	// runs may call it concurrently; it must not call Runtime.Close
-	// synchronously.
+	// OnWarning receives bootstrap/compression/hardening warnings; a
+	// compression warning is a *CompressionWarning and a hardening warning a
+	// *SessionHardeningWarning. Concurrent runs may call it concurrently; it
+	// must not call Runtime.Close synchronously.
 	OnWarning func(error)
 	// Orchestrator overrides the config-driven bootstrap. The caller retains
 	// ownership: Close never releases it or its providers. The bootstrap

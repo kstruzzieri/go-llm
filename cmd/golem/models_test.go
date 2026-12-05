@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,20 +21,29 @@ import (
 )
 
 // fakeModelsReg is a fake modelsRegistry: canned Lookup profiles and canned
-// ExplainToolCall provenance.
+// ExplainToolCall provenance. lookupErr and explainErr return a chosen error
+// for a key.
 type fakeModelsReg struct {
-	profiles map[provider.ModelKey]*provider.ModelProfile
-	explain  map[provider.ModelKey]provider.ToolCallExplanation
+	profiles   map[provider.ModelKey]*provider.ModelProfile
+	explain    map[provider.ModelKey]provider.ToolCallExplanation
+	lookupErr  map[provider.ModelKey]error
+	explainErr map[provider.ModelKey]error
 }
 
 func (f *fakeModelsReg) Lookup(_ context.Context, key provider.ModelKey) (*provider.ModelProfile, error) {
+	if err := f.lookupErr[key]; err != nil {
+		return nil, err
+	}
 	if p, ok := f.profiles[key]; ok {
 		return p, nil
 	}
-	return nil, context.Canceled // any non-nil error stands in for not-found
+	return nil, context.Canceled // an unclassified failure: the generic "lookup failed:" row, not "not listed"
 }
 
 func (f *fakeModelsReg) ExplainToolCall(_ context.Context, key provider.ModelKey) (provider.ToolCallExplanation, error) {
+	if err := f.explainErr[key]; err != nil {
+		return provider.ToolCallExplanation{}, err
+	}
 	return f.explain[key], nil
 }
 
@@ -67,7 +78,7 @@ func TestRunModels_ListsChainWithProvenance(t *testing.T) {
 			},
 		},
 	}}
-	if err := runModelsWith(ctx, reg, chain, cfg, nil, nil, &out, &errOut); err != nil {
+	if err := runModelsWith(ctx, reg, chain, nil, cfg, nil, nil, &out, &errOut); err != nil {
 		t.Fatalf("runModelsWith() error: %v", err)
 	}
 	got := out.String()
@@ -174,7 +185,7 @@ func TestRunModels_SharedKeyNamesDeclaringRole(t *testing.T) {
 		},
 	}
 	var out, errOut bytes.Buffer
-	if err := runModelsWith(ctx, reg, []string{"llamacpp/shared"}, cfg, nil, nil, &out, &errOut); err != nil {
+	if err := runModelsWith(ctx, reg, []string{"llamacpp/shared"}, nil, cfg, nil, nil, &out, &errOut); err != nil {
 		t.Fatalf("runModelsWith() error: %v", err)
 	}
 	got := out.String()
@@ -338,5 +349,209 @@ func TestGolemEvidenceActivation_AllCommandPathsUseLog(t *testing.T) {
 	defer func() { _ = h.Close() }()
 	if _, err := h.Probes().GetCapProbe(context.Background(), "lc", "mystery", "tool_call"); !errors.Is(err, fingerprint.ErrNotFound) {
 		t.Fatalf("legacy row lookup = %v; want none", err)
+	}
+}
+
+// modelsGeneric is the row golem models prints for a lookup failure it has no
+// bounded words for.
+const modelsGeneric = "lookup failed: the model listing could not be determined"
+
+// TestModelsTextNotListedAndSafe pins golem models' error rows (#857 spec
+// section 13): a model its provider does not list is marked "not listed by"
+// it with the roles that named it, a failed lookup gives bounded words, and
+// no row carries a server's or an error's text. Every selector, role and the
+// remediation line is cleaned once.
+func TestModelsTextNotListedAndSafe(t *testing.T) {
+	t.Run("real registry", func(t *testing.T) {
+		a := newMock857(t, "agent-model")
+		bad, _ := reasonServer857c(t, "BODY-MARKER-T7\x1b[31mX", "REASON-MARKER-T7")
+		// HTTP 200 with no listing: reached, answered without an error, and
+		// still no listing to read (#857 X7).
+		empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{}`)) }))
+		t.Cleanup(empty.Close)
+		models := `"agent":{"name":"agent-model","provider":"a","type":"dense","context_window":32768,"capabilities":` + full857 + `,"fallbacks":["fb","gone","empty"]},` +
+			model857("fb", "other-model", "b", full857) + "," + model857("gone", "missing-model", "a", full857) + "," + model857("empty", "empty-model", "c", full857)
+		cfg := cfg857(t, prov857("a", a.URL)+","+prov857("b", bad.URL)+","+prov857("c", empty.URL), models, `"agent":"agent"`)
+		var out, errOut bytes.Buffer
+		if err := runModels(context.Background(), []string{"-config", cfg, "-root", t.TempDir(), "-no-probe"}, &out, &errOut); err != nil {
+			t.Fatalf("runModels: %v\nstderr:\n%s", err, errOut.String())
+		}
+		for _, want := range []string{
+			"b/other-model\tlookup failed: model list (GET /v1/models) at " + bad.URL + ": HTTP 500 Internal Server Error\n",
+			"a/missing-model\tnot listed by a (role \"gone\")\n",
+			"c/empty-model\t" + modelsGeneric + "\n",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("listing missing %q:\n%s", want, out.String())
+			}
+		}
+		for _, b := range []string{out.String(), errOut.String()} {
+			if strings.Contains(b, "MARKER") || strings.Contains(b, "\x1b") {
+				t.Errorf("server text or a raw ESC reached the output:\n%q", b)
+			}
+		}
+	})
+	t.Run("fake registry", func(t *testing.T) {
+		okKey, detailKey, goneKey := keyOf("p/ok\x1bX"), keyOf("p/detail"), keyOf("p/gone")
+		reg := &fakeModelsReg{
+			profiles: map[provider.ModelKey]*provider.ModelProfile{okKey: {Key: okKey, Caps: provider.CapChat}},
+			explain:  map[provider.ModelKey]provider.ToolCallExplanation{okKey: {Caps: provider.CapChat, Source: "runtime"}},
+			lookupErr: map[provider.ModelKey]error{
+				// An Ollama detail failure with no HTTP status: its text was quoted into the row.
+				detailKey: &provider.ModelDetailError{Key: detailKey, Err: errors.New("DETAIL-MARKER\x1b[31m\nnext")},
+				goneKey:   fmt.Errorf("provider: lookup p/gone: %w", provider.ErrModelNotFound),
+			},
+		}
+		chain := []string{"bare\x1b", "p/ok\x1bX", "p/detail", "p/gone"}
+		roles := [][]string{{"r0"}, {"r1"}, {"r2"}, {"gone\nx", "also"}}
+		var out, errOut bytes.Buffer
+		if err := runModelsWith(context.Background(), reg, chain, roles, nil, nil, nil, &out, &errOut); err != nil {
+			t.Fatal(err)
+		}
+		want := `bare\x1b` + "\t(bare selector; resolved across providers at route time)\n" +
+			`p/ok\x1bX` + "\tcaps=chat\ttool_call=MISSING (runtime)\n" +
+			`  if it supports function calling, add "capabilities": ["chat","generate","stream","tool_call"] to the model entry for "p/ok\x1bX" in models.json` + "\n" +
+			"p/detail\t" + modelsGeneric + "\n" +
+			`p/gone` + "\tnot listed by p (role " + `"gone\nx", "also")` + "\n"
+		if got := out.String(); got != want {
+			t.Errorf("listing =\n%s\nwant\n%s", got, want)
+		}
+	})
+}
+
+// TestModelsTextSharedSelectorNamesBothRoles: one chain entry two fallback
+// roles name is marked with both, from the plan's roles.
+func TestModelsTextSharedSelectorNamesBothRoles(t *testing.T) {
+	a := newMock857(t, "agent-model")
+	models := `"agent":{"name":"agent-model","provider":"a","type":"dense","context_window":32768,"capabilities":` + full857 + `,"fallbacks":["x","y"]},` +
+		model857("x", "missing-model", "a", full857) + "," + model857("y", "missing-model", "a", full857)
+	cfg := cfg857(t, prov857("a", a.URL), models, `"agent":"agent"`)
+	var out, errOut bytes.Buffer
+	if err := runModels(context.Background(), []string{"-config", cfg, "-root", t.TempDir(), "-no-probe"}, &out, &errOut); err != nil {
+		t.Fatalf("runModels: %v\nstderr:\n%s", err, errOut.String())
+	}
+	if want := "a/missing-model\tnot listed by a (role \"x\", \"y\")\n"; !strings.Contains(out.String(), want) {
+		t.Errorf("listing missing %q:\n%s", want, out.String())
+	}
+}
+
+// TestModelsTextUnknownErrorHasSentence: a failure with no bounded words reads
+// as the fixed sentence in both the lookup and the provenance arm, never the
+// error's text, and a model gone by the provenance query is not listed.
+func TestModelsTextUnknownErrorHasSentence(t *testing.T) {
+	lookupKey, explainKey, goneKey := keyOf("p/a"), keyOf("p/b"), keyOf("q\x1b/c")
+	reg := &fakeModelsReg{
+		profiles:  map[provider.ModelKey]*provider.ModelProfile{explainKey: {Key: explainKey}, goneKey: {Key: goneKey}},
+		lookupErr: map[provider.ModelKey]error{lookupKey: errors.New("RAW-MARKER lookup")},
+		explainErr: map[provider.ModelKey]error{
+			explainKey: errors.New("RAW-MARKER explain"),
+			goneKey:    fmt.Errorf("provider: query q/c: %w", provider.ErrModelNotFound),
+		},
+	}
+	var out, errOut bytes.Buffer
+	if err := runModelsWith(context.Background(), reg, []string{"p/a", "p/b", "q\x1b/c"}, nil, nil, nil, nil, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	want := "p/a\t" + modelsGeneric + "\np/b\t" + modelsGeneric + "\n" + `q\x1b/c` + "\tnot listed by " + `"q\x1b"` + "\n"
+	if got := out.String(); got != want {
+		t.Errorf("listing =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestModelsBackendWarningsSafe pins golem models' backend lines (#857 C1-C3):
+// an ignored override and a discovery that found no server are warnings in
+// the typed wording, a skipped port scan is one neutral line, and a model
+// name's control character is escaped once.
+func TestModelsBackendWarningsSafe(t *testing.T) {
+	raw := []string{"warning: openai-compat backend discovery", "ignored: no openai-compat"}
+	noRaw := func(t *testing.T, stderr string) {
+		t.Helper()
+		for _, r := range raw {
+			if strings.Contains(stderr, r) {
+				t.Errorf("stderr carries the raw warning %q:\n%s", r, stderr)
+			}
+		}
+	}
+	t.Run("C2 keyed provider, text", func(t *testing.T) {
+		k := newMock857(t, "other-model")
+		cfg := cfg857(t, fmt.Sprintf(`"k":{"base_url":%q,"api_format":"openai-compat","api_key":"synthetic-test-key","timeout":"5s"}`, k.URL),
+			model857("agent", "agent-model", "k", full857), `"agent":"agent"`)
+		var out, errOut bytes.Buffer
+		if err := runModels(context.Background(), []string{"-config", cfg, "-root", t.TempDir()}, &out, &errOut); err != nil {
+			t.Fatalf("runModels: %v\nstderr:\n%s", err, errOut.String())
+		}
+		// One plain line of its own, without "warning: " (the admission manifest comes first).
+		if want := "\nopenai-compat discovery: port scan skipped for k (it has an api_key)\n"; !strings.Contains(errOut.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, errOut.String())
+		}
+		noRaw(t, errOut.String())
+	})
+	t.Run("C3 no server, text", func(t *testing.T) {
+		res, err := resolveBackend(context.Background(), ocConfig("llamacpp", "m\x1bX", "http://127.0.0.1:8080"), backendResolveOpts{lookupEnv: noEnv,
+			prober: (&fakeProber{returnErr: errors.New("no candidate serves: MARKER")}).probe})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var errOut bytes.Buffer
+		writeModelsBackend(&errOut, res, repairFacts{})
+		want := `warning: no local openai-compat server served "m\x1bX"` + "\n" +
+			"   Golem uses llamacpp's configured URL.\n" +
+			"   Fix: start the server, or pass -base-url with its address\n"
+		if got := errOut.String(); got != want {
+			t.Errorf("stderr =\n%q\nwant\n%q", got, want)
+		}
+		noRaw(t, errOut.String())
+	})
+	t.Run("C1 ignored override, json", func(t *testing.T) {
+		srv := newMCServer(t)
+		srv.tags = []mcTag{{"agent-model", "sha256:a"}}
+		// A relative -config: the repair names the file absolute, as text mode does.
+		t.Chdir(t.TempDir())
+		if err := os.WriteFile("models.json", []byte(mcConfig(srv.URL, "ollama", "agent-model")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := filepath.Join(wd, "models.json")
+		var out, errOut bytes.Buffer
+		if err := runModels(context.Background(), []string{"-json", "-config", "models.json", "-root", t.TempDir(), "-base-url", "http://127.0.0.1:1"}, &out, &errOut); err != nil {
+			t.Fatalf("runModels: %v\nstderr:\n%s", err, errOut.String())
+		}
+		want := "warning: -base-url was ignored: the agent route has no openai-compat primary\n" +
+			"   Golem uses the configured URLs.\n" +
+			"   Fix: drop -base-url, or set defaults.agent to a role on an openai-compat provider in " + cfg + "\n"
+		// The admission manifest comes first.
+		if got := errOut.String(); !strings.HasSuffix(got, want) {
+			t.Errorf("stderr =\n%q\nwant it to end with\n%q", got, want)
+		}
+		noRaw(t, errOut.String())
+	})
+}
+
+// TestModelsCanceledScanPrintsOnlyCancelled: golem models canceled during
+// backend discovery stops there. It prints "cancelled", not a discovery miss
+// telling the user to start a server, nor a store repair, and sends no
+// request (#857 X5).
+func TestModelsCanceledScanPrintsOnlyCancelled(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	t.Cleanup(srv.Close)
+	cfg := cfg857(t, prov857("a", srv.URL), model857("agent", "agent-model", "a", full857), `"agent":"agent"`)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "data"))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var out, errOut bytes.Buffer
+	err := runModels(ctx, []string{"-config", cfg, "-root", t.TempDir()}, &out, &errOut)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+	if got := errOut.String(); strings.Contains(got, "no local openai-compat server") || strings.Contains(got, "Fix:") || !strings.HasSuffix(got, "cancelled\n") {
+		t.Errorf("stderr =\n%s\nwant no discovery miss and no repair, ending with cancelled", got)
+	}
+	if out.Len() != 0 || requests.Load() != 0 {
+		t.Errorf("stdout = %q, requests = %d; want none", out.String(), requests.Load())
 	}
 }

@@ -38,7 +38,9 @@
 // run's commands and note lines. They include the "permissions:" line naming
 // the profile, mounted tools, command runtime (with a native backend's network
 // policy and limits), scratch and verification state. In recommendation mode,
-// -v and /status list each candidate the tool check evaluated and its result.
+// -v and /status list each candidate the tool check evaluated and its result;
+// an inconclusive entry or candidate adds the reason its check recorded and,
+// while the cooldown holds, when it ends.
 // When recommendation fails, distinct HTTP statuses get separate repairs.
 // /status also reports whether the current project guidance or an earlier
 // snapshot is still published. AgentFlow -plan and
