@@ -13,8 +13,8 @@ import (
 const ownProcessEnv = "GO_LLM_SQLITETEST_OWN_PROCESS"
 
 // passOnFiles returns the files InOwnProcess's child inherits: on Linux,
-// inside A2's mount namespace, the reference to the A2 parent's namespace the
-// child needs to prove its own isolation; otherwise none.
+// inside A2's mount namespace, the proof the child needs to show its own
+// isolation (passOnProof); otherwise none.
 var passOnFiles = func() ([]*os.File, error) { return nil, nil }
 
 // InOwnProcess runs the calling test, a subtest included, again in a child

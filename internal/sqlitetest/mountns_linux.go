@@ -1,49 +1,54 @@
 package sqlitetest
 
 import (
-	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 )
 
-// mountNSEnv carries, from InMountNamespace's parent to its child, the
-// parent's pid and the device and inode of its mount namespace, as
-// "pid:dev:ino". Before it mounts anything the child proves from kernel
-// references, not from this value alone, that it runs in a mount namespace of
-// its own (requireOwnMountNamespace).
+// mountNSEnv carries, from InMountNamespace's parent to its child, a nonce
+// made for that one child. The child's proof on descriptor proofFD must
+// repeat it (requireOwnMountNamespace): an environment value alone, stale or
+// inherited, comes without the proof.
 const mountNSEnv = "GO_LLM_SQLITETEST_MOUNTNS"
 
-// parentNSFD is the descriptor at which a process in A2's namespace holds a
-// reference to InMountNamespace's parent's mount namespace: the parent opens
-// its own /proc/self/ns/mnt and passes it to its child, and InOwnProcess
-// passes it on to a process started inside the namespace. An environment
-// value alone, stale or inherited, comes without it. (The child cannot read
-// the parent's /proc/<pid>/ns/mnt itself: the kernel refuses that across user
-// namespaces.)
-const parentNSFD = 3
+// proofFD is the descriptor at which InMountNamespace's child reads its
+// proof: the read end of a pipe holding "<nonce> <namespace>", the parent's
+// nonce and its own /proc/self/ns/mnt link, written and closed for writing
+// before the child starts. A pipe carries the proof where a reference to the
+// parent's namespace cannot: the kernel refuses to stat the parent's
+// /proc/<pid>/ns/mnt across user namespaces, and AppArmor's restricted user
+// namespaces refuse to stat even a passed namespace descriptor.
+const proofFD = 3
 
-// nsGetNSType is the NS_GET_NSTYPE ioctl, _IO(0xb7, 0x3) (Linux 4.11): the
-// type of namespace an nsfs descriptor refers to.
-const nsGetNSType = 0xb703
+// proof is the proof this process read and checked, set only once
+// requireOwnMountNamespace passed: InOwnProcess passes it on, and
+// EnterBindMountAlias mounts only after it.
+var proof atomic.Pointer[string]
 
-// proven records that requireOwnMountNamespace passed in this process, the
-// only case in which InOwnProcess passes parentNSFD on.
-var proven atomic.Bool
-
-func init() { passOnFiles = passOnParentNamespace }
+func init() { passOnFiles = passOnProof }
 
 // mount is syscall.Mount. A test replaces it to show that a refused child
 // never reaches a mount, and that a namespace refusing mounts skips A2.
 var mount = syscall.Mount
+
+// readFD and readlink are the reads requireOwnMountNamespace's proof takes:
+// what proofFD is and the proof on it, and this process's own mount
+// namespace. A test replaces them to show that an environment denying any of
+// them skips A2.
+var (
+	readFD   = syscall.Read
+	readlink = os.Readlink
+)
 
 // InMountNamespace runs the calling top-level test again, in a child process
 // in a new user and mount namespace, where EnterBindMountAlias can bind-mount
@@ -54,9 +59,9 @@ var mount = syscall.Mount
 // that the namespace can bind-mount (probeMounts).
 //
 // It skips t when the kernel refuses the new namespaces (namespaceRefused),
-// and the child skips t, at its top level, when the namespace refuses mounts.
-// A failure to start the test binary fails t. Call it first, after any
-// t.Setenv the child must inherit.
+// and the child skips t, at its top level, when the namespace denies the
+// proof's reads or refuses mounts. A failure to start the test binary fails
+// t. Call it first, after any t.Setenv the child must inherit.
 func InMountNamespace(t *testing.T) bool {
 	t.Helper()
 	if os.Getenv(mountNSEnv) != "" {
@@ -68,18 +73,19 @@ func InMountNamespace(t *testing.T) bool {
 	if strings.Contains(name, "/") {
 		t.Fatalf("InMountNamespace needs a top-level test, not %q", name)
 	}
-	self, err := namespaceOf("/proc/self/ns/mnt")
+	self, err := os.Readlink("/proc/self/ns/mnt")
 	if err != nil {
 		t.Fatalf("read this process's mount namespace: %v", err)
 	}
-	ns, err := os.Open("/proc/self/ns/mnt")
+	nonce := rand.Text()
+	r, err := proofPipe(nonce + " " + self)
 	if err != nil {
-		t.Fatalf("open this process's mount namespace: %v", err)
+		t.Fatalf("write the A2 child's proof: %v", err)
 	}
-	defer func() { _ = ns.Close() }()
+	defer func() { _ = r.Close() }()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+regexp.QuoteMeta(name)+"$", "-test.v", "-test.count=1")
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d:%s", mountNSEnv, os.Getpid(), self))
-	cmd.ExtraFiles = []*os.File{ns} // parentNSFD in the child
+	cmd.Env = append(os.Environ(), mountNSEnv+"="+nonce)
+	cmd.ExtraFiles = []*os.File{r} // proofFD in the child
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
@@ -88,8 +94,12 @@ func InMountNamespace(t *testing.T) bool {
 	out, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {
-		if namespaceRefused(err) {
-			t.Skipf("A2 needs a new user and mount namespace, which this system refuses to create: %v", err)
+		var plain error
+		if namespaceRefused(err, func() error { plain = startsWithoutNamespaces(t); return plain }) {
+			t.Skipf("A2 needs a new user and mount namespace, which this system refuses to create: %v (the test binary starts without them)", err)
+		}
+		if plain != nil {
+			t.Fatalf("start the A2 child in a new user and mount namespace: %v; without them: %v (not a namespace refusal: the test binary does not start)", err, plain)
 		}
 		t.Fatalf("start the A2 child in a new user and mount namespace: %v (not a namespace refusal: the test binary did not start)", err)
 	}
@@ -101,123 +111,138 @@ func InMountNamespace(t *testing.T) bool {
 // child, is the kernel refusing the new user or mount namespace: EPERM (user
 // namespaces disabled for this user, a seccomp filter refusing the clone, as
 // Docker's default profile does, or a refused uid or gid map), EINVAL (no
-// namespace support), ENOSPC or EUSERS (a namespace limit reached). Anything
-// else, EACCES and ENOENT included, is a failure to start the test binary.
-func namespaceRefused(err error) bool {
+// namespace support), ENOSPC or EUSERS (a namespace limit reached). execve
+// can return EPERM or EINVAL too, after the clone succeeded, so one of these
+// is a refusal only when the same binary starts without the namespaces
+// (startsPlain returns nil). Anything else, EACCES and ENOENT included, is a
+// failure to start the test binary.
+func namespaceRefused(err error, startsPlain func() error) bool {
 	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EINVAL, syscall.ENOSPC, syscall.EUSERS} {
 		if errors.Is(err, errno) {
-			return true
+			return startsPlain() == nil
 		}
 	}
 	return false
 }
 
-// namespaceOf is the device and inode, "dev:ino", of the namespace file at
-// path (a /proc/<pid>/ns entry): the kernel's reference to that namespace.
-func namespaceOf(path string) (string, error) {
-	info, err := os.Stat(path)
+// startsWithoutNamespaces starts the test binary as InMountNamespace starts
+// its child, without the new namespaces, the proof and the test, and returns
+// nil if it started, whatever its exit.
+func startsWithoutNamespaces(t *testing.T) error {
+	err := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$", "-test.count=1").Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return nil
+	}
+	return err
+}
+
+// proofPipe returns the read end of a pipe that holds text and is closed for
+// writing, to pass to a child at proofFD.
+func proofPipe(text string) (*os.File, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	_, err = io.WriteString(w, text)
+	if cerr := w.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+// readProof reads descriptor proofFD to its end. It touches only a pipe: a
+// process given no proof can hold anything there, the Go runtime's own
+// cgroup file included, and that is refused unread. It reads without
+// blocking, so a pipe still open for writing elsewhere refuses (EAGAIN)
+// rather than waits, and refuses more than any proof holds.
+func readProof() (string, error) {
+	kind, err := readlink(fmt.Sprintf("/proc/self/fd/%d", proofFD))
 	if err != nil {
 		return "", err
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return "", fmt.Errorf("stat %s: no device and inode", path)
+	if !strings.HasPrefix(kind, "pipe:[") {
+		return "", fmt.Errorf("it is %s, not the proof's pipe", kind)
 	}
-	return fmt.Sprintf("%d:%d", st.Dev, st.Ino), nil
+	if err := syscall.SetNonblock(proofFD, true); err != nil {
+		return "", err
+	}
+	var text []byte
+	buf := make([]byte, 512)
+	for len(text) <= 4096 {
+		n, err := readFD(proofFD, buf)
+		switch {
+		case errors.Is(err, syscall.EINTR):
+		case err != nil:
+			return "", err
+		case n == 0:
+			return string(text), nil
+		default:
+			text = append(text, buf[:n]...)
+		}
+	}
+	return "", errors.New("longer than any A2 proof")
 }
 
-// isAncestor reports whether pid is this process's parent or an earlier
-// ancestor, following each process's parent in /proc/<pid>/stat.
-func isAncestor(pid int) (bool, error) {
-	p := os.Getppid()
-	for range 4096 {
-		if p == pid {
-			return true, nil
-		}
-		if p <= 1 {
-			return false, nil
-		}
-		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p))
-		if err != nil {
-			return false, err
-		}
-		// "pid (comm) state ppid ...": comm may hold spaces and parentheses.
-		i := bytes.LastIndexByte(b, ')')
-		var fields []string
-		if i >= 0 {
-			fields = strings.Fields(string(b[i+1:]))
-		}
-		if len(fields) < 2 {
-			return false, fmt.Errorf("parse /proc/%d/stat", p)
-		}
-		next, err := strconv.Atoi(fields[1])
-		if err != nil {
-			return false, fmt.Errorf("parse /proc/%d/stat: %w", p, err)
-		}
-		p = next
-	}
-	return false, errors.New("no end to this process's ancestry")
-}
-
-// requireOwnMountNamespace fails t, before anything is mounted, unless this
+// requireOwnMountNamespace ends t, before anything is mounted, unless this
 // process runs in a mount namespace other than the one its A2 parent was in.
-// mountNSEnv must name an ancestor of this process: the parent
-// InMountNamespace started it from, directly or through a process started
-// inside the namespace (InOwnProcess). Descriptor parentNSFD must refer to a
-// mount namespace (NS_GET_NSTYPE) whose device and inode are the ones the
-// variable records, and this process's own mount namespace must differ. A
-// stale or inherited value names a process that did not start this one, or
-// comes without the descriptor, or names this process's own namespace, and
-// fails t: never a skip, never a mount.
+// Descriptor proofFD must hold the nonce mountNSEnv holds and a mount
+// namespace, and this process's own mount namespace must differ from it. A
+// stale or inherited value comes without the descriptor, or with one that
+// does not repeat it, or with this process's own namespace, and fails t. An
+// environment that denies either read (EACCES, EPERM: AppArmor's restricted
+// user namespaces) skips t, at the child's top level, with nothing mounted.
+// Never a mount without the proof.
 func requireOwnMountNamespace(t *testing.T) {
 	t.Helper()
-	marker := os.Getenv(mountNSEnv)
-	pidText, recorded, ok := strings.Cut(marker, ":")
-	pid, err := strconv.Atoi(pidText)
-	if !ok || err != nil || pid <= 0 {
-		t.Fatalf("A2 refuses to mount: %s=%q does not name a parent process and its mount namespace", mountNSEnv, marker)
+	nonce := os.Getenv(mountNSEnv)
+	denied := func(what string, err error) {
+		t.Helper()
+		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+			t.Skipf("A2 cannot read its isolation proof (%s: %v), so nothing was mounted: unprivileged user namespaces are restricted here, for example by AppArmor's kernel.apparmor_restrict_unprivileged_userns", what, err)
+		}
 	}
-	switch ancestor, err := isAncestor(pid); {
-	case err != nil:
-		t.Fatalf("A2 refuses to mount: cannot tell whether process %d, which %s names, started this one: %v", pid, mountNSEnv, err)
-	case !ancestor:
-		t.Fatalf("A2 refuses to mount: process %d, which %s names, did not start this one", pid, mountNSEnv)
-	}
-	kind, _, errno := syscall.Syscall(syscall.SYS_IOCTL, parentNSFD, nsGetNSType, 0)
-	if errno != 0 || kind != syscall.CLONE_NEWNS {
-		t.Fatalf("A2 refuses to mount: descriptor %d is not the parent's mount namespace (NS_GET_NSTYPE: %d, %v)", parentNSFD, kind, errno)
-	}
-	var st syscall.Stat_t
-	if err := syscall.Fstat(parentNSFD, &st); err != nil {
-		t.Fatalf("A2 refuses to mount: stat descriptor %d: %v", parentNSFD, err)
-	}
-	if parent := fmt.Sprintf("%d:%d", st.Dev, st.Ino); parent != recorded {
-		t.Fatalf("A2 refuses to mount: descriptor %d refers to mount namespace %s, not the %s that %s records", parentNSFD, parent, recorded, mountNSEnv)
-	}
-	self, err := namespaceOf("/proc/self/ns/mnt")
+	text, err := readProof()
 	if err != nil {
+		denied(fmt.Sprintf("descriptor %d", proofFD), err)
+		t.Fatalf("A2 refuses to mount: read descriptor %d, the proof %s=%q needs: %v", proofFD, mountNSEnv, nonce, err)
+	}
+	got, parent, _ := strings.Cut(text, " ")
+	if got != nonce {
+		t.Fatalf("A2 refuses to mount: descriptor %d does not carry the nonce %s=%q holds", proofFD, mountNSEnv, nonce)
+	}
+	_ = syscall.Close(proofFD) // the proof's own pipe, read to its end
+	if !strings.HasPrefix(parent, "mnt:[") || !strings.HasSuffix(parent, "]") {
+		t.Fatalf("A2 refuses to mount: descriptor %d names %q, not a mount namespace", proofFD, parent)
+	}
+	self, err := readlink("/proc/self/ns/mnt")
+	if err != nil {
+		denied("this process's mount namespace", err)
 		t.Fatalf("A2 refuses to mount: read this process's mount namespace: %v", err)
 	}
-	if self == recorded {
-		t.Fatalf("A2 refuses to mount: this process shares mount namespace %s with process %d, which started it", self, pid)
+	if self == parent {
+		t.Fatalf("A2 refuses to mount: this process shares mount namespace %s with the process that started it", self)
 	}
-	proven.Store(true)
+	proof.Store(&text)
 }
 
-// passOnParentNamespace gives a process InOwnProcess starts inside A2's
-// namespace the parent's mount namespace at its own parentNSFD, so it can
-// prove its isolation as this process did; only from a process that proved
-// its own, and as a duplicate, so this process's parentNSFD stays open.
-func passOnParentNamespace() ([]*os.File, error) {
-	if !proven.Load() {
+// passOnProof gives a process InOwnProcess starts inside A2's namespace the
+// proof this process checked, at its own proofFD, so it can prove its
+// isolation as this process did; only from a process that proved its own.
+func passOnProof() ([]*os.File, error) {
+	p := proof.Load()
+	if p == nil {
 		return nil, nil
 	}
-	fd, err := syscall.Dup(parentNSFD)
+	r, err := proofPipe(*p)
 	if err != nil {
-		return nil, fmt.Errorf("duplicate the A2 parent's mount namespace: %w", err)
+		return nil, fmt.Errorf("pass on the A2 proof: %w", err)
 	}
-	syscall.CloseOnExec(fd)
-	return []*os.File{os.NewFile(uintptr(fd), "A2 parent mount namespace")}, nil
+	return []*os.File{r}, nil
 }
 
 // probeMounts makes the namespace's mounts private, then binds one new
@@ -259,13 +284,15 @@ func probeMounts(t *testing.T) {
 // (<root>/a and <root>/b). It returns the real and the alias working
 // directory, symlinks resolved.
 //
-// It proves the namespace is this process's own before the mount
-// (requireOwnMountNamespace). InMountNamespace's probe already showed the
-// namespace can bind-mount, so a mount error fails t. The bind is undone in
-// t's cleanup, before the temp root is removed.
+// It mounts only in a process whose isolation InMountNamespace proved
+// (requireOwnMountNamespace), and fails t otherwise. InMountNamespace's probe
+// already showed the namespace can bind-mount, so a mount error fails t. The
+// bind is undone in t's cleanup, before the temp root is removed.
 func EnterBindMountAlias(t *testing.T) (real, alias string) {
 	t.Helper()
-	requireOwnMountNamespace(t)
+	if proof.Load() == nil {
+		t.Fatal("A2 refuses to mount: this process has not proven a mount namespace of its own (InMountNamespace's child proves it first)")
+	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
