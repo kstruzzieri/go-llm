@@ -276,7 +276,7 @@ type repairFacts struct {
 	readsSaved        bool
 	probeAllElsewhere []string
 	// now is the display clock an inconclusive check's cooldown is judged
-	// against; zero is time.Now() when the entry is drawn.
+	// against; zero is the time the entry is drawn (displayNow).
 	now time.Time
 }
 
@@ -296,12 +296,14 @@ type repairRun struct {
 // explicit, not in the agent chain. So a zero repairFacts renders, naming
 // nothing it cannot back.
 
-// clock is the display clock: rf.now, else the time it is drawn.
-func (rf repairFacts) clock() time.Time {
-	if rf.now.IsZero() {
+// displayNow is the display clock now names: now itself, or the time it is
+// drawn when now is zero. repairFacts.now and outcomeChainLine's now both
+// read a zero this way.
+func displayNow(now time.Time) time.Time {
+	if now.IsZero() {
 		return time.Now()
 	}
-	return rf.now
+	return now
 }
 
 func (rf repairFacts) roles(o chainOutcome) []string {
@@ -688,7 +690,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 	case outcomeDeferred:
 		e.headline = parts(sel, " will be checked before golem first routes to it")
 	case outcomeInconclusive:
-		e.headline, e.reason, e.fix = parts(sel, " is not confirmed to call tools"), inconclusiveReason(o.check, rf.clock()), declareFix(o, rf)
+		e.headline, e.reason, e.fix = parts(sel, " is not confirmed to call tools"), inconclusiveReason(o.check, displayNow(rf.now)), declareFix(o, rf)
 	case outcomeNotChecked:
 		e.headline, e.reason, e.fix = parts(sel, " was not checked"), parts(automaticChecksUsedUpSentence), declareFix(o, rf)
 	case outcomeNotDeclared:
@@ -955,7 +957,8 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 // outcomeChainLine is one -v line of a startup chain check: the entry's
 // position padded to 11 columns, its roles and selector (each cleaned; " · "
 // only when a role names it), then the outcome's short code. An inconclusive
-// code adds its stored reason and, while it holds at now, its cooldown's end.
+// code adds its stored reason and, while it holds at now, its cooldown's end;
+// a zero now is the time the line is drawn (displayNow).
 func outcomeChainLine(o chainOutcome, now time.Time) string {
 	pos := "primary"
 	switch {
@@ -977,7 +980,7 @@ func outcomeChainLine(o chainOutcome, now time.Time) string {
 		if words := inconclusiveWords(o.check); words != "" {
 			code += ": " + words
 		}
-		if at := cooldownAt(o.check.ExpiresAt, now); at != "" {
+		if at := cooldownAt(o.check.ExpiresAt, displayNow(now)); at != "" {
 			code += "; cooldown expires at " + at
 		}
 	}
@@ -1023,17 +1026,18 @@ func inconclusiveWords(check provider.ToolCallEvidence) string {
 	return ""
 }
 
-// cooldownAt is when a check's cooldown ends, in local time: "15:04" on now's
-// calendar day, "Jan 2 15:04" on another. It is "" when the cooldown has no
-// end or does not end after now. Both times are made local first, since a
-// stored time may be in another zone.
+// cooldownAt is when a check's cooldown ends, in now's time zone (local
+// time, since every writer's clock is time.Now()): "15:04" on now's calendar
+// day, "Jan 2 15:04" on another. It is "" when the cooldown has no end or
+// does not end after now. A stored expiry may be in another zone, so it is
+// moved into now's before the day is compared.
 func cooldownAt(expires, now time.Time) string {
 	if expires.IsZero() || !expires.After(now) {
 		return ""
 	}
-	e := expires.Local()
+	e := expires.In(now.Location())
 	ey, em, ed := e.Date()
-	if ny, nm, nd := now.Local().Date(); ey == ny && em == nm && ed == nd {
+	if ny, nm, nd := now.Date(); ey == ny && em == nm && ed == nd {
 		return e.Format("15:04")
 	}
 	return e.Format("Jan 2 15:04")

@@ -385,6 +385,7 @@ func (v *startupView) chainLines(sess *replSession) []string {
 // chainLines lists chain, the agent chain's check, headed by when it ran,
 // then dispatch, the startup -dispatch-role check. Recommendation mode with no
 // outcomes (no resolver) says a candidate was found, never which one serves.
+// now is the display clock, a zero now the time it is drawn (displayNow).
 func chainLines(sel modelSelection, chain, dispatch []chainOutcome, when string, now time.Time) []string {
 	var out []string
 	if len(chain) > 0 || sel.useRecommend {

@@ -1918,25 +1918,28 @@ func TestInconclusiveReasonWords(t *testing.T) {
 	}
 }
 
-// The cooldown sentence names the expiry in local time, the date only when it
-// is not today's, and only while the cooldown holds at the display clock.
-// Expiries are given in UTC, so the local conversion is what is tested.
+// The cooldown sentence names the expiry in the display clock's zone, the date
+// only when it is not today's there, and only while the cooldown holds at the
+// display clock. The clock is in a fixed zone 5 hours behind UTC and the
+// expiries are in UTC, so the zone conversion is tested on any runner.
 func TestInconclusiveCooldownClock(t *testing.T) {
-	morning := time.Date(2026, 12, 5, 10, 0, 0, 0, time.Local)
-	lateNight := time.Date(2026, 12, 5, 23, 30, 0, 0, time.Local)
+	zone := time.FixedZone("UTC-5", -5*60*60)
+	morning := time.Date(2026, 12, 5, 10, 0, 0, 0, zone)
+	evening := time.Date(2026, 12, 5, 20, 0, 0, 0, zone) // already Dec 6 in UTC
+	lateNight := time.Date(2026, 12, 5, 23, 30, 0, 0, zone)
 	for _, tt := range []struct {
-		name       string
-		now        time.Time
-		expires    time.Time
-		at         string // "" for no sentence
-		dayChanged bool
+		name    string
+		now     time.Time
+		expires time.Time
+		at      string // "" for no sentence
 	}{
-		{"same day", morning, morning.Add(5 * time.Minute).UTC(), "10:05", false},
-		{"another day, one hour away", lateNight, lateNight.Add(time.Hour).UTC(), "Dec 6 00:30", true},
-		{"another day, 24 hours away", morning, morning.Add(24 * time.Hour).UTC(), "Dec 6 10:00", true},
-		{"expired", morning, morning.Add(-time.Minute).UTC(), "", false},
-		{"at the expiry", morning, morning.UTC(), "", false},
-		{"no expiry", morning, time.Time{}, "", false},
+		{"same day", morning, morning.Add(5 * time.Minute).UTC(), "10:05"},
+		{"same day here, the next day in UTC", evening, evening.Add(time.Hour).UTC(), "21:00"},
+		{"another day, one hour away", lateNight, lateNight.Add(time.Hour).UTC(), "Dec 6 00:30"},
+		{"another day, 24 hours away", morning, morning.Add(24 * time.Hour).UTC(), "Dec 6 10:00"},
+		{"expired", morning, morning.Add(-time.Minute).UTC(), ""},
+		{"at the expiry", morning, morning.UTC(), ""},
+		{"no expiry", morning, time.Time{}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := cooldownAt(tt.expires, tt.now); got != tt.at {
@@ -1962,11 +1965,26 @@ func TestInconclusiveCooldownClock(t *testing.T) {
 			}
 		})
 	}
-	// The time is one field, so a narrow wrap never splits it.
+	// A zero display clock is the time of drawing for the entry and the -v
+	// line alike: a cooldown that ended an hour ago shows on neither, one
+	// that ends in an hour on both.
+	for _, tt := range []struct {
+		expires time.Time
+		shows   bool
+	}{{time.Now().Add(-time.Hour), false}, {time.Now().Add(time.Hour), true}} {
+		o := inconclusiveAt(provider.ToolCallEvidence{Detail: fingerprint.DetailRequestRejected, ExpiresAt: tt.expires, Known: true})
+		entry := partsText(outcomeEntry([]chainOutcome{o}, callerStartup, repairFacts{}).reason)
+		if strings.Contains(entry, "cooldown") != tt.shows || strings.Contains(outcomeChainLine(o, time.Time{}), "cooldown") != tt.shows {
+			t.Errorf("zero clock, expiry %s: entry %q, -v line %q; want a cooldown shown %v on both", tt.expires, entry, outcomeChainLine(o, time.Time{}), tt.shows)
+		}
+	}
+	// The time is one field: at no width does the wrap split it, though a
+	// plain run of the same words breaks inside it (at width 14, for one).
 	known := inconclusiveAt(provider.ToolCallEvidence{Detail: fingerprint.DetailRequestRejected, ExpiresAt: lateNight.Add(time.Hour), Known: true})
-	for _, l := range wrapParts(outcomeEntry([]chainOutcome{known}, callerStartup, repairFacts{now: lateNight}).reason, 40, "", "") {
-		if strings.HasSuffix(l, "Dec") || strings.HasSuffix(l, "Dec 6") {
-			t.Errorf("the cooldown time split across lines at %q", l)
+	reason := outcomeEntry([]chainOutcome{known}, callerStartup, repairFacts{now: lateNight}).reason
+	for width := 12; width <= 120; width++ {
+		if got := strings.Join(wrapParts(reason, width, "", ""), "\n"); !strings.Contains(got, "Dec 6 00:30") {
+			t.Fatalf("width %d split the cooldown time:\n%s", width, got)
 		}
 	}
 }
