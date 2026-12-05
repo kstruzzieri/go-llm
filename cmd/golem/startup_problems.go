@@ -585,7 +585,8 @@ func backendProblems(issues []backendIssue, rf repairFacts) (problems []attentio
 				drop = parts("unset ", keep(sourceEnvBaseURL))
 			}
 			problems = append(problems, attentionEntry{
-				headline:    parts(keep(bi.source), " was ignored: the active primary is not an openai-compat "+bi.useCase+" provider"),
+				// True with no primary (a recommendation route) and with one on another API format.
+				headline:    parts(keep(bi.source), " was ignored: the "+bi.useCase+" route has no openai-compat primary"),
 				consequence: "Golem uses the configured URLs.",
 				fix:         parts(drop, ", or set defaults."+bi.useCase+" to a role on an openai-compat provider", inConfig(rf)),
 			})

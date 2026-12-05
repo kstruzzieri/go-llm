@@ -519,7 +519,7 @@ func TestModelsBackendWarningsSafe(t *testing.T) {
 		if err := runModels(context.Background(), []string{"-json", "-config", "models.json", "-root", t.TempDir(), "-base-url", "http://127.0.0.1:1"}, &out, &errOut); err != nil {
 			t.Fatalf("runModels: %v\nstderr:\n%s", err, errOut.String())
 		}
-		want := "warning: -base-url was ignored: the active primary is not an openai-compat agent provider\n" +
+		want := "warning: -base-url was ignored: the agent route has no openai-compat primary\n" +
 			"   Golem uses the configured URLs.\n" +
 			"   Fix: drop -base-url, or set defaults.agent to a role on an openai-compat provider in " + cfg + "\n"
 		// The admission manifest comes first.

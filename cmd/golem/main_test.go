@@ -2736,7 +2736,7 @@ func TestFatalPreflightFlushesBackendProblem(t *testing.T) {
 	cfg := recommend857(t)
 	_, _, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-base-url", "http://127.0.0.1:1", "-output-format", "json")...)
 	flushed, fatal, ok := strings.Cut(stderr, "golem: no recommended model could be confirmed to call tools\n   Golem does not start.")
-	want := "golem: 1 needs attention 1 -base-url was ignored: the active primary is not an openai-compat agent provider"
+	want := "golem: 1 needs attention 1 -base-url was ignored: the agent route has no openai-compat primary"
 	if !ok || !strings.Contains(flat(flushed), want) || strings.Contains(stderr, "-base-url ignored:") || strings.Contains(fatal, "-base-url") {
 		t.Errorf("stderr =\n%s\nwant the flush to hold %q before the summary, and no legacy line", stderr, want)
 	}

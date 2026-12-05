@@ -69,7 +69,7 @@ func TestBaseURLIgnoredNamesItsSource(t *testing.T) {
 			if exit != 1 {
 				t.Fatalf("exit = %d, want 1:\n%s", exit, stderr)
 			}
-			want := entryFlat(tc.source+" was ignored: the active primary is not an openai-compat agent provider",
+			want := entryFlat(tc.source+" was ignored: the agent route has no openai-compat primary",
 				"Golem uses the configured URLs.", tc.fix)
 			att := flat(attentionOf(stderr))
 			if !strings.Contains(att, want) {
@@ -106,7 +106,7 @@ func TestBaseURLIgnoredNamesItsSource(t *testing.T) {
 		if !slices.Equal(res.issues, want) {
 			t.Fatalf("issues = %+v, want %+v", res.issues, want)
 		}
-		const head = "-base-url was ignored: the active primary is not an openai-compat agent provider | Golem uses the configured URLs. | drop -base-url, or set defaults.agent to a role on an openai-compat provider"
+		const head = "-base-url was ignored: the agent route has no openai-compat primary | Golem uses the configured URLs. | drop -base-url, or set defaults.agent to a role on an openai-compat provider"
 		for _, tc := range []struct {
 			rf   repairFacts
 			want string
