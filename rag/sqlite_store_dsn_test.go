@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
@@ -115,6 +116,16 @@ func listDir(t *testing.T, dir string) []string {
 	return names
 }
 
+// recordDSN is an sql.Open stand-in that stores the DSN of its last call in
+// *dsn, then opens it (#891, C2). A store keeps no copy of its DSN, so a test
+// sees the DSN a constructor opens at that constructor's per-call seam.
+func recordDSN(dsn *string) sqlOpenFunc {
+	return func(driverName, dataSourceName string) (*sql.DB, error) {
+		*dsn = dataSourceName
+		return sql.Open(driverName, dataSourceName)
+	}
+}
+
 // busyTimeoutFields returns the decoded _pragma values of dsn's query that
 // mention busy_timeout.
 func busyTimeoutFields(t *testing.T, dsn string) []string {
@@ -157,6 +168,40 @@ func holdSharedLock(t *testing.T, path string) (release func()) {
 		t.Fatalf("lock holder read: %v", err)
 	}
 	return release
+}
+
+// TestStoreFormatsWithoutItsDSN (#891, C2): an accepted DSN can carry a
+// credential in its query, and an embedder may log a store with %v, %+v or
+// %#v. A store keeps no copy of its DSN, so no format of it shows the query
+// (fmt prints the fields of the struct a pointer names). Mutation: keep the
+// DSN in a store field.
+func TestStoreFormatsWithoutItsDSN(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	const canary = "SYNTH_CANARY_C2"
+	path := filepath.Join(t.TempDir(), "x.db")
+	seedMarkerDB(t, path, "x")
+	for _, opener := range []struct {
+		name string
+		open func(string) (*SQLiteStore, error)
+	}{
+		{"NewSQLiteStore", NewSQLiteStore},
+		{"NewSQLiteStoreCreatingDir", NewSQLiteStoreCreatingDir},
+		{"OpenSQLiteStoreReadOnly", OpenSQLiteStoreReadOnly},
+	} {
+		store, err := opener.open(fileURI(t, path, "token="+canary))
+		if err != nil {
+			t.Fatalf("%s: %v", opener.name, err)
+		}
+		if m := markerOf(t, store.db); m != "x" {
+			t.Errorf("%s: marker = %q, want x", opener.name, m)
+		}
+		for _, verb := range []string{"%v", "%+v", "%#v"} {
+			if out := fmt.Sprintf(verb, store); strings.Contains(out, canary) {
+				t.Errorf("%s: %s of the store shows the DSN's query: %s", opener.name, verb, out)
+			}
+		}
+		_ = store.Close()
+	}
 }
 
 // TestDSNRelativeURIStaysOnItsFile is A1 through rag.NewSQLiteStore (#891,
@@ -326,21 +371,22 @@ func TestDSNBusyTimeoutForms(t *testing.T) {
 // and a DSN that lost the caller's setter reports 5000. The opened DSN has
 // two fields (the setter and _txlock); under urlmaxqueryparams=3 modernc's
 // own parse accepts two and refuses a third, so a field added at the
-// sql.Open call itself, after s.dsn is recorded, fails the open. Mutations:
-// add the default beside the setter; append a second setter to dsn, or to
-// the sql.Open argument.
+// sql.Open call itself fails the open even if the seam that records the
+// DSN were bypassed. Mutations: add the default beside the setter; append a
+// second setter to the sql.Open argument.
 func TestDSNCallerBusyTimeoutWins(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
 	dir := t.TempDir()
 	seedMarkerDB(t, filepath.Join(dir, "x.db"), "x")
 	t.Chdir(dir)
-	store, err := NewSQLiteStore("file:x.db?_pragma=busy_timeout(250)")
+	var dsn string
+	store, err := newSQLiteStore("file:x.db?_pragma=busy_timeout(250)", recordDSN(&dsn))
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if got := busyTimeoutFields(t, store.dsn); !slices.Equal(got, []string{"busy_timeout(250)"}) {
-		t.Errorf("opened DSN %q has timeout fields %q, want exactly the caller's", store.dsn, got)
+	if got := busyTimeoutFields(t, dsn); !slices.Equal(got, []string{"busy_timeout(250)"}) {
+		t.Errorf("opened DSN %q has timeout fields %q, want exactly the caller's", dsn, got)
 	}
 	if m := markerOf(t, store.db); m != "x" {
 		t.Errorf("marker = %q, want x", m)
@@ -362,13 +408,14 @@ func TestDSNCountsOnlyTheFinalQuery(t *testing.T) {
 	seedMarkerDB(t, path, "x")
 	input := fileURI(t, path, "_txlock=deferred&_txlock=deferred&_txlock=exclusive")
 	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
-	store, err := NewSQLiteStore(input)
+	var dsn string
+	store, err := newSQLiteStore(input, recordDSN(&dsn))
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if n := strings.Count(store.dsn, "_txlock="); n != 1 || !strings.HasSuffix(store.dsn, "&_txlock=immediate") {
-		t.Errorf("opened DSN %q: want exactly one _txlock, immediate", store.dsn)
+	if n := strings.Count(dsn, "_txlock="); n != 1 || !strings.HasSuffix(dsn, "&_txlock=immediate") {
+		t.Errorf("opened DSN %q: want exactly one _txlock, immediate", dsn)
 	}
 	if m := markerOf(t, store.db); m != "x" {
 		t.Errorf("marker = %q, want x", m)
@@ -427,19 +474,20 @@ func TestDSNCreatingDirQueryLimit(t *testing.T) {
 // check (#891, spec §6.4). The Snapshot DSN of a plain path has exactly three
 // fields (mode=ro, immutable=1, cache=private). At urlmaxqueryparams=4
 // modernc's own parse accepts three and refuses a fourth, so the seeded file
-// opens and reads its marker, while a field added at the sql.Open call, after
-// the store records its DSN, fails the open. Mutation: sql.Open(dsn+"&x=1").
+// opens and reads its marker, while a field added at the sql.Open call fails
+// the open. Mutation: sql.Open(dsn+"&x=1").
 func TestDSNReadOnlyAtTheDriverLimit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.db")
 	seedMarkerDB(t, path, "x")
 	t.Setenv("GODEBUG", "urlmaxqueryparams=4")
-	store, err := OpenSQLiteStoreReadOnly(path)
+	var dsn string
+	store, err := openSQLiteStoreReadOnlyChecked(context.Background(), path, nil, recordDSN(&dsn))
 	if err != nil {
 		t.Fatalf("OpenSQLiteStoreReadOnly: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if _, query, _ := strings.Cut(store.dsn, "?"); len(strings.Split(query, "&")) != 3 {
-		t.Errorf("opened DSN %q: want exactly three query fields", store.dsn)
+	if _, query, _ := strings.Cut(dsn, "?"); len(strings.Split(query, "&")) != 3 {
+		t.Errorf("opened DSN %q: want exactly three query fields", dsn)
 	}
 	if m := markerOf(t, store.db); m != "x" {
 		t.Errorf("marker = %q, want x", m)
@@ -536,7 +584,7 @@ func TestOpenReadOnlyTargetChecksMainFile(t *testing.T) {
 	}
 	mismatched := target
 	mismatched.Disk = b
-	store, err := openReadOnlyTarget(context.Background(), a, mismatched)
+	store, err := openReadOnlyTarget(context.Background(), a, mismatched, sql.Open)
 	if store != nil {
 		_ = store.Close()
 		t.Error("openReadOnlyTarget returned a store for a mismatched Disk")
@@ -544,7 +592,7 @@ func TestOpenReadOnlyTargetChecksMainFile(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not the hardened file") {
 		t.Errorf("openReadOnlyTarget with Disk %q: %v; want CheckMainFile's mismatch", b, err)
 	}
-	store, err = openReadOnlyTarget(context.Background(), a, target)
+	store, err = openReadOnlyTarget(context.Background(), a, target, sql.Open)
 	if err != nil {
 		t.Fatalf("control: openReadOnlyTarget with the resolved Target: %v", err)
 	}

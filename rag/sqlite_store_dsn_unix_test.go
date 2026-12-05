@@ -231,12 +231,13 @@ func TestDSNKeepsUntouchedFieldBytes(t *testing.T) {
 			t.Fatalf("template %q: %v, %v; want mode %v", name, info, err, mode)
 		}
 	}
-	store, err := NewSQLiteStore("file:new.db?modeof=private%20template")
+	var dsn string
+	store, err := newSQLiteStore("file:new.db?modeof=private%20template", recordDSN(&dsn))
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
-	if !strings.Contains(store.dsn, "?modeof=private%20template&") {
-		t.Errorf("opened DSN %q lost the field's bytes", store.dsn)
+	if !strings.Contains(dsn, "?modeof=private%20template&") {
+		t.Errorf("opened DSN %q lost the field's bytes", dsn)
 	}
 	writeMarker(t, store.db, "new")
 	_ = store.Close()

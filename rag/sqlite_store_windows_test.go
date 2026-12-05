@@ -147,11 +147,12 @@ func TestNewSQLiteStoreCreatingDirWindowsFullPath(t *testing.T) {
 		if target.Disk != disk {
 			t.Errorf("ResolveTarget(%q).Disk = %q, want %q", input, target.Disk, disk)
 		}
-		store, err := NewSQLiteStoreCreatingDir(input)
+		var dsn string
+		store, err := newSQLiteStoreCreatingDir(input, recordDSN(&dsn))
 		if err != nil {
 			t.Fatalf("NewSQLiteStoreCreatingDir(%q): %v", input, err)
 		}
-		u, err := url.Parse(store.dsn)
+		u, err := url.Parse(dsn)
 		if err != nil {
 			t.Fatal(err)
 		}

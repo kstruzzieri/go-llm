@@ -31,7 +31,6 @@ var (
 // SQLiteStore is a VectorStore backed by SQLite with brute-force cosine similarity.
 type SQLiteStore struct {
 	db                 *sql.DB
-	dsn                string             // the DSN passed to sql.Open; tests read it to see what the pool opens (#891)
 	behavioral         BehavioralWeighter // optional; nil => behavioral signal inert
 	immutable          bool               // set by OpenSQLiteStoreReadOnly; enables the resident snapshot paths
 	writeEmbeddingMu   sync.RWMutex
@@ -112,11 +111,22 @@ var snapshotOptions = sqlitedsn.Options{Form: sqlitedsn.Preserving, Policy: sqli
 // read-only access. dbPath is resolved once, to the file SQLite opens, and
 // the open fails unless SQLite's first connection reports that file.
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
+	return newSQLiteStore(dbPath, sql.Open)
+}
+
+// sqlOpenFunc is sql.Open's signature. The constructors take it per call, as
+// an argument and never a package variable, so a same-package test can see
+// the DSN a store opens while the store keeps no printable copy of it: a
+// DSN can carry a credential in its query (#891).
+type sqlOpenFunc func(driverName, dataSourceName string) (*sql.DB, error)
+
+// newSQLiteStore is NewSQLiteStore opening through open.
+func newSQLiteStore(dbPath string, open sqlOpenFunc) (*SQLiteStore, error) {
 	t, err := sqlitedsn.ResolveTarget(dbPath, readWriteOptions)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite: %w", err)
 	}
-	return openReadWriteTarget(dbPath, t)
+	return openReadWriteTarget(dbPath, t, open)
 }
 
 // NewSQLiteStoreCreatingDir is NewSQLiteStore that also creates the folder
@@ -128,6 +138,11 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 // input naming no file (":memory:", a temporary database, a mode=memory URI)
 // gets no folder.
 func NewSQLiteStoreCreatingDir(dbPath string) (*SQLiteStore, error) {
+	return newSQLiteStoreCreatingDir(dbPath, sql.Open)
+}
+
+// newSQLiteStoreCreatingDir is NewSQLiteStoreCreatingDir opening through open.
+func newSQLiteStoreCreatingDir(dbPath string, open sqlOpenFunc) (*SQLiteStore, error) {
 	t, err := sqlitedsn.ResolveTarget(dbPath, readWriteOptions)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite: %w", err)
@@ -138,17 +153,16 @@ func NewSQLiteStoreCreatingDir(dbPath string) (*SQLiteStore, error) {
 			return nil, fmt.Errorf("rag: create directory %q: %w", dir, err)
 		}
 	}
-	return openReadWriteTarget(dbPath, t)
+	return openReadWriteTarget(dbPath, t, open)
 }
 
-// openReadWriteTarget opens the resolved t for NewSQLiteStore and
-// NewSQLiteStoreCreatingDir; dbPath is the caller's input. The pool is
+// openReadWriteTarget opens the resolved t through open for NewSQLiteStore
+// and NewSQLiteStoreCreatingDir; dbPath is the caller's input. The pool is
 // deliberately not clamped to one connection for a file (the
 // routing-feedback store's alternative): retrieval reads are in the
 // user-facing latency path and rely on WAL read concurrency.
-func openReadWriteTarget(dbPath string, t sqlitedsn.Target) (*SQLiteStore, error) {
-	dsn := t.DSN
-	db, err := sql.Open("sqlite", dsn)
+func openReadWriteTarget(dbPath string, t sqlitedsn.Target, open sqlOpenFunc) (*SQLiteStore, error) {
+	db, err := open("sqlite", t.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite: %w", err)
 	}
@@ -184,7 +198,7 @@ func openReadWriteTarget(dbPath string, t sqlitedsn.Target) (*SQLiteStore, error
 		_ = db.Close()
 		return nil, err
 	}
-	store := &SQLiteStore{db: db, dsn: dsn}
+	store := &SQLiteStore{db: db}
 	format, _, _, err := store.embeddingStorageSummary(ctx)
 	if err != nil {
 		_ = db.Close()
@@ -237,6 +251,12 @@ func OpenSQLiteStoreReadOnly(dbPath string) (*SQLiteStore, error) {
 // after check with an error wrapping os.ErrNotExist. ctx bounds the database
 // checks of the open.
 func OpenSQLiteStoreReadOnlyChecked(ctx context.Context, dbPath string, check func(disk string) error) (*SQLiteStore, error) {
+	return openSQLiteStoreReadOnlyChecked(ctx, dbPath, check, sql.Open)
+}
+
+// openSQLiteStoreReadOnlyChecked is OpenSQLiteStoreReadOnlyChecked opening
+// through open.
+func openSQLiteStoreReadOnlyChecked(ctx context.Context, dbPath string, check func(disk string) error, open sqlOpenFunc) (*SQLiteStore, error) {
 	t, err := sqlitedsn.ResolveTarget(dbPath, snapshotOptions)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
@@ -246,20 +266,19 @@ func OpenSQLiteStoreReadOnlyChecked(ctx context.Context, dbPath string, check fu
 			return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 		}
 	}
-	return openReadOnlyTarget(ctx, dbPath, t)
+	return openReadOnlyTarget(ctx, dbPath, t, open)
 }
 
-// openReadOnlyTarget opens the resolved snapshot t; dbPath is the caller's
-// input, for messages. The resolver does not stat under Snapshot, so the
+// openReadOnlyTarget opens the resolved snapshot t through open; dbPath is
+// the caller's input, for messages. The resolver does not stat under Snapshot, so the
 // file must exist here (D16). CheckMainFile (D10) compares the name SQLite
 // opened without reading the schema, so a file that is not a database passes
 // it; the ping's SELECT 1 reads the schema and refuses that file.
-func openReadOnlyTarget(ctx context.Context, dbPath string, t sqlitedsn.Target) (*SQLiteStore, error) {
+func openReadOnlyTarget(ctx context.Context, dbPath string, t sqlitedsn.Target, open sqlOpenFunc) (*SQLiteStore, error) {
 	if _, err := os.Stat(t.Disk); err != nil {
 		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 	}
-	dsn := t.DSN
-	db, err := sql.Open("sqlite", dsn)
+	db, err := open("sqlite", t.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 	}
@@ -271,7 +290,7 @@ func openReadOnlyTarget(ctx context.Context, dbPath string, t sqlitedsn.Target) 
 		_ = db.Close()
 		return nil, fmt.Errorf("rag: open sqlite read-only %q: %w", dbPath, err)
 	}
-	return &SQLiteStore{db: db, dsn: dsn, immutable: true}, nil
+	return &SQLiteStore{db: db, immutable: true}, nil
 }
 
 // SetBehavioralWeighter installs an optional behavioral weighter consumed by
