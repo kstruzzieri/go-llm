@@ -954,8 +954,9 @@ func TestRunAutoIndex_LeaseContentionPreservesActiveAndLiveStaging(t *testing.T)
 	if embedCalls.Load() != 0 {
 		t.Fatal("contending writer reached embedding probe")
 	}
-	// The outcome only: which index retrieval serves is decided when it runs.
-	if len(notices) != 1 || notices[0] != "warning: retrieve auto-index writer lease already held; another golem process is indexing this workspace" {
+	// The outcome only: neither which index retrieval serves (decided when it
+	// runs) nor what the lease holder is doing (golem source rm holds it too).
+	if len(notices) != 1 || notices[0] != "warning: retrieve auto-index writer lease already held" {
 		t.Fatalf("notices = %q", notices)
 	}
 	if _, err := os.Stat(filepath.Dir(staging.dbPath)); err != nil {

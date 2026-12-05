@@ -109,7 +109,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	lease, err := acquireIndexWriterLease(job.dbPath)
 	if errors.Is(err, errIndexWriterLeaseHeld) {
 		if job.ready.hasReader() {
-			job.notice("warning: retrieve auto-index writer lease already held; another golem process is indexing this workspace")
+			job.notice("warning: retrieve auto-index writer lease already held")
 			return nil
 		}
 		// A first run waits for the competing writer, then adopts its generation.
