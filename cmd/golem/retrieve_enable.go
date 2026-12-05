@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/kstruzzieri/go-llm/config"
-	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -70,14 +69,11 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 	}
 
 	if opts.ragDB != "" {
-		// The opener gets the value; what golem shows is the file SQLite
-		// opens for it, never the value, whose URI user or query can carry
-		// credentials.
-		shown, err := sqlitedsn.ReadOnlyDiskPath(opts.ragDB)
-		if err != nil {
-			return retrieveResult{issue: stageIssue(err, true, ""), suppressNotice: true}
-		}
-		reader, dec, _, err := buildGatedRetrieverAt(ctx, cfg, router, shown, expected, opts)
+		// The opener gets the value; what golem shows is the file the
+		// opener's check saw, the one it opens, never the value, whose URI
+		// user or query can carry credentials. A value the resolver refuses
+		// names no file.
+		reader, dec, _, shown, err := buildGatedRetrieverAt(ctx, cfg, router, opts.ragDB, expected, opts)
 		if err != nil {
 			return retrieveResult{issue: stageIssue(err, true, shown), suppressNotice: true}
 		}
@@ -103,7 +99,7 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		}
 		return retrieveResult{issue: stageIssue(err, false, ""), suppressNotice: true}
 	}
-	reader, dec, stats, err := buildGatedRetrieverAt(ctx, cfg, router, gen.dbPath, expected, opts)
+	reader, dec, stats, _, err := buildGatedRetrieverAt(ctx, cfg, router, gen.dbPath, expected, opts)
 	if err != nil {
 		// An index exists but could not be opened/probed: the issue already
 		// explains why, so suppress the contradictory generic "no index"

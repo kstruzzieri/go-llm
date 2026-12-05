@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -78,6 +78,7 @@ func TestEnableRetrieve_RefusedAutoPathSkipsDiscovery(t *testing.T) {
 }
 
 func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -87,14 +88,18 @@ func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
 	target := filepath.Join(dir, file)
 	seedIndex(t, target, "workspace:k", "ollama/nomic")
 	removeSQLiteSidecars(t, target)
+	regular := filepath.Join(dir, "regular") // an ordinary file, walked as a directory below
+	if err := os.WriteFile(regular, []byte("regular"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := dirNames(t, dir)
 	u, err := sqlitedsn.FileURL(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The read-only opener overrides mode and cache; since #891 it refuses a
-	// repeated mode.
+	// The read-only opener overrides mode and cache.
 	u.RawQuery = "mode=memory&cache=shared&opaque=SYNTH_OPTION"
-	for _, input := range []string{file, u.String(), "file:" + url.PathEscape(file) + "?mode=ro"} {
+	for _, input := range []string{file, u.String(), golemFileURI(file) + "?mode=ro"} {
 		result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: input})
 		if result.reader == nil {
 			t.Fatalf("open %q: issue %+v", input, result.issue)
@@ -106,12 +111,37 @@ func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
 			t.Errorf("open %q: issue %+v, disclosure %q; want only the resolved path", input, result.issue, result.line)
 		}
 	}
-	u.RawQuery = "_pragma=busy_timeout(100)&opaque=SYNTH_OPTION"
-	result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: u.String()})
-	if result.reader != nil || result.issue == nil || result.issue.kind != retrieveUnreadable ||
-		result.issue.path != target || strings.Contains(result.issue.detail, "SYNTH_OPTION") {
-		t.Errorf("the read-only opener must still reject caller pragmas: %+v", result)
+	// refused asserts input is refused with kind at path (the file the check
+	// saw, "" when the resolver refused the value), and that its entry, at
+	// both verbose settings, never shows the value's query.
+	refused := func(cfg *config.Config, input string, kind retrieveIssueKind, path string) {
+		t.Helper()
+		result := enableRetrieve(t.Context(), cfg, &provider.Router{}, retrieveOpts{ragDB: input})
+		if result.reader != nil {
+			_ = result.reader.closeAfterDrain()
+		}
+		if result.reader != nil || result.issue == nil || result.issue.kind != kind || result.issue.path != path {
+			t.Errorf("open %q: reader %v, issue %+v; want kind %v at %q", input, result.reader != nil, result.issue, kind, path)
+			return
+		}
+		for _, verbose := range []bool{false, true} {
+			text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{result.issue.problem(loadedFacts)}, verbose, "")
+			if strings.Contains(text, "SYNTH_OPTION") {
+				t.Errorf("open %q, verbose %v: the entry shows the value's query:\n%s", input, verbose, text)
+			}
+		}
 	}
+	// Values the resolver refuses name no file (spec section 9.2): a repeated
+	// mode, a caller pragma.
+	for _, query := range []string{"mode=memory&mode=rwc&opaque=SYNTH_OPTION", "_pragma=busy_timeout(100)&opaque=SYNTH_OPTION"} {
+		u.RawQuery = query
+		refused(embedCfg(), u.String(), retrieveUnreadable, "")
+	}
+	// Two failures: the resolver's refusal is reported before the missing
+	// embedding configuration.
+	u.RawQuery = "mode=memory&mode=rwc&opaque=SYNTH_OPTION"
+	refused(&config.Config{Models: embedCfg().Models}, u.String(), retrieveUnreadable, "")
+	// After a successful resolution, a missing file and a directory are named.
 	for _, tc := range []struct {
 		name string
 		kind retrieveIssueKind
@@ -122,13 +152,34 @@ func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
 			t.Fatal(err)
 		}
 		u.RawQuery = "mode=ro&opaque=SYNTH_OPTION"
-		result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: u.String()})
-		if result.reader != nil || result.issue == nil || result.issue.kind != tc.kind ||
-			result.issue.path != path || strings.Contains(result.issue.detail, "SYNTH_OPTION") {
-			t.Errorf("open %q: issue %+v; want kind %v at %q", u.String(), result.issue, tc.kind, path)
-		}
+		refused(embedCfg(), u.String(), tc.kind, path)
+	}
+	if runtime.GOOS != "windows" { // a drive root ends in a separator; Windows walks nothing
+		// The root-directory refusal is ReadWrite-only: / resolves and is
+		// a directory.
+		refused(embedCfg(), "/", retrieveDirectory, "/")
+		// A failed walk (lstat of regular/child: not a directory) names no
+		// file; its detail may show the walked pathname, never the query.
+		refused(embedCfg(), golemFileURI(filepath.Join(regular, "child"))+"?opaque=SYNTH_OPTION", retrieveUnreadable, "")
+	}
+	if after := dirNames(t, dir); !reflect.DeepEqual(after, before) {
+		t.Errorf("%s holds %v after the opens, want %v", dir, after, before)
 	}
 	assertNoSQLiteSidecars(t, target)
+}
+
+// dirNames is the sorted names in dir.
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
 }
 
 func TestEnableRetrieve_ExplicitSymlinkBeforeParent(t *testing.T) {

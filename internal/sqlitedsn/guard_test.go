@@ -205,7 +205,9 @@ func isFile(path string) bool {
 // workspace guard resolves once, through the ResolveTarget that
 // openConfiguredFeedback passes to openConfiguredFeedbackWith, and hands the
 // writer that Target, so the writer checks and switches but never resolves
-// (D14). No opener hands its resolved file to a helper that resolves it
+// (D14). Golem -rag-db calls no sqlitedsn function: it resolves once, in
+// the checked read-only opener, which hands its check the file it opens
+// (D16). No opener hands its resolved file to a helper that resolves it
 // again (PrepareDBFile, SecureDBFiles and Golem's wrappers of them). A
 // WithBusyTimeout DSN paired with the raw path is the bug: the two name
 // different files for file: URIs, ".." after a symlink, and a symlinked final
@@ -220,8 +222,8 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	resolvers := append([]string{"sqlitedsn.Resolve", "sqlitedsn.ResolveTarget"}, reresolve...)
 	for _, opener := range []struct {
 		file, function string
-		want           []string // calls it makes, in source order
-		forbid         []string // calls it must not make
+		want           []string // calls it makes outside closures, in source order
+		forbid         []string // calls it must not make, closures included; "pkg." is every one of pkg's
 	}{
 		// Its resolver argument is checked below.
 		{"cmd/golem/feedback.go", "openConfiguredFeedback", []string{"openConfiguredFeedbackWith"}, reresolve},
@@ -232,22 +234,32 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"memory/open.go", "openHardenedDB", resolveOpen, reresolve},
 		{"provider/routing_feedback_sqlite.go", "OpenSQLiteFeedbackStore", resolveOpen, reresolve},
 		{"transcript/store.go", "Open", resolveOpen, reresolve},
+		// Golem -rag-db resolves once, inside the checked read-only opener,
+		// which hands its check the file it then opens (D16).
+		{"cmd/golem/retrieve_enable.go", "enableRetrieve", []string{"buildGatedRetrieverAt"}, []string{"sqlitedsn."}},
+		{"cmd/golem/tools.go", "buildGatedRetrieverAt", []string{"rag.OpenSQLiteStoreReadOnlyChecked"}, []string{"sqlitedsn.", "rag.OpenSQLiteStoreReadOnly"}},
 	} {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {
 			fset, body := openerBody(t, root, opener.file, opener.function)
-			// The first call of each name, "pkg.Func" or "Func".
-			calls := map[string]token.Pos{}
-			ast.Inspect(body, func(node ast.Node) bool {
-				if _, ok := node.(*ast.FuncLit); ok {
-					return false
-				}
-				if call, ok := node.(*ast.CallExpr); ok {
-					if name := calleeName(call.Fun); name != "" && calls[name] == token.NoPos {
-						calls[name] = call.Pos()
+			// The first call of each name, "pkg.Func" or "Func": calls outside
+			// closures, for the order, and all of them, closures included,
+			// for what is forbidden.
+			calls, all := map[string]token.Pos{}, map[string]token.Pos{}
+			inspect := func(m map[string]token.Pos, closures bool) func(ast.Node) bool {
+				return func(node ast.Node) bool {
+					if _, ok := node.(*ast.FuncLit); ok && !closures {
+						return false
 					}
+					if call, ok := node.(*ast.CallExpr); ok {
+						if name := calleeName(call.Fun); name != "" && m[name] == token.NoPos {
+							m[name] = call.Pos()
+						}
+					}
+					return true
 				}
-				return true
-			})
+			}
+			ast.Inspect(body, inspect(calls, false))
+			ast.Inspect(body, inspect(all, true))
 			var previous token.Pos
 			for _, name := range opener.want {
 				pos := calls[name]
@@ -259,8 +271,10 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 				previous = pos
 			}
 			for _, name := range opener.forbid {
-				if pos := calls[name]; pos != token.NoPos {
-					t.Errorf("hardened opener %s calls %s at %s; it must act on the one Target it was given or resolved", opener.function, name, fset.Position(pos))
+				for called, pos := range all {
+					if called == name || strings.HasSuffix(name, ".") && strings.HasPrefix(called, name) {
+						t.Errorf("hardened opener %s calls %s at %s; it must act on the one Target it was given or resolved", opener.function, called, fset.Position(pos))
+					}
 				}
 			}
 		})
