@@ -7,7 +7,8 @@ import (
 	"fmt"
 	"iter"
 	"math"
-	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -82,21 +83,74 @@ type replaceSourceOptions struct {
 	allowLegacyUnknown       bool
 }
 
+// readWriteOptions are the read-write openers' resolver options (#891, spec
+// §8): a plain path is made absolute and cleaned, the caller's mode stands, a
+// 5 s busy_timeout is added unless the caller sets one, and _txlock=immediate
+// replaces the caller's. busy_timeout is per-connection, so it must come from
+// the DSN to reach every pooled connection: modernc.org/sqlite applies
+// PRAGMAs per connection, and a plain Exec would configure only whichever
+// connection served it, leaving concurrent writers on the others to fail at
+// once with SQLITE_BUSY. _txlock=immediate makes BeginTx issue BEGIN
+// IMMEDIATE: with a deferred BEGIN the first write upgrades a read lock, and
+// SQLite skips the busy handler on that upgrade (deadlock avoidance), so
+// contended writers would still fail at once despite the timeout.
+var readWriteOptions = sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second, TxLock: "immediate"}
+
+// snapshotOptions are the read-only opener's resolver options (#891, D9,
+// D16): a relative plain path is anchored at the kernel working directory
+// and keeps its symlink and ".." order, and mode=ro, immutable=1 and
+// cache=private are forced (a shared cache would join a read-write opener's
+// btree and ignore mode=ro).
+var snapshotOptions = sqlitedsn.Options{Form: sqlitedsn.Preserving, Policy: sqlitedsn.Snapshot}
+
 // NewSQLiteStore creates a vector store backed by SQLite.
 // Use ":memory:" for dbPath to create an in-memory database (for testing).
 // dbPath may be a file: URI. A file-backed store is switched to WAL and the
 // open fails if the connection cannot use it (immutable=1, nolock=1, or
 // mode=ro on a rollback-journal file); use OpenSQLiteStoreReadOnly for
-// read-only access.
+// read-only access. dbPath is resolved once, to the file SQLite opens, and
+// the open fails unless SQLite's first connection reports that file.
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
-	dsn, err := sqliteReadWriteDSN(dbPath)
+	t, err := sqlitedsn.ResolveTarget(dbPath, readWriteOptions)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite: %w", err)
 	}
-	db, err := sql.Open("sqlite", dsn)
+	return openReadWriteTarget(dbPath, t)
+}
+
+// NewSQLiteStoreCreatingDir is NewSQLiteStore that also creates the folder
+// of the file SQLite opens (#891, D5). It resolves dbPath once; when the
+// result names a file it creates that file's folder (os.MkdirAll, 0755),
+// then opens the same resolution, so the folder and the open agree on the
+// file. A file: URI's folder is its filename's, never a "file:..." folder in
+// the working directory. An input the resolver refuses creates nothing; an
+// input naming no file (":memory:", a temporary database, a mode=memory URI)
+// gets no folder.
+func NewSQLiteStoreCreatingDir(dbPath string) (*SQLiteStore, error) {
+	t, err := sqlitedsn.ResolveTarget(dbPath, readWriteOptions)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite: %w", err)
 	}
+	if t.Disk != "" {
+		dir := filepath.Dir(t.Disk)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("rag: create directory %q: %w", dir, err)
+		}
+	}
+	return openReadWriteTarget(dbPath, t)
+}
+
+// openReadWriteTarget opens the resolved t for NewSQLiteStore and
+// NewSQLiteStoreCreatingDir; dbPath is the caller's input. The pool is
+// deliberately not clamped to one connection for a file (the
+// routing-feedback store's alternative): retrieval reads are in the
+// user-facing latency path and rely on WAL read concurrency.
+func openReadWriteTarget(dbPath string, t sqlitedsn.Target) (*SQLiteStore, error) {
+	db, err := sql.Open("sqlite", t.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("rag: open sqlite: %w", err)
+	}
+	ctx := context.Background()
 
 	if dbPath == ":memory:" || dbPath == "" {
 		// In-memory and temporary ("") databases are private to each
@@ -104,15 +158,21 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 		// get its own empty database, causing missing schema/data. Constrain
 		// to exactly 1 connection.
 		db.SetMaxOpenConns(1)
-	} else {
+	}
+	// D10: the first connection must have opened t.Disk ("" for none): a
+	// shared cache can hand a disk URI another database of the same name.
+	if err := sqlitedsn.CheckMainFile(ctx, db, t.Disk); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("rag: open sqlite: %w", err)
+	}
+	if dbPath != ":memory:" && dbPath != "" {
 		// File-backed databases: enable WAL mode for better concurrent read
 		// performance. journal_mode persists in the database file, so one
 		// switch suffices, and EnableWAL retries it when another opener races
-		// it; busy_timeout is per-connection and therefore set via the DSN in
-		// sqliteReadWriteDSN. A file: URI that names no file (a temporary
-		// database) reports journal mode "delete" and fails closed; pass ""
-		// for a temporary store.
-		if err := sqlitedsn.EnableWAL(context.Background(), db); err != nil {
+		// it. A file: URI that names no file (a temporary database) reports
+		// journal mode "delete" and fails closed; pass "" for a temporary
+		// store.
+		if err := sqlitedsn.EnableWAL(ctx, db); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("rag: set WAL mode: %w", err)
 		}
@@ -123,7 +183,7 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 		return nil, err
 	}
 	store := &SQLiteStore{db: db}
-	format, _, _, err := store.embeddingStorageSummary(context.Background())
+	format, _, _, err := store.embeddingStorageSummary(ctx)
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("rag: inspect embedding storage: %w", err)
@@ -147,87 +207,64 @@ func (s *SQLiteStore) setWriteEmbeddingState(err error, scan bool) {
 	s.writeEmbeddingMu.Unlock()
 }
 
-// sqliteReadWriteDSN builds the read-write DSN for dbPath. File-backed
-// databases get busy_timeout via a file: URI _pragma so it applies to every
-// pooled connection: modernc.org/sqlite applies PRAGMAs per-connection, so a
-// plain Exec would configure only whichever connection served it and
-// concurrent writers on the other connections would fail immediately with
-// SQLITE_BUSY instead of waiting. _txlock=immediate makes BeginTx issue
-// BEGIN IMMEDIATE: with the default deferred BEGIN, the first write inside
-// the transaction upgrades a read lock, and SQLite skips the busy handler on
-// that upgrade path (deadlock avoidance), so contended writers would still
-// fail instantly despite the timeout. The pool is deliberately NOT clamped
-// to one connection (the routing-feedback store's alternative) because
-// retrieval reads are in the user-facing latency path and rely on WAL read
-// concurrency.
-// Plain paths and file: URIs go through sqlitedsn.FileURL, which makes plain
-// paths absolute, keeps a URI's path and query, and renders Windows paths
-// SQLite accepts (rejecting UNC and device paths).
-func sqliteReadWriteDSN(dbPath string) (string, error) {
-	if dbPath == "" || dbPath == ":memory:" {
-		return dbPath, nil
-	}
-	u, err := sqlitedsn.FileURL(dbPath)
-	if err != nil {
-		return "", err
-	}
-	// Not u.Query(): it drops pairs it cannot parse, and past Go's parameter
-	// limit every pair, so the DSN rebuilt from it could lose a mode such as
-	// memory or ro and open the file read-write (#886). An empty query is not
-	// parsed, since Go counts it as one parameter.
-	q := url.Values{}
-	if u.RawQuery != "" {
-		if q, err = url.ParseQuery(u.RawQuery); err != nil {
-			return "", fmt.Errorf("URI %q has a query Go cannot read: %w", dbPath, err)
-		}
-	}
-	q.Add("_pragma", "busy_timeout(5000)")
-	q.Set("_txlock", "immediate")
-	u.RawQuery = q.Encode()
-	return u.String(), nil
-}
-
 // OpenSQLiteStoreReadOnly opens an existing SQLite vector store as an immutable
 // read-only snapshot without changing journal mode or running migrations. Use
 // it for retrieval/probe paths that must not create WAL/SHM files or mutate
 // copied/foreign index DBs. dbPath may be a plain path or a file: URI; the open
 // always forces mode=ro, immutable=1 and a private cache, whatever the URI's
 // own parameters say. Caller-supplied _pragma parameters are rejected before
-// opening. Plain paths retain their filesystem symlink and ".." resolution.
+// opening. Plain paths retain their filesystem symlink and ".." resolution. A
+// missing file is refused with an error wrapping os.ErrNotExist. It is
+// OpenSQLiteStoreReadOnlyChecked with no check.
 func OpenSQLiteStoreReadOnly(dbPath string) (*SQLiteStore, error) {
-	if dbPath == "" {
-		return nil, fmt.Errorf("rag: open sqlite read-only: empty path")
-	}
-	u, err := sqlitedsn.FileURLPreservingPath(dbPath)
+	return OpenSQLiteStoreReadOnlyChecked(context.Background(), dbPath, nil)
+}
+
+// OpenSQLiteStoreReadOnlyChecked is OpenSQLiteStoreReadOnly with a caller's
+// check of the file it opens (#891, D16). It resolves dbPath once. After a
+// successful resolution it calls check, when non-nil, once and
+// synchronously, with disk, the file SQLite will open for dbPath, before
+// anything is opened and before the opener checks that the file exists; a
+// check error is returned wrapped (%w) with a nil store. Then it opens that
+// same resolution, so the check and the open name the same file. disk is a
+// pathname, not a file identity: on Unix its symlinks are resolved, so a
+// link in dbPath retargeted after the check does not change the file
+// opened, but replacing the file, or a directory in its path, at that name
+// does; on Windows disk is lexical and keeps links and junctions in the name.
+// A resolver refusal returns before check runs. A missing file is refused
+// after check with an error wrapping os.ErrNotExist. ctx bounds the database
+// checks of the open.
+func OpenSQLiteStoreReadOnlyChecked(ctx context.Context, dbPath string, check func(disk string) error) (*SQLiteStore, error) {
+	t, err := sqlitedsn.ResolveTarget(dbPath, snapshotOptions)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 	}
-	// Not u.Query(), which drops pairs it cannot parse: a caller _pragma
-	// spelled that way would pass the check below unseen (#886). An empty
-	// query is not parsed, since Go counts it as one parameter.
-	q := url.Values{}
-	if u.RawQuery != "" {
-		if q, err = url.ParseQuery(u.RawQuery); err != nil {
-			return nil, fmt.Errorf("rag: open sqlite read-only: URI %q has a query Go cannot read: %w", dbPath, err)
+	if check != nil {
+		if err := check(t.Disk); err != nil {
+			return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 		}
 	}
-	// modernc executes _pragma values as SQL during connection setup. Even
-	// mode=ro on the main database cannot prevent an appended ATTACH from
-	// opening another writable handle to the same file.
-	if q.Has("_pragma") {
-		return nil, fmt.Errorf("rag: open sqlite read-only: _pragma URI parameters are not supported")
-	}
-	q.Set("mode", "ro")
-	q.Set("immutable", "1")
-	// A shared cache would join a read-write opener's btree and ignore mode=ro.
-	q.Set("cache", "private")
-	u.RawQuery = q.Encode()
+	return openReadOnlyTarget(ctx, dbPath, t)
+}
 
-	db, err := sql.Open("sqlite", u.String())
+// openReadOnlyTarget opens the resolved snapshot t; dbPath is the caller's
+// input, for messages. The resolver does not stat under Snapshot, so the
+// file must exist here (D16). CheckMainFile (D10) compares the name SQLite
+// opened without reading the schema, so a file that is not a database passes
+// it; the ping's SELECT 1 reads the schema and refuses that file.
+func openReadOnlyTarget(ctx context.Context, dbPath string, t sqlitedsn.Target) (*SQLiteStore, error) {
+	if _, err := os.Stat(t.Disk); err != nil {
+		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
+	}
+	db, err := sql.Open("sqlite", t.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 	}
-	if err := db.Ping(); err != nil {
+	if err := sqlitedsn.CheckMainFile(ctx, db, t.Disk); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("rag: open sqlite read-only %q: %w", dbPath, err)
+	}
+	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("rag: open sqlite read-only %q: %w", dbPath, err)
 	}
@@ -696,7 +733,7 @@ func (s *SQLiteStore) validateWriteEmbeddingDimensionTx(ctx context.Context, tx 
 func (s *SQLiteStore) beginWriteTx(ctx context.Context) (*sql.Tx, error) {
 	// TxOptions{ReadOnly: false} alone still issues a deferred BEGIN in
 	// modernc.org/sqlite; the write lock at BEGIN time comes from the
-	// _txlock=immediate DSN option set in sqliteReadWriteDSN, which keeps CAS
+	// _txlock=immediate DSN option set by readWriteOptions, which keeps CAS
 	// reads and writes in one write transaction instead of upgrading after
 	// the validation SELECT (an upgrade SQLite fails with SQLITE_BUSY without
 	// consulting the busy handler).

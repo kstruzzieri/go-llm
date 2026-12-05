@@ -89,17 +89,18 @@ func TestNewSQLiteStoreAcceptsRelativePath(t *testing.T) {
 }
 
 func TestNewSQLiteStorePreservesFileURI(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	path := filepath.Join(t.TempDir(), "uri.db")
 	fileURL, err := sqlitedsn.FileURL(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	uri := fileURL.String() + "?cache=shared&mode=rwc&_pragma=foreign_keys(1)"
-	dsn, err := sqliteReadWriteDSN(uri)
+	target, err := sqlitedsn.ResolveTarget(uri, readWriteOptions)
 	if err != nil {
-		t.Fatalf("sqliteReadWriteDSN(file URI) error: %v", err)
+		t.Fatalf("ResolveTarget(file URI, RAG's options) error: %v", err)
 	}
-	parsed, err := url.Parse(dsn)
+	parsed, err := url.Parse(target.DSN)
 	if err != nil {
 		t.Fatalf("parse DSN: %v", err)
 	}
@@ -144,27 +145,28 @@ func TestNewSQLiteStorePreservesFileURI(t *testing.T) {
 }
 
 func TestSQLiteReadWriteDSNPreservesSpecialDSNs(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	t.Run("shared memory URI", func(t *testing.T) {
-		dsn, err := sqliteReadWriteDSN("file::memory:?cache=shared")
+		target, err := sqlitedsn.ResolveTarget("file::memory:?cache=shared", readWriteOptions)
 		if err != nil {
 			t.Fatal(err)
 		}
-		parsed, err := url.Parse(dsn)
+		parsed, err := url.Parse(target.DSN)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if parsed.Scheme != "file" || parsed.Opaque != ":memory:" || parsed.Query().Get("cache") != "shared" {
-			t.Fatalf("DSN = %q, want shared in-memory file URI", dsn)
+		if parsed.Scheme != "file" || parsed.Opaque != ":memory:" || parsed.Query().Get("cache") != "shared" || target.Disk != "" {
+			t.Fatalf("Target = %+v, want a shared in-memory file URI naming no file", target)
 		}
 	})
 
 	t.Run("empty", func(t *testing.T) {
-		dsn, err := sqliteReadWriteDSN("")
+		target, err := sqlitedsn.ResolveTarget("", readWriteOptions)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if dsn != "" {
-			t.Fatalf("DSN = %q, want empty DSN preserved", dsn)
+		if target != (sqlitedsn.Target{}) {
+			t.Fatalf("Target = %+v, want the empty DSN preserved, naming no file", target)
 		}
 		store, err := NewSQLiteStore("")
 		if err != nil {

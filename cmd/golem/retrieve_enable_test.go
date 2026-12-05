@@ -90,8 +90,9 @@ func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The read-only opener overrides mode (including duplicates) and cache.
-	u.RawQuery = "mode=memory&mode=rwc&cache=shared&opaque=SYNTH_OPTION"
+	// The read-only opener overrides mode and cache; since #891 it refuses a
+	// repeated mode.
+	u.RawQuery = "mode=memory&cache=shared&opaque=SYNTH_OPTION"
 	for _, input := range []string{file, u.String(), "file:" + url.PathEscape(file) + "?mode=ro"} {
 		result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: input})
 		if result.reader == nil {
