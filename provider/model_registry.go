@@ -526,6 +526,36 @@ func (r *ModelRegistry) Refresh(ctx context.Context, key ModelKey) (*ModelProfil
 // destination denial, a done caller or a check that sent nothing records
 // nothing, since evidence is shared by every key at the endpoint.
 func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fingerprint.CapProbeState, error) {
+	state, _, err := r.ResolveToolCallEvidence(ctx, key)
+	return state, err
+}
+
+// ToolCallEvidence is the stored row behind a tool_call state that
+// ResolveToolCallEvidence returns: the answer or attempt that settled it. The
+// zero value means no row did: a fast path, the no-log path, a resolution that
+// returned an error, or no row at all.
+type ToolCallEvidence struct {
+	// Detail is the row's detail as a bounded code, never a provider's text:
+	// one of the fingerprint.Detail* values or "", and "other" for anything
+	// else (the projection ExplainToolCall uses).
+	Detail string
+	// ExpiresAt is when the row stops counting: an inconclusive attempt's
+	// cooldown end. Zero when the row has none.
+	ExpiresAt time.Time
+	// Known reports that Detail is one of the six reasons an inconclusive
+	// check records (tool_ignored, tool_not_called, request_rejected,
+	// cut_off, tool_call_invalid, check_failed). It is false for a native
+	// attempt, which records no reason.
+	Known bool
+}
+
+// ResolveToolCallEvidence is ResolveToolCall that also returns the row that
+// settled the state: the answer or attempt the check that just ran wrote
+// (whether or not its append succeeded), or the one the log already held. A
+// singleflight follower gets its leader's evidence. States, errors, requests
+// and writes are ResolveToolCall's; every path that settles with no row,
+// including a failed check's original error, returns the zero evidence.
+func (r *ModelRegistry) ResolveToolCallEvidence(ctx context.Context, key ModelKey) (fingerprint.CapProbeState, ToolCallEvidence, error) {
 	r.syncGeneration(ctx)
 
 	// 1. Explicit declaration is authoritative both directions. A rejected
@@ -538,9 +568,9 @@ func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fing
 		if tokens := override(key); len(tokens) > 0 {
 			if caps, err := ParseCapsStrict(tokens); err == nil && caps != 0 {
 				if caps.Has(CapToolCall) {
-					return fingerprint.CapProbeYes, nil
+					return fingerprint.CapProbeYes, ToolCallEvidence{}, nil
 				}
-				return fingerprint.CapProbeNo, nil
+				return fingerprint.CapProbeNo, ToolCallEvidence{}, nil
 			}
 		}
 	}
@@ -548,15 +578,15 @@ func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fing
 	// 2. Merged profile short-circuit (cache READ only; Lookup never probes).
 	profile, err := r.Lookup(ctx, key)
 	if err != nil {
-		return "", err
+		return "", ToolCallEvidence{}, err
 	}
 	if profile.Caps.Has(CapToolCall) {
-		return fingerprint.CapProbeYes, nil
+		return fingerprint.CapProbeYes, ToolCallEvidence{}, nil
 	}
 
 	// 3. Resolution disabled: unknown is never a claim.
 	if !r.canResolveToolCall() {
-		return "", nil
+		return "", ToolCallEvidence{}, nil
 	}
 
 	// 4. Deduplicated slow path. The singleflight fn holds no registry
@@ -567,16 +597,28 @@ func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fing
 	// block until the shared flight completes and receive its result even
 	// if their own ctx was canceled meanwhile.
 	flightKey := strconv.Itoa(len(key.Provider)) + ":" + key.Provider + key.Model
+	// The flight's value is the state and its evidence, so a follower
+	// shares the leader's.
 	v, err, _ := r.capResolveGroup.Do(flightKey, func() (interface{}, error) {
 		if r.evidenceStore != nil {
-			return r.resolveToolCallFromLog(ctx, key)
+			state, row, err := r.resolveToolCallFromLog(ctx, key)
+			return toolCallResolution{state, toolCallEvidence(row)}, err
 		}
-		return r.resolveToolCallSlow(ctx, key)
+		state, err := r.resolveToolCallSlow(ctx, key)
+		return toolCallResolution{state: state}, err
 	})
 	if err != nil {
-		return "", err
+		return "", ToolCallEvidence{}, err
 	}
-	return v.(fingerprint.CapProbeState), nil
+	res := v.(toolCallResolution)
+	return res.state, res.evidence, nil
+}
+
+// toolCallResolution is the value ResolveToolCallEvidence's singleflight
+// shares.
+type toolCallResolution struct {
+	state    fingerprint.CapProbeState
+	evidence ToolCallEvidence
 }
 
 // setSlotAdmitter installs the admission gate live probes acquire

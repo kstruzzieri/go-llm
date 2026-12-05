@@ -450,47 +450,49 @@ func EndpointHost(endpoint string) string {
 }
 
 // resolveToolCallFromLog is ResolveToolCall's slow path on a log-bound registry.
-// See ResolveToolCall and WithEvidenceLog. Must not be called while holding r.mu.
-func (r *ModelRegistry) resolveToolCallFromLog(ctx context.Context, key ModelKey) (fingerprint.CapProbeState, error) {
+// See ResolveToolCall and WithEvidenceLog. Its row is the tool_call row that
+// settled the state (ResolveToolCallEvidence), nil when none did. Must not be
+// called while holding r.mu.
+func (r *ModelRegistry) resolveToolCallFromLog(ctx context.Context, key ModelKey) (fingerprint.CapProbeState, *fingerprint.EvidenceRow, error) {
 	// 1. The binding the rows are written under, taken before the provider and
 	// prober are prepared.
 	binding, ok := r.bindingFor(key.Provider)
 	if !ok {
-		return "", ErrEvidenceUnbound
+		return "", nil, ErrEvidenceUnbound
 	}
 	ctx, err := r.bindMetaPurpose(ctx, DestinationPurposeCapabilityProbe, key.Provider)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	p, err := r.providers.Resolve(key)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	runtimeInfo, err := r.queryRuntime(ctx, key)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	spec, err := r.capProber(ctx, key, runtimeInfo, p)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if spec == nil || spec.Prober == nil {
-		return "", nil
+		return "", nil, nil
 	}
 	// 2. Never ToolCallProber: it certifies a non-streamed request.
 	prober, ok := spec.Prober.(fingerprint.CapabilityProber)
 	if !ok {
-		return "", nil
+		return "", nil, nil
 	}
 	recipe, ok := fingerprint.RecipeFor(probeMethodFor(binding.Adapter))
 	if !ok {
-		return "", nil
+		return "", nil, nil
 	}
 	digest := runtimeDigest(runtimeInfo)
 
 	// 3 and 4.
-	if state, done, err := r.toolCallFromLog(ctx, key, binding, digest); done {
-		return state, err
+	if state, row, done, err := r.toolCallFromLog(ctx, key, binding, digest); done {
+		return state, row, err
 	}
 
 	generation := recipe.MaxOutputTokensPerRequest > 0
@@ -500,7 +502,7 @@ func (r *ModelRegistry) resolveToolCallFromLog(ctx context.Context, key ModelKey
 	}
 	// 5. A check that will be refused must not wait in a slot queue.
 	if generation && !r.allowanceCovers(recipe.MaxRequests) {
-		return "", r.refuseCheck(event)
+		return "", nil, r.refuseCheck(event)
 	}
 
 	// 6. Admission; the deferred release is the backstop for every return.
@@ -511,13 +513,13 @@ func (r *ModelRegistry) resolveToolCallFromLog(ctx context.Context, key ModelKey
 	if admitter != nil {
 		release, err = admitter.acquireSlot(ctx, key)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	release = sync.OnceFunc(release)
 	defer release()
-	if state, done, err := r.toolCallFromLog(ctx, key, binding, digest); done {
-		return state, err
+	if state, row, done, err := r.toolCallFromLog(ctx, key, binding, digest); done {
+		return state, row, err
 	}
 
 	// 7. A panic inside the prober spends the whole reservation: a request may
@@ -533,7 +535,7 @@ func (r *ModelRegistry) resolveToolCallFromLog(ctx context.Context, key ModelKey
 	if generation {
 		remaining, ok := r.reserveAllowance(recipe.MaxRequests)
 		if !ok {
-			return "", r.refuseCheck(event)
+			return "", nil, r.refuseCheck(event)
 		}
 		reserved = recipe.MaxRequests
 		event.Stage, event.ReservedRequests, event.RemainingRequests = probeStageStarted, reserved, remaining
@@ -575,7 +577,7 @@ func (r *ModelRegistry) resolveToolCallFromLog(ctx context.Context, key ModelKey
 				r.invalidateProfile(key)
 			}
 		}
-		return "", err
+		return "", nil, err
 	}
 
 	// 9. Rows go under the digest the reply named, when it named one: a model
@@ -586,9 +588,9 @@ func (r *ModelRegistry) resolveToolCallFromLog(ctx context.Context, key ModelKey
 	if result.Digest != "" {
 		filed = result.Digest
 	}
-	rows, state, err := probeEvidenceRows(key, binding, filed, recipe, result, completedAt)
+	rows, winner, err := probeEvidenceRows(key, binding, filed, recipe, result, completedAt)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	// 10. The cached profile is dropped either way (keeping drops them all), so
 	// phase 3's Lookup in the same call rebuilds it. A failed append, the
@@ -598,8 +600,9 @@ func (r *ModelRegistry) resolveToolCallFromLog(ctx context.Context, key ModelKey
 	} else {
 		r.invalidateProfile(key)
 	}
-	// 11.
-	return state, nil
+	// 11. The winner is returned on both append outcomes: a kept row holds
+	// in this process as a stored one does.
+	return winner.State, winner, nil
 }
 
 // keepUnsavedEvidence keeps, for the registry's life, a check's rows whose
@@ -626,19 +629,20 @@ func (r *ModelRegistry) keepUnsavedEvidence(rows []fingerprint.EvidenceRow) {
 
 // toolCallFromLog is one read of the log for key's tool_call at digest. done
 // means it settled the resolution: a definitive answer, an attempt still in its
-// cooldown, or an error. Reserving and progress are the caller's.
-func (r *ModelRegistry) toolCallFromLog(ctx context.Context, key ModelKey, binding EvidenceBinding, digest string) (state fingerprint.CapProbeState, done bool, err error) {
+// cooldown, or an error; row is the answer or attempt that settled it.
+// Reserving and progress are the caller's.
+func (r *ModelRegistry) toolCallFromLog(ctx context.Context, key ModelKey, binding EvidenceBinding, digest string) (state fingerprint.CapProbeState, row *fingerprint.EvidenceRow, done bool, err error) {
 	view := r.readEvidence(ctx, key.Provider, []string{key.Model})
 	// readEvidence keeps only a flag for a failed read, so a done caller is
 	// checked first.
 	if err := ctx.Err(); err != nil {
-		return "", true, err
+		return "", nil, true, err
 	}
 	switch {
 	case view.unbound, view.endpoint != binding.Endpoint, view.adapter != binding.Adapter:
-		return "", true, ErrEvidenceUnbound
+		return "", nil, true, ErrEvidenceUnbound
 	case view.failed:
-		return "", true, ErrEvidenceUnreadable
+		return "", nil, true, ErrEvidenceUnreadable
 	}
 	reading := view.readings(key.Model, digest)[capabilityToolCall]
 	if answer := readingAnswer(reading); answer != nil {
@@ -646,14 +650,30 @@ func (r *ModelRegistry) toolCallFromLog(ctx context.Context, key ModelKey, bindi
 			// The profile that sent the caller here was built without this row.
 			r.invalidateProfile(key)
 		}
-		return answer.State, true, nil
+		return answer.State, answer, true, nil
 	}
 	// An attempt in its cooldown settles the resolution, read as the
 	// explanation and the core read it (attemptHolds).
 	if attemptHolds(reading.Attempt, view.now) {
-		return fingerprint.CapProbeInconclusive, true, nil
+		return fingerprint.CapProbeInconclusive, reading.Attempt, true, nil
 	}
-	return "", false, nil
+	return "", nil, false, nil
+}
+
+// toolCallEvidence is the evidence row gives ResolveToolCallEvidence: its
+// projected detail, its expiry, and whether the detail is an inconclusive
+// check's reason. Zero for nil.
+func toolCallEvidence(row *fingerprint.EvidenceRow) ToolCallEvidence {
+	if row == nil {
+		return ToolCallEvidence{}
+	}
+	ev := ToolCallEvidence{Detail: projectDetail(row.Detail), ExpiresAt: row.ExpiresAt}
+	switch ev.Detail {
+	case fingerprint.DetailToolIgnored, fingerprint.DetailToolNotCalled, fingerprint.DetailRequestRejected,
+		fingerprint.DetailCutOff, fingerprint.DetailToolCallInvalid, fingerprint.DetailCheckFailed:
+		ev.Known = true
+	}
+	return ev
 }
 
 // serverSideFailure reports whether a failed check's error belongs to the
@@ -678,19 +698,19 @@ func serverSideFailure(err error) bool {
 }
 
 // probeEvidenceRows builds one row per answer of a completed check with
-// fingerprint.AnswerRows, and returns the tool_call state. A
-// result with no valid tool_call answer is an error: the requests it sent stay
-// spent, nothing is written and no cooldown starts.
-func probeEvidenceRows(key ModelKey, binding EvidenceBinding, digest string, recipe fingerprint.ProbeRecipe, result fingerprint.CapabilityProbeResult, completedAt time.Time) ([]fingerprint.EvidenceRow, fingerprint.CapProbeState, error) {
+// fingerprint.AnswerRows, and returns a copy of the last tool_call row, whose
+// state is the check's. A result with no valid tool_call answer is an error:
+// the requests it sent stay spent, nothing is written and no cooldown starts.
+func probeEvidenceRows(key ModelKey, binding EvidenceBinding, digest string, recipe fingerprint.ProbeRecipe, result fingerprint.CapabilityProbeResult, completedAt time.Time) ([]fingerprint.EvidenceRow, *fingerprint.EvidenceRow, error) {
 	rows := fingerprint.AnswerRows(binding.Endpoint, binding.Adapter, key.Model, digest, recipe, result.Answers, completedAt)
-	var state fingerprint.CapProbeState
+	var winner fingerprint.EvidenceRow
 	for _, row := range rows {
 		if row.Capability == capabilityToolCall {
-			state = row.State
+			winner = row
 		}
 	}
-	if !validCapProbeState(state) {
-		return nil, "", fmt.Errorf("provider: probe tool_call %v returned no valid tool_call answer", key)
+	if !validCapProbeState(winner.State) {
+		return nil, nil, fmt.Errorf("provider: probe tool_call %v returned no valid tool_call answer", key)
 	}
-	return rows, state, nil
+	return rows, &winner, nil
 }
