@@ -7,14 +7,11 @@ import (
 	"database/sql"
 	"errors"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 )
 
 // TestOpenSQLiteStoreReadOnlyCheckedOneResolution is the rag half of §12's
@@ -25,6 +22,7 @@ import (
 // check saw. Mutation: resolve the raw input again after the check and open
 // that (reads B.db). The test proves the handoff, not a resolver call count.
 func TestOpenSQLiteStoreReadOnlyCheckedOneResolution(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	root := physicalDir(t, t.TempDir())
 	a, b, link := filepath.Join(root, "A.db"), filepath.Join(root, "B.db"), filepath.Join(root, "link.db")
 	seedMarkerDB(t, a, "A")
@@ -65,14 +63,14 @@ func TestOpenSQLiteStoreReadOnlyCheckedOneResolution(t *testing.T) {
 	}
 }
 
-// TestNewSQLiteStorePlainAbsolutePath is §12's "Plain, absolute" row, RAG
+// TestDSNPlainAbsolutePath is §12's "Plain, absolute" row, RAG
 // half (#891, r2 P1-1). From a working directory that is not "/", the
 // absolute plain path <root>/data/rag.db opens itself, not the decoy at
 // <cwd><root>/data/rag.db; NewSQLiteStoreCreatingDir creates an absent
 // destination's folder at <root>/fresh, not under the working directory,
 // and the marker it writes reads back there. Mutation: filepath.Join(wd,
 // input) for an absolute input.
-func TestNewSQLiteStorePlainAbsolutePath(t *testing.T) {
+func TestDSNPlainAbsolutePath(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	root, cwd := physicalDir(t, t.TempDir()), physicalDir(t, t.TempDir())
 	t.Chdir(cwd)
@@ -100,21 +98,12 @@ func TestNewSQLiteStorePlainAbsolutePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSQLiteStoreCreatingDir(%q): %v", fresh, err)
 	}
-	for _, q := range []string{"CREATE TABLE marker(v TEXT)", "INSERT INTO marker VALUES ('fresh')"} {
-		if _, err := store.db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeMarker(t, store.db, "fresh")
 	_ = store.Close()
 	if _, err := os.Lstat(filepath.Join(cwd, root, "fresh")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a folder under the working directory: %v; want none", err)
 	}
-	db, err := sql.Open("sqlite", fileURI(t, fresh, "mode=ro"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	if m := markerOf(t, db); m != "fresh" {
+	if m := markerAt(t, fresh); m != "fresh" {
 		t.Errorf("marker at %q = %q, want fresh", fresh, m)
 	}
 }
@@ -125,6 +114,7 @@ func TestNewSQLiteStorePlainAbsolutePath(t *testing.T) {
 // working directory is what opens. Mutation: treat ":memory:" as a Sentinel
 // under Preserving (Snapshot then refuses it).
 func TestOpenSQLiteStoreReadOnlyMemoryNameIsAFile(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	seedMarkerDB(t, filepath.Join(dir, ":memory:"), "file")
 	t.Chdir(dir)
@@ -138,7 +128,7 @@ func TestOpenSQLiteStoreReadOnlyMemoryNameIsAFile(t *testing.T) {
 	}
 }
 
-// TestNewSQLiteStoreChecksMainFile is §12's CheckMainFile row for
+// TestDSNChecksMainFile is §12's CheckMainFile row for
 // rag.NewSQLiteStore (#891, D10, r2 P1-4), under a physically resolved root.
 // A held shared-cache in-memory database is named by the target's absolute
 // path. Control: a raw disk connection to file:<abs>/x.db?cache=shared joins
@@ -147,11 +137,11 @@ func TestOpenSQLiteStoreReadOnlyMemoryNameIsAFile(t *testing.T) {
 // leaving the held database untouched and no file on disk. Without D10 the
 // store opens the held database and migrates it (EnableWAL accepts a memory
 // journal). Mutation: drop CheckMainFile.
-func TestNewSQLiteStoreChecksMainFile(t *testing.T) {
+func TestDSNChecksMainFile(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := context.Background()
 	abs := filepath.Join(physicalDir(t, t.TempDir()), "x.db")
-	held, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: abs, RawQuery: "mode=memory&cache=shared"}).String())
+	held, err := sql.Open("sqlite", fileURI(t, abs, "mode=memory&cache=shared"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +156,7 @@ func TestNewSQLiteStoreChecksMainFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	disk := (&url.URL{Scheme: "file", Path: abs, RawQuery: "cache=shared"}).String()
+	disk := fileURI(t, abs, "cache=shared")
 
 	raw, err := sql.Open("sqlite", disk)
 	if err != nil {
@@ -216,14 +206,15 @@ func TestNewSQLiteStoreChecksMainFile(t *testing.T) {
 	}
 }
 
-// TestNewSQLiteStoreKeepsUntouchedFieldBytes is A5 (#891, spec §6.2, §12):
+// TestDSNKeepsUntouchedFieldBytes is A5 (#891, spec §6.2, §12):
 // a field go-llm does not interpret keeps its bytes. modeof=private%20template
 // names "private template" to SQLite, which reads '+' literally, so re-encoding
 // the query (develop's url.Values.Encode) gives modeof=private+template and
-// the other template's mode. The database is absent at the start so SQLite
-// creates it with the template's mode, set and checked despite the umask; its
-// marker, written through the store, reads back through an independent URI.
-func TestNewSQLiteStoreKeepsUntouchedFieldBytes(t *testing.T) {
+// the other template's mode. The DSN the store passed to sql.Open keeps %20.
+// The database is absent at the start so SQLite creates it with the
+// template's mode, set and checked despite the umask; its marker, written
+// through the store, reads back through an independent URI.
+func TestDSNKeepsUntouchedFieldBytes(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := physicalDir(t, t.TempDir())
 	t.Chdir(dir)
@@ -238,33 +229,19 @@ func TestNewSQLiteStoreKeepsUntouchedFieldBytes(t *testing.T) {
 			t.Fatalf("template %q: %v, %v; want mode %v", name, info, err, mode)
 		}
 	}
-	const input = "file:new.db?modeof=private%20template"
-	target, err := sqlitedsn.ResolveTarget(input, readWriteOptions)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(target.DSN, "?modeof=private%20template&") {
-		t.Errorf("DSN %q lost the field's bytes", target.DSN)
-	}
-	store, err := NewSQLiteStore(input)
+	store, err := NewSQLiteStore("file:new.db?modeof=private%20template")
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
-	for _, q := range []string{"CREATE TABLE marker(v TEXT)", "INSERT INTO marker VALUES ('new')"} {
-		if _, err := store.db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
+	if !strings.Contains(store.dsn, "?modeof=private%20template&") {
+		t.Errorf("opened DSN %q lost the field's bytes", store.dsn)
 	}
+	writeMarker(t, store.db, "new")
 	_ = store.Close()
 	if info, err := os.Stat("new.db"); err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("new.db: %v, %v; want private template's mode 0600", info, err)
 	}
-	db, err := sql.Open("sqlite", fileURI(t, filepath.Join(dir, "new.db"), "mode=ro"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	if m := markerOf(t, db); m != "new" {
+	if m := markerAt(t, filepath.Join(dir, "new.db")); m != "new" {
 		t.Errorf("marker = %q, want new", m)
 	}
 }

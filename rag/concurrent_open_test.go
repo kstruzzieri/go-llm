@@ -24,8 +24,7 @@ func TestNewSQLiteStoreConcurrentFirstOpens(t *testing.T) {
 // a rollback journal: nolock=1 turns locking off, and SQLite then reports
 // journal mode "delete".
 func TestNewSQLiteStoreRejectsNonWAL(t *testing.T) {
-	path := filepath.ToSlash(filepath.Join(t.TempDir(), "rag.db"))
-	store, err := NewSQLiteStore("file:" + path + "?nolock=1")
+	store, err := NewSQLiteStore(fileURI(t, filepath.Join(t.TempDir(), "rag.db"), "nolock=1"))
 	if err == nil {
 		_ = store.Close()
 		t.Fatal("open of a nolock database succeeded; want a WAL-mode error")
@@ -59,7 +58,7 @@ func TestOpenSQLiteStoreReadOnlyRelativePath(t *testing.T) {
 // A caller's cache=shared would join the btree of an earlier read-write opener
 // in the same process and ignore mode=ro, making the snapshot writable.
 func TestOpenSQLiteStoreReadOnlyIgnoresSharedCache(t *testing.T) {
-	uri := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "shared.db")) + "?cache=shared"
+	uri := fileURI(t, filepath.Join(t.TempDir(), "shared.db"), "cache=shared")
 	rw, err := NewSQLiteStore(uri)
 	if err != nil {
 		t.Fatal(err)

@@ -31,6 +31,7 @@ var (
 // SQLiteStore is a VectorStore backed by SQLite with brute-force cosine similarity.
 type SQLiteStore struct {
 	db                 *sql.DB
+	dsn                string             // the DSN passed to sql.Open; tests read it to see what the pool opens (#891)
 	behavioral         BehavioralWeighter // optional; nil => behavioral signal inert
 	immutable          bool               // set by OpenSQLiteStoreReadOnly; enables the resident snapshot paths
 	writeEmbeddingMu   sync.RWMutex
@@ -146,7 +147,8 @@ func NewSQLiteStoreCreatingDir(dbPath string) (*SQLiteStore, error) {
 // routing-feedback store's alternative): retrieval reads are in the
 // user-facing latency path and rely on WAL read concurrency.
 func openReadWriteTarget(dbPath string, t sqlitedsn.Target) (*SQLiteStore, error) {
-	db, err := sql.Open("sqlite", t.DSN)
+	dsn := t.DSN
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite: %w", err)
 	}
@@ -182,7 +184,7 @@ func openReadWriteTarget(dbPath string, t sqlitedsn.Target) (*SQLiteStore, error
 		_ = db.Close()
 		return nil, err
 	}
-	store := &SQLiteStore{db: db}
+	store := &SQLiteStore{db: db, dsn: dsn}
 	format, _, _, err := store.embeddingStorageSummary(ctx)
 	if err != nil {
 		_ = db.Close()
@@ -256,7 +258,8 @@ func openReadOnlyTarget(ctx context.Context, dbPath string, t sqlitedsn.Target) 
 	if _, err := os.Stat(t.Disk); err != nil {
 		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 	}
-	db, err := sql.Open("sqlite", t.DSN)
+	dsn := t.DSN
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("rag: open sqlite read-only: %w", err)
 	}
@@ -268,7 +271,7 @@ func openReadOnlyTarget(ctx context.Context, dbPath string, t sqlitedsn.Target) 
 		_ = db.Close()
 		return nil, fmt.Errorf("rag: open sqlite read-only %q: %w", dbPath, err)
 	}
-	return &SQLiteStore{db: db, immutable: true}, nil
+	return &SQLiteStore{db: db, dsn: dsn, immutable: true}, nil
 }
 
 // SetBehavioralWeighter installs an optional behavioral weighter consumed by

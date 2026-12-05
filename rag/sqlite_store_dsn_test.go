@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,7 +22,8 @@ import (
 // seedMarkerDB creates the database at absolute path holding one marker row
 // (#891, spec §12, Seeded marker). It opens path through an escaped file: URI
 // the test spells itself, never through the opener under test, so the marker
-// read back through an opener proves which file that opener reached.
+// read back through an opener proves which file that opener reached. The
+// database keeps a rollback journal.
 func seedMarkerDB(t *testing.T, path, marker string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", fileURI(t, path, ""))
@@ -38,7 +40,9 @@ func seedMarkerDB(t *testing.T, path, marker string) {
 }
 
 // fileURI is absolute path as an escaped file: URI with rawQuery appended, so
-// '#', '%' or spaces in a temp directory stay part of the name.
+// '#', '?', '%' or spaces in a temp directory stay part of the name. Every
+// connection a test opens itself goes through it: a bare pathname DSN is cut
+// at its first '?' by the driver.
 func fileURI(t *testing.T, path, rawQuery string) string {
 	t.Helper()
 	u, err := sqlitedsn.FileURL(path)
@@ -57,6 +61,29 @@ func markerOf(t *testing.T, db *sql.DB) string {
 		t.Fatalf("read the marker: %v", err)
 	}
 	return v
+}
+
+// writeMarker creates the marker table through db and stores marker in it.
+func writeMarker(t *testing.T, db *sql.DB, marker string) {
+	t.Helper()
+	if _, err := db.Exec("CREATE TABLE marker(v TEXT)"); err != nil {
+		t.Fatalf("write marker %q: %v", marker, err)
+	}
+	if _, err := db.Exec("INSERT INTO marker VALUES (?)", marker); err != nil {
+		t.Fatalf("write marker %q: %v", marker, err)
+	}
+}
+
+// markerAt reads the marker of the database at absolute path through an
+// independent, escaped, read-only file: URI.
+func markerAt(t *testing.T, path string) string {
+	t.Helper()
+	db, err := sql.Open("sqlite", fileURI(t, path, "mode=ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	return markerOf(t, db)
 }
 
 // physicalDir is dir as a resolved Disk spells it: absolute, with symlinks
@@ -107,13 +134,37 @@ func busyTimeoutFields(t *testing.T, dsn string) []string {
 	return out
 }
 
-// TestNewSQLiteStoreRelativeURIStaysOnItsFile is A1 through
-// rag.NewSQLiteStore (#891, spec §9.2, §12): a relative file: URI is
-// resolved once, at open, so a connection the pool opens after a Chdir still
-// reaches the first file, not the decoy in the new working directory, and
-// keeps go-llm's busy_timeout. Red on develop, which handed SQLite the
-// relative URI.
-func TestNewSQLiteStoreRelativeURIStaysOnItsFile(t *testing.T) {
+// holdSharedLock holds a SHARED lock on the rollback-journal database at
+// path until release: one connection in EXCLUSIVE locking mode keeps the
+// lock its first read takes. Another writer can still take RESERVED and
+// PENDING, but cannot commit until release. release is idempotent and also
+// runs at cleanup.
+func holdSharedLock(t *testing.T, path string) (release func()) {
+	t.Helper()
+	db, err := sql.Open("sqlite", fileURI(t, path, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	var once sync.Once
+	release = func() { once.Do(func() { _ = db.Close() }) }
+	t.Cleanup(release)
+	if _, err := db.Exec("PRAGMA locking_mode=EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM marker").Scan(&n); err != nil {
+		t.Fatalf("lock holder read: %v", err)
+	}
+	return release
+}
+
+// TestDSNRelativeURIStaysOnItsFile is A1 through rag.NewSQLiteStore (#891,
+// spec §9.2, §12): a relative file: URI is resolved once, at open, so a
+// connection the pool opens after a Chdir still reaches the first file, not
+// the decoy in the new working directory, and keeps go-llm's busy_timeout.
+// Red on develop, which handed SQLite the relative URI.
+func TestDSNRelativeURIStaysOnItsFile(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	first, other := t.TempDir(), t.TempDir()
 	seedMarkerDB(t, filepath.Join(first, "x.db"), "first")
@@ -137,129 +188,192 @@ func TestNewSQLiteStoreRelativeURIStaysOnItsFile(t *testing.T) {
 	}
 }
 
-// TestNewSQLiteStoreBusyTimeoutForms is A3's integration half through
-// rag.NewSQLiteStore (#891, spec §7, §12). A lookup (_pragma=busy_timeout)
-// is not a setter, so go-llm's 5000 ms default is still in place on a
-// replacement connection (mutation: count the lookup as a setter). An
-// accepted setter beside a header write (application_id=7) runs first: while
-// a competing connection holds the file's lock, the open waits for the
-// release and succeeds. The control is a raw DSN that modernc runs the other
-// way round (main.busy_timeout is not moved ahead of application_id), which
-// fails with SQLITE_BUSY while the lock is still held.
-func TestNewSQLiteStoreBusyTimeoutForms(t *testing.T) {
+// TestDSNBusyTimeoutForms is A3's integration half through rag.NewSQLiteStore
+// (#891, spec §7, §12). A lookup (_pragma=busy_timeout) is not a setter, so
+// go-llm's 5000 ms default is still in place on a replacement connection
+// (mutation: count the lookup as a setter). An accepted setter beside a
+// header write (application_id=7) runs first, so the open waits for a
+// competing lock and succeeds once it is released.
+//
+// The lock is a held SHARED lock on a rollback-journal file, so a writer
+// takes RESERVED and then waits to commit. Control, under one held lock: a
+// raw DSN that modernc runs the other way round (main.busy_timeout is not
+// moved ahead of application_id) fails with SQLITE_BUSY. Then, under a fresh
+// lock, the opener runs in the background; a probe's BEGIN IMMEDIATE turning
+// SQLITE_BUSY shows the opener holds RESERVED, inside its header write, and
+// waiting rather than failed. Only then does the lock stay held for a
+// further 300 ms and get released; the opener must not return before that
+// release and must then succeed. No timer races the opener's start.
+// Mutation: drop the caller's setter (the header write then fails at once).
+func TestDSNBusyTimeoutForms(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	t.Run("lookup keeps the default", func(t *testing.T) {
-		store, err := NewSQLiteStore(fileURI(t, filepath.Join(t.TempDir(), "x.db"), "_pragma=busy_timeout"))
+		path := filepath.Join(t.TempDir(), "x.db")
+		seedMarkerDB(t, path, "x")
+		store, err := NewSQLiteStore(fileURI(t, path, "_pragma=busy_timeout"))
 		if err != nil {
 			t.Fatalf("NewSQLiteStore: %v", err)
 		}
 		t.Cleanup(func() { _ = store.Close() })
+		if m := markerOf(t, store.db); m != "x" {
+			t.Errorf("marker = %q, want x", m)
+		}
 		sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 5*time.Second)
 	})
 	t.Run("setter runs before a header write", func(t *testing.T) {
+		ctx := context.Background()
 		path := filepath.Join(t.TempDir(), "x.db")
 		seedMarkerDB(t, path, "x")
-		wal, err := sql.Open("sqlite", fileURI(t, path, ""))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := wal.Exec("PRAGMA journal_mode=WAL"); err != nil {
-			t.Fatal(err)
-		}
-		_ = wal.Close()
 		header := "_pragma=" + url.QueryEscape("application_id=7")
 
-		const hold = 750 * time.Millisecond
-		start := time.Now()
-		sqlitetest.LockFileFor(t, path, hold)
+		release := holdSharedLock(t, path)
 		control, err := sql.Open("sqlite", fileURI(t, path, header+"&_pragma="+url.QueryEscape("main.busy_timeout(250)")))
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn, err := control.Conn(context.Background())
+		conn, err := control.Conn(ctx)
 		if err == nil {
 			_ = conn.Close()
 		}
 		_ = control.Close()
 		if err == nil || !strings.Contains(err.Error(), "SQLITE_BUSY") {
-			t.Fatalf("control (timeout installed after the header write): %v; want SQLITE_BUSY", err)
+			t.Fatalf("control (timeout installed after the header write) under a held lock: %v; want SQLITE_BUSY", err)
 		}
-		if time.Since(start) >= hold {
-			t.Fatalf("the control returned after the lock was released (%v); it proves nothing", time.Since(start))
-		}
+		release()
 
-		store, err := NewSQLiteStore(fileURI(t, path, header+"&_pragma=busy_timeout(10000)"))
-		elapsed := time.Since(start)
+		probe, err := sql.Open("sqlite", fileURI(t, path, ""))
 		if err != nil {
-			t.Fatalf("NewSQLiteStore with the setter beside the header write: %v", err)
+			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = store.Close() })
-		if elapsed < hold {
-			t.Errorf("open returned after %v, before the lock was released at %v", elapsed, hold)
+		defer func() { _ = probe.Close() }()
+		pc, err := probe.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pc.Close() }()
+
+		release = holdSharedLock(t, path)
+		input := fileURI(t, path, header+"&_pragma=busy_timeout(10000)")
+		type result struct {
+			store *SQLiteStore
+			err   error
+			at    time.Time
+		}
+		done := make(chan result, 1)
+		go func() {
+			s, err := NewSQLiteStore(input)
+			done <- result{s, err, time.Now()}
+		}()
+		returnedEarly := func(r result) {
+			if r.store != nil {
+				_ = r.store.Close()
+			}
+			t.Fatalf("NewSQLiteStore returned while the lock was held: %v; want it to wait", r.err)
+		}
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			select {
+			case r := <-done:
+				returnedEarly(r)
+			default:
+			}
+			_, err := pc.ExecContext(ctx, "BEGIN IMMEDIATE")
+			if err != nil && strings.Contains(err.Error(), "SQLITE_BUSY") {
+				break // the opener holds RESERVED and waits to commit
+			}
+			if err != nil {
+				t.Fatalf("probe: %v", err)
+			}
+			if _, err := pc.ExecContext(ctx, "ROLLBACK"); err != nil {
+				t.Fatalf("probe: %v", err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the opener never took the write lock")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		const hold = 300 * time.Millisecond
+		time.Sleep(hold)
+		select {
+		case r := <-done:
+			returnedEarly(r)
+		default:
+		}
+		released := time.Now()
+		release()
+		r := <-done
+		if r.err != nil {
+			t.Fatalf("NewSQLiteStore with the setter beside the header write: %v", r.err)
+		}
+		t.Cleanup(func() { _ = r.store.Close() })
+		if r.at.Before(released) {
+			t.Errorf("open returned at %v, before the lock was released at %v", r.at, released)
 		}
 		var id int
-		if err := store.db.QueryRow("PRAGMA application_id").Scan(&id); err != nil || id != 7 {
+		if err := r.store.db.QueryRow("PRAGMA application_id").Scan(&id); err != nil || id != 7 {
 			t.Errorf("application_id = %d, %v; want 7", id, err)
+		}
+		if m := markerOf(t, r.store.db); m != "x" {
+			t.Errorf("marker = %q, want x", m)
 		}
 	})
 }
 
-// TestNewSQLiteStoreCallerBusyTimeoutWins is A4 (#891, spec §7, §12): a
-// caller's busy_timeout setter replaces go-llm's default instead of sitting
-// beside it. The DSN RAG opens (ResolveTarget with readWriteOptions, the
-// options NewSQLiteStore resolves with) carries exactly one timeout field,
+// TestDSNCallerBusyTimeoutWins is A4 (#891, spec §7, §12): a caller's
+// busy_timeout setter replaces go-llm's default instead of sitting beside it.
+// The DSN the store passed to sql.Open carries exactly one timeout field,
 // and a replacement connection reports 250 ms. Both are needed: modernc runs
 // either of two setters first, so a DSN carrying both can still report 250,
-// and a DSN that lost the caller's setter reports 5000.
-func TestNewSQLiteStoreCallerBusyTimeoutWins(t *testing.T) {
+// and a DSN that lost the caller's setter reports 5000. Mutations: add the
+// default beside the setter; append a second setter just before sql.Open.
+func TestDSNCallerBusyTimeoutWins(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
-	t.Chdir(t.TempDir())
-	const input = "file:x.db?_pragma=busy_timeout(250)"
-	target, err := sqlitedsn.ResolveTarget(input, readWriteOptions)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := busyTimeoutFields(t, target.DSN); !slices.Equal(got, []string{"busy_timeout(250)"}) {
-		t.Errorf("DSN %q has timeout fields %q, want exactly the caller's", target.DSN, got)
-	}
-	store, err := NewSQLiteStore(input)
+	dir := t.TempDir()
+	seedMarkerDB(t, filepath.Join(dir, "x.db"), "x")
+	t.Chdir(dir)
+	store, err := NewSQLiteStore("file:x.db?_pragma=busy_timeout(250)")
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	if got := busyTimeoutFields(t, store.dsn); !slices.Equal(got, []string{"busy_timeout(250)"}) {
+		t.Errorf("opened DSN %q has timeout fields %q, want exactly the caller's", store.dsn, got)
+	}
+	if m := markerOf(t, store.db); m != "x" {
+		t.Errorf("marker = %q, want x", m)
+	}
 	sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 250*time.Millisecond)
 }
 
-// TestNewSQLiteStoreCountsOnlyTheFinalQuery is A6 (#891, spec §6.4, §12):
-// three _txlock fields at urlmaxqueryparams=3 become one timeout and one
-// _txlock=immediate, two fields, so the open is accepted. On a replacement
-// connection a normal read-write BeginTx then takes the write lock at once:
-// a separate writer is refused before the transaction writes anything.
-// Mutations: count the original fields; check the query after adding the
-// timeout but before collapsing _txlock.
-func TestNewSQLiteStoreCountsOnlyTheFinalQuery(t *testing.T) {
+// TestDSNCountsOnlyTheFinalQuery is A6 (#891, spec §6.4, §12): three _txlock
+// fields at urlmaxqueryparams=3 become one timeout and one _txlock=immediate,
+// two fields, so the open is accepted and the DSN the store opened carries
+// one _txlock. On a replacement connection a normal read-write BeginTx then
+// takes the write lock at once: a separate writer is refused before the
+// transaction writes anything. Mutations: count the original fields; check
+// the query after adding the timeout but before collapsing _txlock.
+func TestDSNCountsOnlyTheFinalQuery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.db")
+	seedMarkerDB(t, path, "x")
 	input := fileURI(t, path, "_txlock=deferred&_txlock=deferred&_txlock=exclusive")
 	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
-	target, err := sqlitedsn.ResolveTarget(input, readWriteOptions)
-	if err != nil {
-		t.Fatalf("ResolveTarget: %v", err)
-	}
-	if n := strings.Count(target.DSN, "_txlock="); n != 1 || !strings.HasSuffix(target.DSN, "&_txlock=immediate") {
-		t.Errorf("DSN %q: want exactly one _txlock, immediate", target.DSN)
-	}
 	store, err := NewSQLiteStore(input)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	if n := strings.Count(store.dsn, "_txlock="); n != 1 || !strings.HasSuffix(store.dsn, "&_txlock=immediate") {
+		t.Errorf("opened DSN %q: want exactly one _txlock, immediate", store.dsn)
+	}
+	if m := markerOf(t, store.db); m != "x" {
+		t.Errorf("marker = %q, want x", m)
+	}
 	store.db.SetMaxIdleConns(0) // BeginTx runs on a new connection
 	tx, err := store.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	other, err := sql.Open("sqlite", path)
+	other, err := sql.Open("sqlite", fileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,22 +383,20 @@ func TestNewSQLiteStoreCountsOnlyTheFinalQuery(t *testing.T) {
 	}
 }
 
-// TestNewSQLiteStoreCreatingDirQueryLimit is A7's RAG boundary (#891, spec
-// §6.4, §12, g P2-3): RAG adds two fields (the timeout and _txlock), so at
+// TestDSNCreatingDirQueryLimit is A7's RAG boundary (#891, spec §6.4, §12,
+// g P2-3): RAG adds two fields (the timeout and _txlock), so at
 // urlmaxqueryparams=2 a plain path and a file: URI, each under a missing
 // parent, are refused with the limit reason and the parent stays absent; at
-// 3 both open and the parent is created.
-func TestNewSQLiteStoreCreatingDirQueryLimit(t *testing.T) {
+// 3 both open, and a marker written through the store reads back from the
+// expected file.
+func TestDSNCreatingDirQueryLimit(t *testing.T) {
 	root := t.TempDir()
-	cases := func(limit string) map[string]string { // input -> its parent
-		plain, uri := filepath.Join(root, "plain"+limit), filepath.Join(root, "uri"+limit)
-		return map[string]string{
-			filepath.Join(plain, "x.db"):               plain,
-			fileURI(t, filepath.Join(uri, "x.db"), ""): uri,
-		}
+	cases := func(limit string) map[string]string { // input -> its expected file
+		plain, uri := filepath.Join(root, "plain"+limit, "x.db"), filepath.Join(root, "uri"+limit, "x.db")
+		return map[string]string{plain: plain, fileURI(t, uri, ""): uri}
 	}
 	t.Setenv("GODEBUG", "urlmaxqueryparams=2")
-	for input, parent := range cases("2") {
+	for input, file := range cases("2") {
 		store, err := NewSQLiteStoreCreatingDir(input)
 		if err == nil {
 			_ = store.Close()
@@ -294,20 +406,21 @@ func TestNewSQLiteStoreCreatingDirQueryLimit(t *testing.T) {
 		if !strings.Contains(err.Error(), "final query") {
 			t.Errorf("NewSQLiteStoreCreatingDir(%q) at limit 2: %v; want the final-query limit reason", input, err)
 		}
-		if _, err := os.Lstat(parent); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(filepath.Dir(file)); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("after the refusal of %q, its parent: %v; want it absent", input, err)
 		}
 	}
 	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
-	for input, parent := range cases("3") {
+	for input, file := range cases("3") {
 		store, err := NewSQLiteStoreCreatingDir(input)
 		if err != nil {
 			t.Errorf("NewSQLiteStoreCreatingDir(%q) at limit 3: %v", input, err)
 			continue
 		}
+		writeMarker(t, store.db, "limit3")
 		_ = store.Close()
-		if _, err := os.Stat(filepath.Join(parent, "x.db")); err != nil {
-			t.Errorf("after opening %q: %v; want the database in the created parent", input, err)
+		if m := markerAt(t, file); m != "limit3" {
+			t.Errorf("marker at %q after opening %q = %q, want limit3", file, input, m)
 		}
 	}
 }
@@ -319,6 +432,7 @@ func TestNewSQLiteStoreCreatingDirQueryLimit(t *testing.T) {
 // the walked Disk, and nothing is created. Red on develop, where SQLite's own
 // open failure wrapped no os.ErrNotExist.
 func TestOpenSQLiteStoreReadOnlySnapshotMissing(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	t.Chdir(dir)
 	store, err := OpenSQLiteStoreReadOnly("missing.db")
@@ -345,6 +459,7 @@ func TestOpenSQLiteStoreReadOnlySnapshotMissing(t *testing.T) {
 // Mutation: classify before the policy's edits (a URI naming no file, which
 // Snapshot refuses).
 func TestOpenSQLiteStoreReadOnlyClassifiesAfterForcingMode(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	seedMarkerDB(t, filepath.Join(dir, "x.db"), "x")
 	t.Chdir(dir)
@@ -366,6 +481,7 @@ func TestOpenSQLiteStoreReadOnlyClassifiesAfterForcingMode(t *testing.T) {
 // without reading its schema; the ping's SELECT 1 reads it and refuses.
 // Mutation: drop the ping.
 func TestOpenSQLiteStoreReadOnlyRefusesANonDatabaseFile(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	path := filepath.Join(t.TempDir(), "garbage.db")
 	if err := os.WriteFile(path, []byte("MARKBODY is not a database at all, not even close"), 0o600); err != nil {
 		t.Fatal(err)
@@ -388,6 +504,7 @@ func TestOpenSQLiteStoreReadOnlyRefusesANonDatabaseFile(t *testing.T) {
 // unchanged Target opens. Mutation: drop CheckMainFile from the read-only
 // open.
 func TestOpenReadOnlyTargetChecksMainFile(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")
 	seedMarkerDB(t, a, "a")
@@ -423,6 +540,7 @@ func TestOpenReadOnlyTargetChecksMainFile(t *testing.T) {
 // wrapped with no store; with a missing file it still sees the walked Disk,
 // and when it returns nil the opener refuses with os.ErrNotExist.
 func TestOpenSQLiteStoreReadOnlyCheckedCheck(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := physicalDir(t, t.TempDir())
 	path := filepath.Join(dir, "x.db")
 	seedMarkerDB(t, path, "x")

@@ -78,12 +78,13 @@ func TestNewSQLiteStoreCreatingDirWindowsUTF8(t *testing.T) {
 // fixtures. (1) Beside a seeded x.db: the control opens the raw spelling with
 // SQLite, bypassing the resolver, and must not read x.db's marker; then the
 // constructor refuses with the resolver's reason. (2) Under a missing parent:
-// the constructor refuses and the parent stays missing. file:/C:/…/x.db and
-// the plain x.db/ open the seeded file. Natively it also confirms each
-// GetFullPathNameW result the spec derives from source, that the rendered
-// spelling leads back to Disk, and that SQLite reports exactly Disk as its
-// main file. Mutation: Clean the URI's native full path (the "/..%20" case
-// then opens x.db).
+// the constructor refuses and the parent stays missing. Both URI spellings,
+// file:///C:/… and the single-slash file:/C:/…, escaped, get the URI rows;
+// they, and the plain x.db/, open the seeded file. Natively it also confirms
+// each GetFullPathNameW result the spec derives from source, that the DSN the
+// store passed to sql.Open leads back to Disk, and that SQLite reports
+// exactly Disk as its main file. Mutation: Clean the URI's native full path
+// (the "/..%20" case then opens x.db).
 func TestNewSQLiteStoreCreatingDirWindowsFullPath(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := physicalDir(t, t.TempDir())
@@ -107,12 +108,21 @@ func TestNewSQLiteStoreCreatingDirWindowsFullPath(t *testing.T) {
 	uri := fileURI(t, disk, "")
 	missing := filepath.Join(dir, "missing")
 	missingURI := fileURI(t, filepath.Join(missing, "x.db"), "")
-	for _, tc := range []struct{ seeded, underMissing, reason string }{
-		{uri + "%20/", missingURI + "%20/", "ends in a separator"},
-		{uri + "/..%20", missingURI + "/..%20", "ends in a separator"},
-		{uri + "/", missingURI + "/", "ends in a separator"},
+	// singleSlash respells file:///C:/… as file:/C:/…, keeping its escapes.
+	singleSlash := func(u string) string { return "file:/" + strings.TrimPrefix(u, "file:///") }
+	single, missingSingle := singleSlash(uri), singleSlash(missingURI)
+	if !strings.HasPrefix(single, "file:/") || strings.HasPrefix(single, "file://") {
+		t.Fatalf("single-slash spelling %q from %q", single, uri)
+	}
+	cases := []struct{ seeded, underMissing, reason string }{
 		{"x.db /", `missing\x.db /`, "SQLite would read the rendered path"},
-	} {
+	}
+	for _, sp := range [][2]string{{uri, missingURI}, {single, missingSingle}} {
+		for _, suffix := range []string{"%20/", "/..%20", "/"} {
+			cases = append(cases, struct{ seeded, underMissing, reason string }{sp[0] + suffix, sp[1] + suffix, "ends in a separator"})
+		}
+	}
+	for _, tc := range cases {
 		if m, err := rawMarker(tc.seeded); err == nil && m == "x" {
 			t.Errorf("control: SQLite itself opens the seeded x.db for %q; the case cannot tell a refusal from an open", tc.seeded)
 		}
@@ -129,7 +139,7 @@ func TestNewSQLiteStoreCreatingDirWindowsFullPath(t *testing.T) {
 		t.Errorf("seeded x.db after the refusals: %q, %v; want marker x", m, err)
 	}
 
-	for _, input := range []string{uri, "x.db/"} {
+	for _, input := range []string{uri, single, "x.db/"} {
 		target, err := sqlitedsn.ResolveTarget(input, readWriteOptions)
 		if err != nil {
 			t.Fatalf("ResolveTarget(%q): %v", input, err)
@@ -137,18 +147,18 @@ func TestNewSQLiteStoreCreatingDirWindowsFullPath(t *testing.T) {
 		if target.Disk != disk {
 			t.Errorf("ResolveTarget(%q).Disk = %q, want %q", input, target.Disk, disk)
 		}
-		u, err := url.Parse(target.DSN)
+		store, err := NewSQLiteStoreCreatingDir(input)
+		if err != nil {
+			t.Fatalf("NewSQLiteStoreCreatingDir(%q): %v", input, err)
+		}
+		u, err := url.Parse(store.dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
 		// SQLite drops the "/" before the drive letter, then calls
 		// GetFullPathNameW on the DSN's decoded filename.
 		if back, err := syscall.FullPath(strings.TrimPrefix(u.Path, "/")); err != nil || back != disk {
-			t.Errorf("the rendered %q leads to %q, %v; want %q", u.Path, back, err, disk)
-		}
-		store, err := NewSQLiteStoreCreatingDir(input)
-		if err != nil {
-			t.Fatalf("NewSQLiteStoreCreatingDir(%q): %v", input, err)
+			t.Errorf("the opened DSN's %q leads to %q, %v; want %q", u.Path, back, err, disk)
 		}
 		var file string
 		if err := store.db.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&file); err != nil || file != disk {
