@@ -307,8 +307,9 @@ func (r *Runtime) secureThreadStore(store *threadStore) {
 
 // CompressionWarning is the warning Options.OnWarning receives when a saved
 // turn's conversation could not be compressed, or its compressed form could
-// not be saved. The turn itself stays saved. Error and Unwrap are Err's, so
-// the warning's text and its errors.Is and errors.As results are Err's.
+// not be saved. The turn itself stays saved. Error returns Err's text, the
+// warning's text before this type existed. Unwrap returns Err itself, so every
+// errors.Is and errors.As match the warning had through Err still holds.
 type CompressionWarning struct {
 	// Err is the cause, wrapped with the thread it concerns.
 	Err error
@@ -324,8 +325,8 @@ func (w *CompressionWarning) Error() string { return w.Err.Error() }
 func (w *CompressionWarning) Unwrap() error { return w.Err }
 
 // SessionHardeningWarning is the warning Options.OnWarning receives when the
-// session database files could not be restricted to their owner. Error and
-// Unwrap are Err's, as for CompressionWarning.
+// session database files could not be restricted to their owner. Error returns
+// Err's text and Unwrap returns Err, as for CompressionWarning.
 type SessionHardeningWarning struct {
 	// Err is the cause.
 	Err error

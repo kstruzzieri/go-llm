@@ -236,8 +236,9 @@ call did not match the check's rules, or the check request failed before it
 settled anything. A check with no recorded reason keeps `The tool-call check
 was inconclusive.` While the check's cooldown holds (24 hours, or 5 minutes
 after a failed request), the entry also says when it ends, in local time, with
-the date when that is not today; golem does not check that model again by itself
-before then:
+the date when that is not today. Golem skips its own check of that model while
+it can read a matching attempt whose cooldown holds; an attempt the store could
+not save, or a changed model, can be checked again sooner:
 
 ```
 1  lc/a (primary) is not confirmed to call tools
