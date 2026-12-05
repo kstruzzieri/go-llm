@@ -12299,7 +12299,7 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
   +	}
   ```
 
-- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestSeatbeltPostRunLocks/hidden-bare/acl-search-only-0000` (`seatbelt_postrun_acceptance_darwin_test.go:1220: hid/HEAD not held as inode 551589823; notes ["WARNING: could not check hid for new git metadata (permission denied); do not run git in it or below it until you have checked it"]`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
+- Baseline: PASS (every owner run of the #885 mutation set exited 0 before the first mutant: 54 runs, 208 passing tests). Mutant: FAIL `TestSeatbeltPostRunLocks/hidden-bare/acl-search-only-0000` (`seatbelt_postrun_acceptance_darwin_test.go:1220: hid/HEAD not held as inode <ino>; notes ["WARNING: could not check hid for new git metadata (permission denied); do not run git in it or below it until you have checked it"]`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed all 54 owner runs again after the last mutant.
 - Kind: guard
 
 ## M-459 — The entry's own grant comes before the parent's

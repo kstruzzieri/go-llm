@@ -568,8 +568,11 @@ func TestDarwinAdministrativeRoot(t *testing.T) {
 				newRootStringView = old
 				// The root's config, linked into sub2's slot, is no move: the
 				// root's own name may have hidden where it still is.
+				// worktrees/v is new and, like w, both a git dir under the
+				// root's name and a layout of its own: the layout is held.
 				runIn(t, root, "rm sub2/.git/config && ln config sub2/.git/config && "+
-					"mkdir -p sub/.git/hooks && echo '[x]' > config.new && mv config.new config")
+					"mkdir -p sub/.git/hooks && echo '[x]' > config.new && mv config.new config && "+
+					"mkdir -p worktrees/v && "+validHEADBody+" > worktrees/v/HEAD && echo ../.. > worktrees/v/commondir")
 				pin, err := pinWorkspace(root)
 				if err != nil {
 					t.Fatal(err)
@@ -621,7 +624,7 @@ func TestDarwinAdministrativeRoot(t *testing.T) {
 						t.Errorf("baseline %s was moved or replaced (%v); notes %q", h, err, notes)
 					}
 				}
-				for _, p := range []string{"sub/.git", "sub2/.git/config"} {
+				for _, p := range []string{"sub/.git", "sub2/.git/config", "worktrees/v/HEAD"} {
 					if _, err := os.Lstat(filepath.Join(root, p)); !errors.Is(err, os.ErrNotExist) {
 						t.Errorf("the independently recognized %s was not held (%v); notes %q", p, err, notes)
 					}

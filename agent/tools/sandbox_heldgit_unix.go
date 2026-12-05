@@ -119,6 +119,22 @@ func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, un
 		if before.adminUnknown != "" && after.adminUnknown == "" && unchecked != nil {
 			unchecked(after.root, before.adminUnknown) // the after-walk reports its own
 		}
+		// A path that is also a repository layout on its own drops only the
+		// uncertain role and is compared as that layout.
+		for _, w := range []struct {
+			l     sandboxGitLayout
+			admin map[string]bool
+			kinds map[string]heldKind
+		}{{before, beforeAdmin, beforeKinds}, {after, afterAdmin, afterKinds}} {
+			for _, p := range slices.Concat(w.l.repoLayouts, w.l.innerLayouts) {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if w.admin[p] {
+					w.admin[p], w.kinds[p] = false, heldRepoLayout
+				}
+			}
+		}
 	}
 	// An unknown slot also prevents a comparison of anything it encloses.
 	reportUnknown := func(p string) bool {

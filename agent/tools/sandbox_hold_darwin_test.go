@@ -1259,6 +1259,31 @@ func TestDarwinGrantEligibility(t *testing.T) {
 			t.Errorf("warnings %q, want one for den/HEAD naming %q", w, errAccessNotOwned.Error())
 		}
 	})
+	t.Run("source-system-lock", func(t *testing.T) {
+		// The entry carries a system lock no change can get past (§7.3: by
+		// schg, nothing changed): neither object is lifted or given an
+		// entry, though the parent alone would have qualified.
+		l := newLockedRun(t, bareRepo("den")+` && chmod +a "$(id -un) deny delete" den/HEAD && chmod 0555 den && chflags uchg den`)
+		den, src := l.path("den"), l.path("den/HEAD")
+		notes, r := l.check(t, func(r *opRecorder) {
+			r.rewrite = func(o fdOp) {
+				if st, ok := o.out.(*unix.Stat_t); ok && o.phase == "hold" &&
+					(o.op == "fstat" && o.at == src || o.op == "fstatat" && o.at == den && o.name == "HEAD") {
+					st.Flags |= unix.SF_IMMUTABLE
+				}
+			}
+		})
+		if rn := renamesAt(r, den, "HEAD"); len(rn) != 1 || !deniedRename(rn[0].err) {
+			t.Errorf("renames in den %+v, want the ordinary one, refused", rn)
+		}
+		if acl, flags := holdWrites(r, l.root); acl+flags != 0 {
+			t.Errorf("%d setters and %d flag changes, want none", acl, flags)
+		}
+		if w := warnings(notes); len(w) != 1 || !strings.HasPrefix(w[0], "WARNING: could not set aside new git metadata at den/HEAD (") ||
+			!strings.Contains(w[0], errHoldSystemLock.Error()) {
+			t.Errorf("warnings %q, want one for den/HEAD naming %q", w, errHoldSystemLock.Error())
+		}
+	})
 }
 
 // TestDarwinRenameLimit: with ownerAccessLimit lowered to 2, an object
@@ -2438,6 +2463,37 @@ func TestDarwinRestoreReadback(t *testing.T) {
 			unwound(t, b)
 			if now := fdCount(t); now != open {
 				t.Errorf("%d descriptors open after the unwind, %d before", now, open)
+			}
+		})
+		runDirect(t, "unwind-in-parent-restore-always", func(t *testing.T) {
+			// Two grants are out, the entry's and then the parent's, and every
+			// restore of the parent panics: the entry's grant is still taken
+			// back and read back.
+			b := newBare(t, `chmod +a "$(id -un) deny delete" bare/HEAD && chmod 0555 bare`)
+			old, hit := holdPrepareACL, 0
+			holdPrepareACL = func(a rawACL) (*preparedACL, error) {
+				if len(a) == 0 { // the parent's saved list: it had none
+					hit++
+					panic("unwind")
+				}
+				return old(a)
+			}
+			t.Cleanup(func() { holdPrepareACL = old })
+			r := unwound(t, b)
+			if hit == 0 {
+				t.Fatal("fixture: the parent's restore was never prepared")
+			}
+			acl := 0 // by identity: the entry is renamed between its two setters
+			for _, o := range r.ops {
+				if o.op == "setACL" && o.err == nil && o.ino == b.hSaved.ino {
+					acl++
+				}
+			}
+			if acl != 2 {
+				t.Errorf("bare/HEAD: %d setters, want its entry set and taken back", acl)
+			}
+			if got := stateFD(t, b.hfd); !got.same(b.hSaved) {
+				t.Errorf("bare/HEAD after %+v, want %+v", got, b.hSaved)
 			}
 		})
 		runDirect(t, "unwind-in-open", func(t *testing.T) {

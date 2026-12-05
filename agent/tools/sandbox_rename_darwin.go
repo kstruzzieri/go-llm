@@ -521,6 +521,11 @@ func (j *renameJournal) escalate(op func(exclusiveRename) (string, error), refus
 	if err := j.open(); err != nil {
 		return fail(err)
 	}
+	// A system lock on either object holds against every step (§7.3): no
+	// lift and no grant is tried.
+	if (j.src.seen|j.parent.seen)&systemLocks != 0 {
+		return fail(errHoldSystemLock)
+	}
 	// 1. The user locks seen at open, lifted around each attempt from here
 	// on.
 	var locked []*renameObject
@@ -879,23 +884,38 @@ func (j *renameJournal) grant(o *renameObject, rights uint32) error {
 }
 
 // rollback undoes the rename's grants, newest first, and reads back every
-// changed object; it runs once however the rename ended.
+// changed object; it runs once however the rename ended. A restore that
+// panics stays owed, for the unwinding call to try again, and leaves the
+// others to run; the first panic is raised again once all have run.
 func (j *renameJournal) rollback() {
-	for i := len(j.grants) - 1; i >= 0; i-- {
-		o := j.grants[i]
-		o.done = true
+	var raised any
+	undo := func(o *renameObject) (ran bool) {
+		defer func() {
+			if v := recover(); v != nil && raised == nil {
+				raised = v
+			}
+		}()
 		if err := j.a.restoreRename(o); err != nil {
 			o.fail(err)
 		}
+		return true
 	}
-	j.grants = nil
+	var owed []*renameObject
+	for i := len(j.grants) - 1; i >= 0; i-- {
+		o := j.grants[i]
+		o.done = true
+		if !undo(o) {
+			owed = append([]*renameObject{o}, owed...)
+		}
+	}
+	j.grants = owed
 	for _, o := range []*renameObject{&j.parent, &j.src} {
 		if o.changed && !o.done {
-			o.done = true
-			if err := j.a.restoreRename(o); err != nil {
-				o.fail(err)
-			}
+			o.done = undo(o)
 		}
+	}
+	if raised != nil {
+		panic(raised)
 	}
 }
 
