@@ -967,8 +967,9 @@ func TestDBFlagValueNeverPrinted(t *testing.T) {
 	if err := os.Mkdir(folder, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// A URI path starts with a slash on every OS (/C:/... on Windows).
-	uriPath := func(p string) string { return "/" + strings.TrimPrefix(filepath.ToSlash(p), "/") }
+	// A URI path starts with a slash on every OS (/C:/... on Windows), its
+	// bytes escaped.
+	uriPath := func(p string) string { return strings.TrimPrefix(golemFileURI(p), "file:") }
 	uri := "file:" + uriPath(folder)
 	for _, tc := range []struct {
 		name, flag, value, entry string

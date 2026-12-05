@@ -185,6 +185,12 @@ func normalizeFeedbackPath(root, name string) (string, bool) {
 // resolution, the refusal of an input naming no file, then the workspace
 // check on that file.
 func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB string, getenv func(string) string, warn func(string), open func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error)) (*feedbackService, storeIssue) {
+	return openConfiguredFeedbackWith(ctx, enabled, root, explicitDB, getenv, warn, open, sqlitedsn.ResolveTarget)
+}
+
+// openConfiguredFeedbackWith is openConfiguredFeedback with its one
+// resolution passed in, so a test can change the filesystem around it.
+func openConfiguredFeedbackWith(ctx context.Context, enabled bool, root, explicitDB string, getenv func(string) string, warn func(string), open func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error), resolve func(string, sqlitedsn.Options) (sqlitedsn.Target, error)) (*feedbackService, storeIssue) {
 	if !enabled {
 		return nil, storeIssue{}
 	}
@@ -202,7 +208,7 @@ func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB 
 	// string looks outside it (#648), and a data folder retargeted after the
 	// default path's validation would reach the writer unchecked. The DSN
 	// keeps the URI options and gives every connection a 1s busy_timeout.
-	target, err := sqlitedsn.ResolveTarget(dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: time.Second})
+	target, err := resolve(dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: time.Second})
 	if err == nil && target.Disk == "" {
 		// An in-memory database: the weight reader opens Disk.
 		err = errors.New("names no database file; the feedback store needs one")

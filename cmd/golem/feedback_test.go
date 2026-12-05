@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1730,8 +1729,11 @@ func TestOpenFeedbackServiceReadsSchemaThroughUncheckpointedWAL(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
 	openDB := func(query string) *sql.DB {
 		t.Helper()
-		u := url.URL{Scheme: "file", Path: dbPath, RawQuery: query}
-		db, err := sql.Open("sqlite", u.String())
+		dsn := golemFileURI(dbPath)
+		if query != "" {
+			dsn += "?" + query
+		}
+		db, err := sql.Open("sqlite", dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
