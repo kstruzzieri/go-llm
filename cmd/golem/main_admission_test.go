@@ -151,8 +151,9 @@ func TestRunConfiglessGroundingDegradesWithoutPanic(t *testing.T) {
 	if !errors.Is(err, errStop) {
 		t.Fatalf("configless run error = %v, want test stop after startup", err)
 	}
-	if got := readRunTestFile(t, stderr); !strings.Contains(got, groundingNoRetrieveWarning) {
-		t.Errorf("configless run stderr missing %q:\n%s", groundingNoRetrieveWarning, got)
+	const want = "-grounding had no effect: retrieval is off" // #857 C10, now a problem
+	if got := readRunTestFile(t, stderr); !strings.Contains(got, want) {
+		t.Errorf("configless run stderr missing %q:\n%s", want, got)
 	}
 }
 

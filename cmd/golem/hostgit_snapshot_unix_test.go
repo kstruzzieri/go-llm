@@ -229,19 +229,14 @@ func TestStartupWarnsOnceForRefusedGitLayout(t *testing.T) {
 	if !errors.Is(err, stop) {
 		t.Fatalf("run() err = %v, want the hook's stop", err)
 	}
-	var lines []string
-	for _, f := range []*os.File{stdout, stderr} {
-		for _, l := range strings.Split(readRunTestFile(t, f), "\n") {
-			if strings.Contains(l, "git context disabled:") {
-				lines = append(lines, l)
-			}
-		}
+	// #857 B14: one problem naming the git step, never git's own text.
+	out := readRunTestFile(t, stdout) + readRunTestFile(t, stderr)
+	if n := strings.Count(flat(out), "git context is off: git status failed"); n != 1 ||
+		strings.Contains(out, "git context disabled") || strings.Contains(out, "safe.bareRepository") {
+		t.Fatalf("want exactly one git status problem and no git text:\n%s", out)
 	}
-	if len(lines) != 1 || !strings.Contains(lines[0], "safe.bareRepository") {
-		t.Fatalf("warning lines = %q, want exactly one naming safe.bareRepository", lines)
-	}
-	if strings.ContainsRune(lines[0], 0x1b) {
-		t.Fatalf("raw ESC in startup warning: %q", lines[0])
+	if strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("raw ESC in startup output: %q", out)
 	}
 	if system != "" {
 		t.Fatalf("git block injected despite refusal: %q", system)
@@ -268,19 +263,12 @@ func TestStartupWarningSanitizesStartError(t *testing.T) {
 	if !errors.Is(err, stop) {
 		t.Fatalf("run err = %v", err)
 	}
-	var lines []string
-	for _, f := range []*os.File{stdout, stderr} {
-		for _, l := range strings.Split(readRunTestFile(t, f), "\n") {
-			if strings.Contains(l, "git context disabled:") {
-				lines = append(lines, l)
-			}
-		}
+	out := readRunTestFile(t, stdout) + readRunTestFile(t, stderr)
+	if n := strings.Count(flat(out), "git context is off: git status failed"); n != 1 || strings.Contains(out, "git context disabled") {
+		t.Fatalf("want one git status problem:\n%s", out)
 	}
-	if len(lines) != 1 {
-		t.Fatalf("want one warning, got %q", lines)
-	}
-	if strings.ContainsRune(lines[0], 0x1b) {
-		t.Fatalf("raw ESC in startup warning: %q", lines[0])
+	if strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("raw ESC in startup output: %q", out)
 	}
 }
 

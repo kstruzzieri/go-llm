@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -295,10 +296,9 @@ func TestRecipeListingReloadAndSnapshot(t *testing.T) {
 	r := reviewRecipe()
 	writeRecipe(t, dir, "review.recipe.json", r)
 	sess := &replSession{commandsDir: dir}
-	var startup strings.Builder
-	loadRecipes(&startup, sess)
-	if startup.Len() != 0 {
-		t.Fatal(startup.String())
+	loadRecipes(sess)
+	if sess.collisions != nil || sess.recipeIssues != nil {
+		t.Fatalf("problems: %+v %+v", sess.collisions, sess.recipeIssues)
 	}
 	entry := "  /review <target> [focus] - Review a change for actionable defects.\n"
 	if got := slash(t, sess, "/recipes"); got != "recipes: "+dir+"\n"+entry {
@@ -560,13 +560,26 @@ func TestRecipeStartupDirectory(t *testing.T) {
 					recipeLines = append(recipeLines, line)
 				}
 			}
-			bad := kind == "unavailable" || kind == "unreadable" || kind == "file"
-			if bad {
-				if len(recipeLines) != 1 || !strings.HasPrefix(recipeLines[0], "recipes: directory unavailable") {
-					t.Fatal(recipeLines)
-				}
-			} else if len(recipeLines) != 0 {
+			// #857 B16, B17: an unavailable or unreadable folder is a counted
+			// problem, never a "recipes:" line.
+			if len(recipeLines) != 0 {
 				t.Fatal(recipeLines)
+			}
+			var want []recipeIssueKind
+			switch kind {
+			case "unavailable":
+				want = []recipeIssueKind{recipeNoLocation}
+			case "unreadable", "file":
+				want = []recipeIssueKind{recipeFolderUnreadable}
+			}
+			var got []recipeIssueKind
+			if sess != nil {
+				for _, r := range sess.recipeIssues {
+					got = append(got, r.kind)
+				}
+			}
+			if !slices.Equal(got, want) || strings.Contains(attentionOf(diag), "recipes are off") != (want != nil) {
+				t.Fatalf("problems %v, want %v:\n%s", got, want, diag)
 			}
 			count := 0
 			if kind == "valid" {
@@ -718,10 +731,9 @@ func TestRecipeDiscoveryNeverProbesHints(t *testing.T) {
 		r.Name = "usecase"
 		r.ModelHint = &recipe.ModelHint{UseCase: "notconfigured"}
 		writeRecipe(t, sess.commandsDir, "usecase.recipe.json", r)
-		var out strings.Builder
-		loadRecipes(&out, sess)
-		if len(sess.recipes) != 3 || out.Len() != 0 || fx.primary.requests()+fx.alt.requests() != before {
-			t.Fatalf("discovery effects: %s", out.String())
+		loadRecipes(sess)
+		if len(sess.recipes) != 3 || sess.recipeIssues != nil || fx.primary.requests()+fx.alt.requests() != before {
+			t.Fatalf("discovery effects: %+v", sess.recipeIssues)
 		}
 		if got := slash(t, sess, "/recipes"); strings.Contains(got, "unavailable") || strings.Contains(got, "fallback") {
 			t.Fatal(got)
@@ -730,9 +742,9 @@ func TestRecipeDiscoveryNeverProbesHints(t *testing.T) {
 }
 
 // R12-6: startup returns every reserved-name recipe as a collision, a
-// duplicated reserved name included, and prints the other diagnostics as
-// today; /recipes reload still prints today's diagnostic for every problem
-// candidate.
+// duplicated reserved name included, and every other problem as a recipe
+// issue (#857 B18), printing nothing; /recipes reload still prints today's
+// diagnostic for every problem candidate.
 func TestLoadRecipesSplitsReservedCollisions(t *testing.T) {
 	dir := t.TempDir()
 	r := reviewRecipe()
@@ -746,8 +758,8 @@ func TestLoadRecipesSplitsReservedCollisions(t *testing.T) {
 	writeRecipe(t, dir, "d1.recipe.json", r)
 	writeRecipe(t, dir, "d2.recipe.json", r)
 	sess := &replSession{commandsDir: dir}
-	var startup strings.Builder
-	got := loadRecipes(&startup, sess)
+	loadRecipes(sess)
+	got := sess.collisions
 	want := []recipeCollision{
 		{"help", filepath.Join(dir, "h1.recipe.json")},
 		{"help", filepath.Join(dir, "h2.recipe.json")},
@@ -756,8 +768,9 @@ func TestLoadRecipesSplitsReservedCollisions(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("collisions = %+v, want %+v", got, want)
 	}
-	if want := "recipes: \"d1.recipe.json\": /dupe has duplicate recipe names\nrecipes: \"d2.recipe.json\": /dupe has duplicate recipe names\n"; startup.String() != want {
-		t.Errorf("startup diagnostics =\n%s\nwant\n%s", startup.String(), want)
+	if want := []recipeIssue{{kind: recipeDuplicate, path: filepath.Join(dir, "d1.recipe.json"), name: "dupe"},
+		{kind: recipeDuplicate, path: filepath.Join(dir, "d2.recipe.json"), name: "dupe"}}; !reflect.DeepEqual(sess.recipeIssues, want) {
+		t.Errorf("startup problems = %+v, want %+v", sess.recipeIssues, want)
 	}
 	if names := catalogNames(sess.recipes); !reflect.DeepEqual(names, []string{"review"}) {
 		t.Errorf("catalog = %v", names)

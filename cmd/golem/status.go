@@ -56,7 +56,7 @@ func handleStatus(out io.Writer, sess *replSession) {
 // input ceiling (a safe fallback is a problem instead), last routed model
 // and permissions. Never the start details.
 func statusDetails(sess *replSession, v *startupView) []string {
-	d := slices.Concat(v.fixedDetails, liveDetails(sess, false))
+	d := slices.Concat(v.fixed(sess.selection.checkOutcomes), liveDetails(sess, false))
 	if sess.session != nil {
 		d = append(d, "session: "+displayField(sess.session.id))
 	} else {
@@ -140,7 +140,7 @@ func statusAttention(style consoleStyle, sess *replSession, v *startupView) stri
 		}.problem(rf)
 		ceiling = &e
 	}
-	block := renderNeedsAttention(style, v.attentionOrder(rf, ceiling, sel.checkOutcomes, sess.collisions), true, "")
+	block := renderNeedsAttention(style, v.attentionOrder(rf, ceiling, sel.checkOutcomes, sess.collisions, sess.recipeIssues), true, "")
 	if block == "" {
 		return ""
 	}

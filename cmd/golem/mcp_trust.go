@@ -8,6 +8,8 @@ import (
 	"io"
 	"strings"
 
+	"github.com/kstruzzieri/go-llm/internal/datadir"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/mcpclient"
 )
 
@@ -19,9 +21,41 @@ const mcpPinStoreHint = "check -root and the user data directory (golem/mcp-pins
 func openMCPPins(root string) (*mcpclient.PinStore, error) {
 	pins, err := mcpclient.NewPinStore(root)
 	if err != nil {
-		return nil, errors.New("mcp: pin store unavailable; " + mcpPinStoreHint)
+		return nil, &pinStoreError{cause: err}
 	}
 	return pins, nil
+}
+
+// pinStoreError is a pin store that could not open. Its text names no path
+// and it unwraps to nothing, so the cause stays redacted; it matches only the
+// data-directory sentinels its cause matches.
+type pinStoreError struct{ cause error }
+
+func (e *pinStoreError) Error() string { return "mcp: pin store unavailable; " + mcpPinStoreHint }
+
+func (e *pinStoreError) Is(target error) bool {
+	return (target == datadir.ErrNoDataDir || target == pathguard.ErrInsideRoot) && errors.Is(e.cause, target)
+}
+
+// pinUnavailableError is one alias blocked by the pin store: today's text,
+// and both the admission refusal and the store failure in its chain.
+type pinUnavailableError struct {
+	refusal *mcpclient.AdmissionError
+	store   *pinStoreError
+}
+
+func (e *pinUnavailableError) Error() string { return e.refusal.Error() + "; " + mcpPinStoreHint }
+func (e *pinUnavailableError) Unwrap() []error {
+	return []error{e.refusal, e.store}
+}
+
+// asPinStoreError is err as the store failure a pinUnavailableError carries,
+// wrapped when it is not one already, so Unwrap never yields a typed nil.
+func asPinStoreError(err error) *pinStoreError {
+	if ps, ok := err.(*pinStoreError); ok && ps != nil {
+		return ps
+	}
+	return &pinStoreError{cause: err}
 }
 
 func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -111,9 +145,10 @@ func connectMCP(ctx context.Context, root string, servers []mcpclient.Server, re
 	}
 	pins, err := openMCPPins(root)
 	if err != nil {
+		store := asPinStoreError(err)
 		failures := make([]error, 0, len(servers))
 		for _, server := range servers {
-			failures = append(failures, fmt.Errorf("%w; %s", &mcpclient.AdmissionError{Alias: server.Alias, Reason: "pin_unavailable"}, mcpPinStoreHint))
+			failures = append(failures, &pinUnavailableError{refusal: &mcpclient.AdmissionError{Alias: server.Alias, Reason: "pin_unavailable"}, store: store})
 		}
 		return nil, failures, nil
 	}

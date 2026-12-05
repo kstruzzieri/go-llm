@@ -238,6 +238,11 @@ func TestConnectOverlapsDialsBoundsAndOrders(t *testing.T) {
 		if w.Error() != want {
 			t.Fatalf("warns[%d] = %q, want %q (config order violated)", i, w.Error(), want)
 		}
+		var tn *TruncationNotice
+		var fp *FirstPinNotice
+		if !errors.As(w, &tn) || !errors.As(d.warns[2*i+1], &fp) {
+			t.Fatalf("notice types %T, %T, want *TruncationNotice, *FirstPinNotice", w, d.warns[2*i+1])
+		}
 	}
 }
 

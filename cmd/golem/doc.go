@@ -20,8 +20,17 @@
 // golem section to stderr (workspace, primary model, where commands run,
 // profile), then, when something needs action, a numbered needs-attention list
 // whose entries each carry a Fix: line, then a hint that /status redraws the
-// view from current state. Some startup warnings, such as failure to open
-// an explicit -rag-db, still print outside the count.
+// view from current state. The list covers ignored flags (naming only the
+// flags passed), local stores that could not open (one entry per file and
+// repair; a missing data directory, or one inside the workspace, is one entry
+// naming every feature that is off), a -base-url or GO_LLM_BASE_URL that did
+// not apply, a model no local openai-compat server served, providers that
+// could not be set up or whose model list failed (unless a model-chain entry
+// already reports it), retrieval, -grounding and -progressive problems (an
+// explicit -rag-db that does not open included), git context, post-write
+// verification, recipes, and MCP servers the REPL did not attach. A headless
+// run's repairs say "then run again" where the REPL's say "then restart
+// golem". An MCP first pin prints one line when it happens.
 // A headless run prints no golem section and no hint:
 // a "commands:" line when commands or a verifier can run, any "note:" lines,
 // then the needs-attention list when there is one. With -v the details print
@@ -508,8 +517,8 @@
 // binds no script bytes: an approved verifier runs whatever the workspace
 // holds. The command is resolved and frozen when writes are enabled, so
 // editing .golem.json after that point changes nothing until the next run; a
-// malformed file warns and disables verification rather than failing the
-// session.
+// malformed file disables verification, listed under needs attention, rather
+// than failing the session.
 //
 // Verification runs under the session's -sandbox policy, also in a
 // write-only session, and always checks the canonical workspace: its approval
@@ -605,9 +614,9 @@
 // The two verifier stages route by their own extract/verify side-task
 // use-cases at background priority, so grounding never displaces the primary
 // agent model; with no verify/extract, analysis, or chat default configured,
-// startup warns once and the flag has no effect. Verifier tokens are reported
-// only on the grounding line and in the trace, never in the run's own usage
-// footer or in telemetry.
+// startup lists it under needs attention and the flag has no effect. Verifier
+// tokens are reported only on the grounding line and in the trace, never in
+// the run's own usage footer or in telemetry.
 //
 // What the verdict MEANS is narrower than "is this answer correct". It measures
 // only whether each claim is supported by the retrieval evidence in that
@@ -634,7 +643,8 @@
 // the evidence it cites, and any missing-evidence queries - under the trace's
 // "grounding" key. That trace is content-full and already carries workspace
 // text; telemetry receives no grounding field at all. Task and planning modes
-// ignore -grounding with a warning, since neither runs an answer turn.
+// ignore -grounding and list it under needs attention, since neither runs an
+// answer turn.
 //
 // Planning mode (-goal "<text>"): a model authors an AgentFlow plan for
 // the goal using read-only tools, Golem compiles and locks it via agentflow

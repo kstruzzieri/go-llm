@@ -89,11 +89,15 @@ type backendProber func(ctx context.Context, candidates []string, wantModel stri
 // cannot drift apart (spec: one small value used by both). A zero value means
 // "use the configured URL as-is, nothing to report".
 type backendResolution struct {
-	providerKey string   // openai-compat provider to override; "" => none
-	baseURL     string   // override URL; "" => none
-	source      string   // sourceFlagBaseURL | sourceEnvBaseURL | "discovered" | ""
-	notice      string   // positive startup line ("" => none)
-	warns       []string // non-fatal problems to surface
+	providerKey string // openai-compat provider to override; "" => none
+	baseURL     string // override URL; "" => none
+	source      string // sourceFlagBaseURL | sourceEnvBaseURL | "discovered" | ""
+	notice      string // positive startup line ("" => none)
+	// warns are the non-fatal problems as machine text: the primary
+	// preflight error and golem models carry them. issues are the same
+	// problems as facts, for the human view (#857 C1-C3).
+	warns  []string
+	issues []backendIssue
 }
 
 // diagSource returns the source label preflight diagnostics should attach to
@@ -166,6 +170,7 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 			res.warns = append(res.warns, fmt.Sprintf(
 				"%s ignored: no openai-compat %s provider to apply it to (no applicable %s route, unresolvable, or primary model's provider is not openai-compat)",
 				source, routeUseCase, routeUseCase))
+			res.issues = append(res.issues, backendIssue{kind: backendOverrideIgnored, source: source, useCase: routeUseCase})
 		}
 		return res, nil
 	}
@@ -194,7 +199,8 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 		// Probe only the configured URL; the user can pass -base-url.
 		configured := strings.TrimRight(pc.BaseURL, "/")
 		skip := backendResolution{warns: []string{fmt.Sprintf(
-			"openai-compat backend discovery skipped: provider %q has an api_key; pass -base-url to use another port", key)}}
+			"openai-compat backend discovery skipped: provider %q has an api_key; pass -base-url to use another port", key)},
+			issues: []backendIssue{{kind: backendScanSkipped, provider: key}}}
 		hc, pctx := &http.Client{Timeout: backendProbeTimeout}, ctx
 		if o.guardCandidate != nil {
 			// The configured URL goes through the same #477 guard a scan
@@ -230,7 +236,7 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 	if derr != nil {
 		return backendResolution{warns: []string{
 			fmt.Sprintf("openai-compat backend discovery: %q", derr), // quoted: may carry a candidate server's text
-		}}, nil
+		}, issues: []backendIssue{{kind: backendNoServer, provider: key, model: model}}}, nil
 	}
 	if hit == strings.TrimRight(pc.BaseURL, "/") {
 		return backendResolution{}, nil // configured URL serves; nothing to do

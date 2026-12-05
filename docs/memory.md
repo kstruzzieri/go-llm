@@ -20,7 +20,7 @@ defer runtime.Close()
 records := runtime.Store()
 ```
 
-When no credentials are supplied, `OpenRecordStore` uses `<database file>.keys`, opens the SQLite database with the package's hardened settings, runs migrations, and secures the database and WAL sidecars. `<database file>` is the file SQLite opens for the path given, which differs from the path itself for a `file:` URI, a `..` after a symlink, or a symlinked final component; an input that names no file (an in-memory database) needs an explicit `KeyDir` or injected credentials. A store whose keys are still in the directory derived from the raw path, where go-llm kept them before #648, fails to open with an error that names the `mv` to run. Call `runtime.Secure()` after every direct write attempt through `runtime.Store()`, including failed attempts.
+When no credentials are supplied, `OpenRecordStore` uses `<database file>.keys`, opens the SQLite database with the package's hardened settings, runs migrations, and secures the database and WAL sidecars. `<database file>` is the file SQLite opens for the path given, which differs from the path itself for a `file:` URI, a `..` after a symlink, or a symlinked final component; an input that names no file (an in-memory database) needs an explicit `KeyDir` or injected credentials. A store whose keys are still in the directory derived from the raw path, where go-llm kept them before #648, fails to open with an error that names the `mv` to run; it is a `*LegacyKeyDirError` (`Path`, `Legacy`, `KeyDir`) for a host that words the move itself. A failure in the signing identity (loading, creating or checking keys, or injected credentials) matches `ErrSigningIdentity` with `errors.Is`; a database or context failure does not. Call `runtime.Secure()` after every direct write attempt through `runtime.Store()`, including failed attempts.
 
 The source-level constructor change is the added config argument:
 
@@ -204,7 +204,9 @@ Old records verify through retained public keys; new writes use the new current 
 
 ## Host behavior
 
-Golem treats agent memory as optional. A signing or key failure warns and disables agent memory while leaving an already healthy user-memory store available. User-memory-only startup does not create `<database path>.keys`.
+If Golem finds a signing key but the database has no initialization marker, its startup notice gives the public key ID and points to the recovery steps above. Preserve the database and complete key directory before attempting recovery.
+
+Golem treats agent memory as optional. A signing or key failure turns agent memory off, listed under needs attention at startup (`agent memory is off: its signing keys in <folder> could not be opened`), while leaving an already healthy user-memory store available. Keys still in the folder go-llm used before #648 are listed as `agent memory is off: its signing keys are still in <old folder>`, with the move as the repair, and a database failure while agent memory opens is worded as a problem of the shared memory file, not of the keys. User-memory-only startup does not create `<database path>.keys`.
 
 MCP agent memory is explicitly enabled with `WithAgentMemoryPath` or `--agent-memory-db`. If that store cannot open safely, MCP startup fails rather than omitting requested tools. First filesystem identity creation is reported by key ID only, also when startup then fails.
 

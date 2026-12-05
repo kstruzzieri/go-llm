@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -621,7 +622,7 @@ func TestGoalHistorySkipsAnOverLongRecordAndKeepsGoing(t *testing.T) {
 	if h.degraded {
 		t.Fatal("an unreadable record degraded the store; later goals would stop persisting")
 	}
-	if len(warns) != 1 || !strings.Contains(warns[0], "oversized") {
+	if len(warns) != 1 || warns[0] != "goal history: skipped 1 oversized record(s)" {
 		t.Fatalf("warnings = %q, want exactly one about skipped records", warns)
 	}
 
@@ -908,5 +909,37 @@ func TestGoalHistoryDegradeReportsCloseFailure(t *testing.T) {
 	}
 	if err := h.Close(); err != nil {
 		t.Fatalf("Close after degrade = %v, want nil", err)
+	}
+}
+
+// #857 B1: a history that opened but cannot be read is "could not be read",
+// not "could not be opened".
+func TestGoalHistoryReadFailureIsARead(t *testing.T) {
+	root := t.TempDir()
+	getenv, path := historyEnv(t, root)
+	h := openGoalHistory(getenv, root, nil, func(storeIssue) { t.Fatal("a healthy open reported an issue") })
+	var issues []storeIssue
+	h.opening = func(err error) { issues = append(issues, storeIssueFor(getenv, root, featureHistory, path, err)) }
+	if err := h.file.Close(); err != nil { // every read now fails
+		t.Fatal(err)
+	}
+	h.load()
+	if want := []storeIssue{{feature: featureHistory, cause: storeRead, resource: path}}; !slices.Equal(issues, want) {
+		t.Fatalf("issues %+v, want %+v", issues, want)
+	}
+}
+
+// #857 B1: a history that cannot open at startup is a store issue for the
+// startup view, not a warning line; recall keeps this session's goals.
+func TestGoalHistoryOpenFailureIsAnIssue(t *testing.T) {
+	var warns []string
+	var issues []storeIssue
+	h := openGoalHistory(func(string) string { return "" }, t.TempDir(), collectWarnings(&warns), func(si storeIssue) { issues = append(issues, si) })
+	if want := []storeIssue{{feature: featureHistory, cause: storeNoDataDir}}; !slices.Equal(issues, want) || len(warns) != 0 || !h.degraded {
+		t.Fatalf("issues %+v, warnings %q, degraded %t; want %+v and no warning", issues, warns, h.degraded, want)
+	}
+	h.Record("kept in memory")
+	if got := h.recallable; len(got) != 1 || got[0] != "kept in memory" {
+		t.Fatalf("recall = %q, want this session's goal", got)
 	}
 }

@@ -849,12 +849,10 @@ func (r *Router) resolveCandidates(ctx context.Context, req RoutingRequest) ([]*
 // joinNoViableCandidate wraps ErrNoViableCandidate with probe diagnostics
 // so a route that failed because a probe errored (e.g. 401) is
 // distinguishable from one whose candidates are genuinely not capable.
-// Mirrors classifyChainExhaustion's lookupErrs join.
+// Same error as classifyChainExhaustion's lookupErrs join: a
+// *ChainExhaustedError whose causes only Causes() reaches.
 func joinNoViableCandidate(diags []error) error {
-	if len(diags) == 0 {
-		return ErrNoViableCandidate
-	}
-	return fmt.Errorf("%w: %s", ErrNoViableCandidate, errors.Join(diags...))
+	return NewChainExhaustedError(diags)
 }
 
 func capabilityResolutionTerminalError(diags []error) error {

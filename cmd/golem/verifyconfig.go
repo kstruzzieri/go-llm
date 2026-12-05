@@ -85,6 +85,12 @@ func loadVerifyConfig(root string) (*verifySpec, error) {
 		return nil, errors.New(truncateMessage(
 			verifyConfigName + ": " + fmt.Sprintf(format, args...)))
 	}
+	// failOS is fail("%v", err) for a stat, open or read failure, unwrapping
+	// to err so B12 can tell an unreadable file from an invalid one (#857).
+	failOS := func(err error) (*verifySpec, error) {
+		_, msg := fail("%v", err)
+		return nil, &verifyConfigError{msg: msg.Error(), cause: err}
+	}
 
 	// Lstat, not Stat: a symlink here would let a workspace point the loader
 	// at a file outside it. The opened descriptor is compared below, so a
@@ -94,7 +100,7 @@ func loadVerifyConfig(root string) (*verifySpec, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return fail("%v", err)
+		return failOS(err)
 	}
 	if !fi.Mode().IsRegular() {
 		return fail("must be a regular file, got mode %s", fi.Mode().Type())
@@ -108,12 +114,12 @@ func loadVerifyConfig(root string) (*verifySpec, error) {
 
 	f, err := os.Open(path)
 	if err != nil {
-		return fail("%v", err)
+		return failOS(err)
 	}
 	defer func() { _ = f.Close() }()
 	opened, err := f.Stat()
 	if err != nil {
-		return fail("%v", err)
+		return failOS(err)
 	}
 	if !opened.Mode().IsRegular() {
 		return fail("must be a regular file, got mode %s", opened.Mode().Type())
@@ -126,7 +132,7 @@ func loadVerifyConfig(root string) (*verifySpec, error) {
 	// well because the file can grow after that check.
 	raw, err := io.ReadAll(io.LimitReader(f, verifyConfigMaxBytes+1))
 	if err != nil {
-		return fail("%v", err)
+		return failOS(err)
 	}
 	if len(raw) > verifyConfigMaxBytes {
 		return fail("too large (%d bytes, limit %d)", len(raw), verifyConfigMaxBytes)
@@ -155,6 +161,16 @@ func loadVerifyConfig(root string) (*verifySpec, error) {
 	}
 	return cfg.Verify, nil
 }
+
+// verifyConfigError is loadVerifyConfig's stat, open or read failure: its
+// text is fail's, and it unwraps to the OS error.
+type verifyConfigError struct {
+	msg   string
+	cause error
+}
+
+func (e *verifyConfigError) Error() string { return e.msg }
+func (e *verifyConfigError) Unwrap() error { return e.cause }
 
 // validateVerifySpec enforces everything the workspace is allowed to say. The
 // executable itself is resolved later, by the tools layer, which also re-checks

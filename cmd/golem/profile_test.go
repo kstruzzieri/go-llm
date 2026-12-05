@@ -121,7 +121,7 @@ func TestValidateFlagsProfile(t *testing.T) {
 	}
 }
 
-// resolveArgs mirrors run: parse, then task/goal/one-shot normalization, then
+// resolveArgs mirrors run: parse, then normalizeFlags, then
 // resolution. It skips validateFlags on purpose so a selector can be set alone
 // (-scratch without -allow-exec), which isolates each trustedOptIn row.
 func resolveArgs(t *testing.T, args ...string) (golemruntime.Profile, string) {
@@ -130,9 +130,7 @@ func resolveArgs(t *testing.T, args ...string) (golemruntime.Profile, string) {
 	if err != nil {
 		t.Fatalf("parseFlags(%q) = %v", args, err)
 	}
-	f, _ = applyTaskMode(f)
-	f, _ = applyGoalMode(f)
-	f, _ = applyOneShotMode(f)
+	f, _, _ = normalizeFlags(f)
 	p, notice, _ := resolveProfile(f)
 	return p, notice
 }
@@ -725,7 +723,7 @@ func TestInspectStartupCapabilities(t *testing.T) {
 	if strings.Contains(sess.baseSystem, fragment) || sess.sysInputs.memory {
 		t.Fatalf("inspect system prompt advertises memory_search:\n%s", sess.baseSystem)
 	}
-	for _, unwanted := range []string{"retrieve unavailable", "retrieve:", "retrieve auto-index", "retrieve disabled"} {
+	for _, unwanted := range []string{"retrieve unavailable", "retrieve:", "retrieve auto-index", "retrieve disabled", "retrieval is off"} {
 		if strings.Contains(errOut, unwanted) {
 			t.Errorf("stderr carries %q under inspect:\n%s", unwanted, errOut)
 		}
@@ -767,7 +765,7 @@ func TestInspectSilencesAutoIndexPathWarning(t *testing.T) {
 			if !errors.Is(err, errStop) {
 				t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
 			}
-			if got := strings.Contains(readRunTestFile(t, stderr), "retrieve auto-index disabled"); got != tc.want {
+			if got := strings.Contains(flat(readRunTestFile(t, stderr)), "the automatic workspace index"); got != tc.want {
 				t.Fatalf("auto-index path warning = %t, want %t\nstderr:\n%s", got, tc.want, readRunTestFile(t, stderr))
 			}
 		})

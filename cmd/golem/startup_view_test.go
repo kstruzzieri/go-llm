@@ -1,12 +1,14 @@
 package main
 
 import (
+	"errors"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/mcpclient"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -22,7 +24,7 @@ func twoEntries() []attentionEntry {
 		},
 		{
 			headline:    []textPart{keep("lc/b"), plain(" was not checked")},
-			reason:      "This run's automatic checks are used up.",
+			reason:      []textPart{plain("This run's automatic checks are used up.")},
 			consequence: "Golem does not start.",
 			fix:         []textPart{plain("run golem again")},
 		},
@@ -63,7 +65,7 @@ func TestCommandResponseColor(t *testing.T) {
 func TestAttentionNumberingWidth(t *testing.T) {
 	var es []attentionEntry
 	for i := 0; i < 10; i++ {
-		es = append(es, attentionEntry{headline: []textPart{plain("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron")}, reason: "why"})
+		es = append(es, attentionEntry{headline: []textPart{plain("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron")}, reason: []textPart{plain("why")}})
 	}
 	lines := strings.Split(renderCommandResponse(consoleStyle{false, 40}, "", "s", es, false, false), "\n")
 	var found bool
@@ -98,7 +100,7 @@ func TestAttentionVerboseDetail(t *testing.T) {
 
 func TestCommandResponseShapes(t *testing.T) {
 	st := consoleStyle{false, 80}
-	e := attentionEntry{headline: []textPart{plain("head")}, reason: "reason", consequence: "cons", fix: []textPart{plain("do it")}}
+	e := attentionEntry{headline: []textPart{plain("head")}, reason: []textPart{plain("reason")}, consequence: "cons", fix: []textPart{plain("do it")}}
 	if got, want := renderCommandResponse(st, "model unchanged: ", "sum", []attentionEntry{e}, false, false),
 		"model unchanged: head\n   reason\n   cons\n   Fix: do it"; got != want {
 		t.Errorf("single: got %q want %q", got, want)
@@ -152,7 +154,7 @@ func TestAttentionWidths(t *testing.T) {
 		eff := max(w, 40)
 		for _, h := range heads {
 			es := []attentionEntry{
-				{headline: []textPart{plain(h)}, reason: h, consequence: h, fix: []textPart{plain(h)}},
+				{headline: []textPart{plain(h)}, reason: []textPart{plain(h)}, consequence: h, fix: []textPart{plain(h)}},
 				{headline: []textPart{plain(h)}},
 			}
 			lines := strings.Split(renderCommandResponse(consoleStyle{false, eff}, "golem: ", h, es, false, false), "\n")
@@ -471,9 +473,7 @@ func TestProfileReason(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			f, _ = applyTaskMode(f)
-			f, _ = applyGoalMode(f)
-			f, _ = applyOneShotMode(f)
+			f, _, _ = normalizeFlags(f)
 			got, _, reason := resolveProfile(f)
 			if got != tc.want || reason != tc.reason {
 				t.Errorf("resolveProfile(%q) = (%s, %q), want (%s, %q)", tc.args, got, reason, tc.want, tc.reason)
@@ -590,5 +590,66 @@ func TestRuleSGR(t *testing.T) {
 	}
 	if s.rule("t", "sub") != s.ruleSGR(sgrBold, "t", "sub") {
 		t.Error("rule is not ruleSGR with bold")
+	}
+}
+
+// A headless run has no session to restart: its repairs say to run again,
+// and golem models' to run golem models again. Kept parts are never
+// rewritten.
+func TestHeadlessRepairsSayRunAgain(t *testing.T) {
+	e := attentionEntry{headline: parts("x"), consequence: "y.",
+		fix: parts("check ", keep("then restart golem"), ", then restart golem (see docs)")}
+	got := partsText(rewordRestart([]attentionEntry{e}, "then run again")[0].fix)
+	if want := "check then restart golem, then run again (see docs)"; got != want {
+		t.Errorf("fix = %q, want %q", got, want)
+	}
+	if partsText(e.fix) != "check then restart golem, then restart golem (see docs)" {
+		t.Errorf("the entry itself was rewritten: %q", partsText(e.fix))
+	}
+	block := renderHeadlessAttention(consoleStyle{}, []attentionEntry{e}, false)
+	if !strings.Contains(block, ", then run again (see docs)") || strings.Contains(block, ", then restart golem") {
+		t.Errorf("headless block:\n%s", block)
+	}
+	if block := renderNeedsAttention(consoleStyle{}, []attentionEntry{e}, false, ""); !strings.Contains(block, ", then restart golem (see docs)") {
+		t.Errorf("REPL block:\n%s", block)
+	}
+}
+
+// A copyable command in a repair and a protected field in a reason stay on
+// one physical line at every width that fits them (section 6's wrapping rule).
+func TestNarrowWidthKeepsProtectedText(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		e     attentionEntry
+		whole []string
+	}{
+		{"mcp review", mcpRefusalProblem(&mcpclient.AdmissionError{Alias: "fs", Reason: "connection_changed", ConnectionChanges: []string{"auth header"}}),
+			[]string{"golem mcp inspect", "golem mcp approve", `"auth header"`}},
+		{"mcp digests", mcpRefusalProblem(&mcpclient.AdmissionError{Alias: "fs", Reason: "catalog_changed", PinnedDigest: "old digest", CandidateDigest: "new digest",
+			Diff: mcpclient.CatalogDiff{Added: []string{"mcp__fs__a", "mcp__fs__b", "mcp__fs__c"}, Changed: []mcpclient.CatalogChange{{Name: "mcp__fs__read", Fields: []string{"description", "schema"}}}}}),
+			[]string{`"old digest"`, `"new digest"`}},
+		{"vector spaces", retrieveIssue{kind: retrieveMismatch, stored: "old model", expected: []string{"new model", "next model"}}.problem(repairFacts{}),
+			[]string{`"old model"`, `"new model"`, `"next model"`}},
+		{"local git key", gitContextProblem(&gitContextError{err: errors.New("refused"), kind: gitRefusedInclude, key: "include.my path"}),
+			[]string{`"include.my path"`, "git config --local -e"}},
+		{"worktree git key", gitContextProblem(&gitContextError{err: errors.New("refused"), kind: gitRefusedFilter, worktree: true, key: "filter.my name.clean"}),
+			[]string{`"filter.my name.clean"`, "git config --worktree -e"}},
+	} {
+		for width := 24; width <= 160; width++ {
+			lines := renderEntryBody(consoleStyle{false, width}, tc.e, true, "", "   ")
+			// Every token here fits the narrowest width, so prose still wraps.
+			for _, l := range lines {
+				if displayCols(l) > width {
+					t.Errorf("%s at width %d: line wider than the terminal: %q", tc.name, width, l)
+				}
+			}
+			text := strings.Join(lines, "\n")
+			for _, w := range tc.whole {
+				if !strings.Contains(text, w) {
+					t.Errorf("%s at width %d splits %q:\n%s", tc.name, width, w, text)
+					break
+				}
+			}
+		}
 	}
 }

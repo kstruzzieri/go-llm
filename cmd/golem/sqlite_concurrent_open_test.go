@@ -86,19 +86,28 @@ func TestOpenConfiguredFeedbackPreservesURIOptions(t *testing.T) {
 				t.Fatal(err)
 			}
 			input := golemFileURI(path) + "?" + tc.query
-			svc, warning := openConfiguredFeedback(t.Context(), true, t.TempDir(), input,
-				func(string) string { return "" }, func(string) {}, openFeedbackService)
+			// The opener's error is read here: the problem carries no error text.
+			var openErr error
+			opener := func(ctx context.Context, root, db string, warn func(string)) (*feedbackService, error) {
+				svc, err := openFeedbackService(ctx, root, db, warn)
+				openErr = err
+				return svc, err
+			}
+			svc, issue := openConfiguredFeedback(t.Context(), true, t.TempDir(), input,
+				func(string) string { return "" }, func(string) {}, opener)
 			if svc != nil {
 				t.Cleanup(func() { _, _ = svc.close() })
 			}
 			if tc.wantError != "" {
-				if svc != nil || !strings.Contains(warning, tc.wantError) {
-					t.Fatalf("openConfiguredFeedback(%q): service=%v, warning=%q; want disabled with %q", input, svc != nil, warning, tc.wantError)
+				// The notice names the resolved file and can direct the user to drop -feedback-db.
+				want := storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, input), explicit: true}
+				if svc != nil || openErr == nil || !strings.Contains(openErr.Error(), tc.wantError) || issue != want {
+					t.Fatalf("openConfiguredFeedback(%q): service=%v, open error %v, issue=%+v; want disabled with %q, %+v", input, svc != nil, openErr, issue, tc.wantError, want)
 				}
 				return
 			}
-			if svc == nil || warning != "" {
-				t.Fatalf("openConfiguredFeedback(%q): service=%v, warning=%q; want enabled", input, svc != nil, warning)
+			if svc == nil || issue != (storeIssue{}) {
+				t.Fatalf("openConfiguredFeedback(%q): service=%v, issue=%+v, open error %v; want enabled", input, svc != nil, issue, openErr)
 			}
 			var timeout int
 			if err := svc.writer.QueryRowContext(t.Context(), "PRAGMA busy_timeout").Scan(&timeout); err != nil {
@@ -192,12 +201,12 @@ func TestFeedbackGuardChecksTheFileSQLiteOpens(t *testing.T) {
 				called = true
 				return nil, nil
 			}
-			svc, warning := openConfiguredFeedback(t.Context(), true, root, db, func(string) string { return "" }, func(string) {}, opener)
+			svc, issue := openConfiguredFeedback(t.Context(), true, root, db, func(string) string { return "" }, func(string) {}, opener)
 			if called || svc != nil {
 				t.Fatalf("openConfiguredFeedback(%q) reached the opener; want the workspace guard to refuse it", db)
 			}
-			if !strings.Contains(warning, "behavioral feedback disabled") || !strings.Contains(warning, "resolves inside root") && !strings.Contains(warning, "must be outside root") {
-				t.Fatalf("warning = %q, want feedback disabled by the workspace guard", warning)
+			if want := (storeIssue{feature: featureFeedback, cause: storeFlagInside}); issue != want {
+				t.Fatalf("issue = %+v, want %+v: feedback refused by the workspace guard", issue, want)
 			}
 		})
 	}
@@ -266,7 +275,7 @@ func TestOpenMemoryRuntimeKeysBesideTheFileSQLiteOpens(t *testing.T) {
 	}
 	rt := openMemoryRuntime(t.Context(), getenv, "/some/workspace/root", false, true, nil)
 	if rt.records == nil {
-		t.Fatalf("agent memory not opened: %v", rt.warns)
+		t.Fatalf("agent memory not opened: %+v", rt.issues)
 	}
 	t.Cleanup(func() { _ = rt.db.Close() })
 	if _, err := os.Stat(filepath.Join(target+".keys", "current.pem")); err != nil {

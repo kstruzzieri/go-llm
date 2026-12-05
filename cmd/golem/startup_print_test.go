@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -255,7 +257,7 @@ func TestClassification(t *testing.T) {
 		{name: "agent memory, working notes disabled", args: func(t *testing.T, cfg, root, _ string) []string {
 			brokenSessionStore(t)
 			return dropFlags(viewArgs(cfg, root, "-agent-memory"), "-no-session")
-		}, re: `^1  ` + regexp.QuoteMeta(notesProblem) + `$`, dflt: "attention", verbose: "attention"},
+		}, re: `^2  ` + regexp.QuoteMeta(notesProblem) + `$`, dflt: "attention", verbose: "attention"},
 		{name: "agent memory, working notes disabled, detail", args: func(t *testing.T, cfg, root, _ string) []string {
 			brokenSessionStore(t)
 			return dropFlags(viewArgs(cfg, root, "-agent-memory"), "-no-session")
@@ -365,17 +367,15 @@ func TestClassification(t *testing.T) {
 	})
 
 	// The rows checked on the classifiers: each line goes to exactly one of the
-	// batch, the fixed details and the start details. (The consult row's run is
+	// fixed details and the start details (#857 PR 3 retired the batch). (The consult row's run is
 	// consult_test.go's, which needs a Unix fixture.) The degraded forms are
 	// recorded as problems where golem decides them, so no classifier sees
 	// them; the rows above run them.
 	const (
-		consult   = "consult: 1 consultant"
-		mcp       = "mcp: attached 1 tool(s) from 1 configured server(s)"
-		healthy   = "retrieve: auto index, 3 sources, ollama/nomic, updated 2026-01-01; refresh in background"
-		warming   = "retrieve: auto-index warming in background"
-		bootstrap = "warning: provider lab: refresh models failed"
-		preflight = `warning: agent fallback "ollama/m1" is not tool-capable`
+		consult = "consult: 1 consultant"
+		mcp     = "mcp: attached 1 tool(s) from 1 configured server(s)"
+		healthy = "retrieve: auto index, 3 sources, ollama/nomic, updated 2026-01-01; refresh in background"
+		warming = "retrieve: auto-index warming in background"
 	)
 	for _, tc := range []struct {
 		name, line, want string
@@ -386,11 +386,9 @@ func TestClassification(t *testing.T) {
 		{"retrieve unavailable", "retrieve unavailable: no RAG index configured", "start", startupInfo{retrieveOmitted: true}},
 		{"retrieve healthy", healthy, "start", startupInfo{retrieveLine: healthy}},
 		{"retrieve warming", warming, "start", startupInfo{retrieveLine: warming}},
-		{"bootstrap warning", bootstrap, "batch", startupInfo{bootstrapWarns: []error{errors.New("provider lab: refresh models failed")}}},
-		{"preflight warning", preflight, "batch", startupInfo{preflightWarns: []string{`agent fallback "ollama/m1" is not tool-capable`}}},
 	} {
 		t.Run("classifier/"+tc.name, func(t *testing.T) {
-			got := map[string][]string{"batch": startupNotices(tc.info), "fixed": startupFixedDetails(tc.info), "start": startupStartDetails(tc.info)}
+			got := map[string][]string{"fixed": startupFixedDetails(tc.info), "start": startupStartDetails(tc.info)}
 			for kind, lines := range got {
 				n := 0
 				for _, l := range lines {
@@ -419,7 +417,7 @@ func TestDetailFieldsCleaned(t *testing.T) {
 		seedIndex(t, db, "workspace:ignored", "ollama/nomic")
 		got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: db})
 		if got.reader == nil {
-			t.Fatalf("explicit index not admitted: %v", got.warns)
+			t.Fatalf("explicit index not admitted: %+v", got.issue)
 		}
 		t.Cleanup(func() { _ = got.reader.closeAfterDrain() })
 		if strings.ContainsAny(got.line, "\x1b\u202e") || !strings.Contains(got.line, escaped) {
@@ -564,9 +562,10 @@ func TestVerboseDetailsOnlyWithV(t *testing.T) {
 }
 
 // C10-14: with stdout and stderr on one file, a REPL on scripted EOF prints
-// the model-server section, the golem section, the /status hint one block
-// below it, one blank line, then the stdout prompt; the auto-index job starts
-// after the golem section.
+// the model-server section, the golem section, the needs-attention block (the
+// summarize provider at opencode.invalid fails its model list, #857 C5), the
+// /status hint one block below it, one blank line, then the stdout prompt; the
+// auto-index job starts after the golem section.
 func TestSuccessPrintOrder(t *testing.T) {
 	spacingEnv(t)
 	configPath, root, _ := admissionHarness(t, "https://opencode.invalid/zen/go")
@@ -585,8 +584,12 @@ func TestSuccessPrintOrder(t *testing.T) {
 	if servers < 0 || golem < servers || prompt < golem {
 		t.Fatalf("order servers=%d golem=%d prompt=%d:\n%s", servers, golem, prompt, out)
 	}
-	if section := out[golem:prompt]; !strings.HasSuffix(section, "\n\n"+hintText+"\n\n") || strings.Count(section, "\n\n") != 2 || strings.Contains(section, "\n\n\n") {
-		t.Errorf("golem section is not followed by the hint, then exactly one blank line before the prompt:\n%q", section)
+	section := out[golem:prompt]
+	if !strings.HasSuffix(section, "\n\n"+hintText+"\n\n") || strings.Count(section, "\n\n") != 3 || strings.Contains(section, "\n\n\n") {
+		t.Errorf("golem section is not followed by one attention block, the hint, then exactly one blank line before the prompt:\n%q", section)
+	}
+	if a := attentionOf(section); !strings.HasPrefix(a, "── 1 needs attention") || !strings.Contains(a, "opencode") || !strings.Contains(a, "Requests for summaries may fail.") {
+		t.Errorf("attention block:\n%s", a)
 	}
 	if atStart < int64(golem) || atStart > int64(prompt) {
 		t.Errorf("auto-index started at byte %d, want after the golem section (%d) and before the prompt (%d)", atStart, golem, prompt)
@@ -696,31 +699,61 @@ func TestLateMountCommandsRow(t *testing.T) {
 	}
 }
 
-// Lines this task does not convert keep printing as "warning: …" in the
-// batch, before the golem section.
-func TestUnconvertedWarnsUnchanged(t *testing.T) {
+// The capability, auto-index and feedback stores, once batch warnings, are
+// problems (#857 PR 3): each its own entry, nothing left in the batch.
+func TestStoreWarnsAreProblems(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// The order below needs the automatic index's path refused before
+		// admission, by the path guard's error for a path through a regular
+		// file. Windows reports that path as not found, which the guard walks
+		// past, so the index fails later, at its open.
+		t.Skip("a path through a regular file is not a path-guard error on Windows")
+	}
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
-	// A data directory that is a file: the capability store degrades
-	// (capStoreWarn) and the feedback store cannot open (feedbackWarning).
+	// A data directory that is a file: the capability store degrades and the
+	// feedback store cannot open.
 	data := t.TempDir()
 	if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("XDG_DATA_HOME", data)
-	_, stderr, err := runView(t, "", runHooks{}, dropFlags(viewArgs(cfg, t.TempDir(), "-feedback", "-profile", "trusted"), "-no-cap-probe", "-no-rag")...)
+	root := t.TempDir()
+	_, stderr, err := runView(t, "", runHooks{}, dropFlags(viewArgs(cfg, root, "-feedback", "-profile", "trusted"), "-no-cap-probe", "-no-rag")...)
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
-	golem := strings.Index(stderr, "── golem")
-	for _, re := range []string{`^warning: fingerprint cache degraded`, `^warning: behavioral feedback disabled`} {
-		loc := regexp.MustCompile(`(?m)` + re).FindStringIndex(stderr)
-		if loc == nil || golem < 0 || loc[0] > golem {
-			t.Errorf("%s not in the batch before the golem section:\n%s", re, stderr)
-			continue
+	// The stores are keyed by the canonical workspace.
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err := feedbackDBPath(func(string) string { return data }, canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, _, err := indexDBPath(func(string) string { return data }, canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := flat(attentionOf(stderr))
+	for _, want := range []string{
+		"── 3 need attention",
+		// The automatic index's path is settled before admission, so its
+		// entry is recorded first.
+		entryFlat("1  the automatic workspace index is off: "+index+" could not be opened", "Golem uses file and search tools instead.",
+			"check that "+filepath.Dir(index)+" is writable, then restart golem"),
+		entryFlat("2  capability check results last for this run only: "+filepath.Join(data, "golem", "fingerprints.db")+" could not be opened",
+			"Check results are not kept after this run.", "check that "+filepath.Join(data, "golem")+" is writable, then restart golem"),
+		entryFlat("3  behavioral feedback is off: "+fb+" could not be opened", "Golem works without feedback ranking.", "check "+fb+", or drop -feedback"),
+	} {
+		if !strings.Contains(block, flat(want)) {
+			t.Errorf("needs attention lacks %q:\n%s", want, stderr)
 		}
-		if got := placements(stderr, regexp.MustCompile(re)); len(got) != 1 || got[0] != "batch" {
-			t.Errorf("%s in %v, want [batch]", re, got)
+	}
+	for _, old := range []string{"warning: fingerprint cache", "warning: retrieve auto-index", "warning: behavioral feedback"} {
+		if strings.Contains(stderr, old) {
+			t.Errorf("%q still prints:\n%s", old, stderr)
 		}
 	}
 }
@@ -1092,15 +1125,16 @@ func degradedRun(t *testing.T, root string, extra ...string) string {
 
 // C11-4: each of the four degraded forms is now a counted entry, still
 // visible by default and printed exactly once, in recorded order; none stays
-// in the batch in its old text.
+// in the batch in its old text. The session store that working notes need is
+// its own entry, before them (#857 PR 3).
 func TestDegradedLinesStayVisible(t *testing.T) {
 	stderr := degradedRun(t, t.TempDir())
 	block := attentionOf(stderr)
-	if !strings.HasPrefix(block, "── 4 need attention ") {
-		t.Fatalf("want four counted entries:\n%s", stderr)
+	if !strings.HasPrefix(block, "── 5 need attention ") {
+		t.Fatalf("want five counted entries:\n%s", stderr)
 	}
 	at := -1
-	for i, h := range []string{thinkProblem, ceilingProblem, partialProblem, notesProblem} {
+	for i, h := range []string{thinkProblem, ceilingProblem, partialProblem, "saved sessions are off:", notesProblem} {
 		n := fmt.Sprintf("%d  ", i+1)
 		j := strings.Index(flat(block), flat(n+h))
 		if j < at || strings.Count(flat(stderr), flat(h)) != 1 {
@@ -1108,7 +1142,7 @@ func TestDegradedLinesStayVisible(t *testing.T) {
 		}
 		at = j
 	}
-	for _, old := range []string{thinkDegraded, notesDegraded, partialDegraded, "safe fallback"} {
+	for _, old := range []string{thinkDegraded, notesDegraded, partialDegraded, "safe fallback", "session disabled"} {
 		if strings.Contains(stderr, old) {
 			t.Errorf("the degraded line %q still prints:\n%s", old, stderr)
 		}
@@ -1211,13 +1245,15 @@ func TestEditUnavailableProblem(t *testing.T) {
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
 	cfg, _ := spacingConfig(t)
-	_, stderr, err := runView(t, "", runHooks{}, viewArgs(cfg, t.TempDir(), "-input-ceiling", "4096")...)
+	// Recipes from a folder of their own: without HOME, macOS has no config
+	// folder, which is a problem of its own (B16).
+	_, stderr, err := runView(t, "", storeHooks(t), viewArgs(cfg, t.TempDir(), "-input-ceiling", "4096")...)
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, stderr)
 	}
 	block := attentionOf(stderr)
 	if want := "── 1 needs attention"; !strings.HasPrefix(block, want) ||
-		!strings.Contains(block, "\n1  /edit is unavailable\n   golem could not find its data directory.\n   Golem works; /edit does not.\n   Fix: set HOME or XDG_DATA_HOME to an absolute path, then restart golem\n") {
+		!strings.Contains(block, "\n1  golem could not find its data directory\n   Off: /edit drafts.\n   Golem works without them.\n   Fix: set HOME or XDG_DATA_HOME to an absolute path, then restart golem\n") {
 		t.Errorf("entry:\n%s", stderr)
 	}
 	if strings.Contains(stderr, "cannot locate") || strings.Contains(stderr, "/edit unavailable") {
@@ -1567,21 +1603,24 @@ func markedRun(t *testing.T, url string, verbose bool) string {
 	return stderr
 }
 
-// The bootstrap refresh warning is a legacy line this PR does not convert: it
-// prints in the batch as today, one inert line outside the count, and never
-// in a converted block (PR 3 converts it).
-func TestSafeTextMarkersLegacyBatch(t *testing.T) {
+// The bootstrap refresh failure of a provider whose chain entry is itself a
+// lookup failure (#857 Decision 4) is that entry's -v detail: no batch line,
+// no second entry, and no server text in either block.
+func TestSafeTextMarkersBootstrapDetail(t *testing.T) {
 	spacingEnv(t)
 	bad, _ := markedServer(t, func(w http.ResponseWriter, _ *http.Request, _ int64) {
 		markerReply(w, "HTTP/1.1 500 MARKREASON\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nMARKBODY")
 	})
-	stderr := markedRun(t, bad.URL, false)
-	re := regexp.MustCompile(`^warning: providerbootstrap: refresh "bad": `)
-	if got := placements(stderr, re); len(got) != 1 || got[0] != "batch" {
-		t.Errorf("the refresh warning is in %v, want [batch]:\n%s", got, stderr)
-	}
-	if strings.Contains(attentionOf(stderr), "providerbootstrap") || !strings.HasPrefix(attentionOf(stderr), "── 2 need attention") {
-		t.Errorf("the legacy line is counted:\n%s", stderr)
+	for _, verbose := range []bool{false, true} {
+		stderr := markedRun(t, bad.URL, verbose)
+		re := regexp.MustCompile(`^bootstrap: bad: model list \(GET /v1/models\) at http://127\.0\.0\.1:\d+: HTTP 500 Internal Server Error$`)
+		want := map[bool][]string{false: nil, true: {"details"}}[verbose]
+		if got := placements(stderr, re); !slices.Equal(got, want) {
+			t.Errorf("v=%v: the bootstrap detail is in %v, want %v:\n%s", verbose, got, want, stderr)
+		}
+		if strings.Contains(stderr, "providerbootstrap") || strings.Contains(stderr, "MARK") || !strings.HasPrefix(attentionOf(stderr), "── 2 need attention") {
+			t.Errorf("v=%v: a legacy line, server text, or a third entry:\n%s", verbose, stderr)
+		}
 	}
 }
 

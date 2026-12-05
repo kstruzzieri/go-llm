@@ -19,6 +19,7 @@ import (
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/memory"
 )
 
@@ -461,6 +462,9 @@ func TestOpenSharedStore_DamagedStoreWarns(t *testing.T) {
 	if !strings.HasPrefix(s.Warning(), sentence) || !strings.Contains(s.Warning(), "malformed") {
 		t.Fatalf("warning %q, want %q and the error", s.Warning(), sentence)
 	}
+	if s.Cause() == nil || !strings.Contains(s.Cause().Error(), "malformed") || s.Warning() != sentence+s.Cause().Error() {
+		t.Fatalf("Cause() = %v, want the prune error behind %q", s.Cause(), s.Warning())
+	}
 }
 
 func TestOpenSharedStore_BusyPruneStaysSilent(t *testing.T) {
@@ -491,6 +495,9 @@ func TestOpenSharedStore_BusyPruneStaysSilent(t *testing.T) {
 	s = openShared(t, xdg(base), root)
 	if s.Status() != StoreFile || s.Warning() != "" {
 		t.Fatalf("status %q warning %q, want file and none", s.Status(), s.Warning())
+	}
+	if s.Cause() != nil {
+		t.Fatalf("busy prune Cause() = %v, want nil", s.Cause())
 	}
 	rows, err := s.Log().EvidenceRows(ctx, evEndpoint, evModel)
 	if err != nil || len(rows) != 2 {
@@ -588,5 +595,35 @@ func TestPruneWarning(t *testing.T) {
 				t.Fatalf("pruneWarning = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSharedStoreCause(t *testing.T) {
+	root := t.TempDir()
+	s := openShared(t, xdg(filepath.Join(root, "data")), root)
+	if s.Status() != StoreMemoryOnly || s.Cause() == nil {
+		t.Fatalf("memory-only: status %q cause %v", s.Status(), s.Cause())
+	}
+	if want := "fingerprint cache degraded to in-memory: " + s.Cause().Error(); s.Warning() != want {
+		t.Errorf("warning %q, want %q", s.Warning(), want)
+	}
+	if !errors.Is(s.Cause(), pathguard.ErrInsideRoot) {
+		t.Errorf("cause %v is not ErrInsideRoot", s.Cause())
+	}
+
+	old := openMemoryStore
+	openMemoryStore = func(context.Context) (*sql.DB, *SQLiteStore, *memoryPin, error) {
+		return nil, nil, nil, errors.New("no memory")
+	}
+	t.Cleanup(func() { openMemoryStore = old })
+	d := openShared(t, xdg(filepath.Join(root, "data")), root)
+	if d.Status() != StoreDisabled || !errors.Is(d.Cause(), pathguard.ErrInsideRoot) {
+		t.Errorf("disabled: status %q cause %v", d.Status(), d.Cause())
+	}
+
+	openMemoryStore = old
+	f := openShared(t, xdg(t.TempDir()), "")
+	if f.Cause() != nil {
+		t.Errorf("file store cause = %v, want nil", f.Cause())
 	}
 }

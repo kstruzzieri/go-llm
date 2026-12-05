@@ -117,22 +117,11 @@ func TestProgressiveWithoutSummarizeChainProducesNoGenerator(t *testing.T) {
 	}
 }
 
-func TestProgressiveNoSummaryWarningSelection(t *testing.T) {
-	for _, tt := range []struct {
-		name       string
-		mixed      bool
-		want       string
-		wantAbsent string
-	}{
-		{"main", true, "mixed context assembly remains enabled", "had no effect"},
-		{"index", false, "-progressive had no effect", "mixed context assembly"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			got := progressiveNoChainWarning(tt.mixed)
-			if !strings.Contains(got, tt.want) || strings.Contains(got, tt.wantAbsent) {
-				t.Fatalf("warning = %q, want %q without %q", got, tt.want, tt.wantAbsent)
-			}
-		})
+// golem index's warning says the flag had no effect; the main command's is a
+// problem (#857 C12, TestProgressivePartial).
+func TestProgressiveIndexWarning(t *testing.T) {
+	if got := progressiveNoChainIndexWarning; !strings.Contains(got, "-progressive had no effect") || strings.Contains(got, "mixed context assembly") {
+		t.Fatalf("warning = %q", got)
 	}
 }
 

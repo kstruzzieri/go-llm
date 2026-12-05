@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 )
 
@@ -640,18 +642,38 @@ func TestResolveBackend_IgnoredOverrideWarningNamesTheActiveUseCase(t *testing.T
 }
 
 // #857: the backend line is the first -v detail (workspace became a golem
-// row, and the first headless detail ahead of these), never a batch line.
+// row, and the first headless detail ahead of these); PR 3 retired the batch.
+// The discovery details follow it, before the other fixed details, and an
+// MCP truncation detail follows the MCP line.
 func TestStartupNotices_BackendLine(t *testing.T) {
+	const backend = "openai-compat backend: resolved to http://127.0.0.1:8083 (configured http://127.0.0.1:8080 did not serve \"gemma4:31b\")"
 	info := startupInfo{
-		backendLine: "openai-compat backend: resolved to http://127.0.0.1:8083 (configured http://127.0.0.1:8080 did not serve \"gemma4:31b\")",
-		memoryLine:  "memory: enabled",
+		backendLine:    backend,
+		memoryLine:     "memory: enabled",
+		mcpLine:        "mcp: 1 tool from 1 server",
+		delegateLine:   "delegate: enabled -> agent",
+		backendDetails: []string{"openai-compat discovery: port scan skipped for p (it has an api_key)", "openai-compat discovery: no local server served gemma4:31b"},
+		mcpDetails:     []string{"mcp: fs: tool read description truncated to 7 bytes"},
 	}
-	lines := startupFixedDetails(info)
-	if len(lines) != 2 || !strings.Contains(lines[0], "openai-compat backend: resolved to") {
-		t.Fatalf("details = %q, want the backend line first", lines)
+	want := []string{backend, "openai-compat discovery: port scan skipped for p (it has an api_key)", "openai-compat discovery: no local server served gemma4:31b",
+		"memory: enabled", "mcp: 1 tool from 1 server", "mcp: fs: tool read description truncated to 7 bytes", "delegate: enabled -> agent"}
+	if lines := startupFixedDetails(info); !slices.Equal(lines, want) {
+		t.Fatalf("details =\n%q\nwant\n%q", lines, want)
 	}
-	if batch := startupNotices(info); len(batch) != 0 {
-		t.Fatalf("batch = %q, want the backend line only in the details", batch)
+}
+
+// The startup fixed details are appended, never assigned over: a detail
+// recorded earlier survives, and the bootstrap details still sit right after
+// the backend line and its details.
+func TestFixedDetailsAppendAfterEarlierDetails(t *testing.T) {
+	const backend, scan = "openai-compat backend: using http://127.0.0.1:8083 from -base-url (discovery disabled)",
+		"openai-compat discovery: port scan skipped for p (it has an api_key)"
+	v := &startupView{fixedDetails: []string{"early: detail"}, bootstrap: []bootstrapIssue{{provider: "sum", op: "list"}}}
+	v.addFixedDetails(startupInfo{backendLine: backend, backendDetails: []string{scan}, memoryLine: "memory: enabled"})
+	chain := []chainOutcome{{chain: chainAgent, key: provider.ModelKey{Provider: "sum", Model: "m"}, cause: outcomeLookupFailed}}
+	want := []string{"early: detail", backend, scan, "bootstrap: sum: model list failed", "memory: enabled"}
+	if got := v.fixed(chain); !slices.Equal(got, want) {
+		t.Errorf("details =\n%q\nwant\n%q", got, want)
 	}
 }
 

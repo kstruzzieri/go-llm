@@ -5,11 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -41,6 +45,123 @@ func TestEnableRetrieve_NoRagSuppressesNotice(t *testing.T) {
 	}
 }
 
+// resolvedDisk is the file SQLite opens for p, the path a problem names.
+func resolvedDisk(t *testing.T, p string) string {
+	t.Helper()
+	_, disk, err := sqlitedsn.Resolve(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return disk
+}
+
+// An automatic-index path that failed validation is no path: discovery must
+// not read an index pointer relative to the working directory (an unrelated
+// .active.json there), and the data-directory problem stands alone. An
+// explicit -rag-db is still opened.
+func TestEnableRetrieve_RefusedAutoPathSkipsDiscovery(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile(".active.json", []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{})
+	if got.reader != nil || got.issue != nil || !got.suppressNotice {
+		t.Errorf("refused auto path = reader %v, issue %+v, suppressNotice %v; want nothing but a suppressed notice",
+			got.reader != nil, got.issue, got.suppressNotice)
+	}
+	missing := filepath.Join(t.TempDir(), "missing.db")
+	got = enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: missing})
+	if got.issue == nil || got.issue.kind != retrieveNotFound {
+		t.Errorf("explicit -rag-db issue = %+v, want not found", got.issue)
+	}
+}
+
+func TestEnableRetrieve_ExplicitPathAndURI(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	const file = "source #1%.db"
+	target := filepath.Join(dir, file)
+	seedIndex(t, target, "workspace:k", "ollama/nomic")
+	removeSQLiteSidecars(t, target)
+	u, err := sqlitedsn.FileURL(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The read-only opener overrides mode (including duplicates) and cache.
+	u.RawQuery = "mode=memory&mode=rwc&cache=shared&opaque=SYNTH_OPTION"
+	for _, input := range []string{file, u.String(), "file:" + url.PathEscape(file) + "?mode=ro"} {
+		result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: input})
+		if result.reader == nil {
+			t.Fatalf("open %q: issue %+v", input, result.issue)
+		}
+		if err := result.reader.closeAfterDrain(); err != nil {
+			t.Fatal(err)
+		}
+		if result.issue != nil || result.line != "retrieve: rag-db "+displayField(target) {
+			t.Errorf("open %q: issue %+v, disclosure %q; want only the resolved path", input, result.issue, result.line)
+		}
+	}
+	u.RawQuery = "_pragma=busy_timeout(100)&opaque=SYNTH_OPTION"
+	result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: u.String()})
+	if result.reader != nil || result.issue == nil || result.issue.kind != retrieveUnreadable ||
+		result.issue.path != target || strings.Contains(result.issue.detail, "SYNTH_OPTION") {
+		t.Errorf("the read-only opener must still reject caller pragmas: %+v", result)
+	}
+	for _, tc := range []struct {
+		name string
+		kind retrieveIssueKind
+	}{{"missing.db", retrieveNotFound}, {".", retrieveDirectory}} {
+		path := filepath.Join(dir, tc.name)
+		u, err := sqlitedsn.FileURL(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.RawQuery = "mode=ro&opaque=SYNTH_OPTION"
+		result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: u.String()})
+		if result.reader != nil || result.issue == nil || result.issue.kind != tc.kind ||
+			result.issue.path != path || strings.Contains(result.issue.detail, "SYNTH_OPTION") {
+			t.Errorf("open %q: issue %+v; want kind %v at %q", u.String(), result.issue, tc.kind, path)
+		}
+	}
+	assertNoSQLiteSidecars(t, target)
+}
+
+func TestEnableRetrieve_ExplicitSymlinkBeforeParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves parent components lexically")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	nested := filepath.Join(root, "physical", "nested")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(nested, "link"); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "physical", "source.db")
+	seedIndex(t, target, "workspace:k", "ollama/nomic")
+	// Lexical cleaning would instead open root/source.db.
+	for _, input := range []string{"link/../source.db", "file:link/../source.db?mode=ro"} {
+		result := enableRetrieve(t.Context(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: input})
+		if result.reader == nil {
+			t.Fatalf("open %q: issue %+v", input, result.issue)
+		}
+		if err := result.reader.closeAfterDrain(); err != nil {
+			t.Fatal(err)
+		}
+		if result.line != "retrieve: rag-db "+displayField(target) {
+			t.Errorf("open %q: disclosure %q, want target %q", input, result.line, target)
+		}
+	}
+}
+
 func TestEnableRetrieve_AutoRegistersOnMatch(t *testing.T) {
 	dataDir := t.TempDir()
 	dbPath := filepath.Join(dataDir, "indexes", "k.db")
@@ -51,7 +172,7 @@ func TestEnableRetrieve_AutoRegistersOnMatch(t *testing.T) {
 		autoDBPath: dbPath, workspaceID: "workspace:k",
 	})
 	if got.reader == nil {
-		t.Fatalf("auto index with matching vsid should register; warns=%v", got.warns)
+		t.Fatalf("auto index with matching vsid should register; issue=%+v", got.issue)
 	}
 	if !strings.Contains(got.line, "auto index") {
 		t.Errorf("startup line = %q, want auto-index disclosure", got.line)
@@ -70,8 +191,12 @@ func TestEnableRetrieve_AutoDisablesOnMismatch(t *testing.T) {
 	if got.reader != nil {
 		t.Error("mismatched auto index must not register retrieve")
 	}
-	if len(got.warns) == 0 || !strings.Contains(got.warns[0], "golem index -full") {
-		t.Errorf("auto mismatch warning should suggest -full: %v", got.warns)
+	want := retrieveIssue{kind: retrieveMismatch, stored: "ollama/OLD", expected: []string{"ollama/nomic"}}
+	if got.issue == nil || !reflect.DeepEqual(*got.issue, want) {
+		t.Fatalf("issue = %+v, want %+v", got.issue, want)
+	}
+	if fix := partsText(got.issue.problem(repairFacts{}).fix); !strings.Contains(fix, "golem index -full") {
+		t.Errorf("auto mismatch repair should suggest -full: %q", fix)
 	}
 	if !got.suppressNotice {
 		t.Error("a disabled-but-present auto index must suppress the contradictory generic no-index notice")
@@ -92,8 +217,13 @@ func TestEnableRetrieve_AutoRejectsIncompleteLegacyIndex(t *testing.T) {
 	if got.reader != nil {
 		t.Error("auto-discovery without a valid sidecar must not register")
 	}
-	if len(got.warns) != 1 || !strings.Contains(got.warns[0], "incomplete legacy index") {
-		t.Errorf("warning = %v, want incomplete legacy index", got.warns)
+	// The stage is the generation lookup, refused as an incomplete legacy
+	// index; the issue keeps no machine text.
+	if _, err := resolveActiveGeneration(context.Background(), dbPath, "workspace:k"); err == nil || !strings.Contains(err.Error(), "incomplete legacy index") {
+		t.Fatalf("lookup err = %v, want incomplete legacy index", err)
+	}
+	if got.issue == nil || !reflect.DeepEqual(*got.issue, retrieveIssue{kind: retrieveUnreadable}) {
+		t.Errorf("issue = %+v, want the automatic index unreadable", got.issue)
 	}
 	if !got.suppressNotice {
 		t.Error("specific invalid-index warning must suppress the contradictory generic notice")
@@ -111,11 +241,12 @@ func TestEnableRetrieve_ExplicitMismatchHintHasNoFull(t *testing.T) {
 	if got.reader != nil {
 		t.Error("explicit -rag-db with mismatched vsid must not register")
 	}
-	if len(got.warns) == 0 {
-		t.Fatal("explicit mismatch should warn")
+	want := retrieveIssue{kind: retrieveMismatch, explicit: true, path: resolvedDisk(t, dbPath), stored: "ollama/OLD", expected: []string{"ollama/nomic"}}
+	if got.issue == nil || !reflect.DeepEqual(*got.issue, want) {
+		t.Fatalf("issue = %+v, want %+v", got.issue, want)
 	}
-	if strings.Contains(got.warns[0], "golem index -full") {
-		t.Errorf("explicit -rag-db mismatch must NOT suggest golem index -full: %q", got.warns[0])
+	if e := entryTextOf(got.issue.problem(repairFacts{})); strings.Contains(e.headline+e.reason+e.fix, "golem index -full") {
+		t.Errorf("explicit -rag-db mismatch must NOT suggest golem index -full: %+v", e)
 	}
 }
 
@@ -129,11 +260,15 @@ func TestEnableRetrieve_ExplicitLegacyEmbeddingFormatRefusesWithoutMutation(t *t
 	}
 
 	got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{ragDB: dbPath})
-	if got.reader != nil || len(got.warns) != 1 {
-		t.Fatalf("explicit legacy result = %+v", got)
+	if got.reader != nil || got.issue == nil || !reflect.DeepEqual(*got.issue, retrieveIssue{kind: retrieveFormat, explicit: true, path: resolvedDisk(t, dbPath)}) {
+		t.Fatalf("explicit legacy result = %+v, issue %+v", got, got.issue)
 	}
-	if warning := got.warns[0]; !strings.Contains(warning, "legacy-json-f64") || !strings.Contains(warning, "will not") {
-		t.Fatalf("warning = %q, want format and no-migration guidance", warning)
+	if reason := partsText(got.issue.problem(repairFacts{}).reason); !strings.Contains(reason, "will not migrate") {
+		t.Fatalf("reason = %q, want no-migration guidance", reason)
+	}
+	// The stage's machine text still names the format.
+	if _, _, _, err := buildGatedRetriever(context.Background(), embedCfg(), &provider.Router{}, dbPath, expectedVectorSpaces(embedCfg()), nil, false, nil, nil); err == nil || !strings.Contains(err.Error(), "legacy-json-f64") || !strings.Contains(err.Error(), "will not") {
+		t.Fatalf("stage err = %v, want format and no-migration guidance", err)
 	}
 	after, err := os.ReadFile(dbPath)
 	if err != nil {
@@ -327,7 +462,7 @@ func TestEnableRetrievePartialIsTyped(t *testing.T) {
 		}
 		got := enableRetrieve(context.Background(), embedCfg(), &provider.Router{}, retrieveOpts{autoDBPath: dbPath, workspaceID: "workspace:k"})
 		if got.reader == nil {
-			t.Fatalf("index not admitted: %v", got.warns)
+			t.Fatalf("index not admitted: %+v", got.issue)
 		}
 		t.Cleanup(func() { _ = got.reader.closeAfterDrain() })
 		switch {

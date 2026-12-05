@@ -271,5 +271,19 @@ func checkLegacyKeyDir(path, keyDir string) error {
 	if !legacyInfo.IsDir() {
 		return nil
 	}
-	return fmt.Errorf("memory: signing keys for %q are in %q, where go-llm kept them before it resolved database paths (#648); move that directory to %q (mv %q %q) and reopen", path, legacy, keyDir, legacy, keyDir)
+	return &LegacyKeyDirError{Path: path, Legacy: legacy, KeyDir: keyDir}
+}
+
+// LegacyKeyDirError is the refusal DefaultRecordKeyDir (and so
+// OpenRecordStore) returns while a record store's signing keys are still in
+// Legacy, the directory derived from the raw database path Path, where go-llm
+// kept them before #648. The operator moves Legacy to KeyDir, beside the file
+// SQLite opens, and reopens.
+type LegacyKeyDirError struct {
+	Path, Legacy, KeyDir string
+}
+
+// Error names both directories and the move to make.
+func (e *LegacyKeyDirError) Error() string {
+	return fmt.Sprintf("memory: signing keys for %q are in %q, where go-llm kept them before it resolved database paths (#648); move that directory to %q (mv %q %q) and reopen", e.Path, e.Legacy, e.KeyDir, e.Legacy, e.KeyDir)
 }

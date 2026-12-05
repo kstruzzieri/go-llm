@@ -320,21 +320,17 @@ func openTestTerminal(t *testing.T) *os.File {
 	return terminal
 }
 
-// #857: the warnings stay in the batch; the no-index line is a start -v
-// detail, the recommendation notice a live one, and the workspace a golem row.
+// #857: the no-index line is a start -v detail, the recommendation notice a
+// live one, and the workspace a golem row. PR 3 retired the batch: its
+// warnings are problems or details (TestNoLegacyBatchMatrix).
 func TestStartupNotices(t *testing.T) {
-	info := startupInfo{
-		bootstrapWarns:  []error{errors.New("provider lab: refresh models failed")},
-		preflightWarns:  []string{`agent fallback "ollama/m1" is not tool-capable (chat|stream|tool_call)`},
-		retrieveOmitted: true,
-	}
+	info := startupInfo{retrieveOmitted: true}
 	sess := &replSession{selection: modelSelection{useRecommend: true, useCase: "agent"}}
 	for _, tc := range []struct {
 		where string
 		lines []string
 		want  []string
 	}{
-		{"batch", startupNotices(info), []string{"warning: provider lab: refresh models failed", "ollama/m1"}},
 		{"start details", startupStartDetails(info), []string{"retrieve unavailable: no RAG index configured; using file/search tools"}},
 		{"live details", liveDetails(sess, false), []string{"no defaults.agent configured; using model recommendation"}},
 		{"workspace row", []string{partsText(workspaceParts("/abs/root", "new session"))}, []string{"/abs/root  (new session)"}},
@@ -368,18 +364,14 @@ func TestStartupNotices_PlanningFallbackSource(t *testing.T) {
 }
 
 func TestStartupNotices_RequestedRetrieveSuppressesGenericLine(t *testing.T) {
-	info := startupInfo{
-		retrieveOmitted:   true,
-		retrieveRequested: true,
-		preflightWarns:    []string{`retrieve disabled: rag-db "/x.db": no such file or directory`},
-	}
-	// #857: the warning stays in the batch; the generic line would be a detail.
-	joined := strings.Join(slices.Concat(startupNotices(info), startupFixedDetails(info), startupStartDetails(info)), "\n")
-	if !strings.Contains(joined, "retrieve disabled:") {
-		t.Errorf("expected the specific retrieve-disabled reason, got:\n%s", joined)
-	}
-	if strings.Contains(joined, "no RAG index configured") {
-		t.Errorf("generic no-index line must be suppressed when -rag-db was requested, got:\n%s", joined)
+	// #857: the specific reason is a problem (TestRetrieveStartupStages); the
+	// generic line, a detail, is suppressed only when retrieval was requested.
+	for _, requested := range []bool{false, true} {
+		info := startupInfo{retrieveOmitted: true, retrieveRequested: requested}
+		joined := strings.Join(slices.Concat(startupFixedDetails(info), startupStartDetails(info)), "\n")
+		if got := strings.Contains(joined, "no RAG index configured"); got == requested {
+			t.Errorf("requested=%v: generic no-index line shown=%v:\n%s", requested, got, joined)
+		}
 	}
 }
 
@@ -562,13 +554,14 @@ func TestMainFeedbackConstructionGate(t *testing.T) {
 		return nil, errors.New("open failed")
 	}
 
-	service, warning := openConfiguredFeedback(context.Background(), false, root, "", getenv, func(string) {}, opener)
-	if service != nil || warning != "" || paths != 0 || opens != 0 {
-		t.Fatalf("flag-off gate: service=%v warning=%q paths=%d opens=%d", service, warning, paths, opens)
+	service, issue := openConfiguredFeedback(context.Background(), false, root, "", getenv, func(string) {}, opener)
+	if service != nil || issue != (storeIssue{}) || paths != 0 || opens != 0 {
+		t.Fatalf("flag-off gate: service=%v issue=%+v paths=%d opens=%d", service, issue, paths, opens)
 	}
-	service, warning = openConfiguredFeedback(context.Background(), true, root, filepath.Join(t.TempDir(), "feedback.db"), getenv, func(string) {}, opener)
-	if service != nil || opens != 1 || strings.Count(warning, "behavioral feedback disabled") != 1 {
-		t.Fatalf("open failure: service=%v warning=%q opens=%d", service, warning, opens)
+	db := filepath.Join(t.TempDir(), "feedback.db")
+	service, issue = openConfiguredFeedback(context.Background(), true, root, db, getenv, func(string) {}, opener)
+	if want := (storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, db), explicit: true}); service != nil || opens != 1 || issue != want {
+		t.Fatalf("open failure: service=%v issue=%+v opens=%d; want %+v", service, issue, opens, want)
 	}
 }
 
@@ -616,7 +609,7 @@ func TestRunFeedbackConstructionGate(t *testing.T) {
 				t.Fatalf("feedback opens = %d, want %d", opens, tc.wantOpens)
 			}
 			warningText := readRunTestFile(t, stderr)
-			if got := strings.Count(warningText, "behavioral feedback disabled"); got != tc.wantWarnings {
+			if got := strings.Count(warningText, "behavioral feedback is off:"); got != tc.wantWarnings {
 				t.Fatalf("feedback warnings = %d, want %d; stderr:\n%s", got, tc.wantWarnings, warningText)
 			}
 			if strings.Contains(warningText, "behavioral feedback: attempted=") {
@@ -682,9 +675,9 @@ func TestRunReportsDerivedInputCeilingFromFingerprint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handle, warning := openCapProbeStore(context.Background(), os.Getenv, root)
-	if handle == nil || warning != "" {
-		t.Fatalf("open fingerprint store = %v, warning %q", handle, warning)
+	handle, issue := openCapProbeStore(context.Background(), os.Getenv, root)
+	if handle == nil || issue != (storeIssue{}) {
+		t.Fatalf("open fingerprint store = %v, issue %+v", handle, issue)
 	}
 	if err := handle.Profiles().Save(context.Background(), fingerprint.Profile{
 		BackendID:        "test",
@@ -737,7 +730,7 @@ func TestRunWarnsWhenFingerprintCacheDegradesWithCapProbeDisabled(t *testing.T) 
 	if !errors.Is(err, errStop) {
 		t.Fatalf("run error = %v, want test stop", err)
 	}
-	if got := readRunTestFile(t, stderr); !strings.Contains(got, "fingerprint cache degraded to in-memory") {
+	if got := readRunTestFile(t, stderr); !strings.Contains(flat(got), "capability check results last for this run only: "+filepath.Join(blocker, "golem", "fingerprints.db")+" could not be opened") {
 		t.Fatalf("stderr missing fingerprint degradation warning:\n%s", got)
 	}
 }
@@ -1450,17 +1443,17 @@ func TestShouldPlanSummarize(t *testing.T) {
 }
 
 func applyOneShotForTest(f flags) flags {
-	f, _ = applyOneShotMode(f)
+	f, _ = applyOneShotMode(f, f)
 	return f
 }
 
 func applyTaskForTest(f flags) flags {
-	f, _ = applyTaskMode(f)
+	f, _ = applyTaskMode(f, f)
 	return f
 }
 
 func applyGoalForTest(f flags) flags {
-	f, _ = applyGoalMode(f)
+	f, _ = applyGoalMode(f, f)
 	return f
 }
 
@@ -1896,7 +1889,8 @@ func TestValidateFlags_PlanRejectsAmbientToolFlags(t *testing.T) {
 }
 
 func TestApplyTaskMode_DisablesPersistentAndAmbientState(t *testing.T) {
-	f, _ := applyTaskMode(flags{planPath: "plan.json", agentMemory: true})
+	asked := flags{planPath: "plan.json", agentMemory: true}
+	f, _ := applyTaskMode(asked, asked)
 	if !f.noSession || !f.noCompress || !f.noMemory || !f.noAutoIndex || !f.noRag || f.agentMemory {
 		t.Fatalf("task-mode defaults not applied: %+v", f)
 	}
@@ -1918,18 +1912,20 @@ func TestValidateFlags_PlanRequiresBothApprovals(t *testing.T) {
 	}
 }
 
-func TestApplyTaskMode_WarnsOnIgnoredFlags(t *testing.T) {
-	f, warns := applyTaskMode(flags{planPath: "plan.json", trace: true})
-	if len(warns) == 0 {
-		t.Fatal("expected a warning when -trace is set in task mode")
+func TestApplyTaskMode_ReportsIgnoredFlags(t *testing.T) {
+	asked := flags{planPath: "plan.json", trace: true}
+	f, ignored := applyTaskMode(asked, asked)
+	if len(ignored) != 1 || partsText(ignored[0].problem().headline) != "-trace was ignored for task mode's work" {
+		t.Fatalf("expected one problem when -trace is set in task mode, got %+v", ignored)
 	}
 	if !f.noSession {
 		t.Fatalf("task-mode defaults should still apply: %+v", f)
 	}
 
-	_, warns = applyTaskMode(flags{planPath: "plan.json"})
-	if len(warns) != 0 {
-		t.Fatalf("expected no warnings when no ignored flags are set, got %v", warns)
+	asked = flags{planPath: "plan.json"}
+	_, ignored = applyTaskMode(asked, asked)
+	if len(ignored) != 0 {
+		t.Fatalf("expected no problems when no ignored flags are set, got %v", ignored)
 	}
 }
 
@@ -2073,7 +2069,8 @@ func TestParseFlags_AgentflowWorkflowRouting(t *testing.T) {
 }
 
 func TestApplyGoalMode_DisablesAmbientStateButKeepsProjectContext(t *testing.T) {
-	f, _ := applyGoalMode(flags{goalSet: true, agentMemory: true, feedback: true, feedbackDB: "x.db"})
+	asked := flags{goalSet: true, agentMemory: true, feedback: true, feedbackDB: "x.db"}
+	f, _ := applyGoalMode(asked, asked)
 	if !f.noSession || !f.noCompress || !f.noMemory || !f.noAutoIndex || !f.noRag || f.agentMemory {
 		t.Fatalf("planning-mode ambient shutdown not applied: %+v", f)
 	}
@@ -2084,46 +2081,46 @@ func TestApplyGoalMode_DisablesAmbientStateButKeepsProjectContext(t *testing.T) 
 		t.Fatal("planning mode must leave project context enabled")
 	}
 	// Non-goal flags flow through untouched.
-	g, warns := applyGoalMode(flags{})
-	if g.noSession || g.noRag || len(warns) != 0 {
-		t.Fatalf("applyGoalMode must be a no-op without -goal: %+v warns=%v", g, warns)
+	g, ignored := applyGoalMode(flags{}, flags{})
+	if g.noSession || g.noRag || len(ignored) != 0 {
+		t.Fatalf("applyGoalMode must be a no-op without -goal: %+v ignored=%v", g, ignored)
 	}
 }
 
-func TestApplyGoalMode_WarnsOnIgnoredFlags(t *testing.T) {
-	_, warns := applyGoalMode(flags{goalSet: true, sessionID: "chat"})
-	if len(warns) == 0 {
-		t.Fatal("expected a warning when -session is set in planning mode")
+func TestApplyGoalMode_ReportsIgnoredFlags(t *testing.T) {
+	for _, tc := range []struct {
+		asked flags
+		want  string
+	}{
+		{flags{goalSet: true, sessionID: "chat"}, "-session was ignored: planning mode keeps no session"},
+		{flags{goalSet: true, trace: true}, "-trace was ignored for planning mode's work"},
+	} {
+		_, ignored := applyGoalMode(tc.asked, tc.asked)
+		if len(ignored) != 1 || partsText(ignored[0].problem().headline) != tc.want {
+			t.Fatalf("applyGoalMode(%+v) = %+v, want one problem %q", tc.asked, ignored, tc.want)
+		}
 	}
-	_, warns = applyGoalMode(flags{goalSet: true, trace: true})
-	if len(warns) == 0 {
-		t.Fatal("expected a warning when -trace is set in planning mode")
-	}
-	_, warns = applyGoalMode(flags{goalSet: true})
-	if len(warns) != 0 {
-		t.Fatalf("expected no warnings when no ignored flags are set, got %v", warns)
+	_, ignored := applyGoalMode(flags{goalSet: true}, flags{goalSet: true})
+	if len(ignored) != 0 {
+		t.Fatalf("expected no problems when no ignored flags are set, got %v", ignored)
 	}
 }
 
 func TestApplyGoalMode_ThinkIsClearedLoudly(t *testing.T) {
 	// -think cannot take effect in planning mode: the planner force-disables
 	// extended thinking, and the flag sets nothing else. It must be IGNORED
-	// LOUDLY -- a warning plus a cleared flag -- and the cleared flag is also
+	// LOUDLY -- a problem plus a cleared flag -- and the cleared flag is also
 	// what guarantees the startup think lookup performs no registry reads in
 	// goal mode (#476 D4): resolveThinkOptions with an empty flag value
 	// returns before touching the chain.
-	f, warns := applyGoalMode(flags{goalSet: true, think: "hard"})
+	asked := flags{goalSet: true, think: "hard"}
+	f, ignored := applyGoalMode(asked, asked)
 	if f.think != "" {
 		t.Errorf("think = %q, want cleared", f.think)
 	}
-	found := false
-	for _, w := range warns {
-		if strings.Contains(w, "-think ignored") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("no -think warning surfaced; a silently dead flag is worse than a rejected one: %v", warns)
+	const want = "-think was ignored: the planner turns thinking off | The plan is written without extended thinking. | drop -think"
+	if len(ignored) != 1 || problemText(ignored[0].problem()) != want {
+		t.Errorf("no -think problem surfaced; a silently dead flag is worse than a rejected one: want %q, got %+v", want, ignored)
 	}
 }
 
@@ -2266,18 +2263,13 @@ func TestScratchFlagRequiresAllowExec(t *testing.T) {
 
 func TestScratchFlagDroppedInOneShotMode(t *testing.T) {
 	f := flags{promptSet: true, allowExec: true, scratch: true}
-	out, warns := applyOneShotMode(f)
+	out, ignored := applyOneShotMode(f, f)
 	if out.scratch || out.allowExec {
 		t.Fatalf("one-shot must drop scratch with exec: %+v", out)
 	}
-	found := false
-	for _, w := range warns {
-		if strings.Contains(w, "-scratch") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("dropping -scratch in one-shot mode must warn about -scratch specifically")
+	const want = "-scratch was ignored: it needs an interactive -allow-exec"
+	if len(ignored) != 2 || partsText(ignored[1].problem().headline) != want {
+		t.Fatalf("dropping -scratch in one-shot mode must be its own problem %q, got %+v", want, ignored)
 	}
 }
 
@@ -2481,26 +2473,19 @@ func TestAgentflowEnvValidationKeepsModeExitCodes(t *testing.T) {
 // #856: startup notices carry names from models.json and the workspace path,
 // which may come from an untrusted checkout; none reaches the terminal raw.
 func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
-	got := startupNotices(startupInfo{
-		bootstrapWarns: []error{errors.New("first line\nsecond line")},
-		preflightWarns: []string{"cache at /r\x1b]0;owned\x07"},
-	})
-	if len(got) != 2 {
-		t.Fatalf("startup notices = %q, want the two lines", got)
-	}
-	for _, line := range got {
-		if strings.ContainsAny(line, "\x1b\x07\n") {
-			t.Fatalf("startup notice = %q, want one inert line", line)
-		}
-	}
-	// #857: the safe-fallback ceiling and the think ignore are problems now;
-	// the names they carry reach their entries cleaned.
+	// #857: the safe-fallback ceiling, the think ignore and the retrieval
+	// problems (PR 3 retired the batch) are entries; the names they carry
+	// reach them cleaned.
 	ceiling := inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "x\ny", fallbackSelectors: []string{"x\ny"}}
 	think := thinkIgnored{model: "tag\nvariant/\x1b[2J"}
 	for _, e := range []attentionEntry{ceiling.problem(repairFacts{configPath: "~/m.json", loaded: true}), think.problem()} {
 		if text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{e}, false, ""); strings.ContainsAny(text, "\x1b\x07") || strings.Count(text, "\n") != 3 {
 			t.Errorf("entry = %q, want three inert lines under the rule", text)
 		}
+	}
+	hostile := retrieveIssue{kind: retrieveMismatch, path: "/r\x1b]0;owned\x07.db", stored: "first line\nsecond line", expected: []string{"x\x1b[2J"}}
+	if text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{hostile.problem(repairFacts{})}, false, ""); strings.ContainsAny(text, "\x1b\x07") || strings.Contains(text, "line\nsecond") {
+		t.Errorf("retrieval entry = %q, want its path and vector spaces inert", text)
 	}
 	// #857: the workspace moved to the golem section, cleaned per field.
 	if row := partsText(workspaceParts("/r\x1b]0;owned\x07\nnext", "new session")); row != `/r\x1b]0;owned\a\nnext  (new session)` {
@@ -2512,14 +2497,7 @@ func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
 // returns the exit code, stdout and stderr.
 func runMainOutputs(t *testing.T, args ...string) (exit int, stdout, stderr string) {
 	t.Helper()
-	in, err := os.Open(os.DevNull)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = in.Close() }()
-	_, out, errOut := runTestFiles(t)
-	exit = runGolemMainFiles(t, in, out, errOut, nil, args...)
-	return exit, readRunTestFile(t, out), readRunTestFile(t, errOut)
+	return runMainEnv(t, nil, args...)
 }
 
 // fatalFrom is main's fatal rendering in stderr: from its summary line on.
@@ -2750,15 +2728,16 @@ func TestGoalBaseURLProbeAllEndpoint(t *testing.T) {
 	}
 }
 
-// TestFatalPreflightKeepsLegacyWarnings pins a backend warning folded into a
-// fatal preflight: today's "golem: <warning>" line, then the summary.
-func TestFatalPreflightKeepsLegacyWarnings(t *testing.T) {
+// TestFatalPreflightFlushesBackendProblem: a backend warning folded into a
+// fatal preflight's error (machine text) is a problem in the failure flush,
+// before main's summary, and never a "golem: <warning>" line (#857 C1).
+func TestFatalPreflightFlushesBackendProblem(t *testing.T) {
 	cfg := recommend857(t)
 	_, _, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-base-url", "http://127.0.0.1:1", "-output-format", "json")...)
-	want := "golem: -base-url ignored: no openai-compat agent provider to apply it to (no applicable agent route, unresolvable, or primary model's provider is not openai-compat)\n" +
-		"golem: no recommended model could be confirmed to call tools\n   Golem does not start."
-	if !strings.Contains(stderr, want) {
-		t.Errorf("stderr =\n%s\nwant it to contain\n%s", stderr, want)
+	flushed, fatal, ok := strings.Cut(stderr, "golem: no recommended model could be confirmed to call tools\n   Golem does not start.")
+	want := "golem: 1 needs attention 1 -base-url was ignored: the active primary is not an openai-compat agent provider"
+	if !ok || !strings.Contains(flat(flushed), want) || strings.Contains(stderr, "-base-url ignored:") || strings.Contains(fatal, "-base-url") {
+		t.Errorf("stderr =\n%s\nwant the flush to hold %q before the summary, and no legacy line", stderr, want)
 	}
 }
 

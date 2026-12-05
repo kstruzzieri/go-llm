@@ -23,26 +23,14 @@ const (
 const sourceSummaryRegion = "SOURCE"
 
 // progressiveNoChainIndexWarning is for `golem index`, where -progressive controls
-// summary generation only. resolveSummarizeChain returns an empty chain whenever no
+// summary generation only; the main command's is a problem (#857 C12).
+// resolveSummarizeChain returns an empty chain whenever no
 // summarize/analysis/chat default resolves, which includes the zero-config
 // path where no models.json is discovered and providerbootstrap synthesizes a
 // config with no Defaults at all.
 const progressiveNoChainIndexWarning = "-progressive had no effect: no summarize, analysis, " +
 	"or chat default is configured, so no summary model could be selected; " +
 	"sources keep the deterministic metadata overview"
-
-// progressiveNoChainMixedWarning is for the main command, where -progressive
-// also enables mixed context assembly even when no summary model is available.
-const progressiveNoChainMixedWarning = "-progressive could not generate source summaries: no summarize, analysis, " +
-	"or chat default is configured, so sources keep the deterministic metadata overview; " +
-	"mixed context assembly remains enabled"
-
-func progressiveNoChainWarning(mixed bool) string {
-	if mixed {
-		return progressiveNoChainMixedWarning
-	}
-	return progressiveNoChainIndexWarning
-}
 
 // Changing this prompt or its JSON contract in a non-comparable way requires
 // bumping rag.SourceSummaryFormatVersion.

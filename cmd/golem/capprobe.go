@@ -11,19 +11,21 @@ import (
 
 // openCapProbeStore opens the shared fingerprint/capability store through
 // fingerprint.OpenSharedStore (hardened path, in-memory fallback, sidecar
-// re-chmod on every write) and returns it with its warning, empty when there is
-// nothing to report. It returns a nil store when even the in-memory fallback
-// failed. Never fatal. With capability probing on, golem reads and writes
-// capability answers through Log(); it no longer writes the legacy probe table.
-func openCapProbeStore(ctx context.Context, getenv func(string) string, root string) (*fingerprint.SharedStore, string) {
+// re-chmod on every write) and returns it with its problem (the zero issue
+// when there is nothing to report). It returns a nil store, and a
+// featureCapDisabled issue, when even the in-memory fallback failed. Never
+// fatal. With capability probing on, golem reads and writes capability
+// answers through Log(); it no longer writes the legacy probe table.
+func openCapProbeStore(ctx context.Context, getenv func(string) string, root string) (*fingerprint.SharedStore, storeIssue) {
 	s, err := fingerprint.OpenSharedStore(ctx, getenv, root)
 	if err != nil { // misuse only: a nil ctx or getenv
-		return nil, "fingerprint cache disabled: " + err.Error()
+		return nil, storeIssue{feature: featureCapDisabled, cause: storeOpen}
 	}
-	if s.Status() == fingerprint.StoreDisabled {
-		return nil, s.Warning()
+	si := capStoreOutcome(s.Status(), s.Cause(), getenv, root)
+	if si.feature == featureCapDisabled {
+		return nil, si
 	}
-	return s, s.Warning()
+	return s, si
 }
 
 // openModelsStore is how `golem models` opens the store: openCapProbeStore,

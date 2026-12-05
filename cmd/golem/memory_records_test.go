@@ -3,17 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/signing"
 )
 
 func TestAgentMemorySystemFragment(t *testing.T) {
@@ -50,8 +55,8 @@ func TestOpenMemoryRuntimeDualStores(t *testing.T) {
 		return ""
 	}
 	rt := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true, nil)
-	if len(rt.warns) != 0 {
-		t.Fatalf("warns: %v", rt.warns)
+	if len(rt.issues) != 0 {
+		t.Fatalf("issues: %+v", rt.issues)
 	}
 	if rt.user == nil || rt.records == nil || rt.db == nil {
 		t.Fatalf("stores not constructed: %+v", rt)
@@ -80,8 +85,8 @@ func TestOpenMemoryRuntimeRecordsOnly(t *testing.T) {
 		return ""
 	}
 	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", false, true, nil)
-	if len(rt.warns) != 0 {
-		t.Fatalf("warns: %v", rt.warns)
+	if len(rt.issues) != 0 {
+		t.Fatalf("issues: %+v", rt.issues)
 	}
 	if rt.user != nil {
 		t.Error("user store constructed though not requested")
@@ -98,9 +103,9 @@ func TestOpenMemoryRuntimeFailOpen(t *testing.T) {
 	if rt.user != nil || rt.records != nil || rt.db != nil {
 		t.Fatalf("expected everything disabled: %+v", rt)
 	}
-	joined := strings.Join(rt.warns, "\n")
-	if !strings.Contains(joined, "memory disabled:") || !strings.Contains(joined, "agent memory disabled:") {
-		t.Errorf("both features must warn: %v", rt.warns)
+	want := []storeIssue{{feature: featureMemory, cause: storeNoDataDir}, {feature: featureAgentMemory, cause: storeNoDataDir}}
+	if !slices.Equal(rt.issues, want) {
+		t.Errorf("both features must fail: %+v, want %+v", rt.issues, want)
 	}
 }
 
@@ -121,15 +126,20 @@ func TestOpenMemoryRuntimeDBOpenFailure(t *testing.T) {
 	if rt.user != nil || rt.records != nil || rt.db != nil {
 		t.Fatalf("expected everything disabled: %+v", rt)
 	}
-	joined := strings.Join(rt.warns, "\n")
-	if !strings.Contains(joined, "memory disabled:") || !strings.Contains(joined, "agent memory disabled:") {
-		t.Errorf("both features must warn: %v", rt.warns)
+	db := filepath.Join(home, ".local", "share", "golem", "memories.db")
+	if len(rt.issues) != 2 || rt.issues[0].feature != featureMemory || rt.issues[1].feature != featureAgentMemory {
+		t.Fatalf("both features must fail: %+v", rt.issues)
+	}
+	for _, si := range rt.issues {
+		if si.cause != storeOpen || si.resource != db {
+			t.Errorf("issue %+v, want the open of %s", si, db)
+		}
 	}
 }
 
 func TestOpenMemoryRuntimeNothingRequested(t *testing.T) {
 	rt := openMemoryRuntime(context.Background(), func(string) string { return "" }, "/r", false, false, nil)
-	if rt.db != nil || rt.user != nil || rt.records != nil || len(rt.warns) != 0 {
+	if rt.db != nil || rt.user != nil || rt.records != nil || len(rt.issues) != 0 {
 		t.Fatalf("expected zero value: %+v", rt)
 	}
 }
@@ -143,7 +153,7 @@ func TestOpenMemoryRuntimeUserOnlyNoAgentWarn(t *testing.T) {
 		return ""
 	}
 	rt := openMemoryRuntime(context.Background(), getenv, "/some/workspace/root", true, false, nil)
-	if len(rt.warns) != 0 || rt.user == nil || rt.records != nil {
+	if len(rt.issues) != 0 || rt.user == nil || rt.records != nil {
 		t.Fatalf("user-only open wrong: %+v", rt)
 	}
 	if _, err := os.Stat(rt.dbPath + ".keys"); !errors.Is(err, os.ErrNotExist) {
@@ -162,7 +172,7 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 	}
 	ctx := context.Background()
 	rt := openMemoryRuntime(ctx, getenv, "/workspace", true, true, nil)
-	if rt.records == nil || rt.user == nil || len(rt.warns) != 0 {
+	if rt.records == nil || rt.user == nil || len(rt.issues) != 0 {
 		t.Fatalf("initial runtime: %+v", rt)
 	}
 	if len(rt.records.CreatedKeyID()) != 64 {
@@ -183,7 +193,12 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt = openMemoryRuntime(ctx, getenv, "/workspace", true, true, nil)
-	if rt.user == nil || rt.records != nil || rt.db == nil || len(rt.warns) != 1 || !strings.HasPrefix(rt.warns[0], "agent memory disabled:") {
+	keyDir, err := memory.DefaultRecordKeyDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.user == nil || rt.records != nil || rt.db == nil || len(rt.issues) != 1 ||
+		rt.issues[0].feature != featureAgentMemory || rt.issues[0].cause != storeKeys || rt.issues[0].resource != keyDir {
 		t.Fatalf("key loss disabled wrong feature: %+v", rt)
 	}
 	defer func() { _ = rt.db.Close() }()
@@ -192,6 +207,251 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".keys/current.pem"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("lost identity recreated: %v", err)
+	}
+}
+
+// A first open can publish the key and exit before committing the marker.
+func TestRecordIncompleteSigningReportsRecovery(t *testing.T) {
+	data, root := t.TempDir(), t.TempDir()
+	getenv := func(name string) string {
+		if name == "XDG_DATA_HOME" {
+			return data
+		}
+		return ""
+	}
+	rt := openMemoryRuntime(t.Context(), getenv, root, true, false, nil)
+	if rt.db == nil {
+		t.Fatalf("open user memory: %+v", rt.issues)
+	}
+	dbPath := rt.dbPath
+	if err := rt.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	keyDir, err := memory.DefaultRecordKeyDir(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _, err := signing.LoadOrCreateEd25519(filepath.Join(keyDir, "current.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rt = openMemoryRuntime(t.Context(), getenv, root, true, true, nil)
+	if rt.user == nil || rt.records != nil || len(rt.issues) != 1 {
+		t.Fatalf("expected just agent memory to be unavailable: %+v", rt)
+	}
+	defer func() { _ = rt.db.Close() }()
+	e := storeEntry(rt.issues)
+	if got := partsText(e.headline); !strings.Contains(got, shortHome(dbPath)+" has no signing initialization marker") {
+		t.Errorf("headline = %q", got)
+	}
+	if got := partsText(e.reason); got != "Existing key ID: "+key.KeyID() {
+		t.Errorf("reason = %q", got)
+	}
+	fix := partsText(e.fix)
+	for _, want := range []string{"stop writers", "consistent copy of the database", "full signing-key directory", "Initialization and recovery", "docs/memory.md"} {
+		if !strings.Contains(fix, want) {
+			t.Errorf("fix %q is missing %q", fix, want)
+		}
+	}
+	var markers int
+	if err := rt.db.QueryRow("SELECT COUNT(*) FROM memory_record_signing").Scan(&markers); err != nil || markers != 0 {
+		t.Errorf("signing markers after reopen = %d, %v", markers, err)
+	}
+}
+
+// requireLegacyKeyFolder skips unless the .keys folder beside the symlinked
+// dbPath is not the current key folder, the one beside the file SQLite
+// opens. On Unix SQLite opens the link's target, so the folder beside the
+// link is where go-llm kept keys before #648. Windows SQLite opens the
+// link's own path, so that folder is the current one: no legacy case exists.
+func requireLegacyKeyFolder(t *testing.T, dbPath string) {
+	t.Helper()
+	_, disk, err := sqlitedsn.Resolve(dbPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(disk + ".keys"); err == nil {
+		t.Skipf("SQLite opens %s at its own path here: its .keys folder is current, not legacy", dbPath)
+	}
+}
+
+// Keys left where go-llm kept them before #648 (beside a symlinked
+// memories.db, not its target) are their own issue: the repair is the move.
+func TestRecordLegacyKeyDirIsTheMove(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	dbPath, err := memoryDBPathForWorkspace(getenv, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "elsewhere.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, dbPath); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if err := os.Mkdir(dbPath+".keys", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	requireLegacyKeyFolder(t, dbPath)
+	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", true, true, nil)
+	defer func() {
+		if rt.db != nil {
+			_ = rt.db.Close()
+		}
+	}()
+	dir, err := filepath.EvalSymlinks(filepath.Dir(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := storeIssue{feature: featureAgentMemory, cause: storeKeysLegacy, resource: dbPath + ".keys", dest: filepath.Join(dir, "elsewhere.db.keys")}
+	if rt.user == nil || rt.records != nil || !slices.Equal(rt.issues, []storeIssue{want}) {
+		t.Fatalf("runtime %+v, want user memory and the one issue %+v", rt, want)
+	}
+}
+
+// A records-only start (-no-memory -agent-memory) refuses legacy keys before
+// any migration runs: the schema of the database they belong to is left as
+// it was.
+func TestRecordsOnlyLegacyKeyDirLeavesSchemaAlone(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	dbPath, err := memoryDBPathForWorkspace(getenv, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "elsewhere.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, nil, 0o600); err != nil { // version 0: every migration pending
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, dbPath); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if err := os.Mkdir(dbPath+".keys", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	requireLegacyKeyFolder(t, dbPath)
+	rt := openMemoryRuntime(context.Background(), getenv, "/workspace", false, true, nil)
+	if rt.db != nil {
+		_ = rt.db.Close()
+	}
+	if rt.records != nil || len(rt.issues) != 1 || rt.issues[0].cause != storeKeysLegacy {
+		t.Fatalf("runtime %+v, want the legacy-key move alone", rt)
+	}
+	db, err := openMemoryDB(context.Background(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var tables int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'`).Scan(&tables); err != nil {
+		t.Fatal(err)
+	}
+	if tables != 0 {
+		t.Fatalf("legacy-key refusal migrated the database first: %d tables", tables)
+	}
+}
+
+// An initialized store whose key folder was moved aside is opened, not
+// created: the store loads current.pem, and restoring the folder is the
+// repair. A real reopen, no injected error.
+func TestRecordKeyDirMovedAsideIsNotCreated(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	ctx := context.Background()
+	rt := openMemoryRuntime(ctx, getenv, "/workspace", false, true, nil)
+	if rt.records == nil || len(rt.issues) != 0 {
+		t.Fatalf("initial runtime: %+v", rt)
+	}
+	path := rt.dbPath
+	if err := rt.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	keyDir, err := memory.DefaultRecordKeyDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(keyDir, keyDir+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	rt = openMemoryRuntime(ctx, getenv, "/workspace", false, true, nil)
+	if rt.db != nil {
+		_ = rt.db.Close()
+	}
+	want := storeIssue{feature: featureAgentMemory, cause: storeKeys, resource: keyDir}
+	if len(rt.issues) != 1 || rt.issues[0].feature != want.feature || rt.issues[0].cause != want.cause || rt.issues[0].resource != want.resource {
+		t.Fatalf("issues %+v, want %+v", rt.issues, want)
+	}
+	if _, err := os.Stat(filepath.Join(keyDir, "current.pem")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("moved identity recreated: %v", err)
+	}
+}
+
+// A record store that fails on something other than its signing identity
+// (the database, a cancellation) is the shared file's problem, never worded
+// as a key problem.
+func TestRecordNonKeyFailureIsTheStores(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	dbPath, err := memoryDBPathForWorkspace(getenv, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDir, err := memory.DefaultRecordKeyDir(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want storeIssue
+	}{
+		{"database", errors.New("memory: commit record import: MARK"), storeIssue{feature: featureAgentMemory, cause: storeSchema, resource: dbPath}},
+		{"canceled", fmt.Errorf("memory: initialize record signing: %w", context.Canceled), storeIssue{feature: featureAgentMemory, cause: storeOpen, resource: dbPath}},
+		{"keys", fmt.Errorf("MARK: %w", memory.ErrSigningIdentity), storeIssue{feature: featureAgentMemory, cause: storeKeysCreate, resource: keyDir}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := newMemoryRecordStore
+			newMemoryRecordStore = func(context.Context, *sql.DB, memory.RecordStoreConfig) (*memory.MemoryRecordStore, error) {
+				return nil, tc.err
+			}
+			t.Cleanup(func() { newMemoryRecordStore = old })
+			rt := openMemoryRuntime(context.Background(), getenv, "/workspace", true, true, nil)
+			if rt.db != nil {
+				_ = rt.db.Close()
+			}
+			if rt.user == nil || !slices.Equal(rt.issues, []storeIssue{tc.want}) {
+				t.Fatalf("runtime %+v, want user memory and %+v", rt, tc.want)
+			}
+		})
 	}
 }
 
@@ -591,7 +851,7 @@ func TestAgentMemoryPersistsAcrossReopen(t *testing.T) {
 	const sid = "workspace:stable" // default session id is stable across restarts
 	rt := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true, nil)
 	if rt.records == nil {
-		t.Fatalf("first open failed: %v", rt.warns)
+		t.Fatalf("first open failed: %+v", rt.issues)
 	}
 	rec, err := rt.records.Create(ctx, memory.CreateRecordParams{
 		Kind: memory.KindWorking, Content: "survives restart",
@@ -607,7 +867,7 @@ func TestAgentMemoryPersistsAcrossReopen(t *testing.T) {
 
 	rt2 := openMemoryRuntime(ctx, getenv, "/some/workspace/root", true, true, nil)
 	if rt2.records == nil {
-		t.Fatalf("reopen failed: %v", rt2.warns)
+		t.Fatalf("reopen failed: %+v", rt2.issues)
 	}
 	t.Cleanup(func() { _ = rt2.db.Close() })
 	got, err := rt2.records.Search(ctx, "restart", memory.RecordSearchOptions{
@@ -631,23 +891,24 @@ func TestAgentMemoryRequest(t *testing.T) {
 	cases := []struct {
 		agentMemory, noSession bool
 		want                   bool
-		warnContains           string
+		headline               string
 	}{
 		{false, false, false, ""},
 		{true, false, true, ""},
-		{true, true, false, "requires a session"},
+		{true, true, false, "-agent-memory was ignored: -no-session turns sessions off"},
 		{false, true, false, ""},
 	}
 	for _, c := range cases {
-		got, warn := agentMemoryRequest(c.agentMemory, c.noSession)
+		f := flags{agentMemory: c.agentMemory, noSession: c.noSession}
+		got, ignored := agentMemoryRequest(f, f)
 		if got != c.want {
 			t.Errorf("agentMemoryRequest(%v, %v) = %v, want %v", c.agentMemory, c.noSession, got, c.want)
 		}
-		if c.warnContains == "" && warn != "" {
-			t.Errorf("agentMemoryRequest(%v, %v) warn = %q, want empty", c.agentMemory, c.noSession, warn)
+		if c.headline == "" && ignored != nil {
+			t.Errorf("agentMemoryRequest(%v, %v) ignored = %+v, want nil", c.agentMemory, c.noSession, ignored)
 		}
-		if c.warnContains != "" && !strings.Contains(warn, c.warnContains) {
-			t.Errorf("agentMemoryRequest(%v, %v) warn = %q, want contains %q", c.agentMemory, c.noSession, warn, c.warnContains)
+		if c.headline != "" && (ignored == nil || partsText(ignored.problem().headline) != c.headline) {
+			t.Errorf("agentMemoryRequest(%v, %v) ignored = %+v, want headline %q", c.agentMemory, c.noSession, ignored, c.headline)
 		}
 	}
 }

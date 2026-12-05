@@ -309,9 +309,9 @@ func newEditorSource(cfg inputConfig, resize <-chan struct{}, stopResize func(),
 	e.rw = termIO{r: e.filter, w: cfg.Out, writeErr: new(atomic.Pointer[error])}
 	e.binding.out = cfg.Out
 	if cfg.UseHistory {
-		e.hist = newGoalHistory(cfg.Getenv, cfg.Root, func(msg string) {
+		e.hist = openGoalHistory(cfg.Getenv, cfg.Root, func(msg string) {
 			_, _ = fmt.Fprintln(cfg.Stderr, msg)
-		})
+		}, cfg.HistoryIssue)
 		e.recall = e.hist
 	}
 	if resize != nil {
