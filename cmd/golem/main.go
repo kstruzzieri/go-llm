@@ -915,7 +915,8 @@ type fatalContext struct {
 // fatalLine is main's final human text for err, newline included. A consent
 // surface that could not be shown and a destination denial, a subcommand's
 // included, keep today's text on one line, escaped. A failed chain check is
-// drawn from its outcomes, with rf's repairs, in style. Anything else is
+// drawn from its outcomes, with rf's repairs, in style. A failed golem models
+// -json listing names its provider and bounded detail. Anything else is
 // today's line. Each opens with one "golem: " (golemLine). Only the text
 // changes, never err. It is fatalText without -v.
 func fatalLine(err error, rf repairFacts, style consoleStyle) string {
@@ -933,6 +934,10 @@ func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) stri
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
 		return golemLine(escapedFailureLine(err)) + "\n"
+	}
+	// After the denial: a denied listing keeps its escaped one-line form.
+	if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
+		return golemLine(failed.line()) + "\n"
 	}
 	return golemLine(runFailureMessage("", err)) + "\n"
 }

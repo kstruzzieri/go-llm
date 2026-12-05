@@ -88,6 +88,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 
 	var doc *config.Document
 	var cfg *config.Config
+	var origin config.Origin
 	var err error
 	if jsonOut {
 		doc, err = loadDocumentFor(configPath)
@@ -100,9 +101,9 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 			}
 			return renderModelsJSON(out, modelsJSONInput(nil, configview.Inventory{}))
 		}
-		cfg = doc.Config()
+		cfg, origin = doc.Config(), doc.Origin()
 	} else {
-		cfg, _, err = loadConfig(configPath)
+		cfg, origin, err = loadConfig(configPath)
 		if err != nil {
 			return err
 		}
@@ -208,15 +209,19 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	// #477 D8: the agent chain comes from the frozen route, never
 	// re-resolved after admission.
 	plan := chainPlanFor(agentRoute)
-	for _, w := range backendRes.warns {
-		_, _ = fmt.Fprintln(errOut, "warning: "+w)
-	}
+	writeModelsBackend(errOut, backendRes, repairFacts{configPath: shortHome(origin.Path), loaded: cfg != nil})
+	// Built from config alone (no request), so a -json listing failure can
+	// carry its safe detail to main's final line.
+	resolveEndpoint := newPreflightEndpointResolver(bundle.Config, ollamaURL, backendRes.providerKey, backendRes.diagSource())
 
 	if jsonOut {
 		inv, ierr := buildInventoryFromRegistry(ctx, bundle.Providers, bundle.Models,
 			func(bctx context.Context, name string) (context.Context, error) {
 				return gate.Bind(bctx, provider.DestinationPurposeModelRefresh, name)
 			})
+		if failed := (*modelsInventoryError)(nil); errors.As(ierr, &failed) {
+			failed.lookup = lookupDetailFor(resolveEndpoint, failed.provider, "", failed.err)
+		}
 		if ierr != nil {
 			return ierr
 		}
@@ -231,20 +236,38 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		checks = &modelsCheck{cfg: bundle.Config, store: evidenceLog, listings: bundle.Listings, policy: adm.grantedPolicy(), force: reprobe,
 			memoryOnly: capHandle.Status() == fingerprint.StoreMemoryOnly}
 	}
-	resolveEndpoint := newPreflightEndpointResolver(bundle.Config, ollamaURL, backendRes.providerKey, backendRes.diagSource())
-	return runModelsWith(ctx, bundle.Models, plan.chain, bundle.Config, resolveEndpoint, checks, out, errOut)
+	return runModelsWith(ctx, bundle.Models, plan.chain, plan.roles, bundle.Config, resolveEndpoint, checks, out, errOut)
+}
+
+// writeModelsBackend prints the backend resolution's outcomes for golem models
+// from their facts (#857 C1-C3): an ignored override and a discovery that
+// found no server are warnings, and a skipped port scan is one plain line, the
+// only word on why no scan ran. No chain check is drawn beside them, so every
+// discovery miss is a warning. res.warns stay machine text.
+func writeModelsBackend(errOut io.Writer, res backendResolution, rf repairFacts) {
+	problems, details := backendProblems(res.issues, rf)
+	misses, _ := discoveryMisses(res.issues, nil)
+	style := responseStyle(errOut, false)
+	for _, e := range rewordRestart(append(problems, misses...), "then run golem models again") {
+		_, _ = fmt.Fprintln(errOut, renderCommandResponse(style, "warning: ", "", []attentionEntry{e}, false, false))
+	}
+	for _, d := range details {
+		_, _ = fmt.Fprintln(errOut, d)
+	}
 }
 
 // runModelsWith renders the models listing against injectable deps so the
 // output logic is unit-testable without standing up providerbootstrap. reg
-// supplies lookup + provenance; resolveEndpoint feeds the same connectivity
-// diagnostics the run() preflight uses on a lookup error. A non-nil checks runs
-// first, so the listing shows what it wrote. A failed plan write stops the
-// checks, and caller cancellation stops both the checks and the listing.
+// supplies lookup + provenance; roles is empty or parallel to chain (the roles
+// that named each entry); resolveEndpoint gives a failed lookup the same
+// bounded detail the startup check uses. A non-nil checks runs first, so the
+// listing shows what it wrote. A failed plan write stops the checks, and
+// caller cancellation stops both the checks and the listing.
 func runModelsWith(
 	ctx context.Context,
 	reg modelsRegistry,
 	chain []string,
+	roles [][]string,
 	cfg *config.Config,
 	resolveEndpoint endpointResolver,
 	checks *modelsCheck,
@@ -265,24 +288,28 @@ func runModelsWith(
 	}
 
 	now := time.Now()
-	for _, sel := range chain {
+	for i, sel := range chain {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		key, parsed := parseSelector(sel)
 		if !parsed {
 			// Bare selector: no single provider/model to explain per-entry.
-			_, _ = fmt.Fprintf(out, "%s\t(bare selector; resolved across providers at route time)\n", sel)
+			_, _ = fmt.Fprintf(out, "%s\t(bare selector; resolved across providers at route time)\n", displayField(sel))
 			continue
+		}
+		entry := chainOutcome{selector: sel, key: key}
+		if len(roles) > 0 { // empty or parallel to chain (BuildNetworkPlan)
+			entry.roles = roles[i]
 		}
 
 		// Lookup first so a connectivity/config failure renders the same
-		// diagnostic the startup preflight uses, rather than a bare zero row.
+		// bounded detail the startup check uses, rather than a bare zero row.
 		if _, lerr := reg.Lookup(ctx, key); lerr != nil {
 			if err := ctx.Err(); err != nil {
 				return err // cancelled: not a connectivity failure, and no entry after it is read
 			}
-			_, _ = fmt.Fprintf(out, "%s\t%s\n", sel, preflightConnectivityWarn("agent", sel, key.Provider, resolveEndpoint, lerr))
+			_, _ = fmt.Fprintln(out, modelsFailedRow(lookupOutcome(entry, resolveEndpoint, lerr)))
 			continue
 		}
 
@@ -291,7 +318,7 @@ func runModelsWith(
 			return cerr
 		}
 		if err != nil {
-			_, _ = fmt.Fprintf(out, "%s\t%s\n", sel, preflightConnectivityWarn("agent", sel, key.Provider, resolveEndpoint, err))
+			_, _ = fmt.Fprintln(out, modelsFailedRow(lookupOutcome(entry, resolveEndpoint, err)))
 			continue
 		}
 		_, _ = fmt.Fprintln(out, renderModelLine(sel, key, exp, cfg, now))
@@ -299,11 +326,41 @@ func runModelsWith(
 	return ctx.Err()
 }
 
+// modelsLookupText is a failed request's bounded detail, or a fixed sentence
+// when it has none: never the error's text.
+func modelsLookupText(l lookupDetail) string {
+	if detail := lookupDetailText(l); detail != "" {
+		return detail
+	}
+	return "the provider could not be reached or answered with an error"
+}
+
+// modelsFailedRow is the row of an entry whose lookup failed (#857 spec
+// section 13): a model its provider does not list is "not listed by" it, with
+// the roles that named it when known; any other failure gives its bounded
+// detail, or a fixed sentence. Each field is cleaned once.
+func modelsFailedRow(o chainOutcome) string {
+	row := displayField(o.selector) + "\t"
+	if o.cause != outcomeNotListed {
+		return row + "lookup failed: " + modelsLookupText(o.lookup)
+	}
+	row += "not listed by " + field(o.key.Provider).s
+	if len(o.roles) > 0 {
+		quoted := make([]string, len(o.roles))
+		for i, r := range o.roles {
+			quoted[i] = quotedField(r)
+		}
+		row += " (role " + strings.Join(quoted, ", ") + ")"
+	}
+	return row
+}
+
 // renderModelLine formats one chain entry: selector, capabilities, and
 // tool_call provenance. A MISSING entry appends the shared-key annotation (when
 // another role declares caps for the same key) and a remediation hint line.
+// The selector is cleaned once.
 func renderModelLine(sel string, key provider.ModelKey, exp provider.ToolCallExplanation, cfg *config.Config, now time.Time) string {
-	line := fmt.Sprintf("%s\tcaps=%s\t%s", sel, exp.Caps.String(), toolCallField(exp, now))
+	line := fmt.Sprintf("%s\tcaps=%s\t%s", displayField(sel), exp.Caps.String(), toolCallField(exp, now))
 	if opts := samplingDefaultsForKey(cfg, key); opts != nil {
 		if field := samplingDefaultsField(opts); field != "" {
 			line += "\t" + field
@@ -314,7 +371,9 @@ func renderModelLine(sel string, key provider.ModelKey, exp provider.ToolCallExp
 		line += " (declared by model entry " + quotedField(role) + ")"
 	}
 	if !exp.Has {
-		line += "\n  " + remediationHint(sel)
+		// remediationHint's %q is machine text in the preflight warnings;
+		// this human line quotes the selector cleaned (same bytes for a plain one).
+		line += "\n  if it supports function calling, add " + remediationCaps + " to the model entry for " + quotedField(sel) + " in models.json"
 	}
 	return line
 }

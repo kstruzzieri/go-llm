@@ -66,7 +66,7 @@ func buildInventoryFromRegistry(ctx context.Context, providers *provider.Registr
 		}
 		infos, err := p.Models(pctx)
 		if err != nil {
-			return configview.Inventory{}, fmt.Errorf("list models for -json inventory from provider %q: %w", name, err)
+			return configview.Inventory{}, &modelsInventoryError{provider: name, err: err}
 		}
 		facts, err := models.ProjectListedModels(ctx, name, infos)
 		if err != nil {
@@ -77,6 +77,31 @@ func buildInventoryFromRegistry(ctx context.Context, providers *provider.Registr
 		}
 	}
 	return inv, nil
+}
+
+// modelsInventoryError is a provider's failed model listing in the -json
+// inventory sweep. Error and Unwrap are the wrapped error's, as a
+// fmt.Errorf %w would give them; lookup is the failure's bounded detail, set
+// by the caller that knows the endpoints, which main's final line prints
+// instead of the server's text (#857).
+type modelsInventoryError struct {
+	provider string
+	err      error
+	lookup   lookupDetail
+}
+
+// Error is the text fmt.Errorf gave this failure before it was typed.
+func (e *modelsInventoryError) Error() string {
+	return fmt.Sprintf("list models for -json inventory from provider %q: %v", e.provider, e.err)
+}
+
+// Unwrap returns the listing error.
+func (e *modelsInventoryError) Unwrap() error { return e.err }
+
+// line is main's final human text for e: the provider, cleaned, and the
+// bounded detail, or a fixed sentence.
+func (e *modelsInventoryError) line() string {
+	return "could not list provider " + field(e.provider).s + "'s models for the -json inventory: " + modelsLookupText(e.lookup)
 }
 
 // loadDocumentFor mirrors loadConfig's path handling for the Document form,
