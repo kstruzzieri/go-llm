@@ -1170,6 +1170,73 @@ func TestSourceListLastErrorFixed(t *testing.T) {
 	}
 }
 
+// A reindex that rag refuses for a reason it words in untyped text (a link in
+// the file's path, content that is not UTF-8) prints golem's statement of what
+// a managed source must be and the remove-and-re-add repair, never rag's text,
+// which names the file (#917 B7).
+func TestSourceReindexKeepsRequirements(t *testing.T) {
+	const want = "golem source reindex: indexing failed: the source could not be reindexed; " +
+		"a managed source must be valid UTF-8 of at most 16777216 bytes, and a managed file a regular file with no symbolic link in its path; " +
+		"if a link now stands in a file's path, remove and re-add the source\n"
+	for _, tc := range []struct {
+		name    string
+		breakIt func(t *testing.T, dir, doc string)
+	}{
+		{"link in the path", func(t *testing.T, dir, _ string) {
+			moved := dir + "-moved"
+			if err := os.Rename(dir, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(moved, dir); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"not UTF-8", func(t *testing.T, _, doc string) {
+			if err := os.WriteFile(doc, []byte("body \xff\xfe"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, _ := sourceTestDeps(t, "test/space")
+			root := t.TempDir()
+			dir := filepath.Join(root, "sub"+hostileMarker)
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			doc := filepath.Join(dir, "notes.md")
+			if err := os.WriteFile(doc, []byte("body"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			id := addTestDoc(t, deps, root, doc)
+			tc.breakIt(t, dir, doc)
+			var out, errOut bytes.Buffer
+			err := runSourceWith(context.Background(), []string{"reindex", "-root", root, id}, strings.NewReader(""), &out, &errOut, deps)
+			if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+				t.Fatalf("err=%v stdout=%q stderr=\n%q\nwant\n%q", err, out.String(), errOut.String(), want)
+			}
+			assertNoHostile(t, errOut.String())
+		})
+	}
+}
+
+// An add that rag refuses for untyped reasons states the requirements too.
+func TestSourceAddKeepsRequirements(t *testing.T) {
+	deps, _ := sourceTestDeps(t, "test/space")
+	root := t.TempDir()
+	doc := filepath.Join(root, "notes"+hostileMarker+".md")
+	if err := os.WriteFile(doc, []byte("body \xff\xfe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	err := runSourceWith(context.Background(), []string{"add", "-root", root, doc}, strings.NewReader(""), &out, &errOut, deps)
+	const want = "golem source add: indexing failed: the source could not be indexed; " +
+		"a managed source must be valid UTF-8 of at most 16777216 bytes, and a managed file a regular file with no symbolic link in its path\n"
+	if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+		t.Fatalf("err=%v stdout=%q stderr=\n%q\nwant\n%q", err, out.String(), errOut.String(), want)
+	}
+}
+
 // A stored ID not of golem's shape never reaches the table or the reindex
 // command a user may paste: the row prints the fixed damaged-record text in
 // the same cells and line count, whatever its last error holds; -json keeps

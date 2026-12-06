@@ -86,6 +86,18 @@ const (
 	sourceDamagedRepair = "this record's ID is damaged, so golem cannot name it"
 )
 
+// The fallbacks of a failed source add or reindex. rag's reasons for a file
+// it refuses (a symbolic link in its path, its size, its encoding) are
+// untyped text that names the file, so the lines state what a managed source
+// must be instead; each is true whatever failed (#917).
+var (
+	sourceRequirement = fmt.Sprintf("a managed source must be valid UTF-8 of at most %d bytes, "+
+		"and a managed file a regular file with no symbolic link in its path", rag.MaxManagedDocumentBytes)
+	sourceAddFailed     = "the source could not be indexed; " + sourceRequirement
+	sourceReindexFailed = "the source could not be reindexed; " + sourceRequirement +
+		"; if a link now stands in a file's path, remove and re-add the source"
+)
+
 // noIndexableContent refuses a managed file that produced no chunks. Its
 // Error() is the text it replaced; it has no chain (#917).
 func noIndexableContent() error {
@@ -350,7 +362,7 @@ func sourceAddExecute(ctx context.Context, spec sourceAddSpec, stdin io.Reader, 
 		_, _ = fmt.Fprintln(errOut, "golem source add: warning: "+indexCleanupWarning(built.index.policyAffected))
 	}
 	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "golem source add: indexing failed: "+describeFailure(err).line("the source could not be indexed"))
+		_, _ = fmt.Fprintln(errOut, "golem source add: indexing failed: "+describeFailure(err).line(sourceAddFailed))
 		return errSourceFailed
 	}
 	if err := publishSourceGeneration(ctx, dbPath, workspaceID, built); err != nil {
@@ -585,7 +597,7 @@ func sourceReindexExecute(ctx context.Context, configPath, rootFlag, ollamaURL s
 		}
 		// The view names a path error's errno words only: the file the row
 		// names is a database value (#917, F19).
-		_, _ = fmt.Fprintln(errOut, "golem source reindex: indexing failed: "+describeFailure(err).line("the source could not be reindexed"))
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: indexing failed: "+describeFailure(err).line(sourceReindexFailed))
 		return errSourceFailed
 	}
 	if err := publishSourceGeneration(ctx, dbPath, workspaceID, built); err != nil {

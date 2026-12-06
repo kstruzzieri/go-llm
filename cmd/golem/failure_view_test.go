@@ -948,7 +948,7 @@ func TestSentinelTableComplete(t *testing.T) {
 		provider.ErrRouterClosed, provider.ErrProviderMismatch, provider.ErrContentDenied, provider.ErrDestinationInvalid,
 		agenttools.ErrSandboxPolicy, errInterruptedUndoPending, errCheckpointLeaseHeld,
 		memory.ErrNotFound, memory.ErrAmbiguous, memory.ErrBadScope, memory.ErrRecordIntegrity, memory.ErrRecordNotFound, memory.ErrBadPromotion,
-		conversation.ErrNotFound, &agentflow.EnvNotSetError{Name: "API_TOKEN"}, analysis.ErrSupportVerifyMalformed,
+		conversation.ErrNotFound, &agentflow.EnvNotSetError{Name: "API_TOKEN"}, analysis.ErrSupportVerifyMalformed, rag.ErrDocumentChanged,
 	} {
 		got, ok := sentinelText(fmt.Errorf("%s: %w", hostileText, s))
 		if !ok || got == "" {
@@ -958,6 +958,9 @@ func TestSentinelTableComplete(t *testing.T) {
 	}
 	if got, _ := sentinelText(agent.ErrContextExhausted); !strings.Contains(got, "/compact or /new") {
 		t.Errorf("context exhausted = %q, want the /compact or /new repair", got)
+	}
+	if got, _ := sentinelText(fmt.Errorf("rag: commit: %w", rag.ErrDocumentChanged)); got != "the managed source changed; retry" {
+		t.Errorf("document changed = %q, want the retry sentence", got)
 	}
 	if got, _ := sentinelText(provider.ErrNoViableCandidate); got != noViableText {
 		t.Errorf("no viable candidate = %q, want %q", got, noViableText)

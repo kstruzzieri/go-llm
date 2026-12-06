@@ -18,6 +18,7 @@ import (
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/rag"
 )
 
 // The fixed sentences of the admission family and the lifecycle facts.
@@ -284,6 +285,7 @@ var sentinelSentences = []struct {
 	{memory.ErrRecordNotFound, "no record matches that id"},
 	{memory.ErrBadPromotion, "the promotion target must be semantic or episodic"},
 	{conversation.ErrNotFound, "no saved session matches"},
+	{rag.ErrDocumentChanged, "the managed source changed; retry"},
 	{analysis.ErrSupportVerifyMalformed, "the verifier's reply was malformed"},
 }
 
