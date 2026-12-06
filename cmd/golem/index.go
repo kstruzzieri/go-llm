@@ -142,10 +142,8 @@ func executeIndex(ctx context.Context, job indexJob) indexResult {
 	if job.displayDBPath != "" {
 		displayPath = job.displayDBPath
 	}
-	// The path's folders are the user's: redact, then clean once (#917).
 	summary := fmt.Sprintf("indexed %d sources, %d chunks (%d errors) -> ", stats.TotalSources, stats.TotalChunks, errCount)
-	redactedPath := indexDiagnostic(displayPath)
-	say(summary+displayField(redactedPath)+"\n", summary+redactedPath+"\n")
+	say(summary+dataPathField(displayPath)+"\n", summary+indexDiagnostic(displayPath)+"\n")
 	if errCount > 0 {
 		if !result.policyAffected && len(status.Errors) > 0 {
 			// K8: one count line; an error's text names files and causes golem cannot vouch for.

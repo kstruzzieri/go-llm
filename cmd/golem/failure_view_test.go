@@ -832,6 +832,10 @@ func TestChangedErrorChains(t *testing.T) {
 			storeIssueFor(getenv, root, featureAutoIndex, path, err).cause != storeDataDirInside {
 			t.Error("consumer targets changed")
 		}
+		// A path with no credential-shaped name keeps its cleaned bytes.
+		if got, want := describeFailure(err).line("x"), displayField(path)+" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then restart golem"; got != want {
+			t.Errorf("human = %q, want %q", got, want)
+		}
 	})
 
 	t.Run("embedding chain", func(t *testing.T) {

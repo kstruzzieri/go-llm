@@ -112,7 +112,7 @@ func (e *signingKeyError) Error() string {
 
 // humanFacts is what is wrong with the key file, then the repair (#917).
 func (e *signingKeyError) humanFacts() []string {
-	file, need := "signing key file "+displayField(e.keyPath), "this workspace's receipts need kid "+displayField(e.kid)
+	file, need := "signing key file "+dataPathField(e.keyPath), "this workspace's receipts need kid "+displayField(e.kid)
 	what := file + " is missing; " + need
 	if e.fileKid != "" {
 		what = file + " has kid " + displayField(e.fileKid) + ", but " + need

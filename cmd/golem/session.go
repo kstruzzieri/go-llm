@@ -116,11 +116,16 @@ func (e *dataPathError) humanFacts() []string {
 	case errors.Is(e.err, datadir.ErrNoDataDir):
 		return []string{"golem could not find its data directory", "set HOME or XDG_DATA_HOME to an absolute path, then restart golem"}
 	case errors.Is(e.err, pathguard.ErrInsideRoot):
-		return []string{displayField(e.path) + " resolves inside this workspace",
+		return []string{dataPathField(e.path) + " resolves inside this workspace",
 			"set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then restart golem"}
 	}
 	return nil
 }
+
+// dataPathField is one of golem's data paths for a human line: redacted with
+// secretscan, then cleaned once. Its folders come from HOME or XDG_DATA_HOME,
+// so a credential-shaped folder name prints as the placeholder (#917).
+func dataPathField(p string) string { return displayField(indexDiagnostic(p)) }
 
 const (
 	sessionDirMode  os.FileMode = 0o700

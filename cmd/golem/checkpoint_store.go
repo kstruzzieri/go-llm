@@ -290,7 +290,7 @@ func (e *checkpointSchemaError) Error() string {
 
 // humanFacts is the database and its schema, then the repair (#917).
 func (e *checkpointSchemaError) humanFacts() []string {
-	return []string{fmt.Sprintf("checkpoint database %s is schema v%d; this golem supports up to v%d", displayField(e.path), e.version, e.newest),
+	return []string{fmt.Sprintf("checkpoint database %s is schema v%d; this golem supports up to v%d", dataPathField(e.path), e.version, e.newest),
 		"upgrade golem to open it"}
 }
 

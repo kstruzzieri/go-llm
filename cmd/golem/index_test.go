@@ -873,3 +873,32 @@ func TestIndexRefusalCountsNotIDs(t *testing.T) {
 		}
 	})
 }
+
+// golem's data path in a setup line is redacted, then cleaned once: an
+// XDG_DATA_HOME inside the workspace whose folder name is credential-shaped
+// prints the placeholder, never the value (#917).
+func TestIndexDataPathRedacted(t *testing.T) {
+	token := syntheticGitHubToken(t)
+	configPath, _ := subcommandHarness(t, "local")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, token))
+	dbPath, _, err := indexDBPath(os.Getenv, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if err := runIndex(context.Background(), []string{"-config", configPath, "-root", root}, &out, &errOut); !errors.Is(err, errIndexFailed) {
+		t.Fatalf("err = %v, want the rendered failure", err)
+	}
+	want := "golem index: setup failed: " + strings.Replace(dbPath, token, "[REDACTED_SECRET]", 1) +
+		" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then restart golem\n"
+	if out.String() != want {
+		t.Errorf("stdout = %q, want %q", out.String(), want)
+	}
+	if strings.Contains(out.String()+errOut.String(), token) {
+		t.Error("a line carries the credential")
+	}
+}
