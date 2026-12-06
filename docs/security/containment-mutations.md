@@ -16,15 +16,17 @@ The #923 replay command. Each entry from M-501 to M-553 was run as `GO_LLM_REQUI
 ( set -eu
   T=$(mktemp -d "${TMPDIR:-/tmp}/mutation.XXXXXX")
   if git -C "$T" rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "temp folder is inside a git work tree" >&2; exit 1; fi
-  for f in $(sed -n 's|^--- a/||p' "$P"); do mkdir -p "$T/${f%/*}"; cp "$f" "$T/$f"; done
+  F="$T/files"; sed -n 's|^--- a/||p' "$P" > "$F"
+  if [ ! -s "$F" ]; then echo "the patch names no file" >&2; exit 1; fi
+  while IFS= read -r f; do mkdir -p "$T/${f%/*}"; cp "$f" "$T/$f"; done < "$F"
   (cd "$T" && git apply --unidiff-zero "$P")
-  for f in $(sed -n 's|^--- a/||p' "$P"); do if cmp -s "$f" "$T/$f"; then echo "the patch left a copy unchanged" >&2; exit 1; fi; done
-  python3 -I -c 'import json, os, sys; t = sys.argv[1]; print(json.dumps({"Replace": {os.path.abspath(f): os.path.join(t, f) for f in sys.argv[2:]}}))' \
-    "$T" $(sed -n 's|^--- a/||p' "$P") > "$T/overlay.json"
+  while IFS= read -r f; do if cmp -s "$f" "$T/$f"; then echo "the patch left a copy unchanged" >&2; exit 1; fi; done < "$F"
+  python3 -I -c 'import json, os, sys; t = sys.argv[1]; fs = open(sys.argv[2]).read().splitlines(); print(json.dumps({"Replace": {os.path.abspath(f): os.path.join(t, f) for f in fs}}))' \
+    "$T" "$F" > "$T/overlay.json"
   GO_LLM_REQUIRE_SEATBELT=1 go test ./agent/tools -overlay "$T/overlay.json" -count=1 -timeout 60s -p=1 -parallel=1 -v -run "$S" )
 ```
 
-The patches carry no context lines, so `git apply` needs `--unidiff-zero`. The recipe runs in a subshell under `set -eu`, so any failed step stops it before Go runs without closing your shell. It refuses a temp folder inside a git work tree, where `git apply` would resolve the patch's paths against that tree instead of the copies, and it stops when a patched copy is byte-identical to the checkout's file, so a patch that did not take is never run and its baseline pass never read as a surviving mutant. A JSON encoder writes the overlay map, so any checkout or temp path round-trips. The copies this makes are byte for byte the files the recorded runs used, and the checkout never changes. The loops copy and map every file named after `--- a/`; M-534 is the only entry whose patch touches two files (`agent/tools/exec_darwin.go` and `agent/tools/seatbelt_libraries_darwin.go`), and M-532, M-536, M-542, M-547, M-549 and M-550 patch one file in two hunks. To mutate the checkout in place instead, run `git apply --unidiff-zero "$P"`, then the same `go test` without `-overlay`, then `git apply --unidiff-zero -R "$P"`, which restores every file the patch touched, and `git diff --exit-code`, which exits 0 only when nothing is left changed.
+The patches carry no context lines, so `git apply` needs `--unidiff-zero`. The recipe runs in a subshell under `set -eu`, so any failed step stops it before Go runs without closing your shell. It refuses a temp folder inside a git work tree, where `git apply` would resolve the patch's paths against that tree instead of the copies, and it stops when a patched copy is byte-identical to the checkout's file, so a patch that did not take is never run and its baseline pass never read as a surviving mutant. A JSON encoder writes the overlay map, so any checkout or temp path round-trips. The copies this makes are byte for byte the files the recorded runs used, and the checkout never changes. The recipe writes the files named after `--- a/` to one list, stops when the patch names none, and copies, checks and maps that same list, read line by line so sh, bash and zsh split it alike; a later read cannot leave the overlay empty and run the unpatched package; M-534 is the only entry whose patch touches two files (`agent/tools/exec_darwin.go` and `agent/tools/seatbelt_libraries_darwin.go`), and M-532, M-536, M-542, M-547, M-549 and M-550 patch one file in two hunks. To mutate the checkout in place instead, run `git apply --unidiff-zero "$P"`, then the same `go test` without `-overlay`, then `git apply --unidiff-zero -R "$P"`, which restores every file the patch touched, and `git diff --exit-code`, which exits 0 only when nothing is left changed.
 
 Mutations tried while #923 was built and reviewed that have no entry here, with the tests that own them:
 
