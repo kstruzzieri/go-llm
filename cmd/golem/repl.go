@@ -935,9 +935,15 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		} else if id, err := resolveSessionID(sessionIDOpts{explicit: fields[1]}); err != nil {
 			// Built from the id as typed, as startup's -session problem is:
 			// an explicit id is refused only for its characters.
-			_, _ = fmt.Fprintln(out, "resume failed: "+cappedQuotedField(fields[1])+" is not a valid session id; use a printed id, or a name using A-Z a-z 0-9 . _ -")
-		} else if info, err := sess.resumeSession(ctx, id); err != nil {
-			_, _ = fmt.Fprintln(out, "resume failed: "+describeFailure(err).line("the session could not be loaded"))
+			_, _ = fmt.Fprintln(out, "resume failed: "+cappedQuotedField(fields[1])+" is not a valid session id; use a printed golem:, workspace:, or user: id, or a bare name using A-Z a-z 0-9 . _ -")
+		} else if info, loaded, err := sess.resumeSession(ctx, id); err != nil {
+			// A session that loaded but whose canary could not be renewed
+			// was not resumed; the active session is unchanged either way.
+			fallback := "the session could not be loaded"
+			if loaded {
+				fallback = "the session could not be resumed"
+			}
+			_, _ = fmt.Fprintln(out, "resume failed: "+describeFailure(err).line(fallback))
 		} else {
 			// Success only (#341 D8): a failed /resume leaves the active
 			// session — and therefore its grants — untouched.

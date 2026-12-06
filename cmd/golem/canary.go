@@ -129,18 +129,21 @@ func (s *replSession) renewCanary() error {
 	return nil
 }
 
-func (s *replSession) resumeSession(ctx context.Context, id string) (sessionInfo, error) {
+// resumeSession switches to session id and renews the canary for it. loaded
+// reports whether the session loaded, so a failure after that (the canary's
+// renewal) reads as a resume that did not finish, not a failed load (#917).
+func (s *replSession) resumeSession(ctx context.Context, id string) (_ sessionInfo, loaded bool, _ error) {
 	candidate := *s.session
 	info, err := candidate.switchTo(ctx, id)
 	if err != nil {
-		return sessionInfo{}, err
+		return sessionInfo{}, false, err
 	}
 	if err := s.renewCanary(); err != nil {
-		return sessionInfo{}, err
+		return sessionInfo{}, true, err
 	}
 	// Agent-memory tools close over this object, so retain its address.
 	*s.session = candidate
-	return info, nil
+	return info, true, nil
 }
 
 func canaryAborted(err error) bool {

@@ -2681,10 +2681,18 @@ func TestSlashFailureLines(t *testing.T) {
 		{"sessions", "/sessions", false, sessioned, "sessions failed: the saved sessions could not be listed"},
 		{"search", "/search-sessions needle", false, sessioned, "session search failed: the saved sessions could not be searched"},
 		{"resume load", "/resume user:other", false, sessioned, "resume failed: the session could not be loaded"},
+		{"resume canary", "/resume user:other", false, func(t *testing.T) *replSession {
+			sess := newCanarySession(t, &captureCaller{answer: "ok"})
+			if _, err := sess.session.store.Save(t.Context(), conversation.Conversation{ID: "user:other"}); err != nil {
+				t.Fatal(err)
+			}
+			sess.canary.entropy = hostileReader{}
+			return sess
+		}, "resume failed: the session could not be resumed"},
 		{"resume id", "/resume bad!a\u0301\u0302\u0303\x1b[31m", false, sessioned,
-			`resume failed: "bad!a` + "\u0301\u0302" + `\u0303\x1b[31m" is not a valid session id; use a printed id, or a name using A-Z a-z 0-9 . _ -`},
+			`resume failed: "bad!a` + "\u0301\u0302" + `\u0303\x1b[31m" is not a valid session id; use a printed golem:, workspace:, or user: id, or a bare name using A-Z a-z 0-9 . _ -`},
 		{"resume id capped", "/resume " + strings.Repeat("a", 300) + "!", false, sessioned,
-			`resume failed: "` + strings.Repeat("a", fieldCapRunes-1) + fieldEllipsis + `" is not a valid session id; use a printed id, or a name using A-Z a-z 0-9 . _ -`},
+			`resume failed: "` + strings.Repeat("a", fieldCapRunes-1) + fieldEllipsis + `" is not a valid session id; use a printed golem:, workspace:, or user: id, or a bare name using A-Z a-z 0-9 . _ -`},
 		{"edit", "/edit", false, func(t *testing.T) *replSession {
 			return &replSession{goalEditor: &fakeGoalEditor{available: true, err: errors.New(hostileText)}}
 		}, "edit failed: the goal could not be composed in the editor"},
