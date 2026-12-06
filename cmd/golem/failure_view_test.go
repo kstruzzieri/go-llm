@@ -16,8 +16,10 @@ import (
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/agentflow"
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/conversation"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -403,6 +405,60 @@ func TestChangedErrorChains(t *testing.T) {
 		}
 	})
 
+	t.Run("checkpoint quota", func(t *testing.T) {
+		s := openTestStore(t, t.TempDir())
+		s.maxPriorBytes = 50
+		_, _, joined := s.testPrepareIntent(t.Context(), "refused", testNow, testRec("big.txt", strings.Repeat("x", 100), true))
+		var typed *checkpointQuotaError
+		if !errors.As(joined, &typed) {
+			t.Fatalf("err = %v, want a *checkpointQuotaError", joined)
+		}
+		old := fmt.Errorf("%w: %d prior bytes held by active records, intent needs %d of %d", errCheckpointQuota, 0, 100, 50)
+		if typed.Error() != old.Error() || errors.Unwrap(typed) != errCheckpointQuota {
+			t.Errorf("err = %q unwrapping to %v; want %q unwrapping to errCheckpointQuota", typed, errors.Unwrap(typed), old)
+		}
+		canceled := errors.Join(joined, context.Canceled)
+		if !errors.Is(joined, errCheckpointQuota) || !errors.Is(canceled, errCheckpointQuota) || !checkpointQuotaOnly(joined) || !checkpointQuotaOnly(typed) {
+			t.Error("the quota sentinel and quota recognition must match")
+		}
+		if checkpointQuotaOnly(errors.Join(joined, errors.New("other"))) || errors.Is(joined, errCheckpointLeaseHeld) || errors.Is(joined, context.Canceled) || errors.Is(joined, errConsentNotShown) {
+			t.Error("consumer targets changed")
+		}
+		if exitCodeFor(joined) != 1 {
+			t.Errorf("exit code = %d, want 1", exitCodeFor(joined))
+		}
+	})
+
+	t.Run("model set selector", func(t *testing.T) {
+		eff, err := providerbootstrap.Materialize(&config.Config{Providers: map[string]config.ProviderConfig{
+			"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+			"q": {BaseURL: "http://127.0.0.1:2", APIFormat: "openai-compat"},
+		}}, "", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const flood = "no\u0301\u0301\u0301"
+		for _, tc := range []struct {
+			input string
+			old   error
+		}{
+			{flood, fmt.Errorf("golem: /model set %s: ambiguous with %d providers configured (%s); use provider/model", quotedField(flood), 2, displayField("p, q"))},
+			{"p/", fmt.Errorf("golem: /model set %s: empty model id after provider %s; use provider/model", quotedField("p/"), quotedField("p"))},
+		} {
+			_, _, err := resolveModelSelection(eff, tc.input)
+			var typed *modelSetError
+			if !errors.As(err, &typed) || err.Error() != tc.old.Error() || errors.Unwrap(err) != nil {
+				t.Fatalf("err = %#v (%v), want a *modelSetError reading %q that unwraps to nothing", err, err, tc.old)
+			}
+			if _, ok := preflightOutcomesOf(err); ok || errors.Is(err, errConsentNotShown) || errors.Is(err, provider.ErrDestinationDenied) || errors.Is(err, provider.ErrRedirectRefused) {
+				t.Error("consumer targets changed")
+			}
+			if exitCodeFor(err) != 1 {
+				t.Errorf("exit code = %d, want 1", exitCodeFor(err))
+			}
+		}
+	})
+
 	t.Run("usage errors", func(t *testing.T) {
 		const marks = "a\u0301\u0302\u0303"
 		_, allowErr := newAllowToolSet([]string{marks})
@@ -459,7 +515,7 @@ func TestSentinelTableComplete(t *testing.T) {
 		provider.ErrBudgetExceeded, provider.ErrBudgetAdaptationRequired, provider.ErrAllBreakersOpen, provider.ErrNoViableCandidate,
 		provider.ErrRouterClosed, provider.ErrProviderMismatch, provider.ErrContentDenied, provider.ErrDestinationInvalid,
 		agenttools.ErrSandboxPolicy, errInterruptedUndoPending, errCheckpointLeaseHeld,
-		memory.ErrNotFound, memory.ErrAmbiguous, memory.ErrBadScope, memory.ErrRecordIntegrity, memory.ErrRecordNotFound,
+		memory.ErrNotFound, memory.ErrAmbiguous, memory.ErrBadScope, memory.ErrRecordIntegrity, memory.ErrRecordNotFound, memory.ErrBadPromotion,
 		conversation.ErrNotFound, &agentflow.EnvNotSetError{Name: "API_TOKEN"},
 	} {
 		got, ok := sentinelText(fmt.Errorf("%s: %w", hostileText, s))

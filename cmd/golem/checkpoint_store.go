@@ -258,6 +258,26 @@ func (s *checkpointStore) Close() error {
 // but does not latch.
 var errCheckpointQuota = errors.New("golem: checkpoint prior-content quota exceeded")
 
+// checkpointQuotaError is a refused admission's counts: the prior bytes
+// unfinished (open and undoing) checkpoints hold, the write's own, and the
+// quota. Its Error() is the text it replaced, and it unwraps to
+// errCheckpointQuota alone, as checkpointQuotaOnly requires.
+type checkpointQuotaError struct{ held, need, max int64 }
+
+func (e *checkpointQuotaError) Error() string {
+	return fmt.Sprintf("%s: %d prior bytes held by active records, intent needs %d of %d",
+		errCheckpointQuota.Error(), e.held, e.need, e.max)
+}
+
+func (e *checkpointQuotaError) Unwrap() error { return errCheckpointQuota }
+
+// humanFacts is the refusal with its counts, true whether or not unfinished
+// checkpoints hold anything.
+func (e *checkpointQuotaError) humanFacts() []string {
+	return []string{fmt.Sprintf("the write's %d bytes of prior content do not fit the checkpoint prior-content quota (%d bytes, %d held by unfinished checkpoints), so it was refused",
+		e.need, e.max, e.held)}
+}
+
 // checkpointInfo is one /checkpoints listing row.
 type checkpointInfo struct {
 	id        int64
@@ -428,8 +448,7 @@ func (s *checkpointStore) prepareSignedIntent(ctx context.Context, goal string, 
 				`SELECT id FROM checkpoints WHERE state = ? ORDER BY id LIMIT 1`,
 				checkpointCompleted).Scan(&victim)
 			if verr == sql.ErrNoRows {
-				return fmt.Errorf("%w: %d prior bytes held by active records, intent needs %d of %d",
-					errCheckpointQuota, total, newBytes, s.maxPriorBytes)
+				return &checkpointQuotaError{held: total, need: newBytes, max: s.maxPriorBytes}
 			}
 			if verr != nil {
 				return fmt.Errorf("golem: checkpoint admission victim: %w", verr)

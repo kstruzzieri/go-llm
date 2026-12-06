@@ -276,12 +276,12 @@ var sentinelSentences = []struct {
 	{agenttools.ErrSandboxPolicy, "the sandbox policy is unavailable"},
 	{errInterruptedUndoPending, "an interrupted undo exists; run /undo to resume it before new work"},
 	{errCheckpointLeaseHeld, "another golem process holds this workspace's checkpoint store"},
-	{errCheckpointQuota, "the write's prior content does not fit the checkpoint prior-content quota, so it was refused"},
 	{memory.ErrNotFound, "no memory matches that id"},
 	{memory.ErrAmbiguous, "the id prefix matches more than one memory"},
 	{memory.ErrBadScope, "the memory scope is not valid"},
 	{memory.ErrRecordIntegrity, "record integrity verification failed"},
 	{memory.ErrRecordNotFound, "no record matches that id"},
+	{memory.ErrBadPromotion, "the promotion target must be semantic or episodic"},
 	{conversation.ErrNotFound, "no saved session matches"},
 }
 

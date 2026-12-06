@@ -30,10 +30,14 @@ func handleCompact(ctx context.Context, out io.Writer, sess *replSession, fields
 	defer cancel()
 	var report golemruntime.CompactionReport
 	var err error
+	// The fallback names what failed: the destination question (its read
+	// included) before compaction starts, or the summary.
+	fallback := turnAdmissionLine.fallback
 	if sess.destAdmission != nil {
 		err = sess.destAdmission.ensure(opCtx)
 	}
 	if err == nil {
+		fallback = "the summary could not be written"
 		report, err = sess.runtime.CompactThread(opCtx, sess.session.id)
 	}
 	if err != nil {
@@ -46,7 +50,7 @@ func handleCompact(ctx context.Context, out io.Writer, sess *replSession, fields
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 			_, _ = fmt.Fprintln(out, "compact: canceled; session unchanged")
 		default:
-			_, _ = fmt.Fprintf(out, "compact failed: %s\n", describeFailure(err).line("the summary could not be written"))
+			_, _ = fmt.Fprintln(out, "compact failed: "+describeFailure(err).line(fallback))
 		}
 		return
 	}
@@ -57,7 +61,7 @@ func handleCompact(ctx context.Context, out io.Writer, sess *replSession, fields
 	_, _ = fmt.Fprintf(out, "compact: history token estimate %d -> %d (%s)\n", report.TokensBefore, report.TokensAfter, state)
 	if report.Changed {
 		if _, err := sess.session.switchTo(ctx, sess.session.id); err != nil {
-			_, _ = fmt.Fprintf(out, "warning: session state not refreshed: %s\n", runFailureMessage("", err))
+			_, _ = fmt.Fprintln(out, turnSessionRefreshLine.text(err))
 		}
 	}
 }

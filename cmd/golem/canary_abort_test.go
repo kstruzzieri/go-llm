@@ -289,7 +289,7 @@ func TestCanaryPersistenceAbortDoesNotGroundOrDemote(t *testing.T) {
 	if e.judge.calls != 0 {
 		t.Errorf("persistence abort grounding calls = %d, want 0", e.judge.calls)
 	}
-	if got := e.out.String(); !strings.Contains(got, "error: run aborted: canary detected outside system instructions\n") || strings.Contains(got, "sensitive persistence error") || strings.Contains(got, "warning: session not saved:") {
+	if got := e.out.String(); !strings.Contains(got, "error: run aborted: canary detected outside system instructions\n") || strings.Contains(got, "sensitive persistence error") || strings.Contains(got, "warning: the session could not be saved") {
 		t.Errorf("persistence abort diagnostic = %q, want fixed error without demotion warning", got)
 	}
 }

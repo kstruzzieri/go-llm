@@ -465,7 +465,7 @@ var (
 	turnTelemetryWriteLine  = turnLine{"warning: telemetry write incomplete: ", "the telemetry file could not be written"}
 	turnTraceLine           = turnLine{"warning: trace not written: ", "the trace file could not be written"}
 	turnErrorLine           = turnLine{"error: ", runFailedText}
-	turnSessionNotSavedLine = turnLine{"warning: session not saved: ", "the session could not be saved"}
+	turnSessionNotSavedLine = turnLine{"warning: ", "the session could not be saved"}
 	turnSessionRefreshLine  = turnLine{"warning: session state not refreshed: ", "the saved session could not be reloaded"}
 	turnMachineOutputLine   = turnLine{"golem: machine output incomplete: ", "the result record could not be written"}
 )
@@ -876,7 +876,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
-			_, _ = fmt.Fprintf(out, "clear failed: %v\n", err)
+			_, _ = fmt.Fprintln(out, "clear failed: "+describeFailure(err).line("the session could not be cleared"))
 		} else {
 			sess.pressure = nil
 			_, _ = fmt.Fprintln(out, "session cleared")
@@ -897,7 +897,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			candidate := *sess.session
 			candidate.renew()
 			if err := sess.renewCanary(); err != nil {
-				_, _ = fmt.Fprintf(out, "new failed: %v\n", err)
+				_, _ = fmt.Fprintln(out, "new failed: "+describeFailure(err).line("a new session could not be started"))
 			} else {
 				*sess.session = candidate
 				sess.pressure = nil
@@ -908,7 +908,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := printSessions(ctx, out, sess.session); err != nil {
-			_, _ = fmt.Fprintf(out, "sessions failed: %v\n", err)
+			_, _ = fmt.Fprintln(out, "sessions failed: "+describeFailure(err).line("the saved sessions could not be listed"))
 		}
 	case "/search-sessions":
 		if sess.session == nil {
@@ -916,7 +916,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		} else if q := strings.TrimSpace(strings.TrimPrefix(line, cmd)); q == "" {
 			_, _ = fmt.Fprintln(out, "usage: /search-sessions <query>")
 		} else if err := printSessionSearch(ctx, out, sess.session, q); err != nil {
-			_, _ = fmt.Fprintf(out, "session search failed: %v\n", err)
+			_, _ = fmt.Fprintln(out, "session search failed: "+describeFailure(err).line("the saved sessions could not be searched"))
 		}
 	case "/resume":
 		if sess.session == nil {
@@ -924,9 +924,11 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		} else if len(fields) != 2 {
 			_, _ = fmt.Fprintln(out, "usage: /resume <session-id>")
 		} else if id, err := resolveSessionID(sessionIDOpts{explicit: fields[1]}); err != nil {
-			_, _ = fmt.Fprintln(out, err)
+			// Built from the id as typed, as startup's -session problem is:
+			// an explicit id is refused only for its characters.
+			_, _ = fmt.Fprintln(out, "resume failed: "+quotedField(fields[1])+" is not a valid session id; use a printed id, or a name using A-Z a-z 0-9 . _ -")
 		} else if info, err := sess.resumeSession(ctx, id); err != nil {
-			_, _ = fmt.Fprintf(out, "resume failed: %v\n", err)
+			_, _ = fmt.Fprintln(out, "resume failed: "+describeFailure(err).line("the session could not be loaded"))
 		} else {
 			// Success only (#341 D8): a failed /resume leaves the active
 			// session — and therefore its grants — untouched.
@@ -1069,7 +1071,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		case errors.Is(err, errEditTooLarge):
 			_, _ = fmt.Fprintln(out, goalLimitWarning)
 		case err != nil:
-			_, _ = fmt.Fprintf(out, "edit failed: %v\n", err)
+			_, _ = fmt.Fprintln(out, "edit failed: "+editFailureText(err))
 		default:
 			// Non-empty text is the forced goal; empty aborts to the prompt.
 			return strings.TrimSpace(text), false
@@ -1095,8 +1097,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 
 // handleJobs implements /jobs (#346): pull-based visibility over the session's
 // background jobs plus a user-direct stop. The stop is user-initiated, so it
-// never routes through the model-call approver; the manager's frozen error
-// classes (unknown handle) render as-is. Context expiry mirrors the model
+// never routes through the model-call approver; a failed stop names the
+// handle typed, never the manager's text (#917). Context expiry mirrors the model
 // path (stop_command): the kill is already issued, so it reports the stop as
 // requested rather than printing a raw context error.
 func handleJobs(ctx context.Context, out io.Writer, sess *replSession, fields []string) {
@@ -1121,13 +1123,15 @@ func handleJobs(ctx context.Context, out io.Writer, sess *replSession, fields []
 		stopCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		st, err := sess.bgManager.Stop(stopCtx, fields[2])
-		renderJobStopResult(out, st, err)
+		renderJobStopResult(out, fields[2], st, err)
 	default:
 		_, _ = fmt.Fprintln(out, "usage: /jobs [stop <handle>]")
 	}
 }
 
-func renderJobStopResult(out io.Writer, st tools.JobStatus, err error) {
+// renderJobStopResult reports /jobs stop for the handle the user typed. A
+// failure names that handle, quoted once, never the manager's text.
+func renderJobStopResult(out io.Writer, handle string, st tools.JobStatus, err error) {
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			// Early return by contract: the kill is already issued; the manager
@@ -1135,7 +1139,7 @@ func renderJobStopResult(out io.Writer, st tools.JobStatus, err error) {
 			_, _ = fmt.Fprintf(out, "stop requested for %s; still reaping\n", st.Handle)
 			return
 		}
-		_, _ = fmt.Fprintln(out, err)
+		_, _ = fmt.Fprintln(out, "stop failed: "+describeFailure(err).line("job "+quotedField(handle)+" could not be stopped; /jobs lists the handles"))
 		return
 	}
 	switch {

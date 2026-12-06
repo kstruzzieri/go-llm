@@ -24,6 +24,7 @@ import (
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
 )
@@ -512,12 +513,12 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 		{
 			name:    "unknown selector",
 			command: "/model set nope",
-			wantOut: "model unchanged: golem: /model set \"nope\": ambiguous with 2 providers configured (alt, primary); use provider/model\n",
+			wantOut: "model unchanged: \"nope\" is ambiguous with 2 providers configured (alt, primary); use provider/model\n",
 		},
 		{
 			name:    "empty role chain",
 			command: "/model set primary/",
-			wantOut: "model unchanged: golem: /model set \"primary/\": empty model id after provider \"primary\"; use provider/model\n",
+			wantOut: "model unchanged: \"primary/\" has no model id after provider \"primary\"; use provider/model\n",
 		},
 		{
 			name:    "preflight capability gap",
@@ -536,7 +537,7 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 				// above it succeeded.
 				sess.tools = append(slices.Clone(sess.tools), duplicateNameTool{name: sess.tools[0].Spec().Name})
 			},
-			wantOut: "model unchanged: golem: duplicate tool name \"read_file\"\n",
+			wantOut: "model unchanged: the model could not be switched\n",
 			// Inspect rejects any extra before the duplicate check (#387).
 			extra: []string{"-profile", "trusted"},
 		},
@@ -548,7 +549,7 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			wantOut: "model unchanged: golem: runtime is closed\n",
+			wantOut: "model unchanged: golem's runtime has already shut down\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1058,9 +1059,9 @@ func TestModelSetRequiresExactlyOneDispatchEntry(t *testing.T) {
 		wantOut string
 	}{
 		{"missing", func(sess *replSession) { sess.tools = slices.Delete(slices.Clone(sess.tools), 4, 5) },
-			"model unchanged: golem: /model set: dispatch is enabled but 0 dispatch tools are registered; expected exactly one\n"},
+			"model unchanged: the model could not be switched\n"},
 		{"duplicated", func(sess *replSession) { sess.tools = append(slices.Clone(sess.tools), sess.tools[4]) },
-			"model unchanged: golem: /model set: dispatch is enabled but 2 dispatch tools are registered; expected exactly one\n"},
+			"model unchanged: the model could not be switched\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newModelSwitchFixture(t, "")
@@ -1453,7 +1454,7 @@ func TestModelSetPublicationRechecksCancellation(t *testing.T) {
 		cancel()
 		var out strings.Builder
 		dispatchSlash(ctx, &out, sess, "/model set agent")
-		if got, want := out.String(), "model unchanged: context canceled\n"; got != want {
+		if got, want := out.String(), "model unchanged: interrupted\n"; got != want {
 			t.Fatalf("cancelled publication = %q, want %q", got, want)
 		}
 		assertModelTupleUnchanged(t, before, sess)
@@ -1502,7 +1503,7 @@ func TestModelStatusWithoutARuntime(t *testing.T) {
 		dispatchSlash(t.Context(), &out, &replSession{selection: modelSelection{requested: "coding"}}, line)
 		want := "model: runtime unavailable\n"
 		if line != "/model" {
-			want = "model unchanged: golem: /model set: runtime unavailable\n"
+			want = "model unchanged: the model could not be switched\n"
 		}
 		if out.String() != want {
 			t.Fatalf("%q = %q, want %q", line, out.String(), want)
@@ -2464,5 +2465,29 @@ func TestPreTurnDenialConsequence(t *testing.T) {
 	}
 	if n := src.goalReads.Load(); n != 3 || p.calls != 2 {
 		t.Errorf("ReadGoal calls = %d, questions = %d; want 3 (two goals, EOF) and 2", n, p.calls)
+	}
+}
+
+// TestModelSetKeepsRepair: /model set's refusal of a selector golem cannot
+// route keeps its provider/model repair, the selector and provider quoted
+// once, and nothing from the error's own text (#917).
+func TestModelSetKeepsRepair(t *testing.T) {
+	sess := newTestSession(t, &captureCaller{answer: "ok"}, t.TempDir())
+	eff, err := providerbootstrap.Materialize(&config.Config{Providers: map[string]config.ProviderConfig{
+		"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+		"q": {BaseURL: "http://127.0.0.1:2", APIFormat: "openai-compat"},
+	}}, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.selection.effective = eff
+	const flood = "no\u0301\u0301\u0301"
+	for _, tc := range []struct{ arg, want string }{
+		{flood, "model unchanged: " + quotedField(flood) + " is ambiguous with 2 providers configured (p, q); use provider/model\n"},
+		{"p/", `model unchanged: "p/" has no model id after provider "p"; use provider/model` + "\n"},
+	} {
+		if got := slash(t, sess, "/model set "+tc.arg); got != tc.want {
+			t.Errorf("/model set %s =\n%q\nwant\n%q", tc.arg, got, tc.want)
+		}
 	}
 }

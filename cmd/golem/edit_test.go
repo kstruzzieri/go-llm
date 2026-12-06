@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -356,5 +358,51 @@ func TestEditCapabilityIsIndependentOfNoEditor(t *testing.T) {
 	e := &ttyGoalEditor{stdin: stdin, stdout: stdout, ops: ops}
 	if !e.Available() {
 		t.Fatal("/edit must stay available under -no-editor on real terminals")
+	}
+}
+
+// TestEditorExitHelper is not a test. Re-executed with GOLEM_EDITOR_EXIT set,
+// it exits with status 3, as a failed editor would.
+func TestEditorExitHelper(t *testing.T) {
+	if os.Getenv("GOLEM_EDITOR_EXIT") == "" {
+		return
+	}
+	os.Exit(3)
+}
+
+// TestEditNamesEditor: /edit names an editor that could not start by its
+// name, quoted once, and a failed editor by its exit status, never either
+// error's text (#917).
+func TestEditNamesEditor(t *testing.T) {
+	const name = "vi\u0301\u0302\u0303"
+	if quotedField(name) == fmt.Sprintf("%q", name) {
+		t.Fatal("the fixture must tell quotedField from Go quoting")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEditorExitHelper$")
+	cmd.Env = append(os.Environ(), "GOLEM_EDITOR_EXIT=1")
+	exitErr := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(exitErr, &exit) || exit.ExitCode() != 3 {
+		t.Fatalf("helper = %v, want exit status 3", exitErr)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"not started", &exec.Error{Name: name, Err: errors.New(hostileText)}, "edit failed: editor " + quotedField(name) + " could not be started\n"},
+		{"exit status", fmt.Errorf("%s: %w", hostileText, exitErr), "edit failed: the editor exited with status 3\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := &replSession{goalEditor: &fakeGoalEditor{available: true, err: tc.err}}
+			var out strings.Builder
+			if forced, exit := dispatchSlash(t.Context(), &out, sess, "/edit"); forced != "" || exit {
+				t.Fatalf("/edit returned forced=%q exit=%v", forced, exit)
+			}
+			assertNoHostile(t, out.String())
+			if out.String() != tc.want {
+				t.Errorf("/edit = %q, want %q", out.String(), tc.want)
+			}
+		})
 	}
 }

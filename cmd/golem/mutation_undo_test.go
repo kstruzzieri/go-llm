@@ -151,13 +151,17 @@ func TestMutationUndoAdmissionGap(t *testing.T) {
 					checkState()
 					// Exact output names the refusing check. A swap is refused by
 					// the precondition read itself: no IfMatch cause line. Only
-					// "edited" reaches the late IfMatch check and its cause line.
+					// "edited" reaches the late IfMatch check and its cause line,
+					// which /undo words as golem's own (#917).
 					want := "cannot undo allowed/file: file changed since golem wrote it\n"
 					if persistent {
-						want = "undo failed for allowed/file: file identity changed between stat and open\n"
+						want = "undo failed for allowed/file: the file was not restored\n"
 					}
 					if victim == "edited" {
 						want = "cannot undo allowed/file: file changed since golem wrote it\nundo failed for allowed/file: file precondition mismatch\n"
+						if persistent {
+							want = "cannot undo allowed/file: file changed since golem wrote it\nundo failed for allowed/file: the file was not restored\n"
+						}
 					}
 					if persistent {
 						want += "undo interrupted; run /undo to resume\n"
@@ -180,5 +184,75 @@ func TestMutationUndoAdmissionGap(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// TestUndoNamesScreened: /undo prints the names golem recorded cleaned, and
+// withholds one that looks like a credential (#917 K9). A restore's failure
+// clause is golem's words, never the error's text, and a precondition refusal
+// keeps its two lines.
+func TestUndoNamesScreened(t *testing.T) {
+	const withheld = "a file whose name looks like a credential"
+	secret := secretTestValue() + ".txt"
+	setup := func(t *testing.T, paths ...string) (*checkpointJournal, string) {
+		t.Helper()
+		j, tools, root := newJournalFixture(t)
+		_, _ = beginTestTurn(t, j, "turn")
+		for _, p := range paths {
+			if res := applyTool(t, tools, "write_file", map[string]any{"path": p, "content": "AFTER\n"}); res.IsError {
+				t.Fatalf("write %q: %s", p, res.Content)
+			}
+		}
+		mustSealTurn(t, j)
+		return j, root
+	}
+	for _, tc := range []struct {
+		name  string
+		paths []string
+		act   func(t *testing.T, j *checkpointJournal, root string)
+		want  string
+	}{
+		{"names", []string{"plain\x1b[31m.txt", secret}, nil,
+			"undid " + withheld + "\nundid plain\\x1b[31m.txt\nundid checkpoint: turn [receipts verified]\n"},
+		{"refusal", []string{secret}, func(t *testing.T, j *checkpointJournal, root string) {
+			if err := os.WriteFile(filepath.Join(root, secret), []byte("EDITED\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "cannot undo " + withheld + ": file changed since golem wrote it\n"},
+		{"failure clause", []string{secret}, func(t *testing.T, j *checkpointJournal, root string) {
+			j.ws.SetScopeGuard(func(_ string, writing bool) error {
+				if writing {
+					return errors.New(hostileText)
+				}
+				return nil
+			})
+		}, "undo failed for " + withheld + ": the file was not restored\nundo interrupted; run /undo to resume\n"},
+		{"precondition", []string{"plain.txt"}, func(t *testing.T, j *checkpointJournal, root string) {
+			edited := false
+			j.ws.SetScopeGuard(func(_ string, writing bool) error {
+				if writing && !edited {
+					edited = true
+					if err := os.WriteFile(filepath.Join(root, "plain.txt"), []byte("EDITED\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil
+			})
+		}, "cannot undo plain.txt: file changed since golem wrote it\nundo failed for plain.txt: the file was not restored\nundo interrupted; run /undo to resume\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, root := setup(t, tc.paths...)
+			if tc.act != nil {
+				tc.act(t, j, root)
+			}
+			out := runUndo(t, j, 1)
+			assertNoHostile(t, out)
+			if strings.Contains(out, secretTestValue()) {
+				t.Errorf("undo printed a credential-shaped name: %q", out)
+			}
+			if out != tc.want {
+				t.Errorf("undo =\n%q\nwant\n%q", out, tc.want)
+			}
+		})
 	}
 }

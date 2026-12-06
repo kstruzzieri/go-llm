@@ -18,9 +18,12 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/conversation"
 	feedbackpkg "github.com/kstruzzieri/go-llm/feedback"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/signing"
 	"modernc.org/sqlite"
@@ -791,7 +794,7 @@ func TestRunOnceKeepsAnswerWhenSessionSaveFails(t *testing.T) {
 	if result.Answer != "completed answer" {
 		t.Fatalf("answer = %q, want completed answer", result.Answer)
 	}
-	if got := out.String(); !strings.Contains(got, "warning: session not saved:") ||
+	if got := out.String(); !strings.Contains(got, "warning: the session could not be saved") ||
 		!strings.Contains(got, "done ·") || strings.Contains(got, "\nerror:") {
 		t.Fatalf("save failure did not preserve successful CLI output:\n%s", got)
 	}
@@ -1771,14 +1774,14 @@ func TestJobsEmptyListUsageAndUnknownHandle(t *testing.T) {
 
 	out.Reset()
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/jobs stop bg-nope")
-	if !strings.Contains(out.String(), `unknown background job handle "bg-nope"`) {
-		t.Fatalf("unknown handle must surface the manager error:\n%s", out.String())
+	if got, want := out.String(), "stop failed: job \"bg-nope\" could not be stopped; /jobs lists the handles\n"; got != want {
+		t.Fatalf("unknown handle = %q, want %q", got, want)
 	}
 }
 
 func TestRenderJobStopResultCanceled(t *testing.T) {
 	var out strings.Builder
-	renderJobStopResult(&out, tools.JobStatus{Handle: "bg-1", State: "running"}, context.Canceled)
+	renderJobStopResult(&out, "bg-1", tools.JobStatus{Handle: "bg-1", State: "running"}, context.Canceled)
 	if got, want := out.String(), "stop requested for bg-1; still reaping\n"; got != want {
 		t.Errorf("renderJobStopResult(canceled) = %q, want %q", got, want)
 	}
@@ -1854,7 +1857,7 @@ func TestRenderJobNotes(t *testing.T) {
 			"already finished: bg-6 (exit 5)\n"},
 	} {
 		var out strings.Builder
-		renderJobStopResult(&out, tc.st, nil)
+		renderJobStopResult(&out, tc.st.Handle, tc.st, nil)
 		if got := out.String(); got != tc.want {
 			t.Errorf("renderJobStopResult(%s) = %q, want %q", tc.st.Handle, got, tc.want)
 		}
@@ -2363,7 +2366,7 @@ func TestRunOnceSessionConflictIsError(t *testing.T) {
 	if result.Answer != "completed answer" || !errors.Is(err, conversation.ErrConflict) || !errors.Is(err, golemruntime.ErrSessionPersistence) || !errors.As(err, &conflict) {
 		t.Fatalf("runOnce = %+v, %v; want completed answer and typed persistence conflict", result, err)
 	}
-	if got := out.String(); !strings.Contains(got, "\nerror: the session could not be saved\n") || strings.Contains(got, "warning: session not saved:") || strings.Contains(got, "done ·") {
+	if got := out.String(); !strings.Contains(got, "\nerror: the session could not be saved\n") || strings.Contains(got, "warning: the session could not be saved") || strings.Contains(got, "done ·") {
 		t.Fatalf("conflict output = %q; want error notice", got)
 	}
 	if len(sess.session.msgs) != 0 {
@@ -2457,7 +2460,7 @@ func TestSessionBusyRemainsAnError(t *testing.T) {
 					t.Fatalf("interactive busy = %q; want notice then help at next prompt", got)
 				}
 			}
-			if got := stderr.String(); !strings.Contains(got, "error:") || strings.Contains(got, "warning: session not saved:") || (mode != "repl" && strings.Contains(got, notice)) {
+			if got := stderr.String(); !strings.Contains(got, "error:") || strings.Contains(got, "warning: the session could not be saved") || (mode != "repl" && strings.Contains(got, notice)) {
 				t.Fatalf("busy output = %q; want error notice", got)
 			}
 			if err := tx.Rollback(); err != nil {
@@ -2526,7 +2529,7 @@ func TestSealLinesKeepStructure(t *testing.T) {
 		_, err := runOnce(t.Context(), &out, nil, sess, "write big", &stubAnswerSource{line: "y", ok: true})
 		assertNoHostile(t, out.String())
 		if got, want := outcomeLines(out.String()), []string{
-			"checkpoint: the write's prior content does not fit the checkpoint prior-content quota, so it was refused",
+			"checkpoint: the write's 200 bytes of prior content do not fit the checkpoint prior-content quota (100 bytes, 0 held by unfinished checkpoints), so it was refused",
 			"canceled",
 		}; !slices.Equal(got, want) {
 			t.Errorf("lines = %q, want %q\nout:\n%s", got, want, out.String())
@@ -2589,5 +2592,204 @@ func TestTurnLinesCorpus(t *testing.T) {
 	}
 	if got := turnErrorLine.text(errors.New(hostileText)); got != "error: "+runFailureText(errors.New(hostileText)) {
 		t.Errorf("error line = %q, want runFailureText's words", got)
+	}
+}
+
+// hostileConversationStore fails every read and the delete with text a
+// database might choose (#917).
+type hostileConversationStore struct{ conversation.Store }
+
+func (hostileConversationStore) Load(context.Context, string) (*conversation.Conversation, error) {
+	return nil, errors.New(hostileText)
+}
+
+func (hostileConversationStore) List(context.Context) ([]conversation.Summary, error) {
+	return nil, errors.New(hostileText)
+}
+
+func (hostileConversationStore) Search(context.Context, string, conversation.SearchOptions) ([]conversation.SearchResult, error) {
+	return nil, errors.New(hostileText)
+}
+
+func (hostileConversationStore) Delete(context.Context, string) error { return errors.New(hostileText) }
+
+// hostileReader fails every read with hostile text.
+type hostileReader struct{}
+
+func (hostileReader) Read([]byte) (int, error) { return 0, errors.New(hostileText) }
+
+// closedMemorySession is a REPL session whose memory and record stores sit
+// on a database that is already closed, so every memory command fails with
+// database/sql's own text.
+func closedMemorySession(t *testing.T) *replSession {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "memories.db")
+	db, err := openMemoryDB(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := memory.NewStore(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := memory.NewMemoryRecordStore(ctx, db, memory.RecordStoreConfig{KeyDir: path + ".keys", Writer: memory.WriterGolem})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return &replSession{memory: store, records: records, memoryDBPath: path, workspaceID: "workspace:aaa", session: &session{id: "workspace:aaa"}}
+}
+
+// closedJournalSession is a REPL session whose checkpoint store's database is
+// already closed.
+func closedJournalSession(t *testing.T) *replSession {
+	t.Helper()
+	j, _, _ := newJournalFixture(t)
+	if err := j.store.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return &replSession{journal: j}
+}
+
+// TestSlashFailureLines: every slash command's failure prints the command's
+// own sentence and the failure view, or the sentence's fallback, on one line
+// of the REPL's stdout: never the text a server, database, subprocess or
+// store chose (#917).
+func TestSlashFailureLines(t *testing.T) {
+	sessioned := func(t *testing.T) *replSession {
+		sess := newSessionedTestSession(t, &captureCaller{answer: "ok"}, t.TempDir(), "user:slash")
+		sess.session.store = hostileConversationStore{sess.session.store}
+		return sess
+	}
+	okSummary := func(context.Context, string, []conversation.Message) (string, error) { return "SUM", nil }
+	for _, tc := range []struct {
+		name     string
+		line     string
+		canceled bool // run the command on a cancelled context
+		sess     func(t *testing.T) *replSession
+		want     string
+	}{
+		{"clear", "/clear", false, sessioned, "clear failed: the session could not be cleared"},
+		{"new", "/new", false, func(t *testing.T) *replSession {
+			sess := newCanarySession(t, &captureCaller{answer: "ok"})
+			sess.canary.entropy = hostileReader{}
+			return sess
+		}, "new failed: a new session could not be started"},
+		{"sessions", "/sessions", false, sessioned, "sessions failed: the saved sessions could not be listed"},
+		{"search", "/search-sessions needle", false, sessioned, "session search failed: the saved sessions could not be searched"},
+		{"resume load", "/resume user:other", false, sessioned, "resume failed: the session could not be loaded"},
+		{"resume id", "/resume bad!a\u0301\u0302\u0303\x1b[31m", false, sessioned,
+			`resume failed: "bad!a` + "\u0301\u0302" + `\u0303\x1b[31m" is not a valid session id; use a printed id, or a name using A-Z a-z 0-9 . _ -`},
+		{"edit", "/edit", false, func(t *testing.T) *replSession {
+			return &replSession{goalEditor: &fakeGoalEditor{available: true, err: errors.New(hostileText)}}
+		}, "edit failed: the goal could not be composed in the editor"},
+		{"think", "/think high", true, func(t *testing.T) *replSession {
+			sess, _ := newThinkSession(t, &captureCaller{answer: "ok"}, provider.ModelOptions{}, nil)
+			return sess
+		}, "think: interrupted"},
+		{"remember", "/remember a note", false, closedMemorySession, "remember failed: the memory could not be saved"},
+		{"forget", "/forget abc", false, closedMemorySession, "forget failed: the memory could not be forgotten"},
+		{"memories", "/memories", false, closedMemorySession, "memories failed: the memories could not be listed"},
+		{"memories promote", "/memories --promote abc", false, closedMemorySession, "failed: the memory's scope could not be changed"},
+		{"records", "/records", false, closedMemorySession, "records failed: the records could not be listed"},
+		{"records forget", "/records --forget abc", false, closedMemorySession, "forget failed: the record could not be forgotten"},
+		{"records promote", "/records --promote abc semantic", false, closedMemorySession, "promote failed: the record could not be promoted"},
+		{"records promote kind", "/records --promote abc bogus", false, closedMemorySession, "promote failed: the promotion target must be semantic or episodic"},
+		{"undo", "/undo", false, closedJournalSession, "undo failed: the checkpoints could not be read"},
+		{"checkpoints", "/checkpoints", false, closedJournalSession, "checkpoints failed: the checkpoints could not be listed"},
+		{"compact", "/compact", false, func(t *testing.T) *replSession {
+			sess, _ := newCompactSession(t, 5, func(context.Context, string, []conversation.Message) (string, error) {
+				return "", errors.New(hostileText)
+			})
+			return sess
+		}, "compact failed: the summary could not be written"},
+		{"compact question", "/compact", false, func(t *testing.T) *replSession {
+			sess, _ := newCompactSession(t, 5, okSummary)
+			sess.destAdmission, _ = newTestAdmission(t, admEdges(t), nil, true, &fakePrompt{err: errors.New(hostileText)})
+			return sess
+		}, "compact failed: the model server destinations could not be checked"},
+		{"compact refresh", "/compact", false, func(t *testing.T) *replSession {
+			sess, _ := newCompactSession(t, 5, okSummary)
+			sess.session.store = hostileConversationStore{sess.session.store}
+			return sess
+		}, "compact: history token estimate 100 -> 121 (changed)\nwarning: session state not refreshed: the saved session could not be reloaded"},
+		{"model set", "/model set nope", false, func(t *testing.T) *replSession {
+			sess := newTestSession(t, &captureCaller{answer: "ok"}, t.TempDir())
+			eff, err := providerbootstrap.Materialize(&config.Config{Providers: map[string]config.ProviderConfig{
+				"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+				"q": {BaseURL: "http://127.0.0.1:2", APIFormat: "openai-compat"},
+			}}, "", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess.selection.effective = eff
+			return sess
+		}, `model unchanged: "nope" is ambiguous with 2 providers configured (p, q); use provider/model`},
+		{"jobs stop", "/jobs stop bg-\x1b[31m", false, func(t *testing.T) *replSession {
+			sess := &replSession{bgManager: tools.NewBackgroundManager()}
+			t.Cleanup(sess.bgManager.Shutdown)
+			return sess
+		}, `stop failed: job "bg-\x1b[31m" could not be stopped; /jobs lists the handles`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := tc.sess(t)
+			ctx := t.Context()
+			if tc.canceled {
+				c, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = c
+			}
+			var stdout strings.Builder
+			if forced, exit := dispatchSlash(ctx, &stdout, sess, tc.line); forced != "" || exit {
+				t.Fatalf("%q returned forced=%q exit=%v", tc.line, forced, exit)
+			}
+			assertNoHostile(t, stdout.String())
+			if got, want := stdout.String(), tc.want+"\n"; got != want {
+				t.Errorf("%s =\n%q\nwant\n%q", tc.line, got, want)
+			}
+		})
+	}
+}
+
+// TestCheckpointQuotaKeepsCounts: a refused checkpoint admission names the
+// write's prior-content bytes, the quota and what unfinished checkpoints
+// hold, true whether or not anything is held (#917).
+func TestCheckpointQuotaKeepsCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		max  int64
+		held int // prior bytes an open checkpoint holds before the refused write
+		want string
+	}{
+		{"nothing held", 50, 0,
+			"the write's 100 bytes of prior content do not fit the checkpoint prior-content quota (50 bytes, 0 held by unfinished checkpoints), so it was refused"},
+		{"held by an open checkpoint", 150, 100,
+			"the write's 100 bytes of prior content do not fit the checkpoint prior-content quota (150 bytes, 100 held by unfinished checkpoints), so it was refused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTestStore(t, t.TempDir())
+			s.maxPriorBytes = tc.max
+			if tc.held > 0 {
+				mustPrepare(t, s, "live turn", testRec("live.txt", strings.Repeat("y", tc.held), true))
+			}
+			_, _, err := s.testPrepareIntent(t.Context(), "refused", testNow, testRec("big.txt", strings.Repeat("x", 100), true))
+			var quota *checkpointQuotaError
+			if !errors.As(err, &quota) || !checkpointQuotaOnly(err) {
+				t.Fatalf("err = %v, want a quota refusal alone", err)
+			}
+			old := fmt.Errorf("%w: %d prior bytes held by active records, intent needs %d of %d", errCheckpointQuota, tc.held, 100, tc.max)
+			if quota.Error() != old.Error() {
+				t.Errorf("Error() = %q, want %q", quota.Error(), old.Error())
+			}
+			if got := describeFailure(err).line("x"); got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
+			}
+			if got := turnCheckpointSealLine.text(errors.Join(err, context.Canceled)); got != "checkpoint: "+tc.want {
+				t.Errorf("seal line = %q, want the counts", got)
+			}
+		})
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -153,4 +154,21 @@ func runEditorProcess(ctx context.Context, name string, args []string,
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, errw
 	return cmd.Run()
+}
+
+// editFailureText is /edit's failure clause (#917): an editor that could not
+// start by its name, quoted once; one that failed by its exit status; anything
+// else through the failure view. Neither error's text: an editor's name in
+// exec's text is %q-quoted, and its failure text is the subprocess's.
+func editFailureText(err error) string {
+	if notStarted := (*exec.Error)(nil); errors.As(err, &notStarted) {
+		return "editor " + quotedField(notStarted.Name) + " could not be started"
+	}
+	if exited := (*exec.ExitError)(nil); errors.As(err, &exited) {
+		if code := exited.ExitCode(); code >= 0 {
+			return "the editor exited with status " + strconv.Itoa(code)
+		}
+		return "the editor did not exit normally"
+	}
+	return describeFailure(err).line("the goal could not be composed in the editor")
 }

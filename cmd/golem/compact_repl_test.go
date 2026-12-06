@@ -344,7 +344,7 @@ func TestCompactFailureAndRefreshWarning(t *testing.T) {
 	}{
 		{"summary failure", false, blocked, "compact failed: run blocked: sensitive content detected\n"},
 		{"refresh failure", true, blocked, "compact: history token estimate 100 -> 121 (changed)\nwarning: session state not refreshed: run blocked: sensitive content detected\n"},
-		{"parent canceled after commit", true, context.Canceled, "compact: history token estimate 100 -> 121 (changed)\nwarning: session state not refreshed: context canceled\n"},
+		{"parent canceled after commit", true, context.Canceled, "compact: history token estimate 100 -> 121 (changed)\nwarning: session state not refreshed: interrupted\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())

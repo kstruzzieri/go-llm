@@ -35,7 +35,7 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
 	resolveValue := value
@@ -47,7 +47,7 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 	}
 	resolved, ignored, err := resolveThinkOptions(ctx, sess.thinkModels, sess.selection.chain, resolveValue)
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
 	if err != nil {
@@ -65,11 +65,11 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
 	if err := sess.runtime.Replace(sess.baseSystem, sess.tools[sess.readToolCount:], candidate); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting could not be applied"))
 		return
 	}
 	_, _ = fmt.Fprintln(out, formatThinkOptions(candidate))

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/internal/secretscan"
 	"github.com/kstruzzieri/go-llm/signing"
 )
 
@@ -430,6 +431,22 @@ func checkpointDisplayText(text string) string {
 	return quoted[1 : len(quoted)-1]
 }
 
+// withheldPathText stands in for a recorded name that looks like a
+// credential.
+const withheldPathText = "a file whose name looks like a credential"
+
+// undoPathText is a path golem recorded in the user's workspace, for an /undo
+// line (#917): cleaned, or withheld when the cleaned name looks like a
+// credential. The repairs need the name; the screen keeps one that holds a
+// secret off the terminal.
+func undoPathText(path string) string {
+	text := displayField(path)
+	if len(secretscan.Scan(text)) > 0 {
+		return withheldPathText
+	}
+	return text
+}
+
 // checkpointDisplayError keeps errors.Is/As working while preventing a nested
 // filesystem error from reintroducing a control-bearing path into its text.
 type checkpointDisplayError struct{ cause error }
@@ -463,7 +480,7 @@ func matchesAfter(cur fileState, f checkpointFile) bool {
 func (j *checkpointJournal) undo(ctx context.Context, out io.Writer, n int) {
 	interrupted, err := j.store.undoingGroups(ctx)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "undo failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "undo failed: "+describeFailure(err).line("the checkpoints could not be read"))
 		return
 	}
 	if len(interrupted) > 0 {
@@ -475,7 +492,7 @@ func (j *checkpointJournal) undo(ctx context.Context, out io.Writer, n int) {
 
 	groups, err := j.store.newestCompleted(ctx, n)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "undo failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "undo failed: "+describeFailure(err).line("the checkpoints could not be read"))
 		return
 	}
 	if len(groups) == 0 {
@@ -637,7 +654,7 @@ func (j *checkpointJournal) authenticateReceiptPage(ctx context.Context, entries
 func (j *checkpointJournal) restoreGroups(ctx context.Context, out io.Writer, groups []checkpointGroup) bool {
 	evidence, err := j.checkpointEvidenceFor(ctx, groups)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "undo failed: receipt history unverifiable: %s\n", checkpointDisplayText(err.Error()))
+		_, _ = fmt.Fprintln(out, "undo failed: receipt history unverifiable: "+describeFailure(err).line("a receipt could not be read or authenticated"))
 		return false
 	}
 	for _, g := range groups {
@@ -663,13 +680,13 @@ func (j *checkpointJournal) restoreGroups(ctx context.Context, out io.Writer, gr
 			if !seen {
 				cur, err = j.liveState(f.path)
 				if err != nil {
-					_, _ = fmt.Fprintf(out, checkpointUndoRefusal, checkpointDisplayText(f.path))
+					_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
 					return false
 				}
 			}
 			alreadyTarget := g.state == checkpointUndoing && cur.equal(undoTargetFrom(cur, f))
 			if !alreadyTarget && !matchesAfter(cur, f) {
-				_, _ = fmt.Fprintf(out, checkpointUndoRefusal, checkpointDisplayText(f.path))
+				_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
 				return false
 			}
 			expected[f.path] = undoTargetFrom(cur, f)
@@ -683,7 +700,7 @@ func (j *checkpointJournal) restoreGroups(ctx context.Context, out io.Writer, gr
 	}
 	if len(ids) > 0 {
 		if err := j.store.markUndoing(ctx, ids); err != nil {
-			_, _ = fmt.Fprintf(out, "undo failed: %s\n", checkpointDisplayText(err.Error()))
+			_, _ = fmt.Fprintln(out, "undo failed: "+describeFailure(err).line("the checkpoints could not be marked for undo"))
 			return false
 		}
 	}
@@ -707,7 +724,7 @@ func (j *checkpointJournal) restoreGroups(ctx context.Context, out io.Writer, gr
 		}
 		if err != nil {
 			j.latch(err)
-			_, _ = fmt.Fprintf(out, "undo failed: %s\n", checkpointDisplayText(err.Error()))
+			_, _ = fmt.Fprintln(out, "undo failed: "+describeFailure(err).line("the restored checkpoint could not be removed"))
 			return false
 		}
 	}
@@ -722,9 +739,9 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 	fail := func(err error) bool {
 		j.latch(err)
 		if errors.Is(err, agenttools.ErrPreconditionMismatch) {
-			_, _ = fmt.Fprintf(out, checkpointUndoRefusal, checkpointDisplayText(f.path))
+			_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
 		}
-		_, _ = fmt.Fprintf(out, "undo failed for %s: %s\n", checkpointDisplayText(f.path), checkpointDisplayText(err.Error()))
+		_, _ = fmt.Fprintln(out, "undo failed for "+undoPathText(f.path)+": "+describeFailure(err).line("the file was not restored"))
 		return false
 	}
 	finish := func(err error, receipt string) bool {
@@ -736,13 +753,13 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 		}
 		return true
 	}
-	undid := "undid " + checkpointDisplayText(f.path)
+	undid := "undid " + undoPathText(f.path)
 	if e.completedInverse != "" {
 		return finish(j.store.reconcileInverseIntent(ctx, f.id, e.completedInverse), undid+" (reconciled applied receipt)")
 	}
 	cur, err := j.liveState(f.path)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, checkpointUndoRefusal, checkpointDisplayText(f.path))
+		_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
 		return false
 	}
 	target := undoTargetFrom(cur, f)
@@ -758,7 +775,7 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 		return finish(err, notice+"\n"+undid)
 	}
 	if !matchesAfter(cur, f) {
-		_, _ = fmt.Fprintf(out, checkpointUndoRefusal, checkpointDisplayText(f.path))
+		_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
 		return false
 	}
 	if j.signer == nil || j.verifier == nil {
@@ -846,7 +863,7 @@ func formatCheckpointBytes(n int64) string {
 func (j *checkpointJournal) listCheckpoints(ctx context.Context, out io.Writer) {
 	infos, err := j.store.list(ctx)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "checkpoints failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "checkpoints failed: "+describeFailure(err).line("the checkpoints could not be listed"))
 		return
 	}
 	groups := make([]checkpointGroup, len(infos))
@@ -856,7 +873,7 @@ func (j *checkpointJournal) listCheckpoints(ctx context.Context, out io.Writer) 
 		if errors.Is(err, errCheckpointMetadata) {
 			ranks[i] = 3
 		} else if err != nil {
-			_, _ = fmt.Fprintf(out, "checkpoints failed: %s\n", checkpointDisplayText(err.Error()))
+			_, _ = fmt.Fprintln(out, "checkpoints failed: "+describeFailure(err).line("the checkpoints could not be listed"))
 			return
 		}
 		groups[i] = checkpointGroup{id: info.id, files: files}

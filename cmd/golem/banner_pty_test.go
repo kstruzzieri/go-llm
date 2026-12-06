@@ -339,7 +339,7 @@ func TestBannerOnce(t *testing.T) {
 		if n := count(term); n != 1 {
 			t.Errorf("banners = %d, want 1", n)
 		}
-		if !strings.Contains(out, "nosuchsession") {
+		if !strings.Contains(out, "resume failed: no saved session matches") {
 			t.Errorf("the failed /resume did not run: %q", out)
 		}
 	})

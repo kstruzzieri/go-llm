@@ -708,7 +708,7 @@ func TestRecipeModelPreRunFailuresRestore(t *testing.T) {
 					t.Fatalf("journal cause %v", err)
 				}
 				if mode == "persistence" {
-					if err != nil || !strings.Contains(out.String(), "warning: session not saved:") {
+					if err != nil || !strings.Contains(out.String(), "warning: the session could not be saved") {
 						t.Fatalf("persistence outcome %v %s", err, out.String())
 					}
 				} else if err == nil {

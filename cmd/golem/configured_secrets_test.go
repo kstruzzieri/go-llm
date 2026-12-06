@@ -25,7 +25,7 @@ import (
 const (
 	sensitiveFixedMessage   = "run blocked: sensitive content detected"
 	sensitiveTraceWarning   = "warning: trace not written: sensitive content detected"
-	sessionNotSavedWarnLead = "warning: session not saved:"
+	sessionNotSavedWarnLead = "warning: the session could not be saved"
 )
 
 // configuredSecretFixture is a synthetic stand-in for a configured credential.
