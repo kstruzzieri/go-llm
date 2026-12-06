@@ -439,7 +439,7 @@ func interruptContext(ctx context.Context, interrupts <-chan struct{}) (context.
 	return childCtx, func() { cancel(); <-stopped }
 }
 
-// sandboxNoticeContext routes trusted cleanup notices to the session display
+// sandboxNoticeContext routes sandbox notices to the session display
 // independently of the model's reply. Keep the session's async sink for jobs
 // that finish after this turn or while the REPL is at an idle prompt.
 func (sess *replSession) sandboxNoticeContext(ctx context.Context) context.Context {
