@@ -628,7 +628,10 @@ const seatbeltLaunchBudget = 512 << 10
 // its terminator, a pointer to each, and each array's NULL terminator.
 func seatbeltLaunchSize(argv, env []string) int {
 	n := 16
-	for _, s := range slices.Concat(argv, env) {
+	for _, s := range argv {
+		n += len(s) + 1 + 8
+	}
+	for _, s := range env {
 		n += len(s) + 1 + 8
 	}
 	return n

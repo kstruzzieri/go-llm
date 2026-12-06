@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1927,10 +1928,12 @@ func TestSeatbeltPrepareGrantsLinkedLibraries(t *testing.T) {
 }
 
 // libChangeFix is the fixture the identity-change tables share: readline's
-// keg through opt/rl and an in-keg link, and libx reached through a side
-// folder and "..", linked by a program outside the workspace.
+// keg through opt/rl and an in-keg link, libx reached through a side folder
+// and "..", and libd under a declared root (the backend's read roots), whose
+// own dependency libe outside it earns a grant, all linked by a program
+// outside the workspace.
 type libChangeFix struct {
-	rl, x, opt, side, exe string
+	rl, x, opt, side, d, e, exe string
 }
 
 func (p *libPrep) changeFix() libChangeFix {
@@ -1941,14 +1944,18 @@ func (p *libPrep) changeFix() libChangeFix {
 	c.x = p.dylib(p.at("lib/libx.dylib"))
 	c.side = p.at("side")
 	libMust(p.t, os.Mkdir(c.side, 0o755), "make the side folder")
-	c.exe = p.exe(p.at("bin/prog"), nil, p.tree+"/opt/rl/lib/librl.8.dylib", p.tree+"/side/../lib/libx.dylib")
+	c.e = p.dylib(p.at("out/libe.dylib"))
+	c.d = p.dylib(p.at("decl/libd.dylib"), c.e)
+	p.b.roots = []string{p.at("decl")}
+	c.exe = p.exe(p.at("bin/prog"), nil, p.tree+"/opt/rl/lib/librl.8.dylib", p.tree+"/side/../lib/libx.dylib", c.d)
 	return c
 }
 
 // libChanges are the changes admission must catch, each made after the
 // library walk, with an untouched control first. The swapped route folder
 // leads to the same leaf by the same resolved path, so only the route's
-// own nodes show it.
+// own nodes show it; the declared-root image gets no literal of its own, so
+// only its recorded route shows it was replaced.
 var libChanges = []struct {
 	name   string
 	change func(t *testing.T, p *libPrep, c libChangeFix)
@@ -1965,6 +1972,7 @@ var libChanges = []struct {
 		libMust(t, os.Rename(c.side, c.side+".moved"), "move the side folder")
 		libMust(t, os.Symlink("side.moved", c.side), "link the side folder to its new name")
 	}},
+	{"declared-root dependency source replaced", func(t *testing.T, _ *libPrep, c libChangeFix) { libReplaceFile(t, c.d) }},
 }
 
 // libRefusal fails the test unless err is exactly the fixed library
@@ -1976,8 +1984,8 @@ func libRefusal(t *testing.T, err error) {
 		t.Fatal("admitted")
 	case !errors.Is(err, errSeatbeltLibraryChanged):
 		t.Fatal("refused, but not as a changed library")
-	case err.Error() != errSeatbeltLibraryChanged.Error():
-		t.Error("the refusal carries more than its fixed text")
+	case err.Error() != "tools: a library the program links changed since the sandbox profile was built; retry":
+		t.Error("the refusal is not exactly its fixed text")
 	}
 }
 
@@ -2005,8 +2013,13 @@ func TestSeatbeltPrepareRefusesChangedLibrary(t *testing.T) {
 				libMust(t, err, "prepare")
 				closePin(layout)
 				libMust(t, cleanup(), "clean the private temp")
-				if !strings.Contains(wrapped.Argv[2], `(literal "`+fx.x+`")`) {
-					t.Error("the control was not granted its library")
+				for _, x := range []string{fx.x, fx.e} {
+					if !strings.Contains(wrapped.Argv[2], `(literal "`+x+`")`) {
+						t.Errorf("the control was not granted %s", p.label(x))
+					}
+				}
+				if strings.Contains(wrapped.Argv[2], `(literal "`+fx.d+`")`) {
+					t.Error("the control's declared-root image got a literal of its own")
 				}
 				return
 			}
@@ -2044,8 +2057,12 @@ func TestSeatbeltDispatchRefusesChangedLibrary(t *testing.T) {
 				spawned := p.runner.called + p.starter.called
 				if c.name == "untouched" {
 					libMust(t, err, "launch")
-					if proc != nil {
-						_, _, _ = proc.Wait()
+					if lifetime == "background" {
+						if proc == nil {
+							t.Fatal("the background control returned no process")
+						}
+						_, _, werr := proc.Wait()
+						libMust(t, werr, "wait for the background control")
 					}
 					if spawned != 1 {
 						t.Errorf("spawned %d times; want 1", spawned)
@@ -2149,6 +2166,7 @@ func TestSeatbeltPrepareNoAdditionKeepsAdmission(t *testing.T) {
 // little less padding the same command gets its grant, so the budget alone
 // decided.
 func TestSeatbeltPrepareLaunchBudget(t *testing.T) {
+	const budget = 512 << 10 // the spec's 512 KiB, pinned apart from the constant
 	t.Run("size arithmetic", func(t *testing.T) {
 		for _, c := range []struct {
 			argv, env []string
@@ -2182,10 +2200,10 @@ func TestSeatbeltPrepareLaunchBudget(t *testing.T) {
 			s.Env = append(slices.Clone(spec.Env), "PAD="+strings.Repeat("x", n))
 			return s
 		}
-		n := seatbeltLaunchBudget - size(base) - delta/2 - (len("PAD=") + 1 + 8)
+		n := budget - size(base) - delta/2 - (len("PAD=") + 1 + 8)
 		over, layout := p.prepare(padded(n))
 		overBase := p.baseline(padded(n))
-		if size(overBase) > seatbeltLaunchBudget {
+		if size(overBase) > budget {
 			t.Fatal("today's padded launch does not fit the budget")
 		}
 		if libProfile(t, over) != libProfile(t, overBase) {
@@ -2197,7 +2215,7 @@ func TestSeatbeltPrepareLaunchBudget(t *testing.T) {
 		under, layout := p.prepare(padded(n - delta))
 		added := libAdded(t, libProfile(t, under), libProfile(t, p.baseline(padded(n-delta))))
 		p.same("read additions under budget", added["file-read*"], []string{h.rl, h.jq})
-		if size(under) > seatbeltLaunchBudget || layout.admitted == nil {
+		if size(under) > budget || layout.admitted == nil {
 			t.Error("under budget, the grant or its re-check is missing")
 		}
 	})
@@ -2361,12 +2379,17 @@ func TestSeatbeltLinkedLibrariesRealRun(t *testing.T) {
 		!slices.Equal(loads.rpaths, []string{"@loader_path/../lib"}) {
 		t.Fatal("the program does not name its libraries by the opt and @rpath spellings")
 	}
+	if out, err := exec.Command("otool", "-D", keg+"/libfix.1.dylib").Output(); err != nil ||
+		string(out) != keg+"/libfix.1.dylib:\n"+fixName+"\n" {
+		t.Fatal("libfix.1.dylib's own install name is not its opt spelling")
+	}
 	sb, _ := libRealBackend(t)
 	var notes []string
-	opts := seatbeltRunOpts{rootIdentity: libStat(t, ws), notice: func(n string) { notes = append(notes, n) }}
+	opts := seatbeltRunOpts{rootIdentity: libStat(t, ws), notice: func(n string) { notes = append(notes, n) }, fixed: true}
 	res := seatbeltRunWithOpts(t, sb, ws, []string{prog}, opts)
 	if res.ExitCode != 0 || string(res.Stdout) != "fix=42 r=7\n" {
-		t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and the libraries' values", res.ExitCode, res.Stdout, res.Stderr)
+		t.Fatalf("exit %d, stdout %d bytes, stderr %d bytes; want 0 and the libraries' values",
+			res.ExitCode, len(res.Stdout), len(res.Stderr))
 	}
 	if len(notes) != 0 {
 		t.Errorf("the operator got %d notes for a clean run", len(notes))
@@ -2396,6 +2419,19 @@ int main(int argc, char **argv) {
 }
 `
 
+// libFirstDiff is the 1-based index of the first line where got and want
+// differ, counting a missing line as a difference: a fixture index, never
+// a line's text.
+func libFirstDiff(got, want string) int {
+	g, w := strings.Split(got, "\n"), strings.Split(want, "\n")
+	for i := range max(len(g), len(w)) {
+		if i >= len(g) || i >= len(w) || g[i] != w[i] {
+			return i + 1
+		}
+	}
+	return 0
+}
+
 // TestSeatbeltLinkedLibrariesHostile: under the real sandbox-exec, a
 // program outside the workspace weak-links a valid library in the fake
 // home's .ssh (only the exclusion refuses it), a plain-text secret (only the
@@ -2403,8 +2439,8 @@ int main(int argc, char **argv) {
 // control: granted); a copy of the program built in the workspace links
 // the same three (only location trust refuses the eligible one). Each reads
 // a workspace control file and the three paths: the controls read, every
-// refused path fails with EPERM, the profile names none of them, and no
-// fixture content reaches stdout or stderr.
+// refused path fails with EPERM, the profile names none of them, stdout is
+// exactly the indices and errnos, and stderr is empty.
 func TestSeatbeltLinkedLibrariesHostile(t *testing.T) {
 	requireSeatbeltCapability(t)
 	cc := seatbeltHasCC(t)
@@ -2452,14 +2488,18 @@ func TestSeatbeltLinkedLibrariesHostile(t *testing.T) {
 		{"workspace-built program", wsProg, fmt.Sprintf("1:0\n2:%d\n3:%d\n4:%d\n", eperm, eperm, eperm), false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			res := seatbeltRunWith(t, sb, ws, []string{c.prog, control, lib, sshLib, secretFile})
+			res := seatbeltRunWithOpts(t, sb, ws, []string{c.prog, control, lib, sshLib, secretFile}, seatbeltRunOpts{fixed: true})
 			for _, s := range []string{mark, secret} {
 				if bytes.Contains(res.Stdout, []byte(s)) || bytes.Contains(res.Stderr, []byte(s)) {
 					t.Fatal("fixture content reached the command's output")
 				}
 			}
+			if len(res.Stderr) != 0 {
+				t.Errorf("stderr carries %d bytes; want none", len(res.Stderr))
+			}
 			if res.ExitCode != 0 || string(res.Stdout) != c.want {
-				t.Errorf("exit %d, stdout %q; want 0 and %q", res.ExitCode, res.Stdout, c.want)
+				t.Errorf("exit %d, stdout %d bytes (want %d), first differing line %d",
+					res.ExitCode, len(res.Stdout), len(c.want), libFirstDiff(string(res.Stdout), c.want))
 			}
 			if got := strings.Contains(tap.profile, `(literal "`+lib+`")`); got != c.granted {
 				t.Errorf("the eligible library's literal present = %v; want %v", got, c.granted)

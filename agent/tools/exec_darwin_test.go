@@ -1045,6 +1045,7 @@ type seatbeltRunOpts struct {
 	env          []string     // appended to the sanitized base env
 	rootIdentity os.FileInfo  // spec.RootIdentity
 	notice       func(string) // spec.sandboxNotice, the operator's sink
+	fixed        bool         // an infra failure reports fixed text: no argv, error or stderr
 }
 
 // seatbeltRunWithOpts is seatbeltRunWith with opts applied to the spec.
@@ -1064,7 +1065,10 @@ func seatbeltRunWithOpts(t *testing.T, backend commandRunner, ws string, argv []
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	res, err := backend.Run(ctx, spec)
-	if err != nil {
+	switch {
+	case err != nil && opts.fixed:
+		t.Fatalf("infra failure running the command (stderr %d bytes)", len(res.Stderr))
+	case err != nil:
 		t.Fatalf("infra failure running %q: %v (stderr: %s)", argv, err, res.Stderr)
 	}
 	return res
