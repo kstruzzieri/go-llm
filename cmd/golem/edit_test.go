@@ -118,11 +118,18 @@ func TestTTYGoalEditorRefusesADraftInsideTheWorkspace(t *testing.T) {
 	inside := filepath.Join(root, "data", "golem")
 	e, calls := newEditFixtureIn(t, inside, root, nil, nil, nil)
 
-	if _, err := e.Compose(context.Background(), "seed"); err == nil {
+	_, err := e.Compose(context.Background(), "seed")
+	if err == nil {
 		t.Fatal("Compose accepted a draft location inside the workspace")
 	}
 	if len(*calls) != 0 {
 		t.Fatal("the editor was launched before the location was validated")
+	}
+	// The line names the repair, never the resolved draft path; Error()
+	// keeps its text (#917).
+	want := "the editor draft would be written inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it"
+	if got := editFailureText(err); got != want || !strings.HasPrefix(err.Error(), "golem: edit dir: ") {
+		t.Errorf("line = %q (err %q), want %q", got, err, want)
 	}
 }
 

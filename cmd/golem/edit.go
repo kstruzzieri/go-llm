@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 )
 
 // goalEditor composes a goal in an external editor. It is a capability seam
@@ -44,6 +46,11 @@ type ttyGoalEditor struct {
 	dataDir string // parent for the per-edit directory, created 0700
 	root    string // workspace root the draft must stay outside of
 }
+
+// editDraftInsideText is /edit's refusal of a draft folder that resolves
+// inside the workspace, with the data-folder repair startup names.
+const editDraftInsideText = "the editor draft would be written inside this workspace; " +
+	"set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it"
 
 // errEditNotRegular rejects a draft that is no longer a regular file when it is
 // read back. The editor ran in between, so the name is not trusted afterwards.
@@ -157,10 +164,14 @@ func runEditorProcess(ctx context.Context, name string, args []string,
 }
 
 // editFailureText is /edit's failure clause (#917): an editor that could not
-// start by its name, quoted once; one that failed by its exit status; anything
+// start by its name, quoted once; one that failed by its exit status; a draft
+// folder inside the workspace by its repair, never the resolved path; anything
 // else through the failure view. Neither error's text: an editor's name in
 // exec's text is %q-quoted, and its failure text is the subprocess's.
 func editFailureText(err error) string {
+	if errors.Is(err, pathguard.ErrInsideRoot) {
+		return editDraftInsideText
+	}
 	if notStarted := (*exec.Error)(nil); errors.As(err, &notStarted) {
 		return "editor " + cappedQuotedField(notStarted.Name) + " could not be started"
 	}
