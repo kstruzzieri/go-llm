@@ -1286,6 +1286,59 @@ func TestLateMountLinesCorpus(t *testing.T) {
 	}
 }
 
+// A checkpoint count that fails after the store opened prints golem's step
+// line (#917), and the store is still released: when that release also
+// fails, it is a second line of its own, in golem's words, never dropped.
+func TestAllowWriteCheckpointStateLines(t *testing.T) {
+	const state = "writes not enabled: checkpoint state: it could not be read\n"
+	for _, tc := range []struct {
+		name      string
+		failClose bool
+		want      string
+	}{
+		{"count fails", false, state},
+		{"count and close fail", true, state + "close checkpoint store: bad file descriptor\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.failClose && runtime.GOOS == "windows" {
+				t.Skip("the lease is released by handle on Windows; the unix flock path is the one this case breaks")
+			}
+			orig, origObserver := openCheckpointStoreFn, checkpointQueryObserver
+			t.Cleanup(func() { openCheckpointStoreFn, checkpointQueryObserver = orig, origObserver })
+			var store *checkpointStore
+			openCheckpointStoreFn = func(ctx context.Context, getenv func(string) string, root string) (*checkpointStore, error) {
+				s, err := orig(ctx, getenv, root)
+				store = s
+				return s, err
+			}
+			checkpointQueryObserver = func(op string) {
+				if op != "count "+string(checkpointUndoing) || store == nil {
+					return
+				}
+				if _, err := store.db.Exec(`ALTER TABLE checkpoints RENAME TO checkpoints_gone`); err != nil {
+					t.Errorf("break the count: %v", err)
+				}
+				if tc.failClose {
+					// The lease's own file closed underneath it: unlocking
+					// and closing it at release both fail.
+					_ = store.lease.file.Close()
+				}
+			}
+			sess := newMountSession(t, &captureCaller{answer: "ok"}, t.TempDir())
+			var out strings.Builder
+			_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
+			// The first mount may announce a new signing identity first.
+			if got := out.String(); !strings.HasSuffix(got, tc.want) || strings.Count(got, "writes not enabled") != 1 ||
+				strings.Count(got, "close checkpoint store") != strings.Count(tc.want, "close checkpoint store") {
+				t.Fatalf("out = %q, want it to end in %q, each line once", got, tc.want)
+			}
+			if sess.allowWrite {
+				t.Fatal("a failed mount enabled writes")
+			}
+		})
+	}
+}
+
 // A verifier the slot refuses after a clean build (#917): the writes are
 // already published, so the line says so in golem's words, never the
 // refusal's, and the slot is disabled with a reason.
