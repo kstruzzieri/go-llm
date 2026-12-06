@@ -2518,12 +2518,12 @@ func TestSeatbeltLinkedLibrariesHostile(t *testing.T) {
 	}
 }
 
-// libBlockedLoad builds, under a synthetic home, a program outside the
-// workspace that requires a library whose only copy lies in the home's
-// .ssh: the walk refuses it, so under the sandbox dyld cannot load it. The
-// control: run on the host, where the library is readable, the program
-// loads it and exits with its value, 5.
-func libBlockedLoad(t *testing.T) (ws, prog string) {
+// libBlockedLoad builds, under a synthetic home, two programs outside the
+// workspace from one source that returns 0 only when its library hands back
+// 5. refused requires a library whose only copy lies in the home's .ssh:
+// the walk refuses it, so under the sandbox dyld cannot load it. allowed,
+// the control, requires the same library built outside every blocked place.
+func libBlockedLoad(t *testing.T) (ws, refused, allowed string) {
 	t.Helper()
 	requireSeatbeltCapability(t)
 	cc := seatbeltHasCC(t)
@@ -2531,32 +2531,24 @@ func libBlockedLoad(t *testing.T) (ws, prog string) {
 	ws, outside, build := canonTempDirT(t), canonTempDirT(t), canonTempDirT(t)
 	libOutsideBlocked(t, outside, ws, home)
 	libOutsideBlocked(t, build, ws, home)
-	for _, d := range []string{home + "/.ssh", outside + "/bin"} {
+	for _, d := range []string{home + "/.ssh", outside + "/bin", outside + "/lib"} {
 		libMust(t, os.MkdirAll(d, 0o755), "make a fixture folder")
 	}
-	sshLib := home + "/.ssh/libid.dylib"
-	lib := buildSeatbeltExeArgs(t, cc, build, "libid.dylib", "int id_value(void){return 5;}\n",
-		[]string{"-dynamiclib", "-install_name", sshLib})
+	const libSrc = "int id_value(void){return 5;}\n"
+	sshLib, okLib := home+"/.ssh/libid.dylib", outside+"/lib/libid.dylib"
+	lib := buildSeatbeltExeArgs(t, cc, build, "libid.dylib", libSrc, []string{"-dynamiclib", "-install_name", sshLib})
 	b, err := os.ReadFile(lib)
 	libMust(t, err, "read the library")
 	libMust(t, os.WriteFile(sshLib, b, 0o755), "copy the library into .ssh")
-	prog = buildSeatbeltExeArgs(t, cc, outside+"/bin", "prog",
-		"int id_value(void);\nint main(void){return id_value();}\n", []string{lib})
-	if !slices.Contains(libLoads(t, prog).libraries, sshLib) {
-		t.Fatal("the program does not require the .ssh library")
+	buildSeatbeltExeArgs(t, cc, outside+"/lib", "libid.dylib", libSrc, []string{"-dynamiclib", "-install_name", okLib})
+	const src = "int id_value(void);\nint main(void){return id_value() == 5 ? 0 : 1;}\n"
+	refused = buildSeatbeltExeArgs(t, cc, outside+"/bin", "refused", src, []string{lib})
+	allowed = buildSeatbeltExeArgs(t, cc, outside+"/bin", "allowed", src, []string{okLib})
+	if !slices.Contains(libLoads(t, refused).libraries, sshLib) || !slices.Contains(libLoads(t, allowed).libraries, okLib) {
+		t.Fatal("a program does not require its fixture library")
 	}
-	host := exec.Command(prog)
-	host.Env = []string{"PATH=/usr/bin:/bin"}
-	var ee *exec.ExitError
-	if err := host.Run(); !errors.As(err, &ee) || ee.ExitCode() != 5 {
-		t.Fatal("on the host the program does not load its library")
-	}
-	return ws, prog
+	return ws, refused, allowed
 }
-
-// libScreenNoteRE is the one credential-screen summary a keyless screen
-// can add: a fixed sentence with a count.
-var libScreenNoteRE = regexp.MustCompile(`^credential screen: [0-9]+ match\(es\) withheld from output \(credential_path\)$`)
 
 // libNoticeLog is a concurrency-safe operator sink.
 type libNoticeLog struct {
@@ -2587,57 +2579,66 @@ func libCount(notes []string, note string) int {
 	return n
 }
 
-// TestSeatbeltBlockedLoadHintForeground: under the real sandbox-exec, a
-// program whose required library the walk refuses fails, and its result
-// carries the hint once, after the loader note; the operator gets it once;
-// every note is a fixed one, so no stderr text rides along; and stderr
-// still holds the screened output that triggered it.
+// TestSeatbeltBlockedLoadHintForeground: through the public run_command
+// under the real sandbox-exec, with the operator's sink installed by
+// WithSandboxNotice, the allowed sibling runs clean with no note, and the
+// refused sibling fails with exactly the loader note and the hint, in the
+// tool result and in what the model receives, while the operator gets the
+// hint alone.
 func TestSeatbeltBlockedLoadHintForeground(t *testing.T) {
-	ws, prog := libBlockedLoad(t)
-	sb, _ := libRealBackend(t)
-	var sink libNoticeLog
-	res := seatbeltRunWithOpts(t, sb, ws, []string{prog}, seatbeltRunOpts{notice: sink.add, fixed: true})
-	if res.ExitCode == 0 {
-		t.Fatal("the program ran under the sandbox: its library was not refused")
-	}
-	loader, hint := slices.Index(res.Notes, seatbeltLoaderNote), slices.Index(res.Notes, SeatbeltLoadBlockedNote)
-	if loader < 0 || hint <= loader || libCount(res.Notes, SeatbeltLoadBlockedNote) != 1 {
-		t.Errorf("loader note at %d, hint at %d (%d times); want the hint once, after the loader note",
-			loader, hint, libCount(res.Notes, SeatbeltLoadBlockedNote))
-	}
-	for i, n := range res.Notes {
-		if n != seatbeltLoaderNote && n != SeatbeltLoadBlockedNote && !libScreenNoteRE.MatchString(n) {
-			t.Errorf("note %d of %d is not a fixed note", i, len(res.Notes))
-		}
-	}
-	if got := sink.all(); !slices.Equal(got, []string{SeatbeltLoadBlockedNote}) {
-		t.Errorf("the operator got %d notes (%d of them the hint); want the hint alone",
-			len(got), libCount(got, SeatbeltLoadBlockedNote))
-	}
-	if !seatbeltLoadBlocked(res.Stderr) || bytes.Contains(res.Stderr, []byte(SeatbeltLoadBlockedNote)) {
-		t.Errorf("stderr (%d bytes) does not hold the screened output alone", len(res.Stderr))
+	ws, refused, allowed := libBlockedLoad(t)
+	for _, c := range []struct {
+		name            string
+		prog            string
+		exit0           bool
+		notes, operator []string
+	}{
+		{"allowed library", allowed, true, nil, nil},
+		{"refused library", refused, false, []string{seatbeltLoaderNote, SeatbeltLoadBlockedNote}, []string{SeatbeltLoadBlockedNote}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			operator, toolResult, modelResult := postRunGitCommand(t, context.Background(), seatbeltTestCfg(), ws, nil, c.prog)
+			if strings.HasPrefix(toolResult, "exit code: 0\n") != c.exit0 {
+				t.Fatalf("exit 0 = %v; want %v", !c.exit0, c.exit0)
+			}
+			if got := resultNotes(toolResult); !slices.Equal(got, c.notes) {
+				t.Errorf("the tool result has %d notes (%d of them the hint); want %d", len(got), libCount(got, SeatbeltLoadBlockedNote), len(c.notes))
+			}
+			if got := resultNotes(modelResult); !slices.Equal(got, c.notes) {
+				t.Errorf("the model saw %d notes; want %d", len(got), len(c.notes))
+			}
+			if !slices.Equal(operator, c.operator) {
+				t.Errorf("the operator got %d notes (%d of them the hint); want %d", len(operator), libCount(operator, SeatbeltLoadBlockedNote), len(c.operator))
+			}
+		})
 	}
 }
 
 // TestSeatbeltBlockedLoadHintPrinted: a command that prints a marker itself,
-// with no load refused, gets the same fixed note and nothing else, which is
-// why its wording never claims the sandbox blocked anything.
+// with no load refused, gets the same fixed note, which is why its wording
+// never claims the sandbox blocked anything. Through the public run_command,
+// its stderr holds a visible marker line and a line the credential screen
+// withholds: the tool result and the model's copy are exactly the screen's
+// note, the hint and the screened streams, and the operator gets the hint
+// alone.
 func TestSeatbeltBlockedLoadHintPrinted(t *testing.T) {
 	requireSeatbeltCapability(t)
 	libRealHome(t)
 	ws := canonTempDirT(t)
-	sb, _ := libRealBackend(t)
-	var sink libNoticeLog
-	res := seatbeltRunWithOpts(t, sb, ws, []string{"/bin/sh", "-c", `echo "(blocked by sandbox)" >&2`},
-		seatbeltRunOpts{notice: sink.add, fixed: true})
-	if res.ExitCode != 0 {
-		t.Fatalf("exit %d; want 0", res.ExitCode)
+	script := `echo "visible (blocked by sandbox)" >&2; echo ".env:3:NAME=` + screenEnvValue + `" >&2`
+	operator, toolResult, modelResult := postRunGitCommand(t, context.Background(), seatbeltTestCfg(), ws, nil, "/bin/bash", "-c", script)
+	want := "exit code: 0\n" +
+		"note: credential screen: 1 match(es) withheld from output (credential_path)\n" +
+		"note: " + SeatbeltLoadBlockedNote + "\n" +
+		"--- stdout ---\n\n--- stderr ---\nvisible (blocked by sandbox)\n" + tM + "\n"
+	if toolResult != want {
+		t.Errorf("the tool result (%d bytes) is not exactly the screened result (%d bytes)", len(toolResult), len(want))
 	}
-	if !slices.Equal(res.Notes, []string{SeatbeltLoadBlockedNote}) {
-		t.Errorf("%d notes (%d of them the hint); want the hint alone", len(res.Notes), libCount(res.Notes, SeatbeltLoadBlockedNote))
+	if modelResult != want {
+		t.Errorf("the model's copy (%d bytes) is not exactly the screened result (%d bytes)", len(modelResult), len(want))
 	}
-	if got := sink.all(); !slices.Equal(got, []string{SeatbeltLoadBlockedNote}) {
-		t.Errorf("the operator got %d notes; want the hint alone", len(got))
+	if !slices.Equal(operator, []string{SeatbeltLoadBlockedNote}) {
+		t.Errorf("the operator got %d notes; want the hint alone", len(operator))
 	}
 }
 
@@ -2687,33 +2688,6 @@ func TestSeatbeltBlockedLoadHintAbsent(t *testing.T) {
 	}
 }
 
-// libOnceStarter starts through the real starter and hands back a process
-// whose later Waits repeat the first's result: a reaped child's own second
-// Wait would watch a closed kqueue. The Seatbelt process above it still
-// sees every Wait.
-type libOnceStarter struct{ backgroundStarter }
-
-func (s libOnceStarter) Start(spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
-	p, err := s.backgroundStarter.Start(spec, stdout, stderr)
-	if err != nil {
-		return nil, err
-	}
-	return &libOnceProcess{backgroundProcess: p}, nil
-}
-
-type libOnceProcess struct {
-	backgroundProcess
-	once   sync.Once
-	code   int
-	killed bool
-	err    error
-}
-
-func (p *libOnceProcess) Wait() (int, bool, error) {
-	p.once.Do(func() { p.code, p.killed, p.err = p.backgroundProcess.Wait() })
-	return p.code, p.killed, p.err
-}
-
 // libHintSpec is seatbeltRunWithOpts's spec for argv in ws, screened by
 // screen and reporting to notice.
 func libHintSpec(t *testing.T, ws string, argv []string, screen *outputScreen, notice func(string)) execSpec {
@@ -2730,28 +2704,39 @@ func libHintSpec(t *testing.T, ws string, argv []string, screen *outputScreen, n
 	}
 }
 
+// libJobNotes is a background process's note lines, none for "".
+func libJobNotes(p backgroundProcess) []string {
+	if n := cleanupNoteOf(p); n != "" {
+		return strings.Split(n, "\n")
+	}
+	return nil
+}
+
 // TestSeatbeltBlockedLoadHintBackground: through StartContext, given the
-// screen streams the background manager builds, and Wait called twice:
-// the refused-library program's job notes carry the hint once and the
-// operator gets it once; a marker on stdout alone gets none; a marker in a
-// stderr line the credential screen withholds still yields the hint, while
-// neither the marker nor the withheld value reaches the screened output
-// (the matcher sits before the screen: spec residual 6.4.9, call C14).
+// screen streams the background manager builds, with the real process's
+// Wait called twice (the same result both times): the allowed sibling exits
+// 0 with no note; the refused sibling's job notes, and the operator's, are
+// exactly the hint; a marker on stdout alone gets none; a marker in a stderr
+// line the credential screen withholds still yields exactly the hint, while
+// neither the marker nor the withheld value reaches the screened output (the
+// matcher sits before the screen: spec residual 6.4.9, call C14).
 func TestSeatbeltBlockedLoadHintBackground(t *testing.T) {
-	ws, prog := libBlockedLoad(t)
+	ws, refused, allowed := libBlockedLoad(t)
 	sb, _ := libRealBackend(t)
-	sb.starter = libOnceStarter{sb.starter}
+	hint := []string{SeatbeltLoadBlockedNote}
 	for _, c := range []struct {
 		name     string
 		argv     []string
 		screen   *outputScreen
-		hint     bool
-		onStdout bool // the marker is on stdout alone
-		withheld bool // the marker's stderr line is withheld
+		fails    bool
+		notes    []string // the job's notes and the operator's, exactly
+		onStdout bool     // the marker is on stdout alone
+		withheld bool     // the marker's stderr line is withheld
 	}{
-		{"refused library", []string{prog}, testScreen(), true, false, false},
-		{"stdout-only marker", []string{"/bin/sh", "-c", `echo "(blocked by sandbox)"`}, testScreen(), false, true, false},
-		{"withheld line", []string{"/bin/sh", "-c", `echo ".env:3:NAME=` + screenEnvValue + ` (blocked by sandbox)" >&2`}, keyedScreen(), true, false, true},
+		{"allowed library", []string{allowed}, testScreen(), false, nil, false, false},
+		{"refused library", []string{refused}, testScreen(), true, hint, false, false},
+		{"stdout-only marker", []string{"/bin/sh", "-c", `echo "(blocked by sandbox)"`}, testScreen(), false, nil, true, false},
+		{"withheld line", []string{"/bin/sh", "-c", `echo ".env:3:NAME=` + screenEnvValue + ` (blocked by sandbox)" >&2`}, keyedScreen(), false, hint, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var sink libNoticeLog
@@ -2763,28 +2748,23 @@ func TestSeatbeltBlockedLoadHintBackground(t *testing.T) {
 				t.Fatal("the start failed")
 			}
 			defer func() { _ = proc.Kill() }()
-			code, _, err := proc.Wait()
+			code, killed, err := proc.Wait()
 			if err != nil {
 				t.Fatal("the wait failed")
 			}
-			if _, _, err := proc.Wait(); err != nil {
-				t.Fatal("the second wait failed")
+			if code2, killed2, err2 := proc.Wait(); code2 != code || killed2 != killed || err2 != nil {
+				t.Fatal("the second wait did not repeat the first's result")
 			}
 			outStream.finish()
 			errStream.finish()
-			if (code != 0) != (c.argv[0] == prog) {
-				t.Fatalf("exit %d; want failure only for the refused library", code)
+			if (code != 0) != c.fails {
+				t.Fatalf("exit %d; want failure %v", code, c.fails)
 			}
-			want := 0
-			if c.hint {
-				want = 1
+			if got := libJobNotes(proc); !slices.Equal(got, c.notes) {
+				t.Errorf("job notes: %d (%d of them the hint); want %d", len(got), libCount(got, SeatbeltLoadBlockedNote), len(c.notes))
 			}
-			notes := strings.Split(cleanupNoteOf(proc), "\n")
-			if n := libCount(notes, SeatbeltLoadBlockedNote); n != want {
-				t.Errorf("job notes carry the hint %d times; want %d", n, want)
-			}
-			if n := libCount(sink.all(), SeatbeltLoadBlockedNote); n != want {
-				t.Errorf("the operator got the hint %d times; want %d", n, want)
+			if got := sink.all(); !slices.Equal(got, c.notes) {
+				t.Errorf("operator notes: %d (%d of them the hint); want %d", len(got), libCount(got, SeatbeltLoadBlockedNote), len(c.notes))
 			}
 			if c.onStdout && !seatbeltLoadBlocked([]byte(out.String())) {
 				t.Error("the control printed no marker on stdout")
@@ -2794,6 +2774,75 @@ func TestSeatbeltBlockedLoadHintBackground(t *testing.T) {
 				if seatbeltLoadBlocked([]byte(got)) || strings.Contains(got, screenEnvValue) || !strings.Contains(got, tM) {
 					t.Error("the screened stderr does not show the line withheld")
 				}
+			}
+		})
+	}
+}
+
+// TestSeatbeltBlockedLoadHintStartWriters: the writers StartContext is
+// given. A nil stderr (the child's stderr discarded) still earns the hint
+// and never panics. When stdout and stderr are one destination, the two
+// streams' writes never overlap there, and only stderr's marker counts.
+func TestSeatbeltBlockedLoadHintStartWriters(t *testing.T) {
+	marker := []byte("(blocked by sandbox)\n")
+	for _, c := range []struct {
+		name     string
+		aliased  bool
+		toStderr bool // the marker goes to stderr, else stdout
+		hint     bool
+	}{
+		{"nil stderr", false, true, true},
+		{"aliased, stdout marker", true, false, false},
+		{"aliased, stderr marker", true, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sink := &overlapSink{}
+			b, _ := testSeatbeltBackend(t, nil)
+			b.starter = &fakeStarter{fn: func(_ execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
+				var wg sync.WaitGroup
+				for _, w := range []io.Writer{stdout, stderr} {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for range 50 {
+							_, _ = w.Write([]byte("ordinary output\n"))
+						}
+					}()
+				}
+				wg.Wait()
+				to := stdout
+				if c.toStderr {
+					to = stderr
+				}
+				_, _ = to.Write(marker)
+				return &fakeProcess{}, nil
+			}}
+			var operator libNoticeLog
+			spec := seatbeltSpec(t, canonTempDirT(t))
+			spec.sandboxNotice = operator.add
+			var stdout, stderr io.Writer = io.Discard, nil
+			if c.aliased {
+				stdout, stderr = sink, sink
+			}
+			proc, err := b.StartContext(context.Background(), spec, stdout, stderr)
+			if err != nil {
+				t.Fatal("the start failed")
+			}
+			if _, _, err := proc.Wait(); err != nil {
+				t.Fatal("the wait failed")
+			}
+			want := 0
+			if c.hint {
+				want = 1
+			}
+			if n := libCount(libJobNotes(proc), SeatbeltLoadBlockedNote); n != want {
+				t.Errorf("job notes carry the hint %d times; want %d", n, want)
+			}
+			if n := libCount(operator.all(), SeatbeltLoadBlockedNote); n != want {
+				t.Errorf("the operator got the hint %d times; want %d", n, want)
+			}
+			if sink.overlaps.Load() != 0 {
+				t.Errorf("%d overlapping writes reached the shared destination", sink.overlaps.Load())
 			}
 		})
 	}

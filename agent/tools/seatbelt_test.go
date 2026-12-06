@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSBPLQuotePreservesBytesAndEscapes(t *testing.T) {
@@ -691,9 +694,12 @@ func TestSeatbeltBlockedLoadWriter(t *testing.T) {
 					t.Errorf("a marker cut short, split at %d: seen", cut)
 				}
 			}
-			w, _ := feed(t, [][]byte{[]byte(line), []byte("ordinary output\n"), []byte(line)}, false)
-			if !w.seen.Load() {
-				t.Error("present twice: not seen")
+			// Present twice: seen latches at the first marker and holds.
+			w := &blockedLoadWriter{w: io.Discard}
+			for j, c := range []string{line, "ordinary output\n", line} {
+				if _, _ = w.Write([]byte(c)); !w.seen.Load() {
+					t.Errorf("present twice: not seen after write %d", j)
+				}
 			}
 		})
 	}
@@ -719,30 +725,68 @@ func TestSeatbeltBlockedLoadWriter(t *testing.T) {
 			t.Error("a short downstream write hid the marker the command wrote")
 		}
 	})
-	t.Run("concurrent writes", func(t *testing.T) {
-		down := &recordingWriter{}
-		w := &blockedLoadWriter{w: down}
+	// hammer writes 50 copies of p through each writer, all concurrently.
+	hammer := func(ws []io.Writer, ps [][]byte) {
 		var wg sync.WaitGroup
-		for g := range 8 {
+		for i, w := range ws {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for range 50 {
-					p := []byte("ordinary output\n")
-					if g == 0 {
-						p = []byte(blockedLoadLine(blockedLoadMarkers[1]))
-					}
-					_, _ = w.Write(p)
-					_ = w.seen.Load()
+					_, _ = w.Write(ps[i])
 				}
 			}()
 		}
 		wg.Wait()
-		if !w.seen.Load() {
-			t.Error("concurrent writes: not seen")
+	}
+	ordinary := []byte("ordinary output\n")
+	marked := []byte(blockedLoadLine(blockedLoadMarkers[1]))
+	t.Run("concurrent writes", func(t *testing.T) {
+		sink := &overlapSink{}
+		w := &blockedLoadWriter{w: sink}
+		ws := []io.Writer{w, w, w, w}
+		hammer(ws, [][]byte{marked, ordinary, ordinary, ordinary})
+		if !w.seen.Load() || sink.overlaps.Load() != 0 {
+			t.Errorf("seen %v, overlapping writes downstream %d; want seen and none", w.seen.Load(), sink.overlaps.Load())
 		}
-		if want := 7*50*len("ordinary output\n") + 50*len(blockedLoadLine(blockedLoadMarkers[1])); len(down.got) != want {
-			t.Errorf("downstream got %d bytes; want %d", len(down.got), want)
+		if want := int64(50*len(marked) + 150*len(ordinary)); sink.bytes.Load() != want {
+			t.Errorf("downstream got %d bytes; want %d", sink.bytes.Load(), want)
 		}
 	})
+	t.Run("aliased destination", func(t *testing.T) {
+		// One destination for both streams: the peer (stdout) shares the
+		// writer's lock, so no writes overlap, and only stderr's bytes
+		// are matched.
+		sink := &overlapSink{}
+		w := &blockedLoadWriter{w: sink}
+		hammer([]io.Writer{w, w.peer()}, [][]byte{ordinary, marked})
+		if w.seen.Load() || sink.overlaps.Load() != 0 {
+			t.Errorf("seen %v from a stdout marker, overlapping writes %d; want neither", w.seen.Load(), sink.overlaps.Load())
+		}
+		hammer([]io.Writer{w, w.peer()}, [][]byte{marked, ordinary})
+		if !w.seen.Load() || sink.overlaps.Load() != 0 {
+			t.Errorf("seen %v from a stderr marker, overlapping writes %d; want seen and none", w.seen.Load(), sink.overlaps.Load())
+		}
+		if want := int64(100 * (len(marked) + len(ordinary))); sink.bytes.Load() != want {
+			t.Errorf("downstream got %d bytes; want %d", sink.bytes.Load(), want)
+		}
+	})
+}
+
+// overlapSink counts Write calls that overlap another in flight; each call
+// lingers so an unserialized caller overlaps. It keeps no bytes, only a
+// count, so it needs no lock of its own.
+type overlapSink struct {
+	inFlight, overlaps atomic.Int32
+	bytes              atomic.Int64
+}
+
+func (s *overlapSink) Write(p []byte) (int, error) {
+	if s.inFlight.Add(1) > 1 {
+		s.overlaps.Add(1)
+	}
+	time.Sleep(20 * time.Microsecond)
+	s.bytes.Add(int64(len(p)))
+	s.inFlight.Add(-1)
+	return len(p), nil
 }

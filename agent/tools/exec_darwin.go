@@ -928,10 +928,13 @@ func (b *seatbeltBackend) Start(spec execSpec, stdout, stderr io.Writer) (backgr
 // cleanup, the hint and the check at Wait/reap time. The stderr writer, the
 // credential screen's input, is wrapped in a blockedLoadWriter, so a marker
 // in a line the screen withholds still earns the hint (spec residual 6.4.9);
-// the hint is fixed text and carries nothing of the line. When the starter
-// fails, the child may have run already (unixStarter.Start kills and reaps it
-// when it cannot observe its exit), so the temp is cleaned and the check runs
-// then, and their notes join the starter's error; such a start earns no hint.
+// the hint is fixed text and carries nothing of the line. A nil stderr is
+// io.Discard; a stdout that is the same destination writes through the
+// wrapper's peer, so the destination still sees one write at a time. When
+// the starter fails, the child may have run already (unixStarter.Start kills
+// and reaps it when it cannot observe its exit), so the temp is cleaned and
+// the check runs then, and their notes join the starter's error; such a
+// start earns no hint.
 func (b *seatbeltBackend) StartContext(ctx context.Context, spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
 	wrapped, before, cleanup, err := b.prepareContext(ctx, spec)
 	if err == nil {
@@ -944,7 +947,13 @@ func (b *seatbeltBackend) StartContext(ctx context.Context, spec execSpec, stdou
 		defer closePin(before)
 		return spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
 	}
+	if stderr == nil {
+		stderr = io.Discard // what a nil writer meant to the spawner: /dev/null
+	}
 	blocked := &blockedLoadWriter{w: stderr}
+	if interfaceEqual(stdout, stderr) {
+		stdout = blocked.peer()
+	}
 	hint := func() []string {
 		if !blocked.seen.Load() {
 			return nil

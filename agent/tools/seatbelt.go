@@ -464,8 +464,10 @@ func seatbeltLoadBlocked(b []byte) bool {
 // blockedLoadWriter forwards a background command's stderr to w and latches
 // seen once a marker has passed through, even split across writes. Between
 // writes it keeps an owned copy of at most seatbeltMarkerCarry trailing
-// bytes and never retains p, which the caller may reuse.
-// Write is safe for concurrent use; seen may be read at any time.
+// bytes and never retains p, which the caller may reuse. Write is safe for
+// concurrent use: mu covers matching and forwarding, so writes reach w one
+// at a time and in the order they were matched; seen may be read at any
+// time.
 type blockedLoadWriter struct {
 	w    io.Writer
 	mu   sync.Mutex
@@ -477,12 +479,31 @@ type blockedLoadWriter struct {
 // p rather than the part w accepted: the command wrote all of p, so a short
 // write downstream does not unsay a marker.
 func (b *blockedLoadWriter) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if !b.seen.Load() {
-		b.mu.Lock()
 		b.match(p)
-		b.mu.Unlock()
 	}
 	return b.w.Write(p)
+}
+
+// peer is the stdout writer for a command whose stdout and stderr share b's
+// destination. The two streams then no longer share one pipe, since stderr
+// must be told apart to be matched; the peer forwards stdout to w unmatched,
+// under b's lock, so the destination still sees one write at a time, as it
+// would from a shared pipe. Only the interleaving of the two streams can
+// differ from the order the command wrote them.
+func (b *blockedLoadWriter) peer() io.Writer { return blockedLoadPeer{b} }
+
+// blockedLoadPeer is a blockedLoadWriter's peer: see peer.
+type blockedLoadPeer struct{ b *blockedLoadWriter }
+
+// Write forwards q to the shared destination under the writer's lock and
+// returns exactly its result.
+func (p blockedLoadPeer) Write(q []byte) (int, error) {
+	p.b.mu.Lock()
+	defer p.b.mu.Unlock()
+	return p.b.w.Write(q)
 }
 
 // match checks p, and the carried tail joined to p's head for a marker that
