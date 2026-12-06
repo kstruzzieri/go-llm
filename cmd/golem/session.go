@@ -138,16 +138,18 @@ func openSession(ctx context.Context, dbPath, id string) (*session, sessionInfo,
 	// The DSN gives every connection a 5s busy_timeout, including
 	// replacements database/sql opens after a context-cancelled statement.
 	// disk is the file SQLite opens for it; it is the one prepared and
-	// secured, never the raw path (#648). Resolve runs before anything is
-	// created, so an input it rejects leaves nothing behind.
-	dsn, disk, err := sqlitedsn.Resolve(dbPath, 5*time.Second)
+	// secured, never the raw path (#648), and it is not resolved again
+	// (#891). The resolution runs before anything is created, so an input it
+	// rejects leaves nothing behind.
+	target, err := sqlitedsn.ResolveTarget(dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
 	if err != nil {
 		return nil, sessionInfo{}, fmt.Errorf("golem: open session db %q: %w", dbPath, err)
 	}
-	if err := prepareDBFile(disk); err != nil {
+	disk := target.Disk
+	if err := memory.PrepareResolvedDBFile(disk); err != nil {
 		return nil, sessionInfo{}, err
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", target.DSN)
 	if err != nil {
 		return nil, sessionInfo{}, fmt.Errorf("golem: open session db %q: %w", dbPath, err)
 	}
@@ -167,7 +169,7 @@ func openSession(ctx context.Context, dbPath, id string) (*session, sessionInfo,
 		_ = db.Close()
 		return nil, sessionInfo{}, &storeStageError{stage: storeSchema, err: fmt.Errorf("golem: init session store: %w", err)}
 	}
-	if err := chmodDBFiles(disk); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		_ = db.Close()
 		return nil, sessionInfo{}, &storeStageError{stage: storeSecure, err: err}
 	}

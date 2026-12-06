@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
@@ -43,6 +44,7 @@ func TestOpenJudgeCache_URIPathCreatesOnlyTargetParent(t *testing.T) {
 }
 
 func TestOpenJudgeCache_MissingParentAfterSymlinkDotDot(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	if runtime.GOOS == "windows" {
 		t.Skip("SQLite resolves Windows paths lexically")
 	}
@@ -51,11 +53,8 @@ func TestOpenJudgeCache_MissingParentAfterSymlinkDotDot(t *testing.T) {
 			t.Chdir(t.TempDir())
 			root, target, input := makeSymlinkDotDotPath(t, "missing/judge.db")
 			if form == "URI" {
-				u, err := sqlitedsn.FileURLPreservingPath(input)
-				if err != nil {
-					t.Fatal(err)
-				}
-				input = u.String()
+				// By hand: FileURL's filepath.Abs would clean link/.. away.
+				input = (&url.URL{Scheme: "file", Path: input}).String()
 			}
 			c, err := openJudgeCache(input)
 			if err != nil {
@@ -72,13 +71,14 @@ func TestOpenJudgeCache_MissingParentAfterSymlinkDotDot(t *testing.T) {
 	}
 }
 
-func TestResolveJudgeCachePath_KeepsCallerBusyTimeoutOnce(t *testing.T) {
+func TestResolveJudgeCacheTarget_KeepsCallerBusyTimeoutOnce(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	input := judgeCacheFileURI(t, filepath.Join(t.TempDir(), "judge.db")) + "?_pragma=busy_timeout(17)&_pragma=foreign_keys(1)"
-	dsn, _, err := resolveJudgeCachePath(input)
-	if err != nil {
-		t.Fatal(err)
+	tgt, disabled, err := resolveJudgeCacheTarget(input)
+	if err != nil || disabled {
+		t.Fatalf("resolveJudgeCacheTarget = disabled %v, err %v; want an enabled target", disabled, err)
 	}
-	u, err := url.Parse(dsn)
+	u, err := url.Parse(tgt.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +96,40 @@ func TestResolveJudgeCachePath_KeepsCallerBusyTimeoutOnce(t *testing.T) {
 	}
 	if got := judgeCacheQuery(t, c.db, "PRAGMA foreign_keys"); got != "1" {
 		t.Fatalf("replacement foreign_keys = %s, want 1", got)
+	}
+}
+
+// TestResolveJudgeCacheTarget_SentinelFinalCheck is the judge half of spec
+// §12's Sentinel row: at urlmaxqueryparams=1 a whitespace-only -judge-cache
+// still disables the cache without resolving, while exact ":memory:" gets the
+// resolver's final query check and is refused for the limit; at 2 it opens.
+// Mutations: return ":memory:" without resolving it (limit 1 accepts);
+// resolve whitespace (limit 1 refuses it).
+func TestResolveJudgeCacheTarget_SentinelFinalCheck(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("GODEBUG", "urlmaxqueryparams=1")
+	for _, in := range []string{"", " ", "\t\n"} {
+		tgt, disabled, err := resolveJudgeCacheTarget(in)
+		if err != nil || !disabled || tgt != (sqlitedsn.Target{}) {
+			t.Errorf("resolveJudgeCacheTarget(%q) = %+v, disabled %v, err %v; want disabled, no target", in, tgt, disabled, err)
+		}
+		if c, err := openJudgeCache(in); c != nil || err != nil {
+			t.Errorf("openJudgeCache(%q) = %v, %v; want nil, nil", in, c, err)
+		}
+	}
+	tgt, disabled, err := resolveJudgeCacheTarget(":memory:")
+	if err == nil || disabled || tgt != (sqlitedsn.Target{}) || !strings.Contains(err.Error(), "number of URL query parameters exceeded limit") {
+		t.Fatalf("resolveJudgeCacheTarget(:memory:) at limit 1 = %+v, disabled %v, err %v; want the limit refusal", tgt, disabled, err)
+	}
+	if _, err := openJudgeCache(":memory:"); !errors.Is(err, errJudgeCacheOpen) {
+		t.Fatalf("openJudgeCache(:memory:) at limit 1 = %v, want errJudgeCacheOpen", err)
+	}
+	t.Setenv("GODEBUG", "urlmaxqueryparams=2")
+	if tgt, disabled, err := resolveJudgeCacheTarget(":memory:"); err != nil || disabled || tgt != (sqlitedsn.Target{DSN: ":memory:"}) {
+		t.Fatalf("resolveJudgeCacheTarget(:memory:) at limit 2 = %+v, disabled %v, err %v; want the Sentinel unchanged", tgt, disabled, err)
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+		t.Fatalf("created entries: %v, err=%v", entries, err)
 	}
 }
 
@@ -210,7 +244,7 @@ func TestOpenJudgeCache_PreservesUnderlyingErrors(t *testing.T) {
 	})
 	t.Run("migration", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "judge.db")
-		db, err := sql.Open("sqlite", path)
+		db, err := sql.Open("sqlite", judgeCacheFileURI(t, path))
 		if err != nil {
 			t.Fatal(err)
 		}

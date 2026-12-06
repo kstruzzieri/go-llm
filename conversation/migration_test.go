@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"modernc.org/sqlite"
+
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 func TestMigrations_StrictlyIncreasingVersions(t *testing.T) {
@@ -45,7 +47,7 @@ func openMigrationDB(t *testing.T, path string) *sql.DB {
 
 func openMigrationDBJournal(t *testing.T, path, journalMode string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -705,7 +707,7 @@ func TestNewStore_ConcurrentSchemaV3Fixture(t *testing.T) {
 		t.Fatalf("Close(first open) error: %v", err)
 	}
 
-	db, err = sql.Open("sqlite", dbPath)
+	db, err = sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatalf("sql.Open(%q, reopen) error: %v", dbPath, err)
 	}

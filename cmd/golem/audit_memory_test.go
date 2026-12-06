@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/memory"
 )
 
@@ -87,7 +88,7 @@ func TestAuditMemoryOutcomesAndPartialProgress(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			db, err := sql.Open("sqlite", path)
+			db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -138,7 +139,7 @@ func TestAuditMemoryUserOnlyDatabaseIsNotConfigured(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

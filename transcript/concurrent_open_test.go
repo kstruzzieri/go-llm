@@ -130,7 +130,7 @@ func TestOpenRejectsNonWAL(t *testing.T) {
 	path := filepath.ToSlash(filepath.Join(t.TempDir(), "x.db"))
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	s, err := Open(t.Context(), "file:"+path+"?nolock=1")
+	s, err := Open(t.Context(), sqlitetest.FileURI(t, path, "nolock=1"))
 	if err == nil {
 		_ = s.Close()
 		t.Fatal("open of a nolock database succeeded; want a WAL-mode error")

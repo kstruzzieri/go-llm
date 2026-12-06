@@ -550,3 +550,45 @@ func TestCreateServerErrRefusalRemedy(t *testing.T) {
 		t.Errorf("other diagnostic changed: %v", got)
 	}
 }
+
+// TestStoreOpenFailureShowsNoDatabaseInput is C1's fatal half (#891): when
+// -rag-db, -conversation-db or -agent-memory-db cannot be opened, the
+// binary's fatal stderr names the store and a bounded cause (the resolver's
+// reason, or fixed words after resolution), never the flag's value, whose
+// URI query can carry a credential. The last row fails after resolution,
+// with an error that quotes the input. Mutation: createServerErr returns the
+// store error unchanged.
+func TestStoreOpenFailureShowsNoDatabaseInput(t *testing.T) {
+	const canary = "SYNTH_CANARY_C1"
+	refused := "file:x.db?token=" + canary + "&mode=bad"
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"rag-db refused", []string{"-rag-db", refused}, "open RAG store: mode is not exactly ro, rw, rwc or memory"},
+		{"conversation-db refused", []string{"-no-rag", "-conversation-db", refused}, "open transcript store: mode is not exactly ro, rw, rwc or memory"},
+		{"agent-memory-db refused", []string{"-no-rag", "-agent-memory-db", refused}, "open agent memory store: mode is not exactly ro, rw, rwc or memory"},
+		{"agent-memory-db after resolution", []string{"-no-rag", "-agent-memory-db", "file:mem?mode=memory&token=" + canary}, "open agent memory store: the database could not be opened"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), bearerHelperTimeout)
+			defer cancel()
+			provider, _ := countingProvider(t)
+			dir := t.TempDir()
+			cmd := bearerHelperCommand(ctx, t, dir, provider.URL, nil, tc.args...)
+			cmd.Dir = dir
+			cmd.Env = append(cmd.Env, "GODEBUG=urlmaxqueryparams=0")
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("go-llm-mcp %q started; want a fatal open failure:\n%s", tc.args, out)
+			}
+			if strings.Contains(string(out), canary) {
+				t.Errorf("fatal output shows the database input's query: %q", out)
+			}
+			if want := "failed to create server: " + tc.want; !strings.Contains(string(out), want) {
+				t.Errorf("fatal output = %q; want %q", out, want)
+			}
+		})
+	}
+}

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 func newTestStore(t *testing.T) *SQLiteSignalStore {
@@ -412,7 +414,7 @@ func TestRecomputeAggregatesReservesWriterBeforeScanning(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "feedback.db")
 	open := func(busyTimeout int) *SQLiteSignalStore {
 		t.Helper()
-		db, err := sql.Open("sqlite", path)
+		db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 		if err != nil {
 			t.Fatal(err)
 		}

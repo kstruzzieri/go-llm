@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 // newMockedServer builds a server with a permissive routing-fallback mock so
@@ -63,7 +65,7 @@ func TestWithTranscriptStore_FileURICreatesNoDecoy(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "conv.db")
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	_, cleanup := newMockedServer(t, WithTranscriptStore("file:"+filepath.ToSlash(path)))
+	_, cleanup := newMockedServer(t, WithTranscriptStore(sqlitetest.FileURI(t, path, "")))
 	defer cleanup()
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("transcript database not at %s: %v", path, err)

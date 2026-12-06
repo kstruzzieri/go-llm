@@ -405,7 +405,7 @@ func TestOpenJudgeCache_BusyTimeoutOnEveryConnection(t *testing.T) {
 // symlinks first, then "..", as SQLite does, not lexical cleaning.
 func TestOpenJudgeCache_ResolvesSymlinkBeforeDotDot(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("symlinks need privileges on Windows; FileURLPreservingPath defers to FileURL there")
+		t.Skip("symlinks need privileges on Windows, and SQLite resolves Windows paths lexically")
 	}
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "real", "sub"), 0o755); err != nil {
@@ -446,7 +446,8 @@ const judgeCacheVersionsQuery = "SELECT COALESCE(group_concat(version), '') FROM
 // entry, without the judge_provider column v2 adds.
 func seedJudgeCacheV1(t *testing.T, path string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	// An escaped absolute URI: modernc cuts a plain DSN at its first '?'.
+	db, err := sql.Open("sqlite", judgeCacheFileURI(t, path))
 	if err != nil {
 		t.Fatal(err)
 	}

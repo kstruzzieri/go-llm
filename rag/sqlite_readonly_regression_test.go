@@ -47,7 +47,7 @@ func TestOpenSQLiteStoreReadOnlyRejectsCallerPragmasBeforeSQL(t *testing.T) {
 
 			// Check the source even when the opener reports an error: rejecting
 			// after driver connection setup is too late to prevent side effects.
-			db, err := sql.Open("sqlite", path)
+			db, err := sql.Open("sqlite", fileURI(t, path, ""))
 			if err != nil {
 				t.Fatal(err)
 			}
