@@ -775,6 +775,7 @@ func TestSeatbeltLibrariesSystemRootLeafMetadataOnly(t *testing.T) {
 	s := f.scope(exe)
 	s.systemRoots = []string{f.at("sys")}
 	got, opened := runLibs(t, context.Background(), s, nil)
+	// containment: PATH-SEATBELT-LIBRARY-SCOPE
 	f.expect(got, []string{ctl}, []string{opt})
 	if libRouteOf(got, spelled) == nil {
 		t.Error("the link-only grant recorded no route for admission")
@@ -2042,6 +2043,7 @@ func TestSeatbeltPrepareGrantsLinkedLibraries(t *testing.T) {
 	spec := p.spec(h.exe)
 	with, layout := p.prepare(spec)
 	added := libAdded(t, libProfile(t, with), libProfile(t, p.baseline(spec)))
+	// containment: PATH-SEATBELT-LIBRARY-SCOPE
 	p.same("exec additions", added["process-exec*"], nil)
 	p.same("read additions", added["file-read*"], []string{h.rl, h.jq})
 	p.same("metadata additions", added["file-read-metadata"], []string{h.opt, h.rlLink, h.jqLink})
@@ -2462,6 +2464,7 @@ func TestSeatbeltPrepareRecheckSkipsRedundantRoute(t *testing.T) {
 			if !changed {
 				t.Fatal("prepare never walked the workspace")
 			}
+			// containment: PATH-SEATBELT-LIBRARY-SCOPE
 			if c.refused {
 				libRefusal(t, err)
 				assertEmptyDir(t, p.tempBase)
