@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"reflect"
+	"encoding/json"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +14,8 @@ import (
 )
 
 // TestFailedToolLineShowsNoText pins K4 (#917): a failed tool's human line is
-// "< error" and carries no tool text; the model's result is unchanged.
+// "< error" and carries no tool text. TestFailedToolResultReachesModel proves
+// the model's bytes through a real turn.
 func TestFailedToolLineShowsNoText(t *testing.T) {
 	cases := map[string]agent.ToolResult{
 		"preview and content": {IsError: true, Preview: hostileMarker + hostileEscape, Content: hostileMarker + hostileEscape},
@@ -36,10 +39,52 @@ func TestFailedToolLineShowsNoText(t *testing.T) {
 				if got != "< error\n" {
 					t.Errorf("terminal=%v line = %q, want %q", terminal, got, "< error\n")
 				}
-				if !reflect.DeepEqual(ev.Result, res) {
-					t.Errorf("event Result changed: %+v", ev.Result)
-				}
 			})
 		}
+	}
+}
+
+// failingProbeTool is a read-only host tool whose result is an error carrying
+// hostile text, for the model to read and the human line to withhold.
+type failingProbeTool struct{}
+
+func (failingProbeTool) Spec() agent.ToolSpec { return agent.ToolSpec{Name: "probe_917"} }
+func (failingProbeTool) Effect() agent.Effect { return agent.Effect{Class: agent.Read} }
+func (failingProbeTool) Invoke(context.Context, json.RawMessage) (agent.ToolResult, error) {
+	return agent.ToolResult{IsError: true, Preview: hostileText, Content: hostileText}, nil
+}
+
+// TestFailedToolResultReachesModel runs a REPL turn whose tool fails: the
+// human output says "< error" and nothing of the tool's text, while the next
+// model request carries the tool's content, byte for byte, in its frame (K4).
+func TestFailedToolResultReachesModel(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := &recordingCaller{next: &scriptCaller{responses: []agent.ModelResult{
+		toolStep("c1", "probe_917", `{}`),
+		{Response: provider.ChatResponse{Content: "done"}},
+	}}}
+	sess := newMountSession(t, caller, root, failingProbeTool{})
+	var out bytes.Buffer
+	if _, err := runOnce(t.Context(), &out, nil, sess, "probe", nil); err != nil {
+		t.Fatalf("runOnce: %v\n%s", err, out.String())
+	}
+	assertNoHostile(t, out.String())
+	if !strings.Contains(out.String(), "< error\n") {
+		t.Errorf("output = %q, want the bare error line", out.String())
+	}
+	if len(caller.reqs) != 2 {
+		t.Fatalf("model requests = %d, want 2", len(caller.reqs))
+	}
+	var tool []string
+	for _, m := range caller.reqs[1].Messages {
+		if m.Role == "tool" {
+			tool = append(tool, m.Content)
+		}
+	}
+	if len(tool) != 1 || tool[0] != framedToolResult(toolFrameKey(t, tool[0]), hostileText) {
+		t.Errorf("tool messages = %q, want the tool's content framed unchanged", tool)
 	}
 }

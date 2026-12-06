@@ -2568,24 +2568,35 @@ func TestSealLinesKeepStructure(t *testing.T) {
 // is golem's lead and the failure view, or the line's fallback when golem
 // can name nothing; never the hostile text beside it.
 func TestTurnLinesCorpus(t *testing.T) {
-	for _, l := range []turnLine{
-		turnAdmissionLine, turnMachineOutputLine, turnCheckpointBeginLine, turnCheckpointSealLine, turnRenderFlushLine,
-		turnTelemetryOffLine, turnSnapshotKeyLine, turnTelemetryWriteLine, turnTraceLine, turnErrorLine,
-		turnSessionNotSavedLine, turnSessionRefreshLine,
+	// Each line's lead and fallback are written out here, not read from the
+	// turnLine under test, so a changed sentence fails (#917).
+	for _, tc := range []struct {
+		line           turnLine
+		lead, fallback string
+	}{
+		{turnAdmissionLine, "destination admission: ", "the model server destinations could not be checked"},
+		{turnMachineOutputLine, "golem: machine output incomplete: ", "the result record could not be written"},
+		{turnCheckpointBeginLine, "checkpoint: ", "the checkpoint journal stopped after a failure, so the goal did not run"},
+		{turnCheckpointSealLine, "checkpoint: ", "this turn's checkpoint could not be sealed"},
+		{turnRenderFlushLine, "warning: render flush incomplete: ", "the last output could not be written"},
+		{turnTelemetryOffLine, "warning: telemetry disabled: ", "the telemetry file could not be opened"},
+		{turnSnapshotKeyLine, "warning: snapshot key not carried forward: ", "the runtime could not take the new key"},
+		{turnTelemetryWriteLine, "warning: telemetry write incomplete: ", "the telemetry file could not be written"},
+		{turnTraceLine, "warning: trace not written: ", "the trace file could not be written"},
+		{turnErrorLine, "error: ", "the run failed"},
+		{turnSessionNotSavedLine, "warning: ", "the session could not be saved"},
+		{turnSessionRefreshLine, "warning: session state not refreshed: ", "the saved session could not be reloaded"},
 	} {
-		if l.lead == "" || l.fallback == "" || strings.Contains(l.fallback, "unknown") {
-			t.Errorf("line %+v: want a lead and a fallback that names what failed", l)
-		}
 		for _, c := range hostileCorpus() {
-			t.Run(l.lead+c.name, func(t *testing.T) {
-				got := l.failureText(c.err)
+			t.Run(tc.lead+c.name, func(t *testing.T) {
+				got := tc.line.failureText(c.err)
 				assertNoHostile(t, got)
 				want := c.want
 				if want == "x" || strings.HasPrefix(want, "x; ") {
-					want = l.fallback + strings.TrimPrefix(want, "x")
+					want = tc.fallback + strings.TrimPrefix(want, "x")
 				}
-				if got != l.lead+want {
-					t.Errorf("line = %q, want %q", got, l.lead+want)
+				if got != tc.lead+want {
+					t.Errorf("line = %q, want %q", got, tc.lead+want)
 				}
 			})
 		}
