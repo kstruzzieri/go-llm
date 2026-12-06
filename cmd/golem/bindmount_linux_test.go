@@ -23,13 +23,17 @@ import (
 //     moves nothing); the other side keeps its bytes;
 //   - two indexes, -rag-db: file:../x.db and the plain ../x.db both open the
 //     kernel side (D1, D9; D16 names it), shown by the stored vector space;
+//   - one index, on the kernel side only, -rag-db: both inputs open it and
+//     disclose its pathname, and the $PWD side stays absent, so no check of
+//     the alias side can stand in for the one resolution (D16);
 //   - mode=rw with only the kernel-side file, session and feedback: accepted,
 //     and the $PWD side stays absent.
 //
 // Elsewhere it skips with the reason (InMountNamespace, EnterBindMountAlias).
 // Named mutation: anchor relative URIs and Preserving paths at os.Getwd
 // ($PWD), as #648's openers did (the kernel rows open the alias side; mode=rw
-// is refused as missing).
+// is refused as missing); stat -rag-db's $PWD spelling before its Disk (the
+// kernel-only rows are refused as missing).
 func TestBindMountA2(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	if !sqlitetest.InMountNamespace(t) {
@@ -101,6 +105,16 @@ func TestBindMountA2(t *testing.T) {
 				t.Errorf("-rag-db %q opened the index of space %q; want %q, the kernel side's at %s", in, got, ragDBSpaceWant, kernel)
 			}
 			golemAssertUntouched(t, alias, before)
+		})
+		t.Run("rag-db kernel side only/"+in, func(t *testing.T) {
+			kernel, alias := sides(t, "x.db")
+			seedRAGDBIndex(t, kernel, ragDBSpaceWant)
+			if got := ragDBSpace(t, in, kernel); got != ragDBSpaceWant {
+				t.Errorf("-rag-db %q opened the index of space %q; want %q, the kernel side's at %s", in, got, ragDBSpaceWant, kernel)
+			}
+			if _, err := os.Lstat(alias); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the $PWD side %s: %v; want it absent", alias, err)
+			}
 		})
 	}
 }
