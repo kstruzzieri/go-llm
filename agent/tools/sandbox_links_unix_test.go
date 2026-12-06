@@ -324,7 +324,7 @@ func TestInspectSandboxWorkspaceScanErrorFailsClosed(t *testing.T) {
 			// call above fails in the walk; the scan's own error paths are
 			// pinned directly (they alone cover a change between the two).
 			// containment: GITMETA-DISCOVERY
-			l := sandboxGitLayout{root: root}
+			l := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir)}
 			err := scanGitDir(t.Context(), filepath.Join(root, ".git"), &l)
 			if want := fmt.Sprintf("git metadata %q", c.want); err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("scan with unreadable %s: err = %v, want a failure naming %s", c.chmod, err, c.want)
@@ -359,7 +359,7 @@ func TestScanGitDirTreatsAbsentAsAbsent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".git/HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	l := sandboxGitLayout{root: root}
+	l := sandboxGitLayout{root: root, view: newPathRootView(root, filepath.WalkDir)}
 	if err := scanGitDir(t.Context(), filepath.Join(root, ".git"), &l); err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +420,12 @@ func inspectWithChange(t *testing.T, root, rel string, change func(p string) err
 // cached, as on filesystems without directory-entry types. The hook changes
 // the workspace after the listing and before the inspector visits the entry.
 func inspectSandboxWorkspaceWithHook(root string, beforeVisit func(string)) (sandboxGitLayout, error) {
-	return inspectSandboxWorkspaceWithWalk(root, func(root string, visit fs.WalkDirFunc) error {
+	return inspectSandboxWorkspaceWithWalk(root, hookWalk(beforeVisit))
+}
+
+// hookWalk is the walk inspectSandboxWorkspaceWithHook supplies.
+func hookWalk(beforeVisit func(string)) func(string, fs.WalkDirFunc) error {
+	return func(root string, visit fs.WalkDirFunc) error {
 		return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return visit(path, entry, err)
@@ -432,7 +437,7 @@ func inspectSandboxWorkspaceWithHook(root string, beforeVisit func(string)) (san
 			beforeVisit(path)
 			return visit(path, fs.FileInfoToDirEntry(info), nil)
 		})
-	})
+	}
 }
 
 // requireListed fails t unless rel's presence in field matches want.
@@ -514,7 +519,7 @@ func TestInspectSandboxWorkspaceRewalksAfterChange(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(got, want) {
+			if !reflect.DeepEqual(layoutObservations(got), layoutObservations(want)) {
 				t.Errorf("layout after %s changed:\n got %+v\nwant %+v", c.change, got, want)
 			}
 		})

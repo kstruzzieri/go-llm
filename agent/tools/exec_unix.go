@@ -84,8 +84,9 @@ func (c osExecCmd) State() *os.ProcessState { return c.ProcessState }
 // command; nil means osExecSpawn.
 type unixRunner struct {
 	spawn spawnFunc
-	// Bubblewrap also screens names during its post-run check. It takes this
-	// snapshot after that check so the match count includes those names.
+	// Seatbelt and Bubblewrap also screen names during their post-run check.
+	// They take this snapshot after that check so the match count includes
+	// those names.
 	deferScreenNotes bool
 	// contain, when set, replaces spawn, Start and Wait: it runs the command
 	// to completion under its own process-group lifecycle and returns the

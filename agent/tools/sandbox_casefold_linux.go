@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"path/filepath"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -11,6 +12,21 @@ import (
 // postRunCollect makes the before-walk record what only the post-run check
 // uses (sandboxGitLayout.collect); the check runs on Linux.
 var postRunCollect = true
+
+// mountedExemptions: bwrap mounts each baseline metadata entry, container
+// and git dir over itself, so the post-run check excuses one replaced in
+// place while its .git stayed the baseline one (compareGitMachinery's
+// hostSide).
+const mountedExemptions = true
+
+// fdPathconf: Linux has no fpathconf call, and its path view asks none.
+func fdPathconf(int, int) (int, error) { return -1, unix.ENOSYS }
+
+// openRootStringView reads root by pathname for an inspection given only its
+// path; bwrap's own inspection reads through its /proc pin (exec_linux.go).
+func openRootStringView(root string) (view sandboxRootView, release func(), err error) {
+	return newPathRootView(root, filepath.WalkDir), func() {}, nil
+}
 
 // fsCasefoldFL is the inode flag (FS_CASEFOLD_FL, linux/fs.h) of a directory
 // whose names the file system compares with case folded (ext4, f2fs, tmpfs).
