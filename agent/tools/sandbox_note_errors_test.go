@@ -15,9 +15,9 @@ import (
 )
 
 // The post-run git check's notes reach the operator's terminal as well as the
-// model (#917 K9), so the error text in them must be the tools package's own:
-// a unix errno, a package sentinel, or one of the literals below. Two channels
-// carry error text into a note:
+// model (#917 K9), so the error text in them should be the tools package's
+// own: a unix errno, a package sentinel, or one of the literals below. Two
+// channels carry error text into a note:
 //   - warn: holder.warn's err.Error(), and a restore warning's %v: Linux's
 //     mode-restore warning (ownerAccess.restore) and macOS's permission-restore
 //     warning (renameJournal.report, of renameObject.fail's errors), from the
@@ -26,12 +26,17 @@ import (
 //     which inspectionReason makes from an error, dropping a *fs.PathError's
 //     path, so that channel may also carry the os package's path errors.
 //
-// This guard type-checks the package twice, as Linux and as macOS build it,
-// with every import stubbed: the package's own types, functions and methods
+// This test is a change detector, not a proof. It fails when the error text
+// in that note graph changes shape on either build: a new format, sentinel,
+// error type, callee whose errors it has not read, or dispatch target. That
+// makes a reviewer read the change. What protects the terminal line is
+// cmd/golem's sandboxNoteText screen.
+//
+// It type-checks the package twice, as Linux and as macOS build it, with
+// every import stubbed: the package's own types, functions and methods
 // resolve exactly, and imported names are matched by package and name. Each
 // list holds what both builds share under "" and what one build alone has
-// under its GOOS. A call is followed to everything it can run, never by a
-// method or field name alone:
+// under its GOOS. A call is followed to what it can run:
 //   - a method of a package interface runs that method of every type in the
 //     build that implements the interface;
 //   - a method whose receiver's type the stubs leave unknown runs the
@@ -45,11 +50,14 @@ import (
 //     fails; a local function handed to another package may be called back
 //     with anything, so its own function parameters are unknown.
 //
-// What reaches the graph from outside it is checked too: an error parameter
-// of a function in the graph is filled only by calls in the graph, and such a
-// function is never handed to another package; an error the graph reads from
-// a field, or from a variable it does not declare, is stored only in the
-// graph. A call whose results nothing reads hands no error on through them.
+// Some of what reaches the graph from outside it is checked too: an error
+// parameter of a function in the graph is filled only by calls in the graph,
+// and such a function is never handed to another package; an error the graph
+// reads from a field, or from a variable it does not declare, is stored only
+// in the graph. A call whose results nothing reads hands no error on through
+// them. A restore function's warnings, which holdRestoring and the after-walk
+// hand to a note as they are, must each be a constant, a counted format or a
+// screened name.
 //
 // It fails on a new error format, a package err* variable it has not checked,
 // a local error type whose Error() it does not read, an imported type built
@@ -57,8 +65,23 @@ import (
 // around another (whose path inspectionReason would keep), a call whose error
 // could carry other text, a helper that takes an error and is not read, a
 // warn function that calls a reason function (whose errors may carry a path),
-// an error that reaches the graph from outside it, a reason from a source it
-// has not checked, and a list entry that is gone or no longer reached.
+// an error it sees reach the graph from outside it, a reason from a source it
+// has not checked, a restore warning it cannot read, and a list entry that
+// is gone or no longer reached.
+//
+// It does not follow:
+//   - string results handed to a note, other than a restore function's;
+//   - arguments passed into checked helpers;
+//   - operands of counted formats;
+//   - stores through pointers;
+//   - a function value no store in the build sets, whose calls run nothing;
+//   - interface implementations by anonymous structs or partial embedding;
+//   - .Err on unknown receivers, matched by name;
+//   - guard and capture order, which it treats as flow-insensitive;
+//   - assignments to range variables;
+//   - sentinels reassigned after their initializer;
+//   - conversions to string-backed error types;
+//   - inflow across channels between two graph members.
 
 // sandboxWarnFuncs is every function whose error can reach holder.warn's
 // err.Error() or a restore warning's %v, and the restore warnings
@@ -77,8 +100,8 @@ var sandboxWarnFuncs = map[string][]string{
 		"newHoldAccess", "holdAccess.open", "holdAccess.retry", "holdAccess.retryRename", "nativeRename",
 		"renameRefused", "renameDenial.Error", "holdAccess.userUUID", "holdAccess.snapshot", "holdAccess.volume",
 		"holdAccess.reserve", "holdAccess.lifted", "holdAccess.relock", "holdAccess.restoreRename",
-		"holdAccess.undoGrant", "flagNames", "renameObject.fail", "renameJournal.escalate", "renameJournal.open",
-		"renameJournal.ready", "renameJournal.check", "renameJournal.bound", "movedOr", "renameJournal.fresh",
+		"holdAccess.undoGrant", "holdAccess.restore", "flagNames", "renameObject.fail", "renameJournal.escalate",
+		"renameJournal.open", "renameJournal.ready", "renameJournal.check", "renameJournal.bound", "movedOr", "renameJournal.fresh",
 		"renameJournal.prepareLift", "renameJournal.reconcile", "renameJournal.attempt", "renameJournal.grant",
 		"renameJournal.rollback", "renameJournal.report", "readACL", "decodeACL", "aclUnhandled", "rawACL.check",
 		"rawACL.preflight", "rawACL.withAllow", "prepareACL", "preparedACL.set", "checkedUserUUID",
@@ -912,6 +935,7 @@ type noteCheck struct {
 	words                          map[string]int
 	wordAt                         map[string][]string // where each word is built
 	errorTypes                     map[string]bool     // Error methods of local error types built in the graph
+	restoring                      bool                // holdRestoring hands a restore function's strings to a note
 }
 
 func newNoteCheck(t *testing.T, np *notePackage) *noteCheck {
@@ -1025,6 +1049,152 @@ func (c *noteCheck) read(m any) {
 			c.built(n, warn, fn)
 		case *ast.CallExpr:
 			c.call(n, warn, fn, discarded[n])
+		case *ast.RangeStmt: // holdRestoring: for _, w := range h.acc.restore() { h.note(w, false) }
+			if call, ok := ast.Unparen(n.X).(*ast.CallExpr); ok && c.notes(n.Body, n.Value) {
+				c.restoring = c.restoring || fn == "holder.holdRestoring"
+				where := np.fset.Position(call.Pos()).String()
+				for t := range np.targets(call) {
+					c.noteStrings(t, fn, where)
+				}
+			}
+		}
+		return true
+	})
+}
+
+// notes reports whether body hands v to a holder's note.
+func (c *noteCheck) notes(body ast.Node, v ast.Expr) bool {
+	id, ok := v.(*ast.Ident)
+	if !ok || c.np.info.Defs[id] == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return !found
+		}
+		if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok && c.field(sel, "holder", "note") {
+			for _, a := range call.Args {
+				if ai, ok := ast.Unparen(a).(*ast.Ident); ok && c.np.info.Uses[ai] == c.np.info.Defs[id] {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// noteStrings checks t, whose strings a call in fn hands to a note as they
+// are: t must be a warn function, and each string it returns a constant, a
+// counted fmt.Sprintf, a screened name (screenedName's first result), or a
+// concatenation, list or append of those.
+func (c *noteCheck) noteStrings(t any, fn, where string) {
+	np := c.np
+	name, _ := t.(string)
+	fd := np.decls[name]
+	if fd == nil || fd.Body == nil || !c.warn[name] {
+		c.t.Errorf("%s: %s hands the strings of %s to a note, which is not a warn function", where, fn, c.label(t))
+		return
+	}
+	zero := map[types.Object]bool{} // named results and var declarations without a value
+	ast.Inspect(fd, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncType:
+			if n.Results != nil {
+				for _, f := range n.Results.List {
+					for _, id := range f.Names {
+						zero[np.info.Defs[id]] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if len(n.Values) == 0 {
+				for _, id := range n.Names {
+					zero[np.info.Defs[id]] = true
+				}
+			}
+		}
+		return true
+	})
+	seen := map[types.Object]bool{}
+	var ok func(e ast.Expr) bool
+	ok = func(e ast.Expr) bool {
+		if tv, has := np.info.Types[e]; has && tv.Value != nil {
+			return true // a constant
+		}
+		switch e := ast.Unparen(e).(type) {
+		case *ast.BinaryExpr:
+			return e.Op == token.ADD && ok(e.X) && ok(e.Y)
+		case *ast.CompositeLit:
+			for _, el := range e.Elts {
+				if kv, isKV := el.(*ast.KeyValueExpr); isKV {
+					el = kv.Value
+				}
+				if !ok(el) {
+					return false
+				}
+			}
+			return true
+		case *ast.CallExpr:
+			if id, isID := ast.Unparen(e.Fun).(*ast.Ident); isID {
+				if b, isB := np.info.Uses[id].(*types.Builtin); isB && b.Name() == "append" {
+					return !slices.ContainsFunc(e.Args, func(a ast.Expr) bool { return !ok(a) })
+				}
+			}
+			ts := np.targets(e)
+			return len(ts) == 1 && ts["fmt.Sprintf"] // counted where the call is read
+		case *ast.Ident:
+			obj := np.info.ObjectOf(e)
+			if _, isNil := obj.(*types.Nil); isNil {
+				return true
+			}
+			v, isVar := obj.(*types.Var)
+			if _, isParam := np.owner[v]; !isVar || isParam || np.enclosingDecl(v.Pos()) != name {
+				return false
+			}
+			if seen[v] {
+				return true
+			}
+			seen[v] = true
+			as := np.assigns[v]
+			if len(as) == 0 && !zero[v] {
+				return false // a range variable, say
+			}
+			for _, a := range as {
+				if a.i >= 0 {
+					call, isCall := ast.Unparen(a.rhs).(*ast.CallExpr)
+					if !isCall || a.i != 0 || len(np.targets(call)) != 1 || !np.targets(call)["screenedName"] {
+						return false
+					}
+				} else if !ok(a.rhs) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt:
+			results := n.Results
+			if len(results) == 0 && fd.Type.Results != nil {
+				for _, f := range fd.Type.Results.List {
+					for _, id := range f.Names {
+						results = append(results, id)
+					}
+				}
+			}
+			for _, r := range results {
+				if !ok(r) {
+					c.t.Errorf("%s: %s returns %s, which %s hands to a note and is not a constant, counted format or screened name",
+						np.fset.Position(r.Pos()), name, np.source(r), fn)
+				}
+			}
 		}
 		return true
 	})
@@ -1437,10 +1607,7 @@ func (c *noteCheck) runs(t any, warn bool, fn, where string) {
 			}
 			return
 		}
-		if w, in := c.members[t]; in {
-			if warn && !w {
-				c.t.Errorf("%s: %s runs %s, which a reason function already ran", where, fn, c.label(t)) // never: warn members are read first
-			}
+		if _, in := c.members[t]; in {
 			return
 		}
 		c.members[t] = warn
@@ -1515,6 +1682,9 @@ func (c *noteCheck) finish() {
 		if !c.reached[k] {
 			t.Errorf("sandboxReasonFuncs: %s is not reached", k)
 		}
+	}
+	if !c.restoring {
+		t.Error("holder.holdRestoring no longer ranges over a restore function's warnings into h.note")
 	}
 	for _, e := range slices.Sorted(maps.Keys(c.errorTypes)) {
 		if _, in := c.members[e]; !in {
@@ -1755,15 +1925,13 @@ func (c *noteCheck) closedReason(e ast.Expr, use ast.Node, sinks map[string]bool
 }
 
 // restores checks the call that keeps the after-walk's warnings: everything
-// it runs is a warn function.
+// it runs is a warn function whose strings a note may show (noteStrings).
 func (c *noteCheck) restores(n *ast.AssignStmt) {
 	ast.Inspect(n.Rhs[0], func(m ast.Node) bool {
 		if call, ok := m.(*ast.CallExpr); ok {
 			for t := range c.np.targets(call) {
 				c.reached[t] = true
-				if name, ok := t.(string); ok && name != "append" && !c.members[name] {
-					c.t.Errorf("%s: the after-walk keeps warnings from %s, which is not a warn function", c.np.fset.Position(call.Pos()), name)
-				}
+				c.noteStrings(t, "the after-walk", c.np.fset.Position(call.Pos()).String())
 			}
 		}
 		return true
@@ -1780,7 +1948,7 @@ func (c *noteCheck) keepsReason(lhs []ast.Expr) bool {
 		}
 		switch e := e.(type) {
 		case *ast.SelectorExpr:
-			if c.layoutField(e, "unknown", "unlistedWhy", "adminUnknown", "warnings") {
+			if c.field(e, "sandboxGitLayout", "unknown", "unlistedWhy", "adminUnknown", "warnings") {
 				return true
 			}
 		case *ast.Ident:
@@ -1797,15 +1965,15 @@ func (c *noteCheck) keepsReason(lhs []ast.Expr) bool {
 // keepsWarning reports an assignment to the layout's warnings.
 func (c *noteCheck) keepsWarning(lhs []ast.Expr) bool {
 	for _, e := range lhs {
-		if sel, ok := e.(*ast.SelectorExpr); ok && c.layoutField(sel, "warnings") {
+		if sel, ok := e.(*ast.SelectorExpr); ok && c.field(sel, "sandboxGitLayout", "warnings") {
 			return true
 		}
 	}
 	return false
 }
 
-// layoutField reports a selection of one of sandboxGitLayout's fields names.
-func (c *noteCheck) layoutField(e *ast.SelectorExpr, names ...string) bool {
+// field reports a selection of one of local type typ's fields names.
+func (c *noteCheck) field(e *ast.SelectorExpr, typ string, names ...string) bool {
 	sel := c.np.info.Selections[e]
 	if sel == nil || sel.Kind() != types.FieldVal {
 		return false
@@ -1815,7 +1983,7 @@ func (c *noteCheck) layoutField(e *ast.SelectorExpr, names ...string) bool {
 		recv = p.Elem()
 	}
 	n, ok := recv.(*types.Named)
-	return ok && n.Obj().Name() == "sandboxGitLayout" && slices.Contains(names, e.Sel.Name)
+	return ok && n.Obj().Name() == typ && slices.Contains(names, e.Sel.Name)
 }
 
 // enclosingDecl is the funcKey of the declaration whose body holds pos.
