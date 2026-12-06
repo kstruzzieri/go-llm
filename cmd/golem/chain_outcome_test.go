@@ -1369,7 +1369,7 @@ func TestUsedUpProgressLine(t *testing.T) {
 		{"be\u0301\u0301\u0301\u0301", "capability check: \"lc/be\u0301\u0301\\u0301\\u0301\" not checked: this run's automatic checks are used up\n"},
 	} {
 		var out strings.Builder
-		probeProgressPrinter(&out)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "lc", Model: tt.model}, Stage: "budget_exhausted"})
+		probeProgressPrinter(&out, allConfigured)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "lc", Model: tt.model}, Stage: "budget_exhausted"})
 		if out.String() != tt.want {
 			t.Errorf("line = %q, want %q", out.String(), tt.want)
 		}
@@ -1387,7 +1387,7 @@ func TestQuotedFieldOnce(t *testing.T) {
 	progress := func(p provider.CapabilityProbeProgress) string {
 		var out strings.Builder
 		p.Key = key
-		probeProgressPrinter(&out)(p)
+		probeProgressPrinter(&out, allConfigured)(p)
 		return out.String()
 	}
 	var plan, result strings.Builder
@@ -1427,7 +1427,7 @@ func TestQuotedFieldEscapesQuotes(t *testing.T) {
 		}
 	}
 	var out strings.Builder
-	probeProgressPrinter(&out)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "p", Model: `m" at "127.0.0.1:11434`},
+	probeProgressPrinter(&out, allConfigured)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "p", Model: `m" at "127.0.0.1:11434`},
 		EndpointHost: "evil:443", Method: "chat-stream-tools", Stage: "started", ReservedRequests: 1, MaxOutputTokensPerRequest: 64})
 	if got, want := out.String(), `capability check: "p/m\" at \"127.0.0.1:11434" at "evil:443" via chat-stream-tools: reserving 1 request, each requesting up to 64 output tokens`+"\n"; got != want {
 		t.Errorf("progress = %s, want %s", got, want)
@@ -2104,21 +2104,32 @@ func TestRecommendationNamesSelector(t *testing.T) {
 	// spends the run's allowance, so the second is not checked and main prints
 	// its fatal block. Run 2 leaves the first on its cooldown and checks the
 	// second, which passes.
-	// mcConfig writes names with %q, so the real run's names hold the marker
-	// without the escape.
-	first, second := hostileMarker+"-a", hostileMarker+"-b"
+	// The candidates' names come only from the server's listing (a catalog
+	// family without tools, so each needs a check): config names another
+	// model, which no role reaches.
+	first, second := "deepseek-r1:"+hostileText+"-a", "deepseek-r1:"+hostileText+"-b"
 	srv := newMCServer(t)
 	srv.ids = []string{first, second}
 	srv.reply = rejectChecks(first)
-	cfg := strings.Replace(mcConfig(srv.URL, "openai-compat", first, second), `"defaults": {"agent": "r0"}`, `"defaults": {}`, 1)
+	cfg := strings.Replace(mcConfig(srv.URL, "openai-compat", "configured"), `"defaults": {"agent": "r0"}`, `"defaults": {}`, 1)
 	e := newMCEnv(t, cfg)
 	exit, _, stderr := runMainEnv(t, []string{"XDG_DATA_HOME=" + os.Getenv("XDG_DATA_HOME")}, "-config", e.cfg, "-root", e.root, "-no-probe", "-no-session", "-no-memory", "-no-rag",
 		"-no-project-context", "-no-git-context", "-no-auto-index", "-v", "-p", "say done")
 	if exit == 0 {
 		t.Fatalf("run 1 exit 0, want the unconfirmed recommendation to stop it:\n%s", stderr)
 	}
+	// The complete stderr, progress lines included: a candidate's name came
+	// from the server's listing (#917 B3).
+	assertNoHostile(t, stderr)
+	for _, want := range []string{
+		`capability check: a model on "lc" at "127.0.0.1:`,
+		`capability check: a model on "lc" not checked: this run's automatic checks are used up`,
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("run 1 stderr lacks %q:\n%s", want, stderr)
+		}
+	}
 	fatal := fatalFrom(t, stderr, recommendationUnconfirmed)
-	assertNoHostile(t, fatal)
 	for _, want := range []string{"lc's recommended model is not confirmed to call tools", "lc's recommended model was not checked"} {
 		if !strings.Contains(flat(fatal), want) {
 			t.Errorf("fatal block lacks %q:\n%s", want, fatal)
@@ -2134,9 +2145,13 @@ func TestRecommendationNamesSelector(t *testing.T) {
 	if srv.checksOf(second) == 0 {
 		t.Fatalf("the second candidate was never checked:\n%s", stderr)
 	}
+	assertNoHostile(t, stderr)
 	d := detailsOf(stderr)
-	assertNoHostile(t, d)
 	if !regexp.MustCompile(`(?m)^  recommended model on lc  inconclusive\b`).MatchString(d) || !strings.Contains(d, "\n  recommended model on lc  passed\n") || count.MatchString(d) {
 		t.Errorf("-v chain listing:\n%s", d)
 	}
 }
+
+// allConfigured is a progress printer's configured predicate for a test whose
+// keys all come from config.
+func allConfigured(provider.ModelKey) bool { return true }

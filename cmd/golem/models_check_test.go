@@ -1109,7 +1109,7 @@ func TestGolemCheckOutput_QuotesEndpointHost(t *testing.T) {
 	if err := printCheckPlan(&plan, configio.CheckPlan{Provider: "p", EndpointHost: host}); err != nil {
 		t.Fatal(err)
 	}
-	probeProgressPrinter(&progress)(provider.CapabilityProbeProgress{
+	probeProgressPrinter(&progress, allConfigured)(provider.CapabilityProbeProgress{
 		Key: provider.ModelKey{Provider: "p", Model: "m"}, EndpointHost: host, Method: "chat-stream-tools",
 		Stage: "started", ReservedRequests: 2, MaxOutputTokensPerRequest: 2048,
 	})

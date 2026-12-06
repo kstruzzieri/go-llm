@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/fingerprint"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -60,18 +62,54 @@ const (
 // by TestGolemPreflight_SecondEntryRefusedThenNextRunSucceeds and
 // TestGolemAutomaticBudget_SharedAcrossTurnsAndCandidates), so a rename fails
 // one of them.
-func probeProgressPrinter(w io.Writer) func(provider.CapabilityProbeProgress) {
+//
+// configured reports a key golem's config names. Any other key is a
+// recommendation candidate whose model name came from a server's listing, so
+// its lines name only the provider, which config names (#917); a nil
+// configured treats every key that way.
+func probeProgressPrinter(w io.Writer, configured func(provider.ModelKey) bool) func(provider.CapabilityProbeProgress) {
 	return func(p provider.CapabilityProbeProgress) {
+		// The provider and host come from config, the model name only when
+		// config names it; each is cleaned and quoted, so no control rune
+		// reaches the terminal.
+		model := "a model on " + quotedField(p.Key.Provider)
+		if configured != nil && configured(p.Key) {
+			model = quotedField(p.Key.String())
+		}
 		switch p.Stage {
 		case "started":
-			// The key and host come from config: cleaned and quoted, so no control rune reaches the terminal.
 			_, _ = fmt.Fprintf(w, "capability check: %s at %s via %s: reserving %s, each requesting up to %d output tokens\n",
-				quotedField(p.Key.String()), quotedField(p.EndpointHost), p.Method, plural(p.ReservedRequests, "request", "requests"), p.MaxOutputTokensPerRequest)
+				model, quotedField(p.EndpointHost), p.Method, plural(p.ReservedRequests, "request", "requests"), p.MaxOutputTokensPerRequest)
 		case "finished", "cancelled":
-			_, _ = fmt.Fprintf(w, "capability check: %s %s: %s sent\n", quotedField(p.Key.String()), p.Stage, plural(p.Requests, "request", "requests"))
+			_, _ = fmt.Fprintf(w, "capability check: %s %s: %s sent\n", model, p.Stage, plural(p.Requests, "request", "requests"))
 		case "budget_exhausted":
 			// A self-contained fact: a route-time refusal has no command response after it.
-			_, _ = fmt.Fprintf(w, "capability check: %s not checked: %s\n", quotedField(p.Key.String()), automaticChecksUsedUpProgress)
+			_, _ = fmt.Fprintf(w, "capability check: %s not checked: %s\n", model, automaticChecksUsedUpProgress)
 		}
 	}
+}
+
+// configuredKeys reports whether a key's model name is one golem's config
+// wrote: a configured role's model, or a selector of a planned route's chain.
+// A role with no provider matches its name on any provider. Any other key is
+// a recommendation candidate a server's listing named.
+func configuredKeys(cfg *config.Config, routes []providerbootstrap.PlannedRoute) func(provider.ModelKey) bool {
+	keys := map[provider.ModelKey]bool{}
+	anyProvider := map[string]bool{}
+	for _, r := range routes {
+		for _, sel := range r.Chain {
+			if k, ok := parseSelector(sel); ok {
+				keys[k] = true
+			}
+		}
+	}
+	if cfg != nil {
+		for _, m := range cfg.Models {
+			if m.Provider == "" {
+				anyProvider[m.Name] = true
+			}
+			keys[provider.ModelKey{Provider: m.Provider, Model: m.Name}] = true
+		}
+	}
+	return func(k provider.ModelKey) bool { return keys[k] || anyProvider[k.Model] }
 }

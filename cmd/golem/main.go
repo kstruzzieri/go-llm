@@ -1591,7 +1591,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		OpenAICompatURLOverride:         backendRes.baseURL,
 		FingerprintProfileStore:         profileStore,
 		EvidenceLog:                     evidenceLog, // nil when -no-cap-probe or open fully failed
-		CapabilityProbeProgress:         probeProgressPrinter(stderr),
+		CapabilityProbeProgress:         probeProgressPrinter(stderr, configuredKeys(cfg, netPlan.Routes)),
 		DestinationGate:                 gate,
 		ActiveProviders:                 netPlan.ActiveProviders,
 		// #424: -interceptors also refuses a non-loopback openai-compat
