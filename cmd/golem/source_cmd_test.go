@@ -1269,6 +1269,11 @@ func TestSourceAddKeepsRequirements(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "a.md"), []byte("body"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		// The size preflight refuses an empty file before rag runs; a
+		// filesystem that sizes folders at 0 never reaches this branch.
+		if info, err := os.Stat(dir); err != nil || info.Size() == 0 {
+			t.Skipf("this filesystem reports a folder's size as 0 (err %v)", err)
+		}
 		var out, errOut bytes.Buffer
 		err := runSourceWith(context.Background(), []string{"add", "-root", root, dir}, strings.NewReader(""), &out, &errOut, deps)
 		const want = "golem source add: indexing failed: the source could not be indexed; the source is not a regular file, as a managed source must be\n"
