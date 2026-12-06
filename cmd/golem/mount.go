@@ -164,7 +164,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	// opened; a close failure is its own line, never dropped: the startup twin
 	// joins it into run's error, and a damaged store must be visible here too.
 	fail := func(step turnLine, err error, store *checkpointStore) {
-		_, _ = fmt.Fprintln(out, "writes not enabled: "+step.text(err))
+		_, _ = fmt.Fprintln(out, "writes not enabled: "+step.failureText(err))
 		if store != nil {
 			if cerr := store.Close(); cerr != nil {
 				_, _ = fmt.Fprintln(out, "close checkpoint store: "+describeFailure(cerr).line("the store did not close cleanly"))

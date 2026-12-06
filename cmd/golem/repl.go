@@ -327,7 +327,7 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 		// ends the session.
 		if sess.destAdmission != nil {
 			if err := sess.destAdmission.ensure(ctx); err != nil {
-				_, _ = fmt.Fprintln(out, turnAdmissionLine.text(err))
+				_, _ = fmt.Fprintln(out, turnAdmissionLine.failureText(err))
 				if errors.Is(err, errConsentNotShown) {
 					return err
 				}
@@ -383,7 +383,7 @@ func runOneShot(ctx context.Context, stdout, stderr io.Writer, interrupts <-chan
 		// remain intact, and Runtime cancellation keeps its precedence.
 		rec := sess.machine.buildResult(res, runErr)
 		if werr := writeJSONLine(stdout, rec); werr != nil {
-			_, _ = fmt.Fprintln(stderr, turnMachineOutputLine.text(werr))
+			_, _ = fmt.Fprintln(stderr, turnMachineOutputLine.failureText(werr))
 			return errOneShotFailed
 		}
 		if runErr != nil || rec.Status != "completed" {
@@ -458,8 +458,10 @@ func sandboxNoteText(note string) string { return screenedField(note) }
 // when golem can name nothing.
 type turnLine struct{ lead, fallback string }
 
-// text is l's line for err, without a newline.
-func (l turnLine) text(err error) string { return l.lead + describeFailure(err).line(l.fallback) }
+// failureText is l's line for err, without a newline.
+func (l turnLine) failureText(err error) string {
+	return l.lead + describeFailure(err).line(l.fallback)
+}
 
 // A turn's failure lines, roughly in the order a turn can print them.
 var (
@@ -555,9 +557,9 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 			if canaryAborted(jerr) {
 				sess.canary.burn()
 			}
-			writeRunLine("%s", turnCheckpointBeginLine.text(jerr))
+			writeRunLine("%s", turnCheckpointBeginLine.failureText(jerr))
 			if ferr := rend.finish(); ferr != nil {
-				writeRunLine("%s", turnRenderFlushLine.text(ferr))
+				writeRunLine("%s", turnRenderFlushLine.failureText(ferr))
 			}
 			return agent.Result{}, jerr
 		}
@@ -573,7 +575,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		startedAt = sess.obs.clock()
 		var serr error
 		if sink, serr = sess.obs.startSink(runID, startedAt); serr != nil {
-			writeRunLine("%s", turnTelemetryOffLine.text(serr))
+			writeRunLine("%s", turnTelemetryOffLine.failureText(serr))
 		}
 		if sink != nil {
 			defer func() { _ = sink.Close() }()
@@ -653,7 +655,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// On every path: a rotated snapshot key already reached the wire, and the
 	// next goal must not frame the snapshot under the exposed key again.
 	if err := adoptSnapshotKey(sess, res.SystemKeys); err != nil {
-		writeRunLine("%s", turnSnapshotKeyLine.text(err))
+		writeRunLine("%s", turnSnapshotKeyLine.failureText(err))
 	}
 	// An interrupted approval surfaces as context.Canceled from inside the run
 	// and races the interrupt watcher's cancel(). Synchronize the derived
@@ -684,7 +686,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	if sealErr != nil {
 		runErr = errors.Join(runErr, sealErr)
 		if !sensitiveBlock && !canaryBlock {
-			writeRunLine("%s", turnCheckpointSealLine.text(sealErr))
+			writeRunLine("%s", turnCheckpointSealLine.failureText(sealErr))
 		}
 	}
 	// One goal is all a staged advisory buys, and only a turn that survives the
@@ -717,7 +719,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// stream; the run itself completed. Demoting it to a warning keeps a good
 	// one-shot answer printable and records telemetry as the success it was.
 	if ferr := rend.finish(); ferr != nil && runErr == nil {
-		writeRunLine("%s", turnRenderFlushLine.text(ferr))
+		writeRunLine("%s", turnRenderFlushLine.failureText(ferr))
 	}
 
 	// The agent run's outcome is SNAPSHOTTED here, before grounding, because
@@ -743,7 +745,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		// BEFORE grounding runs or the span absorbs the verifier's wall time.
 		if sink != nil {
 			if ferr := sink.Finish(res, status); ferr != nil {
-				writeRunLine("%s", turnTelemetryWriteLine.text(ferr))
+				writeRunLine("%s", turnTelemetryWriteLine.failureText(ferr))
 			}
 		}
 	}
@@ -800,7 +802,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		}
 		startedStr := startedAt.UTC().Format(time.RFC3339Nano)
 		if terr := sess.obs.writeTrace(runID, startedStr, endedStr, meta, res, status, partial, runErr, groundingRaw); terr != nil {
-			writeRunLine("%s", turnTraceLine.text(terr))
+			writeRunLine("%s", turnTraceLine.failureText(terr))
 		}
 	}
 
@@ -809,17 +811,17 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 			writeRunLine("canceled")
 			return res, runErr
 		}
-		writeRunLine("%s", turnErrorLine.text(runErr))
+		writeRunLine("%s", turnErrorLine.failureText(runErr))
 		return res, runErr
 	}
 	if m := lastRoutedModel(res); m != "" {
 		sess.lastModel = m
 	}
 	if sessionSaveErr != nil {
-		writeRunLine("%s", turnSessionNotSavedLine.text(sessionSaveErr))
+		writeRunLine("%s", turnSessionNotSavedLine.failureText(sessionSaveErr))
 	} else if sess.session != nil && res.Answer != "" {
 		if _, err := sess.session.switchTo(ctx, sess.session.id); err != nil {
-			writeRunLine("%s", turnSessionRefreshLine.text(err))
+			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
 	rend.finalFooter(res, runDuration)

@@ -2578,7 +2578,7 @@ func TestTurnLinesCorpus(t *testing.T) {
 		}
 		for _, c := range hostileCorpus() {
 			t.Run(l.lead+c.name, func(t *testing.T) {
-				got := l.text(c.err)
+				got := l.failureText(c.err)
 				assertNoHostile(t, got)
 				want := c.want
 				if want == "x" || strings.HasPrefix(want, "x; ") {
@@ -2590,7 +2590,7 @@ func TestTurnLinesCorpus(t *testing.T) {
 			})
 		}
 	}
-	if got := turnErrorLine.text(errors.New(hostileText)); got != "error: "+runFailureText(errors.New(hostileText)) {
+	if got := turnErrorLine.failureText(errors.New(hostileText)); got != "error: "+runFailureText(errors.New(hostileText)) {
 		t.Errorf("error line = %q, want runFailureText's words", got)
 	}
 }
@@ -2789,7 +2789,7 @@ func TestCheckpointQuotaKeepsCounts(t *testing.T) {
 			if got := describeFailure(err).line("x"); got != tc.want {
 				t.Errorf("line = %q, want %q", got, tc.want)
 			}
-			if got := turnCheckpointSealLine.text(errors.Join(err, context.Canceled)); got != "checkpoint: "+tc.want {
+			if got := turnCheckpointSealLine.failureText(errors.Join(err, context.Canceled)); got != "checkpoint: "+tc.want {
 				t.Errorf("seal line = %q, want the counts", got)
 			}
 		})

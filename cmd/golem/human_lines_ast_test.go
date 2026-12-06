@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,20 +24,22 @@ import (
 //   - fmt.Fprint, Fprintf, Fprintln (after the writer) and fmt.Print*;
 //   - io.WriteString (after the writer);
 //   - writeRunLine and golemLine;
-//   - the notice sinks: any call of a function or method named notice, warn
-//     or emit, and executeIndex's say;
+//   - the notice sinks: any call of a function or method named notice, warn,
+//     emit or notify (the sandbox note's callback), and executeIndex's say;
 //
 // fmt.Sprintf and fmt.Errorf count when their result feeds one of these,
-// since the walk descends into every call inside a sink's argument. It
-// stops only at the presenters in safePresenters, whose output is built from
-// golem's words, and at errors.Is and errors.As. A typed field or method of a
+// since the walk descends into every call inside a sink's argument. A
+// presenter in safePresenters builds its line from golem's words whatever
+// error it is given, so the walk skips only its error arguments and checks
+// its text arguments (withCause's lead, causeOr's fallback) like any other;
+// errors.Is and errors.As are skipped whole. A typed field or method of a
 // named error (pe.Path, err.human()) is a fact golem matched, not its text.
 // Every use of runFailureMessage is flagged as well: its text is the raw
 // error unless the run was protected, so only machine writers may use it,
 // and describeFailure for a protected run (protectedViewFuncs).
 //
 // An exception is per call, by a comment on the sink call's line or alone on
-// the line above it:
+// the line above it; a marker whose line holds two flagged calls fails:
 //
 //	//golem:machine-line <reason>    a machine or model-facing writer
 //	//golem:pending-917 B|C <reason> a site PR B or PR C fixes (and unmarks)
@@ -53,10 +56,12 @@ func TestNoErrorReachesHumanWriter(t *testing.T) {
 	fset := token.NewFileSet()
 	var findings []string
 	counts := map[string]int{}
+	parsed := 0
 	for _, name := range names {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
+		parsed++
 		src, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
@@ -67,8 +72,8 @@ func TestNoErrorReachesHumanWriter(t *testing.T) {
 			counts[k] += n
 		}
 	}
-	if len(names) < 50 {
-		t.Fatalf("parsed only %d files; the guard is not looking at cmd/golem", len(names))
+	if parsed < 50 {
+		t.Fatalf("parsed only %d production files; the guard is not looking at cmd/golem", parsed)
 	}
 	t.Logf("exceptions: machine-line %d, pending-917 B %d, pending-917 C %d", counts["machine-line"], counts["pending-917 B"], counts["pending-917 C"])
 	if len(findings) > 0 {
@@ -110,7 +115,13 @@ func TestHumanLineGuardSelfCheck(t *testing.T) {
 		{"Errorf alone is not a sink", `return fmt.Errorf("x: %w", err)`, nil},
 		{"typed fields of an error", `fmt.Fprintln(w, statusErr.diagnostic, pe.Path, exited.ExitCode())`, nil},
 		{"golem type's human method", `fmt.Fprintln(w, err.human())`, nil},
-		{"turn line", `writeRunLine("%s", turnErrorLine.text(runErr))`, nil},
+		{"turn line", `writeRunLine("%s", turnErrorLine.failureText(runErr))`, nil},
+		{"presenter's lead is text", `fmt.Fprintln(w, withCause(err.Error(), err))`, []string{"err.Error()"}},
+		{"presenter's fallback is text", `job.notice(causeOr(err, "x: "+closeErr.Error()))`, []string{"closeErr.Error()"}},
+		{"presenter's error argument is not text", `fmt.Fprintln(w, withCause("lead", err), indexFailureText(true, "lead", err, "fallback"))`, nil},
+		{"notify sink", `notify("note: " + err.Error())`, []string{"err.Error()"}},
+		{"marker covers two calls on its line", `fmt.Fprintln(w, err); fmt.Fprintln(w, closeErr) //golem:machine-line one`, []string{"covers more than one call"}},
+		{"marker covers one call's two arguments", `fmt.Fprintln(w, err, closeErr) //golem:machine-line one`, nil},
 		{"Unwrap", `fmt.Fprintln(w, err.Unwrap())`, []string{"err.Unwrap()"}},
 		{"error passed to an unreviewed helper", `fmt.Fprintln(w, render(err))`, []string{"err"}},
 		{"stderr in an argument", `fmt.Fprintln(w, name(os.Stderr), name(stderr))`, nil},
@@ -145,27 +156,28 @@ func TestHumanLineGuardSelfCheck(t *testing.T) {
 	}
 }
 
-// safePresenters build a line from golem's words whatever error they get,
-// so the walk does not look inside their arguments.
-var safePresenters = map[string]bool{
-	"describeFailure": true, // the failure view (§6.1)
-	"runFailureText":  true, // the view, or "the run failed"
-	"errnoCause":      true, // the errno words only
-	"causeOr":         true, // #857: bounded remote words, a golem path's errno, or the fallback
-	"withCause":       true, // golem's line and causeOr's clause
-	"safeCause":       true, // causeOr without the fallback
+// safePresenters build a line from golem's words whatever error they get:
+// each maps to the positions of its error arguments, which the walk skips.
+// Its other arguments are text it prints (a lead, a fallback) and are walked.
+var safePresenters = map[string][]int{
+	"describeFailure": {0}, // the failure view (§6.1)
+	"runFailureText":  {0}, // the view, or "the run failed"
+	"errnoCause":      {0}, // the errno words only
+	"causeOr":         {0}, // #857: bounded remote words, a golem path's errno, or the fallback
+	"withCause":       {1}, // golem's line and causeOr's clause
+	"safeCause":       {0}, // causeOr without the fallback
 	// golem's presenters built on those, each reviewed for #917:
-	"text":                true, // turnLine.text: the line's lead and the view
-	"consultFailureLine":  true, // fixed codes and an interceptor rule id
-	"editFailureText":     true, // exec's typed name and exit code, else the view
-	"gitRefreshFailure":   true, // #857's git problem headline, never git's text
-	"indexFailureText":    true, // the policy sentence, else the view
-	"indexSummaryWarning": true, // the policy sentence, else the view
-	"retrievalCloseLine":  true, // causeOr
-	"refusalText":         true, // chain outcome entries, the view, or fixed text
-	"lookupOutcome":       true, // #857: classifyLookup's bounded kind and status
-	"consentLead":         true, // the typed command name
-	"fatalText":           true, // main's final line: its own lines are checked here
+	"failureText":         {0}, // turnLine.failureText: the line's lead and the view
+	"consultFailureLine":  {0}, // fixed codes and an interceptor rule id
+	"editFailureText":     {0}, // exec's typed name and exit code, else the view
+	"gitRefreshFailure":   {0}, // #857's git problem headline, never git's text
+	"indexFailureText":    {2}, // the policy sentence, else the view
+	"indexSummaryWarning": {1}, // the policy sentence, else the view
+	"retrievalCloseLine":  {0}, // causeOr
+	"refusalText":         {5}, // chain outcome entries, the view, or fixed text
+	"lookupOutcome":       {2}, // #857: classifyLookup's bounded kind and status
+	"consentLead":         {0}, // the typed command name
+	"fatalText":           {0}, // main's final line: its own lines are checked here
 }
 
 // protectedViewFuncs may use runFailureMessage: describeFailure calls it only
@@ -180,7 +192,7 @@ var errorTextMethods = map[string]bool{"Error": true, "Unwrap": true}
 // human line. executeIndex's say takes the human line and the auto-index's
 // model text in one call; the model text is built before the call, so the
 // human argument stays guarded and no marker covers it.
-var humanSinkNames = map[string]bool{"writeRunLine": true, "golemLine": true, "notice": true, "warn": true, "emit": true, "say": true}
+var humanSinkNames = map[string]bool{"writeRunLine": true, "golemLine": true, "notice": true, "warn": true, "emit": true, "notify": true, "say": true}
 
 var (
 	errNamePattern   = regexp.MustCompile(`^(err|.*Err|.*err)$`)
@@ -197,6 +209,7 @@ var (
 type humanMarker struct {
 	kind string
 	used bool
+	call token.Pos // the one call it exempts
 	pos  token.Position
 }
 
@@ -293,13 +306,20 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 	}
 
 	seen := map[token.Pos]bool{}
-	flag := func(at ast.Node, what string, line int) {
+	// flag reports at, found in the call starting at call on line, unless a
+	// marker exempts that call. A marker exempts the first call it is used
+	// for; a second call on its line is a finding.
+	flag := func(at ast.Node, what string, line int, call token.Pos) {
 		if seen[at.Pos()] {
 			return
 		}
 		seen[at.Pos()] = true
 		if m := markerFor(line); m != nil {
-			m.used = true
+			if !m.used || m.call == call {
+				m.used, m.call = true, call
+				return
+			}
+			findings = append(findings, fset.Position(at.Pos()).String()+": "+what+"; its marker at "+m.pos.String()+" covers more than one call")
 			return
 		}
 		findings = append(findings, fset.Position(at.Pos()).String()+": "+what)
@@ -309,52 +329,86 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 		if fd, ok := d.(*ast.FuncDecl); ok {
 			fn = fd.Name.Name
 		}
-		ast.Inspect(d, func(n ast.Node) bool {
+		// stack is the walk's open ancestors. callOf names the call a finding
+		// at n belongs to, for a marker's one call: the outermost call around
+		// n since the nearest function literal, or n itself.
+		var stack []ast.Node
+		callOf := func(n ast.Node) token.Pos {
+			pos := n.Pos()
+			for i := len(stack) - 1; i >= 0; i-- {
+				switch s := stack[i].(type) {
+				case *ast.FuncLit:
+					return pos
+				case *ast.CallExpr:
+					pos = s.Pos()
+				}
+			}
+			return pos
+		}
+		visitDecl := func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.FuncDecl:
 				// The declaration is not a use; its body is the machine text.
 				return x.Name.Name != "runFailureMessage" || x.Recv != nil
 			case *ast.Ident:
 				if x.Name == "runFailureMessage" && !protectedViewFuncs[fn] {
-					flag(x, "runFailureMessage is the raw error text; only a machine writer may use it", fset.Position(x.Pos()).Line)
+					flag(x, "runFailureMessage is the raw error text; only a machine writer may use it", fset.Position(x.Pos()).Line, callOf(x))
 				}
 			case *ast.CallExpr:
-				line := fset.Position(x.Pos()).Line
-				for _, a := range textArgs(x) {
-					ast.Inspect(a, func(n ast.Node) bool {
-						switch y := n.(type) {
-						case *ast.FuncLit:
+				line, call := fset.Position(x.Pos()).Line, callOf(x)
+				var visit func(n ast.Node) bool
+				visit = func(n ast.Node) bool {
+					switch y := n.(type) {
+					case *ast.FuncLit:
+						return false
+					case *ast.CallExpr:
+						if pkg, sel := qualified(y.Fun); pkg == "errors" && errorsBoolFuncs[sel] {
 							return false
-						case *ast.CallExpr:
-							if pkg, sel := qualified(y.Fun); pkg == "errors" && errorsBoolFuncs[sel] {
-								return false
-							}
-							if safePresenters[calleeName(y.Fun)] {
-								return false
-							}
-							if s, ok := y.Fun.(*ast.SelectorExpr); ok && errorTextMethods[s.Sel.Name] && len(y.Args) == 0 {
-								flag(y, exprText(fset, src, y)+" reaches a human writer", line)
-								return false
-							}
-						case *ast.Ident:
-							if errNamePattern.MatchString(y.Name) && !notErrorIdents[y.Name] {
-								flag(y, y.Name+" reaches a human writer", line)
-							}
-						case *ast.SelectorExpr:
-							if errNamePattern.MatchString(y.Sel.Name) && !notErrorIdents[y.Sel.Name] {
-								flag(y, exprText(fset, src, y)+" reaches a human writer", line)
-								return false
-							}
-							// A typed field or method of a named value (pe.Path,
-							// exited.ExitCode(), err.human()) is a fact golem
-							// matched (§5 rule 2); only its Error text is not.
-							_, named := y.X.(*ast.Ident)
-							return !named
 						}
-						return true
-					})
+						if errArgs, ok := safePresenters[calleeName(y.Fun)]; ok {
+							for i, a := range y.Args {
+								if !slices.Contains(errArgs, i) {
+									ast.Inspect(a, visit)
+								}
+							}
+							return false
+						}
+						if s, ok := y.Fun.(*ast.SelectorExpr); ok && errorTextMethods[s.Sel.Name] && len(y.Args) == 0 {
+							flag(y, exprText(fset, src, y)+" reaches a human writer", line, call)
+							return false
+						}
+					case *ast.Ident:
+						if errNamePattern.MatchString(y.Name) && !notErrorIdents[y.Name] {
+							flag(y, y.Name+" reaches a human writer", line, call)
+						}
+					case *ast.SelectorExpr:
+						if errNamePattern.MatchString(y.Sel.Name) && !notErrorIdents[y.Sel.Name] {
+							flag(y, exprText(fset, src, y)+" reaches a human writer", line, call)
+							return false
+						}
+						// A typed field or method of a named value (pe.Path,
+						// exited.ExitCode(), err.human()) is a fact golem
+						// matched (§5 rule 2); only its Error text is not.
+						_, named := y.X.(*ast.Ident)
+						return !named
+					}
+					return true
+				}
+				for _, a := range textArgs(x) {
+					ast.Inspect(a, visit)
 				}
 			}
+			return true
+		}
+		ast.Inspect(d, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return false
+			}
+			if !visitDecl(n) {
+				return false
+			}
+			stack = append(stack, n)
 			return true
 		})
 	}

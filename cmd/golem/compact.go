@@ -61,7 +61,7 @@ func handleCompact(ctx context.Context, out io.Writer, sess *replSession, fields
 	_, _ = fmt.Fprintf(out, "compact: history token estimate %d -> %d (%s)\n", report.TokensBefore, report.TokensAfter, state)
 	if report.Changed {
 		if _, err := sess.session.switchTo(ctx, sess.session.id); err != nil {
-			_, _ = fmt.Fprintln(out, turnSessionRefreshLine.text(err))
+			_, _ = fmt.Fprintln(out, turnSessionRefreshLine.failureText(err))
 		}
 	}
 }
