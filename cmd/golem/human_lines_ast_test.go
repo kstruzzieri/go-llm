@@ -122,7 +122,9 @@ func TestHumanLineGuardSelfCheck(t *testing.T) {
 		{"presenter's error argument is not text", `fmt.Fprintln(w, withCause("lead", err), indexFailureText(true, "lead", err, "fallback"))`, nil},
 		{"notify sink", `notify("note: " + err.Error())`, []string{"err.Error()"}},
 		{"marker covers two calls on its line", `fmt.Fprintln(w, err); fmt.Fprintln(w, closeErr) //golem:machine-line one`, []string{"covers more than one call"}},
-		{"marker covers one call's two arguments", `fmt.Fprintln(w, err, closeErr) //golem:machine-line one`, nil},
+		{"marker covers one call's two arguments", `fmt.Fprintln(w, err, closeErr) //golem:machine-line one`, []string{"covers more than one finding"}},
+		{"marker covers two guarded uses in one helper call", `x := helper(runFailureMessage("", err), runFailureMessage("", closeErr)) //golem:machine-line one`, []string{"covers more than one finding"}},
+		{"marker covers a finding inside another", `x := golemLine(runFailureMessage("", err)) //golem:machine-line one`, nil},
 		{"marker covers two sibling sinks in one expression", `x := strings.Join(golemLine(err.Error()), golemLine(closeErr.Error())) //golem:machine-line one`, []string{"closeErr.Error() reaches a human writer; its marker at case.go:10:"}},
 		{"marker above two sibling sinks in one expression", "//golem:machine-line one\nx := strings.Join(golemLine(err.Error()), golemLine(closeErr.Error()))", []string{"closeErr.Error() reaches a human writer; its marker at case.go:10:"}},
 		{"marker on a line with a second, clean sink", `x := golemLine(err.Error()) + golemLine("ok") //golem:machine-line one`, []string{"covers more than one sink call"}},
@@ -219,8 +221,9 @@ var (
 type humanMarker struct {
 	kind  string
 	used  bool
-	multi bool     // a second call was already reported
-	call  ast.Node // the one call it exempts
+	multi bool       // a second call was already reported
+	call  ast.Node   // the one call it exempts
+	found []ast.Node // the findings it exempts
 	pos   token.Position
 }
 
@@ -329,6 +332,7 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 		if m := markerFor(line); m != nil {
 			if !m.used || m.call == call {
 				m.used, m.call = true, call
+				m.found = append(m.found, at)
 				return
 			}
 			m.multi = true
@@ -380,7 +384,13 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 				return x.Name.Name != "runFailureMessage" || x.Recv != nil
 			case *ast.Ident:
 				if x.Name == "runFailureMessage" && !protectedViewFuncs[fn] {
-					flag(x, "runFailureMessage is the raw error text; only a machine writer may use it", fset.Position(x.Pos()).Line, callOf(x))
+					// A call's finding spans the call: what it is given is
+					// part of that one use.
+					var at ast.Node = x
+					if c, ok := stack[len(stack)-1].(*ast.CallExpr); ok && c.Fun == x {
+						at = c
+					}
+					flag(at, "runFailureMessage is the raw error text; only a machine writer may use it", fset.Position(x.Pos()).Line, callOf(x))
 				}
 			case *ast.CallExpr:
 				line, call := fset.Position(x.Pos()).Line, callOf(x)
@@ -466,6 +476,21 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 		}
 		if n > 1 && !m.multi {
 			findings = append(findings, m.pos.String()+": "+m.kind+" marker covers more than one sink call; mark each call on its own line")
+			continue
+		}
+		// A marker excuses one site: a finding inside another it exempts is
+		// part of that use, but a second root, even in the same call, is a
+		// use nobody reviewed.
+		roots := 0
+		for _, a := range m.found {
+			if !slices.ContainsFunc(m.found, func(b ast.Node) bool {
+				return b != a && a.Pos() >= b.Pos() && a.End() <= b.End()
+			}) {
+				roots++
+			}
+		}
+		if roots > 1 && !m.multi {
+			findings = append(findings, m.pos.String()+": "+m.kind+" marker covers more than one finding; mark each on its own line")
 			continue
 		}
 		used[m.kind]++
