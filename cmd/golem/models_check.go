@@ -61,7 +61,7 @@ func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []s
 		RuntimeDigests: runtimeDigests(c.cfg, name, models, c.listings[name]),
 	})
 	if err != nil {
-		return reportCheckError(ctx, errOut, name, err)
+		return reportCheckError(ctx, errOut, name, models, err)
 	}
 	if err := printCheckPlan(errOut, plan); err != nil {
 		return fmt.Errorf("write check plan for provider %s: %w", quotedField(name), err)
@@ -78,7 +78,7 @@ func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []s
 		},
 	})
 	if err != nil {
-		return reportCheckError(ctx, errOut, name, err)
+		return reportCheckError(ctx, errOut, name, models, err)
 	}
 	for _, it := range plan.Items {
 		if !reported[it.Model] {
@@ -117,10 +117,16 @@ func runtimeDigests(cfg *config.Config, providerName string, models []string, li
 	return digests
 }
 
+// maxCheckBatch is configio's ceiling on distinct models in one check plan;
+// configio does not export it, so TestCheckBatchCeiling pins this copy to
+// PlanCheck's boundary (25 plans, 26 refuses).
+const maxCheckBatch = 25
+
 // reportCheckError prints why provider name was not checked and returns nil,
 // or returns ctx's error once the caller cancelled. The error is quoted and
-// cleaned: it can name config values.
-func reportCheckError(ctx context.Context, errOut io.Writer, name string, err error) error {
+// cleaned: it can name config values. models is what the check was asked to
+// plan: a refused batch counts its distinct IDs as PlanCheck does.
+func reportCheckError(ctx context.Context, errOut io.Writer, name string, models []string, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -130,7 +136,9 @@ func reportCheckError(ctx context.Context, errOut io.Writer, name string, err er
 	head := "check: provider " + quotedField(name) + " not checked"
 	switch {
 	case code == configio.CodeBatchTooLarge:
-		_, _ = fmt.Fprintf(errOut, "%s (%s): %s; keep fewer of its models in the agent chain\n", head, code, describeFailure(err).line("too many models for one check"))
+		distinct := len(slices.Compact(slices.Sorted(slices.Values(models))))
+		_, _ = fmt.Fprintf(errOut, "%s (%s): %s; keep fewer of its models in the agent chain\n", head, code,
+			describeFailure(err).line(fmt.Sprintf("%d distinct models; one check takes at most %d", distinct, maxCheckBatch)))
 	case errors.Is(err, provider.ErrEvidenceUnreadable):
 		_, _ = fmt.Fprintf(errOut, "%s: %s\n", head, evidenceUnreadableReason)
 	case code != "":

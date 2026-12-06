@@ -850,7 +850,7 @@ func TestChangedErrorChains(t *testing.T) {
 			{"empty scope", parseErr("-scope="), fmt.Errorf("golem audit: -scope requires a non-empty value"), "-scope requires a non-empty value"},
 			{"empty source", parseErr("-agentflow-src="), fmt.Errorf("golem audit: -agentflow-src requires a non-empty value"), "-agentflow-src requires a non-empty value"},
 			{"agentflow env", parseErr("-agentflow-env", "NAME=x"), fmt.Errorf("golem audit: -agentflow-env: %w", envChild),
-				"an -agentflow-env entry is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"},
+				"-agentflow-env entry 1 is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"},
 			{"scope", parseErr("-scope", marks), fmt.Errorf("golem audit: invalid -scope %q (want all, workspace, memory, or proofs)", marks),
 				`invalid -scope "a` + "\u0301\u0302" + `\u0303" (want all, workspace, memory, or proofs)`},
 		} {

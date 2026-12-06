@@ -1527,7 +1527,7 @@ func TestTouchedWritersQuoteNamesOnce(t *testing.T) {
 	// The check error line names the provider once, cleaned; the error's own
 	// text is never shown (#917).
 	var out strings.Builder
-	if rerr := reportCheckError(t.Context(), &out, flood, errors.New(`server said "`+flood+`"`)); rerr != nil {
+	if rerr := reportCheckError(t.Context(), &out, flood, nil, errors.New(`server said "`+flood+`"`)); rerr != nil {
 		t.Fatal(rerr)
 	}
 	if want := `check: provider "` + clean + `" not checked: the check could not complete` + "\n"; out.String() != want {

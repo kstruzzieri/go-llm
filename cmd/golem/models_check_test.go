@@ -594,12 +594,35 @@ func over25() []string {
 	return models
 }
 
+// TestCheckBatchCeiling pins golem's copy of configio's batch ceiling to
+// PlanCheck's own boundary: the most models it plans is maxCheckBatch.
+func TestCheckBatchCeiling(t *testing.T) {
+	cfg := &config.Config{Providers: map[string]config.ProviderConfig{
+		"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+	}, Models: map[string]config.ModelConfig{}}
+	models := make([]string, maxCheckBatch+1)
+	for i := range models {
+		models[i] = fmt.Sprintf("m%02d", i)
+		cfg.Models["r"+models[i]] = config.ModelConfig{Name: models[i], Provider: "p", Type: "dense"}
+	}
+	plan := func(models []string) error {
+		_, err := configio.PlanCheck(t.Context(), "p", models, agent.ModelCallCapabilities(true), configio.CheckOptions{Config: cfg})
+		return err
+	}
+	if err := plan(models[:maxCheckBatch]); err != nil {
+		t.Fatalf("%d models: %v; want a plan", maxCheckBatch, err)
+	}
+	if code, _ := configio.CodeOf(plan(models)); code != configio.CodeBatchTooLarge {
+		t.Fatalf("%d models: code %q; want %q", len(models), code, configio.CodeBatchTooLarge)
+	}
+}
+
 // wantBatchRefused fails unless stderr gives golem's refusal with its code
 // and the bounded instruction, never configio's text (#917), and no plan,
 // and nothing was checked or written.
 func wantBatchRefused(t *testing.T, stderr string, rows int) {
 	t.Helper()
-	if !strings.Contains(stderr, "(batch_too_large): too many models for one check; keep fewer of its models in the agent chain\n") ||
+	if !strings.Contains(stderr, "(batch_too_large): 26 distinct models; one check takes at most 25; keep fewer of its models in the agent chain\n") ||
 		strings.Contains(stderr, "configio") || strings.Contains(stderr, "check plan") {
 		t.Fatalf("stderr does not refuse the batch:\n%s", stderr)
 	}
@@ -1143,7 +1166,7 @@ func TestModelsCheckAllBranches(t *testing.T) {
 		want string
 	}{
 		{"batch keeps its repair", plan(over25()),
-			head + " (batch_too_large): too many models for one check; keep fewer of its models in the agent chain\n"},
+			head + " (batch_too_large): 26 distinct models; one check takes at most 25; keep fewer of its models in the agent chain\n"},
 		{"known code", plan([]string{"m\x00" + hostileText}), head + " (invalid_argument): the check could not complete\n"},
 		{"known code beside an errno", fmt.Errorf("%w: %w", plan([]string{"m\x00" + hostileText}), &fs.PathError{Op: hostileText, Path: hostileText, Err: syscall.EACCES}),
 			head + " (invalid_argument): " + syscall.EACCES.Error() + "\n"},
@@ -1152,7 +1175,8 @@ func TestModelsCheckAllBranches(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out strings.Builder
-			if err := reportCheckError(t.Context(), &out, marks, tc.err); err != nil {
+			// A repeated entry is one model, as PlanCheck counts it.
+			if err := reportCheckError(t.Context(), &out, marks, append(over25(), "m00", "m25"), tc.err); err != nil {
 				t.Fatal(err)
 			}
 			if out.String() != tc.want {

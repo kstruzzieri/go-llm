@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -105,8 +106,12 @@ func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 	}
 	if err := agentflow.ValidateEnvNames(f.agentflowEnv); err != nil {
 		// AgentFlow's reason is its own text: the sentence names all three of
-		// its refusals (a value, a runner-owned name, a control name).
-		return auditFlags{}, auditFlagFailure("an -agentflow-env entry is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names",
+		// its refusals (a value, a runner-owned name, a control name) and the
+		// refused entry's one-based position, never its value. AgentFlow
+		// checks each name alone, in order, so the first name it refuses
+		// alone is the one it refused.
+		pos := 1 + slices.IndexFunc(f.agentflowEnv, func(name string) bool { return agentflow.ValidateEnvNames([]string{name}) != nil })
+		return auditFlags{}, auditFlagFailure(fmt.Sprintf("-agentflow-env entry %d is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names", pos),
 			"golem audit: -agentflow-env: %w", err)
 	}
 	switch f.scope {
