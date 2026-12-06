@@ -887,9 +887,9 @@ func TestChangedErrorChains(t *testing.T) {
 		const marks = "a\u0301\u0302\u0303"
 		parseErr := func(args ...string) error {
 			_, err := parseAuditFlags(args, io.Discard)
-			var typed *auditFlagError
-			var wrapping *auditFlagWrapError
-			if !(errors.As(err, &typed) && err == error(typed)) && !(errors.As(err, &wrapping) && err == error(wrapping)) {
+			switch err.(type) {
+			case *auditFlagError, *auditFlagWrapError:
+			default:
 				t.Fatalf("parseAuditFlags(%q) = %T %v, want a golem audit flag type", args, err, err)
 			}
 			return err
