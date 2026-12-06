@@ -39,7 +39,8 @@ import (
 // and describeFailure for a protected run (protectedViewFuncs).
 //
 // An exception is per call, by a comment on the sink call's line or alone on
-// the line above it; a marker whose line holds two flagged calls fails:
+// the line above it. A marker binds to exactly one sink call: a marked line
+// or call that holds a second sink call, beside it or nested in it, fails:
 //
 //	//golem:machine-line <reason>    a machine or model-facing writer
 //	//golem:pending-917 B|C <reason> a site PR B or PR C fixes (and unmarks)
@@ -122,6 +123,11 @@ func TestHumanLineGuardSelfCheck(t *testing.T) {
 		{"notify sink", `notify("note: " + err.Error())`, []string{"err.Error()"}},
 		{"marker covers two calls on its line", `fmt.Fprintln(w, err); fmt.Fprintln(w, closeErr) //golem:machine-line one`, []string{"covers more than one call"}},
 		{"marker covers one call's two arguments", `fmt.Fprintln(w, err, closeErr) //golem:machine-line one`, nil},
+		{"marker covers two sibling sinks in one expression", `x := strings.Join(golemLine(err.Error()), golemLine(closeErr.Error())) //golem:machine-line one`, []string{"closeErr.Error() reaches a human writer; its marker at case.go:10:"}},
+		{"marker above two sibling sinks in one expression", "//golem:machine-line one\nx := strings.Join(golemLine(err.Error()), golemLine(closeErr.Error()))", []string{"closeErr.Error() reaches a human writer; its marker at case.go:10:"}},
+		{"marker on a line with a second, clean sink", `x := golemLine(err.Error()) + golemLine("ok") //golem:machine-line one`, []string{"covers more than one sink call"}},
+		{"marker on nested sinks", `fmt.Fprintln(w, golemLine(err.Error())) //golem:machine-line one`, []string{"covers more than one sink call"}},
+		{"marker on a call whose nested sink is on the next line", "//golem:machine-line one\nfmt.Fprintln(w,\n\tgolemLine(err.Error()))", []string{"covers more than one sink call"}},
 		{"Unwrap", `fmt.Fprintln(w, err.Unwrap())`, []string{"err.Unwrap()"}},
 		{"error passed to an unreviewed helper", `fmt.Fprintln(w, render(err))`, []string{"err"}},
 		{"stderr in an argument", `fmt.Fprintln(w, name(os.Stderr), name(stderr))`, nil},
@@ -211,10 +217,11 @@ var (
 )
 
 type humanMarker struct {
-	kind string
-	used bool
-	call token.Pos // the one call it exempts
-	pos  token.Position
+	kind  string
+	used  bool
+	multi bool     // a second call was already reported
+	call  ast.Node // the one call it exempts
+	pos   token.Position
 }
 
 // humanLineFindings is one file's findings and the exceptions it used, by
@@ -310,10 +317,11 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 	}
 
 	seen := map[token.Pos]bool{}
-	// flag reports at, found in the call starting at call on line, unless a
-	// marker exempts that call. A marker exempts the first call it is used
-	// for; a second call on its line is a finding.
-	flag := func(at ast.Node, what string, line int, call token.Pos) {
+	var sinks []*ast.CallExpr // every human sink call, for a marker's count
+	// flag reports at, found in call on line, unless a marker exempts that
+	// call. A marker exempts the first call it is used for; a second call on
+	// its line is a finding.
+	flag := func(at ast.Node, what string, line int, call ast.Node) {
 		if seen[at.Pos()] {
 			return
 		}
@@ -323,6 +331,7 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 				m.used, m.call = true, call
 				return
 			}
+			m.multi = true
 			findings = append(findings, fset.Position(at.Pos()).String()+": "+what+"; its marker at "+m.pos.String()+" covers more than one call")
 			return
 		}
@@ -333,21 +342,36 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 		if fd, ok := d.(*ast.FuncDecl); ok {
 			fn = fd.Name.Name
 		}
-		// stack is the walk's open ancestors. callOf names the call a finding
-		// at n belongs to, for a marker's one call: the outermost call around
-		// n since the nearest function literal, or n itself.
+		// stack is the walk's open ancestors. callOf names the one call a
+		// finding at n belongs to, for a marker: since the nearest function
+		// literal, the outermost human sink around n (a nested sink's
+		// findings are its outer sink's), else n when it is a sink, else the
+		// outermost call around n, else n. Sibling sinks are separate calls.
 		var stack []ast.Node
-		callOf := func(n ast.Node) token.Pos {
-			pos := n.Pos()
+		callOf := func(n ast.Node) ast.Node {
+			var sink, outer ast.Node
+		walk:
 			for i := len(stack) - 1; i >= 0; i-- {
 				switch s := stack[i].(type) {
 				case *ast.FuncLit:
-					return pos
+					break walk
 				case *ast.CallExpr:
-					pos = s.Pos()
+					outer = s
+					if textArgs(s) != nil {
+						sink = s
+					}
 				}
 			}
-			return pos
+			if c, ok := n.(*ast.CallExpr); ok && sink == nil && textArgs(c) != nil {
+				sink = c
+			}
+			switch {
+			case sink != nil:
+				return sink
+			case outer != nil:
+				return outer
+			}
+			return n
 		}
 		visitDecl := func(n ast.Node) bool {
 			switch x := n.(type) {
@@ -360,6 +384,9 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 				}
 			case *ast.CallExpr:
 				line, call := fset.Position(x.Pos()).Line, callOf(x)
+				if textArgs(x) != nil {
+					sinks = append(sinks, x)
+				}
 				var visit func(n ast.Node) bool
 				visit = func(n ast.Node) bool {
 					switch y := n.(type) {
@@ -427,6 +454,18 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 		m := markers[l]
 		if !m.used {
 			findings = append(findings, m.pos.String()+": "+m.kind+" marker exempts nothing; remove it")
+			continue
+		}
+		// A marker names one sink call: its line, and the call it exempts,
+		// hold no second one, nested or beside it, flagged or not.
+		n := 0
+		for _, c := range sinks {
+			if markerFor(fset.Position(c.Pos()).Line) == m || (c.Pos() >= m.call.Pos() && c.End() <= m.call.End()) {
+				n++
+			}
+		}
+		if n > 1 && !m.multi {
+			findings = append(findings, m.pos.String()+": "+m.kind+" marker covers more than one sink call; mark each call on its own line")
 			continue
 		}
 		used[m.kind]++
