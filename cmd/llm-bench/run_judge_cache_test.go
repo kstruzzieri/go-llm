@@ -278,10 +278,13 @@ func TestRunJudgeCacheOpensTheTargetTheGuardChecked(t *testing.T) {
 }
 
 // TestMainResolvesRunJudgeCacheOnce pins the run's one resolution (D14) in
-// main.go's direct calls: one resolveRunJudgeCache (the run), one
-// openJudgeCache (-calibrate's unguarded open), and no direct use of the
-// target-level helpers, so the run cannot open its cache from the raw input.
-// Mutation: a second openJudgeCache call in main.
+// main.go's calls, every function in the file included: one
+// resolveRunJudgeCache (the run), one openJudgeCache (-calibrate's unguarded
+// open), no direct use of the target-level helpers, and no
+// sqlitedsn.ResolveTarget, so the run cannot open its cache from the raw
+// input. Calls are counted by name, qualified ("pkg.Func") or not.
+// Mutations: a second openJudgeCache call in main; a sqlitedsn.ResolveTarget
+// call in refuseReportCacheAlias.
 func TestMainResolvesRunJudgeCacheOnce(t *testing.T) {
 	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
 	if err != nil {
@@ -290,13 +293,18 @@ func TestMainResolvesRunJudgeCacheOnce(t *testing.T) {
 	got := map[string]int{}
 	ast.Inspect(f, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok {
-			if id, ok := call.Fun.(*ast.Ident); ok {
-				got[id.Name]++
+			switch fun := call.Fun.(type) {
+			case *ast.Ident:
+				got[fun.Name]++
+			case *ast.SelectorExpr:
+				if pkg, ok := fun.X.(*ast.Ident); ok {
+					got[pkg.Name+"."+fun.Sel.Name]++
+				}
 			}
 		}
 		return true
 	})
-	want := map[string]int{"resolveRunJudgeCache": 1, "openJudgeCache": 1, "resolveJudgeCacheTarget": 0, "openJudgeCacheTarget": 0}
+	want := map[string]int{"resolveRunJudgeCache": 1, "openJudgeCache": 1, "resolveJudgeCacheTarget": 0, "openJudgeCacheTarget": 0, "sqlitedsn.ResolveTarget": 0}
 	for _, name := range slices.Sorted(maps.Keys(want)) {
 		if got[name] != want[name] {
 			t.Errorf("main.go calls %s %d time(s), want %d", name, got[name], want[name])

@@ -30,45 +30,19 @@ import (
 // there only statistically.
 func TestStoreOpenersUseSharedHelpers(t *testing.T) {
 	root := moduleRoot(t)
-	self, err := filepath.Abs(".")
-	if err != nil {
-		t.Fatal(err)
-	}
 	var hits []string
 	scanned := map[string]bool{} // files calling sqlitedsn.EnableWAL, by root-relative path
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	for _, rel := range moduleGoFiles(t, root) {
+		src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 		if err != nil {
-			return err
+			t.Fatal(err)
 		}
-		if d.IsDir() {
-			if path == root {
-				return nil
-			}
-			name := d.Name()
-			if path == self || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" || name == "docs" || name == "vendor" || isFile(filepath.Join(path, "go.mod")) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		src, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(root, path)
-		rel = filepath.ToSlash(rel)
 		if bytes.Contains(src, []byte("sqlitedsn.EnableWAL(")) {
 			scanned[rel] = true
 		}
 		for _, h := range sqliteSetupHits(src) {
 			hits = append(hits, rel+":"+h)
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 	if len(hits) > 0 {
 		t.Errorf("raw SQLite setup outside internal/sqlitedsn (#619): switch to WAL with sqlitedsn.EnableWAL (a raw switch fails at once with SQLITE_BUSY when openers race), and build DSNs with sqlitedsn.ResolveTarget, or sqlitedsn.FileURL for a literal file name (hand-built file: URLs break on Windows):\n%s", strings.Join(hits, "\n"))
@@ -199,6 +173,46 @@ func isFile(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
+// moduleGoFiles returns every non-test .go file of the module outside this
+// package, root-relative and slash-separated, build-tagged files included.
+// It skips hidden and "_" directories, testdata, docs, vendor and nested
+// modules.
+func moduleGoFiles(t *testing.T, root string) []string {
+	t.Helper()
+	self, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if path == root {
+				return nil
+			}
+			name := d.Name()
+			if path == self || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" || name == "docs" || name == "vendor" || isFile(filepath.Join(path, "go.mod")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") {
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
 // TestHardenedOpenersResolveDiskPath: the openers that promise private
 // database files must take the file they prepare and chmod from
 // ResolveTarget, and confirm before switching to WAL that SQLite opened it
@@ -220,9 +234,17 @@ func isFile(path string) bool {
 // Resolution is counted, closures included: a function that owns it (a
 // resolution call in want) makes that call exactly once, and a function
 // that consumes a Target (none in want) makes none, so a second resolution
-// beside the first fails here. rag's and llm-bench's openers, which resolve
-// once and hand the Target to a consumer, are in the inventory for that
-// count. Named mutation: call ResolveTarget twice in transcript.Open.
+// beside the first fails here. rag's, memory's and llm-bench's resolvers and
+// the consumers they hand a Target to are in the inventory for that count;
+// a method is named "Recv.method", its receiver's type name, pointer or
+// value. A sweep of every non-test .go file outside this package holds the
+// inventory to the code: a function or method that calls ResolveTarget must
+// be an inventoried owner, one that names it otherwise (as a value) must be
+// inventoried, no package-level declaration may name it, every file imports
+// sqlitedsn under that name, and a function with a sqlitedsn.Target
+// parameter calls no resolution. Named mutations: call ResolveTarget twice
+// in transcript.Open; call it once more in judgeCacheRun.open, in
+// refuseReportCacheAlias, or in a new function.
 func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	root := moduleRoot(t)
 	resolveOpen := []string{"sqlitedsn.ResolveTarget", "sqlitedsn.CheckMainFile", "sqlitedsn.EnableWAL"}
@@ -230,12 +252,13 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	resolvers := append([]string{"sqlitedsn.ResolveTarget"}, reresolve...)
 	// resolution is every call that resolves an input: ResolveTarget, and
 	// the resolvers an opener is handed or calls in its place.
-	resolution := []string{"sqlitedsn.ResolveTarget", "resolve", "resolveJudgeCacheTarget"}
-	for _, opener := range []struct {
+	resolution := []string{"sqlitedsn.ResolveTarget", "resolve", "resolveJudgeCacheTarget", "diskPath"}
+	type opener struct {
 		file, function string
 		want           []string // calls it makes outside closures, in source order
 		forbid         []string // calls it must not make, closures included; "pkg." is every one of pkg's
-	}{
+	}
+	inventory := []opener{
 		// Its resolver argument is checked below.
 		{"cmd/golem/feedback.go", "openConfiguredFeedback", []string{"openConfiguredFeedbackWith"}, reresolve},
 		{"cmd/golem/feedback.go", "openConfiguredFeedbackWith", []string{"resolve"}, resolvers},
@@ -243,6 +266,9 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"cmd/golem/session.go", "openSession", resolveOpen, reresolve},
 		{"mcp/server.go", "openRetrievalFeedbackWeighter", resolveOpen, reresolve},
 		{"memory/open.go", "openHardenedDB", resolveOpen, reresolve},
+		// memory's own resolver, behind PrepareDBFile, SecureDBFiles and
+		// DefaultRecordKeyDir.
+		{"memory/open.go", "diskPath", []string{"sqlitedsn.ResolveTarget"}, reresolve},
 		{"provider/routing_feedback_sqlite.go", "OpenSQLiteFeedbackStore", resolveOpen, reresolve},
 		{"transcript/store.go", "Open", resolveOpen, reresolve},
 		// Golem -rag-db resolves once, inside the checked read-only opener,
@@ -255,33 +281,22 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"rag/sqlite_store.go", "openSQLiteStoreReadOnlyChecked", []string{"sqlitedsn.ResolveTarget", "check", "openReadOnlyTarget"}, reresolve},
 		{"rag/sqlite_store.go", "openReadWriteTarget", []string{"open", "sqlitedsn.CheckMainFile", "sqlitedsn.EnableWAL"}, resolvers},
 		{"rag/sqlite_store.go", "openReadOnlyTarget", []string{"open", "sqlitedsn.CheckMainFile"}, resolvers},
-		// llm-bench resolves -judge-cache once and opens that Target.
+		// llm-bench resolves -judge-cache once: the -report guard checks
+		// that Target and the run's open opens it.
 		{"cmd/llm-bench/judge_cache.go", "resolveJudgeCacheTarget", []string{"sqlitedsn.ResolveTarget"}, reresolve},
 		{"cmd/llm-bench/judge_cache.go", "resolveRunJudgeCache", []string{"resolveJudgeCacheTarget"}, resolvers},
 		{"cmd/llm-bench/judge_cache.go", "openJudgeCache", []string{"resolveJudgeCacheTarget"}, resolvers},
+		{"cmd/llm-bench/judge_cache.go", "judgeCacheRun.open", []string{"openJudgeCacheTarget"}, resolvers},
 		{"cmd/llm-bench/judge_cache.go", "openJudgeCacheTarget", []string{"sqlitedsn.CheckMainFile"}, resolvers},
-	} {
+		{"cmd/llm-bench/main.go", "refuseReportCacheAlias", []string{"pathsAlias"}, resolvers},
+	}
+	for _, opener := range inventory {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {
 			fset, body := openerBody(t, root, opener.file, opener.function)
 			// Every call of each name, "pkg.Func" or "Func", in source
 			// order: calls outside closures, for the order, and all of them,
 			// closures included, for what is counted and forbidden.
-			calls, all := map[string][]token.Pos{}, map[string][]token.Pos{}
-			inspect := func(m map[string][]token.Pos, closures bool) func(ast.Node) bool {
-				return func(node ast.Node) bool {
-					if _, ok := node.(*ast.FuncLit); ok && !closures {
-						return false
-					}
-					if call, ok := node.(*ast.CallExpr); ok {
-						if name := calleeName(call.Fun); name != "" {
-							m[name] = append(m[name], call.Pos())
-						}
-					}
-					return true
-				}
-			}
-			ast.Inspect(body, inspect(calls, false))
-			ast.Inspect(body, inspect(all, true))
+			calls, all := callsIn(body, false), callsIn(body, true)
 			for _, name := range resolution {
 				switch n := len(all[name]); {
 				case slices.Contains(opener.want, name) && n != 1:
@@ -328,10 +343,67 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 			t.Error("openConfiguredFeedback does not pass sqlitedsn.ResolveTarget as openConfiguredFeedbackWith's resolver")
 		}
 	})
+	// The sweep: no resolution outside the inventory, and none in a
+	// function handed a Target.
+	t.Run("every ResolveTarget caller is inventoried and no Target consumer resolves", func(t *testing.T) {
+		inventoried, owners := map[string]bool{}, map[string]bool{}
+		for _, o := range inventory {
+			inventoried[o.file+"/"+o.function] = true
+			owners[o.file+"/"+o.function] = slices.Contains(o.want, "sqlitedsn.ResolveTarget")
+		}
+		consumerForbid := append(slices.Clone(resolution), reresolve...)
+		called := map[string]bool{} // functions the sweep saw call ResolveTarget
+		fset := token.NewFileSet()
+		for _, rel := range moduleGoFiles(t, root) {
+			f, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(rel)), nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, imp := range f.Imports {
+				if imp.Path.Value == `"github.com/kstruzzieri/go-llm/internal/sqlitedsn"` && imp.Name != nil && imp.Name.Name != "sqlitedsn" {
+					t.Errorf("%s imports sqlitedsn as %s; import it as sqlitedsn, the name this guard reads", rel, imp.Name.Name)
+				}
+			}
+			for _, decl := range f.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok {
+					if pos := firstMention(decl, "sqlitedsn.ResolveTarget"); pos.IsValid() {
+						t.Errorf("%s names sqlitedsn.ResolveTarget at package level, where no inventoried function holds it; resolve inside an inventoried owner", fset.Position(pos))
+					}
+					continue
+				}
+				if fn.Body == nil {
+					continue
+				}
+				key := rel + "/" + funcName(fn)
+				all := callsIn(fn.Body, true)
+				if pos := all["sqlitedsn.ResolveTarget"]; len(pos) > 0 {
+					called[key] = true
+					if !owners[key] {
+						t.Errorf("%s calls sqlitedsn.ResolveTarget at %s but is no inventoried owner; add it to the inventory, which holds each owner to one resolution", key, fset.Position(pos[0]))
+					}
+				} else if pos := firstMention(fn.Body, "sqlitedsn.ResolveTarget"); pos.IsValid() && !inventoried[key] {
+					t.Errorf("%s names sqlitedsn.ResolveTarget at %s but is not inventoried", key, fset.Position(pos))
+				}
+				if takesTarget(fn) {
+					for _, name := range consumerForbid {
+						if pos := all[name]; len(pos) > 0 {
+							t.Errorf("%s takes a sqlitedsn.Target but calls %s at %s; it acts on the Target it was given, so it resolves nothing", key, name, fset.Position(pos[0]))
+						}
+					}
+				}
+			}
+		}
+		for _, o := range inventory {
+			if key := o.file + "/" + o.function; owners[key] && !called[key] {
+				t.Errorf("the sweep saw no sqlitedsn.ResolveTarget call in inventoried owner %s; a skip rule may have swallowed its file", key)
+			}
+		}
+	})
 }
 
 // openerBody parses file, relative to the module root, and returns the body
-// of its top-level function named function.
+// of its top-level function or method named function (funcName).
 func openerBody(t *testing.T, root, file, function string) (*token.FileSet, *ast.BlockStmt) {
 	t.Helper()
 	fset := token.NewFileSet()
@@ -340,12 +412,79 @@ func openerBody(t *testing.T, root, file, function string) (*token.FileSet, *ast
 		t.Fatal(err)
 	}
 	for _, decl := range f.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == function {
+		if fn, ok := decl.(*ast.FuncDecl); ok && funcName(fn) == function {
 			return fset, fn.Body
 		}
 	}
 	t.Fatalf("hardened opener %s was not found; update the inventory if it moved", function)
 	return nil, nil
+}
+
+// funcName is fn's name as the inventory spells it: "Func" for a function,
+// "Recv.method" for a method, Recv being its receiver's type name, pointer
+// or value.
+func funcName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return fn.Name.Name
+	}
+	typ := fn.Recv.List[0].Type
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	switch g := typ.(type) { // a generic receiver, T[P] or T[P, Q]
+	case *ast.IndexExpr:
+		typ = g.X
+	case *ast.IndexListExpr:
+		typ = g.X
+	}
+	return calleeName(typ) + "." + fn.Name.Name
+}
+
+// callsIn is every call in node with a name (calleeName), by that name, in
+// source order, calls inside closures included or not.
+func callsIn(node ast.Node, closures bool) map[string][]token.Pos {
+	calls := map[string][]token.Pos{}
+	ast.Inspect(node, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok && !closures {
+			return false
+		}
+		if call, ok := n.(*ast.CallExpr); ok {
+			if name := calleeName(call.Fun); name != "" {
+				calls[name] = append(calls[name], call.Pos())
+			}
+		}
+		return true
+	})
+	return calls
+}
+
+// firstMention is the position of the first selector spelled name
+// ("pkg.Func", calleeName) in node, called or not, closures included;
+// token.NoPos when there is none.
+func firstMention(node ast.Node, name string) token.Pos {
+	pos := token.NoPos
+	ast.Inspect(node, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && calleeName(sel) == name {
+			pos = sel.Pos()
+		}
+		return !pos.IsValid()
+	})
+	return pos
+}
+
+// takesTarget reports whether a parameter of fn is a sqlitedsn.Target or a
+// pointer to one.
+func takesTarget(fn *ast.FuncDecl) bool {
+	for _, field := range fn.Type.Params.List {
+		typ := field.Type
+		if star, ok := typ.(*ast.StarExpr); ok {
+			typ = star.X
+		}
+		if calleeName(typ) == "sqlitedsn.Target" {
+			return true
+		}
+	}
+	return false
 }
 
 // calleeName is "pkg.Func" for a selector on an identifier, "Func" for an
