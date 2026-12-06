@@ -2059,7 +2059,7 @@ func TestInconclusiveCooldownClock(t *testing.T) {
 // listing chose, and never a count (#917 §7.2): the entry headline and repair,
 // the -v chain line, and main's fatal block.
 func TestRecommendationNamesSelector(t *testing.T) {
-	first, second := hostileText+"a", hostileText+"b"
+	first := hostileText + "a"
 	count := regexp.MustCompile(`\d+ models?\b`)
 	rf := copyFacts(t, true, false, false)
 	rec := func(cause outcomeCause, l lookupDetail) chainOutcome {
@@ -2106,7 +2106,7 @@ func TestRecommendationNamesSelector(t *testing.T) {
 	// second, which passes.
 	// mcConfig writes names with %q, so the real run's names hold the marker
 	// without the escape.
-	first, second = hostileMarker+"-a", hostileMarker+"-b"
+	first, second := hostileMarker+"-a", hostileMarker+"-b"
 	srv := newMCServer(t)
 	srv.ids = []string{first, second}
 	srv.reply = rejectChecks(first)
