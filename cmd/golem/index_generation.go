@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -142,9 +143,13 @@ func (e *indexRebuildError) Error() string {
 
 // humanFacts is the refusal with active's errno words only, then the facts
 // golem's own type below it vouches for (the unsupported-format refusal's
-// "rebuild as packed-f32-v1", never the stored format), then the -full repair.
+// "rebuild as packed-f32-v1", never the stored format), then the -full repair
+// once: a legacy refusal below it already names it.
 func (e *indexRebuildError) humanFacts() []string {
 	facts := append([]string{withErrno("the existing workspace index is invalid", e.active)}, firstHumanFacts(e.active)...)
+	if slices.Contains(facts, indexFullRepair) {
+		return facts
+	}
 	return append(facts, indexFullRepair)
 }
 

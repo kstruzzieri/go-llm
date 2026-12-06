@@ -816,6 +816,31 @@ func TestChangedErrorChains(t *testing.T) {
 				t.Error("the refusal must not match the cause it formats without wrapping")
 			}
 		})
+		// A legacy refusal below the rebuild refusal already names the
+		// repair: the line names it once.
+		for _, tc := range []struct{ name, fact string }{
+			{"invalid legacy active", "incomplete legacy index (database=true metadata=false)"},
+			{"legacy active with a write-ahead log", "the legacy index has an unapplied write-ahead log from an interrupted writer"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				baseDB := filepath.Join(t.TempDir(), "ws.db")
+				files := []string{baseDB}
+				if strings.Contains(tc.fact, "write-ahead") {
+					files = append(files, sidecarPath(baseDB), baseDB+"-wal")
+				}
+				for _, p := range files {
+					if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				built, err := build(baseDB, "workspace:legacy", false, nil)
+				if _, ok := err.(*indexRebuildError); !ok {
+					t.Fatalf("err = %T %v, want *indexRebuildError", err, err)
+				}
+				check(t, err, fmt.Sprintf(`golem: existing index is invalid (%v); run "golem index -full" to rebuild`, built.activeErr), nil,
+					"the existing workspace index is invalid; "+tc.fact+"; "+full)
+			})
+		}
 		t.Run("damaged pointer", func(t *testing.T) {
 			baseDB, workspaceID := mutateFixture(t)
 			if err := os.WriteFile(activePointerPath(baseDB), []byte("x"), 0o600); err != nil {
