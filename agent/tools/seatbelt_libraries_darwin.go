@@ -43,9 +43,11 @@ const (
 	// across the walk.
 	seatbeltLibraryMaxCommandBytes = 16 << 20
 	// seatbeltLibraryMaxNodes caps the route nodes (directories, links,
-	// leaves) the walk stamps across one call, each charged before it is
-	// stamped. It bounds memory: a route of a 1024-byte spelling and 40
-	// hops of 1024-byte targets can still stamp ~21k nodes.
+	// leaves) the walk observes across one call, on every route, found,
+	// missed or refused, each charged as its Lstat returns, before it is
+	// checked or stamped. It bounds work and memory: a route of a
+	// 1024-byte spelling and 40 hops of 1024-byte targets can still
+	// observe ~21k nodes.
 	seatbeltLibraryMaxNodes = 1 << 16
 )
 
@@ -225,21 +227,31 @@ type seatbeltLibraryFound struct {
 // component returns the walk's error (fs.ErrNotExist); a refusal, any other
 // error (a link target longer than seatbeltLibraryMaxPath among them), a
 // spelling longer than that or a leaf that is not a regular file returns an
-// error that is not. When nodes
-// is set, the route's nodes are charged to it before they are stamped:
-// errSeatbeltLibraryBudget if that would go negative.
+// error that is not. Each node the walk observes is charged to nodes as its
+// Lstat returns, before it is checked or kept, whether the route then finds
+// a file, misses or is refused: once none is left the walk stops with
+// errSeatbeltLibraryBudget, never read as a refusal.
 func seatbeltLibraryRouteTo(ctx context.Context, b seatbeltLibraryBlocked, spelled string, nodes *int) (seatbeltLibraryFound, error) {
 	if len(spelled) > seatbeltLibraryMaxPath {
 		return seatbeltLibraryFound{}, errSeatbeltWalkRefused
 	}
 	var seen []seatbeltWalkNode
+	spent := false
 	links, leaf, err := seatbeltWalkLinks(spelled, func(n seatbeltWalkNode) error {
+		if *nodes == 0 {
+			spent = true
+			return errSeatbeltLibraryBudget
+		}
+		*nodes--
 		if ctx.Err() != nil || b.refuses(n) {
 			return errSeatbeltWalkRefused
 		}
 		seen = append(seen, n)
 		return nil
 	})
+	if spent {
+		return seatbeltLibraryFound{}, errSeatbeltLibraryBudget
+	}
 	if err != nil {
 		return seatbeltLibraryFound{}, err
 	}
@@ -247,12 +259,6 @@ func seatbeltLibraryRouteTo(ctx context.Context, b seatbeltLibraryBlocked, spell
 	// takes a further component, ".", ".." or a trailing slash.
 	if !leaf.info.Mode().IsRegular() || seen[len(seen)-1].path != leaf.path {
 		return seatbeltLibraryFound{}, errSeatbeltWalkRefused
-	}
-	if nodes != nil {
-		if *nodes < len(seen) {
-			return seatbeltLibraryFound{}, errSeatbeltLibraryBudget
-		}
-		*nodes -= len(seen)
 	}
 	f := seatbeltLibraryFound{leaf: leaf}
 	j := 0 // seen holds the links in the order the walk returned them
@@ -300,7 +306,7 @@ type seatbeltLibraryWalk struct {
 	blocked  seatbeltLibraryBlocked
 	arch     machoArch
 	budget   int64
-	nodes    int // route nodes left to stamp
+	nodes    int // route nodes left to observe
 	images   int
 	attempts int
 	exeDir   string
@@ -670,7 +676,9 @@ func (w *seatbeltLibraryWalk) record(r seatbeltLibraryRoute) error {
 // unchanged rebuilds the blocked set from l's scope (so a retargeted
 // exclusion is seen) and walks every route again, checking ctx at every
 // lookup: each must observe the same nodes in the same order with the same
-// stamps and end on the same leaf. No routes: nothing to check.
+// stamps and end on the same leaf, so a route's re-walk is charged the
+// nodes it recorded, its leaf included, and stops past them. No routes:
+// nothing to check.
 func (l seatbeltLibraries) unchanged(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
@@ -683,7 +691,8 @@ func (l seatbeltLibraries) unchanged(ctx context.Context) bool {
 		return false
 	}
 	for _, r := range l.routes {
-		f, err := seatbeltLibraryRouteTo(ctx, b, r.spelled, nil)
+		left := len(r.nodes) + 1
+		f, err := seatbeltLibraryRouteTo(ctx, b, r.spelled, &left)
 		if err != nil || !slices.Equal(f.nodes, r.nodes) || seatbeltStampOf(f.leaf.path, f.leaf.info, "") != r.leaf {
 			return false
 		}

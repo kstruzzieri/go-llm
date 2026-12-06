@@ -1131,14 +1131,20 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 			}
 		})
 	}
+	// Each miss stops at a top-level folder that does not exist, so it
+	// observes one route node (the root) and the attempts, not the route
+	// nodes, are the bound these rows reach.
 	for _, n := range []int{8192, 8193} {
 		t.Run(fmt.Sprintf("%d attempts", n), func(t *testing.T) {
 			f := newLibFix(t)
 			ctl := f.dylib(f.at("lib/libctl.dylib"))
-			libMust(t, os.MkdirAll(f.at("miss"), 0o755), "make the miss folder")
+			miss := "/.go-llm-923-absent-" + filepath.Base(f.tree)
+			if _, err := os.Lstat(miss); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal("the top-level miss folder exists")
+			}
 			var rpaths []string
 			for i := range 64 {
-				rpaths = append(rpaths, f.tree+fmt.Sprintf("/miss/r%02d", i))
+				rpaths = append(rpaths, miss+fmt.Sprintf("/r%02d", i))
 			}
 			loads := []string{ctl, ctl} // a grant, then a duplicate
 			left := n - len(loads)
@@ -1146,7 +1152,7 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 				loads = append(loads, "@rpath/m.dylib")
 			}
 			for i := range left {
-				loads = append(loads, f.tree+fmt.Sprintf("/miss/a%02d.dylib", i))
+				loads = append(loads, miss+fmt.Sprintf("/a%02d.dylib", i))
 			}
 			got, _ := runLibs(t, ctx, f.scope(f.exe(f.at("bin/prog"), rpaths, loads...)), nil)
 			if n == 8192 {
@@ -1266,6 +1272,56 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 			}
 			if n == 1<<16 {
 				f.expect(got, []string{ctl, p}, nil)
+			} else {
+				libEmpty(t, got)
+			}
+		})
+	}
+	// A route that grants nothing is charged for every node it observes
+	// all the same. After the control's grant, routes padded with "x/../"
+	// alternately end at a missing file (a miss: every node before the
+	// leaf) and at a folder named as a library (a refusal: every node, the
+	// folder included); they reach the bound with no other found route.
+	for _, n := range []int{1 << 16, 1<<16 + 1} {
+		t.Run(fmt.Sprintf("%d route nodes, past the control on routes that grant nothing", n), func(t *testing.T) {
+			f := newLibFix(t)
+			ctl := f.dylib(f.at("lib/libctl.dylib"))
+			libMust(t, os.Mkdir(f.at("x"), 0o755), "make the padding folder")
+			exe := f.at("bin/prog")
+			ends := [...]string{"lib/gone.dylib", "lib"}
+			left := n - libNodes(exe) - libNodes(ctl)
+			base, maxK := libNodes(f.tree+"/lib"), (1024-len(f.tree)-1-len(ends[0]))/5
+			count := (left + base + maxK - 1) / (base + maxK)
+			extra := left - count*base
+			if extra < 0 || extra > count*maxK {
+				t.Fatalf("cannot pad to %d nodes", n)
+			}
+			loads := []string{ctl}
+			for i := range count {
+				k := extra / count
+				if i < extra%count {
+					k++
+				}
+				loads = append(loads, f.tree+"/"+strings.Repeat("x/../", k)+ends[i%2])
+			}
+			s := f.scope(f.exe(exe, nil, loads...))
+			observed := 0
+			lstat := seatbeltLstat
+			t.Cleanup(func() { seatbeltLstat = lstat })
+			seatbeltLstat = func(p string) (os.FileInfo, error) {
+				fi, err := lstat(p)
+				if err == nil {
+					observed++
+				}
+				return fi, err
+			}
+			got, _ := runLibs(t, ctx, s, nil)
+			if observed != n {
+				t.Fatalf("the walk observed %d nodes; want %d", observed, n)
+			}
+			// containment: PATH-SEATBELT-LIBRARY-SCOPE
+			if n == 1<<16 {
+				f.expect(got, []string{ctl}, nil)
 			} else {
 				libEmpty(t, got)
 			}
@@ -1548,6 +1604,37 @@ func TestSeatbeltLibrariesUnchanged(t *testing.T) {
 				t.Errorf("unchanged = %v; want %v", ok, c.want)
 			}
 		})
+	}
+}
+
+// TestSeatbeltLibrariesUnchangedStopsAtRecordedNodes: unchanged walks a
+// route again no further than the nodes the walk recorded for it, so a link
+// retargeted through a long detour to the same library costs no more
+// lookups than the routes took when they were granted.
+func TestSeatbeltLibrariesUnchangedStopsAtRecordedNodes(t *testing.T) {
+	ctx := context.Background()
+	f := newLibFix(t)
+	h := f.homebrew()
+	got, _ := runLibs(t, ctx, f.scope(h.exe), nil)
+	f.expect(got, []string{h.rl, h.jq}, []string{h.opt, h.rlLink, h.jqLink})
+	recorded := 0
+	for _, r := range got.routes {
+		recorded += len(r.nodes) + 1
+	}
+	libMust(t, os.Mkdir(f.at("opt/x"), 0o755), "make the detour folder")
+	libReplaceLink(t, h.opt, strings.Repeat("x/../", 150)+"../Cellar/rl/8.3")
+	observed := 0
+	lstat := seatbeltLstat
+	t.Cleanup(func() { seatbeltLstat = lstat })
+	seatbeltLstat = func(p string) (os.FileInfo, error) {
+		observed++
+		return lstat(p)
+	}
+	if got.unchanged(ctx) {
+		t.Error("unchanged after a link on a route was retargeted")
+	}
+	if observed > recorded {
+		t.Errorf("the re-walk looked up %d nodes; the routes recorded %d", observed, recorded)
 	}
 }
 
