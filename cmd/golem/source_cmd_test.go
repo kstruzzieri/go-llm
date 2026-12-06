@@ -1183,8 +1183,9 @@ func TestSourceListLastErrorFixed(t *testing.T) {
 }
 
 // A reindex that rag refuses for a reason it words in untyped text (a link in
-// the file's path, content that is not UTF-8, a file over the size limit)
-// prints the one requirement golem's own check finds the file breaking, never
+// the file's path, a path that is no longer a regular file, content that is
+// not UTF-8, a file over the size limit) prints the one requirement golem's
+// own check finds the file breaking, never
 // rag's text, which names the file; a refusal golem cannot classify gets the
 // fallback and no advice (#917 B7).
 func TestSourceReindexKeepsRequirements(t *testing.T) {
@@ -1212,17 +1213,17 @@ func TestSourceReindexKeepsRequirements(t *testing.T) {
 			if err := os.WriteFile(doc, bytes.Repeat([]byte("a"), rag.MaxManagedDocumentBytes+1), 0o600); err != nil {
 				t.Fatal(err)
 			}
-		}, lead + "; the file is larger than a managed source's 16777216-byte limit\n"},
-		// A folder where the file was: rag's refusal is opaque, golem's check
-		// finds none of the three causes, and the line gives no advice.
-		{"unclassified", func(t *testing.T, _, doc string, _ *sourceDeps) {
+		}, lead + "; the source is larger than a managed source's 16777216-byte limit\n"},
+		// A folder where the file was: rag refuses a path that is not a
+		// regular file, and golem's check names that requirement.
+		{"a folder where the file was", func(t *testing.T, _, doc string, _ *sourceDeps) {
 			if err := os.Remove(doc); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Mkdir(doc, 0o700); err != nil {
 				t.Fatal(err)
 			}
-		}, lead + "\n"},
+		}, lead + "; the source is no longer a regular file; remove and re-add the source\n"},
 		// A readable, valid file whose chunks the embedder refuses: golem's
 		// check finds nothing to advise.
 		{"unclassified, file intact", func(t *testing.T, _, doc string, deps *sourceDeps) {
@@ -1256,8 +1257,32 @@ func TestSourceReindexKeepsRequirements(t *testing.T) {
 }
 
 // An add that rag refuses names the requirement golem finds broken: a file
-// or a stdin text that is not UTF-8.
+// or a stdin text that is not UTF-8, or a folder, which is not a regular file.
 func TestSourceAddKeepsRequirements(t *testing.T) {
+	t.Run("folder", func(t *testing.T) {
+		deps, _ := sourceTestDeps(t, "test/space")
+		root := t.TempDir()
+		dir := filepath.Join(root, "notes"+hostileMarker)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "a.md"), []byte("body"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		err := runSourceWith(context.Background(), []string{"add", "-root", root, dir}, strings.NewReader(""), &out, &errOut, deps)
+		const want = "golem source add: indexing failed: the source could not be indexed; the source is not a regular file, as a managed source must be\n"
+		if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+			t.Fatalf("err=%v stdout=%q stderr=\n%q\nwant\n%q", err, out.String(), errOut.String(), want)
+		}
+		assertNoHostile(t, errOut.String())
+	})
+	// A stdin text over the limit is refused before indexing; the sentence
+	// golem would give it says "the source", not "the file".
+	if got, want := sourceCause(bytes.Repeat([]byte("a"), rag.MaxManagedDocumentBytes+1), "", false),
+		"the source is larger than a managed source's 16777216-byte limit"; got != want {
+		t.Errorf("stdin size cause = %q, want %q", got, want)
+	}
 	const want = "golem source add: indexing failed: the source could not be indexed; the source is not valid UTF-8, as a managed source must be\n"
 	deps, _ := sourceTestDeps(t, "test/space")
 	root := t.TempDir()
@@ -1265,10 +1290,15 @@ func TestSourceAddKeepsRequirements(t *testing.T) {
 	if err := os.WriteFile(doc, []byte("body \xff\xfe"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for name, run := range map[string][]string{
+	runs := map[string][]string{
 		"file":  {"add", "-root", root, doc},
 		"stdin": {"add", "-root", root, "-text", "-name", "notes"},
-	} {
+	}
+	// An add reads the file a link leads to, so the link is not the finding.
+	if link := filepath.Join(root, "link.md"); os.Symlink(doc, link) == nil {
+		runs["file through a link"] = []string{"add", "-root", root, link}
+	}
+	for name, run := range runs {
 		t.Run(name, func(t *testing.T) {
 			var out, errOut bytes.Buffer
 			err := runSourceWith(context.Background(), run, strings.NewReader("body \xff\xfe"), &out, &errOut, deps)

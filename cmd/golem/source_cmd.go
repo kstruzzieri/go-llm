@@ -96,12 +96,12 @@ const (
 // sourceFailureText is a failed add or reindex's line: the failure view when
 // it names something golem vouches for, else the fallback and, when golem's
 // own check of the source finds one, the requirement it breaks (#917 B7).
-// rag refuses a link in a managed file's path, an oversized file and content
-// that is not UTF-8 in untyped text that names the file, so golem checks the
-// source itself rather than read that text; finding nothing, the line gives
-// no advice. data is the text of a stdin source; path names a file source;
-// links is whether a link in its path fails (a reindex: an add resolves
-// links first).
+// rag refuses a link in a managed file's path, a path that is not a regular
+// file, an oversized file and content that is not UTF-8 in untyped text that
+// names the file, so golem checks the source itself rather than read that
+// text; finding nothing, the line gives no advice. data is the text of a
+// stdin source; path names a file source; links is whether a link in its
+// path fails (a reindex: an add resolves links first).
 func sourceFailureText(err error, fallback string, data []byte, path string, links bool) string {
 	v := describeFailure(err)
 	if !v.recognized() {
@@ -113,24 +113,49 @@ func sourceFailureText(err error, fallback string, data []byte, path string, lin
 }
 
 // sourceCause is the managed-source requirement golem finds the source
-// breaking, or "".
+// breaking, or "". It reads a file only as rag does: the leaf must be a
+// regular file, opened without blocking (a FIFO with no writer, a device),
+// and the open file must be the one inspected; any mismatch gives no advice.
 func sourceCause(data []byte, path string, links bool) string {
 	if path != "" {
 		if links && pathHasLink(path) {
 			return "a link now stands in the file's path; remove and re-add the source"
 		}
-		f, err := os.Open(path)
+		if !links {
+			// An add reads the file its links lead to.
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return ""
+			}
+			path = resolved
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return ""
+		}
+		if !info.Mode().IsRegular() {
+			if links {
+				return "the source is no longer a regular file; remove and re-add the source"
+			}
+			return "the source is not a regular file, as a managed source must be"
+		}
+		// ponytail: the package's read-only, non-blocking opener (named for
+		// its first user).
+		f, err := openAgentflowStateFile(path)
 		if err != nil {
 			return ""
 		}
 		defer func() { _ = f.Close() }()
+		if opened, err := f.Stat(); err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+			return ""
+		}
 		if data, err = io.ReadAll(io.LimitReader(f, rag.MaxManagedDocumentBytes+1)); err != nil {
 			return ""
 		}
 	}
 	switch {
 	case len(data) > rag.MaxManagedDocumentBytes:
-		return fmt.Sprintf("the file is larger than a managed source's %d-byte limit", rag.MaxManagedDocumentBytes)
+		return fmt.Sprintf("the source is larger than a managed source's %d-byte limit", rag.MaxManagedDocumentBytes)
 	case data != nil && !utf8.Valid(data):
 		return "the source is not valid UTF-8, as a managed source must be"
 	}
