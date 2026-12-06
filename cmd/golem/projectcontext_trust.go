@@ -64,6 +64,20 @@ const projectContextDigestFormat = "project context digest must be sha256: follo
 // context: the runtime did not take the new prompt inputs.
 const projectContextNotInstalledText = "project context refresh failed: " + contextNotInstalledText
 
+// projectContextRefreshLine is a turn's failed project-context refresh: the
+// trust refusal's sentence, "interrupted" when the turn was cancelled, and
+// otherwise a failed publication, which keeps its "project context refresh
+// failed" lead; a publication error's own sentinel would drop what failed.
+func projectContextRefreshLine(err error) string {
+	if te := (*projectContextTrustError)(nil); errors.As(err, &te) && te != nil {
+		return te.human()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return describeFailure(err).line(projectContextNotInstalledText)
+	}
+	return projectContextNotInstalledText
+}
+
 func scriptedProjectContext(f flags) bool { return f.promptSet || f.goalSet || f.planPath != "" }
 
 func preflightProjectContext(ctx context.Context, out io.Writer, root string, f flags, spacer *blockSpacer) (projectContextState, bool, error) {

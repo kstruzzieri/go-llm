@@ -948,6 +948,34 @@ func TestProjectContextHumanForm(t *testing.T) {
 		}
 	})
 
+	t.Run("turn refresh publish failure", func(t *testing.T) {
+		sess, caller := newTrustSession(t, "guidance")
+		// Approved but not yet published: the turn's refresh must install
+		// the trusted context, and the closed runtime refuses it.
+		sess.grants = newApprovalGrants()
+		sess.projectContext.approve(sess.grants, sess.projectContext.digest)
+		if err := sess.runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		_, err := runOnce(t.Context(), &out, nil, sess, "hi", nil)
+		if err == nil || caller.messages != nil {
+			t.Fatalf("refresh err = %v, calls = %v", err, caller.messages)
+		}
+		// The view alone names the runtime's sentinel and drops what failed.
+		if old := describeFailure(err).line(projectContextNotInstalledText); old == projectContextNotInstalledText {
+			t.Fatalf("the view prints %q for %v; this case no longer shows a sentinel dropping the lead", old, err)
+		}
+		if got := out.String(); got != "project context refresh failed: the refreshed context could not be installed\n" {
+			t.Errorf("turn = %q", got)
+		}
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		if got := projectContextRefreshLine(cancelled.Err()); got != "interrupted" {
+			t.Errorf("cancelled refresh = %q", got)
+		}
+	})
+
 	t.Run("turn refresh", func(t *testing.T) {
 		sess, caller := newTrustSession(t, "guidance")
 		required := [32]byte{}

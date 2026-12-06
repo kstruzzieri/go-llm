@@ -490,7 +490,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 	defer cancel()
 	if err := refreshProjectContext(runCtx, out, sess); err != nil {
-		_, _ = fmt.Fprintln(out, describeFailure(err).line(projectContextNotInstalledText))
+		_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
 		return agent.Result{}, err
 	}
 
