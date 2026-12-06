@@ -247,34 +247,53 @@ func TestSeatbeltProfileDeterministicOverInputOrder(t *testing.T) {
 	}
 	for _, lib := range []string{"/opt/lib/a.dylib", "/opt/lib/b.dylib"} {
 		if strings.Count(pa, "(literal \""+lib+"\")") != 1 {
-			t.Fatalf("library literal %s not rendered exactly once", lib)
+			t.Fatal("a library literal is not rendered exactly once")
 		}
 	}
 }
 
-// blockOf returns the indented continuation lines of the "(allow <op>" rule
-// and fails unless the last of them closes the rule.
+// blockOf returns the text of the "(allow <op>" form, from its opening paren
+// through the matching close, skipping SBPL string literals. It fails if the
+// form is absent or never closes.
 func blockOf(t *testing.T, prof, op string) string {
 	t.Helper()
-	lines := strings.Split(prof, "\n")
-	for i, l := range lines {
-		if l != "(allow "+op {
-			continue
-		}
-		var blk []string
-		for _, c := range lines[i+1:] {
-			if !strings.HasPrefix(c, "  ") {
-				break
-			}
-			blk = append(blk, c)
-		}
-		if len(blk) == 0 || !strings.HasSuffix(blk[len(blk)-1], ")") {
-			t.Fatalf("cannot identify the close of the %s rule", op)
-		}
-		return strings.Join(blk, "\n")
+	start := strings.Index(prof, "(allow "+op+"\n")
+	if start < 0 {
+		t.Fatalf("no %s rule", op)
 	}
-	t.Fatalf("no %s rule", op)
+	depth, inStr := 0, false
+	for i := start; i < len(prof); i++ {
+		c := prof[i]
+		switch {
+		case inStr && c == '\\':
+			i++
+		case c == '"':
+			inStr = !inStr
+		case inStr:
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+			if depth == 0 {
+				return prof[start : i+1]
+			}
+		}
+	}
+	t.Fatalf("cannot identify the close of the %s rule", op)
 	return ""
+}
+
+func TestSeatbeltBlockOfStopsAtOwnClose(t *testing.T) {
+	prof := "(allow file-read*\n  (literal \"/a/)b\\\"(c\")\n  (subpath \"/x\"))\n" +
+		"  (allow file-read*\n  (literal \"/sibling\"))\n(allow other\n  (literal \"/z\"))\n"
+	got := blockOf(t, prof, "file-read*")
+	want := "(allow file-read*\n  (literal \"/a/)b\\\"(c\")\n  (subpath \"/x\"))"
+	if got != want {
+		t.Fatalf("blockOf = %q, want %q", got, want)
+	}
+	if strings.Contains(got, "/sibling") {
+		t.Fatal("blockOf ran past its own close")
+	}
 }
 
 func TestSeatbeltProfileLibraryPaths(t *testing.T) {
