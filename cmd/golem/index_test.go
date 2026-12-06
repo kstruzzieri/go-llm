@@ -631,6 +631,9 @@ func TestIndexLinesCorpus(t *testing.T) {
 			t.Fatal(err)
 		}
 		// A folder where the lease file belongs: the open fails on a path holding the marker.
+		if runtime.GOOS == "windows" {
+			t.Skip("the failure is injected as Unix EISDIR (a directory opened as a file)")
+		}
 		if err := os.MkdirAll(writerLeasePath(dbPath), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -800,6 +803,9 @@ func TestIndexErrorCountLine(t *testing.T) {
 // A publication failure that nothing earlier reported still prints its one
 // line, with golem's sentence and the errno words only (#917).
 func TestIndexPublishOnlyFailureReported(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the failure is injected as Unix EISDIR (a directory opened as a file)")
+	}
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	configPath, _ := subcommandHarness(t, "local")
 	root, err := filepath.EvalSymlinks(t.TempDir())

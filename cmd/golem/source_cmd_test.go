@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -1352,7 +1353,11 @@ func TestSourceLeaseLine(t *testing.T) {
 				t.Errorf("held: err=%v stderr=%q, want %q", err, got, want)
 			}
 
-			// A folder where the lease file belongs: the open fails on a path holding the marker.
+			// A folder where the lease file belongs: the open fails on a path
+			// holding the marker, with Unix's EISDIR.
+			if runtime.GOOS == "windows" {
+				return
+			}
 			if err := os.RemoveAll(writerLeasePath(dbPath)); err != nil {
 				t.Fatal(err)
 			}
@@ -1370,8 +1375,8 @@ func TestSourceLeaseLine(t *testing.T) {
 // The superseded-generation cleanup warning is golem's fixed wording on add,
 // rm and reindex: today's warning carries a path and an OS error (#917).
 func TestSourceCleanupWarningFixed(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("removal-failure injection via directory permissions requires non-root")
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("removal-failure injection via directory permissions requires Unix and non-root")
 	}
 	deps, _ := sourceTestDeps(t, "test/space")
 	deps.getenv = sourceHostileEnv(t)

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -764,8 +765,8 @@ func TestWorkingNotesPointsAtSession(t *testing.T) {
 // K2: a store failure's Detail is the OS file error only (op, path, errno
 // words), shown under -v and in /status, never by default.
 func TestStoreDetailIsPathErrorOnly(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores directory permissions")
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("the failure is injected with Unix directory permissions, which root ignores")
 	}
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
