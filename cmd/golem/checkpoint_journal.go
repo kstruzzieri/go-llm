@@ -727,7 +727,7 @@ func (j *checkpointJournal) restoreGroups(ctx context.Context, out io.Writer, gr
 		}
 		if err != nil {
 			j.latch(err)
-			_, _ = fmt.Fprintln(out, "undo failed: "+undoFailureText(err, fallback))
+			_, _ = fmt.Fprintln(out, "undo failed: "+phaseFailureText(err, fallback))
 			return false
 		}
 	}
@@ -748,17 +748,6 @@ const (
 	undoUnsecuredText   = "the undo was recorded, but the checkpoint database files could not be re-secured"
 )
 
-// undoFailureText is an /undo failure's phase sentence, then whatever the
-// failure view names: the phase is what the user must know, so a recognized
-// cause is added after it, never in its place.
-func undoFailureText(err error, phase string) string {
-	v := describeFailure(err)
-	if v.protected == "" && v.main == "" {
-		return v.line(phase)
-	}
-	return phase + ": " + v.line("")
-}
-
 // restoreFile is called only after whole-batch authentication. It preserves the
 // immediate live guard, signs one new attempt before touching the filesystem,
 // and atomically commits observed applied evidence with restored progress.
@@ -770,7 +759,7 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 		if errors.Is(err, agenttools.ErrPreconditionMismatch) {
 			_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
 		}
-		_, _ = fmt.Fprintln(out, "undo failed for "+undoPathText(f.path)+": "+undoFailureText(err, phase))
+		_, _ = fmt.Fprintln(out, "undo failed for "+undoPathText(f.path)+": "+phaseFailureText(err, phase))
 		return false
 	}
 	notRestored, unconfirmed, unrecorded := undoNotRestoredText, undoUnconfirmedText, undoUnrecordedText

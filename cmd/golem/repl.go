@@ -997,11 +997,13 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		} else if info, loaded, err := sess.resumeSession(ctx, id); err != nil {
 			// A session that loaded but whose canary could not be renewed
 			// was not resumed; the active session is unchanged either way.
-			fallback := "the session could not be loaded"
+			// The phase leads, so a recognized cause (a closed runtime)
+			// cannot hide which one failed.
+			phase := "the session could not be loaded"
 			if loaded {
-				fallback = "the session could not be resumed"
+				phase = "the session could not be resumed"
 			}
-			_, _ = fmt.Fprintln(out, "resume failed: "+describeFailure(err).line(fallback))
+			_, _ = fmt.Fprintln(out, "resume failed: "+phaseFailureText(err, phase))
 		} else {
 			// Success only (#341 D8): a failed /resume leaves the active
 			// session — and therefore its grants — untouched.

@@ -2700,6 +2700,18 @@ func TestSlashFailureLines(t *testing.T) {
 			sess.canary.entropy = hostileReader{}
 			return sess
 		}, "resume failed: the session could not be resumed"},
+		// The session loads, then the canary's renewal meets a closed
+		// runtime: the phase leads and the recognized cause follows it.
+		{"resume on a closed runtime", "/resume user:other", false, func(t *testing.T) *replSession {
+			sess := newCanarySession(t, &captureCaller{answer: "ok"})
+			if _, err := sess.session.store.Save(t.Context(), conversation.Conversation{ID: "user:other"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := sess.runtime.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return sess
+		}, "resume failed: the session could not be resumed: golem's runtime has already shut down"},
 		{"resume id", "/resume bad!a\u0301\u0302\u0303\x1b[31m", false, sessioned,
 			`resume failed: "bad!a` + "\u0301\u0302" + `\u0303\x1b[31m" is not a valid session id; use a printed golem:, workspace:, or user: id, or a bare name using A-Z a-z 0-9 . _ -`},
 		{"resume id capped", "/resume " + strings.Repeat("a", 300) + "!", false, sessioned,

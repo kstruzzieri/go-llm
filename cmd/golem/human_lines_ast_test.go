@@ -186,7 +186,7 @@ var safePresenters = map[string][]int{
 	"fatalText":                 {0}, // main's final line: its own lines are checked here
 	"withErrno":                 {1}, // golem's words and the errno words only
 	"projectContextRefreshLine": {0}, // the trust error's human facts, the view on a cancel, or fixed text
-	"undoFailureText":           {0}, // the /undo phase sentence, then the view
+	"phaseFailureText":          {0}, // an /undo or /resume phase sentence, then the view
 	"sourceFailureText":         {0}, // the view, else the fallback and golem's own finding about the source
 }
 
