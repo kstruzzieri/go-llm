@@ -1088,6 +1088,17 @@ func TestSourceLinesCorpus(t *testing.T) {
 		if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
 			t.Fatalf("err=%v stdout=%q stderr=%q, want stderr %q", err, out.String(), errOut.String(), want)
 		}
+		// An incremental build over it refuses with the -full repair and
+		// keeps the format refusal's own repair; the stored format never
+		// prints (#917 B7).
+		out.Reset()
+		errOut.Reset()
+		err = runSourceWith(context.Background(), []string{"add", "-root", root, doc}, strings.NewReader(""), &out, &errOut, deps)
+		want = "golem source add: indexing failed: the existing workspace index is invalid; the index database's embedding format is unsupported; rebuild as " +
+			rag.EmbeddingFormatPackedFloat32 + `; run "golem index -full" to rebuild` + "\n"
+		if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want || strings.Contains(errOut.String(), rag.EmbeddingFormatLegacyJSON) {
+			t.Fatalf("add: err=%v stdout=%q stderr=%q, want stderr %q", err, out.String(), errOut.String(), want)
+		}
 	})
 }
 

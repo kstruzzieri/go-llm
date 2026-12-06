@@ -127,9 +127,12 @@ func (e *indexRebuildError) Error() string {
 	return fmt.Sprintf("golem: existing index is invalid (%v); run \"golem index -full\" to rebuild", e.active)
 }
 
-// humanFacts is the refusal with active's errno words only, then the repair.
+// humanFacts is the refusal with active's errno words only, then the facts
+// golem's own type below it vouches for (the unsupported-format refusal's
+// "rebuild as packed-f32-v1", never the stored format), then the -full repair.
 func (e *indexRebuildError) humanFacts() []string {
-	return []string{withErrno("the existing workspace index is invalid", e.active), indexFullRepair}
+	facts := append([]string{withErrno("the existing workspace index is invalid", e.active)}, firstHumanFacts(e.active)...)
+	return append(facts, indexFullRepair)
 }
 
 // withErrno is what, then err's errno words in parentheses when it has any.
