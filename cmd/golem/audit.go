@@ -77,8 +77,7 @@ func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 		if errors.Is(err, flag.ErrHelp) {
 			return auditFlags{}, err
 		}
-		// parseQuietly's text is golem's own: a count, never argv.
-		return auditFlags{}, auditFlagFailure(err.Error(), "golem audit: %w", err)
+		return auditFlags{}, auditFlagFailure(invalidFlagsText(args), "golem audit: %w", err)
 	}
 	if fs.NArg() != 0 {
 		return auditFlags{}, auditFlagFailure(fmt.Sprintf("%d unexpected positional argument(s)", fs.NArg()),

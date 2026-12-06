@@ -257,7 +257,7 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		_, _ = fmt.Fprintf(errOut, "golem index: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "golem index: %s\n", invalidFlagsText(args))
 		return errors.Join(errIndexFailed, err)
 	}
 

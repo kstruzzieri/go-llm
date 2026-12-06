@@ -155,7 +155,13 @@ func parseQuietly(fs *flag.FlagSet, args []string, helpOut io.Writer) error {
 		fs.Usage()
 		return flag.ErrHelp
 	}
-	return fmt.Errorf("invalid command-line flags in %d argument(s); run with -help for usage", len(args))
+	return errors.New(invalidFlagsText(args))
+}
+
+// invalidFlagsText is parseQuietly's failure in golem's words and a count,
+// never argv, so a subcommand prints it as its own line (#917).
+func invalidFlagsText(args []string) string {
+	return fmt.Sprintf("invalid command-line flags in %d argument(s); run with -help for usage", len(args))
 }
 
 func parseFlags(args []string) (flags, error) {

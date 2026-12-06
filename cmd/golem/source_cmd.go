@@ -41,7 +41,7 @@ func parseSourceFlags(fs *flag.FlagSet, args []string, errOut io.Writer) error {
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return err
 	}
-	_, _ = fmt.Fprintf(errOut, "%s: %v\n", fs.Name(), err)
+	_, _ = fmt.Fprintf(errOut, "%s: %s\n", fs.Name(), invalidFlagsText(args))
 	return errSourceFailed
 }
 
