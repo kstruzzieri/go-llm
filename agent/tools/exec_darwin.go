@@ -858,6 +858,9 @@ func (b *seatbeltBackend) Run(ctx context.Context, spec execSpec) (execResult, e
 		}
 		return refused, err
 	}
+	// Admission is over: the post-run check never reads the library routes'
+	// stamps, so the layout it keeps drops them.
+	before.admitted = nil
 	defer closePin(before)
 	res, runErr := b.runner.Run(ctx, wrapped)
 	loader := (runErr == nil && res.ExitCode != 0) || (runErr != nil && !res.TimedOut && ctx.Err() == nil)
@@ -951,6 +954,9 @@ func (b *seatbeltBackend) StartContext(ctx context.Context, spec execSpec, stdou
 	if err != nil {
 		return nil, err
 	}
+	// Admission is over: the post-run check, which the job keeps until it is
+	// reaped, never reads the library routes' stamps.
+	before.admitted = nil
 	check := func() []string {
 		defer closePin(before)
 		return spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
@@ -963,7 +969,7 @@ func (b *seatbeltBackend) StartContext(ctx context.Context, spec execSpec, stdou
 		stdout = blocked.peer()
 	}
 	hint := func() []string {
-		if !blocked.seen.Load() {
+		if !blocked.final() {
 			return nil
 		}
 		return spec.reportSandboxNotes([]string{SeatbeltLoadBlockedNote})

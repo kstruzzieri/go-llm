@@ -506,6 +506,17 @@ func (p blockedLoadPeer) Write(q []byte) (int, error) {
 	return p.b.w.Write(q)
 }
 
+// final reports, once the command's output has drained, whether a marker
+// passed, and drops the carried tail: unscreened stderr bytes the writer has
+// no further use for, which the finished process would otherwise keep, since
+// it still references the writer.
+func (b *blockedLoadWriter) final() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tail = nil
+	return b.seen.Load()
+}
+
 // match checks p, and the carried tail joined to p's head for a marker that
 // spans the two, then carries the last bytes of tail+p. Caller holds mu.
 func (b *blockedLoadWriter) match(p []byte) {

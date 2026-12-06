@@ -3060,3 +3060,33 @@ func TestSeatbeltBlockedLoadHintStartFails(t *testing.T) {
 		t.Error("a failed start delivered the hint")
 	}
 }
+
+// TestSeatbeltBlockedLoadHintReleasesTail: a background job's stderr
+// matcher carries the last bytes of unmatched output between writes; once
+// Wait has taken the hint, it holds none of them, though the finished
+// process still references the writer.
+func TestSeatbeltBlockedLoadHintReleasesTail(t *testing.T) {
+	var matcher *blockedLoadWriter
+	b, _ := testSeatbeltBackend(t, nil)
+	b.starter = &fakeStarter{fn: func(_ execSpec, _, stderr io.Writer) (backgroundProcess, error) {
+		matcher, _ = stderr.(*blockedLoadWriter)
+		_, _ = stderr.Write([]byte("an ordinary line of error output, no marker in it\n"))
+		return &fakeProcess{}, nil
+	}}
+	proc, err := b.StartContext(context.Background(), seatbeltSpec(t, canonTempDirT(t)), io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal("the start failed")
+	}
+	if matcher == nil || len(matcher.tail) == 0 {
+		t.Fatal("the starter was not given a matcher carrying the output's last bytes")
+	}
+	if _, _, err := proc.Wait(); err != nil {
+		t.Fatal("the wait failed")
+	}
+	if matcher.tail != nil {
+		t.Errorf("after Wait the matcher still holds %d carried bytes", len(matcher.tail))
+	}
+	if n := libCount(libJobNotes(proc), SeatbeltLoadBlockedNote); n != 0 {
+		t.Errorf("unmatched output earned the hint %d times", n)
+	}
+}
