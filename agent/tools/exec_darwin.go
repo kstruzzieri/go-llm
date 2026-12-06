@@ -234,7 +234,7 @@ type seatbeltProbeFunc func(context.Context, *seatbeltBackend) error
 // are command input, never policy (D5).
 const seatbeltTempBase = "/private/tmp"
 
-// seatbeltMaxSymlinkHops bounds the approved executable's symlink walk. It
+// seatbeltMaxSymlinkHops bounds one seatbeltWalkLinks walk. It
 // exceeds the kernel's MAXSYMLINKS (32), so every chain the kernel can
 // resolve fits; a longer chain could never launch and fails closed.
 const seatbeltMaxSymlinkHops = 40
@@ -606,50 +606,119 @@ func joinNotes(temp string, held []string) string {
 	return strings.Join(held, "\n")
 }
 
-// seatbeltSymlinkChain resolves the approved spelling one component at a time
-// and returns every symlink it traverses, file or directory, at its
-// canonical-parent spelling: the path Seatbelt checks when execvp reads that
-// link. The walk must end at canonExe, the target the identity check
-// approved; any other end, or more than seatbeltMaxSymlinkHops links, fails
-// closed.
-func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
-	var links []string
-	resolved := "/"
+// seatbeltWalkNode is one node a symlink walk observed: its path (a link at
+// its canonical-parent spelling), its Lstat info and, for a link, its target
+// text.
+type seatbeltWalkNode struct {
+	path   string
+	info   os.FileInfo
+	target string // links only
+}
+
+// errSeatbeltWalkRefused ends a walk whose allow callback refused a node.
+// Internal: never shown.
+var errSeatbeltWalkRefused = errors.New("tools: seatbelt walk refused a node")
+
+// errSeatbeltWalkHops ends a walk past seatbeltMaxSymlinkHops links.
+var errSeatbeltWalkHops = fmt.Errorf("tools: seatbelt walk traverses more than %d symlinks", seatbeltMaxSymlinkHops)
+
+// seatbeltLstat and seatbeltReadlink are the walk's filesystem calls, a seam
+// so tests can record lookup order.
+var (
+	seatbeltLstat    = os.Lstat
+	seatbeltReadlink = os.Readlink
+)
+
+// seatbeltWalkLinks resolves spelled one component at a time from "/", as the
+// kernel does, never cleaning it lexically, and returns every symlink it
+// traverses, file or directory, at its canonical-parent spelling with its
+// Lstat info and target text, and the node it ends on. Every node it observes
+// (the root, each directory, each link, the leaf) goes to allow (nil allows
+// all) right after its Lstat, before the walk reads it, descends into it or
+// applies a following "." or ".."; a refusal ends the walk with
+// errSeatbeltWalkRefused, never a not-found error. ".." climbs the resolved
+// route, so it applies only after every link before it has resolved, and
+// only a directory may take any further component, "." or ".." or a
+// trailing slash (else syscall.ENOTDIR). Errors name no path of their own; a
+// wrapped Lstat or Readlink error carries the one it failed on.
+func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]seatbeltWalkNode, seatbeltWalkNode, error) {
+	var none seatbeltWalkNode
+	observe := func(p string) (seatbeltWalkNode, error) {
+		fi, err := seatbeltLstat(p)
+		if err != nil {
+			return none, fmt.Errorf("tools: seatbelt walk symlinks: %w", err)
+		}
+		n := seatbeltWalkNode{path: p, info: fi}
+		if allow != nil && allow(n) != nil {
+			return none, fmt.Errorf("tools: seatbelt walk symlinks: %w", errSeatbeltWalkRefused)
+		}
+		return n, nil
+	}
+	root, err := observe("/")
+	if err != nil {
+		return nil, none, err
+	}
+	route := []seatbeltWalkNode{root} // symlink-free; each node is in the one before
+	var links []seatbeltWalkNode
 	rest := strings.Split(spelled, "/")
 	for len(rest) > 0 {
 		name := rest[0]
 		rest = rest[1:]
+		cur := route[len(route)-1]
+		if !cur.info.IsDir() {
+			return nil, none, fmt.Errorf("tools: seatbelt walk symlinks: %w", syscall.ENOTDIR)
+		}
 		switch name {
 		case "", ".":
 			continue
 		case "..":
-			resolved = filepath.Dir(resolved)
+			if len(route) > 1 {
+				route = route[:len(route)-1]
+			}
 			continue
 		}
-		next := filepath.Join(resolved, name)
-		fi, err := os.Lstat(next)
+		n, err := observe(filepath.Join(cur.path, name))
 		if err != nil {
-			return nil, fmt.Errorf("tools: seatbelt walk executable symlinks: %w", err)
+			return nil, none, err
 		}
-		if fi.Mode()&os.ModeSymlink == 0 {
-			resolved = next
+		if n.info.Mode()&os.ModeSymlink == 0 {
+			route = append(route, n)
 			continue
 		}
 		if len(links) == seatbeltMaxSymlinkHops {
-			return nil, fmt.Errorf("tools: seatbelt executable %q traverses more than %d symlinks", spelled, seatbeltMaxSymlinkHops)
+			return nil, none, errSeatbeltWalkHops
 		}
-		links = append(links, next)
-		target, err := os.Readlink(next)
-		if err != nil {
-			return nil, fmt.Errorf("tools: seatbelt walk executable symlinks: %w", err)
+		if n.target, err = seatbeltReadlink(n.path); err != nil {
+			return nil, none, fmt.Errorf("tools: seatbelt walk symlinks: %w", err)
 		}
-		if filepath.IsAbs(target) {
-			resolved = "/"
+		links = append(links, n)
+		if filepath.IsAbs(n.target) {
+			route = route[:1]
 		}
-		rest = append(strings.Split(target, "/"), rest...)
+		rest = append(strings.Split(n.target, "/"), rest...)
 	}
-	if resolved != canonExe {
-		return nil, fmt.Errorf("tools: seatbelt executable %q resolves to %q, not the approved target %q", spelled, resolved, canonExe)
+	return links, route[len(route)-1], nil
+}
+
+// seatbeltSymlinkChain walks the approved spelling (seatbeltWalkLinks) and
+// returns every symlink it traverses at its canonical-parent spelling: the
+// path Seatbelt checks when execvp reads that link. The walk must end at
+// canonExe, the target the identity check approved; any other end, or more
+// than seatbeltMaxSymlinkHops links, fails closed.
+func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
+	nodes, leaf, err := seatbeltWalkLinks(spelled, nil)
+	if errors.Is(err, errSeatbeltWalkHops) {
+		return nil, fmt.Errorf("tools: seatbelt executable %q traverses more than %d symlinks", spelled, seatbeltMaxSymlinkHops)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if leaf.path != canonExe {
+		return nil, fmt.Errorf("tools: seatbelt executable %q resolves to %q, not the approved target %q", spelled, leaf.path, canonExe)
+	}
+	var links []string
+	for _, n := range nodes {
+		links = append(links, n.path)
 	}
 	return links, nil
 }
