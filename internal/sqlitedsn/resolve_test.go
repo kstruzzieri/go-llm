@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -84,18 +85,23 @@ func walMainFile(t *testing.T, dsn string) string {
 	return file
 }
 
-// symlinkOrSkip makes link a symbolic link to target for a fixture. On Unix
-// a refusal fails t (spec §12 runs every case a symlink can reproduce on
-// every Unix); on Windows, where making one needs a privilege, it skips t.
-// sqlitetest.Symlink is the same rule; this package cannot import it.
+// symlinkOrSkip makes link a symbolic link to target for a fixture. A
+// refusal fails t (spec §12 runs every case a symlink can reproduce on every
+// Unix), except Windows refusing for lack of the privilege to make one
+// (ERROR_PRIVILEGE_NOT_HELD), which skips t. sqlitetest.Symlink is the same
+// rule; this package cannot import it.
 func symlinkOrSkip(t *testing.T, target, link string) {
 	t.Helper()
-	if err := os.Symlink(target, link); err != nil {
-		if runtime.GOOS == "windows" {
-			t.Skipf("symlinks unavailable: %v", err)
-		}
-		t.Fatalf("fixture: symlink %s -> %s: %v", link, target, err)
+	err := os.Symlink(target, link)
+	if err == nil {
+		return
 	}
+	if symlinkPrivilegeRefused(err) {
+		var errno syscall.Errno
+		_ = errors.As(err, &errno)
+		t.Skipf("symlinks unavailable: this process lacks the privilege to make one (errno %d): %v", uintptr(errno), err)
+	}
+	t.Fatalf("fixture: symlink %s -> %s: %v", link, target, err)
 }
 
 func mkdirAll(t *testing.T, dir string) {

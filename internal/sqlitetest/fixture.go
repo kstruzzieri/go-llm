@@ -1,27 +1,34 @@
 package sqlitetest
 
 import (
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
+	"syscall"
 	"testing"
 )
 
-// Symlink makes name a symbolic link to target for a fixture (#891). On Unix
-// a refusal fails t: spec §12 runs every case a symlink can reproduce on
-// every Unix, so a refused symlink is a broken fixture, never a skip. On
-// Windows, where making one needs a privilege, it skips t.
+// Symlink makes name a symbolic link to target for a fixture (#891). A
+// refusal fails t: spec §12 runs every case a symlink can reproduce on every
+// Unix, so a refused symlink is a broken fixture, never a skip. The one
+// exception is Windows refusing for lack of the privilege to make a symlink
+// (ERROR_PRIVILEGE_NOT_HELD): that skips t, with the OS's errno in the
+// reason. Any other Windows error, a missing folder included, fails t.
 func Symlink(t testing.TB, target, name string) {
 	t.Helper()
-	if err := os.Symlink(target, name); err != nil {
-		if runtime.GOOS == "windows" {
-			t.Skipf("symlinks unavailable: %v", err)
-		}
-		t.Fatalf("fixture: symlink %s -> %s: %v", name, target, err)
+	err := os.Symlink(target, name)
+	if err == nil {
+		return
 	}
+	if symlinkPrivilegeRefused(err) {
+		var errno syscall.Errno
+		_ = errors.As(err, &errno)
+		t.Skipf("symlinks unavailable: this process lacks the privilege to make one (errno %d): %v", uintptr(errno), err)
+	}
+	t.Fatalf("fixture: symlink %s -> %s: %v", name, target, err)
 }
 
 // Tree is everything below dir, symlinks not followed: each entry's path,
