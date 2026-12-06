@@ -849,29 +849,38 @@ func nonNilVerifier(v agent.Verifier) agent.Verifier {
 
 func main() {
 	var fc fatalContext
-	if err := runCLI(&fc, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
-		// -h / -help: the flag package already printed usage to stderr; help
-		// is not a failure, so exit cleanly without a spurious "golem:" line.
-		if errors.Is(err, flag.ErrHelp) {
-			return
-		}
-		var statusErr *agentflowStatusExit
-		if errors.As(err, &statusErr) {
-			if statusErr.diagnostic != "" {
-				_, _ = io.WriteString(os.Stderr, golemLine(statusErr.diagnostic)+"\n")
-			}
-			os.Exit(statusErr.ExitCode())
-		}
-		if code, ok := auditExitCode(err); ok {
-			os.Exit(code)
-		}
-		// A command that rendered its own failure only needs the exit status.
-		if !printsFailureLine(err) {
-			os.Exit(exitCodeFor(err))
-		}
-		_, _ = io.WriteString(os.Stderr, fatalText(err, fc.facts, responseStyle(os.Stderr, fc.noColor), fc.verbose))
-		os.Exit(exitCodeFor(err))
+	err := runCLI(&fc, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	os.Exit(finishCLI(err, fc, os.Stderr))
+}
+
+// finishCLI is main's final writer: it writes err's human line to stderr, if
+// it has one, and returns the exit code main passes to os.Exit. A nil err and
+// help (-h / -help) return 0 and write nothing.
+func finishCLI(err error, fc fatalContext, stderr io.Writer) int {
+	if err == nil {
+		return 0
 	}
+	// -h / -help: the flag package already printed usage to stderr; help
+	// is not a failure, so exit cleanly without a spurious "golem:" line.
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	var statusErr *agentflowStatusExit
+	if errors.As(err, &statusErr) {
+		if statusErr.diagnostic != "" {
+			_, _ = io.WriteString(stderr, golemLine(statusErr.diagnostic)+"\n")
+		}
+		return statusErr.ExitCode()
+	}
+	if code, ok := auditExitCode(err); ok {
+		return code
+	}
+	// A command that rendered its own failure only needs the exit status.
+	if !printsFailureLine(err) {
+		return exitCodeFor(err)
+	}
+	_, _ = io.WriteString(stderr, fatalText(err, fc.facts, responseStyle(stderr, fc.noColor), fc.verbose))
+	return exitCodeFor(err)
 }
 
 // printsFailureLine reports whether main writes a "golem: ..." line for err.
