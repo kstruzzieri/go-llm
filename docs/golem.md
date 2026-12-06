@@ -1142,6 +1142,40 @@ refuses to start on Windows, when stdout is not a terminal, and with
 - Rows containing wide (CJK) characters may misalign.
 - `-watch` is not available on Windows.
 
+## golem workbench
+
+`golem workbench` launches **Golem Workbench**: a foreground, read-only, pure-Go loopback browser application built from `//go:embed` static ES modules and inline SVG over versioned `/api/v1/*` JSON endpoints (see [ADR-0001](adr/0001-golem-workbench-host-and-build-architecture.md) and [ADR-0002](adr/0002-workbench-trust-and-provenance-boundaries.md)). It supersedes the unshipped `golem ops serve` subcommand while leaving `golem ops` (`-json`, `-watch`) unchanged for terminal checks.
+
+```bash
+golem workbench                              # start loopback Workbench on 127.0.0.1:<ephemeral-port>
+golem workbench -config /path/to/models.json # default: auto-discover (see Config and endpoint flags)
+```
+
+There is deliberately no `-addr` or `-port` flag, so no non-loopback bind can be expressed.
+
+**Security model and session lifecycle.**
+
+- **Non-TTY refusal:** `golem workbench` refuses to start unless stdout is a terminal, preventing the capability launch link from landing in log files or CI output.
+- **Ephemeral loopback listener:** binds `127.0.0.1:0` and prints literal `http://127.0.0.1:<port>/#k=<secret>` (never `localhost`).
+- **Single-use capability link:** `<secret>` is 256 bits of `crypto/rand` entropy (43-character raw base64url), valid for 2 minutes, and consumed atomically on its first redemption. A zero-import entry script (`boot.js`) captures `#k=` in memory and scrubs `location.hash` synchronously via `history.replaceState` before loading child ES modules, then exchanges it via `POST /api/v1/session` (requiring `X-Golem-Workbench: 1` and exact `Origin`) for a per-tab bearer session token stored in `sessionStorage` (with an in-memory fallback warning if browser storage is blocked). No cookies are used.
+- **Strict HTTP boundary:** every request is validated against exact `Host` (`127.0.0.1:<port>`), canonical origin-form path (no redirects, queries, dot segments, or encoded separators), exact `Origin` on all non-`GET`/`HEAD` requests, Fetch Metadata (`Sec-Fetch-Site`: `same-origin` on all `/api/*`, allowing `none`, or `same-site`/`cross-site` top-level `navigate`, only on data-free `GET /`; non-browser callers without `Sec-Fetch-Site` are accepted), and `403` with zero CORS headers on `OPTIONS` (including `OPTIONS *`). Every handler response sets `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, and a strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'`).
+- **Session cap and terminal controls:** up to 8 active session tokens per server instance, each expiring after 12 hours of request inactivity. When stdin is a terminal:
+  - Press **Enter** to mint and print a new launch link (invalidating any prior unredeemed secret). Pasting a new link into an already-open tab re-authenticates in place without losing tab state.
+  - Type **`r` + Enter** to revoke every active session token and any unredeemed secret (`401` on subsequent polls; press Enter for a new link).
+- With redirected stdin, restart `golem workbench` to get a fresh launch link. **Ctrl-C** or `SIGTERM` stops the server within five seconds in either input mode.
+- **Read-only Stage 1 posture:** `golem workbench` never writes to disk, never loads or unloads models, never runs subprocesses, and never contacts remote providers.
+
+**Honesty rules and live updates.**
+
+- The Ops tab renders `GET /api/v1/ops/board`, pairing the pure `opsview` v1 snapshot (`mode: "serve"`) with Go-composed display strings (`internal/opsview/display.go`) shared verbatim with `golem ops`: unavailable `null` values never masquerade as measured `0`, unconfirmed aliases explain `unconfirmed_model_id` instead of ring coverage, activity is always `unknown` (never `idle`), and stale retained history is explicitly flagged.
+- Startup is non-blocking: configured backend classifications publish immediately before tick 1 finishes (`no_sample` for local providers, `not_observed` for remote providers) so first paint never shows false errors or `timing_uncertain: true`.
+- Each model card lists its use cases and names the configured role when it differs from the use case.
+- Polls run every 2 seconds (at most one in flight, never triggering extra backend collection ticks); ages tick locally on `performance.now()` and freeze under a distinct *"last observed (stale — reconnecting)"* degraded banner on lost console connectivity or system sleep/resume clock jumps (> 5 s), separated cleanly from *"Session ended"* (`401`) and in-snapshot backend failures.
+
+**Cross-platform support.**
+
+`golem workbench` is 100% pure Go with zero Node.js build dependencies and runs on macOS, Linux, and Windows.
+
 ## Git context
 
 When `-root` is inside a Git work tree, Golem injects one bounded repository
