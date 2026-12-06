@@ -824,3 +824,143 @@ func writeGlobalTrustDocument(t *testing.T, configHome string) {
 	}
 	writeTrustDocument(t, dir, "global-guidance")
 }
+
+// markedUnreadableConfig is an XDG_CONFIG_HOME whose path holds the marker and
+// whose global AGENTS.md exists but cannot be opened, so the loader's error
+// names the marked path. It skips when the user can read a mode-0 file.
+func markedUnreadableConfig(t *testing.T) (base, global string) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir()) // the loader's paths are resolved
+	if err != nil {
+		t.Fatal(err)
+	}
+	base = filepath.Join(dir, hostileText)
+	if err := os.MkdirAll(filepath.Join(base, "golem"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	global = filepath.Join(base, "golem", "AGENTS.md")
+	if err := os.WriteFile(global, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(global, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(global); err == nil {
+		_ = f.Close()
+		t.Skip("file permissions do not stop this user from reading the file")
+	}
+	return base, global
+}
+
+// Every project-context printer names golem's facts: the digests, the reason,
+// and for unavailable documents the errno words, never the loader's path.
+// projectContextTrustError.Error() keeps its bytes for the machine record
+// (#917).
+func TestProjectContextHumanForm(t *testing.T) {
+	zeros := "sha256:" + strings.Repeat("0", 64)
+	const unavailable = "project context unavailable: permission denied\n"
+	untrusted := "project context untrusted: expected " + zeros + "; actual unavailable: permission denied\n"
+
+	t.Run("startup preflight", func(t *testing.T) {
+		base, global := markedUnreadableConfig(t)
+		t.Setenv("XDG_CONFIG_HOME", base)
+		var out strings.Builder
+		f := flags{trustProjectContextSet: true, trustProjectContext: zeros, promptSet: true}
+		_, _, err := preflightProjectContext(t.Context(), &out, t.TempDir(), f, nil)
+		if got := out.String(); got != unavailable+untrusted {
+			t.Errorf("preflight =\n%q\nwant\n%q", got, unavailable+untrusted)
+		}
+		assertNoHostile(t, out.String())
+		pinned := "project context untrusted: expected " + zeros + "; actual unavailable: open " + gitContextText(global) + ": permission denied"
+		var trustErr *projectContextTrustError
+		if err == nil || err.Error() != pinned || !errors.As(err, &trustErr) || exitCodeFor(err) != 1 {
+			t.Errorf("err = %v (exit %d), want a *projectContextTrustError reading %q", err, exitCodeFor(err), pinned)
+		}
+		if errors.Is(err, os.ErrPermission) || errors.Unwrap(err) != nil {
+			t.Error("the trust error gained a chain")
+		}
+	})
+
+	t.Run("startup preflight with documents", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		root := t.TempDir()
+		writeTrustDocument(t, root, "guidance")
+		var out strings.Builder
+		f := flags{trustProjectContextSet: true, trustProjectContext: zeros, promptSet: true}
+		_, _, err := preflightProjectContext(t.Context(), &out, root, f, nil)
+		want := "project context untrusted: expected " + zeros + "; actual " + trustFixtureDigest(t, root) + " (local approval required)"
+		if err == nil || err.Error() != want || !strings.HasSuffix(out.String(), "\n"+want+"\n") {
+			t.Errorf("err = %v, output =\n%s\nwant the line and the error to read %q", err, out.String(), want)
+		}
+	})
+
+	t.Run("main's line", func(t *testing.T) {
+		base, _ := markedUnreadableConfig(t)
+		m := newMock857(t, "agent-model")
+		cfg := cfg857(t, prov857("local", m.URL), model857("agent", "agent-model", "local", full857), `"agent":"agent"`)
+		exit, stdout, stderr := runMainEnv(t, []string{"XDG_CONFIG_HOME=" + base}, "-config", cfg, "-root", t.TempDir(),
+			"-no-probe", "-no-cap-probe", "-no-rag", "-no-session", "-no-memory", "-p", "say done", "-trust-project-context", zeros)
+		if exit != 1 || stdout != "" || !strings.HasSuffix(stderr, "golem: "+untrusted) {
+			t.Errorf("exit %d, stdout %q, stderr:\n%s\nwant exit 1 and main's line %q", exit, stdout, stderr, "golem: "+untrusted)
+		}
+		assertNoHostile(t, stderr)
+	})
+
+	t.Run("/trust", func(t *testing.T) {
+		last := func(s string) string {
+			lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+			return lines[len(lines)-1] + "\n"
+		}
+		sess, _ := newTrustSession(t, "guidance")
+		if got := trustSlash(t, sess, "/trust nope"); last(got) != "project context digest must be sha256: followed by 64 lowercase hexadecimal digits\n" {
+			t.Errorf("bad digest = %q", got)
+		}
+		if got := trustSlash(t, sess, "/trust a b"); last(got) != "usage: /trust [sha256:<64 lowercase hex digits>]\n" {
+			t.Errorf("usage = %q", got)
+		}
+		wrong := "project context untrusted: expected " + zeros + "; actual " + trustFixtureDigest(t, sess.root) + " (local approval required)\n"
+		if got := trustSlash(t, sess, "/trust "+zeros); last(got) != wrong {
+			t.Errorf("wrong digest = %q, want last line %q", got, wrong)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		var out strings.Builder
+		dispatchSlash(ctx, &out, sess, "/trust")
+		if out.String() != "interrupted\n" {
+			t.Errorf("cancelled /trust = %q", out.String())
+		}
+		base, _ := markedUnreadableConfig(t)
+		t.Setenv("XDG_CONFIG_HOME", base)
+		got := trustSlash(t, sess, "/trust "+zeros)
+		if got != unavailable+untrusted {
+			t.Errorf("unavailable /trust =\n%q\nwant\n%q", got, unavailable+untrusted)
+		}
+		assertNoHostile(t, got)
+	})
+
+	t.Run("/trust publish failure", func(t *testing.T) {
+		sess, _ := newTrustSession(t, "guidance")
+		if err := sess.runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := trustSlash(t, sess, "/trust "+trustFixtureDigest(t, sess.root)); got != "project context refresh failed: the refreshed context could not be installed\n" {
+			t.Errorf("publish failure = %q", got)
+		}
+	})
+
+	t.Run("turn refresh", func(t *testing.T) {
+		sess, caller := newTrustSession(t, "guidance")
+		required := [32]byte{}
+		sess.projectContext.requiredDigest = &required
+		base, _ := markedUnreadableConfig(t)
+		t.Setenv("XDG_CONFIG_HOME", base)
+		var out strings.Builder
+		if _, err := runOnce(t.Context(), &out, nil, sess, "hi", nil); err == nil || caller.messages != nil {
+			t.Fatalf("refresh err = %v, calls = %v", err, caller.messages)
+		}
+		if got := out.String(); got != unavailable+untrusted {
+			t.Errorf("turn =\n%q\nwant\n%q", got, unavailable+untrusted)
+		}
+		assertNoHostile(t, out.String())
+	})
+}

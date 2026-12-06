@@ -43,18 +43,27 @@ func discoverRecipes(dir string) (map[string]recipe.Recipe, []string, error) {
 	catalog, problems, err := scanRecipes(dir)
 	var diagnostics []string
 	for _, p := range problems {
-		diagnostics = append(diagnostics, p.line)
+		diagnostics = append(diagnostics, p.line())
 	}
 	return catalog, diagnostics, err
 }
 
-// recipeProblem is one problem candidate: its diagnostic line, and the
-// collision when its name is a built-in command's (a duplicate included),
-// else its problem.
+// recipeProblem is one problem candidate: the collision when its name is a
+// built-in command's (a duplicate included), else its problem.
 type recipeProblem struct {
-	line      string
 	collision *recipeCollision
 	issue     recipeIssue
+}
+
+// line is /recipes reload's line for p: startup's headline for the same
+// problem, never the recipe package's or the OS's text (#917). A collision's
+// headline names only the command, so the line adds its file, as the line
+// before #917 did: two files can claim one built-in name.
+func (p recipeProblem) line() string {
+	if c := p.collision; c != nil {
+		return "recipes: " + partsText(parts(c.problem().headline, " (", field(filepath.Base(c.file)), ")"))
+	}
+	return "recipes: " + partsText(p.issue.problem().headline)
 }
 
 // recipeIssueKind is a recipe problem that is not a collision (rows
@@ -132,7 +141,7 @@ func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) 
 	type candidate struct {
 		filename string
 		r        recipe.Recipe
-		problem  string
+		bad      bool
 		kind     recipeIssueKind
 		detail   string
 	}
@@ -147,14 +156,13 @@ func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) 
 		info, err := os.Lstat(path)
 		switch {
 		case err != nil:
-			c.problem, c.kind, c.detail = err.Error(), recipeUnreadable, safeCause(err)
+			c.bad, c.kind, c.detail = true, recipeUnreadable, safeCause(err)
 		case info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular():
-			c.problem, c.kind = "candidate is not a regular file (symlinks are not allowed)", recipeNotRegular
+			c.bad, c.kind = true, recipeNotRegular
 		default:
 			c.r, err = recipe.Load(path)
 			if err != nil {
-				cause := strings.TrimPrefix(err.Error(), fmt.Sprintf("recipe: load %q: ", path))
-				c.problem, c.kind = "invalid recipe: "+strings.TrimPrefix(cause, "recipe: "), recipeInvalid
+				c.bad, c.kind = true, recipeInvalid
 				// A stat or open failure is the file's access, not its JSON.
 				if pe := (*fs.PathError)(nil); errors.As(err, &pe) {
 					c.kind, c.detail = recipeUnreadable, safeCause(err)
@@ -162,9 +170,9 @@ func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) 
 			} else {
 				claims[c.r.Name]++
 				if reserved[c.r.Name] {
-					c.problem = "/" + c.r.Name + " is reserved by a built-in command"
+					c.bad = true
 				} else if err := recipe.ValidateTemplates(c.r); err != nil {
-					c.problem, c.kind = "invalid recipe: "+strings.TrimPrefix(err.Error(), "recipe: "), recipeInvalid
+					c.bad, c.kind = true, recipeInvalid
 				}
 			}
 		}
@@ -173,14 +181,13 @@ func scanRecipes(dir string) (map[string]recipe.Recipe, []recipeProblem, error) 
 	var problems []recipeProblem
 	for _, c := range candidates {
 		if c.r.Name != "" && claims[c.r.Name] > 1 {
-			c.problem, c.kind = "/"+c.r.Name+" has duplicate recipe names", recipeDuplicate
+			c.bad, c.kind = true, recipeDuplicate
 		}
-		if c.problem == "" {
+		if !c.bad {
 			catalog[c.r.Name] = c.r
 			continue
 		}
-		p := recipeProblem{line: fmt.Sprintf("recipes: %s: %s", quotedField(c.filename), gitContextText(c.problem)),
-			issue: recipeIssue{kind: c.kind, path: filepath.Join(dir, c.filename), name: c.r.Name, detail: c.detail}}
+		p := recipeProblem{issue: recipeIssue{kind: c.kind, path: filepath.Join(dir, c.filename), name: c.r.Name, detail: c.detail}}
 		if reserved[c.r.Name] {
 			p.collision = &recipeCollision{name: c.r.Name, file: filepath.Join(dir, c.filename)}
 		}
@@ -257,7 +264,7 @@ func handleRecipes(out io.Writer, sess *replSession, fields []string) {
 	}
 	catalog, problems, err := scanRecipes(sess.commandsDir)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "recipes: reload failed; previous commands kept: %s\n", gitContextText(err.Error()))
+		_, _ = fmt.Fprintln(out, "recipes: reload failed; previous commands kept: "+describeFailure(err).line("the recipe folder could not be read"))
 		return
 	}
 	sess.recipes = catalog
@@ -265,7 +272,7 @@ func handleRecipes(out io.Writer, sess *replSession, fields []string) {
 	// them.
 	sess.collisions, sess.recipeIssues = splitRecipeProblems(problems)
 	for _, p := range problems {
-		_, _ = fmt.Fprintln(out, p.line)
+		_, _ = fmt.Fprintln(out, p.line())
 	}
 	_, _ = fmt.Fprintf(out, "recipes: reloaded (%s available)\n", plural(len(catalog), "command", "commands"))
 }
@@ -296,7 +303,7 @@ func printRecipeEntries(out io.Writer, catalog map[string]recipe.Recipe) {
 
 func bindPositionalArgs(inputs []recipe.Input, argv []string) (map[string]string, error) {
 	if len(argv) > len(inputs) {
-		return nil, fmt.Errorf("recipe: too many arguments (want at most %d)", len(inputs))
+		return nil, &recipeUsageError{fmt.Sprintf("too many arguments (want at most %d)", len(inputs))}
 	}
 	values := make(map[string]string, len(argv))
 	for i, value := range argv {
@@ -305,9 +312,22 @@ func bindPositionalArgs(inputs []recipe.Input, argv []string) (map[string]string
 	return values, nil
 }
 
+// recipeUsageError is an invocation golem refused itself: reason is golem's
+// own words. Error() is the text the untyped error had; it has no cause to
+// unwrap (#917).
+type recipeUsageError struct{ reason string }
+
+func (e *recipeUsageError) Error() string { return "recipe: " + e.reason }
+
+func (e *recipeUsageError) humanFacts() []string { return []string{e.reason} }
+
+// recipeInputsMismatchText is an invocation the argument parser or the recipe
+// package refused: their text is untyped, so it is not shown (#917, K3).
+const recipeInputsMismatchText = "the recipe's inputs did not match; run /recipes to see them"
+
 func invokeRecipe(out io.Writer, sess *replSession, r recipe.Recipe, line, command string) string {
 	fail := func(err error) string {
-		_, _ = fmt.Fprintln(out, gitContextText(err.Error()))
+		_, _ = fmt.Fprintln(out, "recipe: "+describeFailure(err).line(recipeInputsMismatchText))
 		_, _ = fmt.Fprintf(out, "usage: %s\n", recipeUsage(r))
 		for _, input := range r.Inputs {
 			required := "required"
@@ -319,7 +339,7 @@ func invokeRecipe(out io.Writer, sess *replSession, r recipe.Recipe, line, comma
 		return ""
 	}
 	if !utf8.ValidString(line) {
-		return fail(errors.New("recipe: invocation contains invalid UTF-8"))
+		return fail(&recipeUsageError{"invocation contains invalid UTF-8"})
 	}
 	argv, err := mcpstdio.ParseCommand(strings.TrimPrefix(line, command))
 	if err != nil {
@@ -338,16 +358,16 @@ func invokeRecipe(out io.Writer, sess *replSession, r recipe.Recipe, line, comma
 		separatorBytes = len(recipeContextSeparator)
 	}
 	if len(goal)+len(expandedContext)+separatorBytes > maxGoalBytes {
-		return fail(fmt.Errorf("recipe: expanded message exceeds %d bytes", maxGoalBytes))
+		return fail(&recipeUsageError{fmt.Sprintf("expanded message exceeds %d bytes", maxGoalBytes)})
 	}
 	if expandedContext != "" {
 		goal += recipeContextSeparator + expandedContext
 	}
 	if !utf8.ValidString(goal) {
-		return fail(errors.New("recipe: expanded message contains invalid UTF-8"))
+		return fail(&recipeUsageError{"expanded message contains invalid UTF-8"})
 	}
 	if strings.TrimSpace(goal) == "" {
-		return fail(errors.New("recipe: expanded message is blank"))
+		return fail(&recipeUsageError{"expanded message is blank"})
 	}
 	if r.ModelHint != nil {
 		sess.recipeHint = &recipeInvocationHint{command: command, hint: *r.ModelHint}

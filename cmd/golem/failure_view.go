@@ -12,6 +12,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/agentflow"
+	"github.com/kstruzzieri/go-llm/analysis"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/conversation"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
@@ -283,6 +284,7 @@ var sentinelSentences = []struct {
 	{memory.ErrRecordNotFound, "no record matches that id"},
 	{memory.ErrBadPromotion, "the promotion target must be semantic or episodic"},
 	{conversation.ErrNotFound, "no saved session matches"},
+	{analysis.ErrSupportVerifyMalformed, "the verifier's reply was malformed"},
 }
 
 // sentinelText is golem's fixed sentence for a sentinel or typed refusal in

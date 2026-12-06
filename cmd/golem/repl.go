@@ -491,7 +491,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 	defer cancel()
 	if err := refreshProjectContext(runCtx, out, sess); err != nil {
-		_, _ = fmt.Fprintln(out, gitContextText(err.Error()))
+		_, _ = fmt.Fprintln(out, describeFailure(err).line(projectContextNotInstalledText))
 		return agent.Result{}, err
 	}
 

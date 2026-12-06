@@ -824,10 +824,10 @@ func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
 		t.Fatalf("recommendation outcomes = %+v", outcomes)
 	}
 	got := fatalLine(err, copyFacts(t, true, false, false), consoleStyle{})
-	if strings.Contains(got, "p/second") {
-		t.Errorf("fatal diagnostic repeats a shared problem:\n%s", got)
+	if strings.Count(got, "p's recommended model is not confirmed") != 1 || strings.Contains(got, "p/") {
+		t.Errorf("fatal diagnostic repeats a shared problem or names a listed model:\n%s", got)
 	}
-	for _, want := range []string{"no recommended model could be confirmed", "p/first is not confirmed to call tools", "The tool-call check was inconclusive."} {
+	for _, want := range []string{"no recommended model could be confirmed", "p's recommended model is not confirmed to call tools", "The tool-call check was inconclusive."} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
 		}
@@ -872,13 +872,15 @@ func TestRecommendationKeepsDistinctInconclusiveEvidence(t *testing.T) {
 			{Detail: fingerprint.DetailCutOff, ExpiresAt: soon.Add(time.Hour), Known: true},
 			{Detail: fingerprint.DetailCutOff, ExpiresAt: soon.Add(10 * time.Second), Known: true}, // the minute first shows, another expiry
 		}, copyFacts(t, true, false, false))
-		for _, want := range []string{"p/first", "p/second", "p/fourth", "p/fifth", "the reply hit its length limit", "the server rejected both test requests"} {
+		// first, second, fourth and fifth: each names the provider, never the
+		// listed model (#917).
+		for _, want := range []string{"the reply hit its length limit", "the server rejected both test requests"} {
 			if !strings.Contains(got, want) {
 				t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
 			}
 		}
-		if strings.Contains(got, "p/third") {
-			t.Errorf("fatal diagnostic repeats an identical problem:\n%s", got)
+		if n := strings.Count(got, "p's recommended model is not confirmed to call tools"); n != 4 || strings.Contains(got, "p/") {
+			t.Errorf("fatal diagnostic has %d problems, want 4 (an identical one collapses), or names a listed model:\n%s", n, got)
 		}
 	})
 	t.Run("one minute, drawn between the expiries", func(t *testing.T) {
@@ -889,7 +891,7 @@ func TestRecommendationKeepsDistinctInconclusiveEvidence(t *testing.T) {
 			{Detail: fingerprint.DetailCutOff, ExpiresAt: at(5), Known: true},  // expired when drawn
 			{Detail: fingerprint.DetailCutOff, ExpiresAt: at(55), Known: true}, // still holds
 		}, rf)
-		if !strings.Contains(got, "p/late") || !strings.Contains(got, "Its cooldown expires at 10:30.") {
+		if strings.Count(got, "p's recommended model is not confirmed") != 2 || !strings.Contains(got, "Its cooldown expires at 10:30.") {
 			t.Errorf("the cooldown that still holds is not shown:\n%s", got)
 		}
 	})
@@ -956,7 +958,7 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 	var calls []string
 	_, outs, _ := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: keys}, chainRoute{label: "agent"}, endpoint, &fakeToolResolver{errs: errs})
 	rf := copyFacts(t, true, false, false)
-	if got := entryTextOf(outcomeEntry(outs, callerFatal, rf)); got.headline != "p refused the tool check for p/c0 (HTTP 401)" || got.fix != "check its api key in ~/proj/models.json" {
+	if got := entryTextOf(outcomeEntry(outs, callerFatal, rf)); got.headline != "p refused the tool check for p's recommended model (HTTP 401)" || got.fix != "check its api key in ~/proj/models.json" {
 		t.Errorf("401 entry = %+v", got)
 	}
 
@@ -1882,7 +1884,7 @@ func TestOutcomeChainLine(t *testing.T) {
 		{chainOutcome{selector: "local/m", key: k, position: 2, roles: []string{"fb"}, cause: outcomeDeferred}, "  fallback 2 fb · local/m  deferred"},
 		{chainOutcome{selector: "local/m", key: k, position: 1, cause: outcomeNotListed}, "  fallback 1 local/m  not listed"},
 		{chainOutcome{selector: "m", key: provider.ModelKey{Model: "m"}, position: 1, cause: outcomeLookupFailed}, "  fallback 1 m  lookup failed"},
-		{chainOutcome{chain: chainRecommend, key: k, position: -1, cause: outcomePassed}, "  recommended local/m  passed"},
+		{chainOutcome{chain: chainRecommend, key: k, position: -1, cause: outcomePassed}, "  recommended model on local  passed"},
 		{chainOutcome{selector: "local/m", key: k, position: 1, roles: []string{"a", "b"}, cause: outcomeNoToolCall}, "  fallback 1 a, b · local/m  no tool call"},
 	} {
 		if got := outcomeChainLine(tt.o, time.Time{}); got != tt.want {
@@ -2047,5 +2049,92 @@ func TestInconclusiveCooldownClock(t *testing.T) {
 		if got := strings.Join(wrapParts(reason, width, "", ""), "\n"); !strings.Contains(got, "Dec 6 00:30") {
 			t.Fatalf("width %d split the cooldown time:\n%s", width, got)
 		}
+	}
+}
+
+// TestRecommendationNamesSelector pins that a recommendation outcome's human
+// renderers name the configured provider, never the model name the server's
+// listing chose, and never a count (#917 §7.2): the entry headline and repair,
+// the -v chain line, and main's fatal block.
+func TestRecommendationNamesSelector(t *testing.T) {
+	first, second := hostileText+"a", hostileText+"b"
+	count := regexp.MustCompile(`\d+ models?\b`)
+	rf := copyFacts(t, true, false, false)
+	rec := func(cause outcomeCause, l lookupDetail) chainOutcome {
+		return chainOutcome{chain: chainRecommend, key: provider.ModelKey{Provider: "p", Model: first}, position: -1, cause: cause, lookup: l}
+	}
+	http400 := lookupDetail{kind: lookupHTTP, status: http.StatusBadRequest}
+	for _, tt := range []struct {
+		name string
+		o    chainOutcome
+		line string
+	}{
+		{"inconclusive", rec(outcomeInconclusive, lookupDetail{}), "  recommended model on p  inconclusive"},
+		{"not checked", rec(outcomeNotChecked, lookupDetail{}), "  recommended model on p  not checked"},
+		{"not declared", rec(outcomeNotDeclared, lookupDetail{}), "  recommended model on p  not declared"},
+		{"no tool call", rec(outcomeNoToolCall, lookupDetail{}), "  recommended model on p  no tool call"},
+		{"check failed", rec(outcomeCheckFailed, lookupDetail{}), "  recommended model on p  check failed"},
+		{"check failed http", rec(outcomeCheckFailed, http400), "  recommended model on p  check failed"},
+		{"check refused", rec(outcomeCheckFailed, lookupDetail{kind: lookupHTTP, status: http.StatusUnauthorized}), "  recommended model on p  check failed"},
+		{"passed", rec(outcomePassed, lookupDetail{}), "  recommended model on p  passed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := outcomeChainLine(tt.o, time.Time{}); got != tt.line {
+				t.Errorf("chain line = %q, want %q", got, tt.line)
+			}
+			if tt.o.cause == outcomePassed {
+				return
+			}
+			e := entryTextOf(outcomeEntry([]chainOutcome{tt.o}, callerFatal, rf))
+			all := e.headline + "\n" + e.reason + "\n" + e.fix
+			assertNoHostile(t, all)
+			if !strings.Contains(e.headline, "p's recommended model") || count.MatchString(all) {
+				t.Errorf("entry does not name the provider, or counts:\n%s", all)
+			}
+		})
+	}
+	// A provider-less recommendation outcome keeps its wording.
+	if got := outcomeChainLine(chainOutcome{chain: chainRecommend, position: -1, cause: outcomeNoCandidate}, time.Time{}); got != "  recommended   no candidate" {
+		t.Errorf("provider-less chain line = %q", got)
+	}
+
+	// The real path: run 1 checks the first candidate (inconclusive), which
+	// spends the run's allowance, so the second is not checked and main prints
+	// its fatal block. Run 2 leaves the first on its cooldown and checks the
+	// second, which passes.
+	// mcConfig writes names with %q, so the real run's names hold the marker
+	// without the escape.
+	first, second = hostileMarker+"-a", hostileMarker+"-b"
+	srv := newMCServer(t)
+	srv.ids = []string{first, second}
+	srv.reply = rejectChecks(first)
+	cfg := strings.Replace(mcConfig(srv.URL, "openai-compat", first, second), `"defaults": {"agent": "r0"}`, `"defaults": {}`, 1)
+	e := newMCEnv(t, cfg)
+	exit, _, stderr := runMainEnv(t, []string{"XDG_DATA_HOME=" + os.Getenv("XDG_DATA_HOME")}, "-config", e.cfg, "-root", e.root, "-no-probe", "-no-session", "-no-memory", "-no-rag",
+		"-no-project-context", "-no-git-context", "-no-auto-index", "-v", "-p", "say done")
+	if exit == 0 {
+		t.Fatalf("run 1 exit 0, want the unconfirmed recommendation to stop it:\n%s", stderr)
+	}
+	fatal := fatalFrom(t, stderr, recommendationUnconfirmed)
+	assertNoHostile(t, fatal)
+	for _, want := range []string{"lc's recommended model is not confirmed to call tools", "lc's recommended model was not checked"} {
+		if !strings.Contains(flat(fatal), want) {
+			t.Errorf("fatal block lacks %q:\n%s", want, fatal)
+		}
+	}
+	if count.MatchString(fatal) {
+		t.Errorf("fatal block counts models:\n%s", fatal)
+	}
+	stderr, err := autoRun(t, e, []string{"-v"}, func(*replSession) error { return nil })
+	if err != nil {
+		t.Fatalf("run 2 = %v\n%s", err, stderr)
+	}
+	if srv.checksOf(second) == 0 {
+		t.Fatalf("the second candidate was never checked:\n%s", stderr)
+	}
+	d := detailsOf(stderr)
+	assertNoHostile(t, d)
+	if !regexp.MustCompile(`(?m)^  recommended model on lc  inconclusive\b`).MatchString(d) || !strings.Contains(d, "\n  recommended model on lc  passed\n") || count.MatchString(d) {
+		t.Errorf("-v chain listing:\n%s", d)
 	}
 }

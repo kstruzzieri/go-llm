@@ -111,6 +111,17 @@ func (o chainOutcome) display() string {
 	return o.selector
 }
 
+// shown is the outcome's model as a human line names it. A recommendation
+// candidate's model name is the server's listing's, so the line names the
+// configured provider instead (#917); every other outcome names its display
+// selector.
+func (o chainOutcome) shown() []textPart {
+	if o.chain == chainRecommend && o.key.Provider != "" {
+		return parts(field(o.key.Provider), "'s recommended model")
+	}
+	return parts(field(o.display()))
+}
+
 // chainRoute is the chain a preflight checks. label is the frozen warning
 // label (the use case for the active chain, dispatchPreflightLabel for
 // dispatch). Human copy never uses label.
@@ -670,7 +681,7 @@ func parts(items ...any) []textPart {
 func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) attentionEntry {
 	o := group[0]
 	e := attentionEntry{consequence: caller.consequenceFor(o.cause, len(group)), detail: lookupDetailText(o.lookup)}
-	sel := []textPart{field(o.display())}
+	sel := o.shown()
 	if o.chainLen > 1 {
 		pos := " (primary)"
 		if o.position > 0 {
@@ -721,7 +732,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 			case status == http.StatusRequestTimeout || status >= 500:
 				e.fix = parts("check ", prov, "'s service status, then retry the tool check")
 			default:
-				e.fix = parts("check that ", prov, " accepts tool-call requests for ", field(o.display()))
+				e.fix = parts("check that ", prov, " accepts tool-call requests for ", o.shown())
 			}
 		case o.lookup.kind != lookupOther:
 			e.headline, e.fix = lookupEntry(group, sel, rf)
@@ -876,11 +887,11 @@ func declareFixLed(o chainOutcome, rf repairFacts, lead string) []textPart {
 	var fix []textPart
 	switch {
 	case rf.edits():
-		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in ", cleanPart(rf.configPath))
+		fix = parts(lead+", declare "+caps+" for ", o.shown(), " in ", cleanPart(rf.configPath))
 	case rf.creates():
-		fix = parts(lead+", create ", cleanPart(rf.configPath), " declaring "+caps+" for ", field(o.display()))
+		fix = parts(lead+", create ", cleanPart(rf.configPath), " declaring "+caps+" for ", o.shown())
 	default:
-		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in your models.json")
+		fix = parts(lead+", declare "+caps+" for ", o.shown(), " in your models.json")
 	}
 	fix = parts(fix, ", then restart golem (see docs/golem.md, Capability checks)")
 	if rf.probeAllPointer(o) {
@@ -956,7 +967,8 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 
 // outcomeChainLine is one -v line of a startup chain check: the entry's
 // position padded to 11 columns, its roles and selector (each cleaned; " · "
-// only when a role names it), then the outcome's short code. An inconclusive
+// only when a role names it; a recommendation candidate is "model on" its
+// provider), then the outcome's short code. An inconclusive
 // code adds its stored reason and, while it holds at now, its cooldown's end;
 // a zero now is the time the line is drawn (displayNow).
 func outcomeChainLine(o chainOutcome, now time.Time) string {
@@ -972,6 +984,9 @@ func outcomeChainLine(o chainOutcome, now time.Time) string {
 		roles = append(roles, displayField(r))
 	}
 	who := displayField(o.display())
+	if o.chain == chainRecommend && o.key.Provider != "" { // never the listing's name (#917)
+		who = "model on " + displayField(o.key.Provider)
+	}
 	if len(roles) > 0 {
 		who = strings.Join(roles, ", ") + " · " + who
 	}

@@ -1325,3 +1325,41 @@ func TestRunWiresGroundingThroughStartup(t *testing.T) {
 		})
 	}
 }
+
+// A grounding check that fails after a completed answer with retrieved,
+// complete evidence prints the failure view, never the judge's text: the
+// verifier's malformed reply by its sentence, anything else by golem's
+// fallback. The machine report keeps its stable codes (#917).
+func TestGroundingDiagnosticSafe(t *testing.T) {
+	hostile := errors.New(hostileText)
+	for _, tc := range []struct {
+		name     string
+		judgeErr error // the judge's failure; nil fails newJudge instead
+		want     string
+	}{
+		{"judge failure", hostile, "grounding · error · judge_failed: the check did not finish"},
+		{"malformed reply", fmt.Errorf("%w: %v", analysis.ErrSupportVerifyMalformed, hostile), "grounding · error · judge_failed: the verifier's reply was malformed"},
+		{"judge construction", nil, "grounding · error · judge_failed: the check did not finish"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, c := groundedFixture(t, 2)
+			j := &stubJudge{err: tc.judgeErr}
+			svc := testGroundingService(j, rec)
+			if tc.judgeErr == nil {
+				svc.newJudge = func() (groundingJudge, func() int, error) { return nil, nil, hostile }
+			}
+			rep, diag, show := svc.verify(t.Context(), "the answer", c, nil)
+			if !show || (tc.judgeErr != nil) != (j.calls == 1) {
+				t.Fatalf("show = %v, judge calls = %d; the real path must reach the judge", show, j.calls)
+			}
+			if got := groundingSummaryLine(rep, diag); got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
+			}
+			assertNoHostile(t, diag)
+			raw, err := json.Marshal(rep)
+			if err != nil || strings.Contains(string(raw), hostileMarker) || rep.Status != groundingError || rep.Reason != groundingReasonJudgeFailed {
+				t.Errorf("report = %s (%v), want judge_failed and no marker", raw, err)
+			}
+		})
+	}
+}

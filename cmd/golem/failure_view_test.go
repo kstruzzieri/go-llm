@@ -16,6 +16,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/agentflow"
+	"github.com/kstruzzieri/go-llm/analysis"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/conversation"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
@@ -25,6 +26,7 @@ import (
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/recipe"
 	"github.com/kstruzzieri/go-llm/signing"
 )
 
@@ -602,6 +604,64 @@ func TestChangedErrorChains(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("recipe usage", func(t *testing.T) {
+		_, err := bindPositionalArgs([]recipe.Input{{Name: "a"}}, []string{"x", "y"})
+		const old = "recipe: too many arguments (want at most 1)"
+		var typed *recipeUsageError
+		if !errors.As(err, &typed) || err.Error() != old || fmt.Errorf("recipe: too many arguments (want at most %d)", 1).Error() != old {
+			t.Fatalf("err = %#v (%v), want a *recipeUsageError reading %q", err, err, old)
+		}
+		if errors.Unwrap(err) != nil || errors.Is(err, errConsentNotShown) || exitCodeFor(err) != 1 {
+			t.Error("the recipe usage error gained a chain or changed its exit code")
+		}
+		if got := describeFailure(err).line("x"); got != "too many arguments (want at most 1)" {
+			t.Errorf("human = %q", got)
+		}
+	})
+
+	t.Run("config dir", func(t *testing.T) {
+		for _, tc := range []struct {
+			env map[string]string
+			why string
+		}{
+			{map[string]string{"XDG_CONFIG_HOME": "rel"}, "XDG_CONFIG_HOME is relative and HOME unset"},
+			{map[string]string{}, "HOME and XDG_CONFIG_HOME unset"},
+			{map[string]string{"HOME": "rel"}, "HOME is relative"},
+		} {
+			_, err := loadProjectContextDocs(t.Context(), t.TempDir(), func(k string) string { return tc.env[k] })
+			old := fmt.Errorf("golem: cannot locate config dir (%s)", tc.why).Error()
+			var typed *configDirError
+			if !errors.As(err, &typed) || err.Error() != old {
+				t.Fatalf("err = %#v (%v), want a *configDirError reading %q", err, err, old)
+			}
+			if errors.Unwrap(err) != nil || errors.Is(err, datadir.ErrNoDataDir) || exitCodeFor(err) != 1 {
+				t.Error("the config dir error gained a chain or changed its exit code")
+			}
+			want := "golem could not find its config folder (" + tc.why + "); set HOME or XDG_CONFIG_HOME to an absolute path, then restart golem"
+			if got := describeFailure(err).line("x"); got != want {
+				t.Errorf("human = %q, want %q", got, want)
+			}
+		}
+	})
+
+	t.Run("project context trust", func(t *testing.T) {
+		cause := &os.PathError{Op: "open", Path: "/" + hostileText + "/AGENTS.md", Err: syscall.EACCES}
+		var expected [32]byte
+		err := error(projectContextState{}.requirementError(expected, cause))
+		zeros := "sha256:" + strings.Repeat("0", 64)
+		old := fmt.Sprintf("project context untrusted: expected %s; actual %s", zeros, "unavailable: "+gitContextText(cause.Error()))
+		var typed *projectContextTrustError
+		if !errors.As(err, &typed) || err.Error() != old {
+			t.Fatalf("err = %v, want a *projectContextTrustError reading %q", err, old)
+		}
+		if errors.Unwrap(err) != nil || errors.Is(err, os.ErrPermission) || exitCodeFor(err) != 1 {
+			t.Error("the trust error gained a chain or changed its exit code")
+		}
+		if got := describeFailure(err).line("x"); got != "project context untrusted: expected "+zeros+"; actual unavailable: permission denied" {
+			t.Errorf("human = %q", got)
+		}
+	})
 }
 
 // TestSentinelTableComplete: every sentinel golem matches reads a fixed
@@ -615,7 +675,7 @@ func TestSentinelTableComplete(t *testing.T) {
 		provider.ErrRouterClosed, provider.ErrProviderMismatch, provider.ErrContentDenied, provider.ErrDestinationInvalid,
 		agenttools.ErrSandboxPolicy, errInterruptedUndoPending, errCheckpointLeaseHeld,
 		memory.ErrNotFound, memory.ErrAmbiguous, memory.ErrBadScope, memory.ErrRecordIntegrity, memory.ErrRecordNotFound, memory.ErrBadPromotion,
-		conversation.ErrNotFound, &agentflow.EnvNotSetError{Name: "API_TOKEN"},
+		conversation.ErrNotFound, &agentflow.EnvNotSetError{Name: "API_TOKEN"}, analysis.ErrSupportVerifyMalformed,
 	} {
 		got, ok := sentinelText(fmt.Errorf("%s: %w", hostileText, s))
 		if !ok || got == "" {
