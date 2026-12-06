@@ -2066,19 +2066,28 @@ func TestRecommendationNamesSelector(t *testing.T) {
 		return chainOutcome{chain: chainRecommend, key: provider.ModelKey{Provider: "p", Model: first}, position: -1, cause: cause, lookup: l}
 	}
 	http400 := lookupDetail{kind: lookupHTTP, status: http.StatusBadRequest}
+	const declare = `if you know it calls tools, declare "chat", "stream" and "tool_call" for p's recommended model in ~/proj/models.json, then restart golem (see docs/golem.md, Capability checks)`
 	for _, tt := range []struct {
-		name string
-		o    chainOutcome
-		line string
+		name                    string
+		o                       chainOutcome
+		line                    string
+		headline, reason, fixed string // the entry, whole
 	}{
-		{"inconclusive", rec(outcomeInconclusive, lookupDetail{}), "  recommended model on p  inconclusive"},
-		{"not checked", rec(outcomeNotChecked, lookupDetail{}), "  recommended model on p  not checked"},
-		{"not declared", rec(outcomeNotDeclared, lookupDetail{}), "  recommended model on p  not declared"},
-		{"no tool call", rec(outcomeNoToolCall, lookupDetail{}), "  recommended model on p  no tool call"},
-		{"check failed", rec(outcomeCheckFailed, lookupDetail{}), "  recommended model on p  check failed"},
-		{"check failed http", rec(outcomeCheckFailed, http400), "  recommended model on p  check failed"},
-		{"check refused", rec(outcomeCheckFailed, lookupDetail{kind: lookupHTTP, status: http.StatusUnauthorized}), "  recommended model on p  check failed"},
-		{"passed", rec(outcomePassed, lookupDetail{}), "  recommended model on p  passed"},
+		{"inconclusive", rec(outcomeInconclusive, lookupDetail{}), "  recommended model on p  inconclusive",
+			"p's recommended model is not confirmed to call tools", "The tool-call check was inconclusive.", declare},
+		{"not checked", rec(outcomeNotChecked, lookupDetail{}), "  recommended model on p  not checked",
+			"p's recommended model was not checked", "This run's automatic checks are used up.", declare},
+		{"not declared", rec(outcomeNotDeclared, lookupDetail{}), "  recommended model on p  not declared",
+			"p's recommended model is not declared with chat, stream and tool_call", "", declare},
+		{"no tool call", rec(outcomeNoToolCall, lookupDetail{}), "  recommended model on p  no tool call",
+			"p's recommended model is recorded as not calling tools", "", declare},
+		{"check failed", rec(outcomeCheckFailed, lookupDetail{}), "  recommended model on p  check failed",
+			"p's recommended model's tool-call check failed", "", "run golem again; if it keeps failing and you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for p's recommended model in ~/proj/models.json, then restart golem (see docs/golem.md, Capability checks)"},
+		{"check failed http", rec(outcomeCheckFailed, http400), "  recommended model on p  check failed",
+			"p's recommended model's tool-call check failed (HTTP 400)", "", "check that p accepts tool-call requests for p's recommended model"},
+		{"check refused", rec(outcomeCheckFailed, lookupDetail{kind: lookupHTTP, status: http.StatusUnauthorized}), "  recommended model on p  check failed",
+			"p refused the tool check for p's recommended model (HTTP 401)", "", "check its api key in ~/proj/models.json"},
+		{"passed", rec(outcomePassed, lookupDetail{}), "  recommended model on p  passed", "", "", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := outcomeChainLine(tt.o, time.Time{}); got != tt.line {
@@ -2090,8 +2099,8 @@ func TestRecommendationNamesSelector(t *testing.T) {
 			e := entryTextOf(outcomeEntry([]chainOutcome{tt.o}, callerFatal, rf))
 			all := e.headline + "\n" + e.reason + "\n" + e.fix
 			assertNoHostile(t, all)
-			if !strings.Contains(e.headline, "p's recommended model") || count.MatchString(all) {
-				t.Errorf("entry does not name the provider, or counts:\n%s", all)
+			if e.headline != tt.headline || e.reason != tt.reason || e.fix != tt.fixed || count.MatchString(all) {
+				t.Errorf("entry =\n%s\nwant\n%s\n%s\n%s", all, tt.headline, tt.reason, tt.fixed)
 			}
 		})
 	}
@@ -2118,25 +2127,31 @@ func TestRecommendationNamesSelector(t *testing.T) {
 	if exit == 0 {
 		t.Fatalf("run 1 exit 0, want the unconfirmed recommendation to stop it:\n%s", stderr)
 	}
-	// The complete stderr, progress lines included: a candidate's name came
-	// from the server's listing (#917 B3).
+	// The complete stderr, progress lines and fatal block included, whole: a
+	// candidate's name came from the server's listing (#917 B3). Only the
+	// cooldown's clock time varies.
 	assertNoHostile(t, stderr)
-	for _, want := range []string{
-		`capability check: a model on "lc" at "127.0.0.1:`,
-		`capability check: a model on "lc" not checked: this run's automatic checks are used up`,
-	} {
-		if !strings.Contains(stderr, want) {
-			t.Errorf("run 1 stderr lacks %q:\n%s", want, stderr)
-		}
-	}
-	fatal := fatalFrom(t, stderr, recommendationUnconfirmed)
-	for _, want := range []string{"lc's recommended model is not confirmed to call tools", "lc's recommended model was not checked"} {
-		if !strings.Contains(flat(fatal), want) {
-			t.Errorf("fatal block lacks %q:\n%s", want, fatal)
-		}
-	}
-	if count.MatchString(fatal) {
-		t.Errorf("fatal block counts models:\n%s", fatal)
+	fix := `if you know it calls tools, declare "chat", "stream" and "tool_call" for lc's recommended model in ` + e.cfg +
+		`, then run again (see docs/golem.md, Capability checks)`
+	want := "── model servers ── where this session's model requests can go ─────────────────\n" +
+		"On this machine (allowed automatically)\n" +
+		"  lc  " + srv.URL + "\n" +
+		"      used for  chat\n" +
+		"      checks    capabilities, model list\n" +
+		`capability check: a model on "lc" at "` + strings.TrimPrefix(srv.URL, "http://") + `" via chat-stream-tools: reserving 2 requests, each requesting up to 2048 output tokens` + "\n" +
+		`capability check: a model on "lc" finished: 2 requests sent` + "\n" +
+		`capability check: a model on "lc" not checked: this run's automatic checks are used up` + "\n\n" +
+		"golem: no recommended model could be confirmed to call tools\n" +
+		"   1  lc's recommended model is not confirmed to call tools\n" +
+		"      The tool-call check was inconclusive: the server rejected both test requests. Its cooldown expires at TIME.\n" +
+		"      Golem does not start.\n" +
+		"      Fix: " + fix + "\n" +
+		"   2  lc's recommended model was not checked\n" +
+		"      This run's automatic checks are used up.\n" +
+		"      Golem does not start.\n" +
+		"      Fix: " + fix + "\n"
+	if got := regexp.MustCompile(`expires at [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}\.`).ReplaceAllString(stderr, "expires at TIME."); got != want {
+		t.Errorf("run 1 stderr =\n%s\nwant\n%s", got, want)
 	}
 	stderr, err := autoRun(t, e, []string{"-v"}, func(*replSession) error { return nil })
 	if err != nil {
