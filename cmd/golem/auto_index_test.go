@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1228,5 +1229,41 @@ func TestAutoIndexHumanLineErrnoOnly(t *testing.T) {
 				assertNoHostile(t, n)
 			}
 		})
+	}
+}
+
+// A rebuild the auto-index must refuse keeps golem's own repair on the
+// human line (#917): the refusal's facts are golem's, so the failure view,
+// not errno words alone, renders it, and the damaged generation's path
+// stays out of the line: only its errno words print. A failure under a
+// workspace path is TestAutoIndexHumanLineErrnoOnly's missing root.
+func TestAutoIndexRebuildRefusalKeepsRepair(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a file in place of a directory reads as missing on Windows, which needs no refusal")
+	}
+	dbPath := filepath.Join(t.TempDir(), "k.db")
+	gen := publishTestGenerationVS(t, dbPath, "workspace:k", strings.Repeat("a", 32), "ollama/nomic")
+	// The generation's folder becomes a file: its metadata cannot be read,
+	// and whether it holds managed sources cannot be checked.
+	if err := os.RemoveAll(filepath.Dir(gen.dbPath)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Dir(gen.dbPath), []byte("not a folder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var errno syscall.Errno
+	if _, err := os.Lstat(gen.dbPath); !errors.As(err, &errno) {
+		t.Fatalf("Lstat(generation) = %v, want an errno", err)
+	}
+	root := t.TempDir()
+	writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
+	var notices []string
+	job := newAutoIndexTestJob(root, dbPath, autoIndexTestEmbedder("ollama/nomic", ""), &notices)
+	runAutoIndex(context.Background(), job)
+	defer func() { _ = job.ready.close() }()
+	want := "warning: automatic workspace index failed: refusing workspace rebuild: cannot verify damaged index for managed sources (" +
+		errno.Error() + "); back up or remove the damaged index before rebuilding; using file and search tools"
+	if len(notices) == 0 || notices[len(notices)-1] != want || strings.Count(strings.Join(notices, "\n"), "workspace index failed") != 1 {
+		t.Fatalf("notices = %q, want them to end in %q, once", notices, want)
 	}
 }
