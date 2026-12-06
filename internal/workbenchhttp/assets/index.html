@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Golem Workbench</title>
+  <link rel="stylesheet" href="/assets/workbench.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="workbench-header">
+    <div class="status-ribbon" id="status-ribbon">
+      <div class="ribbon-brand">
+        <h1 class="brand-title">Golem Workbench</h1>
+        <span class="mode-tag" id="mode-tag">read-only</span>
+      </div>
+      <dl class="ribbon-metrics" aria-label="Operational summary">
+        <div class="ribbon-item">
+          <dt>Config</dt>
+          <dd id="ribbon-config">-</dd>
+        </div>
+        <div class="ribbon-item">
+          <dt>Backends</dt>
+          <dd id="ribbon-backends">-</dd>
+        </div>
+        <div class="ribbon-item">
+          <dt>Attention</dt>
+          <dd id="ribbon-attention">0</dd>
+        </div>
+        <div class="ribbon-item">
+          <dt>Status</dt>
+          <dd id="ribbon-poll-state">Connecting</dd>
+        </div>
+      </dl>
+    </div>
+
+    <nav class="tab-bar" aria-label="Workbench" id="tab-bar"></nav>
+  </header>
+
+  <div class="banners" id="banners"></div>
+  <div class="visually-hidden" id="live-announcer" aria-live="polite" aria-atomic="true"></div>
+
+  <main id="main-content" class="workbench-main" tabindex="-1">
+    <p class="empty-state" id="boot-status">Initializing session...</p>
+  </main>
+
+  <footer class="workbench-footer">
+    <p id="coverage-footer"></p>
+  </footer>
+
+  <script type="module" src="/assets/boot.js"></script>
+</body>
+</html>

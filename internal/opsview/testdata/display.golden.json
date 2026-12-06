@@ -1,0 +1,224 @@
+{
+  "config_revision_short": "3f9c1a",
+  "backend_summary": "1 ok, 1 not observed",
+  "backends": [
+    {
+      "id": "llamacpp",
+      "summary": "llama-swap v235 supported; ok, checked 1s ago; observed since 2026-10-05T09:00:00.000Z, 0 gaps",
+      "retry_text": "",
+      "checked_age_ms": 1000,
+      "support_label": "supported",
+      "code_label": ""
+    },
+    {
+      "id": "opencode",
+      "summary": "remote endpoint; not observed",
+      "retry_text": "",
+      "checked_age_ms": null,
+      "support_label": "not_observed",
+      "code_label": "remote endpoint, not observed"
+    }
+  ],
+  "models": [
+    {
+      "id": "llamacpp/alias-name",
+      "provider": "llamacpp",
+      "backend_model": "alias-name",
+      "configured": true,
+      "residency": {
+        "state": "unknown",
+        "detail": "not confirmed as a llama-swap model ID; llama-swap /running",
+        "age_ms": 1000,
+        "stale": false
+      },
+      "activity": {
+        "state": "unknown",
+        "detail": "llama-swap v235 publishes no reliable in-flight snapshot",
+        "age_ms": 1000,
+        "stale": false
+      },
+      "used_by_text": "-",
+      "used_by_labels": [],
+      "loads_text": "-",
+      "stats": [
+        {
+          "window": "15m",
+          "available": false,
+          "summary": "n/a (not confirmed as a llama-swap model ID)",
+          "unavailable_reason": "not confirmed as a llama-swap model ID",
+          "calls_text": "n/a",
+          "errors_text": "n/a",
+          "prompt_processed_text": "n/a",
+          "prompt_usage_text": "n/a",
+          "output_tokens_text": "n/a",
+          "prefill_tps_text": "n/a",
+          "decode_tps_text": "n/a",
+          "duration_text": "n/a",
+          "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
+          "stale": false,
+          "age_ms": 1000
+        },
+        {
+          "window": "1h",
+          "available": false,
+          "summary": "n/a (not confirmed as a llama-swap model ID)",
+          "unavailable_reason": "not confirmed as a llama-swap model ID",
+          "calls_text": "n/a",
+          "errors_text": "n/a",
+          "prompt_processed_text": "n/a",
+          "prompt_usage_text": "n/a",
+          "output_tokens_text": "n/a",
+          "prefill_tps_text": "n/a",
+          "decode_tps_text": "n/a",
+          "duration_text": "n/a",
+          "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
+          "stale": false,
+          "age_ms": 1000
+        }
+      ]
+    },
+    {
+      "id": "llamacpp/gemma4:31b",
+      "provider": "llamacpp",
+      "backend_model": "gemma4:31b",
+      "configured": true,
+      "residency": {
+        "state": "loaded",
+        "detail": "first observed 14m ago; llama-swap /running",
+        "age_ms": 1000,
+        "stale": false
+      },
+      "activity": {
+        "state": "unknown",
+        "detail": "llama-swap v235 publishes no reliable in-flight snapshot; last completed 2026-10-05T09:58:00.000Z",
+        "age_ms": 1000,
+        "stale": false
+      },
+      "used_by_text": "agent",
+      "used_by_labels": [
+        "agent"
+      ],
+      "loads_text": "1 observed loads (sampled every 2s); last loaded at 2026-10-05T09:46:00.000Z",
+      "stats": [
+        {
+          "window": "15m",
+          "available": true,
+          "summary": "1 calls, 0 errors; decode n=1 (too few samples); retained history unknown",
+          "unavailable_reason": "",
+          "calls_text": "1",
+          "errors_text": "0",
+          "prompt_processed_text": "900 (n=1)",
+          "prompt_usage_text": "n/a (no reported values)",
+          "output_tokens_text": "300 (n=1)",
+          "prefill_tps_text": "n/a (too few samples, n=1)",
+          "decode_tps_text": "n/a (too few samples, n=1)",
+          "duration_text": "n/a (too few samples, n=1)",
+          "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
+          "stale": false,
+          "age_ms": 1000
+        },
+        {
+          "window": "1h",
+          "available": true,
+          "summary": "1 calls, 0 errors; decode n=1 (too few samples); retained history unknown",
+          "unavailable_reason": "",
+          "calls_text": "1",
+          "errors_text": "0",
+          "prompt_processed_text": "900 (n=1)",
+          "prompt_usage_text": "n/a (no reported values)",
+          "output_tokens_text": "300 (n=1)",
+          "prefill_tps_text": "n/a (too few samples, n=1)",
+          "decode_tps_text": "n/a (too few samples, n=1)",
+          "duration_text": "n/a (too few samples, n=1)",
+          "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
+          "stale": false,
+          "age_ms": 1000
+        }
+      ]
+    },
+    {
+      "id": "llamacpp/qwen3-embedding:8b",
+      "provider": "llamacpp",
+      "backend_model": "qwen3-embedding:8b",
+      "configured": true,
+      "residency": {
+        "state": "unloaded",
+        "detail": "llama-swap /running",
+        "age_ms": 1000,
+        "stale": false
+      },
+      "activity": {
+        "state": "unknown",
+        "detail": "llama-swap v235 publishes no reliable in-flight snapshot; last completed 2026-10-05T09:59:00.000Z",
+        "age_ms": 1000,
+        "stale": false
+      },
+      "used_by_text": "embedding",
+      "used_by_labels": [
+        "embedding (role: embed)"
+      ],
+      "loads_text": "0 observed loads (sampled every 2s)",
+      "stats": [
+        {
+          "window": "15m",
+          "available": true,
+          "summary": "1 calls, 0 errors; retained history unknown",
+          "unavailable_reason": "",
+          "calls_text": "1",
+          "errors_text": "0",
+          "prompt_processed_text": "50 (n=1)",
+          "prompt_usage_text": "n/a (no reported values)",
+          "output_tokens_text": "n/a (no reported values)",
+          "prefill_tps_text": "n/a (too few samples, n=1)",
+          "decode_tps_text": "n/a (too few samples)",
+          "duration_text": "n/a (too few samples, n=1)",
+          "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
+          "stale": false,
+          "age_ms": 1000
+        },
+        {
+          "window": "1h",
+          "available": true,
+          "summary": "1 calls, 0 errors; retained history unknown",
+          "unavailable_reason": "",
+          "calls_text": "1",
+          "errors_text": "0",
+          "prompt_processed_text": "50 (n=1)",
+          "prompt_usage_text": "n/a (no reported values)",
+          "output_tokens_text": "n/a (no reported values)",
+          "prefill_tps_text": "n/a (too few samples, n=1)",
+          "decode_tps_text": "n/a (too few samples)",
+          "duration_text": "n/a (too few samples, n=1)",
+          "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
+          "stale": false,
+          "age_ms": 1000
+        }
+      ]
+    },
+    {
+      "id": "opencode/kimi-k3",
+      "provider": "opencode",
+      "backend_model": "kimi-k3",
+      "configured": true,
+      "residency": {
+        "state": "not_observed",
+        "detail": "remote endpoint, not observed; none",
+        "age_ms": null,
+        "stale": false
+      },
+      "activity": {
+        "state": "not_observed",
+        "detail": "remote endpoint, not observed",
+        "age_ms": null,
+        "stale": false
+      },
+      "used_by_text": "agent (fallback)",
+      "used_by_labels": [
+        "agent (fallback)"
+      ],
+      "loads_text": "-",
+      "stats": []
+    }
+  ],
+  "coverage_note": "stats are llama-swap's retained history (all clients); activity is unknown because llama-swap v235 publishes no reliable in-flight snapshot"
+}

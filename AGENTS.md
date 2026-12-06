@@ -6,7 +6,7 @@
 
 **Local backends:** each `models.json` provider picks its wire API with `api_format`. **llama.cpp (`llama-server`, `api_format: openai-compat`) is the primary backend**; Ollama (`api_format: ollama`, the default when omitted) is fully supported. `ollama/` is the native Ollama client; `provider/openaicompat` + `provider.Router` reach any OpenAI `/v1` server (llama.cpp, vLLM, LM Studio). `cmd/llm-bench` runs against llama.cpp.
 
-**Consumers:** Firn IDE (custom Wails IDE), Flux ML (Wails ML dev environment), Quantum Trader (Go+Python trading platform)
+**Consumers:** Firn IDE, Flux ML, Quantum Trader | **Glossary & ADRs:** [CONTEXT.md](CONTEXT.md), `docs/adr/`
 
 ## Architecture
 
@@ -38,7 +38,7 @@ go-llm/
 ├── prefetch/        # Predictive cache-warming engine for RAG retrieval
 ├── compat/          # OpenAI-compatible endpoint shim (chat, completions, model aliases, concurrency limiter)
 ├── cmd/
-│   ├── golem/       # Golem CLI agent REPL; input goes through one lineSource seam (x/term line editor on a TTY, bufio.Scanner otherwise)
+│   ├── golem/       # Golem CLI REPL, ops, workbench (`internal/workbenchhttp/`); one lineSource seam (x/term on TTY, Scanner otherwise)
 │   ├── go-llm-mcp/  # Standalone MCP server binary (stdio + HTTP/2)
 │   ├── fim-smoke/   # FIM smoke-test harness
 │   └── llm-bench/   # Model evaluation harness (AnswerQuality, tool-use, tool-restraint, latency, tokens; paired Δ + bootstrap CIs; llama.cpp via openai-compat)
