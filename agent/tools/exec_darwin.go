@@ -639,11 +639,12 @@ var (
 // errSeatbeltWalkRefused, whatever cause allow gave, so it never reads as a
 // not-found error. ".." climbs the resolved route, so it applies only after
 // every link before it has resolved. Only a directory takes a further
-// component: "." or ".." or a trailing slash after anything else is
-// syscall.ENOTDIR, and so is a name after it (the kernel's own lookup error,
-// or the walk's when that lookup succeeds because the node changed). Lstat
-// and Readlink failures come back as the filesystem returned them, so a
-// missing component is fs.ErrNotExist; the walk adds no path to any error.
+// component, checked on the node as observed and before any lookup under
+// it: "." or ".." or a trailing slash after anything else is
+// syscall.ENOTDIR, and a name after it is the *fs.PathError (lstat, ENOTDIR)
+// the kernel would give that lookup, never fs.ErrNotExist. Lstat and Readlink
+// failures come back as the filesystem returned them, so a missing component
+// is fs.ErrNotExist.
 func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]seatbeltWalkNode, seatbeltWalkNode, error) {
 	var none seatbeltWalkNode
 	observe := func(p string) (seatbeltWalkNode, error) {
@@ -676,12 +677,17 @@ func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]se
 			pending = pending[:top]
 		}
 		cur := route[len(route)-1]
-		switch name {
-		case "", ".", "..":
-			if !cur.info.IsDir() {
+		if !cur.info.IsDir() {
+			if name == "" || name == "." || name == ".." {
 				return nil, none, syscall.ENOTDIR
 			}
-			if name == ".." && len(route) > 1 {
+			return nil, none, &os.PathError{Op: "lstat", Path: filepath.Join(cur.path, name), Err: syscall.ENOTDIR}
+		}
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			if len(route) > 1 {
 				route = route[:len(route)-1]
 			}
 			continue
@@ -689,9 +695,6 @@ func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]se
 		n, err := observe(filepath.Join(cur.path, name))
 		if err != nil {
 			return nil, none, err
-		}
-		if !cur.info.IsDir() {
-			return nil, none, syscall.ENOTDIR
 		}
 		if n.info.Mode()&os.ModeSymlink == 0 {
 			route = append(route, n)

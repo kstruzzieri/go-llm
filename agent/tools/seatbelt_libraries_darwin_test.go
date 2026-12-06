@@ -24,23 +24,23 @@ type seatbeltWalkRecorder struct {
 }
 
 // recordSeatbeltWalk swaps the walk's filesystem seam for one that records
-// each lookup, restoring the seam when the test ends. An Lstat of a path in
-// as returns the Lstat of its mapped path instead (a node that changed after
-// the walk saw its parent). Tests that call it must not run in parallel with
-// any other walk.
-func recordSeatbeltWalk(t *testing.T, as map[string]string) *seatbeltWalkRecorder {
+// each lookup, restoring the seam when the test ends. A vanish path is
+// removed right after its Lstat (a node gone once the walk has seen it).
+// Tests that call it must not run in parallel with any other walk.
+func recordSeatbeltWalk(t *testing.T, vanish string) *seatbeltWalkRecorder {
 	t.Helper()
 	r := &seatbeltWalkRecorder{seen: map[string]os.FileInfo{}}
 	lstat, readlink := seatbeltLstat, seatbeltReadlink
 	t.Cleanup(func() { seatbeltLstat, seatbeltReadlink = lstat, readlink })
 	seatbeltLstat = func(p string) (os.FileInfo, error) {
 		r.log = append(r.log, "lstat "+p)
-		q := p
-		if s, ok := as[p]; ok {
-			q = s
-		}
-		fi, err := os.Lstat(q)
+		fi, err := os.Lstat(p)
 		r.seen[p] = fi
+		if p == vanish {
+			if err := os.Remove(p); err != nil {
+				t.Errorf("remove the vanishing node: %v", err)
+			}
+		}
 		return fi, err
 	}
 	seatbeltReadlink = func(p string) (string, error) {
@@ -83,6 +83,7 @@ func TestSeatbeltWalkLinks(t *testing.T) {
 	file("a/x")
 	mkdir("a/b")
 	file("x") // the decoy a lexical "l/.." would land on
+	file("gone")
 	link("l", "a/b")
 	link("abs", in("a/x"))
 	link("chain/h00", "../a/x")
@@ -124,9 +125,9 @@ func TestSeatbeltWalkLinks(t *testing.T) {
 	for _, row := range []struct {
 		name      string
 		spelled   string
-		as        map[string]string // Lstat these paths as others
-		refuse    string            // the node allow refuses, if any
-		cause     error             // what allow returns when it refuses
+		vanish    string // removed right after its Lstat
+		refuse    string // the node allow refuses, if any
+		cause     error  // what allow returns when it refuses
 		links     []seatbeltWalkNode
 		leaf      string
 		err       error    // the one sentinel the error must match; nil: success
@@ -163,14 +164,10 @@ func TestSeatbeltWalkLinks(t *testing.T) {
 		{name: "dot-dot after a file", spelled: in("a/x/../x"), err: syscall.ENOTDIR, log: walkLog("a", "a/x")},
 		{name: "trailing slash on a file", spelled: in("a/x/"), err: syscall.ENOTDIR, log: walkLog("a", "a/x")},
 		{name: "dot after a file", spelled: in("a/x/."), err: syscall.ENOTDIR, log: walkLog("a", "a/x")},
+		{name: "child of a file", spelled: in("a/x/y"), err: syscall.ENOTDIR, log: walkLog("a", "a/x")},
 		{
-			name: "child of a file", spelled: in("a/x/y"), err: syscall.ENOTDIR,
-			log: append(walkLog("a", "a/x"), "lstat "+in("a/x/y")),
-		},
-		{
-			name: "child of a file that changed after its lookup", spelled: in("a/x/y"),
-			as: map[string]string{in("a/x/y"): in("a/b")}, err: syscall.ENOTDIR,
-			log: walkLog("a", "a/x", "a/x/y"),
+			name: "child of a file gone after its lookup", spelled: in("gone/y"), vanish: in("gone"),
+			err: syscall.ENOTDIR, log: walkLog("gone"),
 		},
 		{
 			name: "missing leaf", spelled: in("a/missing"), err: fs.ErrNotExist,
@@ -193,7 +190,7 @@ func TestSeatbeltWalkLinks(t *testing.T) {
 		{name: "refuse leaf", spelled: in("a/x"), refuse: in("a/x"), err: errSeatbeltWalkRefused, log: walkLog("a", "a/x")},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			rec := recordSeatbeltWalk(t, row.as)
+			rec := recordSeatbeltWalk(t, row.vanish)
 			links, leaf, err := seatbeltWalkLinks(row.spelled, func(n seatbeltWalkNode) error {
 				rec.log = append(rec.log, "allow "+n.path)
 				fi := rec.seen[n.path]
@@ -211,8 +208,14 @@ func TestSeatbeltWalkLinks(t *testing.T) {
 			if row.log != nil && !slices.Equal(rec.log, row.log) {
 				t.Errorf("lookup log:\n%s\nwant:\n%s", strings.Join(rec.log, "\n"), strings.Join(row.log, "\n"))
 			}
-			if n := strings.Count(strings.Join(rec.log, "\n"), "readlink "); row.readlinks != 0 && n != row.readlinks {
-				t.Errorf("walk read %d links; want %d", n, row.readlinks)
+			reads := 0
+			for _, e := range rec.log {
+				if strings.HasPrefix(e, "readlink ") {
+					reads++
+				}
+			}
+			if row.readlinks != 0 && reads != row.readlinks {
+				t.Errorf("walk read %d links; want %d", reads, row.readlinks)
 			}
 			for _, s := range sentinels {
 				if errors.Is(err, s) != (s == row.err) {
