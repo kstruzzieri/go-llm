@@ -98,7 +98,7 @@ func InMountNamespace(t *testing.T) bool {
 		t.Fatalf("write the A2 child's proof: %v", err)
 	}
 	defer func() { _ = r.Close() }()
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+regexp.QuoteMeta(name)+"$", "-test.v", "-test.count=1")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+regexp.QuoteMeta(name)+"$", FramedVerbose, "-test.count=1")
 	cmd.Env = append(os.Environ(), marker)
 	cmd.ExtraFiles = []*os.File{r} // proofFD in the child
 	cmd.SysProcAttr = &syscall.SysProcAttr{
