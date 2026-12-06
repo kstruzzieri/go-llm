@@ -472,6 +472,77 @@ func TestDSNCreatingDirQueryLimit(t *testing.T) {
 	}
 }
 
+// TestDSNCreatingDirOpensTheNamedFile is Review Focus 2-5 end to end through
+// a real opener (#891): rag.NewSQLiteStoreCreatingDir, from a temp working
+// directory, against a seeded expected file and the decoys a cut, unescaped
+// or twice-escaped DSN would open instead. Each input reads the expected
+// file's marker; after the close every decoy keeps its own and the
+// directory holds exactly the seeded entries. An empty mode= is refused and
+// its absent parent stays absent. Named mutation: render the DSN unescaped,
+// "file:" + path + "?" + query (the '?' row no longer opens its file).
+func TestDSNCreatingDirOpensTheNamedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("'?', '#' and ':' are not valid in Windows file names")
+	}
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	for _, tc := range []struct {
+		name, input, want string   // want: the file it opens, relative to the working directory
+		decoys            []string // files it must not open
+	}{
+		{"? # and % in a plain path", "we?ird#na%me.db", "we?ird#na%me.db", []string{"we", "we?ird"}},
+		{"a space", "a b.db", "a b.db", []string{"a%20b.db"}},
+		{"an escaped slash in a URI", "file:a%2Fb.db", "a/b.db", []string{"a%2Fb.db"}},
+		{"an upper-case scheme is a filename", "FILE:x.db", "FILE:x.db", []string{"x.db"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			tree := map[string]string{tc.want: "file"}
+			if parent := filepath.Dir(tc.want); parent != "." {
+				if err := os.MkdirAll(filepath.Join(dir, parent), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				tree[parent] = "dir"
+			}
+			seedMarkerDB(t, filepath.Join(dir, tc.want), "want")
+			for _, d := range tc.decoys {
+				seedMarkerDB(t, filepath.Join(dir, d), "decoy")
+				tree[d] = "file"
+			}
+			store, err := NewSQLiteStoreCreatingDir(tc.input)
+			if err != nil {
+				t.Fatalf("NewSQLiteStoreCreatingDir(%q): %v", tc.input, err)
+			}
+			m := markerOf(t, store.db)
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if m != "want" {
+				t.Errorf("NewSQLiteStoreCreatingDir(%q) read marker %q; want the one in %q", tc.input, m, tc.want)
+			}
+			for _, d := range tc.decoys {
+				if m := markerAt(t, filepath.Join(dir, d)); m != "decoy" {
+					t.Errorf("decoy %q holds marker %q after opening %q; want it untouched", d, m, tc.input)
+				}
+			}
+			sqlitetest.AssertTree(t, dir, tree)
+		})
+	}
+	t.Run("an empty mode=", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		store, err := NewSQLiteStoreCreatingDir("file:missing/x.db?mode=")
+		if err == nil {
+			_ = store.Close()
+			t.Fatal("NewSQLiteStoreCreatingDir accepted an empty mode=")
+		}
+		if got := sqlitedsn.Reason(err); got != "mode is not exactly ro, rw, rwc or memory" {
+			t.Errorf("refusal %v has reason %q; want the mode-value reason", err, got)
+		}
+		sqlitetest.AssertTree(t, dir, map[string]string{})
+	})
+}
+
 // TestDSNReadOnlyAtTheDriverLimit is the read-only half of the driver-boundary
 // check (#891, spec §6.4). The Snapshot DSN of a plain path has exactly three
 // fields (mode=ro, immutable=1, cache=private). At urlmaxqueryparams=4
