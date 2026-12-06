@@ -59,7 +59,8 @@ func benchMarkerAt(t *testing.T, path string) string {
 // assertJudgeCacheOpened checks, then closes, the cache o opened, which must
 // be the seeded database at want holding marker, read through the cache's
 // database on a connection opened after the first, which keeps the 5 s
-// busy_timeout.
+// busy_timeout and deferred transactions. afterClose runs right after the
+// close, before this check reads want again.
 func assertJudgeCacheOpened(t *testing.T, o judgeCacheOpener, c *sqliteJudgeCache, want, marker string, afterClose ...func()) {
 	t.Helper()
 	c.db.SetMaxIdleConns(0) // every statement below runs on a new connection
@@ -68,6 +69,8 @@ func assertJudgeCacheOpened(t *testing.T, o judgeCacheOpener, c *sqliteJudgeCach
 		t.Fatalf("%s opened the cache marked %q; want %q, the one at %s", o.name, got, marker, want)
 	}
 	sqlitetest.AssertNewConnectionBusyTimeout(t, c.db, 5*time.Second)
+	// The cache forces no _txlock: BEGIN stays deferred (spec §8).
+	sqlitetest.AssertNewConnectionDeferredTx(t, c.db, judgeCacheFileURI(t, want))
 	if err := c.Close(); err != nil {
 		t.Fatalf("close the %s cache: %v", o.name, err)
 	}

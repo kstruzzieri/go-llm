@@ -66,7 +66,9 @@ func golemMarkerAt(t *testing.T, path string) string {
 
 // golemAssertOpened checks, then closes, what o opened, which must be the
 // seeded database at want holding marker, read through the opener's database
-// on a connection opened after the first, which keeps o's busy_timeout.
+// on a connection opened after the first, which keeps o's busy_timeout and
+// deferred transactions. afterClose runs right after the close, before this
+// check reads want again.
 func golemAssertOpened(t *testing.T, o golemDSNOpener, db *sql.DB, closeFn func() error, want, marker string, afterClose ...func()) {
 	t.Helper()
 	db.SetMaxIdleConns(0) // every statement below runs on a new connection
@@ -76,6 +78,8 @@ func golemAssertOpened(t *testing.T, o golemDSNOpener, db *sql.DB, closeFn func(
 		t.Fatalf("%s opened the database marked %q (%v); want %q, the one at %s", o.name, got, err, marker, want)
 	}
 	sqlitetest.AssertNewConnectionBusyTimeout(t, db, o.busy)
+	// Neither forces _txlock: BEGIN stays deferred (spec §8).
+	sqlitetest.AssertNewConnectionDeferredTx(t, db, golemFileURI(want))
 	// Close as a running Golem does, with db's own connection open: the
 	// feedback writer then closes after its read-only weight reader, and a
 	// read-write last close removes the WAL sidecars (a read-only one keeps

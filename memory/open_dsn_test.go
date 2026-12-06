@@ -182,3 +182,35 @@ func TestResolvedDBFileHelpersDoNotResolve(t *testing.T) {
 		t.Errorf("working directory after the helpers: %v, %v; want only the -wal directory", entries, err)
 	}
 }
+
+// TestOpenRecordStoreReplacementConnection is §12's settings observable for
+// the record store (#891), which exposes no database to the cross-opener
+// acceptance test in mcp: opened by the relative file:x.db, its pool's
+// connections opened after a Chdir to a folder holding a decoy x.db keep
+// busy_timeout 5000 and deferred transactions, and the record stored before
+// the Chdir reads back through the store. Named mutation: resolve the
+// hardened opener with TxLock "immediate" (the transaction check fails).
+func TestOpenRecordStoreReplacementConnection(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	first, other := t.TempDir(), t.TempDir()
+	seedDSNMarker(t, filepath.Join(other, "x.db"), "decoy")
+	t.Chdir(first)
+	rt, err := OpenRecordStore(t.Context(), "file:x.db", RecordStoreConfig{Writer: WriterMCP})
+	if err != nil {
+		t.Fatalf("OpenRecordStore: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	rec, err := rt.Store().Create(t.Context(), CreateRecordParams{Kind: KindSemantic, Content: "replacement connection"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(other)
+	sqlitetest.AssertNewConnectionBusyTimeout(t, rt.db, 5*time.Second) // drops idle connections
+	sqlitetest.AssertNewConnectionDeferredTx(t, rt.db, dsnURI(t, filepath.Join(first, "x.db"), ""))
+	if _, err := rt.Store().Get(t.Context(), rec.ID, RecordAccess{}); err != nil {
+		t.Errorf("a connection opened after the Chdir does not find the record: %v", err)
+	}
+	if m, err := rawDSNMarker(dsnURI(t, filepath.Join(other, "x.db"), "mode=ro")); err != nil || m != "decoy" {
+		t.Errorf("decoy marker = %q, %v; want it untouched", m, err)
+	}
+}

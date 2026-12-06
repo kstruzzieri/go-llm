@@ -12,6 +12,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 // TestOpenSQLiteStoreReadOnlyCheckedOneResolution is the rag half of §12's
@@ -213,7 +216,9 @@ func TestDSNChecksMainFile(t *testing.T) {
 // the other template's mode. The DSN the store passed to sql.Open keeps %20.
 // The database is absent at the start so SQLite creates it with the
 // template's mode, set and checked despite the umask; its marker, written
-// through the store, reads back through an independent URI. The opened DSN
+// through the store, reads back through an independent URI, and a
+// replacement connection keeps busy_timeout 5000 and BEGIN IMMEDIATE (spec
+// §12's settings; mutation: resolve without Busy). The opened DSN
 // has three fields (modeof, the timeout, _txlock): urlmaxqueryparams=4 opens
 // it and makes modernc refuse a fourth added at the sql.Open call.
 func TestDSNKeepsUntouchedFieldBytes(t *testing.T) {
@@ -240,6 +245,8 @@ func TestDSNKeepsUntouchedFieldBytes(t *testing.T) {
 		t.Errorf("opened DSN %q lost the field's bytes", dsn)
 	}
 	writeMarker(t, store.db, "new")
+	sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 5*time.Second)
+	sqlitetest.AssertNewConnectionImmediateTx(t, store.db, fileURI(t, filepath.Join(dir, "new.db"), ""))
 	_ = store.Close()
 	if info, err := os.Stat("new.db"); err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("new.db: %v, %v; want private template's mode 0600", info, err)

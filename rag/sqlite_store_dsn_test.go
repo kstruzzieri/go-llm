@@ -207,8 +207,9 @@ func TestStoreFormatsWithoutItsDSN(t *testing.T) {
 // TestDSNRelativeURIStaysOnItsFile is A1 through rag.NewSQLiteStore (#891,
 // spec §9.2, §12): a relative file: URI is resolved once, at open, so a
 // connection the pool opens after a Chdir still reaches the first file, not
-// the decoy in the new working directory, and keeps go-llm's busy_timeout.
-// Red on develop, which handed SQLite the relative URI.
+// the decoy in the new working directory, and keeps go-llm's busy_timeout
+// and BEGIN IMMEDIATE. Red on develop, which handed SQLite the relative URI.
+// Mutation: resolve with TxLock "deferred" (the transaction check fails).
 func TestDSNRelativeURIStaysOnItsFile(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	first, other := t.TempDir(), t.TempDir()
@@ -225,6 +226,7 @@ func TestDSNRelativeURIStaysOnItsFile(t *testing.T) {
 	}
 	t.Chdir(other)
 	sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 5*time.Second) // drops idle connections
+	sqlitetest.AssertNewConnectionImmediateTx(t, store.db, fileURI(t, filepath.Join(first, "x.db"), ""))
 	if m := markerOf(t, store.db); m != "first" {
 		t.Errorf("a connection opened after the Chdir read marker %q, want first", m)
 	}
@@ -372,8 +374,9 @@ func TestDSNBusyTimeoutForms(t *testing.T) {
 // two fields (the setter and _txlock); under urlmaxqueryparams=3 modernc's
 // own parse accepts two and refuses a third, so a field added at the
 // sql.Open call itself fails the open even if the seam that records the
-// DSN were bypassed. Mutations: add the default beside the setter; append a
-// second setter to the sql.Open argument.
+// DSN were bypassed. A replacement connection also keeps BEGIN IMMEDIATE.
+// Mutations: add the default beside the setter; append a second setter to
+// the sql.Open argument; resolve with TxLock "deferred".
 func TestDSNCallerBusyTimeoutWins(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // seeding is not under test
 	dir := t.TempDir()
@@ -393,6 +396,7 @@ func TestDSNCallerBusyTimeoutWins(t *testing.T) {
 		t.Errorf("marker = %q, want x", m)
 	}
 	sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 250*time.Millisecond)
+	sqlitetest.AssertNewConnectionImmediateTx(t, store.db, fileURI(t, filepath.Join(dir, "x.db"), ""))
 }
 
 // TestDSNCountsOnlyTheFinalQuery is A6 (#891, spec §6.4, §12): three _txlock
@@ -400,10 +404,11 @@ func TestDSNCallerBusyTimeoutWins(t *testing.T) {
 // two fields, so the open is accepted and the DSN the store opened carries
 // one _txlock. On a replacement connection a normal read-write BeginTx then
 // takes the write lock at once: a separate writer is refused before the
-// transaction writes anything. The same limit makes modernc refuse a third
-// field added at the sql.Open call. Mutations: count the original fields;
-// check the query after adding the timeout but before collapsing _txlock;
-// append a field to the sql.Open argument.
+// transaction writes anything, and reports go-llm's busy_timeout 5000. The
+// same limit makes modernc refuse a third field added at the sql.Open call.
+// Mutations: count the original fields; check the query after adding the
+// timeout but before collapsing _txlock; append a field to the sql.Open
+// argument; resolve without Busy.
 func TestDSNCountsOnlyTheFinalQuery(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // seeding is not under test
 	path := filepath.Join(t.TempDir(), "x.db")
@@ -423,6 +428,7 @@ func TestDSNCountsOnlyTheFinalQuery(t *testing.T) {
 		t.Errorf("marker = %q, want x", m)
 	}
 	sqlitetest.AssertNewConnectionImmediateTx(t, store.db, fileURI(t, path, ""))
+	sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 5*time.Second)
 }
 
 // TestDSNCreatingDirQueryLimit is A7's RAG boundary (#891, spec §6.4, §12,

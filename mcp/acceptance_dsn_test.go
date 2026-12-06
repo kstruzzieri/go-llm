@@ -34,7 +34,13 @@ type dsnOpener struct {
 	snapshot  bool          // the read-only opener: forces mode=ro and refuses an input naming no file
 	needsFile bool          // refuses an input naming no file for a reason of its own
 	busy      time.Duration // what a replacement connection reports; 0 when not asserted
-	immediate bool          // a replacement connection's transaction takes the write lock at BEGIN (RAG's read-write openers)
+	// txlock is how a replacement connection's transaction takes the write
+	// lock: "immediate" at BEGIN (RAG's read-write openers), "deferred" at
+	// its first write (the other read-write openers exposing a database); ""
+	// for the snapshot, which writes nothing, and for openers exposing no
+	// database, whose owner packages check it (provider's, memory's and
+	// transcript's DSN tests).
+	txlock string
 	// beside is what the opener keeps next to its database x.db after the
 	// close, by name relative to the database's folder, and kind.
 	beside map[string]string
@@ -93,8 +99,8 @@ func dsnOpeners() []dsnOpener {
 		}
 	}
 	return []dsnOpener{
-		{name: "rag.NewSQLiteStore", busy: 5 * time.Second, immediate: true, open: store(rag.NewSQLiteStore)},
-		{name: "rag.NewSQLiteStoreCreatingDir", busy: 5 * time.Second, immediate: true, open: store(rag.NewSQLiteStoreCreatingDir)},
+		{name: "rag.NewSQLiteStore", busy: 5 * time.Second, txlock: "immediate", open: store(rag.NewSQLiteStore)},
+		{name: "rag.NewSQLiteStoreCreatingDir", busy: 5 * time.Second, txlock: "immediate", open: store(rag.NewSQLiteStoreCreatingDir)},
 		{name: "rag.OpenSQLiteStoreReadOnly", snapshot: true, open: store(rag.OpenSQLiteStoreReadOnly)},
 		{name: "rag.OpenSQLiteStoreReadOnlyChecked", snapshot: true, open: store(func(in string) (*rag.SQLiteStore, error) {
 			return rag.OpenSQLiteStoreReadOnlyChecked(context.Background(), in, func(string) error { return nil })
@@ -127,7 +133,7 @@ func dsnOpeners() []dsnOpener {
 				}}, nil
 			},
 		},
-		{name: "memory.OpenHardenedDB", busy: 5 * time.Second, open: func(t *testing.T, in string) (dsnHandle, error) {
+		{name: "memory.OpenHardenedDB", busy: 5 * time.Second, txlock: "deferred", open: func(t *testing.T, in string) (dsnHandle, error) {
 			db, err := memory.OpenHardenedDB(t.Context(), in)
 			if err != nil {
 				return dsnHandle{}, err
@@ -181,14 +187,14 @@ func dsnOpeners() []dsnOpener {
 				}}, nil
 			},
 		},
-		{name: "mcp retrieval feedback", busy: 5 * time.Second, open: func(t *testing.T, in string) (dsnHandle, error) {
+		{name: "mcp retrieval feedback", busy: 5 * time.Second, txlock: "deferred", open: func(t *testing.T, in string) (dsnHandle, error) {
 			db, _, err := openRetrievalFeedbackWeighter(t.Context(), in)
 			if err != nil {
 				return dsnHandle{}, err
 			}
 			return dsnHandle{db: db, close: db.Close}, nil
 		}},
-		{name: "mcp.NewServer RAG", busy: 5 * time.Second, immediate: true, open: func(t *testing.T, in string) (dsnHandle, error) {
+		{name: "mcp.NewServer RAG", busy: 5 * time.Second, txlock: "immediate", open: func(t *testing.T, in string) (dsnHandle, error) {
 			s, err := newDSNServer(t, in)
 			if err != nil {
 				return dsnHandle{}, err
@@ -255,8 +261,11 @@ func assertOpened(t *testing.T, o dsnOpener, h dsnHandle, want, marker, token st
 		if o.busy > 0 {
 			sqlitetest.AssertNewConnectionBusyTimeout(t, h.db, o.busy)
 		}
-		if o.immediate {
+		switch o.txlock {
+		case "immediate":
 			sqlitetest.AssertNewConnectionImmediateTx(t, h.db, dsnFileURI(want, ""))
+		case "deferred":
+			sqlitetest.AssertNewConnectionDeferredTx(t, h.db, dsnFileURI(want, ""))
 		}
 		if o.snapshot {
 			if _, err := h.db.Exec("CREATE TABLE written(v)"); err == nil {
