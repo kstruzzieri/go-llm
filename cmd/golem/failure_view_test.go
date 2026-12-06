@@ -188,6 +188,33 @@ func TestCollectDenialsJoined(t *testing.T) {
 	if got := describeFailure(err).line("x"); got != want {
 		t.Errorf("line = %q, want %q", got, want)
 	}
+	// Targets or purposes that differ only past the field cap are distinct
+	// denials: the key is the whole value, not the capped sentence.
+	long := "https://x.invalid/" + strings.Repeat("a", 2*fieldCapRunes)
+	longPurpose := strings.Repeat("b", 2*fieldCapRunes)
+	for _, tc := range []struct {
+		name string
+		a, b *provider.DestinationDeniedError
+	}{
+		{"destination",
+			&provider.DestinationDeniedError{Provider: "p", Purpose: "agent", Destination: admDest(t, "p", long+"1")},
+			&provider.DestinationDeniedError{Provider: "p", Purpose: "agent", Destination: admDest(t, "p", long+"2")}},
+		{"provider", &provider.DestinationDeniedError{Provider: long + "1", Purpose: "agent"},
+			&provider.DestinationDeniedError{Provider: long + "2", Purpose: "agent"}},
+		{"purpose", &provider.DestinationDeniedError{Provider: "p", Purpose: longPurpose + "1"},
+			&provider.DestinationDeniedError{Provider: "p", Purpose: longPurpose + "2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := errors.Join(tc.a, tc.b)
+			if got := collectDenials(err); len(got) != 2 || got[0] != tc.a || got[1] != tc.b {
+				t.Errorf("collectDenials = %v, want both", got)
+			}
+			line := describeFailure(err).line("x")
+			if n := strings.Count(line, " not admitted for "); n != 2 {
+				t.Errorf("line names %d denials, want 2: %q", n, line)
+			}
+		})
+	}
 }
 
 func TestLifecycleFactsAppend(t *testing.T) {

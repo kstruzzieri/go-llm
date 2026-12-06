@@ -137,12 +137,19 @@ func walkErrors(err error, visit func(error) bool) bool {
 
 // collectDenials is every destination denial in err's tree, in tree order,
 // once per target and purpose. errors.As alone would find only the first.
+// The key is the whole target and purpose, never the capped sentence: two
+// targets that differ only past the cap are two denials.
 func collectDenials(err error) []*provider.DestinationDeniedError {
+	type denialKey struct{ target, purpose string }
 	var denials []*provider.DestinationDeniedError
-	seen := map[string]bool{}
+	seen := map[denialKey]bool{}
 	walkErrors(err, func(e error) bool {
 		if d, ok := e.(*provider.DestinationDeniedError); ok && d != nil {
-			if key := denialFact(d); !seen[key] {
+			key := denialKey{"destination " + d.Destination.String(), d.Purpose}
+			if d.Destination.IsZero() {
+				key.target = "provider " + d.Provider
+			}
+			if !seen[key] {
 				seen[key] = true
 				denials = append(denials, d)
 			}
