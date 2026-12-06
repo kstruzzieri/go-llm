@@ -159,13 +159,13 @@ func firstHumanFacts(err error) []string {
 // "provider <name>" when the denial has no destination to name, "unknown
 // purpose" when it has no purpose, as the denial's own text does.
 func denialFact(d *provider.DestinationDeniedError) string {
-	target := displayField(d.Destination.String())
+	target := cappedField(d.Destination.String())
 	if d.Destination.IsZero() {
-		target = "provider " + displayField(d.Provider)
+		target = "provider " + cappedField(d.Provider)
 	}
 	purpose := "unknown purpose"
 	if d.Purpose != "" {
-		purpose = displayField(d.Purpose)
+		purpose = cappedField(d.Purpose)
 	}
 	return "destination " + target + " not admitted for " + purpose
 }
@@ -343,8 +343,13 @@ func (e *admissionDeniedError) Error() string {
 
 func (e *admissionDeniedError) Unwrap() error { return e.denied }
 
-// repair is the flag that would admit the denied destination.
+// repair is the flag that would admit the denied destination. A value past
+// the field cap is not printed cut, which would read as a runnable flag: the
+// instruction names the value's form instead.
 func (e *admissionDeniedError) repair() string {
+	if !fieldFits(quoteEscaper.Replace(e.allow)) {
+		return "pass -allow-destination with this provider's name and canonical base URL (\"<provider>/<base URL>\") to permit it"
+	}
 	return "pass -allow-destination " + quotedField(e.allow) + " to permit it"
 }
 

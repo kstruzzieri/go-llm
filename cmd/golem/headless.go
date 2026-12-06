@@ -88,7 +88,7 @@ func newAllowToolSet(values []string) (allowToolSet, error) {
 		if _, ok := allowed[v]; !ok {
 			want := strings.Join(allowToolNames, ", ")
 			return allowToolSet{}, newUsageError(
-				[]string{"unknown -allow-tool " + quotedField(v) + " (want one of: " + want + ")"},
+				[]string{"unknown -allow-tool " + cappedQuotedField(v) + " (want one of: " + want + ")"},
 				"golem: unknown -allow-tool %q (want one of: %s)", v, want)
 		}
 		set.names[v] = struct{}{}

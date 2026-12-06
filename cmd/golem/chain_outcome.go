@@ -655,6 +655,15 @@ func field(s string) textPart {
 	return keep(clean)
 }
 
+// cappedNamePart is field(s) for user text, capped (#917 spec §5.2): a name
+// longer than the cap is quoted and cut.
+func cappedNamePart(s string) textPart {
+	if fieldFits(s) {
+		return field(s)
+	}
+	return keep(cappedQuotedField(s))
+}
+
 // cleanPart is config-authored text (a config path, environment variable
 // names): cleaned and kept whole, never quoted.
 func cleanPart(s string) textPart { return keep(displayField(s)) }

@@ -2683,6 +2683,8 @@ func TestSlashFailureLines(t *testing.T) {
 		{"resume load", "/resume user:other", false, sessioned, "resume failed: the session could not be loaded"},
 		{"resume id", "/resume bad!a\u0301\u0302\u0303\x1b[31m", false, sessioned,
 			`resume failed: "bad!a` + "\u0301\u0302" + `\u0303\x1b[31m" is not a valid session id; use a printed id, or a name using A-Z a-z 0-9 . _ -`},
+		{"resume id capped", "/resume " + strings.Repeat("a", 300) + "!", false, sessioned,
+			`resume failed: "` + strings.Repeat("a", fieldCapRunes-1) + fieldEllipsis + `" is not a valid session id; use a printed id, or a name using A-Z a-z 0-9 . _ -`},
 		{"edit", "/edit", false, func(t *testing.T) *replSession {
 			return &replSession{goalEditor: &fakeGoalEditor{available: true, err: errors.New(hostileText)}}
 		}, "edit failed: the goal could not be composed in the editor"},

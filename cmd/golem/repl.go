@@ -933,7 +933,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		} else if id, err := resolveSessionID(sessionIDOpts{explicit: fields[1]}); err != nil {
 			// Built from the id as typed, as startup's -session problem is:
 			// an explicit id is refused only for its characters.
-			_, _ = fmt.Fprintln(out, "resume failed: "+quotedField(fields[1])+" is not a valid session id; use a printed id, or a name using A-Z a-z 0-9 . _ -")
+			_, _ = fmt.Fprintln(out, "resume failed: "+cappedQuotedField(fields[1])+" is not a valid session id; use a printed id, or a name using A-Z a-z 0-9 . _ -")
 		} else if info, err := sess.resumeSession(ctx, id); err != nil {
 			_, _ = fmt.Fprintln(out, "resume failed: "+describeFailure(err).line("the session could not be loaded"))
 		} else {
@@ -1146,7 +1146,7 @@ func renderJobStopResult(out io.Writer, handle string, st tools.JobStatus, err e
 			_, _ = fmt.Fprintf(out, "stop requested for %s; still reaping\n", st.Handle)
 			return
 		}
-		_, _ = fmt.Fprintln(out, "stop failed: "+describeFailure(err).line("job "+quotedField(handle)+" could not be stopped; /jobs lists the handles"))
+		_, _ = fmt.Fprintln(out, "stop failed: "+describeFailure(err).line("job "+cappedQuotedField(handle)+" could not be stopped; /jobs lists the handles"))
 		return
 	}
 	switch {

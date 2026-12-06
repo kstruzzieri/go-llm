@@ -117,7 +117,7 @@ func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 	switch f.scope {
 	case "all", "workspace", "memory", "proofs":
 	default:
-		return auditFlags{}, auditFlagFailure("invalid -scope "+quotedField(f.scope)+" (want all, workspace, memory, or proofs)",
+		return auditFlags{}, auditFlagFailure("invalid -scope "+cappedQuotedField(f.scope)+" (want all, workspace, memory, or proofs)",
 			"golem audit: invalid -scope %q (want all, workspace, memory, or proofs)", f.scope)
 	}
 	return f, nil

@@ -162,7 +162,7 @@ func runEditorProcess(ctx context.Context, name string, args []string,
 // exec's text is %q-quoted, and its failure text is the subprocess's.
 func editFailureText(err error) string {
 	if notStarted := (*exec.Error)(nil); errors.As(err, &notStarted) {
-		return "editor " + quotedField(notStarted.Name) + " could not be started"
+		return "editor " + cappedQuotedField(notStarted.Name) + " could not be started"
 	}
 	if exited := (*exec.ExitError)(nil); errors.As(err, &exited) {
 		if code := exited.ExitCode(); code >= 0 {

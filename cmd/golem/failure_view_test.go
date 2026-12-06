@@ -11,11 +11,13 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
@@ -996,4 +998,85 @@ func TestScreenedFieldBothSpellings(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A field of user or file text is capped before it is interpolated, so the
+// repair after it prints whole; Error() keeps every byte (#917 spec §5.2).
+func TestFieldCapsKeepRepairs(t *testing.T) {
+	flood := strings.Repeat("a", 1000) + hostileText
+	quoted := `"` + strings.Repeat("a", fieldCapRunes-1) + fieldEllipsis + `"`
+	t.Run("cut after a whole rune", func(t *testing.T) {
+		for _, tc := range []struct{ got, want string }{
+			{cappedField(strings.Repeat("b", fieldCapRunes)), strings.Repeat("b", fieldCapRunes)},
+			{cappedField(strings.Repeat("b", fieldCapRunes+1)), strings.Repeat("b", fieldCapRunes-1) + fieldEllipsis},
+			{cappedField(strings.Repeat("\x1b", 50)), strings.Repeat(`\x1b`, 24) + fieldEllipsis},
+			{cappedQuotedField(strings.Repeat(`"`, 80)), `"` + strings.Repeat(`\"`, 49) + fieldEllipsis + `"`},
+			{cappedQuotedField("ok"), `"ok"`},
+		} {
+			if tc.got != tc.want {
+				t.Errorf("got %q, want %q", tc.got, tc.want)
+			}
+		}
+	})
+	_, toolErr := newAllowToolSet([]string{flood})
+	want := strings.Join(allowToolNames, ", ")
+	modelErr := &modelSetError{selector: flood, provider: flood}
+	ambiguous := &modelSetError{selector: flood, providers: []string{flood, "b"}}
+	for _, tc := range []struct {
+		name, got, want string
+		err             error
+		oldError        string
+	}{
+		{"allow-tool", describeFailure(toolErr).line("x"), "unknown -allow-tool " + quoted + " (want one of: " + want + ")",
+			toolErr, fmt.Sprintf("golem: unknown -allow-tool %q (want one of: %s)", flood, want)},
+		{"model set provider", describeFailure(modelErr).line("x"), quoted + " has no model id after provider " + quoted + "; use provider/model",
+			modelErr, fmt.Sprintf("golem: /model set %s: empty model id after provider %s; use provider/model", quotedField(flood), quotedField(flood))},
+		{"model set providers", describeFailure(ambiguous).line("x"),
+			quoted + " is ambiguous with 2 providers configured (" + strings.Repeat("a", fieldCapRunes-1) + fieldEllipsis + "); use provider/model",
+			ambiguous, fmt.Sprintf("golem: /model set %s: ambiguous with 2 providers configured (%s); use provider/model", quotedField(flood), displayField(flood+", b"))},
+		{"editor", editFailureText(&exec.Error{Name: flood, Err: exec.ErrNotFound}), "editor " + quoted + " could not be started", nil, ""},
+		{"session flag", partsText(invalidSessionProblem(flood).headline), "-session " + quoted + " is not a valid session id", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.got != tc.want {
+				t.Errorf("line = %q\nwant   %q", tc.got, tc.want)
+			}
+			if tc.err != nil && tc.err.Error() != tc.oldError {
+				t.Errorf("Error() = %q, want %q", tc.err.Error(), tc.oldError)
+			}
+			assertNoHostile(t, tc.got)
+		})
+	}
+	t.Run("stop", func(t *testing.T) {
+		var out strings.Builder
+		renderJobStopResult(&out, flood, agenttools.JobStatus{}, errors.New(hostileText))
+		if want := "stop failed: job " + quoted + " could not be stopped; /jobs lists the handles\n"; out.String() != want {
+			t.Errorf("line = %q, want %q", out.String(), want)
+		}
+	})
+	t.Run("audit scope", func(t *testing.T) {
+		var out, errOut strings.Builder
+		_ = runAuditWith(t.Context(), []string{"-scope", flood}, &out, &errOut, auditScanners{})
+		if want := "golem audit: invalid -scope " + quoted + " (want all, workspace, memory, or proofs)\n"; errOut.String() != want {
+			t.Errorf("stderr = %q, want %q", errOut.String(), want)
+		}
+	})
+	t.Run("destination", func(t *testing.T) {
+		raw := "https://x.invalid/" + strings.Repeat("a", 200)
+		denied := &provider.DestinationDeniedError{Provider: "p", Purpose: "agent", Destination: admDest(t, "p", raw)}
+		long := &admissionDeniedError{denied: denied, allow: "p/" + raw}
+		line := describeFailure(long).line("x")
+		head, repair, ok := strings.Cut(line, " not admitted for agent; ")
+		if !ok || utf8.RuneCountInString(head) > len("destination ")+fieldCapRunes || !strings.HasSuffix(head, fieldEllipsis) ||
+			repair != `pass -allow-destination with this provider's name and canonical base URL ("<provider>/<base URL>") to permit it` {
+			t.Errorf("line = %q; want the destination capped and the flag's form, not a cut value", line)
+		}
+		if want := fmt.Sprintf("%s; pass -allow-destination %q to permit it", denied.Error(), "p/"+raw); long.Error() != want {
+			t.Errorf("Error() = %q, want %q", long.Error(), want)
+		}
+		short := &admissionDeniedError{denied: denied, allow: "p/https://x.invalid"}
+		if got := short.repair(); got != `pass -allow-destination "p/https://x.invalid" to permit it` {
+			t.Errorf("short repair = %q", got)
+		}
+	})
 }

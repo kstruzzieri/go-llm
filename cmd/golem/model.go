@@ -115,10 +115,10 @@ func (e *modelSetError) Error() string {
 
 // humanFacts is what is wrong with the selector, then the repair.
 func (e *modelSetError) humanFacts() []string {
-	what := quotedField(e.selector) + " has no model id after provider " + quotedField(e.provider)
+	what := cappedQuotedField(e.selector) + " has no model id after provider " + cappedQuotedField(e.provider)
 	if e.providers != nil {
-		what = quotedField(e.selector) + " is ambiguous with " + strconv.Itoa(len(e.providers)) +
-			" providers configured (" + displayField(strings.Join(e.providers, ", ")) + ")"
+		what = cappedQuotedField(e.selector) + " is ambiguous with " + strconv.Itoa(len(e.providers)) +
+			" providers configured (" + cappedField(strings.Join(e.providers, ", ")) + ")"
 	}
 	return []string{what, "use provider/model"}
 }

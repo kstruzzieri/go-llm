@@ -521,7 +521,7 @@ func freshSessionFix(named bool) []textPart {
 // invalidSessionProblem is row B4: a -session value that is not a session id.
 func invalidSessionProblem(value string) attentionEntry {
 	return attentionEntry{
-		headline:    parts(keep("-session"), " ", field(value), " is not a valid session id"),
+		headline:    parts(keep("-session"), " ", cappedNamePart(value), " is not a valid session id"),
 		consequence: storeFeatureText[featureSessions].consequence,
 		fix: parts("fix the ", keep("-session"), " value (a printed id, or a name using A-Z a-z 0-9 . _ -), or ",
 			freshSessionFix(true), " for a new session"),
