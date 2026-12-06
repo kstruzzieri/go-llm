@@ -50,6 +50,22 @@ type auditScanners struct {
 	proofs    func(context.Context, string, agentflow.Runner) auditResult
 }
 
+// auditFlagError is a golem audit flag failure. Error() is the text it
+// replaced, it unwraps to what that text's %w wrapped or to nothing, and human
+// is golem's usage sentence for the failure view (#917).
+type auditFlagError struct {
+	err   error
+	human string
+}
+
+func (e *auditFlagError) Error() string        { return e.err.Error() }
+func (e *auditFlagError) Unwrap() error        { return errors.Unwrap(e.err) }
+func (e *auditFlagError) humanFacts() []string { return []string{e.human} }
+
+func auditFlagFailure(human, format string, args ...any) error {
+	return &auditFlagError{err: fmt.Errorf(format, args...), human: human}
+}
+
 func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 	f := auditFlags{root: ".", scope: "all"}
 	fs := flag.NewFlagSet("golem audit", flag.ContinueOnError)
@@ -61,10 +77,12 @@ func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 		if errors.Is(err, flag.ErrHelp) {
 			return auditFlags{}, err
 		}
-		return auditFlags{}, fmt.Errorf("golem audit: %w", err)
+		// parseQuietly's text is golem's own: a count, never argv.
+		return auditFlags{}, auditFlagFailure(err.Error(), "golem audit: %w", err)
 	}
 	if fs.NArg() != 0 {
-		return auditFlags{}, fmt.Errorf("golem audit: %d unexpected positional argument(s)", fs.NArg())
+		return auditFlags{}, auditFlagFailure(fmt.Sprintf("%d unexpected positional argument(s)", fs.NArg()),
+			"golem audit: %d unexpected positional argument(s)", fs.NArg())
 	}
 	var rootSet, scopeSet, sourceSet bool
 	fs.Visit(func(fl *flag.Flag) {
@@ -78,21 +96,25 @@ func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 		}
 	})
 	if rootSet && f.root == "" {
-		return auditFlags{}, fmt.Errorf("golem audit: -root requires a non-empty value")
+		return auditFlags{}, auditFlagFailure("-root requires a non-empty value", "golem audit: -root requires a non-empty value")
 	}
 	if scopeSet && f.scope == "" {
-		return auditFlags{}, fmt.Errorf("golem audit: -scope requires a non-empty value")
+		return auditFlags{}, auditFlagFailure("-scope requires a non-empty value", "golem audit: -scope requires a non-empty value")
 	}
 	if sourceSet && f.agentflowSrc == "" {
-		return auditFlags{}, fmt.Errorf("golem audit: -agentflow-src requires a non-empty value")
+		return auditFlags{}, auditFlagFailure("-agentflow-src requires a non-empty value", "golem audit: -agentflow-src requires a non-empty value")
 	}
 	if err := agentflow.ValidateEnvNames(f.agentflowEnv); err != nil {
-		return auditFlags{}, fmt.Errorf("golem audit: -agentflow-env: %w", err)
+		// AgentFlow's reason is its own text: the sentence names all three of
+		// its refusals (a value, a runner-owned name, a control name).
+		return auditFlags{}, auditFlagFailure("an -agentflow-env entry is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names",
+			"golem audit: -agentflow-env: %w", err)
 	}
 	switch f.scope {
 	case "all", "workspace", "memory", "proofs":
 	default:
-		return auditFlags{}, fmt.Errorf("golem audit: invalid -scope %q (want all, workspace, memory, or proofs)", f.scope)
+		return auditFlags{}, auditFlagFailure("invalid -scope "+quotedField(f.scope)+" (want all, workspace, memory, or proofs)",
+			"golem audit: invalid -scope %q (want all, workspace, memory, or proofs)", f.scope)
 	}
 	return f, nil
 }
@@ -106,7 +128,7 @@ func runAuditWith(ctx context.Context, args []string, out, errOut io.Writer, sca
 	f, err := parseAuditFlags(args, &flagOutput)
 	if err != nil {
 		if flagOutput.Len() == 0 {
-			_, _ = fmt.Fprintln(&flagOutput, err)
+			_, _ = fmt.Fprintln(&flagOutput, "golem audit: "+describeFailure(err).line("invalid command-line flags; run with -help for usage"))
 		}
 		if _, writeErr := io.WriteString(errOut, flagOutput.String()); writeErr != nil {
 			return newAuditExitError(2)

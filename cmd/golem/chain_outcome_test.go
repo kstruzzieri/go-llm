@@ -1524,11 +1524,13 @@ func TestTouchedWritersQuoteNamesOnce(t *testing.T) {
 	if want := `golem: /model set "p/": empty model id after provider "p"; use provider/model`; err == nil || err.Error() != want {
 		t.Errorf("empty model id = %v\nwant %s", err, want)
 	}
+	// The check error line names the provider once, cleaned; the error's own
+	// text is never shown (#917).
 	var out strings.Builder
-	if rerr := reportCheckError(t.Context(), &out, "p", errors.New(`server said "`+flood+`"`)); rerr != nil {
+	if rerr := reportCheckError(t.Context(), &out, flood, errors.New(`server said "`+flood+`"`)); rerr != nil {
 		t.Fatal(rerr)
 	}
-	if want := `check: provider "p" not checked: "server said \"` + clean + `\""` + "\n"; out.String() != want {
+	if want := `check: provider "` + clean + `" not checked: the check could not complete` + "\n"; out.String() != want {
 		t.Errorf("check error = %q\nwant %q", out.String(), want)
 	}
 	if got, want := modelStatusChainLine(modelSelection{chain: []string{"p/" + flood}, useCase: "agent"}), "chain: p/"+clean+" (strict; use case: agent)"; got != want {

@@ -733,7 +733,9 @@ func validateGenerationDatabase(ctx context.Context, gen indexGeneration, fullIn
 		return fmt.Errorf("golem: generation database stats: %w", err)
 	}
 	if stats.EmbeddingFormat != rag.EmbeddingFormatPackedFloat32 {
-		return fmt.Errorf("golem: generation database embedding format %q is unsupported; rebuild as %s", stats.EmbeddingFormat, rag.EmbeddingFormatPackedFloat32)
+		// The stored format is a database value; the human facts name the repair (#917).
+		return newIndexRefusal([]string{"the index database's embedding format is unsupported", "rebuild as " + rag.EmbeddingFormatPackedFloat32},
+			"golem: generation database embedding format %q is unsupported; rebuild as %s", stats.EmbeddingFormat, rag.EmbeddingFormatPackedFloat32)
 	}
 	if stats.TotalSources != gen.metadata.SourceCount {
 		return fmt.Errorf("golem: generation source count %d does not match metadata %d", stats.TotalSources, gen.metadata.SourceCount)

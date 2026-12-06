@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -801,6 +803,76 @@ func TestChangedErrorChains(t *testing.T) {
 			check(t, err, fmt.Sprintf(`golem: legacy index %q has an unapplied write-ahead log from an interrupted writer; run "golem index -full" to rebuild`, dbPath), nil,
 				"the legacy index has an unapplied write-ahead log from an interrupted writer; "+full)
 		})
+		t.Run("unsupported embedding format", func(t *testing.T) {
+			baseDB := filepath.Join(t.TempDir(), "ws.db")
+			gen := seedPublishedGeneration(t, baseDB, strings.Repeat("a", 32), "workspace:k", "test/space")
+			db, err := sql.Open("sqlite", gen.dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`UPDATE chunks SET embedding = '[0.5,0.25]'`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			err = validateGenerationDatabase(context.Background(), gen, false)
+			check(t, err, fmt.Sprintf("golem: generation database embedding format %q is unsupported; rebuild as %s", rag.EmbeddingFormatLegacyJSON, rag.EmbeddingFormatPackedFloat32), nil,
+				"the index database's embedding format is unsupported; rebuild as "+rag.EmbeddingFormatPackedFloat32)
+		})
+		t.Run("no indexable content", func(t *testing.T) {
+			check(t, noIndexableContent(), errors.New("file produced no indexable content").Error(), nil, "the file produced no indexable content")
+		})
+	})
+
+	t.Run("audit flags", func(t *testing.T) {
+		const marks = "a\u0301\u0302\u0303"
+		parseErr := func(args ...string) error {
+			_, err := parseAuditFlags(args, io.Discard)
+			var typed *auditFlagError
+			if !errors.As(err, &typed) || err != error(typed) {
+				t.Fatalf("parseAuditFlags(%q) = %T %v, want an *auditFlagError", args, err, err)
+			}
+			return err
+		}
+		envChild := agentflow.ValidateEnvNames([]string{"NAME=x"})
+		for _, tc := range []struct {
+			name  string
+			err   error
+			old   error
+			human string
+		}{
+			{"flags", parseErr("-wat"), fmt.Errorf("golem audit: %w", errors.New(flagParseFailure(1))),
+				flagParseFailure(1)},
+			{"positional", parseErr("x", "y"), fmt.Errorf("golem audit: %d unexpected positional argument(s)", 2),
+				"2 unexpected positional argument(s)"},
+			{"empty root", parseErr("-root="), fmt.Errorf("golem audit: -root requires a non-empty value"), "-root requires a non-empty value"},
+			{"empty scope", parseErr("-scope="), fmt.Errorf("golem audit: -scope requires a non-empty value"), "-scope requires a non-empty value"},
+			{"empty source", parseErr("-agentflow-src="), fmt.Errorf("golem audit: -agentflow-src requires a non-empty value"), "-agentflow-src requires a non-empty value"},
+			{"agentflow env", parseErr("-agentflow-env", "NAME=x"), fmt.Errorf("golem audit: -agentflow-env: %w", envChild),
+				"an -agentflow-env entry is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"},
+			{"scope", parseErr("-scope", marks), fmt.Errorf("golem audit: invalid -scope %q (want all, workspace, memory, or proofs)", marks),
+				`invalid -scope "a` + "\u0301\u0302" + `\u0303" (want all, workspace, memory, or proofs)`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.err.Error() != tc.old.Error() {
+					t.Errorf("Error() = %q, want %q", tc.err, tc.old)
+				}
+				got, want := errors.Unwrap(tc.err), errors.Unwrap(tc.old)
+				if (got == nil) != (want == nil) || got != nil && got.Error() != want.Error() {
+					t.Errorf("unwrap = %v, want %v", got, want)
+				}
+				if errors.Is(tc.err, flag.ErrHelp) || exitCodeFor(tc.err) != 1 {
+					t.Error("consumer targets or the exit code changed")
+				}
+				if got := describeFailure(tc.err).line("x"); got != tc.human {
+					t.Errorf("human = %q, want %q", got, tc.human)
+				}
+			})
+		}
+		if _, err := parseAuditFlags([]string{"-h"}, io.Discard); err != flag.ErrHelp {
+			t.Errorf("help = %v, want flag.ErrHelp itself", err)
+		}
 	})
 
 	t.Run("index path", func(t *testing.T) {

@@ -124,16 +124,19 @@ func reportCheckError(ctx context.Context, errOut io.Writer, name string, err er
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	// The code is configio's bounded word; the cause is the failure view's,
+	// never the error's own text (#917).
 	code, _ := configio.CodeOf(err)
+	head := "check: provider " + quotedField(name) + " not checked"
 	switch {
 	case code == configio.CodeBatchTooLarge:
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %s; keep fewer of its models in the agent chain\n", quotedField(name), code, quotedField(err.Error()))
+		_, _ = fmt.Fprintf(errOut, "%s (%s): %s; keep fewer of its models in the agent chain\n", head, code, describeFailure(err).line("too many models for one check"))
 	case errors.Is(err, provider.ErrEvidenceUnreadable):
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked: %s\n", quotedField(name), evidenceUnreadableReason)
+		_, _ = fmt.Fprintf(errOut, "%s: %s\n", head, evidenceUnreadableReason)
 	case code != "":
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %s\n", quotedField(name), code, quotedField(err.Error()))
+		_, _ = fmt.Fprintf(errOut, "%s (%s): %s\n", head, code, describeFailure(err).line("the check could not complete"))
 	default:
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked: %s\n", quotedField(name), quotedField(err.Error()))
+		_, _ = fmt.Fprintf(errOut, "%s: %s\n", head, describeFailure(err).line("the check could not complete"))
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/rag"
@@ -140,7 +142,7 @@ func TestSourceMutationsPropagatePrimaryOutputFailure(t *testing.T) {
 		var errOut bytes.Buffer
 		err := runSourceWith(context.Background(), []string{"add", "-root", root, doc}, strings.NewReader(""),
 			sourceErrorWriter{err: writeErr}, &errOut, deps)
-		if !errors.Is(err, errSourceFailed) || !strings.Contains(errOut.String(), writeErr.Error()) {
+		if !errors.Is(err, errSourceFailed) || errOut.String() != "golem source add: write result: the result could not be written\n" {
 			t.Fatalf("error=%v stderr=%q", err, errOut.String())
 		}
 	})
@@ -169,7 +171,7 @@ func TestSourceMutationsPropagatePrimaryOutputFailure(t *testing.T) {
 		errOut.Reset()
 		err := runSourceWith(context.Background(), []string{"rm", "-root", root, id}, strings.NewReader(""),
 			sourceErrorWriter{err: writeErr}, &errOut, deps)
-		if !errors.Is(err, errSourceFailed) || !strings.Contains(errOut.String(), writeErr.Error()) {
+		if !errors.Is(err, errSourceFailed) || errOut.String() != "golem source rm: write result: the result could not be written\n" {
 			t.Fatalf("error=%v stderr=%q", err, errOut.String())
 		}
 	})
@@ -190,7 +192,7 @@ func TestSourceMutationsPropagatePrimaryOutputFailure(t *testing.T) {
 		errOut.Reset()
 		err := runSourceWith(context.Background(), []string{"reindex", "-root", root, id}, strings.NewReader(""),
 			sourceErrorWriter{err: writeErr}, &errOut, deps)
-		if !errors.Is(err, errSourceFailed) || !strings.Contains(errOut.String(), writeErr.Error()) {
+		if !errors.Is(err, errSourceFailed) || errOut.String() != "golem source reindex: write result: the result could not be written\n" {
 			t.Fatalf("error=%v stderr=%q", err, errOut.String())
 		}
 	})
@@ -637,11 +639,17 @@ func TestSourceCommandsRejectDanglingActivePointer(t *testing.T) {
 		{"rm", "-root", root, id},
 		{"reindex", "-root", root, id},
 	} {
+		// golem's sentence for an index it cannot read (#917): the build's
+		// refusal on add, the resolve line on the others.
+		want := "golem source " + args[0] + ": workspace index unreadable: "
+		if args[0] == "add" {
+			want = "golem source add: indexing failed: the existing workspace index is invalid"
+		}
 		var out, errOut bytes.Buffer
 		err := runSourceWith(context.Background(), args, strings.NewReader(""), &out, &errOut, deps)
 		if !errors.Is(err, errSourceFailed) || out.Len() != 0 ||
 			strings.Contains(errOut.String(), "no workspace index") ||
-			!strings.Contains(errOut.String(), "read generation metadata") {
+			!strings.HasPrefix(errOut.String(), want) {
 			t.Fatalf("args=%v error=%v stdout=%q stderr=%q", args, err, out.String(), errOut.String())
 		}
 	}
@@ -695,7 +703,7 @@ func TestSourceListNoIndexPropagatesJSONWriteFailure(t *testing.T) {
 	var errOut bytes.Buffer
 	err := runSourceWith(context.Background(), []string{"list", "-root", root, "-json"}, strings.NewReader(""),
 		sourceErrorWriter{err: writeErr}, &errOut, sourceDeps{getenv: getenv})
-	if !errors.Is(err, errSourceFailed) || !strings.Contains(errOut.String(), writeErr.Error()) {
+	if !errors.Is(err, errSourceFailed) || !strings.HasSuffix(errOut.String(), "\ngolem source list: write result: the list could not be written\n") {
 		t.Fatalf("error = %v, stderr = %q; want rendered write failure", err, errOut.String())
 	}
 }
@@ -787,10 +795,17 @@ func TestRenderSourceDocumentsEscapesHumanControlsButPreservesJSON(t *testing.T)
 	if strings.ContainsAny(rendered, "\t\x1b\x7f\u009b") || strings.Count(rendered, "\n") != 3 {
 		t.Fatalf("human output contains raw controls: %q", rendered)
 	}
-	for _, escaped := range []string{`\n`, `\t`, `\x1b`, `\x7f`, `\u009b`,
-		"2023-11-14T22:13:20Z", "last error:", "failed", "stale"} {
-		if !strings.Contains(rendered, escaped) {
-			t.Fatalf("human output missing %q: %q", escaped, rendered)
+	// The title escapes its controls once; the stored failure is never shown:
+	// its line is golem's sentence and repair (#917).
+	for _, escaped := range []string{`\n`, `\t`, `\x1b`, `\x7f`, `\u009b`} {
+		if strings.Count(rendered, escaped) != 1 {
+			t.Fatalf("human output shows %q %d times, want once (the title): %q", escaped, strings.Count(rendered, escaped), rendered)
+		}
+	}
+	for _, want := range []string{"2023-11-14T22:13:20Z", "failed", "stale",
+		`last error: the last index attempt failed; run golem source reindex "` + document.ID + `"` + "\n"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("human output missing %q: %q", want, rendered)
 		}
 	}
 
@@ -902,4 +917,368 @@ func TestCollectSourceDocumentsFullPageContinues(t *testing.T) {
 	if f.after[1] != full[len(full)-1].ID {
 		t.Fatalf("full-page cursor not advanced: %v", f.after)
 	}
+}
+
+// sourceHostileEnv is a getenv seam whose golem data folder sits under a
+// folder named with hostile text, so any line that prints golem's data path or
+// an OS error's path carries the marker (#917).
+func sourceHostileEnv(t *testing.T) func(string) string {
+	t.Helper()
+	dataHome := filepath.Join(t.TempDir(), hostileText)
+	if err := os.MkdirAll(dataHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return func(key string) string {
+		if key == "XDG_DATA_HOME" {
+			return dataHome
+		}
+		return ""
+	}
+}
+
+// embedderFailing answers every call with err.
+func embedderFailing(err error) rag.Embedder {
+	return rag.EmbedderFunc(func(context.Context, string, []string) (rag.EmbedResult, error) {
+		return rag.EmbedResult{}, err
+	})
+}
+
+// Every golem source failure line is golem's sentence plus the failure view
+// (#917): the hostile corpus through the embedding probe at add's real entry
+// point, then lines whose cause is local, each on today's stream, once.
+func TestSourceLinesCorpus(t *testing.T) {
+	for _, c := range hostileCorpus() {
+		t.Run(c.name, func(t *testing.T) {
+			deps, _ := sourceTestDeps(t, "test/space")
+			deps.embedder = embedderFailing(c.err)
+			root := t.TempDir()
+			doc := filepath.Join(root, "notes.md")
+			if err := os.WriteFile(doc, []byte("body"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var out, errOut bytes.Buffer
+			err := runSourceWith(context.Background(), []string{"add", "-root", root, doc}, strings.NewReader(""), &out, &errOut, deps)
+			want := "golem source add: embedding probe failed: " + viewOr(c.want, "the embedding route returned no usable vector") + "\n"
+			if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+				t.Fatalf("err=%v stdout=%q stderr=%q, want stderr %q", err, out.String(), errOut.String(), want)
+			}
+			assertNoHostile(t, errOut.String())
+		})
+	}
+
+	t.Run("reindex embedding probe", func(t *testing.T) {
+		deps, _ := sourceTestDeps(t, "test/space")
+		root := t.TempDir()
+		doc := filepath.Join(root, "notes.md")
+		if err := os.WriteFile(doc, []byte("body"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		id := addTestDoc(t, deps, root, doc)
+		deps.embedder = embedderFailing(fmt.Errorf("embed: %w", httpStatus500(hostileText)))
+		var out, errOut bytes.Buffer
+		err := runSourceWith(context.Background(), []string{"reindex", "-root", root, id}, strings.NewReader(""), &out, &errOut, deps)
+		if want := "golem source reindex: embedding probe failed: HTTP 500 Internal Server Error\n"; !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+			t.Fatalf("err=%v stdout=%q stderr=%q, want stderr %q", err, out.String(), errOut.String(), want)
+		}
+	})
+
+	t.Run("add names the typed path once, cleaned", func(t *testing.T) {
+		deps, _ := sourceTestDeps(t, "test/space")
+		root := t.TempDir()
+		missing := filepath.Join(root, "a\u0301\u0302\u0303"+hostileEscape+".md")
+		var out, errOut bytes.Buffer
+		err := runSourceWith(context.Background(), []string{"add", "-root", root, missing}, strings.NewReader(""), &out, &errOut, deps)
+		want := `golem source add: inspect "` + root + string(filepath.Separator) + "a\u0301\u0302" + `\u0303\x1b[31m.md": ` + syscall.ENOENT.Error() + "\n"
+		if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+			t.Fatalf("err=%v stdout=%q stderr=%q, want stderr %q", err, out.String(), errOut.String(), want)
+		}
+		assertNoHostile(t, errOut.String())
+	})
+
+	t.Run("add indexing failure names the server's outcome", func(t *testing.T) {
+		deps, _ := sourceTestDeps(t, "test/space")
+		good := autoIndexTestEmbedder("test/space", "")
+		deps.embedder = rag.EmbedderFunc(func(ctx context.Context, model string, inputs []string) (rag.EmbedResult, error) {
+			for _, in := range inputs {
+				if strings.Contains(in, "fail this chunk") {
+					return rag.EmbedResult{}, fmt.Errorf("embed: %w", httpStatus500(hostileText))
+				}
+			}
+			return good.Embed(ctx, model, inputs)
+		})
+		root := t.TempDir()
+		doc := filepath.Join(root, "notes.md")
+		if err := os.WriteFile(doc, []byte("fail this chunk"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		err := runSourceWith(context.Background(), []string{"add", "-root", root, doc}, strings.NewReader(""), &out, &errOut, deps)
+		if want := "golem source add: indexing failed: HTTP 500 Internal Server Error\n"; !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+			t.Fatalf("err=%v stdout=%q stderr=%q, want stderr %q", err, out.String(), errOut.String(), want)
+		}
+	})
+
+	t.Run("an unreadable index names errno words only", func(t *testing.T) {
+		deps, _ := sourceTestDeps(t, "test/space")
+		deps.getenv = sourceHostileEnv(t)
+		root := t.TempDir()
+		doc := filepath.Join(root, "notes.md")
+		if err := os.WriteFile(doc, []byte("body"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, dbPath, workspaceID, err := sourceWorkspace(root, deps.getenv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A pointer to a generation that does not exist.
+		if err := publishActiveGeneration(context.Background(), dbPath, activeGenerationPointer{
+			SchemaVersion: activePointerSchemaVersion, WorkspaceID: workspaceID, Generation: strings.Repeat("a", 32),
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		id := strings.Repeat("b", 32)
+		enoent := syscall.ENOENT.Error()
+		for _, tc := range []struct {
+			args []string
+			want string
+		}{
+			{[]string{"list", "-root", root}, "golem source list: workspace index unreadable: " + enoent + "\n"},
+			{[]string{"rm", "-root", root, id}, "golem source rm: workspace index unreadable: " + enoent + "\n"},
+			{[]string{"reindex", "-root", root, id}, "golem source reindex: workspace index unreadable: " + enoent + "\n"},
+			{[]string{"add", "-root", root, doc}, `golem source add: indexing failed: the existing workspace index is invalid (` + enoent + `); run "golem index -full" to rebuild` + "\n"},
+		} {
+			var out, errOut bytes.Buffer
+			err := runSourceWith(context.Background(), tc.args, strings.NewReader(""), &out, &errOut, deps)
+			if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != tc.want {
+				t.Errorf("%v: err=%v stdout=%q stderr=%q, want stderr %q", tc.args, err, out.String(), errOut.String(), tc.want)
+			}
+			assertNoHostile(t, errOut.String())
+		}
+	})
+
+	t.Run("an unsupported embedding format keeps its repair", func(t *testing.T) {
+		deps, _ := sourceTestDeps(t, "test/space")
+		root := t.TempDir()
+		doc := filepath.Join(root, "notes.md")
+		if err := os.WriteFile(doc, []byte("body"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = addTestDoc(t, deps, root, doc)
+		_, dbPath, workspaceID, err := sourceWorkspace(root, deps.getenv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen, err := resolveActiveGeneration(context.Background(), dbPath, workspaceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", gen.dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE chunks SET embedding = '[0.5,0.25]'`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		err = runSourceWith(context.Background(), []string{"list", "-root", root}, strings.NewReader(""), &out, &errOut, sourceDeps{getenv: deps.getenv})
+		want := "golem source list: workspace index unreadable: the index database's embedding format is unsupported; rebuild as " + rag.EmbeddingFormatPackedFloat32 + "\n"
+		if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+			t.Fatalf("err=%v stdout=%q stderr=%q, want stderr %q", err, out.String(), errOut.String(), want)
+		}
+	})
+}
+
+// A source reindex rereads a file named by its stored row: the stored name is
+// a database value, so the line names the errno words only (#917, F19).
+func TestSourceReindexErrnoOnly(t *testing.T) {
+	deps, _ := sourceTestDeps(t, "test/space")
+	root := t.TempDir()
+	doc := filepath.Join(root, hostileText+".md")
+	if err := os.WriteFile(doc, []byte("body"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := addTestDoc(t, deps, root, doc)
+	if err := os.Remove(doc); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	err := runSourceWith(context.Background(), []string{"reindex", "-root", root, id}, strings.NewReader(""), &out, &errOut, deps)
+	if want := "golem source reindex: indexing failed: " + syscall.ENOENT.Error() + "\n"; !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+		t.Fatalf("err=%v stdout=%q stderr=%q, want stderr %q", err, out.String(), errOut.String(), want)
+	}
+	assertNoHostile(t, errOut.String())
+}
+
+// seedSourceLastError adds a managed file and stores a hostile failure on its
+// row, as the -json pin does; it returns the document's ID.
+func seedSourceLastError(t *testing.T, deps sourceDeps, root string) string {
+	t.Helper()
+	doc := filepath.Join(root, "notes.md")
+	if err := os.WriteFile(doc, []byte("body"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := addTestDoc(t, deps, root, doc)
+	_, dbPath, workspaceID, err := sourceWorkspace(root, deps.getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, err := resolveActiveGeneration(context.Background(), dbPath, workspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", gen.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE managed_documents SET state='failed', freshness='stale', last_error=? WHERE id=?`,
+		"embed: 500 "+hostileText, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// source list's last error line is golem's fixed sentence and repair; the
+// stored text stays in -json's last_error (#917).
+func TestSourceListLastErrorFixed(t *testing.T) {
+	deps, _ := sourceTestDeps(t, "test/space")
+	root := t.TempDir()
+	id := seedSourceLastError(t, deps, root)
+	var out, errOut bytes.Buffer
+	if err := runSourceWith(context.Background(), []string{"list", "-root", root}, strings.NewReader(""), &out, &errOut, sourceDeps{getenv: deps.getenv}); err != nil {
+		t.Fatalf("list: %v\n%s", err, errOut.String())
+	}
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	want := `last error: the last index attempt failed; run golem source reindex "` + id + `"`
+	if len(lines) != 3 || strings.TrimSpace(lines[2]) != want || errOut.Len() != 0 {
+		t.Fatalf("stdout=%q stderr=%q, want a third line %q", out.String(), errOut.String(), want)
+	}
+	assertNoHostile(t, out.String())
+
+	out.Reset()
+	if err := runSourceWith(context.Background(), []string{"list", "-json", "-root", root}, strings.NewReader(""), &out, &errOut, sourceDeps{getenv: deps.getenv}); err != nil {
+		t.Fatal(err)
+	}
+	var docs []rag.Document
+	if err := json.Unmarshal(out.Bytes(), &docs); err != nil || len(docs) != 1 || docs[0].LastError != "embed: 500 "+hostileText {
+		t.Fatalf("-json = %q (%v), want last_error unchanged", out.String(), err)
+	}
+}
+
+// Every writer-lease line names golem's facts: a held lease ends "writer
+// lease already held" (the holder may be any golem writer), and a lease that
+// could not be taken names the errno words, never golem's data path (#917).
+func TestSourceLeaseLine(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	for _, command := range []string{"add", "rm", "reindex"} {
+		t.Run(command, func(t *testing.T) {
+			deps, _ := sourceTestDeps(t, "test/space")
+			deps.getenv = sourceHostileEnv(t)
+			root := t.TempDir()
+			doc := filepath.Join(root, "notes.md")
+			if err := os.WriteFile(doc, []byte("body"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			arg := id
+			if command == "add" {
+				arg = doc
+			}
+			_, dbPath, _, err := sourceWorkspace(root, deps.getenv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := func() (string, error) {
+				var out, errOut bytes.Buffer
+				err := runSourceWith(context.Background(), []string{command, "-root", root, arg}, strings.NewReader(""), &out, &errOut, deps)
+				if out.Len() != 0 {
+					t.Errorf("stdout = %q, want empty", out.String())
+				}
+				assertNoHostile(t, errOut.String())
+				return errOut.String(), err
+			}
+
+			lease, err := acquireIndexWriterLease(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := run()
+			if closeErr := lease.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if want := "golem source " + command + ": workspace index writer lease already held\n"; !errors.Is(err, errSourceFailed) || got != want {
+				t.Errorf("held: err=%v stderr=%q, want %q", err, got, want)
+			}
+
+			// A folder where the lease file belongs: the open fails on a path holding the marker.
+			if err := os.RemoveAll(writerLeasePath(dbPath)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(writerLeasePath(dbPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			got, err = run()
+			if want := "golem source " + command + ": writer lease failed: " + syscall.EISDIR.Error() + "\n"; !errors.Is(err, errSourceFailed) || got != want {
+				t.Errorf("failed: err=%v stderr=%q, want %q", err, got, want)
+			}
+		})
+	}
+}
+
+// The superseded-generation cleanup warning is golem's fixed wording on add,
+// rm and reindex: today's warning carries a path and an OS error (#917).
+func TestSourceCleanupWarningFixed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("removal-failure injection via directory permissions requires non-root")
+	}
+	deps, _ := sourceTestDeps(t, "test/space")
+	deps.getenv = sourceHostileEnv(t)
+	root := t.TempDir()
+	_, dbPath, _, err := sourceWorkspace(root, deps.getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A superseded generation golem cannot remove.
+	stuck := filepath.Join(generationsPath(dbPath), strings.Repeat("c", 32))
+	if err := os.MkdirAll(stuck, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stuck, "index.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stuck, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(stuck, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	run := func(args ...string) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if err := runSourceWith(context.Background(), append(args[:1:1], append([]string{"-root", root}, args[1:]...)...), strings.NewReader(""), &out, &errOut, deps); err != nil {
+			t.Fatalf("%v: %v\nstderr=%q", args, err, errOut.String())
+		}
+		const warning = "warning: could not remove a superseded generation (will retry under the next writer lease)\n"
+		if want := "golem source " + args[0] + ": " + warning; errOut.String() != want {
+			t.Errorf("%v: stderr = %q, want %q", args, errOut.String(), want)
+		}
+		assertNoHostile(t, errOut.String())
+		return out.String()
+	}
+	var ids []string
+	for _, name := range []string{"keep.md", "gone.md"} {
+		doc := filepath.Join(root, name)
+		if err := os.WriteFile(doc, []byte("body of "+name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, strings.Fields(run("add", doc))[0])
+	}
+	run("reindex", ids[0])
+	run("rm", ids[1])
 }

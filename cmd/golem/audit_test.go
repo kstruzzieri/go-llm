@@ -648,7 +648,7 @@ func TestAuditExitContract(t *testing.T) {
 		{
 			name: "agentflow-env value literal", scenario: "env-literal", wantExit: 2,
 			wantStdout: func(_, _ string) string { return "" },
-			wantStderr: "golem audit: -agentflow-env: agentflow: environment name #1 is not a variable name (names only; values are read from the environment)\n",
+			wantStderr: "golem audit: an -agentflow-env entry is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names\n",
 			absent:     []string{auditEnvSecret},
 		},
 		{
@@ -822,4 +822,39 @@ func auditProcessEnv(overrides map[string]string) []string {
 		env = append(env, key+"="+value)
 	}
 	return env
+}
+
+// A golem audit flag failure prints golem's usage sentence: literals and the
+// typed value cleaned once, never a parser's or AgentFlow's text (#917).
+func TestAuditFlagFailureFixed(t *testing.T) {
+	const marks = "a\u0301\u0302\u0303" + hostileEscape
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"unknown scope", []string{"-scope", marks},
+			`golem audit: invalid -scope "a` + "\u0301\u0302" + `\u0303\x1b[31m" (want all, workspace, memory, or proofs)`},
+		{"agentflow env value", []string{"-agentflow-env", "NAME=" + hostileText},
+			"golem audit: an -agentflow-env entry is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"},
+		{"agentflow env runner-owned", []string{"-agentflow-env", "PWD"},
+			"golem audit: an -agentflow-env entry is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"},
+		{"agentflow env control", []string{"-agentflow-env", "AGENTFLOW_X"},
+			"golem audit: an -agentflow-env entry is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"},
+		{"unknown flag", []string{"-" + hostileMarker}, "golem audit: invalid command-line flags in 1 argument(s); run with -help for usage"},
+		{"positional", []string{hostileText}, "golem audit: 1 unexpected positional argument(s)"},
+		{"empty root", []string{"-root="}, "golem audit: -root requires a non-empty value"},
+		{"empty scope", []string{"-scope="}, "golem audit: -scope requires a non-empty value"},
+		{"empty source", []string{"-agentflow-src="}, "golem audit: -agentflow-src requires a non-empty value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			err := runAuditWith(context.Background(), tc.args, &out, &errOut, auditScanners{})
+			var exit *auditExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 2 || out.Len() != 0 || errOut.String() != tc.want+"\n" {
+				t.Fatalf("err=%v stdout=%q stderr=%q, want exit 2 and stderr %q", err, out.String(), errOut.String(), tc.want+"\n")
+			}
+			assertNoHostile(t, errOut.String())
+		})
+	}
 }

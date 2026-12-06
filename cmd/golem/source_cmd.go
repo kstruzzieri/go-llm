@@ -67,6 +67,24 @@ func validSourceDocumentID(command, id string, errOut io.Writer) bool {
 	return false
 }
 
+// Fallbacks a source line names when the failure view finds no safe cause.
+const (
+	sourceProbeFailed     = "the embedding route returned no usable vector"
+	sourceWriteFailed     = "the result could not be written"
+	sourceListWriteFailed = "the list could not be written"
+	sourceIndexUnreadable = "its active generation could not be read"
+)
+
+// sourceLeaseHeld is every source command's line for a writer lease another
+// golem writer holds: any of them may hold it, so it names none (#917).
+const sourceLeaseHeld = "workspace index writer lease already held"
+
+// noIndexableContent refuses a managed file that produced no chunks. Its
+// Error() is the text it replaced; it has no chain (#917).
+func noIndexableContent() error {
+	return newIndexRefusal([]string{"the file produced no indexable content"}, "file produced no indexable content")
+}
+
 // sourceDeps carries test seams; zero value selects production behavior.
 type sourceDeps struct {
 	getenv              func(string) string // nil => os.Getenv
@@ -227,7 +245,7 @@ func sourceEmbedderFor(ctx context.Context, configPath, ollamaURL string, allowD
 	}
 	closer := func() {
 		if closeErr := bundle.Close(); closeErr != nil {
-			_, _ = fmt.Fprintf(errOut, "golem: close provider bundle: %v\n", closeErr)
+			_, _ = fmt.Fprintln(errOut, "golem: close provider bundle: "+describeFailure(closeErr).line("it did not close cleanly"))
 		}
 	}
 	embedder := newChainEmbedder(func(rc context.Context, rr provider.RoutingRequest) (embedExecutor, error) {
@@ -259,7 +277,7 @@ func sourceAddExecute(ctx context.Context, spec sourceAddSpec, stdin io.Reader, 
 	} else {
 		info, err := os.Stat(spec.path)
 		if err != nil {
-			_, _ = fmt.Fprintf(errOut, "golem source add: inspect %q: %v\n", spec.path, err)
+			_, _ = fmt.Fprintln(errOut, "golem source add: inspect "+quotedField(spec.path)+": "+describeFailure(err).line("the file could not be read"))
 			return errSourceFailed
 		}
 		if info.Size() == 0 {
@@ -278,22 +296,22 @@ func sourceAddExecute(ctx context.Context, spec sourceAddSpec, stdin io.Reader, 
 
 	lease, err := acquireIndexWriterLease(dbPath)
 	if errors.Is(err, errIndexWriterLeaseHeld) {
-		_, _ = fmt.Fprintln(errOut, "golem source add: workspace index writer lease already held; another golem process is indexing")
+		_, _ = fmt.Fprintln(errOut, "golem source add: "+sourceLeaseHeld)
 		return errSourceFailed
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source add: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source add: writer lease failed: "+describeFailure(err).line("the lock could not be taken"))
 		return errSourceFailed
 	}
 	defer func() {
 		if closeErr := lease.Close(); closeErr != nil {
-			_, _ = fmt.Fprintf(errOut, "golem: close index writer lease: %v\n", closeErr)
+			_, _ = fmt.Fprintln(errOut, "golem: close index writer lease: "+describeFailure(closeErr).line("the lock was not released cleanly"))
 		}
 	}()
 
 	actualVectorSpace, err := probeAutoIndexEmbedder(ctx, embedder, embChain[0])
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source add: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source add: embedding probe failed: "+describeFailure(err).line(sourceProbeFailed))
 		return errSourceFailed
 	}
 	var doc rag.Document
@@ -315,24 +333,24 @@ func sourceAddExecute(ctx context.Context, spec sourceAddSpec, stdin io.Reader, 
 			} else {
 				doc, err = managed.IngestFile(mctx, spec.path, spec.opts)
 				if err == nil && doc.ChunkCount == 0 {
-					return errors.New("file produced no indexable content")
+					return noIndexableContent()
 				}
 			}
 			return err
 		},
 	})
 	if built.gcWarn != "" {
-		_, _ = fmt.Fprintf(errOut, "golem source add: warning: %s\n", built.gcWarn)
+		_, _ = fmt.Fprintln(errOut, "golem source add: warning: "+indexCleanupWarning(built.index.policyAffected))
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source add: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source add: indexing failed: "+describeFailure(err).line("the source could not be indexed"))
 		return errSourceFailed
 	}
 	if err := publishSourceGeneration(ctx, dbPath, workspaceID, built); err != nil {
 		return err
 	}
 	if err := printSourceDocument(out, doc); err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source add: write result: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source add: write result: "+describeFailure(err).line(sourceWriteFailed))
 		return errSourceFailed
 	}
 	return nil
@@ -398,16 +416,16 @@ func sourceRmExecute(ctx context.Context, rootFlag, id string, out, errOut io.Wr
 	}
 	lease, err := acquireIndexWriterLease(dbPath)
 	if errors.Is(err, errIndexWriterLeaseHeld) {
-		_, _ = fmt.Fprintln(errOut, "golem source rm: workspace index writer lease already held; another golem process is indexing")
+		_, _ = fmt.Fprintln(errOut, "golem source rm: "+sourceLeaseHeld)
 		return errSourceFailed
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source rm: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source rm: writer lease failed: "+describeFailure(err).line("the lock could not be taken"))
 		return errSourceFailed
 	}
 	defer func() {
 		if closeErr := lease.Close(); closeErr != nil {
-			_, _ = fmt.Fprintf(errOut, "golem: close index writer lease: %v\n", closeErr)
+			_, _ = fmt.Fprintln(errOut, "golem: close index writer lease: "+describeFailure(closeErr).line("the lock was not released cleanly"))
 		}
 	}()
 	active, err := resolveActiveGeneration(ctx, dbPath, workspaceID)
@@ -416,7 +434,7 @@ func sourceRmExecute(ctx context.Context, rootFlag, id string, out, errOut io.Wr
 		return errSourceFailed
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source rm: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source rm: workspace index unreadable: "+describeFailure(err).line(sourceIndexUnreadable))
 		return errSourceFailed
 	}
 	built, err := buildIndexGeneration(ctx, generationBuildOptions{
@@ -435,7 +453,7 @@ func sourceRmExecute(ctx context.Context, rootFlag, id string, out, errOut io.Wr
 		},
 	})
 	if built.gcWarn != "" {
-		_, _ = fmt.Fprintf(errOut, "golem source rm: warning: %s\n", built.gcWarn)
+		_, _ = fmt.Fprintln(errOut, "golem source rm: warning: "+indexCleanupWarning(built.index.policyAffected))
 	}
 	if err != nil {
 		if errors.Is(err, rag.ErrDocumentNotFound) {
@@ -444,23 +462,23 @@ func sourceRmExecute(ctx context.Context, rootFlag, id string, out, errOut io.Wr
 		}
 		if errors.Is(err, errEmptyStagingGeneration) {
 			if err := retireActiveGeneration(ctx, dbPath, workspaceID); err != nil {
-				_, _ = fmt.Fprintf(errOut, "golem source rm: retire empty workspace index: %v\n", err)
+				_, _ = fmt.Fprintln(errOut, "golem source rm: retire empty workspace index: "+describeFailure(err).line("the active index pointer was not written"))
 				return errSourceFailed
 			}
 			if _, err := fmt.Fprintf(out, "deleted %s\n", id); err != nil {
-				_, _ = fmt.Fprintf(errOut, "golem source rm: write result: %v\n", err)
+				_, _ = fmt.Fprintln(errOut, "golem source rm: write result: "+describeFailure(err).line(sourceWriteFailed))
 				return errSourceFailed
 			}
 			return nil
 		}
-		_, _ = fmt.Fprintf(errOut, "golem source rm: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source rm: removal failed: "+describeFailure(err).line("the index without the source could not be built"))
 		return errSourceFailed
 	}
 	if err := publishSourceGeneration(ctx, dbPath, workspaceID, built); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(out, "deleted %s\n", id); err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source rm: write result: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source rm: write result: "+describeFailure(err).line(sourceWriteFailed))
 		return errSourceFailed
 	}
 	return nil
@@ -502,34 +520,34 @@ func sourceReindexExecute(ctx context.Context, configPath, rootFlag, ollamaURL s
 	}
 	lease, err := acquireIndexWriterLease(dbPath)
 	if errors.Is(err, errIndexWriterLeaseHeld) {
-		_, _ = fmt.Fprintln(errOut, "golem source reindex: workspace index writer lease already held; another golem process is indexing")
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: "+sourceLeaseHeld)
 		return errSourceFailed
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source reindex: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: writer lease failed: "+describeFailure(err).line("the lock could not be taken"))
 		return errSourceFailed
 	}
 	defer func() {
 		if closeErr := lease.Close(); closeErr != nil {
-			_, _ = fmt.Fprintf(errOut, "golem: close index writer lease: %v\n", closeErr)
+			_, _ = fmt.Fprintln(errOut, "golem: close index writer lease: "+describeFailure(closeErr).line("the lock was not released cleanly"))
 		}
 	}()
 	if _, err := resolveActiveGeneration(ctx, dbPath, workspaceID); errors.Is(err, errNoActiveGeneration) {
 		_, _ = fmt.Fprintln(errOut, "golem source reindex: no workspace index")
 		return errSourceFailed
 	} else if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source reindex: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: workspace index unreadable: "+describeFailure(err).line(sourceIndexUnreadable))
 		return errSourceFailed
 	}
 	embedder, embChain, closeBundle, err := sourceEmbedderFor(ctx, configPath, ollamaURL, allowDest, deps, errOut)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source reindex: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: setup failed: "+describeFailure(err).line("the embedding route could not be set up"))
 		return errSourceFailed
 	}
 	defer closeBundle()
 	actualVectorSpace, err := probeAutoIndexEmbedder(ctx, embedder, embChain[0])
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source reindex: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: embedding probe failed: "+describeFailure(err).line(sourceProbeFailed))
 		return errSourceFailed
 	}
 	var doc rag.Document
@@ -551,21 +569,23 @@ func sourceReindexExecute(ctx context.Context, configPath, rootFlag, ollamaURL s
 		},
 	})
 	if built.gcWarn != "" {
-		_, _ = fmt.Fprintf(errOut, "golem source reindex: warning: %s\n", built.gcWarn)
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: warning: "+indexCleanupWarning(built.index.policyAffected))
 	}
 	if err != nil {
 		if errors.Is(err, rag.ErrDocumentNotFound) {
 			_, _ = fmt.Fprintf(errOut, "golem source reindex: managed document not found: %s\n", id)
 			return errSourceFailed
 		}
-		_, _ = fmt.Fprintf(errOut, "golem source reindex: %v\n", err)
+		// The view names a path error's errno words only: the file the row
+		// names is a database value (#917, F19).
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: indexing failed: "+describeFailure(err).line("the source could not be reindexed"))
 		return errSourceFailed
 	}
 	if err := publishSourceGeneration(ctx, dbPath, workspaceID, built); err != nil {
 		return err
 	}
 	if err := printSourceDocument(out, doc); err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source reindex: write result: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: write result: "+describeFailure(err).line(sourceWriteFailed))
 		return errSourceFailed
 	}
 	return nil
@@ -650,7 +670,7 @@ func sourceListNoIndex(asJSON bool, out, errOut io.Writer) error {
 		return nil
 	}
 	if err := renderSourceDocuments(out, []rag.Document{}, true); err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source list: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source list: write result: "+describeFailure(err).line(sourceListWriteFailed))
 		return errSourceFailed
 	}
 	return nil
@@ -666,7 +686,7 @@ func sourceListExecute(ctx context.Context, rootFlag string, asJSON bool, out, e
 		return sourceListNoIndex(asJSON, out, errOut)
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source list: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source list: workspace index unreadable: "+describeFailure(err).line(sourceIndexUnreadable))
 		return errSourceFailed
 	}
 	store, err := openResolvedSourceListStore(
@@ -675,12 +695,12 @@ func sourceListExecute(ctx context.Context, rootFlag string, asJSON bool, out, e
 		return sourceListNoIndex(asJSON, out, errOut)
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source list: open generation: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source list: open generation: "+describeFailure(err).line("the index database could not be opened"))
 		return errSourceFailed
 	}
 	defer func() {
 		if closeErr := store.Close(); closeErr != nil {
-			_, _ = fmt.Fprintf(errOut, "golem: close generation store: %v\n", closeErr)
+			_, _ = fmt.Fprintln(errOut, "golem: close generation store: "+describeFailure(closeErr).line("it did not close cleanly"))
 		}
 	}()
 	managed, err := rag.NewManagedSources(nil, store)
@@ -689,11 +709,11 @@ func sourceListExecute(ctx context.Context, rootFlag string, asJSON bool, out, e
 	}
 	docs, err := collectSourceDocuments(ctx, managed)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source list: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source list: listing failed: "+describeFailure(err).line("the sources could not be read"))
 		return errSourceFailed
 	}
 	if err := renderSourceDocuments(out, docs, asJSON); err != nil {
-		_, _ = fmt.Fprintf(errOut, "golem source list: %v\n", err)
+		_, _ = fmt.Fprintln(errOut, "golem source list: write result: "+describeFailure(err).line(sourceListWriteFailed))
 		return errSourceFailed
 	}
 	return nil
@@ -733,7 +753,9 @@ func renderSourceTable(out io.Writer, docs []rag.Document) error {
 			return err
 		}
 		if doc.LastError != "" {
-			if _, err := fmt.Fprintf(w, "\tlast error: %s\n", sourceHumanText(doc.LastError)); err != nil {
+			// The stored failure is text a server or the OS chose: the line is
+			// golem's sentence and repair; -json keeps last_error (#917).
+			if _, err := fmt.Fprintf(w, "\tlast error: the last index attempt failed; run golem source reindex %s\n", quotedField(doc.ID)); err != nil {
 				return err
 			}
 		}
