@@ -122,12 +122,17 @@ func sourceCause(data []byte, path string, links bool) string {
 			return "a link now stands in the file's path; remove and re-add the source"
 		}
 		if !links {
-			// An add reads the file its links lead to.
-			resolved, err := filepath.EvalSymlinks(path)
+			// An add reads what rag's IngestFile reads: the path made
+			// absolute and cleaned, so ".." after a link drops the link,
+			// then its links resolved.
+			abs, err := filepath.Abs(path)
 			if err != nil {
 				return ""
 			}
-			path = resolved
+			if path, err = filepath.EvalSymlinks(filepath.Clean(abs)); err != nil {
+				return ""
+			}
+			path = filepath.Clean(path)
 		}
 		info, err := os.Lstat(path)
 		if err != nil {

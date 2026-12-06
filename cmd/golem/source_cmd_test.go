@@ -1298,6 +1298,19 @@ func TestSourceAddKeepsRequirements(t *testing.T) {
 	if link := filepath.Join(root, "link.md"); os.Symlink(doc, link) == nil {
 		runs["file through a link"] = []string{"add", "-root", root, link}
 	}
+	// rag cleans the path before it resolves links, so ".." after a link
+	// names the file beside the link (doc), not the valid one beside the
+	// link's target, which the kernel (and the size preflight) would reach.
+	inner := filepath.Join(root, "sub", "inner")
+	if err := os.MkdirAll(inner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", filepath.Base(doc)), []byte("body"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if link := filepath.Join(root, "dirlink"); os.Symlink(inner, link) == nil {
+		runs["link then .."] = []string{"add", "-root", root, link + string(filepath.Separator) + ".." + string(filepath.Separator) + filepath.Base(doc)}
+	}
 	for name, run := range runs {
 		t.Run(name, func(t *testing.T) {
 			var out, errOut bytes.Buffer
