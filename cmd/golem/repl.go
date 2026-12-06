@@ -457,10 +457,13 @@ func sandboxNoteText(note string) string { return screenedField(screenQuotedName
 // tools note carries: the tools package quotes a name holding whitespace, a
 // quote, a backslash or a non-graphic rune, so a tab or escape before a token
 // arrives as a backslash sequence whose letter joins the token and hides it
-// from any scan of the note's bytes (#917 K9). Each quoted name is read back
-// and scanned. A name with no finding keeps its bytes; one with a finding is
-// quoted again with the span redacted. A name cut short has no closing quote:
-// it reads to the end of the note and is quoted again without one.
+// from any scan of the note's bytes (#917 K9). A name whose spelling itself
+// holds a finding is withheld whole: the finding can run across an escape
+// that the decoded name splits, so redacting in decoded space could leave
+// its rest. Otherwise the name is read back and scanned: with no finding it
+// keeps its bytes, with one it is quoted again with the span redacted. A
+// name cut short has no closing quote: it reads to the end of the note and
+// is quoted again without one, the cut marker and the note after it kept.
 func screenQuotedNames(note string) string {
 	var b strings.Builder
 	for {
@@ -472,8 +475,23 @@ func screenQuotedNames(note string) string {
 		b.WriteString(note[:i])
 		name, n, closed := readQuoted(note[i+1:])
 		span := note[i : i+1+n]
-		if redacted := indexDiagnostic(name); redacted != name {
-			span = strconv.QuoteToGraphic(redacted)
+		spelling := strings.TrimSuffix(span[1:], `"`)
+		if !closed {
+			spelling = span[1:]
+		}
+		switch {
+		case indexDiagnostic(spelling) != spelling:
+			span = `"` + withheldName + `"`
+			if !closed {
+				// The note after the last cut marker is the tools package's
+				// own words: no closing quote came after it.
+				span = `"` + withheldName
+				if k := strings.LastIndex(spelling, sandboxNoteCut); k >= 0 {
+					span += spelling[k:]
+				}
+			}
+		case indexDiagnostic(name) != name:
+			span = strconv.QuoteToGraphic(indexDiagnostic(name))
 			if !closed {
 				span = span[:len(span)-1]
 			}
@@ -482,6 +500,13 @@ func screenQuotedNames(note string) string {
 		note = note[i+1+n:]
 	}
 }
+
+// withheldName stands for a quoted name whose spelling holds a credential;
+// sandboxNoteCut is the tools package's mark on a name it cut.
+const (
+	withheldName   = "[REDACTED_SECRET]"
+	sandboxNoteCut = "…[cut]"
+)
 
 // readQuoted reads a Go-quoted string's body from s through its closing
 // quote, or to the end of s: n is the bytes read, closed whether a quote ended

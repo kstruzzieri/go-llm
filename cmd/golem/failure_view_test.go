@@ -1125,13 +1125,22 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 	secret := secretTestValue()
 	const lead, tail = "held back new git metadata: ", " (rename it back to restore)"
 	const cutTail = "…[cut] (its name now ends in .golem-held-1a2b; rename it back to restore)"
+	// A synthetic assignment value whose spelling carries an escaped tab.
+	const crossHead, crossRest = "Ab3dEf7GhIjKl9MnOpQrS", "Tu8VwXyZ1a2B3c4D5e"
+	const crossTab = crossHead + `\t` + crossRest
 	for _, tc := range []struct{ name, note, want string }{
 		{"tab", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b"` + tail,
 			lead + `"a\t[REDACTED_SECRET]/.git" → "a\t[REDACTED_SECRET]/.git.golem-held-1a2b"` + tail},
 		{"newline", lead + `"a\n` + secret + `/.git"`, lead + `"a\n[REDACTED_SECRET]/.git"`},
 		{"escape", lead + `"a\x1b` + secret + `/.git"`, lead + `"a\x1b[REDACTED_SECRET]/.git"`},
-		{"quote", lead + `"a\"` + secret + `/.git"`, lead + `"a\"[REDACTED_SECRET]/.git"`},
-		{"backslash", lead + `"a\\` + secret + `/.git"`, lead + `"a\\[REDACTED_SECRET]/.git"`},
+		// The spelling itself holds a finding: the name is withheld whole.
+		{"quote", lead + `"a\"` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
+		{"backslash", lead + `"a\\` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
+		// The spelling's finding runs across an escaped tab that the decoded
+		// name splits at: redacting in decoded space would print the rest.
+		{"value across an escape", lead + `"a/token=` + crossTab + `/.git"` + tail, lead + `"[REDACTED_SECRET]"` + tail},
+		{"cut name whose spelling holds a finding", "held back new git metadata at " + `"a\"` + secret + `/` + strings.Repeat("x", 20) + cutTail,
+			"held back new git metadata at " + `"[REDACTED_SECRET]` + cutTail},
 		{"clean name keeps its bytes", lead + `"a\tb/.git" → "a\tb/.git.golem-held-1a2b"` + tail,
 			lead + `"a\tb/.git" → "a\tb/.git.golem-held-1a2b"` + tail},
 		{"cut name", "held back new git metadata at " + `"a\t` + secret + `/` + strings.Repeat("x", 20) + cutTail,
@@ -1144,7 +1153,7 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := sandboxNoteText(tc.note)
-			if got != tc.want || strings.Contains(got, secret[3:]) {
+			if got != tc.want || strings.Contains(got, secret[3:]) || strings.Contains(got, crossHead[:6]) || strings.Contains(got, crossRest[:6]) {
 				t.Errorf("sandboxNoteText(%q)\n = %q\nwant %q", tc.note, got, tc.want)
 			}
 		})
