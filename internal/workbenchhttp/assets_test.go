@@ -121,3 +121,16 @@ func TestFrontendStructuralContracts(t *testing.T) {
 		}
 	}
 }
+
+// Flex and grid rules would otherwise override the browser's default hidden
+// styling, leaving stale contents visible when a poll withdraws a value.
+func TestEmbeddedCSSRespectsHiddenState(t *testing.T) {
+	css, err := fs.ReadFile(embeddedAssets, "assets/workbench.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidden := regexp.MustCompile(`(?m)^\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}`)
+	if !hidden.Match(css) {
+		t.Error("component layout rules must not override the hidden attribute")
+	}
+}

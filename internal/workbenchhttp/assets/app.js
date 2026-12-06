@@ -16,6 +16,7 @@ import { createOpsTab } from "./tabs/ops.js";
 
 const LAUNCH_HASH_RE = /^#k=([A-Za-z0-9_-]{43})$/;
 const SESSION_STORAGE_KEY = "golem.workbench.session";
+const REDIRECTED_INPUT_HINT = "If terminal input is redirected, restart golem workbench for a new link.";
 const POLL_INTERVAL_MS = 2000;
 const AGE_TICK_MS = 1000;
 const FETCH_TIMEOUT_MS = 5000;
@@ -131,7 +132,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       specs.push({
         cls: "banner banner-err",
         role: "alert",
-        text: "Session ended: press Enter in the workbench terminal for a new link.",
+        text: `Session ended: press Enter in the workbench terminal for a new link. ${REDIRECTED_INPUT_HINT}`,
       });
     } else if (degradedReason === "connection_lost") {
       specs.push({
@@ -173,7 +174,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       setTextIfChanged(ribbonPollState, "Session ended");
       setClassIfChanged(ribbonPollState, "state-error");
       mainEl.classList.add("board-stale");
-      updateBootPlaceholder("Session ended. Press Enter in the workbench terminal for a new link.");
+      updateBootPlaceholder(`Session ended. Press Enter in the workbench terminal for a new link. ${REDIRECTED_INPUT_HINT}`);
       return;
     }
     if (bootstrapError) {
@@ -288,16 +289,26 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     updatePollRibbon();
   }
 
-  function fetchWithTimeout(url, init) {
+  async function fetchJSON(url, init, { readErrorBody = false } = {}) {
     const controller = new AbortController();
     activeAbort = controller;
     const timer = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-    return fetch(url, { ...init, signal: controller.signal }).finally(() => {
+    try {
+      const response = await fetch(url, { ...init, signal: controller.signal });
+      // Fetch resolves at headers. The deadline also covers the body read.
+      let data = null;
+      if (response.ok) {
+        data = await response.json();
+      } else if (readErrorBody) {
+        data = await response.json().catch(() => null);
+      }
+      return { status: response.status, ok: response.ok, data };
+    } finally {
       window.clearTimeout(timer);
       if (activeAbort === controller) {
         activeAbort = null;
       }
-    });
+    }
   }
 
   function tickAges() {
@@ -335,7 +346,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       return false;
     }
     try {
-      const resp = await fetchWithTimeout("/api/v1/meta", {
+      const resp = await fetchJSON("/api/v1/meta", {
         method: "GET",
         headers: { "X-Golem-Workbench-Session": token },
       });
@@ -352,10 +363,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
         updatePollRibbon();
         return false;
       }
-      const meta = await resp.json();
-      if (gen !== sessionGen) {
-        return false;
-      }
+      const meta = resp.data;
       if (meta.mode) {
         setTextIfChanged(modeTag, String(meta.mode).replaceAll("_", "-"));
       }
@@ -401,7 +409,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
           return;
         }
       }
-      const resp = await fetchWithTimeout("/api/v1/ops/board", {
+      const resp = await fetchJSON("/api/v1/ops/board", {
         method: "GET",
         headers: { "X-Golem-Workbench-Session": token },
       });
@@ -418,11 +426,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
         updatePollRibbon();
         return;
       }
-      const board = await resp.json();
-      if (gen !== sessionGen) {
-        return;
-      }
-      applyBoard(board);
+      applyBoard(resp.data);
     } catch {
       if (gen !== sessionGen) {
         return;
@@ -479,7 +483,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     updatePollRibbon();
 
     try {
-      const resp = await fetchWithTimeout("/api/v1/session", {
+      const resp = await fetchJSON("/api/v1/session", {
         method: "POST",
         mode: "cors",
         headers: {
@@ -487,32 +491,20 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ k: secret }),
-      });
+      }, { readErrorBody: true });
       if (gen !== sessionGen) {
         return;
       }
       if (resp.status === 201) {
-        const data = await resp.json();
-        if (gen !== sessionGen) {
-          return;
-        }
-        persistToken(data.token);
+        persistToken(resp.data.token);
         await pollBoard();
         if (gen === sessionGen && !sessionEnded) {
           startTimers();
         }
         return;
       }
-      let msg = "Launch link invalid, expired, or already used. Press Enter in the workbench terminal for a new link.";
-      try {
-        const errBody = await resp.json();
-        if (errBody && errBody.message) {
-          msg = errBody.message;
-        }
-      } catch {
-        // Use default message on non-JSON error body.
-      }
-      bootstrapError = msg;
+      bootstrapError = resp.data?.message ||
+        `Launch link invalid, expired, or already used. Press Enter in the workbench terminal for a new link. ${REDIRECTED_INPUT_HINT}`;
       stopTimers();
       renderBanners();
       updatePollRibbon();
@@ -521,7 +513,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
         return;
       }
       bootstrapError =
-        "Could not reach the workbench server to start a session. Check the terminal and retry with a fresh link.";
+        `Could not reach the workbench server to start a session. Check the terminal and retry with a fresh link. ${REDIRECTED_INPUT_HINT}`;
       stopTimers();
       renderBanners();
       updatePollRibbon();

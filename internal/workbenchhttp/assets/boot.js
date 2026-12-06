@@ -28,7 +28,7 @@ import("./app.js")
       box.className = "banner banner-err";
       box.setAttribute("role", "alert");
       box.textContent =
-        "Failed to load Golem Workbench module. Reload the page or press Enter in the workbench terminal for a new link.";
+        "Failed to load Golem Workbench module. Reload the page or press Enter in the workbench terminal for a new link. If terminal input is redirected, restart golem workbench for a new link.";
       banners.replaceChildren(box);
     }
     const status = document.getElementById("boot-status");

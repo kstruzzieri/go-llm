@@ -1162,13 +1162,14 @@ There is deliberately no `-addr` or `-port` flag, so no non-loopback bind can be
 - **Session cap and terminal controls:** up to 8 active session tokens per server instance, each expiring after 12 hours of request inactivity. When stdin is a terminal:
   - Press **Enter** to mint and print a new launch link (invalidating any prior unredeemed secret). Pasting a new link into an already-open tab re-authenticates in place without losing tab state.
   - Type **`r` + Enter** to revoke every active session token and any unredeemed secret (`401` on subsequent polls; press Enter for a new link).
-  - Press **Ctrl-C** (or send `SIGTERM`) for graceful shutdown within 5 seconds.
+- With redirected stdin, restart `golem workbench` to get a fresh launch link. **Ctrl-C** or `SIGTERM` stops the server within five seconds in either input mode.
 - **Read-only Stage 1 posture:** `golem workbench` never writes to disk, never loads or unloads models, never runs subprocesses, and never contacts remote providers.
 
 **Honesty rules and live updates.**
 
 - The Ops tab renders `GET /api/v1/ops/board`, pairing the pure `opsview` v1 snapshot (`mode: "serve"`) with Go-composed display strings (`internal/opsview/display.go`) shared verbatim with `golem ops`: unavailable `null` values never masquerade as measured `0`, unconfirmed aliases explain `unconfirmed_model_id` instead of ring coverage, activity is always `unknown` (never `idle`), and stale retained history is explicitly flagged.
 - Startup is non-blocking: configured backend classifications publish immediately before tick 1 finishes (`no_sample` for local providers, `not_observed` for remote providers) so first paint never shows false errors or `timing_uncertain: true`.
+- Each model card lists its use cases and names the configured role when it differs from the use case.
 - Polls run every 2 seconds (at most one in flight, never triggering extra backend collection ticks); ages tick locally on `performance.now()` and freeze under a distinct *"last observed (stale — reconnecting)"* degraded banner on lost console connectivity or system sleep/resume clock jumps (> 5 s), separated cleanly from *"Session ended"* (`401`) and in-snapshot backend failures.
 
 **Cross-platform support.**

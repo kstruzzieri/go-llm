@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -230,6 +231,9 @@ func TestWorkbenchStdinRotationRevocationAndNonTTYStdin(t *testing.T) {
 			})
 		}()
 		links := waitForLinks(t, out, 1)
+		if got := out.String(); strings.Contains(got, "Enter") || !strings.Contains(got, "restart workbench for a new link") {
+			t.Fatal("non-TTY stdin instructions must offer restart and omit keyboard controls")
+		}
 		time.Sleep(100 * time.Millisecond)
 		if got := launchLinkRe.FindAllString(out.String(), -1); len(got) != 1 {
 			t.Fatalf("non-TTY stdin rotated links: %v", got)
@@ -263,6 +267,9 @@ func TestWorkbenchStdinRotationRevocationAndNonTTYStdin(t *testing.T) {
 
 		client := workbenchTestClient()
 		links1 := waitForLinks(t, out, 1)
+		if !strings.Contains(out.String(), "Enter prints a new link; r + Enter revokes all sessions") {
+			t.Fatal("interactive stdin instructions omitted rotation or revocation")
+		}
 		base, sec1 := parseBaseAndSecret(t, links1[0][0])
 
 		// Unknown lines ("bogus", trailing space "r ", and >4 KiB line) are ignored without rotating or revoking.
@@ -611,5 +618,139 @@ func TestWorkbenchShutdownWithBlockedStdinAndStalledRequest(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("shutdown took %v, want prompt exit near 400ms cutoff (< 1.5s)", elapsed)
+	}
+}
+
+// workbenchHeldWrite accepts the first lines, then blocks the selected write
+// on a net.Pipe. Tests choose whether to expose the pipe's deadline support.
+type workbenchHeldWrite struct {
+	conn    net.Conn
+	holdAt  int32
+	writes  atomic.Int32
+	entered chan struct{}
+	exited  chan struct{}
+	base    chan string
+}
+
+func (w *workbenchHeldWrite) Write(p []byte) (int, error) {
+	n := w.writes.Add(1)
+	if n == 1 {
+		url := launchLinkRe.FindString(string(p))
+		base, _, _ := strings.Cut(url, "/#k=")
+		w.base <- base
+	}
+	if n != w.holdAt {
+		return len(p), nil
+	}
+	close(w.entered)
+	defer close(w.exited)
+	return w.conn.Write(p)
+}
+
+type workbenchDeadlineOutput struct{ *workbenchHeldWrite }
+
+func (w workbenchDeadlineOutput) SetWriteDeadline(t time.Time) error {
+	return w.conn.SetWriteDeadline(t)
+}
+
+func TestWorkbenchBlockedTerminalOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		holdAt     int32
+		deadlines  bool
+		writeError bool
+	}{
+		{"startup shutdown without deadline", 1, false, false},
+		{"rotation shutdown without deadline", 2, false, false},
+		{"startup shutdown with deadline", 1, true, false},
+		{"rotation shutdown with deadline", 2, true, false},
+		{"startup write error", 1, false, true},
+		{"rotation write error", 2, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := opsfixture.NewLlamaSwap(t)
+			cfg := fixtureConfig(t, backend.URL())
+			sink, peer := net.Pipe()
+			defer func() { _ = sink.Close(); _ = peer.Close() }()
+			w := &workbenchHeldWrite{conn: sink, holdAt: tc.holdAt, entered: make(chan struct{}),
+				exited: make(chan struct{}), base: make(chan string, 1)}
+			var out io.Writer = w
+			if tc.deadlines {
+				out = workbenchDeadlineOutput{w}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- runWorkbenchWithDeps(ctx, cfg, strings.NewReader("\n\nr\n"), out, io.Discard, workbenchDeps{
+					outIsTTY: func(io.Writer) bool { return true },
+					inIsTTY:  func(io.Reader) bool { return true },
+				})
+			}()
+			select {
+			case <-w.entered:
+			case err := <-done:
+				t.Fatalf("workbench returned before terminal write: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("terminal write never started")
+			}
+			base := <-w.base
+			// Prove the listener is live while the terminal is blocked.
+			client := workbenchTestClient()
+			if code, _ := workbenchGet(t, client, base, "/", ""); code != http.StatusOK {
+				t.Fatalf("root returned %d, want 200", code)
+			}
+			// The very first collection must await the successful launch-line
+			// write; a blocked rotation, in contrast, leaves collection live.
+			if tc.holdAt == 2 {
+				deadline := time.Now().Add(2 * time.Second)
+				for len(backend.Requests()) == 0 && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if len(backend.Requests()) == 0 {
+					t.Fatal("collector did not start after launch link was written")
+				}
+			}
+			if tc.writeError {
+				_ = peer.Close()
+			} else {
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if tc.writeError && !errors.Is(err, io.ErrClosedPipe) {
+					t.Fatalf("lost terminal write failure: %v", err)
+				}
+				if tc.writeError && tc.holdAt == 1 && !strings.Contains(err.Error(), "write launch link") {
+					t.Fatalf("startup error does not identify the launch link: %v", err)
+				}
+				if !tc.writeError && err != nil {
+					t.Fatalf("shutdown failed: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("terminal write prevented shutdown")
+			}
+			if tc.holdAt == 1 && len(backend.Requests()) != 0 {
+				t.Fatal("collector contacted a backend before the launch link was written")
+			}
+			if resp, err := client.Get(base + "/"); err == nil {
+				_ = resp.Body.Close()
+				t.Fatal("workbench still served HTTP after shutdown")
+			}
+			if tc.deadlines {
+				select {
+				case <-w.exited:
+				default:
+					t.Fatal("deadline-capable write still running after shutdown")
+				}
+			}
+			// Release a non-cancellable write as process exit would. Queued
+			// terminal input must never initiate a further write.
+			_ = peer.Close()
+			<-w.exited
+			if got := w.writes.Load(); got != tc.holdAt {
+				t.Fatalf("writes = %d, want %d", got, tc.holdAt)
+			}
+		})
 	}
 }

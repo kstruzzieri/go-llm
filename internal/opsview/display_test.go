@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,24 @@ func TestBuildBoardDisplayGolden(t *testing.T) {
 	}
 	if !bytes.Equal(buf.Bytes(), want) {
 		t.Fatalf("golden mismatch; run go test ./internal/opsview -run TestBuildBoardDisplayGolden -update\ngot:\n%s", buf.String())
+	}
+}
+
+func TestBoardUsedByRoleLabels(t *testing.T) {
+	snapshot := Snapshot{Models: []Model{{
+		Configured: true,
+		UsedBy: []UsedBy{
+			{UseCase: "chat", Role: "chat"},
+			{UseCase: "embedding", Role: "embed"},
+			{UseCase: "review", Role: "coding", IsFallback: true},
+		},
+	}}}
+	model := BuildBoardDisplay(snapshot, 0).Models[0]
+	if want := []string{"chat", "embedding (role: embed)", "review (role: coding) (fallback)"}; !slices.Equal(model.UsedByLabels, want) {
+		t.Errorf("workbench binding labels = %q, want %q", model.UsedByLabels, want)
+	}
+	if want := "chat, embedding, review (fallback)"; model.UsedByText != want {
+		t.Errorf("terminal used-by column = %q, want %q", model.UsedByText, want)
 	}
 }
 

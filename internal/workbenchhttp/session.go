@@ -37,9 +37,20 @@ var (
 	ErrSessionLimit = errors.New("workbenchhttp: active session limit reached")
 )
 
+// Check both clocks: system sleep can pause monotonic time and a wall-clock
+// correction can move wall time backwards. Neither should extend a TTL.
+type sessionTime struct {
+	wall time.Time
+	mono time.Duration
+}
+
+func (now sessionTime) expired(since sessionTime, ttl time.Duration) bool {
+	return now.wall.Sub(since.wall) >= ttl || now.mono-since.mono >= ttl
+}
+
 type sessionEntry struct {
 	token    string
-	lastSeen time.Time
+	lastSeen sessionTime
 }
 
 // SessionStore manages one outstanding single-use launch secret and up to
@@ -47,10 +58,10 @@ type sessionEntry struct {
 // server instance. All methods are safe for concurrent use.
 type SessionStore struct {
 	mu         sync.Mutex
-	now        func() time.Time
+	now        func() sessionTime
 	randReader io.Reader
 	pending    string
-	pendingExp time.Time
+	mintedAt   sessionTime
 	sessions   []sessionEntry
 }
 
@@ -63,8 +74,12 @@ func NewSessionStore(now func() time.Time, randReader io.Reader) *SessionStore {
 	if randReader == nil {
 		randReader = rand.Reader
 	}
+	start := now()
 	return &SessionStore{
-		now:        now,
+		now: func() sessionTime {
+			t := now()
+			return sessionTime{wall: t.Round(0), mono: t.Sub(start)}
+		},
 		randReader: randReader,
 	}
 }
@@ -87,7 +102,7 @@ func (s *SessionStore) MintLaunchSecret() (string, error) {
 		return "", err
 	}
 	s.pending = secret
-	s.pendingExp = s.now().Add(LaunchSecretTTL)
+	s.mintedAt = s.now()
 	return secret, nil
 }
 
@@ -100,9 +115,9 @@ func (s *SessionStore) Redeem(secret string) (string, error) {
 	defer s.mu.Unlock()
 
 	now := s.now()
-	if s.pending == "" || !now.Before(s.pendingExp) {
+	if s.pending == "" || now.expired(s.mintedAt, LaunchSecretTTL) {
 		s.pending = ""
-		s.pendingExp = time.Time{}
+		s.mintedAt = sessionTime{}
 		return "", ErrInvalidLaunchSecret
 	}
 	if secret == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(s.pending)) != 1 {
@@ -119,7 +134,7 @@ func (s *SessionStore) Redeem(secret string) (string, error) {
 		return "", err
 	}
 	s.pending = ""
-	s.pendingExp = time.Time{}
+	s.mintedAt = sessionTime{}
 	s.sessions = append(s.sessions, sessionEntry{token: token, lastSeen: now})
 	return token, nil
 }
@@ -154,14 +169,14 @@ func (s *SessionStore) RevokeAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pending = ""
-	s.pendingExp = time.Time{}
+	s.mintedAt = sessionTime{}
 	s.sessions = nil
 }
 
-func (s *SessionStore) pruneLocked(now time.Time) {
+func (s *SessionStore) pruneLocked(now sessionTime) {
 	kept := s.sessions[:0]
 	for _, entry := range s.sessions {
-		if now.Before(entry.lastSeen.Add(SessionInactivityTTL)) {
+		if !now.expired(entry.lastSeen, SessionInactivityTTL) {
 			kept = append(kept, entry)
 		}
 	}

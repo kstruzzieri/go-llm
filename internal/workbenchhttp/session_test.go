@@ -155,6 +155,53 @@ func TestSessionStoreLaunchSecretExpiryAtBoundary(t *testing.T) {
 	}
 }
 
+func TestSessionStoreExpiryAcrossClockChanges(t *testing.T) {
+	// A time.Now value carries a monotonic reading. Check the production clock
+	// splits it correctly before varying the readings independently below.
+	instant := time.Now()
+	store := NewSessionStore(func() time.Time { return instant }, nil)
+	instant = instant.Add(time.Second)
+	start := store.now()
+	if start.wall != instant.Round(0) || start.mono != time.Second {
+		t.Fatal("expected a wall-only timestamp and one second of monotonic elapsed time")
+	}
+	for _, tc := range []struct {
+		name                     string
+		launchWall, launchMono   time.Duration
+		sessionWall, sessionMono time.Duration
+	}{
+		{"sleep", LaunchSecretTTL, time.Second, SessionInactivityTTL, time.Minute},
+		{"wall clock rollback", -time.Minute, LaunchSecretTTL, -time.Hour, SessionInactivityTTL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewSessionStore(nil, nil)
+			now := start
+			store.now = func() sessionTime { return now }
+
+			link, err := store.MintLaunchSecret()
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, err := store.Redeem(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending, err := store.MintLaunchSecret()
+			if err != nil {
+				t.Fatal(err)
+			}
+			now = sessionTime{wall: start.wall.Add(tc.launchWall), mono: start.mono + tc.launchMono}
+			if _, err := store.Redeem(pending); !errors.Is(err, ErrInvalidLaunchSecret) {
+				t.Errorf("Redeem after clock change: got %v, want ErrInvalidLaunchSecret", err)
+			}
+			now = sessionTime{wall: start.wall.Add(tc.sessionWall), mono: start.mono + tc.sessionMono}
+			if store.Validate(token) {
+				t.Error("inactive session still valid after clock change")
+			}
+		})
+	}
+}
+
 func TestSessionStoreRotationInvalidatesPriorSecret(t *testing.T) {
 	clk := newFakeClock()
 	s := NewSessionStore(clk.Now, nil)

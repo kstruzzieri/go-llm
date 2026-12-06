@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -132,80 +131,98 @@ func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reade
 
 	runCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	runCtx, cancel := context.WithCancel(runCtx)
+	defer cancel()
 
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- srv.Run()
+		cancel()
 	}()
 
-	var (
-		outMu     sync.Mutex
-		outClosed bool
-	)
-	closeOut := func() {
-		outMu.Lock()
-		outClosed = true
-		outMu.Unlock()
-	}
-	writeLine := func(s string) error {
-		outMu.Lock()
-		defer outMu.Unlock()
-		if outClosed || runCtx.Err() != nil {
-			return context.Canceled
-		}
-		_, werr := io.WriteString(out, s)
-		return werr
-	}
-
-	if err := writeLine(link + "\nsingle use, expires in 2 min; Enter prints a new link; r + Enter revokes all sessions; Ctrl-C stops\n"); err != nil {
-		closeOut()
-		_ = srv.Shutdown(context.Background())
-		<-serveErr
-		return fmt.Errorf("golem workbench: write launch link: %w", err)
-	}
-
-	// Start background collection asynchronously: tick 1 fires immediately at t=0
-	// without blocking startup or HTTP responses.
-	collectCtx, cancelCollect := context.WithCancel(runCtx)
+	linkPrinted := make(chan struct{})
 	collectDone := make(chan struct{})
 	go func() {
 		defer close(collectDone)
-		runWorkbenchCollector(collectCtx, src, prov, deps.interval)
+		select {
+		case <-runCtx.Done():
+		case <-linkPrinted:
+			if runCtx.Err() == nil {
+				runWorkbenchCollector(runCtx, src, prov, deps.interval)
+			}
+		}
 	}()
 
-	// Detached stdin control loop when stdin is a terminal; never waited on
-	// during shutdown because a blocking TTY read cannot be cancelled portably.
-	// closeOut() and collectCtx cancellation guarantee the detached goroutine
-	// stops issuing mutations and never writes to out after return.
-	if stdin != nil && deps.inIsTTY(stdin) {
-		go runWorkbenchStdin(collectCtx, stdin, srv, writeLine)
+	interactive := stdin != nil && deps.inIsTTY(stdin)
+	instructions := "single use, expires in 2 min; restart workbench for a new link; Ctrl-C stops"
+	if interactive {
+		instructions = "single use, expires in 2 min; Enter prints a new link; r + Enter revokes all sessions; Ctrl-C stops"
 	}
 
-	var retErr error
+	// One goroutine owns all terminal output. Inherited terminal descriptors do
+	// not always support write deadlines. Shutdown must still close HTTP and
+	// revoke capabilities if the terminal stops draining an in-progress write.
+	terminalDone := make(chan struct{})
+	terminalErr := make(chan error, 1)
+	go func() {
+		defer close(terminalDone)
+		writeLine := func(s string) error {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			_, err := io.WriteString(out, s)
+			return err
+		}
+		action := "write launch link"
+		err := writeLine(link + "\n" + instructions + "\n")
+		if err == nil {
+			close(linkPrinted)
+			if interactive && runCtx.Err() == nil {
+				action = "write terminal output"
+				lines := make(chan string)
+				go readWorkbenchCommands(runCtx, stdin, lines)
+				err = runWorkbenchControls(runCtx, lines, srv, writeLine)
+			}
+		}
+		if err != nil && runCtx.Err() == nil {
+			terminalErr <- fmt.Errorf("golem workbench: %s: %w", action, err)
+			cancel()
+		}
+	}()
+
+	<-runCtx.Done()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), workbenchShutdownHardLimit)
+	defer shutCancel()
+	shutErr := srv.Shutdown(shutCtx)
+	srv.RevokeAll()
+	serr := <-serveErr
+	<-collectDone
+
+	// Interrupt and join an outstanding write when the descriptor supports it.
+	// Otherwise the sole write already in progress ends with the CLI process.
+	// The reader never writes, and the output owner checks cancellation before
+	// starting another write.
 	select {
-	case <-runCtx.Done():
-		closeOut()
-		cancelCollect()
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), workbenchShutdownHardLimit)
-		defer shutCancel()
-		if err := srv.Shutdown(shutCtx); err != nil {
-			retErr = fmt.Errorf("golem workbench: %w", err)
-		}
-		if serr := <-serveErr; serr != nil && retErr == nil {
-			retErr = fmt.Errorf("golem workbench: %w", serr)
-		}
-	case serr := <-serveErr:
-		closeOut()
-		stopSignals()
-		cancelCollect()
-		_ = srv.Shutdown(context.Background())
-		if serr != nil {
-			retErr = fmt.Errorf("golem workbench: %w", serr)
+	case <-terminalDone:
+	default:
+		if d, ok := out.(interface{ SetWriteDeadline(time.Time) error }); ok && d.SetWriteDeadline(time.Now()) == nil {
+			select {
+			case <-terminalDone:
+				_ = d.SetWriteDeadline(time.Time{})
+			case <-shutCtx.Done():
+			}
 		}
 	}
-	<-collectDone
-	_ = errOut
-	return retErr
+
+	select {
+	case err := <-terminalErr:
+		return err
+	default:
+	}
+	if err := errors.Join(serr, shutErr); err != nil {
+		return fmt.Errorf("golem workbench: %w", err)
+	}
+	return nil
 }
 
 func runWorkbenchCollector(ctx context.Context, src *opsSource, prov *workbenchOpsProvider, interval time.Duration) {
@@ -229,31 +246,47 @@ func runWorkbenchCollector(ctx context.Context, src *opsSource, prov *workbenchO
 	}
 }
 
-func runWorkbenchStdin(ctx context.Context, stdin io.Reader, srv *workbenchhttp.Server, writeLine func(string) error) {
+// readWorkbenchCommands may remain blocked in a terminal read until process
+// exit. It never accesses the server or terminal output.
+func readWorkbenchCommands(ctx context.Context, stdin io.Reader, lines chan<- string) {
+	defer close(lines)
 	br := bufio.NewReader(stdin)
-	for {
+	for ctx.Err() == nil {
 		line, err := readWorkbenchLine(br)
-		if ctx.Err() != nil || err != nil {
-			// Shutdown, EOF (including unterminated input), or read error:
-			// exit cleanly without rotating or revoking.
+		if err != nil {
 			return
 		}
-		switch line {
-		case "":
-			link, merr := srv.MintLaunchURL()
-			if merr != nil {
-				if writeLine("failed to mint new launch link\n") != nil {
-					return
+		select {
+		case lines <- line:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func runWorkbenchControls(ctx context.Context, lines <-chan string, srv *workbenchhttp.Server, writeLine func(string) error) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case line, ok := <-lines:
+			if !ok || ctx.Err() != nil {
+				return nil
+			}
+			switch line {
+			case "":
+				link, err := srv.MintLaunchURL()
+				if err != nil {
+					link = "failed to mint new launch link"
 				}
-				continue
-			}
-			if writeLine(link+"\n") != nil {
-				return
-			}
-		case "r":
-			srv.RevokeAll()
-			if writeLine("all sessions revoked; press Enter for a new link\n") != nil {
-				return
+				if err := writeLine(link + "\n"); err != nil {
+					return err
+				}
+			case "r":
+				srv.RevokeAll()
+				if err := writeLine("all sessions revoked; press Enter for a new link\n"); err != nil {
+					return err
+				}
 			}
 		}
 	}

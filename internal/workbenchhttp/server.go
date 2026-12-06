@@ -224,9 +224,9 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrSessionLimit):
-			writeError(w, http.StatusServiceUnavailable, "session_limit", "type r + Enter in the workbench terminal, then Enter for a new link")
+			writeError(w, http.StatusServiceUnavailable, "session_limit", "type r + Enter in the workbench terminal, then Enter for a new link, or restart golem workbench")
 		case errors.Is(err, ErrInvalidLaunchSecret):
-			writeError(w, http.StatusUnauthorized, "invalid_launch_secret", "invalid, expired, or already-used launch secret")
+			writeError(w, http.StatusUnauthorized, "invalid_launch_secret", "invalid, expired, or already-used launch secret: "+newLinkHint)
 		default:
 			writeError(w, http.StatusInternalServerError, "session_error", "failed to create session")
 		}

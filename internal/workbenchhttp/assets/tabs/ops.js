@@ -112,7 +112,6 @@ function renderLoadsSVG(loads) {
 }
 
 export function createOpsTab() {
-  const selectedWindows = new Map();
   const root = el("div", { className: "ops-view" });
 
   // 1. Attention section
@@ -221,16 +220,13 @@ export function createOpsTab() {
     }
     refs.statsBlock.hidden = false;
 
-    const key = card.dataset.key;
-    let chosen = selectedWindows.get(key) || "1h";
-    let win = md.stats.find((s) => s.window === chosen) || md.stats[0];
-    chosen = win.window;
-    selectedWindows.set(key, chosen);
+    const win = md.stats.find((s) => s.window === refs.selectedWindow) || md.stats[0];
+    refs.selectedWindow = win.window;
 
     for (const [wName, btn] of Object.entries(refs.winButtons)) {
       const hasWin = md.stats.some((s) => s.window === wName);
       btn.hidden = !hasWin;
-      btn.setAttribute("aria-pressed", wName === chosen ? "true" : "false");
+      btn.setAttribute("aria-pressed", wName === win.window ? "true" : "false");
     }
 
     setTextIfChanged(refs.statsSummary, win.summary);
@@ -282,7 +278,7 @@ export function createOpsTab() {
       attrs: { type: "button", "aria-pressed": "false" },
       events: {
         click: () => {
-          selectedWindows.set(card.dataset.key, "15m");
+          card._refs.selectedWindow = "15m";
           applyStatsWindow(card);
         },
       },
@@ -293,7 +289,7 @@ export function createOpsTab() {
       attrs: { type: "button", "aria-pressed": "true" },
       events: {
         click: () => {
-          selectedWindows.set(card.dataset.key, "1h");
+          card._refs.selectedWindow = "1h";
           applyStatsWindow(card);
         },
       },
@@ -369,6 +365,7 @@ export function createOpsTab() {
       usedByBox,
       statsBlock,
       winButtons: { "15m": btn15m, "1h": btn1h },
+      selectedWindow: "1h",
       statsSummary,
       statCalls,
       statErrors,
@@ -420,19 +417,14 @@ export function createOpsTab() {
     updateAgeSpan(refs.actAge, md.activity.age_ms);
 
     // Used-by pills
-    const pills = [];
-    if (m.configured && Array.isArray(m.used_by) && m.used_by.length > 0) {
-      for (const u of m.used_by) {
-        const label = u.is_fallback ? `${u.use_case} (fallback)` : u.use_case;
-        pills.push(el("span", { className: "used-by-pill", text: label }));
-      }
-    } else {
-      pills.push(el("span", { className: "fact-detail", text: md.used_by_text }));
-    }
-    const usedBySig = JSON.stringify(pills.map((p) => [p.className, p.textContent]));
+    const labels = md.used_by_labels || [];
+    const usedBySig = JSON.stringify([labels, md.used_by_text]);
     if (refs.lastUsedBySig !== usedBySig) {
       refs.lastUsedBySig = usedBySig;
-      refs.usedByBox.replaceChildren(...pills);
+      const nodes = labels.length
+        ? labels.map((text) => el("span", { className: "used-by-pill", text }))
+        : [el("span", { className: "fact-detail", text: md.used_by_text })];
+      refs.usedByBox.replaceChildren(...nodes);
     }
 
     // Stats (preserves active 15m/1h selection and open <details>)

@@ -47,6 +47,7 @@ type ModelDisplay struct {
 	Residency    DisplayPart          `json:"residency"`
 	Activity     DisplayPart          `json:"activity"`
 	UsedByText   string               `json:"used_by_text"`
+	UsedByLabels []string             `json:"used_by_labels"`
 	LoadsText    string               `json:"loads_text"`
 	Stats        []WindowStatsDisplay `json:"stats"`
 }
@@ -173,23 +174,30 @@ func ActivityDisplay(m Model, elapsed time.Duration) DisplayPart {
 	}
 }
 
-// UsedByText summarizes the roles/use cases referencing a model.
-func UsedByText(m Model) string {
+// usedByDisplay returns the compact terminal text and a board label for each
+// binding. The terminal retains its original use-case column.
+func usedByDisplay(m Model) (string, []string) {
+	labels := make([]string, 0, len(m.UsedBy))
 	if !m.Configured {
-		return "not in models.json"
+		return "not in models.json", labels
+	}
+	if len(m.UsedBy) == 0 {
+		return "-", labels
 	}
 	var parts []string
 	for _, u := range m.UsedBy {
-		s := u.UseCase
-		if u.IsFallback {
-			s += " (fallback)"
+		compact, label := u.UseCase, u.UseCase
+		if u.Role != "" && u.Role != u.UseCase {
+			label += " (role: " + u.Role + ")"
 		}
-		parts = append(parts, s)
+		if u.IsFallback {
+			compact += " (fallback)"
+			label += " (fallback)"
+		}
+		parts = append(parts, compact)
+		labels = append(labels, label)
 	}
-	if len(parts) == 0 {
-		return "-"
-	}
-	return strings.Join(parts, ", ")
+	return strings.Join(parts, ", "), labels
 }
 
 // LoadsText summarizes observed loads; "-" when none are reported (once mode
@@ -469,6 +477,7 @@ func BuildBoardDisplay(s Snapshot, elapsed time.Duration) BoardDisplay {
 		})
 	}
 	for _, m := range s.Models {
+		usedByText, usedByLabels := usedByDisplay(m)
 		md := ModelDisplay{
 			ID:           m.ID,
 			Provider:     m.Provider,
@@ -476,7 +485,8 @@ func BuildBoardDisplay(s Snapshot, elapsed time.Duration) BoardDisplay {
 			Configured:   m.Configured,
 			Residency:    ResidencyDisplay(m, generatedAt, elapsed),
 			Activity:     ActivityDisplay(m, elapsed),
-			UsedByText:   UsedByText(m),
+			UsedByText:   usedByText,
+			UsedByLabels: usedByLabels,
 			LoadsText:    LoadsText(m),
 			Stats:        make([]WindowStatsDisplay, 0, len(m.Stats)),
 		}

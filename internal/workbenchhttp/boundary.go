@@ -13,6 +13,8 @@ const (
 	// authenticated /api/v1/* endpoints.
 	HeaderSession = "X-Golem-Workbench-Session"
 
+	newLinkHint = "press Enter in the workbench terminal or restart golem workbench for a new link"
+
 	workbenchCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
 )
 
@@ -114,7 +116,7 @@ func newBoundaryHandler(expectedHost string, sessions *SessionStore, routes map[
 		case authSession:
 			tok := r.Header.Get(HeaderSession)
 			if sessions == nil || !sessions.Validate(tok) {
-				writeError(w, http.StatusUnauthorized, "unauthorized", "session ended: press Enter in the workbench terminal for a new link")
+				writeError(w, http.StatusUnauthorized, "unauthorized", "session ended: "+newLinkHint)
 				return
 			}
 		}
