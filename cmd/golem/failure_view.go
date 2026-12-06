@@ -347,7 +347,7 @@ func (e *admissionDeniedError) Unwrap() error { return e.denied }
 // the field cap is not printed cut, which would read as a runnable flag: the
 // instruction names the value's form instead.
 func (e *admissionDeniedError) repair() string {
-	if !fieldFits(quoteEscaper.Replace(e.allow)) {
+	if !quotedFieldFits(e.allow) {
 		return "pass -allow-destination with this provider's name and canonical base URL (\"<provider>/<base URL>\") to permit it"
 	}
 	return "pass -allow-destination " + quotedField(e.allow) + " to permit it"

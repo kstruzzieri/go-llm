@@ -656,9 +656,10 @@ func field(s string) textPart {
 }
 
 // cappedNamePart is field(s) for user text, capped (#917 spec §5.2): a name
-// longer than the cap is quoted and cut.
+// longer than the cap is quoted and cut. The width is the quoted form's, as
+// field quotes any name holding a quote or backslash.
 func cappedNamePart(s string) textPart {
-	if fieldFits(s) {
+	if quotedFieldFits(s) {
 		return field(s)
 	}
 	return keep(cappedQuotedField(s))

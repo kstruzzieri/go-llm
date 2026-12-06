@@ -1139,6 +1139,14 @@ func TestFieldCapsKeepRepairs(t *testing.T) {
 			ambiguous, fmt.Sprintf("golem: /model set %s: ambiguous with 2 providers configured (%s); use provider/model", quotedField(flood), displayField(flood+", b"))},
 		{"editor", editFailureText(&exec.Error{Name: flood, Err: exec.ErrNotFound}), "editor " + quoted + " could not be started", nil, ""},
 		{"session flag", partsText(invalidSessionProblem(flood).headline), "-session " + quoted + " is not a valid session id", nil, ""},
+		// 80 runes of quotes and backslashes print as 160: the width is the
+		// escaped form's.
+		{"session flag of quotes and backslashes", partsText(invalidSessionProblem(strings.Repeat(`"\`, 40)).headline),
+			`-session "` + strings.Repeat(`\"\\`, 24) + `\"` + fieldEllipsis + `" is not a valid session id`, nil, ""},
+		{"session flag of quotes at the cap", partsText(invalidSessionProblem(strings.Repeat(`"`, fieldCapRunes/2)).headline),
+			`-session "` + strings.Repeat(`\"`, fieldCapRunes/2) + `" is not a valid session id`, nil, ""},
+		{"session flag of letters at the cap", partsText(invalidSessionProblem(strings.Repeat("a", fieldCapRunes)).headline),
+			"-session " + strings.Repeat("a", fieldCapRunes) + " is not a valid session id", nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.got != tc.want {

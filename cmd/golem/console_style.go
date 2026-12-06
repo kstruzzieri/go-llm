@@ -200,8 +200,13 @@ func cappedQuotedField(s string) string {
 	return `"` + capCleaned(s, func(v string) string { return displayField(quoteEscaper.Replace(v)) }) + `"`
 }
 
-// fieldFits reports whether s's cleaned form is within the cap.
-func fieldFits(s string) bool { return utf8.RuneCountInString(displayField(s)) <= fieldCapRunes }
+// quotedFieldFits reports whether quotedField(s) prints whole: its text
+// between the quotes, measured after escaping, is within the cap. A width
+// taken before escaping undercounts quotes and backslashes, each printed as
+// two runes.
+func quotedFieldFits(s string) bool {
+	return utf8.RuneCountInString(displayField(quoteEscaper.Replace(s))) <= fieldCapRunes
+}
 
 // capCleaned is clean(s), cut to fieldCapRunes runes with the ellipsis. The
 // cut falls after a whole input rune, never inside the escape clean wrote for
