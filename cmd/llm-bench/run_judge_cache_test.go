@@ -212,6 +212,7 @@ func seedMarkerDB(t *testing.T, path, marker string) {
 // DSN would be cut to ("bench") stays absent. Mutation: seed through the bare
 // path (both markers land in "bench").
 func TestSeedHelpersStayInsideAQuestionMarkDir(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
 	root := t.TempDir()
 	dir := filepath.Join(root, "bench?case")
 	if err := os.Mkdir(dir, 0o755); err != nil {

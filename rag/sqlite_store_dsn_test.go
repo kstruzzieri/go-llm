@@ -375,9 +375,10 @@ func TestDSNBusyTimeoutForms(t *testing.T) {
 // DSN were bypassed. Mutations: add the default beside the setter; append a
 // second setter to the sql.Open argument.
 func TestDSNCallerBusyTimeoutWins(t *testing.T) {
-	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // seeding is not under test
 	dir := t.TempDir()
 	seedMarkerDB(t, filepath.Join(dir, "x.db"), "x")
+	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
 	t.Chdir(dir)
 	var dsn string
 	store, err := newSQLiteStore("file:x.db?_pragma=busy_timeout(250)", recordDSN(&dsn))
@@ -404,6 +405,7 @@ func TestDSNCallerBusyTimeoutWins(t *testing.T) {
 // check the query after adding the timeout but before collapsing _txlock;
 // append a field to the sql.Open argument.
 func TestDSNCountsOnlyTheFinalQuery(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // seeding is not under test
 	path := filepath.Join(t.TempDir(), "x.db")
 	seedMarkerDB(t, path, "x")
 	input := fileURI(t, path, "_txlock=deferred&_txlock=deferred&_txlock=exclusive")
@@ -477,6 +479,7 @@ func TestDSNCreatingDirQueryLimit(t *testing.T) {
 // opens and reads its marker, while a field added at the sql.Open call fails
 // the open. Mutation: sql.Open(dsn+"&x=1").
 func TestDSNReadOnlyAtTheDriverLimit(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // seeding is not under test
 	path := filepath.Join(t.TempDir(), "x.db")
 	seedMarkerDB(t, path, "x")
 	t.Setenv("GODEBUG", "urlmaxqueryparams=4")
