@@ -45,13 +45,19 @@ func TestFailedToolLineShowsNoText(t *testing.T) {
 }
 
 // failingProbeTool is a read-only host tool whose result is an error carrying
-// hostile text, for the model to read and the human line to withhold.
+// hostile text, for the model to read and the human line to withhold. Its
+// preview and content differ, so a test can tell which one reached the model.
 type failingProbeTool struct{}
+
+const (
+	failingProbePreview = "preview " + hostileText
+	failingProbeContent = "content " + hostileText
+)
 
 func (failingProbeTool) Spec() agent.ToolSpec { return agent.ToolSpec{Name: "probe_917"} }
 func (failingProbeTool) Effect() agent.Effect { return agent.Effect{Class: agent.Read} }
 func (failingProbeTool) Invoke(context.Context, json.RawMessage) (agent.ToolResult, error) {
-	return agent.ToolResult{IsError: true, Preview: hostileText, Content: hostileText}, nil
+	return agent.ToolResult{IsError: true, Preview: failingProbePreview, Content: failingProbeContent}, nil
 }
 
 // TestFailedToolResultReachesModel runs a REPL turn whose tool fails: the
@@ -84,7 +90,7 @@ func TestFailedToolResultReachesModel(t *testing.T) {
 			tool = append(tool, m.Content)
 		}
 	}
-	if len(tool) != 1 || tool[0] != framedToolResult(toolFrameKey(t, tool[0]), hostileText) {
+	if len(tool) != 1 || tool[0] != framedToolResult(toolFrameKey(t, tool[0]), failingProbeContent) {
 		t.Errorf("tool messages = %q, want the tool's content framed unchanged", tool)
 	}
 }
