@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -14,25 +15,36 @@ import (
 
 const goLLM = "github.com/kstruzzieri/go-llm/"
 
-// opsScanGlobs are the files scanned as ops code, relative to cmd/golem.
-// Build-tagged files are parsed whatever the host OS.
-var opsScanGlobs = []string{"ops*.go", "../../internal/opsbackend/*.go", "../../internal/opsview/*.go"}
+// opsScanGlobs are the files scanned as ops and workbench code, relative to
+// cmd/golem. Build-tagged files are parsed whatever the host OS.
+var opsScanGlobs = []string{"ops*.go", "workbench*.go", "../../internal/opsbackend/*.go", "../../internal/opsview/*.go", "../../internal/workbenchhttp/*.go"}
+
+// isWorkbenchFile reports whether rel belongs to Golem Workbench (which has
+// stricter os-write closures and its own scoped stdlib/module imports).
+func isWorkbenchFile(rel string) bool {
+	return strings.HasPrefix(rel, "cmd/golem/workbench") || strings.HasPrefix(rel, "internal/workbenchhttp/")
+}
 
 // opsGuardedRefs are the package-qualified names that build an HTTP client
 // or transport, issue a request, open or listen on a socket, resolve names,
 // start a process or make a raw system call.
 var opsGuardedRefs = map[string][]string{
 	"net/http": {"Client", "Transport", "DefaultClient", "DefaultTransport", "Get", "Head", "Post", "PostForm",
-		"NewRequest", "NewRequestWithContext", "NewFileTransport", "NewFileTransportFS"},
+		"NewRequest", "NewRequestWithContext", "NewFileTransport", "NewFileTransportFS",
+		"FileServer", "FileServerFS", "ServeFile", "ServeFileFS", "ServeContent", "Dir",
+		"Serve", "ServeTLS", "ListenAndServe", "ListenAndServeTLS"},
 	"net": {"Dial", "DialTimeout", "DialIP", "DialTCP", "DialUDP", "DialUnix", "Dialer",
 		"Listen", "ListenConfig", "ListenIP", "ListenMulticastUDP", "ListenPacket", "ListenTCP", "ListenUDP",
 		"ListenUnix", "ListenUnixgram", "FileConn", "FileListener", "FilePacketConn",
 		"LookupAddr", "LookupCNAME", "LookupHost", "LookupIP", "LookupMX", "LookupNS", "LookupPort", "LookupSRV",
-		"LookupTXT", "Resolver", "DefaultResolver"},
+		"LookupTXT", "ResolveIPAddr", "ResolveTCPAddr", "ResolveUDPAddr", "Resolver", "DefaultResolver"},
 	"crypto/tls": {"Dial", "DialWithDialer", "Dialer"},
 	"os":         {"StartProcess"},
-	"syscall": {"Socket", "Socketpair", "Connect", "Bind", "Sendto", "Sendmsg", "SendmsgN", "ForkExec", "Exec",
-		"StartProcess", "Syscall", "Syscall6", "Syscall9", "RawSyscall", "RawSyscall6"},
+	"syscall": {"Socket", "Socketpair", "Connect", "Bind", "Listen", "Accept",
+		"Sendto", "Sendmsg", "SendmsgN", "ForkExec", "Exec", "StartProcess", "Kill",
+		"Open", "Creat", "Openat", "Read", "Write", "Pwrite", "Unlink", "Rename",
+		"Mkdir", "Rmdir", "Chmod", "Symlink", "Truncate", "Ftruncate", "Link",
+		"Syscall", "Syscall6", "Syscall9", "RawSyscall", "RawSyscall6"},
 	goLLM + "provider": {"GuardHTTPClient"},
 }
 
@@ -48,6 +60,9 @@ var opsPermittedRefs = map[string]int{
 	"internal/opsbackend/client.go newClient " + goLLM + "provider.GuardHTTPClient": 1,
 	"internal/opsbackend/client.go client.get net/http.NewRequestWithContext":       1,
 	"cmd/golem/ops_watch_linux.go getsid syscall.RawSyscall":                        1, // SYS_GETSID; syscall has no Getsid on Linux
+	"cmd/golem/ops_watch_unix.go watchJob syscall.Kill":                             1, // SIGTSTP self-stop in golem ops -watch job control
+	"internal/workbenchhttp/server.go New net.Listen":                               1, // literal ("tcp", "127.0.0.1:0") enforced by checkLoopbackListen
+	"internal/workbenchhttp/server.go Server.Run method.Serve":                      1, // single loopback http.Server.Serve site
 }
 
 // opsClosedNames lists the only names ops code may use from packages that
@@ -65,6 +80,22 @@ var opsClosedNames = map[string][]string{
 	"main":          {"keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "parseQuietly", "realTermOps", "sanitizeApprovalPreview", "termOps"},
 }
 
+// workbenchClosedNames closes os specifically for workbench files, failing
+// shut against filesystem mutation primitives (Create, OpenFile, WriteFile,
+// Rename, Remove, MkdirAll, CreateTemp, Truncate, Chmod, Symlink, OpenRoot)
+// while keeping terminal ops*.go permissions unchanged.
+var workbenchClosedNames = map[string][]string{
+	"os": {"File", "Interrupt", "Signal"},
+}
+
+// workbenchScopedImports lists imports permitted ONLY in workbench files
+// (cmd/golem/workbench*.go and internal/workbenchhttp/*.go), never in terminal
+// ops*.go or opsbackend/opsview.
+var workbenchScopedImports = []string{
+	goLLM + "internal/workbenchhttp",
+	"bufio", "crypto/rand", "crypto/subtle", "embed", "encoding/base64", "io/fs",
+}
+
 // opsAllowedModuleImports are the only non-stdlib packages ops code and the
 // golem helpers it reaches may use; any other (ollama, openaicompat,
 // configio, providerbootstrap, x/net, ...) reaches the network outside the
@@ -72,12 +103,14 @@ var opsClosedNames = map[string][]string{
 var opsAllowedModuleImports = []string{
 	goLLM + "agent", goLLM + "config", goLLM + "configview", goLLM + "provider",
 	goLLM + "internal/opsbackend", goLLM + "internal/opsview", goLLM + "internal/promptfence",
+	goLLM + "internal/workbenchhttp",
 	"golang.org/x/term",
 }
 
 // opsAllowedStdImports closes the standard library to what ops code and the
 // golem helpers it reaches use today. Every entry must be in use.
-var opsAllowedStdImports = []string{"bytes", "cmp", "context", "encoding/json", "errors", "flag", "fmt", "io",
+var opsAllowedStdImports = []string{"bufio", "bytes", "cmp", "context", "crypto/rand", "crypto/subtle",
+	"embed", "encoding/base64", "encoding/json", "errors", "flag", "fmt", "io", "io/fs",
 	"maps", "math", "net", "net/http", "net/url", "os", "os/signal", "runtime", "slices", "strconv", "strings",
 	"sync", "sync/atomic", "syscall", "text/tabwriter", "time", "unicode", "unicode/utf8"}
 
@@ -85,11 +118,15 @@ var opsAllowedStdImports = []string{"bytes", "cmp", "context", "encoding/json", 
 // programs, or defeat this scan (cgo, unsafe go:linkname, reflection,
 // plugins).
 var opsForbiddenImports = []string{"C", "unsafe", "reflect", "plugin", "os/exec",
-	"net/http/httputil", "net/http/httptest", "net/rpc"}
+	"net/http/httputil", "net/http/httptest", "net/rpc",
+	goLLM + "configio", goLLM + "internal/providerbootstrap"}
 
-// opsForbiddenIdent are the probe and bootstrap entry points spec §7.2 names.
+// opsForbiddenIdent are the probe, bootstrap, server-bypass, and Stage 1 write
+// method entry points that may never appear in ops or workbench code.
 var opsForbiddenIdent = []string{"NewOpenAICompatSlotSource", "NewOllamaWarmthSource", "ProbeToolCall",
-	"RefreshInventory", "providerbootstrap", "admitForSubcommand"}
+	"RefreshInventory", "providerbootstrap", "admitForSubcommand",
+	"ListenAndServe", "ListenAndServeTLS", "ServeTLS",
+	"SaveNew", "SaveNewAs", "SaveReplace", "SaveReplaceAs", "SaveAs", "Export"}
 
 // TestOpsCodeUsesOnlyGuardedClients scans golem ops code for HTTP clients,
 // sockets, processes or probe entry points that bypass the allowlist. It
@@ -118,7 +155,7 @@ func TestOpsCodeUsesOnlyGuardedClients(t *testing.T) {
 				rel = "cmd/golem/" + rel
 			}
 			f, of := g.parse(path, rel, main, true)
-			g.checkImports(f)
+			g.checkImports(f, of.rel)
 			for _, d := range f.Decls {
 				eachDecl(d, func(name string, n ast.Node) {
 					opsDecls = append(opsDecls, opsDecl{of, name, n})
@@ -133,8 +170,9 @@ func TestOpsCodeUsesOnlyGuardedClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	scanWorkbenchMain := slices.Contains(opsScanGlobs, "workbench*.go")
 	for _, path := range all {
-		if strings.HasSuffix(path, "_test.go") || strings.HasPrefix(path, "ops") {
+		if strings.HasSuffix(path, "_test.go") || strings.HasPrefix(path, "ops") || (scanWorkbenchMain && strings.HasPrefix(path, "workbench")) {
 			continue
 		}
 		f, of := g.parse(path, "cmd/golem/"+path, true, false)
@@ -185,6 +223,8 @@ type opsDecl struct {
 // opsGuard accumulates findings across every scanned declaration.
 type opsGuard struct {
 	t       *testing.T
+	errs    []string // if report != nil, errors are appended here instead of t.Errorf
+	report  func(string)
 	fset    *token.FileSet
 	sites   map[string][]string  // guarded references by "file decl pkg.Name"
 	used    map[string]bool      // closed names and allowed imports in use
@@ -194,11 +234,32 @@ type opsGuard struct {
 	queue   []opsDecl
 }
 
+func (g *opsGuard) errorf(format string, args ...any) {
+	s := fmt.Sprintf(format, args...)
+	if g.report != nil {
+		g.report(s)
+		return
+	}
+	g.t.Errorf("%s", s)
+}
+
 func (g *opsGuard) parse(path, rel string, main, ops bool) (*ast.File, *opsFile) {
 	f, err := parser.ParseFile(g.fset, path, nil, parser.SkipObjectResolution)
 	if err != nil {
 		g.t.Fatal(err)
 	}
+	return f, g.makeOpsFile(f, rel, main, ops)
+}
+
+func (g *opsGuard) parseSource(rel, src string, main, ops bool) (*ast.File, *opsFile) {
+	f, err := parser.ParseFile(g.fset, rel, src, parser.SkipObjectResolution)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return f, g.makeOpsFile(f, rel, main, ops)
+}
+
+func (g *opsGuard) makeOpsFile(f *ast.File, rel string, main, ops bool) *opsFile {
 	of := &opsFile{rel: rel, imports: map[string]string{}, main: main, ops: ops}
 	for _, is := range f.Imports {
 		p, _ := strconv.Unquote(is.Path.Value)
@@ -208,29 +269,34 @@ func (g *opsGuard) parse(path, rel string, main, ops bool) (*ast.File, *opsFile)
 		}
 		of.imports[name] = p
 	}
-	return f, of
+	return of
 }
 
 // checkImports refuses dot imports and any import outside the allowlists,
-// blank ones included.
-func (g *opsGuard) checkImports(f *ast.File) {
+// blank ones included. Workbench-scoped imports are permitted only in
+// workbench files.
+func (g *opsGuard) checkImports(f *ast.File, rel string) {
 	for _, is := range f.Imports {
 		p, _ := strconv.Unquote(is.Path.Value)
 		if is.Name != nil && is.Name.Name == "." {
-			g.t.Errorf("%s: dot import of %s hides what ops code calls", g.fset.Position(is.Pos()), p)
+			g.errorf("%s: dot import of %s hides what ops code calls", g.fset.Position(is.Pos()), p)
 			continue
 		}
-		if why := g.importRefusal(p); why != "" {
-			g.t.Errorf("%s: ops code may not import %s (%s)", g.fset.Position(is.Pos()), p, why)
+		if why := g.importRefusal(p, rel); why != "" {
+			g.errorf("%s: ops code may not import %s (%s)", g.fset.Position(is.Pos()), p, why)
 		}
 	}
 }
 
-// importRefusal reports why p is not allowed, or "" and marks it used.
-func (g *opsGuard) importRefusal(p string) string {
+// importRefusal reports why p is not allowed in rel, or "" and marks it used.
+func (g *opsGuard) importRefusal(p, rel string) string {
 	switch {
 	case slices.Contains(opsForbiddenImports, p):
 		return "in opsForbiddenImports"
+	case p == "syscall" && strings.HasPrefix(rel, "internal/workbenchhttp/"):
+		return "syscall is forbidden in internal/workbenchhttp/"
+	case slices.Contains(workbenchScopedImports, p) && !isWorkbenchFile(rel):
+		return "workbench-only import may not be used outside workbench files"
 	case !strings.Contains(strings.SplitN(p, "/", 2)[0], "."):
 		if !slices.Contains(opsAllowedStdImports, p) {
 			return "not in opsAllowedStdImports"
@@ -311,18 +377,46 @@ func (g *opsGuard) scan(d opsDecl) {
 		}
 		return true
 	})
+	// Collect every direct (or parenthesized) net.Listen(...) call so bare
+	// function-value indirection (f := net.Listen; f(...)) is rejected.
+	validatedListen := map[*ast.SelectorExpr]bool{}
 	ast.Inspect(d.node, func(n ast.Node) bool {
 		switch x := n.(type) {
+		case *ast.CallExpr:
+			fun := x.Fun
+			for {
+				p, ok := fun.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				fun = p.X
+			}
+			if sel, ok := fun.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && d.file.imports[id.Name] == "net" && sel.Sel.Name == "Listen" {
+					validatedListen[sel] = true
+					g.checkLoopbackListen(d, x)
+				}
+			}
 		case *ast.SelectorExpr:
 			if id, ok := x.X.(*ast.Ident); ok {
 				if pkg, ok := d.file.imports[id.Name]; ok {
 					notRef[id] = true
+					if pkg == "net" && x.Sel.Name == "Listen" && !validatedListen[x] {
+						g.errorf("%s: %s references net.Listen outside a direct literal call", g.fset.Position(x.Pos()), d.name)
+					}
 					g.ref(d, pkg, x.Sel.Name, x.Pos())
+					break
 				}
+			}
+			// Guard receiver-based (*http.Server).Serve calls (or method values)
+			// so only the single permitted listener serve site exists.
+			if x.Sel.Name == "Serve" {
+				key := d.file.rel + " " + d.name + " method.Serve"
+				g.sites[key] = append(g.sites[key], g.fset.Position(x.Pos()).String())
 			}
 		case *ast.Ident:
 			if slices.Contains(opsForbiddenIdent, x.Name) {
-				g.t.Errorf("%s: forbidden reference %s (opsForbiddenIdent)", g.fset.Position(x.Pos()), x.Name)
+				g.errorf("%s: forbidden reference %s (opsForbiddenIdent)", g.fset.Position(x.Pos()), x.Name)
 			}
 			if !d.file.main || locals[x.Name] || notRef[x] || len(g.golem[x.Name]) == 0 {
 				return true
@@ -343,6 +437,24 @@ func (g *opsGuard) scan(d opsDecl) {
 	})
 }
 
+func (g *opsGuard) checkLoopbackListen(d opsDecl, call *ast.CallExpr) {
+	if len(call.Args) != 2 {
+		g.errorf("%s: %s calls net.Listen with %d args; must be literal (\"tcp\", \"127.0.0.1:0\")", g.fset.Position(call.Pos()), d.name, len(call.Args))
+		return
+	}
+	netLit, ok0 := call.Args[0].(*ast.BasicLit)
+	addrLit, ok1 := call.Args[1].(*ast.BasicLit)
+	if !ok0 || !ok1 || netLit.Kind != token.STRING || addrLit.Kind != token.STRING {
+		g.errorf("%s: %s calls net.Listen with non-literal args; must be literal (\"tcp\", \"127.0.0.1:0\")", g.fset.Position(call.Pos()), d.name)
+		return
+	}
+	netStr, err0 := strconv.Unquote(netLit.Value)
+	addrStr, err1 := strconv.Unquote(addrLit.Value)
+	if err0 != nil || err1 != nil || netStr != "tcp" || addrStr != "127.0.0.1:0" {
+		g.errorf("%s: %s calls net.Listen(%q, %q); must be literal (\"tcp\", \"127.0.0.1:0\")", g.fset.Position(call.Pos()), d.name, netStr, addrStr)
+	}
+}
+
 func (g *opsGuard) enqueue(d opsDecl) {
 	if !g.reached[d.node] {
 		g.reached[d.node] = true
@@ -353,8 +465,8 @@ func (g *opsGuard) enqueue(d opsDecl) {
 // ref checks one package-qualified reference.
 func (g *opsGuard) ref(d opsDecl, pkg, name string, pos token.Pos) {
 	if !d.file.ops { // a helper's file imports are not ops code's; check each use
-		if why := g.importRefusal(pkg); why != "" {
-			g.t.Errorf("%s: %s, reached from ops code, uses %s.%s (%s)", g.fset.Position(pos), d.name, pkg, name, why)
+		if why := g.importRefusal(pkg, d.file.rel); why != "" {
+			g.errorf("%s: %s, reached from ops code, uses %s.%s (%s)", g.fset.Position(pos), d.name, pkg, name, why)
 		}
 	}
 	if slices.Contains(opsGuardedRefs[pkg], name) {
@@ -366,12 +478,20 @@ func (g *opsGuard) ref(d opsDecl, pkg, name string, pos token.Pos) {
 }
 
 func (g *opsGuard) closed(d opsDecl, pkg, name string, pos token.Pos) {
+	if isWorkbenchFile(d.file.rel) {
+		if allowed, closed := workbenchClosedNames[pkg]; closed {
+			if !slices.Contains(allowed, name) {
+				g.errorf("%s: %s uses %s.%s, not in workbenchClosedNames[%q]", g.fset.Position(pos), d.name, pkg, name, pkg)
+			}
+			return
+		}
+	}
 	allowed, closed := opsClosedNames[pkg]
 	if !closed {
 		return
 	}
 	if !slices.Contains(allowed, name) {
-		g.t.Errorf("%s: %s uses %s.%s, not in opsClosedNames[%q]", g.fset.Position(pos), d.name, pkg, name, pkg)
+		g.errorf("%s: %s uses %s.%s, not in opsClosedNames[%q]", g.fset.Position(pos), d.name, pkg, name, pkg)
 	}
 	g.used[pkg+"."+name] = true
 }
@@ -478,5 +598,147 @@ func bindFields(locals map[string]bool, l *ast.FieldList) {
 		for _, id := range f.Names {
 			locals[id.Name] = true
 		}
+	}
+}
+
+// TestOpsASTGuardRejectsWorkbenchViolations exercises negative AST cases to
+// prove the Stage 1 read-only, loopback-only, and scoped-import guards catch
+// forbidden receiver calls, non-loopback listeners, os writes, and leaked imports.
+func TestOpsASTGuardRejectsWorkbenchViolations(t *testing.T) {
+	cases := []struct {
+		name      string
+		rel       string
+		src       string
+		wantSub   string
+		wantSites bool
+	}{
+		{
+			name:    "receiver SaveReplace rejected",
+			rel:     "internal/workbenchhttp/bad.go",
+			src:     `package workbenchhttp; func f(doc any) { _ = doc.SaveReplace() }`,
+			wantSub: "forbidden reference SaveReplace",
+		},
+		{
+			name:    "receiver SaveAs rejected",
+			rel:     "internal/workbenchhttp/bad.go",
+			src:     `package workbenchhttp; func f(store any) { _ = store.SaveAs() }`,
+			wantSub: "forbidden reference SaveAs",
+		},
+		{
+			name:    "receiver ListenAndServe rejected",
+			rel:     "internal/workbenchhttp/bad.go",
+			src:     `package workbenchhttp; func f(srv any) { _ = srv.ListenAndServe() }`,
+			wantSub: "forbidden reference ListenAndServe",
+		},
+		{
+			name:    "non-loopback net.Listen rejected",
+			rel:     "internal/workbenchhttp/server.go",
+			src:     `package workbenchhttp; import "net"; func f() { _, _ = net.Listen("tcp", "0.0.0.0:8080") }`,
+			wantSub: `must be literal ("tcp", "127.0.0.1:0")`,
+		},
+		{
+			name:    "non-literal net.Listen rejected",
+			rel:     "internal/workbenchhttp/server.go",
+			src:     `package workbenchhttp; import "net"; func f(addr string) { _, _ = net.Listen("tcp", addr) }`,
+			wantSub: `non-literal args`,
+		},
+		{
+			name:    "parenthesized net.Listen bypass rejected",
+			rel:     "internal/workbenchhttp/server.go",
+			src:     `package workbenchhttp; import "net"; func f() { _, _ = (net.Listen)("tcp", "0.0.0.0:8080") }`,
+			wantSub: `must be literal ("tcp", "127.0.0.1:0")`,
+		},
+		{
+			name:    "function-value net.Listen indirection rejected",
+			rel:     "internal/workbenchhttp/server.go",
+			src:     `package workbenchhttp; import "net"; func f() { fn := net.Listen; _, _ = fn("tcp", "0.0.0.0:8080") }`,
+			wantSub: `references net.Listen outside a direct literal call`,
+		},
+		{
+			name:      "http.ServeFile flagged as guarded site",
+			rel:       "internal/workbenchhttp/bad.go",
+			src:       `package workbenchhttp; import "net/http"; func f(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, "/etc/passwd") }`,
+			wantSites: true,
+		},
+		{
+			name:    "syscall import in internal/workbenchhttp rejected",
+			rel:     "internal/workbenchhttp/bad.go",
+			src:     `package workbenchhttp; import "syscall"; func f() { _, _ = syscall.Open("/etc/passwd", 0, 0) }`,
+			wantSub: "syscall is forbidden in internal/workbenchhttp/",
+		},
+		{
+			name:    "os.WriteFile in workbench rejected",
+			rel:     "internal/workbenchhttp/bad.go",
+			src:     `package workbenchhttp; import "os"; func f() { _ = os.WriteFile("x", nil, 0o600) }`,
+			wantSub: `not in workbenchClosedNames["os"]`,
+		},
+		{
+			name:    "os.OpenRoot in workbench rejected",
+			rel:     "cmd/golem/workbench.go",
+			src:     `package main; import "os"; func f() { _, _ = os.OpenRoot(".") }`,
+			wantSub: `not in workbenchClosedNames["os"]`,
+		},
+		{
+			name:    "workbench-only import in terminal ops rejected",
+			rel:     "cmd/golem/ops_extra.go",
+			src:     `package main; import "crypto/rand"; var _ = rand.Reader`,
+			wantSub: "workbench-only import",
+		},
+		{
+			name:    "forbidden configio import rejected",
+			rel:     "internal/workbenchhttp/bad.go",
+			src:     `package workbenchhttp; import _ "github.com/kstruzzieri/go-llm/configio"`,
+			wantSub: "in opsForbiddenImports",
+		},
+		{
+			name:    "forbidden os/exec import rejected",
+			rel:     "cmd/golem/workbench.go",
+			src:     `package main; import _ "os/exec"`,
+			wantSub: "in opsForbiddenImports",
+		},
+		{
+			name:      "package-level http.Serve flagged as guarded site",
+			rel:       "internal/workbenchhttp/bad.go",
+			src:       `package workbenchhttp; import "net/http"; func f() { _ = http.Serve(nil, nil) }`,
+			wantSites: true,
+		},
+		{
+			name:      "unpermitted method Serve flagged as guarded site",
+			rel:       "internal/workbenchhttp/other.go",
+			src:       `package workbenchhttp; func f(s any) { _ = s.Serve(nil) }`,
+			wantSites: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var errs []string
+			g := &opsGuard{
+				t: t, fset: token.NewFileSet(),
+				report:  func(s string) { errs = append(errs, s) },
+				sites:   map[string][]string{},
+				used:    map[string]bool{},
+				golem:   map[string][]opsDecl{},
+				methods: map[string][]opsDecl{},
+				reached: map[ast.Node]bool{},
+			}
+			f, of := g.parseSource(tc.rel, tc.src, strings.HasPrefix(tc.rel, "cmd/golem/"), true)
+			g.checkImports(f, of.rel)
+			for _, d := range f.Decls {
+				eachDecl(d, func(name string, n ast.Node) {
+					g.scan(opsDecl{of, name, n})
+				})
+			}
+			if tc.wantSites {
+				if len(g.sites) == 0 {
+					t.Fatalf("expected guarded site to be recorded, got none (errs=%v)", errs)
+				}
+				return
+			}
+			joined := strings.Join(errs, "\n")
+			if !strings.Contains(joined, tc.wantSub) {
+				t.Fatalf("errors = %q, want substring %q", joined, tc.wantSub)
+			}
+		})
 	}
 }

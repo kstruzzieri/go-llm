@@ -1385,3 +1385,68 @@ func memory(t *testing.T, b BackendObservation, model string) ModelMemory {
 	t.Fatalf("no memory for %q in %+v", model, b.Models)
 	return ModelMemory{}
 }
+
+// TestCollectorInitialObservations pins the pre-tick snapshot contract: before
+// Tick 1 completes, InitialObservations returns a detached, timestamped
+// snapshot of every configured backend's classification with zero backend I/O.
+func TestCollectorInitialObservations(t *testing.T) {
+	f := opsfixture.NewLlamaSwap(t)
+	clk := newFakeClock()
+	clk.advance(5*time.Second, 5*time.Second)
+	specs := []BackendSpec{
+		{Provider: "remote", BaseURL: "https://opencode.ai/zen/go", APIFormat: "openai-compat"},
+		{Provider: "llamacpp", BaseURL: f.URL(), APIFormat: "openai-compat"},
+		{Provider: "ollama", BaseURL: "http://127.0.0.1:11434", APIFormat: "ollama"},
+		{Provider: "prefixed", BaseURL: f.URL() + "/upstream/m", APIFormat: "openai-compat"},
+	}
+	c := NewCollector(specs, Options{Interval: 2 * time.Second, Clock: clk.clock()})
+
+	obs := c.InitialObservations()
+	if len(f.Requests()) != 0 {
+		t.Fatalf("InitialObservations issued requests: %v", f.Requests())
+	}
+	if obs.TimingUncertain {
+		t.Fatal("TimingUncertain = true before tick 1, want false")
+	}
+	if obs.Interval != 2*time.Second {
+		t.Fatalf("Interval = %v, want 2s", obs.Interval)
+	}
+	if !obs.CollectedAt.Equal(clk.clock().Wall()) || obs.CollectedMono != clk.clock().Mono() {
+		t.Fatalf("CollectedAt/Mono = (%v, %v), want (%v, %v)", obs.CollectedAt, obs.CollectedMono, clk.clock().Wall(), clk.clock().Mono())
+	}
+	if skew := obs.SkewSince(clk.clock()); skew != 0 {
+		t.Fatalf("SkewSince = %v, want 0", skew)
+	}
+	if len(obs.Backends) != 4 {
+		t.Fatalf("len(Backends) = %d, want 4", len(obs.Backends))
+	}
+	want := []struct {
+		provider string
+		hosting  Hosting
+		kind     Kind
+		support  string
+	}{
+		{"llamacpp", HostingLocal, KindUnidentified, SupportUnknown},
+		{"ollama", HostingLocal, KindOllama, SupportSupported},
+		{"prefixed", HostingLocal, KindNone, SupportInvalidConfig},
+		{"remote", HostingRemote, KindNone, SupportNotObserved},
+	}
+	for i, w := range want {
+		b := obs.Backends[i]
+		if b.Provider != w.provider || b.Hosting != w.hosting || b.Kind != w.kind || b.Support != w.support {
+			t.Fatalf("backend[%d] = (%s, %s, %s, %s), want (%s, %s, %s, %s)",
+				i, b.Provider, b.Hosting, b.Kind, b.Support, w.provider, w.hosting, w.kind, w.support)
+		}
+		if b.Reachable != nil || b.Running != nil || b.Rows != nil || b.Listed != nil || b.PS != nil {
+			t.Fatalf("backend[%d] has non-nil samples before tick 1: %+v", i, b)
+		}
+	}
+
+	// Detachment: mutating the returned snapshot must not affect subsequent reads.
+	obs.Backends[0].Provider = "mutated"
+	obs.Backends[0].Support = "mutated"
+	obs2 := c.InitialObservations()
+	if obs2.Backends[0].Provider != "llamacpp" || obs2.Backends[0].Support != SupportUnknown {
+		t.Fatalf("InitialObservations aliased collector state: %+v", obs2.Backends[0])
+	}
+}

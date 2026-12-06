@@ -1400,7 +1400,7 @@
     {
       "id": "GITMETA-SEATBELT",
       "source": "issue-721:56",
-      "requirement": "Under the Seatbelt backend a command or a verifier cannot create, change, rename, replace or delete git hooks, config, config.worktree, commondir, gitdir, anything under info, the .git entry or a gitfile at any depth (so a nested repository's own .git is covered), or the metadata of a submodule or linked-worktree git dir under .git/modules or .git/worktrees, in any ASCII case spelling, including metadata and .git entries created during the run; git's index, object, ref and commit-graph writes stay allowed, and the any-depth rules alone still refuse the top-level attacks when discovery finds nothing. Each attack changes the git metadata snapshot when run unsandboxed. Outside this row: a git dir's hooks, info, config, config.worktree, commondir or gitdir (a submodule's or linked worktree's own included) that is a symbolic link into the workspace leaves its target writable, and a .git that is itself a symbolic link is not protected (#721 R9); like core.hooksPath hooks, a file inside hooks or info that is a symbolic link into the workspace, any metadata file that is a hard link to a workspace file, and a file the config includes from the workspace or from an unprotected name inside .git hold bytes a command can change and git later runs or reads; a git dir inside the workspace but outside .git, .git/modules and .git/worktrees (git init --separate-git-dir into the workspace) keeps writable hooks and config, only the gitfile pointing at it being protected (#721 R7); a command can create a directory git treats as a bare repository (HEAD, objects and refs; git init --bare succeeds), or change the config or hooks of one already in the workspace, and host Git run from inside it or below it, including when the bare repository is the workspace root, can discover it and read its config, which can run commands. This is a documented residual (#803). Neither Seatbelt rule tested for new HEAD entries shipped. With Git 2.38 or later, git config --global safe.bareRepository explicit or a per-command -c safe.bareRepository=explicit rejects ordinary bare repositories discovered implicitly. Golem passes the per-command setting. See docs/golem.md for the exceptions (#721 R10).",
+      "requirement": "Under the Seatbelt backend a command or a verifier cannot create, change, rename, replace or delete git hooks, config, config.worktree, commondir, gitdir, anything under info, the .git entry or a gitfile at any depth (so a nested repository's own .git is covered), or the metadata of a submodule or linked-worktree git dir under .git/modules or .git/worktrees, in any ASCII case spelling, including metadata and .git entries created during the run; git's index, object, ref and commit-graph writes stay allowed, and the any-depth rules alone still refuse the top-level attacks when discovery finds nothing. Each attack changes the git metadata snapshot when run unsandboxed. Outside this row: a git dir's hooks, info, config, config.worktree, commondir or gitdir (a submodule's or linked worktree's own included) that is a symbolic link into the workspace leaves its target writable, and a .git that is itself a symbolic link is not protected (#721 R9); like core.hooksPath hooks, a file inside hooks or info that is a symbolic link into the workspace, any metadata file that is a hard link to a workspace file, and a file the config includes from the workspace or from an unprotected name inside .git hold bytes a command can change and git later runs or reads; a git dir inside the workspace but outside .git, .git/modules and .git/worktrees (git init --separate-git-dir into the workspace) keeps writable hooks and config, only the gitfile pointing at it being protected (#721 R7); a command can create a directory git treats as a bare repository (HEAD, objects and refs; git init --bare succeeds), or change the config or hooks of one already in the workspace, and host Git run from inside it or below it, including when the bare repository is the workspace root, can discover it and read its config, which can run commands, until the after-command check renames a new one's HEAD (GITMETA-POSTRUN-WIRING-SEATBELT); a folder moved in from the private temp can likewise bring a .git or a bare layout, which that check sets aside. A changed config or hooks of an existing bare repository remains a documented residual (#803). Neither Seatbelt rule tested for new HEAD entries shipped. With Git 2.38 or later, git config --global safe.bareRepository explicit or a per-command -c safe.bareRepository=explicit rejects ordinary bare repositories discovered implicitly. Golem passes the per-command setting. See docs/golem.md for the exceptions (#721 R10).",
       "status": "verified",
       "owner": "",
       "layer": "focused",
@@ -1768,7 +1768,7 @@
     {
       "id": "GITMETA-POSTRUN-DIFF",
       "source": "issue-802",
-      "requirement": "Compare the two workspace walks by device, inode, type and symlink target. In lookup directories, match listed directories by parent and entry identity and record each resolved Git name under its lookup spelling. Preserve baseline moves of the same kind after reserving unchanged names. Compare .git entries, protected metadata, container directories and links, and layouts with a Git-valid HEAD. Layout marker directories must be searchable under their original modes. A commondir also qualifies, and GIT_OBJECT_DIRECTORY can supply the object directory. Preserve the identity of HEAD, including in an incomplete or moved layout. Hold new gitfiles and .git links independently inside held directories. An unknown baseline observation leaves the affected entry in place with a warning. Rare cases involving concurrent writers, directories replaced during a run or inherited git environment variables are outside this row.",
+      "requirement": "Compare the two workspace walks by device, inode, type and symlink target. In lookup directories, match listed directories by parent and entry identity and record each resolved Git name under its lookup spelling. Preserve baseline moves of the same kind after reserving unchanged names. Compare .git entries, protected metadata, container directories and links, and layouts with a Git-valid HEAD. Layout marker directories must be searchable under their original modes. A commondir also qualifies, and GIT_OBJECT_DIRECTORY can supply the object directory. Preserve the identity of HEAD, including in an incomplete or moved layout. Hold new gitfiles and .git links independently inside held directories. An unknown baseline observation leaves the affected entry in place with a warning. On macOS every directory is a lookup directory. A failed recheck of the workspace root is attributed to the root, not its parent. Rare cases involving concurrent writers, directories replaced during a run or inherited git environment variables are outside this row.",
       "status": "verified",
       "owner": "",
       "layer": "focused",
@@ -1798,6 +1798,12 @@
           "test": "TestLookupKeysIgnoreListedHardLinks",
           "file": "agent/tools/sandbox_heldgit_unix_test.go",
           "func": "TestLookupKeysIgnoreListedHardLinks"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestGitRootRecheckAttribution",
+          "file": "agent/tools/sandbox_heldgit_unix_test.go",
+          "func": "TestGitRootRecheckAttribution"
         }
       ],
       "profiles": [
@@ -1807,7 +1813,8 @@
       "mutations": [
         "M-431",
         "M-441",
-        "M-447"
+        "M-447",
+        "M-478"
       ],
       "artifacts": []
     },
@@ -1893,6 +1900,195 @@
       "artifacts": []
     },
     {
+      "id": "GITMETA-POSTRUN-HOLD-DARWIN",
+      "source": "issue-885",
+      "requirement": "On macOS the after-command check reaches the workspace through the directory pinned before the command, resolving each component without following symbolic links, and looks up Git's names in every directory, so any spelling the volume resolves to a Git name is matched in both walks. An inherited absolute GIT_OBJECT_DIRECTORY inside the workspace, spelled under the workspace path as the check verified it, is resolved through the pin; any other spelling, or one outside the workspace, is never accessed and leaves the layout unknown with a warning. A workspace opened at a Git directory is recognized by the pinned root's own name, ignoring ASCII case only on a case-insensitive volume. A volume mounted below the workspace is walked, and a change needed there follows that volume's own eligibility. A folder the walk cannot list gets a coverage WARNING, and no permission is changed to list it; named lookups and the administrative scans still identify new items there. A rename the permissions refuse is retried one step at a time: a blocking user lock flag lifted around that call only, then a temporary access-list entry on the entry when its own list denies the user deletion, then one on the parent. Each entry is placed first, names only the effective user's UUID (checked to resolve back to that user and not to be a well-known principal), grants only the rights that rename needs and carries no inheritance flags; no mode changes. Before the first change to an object its mode, flags and raw access list are saved, absent and present-empty kept apart, and preflighted; the installed entry is verified before the rename, the current access list is classified before the restore, and mode, flags and access list are read back after it, before the next rename. The ordinary rename is tried first. No permission or flag of another user's object or of one with a system lock is changed; no lock is lifted beside a saved flag outside the allowlist; no object whose access list has an unhandled feature is changed and no entry is added to a full list; and nothing is changed on a non-local volume, one that ignores ownership, one without access lists or one that authorizes opaquely, or past the distinct-object limit. When the rename needs a change these rules forbid, the item stays in place with a WARNING. A failed or unverifiable restore, an installed entry that does not read back as set, a restoration conflict (an access list that is neither the saved nor the temporary one) or a failed re-lock stops the pass: the remaining rollback is attempted newest first, and a workspace WARNING, first among the check's notes, covers every unattempted hold. Outside this row: repositories in a folder the check could not fully inspect (it warns), concurrent writers between a read and the check's own change, and abrupt termination of the host process, which can leave a temporary entry or a lifted flag without a warning (docs/golem.md).",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinAdministrativeRoot",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinAdministrativeRoot"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinAdministrativeRoot/folding-apfs",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinAdministrativeRoot"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinAdministrativeRoot/sensitive-apfs",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinAdministrativeRoot"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinGitLookups",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinGitLookups"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinGitLookups/folding-apfs",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinGitLookups"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinGitLookups/sensitive-apfs",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinGitLookups"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinWalkMount",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinWalkMount"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinWalkMount/eligible-nested-mount",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinWalkMount"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinObjectDirectory",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinObjectDirectory"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinPinnedReadBoundary",
+          "file": "agent/tools/sandbox_collect_darwin_test.go",
+          "func": "TestDarwinPinnedReadBoundary"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinProtectedReplacement",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinProtectedReplacement"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinDiscoveryCoverage",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinDiscoveryCoverage"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinACLDescriptorRoundTrip",
+          "file": "agent/tools/sandbox_owneraccess_darwin_test.go",
+          "func": "TestDarwinACLDescriptorRoundTrip"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinACLValidation",
+          "file": "agent/tools/sandbox_owneraccess_darwin_test.go",
+          "func": "TestDarwinACLValidation"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinDeletePrincipal",
+          "file": "agent/tools/sandbox_owneraccess_darwin_test.go",
+          "func": "TestDarwinDeletePrincipal"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinHoldUnlocksAndRestores",
+          "file": "agent/tools/sandbox_hold_darwin_test.go",
+          "func": "TestDarwinHoldUnlocksAndRestores"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinGrantRevalidates",
+          "file": "agent/tools/sandbox_hold_darwin_test.go",
+          "func": "TestDarwinGrantRevalidates"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinGrantEligibility",
+          "file": "agent/tools/sandbox_hold_darwin_test.go",
+          "func": "TestDarwinGrantEligibility"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinRenameLimit",
+          "file": "agent/tools/sandbox_hold_darwin_test.go",
+          "func": "TestDarwinRenameLimit"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinRestoreReadback",
+          "file": "agent/tools/sandbox_hold_darwin_test.go",
+          "func": "TestDarwinRestoreReadback"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestDarwinStoppedGitCheck",
+          "file": "agent/tools/sandbox_heldgit_darwin_test.go",
+          "func": "TestDarwinStoppedGitCheck"
+        }
+      ],
+      "profiles": [
+        "darwin-host"
+      ],
+      "mutations": [
+        "M-453",
+        "M-454",
+        "M-455",
+        "M-456",
+        "M-459",
+        "M-460",
+        "M-461",
+        "M-462",
+        "M-463",
+        "M-464",
+        "M-465",
+        "M-466",
+        "M-467",
+        "M-468",
+        "M-469",
+        "M-470",
+        "M-471",
+        "M-472",
+        "M-473",
+        "M-474",
+        "M-475",
+        "M-476",
+        "M-477",
+        "M-479",
+        "M-480",
+        "M-481",
+        "M-482",
+        "M-483",
+        "M-484",
+        "M-485",
+        "M-486",
+        "M-487",
+        "M-488",
+        "M-489",
+        "M-490",
+        "M-491",
+        "M-492",
+        "M-493",
+        "M-494",
+        "M-495",
+        "M-496",
+        "M-497",
+        "M-498",
+        "M-499",
+        "M-500"
+      ],
+      "artifacts": []
+    },
+    {
       "id": "GITMETA-POSTRUN-WIRING",
       "source": "issue-802",
       "requirement": "Pin the workspace before inspection, walk through the descriptor, and refuse a failed pin or a rebound path before spawn. Run the check after foreground completion, background exit and failed start. Withhold whole credential paths and paths whose original or displayed form the command’s credential screen flags or cannot completely screen. Bound reports, including restoration warnings on a rebound path. Count omitted notes, renames and warnings, with suffix recovery for renames. Release the pin and background snapshot after cleanup. Report each held entry to the operator and the model. Preserve ordinary files and existing repositories, and allow the operator to restore a held bare repository.",
@@ -1966,6 +2162,130 @@
         "M-440",
         "M-448",
         "M-449"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "GITMETA-POSTRUN-WIRING-SEATBELT",
+      "source": "issue-885",
+      "requirement": "Under real Seatbelt, through the approved tool route, Golem checks the workspace after a foreground command once its original process group has been signalled, a background exit, a failed background start and a post-write verifier run, holding the check lock over the pre-command scan and the renames, with a 30-second budget per check. It sets aside a new bare repository's HEAD and a .git or bare layout moved in from the private temp, matches Git names in any spelling the volume resolves, keeps existing repositories and Seatbelt's run-time refusals, unlocks and restores a locked rename, and reports holds and coverage, restore and stop WARNINGs once each to the operator and in the model's result, through the command's credential screen and within the existing line and byte budgets, the stop first among the check's notes. Budget expiry and a rebound workspace give their workspace WARNINGs, a canceled admission runs no check, and a started job is checked once. An entry owned by another user or carrying a system lock, whose rename is refused, gets a WARNING with no permission or flag written (privileged fixtures, required in CI). Outside this row: a process that left the command's original process group may keep writing after the check (docs/golem.md).",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunGitAcceptance",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunGitAcceptance"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunMovedCheckout",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunMovedCheckout"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunNames",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunNames"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunNotes",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunNotes"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunExisting",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunExisting"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunLifecycle",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunLifecycle"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunLocks",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunLocks"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunLocks/foreign-owner",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunLocks"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunLocks/system-lock",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunLocks"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPostRunLocks/eligible-nested-mount",
+          "file": "agent/tools/seatbelt_postrun_acceptance_darwin_test.go",
+          "func": "TestSeatbeltPostRunLocks"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltVerifierChecks",
+          "file": "agent/tools/seatbelt_postrun_darwin_test.go",
+          "func": "TestSeatbeltVerifierChecks"
+        }
+      ],
+      "profiles": [
+        "seatbelt"
+      ],
+      "mutations": [
+        "M-451",
+        "M-452",
+        "M-453",
+        "M-454",
+        "M-455",
+        "M-456",
+        "M-457",
+        "M-458",
+        "M-459",
+        "M-460",
+        "M-461",
+        "M-462",
+        "M-463",
+        "M-464",
+        "M-466",
+        "M-467",
+        "M-468",
+        "M-469",
+        "M-470",
+        "M-472",
+        "M-473",
+        "M-474",
+        "M-475",
+        "M-479",
+        "M-480",
+        "M-481",
+        "M-482",
+        "M-484",
+        "M-485",
+        "M-486",
+        "M-487",
+        "M-488",
+        "M-489",
+        "M-490",
+        "M-491",
+        "M-492",
+        "M-493",
+        "M-494",
+        "M-495",
+        "M-496"
       ],
       "artifacts": []
     },

@@ -135,10 +135,17 @@ func (w *Workspace) verifyReachable(rel string, opened *os.File) error {
 // too long for one path (ENAMETOOLONG) is opened one name at a time instead,
 // still without following symlinks.
 func descend(dir *int, comps []string) error {
+	return descendWithOpenat(dir, comps, unix.Openat, unix.Close)
+}
+
+// descendWithOpenat is descend opening each directory with openat and
+// closing each one it leaves with closeFD. On error *dir is the last
+// directory reached, still open.
+func descendWithOpenat(dir *int, comps []string, openat func(int, string, int, uint32) (int, error), closeFD func(int) error) error {
 	if workspaceNoFollowAny != 0 && len(comps) > 1 {
-		next, err := unix.Openat(*dir, strings.Join(comps, string(os.PathSeparator)), workspaceSearchFlags|workspaceNoFollowAny|unix.O_CLOEXEC, 0)
+		next, err := openat(*dir, strings.Join(comps, string(os.PathSeparator)), workspaceSearchFlags|workspaceNoFollowAny|unix.O_CLOEXEC, 0)
 		if err == nil {
-			_ = unix.Close(*dir)
+			_ = closeFD(*dir)
 			*dir = next
 			return nil
 		}
@@ -147,11 +154,11 @@ func descend(dir *int, comps []string) error {
 		}
 	}
 	for _, c := range comps {
-		next, err := unix.Openat(*dir, c, workspaceSearchFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		next, err := openat(*dir, c, workspaceSearchFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return err
 		}
-		_ = unix.Close(*dir)
+		_ = closeFD(*dir)
 		*dir = next
 	}
 	return nil

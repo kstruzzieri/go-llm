@@ -55,7 +55,7 @@ func probeBackend(t *testing.T, execPath string) *seatbeltBackend {
 		starter:     unixStarter{},
 		tempBase:    base,
 		systemRoots: func(string) ([]string, error) { return []string{"/usr/lib", "/bin"}, nil },
-		inspect:     inspectSandboxWorkspace,
+		inspect:     inspectSandboxWorkspaceNamed,
 	}
 }
 
@@ -464,7 +464,7 @@ func testSeatbeltBackend(t *testing.T, runner commandRunner) (*seatbeltBackend, 
 		systemRoots: func(string) ([]string, error) {
 			return []string{"/usr/lib", "/bin"}, nil
 		},
-		inspect: inspectSandboxWorkspace,
+		inspect: inspectSandboxWorkspaceNamed,
 	}, base
 }
 
@@ -765,11 +765,20 @@ type fakeProcess struct {
 	waitErr       error
 	killErr       error
 	killCalls     int
+	onWait        func() // run inside the first Wait, as the process exits
 }
 
-func (f *fakeProcess) PID() int                 { return f.pid }
-func (f *fakeProcess) Wait() (int, bool, error) { return f.code, f.managerKilled, f.waitErr }
-func (f *fakeProcess) Kill() error              { f.killCalls++; return f.killErr }
+func (f *fakeProcess) PID() int { return f.pid }
+
+func (f *fakeProcess) Wait() (int, bool, error) {
+	if f.onWait != nil {
+		f.onWait()
+		f.onWait = nil
+	}
+	return f.code, f.managerKilled, f.waitErr
+}
+
+func (f *fakeProcess) Kill() error { f.killCalls++; return f.killErr }
 
 func TestSeatbeltStartWrapsSpecAndCleansAfterWait(t *testing.T) {
 	starter := &captureStarter{proc: &fakeProcess{pid: 42, code: 7, managerKilled: true}}
@@ -2700,13 +2709,17 @@ func TestSeatbeltScratchSpawnFailureKeepsNotes(t *testing.T) {
 	}
 }
 
-// TestSeatbeltCanceledRunCarriesNoLoaderNote: a run the caller canceled says
-// nothing about the loader, so it carries no note; the error stays the
-// cancellation.
+// TestSeatbeltCanceledRunCarriesNoLoaderNote: a run the caller canceled while
+// it ran says nothing about the loader, so it carries no note; the error
+// stays the cancellation. (A context canceled before admission spawns
+// nothing; TestSeatbeltAdmission covers that.)
 func TestSeatbeltCanceledRunCarriesNoLoaderNote(t *testing.T) {
-	b, _ := testSeatbeltBackend(t, &captureRunner{res: execResult{ExitCode: -1}, err: context.Canceled})
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
+	b, _ := testSeatbeltBackend(t, &captureRunner{
+		res: execResult{ExitCode: -1}, err: context.Canceled,
+		during: func(execSpec) { cancel() },
+	})
 	res, err := b.Run(ctx, seatbeltSpec(t, canonTempDirT(t)))
 	if !errors.Is(err, context.Canceled) || res.ExitCode != -1 {
 		t.Fatalf("Run = %+v, %v; want the canceled result unchanged", res, err)
@@ -3204,7 +3217,13 @@ func TestSeatbeltGitMetadataDeniedWithoutDiscovery(t *testing.T) {
 	if !ok {
 		t.Fatalf("backend = %T, want *seatbeltBackend", backend.execBackend)
 	}
-	sb.inspect = func(string) (sandboxGitLayout, error) { return sandboxGitLayout{}, nil }
+	// The real pinned walk keeps the post-run check's baseline and view; only
+	// the layout the profile is built from is emptied.
+	sb.inspect = func(ctx context.Context, v sandboxRootView, root string) (sandboxGitLayout, error) {
+		l, err := inspectSandboxWorkspaceNamed(ctx, v, root)
+		l.gitDirs, l.moduleReadOnly, l.intermediates = nil, nil, nil
+		return l, err
+	}
 	root := canonTempDirT(t)
 	// containment: GITMETA-SEATBELT
 	if before, res := runGitMetaAttack(t, backend, root, gitMetaAttackNamed(t, "submodule-hook")); gitMetaSnapshot(t, root) == before {
@@ -3551,10 +3570,11 @@ func TestSeatbeltPrepareRootWorkspace(t *testing.T) {
 	outside := mkdirT(t, filepath.Join(base, "ws"))
 	b, tempBase := testSeatbeltBackend(t, &captureRunner{})
 	b.roots = []string{root}
-	_, cleanup, err := b.prepare(seatbeltSpec(t, outside))
+	_, before, cleanup, err := b.prepare(seatbeltSpec(t, outside))
 	if err != nil {
 		t.Fatalf("valid control refused: %v", err)
 	}
+	closePin(before)
 	if err := cleanup(); err != nil {
 		t.Fatal(err)
 	}
@@ -3564,7 +3584,7 @@ func TestSeatbeltPrepareRootWorkspace(t *testing.T) {
 		"root inside the workspace": base,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, _, err := b.prepare(seatbeltSpec(t, ws)); err == nil || !strings.Contains(err.Error(), "overlaps") {
+			if _, _, _, err := b.prepare(seatbeltSpec(t, ws)); err == nil || !strings.Contains(err.Error(), "overlaps") {
 				t.Fatalf("prepare(%q) = %v, want an overlap refusal", ws, err)
 			}
 			assertEmptyDir(t, tempBase)
@@ -3716,11 +3736,12 @@ func TestSeatbeltPrepareToolchainProfile(t *testing.T) {
 			// The workspace shares no ancestor with the roots, so their
 			// metadata literals can come only from the roots.
 			spec := seatbeltSpec(t, ws)
-			wrapped, cleanup, err := backend.(*seatbeltBackend).prepare(spec)
+			wrapped, before, cleanup, err := backend.(*seatbeltBackend).prepare(spec)
 			if err != nil {
 				t.Fatalf("prepare: %v", err)
 			}
 			t.Cleanup(func() {
+				closePin(before)
 				if err := cleanup(); err != nil {
 					t.Error(err)
 				}

@@ -48,21 +48,10 @@ func quoteMarkFloods(s string) string {
 	return b.String()
 }
 
-func partText(p opsPart) string {
-	s := p.State
-	if p.Detail != "" {
-		s += ": " + p.Detail
-	}
-	if p.AgeMs != nil {
-		s += " (" + fmtAge(*p.AgeMs) + ")"
-	}
-	return s
-}
-
 // renderOpsTable writes the human view. elapsed advances ages since the
 // snapshot was built; width > 0 clips every line to that many columns.
 func renderOpsTable(w io.Writer, s opsview.Snapshot, elapsed time.Duration, width int) error {
-	generatedAt, _ := time.Parse(time.RFC3339, s.GeneratedAt)
+	board := opsview.BuildBoardDisplay(s, elapsed)
 	withLoads := s.Mode != opsview.ModeOnce
 	// On a terminal one long ID would widen its column until every row's
 	// facts fall past the clip, so IDs get a third of the width.
@@ -71,19 +60,12 @@ func renderOpsTable(w io.Writer, s opsview.Snapshot, elapsed time.Duration, widt
 		idCell = func(id string) string { return clipCols(opsCell(id), max(24, width/3)) }
 	}
 	var buf bytes.Buffer
-	rev := "-"
-	if s.Config.Revision != nil {
-		rev = *s.Config.Revision
-		if len(rev) > 8 {
-			rev = rev[:8]
-		}
-	}
-	_, _ = fmt.Fprintf(&buf, "GOLEM OPS  mode %s  config %s rev %s  attention %d\n", opsCell(string(s.Mode)), opsCell(s.Config.Source), opsCell(rev), len(s.Attention))
+	_, _ = fmt.Fprintf(&buf, "GOLEM OPS  mode %s  config %s rev %s  attention %d\n", opsCell(string(s.Mode)), opsCell(s.Config.Source), opsCell(board.ConfigRevisionShort), len(s.Attention))
 
 	tw := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "\nBACKENDS\t\t")
-	for _, b := range s.Backends {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", idCell(b.ID), opsCell(b.Hosting), opsCell(backendText(b, elapsed, withLoads)))
+	for i, b := range s.Backends {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", idCell(b.ID), opsCell(b.Hosting), opsCell(board.Backends[i].Summary))
 	}
 	// ACTIVITY is last: its cell is the longest and, phases 0-1, always
 	// unknown, so a terminal clip cuts it rather than loads or the 1h summary.
@@ -92,12 +74,13 @@ func renderOpsTable(w io.Writer, s opsview.Snapshot, elapsed time.Duration, widt
 		header += "\tLOADS"
 	}
 	_, _ = fmt.Fprintln(tw, header+"\tLAST 1H\tUSED BY\tACTIVITY")
-	for _, m := range s.Models {
-		cells := []string{idCell(m.ID), opsCell(partText(residencyPart(m, generatedAt, elapsed)))}
+	for i, m := range s.Models {
+		md := board.Models[i]
+		cells := []string{idCell(m.ID), opsCell(md.Residency.Text())}
 		if withLoads {
-			cells = append(cells, opsCell(loadsText(m)))
+			cells = append(cells, opsCell(md.LoadsText))
 		}
-		cells = append(cells, opsCell(statsText(m, "1h")), opsCell(usedByText(m)), opsCell(partText(activityPart(m, elapsed))))
+		cells = append(cells, opsCell(opsWindowSummary(md, "1h")), opsCell(md.UsedByText), opsCell(md.Activity.Text()))
 		_, _ = fmt.Fprintln(tw, strings.Join(cells, "\t"))
 	}
 	if err := tw.Flush(); err != nil {
@@ -110,7 +93,7 @@ func renderOpsTable(w io.Writer, s opsview.Snapshot, elapsed time.Duration, widt
 	for _, a := range s.Attention {
 		_, _ = fmt.Fprintf(&buf, "  [%s] %s\n", opsCell(a.Severity), opsCell(a.Text))
 	}
-	_, _ = fmt.Fprintf(&buf, "\nCOVERAGE\n  %s\n", opsCoverageNote)
+	_, _ = fmt.Fprintf(&buf, "\nCOVERAGE\n  %s\n", board.CoverageNote)
 
 	text := buf.String()
 	if width > 0 {
