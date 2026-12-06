@@ -268,7 +268,8 @@ func TestDescribeFailureOrder(t *testing.T) {
 		{"cancelled request inside url.Error", &url.Error{Op: "Post", URL: hostileText, Err: context.Canceled}, "interrupted"},
 		{"cancellation beside a server error", errors.Join(httpStatus500(hostileText), context.Canceled), "interrupted"},
 		{"content refusal inside url.Error", &url.Error{Op: "Post", Err: provider.ErrContentDenied}, "run blocked: sensitive content detected"},
-		{"router refusal inside url.Error", &url.Error{Op: "Post", URL: hostileText, Err: provider.ErrBudgetExceeded}, "the request would exceed the configured budget"},
+		{"router refusal inside url.Error", &url.Error{Op: "Post", URL: hostileText, Err: provider.ErrBudgetExceeded}, "no candidate model has a configured context window that fits the request; check context_window in models.json"},
+		{"breakers", fmt.Errorf("route: %w", provider.ErrAllBreakersOpen), "the candidate models for this request are paused after repeated failures; try again shortly"},
 		{"server error beside a restore failure", errors.Join(httpStatus500(hostileText), errModelRestoreFailed, errors.New(hostileText)),
 			"HTTP 500 Internal Server Error; the recipe's model could not be restored"},
 	} {

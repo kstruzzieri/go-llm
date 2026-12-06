@@ -908,3 +908,37 @@ func TestIndexDataPathRedacted(t *testing.T) {
 		t.Error("a line carries the credential")
 	}
 }
+
+// A budget refusal names the context window, the one setting that decides it,
+// whether the embedding model has none configured or one too small for the
+// request (#917 L1).
+func TestIndexBudgetRefusalNamesContextWindow(t *testing.T) {
+	for _, window := range []string{``, `, "context_window": 1`} {
+		t.Run("window"+window, func(t *testing.T) {
+			t.Setenv("XDG_DATA_HOME", t.TempDir())
+			configPath, _ := subcommandHarness(t, "local")
+			raw, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const authored = `"type": "embedding", "context_window": 8192`
+			if !strings.Contains(string(raw), authored) {
+				t.Fatal("the harness no longer authors the embedding window")
+			}
+			if err := os.WriteFile(configPath, []byte(strings.Replace(string(raw), authored, `"type": "embedding"`+window, 1)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeWorkspaceFile(t, root, "a.md", "# doc\n\nsome text\n")
+			var out, errOut bytes.Buffer
+			err = runIndex(context.Background(), []string{"-config", configPath, "-root", root}, &out, &errOut)
+			const want = "golem index: embedding probe failed: no candidate model has a configured context window that fits the request; check context_window in models.json\n"
+			if !errors.Is(err, errIndexFailed) || out.String() != want {
+				t.Errorf("err = %v, stdout = %q; want %q", err, out.String(), want)
+			}
+		})
+	}
+}
