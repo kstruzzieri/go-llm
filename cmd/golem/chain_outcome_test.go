@@ -2161,9 +2161,38 @@ func TestRecommendationNamesSelector(t *testing.T) {
 		t.Fatalf("the second candidate was never checked:\n%s", stderr)
 	}
 	assertNoHostile(t, stderr)
-	d := detailsOf(stderr)
-	if !regexp.MustCompile(`(?m)^  recommended model on lc  inconclusive\b`).MatchString(d) || !strings.Contains(d, "\n  recommended model on lc  passed\n") || count.MatchString(d) {
-		t.Errorf("-v chain listing:\n%s", d)
+	// The complete stderr, whole. Only the workspace row's layout (its
+	// path's length decides whether it wraps) and the cooldown's clock time
+	// vary.
+	root, err := filepath.EvalSymlinks(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = "── model servers ── where this session's model requests can go ─────────────────\n" +
+		"On this machine (allowed automatically)\n" +
+		"  lc  " + srv.URL + "\n" +
+		"      used for  chat, summaries\n" +
+		"      checks    capabilities, model list\n" +
+		`capability check: a model on "lc" at "` + strings.TrimPrefix(srv.URL, "http://") + `" via chat-stream-tools: reserving 2 requests, each requesting up to 2048 output tokens` + "\n" +
+		`capability check: a model on "lc" finished: 1 request sent` + "\n\n" +
+		"── golem ───────────────────────────────────────────────────────────────────────\n" +
+		"workspace ROOT (persistence off)\n" +
+		"primary    model recommendation (use case: agent)\n" +
+		"commands   none (inspect profile)\n" +
+		"profile    inspect (default)\n\n" +
+		"── details ─────────────────────────────────────────────────────────────────────\n" +
+		"guards: invariants, egress, child_scope_denials (always on; -interceptors adds detectors, secrets, configured secrets, canary)\n" +
+		"no defaults.agent configured; using model recommendation (run will route to the recommended model)\n" +
+		"input ceiling: 63488 tokens (chain minimum)\n" +
+		"permissions: profile=inspect tools=read_file,search,glob,list commands=n/a scratch=off verification=none; restart with -profile trusted to enable retrieval, memory tools, writes or commands\n" +
+		"tool-capability check at startup\n" +
+		"  recommended model on lc  inconclusive: the server rejected both test requests; cooldown expires at TIME\n" +
+		"  recommended model on lc  passed\n\n" +
+		"/status shows destinations, guards, permissions and the model chain\n\n"
+	got := regexp.MustCompile(`expires at [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}`).ReplaceAllString(stderr, "expires at TIME")
+	got = regexp.MustCompile(`(?m)^workspace\s+`+regexp.QuoteMeta(root)+`\s+\(persistence off\)$`).ReplaceAllString(got, "workspace ROOT (persistence off)")
+	if got != want {
+		t.Errorf("run 2 stderr =\n%s\nwant\n%s", got, want)
 	}
 }
 
