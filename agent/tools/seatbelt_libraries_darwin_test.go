@@ -1316,6 +1316,9 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 	// alternately end at a missing file (a miss: every node before the
 	// leaf) and at a folder named as a library (a refusal: every node, the
 	// folder included); they reach the bound with no other found route.
+	// The last route leads into the workspace, so the last node observed
+	// is one the blocked set refuses: charged before it is checked, it is
+	// the node over the bound in the second row.
 	for _, n := range []int{1 << 16, 1<<16 + 1} {
 		t.Run(fmt.Sprintf("%d route nodes, past the control on routes that grant nothing", n), func(t *testing.T) {
 			f := newLibFix(t)
@@ -1323,7 +1326,7 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 			libMust(t, os.Mkdir(f.at("x"), 0o755), "make the padding folder")
 			exe := f.at("bin/prog")
 			ends := [...]string{"lib/gone.dylib", "lib"}
-			left := n - libNodes(exe) - libNodes(ctl)
+			left := n - libNodes(exe) - libNodes(ctl) - libNodes(f.ws)
 			base, maxK := libNodes(f.tree+"/lib"), (1024-len(f.tree)-1-len(ends[0]))/5
 			count := (left + base + maxK - 1) / (base + maxK)
 			extra := left - count*base
@@ -1338,6 +1341,7 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 				}
 				loads = append(loads, f.tree+"/"+strings.Repeat("x/../", k)+ends[i%2])
 			}
+			loads = append(loads, f.ws+"/libw.dylib")
 			s := f.scope(f.exe(exe, nil, loads...))
 			observed := 0
 			lstat := seatbeltLstat
