@@ -919,12 +919,14 @@ type fatalContext struct {
 
 // fatalLine is main's final human text for err, newline included. A consent
 // surface that could not be shown and a destination denial, a subcommand's
-// included, read the failure view's facts on one line (#917). A failed chain check is
+// included, read the failure view's facts on one line (#917), after the
+// command or listing that failed when golem typed it. A failed chain check is
 // drawn from its outcomes, with rf's repairs, in style. A failed golem models
 // -json listing names its provider and bounded detail. A refused redirect is
-// a fixed sentence: its text holds the server's Location. Anything else is
-// today's line. Each opens with one "golem: " (golemLine). Only the text
-// changes, never err. It is fatalText without -v.
+// a fixed sentence: its text holds the server's Location. A protected run or
+// golem's own facts read the failure view. Anything else is today's line.
+// Each opens with one "golem: " (golemLine). Only the text changes, never
+// err. It is fatalText without -v.
 func fatalLine(err error, rf repairFacts, style consoleStyle) string {
 	return fatalText(err, rf, style, false, false)
 }
@@ -933,13 +935,17 @@ func fatalLine(err error, rf repairFacts, style consoleStyle) string {
 // their Detail: lines when verbose (#857 Decision 11).
 func fatalText(err error, rf repairFacts, style consoleStyle, verbose, headless bool) string {
 	if errors.Is(err, errConsentNotShown) {
-		return golemLine(describeFailure(err).line(consentNotShownText)) + "\n"
+		return golemLine(consentLead(err)+describeFailure(err).line(consentNotShownText)) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
 		return renderFatalPreflight(oe, rf, style, verbose, headless)
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
-		return golemLine(describeFailure(err).line(destinationNotAdmittedText)) + "\n"
+		lead := ""
+		if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
+			lead = failed.lead()
+		}
+		return golemLine(lead+describeFailure(err).line(destinationNotAdmittedText)) + "\n"
 	}
 	if errors.Is(err, provider.ErrRedirectRefused) {
 		return golemLine(redirectRefusedText) + "\n"
@@ -947,7 +953,25 @@ func fatalText(err error, rf repairFacts, style consoleStyle, verbose, headless 
 	if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
 		return golemLine(failed.line()) + "\n"
 	}
+	// golem's own facts (a protected run or a golem type's words) print now;
+	// anything else keeps today's text until main's fallback is inventoried,
+	// so an untyped repair is not lost.
+	if v := describeFailure(err); v.recognized() {
+		return golemLine(v.line(runFailedText)) + "\n"
+	}
 	return golemLine(runFailureMessage("", err)) + "\n"
+}
+
+// consentLead names the command whose question could not be shown, when golem
+// typed it: a slash command, or a recipe's model hint.
+func consentLead(err error) string {
+	if c := (*commandConsentError)(nil); errors.As(err, &c) {
+		return c.command + ": "
+	}
+	if errors.Is(err, errRecipeHintRefused) {
+		return recipeHintRefusedLead
+	}
+	return ""
 }
 
 // redirectRefusedText is the human text of a refused redirect. The guard

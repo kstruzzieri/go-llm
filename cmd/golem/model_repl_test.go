@@ -2221,9 +2221,9 @@ func TestSwitchOutcomesShapes(t *testing.T) {
 
 // TestConsentNotShownBeatsDenial: a /model set whose consent section fails to
 // write wraps a denial and errConsentNotShown. The consent path wins at the
-// REPL line and at main's final line: the denial and the consent sentence,
-// never the write error naming the closed writer. The REPL ends before the
-// typed-ahead answer or goal is read.
+// REPL line and at main's final line, which names /model set: the denial and
+// the consent sentence, never the write error naming the closed writer. The
+// REPL ends before the typed-ahead answer or goal is read.
 func TestConsentNotShownBeatsDenial(t *testing.T) {
 	fx := newModelSwitchFixture(t, remoteModelURL)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
@@ -2248,7 +2248,7 @@ func TestConsentNotShownBeatsDenial(t *testing.T) {
 		joined := discardIfConsentNotShown(err, closed, func(int) bool { return true }, func(*os.File) error {
 			return errors.New("tcflush:\tinput/output error")
 		})
-		want := line + "; typed-ahead input could not be discarded and may reach the shell"
+		want := "/model set: " + line + "; typed-ahead input could not be discarded and may reach the shell"
 		if got := fatalLine(joined, repairFacts{}, consoleStyle{false, 80}); got != "golem: "+want+"\n" {
 			t.Errorf("main's final line =\n%q\nwant\n%q", got, "golem: "+want+"\n")
 		}
@@ -2301,7 +2301,7 @@ func TestDenialLinesEscaped(t *testing.T) {
 			if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
 				t.Fatal(err)
 			}
-			if want := "recipes: " + denial(remoteModelURL) + "\n"; !strings.Contains(out.String(), want) || strings.Contains(out.String(), bidi) {
+			if want := "recipes: recipe model hint refused: " + denial(remoteModelURL) + "\n"; !strings.Contains(out.String(), want) || strings.Contains(out.String(), bidi) {
 				t.Errorf("output =\n%q\nwant it to contain\n%q", out.String(), want)
 			}
 		})

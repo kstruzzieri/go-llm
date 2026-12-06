@@ -306,7 +306,7 @@ func TestCompactDenialEscaped(t *testing.T) {
 
 // /compact after /grants clear re-runs admission. When its section cannot be
 // shown, the REPL ends (exit 1) without summarizing, reading an answer, or
-// reading another goal.
+// reading another goal, and main's line names /compact.
 func TestCompactSectionWriteFailureEndsTheREPL(t *testing.T) {
 	calls := 0
 	sess, _ := newCompactSession(t, 5, func(context.Context, string, []conversation.Message) (string, error) {
@@ -326,6 +326,11 @@ func TestCompactSectionWriteFailureEndsTheREPL(t *testing.T) {
 	checkREPLEndedUnshown(t, err, src, 0, "yes")
 	if calls != 0 || sess.session.store.(*compactTestStore).saves != 0 {
 		t.Errorf("compacted after the failure: summarizer %d, saves %d", calls, sess.session.store.(*compactTestStore).saves)
+	}
+	var buf strings.Builder
+	const want = "golem: /compact: destination opencode/https://opencode.ai/zen/go not admitted for agent; the question could not be shown, so no answer was accepted\n"
+	if code := finishCLI(err, fatalContext{}, &buf); code != 1 || buf.String() != want {
+		t.Errorf("main's line = (%d, %q), want (1, %q)", code, buf.String(), want)
 	}
 }
 

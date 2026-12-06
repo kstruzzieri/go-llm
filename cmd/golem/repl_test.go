@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -456,10 +457,10 @@ func TestRunOnceFlushesMarkdownBeforeProviderError(t *testing.T) {
 	}
 
 	got := out.String()
-	if !strings.Contains(got, "\x1b[36mpart\x1b[0m\nerror: provider boom\n") {
+	if !strings.Contains(got, "\x1b[36mpart\x1b[0m\nerror: the run failed\n") {
 		t.Fatalf("provider error inherited Markdown style or preceded pending bytes: %q", got)
 	}
-	if plain := ansiSGR.ReplaceAllString(got, ""); !strings.Contains(plain, "```go\npart\nerror: provider boom\n") {
+	if plain := ansiSGR.ReplaceAllString(got, ""); !strings.Contains(plain, "```go\npart\nerror: the run failed\n") {
 		t.Fatalf("plain output order changed: %q", plain)
 	}
 }
@@ -2362,7 +2363,7 @@ func TestRunOnceSessionConflictIsError(t *testing.T) {
 	if result.Answer != "completed answer" || !errors.Is(err, conversation.ErrConflict) || !errors.Is(err, golemruntime.ErrSessionPersistence) || !errors.As(err, &conflict) {
 		t.Fatalf("runOnce = %+v, %v; want completed answer and typed persistence conflict", result, err)
 	}
-	if got := out.String(); !strings.Contains(got, "snapshot not saved") || strings.Contains(got, "warning: session not saved:") || strings.Contains(got, "done ·") {
+	if got := out.String(); !strings.Contains(got, "\nerror: the session could not be saved\n") || strings.Contains(got, "warning: session not saved:") || strings.Contains(got, "done ·") {
 		t.Fatalf("conflict output = %q; want error notice", got)
 	}
 	if len(sess.session.msgs) != 0 {
@@ -2376,7 +2377,7 @@ func TestREPLSessionConflictContinuesPrompt(t *testing.T) {
 	if err := runREPL(context.Background(), newScannerSource(strings.NewReader("question\n/help\n"), &out), &out, nil, sess); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.String(); !strings.Contains(got, "snapshot not saved") || !strings.Contains(got, "The next turn uses the latest saved history, without this unsaved turn. Use /new for a separate session.") || !strings.Contains(got, golemHelp) {
+	if got := out.String(); !strings.Contains(got, "\nerror: the session could not be saved\n") || !strings.Contains(got, "The next turn uses the latest saved history, without this unsaved turn. Use /new for a separate session.") || !strings.Contains(got, golemHelp) {
 		t.Fatalf("interactive conflict = %q; want notice then help at next prompt", got)
 	}
 }
@@ -2387,7 +2388,7 @@ func TestOneShotTextSessionConflictIsError(t *testing.T) {
 	if err := runOneShot(context.Background(), &stdout, &stderr, nil, sess, "question"); !errors.Is(err, errOneShotFailed) {
 		t.Fatalf("one shot = %v; want failure", err)
 	}
-	if got := stdout.String() + stderr.String(); !strings.Contains(got, "snapshot not saved") || strings.Contains(got, "done ·") {
+	if got := stdout.String() + stderr.String(); !strings.Contains(got, "\nerror: the session could not be saved\n") || strings.Contains(got, "done ·") {
 		t.Fatalf("one shot output = %q; want conflict notice", got)
 	}
 }
@@ -2467,5 +2468,126 @@ func TestSessionBusyRemainsAnError(t *testing.T) {
 				t.Fatalf("failed busy save changed storage/cache: after=%+v, err=%v, cache=%+v", after, err, sess.session)
 			}
 		})
+	}
+}
+
+// outcomeLines are out's lines that report a turn's failure or warning, in
+// order: the lines #917 rewords, without the turn's progress around them.
+func outcomeLines(out string) []string {
+	var lines []string
+	for _, l := range strings.Split(out, "\n") {
+		for _, lead := range []string{"checkpoint: ", "error: ", "warning: ", "canceled"} {
+			if strings.HasPrefix(l, lead) {
+				lines = append(lines, l)
+				break
+			}
+		}
+	}
+	return lines
+}
+
+// TestSealLinesKeepStructure: a turn whose checkpoint fails to seal prints
+// today's lines, in today's order, each in golem's words: checkpoint: names
+// the seal's failure, then error: (or canceled) the joined one. The returned
+// error keeps every cause.
+func TestSealLinesKeepStructure(t *testing.T) {
+	hostileSeal := errors.New(hostileText)
+	latchSeal := func(j **checkpointJournal) func() {
+		return func() { (*j).mu.Lock(); (*j).fatal = hostileSeal; (*j).mu.Unlock() }
+	}
+	t.Run("ordinary seal failure", func(t *testing.T) {
+		var journal *checkpointJournal
+		sess, j := newCheckpointWriteSession(t, secretPartialCaller{content: "ok", before: latchSeal(&journal)}, t.TempDir())
+		journal = j
+		var out strings.Builder
+		_, err := runOnce(t.Context(), &out, nil, sess, "goal", nil)
+		assertNoHostile(t, out.String())
+		if got, want := outcomeLines(out.String()), []string{
+			"checkpoint: this turn's checkpoint could not be sealed",
+			"error: the run failed",
+		}; !slices.Equal(got, want) {
+			t.Errorf("lines = %q, want %q\nout:\n%s", got, want, out.String())
+		}
+		if !errors.Is(err, hostileSeal) {
+			t.Errorf("err = %v, want the seal failure", err)
+		}
+	})
+	t.Run("quota cancellation", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "big.txt"), []byte(strings.Repeat("x", 200)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sess, j := newCheckpointWriteSession(t, &scriptCaller{responses: []agent.ModelResult{
+			writeToolCallResponse("w1", "big.txt", "new\n"),
+			{Response: provider.ChatResponse{Content: "done"}},
+		}}, root)
+		j.store.maxPriorBytes = 100
+		var out strings.Builder
+		_, err := runOnce(t.Context(), &out, nil, sess, "write big", &stubAnswerSource{line: "y", ok: true})
+		assertNoHostile(t, out.String())
+		if got, want := outcomeLines(out.String()), []string{
+			"checkpoint: the checkpoint prior-content quota is full, so the write was refused",
+			"canceled",
+		}; !slices.Equal(got, want) {
+			t.Errorf("lines = %q, want %q\nout:\n%s", got, want, out.String())
+		}
+		if !errors.Is(err, errCheckpointQuota) || !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want the quota refusal and the cancellation", err)
+		}
+	})
+	t.Run("seal and session save failure", func(t *testing.T) {
+		root := t.TempDir()
+		var journal *checkpointJournal
+		sess := newSessionedTestSession(t, secretPartialCaller{content: "completed answer", before: latchSeal(&journal)}, root, "user:seal-conflict")
+		sess.root = root
+		store := &compactTestStore{Store: sess.session.store, save: func(_ context.Context, c conversation.Conversation) (int64, error) {
+			return 0, &conversation.ConflictError{ID: c.ID, ExpectedRevision: c.Revision}
+		}}
+		installCompactRuntime(t, sess, golemruntime.Options{SessionStore: store})
+		journal, _, _ = newJournalFixture(t)
+		sess.journal = journal
+		var out strings.Builder
+		_, err := runOnce(t.Context(), &out, nil, sess, "question", nil)
+		assertNoHostile(t, out.String())
+		if got, want := outcomeLines(out.String()), []string{
+			"checkpoint: this turn's checkpoint could not be sealed",
+			"error: the session could not be saved",
+		}; !slices.Equal(got, want) {
+			t.Errorf("lines = %q, want %q\nout:\n%s", got, want, out.String())
+		}
+		if !errors.Is(err, hostileSeal) || !errors.Is(err, conversation.ErrConflict) {
+			t.Errorf("err = %v, want the seal failure and the session conflict", err)
+		}
+	})
+}
+
+// TestTurnLinesCorpus: every failure line a turn prints, through its builder,
+// is golem's lead and the failure view, or the line's fallback when golem
+// can name nothing; never the hostile text beside it.
+func TestTurnLinesCorpus(t *testing.T) {
+	for _, l := range []turnLine{
+		turnAdmissionLine, turnMachineOutputLine, turnCheckpointBeginLine, turnCheckpointSealLine, turnRenderFlushLine,
+		turnTelemetryOffLine, turnSnapshotKeyLine, turnTelemetryWriteLine, turnTraceLine, turnErrorLine,
+		turnSessionNotSavedLine, turnSessionRefreshLine,
+	} {
+		if l.lead == "" || l.fallback == "" || strings.Contains(l.fallback, "unknown") {
+			t.Errorf("line %+v: want a lead and a fallback that names what failed", l)
+		}
+		for _, c := range hostileCorpus() {
+			t.Run(l.lead+c.name, func(t *testing.T) {
+				got := l.text(c.err)
+				assertNoHostile(t, got)
+				want := c.want
+				if want == "x" || strings.HasPrefix(want, "x; ") {
+					want = l.fallback + strings.TrimPrefix(want, "x")
+				}
+				if got != l.lead+want {
+					t.Errorf("line = %q, want %q", got, l.lead+want)
+				}
+			})
+		}
+	}
+	if got := turnErrorLine.text(errors.New(hostileText)); got != "error: "+runFailureText(errors.New(hostileText)) {
+		t.Errorf("error line = %q, want runFailureText's words", got)
 	}
 }

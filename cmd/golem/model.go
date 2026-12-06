@@ -373,7 +373,7 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 			_, _ = fmt.Fprintln(out, destinationGrantRetainedNotice)
 		}
 		if errors.Is(err, errConsentNotShown) {
-			sess.consentNotShown = err // runREPL ends the session
+			sess.consentNotShown = &commandConsentError{command: "/model set", err: err} // runREPL ends the session
 		}
 		return
 	}
@@ -395,16 +395,26 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	writeModelStatus(out, sess)
 }
 
+// recipeHintRefusedLead is what a refused recipe model hint's line says
+// before the failure view.
+const recipeHintRefusedLead = "recipe model hint refused: "
+
 // refusalText is a refused command's response after lead, newline included.
 // A consent surface that could not be shown reads the failure view's facts on
 // one line (#917). A check the user interrupted says so in a fixed line: its outcomes
 // would misreport the interrupt, and its error can carry an earlier server's
 // text. Chain outcomes are drawn as entries worded for caller, styled on the
 // session's stdout; a destination denial reads the failure view; a refused
-// redirect is a fixed sentence; anything else is today's line.
+// redirect is a fixed sentence. A recipe's refusal says its hint was refused
+// before each of these and reads the view for anything else; /model set
+// prints anything else as today until its repairs are typed.
 func refusalText(ctx context.Context, sess *replSession, lead, summary string, caller callerKind, err error) string {
+	refused := lead
+	if caller == callerRecipeRefused {
+		refused += recipeHintRefusedLead
+	}
 	if errors.Is(err, errConsentNotShown) {
-		return lead + describeFailure(err).line(consentNotShownText) + "\n"
+		return refused + describeFailure(err).line(consentNotShownText) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
 		if ctx.Err() != nil {
@@ -418,10 +428,13 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 	}
 	var denied *provider.DestinationDeniedError
 	if errors.As(err, &denied) {
-		return lead + describeFailure(err).line(destinationNotAdmittedText) + "\n"
+		return refused + describeFailure(err).line(destinationNotAdmittedText) + "\n"
 	}
 	if errors.Is(err, provider.ErrRedirectRefused) {
-		return lead + redirectRefusedText + "\n"
+		return refused + redirectRefusedText + "\n"
+	}
+	if caller == callerRecipeRefused {
+		return refused + describeFailure(err).line("the hinted model could not be applied") + "\n"
 	}
 	return lead + runFailureMessage("", err) + "\n"
 }

@@ -516,9 +516,10 @@ func TestModelsJSONFailureFatalLineSafe(t *testing.T) {
 	if got, want := fatalLine(odd, repairFacts{}, consoleStyle{}), `golem: could not list provider "b\x1b\nc"'s models for the -json inventory: the model listing could not be determined`+"\n"; got != want {
 		t.Errorf("fatal line = %q, want %q", got, want)
 	}
-	// A listing the gate denied names the denial's facts, each cleaned once.
-	denied := &modelsInventoryError{provider: "b", err: &provider.DestinationDeniedError{Provider: "b\x1b", Purpose: "model_refresh"}}
-	if got, want := fatalLine(denied, repairFacts{}, consoleStyle{}), `golem: destination provider b\x1b not admitted for model_refresh`+"\n"; got != want {
+	// A listing the gate denied names the listing and the denial's facts, each
+	// cleaned once.
+	denied := &modelsInventoryError{provider: "b\x1b", err: &provider.DestinationDeniedError{Provider: "b\x1b", Purpose: "model_refresh"}}
+	if got, want := fatalLine(denied, repairFacts{}, consoleStyle{}), `golem: could not list provider "b\x1b"'s models for the -json inventory: destination provider b\x1b not admitted for model_refresh`+"\n"; got != want {
 		t.Errorf("denied listing line = %q, want the denial's %q", got, want)
 	}
 }

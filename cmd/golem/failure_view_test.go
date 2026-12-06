@@ -19,6 +19,7 @@ import (
 	"github.com/kstruzzieri/go-llm/conversation"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -187,6 +188,62 @@ func TestLifecycleFactsAppend(t *testing.T) {
 	}
 }
 
+// TestLifecycleCauseIsNeverMain: the cause of a restore, close or discard
+// failure never becomes the main fact, even when it would outrank the
+// failure beside it: that failure is named, or the fallback when golem cannot
+// name it, then the lifecycle sentence.
+func TestLifecycleCauseIsNeverMain(t *testing.T) {
+	hostile, server := errors.New(hostileText), httpStatus500(hostileText)
+	const restored = "the recipe's model could not be restored"
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"restore beside an unrecognized turn error", errors.Join(hostile, &modelRestoreError{cause: server}), "x; " + restored},
+		{"restore after a clean turn", errors.Join(nil, &modelRestoreError{cause: server}), "x; " + restored},
+		{"restore inside a wrapped join", fmt.Errorf("repl: %w", errors.Join(hostile, &modelRestoreError{cause: server})), "x; " + restored},
+		{"cancelled restore", errors.Join(hostile, &modelRestoreError{cause: context.Canceled}), "x; " + restored},
+		{"restore's sentinel beside the turn's server error", errors.Join(fmt.Errorf("chat: %w", server), &modelRestoreError{cause: golemruntime.ErrClosed}),
+			"HTTP 500 Internal Server Error; " + restored},
+		{"close beside an unrecognized error", errors.Join(hostile, &lineSourceCloseError{cause: server}), "x; the terminal may not have been restored"},
+		{"discard beside an unrecognized error", errors.Join(hostile, &typeaheadDiscardError{cause: server}),
+			"x; typed-ahead input could not be discarded and may reach the shell"},
+		{"cancelled turn beside a restore", errors.Join(&url.Error{Op: "Post", URL: hostileText, Err: context.Canceled}, &modelRestoreError{cause: server}),
+			"interrupted; " + restored},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := describeFailure(tc.err).line("x")
+			assertNoHostile(t, got)
+			if got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestWithoutLifecycleKeepsIdentity: a node above a cut lifecycle subtree
+// still matches errors.As and errors.Is as itself and through what is kept,
+// and the cut subtree matches nothing.
+func TestWithoutLifecycleKeepsIdentity(t *testing.T) {
+	ue := &url.Error{Op: "Post", URL: "http://x", Err: errors.Join(context.DeadlineExceeded, &lineSourceCloseError{cause: errors.New(hostileText)})}
+	pruned, cut := withoutLifecycle(ue)
+	var got *url.Error
+	if !cut || !errors.As(pruned, &got) || got != ue {
+		t.Fatalf("withoutLifecycle = %v, %v; want a cut that still matches the *url.Error itself", pruned, cut)
+	}
+	var closeErr *lineSourceCloseError
+	if !errors.Is(pruned, context.DeadlineExceeded) || errors.As(pruned, &closeErr) {
+		t.Error("the kept child must match and the cut one must not")
+	}
+	if same, cut := withoutLifecycle(context.Canceled); cut || same != context.Canceled {
+		t.Errorf("an error with nothing to cut = %v, %v; want it unchanged", same, cut)
+	}
+	if rest, _ := withoutLifecycle(&typeaheadDiscardError{cause: errors.New(hostileText)}); rest != nil {
+		t.Errorf("a lifecycle failure alone = %v, want nothing left", rest)
+	}
+}
+
 func TestDescribeFailureOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -309,6 +366,43 @@ func TestChangedErrorChains(t *testing.T) {
 		}
 	})
 
+	t.Run("model restore", func(t *testing.T) {
+		api := &ollama.APIError{StatusCode: 503, Message: "busy"}
+		cause := fmt.Errorf("publish: %w", errors.Join(golemruntime.ErrClosed, api))
+		for _, turn := range []error{nil, errors.New("turn failed")} {
+			err := errors.Join(turn, &modelRestoreError{cause: cause})
+			if old := errors.Join(turn, errModelRestoreFailed, cause); err.Error() != old.Error() {
+				t.Errorf("Error() = %q, want %q", err, old)
+			}
+			var gotAPI *ollama.APIError
+			if !errors.Is(err, errModelRestoreFailed) || !errors.Is(err, golemruntime.ErrClosed) || !errors.Is(err, cause) || !errors.As(err, &gotAPI) || gotAPI != api {
+				t.Error("the sentinel and the restore's cause chain must match")
+			}
+			if errors.Is(err, errRecipeHintRefused) || errors.Is(err, errConsentNotShown) || errors.Is(err, provider.ErrDestinationDenied) {
+				t.Error("consumer targets changed")
+			}
+			if exitCodeFor(err) != 1 {
+				t.Errorf("exit code = %d, want 1", exitCodeFor(err))
+			}
+		}
+	})
+
+	t.Run("command consent", func(t *testing.T) {
+		denied := &provider.DestinationDeniedError{Provider: "cloud", Purpose: "agent"}
+		inner := fmt.Errorf("%w; the model-server section %w: %w", denied, errConsentNotShown, errors.New("write failed"))
+		err := &commandConsentError{command: "/compact", err: inner}
+		if err.Error() != inner.Error() || errors.Unwrap(err) != inner {
+			t.Errorf("err = %q unwrapping to %v; want %q unwrapping to it", err, errors.Unwrap(err), inner)
+		}
+		var gotDenied *provider.DestinationDeniedError
+		if !errors.Is(err, errConsentNotShown) || !errors.As(err, &gotDenied) || gotDenied != denied || errors.Is(err, errRecipeHintRefused) {
+			t.Error("consumer targets changed")
+		}
+		if exitCodeFor(err) != 1 {
+			t.Errorf("exit code = %d, want 1", exitCodeFor(err))
+		}
+	})
+
 	t.Run("usage errors", func(t *testing.T) {
 		const marks = "a\u0301\u0302\u0303"
 		_, allowErr := newAllowToolSet([]string{marks})
@@ -355,7 +449,7 @@ func TestChangedErrorChains(t *testing.T) {
 	})
 }
 
-// TestSentinelTableComplete: every sentinel spec §6.3 names reads a fixed
+// TestSentinelTableComplete: every sentinel golem matches reads a fixed
 // sentence, matched by type, never by its text.
 func TestSentinelTableComplete(t *testing.T) {
 	for _, s := range []error{
@@ -382,5 +476,9 @@ func TestSentinelTableComplete(t *testing.T) {
 	}
 	if _, ok := sentinelText(errors.New(hostileText)); ok {
 		t.Error("an unrecognized error matched a sentinel")
+	}
+	ruleless := &agent.BlockedError{Hook: agent.HookToolCall, Findings: []agent.Finding{{Interceptor: "egress", Verdict: agent.VerdictBlock}}}
+	if got, _ := sentinelText(ruleless); got != "tool_call blocked by interceptor egress" {
+		t.Errorf("rule-less block = %q, want no empty rule", got)
 	}
 }

@@ -2935,8 +2935,8 @@ func TestFatalLineEscapedBranchesOneGolemPrefix(t *testing.T) {
 		err  error
 		want string
 	}{
-		{fmt.Errorf("golem: /compact: %w", questionNotShown(errors.New("broken pipe"))),
-			"golem: the question could not be shown, so no answer was accepted\n"},
+		{fmt.Errorf("golem: %w", &commandConsentError{command: "/compact", err: questionNotShown(errors.New("broken pipe"))}),
+			"golem: /compact: the question could not be shown, so no answer was accepted\n"},
 		{fmt.Errorf("golem: %w", denied), "golem: destination provider oc not admitted for agent\n"},
 	} {
 		if got := fatalLine(tc.err, repairFacts{}, consoleStyle{false, 80}); got != tc.want {

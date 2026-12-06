@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -39,11 +40,14 @@ type failureView struct {
 	vouched   bool     // main came from the admission family or golem's own types
 }
 
-// describeFailure reads err in spec §6.1's order: a protected run, the
-// admission family, golem's own facts, cancellation, chain exhaustion, a
-// refused redirect, sentinels and config diagnostics, remote outcomes, then
-// errno words. Only the first match is the main fact; lifecycle facts follow
-// it wherever they sit in the tree. err itself is never changed.
+// describeFailure reads err in this order: a protected run (the fixed text
+// alone, whatever rides beside it), the admission family, golem's own facts,
+// cancellation, chain exhaustion, a refused redirect, sentinels and config
+// diagnostics, remote outcomes, then errno words. Only the first match is the
+// main fact, and it is never found inside a lifecycle failure: a restore,
+// close or discard failure's cause is not the failure being reported.
+// Lifecycle facts follow the main fact wherever they sit in the tree. err
+// itself is never changed.
 func describeFailure(err error) failureView {
 	if err == nil {
 		return failureView{}
@@ -52,15 +56,19 @@ func describeFailure(err error) failureView {
 		return failureView{protected: runFailureMessage("", err)}
 	}
 	v := failureView{lifecycle: lifecycleFacts(err)}
-	facts := admissionFacts(err)
+	rest, _ := withoutLifecycle(err)
+	if rest == nil {
+		return v // lifecycle failures alone: no main fact
+	}
+	facts := admissionFacts(rest)
 	if len(facts) == 0 {
-		facts = firstHumanFacts(err)
+		facts = firstHumanFacts(rest)
 	}
 	if len(facts) > 0 {
 		v.main, v.vouched = strings.Join(facts, "; "), true
 		return v
 	}
-	v.main = causeFact(err)
+	v.main = causeFact(rest)
 	return v
 }
 
@@ -191,6 +199,7 @@ func admissionFacts(err error) []string {
 // lifecycleFacts are the sentences of the failures joined beside a main one,
 // wherever they sit: a typed-ahead discard (run's last step), a line-source
 // close (withLineSource) and a recipe model restore (runOnceWithRecipeHint).
+// A bare errModelRestoreFailed counts as a restore failure too.
 func lifecycleFacts(err error) []string {
 	var facts []string
 	if discard := (*typeaheadDiscardError)(nil); errors.As(err, &discard) {
@@ -205,11 +214,13 @@ func lifecycleFacts(err error) []string {
 	return facts
 }
 
-// causeFact is steps 4-9 of describeFailure: the one safe cause golem can
-// name for err, or "" when it has none. Cancellation comes first: net/http
-// wraps a cancelled request in *url.Error, which classifyLookup would call
-// "no response". Sentinels and config diagnostics come before remote
-// classification, so a refusal carried inside *url.Error keeps its sentence.
+// causeFact is the one safe cause golem can name for err, or "" when it has
+// none: cancellation, chain exhaustion, a refused redirect, sentinels and
+// config diagnostics, remote outcomes, then errno words, the first that
+// matches. Cancellation comes first: net/http wraps a cancelled request in
+// *url.Error, which classifyLookup would call "no response". Sentinels and
+// config diagnostics come before remote classification, so a refusal carried
+// inside *url.Error keeps its sentence.
 func causeFact(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "interrupted"
@@ -241,9 +252,9 @@ func causeFact(err error) string {
 	return errnoCause(err)
 }
 
-// sentinelSentences maps the sentinels spec §6.3 names to golem's fixed
-// sentences, in match order. A content refusal reads the protected text
-// runFailureMessage gives it, wherever it is matched.
+// sentinelSentences maps the sentinels golem matches by identity, never by
+// text, to its fixed sentences, in match order. A content refusal reads the
+// protected text runFailureMessage gives it, wherever it is matched.
 var sentinelSentences = []struct {
 	err  error
 	text string
@@ -265,6 +276,7 @@ var sentinelSentences = []struct {
 	{agenttools.ErrSandboxPolicy, "the sandbox policy is unavailable"},
 	{errInterruptedUndoPending, "an interrupted undo exists; run /undo to resume it before new work"},
 	{errCheckpointLeaseHeld, "another golem process holds this workspace's checkpoint store"},
+	{errCheckpointQuota, "the checkpoint prior-content quota is full, so the write was refused"},
 	{memory.ErrNotFound, "no memory matches that id"},
 	{memory.ErrAmbiguous, "the id prefix matches more than one memory"},
 	{memory.ErrBadScope, "the memory scope is not valid"},
@@ -293,7 +305,8 @@ func sentinelText(err error) (string, bool) {
 }
 
 // blockedText names a block's hook and the interceptor and rule of its first
-// finding at the highest verdict, the one its Error() names, each cleaned.
+// finding at the highest verdict, the one its Error() names, each cleaned. A
+// finding with no rule names its interceptor alone.
 func blockedText(b *agent.BlockedError) string {
 	var top *agent.Finding
 	for i := range b.Findings {
@@ -304,7 +317,11 @@ func blockedText(b *agent.BlockedError) string {
 	if top == nil || top.Interceptor == "" {
 		return b.Hook.String() + " blocked by an interceptor"
 	}
-	return b.Hook.String() + " blocked by interceptor " + displayField(top.Interceptor) + " (" + displayField(top.Rule) + ")"
+	text := b.Hook.String() + " blocked by interceptor " + displayField(top.Interceptor)
+	if top.Rule != "" {
+		text += " (" + displayField(top.Rule) + ")"
+	}
+	return text
 }
 
 // admissionDeniedError is a noninteractive destination refusal: the denial
@@ -351,3 +368,108 @@ type lineSourceCloseError struct{ cause error }
 func (e *lineSourceCloseError) Error() string { return e.cause.Error() }
 
 func (e *lineSourceCloseError) Unwrap() error { return e.cause }
+
+// modelRestoreError is a recipe's model that could not be restored after its
+// goal, joined beside the turn's own error. Its Error() is the two lines
+// errors.Join gave errModelRestoreFailed and the cause before it was typed,
+// and it unwraps to both; its sentence is a lifecycle fact.
+type modelRestoreError struct{ cause error }
+
+func (e *modelRestoreError) Error() string {
+	return errModelRestoreFailed.Error() + "\n" + e.cause.Error()
+}
+
+func (e *modelRestoreError) Unwrap() []error { return []error{errModelRestoreFailed, e.cause} }
+
+// commandConsentError is a slash command's question that could not be shown,
+// which ends the REPL: main's line names the command. Its Error() and chain
+// are the consent error's own.
+type commandConsentError struct {
+	command string // golem's literal, e.g. "/compact"
+	err     error
+}
+
+func (e *commandConsentError) Error() string { return e.err.Error() }
+
+func (e *commandConsentError) Unwrap() error { return e.err }
+
+// isLifecycle reports a failure golem joins beside the one it reports.
+func isLifecycle(err error) bool {
+	switch err.(type) {
+	case *typeaheadDiscardError, *lineSourceCloseError, *modelRestoreError:
+		return true
+	}
+	return false
+}
+
+// withoutLifecycle is err with every lifecycle failure's subtree cut out, for
+// the main-fact search, and whether anything was cut. It is nil when nothing
+// else is left. A node above a cut keeps its own identity for errors.Is and
+// errors.As; only its children change.
+func withoutLifecycle(err error) (error, bool) {
+	if isLifecycle(err) {
+		return nil, true
+	}
+	var kids []error
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		kids = u.Unwrap()
+	case interface{ Unwrap() error }:
+		kids = []error{u.Unwrap()}
+	}
+	cut := false
+	kept := make([]error, 0, len(kids))
+	for _, kid := range kids {
+		rest, c := withoutLifecycle(kid)
+		cut = cut || c
+		if rest != nil {
+			kept = append(kept, rest)
+		}
+	}
+	if !cut {
+		return err, false
+	}
+	if _, joined := err.(interface{ Unwrap() []error }); joined && len(kept) == 0 {
+		return nil, true // a join of lifecycle failures alone
+	}
+	return &prunedError{node: err, kids: kept}, true
+}
+
+// prunedError stands in for node with its lifecycle subtrees cut: errors.Is
+// and errors.As match node itself, as they would have, then only the kept
+// children. Its human facts are node's.
+type prunedError struct {
+	node error
+	kids []error
+}
+
+func (p *prunedError) Error() string { return p.node.Error() }
+
+func (p *prunedError) Unwrap() []error { return p.kids }
+
+func (p *prunedError) Is(target error) bool {
+	if target != nil && reflect.TypeOf(target).Comparable() && p.node == target {
+		return true
+	}
+	is, ok := p.node.(interface{ Is(error) bool })
+	return ok && is.Is(target)
+}
+
+func (p *prunedError) As(target any) bool {
+	if as, ok := p.node.(interface{ As(any) bool }); ok && as.As(target) {
+		return true
+	}
+	dst := reflect.ValueOf(target).Elem()
+	if !reflect.TypeOf(p.node).AssignableTo(dst.Type()) {
+		return false
+	}
+	dst.Set(reflect.ValueOf(p.node))
+	return true
+}
+
+func (p *prunedError) humanFacts() []string {
+	if f, ok := p.node.(humanFacter); ok {
+		return f.humanFacts()
+	}
+	return nil
+}

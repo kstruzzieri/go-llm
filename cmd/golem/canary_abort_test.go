@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -449,4 +450,52 @@ func TestMachineGenericPostRunErrorRetainsTerminalResult(t *testing.T) {
 			t.Errorf("generic post-run %s result = %s, want %s", tc.terminal, raw, tc.want)
 		}
 	}
+}
+
+// TestProtectedSealHumanLines: a turn whose only failure is a seal carrying a
+// canary abort prints today's lines with the protected text alone, in the
+// REPL and under -p; the seal's other words reach neither stream, and the
+// machine result keeps its bytes.
+func TestProtectedSealHumanLines(t *testing.T) {
+	const protected = "error: run aborted: canary detected outside system instructions"
+	newSealSession := func(t *testing.T) *replSession {
+		trip := &agent.BlockedError{Findings: []agent.Finding{{Interceptor: "canary", Verdict: agent.VerdictAbort, Detail: hostileText}}}
+		var journal *checkpointJournal
+		caller := secretPartialCaller{content: "ordinary answer", before: func() {
+			journal.mu.Lock()
+			journal.fatal = errors.Join(errors.New(hostileText), trip)
+			journal.mu.Unlock()
+		}}
+		sess, j := newCheckpointWriteSession(t, caller, t.TempDir())
+		journal = j
+		sess.canary = testCanaryBinding(t)
+		return sess
+	}
+	t.Run("repl", func(t *testing.T) {
+		var out strings.Builder
+		if _, err := runOnce(t.Context(), &out, nil, newSealSession(t), "ordinary goal", nil); !canaryAborted(err) {
+			t.Fatalf("runOnce = %v, want the canary abort", err)
+		}
+		assertNoHostile(t, out.String())
+		if got := outcomeLines(out.String()); !slices.Equal(got, []string{protected}) {
+			t.Errorf("lines = %q, want %q\nout:\n%s", got, protected, out.String())
+		}
+	})
+	t.Run("-p", func(t *testing.T) {
+		sess := newSealSession(t)
+		var stdout, stderr strings.Builder
+		sess.machine = newMachineWriter(&stdout, outputJSON)
+		if err := runOneShot(t.Context(), &stdout, &stderr, nil, sess, "ordinary goal"); !errors.Is(err, errOneShotFailed) {
+			t.Fatalf("runOneShot = %v, want a failed one-shot", err)
+		}
+		assertNoHostile(t, stderr.String())
+		assertNoHostile(t, stdout.String())
+		if got := outcomeLines(stderr.String()); !slices.Equal(got, []string{protected}) {
+			t.Errorf("lines = %q, want %q\nstderr:\n%s", got, protected, stderr.String())
+		}
+		const record = `{"schema":"golem.result.v1","status":"error","answer":null,"stopReason":null,"model":null,"error":{"code":"internal","message":"run aborted: canary detected outside system instructions"},"grounding":null}` + "\n"
+		if stdout.String() != record {
+			t.Errorf("stdout =\n%q\nwant\n%q", stdout.String(), record)
+		}
+	})
 }

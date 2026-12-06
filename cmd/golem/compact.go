@@ -38,7 +38,7 @@ func handleCompact(ctx context.Context, out io.Writer, sess *replSession, fields
 	}
 	if err != nil {
 		if errors.Is(err, errConsentNotShown) {
-			sess.consentNotShown = err // runREPL ends the session
+			sess.consentNotShown = &commandConsentError{command: "/compact", err: err} // runREPL ends the session
 		}
 		switch {
 		case errors.Is(err, golemruntime.ErrCompressionUnavailable):
