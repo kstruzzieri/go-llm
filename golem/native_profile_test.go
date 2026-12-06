@@ -575,8 +575,8 @@ func TestNativeVerifierPinnedForWholeTurn(t *testing.T) {
 func TestNativePermissionsCopy(t *testing.T) {
 	stubValidateSandbox(t)
 	const (
-		seatbeltProfile = "deny-default profile with reviewed system reads, allowed workspace and private temp"
-		seatbeltRoots   = "deny-default profile with reviewed system reads, declared read-only roots, allowed workspace and private temp"
+		seatbeltProfile = "deny-default profile with reviewed system reads, the approved program's linked libraries, allowed workspace and private temp"
+		seatbeltRoots   = "deny-default profile with reviewed system reads, declared read-only roots, the approved program's linked libraries, allowed workspace and private temp"
 		noQuota         = "no memory/CPU quota"
 		netAllowed      = "networking explicitly allowed by policy; filesystem limits remain"
 		bwrapMounts     = "reviewed read-only system mounts, workspace/snapshot and private temp"

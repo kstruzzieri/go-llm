@@ -448,8 +448,17 @@ func (sess *replSession) sandboxNoticeContext(ctx context.Context) context.Conte
 		return ctx
 	}
 	return tools.WithSandboxNotice(ctx, func(note string) {
-		notify("note: " + promptfence.FlattenLine(sanitizeApprovalPreview(note)))
+		notify(sandboxNoticeLine(note))
 	})
+}
+
+// sandboxNoticeLine formats one sandbox notice for the session display. The
+// blocked-load note matches exactly and is replaced by Golem's flag advice.
+func sandboxNoticeLine(note string) string {
+	if note == tools.SeatbeltLoadBlockedNote {
+		return "note: a command's error output carries the marker dyld prints when the sandbox blocks a library load; if you confirm which toolchain folder it needs and trust its contents, restart golem with -sandbox-read-root DIR to let commands read and run files there"
+	}
+	return "note: " + promptfence.FlattenLine(sanitizeApprovalPreview(note))
 }
 
 // runOnce runs a single agent turn, rendering all progress and errors to out.
