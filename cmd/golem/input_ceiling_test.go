@@ -69,6 +69,15 @@ func (r inputCeilingTestRegistry) ExplainToolCall(_ context.Context, key provide
 	return r.explanations[key], nil
 }
 
+func testInputCeiling(t *testing.T, reg capChecker, chain []string, useCase string, explicit, outputReserve int, canResolveToolCall bool) inputCeilingResolution {
+	t.Helper()
+	res, err := resolveInputCeiling(t.Context(), reg, chain, useCase, explicit, outputReserve, canResolveToolCall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
 func TestResolveInputCeiling(t *testing.T) {
 	key := func(model string) provider.ModelKey { return provider.ModelKey{Provider: "test", Model: model} }
 	profile := func(model string, window int) *provider.ModelProfile {
@@ -299,7 +308,7 @@ func TestResolveInputCeiling(t *testing.T) {
 			// "agent" throughout: every expectation in this table is the
 			// pre-#476 value, so an unchanged result here is the proof that
 			// parameterizing the use case did not move ordinary execution.
-			got := resolveInputCeiling(context.Background(), tt.reg, tt.chain, "agent", tt.explicit, tt.outputReserve, tt.resolveTool)
+			got := testInputCeiling(t, tt.reg, tt.chain, "agent", tt.explicit, tt.outputReserve, tt.resolveTool)
 			if got.ceiling != tt.want || got.source != tt.wantSource {
 				t.Fatalf("resolveInputCeiling() = %+v, want ceiling=%d source=%q", got, tt.want, tt.wantSource)
 			}
@@ -312,8 +321,8 @@ func TestResolveInputCeilingRecomputesForChangedChain(t *testing.T) {
 		{Provider: "test", Model: "first"}:  {ContextWindow: 32_768, Caps: agent.ModelCallCapabilities(true)},
 		{Provider: "test", Model: "second"}: {ContextWindow: 131_072, Caps: agent.ModelCallCapabilities(true)},
 	}}
-	first := resolveInputCeiling(context.Background(), reg, []string{"test/first"}, "agent", 0, 0, false)
-	second := resolveInputCeiling(context.Background(), reg, []string{"test/second"}, "agent", 0, 0, false)
+	first := testInputCeiling(t, reg, []string{"test/first"}, "agent", 0, 0, false)
+	second := testInputCeiling(t, reg, []string{"test/second"}, "agent", 0, 0, false)
 	if first.ceiling != 30_720 || second.ceiling != 129_024 {
 		t.Fatalf("changed chain ceilings = %d then %d, want 30720 then 129024", first.ceiling, second.ceiling)
 	}
@@ -340,11 +349,11 @@ func TestResolveInputCeiling_HonorsTheCallersUseCase(t *testing.T) {
 
 	t.Run("zero reserve: both window and implicit reserve follow the use case", func(t *testing.T) {
 		// agent: full 100000 window, minus the implicit 2048 chat-default reserve.
-		if got := resolveInputCeiling(context.Background(), reg, chain, "agent", 0, 0, false); got.ceiling != 97_952 {
+		if got := testInputCeiling(t, reg, chain, "agent", 0, 0, false); got.ceiling != 97_952 {
 			t.Errorf("agent ceiling = %d, want 97952 (100000 - 2048)", got.ceiling)
 		}
 		// reasoning: quality ceiling 32768, minus its own 4096 reserve.
-		if got := resolveInputCeiling(context.Background(), reg, chain, "reasoning", 0, 0, false); got.ceiling != 28_672 {
+		if got := testInputCeiling(t, reg, chain, "reasoning", 0, 0, false); got.ceiling != 28_672 {
 			t.Errorf("reasoning ceiling = %d, want 28672 (32768 - 4096)", got.ceiling)
 		}
 	})
@@ -352,10 +361,10 @@ func TestResolveInputCeiling_HonorsTheCallersUseCase(t *testing.T) {
 	t.Run("nonzero reserve isolates the window from the reserve", func(t *testing.T) {
 		// An explicit reserve is subtracted by turnBudget, not here, so the
 		// only remaining use-case input is EffectiveContextWindow.
-		if got := resolveInputCeiling(context.Background(), reg, chain, "agent", 0, 8_000, false); got.ceiling != 100_000 {
+		if got := testInputCeiling(t, reg, chain, "agent", 0, 8_000, false); got.ceiling != 100_000 {
 			t.Errorf("agent ceiling = %d, want the full 100000 window", got.ceiling)
 		}
-		if got := resolveInputCeiling(context.Background(), reg, chain, "reasoning", 0, 8_000, false); got.ceiling != 32_768 {
+		if got := testInputCeiling(t, reg, chain, "reasoning", 0, 8_000, false); got.ceiling != 32_768 {
 			t.Errorf("reasoning ceiling = %d, want the 32768 quality ceiling", got.ceiling)
 		}
 	})
@@ -373,10 +382,10 @@ func TestResolveInputCeiling_HonorsTheCallersUseCase(t *testing.T) {
 			},
 		}}
 		tightChain := []string{"test/tiny"}
-		if got := resolveInputCeiling(context.Background(), tight, tightChain, "agent", 0, 0, false); got.ceiling != 952 {
+		if got := testInputCeiling(t, tight, tightChain, "agent", 0, 0, false); got.ceiling != 952 {
 			t.Errorf("agent ceiling = %d, want 952 (3000 - 2048)", got.ceiling)
 		}
-		got := resolveInputCeiling(context.Background(), tight, tightChain, "reasoning", 0, 0, false)
+		got := testInputCeiling(t, tight, tightChain, "reasoning", 0, 0, false)
 		if got.ceiling != agent.DefaultInputCeiling || got.source != inputCeilingSafeFallback {
 			t.Errorf("reasoning resolution = %+v, want the safe fallback (%d): 3000 <= 4096 is never admittable",
 				got, agent.DefaultInputCeiling)
@@ -417,7 +426,7 @@ func TestInputCeiling_ProviderNoIsIneligible(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reg := inputCeilingTestRegistry{profiles: profiles, explanations: map[provider.ModelKey]provider.ToolCallExplanation{key("small"): tt.exp}}
-			got := resolveInputCeiling(t.Context(), reg, []string{"test/small", "test/large"}, "agent", 0, 0, true)
+			got := testInputCeiling(t, reg, []string{"test/small", "test/large"}, "agent", 0, 0, true)
 			if got.ceiling != tt.want {
 				t.Fatalf("ceiling = %d; want %d", got.ceiling, tt.want)
 			}
@@ -515,14 +524,14 @@ func TestResolveInputCeiling_NotFoundEntryDoesNotSetCeiling(t *testing.T) {
 		// No chain was configured, so there is no entry to fix, and the
 		// recommendation can hold any number of models without a window.
 		rec := inputCeilingTestRegistry{recommended: []*provider.ModelProfile{reg.profiles[key("big")], reg.profiles[key("nowin")]}}
-		got := resolveInputCeiling(context.Background(), rec, nil, "agent", 0, 0, false)
+		got := testInputCeiling(t, rec, nil, "agent", 0, 0, false)
 		if want := (inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackRecommend}); !reflect.DeepEqual(got, want) {
 			t.Errorf("resolveInputCeiling() = %+v, want %+v", got, want)
 		}
 	})
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := resolveInputCeiling(context.Background(), reg, tt.chain, "agent", 0, 0, false)
+			got := testInputCeiling(t, reg, tt.chain, "agent", 0, 0, false)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("resolveInputCeiling() = %+v, want %+v", got, tt.want)
 			}
@@ -540,7 +549,7 @@ func TestResolveInputCeiling_RealRegistrySkipsModelTheProviderDoesNotList(t *tes
 	_, models := newListedRegistry(t, provider.ModelInfo{
 		Name: "big", ContextWindow: 256_000, Capabilities: []string{"completion", "tools"},
 	})
-	got := resolveInputCeiling(context.Background(), models, []string{"yarn/big", "yarn/gone"}, "agent", 0, 0, false)
+	got := testInputCeiling(t, models, []string{"yarn/big", "yarn/gone"}, "agent", 0, 0, false)
 	want := inputCeilingResolution{ceiling: 256_000 - 2_048, source: inputCeilingChainMinimum}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("resolveInputCeiling() = %+v, want %+v", got, want)
@@ -585,7 +594,7 @@ func TestInputCeilingFallbackReason(t *testing.T) {
 			inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackReserve, explicitReserve: true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := resolveInputCeiling(context.Background(), tt.reg, tt.chain, "agent", 0, tt.reserve, false)
+			got := testInputCeiling(t, tt.reg, tt.chain, "agent", 0, tt.reserve, false)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("resolveInputCeiling() = %+v, want %+v", got, tt.want)
 			}

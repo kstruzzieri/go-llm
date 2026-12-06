@@ -74,7 +74,7 @@ func TestResolveInputCeiling_QualityCtxCeilingFromCatalog(t *testing.T) {
 	_, models := newQwen35YaRNRegistry(t)
 	chain := []string{"yarn/qwen3.5:9b"}
 	for useCase, want := range map[string]int{"chat": 260096, "planning": 260096, "agent": 1007952} {
-		got := resolveInputCeiling(context.Background(), models, chain, useCase, 0, 0, false)
+		got := testInputCeiling(t, models, chain, useCase, 0, 0, false)
 		if got.ceiling != want || got.source != inputCeilingChainMinimum {
 			t.Errorf("%s: ceiling=%d source=%q, want %d %q", useCase, got.ceiling, got.source, want, inputCeilingChainMinimum)
 		}
@@ -108,7 +108,7 @@ func TestResolveInputCeiling_ConfigCeilingWithUnknownWindow(t *testing.T) {
 		{"planning", 4096, inputCeilingChainMinimum},
 		{"agent", 8192, inputCeilingSafeFallback},
 	} {
-		got := resolveInputCeiling(context.Background(), models, chain, tt.useCase, 0, 0, false)
+		got := testInputCeiling(t, models, chain, tt.useCase, 0, 0, false)
 		if got.ceiling != tt.ceiling || got.source != tt.source {
 			t.Errorf("%s: ceiling=%d source=%q, want %d %q", tt.useCase, got.ceiling, got.source, tt.ceiling, tt.source)
 		}

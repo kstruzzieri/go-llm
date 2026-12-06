@@ -5,6 +5,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -34,7 +35,7 @@ func handleStatus(out io.Writer, sess *replSession) {
 	rows[0].value = workspaceParts(sess.root, v.sessionState+" at startup")
 	_ = spacer.writeBlock(out, renderGolemSection(style, rows)+"\n")
 	sel := sess.selection
-	_ = spacer.writeBlock(out, renderDetails(style, statusDetails(sess, v), chainLines(sel, sel.checkOutcomes, v.dispatch, "at last check"))+"\n")
+	_ = spacer.writeBlock(out, renderDetails(style, statusDetails(sess, v), chainLines(sel, sel.checkOutcomes, v.dispatch, "at last check", time.Now()))+"\n")
 	if sess.destAdmission != nil {
 		var current []provider.DestinationEdge
 		if sel.effective != nil {

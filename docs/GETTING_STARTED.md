@@ -308,10 +308,9 @@ the config elsewhere. Literal keys and the user config are unchanged.
   either, so its key cannot reach another local port: only its configured URL
   is probed, and if that does not serve the model, `-v` shows
   `openai-compat discovery: port scan skipped for <key> (it has an api_key)`
-  among the startup details (`golem models` prints
-  `warning: openai-compat backend discovery skipped: provider "<key>" has an
-  api_key; pass -base-url to use another port`). Keyless providers still find
-  a moved local backend.
+  among the startup details, and `golem models` prints the same line. Pass
+  `-base-url` to use another port. Keyless providers still find a moved local
+  backend.
 - `-no-cap-probe` — turns off automatic tool-capability checks. For a model
   with no declared or catalog-known `tool_call` capability and no stored
   answer, golem sends the streamed `chat-stream-tools` check: up to two real
@@ -324,7 +323,9 @@ the config elsewhere. Literal keys and the user config are unchanged.
   minutes for the `check_failed` attempt a check leaves when it sent a request
   and then failed with a server error, its own timeout, or a broken or
   oversized reply; a 4xx leaves none); answers in the old `capability_probes`
-  table no longer count. With `-no-cap-probe`, routing
+  table no longer count. The startup view, `-v` and `/status` name the reason
+  an inconclusive attempt recorded and when its cooldown ends (see
+  [Capability checks](golem.md#capability-checks)). With `-no-cap-probe`, routing
   also ignores stored answers. Declaring `capabilities` explicitly (as in the
   example above) makes the check unnecessary: an explicit declaration is
   authoritative and no check is sent.

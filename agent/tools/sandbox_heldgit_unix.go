@@ -73,6 +73,9 @@ type heldItem struct {
 // HEAD, so its new items are held on their own, before the item above. Its
 // walks cost the entries times their depth (pathTree). An unknown baseline
 // excludes the affected entry and reports its path and reason to unchecked.
+// A root name either walk could not classify (adminUnknown) excludes only the
+// root's administrative slot, reported once; an entry only the other walk's
+// classification of the root recognized is compared by identity alone.
 func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, unchecked func(string, string)) []heldItem {
 	if ctx.Err() != nil {
 		return nil
@@ -102,6 +105,37 @@ func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, un
 			}
 		}
 	}
+	// A walk that could not classify the root's own name (adminUnknown)
+	// leaves out the root and what that classification alone recognizes:
+	// the metadata, containers and git dirs whose nearest .git is the root
+	// (adminDerived). Everything recognized on its own, a nested .git
+	// included, is compared; one the before-walk saw only through the root's
+	// name keeps its baseline identity whatever the after-walk now calls it.
+	var beforeAdmin, afterAdmin map[string]bool
+	adminRoot := ""
+	if before.adminUnknown != "" || after.adminUnknown != "" {
+		adminRoot = filepath.Clean(after.root)
+		beforeAdmin, afterAdmin = adminDerived(before, beforeKinds), adminDerived(after, afterKinds)
+		if before.adminUnknown != "" && after.adminUnknown == "" && unchecked != nil {
+			unchecked(after.root, before.adminUnknown) // the after-walk reports its own
+		}
+		// A path that is also a repository layout on its own drops only the
+		// uncertain role and is compared as that layout.
+		for _, w := range []struct {
+			l     sandboxGitLayout
+			admin map[string]bool
+			kinds map[string]heldKind
+		}{{before, beforeAdmin, beforeKinds}, {after, afterAdmin, afterKinds}} {
+			for _, p := range slices.Concat(w.l.repoLayouts, w.l.innerLayouts) {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if w.admin[p] {
+					w.admin[p], w.kinds[p] = false, heldRepoLayout
+				}
+			}
+		}
+	}
 	// An unknown slot also prevents a comparison of anything it encloses.
 	reportUnknown := func(p string) bool {
 		if len(unknown) == 0 {
@@ -119,6 +153,7 @@ func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, un
 		return why != ""
 	}
 	dotGit := tree.marks(after.dotGitDirs)
+	adminSlot := func(p string) bool { return adminRoot != "" && (p == adminRoot || afterAdmin[p]) }
 	// hostSide reports a baseline metadata entry, container or git dir at p
 	// (that kind both before and after) with a new identity, whose nearest
 	// .git is still at its path with its baseline identity. The sandbox mounts
@@ -161,6 +196,9 @@ func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, un
 			return nil
 		}
 		known[id] = true
+		if beforeAdmin[p] {
+			continue // the after-walk could not see that slot: never a move
+		}
 		if now, ok := after.ids[p]; !ok || now != id || beforeKinds[p] != afterKinds[p] {
 			allow[idKind{id, beforeKinds[p]}]++
 		}
@@ -179,11 +217,13 @@ func compareGitMachinery(ctx context.Context, before, after sandboxGitLayout, un
 			return nil
 		}
 		id, k := after.ids[p], afterKinds[p]
-		if reportUnknown(p) {
+		if adminSlot(p) || reportUnknown(p) {
 			continue
 		}
 		was, existed := before.ids[p]
 		switch {
+		case beforeAdmin[p] && existed && was == id:
+			// unchanged at its path; only the root's classification differs
 		case !known[id]:
 			fresh[p] = !hostSide(p)
 		case existed && was == id && beforeKinds[p] == k:
@@ -339,4 +379,31 @@ func entryKinds(ctx context.Context, l sandboxGitLayout) map[string]heldKind {
 		}
 	}
 	return kinds
+}
+
+// adminDerived marks what only l's classification of its root as a Git
+// directory recognizes: the metadata entries, containers and git dirs (by
+// kinds) whose nearest .git is the root. A walk that did not classify the
+// root that way marks nothing.
+func adminDerived(l sandboxGitLayout, kinds map[string]heldKind) map[string]bool {
+	root := filepath.Clean(l.root)
+	if !slices.Contains(l.dotGitDirs, root) {
+		return nil
+	}
+	dots := make(map[string]bool, len(l.dotGitDirs))
+	for _, d := range l.dotGitDirs {
+		dots[d] = true
+	}
+	out := make(map[string]bool)
+	for p, k := range kinds {
+		if k != heldGitMetadata && k != heldGitContainer && k != kindGitDir {
+			continue
+		}
+		d := filepath.Dir(p)
+		for !dots[d] && d != root && d != filepath.Dir(d) {
+			d = filepath.Dir(d)
+		}
+		out[p] = d == root
+	}
+	return out
 }

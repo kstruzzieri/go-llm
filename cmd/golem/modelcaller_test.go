@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -417,6 +418,11 @@ func TestGolemPreflight_ServerErrorFirstEntryThenNextRunChecksSecond(t *testing.
 	if entry := flat(attentionOf(stderr)); !strings.Contains(entry, "1 lc/a (primary) is not confirmed to call tools") ||
 		!strings.Contains(entry, "or have golem test it: golem models -probe-all") {
 		t.Fatalf("no entry for lc/a names golem models -probe-all\nstderr:\n%s", stderr)
+	}
+	// The entry names the stored check_failed attempt and its 5-minute cooldown.
+	reason := regexp.MustCompile(`The tool-call check was inconclusive: the check request failed before it settled anything\. Its cooldown expires at (?:[A-Z][a-z]{2} \d{1,2} )?\d{2}:\d{2}\.`)
+	if !reason.MatchString(flat(attentionOf(stderr))) {
+		t.Fatalf("the entry for lc/a lacks its stored reason and cooldown\nstderr:\n%s", stderr)
 	}
 }
 

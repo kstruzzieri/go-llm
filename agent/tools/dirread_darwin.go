@@ -74,7 +74,13 @@ var sysDir = dirSys{
 // succeeded; before that, a refused duplicate is closed once.
 func (s dirSys) read(f *os.File, emit func(name string, typ uint8)) error {
 	defer runtime.KeepAlive(f)
-	fd, err := s.dup(int(f.Fd()))
+	return s.readFD(int(f.Fd()), emit)
+}
+
+// readFD is read on the directory descriptor held, which the caller keeps
+// open and closes.
+func (s dirSys) readFD(held int, emit func(name string, typ uint8)) error {
+	fd, err := s.dup(held)
 	if err != nil {
 		return err
 	}
@@ -110,8 +116,9 @@ func (s dirSys) read(f *os.File, emit func(name string, typ uint8)) error {
 			return errBadDirent
 		}
 		name := string(unsafe.Slice((*byte)(unsafe.Pointer(&entry.Name[0])), entry.Namlen))
-		// No name the kernel's own listing can hold: fail closed, as the Linux parser does.
-		if name == "" || strings.IndexByte(name, 0) >= 0 {
+		// No name the kernel's own listing can hold (empty, a NUL, a
+		// separator): fail closed, as the Linux parser does.
+		if name == "" || strings.ContainsAny(name, "\x00/") {
 			return errBadDirent
 		}
 		if name == "." || name == ".." {
