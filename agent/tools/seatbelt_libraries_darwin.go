@@ -20,6 +20,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -43,13 +44,28 @@ const (
 	seatbeltLibraryMaxCommandBytes = 16 << 20
 )
 
+// seatbeltLibraryMaxPath caps a spelling the walk resolves and a link
+// target it follows: darwin's MAXPATHLEN, past which dyld cannot open a
+// path either. A longer one refuses that candidate only.
+const seatbeltLibraryMaxPath = unix.PathMax
+
+// errSeatbeltLibraryChanged ends a walk that saw one spelling resolve two
+// ways, or a library it had checked look different when reached again:
+// nothing it found can be trusted, since only one observation could be
+// checked again. Internal: never shown.
+var errSeatbeltLibraryChanged = errors.New("tools: seatbelt library walk saw the filesystem change")
+
 // seatbeltLibraryOpenFlags open an image read only, without blocking on a
 // FIFO or device that took the name after the walk looked, without passing
 // the descriptor to a child, and refusing a link in any component.
 const seatbeltLibraryOpenFlags = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC | workspaceNoFollowAny
 
-// seatbeltLibraryOpen opens an image; a test seam.
-var seatbeltLibraryOpen = unix.Open
+// seatbeltLibraryOpen opens an image and seatbeltLibraryClose closes it;
+// test seams.
+var (
+	seatbeltLibraryOpen  = unix.Open
+	seatbeltLibraryClose = (*os.File).Close
+)
 
 // seatbeltDataVolume is the data-volume root: no route goes through it, by
 // any spelling, so the alias never reaches a file.
@@ -72,10 +88,14 @@ type seatbeltLibraryScope struct {
 	getenv               func(string) string
 }
 
-// seatbeltLibraryStamp is one node as a walk saw it: a directory by its
-// device and inode only (its entries come and go without changing the
-// route), anything else also by link count, size, times and, for a link,
-// its target text.
+// seatbeltLibraryStamp is one node as a walk saw it. A directory carries
+// its identity only: device, inode and, implicitly, its type (its stamp
+// alone has a zero link count). Creating or removing any entry in it
+// changes its link count, size and times without changing which nodes a
+// route through it reaches, and every node the route does reach is stamped
+// itself; a directory replaced by another has a new identity. Anything
+// else also carries its link count, size, times and, for a link, its
+// target text.
 type seatbeltLibraryStamp struct {
 	path            string
 	dev, ino, nlink uint64
@@ -196,8 +216,12 @@ type seatbeltLibraryFound struct {
 // seatbeltLibraryRouteTo walks spelled (seatbeltWalkLinks) with every node
 // checked against b, and ctx alive, before the walk uses it. A missing
 // component returns the walk's error (fs.ErrNotExist); a refusal, any other
-// error or a leaf that is not a regular file returns an error that is not.
+// error, a spelling or link target longer than seatbeltLibraryMaxPath or a
+// leaf that is not a regular file returns an error that is not.
 func seatbeltLibraryRouteTo(ctx context.Context, b seatbeltLibraryBlocked, spelled string) (seatbeltLibraryFound, error) {
+	if len(spelled) > seatbeltLibraryMaxPath {
+		return seatbeltLibraryFound{}, errSeatbeltWalkRefused
+	}
 	var seen []seatbeltWalkNode
 	links, leaf, err := seatbeltWalkLinks(spelled, func(n seatbeltWalkNode) error {
 		if ctx.Err() != nil || b.refuses(n) {
@@ -220,6 +244,9 @@ func seatbeltLibraryRouteTo(ctx context.Context, b seatbeltLibraryBlocked, spell
 		target := ""
 		if n.info.Mode()&os.ModeSymlink != 0 {
 			target = links[j].target
+			if len(target) > seatbeltLibraryMaxPath {
+				return seatbeltLibraryFound{}, errSeatbeltWalkRefused
+			}
 			f.links = append(f.links, n.path)
 			j++
 		}
@@ -270,14 +297,15 @@ type seatbeltLibraryWalk struct {
 	links    []string
 	granted  map[string]bool
 	routes   []seatbeltLibraryRoute
-	routed   map[string]bool
+	routed   map[string]int // a recorded spelling's index in routes
 }
 
 // seatbeltLinkedLibraries walks the approved program's library closure
 // breadth first (spec 8.1) and returns the files and links to grant with
 // the routes that led to them. It never fails: a refusal drops what it
-// refuses, and a work bound or an ended ctx drops everything (the zero
-// value). A program under a reviewed system root is not read at all.
+// refuses, and a work bound, an ended ctx or a change seen during the walk
+// (errSeatbeltLibraryChanged) drops everything (the zero value). A program
+// under a reviewed system root is not read at all.
 func seatbeltLinkedLibraries(ctx context.Context, s seatbeltLibraryScope) seatbeltLibraries {
 	if seatbeltUnderAny(seatbeltDefaultSystemRoots, s.canonExe) || seatbeltUnderAny(s.systemRoots, s.canonExe) {
 		return seatbeltLibraries{}
@@ -289,7 +317,7 @@ func seatbeltLinkedLibraries(ctx context.Context, s seatbeltLibraryScope) seatbe
 	w := &seatbeltLibraryWalk{
 		ctx: ctx, s: s, blocked: blocked, arch: hostMachOArch(), budget: seatbeltLibraryMaxCommandBytes,
 		exeDir: filepath.Dir(s.canonExe), queued: map[seatbeltFileKey]bool{},
-		checked: map[string]seatbeltLibraryVerdict{}, granted: map[string]bool{}, routed: map[string]bool{},
+		checked: map[string]seatbeltLibraryVerdict{}, granted: map[string]bool{}, routed: map[string]int{},
 	}
 	if err := w.program(); err != nil {
 		return seatbeltLibraries{}
@@ -326,20 +354,18 @@ func (w *seatbeltLibraryWalk) program() error {
 	return nil
 }
 
-// image expands img's run paths once, into a frame its dependencies
-// inherit, and resolves each of its load names in order.
+// image resolves each of img's load names in order, against the frame its
+// run paths make, checking ctx before each name.
 func (w *seatbeltLibraryWalk) image(img *seatbeltLibraryImage) error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
 	dir := filepath.Dir(img.path)
-	f := &seatbeltRpathFrame{parent: img.frame}
-	for _, r := range img.loads.rpaths {
-		if c, ok := seatbeltExpandLoader(r, dir, w.exeDir); ok {
-			f.own = append(f.own, c)
-		}
-	}
+	f := w.frame(img, dir)
 	for _, name := range img.loads.libraries {
+		if err := w.ctx.Err(); err != nil {
+			return err
+		}
 		if err := w.resolve(img, f, dir, name); err != nil {
 			return err
 		}
@@ -347,23 +373,42 @@ func (w *seatbeltLibraryWalk) image(img *seatbeltLibraryImage) error {
 	return nil
 }
 
-// seatbeltExpandLoader expands a leading @loader_path (against dir) or
-// @executable_path (against exeDir), bare or followed by "/"; an absolute
-// path is itself. Anything else resolves nothing. The result is never
-// cleaned: the walk applies ".." after the links before it.
-func seatbeltExpandLoader(p, dir, exeDir string) (string, bool) {
-	for _, x := range [...]struct{ prefix, dir string }{{"@loader_path", dir}, {"@executable_path", exeDir}} {
-		if rest, ok := strings.CutPrefix(p, x.prefix); ok && (rest == "" || rest[0] == '/') {
-			return x.dir + rest, true
+// frame expands img's run paths once, into the frame its dependencies
+// inherit over its loader's. An image that adds no usable entry shares its
+// loader's frame, so an @rpath search never walks an empty one.
+func (w *seatbeltLibraryWalk) frame(img *seatbeltLibraryImage, dir string) *seatbeltRpathFrame {
+	var own []string
+	for _, r := range img.loads.rpaths {
+		if base, rest, ok := seatbeltExpandLoader(r, dir, w.exeDir); ok {
+			own = append(own, base+rest)
 		}
 	}
-	return p, strings.HasPrefix(p, "/")
+	if len(own) == 0 {
+		return img.frame
+	}
+	return &seatbeltRpathFrame{own: own, parent: img.frame}
+}
+
+// seatbeltExpandLoader splits p into the folder a leading @loader_path
+// (dir) or @executable_path (exeDir), bare or followed by "/", stands for
+// and the rest; an absolute path is "" and itself. Anything else (relative,
+// or another @ token) is not a candidate. The caller joins the two, and
+// never cleans them: the walk applies ".." after the links before it.
+func seatbeltExpandLoader(p, dir, exeDir string) (base, rest string, ok bool) {
+	for _, x := range [...]struct{ prefix, dir string }{{"@loader_path", dir}, {"@executable_path", exeDir}} {
+		if rest, ok := strings.CutPrefix(p, x.prefix); ok && (rest == "" || rest[0] == '/') {
+			return x.dir, rest, true
+		}
+	}
+	return "", p, strings.HasPrefix(p, "/")
 }
 
 // resolve tries name's candidates in order, each charged as an attempt
-// before it is built: @rpath/ walks f's entries, then each parent frame's;
-// any other name is one candidate. It stops at the first found file or at
-// any refusal; only a work bound or an ended context is an error.
+// before it is built or looked up: @rpath/ walks f's entries, then each
+// parent frame's; any other name that is a candidate is one. A name that
+// can make no candidate charges nothing. It stops at the first found file
+// or at any refusal; only a work bound, an ended context or a change seen
+// during the walk is an error.
 func (w *seatbeltLibraryWalk) resolve(img *seatbeltLibraryImage, f *seatbeltRpathFrame, dir, name string) error {
 	if rest, ok := strings.CutPrefix(name, "@rpath/"); ok {
 		for fr := f; fr != nil; fr = fr.parent {
@@ -378,14 +423,15 @@ func (w *seatbeltLibraryWalk) resolve(img *seatbeltLibraryImage, f *seatbeltRpat
 		}
 		return nil
 	}
+	base, rest, ok := seatbeltExpandLoader(name, dir, w.exeDir)
+	if !ok {
+		return nil
+	}
 	if err := w.charge(); err != nil {
 		return err
 	}
-	if c, ok := seatbeltExpandLoader(name, dir, w.exeDir); ok {
-		_, err := w.try(img, f, c)
-		return err
-	}
-	return nil
+	_, err := w.try(img, f, base+rest)
+	return err
 }
 
 func (w *seatbeltLibraryWalk) charge() error {
@@ -427,7 +473,7 @@ func (w *seatbeltLibraryWalk) try(img *seatbeltLibraryImage, f *seatbeltRpathFra
 	if w.systemRoot(found.leaf.path) {
 		if len(links) > 0 {
 			route.leaf = seatbeltStampOf(found.leaf.path, found.leaf.info, "")
-			w.grant(img, route, "", links)
+			return true, w.grant(img, route, "", links)
 		}
 		return true, nil
 	}
@@ -447,10 +493,10 @@ func (w *seatbeltLibraryWalk) try(img *seatbeltLibraryImage, f *seatbeltRpathFra
 		w.queue = append(w.queue, next)
 	}
 	if file != "" || len(links) > 0 {
-		w.grant(img, route, file, links)
 		if next != nil {
 			next.recorded = true
 		}
+		return true, w.grant(img, route, file, links)
 	}
 	return true, nil
 }
@@ -471,12 +517,19 @@ func seatbeltUnderAny(roots []string, p string) bool {
 	return slices.ContainsFunc(roots, func(r string) bool { return pathCovers(r, p) })
 }
 
-// check reads a library file once per resolved path and identity: a
-// regular MH_DYLIB with one name and one install name.
+// check reads a library file once per resolved path: a regular MH_DYLIB
+// with one name and one install name. A file it passed must look the same
+// whenever it is reached again (errSeatbeltLibraryChanged otherwise); a
+// refusal is kept for the same identity, since reusing one never widens.
 func (w *seatbeltLibraryWalk) check(leaf seatbeltWalkNode) (seatbeltLibraryVerdict, error) {
 	k, _ := seatbeltKeyOf(leaf.info)
-	if v, ok := w.checked[leaf.path]; ok && v.key == k {
-		return v, nil
+	if v, ok := w.checked[leaf.path]; ok {
+		switch {
+		case v.ok && seatbeltStampOf(leaf.path, leaf.info, "") != v.leaf:
+			return seatbeltLibraryVerdict{}, errSeatbeltLibraryChanged
+		case v.ok || v.key == k:
+			return v, nil
+		}
 	}
 	loads, stamp, ok, err := w.read(leaf, machoFileDylib)
 	if err != nil {
@@ -487,11 +540,11 @@ func (w *seatbeltLibraryWalk) check(leaf seatbeltWalkNode) (seatbeltLibraryVerdi
 	return v, nil
 }
 
-// read opens the walk's leaf (charged as an image first), requires the
-// descriptor to be a regular file with one name and the leaf's identity,
-// and parses this CPU's plain slice, which must be of file type want. It
-// returns the loads and the descriptor's stamp; ok false refuses the file;
-// only a work bound is an error.
+// read opens the walk's leaf (charged as an image first) and parses it
+// (parse). A descriptor that does not close cleanly refuses the file, and a
+// work bound met while parsing still ends the walk. It returns the loads
+// and the descriptor's stamp; ok false refuses the file; only a work bound
+// is an error.
 func (w *seatbeltLibraryWalk) read(leaf seatbeltWalkNode, want uint32) (machoLoads, seatbeltLibraryStamp, bool, error) {
 	var none seatbeltLibraryStamp
 	if w.images == seatbeltLibraryMaxImages {
@@ -503,7 +556,21 @@ func (w *seatbeltLibraryWalk) read(leaf seatbeltWalkNode, want uint32) (machoLoa
 		return machoLoads{}, none, false, nil
 	}
 	f := os.NewFile(uintptr(fd), "")
-	defer func() { _ = f.Close() }() // read only: nothing to flush
+	loads, stamp, ok, err := w.parse(f, leaf, want)
+	if seatbeltLibraryClose(f) != nil {
+		ok = false
+	}
+	if !ok {
+		return machoLoads{}, none, false, err
+	}
+	return loads, stamp, true, nil
+}
+
+// parse requires the opened f to be a regular file with one name and the
+// leaf's identity, and parses this CPU's plain slice, which must be of file
+// type want, through a section reader over the size f reports.
+func (w *seatbeltLibraryWalk) parse(f *os.File, leaf seatbeltWalkNode, want uint32) (machoLoads, seatbeltLibraryStamp, bool, error) {
+	var none seatbeltLibraryStamp
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(fi, leaf.info) {
 		return machoLoads{}, none, false, nil
@@ -511,7 +578,7 @@ func (w *seatbeltLibraryWalk) read(leaf seatbeltWalkNode, want uint32) (machoLoa
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 1 {
 		return machoLoads{}, none, false, nil
 	}
-	loads, err := readMachOLoads(f, fi.Size(), w.arch, &w.budget)
+	loads, err := readMachOLoads(io.NewSectionReader(f, 0, fi.Size()), fi.Size(), w.arch, &w.budget)
 	if errors.Is(err, errSeatbeltLibraryBudget) {
 		return machoLoads{}, none, false, err
 	}
@@ -524,7 +591,7 @@ func (w *seatbeltLibraryWalk) read(leaf seatbeltWalkNode, want uint32) (machoLoa
 // grant stages a file literal (when file is set) and link literals, and
 // records route and every route that led to it: img's, and its loaders' up
 // to the program.
-func (w *seatbeltLibraryWalk) grant(img *seatbeltLibraryImage, route seatbeltLibraryRoute, file string, links []string) {
+func (w *seatbeltLibraryWalk) grant(img *seatbeltLibraryImage, route seatbeltLibraryRoute, file string, links []string) error {
 	if file != "" && !w.granted[file] {
 		w.granted[file] = true
 		w.files = append(w.files, file)
@@ -535,18 +602,32 @@ func (w *seatbeltLibraryWalk) grant(img *seatbeltLibraryImage, route seatbeltLib
 			w.links = append(w.links, l)
 		}
 	}
-	w.record(route)
+	if err := w.record(route); err != nil {
+		return err
+	}
 	for x := img; x != nil && !x.recorded; x = x.parent {
 		x.recorded = true
-		w.record(x.route)
+		if err := w.record(x.route); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func (w *seatbeltLibraryWalk) record(r seatbeltLibraryRoute) {
-	if !w.routed[r.spelled] {
-		w.routed[r.spelled] = true
-		w.routes = append(w.routes, r)
+// record keeps r, once per spelling. A spelling already kept must have
+// resolved the same way, the same nodes in order and the same leaf, or
+// unchanged would check one route while the result kept what both found
+// (errSeatbeltLibraryChanged).
+func (w *seatbeltLibraryWalk) record(r seatbeltLibraryRoute) error {
+	if i, ok := w.routed[r.spelled]; ok {
+		if !slices.Equal(w.routes[i].nodes, r.nodes) || w.routes[i].leaf != r.leaf {
+			return errSeatbeltLibraryChanged
+		}
+		return nil
 	}
+	w.routed[r.spelled] = len(w.routes)
+	w.routes = append(w.routes, r)
+	return nil
 }
 
 // unchanged rebuilds the blocked set from l's scope (so a retargeted

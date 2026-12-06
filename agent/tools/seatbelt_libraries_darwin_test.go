@@ -746,6 +746,7 @@ type libCase struct {
 	rpaths  []string              // the eligible program's run paths
 	granted []string              // files granted besides the control
 	noOpen  []string              // paths no open may name
+	onOpen  func(string)          // runs at each open, before it happens
 	skip    string                // a fixed reason to skip the row
 }
 
@@ -833,6 +834,11 @@ func TestSeatbeltLibrariesRefusals(t *testing.T) {
 		{"library in the workspace", lib(func(f *libFix, beyond string) string {
 			return f.dylib(f.under(f.ws, "ws", "lib/libws.dylib"), beyond)
 		})},
+		// A refusal row only: the walk refuses the workspace folder before
+		// it can reach a link inside it, so this row cannot isolate the
+		// check on links. TestSeatbeltLibrariesExclusionLeaf's .kube store,
+		// whose target appears after the blocked set was built, is that
+		// check's witness (it fails when links skip allow).
 		{"library reached through a link in the workspace", lib(func(f *libFix, beyond string) string {
 			return f.link(f.under(f.ws, "ws", "libvia.dylib"), f.dylib(f.at("lib/libvia.dylib"), beyond))
 		})},
@@ -930,7 +936,7 @@ func TestSeatbeltLibrariesRefusals(t *testing.T) {
 			return libCase{loads: []string{p}, noOpen: []string{p}}
 		}},
 		{"relative load name", func(f *libFix, _, beyond string) libCase {
-			f.dylib(f.at("lib/librel.dylib"), beyond)
+			f.dylib(f.at("bin/lib/librel.dylib"), beyond) // where the program's folder would put it
 			return libCase{loads: []string{"lib/librel.dylib"}}
 		}},
 		{"@executable_path rpath escaping into the workspace", func(f *libFix, _, beyond string) libCase {
@@ -962,6 +968,26 @@ func TestSeatbeltLibrariesRefusals(t *testing.T) {
 			f.labels[ln] = "tree/lib/l(control byte)nk.dylib"
 			return libCase{loads: []string{ln}, noOpen: []string{l}}
 		}},
+		{"library replaced by another file before its open", func(f *libFix, _, beyond string) libCase {
+			l := f.dylib(f.at("lib/libswap.dylib"), beyond)
+			swapped := false
+			f.t.Cleanup(func() {
+				if !swapped {
+					f.t.Error("the walk never opened the library to replace")
+				}
+			})
+			return libCase{loads: []string{l}, onOpen: func(p string) {
+				if p == l && !swapped {
+					swapped = true
+					libReplaceFile(f.t, l)
+				}
+			}}
+		}},
+		{"library whose descriptor fails to close", func(f *libFix, _, beyond string) libCase {
+			l := f.dylib(f.at("lib/libclose.dylib"), beyond)
+			libFailClose(f.t, l)
+			return libCase{loads: []string{l}}
+		}},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -981,7 +1007,7 @@ func TestSeatbeltLibrariesRefusals(t *testing.T) {
 				return
 			}
 			exe := f.exe(f.at("bin/prog"), c.rpaths, append(c.loads, ctl)...)
-			got, opened := runLibs(t, ctx, f.scope(exe), nil)
+			got, opened := runLibs(t, ctx, f.scope(exe), c.onOpen)
 			f.expect(got, append([]string{ctl}, c.granted...), nil)
 			for _, p := range c.noOpen {
 				if slices.Contains(opened, p) {
@@ -1116,12 +1142,23 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 			}
 		})
 	}
-	for _, over := range []bool{false, true} {
-		name := "load commands totalling 16 MiB"
-		if over {
-			name = "load commands totalling 16 MiB and 8 bytes"
-		}
-		t.Run(name, func(t *testing.T) {
+	// The last image's table, when malformed, claims more bytes than its
+	// commands fill: the reader charges the claim before it looks at the
+	// commands, so one byte over drops everything, and one byte under
+	// refuses that image alone.
+	for _, c := range []struct {
+		name      string
+		over      int  // command bytes in all past 16 MiB
+		malformed bool // the last image's table is malformed
+		failClose bool // and its descriptor fails to close
+	}{
+		{"load commands one byte under 16 MiB, the last table malformed", -1, true, false},
+		{"load commands totalling 16 MiB", 0, false, false},
+		{"load commands one byte over 16 MiB, the last table malformed", 1, true, false},
+		{"load commands one byte over 16 MiB, the last table malformed and its close failing", 1, true, true},
+		{"load commands totalling 16 MiB and 8 bytes", 8, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			f := newLibFix(t)
 			ctl := f.dylib(f.at("lib/libctl.dylib"))
 			var fillers []string
@@ -1129,23 +1166,62 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 				fillers = append(fillers, f.at(fmt.Sprintf("big/b%02d.dylib", i)))
 			}
 			exe := f.exe(f.at("bin/prog"), nil, append([]string{ctl}, fillers...)...)
-			left := 16<<20 - libCommandBytes(t, exe) - libCommandBytes(t, ctl)
-			if over {
-				left += 8
-			}
-			for i, p := range fillers {
+			left := 16<<20 - libCommandBytes(t, exe) - libCommandBytes(t, ctl) + c.over
+			last := fillers[len(fillers)-1]
+			for _, p := range fillers {
 				size := 1 << 20
-				if i == len(fillers)-1 {
+				if p == last {
 					size = left
 				}
-				f.filler(p, size)
+				if p == last && c.malformed {
+					f.malformed(p, size)
+				} else {
+					f.filler(p, size)
+				}
 				left -= size
 			}
+			if c.failClose {
+				libFailClose(t, last)
+			}
 			got, _ := runLibs(t, ctx, f.scope(exe), nil)
-			if !over {
-				f.expect(got, append([]string{ctl}, fillers...), nil)
-			} else {
+			switch {
+			case c.over > 0:
 				libEmpty(t, got)
+			case c.malformed:
+				f.expect(got, append([]string{ctl}, fillers[:len(fillers)-1]...), nil)
+			default:
+				f.expect(got, append([]string{ctl}, fillers...), nil)
+			}
+		})
+	}
+	// A candidate spelling or a link target may be 1024 bytes (darwin's
+	// MAXPATHLEN), padded here with empty components; one byte more
+	// refuses that candidate alone.
+	for _, n := range []int{1024, 1025} {
+		t.Run(fmt.Sprintf("candidate of %d bytes", n), func(t *testing.T) {
+			f := newLibFix(t)
+			ctl := f.dylib(f.at("lib/libctl.dylib"))
+			long := f.dylib(f.at("lib/liblong.dylib"))
+			spelled := libPadded(t, f.tree+"/lib/", "liblong.dylib", n)
+			got, _ := runLibs(t, ctx, f.scope(f.exe(f.at("bin/prog"), nil, spelled, ctl)), nil)
+			if n == 1024 {
+				f.expect(got, []string{long, ctl}, nil)
+			} else {
+				f.expect(got, []string{ctl}, nil)
+			}
+		})
+		t.Run(fmt.Sprintf("link target of %d bytes", n), func(t *testing.T) {
+			f := newLibFix(t)
+			ctl := f.dylib(f.at("lib/libctl.dylib"))
+			long := f.dylib(f.at("lib/liblong.dylib"))
+			ln := f.link(f.at("lib/libln.dylib"), "liblong.dylib")
+			target := libPadded(t, ".", "liblong.dylib", n)
+			libSeamReadlink(t, func(p string) (string, bool) { return target, p == ln })
+			got, _ := runLibs(t, ctx, f.scope(f.exe(f.at("bin/prog"), nil, ln, ctl)), nil)
+			if n == 1024 {
+				f.expect(got, []string{long, ctl}, []string{ln})
+			} else {
+				f.expect(got, []string{ctl}, nil)
 			}
 		})
 	}
@@ -1199,16 +1275,89 @@ func (f *libFix) filler(p string, cmds int) {
 	}
 }
 
+// malformed writes a library at p whose header claims cmds command bytes
+// while its commands fill only the largest multiple of 8 below cmds,
+// padded so the claimed table lies inside the file: the reader charges
+// cmds, then refuses the table.
+func (f *libFix) malformed(p string, cmds int) {
+	f.t.Helper()
+	fill := (cmds - 1) &^ 7
+	f.filler(p, fill)
+	b, err := os.ReadFile(p)
+	libMust(f.t, err, "read a fixture image")
+	binary.LittleEndian.PutUint32(b[20:], uint32(cmds))
+	f.write(p, append(b, make([]byte, cmds-fill)...))
+}
+
+// libPadded is prefix and name joined by as many slashes (empty
+// components, which every lookup skips) as make it n bytes long.
+func libPadded(t *testing.T, prefix, name string, n int) string {
+	t.Helper()
+	pad := n - len(prefix) - len(name)
+	if pad < 1 {
+		t.Fatalf("cannot pad to %d bytes", n)
+	}
+	return prefix + strings.Repeat("/", pad) + name
+}
+
+// libSeamReadlink makes the walk read a link's target from target when it
+// answers true for the link's path, restoring the seam when the test ends.
+func libSeamReadlink(t *testing.T, target func(p string) (string, bool)) {
+	orig := seatbeltReadlink
+	t.Cleanup(func() { seatbeltReadlink = orig })
+	seatbeltReadlink = func(p string) (string, error) {
+		if s, ok := target(p); ok {
+			return s, nil
+		}
+		return orig(p)
+	}
+}
+
+// libFailClose makes the walk's close of p's file report a failure after
+// closing it, restoring the seam when the test ends, and fails the test if
+// no such close happened.
+func libFailClose(t *testing.T, p string) {
+	t.Helper()
+	target := libStat(t, p)
+	orig := seatbeltLibraryClose
+	failed := false
+	t.Cleanup(func() {
+		seatbeltLibraryClose = orig
+		if !failed {
+			t.Error("the walk never closed the file whose close fails")
+		}
+	})
+	seatbeltLibraryClose = func(file *os.File) error {
+		fi, statErr := file.Stat()
+		err := orig(file)
+		if statErr == nil && os.SameFile(fi, target) {
+			failed = true
+			return errors.New("synthetic close failure")
+		}
+		return err
+	}
+}
+
+// libAppend edits p in place: one byte appended, the same inode.
+func libAppend(t *testing.T, p string) {
+	t.Helper()
+	w, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
+	libMust(t, err, "open a fixture file")
+	_, err = w.Write([]byte{0})
+	libMust(t, errors.Join(err, w.Close()), "append to a fixture file")
+}
+
 // TestSeatbeltLibrariesSameFileTwoSpellings: one library reached by its
 // opt spelling from the program and by its Cellar spelling from another
-// library gets one file literal and the link literals of both chains.
+// library gets one file literal and the link literals of both chains,
+// each chain's link reached by its own spelling alone, and both routes.
 func TestSeatbeltLibrariesSameFileTwoSpellings(t *testing.T) {
 	f := newLibFix(t)
 	rl := f.dylib(f.at("Cellar/rl/8.3/lib/librl.8.3.dylib"))
 	inKeg := f.link(f.at("Cellar/rl/8.3/lib/librl.8.dylib"), "librl.8.3.dylib")
 	opt := f.link(f.at("opt/rl"), "../Cellar/rl/8.3")
-	optName := f.tree + "/opt/rl/lib/librl.8.dylib"
-	a := f.dylib(f.at("lib/libA.dylib"), inKeg)
+	optName := f.tree + "/opt/rl/lib/librl.8.3.dylib" // through opt, not the in-keg link
+	a := f.dylib(f.at("lib/libA.dylib"), inKeg)       // through the in-keg link, not opt
 	exe := f.exe(f.at("bin/prog"), nil, optName, a)
 	for i, c := range []struct{ image, name, marker string }{{exe, optName, "/opt/"}, {a, inKeg, "/Cellar/"}} {
 		b, err := os.ReadFile(c.image)
@@ -1222,9 +1371,20 @@ func TestSeatbeltLibrariesSameFileTwoSpellings(t *testing.T) {
 	}
 	got, _ := runLibs(t, context.Background(), f.scope(exe), nil)
 	f.expect(got, []string{rl, a}, []string{opt, inKeg})
-	for i, spelled := range []string{optName, inKeg} {
-		if libRouteOf(got, spelled) == nil {
+	for i, c := range []struct{ spelled, link, target, other string }{
+		{optName, opt, "../Cellar/rl/8.3", inKeg},
+		{inKeg, inKeg, "librl.8.3.dylib", opt},
+	} {
+		r := libRouteOf(got, c.spelled)
+		switch {
+		case r == nil:
 			t.Errorf("route %d missing", i)
+		case r.leaf.path != rl:
+			t.Errorf("route %d does not end on the library", i)
+		case !libHasNode(r, c.link, c.target):
+			t.Errorf("route %d lacks %s with its target", i, f.label(c.link))
+		case slices.ContainsFunc(r.nodes, func(n seatbeltLibraryStamp) bool { return n.path == c.other }):
+			t.Errorf("route %d also passes %s", i, f.label(c.other))
 		}
 	}
 }
@@ -1242,12 +1402,7 @@ func TestSeatbeltLibrariesUnchanged(t *testing.T) {
 	}{
 		{"untouched", func(*testing.T, libHomebrew, string) {}, true},
 		{"granted file replaced", func(t *testing.T, h libHomebrew, _ string) { libReplaceFile(t, h.rl) }, false},
-		{"granted file edited in place", func(t *testing.T, h libHomebrew, _ string) {
-			w, err := os.OpenFile(h.jq, os.O_WRONLY|os.O_APPEND, 0)
-			libMust(t, err, "open a granted file")
-			_, err = w.Write([]byte{0})
-			libMust(t, errors.Join(err, w.Close()), "append to a granted file")
-		}, false},
+		{"granted file edited in place", func(t *testing.T, h libHomebrew, _ string) { libAppend(t, h.jq) }, false},
 		{"traversed link replaced", func(t *testing.T, h libHomebrew, _ string) { libReplaceLink(t, h.opt, "../Cellar/rl/8.3") }, false},
 		{"declared-root dependency source replaced", func(t *testing.T, _ libHomebrew, d string) { libReplaceFile(t, d) }, false},
 	} {
@@ -1266,8 +1421,8 @@ func TestSeatbeltLibrariesUnchanged(t *testing.T) {
 				t.Fatal("unchanged is false straight after the walk")
 			}
 			c.change(t, h, d)
-			if got.unchanged(ctx) != c.want {
-				t.Errorf("unchanged = %v; want %v", !c.want, c.want)
+			if ok := got.unchanged(ctx); ok != c.want {
+				t.Errorf("unchanged = %v; want %v", ok, c.want)
 			}
 		})
 	}
@@ -1358,4 +1513,158 @@ func TestSeatbeltLibrariesNoHome(t *testing.T) {
 		got, _ := runLibs(t, context.Background(), s, nil)
 		libEmpty(t, got)
 	}
+}
+
+// TestSeatbeltLibrariesOneRoutePerSpelling: a spelling the walk resolves
+// twice must resolve the same way both times. When a link on it reads
+// differently the second time, both files would be kept while only one
+// route could be checked again, so the whole closure is dropped.
+func TestSeatbeltLibrariesOneRoutePerSpelling(t *testing.T) {
+	f := newLibFix(t)
+	ctl := f.dylib(f.at("lib/libctl.dylib"))
+	x := f.dylib(f.at("v1/libx.dylib"))
+	f.dylib(f.at("v2/libx.dylib"))
+	v := f.link(f.at("v"), "v1")
+	spelled := f.tree + "/v/libx.dylib"
+	exe := f.exe(f.at("bin/prog"), nil, ctl, spelled, spelled)
+	got, _ := runLibs(t, context.Background(), f.scope(exe), nil)
+	f.expect(got, []string{ctl, x}, []string{v})
+	reads := 0
+	libSeamReadlink(t, func(p string) (string, bool) {
+		if p != v {
+			return "", false
+		}
+		reads++
+		return "v2", reads > 1
+	})
+	got, _ = runLibs(t, context.Background(), f.scope(exe), nil)
+	if reads != 2 {
+		t.Fatalf("the walk read the link %d times; want 2", reads)
+	}
+	libEmpty(t, got)
+}
+
+// TestSeatbeltLibrariesFileChangedDuringWalk: a library the walk has
+// already passed must look the same when it is reached again; one edited
+// in place or given a second name in between drops the whole closure.
+func TestSeatbeltLibrariesFileChangedDuringWalk(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(t *testing.T, p string)
+	}{
+		{"edited in place", libAppend},
+		{"given a second name", func(t *testing.T, p string) { libMust(t, os.Link(p, p+".2"), "link a second name") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newLibFix(t)
+			l := f.dylib(f.at("lib/libl.dylib"))
+			m := f.dylib(f.at("lib/libm.dylib"))
+			exe := f.exe(f.at("bin/prog"), nil, l, m, l)
+			got, _ := runLibs(t, context.Background(), f.scope(exe), nil)
+			f.expect(got, []string{l, m}, nil)
+			changed := false
+			got, _ = runLibs(t, context.Background(), f.scope(exe), func(p string) {
+				if p == m && !changed {
+					changed = true
+					c.change(t, l)
+				}
+			})
+			if !changed {
+				t.Fatal("the walk never opened the second library")
+			}
+			libEmpty(t, got)
+		})
+	}
+}
+
+// TestSeatbeltLibrariesNameWork: a name that can make no candidate
+// (relative, or an unsupported @ token) charges no attempt, so any number
+// of them leaves an eligible library granted; an image that adds no usable
+// run path shares its loader's frame, so an @rpath search never walks an
+// empty one; and an ended context stops the walk before the next name.
+func TestSeatbeltLibrariesNameWork(t *testing.T) {
+	t.Run("8193 names that make no candidate", func(t *testing.T) {
+		f := newLibFix(t)
+		ctl := f.dylib(f.at("lib/libctl.dylib"))
+		var loads []string
+		for i := range 8193 {
+			loads = append(loads, []string{"rel/x.dylib", "@other/x.dylib"}[i%2])
+		}
+		got, _ := runLibs(t, context.Background(), f.scope(f.exe(f.at("bin/prog"), nil, append(loads, ctl)...)), nil)
+		f.expect(got, []string{ctl}, nil)
+	})
+	t.Run("an image without usable run paths shares its loader's frame", func(t *testing.T) {
+		w := &seatbeltLibraryWalk{exeDir: "/exe"}
+		loader := &seatbeltRpathFrame{own: []string{"/loader"}}
+		for i, rpaths := range [][]string{nil, {"lib", "@rpath/x", "@other"}} {
+			img := &seatbeltLibraryImage{path: "/l/libl.dylib", loads: machoLoads{rpaths: rpaths}, frame: loader}
+			if w.frame(img, "/l") != loader {
+				t.Errorf("image %d got a frame of its own", i)
+			}
+		}
+		img := &seatbeltLibraryImage{path: "/l/libl.dylib", loads: machoLoads{rpaths: []string{"lib", "@loader_path/../lib"}}, frame: loader}
+		if fr := w.frame(img, "/l"); fr == loader || fr.parent != loader || !slices.Equal(fr.own, []string{"/l/../lib"}) {
+			t.Error("an image with a usable run path did not get its own frame over its loader's")
+		}
+	})
+	t.Run("context ended between names", func(t *testing.T) {
+		dir := canonTempDirT(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		lstat := seatbeltLstat
+		t.Cleanup(func() { seatbeltLstat = lstat })
+		seatbeltLstat = func(p string) (os.FileInfo, error) {
+			cancel()
+			return lstat(p)
+		}
+		w := &seatbeltLibraryWalk{ctx: ctx, exeDir: dir}
+		img := &seatbeltLibraryImage{path: dir + "/prog",
+			loads: machoLoads{libraries: []string{"@rpath/a.dylib", "@rpath/b.dylib"}},
+			frame: &seatbeltRpathFrame{own: []string{dir + "/r"}}}
+		if err := w.image(img); err == nil {
+			t.Error("the walk went on after its context ended")
+		}
+		if w.attempts != 1 {
+			t.Errorf("the walk charged %d attempts; want 1, none after the context ended", w.attempts)
+		}
+	})
+}
+
+// TestSeatbeltLibrariesUnchangedDirectories: a route's folders are
+// compared by identity only. Files created and removed beside a route
+// leave unchanged true; a folder the route passes, replaced by a new one,
+// makes it false though every file is untouched.
+func TestSeatbeltLibrariesUnchangedDirectories(t *testing.T) {
+	ctx := context.Background()
+	build := func(t *testing.T) (*libFix, seatbeltLibraries) {
+		f := newLibFix(t)
+		lib := f.dylib(f.at("lib/libx.dylib"))
+		libMust(t, os.MkdirAll(f.at("side"), 0o755), "make a route folder")
+		spelled := f.tree + "/side/../lib/libx.dylib"
+		got, _ := runLibs(t, ctx, f.scope(f.exe(f.at("bin/prog"), nil, spelled)), nil)
+		f.expect(got, []string{lib}, nil)
+		if r := libRouteOf(got, spelled); r == nil || !libHasNode(r, f.tree+"/side", "") {
+			t.Fatal("the route does not pass its side folder")
+		}
+		return f, got
+	}
+	t.Run("files created and removed beside the route", func(t *testing.T) {
+		f, got := build(t)
+		for _, dir := range []string{f.tree + "/lib", f.tree + "/side", f.tree} {
+			libMust(t, os.WriteFile(dir+"/unrelated", nil, 0o644), "create an unrelated file")
+			libMust(t, os.Remove(dir+"/unrelated"), "remove an unrelated file")
+		}
+		libMust(t, os.WriteFile(f.tree+"/lib/kept", nil, 0o644), "create an unrelated file")
+		if ok := got.unchanged(ctx); !ok {
+			t.Errorf("unchanged = %v after unrelated files came and went; want true", ok)
+		}
+	})
+	t.Run("route folder replaced by a new one", func(t *testing.T) {
+		f, got := build(t)
+		libMust(t, os.Mkdir(f.tree+"/side.new", 0o755), "make the replacement folder")
+		libMust(t, unix.RenamexNp(f.tree+"/side.new", f.tree+"/side", unix.RENAME_SWAP), "swap the replacement in")
+		if ok := got.unchanged(ctx); ok {
+			t.Errorf("unchanged = %v after a route folder was replaced; want false", ok)
+		}
+	})
 }
