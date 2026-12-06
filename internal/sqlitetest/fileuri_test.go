@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -20,12 +21,15 @@ import (
 // path was cut at its '?' by the driver, and an unescaped URI at its '?' or
 // '#', so a fixture opened, and wrote, the file the directory's name starts
 // with. An outer root holds that protected prefix file, with known bytes,
-// beside a directory named <prefix>?x#y that becomes TMPDIR. Through
-// RunHardenedPaths (its seeds and URI inputs, with memory.OpenHardenedDB as
-// the opener), AssertWAL, LockFileFor and FileURI, the prefix file keeps
-// its bytes and nothing else appears beside it. Mutations: open a bare path
-// in seedLooseWAL, AssertWAL or LockFileFor; leave RunHardenedPaths' URI
-// paths unescaped.
+// beside a directory named <prefix>?x#y that becomes the temp root (TMPDIR).
+// Windows refuses '?' in a name, so there the directory is <prefix>#y ('#'
+// still ends an unescaped URI's filename) and the temp root is TMP, the
+// first variable os.TempDir reads there. Through RunHardenedPaths (its seeds
+// and URI inputs, with memory.OpenHardenedDB as the opener), AssertWAL,
+// LockFileFor and FileURI, the prefix file keeps its bytes and nothing else
+// appears beside it. Mutations: open a bare path in seedLooseWAL, AssertWAL
+// or LockFileFor (Unix: a bare path is cut only at '?'); leave
+// RunHardenedPaths' URI paths unescaped.
 func TestFixturesStayInsideTheirTempDir(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	outer, err := filepath.EvalSymlinks(t.TempDir())
@@ -37,11 +41,15 @@ func TestFixturesStayInsideTheirTempDir(t *testing.T) {
 	if err := os.WriteFile(prefix, []byte(protected), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tmp := prefix + "?x#y"
+	dir, tempVar := "tmp?x#y", "TMPDIR"
+	if runtime.GOOS == "windows" {
+		dir, tempVar = "tmp#y", "TMP"
+	}
+	tmp := filepath.Join(outer, dir)
 	if err := os.Mkdir(tmp, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TMPDIR", tmp)
+	t.Setenv(tempVar, tmp)
 
 	t.Run("RunHardenedPaths", func(t *testing.T) {
 		sqlitetest.RunHardenedPaths(t, sqlitetest.HardenedPathsOptions{
@@ -90,7 +98,7 @@ func TestFixturesStayInsideTheirTempDir(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if want := []string{"tmp", "tmp?x#y"}; !slices.Equal(names, want) {
+	if want := []string{"tmp", dir}; !slices.Equal(names, want) {
 		t.Errorf("the outer root holds %q, want only %q", names, want)
 	}
 }
