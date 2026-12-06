@@ -42,6 +42,11 @@ const (
 	// seatbeltLibraryMaxCommandBytes caps the load-command bytes read
 	// across the walk.
 	seatbeltLibraryMaxCommandBytes = 16 << 20
+	// seatbeltLibraryMaxNodes caps the route nodes (directories, links,
+	// leaves) the walk stamps across one call, each charged before it is
+	// stamped. It bounds memory: a route of a 1024-byte spelling and 40
+	// hops of 1024-byte targets can still stamp ~21k nodes.
+	seatbeltLibraryMaxNodes = 1 << 16
 )
 
 // seatbeltLibraryMaxPath caps a spelling the walk resolves and a link
@@ -217,8 +222,10 @@ type seatbeltLibraryFound struct {
 // checked against b, and ctx alive, before the walk uses it. A missing
 // component returns the walk's error (fs.ErrNotExist); a refusal, any other
 // error, a spelling or link target longer than seatbeltLibraryMaxPath or a
-// leaf that is not a regular file returns an error that is not.
-func seatbeltLibraryRouteTo(ctx context.Context, b seatbeltLibraryBlocked, spelled string) (seatbeltLibraryFound, error) {
+// leaf that is not a regular file returns an error that is not. When nodes
+// is set, the route's nodes are charged to it before they are stamped:
+// errSeatbeltLibraryBudget if that would go negative.
+func seatbeltLibraryRouteTo(ctx context.Context, b seatbeltLibraryBlocked, spelled string, nodes *int) (seatbeltLibraryFound, error) {
 	if len(spelled) > seatbeltLibraryMaxPath {
 		return seatbeltLibraryFound{}, errSeatbeltWalkRefused
 	}
@@ -237,6 +244,12 @@ func seatbeltLibraryRouteTo(ctx context.Context, b seatbeltLibraryBlocked, spell
 	// takes a further component, ".", ".." or a trailing slash.
 	if !leaf.info.Mode().IsRegular() || seen[len(seen)-1].path != leaf.path {
 		return seatbeltLibraryFound{}, errSeatbeltWalkRefused
+	}
+	if nodes != nil {
+		if *nodes < len(seen) {
+			return seatbeltLibraryFound{}, errSeatbeltLibraryBudget
+		}
+		*nodes -= len(seen)
 	}
 	f := seatbeltLibraryFound{leaf: leaf}
 	j := 0 // seen holds the links in the order the walk returned them
@@ -287,6 +300,7 @@ type seatbeltLibraryWalk struct {
 	blocked  seatbeltLibraryBlocked
 	arch     machoArch
 	budget   int64
+	nodes    int // route nodes left to stamp
 	images   int
 	attempts int
 	exeDir   string
@@ -315,7 +329,7 @@ func seatbeltLinkedLibraries(ctx context.Context, s seatbeltLibraryScope) seatbe
 		return seatbeltLibraries{}
 	}
 	w := &seatbeltLibraryWalk{
-		ctx: ctx, s: s, blocked: blocked, arch: hostMachOArch(), budget: seatbeltLibraryMaxCommandBytes,
+		ctx: ctx, s: s, blocked: blocked, arch: hostMachOArch(), budget: seatbeltLibraryMaxCommandBytes, nodes: seatbeltLibraryMaxNodes,
 		exeDir: filepath.Dir(s.canonExe), queued: map[seatbeltFileKey]bool{},
 		checked: map[string]seatbeltLibraryVerdict{}, granted: map[string]bool{}, routed: map[string]int{},
 	}
@@ -339,7 +353,10 @@ func seatbeltLinkedLibraries(ctx context.Context, s seatbeltLibraryScope) seatbe
 // approved object, and queues the program when it reads as an MH_EXECUTE
 // with one name and no LC_DYLD_ENVIRONMENT. Only a work bound is an error.
 func (w *seatbeltLibraryWalk) program() error {
-	f, err := seatbeltLibraryRouteTo(w.ctx, w.blocked, w.s.exeSpelled)
+	f, err := seatbeltLibraryRouteTo(w.ctx, w.blocked, w.s.exeSpelled, &w.nodes)
+	if errors.Is(err, errSeatbeltLibraryBudget) {
+		return err
+	}
 	if err != nil || f.leaf.path != w.s.canonExe || !os.SameFile(f.leaf.info, w.s.exeIdentity) {
 		return nil
 	}
@@ -453,7 +470,10 @@ func (w *seatbeltLibraryWalk) try(img *seatbeltLibraryImage, f *seatbeltRpathFra
 	if w.systemRoot(c) {
 		return true, nil
 	}
-	found, err := seatbeltLibraryRouteTo(w.ctx, w.blocked, c)
+	found, err := seatbeltLibraryRouteTo(w.ctx, w.blocked, c, &w.nodes)
+	if errors.Is(err, errSeatbeltLibraryBudget) {
+		return true, err
+	}
 	if err != nil {
 		return !errors.Is(err, fs.ErrNotExist), nil
 	}
@@ -646,7 +666,7 @@ func (l seatbeltLibraries) unchanged(ctx context.Context) bool {
 		return false
 	}
 	for _, r := range l.routes {
-		f, err := seatbeltLibraryRouteTo(ctx, b, r.spelled)
+		f, err := seatbeltLibraryRouteTo(ctx, b, r.spelled, nil)
 		if err != nil || !slices.Equal(f.nodes, r.nodes) || seatbeltStampOf(f.leaf.path, f.leaf.info, "") != r.leaf {
 			return false
 		}

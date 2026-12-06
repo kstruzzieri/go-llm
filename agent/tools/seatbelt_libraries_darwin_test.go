@@ -1194,6 +1194,52 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 			}
 		})
 	}
+	// A walk may stamp 65536 route nodes. Every found route stamps its
+	// root, each folder and link it passes and its leaf; ".." and empty
+	// components stamp nothing, so padding a spelling with "x/../" adds one
+	// node per 5 bytes and a few hundred spellings of one library reach the
+	// bound. The control library is granted first.
+	for _, n := range []int{1 << 16, 1<<16 + 1} {
+		t.Run(fmt.Sprintf("%d route nodes", n), func(t *testing.T) {
+			f := newLibFix(t)
+			ctl := f.dylib(f.at("lib/libctl.dylib"))
+			p := f.dylib(f.at("lib/libp.dylib"))
+			libMust(t, os.Mkdir(f.at("x"), 0o755), "make the padding folder")
+			exe := f.at("bin/prog")
+			left := n - libNodes(exe) - libNodes(ctl)
+			base, maxK := libNodes(p), (1024-len(p))/5
+			count := (left + base + maxK - 1) / (base + maxK)
+			extra := left - count*base
+			if extra < 0 || extra > count*maxK {
+				t.Fatalf("cannot pad to %d nodes", n)
+			}
+			loads := []string{ctl}
+			for i := range count {
+				k := extra / count
+				if i < extra%count {
+					k++
+				}
+				loads = append(loads, f.tree+"/"+strings.Repeat("x/../", k)+"lib/libp.dylib")
+			}
+			f.exe(exe, nil, loads...)
+			rec := recordSeatbeltWalk(t, "")
+			got, _ := runLibs(t, ctx, f.scope(exe), nil)
+			lookups := 0
+			for _, e := range rec.log {
+				if strings.HasPrefix(e, "lstat ") {
+					lookups++
+				}
+			}
+			if lookups != n {
+				t.Fatalf("the walk looked up %d nodes; want %d", lookups, n)
+			}
+			if n == 1<<16 {
+				f.expect(got, []string{ctl, p}, nil)
+			} else {
+				libEmpty(t, got)
+			}
+		})
+	}
 	// A candidate spelling or a link target may be 1024 bytes (darwin's
 	// MAXPATHLEN), padded here with empty components; one byte more
 	// refuses that candidate alone.
@@ -1287,6 +1333,18 @@ func (f *libFix) malformed(p string, cmds int) {
 	libMust(f.t, err, "read a fixture image")
 	binary.LittleEndian.PutUint32(b[20:], uint32(cmds))
 	f.write(p, append(b, make([]byte, cmds-fill)...))
+}
+
+// libNodes counts the nodes a route of the link-free spelling p stamps:
+// the root and each component other than "", "." and "..".
+func libNodes(p string) int {
+	n := 1
+	for _, c := range strings.Split(p, "/") {
+		if c != "" && c != "." && c != ".." {
+			n++
+		}
+	}
+	return n
 }
 
 // libPadded is prefix and name joined by as many slashes (empty
