@@ -727,36 +727,55 @@ func (j *checkpointJournal) restoreGroups(ctx context.Context, out io.Writer, gr
 		}
 		if err != nil {
 			j.latch(err)
-			_, _ = fmt.Fprintln(out, "undo failed: "+describeFailure(err).line(fallback))
+			_, _ = fmt.Fprintln(out, "undo failed: "+undoFailureText(err, fallback))
 			return false
 		}
 	}
 	return true
 }
 
-// The fallbacks of an /undo failure line, by how far the undo got: each is
-// true only in its phase (#917). A write that returns an error installed
-// nothing.
+// The phase sentences of an /undo failure line, by how far the undo got: each
+// is true only in its phase (#917). A write that returns an error installed
+// nothing. Undoing a file the turn created removes it, so its sentences say
+// removed.
 const (
 	undoNotRestoredText = "the file was not restored"
 	undoUnconfirmedText = "the file was written, but its restored contents could not be confirmed"
 	undoUnrecordedText  = "the file was restored, but its undo record could not be saved"
+	undoNotRemovedText  = "the file was not removed"
+	undoUnremovedText   = "the file was removed, but its removal could not be confirmed"
+	undoRemovedText     = "the file was removed, but its undo record could not be saved"
 	undoUnsecuredText   = "the undo was recorded, but the checkpoint database files could not be re-secured"
 )
+
+// undoFailureText is an /undo failure's phase sentence, then whatever the
+// failure view names: the phase is what the user must know, so a recognized
+// cause is added after it, never in its place.
+func undoFailureText(err error, phase string) string {
+	v := describeFailure(err)
+	if v.protected == "" && v.main == "" {
+		return v.line(phase)
+	}
+	return phase + ": " + v.line("")
+}
 
 // restoreFile is called only after whole-batch authentication. It preserves the
 // immediate live guard, signs one new attempt before touching the filesystem,
 // and atomically commits observed applied evidence with restored progress.
 func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *checkpointEvidence) bool {
 	ctx := context.Background()
-	// fallback says how far the undo got when the view names no cause.
-	fail := func(err error, fallback string) bool {
+	// phase says how far the undo got; a cause the view names follows it.
+	fail := func(err error, phase string) bool {
 		j.latch(err)
 		if errors.Is(err, agenttools.ErrPreconditionMismatch) {
 			_, _ = fmt.Fprintf(out, checkpointUndoRefusal, undoPathText(f.path))
 		}
-		_, _ = fmt.Fprintln(out, "undo failed for "+undoPathText(f.path)+": "+describeFailure(err).line(fallback))
+		_, _ = fmt.Fprintln(out, "undo failed for "+undoPathText(f.path)+": "+undoFailureText(err, phase))
 		return false
+	}
+	notRestored, unconfirmed, unrecorded := undoNotRestoredText, undoUnconfirmedText, undoUnrecordedText
+	if !f.existed {
+		notRestored, unconfirmed, unrecorded = undoNotRemovedText, undoUnremovedText, undoRemovedText
 	}
 	// finish records a file whose target state is reached: a failure before
 	// the store commits leaves the record unsaved, one after it (the receipt
@@ -766,11 +785,11 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 			_, _ = fmt.Fprintln(out, receipt)
 		}
 		if err != nil {
-			fallback := undoUnrecordedText
+			phase := unrecorded
 			if checkpointCommitted(err) {
-				fallback = undoUnsecuredText
+				phase = undoUnsecuredText
 			}
-			return fail(err, fallback)
+			return fail(err, phase)
 		}
 		return true
 	}
@@ -800,7 +819,7 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 		return false
 	}
 	if j.signer == nil || j.verifier == nil {
-		return fail(signing.ErrUninitializedKey, undoNotRestoredText)
+		return fail(signing.ErrUninitializedKey, notRestored)
 	}
 	body := e.forward.Body
 	body.MutationID, body.UndoOf = rand.Text(), body.MutationID
@@ -809,25 +828,25 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 	body.Timestamp, body.AgentID = time.Now().UTC().Format(time.RFC3339Nano), j.signer.KeyID()
 	intent, err := agenttools.SignMutationReceipt(ctx, j.signer, body)
 	if err != nil {
-		return fail(err, undoNotRestoredText)
+		return fail(err, notRestored)
 	}
 	if err := agenttools.VerifyMutationReceipt(ctx, j.verifier, intent); err != nil {
-		return fail(err, undoNotRestoredText)
+		return fail(err, notRestored)
 	}
 	raw, err := signing.MarshalCanonical(intent)
 	if err != nil {
-		return fail(err, undoNotRestoredText)
+		return fail(err, notRestored)
 	}
 	if err := j.store.prepareInverseIntent(ctx, f.id, raw); err != nil {
-		return fail(err, undoNotRestoredText)
+		return fail(err, notRestored)
 	}
 	// Signing/persistence may take time; recheck immediately before the operation.
 	liveBefore, err := j.liveState(f.path)
 	if err != nil {
-		return fail(err, undoNotRestoredText)
+		return fail(err, notRestored)
 	}
 	if !liveBefore.equal(cur) || !matchesAfter(liveBefore, f) {
-		return fail(errors.New("golem: file changed during inverse preparation"), undoNotRestoredText)
+		return fail(errors.New("golem: file changed during inverse preparation"), notRestored)
 	}
 	expected := agenttools.FilePrecondition{Exists: true, Hash: f.afterHash}
 	if f.trackedMode {
@@ -839,29 +858,29 @@ func (j *checkpointJournal) restoreFile(out io.Writer, f checkpointFile, e *chec
 		err = j.ws.RemoveFileIfMatch(f.path, expected)
 	}
 	if err != nil {
-		return fail(err, undoNotRestoredText)
+		return fail(err, notRestored)
 	}
 	if j.crashAfterRestore != nil {
 		j.crashAfterRestore(f.path)
 	}
 	live, err := j.liveState(f.path)
 	if err != nil {
-		return fail(err, undoUnconfirmedText)
+		return fail(err, unconfirmed)
 	}
 	if !live.equal(target) {
-		return fail(errors.New("golem: inverse after-state mismatch"), undoUnconfirmedText)
+		return fail(errors.New("golem: inverse after-state mismatch"), unconfirmed)
 	}
 	body.Kind, body.Timestamp = "applied", time.Now().UTC().Format(time.RFC3339Nano)
 	applied, err := agenttools.SignMutationReceipt(ctx, j.signer, body)
 	if err != nil {
-		return fail(err, undoUnrecordedText)
+		return fail(err, unrecorded)
 	}
 	if err := agenttools.VerifyMutationReceipt(ctx, j.verifier, applied); err != nil {
-		return fail(err, undoUnrecordedText)
+		return fail(err, unrecorded)
 	}
 	raw, err = signing.MarshalCanonical(applied)
 	if err != nil {
-		return fail(err, undoUnrecordedText)
+		return fail(err, unrecorded)
 	}
 	return finish(j.store.commitInverseIntent(ctx, f.id, raw), undid)
 }

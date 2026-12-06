@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
@@ -153,14 +154,19 @@ func TestMutationUndoAdmissionGap(t *testing.T) {
 					// the precondition read itself: no IfMatch cause line. Only
 					// "edited" reaches the late IfMatch check and its cause line,
 					// which /undo words as golem's own (#917).
+					// Undoing a file the turn created removes it (#917 B5).
+					notDone := "the file was not removed"
+					if existed {
+						notDone = "the file was not restored"
+					}
 					want := "cannot undo allowed/file: file changed since golem wrote it\n"
 					if persistent {
-						want = "undo failed for allowed/file: the file was not restored\n"
+						want = "undo failed for allowed/file: " + notDone + "\n"
 					}
 					if victim == "edited" {
 						want = "cannot undo allowed/file: file changed since golem wrote it\nundo failed for allowed/file: file precondition mismatch\n"
 						if persistent {
-							want = "cannot undo allowed/file: file changed since golem wrote it\nundo failed for allowed/file: the file was not restored\n"
+							want = "cannot undo allowed/file: file changed since golem wrote it\nundo failed for allowed/file: " + notDone + "\n"
 						}
 					}
 					if persistent {
@@ -232,7 +238,7 @@ func TestUndoNamesScreened(t *testing.T) {
 				}
 				return nil
 			})
-		}, "undo failed for " + withheld + ": the file was not restored\nundo interrupted; run /undo to resume\n"},
+		}, "undo failed for " + withheld + ": the file was not removed\nundo interrupted; run /undo to resume\n"},
 		{"precondition", []string{"plain.txt"}, func(t *testing.T, j *checkpointJournal, root string) {
 			edited := false
 			j.ws.SetScopeGuard(func(_ string, writing bool) error {
@@ -244,7 +250,7 @@ func TestUndoNamesScreened(t *testing.T) {
 				}
 				return nil
 			})
-		}, "cannot undo plain.txt: file changed since golem wrote it\nundo failed for plain.txt: the file was not restored\nundo interrupted; run /undo to resume\n"},
+		}, "cannot undo plain.txt: file changed since golem wrote it\nundo failed for plain.txt: the file was not removed\nundo interrupted; run /undo to resume\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			j, root := setup(t, tc.paths...)
@@ -268,41 +274,65 @@ func TestUndoNamesScreened(t *testing.T) {
 // after the write but before its contents are confirmed, it was written;
 // after they are confirmed, it was restored but its record was not saved;
 // after the record committed (its receipt printed), the database files were
-// not re-secured. Each asserts the whole output and the file on disk.
+// not re-secured. Undoing a file the turn created removes it, and its
+// sentences say so. A cause the view recognizes follows the sentence. Each
+// asserts the whole output and the file on disk.
 func TestUndoFailurePhases(t *testing.T) {
 	const interrupted = "undo interrupted; run /undo to resume\n"
-	failSign := func(kind string) func(t *testing.T, j *checkpointJournal, root string) {
+	failSignWith := func(kind string, err error) func(t *testing.T, j *checkpointJournal, root string) {
 		return func(t *testing.T, j *checkpointJournal, root string) {
 			j.signer = journalTestSigner{Signer: j.signer, sign: func(_ context.Context, body agenttools.MutationReceiptBody) error {
 				if body.Kind == kind {
-					return errors.New(hostileText)
+					return err
 				}
 				return nil
 			}}
 		}
 	}
-	for _, tc := range []struct {
-		name string
-		act  func(t *testing.T, j *checkpointJournal, root string)
-		want string
-		file string
-	}{
-		{"before the write", failSign("intent"),
-			"undo failed for a.txt: the file was not restored\n" + interrupted, "AFTER\n"},
-		{"after the write, unconfirmed", func(t *testing.T, j *checkpointJournal, root string) {
-			j.crashAfterRestore = func(string) {
-				if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("user\n"), 0o600); err != nil {
-					t.Error(err)
-				}
+	failSign := func(kind string) func(t *testing.T, j *checkpointJournal, root string) {
+		return failSignWith(kind, errors.New(hostileText))
+	}
+	reappear := func(t *testing.T, j *checkpointJournal, root string) {
+		j.crashAfterRestore = func(string) {
+			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("user\n"), 0o600); err != nil {
+				t.Error(err)
 			}
-		}, "undo failed for a.txt: the file was written, but its restored contents could not be confirmed\n" + interrupted, "user\n"},
-		{"after the contents are confirmed", failSign("applied"),
+		}
+	}
+	// An errno the view recognizes follows the phase sentence; it never
+	// replaces it.
+	errnoErr := &os.PathError{Op: "open", Path: hostileText, Err: syscall.EACCES}
+	const absent = "<absent>"
+	for _, tc := range []struct {
+		name    string
+		created bool // the turn created a.txt, so undo removes it
+		act     func(t *testing.T, j *checkpointJournal, root string)
+		want    string
+		file    string
+	}{
+		{"before the write", false, failSign("intent"),
+			"undo failed for a.txt: the file was not restored\n" + interrupted, "AFTER\n"},
+		{"after the write, unconfirmed", false, reappear,
+			"undo failed for a.txt: the file was written, but its restored contents could not be confirmed\n" + interrupted, "user\n"},
+		{"after the contents are confirmed", false, failSign("applied"),
 			"undo failed for a.txt: the file was restored, but its undo record could not be saved\n" + interrupted, "BEFORE\n"},
+		{"after the contents are confirmed, an errno", false, failSignWith("applied", errnoErr),
+			"undo failed for a.txt: the file was restored, but its undo record could not be saved: " + syscall.EACCES.Error() + "\n" + interrupted, "BEFORE\n"},
+		{"created, before the removal", true, failSign("intent"),
+			"undo failed for a.txt: the file was not removed\n" + interrupted, "AFTER\n"},
+		{"created, after the removal, unconfirmed", true, reappear,
+			"undo failed for a.txt: the file was removed, but its removal could not be confirmed\n" + interrupted, "user\n"},
+		{"created, after the removal is confirmed", true, failSign("applied"),
+			"undo failed for a.txt: the file was removed, but its undo record could not be saved\n" + interrupted, absent},
+		{"created, after the removal is confirmed, an errno", true, failSignWith("applied", errnoErr),
+			"undo failed for a.txt: the file was removed, but its undo record could not be saved: " + syscall.EACCES.Error() + "\n" + interrupted, absent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			j, tools, root := newJournalFixture(t)
-			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("BEFORE\n"), 0o600); err != nil {
-				t.Fatal(err)
+			if !tc.created {
+				if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("BEFORE\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			_, _ = beginTestTurn(t, j, "turn")
 			if res := applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "AFTER\n"}); res.IsError {
@@ -315,8 +345,12 @@ func TestUndoFailurePhases(t *testing.T) {
 			if out != tc.want {
 				t.Errorf("undo =\n%q\nwant\n%q", out, tc.want)
 			}
-			if got, ok := readWorkspace(t, root, "a.txt"); !ok || string(got) != tc.file {
-				t.Errorf("a.txt = %q (exists %v), want %q", got, ok, tc.file)
+			got, ok := readWorkspace(t, root, "a.txt")
+			if !ok {
+				got = []byte(absent)
+			}
+			if string(got) != tc.file {
+				t.Errorf("a.txt = %q, want %q", got, tc.file)
 			}
 		})
 	}
