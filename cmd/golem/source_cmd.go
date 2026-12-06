@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -86,17 +87,68 @@ const (
 	sourceDamagedRepair = "this record's ID is damaged, so golem cannot name it"
 )
 
-// The fallbacks of a failed source add or reindex. rag's reasons for a file
-// it refuses (a symbolic link in its path, its size, its encoding) are
-// untyped text that names the file, so the lines state what a managed source
-// must be instead; each is true whatever failed (#917).
-var (
-	sourceRequirement = fmt.Sprintf("a managed source must be valid UTF-8 of at most %d bytes, "+
-		"and a managed file a regular file with no symbolic link in its path", rag.MaxManagedDocumentBytes)
-	sourceAddFailed     = "the source could not be indexed; " + sourceRequirement
-	sourceReindexFailed = "the source could not be reindexed; " + sourceRequirement +
-		"; if a link now stands in a file's path, remove and re-add the source"
+// The fallbacks of a failed source add or reindex (#917).
+const (
+	sourceAddFailed     = "the source could not be indexed"
+	sourceReindexFailed = "the source could not be reindexed"
 )
+
+// sourceFailureText is a failed add or reindex's line: the failure view when
+// it names something golem vouches for, else the fallback and, when golem's
+// own check of the source finds one, the requirement it breaks (#917 B7).
+// rag refuses a link in a managed file's path, an oversized file and content
+// that is not UTF-8 in untyped text that names the file, so golem checks the
+// source itself rather than read that text; finding nothing, the line gives
+// no advice. data is the text of a stdin source; path names a file source;
+// links is whether a link in its path fails (a reindex: an add resolves
+// links first).
+func sourceFailureText(err error, fallback string, data []byte, path string, links bool) string {
+	v := describeFailure(err)
+	if !v.recognized() {
+		if cause := sourceCause(data, path, links); cause != "" {
+			return fallback + "; " + cause
+		}
+	}
+	return v.line(fallback)
+}
+
+// sourceCause is the managed-source requirement golem finds the source
+// breaking, or "".
+func sourceCause(data []byte, path string, links bool) string {
+	if path != "" {
+		if links && pathHasLink(path) {
+			return "a link now stands in the file's path; remove and re-add the source"
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return ""
+		}
+		defer func() { _ = f.Close() }()
+		if data, err = io.ReadAll(io.LimitReader(f, rag.MaxManagedDocumentBytes+1)); err != nil {
+			return ""
+		}
+	}
+	switch {
+	case len(data) > rag.MaxManagedDocumentBytes:
+		return fmt.Sprintf("the file is larger than a managed source's %d-byte limit", rag.MaxManagedDocumentBytes)
+	case data != nil && !utf8.Valid(data):
+		return "the source is not valid UTF-8, as a managed source must be"
+	}
+	return ""
+}
+
+// pathHasLink reports a symbolic link at path or any folder above it, the
+// components rag inspects before it opens a managed file.
+func pathHasLink(path string) bool {
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if info, err := os.Lstat(p); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+		if filepath.Dir(p) == p {
+			return false
+		}
+	}
+}
 
 // noIndexableContent refuses a managed file that produced no chunks. Its
 // Error() is the text it replaced; it has no chain (#917).
@@ -362,7 +414,11 @@ func sourceAddExecute(ctx context.Context, spec sourceAddSpec, stdin io.Reader, 
 		_, _ = fmt.Fprintln(errOut, "golem source add: warning: "+indexCleanupWarning(built.index.policyAffected))
 	}
 	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "golem source add: indexing failed: "+describeFailure(err).line(sourceAddFailed))
+		data, path := []byte(nil), spec.path
+		if spec.text {
+			data, path = []byte(content), ""
+		}
+		_, _ = fmt.Fprintln(errOut, "golem source add: indexing failed: "+sourceFailureText(err, sourceAddFailed, data, path, false))
 		return errSourceFailed
 	}
 	if err := publishSourceGeneration(ctx, dbPath, workspaceID, built); err != nil {
@@ -596,8 +652,13 @@ func sourceReindexExecute(ctx context.Context, configPath, rootFlag, ollamaURL s
 			return errSourceFailed
 		}
 		// The view names a path error's errno words only: the file the row
-		// names is a database value (#917, F19).
-		_, _ = fmt.Fprintln(errOut, "golem source reindex: indexing failed: "+describeFailure(err).line(sourceReindexFailed))
+		// names is a database value (#917, F19). A failed reindex returns
+		// the document, so golem can check its file.
+		origin := ""
+		if doc.Kind == rag.DocumentKindFile {
+			origin = doc.Origin
+		}
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: indexing failed: "+sourceFailureText(err, sourceReindexFailed, nil, origin, true))
 		return errSourceFailed
 	}
 	if err := publishSourceGeneration(ctx, dbPath, workspaceID, built); err != nil {

@@ -1183,31 +1183,54 @@ func TestSourceListLastErrorFixed(t *testing.T) {
 }
 
 // A reindex that rag refuses for a reason it words in untyped text (a link in
-// the file's path, content that is not UTF-8) prints golem's statement of what
-// a managed source must be and the remove-and-re-add repair, never rag's text,
-// which names the file (#917 B7).
+// the file's path, content that is not UTF-8, a file over the size limit)
+// prints the one requirement golem's own check finds the file breaking, never
+// rag's text, which names the file; a refusal golem cannot classify gets the
+// fallback and no advice (#917 B7).
 func TestSourceReindexKeepsRequirements(t *testing.T) {
-	const want = "golem source reindex: indexing failed: the source could not be reindexed; " +
-		"a managed source must be valid UTF-8 of at most 16777216 bytes, and a managed file a regular file with no symbolic link in its path; " +
-		"if a link now stands in a file's path, remove and re-add the source\n"
+	const lead = "golem source reindex: indexing failed: the source could not be reindexed"
 	for _, tc := range []struct {
 		name    string
-		breakIt func(t *testing.T, dir, doc string)
+		breakIt func(t *testing.T, dir, doc string, deps *sourceDeps)
+		want    string
 	}{
-		{"link in the path", func(t *testing.T, dir, _ string) {
+		{"link in the path", func(t *testing.T, dir, _ string, _ *sourceDeps) {
 			moved := dir + "-moved"
 			if err := os.Rename(dir, moved); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Symlink(moved, dir); err != nil {
-				t.Fatal(err)
+				t.Skipf("symlinks unavailable: %v", err)
 			}
-		}},
-		{"not UTF-8", func(t *testing.T, _, doc string) {
+		}, lead + "; a link now stands in the file's path; remove and re-add the source\n"},
+		{"not UTF-8", func(t *testing.T, _, doc string, _ *sourceDeps) {
 			if err := os.WriteFile(doc, []byte("body \xff\xfe"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-		}},
+		}, lead + "; the source is not valid UTF-8, as a managed source must be\n"},
+		{"over the size limit", func(t *testing.T, _, doc string, _ *sourceDeps) {
+			if err := os.WriteFile(doc, bytes.Repeat([]byte("a"), rag.MaxManagedDocumentBytes+1), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, lead + "; the file is larger than a managed source's 16777216-byte limit\n"},
+		// A folder where the file was: rag's refusal is opaque, golem's check
+		// finds none of the three causes, and the line gives no advice.
+		{"unclassified", func(t *testing.T, _, doc string, _ *sourceDeps) {
+			if err := os.Remove(doc); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(doc, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, lead + "\n"},
+		// A readable, valid file whose chunks the embedder refuses: golem's
+		// check finds nothing to advise.
+		{"unclassified, file intact", func(t *testing.T, _, doc string, deps *sourceDeps) {
+			if err := os.WriteFile(doc, []byte("body FAILEMBED"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			deps.embedder = autoIndexTestEmbedder("test/space", "FAILEMBED")
+		}, lead + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			deps, _ := sourceTestDeps(t, "test/space")
@@ -1221,31 +1244,39 @@ func TestSourceReindexKeepsRequirements(t *testing.T) {
 				t.Fatal(err)
 			}
 			id := addTestDoc(t, deps, root, doc)
-			tc.breakIt(t, dir, doc)
+			tc.breakIt(t, dir, doc, &deps)
 			var out, errOut bytes.Buffer
 			err := runSourceWith(context.Background(), []string{"reindex", "-root", root, id}, strings.NewReader(""), &out, &errOut, deps)
-			if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
-				t.Fatalf("err=%v stdout=%q stderr=\n%q\nwant\n%q", err, out.String(), errOut.String(), want)
+			if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != tc.want {
+				t.Fatalf("err=%v stdout=%q stderr=\n%q\nwant\n%q", err, out.String(), errOut.String(), tc.want)
 			}
 			assertNoHostile(t, errOut.String())
 		})
 	}
 }
 
-// An add that rag refuses for untyped reasons states the requirements too.
+// An add that rag refuses names the requirement golem finds broken: a file
+// or a stdin text that is not UTF-8.
 func TestSourceAddKeepsRequirements(t *testing.T) {
+	const want = "golem source add: indexing failed: the source could not be indexed; the source is not valid UTF-8, as a managed source must be\n"
 	deps, _ := sourceTestDeps(t, "test/space")
 	root := t.TempDir()
 	doc := filepath.Join(root, "notes"+hostileMarker+".md")
 	if err := os.WriteFile(doc, []byte("body \xff\xfe"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var out, errOut bytes.Buffer
-	err := runSourceWith(context.Background(), []string{"add", "-root", root, doc}, strings.NewReader(""), &out, &errOut, deps)
-	const want = "golem source add: indexing failed: the source could not be indexed; " +
-		"a managed source must be valid UTF-8 of at most 16777216 bytes, and a managed file a regular file with no symbolic link in its path\n"
-	if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
-		t.Fatalf("err=%v stdout=%q stderr=\n%q\nwant\n%q", err, out.String(), errOut.String(), want)
+	for name, run := range map[string][]string{
+		"file":  {"add", "-root", root, doc},
+		"stdin": {"add", "-root", root, "-text", "-name", "notes"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			err := runSourceWith(context.Background(), run, strings.NewReader("body \xff\xfe"), &out, &errOut, deps)
+			if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
+				t.Fatalf("err=%v stdout=%q stderr=\n%q\nwant\n%q", err, out.String(), errOut.String(), want)
+			}
+			assertNoHostile(t, errOut.String())
+		})
 	}
 }
 
