@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -215,11 +216,21 @@ func isFile(path string) bool {
 // a static check of calls and their source order in each opener, plus the
 // one resolver argument openConfiguredFeedback passes, not a proof of control
 // flow or argument identity. RunHardenedPaths exercises the openers.
+//
+// Resolution is counted, closures included: a function that owns it (a
+// resolution call in want) makes that call exactly once, and a function
+// that consumes a Target (none in want) makes none, so a second resolution
+// beside the first fails here. rag's and llm-bench's openers, which resolve
+// once and hand the Target to a consumer, are in the inventory for that
+// count. Named mutation: call ResolveTarget twice in transcript.Open.
 func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	root := moduleRoot(t)
 	resolveOpen := []string{"sqlitedsn.ResolveTarget", "sqlitedsn.CheckMainFile", "sqlitedsn.EnableWAL"}
 	reresolve := []string{"memory.PrepareDBFile", "memory.SecureDBFiles", "PrepareDBFile", "SecureDBFiles", "prepareDBFile", "chmodDBFiles"}
 	resolvers := append([]string{"sqlitedsn.ResolveTarget"}, reresolve...)
+	// resolution is every call that resolves an input: ResolveTarget, and
+	// the resolvers an opener is handed or calls in its place.
+	resolution := []string{"sqlitedsn.ResolveTarget", "resolve", "resolveJudgeCacheTarget"}
 	for _, opener := range []struct {
 		file, function string
 		want           []string // calls it makes outside closures, in source order
@@ -238,21 +249,32 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		// which hands its check the file it then opens (D16).
 		{"cmd/golem/retrieve_enable.go", "enableRetrieve", []string{"buildGatedRetrieverAt"}, []string{"sqlitedsn."}},
 		{"cmd/golem/tools.go", "buildGatedRetrieverAt", []string{"rag.OpenSQLiteStoreReadOnlyChecked"}, []string{"sqlitedsn.", "rag.OpenSQLiteStoreReadOnly"}},
+		// rag resolves once in each opener and opens that Target.
+		{"rag/sqlite_store.go", "newSQLiteStore", []string{"sqlitedsn.ResolveTarget", "openReadWriteTarget"}, reresolve},
+		{"rag/sqlite_store.go", "newSQLiteStoreCreatingDir", []string{"sqlitedsn.ResolveTarget", "os.MkdirAll", "openReadWriteTarget"}, reresolve},
+		{"rag/sqlite_store.go", "openSQLiteStoreReadOnlyChecked", []string{"sqlitedsn.ResolveTarget", "check", "openReadOnlyTarget"}, reresolve},
+		{"rag/sqlite_store.go", "openReadWriteTarget", []string{"open", "sqlitedsn.CheckMainFile", "sqlitedsn.EnableWAL"}, resolvers},
+		{"rag/sqlite_store.go", "openReadOnlyTarget", []string{"open", "sqlitedsn.CheckMainFile"}, resolvers},
+		// llm-bench resolves -judge-cache once and opens that Target.
+		{"cmd/llm-bench/judge_cache.go", "resolveJudgeCacheTarget", []string{"sqlitedsn.ResolveTarget"}, reresolve},
+		{"cmd/llm-bench/judge_cache.go", "resolveRunJudgeCache", []string{"resolveJudgeCacheTarget"}, resolvers},
+		{"cmd/llm-bench/judge_cache.go", "openJudgeCache", []string{"resolveJudgeCacheTarget"}, resolvers},
+		{"cmd/llm-bench/judge_cache.go", "openJudgeCacheTarget", []string{"sqlitedsn.CheckMainFile"}, resolvers},
 	} {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {
 			fset, body := openerBody(t, root, opener.file, opener.function)
-			// The first call of each name, "pkg.Func" or "Func": calls outside
-			// closures, for the order, and all of them, closures included,
-			// for what is forbidden.
-			calls, all := map[string]token.Pos{}, map[string]token.Pos{}
-			inspect := func(m map[string]token.Pos, closures bool) func(ast.Node) bool {
+			// Every call of each name, "pkg.Func" or "Func", in source
+			// order: calls outside closures, for the order, and all of them,
+			// closures included, for what is counted and forbidden.
+			calls, all := map[string][]token.Pos{}, map[string][]token.Pos{}
+			inspect := func(m map[string][]token.Pos, closures bool) func(ast.Node) bool {
 				return func(node ast.Node) bool {
 					if _, ok := node.(*ast.FuncLit); ok && !closures {
 						return false
 					}
 					if call, ok := node.(*ast.CallExpr); ok {
-						if name := calleeName(call.Fun); name != "" && m[name] == token.NoPos {
-							m[name] = call.Pos()
+						if name := calleeName(call.Fun); name != "" {
+							m[name] = append(m[name], call.Pos())
 						}
 					}
 					return true
@@ -260,9 +282,20 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 			}
 			ast.Inspect(body, inspect(calls, false))
 			ast.Inspect(body, inspect(all, true))
+			for _, name := range resolution {
+				switch n := len(all[name]); {
+				case slices.Contains(opener.want, name) && n != 1:
+					t.Errorf("%s calls %s %d times; it owns its input's one resolution", opener.function, name, n)
+				case !slices.Contains(opener.want, name) && n != 0:
+					t.Errorf("%s calls %s at %s; it acts on a Target it was given, so it resolves nothing", opener.function, name, fset.Position(all[name][0]))
+				}
+			}
 			var previous token.Pos
 			for _, name := range opener.want {
-				pos := calls[name]
+				var pos token.Pos
+				if len(calls[name]) > 0 {
+					pos = calls[name][0]
+				}
 				if pos == token.NoPos {
 					t.Errorf("hardened opener %s does not call %s", opener.function, name)
 				} else if pos < previous {
@@ -273,7 +306,7 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 			for _, name := range opener.forbid {
 				for called, pos := range all {
 					if called == name || strings.HasSuffix(name, ".") && strings.HasPrefix(called, name) {
-						t.Errorf("hardened opener %s calls %s at %s; it must act on the one Target it was given or resolved", opener.function, called, fset.Position(pos))
+						t.Errorf("hardened opener %s calls %s at %s; it must act on the one Target it was given or resolved", opener.function, called, fset.Position(pos[0]))
 					}
 				}
 			}
