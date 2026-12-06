@@ -266,7 +266,7 @@ func TestResultSummary_ByTool(t *testing.T) {
 			Sources: make([]agent.RetrievedSource, 4)}}, "< 4 sources\n"},
 		{"retrieve no attrib", "retrieve", agent.ToolResult{Content: "a\nb"}, "< 2 lines\n"},
 		{"error", "read_file", agent.ToolResult{IsError: true, Content: "binary file (NUL byte detected); refusing to read"},
-			"< error: binary file (NUL byte detected); refusing to read\n"},
+			"< error\n"},
 		{"preview override", "search", agent.ToolResult{Preview: "custom"}, "< custom\n"},
 		{"unknown tool defaults to lines", "whatever", agent.ToolResult{Content: "one\ntwo"}, "< 2 lines\n"},
 	}

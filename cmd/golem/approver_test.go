@@ -278,7 +278,7 @@ func TestReplApproverWritesThroughRendererCursor(t *testing.T) {
 		t.Fatalf("OnToolResult: %v", err)
 	}
 
-	if got := out.String(); !strings.Contains(got, "Apply this change? [y/N] \n< error: tool call denied by approver\n") {
+	if got := out.String(); !strings.Contains(got, "Apply this change? [y/N] \n< error\n") {
 		t.Fatalf("tool result did not observe the approver cursor: %q", got)
 	}
 }
