@@ -175,8 +175,8 @@ func isFile(path string) bool {
 
 // moduleGoFiles returns every non-test .go file of the module outside this
 // package, root-relative and slash-separated, build-tagged files included.
-// It skips hidden and "_" directories, testdata, docs, vendor and nested
-// modules.
+// It skips hidden and "_" directories, testdata, vendor, nested modules and
+// the module root's docs; a docs directory anywhere else is walked.
 func moduleGoFiles(t *testing.T, root string) []string {
 	t.Helper()
 	self, err := filepath.Abs(".")
@@ -193,7 +193,7 @@ func moduleGoFiles(t *testing.T, root string) []string {
 				return nil
 			}
 			name := d.Name()
-			if path == self || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" || name == "docs" || name == "vendor" || isFile(filepath.Join(path, "go.mod")) {
+			if path == self || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" || (name == "docs" && filepath.Dir(path) == root) || name == "vendor" || isFile(filepath.Join(path, "go.mod")) {
 				return filepath.SkipDir
 			}
 			return nil
