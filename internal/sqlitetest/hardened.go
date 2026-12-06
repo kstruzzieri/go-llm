@@ -59,9 +59,7 @@ func RunHardenedPaths(t *testing.T, opts HardenedPathsOptions) {
 	}
 	link := func(t *testing.T, target, name string) {
 		t.Helper()
-		if err := os.Symlink(target, name); err != nil {
-			t.Skipf("symlinks unavailable: %v", err)
-		}
+		Symlink(t, target, name)
 	}
 	slash := func(p string) string { // a URI filename for an absolute path, escaped
 		p = filepath.ToSlash(p)

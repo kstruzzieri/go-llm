@@ -177,9 +177,7 @@ func TestDSNRAGPathA8UncleanPWD(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(r, "B"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(r, "A", "sub"), filepath.Join(r, "B", "link")); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
+	sqlitetest.Symlink(t, filepath.Join(r, "A", "sub"), filepath.Join(r, "B", "link"))
 	decoy := filepath.Join(r, "B", "missing", "rag.db")
 	seedDSNMarker(t, decoy, "decoy at B/missing")
 	want := filepath.Join(r, "A", "missing", "rag.db")
@@ -199,9 +197,13 @@ func TestDSNRAGPathA8UncleanPWD(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	assertDirNames(t, filepath.Join(r, "A"), "missing", "sub")
-	assertDirNames(t, filepath.Join(r, "B"), "link", "missing")
-	assertDirNames(t, filepath.Join(r, "B", "missing"), "rag.db")
+	// Exactly the fixture and the one folder and file the start created, on
+	// the kernel side; checked before this test's own reads of either file.
+	tree := map[string]string{
+		"A": "dir", "A/sub": "dir", "A/missing": "dir", "A/missing/rag.db": "file",
+		"B": "dir", "B/link": "symlink", "B/missing": "dir", "B/missing/rag.db": "file",
+	}
+	sqlitetest.AssertTree(t, r, tree)
 	if m := dsnMarkerAt(t, want); m != "first start" {
 		t.Errorf("marker at %s = %q, want the first start's", want, m)
 	}
@@ -221,6 +223,7 @@ func TestDSNRAGPathA8UncleanPWD(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+	sqlitetest.AssertTree(t, r, tree) // the second start created nothing
 	if m := dsnMarkerAt(t, decoy); m != "decoy at B/missing" {
 		t.Errorf("decoy marker = %q, want it unchanged", m)
 	}
@@ -244,9 +247,7 @@ func TestDSNRAGPathA8OneResolution(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(r, "B"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(r+"/A/new/../work", filepath.Join(r, "B", "l")); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
+	sqlitetest.Symlink(t, r+"/A/new/../work", filepath.Join(r, "B", "l"))
 	decoy := filepath.Join(r, "B", "new", "rag.db")
 	seedDSNMarker(t, decoy, "decoy at B/new")
 	want := filepath.Join(r, "A", "new", "rag.db")
@@ -266,9 +267,12 @@ func TestDSNRAGPathA8OneResolution(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	assertDirNames(t, filepath.Join(r, "A"), "new", "work")
-	assertDirNames(t, filepath.Join(r, "B"), "l", "new")
-	assertDirNames(t, filepath.Join(r, "B", "new"), "rag.db")
+	// Exactly the fixture and the one folder and file the start created;
+	// checked before this test's own reads of either file.
+	sqlitetest.AssertTree(t, r, map[string]string{
+		"A": "dir", "A/work": "dir", "A/new": "dir", "A/new/rag.db": "file",
+		"B": "dir", "B/l": "symlink", "B/new": "dir", "B/new/rag.db": "file",
+	})
 	if m := dsnMarkerAt(t, want); m != "A/new" {
 		t.Errorf("marker at %s = %q, want the store's", want, m)
 	}

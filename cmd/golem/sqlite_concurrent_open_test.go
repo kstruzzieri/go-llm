@@ -222,9 +222,7 @@ func TestFeedbackGuardChecksTheFileSQLiteOpens(t *testing.T) {
 			if runtime.GOOS == "windows" {
 				t.Skip("Windows SQLite resolves .. lexically")
 			}
-			if err := os.Symlink(filepath.Join(root, "sub"), filepath.Join(outside, "link")); err != nil {
-				t.Skipf("symlinks unavailable: %v", err)
-			}
+			sqlitetest.Symlink(t, filepath.Join(root, "sub"), filepath.Join(outside, "link"))
 			return golemFileURI(filepath.Join(outside, "link") + "/../x.db")
 		},
 	}
@@ -359,9 +357,7 @@ func TestFeedbackRefusesBeforeTheWriter(t *testing.T) {
 			t.Fatal(err)
 		}
 		missing := filepath.Join(outside, "missing.db")
-		if err := os.Symlink(missing, db); err != nil {
-			t.Skipf("symlinks unavailable: %v", err)
-		}
+		sqlitetest.Symlink(t, missing, db)
 		t.Chdir(root)
 		svc, issue := openConfiguredFeedback(t.Context(), true, root, "", getenv, func(string) {}, opener)
 		// The default path's own validation cannot resolve the link.
@@ -404,9 +400,7 @@ func TestFeedbackDefaultPathChecksTheFileItOpens(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, link); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
+	sqlitetest.Symlink(t, outside, link)
 	retarget := func(target string) {
 		t.Helper()
 		next := link + ".next"
@@ -462,9 +456,7 @@ func TestChmodIndexDBFilesFollowsTheFileSQLiteOpens(t *testing.T) {
 		}
 	}
 	link := filepath.Join(dir, "index.db")
-	if err := os.Symlink(target, link); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
+	sqlitetest.Symlink(t, target, link)
 	if err := chmodIndexDBFiles(link); err != nil {
 		t.Fatal(err)
 	}
@@ -502,9 +494,7 @@ func TestOpenMemoryRuntimeKeysBesideTheFileSQLiteOpens(t *testing.T) {
 	if err := os.WriteFile(target, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, dbPath); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
+	sqlitetest.Symlink(t, target, dbPath)
 	rt := openMemoryRuntime(t.Context(), getenv, "/some/workspace/root", false, true, nil)
 	if rt.records == nil {
 		t.Fatalf("agent memory not opened: %+v", rt.issues)

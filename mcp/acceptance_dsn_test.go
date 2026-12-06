@@ -35,6 +35,9 @@ type dsnOpener struct {
 	needsFile bool          // refuses an input naming no file for a reason of its own
 	busy      time.Duration // what a replacement connection reports; 0 when not asserted
 	immediate bool          // a replacement connection's transaction takes the write lock at BEGIN (RAG's read-write openers)
+	// beside is what the opener keeps next to its database x.db after the
+	// close, by name relative to the database's folder, and kind.
+	beside map[string]string
 	// seed, set for an opener that exposes no database, stores a record
 	// with a unique token in the database at absolute path, through the
 	// store itself opened by that path, and returns the token. Transcripts
@@ -134,6 +137,7 @@ func dsnOpeners() []dsnOpener {
 		{
 			name:      "memory.OpenRecordStore",
 			needsFile: true,
+			beside:    map[string]string{"x.db.keys": "dir", "x.db.keys/current.pem": "file"}, // the signing key
 			seed: func(t *testing.T, path string) string {
 				rt, err := memory.OpenRecordStore(t.Context(), path, recordStoreConfig)
 				if err != nil {
@@ -237,8 +241,9 @@ func tablesAt(t *testing.T, path string) []string {
 // through it on a connection opened after the first, with the busy_timeout
 // and transaction mode o promises, and the snapshot refuses a write; without
 // one, the record seedStore stored at want under token is read back through
-// the store.
-func assertOpened(t *testing.T, o dsnOpener, h dsnHandle, want, marker, token string) {
+// the store. afterClose runs right after the close, before this check reads
+// want again (a read-only read of a WAL database leaves its sidecars).
+func assertOpened(t *testing.T, o dsnOpener, h dsnHandle, want, marker, token string, afterClose ...func()) {
 	t.Helper()
 	if h.db != nil {
 		h.db.SetMaxIdleConns(0) // every statement below runs on a new connection
@@ -264,6 +269,9 @@ func assertOpened(t *testing.T, o dsnOpener, h dsnHandle, want, marker, token st
 	}
 	if err := h.close(); err != nil {
 		t.Fatalf("close %s: %v", o.name, err)
+	}
+	for _, f := range afterClose {
+		f()
 	}
 	if m := dsnMarkerAt(t, want); m != marker {
 		t.Errorf("marker at %s = %q after %s, want %q", want, m, o.name, marker)
@@ -294,66 +302,85 @@ func fileSnapshot(t *testing.T, dir string) map[string]string {
 	return snap
 }
 
-// enterOrdinaryDir enters a working directory the ordinary way, through a
-// symlink as a shell's cd does: the kernel's working directory is
-// <root>/real/work and $PWD is <root>/link/work, clean and naming the same
-// directory (spec §5.3, D12). It returns that directory and its parent,
-// where an anchor at the wrong root would land.
-func enterOrdinaryDir(t *testing.T) (cwd, parent string) {
+// enterOrdinaryDir enters <root>/real/work, a fresh working directory, and
+// returns root, that directory and its parent, where an anchor at the wrong
+// root would land. Physical (alias false), $PWD and the kernel both spell
+// it <root>/real/work. Through an alias, as a shell's cd through a symlink
+// does, $PWD is <root>/link/work, clean and naming the same directory
+// (spec §5.3, D12); the link fails the fixture on Unix (spec §12).
+func enterOrdinaryDir(t *testing.T, alias bool) (root, cwd, parent string) {
 	t.Helper()
-	root := dsnTempDir(t)
+	root = dsnTempDir(t)
 	parent = filepath.Join(root, "real")
 	cwd = filepath.Join(parent, "work")
 	if err := os.MkdirAll(cwd, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(parent, filepath.Join(root, "link")); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
+	pwd := cwd
+	if alias {
+		sqlitetest.Symlink(t, parent, filepath.Join(root, "link"))
+		pwd = filepath.Join(root, "link", "work")
 	}
-	t.Chdir(filepath.Join(root, "link", "work"))
-	if wd, err := os.Getwd(); err != nil || wd != filepath.Join(root, "link", "work") {
-		t.Fatalf("fixture: os.Getwd() = %q, %v; want $PWD, the symlinked spelling", wd, err)
+	t.Chdir(pwd)
+	if wd, err := os.Getwd(); err != nil || wd != pwd {
+		t.Fatalf("fixture: os.Getwd() = %q, %v; want $PWD, %s", wd, err, pwd)
 	}
-	return cwd, parent
+	return root, cwd, parent
+}
+
+// ordinaryTree is what enterOrdinaryDir's root holds after a row opened
+// <root>/real/work/x.db and closed it, with the decoy <root>/real/x.db:
+// nothing else, at any depth, but the link when alias and the files an
+// opener keeps beside its database by design (extra, relative to the
+// working directory).
+func ordinaryTree(alias bool, extra map[string]string) map[string]string {
+	tree := map[string]string{"real": "dir", "real/x.db": "file", "real/work": "dir", "real/work/x.db": "file"}
+	if alias {
+		tree["link"] = "symlink"
+	}
+	for name, kind := range extra {
+		tree["real/work/"+name] = kind
+	}
+	return tree
 }
 
 // TestOrdinaryRelativeInputsDoNotMove is Review Focus 1 for the library and
 // MCP openers (#891, spec §9.1): #891 anchors relative URIs (D1) and
 // read-only plain paths (D9) at the kernel's working directory, and that
-// must move nothing from an ordinary one. From a working directory entered
-// through a symlink, file:x.db and x.db, each with a fresh fixture, open the
-// seeded x.db there: its marker reads back through the opener's database on
-// a replacement connection that keeps the opener's busy_timeout and
-// transaction mode, or, for an opener exposing no database, a unique record
-// stored in that file reads back through the store; the decoy one level up,
-// where an anchor at the wrong root lands, and its folder are untouched; the
-// working directory gains nothing but x.db's own files. Named mutations:
-// anchor a relative input at the working directory's parent (every row
-// opens the decoy); skip the walk, so a $PWD-anchored plain path keeps its
-// symlinked spelling (the x.db rows fail the first-connection check).
+// must move nothing from an ordinary one. From a physical working directory,
+// the no-alias baseline, and from one entered through a symlink, file:x.db
+// and x.db, each with a fresh fixture, open the seeded x.db there: its
+// marker reads back through the opener's database on a replacement
+// connection that keeps the opener's busy_timeout and transaction mode, or,
+// for an opener exposing no database, a unique record stored in that file
+// reads back through the store; the decoy one level up, where an anchor at
+// the wrong root lands, is untouched; after the close the fixture holds
+// exactly its own entries, kinds included, and the files the opener keeps
+// beside its database. Named mutations: anchor a relative input at the
+// working directory's parent (every row opens the decoy); skip the walk, so
+// a $PWD-anchored plain path keeps its symlinked spelling (the alias x.db
+// rows fail the first-connection check).
 func TestOrdinaryRelativeInputsDoNotMove(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
-	for _, o := range dsnOpeners() {
-		for _, in := range []string{"x.db", "file:x.db"} {
-			t.Run(o.name+"/"+in, func(t *testing.T) {
-				cwd, parent := enterOrdinaryDir(t)
-				want, decoy := filepath.Join(cwd, "x.db"), filepath.Join(parent, "x.db")
-				seedDSNMarker(t, want, "cwd")
-				seedDSNMarker(t, decoy, "parent")
-				token := seedStore(t, o, want)
-				h, err := o.open(t, in)
-				if err != nil {
-					t.Fatalf("%s(%q): %v", o.name, in, err)
-				}
-				assertOpened(t, o, h, want, "cwd", token)
-				assertUntouched(t, decoy, "parent")
-				assertDirNames(t, parent, "work", "x.db")
-				for _, name := range dirNames(t, cwd) {
-					if !strings.HasPrefix(name, "x.db") && name != ".keys" {
-						t.Errorf("%s(%q) created %s in the working directory", o.name, in, name)
+	for _, alias := range []bool{false, true} {
+		for _, o := range dsnOpeners() {
+			for _, in := range []string{"x.db", "file:x.db"} {
+				t.Run(map[bool]string{false: "physical", true: "alias"}[alias]+"/"+o.name+"/"+in, func(t *testing.T) {
+					root, cwd, parent := enterOrdinaryDir(t, alias)
+					want, decoy := filepath.Join(cwd, "x.db"), filepath.Join(parent, "x.db")
+					seedDSNMarker(t, want, "cwd")
+					seedDSNMarker(t, decoy, "parent")
+					token := seedStore(t, o, want)
+					h, err := o.open(t, in)
+					if err != nil {
+						t.Fatalf("%s(%q): %v", o.name, in, err)
 					}
-				}
-			})
+					assertOpened(t, o, h, want, "cwd", token, func() {
+						sqlitetest.AssertTree(t, root, ordinaryTree(alias, o.beside))
+					})
+					assertUntouched(t, decoy, "parent")
+				})
+			}
 		}
 	}
 }

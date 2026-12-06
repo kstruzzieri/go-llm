@@ -84,10 +84,17 @@ func walMainFile(t *testing.T, dsn string) string {
 	return file
 }
 
+// symlinkOrSkip makes link a symbolic link to target for a fixture. On Unix
+// a refusal fails t (spec §12 runs every case a symlink can reproduce on
+// every Unix); on Windows, where making one needs a privilege, it skips t.
+// sqlitetest.Symlink is the same rule; this package cannot import it.
 func symlinkOrSkip(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Fatalf("fixture: symlink %s -> %s: %v", link, target, err)
 	}
 }
 

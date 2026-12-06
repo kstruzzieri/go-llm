@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -61,7 +60,7 @@ func benchMarkerAt(t *testing.T, path string) string {
 // be the seeded database at want holding marker, read through the cache's
 // database on a connection opened after the first, which keeps the 5 s
 // busy_timeout.
-func assertJudgeCacheOpened(t *testing.T, o judgeCacheOpener, c *sqliteJudgeCache, want, marker string) {
+func assertJudgeCacheOpened(t *testing.T, o judgeCacheOpener, c *sqliteJudgeCache, want, marker string, afterClose ...func()) {
 	t.Helper()
 	c.db.SetMaxIdleConns(0) // every statement below runs on a new connection
 	if got := judgeCacheQuery(t, c.db, "SELECT v FROM marker"); got != marker {
@@ -71,6 +70,9 @@ func assertJudgeCacheOpened(t *testing.T, o judgeCacheOpener, c *sqliteJudgeCach
 	sqlitetest.AssertNewConnectionBusyTimeout(t, c.db, 5*time.Second)
 	if err := c.Close(); err != nil {
 		t.Fatalf("close the %s cache: %v", o.name, err)
+	}
+	for _, f := range afterClose {
+		f()
 	}
 	if m := benchMarkerAt(t, want); m != marker {
 		t.Errorf("marker at %s = %q after the %s open, want %q", want, m, o.name, marker)
@@ -101,12 +103,13 @@ func benchDirNames(t *testing.T, dir string) []string {
 	return names
 }
 
-// enterOrdinaryDir enters a working directory the ordinary way, through a
-// symlink as a shell's cd does: the kernel's working directory is
-// <root>/real/work and $PWD is <root>/link/work, clean and naming the same
-// directory (spec §5.3). It returns that directory and its parent, where an
-// anchor at the wrong root would land.
-func enterOrdinaryDir(t *testing.T) (cwd, parent string) {
+// enterOrdinaryDir enters <root>/real/work, a fresh working directory, and
+// returns root, that directory and its parent, where an anchor at the wrong
+// root would land. Physical (alias false), $PWD and the kernel both spell
+// it <root>/real/work. Through an alias, as a shell's cd through a symlink
+// does, $PWD is <root>/link/work, clean and naming the same directory
+// (spec §5.3); the link fails the fixture on Unix (spec §12).
+func enterOrdinaryDir(t *testing.T, alias bool) (root, cwd, parent string) {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -117,52 +120,61 @@ func enterOrdinaryDir(t *testing.T) (cwd, parent string) {
 	if err := os.MkdirAll(cwd, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(parent, filepath.Join(root, "link")); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
+	pwd := cwd
+	if alias {
+		sqlitetest.Symlink(t, parent, filepath.Join(root, "link"))
+		pwd = filepath.Join(root, "link", "work")
 	}
-	t.Chdir(filepath.Join(root, "link", "work"))
-	if wd, err := os.Getwd(); err != nil || wd != filepath.Join(root, "link", "work") {
-		t.Fatalf("fixture: os.Getwd() = %q, %v; want $PWD, the symlinked spelling", wd, err)
+	t.Chdir(pwd)
+	if wd, err := os.Getwd(); err != nil || wd != pwd {
+		t.Fatalf("fixture: os.Getwd() = %q, %v; want $PWD, %s", wd, err, pwd)
 	}
-	return cwd, parent
+	return root, cwd, parent
 }
 
 // TestOrdinaryRelativeInputsDoNotMove is Review Focus 1 for the judge cache
 // (#891, spec §9.1): #891 anchors its relative URIs (D1) and plain paths
 // (D9) at the kernel's working directory, and that must move nothing from an
-// ordinary one. From a working directory entered through a symlink,
-// file:x.db and x.db open the seeded x.db there, through the run's guarded
-// resolution and through -calibrate's open: its marker reads back through
-// the cache on a replacement connection with the 5 s busy_timeout, the
-// decoy one level up, where an anchor at the wrong root lands, keeps its
-// bytes, and its folder gains nothing. Each run row runs in a process of its
-// own, so D13's stop fails only that row. Named mutation: anchor a relative
-// input at the working directory's parent (every row opens the decoy).
+// ordinary one. From a physical working directory, the no-alias baseline,
+// and from one entered through a symlink, file:x.db and x.db open the
+// seeded x.db there, through the run's guarded resolution and through
+// -calibrate's open: its marker reads back through the cache on a
+// replacement connection with the 5 s busy_timeout, the decoy one level up,
+// where an anchor at the wrong root lands, keeps its bytes, and after the
+// close the fixture holds exactly its own entries, kinds included. Each run
+// row runs in a process of its own, so D13's stop fails only that row.
+// Named mutation: anchor a relative input at the working directory's parent
+// (every row opens the decoy).
 func TestOrdinaryRelativeInputsDoNotMove(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
-	for _, o := range judgeCacheOpeners() {
-		for _, in := range []string{"x.db", "file:x.db"} {
-			t.Run(o.name+"/"+in, func(t *testing.T) {
-				if !o.isolate(t) {
-					return
-				}
-				cwd, parent := enterOrdinaryDir(t)
-				want, decoy := filepath.Join(cwd, "x.db"), filepath.Join(parent, "x.db")
-				seedMarkerDB(t, want, "cwd")
-				seedMarkerDB(t, decoy, "parent")
-				before := fileBytes(t, decoy)
-				c, err := o.open(t, in)
-				if err != nil {
-					t.Fatalf("%s(%q): %v", o.name, in, err)
-				}
-				assertJudgeCacheOpened(t, o, c, want, "cwd")
-				if !bytes.Equal(fileBytes(t, decoy), before) {
-					t.Errorf("decoy %s changed", decoy)
-				}
-				if got := benchDirNames(t, parent); !slices.Equal(got, []string{"work", "x.db"}) {
-					t.Errorf("%s holds %q, want only work and x.db", parent, got)
-				}
-			})
+	for _, alias := range []bool{false, true} {
+		for _, o := range judgeCacheOpeners() {
+			for _, in := range []string{"x.db", "file:x.db"} {
+				t.Run(map[bool]string{false: "physical", true: "alias"}[alias]+"/"+o.name+"/"+in, func(t *testing.T) {
+					if !o.isolate(t) {
+						return
+					}
+					root, cwd, parent := enterOrdinaryDir(t, alias)
+					want, decoy := filepath.Join(cwd, "x.db"), filepath.Join(parent, "x.db")
+					seedMarkerDB(t, want, "cwd")
+					seedMarkerDB(t, decoy, "parent")
+					before := fileBytes(t, decoy)
+					c, err := o.open(t, in)
+					if err != nil {
+						t.Fatalf("%s(%q): %v", o.name, in, err)
+					}
+					assertJudgeCacheOpened(t, o, c, want, "cwd", func() {
+						tree := map[string]string{"real": "dir", "real/x.db": "file", "real/work": "dir", "real/work/x.db": "file"}
+						if alias {
+							tree["link"] = "symlink"
+						}
+						sqlitetest.AssertTree(t, root, tree)
+					})
+					if !bytes.Equal(fileBytes(t, decoy), before) {
+						t.Errorf("decoy %s changed", decoy)
+					}
+				})
+			}
 		}
 	}
 }
@@ -190,9 +202,7 @@ func TestA2SymlinkRetargetIsNotFollowed(t *testing.T) {
 				a, b, link := filepath.Join(dir, "A.db"), filepath.Join(dir, "B.db"), filepath.Join(dir, "link.db")
 				seedMarkerDB(t, a, "A")
 				seedMarkerDB(t, b, "B")
-				if err := os.Symlink(a, link); err != nil {
-					t.Skipf("symlinks unavailable: %v", err)
-				}
+				sqlitetest.Symlink(t, a, link)
 				c, err := o.open(t, in)
 				if err != nil {
 					t.Fatalf("%s(%q): %v", o.name, in, err)

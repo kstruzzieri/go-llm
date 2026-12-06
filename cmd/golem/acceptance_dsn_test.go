@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -68,7 +67,7 @@ func golemMarkerAt(t *testing.T, path string) string {
 // golemAssertOpened checks, then closes, what o opened, which must be the
 // seeded database at want holding marker, read through the opener's database
 // on a connection opened after the first, which keeps o's busy_timeout.
-func golemAssertOpened(t *testing.T, o golemDSNOpener, db *sql.DB, closeFn func() error, want, marker string) {
+func golemAssertOpened(t *testing.T, o golemDSNOpener, db *sql.DB, closeFn func() error, want, marker string, afterClose ...func()) {
 	t.Helper()
 	db.SetMaxIdleConns(0) // every statement below runs on a new connection
 	var got string
@@ -77,8 +76,19 @@ func golemAssertOpened(t *testing.T, o golemDSNOpener, db *sql.DB, closeFn func(
 		t.Fatalf("%s opened the database marked %q (%v); want %q, the one at %s", o.name, got, err, marker, want)
 	}
 	sqlitetest.AssertNewConnectionBusyTimeout(t, db, o.busy)
+	// Close as a running Golem does, with db's own connection open: the
+	// feedback writer then closes after its read-only weight reader, and a
+	// read-write last close removes the WAL sidecars (a read-only one keeps
+	// them).
+	db.SetMaxIdleConns(1)
+	if err := db.PingContext(t.Context()); err != nil {
+		t.Fatalf("%s: %v", o.name, err)
+	}
 	if err := closeFn(); err != nil {
 		t.Fatalf("close %s: %v", o.name, err)
+	}
+	for _, f := range afterClose {
+		f()
 	}
 	if m := golemMarkerAt(t, want); m != marker {
 		t.Errorf("marker at %s = %q after %s, want %q", want, m, o.name, marker)
@@ -144,81 +154,93 @@ func ragDBSpace(t *testing.T, input, shown string) string {
 	}
 }
 
-// enterOrdinaryDir enters a working directory the ordinary way, through a
-// symlink as a shell's cd does: the kernel's working directory is
-// <root>/real/work and $PWD is <root>/link/work, clean and naming the same
-// directory (spec §5.3, D12). It returns that directory and its parent,
-// where an anchor at the wrong root would land.
-func enterOrdinaryDir(t *testing.T) (cwd, parent string) {
+// enterOrdinaryDir enters <root>/real/work, a fresh working directory, and
+// returns root, that directory and its parent, where an anchor at the wrong
+// root would land. Physical (alias false), $PWD and the kernel both spell
+// it <root>/real/work. Through an alias, as a shell's cd through a symlink
+// does, $PWD is <root>/link/work, clean and naming the same directory
+// (spec §5.3, D12); the link fails the fixture on Unix (spec §12).
+func enterOrdinaryDir(t *testing.T, alias bool) (root, cwd, parent string) {
 	t.Helper()
-	root := physicalTempDir(t)
+	root = physicalTempDir(t)
 	parent = filepath.Join(root, "real")
 	cwd = filepath.Join(parent, "work")
 	if err := os.MkdirAll(cwd, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(parent, filepath.Join(root, "link")); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
+	pwd := cwd
+	if alias {
+		sqlitetest.Symlink(t, parent, filepath.Join(root, "link"))
+		pwd = filepath.Join(root, "link", "work")
 	}
-	t.Chdir(filepath.Join(root, "link", "work"))
-	if wd, err := os.Getwd(); err != nil || wd != filepath.Join(root, "link", "work") {
-		t.Fatalf("fixture: os.Getwd() = %q, %v; want $PWD, the symlinked spelling", wd, err)
+	t.Chdir(pwd)
+	if wd, err := os.Getwd(); err != nil || wd != pwd {
+		t.Fatalf("fixture: os.Getwd() = %q, %v; want $PWD, %s", wd, err, pwd)
 	}
-	return cwd, parent
+	return root, cwd, parent
+}
+
+// ordinaryTree is what enterOrdinaryDir's root holds once a row opened
+// <root>/real/work/x.db and closed it, with the decoy <root>/real/x.db:
+// nothing else, at any depth, but the link when alias.
+func ordinaryTree(alias bool) map[string]string {
+	tree := map[string]string{"real": "dir", "real/x.db": "file", "real/work": "dir", "real/work/x.db": "file"}
+	if alias {
+		tree["link"] = "symlink"
+	}
+	return tree
 }
 
 // TestOrdinaryRelativeInputsDoNotMove is Review Focus 1 for Golem's openers
 // (#891, spec §9.1): the session store, the feedback writer and -rag-db.
 // #891 anchors relative URIs (D1) and -rag-db's plain paths (D9) at the
 // kernel's working directory, and that must move nothing from an ordinary
-// one. From a working directory entered through a symlink, file:x.db and
-// x.db open the seeded x.db there: the session's and the writer's marker
-// reads back through the opener on a replacement connection with its
-// busy_timeout, and -rag-db registers the index whose vector space matches
-// and names its file. The decoy one level up, where an anchor at the wrong
-// root lands, keeps its bytes, and its folder gains nothing. Named
+// one. From a physical working directory, the no-alias baseline, and from
+// one entered through a symlink, file:x.db and x.db open the seeded x.db
+// there: the session's and the writer's marker reads back through the
+// opener on a replacement connection with its busy_timeout, and -rag-db
+// registers the index whose vector space matches and names its file. The
+// decoy one level up, where an anchor at the wrong root lands, keeps its
+// bytes, and the fixture holds exactly its own entries, kinds included,
+// after the close (the read-only -rag-db open changes none). Named
 // mutations: anchor a relative input at the working directory's parent
-// (every row opens the decoy); skip the walk (the session and feedback x.db
-// rows fail the first-connection check).
+// (every row opens the decoy); skip the walk (the alias session and
+// feedback x.db rows fail the first-connection check).
 func TestOrdinaryRelativeInputsDoNotMove(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
-	for _, in := range []string{"x.db", "file:x.db"} {
-		for _, o := range golemDSNOpeners() {
-			t.Run(o.name+"/"+in, func(t *testing.T) {
-				cwd, parent := enterOrdinaryDir(t)
+	for _, alias := range []bool{false, true} {
+		kind := map[bool]string{false: "physical", true: "alias"}[alias]
+		for _, in := range []string{"x.db", "file:x.db"} {
+			for _, o := range golemDSNOpeners() {
+				t.Run(kind+"/"+o.name+"/"+in, func(t *testing.T) {
+					root, cwd, parent := enterOrdinaryDir(t, alias)
+					want, decoy := filepath.Join(cwd, "x.db"), filepath.Join(parent, "x.db")
+					seedMarkerDB(t, want, "cwd")
+					seedMarkerDB(t, decoy, "parent")
+					before := readBytes(t, decoy)
+					db, closeFn, err := o.open(t, in)
+					if err != nil {
+						t.Fatalf("%s(%q): %v", o.name, in, err)
+					}
+					golemAssertOpened(t, o, db, closeFn, want, "cwd", func() {
+						sqlitetest.AssertTree(t, root, ordinaryTree(alias))
+					})
+					golemAssertUntouched(t, decoy, before)
+				})
+			}
+			t.Run(kind+"/rag-db/"+in, func(t *testing.T) {
+				root, cwd, parent := enterOrdinaryDir(t, alias)
 				want, decoy := filepath.Join(cwd, "x.db"), filepath.Join(parent, "x.db")
-				seedMarkerDB(t, want, "cwd")
-				seedMarkerDB(t, decoy, "parent")
-				before := readBytes(t, decoy)
-				db, closeFn, err := o.open(t, in)
-				if err != nil {
-					t.Fatalf("%s(%q): %v", o.name, in, err)
+				seedRAGDBIndex(t, want, ragDBSpaceWant)
+				seedRAGDBIndex(t, decoy, ragDBSpaceDecoy)
+				before, tree := readBytes(t, decoy), sqlitetest.Tree(t, root)
+				if got := ragDBSpace(t, in, want); got != ragDBSpaceWant {
+					t.Errorf("-rag-db %q opened the index of space %q; want %q, the one at %s", in, got, ragDBSpaceWant, want)
 				}
-				golemAssertOpened(t, o, db, closeFn, want, "cwd")
 				golemAssertUntouched(t, decoy, before)
-				if got := dirNames(t, parent); !slices.Equal(got, []string{"work", "x.db"}) {
-					t.Errorf("%s holds %q, want only work and x.db", parent, got)
-				}
+				sqlitetest.AssertTree(t, root, tree)
 			})
 		}
-		t.Run("rag-db/"+in, func(t *testing.T) {
-			cwd, parent := enterOrdinaryDir(t)
-			want, decoy := filepath.Join(cwd, "x.db"), filepath.Join(parent, "x.db")
-			seedRAGDBIndex(t, want, ragDBSpaceWant)
-			seedRAGDBIndex(t, decoy, ragDBSpaceDecoy)
-			before := readBytes(t, decoy)
-			parentNames, cwdNames := dirNames(t, parent), dirNames(t, cwd)
-			if got := ragDBSpace(t, in, want); got != ragDBSpaceWant {
-				t.Errorf("-rag-db %q opened the index of space %q; want %q, the one at %s", in, got, ragDBSpaceWant, want)
-			}
-			golemAssertUntouched(t, decoy, before)
-			if got := dirNames(t, parent); !slices.Equal(got, parentNames) {
-				t.Errorf("%s holds %q after the read-only open, want %q", parent, got, parentNames)
-			}
-			if got := dirNames(t, cwd); !slices.Equal(got, cwdNames) {
-				t.Errorf("%s holds %q after the read-only open, want %q", cwd, got, cwdNames)
-			}
-		})
 	}
 }
 
@@ -239,9 +261,7 @@ func TestA2SymlinkRetargetIsNotFollowed(t *testing.T) {
 				a, b, link := filepath.Join(dir, "A.db"), filepath.Join(dir, "B.db"), filepath.Join(dir, "link.db")
 				seedMarkerDB(t, a, "A")
 				seedMarkerDB(t, b, "B")
-				if err := os.Symlink(a, link); err != nil {
-					t.Skipf("symlinks unavailable: %v", err)
-				}
+				sqlitetest.Symlink(t, a, link)
 				db, closeFn, err := o.open(t, in)
 				if err != nil {
 					t.Fatalf("%s(%q): %v", o.name, in, err)
