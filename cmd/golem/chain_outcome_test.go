@@ -2190,7 +2190,13 @@ func TestRecommendationNamesSelector(t *testing.T) {
 		"  recommended model on lc  passed\n\n" +
 		"/status shows destinations, guards, permissions and the model chain\n\n"
 	got := regexp.MustCompile(`expires at [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}`).ReplaceAllString(stderr, "expires at TIME")
-	got = regexp.MustCompile(`(?m)^workspace\s+`+regexp.QuoteMeta(root)+`\s+\(persistence off\)$`).ReplaceAllString(got, "workspace ROOT (persistence off)")
+	// The row's own spacing: two spaces after the label, or the label alone
+	// and the path on the next line at the indent wrapParts gives a token
+	// that wide; then a space, or the state on its own line at the 11-column
+	// indent. A blank line or other spacing is left in and fails.
+	indent := strings.Repeat(" ", min(11, max(0, 80-len(root))))
+	row := regexp.MustCompile(`(?m)^workspace(?:  |\n` + indent + `)` + regexp.QuoteMeta(root) + `(?: |\n {11})\(persistence off\)$`)
+	got = row.ReplaceAllString(got, "workspace ROOT (persistence off)")
 	if got != want {
 		t.Errorf("run 2 stderr =\n%s\nwant\n%s", got, want)
 	}
