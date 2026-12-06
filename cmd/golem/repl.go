@@ -23,7 +23,6 @@ import (
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
-	"github.com/kstruzzieri/go-llm/internal/secretscan"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
@@ -449,12 +448,10 @@ func (sess *replSession) sandboxNoticeContext(ctx context.Context) context.Conte
 // sandboxNoteText is the operator's copy of a post-run sandbox note (#917
 // K9): the tools package's own words and the workspace names its credential
 // screen let through, which the repair needs. The note is cleaned once, and a
-// span that looks like a credential is redacted, so a name the command chose
-// cannot carry a secret to the terminal. The model's copy is untouched.
-func sandboxNoteText(note string) string {
-	text := displayField(note)
-	return secretscan.Redact(text, secretscan.Scan(text))
-}
+// span that looks like a credential, in the original spelling or the cleaned
+// one, is redacted, so a name the command chose cannot carry a secret to the
+// terminal. The model's copy is untouched.
+func sandboxNoteText(note string) string { return screenedField(note) }
 
 // turnLine is one of the lines a turn prints for a failure (#917): golem's
 // lead, then the failure view, or fallback, which names what failed there,

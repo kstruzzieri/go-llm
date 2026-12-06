@@ -436,12 +436,13 @@ func checkpointDisplayText(text string) string {
 const withheldPathText = "a file whose name looks like a credential"
 
 // undoPathText is a path golem recorded in the user's workspace, for an /undo
-// line (#917): cleaned, or withheld when the cleaned name looks like a
-// credential. The repairs need the name; the screen keeps one that holds a
-// secret off the terminal.
+// line (#917): cleaned, or withheld when the recorded name or its cleaned
+// spelling looks like a credential (escaping can hide a token's boundary from
+// one scan or the other). The repairs need the name; the screen keeps one that
+// holds a secret off the terminal.
 func undoPathText(path string) string {
 	text := displayField(path)
-	if len(secretscan.Scan(text)) > 0 {
+	if len(secretscan.Scan(path)) > 0 || len(secretscan.Scan(text)) > 0 {
 		return withheldPathText
 	}
 	return text

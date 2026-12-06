@@ -70,6 +70,9 @@ func TestSandboxNoteNames(t *testing.T) {
 		// A combining-mark flood draws over the lines around it.
 		{"allowed", "e\u0301\u0302\u0303", `e` + "\u0301\u0302" + `\u0303`},
 		{"credential-shaped", secret, "[REDACTED_SECRET]"},
+		// Escaping the tab joins the credential to the "t" before it, which
+		// hides it from a scan of the cleaned note alone (#917 B2).
+		{"credential after a tab", "a\t" + secret, `a\t[REDACTED_SECRET]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := canonicalDir(t, t.TempDir())

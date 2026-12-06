@@ -122,10 +122,16 @@ func (e *dataPathError) humanFacts() []string {
 	return nil
 }
 
-// dataPathField is one of golem's data paths for a human line: redacted with
-// secretscan, then cleaned once. Its folders come from HOME or XDG_DATA_HOME,
-// so a credential-shaped folder name prints as the placeholder (#917).
-func dataPathField(p string) string { return displayField(indexDiagnostic(p)) }
+// dataPathField is one of golem's data paths for a human line, screened
+// (screenedField). Its folders come from HOME or XDG_DATA_HOME, so a
+// credential-shaped folder name prints as the placeholder (#917).
+func dataPathField(p string) string { return screenedField(p) }
+
+// screenedField is displayField with credential spans redacted from the raw
+// text and again from the cleaned text: escaping can join a token to the
+// letter before it ("\tsk-...") or change its spelling, so neither scan alone
+// sees both (#917).
+func screenedField(s string) string { return indexDiagnostic(displayField(indexDiagnostic(s))) }
 
 const (
 	sessionDirMode  os.FileMode = 0o700

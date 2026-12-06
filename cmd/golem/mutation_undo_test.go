@@ -214,6 +214,12 @@ func TestUndoNamesScreened(t *testing.T) {
 	}{
 		{"names", []string{"plain\x1b[31m.txt", secret}, nil,
 			"undid " + withheld + "\nundid plain\\x1b[31m.txt\nundid checkpoint: turn [receipts verified]\n"},
+		// Escaping the tab joins the credential to the "t" before it, which
+		// hides it from a scan of the cleaned spelling alone.
+		{"credential after a tab", []string{"a\t" + secret}, nil,
+			"undid " + withheld + "\nundid checkpoint: turn [receipts verified]\n"},
+		{"credential after an escape", []string{"a\x1b" + secret}, nil,
+			"undid " + withheld + "\nundid checkpoint: turn [receipts verified]\n"},
 		{"refusal", []string{secret}, func(t *testing.T, j *checkpointJournal, root string) {
 			if err := os.WriteFile(filepath.Join(root, secret), []byte("EDITED\n"), 0o600); err != nil {
 				t.Fatal(err)

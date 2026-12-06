@@ -970,3 +970,27 @@ func TestSentinelTableComplete(t *testing.T) {
 		t.Errorf("rule-less block = %q, want no empty rule", got)
 	}
 }
+
+// screenedField redacts a credential whatever escaping does to its boundary:
+// the sandbox note and golem's data paths both go through it (#917 B2). A
+// tab or escape before a token hides it from a scan of the cleaned spelling.
+func TestScreenedFieldBothSpellings(t *testing.T) {
+	secret := secretTestValue()
+	for _, tc := range []struct{ name, raw, want string }{
+		{"tab", "held back new git metadata: a\t" + secret + "/.git", `held back new git metadata: a\t[REDACTED_SECRET]/.git`},
+		{"escape", "a\x1b" + secret, `a\x1b[REDACTED_SECRET]`},
+		{"newline", "a\n" + secret, `a\n[REDACTED_SECRET]`},
+		{"plain", "a " + secret, "a [REDACTED_SECRET]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for name, got := range map[string]string{
+				"sandboxNoteText": sandboxNoteText(tc.raw),
+				"dataPathField":   dataPathField(tc.raw),
+			} {
+				if got != tc.want || strings.Contains(got, secret[3:]) {
+					t.Errorf("%s(%q) = %q, want %q", name, tc.raw, got, tc.want)
+				}
+			}
+		})
+	}
+}
