@@ -860,7 +860,7 @@ func TestRecommendationKeepsDistinctInconclusiveEvidence(t *testing.T) {
 		if err == nil || err.Error() != machineError {
 			t.Fatalf("machine error = %v, want %q", err, machineError)
 		}
-		return fatalText(err, rf, consoleStyle{}, true)
+		return fatalText(err, rf, consoleStyle{}, true, false)
 	}
 	t.Run("reasons and expiries", func(t *testing.T) {
 		soon := time.Now().Truncate(time.Minute).Add(time.Hour)
@@ -971,7 +971,7 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 	if !ok || err.Error() != refusedErr {
 		t.Fatalf("err = %v", err)
 	}
-	if out := renderFatalPreflight(oe, rf, consoleStyle{false, 80}, false); strings.Count(out, "\n") >= 15 {
+	if out := renderFatalPreflight(oe, rf, consoleStyle{false, 80}, false, false); strings.Count(out, "\n") >= 15 {
 		t.Errorf("fifty refused candidates render %d lines:\n%s", strings.Count(out, "\n"), out)
 	}
 }

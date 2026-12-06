@@ -879,7 +879,7 @@ func finishCLI(err error, fc fatalContext, stderr io.Writer) int {
 	if !printsFailureLine(err) {
 		return exitCodeFor(err)
 	}
-	_, _ = io.WriteString(stderr, fatalText(err, fc.facts, responseStyle(stderr, fc.noColor), fc.verbose))
+	_, _ = io.WriteString(stderr, fatalText(err, fc.facts, responseStyle(stderr, fc.noColor), fc.verbose, fc.headless))
 	return exitCodeFor(err)
 }
 
@@ -912,6 +912,9 @@ type fatalContext struct {
 	facts   repairFacts
 	noColor bool
 	verbose bool // -v: a fatal chain check shows its entries' Detail: lines
+	// headless is a run with no session to restart: a fatal chain check's
+	// repair says to run again (#917).
+	headless bool
 }
 
 // fatalLine is main's final human text for err, newline included. A consent
@@ -923,17 +926,17 @@ type fatalContext struct {
 // today's line. Each opens with one "golem: " (golemLine). Only the text
 // changes, never err. It is fatalText without -v.
 func fatalLine(err error, rf repairFacts, style consoleStyle) string {
-	return fatalText(err, rf, style, false)
+	return fatalText(err, rf, style, false, false)
 }
 
 // fatalText is fatalLine with -v: a failed chain check's entries also show
 // their Detail: lines when verbose (#857 Decision 11).
-func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) string {
+func fatalText(err error, rf repairFacts, style consoleStyle, verbose, headless bool) string {
 	if errors.Is(err, errConsentNotShown) {
 		return golemLine(describeFailure(err).line(consentNotShownText)) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
-		return renderFatalPreflight(oe, rf, style, verbose)
+		return renderFatalPreflight(oe, rf, style, verbose, headless)
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
 		return golemLine(describeFailure(err).line(destinationNotAdmittedText)) + "\n"
@@ -964,8 +967,11 @@ func golemLine(s string) string {
 // summary and every entry, worded for a startup that does not happen, with
 // their Detail: lines when verbose. The backend warnings folded into the
 // error are machine text; the failure flush draws them as problems (#857).
-func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle, verbose bool) string {
+func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle, verbose, headless bool) string {
 	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
+	if headless { // no session to restart
+		entries = rewordRestart(entries, "then run again")
+	}
 	return renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, verbose, true) + "\n"
 }
 
@@ -1596,7 +1602,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var backendDetails []string
 	view.backend, backendDetails = backendProblems(backendRes.issues, repairs())
 	if fc != nil {
-		fc.facts, fc.noColor, fc.verbose = repairs(), f.noColor, f.verbose
+		fc.facts, fc.noColor, fc.verbose, fc.headless = repairs(), f.noColor, f.verbose, !isREPLMode(f)
 	}
 	// The ONE post-admission preparation sequence (#376 M4): preflight,
 	// thinking, ceiling, budget, caller — shared with /model set so the two
