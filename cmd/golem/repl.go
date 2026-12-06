@@ -460,17 +460,18 @@ func sandboxNoteText(note string) string { return screenedField(screenQuotedName
 // backslash or a non-graphic rune, so a tab or escape before a token arrives
 // as a backslash sequence whose letter joins the token and hides it from a
 // scan of the note's bytes (#917 K9). The note is suspect when a scan finds
-// anything in the whole note as it arrived, in a quoted name's spelling, or
-// in the name read back; a finding can run across an escape or from one name
-// into the next, so no part of a quoted name is kept then. A suspect note's
-// names each become one placeholder; a note with no finding keeps its bytes.
-// A held name keeps golem's suffix after its placeholder when the note's
-// structure proves it golem's: the name before it, read back, plus the suffix
-// is this name (renameAside's to = name + suffix). It is the operator's only
-// handle for finding what was set aside. A name cut short has no closing
-// quote: it reads to the end of the note, and its cut marker and the note
-// after it are kept, with no suffix. Bare names hold no escape, so
-// screenedField's two scans see them whole.
+// anything in the whole note as it arrived or as displayField shows it, in a
+// quoted name's spelling, or in the name read back; a finding can run across
+// an escape or from one name into the next, so no part of a quoted name is
+// kept then. A suspect note's names each become one placeholder; a note with
+// no finding keeps its bytes, and screenedField then redacts nothing. A held
+// name keeps golem's suffix after its placeholder when the note's structure
+// proves it golem's: the name before it, read back, plus the suffix is this
+// name (renameAside's to = name + suffix). It is the operator's only handle
+// for finding what was set aside. A name cut short has no closing quote: it
+// reads to the end of the note, and its cut marker and the note after it are
+// kept, with no suffix. Bare names hold no escape, so screenedField's two
+// scans see them whole.
 func screenQuotedNames(note string) string {
 	type quoted struct {
 		start, end int    // the span, opening quote through closing quote
@@ -479,7 +480,8 @@ func screenQuotedNames(note string) string {
 		closed     bool
 	}
 	var names []quoted
-	suspect := indexDiagnostic(note) != note
+	shown := displayField(note)
+	suspect := indexDiagnostic(note) != note || indexDiagnostic(shown) != shown
 	for i := 0; ; {
 		j := strings.IndexByte(note[i:], '"')
 		if j < 0 {

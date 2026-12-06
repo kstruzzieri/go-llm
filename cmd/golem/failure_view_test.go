@@ -1121,10 +1121,11 @@ func TestScreenedFieldBothSpellings(t *testing.T) {
 // The tools package quotes a name holding whitespace, a quote, a backslash or
 // a non-graphic rune (strconv.QuoteToGraphic), so the note golem receives
 // spells a tab before a token as backslash-t, gluing the "t" to it. A note
-// with a finding in its bytes, a quoted name's spelling or a name read back
-// has every quoted name withheld whole, a held name keeping golem's own
-// suffix; a clean note keeps its bytes, and a name cut short or holding a
-// spelling that does not decode is still screened (#917 K9).
+// with a finding in its bytes, its displayed form, a quoted name's spelling
+// or a name read back has every quoted name withheld whole, a held name the
+// note proves golem's keeping golem's suffix; a clean note keeps its bytes
+// and nothing in it is redacted, and a name cut short or holding a spelling
+// that does not decode is still screened (#917 K9).
 func TestSandboxNoteQuotedNames(t *testing.T) {
 	secret := secretTestValue()
 	const lead, tail = "held back new git metadata: ", " (rename it back to restore)"
@@ -1133,6 +1134,13 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 	// A synthetic assignment value whose spelling carries an escaped tab.
 	const crossHead, crossRest = "Ab3dEf7GhIjKl9MnOpQrS", "Tu8VwXyZ1a2B3c4D5e"
 	const crossTab = crossHead + `\t` + crossRest
+	// A combining-mark flood: displayField escapes every mark after the
+	// second on a letter.
+	var flood strings.Builder
+	flood.WriteString("e")
+	for i := range 54 {
+		flood.WriteRune([]rune("\u0301\u0302\u0303\u0304\u0306\u0307\u0308")[i%7])
+	}
 	for _, tc := range []struct{ name, note, want string }{
 		// The held name keeps golem's suffix, the handle for finding it.
 		{"tab", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b3c4d"` + tail,
@@ -1161,6 +1169,10 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 		{"held name that is not the first plus the suffix", lead + `"a\t` + secret + `/.git" → "b\t` + secret + `/.git.golem-held-1a2b3c4d"` + tail,
 			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
 		{"one name with a look-alike suffix", checkLead + `"a\t` + secret + `.golem-held-deadbeef"` + checkTail,
+			checkLead + `"[REDACTED_SECRET]"` + checkTail},
+		// A value that is long enough to be one only once displayField
+		// escapes its third combining mark.
+		{"finding only once displayed", checkLead + `"a token=Ab3dEf7Gh` + "e\u0301\u0302\u0303" + `/x y"` + checkTail,
 			checkLead + `"[REDACTED_SECRET]"` + checkTail},
 		{"newline", lead + `"a\n` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
 		{"escape", lead + `"a\x1b` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
@@ -1194,6 +1206,10 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 		// suffix, as renameAside makes it.
 		{"value across both clean names", lead + `"a token='` + crossHead + `/.git" → "a token='` + crossHead + `/.git.golem-held-1a2b3c4d"` + tail,
 			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d"` + tail},
+		// Only the note as it arrived shows that value: displayField escapes
+		// the mark flood, and the escapes thin it below a credential's mix.
+		{"value seen only before display", lead + `"a token='` + crossHead + flood.String() + `/.git" → "a token='` + crossHead + flood.String() + `/.git.golem-held-1a2b3c4d"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d"` + tail},
 		// Only the spelling's scan sees it: in the note the opening quote
 		// makes the key look quoted, and read back the tab leaves a value
 		// too short to be one.
@@ -1203,6 +1219,28 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 			got := sandboxNoteText(tc.note)
 			if got != tc.want || strings.Contains(got, secret[3:]) || strings.Contains(got, crossHead[:6]) || strings.Contains(got, crossRest[:6]) {
 				t.Errorf("sandboxNoteText(%q)\n = %q\nwant %q", tc.note, got, tc.want)
+			}
+			// No partial redaction inside quotes: either no quoted span holds
+			// one, or every quoted span is a placeholder (with golem's suffix
+			// or its cut marker).
+			partial, whole := false, true
+			for rest := got; ; {
+				i := strings.IndexByte(rest, '"')
+				if i < 0 {
+					break
+				}
+				_, n, closed := readQuoted(rest[i+1:])
+				spelling := strings.TrimSuffix(rest[i+1:i+1+n], `"`)
+				if !closed {
+					spelling = rest[i+1 : i+1+n]
+				}
+				after, held := strings.CutPrefix(spelling, withheldName)
+				held = held && (closed && heldSuffix.FindString(after) == after || !closed && strings.HasPrefix(after, sandboxNoteCut))
+				partial, whole = partial || strings.Contains(spelling, "[REDACTED"), whole && held
+				rest = rest[i+1+n:]
+			}
+			if partial && !whole {
+				t.Errorf("sandboxNoteText(%q) = %q redacts part of a quoted name", tc.note, got)
 			}
 		})
 	}
