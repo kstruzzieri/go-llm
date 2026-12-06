@@ -656,6 +656,38 @@ func TestIndexLinesCorpus(t *testing.T) {
 			t.Errorf("output = %q, want %q", got, want)
 		}
 	})
+	t.Run("indexing keeps the -full repair", func(t *testing.T) {
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		configPath, _ := subcommandHarness(t, "local")
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbPath, workspaceID, err := indexDBPathForWorkspace(os.Getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The active pointer names a generation that is not there: the
+		// existing index is invalid, and an incremental build refuses it.
+		missing := strings.Repeat("a", 32)
+		if err := publishActiveGeneration(context.Background(), dbPath, activeGenerationPointer{
+			SchemaVersion: activePointerSchemaVersion, WorkspaceID: workspaceID, Generation: missing,
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		var errno syscall.Errno
+		if _, err := os.Stat(generationPaths(dbPath, missing).metadataPath); !errors.As(err, &errno) {
+			t.Fatalf("Stat(generation) = %v, want an errno", err)
+		}
+		got, err := run(t, configPath, root)
+		if !errors.Is(err, errIndexFailed) {
+			t.Fatalf("err = %v, want the rendered failure", err)
+		}
+		want := "golem index: indexing failed: the existing workspace index is invalid (" + errno.Error() + `); run "golem index -full" to rebuild` + "\n"
+		if got != want {
+			t.Errorf("output = %q, want %q", got, want)
+		}
+	})
 }
 
 // The summary line's index path is golem's, but the folders above it are the

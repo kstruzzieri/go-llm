@@ -1267,3 +1267,22 @@ func TestAutoIndexRebuildRefusalKeepsRepair(t *testing.T) {
 		t.Fatalf("notices = %q, want them to end in %q, once", notices, want)
 	}
 }
+
+// The auto-index's managed-source refusal prints golem's refusal and its
+// repair, never the managed source it found (#917).
+func TestAutoIndexManagedSourceRefusalLine(t *testing.T) {
+	dbPath, workspaceID, _ := managedRebuildFixture(t)
+	root := t.TempDir()
+	writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
+	var notices []string
+	// A new vector space: a fresh rebuild would drop the stored managed source.
+	job := newAutoIndexTestJob(root, dbPath, autoIndexTestEmbedder("other/space", ""), &notices)
+	job.workspaceID = workspaceID
+	runAutoIndex(context.Background(), job)
+	defer func() { _ = job.ready.close() }()
+	const want = "warning: automatic workspace index failed: refusing workspace rebuild: active index contains managed sources " +
+		`that a fresh rebuild cannot preserve; remove them with "golem source rm" before rebuilding; using file and search tools`
+	if len(notices) != 1 || notices[0] != want {
+		t.Fatalf("notices = %q, want [%q]", notices, want)
+	}
+}
