@@ -1271,11 +1271,15 @@ func TestSourceAddKeepsRequirements(t *testing.T) {
 		}
 		// The size preflight refuses an empty file before rag runs; a
 		// filesystem that sizes folders at 0 never reaches this branch.
-		if info, err := os.Stat(dir); err != nil || info.Size() == 0 {
-			t.Skipf("this filesystem reports a folder's size as 0 (err %v)", err)
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() == 0 {
+			t.Skip("this filesystem reports a folder's size as 0")
 		}
 		var out, errOut bytes.Buffer
-		err := runSourceWith(context.Background(), []string{"add", "-root", root, dir}, strings.NewReader(""), &out, &errOut, deps)
+		err = runSourceWith(context.Background(), []string{"add", "-root", root, dir}, strings.NewReader(""), &out, &errOut, deps)
 		const want = "golem source add: indexing failed: the source could not be indexed; the source is not a regular file, as a managed source must be\n"
 		if !errors.Is(err, errSourceFailed) || out.Len() != 0 || errOut.String() != want {
 			t.Fatalf("err=%v stdout=%q stderr=\n%q\nwant\n%q", err, out.String(), errOut.String(), want)
@@ -1299,8 +1303,21 @@ func TestSourceAddKeepsRequirements(t *testing.T) {
 		"file":  {"add", "-root", root, doc},
 		"stdin": {"add", "-root", root, "-text", "-name", "notes"},
 	}
+	// symlink makes link for the run named name. Only Windows may refuse
+	// one (it takes a privilege there); that run then shows as skipped.
+	skipped := map[string]error{}
+	symlink := func(name, target, link string) bool {
+		err := os.Symlink(target, link)
+		if err != nil && runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		if err != nil {
+			skipped[name] = err
+		}
+		return err == nil
+	}
 	// An add reads the file a link leads to, so the link is not the finding.
-	if link := filepath.Join(root, "link.md"); os.Symlink(doc, link) == nil {
+	if link := filepath.Join(root, "link.md"); symlink("file through a link", doc, link) {
 		runs["file through a link"] = []string{"add", "-root", root, link}
 	}
 	// rag cleans the path before it resolves links, so ".." after a link
@@ -1313,7 +1330,7 @@ func TestSourceAddKeepsRequirements(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "sub", filepath.Base(doc)), []byte("body"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if link := filepath.Join(root, "dirlink"); os.Symlink(inner, link) == nil {
+	if link := filepath.Join(root, "dirlink"); symlink("link then ..", inner, link) {
 		runs["link then .."] = []string{"add", "-root", root, link + string(filepath.Separator) + ".." + string(filepath.Separator) + filepath.Base(doc)}
 	}
 	for name, run := range runs {
@@ -1325,6 +1342,9 @@ func TestSourceAddKeepsRequirements(t *testing.T) {
 			}
 			assertNoHostile(t, errOut.String())
 		})
+	}
+	for name, err := range skipped {
+		t.Run(name, func(t *testing.T) { t.Skipf("a symbolic link could not be made: %v", err) })
 	}
 }
 
