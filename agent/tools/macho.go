@@ -88,7 +88,7 @@ func machoReadFull(r io.ReaderAt, p []byte, off int64) error {
 	if n == len(p) && (err == nil || err == io.EOF) {
 		return nil
 	}
-	if err == nil || err == io.EOF {
+	if err == nil {
 		err = io.ErrUnexpectedEOF
 	}
 	return &machoReadError{cause: err}
@@ -290,11 +290,12 @@ func parseThin(sr *io.SectionReader, match func(cpu, sub uint32) bool, budget *i
 				out.libraries = append(out.libraries, name)
 			}
 		case machoLCRpath:
-			if cs < 12 {
-				return machoLoads{}, machoBad("rpath command too small")
-			}
+			// The work bound is charged before any check of this command.
 			if len(out.rpaths) >= seatbeltLibraryMaxRpaths {
 				return machoLoads{}, errSeatbeltLibraryBudget
+			}
+			if cs < 12 {
+				return machoLoads{}, machoBad("rpath command too small")
 			}
 			name, err := machoName(body, 12)
 			if err != nil {

@@ -230,7 +230,7 @@ func checkLoads(t *testing.T, label string, got, want machoLoads) {
 }
 
 func isZeroLoads(m machoLoads) bool {
-	return m.fileType == 0 && len(m.libraries) == 0 && len(m.rpaths) == 0 && m.idDylibs == 0 && !m.dyldEnvironment
+	return m.fileType == 0 && m.libraries == nil && m.rpaths == nil && m.idDylibs == 0 && !m.dyldEnvironment
 }
 
 func TestSeatbeltMachOThin(t *testing.T) {
@@ -460,34 +460,46 @@ func TestSeatbeltMachOWorkBounds(t *testing.T) {
 		le.PutUint32(c[4:], uint32(size))
 		return machoThinRaw(le, tARM64.cpu, 0, machoFileDylib, 1, c)
 	}
-	rpathImage := func(n int, lastBad bool) []byte {
+	// rpathImage holds n valid rpaths, the last replaced by last when non-nil.
+	rpathImage := func(n int, last []byte) []byte {
 		var cmds []byte
 		for i := 0; i < n; i++ {
-			cmds = append(cmds, machoPathCmd(le, tLCRpath, "/r")...)
-		}
-		if lastBad { // the 65th rpath's name offset is invalid: the count must fire first
-			bad := machoPathCmd(le, tLCRpath, "/r")
-			le.PutUint32(bad[8:], 4)
-			cmds = append(cmds[:len(cmds)-len(bad)], bad...)
+			c := machoPathCmd(le, tLCRpath, "/r")
+			if i == n-1 && last != nil {
+				c = last
+			}
+			cmds = append(cmds, c...)
 		}
 		return machoThinRaw(le, tARM64.cpu, 0, machoFileDylib, uint32(n), cmds)
 	}
+	badName := machoPathCmd(le, tLCRpath, "/r") // name offset below the layout minimum
+	le.PutUint32(badName[8:], 4)
+	tiny := make([]byte, 8) // an 8-byte rpath command, below the 12-byte layout
+	le.PutUint32(tiny[0:], tLCRpath)
+	le.PutUint32(tiny[4:], 8)
+	// The limits are the specified literals, not the production constants.
 	rows := []struct {
-		name string
-		ok   []byte
-		over []byte
+		name      string
+		ok, over  []byte
+		overLimit int64 // > 0: the over file's reads past it fail
 	}{
-		{"fat arches", fatOf(machoMaxFatArches), fatOf(machoMaxFatArches + 1)},
-		{"command bytes", genericCmd(machoMaxCommandBytes), genericCmd(machoMaxCommandBytes + 8)},
-		{"rpaths", rpathImage(seatbeltLibraryMaxRpaths, false), rpathImage(seatbeltLibraryMaxRpaths+1, false)},
-		{"rpath counted before decoded", rpathImage(seatbeltLibraryMaxRpaths, false), rpathImage(seatbeltLibraryMaxRpaths+1, true)},
+		{"fat arches", fatOf(32), fatOf(33), 0},
+		{"command bytes", genericCmd(1 << 20), genericCmd(1<<20 + 8), 32},
+		{"rpaths", rpathImage(64, nil), rpathImage(65, nil), 0},
+		{"65th rpath malformed name", rpathImage(64, nil), rpathImage(65, badName), 0},
+		{"65th rpath 8-byte command", rpathImage(64, nil), rpathImage(65, tiny), 0},
 	}
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := readBytes(tc.ok, tARM64, 1<<30); err != nil {
 				t.Fatalf("at the limit: %v", err)
 			}
-			got, err := readBytes(tc.over, tARM64, 1<<30)
+			budget := int64(1 << 30)
+			var r io.ReaderAt = bytes.NewReader(tc.over)
+			if tc.overLimit > 0 {
+				r = limitReader{r, tc.overLimit}
+			}
+			got, err := readMachOLoads(r, int64(len(tc.over)), tARM64, &budget)
 			if !errors.Is(err, errSeatbeltLibraryBudget) {
 				t.Fatalf("one over: err = %v, want errSeatbeltLibraryBudget", err)
 			}
@@ -574,7 +586,13 @@ func TestSeatbeltMachOReadErrors(t *testing.T) {
 	})
 	_, err := readMachOLoads(pathErr, int64(len(b)), tARM64, budget())
 	if err == nil || strings.Contains(err.Error(), "/secret") || !errors.Is(err, denied) {
-		t.Fatalf("path-bearing error: err = %v", err)
+		t.Fatal("path-bearing read error: message leaked the path, lost the cause, or no error")
+	}
+
+	// A short read that reports io.EOF keeps io.EOF as the cause.
+	short := readerFunc(func(p []byte, off int64) (int, error) { return 0, io.EOF })
+	if _, err := readMachOLoads(short, int64(len(b)), tARM64, budget()); !errors.Is(err, io.EOF) {
+		t.Fatal("short read with EOF lost its cause")
 	}
 }
 
