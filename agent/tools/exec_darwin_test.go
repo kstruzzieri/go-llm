@@ -2431,25 +2431,39 @@ func TestSeatbeltCleanupFailureIsReported(t *testing.T) {
 // temp; no model-facing text may carry it or any other child pathname.
 const leakedTempName = "id_ed25519"
 
-// plantUnremovable makes dir's removal fail the way a command could: a child
-// directory it cannot write, holding a credential-shaped file. The mode is
-// restored at test end so t.TempDir can reap it.
-func plantUnremovable(t *testing.T, dir string) {
+// cleanupFailureBackend plants the child during preparation, once the private
+// temp exists. Setup errors return through the backend so a background start
+// always finishes releasing its reservation before the test can fail.
+func cleanupFailureBackend(t *testing.T, temp *string, prepareErr error) *seatbeltBackend {
 	t.Helper()
-	if os.Geteuid() == 0 {
-		t.Skip("root removes entries of a 0500 directory; the fixture needs an unprivileged user")
+	b, base := testSeatbeltBackend(t, &captureRunner{})
+	systemRoots := b.systemRoots
+	b.systemRoots = func(root string) ([]string, error) {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) != 1 || !entries[0].IsDir() || !strings.HasPrefix(entries[0].Name(), "go-llm-seatbelt-") {
+			return nil, fmt.Errorf("want one private temp in %s, got %v", base, entries)
+		}
+		*temp = filepath.Join(base, entries[0].Name())
+		held := filepath.Join(*temp, "held")
+		if err := os.Mkdir(held, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(held, leakedTempName), []byte("x"), 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(held, 0o500); err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { _ = os.Chmod(held, 0o700) })
+		if prepareErr != nil {
+			return nil, prepareErr
+		}
+		return systemRoots(root)
 	}
-	held := filepath.Join(dir, "held")
-	if err := os.Mkdir(held, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(held, leakedTempName), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(held, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(held, 0o700) })
+	return b
 }
 
 // unremovedNote is the note a private temp at dir whose removal failed on a
@@ -2465,6 +2479,12 @@ func unremovedNote(dir string) string {
 // (Run), start_command's spawn failure (Start), command_status (Wait), and a
 // prepare failure. The child names never pass the credential screen.
 func TestSeatbeltCleanupFailureHidesChildPaths(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes entries of a 0500 directory; the fixture needs an unprivileged user")
+	}
+	// Keep each subtest's private t.TempDir short enough for the whole note
+	// to fit under cleanupNoteMax, even when the caller sets a long TMPDIR.
+	t.Setenv("TMPDIR", seatbeltTempBase)
 	check := func(t *testing.T, temp, content string) {
 		t.Helper()
 		if strings.Contains(content, leakedTempName) || strings.Contains(content, temp+"/") {
@@ -2477,16 +2497,18 @@ func TestSeatbeltCleanupFailureHidesChildPaths(t *testing.T) {
 		}
 	}
 	t.Run("run", func(t *testing.T) {
-		b, _ := testSeatbeltBackend(t, nil)
 		var temp string
-		b.runner = &captureRunner{during: func(s execSpec) { temp = tmpdirOf(t, s.Env); plantUnremovable(t, temp) }}
+		b := cleanupFailureBackend(t, &temp, nil)
 		res := planAndInvoke(t, NewRunCommand(mustWorkspace(t, canonTempDirT(t)), b), `{"argv":["/bin/echo","hi"]}`)
+		if !strings.HasPrefix(res.Content, "exit code: 0\n") {
+			t.Fatalf("unexpected run result: %s", res.Content)
+		}
 		check(t, temp, res.Content)
 	})
 	t.Run("start failure", func(t *testing.T) {
-		b, _ := testSeatbeltBackend(t, nil)
 		var temp string
-		b.starter = &captureStarter{err: errors.New("spawn failed"), during: func(s execSpec) { temp = tmpdirOf(t, s.Env); plantUnremovable(t, temp) }}
+		b := cleanupFailureBackend(t, &temp, nil)
+		b.starter = &captureStarter{err: errors.New("spawn failed")}
 		sc := seatbeltBgTools(t, b, false)["start_command"].(*StartCommand)
 		raw := json.RawMessage(`{"argv":["/bin/echo","hi"]}`)
 		if _, err := sc.Plan(context.Background(), raw); err != nil {
@@ -2496,33 +2518,29 @@ func TestSeatbeltCleanupFailureHidesChildPaths(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !strings.Contains(res.Content, "spawn failed") {
+			t.Fatalf("unexpected start result: %s", res.Content)
+		}
 		check(t, temp, res.Content)
 	})
 	t.Run("wait", func(t *testing.T) {
-		b, _ := testSeatbeltBackend(t, nil)
 		var temp string
-		b.starter = &captureStarter{proc: &fakeProcess{pid: 4242}, during: func(s execSpec) { temp = tmpdirOf(t, s.Env); plantUnremovable(t, temp) }}
+		b := cleanupFailureBackend(t, &temp, nil)
+		b.starter = &captureStarter{proc: &fakeProcess{pid: 4242}}
 		byName := seatbeltBgTools(t, b, false)
-		// Separate statement: temp is set inside bgStart, and Go leaves the
-		// order of a variable read against a call in one argument list open.
 		status := bgAwaitExit(t, byName, bgStart(t, byName, `{"argv":["/bin/echo","hi"]}`))
+		if !strings.Contains(status, "\nexit_code: 0\n") {
+			t.Fatalf("unexpected job status: %s", status)
+		}
 		check(t, temp, status)
 	})
 	t.Run("prepare failure", func(t *testing.T) {
-		b, base := testSeatbeltBackend(t, &captureRunner{})
 		var temp string
-		b.systemRoots = func(string) ([]string, error) {
-			made, err := filepath.Glob(filepath.Join(base, "go-llm-seatbelt-*"))
-			if err != nil || len(made) != 1 {
-				t.Fatalf("private temps = %q, %v; want exactly one", made, err)
-			}
-			temp = made[0]
-			plantUnremovable(t, temp)
-			return nil, errors.New("collector down")
-		}
+		collectorErr := errors.New("collector down")
+		b := cleanupFailureBackend(t, &temp, collectorErr)
 		_, err := b.Run(context.Background(), seatbeltSpec(t, canonTempDirT(t)))
-		if err == nil {
-			t.Fatal("Run succeeded; want the collector error")
+		if !errors.Is(err, collectorErr) {
+			t.Fatalf("Run = %v; want the collector error", err)
 		}
 		check(t, temp, err.Error())
 	})
