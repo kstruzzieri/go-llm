@@ -636,17 +636,20 @@ var (
 // (the root, each directory, each link, the leaf) goes to allow (nil allows
 // all) right after its Lstat, before the walk reads it, descends into it or
 // applies a following "." or ".."; a refusal ends the walk with
-// errSeatbeltWalkRefused, never a not-found error. ".." climbs the resolved
-// route, so it applies only after every link before it has resolved, and
-// only a directory may take any further component, "." or ".." or a
-// trailing slash (else syscall.ENOTDIR). Errors name no path of their own; a
-// wrapped Lstat or Readlink error carries the one it failed on.
+// errSeatbeltWalkRefused, whatever cause allow gave, so it never reads as a
+// not-found error. ".." climbs the resolved route, so it applies only after
+// every link before it has resolved. Only a directory takes a further
+// component: "." or ".." or a trailing slash after anything else is
+// syscall.ENOTDIR, and so is a name after it (the kernel's own lookup error,
+// or the walk's when that lookup succeeds because the node changed). Lstat
+// and Readlink failures come back as the filesystem returned them, so a
+// missing component is fs.ErrNotExist; the walk adds no path to any error.
 func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]seatbeltWalkNode, seatbeltWalkNode, error) {
 	var none seatbeltWalkNode
 	observe := func(p string) (seatbeltWalkNode, error) {
 		fi, err := seatbeltLstat(p)
 		if err != nil {
-			return none, fmt.Errorf("tools: seatbelt walk symlinks: %w", err)
+			return none, err
 		}
 		n := seatbeltWalkNode{path: p, info: fi}
 		if allow != nil && allow(n) != nil {
@@ -660,19 +663,25 @@ func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]se
 	}
 	route := []seatbeltWalkNode{root} // symlink-free; each node is in the one before
 	var links []seatbeltWalkNode
-	rest := strings.Split(spelled, "/")
-	for len(rest) > 0 {
-		name := rest[0]
-		rest = rest[1:]
-		cur := route[len(route)-1]
-		if !cur.info.IsDir() {
-			return nil, none, fmt.Errorf("tools: seatbelt walk symlinks: %w", syscall.ENOTDIR)
+	// pending holds what is left of the spelling and of each link target
+	// being walked, innermost last. Components are cut off one at a time, so
+	// a hop never copies what remains.
+	pending := []string{spelled}
+	for len(pending) > 0 {
+		top := len(pending) - 1
+		name, after, more := strings.Cut(pending[top], "/")
+		if more {
+			pending[top] = after
+		} else {
+			pending = pending[:top]
 		}
+		cur := route[len(route)-1]
 		switch name {
-		case "", ".":
-			continue
-		case "..":
-			if len(route) > 1 {
+		case "", ".", "..":
+			if !cur.info.IsDir() {
+				return nil, none, syscall.ENOTDIR
+			}
+			if name == ".." && len(route) > 1 {
 				route = route[:len(route)-1]
 			}
 			continue
@@ -680,6 +689,9 @@ func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]se
 		n, err := observe(filepath.Join(cur.path, name))
 		if err != nil {
 			return nil, none, err
+		}
+		if !cur.info.IsDir() {
+			return nil, none, syscall.ENOTDIR
 		}
 		if n.info.Mode()&os.ModeSymlink == 0 {
 			route = append(route, n)
@@ -689,13 +701,13 @@ func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]se
 			return nil, none, errSeatbeltWalkHops
 		}
 		if n.target, err = seatbeltReadlink(n.path); err != nil {
-			return nil, none, fmt.Errorf("tools: seatbelt walk symlinks: %w", err)
+			return nil, none, err
 		}
 		links = append(links, n)
 		if filepath.IsAbs(n.target) {
 			route = route[:1]
 		}
-		rest = append(strings.Split(n.target, "/"), rest...)
+		pending = append(pending, n.target)
 	}
 	return links, route[len(route)-1], nil
 }
@@ -711,7 +723,7 @@ func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
 		return nil, fmt.Errorf("tools: seatbelt executable %q traverses more than %d symlinks", spelled, seatbeltMaxSymlinkHops)
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("tools: seatbelt walk executable symlinks: %w", err)
 	}
 	if leaf.path != canonExe {
 		return nil, fmt.Errorf("tools: seatbelt executable %q resolves to %q, not the approved target %q", spelled, leaf.path, canonExe)
