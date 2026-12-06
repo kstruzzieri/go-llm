@@ -2331,8 +2331,9 @@ func TestSeatbeltPrepareLaunchBudget(t *testing.T) {
 
 // TestSeatbeltPrepareSharedLinkNoNetNew: a program whose library is under
 // a declared root and whose one library link is already on the approved
-// spelling's own chain stages a literal the profile already has, so the
-// profile is today's byte for byte and carries no re-check.
+// spelling's own chain: a walk that does not know today's literals stages
+// that link, prepare's, which does, stages nothing, so the profile is
+// today's byte for byte and carries no re-check.
 func TestSeatbeltPrepareSharedLinkNoNetNew(t *testing.T) {
 	p := newLibPrep(t)
 	p.dylib(p.at("real/lib/libd.dylib"))
@@ -2355,6 +2356,57 @@ func TestSeatbeltPrepareSharedLinkNoNetNew(t *testing.T) {
 	}
 	if layout.admitted != nil {
 		t.Error("a profile with no net new literal carries a re-check")
+	}
+}
+
+// TestSeatbeltPrepareRecheckSkipsRedundantRoute: the program of
+// TestSeatbeltPrepareSharedLinkNoNetNew also links an independent library
+// that earns a literal. Admission re-walks that library's route and the
+// program's, not the declared-root library's, whose only link today's
+// profile already has: replacing the redundant library during prepare's
+// workspace walk still admits the command with its grant, while replacing
+// the independent one refuses it.
+func TestSeatbeltPrepareRecheckSkipsRedundantRoute(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		refused bool
+	}{
+		{"redundant library replaced", false},
+		{"granted library replaced", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newLibPrep(t)
+			d := p.dylib(p.at("real/lib/libd.dylib"))
+			x := p.dylib(p.at("lib/libx.dylib"))
+			p.exe(p.at("real/bin/prog"), nil, p.tree+"/opt/tool/lib/libd.dylib", x)
+			p.link(p.at("opt/tool"), "../real")
+			p.b.roots = []string{p.at("real/lib")}
+			replaced := d
+			if c.refused {
+				replaced = x
+			}
+			changed := false
+			p.b.inspect = func(ctx context.Context, v sandboxRootView, root string) (sandboxGitLayout, error) {
+				libReplaceFile(t, replaced)
+				changed = true
+				return inspectSandboxWorkspaceNamed(ctx, v, root)
+			}
+			wrapped, layout, cleanup, err := p.b.prepareContext(context.Background(), p.spec(p.tree+"/opt/tool/bin/prog"))
+			if !changed {
+				t.Fatal("prepare never walked the workspace")
+			}
+			if c.refused {
+				libRefusal(t, err)
+				assertEmptyDir(t, p.tempBase)
+				return
+			}
+			libMust(t, err, "prepare after the redundant library was replaced")
+			closePin(layout)
+			libMust(t, cleanup(), "clean the private temp")
+			if !strings.Contains(wrapped.Argv[2], `(literal "`+x+`")`) || layout.admitted == nil {
+				t.Error("the independent library's grant or its re-check is missing")
+			}
+		})
 	}
 }
 

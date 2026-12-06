@@ -409,9 +409,10 @@ func seatbeltTempCleanup(dir string, created os.FileInfo) func() error {
 // The profile also grants the approved program's own linked libraries
 // (seatbeltLinkedLibraries, #923), one read literal per file and one
 // metadata literal per link, when they add a literal and the launch fits
-// seatbeltLaunchBudget; the layout then carries their re-check (admitted),
-// which admissionCheck runs. Otherwise the profile is today's, byte for
-// byte, with today's admission.
+// seatbeltLaunchBudget; the layout then carries the re-check (admitted) of
+// the routes that added one and of the images that led to them, which
+// admissionCheck runs. Otherwise the profile is today's, byte for byte,
+// with today's admission.
 //
 // It also returns the workspace walk the profile came from, the before-layout
 // of the post-run check (holdNewGit), with the execution workspace pinned.
@@ -494,15 +495,6 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 	// Declared roots (#722) get what the system roots get: read and exec
 	// subpaths and their traversal spines, never a write.
 	readRoots := slices.Concat(sysRoots, b.roots)
-	// The approved program's own linked libraries (#923): a file literal for
-	// each library, a metadata literal for each link on the way, nothing for
-	// anything the walk refuses. No usable home means no grant.
-	home, _ := os.UserHomeDir()
-	libs := seatbeltLinkedLibraries(ctx, seatbeltLibraryScope{
-		exeSpelled: spec.Path, canonExe: canonExe, exeIdentity: spec.ExeIdentity,
-		workspaceRoot: spec.WorkspaceRoot, rootIdentity: spec.RootIdentity, tempBase: canonBase,
-		systemRoots: sysRoots, readRoots: readRoots, home: home, getenv: os.Getenv,
-	})
 	ancestorSources := append(slices.Clone(readRoots),
 		spec.WorkspaceRoot, canonTemp, canonExe,
 		"/dev/null", "/dev/random", "/dev/urandom")
@@ -531,6 +523,20 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 		return fail(err)
 	}
 	ancestors = append(ancestors, literals...)
+	// The approved program's own linked libraries (#923): a file literal for
+	// each library, a metadata literal for each link on the way that today's
+	// profile lacks, nothing for anything the walk refuses. No usable home
+	// means no grant.
+	known := make(map[string]bool, len(ancestors))
+	for _, a := range ancestors {
+		known[a] = true
+	}
+	home, _ := os.UserHomeDir()
+	libs := seatbeltLinkedLibraries(ctx, seatbeltLibraryScope{
+		exeSpelled: spec.Path, canonExe: canonExe, exeIdentity: spec.ExeIdentity,
+		workspaceRoot: spec.WorkspaceRoot, rootIdentity: spec.RootIdentity, tempBase: canonBase,
+		systemRoots: sysRoots, readRoots: readRoots, home: home, getenv: os.Getenv, knownLinks: known,
+	})
 	// The workspace walk rejects an inode linked outside the workspace and
 	// finds the git layout whose metadata the profile denies writes to (#721).
 	// It is also the last workspace walk before spawn: a change after it is

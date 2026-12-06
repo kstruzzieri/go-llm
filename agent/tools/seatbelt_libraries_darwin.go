@@ -84,7 +84,8 @@ const seatbeltDataVolume = "/System/Volumes/Data"
 // approved spelling, its target and identity, the places a route may not
 // touch (the workspace, the scratch source's identity, the canonical temp
 // base, and home's exclusions under getenv), the canonical reviewed system
-// roots, and the read roots (system plus declared).
+// roots, the read roots (system plus declared), and the metadata literals
+// today's profile already has (knownLinks).
 type seatbeltLibraryScope struct {
 	exeSpelled, canonExe string
 	exeIdentity          os.FileInfo
@@ -95,6 +96,7 @@ type seatbeltLibraryScope struct {
 	readRoots            []string
 	home                 string
 	getenv               func(string) string
+	knownLinks           map[string]bool
 }
 
 // seatbeltLibraryStamp is one node as a walk saw it. A directory carries
@@ -503,12 +505,17 @@ func (w *seatbeltLibraryWalk) try(img *seatbeltLibraryImage, f *seatbeltRpathFra
 	if !seatbeltLibraryLiteral(found.leaf.path) {
 		return true, nil
 	}
+	// A link the read roots cover, or whose literal today's profile already
+	// has (knownLinks: on the approved spelling's chain, say), adds nothing,
+	// so it is not staged and does not make this route one admission
+	// re-walks. An image found this way is still queued; should its
+	// dependencies earn a literal, grant records its route then, as theirs.
 	var links []string
 	for _, l := range found.links {
 		if !seatbeltLibraryLiteral(l) {
 			return true, nil
 		}
-		if !w.systemRoot(l) && !seatbeltUnderAny(w.s.readRoots, l) {
+		if !w.systemRoot(l) && !seatbeltUnderAny(w.s.readRoots, l) && !w.s.knownLinks[l] {
 			links = append(links, l)
 		}
 	}
