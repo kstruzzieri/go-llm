@@ -930,6 +930,13 @@ func TestSeatbeltLibrariesRefusals(t *testing.T) {
 		})},
 		{"MH_EXECUTE with one install name", odd("lib/libexe.dylib", machoFileExecute, true, nil)},
 		{"MH_DYLIB with no install name", odd("lib/libnoid.dylib", machoFileDylib, false, nil)},
+		// The other side of "exactly one": the control, libctl, has one.
+		{"MH_DYLIB with two install names", lib(func(f *libFix, beyond string) string {
+			p := f.at("lib/libtwoid.dylib")
+			sl := libSlice(machoFileDylib, p, nil, beyond)
+			sl.loads = append(sl.loads, machoLoad{cmd: tLCIDDylib, name: p})
+			return f.image(p, sl)
+		})},
 		{"library with only a non-plain slice for this CPU", odd("lib/libe.dylib", machoFileDylib, true, &nonPlain)},
 		{"library with only a foreign CPU", odd("lib/libforeign.dylib", machoFileDylib, true, &foreign)},
 		{"fat library whose first host-CPU slice is not plain", func(f *libFix, _, beyond string) libCase {
@@ -2188,6 +2195,7 @@ func TestSeatbeltPrepareLaunchBudget(t *testing.T) {
 			{[]string{""}, nil, 1 + 8 + 16},
 			{[]string{"sandbox-exec", "-p"}, []string{"A=b"}, (12 + 1) + (2 + 1) + (3 + 1) + 3*8 + 16},
 		} {
+			// containment: PATH-SEATBELT-LIBRARY-SCOPE
 			if got := seatbeltLaunchSize(c.argv, c.env); got != c.want {
 				t.Errorf("seatbeltLaunchSize(%q, %q) = %d; want %d", c.argv, c.env, got, c.want)
 			}
@@ -2218,6 +2226,7 @@ func TestSeatbeltPrepareLaunchBudget(t *testing.T) {
 		if size(overBase) > budget {
 			t.Fatal("today's padded launch does not fit the budget")
 		}
+		// containment: PATH-SEATBELT-LIBRARY-SCOPE
 		if libProfile(t, over) != libProfile(t, overBase) {
 			t.Error("over budget, the profile is not today's")
 		}
