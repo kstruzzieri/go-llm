@@ -91,9 +91,8 @@ func executeIndex(ctx context.Context, job indexJob) indexResult {
 	// fail names fallback when the view finds no safe cause in err.
 	fail := func(err error, fallback string) indexResult {
 		result.exitErr = errors.Join(errIndexFailed, indexErr, err)
-		//golem:machine-line say's second argument is the auto-index's model text, today's bytes (§7.3)
-		say("golem index: "+indexFailureText(result.policyAffected, "", err, fallback)+"\n",
-			"golem index: "+indexFailureMessage(result.policyAffected, err)+"\n")
+		model := "golem index: " + indexFailureMessage(result.policyAffected, err) + "\n" // the auto-index's model text, today's bytes (§7.3)
+		say("golem index: "+indexFailureText(result.policyAffected, "", err, fallback)+"\n", model)
 		return result
 	}
 	const buildFailed = "the index could not be built"

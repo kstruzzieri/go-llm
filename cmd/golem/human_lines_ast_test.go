@@ -178,7 +178,8 @@ var errorTextMethods = map[string]bool{"Error": true, "Unwrap": true}
 
 // humanSinkNames are the non-fmt functions and methods whose arguments are a
 // human line. executeIndex's say takes the human line and the auto-index's
-// model text in one call, so its model writes carry a machine-line marker.
+// model text in one call; the model text is built before the call, so the
+// human argument stays guarded and no marker covers it.
 var humanSinkNames = map[string]bool{"writeRunLine": true, "golemLine": true, "notice": true, "warn": true, "emit": true, "say": true}
 
 var (
