@@ -167,17 +167,19 @@ var safePresenters = map[string][]int{
 	"withCause":       {1}, // golem's line and causeOr's clause
 	"safeCause":       {0}, // causeOr without the fallback
 	// golem's presenters built on those, each reviewed for #917:
-	"failureText":         {0}, // turnLine.failureText: the line's lead and the view
-	"consultFailureLine":  {0}, // fixed codes and an interceptor rule id
-	"editFailureText":     {0}, // exec's typed name and exit code, else the view
-	"gitRefreshFailure":   {0}, // #857's git problem headline, never git's text
-	"indexFailureText":    {2}, // the policy sentence, else the view
-	"indexSummaryWarning": {1}, // the policy sentence, else the view
-	"retrievalCloseLine":  {0}, // causeOr
-	"refusalText":         {5}, // chain outcome entries, the view, or fixed text
-	"lookupOutcome":       {2}, // #857: classifyLookup's bounded kind and status
-	"consentLead":         {0}, // the typed command name
-	"fatalText":           {0}, // main's final line: its own lines are checked here
+	"failureText":               {0}, // turnLine.failureText: the line's lead and the view
+	"consultFailureLine":        {0}, // fixed codes and an interceptor rule id
+	"editFailureText":           {0}, // exec's typed name and exit code, else the view
+	"gitRefreshFailure":         {0}, // #857's git problem headline, never git's text
+	"indexFailureText":          {2}, // the policy sentence, else the view
+	"indexSummaryWarning":       {1}, // the policy sentence, else the view
+	"retrievalCloseLine":        {0}, // causeOr
+	"refusalText":               {5}, // chain outcome entries, the view, or fixed text
+	"lookupOutcome":             {2}, // #857: classifyLookup's bounded kind and status
+	"consentLead":               {0}, // the typed command name
+	"fatalText":                 {0}, // main's final line: its own lines are checked here
+	"withErrno":                 {1}, // golem's words and the errno words only
+	"projectContextRefreshLine": {0}, // the trust error's human facts, the view on a cancel, or fixed text
 }
 
 // protectedViewFuncs may use runFailureMessage: describeFailure calls it only
