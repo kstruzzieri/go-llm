@@ -92,6 +92,9 @@ func TestDescribeFailureProtectedFirst(t *testing.T) {
 			if got := runFailureText(tc.err); got != tc.want {
 				t.Errorf("runFailureText = %q, want %q", got, tc.want)
 			}
+			if got := phaseFailureText(tc.err, "the phase"); got != tc.want {
+				t.Errorf("phaseFailureText = %q, want %q alone", got, tc.want)
+			}
 			if !v.recognized() {
 				t.Error("a protected view is not recognized")
 			}

@@ -91,10 +91,11 @@ func (v failureView) line(fallback string) string {
 // phaseFailureText is a failure's phase sentence, then whatever the failure
 // view names: when the phase is what the user must know (what /undo left on
 // disk, whether /resume loaded the session), a recognized cause is added
-// after it, never in its place.
+// after it, never in its place. A protected run's fixed text prints alone,
+// as line() prints it.
 func phaseFailureText(err error, phase string) string {
 	v := describeFailure(err)
-	if v.protected == "" && v.main == "" {
+	if v.protected != "" || v.main == "" {
 		return v.line(phase)
 	}
 	return phase + ": " + v.line("")
