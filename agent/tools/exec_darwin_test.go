@@ -902,16 +902,17 @@ func TestSeatbeltStartReplacementRaceLeavesForeignDir(t *testing.T) {
 // --- Behavioral acceptance: real processes under real sandbox-exec ---
 
 // requireSeatbeltCapability gates behavioral tests on the real active probe.
-// Default mode skips with the probe's reason (e.g. a nested-sandbox host);
+// Default mode skips (e.g. on a nested-sandbox host);
 // GO_LLM_REQUIRE_SEATBELT=1 turns the skip into a hard failure so the release
-// gate cannot silently pass without exercising confinement.
+// gate cannot silently pass without exercising confinement. Both say fixed
+// text: the probe's error can carry what the probe command printed.
 func requireSeatbeltCapability(t *testing.T) {
 	t.Helper()
 	if _, err := newSeatbeltExecBackend(seatbeltTestCfg()); err != nil {
 		if os.Getenv("GO_LLM_REQUIRE_SEATBELT") == "1" {
-			t.Fatalf("GO_LLM_REQUIRE_SEATBELT=1 but Seatbelt is unavailable: %v", err)
+			t.Fatal("GO_LLM_REQUIRE_SEATBELT=1 but Seatbelt is unavailable on this host")
 		}
-		t.Skipf("Seatbelt unavailable on this host: %v", err)
+		t.Skip("Seatbelt unavailable on this host")
 	}
 }
 

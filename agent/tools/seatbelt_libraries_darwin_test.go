@@ -759,6 +759,39 @@ func TestSeatbeltLibrariesSystemSkipped(t *testing.T) {
 	f.expect(got, []string{ctl}, nil)
 }
 
+// TestSeatbeltLibrariesSystemRootLeafMetadataOnly: a load name outside the
+// system roots whose links lead to a file under one gets metadata literals
+// for those links only, never a file literal: the leaf is already readable
+// and is never opened. The control, with the same folder not a system root,
+// grants the leaf as a file too. A link into /bin, a default root, behaves
+// the same.
+func TestSeatbeltLibrariesSystemRootLeafMetadataOnly(t *testing.T) {
+	f := newLibFix(t)
+	ctl := f.dylib(f.at("lib/libctl.dylib"))
+	leaf := f.dylib(f.at("sys/lib/libs.dylib"))
+	opt := f.link(f.at("opt/s"), "../sys")
+	spelled := f.tree + "/opt/s/lib/libs.dylib"
+	exe := f.exe(f.at("bin/prog"), nil, spelled, ctl)
+	s := f.scope(exe)
+	s.systemRoots = []string{f.at("sys")}
+	got, opened := runLibs(t, context.Background(), s, nil)
+	f.expect(got, []string{ctl}, []string{opt})
+	if libRouteOf(got, spelled) == nil {
+		t.Error("the link-only grant recorded no route for admission")
+	}
+	if slices.Contains(opened, leaf) {
+		t.Error("the walk opened the system-root leaf")
+	}
+	s.systemRoots = nil
+	got, _ = runLibs(t, context.Background(), s, nil)
+	f.expect(got, []string{ctl, leaf}, []string{opt})
+
+	binLink := f.link(f.at("opt/sh"), "/bin")
+	exe = f.exe(f.at("bin/prog2"), nil, f.tree+"/opt/sh/sh", ctl)
+	got, _ = runLibs(t, context.Background(), f.scope(exe), nil)
+	f.expect(got, []string{ctl}, []string{binLink})
+}
+
 // libCase is one TestSeatbeltLibrariesRefusals row once set up.
 type libCase struct {
 	scope   *seatbeltLibraryScope // a refused program: this scope grants nothing
@@ -2185,21 +2218,39 @@ func TestSeatbeltDispatchRefusesChangedLibrary(t *testing.T) {
 	}
 }
 
-// TestSeatbeltDispatchLibraryGrantKeepsCancellation: a command carrying a
-// library re-check whose context ends just before launch is refused with
-// the context's error, not as a changed library, so its result keeps the
-// cancellation's class; nothing spawns.
+// TestSeatbeltDispatchLibraryGrantKeepsCancellation: a command whose
+// profile carries a library grant (the control launches with it) and whose
+// context ends while dispatch walks that grant's routes again is refused
+// with the context's error, not as a changed library, so its result keeps
+// the cancellation's class; nothing spawns.
 func TestSeatbeltDispatchLibraryGrantKeepsCancellation(t *testing.T) {
 	p := newLibPrep(t)
 	fx := p.changeFix()
+	if _, err := p.b.Run(context.Background(), p.spec(fx.exe)); err != nil || p.runner.called != 1 ||
+		!strings.Contains(p.runner.spec.Argv[2], `(literal "`+fx.x+`")`) {
+		t.Fatal("the control did not launch with its library grant")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	p.b.beforeLaunch = cancel
-	_, err := p.b.Run(ctx, p.spec(fx.exe))
-	if !errors.Is(err, context.Canceled) || errors.Is(err, errSeatbeltLibraryChanged) {
-		t.Error("a canceled launch was not refused as a cancellation")
+	armed, fired := false, false
+	p.b.beforeLaunch = func() { armed = true }
+	lstat := seatbeltLstat
+	t.Cleanup(func() { seatbeltLstat = lstat })
+	seatbeltLstat = func(path string) (os.FileInfo, error) {
+		if armed && path == fx.x {
+			fired = true
+			cancel()
+		}
+		return lstat(path)
 	}
-	if p.runner.called != 0 {
+	_, err := p.b.Run(ctx, p.spec(fx.exe))
+	if !fired {
+		t.Fatal("dispatch never walked the granted library's route again")
+	}
+	if !errors.Is(err, context.Canceled) || errors.Is(err, errSeatbeltLibraryChanged) {
+		t.Error("a launch canceled during the re-walk was not refused as a cancellation")
+	}
+	if p.runner.called != 1 {
 		t.Error("spawned after the cancellation")
 	}
 	assertEmptyDir(t, p.tempBase)
@@ -2560,7 +2611,7 @@ func TestSeatbeltLinkedLibrariesRealRun(t *testing.T) {
 		string(out) != keg+"/libfix.1.dylib:\n"+fixName+"\n" {
 		t.Fatal("libfix.1.dylib's own install name is not its opt spelling")
 	}
-	sb, _ := libRealBackend(t)
+	sb, tap := libRealBackend(t)
 	var notes []string
 	opts := seatbeltRunOpts{rootIdentity: libStat(t, ws), notice: func(n string) { notes = append(notes, n) }, fixed: true}
 	res := seatbeltRunWithOpts(t, sb, ws, []string{prog}, opts)
@@ -2571,9 +2622,28 @@ func TestSeatbeltLinkedLibrariesRealRun(t *testing.T) {
 	if len(notes) != 0 {
 		t.Errorf("the operator got %d notes for a clean run", len(notes))
 	}
+	// The grant's literals: both library files, the opt link and the
+	// in-keg link.
+	additions := []string{keg + "/libfix.1.dylib", prefix + "/lib/libr.dylib", prefix + "/opt/fix", keg + "/libfix.dylib"}
+	for i, a := range additions {
+		if !strings.Contains(tap.profile, `(literal "`+a+`")`) {
+			t.Fatalf("the granted run's profile lacks addition %d", i)
+		}
+	}
 	t.Setenv("HOME", "")
-	if res := seatbeltRunWithOpts(t, sb, ws, []string{prog}, opts); res.ExitCode == 0 {
+	notes = nil
+	res = seatbeltRunWithOpts(t, sb, ws, []string{prog}, opts)
+	for i, a := range additions {
+		if strings.Contains(tap.profile, `"`+a+`"`) {
+			t.Fatalf("with no usable home the profile still names addition %d", i)
+		}
+	}
+	if res.ExitCode == 0 {
 		t.Fatal("the program ran with no library grant: the run above proves nothing")
+	}
+	if !slices.Contains(res.Notes, SeatbeltLoadBlockedNote) || libCount(notes, SeatbeltLoadBlockedNote) != 1 {
+		t.Fatalf("the failed run's notes carry the blocked-load hint %d times, the operator's %d; want 1 each",
+			libCount(res.Notes, SeatbeltLoadBlockedNote), libCount(notes, SeatbeltLoadBlockedNote))
 	}
 }
 
