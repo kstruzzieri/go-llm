@@ -50,8 +50,20 @@ func TestFixturesStayInsideTheirTempDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv(tempVar, tmp)
+	t.Setenv("GOTMPDIR", "") // a non-empty GOTMPDIR would put t.TempDir outside tmp
+	// under is a new t.TempDir, failing t unless it lies inside tmp: a
+	// fixture run anywhere else would pass without testing anything.
+	under := func(t *testing.T) string {
+		t.Helper()
+		d := t.TempDir()
+		if !strings.HasPrefix(d, tmp+string(filepath.Separator)) {
+			t.Fatalf("fixture: temp dir %q is not under %q", d, tmp)
+		}
+		return d
+	}
 
 	t.Run("RunHardenedPaths", func(t *testing.T) {
+		under(t) // RunHardenedPaths' rows take their temp dirs from the same root
 		sqlitetest.RunHardenedPaths(t, sqlitetest.HardenedPathsOptions{
 			URI:      func(name string) string { return "file:" + name },
 			MemoryOK: true,
@@ -61,10 +73,7 @@ func TestFixturesStayInsideTheirTempDir(t *testing.T) {
 		})
 	})
 	t.Run("AssertWAL, LockFileFor and FileURI", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "x.db")
-		if !strings.HasPrefix(path, tmp+string(filepath.Separator)) {
-			t.Fatalf("fixture: temp dir %q is not under %q", path, tmp)
-		}
+		path := filepath.Join(under(t), "x.db")
 		db, err := memory.OpenHardenedDB(t.Context(), path)
 		if err != nil {
 			t.Fatal(err)
