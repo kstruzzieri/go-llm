@@ -200,7 +200,7 @@ Golem returns a completed answer alongside `golem.ErrSessionPersistence` and the
 underlying conflict if the raw turn could not be saved. Its terminal event is
 `run.failed` with code `session_conflict`; it does not automatically retry or
 replay tools. The CLI REPL reports such a turn as an error rather than a
-"session not saved" warning. SQLite busy errors, including lock timeouts, are
+"the session could not be saved" warning. SQLite busy errors, including lock timeouts, are
 treated the same way and retain their original database error rather than
 becoming CAS conflicts: both mean another writer holds or advanced the session,
 unlike an environmental disk failure, which stays a warning. Only the REPL

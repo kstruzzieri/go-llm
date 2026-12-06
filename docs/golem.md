@@ -246,7 +246,7 @@ not save, or a changed model, can be checked again sooner:
    Its cooldown expires at Dec 6 06:45.
 ```
 
-An inconclusive recommendation names the model whose check was inconclusive. Failed candidates on one provider share a problem when the check fails the same way. HTTP 401 and HTTP 429 get separate repairs.
+An inconclusive recommendation names the provider whose recommended model's check was inconclusive, not the model: that name comes from the server's model list. Failed candidates on one provider share a problem when the check fails the same way. HTTP 401 and HTTP 429 get separate repairs.
 If the recommendation finds no suitable candidate, golem says so and the
 repair names `defaults.agent` (`defaults.planning` for a planning run) in your
 `models.json`: set it to a role whose model calls tools, or create the file
