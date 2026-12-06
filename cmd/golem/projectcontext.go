@@ -53,9 +53,11 @@ type configDirError struct{ why string }
 
 func (e *configDirError) Error() string { return "golem: cannot locate config dir (" + e.why + ")" }
 
+// humanFacts is mode-neutral, as dataPathError's: it prints in the REPL and
+// in -p's preflight before golem knows which mode it is in.
 func (e *configDirError) humanFacts() []string {
-	return []string{"golem could not find its config folder (" + e.why + ")",
-		"set HOME or XDG_CONFIG_HOME to an absolute path, then restart golem"}
+	return []string{"the config folder could not be found (" + e.why + ")",
+		"set HOME or XDG_CONFIG_HOME to an absolute path, then run golem again"}
 }
 
 // neutralizeFence defangs any fence sentinel inside untrusted content so a project

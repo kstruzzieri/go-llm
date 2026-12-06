@@ -894,7 +894,7 @@ func TestIndexDataPathRedacted(t *testing.T) {
 		t.Fatalf("err = %v, want the rendered failure", err)
 	}
 	want := "golem index: setup failed: " + strings.Replace(dbPath, token, "[REDACTED_SECRET]", 1) +
-		" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then restart golem\n"
+		" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again\n"
 	if out.String() != want {
 		t.Errorf("stdout = %q, want %q", out.String(), want)
 	}

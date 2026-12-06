@@ -110,14 +110,16 @@ func (e *dataPathError) Error() string { return e.err.Error() }
 func (e *dataPathError) Unwrap() error { return e.err }
 
 // humanFacts is what is wrong, then the repair; nothing for a cause that is
-// neither, so the failure view reads on below it.
+// neither, so the failure view reads on below it. The repair says "then run
+// golem again": the fact prints in the REPL, at -p's fatal line and in
+// subcommands alike, and its lead is "golem: " at main.
 func (e *dataPathError) humanFacts() []string {
 	switch {
 	case errors.Is(e.err, datadir.ErrNoDataDir):
-		return []string{"golem could not find its data directory", "set HOME or XDG_DATA_HOME to an absolute path, then restart golem"}
+		return []string{"the data directory could not be found", "set HOME or XDG_DATA_HOME to an absolute path, then run golem again"}
 	case errors.Is(e.err, pathguard.ErrInsideRoot):
 		return []string{dataPathField(e.path) + " resolves inside this workspace",
-			"set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then restart golem"}
+			"set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"}
 	}
 	return nil
 }

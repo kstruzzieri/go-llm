@@ -93,9 +93,9 @@ type recipeIssue struct {
 // Unix systems) elsewhere.
 func recipeLocationFix(goos string) []textPart {
 	if goos == "windows" {
-		return parts("set ", keep("AppData"), " to an absolute path, then restart golem")
+		return parts("set ", keep("AppData"), " to an absolute path, then run golem again")
 	}
-	return parts("set ", keep("HOME"), " (or ", keep("XDG_CONFIG_HOME"), " on Linux) to an absolute path, then restart golem")
+	return parts("set ", keep("HOME"), " (or ", keep("XDG_CONFIG_HOME"), " on Linux) to an absolute path, then run golem again")
 }
 
 // problem is the needs-attention entry for r.

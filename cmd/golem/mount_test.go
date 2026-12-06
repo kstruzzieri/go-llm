@@ -1326,7 +1326,7 @@ func TestAllowWriteVerifierFnFails(t *testing.T) {
 // a database row holds never prints. Startup's fatal line keeps the repair.
 func TestLateMountKeepsRepairs(t *testing.T) {
 	const (
-		insideFix = "set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then restart golem"
+		insideFix = "set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"
 		restore   = "restore the matching key from backup"
 	)
 	// history writes one signed receipt through the real write tools and
@@ -1365,7 +1365,7 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 		{"no data directory", true, func(t *testing.T, _ string) (string, string) {
 			t.Setenv("XDG_DATA_HOME", "")
 			t.Setenv("HOME", "")
-			return "golem could not find its data directory; set HOME or XDG_DATA_HOME to an absolute path, then restart golem", ""
+			return "the data directory could not be found; set HOME or XDG_DATA_HOME to an absolute path, then run golem again", ""
 		}},
 		{"data directory inside the workspace", true, func(t *testing.T, root string) (string, string) {
 			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "d\x1b[31m"))

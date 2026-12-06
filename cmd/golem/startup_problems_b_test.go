@@ -321,9 +321,9 @@ func readDirError(t *testing.T, p string) string {
 // the folder cannot be found; set to an absolute path, it can.
 func TestRecipeLocationFixNamesWhatResolutionReads(t *testing.T) {
 	for goos, want := range map[string]string{
-		"windows": "set AppData to an absolute path, then restart golem",
-		"darwin":  "set HOME (or XDG_CONFIG_HOME on Linux) to an absolute path, then restart golem",
-		"linux":   "set HOME (or XDG_CONFIG_HOME on Linux) to an absolute path, then restart golem",
+		"windows": "set AppData to an absolute path, then run golem again",
+		"darwin":  "set HOME (or XDG_CONFIG_HOME on Linux) to an absolute path, then run golem again",
+		"linux":   "set HOME (or XDG_CONFIG_HOME on Linux) to an absolute path, then run golem again",
 	} {
 		if got := partsText(recipeLocationFix(goos)); got != want {
 			t.Errorf("%s: fix %q, want %q", goos, got, want)

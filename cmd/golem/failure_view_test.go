@@ -644,7 +644,7 @@ func TestChangedErrorChains(t *testing.T) {
 			if errors.Unwrap(err) != nil || errors.Is(err, datadir.ErrNoDataDir) || exitCodeFor(err) != 1 {
 				t.Error("the config dir error gained a chain or changed its exit code")
 			}
-			want := "golem could not find its config folder (" + tc.why + "); set HOME or XDG_CONFIG_HOME to an absolute path, then restart golem"
+			want := "the config folder could not be found (" + tc.why + "); set HOME or XDG_CONFIG_HOME to an absolute path, then run golem again"
 			if got := describeFailure(err).line("x"); got != want {
 				t.Errorf("human = %q, want %q", got, want)
 			}
@@ -887,7 +887,7 @@ func TestChangedErrorChains(t *testing.T) {
 			storeIssueFor(os.Getenv, root, featureAutoIndex, "", err).cause != storeNoDataDir {
 			t.Error("consumer targets or the exit code changed")
 		}
-		if got := describeFailure(err).line("x"); got != "golem could not find its data directory; set HOME or XDG_DATA_HOME to an absolute path, then restart golem" {
+		if got := describeFailure(err).line("x"); got != "the data directory could not be found; set HOME or XDG_DATA_HOME to an absolute path, then run golem again" {
 			t.Errorf("human = %q", got)
 		}
 		getenv := testGetenv(root + "/data")
@@ -905,7 +905,7 @@ func TestChangedErrorChains(t *testing.T) {
 			t.Error("consumer targets changed")
 		}
 		// A path with no credential-shaped name keeps its cleaned bytes.
-		if got, want := describeFailure(err).line("x"), displayField(path)+" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then restart golem"; got != want {
+		if got, want := describeFailure(err).line("x"), displayField(path)+" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"; got != want {
 			t.Errorf("human = %q, want %q", got, want)
 		}
 	})
