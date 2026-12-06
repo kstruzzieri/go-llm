@@ -100,6 +100,9 @@ type seatbeltPolicy struct {
 	gitDirs          []string
 	gitReadOnlyDirs  []string
 	gitIntermediates []string
+	// libraryPaths are canonical linked-library files (#923), rendered as
+	// read-only file literals; never exec, never a subpath.
+	libraryPaths []string
 }
 
 // seatbeltBroadRoot rejects allowance positions that would reach beyond the
@@ -153,6 +156,15 @@ func buildSeatbeltProfile(p seatbeltPolicy) (string, error) {
 		}
 		sysQ = append(sysQ, q)
 	}
+	libs := slices.Compact(slices.Sorted(slices.Values(p.libraryPaths)))
+	libQ := make([]string, 0, len(libs))
+	for _, lib := range libs {
+		q, err := seatbeltAllowancePath("library", lib)
+		if err != nil {
+			return "", err
+		}
+		libQ = append(libQ, q)
+	}
 	ancestors := slices.Compact(slices.Sorted(slices.Values(p.metadataAncestors)))
 	ancQ := make([]string, 0, len(ancestors))
 	for _, dir := range ancestors {
@@ -183,6 +195,9 @@ func buildSeatbeltProfile(p seatbeltPolicy) (string, error) {
 			b.WriteString("\n  (literal \"/dev/null\")")
 			b.WriteString("\n  (literal \"/dev/random\")")
 			b.WriteString("\n  (literal \"/dev/urandom\")")
+			for _, q := range libQ {
+				fmt.Fprintf(&b, "\n  (literal %s)", q)
+			}
 		}
 		b.WriteString(")\n")
 	}

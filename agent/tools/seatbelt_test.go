@@ -238,9 +238,64 @@ func TestSeatbeltProfileDeterministicOverInputOrder(t *testing.T) {
 	a := basePolicy()
 	a.systemReadRoots = []string{"/usr/lib", "/bin", "/bin"}
 	a.metadataAncestors = []string{"/private/tmp", "/", "/usr", "/private", "/usr"}
+	a.libraryPaths = []string{"/opt/lib/b.dylib", "/opt/lib/a.dylib", "/opt/lib/b.dylib"}
 	b := basePolicy()
+	b.libraryPaths = []string{"/opt/lib/a.dylib", "/opt/lib/b.dylib"}
 	if mustProfile(t, a) != mustProfile(t, b) {
 		t.Fatal("input order/duplication changed the rendered profile")
+	}
+}
+
+// blockOf returns the "(allow <op>" form up to its closing line.
+func blockOf(t *testing.T, prof, op string) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(prof, "(allow "+op+"\n")
+	if !ok {
+		t.Fatalf("no %s block", op)
+	}
+	blk, _, _ := strings.Cut(rest, ")\n(")
+	return blk
+}
+
+func TestSeatbeltProfileLibraryPaths(t *testing.T) {
+	const lib = "/opt/homebrew/Cellar/readline/8.3.6/lib/libreadline.8.3.dylib"
+	p := basePolicy()
+	p.libraryPaths = []string{lib}
+	prof := mustProfile(t, p)
+	lit := "(literal \"" + lib + "\")"
+	if !strings.Contains(blockOf(t, prof, "file-read*"), lit) {
+		t.Fatal("library literal missing from the file-read* block")
+	}
+	if strings.Contains(blockOf(t, prof, "process-exec*"), lib) {
+		t.Fatal("library path rendered in the process-exec* block")
+	}
+	if strings.Count(prof, lib) != 1 {
+		t.Fatal("library path rendered outside the file-read* literal")
+	}
+	for _, line := range strings.Split(prof, "\n") {
+		if strings.Contains(line, "(subpath ") && strings.Contains(line, lib) {
+			t.Fatal("library path rendered as a subpath")
+		}
+	}
+	// Control: with no libraries the golden profile is unchanged.
+	if strings.Contains(mustProfile(t, basePolicy()), "libreadline") {
+		t.Fatal("control profile mentions the library")
+	}
+}
+
+func TestSeatbeltProfileRejectsBroadLibraryPaths(t *testing.T) {
+	p := basePolicy()
+	p.libraryPaths = []string{"/opt/lib/ok.dylib"}
+	mustProfile(t, p) // control: a good path builds
+	for _, bad := range []string{
+		"/", "/System", "/System/Volumes/Data/Users/x/lib.dylib",
+		"relative.dylib", "/a/../b.dylib", "/a/\x01.dylib", "/a/\xff.dylib",
+	} {
+		p := basePolicy()
+		p.libraryPaths = []string{"/opt/lib/ok.dylib", bad}
+		if _, err := buildSeatbeltProfile(p); err == nil {
+			t.Errorf("library path %q accepted", bad)
+		}
 	}
 }
 
