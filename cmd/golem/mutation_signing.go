@@ -25,11 +25,11 @@ var loadOrCreateSigningKey = signing.LoadOrCreateEd25519
 func loadMutationSigning(ctx context.Context, getenv func(string) string, root string, store *checkpointStore, emit func(string)) (signing.Signer, signing.Verifier, error) {
 	base, err := dataDirBase(getenv)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &dataPathError{err: err}
 	}
 	keyPath := filepath.Join(base, "golem", "signing", "agent-ed25519.pem")
 	if err := validatePathOutsideWorkspace(keyPath, root); err != nil {
-		return nil, nil, fmt.Errorf("golem: signing key path: %w", checkpointDisplayError{cause: err})
+		return nil, nil, fmt.Errorf("golem: signing key path: %w", checkpointDisplayError{cause: &dataPathError{path: keyPath, err: err}})
 	}
 	entries, err := store.scanReceipts(ctx, 0, 1)
 	if err != nil {
@@ -46,7 +46,7 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 		signer, err = signing.LoadEd25519(keyPath)
 		if errors.Is(err, os.ErrNotExist) {
 			intent := entries[0].intent // scan validated structure, not the claim
-			return nil, nil, fmt.Errorf("golem: signing key missing: key file %s is required by receipt %s claiming kid %s; restore the matching key from backup; writes disabled to preserve receipt integrity", checkpointDisplayText(keyPath), intent.Body.MutationID, intent.Body.AgentID)
+			return nil, nil, &signingKeyError{keyPath: keyPath, mutationID: intent.Body.MutationID, kid: intent.Body.AgentID}
 		}
 	} else {
 		signer, created, err = loadOrCreateSigningKey(keyPath)
@@ -77,7 +77,7 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 		for _, entry := range entries {
 			intent := entry.intent
 			if intent.Body.AgentID != signer.KeyID() {
-				return nil, nil, fmt.Errorf("golem: signing key mismatch: receipt %s names kid %s, but key file %s has kid %s; writes disabled to preserve receipt integrity", intent.Body.MutationID, intent.Body.AgentID, checkpointDisplayText(keyPath), signer.KeyID())
+				return nil, nil, &signingKeyError{keyPath: keyPath, mutationID: intent.Body.MutationID, kid: intent.Body.AgentID, fileKid: signer.KeyID()}
 			}
 			if _, err := authenticateCheckpointReceipt(ctx, verifier, entry); err != nil {
 				return nil, nil, mutationHistoryError{cause: err}
@@ -89,6 +89,35 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 		}
 	}
 	return signer, verifier, nil
+}
+
+// signingKeyError refuses a signing key that cannot authenticate the
+// workspace's receipt history: the key file is missing, or holds another key.
+// Its Error() is the text it replaced; it wraps nothing. The receipt's ID is
+// in Error() only: the human facts name the key file and the kids, a
+// receipt's validated hash and the loaded key's.
+type signingKeyError struct {
+	keyPath    string
+	mutationID string // the first receipt that names kid
+	kid        string // the kid the receipts name
+	fileKid    string // the key file's kid; "" when the file is missing
+}
+
+func (e *signingKeyError) Error() string {
+	if e.fileKid == "" {
+		return fmt.Sprintf("golem: signing key missing: key file %s is required by receipt %s claiming kid %s; restore the matching key from backup; writes disabled to preserve receipt integrity", checkpointDisplayText(e.keyPath), e.mutationID, e.kid)
+	}
+	return fmt.Sprintf("golem: signing key mismatch: receipt %s names kid %s, but key file %s has kid %s; writes disabled to preserve receipt integrity", e.mutationID, e.kid, checkpointDisplayText(e.keyPath), e.fileKid)
+}
+
+// humanFacts is what is wrong with the key file, then the repair (#917).
+func (e *signingKeyError) humanFacts() []string {
+	file, need := "signing key file "+displayField(e.keyPath), "this workspace's receipts need kid "+displayField(e.kid)
+	what := file + " is missing; " + need
+	if e.fileKid != "" {
+		what = file + " has kid " + displayField(e.fileKid) + ", but " + need
+	}
+	return []string{what, "restore the matching key from backup"}
 }
 
 // authenticateCheckpointReceipt authenticates both phases before callers rely

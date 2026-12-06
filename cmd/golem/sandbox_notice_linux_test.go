@@ -107,6 +107,11 @@ func TestSandboxNoteNames(t *testing.T) {
 			if len(notices) != 1 || notices[0] != want {
 				t.Fatalf("operator notices %q, want %q", notices, want)
 			}
+			// The placeholder stands for the whole span: no part of the
+			// credential reaches the operator's line (#917 K9).
+			if strings.Contains(strings.Join(notices, "\n"), secret[3:]) {
+				t.Fatalf("operator notices %q carry the credential-shaped name", notices)
+			}
 			model := "held back new git metadata: " + tc.dir + "/.git → " + tc.dir + "/" + held + " (rename it back to restore)"
 			for _, msg := range caller.lastRequest.Messages {
 				if msg.Role == "tool" && strings.Contains(msg.Content, model) {

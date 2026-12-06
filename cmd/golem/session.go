@@ -95,6 +95,33 @@ func validatePathOutsideWorkspace(p, root string) error {
 	return pathguard.ValidateOutside(p, root)
 }
 
+// dataPathError is a store or key path golem could not place in its data
+// directory: there is none, or the path resolves inside the workspace. Its
+// Error() and chain are the cause's own; it adds the startup repairs (rows B1
+// and B2) for a late mount's line (#917). path is golem's own path for the
+// store or key, never the resolved one inside the workspace.
+type dataPathError struct {
+	path string // "" when there is no data directory
+	err  error
+}
+
+func (e *dataPathError) Error() string { return e.err.Error() }
+
+func (e *dataPathError) Unwrap() error { return e.err }
+
+// humanFacts is what is wrong, then the repair; nothing for a cause that is
+// neither, so the failure view reads on below it.
+func (e *dataPathError) humanFacts() []string {
+	switch {
+	case errors.Is(e.err, datadir.ErrNoDataDir):
+		return []string{"golem could not find its data directory", "set HOME or XDG_DATA_HOME to an absolute path, then restart golem"}
+	case errors.Is(e.err, pathguard.ErrInsideRoot):
+		return []string{displayField(e.path) + " resolves inside this workspace",
+			"set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then restart golem"}
+	}
+	return nil
+}
+
 const (
 	sessionDirMode  os.FileMode = 0o700
 	sessionFileMode os.FileMode = 0o600

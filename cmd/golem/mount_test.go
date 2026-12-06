@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,7 +19,9 @@ import (
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
+	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/signing"
 )
 
 // Pins fragment ORDER and separators against the real fragment functions.
@@ -1154,7 +1157,9 @@ func TestAllowWriteSigningFailurePreservesRuntime(t *testing.T) {
 	sess.grants.grant(grantScopeFiles, agenttools.WriteClassApprovalKey)
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-	if out.String() != "writes not enabled: the write tools could not be built\n" {
+	// #917: the repair prints in golem's words (TestLateMountKeepsRepairs pins the line).
+	if !strings.HasPrefix(out.String(), "writes not enabled: signing key file "+displayField(keyPath)+" is missing; ") ||
+		!strings.HasSuffix(out.String(), "; restore the matching key from backup\n") || strings.Count(out.String(), "\n") != 1 {
 		t.Fatalf("missing-key mount output = %q", out.String())
 	}
 	if sess.allowWrite || sess.journal != nil || sess.lateStore != nil || sess.writeToolCount != 0 ||
@@ -1309,5 +1314,159 @@ func TestAllowWriteVerifierFnFails(t *testing.T) {
 	assertNoHostile(t, out.String())
 	if len(reasons) != 1 || reasons[0] == "" || slotState(sess) != "disabled" {
 		t.Fatalf("disable reasons = %q, slot = %s; want one nonempty reason and a disabled slot", reasons, slotState(sess))
+	}
+}
+
+// TestLateMountKeepsRepairs: a late mount step that fails with one of golem's
+// repairs prints that repair in golem's words (#917), from the real producer:
+// the data directory (missing, or inside the workspace), the checkpoint
+// schema (newer, or an upgrade over unfinished checkpoints) and the signing
+// key (missing, another key, or its folder inside the workspace). The data
+// directory's name carries an escape, which prints cleaned, and a receipt ID
+// a database row holds never prints. Startup's fatal line keeps the repair.
+func TestLateMountKeepsRepairs(t *testing.T) {
+	const (
+		insideFix = "set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then restart golem"
+		restore   = "restore the matching key from backup"
+	)
+	// history writes one signed receipt through the real write tools and
+	// returns the key file, its kid and the receipt's ID.
+	history := func(t *testing.T, root string) (string, string, string) {
+		t.Helper()
+		store, err := openCheckpointStore(context.Background(), os.Getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tools, journal, err := buildWriteTools(root, store, os.Getenv, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beginTestTurn(t, journal, "history")
+		if result := applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "abc"}); result.IsError {
+			t.Fatal(result.Content)
+		}
+		mustSealTurn(t, journal)
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data := os.Getenv("XDG_DATA_HOME")
+		keyPath := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
+		signer, err := signing.LoadEd25519(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return keyPath, signer.KeyID(), readHostMutationReceipts(t, data, root)[0].Body.MutationID
+	}
+	for _, tc := range []struct {
+		name  string
+		store bool // the store step's failure ("checkpoint store: "), else the write tools'
+		setup func(t *testing.T, root string) (facts, hidden string)
+	}{
+		{"no data directory", true, func(t *testing.T, _ string) (string, string) {
+			t.Setenv("XDG_DATA_HOME", "")
+			t.Setenv("HOME", "")
+			return "golem could not find its data directory; set HOME or XDG_DATA_HOME to an absolute path, then restart golem", ""
+		}},
+		{"data directory inside the workspace", true, func(t *testing.T, root string) (string, string) {
+			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "d\x1b[31m"))
+			path, err := checkpointDBPath(os.Getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return displayField(path) + " resolves inside this workspace; " + insideFix, ""
+		}},
+		{"newer schema", true, func(t *testing.T, root string) (string, string) {
+			s, err := openCheckpointStore(context.Background(), os.Getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpointSQL(t, s.db, "PRAGMA user_version = 99")
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return fmt.Sprintf("checkpoint database %s is schema v99; this golem supports up to v%d; upgrade golem to open it",
+				displayField(s.dbPath), checkpointSchemaVersion), ""
+		}},
+		{"upgrade over unfinished checkpoints", true, func(t *testing.T, root string) (string, string) {
+			path := buildV1CheckpointDB(t, os.Getenv, root)
+			db, err := memory.OpenHardenedDB(context.Background(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpointSQL(t, db, `UPDATE checkpoints SET state = 'open'`)
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return "the checkpoint database holds unfinished checkpoints from an older golem; finish their recovery or undo with that golem before upgrading", ""
+		}},
+		{"signing key missing", false, func(t *testing.T, root string) (string, string) {
+			keyPath, kid, receipt := history(t, root)
+			if err := os.Remove(keyPath); err != nil {
+				t.Fatal(err)
+			}
+			return "signing key file " + displayField(keyPath) + " is missing; this workspace's receipts need kid " + kid + "; " + restore, receipt
+		}},
+		{"another signing key", false, func(t *testing.T, root string) (string, string) {
+			keyPath, kid, receipt := history(t, root)
+			if err := os.Remove(keyPath); err != nil {
+				t.Fatal(err)
+			}
+			other, _, err := signing.LoadOrCreateEd25519(keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return "signing key file " + displayField(keyPath) + " has kid " + other.KeyID() + ", but this workspace's receipts need kid " + kid + "; " + restore, receipt
+		}},
+		{"signing folder inside the workspace", false, func(t *testing.T, root string) (string, string) {
+			data := os.Getenv("XDG_DATA_HOME")
+			keys := filepath.Join(root, "keys")
+			for _, dir := range []string{keys, filepath.Join(data, "golem")} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(keys, filepath.Join(data, "golem", "signing")); err != nil {
+				t.Fatal(err)
+			}
+			keyPath := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
+			return displayField(keyPath) + " resolves inside this workspace; " + insideFix, ""
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
+			t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "d\x1b[31m"))
+			facts, hidden := tc.setup(t, root)
+			lead := ""
+			if tc.store {
+				lead = "checkpoint store: "
+			}
+			var out strings.Builder
+			_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
+			if want := "writes not enabled: " + lead + facts + "\n"; out.String() != want || sess.allowWrite {
+				t.Errorf("/allow-write = %q, want %q and no writes", out.String(), want)
+			}
+			assertNoHostile(t, out.String())
+			if hidden != "" && strings.Contains(out.String(), hidden) {
+				t.Errorf("/allow-write printed the receipt ID %s", hidden)
+			}
+			// Startup returns the same producer's error, wrapped as main wraps it.
+			store, err := openCheckpointStore(context.Background(), os.Getenv, root)
+			if tc.store {
+				if store != nil {
+					_ = store.Close()
+				}
+				err = fmt.Errorf("golem: checkpoint store: %w", err)
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, err = buildWriteTools(root, store, os.Getenv, nil)
+				_ = store.Close()
+			}
+			if got, want := fatalText(err, repairFacts{}, consoleStyle{}, false, false), "golem: "+facts+"\n"; got != want {
+				t.Errorf("startup = %q, want %q", got, want)
+			}
+		})
 	}
 }

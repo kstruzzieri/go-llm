@@ -98,6 +98,9 @@ func TestMutationSigningIdentityLifecycle(t *testing.T) {
 	if err == nil || err.Error() != wantMissing || missingSigner != nil || missingVerifier != nil {
 		t.Fatalf("missing historical identity: %v, want %q and no identity/notice", err, wantMissing)
 	}
+	if typed := (*signingKeyError)(nil); !errors.As(err, &typed) || typed.fileKid != "" {
+		t.Fatalf("missing historical identity = %#v, want a *signingKeyError naming no file kid (#917)", err)
+	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatal("missing historical key was recreated")
 	}
@@ -117,6 +120,9 @@ func TestMutationSigningIdentityLifecycle(t *testing.T) {
 	want := "golem: signing key mismatch: receipt " + body.MutationID + " names kid " + signer.KeyID() + ", but key file " + escapedPath + " has kid " + other.KeyID() + "; writes disabled to preserve receipt integrity"
 	if err == nil || err.Error() != want || strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "\nforged") {
 		t.Fatalf("mismatch diagnostic = %v", err)
+	}
+	if typed := (*signingKeyError)(nil); !errors.As(err, &typed) || typed.fileKid != other.KeyID() {
+		t.Fatalf("mismatch = %#v, want a *signingKeyError naming the file's kid (#917)", err)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(before, after) {

@@ -19,10 +19,13 @@ import (
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/conversation"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/datadir"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/signing"
 )
 
 // noViableText is the ErrNoViableCandidate sentence, as a literal.
@@ -426,6 +429,102 @@ func TestChangedErrorChains(t *testing.T) {
 		}
 		if exitCodeFor(joined) != 1 {
 			t.Errorf("exit code = %d, want 1", exitCodeFor(joined))
+		}
+	})
+
+	t.Run("data path", func(t *testing.T) {
+		root := t.TempDir()
+		_, err := openCheckpointStore(t.Context(), func(string) string { return "" }, root)
+		var typed *dataPathError
+		const old = "golem: cannot locate session data dir (HOME and XDG_DATA_HOME unset)"
+		if !errors.As(err, &typed) || err.Error() != old || errors.Unwrap(typed) == nil || errors.Unwrap(typed).Error() != old {
+			t.Fatalf("no data dir = %#v (%v), want a *dataPathError reading %q over its cause", err, err, old)
+		}
+		if !errors.Is(err, datadir.ErrNoDataDir) || errors.Is(err, pathguard.ErrInsideRoot) || storeIssueFor(os.Getenv, root, featureSessions, "", err).cause != storeNoDataDir {
+			t.Error("consumer targets changed")
+		}
+		getenv := testGetenv(root + "/data")
+		path, err := checkpointDBPath(getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = openCheckpointStore(t.Context(), getenv, root)
+		inside := validatePathOutsideWorkspace(path, root)
+		if !errors.As(err, &typed) || err.Error() != inside.Error() || errors.Unwrap(typed).Error() != inside.Error() {
+			t.Fatalf("inside = %#v (%v), want a *dataPathError reading %q over its cause", err, err, inside)
+		}
+		if !errors.Is(err, pathguard.ErrInsideRoot) || errors.Is(err, datadir.ErrNoDataDir) || errors.Is(err, errCheckpointLeaseHeld) ||
+			storeIssueFor(getenv, root, featureSessions, path, err).cause != storeDataDirInside {
+			t.Error("consumer targets changed")
+		}
+		signingPath := fmt.Errorf("golem: signing key path: %w", checkpointDisplayError{cause: &dataPathError{path: path, err: inside}})
+		if old := fmt.Errorf("golem: signing key path: %w", checkpointDisplayError{cause: inside}); signingPath.Error() != old.Error() || !errors.Is(signingPath, pathguard.ErrInsideRoot) {
+			t.Errorf("signing key path = %q, want %q matching ErrInsideRoot", signingPath, old)
+		}
+		if exitCodeFor(err) != 1 {
+			t.Errorf("exit code = %d, want 1", exitCodeFor(err))
+		}
+	})
+
+	t.Run("checkpoint schema", func(t *testing.T) {
+		root, getenv := t.TempDir(), testGetenv(t.TempDir())
+		s, err := openCheckpointStore(t.Context(), getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkpointSQL(t, s.db, "PRAGMA user_version = 99")
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = openCheckpointStore(t.Context(), getenv, root)
+		var typed *checkpointSchemaError
+		old := fmt.Errorf("golem: checkpoint db %s is schema v%d; this binary supports up to v%d", s.dbPath, 99, checkpointSchemaVersion)
+		if !errors.As(err, &typed) || err.Error() != old.Error() || typed.Error() != old.Error() || errors.Unwrap(typed) != nil {
+			t.Fatalf("newer schema = %#v (%v), want a *checkpointSchemaError reading %q that unwraps to nothing", err, err, old)
+		}
+		if errors.Is(err, errCheckpointLeaseHeld) || errors.Is(err, errCheckpointQuota) || errors.Is(err, datadir.ErrNoDataDir) || exitCodeFor(err) != 1 {
+			t.Error("consumer targets changed")
+		}
+
+		root, getenv = t.TempDir(), testGetenv(t.TempDir())
+		path := buildV1CheckpointDB(t, getenv, root)
+		db, err := memory.OpenHardenedDB(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkpointSQL(t, db, `UPDATE checkpoints SET state = 'open'`)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = openCheckpointStore(t.Context(), getenv, root)
+		var upgrade *checkpointUpgradeError
+		const oldUpgrade = "golem: finish checkpoint recovery/undo with the old binary before upgrading"
+		if !errors.As(err, &upgrade) || err.Error() != oldUpgrade || upgrade.Error() != oldUpgrade || errors.Unwrap(upgrade) != nil {
+			t.Fatalf("interrupted upgrade = %#v (%v), want a *checkpointUpgradeError reading %q that unwraps to nothing", err, err, oldUpgrade)
+		}
+		if errors.Is(err, errCheckpointLeaseHeld) || errors.Is(err, errInterruptedUndoPending) || errors.As(err, &typed) || exitCodeFor(err) != 1 {
+			t.Error("consumer targets changed")
+		}
+	})
+
+	t.Run("signing key", func(t *testing.T) {
+		const path, id, kid, fileKid = "/data/k\x1b.pem", "AAAAAAAAAAAAAAAAAAAAAAAAAA", "ab12", "cd34"
+		for _, tc := range []struct {
+			err *signingKeyError
+			old error
+		}{
+			{&signingKeyError{keyPath: path, mutationID: id, kid: kid},
+				fmt.Errorf("golem: signing key missing: key file %s is required by receipt %s claiming kid %s; restore the matching key from backup; writes disabled to preserve receipt integrity", checkpointDisplayText(path), id, kid)},
+			{&signingKeyError{keyPath: path, mutationID: id, kid: kid, fileKid: fileKid},
+				fmt.Errorf("golem: signing key mismatch: receipt %s names kid %s, but key file %s has kid %s; writes disabled to preserve receipt integrity", id, kid, checkpointDisplayText(path), fileKid)},
+		} {
+			if tc.err.Error() != tc.old.Error() || errors.Unwrap(tc.err) != nil {
+				t.Errorf("Error() = %q unwrapping to %v; want %q unwrapping to nothing", tc.err, errors.Unwrap(tc.err), tc.old)
+			}
+			wrapped := fmt.Errorf("golem: checkpoint store: %w", tc.err)
+			if errors.Is(wrapped, os.ErrNotExist) || errors.Is(wrapped, errCheckpointLeaseHeld) || errors.Is(wrapped, signing.ErrKeyMismatch) || exitCodeFor(wrapped) != 1 {
+				t.Error("consumer targets changed")
+			}
 		}
 	})
 
