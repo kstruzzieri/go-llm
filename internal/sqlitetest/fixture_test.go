@@ -17,7 +17,8 @@ const symlinkHelperEnv = "GO_LLM_SQLITETEST_SYMLINK_HELPER"
 // when its own reason carries ERROR_PRIVILEGE_NOT_HELD's errno, 1314: a
 // process without the privilege can be refused for that first.
 // Named mutations: skip on every OS (the Unix child skips); skip on every
-// Windows error (the Windows child skips with errno 3, a missing path).
+// Windows error (the Windows child skips with the missing folder's errno,
+// not 1314).
 func TestSymlinkRefusalFails(t *testing.T) {
 	if os.Getenv(symlinkHelperEnv) != "" {
 		Symlink(t, "target", filepath.Join(t.TempDir(), "missing", "link"))
