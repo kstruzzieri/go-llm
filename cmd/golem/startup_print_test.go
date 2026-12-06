@@ -1718,7 +1718,8 @@ func TestRecommendationSkipsAreNotProblems(t *testing.T) {
 	if srv.checksOf("b") == 0 {
 		t.Fatalf("b was never checked:\n%s", stderr)
 	}
-	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc/a is") {
+	// A reported candidate's headline names it by its provider (#917 §7.2).
+	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc's recommended model") {
 		t.Errorf("-v: a skipped recommendation candidate is counted:\n%s", stderr)
 	}
 	d := detailsOf(stderr)
@@ -1729,7 +1730,7 @@ func TestRecommendationSkipsAreNotProblems(t *testing.T) {
 	if err != nil {
 		t.Fatalf("third run = %v\nstderr:\n%s", err, stderr)
 	}
-	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc/a") {
+	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc's recommended model") || strings.Contains(stderr, "recommended model on lc") {
 		t.Errorf("default: a skipped recommendation candidate is reported:\n%s", stderr)
 	}
 }

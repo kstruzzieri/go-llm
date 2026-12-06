@@ -543,7 +543,7 @@ func TestStatusSkipsRecommendationCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second run = %v\nstderr:\n%s", err, stderr)
 	}
-	if strings.Contains(out, "attention") || strings.Contains(attentionOf(out), "lc/a") {
+	if strings.Contains(out, "attention") || strings.Contains(out, "lc's recommended model") {
 		t.Errorf("/status counts a skipped recommendation candidate:\n%s", out)
 	}
 	if !strings.Contains(statusBlock(out, "── details"), "recommended model on lc  passed") {

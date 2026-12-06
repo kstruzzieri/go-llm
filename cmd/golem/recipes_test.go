@@ -883,8 +883,14 @@ func TestRecipesReloadMatchesStartupWording(t *testing.T) {
 	}
 	sess.commandsDir = marked
 	got = slash(t, sess, "/recipes reload")
-	if !strings.HasPrefix(got, "recipes: reload failed; previous commands kept: ") || strings.Count(got, "\n") != 1 || len(sess.recipes) != 1 {
-		t.Errorf("unreadable folder = %q", got)
+	// The errno words are the OS's own for reading a file as a folder
+	// (ENOTDIR on Unix), read here so the line is pinned whole on any OS.
+	_, readErr := os.ReadDir(marked)
+	if errnoCause(readErr) == "" {
+		t.Fatalf("reading a file as a folder gave no errno: %v", readErr)
+	}
+	if want := "recipes: reload failed; previous commands kept: the recipe folder could not be read (" + errnoCause(readErr) + ")\n"; got != want || len(sess.recipes) != 1 {
+		t.Errorf("unreadable folder = %q, want %q", got, want)
 	}
 	assertNoHostile(t, got)
 }

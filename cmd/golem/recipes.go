@@ -264,7 +264,9 @@ func handleRecipes(out io.Writer, sess *replSession, fields []string) {
 	}
 	catalog, problems, err := scanRecipes(sess.commandsDir)
 	if err != nil {
-		_, _ = fmt.Fprintln(out, "recipes: reload failed; previous commands kept: "+describeFailure(err).line("the recipe folder could not be read"))
+		// scanRecipes fails only on os.ReadDir: the line names the folder
+		// and the errno words, never the folder's path (#917).
+		_, _ = fmt.Fprintln(out, "recipes: reload failed; previous commands kept: "+withErrno("the recipe folder could not be read", err))
 		return
 	}
 	sess.recipes = catalog
