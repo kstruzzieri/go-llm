@@ -590,7 +590,9 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 		policy.metadataAncestors = append(slices.Clone(ancestors), libs.links...)
 		policy.libraryPaths = libs.files
 		with, err := buildSeatbeltProfile(policy)
-		if err == nil && with != profile && seatbeltLaunchSize(argv(with), env) <= seatbeltLaunchBudget {
+		// Sized as the spawner launches it: argv[0] is wrapped.Path.
+		launch := append([]string{b.execPath}, argv(with)[1:]...)
+		if err == nil && with != profile && seatbeltLaunchSize(launch, env) <= seatbeltLaunchBudget {
 			profile = with
 		} else {
 			libs = seatbeltLibraries{}

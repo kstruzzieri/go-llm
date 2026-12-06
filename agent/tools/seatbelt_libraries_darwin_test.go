@@ -2266,11 +2266,12 @@ func TestSeatbeltPrepareNoAdditionKeepsAdmission(t *testing.T) {
 	libMust(t, cleanup(), "clean the private temp")
 }
 
-// TestSeatbeltPrepareLaunchBudget: when the wrapped argument list and
-// environment with the library literals would pass seatbeltLaunchBudget,
-// the command gets today's profile byte for byte and no re-check; with a
-// little less padding the same command gets its grant, so the budget alone
-// decided.
+// TestSeatbeltPrepareLaunchBudget: the launch is sized as the spawner
+// makes it (argv[0] is the wrapped spec's Path, the sandbox-exec it runs).
+// When that launch with the library literals is exactly
+// seatbeltLaunchBudget bytes the command gets its grant and re-check; one
+// byte more and it gets today's profile byte for byte and no re-check, so
+// the budget alone decided.
 func TestSeatbeltPrepareLaunchBudget(t *testing.T) {
 	const budget = 512 << 10 // the spec's 512 KiB, pinned apart from the constant
 	t.Run("size arithmetic", func(t *testing.T) {
@@ -2288,43 +2289,58 @@ func TestSeatbeltPrepareLaunchBudget(t *testing.T) {
 			}
 		}
 	})
-	t.Run("over budget falls back", func(t *testing.T) {
-		p := newLibPrep(t)
-		h := p.homebrew()
+	launch := func(w execSpec) int { return seatbeltLaunchSize(append([]string{w.Path}, w.Argv[1:]...), w.Env) }
+	// padded prepares the Homebrew fixture with one more variable, sized so
+	// its launch with the library literals takes want bytes. MkdirTemp's
+	// random suffix varies in length and every other byte of the launch is
+	// fixed, so only a prepare whose private temp has the usual ten-digit
+	// suffix is kept; the others are retried.
+	padded := func(t *testing.T, want int) (got, base execSpec, layout sandboxGitLayout, h libHomebrew, p *libPrep) {
+		p = newLibPrep(t)
+		h = p.homebrew()
 		spec := p.spec(h.exe)
-		size := func(w execSpec) int { return seatbeltLaunchSize(w.Argv, w.Env) }
-		with, _ := p.prepare(spec)
-		base := p.baseline(spec)
-		delta := size(with) - size(base)
-		if delta < 256 {
-			t.Fatalf("the additions take %d bytes; the fixture needs more than the private temp's spelling varies", delta)
+		prep := func(s execSpec) (execSpec, sandboxGitLayout) {
+			for range 100 {
+				w, l := p.prepare(s)
+				if len(filepath.Base(tmpdirOf(t, w.Env))) == len("go-llm-seatbelt-")+10 {
+					return w, l
+				}
+			}
+			t.Fatal("no private temp of the usual length in 100 prepares")
+			return execSpec{}, sandboxGitLayout{}
 		}
-		// One more variable of n value bytes costs len("PAD=")+n+1 bytes and
-		// a pointer: padded so today's profile fits by delta/2 and the
-		// additions overshoot by as much.
-		padded := func(n int) execSpec {
-			s := spec
-			s.Env = append(slices.Clone(spec.Env), "PAD="+strings.Repeat("x", n))
-			return s
+		with, l := prep(spec)
+		if l.admitted == nil {
+			t.Fatal("the unpadded fixture got no grant")
 		}
-		n := budget - size(base) - delta/2 - (len("PAD=") + 1 + 8)
-		over, layout := p.prepare(padded(n))
-		overBase := p.baseline(padded(n))
-		if size(overBase) > budget {
-			t.Fatal("today's padded launch does not fit the budget")
+		pad := want - launch(with) - (len("PAD=") + 1 + 8) // one more string and its pointer
+		if pad < 0 {
+			t.Fatal("the fixture's launch is already past the size wanted")
 		}
+		s := spec
+		s.Env = append(slices.Clone(spec.Env), "PAD="+strings.Repeat("x", pad))
+		got, layout = prep(s)
+		return got, p.baseline(s), layout, h, p
+	}
+	t.Run("at the budget keeps the grant", func(t *testing.T) {
+		got, base, layout, h, p := padded(t, budget)
+		added := libAdded(t, libProfile(t, got), libProfile(t, base))
+		p.same("read additions at the budget", added["file-read*"], []string{h.rl, h.jq})
+		if n := launch(got); n != budget || layout.admitted == nil {
+			t.Errorf("at the budget: a launch of %d bytes (want %d), re-check %v", n, budget, layout.admitted != nil)
+		}
+	})
+	t.Run("over budget falls back", func(t *testing.T) {
+		got, base, layout, _, _ := padded(t, budget+1)
 		// containment: PATH-SEATBELT-LIBRARY-SCOPE
-		if libProfile(t, over) != libProfile(t, overBase) {
-			t.Error("over budget, the profile is not today's")
+		if libProfile(t, got) != libProfile(t, base) {
+			t.Error("one byte over budget, the profile is not today's")
 		}
 		if layout.admitted != nil {
-			t.Error("over budget, the command carries a re-check")
+			t.Error("one byte over budget, the command carries a re-check")
 		}
-		under, layout := p.prepare(padded(n - delta))
-		added := libAdded(t, libProfile(t, under), libProfile(t, p.baseline(padded(n-delta))))
-		p.same("read additions under budget", added["file-read*"], []string{h.rl, h.jq})
-		if size(under) > budget || layout.admitted == nil {
-			t.Error("under budget, the grant or its re-check is missing")
+		if launch(got) > budget {
+			t.Error("today's launch does not fit the budget")
 		}
 	})
 }
