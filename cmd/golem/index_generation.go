@@ -94,19 +94,32 @@ const indexFullRepair = `run "golem index -full" to rebuild`
 // indexRefusalError is a refusal or missing setting the index code builds from
 // a format, with human, golem's words for it: literals and counts, never a
 // path, a vector-space ID or a child's text (#917). Its Error() is the text it
-// replaced, and it unwraps to what that text wrapped with %w, or to nothing.
+// replaced. It is opaque, as that text was: a format that wrapped with %w
+// builds an indexRefusalWrapError instead.
 type indexRefusalError struct {
 	err   error
 	human []string
 }
 
 func (e *indexRefusalError) Error() string        { return e.err.Error() }
-func (e *indexRefusalError) Unwrap() error        { return errors.Unwrap(e.err) }
 func (e *indexRefusalError) humanFacts() []string { return e.human }
 
-// newIndexRefusal builds a refusal from a format, with human, golem's words for it.
+// indexRefusalWrapError is an indexRefusalError whose format wrapped one
+// error with %w: it unwraps to that error, as the text it replaced did.
+type indexRefusalWrapError struct{ indexRefusalError }
+
+func (e *indexRefusalWrapError) Unwrap() error { return errors.Unwrap(e.err) }
+
+// newIndexRefusal builds a refusal from a format, with human, golem's words
+// for it, opaque or wrapping as fmt.Errorf's result was. A format holds at
+// most one %w: fmt's several-%w error unwraps to a slice, which neither type
+// keeps.
 func newIndexRefusal(human []string, format string, args ...any) error {
-	return &indexRefusalError{err: fmt.Errorf(format, args...), human: human}
+	err := fmt.Errorf(format, args...)
+	if _, wraps := err.(interface{ Unwrap() error }); wraps {
+		return &indexRefusalWrapError{indexRefusalError{err: err, human: human}}
+	}
+	return &indexRefusalError{err: err, human: human}
 }
 
 // unverifiedRebuildRefusal refuses a workspace rebuild whose damaged index

@@ -341,6 +341,46 @@ func TestChangedErrorChains(t *testing.T) {
 		}
 	})
 
+	// Each constructor builds the opaque type for a format without %w and the
+	// wrapping type for one with it, unwrapping to that very child; neither
+	// matches the other's type, and the opaque one matches no unwrap target.
+	t.Run("opaque and wrapping constructors", func(t *testing.T) {
+		child := &fs.PathError{Op: "open", Path: "p", Err: syscall.ENOENT}
+		for _, tc := range []struct {
+			name             string
+			opaque, wrapping error
+			isOpaque, isWrap func(error) bool
+		}{
+			{"index refusal", newIndexRefusal([]string{"h"}, "x %v", child), newIndexRefusal([]string{"h"}, "x %w", child),
+				func(err error) bool { var e *indexRefusalError; return errors.As(err, &e) },
+				func(err error) bool { var e *indexRefusalWrapError; return errors.As(err, &e) }},
+			{"audit flag", auditFlagFailure("h", "x %v", child), auditFlagFailure("h", "x %w", child),
+				func(err error) bool { var e *auditFlagError; return errors.As(err, &e) },
+				func(err error) bool { var e *auditFlagWrapError; return errors.As(err, &e) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var unwrapper interface{ Unwrap() error }
+				var pathErr *fs.PathError
+				if want := "x " + child.Error(); tc.opaque.Error() != want || tc.wrapping.Error() != want {
+					t.Errorf("Error() = %q, %q; want %q", tc.opaque, tc.wrapping, want)
+				}
+				if errors.As(tc.opaque, &unwrapper) || errors.Unwrap(tc.opaque) != nil || errors.Is(tc.opaque, syscall.ENOENT) || errors.As(tc.opaque, &pathErr) {
+					t.Error("the opaque type has a chain")
+				}
+				if !errors.As(tc.wrapping, &unwrapper) || errors.Unwrap(tc.wrapping) != error(child) || !errors.Is(tc.wrapping, syscall.ENOENT) ||
+					!errors.As(tc.wrapping, &pathErr) || pathErr != child {
+					t.Error("the wrapping type does not unwrap to its child")
+				}
+				if !tc.isOpaque(tc.opaque) || tc.isWrap(tc.opaque) || !tc.isWrap(tc.wrapping) || tc.isOpaque(tc.wrapping) {
+					t.Error("each constructor must build its own type only")
+				}
+				if exitCodeFor(tc.opaque) != 1 || exitCodeFor(tc.wrapping) != 1 || describeFailure(tc.wrapping).line("y") != "h" {
+					t.Error("exit code or human words changed")
+				}
+			})
+		}
+	})
+
 	t.Run("typed-ahead discard", func(t *testing.T) {
 		stdin, err := os.Open(os.DevNull)
 		if err != nil {
@@ -358,7 +398,9 @@ func TestChangedErrorChains(t *testing.T) {
 		if !errors.As(joined, &typed) || errors.Unwrap(typed) != cause {
 			t.Fatalf("joined = %v, want a *typeaheadDiscardError unwrapping to the cause", joined)
 		}
-		if !errors.Is(joined, errConsentNotShown) || !errors.Is(joined, cause) || errors.Is(typed, errConsentNotShown) || errors.Is(joined, provider.ErrDestinationDenied) {
+		var denied *provider.DestinationDeniedError
+		if !errors.Is(joined, errConsentNotShown) || !errors.Is(joined, cause) || errors.Is(typed, errConsentNotShown) || errors.Is(joined, provider.ErrDestinationDenied) ||
+			errors.As(joined, &denied) {
 			t.Error("consumer targets changed")
 		}
 		if exitCodeFor(joined) != 1 {
@@ -376,8 +418,13 @@ func TestChangedErrorChains(t *testing.T) {
 		if !errors.As(err, &typed) || errors.Unwrap(typed) != closeErr || typed.Error() != closeErr.Error() {
 			t.Fatalf("err = %v, want a *lineSourceCloseError unwrapping to the close error", err)
 		}
-		if !errors.Is(err, fnErr) || !errors.Is(err, closeErr) || errors.Is(err, errConsentNotShown) {
+		var denied *provider.DestinationDeniedError
+		if !errors.Is(err, fnErr) || !errors.Is(err, closeErr) || errors.Is(err, errConsentNotShown) || errors.Is(err, provider.ErrDestinationDenied) ||
+			errors.As(err, &denied) {
 			t.Error("consumer targets changed")
+		}
+		if exitCodeFor(err) != 1 {
+			t.Errorf("exit code = %d, want 1", exitCodeFor(err))
 		}
 	})
 
@@ -676,8 +723,16 @@ func TestChangedErrorChains(t *testing.T) {
 		// wrapped (child) or nothing, matching none of the index code's sentinels.
 		check := func(t *testing.T, err error, old string, child error, human string) {
 			t.Helper()
+			_, hasUnwrap := err.(interface{ Unwrap() error })
 			switch err.(type) {
 			case *indexRefusalError, *indexRebuildError:
+				if hasUnwrap || child != nil {
+					t.Errorf("%T: Unwrap method %t, want an opaque refusal for child %v", err, hasUnwrap, child)
+				}
+			case *indexRefusalWrapError:
+				if !hasUnwrap || child == nil {
+					t.Errorf("%T: Unwrap method %t, want a wrapping refusal for child %v", err, hasUnwrap, child)
+				}
 			default:
 				t.Fatalf("err = %T %q, want a golem refusal type", err, err)
 			}
@@ -832,8 +887,9 @@ func TestChangedErrorChains(t *testing.T) {
 		parseErr := func(args ...string) error {
 			_, err := parseAuditFlags(args, io.Discard)
 			var typed *auditFlagError
-			if !errors.As(err, &typed) || err != error(typed) {
-				t.Fatalf("parseAuditFlags(%q) = %T %v, want an *auditFlagError", args, err, err)
+			var wrapping *auditFlagWrapError
+			if !(errors.As(err, &typed) && err == error(typed)) && !(errors.As(err, &wrapping) && err == error(wrapping)) {
+				t.Fatalf("parseAuditFlags(%q) = %T %v, want a golem audit flag type", args, err, err)
 			}
 			return err
 		}
@@ -859,6 +915,11 @@ func TestChangedErrorChains(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				if tc.err.Error() != tc.old.Error() {
 					t.Errorf("Error() = %q, want %q", tc.err, tc.old)
+				}
+				_, has := tc.err.(interface{ Unwrap() error })
+				_, wantHas := tc.old.(interface{ Unwrap() error })
+				if has != wantHas {
+					t.Errorf("%T: Unwrap method %t, want %t as the replaced text had", tc.err, has, wantHas)
 				}
 				got, want := errors.Unwrap(tc.err), errors.Unwrap(tc.old)
 				if (got == nil) != (want == nil) || got != nil && got.Error() != want.Error() {

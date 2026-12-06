@@ -52,19 +52,32 @@ type auditScanners struct {
 }
 
 // auditFlagError is a golem audit flag failure. Error() is the text it
-// replaced, it unwraps to what that text's %w wrapped or to nothing, and human
-// is golem's usage sentence for the failure view (#917).
+// replaced and human is golem's usage sentence for the failure view (#917).
+// It is opaque, as that text was: a format that wrapped with %w builds an
+// auditFlagWrapError instead.
 type auditFlagError struct {
 	err   error
 	human string
 }
 
 func (e *auditFlagError) Error() string        { return e.err.Error() }
-func (e *auditFlagError) Unwrap() error        { return errors.Unwrap(e.err) }
 func (e *auditFlagError) humanFacts() []string { return []string{e.human} }
 
+// auditFlagWrapError is an auditFlagError whose format wrapped one error with
+// %w: it unwraps to that error, as the text it replaced did.
+type auditFlagWrapError struct{ auditFlagError }
+
+func (e *auditFlagWrapError) Unwrap() error { return errors.Unwrap(e.err) }
+
+// auditFlagFailure builds a flag failure from a format, opaque or wrapping as
+// fmt.Errorf's result was. A format holds at most one %w: fmt's several-%w
+// error unwraps to a slice, which neither type keeps.
 func auditFlagFailure(human, format string, args ...any) error {
-	return &auditFlagError{err: fmt.Errorf(format, args...), human: human}
+	err := fmt.Errorf(format, args...)
+	if _, wraps := err.(interface{ Unwrap() error }); wraps {
+		return &auditFlagWrapError{auditFlagError{err: err, human: human}}
+	}
+	return &auditFlagError{err: err, human: human}
 }
 
 func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
