@@ -482,25 +482,30 @@ func TestDSNCreatingDirQueryLimit(t *testing.T) {
 // a real opener (#891): rag.NewSQLiteStoreCreatingDir, from a temp working
 // directory, against a seeded expected file and the decoys a cut, unescaped
 // or twice-escaped DSN would open instead. Each input reads the expected
-// file's marker; after the close every decoy keeps its own and the
-// directory holds exactly the seeded entries. An empty mode= is refused and
-// its absent parent stays absent. Named mutation: render the DSN unescaped,
-// "file:" + path + "?" + query (the '?' row no longer opens its file).
+// file's marker, and a replacement connection keeps the read-write settings
+// (busy_timeout 5000, BEGIN IMMEDIATE); after the close every decoy keeps
+// its own marker and the directory holds exactly the seeded entries. An
+// empty mode= is refused and its absent parent stays absent. Windows runs
+// every row but the two whose names it cannot hold. Named mutations: render
+// the DSN unescaped, "file:" + path + "?" + query (the '?' row no longer
+// opens its file); resolve without Busy, or with TxLock "deferred" (every
+// opening row fails).
 func TestDSNCreatingDirOpensTheNamedFile(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("'?', '#' and ':' are not valid in Windows file names")
-	}
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, tc := range []struct {
 		name, input, want string   // want: the file it opens, relative to the working directory
 		decoys            []string // files it must not open
+		notOnWindows      string   // why Windows cannot run the row; "" runs it everywhere
 	}{
-		{"? # and % in a plain path", "we?ird#na%me.db", "we?ird#na%me.db", []string{"we", "we?ird"}},
-		{"a space", "a b.db", "a b.db", []string{"a%20b.db"}},
-		{"an escaped slash in a URI", "file:a%2Fb.db", "a/b.db", []string{"a%2Fb.db"}},
-		{"an upper-case scheme is a filename", "FILE:x.db", "FILE:x.db", []string{"x.db"}},
+		{"? # and % in a plain path", "we?ird#na%me.db", "we?ird#na%me.db", []string{"we", "we?ird"}, "Windows file names cannot hold '?'"},
+		{"a space", "a b.db", "a b.db", []string{"a%20b.db"}, ""},
+		{"an escaped slash in a URI", "file:a%2Fb.db", "a/b.db", []string{"a%2Fb.db"}, ""},
+		{"an upper-case scheme is a filename", "FILE:x.db", "FILE:x.db", []string{"x.db"}, "on Windows the ':' in FILE:x.db names an alternate data stream of FILE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.notOnWindows != "" && runtime.GOOS == "windows" {
+				t.Skip(tc.notOnWindows)
+			}
 			dir := t.TempDir()
 			t.Chdir(dir)
 			tree := map[string]string{tc.want: "file"}
@@ -520,6 +525,8 @@ func TestDSNCreatingDirOpensTheNamedFile(t *testing.T) {
 				t.Fatalf("NewSQLiteStoreCreatingDir(%q): %v", tc.input, err)
 			}
 			m := markerOf(t, store.db)
+			sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 5*time.Second)
+			sqlitetest.AssertNewConnectionImmediateTx(t, store.db, fileURI(t, filepath.Join(dir, tc.want), ""))
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
