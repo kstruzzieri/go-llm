@@ -107,14 +107,16 @@ func TestMachineBytes917ProjectContextUntrusted(t *testing.T) {
 }
 
 // TestMachineBytes917SourceListJSONLastError pins `golem source list -json`
-// over a managed document whose stored failure holds the marker.
+// over a managed document whose stored failure holds the marker. The document
+// has no extension: rag takes its MIME type from the host's tables, which map
+// .md on Ubuntu but not on Alpine or macOS, and no host maps an empty one.
 func TestMachineBytes917SourceListJSONLastError(t *testing.T) {
 	deps, _ := sourceTestDeps(t, "test/space")
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	doc := filepath.Join(root, "notes.md")
+	doc := filepath.Join(root, "notes")
 	if err := os.WriteFile(doc, []byte("body"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -150,9 +152,9 @@ func TestMachineBytes917SourceListJSONLastError(t *testing.T) {
 	pin917(t, "stdout", got, "[\n"+
 		`  {`+"\n"+
 		`    "id": "<ID>",`+"\n"+
-		`    "title": "notes.md",`+"\n"+
+		`    "title": "notes",`+"\n"+
 		`    "kind": "file",`+"\n"+
-		`    "origin": "<ROOT>/notes.md",`+"\n"+
+		`    "origin": "<ROOT>/notes",`+"\n"+
 		`    "mime_type": "application/octet-stream",`+"\n"+
 		`    "content_hash": "230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5",`+"\n"+
 		`    "source_signature": "{\"version\":2,\"content_hash\":\"230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5\",\"embedding_model\":\"test-model\",\"chunker\":\"*rag.codeChunker:v=2:max=1500:overlap=200:language=\",\"stable_key_version\":\"v1\"}",`+"\n"+
