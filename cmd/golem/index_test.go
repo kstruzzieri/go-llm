@@ -5,12 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/internal/secretscan/secrettest"
 	"github.com/kstruzzieri/go-llm/rag"
 )
 
@@ -526,4 +533,343 @@ func TestExecuteIndex_RedactionStateSurvivesEarlyReturns(t *testing.T) {
 			}
 		})
 	}
+}
+
+// syntheticGitHubToken is the value of cases.json's github-ghp-env-min-body
+// case, expanded at test time (#917). Never print it.
+func syntheticGitHubToken(t *testing.T) string {
+	t.Helper()
+	cases, err := secrettest.Cases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		if c.ID != "github-ghp-env-min-body" {
+			continue
+		}
+		params := maps.Clone(c.Params)
+		params["seed"] = c.ID
+		v, err := secrettest.Generate(c.Generator, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	t.Fatal("cases.json has no github-ghp-env-min-body case")
+	return ""
+}
+
+// indexFailingServerConfig writes a models.json whose embedding role is an
+// openai-compat server that lists its model and answers every embedding with
+// HTTP 500 and hostile text (#917).
+func indexFailingServerConfig(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"embed-model"}]}`)
+			return
+		}
+		http.Error(w, hostileText, http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	path := filepath.Join(t.TempDir(), "models.json")
+	cfg := fmt.Sprintf(`{
+  "providers": {"local": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"}},
+  "models": {"embedding": {"name": "embed-model", "provider": "local", "type": "embedding", "context_window": 8192}},
+  "defaults": {"embedding": "embedding"}
+}`, server.URL)
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Every golem index failure line is golem's sentence plus the failure view
+// (#917): a cause golem cannot vouch for never prints, and each line prints
+// once, where it did.
+func TestIndexLinesCorpus(t *testing.T) {
+	for _, c := range hostileCorpus() {
+		t.Run(c.name, func(t *testing.T) {
+			got := indexFailureText(false, "indexing failed: ", c.err, "the index could not be built")
+			assertNoHostile(t, got)
+			if want := "indexing failed: " + viewOr(c.want, "the index could not be built"); got != want {
+				t.Errorf("line = %q, want %q", got, want)
+			}
+		})
+	}
+
+	// run is stdout; stderr holds the model-server section and no failure line.
+	run := func(t *testing.T, configPath, root string) (string, error) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		err := runIndex(context.Background(), []string{"-config", configPath, "-root", root}, &out, &errOut)
+		assertNoHostile(t, out.String()+errOut.String())
+		if strings.Contains(errOut.String(), "golem index:") {
+			t.Errorf("stderr = %q, want no failure line", errOut.String())
+		}
+		return out.String(), err
+	}
+	t.Run("embedding probe", func(t *testing.T) {
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		got, err := run(t, indexFailingServerConfig(t), t.TempDir())
+		if !errors.Is(err, errIndexFailed) {
+			t.Fatalf("err = %v, want the rendered failure", err)
+		}
+		if got != "golem index: embedding probe failed: HTTP 500 Internal Server Error\n" {
+			t.Errorf("output = %q", got)
+		}
+	})
+	t.Run("writer lease", func(t *testing.T) {
+		t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), hostileText))
+		configPath, _ := subcommandHarness(t, "local")
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbPath, _, err := indexDBPathForWorkspace(os.Getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A folder where the lease file belongs: the open fails on a path holding the marker.
+		if err := os.MkdirAll(writerLeasePath(dbPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := run(t, configPath, root)
+		if !errors.Is(err, errIndexFailed) {
+			t.Fatalf("err = %v, want the rendered failure", err)
+		}
+		if want := "golem index: writer lease failed: " + syscall.EISDIR.Error() + "\n"; got != want {
+			t.Errorf("output = %q, want %q", got, want)
+		}
+	})
+	t.Run("setup keeps the models.json repair", func(t *testing.T) {
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		configPath := opsConfig(t, opsLocalChat, `"agent": "agent"`)
+		got, err := run(t, configPath, t.TempDir())
+		if !errors.Is(err, errIndexFailed) {
+			t.Fatalf("err = %v, want the rendered failure", err)
+		}
+		if want := "golem index: setup failed: no embedding model configured; set defaults.embedding in models.json\n"; got != want {
+			t.Errorf("output = %q, want %q", got, want)
+		}
+	})
+}
+
+// The summary line's index path is golem's, but the folders above it are the
+// user's: a credential-shaped name there is redacted, then the path is cleaned
+// once. The model's copy keeps today's bytes (#917).
+func TestIndexRedactsBeforeCleaning(t *testing.T) {
+	token := syntheticGitHubToken(t)
+	root, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "k.db")
+	writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
+	store, idx := buildTestIndexer(t, dbPath, "ollama/nomic")
+	t.Cleanup(func() { _ = store.Close() })
+	folder := t.TempDir()
+	display := filepath.Join(folder, token+hostileEscape+".db")
+	var out, model bytes.Buffer
+	res := executeIndex(context.Background(), indexJob{indexer: idx, store: store, root: root, dbPath: dbPath, displayDBPath: display,
+		sidecarPath: sidecarPath(dbPath), workspaceID: "workspace:k", requestedModel: "ollama/nomic", out: &out, modelOut: &model})
+	if res.exitErr != nil {
+		t.Fatalf("exitErr = %v", res.exitErr)
+	}
+	redacted := folder + string(filepath.Separator) + "[REDACTED_SECRET]"
+	if want := " -> " + redacted + `\x1b[31m.db` + "\n"; !strings.HasPrefix(out.String(), "indexed 1 sources, ") ||
+		!strings.HasSuffix(out.String(), want) || strings.Count(out.String(), "\n") != 1 {
+		t.Errorf("human summary = %q, want one line ending %q", out.String(), want)
+	}
+	assertNoHostile(t, out.String())
+	if want := " -> " + redacted + hostileEscape + ".db\n"; !strings.HasSuffix(model.String(), want) {
+		t.Errorf("model summary = %q, want today's bytes ending %q", model.String(), want)
+	}
+	if strings.Contains(out.String()+model.String(), token) {
+		t.Error("a summary line carries the credential")
+	}
+}
+
+// When sensitive-content policy affected the run, every golem index failure
+// and warning line is the policy's fixed sentence, whatever the error (#917).
+func TestIndexPolicyBranchesFirst(t *testing.T) {
+	const policyLine = "sensitive-content policy affected this index; generation unavailable"
+	for _, c := range hostileCorpus() {
+		if got := indexFailureText(true, "indexing failed: ", c.err, "x"); got != policyLine {
+			t.Errorf("%s: failure = %q, want %q", c.name, got, policyLine)
+		}
+		if got := indexSummaryWarning(true, c.err); got != "sensitive-content policy affected this index" {
+			t.Errorf("%s: summary warning = %q", c.name, got)
+		}
+		got := indexSummaryWarning(false, c.err)
+		assertNoHostile(t, got)
+		if want := viewOr(c.want, "some sources were not summarized"); got != want {
+			t.Errorf("%s: summary warning = %q, want %q", c.name, got, want)
+		}
+	}
+	if got := indexCleanupWarning(true); got != "superseded generation cleanup incomplete" {
+		t.Errorf("policy cleanup warning = %q", got)
+	}
+	if got := indexCleanupWarning(false); got != "could not remove a superseded generation (will retry under the next writer lease)" {
+		t.Errorf("cleanup warning = %q", got)
+	}
+
+	// Through runIndex: a policy-affected publication failure prints the
+	// policy's sentence once, as it did, and the retirement line.
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	configPath, _ := subcommandHarness(t, "local")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspaceFile(t, root, "secret.md", "previous content")
+	writeWorkspaceFile(t, root, "safe.md", "safe content")
+	args := []string{"-config", configPath, "-root", root}
+	if err := runIndex(context.Background(), args, io.Discard, io.Discard); err != nil {
+		t.Fatal("seed manual index failed")
+	}
+	dbPath, _, err := indexDBPathForWorkspace(os.Getenv, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspaceFile(t, root, "secret.md", "credential: "+indexPolicyCandidate())
+	output := indexOutputHook{hook: func(text string) {
+		if strings.HasPrefix(text, "indexed ") {
+			if err := os.Mkdir(activePointerPath(dbPath)+".tmp", 0o700); err != nil {
+				t.Error("install publication fault failed")
+			}
+		}
+	}}
+	var errOut bytes.Buffer
+	if err := runIndex(context.Background(), args, &output, &errOut); !errors.Is(err, errIndexFailed) {
+		t.Fatalf("err = %v, want the rendered failure", err)
+	}
+	if n := strings.Count(output.String(), "golem index: "+policyLine+"\n"); n != 1 || strings.Count(output.String(), "golem index: ") != 1 {
+		t.Errorf("stdout = %q, want the policy line once and no other failure line", output.String())
+	}
+	if strings.Count(errOut.String(), "golem index: ") != 1 || !strings.HasSuffix(errOut.String(), "\ngolem index: "+indexRetirementFailureMessage+"\n") {
+		t.Errorf("stderr = %q, want the retirement line alone after the model-server section", errOut.String())
+	}
+}
+
+// A partial run prints one count line where it printed a line per error
+// (K8): IndexStatus.Errors counts errors, not files. The model's copy keeps
+// today's lines (#917).
+func TestIndexErrorCountLine(t *testing.T) {
+	root, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "k.db")
+	writeWorkspaceFile(t, root, "ok.go", "package a\n\nfunc A() {}\n")
+	writeWorkspaceFile(t, root, "bad1.go", "package a\n\nfunc B() {}\n")
+	writeWorkspaceFile(t, root, "bad2.go", "package a\n\nfunc C() {}\n")
+	// A .gitignore that is a folder: a walk error that names no file.
+	if err := os.Mkdir(filepath.Join(root, ".gitignore"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := rag.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	emb := rag.EmbedderFunc(func(ctx context.Context, model string, inputs []string) (rag.EmbedResult, error) {
+		for _, in := range inputs {
+			if strings.Contains(in, "func B") || strings.Contains(in, "func C") {
+				return rag.EmbedResult{}, errors.New(hostileText)
+			}
+		}
+		return autoIndexTestEmbedder("ollama/nomic", "").Embed(ctx, model, inputs)
+	})
+	idx, err := rag.NewIndexerWithEmbedder(emb, store, rag.WithEmbeddingModel("ollama/nomic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, model bytes.Buffer
+	res := executeIndex(context.Background(), indexJob{indexer: idx, store: store, root: root, dbPath: dbPath,
+		sidecarPath: sidecarPath(dbPath), workspaceID: "workspace:k", requestedModel: "ollama/nomic", out: &out, modelOut: &model})
+	if res.exitErr == nil {
+		t.Fatal("a partial run must exit non-zero")
+	}
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "indexed 1 sources, ") || !strings.Contains(lines[0], " (3 errors) -> ") ||
+		lines[1] != "golem index: 3 indexing errors" {
+		t.Errorf("stdout = %q, want the summary and one count line", out.String())
+	}
+	assertNoHostile(t, out.String())
+	if n := strings.Count(model.String(), "\n  - "); n != 3 || !strings.Contains(model.String(), hostileMarker) {
+		t.Errorf("model copy = %q, want today's three error lines", model.String())
+	}
+}
+
+// A publication failure that nothing earlier reported still prints its one
+// line, with golem's sentence and the errno words only (#917).
+func TestIndexPublishOnlyFailureReported(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	configPath, _ := subcommandHarness(t, "local")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspaceFile(t, root, "a.md", "# doc\n\nsome text\n")
+	dbPath, _, err := indexDBPathForWorkspace(os.Getenv, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := indexOutputHook{hook: func(text string) {
+		if strings.HasPrefix(text, "indexed ") {
+			if err := os.Mkdir(activePointerPath(dbPath)+".tmp", 0o700); err != nil {
+				t.Error("install publication fault failed")
+			}
+		}
+	}}
+	var errOut bytes.Buffer
+	err = runIndex(context.Background(), []string{"-config", configPath, "-root", root}, &output, &errOut)
+	var pathErr *os.PathError
+	if !errors.Is(err, errIndexFailed) || !errors.As(err, &pathErr) {
+		t.Fatalf("err = %v, want the rendered failure keeping its cause", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(output.String(), "\n"), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "indexed 1 sources, ") ||
+		lines[1] != "golem index: publish failed: "+syscall.EISDIR.Error() || strings.Contains(errOut.String(), "golem index:") {
+		t.Errorf("stdout = %q, stderr = %q; want the summary and the publish line", output.String(), errOut.String())
+	}
+}
+
+// A refusal names no vector-space id the database or a server chose: counts
+// and golem's repair stand in. Error() keeps today's bytes (#917).
+func TestIndexRefusalCountsNotIDs(t *testing.T) {
+	noop := func(context.Context, *rag.Indexer, *rag.SQLiteStore) error { return nil }
+	t.Run("vector space mismatch", func(t *testing.T) {
+		baseDB, workspaceID := filepath.Join(t.TempDir(), "ws.db"), "workspace:ids"
+		publishTestGenerationVS(t, baseDB, workspaceID, strings.Repeat("a", 32), "a/"+hostileText)
+		_, err := buildIndexGeneration(context.Background(), generationBuildOptions{
+			dbPath: baseDB, workspaceID: workspaceID, requestedModel: "m", actualVectorSpace: "b/" + hostileText,
+			embedder: autoIndexTestEmbedder("test/space", ""), refuseInvalidActive: true, out: io.Discard, mutate: noop,
+		})
+		if err == nil || !strings.Contains(err.Error(), "a/"+hostileText) {
+			t.Fatalf("err = %v, want today's text naming both spaces", err)
+		}
+		got := describeFailure(err).line("x")
+		assertNoHostile(t, got)
+		if want := `the existing index uses a different vector space than the successful embedding route; run "golem index -full" to rebuild`; got != want {
+			t.Errorf("line = %q, want %q", got, want)
+		}
+	})
+	t.Run("unusable generation", func(t *testing.T) {
+		baseDB, workspaceID := mutateFixture(t)
+		_, err := buildIndexGeneration(context.Background(), generationBuildOptions{
+			dbPath: baseDB, workspaceID: workspaceID, requestedModel: "m", actualVectorSpace: "test/space",
+			embedder: autoIndexTestEmbedder("test/space", ""), refuseInvalidActive: true, out: io.Discard,
+			mutate: func(ctx context.Context, _ *rag.Indexer, store *rag.SQLiteStore) error {
+				// A second chunk of the same source under another space: one source, two spaces.
+				_, err := store.DB().ExecContext(ctx, `INSERT INTO chunks (id, content, source, start_line, end_line, language, metadata, embedding, vector_space_id)
+					SELECT id || '-2', content, source, start_line, end_line, language, metadata, embedding, ? FROM chunks LIMIT 1`, "a/"+hostileText)
+				return err
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "a/"+hostileText) {
+			t.Fatalf("err = %v, want today's text naming the spaces", err)
+		}
+		got := describeFailure(err).line("x")
+		assertNoHostile(t, got)
+		if want := "refusing to publish an unusable index (sources=1, vector spaces=2, legacy=false); a generation must keep at least one source"; got != want {
+			t.Errorf("line = %q, want %q", got, want)
+		}
+	})
 }

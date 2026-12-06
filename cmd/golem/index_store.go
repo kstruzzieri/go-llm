@@ -13,13 +13,15 @@ import (
 // resolveSessionID uses for the default workspace session id, so a workspace's
 // session and index share one identity. The DB is validated to live outside the
 // workspace so indexing/editing never touches it.
+// Its failures are *dataPathError, as checkpointDBPath's are: the text and
+// chain are the cause's own, and the failure view reads golem's repair (#917).
 func indexDBPathForWorkspace(getenv func(string) string, root string) (dbPath, workspaceID string, err error) {
 	dbPath, workspaceID, err = indexDBPath(getenv, root)
 	if err != nil {
-		return "", "", err
+		return "", "", &dataPathError{err: err}
 	}
 	if err := validatePathOutsideWorkspace(dbPath, root); err != nil {
-		return "", "", err
+		return "", "", &dataPathError{path: dbPath, err: err}
 	}
 	return dbPath, workspaceID, nil
 }

@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -26,6 +29,7 @@ import (
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/rag"
 	"github.com/kstruzzieri/go-llm/recipe"
 	"github.com/kstruzzieri/go-llm/signing"
 )
@@ -660,6 +664,199 @@ func TestChangedErrorChains(t *testing.T) {
 		}
 		if got := describeFailure(err).line("x"); got != "project context untrusted: expected "+zeros+"; actual unavailable: permission denied" {
 			t.Errorf("human = %q", got)
+		}
+	})
+
+	t.Run("index refusals", func(t *testing.T) {
+		// check: a golem refusal type with today's bytes, unwrapping to what %w
+		// wrapped (child) or nothing, matching none of the index code's sentinels.
+		check := func(t *testing.T, err error, old string, child error, human string) {
+			t.Helper()
+			switch err.(type) {
+			case *indexRefusalError, *indexRebuildError:
+			default:
+				t.Fatalf("err = %T %q, want a golem refusal type", err, err)
+			}
+			if err.Error() != old {
+				t.Fatalf("Error() = %q, want %q", err, old)
+			}
+			if got := errors.Unwrap(err); (got == nil) != (child == nil) || got != nil && got.Error() != child.Error() {
+				t.Errorf("unwrap = %v, want %v", got, child)
+			}
+			if errors.Is(err, errNoActiveGeneration) || errors.Is(err, errEmptyStagingGeneration) || errors.Is(err, rag.ErrDocumentNotFound) ||
+				errors.Is(err, errIndexFailed) || exitCodeFor(err) != 1 {
+				t.Error("consumer targets or the exit code changed")
+			}
+			if got := describeFailure(err).line("x"); got != human {
+				t.Errorf("human = %q, want %q", got, human)
+			}
+		}
+		build := func(baseDB, workspaceID string, full bool, mutate stagingMutator) (generationBuildResult, error) {
+			if mutate == nil {
+				mutate = func(context.Context, *rag.Indexer, *rag.SQLiteStore) error { return nil }
+			}
+			return buildIndexGeneration(context.Background(), generationBuildOptions{
+				dbPath: baseDB, workspaceID: workspaceID, requestedModel: "test-model", actualVectorSpace: "test/space",
+				embedder: autoIndexTestEmbedder("test/space", ""), refuseInvalidActive: true, full: full, out: io.Discard, mutate: mutate,
+			})
+		}
+		const full = `run "golem index -full" to rebuild`
+
+		t.Run("vector space mismatch", func(t *testing.T) {
+			baseDB, workspaceID := filepath.Join(t.TempDir(), "ws.db"), "workspace:ids"
+			publishTestGenerationVS(t, baseDB, workspaceID, strings.Repeat("a", 32), "other/space")
+			_, err := build(baseDB, workspaceID, false, nil)
+			check(t, err, `golem: existing index uses vector space other/space, successful embedding route is test/space; run "golem index -full" to rebuild`, nil,
+				"the existing index uses a different vector space than the successful embedding route; "+full)
+		})
+		t.Run("invalid active", func(t *testing.T) {
+			baseDB, workspaceID := mutateFixture(t)
+			active, err := resolveActiveGeneration(context.Background(), baseDB, workspaceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(active.metadataPath); err != nil {
+				t.Fatal(err)
+			}
+			built, err := build(baseDB, workspaceID, false, nil)
+			if _, ok := err.(*indexRebuildError); !ok {
+				t.Fatalf("err = %T, want *indexRebuildError", err)
+			}
+			check(t, err, fmt.Sprintf(`golem: existing index is invalid (%v); run "golem index -full" to rebuild`, built.activeErr), nil,
+				"the existing workspace index is invalid ("+syscall.ENOENT.Error()+"); "+full)
+			if errors.Is(err, os.ErrNotExist) || !errors.Is(built.activeErr, os.ErrNotExist) {
+				t.Error("the refusal must not match the cause it formats without wrapping")
+			}
+		})
+		t.Run("damaged pointer", func(t *testing.T) {
+			baseDB, workspaceID := mutateFixture(t)
+			if err := os.WriteFile(activePointerPath(baseDB), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, child := readActivePointer(context.Background(), baseDB)
+			_, err := build(baseDB, workspaceID, true, nil)
+			check(t, err, fmt.Sprintf("golem: refusing workspace rebuild: cannot verify damaged index for managed sources: %v; back up or remove the damaged index before rebuilding", child), child,
+				"refusing workspace rebuild: cannot verify damaged index for managed sources; back up or remove the damaged index before rebuilding")
+			if syntax := (*json.SyntaxError)(nil); !errors.As(err, &syntax) {
+				t.Error("the refusal must keep its cause's chain")
+			}
+		})
+		t.Run("damaged active with managed sources", func(t *testing.T) {
+			baseDB, workspaceID, built := managedRebuildFixture(t)
+			if err := os.Remove(built.generation.metadataPath); err != nil {
+				t.Fatal(err)
+			}
+			_, err := build(baseDB, workspaceID, true, nil)
+			check(t, err, `golem: refusing workspace rebuild: damaged active index contains managed sources that a fresh rebuild cannot preserve; restore its generation metadata, then remove them with "golem source rm"`, nil,
+				`refusing workspace rebuild: damaged active index contains managed sources that a fresh rebuild cannot preserve; restore its generation metadata, then remove them with "golem source rm"`)
+		})
+		t.Run("active with managed sources", func(t *testing.T) {
+			baseDB, workspaceID, _ := managedRebuildFixture(t)
+			_, err := build(baseDB, workspaceID, true, nil)
+			check(t, err, `golem: refusing workspace rebuild: active index contains managed sources that a fresh rebuild cannot preserve; remove them with "golem source rm" before rebuilding`, nil,
+				`refusing workspace rebuild: active index contains managed sources that a fresh rebuild cannot preserve; remove them with "golem source rm" before rebuilding`)
+		})
+		t.Run("zero-chunk managed sources", func(t *testing.T) {
+			_, err := build(filepath.Join(t.TempDir(), "ws.db"), "workspace:zero", false, func(ctx context.Context, indexer *rag.Indexer, store *rag.SQLiteStore) error {
+				managed, err := rag.NewManagedSources(indexer, store)
+				if err != nil {
+					return err
+				}
+				if _, err := managed.IngestText(ctx, "kept.txt", "managed content", rag.DocumentOptions{}); err != nil {
+					return err
+				}
+				_, err = store.DB().ExecContext(ctx, `DELETE FROM chunks`)
+				return err
+			})
+			check(t, err, "golem: refusing to remove the last chunk-bearing source while zero-chunk managed sources remain; remove those sources first", nil,
+				"refusing to remove the last chunk-bearing source while zero-chunk managed sources remain; remove those sources first")
+		})
+		t.Run("unusable generation", func(t *testing.T) {
+			baseDB, workspaceID := mutateFixture(t)
+			_, err := build(baseDB, workspaceID, false, func(ctx context.Context, _ *rag.Indexer, store *rag.SQLiteStore) error {
+				_, err := store.DB().ExecContext(ctx, `INSERT INTO chunks (id, content, source, start_line, end_line, language, metadata, embedding, vector_space_id)
+					SELECT id || '-2', content, source, start_line, end_line, language, metadata, embedding, 'z/space' FROM chunks LIMIT 1`)
+				return err
+			})
+			check(t, err, "golem: refusing to publish an unusable index (sources=1, vector spaces=[test/space z/space], legacy=false); a generation must keep at least one source", nil,
+				"refusing to publish an unusable index (sources=1, vector spaces=2, legacy=false); a generation must keep at least one source")
+		})
+		t.Run("incomplete legacy index", func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "ws.db")
+			if err := os.WriteFile(dbPath, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := resolveActiveGeneration(context.Background(), dbPath, "workspace:legacy")
+			check(t, err, fmt.Sprintf(`golem: incomplete legacy index for %q (database=true metadata=false); run "golem index -full" to rebuild`, dbPath), nil,
+				"incomplete legacy index (database=true metadata=false); "+full)
+		})
+		t.Run("legacy write-ahead log", func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "ws.db")
+			for _, p := range []string{dbPath, sidecarPath(dbPath), dbPath + "-wal"} {
+				if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := resolveActiveGeneration(context.Background(), dbPath, "workspace:legacy")
+			check(t, err, fmt.Sprintf(`golem: legacy index %q has an unapplied write-ahead log from an interrupted writer; run "golem index -full" to rebuild`, dbPath), nil,
+				"the legacy index has an unapplied write-ahead log from an interrupted writer; "+full)
+		})
+	})
+
+	t.Run("index path", func(t *testing.T) {
+		root := t.TempDir()
+		_, _, err := indexDBPathForWorkspace(func(string) string { return "" }, root)
+		var typed *dataPathError
+		const old = "golem: cannot locate session data dir (HOME and XDG_DATA_HOME unset)"
+		if !errors.As(err, &typed) || err.Error() != old || errors.Unwrap(err) == nil || errors.Unwrap(err).Error() != old {
+			t.Fatalf("no data dir = %#v (%v), want a *dataPathError reading %q over its cause", err, err, old)
+		}
+		if !errors.Is(err, datadir.ErrNoDataDir) || errors.Is(err, pathguard.ErrInsideRoot) || exitCodeFor(err) != 1 ||
+			storeIssueFor(os.Getenv, root, featureAutoIndex, "", err).cause != storeNoDataDir {
+			t.Error("consumer targets or the exit code changed")
+		}
+		if got := describeFailure(err).line("x"); got != "golem could not find its data directory; set HOME or XDG_DATA_HOME to an absolute path, then restart golem" {
+			t.Errorf("human = %q", got)
+		}
+		getenv := testGetenv(root + "/data")
+		path, _, err := indexDBPath(getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = indexDBPathForWorkspace(getenv, root)
+		inside := validatePathOutsideWorkspace(path, root)
+		if !errors.As(err, &typed) || typed.path != path || err.Error() != inside.Error() || errors.Unwrap(err).Error() != inside.Error() {
+			t.Fatalf("inside = %#v (%v), want a *dataPathError reading %q over its cause", err, err, inside)
+		}
+		if !errors.Is(err, pathguard.ErrInsideRoot) || errors.Is(err, datadir.ErrNoDataDir) ||
+			storeIssueFor(getenv, root, featureAutoIndex, path, err).cause != storeDataDirInside {
+			t.Error("consumer targets changed")
+		}
+	})
+
+	t.Run("embedding chain", func(t *testing.T) {
+		for _, tc := range []struct {
+			cfg        *config.Config
+			old, human string
+		}{
+			{nil, "no provider configured for embeddings", "no provider configured for embeddings"},
+			{&config.Config{}, "no embedding model configured (set defaults.embedding in models.json)",
+				"no embedding model configured; set defaults.embedding in models.json"},
+		} {
+			_, err := embeddingChain(tc.cfg)
+			if _, ok := err.(*indexRefusalError); !ok || err.Error() != tc.old || errors.Unwrap(err) != nil || exitCodeFor(err) != 1 {
+				t.Errorf("err = %T %q, want an *indexRefusalError reading %q with no chain", err, err, tc.old)
+			}
+			if got := describeFailure(err).line("x"); got != tc.human {
+				t.Errorf("human = %q, want %q", got, tc.human)
+			}
+		}
+		// A resolution failure keeps its %w chain; its text is config's.
+		cfg := &config.Config{Defaults: map[string]string{"embedding": "missing"}}
+		_, err := embeddingChain(cfg)
+		_, child := cfg.RoleFallbackChain("embedding")
+		if err == nil || child == nil || err.Error() != "resolve embedding chain: "+child.Error() || errors.Unwrap(err) == nil || errors.Unwrap(err).Error() != child.Error() {
+			t.Errorf("err = %v, want the resolution error wrapped", err)
 		}
 	})
 }
