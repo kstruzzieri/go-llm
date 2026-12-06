@@ -126,6 +126,29 @@ func seatbeltAllowancePath(kind, p string) (string, error) {
 	return sbplQuote(p)
 }
 
+// errSeatbeltLibraryPath is the fixed refusal for a library path the builder
+// cannot render; it never carries the path (#923).
+var errSeatbeltLibraryPath = errors.New("tools: seatbelt library path rejected")
+
+// seatbeltQuotePaths sorts, de-duplicates and validates paths of one kind,
+// returning their quoted forms. A "library" failure is reported as
+// errSeatbeltLibraryPath only; the path-bearing cause is dropped.
+func seatbeltQuotePaths(kind string, in []string) ([]string, error) {
+	paths := slices.Compact(slices.Sorted(slices.Values(in)))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		q, err := seatbeltAllowancePath(kind, p)
+		if err != nil {
+			if kind == "library" {
+				return nil, errSeatbeltLibraryPath
+			}
+			return nil, err
+		}
+		out = append(out, q)
+	}
+	return out, nil
+}
+
 // buildSeatbeltProfile renders the SBPL profile for one invocation:
 // deny-default, exec and reads restricted to the reviewed system roots and
 // declared toolchain roots (#722) + workspace + private temp + the exact
@@ -147,23 +170,13 @@ func buildSeatbeltProfile(p seatbeltPolicy) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sysRoots := slices.Compact(slices.Sorted(slices.Values(p.systemReadRoots)))
-	sysQ := make([]string, 0, len(sysRoots))
-	for _, root := range sysRoots {
-		q, err := seatbeltAllowancePath("system read root", root)
-		if err != nil {
-			return "", err
-		}
-		sysQ = append(sysQ, q)
+	sysQ, err := seatbeltQuotePaths("system read root", p.systemReadRoots)
+	if err != nil {
+		return "", err
 	}
-	libs := slices.Compact(slices.Sorted(slices.Values(p.libraryPaths)))
-	libQ := make([]string, 0, len(libs))
-	for _, lib := range libs {
-		q, err := seatbeltAllowancePath("library", lib)
-		if err != nil {
-			return "", err
-		}
-		libQ = append(libQ, q)
+	libQ, err := seatbeltQuotePaths("library", p.libraryPaths)
+	if err != nil {
+		return "", err
 	}
 	ancestors := slices.Compact(slices.Sorted(slices.Values(p.metadataAncestors)))
 	ancQ := make([]string, 0, len(ancestors))

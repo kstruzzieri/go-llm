@@ -241,20 +241,40 @@ func TestSeatbeltProfileDeterministicOverInputOrder(t *testing.T) {
 	a.libraryPaths = []string{"/opt/lib/b.dylib", "/opt/lib/a.dylib", "/opt/lib/b.dylib"}
 	b := basePolicy()
 	b.libraryPaths = []string{"/opt/lib/a.dylib", "/opt/lib/b.dylib"}
-	if mustProfile(t, a) != mustProfile(t, b) {
+	pa := mustProfile(t, a)
+	if pa != mustProfile(t, b) {
 		t.Fatal("input order/duplication changed the rendered profile")
+	}
+	for _, lib := range []string{"/opt/lib/a.dylib", "/opt/lib/b.dylib"} {
+		if strings.Count(pa, "(literal \""+lib+"\")") != 1 {
+			t.Fatalf("library literal %s not rendered exactly once", lib)
+		}
 	}
 }
 
-// blockOf returns the "(allow <op>" form up to its closing line.
+// blockOf returns the indented continuation lines of the "(allow <op>" rule
+// and fails unless the last of them closes the rule.
 func blockOf(t *testing.T, prof, op string) string {
 	t.Helper()
-	_, rest, ok := strings.Cut(prof, "(allow "+op+"\n")
-	if !ok {
-		t.Fatalf("no %s block", op)
+	lines := strings.Split(prof, "\n")
+	for i, l := range lines {
+		if l != "(allow "+op {
+			continue
+		}
+		var blk []string
+		for _, c := range lines[i+1:] {
+			if !strings.HasPrefix(c, "  ") {
+				break
+			}
+			blk = append(blk, c)
+		}
+		if len(blk) == 0 || !strings.HasSuffix(blk[len(blk)-1], ")") {
+			t.Fatalf("cannot identify the close of the %s rule", op)
+		}
+		return strings.Join(blk, "\n")
 	}
-	blk, _, _ := strings.Cut(rest, ")\n(")
-	return blk
+	t.Fatalf("no %s rule", op)
+	return ""
 }
 
 func TestSeatbeltProfileLibraryPaths(t *testing.T) {
@@ -287,15 +307,28 @@ func TestSeatbeltProfileRejectsBroadLibraryPaths(t *testing.T) {
 	p := basePolicy()
 	p.libraryPaths = []string{"/opt/lib/ok.dylib"}
 	mustProfile(t, p) // control: a good path builds
-	for _, bad := range []string{
-		"/", "/System", "/System/Volumes/Data/Users/x/lib.dylib",
-		"relative.dylib", "/a/../b.dylib", "/a/\x01.dylib", "/a/\xff.dylib",
+	const want = "tools: seatbelt library path rejected"
+	for _, tc := range []struct{ name, path string }{
+		{"volume root", "/"},
+		{"bare System", "/System"},
+		{"data volume file", "/System/Volumes/Data/Users/x/lib.dylib"},
+		{"relative", "relative.dylib"},
+		{"dot-dot", "/a/../b.dylib"},
+		{"control byte", "/a/\x01.dylib"},
+		{"invalid utf8", "/a/\xff.dylib"},
+		{"empty", ""},
 	} {
-		p := basePolicy()
-		p.libraryPaths = []string{"/opt/lib/ok.dylib", bad}
-		if _, err := buildSeatbeltProfile(p); err == nil {
-			t.Errorf("library path %q accepted", bad)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			p := basePolicy()
+			p.libraryPaths = []string{"/opt/lib/ok.dylib", tc.path}
+			_, err := buildSeatbeltProfile(p)
+			if !errors.Is(err, errSeatbeltLibraryPath) {
+				t.Fatalf("library path not refused with the fixed error (err nil: %v)", err == nil)
+			}
+			if err.Error() != want {
+				t.Fatal("library refusal text is not the fixed diagnostic")
+			}
+		})
 	}
 }
 
