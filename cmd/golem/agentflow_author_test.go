@@ -1093,6 +1093,16 @@ func TestRunAgentflowAuthor_InstallsProofStateReadGuard(t *testing.T) {
 	// read prints "< N lines"; a denial prints a bare "< error" (the human line
 	// never carries tool text, #917), and the model sees the stable
 	// scope-denial message.
+	// The model's own tool result still names the guard's denial.
+	var modelSaw bool
+	for _, m := range caller.lastRequest.Messages {
+		if m.Role == "tool" && strings.Contains(m.Content, "path denied by workspace policy") {
+			modelSaw = true
+		}
+	}
+	if !modelSaw {
+		t.Errorf("model did not receive the guard's denial; guard not wired? messages: %+v", caller.lastRequest.Messages)
+	}
 	if !strings.Contains(errb.String(), "< error\n") {
 		t.Errorf("planner did not deny the .agent read; guard not wired?\nstderr:\n%s", errb.String())
 	}
