@@ -1404,7 +1404,7 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 			if err := os.Remove(keyPath); err != nil {
 				t.Fatal(err)
 			}
-			return "signing key file " + displayField(keyPath) + " is missing; this workspace's receipts need kid " + kid + "; " + restore, receipt
+			return "signing key file " + displayField(keyPath) + " is missing; a receipt claims kid " + kid + "; " + restore, receipt
 		}},
 		{"another signing key", false, func(t *testing.T, root string) (string, string) {
 			keyPath, kid, receipt := history(t, root)
@@ -1415,7 +1415,7 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return "signing key file " + displayField(keyPath) + " has kid " + other.KeyID() + ", but this workspace's receipts need kid " + kid + "; " + restore, receipt
+			return "signing key file " + displayField(keyPath) + " has kid " + other.KeyID() + ", but a receipt names kid " + kid + "; " + restore, receipt
 		}},
 		{"signing folder inside the workspace", false, func(t *testing.T, root string) (string, string) {
 			data := os.Getenv("XDG_DATA_HOME")

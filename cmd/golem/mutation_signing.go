@@ -39,7 +39,7 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 	created := false
 	identityReceipt := func(kid string) {
 		if emit != nil {
-			emit(fmt.Sprintf("new signing identity: kid %s (key file %s)\nBack up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history.", kid, displayField(keyPath)))
+			emit(fmt.Sprintf("new signing identity: kid %s (key file %s)\nBack up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history.", kid, dataPathField(keyPath)))
 		}
 	}
 	if len(entries) > 0 {
@@ -94,8 +94,9 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 // signingKeyError refuses a signing key that cannot authenticate the
 // workspace's receipt history: the key file is missing, or holds another key.
 // Its Error() is the text it replaced; it wraps nothing. The receipt's ID is
-// in Error() only: the human facts name the key file and the kids, a
-// receipt's validated hash and the loaded key's.
+// in Error() only: the human facts name the key file and the kids, the one a
+// receipt names (a validated hash, read before its signature is checked, so
+// only a claim) and the loaded key's.
 type signingKeyError struct {
 	keyPath    string
 	mutationID string // the first receipt that names kid
@@ -110,12 +111,14 @@ func (e *signingKeyError) Error() string {
 	return fmt.Sprintf("golem: signing key mismatch: receipt %s names kid %s, but key file %s has kid %s; writes disabled to preserve receipt integrity", e.mutationID, e.kid, checkpointDisplayText(e.keyPath), e.fileKid)
 }
 
-// humanFacts is what is wrong with the key file, then the repair (#917).
+// humanFacts is what is wrong with the key file, in Error()'s words for the
+// receipt's kid ("claims" for a missing file, "names" for a mismatch), then
+// the repair (#917).
 func (e *signingKeyError) humanFacts() []string {
-	file, need := "signing key file "+dataPathField(e.keyPath), "this workspace's receipts need kid "+displayField(e.kid)
-	what := file + " is missing; " + need
+	file := "signing key file " + dataPathField(e.keyPath)
+	what := file + " is missing; a receipt claims kid " + displayField(e.kid)
 	if e.fileKid != "" {
-		what = file + " has kid " + displayField(e.fileKid) + ", but " + need
+		what = file + " has kid " + displayField(e.fileKid) + ", but a receipt names kid " + displayField(e.kid)
 	}
 	return []string{what, "restore the matching key from backup"}
 }
