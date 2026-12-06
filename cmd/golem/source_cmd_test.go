@@ -1170,6 +1170,66 @@ func TestSourceListLastErrorFixed(t *testing.T) {
 	}
 }
 
+// A stored ID not of golem's shape never reaches the table or the reindex
+// command a user may paste: the row prints the fixed damaged-record text in
+// the same cells and line count, whatever its last error holds; -json keeps
+// the stored ID and last_error (#917 B1).
+func TestSourceListDamagedID(t *testing.T) {
+	const hostileID = `$(touch pwned)` + hostileText
+	for _, tc := range []struct {
+		name, lastError string
+	}{
+		{"hostile id, plain last error", "embed: 500"},
+		{"hostile id and last error", "embed: 500 " + hostileText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, _ := sourceTestDeps(t, "test/space")
+			root := t.TempDir()
+			id := seedSourceLastError(t, deps, root)
+			_, dbPath, workspaceID, err := sourceWorkspace(root, deps.getenv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen, err := resolveActiveGeneration(context.Background(), dbPath, workspaceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", gen.dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`UPDATE managed_documents SET id=?, last_error=? WHERE id=?`, hostileID, tc.lastError, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var out, errOut bytes.Buffer
+			if err := runSourceWith(context.Background(), []string{"list", "-root", root}, strings.NewReader(""), &out, &errOut, sourceDeps{getenv: deps.getenv}); err != nil {
+				t.Fatalf("list: %v\n%s", err, errOut.String())
+			}
+			lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+			want := "last error: the last index attempt failed; this record's ID is damaged, so golem cannot name it"
+			if len(lines) != 3 || !strings.HasPrefix(lines[1], "(damaged) ") || strings.TrimSpace(lines[2]) != want || errOut.Len() != 0 {
+				t.Fatalf("stdout=%q stderr=%q, want a (damaged) row and a third line %q", out.String(), errOut.String(), want)
+			}
+			if strings.Contains(out.String(), "$(") || strings.Contains(out.String(), "pwned") {
+				t.Fatalf("stdout carries the stored ID: %q", out.String())
+			}
+			assertNoHostile(t, out.String())
+
+			out.Reset()
+			if err := runSourceWith(context.Background(), []string{"list", "-json", "-root", root}, strings.NewReader(""), &out, &errOut, sourceDeps{getenv: deps.getenv}); err != nil {
+				t.Fatal(err)
+			}
+			var docs []rag.Document
+			if err := json.Unmarshal(out.Bytes(), &docs); err != nil || len(docs) != 1 || docs[0].ID != hostileID || docs[0].LastError != tc.lastError {
+				t.Fatalf("-json = %q (%v), want id and last_error unchanged", out.String(), err)
+			}
+		})
+	}
+}
+
 // Every writer-lease line names golem's facts: a held lease ends "writer
 // lease already held" (the holder may be any golem writer), and a lease that
 // could not be taken names the errno words, never golem's data path (#917).

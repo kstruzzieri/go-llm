@@ -79,6 +79,13 @@ const (
 // golem writer holds: any of them may hold it, so it names none (#917).
 const sourceLeaseHeld = "workspace index writer lease already held"
 
+// A source row whose stored ID is not of the shape golem writes prints these
+// in its ID cell and its last-error line: the ID is never shown (#917).
+const (
+	sourceDamagedID     = "(damaged)"
+	sourceDamagedRepair = "this record's ID is damaged, so golem cannot name it"
+)
+
 // noIndexableContent refuses a managed file that produced no chunks. Its
 // Error() is the text it replaced; it has no chain (#917).
 func noIndexableContent() error {
@@ -747,15 +754,22 @@ func renderSourceTable(out io.Writer, docs []rag.Document) error {
 		if doc.Kind == rag.DocumentKindFile && doc.Origin != "" {
 			title = doc.Origin
 		}
+		// The ID is a database value with no schema constraint, and the repair
+		// below is a command a user may paste: only an ID of the shape golem
+		// writes prints, so the command cannot carry shell text (#917).
+		id, repair := doc.ID, "run golem source reindex "+quotedField(doc.ID)
+		if !validGenerationID(doc.ID) {
+			id, repair = sourceDamagedID, sourceDamagedRepair
+		}
 		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
-			doc.ID, doc.Kind, doc.State, doc.Freshness, doc.ChunkCount,
+			id, doc.Kind, doc.State, doc.Freshness, doc.ChunkCount,
 			time.Unix(doc.UpdatedAt, 0).UTC().Format(time.RFC3339), sourceHumanText(title)); err != nil {
 			return err
 		}
 		if doc.LastError != "" {
 			// The stored failure is text a server or the OS chose: the line is
 			// golem's sentence and repair; -json keeps last_error (#917).
-			if _, err := fmt.Fprintf(w, "\tlast error: the last index attempt failed; run golem source reindex %s\n", quotedField(doc.ID)); err != nil {
+			if _, err := fmt.Fprintf(w, "\tlast error: the last index attempt failed; %s\n", repair); err != nil {
 				return err
 			}
 		}
