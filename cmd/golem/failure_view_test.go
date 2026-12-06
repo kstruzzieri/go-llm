@@ -269,8 +269,8 @@ func TestDescribeFailureOrder(t *testing.T) {
 		{"cancelled request inside url.Error", &url.Error{Op: "Post", URL: hostileText, Err: context.Canceled}, "interrupted"},
 		{"cancellation beside a server error", errors.Join(httpStatus500(hostileText), context.Canceled), "interrupted"},
 		{"content refusal inside url.Error", &url.Error{Op: "Post", Err: provider.ErrContentDenied}, "run blocked: sensitive content detected"},
-		{"router refusal inside url.Error", &url.Error{Op: "Post", URL: hostileText, Err: provider.ErrBudgetExceeded}, "no candidate model has a configured context window that fits the request; check context_window in models.json"},
-		{"breakers", fmt.Errorf("route: %w", provider.ErrAllBreakersOpen), "the candidate models for this request are paused after repeated failures; try again shortly"},
+		{"router refusal inside url.Error", &url.Error{Op: "Post", URL: hostileText, Err: provider.ErrBudgetExceeded}, "a candidate model's context window is missing or too small for the request, and no other model could take it; check context_window in models.json"},
+		{"breakers", fmt.Errorf("route: %w", provider.ErrAllBreakersOpen), "a candidate model is paused after repeated failures, and no other model could take the request; try again shortly"},
 		{"server error beside a restore failure", errors.Join(httpStatus500(hostileText), errModelRestoreFailed, errors.New(hostileText)),
 			"HTTP 500 Internal Server Error; the recipe's model could not be restored"},
 	} {
@@ -1190,4 +1190,78 @@ func TestFieldCapsKeepRepairs(t *testing.T) {
 			t.Errorf("short repair = %q", got)
 		}
 	})
+}
+
+// listingProvider lists chat models with the context windows given; it
+// answers nothing, which is enough to route.
+type listingProvider struct {
+	*routingEmbedProvider
+	name  string
+	infos []provider.ModelInfo
+}
+
+func (p *listingProvider) Name() string                      { return p.name }
+func (p *listingProvider) Capabilities() provider.Capability { return provider.CapChat }
+func (p *listingProvider) Models(context.Context) ([]provider.ModelInfo, error) {
+	return p.infos, nil
+}
+
+// The router's budget and breaker refusals, produced by a real router in
+// each mix of a paused candidate and one with no context window, read a
+// sentence true for that mix (#917 L1): the paused 262,144-token model fits
+// the request, so no sentence may say none fits, nor that all are paused.
+func TestRouterRefusalSentences(t *testing.T) {
+	providers := provider.NewRegistry()
+	chat := []string{"chat"}
+	for _, p := range []*listingProvider{
+		{routingEmbedProvider: &routingEmbedProvider{}, name: "down", infos: []provider.ModelInfo{
+			{Name: "a", Capabilities: chat, ContextWindow: 262_144}, {Name: "b", Capabilities: chat, ContextWindow: 262_144}}},
+		{routingEmbedProvider: &routingEmbedProvider{}, name: "test", infos: []provider.ModelInfo{{Name: "nowin", Capabilities: chat}}},
+	} {
+		if err := providers.Register(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := providers.RefreshModels(t.Context(), p.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	models, err := provider.NewModelRegistry(providers, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := provider.NewRouter(models, providers)
+	t.Cleanup(func() { _ = r.Close() })
+	for range 3 {
+		r.RecordFailure(provider.ModelKey{Provider: "down", Model: "a"}, &provider.HTTPStatusError{StatusCode: 503, Status: "503 Service Unavailable"})
+	}
+	const (
+		budget  = "a candidate model's context window is missing or too small for the request, and no other model could take it; check context_window in models.json"
+		breaker = "a candidate model is paused after repeated failures, and no other model could take the request; try again shortly"
+	)
+	for _, tc := range []struct {
+		name     string
+		chain    []string
+		strict   bool
+		sentinel error
+		want     string
+	}{
+		{"global, paused and windowless", nil, false, provider.ErrBudgetExceeded, budget},
+		{"configured paused, tail windowless", []string{"down/a"}, false, provider.ErrAllBreakersOpen, breaker},
+		{"configured windowless, tail paused", []string{"test/nowin"}, false, provider.ErrBudgetExceeded, budget},
+		{"strict chain, paused and windowless", []string{"down/a", "down/b", "test/nowin"}, true, provider.ErrNoViableCandidate, "no configured model could take the request"},
+		{"strict chain, all paused", []string{"down/a", "down/b"}, true, provider.ErrAllBreakersOpen, breaker},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := r.Route(t.Context(), provider.RoutingRequest{
+				UseCase: "chat", RequiredCaps: provider.CapChat, PreferredChain: tc.chain, StrictChain: tc.strict,
+				Messages: []provider.ChatMessage{{Role: "user", Content: strings.Repeat("x ", 20_000)}},
+			})
+			if !errors.Is(err, tc.sentinel) {
+				t.Fatalf("Route error = %v, want errors.Is %v", err, tc.sentinel)
+			}
+			if got := describeFailure(err).line("x"); got != tc.want {
+				t.Errorf("line = %q\nwant   %q", got, tc.want)
+			}
+		})
+	}
 }

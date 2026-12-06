@@ -967,7 +967,7 @@ func TestIndexBudgetRefusalNamesContextWindow(t *testing.T) {
 			writeWorkspaceFile(t, root, "a.md", "# doc\n\nsome text\n")
 			var out, errOut bytes.Buffer
 			err = runIndex(context.Background(), []string{"-config", configPath, "-root", root}, &out, &errOut)
-			const want = "golem index: embedding probe failed: no candidate model has a configured context window that fits the request; check context_window in models.json\n"
+			const want = "golem index: embedding probe failed: a candidate model's context window is missing or too small for the request, and no other model could take it; check context_window in models.json\n"
 			if !errors.Is(err, errIndexFailed) || out.String() != want {
 				t.Errorf("err = %v, stdout = %q; want %q", err, out.String(), want)
 			}

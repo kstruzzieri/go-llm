@@ -279,9 +279,13 @@ var sentinelSentences = []struct {
 	{golemruntime.ErrClosed, "golem's runtime has already shut down"},
 	{golemruntime.ErrSessionPersistence, "the session could not be saved"},
 	{agent.ErrAdvisoryBlocked, "an interceptor blocked the staged advisory"},
-	{provider.ErrBudgetExceeded, "no candidate model has a configured context window that fits the request; check context_window in models.json"},
+	// The router returns these two when no candidate is left, the rest
+	// paused or refused for budget as well (provider/router.go,
+	// router_chain.go): each sentence names one candidate's state and says
+	// no other could take the request, true in every mix of the two.
+	{provider.ErrBudgetExceeded, "a candidate model's context window is missing or too small for the request, and no other model could take it; check context_window in models.json"},
 	{provider.ErrBudgetAdaptationRequired, "the request is larger than any available model can take"},
-	{provider.ErrAllBreakersOpen, "the candidate models for this request are paused after repeated failures; try again shortly"},
+	{provider.ErrAllBreakersOpen, "a candidate model is paused after repeated failures, and no other model could take the request; try again shortly"},
 	{provider.ErrNoViableCandidate, "no configured model could take the request"},
 	{provider.ErrRouterClosed, "the model router has already shut down"},
 	{provider.ErrProviderMismatch, "a model's provider does not match its qualified name"},
