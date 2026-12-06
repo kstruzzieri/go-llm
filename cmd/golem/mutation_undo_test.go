@@ -262,3 +262,62 @@ func TestUndoNamesScreened(t *testing.T) {
 		})
 	}
 }
+
+// TestUndoFailurePhases: an /undo failure line says only what is true at the
+// step that failed (#917 B5): before the write, the file was not restored;
+// after the write but before its contents are confirmed, it was written;
+// after they are confirmed, it was restored but its record was not saved;
+// after the record committed (its receipt printed), the database files were
+// not re-secured. Each asserts the whole output and the file on disk.
+func TestUndoFailurePhases(t *testing.T) {
+	const interrupted = "undo interrupted; run /undo to resume\n"
+	failSign := func(kind string) func(t *testing.T, j *checkpointJournal, root string) {
+		return func(t *testing.T, j *checkpointJournal, root string) {
+			j.signer = journalTestSigner{Signer: j.signer, sign: func(_ context.Context, body agenttools.MutationReceiptBody) error {
+				if body.Kind == kind {
+					return errors.New(hostileText)
+				}
+				return nil
+			}}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		act  func(t *testing.T, j *checkpointJournal, root string)
+		want string
+		file string
+	}{
+		{"before the write", failSign("intent"),
+			"undo failed for a.txt: the file was not restored\n" + interrupted, "AFTER\n"},
+		{"after the write, unconfirmed", func(t *testing.T, j *checkpointJournal, root string) {
+			j.crashAfterRestore = func(string) {
+				if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("user\n"), 0o600); err != nil {
+					t.Error(err)
+				}
+			}
+		}, "undo failed for a.txt: the file was written, but its restored contents could not be confirmed\n" + interrupted, "user\n"},
+		{"after the contents are confirmed", failSign("applied"),
+			"undo failed for a.txt: the file was restored, but its undo record could not be saved\n" + interrupted, "BEFORE\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, tools, root := newJournalFixture(t)
+			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("BEFORE\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = beginTestTurn(t, j, "turn")
+			if res := applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "AFTER\n"}); res.IsError {
+				t.Fatalf("write: %s", res.Content)
+			}
+			mustSealTurn(t, j)
+			tc.act(t, j, root)
+			out := runUndo(t, j, 1)
+			assertNoHostile(t, out)
+			if out != tc.want {
+				t.Errorf("undo =\n%q\nwant\n%q", out, tc.want)
+			}
+			if got, ok := readWorkspace(t, root, "a.txt"); !ok || string(got) != tc.file {
+				t.Errorf("a.txt = %q (exists %v), want %q", got, ok, tc.file)
+			}
+		})
+	}
+}

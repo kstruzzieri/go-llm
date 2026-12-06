@@ -371,8 +371,10 @@ func TestCheckpointMarkRestoredHardeningFailureLatches(t *testing.T) {
 	if j.restoreGroups(ctx, &out, []checkpointGroup{group}) {
 		t.Fatal("restoreFile reported success despite hardening failure")
 	}
-	if !strings.HasPrefix(out.String(), "undid a.txt\nundo failed for a.txt: ") || strings.Count(out.String(), "undid a.txt\n") != 1 {
-		t.Errorf("committed file receipt missing before failure: %q", out.String())
+	// The record committed before hardening failed: the line never says the
+	// file was not restored or its record not saved (#917 B5).
+	if want := "undid a.txt\nundo failed for a.txt: the undo was recorded, but the checkpoint database files could not be re-secured\nundo interrupted; run /undo to resume\n"; out.String() != want {
+		t.Errorf("output = %q, want %q", out.String(), want)
 	}
 	if got, ok := readWorkspace(t, root, "a.txt"); !ok || string(got) != "A0\n" {
 		t.Fatalf("a.txt = %q,%v, want restored A0", got, ok)
@@ -418,8 +420,10 @@ func TestCheckpointDeleteRestoredHardeningFailureLatches(t *testing.T) {
 	if j.restoreGroups(ctx, &out, groups) {
 		t.Fatal("restoreGroups reported success despite hardening failure")
 	}
-	if !strings.HasPrefix(out.String(), "undid checkpoint: turn [receipts verified]\nundo failed: ") {
-		t.Errorf("committed group receipt missing before failure: %q", out.String())
+	// The delete committed before hardening failed: the line never says the
+	// checkpoint could not be removed (#917 B5).
+	if want := "undid checkpoint: turn [receipts verified]\nundo failed: the undo was recorded, but the checkpoint database files could not be re-secured\n"; out.String() != want {
+		t.Errorf("output = %q, want %q", out.String(), want)
 	}
 	if ids := listIDs(t, j.store); len(ids) != 0 {
 		t.Fatalf("delete did not commit before hardening failed: %v", ids)
