@@ -511,7 +511,9 @@ const (
 // readQuoted reads a Go-quoted string's body from s through its closing
 // quote, or to the end of s: n is the bytes read, closed whether a quote ended
 // it. A backslash sequence that does not decode (a cut can split one) reads as
-// a space in value, so its letters cannot join a token beside it.
+// a space in value, so its letters cannot join a token beside it; only an
+// ASCII byte after the backslash is skipped with it, so a lone backslash
+// before a multi-byte rune (a cut before "…[cut]") leaves that rune whole.
 func readQuoted(s string) (value string, n int, closed bool) {
 	var b []byte
 	rest := s
@@ -523,7 +525,7 @@ func readQuoted(s string) (value string, n int, closed bool) {
 		switch {
 		case err != nil:
 			b, tail = append(b, ' '), rest[1:]
-			if rest[0] == '\\' && len(rest) > 1 {
+			if rest[0] == '\\' && len(rest) > 1 && rest[1] < utf8.RuneSelf {
 				tail = rest[2:]
 			}
 		case r < utf8.RuneSelf || !multibyte:

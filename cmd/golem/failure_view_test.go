@@ -1149,6 +1149,9 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 			"held back new git metadata at " + `"a\t[REDACTED_SECRET]/x 1` + cutTail},
 		{"clean cut name keeps its bytes", "held back new git metadata at " + `"a\tb/x\x1` + cutTail,
 			"held back new git metadata at " + `"a\tb/x\x1` + cutTail},
+		// A cut right after a lone backslash: the cut marker survives whole.
+		{"cut after a lone backslash", "held back new git metadata at " + `"a\t` + secret + `/x\` + cutTail,
+			"held back new git metadata at " + `"a\t[REDACTED_SECRET]/x ` + cutTail},
 		{"spelling that does not decode", lead + `"a\q` + secret + `/.git"`, lead + `"a [REDACTED_SECRET]/.git"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
