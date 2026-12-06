@@ -227,36 +227,46 @@ func moduleGoFiles(t *testing.T, root string) []string {
 // again (PrepareDBFile, SecureDBFiles and Golem's wrappers of them). A DSN
 // paired with the raw path is the bug: the two name different files for
 // file: URIs, ".." after a symlink, and a symlinked final component. This is
-// a static check of calls and their source order in each opener, plus the
-// one resolver argument openConfiguredFeedback passes, not a proof of control
-// flow or argument identity. RunHardenedPaths exercises the openers.
+// a static check of references, calls and their source order in each
+// opener, plus the one resolver argument openConfiguredFeedback passes, not
+// a proof of control flow or argument identity. RunHardenedPaths exercises
+// the openers.
 //
-// Resolution is counted, closures included: a function that owns it (a
-// resolution call in want) makes that call exactly once, and a function
-// that consumes a Target (none in want) makes none, so a second resolution
-// beside the first fails here. rag's, memory's and llm-bench's resolvers and
-// the consumers they hand a Target to are in the inventory for that count;
-// a method is named "Recv.method", its receiver's type name, pointer or
-// value. A sweep of every non-test .go file outside this package holds the
-// inventory to the code: a function or method that calls ResolveTarget must
-// be an inventoried owner, one that names it otherwise (as a value) must be
-// inventoried, no package-level declaration may name it, every file imports
-// sqlitedsn under that name, and a function with a sqlitedsn.Target
-// parameter calls no resolution. Named mutations: call ResolveTarget twice
-// in transcript.Open; call it once more in judgeCacheRun.open, in
-// refuseReportCacheAlias, or in a new function.
+// Resolution is counted by reference, closures included: every mention of
+// a resolver, called or taken as a value (again := sqlitedsn.ResolveTarget),
+// counts. A function that owns a resolution (in want, or the resolver
+// openConfiguredFeedback hands on) references it exactly once, and a
+// function that consumes a Target references none, so a second resolution
+// beside the first fails here however it is spelled. Forbidden calls are
+// counted by reference too. rag's, memory's and llm-bench's resolvers and
+// the consumers they hand a Target to are in the inventory; a method is
+// named "Recv.method", its receiver's type name, pointer or value. A sweep
+// of every non-test .go file outside this package holds the inventory to
+// the code: a function or method that references ResolveTarget must be an
+// inventoried owner, no package-level declaration may reference it, every
+// file imports sqlitedsn under that name, and a function with a
+// sqlitedsn.Target parameter references no resolution. Named mutations:
+// call ResolveTarget twice in transcript.Open; reference it once more, by
+// call or through a local alias, in judgeCacheRun.open or
+// refuseReportCacheAlias; call it in a new function.
 func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	root := moduleRoot(t)
 	resolveOpen := []string{"sqlitedsn.ResolveTarget", "sqlitedsn.CheckMainFile", "sqlitedsn.EnableWAL"}
 	reresolve := []string{"memory.PrepareDBFile", "memory.SecureDBFiles", "PrepareDBFile", "SecureDBFiles", "prepareDBFile", "chmodDBFiles"}
 	resolvers := append([]string{"sqlitedsn.ResolveTarget"}, reresolve...)
-	// resolution is every call that resolves an input: ResolveTarget, and
-	// the resolvers an opener is handed or calls in its place.
+	// resolution is every resolver of an input: ResolveTarget, and the
+	// resolvers an opener is handed or calls in its place.
 	resolution := []string{"sqlitedsn.ResolveTarget", "resolve", "resolveJudgeCacheTarget", "diskPath"}
 	type opener struct {
 		file, function string
 		want           []string // calls it makes outside closures, in source order
-		forbid         []string // calls it must not make, closures included; "pkg." is every one of pkg's
+		forbid         []string // names it must not reference, closures included; "pkg." is every one of pkg's
+	}
+	// handsOn is the resolver a function references once without calling
+	// it: the one it passes on (the resolver-argument subtest checks where).
+	handsOn := map[string]string{"cmd/golem/feedback.go/openConfiguredFeedback": "sqlitedsn.ResolveTarget"}
+	owns := func(o opener, name string) bool {
+		return slices.Contains(o.want, name) || handsOn[o.file+"/"+o.function] == name
 	}
 	inventory := []opener{
 		// Its resolver argument is checked below.
@@ -293,16 +303,15 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	for _, opener := range inventory {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {
 			fset, body := openerBody(t, root, opener.file, opener.function)
-			// Every call of each name, "pkg.Func" or "Func", in source
-			// order: calls outside closures, for the order, and all of them,
-			// closures included, for what is counted and forbidden.
-			calls, all := callsIn(body, false), callsIn(body, true)
+			// Calls outside closures, for the order; references, closures
+			// included, for what is counted and forbidden.
+			calls, refs := callsIn(body), refsIn(body)
 			for _, name := range resolution {
-				switch n := len(all[name]); {
-				case slices.Contains(opener.want, name) && n != 1:
-					t.Errorf("%s calls %s %d times; it owns its input's one resolution", opener.function, name, n)
-				case !slices.Contains(opener.want, name) && n != 0:
-					t.Errorf("%s calls %s at %s; it acts on a Target it was given, so it resolves nothing", opener.function, name, fset.Position(all[name][0]))
+				switch n := len(refs[name]); {
+				case owns(opener, name) && n != 1:
+					t.Errorf("%s references %s %d times; it owns its input's one resolution", opener.function, name, n)
+				case !owns(opener, name) && n != 0:
+					t.Errorf("%s references %s at %s; it acts on a Target it was given, so it resolves nothing", opener.function, name, fset.Position(refs[name][0]))
 				}
 			}
 			var previous token.Pos
@@ -319,9 +328,9 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 				previous = pos
 			}
 			for _, name := range opener.forbid {
-				for called, pos := range all {
-					if called == name || strings.HasSuffix(name, ".") && strings.HasPrefix(called, name) {
-						t.Errorf("hardened opener %s calls %s at %s; it must act on the one Target it was given or resolved", opener.function, called, fset.Position(pos[0]))
+				for ref, pos := range refs {
+					if ref == name || strings.HasSuffix(name, ".") && strings.HasPrefix(ref, name) {
+						t.Errorf("hardened opener %s references %s at %s; it must act on the one Target it was given or resolved", opener.function, ref, fset.Position(pos[0]))
 					}
 				}
 			}
@@ -345,14 +354,13 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 	})
 	// The sweep: no resolution outside the inventory, and none in a
 	// function handed a Target.
-	t.Run("every ResolveTarget caller is inventoried and no Target consumer resolves", func(t *testing.T) {
-		inventoried, owners := map[string]bool{}, map[string]bool{}
+	t.Run("every ResolveTarget reference is inventoried and no Target consumer resolves", func(t *testing.T) {
+		owners := map[string]bool{}
 		for _, o := range inventory {
-			inventoried[o.file+"/"+o.function] = true
-			owners[o.file+"/"+o.function] = slices.Contains(o.want, "sqlitedsn.ResolveTarget")
+			owners[o.file+"/"+o.function] = owns(o, "sqlitedsn.ResolveTarget")
 		}
 		consumerForbid := append(slices.Clone(resolution), reresolve...)
-		called := map[string]bool{} // functions the sweep saw call ResolveTarget
+		seen := map[string]bool{} // functions the sweep saw reference ResolveTarget
 		fset := token.NewFileSet()
 		for _, rel := range moduleGoFiles(t, root) {
 			f, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(rel)), nil, 0)
@@ -367,8 +375,8 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 			for _, decl := range f.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
 				if !ok {
-					if pos := firstMention(decl, "sqlitedsn.ResolveTarget"); pos.IsValid() {
-						t.Errorf("%s names sqlitedsn.ResolveTarget at package level, where no inventoried function holds it; resolve inside an inventoried owner", fset.Position(pos))
+					if pos := refsIn(decl)["sqlitedsn.ResolveTarget"]; len(pos) > 0 {
+						t.Errorf("%s references sqlitedsn.ResolveTarget at package level, where no inventoried function holds it; resolve inside an inventoried owner", fset.Position(pos[0]))
 					}
 					continue
 				}
@@ -376,27 +384,25 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 					continue
 				}
 				key := rel + "/" + funcName(fn)
-				all := callsIn(fn.Body, true)
-				if pos := all["sqlitedsn.ResolveTarget"]; len(pos) > 0 {
-					called[key] = true
+				refs := refsIn(fn.Body)
+				if pos := refs["sqlitedsn.ResolveTarget"]; len(pos) > 0 {
+					seen[key] = true
 					if !owners[key] {
-						t.Errorf("%s calls sqlitedsn.ResolveTarget at %s but is no inventoried owner; add it to the inventory, which holds each owner to one resolution", key, fset.Position(pos[0]))
+						t.Errorf("%s references sqlitedsn.ResolveTarget at %s but is no inventoried owner; add it to the inventory, which holds each owner to one reference", key, fset.Position(pos[0]))
 					}
-				} else if pos := firstMention(fn.Body, "sqlitedsn.ResolveTarget"); pos.IsValid() && !inventoried[key] {
-					t.Errorf("%s names sqlitedsn.ResolveTarget at %s but is not inventoried", key, fset.Position(pos))
 				}
 				if takesTarget(fn) {
 					for _, name := range consumerForbid {
-						if pos := all[name]; len(pos) > 0 {
-							t.Errorf("%s takes a sqlitedsn.Target but calls %s at %s; it acts on the Target it was given, so it resolves nothing", key, name, fset.Position(pos[0]))
+						if pos := refs[name]; len(pos) > 0 {
+							t.Errorf("%s takes a sqlitedsn.Target but references %s at %s; it acts on the Target it was given, so it resolves nothing", key, name, fset.Position(pos[0]))
 						}
 					}
 				}
 			}
 		}
 		for _, o := range inventory {
-			if key := o.file + "/" + o.function; owners[key] && !called[key] {
-				t.Errorf("the sweep saw no sqlitedsn.ResolveTarget call in inventoried owner %s; a skip rule may have swallowed its file", key)
+			if key := o.file + "/" + o.function; owners[key] && !seen[key] {
+				t.Errorf("the sweep saw no sqlitedsn.ResolveTarget reference in inventoried owner %s; a skip rule may have swallowed its file", key)
 			}
 		}
 	})
@@ -440,12 +446,12 @@ func funcName(fn *ast.FuncDecl) string {
 	return calleeName(typ) + "." + fn.Name.Name
 }
 
-// callsIn is every call in node with a name (calleeName), by that name, in
-// source order, calls inside closures included or not.
-func callsIn(node ast.Node, closures bool) map[string][]token.Pos {
+// callsIn is every call in node outside closures with a name (calleeName),
+// by that name, in source order.
+func callsIn(node ast.Node) map[string][]token.Pos {
 	calls := map[string][]token.Pos{}
 	ast.Inspect(node, func(n ast.Node) bool {
-		if _, ok := n.(*ast.FuncLit); ok && !closures {
+		if _, ok := n.(*ast.FuncLit); ok {
 			return false
 		}
 		if call, ok := n.(*ast.CallExpr); ok {
@@ -458,18 +464,30 @@ func callsIn(node ast.Node, closures bool) map[string][]token.Pos {
 	return calls
 }
 
-// firstMention is the position of the first selector spelled name
-// ("pkg.Func", calleeName) in node, called or not, closures included;
-// token.NoPos when there is none.
-func firstMention(node ast.Node, name string) token.Pos {
-	pos := token.NoPos
-	ast.Inspect(node, func(n ast.Node) bool {
-		if sel, ok := n.(*ast.SelectorExpr); ok && calleeName(sel) == name {
-			pos = sel.Pos()
+// refsIn is every reference in node, closures included, by name, in source
+// order, called or not: a selector on an identifier as "pkg.Name"
+// (calleeName), any other identifier as "Name". Such a selector's parts are
+// not counted again, and of any other selector only the operand is read, so
+// a field or method named like a resolver is no reference to it.
+func refsIn(node ast.Node) map[string][]token.Pos {
+	refs := map[string][]token.Pos{}
+	var visit func(ast.Node) bool
+	visit = func(n ast.Node) bool {
+		switch e := n.(type) {
+		case *ast.SelectorExpr:
+			if name := calleeName(e); name != "" {
+				refs[name] = append(refs[name], e.Pos())
+			} else {
+				ast.Inspect(e.X, visit)
+			}
+			return false
+		case *ast.Ident:
+			refs[e.Name] = append(refs[e.Name], e.Pos())
 		}
-		return !pos.IsValid()
-	})
-	return pos
+		return true
+	}
+	ast.Inspect(node, visit)
+	return refs
 }
 
 // takesTarget reports whether a parameter of fn is a sqlitedsn.Target or a
