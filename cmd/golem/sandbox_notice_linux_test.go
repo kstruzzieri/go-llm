@@ -60,12 +60,12 @@ func TestBwrapREPLShowsRecoveryWithoutModelRelay(t *testing.T) {
 }
 
 // The operator's copy of a post-run note names the workspace item (#917 K9):
-// an allowed name prints cleaned once, a credential-shaped span in it prints
-// as secretscan's redaction, and the model's copy keeps the tools package's
-// bytes. The tools package quotes a name holding whitespace or a non-graphic
-// rune (strconv.QuoteToGraphic), so a tab, newline or escape before the
-// credential reaches golem as a backslash sequence whose letter joins it; the
-// operator's copy is redacted inside the quotes (#917 B2).
+// an allowed name prints cleaned once, a credential-shaped span in a bare name
+// prints as secretscan's redaction, and the model's copy keeps the tools
+// package's bytes. The tools package quotes a name holding whitespace or a
+// non-graphic rune (strconv.QuoteToGraphic), so a tab, newline or escape
+// before the credential reaches golem as a backslash sequence whose letter
+// joins it; the operator's copy then withholds both quoted names whole.
 func TestSandboxNoteNames(t *testing.T) {
 	secret := secretTestValue()
 	for _, tc := range []struct {
@@ -75,9 +75,9 @@ func TestSandboxNoteNames(t *testing.T) {
 		// A combining-mark flood draws over the lines around it.
 		{"allowed", "e\u0301\u0302\u0303", `e` + "\u0301\u0302" + `\u0303`, false},
 		{"credential-shaped", secret, "[REDACTED_SECRET]", false},
-		{"credential after a tab", "a\t" + secret, `a\t[REDACTED_SECRET]`, true},
-		{"credential after a newline", "a\n" + secret, `a\n[REDACTED_SECRET]`, true},
-		{"credential after an escape", "a\x1b" + secret, `a\x1b[REDACTED_SECRET]`, true},
+		{"credential after a tab", "a\t" + secret, `"[REDACTED_SECRET]"`, true},
+		{"credential after a newline", "a\n" + secret, `"[REDACTED_SECRET]"`, true},
+		{"credential after an escape", "a\x1b" + secret, `"[REDACTED_SECRET]"`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := canonicalDir(t, t.TempDir())
@@ -120,7 +120,8 @@ func TestSandboxNoteNames(t *testing.T) {
 			}
 			shownFrom, shownHeld := tc.shown+"/.git", tc.shown+"/"+held
 			if tc.quoted {
-				shownFrom, shownHeld = `"`+shownFrom+`"`, `"`+shownHeld+`"`
+				// A quoted name in a suspect note is withheld whole.
+				shownFrom, shownHeld = tc.shown, tc.shown
 			}
 			want := "note: held back new git metadata: " + shownFrom + " → " + shownHeld + " (rename it back to restore)"
 			if len(notices) != 1 || notices[0] != want {

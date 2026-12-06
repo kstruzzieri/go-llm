@@ -447,62 +447,72 @@ func (sess *replSession) sandboxNoticeContext(ctx context.Context) context.Conte
 
 // sandboxNoteText is the operator's copy of a post-run sandbox note (#917
 // K9): the tools package's own words and the workspace names its credential
-// screen let through, which the repair needs. The note is cleaned once, and a
-// span that looks like a credential, in the original spelling or the cleaned
-// one, is redacted, so a name the command chose cannot carry a secret to the
-// terminal. The model's copy is untouched.
+// screen let through, which the repair needs. A note that may carry a
+// credential has its quoted names withheld (screenQuotedNames); the rest is
+// cleaned once, and a span that looks like a credential, in the original
+// spelling or the cleaned one, is redacted, so a name the command chose
+// cannot carry a secret to the terminal. The model's copy is untouched.
 func sandboxNoteText(note string) string { return screenedField(screenQuotedNames(note)) }
 
-// screenQuotedNames redacts credential spans inside the Go-quoted names a
-// tools note carries: the tools package quotes a name holding whitespace, a
-// quote, a backslash or a non-graphic rune, so a tab or escape before a token
-// arrives as a backslash sequence whose letter joins the token and hides it
-// from any scan of the note's bytes (#917 K9). A name whose spelling itself
-// holds a finding is withheld whole: the finding can run across an escape
-// that the decoded name splits, so redacting in decoded space could leave
-// its rest. Otherwise the name is read back and scanned: with no finding it
-// keeps its bytes, with one it is quoted again with the span redacted. A
-// name cut short has no closing quote: it reads to the end of the note and
-// is quoted again without one, the cut marker and the note after it kept.
+// screenQuotedNames withholds every Go-quoted name in a note that may carry a
+// credential. The tools package quotes a name holding whitespace, a quote, a
+// backslash or a non-graphic rune, so a tab or escape before a token arrives
+// as a backslash sequence whose letter joins the token and hides it from a
+// scan of the note's bytes (#917 K9). The note is suspect when a scan finds
+// anything in the whole note as it arrived, in a quoted name's spelling, or
+// in the name read back; a finding can run across an escape or from one name
+// into the next, so no part of a quoted name is kept then. A suspect note's
+// names each become one placeholder; a note with no finding keeps its bytes.
+// A name cut short has no closing quote: it reads to the end of the note, and
+// its cut marker and the note after it are kept. Bare names hold no escape,
+// so screenedField's two scans see them whole.
 func screenQuotedNames(note string) string {
-	var b strings.Builder
-	for {
-		i := strings.IndexByte(note, '"')
-		if i < 0 {
-			b.WriteString(note)
-			return b.String()
-		}
-		b.WriteString(note[:i])
-		name, n, closed := readQuoted(note[i+1:])
-		span := note[i : i+1+n]
-		spelling := strings.TrimSuffix(span[1:], `"`)
-		if !closed {
-			spelling = span[1:]
-		}
-		switch {
-		case indexDiagnostic(spelling) != spelling:
-			span = `"` + withheldName + `"`
-			if !closed {
-				// The note after the last cut marker is the tools package's
-				// own words: no closing quote came after it.
-				span = `"` + withheldName
-				if k := strings.LastIndex(spelling, sandboxNoteCut); k >= 0 {
-					span += spelling[k:]
-				}
-			}
-		case indexDiagnostic(name) != name:
-			span = strconv.QuoteToGraphic(indexDiagnostic(name))
-			if !closed {
-				span = span[:len(span)-1]
-			}
-		}
-		b.WriteString(span)
-		note = note[i+1+n:]
+	type quoted struct {
+		start, end int    // the span, opening quote through closing quote
+		spelling   string // the bytes between the quotes
+		closed     bool
 	}
+	var names []quoted
+	suspect := indexDiagnostic(note) != note
+	for i := 0; ; {
+		j := strings.IndexByte(note[i:], '"')
+		if j < 0 {
+			break
+		}
+		q := quoted{start: i + j}
+		value, n, closed := readQuoted(note[q.start+1:])
+		q.end, q.closed = q.start+1+n, closed
+		q.spelling = strings.TrimSuffix(note[q.start+1:q.end], `"`)
+		if !closed {
+			q.spelling = note[q.start+1 : q.end]
+		}
+		suspect = suspect || indexDiagnostic(q.spelling) != q.spelling || indexDiagnostic(value) != value
+		names = append(names, q)
+		i = q.end
+	}
+	if !suspect {
+		return note
+	}
+	var b strings.Builder
+	last := 0
+	for _, q := range names {
+		b.WriteString(note[last:q.start])
+		b.WriteString(`"` + withheldName)
+		if q.closed {
+			b.WriteByte('"')
+		} else if k := strings.LastIndex(q.spelling, sandboxNoteCut); k >= 0 {
+			// The note after the last cut marker is the tools package's own
+			// words: no closing quote came after it.
+			b.WriteString(q.spelling[k:])
+		}
+		last = q.end
+	}
+	b.WriteString(note[last:])
+	return b.String()
 }
 
-// withheldName stands for a quoted name whose spelling holds a credential;
-// sandboxNoteCut is the tools package's mark on a name it cut.
+// withheldName stands for a quoted name in a note that may carry a
+// credential; sandboxNoteCut is the tools package's mark on a name it cut.
 const (
 	withheldName   = "[REDACTED_SECRET]"
 	sandboxNoteCut = "…[cut]"
