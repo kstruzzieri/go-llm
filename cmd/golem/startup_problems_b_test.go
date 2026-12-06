@@ -21,8 +21,8 @@ import (
 
 // B12: a .golem.json that is not valid, cannot be read, or whose command
 // cannot be prepared, is a problem at startup, while the slot's disabled
-// reason, which reaches the model, keeps its bytes at startup and after
-// /allow-write. Only an unreadable file has a Detail (the OS error), under
+// reason, which nothing shows, keeps its bytes at startup and after
+// /allow-write, where the line is the startup headline (#917). Only an unreadable file has a Detail (the OS error), under
 // -v and in /status.
 func TestVerifierProblemKeepsDisableText(t *testing.T) {
 	var reasons []string
@@ -111,8 +111,9 @@ func TestVerifierProblemKeepsDisableText(t *testing.T) {
 			reasons = nil
 			var out strings.Builder
 			_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-			if !slices.Equal(reasons, []string{reason}) || !strings.Contains(out.String(), reason+"\n") {
-				t.Errorf("slot reasons = %q, out = %q; want [%q] and the notice", reasons, out.String(), reason)
+			if !slices.Equal(reasons, []string{reason}) || !strings.Contains(out.String(), "\n"+tc.headline+"\n") ||
+				strings.Contains(out.String(), "verification disabled") {
+				t.Errorf("slot reasons = %q, out = %q; want [%q] and the headline", reasons, out.String(), reason)
 			}
 		})
 	}

@@ -246,7 +246,9 @@ func TestRecoveryReceiptsOnSealHardeningFailure(t *testing.T) {
 					return s, err
 				}
 				output = slash(t, sess, "/allow-write")
-				if !strings.HasSuffix(output, "writes not enabled: "+wantErr+"\n") || sess.allowWrite {
+				// #917: the late line names the step in golem's words, never
+				// the store's error text.
+				if !strings.HasSuffix(output, "writes not enabled: checkpoint recovery: it did not finish\n") || sess.allowWrite {
 					t.Fatalf("late mount: %q", output)
 				}
 			}

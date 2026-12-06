@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -160,53 +159,56 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		_, _ = fmt.Fprintln(out, "/allow-write requires an interactive terminal; for scripted input, start with -allow-write")
 		return
 	}
-	// fail reports the cause and releases the store when one was opened. A
-	// close failure is joined, never dropped: the startup twin joins it into
-	// run's error, and a damaged store must be visible here too.
-	fail := func(err error, store *checkpointStore) {
+	// fail prints what failed (#917): golem's words for the step, then the
+	// failure view, or the step's fallback. It releases the store when one was
+	// opened; a close failure is its own line, never dropped: the startup twin
+	// joins it into run's error, and a damaged store must be visible here too.
+	fail := func(step turnLine, err error, store *checkpointStore) {
+		_, _ = fmt.Fprintln(out, "writes not enabled: "+step.text(err))
 		if store != nil {
 			if cerr := store.Close(); cerr != nil {
-				err = errors.Join(err, fmt.Errorf("close checkpoint store: %w", cerr))
+				_, _ = fmt.Fprintln(out, "close checkpoint store: "+describeFailure(cerr).line("the store did not close cleanly"))
 			}
 		}
-		_, _ = fmt.Fprintf(out, "writes not enabled: %v\n", err)
 	}
 	// D6 parity: -allow-write fails closed on ANY checkpoint lifecycle
 	// failure; here that means nothing mounts and the session is unchanged.
 	store, err := openCheckpointStoreFn(ctx, os.Getenv, sess.root)
 	if err != nil {
-		fail(fmt.Errorf("checkpoint store: %w", err), nil)
+		fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
 		return
 	}
 	receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
 	writeTools, journal, err := buildWriteTools(sess.root, store, os.Getenv, receipt)
 	if err != nil {
-		fail(err, store)
+		fail(turnLine{"", "the write tools could not be built"}, err, store)
 		return
 	}
 	// Recovery is durable and one-shot (each interrupted turn is sealed into
 	// a checkpoint as it is recovered) and reports each result NOW: a later
 	// failure must not hide work a retry can never rediscover.
 	if err := journal.recoverStartup(ctx, receipt); err != nil {
-		fail(fmt.Errorf("checkpoint recovery: %w", err), store)
+		fail(turnLine{"checkpoint recovery: ", "it did not finish"}, err, store)
 		return
 	}
 	undoing, err := store.countState(ctx, checkpointUndoing)
 	if err != nil {
-		fail(fmt.Errorf("checkpoint state: %w", err), store)
+		fail(turnLine{"checkpoint state: ", "it could not be read"}, err, store)
 		return
 	}
 	// #347: .golem.json is read only once writes are enabled, as at startup.
-	// A repository mistake is a notice (vwarn); a policy failure, or a command
-	// the slot would refuse, fails the mount here, before anything publishes.
+	// A repository mistake is a notice; a policy failure, or a command the
+	// slot would refuse, fails the mount here, before anything publishes.
+	// reason is the slot's disabled reason; vline is the notice's line, the
+	// headline startup shows for it.
 	verifier, notice, err := buildVerifierFn(sess.root, sess.sandbox, sess.screenBudget)
-	vwarn := notice.text
+	reason, vline := notice.text, partsText(notice.problem.headline)
 	if err != nil {
-		fail(fmt.Errorf("verifier: %w", err), store)
+		fail(turnLine{"verifier: ", "the post-write verifier could not be set up"}, err, store)
 		return
 	}
 	if err := sess.verifier.Accepts(verifier); err != nil {
-		fail(fmt.Errorf("verifier: %w", err), store)
+		fail(turnLine{"verifier: ", "the verify command does not match the session root or sandbox policy"}, err, store)
 		return
 	}
 	// Derived from the LIVE inputs: a fresh struct would erase the other
@@ -214,7 +216,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	next := sess.sysInputs
 	next.allowWrite = true
 	if err := sess.mount(sess.mountAt, writeTools, next); err != nil {
-		fail(fmt.Errorf("runtime: %w", err), store)
+		fail(turnLine{"runtime: ", "the write tools could not be installed"}, err, store)
 		return
 	}
 	sess.writeToolCount = len(writeTools)
@@ -223,13 +225,13 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	// Accepts above means Set should not refuse it now; if it ever does, the
 	// writes are already published, so the slot is disabled visibly rather
 	// than left looking absent.
-	if vwarn == "" {
+	if reason == "" {
 		if err := setVerifierFn(sess.verifier, verifier); err != nil {
-			vwarn = "verification disabled: " + err.Error()
+			reason, vline = "verification disabled: "+err.Error(), "write access is on; post-write verification is off for this session"
 		}
 	}
-	if vwarn != "" {
-		disableVerifierFn(sess.verifier, vwarn)
+	if reason != "" {
+		disableVerifierFn(sess.verifier, reason)
 	}
 	_, _ = fmt.Fprintln(out, "writes enabled (approval per change; /auto-edits, /undo, /checkpoints available)")
 	if sess.notice != nil {
@@ -241,8 +243,8 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	if undoing > 0 {
 		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /undo resumes it\n", undoing)
 	}
-	if vwarn != "" {
-		_, _ = fmt.Fprintln(out, vwarn)
+	if reason != "" {
+		_, _ = fmt.Fprintln(out, vline)
 	}
 	if sess.scratch {
 		// D9: the exec set was frozen at startup without a promotion journal;
@@ -314,7 +316,7 @@ func handleAllowExec(ctx context.Context, out io.Writer, sess *replSession, fiel
 	// The session's frozen policy, the one startup used (#576).
 	manager, execTools, err := buildExecMountFn(sess.root, sess.sandbox, agenttools.ExecToolsOptions{CredentialScreenBudget: sess.screenBudget})
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "exec not enabled: %v\n", err)
+		_, _ = fmt.Fprintln(out, "exec not enabled: "+describeFailure(err).line("the command tools could not be built"))
 		return
 	}
 	// Derived from the LIVE inputs, inserted after any mounted write tools so
@@ -323,7 +325,7 @@ func handleAllowExec(ctx context.Context, out io.Writer, sess *replSession, fiel
 	next.allowExec = true
 	if err := sess.mount(sess.mountAt+sess.writeToolCount, execTools, next); err != nil {
 		manager.Shutdown()
-		_, _ = fmt.Fprintf(out, "exec not enabled: runtime: %v\n", err)
+		_, _ = fmt.Fprintln(out, "exec not enabled: runtime: "+describeFailure(err).line("the command tools could not be installed"))
 		return
 	}
 	sess.bgManager, sess.lateManager, sess.allowExec = manager, manager, true

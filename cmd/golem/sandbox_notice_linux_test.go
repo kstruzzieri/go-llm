@@ -57,3 +57,63 @@ func TestBwrapREPLShowsRecoveryWithoutModelRelay(t *testing.T) {
 	}
 	t.Fatal("model did not receive the recovery note")
 }
+
+// The operator's copy of a post-run note names the workspace item (#917 K9):
+// an allowed name prints cleaned once, a credential-shaped span in it prints
+// as secretscan's redaction, and the model's copy keeps the tools package's
+// bytes.
+func TestSandboxNoteNames(t *testing.T) {
+	secret := secretTestValue()
+	for _, tc := range []struct {
+		name, dir, shown string
+	}{
+		// A combining-mark flood draws over the lines around it.
+		{"allowed", "e\u0301\u0302\u0303", `e` + "\u0301\u0302" + `\u0303`},
+		{"credential-shaped", secret, "[REDACTED_SECRET]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := canonicalDir(t, t.TempDir())
+			policy := nativePolicyForTest(t, root)
+			execTools, err := tools.NewSandboxedExecToolsWithOptions(root, policy, tools.ExecToolsOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			args, err := json.Marshal(map[string][]string{"argv": {"mkdir", "-p", tc.dir + "/.git"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := provider.ToolCall{ID: "create", Type: "function", Function: provider.ToolCallFunction{Name: "run_command", Arguments: args}}
+			caller := &scriptCaller{responses: []agent.ModelResult{
+				{Response: provider.ChatResponse{ToolCalls: []provider.ToolCall{call}}},
+				{Response: provider.ChatResponse{Content: "done"}},
+			}}
+			orch := agent.New(caller, agent.ContextManager{})
+			var notices []string
+			sess := &replSession{
+				runtime:   newTestRuntime(t, root, buildSystemPrompt(false, true), orch, execTools),
+				allowExec: true, sandbox: policy, maxSteps: 4, clock: time.Now,
+				notice: func(line string) { notices = append(notices, line) },
+			}
+			var out strings.Builder
+			if _, err := runOnce(context.Background(), &out, nil, sess, "create a fixture", newScannerSource(strings.NewReader("y\n"), &out)); err != nil {
+				t.Fatalf("run: %v, terminal %s", err, out.String())
+			}
+			entries, err := os.ReadDir(filepath.Join(root, tc.dir))
+			if err != nil || len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".git.golem-held-") {
+				t.Fatalf("held entries %v, err %v", entries, err)
+			}
+			held := entries[0].Name()
+			want := "note: held back new git metadata: " + tc.shown + "/.git → " + tc.shown + "/" + held + " (rename it back to restore)"
+			if len(notices) != 1 || notices[0] != want {
+				t.Fatalf("operator notices %q, want %q", notices, want)
+			}
+			model := "held back new git metadata: " + tc.dir + "/.git → " + tc.dir + "/" + held + " (rename it back to restore)"
+			for _, msg := range caller.lastRequest.Messages {
+				if msg.Role == "tool" && strings.Contains(msg.Content, model) {
+					return
+				}
+			}
+			t.Fatalf("model did not receive the tools package's note %q", model)
+		})
+	}
+}

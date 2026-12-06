@@ -530,7 +530,7 @@ func TestAllowWriteFailsClosedAfterConstruction(t *testing.T) {
 	before, system := strings.Join(names(sess.tools), ","), sess.baseSystem
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-	if !strings.Contains(out.String(), "writes not enabled: runtime:") || !strings.Contains(out.String(), "edit_file") {
+	if !strings.HasSuffix(out.String(), "writes not enabled: runtime: the write tools could not be installed\n") {
 		t.Fatalf("out = %q", out.String())
 	}
 	if sess.allowWrite || sess.journal != nil || sess.lateStore != nil || sess.writeToolCount != 0 ||
@@ -647,7 +647,7 @@ func TestAllowExecFailsClosedAfterConstruction(t *testing.T) {
 	before, system := strings.Join(names(sess.tools), ","), sess.baseSystem
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-exec")
-	if !strings.HasPrefix(out.String(), "exec not enabled: runtime:") || !strings.Contains(out.String(), "run_command") {
+	if out.String() != "exec not enabled: runtime: the command tools could not be installed\n" {
 		t.Fatalf("out = %q", out.String())
 	}
 	if sess.allowExec || sess.bgManager != nil || sess.baseSystem != system || strings.Join(names(sess.tools), ",") != before ||
@@ -900,7 +900,7 @@ func TestAllowWriteReportsVerifierWarning(t *testing.T) {
 	sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-	if !strings.Contains(out.String(), "writes enabled") || !strings.Contains(out.String(), "verification disabled") {
+	if !strings.Contains(out.String(), "writes enabled") || !strings.Contains(out.String(), "post-write verification is off: .golem.json is not valid\n") {
 		t.Fatalf("out = %q", out.String())
 	}
 	if got := slotState(sess); got != "disabled" {
@@ -940,7 +940,7 @@ func TestAllowWritePolicyFailurePublishesNothing(t *testing.T) {
 			build: func(_ *testing.T, root string, _ agenttools.SandboxConfig) (*agenttools.VerifyCommand, verifierNotice, error) {
 				return buildVerifier(root, otherOSBackend(), 0)
 			},
-			want: "writes not enabled: verifier: tools: verify command backend: tools: sandbox policy unavailable: ",
+			want: "writes not enabled: verifier: the sandbox policy is unavailable\n",
 		},
 		{
 			name: "command bound to another root",
@@ -949,7 +949,7 @@ func TestAllowWritePolicyFailurePublishesNothing(t *testing.T) {
 				writeGolemJSON(t, other, valid)
 				return buildVerifier(other, policy, 0)
 			},
-			want: "writes not enabled: verifier: tools: verify command does not match the session root or sandbox policy\n",
+			want: "writes not enabled: verifier: the verify command does not match the session root or sandbox policy\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1007,9 +1007,9 @@ func TestAllowWritePolicyFailurePublishesNothing(t *testing.T) {
 func TestAllowWriteDisabledVerifierStillMounts(t *testing.T) {
 	for _, tc := range []struct{ name, body, notice string }{
 		{"malformed config", `{"verify":`,
-			"verification disabled: .golem.json: invalid JSON: unexpected EOF\n"},
+			"post-write verification is off: .golem.json is not valid\n"},
 		{"missing executable", `{"verify":{"argv":["definitely-not-on-path-347"]}}`,
-			`verification disabled: tools: verify command: resolve "definitely-not-on-path-347": executable "definitely-not-on-path-347" not found in PATH` + "\n"},
+			"post-write verification is off: its command could not be prepared\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -1071,7 +1071,7 @@ func TestLateExecUsesSessionPolicy(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("buildExecMountFn sandbox = %+v, want %+v", got, want)
 	}
-	if out.String() != "exec not enabled: stub: no backend\n" || sess.allowExec {
+	if out.String() != "exec not enabled: the command tools could not be built\n" || sess.allowExec {
 		t.Fatalf("out = %q allowExec = %t", out.String(), sess.allowExec)
 	}
 }
@@ -1101,7 +1101,7 @@ func TestAllowWriteLateSetFailureDisablesVisibly(t *testing.T) {
 	if calls != 1 || !sess.allowWrite {
 		t.Fatalf("setVerifierFn calls = %d, allowWrite = %t; want 1, true", calls, sess.allowWrite)
 	}
-	if !strings.Contains(out.String(), "verification disabled: stub refusal\n") {
+	if !strings.Contains(out.String(), "write access is on; post-write verification is off for this session\n") {
 		t.Fatalf("out = %q, want the disabled notice", out.String())
 	}
 	if got := slotState(sess); got != "disabled" {
@@ -1154,7 +1154,7 @@ func TestAllowWriteSigningFailurePreservesRuntime(t *testing.T) {
 	sess.grants.grant(grantScopeFiles, agenttools.WriteClassApprovalKey)
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-	if !strings.HasPrefix(out.String(), "writes not enabled: golem: signing key missing:") || strings.Contains(out.String(), "new signing identity") {
+	if out.String() != "writes not enabled: the write tools could not be built\n" {
 		t.Fatalf("missing-key mount output = %q", out.String())
 	}
 	if sess.allowWrite || sess.journal != nil || sess.lateStore != nil || sess.writeToolCount != 0 ||
@@ -1177,5 +1177,137 @@ func TestAllowWriteSigningFailurePreservesRuntime(t *testing.T) {
 	}
 	if caller.system != system || strings.Join(caller.tools, ",") != before {
 		t.Fatal("signing failure changed the runtime's provider request")
+	}
+}
+
+// viewOr is a corpus line with fallback in place of the corpus's "x"
+// fallback, so a mount site's own fallback reads where no fact matched.
+func viewOr(want, fallback string) string {
+	if rest, ok := strings.CutPrefix(want, "x"); ok {
+		return fallback + rest
+	}
+	return want
+}
+
+// Every /allow-write and /allow-exec failure line is golem's sentence plus
+// the failure view (#917): a cause golem cannot vouch for never prints, the
+// sentence keeps its step, and the line prints once, where it did.
+func TestLateMountLinesCorpus(t *testing.T) {
+	seams := []struct {
+		name, command, lead, fallback string
+		inject                        func(err error)
+	}{
+		{"checkpoint store", "/allow-write", "writes not enabled: checkpoint store: ", "it could not be opened", func(err error) {
+			openCheckpointStoreFn = func(context.Context, func(string) string, string) (*checkpointStore, error) { return nil, err }
+		}},
+		{"verifier", "/allow-write", "writes not enabled: verifier: ", "the post-write verifier could not be set up", func(err error) {
+			buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
+				return nil, verifierNotice{}, err
+			}
+		}},
+		{"exec tools", "/allow-exec", "exec not enabled: ", "the command tools could not be built", func(err error) {
+			buildExecMountFn = func(string, agenttools.SandboxConfig, agenttools.ExecToolsOptions) (*agenttools.BackgroundManager, []agent.Tool, error) {
+				return nil, nil, err
+			}
+		}},
+	}
+	for _, site := range seams {
+		for _, c := range hostileCorpus() {
+			t.Run(site.name+"/"+c.name, func(t *testing.T) {
+				origStore, origVerifier, origExec := openCheckpointStoreFn, buildVerifierFn, buildExecMountFn
+				t.Cleanup(func() { openCheckpointStoreFn, buildVerifierFn, buildExecMountFn = origStore, origVerifier, origExec })
+				sess := newMountSession(t, &captureCaller{answer: "ok"}, t.TempDir())
+				site.inject(c.err)
+				var out strings.Builder
+				_, _ = dispatchSlash(context.Background(), &out, sess, site.command)
+				want := site.lead + viewOr(c.want, site.fallback) + "\n"
+				// The verifier is built after the write tools, whose new
+				// signing identity receipt may come first.
+				if !strings.HasSuffix(out.String(), want) || strings.Count(out.String(), site.lead) != 1 {
+					t.Fatalf("out = %q, want it to end in %q", out.String(), want)
+				}
+				assertNoHostile(t, out.String())
+				if sess.allowWrite || sess.allowExec {
+					t.Fatal("a failed mount enabled a capability")
+				}
+			})
+		}
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := `{"verify":{"argv":["` + self + `","__golem_exec_helper__","echo","ok"]}}`
+	for _, tc := range []struct {
+		name, command, golemJSON, want string
+		host                           []agent.Tool
+		setup                          func(t *testing.T)
+	}{
+		{name: "write runtime", command: "/allow-write", host: []agent.Tool{fakeNamedTool{name: "edit_file"}},
+			want: "writes not enabled: runtime: the write tools could not be installed\n"},
+		{name: "exec runtime", command: "/allow-exec", host: []agent.Tool{fakeNamedTool{name: "run_command"}},
+			want: "exec not enabled: runtime: the command tools could not be installed\n"},
+		{name: "verifier binding", command: "/allow-write", golemJSON: valid, setup: func(t *testing.T) {
+			orig := buildVerifierFn
+			t.Cleanup(func() { buildVerifierFn = orig })
+			buildVerifierFn = func(_ string, p agenttools.SandboxConfig, _ time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
+				other := t.TempDir()
+				writeGolemJSON(t, other, valid)
+				return orig(other, p, 0)
+			}
+		}, want: "writes not enabled: verifier: the verify command does not match the session root or sandbox policy\n"},
+		// A repository mistake is a notice, not a failure: writes mount and
+		// the notice is the startup headline, never the resolver's words.
+		{name: "verifier notice", command: "/allow-write", golemJSON: `{"verify":{"argv":["` + hostileMarker + `"]}}`,
+			want: "post-write verification is off: its command could not be prepared\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if tc.golemJSON != "" {
+				writeGolemJSON(t, root, tc.golemJSON)
+			}
+			sess := newMountSession(t, &captureCaller{answer: "ok"}, root, tc.host...)
+			if tc.setup != nil {
+				tc.setup(t)
+			}
+			var out strings.Builder
+			_, _ = dispatchSlash(context.Background(), &out, sess, tc.command)
+			if !strings.Contains(out.String(), tc.want) || strings.Count(out.String(), strings.SplitN(tc.want, ":", 2)[0]) != 1 {
+				t.Fatalf("out = %q, want one %q", out.String(), tc.want)
+			}
+			assertNoHostile(t, out.String())
+		})
+	}
+}
+
+// A verifier the slot refuses after a clean build (#917): the writes are
+// already published, so the line says so in golem's words, never the
+// refusal's, and the slot is disabled with a reason.
+func TestAllowWriteVerifierFnFails(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeGolemJSON(t, root, `{"verify":{"argv":["`+self+`","__golem_exec_helper__","echo","ok"]}}`)
+	sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
+	origSet, origDisable := setVerifierFn, disableVerifierFn
+	t.Cleanup(func() { setVerifierFn, disableVerifierFn = origSet, origDisable })
+	setVerifierFn = func(*agenttools.VerifierSlot, *agenttools.VerifyCommand) error { return errors.New(hostileText) }
+	var reasons []string
+	disableVerifierFn = func(s *agenttools.VerifierSlot, reason string) {
+		reasons = append(reasons, reason)
+		origDisable(s, reason)
+	}
+	var out strings.Builder
+	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
+	const want = "write access is on; post-write verification is off for this session\n"
+	if !sess.allowWrite || strings.Count(out.String(), want) != 1 {
+		t.Fatalf("allowWrite = %t, out = %q; want one %q", sess.allowWrite, out.String(), want)
+	}
+	assertNoHostile(t, out.String())
+	if len(reasons) != 1 || reasons[0] == "" || slotState(sess) != "disabled" {
+		t.Fatalf("disable reasons = %q, slot = %s; want one nonempty reason and a disabled slot", reasons, slotState(sess))
 	}
 }
