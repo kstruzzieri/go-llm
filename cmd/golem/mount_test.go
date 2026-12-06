@@ -1327,10 +1327,17 @@ func TestAllowWriteCheckpointStateLines(t *testing.T) {
 			sess := newMountSession(t, &captureCaller{answer: "ok"}, t.TempDir())
 			var out strings.Builder
 			_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-			// The first mount may announce a new signing identity first.
-			if got := out.String(); !strings.HasSuffix(got, tc.want) || strings.Count(got, "writes not enabled") != 1 ||
-				strings.Count(got, "close checkpoint store") != strings.Count(tc.want, "close checkpoint store") {
-				t.Fatalf("out = %q, want it to end in %q, each line once", got, tc.want)
+			// The first mount announces the new signing identity, then the
+			// failure lines: the whole output, nothing before or between.
+			keyPath := filepath.Join(os.Getenv("XDG_DATA_HOME"), "golem", "signing", "agent-ed25519.pem")
+			signer, err := signing.LoadEd25519(keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity := "new signing identity: kid " + signer.KeyID() + " (key file " + keyPath + ")\n" +
+				"Back up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history.\n"
+			if got, want := out.String(), identity+tc.want; got != want {
+				t.Fatalf("out =\n%q\nwant\n%q", got, want)
 			}
 			if sess.allowWrite {
 				t.Fatal("a failed mount enabled writes")
