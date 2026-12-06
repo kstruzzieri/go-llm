@@ -10,8 +10,9 @@ import (
 )
 
 // ownerAccess never opens a directory up on macOS: it changes a mode through
-// /proc/self/fd, which Linux has and macOS does not, and the post-run check
-// runs only with bwrap. The after-walk there stays best effort.
+// /proc/self/fd, which Linux has and macOS does not. On macOS the after-walk
+// leaves unreadable directories closed (warning instead), while a hold uses
+// holdAccess (sandbox_rename_darwin.go).
 type ownerAccess struct {
 	screen *outputScreen // unused on macOS; set as on Linux
 }

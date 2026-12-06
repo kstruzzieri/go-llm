@@ -113,13 +113,14 @@ func (b *seatbeltBackend) newProbeWorkspace() (string, func() error, error) {
 // runProbe renders the backend's profile for ws and runs the probe command
 // under it through the backend's own runner — the same path every command
 // takes. prepare's own private-temp cleanup runs here; its failure fails the
-// probe too.
+// probe too. The probe runs no post-run check: its workspace is its own
+// throwaway directory, so it releases the pin with the temp.
 func (b *seatbeltBackend) runProbe(ctx context.Context, ws string) (err error) {
 	exeID, err := os.Stat(seatbeltProbeExe)
 	if err != nil {
 		return fmt.Errorf("tools: seatbelt requires %s: %w", seatbeltProbeExe, err)
 	}
-	wrapped, cleanup, err := b.prepare(execSpec{
+	wrapped, before, cleanup, err := b.prepareContext(ctx, execSpec{
 		Path:          seatbeltProbeExe,
 		Argv:          seatbeltProbeArgv,
 		Dir:           ws,
@@ -131,6 +132,7 @@ func (b *seatbeltBackend) runProbe(ctx context.Context, ws string) (err error) {
 		return fmt.Errorf("tools: seatbelt unavailable on this host: %w", err)
 	}
 	defer func() {
+		closePin(before)
 		if cleanupErr := cleanup(); cleanupErr != nil {
 			err = errors.Join(err, fmt.Errorf("tools: seatbelt probe private temp cleanup failed: %w", cleanupErr))
 		}
@@ -271,16 +273,22 @@ var seatbeltDefaultSystemRoots = []string{
 //
 // A foreground run sends its process group SIGKILL when the leader exits,
 // before the reap, through the same gate background jobs use (#908).
+//
+// After every command, foreground or background, the post-run git check
+// (#885) sets aside the git machinery the command created, against the
+// baseline prepare took through the pinned workspace.
 type seatbeltBackend struct {
-	execPath     string
-	allowNetwork bool
-	runner       commandRunner
-	starter      backgroundStarter
-	tempBase     string
-	systemRoots  func(workspaceRoot string) ([]string, error)
-	inspect      func(root string) (sandboxGitLayout, error)
-	roots        []string      // declared roots (#722), admitted at construction
-	toolchain    SandboxConfig // owned copy: its developer opt-in and EffectiveEnv (#722)
+	postRunChecker // the post-run check's lock (held), shared with its before-walks
+	execPath       string
+	allowNetwork   bool
+	runner         commandRunner
+	starter        backgroundStarter
+	tempBase       string
+	systemRoots    func(workspaceRoot string) ([]string, error)
+	inspect        func(ctx context.Context, view sandboxRootView, workspacePath string) (sandboxGitLayout, error)
+	beforeLaunch   func()        // test seam, nil in production: runs at the last admission check
+	roots          []string      // declared roots (#722), admitted at construction
+	toolchain      SandboxConfig // owned copy: its developer opt-in and EffectiveEnv (#722)
 }
 
 // newSeatbeltExecBackend constructs the real Seatbelt backend, failing closed
@@ -315,7 +323,7 @@ func newSeatbeltExecBackendAt(execPath string, probe seatbeltProbeFunc, cfg Sand
 	b := &seatbeltBackend{
 		execPath:     execPath,
 		allowNetwork: cfg.AllowNetwork,
-		runner:       unixRunner{spawn: nativeSpawn, contain: runGroupContained},
+		runner:       unixRunner{spawn: nativeSpawn, contain: runGroupContained, deferScreenNotes: true},
 		starter:      unixStarter{spawn: nativeSpawn},
 		tempBase:     seatbeltTempBase,
 		systemRoots: func(workspaceRoot string) ([]string, error) {
@@ -331,7 +339,7 @@ func newSeatbeltExecBackendAt(execPath string, probe seatbeltProbeFunc, cfg Sand
 			}
 			return collectSystemRoots(seatbeltDefaultSystemRoots, workspaceRoot, home, seatbeltBroadRoot)
 		},
-		inspect:   inspectSandboxWorkspace,
+		inspect:   inspectSandboxWorkspaceNamed,
 		roots:     roots,
 		toolchain: cfg.Clone(),
 	}
@@ -397,40 +405,52 @@ func seatbeltTempCleanup(dir string, created os.FileInfo) func() error {
 // multi-call binaries dispatch on it (clang++ -> clang). sandbox-exec
 // re-resolves that spelling at launch; a swap after this check stays the
 // documented residual, still confined by the profile.
-func (b *seatbeltBackend) prepare(spec execSpec) (execSpec, func() error, error) {
+//
+// It also returns the workspace walk the profile came from, the before-layout
+// of the post-run check (holdNewGit), with the execution workspace pinned.
+func (b *seatbeltBackend) prepare(spec execSpec) (execSpec, sandboxGitLayout, func() error, error) {
+	return b.prepareContext(context.Background(), spec)
+}
+
+// prepareContext is prepare under ctx: a wait for another job's post-run
+// check, and the before-walk itself, end with ctx's error once ctx ends. On
+// failure the pin is closed and the private temp cleaned.
+func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (execSpec, sandboxGitLayout, func() error, error) {
 	if len(spec.Argv) == 0 || spec.Path == "" {
-		return execSpec{}, nil, errors.New("tools: seatbelt requires a non-empty argv and executable path")
+		return execSpec{}, sandboxGitLayout{}, nil, errors.New("tools: seatbelt requires a non-empty argv and executable path")
 	}
 	if spec.WorkspaceRoot == "" {
-		return execSpec{}, nil, errors.New("tools: seatbelt requires a workspace root in the exec spec")
+		return execSpec{}, sandboxGitLayout{}, nil, errors.New("tools: seatbelt requires a workspace root in the exec spec")
 	}
 	if !posixCleanAbs(spec.WorkspaceRoot) || seatbeltBroadRoot(spec.WorkspaceRoot) {
-		return execSpec{}, nil, fmt.Errorf("tools: seatbelt workspace root %q must be a canonical non-root path", spec.WorkspaceRoot)
+		return execSpec{}, sandboxGitLayout{}, nil, fmt.Errorf("tools: seatbelt workspace root %q must be a canonical non-root path", spec.WorkspaceRoot)
 	}
 	// Each command re-checks the declared roots against its own workspace
 	// (scratch rewrites it), as collectSystemRoots does for the fixed roots:
 	// a string check, both spellings canonical.
 	for _, root := range b.roots {
 		if pathCovers(root, spec.WorkspaceRoot) || pathCovers(spec.WorkspaceRoot, root) {
-			return execSpec{}, nil, fmt.Errorf("tools: seatbelt declared root %q overlaps the workspace root %q", root, spec.WorkspaceRoot)
+			return execSpec{}, sandboxGitLayout{}, nil, fmt.Errorf("tools: seatbelt declared root %q overlaps the workspace root %q", root, spec.WorkspaceRoot)
 		}
 	}
 	canonBase, err := filepath.EvalSymlinks(b.tempBase)
 	if err != nil {
-		return execSpec{}, nil, fmt.Errorf("tools: seatbelt temp base: %w", err)
+		return execSpec{}, sandboxGitLayout{}, nil, fmt.Errorf("tools: seatbelt temp base: %w", err)
 	}
 	tempDir, err := os.MkdirTemp(b.tempBase, "go-llm-seatbelt-*")
 	if err != nil {
-		return execSpec{}, nil, fmt.Errorf("tools: seatbelt private temp: %w", err)
+		return execSpec{}, sandboxGitLayout{}, nil, fmt.Errorf("tools: seatbelt private temp: %w", err)
 	}
 	created, err := os.Lstat(tempDir)
 	if err != nil {
 		_ = os.Remove(tempDir)
-		return execSpec{}, nil, fmt.Errorf("tools: seatbelt private temp identity: %w", err)
+		return execSpec{}, sandboxGitLayout{}, nil, fmt.Errorf("tools: seatbelt private temp identity: %w", err)
 	}
 	cleanup := seatbeltTempCleanup(tempDir, created)
-	fail := func(err error) (execSpec, func() error, error) {
-		return execSpec{}, nil, withCleanupNote(err, cleanupNote(cleanup()))
+	var layout sandboxGitLayout // its pin, once taken, closes on every failure
+	fail := func(err error) (execSpec, sandboxGitLayout, func() error, error) {
+		closePin(layout)
+		return execSpec{}, sandboxGitLayout{}, nil, withCleanupNote(err, cleanupNote(cleanup()))
 	}
 	canonTemp, err := filepath.EvalSymlinks(tempDir)
 	if err != nil {
@@ -499,11 +519,27 @@ func (b *seatbeltBackend) prepare(spec execSpec) (execSpec, func() error, error)
 	// finds the git layout whose metadata the profile denies writes to (#721).
 	// It is also the last workspace walk before spawn: a change after it is
 	// the documented same-UID race, still under the profile's any-depth .git
-	// rules.
-	layout, err := b.inspect(spec.WorkspaceRoot)
+	// rules. The execution workspace (spec.WorkspaceRoot, which scratch has
+	// already rewritten) is pinned first, so the post-run check can tell
+	// whether the path still names the directory this walk saw, and the walk
+	// reads through the pin. It takes held, so another job's post-run check
+	// cannot have a directory opened up or half held under it; commands still
+	// run concurrently, since held is released before spawn.
+	pin, err := pinWorkspace(spec.WorkspaceRoot)
+	if err != nil {
+		return fail(fmt.Errorf("tools: pin sandbox workspace: %w", err))
+	}
+	layout.pin = pin
+	if err := b.lockHeld(ctx); err != nil {
+		return fail(err)
+	}
+	walked, err := b.inspect(ctx, newPinRootView(pin, spec.WorkspaceRoot), spec.WorkspaceRoot)
+	b.unlockHeld()
 	if err != nil {
 		return fail(err)
 	}
+	layout = walked
+	layout.pin, layout.root = pin, spec.WorkspaceRoot
 	profile, err := buildSeatbeltProfile(seatbeltPolicy{
 		workspaceRoot:     spec.WorkspaceRoot,
 		tempRoot:          canonTemp,
@@ -523,11 +559,51 @@ func (b *seatbeltBackend) prepare(spec execSpec) (execSpec, func() error, error)
 	if err := seatbeltRejectInheritableFDs(); err != nil {
 		return fail(err)
 	}
+	if err := admissionCheck(ctx, layout); err != nil {
+		return fail(err)
+	}
 	wrapped := spec
 	wrapped.Env = append(sandboxChildEnv(spec.Env, canonTemp), b.toolchain.EffectiveEnv(canonTemp)...)
 	wrapped.Path = b.execPath
 	wrapped.Argv = append([]string{"sandbox-exec", "-p", profile, spec.Path}, spec.Argv[1:]...)
-	return wrapped, cleanup, nil
+	return wrapped, layout, cleanup, nil
+}
+
+// errSeatbeltWorkspaceMoved refuses a command whose workspace path no
+// longer names the directory prepare pinned and walked.
+var errSeatbeltWorkspaceMoved = errors.New("tools: sandbox workspace moved or replaced before spawn")
+
+// admissionCheck refuses a command whose workspace moved or replaced since
+// its pin, or whose admission context has ended.
+func admissionCheck(ctx context.Context, before sandboxGitLayout) error {
+	if !sameWorkspaceRoot(before) {
+		return errSeatbeltWorkspaceMoved
+	}
+	return ctx.Err()
+}
+
+// dispatch is admission's last check, just before the runner or starter is
+// called (after beforeLaunch, a test seam). A refusal closes the pin and
+// cleans the private temp, joining a refused cleanup's note onto the error:
+// nothing spawns and no post-run check runs.
+func (b *seatbeltBackend) dispatch(ctx context.Context, before sandboxGitLayout, cleanup func() error) error {
+	if b.beforeLaunch != nil {
+		b.beforeLaunch()
+	}
+	if err := admissionCheck(ctx, before); err != nil {
+		closePin(before)
+		return withCleanupNote(err, cleanupNote(cleanup()))
+	}
+	return nil
+}
+
+// joinNotes is a private-temp note, when there is one, then the post-run
+// check's notes, one per line: a background job's cleanup note.
+func joinNotes(temp string, held []string) string {
+	if temp != "" {
+		held = append([]string{temp}, held...)
+	}
+	return strings.Join(held, "\n")
 }
 
 // seatbeltSymlinkChain resolves the approved spelling one component at a time
@@ -584,55 +660,116 @@ func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
 // fallback); it is reported as a note. A nonzero exit or a spawn failure
 // also carries seatbeltLoaderNote. Exit code, TimedOut and the error are
 // returned exactly as the delegate produced them.
+//
+// After the runner returns, on every path, the private temp is cleaned and
+// the post-run check runs under its own budget. The notes come in this
+// order: the runner's own, the credential screen's summary (taken once,
+// after the check has screened the names it reports), the loader note, the
+// temp note, then the check's, which alone also reach the operator's sink.
+// An admission refusal spawns nothing and runs no check; its result keeps
+// the refusal's class (TimedOut for an ended deadline). A refused cleanup's
+// note is always on the error, and also in the result's notes for a
+// cancellation or a deadline, whose rendering shows the class, not the error.
 func (b *seatbeltBackend) Run(ctx context.Context, spec execSpec) (execResult, error) {
-	wrapped, cleanup, err := b.prepare(spec)
-	if err != nil {
-		return execResult{}, err
+	wrapped, before, cleanup, err := b.prepareContext(ctx, spec)
+	if err == nil {
+		err = b.dispatch(ctx, before, cleanup)
 	}
+	if err != nil {
+		// Cancellation and deadline results render their class, not the
+		// error, so a refused cleanup's note rides in Notes there; any other
+		// refusal renders the error, which already ends with it.
+		refused := execResult{TimedOut: errors.Is(err, context.DeadlineExceeded)}
+		if refused.TimedOut || errors.Is(err, context.Canceled) {
+			refused.Notes = notesOf(err)
+		}
+		return refused, err
+	}
+	defer closePin(before)
 	res, runErr := b.runner.Run(ctx, wrapped)
-	if (runErr == nil && res.ExitCode != 0) || (runErr != nil && !res.TimedOut && ctx.Err() == nil) {
+	loader := (runErr == nil && res.ExitCode != 0) || (runErr != nil && !res.TimedOut && ctx.Err() == nil)
+	temp := cleanupNote(cleanup())
+	held := b.holdNewGit(before, spec.Screen)
+	if spec.Screen != nil {
+		res.Notes = append(res.Notes, spec.Screen.notes()...)
+	}
+	if loader {
 		res.Notes = append(res.Notes, seatbeltLoaderNote)
 	}
-	if n := cleanupNote(cleanup()); n != "" {
-		res.Notes = append(res.Notes, n)
+	if temp != "" {
+		res.Notes = append(res.Notes, temp)
 	}
+	res.Notes = append(res.Notes, spec.reportSandboxNotes(held)...)
 	return res, runErr
 }
 
 // seatbeltProcess decorates the delegate background process with the guarded
-// private-temp cleanup, run exactly once after the underlying Wait. PID and
-// Kill delegate unchanged via embedding; the manager's group-termination and
-// reap semantics are untouched. A cleanup failure never rewrites the
-// process's exit code, managerKilled flag, or error taxonomy; it is reported
-// through cleanupNote.
+// private-temp cleanup and the post-run check, run exactly once, in that
+// order, after the underlying Wait. PID and Kill delegate unchanged via
+// embedding; the manager's group-termination and reap semantics are
+// untouched. Neither rewrites the process's exit code, managerKilled flag, or
+// error taxonomy; their notes are reported through cleanupNote.
 type seatbeltProcess struct {
 	backgroundProcess
 	cleanup func() error
-	note    string // set by Wait; read only after Wait returns
+	check   func() []string // the post-run check; nil for none
+	once    sync.Once
+	note    string // set by the first Wait; read only after Wait returns
 }
 
+// Wait waits for the process, then, on the first call only, cleans the
+// private temp and runs the check, and drops both closures (and the
+// before-walk's snapshot the check holds) before the manager publishes the
+// reap. A second Wait keeps the first one's note.
 func (p *seatbeltProcess) Wait() (int, bool, error) {
 	code, managerKilled, err := p.backgroundProcess.Wait()
-	p.note = cleanupNote(p.cleanup())
+	p.once.Do(func() {
+		temp := cleanupNote(p.cleanup())
+		var held []string
+		if p.check != nil {
+			held = p.check()
+		}
+		p.note = joinNotes(temp, held)
+		p.cleanup, p.check = nil, nil
+	})
 	return code, managerKilled, err
 }
 
-// cleanupNote implements cleanupReporter: the note for a refused or failed
-// private-temp cleanup, or "".
+// cleanupNote implements cleanupReporter: the private-temp cleanup's note,
+// then the post-run check's notes, one per line, or "".
 func (p *seatbeltProcess) cleanupNote() string { return p.note }
 
 // Start launches one background command under its per-invocation profile
-// through the same preparation as Run. Spawn failure cleans the private temp
-// and joins a refused cleanup's note onto the starter's error; after
-// publication the returned process owns cleanup at Wait/reap time.
+// through the same preparation as Run.
 func (b *seatbeltBackend) Start(spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
-	wrapped, cleanup, err := b.prepare(spec)
+	return b.StartContext(context.Background(), spec, stdout, stderr)
+}
+
+// StartContext is Start under ctx, the start's admission context: while the
+// start waits for another job's post-run check or walks the workspace, and
+// just before it spawns, an ended ctx ends it with ctx's error, so a start
+// canceled while queued never launches; such a refusal only cleans up. Once
+// spawned, the job has its own lifetime, and the returned process owns the
+// cleanup and the check at Wait/reap time. When the starter fails, the
+// child may have run already (unixStarter.Start kills and reaps it when it
+// cannot observe its exit), so the temp is cleaned and the check runs then,
+// and their notes join the starter's error.
+func (b *seatbeltBackend) StartContext(ctx context.Context, spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
+	wrapped, before, cleanup, err := b.prepareContext(ctx, spec)
+	if err == nil {
+		err = b.dispatch(ctx, before, cleanup)
+	}
 	if err != nil {
 		return nil, err
 	}
+	check := func() []string {
+		defer closePin(before)
+		return spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
+	}
 	proc, err := b.starter.Start(wrapped, stdout, stderr)
 	if err != nil {
-		return nil, withCleanupNote(err, cleanupNote(cleanup()))
+		temp := cleanupNote(cleanup())
+		return nil, withCleanupNote(err, joinNotes(temp, check()))
 	}
-	return &seatbeltProcess{backgroundProcess: proc, cleanup: cleanup}, nil
+	return &seatbeltProcess{backgroundProcess: proc, cleanup: cleanup, check: check}, nil
 }
