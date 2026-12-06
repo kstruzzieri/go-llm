@@ -2526,7 +2526,7 @@ func TestSealLinesKeepStructure(t *testing.T) {
 		_, err := runOnce(t.Context(), &out, nil, sess, "write big", &stubAnswerSource{line: "y", ok: true})
 		assertNoHostile(t, out.String())
 		if got, want := outcomeLines(out.String()), []string{
-			"checkpoint: the checkpoint prior-content quota is full, so the write was refused",
+			"checkpoint: the write's prior content does not fit the checkpoint prior-content quota, so it was refused",
 			"canceled",
 		}; !slices.Equal(got, want) {
 			t.Errorf("lines = %q, want %q\nout:\n%s", got, want, out.String())
