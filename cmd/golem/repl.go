@@ -451,7 +451,65 @@ func (sess *replSession) sandboxNoticeContext(ctx context.Context) context.Conte
 // span that looks like a credential, in the original spelling or the cleaned
 // one, is redacted, so a name the command chose cannot carry a secret to the
 // terminal. The model's copy is untouched.
-func sandboxNoteText(note string) string { return screenedField(note) }
+func sandboxNoteText(note string) string { return screenedField(screenQuotedNames(note)) }
+
+// screenQuotedNames redacts credential spans inside the Go-quoted names a
+// tools note carries: the tools package quotes a name holding whitespace, a
+// quote, a backslash or a non-graphic rune, so a tab or escape before a token
+// arrives as a backslash sequence whose letter joins the token and hides it
+// from any scan of the note's bytes (#917 K9). Each quoted name is read back
+// and scanned. A name with no finding keeps its bytes; one with a finding is
+// quoted again with the span redacted. A name cut short has no closing quote:
+// it reads to the end of the note and is quoted again without one.
+func screenQuotedNames(note string) string {
+	var b strings.Builder
+	for {
+		i := strings.IndexByte(note, '"')
+		if i < 0 {
+			b.WriteString(note)
+			return b.String()
+		}
+		b.WriteString(note[:i])
+		name, n, closed := readQuoted(note[i+1:])
+		span := note[i : i+1+n]
+		if redacted := indexDiagnostic(name); redacted != name {
+			span = strconv.QuoteToGraphic(redacted)
+			if !closed {
+				span = span[:len(span)-1]
+			}
+		}
+		b.WriteString(span)
+		note = note[i+1+n:]
+	}
+}
+
+// readQuoted reads a Go-quoted string's body from s through its closing
+// quote, or to the end of s: n is the bytes read, closed whether a quote ended
+// it. A backslash sequence that does not decode (a cut can split one) reads as
+// a space in value, so its letters cannot join a token beside it.
+func readQuoted(s string) (value string, n int, closed bool) {
+	var b []byte
+	rest := s
+	for rest != "" {
+		if rest[0] == '"' {
+			return string(b), len(s) - len(rest) + 1, true
+		}
+		r, multibyte, tail, err := strconv.UnquoteChar(rest, '"')
+		switch {
+		case err != nil:
+			b, tail = append(b, ' '), rest[1:]
+			if rest[0] == '\\' && len(rest) > 1 {
+				tail = rest[2:]
+			}
+		case r < utf8.RuneSelf || !multibyte:
+			b = append(b, byte(r))
+		default:
+			b = utf8.AppendRune(b, r)
+		}
+		rest = tail
+	}
+	return string(b), len(s), false
+}
 
 // turnLine is one of the lines a turn prints for a failure (#917): golem's
 // lead, then the failure view, or fallback, which names what failed there,

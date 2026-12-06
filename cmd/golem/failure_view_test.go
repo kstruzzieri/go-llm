@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -1059,6 +1060,46 @@ func TestScreenedFieldBothSpellings(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The tools package quotes a name holding whitespace, a quote, a backslash or
+// a non-graphic rune (strconv.QuoteToGraphic), so the note golem receives
+// spells a tab before a token as backslash-t, gluing the "t" to it. The
+// operator's copy reads each quoted name back: a credential in it is redacted
+// inside the quotes, a clean name keeps its bytes, and a name cut short or
+// holding a spelling that does not decode is still screened (#917 K9).
+func TestSandboxNoteQuotedNames(t *testing.T) {
+	secret := secretTestValue()
+	const lead, tail = "held back new git metadata: ", " (rename it back to restore)"
+	const cutTail = "…[cut] (its name now ends in .golem-held-1a2b; rename it back to restore)"
+	for _, tc := range []struct{ name, note, want string }{
+		{"tab", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b"` + tail,
+			lead + `"a\t[REDACTED_SECRET]/.git" → "a\t[REDACTED_SECRET]/.git.golem-held-1a2b"` + tail},
+		{"newline", lead + `"a\n` + secret + `/.git"`, lead + `"a\n[REDACTED_SECRET]/.git"`},
+		{"escape", lead + `"a\x1b` + secret + `/.git"`, lead + `"a\x1b[REDACTED_SECRET]/.git"`},
+		{"quote", lead + `"a\"` + secret + `/.git"`, lead + `"a\"[REDACTED_SECRET]/.git"`},
+		{"backslash", lead + `"a\\` + secret + `/.git"`, lead + `"a\\[REDACTED_SECRET]/.git"`},
+		{"clean name keeps its bytes", lead + `"a\tb/.git" → "a\tb/.git.golem-held-1a2b"` + tail,
+			lead + `"a\tb/.git" → "a\tb/.git.golem-held-1a2b"` + tail},
+		{"cut name", "held back new git metadata at " + `"a\t` + secret + `/` + strings.Repeat("x", 20) + cutTail,
+			"held back new git metadata at " + `"a\t[REDACTED_SECRET]/` + strings.Repeat("x", 20) + cutTail},
+		{"cut inside an escape", "held back new git metadata at " + `"a\t` + secret + `/x\x1` + cutTail,
+			"held back new git metadata at " + `"a\t[REDACTED_SECRET]/x 1` + cutTail},
+		{"clean cut name keeps its bytes", "held back new git metadata at " + `"a\tb/x\x1` + cutTail,
+			"held back new git metadata at " + `"a\tb/x\x1` + cutTail},
+		{"spelling that does not decode", lead + `"a\q` + secret + `/.git"`, lead + `"a [REDACTED_SECRET]/.git"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sandboxNoteText(tc.note)
+			if got != tc.want || strings.Contains(got, secret[3:]) {
+				t.Errorf("sandboxNoteText(%q)\n = %q\nwant %q", tc.note, got, tc.want)
+			}
+		})
+	}
+	// The tools package's spelling of a name is strconv.QuoteToGraphic's.
+	if q := strconv.QuoteToGraphic("a\t" + secret); q != `"a\t`+secret+`"` {
+		t.Fatalf("QuoteToGraphic spelling = %q", q)
 	}
 }
 
