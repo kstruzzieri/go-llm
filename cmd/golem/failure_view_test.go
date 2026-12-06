@@ -1122,18 +1122,30 @@ func TestScreenedFieldBothSpellings(t *testing.T) {
 // a non-graphic rune (strconv.QuoteToGraphic), so the note golem receives
 // spells a tab before a token as backslash-t, gluing the "t" to it. A note
 // with a finding in its bytes, a quoted name's spelling or a name read back
-// has every quoted name withheld whole; a clean note keeps its bytes, and a
-// name cut short or holding a spelling that does not decode is still
-// screened (#917 K9).
+// has every quoted name withheld whole, a held name keeping golem's own
+// suffix; a clean note keeps its bytes, and a name cut short or holding a
+// spelling that does not decode is still screened (#917 K9).
 func TestSandboxNoteQuotedNames(t *testing.T) {
 	secret := secretTestValue()
 	const lead, tail = "held back new git metadata: ", " (rename it back to restore)"
-	const cutTail = "…[cut] (its name now ends in .golem-held-1a2b; rename it back to restore)"
+	const cutTail = "…[cut] (its name now ends in .golem-held-1a2b3c4d; rename it back to restore)"
 	// A synthetic assignment value whose spelling carries an escaped tab.
 	const crossHead, crossRest = "Ab3dEf7GhIjKl9MnOpQrS", "Tu8VwXyZ1a2B3c4D5e"
 	const crossTab = crossHead + `\t` + crossRest
 	for _, tc := range []struct{ name, note, want string }{
-		{"tab", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b"` + tail,
+		// The held name keeps golem's suffix, the handle for finding it.
+		{"tab", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b3c4d"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d"` + tail},
+		{"held name with a collision number", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b3c4d-2"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d-2"` + tail},
+		// Inside a folder an earlier run held, only the name's own last
+		// suffix is golem's handle for this rename.
+		{"held name inside a held folder", lead + `"a\t` + secret + `.golem-held-aaaaaaaa/.git" → "a\t` + secret + `.golem-held-aaaaaaaa/.git.golem-held-1a2b3c4d"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d"` + tail},
+		// A tail that only looks like golem's suffix is the command's text.
+		{"look-alike suffix", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-` + secret + `"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
+		{"look-alike suffix, not hex", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b3c4g"` + tail,
 			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
 		{"newline", lead + `"a\n` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
 		{"escape", lead + `"a\x1b` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
@@ -1145,8 +1157,8 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 		{"value across an escape", lead + `"a/token=` + crossTab + `/.git"` + tail, lead + `"[REDACTED_SECRET]"` + tail},
 		{"cut name whose spelling holds a finding", "held back new git metadata at " + `"a\"` + secret + `/` + strings.Repeat("x", 20) + cutTail,
 			"held back new git metadata at " + `"[REDACTED_SECRET]` + cutTail},
-		{"clean name keeps its bytes", lead + `"a\tb/.git" → "a\tb/.git.golem-held-1a2b"` + tail,
-			lead + `"a\tb/.git" → "a\tb/.git.golem-held-1a2b"` + tail},
+		{"clean name keeps its bytes", lead + `"a\tb/.git" → "a\tb/.git.golem-held-1a2b3c4d"` + tail,
+			lead + `"a\tb/.git" → "a\tb/.git.golem-held-1a2b3c4d"` + tail},
 		{"cut name", "held back new git metadata at " + `"a\t` + secret + `/` + strings.Repeat("x", 20) + cutTail,
 			"held back new git metadata at " + `"[REDACTED_SECRET]` + cutTail},
 		{"cut inside an escape", "held back new git metadata at " + `"a\t` + secret + `/x\x1` + cutTail,
@@ -1159,12 +1171,12 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 		{"spelling that does not decode", lead + `"a\q` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
 		// A quoted value that opens in the first name and closes in the
 		// second, whose own finding alone would withhold only that name.
-		{"value across both names", lead + `"a token='` + crossHead + `/.git" → "` + crossRest + `' ` + secret + `/.git.golem-held-1a2b"` + tail,
-			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
+		{"value across both names", lead + `"a token='` + crossHead + `/.git" → "` + crossRest + `' ` + secret + `/.git.golem-held-1a2b3c4d"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d"` + tail},
 		// Only the whole note's scan sees that value: neither name holds a
 		// finding of its own.
-		{"value across both clean names", lead + `"a token='` + crossHead + `/.git" → "` + crossRest + `' x/.git.golem-held-1a2b"` + tail,
-			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
+		{"value across both clean names", lead + `"a token='` + crossHead + `/.git" → "` + crossRest + `' x/.git.golem-held-1a2b3c4d"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d"` + tail},
 		// Only the spelling's scan sees it: in the note the opening quote
 		// makes the key look quoted, and read back the tab leaves a value
 		// too short to be one.

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -463,13 +464,17 @@ func sandboxNoteText(note string) string { return screenedField(screenQuotedName
 // in the name read back; a finding can run across an escape or from one name
 // into the next, so no part of a quoted name is kept then. A suspect note's
 // names each become one placeholder; a note with no finding keeps its bytes.
-// A name cut short has no closing quote: it reads to the end of the note, and
-// its cut marker and the note after it are kept. Bare names hold no escape,
-// so screenedField's two scans see them whole.
+// A withheld name that ends in golem's held suffix keeps it after the
+// placeholder: those bytes are golem's own (heldSuffix), and they are the
+// operator's only handle for finding what was set aside. A name cut short has
+// no closing quote: it reads to the end of the note, and its cut marker and
+// the note after it are kept, with no suffix. Bare names hold no escape, so
+// screenedField's two scans see them whole.
 func screenQuotedNames(note string) string {
 	type quoted struct {
 		start, end int    // the span, opening quote through closing quote
 		spelling   string // the bytes between the quotes
+		value      string // the name read back
 		closed     bool
 	}
 	var names []quoted
@@ -481,7 +486,7 @@ func screenQuotedNames(note string) string {
 		}
 		q := quoted{start: i + j}
 		value, n, closed := readQuoted(note[q.start+1:])
-		q.end, q.closed = q.start+1+n, closed
+		q.end, q.value, q.closed = q.start+1+n, value, closed
 		q.spelling = strings.TrimSuffix(note[q.start+1:q.end], `"`)
 		if !closed {
 			q.spelling = note[q.start+1 : q.end]
@@ -499,7 +504,7 @@ func screenQuotedNames(note string) string {
 		b.WriteString(note[last:q.start])
 		b.WriteString(`"` + withheldName)
 		if q.closed {
-			b.WriteByte('"')
+			b.WriteString(heldSuffix.FindString(q.value) + `"`)
 		} else if k := strings.LastIndex(q.spelling, sandboxNoteCut); k >= 0 {
 			// The note after the last cut marker is the tools package's own
 			// words: no closing quote came after it.
@@ -517,6 +522,11 @@ const (
 	withheldName   = "[REDACTED_SECRET]"
 	sandboxNoteCut = "…[cut]"
 )
+
+// heldSuffix is what the tools package's renameAside appends to a name it
+// sets aside: ".golem-held-", the run's 8 lowercase hex digits, and a
+// collision number from the second try on.
+var heldSuffix = regexp.MustCompile(`\.golem-held-[0-9a-f]{8}(-[1-9][0-9]{0,2})?$`)
 
 // readQuoted reads a Go-quoted string's body from s through its closing
 // quote, or to the end of s: n is the bytes read, closed whether a quote ended

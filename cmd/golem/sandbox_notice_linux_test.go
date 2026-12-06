@@ -65,7 +65,8 @@ func TestBwrapREPLShowsRecoveryWithoutModelRelay(t *testing.T) {
 // package's bytes. The tools package quotes a name holding whitespace or a
 // non-graphic rune (strconv.QuoteToGraphic), so a tab, newline or escape
 // before the credential reaches golem as a backslash sequence whose letter
-// joins it; the operator's copy then withholds both quoted names whole.
+// joins it; the operator's copy then withholds both quoted names, the held
+// one keeping golem's suffix.
 func TestSandboxNoteNames(t *testing.T) {
 	secret := secretTestValue()
 	for _, tc := range []struct {
@@ -120,8 +121,10 @@ func TestSandboxNoteNames(t *testing.T) {
 			}
 			shownFrom, shownHeld := tc.shown+"/.git", tc.shown+"/"+held
 			if tc.quoted {
-				// A quoted name in a suspect note is withheld whole.
-				shownFrom, shownHeld = tc.shown, tc.shown
+				// A quoted name in a suspect note is withheld whole; the held
+				// one keeps the real suffix renameAside gave it.
+				shownFrom = tc.shown
+				shownHeld = strings.TrimSuffix(tc.shown, `"`) + strings.TrimPrefix(held, ".git") + `"`
 			}
 			want := "note: held back new git metadata: " + shownFrom + " → " + shownHeld + " (rename it back to restore)"
 			if len(notices) != 1 || notices[0] != want {
