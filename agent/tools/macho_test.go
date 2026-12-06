@@ -5,8 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"reflect"
+	"os"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -196,6 +197,42 @@ func readBytes(b []byte, arch machoArch, budget int64) (machoLoads, error) {
 	return readMachOLoads(bytes.NewReader(b), int64(len(b)), arch, &budget)
 }
 
+// sameStrings compares two string lists, reporting only the field, the
+// counts and the first differing index (never the strings themselves).
+func sameStrings(t *testing.T, field string, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Errorf("%s: %d entries, want %d", field, len(got), len(want))
+		return
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("%s[%d] differs", field, i)
+			return
+		}
+	}
+}
+
+// checkLoads compares two results field by field without printing names.
+func checkLoads(t *testing.T, label string, got, want machoLoads) {
+	t.Helper()
+	if got.fileType != want.fileType {
+		t.Errorf("%s: fileType %d, want %d", label, got.fileType, want.fileType)
+	}
+	if got.idDylibs != want.idDylibs {
+		t.Errorf("%s: idDylibs %d, want %d", label, got.idDylibs, want.idDylibs)
+	}
+	if got.dyldEnvironment != want.dyldEnvironment {
+		t.Errorf("%s: dyldEnvironment %v, want %v", label, got.dyldEnvironment, want.dyldEnvironment)
+	}
+	sameStrings(t, label+" libraries", got.libraries, want.libraries)
+	sameStrings(t, label+" rpaths", got.rpaths, want.rpaths)
+}
+
+func isZeroLoads(m machoLoads) bool {
+	return m.fileType == 0 && len(m.libraries) == 0 && len(m.rpaths) == 0 && m.idDylibs == 0 && !m.dyldEnvironment
+}
+
 func TestSeatbeltMachOThin(t *testing.T) {
 	b := machoFixture(t, machoSpec{slices: []machoSlice{{
 		cpu: tARM64.cpu, fileType: machoFileDylib, loads: fourLoads(false),
@@ -205,9 +242,11 @@ func TestSeatbeltMachOThin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := machoLoads{fileType: 6, libraries: fourNames, rpaths: []string{"/r/one", "@loader_path/two"}, idDylibs: 1}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %+v, want %+v", got, want)
+	checkLoads(t, "thin", got, machoLoads{fileType: 6, libraries: fourNames, rpaths: []string{"/r/one", "@loader_path/two"}, idDylibs: 1})
+	// Capability bits on a thin image's subtype still count as plain.
+	binary.LittleEndian.PutUint32(b[8:], 0x80000000)
+	if _, err := readBytes(b, tARM64, 1<<20); err != nil {
+		t.Fatalf("thin with capability bits: %v", err)
 	}
 }
 
@@ -219,9 +258,7 @@ func TestSeatbeltMachODylibUseCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got.libraries, fourNames) {
-		t.Fatalf("libraries = %v, want %v", got.libraries, fourNames)
-	}
+	sameStrings(t, "use-command libraries", got.libraries, fourNames)
 	// A 28-byte command cut off before its name: marker present, command 24 bytes.
 	cmd := make([]byte, 24)
 	binary.LittleEndian.PutUint32(cmd[0:], tLCLoadDylib)
@@ -229,8 +266,9 @@ func TestSeatbeltMachODylibUseCommand(t *testing.T) {
 	binary.LittleEndian.PutUint32(cmd[8:], 28)
 	binary.LittleEndian.PutUint32(cmd[12:], tUseMarker)
 	trunc := machoThinRaw(binary.LittleEndian, tARM64.cpu, 0, machoFileDylib, 1, cmd)
-	if got, err := readBytes(trunc, tARM64, 1<<20); err == nil || !reflect.DeepEqual(got, machoLoads{}) {
-		t.Fatalf("truncated use command: got %+v, err %v", got, err)
+	got, err = readBytes(trunc, tARM64, 1<<20)
+	if err == nil || !strings.Contains(err.Error(), "name offset past command") || !isZeroLoads(got) {
+		t.Fatalf("truncated use command: err %v, zero result %v", err, isZeroLoads(got))
 	}
 }
 
@@ -240,36 +278,36 @@ func TestSeatbeltMachOFatChoosesPlainSlice(t *testing.T) {
 		{cpu: tARM64.cpu, subtype: 2, fileType: machoFileDylib, idName: "/id", loads: []machoLoad{{cmd: tLCLoadDylib, name: "/e/l.dylib"}}, rpaths: []string{"/e"}},
 		{cpu: tARM64.cpu, subtype: 0, fileType: machoFileDylib, idName: "/id", loads: []machoLoad{{cmd: tLCLoadDylib, name: "/arm/l.dylib"}}, rpaths: []string{"/arm"}},
 	}
+	want := machoLoads{fileType: machoFileDylib, libraries: []string{"/arm/l.dylib"}, rpaths: []string{"/arm"}, idDylibs: 1}
 	for _, fat64 := range []bool{false, true} {
 		b := machoFixture(t, machoSpec{fat: !fat64, fat64: fat64, slices: slices})
 		got, err := readBytes(b, tARM64, 1<<20)
 		if err != nil {
 			t.Fatalf("fat64=%v: %v", fat64, err)
 		}
-		if !reflect.DeepEqual(got.libraries, []string{"/arm/l.dylib"}) || !reflect.DeepEqual(got.rpaths, []string{"/arm"}) {
-			t.Fatalf("fat64=%v: got %+v", fat64, got)
-		}
+		checkLoads(t, "fat", got, want)
 	}
 	// Capability bits on the subtype still count as plain.
 	capSlices := []machoSlice{slices[1], slices[2]}
 	capSlices[1].subtype = 0x80000000
 	capSlices[1].innerSubtype = 0x80000000
-	b := machoFixture(t, machoSpec{fat: true, slices: capSlices})
-	got, err := readBytes(b, tARM64, 1<<20)
-	if err != nil || !reflect.DeepEqual(got.libraries, []string{"/arm/l.dylib"}) {
-		t.Fatalf("capability bits: got %+v, err %v", got, err)
+	got, err := readBytes(machoFixture(t, machoSpec{fat: true, slices: capSlices}), tARM64, 1<<20)
+	if err != nil {
+		t.Fatalf("capability bits: %v", err)
 	}
+	checkLoads(t, "capability bits", got, want)
 	// The x86_64 reader picks its own slice.
-	b = machoFixture(t, machoSpec{fat: true, slices: slices})
-	got, err = readBytes(b, tX8664, 1<<20)
-	if err != nil || !reflect.DeepEqual(got.libraries, []string{"/x86/l.dylib"}) {
-		t.Fatalf("x86_64: got %+v, err %v", got, err)
+	got, err = readBytes(machoFixture(t, machoSpec{fat: true, slices: slices}), tX8664, 1<<20)
+	if err != nil {
+		t.Fatalf("x86_64: %v", err)
 	}
+	checkLoads(t, "x86_64", got, machoLoads{fileType: machoFileDylib, libraries: []string{"/x86/l.dylib"}, idDylibs: 1})
 }
 
 func TestSeatbeltMachORejects(t *testing.T) {
-	le := binary.LittleEndian
+	le, be := binary.LittleEndian, binary.BigEndian
 	armDylib := machoSlice{cpu: tARM64.cpu, fileType: machoFileDylib, idName: "/id", loads: []machoLoad{{cmd: tLCLoadDylib, name: "/l"}}}
+	x86Dylib := machoSlice{cpu: tX8664.cpu, subtype: 3, fileType: machoFileDylib, idName: "/id"}
 	thin := func() []byte { return machoFixture(t, machoSpec{slices: []machoSlice{armDylib}}) }
 	fat := func(fat64 bool, s ...machoSlice) []byte {
 		return machoFixture(t, machoSpec{fat: !fat64, fat64: fat64, slices: s})
@@ -286,96 +324,92 @@ func TestSeatbeltMachORejects(t *testing.T) {
 		copy(b[strAt:], s)
 		return b
 	}
-	patch := func(b []byte, off int, v uint32) []byte { le.PutUint32(b[off:], v); return b }
-	be := binary.BigEndian
+	patchLE := func(b []byte, off int, v uint32) []byte { le.PutUint32(b[off:], v); return b }
+	patchBE := func(b []byte, off int, v uint32) []byte { be.PutUint32(b[off:], v); return b }
+	// Field offsets of 32-bit fat entry i: cpu 0, subtype 4, offset 8, size 12, align 16.
+	ent := func(i, field int) int { return 8 + 20*i + field }
 
-	// ncmds / sizeofcmds rows: the reader must reject from the header alone.
-	ncmdsTooMany := patch(thin(), 16, 1000)
-	// One generic command filling a 1 MiB + 8 area: whole in the file, valid but for the cap.
-	capped := raw(1, rawCmd(1<<20+8, []uint32{0x2, 1<<20 + 8}, 0, ""))
-	pastEnd := patch(thin(), 20, uint32(len(thin())))
-	// fat rows
-	f1 := fat(false, armDylib)
-	f1Misaligned := func() []byte { b := fat(false, armDylib); be.PutUint32(b[8+16:], 6); return b }()
-	f1AlignHuge := func() []byte { b := fat(false, armDylib); be.PutUint32(b[8+16:], 16); return b }()
-	f1TableEnd := func() []byte { b := fat(false, armDylib); be.PutUint32(b[4:], 30); return b }()
-	overlap := func() []byte {
-		b := fat(false, armDylib, machoSlice{cpu: tX8664.cpu, subtype: 3, fileType: machoFileDylib, idName: "/id"})
-		copy(b[8+20+8:8+20+12], b[8+8:8+12]) // second offset = first offset
+	// Two entries, the second unselected for arm64 and invalid in one predicate each.
+	twoFat := func() []byte { return fat(false, armDylib, x86Dylib) }
+	insideTable := patchBE(patchBE(twoFat(), ent(1, 8), 8), ent(1, 12), 32)
+	unselOverflow := func() []byte {
+		b := fat(true, armDylib, x86Dylib)
+		be.PutUint64(b[8+32+8:], 0xFFFFFFFFFFFFFFF0)
+		be.PutUint64(b[8+32+16:], 0x20)
 		return b
 	}()
+	unselTooSmall := patchBE(twoFat(), ent(1, 12), 8)
+	overlap := func() []byte { b := twoFat(); copy(b[ent(1, 8):ent(1, 12)], b[ent(0, 8):ent(0, 12)]); return b }()
+	// Over-alignment with an offset aligned to 65536, so only the align field is wrong.
+	alignHuge := func() []byte {
+		b := fat(false, armDylib)
+		off := int(be.Uint32(b[ent(0, 8):]))
+		nb := make([]byte, 65536+len(b)-off)
+		copy(nb, b[:off])
+		copy(nb[65536:], b[off:])
+		patchBE(nb, ent(0, 8), 65536)
+		return patchBE(nb, ent(0, 16), 16)
+	}()
+	// A valid fat image embedded as the selected slice.
 	nested := func() []byte {
 		b := fat(false, armDylib)
-		off := int(be.Uint32(b[8+8:]))
-		be.PutUint32(b[off:], 0xcafebabe)
-		return b
+		off := int(be.Uint32(b[ent(0, 8):]))
+		inner := fat(false, armDylib)
+		nb := append(append([]byte{}, b[:off]...), inner...)
+		return patchBE(nb, ent(0, 12), uint32(len(inner)))
 	}()
-	overflow64 := func() []byte {
-		b := fat(true, armDylib)
-		be.PutUint64(b[8+8:], 0xFFFFFFFFFFFFFFF0)
-		be.PutUint64(b[8+16:], 0x20)
-		return b
-	}()
-	many := make([]machoSlice, 33)
-	for i := range many {
-		many[i] = armDylib
-		if i > 0 {
-			many[i].cpu = tX8664.cpu
-			many[i].subtype = 3
-		}
-	}
-	feedface := thin()
-	le.PutUint32(feedface[0:], 0xfeedface)
-	badMagic := thin()
-	le.PutUint32(badMagic[0:], 0)
-
+	zeroCPU := machoFixture(t, machoSpec{slices: []machoSlice{{fileType: machoFileDylib}}})
+	feedface := patchLE(thin(), 0, 0xfeedface)
+	badMagic := patchLE(thin(), 0, 0)
+	f1 := fat(false, armDylib)
 	dylibCmd := func(cs int, nameoff uint32, marker uint32, name string) []byte {
 		return rawCmd(cs, []uint32{tLCLoadDylib, uint32(cs), nameoff, marker}, int(nameoff), name)
 	}
 	rows := []struct {
-		name  string
-		file  []byte
-		arch  machoArch
-		limit int64 // > 0: reads past it fail
+		name, want string
+		file       []byte
+		arch       machoArch
+		limit      int64 // > 0: reads past it fail
 	}{
-		{"empty", nil, tARM64, 0},
-		{"bad magic", badMagic, tARM64, 0},
-		{"32-bit", feedface, tARM64, 0},
-		{"big-endian thin", machoFixture(t, machoSpec{bigEndian: true, slices: []machoSlice{armDylib}}), tARM64, 0},
-		{"thin foreign cpu", thin(), tX8664, 0},
-		{"thin arm64e", machoFixture(t, machoSpec{slices: []machoSlice{{cpu: tARM64.cpu, subtype: 2, fileType: machoFileDylib}}}), tARM64, 0},
-		{"arm64e-only fat", fat(false, machoSlice{cpu: tARM64.cpu, subtype: 2, fileType: machoFileDylib}), tARM64, 0},
-		{"foreign-only fat", fat(false, machoSlice{cpu: tX8664.cpu, subtype: 3, fileType: machoFileDylib}), tARM64, 0},
-		{"zero arch", thin(), machoArch{}, 0},
-		{"sizeofcmds over 1 MiB", capped, tARM64, 32},
-		{"sizeofcmds past end", pastEnd, tARM64, 32},
-		{"ncmds over sizeofcmds/8", ncmdsTooMany, tARM64, 32},
-		{"cmdsize not multiple of 8", raw(1, dylibCmd(28, 24, 2, "a")), tARM64, 0},
-		{"dylib cmdsize below 24", raw(1, rawCmd(16, []uint32{tLCLoadDylib, 16}, 0, "")), tARM64, 0},
-		{"rpath cmdsize below 12", raw(1, rawCmd(8, []uint32{tLCRpath, 8}, 0, "")), tARM64, 0},
-		{"generic cmdsize below 8", raw(1, rawCmd(8, []uint32{0x2, 4}, 0, "")), tARM64, 0},
-		{"cmdsize overruns sizeofcmds", raw(1, rawCmd(32, []uint32{0x2, 64}, 0, "")), tARM64, 0},
-		{"commands leave trailing bytes", raw(1, rawCmd(16, []uint32{0x2, 8}, 0, "")), tARM64, 0},
-		{"fewer commands than ncmds", raw(2, rawCmd(16, []uint32{0x2, 16}, 0, "")), tARM64, 0},
-		{"dylib name offset below 24", raw(1, dylibCmd(32, 20, 2, "a")), tARM64, 0},
-		{"use-command name offset below 28", raw(1, dylibCmd(40, 24, tUseMarker, "a")), tARM64, 0},
-		{"dylib name offset at cmdsize", raw(1, dylibCmd(32, 32, 2, "")), tARM64, 0},
-		{"dylib name without NUL", raw(1, dylibCmd(32, 24, 2, "AAAAAAAA")), tARM64, 0},
-		{"rpath offset below 12", raw(1, rawCmd(16, []uint32{tLCRpath, 16, 8}, 12, "a")), tARM64, 0},
-		{"rpath without NUL", raw(1, rawCmd(16, []uint32{tLCRpath, 16, 12}, 12, "AAAA")), tARM64, 0},
-		{"more than 32 arches", fat(false, many...), tARM64, 0},
-		{"fat table past end", f1TableEnd, tARM64, 0},
-		{"slice past end", f1[:len(f1)-1], tARM64, 0},
-		{"slices overlap", overlap, tARM64, 0},
-		{"slice misaligned", f1Misaligned, tARM64, 0},
-		{"align over 15", f1AlignHuge, tARM64, 0},
-		{"nested fat", nested, tARM64, 0},
-		{"inner cpu differs", fat(false, machoSlice{cpu: tARM64.cpu, fileType: machoFileDylib, innerCPU: tX8664.cpu}), tARM64, 0},
-		{"inner subtype differs", fat(false, machoSlice{cpu: tARM64.cpu, fileType: machoFileDylib, innerSubtype: 2}), tARM64, 0},
-		{"fat64 offset+size overflows", overflow64, tARM64, 0},
+		{"empty", "short file", nil, tARM64, 0},
+		{"bad magic", "not a 64-bit", badMagic, tARM64, 0},
+		{"32-bit", "not a 64-bit", feedface, tARM64, 0},
+		{"big-endian thin", "not a 64-bit", machoFixture(t, machoSpec{bigEndian: true, slices: []machoSlice{armDylib}}), tARM64, 0},
+		{"thin foreign cpu", "image CPU", thin(), tX8664, 0},
+		{"thin arm64e", "image CPU", machoFixture(t, machoSpec{slices: []machoSlice{{cpu: tARM64.cpu, subtype: 2, fileType: machoFileDylib}}}), tARM64, 0},
+		{"arm64e-only fat", "no slice for this CPU", fat(false, machoSlice{cpu: tARM64.cpu, subtype: 2, fileType: machoFileDylib}), tARM64, 0},
+		{"foreign-only fat", "no slice for this CPU", fat(false, machoSlice{cpu: tX8664.cpu, subtype: 3, fileType: machoFileDylib}), tARM64, 0},
+		{"zero arch on a zero-CPU image", "no architecture", zeroCPU, machoArch{}, 0},
+		{"sizeofcmds past end", "load commands past end", patchLE(thin(), 20, uint32(len(thin()))), tARM64, 32},
+		{"ncmds over sizeofcmds/8", "too many load commands", patchLE(thin(), 16, 1000), tARM64, 32},
+		{"cmdsize not multiple of 8", "not 8-aligned", raw(1, dylibCmd(28, 24, 2, "a")), tARM64, 0},
+		{"dylib cmdsize below 24", "dylib command too small", raw(1, rawCmd(16, []uint32{tLCLoadDylib, 16}, 0, "")), tARM64, 0},
+		{"rpath cmdsize below 12", "rpath command too small", raw(1, rawCmd(8, []uint32{tLCRpath, 8}, 0, "")), tARM64, 0},
+		{"generic cmdsize below 8", "load command too small", raw(1, rawCmd(8, []uint32{0x2, 0}, 0, "")), tARM64, 0},
+		{"cmdsize overruns sizeofcmds", "overruns its area", raw(1, rawCmd(32, []uint32{0x2, 64}, 0, "")), tARM64, 0},
+		{"commands leave trailing bytes", "do not fill", raw(1, rawCmd(16, []uint32{0x2, 8}, 0, "")), tARM64, 0},
+		{"fewer commands than ncmds", "load command past end", raw(2, rawCmd(16, []uint32{0x2, 16}, 0, "")), tARM64, 0},
+		{"dylib name offset below 24", "name offset below layout", raw(1, dylibCmd(32, 20, 2, "a")), tARM64, 0},
+		{"use-command name offset below 28", "name offset below layout", raw(1, dylibCmd(40, 24, tUseMarker, "a")), tARM64, 0},
+		{"dylib name offset at cmdsize", "name offset past command", raw(1, dylibCmd(32, 32, 2, "")), tARM64, 0},
+		{"dylib name without NUL", "not terminated", raw(1, dylibCmd(32, 24, 2, "AAAAAAAA")), tARM64, 0},
+		{"rpath offset below 12", "name offset below layout", raw(1, rawCmd(16, []uint32{tLCRpath, 16, 8}, 12, "a")), tARM64, 0},
+		{"rpath without NUL", "not terminated", raw(1, rawCmd(16, []uint32{tLCRpath, 16, 12}, 12, "AAAA")), tARM64, 0},
+		{"zero arches", "fat arch count", patchBE(fat(false, armDylib), 4, 0), tARM64, 0},
+		{"fat table past end", "fat table past end", patchBE(fat(false, armDylib), 4, 30), tARM64, 0},
+		{"slice past end", "out of file", f1[:len(f1)-1], tARM64, 0},
+		{"slices overlap", "overlap", overlap, tARM64, 0},
+		{"unselected slice inside the table", "inside table", insideTable, tARM64, 0},
+		{"unselected slice too small", "too small", unselTooSmall, tARM64, 0},
+		{"slice misaligned", "misaligned", patchBE(fat(false, armDylib), ent(0, 16), 6), tARM64, 0},
+		{"align over 15", "align field", alignHuge, tARM64, 0},
+		{"nested fat", "not a 64-bit", nested, tARM64, 0},
+		{"inner cpu differs", "image CPU", fat(false, machoSlice{cpu: tARM64.cpu, fileType: machoFileDylib, innerCPU: tX8664.cpu}), tARM64, 0},
+		{"inner subtype differs", "image CPU", fat(false, machoSlice{cpu: tARM64.cpu, fileType: machoFileDylib, innerSubtype: 2}), tARM64, 0},
+		{"unselected fat64 offset+size overflows", "overflows", unselOverflow, tARM64, 0},
 	}
-	// Control: the unmodified inputs these rows start from are accepted.
-	for _, ok := range [][]byte{thin(), f1} {
+	// Controls: the unmodified inputs these rows start from are accepted.
+	for _, ok := range [][]byte{thin(), f1, twoFat(), fat(true, armDylib, x86Dylib)} {
 		if _, err := readBytes(ok, tARM64, 1<<20); err != nil {
 			t.Fatalf("control rejected: %v", err)
 		}
@@ -389,15 +423,84 @@ func TestSeatbeltMachORejects(t *testing.T) {
 			}
 			got, err := readMachOLoads(r, int64(len(tc.file)), tc.arch, &budget)
 			if err == nil {
-				t.Fatalf("accepted: %+v", got)
+				t.Fatal("accepted")
 			}
 			if errors.Is(err, errReadPastLimit) {
 				t.Fatalf("read the command table before rejecting: %v", err)
 			}
-			if !reflect.DeepEqual(got, machoLoads{}) {
-				t.Fatalf("non-zero result with error: %+v", got)
+			if errors.Is(err, errSeatbeltLibraryBudget) {
+				t.Fatal("ordinary malformation reported as a work bound")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("rejected at another stage: %v (want %q)", err, tc.want)
+			}
+			if !isZeroLoads(got) {
+				t.Fatal("non-zero result with error")
 			}
 		})
+	}
+}
+
+func TestSeatbeltMachOWorkBounds(t *testing.T) {
+	le := binary.LittleEndian
+	arm := machoSlice{cpu: tARM64.cpu, fileType: machoFileDylib, idName: "/id", loads: []machoLoad{{cmd: tLCLoadDylib, name: "/l"}}}
+	fatOf := func(n int) []byte {
+		s := make([]machoSlice, n)
+		for i := range s {
+			s[i] = arm
+			if i > 0 {
+				s[i].cpu, s[i].subtype = tX8664.cpu, 3
+			}
+		}
+		return machoFixture(t, machoSpec{fat: true, slices: s})
+	}
+	genericCmd := func(size int) []byte {
+		c := make([]byte, size)
+		le.PutUint32(c[0:], 0x2)
+		le.PutUint32(c[4:], uint32(size))
+		return machoThinRaw(le, tARM64.cpu, 0, machoFileDylib, 1, c)
+	}
+	rpathImage := func(n int, lastBad bool) []byte {
+		var cmds []byte
+		for i := 0; i < n; i++ {
+			cmds = append(cmds, machoPathCmd(le, tLCRpath, "/r")...)
+		}
+		if lastBad { // the 65th rpath's name offset is invalid: the count must fire first
+			bad := machoPathCmd(le, tLCRpath, "/r")
+			le.PutUint32(bad[8:], 4)
+			cmds = append(cmds[:len(cmds)-len(bad)], bad...)
+		}
+		return machoThinRaw(le, tARM64.cpu, 0, machoFileDylib, uint32(n), cmds)
+	}
+	rows := []struct {
+		name string
+		ok   []byte
+		over []byte
+	}{
+		{"fat arches", fatOf(machoMaxFatArches), fatOf(machoMaxFatArches + 1)},
+		{"command bytes", genericCmd(machoMaxCommandBytes), genericCmd(machoMaxCommandBytes + 8)},
+		{"rpaths", rpathImage(seatbeltLibraryMaxRpaths, false), rpathImage(seatbeltLibraryMaxRpaths+1, false)},
+		{"rpath counted before decoded", rpathImage(seatbeltLibraryMaxRpaths, false), rpathImage(seatbeltLibraryMaxRpaths+1, true)},
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := readBytes(tc.ok, tARM64, 1<<30); err != nil {
+				t.Fatalf("at the limit: %v", err)
+			}
+			got, err := readBytes(tc.over, tARM64, 1<<30)
+			if !errors.Is(err, errSeatbeltLibraryBudget) {
+				t.Fatalf("one over: err = %v, want errSeatbeltLibraryBudget", err)
+			}
+			if !isZeroLoads(got) {
+				t.Fatal("non-zero result with error")
+			}
+		})
+	}
+	// Zero arches is a malformed file, not a work bound.
+	b := machoFixture(t, machoSpec{fat: true, slices: []machoSlice{arm}})
+	binary.BigEndian.PutUint32(b[4:], 0)
+	if _, err := readBytes(b, tARM64, 1<<30); err == nil || errors.Is(err, errSeatbeltLibraryBudget) {
+		t.Fatalf("zero arches: err = %v", err)
 	}
 }
 
@@ -416,7 +519,7 @@ func TestSeatbeltMachOBudget(t *testing.T) {
 	exact := sizeofcmds
 	got, err := readMachOLoads(bytes.NewReader(b), int64(len(b)), tARM64, &exact)
 	if err != nil || exact != 0 || len(got.libraries) != 4 {
-		t.Fatalf("exact budget: got %+v, err %v, left %d", got, err, exact)
+		t.Fatalf("exact budget: err %v, left %d, %d libraries", err, exact, len(got.libraries))
 	}
 
 	// Malformed table after a successful reservation: not a budget error, charge kept.
@@ -428,6 +531,50 @@ func TestSeatbeltMachOBudget(t *testing.T) {
 	}
 	if left != 1000-8 {
 		t.Fatalf("charge not kept: left = %d, want %d", left, 1000-8)
+	}
+
+	if _, err := readMachOLoads(bytes.NewReader(b), int64(len(b)), tARM64, nil); err == nil {
+		t.Fatal("nil budget accepted")
+	}
+}
+
+// readerFunc adapts a function to io.ReaderAt.
+type readerFunc func(p []byte, off int64) (int, error)
+
+func (f readerFunc) ReadAt(p []byte, off int64) (int, error) { return f(p, off) }
+
+func TestSeatbeltMachOReadErrors(t *testing.T) {
+	b := machoFixture(t, machoSpec{slices: []machoSlice{{cpu: tARM64.cpu, fileType: machoFileDylib, idName: "/id", loads: fourLoads(false)}}})
+	inner := bytes.NewReader(b)
+	budget := func() *int64 { v := int64(1 << 20); return &v }
+
+	// A full read that also reports io.EOF is a good read.
+	eof := readerFunc(func(p []byte, off int64) (int, error) {
+		n, _ := inner.ReadAt(p, off)
+		return n, io.EOF
+	})
+	if _, err := readMachOLoads(eof, int64(len(b)), tARM64, budget()); err != nil {
+		t.Fatalf("full read with EOF: %v", err)
+	}
+
+	// A full read that reports another error fails, keeping the cause.
+	boom := errors.New("test: boom")
+	full := readerFunc(func(p []byte, off int64) (int, error) {
+		n, _ := inner.ReadAt(p, off)
+		return n, boom
+	})
+	if got, err := readMachOLoads(full, int64(len(b)), tARM64, budget()); !errors.Is(err, boom) || !isZeroLoads(got) {
+		t.Fatalf("full read with error: err = %v", err)
+	}
+
+	// A path inside the cause never reaches the message; errors.Is still matches.
+	denied := errors.New("test: denied")
+	pathErr := readerFunc(func(p []byte, off int64) (int, error) {
+		return 0, &os.PathError{Op: "read", Path: "/secret/lib.dylib", Err: denied}
+	})
+	_, err := readMachOLoads(pathErr, int64(len(b)), tARM64, budget())
+	if err == nil || strings.Contains(err.Error(), "/secret") || !errors.Is(err, denied) {
+		t.Fatalf("path-bearing error: err = %v", err)
 	}
 }
 
@@ -442,46 +589,82 @@ func TestSeatbeltMachOFlags(t *testing.T) {
 		return got
 	}
 	if got := read(machoSlice{}); got.idDylibs != 0 || got.dyldEnvironment {
-		t.Fatalf("empty: %+v", got)
+		t.Fatalf("empty: idDylibs %d, env %v", got.idDylibs, got.dyldEnvironment)
 	}
 	if got := read(machoSlice{idName: "/id", loads: []machoLoad{{cmd: tLCIDDylib, name: "/id2"}}}); got.idDylibs != 2 || len(got.libraries) != 0 {
-		t.Fatalf("two ids: %+v", got)
+		t.Fatalf("two ids: idDylibs %d, %d libraries", got.idDylibs, len(got.libraries))
 	}
 	if got := read(machoSlice{dyldEnv: "A=B"}); !got.dyldEnvironment {
-		t.Fatalf("dyld environment not flagged: %+v", got)
+		t.Fatal("dyld environment not flagged")
 	}
 	got := read(machoSlice{loads: []machoLoad{
 		{cmd: tLCChainedFixups, name: "/no/fixups"},
 		{cmd: tLCLazyLoad, name: "/no/lazy"},
 		{cmd: tLCLoadDylib, name: "/yes"},
 	}})
-	if !reflect.DeepEqual(got.libraries, []string{"/yes"}) {
-		t.Fatalf("libraries = %v", got.libraries)
-	}
+	sameStrings(t, "libraries", got.libraries, []string{"/yes"})
+}
+
+// recordReader logs every read as a half-open byte range.
+type recordReader struct {
+	r     io.ReaderAt
+	reads [][2]int64
+}
+
+func (rr *recordReader) ReadAt(p []byte, off int64) (int, error) {
+	rr.reads = append(rr.reads, [2]int64{off, off + int64(len(p))})
+	return rr.r.ReadAt(p, off)
 }
 
 func TestSeatbeltMachOReadsOnlyHeaderAndCommands(t *testing.T) {
+	le, be := binary.LittleEndian, binary.BigEndian
 	junk := bytes.Repeat([]byte{0xAA}, 4096) // stands in for the symbol table
-	s := machoSlice{cpu: tARM64.cpu, fileType: machoFileDylib, idName: "/id", loads: fourLoads(false)}
+	arm := machoSlice{cpu: tARM64.cpu, fileType: machoFileDylib, idName: "/id", loads: fourLoads(false)}
+	x86 := machoSlice{cpu: tX8664.cpu, subtype: 3, fileType: machoFileDylib, idName: "/id", loads: fourLoads(false)}
+	budget := func() *int64 { v := int64(1 << 20); return &v }
 
-	thin := machoFixture(t, machoSpec{slices: []machoSlice{s}})
-	thinLen := int64(len(thin))
-	thin = append(thin, junk...)
-	got, err := readMachOLoads(limitReader{bytes.NewReader(thin), thinLen}, int64(len(thin)), tARM64, ptr(int64(1<<20)))
-	if err != nil || len(got.libraries) != 4 {
-		t.Fatalf("thin: got %+v, err %v", got, err)
+	check := func(label string, b []byte, allowed [][2]int64) {
+		t.Helper()
+		rr := &recordReader{r: bytes.NewReader(b)}
+		got, err := readMachOLoads(rr, int64(len(b)), tARM64, budget())
+		if err != nil || len(got.libraries) != 4 {
+			t.Fatalf("%s: err %v, %d libraries", label, err, len(got.libraries))
+		}
+		if len(rr.reads) == 0 {
+			t.Fatalf("%s: no reads recorded", label)
+		}
+		for _, rd := range rr.reads {
+			inside := false
+			for _, a := range allowed {
+				if rd[0] >= a[0] && rd[1] <= a[1] {
+					inside = true
+				}
+			}
+			if !inside {
+				t.Fatalf("%s: read [%d,%d) outside the table and the chosen header+commands", label, rd[0], rd[1])
+			}
+		}
 	}
 
-	fat := machoFixture(t, machoSpec{fat: true, slices: []machoSlice{s}})
-	fatLen := int64(len(fat))
-	fat = append(fat, junk...)
-	got, err = readMachOLoads(limitReader{bytes.NewReader(fat), fatLen}, int64(len(fat)), tARM64, ptr(int64(1<<20)))
-	if err != nil || len(got.libraries) != 4 {
-		t.Fatalf("fat: got %+v, err %v", got, err)
+	thin := machoFixture(t, machoSpec{slices: []machoSlice{arm}})
+	thinEnd := int64(32 + le.Uint32(thin[20:]))
+	check("thin", append(thin, junk...), [][2]int64{{0, thinEnd}})
+
+	// Fat: an unchosen x86 slice, padding, then the chosen arm64 slice with data after its commands inside its extent.
+	b := machoFixture(t, machoSpec{fat: true, slices: []machoSlice{x86, arm}})
+	armOff := int(be.Uint32(b[8+20+8:]))
+	const pad = 104
+	nb := append(append(append([]byte{}, b[:armOff]...), make([]byte, pad)...), b[armOff:]...)
+	armOff += pad
+	be.PutUint32(nb[8+20+8:], uint32(armOff))
+	nb = append(nb, junk...)
+	be.PutUint32(nb[8+20+12:], be.Uint32(nb[8+20+12:])+uint32(len(junk)))
+	cmdsEnd := int64(armOff) + 32 + int64(le.Uint32(nb[armOff+20:]))
+	if int64(len(nb)) <= cmdsEnd {
+		t.Fatal("fixture has no data after the chosen commands")
 	}
+	check("fat", nb, [][2]int64{{0, 8 + 2*20}, {int64(armOff), cmdsEnd}})
 }
-
-func ptr[T any](v T) *T { return &v }
 
 func TestSeatbeltMachOHostArch(t *testing.T) {
 	want := machoArch{}
