@@ -36,28 +36,29 @@ import (
 // every import stubbed: the package's own types, functions and methods
 // resolve exactly, and imported names are matched by package and name. Each
 // list holds what both builds share under "" and what one build alone has
-// under its GOOS. A call is followed to what it can run:
-//   - a method of a package interface runs that method of every type in the
-//     build that implements the interface;
+// under its GOOS. A call is followed to what these rules find it can run:
+//   - a method of a package interface runs that method of each named type in
+//     the build that implements the interface;
 //   - a method whose receiver's type the stubs leave unknown runs the
-//     imported method of that name and every local method of that name, since
+//     imported method of that name and each local method of that name, since
 //     the receiver may be an imported interface a local type implements;
 //   - a function value (a variable, parameter, struct field or result of
-//     function type) runs every function stored in it anywhere in the build:
-//     composite literals, assignments, arguments, results, method values and
-//     function literals, whose bodies join the graph. A value the build does
-//     not show (a type assertion, a channel) is unknown, and a call of it
-//     fails; a local function handed to another package may be called back
-//     with anything, so its own function parameters are unknown.
+//     function type) runs each function the test sees stored in it: composite
+//     literals, assignments, arguments, results, method values and function
+//     literals, whose bodies join the graph. A value the build does not show
+//     (a type assertion, a channel) is unknown, and a call of it fails; a
+//     local function handed to another package may be called back with
+//     anything, so its own function parameters are unknown.
 //
 // Some of what reaches the graph from outside it is checked too: an error
-// parameter of a function in the graph is filled only by calls in the graph,
+// parameter of a function in the graph is filled by calls in the graph (a
+// helper whose result is its only effect may also be called from outside),
 // and such a function is never handed to another package; an error the graph
 // reads from a field, or from a variable it does not declare, is stored only
 // in the graph. A call whose results nothing reads hands no error on through
 // them. A restore function's warnings, which holdRestoring and the after-walk
-// hand to a note as they are, must each be a constant, a counted format or a
-// screened name.
+// hand to a note as they are, must each be appended or assigned as a
+// constant, a counted format or a screened name.
 //
 // It fails on a new error format, a package err* variable it has not checked,
 // a local error type whose Error() it does not read, an imported type built
@@ -69,17 +70,25 @@ import (
 // has not checked, a restore warning it cannot read, and a list entry that
 // is gone or no longer reached.
 //
-// It does not follow:
-//   - string results handed to a note, other than a restore function's;
-//   - arguments passed into checked helpers;
+// The rules are not complete, so a reviewer still reads every change to the
+// note graph. Routes they are known not to follow include:
+//   - string results handed to a note, other than a restore function's, and
+//     a restore function's slice written by copy or reached through a
+//     conversion around the handoff;
+//   - arguments passed into checked helpers, including from outside callers;
 //   - operands of counted formats;
-//   - stores through pointers;
-//   - a function value no store in the build sets, whose calls run nothing;
+//   - stores through pointers, and any store the rules miss, which leaves a
+//     function value's targets empty (its calls then run nothing);
 //   - interface implementations by anonymous structs or partial embedding;
-//   - .Err on unknown receivers, matched by name;
-//   - guard and capture order, which it treats as flow-insensitive;
-//   - assignments to range variables;
-//   - sentinels reassigned after their initializer;
+//   - .Err on unknown receivers, matched by name, and a listed reason source
+//     (such as filepath.Rel) accepted wherever it is called;
+//   - any imported package variable accepted as a plain *fs.PathError cause;
+//   - a package variable not named err* that is initialized with an error
+//     value other than errors.New, and sentinels reassigned after their
+//     initializer;
+//   - guard order and capture order, read in source order rather than the
+//     order the code runs;
+//   - assignments to a ranged why;
 //   - conversions to string-backed error types;
 //   - inflow across channels between two graph members.
 
