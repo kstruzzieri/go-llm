@@ -24,12 +24,12 @@ var (
 	errAccessHas      = errors.New("its owner can already do that")
 )
 
-// Test seams, set only from tests:
-//   - ownerAccessEuid is the user whose directories may be opened up;
-//   - ownerAccessLimit is how many directories one walk or hold may open up;
-//   - ownerAccessBeforeChange, when set, runs as a directory is about to be
-//     opened up, with its root-relative path;
-//   - ownerAccessChmod changes a mode.
+// Test seams, set only from tests (also shared with Darwin's holdAccess):
+//   - ownerAccessEuid is the user whose objects may be unlocked or opened up;
+//   - ownerAccessLimit is how many distinct objects one walk or hold may change;
+//   - ownerAccessBeforeChange, when set, runs as an object is about to be
+//     changed, with its root-relative path;
+//   - ownerAccessChmod changes a mode on Linux.
 var (
 	ownerAccessEuid         = os.Geteuid
 	ownerAccessLimit        = 4096

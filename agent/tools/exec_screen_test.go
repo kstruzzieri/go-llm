@@ -83,8 +83,8 @@ func assertScreensOutput(t *testing.T, rc *RunCommand, root string) {
 		t.Fatalf("glob: no exit code 0 (len %d)", len(c))
 	case !strings.Contains(c, screenSentinel), !strings.Contains(c, tM):
 		t.Fatalf("glob: sentinel %t, marker %t", strings.Contains(c, screenSentinel), strings.Contains(c, tM))
-	case !strings.Contains(head, screenMatchNote):
-		t.Fatalf("glob: no match note before stdout (head len %d)", len(head))
+	case strings.Count(head, screenMatchNote) != 1: // one summary, taken once, before stdout
+		t.Fatalf("glob: %d match notes before stdout, want 1 (head len %d)", strings.Count(head, screenMatchNote), len(head))
 	}
 }
 

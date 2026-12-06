@@ -865,7 +865,7 @@ func main() {
 		if code, ok := auditExitCode(err); ok {
 			os.Exit(code)
 		}
-		// runIndex/runOneShot already rendered their own output; just exit non-zero.
+		// A command that rendered its own failure only needs the exit status.
 		if !printsFailureLine(err) {
 			os.Exit(exitCodeFor(err))
 		}
@@ -887,6 +887,10 @@ func printsFailureLine(err error) bool {
 		return statusErr.diagnostic != ""
 	}
 	if _, ok := auditExitCode(err); ok {
+		return false
+	}
+	var cancelled *reportedModelsCancellation
+	if errors.As(err, &cancelled) {
 		return false
 	}
 	return !errors.Is(err, errIndexFailed) && !errors.Is(err, errOneShotFailed) && !errors.Is(err, errAgentflowTaskFailed) && !errors.Is(err, errSourceFailed)
@@ -915,7 +919,9 @@ type fatalContext struct {
 // fatalLine is main's final human text for err, newline included. A consent
 // surface that could not be shown and a destination denial, a subcommand's
 // included, keep today's text on one line, escaped. A failed chain check is
-// drawn from its outcomes, with rf's repairs, in style. Anything else is
+// drawn from its outcomes, with rf's repairs, in style. A failed golem models
+// -json listing names its provider and bounded detail. A refused redirect is
+// a fixed sentence: its text holds the server's Location. Anything else is
 // today's line. Each opens with one "golem: " (golemLine). Only the text
 // changes, never err. It is fatalText without -v.
 func fatalLine(err error, rf repairFacts, style consoleStyle) string {
@@ -934,8 +940,20 @@ func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) stri
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
 		return golemLine(escapedFailureLine(err)) + "\n"
 	}
+	if errors.Is(err, provider.ErrRedirectRefused) {
+		return golemLine(redirectRefusedText) + "\n"
+	}
+	if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
+		return golemLine(failed.line()) + "\n"
+	}
 	return golemLine(runFailureMessage("", err)) + "\n"
 }
+
+// redirectRefusedText is the human text of a refused redirect. The guard
+// returns provider.ErrRedirectRefused inside the *url.Error net/http
+// builds from the server's Location header, so the error's text is the
+// server's and no configured name is typed beside it (#857 X1).
+const redirectRefusedText = "a model server answered with a redirect, which golem does not follow; check that the provider's base_url is the address the server serves"
 
 // golemLine is s behind one "golem: ". Many errors are built as
 // "golem: ...", and main must not print the prefix twice. Only the text
@@ -1046,6 +1064,31 @@ func formatFeedbackReport(report feedbackReport) string {
 	}
 	return fmt.Sprintf("behavioral feedback: attempted=%d completed=%d dropped=%d drop_reasons=%s duplicates=%d join_misses=%d",
 		report.attempted, report.completed, report.dropped, dropReasons, report.presentationDuplicates, report.presentationJoinMisses)
+}
+
+// runtimeWarning is the golem.Runtime OnWarning the CLI installs: each
+// warning is one stderr line worded from its type, never from its text.
+func runtimeWarning(stderr io.Writer) func(error) {
+	return func(err error) {
+		var compression *golemruntime.CompressionWarning
+		var hardening *golemruntime.SessionHardeningWarning
+		line := "warning: a background session step failed"
+		switch {
+		case errors.As(err, &compression) && compression.Saving:
+			line = "warning: the compressed conversation was not saved: " + causeOr(err, "the session database reported an error")
+		case errors.As(err, &compression):
+			line = withCause("warning: conversation compression failed", err)
+		case errors.As(err, &hardening):
+			line = "warning: session files could not be secured: " + causeOr(err, "their permissions could not be set")
+		}
+		_, _ = fmt.Fprintln(stderr, line)
+	}
+}
+
+// retrievalCloseLine is the late line for a retrieval store that failed to
+// close at exit.
+func retrievalCloseLine(err error) string {
+	return "warning: retrieval close failed: " + causeOr(err, "the index database reported an error")
 }
 
 // run is runCLI with no fatal context, as the in-process tests call it.
@@ -1623,7 +1666,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			_, _ = fmt.Fprintln(stderr, line)
 		}
 		if closeErr != nil {
-			_, _ = fmt.Fprintln(stderr, "behavioral feedback close failed: "+closeErr.Error())
+			_, _ = fmt.Fprintln(stderr, "behavioral feedback close failed: "+causeOr(closeErr, "the feedback database reported an error"))
 		}
 		if hooks.closed != nil {
 			hooks.closed("feedback")
@@ -1659,7 +1702,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		ready = newReadyRetrieve(warmingRetrieveMessage)
 		defer func() {
 			if closeErr := ready.close(); closeErr != nil {
-				_, _ = fmt.Fprintln(stderr, closeErr)
+				_, _ = fmt.Fprintln(stderr, retrievalCloseLine(closeErr))
 			}
 			if hooks.closed != nil {
 				hooks.closed("retrieval")
@@ -1713,7 +1756,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			retrieve, mountedRetrieval = wrapped, wrapped
 			defer func() {
 				if closeErr := wrapped.close(); closeErr != nil {
-					_, _ = fmt.Fprintln(stderr, closeErr)
+					_, _ = fmt.Fprintln(stderr, retrievalCloseLine(closeErr))
 				}
 				if hooks.closed != nil {
 					hooks.closed("retrieval")
@@ -1810,7 +1853,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			}
 			// Same constant the dispatch caller below routes with, so the
 			// child's ceiling and the child's route can never disagree.
-			childCeiling = resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil).ceiling
+			limit, err := resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil)
+			if err != nil {
+				reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, err)
+				return err
+			}
+			childCeiling = limit.ceiling
 		}
 		dispatchNotice = newFeedbackNotifier(func(line string) {
 			_, _ = fmt.Fprintln(stderr, line)
@@ -2232,10 +2280,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		RetainReasoning:    true,
 		DisableCompression: f.noCompress,
 		StrictApproval:     f.strictApproval,
-		OnWarning: func(err error) {
-			_, _ = fmt.Fprintf(stderr, "warning: %v\n", err)
-		},
-		Orchestrator: orch,
+		OnWarning:          runtimeWarning(stderr),
+		Orchestrator:       orch,
 	})
 	if err != nil {
 		return err

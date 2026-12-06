@@ -487,7 +487,7 @@ func TestRunAutoIndex_PartialRunMarksReadyWithWarning(t *testing.T) {
 	if got := retrieveStateOf(job.ready); got != retrieveReady {
 		t.Fatalf("partial usable run must end ready, state = %d; notices = %v", got, notices)
 	}
-	want := "warning: retrieve auto-index partial, 1 sources, 1 errors; retrieval enabled"
+	want := `warning: retrieve auto-index partial, 1 sources, 1 errors; retrieval enabled; rerun "golem index" for this workspace`
 	if len(notices) != 1 || notices[0] != want {
 		t.Fatalf("notices = %v, want exactly [%q]", notices, want)
 	}
@@ -508,10 +508,9 @@ func TestRunAutoIndex_EmbedderDownMarksFailedWithoutTouchingStore(t *testing.T) 
 	if got := retrieveStateOf(job.ready); got != retrieveFailed {
 		t.Fatalf("state = %d, want failed", got)
 	}
-	if len(notices) != 1 ||
-		!strings.HasPrefix(notices[0], "warning: retrieve auto-index failed: ") ||
-		!strings.HasSuffix(notices[0], "; using file/search tools") {
-		t.Fatalf("notices = %v, want one failed line", notices)
+	// errTestEmbedCmd is untyped: its text stays off the line (#857).
+	if want := "warning: automatic workspace index failed: the index run failed; using file and search tools"; len(notices) != 1 || notices[0] != want {
+		t.Fatalf("notices = %q, want [%q]", notices, want)
 	}
 	if fileExists(dbPath) {
 		t.Fatal("dead embedder must not create the index DB")
@@ -534,10 +533,11 @@ func TestRunAutoIndex_InvalidSidecarRebuildsAndEndsReady(t *testing.T) {
 	if got := retrieveStateOf(job.ready); got != retrieveReady {
 		t.Fatalf("self-heal run must end ready, state = %d; notices = %v", got, notices)
 	}
+	// The invalid-index cause is golem text around a path: not printed (#857).
 	if len(notices) != 2 ||
-		!strings.Contains(notices[0], "incomplete legacy index") ||
+		notices[0] != "warning: retrieve auto-index rebuilding private store: prior index unavailable" ||
 		!strings.HasPrefix(notices[1], "retrieve: auto-index ready, ") {
-		t.Fatalf("notices = %v, want invalid-index warning then ready line", notices)
+		t.Fatalf("notices = %q, want the rebuild warning then ready line", notices)
 	}
 }
 
@@ -731,6 +731,10 @@ func TestRunAutoIndex_ContextCanceledStaysSilent(t *testing.T) {
 	}
 }
 
+// refreshFailedLine is the late line for a failed refresh whose cause has no
+// safe words.
+const refreshFailedLine = "warning: automatic workspace index refresh failed: the index run failed"
+
 func TestRunAutoIndex_FailedRefreshPreservesActiveGenerationByteForByte(t *testing.T) {
 	root := t.TempDir()
 	writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
@@ -762,8 +766,8 @@ func TestRunAutoIndex_FailedRefreshPreservesActiveGenerationByteForByte(t *testi
 	if got := retrieveStateOf(job.ready); got != retrieveReady {
 		t.Fatalf("state = %d, want active reader preserved; notices = %v", got, notices)
 	}
-	if len(notices) != 1 || !strings.Contains(notices[0], "serving active generation") {
-		t.Fatalf("notices = %v, want one active-generation warning", notices)
+	if len(notices) != 1 || notices[0] != refreshFailedLine {
+		t.Fatalf("notices = %q, want [%q]", notices, refreshFailedLine)
 	}
 	for path, want := range map[string][]byte{active.dbPath: wantDB, active.metadataPath: wantMetadata, activePointerPath(dbPath): wantPointer} {
 		got, err := os.ReadFile(path)
@@ -809,8 +813,8 @@ func TestRunAutoIndex_RetrieverOpenFailureDoesNotPublish(t *testing.T) {
 	if err != nil || result.Content != "old" {
 		t.Fatalf("active reader after failed replacement = %+v, %v", result, err)
 	}
-	if len(notices) != 1 || !strings.Contains(notices[0], "serving active generation") {
-		t.Fatalf("notices = %v", notices)
+	if len(notices) != 1 || notices[0] != refreshFailedLine {
+		t.Fatalf("notices = %q, want [%q]", notices, refreshFailedLine)
 	}
 }
 
@@ -832,15 +836,18 @@ func TestRunAutoIndex_DeletedLastSourceFailsInsteadOfServingStaleMarker(t *testi
 	var notices2 []string
 	job2 := newAutoIndexTestJob(root, dbPath, autoIndexTestEmbedder("ollama/nomic", ""), &notices2)
 	installActiveTestReader(t, job2.ready, dbPath)
-	runAutoIndex(context.Background(), job2)
+	err := executeAutoIndex(context.Background(), job2)
 
 	if got := retrieveStateOf(job2.ready); got != retrieveReady {
 		t.Fatalf("empty refresh must preserve active reader, state = %d; notices = %v", got, notices2)
 	}
-	if len(notices2) != 1 ||
-		!strings.Contains(notices2[0], "corpus not usable (sources=0") ||
-		!strings.Contains(notices2[0], "serving active generation") {
-		t.Fatalf("notices = %v, want unusable-corpus failure", notices2)
+	// The unusable corpus stays in the returned error; the late line prints
+	// no index output (#857).
+	if err == nil || !strings.Contains(err.Error(), "corpus not usable (sources=0") {
+		t.Fatalf("executeAutoIndex = %v, want unusable-corpus failure", err)
+	}
+	if len(notices2) != 1 || notices2[0] != refreshFailedLine {
+		t.Fatalf("notices = %q, want [%q]", notices2, refreshFailedLine)
 	}
 }
 
@@ -947,8 +954,10 @@ func TestRunAutoIndex_LeaseContentionPreservesActiveAndLiveStaging(t *testing.T)
 	if embedCalls.Load() != 0 {
 		t.Fatal("contending writer reached embedding probe")
 	}
-	if len(notices) != 1 || !strings.Contains(notices[0], "writer lease already held") {
-		t.Fatalf("notices = %v", notices)
+	// The outcome only: neither which index retrieval serves (decided when it
+	// runs) nor what the lease holder is doing (golem source rm holds it too).
+	if len(notices) != 1 || notices[0] != "warning: retrieve auto-index writer lease already held" {
+		t.Fatalf("notices = %q", notices)
 	}
 	if _, err := os.Stat(filepath.Dir(staging.dbPath)); err != nil {
 		t.Fatalf("contending writer removed live staging: %v", err)

@@ -3,12 +3,13 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"unsafe"
 )
@@ -184,8 +185,9 @@ func TestGoalHistoryShortWriteDegrades(t *testing.T) {
 	if len(warns) != 1 {
 		t.Fatalf("warnings = %v, want exactly one", warns)
 	}
-	if !strings.Contains(warns[0], io.ErrShortWrite.Error()) {
-		t.Fatalf("warning %q does not name the short write", warns[0])
+	// io.ErrShortWrite has no safe words: the line names a failed write.
+	if want := "warning: goal history is no longer saved: a write to the history file failed"; warns[0] != want {
+		t.Fatalf("warning %q, want %q", warns[0], want)
 	}
 
 	// Degraded: no further writes, but recall keeps working.
@@ -896,15 +898,15 @@ func TestGoalHistoryDegradeReportsCloseFailure(t *testing.T) {
 	if err := h.file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	h.degrade(errors.New("triggering failure"))
+	h.degrade(&fs.PathError{Op: "write", Path: "/h", Err: syscall.ENOSPC})
 
 	if len(warns) != 1 {
 		t.Fatalf("warnings = %v, want one", warns)
 	}
-	if !strings.Contains(warns[0], "triggering failure") {
+	if !strings.Contains(warns[0], ": write /h: "+syscall.ENOSPC.Error()) {
 		t.Fatalf("warning %q lost the triggering error", warns[0])
 	}
-	if !strings.Contains(warns[0], "closing the file failed") {
+	if !strings.HasSuffix(warns[0], "; closing the history file also failed") {
 		t.Fatalf("warning %q dropped the close failure", warns[0])
 	}
 	if err := h.Close(); err != nil {

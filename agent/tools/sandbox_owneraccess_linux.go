@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +32,41 @@ type ownerAccess struct {
 	grants  []accessGrant
 	counted map[[2]uint64]uint32 // the directories opened up so far
 	screen  *outputScreen        // the command's credential screen, for each path a warning shows
+	view    sandboxRootView      // a hold's after-walk view, whose exclusive rename it uses; nil for a walk
+}
+
+// holdAccess is a hold's directory access. On Linux it is ownerAccess: a hold
+// opens up and restores modes as the walk does, and puts them back once each
+// item is done (holdRestoring).
+type holdAccess = ownerAccess
+
+// newHoldAccess duplicates the workspace pin for one hold, which renames
+// through view.
+func newHoldAccess(pin *os.File, view sandboxRootView) *holdAccess {
+	a := newOwnerAccess(pin)
+	a.view = view
+	return a
+}
+
+// stopped is false: Linux restores each item's modes when the item is done
+// and never ends a hold early.
+func (*ownerAccess) stopped() bool { return false }
+
+// retryRename runs op with the view's exclusive rename, in the directory open
+// at dir, found at dirRel; a rename the kernel refuses for the directory's
+// mode is tried once more after the directory is opened up (retry, u+wx).
+// moved reports a successful rename once. Linux restores modes per item, so
+// note is unused, as are the entry's name and identity.
+func (a *ownerAccess) retryRename(_ context.Context, dir int, dirRel, _ string, _ gitEntryID,
+	op func(exclusiveRename) (string, error), moved func(string) error, _ func(string, bool)) error {
+	var to string
+	if err := a.retry(dir, dirRel, 0o300, func() (err error) {
+		to, err = op(a.view.FD().rename)
+		return err
+	}); err != nil {
+		return err
+	}
+	return moved(to)
 }
 
 // accessGrant is one mode ownerAccess changed: the kept descriptor, the

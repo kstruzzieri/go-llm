@@ -405,12 +405,14 @@ func recallableEntry(s string) bool {
 // never blocked by a history failure.
 func (h *goalHistory) degrade(err error) {
 	h.degraded = true
+	trigger, closeFailed := err, false
 	if h.file != nil {
 		// Fold a close failure into the same warning instead of dropping it.
 		// Close() afterwards reports nil, since closeOnce sees the file already
 		// gone, so this is the only place the user can learn about it.
 		if cerr := h.file.Close(); cerr != nil {
 			err = fmt.Errorf("%w (and closing the file failed: %v)", err, cerr)
+			closeFailed = true
 		}
 		h.file = nil
 	}
@@ -419,7 +421,11 @@ func (h *goalHistory) degrade(err error) {
 		case h.opening != nil:
 			h.opening(err)
 		case h.warn != nil:
-			h.warn(fmt.Sprintf("warning: goal history disabled for this session: %v", err))
+			line := "warning: goal history is no longer saved: " + causeOr(trigger, "a write to the history file failed")
+			if closeFailed {
+				line += "; closing the history file also failed"
+			}
+			h.warn(line)
 		}
 	})
 }

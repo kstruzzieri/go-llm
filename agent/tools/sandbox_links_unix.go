@@ -14,7 +14,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -83,6 +82,10 @@ type sandboxGitLayout struct {
 	// unlistedWhy is the first reason the after-walk recorded for a
 	// directory, by path, with no path in its text.
 	unlistedWhy map[string]string
+	// adminUnknown is why the walk could not tell whether the root's own name
+	// makes it a Git directory (noteAdministrativeRoot); empty when it could.
+	// Only the root's administrative slot is left uncompared.
+	adminUnknown string
 	// warnings are the after-walk's own warnings: a mode it opened up and
 	// could not put back.
 	warnings []string
@@ -94,8 +97,12 @@ type sandboxGitLayout struct {
 
 	root          string // the workspace root; errors name paths relative to it
 	workspacePath string // approved host spelling for absolute commondir pointers in a pinned walk
+	// view is the file system the walk reads through, rooted at the root's
+	// walk spelling (#885).
+	view sandboxRootView
 	// pin is the root's descriptor, taken by prepare before its walk, through
-	// which the post-run check reaches the workspace; nil outside a bwrap run.
+	// which the post-run check reaches the workspace; nil outside a sandboxed
+	// run.
 	pin *os.File
 	// screen is the command's credential screen, through which every path a
 	// held-git note shows passes; nil outside a run.
@@ -104,7 +111,7 @@ type sandboxGitLayout struct {
 	// collect records what only the post-run check uses: .git links, layouts
 	// and their HEADs (whose contents it reads), container links
 	// and identities. The before-walk does so where that check runs
-	// (postRunCollect); macOS's Seatbelt inspection reads only what it mounts.
+	// (postRunCollect).
 	collect bool
 }
 
@@ -142,7 +149,12 @@ type gitDirKey struct {
 // of the pass limit fails the spawn. An unsandboxed same-UID process can
 // still race this final host check under the documented threat model.
 func inspectSandboxWorkspace(root string) (sandboxGitLayout, error) {
-	return inspectSandboxWorkspaceWithWalk(root, filepath.WalkDir)
+	view, release, err := openRootStringView(root)
+	if err != nil {
+		return sandboxGitLayout{}, fmt.Errorf("tools: sandbox inspect workspace entry %q: %w", ".", err)
+	}
+	defer release()
+	return inspectSandboxWorkspaceNamed(context.Background(), view, root)
 }
 
 // sandboxInspectPasses bounds the workspace passes inspectSandboxWorkspace
@@ -170,16 +182,17 @@ func (s *sandboxLinkShortfall) Error() string {
 
 // inspectSandboxWorkspaceWithWalk runs a fresh walk for each attempt.
 func inspectSandboxWorkspaceWithWalk(root string, walk func(string, fs.WalkDirFunc) error) (sandboxGitLayout, error) {
-	return inspectSandboxWorkspaceNamed(context.Background(), root, root, walk)
+	return inspectSandboxWorkspaceNamed(context.Background(), newPathRootView(root, walk), root)
 }
 
-// inspectSandboxWorkspaceNamed walks root, whose approved host spelling is workspacePath.
-func inspectSandboxWorkspaceNamed(ctx context.Context, root, workspacePath string, walk func(string, fs.WalkDirFunc) error) (sandboxGitLayout, error) {
+// inspectSandboxWorkspaceNamed walks view's root, whose approved host
+// spelling is workspacePath, reading through view on every pass.
+func inspectSandboxWorkspaceNamed(ctx context.Context, view sandboxRootView, workspacePath string) (sandboxGitLayout, error) {
 	var previous *sandboxLinkShortfall
 	var err error
 	for range sandboxInspectPasses {
 		var layout sandboxGitLayout
-		layout, err = inspectSandboxWorkspaceOnce(ctx, root, workspacePath, walk)
+		layout, err = inspectSandboxWorkspaceOnce(ctx, view, workspacePath)
 		var short *sandboxLinkShortfall
 		if errors.As(err, &short) && (previous == nil || *previous != *short) {
 			// Another internal name may have moved into an already visited directory.
@@ -194,7 +207,7 @@ func inspectSandboxWorkspaceNamed(ctx context.Context, root, workspacePath strin
 }
 
 // inspectSandboxWorkspaceOnce is one pass of inspectSandboxWorkspace.
-func inspectSandboxWorkspaceOnce(ctx context.Context, root, workspacePath string, walk func(string, fs.WalkDirFunc) error) (sandboxGitLayout, error) {
+func inspectSandboxWorkspaceOnce(ctx context.Context, view sandboxRootView, workspacePath string) (sandboxGitLayout, error) {
 	type inode struct {
 		dev uint64
 		ino uint64
@@ -205,10 +218,11 @@ func inspectSandboxWorkspaceOnce(ctx context.Context, root, workspacePath string
 		first string
 	}
 
+	root := view.Root()
 	base := filepath.Base(workspacePath)
-	layout := sandboxGitLayout{root: root}
+	layout := sandboxGitLayout{root: root, view: view}
 	if postRunCollect {
-		layout.baseline = &sandboxGitLayout{root: root, workspacePath: workspacePath, collect: true}
+		layout.baseline = &sandboxGitLayout{root: root, view: view, workspacePath: workspacePath, collect: true}
 		layout.baseline.noteAdministrativeRoot(base)
 	}
 	links := make(map[inode]linkRecord)
@@ -221,7 +235,7 @@ func inspectSandboxWorkspaceOnce(ctx context.Context, root, workspacePath string
 		}
 		return fmt.Errorf("tools: sandbox inspect workspace entry %q: %w", rel, err)
 	}
-	err := walk(root, func(name string, entry fs.DirEntry, walkErr error) error {
+	err := view.WalkDir(root, func(name string, entry fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -235,7 +249,7 @@ func inspectSandboxWorkspaceOnce(ctx context.Context, root, workspacePath string
 		}
 		// DirEntry.Info can return metadata cached when the parent was listed.
 		// Classify the name as it exists at this visit.
-		info, err := os.Lstat(name)
+		info, err := view.Lstat(name)
 		if err != nil {
 			return entryErr(rel, err)
 		}
@@ -285,7 +299,7 @@ func inspectSandboxWorkspaceOnce(ctx context.Context, root, workspacePath string
 		if record.seen < record.total {
 			// A changed first name already explains the short count. Otherwise
 			// the caller checks whether a fresh walk sees the same shortfall.
-			fi, err := os.Lstat(filepath.Join(root, record.first))
+			fi, err := view.Lstat(filepath.Join(root, record.first))
 			if err != nil {
 				return sandboxGitLayout{}, entryErr(record.first, err)
 			}
@@ -310,10 +324,14 @@ func inspectSandboxWorkspaceOnce(ctx context.Context, root, workspacePath string
 		if err := check.scanObservedDirs(ctx); err != nil {
 			return sandboxGitLayout{}, err
 		}
+		// Non-nil on every host: a nil map would excuse every replacement
+		// (hostSide); only a host that mounts these fills it.
 		check.mounted = make(map[string]bool)
-		names := make(map[string]string)
-		for _, p := range slices.Concat(layout.metadata, layout.containers, layout.gitDirs) {
-			check.mounted[check.canonical(p, names)] = true
+		if mountedExemptions {
+			names := make(map[string]string)
+			for _, p := range slices.Concat(layout.metadata, layout.containers, layout.gitDirs) {
+				check.mounted[check.canonical(p, names)] = true
+			}
 		}
 		check.finish(ctx)
 	}
@@ -321,10 +339,12 @@ func inspectSandboxWorkspaceOnce(ctx context.Context, root, workspacePath string
 	return layout, ctx.Err()
 }
 
-// inspectSandboxWorkspaceAfterPinned walks the pinned workspace after execution.
-// It restores temporary owner grants on any exit and reports failed inspections.
-func inspectSandboxWorkspaceAfterPinned(ctx context.Context, root string, pin *os.File, screen *outputScreen) (l sandboxGitLayout) {
-	l = sandboxGitLayout{root: root, afterWalk: true, collect: true, access: newOwnerAccess(pin), screen: screen}
+// inspectSandboxWorkspaceAfterPinned walks the pinned workspace after
+// execution, reading through view. It restores temporary owner grants on any
+// exit and reports failed inspections.
+func inspectSandboxWorkspaceAfterPinned(ctx context.Context, view sandboxRootView, pin *os.File, screen *outputScreen) (l sandboxGitLayout) {
+	root := view.Root()
+	l = sandboxGitLayout{root: root, view: view, afterWalk: true, collect: true, access: newOwnerAccess(pin), screen: screen}
 	l.access.screen = screen
 	defer func() {
 		l.warnings = append(l.warnings, l.access.restore()...)
@@ -341,7 +361,7 @@ func inspectSandboxWorkspaceAfterPinned(ctx context.Context, root string, pin *o
 	// A directory may allow named lookups even though it cannot be listed.
 	for i := 0; i < len(l.unreadableDirs) && ctx.Err() == nil; i++ {
 		u := l.unreadableDirs[i]
-		fi, err := os.Lstat(u)
+		fi, err := l.view.Lstat(u)
 		if err != nil || !fi.IsDir() {
 			continue
 		}
@@ -349,7 +369,7 @@ func inspectSandboxWorkspaceAfterPinned(ctx context.Context, root string, pin *o
 			l.lookupGitNames(u)
 		}
 		child := filepath.Join(u, ".git")
-		if fi, err := os.Lstat(child); err == nil && fi.IsDir() {
+		if fi, err := l.view.Lstat(child); err == nil && fi.IsDir() {
 			l.walkAfter(ctx, child)
 		}
 	}
@@ -363,7 +383,7 @@ func inspectSandboxWorkspaceAfterPinned(ctx context.Context, root string, pin *o
 // unlisted directory. Directory entries guide descent and visit records the
 // identities resolved by Git's names.
 func (l *sandboxGitLayout) walkAfter(ctx context.Context, start string) {
-	_ = filepath.WalkDir(start, func(name string, entry fs.DirEntry, err error) error {
+	_ = l.view.WalkDir(start, func(name string, entry fs.DirEntry, err error) error {
 		if canceled := ctx.Err(); canceled != nil {
 			return canceled
 		}
@@ -390,12 +410,24 @@ func (l *sandboxGitLayout) walkAfter(ctx context.Context, start string) {
 // as a casefold directory would, so the lookup finds another spelling.
 var gitLookupPath = func(dir, name string) string { return filepath.Join(dir, name) }
 
-// noteAdministrativeRoot recognizes a workspace opened directly at a Git directory.
+// noteAdministrativeRoot recognizes a workspace opened directly at a Git
+// directory. When the root's name cannot be classified, the walk records why
+// (adminUnknown) and goes on: the comparison leaves only that slot out, and
+// the after-walk reports the root as unchecked. The before-walk records no
+// unknown root, which would enclose, and so leave out, the whole workspace.
 func (l *sandboxGitLayout) noteAdministrativeRoot(base string) {
-	if base != ".git" {
+	admin, err := l.view.AdminRoot(base)
+	if err != nil {
+		l.adminUnknown = inspectionReason(err)
+		if l.afterWalk {
+			l.unlist(l.root, err) // even ENOENT: the root itself is there
+		}
 		return
 	}
-	id, err := lookupID(l.root)
+	if !admin {
+		return
+	}
+	id, err := l.lookupID(l.root)
 	if err != nil {
 		l.inspectionError(l.root, l.root, err)
 		return
@@ -482,16 +514,17 @@ func (l *sandboxGitLayout) directoryKey(dir, lookup string) (gitDirKey, error) {
 	if dir == filepath.Clean(l.root) {
 		dir = l.root // keep the trailing /. on a pinned root
 	}
-	fd, err := unix.Open(dir, workspaceSearchFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := l.view.OpenDir(dir)
 	if err != nil {
 		return gitDirKey{}, err
 	}
-	defer func() { _ = unix.Close(fd) }()
+	ops := l.view.FD()
+	defer func() { _ = ops.closeFD(fd) }()
 	var parent, child unix.Stat_t
-	if err := unix.Fstat(fd, &parent); err != nil {
+	if err := ops.fstat(fd, &parent); err != nil {
 		return gitDirKey{}, err
 	}
-	if err := unix.Fstatat(fd, filepath.Base(lookup), &child, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := ops.fstatat(fd, filepath.Base(lookup), &child, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return gitDirKey{}, err
 	}
 	if child.Mode&unix.S_IFMT != unix.S_IFDIR {
@@ -544,7 +577,7 @@ func (l *sandboxGitLayout) observe(dir, name string) (string, gitEntryID, bool) 
 	if fold {
 		lookup = gitLookupPath(dir, name)
 	}
-	id, err := lookupID(lookup)
+	id, err := l.lookupID(lookup)
 	if err != nil {
 		l.inspectionError(p, dir, err)
 		return p, gitEntryID{}, false
@@ -608,7 +641,7 @@ func (l *sandboxGitLayout) inspectionError(p, dir string, err error) {
 // openUp tries listing the directory and searching its entries before requesting
 // owner access. An empty listing needs no child lookup.
 func (l *sandboxGitLayout) openUp(dir string) (empty bool) {
-	fi, err := os.Lstat(dir)
+	fi, err := l.view.Lstat(dir)
 	if err != nil || fi.Mode().Perm()&0o500 == 0o500 {
 		return false
 	}
@@ -681,7 +714,7 @@ func (l *sandboxGitLayout) noteLayout(dir string) {
 	}
 	key := filepath.Join(dir, "HEAD")
 	head := lookup("HEAD")
-	id, err := lookupID(head)
+	id, err := l.lookupID(head)
 	if err != nil {
 		l.inspectionError(key, dir, err)
 		return
@@ -690,7 +723,7 @@ func (l *sandboxGitLayout) noteLayout(dir string) {
 		l.headIDs = make(map[string]gitEntryID)
 	}
 	l.headIDs[key] = id
-	valid, err := readGitHEAD(head, id)
+	valid, err := l.readGitHEAD(head, id)
 	if err != nil {
 		l.inspectionError(key, dir, err)
 		return
@@ -708,44 +741,28 @@ func (l *sandboxGitLayout) noteLayout(dir string) {
 	}
 }
 
-// lookupID identifies a resolved entry without following its final symlink.
-func lookupID(p string) (gitEntryID, error) {
-	var st unix.Stat_t
-	if err := unix.Fstatat(unix.AT_FDCWD, p, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return gitEntryID{}, err
-	}
-	id := gitEntryID{Dev: uint64(st.Dev), Ino: uint64(st.Ino), Mode: statType(uint32(st.Mode))}
-	if id.Mode == fs.ModeSymlink {
-		target, err := gitReadlink(p)
-		if err != nil {
-			return gitEntryID{}, err
-		}
-		id.Target = target
-	}
-	return id, nil
-}
-
-// gitReadlink and openGitHEAD allow tests to inject lookup and read failures.
-var gitReadlink = os.Readlink
-var openGitHEAD = os.OpenFile
+// lookupID identifies a resolved entry without following its final symlink,
+// through the walk's view.
+func (l *sandboxGitLayout) lookupID(p string) (gitEntryID, error) { return l.view.LookupID(p) }
 
 // readGitHEAD checks the observed entry against Git's HEAD syntax. A missing
 // file returns ENOENT, invalid content returns false, and an inspection
 // failure retains its error. Named pipes and other special files are skipped.
-func readGitHEAD(p string, id gitEntryID) (bool, error) {
+func (l *sandboxGitLayout) readGitHEAD(p string, id gitEntryID) (bool, error) {
 	if id.Mode == fs.ModeSymlink {
 		return strings.HasPrefix(id.Target, "refs/"), nil
 	}
 	if !id.Mode.IsRegular() {
 		return false, nil
 	}
-	f, err := openGitHEAD(p, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	f, err := l.view.OpenHEAD(p)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = f.Close() }()
+	ops := l.view.FD()
+	defer func() { _ = ops.closeFile(f) }()
 	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+	if err := ops.fstat(int(f.Fd()), &st); err != nil {
 		return false, err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
@@ -754,7 +771,7 @@ func readGitHEAD(p string, id gitEntryID) (bool, error) {
 	if uint64(st.Dev) != id.Dev || uint64(st.Ino) != id.Ino {
 		return false, errSandboxWorkspaceChanged
 	}
-	b, err := io.ReadAll(io.LimitReader(f, 255))
+	b, err := ops.read(f, 255)
 	if err != nil {
 		return false, err
 	}
@@ -818,17 +835,20 @@ func (l *sandboxGitLayout) finish(ctx context.Context) {
 			if _, ok := l.ids[key]; ok {
 				return
 			}
-			p := dir
+			// A failure names the directory that holds the entry, except at
+			// the workspace root, whose failure is reported at the root
+			// itself: its parent is outside the workspace.
+			p, parent := dir, filepath.Dir(dir)
 			if dir == filepath.Clean(l.root) {
-				p = l.root
+				p, parent = l.root, dir
 			}
-			id, err := lookupID(p)
+			id, err := l.lookupID(p)
 			if err != nil {
-				l.inspectionError(dir, filepath.Dir(dir), err)
+				l.inspectionError(dir, parent, err)
 				return
 			}
 			if id.Mode != fs.ModeDir {
-				l.inspectionError(dir, filepath.Dir(dir), errSandboxWorkspaceChanged)
+				l.inspectionError(dir, parent, errSandboxWorkspaceChanged)
 				return
 			}
 			l.ids[key] = id
@@ -987,7 +1007,7 @@ func scanGitDir(ctx context.Context, d string, out *sandboxGitLayout) error {
 			continue
 		}
 		p := filepath.Join(d, name)
-		if _, err := os.Lstat(p); err == nil {
+		if _, err := out.view.Lstat(p); err == nil {
 			out.metadata = append(out.metadata, p)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return out.scanErr(p, err)
@@ -1063,7 +1083,7 @@ func (l *sandboxGitLayout) descendModules(ctx context.Context, dir string, entri
 	if fold {
 		for _, name := range []string{"hooks", "info"} {
 			lookup := gitLookupPath(dir, name)
-			id, err := lookupID(lookup)
+			id, err := l.lookupID(lookup)
 			if err != nil {
 				l.inspectionError(filepath.Join(dir, name), dir, err)
 			} else if id.Mode == fs.ModeDir {
@@ -1101,7 +1121,7 @@ func (l *sandboxGitLayout) descendModules(ctx context.Context, dir string, entri
 		}
 		hasHEAD := false
 		if l.collect && l.usesLookup(c) {
-			id, err := lookupID(gitLookupPath(c, "HEAD"))
+			id, err := l.lookupID(gitLookupPath(c, "HEAD"))
 			hasHEAD = err == nil && id.Mode != fs.ModeDir
 			if err != nil {
 				l.inspectionError(c, c, err)
@@ -1148,7 +1168,7 @@ func (l *sandboxGitLayout) listDir(p string) (entries []fs.DirEntry, ok bool, er
 	if p == "" {
 		return nil, false, nil
 	}
-	info, err := os.Lstat(p)
+	info, err := l.view.Lstat(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -1158,7 +1178,7 @@ func (l *sandboxGitLayout) listDir(p string) (entries []fs.DirEntry, ok bool, er
 	if !info.IsDir() {
 		return nil, false, nil
 	}
-	entries, err = os.ReadDir(p)
+	entries, err = l.view.ReadDir(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}

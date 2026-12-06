@@ -96,6 +96,7 @@ func TestDirReadSeams(t *testing.T) {
 	noNul.Name[1] = 1
 	embeddedNul := []unix.Dirent{darwinDirent("plain\x00zz", 1), darwinDirent("after", 2)}
 	emptyName := []unix.Dirent{darwinDirent("", 1), darwinDirent("after", 2)}
+	slashName := []unix.Dirent{darwinDirent("a/b", 1), darwinDirent("after", 2)}
 	ghost := []unix.Dirent{darwinDirent("a", 1), darwinDirent("b", 0), darwinDirent("c", 3)}
 
 	f, err := os.Open(t.TempDir())
@@ -122,6 +123,7 @@ func TestDirReadSeams(t *testing.T) {
 		{"no nul", &fakeDir{recs: []unix.Dirent{noNul}}, nil, errBadDirent, counts{1, 1, 1, 0}},
 		{"embedded nul", &fakeDir{recs: embeddedNul}, nil, errBadDirent, counts{1, 1, 1, 0}},
 		{"empty name", &fakeDir{recs: emptyName}, nil, errBadDirent, counts{1, 1, 1, 0}},
+		{"separator in a name", &fakeDir{recs: slashName}, nil, errBadDirent, counts{1, 1, 1, 0}},
 		{"inode zero", &fakeDir{recs: ghost}, []string{"a", "c"}, nil, counts{1, 1, 1, 0}},
 	}
 	for _, r := range sim {

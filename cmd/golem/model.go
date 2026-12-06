@@ -161,9 +161,15 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 	if err != nil {
 		return preparedModel{plan: in.plan, warnings: warnings, outcomes: outcomes}, err
 	}
-	thinkOpts, ignored := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
-	ceiling := resolveInputCeiling(ctx, in.models, in.plan.chain, in.plan.useCase,
+	thinkOpts, ignored, err := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
+	if err != nil {
+		return preparedModel{}, err
+	}
+	ceiling, err := resolveInputCeiling(ctx, in.models, in.plan.chain, in.plan.useCase,
 		in.inputCeiling, in.outputReserve, in.resolver != nil)
+	if err != nil {
+		return preparedModel{}, err
+	}
 	budget := agent.Budget{InputCeiling: ceiling.ceiling, OutputReserve: in.outputReserve}
 	if in.pressureWarn > 0 {
 		// The agent package owns the band layout (single source of truth for
@@ -394,8 +400,8 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 // line. A check the user interrupted says so in a fixed line: its outcomes
 // would misreport the interrupt, and its error can carry an earlier server's
 // text. Chain outcomes are drawn as entries worded for caller, styled on the
-// session's stdout; a destination denial keeps its text, escaped; anything
-// else is today's line.
+// session's stdout; a destination denial keeps its text, escaped; a refused
+// redirect is a fixed sentence; anything else is today's line.
 func refusalText(ctx context.Context, sess *replSession, lead, summary string, caller callerKind, err error) string {
 	if errors.Is(err, errConsentNotShown) {
 		return lead + escapedFailureLine(err) + "\n"
@@ -413,6 +419,9 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 	var denied *provider.DestinationDeniedError
 	if errors.As(err, &denied) {
 		return lead + escapedFailureLine(err) + "\n"
+	}
+	if errors.Is(err, provider.ErrRedirectRefused) {
+		return lead + redirectRefusedText + "\n"
 	}
 	return lead + runFailureMessage("", err) + "\n"
 }

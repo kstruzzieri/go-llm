@@ -900,3 +900,103 @@ func TestSaveThreadRetainsCommittedRevision(t *testing.T) {
 		})
 	}
 }
+
+// secondSaveFails fails the second Save: a turn saves, its compressed
+// conversation does not.
+type secondSaveFails struct {
+	SessionStore
+	saves int
+	err   error
+}
+
+func (s *secondSaveFails) Save(ctx context.Context, c conversation.Conversation) (int64, error) {
+	s.saves++
+	if s.saves == 2 {
+		return 0, s.err
+	}
+	return s.SessionStore.Save(ctx, c)
+}
+
+// The compression and hardening warnings carry their kind as a type, so a
+// host words them without reading their text; the text and every errors.Is
+// result are what they were (#857). The wanted strings are the bytes these
+// warnings had before the types existed.
+func TestRuntimeWarningsAreTyped(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := memory.OpenHardenedDB(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	store, err := conversation.NewStore(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summarizeErr, saveErr := errors.New("summarizer failed"), errors.New("compressed save failed")
+	for _, tc := range []struct {
+		name   string
+		store  SessionStore
+		sumErr error
+		cause  error
+		saving bool
+		want   string
+	}{
+		{"summarize", store, summarizeErr, summarizeErr, false, `golem: compress thread "t-summarize": summarizer failed`},
+		{"save", &secondSaveFails{SessionStore: store, err: saveErr}, nil, saveErr, true, `golem: compress thread "t-save": save compressed conversation: compressed save failed`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var warnings []error
+			r := &Runtime{onWarning: func(err error) { warnings = append(warnings, err) }, sessions: &threadStore{store: tc.store}, compress: true,
+				summarizer: func(context.Context, string, []conversation.Message) (string, error) {
+					if tc.sumErr != nil {
+						return "", tc.sumErr
+					}
+					return "summary", nil
+				}}
+			state := &threadState{conversation: conversation.Conversation{ID: "t-" + tc.name, Messages: compactExchanges(5)}}
+			if err := r.saveThread(ctx, &activeRun{}, agent.Budget{InputCeiling: 2}, state, "new question", agent.Result{Answer: "new answer"}); err != nil {
+				t.Fatal(err)
+			}
+			if len(warnings) != 1 {
+				t.Fatalf("warnings = %v, want one", warnings)
+			}
+			var cw *CompressionWarning
+			var hw *SessionHardeningWarning
+			if !errors.As(warnings[0], &cw) || cw.Saving != tc.saving || errors.As(warnings[0], &hw) {
+				t.Errorf("warning %T = %+v, want *CompressionWarning with Saving %v", warnings[0], cw, tc.saving)
+			}
+			if got := warnings[0].Error(); got != tc.want {
+				t.Errorf("Error() = %q, want %q", got, tc.want)
+			}
+			if !errors.Is(warnings[0], tc.cause) {
+				t.Errorf("errors.Is(warning, cause) = false")
+			}
+		})
+	}
+	t.Run("hardening", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "x.db")
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var warnings []error
+		r := &Runtime{onWarning: func(err error) { warnings = append(warnings, err) }}
+		r.secureThreadStore(&threadStore{db: db, path: path})
+		if len(warnings) != 1 {
+			t.Fatalf("warnings = %v, want one", warnings)
+		}
+		var hw *SessionHardeningWarning
+		var cw *CompressionWarning
+		if !errors.As(warnings[0], &hw) || errors.As(warnings[0], &cw) {
+			t.Errorf("warning %T, want *SessionHardeningWarning", warnings[0])
+		}
+		if got, want := warnings[0].Error(), `golem: secure session database: memory: "`+resolved+`" is a directory`; got != want {
+			t.Errorf("Error() = %q, want %q", got, want)
+		}
+	})
+}

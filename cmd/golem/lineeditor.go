@@ -800,7 +800,7 @@ func joinedLen(joined, parts int, seg string) int {
 func (e *editorSource) fallBack(cause error) lineSource {
 	e.fallbackOnce.Do(func() {
 		src := e.fallback()
-		_, _ = fmt.Fprintf(e.stderr, "golem: line editing unavailable (%v); using basic input\n", cause)
+		_, _ = fmt.Fprintf(e.stderr, "golem: line editing unavailable (%s); using basic input\n", causeOr(cause, "terminal setup failed"))
 		e.stopResizeDelivery()
 		e.binding.fallBack(src)
 	})

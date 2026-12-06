@@ -183,16 +183,23 @@ jobs:
       # rest under the detector. ./golem adds the native-session tests that
       # need this backend (TestNativeBackend*) or this filesystem
       # (TestSeatbeltSession*, case-insensitive APFS) (#576).
+      # GO_LLM_REQUIRE_PRIVILEGED_FIXTURES=1 makes the post-run check's
+      # foreign-owner and system-lock leaves (#885) fail instead of skip when
+      # `sudo -n` is unavailable. Only their fixture coordinator uses sudo;
+      # the check itself runs as the runner's ordinary user, which the
+      # tests assert.
       - name: Seatbelt confinement (non-race)
         if: steps.scope.outputs.tier != 'skip'
         env:
           GO_LLM_REQUIRE_SEATBELT: "1"
+          GO_LLM_REQUIRE_PRIVILEGED_FIXTURES: "1"
         run: go test -count=1 -run '^(TestSeatbelt|TestSBPL|TestProbeSeatbelt|TestScratchSeatbelt|TestNewExecBackendSeatbelt|TestNativeBackend)' ./agent/tools ./golem
 
       - name: Seatbelt confinement (race)
         if: steps.scope.outputs.tier != 'skip'
         env:
           GO_LLM_REQUIRE_SEATBELT: "1"
+          GO_LLM_REQUIRE_PRIVILEGED_FIXTURES: "1"
         run: go test -race -count=1 -run '^(TestSeatbelt|TestSBPL|TestProbeSeatbelt|TestScratchSeatbelt|TestNewExecBackendSeatbelt|TestNativeBackend)' ./agent/tools ./golem
 
       # Declared toolchain roots (#722) end to end: go build and go test with
@@ -300,6 +307,7 @@ jobs:
         if: steps.scope.outputs.tier != 'skip'
         env:
           GO_LLM_REQUIRE_SEATBELT: "1"
+          GO_LLM_REQUIRE_PRIVILEGED_FIXTURES: "1"
           GO_LLM_CI_COMMIT: ${{ github.sha }}
           GO_LLM_CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |

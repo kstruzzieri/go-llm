@@ -1427,20 +1427,6 @@ func TestNewExecBackendBwrapToolchainSentinel(t *testing.T) {
 
 // --- the post-run check for new git machinery (#802) ---
 
-// heldRunIDPattern finds the run id in a hold note's new name.
-var heldRunIDPattern = regexp.MustCompile(`\.golem-held-([^ ]*) \(`)
-
-// heldRunID returns the run id note names, failing the test unless it is
-// eight lowercase hex digits.
-func heldRunID(t *testing.T, note string) string {
-	t.Helper()
-	m := heldRunIDPattern.FindStringSubmatch(note)
-	if m == nil || !regexp.MustCompile(`^[0-9a-f]{8}$`).MatchString(m[1]) {
-		t.Fatalf("no hex run id in %q", note)
-	}
-	return m[1]
-}
-
 // heldInitNotes is the hold's notes for a new repository at rel made by git
 // init: its HEAD first, then its .git.
 func heldInitNotes(rel, id string) []string {
