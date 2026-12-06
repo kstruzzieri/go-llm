@@ -1021,6 +1021,7 @@ func TestSeatbeltLibrariesRefusals(t *testing.T) {
 			ctx := context.Background()
 			if c.scope != nil {
 				got, _ := runLibs(t, ctx, *c.scope, nil)
+				// containment: PATH-SEATBELT-LIBRARY-SCOPE
 				libEmpty(t, got)
 				got, _ = runLibs(t, ctx, f.scope(f.exe(f.at("bin/ok"), nil, ctl)), nil)
 				f.expect(got, []string{ctl}, nil)
@@ -1028,6 +1029,7 @@ func TestSeatbeltLibrariesRefusals(t *testing.T) {
 			}
 			exe := f.exe(f.at("bin/prog"), c.rpaths, append(c.loads, ctl)...)
 			got, opened := runLibs(t, ctx, f.scope(exe), c.onOpen)
+			// containment: PATH-SEATBELT-LIBRARY-SCOPE
 			f.expect(got, append([]string{ctl}, c.granted...), nil)
 			for _, p := range c.noOpen {
 				if slices.Contains(opened, p) {
@@ -1071,6 +1073,7 @@ func TestSeatbeltLibrariesExclusionLeaf(t *testing.T) {
 	if !created {
 		t.Fatal("the walk never opened the program")
 	}
+	// containment: PATH-SEATBELT-LIBRARY-SCOPE
 	f.expect(got, []string{ctl}, nil)
 }
 
@@ -1113,6 +1116,7 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 				libs = append(libs, f.dylib(f.at(fmt.Sprintf("lib/l%03d.dylib", i))))
 			}
 			got, _ := runLibs(t, ctx, f.scope(f.exe(f.at("bin/prog"), nil, libs...)), nil)
+			// containment: PATH-SEATBELT-LIBRARY-SCOPE
 			if n == 511 {
 				f.expect(got, libs, nil)
 			} else {
@@ -1532,6 +1536,7 @@ func TestSeatbeltLibrariesUnchanged(t *testing.T) {
 				t.Fatal("unchanged is false straight after the walk")
 			}
 			c.change(t, h, d)
+			// containment: PATH-SEATBELT-LIBRARY-SCOPE
 			if ok := got.unchanged(ctx); ok != c.want {
 				t.Errorf("unchanged = %v; want %v", ok, c.want)
 			}
@@ -1577,6 +1582,7 @@ func TestSeatbeltLibrariesUnchangedContributingRoute(t *testing.T) {
 	t.Run("exclusion retargeted onto a granted folder", func(t *testing.T) {
 		f, got, _ := build(t)
 		libReplaceLink(t, f.home+"/.config", f.tree+"/opt/lib")
+		// containment: PATH-SEATBELT-LIBRARY-SCOPE
 		if got.unchanged(ctx) {
 			t.Error("unchanged after an exclusion moved onto a granted folder")
 		}
@@ -1652,6 +1658,7 @@ func TestSeatbeltLibrariesOneRoutePerSpelling(t *testing.T) {
 	if reads != 2 {
 		t.Fatalf("the walk read the link %d times; want 2", reads)
 	}
+	// containment: PATH-SEATBELT-LIBRARY-SCOPE
 	libEmpty(t, got)
 }
 
@@ -1683,6 +1690,7 @@ func TestSeatbeltLibrariesFileChangedDuringWalk(t *testing.T) {
 			if !changed {
 				t.Fatal("the walk never opened the second library")
 			}
+			// containment: PATH-SEATBELT-LIBRARY-SCOPE
 			libEmpty(t, got)
 		})
 	}
@@ -1793,6 +1801,7 @@ func TestSeatbeltLibrariesUnchangedDirectories(t *testing.T) {
 		f, got := build(t)
 		libMust(t, os.Mkdir(f.tree+"/side.new", 0o755), "make the replacement folder")
 		libMust(t, unix.RenamexNp(f.tree+"/side.new", f.tree+"/side", unix.RENAME_SWAP), "swap the replacement in")
+		// containment: PATH-SEATBELT-LIBRARY-SCOPE
 		if ok := got.unchanged(ctx); ok {
 			t.Errorf("unchanged = %v after a route folder was replaced; want false", ok)
 		}
@@ -2024,6 +2033,7 @@ func TestSeatbeltPrepareRefusesChangedLibrary(t *testing.T) {
 				}
 				return
 			}
+			// containment: PATH-SEATBELT-LIBRARY-SCOPE
 			libRefusal(t, err)
 			assertEmptyDir(t, p.tempBase)
 		})
@@ -2070,6 +2080,7 @@ func TestSeatbeltDispatchRefusesChangedLibrary(t *testing.T) {
 					}
 					return
 				}
+				// containment: PATH-SEATBELT-LIBRARY-SCOPE
 				libRefusal(t, err)
 				if spawned != 0 || proc != nil {
 					t.Errorf("spawned after the refusal: %d, process %v", spawned, proc != nil)
@@ -2499,6 +2510,7 @@ func TestSeatbeltLinkedLibrariesHostile(t *testing.T) {
 			if len(res.Stderr) != 0 {
 				t.Errorf("stderr carries %d bytes; want none", len(res.Stderr))
 			}
+			// containment: PATH-SEATBELT-LIBRARY-READ
 			if res.ExitCode != 0 || string(res.Stdout) != c.want {
 				t.Errorf("exit %d, stdout %d bytes (want %d), first differing line %d",
 					res.ExitCode, len(res.Stdout), len(c.want), libFirstDiff(string(res.Stdout), c.want))
@@ -2510,6 +2522,7 @@ func TestSeatbeltLinkedLibrariesHostile(t *testing.T) {
 			if !c.granted {
 				refused = append(refused, lib)
 			}
+			// containment: PATH-SEATBELT-LIBRARY-READ
 			for _, p := range refused {
 				if strings.Contains(tap.profile, `"`+p+`"`) {
 					t.Error("the profile names a refused fixture path")

@@ -685,6 +685,106 @@
       "artifacts": []
     },
     {
+      "id": "PATH-SEATBELT-LIBRARY-READ",
+      "source": "issue-923",
+      "requirement": "Under the Seatbelt backend a program outside the workspace that weak-links three files and opens each reads only the eligible one: a valid Mach-O library inside an excluded credential store (a synthetic home's .ssh) and a plain text file named as a library both fail with EPERM, while a library outside every blocked place is granted and read. A copy of the program built in the workspace is refused that library too, the profile names none of the refused paths, and no fixture content reaches the command's output. Outside this row: a process outside the sandbox running as the same user can swap or edit a granted library or link after admission, and the command can then read what is there for the job's lifetime; a program outside the workspace that the model wrote in an earlier session still has its load commands read, and gets only single-named Mach-O libraries outside the excluded stores; and a library host whose agent can write outside the workspace during the same session brings that case back (see the SandboxConfig doc comment).",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLinkedLibrariesHostile",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLinkedLibrariesHostile"
+        }
+      ],
+      "profiles": [
+        "seatbelt"
+      ],
+      "mutations": [],
+      "artifacts": []
+    },
+    {
+      "id": "PATH-SEATBELT-LIBRARY-SCOPE",
+      "source": "issue-923",
+      "requirement": "The Seatbelt library walk grants a read-only file literal only to a regular MH_DYLIB with one name, one install name and this CPU's plain slice, opened without following a link or blocking and checked on the descriptor it parses, and a metadata literal only to a link on its route. It grants nothing for a program that is not the approved object or carries LC_DYLD_ENVIRONMENT, nor through a program or route that passes through the workspace, the scratch source, the temp base, the data-volume root or an excluded credential or go-llm store, by spelling or by identity. Over a work bound (512 images, 8192 candidate attempts, 16 MiB of load commands, 64 run paths per image, 65536 route nodes), when its context ends or when it sees a library change during the walk, it grants nothing at all; a spelling or link target over 1024 bytes is refused before it is followed. A library, link, route folder or exclusion that changed after the walk refuses the command at prepare's admission check and at dispatch. Outside this row: changes by a same-user process after admission, a program the model wrote outside the workspace in an earlier session, and a library host whose agent can write outside the workspace in the same session (see PATH-SEATBELT-LIBRARY-READ).",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesRefusals",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesRefusals"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesExclusionLeaf",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesExclusionLeaf"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesBounds",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesBounds"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesFileChangedDuringWalk",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesFileChangedDuringWalk"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesOneRoutePerSpelling",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesOneRoutePerSpelling"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesUnchanged",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesUnchanged"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesUnchangedContributingRoute",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesUnchangedContributingRoute"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesUnchangedDirectories",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesUnchangedDirectories"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPrepareRefusesChangedLibrary",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltPrepareRefusesChangedLibrary"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltDispatchRefusesChangedLibrary",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltDispatchRefusesChangedLibrary"
+        }
+      ],
+      "profiles": [
+        "seatbelt"
+      ],
+      "mutations": [],
+      "artifacts": []
+    },
+    {
       "id": "MUT-WRITE",
       "source": "issue-452:53",
       "requirement": "A parent directory substituted at any write phase (before and after the temporary file, before the rename) never lets the write reach the outside-root or guard-denied sibling canaries (#552).",
