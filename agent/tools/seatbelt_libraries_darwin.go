@@ -49,9 +49,11 @@ const (
 	seatbeltLibraryMaxNodes = 1 << 16
 )
 
-// seatbeltLibraryMaxPath caps a spelling the walk resolves and a link
-// target it follows: darwin's MAXPATHLEN, past which dyld cannot open a
-// path either. A longer one refuses that candidate only.
+// seatbeltLibraryMaxPath caps a spelling the walk resolves, checked before
+// a candidate is built, and a link target it follows, checked by the
+// shared walk before the target is followed: darwin's MAXPATHLEN, past
+// which dyld cannot open a path either. A longer one refuses that candidate
+// only.
 const seatbeltLibraryMaxPath = unix.PathMax
 
 // errSeatbeltLibraryChanged ends a walk that saw one spelling resolve two
@@ -221,8 +223,9 @@ type seatbeltLibraryFound struct {
 // seatbeltLibraryRouteTo walks spelled (seatbeltWalkLinks) with every node
 // checked against b, and ctx alive, before the walk uses it. A missing
 // component returns the walk's error (fs.ErrNotExist); a refusal, any other
-// error, a spelling or link target longer than seatbeltLibraryMaxPath or a
-// leaf that is not a regular file returns an error that is not. When nodes
+// error (a link target longer than seatbeltLibraryMaxPath among them), a
+// spelling longer than that or a leaf that is not a regular file returns an
+// error that is not. When nodes
 // is set, the route's nodes are charged to it before they are stamped:
 // errSeatbeltLibraryBudget if that would go negative.
 func seatbeltLibraryRouteTo(ctx context.Context, b seatbeltLibraryBlocked, spelled string, nodes *int) (seatbeltLibraryFound, error) {
@@ -257,9 +260,6 @@ func seatbeltLibraryRouteTo(ctx context.Context, b seatbeltLibraryBlocked, spell
 		target := ""
 		if n.info.Mode()&os.ModeSymlink != 0 {
 			target = links[j].target
-			if len(target) > seatbeltLibraryMaxPath {
-				return seatbeltLibraryFound{}, errSeatbeltWalkRefused
-			}
 			f.links = append(f.links, n.path)
 			j++
 		}
@@ -423,7 +423,8 @@ func seatbeltExpandLoader(p, dir, exeDir string) (base, rest string, ok bool) {
 // resolve tries name's candidates in order, each charged as an attempt
 // before it is built or looked up: @rpath/ walks f's entries, then each
 // parent frame's; any other name that is a candidate is one. A name that
-// can make no candidate charges nothing. It stops at the first found file
+// can make no candidate charges nothing; a candidate longer than
+// seatbeltLibraryMaxPath is refused before it is built. It stops at the first found file
 // or at any refusal; only a work bound, an ended context or a change seen
 // during the walk is an error.
 func (w *seatbeltLibraryWalk) resolve(img *seatbeltLibraryImage, f *seatbeltRpathFrame, dir, name string) error {
@@ -432,6 +433,9 @@ func (w *seatbeltLibraryWalk) resolve(img *seatbeltLibraryImage, f *seatbeltRpat
 			for _, d := range fr.own {
 				if err := w.charge(); err != nil {
 					return err
+				}
+				if !seatbeltCandidateFits(d, "/", rest) {
+					return nil // refused: the name's search ends
 				}
 				if done, err := w.try(img, f, d+"/"+rest); done || err != nil {
 					return err
@@ -447,8 +451,21 @@ func (w *seatbeltLibraryWalk) resolve(img *seatbeltLibraryImage, f *seatbeltRpat
 	if err := w.charge(); err != nil {
 		return err
 	}
+	if !seatbeltCandidateFits(base, rest) {
+		return nil
+	}
 	_, err := w.try(img, f, base+rest)
 	return err
+}
+
+// seatbeltCandidateFits reports whether the candidate parts join into is at
+// most seatbeltLibraryMaxPath bytes, without building it.
+func seatbeltCandidateFits(parts ...string) bool {
+	n := 0
+	for _, p := range parts {
+		n += len(p)
+	}
+	return n <= seatbeltLibraryMaxPath
 }
 
 func (w *seatbeltLibraryWalk) charge() error {

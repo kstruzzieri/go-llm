@@ -644,7 +644,8 @@ var (
 // syscall.ENOTDIR, and a name after it is the *fs.PathError (lstat, ENOTDIR)
 // the kernel would give that lookup, never fs.ErrNotExist. Lstat and Readlink
 // failures come back as the filesystem returned them, so a missing component
-// is fs.ErrNotExist.
+// is fs.ErrNotExist. A link target longer than seatbeltLibraryMaxPath ends
+// the walk as a refusal (errSeatbeltWalkRefused) before it is followed.
 func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]seatbeltWalkNode, seatbeltWalkNode, error) {
 	var none seatbeltWalkNode
 	observe := func(p string) (seatbeltWalkNode, error) {
@@ -706,6 +707,13 @@ func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]se
 		if n.target, err = seatbeltReadlink(n.path); err != nil {
 			return nil, none, err
 		}
+		// Checked before the target is followed, so an over-long target
+		// refuses the candidate rather than reading as a miss. symlink(2)
+		// refuses a target of MAXPATHLEN bytes or more, so on a local volume
+		// only a substituted Readlink reaches this.
+		if len(n.target) > seatbeltLibraryMaxPath {
+			return nil, none, fmt.Errorf("tools: seatbelt walk symlinks: link target too long: %w", errSeatbeltWalkRefused)
+		}
 		links = append(links, n)
 		if filepath.IsAbs(n.target) {
 			route = route[:1]
@@ -719,7 +727,8 @@ func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]se
 // returns every symlink it traverses at its canonical-parent spelling: the
 // path Seatbelt checks when execvp reads that link. The walk must end at
 // canonExe, the target the identity check approved; any other end, or more
-// than seatbeltMaxSymlinkHops links, fails closed.
+// than seatbeltMaxSymlinkHops links, fails closed, as does a link target
+// longer than MAXPATHLEN, which a local volume cannot hold.
 func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
 	nodes, leaf, err := seatbeltWalkLinks(spelled, nil)
 	if errors.Is(err, errSeatbeltWalkHops) {

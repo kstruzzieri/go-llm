@@ -138,6 +138,7 @@ func TestSeatbeltWalkLinks(t *testing.T) {
 		err       error    // the one sentinel the error must match; nil: success
 		log       []string // the exact lookup and allow sequence, when pinned
 		readlinks int      // the exact Readlink count, when nonzero
+		long      string   // a link whose Readlink returns a 1025-byte target
 	}{
 		{
 			name:    "homebrew opt link then in-keg link",
@@ -193,9 +194,23 @@ func TestSeatbeltWalkLinks(t *testing.T) {
 			err: errSeatbeltWalkRefused, log: walkLog("a", "a/b"),
 		},
 		{name: "refuse leaf", spelled: in("a/x"), refuse: in("a/x"), err: errSeatbeltWalkRefused, log: walkLog("a", "a/x")},
+		{
+			name: "link target over 1024 bytes", spelled: in("l/../x"), long: in("l"),
+			err: errSeatbeltWalkRefused, log: walkLog("l@"),
+		},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			rec := recordSeatbeltWalk(t, row.vanish)
+			if row.long != "" {
+				readlink := seatbeltReadlink // the recorder's
+				seatbeltReadlink = func(p string) (string, error) {
+					target, err := readlink(p)
+					if p == row.long {
+						return "a" + strings.Repeat("/", 1025-2) + "b", err // a/b, padded
+					}
+					return target, err
+				}
+			}
 			links, leaf, err := seatbeltWalkLinks(row.spelled, func(n seatbeltWalkNode) error {
 				rec.log = append(rec.log, "allow "+n.path)
 				fi := rec.seen[n.path]
@@ -1263,14 +1278,47 @@ func TestSeatbeltLibrariesBounds(t *testing.T) {
 			ln := f.link(f.at("lib/libln.dylib"), "liblong.dylib")
 			target := libPadded(t, ".", "liblong.dylib", n)
 			libSeamReadlink(t, func(p string) (string, bool) { return target, p == ln })
-			got, _ := runLibs(t, ctx, f.scope(f.exe(f.at("bin/prog"), nil, ln, ctl)), nil)
+			got, _ := runLibs(t, ctx, f.scope(f.exe(f.at("bin/prog"), nil, ctl, ln)), nil)
 			if n == 1024 {
-				f.expect(got, []string{long, ctl}, []string{ln})
+				f.expect(got, []string{ctl, long}, []string{ln})
+			} else {
+				f.expect(got, []string{ctl}, nil)
+			}
+		})
+		// The first rpath entry holds a link whose target ends at a missing
+		// file: at 1024 bytes that is a miss and the search goes on to the
+		// second entry; at 1025 it refuses the name before the target is
+		// followed, so the second entry is never tried.
+		t.Run(fmt.Sprintf("link target of %d bytes ending at a missing file", n), func(t *testing.T) {
+			f := newLibFix(t)
+			ctl := f.dylib(f.at("lib/libctl.dylib"))
+			ln := f.link(f.at("a/libm.dylib"), "missing.dylib")
+			later := f.dylib(f.at("b/libm.dylib"))
+			target := libPadded(t, ".", "missing.dylib", n)
+			libSeamReadlink(t, func(p string) (string, bool) { return target, p == ln })
+			exe := f.exe(f.at("bin/prog"), []string{f.tree + "/a", f.tree + "/b"}, ctl, "@rpath/libm.dylib")
+			got, _ := runLibs(t, ctx, f.scope(exe), nil)
+			if n == 1024 {
+				f.expect(got, []string{ctl, later}, nil)
 			} else {
 				f.expect(got, []string{ctl}, nil)
 			}
 		})
 	}
+	// A target that would make the walk stamp more nodes than the bound
+	// is refused before it is followed, so it never reaches the node bound
+	// and the earlier grant stays.
+	t.Run("link target long enough to pass the node bound", func(t *testing.T) {
+		f := newLibFix(t)
+		ctl := f.dylib(f.at("lib/libctl.dylib"))
+		f.dylib(f.at("lib/liblong.dylib"))
+		libMust(t, os.Mkdir(f.at("lib/x"), 0o755), "make the padding folder")
+		ln := f.link(f.at("lib/libln.dylib"), "liblong.dylib")
+		target := strings.Repeat("x/../", 1<<16) + "liblong.dylib"
+		libSeamReadlink(t, func(p string) (string, bool) { return target, p == ln })
+		got, _ := runLibs(t, ctx, f.scope(f.exe(f.at("bin/prog"), nil, ctl, ln)), nil)
+		f.expect(got, []string{ctl}, nil)
+	})
 	// The context ends at an open: of a library with more to resolve after
 	// it, and of the walk's last candidate (a refused file loaded by the
 	// last queued image, so only the walk's final check can see the end).
@@ -1650,6 +1698,25 @@ func TestSeatbeltLibrariesNameWork(t *testing.T) {
 		}
 		got, _ := runLibs(t, context.Background(), f.scope(f.exe(f.at("bin/prog"), nil, append(loads, ctl)...)), nil)
 		f.expect(got, []string{ctl}, nil)
+	})
+	t.Run("candidate length is summed before the candidate is built", func(t *testing.T) {
+		for _, c := range []struct {
+			parts []string
+			fits  bool
+		}{
+			{[]string{strings.Repeat("d", 1000), "/", strings.Repeat("r", 23)}, true},
+			{[]string{strings.Repeat("d", 1000), "/", strings.Repeat("r", 24)}, false},
+			{[]string{strings.Repeat("d", 1000), strings.Repeat("r", 24)}, true},
+			{[]string{strings.Repeat("d", 1000), strings.Repeat("r", 25)}, false},
+		} {
+			n := 0
+			for _, p := range c.parts {
+				n += len(p)
+			}
+			if seatbeltCandidateFits(c.parts...) != c.fits {
+				t.Errorf("a candidate of %d bytes in %d parts: fits = %v; want %v", n, len(c.parts), !c.fits, c.fits)
+			}
+		}
 	})
 	t.Run("an image without usable run paths shares its loader's frame", func(t *testing.T) {
 		w := &seatbeltLibraryWalk{exeDir: "/exe"}
