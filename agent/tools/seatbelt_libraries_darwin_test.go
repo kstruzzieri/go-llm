@@ -2261,7 +2261,7 @@ func TestSeatbeltProbeProfileUnchanged(t *testing.T) {
 		"printf '%s\\0' \"$@\" > '"+argsFile+"'\n"+
 			"printf '%s\\n%s\\n' \"$PWD\" \"$TMPDIR\" > '"+envFile+"'\n")
 	if err := probeSeatbelt(context.Background(), probeBackend(t, fake)); err != nil {
-		t.Fatalf("probe of a working applier failed: %v", err)
+		t.Fatal("probe of a working applier failed") // its error carries the applier's output
 	}
 	raw, err := os.ReadFile(argsFile)
 	libMust(t, err, "read the probe's argv")
@@ -2329,7 +2329,8 @@ func libRealBackend(t *testing.T) (*seatbeltBackend, *libProfileTap) {
 	t.Helper()
 	backend, err := newSeatbeltExecBackend(seatbeltTestCfg())
 	if err != nil {
-		t.Fatal(err)
+		// Fixed text: a failed probe's error carries its output.
+		t.Fatal("the Seatbelt backend could not be built")
 	}
 	sb := backend.(*seatbeltBackend)
 	tap := &libProfileTap{commandRunner: sb.runner}
@@ -2579,6 +2580,19 @@ func libCount(notes []string, note string) int {
 	return n
 }
 
+// libRunCommand is postRunGitCommand under seatbeltTestCfg with a fixed
+// failure message: the harness's error can quote the argv, the tool result
+// or the model's message, so only their counts and sizes are reported.
+func libRunCommand(t *testing.T, ws string, argv ...string) (operator []string, toolResult, modelResult string) {
+	t.Helper()
+	operator, toolResult, modelResult, err := runPostRunGitCommand(context.Background(), seatbeltTestCfg(), ws, nil, argv...)
+	if err != nil {
+		t.Fatalf("the run_command harness failed: %d operator notes, a %d-byte tool result, a %d-byte model copy",
+			len(operator), len(toolResult), len(modelResult))
+	}
+	return operator, toolResult, modelResult
+}
+
 // TestSeatbeltBlockedLoadHintForeground: through the public run_command
 // under the real sandbox-exec, with the operator's sink installed by
 // WithSandboxNotice, the allowed sibling runs clean with no note, and the
@@ -2597,7 +2611,7 @@ func TestSeatbeltBlockedLoadHintForeground(t *testing.T) {
 		{"refused library", refused, false, []string{seatbeltLoaderNote, SeatbeltLoadBlockedNote}, []string{SeatbeltLoadBlockedNote}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			operator, toolResult, modelResult := postRunGitCommand(t, context.Background(), seatbeltTestCfg(), ws, nil, c.prog)
+			operator, toolResult, modelResult := libRunCommand(t, ws, c.prog)
 			if strings.HasPrefix(toolResult, "exit code: 0\n") != c.exit0 {
 				t.Fatalf("exit 0 = %v; want %v", !c.exit0, c.exit0)
 			}
@@ -2626,7 +2640,7 @@ func TestSeatbeltBlockedLoadHintPrinted(t *testing.T) {
 	libRealHome(t)
 	ws := canonTempDirT(t)
 	script := `echo "visible (blocked by sandbox)" >&2; echo ".env:3:NAME=` + screenEnvValue + `" >&2`
-	operator, toolResult, modelResult := postRunGitCommand(t, context.Background(), seatbeltTestCfg(), ws, nil, "/bin/bash", "-c", script)
+	operator, toolResult, modelResult := libRunCommand(t, ws, "/bin/bash", "-c", script)
 	want := "exit code: 0\n" +
 		"note: credential screen: 1 match(es) withheld from output (credential_path)\n" +
 		"note: " + SeatbeltLoadBlockedNote + "\n" +
