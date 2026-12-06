@@ -10,13 +10,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -1792,4 +1795,684 @@ func TestSeatbeltLibrariesUnchangedDirectories(t *testing.T) {
 			t.Errorf("unchanged = %v after a route folder was replaced; want false", ok)
 		}
 	})
+}
+
+// --- The walk wired into prepare, and proof under real Seatbelt ---
+
+// libPrep is a prepare-level fixture: libFix's folders with HOME and
+// XDG_DATA_HOME pointed at its synthetic ones (prepare reads both from the
+// environment), and a backend with fake delegates whose temp base is the
+// fixture's, so the private temp also lies outside the tree.
+type libPrep struct {
+	*libFix
+	b       *seatbeltBackend
+	runner  *captureRunner
+	starter *captureStarter
+}
+
+func newLibPrep(t *testing.T) *libPrep {
+	t.Helper()
+	f := newLibFix(t)
+	t.Setenv("HOME", f.home)
+	t.Setenv("XDG_DATA_HOME", f.xdg)
+	runner, starter := &captureRunner{}, &captureStarter{proc: &fakeProcess{}}
+	b, _ := testSeatbeltBackend(t, runner)
+	b.starter, b.tempBase = starter, f.tempBase
+	return &libPrep{libFix: f, b: b, runner: runner, starter: starter}
+}
+
+// spec is the exec spec for the program spelled, approved as the object
+// the spelling names now.
+func (p *libPrep) spec(spelled string) execSpec {
+	p.t.Helper()
+	return execSpec{Path: spelled, Argv: []string{spelled}, Dir: p.ws, Env: []string{"PATH=/usr/bin", "HOME=" + p.home},
+		WorkspaceRoot: p.ws, ExeIdentity: libStat(p.t, spelled), Screen: testScreen()}
+}
+
+// prepare runs prepare on spec, releases the pin and the private temp, and
+// returns the wrapped spec and the layout.
+func (p *libPrep) prepare(spec execSpec) (execSpec, sandboxGitLayout) {
+	p.t.Helper()
+	wrapped, layout, cleanup, err := p.b.prepareContext(context.Background(), spec)
+	libMust(p.t, err, "prepare")
+	closePin(layout)
+	libMust(p.t, cleanup(), "clean the private temp")
+	return wrapped, layout
+}
+
+// baseline is prepare's wrapped spec with no library walk at all: without
+// a usable home the walk grants nothing, so the profile comes from today's
+// inputs alone.
+func (p *libPrep) baseline(spec execSpec) execSpec {
+	p.t.Helper()
+	p.t.Setenv("HOME", "")
+	defer p.t.Setenv("HOME", p.home)
+	w, _ := p.prepare(spec)
+	return w
+}
+
+// libProfile is the wrapped spec's profile with its private temp, which
+// differs on every prepare, spelled as one fixed path.
+func libProfile(t *testing.T, w execSpec) string {
+	t.Helper()
+	return strings.ReplaceAll(w.Argv[2], tmpdirOf(t, w.Env), "/private-temp")
+}
+
+var libLiteralRE = regexp.MustCompile(`\(literal "([^"\\]*)"\)`)
+
+// libLiterals is every literal path of prof's (allow op ...) form.
+func libLiterals(t *testing.T, prof, op string) []string {
+	t.Helper()
+	var out []string
+	for _, m := range libLiteralRE.FindAllStringSubmatch(blockOf(t, prof, op), -1) {
+		out = append(out, m[1])
+	}
+	return out
+}
+
+// libAdded returns, for each allow form that names files, the literal
+// paths with adds to base, and fails the test unless with is base plus
+// exactly those literal lines: no other rule, spine or subpath changed.
+func libAdded(t *testing.T, with, base string) map[string][]string {
+	t.Helper()
+	added := map[string][]string{}
+	stripped := with
+	for _, op := range []string{"process-exec*", "file-read*", "file-read-metadata"} {
+		was := libLiterals(t, base, op)
+		for _, p := range libLiterals(t, with, op) {
+			if !slices.Contains(was, p) {
+				added[op] = append(added[op], p)
+				stripped = strings.Replace(stripped, "\n  (literal \""+p+"\")", "", 1)
+			}
+		}
+	}
+	if stripped != base {
+		t.Error("the profile changed beyond the literals it gained")
+	}
+	return added
+}
+
+// TestSeatbeltPrepareGrantsLinkedLibraries: prepare gives an outside
+// program's libraries one read literal each and each link on their routes
+// one metadata literal, and nothing else: no exec literal, no spine, no
+// subpath; the grant carries an admission re-check. The same libraries
+// linked by a program in the workspace, and the same outside program run
+// through a workspace link, gain nothing and carry none.
+func TestSeatbeltPrepareGrantsLinkedLibraries(t *testing.T) {
+	p := newLibPrep(t)
+	h := p.homebrew()
+	spec := p.spec(h.exe)
+	with, layout := p.prepare(spec)
+	added := libAdded(t, libProfile(t, with), libProfile(t, p.baseline(spec)))
+	p.same("exec additions", added["process-exec*"], nil)
+	p.same("read additions", added["file-read*"], []string{h.rl, h.jq})
+	p.same("metadata additions", added["file-read-metadata"], []string{h.opt, h.rlLink, h.jqLink})
+	if layout.admitted == nil {
+		t.Error("a profile that gained literals carries no admission re-check")
+	}
+	wsProg := p.exe(p.under(p.ws, "ws", "bin/prog"), []string{p.tree + "/Cellar/jq/1.7/lib"},
+		p.tree+"/opt/rl/lib/librl.8.dylib", "@rpath/libjq.1.dylib")
+	viaLink := p.link(p.under(p.ws, "ws", "jq"), h.exe)
+	for _, spelled := range []string{wsProg, viaLink} {
+		w, layout := p.prepare(p.spec(spelled))
+		for _, x := range []string{h.rl, h.jq, h.opt, h.rlLink, h.jqLink} {
+			if strings.Contains(w.Argv[2], `"`+x+`"`) {
+				t.Errorf("%s: the profile names %s", p.label(spelled), p.label(x))
+			}
+		}
+		if layout.admitted != nil {
+			t.Errorf("%s: a profile with no library grant carries a re-check", p.label(spelled))
+		}
+	}
+}
+
+// libChangeFix is the fixture the identity-change tables share: readline's
+// keg through opt/rl and an in-keg link, and libx reached through a side
+// folder and "..", linked by a program outside the workspace.
+type libChangeFix struct {
+	rl, x, opt, side, exe string
+}
+
+func (p *libPrep) changeFix() libChangeFix {
+	var c libChangeFix
+	c.rl = p.dylib(p.at("Cellar/rl/8.3/lib/librl.8.3.dylib"))
+	p.link(p.at("Cellar/rl/8.3/lib/librl.8.dylib"), "librl.8.3.dylib")
+	c.opt = p.link(p.at("opt/rl"), "../Cellar/rl/8.3")
+	c.x = p.dylib(p.at("lib/libx.dylib"))
+	c.side = p.at("side")
+	libMust(p.t, os.Mkdir(c.side, 0o755), "make the side folder")
+	c.exe = p.exe(p.at("bin/prog"), nil, p.tree+"/opt/rl/lib/librl.8.dylib", p.tree+"/side/../lib/libx.dylib")
+	return c
+}
+
+// libChanges are the changes admission must catch, each made after the
+// library walk, with an untouched control first. The swapped route folder
+// leads to the same leaf by the same resolved path, so only the route's
+// own nodes show it.
+var libChanges = []struct {
+	name   string
+	change func(t *testing.T, p *libPrep, c libChangeFix)
+}{
+	{"untouched", func(*testing.T, *libPrep, libChangeFix) {}},
+	{"file replaced", func(t *testing.T, _ *libPrep, c libChangeFix) { libReplaceFile(t, c.rl) }},
+	{"file edited in place", func(t *testing.T, _ *libPrep, c libChangeFix) { libAppend(t, c.x) }},
+	{"link retargeted", func(t *testing.T, p *libPrep, c libChangeFix) {
+		p.dylib(p.at("Cellar/rl/8.4/lib/librl.8.3.dylib"))
+		p.link(p.at("Cellar/rl/8.4/lib/librl.8.dylib"), "librl.8.3.dylib")
+		libReplaceLink(t, c.opt, "../Cellar/rl/8.4")
+	}},
+	{"route folder swapped for a link to its moved self", func(t *testing.T, _ *libPrep, c libChangeFix) {
+		libMust(t, os.Rename(c.side, c.side+".moved"), "move the side folder")
+		libMust(t, os.Symlink("side.moved", c.side), "link the side folder to its new name")
+	}},
+}
+
+// libRefusal fails the test unless err is exactly the fixed library
+// refusal, with no note and no path.
+func libRefusal(t *testing.T, err error) {
+	t.Helper()
+	switch {
+	case err == nil:
+		t.Fatal("admitted")
+	case !errors.Is(err, errSeatbeltLibraryChanged):
+		t.Fatal("refused, but not as a changed library")
+	case err.Error() != errSeatbeltLibraryChanged.Error():
+		t.Error("the refusal carries more than its fixed text")
+	}
+}
+
+// TestSeatbeltPrepareRefusesChangedLibrary: a granted file replaced or
+// edited, a link on a route retargeted, or a folder on a route swapped for
+// a link, during prepare's workspace walk, refuses the command at
+// prepare's own admission check with the fixed refusal, and the private
+// temp is cleaned. Untouched, the same fixture is admitted with its grant.
+func TestSeatbeltPrepareRefusesChangedLibrary(t *testing.T) {
+	for _, c := range libChanges {
+		t.Run(c.name, func(t *testing.T) {
+			p := newLibPrep(t)
+			fx := p.changeFix()
+			changed := false
+			p.b.inspect = func(ctx context.Context, v sandboxRootView, root string) (sandboxGitLayout, error) {
+				c.change(t, p, fx)
+				changed = true
+				return inspectSandboxWorkspaceNamed(ctx, v, root)
+			}
+			wrapped, layout, cleanup, err := p.b.prepareContext(context.Background(), p.spec(fx.exe))
+			if !changed {
+				t.Fatal("prepare never walked the workspace")
+			}
+			if c.name == "untouched" {
+				libMust(t, err, "prepare")
+				closePin(layout)
+				libMust(t, cleanup(), "clean the private temp")
+				if !strings.Contains(wrapped.Argv[2], `(literal "`+fx.x+`")`) {
+					t.Error("the control was not granted its library")
+				}
+				return
+			}
+			libRefusal(t, err)
+			assertEmptyDir(t, p.tempBase)
+		})
+	}
+}
+
+// TestSeatbeltDispatchRefusesChangedLibrary: the same changes made after
+// prepare, just before launch, refuse the command at dispatch, foreground
+// and background: nothing spawns and the private temp is cleaned.
+// Untouched, the same fixture launches.
+func TestSeatbeltDispatchRefusesChangedLibrary(t *testing.T) {
+	for _, c := range libChanges {
+		for _, lifetime := range seatbeltLifetimes {
+			t.Run(c.name+"/"+lifetime, func(t *testing.T) {
+				p := newLibPrep(t)
+				fx := p.changeFix()
+				changed := false
+				p.b.beforeLaunch = func() {
+					c.change(t, p, fx)
+					changed = true
+				}
+				var err error
+				var proc backgroundProcess
+				if lifetime == "foreground" {
+					_, err = p.b.Run(context.Background(), p.spec(fx.exe))
+				} else {
+					proc, err = p.b.StartContext(context.Background(), p.spec(fx.exe), io.Discard, io.Discard)
+				}
+				if !changed {
+					t.Fatal("the command never reached dispatch")
+				}
+				spawned := p.runner.called + p.starter.called
+				if c.name == "untouched" {
+					libMust(t, err, "launch")
+					if proc != nil {
+						_, _, _ = proc.Wait()
+					}
+					if spawned != 1 {
+						t.Errorf("spawned %d times; want 1", spawned)
+					}
+					return
+				}
+				libRefusal(t, err)
+				if spawned != 0 || proc != nil {
+					t.Errorf("spawned after the refusal: %d, process %v", spawned, proc != nil)
+				}
+				assertEmptyDir(t, p.tempBase)
+			})
+		}
+	}
+}
+
+// TestSeatbeltDispatchLibraryGrantKeepsCancellation: a command carrying a
+// library re-check whose context ends just before launch is refused with
+// the context's error, not as a changed library, so its result keeps the
+// cancellation's class; nothing spawns.
+func TestSeatbeltDispatchLibraryGrantKeepsCancellation(t *testing.T) {
+	p := newLibPrep(t)
+	fx := p.changeFix()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.b.beforeLaunch = cancel
+	_, err := p.b.Run(ctx, p.spec(fx.exe))
+	if !errors.Is(err, context.Canceled) || errors.Is(err, errSeatbeltLibraryChanged) {
+		t.Error("a canceled launch was not refused as a cancellation")
+	}
+	if p.runner.called != 0 {
+		t.Error("spawned after the cancellation")
+	}
+	assertEmptyDir(t, p.tempBase)
+}
+
+// TestSeatbeltPrepareLinkMetadataOnlyGrant: the only library lies under a
+// declared root behind a link outside it, so the profile gains that link's
+// metadata literal alone, and the grant still carries the re-check:
+// retargeting the link during the walk refuses.
+func TestSeatbeltPrepareLinkMetadataOnlyGrant(t *testing.T) {
+	p := newLibPrep(t)
+	p.dylib(p.at("decl/1/lib/libd.dylib"))
+	p.dylib(p.at("decl/2/lib/libd.dylib"))
+	opt := p.link(p.at("opt/d"), "../decl/1")
+	exe := p.exe(p.at("bin/prog"), nil, p.tree+"/opt/d/lib/libd.dylib")
+	p.b.roots = []string{p.at("decl")}
+	spec := p.spec(exe)
+	with, layout := p.prepare(spec)
+	added := libAdded(t, libProfile(t, with), libProfile(t, p.baseline(spec)))
+	p.same("exec additions", added["process-exec*"], nil)
+	p.same("read additions", added["file-read*"], nil)
+	p.same("metadata additions", added["file-read-metadata"], []string{opt})
+	if layout.admitted == nil {
+		t.Error("a link-only grant carries no admission re-check")
+	}
+	p.b.inspect = func(ctx context.Context, v sandboxRootView, root string) (sandboxGitLayout, error) {
+		libReplaceLink(t, opt, "../decl/2")
+		return inspectSandboxWorkspaceNamed(ctx, v, root)
+	}
+	_, _, _, err := p.b.prepareContext(context.Background(), spec)
+	libRefusal(t, err)
+	assertEmptyDir(t, p.tempBase)
+}
+
+// TestSeatbeltPrepareNoAdditionKeepsAdmission: a program outside the
+// workspace that links only system libraries keeps today's profile and
+// today's admission: no re-check, so a change to the program itself during
+// the walk is not refused (the approved-object check before it still binds
+// the program, as today).
+func TestSeatbeltPrepareNoAdditionKeepsAdmission(t *testing.T) {
+	p := newLibPrep(t)
+	exe := p.exe(p.at("bin/prog"), nil, "/usr/lib/libSystem.B.dylib")
+	spec := p.spec(exe)
+	with, layout := p.prepare(spec)
+	if libProfile(t, with) != libProfile(t, p.baseline(spec)) {
+		t.Error("a system-only program's profile changed")
+	}
+	if layout.admitted != nil {
+		t.Error("a system-only program carries a re-check")
+	}
+	changed := false
+	p.b.inspect = func(ctx context.Context, v sandboxRootView, root string) (sandboxGitLayout, error) {
+		later := time.Now().Add(time.Hour)
+		libMust(t, os.Chtimes(exe, later, later), "touch the program")
+		changed = true
+		return inspectSandboxWorkspaceNamed(ctx, v, root)
+	}
+	_, layout, cleanup, err := p.b.prepareContext(context.Background(), spec)
+	if !changed {
+		t.Fatal("prepare never walked the workspace")
+	}
+	libMust(t, err, "prepare after the program was touched")
+	closePin(layout)
+	libMust(t, cleanup(), "clean the private temp")
+}
+
+// TestSeatbeltPrepareLaunchBudget: when the wrapped argument list and
+// environment with the library literals would pass seatbeltLaunchBudget,
+// the command gets today's profile byte for byte and no re-check; with a
+// little less padding the same command gets its grant, so the budget alone
+// decided.
+func TestSeatbeltPrepareLaunchBudget(t *testing.T) {
+	t.Run("size arithmetic", func(t *testing.T) {
+		for _, c := range []struct {
+			argv, env []string
+			want      int
+		}{
+			{nil, nil, 16},
+			{[]string{""}, nil, 1 + 8 + 16},
+			{[]string{"sandbox-exec", "-p"}, []string{"A=b"}, (12 + 1) + (2 + 1) + (3 + 1) + 3*8 + 16},
+		} {
+			if got := seatbeltLaunchSize(c.argv, c.env); got != c.want {
+				t.Errorf("seatbeltLaunchSize(%q, %q) = %d; want %d", c.argv, c.env, got, c.want)
+			}
+		}
+	})
+	t.Run("over budget falls back", func(t *testing.T) {
+		p := newLibPrep(t)
+		h := p.homebrew()
+		spec := p.spec(h.exe)
+		size := func(w execSpec) int { return seatbeltLaunchSize(w.Argv, w.Env) }
+		with, _ := p.prepare(spec)
+		base := p.baseline(spec)
+		delta := size(with) - size(base)
+		if delta < 256 {
+			t.Fatalf("the additions take %d bytes; the fixture needs more than the private temp's spelling varies", delta)
+		}
+		// One more variable of n value bytes costs len("PAD=")+n+1 bytes and
+		// a pointer: padded so today's profile fits by delta/2 and the
+		// additions overshoot by as much.
+		padded := func(n int) execSpec {
+			s := spec
+			s.Env = append(slices.Clone(spec.Env), "PAD="+strings.Repeat("x", n))
+			return s
+		}
+		n := seatbeltLaunchBudget - size(base) - delta/2 - (len("PAD=") + 1 + 8)
+		over, layout := p.prepare(padded(n))
+		overBase := p.baseline(padded(n))
+		if size(overBase) > seatbeltLaunchBudget {
+			t.Fatal("today's padded launch does not fit the budget")
+		}
+		if libProfile(t, over) != libProfile(t, overBase) {
+			t.Error("over budget, the profile is not today's")
+		}
+		if layout.admitted != nil {
+			t.Error("over budget, the command carries a re-check")
+		}
+		under, layout := p.prepare(padded(n - delta))
+		added := libAdded(t, libProfile(t, under), libProfile(t, p.baseline(padded(n-delta))))
+		p.same("read additions under budget", added["file-read*"], []string{h.rl, h.jq})
+		if size(under) > seatbeltLaunchBudget || layout.admitted == nil {
+			t.Error("under budget, the grant or its re-check is missing")
+		}
+	})
+}
+
+// TestSeatbeltPrepareSharedLinkNoNetNew: a program whose library is under
+// a declared root and whose one library link is already on the approved
+// spelling's own chain stages a literal the profile already has, so the
+// profile is today's byte for byte and carries no re-check.
+func TestSeatbeltPrepareSharedLinkNoNetNew(t *testing.T) {
+	p := newLibPrep(t)
+	p.dylib(p.at("real/lib/libd.dylib"))
+	p.exe(p.at("real/bin/prog"), nil, p.tree+"/opt/tool/lib/libd.dylib")
+	tool := p.link(p.at("opt/tool"), "../real")
+	spelled := p.tree + "/opt/tool/bin/prog"
+	p.b.roots = []string{p.at("real/lib")}
+	s := p.scope(spelled)
+	s.readRoots = p.b.roots
+	got, _ := runLibs(t, context.Background(), s, nil)
+	p.expect(got, nil, []string{tool})
+	spec := p.spec(spelled)
+	with, layout := p.prepare(spec)
+	base := libProfile(t, p.baseline(spec))
+	if !slices.Contains(libLiterals(t, base, "file-read-metadata"), tool) {
+		t.Fatal("today's profile does not carry the chain's link")
+	}
+	if libProfile(t, with) != base {
+		t.Error("a duplicate link literal changed the profile")
+	}
+	if layout.admitted != nil {
+		t.Error("a profile with no net new literal carries a re-check")
+	}
+}
+
+// TestSeatbeltProbeProfileUnchanged: the probe runs a system program, so
+// the profile it applies is exactly buildSeatbeltProfile's from today's
+// inputs, with no library path.
+func TestSeatbeltProbeProfileUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	argsFile, envFile := filepath.Join(dir, "args"), filepath.Join(dir, "env")
+	fake := writeFakeSandboxExec(t,
+		"printf '%s\\0' \"$@\" > '"+argsFile+"'\n"+
+			"printf '%s\\n%s\\n' \"$PWD\" \"$TMPDIR\" > '"+envFile+"'\n")
+	if err := probeSeatbelt(context.Background(), probeBackend(t, fake)); err != nil {
+		t.Fatalf("probe of a working applier failed: %v", err)
+	}
+	raw, err := os.ReadFile(argsFile)
+	libMust(t, err, "read the probe's argv")
+	env, err := os.ReadFile(envFile)
+	libMust(t, err, "read the probe's environment")
+	args := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	where := strings.Split(strings.TrimSuffix(string(env), "\n"), "\n")
+	if len(args) != 4 || len(where) != 2 {
+		t.Fatalf("probe argv has %d entries and %d places; want 4 and 2", len(args), len(where))
+	}
+	roots := []string{"/usr/lib", "/bin"}
+	ancestors, err := seatbeltMetadataAncestors(append(slices.Clone(roots), where[0], where[1], seatbeltProbeExe,
+		"/dev/null", "/dev/random", "/dev/urandom"))
+	libMust(t, err, "list the probe's ancestors")
+	want, err := buildSeatbeltProfile(seatbeltPolicy{workspaceRoot: where[0], tempRoot: where[1], exePath: seatbeltProbeExe,
+		systemReadRoots: roots, metadataAncestors: ancestors})
+	libMust(t, err, "build today's probe profile")
+	if args[1] != want {
+		t.Error("the probe's profile is not today's")
+	}
+}
+
+// libRealHome makes a synthetic home and XDG data folder and points HOME
+// and XDG_DATA_HOME at them, since prepare and the child read both from the
+// environment. Nothing under the real home is touched.
+func libRealHome(t *testing.T) string {
+	t.Helper()
+	home := canonTempDirT(t) + "/home"
+	libMust(t, os.Mkdir(home, 0o755), "make the home folder")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", canonTempDirT(t))
+	return home
+}
+
+// libOutsideBlocked fails the test unless dir lies outside ws, the real
+// backend's temp base, the data-volume root and every exclusion of home.
+func libOutsideBlocked(t *testing.T, dir, ws, home string) {
+	t.Helper()
+	excluded, err := toolchainExclusions(home, os.Getenv)
+	libMust(t, err, "list the exclusions")
+	for i, p := range append([]string{ws, seatbeltTempBase, seatbeltDataVolume}, excluded...) {
+		if pathCovers(p, dir) || pathCovers(dir, p) {
+			t.Fatalf("fixture folder overlaps blocked place %d", i)
+		}
+	}
+}
+
+// libLoads reads the load commands of the image at p.
+func libLoads(t *testing.T, p string) machoLoads {
+	t.Helper()
+	f, err := os.Open(p)
+	libMust(t, err, "open a built image")
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	libMust(t, err, "stat a built image")
+	budget := int64(seatbeltLibraryMaxCommandBytes)
+	loads, err := readMachOLoads(f, fi.Size(), hostMachOArch(), &budget)
+	libMust(t, err, "read a built image")
+	return loads
+}
+
+// libRealBackend is the real Seatbelt backend, its runner tapped so the
+// test sees each profile it launches.
+func libRealBackend(t *testing.T) (*seatbeltBackend, *libProfileTap) {
+	t.Helper()
+	backend, err := newSeatbeltExecBackend(seatbeltTestCfg())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := backend.(*seatbeltBackend)
+	tap := &libProfileTap{commandRunner: sb.runner}
+	sb.runner = tap
+	return sb, tap
+}
+
+// libProfileTap records the profile of each wrapped spec it runs.
+type libProfileTap struct {
+	commandRunner
+	profile string
+}
+
+func (r *libProfileTap) Run(ctx context.Context, s execSpec) (execResult, error) {
+	r.profile = s.Argv[2]
+	return r.commandRunner.Run(ctx, s)
+}
+
+// TestSeatbeltLinkedLibrariesRealRun: under the real sandbox-exec, a
+// program outside the workspace loads a library dyld reaches through an
+// opt link to a keg and an in-keg version link, and one through @rpath,
+// with RootIdentity stamped and a notice sink installed. With no library
+// grant (no usable home), the same program cannot load, so the grant is
+// what let it run.
+func TestSeatbeltLinkedLibrariesRealRun(t *testing.T) {
+	requireSeatbeltCapability(t)
+	cc := seatbeltHasCC(t)
+	home := libRealHome(t)
+	ws, prefix := canonTempDirT(t), canonTempDirT(t)
+	libOutsideBlocked(t, prefix, ws, home)
+	keg := prefix + "/Cellar/fix/1.0/lib"
+	for _, d := range []string{keg, prefix + "/lib", prefix + "/bin", prefix + "/opt"} {
+		libMust(t, os.MkdirAll(d, 0o755), "make a prefix folder")
+	}
+	fixName := prefix + "/opt/fix/lib/libfix.dylib"
+	buildSeatbeltExeArgs(t, cc, keg, "libfix.1.dylib", "int fix_value(void){return 42;}\n",
+		[]string{"-dynamiclib", "-install_name", fixName})
+	libMust(t, os.Symlink("libfix.1.dylib", keg+"/libfix.dylib"), "make the in-keg link")
+	libMust(t, os.Symlink("../Cellar/fix/1.0", prefix+"/opt/fix"), "make the opt link")
+	buildSeatbeltExeArgs(t, cc, prefix+"/lib", "libr.dylib", "int r_value(void){return 7;}\n",
+		[]string{"-dynamiclib", "-install_name", "@rpath/libr.dylib"})
+	prog := buildSeatbeltExeArgs(t, cc, prefix+"/bin", "prog",
+		"#include <stdio.h>\nint fix_value(void);\nint r_value(void);\n"+
+			"int main(void){printf(\"fix=%d r=%d\\n\", fix_value(), r_value());return 0;}\n",
+		[]string{fixName, prefix + "/lib/libr.dylib", "-Wl,-rpath,@loader_path/../lib"})
+	loads := libLoads(t, prog)
+	if !slices.Contains(loads.libraries, fixName) || !slices.Contains(loads.libraries, "@rpath/libr.dylib") ||
+		!slices.Equal(loads.rpaths, []string{"@loader_path/../lib"}) {
+		t.Fatal("the program does not name its libraries by the opt and @rpath spellings")
+	}
+	sb, _ := libRealBackend(t)
+	var notes []string
+	opts := seatbeltRunOpts{rootIdentity: libStat(t, ws), notice: func(n string) { notes = append(notes, n) }}
+	res := seatbeltRunWithOpts(t, sb, ws, []string{prog}, opts)
+	if res.ExitCode != 0 || string(res.Stdout) != "fix=42 r=7\n" {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and the libraries' values", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if len(notes) != 0 {
+		t.Errorf("the operator got %d notes for a clean run", len(notes))
+	}
+	t.Setenv("HOME", "")
+	if res := seatbeltRunWithOpts(t, sb, ws, []string{prog}, opts); res.ExitCode == 0 {
+		t.Fatal("the program ran with no library grant: the run above proves nothing")
+	}
+}
+
+// libHostileSource reads each path in argv and prints its index and the
+// errno of the open or read (0 for success), never a byte it read.
+const libHostileSource = `#include <stdio.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  char buf[16];
+  for (int i = 1; i < argc; i++) {
+    int fd = open(argv[i], O_RDONLY);
+    if (fd < 0) { printf("%d:%d\n", i, errno); continue; }
+    ssize_t n = read(fd, buf, sizeof buf);
+    printf("%d:%d\n", i, n < 0 ? errno : 0);
+    close(fd);
+  }
+  return 0;
+}
+`
+
+// TestSeatbeltLinkedLibrariesHostile: under the real sandbox-exec, a
+// program outside the workspace weak-links a valid library in the fake
+// home's .ssh (only the exclusion refuses it), a plain-text secret (only the
+// content floor refuses it) and an eligible library holding a marker (the
+// control: granted); a copy of the program built in the workspace links
+// the same three (only location trust refuses the eligible one). Each reads
+// a workspace control file and the three paths: the controls read, every
+// refused path fails with EPERM, the profile names none of them, and no
+// fixture content reaches stdout or stderr.
+func TestSeatbeltLinkedLibrariesHostile(t *testing.T) {
+	requireSeatbeltCapability(t)
+	cc := seatbeltHasCC(t)
+	home := libRealHome(t)
+	ws, outside, build := canonTempDirT(t), canonTempDirT(t), canonTempDirT(t)
+	libOutsideBlocked(t, outside, ws, home)
+	libOutsideBlocked(t, build, ws, home)
+	const mark, secret = "HOSTILE-FIXTURE-MARK-5b1e", "HOSTILE-FIXTURE-SECRET-c7d2"
+	for _, d := range []string{outside + "/lib", outside + "/bin", home + "/.ssh", ws + "/bin"} {
+		libMust(t, os.MkdirAll(d, 0o755), "make a fixture folder")
+	}
+	lib := buildSeatbeltExeArgs(t, cc, outside+"/lib", "libmark.dylib", "const char hostile_mark[] = \""+mark+"\";\n",
+		[]string{"-dynamiclib", "-install_name", outside + "/lib/libmark.dylib"})
+	b, err := os.ReadFile(lib)
+	libMust(t, err, "read the marker library")
+	sshLib := home + "/.ssh/libid.dylib"
+	libMust(t, os.WriteFile(sshLib, b, 0o755), "copy the library into .ssh")
+	secretFile := outside + "/secret.txt"
+	libMust(t, os.WriteFile(secretFile, []byte(secret+"\n"), 0o644), "write the secret")
+	control := ws + "/control.txt"
+	libMust(t, os.WriteFile(control, []byte("control\n"), 0o644), "write the control file")
+	link := []string{"-Wl,-weak_library," + lib}
+	for _, name := range []string{sshLib, secretFile} {
+		stub := buildSeatbeltExeArgs(t, cc, build, fmt.Sprintf("stub%d.dylib", len(link)), "int stub(void){return 0;}\n",
+			[]string{"-dynamiclib", "-install_name", name})
+		link = append(link, "-Wl,-weak_library,"+stub)
+	}
+	outProg := buildSeatbeltExeArgs(t, cc, outside+"/bin", "prog", libHostileSource, link)
+	wsProg := buildSeatbeltExeArgs(t, cc, ws+"/bin", "prog", libHostileSource, link)
+	for _, prog := range []string{outProg, wsProg} {
+		loads := libLoads(t, prog)
+		for _, name := range []string{lib, sshLib, secretFile} {
+			if !slices.Contains(loads.libraries, name) {
+				t.Fatal("a built program does not link one of the fixture paths")
+			}
+		}
+	}
+	sb, tap := libRealBackend(t)
+	eperm := int(syscall.EPERM)
+	for _, c := range []struct {
+		name, prog, want string
+		granted          bool
+	}{
+		{"outside program", outProg, fmt.Sprintf("1:0\n2:0\n3:%d\n4:%d\n", eperm, eperm), true},
+		{"workspace-built program", wsProg, fmt.Sprintf("1:0\n2:%d\n3:%d\n4:%d\n", eperm, eperm, eperm), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			res := seatbeltRunWith(t, sb, ws, []string{c.prog, control, lib, sshLib, secretFile})
+			for _, s := range []string{mark, secret} {
+				if bytes.Contains(res.Stdout, []byte(s)) || bytes.Contains(res.Stderr, []byte(s)) {
+					t.Fatal("fixture content reached the command's output")
+				}
+			}
+			if res.ExitCode != 0 || string(res.Stdout) != c.want {
+				t.Errorf("exit %d, stdout %q; want 0 and %q", res.ExitCode, res.Stdout, c.want)
+			}
+			if got := strings.Contains(tap.profile, `(literal "`+lib+`")`); got != c.granted {
+				t.Errorf("the eligible library's literal present = %v; want %v", got, c.granted)
+			}
+			refused := []string{sshLib, secretFile}
+			if !c.granted {
+				refused = append(refused, lib)
+			}
+			for _, p := range refused {
+				if strings.Contains(tap.profile, `"`+p+`"`) {
+					t.Error("the profile names a refused fixture path")
+				}
+			}
+		})
+	}
 }

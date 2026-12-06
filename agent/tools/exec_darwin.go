@@ -406,6 +406,13 @@ func seatbeltTempCleanup(dir string, created os.FileInfo) func() error {
 // re-resolves that spelling at launch; a swap after this check stays the
 // documented residual, still confined by the profile.
 //
+// The profile also grants the approved program's own linked libraries
+// (seatbeltLinkedLibraries, #923), one read literal per file and one
+// metadata literal per link, when they add a literal and the launch fits
+// seatbeltLaunchBudget; the layout then carries their re-check (admitted),
+// which admissionCheck runs. Otherwise the profile is today's, byte for
+// byte, with today's admission.
+//
 // It also returns the workspace walk the profile came from, the before-layout
 // of the post-run check (holdNewGit), with the execution workspace pinned.
 func (b *seatbeltBackend) prepare(spec execSpec) (execSpec, sandboxGitLayout, func() error, error) {
@@ -487,6 +494,15 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 	// Declared roots (#722) get what the system roots get: read and exec
 	// subpaths and their traversal spines, never a write.
 	readRoots := slices.Concat(sysRoots, b.roots)
+	// The approved program's own linked libraries (#923): a file literal for
+	// each library, a metadata literal for each link on the way, nothing for
+	// anything the walk refuses. No usable home means no grant.
+	home, _ := os.UserHomeDir()
+	libs := seatbeltLinkedLibraries(ctx, seatbeltLibraryScope{
+		exeSpelled: spec.Path, canonExe: canonExe, exeIdentity: spec.ExeIdentity,
+		workspaceRoot: spec.WorkspaceRoot, rootIdentity: spec.RootIdentity, tempBase: canonBase,
+		systemRoots: sysRoots, readRoots: readRoots, home: home, getenv: os.Getenv,
+	})
 	ancestorSources := append(slices.Clone(readRoots),
 		spec.WorkspaceRoot, canonTemp, canonExe,
 		"/dev/null", "/dev/random", "/dev/urandom")
@@ -540,7 +556,7 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 	}
 	layout = walked
 	layout.pin, layout.root = pin, spec.WorkspaceRoot
-	profile, err := buildSeatbeltProfile(seatbeltPolicy{
+	policy := seatbeltPolicy{
 		workspaceRoot:     spec.WorkspaceRoot,
 		tempRoot:          canonTemp,
 		exePath:           canonExe,
@@ -550,9 +566,34 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 		gitDirs:           layout.gitDirs,
 		gitReadOnlyDirs:   layout.moduleReadOnly,
 		gitIntermediates:  layout.intermediates,
-	})
+	}
+	profile, err := buildSeatbeltProfile(policy)
 	if err != nil {
 		return fail(err)
+	}
+	env := append(sandboxChildEnv(spec.Env, canonTemp), b.toolchain.EffectiveEnv(canonTemp)...)
+	argv := func(prof string) []string {
+		return append([]string{"sandbox-exec", "-p", prof, spec.Path}, spec.Argv[1:]...)
+	}
+	// The library literals join today's profile only when they add a literal
+	// it lacks and the launch still fits its budget; otherwise the command
+	// gets today's profile, byte for byte, and today's admission. A builder
+	// refusal (which the walk's own checks rule out) also keeps today's, so
+	// no library path reaches an error.
+	if len(libs.files)+len(libs.links) > 0 {
+		policy.metadataAncestors = append(slices.Clone(ancestors), libs.links...)
+		policy.libraryPaths = libs.files
+		with, err := buildSeatbeltProfile(policy)
+		if err == nil && with != profile && seatbeltLaunchSize(argv(with), env) <= seatbeltLaunchBudget {
+			profile = with
+		} else {
+			libs = seatbeltLibraries{}
+		}
+	}
+	// After the workspace walk replaced the layout: admission re-walks what
+	// the grant came from (#923).
+	if len(libs.routes) > 0 {
+		layout.admitted = libs.unchanged
 	}
 	// Last, as bwrap does: an inheritable descriptor crosses the profile's
 	// write and network boundary, which Seatbelt never re-checks on it.
@@ -563,9 +604,9 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 		return fail(err)
 	}
 	wrapped := spec
-	wrapped.Env = append(sandboxChildEnv(spec.Env, canonTemp), b.toolchain.EffectiveEnv(canonTemp)...)
+	wrapped.Env = env
 	wrapped.Path = b.execPath
-	wrapped.Argv = append([]string{"sandbox-exec", "-p", profile, spec.Path}, spec.Argv[1:]...)
+	wrapped.Argv = argv(profile)
 	return wrapped, layout, cleanup, nil
 }
 
@@ -573,11 +614,36 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 // longer names the directory prepare pinned and walked.
 var errSeatbeltWorkspaceMoved = errors.New("tools: sandbox workspace moved or replaced before spawn")
 
+// errSeatbeltLibraryChanged refuses a command when something on a route
+// the profile's library grant came from changed after prepare checked it
+// (#923). Fixed text: it never names a library.
+var errSeatbeltLibraryChanged = errors.New("tools: a library the program links changed since the sandbox profile was built; retry")
+
+// seatbeltLaunchBudget caps the wrapped argument list and environment
+// together: half of this host's ARG_MAX (1 MiB), so the library literals
+// can never turn a launch that fits today into E2BIG (#923).
+const seatbeltLaunchBudget = 512 << 10
+
+// seatbeltLaunchSize is what argv and env take of ARG_MAX: each string and
+// its terminator, a pointer to each, and each array's NULL terminator.
+func seatbeltLaunchSize(argv, env []string) int {
+	n := 16
+	for _, s := range slices.Concat(argv, env) {
+		n += len(s) + 1 + 8
+	}
+	return n
+}
+
 // admissionCheck refuses a command whose workspace moved or replaced since
-// its pin, or whose admission context has ended.
+// its pin, whose library grant's routes changed since prepare walked them
+// (before.admitted, #923), or whose admission context has ended. An ended
+// context keeps its own error, even when it ended the re-walk.
 func admissionCheck(ctx context.Context, before sandboxGitLayout) error {
 	if !sameWorkspaceRoot(before) {
 		return errSeatbeltWorkspaceMoved
+	}
+	if before.admitted != nil && !before.admitted(ctx) && ctx.Err() == nil {
+		return errSeatbeltLibraryChanged
 	}
 	return ctx.Err()
 }

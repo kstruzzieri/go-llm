@@ -104,6 +104,10 @@ type sandboxGitLayout struct {
 	// which the post-run check reaches the workspace; nil outside a sandboxed
 	// run.
 	pin *os.File
+	// admitted re-checks, at each Seatbelt admission check, the linked
+	// libraries the profile granted beyond today's (#923); false refuses the
+	// command. Nil on bwrap and whenever the profile gained no literal.
+	admitted func(context.Context) bool
 	// screen is the command's credential screen, through which every path a
 	// held-git note shows passes; nil outside a run.
 	screen    *outputScreen

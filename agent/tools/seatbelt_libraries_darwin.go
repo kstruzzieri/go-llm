@@ -56,11 +56,11 @@ const (
 // only.
 const seatbeltLibraryMaxPath = unix.PathMax
 
-// errSeatbeltLibraryChanged ends a walk that saw one spelling resolve two
+// errSeatbeltLibraryWalkChanged ends a walk that saw one spelling resolve two
 // ways, or a library it had checked look different when reached again:
 // nothing it found can be trusted, since only one observation could be
 // checked again. Internal: never shown.
-var errSeatbeltLibraryChanged = errors.New("tools: seatbelt library walk saw the filesystem change")
+var errSeatbeltLibraryWalkChanged = errors.New("tools: seatbelt library walk saw the filesystem change")
 
 // seatbeltLibraryOpenFlags open an image read only, without blocking on a
 // FIFO or device that took the name after the walk looked, without passing
@@ -318,7 +318,7 @@ type seatbeltLibraryWalk struct {
 // breadth first (spec 8.1) and returns the files and links to grant with
 // the routes that led to them. It never fails: a refusal drops what it
 // refuses, and a work bound, an ended ctx or a change seen during the walk
-// (errSeatbeltLibraryChanged) drops everything (the zero value). A program
+// (errSeatbeltLibraryWalkChanged) drops everything (the zero value). A program
 // under a reviewed system root is not read at all.
 func seatbeltLinkedLibraries(ctx context.Context, s seatbeltLibraryScope) seatbeltLibraries {
 	if seatbeltUnderAny(seatbeltDefaultSystemRoots, s.canonExe) || seatbeltUnderAny(s.systemRoots, s.canonExe) {
@@ -556,14 +556,14 @@ func seatbeltUnderAny(roots []string, p string) bool {
 
 // check reads a library file once per resolved path: a regular MH_DYLIB
 // with one name and one install name. A file it passed must look the same
-// whenever it is reached again (errSeatbeltLibraryChanged otherwise); a
+// whenever it is reached again (errSeatbeltLibraryWalkChanged otherwise); a
 // refusal is kept for the same identity, since reusing one never widens.
 func (w *seatbeltLibraryWalk) check(leaf seatbeltWalkNode) (seatbeltLibraryVerdict, error) {
 	k, _ := seatbeltKeyOf(leaf.info)
 	if v, ok := w.checked[leaf.path]; ok {
 		switch {
 		case v.ok && seatbeltStampOf(leaf.path, leaf.info, "") != v.leaf:
-			return seatbeltLibraryVerdict{}, errSeatbeltLibraryChanged
+			return seatbeltLibraryVerdict{}, errSeatbeltLibraryWalkChanged
 		case v.ok || v.key == k:
 			return v, nil
 		}
@@ -654,11 +654,11 @@ func (w *seatbeltLibraryWalk) grant(img *seatbeltLibraryImage, route seatbeltLib
 // record keeps r, once per spelling. A spelling already kept must have
 // resolved the same way, the same nodes in order and the same leaf, or
 // unchanged would check one route while the result kept what both found
-// (errSeatbeltLibraryChanged).
+// (errSeatbeltLibraryWalkChanged).
 func (w *seatbeltLibraryWalk) record(r seatbeltLibraryRoute) error {
 	if i, ok := w.routed[r.spelled]; ok {
 		if !slices.Equal(w.routes[i].nodes, r.nodes) || w.routes[i].leaf != r.leaf {
-			return errSeatbeltLibraryChanged
+			return errSeatbeltLibraryWalkChanged
 		}
 		return nil
 	}

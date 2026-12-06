@@ -1037,14 +1037,29 @@ func realSeatbeltRun(t *testing.T, cfg SandboxConfig, ws string, argv []string, 
 // seatbeltRunWith is realSeatbeltRun over a caller-built backend.
 func seatbeltRunWith(t *testing.T, backend commandRunner, ws string, argv []string, extraEnv ...string) execResult {
 	t.Helper()
+	return seatbeltRunWithOpts(t, backend, ws, argv, seatbeltRunOpts{env: extraEnv})
+}
+
+// seatbeltRunOpts are the optional parts of seatbeltRunWithOpts's spec.
+type seatbeltRunOpts struct {
+	env          []string     // appended to the sanitized base env
+	rootIdentity os.FileInfo  // spec.RootIdentity
+	notice       func(string) // spec.sandboxNotice, the operator's sink
+}
+
+// seatbeltRunWithOpts is seatbeltRunWith with opts applied to the spec.
+func seatbeltRunWithOpts(t *testing.T, backend commandRunner, ws string, argv []string, opts seatbeltRunOpts) execResult {
+	t.Helper()
 	spec := execSpec{
 		Path:          argv[0],
 		Argv:          argv,
 		Dir:           ws,
-		Env:           append([]string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}, extraEnv...),
+		Env:           append([]string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}, opts.env...),
 		WorkspaceRoot: ws,
 		ExeIdentity:   execIdentityOf(t, argv[0]),
+		RootIdentity:  opts.rootIdentity,
 		Screen:        testScreen(),
+		sandboxNotice: opts.notice,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
