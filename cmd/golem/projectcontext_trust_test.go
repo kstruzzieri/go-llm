@@ -943,7 +943,7 @@ func TestProjectContextHumanForm(t *testing.T) {
 		if err := sess.runtime.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if got := trustSlash(t, sess, "/trust "+trustFixtureDigest(t, sess.root)); got != "project context refresh failed: the refreshed context could not be installed\n" {
+		if got := trustSlash(t, sess, "/trust "+trustFixtureDigest(t, sess.root)); got != "project context refresh failed: the refreshed context could not be installed: golem's runtime has already shut down\n" {
 			t.Errorf("publish failure = %q", got)
 		}
 	})
@@ -966,7 +966,7 @@ func TestProjectContextHumanForm(t *testing.T) {
 		if old := describeFailure(err).line(projectContextNotInstalledText); old == projectContextNotInstalledText {
 			t.Fatalf("the view prints %q for %v; this case no longer shows a sentinel dropping the lead", old, err)
 		}
-		if got := out.String(); got != "project context refresh failed: the refreshed context could not be installed\n" {
+		if got := out.String(); got != "project context refresh failed: the refreshed context could not be installed: golem's runtime has already shut down\n" {
 			t.Errorf("turn = %q", got)
 		}
 		cancelled, cancel := context.WithCancel(t.Context())

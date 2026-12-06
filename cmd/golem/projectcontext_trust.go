@@ -67,7 +67,8 @@ const projectContextNotInstalledText = "project context refresh failed: " + cont
 // projectContextRefreshLine is a turn's failed project-context refresh: the
 // trust refusal's sentence, "interrupted" when the turn was cancelled, and
 // otherwise a failed publication, which keeps its "project context refresh
-// failed" lead; a publication error's own sentinel would drop what failed.
+// failed" lead with any recognized cause after it; a publication error's own
+// sentinel alone would drop what failed.
 func projectContextRefreshLine(err error) string {
 	if te := (*projectContextTrustError)(nil); errors.As(err, &te) && te != nil {
 		return te.human()
@@ -75,7 +76,7 @@ func projectContextRefreshLine(err error) string {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return describeFailure(err).line(projectContextNotInstalledText)
 	}
-	return projectContextNotInstalledText
+	return phaseFailureText(err, projectContextNotInstalledText)
 }
 
 func scriptedProjectContext(f flags) bool { return f.promptSet || f.goalSet || f.planPath != "" }
@@ -245,7 +246,7 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 		refusal = "usage: /trust [sha256:<64 lowercase hex digits>]"
 	}
 	if err := publishProjectContext(sess, sess.gitSnapshot, consent || s.trusted(sess.grants)); err != nil {
-		_, _ = fmt.Fprintln(out, projectContextNotInstalledText)
+		_, _ = fmt.Fprintln(out, phaseFailureText(err, projectContextNotInstalledText))
 		// No manifest printed and no approval took: the next turn shows the
 		// manifest again rather than trust an earlier sight of it (K1).
 		s.shown.set = false
