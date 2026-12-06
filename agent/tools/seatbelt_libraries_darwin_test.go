@@ -2434,24 +2434,31 @@ func TestSeatbeltPrepareSharedLinkNoNetNew(t *testing.T) {
 // program's, not the declared-root library's, whose only link today's
 // profile already has: replacing the redundant library during prepare's
 // workspace walk still admits the command with its grant, while replacing
-// the independent one refuses it.
+// the independent one refuses it. When the declared-root library itself
+// links a library that earns a literal, its route is that grant's loader
+// and is re-walked, so replacing it refuses the command too.
 func TestSeatbeltPrepareRecheckSkipsRedundantRoute(t *testing.T) {
 	for _, c := range []struct {
-		name    string
-		refused bool
+		name         string
+		refused, dep bool
 	}{
-		{"redundant library replaced", false},
-		{"granted library replaced", true},
+		{"redundant library replaced", false, false},
+		{"granted library replaced", true, false},
+		{"declared-root loader of a grant replaced", true, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := newLibPrep(t)
-			d := p.dylib(p.at("real/lib/libd.dylib"))
+			var deps []string
+			if c.dep {
+				deps = append(deps, p.dylib(p.at("out/libe.dylib")))
+			}
+			d := p.dylib(p.at("real/lib/libd.dylib"), deps...)
 			x := p.dylib(p.at("lib/libx.dylib"))
 			p.exe(p.at("real/bin/prog"), nil, p.tree+"/opt/tool/lib/libd.dylib", x)
 			p.link(p.at("opt/tool"), "../real")
 			p.b.roots = []string{p.at("real/lib")}
 			replaced := d
-			if c.refused {
+			if c.refused && !c.dep {
 				replaced = x
 			}
 			changed := false
