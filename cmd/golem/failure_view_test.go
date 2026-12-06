@@ -1129,6 +1129,7 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 	secret := secretTestValue()
 	const lead, tail = "held back new git metadata: ", " (rename it back to restore)"
 	const cutTail = "…[cut] (its name now ends in .golem-held-1a2b3c4d; rename it back to restore)"
+	const checkLead, checkTail = "WARNING: could not check ", " for new git metadata (it could not be read); do not run git in it or below it until you have checked it"
 	// A synthetic assignment value whose spelling carries an escaped tab.
 	const crossHead, crossRest = "Ab3dEf7GhIjKl9MnOpQrS", "Tu8VwXyZ1a2B3c4D5e"
 	const crossTab = crossHead + `\t` + crossRest
@@ -1147,6 +1148,20 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
 		{"look-alike suffix, not hex", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b3c4g"` + tail,
 			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
+		// renameAside tries 100 names, numbering the second to the last 2
+		// to 100: -1 and -101 are never golem's.
+		{"last collision number", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b3c4d-100"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d-100"` + tail},
+		{"collision number past renameAside's range", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b3c4d-101"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
+		{"collision number renameAside never gives", lead + `"a\t` + secret + `/.git" → "a\t` + secret + `/.git.golem-held-1a2b3c4d-1"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
+		// The suffix is golem's only on a held name that is the name before
+		// it plus the suffix; elsewhere the command chose those bytes.
+		{"held name that is not the first plus the suffix", lead + `"a\t` + secret + `/.git" → "b\t` + secret + `/.git.golem-held-1a2b3c4d"` + tail,
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
+		{"one name with a look-alike suffix", checkLead + `"a\t` + secret + `.golem-held-deadbeef"` + checkTail,
+			checkLead + `"[REDACTED_SECRET]"` + checkTail},
 		{"newline", lead + `"a\n` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
 		{"escape", lead + `"a\x1b` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
 		// The spelling itself holds a finding: the name is withheld whole.
@@ -1171,11 +1186,13 @@ func TestSandboxNoteQuotedNames(t *testing.T) {
 		{"spelling that does not decode", lead + `"a\q` + secret + `/.git"`, lead + `"[REDACTED_SECRET]"`},
 		// A quoted value that opens in the first name and closes in the
 		// second, whose own finding alone would withhold only that name.
+		// The second is not the first plus the suffix, so it keeps none.
 		{"value across both names", lead + `"a token='` + crossHead + `/.git" → "` + crossRest + `' ` + secret + `/.git.golem-held-1a2b3c4d"` + tail,
-			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d"` + tail},
+			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET]"` + tail},
 		// Only the whole note's scan sees that value: neither name holds a
-		// finding of its own.
-		{"value across both clean names", lead + `"a token='` + crossHead + `/.git" → "` + crossRest + `' x/.git.golem-held-1a2b3c4d"` + tail,
+		// finding of its own. Here the held name is the first plus the
+		// suffix, as renameAside makes it.
+		{"value across both clean names", lead + `"a token='` + crossHead + `/.git" → "a token='` + crossHead + `/.git.golem-held-1a2b3c4d"` + tail,
 			lead + `"[REDACTED_SECRET]" → "[REDACTED_SECRET].golem-held-1a2b3c4d"` + tail},
 		// Only the spelling's scan sees it: in the note the opening quote
 		// makes the key look quoted, and read back the tab leaves a value
