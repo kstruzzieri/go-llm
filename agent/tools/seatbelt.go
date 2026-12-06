@@ -6,13 +6,17 @@ package tools
 // probe and process wiring live in exec_darwin.go.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -422,6 +426,80 @@ func seatbeltConfigSupport(cfg SandboxConfig) error {
 // failure keeps its ordinary observation; the note only stops it from
 // reading as the command's whole story, and never as a pass.
 const seatbeltLoaderNote = "native sandbox (seatbelt) may deny loader, SDK or cache access outside its allowed roots; this is not a passing check"
+
+// SeatbeltLoadBlockedNote is the operator note a Seatbelt command earns when
+// its error output carries one of dyld's sandbox refusal markers (#923). It
+// is fixed text: it never echoes the output, and it never says the sandbox
+// blocked anything, since a command can print a marker itself. Golem matches
+// it exactly to name its read-root flag.
+const SeatbeltLoadBlockedNote = "native sandbox (seatbelt): the command's error output carries the marker dyld prints when the sandbox blocks a library load; if you confirm which toolchain folder is needed and trust its contents, it can be declared as a read-only root"
+
+// seatbeltBlockedMarkers are the phrasings dyld prints for a load the
+// sandbox refused, from strings /usr/lib/dyld on macOS 26.6.2; older
+// releases print the older ones.
+var seatbeltBlockedMarkers = [...]string{"(blocked by sandbox)", "file system sandbox blocked", "blocked by file system sandbox"}
+
+// seatbeltMarkerCarry is the most bytes blockedLoadWriter carries between
+// writes: one less than the longest marker, so a marker split across
+// writes still has at least one byte in the newest write.
+var seatbeltMarkerCarry = func() int {
+	n := 0
+	for _, m := range seatbeltBlockedMarkers {
+		n = max(n, len(m))
+	}
+	return n - 1
+}()
+
+// seatbeltLoadBlocked reports whether b holds any of dyld's sandbox refusal
+// markers. A yes/no answer only: nothing of b is kept or copied.
+func seatbeltLoadBlocked(b []byte) bool {
+	for _, m := range seatbeltBlockedMarkers {
+		if bytes.Contains(b, []byte(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+// blockedLoadWriter forwards a background command's stderr to w and latches
+// seen once a marker has passed through, even split across writes. Between
+// writes it keeps an owned copy of at most seatbeltMarkerCarry trailing
+// bytes and never retains p, which the caller may reuse.
+// Write is safe for concurrent use; seen may be read at any time.
+type blockedLoadWriter struct {
+	w    io.Writer
+	mu   sync.Mutex
+	tail []byte
+	seen atomic.Bool
+}
+
+// Write matches all of p, then returns exactly w's result for p. It matches
+// p rather than the part w accepted: the command wrote all of p, so a short
+// write downstream does not unsay a marker.
+func (b *blockedLoadWriter) Write(p []byte) (int, error) {
+	if !b.seen.Load() {
+		b.mu.Lock()
+		b.match(p)
+		b.mu.Unlock()
+	}
+	return b.w.Write(p)
+}
+
+// match checks p, and the carried tail joined to p's head for a marker that
+// spans the two, then carries the last bytes of tail+p. Caller holds mu.
+func (b *blockedLoadWriter) match(p []byte) {
+	joined := append(b.tail, p[:min(len(p), seatbeltMarkerCarry)]...)
+	if seatbeltLoadBlocked(joined) || seatbeltLoadBlocked(p) {
+		b.seen.Store(true)
+		b.tail = nil
+		return
+	}
+	src := joined // all of tail+p when p is shorter than the carry
+	if len(p) > seatbeltMarkerCarry {
+		src = p
+	}
+	b.tail = append(b.tail[:0], src[max(0, len(src)-seatbeltMarkerCarry):]...)
+}
 
 // cleanupNoteMax bounds one cleanup note so a long cause cannot crowd the
 // observation it rides on.

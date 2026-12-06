@@ -666,8 +666,9 @@ func (b *seatbeltBackend) dispatch(ctx context.Context, before sandboxGitLayout,
 	return nil
 }
 
-// joinNotes is a private-temp note, when there is one, then the post-run
-// check's notes, one per line: a background job's cleanup note.
+// joinNotes is a private-temp note, when there is one, then held (the
+// blocked-load hint and the post-run check's notes), one per line: a
+// background job's cleanup note.
 func joinNotes(temp string, held []string) string {
 	if temp != "" {
 		held = append([]string{temp}, held...)
@@ -826,8 +827,10 @@ func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
 // After the runner returns, on every path, the private temp is cleaned and
 // the post-run check runs under its own budget. The notes come in this
 // order: the runner's own, the credential screen's summary (taken once,
-// after the check has screened the names it reports), the loader note, the
-// temp note, then the check's, which alone also reach the operator's sink.
+// after the check has screened the names it reports), the loader note,
+// SeatbeltLoadBlockedNote when the screened, capped stderr carries a dyld
+// marker, the temp note, then the check's. The hint and the check's notes
+// also reach the operator's sink.
 // An admission refusal spawns nothing and runs no check; its result keeps
 // the refusal's class (TimedOut for an ended deadline). A refused cleanup's
 // note is always on the error, and also in the result's notes for a
@@ -858,6 +861,9 @@ func (b *seatbeltBackend) Run(ctx context.Context, spec execSpec) (execResult, e
 	if loader {
 		res.Notes = append(res.Notes, seatbeltLoaderNote)
 	}
+	if seatbeltLoadBlocked(res.Stderr) {
+		res.Notes = append(res.Notes, spec.reportSandboxNotes([]string{SeatbeltLoadBlockedNote})...)
+	}
 	if temp != "" {
 		res.Notes = append(res.Notes, temp)
 	}
@@ -866,39 +872,46 @@ func (b *seatbeltBackend) Run(ctx context.Context, spec execSpec) (execResult, e
 }
 
 // seatbeltProcess decorates the delegate background process with the guarded
-// private-temp cleanup and the post-run check, run exactly once, in that
-// order, after the underlying Wait. PID and Kill delegate unchanged via
-// embedding; the manager's group-termination and reap semantics are
-// untouched. Neither rewrites the process's exit code, managerKilled flag, or
-// error taxonomy; their notes are reported through cleanupNote.
+// private-temp cleanup, the blocked-load hint and the post-run check, run
+// exactly once, in that order, after the underlying Wait. PID and Kill
+// delegate unchanged via embedding; the manager's group-termination and reap
+// semantics are untouched. None rewrites the process's exit code,
+// managerKilled flag, or error taxonomy; their notes are reported through
+// cleanupNote.
 type seatbeltProcess struct {
 	backgroundProcess
 	cleanup func() error
+	hint    func() []string // the blocked-load hint; nil for none
 	check   func() []string // the post-run check; nil for none
 	once    sync.Once
 	note    string // set by the first Wait; read only after Wait returns
 }
 
 // Wait waits for the process, then, on the first call only, cleans the
-// private temp and runs the check, and drops both closures (and the
-// before-walk's snapshot the check holds) before the manager publishes the
-// reap. A second Wait keeps the first one's note.
+// private temp, takes the hint (the delegate's Wait has drained the output
+// copies, so the stderr matcher is final) and runs the check, and drops the
+// closures (and the before-walk's snapshot the check holds) before the
+// manager publishes the reap. A second Wait keeps the first one's note.
 func (p *seatbeltProcess) Wait() (int, bool, error) {
 	code, managerKilled, err := p.backgroundProcess.Wait()
 	p.once.Do(func() {
 		temp := cleanupNote(p.cleanup())
 		var held []string
+		if p.hint != nil {
+			held = p.hint()
+		}
 		if p.check != nil {
-			held = p.check()
+			held = append(held, p.check()...)
 		}
 		p.note = joinNotes(temp, held)
-		p.cleanup, p.check = nil, nil
+		p.cleanup, p.hint, p.check = nil, nil, nil
 	})
 	return code, managerKilled, err
 }
 
 // cleanupNote implements cleanupReporter: the private-temp cleanup's note,
-// then the post-run check's notes, one per line, or "".
+// then the blocked-load hint and the post-run check's notes, one per line,
+// or "".
 func (p *seatbeltProcess) cleanupNote() string { return p.note }
 
 // Start launches one background command under its per-invocation profile
@@ -912,10 +925,13 @@ func (b *seatbeltBackend) Start(spec execSpec, stdout, stderr io.Writer) (backgr
 // just before it spawns, an ended ctx ends it with ctx's error, so a start
 // canceled while queued never launches; such a refusal only cleans up. Once
 // spawned, the job has its own lifetime, and the returned process owns the
-// cleanup and the check at Wait/reap time. When the starter fails, the
-// child may have run already (unixStarter.Start kills and reaps it when it
-// cannot observe its exit), so the temp is cleaned and the check runs then,
-// and their notes join the starter's error.
+// cleanup, the hint and the check at Wait/reap time. The stderr writer, the
+// credential screen's input, is wrapped in a blockedLoadWriter, so a marker
+// in a line the screen withholds still earns the hint (spec residual 6.4.9);
+// the hint is fixed text and carries nothing of the line. When the starter
+// fails, the child may have run already (unixStarter.Start kills and reaps it
+// when it cannot observe its exit), so the temp is cleaned and the check runs
+// then, and their notes join the starter's error; such a start earns no hint.
 func (b *seatbeltBackend) StartContext(ctx context.Context, spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
 	wrapped, before, cleanup, err := b.prepareContext(ctx, spec)
 	if err == nil {
@@ -928,10 +944,17 @@ func (b *seatbeltBackend) StartContext(ctx context.Context, spec execSpec, stdou
 		defer closePin(before)
 		return spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
 	}
-	proc, err := b.starter.Start(wrapped, stdout, stderr)
+	blocked := &blockedLoadWriter{w: stderr}
+	hint := func() []string {
+		if !blocked.seen.Load() {
+			return nil
+		}
+		return spec.reportSandboxNotes([]string{SeatbeltLoadBlockedNote})
+	}
+	proc, err := b.starter.Start(wrapped, stdout, blocked)
 	if err != nil {
 		temp := cleanupNote(cleanup())
 		return nil, withCleanupNote(err, joinNotes(temp, check()))
 	}
-	return &seatbeltProcess{backgroundProcess: proc, cleanup: cleanup, check: check}, nil
+	return &seatbeltProcess{backgroundProcess: proc, cleanup: cleanup, hint: hint, check: check}, nil
 }

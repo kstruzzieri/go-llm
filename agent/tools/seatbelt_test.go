@@ -1,10 +1,13 @@
 package tools
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -574,4 +577,172 @@ func TestSeatbeltProfileGitDeterministic(t *testing.T) {
 	if got := mustProfile(t, p); got != want {
 		t.Fatalf("not deterministic:\n%s\n%s", got, want)
 	}
+}
+
+// TestSeatbeltLoadBlocked: each dyld marker, alone or inside a dyld-shaped
+// line, reads as a blocked load; an ordinary refusal or the bare word
+// sandbox does not.
+func TestSeatbeltLoadBlocked(t *testing.T) {
+	for i, m := range blockedLoadMarkers {
+		if !seatbeltLoadBlocked([]byte(m)) {
+			t.Errorf("marker %d alone: not matched", i)
+		}
+		if !seatbeltLoadBlocked([]byte(blockedLoadLine(m))) {
+			t.Errorf("marker %d in a dyld-shaped line: not matched", i)
+		}
+	}
+	for i, s := range []string{"", "Operation not permitted", "sandbox", "cat: /x/.ssh/id: Operation not permitted\n"} {
+		if seatbeltLoadBlocked([]byte(s)) {
+			t.Errorf("non-marker %d: matched", i)
+		}
+	}
+}
+
+// blockedLoadMarkers are dyld's three sandbox refusal phrasings (spec 8.2),
+// spelled here rather than read from seatbeltBlockedMarkers so that
+// dropping one there fails its rows.
+var blockedLoadMarkers = []string{"(blocked by sandbox)", "file system sandbox blocked", "blocked by file system sandbox"}
+
+// blockedLoadLine is a synthetic dyld-shaped refusal carrying marker m.
+func blockedLoadLine(m string) string {
+	return "dyld[4242]: Library not loaded: /opt/fix/lib/libfix.dylib\n" +
+		"  Referenced from: <00000000-0000-0000-0000-000000000000> /opt/fix/bin/prog\n" +
+		"  Reason: tried: '/opt/fix/lib/libfix.dylib' " + m + ", '/usr/lib/libfix.dylib' (no such file)\n"
+}
+
+// recordingWriter keeps every byte written to it and answers each Write
+// with n (capped at len(p)) and err when err is set, else len(p), nil.
+// Safe for concurrent use.
+type recordingWriter struct {
+	mu  sync.Mutex
+	got []byte
+	n   int
+	err error
+}
+
+func (w *recordingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.got = append(w.got, p...)
+	if w.err != nil {
+		return min(w.n, len(p)), w.err
+	}
+	return len(p), nil
+}
+
+// TestSeatbeltBlockedLoadWriter: for every marker, the writer latches seen
+// whether the marker arrives in one write, split at any byte boundary,
+// one byte at a time, or from a buffer the caller overwrites after each
+// write; it never latches without a marker; and every write reaches the
+// downstream writer unchanged, its (n, err) returned as is.
+func TestSeatbeltBlockedLoadWriter(t *testing.T) {
+	// feed writes each chunk through a fresh writer and returns it with
+	// what downstream received. reuse copies each chunk into one buffer
+	// and overwrites that buffer with junk after the write.
+	feed := func(t *testing.T, chunks [][]byte, reuse bool) (*blockedLoadWriter, []byte) {
+		t.Helper()
+		down := &recordingWriter{}
+		w := &blockedLoadWriter{w: down}
+		buf := make([]byte, 0, 256)
+		for _, c := range chunks {
+			p := c
+			if reuse {
+				buf = append(buf[:0], c...)
+				p = buf
+			}
+			if n, err := w.Write(p); n != len(p) || err != nil {
+				t.Fatalf("write: n %d of %d, err %v", n, len(p), err)
+			}
+			if reuse {
+				for i := range buf {
+					buf[i] = '#'
+				}
+			}
+		}
+		return w, down.got
+	}
+	for i, m := range blockedLoadMarkers {
+		line := blockedLoadLine(m)
+		at := strings.Index(line, m)
+		t.Run(fmt.Sprintf("marker %d", i), func(t *testing.T) {
+			if w, got := feed(t, [][]byte{[]byte(line)}, false); !w.seen.Load() || string(got) != line {
+				t.Errorf("one write: seen %v, downstream intact %v", w.seen.Load(), string(got) == line)
+			}
+			for _, reuse := range []bool{false, true} {
+				for cut := range len(line) + 1 {
+					w, got := feed(t, [][]byte{[]byte(line[:cut]), []byte(line[cut:])}, reuse)
+					if !w.seen.Load() || string(got) != line {
+						t.Errorf("split at %d (reuse %v): seen %v, downstream intact %v", cut, reuse, w.seen.Load(), string(got) == line)
+					}
+				}
+				var bytewise [][]byte
+				for j := range len(line) {
+					bytewise = append(bytewise, []byte{line[j]})
+				}
+				if w, got := feed(t, bytewise, reuse); !w.seen.Load() || string(got) != line {
+					t.Errorf("one byte at a time (reuse %v): seen %v, downstream intact %v", reuse, w.seen.Load(), string(got) == line)
+				}
+			}
+			// The marker less its last byte, then a different byte: no
+			// write ever holds the marker, nor do any two joined.
+			near := line[:at+len(m)-1] + "\x00" + line[at+len(m):]
+			for cut := range len(near) + 1 {
+				if w, _ := feed(t, [][]byte{[]byte(near[:cut]), []byte(near[cut:])}, true); w.seen.Load() {
+					t.Errorf("a marker cut short, split at %d: seen", cut)
+				}
+			}
+			w, _ := feed(t, [][]byte{[]byte(line), []byte("ordinary output\n"), []byte(line)}, false)
+			if !w.seen.Load() {
+				t.Error("present twice: not seen")
+			}
+		})
+	}
+	t.Run("absent", func(t *testing.T) {
+		chunks := [][]byte{[]byte("cat: /x/.ssh/id: Operation not permitted\n"), []byte("sandbox"), []byte(" blocked\n")}
+		if w, _ := feed(t, chunks, true); w.seen.Load() {
+			t.Error("seen with no marker")
+		}
+	})
+	t.Run("downstream result passes through", func(t *testing.T) {
+		errShort := errors.New("short write")
+		down := &recordingWriter{n: 3, err: errShort}
+		w := &blockedLoadWriter{w: down}
+		p := []byte(blockedLoadLine(blockedLoadMarkers[0]))
+		n, err := w.Write(p)
+		if n != 3 || err != errShort {
+			t.Errorf("Write returned n %d err %v; want 3 and the downstream error", n, err)
+		}
+		if !bytes.Equal(down.got, p) {
+			t.Error("downstream did not receive the write unchanged")
+		}
+		if !w.seen.Load() {
+			t.Error("a short downstream write hid the marker the command wrote")
+		}
+	})
+	t.Run("concurrent writes", func(t *testing.T) {
+		down := &recordingWriter{}
+		w := &blockedLoadWriter{w: down}
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					p := []byte("ordinary output\n")
+					if g == 0 {
+						p = []byte(blockedLoadLine(blockedLoadMarkers[1]))
+					}
+					_, _ = w.Write(p)
+					_ = w.seen.Load()
+				}
+			}()
+		}
+		wg.Wait()
+		if !w.seen.Load() {
+			t.Error("concurrent writes: not seen")
+		}
+		if want := 7*50*len("ordinary output\n") + 50*len(blockedLoadLine(blockedLoadMarkers[1])); len(down.got) != want {
+			t.Errorf("downstream got %d bytes; want %d", len(down.got), want)
+		}
+	})
 }
