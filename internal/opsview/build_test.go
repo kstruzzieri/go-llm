@@ -580,3 +580,83 @@ func TestHealthyGolden(t *testing.T) {
 		t.Fatalf("golden mismatch; run go test ./internal/opsview -run TestHealthyGolden -update and review the diff\n%s", got.String())
 	}
 }
+
+// TestBuildInitialObservations verifies that projecting Collector.InitialObservations()
+// before tick 1 produces timing_uncertain: false, lists every configured backend,
+// and labels local models unknown (no_sample) and remote models not_observed
+// (remote_endpoint) — never "provider not configured".
+func TestBuildInitialObservations(t *testing.T) {
+	mono := 11 * time.Second
+	clk := opsbackend.Clock{
+		Wall: func() time.Time { return now },
+		Mono: func() time.Duration { return mono },
+	}
+	c := opsbackend.NewCollector([]opsbackend.BackendSpec{
+		{Provider: "llamacpp", BaseURL: "http://127.0.0.1:8090", APIFormat: "openai-compat"},
+		{Provider: "ollama", BaseURL: "http://127.0.0.1:11434", APIFormat: "ollama"},
+		{Provider: "opencode", BaseURL: "https://opencode.ai/zen/go", APIFormat: "openai-compat"},
+		{Provider: "prefixed", BaseURL: "http://127.0.0.1:8090/upstream/m", APIFormat: "openai-compat"},
+	}, opsbackend.Options{Interval: 2 * time.Second, Clock: clk})
+
+	obs := c.InitialObservations()
+	in := Input{
+		Config:       configview.Snapshot{Origin: configview.OriginProjection{Source: "user_config"}, Ready: true},
+		Configured:   []string{"llamacpp/gemma4:31b", "ollama/qwen3:8b", "opencode/big-pickle", "prefixed/m"},
+		Revision:     "rev-1",
+		Observations: obs,
+		Now:          now,
+		NowMono:      mono,
+		Mode:         ModeServe,
+		Interval:     2 * time.Second,
+	}
+	s := Build(in)
+	if s.TimingUncertain {
+		t.Fatal("TimingUncertain = true on InitialObservations, want false")
+	}
+	if len(s.Backends) != 4 {
+		t.Fatalf("len(Backends) = %d, want 4", len(s.Backends))
+	}
+	checkBackend := func(id, wantState, wantCode string) {
+		t.Helper()
+		for _, b := range s.Backends {
+			if b.ID == id {
+				if b.Reachability.State != wantState {
+					t.Fatalf("backend %s reachability.state = %q, want %q", id, b.Reachability.State, wantState)
+				}
+				if b.Reachability.Code == nil || *b.Reachability.Code != wantCode {
+					t.Fatalf("backend %s reachability.code = %v, want %q", id, b.Reachability.Code, wantCode)
+				}
+				return
+			}
+		}
+		t.Fatalf("backend %q missing from snapshot", id)
+	}
+	checkBackend("llamacpp", StateUnknown, ReasonNoSample)
+	checkBackend("ollama", StateUnknown, ReasonNoSample)
+	checkBackend("opencode", StateNotObserved, ReasonRemote)
+	checkBackend("prefixed", StateNotObserved, opsbackend.SupportInvalidConfig)
+
+	checkModel := func(id, wantState, wantReason string) {
+		t.Helper()
+		var found *Model
+		for i := range s.Models {
+			if s.Models[i].ID == id {
+				found = &s.Models[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("model %q missing from snapshot", id)
+		}
+		if found.Residency.State != wantState {
+			t.Fatalf("%s residency.state = %q, want %q", id, found.Residency.State, wantState)
+		}
+		if found.Residency.Reason == nil || *found.Residency.Reason != wantReason {
+			t.Fatalf("%s residency.reason = %v, want %q", id, found.Residency.Reason, wantReason)
+		}
+	}
+	checkModel("llamacpp/gemma4:31b", StateUnknown, ReasonNoSample)
+	checkModel("ollama/qwen3:8b", StateUnknown, ReasonNoSample)
+	checkModel("opencode/big-pickle", StateNotObserved, ReasonRemote)
+	checkModel("prefixed/m", StateNotObserved, opsbackend.SupportInvalidConfig)
+}

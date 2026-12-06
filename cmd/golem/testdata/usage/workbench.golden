@@ -1,0 +1,3 @@
+Usage of golem workbench:
+  -config string
+    	path to models.json (default: auto-discover)
