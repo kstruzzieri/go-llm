@@ -101,7 +101,8 @@ type sandboxGitLayout struct {
 	// walk spelling (#885).
 	view sandboxRootView
 	// pin is the root's descriptor, taken by prepare before its walk, through
-	// which the post-run check reaches the workspace; nil outside a bwrap run.
+	// which the post-run check reaches the workspace; nil outside a sandboxed
+	// run.
 	pin *os.File
 	// screen is the command's credential screen, through which every path a
 	// held-git note shows passes; nil outside a run.

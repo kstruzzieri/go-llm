@@ -15,8 +15,8 @@ type backgroundStarter interface {
 
 // contextStarter is a backend that can also start under the start's
 // admission context, ending a start still waiting before its spawn once that
-// context ends (the bwrap backend, whose start can wait behind another job's
-// post-run check).
+// context ends (the native sandbox backends, whose start can wait behind
+// another job's post-run check).
 type contextStarter interface {
 	StartContext(ctx context.Context, spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error)
 }
