@@ -965,6 +965,7 @@ func fatalText(err error, rf repairFacts, style consoleStyle, verbose, headless 
 	if v := describeFailure(err); v.recognized() {
 		return golemLine(v.line(runFailedText)) + "\n"
 	}
+	//golem:pending-917 C §6.7 main's fatal fallback until the producer inventory
 	return golemLine(runFailureMessage("", err)) + "\n"
 }
 
@@ -1495,6 +1496,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		case errors.As(warning, &cut):
 			mcpDetails = append(mcpDetails, mcpTruncationDetail(cut))
 		case f.promptSet:
+			//golem:pending-917 C §7.5 -p MCP startup warning (sweep E4)
 			_, _ = fmt.Fprintln(stderr, "warning: mcp: "+warning.Error())
 		case errors.As(warning, &blocked):
 		case errors.As(warning, &refusal):
@@ -1512,6 +1514,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// other fatal error may carry paths, so it stays generic.
 		var refusal *mcpclient.AdmissionError
 		if mcpErr != nil && errors.As(mcpErr, &refusal) {
+			//golem:pending-917 C §7.5 MCP startup refusal from approved fields
 			_, _ = fmt.Fprintln(stderr, "mcp: "+mcpErr.Error())
 		} else {
 			_, _ = fmt.Fprintln(stderr, "mcp: catalog admission failed")
@@ -2305,7 +2308,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// The REPL line reader accepts lines up to 1 MiB; keep the runtime's
 		// message bound in lockstep so a pasted log or diff is not rejected.
 		MaxMessageBytes: maxGoalBytes,
-		FailureMessage:  runFailureMessage,
+		FailureMessage:  runFailureMessage, //golem:machine-line the runtime's run.failed message (stream-json, golem.result.v1)
 		ModelOptions:    thinkOpts,
 		Summarizer:      summarizer,
 		// The CLI is the trusted host: -trace records include model reasoning.
