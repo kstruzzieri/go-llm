@@ -82,12 +82,23 @@ func TestScratchErrorsHideCommandChosenNames(t *testing.T) {
 		t.Cleanup(func() {
 			// Clear the flag, then let the deferred reaper (which retries
 			// for scratchEffectGrace) remove the root before t.TempDir
-			// removes base under it.
+			// removes base under it. Once the planted file's flag is cleared,
+			// the reaper can delete remaining entries mid-walk, so entries
+			// that vanish during the walk are expected.
 			if err := filepath.WalkDir(base, func(p string, _ os.DirEntry, err error) error {
 				if err != nil {
+					if errors.Is(err, fs.ErrNotExist) {
+						return nil
+					}
 					return err
 				}
-				return exec.Command(chflags, "nouchg", p).Run()
+				if err := exec.Command(chflags, "nouchg", p).Run(); err != nil {
+					if _, statErr := os.Lstat(p); errors.Is(statErr, fs.ErrNotExist) {
+						return nil
+					}
+					return err
+				}
+				return nil
 			}); err != nil {
 				t.Errorf("clear fixture flags under %s: %v", base, err)
 			}
@@ -264,5 +275,8 @@ func TestScratchFailureTextKeepsOnlyFixedParts(t *testing.T) {
 	err = guardedRemoveAll(ctx, root, fi)
 	if !errors.Is(err, context.Canceled) || errors.Is(err, errScratchRootReplaced) {
 		t.Fatalf("guardedRemoveAll(canceled) = %v; want the context sentinel kept", err)
+	}
+	if !isDirNotEmptyErr(fmt.Errorf("removeat: %w", syscall.ENOTEMPTY)) || isDirNotEmptyErr(syscall.EPERM) {
+		t.Fatal("isDirNotEmptyErr did not distinguish ENOTEMPTY from EPERM")
 	}
 }

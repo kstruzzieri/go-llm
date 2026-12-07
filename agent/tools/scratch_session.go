@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -433,7 +432,7 @@ func removeScratchContents(ctx context.Context, root *os.Root) error {
 				// removal's own failure leads: opening a file that would
 				// not unlink (an immutable one, say) only adds a pathless
 				// "not a directory".
-				if errors.Is(removeErr, syscall.ENOTEMPTY) {
+				if isDirNotEmptyErr(removeErr) {
 					return err
 				}
 				return errors.Join(removeErr, err)
