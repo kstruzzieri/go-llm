@@ -15,6 +15,33 @@ import (
 	"github.com/kstruzzieri/go-llm/signing"
 )
 
+// The new-identity notice names the key file as golem's data paths are named
+// (dataPathField): a credential-shaped folder in XDG_DATA_HOME prints as the
+// placeholder (#917 B4).
+func TestMutationSigningIdentityNoticeRedactsPath(t *testing.T) {
+	secret := secretTestValue()
+	root, data := t.TempDir(), filepath.Join(t.TempDir(), secret)
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	s, err := openCheckpointStore(ctx, testGetenv(data), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	var emitted []string
+	signer, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, func(l string) { emitted = append(emitted, l) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(data), "[REDACTED_SECRET]", "golem", "signing", "agent-ed25519.pem")
+	want := "new signing identity: kid " + signer.KeyID() + " (key file " + path + ")\nBack up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history."
+	if len(emitted) != 1 || emitted[0] != want || strings.Contains(emitted[0], secret[3:]) {
+		t.Fatalf("notice = %q, want %q", emitted, want)
+	}
+}
+
 func TestMutationSigningIdentityLifecycle(t *testing.T) {
 	root, data := t.TempDir(), filepath.Join(t.TempDir(), "data\nforged\x1b")
 	if err := os.Mkdir(data, 0700); err != nil {
@@ -98,6 +125,9 @@ func TestMutationSigningIdentityLifecycle(t *testing.T) {
 	if err == nil || err.Error() != wantMissing || missingSigner != nil || missingVerifier != nil {
 		t.Fatalf("missing historical identity: %v, want %q and no identity/notice", err, wantMissing)
 	}
+	if typed := (*signingKeyError)(nil); !errors.As(err, &typed) || typed.fileKid != "" {
+		t.Fatalf("missing historical identity = %#v, want a *signingKeyError naming no file kid (#917)", err)
+	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatal("missing historical key was recreated")
 	}
@@ -117,6 +147,9 @@ func TestMutationSigningIdentityLifecycle(t *testing.T) {
 	want := "golem: signing key mismatch: receipt " + body.MutationID + " names kid " + signer.KeyID() + ", but key file " + escapedPath + " has kid " + other.KeyID() + "; writes disabled to preserve receipt integrity"
 	if err == nil || err.Error() != want || strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "\nforged") {
 		t.Fatalf("mismatch diagnostic = %v", err)
+	}
+	if typed := (*signingKeyError)(nil); !errors.As(err, &typed) || typed.fileKid != other.KeyID() {
+		t.Fatalf("mismatch = %#v, want a *signingKeyError naming the file's kid (#917)", err)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(before, after) {

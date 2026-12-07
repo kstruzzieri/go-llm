@@ -1318,7 +1318,7 @@ func TestTwoRecipesSameReservedName(t *testing.T) {
 	if strings.Contains(stderr, "recipes: ") {
 		t.Errorf("a recipes: line printed at startup:\n%s", stderr)
 	}
-	for _, want := range []string{`recipes: "a.recipe.json": /help has duplicate recipe names`, `recipes: "b.recipe.json": /help has duplicate recipe names`} {
+	for _, want := range []string{`recipes: recipe /help clashes with a built-in command (a.recipe.json)`, `recipes: recipe /help clashes with a built-in command (b.recipe.json)`} {
 		if strings.Count(stdout, want+"\n") != 1 {
 			t.Errorf("/recipes reload lacks %q:\n%s", want, stdout)
 		}
@@ -1683,9 +1683,11 @@ func TestRecommendationDetailsIncludeNegativeCandidates(t *testing.T) {
 	}
 	for _, out := range []string{stderr, stdout} {
 		d := detailsOf(out)
-		for _, row := range []string{"recommended lc/a  no tool call", "recommended lc/a2  no tool call", "recommended lc/b  passed"} {
-			if !strings.Contains(d, "\n  "+row+"\n") {
-				t.Errorf("missing %q in details:\n%s", row, d)
+		// Each candidate keeps its line; each names the provider, never the
+		// listed model (#917).
+		for row, n := range map[string]int{"recommended model on lc  no tool call": 2, "recommended model on lc  passed": 1} {
+			if got := strings.Count(d+"\n", "  "+row+"\n"); got != n {
+				t.Errorf("%d %q lines in details, want %d:\n%s", got, row, n, d)
 			}
 		}
 		if attentionOf(out) != "" {
@@ -1716,18 +1718,19 @@ func TestRecommendationSkipsAreNotProblems(t *testing.T) {
 	if srv.checksOf("b") == 0 {
 		t.Fatalf("b was never checked:\n%s", stderr)
 	}
-	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc/a is") {
+	// A reported candidate's headline names it by its provider (#917 §7.2).
+	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc's recommended model") {
 		t.Errorf("-v: a skipped recommendation candidate is counted:\n%s", stderr)
 	}
 	d := detailsOf(stderr)
-	if !regexp.MustCompile(`(?m)^  recommended lc/a  \S`).MatchString(d) || !strings.Contains(d, "\n  recommended lc/b  passed\n") || strings.Contains(d, "serving") {
+	if strings.Count(d, "\n  recommended model on lc  ") != 2 || !strings.Contains(d, "\n  recommended model on lc  passed\n") || strings.Contains(d, "serving") {
 		t.Errorf("-v chain listing:\n%s", d)
 	}
 	stderr, err = autoRun(t, e, nil, toEOF)
 	if err != nil {
 		t.Fatalf("third run = %v\nstderr:\n%s", err, stderr)
 	}
-	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc/a") {
+	if strings.Contains(stderr, "attention") || strings.Contains(stderr, "lc's recommended model") || strings.Contains(stderr, "recommended model on lc") {
 		t.Errorf("default: a skipped recommendation candidate is reported:\n%s", stderr)
 	}
 }

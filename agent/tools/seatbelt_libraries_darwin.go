@@ -527,7 +527,7 @@ func (w *seatbeltLibraryWalk) try(img *seatbeltLibraryImage, f *seatbeltRpathFra
 		}
 		return true, nil
 	}
-	v, err := w.check(found.leaf)
+	v, err := w.checkLibrary(found.leaf)
 	if err != nil || !v.ok {
 		return true, err
 	}
@@ -567,11 +567,11 @@ func seatbeltUnderAny(roots []string, p string) bool {
 	return slices.ContainsFunc(roots, func(r string) bool { return pathCovers(r, p) })
 }
 
-// check reads a library file once per resolved path: a regular MH_DYLIB
+// checkLibrary reads a library file once per resolved path: a regular MH_DYLIB
 // with one name and one install name. A file it passed must look the same
 // whenever it is reached again (errSeatbeltLibraryWalkChanged otherwise); a
 // refusal is kept for the same identity, since reusing one never widens.
-func (w *seatbeltLibraryWalk) check(leaf seatbeltWalkNode) (seatbeltLibraryVerdict, error) {
+func (w *seatbeltLibraryWalk) checkLibrary(leaf seatbeltWalkNode) (seatbeltLibraryVerdict, error) {
 	k, _ := seatbeltKeyOf(leaf.info)
 	if v, ok := w.checked[leaf.path]; ok {
 		switch {

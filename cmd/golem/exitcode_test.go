@@ -75,12 +75,12 @@ func TestExitCodeTaxonomy(t *testing.T) {
 	}
 }
 
-// main's stderr line for a question that could not be shown is one line even
-// when errors.Join added a cause, and the error keeps its chain. Other errors
-// keep their text.
+// main's stderr line for a question that could not be shown is one line of
+// golem's words even when errors.Join added a cause, and the error keeps its
+// chain. Other errors keep their text.
 func TestCLIFailureLineConsentNotShownIsOneLine(t *testing.T) {
 	err := errors.Join(questionNotShown(errors.New("write /dev/stdout: broken pipe")), context.Canceled)
-	const want = "golem: the question could not be shown: write /dev/stdout: broken pipe; context canceled\n"
+	const want = "golem: the question could not be shown, so no answer was accepted\n"
 	if got := fatalLine(err, repairFacts{}, consoleStyle{false, 80}); got != want {
 		t.Errorf("fatalLine = %q, want %q", got, want)
 	}

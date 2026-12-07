@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -2443,6 +2444,148 @@ func TestSeatbeltCleanupFailureIsReported(t *testing.T) {
 	}
 	if want := []string{replacedNote(t, temp)}; !slices.Equal(res.Notes, want) {
 		t.Fatalf("Notes = %q, want %q", res.Notes, want)
+	}
+}
+
+// leakedTempName is the credential-shaped name a command plants in its private
+// temp; no model-facing text may carry it or any other child pathname.
+const leakedTempName = "id_ed25519"
+
+// cleanupFailureBackend plants the child during preparation, once the private
+// temp exists. Setup errors return through the backend so a background start
+// always finishes releasing its reservation before the test can fail.
+func cleanupFailureBackend(t *testing.T, temp *string, prepareErr error) *seatbeltBackend {
+	t.Helper()
+	b, base := testSeatbeltBackend(t, &captureRunner{})
+	systemRoots := b.systemRoots
+	b.systemRoots = func(root string) ([]string, error) {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) != 1 || !entries[0].IsDir() || !strings.HasPrefix(entries[0].Name(), "go-llm-seatbelt-") {
+			return nil, fmt.Errorf("want one private temp in %s, got %v", base, entries)
+		}
+		*temp = filepath.Join(base, entries[0].Name())
+		held := filepath.Join(*temp, "held")
+		if err := os.Mkdir(held, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(held, leakedTempName), []byte("x"), 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(held, 0o500); err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { _ = os.Chmod(held, 0o700) })
+		if prepareErr != nil {
+			return nil, prepareErr
+		}
+		return systemRoots(root)
+	}
+	return b
+}
+
+// unremovedNote is the note a private temp at dir whose removal failed on a
+// child must produce: the temp go-llm created, the operation and the errno,
+// never the child's name.
+func unremovedNote(dir string) string {
+	return "sandbox temp cleanup: tools: seatbelt temp " + dir + " not removed: unlinkat: permission denied"
+}
+
+// TestSeatbeltCleanupFailureHidesChildPaths: a private-temp removal that fails
+// on a command-created child reports the failure without that child's
+// pathname, on every route a cleanup note reaches the model: run_command
+// (Run), start_command's spawn failure (Start), command_status (Wait), and a
+// prepare failure. The child names never pass the credential screen.
+func TestSeatbeltCleanupFailureHidesChildPaths(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes entries of a 0500 directory; the fixture needs an unprivileged user")
+	}
+	// Keep each subtest's private t.TempDir short enough for the whole note
+	// to fit under cleanupNoteMax, even when the caller sets a long TMPDIR.
+	t.Setenv("TMPDIR", seatbeltTempBase)
+	check := func(t *testing.T, temp, content string) {
+		t.Helper()
+		if strings.Contains(content, leakedTempName) || strings.Contains(content, temp+"/") {
+			t.Fatalf("model-facing text carries a private-temp child path:\n%s", content)
+		}
+		// The whole note, ending at a line end or the text's end, so nothing
+		// (a relative child name, say) can trail it.
+		if want := unremovedNote(temp); !strings.Contains(content, want+"\n") && !strings.HasSuffix(content, want) {
+			t.Fatalf("model-facing text:\n%s\nwant the whole cleanup note %q", content, want)
+		}
+	}
+	t.Run("run", func(t *testing.T) {
+		var temp string
+		b := cleanupFailureBackend(t, &temp, nil)
+		res := planAndInvoke(t, NewRunCommand(mustWorkspace(t, canonTempDirT(t)), b), `{"argv":["/bin/echo","hi"]}`)
+		if !strings.HasPrefix(res.Content, "exit code: 0\n") {
+			t.Fatalf("unexpected run result: %s", res.Content)
+		}
+		check(t, temp, res.Content)
+	})
+	t.Run("start failure", func(t *testing.T) {
+		var temp string
+		b := cleanupFailureBackend(t, &temp, nil)
+		b.starter = &captureStarter{err: errors.New("spawn failed")}
+		sc := seatbeltBgTools(t, b, false)["start_command"].(*StartCommand)
+		raw := json.RawMessage(`{"argv":["/bin/echo","hi"]}`)
+		if _, err := sc.Plan(context.Background(), raw); err != nil {
+			t.Fatal(err)
+		}
+		res, err := sc.Invoke(context.Background(), raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(res.Content, "spawn failed") {
+			t.Fatalf("unexpected start result: %s", res.Content)
+		}
+		check(t, temp, res.Content)
+	})
+	t.Run("wait", func(t *testing.T) {
+		var temp string
+		b := cleanupFailureBackend(t, &temp, nil)
+		b.starter = &captureStarter{proc: &fakeProcess{pid: 4242}}
+		byName := seatbeltBgTools(t, b, false)
+		status := bgAwaitExit(t, byName, bgStart(t, byName, `{"argv":["/bin/echo","hi"]}`))
+		if !strings.Contains(status, "\nexit_code: 0\n") {
+			t.Fatalf("unexpected job status: %s", status)
+		}
+		check(t, temp, status)
+	})
+	t.Run("prepare failure", func(t *testing.T) {
+		var temp string
+		collectorErr := errors.New("collector down")
+		b := cleanupFailureBackend(t, &temp, collectorErr)
+		_, err := b.Run(context.Background(), seatbeltSpec(t, canonTempDirT(t)))
+		if !errors.Is(err, collectorErr) {
+			t.Fatalf("Run = %v; want the collector error", err)
+		}
+		check(t, temp, err.Error())
+	})
+}
+
+// TestSeatbeltRemoveFailureDropsPaths: whatever shape a removal error takes,
+// the rendering keeps at most a Go operation name and an errno, and errors.Is
+// still sees the errno.
+func TestSeatbeltRemoveFailureDropsPaths(t *testing.T) {
+	const secret = "/t/held/" + leakedTempName
+	for _, tc := range []struct {
+		in   error
+		want string
+	}{
+		{&fs.PathError{Op: "unlinkat", Path: secret, Err: syscall.EACCES}, "unlinkat: permission denied"},
+		{&fs.PathError{Op: "readdirnames", Path: secret, Err: errors.New("bad " + secret)}, "readdirnames: failed"},
+		{errors.New(secret), "remove: failed"},
+	} {
+		got := seatbeltRemoveFailure(tc.in)
+		if got.Error() != tc.want {
+			t.Errorf("seatbeltRemoveFailure(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if got := seatbeltRemoveFailure(&fs.PathError{Op: "unlinkat", Path: secret, Err: syscall.EACCES}); !errors.Is(got, syscall.EACCES) || !errors.Is(got, fs.ErrPermission) {
+		t.Errorf("errno lost: errors.Is(%v, EACCES) = %t, errors.Is(fs.ErrPermission) = %t", got, errors.Is(got, syscall.EACCES), errors.Is(got, fs.ErrPermission))
 	}
 }
 

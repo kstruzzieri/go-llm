@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -75,8 +76,7 @@ func resolveModelSelection(eff *providerbootstrap.Effective, input string) (prov
 	if prov, model, qualified := strings.Cut(sel, "/"); qualified {
 		if _, configured := cfg.Providers[prov]; configured {
 			if model == "" {
-				return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf(
-					"golem: /model set %s: empty model id after provider %s; use provider/model", quotedField(sel), quotedField(prov))
+				return providerbootstrap.PlannedRoute{}, selectorUnset, &modelSetError{selector: sel, provider: prov}
 			}
 			return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{sel}}, selectorModel, nil
 		}
@@ -90,11 +90,37 @@ func resolveModelSelection(eff *providerbootstrap.Effective, input string) (prov
 	}
 	sort.Strings(keys)
 	if len(keys) != 1 {
-		return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf(
-			"golem: /model set %s: ambiguous with %d providers configured (%s); use provider/model",
-			quotedField(sel), len(keys), displayField(strings.Join(keys, ", ")))
+		return providerbootstrap.PlannedRoute{}, selectorUnset, &modelSetError{selector: sel, providers: keys}
 	}
 	return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{keys[0] + "/" + sel}}, selectorModel, nil
+}
+
+// modelSetError is /model set's refusal of a selector golem cannot route
+// to one model, with the provider/model repair: a configured provider with no
+// model id after it, or a bare id while several providers are configured.
+// Its Error() is the text it replaced; it wraps nothing.
+type modelSetError struct {
+	selector  string
+	provider  string   // the provider named before an empty model id
+	providers []string // the configured providers, sorted, when the bare id is ambiguous; nil otherwise
+}
+
+func (e *modelSetError) Error() string {
+	if e.providers == nil {
+		return fmt.Sprintf("golem: /model set %s: empty model id after provider %s; use provider/model", quotedField(e.selector), quotedField(e.provider))
+	}
+	return fmt.Sprintf("golem: /model set %s: ambiguous with %d providers configured (%s); use provider/model",
+		quotedField(e.selector), len(e.providers), displayField(strings.Join(e.providers, ", ")))
+}
+
+// humanFacts is what is wrong with the selector, then the repair.
+func (e *modelSetError) humanFacts() []string {
+	what := cappedQuotedField(e.selector) + " has no model id after provider " + cappedQuotedField(e.provider)
+	if e.providers != nil {
+		what = cappedQuotedField(e.selector) + " is ambiguous with " + strconv.Itoa(len(e.providers)) +
+			" providers configured (" + cappedField(strings.Join(e.providers, ", ")) + ")"
+	}
+	return []string{what, "use provider/model"}
 }
 
 // modelPreparation is the input to the ONE post-admission preparation
@@ -373,7 +399,7 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 			_, _ = fmt.Fprintln(out, destinationGrantRetainedNotice)
 		}
 		if errors.Is(err, errConsentNotShown) {
-			sess.consentNotShown = err // runREPL ends the session
+			sess.consentNotShown = &commandConsentError{command: "/model set", err: err} // runREPL ends the session
 		}
 		return
 	}
@@ -395,16 +421,26 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	writeModelStatus(out, sess)
 }
 
+// recipeHintRefusedLead is what a refused recipe model hint's line says
+// before the failure view.
+const recipeHintRefusedLead = "recipe model hint refused: "
+
 // refusalText is a refused command's response after lead, newline included.
-// A consent surface that could not be shown keeps today's line, escaped on one
-// line. A check the user interrupted says so in a fixed line: its outcomes
+// A consent surface that could not be shown reads the failure view's facts on
+// one line (#917). A check the user interrupted says so in a fixed line: its outcomes
 // would misreport the interrupt, and its error can carry an earlier server's
 // text. Chain outcomes are drawn as entries worded for caller, styled on the
-// session's stdout; a destination denial keeps its text, escaped; a refused
-// redirect is a fixed sentence; anything else is today's line.
+// session's stdout; a destination denial reads the failure view; a refused
+// redirect is a fixed sentence. A recipe's refusal says its hint was refused
+// before each of these; anything else reads the view, or the fallback that
+// names what the caller could not do.
 func refusalText(ctx context.Context, sess *replSession, lead, summary string, caller callerKind, err error) string {
+	refused := lead
+	if caller == callerRecipeRefused {
+		refused += recipeHintRefusedLead
+	}
 	if errors.Is(err, errConsentNotShown) {
-		return lead + escapedFailureLine(err) + "\n"
+		return refused + describeFailure(err).line(consentNotShownText) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
 		if ctx.Err() != nil {
@@ -418,12 +454,16 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 	}
 	var denied *provider.DestinationDeniedError
 	if errors.As(err, &denied) {
-		return lead + escapedFailureLine(err) + "\n"
+		return refused + describeFailure(err).line(destinationNotAdmittedText) + "\n"
 	}
 	if errors.Is(err, provider.ErrRedirectRefused) {
-		return lead + redirectRefusedText + "\n"
+		return refused + redirectRefusedText + "\n"
 	}
-	return lead + runFailureMessage("", err) + "\n"
+	fallback := "the model could not be switched"
+	if caller == callerRecipeRefused {
+		fallback = "the hinted model could not be applied"
+	}
+	return refused + describeFailure(err).line(fallback) + "\n"
 }
 
 // renderSwitchOutcomes is what a successful switch reports about its chain

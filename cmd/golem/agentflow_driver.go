@@ -656,6 +656,7 @@ func runTaskDriver(ctx context.Context, d *driver, coordinator *parallelCoordina
 	}
 	if coordinator != nil {
 		if err := coordinator.cleanup(ctx); err != nil && stderr != nil {
+			//golem:pending-917 B §7.4 parallel cleanup warning, one line plus the view (F50)
 			_, _ = fmt.Fprintf(stderr, "warning: clean up parallel worktrees: %v\n", err)
 		}
 	}
@@ -809,6 +810,7 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	}
 	proof, err := runTaskDriver(runCtx, d, coordinator, stderr)
 	if err != nil {
+		//golem:pending-917 B §7.4 task failure through agentflowCause and the view (sweep D1)
 		_, _ = fmt.Fprintf(stderr, "agentflow task failed: %s\n", recoveryDisplayText(err.Error()))
 		reportAgentflowRecovery(ctx, stderr, client, err)
 		return errAgentflowTaskFailed
@@ -818,6 +820,7 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 }
 
 func reportAgentflowResumeError(out io.Writer, err error) {
+	//golem:pending-917 B §7.4 reportAgentflowResumeError uses the view (sweep D2)
 	_, _ = fmt.Fprintf(out, "agentflow resume failed: %s\n", recoveryDisplayText(err.Error()))
 }
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,7 +72,8 @@ type generationBuildOptions struct {
 	full                bool
 	pruneDeleted        bool
 	refuseInvalidActive bool
-	out                 io.Writer
+	out                 io.Writer // golem's human lines
+	modelOut            io.Writer // today's line bytes, for the auto-index's model text; nil discards them
 	finalizationHook    finalizationHook
 	mutate              stagingMutator // non-nil: managed mutation instead of the workspace walk
 }
@@ -85,6 +87,78 @@ type generationBuildResult struct {
 	gcWarn        string // non-fatal superseded-generation removal failure
 	summaryErr    error  // non-fatal optional summary generation failures
 	retirementErr error  // required policy retirement failed; pointer durability is unknown
+}
+
+// indexFullRepair is the repair every invalid-index refusal names.
+const indexFullRepair = `run "golem index -full" to rebuild`
+
+// indexRefusalError is a refusal or missing setting the index code builds from
+// a format, with human, golem's words for it: literals and counts, never a
+// path, a vector-space ID or a child's text (#917). Its Error() is the text it
+// replaced. It is opaque, as that text was: a format that wrapped with %w
+// builds an indexRefusalWrapError instead.
+type indexRefusalError struct {
+	err   error
+	human []string
+}
+
+func (e *indexRefusalError) Error() string        { return e.err.Error() }
+func (e *indexRefusalError) humanFacts() []string { return e.human }
+
+// indexRefusalWrapError is an indexRefusalError whose format wrapped one
+// error with %w: it unwraps to that error, as the text it replaced did.
+type indexRefusalWrapError struct{ indexRefusalError }
+
+func (e *indexRefusalWrapError) Unwrap() error { return errors.Unwrap(e.err) }
+
+// newIndexRefusal builds a refusal from a format, with human, golem's words
+// for it, opaque or wrapping as fmt.Errorf's result was. A format holds at
+// most one %w: fmt's several-%w error unwraps to a slice, which neither type
+// keeps.
+func newIndexRefusal(human []string, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	if _, wraps := err.(interface{ Unwrap() error }); wraps {
+		return &indexRefusalWrapError{indexRefusalError{err: err, human: human}}
+	}
+	return &indexRefusalError{err: err, human: human}
+}
+
+// unverifiedRebuildRefusal refuses a workspace rebuild whose damaged index
+// could not be checked for managed sources. It keeps cause's chain; its
+// human words take only cause's errno words.
+func unverifiedRebuildRefusal(cause error) error {
+	return newIndexRefusal([]string{withErrno("refusing workspace rebuild: cannot verify damaged index for managed sources", cause),
+		"back up or remove the damaged index before rebuilding"},
+		"golem: refusing workspace rebuild: cannot verify damaged index for managed sources: %w; back up or remove the damaged index before rebuilding", cause)
+}
+
+// indexRebuildError refuses an incremental build over an invalid active
+// index. Its Error() is the text it replaced, which formatted active with %v:
+// it unwraps to nothing.
+type indexRebuildError struct{ active error }
+
+func (e *indexRebuildError) Error() string {
+	return fmt.Sprintf("golem: existing index is invalid (%v); run \"golem index -full\" to rebuild", e.active)
+}
+
+// humanFacts is the refusal with active's errno words only, then the facts
+// golem's own type below it vouches for (the unsupported-format refusal's
+// "rebuild as packed-f32-v1", never the stored format), then the -full repair
+// once: a legacy refusal below it already names it.
+func (e *indexRebuildError) humanFacts() []string {
+	facts := append([]string{withErrno("the existing workspace index is invalid", e.active)}, firstHumanFacts(e.active)...)
+	if slices.Contains(facts, indexFullRepair) {
+		return facts
+	}
+	return append(facts, indexFullRepair)
+}
+
+// withErrno is what, then err's errno words in parentheses when it has any.
+func withErrno(what string, err error) string {
+	if cause := errnoCause(err); cause != "" {
+		return what + " (" + cause + ")"
+	}
+	return what
 }
 
 // publish keeps manual and background publication on the same policy boundary.
@@ -130,28 +204,34 @@ func buildIndexGeneration(ctx context.Context, opts generationBuildOptions) (res
 	if opts.refuseInvalidActive && !opts.full {
 		switch {
 		case activeErr == nil && active.metadata.VectorSpaceID != opts.actualVectorSpace:
-			return result, fmt.Errorf("golem: existing index uses vector space %s, successful embedding route is %s; run \"golem index -full\" to rebuild",
+			// Both IDs are the database's and a server's choice: the human words name neither.
+			return result, newIndexRefusal([]string{"the existing index uses a different vector space than the successful embedding route", indexFullRepair},
+				"golem: existing index uses vector space %s, successful embedding route is %s; run \"golem index -full\" to rebuild",
 				active.metadata.VectorSpaceID, opts.actualVectorSpace)
 		case activeErr != nil && !errors.Is(activeErr, errNoActiveGeneration):
-			return result, fmt.Errorf("golem: existing index is invalid (%v); run \"golem index -full\" to rebuild", activeErr)
+			return result, &indexRebuildError{active: activeErr}
 		}
 	}
 	rebuildsFromScratch := opts.full || activeErr != nil || active.metadata.VectorSpaceID != opts.actualVectorSpace
 	if rebuildsFromScratch {
 		candidate, inspect, recoveryErr := managedSourceRecoveryGeneration(ctx, opts.dbPath, opts.workspaceID, active, activeErr)
 		if recoveryErr != nil {
-			return result, fmt.Errorf("golem: refusing workspace rebuild: cannot verify damaged index for managed sources: %w; back up or remove the damaged index before rebuilding", recoveryErr)
+			return result, unverifiedRebuildRefusal(recoveryErr)
 		}
 		if inspect {
 			hasManaged, inspectErr := generationHasManagedSources(ctx, candidate)
 			if inspectErr != nil {
-				return result, fmt.Errorf("golem: refusing workspace rebuild: cannot verify damaged index for managed sources: %w; back up or remove the damaged index before rebuilding", inspectErr)
+				return result, unverifiedRebuildRefusal(inspectErr)
 			}
 			if hasManaged {
 				if activeErr != nil {
-					return result, fmt.Errorf("golem: refusing workspace rebuild: damaged active index contains managed sources that a fresh rebuild cannot preserve; restore its generation metadata, then remove them with \"golem source rm\"")
+					return result, newIndexRefusal([]string{"refusing workspace rebuild: damaged active index contains managed sources that a fresh rebuild cannot preserve",
+						`restore its generation metadata, then remove them with "golem source rm"`},
+						"golem: refusing workspace rebuild: damaged active index contains managed sources that a fresh rebuild cannot preserve; restore its generation metadata, then remove them with \"golem source rm\"")
 				}
-				return result, fmt.Errorf("golem: refusing workspace rebuild: active index contains managed sources that a fresh rebuild cannot preserve; remove them with \"golem source rm\" before rebuilding")
+				return result, newIndexRefusal([]string{"refusing workspace rebuild: active index contains managed sources that a fresh rebuild cannot preserve",
+					`remove them with "golem source rm" before rebuilding`},
+					"golem: refusing workspace rebuild: active index contains managed sources that a fresh rebuild cannot preserve; remove them with \"golem source rm\" before rebuilding")
 			}
 		}
 	}
@@ -228,7 +308,7 @@ func buildIndexGeneration(ctx context.Context, opts generationBuildOptions) (res
 			indexer: indexer, store: store, root: opts.root,
 			dbPath: staging.dbPath, displayDBPath: opts.dbPath,
 			sidecarPath: staging.metadataPath, workspaceID: opts.workspaceID,
-			requestedModel: opts.requestedModel, out: opts.out, pruneDeleted: opts.pruneDeleted,
+			requestedModel: opts.requestedModel, out: opts.out, modelOut: opts.modelOut, pruneDeleted: opts.pruneDeleted,
 		})
 		if result.index.policyUnsafe || result.index.exitErr != nil && !fileExists(staging.metadataPath) {
 			return result, result.index.exitErr
@@ -414,13 +494,17 @@ func finishMutatedStaging(ctx context.Context, store *rag.SQLiteStore, staging i
 			return err
 		}
 		if hasManaged {
-			return errors.New("golem: refusing to remove the last chunk-bearing source while zero-chunk managed sources remain; remove those sources first")
+			return newIndexRefusal([]string{"refusing to remove the last chunk-bearing source while zero-chunk managed sources remain", "remove those sources first"},
+				"golem: refusing to remove the last chunk-bearing source while zero-chunk managed sources remain; remove those sources first")
 		}
 		return errEmptyStagingGeneration
 	}
 	clean := len(probe.KnownIDs) == 1 && !probe.HasUnknown
 	if stats.TotalSources < 1 || !clean {
-		return fmt.Errorf("golem: refusing to publish an unusable index (sources=%d, vector spaces=%v, legacy=%v); a generation must keep at least one source",
+		// The vector-space IDs are database values: the human words count them.
+		return newIndexRefusal([]string{fmt.Sprintf("refusing to publish an unusable index (sources=%d, vector spaces=%d, legacy=%t)", stats.TotalSources, len(probe.KnownIDs), probe.HasUnknown),
+			"a generation must keep at least one source"},
+			"golem: refusing to publish an unusable index (sources=%d, vector spaces=%v, legacy=%v); a generation must keep at least one source",
 			stats.TotalSources, probe.KnownIDs, probe.HasUnknown)
 	}
 	if err := chmodIndexDBFiles(staging.dbPath); err != nil {
@@ -670,7 +754,9 @@ func validateGenerationDatabase(ctx context.Context, gen indexGeneration, fullIn
 		return fmt.Errorf("golem: generation database stats: %w", err)
 	}
 	if stats.EmbeddingFormat != rag.EmbeddingFormatPackedFloat32 {
-		return fmt.Errorf("golem: generation database embedding format %q is unsupported; rebuild as %s", stats.EmbeddingFormat, rag.EmbeddingFormatPackedFloat32)
+		// The stored format is a database value; the human facts name the repair (#917).
+		return newIndexRefusal([]string{"the index database's embedding format is unsupported", "rebuild as " + rag.EmbeddingFormatPackedFloat32},
+			"golem: generation database embedding format %q is unsupported; rebuild as %s", stats.EmbeddingFormat, rag.EmbeddingFormatPackedFloat32)
 	}
 	if stats.TotalSources != gen.metadata.SourceCount {
 		return fmt.Errorf("golem: generation source count %d does not match metadata %d", stats.TotalSources, gen.metadata.SourceCount)
@@ -724,14 +810,16 @@ func resolveActiveGeneration(ctx context.Context, dbPath, workspaceID string) (i
 		return indexGeneration{}, fmt.Errorf("%w for %q", errNoActiveGeneration, dbPath)
 	}
 	if !dbExists || !metadataExists {
-		return indexGeneration{}, fmt.Errorf("golem: incomplete legacy index for %q (database=%t metadata=%t); run \"golem index -full\" to rebuild",
+		return indexGeneration{}, newIndexRefusal([]string{fmt.Sprintf("incomplete legacy index (database=%t metadata=%t)", dbExists, metadataExists), indexFullRepair},
+			"golem: incomplete legacy index for %q (database=%t metadata=%t); run \"golem index -full\" to rebuild",
 			dbPath, dbExists, metadataExists)
 	}
 	// A live write-ahead log means an interrupted pre-generation writer: the
 	// immutable read-only open would silently serve (and the staging copy
 	// would bake in) only the last-checkpointed state, so fail closed instead.
 	if info, statErr := os.Stat(dbPath + "-wal"); statErr == nil && info.Size() > 0 {
-		return indexGeneration{}, fmt.Errorf("golem: legacy index %q has an unapplied write-ahead log from an interrupted writer; run \"golem index -full\" to rebuild", dbPath)
+		return indexGeneration{}, newIndexRefusal([]string{"the legacy index has an unapplied write-ahead log from an interrupted writer", indexFullRepair},
+			"golem: legacy index %q has an unapplied write-ahead log from an interrupted writer; run \"golem index -full\" to rebuild", dbPath)
 	}
 	sidecar, err := readSidecar(sidecarPath(dbPath))
 	if err != nil {

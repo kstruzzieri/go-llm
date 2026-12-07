@@ -15,7 +15,8 @@ func TestSandboxNoticeNamesReadRootFlag(t *testing.T) {
 	}{
 		{"blocked-load note names the flag", tools.SeatbeltLoadBlockedNote, golemLine},
 		{"plain note", "workspace cleaned", "note: workspace cleaned"},
-		{"control characters and newlines flattened", "line one\nline\ttwo\x1b[31m", `note: line one line\ttwo\x1b[31m`},
+		{"control characters and newlines escaped", "line one\nline\ttwo\x1b[31m", `note: line one\nline\ttwo\x1b[31m`},
+		{"credential screened as sandboxNoteText screens it", "a " + secretTestValue(), "note: a [REDACTED_SECRET]"},
 		{"substring only is not rewritten", "prefix " + tools.SeatbeltLoadBlockedNote, "note: prefix " + tools.SeatbeltLoadBlockedNote},
 		{"extra whitespace is not rewritten", tools.SeatbeltLoadBlockedNote + " ", "note: " + tools.SeatbeltLoadBlockedNote + " "},
 	}

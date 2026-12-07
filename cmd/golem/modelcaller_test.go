@@ -280,7 +280,7 @@ func activatedBundle(t *testing.T, e mcEnv, srv *mcServer, progress io.Writer, m
 	h := mcOpen(t, e.root)
 	t.Cleanup(func() { _ = h.Close() })
 	b, err := providerbootstrap.New(t.Context(), providerbootstrap.Options{
-		Config: cfg, EvidenceLog: h.Log(), CapabilityProbeProgress: probeProgressPrinter(progress),
+		Config: cfg, EvidenceLog: h.Log(), CapabilityProbeProgress: probeProgressPrinter(progress, allConfigured),
 	})
 	if err != nil {
 		t.Fatal(err)

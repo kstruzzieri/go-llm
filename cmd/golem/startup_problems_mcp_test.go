@@ -103,9 +103,10 @@ func TestMCPTruncationIsDetail(t *testing.T) {
 		}
 		// -p too: once the REPL run above pinned the server, a one-shot run
 		// prints the truncation only as a -v detail. The fixture has no chat
-		// endpoint, so the run ends at its first model request, past MCP.
+		// endpoint, so the run ends at its first model request, past MCP,
+		// with the fixture's 404.
 		_, stderr, _ = mcpRun(t, config, root, append(extra, "-p", "hi")...)
-		if !strings.Contains(stderr, "chat stream") {
+		if !strings.Contains(stderr, "\nerror: HTTP 404 Not Found\n") {
 			t.Fatalf("v=%v: -p did not reach its model request:\n%s", verbose, stderr)
 		}
 		if got := len(placements(stderr, re)); got != len(want) || strings.Contains(stderr, "warning: mcp") || strings.Contains(stderr, "truncated") != verbose {

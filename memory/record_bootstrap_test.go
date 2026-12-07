@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/signing"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -36,7 +37,11 @@ func recordTestConfig(t *testing.T) RecordStoreConfig {
 // migration redefine the historical input this regression is meant to pin.
 func legacyRecordDB(t *testing.T, path string, count int) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	dsn := path
+	if path != ":memory:" {
+		dsn = sqlitetest.FileURI(t, path, "")
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +327,7 @@ func TestRecordInitializationClaimHoldsWriteLock(t *testing.T) {
 	if _, err := NewStore(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	other, err := sql.Open("sqlite", path)
+	other, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

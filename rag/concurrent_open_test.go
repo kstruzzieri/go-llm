@@ -2,10 +2,12 @@ package rag
 
 import (
 	"context"
+	"errors"
 	"io"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
@@ -24,8 +26,7 @@ func TestNewSQLiteStoreConcurrentFirstOpens(t *testing.T) {
 // a rollback journal: nolock=1 turns locking off, and SQLite then reports
 // journal mode "delete".
 func TestNewSQLiteStoreRejectsNonWAL(t *testing.T) {
-	path := filepath.ToSlash(filepath.Join(t.TempDir(), "rag.db"))
-	store, err := NewSQLiteStore("file:" + path + "?nolock=1")
+	store, err := NewSQLiteStore(fileURI(t, filepath.Join(t.TempDir(), "rag.db"), "nolock=1"))
 	if err == nil {
 		_ = store.Close()
 		t.Fatal("open of a nolock database succeeded; want a WAL-mode error")
@@ -59,7 +60,7 @@ func TestOpenSQLiteStoreReadOnlyRelativePath(t *testing.T) {
 // A caller's cache=shared would join the btree of an earlier read-write opener
 // in the same process and ignore mode=ro, making the snapshot writable.
 func TestOpenSQLiteStoreReadOnlyIgnoresSharedCache(t *testing.T) {
-	uri := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "shared.db")) + "?cache=shared"
+	uri := fileURI(t, filepath.Join(t.TempDir(), "shared.db"), "cache=shared")
 	rw, err := NewSQLiteStore(uri)
 	if err != nil {
 		t.Fatal(err)
@@ -75,15 +76,61 @@ func TestOpenSQLiteStoreReadOnlyIgnoresSharedCache(t *testing.T) {
 	}
 }
 
-// "" is SQLite's private temporary database: every pooled connection would get
-// its own unmigrated copy, so the pool must stay at one connection like :memory:.
-func TestNewSQLiteStoreEmptyPathUsesOneConnection(t *testing.T) {
-	store, err := NewSQLiteStore("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = store.Close() }()
-	if got := store.db.Stats().MaxOpenConnections; got != 1 {
-		t.Fatalf("MaxOpenConnections = %d, want 1", got)
+// Hold the migrated connection while Stats tries to read the same store.
+func TestSQLiteStoreMemoryURIPool(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	for _, open := range []struct {
+		name string
+		fn   func(string) (*SQLiteStore, error)
+	}{
+		{"ordinary", NewSQLiteStore},
+		{"creatingDir", NewSQLiteStoreCreatingDir},
+	} {
+		for _, tc := range []struct {
+			uri    string
+			pooled bool
+		}{
+			{"", false},
+			{":memory:", false},
+			{"file::memory:", false},
+			{"file:named?mode=memory", false},
+			{"file:named?mode=memory&cache=shared&cache=private", false},
+			{"file:?mode=memory&cache=shared", false},
+			{"file::memory:?cache=shared", true},
+			{"file:named?mode=memory&cache=private&%63ache=sha%72ed", true},
+			{filepath.Join(t.TempDir(), "store.db"), true},
+		} {
+			t.Run(open.name+"/"+tc.uri, func(t *testing.T) {
+				store, err := open.fn(tc.uri)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+				conn, err := store.db.Conn(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+				if tc.pooled {
+					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					if _, err := store.Stats(ctx); err != nil {
+						t.Fatalf("Stats on a second connection: %v", err)
+					}
+					return
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+				defer cancel()
+				if _, err := store.Stats(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Stats while the private connection is held = %v, want deadline exceeded", err)
+				}
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.Stats(t.Context()); err != nil {
+					t.Fatalf("Stats after releasing the connection: %v", err)
+				}
+			})
+		}
 	}
 }

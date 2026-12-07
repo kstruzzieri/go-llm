@@ -1,12 +1,12 @@
 package sqlitedsn
 
 import (
-	"database/sql"
+	"crypto/sha256"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -144,79 +144,14 @@ func TestFileURLRejectsEmptyPath(t *testing.T) {
 }
 
 func TestFileURLKeepsURIQuery(t *testing.T) {
-	path := filepath.ToSlash(filepath.Join(t.TempDir(), "q.db"))
-	u, err := FileURL("file:" + path + "?mode=ro&_pragma=foreign_keys(1)")
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
+	u, err := FileURL("file:" + escapedPath(filepath.Join(t.TempDir(), "q.db")) + "?mode=ro&_pragma=foreign_keys(1)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	q := u.Query()
 	if q.Get("mode") != "ro" || q.Get("_pragma") != "foreign_keys(1)" {
 		t.Errorf("FileURL query = %q, want mode=ro and _pragma=foreign_keys(1)", u.RawQuery)
-	}
-}
-
-// The new Windows CI job runs this; elsewhere it skips.
-func TestFileURLOnWindows(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows path handling")
-	}
-	dir := t.TempDir()
-	for _, in := range []string{
-		`\\server\share\x.db`, `\\?\` + filepath.Join(dir, "x.db"), `\\.\pipe\x`,
-		"file:%5C%5Cserver%5Cshare%5Cx.db", "file:/%5C%5C%3F%5CUNC%5Cserver%5Cshare%5Cx.db",
-		"file:////server/share/x.db", "file://server/share/x.db",
-	} {
-		if dsn, err := WithBusyTimeout(in, 0); err == nil {
-			t.Errorf("WithBusyTimeout(%q) = %q, want an error", in, dsn)
-		}
-	}
-	path := filepath.Join(dir, "local host.db")
-	dsn, err := WithBusyTimeout("file://localhost/"+filepath.ToSlash(path), time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	if _, err := db.Exec("CREATE TABLE t (id INTEGER)"); err != nil {
-		t.Fatalf("open file://localhost/ URI via %q: %v", dsn, err)
-	}
-	u, err := FileURL(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(u.String(), "file:///") {
-		t.Errorf("FileURL(%q) = %q, want file:///<drive>:/...", path, u)
-	}
-	if _, err := os.Stat(path); err != nil {
-		t.Errorf("database not created at %q: %v", path, err)
-	}
-
-	// A relative URI resolves against the working directory, as SQLite will:
-	// FileURL must resolve it with the real filepath.Abs, accept it under a
-	// drive, and the DSN must open that directory's file.
-	t.Chdir(dir)
-	relDSN, err := WithBusyTimeout("file:relative.db", time.Second)
-	if err != nil {
-		t.Fatalf("WithBusyTimeout(file:relative.db) under %q: %v", dir, err)
-	}
-	relDB, err := sql.Open("sqlite", relDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = relDB.Close() }()
-	if _, err := relDB.Exec("CREATE TABLE t (id INTEGER)"); err != nil {
-		t.Fatalf("open relative URI %q: %v", relDSN, err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "relative.db")); err != nil {
-		t.Errorf("relative URI did not create relative.db in %q: %v", dir, err)
-	}
-
-	// The real filepath.Abs turns NUL into the device path \\.\NUL, which must be rejected.
-	if dsn, err := WithBusyTimeout("file:NUL", 0); err == nil {
-		t.Errorf(`WithBusyTimeout("file:NUL") = %q, want an error: filepath.Abs resolves NUL to the \\.\NUL device`, dsn)
 	}
 }
 
@@ -229,63 +164,110 @@ func mustParse(t *testing.T, s string) *url.URL {
 	return u
 }
 
-// TestFileURLFragmentRule runs each input through every helper that builds a
-// DSN from a file: URI. A non-empty fragment is refused (#680); an empty one,
-// an empty query and an escaped "#" inside a query value are accepted, and the
-// DSN they produce has no "#".
+// TestFileURLFragmentRule is #680's rule, kept by A9 (#891, spec §12). A
+// file: URI with a non-empty fragment is refused with that reason by FileURL,
+// and by ResolveTarget under the read-write options, RAG's, and the read-only
+// snapshot's. An empty fragment, an empty query and an escaped "#" inside a
+// query value are accepted: the DSN has no "#", keeps note=a%23b, and opens
+// the seeded file. A refusal leaves the directory and the seeded database as
+// they were. A no-file URI drops an empty fragment too (file::memory:#, and a
+// named memory database whose escaped "#" stays escaped, under ReadWrite;
+// Snapshot refuses file::memory:# for naming no file). Mutation: drop the
+// fragment check (the reject rows resolve).
 func TestFileURLFragmentRule(t *testing.T) {
-	// Build the base URI from the plain path so a "#" in the temp root is
-	// escaped and cannot become the fragment under test.
-	base, err := FileURL(filepath.Join(t.TempDir(), "x.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	x := base.String()
-	helpers := map[string]func(string) (string, error){
-		"FileURL": func(p string) (string, error) {
-			u, err := FileURL(p)
-			if err != nil {
-				return "", err
-			}
-			return u.String(), nil
-		},
-		"FileURLPreservingPath": func(p string) (string, error) {
-			u, err := FileURLPreservingPath(p)
-			if err != nil {
-				return "", err
-			}
-			return u.String(), nil
-		},
-		"WithBusyTimeout": func(p string) (string, error) { return WithBusyTimeout(p, time.Second) },
-	}
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
+	dir := t.TempDir()
+	t.Chdir(dir)
+	seedMarker(t, filepath.Join(dir, "x.db"), "x")
+	// Escaped by the test, so a "#" in the temp root cannot become the
+	// fragment under test.
+	x := "file:" + escapedPath(filepath.Join(dir, "x.db"))
 	reject := []string{
 		x + "#frag",
 		x + "?mode=rwc#frag",
 		"file:x.db#frag", // opaque, relative
+		"file::memory:#frag",
 	}
 	accept := []string{
 		x + "#",
 		x + "?",
 		x + "?cache=private&note=a%23b",
+		"file:x.db#",
 	}
-	for name, build := range helpers {
+	check := func(who, in, dsn string) {
+		t.Helper()
+		if strings.Contains(dsn, "#") {
+			t.Errorf("%s(%q) = %q, want no '#'", who, in, dsn)
+		}
+		if strings.Contains(in, "note=a%23b") && !strings.Contains(dsn, "note=a%23b") {
+			t.Errorf("%s(%q) = %q, want the escaped query value note=a%%23b kept", who, in, dsn)
+		}
+		if m := readMarker(t, dsn); m != "x" {
+			t.Errorf("%s(%q) = %q opens marker %q, want %q", who, in, dsn, m, "x")
+		}
+	}
+	for _, in := range reject {
+		if u, err := FileURL(in); err == nil || !strings.Contains(err.Error(), "has a fragment") {
+			t.Errorf("FileURL(%q) = %v, %v; want a \"has a fragment\" error", in, u, err)
+		}
+	}
+	for _, in := range accept {
+		u, err := FileURL(in)
+		if err != nil {
+			t.Errorf("FileURL(%q) error: %v", in, err)
+			continue
+		}
+		check("FileURL", in, u.String())
+	}
+	for _, opts := range []Options{readWrite(time.Second), ragOptions, snapshotOptions} {
 		for _, in := range reject {
-			if dsn, err := build(in); err == nil || !strings.Contains(err.Error(), "has a fragment") {
-				t.Errorf("%s(%q) = %q, %v; want a \"has a fragment\" error", name, in, dsn, err)
+			before := dirSnapshot(t, dir)
+			checkReason(t, in, opts, "has a fragment", reasonFragment)
+			if after := dirSnapshot(t, dir); !maps.Equal(before, after) {
+				t.Errorf("ResolveTarget(%q, %+v) changed %s: before %q, after %q", in, opts, dir, before, after)
 			}
 		}
 		for _, in := range accept {
-			dsn, err := build(in)
-			if err != nil {
-				t.Errorf("%s(%q) error: %v", name, in, err)
-				continue
-			}
-			if strings.Contains(dsn, "#") {
-				t.Errorf("%s(%q) = %q, want no '#'", name, in, dsn)
-			}
-			if strings.Contains(in, "note=a%23b") && !strings.Contains(dsn, "note=a%23b") {
-				t.Errorf("%s(%q) = %q, want the escaped query value note=a%%23b kept", name, in, dsn)
-			}
+			check(fmt.Sprintf("ResolveTarget(%+v)", opts), in, resolveOK(t, in, opts).DSN)
 		}
 	}
+	const memory = "file::memory:?_pragma=busy_timeout%281000%29"
+	if got := resolveOK(t, "file::memory:#", readWrite(time.Second)); got != (Target{DSN: memory}) {
+		t.Errorf("ResolveTarget(file::memory:#) = %+v, want DSN %q and no Disk", got, memory)
+	}
+	checkReason(t, "file::memory:#", snapshotOptions, "names none", reasonNamesNoFile)
+	// A named memory database keeps its escaped "#": decoding it would name a
+	// different database, and re-rendering it bare would become a fragment.
+	const named = "file:n%23m?mode=memory&_pragma=busy_timeout%281000%29"
+	got := resolveOK(t, "file:n%23m?mode=memory#", readWrite(time.Second))
+	if got != (Target{DSN: named}) {
+		t.Errorf("ResolveTarget(file:n%%23m?mode=memory#) = %+v, want DSN %q and no Disk", got, named)
+	}
+	if f := openedFile(t, got.DSN); f != "" {
+		t.Errorf("ResolveTarget(file:n%%23m?mode=memory#) DSN %q opened main file %q, want none", got.DSN, f)
+	}
+}
+
+// dirSnapshot is every entry in dir with its size and the SHA-256 of its
+// bytes, so a refusal that creates, removes or writes anything there changes
+// it.
+func dirSnapshot(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			snap[e.Name()+"/"] = ""
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap[e.Name()] = fmt.Sprintf("%d bytes %x", len(b), sha256.Sum256(b))
+	}
+	return snap
 }

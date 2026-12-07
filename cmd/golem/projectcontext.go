@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"regexp"
 	"time"
@@ -25,6 +24,7 @@ var fenceSentinel = regexp.MustCompile(`(?i)(<<<|>>>)(PROJECT_CONTEXT|GIT_CONTEX
 // missing HOME with no usable XDG is an error. Mirrors session.go's dataDirBase
 // but for config rather than data.
 func configDirBase(getenv func(string) string) (string, error) {
+	fail := func(why string) (string, error) { return "", &configDirError{why: why} }
 	dir := getenv("XDG_CONFIG_HOME")
 	relativeXDG := dir != "" && !filepath.IsAbs(dir)
 	if relativeXDG {
@@ -34,16 +34,30 @@ func configDirBase(getenv func(string) string) (string, error) {
 		home := getenv("HOME")
 		if home == "" {
 			if relativeXDG {
-				return "", fmt.Errorf("golem: cannot locate config dir (XDG_CONFIG_HOME is relative and HOME unset)")
+				return fail("XDG_CONFIG_HOME is relative and HOME unset")
 			}
-			return "", fmt.Errorf("golem: cannot locate config dir (HOME and XDG_CONFIG_HOME unset)")
+			return fail("HOME and XDG_CONFIG_HOME unset")
 		}
 		if !filepath.IsAbs(home) {
-			return "", fmt.Errorf("golem: cannot locate config dir (HOME is relative)")
+			return fail("HOME is relative")
 		}
 		dir = filepath.Join(home, ".config")
 	}
 	return dir, nil
+}
+
+// configDirError is configDirBase's refusal: golem has no absolute config
+// folder. why names the variables at fault. Error() is the text the untyped
+// error had; it has no cause to unwrap (#917).
+type configDirError struct{ why string }
+
+func (e *configDirError) Error() string { return "golem: cannot locate config dir (" + e.why + ")" }
+
+// humanFacts is mode-neutral, as dataPathError's: it prints in the REPL and
+// in -p's preflight before golem knows which mode it is in.
+func (e *configDirError) humanFacts() []string {
+	return []string{"the config folder could not be found (" + e.why + ")",
+		"set HOME or XDG_CONFIG_HOME to an absolute path, then run golem again"}
 }
 
 // neutralizeFence defangs any fence sentinel inside untrusted content so a project

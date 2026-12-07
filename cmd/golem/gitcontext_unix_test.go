@@ -374,7 +374,7 @@ func TestGitContextRefreshRetainsOnFailure(t *testing.T) {
 	in, system, snap := sess.sysInputs, sess.baseSystem, sess.gitSnapshot
 	fakeGitOnPath(t, "printf 'fatal: \\033[31mboom\\n' >&2\nexit 128\n")
 	got := refresh(t, sess)
-	if got != `git context refresh failed: git --no-lazy-fetch --no-pager rev-parse --show-toplevel: exit status 128: fatal: \x1b[31mboom`+"\n" {
+	if got != "git context refresh failed: git status failed; the previous snapshot is kept\n" {
 		t.Fatalf("refresh output = %q", got)
 	}
 	if strings.ContainsRune(got, 0x1b) {

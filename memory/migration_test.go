@@ -14,6 +14,7 @@ import (
 	"modernc.org/sqlite"
 
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 func TestMigrations_StrictlyIncreasingVersions(t *testing.T) {
@@ -32,7 +33,7 @@ func openMigrationDB(t *testing.T, path string) *sql.DB {
 
 func openMigrationDBJournal(t *testing.T, path, journalMode string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

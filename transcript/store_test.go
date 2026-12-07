@@ -92,7 +92,7 @@ func TestRecordResecuresTheFileSQLiteOpens(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "t.db")
 	t.Chdir(t.TempDir())
-	s, err := Open(context.Background(), "file:"+filepath.ToSlash(path))
+	s, err := Open(context.Background(), sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

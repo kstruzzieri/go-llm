@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/kstruzzieri/go-llm/config"
-	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -25,6 +24,12 @@ type retrieveOpts struct {
 	recorder *evidenceRecorder
 	// usage records query embeddings; nil records nothing.
 	usage *usageLedger
+	// generation marks the path opened as an automatic index generation,
+	// golem's own: a failed stat of its file names the path as golem found
+	// it, as before #891, not as resolved. Only buildGatedRetriever sets it;
+	// an explicit -rag-db names the resolved file, and its value can be a
+	// URI carrying credentials.
+	generation bool
 }
 
 // retrieveResult is the startup outcome. reader owns the registered generation
@@ -70,14 +75,11 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 	}
 
 	if opts.ragDB != "" {
-		// The opener gets the value; what golem shows is the file SQLite
-		// opens for it, never the value, whose URI user or query can carry
-		// credentials.
-		shown, err := sqlitedsn.ReadOnlyDiskPath(opts.ragDB)
-		if err != nil {
-			return retrieveResult{issue: stageIssue(err, true, ""), suppressNotice: true}
-		}
-		reader, dec, _, err := buildGatedRetrieverAt(ctx, cfg, router, shown, expected, opts)
+		// The opener gets the value; what golem shows is the file the
+		// opener's check saw, the one it opens, never the value, whose URI
+		// user or query can carry credentials. A value the resolver refuses
+		// names no file.
+		reader, dec, _, shown, err := buildGatedRetrieverAt(ctx, cfg, router, opts.ragDB, expected, opts)
 		if err != nil {
 			return retrieveResult{issue: stageIssue(err, true, shown), suppressNotice: true}
 		}
@@ -103,7 +105,7 @@ func enableRetrieve(ctx context.Context, cfg *config.Config, router *provider.Ro
 		}
 		return retrieveResult{issue: stageIssue(err, false, ""), suppressNotice: true}
 	}
-	reader, dec, stats, err := buildGatedRetrieverAt(ctx, cfg, router, gen.dbPath, expected, opts)
+	reader, dec, stats, err := buildGatedRetriever(ctx, cfg, router, gen.dbPath, expected, opts.weighter, opts.progressive, opts.recorder, opts.usage)
 	if err != nil {
 		// An index exists but could not be opened/probed: the issue already
 		// explains why, so suppress the contradictory generic "no index"

@@ -424,7 +424,7 @@ func TestGroundingJudgeFailureLeavesTheTurnIntact(t *testing.T) {
 		t.Fatalf("answer lost: %q", res.Answer)
 	}
 	out := e.out.String()
-	if !strings.Contains(out, "grounding · error · judge_failed: provider unreachable") {
+	if !strings.Contains(out, "grounding · error · judge_failed: the check did not finish") {
 		t.Fatalf("diagnostic missing:\n%s", out)
 	}
 	rec := e.readTrace(t)

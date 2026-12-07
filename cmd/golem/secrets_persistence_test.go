@@ -276,7 +276,7 @@ func TestSecretSessionSaveErrorIsNotDemoted(t *testing.T) {
 	if res.Answer != "completed answer" {
 		t.Error("runOnce changed the caller-owned result")
 	}
-	if strings.Contains(out.String(), secretTestValue()) || strings.Contains(out.String(), "warning: session not saved:") {
+	if strings.Contains(out.String(), secretTestValue()) || strings.Contains(out.String(), "warning: the session could not be saved") {
 		t.Error("session-save demotion leaked a classified error")
 	}
 }

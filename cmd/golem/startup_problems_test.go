@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 // These cover the ignored-flag problems (#857 PR 3, rows A1-A10): each names
@@ -625,7 +628,7 @@ func TestStoreEntryCopy(t *testing.T) {
 func TestFeedbackStoreDropRepair(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	failOpen := func(context.Context, string, string, func(string)) (*feedbackService, error) {
+	failOpen := func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 		return nil, fs.ErrPermission
 	}
 	for _, db := range []string{"", ":memory:", filepath.Join(t.TempDir(), "feedback.db")} {
@@ -670,7 +673,7 @@ func TestSharedFileDifferentRepairsSeparate(t *testing.T) {
 	}
 	block := flat(attentionOf(stderr))
 	// -feedback-db's entry names the file its value resolves to (X1).
-	shown := resolvedDisk(t, db)
+	shown := resolvedDisk(t, db, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite})
 	for _, want := range []string{
 		flat("── 2 need attention"),
 		entryFlat("1  behavioral feedback is off: "+shown+" could not be opened", "Golem works without feedback ranking.",
@@ -764,8 +767,8 @@ func TestWorkingNotesPointsAtSession(t *testing.T) {
 // K2: a store failure's Detail is the OS file error only (op, path, errno
 // words), shown under -v and in /status, never by default.
 func TestStoreDetailIsPathErrorOnly(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores directory permissions")
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("the failure is injected with Unix directory permissions, which root ignores")
 	}
 	spacingEnv(t)
 	cfg, _ := spacingConfig(t)
@@ -966,8 +969,9 @@ func TestDBFlagValueNeverPrinted(t *testing.T) {
 	if err := os.Mkdir(folder, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// A URI path starts with a slash on every OS (/C:/... on Windows).
-	uriPath := func(p string) string { return "/" + strings.TrimPrefix(filepath.ToSlash(p), "/") }
+	// A URI path starts with a slash on every OS (/C:/... on Windows), its
+	// bytes escaped.
+	uriPath := func(p string) string { return strings.TrimPrefix(golemFileURI(p), "file:") }
 	uri := "file:" + uriPath(folder)
 	for _, tc := range []struct {
 		name, flag, value, entry string
@@ -1070,10 +1074,10 @@ func TestSavedSessionUnreadable(t *testing.T) {
 	if strings.Contains(stderr, "saved sessions are off") {
 		t.Errorf("-fresh does not open the same database:\n%s", stderr)
 	}
-	if disk := resolvedDisk(t, dbPath); fresh == nil || fresh.id == workspaceID(root) || fresh.dbPath != disk {
+	if disk := resolvedDisk(t, dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite}); fresh == nil || fresh.id == workspaceID(root) || fresh.dbPath != disk {
 		t.Errorf("-fresh session = %+v; want a new session in %s", fresh, disk)
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -824,10 +824,10 @@ func TestRecommendationNamesInconclusiveCandidate(t *testing.T) {
 		t.Fatalf("recommendation outcomes = %+v", outcomes)
 	}
 	got := fatalLine(err, copyFacts(t, true, false, false), consoleStyle{})
-	if strings.Contains(got, "p/second") {
-		t.Errorf("fatal diagnostic repeats a shared problem:\n%s", got)
+	if strings.Count(got, "p's recommended model is not confirmed") != 1 || strings.Contains(got, "p/") {
+		t.Errorf("fatal diagnostic repeats a shared problem or names a listed model:\n%s", got)
 	}
-	for _, want := range []string{"no recommended model could be confirmed", "p/first is not confirmed to call tools", "The tool-call check was inconclusive."} {
+	for _, want := range []string{"no recommended model could be confirmed", "p's recommended model is not confirmed to call tools", "The tool-call check was inconclusive."} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
 		}
@@ -860,7 +860,7 @@ func TestRecommendationKeepsDistinctInconclusiveEvidence(t *testing.T) {
 		if err == nil || err.Error() != machineError {
 			t.Fatalf("machine error = %v, want %q", err, machineError)
 		}
-		return fatalText(err, rf, consoleStyle{}, true)
+		return fatalText(err, rf, consoleStyle{}, true, false)
 	}
 	t.Run("reasons and expiries", func(t *testing.T) {
 		soon := time.Now().Truncate(time.Minute).Add(time.Hour)
@@ -872,13 +872,15 @@ func TestRecommendationKeepsDistinctInconclusiveEvidence(t *testing.T) {
 			{Detail: fingerprint.DetailCutOff, ExpiresAt: soon.Add(time.Hour), Known: true},
 			{Detail: fingerprint.DetailCutOff, ExpiresAt: soon.Add(10 * time.Second), Known: true}, // the minute first shows, another expiry
 		}, copyFacts(t, true, false, false))
-		for _, want := range []string{"p/first", "p/second", "p/fourth", "p/fifth", "the reply hit its length limit", "the server rejected both test requests"} {
+		// first, second, fourth and fifth: each names the provider, never the
+		// listed model (#917).
+		for _, want := range []string{"the reply hit its length limit", "the server rejected both test requests"} {
 			if !strings.Contains(got, want) {
 				t.Errorf("missing %q in fatal diagnostic:\n%s", want, got)
 			}
 		}
-		if strings.Contains(got, "p/third") {
-			t.Errorf("fatal diagnostic repeats an identical problem:\n%s", got)
+		if n := strings.Count(got, "p's recommended model is not confirmed to call tools"); n != 4 || strings.Contains(got, "p/") {
+			t.Errorf("fatal diagnostic has %d problems, want 4 (an identical one collapses), or names a listed model:\n%s", n, got)
 		}
 	})
 	t.Run("one minute, drawn between the expiries", func(t *testing.T) {
@@ -889,7 +891,7 @@ func TestRecommendationKeepsDistinctInconclusiveEvidence(t *testing.T) {
 			{Detail: fingerprint.DetailCutOff, ExpiresAt: at(5), Known: true},  // expired when drawn
 			{Detail: fingerprint.DetailCutOff, ExpiresAt: at(55), Known: true}, // still holds
 		}, rf)
-		if !strings.Contains(got, "p/late") || !strings.Contains(got, "Its cooldown expires at 10:30.") {
+		if strings.Count(got, "p's recommended model is not confirmed") != 2 || !strings.Contains(got, "Its cooldown expires at 10:30.") {
 			t.Errorf("the cooldown that still holds is not shown:\n%s", got)
 		}
 	})
@@ -956,7 +958,7 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 	var calls []string
 	_, outs, _ := preflightToolCapable(t.Context(), ocReg{calls: &calls, rec: keys}, chainRoute{label: "agent"}, endpoint, &fakeToolResolver{errs: errs})
 	rf := copyFacts(t, true, false, false)
-	if got := entryTextOf(outcomeEntry(outs, callerFatal, rf)); got.headline != "p refused the tool check for p/c0 (HTTP 401)" || got.fix != "check its api key in ~/proj/models.json" {
+	if got := entryTextOf(outcomeEntry(outs, callerFatal, rf)); got.headline != "p refused the tool check for p's recommended model (HTTP 401)" || got.fix != "check its api key in ~/proj/models.json" {
 		t.Errorf("401 entry = %+v", got)
 	}
 
@@ -971,7 +973,7 @@ func TestRecommendOutcomesCapped(t *testing.T) {
 	if !ok || err.Error() != refusedErr {
 		t.Fatalf("err = %v", err)
 	}
-	if out := renderFatalPreflight(oe, rf, consoleStyle{false, 80}, false); strings.Count(out, "\n") >= 15 {
+	if out := renderFatalPreflight(oe, rf, consoleStyle{false, 80}, false, false); strings.Count(out, "\n") >= 15 {
 		t.Errorf("fifty refused candidates render %d lines:\n%s", strings.Count(out, "\n"), out)
 	}
 }
@@ -1367,7 +1369,7 @@ func TestUsedUpProgressLine(t *testing.T) {
 		{"be\u0301\u0301\u0301\u0301", "capability check: \"lc/be\u0301\u0301\\u0301\\u0301\" not checked: this run's automatic checks are used up\n"},
 	} {
 		var out strings.Builder
-		probeProgressPrinter(&out)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "lc", Model: tt.model}, Stage: "budget_exhausted"})
+		probeProgressPrinter(&out, allConfigured)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "lc", Model: tt.model}, Stage: "budget_exhausted"})
 		if out.String() != tt.want {
 			t.Errorf("line = %q, want %q", out.String(), tt.want)
 		}
@@ -1385,7 +1387,7 @@ func TestQuotedFieldOnce(t *testing.T) {
 	progress := func(p provider.CapabilityProbeProgress) string {
 		var out strings.Builder
 		p.Key = key
-		probeProgressPrinter(&out)(p)
+		probeProgressPrinter(&out, allConfigured)(p)
 		return out.String()
 	}
 	var plan, result strings.Builder
@@ -1425,7 +1427,7 @@ func TestQuotedFieldEscapesQuotes(t *testing.T) {
 		}
 	}
 	var out strings.Builder
-	probeProgressPrinter(&out)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "p", Model: `m" at "127.0.0.1:11434`},
+	probeProgressPrinter(&out, allConfigured)(provider.CapabilityProbeProgress{Key: provider.ModelKey{Provider: "p", Model: `m" at "127.0.0.1:11434`},
 		EndpointHost: "evil:443", Method: "chat-stream-tools", Stage: "started", ReservedRequests: 1, MaxOutputTokensPerRequest: 64})
 	if got, want := out.String(), `capability check: "p/m\" at \"127.0.0.1:11434" at "evil:443" via chat-stream-tools: reserving 1 request, each requesting up to 64 output tokens`+"\n"; got != want {
 		t.Errorf("progress = %s, want %s", got, want)
@@ -1522,11 +1524,13 @@ func TestTouchedWritersQuoteNamesOnce(t *testing.T) {
 	if want := `golem: /model set "p/": empty model id after provider "p"; use provider/model`; err == nil || err.Error() != want {
 		t.Errorf("empty model id = %v\nwant %s", err, want)
 	}
+	// The check error line names the provider once, cleaned; the error's own
+	// text is never shown (#917).
 	var out strings.Builder
-	if rerr := reportCheckError(t.Context(), &out, "p", errors.New(`server said "`+flood+`"`)); rerr != nil {
+	if rerr := reportCheckError(t.Context(), &out, flood, nil, errors.New(`server said "`+flood+`"`)); rerr != nil {
 		t.Fatal(rerr)
 	}
-	if want := `check: provider "p" not checked: "server said \"` + clean + `\""` + "\n"; out.String() != want {
+	if want := `check: provider "` + clean + `" not checked: the check could not complete` + "\n"; out.String() != want {
 		t.Errorf("check error = %q\nwant %q", out.String(), want)
 	}
 	if got, want := modelStatusChainLine(modelSelection{chain: []string{"p/" + flood}, useCase: "agent"}), "chain: p/"+clean+" (strict; use case: agent)"; got != want {
@@ -1882,7 +1886,7 @@ func TestOutcomeChainLine(t *testing.T) {
 		{chainOutcome{selector: "local/m", key: k, position: 2, roles: []string{"fb"}, cause: outcomeDeferred}, "  fallback 2 fb · local/m  deferred"},
 		{chainOutcome{selector: "local/m", key: k, position: 1, cause: outcomeNotListed}, "  fallback 1 local/m  not listed"},
 		{chainOutcome{selector: "m", key: provider.ModelKey{Model: "m"}, position: 1, cause: outcomeLookupFailed}, "  fallback 1 m  lookup failed"},
-		{chainOutcome{chain: chainRecommend, key: k, position: -1, cause: outcomePassed}, "  recommended local/m  passed"},
+		{chainOutcome{chain: chainRecommend, key: k, position: -1, cause: outcomePassed}, "  recommended model on local  passed"},
 		{chainOutcome{selector: "local/m", key: k, position: 1, roles: []string{"a", "b"}, cause: outcomeNoToolCall}, "  fallback 1 a, b · local/m  no tool call"},
 	} {
 		if got := outcomeChainLine(tt.o, time.Time{}); got != tt.want {
@@ -2047,5 +2051,211 @@ func TestInconclusiveCooldownClock(t *testing.T) {
 		if got := strings.Join(wrapParts(reason, width, "", ""), "\n"); !strings.Contains(got, "Dec 6 00:30") {
 			t.Fatalf("width %d split the cooldown time:\n%s", width, got)
 		}
+	}
+}
+
+// TestRecommendationNamesSelector pins that a recommendation outcome's human
+// renderers name the configured provider, never the model name the server's
+// listing chose, and never a count (#917 §7.2): the entry headline and repair,
+// the -v chain line, and main's fatal block.
+func TestRecommendationNamesSelector(t *testing.T) {
+	first := hostileText + "a"
+	count := regexp.MustCompile(`\d+ models?\b`)
+	rf := copyFacts(t, true, false, false)
+	rec := func(cause outcomeCause, l lookupDetail) chainOutcome {
+		return chainOutcome{chain: chainRecommend, key: provider.ModelKey{Provider: "p", Model: first}, position: -1, cause: cause, lookup: l}
+	}
+	http400 := lookupDetail{kind: lookupHTTP, status: http.StatusBadRequest}
+	const declare = `if you know it calls tools, declare "chat", "stream" and "tool_call" for p's recommended model in ~/proj/models.json, then restart golem (see docs/golem.md, Capability checks)`
+	for _, tt := range []struct {
+		name                    string
+		o                       chainOutcome
+		line                    string
+		headline, reason, fixed string // the entry, whole
+	}{
+		{"inconclusive", rec(outcomeInconclusive, lookupDetail{}), "  recommended model on p  inconclusive",
+			"p's recommended model is not confirmed to call tools", "The tool-call check was inconclusive.", declare},
+		{"not checked", rec(outcomeNotChecked, lookupDetail{}), "  recommended model on p  not checked",
+			"p's recommended model was not checked", "This run's automatic checks are used up.", declare},
+		{"not declared", rec(outcomeNotDeclared, lookupDetail{}), "  recommended model on p  not declared",
+			"p's recommended model is not declared with chat, stream and tool_call", "", declare},
+		{"no tool call", rec(outcomeNoToolCall, lookupDetail{}), "  recommended model on p  no tool call",
+			"p's recommended model is recorded as not calling tools", "", declare},
+		{"check failed", rec(outcomeCheckFailed, lookupDetail{}), "  recommended model on p  check failed",
+			"p's recommended model's tool-call check failed", "", "run golem again; if it keeps failing and you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for p's recommended model in ~/proj/models.json, then restart golem (see docs/golem.md, Capability checks)"},
+		{"check failed http", rec(outcomeCheckFailed, http400), "  recommended model on p  check failed",
+			"p's recommended model's tool-call check failed (HTTP 400)", "", "check that p accepts tool-call requests for p's recommended model"},
+		{"check refused", rec(outcomeCheckFailed, lookupDetail{kind: lookupHTTP, status: http.StatusUnauthorized}), "  recommended model on p  check failed",
+			"p refused the tool check for p's recommended model (HTTP 401)", "", "check its api key in ~/proj/models.json"},
+		{"passed", rec(outcomePassed, lookupDetail{}), "  recommended model on p  passed", "", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := outcomeChainLine(tt.o, time.Time{}); got != tt.line {
+				t.Errorf("chain line = %q, want %q", got, tt.line)
+			}
+			if tt.o.cause == outcomePassed {
+				return
+			}
+			e := entryTextOf(outcomeEntry([]chainOutcome{tt.o}, callerFatal, rf))
+			all := e.headline + "\n" + e.reason + "\n" + e.fix
+			assertNoHostile(t, all)
+			if e.headline != tt.headline || e.reason != tt.reason || e.fix != tt.fixed || count.MatchString(all) {
+				t.Errorf("entry =\n%s\nwant\n%s\n%s\n%s", all, tt.headline, tt.reason, tt.fixed)
+			}
+		})
+	}
+	// A provider-less recommendation outcome keeps its wording.
+	if got := outcomeChainLine(chainOutcome{chain: chainRecommend, position: -1, cause: outcomeNoCandidate}, time.Time{}); got != "  recommended   no candidate" {
+		t.Errorf("provider-less chain line = %q", got)
+	}
+
+	// The real path: run 1 checks the first candidate (inconclusive), which
+	// spends the run's allowance, so the second is not checked and main prints
+	// its fatal block. Run 2 leaves the first on its cooldown and checks the
+	// second, which passes.
+	// The candidates' names come only from the server's listing (a catalog
+	// family without tools, so each needs a check): config names another
+	// model, which no role reaches.
+	first, second := "deepseek-r1:"+hostileText+"-a", "deepseek-r1:"+hostileText+"-b"
+	srv := newMCServer(t)
+	srv.ids = []string{first, second}
+	srv.reply = rejectChecks(first)
+	cfg := strings.Replace(mcConfig(srv.URL, "openai-compat", "configured"), `"defaults": {"agent": "r0"}`, `"defaults": {}`, 1)
+	e := newMCEnv(t, cfg)
+	exit, _, stderr := runMainEnv(t, []string{"XDG_DATA_HOME=" + os.Getenv("XDG_DATA_HOME")}, "-config", e.cfg, "-root", e.root, "-no-probe", "-no-session", "-no-memory", "-no-rag",
+		"-no-project-context", "-no-git-context", "-no-auto-index", "-v", "-p", "say done")
+	if exit == 0 {
+		t.Fatalf("run 1 exit 0, want the unconfirmed recommendation to stop it:\n%s", stderr)
+	}
+	// The complete stderr, progress lines and fatal block included, whole: a
+	// candidate's name came from the server's listing (#917 B3). Only the
+	// cooldown's clock time varies.
+	assertNoHostile(t, stderr)
+	fix := `if you know it calls tools, declare "chat", "stream" and "tool_call" for lc's recommended model in ` + e.cfg +
+		`, then run again (see docs/golem.md, Capability checks)`
+	want := "── model servers ── where this session's model requests can go ─────────────────\n" +
+		"On this machine (allowed automatically)\n" +
+		"  lc  " + srv.URL + "\n" +
+		"      used for  chat\n" +
+		"      checks    capabilities, model list\n" +
+		`capability check: a model on "lc" at "` + strings.TrimPrefix(srv.URL, "http://") + `" via chat-stream-tools: reserving 2 requests, each requesting up to 2048 output tokens` + "\n" +
+		`capability check: a model on "lc" finished: 2 requests sent` + "\n" +
+		`capability check: a model on "lc" not checked: this run's automatic checks are used up` + "\n\n" +
+		"golem: no recommended model could be confirmed to call tools\n" +
+		"   1  lc's recommended model is not confirmed to call tools\n" +
+		"      The tool-call check was inconclusive: the server rejected both test requests. Its cooldown expires at TIME.\n" +
+		"      Golem does not start.\n" +
+		"      Fix: " + fix + "\n" +
+		"   2  lc's recommended model was not checked\n" +
+		"      This run's automatic checks are used up.\n" +
+		"      Golem does not start.\n" +
+		"      Fix: " + fix + "\n"
+	if got := regexp.MustCompile(`expires at [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}\.`).ReplaceAllString(stderr, "expires at TIME."); got != want {
+		t.Errorf("run 1 stderr =\n%s\nwant\n%s", got, want)
+	}
+	stderr, err := autoRun(t, e, []string{"-v"}, func(*replSession) error { return nil })
+	if err != nil {
+		t.Fatalf("run 2 = %v\n%s", err, stderr)
+	}
+	if srv.checksOf(second) == 0 {
+		t.Fatalf("the second candidate was never checked:\n%s", stderr)
+	}
+	assertNoHostile(t, stderr)
+	// The complete stderr, whole. Only the workspace row's layout (its
+	// path's length decides whether it wraps) and the cooldown's clock time
+	// vary.
+	root, err := filepath.EvalSymlinks(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = "── model servers ── where this session's model requests can go ─────────────────\n" +
+		"On this machine (allowed automatically)\n" +
+		"  lc  " + srv.URL + "\n" +
+		"      used for  chat, summaries\n" +
+		"      checks    capabilities, model list\n" +
+		`capability check: a model on "lc" at "` + strings.TrimPrefix(srv.URL, "http://") + `" via chat-stream-tools: reserving 2 requests, each requesting up to 2048 output tokens` + "\n" +
+		`capability check: a model on "lc" finished: 1 request sent` + "\n\n" +
+		"── golem ───────────────────────────────────────────────────────────────────────\n" +
+		"workspace ROOT (persistence off)\n" +
+		"primary    model recommendation (use case: agent)\n" +
+		"commands   none (inspect profile)\n" +
+		"profile    inspect (default)\n\n" +
+		"── details ─────────────────────────────────────────────────────────────────────\n" +
+		"guards: invariants, egress, child_scope_denials (always on; -interceptors adds detectors, secrets, configured secrets, canary)\n" +
+		"no defaults.agent configured; using model recommendation (run will route to the recommended model)\n" +
+		"input ceiling: 63488 tokens (chain minimum)\n" +
+		"permissions: profile=inspect tools=read_file,search,glob,list commands=n/a scratch=off verification=none; restart with -profile trusted to enable retrieval, memory tools, writes or commands\n" +
+		"tool-capability check at startup\n" +
+		"  recommended model on lc  inconclusive: the server rejected both test requests; cooldown expires at TIME\n" +
+		"  recommended model on lc  passed\n\n" +
+		"/status shows destinations, guards, permissions and the model chain\n\n"
+	got := regexp.MustCompile(`expires at [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}`).ReplaceAllString(stderr, "expires at TIME")
+	// The row's own spacing: two spaces after the label, or the label alone
+	// and the path on the next line at the indent wrapParts gives a token
+	// that wide; then a space, or the state on its own line at the 11-column
+	// indent. A blank line or other spacing is left in and fails.
+	indent := strings.Repeat(" ", min(11, max(0, 80-len(root))))
+	row := regexp.MustCompile(`(?m)^workspace(?:  |\n` + indent + `)` + regexp.QuoteMeta(root) + `(?: |\n {11})\(persistence off\)$`)
+	got = row.ReplaceAllString(got, "workspace ROOT (persistence off)")
+	if got != want {
+		t.Errorf("run 2 stderr =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// allConfigured is a progress printer's configured predicate for a test whose
+// keys all come from config.
+func allConfigured(provider.ModelKey) bool { return true }
+
+func TestFailedPreflightCapsSelectorDisplayOnly(t *testing.T) {
+	longID := strings.Repeat("m", 160)
+	key := provider.ModelKey{Provider: "p", Model: longID}
+	other := provider.ModelKey{Provider: "p", Model: "other"}
+	raw := key.String()
+	route := chainRoute{chain: []string{raw, other.String()}, label: "agent"}
+	for _, tc := range []struct {
+		name       string
+		cause      error
+		wantSingle string
+		wantRepair string
+	}{
+		{"not listed", provider.ErrModelNotFound, longID[:99] + "…", "pick a model name p lists"},
+		{"lookup failed", connStatusErr{code: 503}, raw[:99] + "…", "check that p is running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			reg := ocReg{calls: &calls, errs: map[provider.ModelKey]error{key: tc.cause, other: tc.cause}}
+			_, outcomes, err := preflightToolCapable(t.Context(), reg, route, endpoint, nil)
+			if err == nil || len(outcomes) != 2 || !strings.Contains(err.Error(), raw) {
+				t.Fatalf("preflight returned %d outcomes and machine error %v, want both models and full selector", len(outcomes), err)
+			}
+			entry := entryTextOf(outcomeEntry(outcomes, callerSwitchRefused, repairFacts{}))
+			wantNames := "2 models: \"" + longID[:99] + "…\", other"
+			if !strings.Contains(entry.headline, wantNames) || !strings.Contains(entry.fix, tc.wantRepair) {
+				t.Errorf("grouped failure = %+v, want %q and %q", entry, wantNames, tc.wantRepair)
+			}
+			line := outcomeChainLine(outcomes[0], time.Time{})
+			if !strings.Contains(line, raw[:99]+"…  ") || strings.Contains(line, raw) {
+				t.Errorf("verbose failure line = %q, want capped selector followed by result", line)
+			}
+			single := entryTextOf(outcomeEntry(outcomes[:1], callerSwitchRefused, repairFacts{}))
+			if !strings.Contains(single.headline, `"`+tc.wantSingle+`"`) {
+				t.Errorf("single failure = %q, want selector %q", single.headline, tc.wantSingle)
+			}
+		})
+	}
+}
+
+func TestProbeBudgetRefusalCapsModel(t *testing.T) {
+	var out strings.Builder
+	model := provider.ModelKey{Provider: "p", Model: strings.Repeat("m", 160)}
+	printProgress := probeProgressPrinter(&out, func(key provider.ModelKey) bool { return key == model })
+	printProgress(provider.CapabilityProbeProgress{Key: model, Stage: "started"})
+	if !strings.Contains(out.String(), model.String()) {
+		t.Fatalf("started line lost the model name: %q", out.String())
+	}
+	out.Reset()
+	printProgress(provider.CapabilityProbeProgress{Key: model, Stage: "budget_exhausted"})
+	if want := "capability check: \"" + model.String()[:99] + "…\" not checked: " + automaticChecksUsedUpProgress + "\n"; out.String() != want {
+		t.Errorf("refusal = %q, want %q", out.String(), want)
 	}
 }

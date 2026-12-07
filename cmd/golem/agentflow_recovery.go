@@ -116,6 +116,7 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 			err = unset
 		}
 		if !jsonOutput {
+			//golem:pending-917 B §7.4 status unavailable through agentflowCause (sweep D4)
 			_, _ = fmt.Fprintf(out, "agentflow status unavailable: %s\n", recoveryDisplayText(err.Error()))
 			return statusExit(3)
 		}

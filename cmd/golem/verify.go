@@ -15,9 +15,10 @@ import (
 const verifyToolName = agenttools.VerifyToolName
 
 // verifierNotice is a verifier .golem.json could not give: text is the
-// slot's disabled reason ("verification disabled: ..."), which the model
-// reads and whose bytes are frozen; problem is the startup entry (row B12),
-// which carries no error text.
+// slot's disabled reason ("verification disabled: ..."), whose bytes are
+// frozen; nothing shows it, to the model or the user, and only its presence
+// marks the slot disabled. problem is the startup entry (row B12), which
+// carries no error text; /allow-write prints its headline.
 type verifierNotice struct {
 	text    string
 	problem attentionEntry
