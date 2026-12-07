@@ -156,13 +156,13 @@ func (t *thinkIgnored) notice() string {
 	if t == nil {
 		return ""
 	}
-	return fmt.Sprintf("think: model %s does not support thinking; -think ignored", rawArgsLine(t.model))
+	return fmt.Sprintf("think: model %s does not support thinking; -think ignored", capCleaned(t.model, rawArgsLine))
 }
 
 // problem is the startup needs-attention entry for t.
 func (t thinkIgnored) problem() attentionEntry {
 	return attentionEntry{
-		headline:    parts("-think was ignored: ", field(t.model), " does not support thinking"),
+		headline:    parts("-think was ignored: ", cappedNamePart(t.model), " does not support thinking"),
 		consequence: "Golem works without thinking.",
 		fix:         parts("drop ", keep("-think"), ", or pick a model that supports thinking"),
 	}

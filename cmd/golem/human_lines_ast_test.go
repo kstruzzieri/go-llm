@@ -177,7 +177,7 @@ var safePresenters = map[string][]int{
 	// golem's presenters built on those, each reviewed for #917:
 	"failureText":               {0}, // turnLine.failureText: the line's lead and the view
 	"consultFailureLine":        {0}, // fixed codes and an interceptor rule id
-	"editFailureText":           {0}, // exec's typed name and exit code, else the view
+	"editFailureText":           {0}, // the selected editor name or its exit code, else the view
 	"gitRefreshFailure":         {0}, // #857's git problem headline, never git's text
 	"indexFailureText":          {2}, // the policy sentence, else the view
 	"indexSummaryWarning":       {1}, // the policy sentence, else the view
@@ -189,7 +189,7 @@ var safePresenters = map[string][]int{
 	"withErrno":                 {1}, // golem's words and the errno words only
 	"projectContextRefreshLine": {0}, // the trust error's human facts, the view on a cancel, or fixed text
 	"phaseFailureText":          {0}, // an /undo or /resume phase sentence, then the view
-	"sourceFailureText":         {0}, // the view, else the fallback and golem's own finding about the source
+	"sourceFailureText":         {0}, // the view, else the fallback and a typed managed-source requirement
 }
 
 // protectedViewFuncs may use runFailureMessage: describeFailure calls it only

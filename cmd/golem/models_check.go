@@ -133,7 +133,7 @@ func reportCheckError(ctx context.Context, errOut io.Writer, name string, models
 	// The code is configio's bounded word; the cause is the failure view's,
 	// never the error's own text (#917).
 	code, _ := configio.CodeOf(err)
-	head := "check: provider " + quotedField(name) + " not checked"
+	head := "check: provider " + cappedQuotedField(name) + " not checked"
 	switch {
 	case code == configio.CodeBatchTooLarge:
 		distinct := len(slices.Compact(slices.Sorted(slices.Values(models))))
@@ -212,5 +212,9 @@ func (c *modelsCheck) printResult(w io.Writer, r configio.CheckResult) {
 	case r.Code == "" && len(r.Answers) > 0 && c.store != nil:
 		saved = "not saved (store write failed)"
 	}
-	_, _ = fmt.Fprintf(w, "check result %s: %s; %s sent; %s\n", quotedField(r.Model), outcome, plural(r.Requests, "request", "requests"), saved)
+	quoteName := quotedField
+	if r.Code != "" {
+		quoteName = cappedQuotedField
+	}
+	_, _ = fmt.Fprintf(w, "check result %s: %s; %s sent; %s\n", quoteName(r.Model), outcome, plural(r.Requests, "request", "requests"), saved)
 }

@@ -117,9 +117,12 @@ func (o chainOutcome) display() string {
 // selector.
 func (o chainOutcome) shown() []textPart {
 	if o.chain == chainRecommend && o.key.Provider != "" {
-		return parts(field(o.key.Provider), "'s recommended model")
+		return parts(cappedNamePart(o.key.Provider), "'s recommended model")
 	}
-	return parts(field(o.display()))
+	if o.cause == outcomeDeferred {
+		return parts(field(o.display()))
+	}
+	return parts(cappedNamePart(o.display()))
 }
 
 // chainRoute is the chain a preflight checks. label is the frozen warning
@@ -442,7 +445,7 @@ func (rf repairFacts) urlFix(p string) []textPart {
 
 // runningFix asks for p to be running at ep, or its URL fixed.
 func (rf repairFacts) runningFix(p, ep string) []textPart {
-	return rf.orURLFix(p, parts("check that ", field(p), " is running", atEndpoint(ep)))
+	return rf.orURLFix(p, parts("check that ", cappedNamePart(p), " is running", atEndpoint(ep)))
 }
 
 // orURLFix is fix, then ", or " and p's urlFix when a fact backs one.
@@ -699,7 +702,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		}
 		sel = append(sel, plain(pos))
 	}
-	prov := field(o.key.Provider)
+	prov := cappedNamePart(o.key.Provider)
 	if o.key.Provider == "" { // providerless: never an empty name
 		prov = plain("its provider")
 	}
@@ -812,11 +815,11 @@ func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline
 			if i > 0 {
 				models = append(models, plain(", "))
 			}
-			models = append(models, field(m.key.Model))
+			models = append(models, cappedNamePart(m.key.Model))
 		}
 		subject = parts(fmt.Sprintf("%d models: ", len(group)), models)
 	}
-	l, prov := o.lookup, field(o.key.Provider)
+	l, prov := o.lookup, cappedNamePart(o.key.Provider)
 	if l.operation == "" {
 		l.operation = "lookup"
 	}
@@ -879,7 +882,7 @@ func keyFix(o chainOutcome, rf repairFacts) []textPart {
 	case rf.edits():
 		return parts("check its api key in ", cleanPart(rf.configPath))
 	case rf.creates():
-		return parts("create ", cleanPart(rf.configPath), " with ", field(o.key.Provider), "'s api_key")
+		return parts("create ", cleanPart(rf.configPath), " with ", cappedNamePart(o.key.Provider), "'s api_key")
 	default:
 		return parts("check its api key")
 	}
@@ -920,7 +923,7 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 		if i > 0 {
 			models = append(models, plain(", "))
 		}
-		models = append(models, field(m.key.Model))
+		models = append(models, cappedNamePart(m.key.Model))
 		for _, r := range rf.roles(m) {
 			if !slices.Contains(roleNames, r) {
 				roleNames = append(roleNames, r)
@@ -936,7 +939,7 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 		default:
 			roles = append(roles, plain(", "))
 		}
-		roles = append(roles, field(r))
+		roles = append(roles, cappedNamePart(r))
 	}
 	action := repairActionOf(o, rf)
 	var names []textPart
@@ -952,7 +955,7 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 	default:
 		names = parts("fallback model ", models)
 	}
-	lister := field(o.key.Provider)
+	lister := cappedNamePart(o.key.Provider)
 	headline = parts(lister, " doesn't list ", names)
 	if o.key.Provider == "" { // providerless: never an empty name
 		lister = plain("one of the configured providers")
@@ -989,13 +992,17 @@ func outcomeChainLine(o chainOutcome, now time.Time) string {
 	case o.position > 0:
 		pos = "fallback " + strconv.Itoa(o.position)
 	}
+	showName := cappedField
+	if o.cause == outcomePassed || o.cause == outcomeDeferred {
+		showName = displayField
+	}
 	var roles []string
 	for _, r := range o.roles {
-		roles = append(roles, displayField(r))
+		roles = append(roles, showName(r))
 	}
-	who := displayField(o.display())
+	who := showName(o.display())
 	if o.chain == chainRecommend && o.key.Provider != "" { // never the listing's name (#917)
-		who = "model on " + displayField(o.key.Provider)
+		who = "model on " + showName(o.key.Provider)
 	}
 	if len(roles) > 0 {
 		who = strings.Join(roles, ", ") + " · " + who

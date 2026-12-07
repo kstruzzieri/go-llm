@@ -609,12 +609,12 @@ func discoveryMisses(issues []backendIssue, chain []chainOutcome) (problems []at
 		}
 		key := provider.ModelKey{Provider: bi.provider, Model: bi.model}
 		if slices.ContainsFunc(chain, func(o chainOutcome) bool { return o.chain == chainAgent && o.key == key && o.settled() }) {
-			details = append(details, "openai-compat discovery: no local server served "+displayField(bi.model))
+			details = append(details, "openai-compat discovery: no local server served "+cappedField(bi.model))
 			continue
 		}
 		problems = append(problems, attentionEntry{
-			headline:    parts("no local openai-compat server served ", field(bi.model)),
-			consequence: "Golem uses " + displayField(bi.provider) + "'s configured URL.",
+			headline:    parts("no local openai-compat server served ", cappedNamePart(bi.model)),
+			consequence: "Golem uses " + cappedField(bi.provider) + "'s configured URL.",
 			fix:         parts("start the server, or pass ", keep(sourceFlagBaseURL), " with its address"),
 		})
 	}

@@ -14,10 +14,8 @@ import (
 	"time"
 )
 
-// A FIFO with no writer where a managed file was: rag refuses it without
-// opening it, and golem's check must not block on it either (it holds the
-// writer lease meanwhile); the line names the regular-file requirement
-// (#917 B7).
+// Reindexing a file replaced by a FIFO must report RAG's regular-file
+// requirement and release the writer lease without waiting for a writer.
 func TestSourceReindexFIFO(t *testing.T) {
 	deps, _ := sourceTestDeps(t, "test/space")
 	root := t.TempDir()

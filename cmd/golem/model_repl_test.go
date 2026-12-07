@@ -501,6 +501,7 @@ func assertModelTupleUnchanged(t *testing.T, before modelTuple, sess *replSessio
 // tools, selection, orchestrator, pressure capture, session identity -- and a
 // turn that still routes to the original backend.
 func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
+	longID := strings.Repeat("model", 32)
 	for _, tc := range []struct {
 		name    string
 		command string
@@ -519,6 +520,12 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 			name:    "empty role chain",
 			command: "/model set primary/",
 			wantOut: "model unchanged: \"primary/\" has no model id after provider \"primary\"; use provider/model\n",
+		},
+		{
+			name:    "long unlisted model",
+			command: "/model set primary/" + longID,
+			wantOut: "model unchanged: primary doesn't list model \"" + longID[:99] + "…\"\n" +
+				"   Golem keeps the current model.\n   Fix: pick a model name primary lists\n",
 		},
 		{
 			name:    "preflight capability gap",

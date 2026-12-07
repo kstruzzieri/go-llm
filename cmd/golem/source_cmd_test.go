@@ -1182,12 +1182,8 @@ func TestSourceListLastErrorFixed(t *testing.T) {
 	}
 }
 
-// A reindex that rag refuses for a reason it words in untyped text (a link in
-// the file's path, a path that is no longer a regular file, content that is
-// not UTF-8, a file over the size limit) prints the one requirement golem's
-// own check finds the file breaking, never
-// rag's text, which names the file; a refusal golem cannot classify gets the
-// fallback and no advice (#917 B7).
+// A reindex prints the failed requirement identified by RAG or a fallback
+// for errors with no safe cause (#917 B7).
 func TestSourceReindexKeepsRequirements(t *testing.T) {
 	const lead = "golem source reindex: indexing failed: the source could not be reindexed"
 	for _, tc := range []struct {
@@ -1215,7 +1211,7 @@ func TestSourceReindexKeepsRequirements(t *testing.T) {
 			}
 		}, lead + "; the source is larger than a managed source's 16777216-byte limit\n"},
 		// A folder where the file was: rag refuses a path that is not a
-		// regular file, and golem's check names that requirement.
+		// regular file, and the CLI reports that requirement.
 		{"a folder where the file was", func(t *testing.T, _, doc string, _ *sourceDeps) {
 			if err := os.Remove(doc); err != nil {
 				t.Fatal(err)
@@ -1224,8 +1220,7 @@ func TestSourceReindexKeepsRequirements(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, lead + "; the source is no longer a regular file; remove and re-add the source\n"},
-		// A readable, valid file whose chunks the embedder refuses: golem's
-		// check finds nothing to advise.
+		// The embedder refuses valid content without a known cause.
 		{"unclassified, file intact", func(t *testing.T, _, doc string, deps *sourceDeps) {
 			if err := os.WriteFile(doc, []byte("body FAILEMBED"), 0o600); err != nil {
 				t.Fatal(err)
@@ -1256,7 +1251,7 @@ func TestSourceReindexKeepsRequirements(t *testing.T) {
 	}
 }
 
-// An add that rag refuses names the requirement golem finds broken: a file
+// An add that RAG refuses names the failed requirement: a file
 // or a stdin text that is not UTF-8, or a folder, which is not a regular file.
 func TestSourceAddKeepsRequirements(t *testing.T) {
 	t.Run("folder", func(t *testing.T) {
@@ -1286,12 +1281,6 @@ func TestSourceAddKeepsRequirements(t *testing.T) {
 		}
 		assertNoHostile(t, errOut.String())
 	})
-	// A stdin text over the limit is refused before indexing; the sentence
-	// golem would give it says "the source", not "the file".
-	if got, want := sourceCause(bytes.Repeat([]byte("a"), rag.MaxManagedDocumentBytes+1), "", false),
-		"the source is larger than a managed source's 16777216-byte limit"; got != want {
-		t.Errorf("stdin size cause = %q, want %q", got, want)
-	}
 	const want = "golem source add: indexing failed: the source could not be indexed; the source is not valid UTF-8, as a managed source must be\n"
 	deps, _ := sourceTestDeps(t, "test/space")
 	root := t.TempDir()

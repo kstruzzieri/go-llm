@@ -1289,7 +1289,7 @@ func TestFieldCapsKeepRepairs(t *testing.T) {
 		{"model set providers", describeFailure(ambiguous).line("x"),
 			quoted + " is ambiguous with 2 providers configured (" + strings.Repeat("a", fieldCapRunes-1) + fieldEllipsis + "); use provider/model",
 			ambiguous, fmt.Sprintf("golem: /model set %s: ambiguous with 2 providers configured (%s); use provider/model", quotedField(flood), displayField(flood+", b"))},
-		{"editor", editFailureText(&exec.Error{Name: flood, Err: exec.ErrNotFound}), "editor " + quoted + " could not be started", nil, ""},
+		{"editor", editFailureText(&editorStartError{name: flood, cause: exec.ErrNotFound}), "editor " + quoted + " could not be started", nil, ""},
 		{"session flag", partsText(invalidSessionProblem(flood).headline), "-session " + quoted + " is not a valid session id", nil, ""},
 		// 80 runes of quotes and backslashes print as 160: the width is the
 		// escaped form's.

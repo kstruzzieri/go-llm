@@ -397,7 +397,7 @@ func TestEditNamesEditor(t *testing.T) {
 		err  error
 		want string
 	}{
-		{"not started", &exec.Error{Name: name, Err: errors.New(hostileText)}, "edit failed: editor " + quotedField(name) + " could not be started\n"},
+		{"not started", &editorStartError{name: name, cause: &exec.Error{Name: hostileText, Err: exec.ErrNotFound}}, "edit failed: editor " + quotedField(name) + " could not be started\n"},
 		{"exit status", fmt.Errorf("%s: %w", hostileText, exitErr), "edit failed: the editor exited with status 3\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -411,5 +411,50 @@ func TestEditNamesEditor(t *testing.T) {
 				t.Errorf("/edit = %q, want %q", out.String(), tc.want)
 			}
 		})
+	}
+}
+
+func TestEditorAbsolutePathLaunchFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		create bool
+	}{
+		{"missing", false},
+		{"non-executable", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			editor := filepath.Join(t.TempDir(), "editor.exe")
+			if tc.create {
+				if err := os.WriteFile(editor, []byte("not an executable"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			in, out := tempDescriptors(t)
+			err := runEditorProcess(t.Context(), editor, nil, in, out, out)
+			if err == nil {
+				t.Fatal("editor unexpectedly started")
+			}
+			if want := "editor " + cappedQuotedField(editor) + " could not be started"; editFailureText(err) != want {
+				t.Errorf("line = %q, want %q", editFailureText(err), want)
+			}
+			cause := errors.Unwrap(err)
+			if cause == nil || err.Error() != cause.Error() {
+				t.Errorf("launch error %q must preserve its original error and text", err)
+			}
+		})
+	}
+}
+
+func TestEditorCanceledBeforeLaunch(t *testing.T) {
+	editor, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = runEditorProcess(ctx, editor, []string{"-test.run=^$"}, nil, nil, nil)
+	if err != context.Canceled || editFailureText(err) != "interrupted" {
+		t.Errorf("canceled launch = %v, line %q", err, editFailureText(err))
 	}
 }

@@ -2205,3 +2205,57 @@ func TestRecommendationNamesSelector(t *testing.T) {
 // allConfigured is a progress printer's configured predicate for a test whose
 // keys all come from config.
 func allConfigured(provider.ModelKey) bool { return true }
+
+func TestFailedPreflightCapsSelectorDisplayOnly(t *testing.T) {
+	longID := strings.Repeat("m", 160)
+	key := provider.ModelKey{Provider: "p", Model: longID}
+	other := provider.ModelKey{Provider: "p", Model: "other"}
+	raw := key.String()
+	route := chainRoute{chain: []string{raw, other.String()}, label: "agent"}
+	for _, tc := range []struct {
+		name       string
+		cause      error
+		wantSingle string
+		wantRepair string
+	}{
+		{"not listed", provider.ErrModelNotFound, longID[:99] + "…", "pick a model name p lists"},
+		{"lookup failed", connStatusErr{code: 503}, raw[:99] + "…", "check that p is running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			reg := ocReg{calls: &calls, errs: map[provider.ModelKey]error{key: tc.cause, other: tc.cause}}
+			_, outcomes, err := preflightToolCapable(t.Context(), reg, route, endpoint, nil)
+			if err == nil || len(outcomes) != 2 || !strings.Contains(err.Error(), raw) {
+				t.Fatalf("preflight returned %d outcomes and machine error %v, want both models and full selector", len(outcomes), err)
+			}
+			entry := entryTextOf(outcomeEntry(outcomes, callerSwitchRefused, repairFacts{}))
+			wantNames := "2 models: \"" + longID[:99] + "…\", other"
+			if !strings.Contains(entry.headline, wantNames) || !strings.Contains(entry.fix, tc.wantRepair) {
+				t.Errorf("grouped failure = %+v, want %q and %q", entry, wantNames, tc.wantRepair)
+			}
+			line := outcomeChainLine(outcomes[0], time.Time{})
+			if !strings.Contains(line, raw[:99]+"…  ") || strings.Contains(line, raw) {
+				t.Errorf("verbose failure line = %q, want capped selector followed by result", line)
+			}
+			single := entryTextOf(outcomeEntry(outcomes[:1], callerSwitchRefused, repairFacts{}))
+			if !strings.Contains(single.headline, `"`+tc.wantSingle+`"`) {
+				t.Errorf("single failure = %q, want selector %q", single.headline, tc.wantSingle)
+			}
+		})
+	}
+}
+
+func TestProbeBudgetRefusalCapsModel(t *testing.T) {
+	var out strings.Builder
+	model := provider.ModelKey{Provider: "p", Model: strings.Repeat("m", 160)}
+	printProgress := probeProgressPrinter(&out, func(key provider.ModelKey) bool { return key == model })
+	printProgress(provider.CapabilityProbeProgress{Key: model, Stage: "started"})
+	if !strings.Contains(out.String(), model.String()) {
+		t.Fatalf("started line lost the model name: %q", out.String())
+	}
+	out.Reset()
+	printProgress(provider.CapabilityProbeProgress{Key: model, Stage: "budget_exhausted"})
+	if want := "capability check: \"" + model.String()[:99] + "…\" not checked: " + automaticChecksUsedUpProgress + "\n"; out.String() != want {
+		t.Errorf("refusal = %q, want %q", out.String(), want)
+	}
+}

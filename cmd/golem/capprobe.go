@@ -72,9 +72,13 @@ func probeProgressPrinter(w io.Writer, configured func(provider.ModelKey) bool) 
 		// The provider and host come from config, the model name only when
 		// config names it; each is cleaned and quoted, so no control rune
 		// reaches the terminal.
-		model := "a model on " + quotedField(p.Key.Provider)
+		quoteName := quotedField
+		if p.Stage == "budget_exhausted" {
+			quoteName = cappedQuotedField
+		}
+		model := "a model on " + quoteName(p.Key.Provider)
 		if configured != nil && configured(p.Key) {
-			model = quotedField(p.Key.String())
+			model = quoteName(p.Key.String())
 		}
 		switch p.Stage {
 		case "started":

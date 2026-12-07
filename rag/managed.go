@@ -61,6 +61,34 @@ var ErrDocumentNotFound = errors.New("rag: managed document not found")
 // ErrDocumentChanged indicates that a managed document changed while work was in flight.
 var ErrDocumentChanged = errors.New("rag: managed document changed")
 
+// ManagedSourceProblem identifies the source requirement that a managed read
+// or validation failed.
+type ManagedSourceProblem uint8
+
+const (
+	// ManagedSourceInvalidUTF8 means the document content is not valid UTF-8.
+	ManagedSourceInvalidUTF8 ManagedSourceProblem = iota + 1
+	// ManagedSourceTooLarge means the content exceeds MaxManagedDocumentBytes.
+	ManagedSourceTooLarge
+	// ManagedSourceNotRegular means the file source is not a regular file.
+	ManagedSourceNotRegular
+	// ManagedSourceSymlink means the canonical file path contains a symbolic link.
+	ManagedSourceSymlink
+	// ManagedSourceRelativePath means the stored file origin is not absolute.
+	ManagedSourceRelativePath
+)
+
+// ManagedSourceError records a validation failure at the original source
+// operation. Problem is safe to use for diagnostics. Error retains the
+// original detail, which may name a file.
+type ManagedSourceError struct {
+	Problem ManagedSourceProblem
+	detail  string
+}
+
+// Error returns the original diagnostic, including any file name.
+func (e *ManagedSourceError) Error() string { return e.detail }
+
 // ErrManagedListScanLimit indicates that ListDocuments reached its bounded
 // scan before filling the requested page.
 var ErrManagedListScanLimit = errors.New("rag: managed document list scan limit")
@@ -180,11 +208,19 @@ func (m *ManagedSources) IngestText(ctx context.Context, name, content string, o
 	if m.indexer == nil {
 		return Document{}, fmt.Errorf("rag: managed sources: indexer is unavailable")
 	}
-	if !utf8.ValidString(name) || !utf8.ValidString(content) {
-		return Document{}, fmt.Errorf("rag: ingest text: input must be valid UTF-8")
+	const invalidUTF8 = "rag: ingest text: input must be valid UTF-8"
+	const tooLarge = "rag: ingest text: input exceeds managed size limit"
+	if !utf8.ValidString(content) {
+		return Document{}, &ManagedSourceError{ManagedSourceInvalidUTF8, invalidUTF8}
 	}
-	if len(name) > MaxManagedMetadataBytes || len(content) > MaxManagedDocumentBytes {
-		return Document{}, fmt.Errorf("rag: ingest text: input exceeds managed size limit")
+	if !utf8.ValidString(name) {
+		return Document{}, errors.New(invalidUTF8)
+	}
+	if len(content) > MaxManagedDocumentBytes {
+		return Document{}, &ManagedSourceError{ManagedSourceTooLarge, tooLarge}
+	}
+	if len(name) > MaxManagedMetadataBytes {
+		return Document{}, errors.New(tooLarge)
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -237,7 +273,7 @@ func (m *ManagedSources) IngestFile(ctx context.Context, path string, opts Docum
 		return Document{}, fmt.Errorf("rag: ingest file %q: %w", abs, err)
 	}
 	if !utf8.Valid(data) {
-		return Document{}, fmt.Errorf("rag: ingest file %q: content must be valid UTF-8", abs)
+		return Document{}, &ManagedSourceError{ManagedSourceInvalidUTF8, fmt.Sprintf("rag: ingest file %q: content must be valid UTF-8", abs)}
 	}
 	return m.ingestLocked(ctx, name, string(data), DocumentKindFile, abs, "", opts)
 }
@@ -554,7 +590,7 @@ func (m *ManagedSources) ReindexDocument(ctx context.Context, id string) (Docume
 			return m.failedDocument(ctx, document, false, cause)
 		}
 		if !utf8.Valid(data) {
-			cause := fmt.Errorf("rag: read managed file %q: content must be valid UTF-8", document.Origin)
+			cause := &ManagedSourceError{ManagedSourceInvalidUTF8, fmt.Sprintf("rag: read managed file %q: content must be valid UTF-8", document.Origin)}
 			return m.failedDocument(ctx, document, false, cause)
 		}
 		content = string(data)
@@ -563,8 +599,13 @@ func (m *ManagedSources) ReindexDocument(ctx context.Context, id string) (Docume
 }
 
 func (m *ManagedSources) indexDocumentLocked(ctx context.Context, document Document, content string, first bool) (Document, error) {
-	if !utf8.ValidString(content) || len(content) > MaxManagedDocumentBytes {
-		return m.failedDocument(ctx, document, first, fmt.Errorf("rag: managed document content exceeds %d-byte limit or is not valid UTF-8", MaxManagedDocumentBytes))
+	if len(content) > MaxManagedDocumentBytes || !utf8.ValidString(content) {
+		problem := ManagedSourceInvalidUTF8
+		if len(content) > MaxManagedDocumentBytes {
+			problem = ManagedSourceTooLarge
+		}
+		return m.failedDocument(ctx, document, first, &ManagedSourceError{problem,
+			fmt.Sprintf("rag: managed document content exceeds %d-byte limit or is not valid UTF-8", MaxManagedDocumentBytes)})
 	}
 	candidate := document
 	candidate.ContentHash = contentHash(content)
@@ -823,7 +864,7 @@ func readManagedRegularFile(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > MaxManagedDocumentBytes {
-		return nil, fmt.Errorf("document exceeds %d-byte limit", MaxManagedDocumentBytes)
+		return nil, &ManagedSourceError{ManagedSourceTooLarge, fmt.Sprintf("document exceeds %d-byte limit", MaxManagedDocumentBytes)}
 	}
 	return data, nil
 }
@@ -839,7 +880,7 @@ func openManagedFile(path string) (*os.File, error) {
 func openManagedFileWith(path string, opener managedFileOpener) (_ *os.File, err error) {
 	path = filepath.Clean(path)
 	if !filepath.IsAbs(path) {
-		return nil, fmt.Errorf("managed file path %q is not absolute", path)
+		return nil, &ManagedSourceError{ManagedSourceRelativePath, fmt.Sprintf("managed file path %q is not absolute", path)}
 	}
 	rootPath := filepath.VolumeName(path) + string(filepath.Separator)
 	rel, err := filepath.Rel(rootPath, path)
@@ -848,7 +889,7 @@ func openManagedFileWith(path string, opener managedFileOpener) (_ *os.File, err
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
 	if rel == "." || len(parts) == 0 {
-		return nil, errors.New("not a regular file")
+		return nil, &ManagedSourceError{ManagedSourceNotRegular, "not a regular file"}
 	}
 
 	root, err := os.OpenRoot(rootPath)
@@ -862,7 +903,7 @@ func openManagedFileWith(path string, opener managedFileOpener) (_ *os.File, err
 			return nil, err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("managed file path contains a symbolic link at %q; remove and re-add the managed source", part)
+			return nil, &ManagedSourceError{ManagedSourceSymlink, fmt.Sprintf("managed file path contains a symbolic link at %q; remove and re-add the managed source", part)}
 		}
 		if !info.IsDir() {
 			return nil, fmt.Errorf("managed file path component %q is not a directory", part)
@@ -889,10 +930,10 @@ func openManagedFileWith(path string, opener managedFileOpener) (_ *os.File, err
 		return nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("managed file path contains a symbolic link; remove and re-add the managed source")
+		return nil, &ManagedSourceError{ManagedSourceSymlink, "managed file path contains a symbolic link; remove and re-add the managed source"}
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
+		return nil, &ManagedSourceError{ManagedSourceNotRegular, "not a regular file"}
 	}
 	f, err := opener(root, leaf)
 	if err != nil {

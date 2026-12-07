@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"text/tabwriter"
 	"time"
-	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -87,97 +86,44 @@ const (
 	sourceDamagedRepair = "this record's ID is damaged, so golem cannot name it"
 )
 
-// The fallbacks of a failed source add or reindex (#917).
-const (
-	sourceAddFailed     = "the source could not be indexed"
-	sourceReindexFailed = "the source could not be reindexed"
-)
-
-// sourceFailureText is a failed add or reindex's line: the failure view when
-// it names something golem vouches for, else the fallback and, when golem's
-// own check of the source finds one, the requirement it breaks (#917 B7).
-// rag refuses a link in a managed file's path, a path that is not a regular
-// file, an oversized file and content that is not UTF-8 in untyped text that
-// names the file, so golem checks the source itself rather than read that
-// text; finding nothing, the line gives no advice. data is the text of a
-// stdin source; path names a file source; links is whether a link in its
-// path fails (a reindex: an add resolves links first).
-func sourceFailureText(err error, fallback string, data []byte, path string, links bool) string {
-	v := describeFailure(err)
-	if !v.recognized() {
-		if cause := sourceCause(data, path, links); cause != "" {
-			return fallback + "; " + cause
+// sourceFailureText uses only the error returned by the operation. The RAG
+// validation identifies a failed requirement without reopening a path or
+// inspecting content after cancellation.
+func sourceFailureText(err error, reindex bool) string {
+	fallback := "the source could not be indexed"
+	if reindex {
+		fallback = "the source could not be reindexed"
+	}
+	view := describeFailure(err)
+	var sourceErr *rag.ManagedSourceError
+	// A failure to persist the document status can be joined to the original
+	// validation. Its errno or timeout must not hide the requirement.
+	if view.recognized() || errors.Is(err, context.Canceled) || !errors.As(err, &sourceErr) || sourceErr == nil {
+		return view.line(fallback)
+	}
+	var cause string
+	switch sourceErr.Problem {
+	case rag.ManagedSourceInvalidUTF8:
+		cause = "the source is not valid UTF-8, as a managed source must be"
+	case rag.ManagedSourceTooLarge:
+		cause = fmt.Sprintf("the source is larger than a managed source's %d-byte limit", rag.MaxManagedDocumentBytes)
+	case rag.ManagedSourceRelativePath:
+		cause = "the stored file path is not absolute; remove and re-add the source"
+	case rag.ManagedSourceSymlink:
+		cause = "a link now stands in the file's path; remove and re-add the source"
+		if !reindex {
+			cause = "a link appeared in the file's path; retry adding the source"
+		}
+	case rag.ManagedSourceNotRegular:
+		cause = "the source is not a regular file, as a managed source must be"
+		if reindex {
+			cause = "the source is no longer a regular file; remove and re-add the source"
 		}
 	}
-	return v.line(fallback)
-}
-
-// sourceCause is the managed-source requirement golem finds the source
-// breaking, or "". It reads a file only as rag does: the leaf must be a
-// regular file, opened without blocking (a FIFO with no writer, a device),
-// and the open file must be the one inspected; any mismatch gives no advice.
-func sourceCause(data []byte, path string, links bool) string {
-	if path != "" {
-		if links && pathHasLink(path) {
-			return "a link now stands in the file's path; remove and re-add the source"
-		}
-		if !links {
-			// An add reads what rag's IngestFile reads: the path made
-			// absolute and cleaned, so ".." after a link drops the link,
-			// then its links resolved.
-			abs, err := filepath.Abs(path)
-			if err != nil {
-				return ""
-			}
-			if path, err = filepath.EvalSymlinks(filepath.Clean(abs)); err != nil {
-				return ""
-			}
-			path = filepath.Clean(path)
-		}
-		info, err := os.Lstat(path)
-		if err != nil {
-			return ""
-		}
-		if !info.Mode().IsRegular() {
-			if links {
-				return "the source is no longer a regular file; remove and re-add the source"
-			}
-			return "the source is not a regular file, as a managed source must be"
-		}
-		// ponytail: the package's read-only, non-blocking opener (named for
-		// its first user).
-		f, err := openAgentflowStateFile(path)
-		if err != nil {
-			return ""
-		}
-		defer func() { _ = f.Close() }()
-		if opened, err := f.Stat(); err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-			return ""
-		}
-		if data, err = io.ReadAll(io.LimitReader(f, rag.MaxManagedDocumentBytes+1)); err != nil {
-			return ""
-		}
+	if cause != "" {
+		view.main = fallback + "; " + cause
 	}
-	switch {
-	case len(data) > rag.MaxManagedDocumentBytes:
-		return fmt.Sprintf("the source is larger than a managed source's %d-byte limit", rag.MaxManagedDocumentBytes)
-	case data != nil && !utf8.Valid(data):
-		return "the source is not valid UTF-8, as a managed source must be"
-	}
-	return ""
-}
-
-// pathHasLink reports a symbolic link at path or any folder above it, the
-// components rag inspects before it opens a managed file.
-func pathHasLink(path string) bool {
-	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
-		if info, err := os.Lstat(p); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return true
-		}
-		if filepath.Dir(p) == p {
-			return false
-		}
-	}
+	return view.line(fallback)
 }
 
 // noIndexableContent refuses a managed file that produced no chunks. Its
@@ -210,30 +156,37 @@ func runSourceWith(ctx context.Context, args []string, stdin io.Reader, out, err
 		_, _ = fmt.Fprint(errOut, sourceUsage)
 		return errSourceFailed
 	}
+	var err error
 	switch args[0] {
 	case "add":
-		return runSourceAdd(ctx, args[1:], stdin, out, errOut, deps)
+		err = runSourceAdd(ctx, args[1:], stdin, out, errOut, deps)
 	case "list":
-		return runSourceList(ctx, args[1:], out, errOut, deps)
+		err = runSourceList(ctx, args[1:], out, errOut, deps)
 	case "rm":
-		return runSourceRm(ctx, args[1:], out, errOut, deps)
+		err = runSourceRm(ctx, args[1:], out, errOut, deps)
 	case "reindex":
-		return runSourceReindex(ctx, args[1:], out, errOut, deps)
+		err = runSourceReindex(ctx, args[1:], out, errOut, deps)
 	default:
 		// Unquoted: the argument may be a flag carrying a pasted secret.
 		_, _ = fmt.Fprintf(errOut, "golem source: unknown source command\n%s", sourceUsage)
 		return errSourceFailed
 	}
+	if err == nil || !printsFailureLine(err) {
+		return err
+	}
+	// main preserves the original error for exit status and typed admission
+	// repairs. Every other source failure gets a safe final diagnostic too.
+	return newIndexRefusal([]string{phaseFailureText(err, "source "+args[0]+" failed")}, "%w", err)
 }
 
 // sourceWorkspace resolves the root and the per-workspace index identity.
 func sourceWorkspace(rootFlag string, getenv func(string) string) (root, dbPath, workspaceID string, err error) {
 	root, err = filepath.Abs(rootFlag)
-	if err != nil {
-		return "", "", "", fmt.Errorf("golem: resolve root: %w", err)
+	if err == nil {
+		root, err = filepath.EvalSymlinks(root)
 	}
-	if root, err = filepath.EvalSymlinks(root); err != nil {
-		return "", "", "", fmt.Errorf("golem: resolve root: %w", err)
+	if err != nil {
+		return "", "", "", newIndexRefusal([]string{withErrno("the workspace root could not be resolved", err)}, "golem: resolve root: %w", err)
 	}
 	dbPath, workspaceID, err = indexDBPathForWorkspace(getenv, root)
 	if err != nil {
@@ -364,7 +317,7 @@ func sourceAddExecute(ctx context.Context, spec sourceAddSpec, stdin io.Reader, 
 	if spec.text {
 		data, err := io.ReadAll(io.LimitReader(stdin, rag.MaxManagedDocumentBytes+1))
 		if err != nil {
-			return fmt.Errorf("golem source add: read stdin: %w", err)
+			return newIndexRefusal([]string{phaseFailureText(err, "stdin could not be read")}, "golem source add: read stdin: %w", err)
 		}
 		if len(data) == 0 {
 			_, _ = fmt.Fprintln(errOut, "golem source add: stdin must not be empty")
@@ -444,11 +397,7 @@ func sourceAddExecute(ctx context.Context, spec sourceAddSpec, stdin io.Reader, 
 		_, _ = fmt.Fprintln(errOut, "golem source add: warning: "+indexCleanupWarning(built.index.policyAffected))
 	}
 	if err != nil {
-		data, path := []byte(nil), spec.path
-		if spec.text {
-			data, path = []byte(content), ""
-		}
-		_, _ = fmt.Fprintln(errOut, "golem source add: indexing failed: "+sourceFailureText(err, sourceAddFailed, data, path, false))
+		_, _ = fmt.Fprintln(errOut, "golem source add: indexing failed: "+sourceFailureText(err, false))
 		return errSourceFailed
 	}
 	if err := publishSourceGeneration(ctx, dbPath, workspaceID, built); err != nil {
@@ -471,7 +420,7 @@ func publishSourceGeneration(ctx context.Context, dbPath, workspaceID string, bu
 				err = errors.Join(err, cleanupErr)
 			}
 		}
-		return err
+		return newIndexRefusal([]string{phaseFailureText(err, "the index publication could not be confirmed")}, "%w", err)
 	}
 	return nil
 }
@@ -681,14 +630,7 @@ func sourceReindexExecute(ctx context.Context, configPath, rootFlag, ollamaURL s
 			_, _ = fmt.Fprintf(errOut, "golem source reindex: managed document not found: %s\n", id)
 			return errSourceFailed
 		}
-		// The view names a path error's errno words only: the file the row
-		// names is a database value (#917, F19). A failed reindex returns
-		// the document, so golem can check its file.
-		origin := ""
-		if doc.Kind == rag.DocumentKindFile {
-			origin = doc.Origin
-		}
-		_, _ = fmt.Fprintln(errOut, "golem source reindex: indexing failed: "+sourceFailureText(err, sourceReindexFailed, nil, origin, true))
+		_, _ = fmt.Fprintln(errOut, "golem source reindex: indexing failed: "+sourceFailureText(err, true))
 		return errSourceFailed
 	}
 	if err := publishSourceGeneration(ctx, dbPath, workspaceID, built); err != nil {

@@ -40,7 +40,7 @@ type ttyGoalEditor struct {
 	stdin, stdout, stderr *os.File
 	getenv                func(string) string
 	ops                   termOps
-	// run is injected so tests never spawn a process.
+	// run can be replaced by a test editor.
 	run func(ctx context.Context, name string, args []string,
 		in, out, errw *os.File) error
 	dataDir string // parent for the per-edit directory, created 0700
@@ -153,6 +153,16 @@ func resolveEditor(getenv func(string) string) (string, []string) {
 	return defaultEditorCommand, nil
 }
 
+// editorStartError records the configured command when the editor fails to
+// start. Its original error remains available to callers.
+type editorStartError struct {
+	name  string
+	cause error
+}
+
+func (e *editorStartError) Error() string { return e.cause.Error() }
+func (e *editorStartError) Unwrap() error { return e.cause }
+
 // runEditorProcess is the production runner: the editor inherits the real
 // descriptors so it owns the terminal for its lifetime.
 func runEditorProcess(ctx context.Context, name string, args []string,
@@ -160,7 +170,13 @@ func runEditorProcess(ctx context.Context, name string, args []string,
 
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, errw
-	return cmd.Run()
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, ctx.Err()) {
+			return err
+		}
+		return &editorStartError{name: name, cause: err}
+	}
+	return cmd.Wait()
 }
 
 // editFailureText is /edit's failure clause (#917): an editor that could not
@@ -172,8 +188,8 @@ func editFailureText(err error) string {
 	if errors.Is(err, pathguard.ErrInsideRoot) {
 		return editDraftInsideText
 	}
-	if notStarted := (*exec.Error)(nil); errors.As(err, &notStarted) {
-		return "editor " + cappedQuotedField(notStarted.Name) + " could not be started"
+	if notStarted := (*editorStartError)(nil); errors.As(err, &notStarted) {
+		return "editor " + cappedQuotedField(notStarted.name) + " could not be started"
 	}
 	if exited := (*exec.ExitError)(nil); errors.As(err, &exited) {
 		if code := exited.ExitCode(); code >= 0 {
