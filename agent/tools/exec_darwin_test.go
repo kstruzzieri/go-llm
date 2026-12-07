@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -2544,29 +2543,6 @@ func TestSeatbeltCleanupFailureHidesChildPaths(t *testing.T) {
 		}
 		check(t, temp, err.Error())
 	})
-}
-
-// TestSeatbeltRemoveFailureDropsPaths: whatever shape a removal error takes,
-// the rendering keeps at most a Go operation name and an errno, and errors.Is
-// still sees the errno.
-func TestSeatbeltRemoveFailureDropsPaths(t *testing.T) {
-	const secret = "/t/held/" + leakedTempName
-	for _, tc := range []struct {
-		in   error
-		want string
-	}{
-		{&fs.PathError{Op: "unlinkat", Path: secret, Err: syscall.EACCES}, "unlinkat: permission denied"},
-		{&fs.PathError{Op: "readdirnames", Path: secret, Err: errors.New("bad " + secret)}, "readdirnames: failed"},
-		{errors.New(secret), "remove: failed"},
-	} {
-		got := seatbeltRemoveFailure(tc.in)
-		if got.Error() != tc.want {
-			t.Errorf("seatbeltRemoveFailure(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-	if got := seatbeltRemoveFailure(&fs.PathError{Op: "unlinkat", Path: secret, Err: syscall.EACCES}); !errors.Is(got, syscall.EACCES) || !errors.Is(got, fs.ErrPermission) {
-		t.Errorf("errno lost: errors.Is(%v, EACCES) = %t, errors.Is(fs.ErrPermission) = %t", got, errors.Is(got, syscall.EACCES), errors.Is(got, fs.ErrPermission))
-	}
 }
 
 // TestSeatbeltCleanupNoteJoinsPrepareFailure: a prepare failure whose own

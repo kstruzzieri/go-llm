@@ -151,6 +151,26 @@ jobs:
             exit 1
           fi
 
+      # Scratch error text names no file the command chose: the cleanup case
+      # plants an immutable file (chflags uchg) and the full-directory case an
+      # ACL deny (chmod +a), both macOS-only, so Linux CI skips them. A skip
+      # fails the step, and so does a missing pass of either test.
+      - name: Scratch error paths
+        if: steps.scope.outputs.tier != 'skip'
+        shell: bash
+        run: |
+          go test -race -count=1 -v -run '^(TestScratchErrorsHideCommandChosenNames|TestScratchCleanupReportsOpenFailureOfFullDirectory)$' ./agent/tools | tee "$RUNNER_TEMP/scratch-error-paths.txt"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/scratch-error-paths.txt"; then
+            echo "::error::scratch error path tests skipped on macOS"
+            exit 1
+          fi
+          for want in 'TestScratchErrorsHideCommandChosenNames/cleanup' 'TestScratchCleanupReportsOpenFailureOfFullDirectory'; do
+            if ! grep -q -- "--- PASS: $want " "$RUNNER_TEMP/scratch-error-paths.txt"; then
+              echo "::error::$want did not pass (renamed or not selected)"
+              exit 1
+            fi
+          done
+
       # golem ops -watch on a real Darwin PTY (#654): screen and cursor
       # restored on exit, on SIGINT and on SIGTERM, frames that follow a
       # resize, and Ctrl-Z job control in helper processes, with and without
