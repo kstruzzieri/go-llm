@@ -433,7 +433,7 @@ func interruptContext(ctx context.Context, interrupts <-chan struct{}) (context.
 	return childCtx, func() { cancel(); <-stopped }
 }
 
-// sandboxNoticeContext routes trusted cleanup notices to the session display
+// sandboxNoticeContext routes sandbox notices to the session display
 // independently of the model's reply. Keep the session's async sink for jobs
 // that finish after this turn or while the REPL is at an idle prompt.
 func (sess *replSession) sandboxNoticeContext(ctx context.Context) context.Context {
@@ -442,8 +442,18 @@ func (sess *replSession) sandboxNoticeContext(ctx context.Context) context.Conte
 		return ctx
 	}
 	return tools.WithSandboxNotice(ctx, func(note string) {
-		notify("note: " + sandboxNoteText(note))
+		notify(sandboxNoticeLine(note))
 	})
+}
+
+// sandboxNoticeLine formats one sandbox notice for the session display. The
+// blocked-load note matches exactly and is replaced by Golem's flag advice;
+// every other note is shown as sandboxNoteText screens it.
+func sandboxNoticeLine(note string) string {
+	if note == tools.SeatbeltLoadBlockedNote {
+		return "note: a command's error output carries the marker dyld prints when the sandbox blocks a library load; if you confirm which toolchain folder it needs and trust its contents, restart golem with -sandbox-read-root DIR to let commands read and run files there"
+	}
+	return "note: " + sandboxNoteText(note)
 }
 
 // sandboxNoteText is the operator's copy of a post-run sandbox note (#917

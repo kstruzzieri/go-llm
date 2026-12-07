@@ -386,6 +386,10 @@ Helpers:
 
 The limits are the CLI's, stated in [Declared toolchain roots under Seatbelt](golem.md#declared-toolchain-roots-under-seatbelt): declared roots are paths, not guarded copies, so their contents are the host's responsibility and a process outside the library can change them; admission excludes specific credential and go-llm folders, which is not a proof that a declared folder holds nothing sensitive; and the developer-directory link check is not the confinement boundary, the declared and admitted folder is.
 
+Seatbelt also lets each command read its approved program's own linked libraries (#923), one file each, under the limits in [Linked libraries under Seatbelt](golem.md#linked-libraries-under-seatbelt). Those limits know only the places the backend can name as writable by the model: the workspace, the source a scratch run was copied from and the temp base. A host whose agent can also write elsewhere during the same session (another tool, an MCP server) must treat a program written there as the model's: its load commands are read, and it can obtain any single-named Mach-O library for this CPU outside the excluded stores. The `SandboxConfig` doc comment says the same.
+
+When a Seatbelt command's error output carries one of dyld's blocked-load markers, the tool result carries `tools.SeatbeltLoadBlockedNote` as a note line, and a receiver installed with `tools.WithSandboxNotice` gets the same fixed text, which names no path. A host can compare a notice to it exactly and print its own advice, as Golem does with `-sandbox-read-root`. A command can print the marker itself, so treat the note as a reason to look, not as proof the sandbox blocked a load.
+
 ## RAG Details
 
 ### Chunking
