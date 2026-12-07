@@ -3,114 +3,72 @@ package sqlitedsn
 import (
 	"database/sql"
 	"fmt"
-	"net/url"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-func TestWithBusyTimeoutPassesThroughMemory(t *testing.T) {
-	for _, path := range []string{"", ":memory:"} {
-		got, err := WithBusyTimeout(path, 5*time.Second)
-		if err != nil || got != path {
-			t.Errorf("WithBusyTimeout(%q) = %q, %v; want %q unchanged", path, got, err, path)
-		}
-	}
-}
-
-func TestWithBusyTimeoutOpensExactFile(t *testing.T) {
+// TestResolveOpensExactFile: a plain path is never a URI, so ' ', '?', '#'
+// and '%' stay part of the file name the DSN opens (#891, spec §5.5). The
+// database does not exist yet: the marker is written through the resolved DSN
+// and read back through an escaped absolute mode=ro URI the test spells from
+// the path, and busy_timeout is read on a replacement connection.
+func TestResolveOpensExactFile(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, name := range []string{"plain.db", "space name.db", "query?name.db", "hash#name.db", "percent%41name.db"} {
 		t.Run(name, func(t *testing.T) {
 			if runtime.GOOS == "windows" && name == "query?name.db" {
 				t.Skip("'?' is not valid in Windows file names")
 			}
 			path := filepath.Join(t.TempDir(), name)
-			dsn, err := WithBusyTimeout(path, 1500*time.Millisecond)
-			if err != nil {
-				t.Fatal(err)
+			got := resolveOK(t, path, readWrite(1500*time.Millisecond))
+			writeMarker(t, got.DSN, name)
+			if m := readMarker(t, fileDSNFor(path, "mode=ro")); m != name {
+				t.Errorf("the DSN %q wrote marker %q into %q, want %q", got.DSN, m, path, name)
 			}
-			db, err := sql.Open("sqlite", dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = db.Close() }()
-			if _, err := db.Exec("CREATE TABLE t (id INTEGER)"); err != nil {
-				t.Fatalf("create table via %q: %v", dsn, err)
-			}
-			var timeout int
-			if err := db.QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
-				t.Fatal(err)
-			}
-			if timeout != 1500 {
-				t.Errorf("busy_timeout = %d, want 1500", timeout)
-			}
-			if _, err := os.Stat(path); err != nil {
-				t.Errorf("database not created at %q (dsn %q): %v", path, dsn, err)
+			if ms := newConnBusyTimeout(t, got.DSN); ms != 1500 {
+				t.Errorf("busy_timeout = %d, want 1500", ms)
 			}
 		})
 	}
 }
 
-func TestWithBusyTimeoutKeepsURIParameters(t *testing.T) {
-	path := filepath.ToSlash(filepath.Join(t.TempDir(), "uri.db"))
-	dsn, err := WithBusyTimeout("file:"+path+"?mode=rwc", 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := u.Query()
-	if q.Get("mode") != "rwc" || q.Get("_pragma") != "busy_timeout(2000)" {
-		t.Errorf("WithBusyTimeout query = %q, want mode=rwc and _pragma=busy_timeout(2000)", u.RawQuery)
-	}
-}
-
-func TestWithBusyTimeoutResolvesRelativePath(t *testing.T) {
+// TestResolveKeepsCallerQueryFields: a file: URI keeps its own query fields,
+// and its own busy_timeout setter replaces go-llm's default instead of
+// joining it, since modernc runs two setters in no defined order. Each row
+// keeps the go-llm default its pre-#891 test used (2s with mode=rwc, 5s
+// against the caller's 250ms). The rendered DSN is asserted exactly, opens
+// the seeded file, and a replacement connection reports the timeout that won.
+func TestResolveKeepsCallerQueryFields(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	dir := t.TempDir()
-	t.Chdir(dir)
-	dsn, err := WithBusyTimeout("relative.db", time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Open from another directory so only an absolute DSN still reaches dir.
-	t.Chdir(t.TempDir())
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	if _, err := db.Exec("CREATE TABLE t (id INTEGER)"); err != nil {
-		t.Fatalf("create table via %q: %v", dsn, err)
-	}
-	// Compare the file that opened, not the URL path: on Windows the URL path
-	// is "/C:/..." while filepath.Abs returns "C:\...".
-	if _, err := os.Stat(filepath.Join(dir, "relative.db")); err != nil {
-		t.Errorf("relative.db not created in the working directory (dsn %q): %v", dsn, err)
-	}
-}
-
-// modernc applies busy_timeout pragmas first but leaves the order of two of
-// them undefined, so the caller's own timeout must be the only one.
-func TestWithBusyTimeoutKeepsCallerBusyTimeout(t *testing.T) {
-	path := filepath.ToSlash(filepath.Join(t.TempDir(), "caller.db"))
-	dsn, err := WithBusyTimeout("file:"+path+"?_pragma=busy_timeout(250)", 5*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := u.Query()["_pragma"]; len(got) != 1 || got[0] != "busy_timeout(250)" {
-		t.Fatalf("WithBusyTimeout pragmas = %q, want only the caller's busy_timeout(250)", got)
+	path := filepath.Join(dir, "uri.db")
+	seedMarker(t, path, "uri")
+	disk := filepath.Join(physicalDir(t, dir), "uri.db")
+	for _, tc := range []struct {
+		query string
+		dflt  time.Duration
+		want  string
+		busy  int
+	}{
+		{"mode=rwc", 2 * time.Second, "mode=rwc&_pragma=busy_timeout%282000%29", 2000},
+		{"_pragma=busy_timeout(250)", 5 * time.Second, "_pragma=busy_timeout(250)", 250},
+	} {
+		input := fileDSNFor(path, tc.query)
+		got := resolveOK(t, input, readWrite(tc.dflt))
+		if want := (Target{DSN: fileDSNFor(disk, tc.want), Disk: disk}); got != want {
+			t.Errorf("ResolveTarget(%q) = %+v, want %+v", input, got, want)
+		}
+		if m := readMarker(t, got.DSN); m != "uri" {
+			t.Errorf("ResolveTarget(%q) DSN %q opens marker %q, want %q", input, got.DSN, m, "uri")
+		}
+		if ms := newConnBusyTimeout(t, got.DSN); ms != tc.busy {
+			t.Errorf("busy_timeout through %q = %d, want %d", got.DSN, ms, tc.busy)
+		}
 	}
 }
 
@@ -141,18 +99,24 @@ func TestLinkedSQLiteHasWALResetFix(t *testing.T) {
 	}
 }
 
-// TestWithBusyTimeoutRefusesAQueryItCannotRead: URL.Query drops pairs it
-// cannot parse, and past Go's parameter limit every pair, so a DSN rebuilt
-// from it could lose mode=memory or mode=ro and open the file read-write
-// (#886). GODEBUG pins a small limit so the ambient setting cannot hide it.
-func TestWithBusyTimeoutRefusesAQueryItCannotRead(t *testing.T) {
+// TestResolveRefusesAQueryItCannotRead: URL.Query drops pairs it cannot
+// parse, and past Go's parameter limit every pair, so a DSN rebuilt from it
+// could lose mode=memory or mode=ro and open the file read-write (#886). Each
+// is refused with its reason. GODEBUG pins a small limit so the ambient
+// setting cannot hide it.
+func TestResolveRefusesAQueryItCannotRead(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
-	// file::memory: names no file, so FileURL accepts it on every OS and
-	// working directory and the error can only come from the query.
-	for _, query := range []string{"mode=memory&a=1&b=2", "mode=memory&x=%zz", "mode=memory&x=1;y=2"} {
-		dsn, err := WithBusyTimeout("file::memory:?"+query, 5*time.Second)
-		if err == nil || !strings.Contains(err.Error(), "has a query Go cannot read") {
-			t.Errorf("WithBusyTimeout(?%s) = %q, %v; want a query error", query, dsn, err)
-		}
+	// file::memory: names no file, so it resolves on every OS and working
+	// directory and the refusal can only come from the query.
+	inEmptyWorkDir(t)
+	for _, tc := range []struct {
+		query, msg string
+		reason     reason
+	}{
+		{"mode=memory&a=1&b=2", limitReason, reasonFinalQuery},
+		{"mode=memory&x=%zz", "invalid URL escape", reasonEscape},
+		{"mode=memory&x=1;y=2", "raw ';'", reasonSemicolon},
+	} {
+		checkReason(t, "file::memory:?"+tc.query, readWrite(5*time.Second), tc.msg, tc.reason)
 	}
 }

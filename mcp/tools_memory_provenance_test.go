@@ -12,6 +12,7 @@ import (
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/memory"
 )
 
@@ -271,7 +272,7 @@ func TestAgentMemoryIntegrityFailureHasNoPartialResult(t *testing.T) {
 			if err != nil || len(rows) != 2 {
 				t.Fatalf("seed search = %v, %v", rows, err)
 			}
-			db, err := sql.Open("sqlite", path)
+			db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 			if err != nil {
 				t.Fatal(err)
 			}

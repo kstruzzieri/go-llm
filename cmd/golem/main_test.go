@@ -28,6 +28,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/fingerprint"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -549,7 +550,7 @@ func TestMainFeedbackConstructionGate(t *testing.T) {
 	root := t.TempDir()
 	paths, opens := 0, 0
 	getenv := func(string) string { paths++; return t.TempDir() }
-	opener := func(context.Context, string, string, func(string)) (*feedbackService, error) {
+	opener := func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 		opens++
 		return nil, errors.New("open failed")
 	}
@@ -560,7 +561,7 @@ func TestMainFeedbackConstructionGate(t *testing.T) {
 	}
 	db := filepath.Join(t.TempDir(), "feedback.db")
 	service, issue = openConfiguredFeedback(context.Background(), true, root, db, getenv, func(string) {}, opener)
-	if want := (storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, db), explicit: true}); service != nil || opens != 1 || issue != want {
+	if want := (storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, db, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite}), explicit: true}); service != nil || opens != 1 || issue != want {
 		t.Fatalf("open failure: service=%v issue=%+v opens=%d; want %+v", service, issue, opens, want)
 	}
 }
@@ -590,7 +591,7 @@ func TestRunFeedbackConstructionGate(t *testing.T) {
 				svc = feedbackServiceForStore(root, &feedbackBlockingStore{}, feedbackTestWarn(t))
 			}
 			err := run(append(append([]string{}, baseArgs...), tc.args...), stdin, stdout, stderr, runHooks{
-				openFeedback: func(context.Context, string, string, func(string)) (*feedbackService, error) {
+				openFeedback: func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 					opens++
 					if svc != nil {
 						return svc, nil
@@ -794,7 +795,7 @@ func TestRunRendersCumulativeFeedbackShutdownReport(t *testing.T) {
 	errStop := errors.New("stop after startup")
 
 	err := run([]string{"-config", configPath, "-root", root, "-feedback", "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
-		openFeedback: func(context.Context, string, string, func(string)) (*feedbackService, error) {
+		openFeedback: func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 			return svc, nil
 		},
 		startAutoIndex: func() func() { return func() {} },
@@ -869,7 +870,7 @@ func TestRunShutdownDrainsBorrowedWeighterBeforeFeedbackClose(t *testing.T) {
 
 			releaseResult := make(chan error, 1)
 			err := run(args, stdin, stdout, stderr, runHooks{
-				openFeedback: func(context.Context, string, string, func(string)) (*feedbackService, error) {
+				openFeedback: func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 					return svc, nil
 				},
 				startAutoIndex: func() func() {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/conversation"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 type fakeConversationStore struct {
@@ -191,7 +192,7 @@ func TestConversationToTraceDeduplicatesRepeatedSystemMessages(t *testing.T) {
 // detect its absence and read the canonical messages without erroring.
 func TestCaptureFallsBackToMessagesWhenNoRenderedColumn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
@@ -394,7 +395,7 @@ func TestCaptureLimitCountsWrittenTraces(t *testing.T) {
 
 func TestRunCaptureDoesNotMigrateSourceDB(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "source.sqlite")
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatalf("open source db: %v", err)
 	}
@@ -440,7 +441,7 @@ func TestRunCaptureDoesNotMigrateSourceDB(t *testing.T) {
 		t.Fatalf("written = %#v, want 1 trace", result.Written)
 	}
 
-	db, err = sql.Open("sqlite", dbPath)
+	db, err = sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatalf("reopen source db: %v", err)
 	}
@@ -465,7 +466,7 @@ func TestRunCaptureDoesNotMigrateSourceDB(t *testing.T) {
 func TestRunCaptureLeavesUncheckpointedWALUntouched(t *testing.T) {
 	ctx := context.Background()
 	src := filepath.Join(t.TempDir(), "src.db")
-	w, err := sql.Open("sqlite", src)
+	w, err := sql.Open("sqlite", sqlitetest.FileURI(t, src, ""))
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}

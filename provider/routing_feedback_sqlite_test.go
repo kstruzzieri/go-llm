@@ -243,7 +243,7 @@ func TestOpenSQLiteFeedbackStoreInMemory(t *testing.T) {
 // journal mode "delete".
 func TestOpenSQLiteFeedbackStoreRejectsNonWAL(t *testing.T) {
 	path := filepath.ToSlash(filepath.Join(t.TempDir(), "feedback.db"))
-	store, err := OpenSQLiteFeedbackStore(t.Context(), "file:"+path+"?nolock=1", SQLiteFeedbackStoreConfig{})
+	store, err := OpenSQLiteFeedbackStore(t.Context(), sqlitetest.FileURI(t, path, "nolock=1"), SQLiteFeedbackStoreConfig{})
 	if err == nil {
 		_ = store.Close()
 		t.Fatal("open of a nolock database succeeded; want a WAL-mode error")

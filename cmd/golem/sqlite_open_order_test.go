@@ -39,7 +39,7 @@ func TestOpenSessionWaitsForLockedWALFile(t *testing.T) {
 func TestOpenFeedbackServiceWaitsForLockedWALFile(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(t.TempDir(), "feedback.db")
-	seed, err := openFeedbackService(t.Context(), root, path, feedbackTestWarn(t))
+	seed, err := openFeedbackServiceAt(t.Context(), root, path, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestOpenFeedbackServiceWaitsForLockedWALFile(t *testing.T) {
 		t.Fatalf("close seed: %v", err)
 	}
 	sqlitetest.LockFileFor(t, path, 200*time.Millisecond)
-	svc, err := openFeedbackService(t.Context(), root, path, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(t.Context(), root, path, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatalf("open behind a held database lock: %v", err)
 	}

@@ -18,9 +18,9 @@ func TestSafeCauseWithholdsUntypedText(t *testing.T) {
 	http500 := &provider.HTTPStatusError{StatusCode: 500, Status: "500 Internal Server Error"}
 	// A local SQLite URI typo (-feedback-db 'file:///tmp/%zz') is a
 	// *url.Error from url.Parse: never the network's "no response".
-	_, _, uriTypo := sqlitedsn.Resolve("file:///tmp/%zz", 0)
+	_, uriTypo := sqlitedsn.ResolveTarget("file:///tmp/%zz", sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite})
 	if uriTypo == nil {
-		t.Fatal("sqlitedsn.Resolve accepted a malformed URI")
+		t.Fatal("sqlitedsn.ResolveTarget accepted a malformed URI")
 	}
 	tests := []struct {
 		name string

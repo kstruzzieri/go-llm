@@ -433,7 +433,9 @@ func embeddingChain(cfg *config.Config) ([]string, error) {
 	return chain, nil
 }
 
-// buildGatedRetriever stats dbPath, opens it, probes its stored vector space,
+// buildGatedRetriever opens dbPath, an automatic index generation's path: it
+// checks the embedding config, stats dbPath's file and opens that same file
+// (one resolution), probes its stored vector space,
 // reads store stats for startup display, and applies the §6.1 gate against
 // expected. It returns (tool, decision, stats, err):
 //   - tool/decision/stats set, err nil when the corpus is registerable
@@ -446,47 +448,72 @@ func embeddingChain(cfg *config.Config) ([]string, error) {
 //
 // usage is the session's usage ledger for query embeddings, or nil.
 //
-// rec is the -grounding evidence recorder, or nil. It is the ONE place golem
-// builds a retrieve tool, so wrapping here is what reaches the explicit
-// -rag-db generation, the discovered auto index, and every background
-// auto-index replacement alike.
+// rec is the -grounding evidence recorder, or nil.
+//
+// A failed stat names dbPath as given, not as resolved (retrieveOpts.generation).
+// An explicit -rag-db goes through buildGatedRetrieverAt, which names the
+// resolved file.
 func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provider.Router, dbPath string, expected []string, weighter rag.BehavioralWeighter, progressive bool, rec *evidenceRecorder, usage *usageLedger) (*retrievalReader, vsDecision, rag.StoreStats, error) {
-	return buildGatedRetrieverAt(ctx, cfg, router, dbPath, expected, retrieveOpts{
-		weighter: weighter, progressive: progressive, recorder: rec, usage: usage,
+	reader, dec, stats, _, err := buildGatedRetrieverAt(ctx, cfg, router, dbPath, expected, retrieveOpts{
+		weighter: weighter, progressive: progressive, recorder: rec, usage: usage, generation: true,
 	})
+	return reader, dec, stats, err
 }
 
-// buildGatedRetrieverAt stats diskPath and opens the explicit -rag-db URI,
-// when supplied, with its original options and the read-only opener's checks.
-func buildGatedRetrieverAt(ctx context.Context, cfg *config.Config, router *provider.Router, diskPath string, expected []string, opts retrieveOpts) (*retrievalReader, vsDecision, rag.StoreStats, error) {
-	dbPath := diskPath
-	if opts.ragDB != "" {
-		dbPath = opts.ragDB
-	}
+// buildGatedRetrieverAt is buildGatedRetriever for dbPath, the raw -rag-db
+// value or a generation's path, opened with its own options and the
+// read-only opener's checks. It resolves dbPath once (D16): the opener's
+// check records disk, the file it will open, then checks the embedding
+// config and stats disk, so an embedding failure opens nothing. It also
+// returns disk, "" when the resolver refused dbPath.
+//
+// It is the ONE place golem builds a retrieve tool, so wrapping in the
+// -grounding recorder here is what reaches the explicit -rag-db generation,
+// the discovered auto index, and every background auto-index replacement
+// alike.
+func buildGatedRetrieverAt(ctx context.Context, cfg *config.Config, router *provider.Router, dbPath string, expected []string, opts retrieveOpts) (*retrievalReader, vsDecision, rag.StoreStats, string, error) {
 	// A stage the startup problem names is a *retrieveStageError (#857 C7);
 	// any other failure is unreadable. The text is unchanged either way.
 	stage := func(kind retrieveIssueKind, err error) error { return &retrieveStageError{kind: kind, err: err} }
-	if cfg == nil || router == nil {
-		return nil, vsDecision{}, rag.StoreStats{}, stage(retrieveNoEmbedding, fmt.Errorf("golem: no provider configured for embeddings"))
-	}
-	embChain, err := embeddingChain(cfg)
-	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, stage(retrieveNoEmbedding, err)
-	}
-	info, err := os.Stat(diskPath)
-	if err != nil {
-		err = fmt.Errorf("golem: rag-db %q: %w", dbPath, err)
-		if errors.Is(err, fs.ErrNotExist) {
-			err = stage(retrieveNotFound, err)
+	var disk string
+	var embChain []string
+	check := func() error {
+		if cfg == nil || router == nil {
+			return stage(retrieveNoEmbedding, fmt.Errorf("golem: no provider configured for embeddings"))
 		}
-		return nil, vsDecision{}, rag.StoreStats{}, err
+		chain, err := embeddingChain(cfg)
+		if err != nil {
+			return stage(retrieveNoEmbedding, err)
+		}
+		embChain = chain
+		info, err := os.Stat(disk)
+		if err != nil {
+			if pe := (*fs.PathError)(nil); opts.generation && errors.As(err, &pe) {
+				pe.Path = dbPath // the generation as golem found it; the errno stays
+			}
+			err = fmt.Errorf("golem: rag-db %q: %w", dbPath, err)
+			if errors.Is(err, fs.ErrNotExist) {
+				err = stage(retrieveNotFound, err)
+			}
+			return err
+		}
+		if info.IsDir() {
+			return stage(retrieveDirectory, fmt.Errorf("golem: rag-db %q is a directory, not a SQLite file", dbPath))
+		}
+		return nil
 	}
-	if info.IsDir() {
-		return nil, vsDecision{}, rag.StoreStats{}, stage(retrieveDirectory, fmt.Errorf("golem: rag-db %q is a directory, not a SQLite file", dbPath))
+	// checkErr is the check's own error, returned as is: the opener wraps it.
+	var checkErr error
+	store, err := rag.OpenSQLiteStoreReadOnlyChecked(ctx, dbPath, func(d string) error {
+		disk = d
+		checkErr = check()
+		return checkErr
+	})
+	if checkErr != nil {
+		return nil, vsDecision{}, rag.StoreStats{}, disk, checkErr
 	}
-	store, err := rag.OpenSQLiteStoreReadOnly(dbPath)
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, fmt.Errorf("golem: open index db %q: %w", dbPath, err)
+		return nil, vsDecision{}, rag.StoreStats{}, disk, fmt.Errorf("golem: open index db %q: %w", dbPath, err)
 	}
 	closeStore := func(cause error) error {
 		if closeErr := store.Close(); closeErr != nil {
@@ -496,20 +523,20 @@ func buildGatedRetrieverAt(ctx context.Context, cfg *config.Config, router *prov
 	}
 	stats, err := store.Stats(ctx)
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, closeStore(stage(retrieveStats, fmt.Errorf("golem: read index stats %q: %w", dbPath, err)))
+		return nil, vsDecision{}, rag.StoreStats{}, disk, closeStore(stage(retrieveStats, fmt.Errorf("golem: read index stats %q: %w", dbPath, err)))
 	}
 	if stats.EmbeddingFormat != rag.EmbeddingFormatEmpty && stats.EmbeddingFormat != rag.EmbeddingFormatPackedFloat32 {
-		return nil, vsDecision{}, stats, closeStore(stage(retrieveFormat, fmt.Errorf(
+		return nil, vsDecision{}, stats, disk, closeStore(stage(retrieveFormat, fmt.Errorf(
 			"golem: rag-db %q uses embedding format %s; explicit indexes are read-only and will not be migrated; rebuild it deliberately or remove -rag-db to use the packed auto index",
 			dbPath, stats.EmbeddingFormat)))
 	}
 	probe, err := store.ProbeVectorSpaces(ctx)
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, closeStore(stage(retrieveVectorSpaces, fmt.Errorf("golem: probe index db %q: %w", dbPath, err)))
+		return nil, vsDecision{}, rag.StoreStats{}, disk, closeStore(stage(retrieveVectorSpaces, fmt.Errorf("golem: probe index db %q: %w", dbPath, err)))
 	}
 	dec := vsGateDecision(probe.KnownIDs, probe.HasUnknown, expected)
 	if !dec.register {
-		return nil, dec, stats, closeStore(nil)
+		return nil, dec, stats, disk, closeStore(nil)
 	}
 	queryChain := embChain
 	queryModel := embChain[0]
@@ -524,7 +551,7 @@ func buildGatedRetrieverAt(ctx context.Context, cfg *config.Config, router *prov
 	}, queryChain, opts.usage)
 	retr, err := rag.NewRetrieverWithEmbedder(embedder, store, rag.WithRetrieverModel(queryModel))
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, closeStore(fmt.Errorf("golem: build retriever for %q: %w", dbPath, err))
+		return nil, vsDecision{}, rag.StoreStats{}, disk, closeStore(fmt.Errorf("golem: build retriever for %q: %w", dbPath, err))
 	}
 	store.SetBehavioralWeighter(opts.weighter)
 	// Typed, not any-plus-assertion: groundingRetriever is exactly the method
@@ -535,7 +562,7 @@ func buildGatedRetrieverAt(ctx context.Context, cfg *config.Config, router *prov
 		source = &recordingRetriever{inner: retr, rec: opts.recorder}
 	}
 	tool := &agenttools.Retrieve{R: source, K: 5, MaxTokens: 2048, Progressive: opts.progressive}
-	return newOwnedRetrievalReader(tool, store), dec, stats, nil
+	return newOwnedRetrievalReader(tool, store), dec, stats, disk, nil
 }
 
 // effectClassName renders an agent.EffectClass bitset for /tools. The agent

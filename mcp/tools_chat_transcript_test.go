@@ -12,6 +12,7 @@ import (
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kstruzzieri/go-llm/conversation"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
@@ -55,7 +56,7 @@ func TestHandleChat_PolicyFilteredToZeroStopsBeforeRouter(t *testing.T) {
 	}
 	_ = ts.Close()
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open read handle: %v", err)
 	}
@@ -94,7 +95,7 @@ func TestHandleChat_PolicyContentNeverReachesRenderedTranscript(t *testing.T) {
 	}
 	_ = ts.Close()
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open read handle: %v", err)
 	}
@@ -155,7 +156,7 @@ func TestHandleChat_PersistsTranscript(t *testing.T) {
 	}
 	_ = ts.Close() // flush WAL so a separate read handle sees the row
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open read handle: %v", err)
 	}
@@ -224,7 +225,7 @@ func TestPersistTranscript_KeepsRAGOutOfCanonicalButInRendered(t *testing.T) {
 	})
 	_ = ts.Close()
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open read handle: %v", err)
 	}
@@ -308,7 +309,7 @@ func TestPersistTranscript_MultiTurnRAGStitchesIntoOneConversation(t *testing.T)
 		&provider.ChatResponse{Content: "a2", Model: "qwen3:8b", Provider: "fake"})
 	_ = ts.Close()
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open read handle: %v", err)
 	}
@@ -408,7 +409,7 @@ func TestHandleChat_PersistsDespiteCanceledContext(t *testing.T) {
 	}
 	_ = ts.Close() // flush WAL so a separate read handle sees the row
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open read handle: %v", err)
 	}

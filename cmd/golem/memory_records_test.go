@@ -267,11 +267,11 @@ func TestRecordIncompleteSigningReportsRecovery(t *testing.T) {
 // link's own path, so that folder is the current one: no legacy case exists.
 func requireLegacyKeyFolder(t *testing.T, dbPath string) {
 	t.Helper()
-	_, disk, err := sqlitedsn.Resolve(dbPath, 0)
+	target, err := sqlitedsn.ResolveTarget(dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(disk + ".keys"); err == nil {
+	if _, err := os.Stat(target.Disk + ".keys"); err == nil {
 		t.Skipf("SQLite opens %s at its own path here: its .keys folder is current, not legacy", dbPath)
 	}
 }

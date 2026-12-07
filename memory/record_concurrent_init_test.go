@@ -75,7 +75,7 @@ func TestRecordInitializationLostClaim(t *testing.T) {
 		_, err := initializer.ExecContext(context.Background(), "COMMIT")
 		committed <- err
 	})
-	other, err := sql.Open("sqlite", path)
+	other, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

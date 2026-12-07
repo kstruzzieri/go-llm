@@ -27,6 +27,7 @@ import (
 	"unicode"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/ollama"
 )
 
@@ -1215,14 +1216,15 @@ func main() {
 	}
 
 	runInputs := append(pathListInputs("-traces", tracePaths),
-		[2]string{"-corpus-manifest", *corpusManifestPath},
-		// Round-2 review P2: the report write could truncate the judge cache
-		// SQLite file while it is OPEN — the cache belongs in the guard set.
-		[2]string{"-judge-cache", *judgeCachePath})
+		[2]string{"-corpus-manifest", *corpusManifestPath})
 	if *scorerName == "manual" {
 		runInputs = append(runInputs, [2]string{"-labels", *labelsPath})
 	}
 	refuseReportAlias("run", *reportPath, runInputs)
+	// Round-2 review P2: the report write could truncate the judge cache
+	// SQLite file while it is OPEN, so -report is checked against the cache
+	// too, on the one resolution the cache then opens (D14).
+	jc := resolveRunJudgeCache(*reportPath, *judgeCachePath)
 
 	targets, err := parseModelTargets(*modelsArg)
 	if err != nil {
@@ -1282,13 +1284,13 @@ func main() {
 		resolvedJudgeURL = *ollamaURL
 	}
 
-	// Typed-nil interface trap: openJudgeCache may return
-	// (*sqliteJudgeCache)(nil) for an empty path, which would still satisfy
+	// Typed-nil interface trap: jc.open may return
+	// (*sqliteJudgeCache)(nil) for a disabled cache, which would still satisfy
 	// the judgeCacheStore interface as a non-nil interface value. Only
 	// assign the interface variable when the concrete pointer is genuinely
 	// non-nil.
 	var cacheStore judgeCacheStore
-	if c, err := openJudgeCache(*judgeCachePath); err != nil {
+	if c, err := jc.open(); err != nil {
 		fmt.Fprintf(os.Stderr, "llm-bench: judge cache disabled (%s)\n", redactErrorMessage(err.Error()))
 	} else if c != nil {
 		cacheStore = c
@@ -1500,25 +1502,14 @@ func trimTrailingPathSeparators(path string) string {
 // Empty input paths (unset optional flags) are skipped so call sites can
 // list every mode input unconditionally. A whitespace-only input is compared
 // like any other path, because its consumer may read a file of that name
-// (#907); the exception is -judge-cache, whose own rule turns the cache off
-// for whitespace. Refusing a whitespace input its consumer would ignore is
+// (#907). Refusing a whitespace input its consumer would ignore is
 // deliberately conservative: refusing an odd pair is safe, overwriting an
 // input is not.
 func refuseOutputAlias(mode, outFlag, outPath string, inputs [][2]string) {
 	for _, in := range inputs {
 		inFlag, inPath := in[0], in[1]
-		if inPath == "" || inFlag == "-judge-cache" && strings.TrimSpace(inPath) == "" {
+		if inPath == "" {
 			continue
-		}
-		if inFlag == "-judge-cache" {
-			_, diskPath, _ := resolveJudgeCachePath(inPath)
-			if diskPath == "" {
-				// Memory caches and invalid URIs without a target name no file.
-				continue
-			}
-			// Protect a known future target even when mode=ro/rw currently
-			// cannot open it: another process could create it before the report.
-			inPath = diskPath
 		}
 		same, err := pathsAlias(outPath, inPath)
 		if err != nil {
@@ -1542,6 +1533,26 @@ func refuseReportAlias(mode, reportPath string, inputs [][2]string) {
 		return
 	}
 	refuseOutputAlias(mode, "-report", reportPath, inputs)
+}
+
+// refuseReportCacheAlias fatals when -report names the file the judge cache
+// resolved to, existing or future (pathsAlias, #907). It is a no-op when no
+// report is requested, the cache is disabled, or the cache names no file
+// (cache.Disk == ""). cacheRaw is -judge-cache as given, for the message.
+func refuseReportCacheAlias(mode, reportPath, cacheRaw string, cache sqlitedsn.Target, disabled bool) {
+	if reportPath == "" || disabled || cache.Disk == "" {
+		return
+	}
+	same, err := pathsAlias(reportPath, cache.Disk)
+	if err != nil {
+		log.Fatalf("llm-bench: %s: cannot resolve -report or -judge-cache: %v", mode, err)
+	}
+	if same {
+		if filepath.Clean(reportPath) == filepath.Clean(cacheRaw) {
+			log.Fatalf("llm-bench: %s: -report must differ from -judge-cache (it would overwrite the input)", mode)
+		}
+		log.Fatalf("llm-bench: %s: -report resolves to the same file as -judge-cache; choose a different output path", mode)
+	}
 }
 
 // pathListInputs expands a list of concrete paths (globbed traces or FIM

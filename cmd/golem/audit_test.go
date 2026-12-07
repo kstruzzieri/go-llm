@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/agentflow"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/memory"
 )
 
@@ -761,7 +762,7 @@ func createEmptyAuditMemory(t *testing.T, data string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -778,7 +779,7 @@ func createInvalidAuditMemory(t *testing.T, data, secret string) {
 	t.Helper()
 	createEmptyAuditMemory(t, data)
 	path := filepath.Join(data, "golem", "memories.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
