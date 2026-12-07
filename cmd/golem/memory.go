@@ -109,7 +109,7 @@ func handleRemember(ctx context.Context, out io.Writer, sess *replSession, line 
 	}
 	m, err := sess.memory.Add(ctx, memory.AddParams{Text: text, Scope: scope, WorkspaceID: ws, SourceSessionID: src})
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "remember failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "remember failed: "+describeFailure(err).line("the memory could not be saved"))
 		return
 	}
 	secureMemoryDBFiles(sess)
@@ -127,11 +127,11 @@ func handleForget(ctx context.Context, out io.Writer, sess *replSession, fields 
 	}
 	m, err := sess.memory.ResolveVisible(ctx, fields[1], sess.workspaceID)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "forget failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "forget failed: "+describeFailure(err).line("the memory could not be forgotten"))
 		return
 	}
 	if err := sess.memory.SoftDelete(ctx, m.ID); err != nil {
-		_, _ = fmt.Fprintf(out, "forget failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "forget failed: "+describeFailure(err).line("the memory could not be forgotten"))
 		return
 	}
 	secureMemoryDBFiles(sess)
@@ -158,11 +158,11 @@ func handleMemories(ctx context.Context, out io.Writer, sess *replSession, field
 func setMemoryScope(ctx context.Context, out io.Writer, sess *replSession, idPrefix string, scope memory.Scope, ws string) {
 	m, err := sess.memory.ResolveVisible(ctx, idPrefix, sess.workspaceID)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "failed: "+describeFailure(err).line("the memory's scope could not be changed"))
 		return
 	}
 	if err := sess.memory.SetScope(ctx, m.ID, scope, ws); err != nil {
-		_, _ = fmt.Fprintf(out, "failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "failed: "+describeFailure(err).line("the memory's scope could not be changed"))
 		return
 	}
 	secureMemoryDBFiles(sess)
@@ -172,7 +172,7 @@ func setMemoryScope(ctx context.Context, out io.Writer, sess *replSession, idPre
 func listMemories(ctx context.Context, out io.Writer, sess *replSession) {
 	ms, err := sess.memory.List(ctx, memory.ListOptions{WorkspaceID: sess.workspaceID})
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "memories failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "memories failed: "+describeFailure(err).line("the memories could not be listed"))
 		return
 	}
 	if len(ms) == 0 {

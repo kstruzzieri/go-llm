@@ -417,17 +417,18 @@ func embedResultFromResponse(resp *provider.EmbedResponse) rag.EmbedResult {
 // embeddingChain returns the configured embedding fallback chain.
 func embeddingChain(cfg *config.Config) ([]string, error) {
 	if cfg == nil {
-		return nil, fmt.Errorf("no provider configured for embeddings")
+		return nil, newIndexRefusal([]string{"no provider configured for embeddings"}, "no provider configured for embeddings")
 	}
 	if _, ok := cfg.Defaults["embedding"]; !ok {
-		return nil, fmt.Errorf("no embedding model configured (set defaults.embedding in models.json)")
+		return nil, newIndexRefusal([]string{"no embedding model configured", "set defaults.embedding in models.json"},
+			"no embedding model configured (set defaults.embedding in models.json)")
 	}
 	chain, err := cfg.RoleFallbackChain("embedding")
 	if err != nil || len(chain) == 0 {
 		if err != nil {
 			return nil, fmt.Errorf("resolve embedding chain: %w", err)
 		}
-		return nil, fmt.Errorf("embedding fallback chain is empty")
+		return nil, newIndexRefusal([]string{"the embedding fallback chain is empty"}, "embedding fallback chain is empty")
 	}
 	return chain, nil
 }

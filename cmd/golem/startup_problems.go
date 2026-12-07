@@ -521,7 +521,7 @@ func freshSessionFix(named bool) []textPart {
 // invalidSessionProblem is row B4: a -session value that is not a session id.
 func invalidSessionProblem(value string) attentionEntry {
 	return attentionEntry{
-		headline:    parts(keep("-session"), " ", field(value), " is not a valid session id"),
+		headline:    parts(keep("-session"), " ", cappedNamePart(value), " is not a valid session id"),
 		consequence: storeFeatureText[featureSessions].consequence,
 		fix: parts("fix the ", keep("-session"), " value (a printed id, or a name using A-Z a-z 0-9 . _ -), or ",
 			freshSessionFix(true), " for a new session"),
@@ -609,12 +609,12 @@ func discoveryMisses(issues []backendIssue, chain []chainOutcome) (problems []at
 		}
 		key := provider.ModelKey{Provider: bi.provider, Model: bi.model}
 		if slices.ContainsFunc(chain, func(o chainOutcome) bool { return o.chain == chainAgent && o.key == key && o.settled() }) {
-			details = append(details, "openai-compat discovery: no local server served "+displayField(bi.model))
+			details = append(details, "openai-compat discovery: no local server served "+cappedField(bi.model))
 			continue
 		}
 		problems = append(problems, attentionEntry{
-			headline:    parts("no local openai-compat server served ", field(bi.model)),
-			consequence: "Golem uses " + displayField(bi.provider) + "'s configured URL.",
+			headline:    parts("no local openai-compat server served ", cappedNamePart(bi.model)),
+			consequence: "Golem uses " + cappedField(bi.provider) + "'s configured URL.",
 			fix:         parts("start the server, or pass ", keep(sourceFlagBaseURL), " with its address"),
 		})
 	}

@@ -25,7 +25,7 @@ import (
 const (
 	sensitiveFixedMessage   = "run blocked: sensitive content detected"
 	sensitiveTraceWarning   = "warning: trace not written: sensitive content detected"
-	sessionNotSavedWarnLead = "warning: session not saved:"
+	sessionNotSavedWarnLead = "warning: the session could not be saved"
 )
 
 // configuredSecretFixture is a synthetic stand-in for a configured credential.
@@ -331,8 +331,16 @@ func TestConfiguredSecretsJoinedErrorsPresentFixedMessage(t *testing.T) {
 						t.Error("a checkpoint line was printed after a sensitive block")
 					}
 				}
-			} else if !leaksFixture(out.String()) {
-				t.Error("control printed no joined cause, so the leak check above could not fail")
+			} else {
+				// The control's error carries the fixture, so a line that
+				// printed the error's text would trip the leak check above;
+				// no turn line prints it.
+				if !leaksFixture(err.Error()) {
+					t.Error("control error carries no joined cause, so the leak check above could not fail")
+				}
+				if leaksFixture(out.String()) {
+					t.Error("a control line printed the joined cause")
+				}
 			}
 			if writer == nil {
 				return

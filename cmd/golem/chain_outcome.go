@@ -111,6 +111,20 @@ func (o chainOutcome) display() string {
 	return o.selector
 }
 
+// shown is the outcome's model as a human line names it. A recommendation
+// candidate's model name is the server's listing's, so the line names the
+// configured provider instead (#917); every other outcome names its display
+// selector.
+func (o chainOutcome) shown() []textPart {
+	if o.chain == chainRecommend && o.key.Provider != "" {
+		return parts(cappedNamePart(o.key.Provider), "'s recommended model")
+	}
+	if o.cause == outcomeDeferred {
+		return parts(field(o.display()))
+	}
+	return parts(cappedNamePart(o.display()))
+}
+
 // chainRoute is the chain a preflight checks. label is the frozen warning
 // label (the use case for the active chain, dispatchPreflightLabel for
 // dispatch). Human copy never uses label.
@@ -431,7 +445,7 @@ func (rf repairFacts) urlFix(p string) []textPart {
 
 // runningFix asks for p to be running at ep, or its URL fixed.
 func (rf repairFacts) runningFix(p, ep string) []textPart {
-	return rf.orURLFix(p, parts("check that ", field(p), " is running", atEndpoint(ep)))
+	return rf.orURLFix(p, parts("check that ", cappedNamePart(p), " is running", atEndpoint(ep)))
 }
 
 // orURLFix is fix, then ", or " and p's urlFix when a fact backs one.
@@ -644,6 +658,16 @@ func field(s string) textPart {
 	return keep(clean)
 }
 
+// cappedNamePart is field(s) for user text, capped (#917 spec §5.2): a name
+// longer than the cap is quoted and cut. The width is the quoted form's, as
+// field quotes any name holding a quote or backslash.
+func cappedNamePart(s string) textPart {
+	if quotedFieldFits(s) {
+		return field(s)
+	}
+	return keep(cappedQuotedField(s))
+}
+
 // cleanPart is config-authored text (a config path, environment variable
 // names): cleaned and kept whole, never quoted.
 func cleanPart(s string) textPart { return keep(displayField(s)) }
@@ -670,7 +694,7 @@ func parts(items ...any) []textPart {
 func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) attentionEntry {
 	o := group[0]
 	e := attentionEntry{consequence: caller.consequenceFor(o.cause, len(group)), detail: lookupDetailText(o.lookup)}
-	sel := []textPart{field(o.display())}
+	sel := o.shown()
 	if o.chainLen > 1 {
 		pos := " (primary)"
 		if o.position > 0 {
@@ -678,7 +702,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 		}
 		sel = append(sel, plain(pos))
 	}
-	prov := field(o.key.Provider)
+	prov := cappedNamePart(o.key.Provider)
 	if o.key.Provider == "" { // providerless: never an empty name
 		prov = plain("its provider")
 	}
@@ -721,7 +745,7 @@ func outcomeEntry(group []chainOutcome, caller callerKind, rf repairFacts) atten
 			case status == http.StatusRequestTimeout || status >= 500:
 				e.fix = parts("check ", prov, "'s service status, then retry the tool check")
 			default:
-				e.fix = parts("check that ", prov, " accepts tool-call requests for ", field(o.display()))
+				e.fix = parts("check that ", prov, " accepts tool-call requests for ", o.shown())
 			}
 		case o.lookup.kind != lookupOther:
 			e.headline, e.fix = lookupEntry(group, sel, rf)
@@ -791,11 +815,11 @@ func lookupEntry(group []chainOutcome, sel []textPart, rf repairFacts) (headline
 			if i > 0 {
 				models = append(models, plain(", "))
 			}
-			models = append(models, field(m.key.Model))
+			models = append(models, cappedNamePart(m.key.Model))
 		}
 		subject = parts(fmt.Sprintf("%d models: ", len(group)), models)
 	}
-	l, prov := o.lookup, field(o.key.Provider)
+	l, prov := o.lookup, cappedNamePart(o.key.Provider)
 	if l.operation == "" {
 		l.operation = "lookup"
 	}
@@ -858,7 +882,7 @@ func keyFix(o chainOutcome, rf repairFacts) []textPart {
 	case rf.edits():
 		return parts("check its api key in ", cleanPart(rf.configPath))
 	case rf.creates():
-		return parts("create ", cleanPart(rf.configPath), " with ", field(o.key.Provider), "'s api_key")
+		return parts("create ", cleanPart(rf.configPath), " with ", cappedNamePart(o.key.Provider), "'s api_key")
 	default:
 		return parts("check its api key")
 	}
@@ -876,11 +900,11 @@ func declareFixLed(o chainOutcome, rf repairFacts, lead string) []textPart {
 	var fix []textPart
 	switch {
 	case rf.edits():
-		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in ", cleanPart(rf.configPath))
+		fix = parts(lead+", declare "+caps+" for ", o.shown(), " in ", cleanPart(rf.configPath))
 	case rf.creates():
-		fix = parts(lead+", create ", cleanPart(rf.configPath), " declaring "+caps+" for ", field(o.display()))
+		fix = parts(lead+", create ", cleanPart(rf.configPath), " declaring "+caps+" for ", o.shown())
 	default:
-		fix = parts(lead+", declare "+caps+" for ", field(o.display()), " in your models.json")
+		fix = parts(lead+", declare "+caps+" for ", o.shown(), " in your models.json")
 	}
 	fix = parts(fix, ", then restart golem (see docs/golem.md, Capability checks)")
 	if rf.probeAllPointer(o) {
@@ -899,7 +923,7 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 		if i > 0 {
 			models = append(models, plain(", "))
 		}
-		models = append(models, field(m.key.Model))
+		models = append(models, cappedNamePart(m.key.Model))
 		for _, r := range rf.roles(m) {
 			if !slices.Contains(roleNames, r) {
 				roleNames = append(roleNames, r)
@@ -915,7 +939,7 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 		default:
 			roles = append(roles, plain(", "))
 		}
-		roles = append(roles, field(r))
+		roles = append(roles, cappedNamePart(r))
 	}
 	action := repairActionOf(o, rf)
 	var names []textPart
@@ -931,7 +955,7 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 	default:
 		names = parts("fallback model ", models)
 	}
-	lister := field(o.key.Provider)
+	lister := cappedNamePart(o.key.Provider)
 	headline = parts(lister, " doesn't list ", names)
 	if o.key.Provider == "" { // providerless: never an empty name
 		lister = plain("one of the configured providers")
@@ -956,7 +980,8 @@ func notListedEntry(group []chainOutcome, rf repairFacts) (headline, fix []textP
 
 // outcomeChainLine is one -v line of a startup chain check: the entry's
 // position padded to 11 columns, its roles and selector (each cleaned; " · "
-// only when a role names it), then the outcome's short code. An inconclusive
+// only when a role names it; a recommendation candidate is "model on" its
+// provider), then the outcome's short code. An inconclusive
 // code adds its stored reason and, while it holds at now, its cooldown's end;
 // a zero now is the time the line is drawn (displayNow).
 func outcomeChainLine(o chainOutcome, now time.Time) string {
@@ -967,11 +992,18 @@ func outcomeChainLine(o chainOutcome, now time.Time) string {
 	case o.position > 0:
 		pos = "fallback " + strconv.Itoa(o.position)
 	}
+	showName := cappedField
+	if o.cause == outcomePassed || o.cause == outcomeDeferred {
+		showName = displayField
+	}
 	var roles []string
 	for _, r := range o.roles {
-		roles = append(roles, displayField(r))
+		roles = append(roles, showName(r))
 	}
-	who := displayField(o.display())
+	who := showName(o.display())
+	if o.chain == chainRecommend && o.key.Provider != "" { // never the listing's name (#917)
+		who = "model on " + showName(o.key.Provider)
+	}
 	if len(roles) > 0 {
 		who = strings.Join(roles, ", ") + " · " + who
 	}

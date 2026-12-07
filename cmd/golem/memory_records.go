@@ -254,7 +254,7 @@ func handleRecords(ctx context.Context, out io.Writer, sess *replSession, fields
 	case len(fields) == 3 && fields[1] == "--forget":
 		defer secureMemoryDBFiles(sess)
 		if err := sess.records.SoftDelete(ctx, fields[2], recordAccess(sess)); err != nil {
-			_, _ = fmt.Fprintf(out, "forget failed: %s\n", recordTerminalError(err))
+			_, _ = fmt.Fprintln(out, "forget failed: "+describeFailure(err).line("the record could not be forgotten"))
 			return
 		}
 		_, _ = fmt.Fprintf(out, "forgot record %s\n", agenttools.FlattenRecordContent(fields[2]))
@@ -262,7 +262,7 @@ func handleRecords(ctx context.Context, out io.Writer, sess *replSession, fields
 		defer secureMemoryDBFiles(sess)
 		rec, err := sess.records.Promote(ctx, fields[2], recordAccess(sess), memory.MemoryKind(strings.ToLower(fields[3])))
 		if err != nil {
-			_, _ = fmt.Fprintf(out, "promote failed: %s\n", recordTerminalError(err))
+			_, _ = fmt.Fprintln(out, "promote failed: "+describeFailure(err).line("the record could not be promoted"))
 			return
 		}
 		_, _ = fmt.Fprintf(out, "promoted %s to %s (durable; unreviewed)\n", agenttools.FlattenRecordContent(rec.ID), agenttools.FlattenRecordContent(string(rec.Kind)))
@@ -285,7 +285,7 @@ func listRecords(ctx context.Context, out io.Writer, sess *replSession) {
 		Limit:       recordsListLimit,
 	})
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "records failed: %s\n", recordTerminalError(err))
+		_, _ = fmt.Fprintln(out, "records failed: "+describeFailure(err).line("the records could not be listed"))
 		return
 	}
 	if len(rs) == 0 {
@@ -312,11 +312,4 @@ func renderRecords(out io.Writer, rs []memory.MemoryRecord, open, close string) 
 			agenttools.RecordRecallLabel(r), agenttools.FlattenRecordContent(r.ID), agenttools.FlattenRecordContent(string(r.Kind)), r.CreatedAt.Format("2006-01-02"), expires, agenttools.FlattenRecordContent(r.Content))
 	}
 	_, _ = fmt.Fprintln(out, close)
-}
-
-func recordTerminalError(err error) string {
-	if errors.Is(err, memory.ErrRecordIntegrity) {
-		return "record integrity verification failed"
-	}
-	return agenttools.FlattenRecordContent(err.Error())
 }

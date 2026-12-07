@@ -354,15 +354,15 @@ func modelsLookupText(l lookupDetail) string {
 // the roles that named it when known; any other failure gives its bounded
 // detail, or a fixed sentence. Each field is cleaned once.
 func modelsFailedRow(o chainOutcome) string {
-	row := displayField(o.selector) + "\t"
+	row := cappedField(o.selector) + "\t"
 	if o.cause != outcomeNotListed {
 		return row + "lookup failed: " + modelsLookupText(o.lookup)
 	}
-	row += "not listed by " + field(o.key.Provider).s
+	row += "not listed by " + cappedNamePart(o.key.Provider).s
 	if len(o.roles) > 0 {
 		quoted := make([]string, len(o.roles))
 		for i, r := range o.roles {
-			quoted[i] = quotedField(r)
+			quoted[i] = cappedQuotedField(r)
 		}
 		row += " (role " + strings.Join(quoted, ", ") + ")"
 	}
@@ -388,7 +388,7 @@ func renderModelLine(sel string, key provider.ModelKey, exp provider.ToolCallExp
 		// remediationHint's %q is machine text in the preflight warnings;
 		// this human line quotes the selector cleaned (same bytes for a plain
 		// one). Keep the two sentences in step: the goldens pin both.
-		line += "\n  if it supports function calling, add " + remediationCaps + " to the model entry for " + quotedField(sel) + " in models.json"
+		line += "\n  if it supports function calling, add " + remediationCaps + " to the model entry for " + cappedQuotedField(sel) + " in models.json"
 	}
 	return line
 }

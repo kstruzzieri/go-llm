@@ -100,8 +100,11 @@ func (e *modelsInventoryError) Unwrap() error { return e.err }
 
 // line is main's final human text for e: the provider, cleaned, and the
 // bounded detail, or a fixed sentence.
-func (e *modelsInventoryError) line() string {
-	return "could not list provider " + field(e.provider).s + "'s models for the -json inventory: " + modelsLookupText(e.lookup)
+func (e *modelsInventoryError) line() string { return e.lead() + modelsLookupText(e.lookup) }
+
+// lead names the listing that failed and its provider, cleaned.
+func (e *modelsInventoryError) lead() string {
+	return "could not list provider " + field(e.provider).s + "'s models for the -json inventory: "
 }
 
 // loadDocumentFor mirrors loadConfig's path handling for the Document form,

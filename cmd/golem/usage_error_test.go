@@ -15,8 +15,8 @@ func TestExitCodeForClassifiesUsageAsTwo(t *testing.T) {
 	}{
 		{"nil is success", nil, 0},
 		{"plain error is runtime failure", errors.New("provider exploded"), 1},
-		{"usage error is two", newUsageError("bad flag"), 2},
-		{"wrapped usage error is two", fmt.Errorf("golem: %w", newUsageError("bad flag")), 2},
+		{"usage error is two", newUsageError(nil, "bad flag"), 2},
+		{"wrapped usage error is two", fmt.Errorf("golem: %w", newUsageError(nil, "bad flag")), 2},
 		{"usage wrapping a cause is two", wrapUsageError(errors.New("inner")), 2},
 	}
 	for _, tc := range cases {
@@ -37,7 +37,7 @@ func TestUsageErrorPreservesMessageAndCause(t *testing.T) {
 	if err.Error() != "inner cause" {
 		t.Errorf("Error() = %q, want %q", err.Error(), "inner cause")
 	}
-	if newUsageError("plain %s", "text").Error() != "plain text" {
+	if newUsageError(nil, "plain %s", "text").Error() != "plain text" {
 		t.Errorf("newUsageError must format its message")
 	}
 }

@@ -118,8 +118,8 @@ func TestMutationUndoLateModeAndCapability(t *testing.T) {
 				if persistent {
 					interrupted := "undo interrupted; run /undo to resume\n"
 					want = map[string]string{
-						"read-swap": "undo failed for parent/file: file identity changed between stat and open\n" + interrupted,
-						"late-mode": late + interrupted,
+						"read-swap": "undo failed for parent/file: the file was not removed\n" + interrupted,
+						"late-mode": refusal + "undo failed for parent/file: the file was not removed\n" + interrupted,
 					}[variant]
 					wantFatal := map[string]error{"read-swap": errFileChanged, "late-mode": agenttools.ErrPreconditionMismatch}[variant]
 					if checkpoint.fatal == nil || variant != "admitted-move" && !errors.Is(checkpoint.fatal, wantFatal) ||

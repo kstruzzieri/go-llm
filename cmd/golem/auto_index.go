@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"time"
@@ -81,13 +82,15 @@ func runAutoIndex(ctx context.Context, job autoIndexJob) {
 
 // executeAutoIndex retains internal causes separately from safe public notices.
 func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
-	// failAs renders a failure: the human line from cause's safe words only,
-	// the message served to the model from modelErr's text, as it always was.
+	// failAs renders a failure: the human line from cause's failure view, so
+	// a path error reads its errno words only (a failed walk or .gitignore
+	// read names a workspace path, F41), and the message served to the model
+	// from modelErr's text, as it always was.
 	failAs := func(cause, modelErr error) {
 		if ctx.Err() != nil {
 			return
 		}
-		why := causeOr(cause, "the index run failed")
+		why := describeFailure(cause).line("the index run failed")
 		if job.ready.hasReader() {
 			// The outcome only: a pointer published before the failure, or a
 			// retirement, decides at retrieval which index (if any) serves.
@@ -140,7 +143,8 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	built, err := buildIndexGeneration(ctx, generationBuildOptions{
 		root: job.root, dbPath: job.dbPath, workspaceID: job.workspaceID,
 		requestedModel: job.embChain[0], actualVectorSpace: actualVectorSpace,
-		embedder: job.embedder, summarize: job.summarize, pruneDeleted: true, out: &buf,
+		// buf takes today's line bytes for the model's text; the human lines are not shown.
+		embedder: job.embedder, summarize: job.summarize, pruneDeleted: true, out: io.Discard, modelOut: &buf,
 	})
 	failBuilt := func(cause error, retire bool) error {
 		if !built.index.policyAffected {
@@ -174,8 +178,8 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	}
 	if err != nil {
 		if !built.index.policyAffected {
-			// The model keeps the first line executeIndex printed; the human
-			// line reads only the original tree.
+			// The model keeps the first line of today's bytes executeIndex
+			// wrote to modelOut; the human line reads only the original tree.
 			failAs(err, errors.New(autoIndexFailReason(&buf, err)))
 			return err
 		}
@@ -282,7 +286,8 @@ func autoIndexReadyLine(sc indexSidecar, stats rag.StoreStats) string {
 }
 
 // autoIndexFailReason caps the background failure reason to one line: the
-// first useful line executeIndex printed, else the exit error.
+// first useful line of executeIndex's model-facing bytes (modelOut), else the
+// exit error.
 func autoIndexFailReason(buf *bytes.Buffer, exitErr error) string {
 	for _, line := range strings.Split(buf.String(), "\n") {
 		if line = strings.TrimSpace(line); line != "" {

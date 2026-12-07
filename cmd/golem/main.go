@@ -156,7 +156,13 @@ func parseQuietly(fs *flag.FlagSet, args []string, helpOut io.Writer) error {
 		fs.Usage()
 		return flag.ErrHelp
 	}
-	return fmt.Errorf("invalid command-line flags in %d argument(s); run with -help for usage", len(args))
+	return errors.New(invalidFlagsText(args))
+}
+
+// invalidFlagsText is parseQuietly's failure in golem's words and a count,
+// never argv, so a subcommand prints it as its own line (#917).
+func invalidFlagsText(args []string) string {
+	return fmt.Sprintf("invalid command-line flags in %d argument(s); run with -help for usage", len(args))
 }
 
 func parseFlags(args []string) (flags, error) {
@@ -850,29 +856,38 @@ func nonNilVerifier(v agent.Verifier) agent.Verifier {
 
 func main() {
 	var fc fatalContext
-	if err := runCLI(&fc, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
-		// -h / -help: the flag package already printed usage to stderr; help
-		// is not a failure, so exit cleanly without a spurious "golem:" line.
-		if errors.Is(err, flag.ErrHelp) {
-			return
-		}
-		var statusErr *agentflowStatusExit
-		if errors.As(err, &statusErr) {
-			if statusErr.diagnostic != "" {
-				_, _ = io.WriteString(os.Stderr, golemLine(statusErr.diagnostic)+"\n")
-			}
-			os.Exit(statusErr.ExitCode())
-		}
-		if code, ok := auditExitCode(err); ok {
-			os.Exit(code)
-		}
-		// A command that rendered its own failure only needs the exit status.
-		if !printsFailureLine(err) {
-			os.Exit(exitCodeFor(err))
-		}
-		_, _ = io.WriteString(os.Stderr, fatalText(err, fc.facts, responseStyle(os.Stderr, fc.noColor), fc.verbose))
-		os.Exit(exitCodeFor(err))
+	err := runCLI(&fc, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	os.Exit(finishCLI(err, fc, os.Stderr))
+}
+
+// finishCLI is main's final writer: it writes err's human line to stderr, if
+// it has one, and returns the exit code main passes to os.Exit. A nil err and
+// help (-h / -help) return 0 and write nothing.
+func finishCLI(err error, fc fatalContext, stderr io.Writer) int {
+	if err == nil {
+		return 0
 	}
+	// -h / -help: the flag package already printed usage to stderr; help
+	// is not a failure, so exit cleanly without a spurious "golem:" line.
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	var statusErr *agentflowStatusExit
+	if errors.As(err, &statusErr) {
+		if statusErr.diagnostic != "" {
+			_, _ = io.WriteString(stderr, golemLine(statusErr.diagnostic)+"\n")
+		}
+		return statusErr.ExitCode()
+	}
+	if code, ok := auditExitCode(err); ok {
+		return code
+	}
+	// A command that rendered its own failure only needs the exit status.
+	if !printsFailureLine(err) {
+		return exitCodeFor(err)
+	}
+	_, _ = io.WriteString(stderr, fatalText(err, fc.facts, responseStyle(stderr, fc.noColor), fc.verbose, fc.headless))
+	return exitCodeFor(err)
 }
 
 // printsFailureLine reports whether main writes a "golem: ..." line for err.
@@ -897,17 +912,6 @@ func printsFailureLine(err error) bool {
 	return !errors.Is(err, errIndexFailed) && !errors.Is(err, errOneShotFailed) && !errors.Is(err, errAgentflowTaskFailed) && !errors.Is(err, errSourceFailed)
 }
 
-// escapedFailureLine is the one-line text of an error that can name untrusted
-// values (a destination denial, a consent surface that could not be shown).
-// Such a line promises one line, but errors.Join (a runtime cancellation, an
-// editor restore failure, a failed discard of typed-ahead input) can add
-// causes on lines of their own, so those are joined with "; " before
-// displayField: a line break prints neither raw nor as a literal \n. Only the
-// text changes, never err.
-func escapedFailureLine(err error) string {
-	return displayField(strings.ReplaceAll(runFailureMessage("", err), "\n", "; "))
-}
-
 // fatalContext is what main's final line needs from the run that failed: its
 // repair facts and its -no-color choice. run fills it once they are known; a
 // failure before then renders with none, and names nothing it cannot back.
@@ -915,31 +919,40 @@ type fatalContext struct {
 	facts   repairFacts
 	noColor bool
 	verbose bool // -v: a fatal chain check shows its entries' Detail: lines
+	// headless is a run with no session to restart: a fatal chain check's
+	// repair says to run again (#917).
+	headless bool
 }
 
 // fatalLine is main's final human text for err, newline included. A consent
 // surface that could not be shown and a destination denial, a subcommand's
-// included, keep today's text on one line, escaped. A failed chain check is
+// included, read the failure view's facts on one line (#917), after the
+// command or listing that failed when golem typed it. A failed chain check is
 // drawn from its outcomes, with rf's repairs, in style. A failed golem models
 // -json listing names its provider and bounded detail. A refused redirect is
-// a fixed sentence: its text holds the server's Location. Anything else is
-// today's line. Each opens with one "golem: " (golemLine). Only the text
-// changes, never err. It is fatalText without -v.
+// a fixed sentence: its text holds the server's Location. A protected run or
+// golem's own facts read the failure view. Anything else is today's line.
+// Each opens with one "golem: " (golemLine). Only the text changes, never
+// err. It is fatalText without -v.
 func fatalLine(err error, rf repairFacts, style consoleStyle) string {
-	return fatalText(err, rf, style, false)
+	return fatalText(err, rf, style, false, false)
 }
 
 // fatalText is fatalLine with -v: a failed chain check's entries also show
 // their Detail: lines when verbose (#857 Decision 11).
-func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) string {
+func fatalText(err error, rf repairFacts, style consoleStyle, verbose, headless bool) string {
 	if errors.Is(err, errConsentNotShown) {
-		return golemLine(escapedFailureLine(err)) + "\n"
+		return golemLine(consentLead(err)+describeFailure(err).line(consentNotShownText)) + "\n"
 	}
 	if oe, ok := preflightOutcomesOf(err); ok {
-		return renderFatalPreflight(oe, rf, style, verbose)
+		return renderFatalPreflight(oe, rf, style, verbose, headless)
 	}
 	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
-		return golemLine(escapedFailureLine(err)) + "\n"
+		lead := ""
+		if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
+			lead = failed.lead()
+		}
+		return golemLine(lead+describeFailure(err).line(destinationNotAdmittedText)) + "\n"
 	}
 	if errors.Is(err, provider.ErrRedirectRefused) {
 		return golemLine(redirectRefusedText) + "\n"
@@ -947,7 +960,26 @@ func fatalText(err error, rf repairFacts, style consoleStyle, verbose bool) stri
 	if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
 		return golemLine(failed.line()) + "\n"
 	}
+	// golem's own facts (a protected run or a golem type's words) print now;
+	// anything else keeps today's text until main's fallback is inventoried,
+	// so an untyped repair is not lost.
+	if v := describeFailure(err); v.recognized() {
+		return golemLine(v.line(runFailedText)) + "\n"
+	}
+	//golem:pending-917 C §6.7 main's fatal fallback until the producer inventory
 	return golemLine(runFailureMessage("", err)) + "\n"
+}
+
+// consentLead names the command whose question could not be shown, when golem
+// typed it: a slash command, or a recipe's model hint.
+func consentLead(err error) string {
+	if c := (*commandConsentError)(nil); errors.As(err, &c) {
+		return c.command + ": "
+	}
+	if errors.Is(err, errRecipeHintRefused) {
+		return recipeHintRefusedLead
+	}
+	return ""
 }
 
 // redirectRefusedText is the human text of a refused redirect. The guard
@@ -967,8 +999,11 @@ func golemLine(s string) string {
 // summary and every entry, worded for a startup that does not happen, with
 // their Detail: lines when verbose. The backend warnings folded into the
 // error are machine text; the failure flush draws them as problems (#857).
-func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle, verbose bool) string {
+func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle, verbose, headless bool) string {
 	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
+	if headless { // no session to restart
+		entries = rewordRestart(entries, "then run again")
+	}
 	return renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, verbose, true) + "\n"
 }
 
@@ -1006,7 +1041,7 @@ func discardIfConsentNotShown(runErr error, stdin *os.File, isTerminal func(int)
 		return runErr
 	}
 	if err := discard(stdin); err != nil {
-		return errors.Join(runErr, fmt.Errorf("typed-ahead input could not be discarded and may reach the shell: %w", err))
+		return errors.Join(runErr, &typeaheadDiscardError{cause: err})
 	}
 	return runErr
 }
@@ -1172,10 +1207,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	if f.promptSet {
 		if len(f.prompt) > maxGoalBytes {
-			return newUsageError("golem: -p prompt exceeds %d bytes", maxGoalBytes)
+			return newUsageError([]string{fmt.Sprintf("-p prompt exceeds %d bytes", maxGoalBytes)}, "golem: -p prompt exceeds %d bytes", maxGoalBytes)
 		}
 		if !utf8.ValidString(f.prompt) {
-			return newUsageError("golem: -p prompt must be valid UTF-8")
+			return newUsageError([]string{"-p prompt must be valid UTF-8"}, "golem: -p prompt must be valid UTF-8")
 		}
 	}
 	// #352: the value was validated above, so this cannot fail; the error is
@@ -1464,6 +1499,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		case errors.As(warning, &cut):
 			mcpDetails = append(mcpDetails, mcpTruncationDetail(cut))
 		case f.promptSet:
+			//golem:pending-917 C §7.5 -p MCP startup warning (sweep E4)
 			_, _ = fmt.Fprintln(stderr, "warning: mcp: "+warning.Error())
 		case errors.As(warning, &blocked):
 		case errors.As(warning, &refusal):
@@ -1481,6 +1517,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// other fatal error may carry paths, so it stays generic.
 		var refusal *mcpclient.AdmissionError
 		if mcpErr != nil && errors.As(mcpErr, &refusal) {
+			//golem:pending-917 C §7.5 MCP startup refusal from approved fields
 			_, _ = fmt.Fprintln(stderr, "mcp: "+mcpErr.Error())
 		} else {
 			_, _ = fmt.Fprintln(stderr, "mcp: catalog admission failed")
@@ -1557,7 +1594,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		OpenAICompatURLOverride:         backendRes.baseURL,
 		FingerprintProfileStore:         profileStore,
 		EvidenceLog:                     evidenceLog, // nil when -no-cap-probe or open fully failed
-		CapabilityProbeProgress:         probeProgressPrinter(stderr),
+		CapabilityProbeProgress:         probeProgressPrinter(stderr, configuredKeys(cfg, netPlan.Routes)),
 		DestinationGate:                 gate,
 		ActiveProviders:                 netPlan.ActiveProviders,
 		// #424: -interceptors also refuses a non-loopback openai-compat
@@ -1601,7 +1638,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var backendDetails []string
 	view.backend, backendDetails = backendProblems(backendRes.issues, repairs())
 	if fc != nil {
-		fc.facts, fc.noColor, fc.verbose = repairs(), f.noColor, f.verbose
+		fc.facts, fc.noColor, fc.verbose, fc.headless = repairs(), f.noColor, f.verbose, !isREPLMode(f)
 	}
 	// The ONE post-admission preparation sequence (#376 M4): preflight,
 	// thinking, ceiling, budget, caller — shared with /model set so the two
@@ -2274,7 +2311,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// The REPL line reader accepts lines up to 1 MiB; keep the runtime's
 		// message bound in lockstep so a pasted log or diff is not rejected.
 		MaxMessageBytes: maxGoalBytes,
-		FailureMessage:  runFailureMessage,
+		FailureMessage:  runFailureMessage, //golem:machine-line the runtime's run.failed message (stream-json, golem.result.v1)
 		ModelOptions:    thinkOpts,
 		Summarizer:      summarizer,
 		// The CLI is the trusted host: -trace records include model reasoning.

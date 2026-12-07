@@ -256,7 +256,7 @@ Report defects with file references and explain their impact.
 Bare `/review-change` prints:
 
 ```text
-recipe: missing required input "target"
+recipe: the recipe's inputs did not match; run /recipes to see them
 usage: /review-change <target> [focus]
   target: Change or path to review (required)
   focus: Review emphasis (optional)

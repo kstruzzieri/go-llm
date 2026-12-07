@@ -112,7 +112,7 @@ func TestExposureLifecycle(t *testing.T) {
 		sess.session.store = canaryDeleteFailureStore{sess.session.store}
 		var out strings.Builder
 		dispatchSlash(t.Context(), &out, sess, "/clear")
-		if out.String() != "clear failed: delete failed\n" {
+		if out.String() != "clear failed: the session could not be cleared\n" {
 			t.Fatalf("/clear output = %q, want the delete failure", out.String())
 		}
 		wantExposure(t, sess, id, foreignExposure)

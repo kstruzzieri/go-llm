@@ -1013,7 +1013,7 @@ func TestRecordsTerminalGolden(t *testing.T) {
 
 func TestRecordsTerminalIntegrityErrors(t *testing.T) {
 	cause := errors.Join(errors.New("synthetic wrapped payload"), memory.ErrRecordIntegrity)
-	if got := recordTerminalError(cause); got != "record integrity verification failed" {
+	if got := describeFailure(cause).line("x"); got != "record integrity verification failed" {
 		t.Fatalf("wrapped integrity error leaked: %q", got)
 	}
 	ctx := context.Background()

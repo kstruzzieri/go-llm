@@ -794,7 +794,7 @@ func TestStrictGateEffect(t *testing.T) {
 		{"failed clear", foreignExposure, foreignNotice, func(t *testing.T, sess *replSession, record agent.Exposure) {
 			seedRecord(t, sess, record)
 			sess.session.store = canaryDeleteFailureStore{sess.session.store}
-			if got := slashOutput(t, sess, "/clear"); got != "clear failed: delete failed\n" {
+			if got := slashOutput(t, sess, "/clear"); got != "clear failed: the session could not be cleared\n" {
 				t.Fatalf("/clear = %q", got)
 			}
 			slashOutput(t, sess, "/auto-edits on")

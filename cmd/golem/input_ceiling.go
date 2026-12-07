@@ -92,7 +92,7 @@ func selectorParts(selectors []string) []textPart {
 		if i > 0 {
 			out = append(out, plain(", "))
 		}
-		out = append(out, field(s))
+		out = append(out, cappedNamePart(s))
 	}
 	return out
 }

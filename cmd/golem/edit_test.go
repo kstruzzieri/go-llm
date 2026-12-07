@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -116,11 +118,18 @@ func TestTTYGoalEditorRefusesADraftInsideTheWorkspace(t *testing.T) {
 	inside := filepath.Join(root, "data", "golem")
 	e, calls := newEditFixtureIn(t, inside, root, nil, nil, nil)
 
-	if _, err := e.Compose(context.Background(), "seed"); err == nil {
+	_, err := e.Compose(context.Background(), "seed")
+	if err == nil {
 		t.Fatal("Compose accepted a draft location inside the workspace")
 	}
 	if len(*calls) != 0 {
 		t.Fatal("the editor was launched before the location was validated")
+	}
+	// The line names the repair, never the resolved draft path; Error()
+	// keeps its text (#917).
+	want := "the editor draft would be written inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it"
+	if got := editFailureText(err); got != want || !strings.HasPrefix(err.Error(), "golem: edit dir: ") {
+		t.Errorf("line = %q (err %q), want %q", got, err, want)
 	}
 }
 
@@ -356,5 +365,96 @@ func TestEditCapabilityIsIndependentOfNoEditor(t *testing.T) {
 	e := &ttyGoalEditor{stdin: stdin, stdout: stdout, ops: ops}
 	if !e.Available() {
 		t.Fatal("/edit must stay available under -no-editor on real terminals")
+	}
+}
+
+// TestEditorExitHelper is not a test. Re-executed with GOLEM_EDITOR_EXIT set,
+// it exits with status 3, as a failed editor would.
+func TestEditorExitHelper(t *testing.T) {
+	if os.Getenv("GOLEM_EDITOR_EXIT") == "" {
+		return
+	}
+	os.Exit(3)
+}
+
+// TestEditNamesEditor: /edit names an editor that could not start by its
+// name, quoted once, and a failed editor by its exit status, never either
+// error's text (#917).
+func TestEditNamesEditor(t *testing.T) {
+	const name = "vi\u0301\u0302\u0303"
+	if quotedField(name) == fmt.Sprintf("%q", name) {
+		t.Fatal("the fixture must tell quotedField from Go quoting")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEditorExitHelper$")
+	cmd.Env = append(os.Environ(), "GOLEM_EDITOR_EXIT=1")
+	exitErr := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(exitErr, &exit) || exit.ExitCode() != 3 {
+		t.Fatalf("helper = %v, want exit status 3", exitErr)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"not started", &editorStartError{name: name, cause: &exec.Error{Name: hostileText, Err: exec.ErrNotFound}}, "edit failed: editor " + quotedField(name) + " could not be started\n"},
+		{"exit status", fmt.Errorf("%s: %w", hostileText, exitErr), "edit failed: the editor exited with status 3\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := &replSession{goalEditor: &fakeGoalEditor{available: true, err: tc.err}}
+			var out strings.Builder
+			if forced, exit := dispatchSlash(t.Context(), &out, sess, "/edit"); forced != "" || exit {
+				t.Fatalf("/edit returned forced=%q exit=%v", forced, exit)
+			}
+			assertNoHostile(t, out.String())
+			if out.String() != tc.want {
+				t.Errorf("/edit = %q, want %q", out.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestEditorAbsolutePathLaunchFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		create bool
+	}{
+		{"missing", false},
+		{"non-executable", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			editor := filepath.Join(t.TempDir(), "editor.exe")
+			if tc.create {
+				if err := os.WriteFile(editor, []byte("not an executable"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			in, out := tempDescriptors(t)
+			err := runEditorProcess(t.Context(), editor, nil, in, out, out)
+			if err == nil {
+				t.Fatal("editor unexpectedly started")
+			}
+			if want := "editor " + cappedQuotedField(editor) + " could not be started"; editFailureText(err) != want {
+				t.Errorf("line = %q, want %q", editFailureText(err), want)
+			}
+			cause := errors.Unwrap(err)
+			if cause == nil || err.Error() != cause.Error() {
+				t.Errorf("launch error %q must preserve its original error and text", err)
+			}
+		})
+	}
+}
+
+func TestEditorCanceledBeforeLaunch(t *testing.T) {
+	editor, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = runEditorProcess(ctx, editor, []string{"-test.run=^$"}, nil, nil, nil)
+	if err != context.Canceled || editFailureText(err) != "interrupted" {
+		t.Errorf("canceled launch = %v, line %q", err, editFailureText(err))
 	}
 }

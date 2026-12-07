@@ -516,9 +516,10 @@ func TestModelsJSONFailureFatalLineSafe(t *testing.T) {
 	if got, want := fatalLine(odd, repairFacts{}, consoleStyle{}), `golem: could not list provider "b\x1b\nc"'s models for the -json inventory: the model listing could not be determined`+"\n"; got != want {
 		t.Errorf("fatal line = %q, want %q", got, want)
 	}
-	// A listing the gate denied keeps the denial's escaped one-line form.
-	denied := &modelsInventoryError{provider: "b", err: &provider.DestinationDeniedError{Provider: "b\x1b", Purpose: "model_refresh"}}
-	if got, want := fatalLine(denied, repairFacts{}, consoleStyle{}), golemLine(escapedFailureLine(denied))+"\n"; got != want {
+	// A listing the gate denied names the listing and the denial's facts, each
+	// cleaned once.
+	denied := &modelsInventoryError{provider: "b\x1b", err: &provider.DestinationDeniedError{Provider: "b\x1b", Purpose: "model_refresh"}}
+	if got, want := fatalLine(denied, repairFacts{}, consoleStyle{}), `golem: could not list provider "b\x1b"'s models for the -json inventory: destination provider b\x1b not admitted for model_refresh`+"\n"; got != want {
 		t.Errorf("denied listing line = %q, want the denial's %q", got, want)
 	}
 }
@@ -588,8 +589,8 @@ func TestRedirectOnFirstListingFatalLineSafe(t *testing.T) {
 // TestRedirectRefusalWritersFixedSentence: every human writer that renders a
 // destination denial (main's final line, a refused /model set or recipe hint)
 // prints the fixed sentence for a refused redirect, whose error text holds
-// the server's Location, and keeps the escaped text of golem's own typed
-// denial. The error itself is not touched (#857 X1).
+// the server's Location, and names the facts of golem's own typed denial.
+// The error itself is not touched (#857 X1).
 func TestRedirectRefusalWritersFixedSentence(t *testing.T) {
 	const marker = "LOCATION-MARKER-X1"
 	redirect := fmt.Errorf("bootstrap providers: %w", &url.Error{Op: "Get", URL: "http://x/" + marker,
@@ -600,7 +601,7 @@ func TestRedirectRefusalWritersFixedSentence(t *testing.T) {
 		want, lead string
 	}{
 		{redirect, redirectRefusedText, ""},
-		{typed, escapedFailureLine(typed), ""},
+		{typed, "destination provider b not admitted for model_refresh", ""},
 	} {
 		if got, want := fatalLine(tc.err, repairFacts{}, consoleStyle{}), "golem: "+tc.want+"\n"; got != want {
 			t.Errorf("fatalLine(%q) = %q, want %q", tc.err, got, want)

@@ -454,7 +454,8 @@ func TestRecipeModelRestorationFailureStopsREPL(t *testing.T) {
 				}}
 				src := newCountingSource(sess, "/review "+goal+"\nnext goal\n")
 				err := runREPL(t.Context(), src, out, nil, sess)
-				if !errors.Is(err, errModelRestoreFailed) || !errors.Is(err, golemruntime.ErrClosed) {
+				var restore *modelRestoreError
+				if !errors.Is(err, errModelRestoreFailed) || !errors.Is(err, golemruntime.ErrClosed) || !errors.As(err, &restore) {
 					t.Fatalf("restore causes missing: %v; output %s", err, out.String())
 				}
 				if src.goalReads.Load() != 1 {
@@ -707,7 +708,7 @@ func TestRecipeModelPreRunFailuresRestore(t *testing.T) {
 					t.Fatalf("journal cause %v", err)
 				}
 				if mode == "persistence" {
-					if err != nil || !strings.Contains(out.String(), "warning: session not saved:") {
+					if err != nil || !strings.Contains(out.String(), "warning: the session could not be saved") {
 						t.Fatalf("persistence outcome %v %s", err, out.String())
 					}
 				} else if err == nil {
@@ -1090,8 +1091,9 @@ func TestRecipeRefusedGrantLineAfterDiagnostic(t *testing.T) {
 }
 
 // TestRecipeConsentNotShownKeepsSentinel: a hint whose consent section could
-// not be shown keeps both sentinels, ends the REPL, and prints today's line
-// escaped: the tab in the closed writer's name prints as \t.
+// not be shown keeps both sentinels, ends the REPL, and prints that the hint
+// was refused, the denial and the consent sentence, at the REPL and on main's
+// line, never the write error naming the closed writer.
 func TestRecipeConsentNotShownKeepsSentinel(t *testing.T) {
 	fx := newModelSwitchFixture(t, remoteModelURL)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
@@ -1109,8 +1111,13 @@ func TestRecipeConsentNotShownKeepsSentinel(t *testing.T) {
 		if !errors.Is(err, errConsentNotShown) || !errors.Is(err, errRecipeHintRefused) {
 			t.Fatalf("err = %v, want both errConsentNotShown and errRecipeHintRefused", err)
 		}
-		if want := "recipes: " + strings.ReplaceAll(err.Error(), "\t", `\t`) + "\n"; !strings.Contains(out.String(), want) {
-			t.Errorf("output =\n%q\nwant today's line, escaped\n%q", out.String(), want)
+		line := "recipe model hint refused: destination cloud/" + remoteModelURL + " not admitted for agent; the question could not be shown, so no answer was accepted"
+		if want := "recipes: " + line + "\n"; out.String() != want {
+			t.Errorf("output =\n%q\nwant\n%q", out.String(), want)
+		}
+		var buf strings.Builder
+		if code := finishCLI(err, fatalContext{}, &buf); code != 1 || buf.String() != "golem: "+line+"\n" {
+			t.Errorf("main's line = (%d, %q), want (1, %q)", code, buf.String(), "golem: "+line+"\n")
 		}
 		if fx.primary.chats.Load() != 0 || fx.alt.chats.Load() != 0 {
 			t.Error("a goal ran")

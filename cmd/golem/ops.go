@@ -92,16 +92,22 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 // golem ops never echoes configuration text.
 func opsLoadError(prefix string, err error) error {
 	if d, ok := config.DiagnosticOf(err); ok {
-		msg := string(d.Code)
-		if d.Subject != "" { // already control-free and bounded by config
-			msg += " " + d.Subject
-		}
-		if d.Code == config.CodeKeyReferenceRefused {
-			msg += "; " + keyRefusalRemedy
-		}
-		return fmt.Errorf("%s: models.json not loaded: %s", prefix, msg)
+		return fmt.Errorf("%s: models.json not loaded: %s", prefix, configDiagnosticText(d))
 	}
 	return fmt.Errorf("%s: models.json not loaded", prefix)
+}
+
+// configDiagnosticText is a config diagnostic's bounded words: its code, its
+// subject, and golem's remedy for a refused key reference.
+func configDiagnosticText(d config.Diagnostic) string {
+	msg := string(d.Code)
+	if d.Subject != "" { // already control-free and bounded by config
+		msg += " " + d.Subject
+	}
+	if d.Code == config.CodeKeyReferenceRefused {
+		msg += "; " + keyRefusalRemedy
+	}
+	return msg
 }
 
 // terminalFd returns w's descriptor when w is a terminal.

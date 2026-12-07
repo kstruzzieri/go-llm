@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +23,6 @@ import (
 	"github.com/kstruzzieri/go-llm/conversation"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
-	"github.com/kstruzzieri/go-llm/internal/promptfence"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -328,15 +328,9 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 		// ends the session.
 		if sess.destAdmission != nil {
 			if err := sess.destAdmission.ensure(ctx); err != nil {
-				var denied *provider.DestinationDeniedError
-				switch {
-				case errors.Is(err, errConsentNotShown):
-					_, _ = fmt.Fprintf(out, "destination admission: %s\n", escapedFailureLine(err))
+				_, _ = fmt.Fprintln(out, turnAdmissionLine.failureText(err))
+				if errors.Is(err, errConsentNotShown) {
 					return err
-				case errors.As(err, &denied):
-					_, _ = fmt.Fprintf(out, "destination admission: %s\n", escapedFailureLine(err))
-				default:
-					_, _ = fmt.Fprintf(out, "destination admission: %v\n", err)
 				}
 				_, _ = fmt.Fprintln(out, "The goal does not run; the REPL continues.")
 				continue
@@ -390,7 +384,7 @@ func runOneShot(ctx context.Context, stdout, stderr io.Writer, interrupts <-chan
 		// remain intact, and Runtime cancellation keeps its precedence.
 		rec := sess.machine.buildResult(res, runErr)
 		if werr := writeJSONLine(stdout, rec); werr != nil {
-			_, _ = fmt.Fprintf(stderr, "golem: machine output incomplete: %v\n", werr)
+			_, _ = fmt.Fprintln(stderr, turnMachineOutputLine.failureText(werr))
 			return errOneShotFailed
 		}
 		if runErr != nil || rec.Status != "completed" {
@@ -448,9 +442,153 @@ func (sess *replSession) sandboxNoticeContext(ctx context.Context) context.Conte
 		return ctx
 	}
 	return tools.WithSandboxNotice(ctx, func(note string) {
-		notify("note: " + promptfence.FlattenLine(sanitizeApprovalPreview(note)))
+		notify("note: " + sandboxNoteText(note))
 	})
 }
+
+// sandboxNoteText is the operator's copy of a post-run sandbox note (#917
+// K9): the tools package's own words and the workspace names its credential
+// screen let through, which the repair needs. A note that may carry a
+// credential has its quoted names withheld (screenQuotedNames); the rest is
+// cleaned once, and a span that looks like a credential, in the original
+// spelling or the cleaned one, is redacted, so a name the command chose
+// cannot carry a secret to the terminal. The model's copy is untouched.
+func sandboxNoteText(note string) string { return screenedField(screenQuotedNames(note)) }
+
+// screenQuotedNames withholds every Go-quoted name in a note that may carry a
+// credential. The tools package quotes a name holding whitespace, a quote, a
+// backslash or a non-graphic rune, so a tab or escape before a token arrives
+// as a backslash sequence whose letter joins the token and hides it from a
+// scan of the note's bytes (#917 K9). The note is suspect when a scan finds
+// anything in the whole note as it arrived or as displayField shows it, in a
+// quoted name's spelling, or in the name read back; a finding can run across
+// an escape or from one name into the next, so no part of a quoted name is
+// kept then. A suspect note's names each become one placeholder; a note with
+// no finding keeps its bytes, and screenedField then redacts nothing. A held
+// name keeps golem's suffix after its placeholder when the note's structure
+// proves it golem's: the name before it, read back, plus the suffix is this
+// name (renameAside's to = name + suffix). It is the operator's only handle
+// for finding what was set aside. A name cut short has no closing quote: it
+// reads to the end of the note, and its cut marker and the note after it are
+// kept, with no suffix. Bare names hold no escape, so screenedField's two
+// scans see them whole.
+func screenQuotedNames(note string) string {
+	type quoted struct {
+		start, end int    // the span, opening quote through closing quote
+		spelling   string // the bytes between the quotes
+		value      string // the name read back
+		closed     bool
+	}
+	var names []quoted
+	shown := displayField(note)
+	suspect := indexDiagnostic(note) != note || indexDiagnostic(shown) != shown
+	for i := 0; ; {
+		j := strings.IndexByte(note[i:], '"')
+		if j < 0 {
+			break
+		}
+		q := quoted{start: i + j}
+		value, n, closed := readQuoted(note[q.start+1:])
+		q.end, q.value, q.closed = q.start+1+n, value, closed
+		q.spelling = strings.TrimSuffix(note[q.start+1:q.end], `"`)
+		if !closed {
+			q.spelling = note[q.start+1 : q.end]
+		}
+		suspect = suspect || indexDiagnostic(q.spelling) != q.spelling || indexDiagnostic(value) != value
+		names = append(names, q)
+		i = q.end
+	}
+	if !suspect {
+		return note
+	}
+	var b strings.Builder
+	last := 0
+	for i, q := range names {
+		b.WriteString(note[last:q.start])
+		b.WriteString(`"` + withheldName)
+		if q.closed {
+			if suffix := heldSuffix.FindString(q.value); suffix != "" && i > 0 && names[i-1].closed && names[i-1].value+suffix == q.value {
+				b.WriteString(suffix)
+			}
+			b.WriteByte('"')
+		} else if k := strings.LastIndex(q.spelling, sandboxNoteCut); k >= 0 {
+			// The note after the last cut marker is the tools package's own
+			// words: no closing quote came after it.
+			b.WriteString(q.spelling[k:])
+		}
+		last = q.end
+	}
+	b.WriteString(note[last:])
+	return b.String()
+}
+
+// withheldName stands for a quoted name in a note that may carry a
+// credential; sandboxNoteCut is the tools package's mark on a name it cut.
+const (
+	withheldName   = "[REDACTED_SECRET]"
+	sandboxNoteCut = "…[cut]"
+)
+
+// heldSuffix is what the tools package's renameAside appends to a name it
+// sets aside: ".golem-held-", the run's 8 lowercase hex digits, and from the
+// second of its 100 tries a collision number, 2 to 100.
+var heldSuffix = regexp.MustCompile(`\.golem-held-[0-9a-f]{8}(-([2-9]|[1-9][0-9]|100))?$`)
+
+// readQuoted reads a Go-quoted string's body from s through its closing
+// quote, or to the end of s: n is the bytes read, closed whether a quote ended
+// it. A backslash sequence that does not decode (a cut can split one) reads as
+// a space in value, so its letters cannot join a token beside it; only an
+// ASCII byte after the backslash is skipped with it, so a lone backslash
+// before a multi-byte rune (a cut before "…[cut]") leaves that rune whole.
+func readQuoted(s string) (value string, n int, closed bool) {
+	var b []byte
+	rest := s
+	for rest != "" {
+		if rest[0] == '"' {
+			return string(b), len(s) - len(rest) + 1, true
+		}
+		r, multibyte, tail, err := strconv.UnquoteChar(rest, '"')
+		switch {
+		case err != nil:
+			b, tail = append(b, ' '), rest[1:]
+			if rest[0] == '\\' && len(rest) > 1 && rest[1] < utf8.RuneSelf {
+				tail = rest[2:]
+			}
+		case r < utf8.RuneSelf || !multibyte:
+			b = append(b, byte(r))
+		default:
+			b = utf8.AppendRune(b, r)
+		}
+		rest = tail
+	}
+	return string(b), len(s), false
+}
+
+// turnLine is one of the lines a turn prints for a failure (#917): golem's
+// lead, then the failure view, or fallback, which names what failed there,
+// when golem can name nothing.
+type turnLine struct{ lead, fallback string }
+
+// failureText is l's line for err, without a newline.
+func (l turnLine) failureText(err error) string {
+	return l.lead + describeFailure(err).line(l.fallback)
+}
+
+// A turn's failure lines, roughly in the order a turn can print them.
+var (
+	turnAdmissionLine       = turnLine{"destination admission: ", "the model server destinations could not be checked"}
+	turnCheckpointBeginLine = turnLine{"checkpoint: ", "the checkpoint journal stopped after a failure, so the goal did not run"}
+	turnRenderFlushLine     = turnLine{"warning: render flush incomplete: ", "the last output could not be written"}
+	turnTelemetryOffLine    = turnLine{"warning: telemetry disabled: ", "the telemetry file could not be opened"}
+	turnSnapshotKeyLine     = turnLine{"warning: snapshot key not carried forward: ", "the runtime could not take the new key"}
+	turnCheckpointSealLine  = turnLine{"checkpoint: ", "this turn's checkpoint could not be sealed"}
+	turnTelemetryWriteLine  = turnLine{"warning: telemetry write incomplete: ", "the telemetry file could not be written"}
+	turnTraceLine           = turnLine{"warning: trace not written: ", "the trace file could not be written"}
+	turnErrorLine           = turnLine{"error: ", runFailedText}
+	turnSessionNotSavedLine = turnLine{"warning: ", "the session could not be saved"}
+	turnSessionRefreshLine  = turnLine{"warning: session state not refreshed: ", "the saved session could not be reloaded"}
+	turnMachineOutputLine   = turnLine{"golem: machine output incomplete: ", "the result record could not be written"}
+)
 
 // runOnce runs a single agent turn, rendering all progress and errors to out.
 // It returns the run result so runOneShot can extract the final answer; the
@@ -463,7 +601,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 	defer cancel()
 	if err := refreshProjectContext(runCtx, out, sess); err != nil {
-		_, _ = fmt.Fprintln(out, gitContextText(err.Error()))
+		_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
 		return agent.Result{}, err
 	}
 
@@ -514,7 +652,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		if restore != nil {
 			defer func() {
 				if restoreErr := restore(context.WithoutCancel(runCtx)); restoreErr != nil {
-					retErr = errors.Join(retErr, errModelRestoreFailed, restoreErr)
+					retErr = errors.Join(retErr, &modelRestoreError{cause: restoreErr})
 				}
 			}()
 		}
@@ -530,9 +668,9 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 			if canaryAborted(jerr) {
 				sess.canary.burn()
 			}
-			writeRunLine("checkpoint: %s", runFailureMessage("", jerr))
+			writeRunLine("%s", turnCheckpointBeginLine.failureText(jerr))
 			if ferr := rend.finish(); ferr != nil {
-				writeRunLine("warning: render flush incomplete: %v", ferr)
+				writeRunLine("%s", turnRenderFlushLine.failureText(ferr))
 			}
 			return agent.Result{}, jerr
 		}
@@ -548,7 +686,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		startedAt = sess.obs.clock()
 		var serr error
 		if sink, serr = sess.obs.startSink(runID, startedAt); serr != nil {
-			writeRunLine("warning: telemetry disabled: %v", serr)
+			writeRunLine("%s", turnTelemetryOffLine.failureText(serr))
 		}
 		if sink != nil {
 			defer func() { _ = sink.Close() }()
@@ -628,7 +766,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// On every path: a rotated snapshot key already reached the wire, and the
 	// next goal must not frame the snapshot under the exposed key again.
 	if err := adoptSnapshotKey(sess, res.SystemKeys); err != nil {
-		writeRunLine("warning: snapshot key not carried forward: %v", err)
+		writeRunLine("%s", turnSnapshotKeyLine.failureText(err))
 	}
 	// An interrupted approval surfaces as context.Canceled from inside the run
 	// and races the interrupt watcher's cancel(). Synchronize the derived
@@ -659,7 +797,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	if sealErr != nil {
 		runErr = errors.Join(runErr, sealErr)
 		if !sensitiveBlock && !canaryBlock {
-			writeRunLine("checkpoint: %v", sealErr)
+			writeRunLine("%s", turnCheckpointSealLine.failureText(sealErr))
 		}
 	}
 	// One goal is all a staged advisory buys, and only a turn that survives the
@@ -692,7 +830,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// stream; the run itself completed. Demoting it to a warning keeps a good
 	// one-shot answer printable and records telemetry as the success it was.
 	if ferr := rend.finish(); ferr != nil && runErr == nil {
-		writeRunLine("warning: render flush incomplete: %v", ferr)
+		writeRunLine("%s", turnRenderFlushLine.failureText(ferr))
 	}
 
 	// The agent run's outcome is SNAPSHOTTED here, before grounding, because
@@ -718,7 +856,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		// BEFORE grounding runs or the span absorbs the verifier's wall time.
 		if sink != nil {
 			if ferr := sink.Finish(res, status); ferr != nil {
-				writeRunLine("warning: telemetry write incomplete: %v", ferr)
+				writeRunLine("%s", turnTelemetryWriteLine.failureText(ferr))
 			}
 		}
 	}
@@ -775,7 +913,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		}
 		startedStr := startedAt.UTC().Format(time.RFC3339Nano)
 		if terr := sess.obs.writeTrace(runID, startedStr, endedStr, meta, res, status, partial, runErr, groundingRaw); terr != nil {
-			writeRunLine("warning: trace not written: %v", terr)
+			writeRunLine("%s", turnTraceLine.failureText(terr))
 		}
 	}
 
@@ -784,17 +922,17 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 			writeRunLine("canceled")
 			return res, runErr
 		}
-		writeRunLine("error: %s", runFailureMessage("", runErr))
+		writeRunLine("%s", turnErrorLine.failureText(runErr))
 		return res, runErr
 	}
 	if m := lastRoutedModel(res); m != "" {
 		sess.lastModel = m
 	}
 	if sessionSaveErr != nil {
-		writeRunLine("warning: session not saved: %v", sessionSaveErr)
+		writeRunLine("%s", turnSessionNotSavedLine.failureText(sessionSaveErr))
 	} else if sess.session != nil && res.Answer != "" {
 		if _, err := sess.session.switchTo(ctx, sess.session.id); err != nil {
-			writeRunLine("warning: session state not refreshed: %v", err)
+			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
 	rend.finalFooter(res, runDuration)
@@ -858,7 +996,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
-			_, _ = fmt.Fprintf(out, "clear failed: %v\n", err)
+			_, _ = fmt.Fprintln(out, "clear failed: "+describeFailure(err).line("the session could not be cleared"))
 		} else {
 			sess.pressure = nil
 			_, _ = fmt.Fprintln(out, "session cleared")
@@ -879,7 +1017,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			candidate := *sess.session
 			candidate.renew()
 			if err := sess.renewCanary(); err != nil {
-				_, _ = fmt.Fprintf(out, "new failed: %v\n", err)
+				_, _ = fmt.Fprintln(out, "new failed: "+describeFailure(err).line("a new session could not be started"))
 			} else {
 				*sess.session = candidate
 				sess.pressure = nil
@@ -890,7 +1028,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := printSessions(ctx, out, sess.session); err != nil {
-			_, _ = fmt.Fprintf(out, "sessions failed: %v\n", err)
+			_, _ = fmt.Fprintln(out, "sessions failed: "+describeFailure(err).line("the saved sessions could not be listed"))
 		}
 	case "/search-sessions":
 		if sess.session == nil {
@@ -898,7 +1036,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		} else if q := strings.TrimSpace(strings.TrimPrefix(line, cmd)); q == "" {
 			_, _ = fmt.Fprintln(out, "usage: /search-sessions <query>")
 		} else if err := printSessionSearch(ctx, out, sess.session, q); err != nil {
-			_, _ = fmt.Fprintf(out, "session search failed: %v\n", err)
+			_, _ = fmt.Fprintln(out, "session search failed: "+describeFailure(err).line("the saved sessions could not be searched"))
 		}
 	case "/resume":
 		if sess.session == nil {
@@ -906,9 +1044,20 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		} else if len(fields) != 2 {
 			_, _ = fmt.Fprintln(out, "usage: /resume <session-id>")
 		} else if id, err := resolveSessionID(sessionIDOpts{explicit: fields[1]}); err != nil {
-			_, _ = fmt.Fprintln(out, err)
-		} else if info, err := sess.resumeSession(ctx, id); err != nil {
-			_, _ = fmt.Fprintf(out, "resume failed: %v\n", err)
+			// Built from the id as typed, as startup's -session problem is:
+			// an explicit id is refused only for its characters.
+			_, _ = fmt.Fprintln(out, "resume failed: "+cappedQuotedField(fields[1])+" is not a valid session id; use a printed golem:, workspace:, or user: id, or a bare name using A-Z a-z 0-9 . _ -")
+		} else if info, loaded, err := sess.resumeSession(ctx, id); err != nil {
+			// A session that loaded but whose canary could not be renewed
+			// was not resumed; the active session is unchanged either way.
+			// That phase leads, so a recognized cause (a closed runtime)
+			// cannot read as a failed load. A load failure is the view's
+			// own sentence ("no saved session matches").
+			line := describeFailure(err).line("the session could not be loaded")
+			if loaded {
+				line = phaseFailureText(err, "the session could not be resumed")
+			}
+			_, _ = fmt.Fprintln(out, "resume failed: "+line)
 		} else {
 			// Success only (#341 D8): a failed /resume leaves the active
 			// session — and therefore its grants — untouched.
@@ -1051,7 +1200,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		case errors.Is(err, errEditTooLarge):
 			_, _ = fmt.Fprintln(out, goalLimitWarning)
 		case err != nil:
-			_, _ = fmt.Fprintf(out, "edit failed: %v\n", err)
+			_, _ = fmt.Fprintln(out, "edit failed: "+editFailureText(err))
 		default:
 			// Non-empty text is the forced goal; empty aborts to the prompt.
 			return strings.TrimSpace(text), false
@@ -1077,8 +1226,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 
 // handleJobs implements /jobs (#346): pull-based visibility over the session's
 // background jobs plus a user-direct stop. The stop is user-initiated, so it
-// never routes through the model-call approver; the manager's frozen error
-// classes (unknown handle) render as-is. Context expiry mirrors the model
+// never routes through the model-call approver; a failed stop names the
+// handle typed, never the manager's text (#917). Context expiry mirrors the model
 // path (stop_command): the kill is already issued, so it reports the stop as
 // requested rather than printing a raw context error.
 func handleJobs(ctx context.Context, out io.Writer, sess *replSession, fields []string) {
@@ -1103,13 +1252,15 @@ func handleJobs(ctx context.Context, out io.Writer, sess *replSession, fields []
 		stopCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		st, err := sess.bgManager.Stop(stopCtx, fields[2])
-		renderJobStopResult(out, st, err)
+		renderJobStopResult(out, fields[2], st, err)
 	default:
 		_, _ = fmt.Fprintln(out, "usage: /jobs [stop <handle>]")
 	}
 }
 
-func renderJobStopResult(out io.Writer, st tools.JobStatus, err error) {
+// renderJobStopResult reports /jobs stop for the handle the user typed. A
+// failure names that handle, quoted once, never the manager's text.
+func renderJobStopResult(out io.Writer, handle string, st tools.JobStatus, err error) {
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			// Early return by contract: the kill is already issued; the manager
@@ -1117,7 +1268,7 @@ func renderJobStopResult(out io.Writer, st tools.JobStatus, err error) {
 			_, _ = fmt.Fprintf(out, "stop requested for %s; still reaping\n", st.Handle)
 			return
 		}
-		_, _ = fmt.Fprintln(out, err)
+		_, _ = fmt.Fprintln(out, "stop failed: "+describeFailure(err).line("job "+cappedQuotedField(handle)+" could not be stopped; /jobs lists the handles"))
 		return
 	}
 	switch {

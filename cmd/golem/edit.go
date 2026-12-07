@@ -8,7 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 )
 
 // goalEditor composes a goal in an external editor. It is a capability seam
@@ -37,12 +40,17 @@ type ttyGoalEditor struct {
 	stdin, stdout, stderr *os.File
 	getenv                func(string) string
 	ops                   termOps
-	// run is injected so tests never spawn a process.
+	// run can be replaced by a test editor.
 	run func(ctx context.Context, name string, args []string,
 		in, out, errw *os.File) error
 	dataDir string // parent for the per-edit directory, created 0700
 	root    string // workspace root the draft must stay outside of
 }
+
+// editDraftInsideText is /edit's refusal of a draft folder that resolves
+// inside the workspace, with the data-folder repair startup names.
+const editDraftInsideText = "the editor draft would be written inside this workspace; " +
+	"set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it"
 
 // errEditNotRegular rejects a draft that is no longer a regular file when it is
 // read back. The editor ran in between, so the name is not trusted afterwards.
@@ -145,6 +153,16 @@ func resolveEditor(getenv func(string) string) (string, []string) {
 	return defaultEditorCommand, nil
 }
 
+// editorStartError records the configured command when the editor fails to
+// start. Its original error remains available to callers.
+type editorStartError struct {
+	name  string
+	cause error
+}
+
+func (e *editorStartError) Error() string { return e.cause.Error() }
+func (e *editorStartError) Unwrap() error { return e.cause }
+
 // runEditorProcess is the production runner: the editor inherits the real
 // descriptors so it owns the terminal for its lifetime.
 func runEditorProcess(ctx context.Context, name string, args []string,
@@ -152,5 +170,32 @@ func runEditorProcess(ctx context.Context, name string, args []string,
 
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, errw
-	return cmd.Run()
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, ctx.Err()) {
+			return err
+		}
+		return &editorStartError{name: name, cause: err}
+	}
+	return cmd.Wait()
+}
+
+// editFailureText is /edit's failure clause (#917): an editor that could not
+// start by its name, quoted once; one that failed by its exit status; a draft
+// folder inside the workspace by its repair, never the resolved path; anything
+// else through the failure view. Neither error's text: an editor's name in
+// exec's text is %q-quoted, and its failure text is the subprocess's.
+func editFailureText(err error) string {
+	if errors.Is(err, pathguard.ErrInsideRoot) {
+		return editDraftInsideText
+	}
+	if notStarted := (*editorStartError)(nil); errors.As(err, &notStarted) {
+		return "editor " + cappedQuotedField(notStarted.name) + " could not be started"
+	}
+	if exited := (*exec.ExitError)(nil); errors.As(err, &exited) {
+		if code := exited.ExitCode(); code >= 0 {
+			return "the editor exited with status " + strconv.Itoa(code)
+		}
+		return "the editor did not exit normally"
+	}
+	return describeFailure(err).line("the goal could not be composed in the editor")
 }

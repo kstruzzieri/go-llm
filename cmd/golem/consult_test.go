@@ -655,7 +655,7 @@ func TestConsultAdvisoryClearedWhenAnUnpersistedAnswerIsDemoted(t *testing.T) {
 	}
 	res, err := runOnce(context.Background(), &out, nil, sess, "goal", nil)
 	if err != nil || res.Answer != "completed answer" ||
-		!strings.Contains(out.String(), "warning: session not saved:") {
+		!strings.Contains(out.String(), "warning: the session could not be saved") {
 		t.Fatalf("want a demoted-to-success answered turn, got %+v / %v:\n%s", res, err, out.String())
 	}
 	if sess.advisory != nil {

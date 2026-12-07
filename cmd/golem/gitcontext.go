@@ -636,6 +636,26 @@ func loadGitContext(ctx context.Context, gitPath, root string) (snap gitContextS
 	return gitContextSnapshot{Block: block, PayloadBytes: payload, State: st}, nil
 }
 
+// contextNotInstalledText is a refresh's failed publish: the runtime did not
+// take the new prompt inputs.
+const contextNotInstalledText = "the refreshed context could not be installed"
+
+// gitRefreshFailure is /git-context refresh's line for a failed load: the
+// startup problem's cause words ("interrupted" for a cancelled load, never
+// git's own text), then whether previous, the snapshot the session keeps,
+// still gives the prompt git context (#917).
+func gitRefreshFailure(err error, previous gitContextSnapshot) string {
+	cause := "interrupted"
+	if !errors.Is(err, context.Canceled) {
+		cause = strings.TrimPrefix(partsText(gitContextProblem(err).headline), "git context is off: ")
+	}
+	state := "the previous snapshot is kept"
+	if previous.Block == "" {
+		state = "git context is off"
+	}
+	return "git context refresh failed: " + cause + "; " + state
+}
+
 // handleGitContext refreshes Git and project evidence, then publishes both atomically.
 func handleGitContext(ctx context.Context, out io.Writer, sess *replSession, fields []string) {
 	if len(fields) != 2 || fields[1] != "refresh" {
@@ -648,18 +668,18 @@ func handleGitContext(ctx context.Context, out io.Writer, sess *replSession, fie
 	}
 	projectErr := observeProjectContext(ctx, out, sess)
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintln(out, gitContextText(err.Error()))
+		_, _ = fmt.Fprintln(out, describeFailure(err).line("interrupted"))
 		return
 	}
 	snap, err := loadGitContext(ctx, "git", sess.root)
 	if err != nil {
-		_, _ = fmt.Fprintln(out, "git context refresh failed: "+gitContextText(err.Error()))
+		_, _ = fmt.Fprintln(out, gitRefreshFailure(err, sess.gitSnapshot))
 		snap = sess.gitSnapshot
 	}
 	trusted := sess.projectContext != nil && sess.projectContext.trusted(sess.grants)
 	before := sess.baseSystem
 	if pubErr := publishProjectContext(sess, snap, trusted); pubErr != nil {
-		_, _ = fmt.Fprintln(out, "git context refresh failed: "+gitContextText(pubErr.Error()))
+		_, _ = fmt.Fprintln(out, "git context refresh failed: "+contextNotInstalledText)
 		return
 	}
 	if err != nil || projectErr != nil {

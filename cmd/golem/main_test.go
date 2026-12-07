@@ -2578,8 +2578,8 @@ func TestFatalDispatchSingleEntry(t *testing.T) {
 		"   local/dispatch-model is not declared with chat, stream and tool_call\n" +
 		"   Golem does not start.\n" +
 		"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for local/dispatch-model in"
-	if !strings.HasPrefix(part, want) || flat(part[len(want):]) != flat(cfg+", then restart golem (see docs/golem.md, Capability checks)") {
-		t.Errorf("fatal rendering =\n%s\nwant\n%s %s, then restart golem ...", part, want, cfg)
+	if !strings.HasPrefix(part, want) || flat(part[len(want):]) != flat(cfg+", then run again (see docs/golem.md, Capability checks)") {
+		t.Errorf("fatal rendering =\n%s\nwant\n%s %s, then run again ...", part, want, cfg)
 	}
 }
 
@@ -2645,7 +2645,7 @@ func TestFatalSummaryNotRepeated(t *testing.T) {
 	const want = "golem: model recommendation could not list any models\n" +
 		"   Golem does not start.\n" +
 		"   Fix: check that p is running at http://127.0.0.1:1, or fix its base_url in ~/proj/models.json\n"
-	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}, false); got != want {
+	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}, false, false); got != want {
 		t.Errorf("rendered =\n%q\nwant\n%q", got, want)
 	}
 }
@@ -2927,7 +2927,7 @@ func TestFatalLineOneGolemPrefix(t *testing.T) {
 	}
 }
 
-// fatalLine's escaped branches, a question that could not be shown and a
+// fatalLine's admission branches, a question that could not be shown and a
 // destination denial, also print one "golem: " when a caller wrapped the
 // error as "golem: ...".
 func TestFatalLineEscapedBranchesOneGolemPrefix(t *testing.T) {
@@ -2936,9 +2936,9 @@ func TestFatalLineEscapedBranchesOneGolemPrefix(t *testing.T) {
 		err  error
 		want string
 	}{
-		{fmt.Errorf("golem: /compact: %w", questionNotShown(errors.New("broken pipe"))),
-			"golem: /compact: the question could not be shown: broken pipe\n"},
-		{fmt.Errorf("golem: %w", denied), "golem: " + denied.Error() + "\n"},
+		{fmt.Errorf("golem: %w", &commandConsentError{command: "/compact", err: questionNotShown(errors.New("broken pipe"))}),
+			"golem: /compact: the question could not be shown, so no answer was accepted\n"},
+		{fmt.Errorf("golem: %w", denied), "golem: destination provider oc not admitted for agent\n"},
 	} {
 		if got := fatalLine(tc.err, repairFacts{}, consoleStyle{false, 80}); got != tc.want {
 			t.Errorf("fatalLine(%q) = %q, want %q", tc.err, got, tc.want)
