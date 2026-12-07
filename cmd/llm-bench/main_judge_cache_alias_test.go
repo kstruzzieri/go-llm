@@ -13,7 +13,12 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 )
 
+// judgeCacheCannotCheck is the reason the run gives when -report is set and
+// -judge-cache does not resolve (D13).
+const judgeCacheCannotCheck = "cannot check that -report will not overwrite -judge-cache"
+
 func TestMainRejectsReportJudgeCacheURIAlias(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, fixture := range []string{"existing", "future", "future-ro", "future-rw", "relative", "fragment", "hardlink", "symlink-dotdot"} {
 		t.Run(fixture, func(t *testing.T) {
 			if fixture == "symlink-dotdot" && runtime.GOOS == "windows" {
@@ -45,9 +50,14 @@ func TestMainRejectsReportJudgeCacheURIAlias(t *testing.T) {
 					t.Skipf("hardlinks unsupported: %v", err)
 				}
 			}
-			u, err := sqlitedsn.FileURLPreservingPath(cache)
-			if err != nil {
-				t.Fatal(err)
+			// FileURL calls filepath.Abs, which would clean link/.. away and
+			// name a distinct cache, so symlink-dotdot spells its URI by hand.
+			u := &url.URL{Scheme: "file", Path: cache}
+			if fixture != "symlink-dotdot" {
+				var err error
+				if u, err = sqlitedsn.FileURL(cache); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if fixture == "relative" {
 				u.Path, u.Opaque = "", url.PathEscape(filepath.Base(cache))
@@ -66,7 +76,13 @@ func TestMainRejectsReportJudgeCacheURIAlias(t *testing.T) {
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "LLM_BENCH_TEST_MAIN=1")
 			out, err := cmd.CombinedOutput()
-			if err == nil || !strings.Contains(string(out), "-judge-cache") || !strings.Contains(string(out), "same file") && !strings.Contains(string(out), "must differ") {
+			if fixture == "future-ro" || fixture == "future-rw" {
+				// A missing mode=ro/rw target does not resolve (D13): the
+				// run cannot check it, so it stops.
+				if err == nil || !strings.Contains(string(out), judgeCacheCannotCheck) || !strings.Contains(string(out), "-judge-cache ''") {
+					t.Fatalf("report run with an unresolvable cache did not stop with the cannot-check reason: %v\n%s", err, out)
+				}
+			} else if err == nil || !strings.Contains(string(out), "-judge-cache") || !strings.Contains(string(out), "same file") && !strings.Contains(string(out), "must differ") {
 				t.Fatalf("report/cache alias was not refused before loading traces: %v\n%s", err, out)
 			}
 			if strings.HasPrefix(fixture, "future") {
@@ -83,12 +99,17 @@ func TestMainRejectsReportJudgeCacheURIAlias(t *testing.T) {
 	}
 }
 
-func TestMainAllowsDistinctReportWithMissingJudgeCacheReadModes(t *testing.T) {
+// TestMainStopsReportRunWithMissingJudgeCacheReadModes: a missing mode=ro or
+// mode=rw cache does not resolve, so even beside a distinct -report the run
+// cannot check what the cache would open, and stops before loading traces
+// (D13). Nothing is created.
+func TestMainStopsReportRunWithMissingJudgeCacheReadModes(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, mode := range []string{"ro", "rw"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			cache := filepath.Join(dir, "missing", "cache.db")
-			u, err := sqlitedsn.FileURLPreservingPath(cache)
+			u, err := sqlitedsn.FileURL(cache)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,11 +121,12 @@ func TestMainAllowsDistinctReportWithMissingJudgeCacheReadModes(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-traces", trace, "-models", "m", "-judge-cache", u.String(), "-report", filepath.Join(dir, "report.json"))
 			cmd.Env = append(os.Environ(), "LLM_BENCH_TEST_MAIN=1")
 			out, err := cmd.CombinedOutput()
-			if err == nil || !strings.Contains(string(out), "load traces:") {
-				t.Fatalf("distinct report should pass alias checks and reach trace loading: %v\n%s", err, out)
+			if err == nil || !strings.Contains(string(out), judgeCacheCannotCheck) || !strings.Contains(string(out), "-judge-cache ''") || strings.Contains(string(out), "load traces:") {
+				t.Fatalf("report run with a missing mode=%s cache should stop before trace loading: %v\n%s", mode, err, out)
 			}
-			if _, err := os.Stat(filepath.Dir(cache)); !os.IsNotExist(err) {
-				t.Fatalf("alias check created the missing cache directory: %v", err)
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 || entries[0].Name() != "invalid-trace.json" {
+				t.Fatalf("stopped run changed the directory: %v, err=%v", entries, err)
 			}
 		})
 	}

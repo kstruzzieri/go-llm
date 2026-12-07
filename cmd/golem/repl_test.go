@@ -20,6 +20,7 @@ import (
 	"github.com/kstruzzieri/go-llm/conversation"
 	feedbackpkg "github.com/kstruzzieri/go-llm/feedback"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/signing"
 	"modernc.org/sqlite"
@@ -308,7 +309,7 @@ func TestRunOnce_FinishesFeedbackRunOnErrorAndCancel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			dbPath := filepath.Join(t.TempDir(), "feedback.db")
-			svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+			svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -335,7 +336,7 @@ func TestRunOnce_FinishesFeedbackRunOnErrorAndCancel(t *testing.T) {
 			if _, err := svc.close(); err != nil {
 				t.Fatal(err)
 			}
-			db, err := sql.Open("sqlite", dbPath)
+			db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -395,7 +396,7 @@ func TestRunOnce_FeedbackObserverChainWeightsOnlySuccessfulRead(t *testing.T) {
 				t.Fatal(err)
 			}
 			dbPath := filepath.Join(t.TempDir(), "feedback.db")
-			svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+			svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 			if err != nil {
 				t.Fatal(err)
 			}

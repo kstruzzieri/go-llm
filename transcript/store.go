@@ -44,7 +44,7 @@ type Store struct {
 // connection cannot use it (for example a file: URI with immutable=1 or
 // nolock=1). path may be a plain path or a file: URI; the file created 0600
 // (parent directory 0700) and kept 0600 with its -wal and -shm is the one
-// SQLite opens for it, and inputs sqlitedsn.Resolve rejects (a vfs or repeated
+// SQLite opens for it, and inputs the resolver rejects (a vfs or repeated
 // mode parameter, a NUL, a foreign host) fail before anything is created.
 func Open(ctx context.Context, path string) (*Store, error) {
 	if path == "" {
@@ -53,18 +53,20 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// The DSN gives every connection a 5s busy_timeout, including
 	// replacements database/sql opens after a context-cancelled statement.
 	// disk is the file SQLite opens for it ("" for none); every prepare and
-	// chmod below uses it, never the raw path (#648). Resolve runs before
-	// anything is created, so an input it rejects leaves nothing behind.
-	dsn, disk, err := sqlitedsn.Resolve(path, 5*time.Second)
+	// chmod below uses it, never the raw path (#648). The one resolution runs
+	// before anything is created, so an input it rejects leaves nothing
+	// behind, and the DSN opened is the one it rendered for disk (#891).
+	t, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
 	if err != nil {
 		return nil, fmt.Errorf("transcript: open sqlite %q: %w", path, err)
 	}
+	disk := t.Disk
 	if disk != "" {
 		if err := prepareTranscriptDBFile(disk); err != nil {
 			return nil, err
 		}
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", t.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("transcript: open sqlite %q: %w", path, err)
 	}

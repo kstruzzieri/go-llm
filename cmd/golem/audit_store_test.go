@@ -9,12 +9,14 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 func auditStoreFixture(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "audit.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +282,7 @@ func TestAuditStoreCorrupt(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "integrity-check":
-				db, err := sql.Open("sqlite", path)
+				db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -9,11 +9,13 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 func newTestStore(t *testing.T) *SQLiteStore {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "memories.db"))
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, filepath.Join(t.TempDir(), "memories.db"), ""))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

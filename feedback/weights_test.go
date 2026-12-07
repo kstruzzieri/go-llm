@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 var errTestBatchTooLarge = errors.New("test batch too large")
@@ -164,7 +166,7 @@ func TestWeightReaderParityWithCollector(t *testing.T) {
 func TestSQLiteWeightReaderSeesLiveWALWithoutWriting(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "feedback.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}
@@ -255,7 +257,7 @@ func TestSQLiteWeightReaderRejectsMissingAndUnmigratedDatabasesWithoutMutation(t
 
 	t.Run("unmigrated", func(t *testing.T) {
 		sourcePath := filepath.Join(t.TempDir(), "source.db")
-		db, err := sql.Open("sqlite", sourcePath)
+		db, err := sql.Open("sqlite", sqlitetest.FileURI(t, sourcePath, ""))
 		if err != nil {
 			t.Fatalf("open fixture: %v", err)
 		}
@@ -313,7 +315,7 @@ func TestSQLiteWeightReaderRejectsMissingAndUnmigratedDatabasesWithoutMutation(t
 		if !bytes.Equal(mainAfter, mainBefore) || !bytes.Equal(walAfter, walBefore) {
 			t.Fatal("unmigrated main database or WAL changed during construction")
 		}
-		check, err := sql.Open("sqlite", path)
+		check, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 		if err != nil {
 			t.Fatalf("open fixture check: %v", err)
 		}
@@ -331,7 +333,7 @@ func TestSQLiteWeightReaderRejectsMissingAndUnmigratedDatabasesWithoutMutation(t
 func TestSQLiteWeightReaderOpensMigratedReadOnlyFile(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "feedback.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}
@@ -368,7 +370,7 @@ func TestSQLiteWeightReaderZeroAndClosed(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "feedback.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}
@@ -399,7 +401,7 @@ func TestSQLiteWeightReaderZeroAndClosed(t *testing.T) {
 func TestSQLiteWeightReaderValidatesSchemaCommittedOnlyToWAL(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "feedback.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}
@@ -455,7 +457,7 @@ func TestSQLiteWeightReaderRejectionKeepsMainAndWAL(t *testing.T) {
 	ctx := t.Context()
 	t.Run("short main beside WAL", func(t *testing.T) {
 		src := filepath.Join(t.TempDir(), "src.db")
-		w, err := sql.Open("sqlite", src)
+		w, err := sql.Open("sqlite", sqlitetest.FileURI(t, src, ""))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -518,7 +520,7 @@ func TestSQLiteWeightReaderRejectionKeepsMainAndWAL(t *testing.T) {
 	t.Run("WAL-mode main without WAL", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "closed.db")
-		w, err := sql.Open("sqlite", path)
+		w, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -616,7 +618,7 @@ func TestSQLiteWeightReaderClosesHandleOnRejection(t *testing.T) {
 func TestSQLiteWeightReaderResolvesRelativePath(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	w, err := sql.Open("sqlite", filepath.Join(dir, "rel.db"))
+	w, err := sql.Open("sqlite", sqlitetest.FileURI(t, filepath.Join(dir, "rel.db"), ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,7 +661,7 @@ func TestSQLiteWeightReaderRejectsNonRegularFile(t *testing.T) {
 func TestSQLiteWeightReaderWaitsOutBriefLock(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "feedback.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}

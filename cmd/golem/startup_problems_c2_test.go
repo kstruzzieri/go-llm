@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -68,7 +70,7 @@ const retrievalOff = "Golem uses file and search tools instead."
 func sqliteWith(t *testing.T, name, ddl string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), name)
-	db, err := sql.Open("sqlite", p)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, p, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +157,7 @@ func TestRetrieveStartupStages(t *testing.T) {
 			}
 			shown := ""
 			if opts.ragDB != "" {
-				shown = resolvedDisk(t, opts.ragDB) // the file SQLite opens
+				shown = resolvedDisk(t, opts.ragDB, sqlitedsn.Options{Form: sqlitedsn.Preserving, Policy: sqlitedsn.Snapshot}) // the file SQLite opens
 			}
 			if rr.issue == nil || rr.issue.kind != tc.kind || rr.issue.explicit != (opts.ragDB != "") || rr.issue.path != shown {
 				t.Fatalf("issue = %+v, want kind %d at %q", rr.issue, tc.kind, shown)
@@ -181,7 +183,7 @@ func TestRetrieveStartupStages(t *testing.T) {
 	t.Run("explicit through run", func(t *testing.T) {
 		configPath, root := writeGroundingRunConfig(t, true)
 		raw := filepath.Join(t.TempDir(), "missing.db")
-		missing := partsText([]textPart{field(resolvedDisk(t, raw))})
+		missing := partsText([]textPart{field(resolvedDisk(t, raw, sqlitedsn.Options{Form: sqlitedsn.Preserving, Policy: sqlitedsn.Snapshot}))})
 		_, stderr, err := runView(t, "", noHooks, "-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-memory",
 			"-no-git-context", "-no-auto-index", "-no-session", "-no-project-context", "-no-editor", "-rag-db", raw)
 		if err != nil {
@@ -258,7 +260,7 @@ func TestVectorSpaceRows(t *testing.T) {
 			}
 			shown := ""
 			if opts.ragDB != "" {
-				shown = resolvedDisk(t, opts.ragDB) // the file SQLite opens
+				shown = resolvedDisk(t, opts.ragDB, sqlitedsn.Options{Form: sqlitedsn.Preserving, Policy: sqlitedsn.Snapshot}) // the file SQLite opens
 			}
 			if shown != "" {
 				shown = partsText([]textPart{field(shown)}) // as the entry shows it

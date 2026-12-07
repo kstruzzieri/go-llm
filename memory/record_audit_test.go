@@ -15,13 +15,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/signing"
 	modernsqlite "modernc.org/sqlite"
 )
 
 func auditRecordStore(t *testing.T) (*sql.DB, *MemoryRecordStore, string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "records.db"))
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, filepath.Join(t.TempDir(), "records.db"), ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +275,7 @@ func TestAuditRecordsCountAndVerificationShareSnapshot(t *testing.T) {
 	})
 
 	path := filepath.Join(t.TempDir(), "snapshot.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +316,7 @@ func TestAuditRecordsCountAndVerificationShareSnapshot(t *testing.T) {
 		close(gate.release)
 		t.Fatal("audit did not reach post-count witness query")
 	}
-	writer, err := sql.Open("sqlite", path)
+	writer, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		close(gate.release)
 		t.Fatal(err)
@@ -500,7 +501,7 @@ func TestAuditRecordsReadOnlyAndContentFree(t *testing.T) {
 
 func TestAuditRecordsInitializationAndKeys(t *testing.T) {
 	t.Run("user only no key", func(t *testing.T) {
-		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "user.db"))
+		db, err := sql.Open("sqlite", sqlitetest.FileURI(t, filepath.Join(t.TempDir(), "user.db"), ""))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -521,7 +522,7 @@ func TestAuditRecordsInitializationAndKeys(t *testing.T) {
 	for _, version := range []int{1, 2} {
 		t.Run("empty schema v"+string(rune('0'+version)), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "legacy.db")
-			db, err := sql.Open("sqlite", path)
+			db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -558,7 +559,7 @@ func TestAuditRecordsInitializationAndKeys(t *testing.T) {
 	})
 
 	t.Run("empty v3 missing required record column", func(t *testing.T) {
-		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "malformed-v3.db"))
+		db, err := sql.Open("sqlite", sqlitetest.FileURI(t, filepath.Join(t.TempDir(), "malformed-v3.db"), ""))
 		if err != nil {
 			t.Fatal(err)
 		}

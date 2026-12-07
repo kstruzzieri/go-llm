@@ -135,7 +135,7 @@ func TestOpenRetrievalFeedbackWeighterResecuresLooseSidecars(t *testing.T) {
 		t.Fatalf("prepare: %v", err)
 	}
 	// An open WAL connection keeps the sidecars on disk.
-	holder, err := sql.Open("sqlite", path)
+	holder, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open holder: %v", err)
 	}

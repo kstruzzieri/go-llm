@@ -148,14 +148,16 @@ func TestMigrate_LegacyFiveColumnTableGetsAuditColumns(t *testing.T) {
 }
 
 // openUpgradeDB opens path with a 5s busy_timeout on every connection and one
-// pooled connection, and sets WAL before any racing call.
+// pooled connection, and sets WAL before any racing call. No caller tests the
+// query limit, so it pins the limit off.
 func openUpgradeDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	dsn, err := sqlitedsn.WithBusyTimeout(path, 5*time.Second)
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	target, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", target.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}
