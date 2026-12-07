@@ -265,9 +265,9 @@ func TestPolicyEdits(t *testing.T) {
 			if final != tc.want {
 				t.Errorf("query %q with %+v renders %q, want %q", tc.query, tc.opts, final, tc.want)
 			}
-			mode, ok := effectiveMode(fields)
+			mode, ok := lastQueryValue(fields, "mode")
 			if mode != tc.wantMode || ok != (tc.wantMode != "") {
-				t.Errorf("effectiveMode = %q, %v; want %q", mode, ok, tc.wantMode)
+				t.Errorf("last mode = %q, %v; want %q", mode, ok, tc.wantMode)
 			}
 		})
 	}

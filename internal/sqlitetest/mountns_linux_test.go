@@ -381,3 +381,42 @@ func TestNamespaceRefusedSeparatesStartFailures(t *testing.T) {
 		t.Errorf("startsWithoutNamespaces: %v; want the test binary started", err)
 	}
 }
+
+// TestNamespaceChildFilters exercises the test selection using an ordinary
+// child process. The child only reports which rows ran; it never mounts.
+func TestNamespaceChildFilters(t *testing.T) {
+	const role = "GO_LLM_SQLITETEST_FILTER_ROLE"
+	switch os.Getenv(role) {
+	case "parent":
+		runChild = func(cmd *exec.Cmd) ([]byte, error) {
+			cmd.SysProcAttr = nil
+			cmd.Env = append(cmd.Env, role+"=child")
+			return cmd.CombinedOutput()
+		}
+		InMountNamespace(t)
+		return
+	case "child":
+		for _, name := range []string{"keep", "skip", "unselected"} {
+			t.Run(name, func(t *testing.T) { t.Log("selected row " + name) })
+		}
+		return
+	}
+
+	// The run filter also selects a sibling top-level test. It may run in
+	// the parent, but must not run again inside this test's child.
+	cmd := exec.CommandContext(t.Context(), os.Args[0], FramedVerbose,
+		"-test.run=^TestNamespaceChildFilters$/(keep|skip)$|^TestNamespaceFilterSibling$",
+		"-test.skip=^TestNamespaceChildFilters$/^skip$")
+	cmd.Env = append(os.Environ(), role+"=parent", mountNSEnv+"=")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "selected row keep") ||
+		strings.Contains(string(out), "selected row skip") || strings.Contains(string(out), "selected row unselected") {
+		t.Fatalf("namespace child selected unexpected tests (%v):\n%s", err, out)
+	}
+}
+
+func TestNamespaceFilterSibling(t *testing.T) {
+	if os.Getenv("GO_LLM_SQLITETEST_FILTER_ROLE") == "child" {
+		t.Fatal("a sibling test ran in another test's namespace child")
+	}
+}

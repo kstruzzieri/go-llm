@@ -178,12 +178,11 @@ func finalCheck(rawQuery string) error {
 	return nil
 }
 
-// effectiveMode returns the value of the last mode field, the one SQLite
-// applies, and whether there is one. After applyInputRules there is at most
-// one.
-func effectiveMode(fields []queryField) (string, bool) {
+// lastQueryValue returns the last setting for key, as SQLite applies its
+// mode and cache flags in URI order.
+func lastQueryValue(fields []queryField, key string) (string, bool) {
 	for i := len(fields) - 1; i >= 0; i-- {
-		if fields[i].key == "mode" {
+		if fields[i].key == key {
 			return fields[i].value, true
 		}
 	}

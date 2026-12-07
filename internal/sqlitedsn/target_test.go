@@ -251,22 +251,25 @@ func TestResolveTargetSnapshotMissing(t *testing.T) {
 func TestResolveTargetURINoFile(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	const tail = "_pragma=busy_timeout%285000%29&_txlock=immediate"
-	cases := []struct{ input, want string }{
-		{"file:/?mode=memory", "file:/?mode=memory&" + tail},
-		{"file:nested/named?mode=memory", "file:nested/named?mode=memory&" + tail},
-		{"file:%6Eamed?mode=memory", "file:%6Eamed?mode=memory&" + tail},
-		{"file::memory:", "file::memory:?" + tail},
-		{"file::memory:#", "file::memory:?" + tail},
-		{"file::memory:?cache=shared#", "file::memory:?cache=shared&" + tail},
-		{"file:%3Amemory%3A", "file:%3Amemory%3A?" + tail},
-		{"file:", "file:?" + tail},
-		{"file:?_txlock=deferred", "file:?" + tail},
+	cases := []struct {
+		input, want string
+		shared      bool
+	}{
+		{"file:/?mode=memory", "file:/?mode=memory&" + tail, false},
+		{"file:nested/named?mode=memory", "file:nested/named?mode=memory&" + tail, false},
+		{"file:%6Eamed?mode=memory", "file:%6Eamed?mode=memory&" + tail, false},
+		{"file::memory:", "file::memory:?" + tail, false},
+		{"file::memory:#", "file::memory:?" + tail, false},
+		{"file::memory:?cache=shared#", "file::memory:?cache=shared&" + tail, true},
+		{"file:%3Amemory%3A", "file:%3Amemory%3A?" + tail, false},
+		{"file:", "file:?" + tail, false},
+		{"file:?_txlock=deferred", "file:?" + tail, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.input, func(t *testing.T) {
 			inEmptyWorkDir(t)
 			got := resolveOK(t, tc.input, ragOptions)
-			if got != (Target{DSN: tc.want}) {
+			if got != (Target{DSN: tc.want, SharedMemory: tc.shared}) {
 				t.Fatalf("ResolveTarget(%q) = %+v, want DSN %q and no Disk", tc.input, got, tc.want)
 			}
 			if again := resolveOK(t, got.DSN, ragOptions); again != got {

@@ -44,8 +44,9 @@ type Options struct {
 // Target is one resolution of a database name: the DSN to open and the file
 // SQLite will open for it.
 type Target struct {
-	DSN  string // the DSN to open
-	Disk string // the file SQLite opens; "" when the input names no file
+	DSN          string // the DSN to open
+	Disk         string // the file SQLite opens; "" when the input names no file
+	SharedMemory bool   // a named in-memory database with an explicit shared cache
 }
 
 // reason names the rule a refused input broke, as a fixed phrase. It is its
@@ -214,7 +215,7 @@ func resolveTarget(input string, opts Options) (Target, error) {
 		return Target{}, err
 	}
 	final := renderQuery(fields)
-	mode, _ := effectiveMode(fields)
+	mode, _ := lastQueryValue(fields, "mode")
 	// 5. Classify a URI, after the edits.
 	if isURI && (name == "" || name == ":memory:" || mode == "memory") {
 		if opts.Policy == Snapshot {
@@ -233,7 +234,9 @@ func resolveTarget(input string, opts Options) (Target, error) {
 		if final != "" {
 			dsn += "?" + final
 		}
-		return Target{DSN: dsn}, nil
+		// Even cache=shared cannot share an anonymous (empty-name) database.
+		cache, _ := lastQueryValue(fields, "cache")
+		return Target{DSN: dsn, SharedMemory: name != "" && cache == "shared"}, nil
 	}
 	// 6. Anchor and walk a file target.
 	disk, err := fileDisk(name, isURI, opts.Form)

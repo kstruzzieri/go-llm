@@ -16,6 +16,7 @@ import (
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/mcp"
+	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -173,6 +174,11 @@ func createServerErr(err error) error {
 	}
 	var store *mcp.StoreOpenError
 	if errors.As(err, &store) {
+		var legacy *memory.LegacyKeyDirError
+		if errors.As(store.Err, &legacy) {
+			// The old directory name can include the raw URI and its query.
+			return fmt.Errorf("open %s: move the signing-key directory from <original database argument>.keys to <resolved database file>.keys and reopen", store.Store)
+		}
 		return fmt.Errorf("open %s: %s", store.Store, sqlitedsn.DisplayCause(store.Err))
 	}
 	return err

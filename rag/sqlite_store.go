@@ -168,11 +168,9 @@ func openReadWriteTarget(dbPath string, t sqlitedsn.Target, open sqlOpenFunc) (*
 	}
 	ctx := context.Background()
 
-	if dbPath == ":memory:" || dbPath == "" {
-		// In-memory and temporary ("") databases are private to each
-		// connection, so with database/sql's pool every extra connection would
-		// get its own empty database, causing missing schema/data. Constrain
-		// to exactly 1 connection.
+	if t.Disk == "" && !t.SharedMemory {
+		// A second connection to a private in-memory or temporary database
+		// would see an empty schema. A named shared cache can still pool.
 		db.SetMaxOpenConns(1)
 	}
 	// D10: the first connection must have opened t.Disk ("" for none): a

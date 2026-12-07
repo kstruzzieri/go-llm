@@ -289,7 +289,7 @@ func TestResolveKeepsMemoryURISpelling(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	inEmptyWorkDir(t)
 	const want = "file::memory:?cache=shared&_pragma=busy_timeout%281000%29"
-	if got := resolveOK(t, "file::memory:?cache=shared", readWrite(time.Second)); got != (Target{DSN: want}) {
+	if got := resolveOK(t, "file::memory:?cache=shared", readWrite(time.Second)); got != (Target{DSN: want, SharedMemory: true}) {
 		t.Fatalf("ResolveTarget = %+v, want DSN %q and no Disk", got, want)
 	}
 }

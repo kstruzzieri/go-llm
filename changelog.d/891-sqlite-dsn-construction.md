@@ -24,11 +24,12 @@ A relative plain path given while `$PWD` is absolute but not clean (it has `.` o
 
 **Remedy:** give the old database's absolute path, as a plain path or as an absolute `file:` URI.
 
-`memory.PrepareDBFile` and `memory.SecureDBFiles` resolve their input exactly as the openers do, so with `GODEBUG=urlmaxqueryparams=1`, a limit no database open can pass, they now refuse every input instead of preparing or securing the file. A caller that already holds the resolved file uses `memory.PrepareResolvedDBFile` and `memory.SecureResolvedDBFiles`.
+`memory.PrepareDBFile` and `memory.SecureDBFiles` use the same path-resolution rules as the openers. Each checks its own final query against Go's parameter limit. With `GODEBUG=urlmaxqueryparams=1`, a limit no database open can pass, they now refuse every input instead of preparing or securing the file. A caller that already holds the resolved file uses `memory.PrepareResolvedDBFile` and `memory.SecureResolvedDBFiles`.
 
 #### Other changes
 
 - Every file-backed open except those three literal-path readers names the resolved path, and later connections reuse it: a working-folder change no longer moves a store opened with a relative URI, and on macOS and Linux a symlink retargeted after the open is no longer followed. The path is pinned, not the file: replacing the file, or a folder in its path, at that path still changes what a later connection opens. Windows paths stay as written, links and junctions included, so retargeting one still changes the file.
+- Private in-memory RAG databases use one connection so concurrent queries see the initialized schema. Named in-memory databases with an explicit shared cache still support pooled reads.
 - `rag.NewSQLiteStore`: a caller's `busy_timeout` setter now replaces go-llm's default instead of sitting beside it, and query fields go-llm does not change keep their exact bytes.
 - `rag.NewSQLiteStore`, `rag.OpenSQLiteStoreReadOnly` and `provider.OpenSQLiteFeedbackStore` refuse the open when the first connection reports a file other than the one resolved, as the other stores already did.
 - Newly refused by `rag.NewSQLiteStore` and `provider.OpenSQLiteFeedbackStore`, as the other stores and MCP's RAG folder already refused them: `vfs`, a repeated `mode`, a NUL, a user or a host other than `localhost`, and on macOS and Linux a filename that does not decode, such as `file:x%zz.db`, which SQLite used to open.

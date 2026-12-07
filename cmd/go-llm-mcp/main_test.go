@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -590,5 +591,30 @@ func TestStoreOpenFailureShowsNoDatabaseInput(t *testing.T) {
 				t.Errorf("fatal output = %q; want %q", out, want)
 			}
 		})
+	}
+}
+
+func TestLegacyKeyDirShowsSafeMigrationHint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a raw file: URI cannot name a legacy key directory on Windows")
+	}
+	dir := t.TempDir()
+	const uri = "file:records.db?token=SYNTH_LEGACY_CANARY"
+	if err := os.Mkdir(filepath.Join(dir, uri+".keys"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), bearerHelperTimeout)
+	defer cancel()
+	cmd := bearerHelperCommand(ctx, t, dir, "http://127.0.0.1:1", nil, "-no-rag", "-agent-memory-db", uri)
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Env, "GODEBUG=urlmaxqueryparams=0")
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("MCP exit = %v, want 1: %s", err, out)
+	}
+	const want = "open agent memory store: move the signing-key directory from <original database argument>.keys to <resolved database file>.keys and reopen"
+	if !bytes.Contains(out, []byte(want)) || bytes.Contains(out, []byte("SYNTH_LEGACY_CANARY")) {
+		t.Fatalf("unexpected migration diagnostic: %s", out)
 	}
 }

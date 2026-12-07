@@ -3,12 +3,12 @@ package sqlitetest
 import (
 	"crypto/rand"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -98,7 +98,10 @@ func InMountNamespace(t *testing.T) bool {
 		t.Fatalf("write the A2 child's proof: %v", err)
 	}
 	defer func() { _ = r.Close() }()
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+regexp.QuoteMeta(name)+"$", FramedVerbose, "-test.count=1")
+	run := flag.Lookup("test.run").Value.String()
+	skip := flag.Lookup("test.skip").Value.String()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+run,
+		"-test.skip="+skipOtherTopLevelTests(name, skip), FramedVerbose, "-test.count=1")
 	cmd.Env = append(os.Environ(), marker)
 	cmd.ExtraFiles = []*os.File{r} // proofFD in the child
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -120,6 +123,24 @@ func InMountNamespace(t *testing.T) bool {
 	}
 	reportChild(t, "the A2 child, in its own user and mount namespace", out, err, proofDenied, mountsDenied)
 	return false
+}
+
+// skipOtherTopLevelTests confines the child to name while Go's test runner
+// applies the parent's original run and skip filters to its subtests. Go
+// splits filters on ungrouped / and |, so rewriting the run expression would
+// have to reproduce the testing package's filter grammar.
+func skipOtherTopLevelTests(name, skip string) string {
+	// A different Go test identifier either extends name, ends earlier, or
+	// differs at some character. Identifiers contain no regexp metacharacters.
+	other := []string{name + "."}
+	for i, c := range name {
+		other = append(other, name[:i]+"($|[^"+string(c)+"])")
+	}
+	pattern := "^(" + strings.Join(other, "|") + ")"
+	if skip != "" {
+		pattern += "|" + skip
+	}
+	return pattern
 }
 
 // namespaceRefused reports whether err, from starting InMountNamespace's
