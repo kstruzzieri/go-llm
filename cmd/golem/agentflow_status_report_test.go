@@ -62,6 +62,19 @@ func nativeErrnoWords(t *testing.T, err error) string {
 	return errno.Error()
 }
 
+// missingWords stands in a row's wanted line for missingPathWords.
+const missingWords = "<missing path words>"
+
+// nativeReadError is the OS's error for reading path, which must fail.
+func nativeReadError(t *testing.T, path string) error {
+	t.Helper()
+	_, err := os.ReadFile(path)
+	if err == nil {
+		t.Fatalf("fixture: %s is readable", path)
+	}
+	return err
+}
+
 // missingPathWords is the OS's words for a path that does not exist.
 func missingPathWords(t *testing.T) string {
 	t.Helper()
@@ -342,9 +355,9 @@ func TestStatusCheckReasons(t *testing.T) {
 			if err := os.Remove(filepath.Join(f.root, ".agent", "plan.lock.json")); err != nil {
 				t.Fatal(err)
 			}
-		}, wantErr: func(_ *testing.T, f resumeFixture) string {
-			return "read Agentflow locked plan for recovery status: open " + filepath.Join(f.root, ".agent", "plan.lock.json") + ": no such file or directory"
-		}, want: "golem could not read the locked plan .agent/plan.lock.json (no such file or directory)"},
+		}, wantErr: func(t *testing.T, f resumeFixture) string {
+			return "read Agentflow locked plan for recovery status: " + nativeReadError(t, filepath.Join(f.root, ".agent", "plan.lock.json")).Error()
+		}, want: "golem could not read the locked plan .agent/plan.lock.json (" + missingWords + ")"},
 		{name: "plan parse", setup: func(t *testing.T, f *resumeFixture) {
 			writeAgentFile(t, f.root, "plan.lock.json", `{"objective":"`+hostileMarker)
 		}, wantErr: func(t *testing.T, _ resumeFixture) string {
@@ -398,6 +411,43 @@ func TestStatusCheckReasons(t *testing.T) {
 		{name: "gate label", setup: setGates(gate("command", hostileText, "missing"), gate("command", "go vet ./...", "missing")),
 			wantErr: fixed(fmt.Sprintf("agentflow command gate 0 label %q does not match plan argv", hostileText)),
 			want:    "agentflow command gate 0's label does not match the plan's argv"},
+		// #917 F5, M54: the duplicate-argv refusal's Error() names the step and
+		// the argv; the formatted projection refusals name AgentFlow's states.
+		{name: "duplicate gate argv", setup: func(t *testing.T, f *resumeFixture) {
+			plan := recoveryPlan()
+			plan.Steps[0].ID = hostileText
+			plan.Steps[0].Gates[0].Run = []string{"echo", hostileText}
+			plan.Steps[0].Gates[1].Run = []string{"echo", hostileText}
+			writeLockedPlan(t, f.root, plan)
+			f.payload["step_id"], step(f)["id"] = hostileText, hostileText
+			setGates(gate("command", "echo "+hostileText, "missing"), gate("command", "echo "+hostileText, "missing"))(t, f)
+		}, wantErr: fixed(fmt.Sprintf("agentflow step %q has duplicate command-gate argv %q; positional recovery pairing would be ambiguous", hostileText, "echo "+hostileText)),
+			want: "a plan step has two command gates with the same argv, so recovery cannot pair them with AgentFlow's gates"},
+		{name: "run state projects a step", setup: func(t *testing.T, f *resumeFixture) {
+			_ = f.noAttemptState(t, "run_unverified", true)
+			f.payload["step_id"], step(f)["id"] = hostileText, hostileText
+		}, wantErr: fixed(`agentflow state "run_unverified" unexpectedly projects a step`),
+			want: "agentflow state run_unverified unexpectedly projects a step"},
+		{name: "unclaimed state projects an open attempt", setup: func(_ *testing.T, f *resumeFixture) {
+			f.payload["state"] = "step_unclaimed"
+			attempt(f)["id"], attempt(f)["owner"] = hostileText, hostileText
+		}, wantErr: fixed(`agentflow state "step_unclaimed" unexpectedly projects an open attempt`),
+			want: "agentflow state step_unclaimed unexpectedly projects an open attempt"},
+		{name: "uncompleted attempt not verified", setup: func(_ *testing.T, f *resumeFixture) {
+			f.payload["state"] = "step_uncompleted"
+			step(f)["state"], attempt(f)["state"] = hostileText, hostileText
+		}, wantErr: fixed(fmt.Sprintf("agentflow step_uncompleted attempt has state %q, want verified", hostileText)),
+			want: "agentflow step_uncompleted attempt is not verified"},
+		{name: "timed-out attempt state", setup: func(_ *testing.T, f *resumeFixture) {
+			f.payload["state"] = "attempt_timed_out"
+			step(f)["state"], attempt(f)["state"] = hostileText, hostileText
+		}, wantErr: fixed(fmt.Sprintf("agentflow attempt_timed_out attempt has state %q", hostileText)),
+			want: "agentflow attempt_timed_out attempt has a state recovery cannot continue"},
+		{name: "expired lease", setup: func(_ *testing.T, f *resumeFixture) {
+			lease := f.projection()["lease"].(map[string]any)
+			lease["state"], lease["expires_at"] = "expired", "2000-01-01T00:00:00Z"
+		}, wantErr: fixed(`agentflow resumability lease state "expired" is not recoverable`),
+			want: "agentflow resumability lease state is not recoverable"},
 		{name: "finite enforced lease", enforce: true,
 			wantErr: fixed("agentflow resume blocks validation_missing under a finite enforced lease because Agentflow cannot guarantee duplicate-free, no-renew recovery"),
 			want:    "agentflow resume blocks validation_missing under a finite enforced lease because Agentflow cannot guarantee duplicate-free, no-renew recovery"},
@@ -434,7 +484,7 @@ func TestStatusCheckReasons(t *testing.T) {
 				t.Fatalf("producer err = %v\nwant %s", err, want)
 			}
 			human, code, _ := statusOver(t, f.root, mustJSON(t, f.payload), false)
-			if want := "\nresume: blocked: " + tt.want + "\n"; code != 3 || !strings.Contains(human, want) {
+			if want := "\nresume: blocked: " + strings.ReplaceAll(tt.want, missingWords, missingPathWords(t)) + "\n"; code != 3 || !strings.Contains(human, want) {
 				t.Fatalf("exit %d, human:\n%s\nwant exit 3 and line %q", code, human, want)
 			}
 			assertNoHostile(t, human)
@@ -442,6 +492,23 @@ func TestStatusCheckReasons(t *testing.T) {
 				t.Fatalf("status names the root:\n%s", human)
 			}
 		})
+	}
+}
+
+// TestReviewAmendmentNoStep: refuseReviewAmendmentReplacement's "projection
+// has no step" refusal, which validateRecoveryProjection keeps any writer
+// from reaching, names only the state it checked (#917 M54).
+func TestReviewAmendmentNoStep(t *testing.T) {
+	for _, state := range []string{"attempt_timed_out", "step_amendment_needed"} {
+		for _, projection := range []*agentflow.ResumabilityProjection{nil, {}} {
+			err := refuseReviewAmendmentReplacement(t.TempDir(), agentflow.NextActionState{State: state, Resumability: projection})
+			if want := "agentflow " + state + " projection has no step"; err == nil || err.Error() != want {
+				t.Fatalf("err = %v, want %q", err, want)
+			}
+			if got, want := describeFailure(err).line("golem could not confirm the run can resume"), "agentflow "+state+" projection has no step"; got != want {
+				t.Fatalf("human words = %q, want %q", got, want)
+			}
+		}
 	}
 }
 
@@ -466,13 +533,27 @@ func TestResumeContractMismatch(t *testing.T) {
 		}, wantErr: func(*testing.T, resumeFixture) string {
 			return "agentflow execution contract digest does not match resumability projection"
 		}, want: "the execution contract .agent/execution.contract.json does not match AgentFlow's resumability contract"},
+		// #917 F6, M59: a missing contract's Error() and errno words come from
+		// the OS's own error for the same path, never a hard-coded spelling.
 		{name: "missing execution contract", mutate: func(t *testing.T, f *resumeFixture) {
 			if err := os.Remove(filepath.Join(f.root, ".agent", "execution.contract.json")); err != nil {
 				t.Fatal(err)
 			}
-		}, wantErr: func(_ *testing.T, f resumeFixture) string {
-			return "read Agentflow execution contract: open " + filepath.Join(f.root, ".agent", "execution.contract.json") + ": no such file or directory"
-		}, want: "golem could not read the execution contract .agent/execution.contract.json (no such file or directory)"},
+		}, wantErr: func(t *testing.T, f resumeFixture) string {
+			return "read Agentflow execution contract: " + nativeReadError(t, filepath.Join(f.root, ".agent", "execution.contract.json")).Error()
+		}, want: "golem could not read the execution contract .agent/execution.contract.json (" + missingWords + ")"},
+		{name: "missing workflow contract", mutate: func(t *testing.T, f *resumeFixture) {
+			if err := os.Remove(filepath.Join(f.root, ".agent", "workflow.contract.json")); err != nil {
+				t.Fatal(err)
+			}
+		}, wantErr: func(t *testing.T, f resumeFixture) string {
+			return "read Agentflow workflow contract: " + nativeReadError(t, filepath.Join(f.root, ".agent", "workflow.contract.json")).Error()
+		}, want: "golem could not read the workflow contract .agent/workflow.contract.json (" + missingWords + ")"},
+		{name: "task plan digest", mutate: func(t *testing.T, f *resumeFixture) {
+			f.planJSON = mustJSON(t, []string{hostileText})
+		}, wantErr: func(*testing.T, resumeFixture) string {
+			return "digest task plan for Agentflow resume: plan must be a JSON object"
+		}, want: "golem could not digest the task plan"},
 		{name: "malformed workflow contract", mutate: func(t *testing.T, f *resumeFixture) {
 			writeAgentFile(t, f.root, "workflow.contract.json", `{`)
 		}, wantErr: func(t *testing.T, _ resumeFixture) string {
@@ -520,8 +601,12 @@ func TestResumeContractMismatch(t *testing.T) {
 				t.Fatalf("resume err = %v\nwant %s", err, want)
 			}
 			line := resumeLine(err)
-			if want := "agentflow resume failed: " + tt.want + "\n"; line != want {
+			want := "agentflow resume failed: " + strings.ReplaceAll(tt.want, missingWords, missingPathWords(t)) + "\n"
+			if line != want {
 				t.Fatalf("resume line = %q\nwant %q", line, want)
+			}
+			if strings.Contains(line, hostileMarker) {
+				t.Fatalf("resume line shows the marker: %q", line)
 			}
 			for _, digest := range digests {
 				if strings.Contains(line, digest) {
@@ -810,13 +895,12 @@ func TestAgentflowRepairsKept(t *testing.T) {
 				assertNoHostile(t, line)
 			})
 		}
-		if !errors.Is(errors.Unwrap(func() error {
-			d := &driver{af: &fakeAF{nextActions: []agentflow.NextActionState{{State: "run_unverified"}}, failAt: map[string]error{"next-action": check}},
-				plan: reviewPlan(), planPath: "plan.json", out: io.Discard, runStep: func(context.Context, agentflow.Step, string, string) error { return nil }}
-			_, err := d.run(context.Background())
-			return err
-		}()), check) {
-			t.Fatal("the step-work check no longer unwraps to next-action's error")
+		// Its immediate child is next-action's error itself: errors.Is would
+		// also accept an extra wrapper between them (#917 F5).
+		d := &driver{af: &fakeAF{nextActions: []agentflow.NextActionState{{State: "run_unverified"}}, failAt: map[string]error{"next-action": check}},
+			plan: reviewPlan(), planPath: "plan.json", out: io.Discard, runStep: func(context.Context, agentflow.Step, string, string) error { return nil }}
+		if _, err := d.run(context.Background()); errors.Unwrap(err) != error(check) {
+			t.Fatalf("the step-work check unwraps to %v (%T), want next-action's error itself", errors.Unwrap(err), errors.Unwrap(err))
 		}
 	})
 

@@ -2680,8 +2680,17 @@ func TestPlanBriefHandoffValidationFields(t *testing.T) {
 		row{name: "handoff brief", err: read(nil, contract, planJSON, other),
 			wantErr: "task brief does not match approved workflow handoff",
 			want:    "the task brief does not match the approved workflow handoff"},
-		row{name: "handoff contract read", err: read(nil, nil, planJSON, approved), wraps: true, is: fs.ErrNotExist,
-			want: "golem could not read AgentFlow's workflow contract .agent/workflow.contract.json (no such file or directory)"},
+		row{name: "handoff contract read", err: func(t *testing.T) error {
+			path, root := handoff(t, nil, nil)
+			_, err := readApprovedWorkflowHandoff(path, root, planJSON, approved)
+			// Error() keeps today's text around the native read error (#917 M73).
+			_, native := os.ReadFile(filepath.Join(root, ".agent", "workflow.contract.json"))
+			if want := "read Agentflow contract for approved workflow handoff: " + native.Error(); err == nil || err.Error() != want {
+				t.Fatalf("Error() = %v\nwant      %s", err, want)
+			}
+			return err
+		}, wraps: true, is: fs.ErrNotExist,
+			want: "golem could not read AgentFlow's workflow contract .agent/workflow.contract.json (" + missingPathWords(t) + ")"},
 		row{name: "handoff contract verify", err: read(nil, badContract, planJSON, approved),
 			wantErr: "verify approved workflow handoff: " + contractErr.Error(), wraps: true,
 			want: "AgentFlow's workflow contract .agent/workflow.contract.json does not verify against the approved workflow handoff"},

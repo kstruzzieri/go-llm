@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -1872,6 +1873,10 @@ func TestGoalRejectedPlanLine(t *testing.T) {
 // the denial and the save's errno words on main's line; the save error stays
 // out of the chain, as today's %v left it (#917).
 func TestDeniedPlanSaveKeepsRepair(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture moves the save through TMPDIR, which os.TempDir reads only on Unix, and its path holds an escape byte Windows file names refuse")
+	}
+	missing := missingPathWords(t)
 	root := t.TempDir()
 	caller := &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t))}}
 	sess := newTestSession(t, caller, root)
@@ -1886,7 +1891,7 @@ func TestDeniedPlanSaveKeepsRepair(t *testing.T) {
 		t.Fatalf("err = %v, want approval denied", err)
 	}
 	head := "plan approval denied; plan was not locked (failed to save the denied plan for reference: create denied plan file: open " + tmp + "/golem-denied-plan-"
-	if msg := err.Error(); !strings.HasPrefix(msg, head) || !strings.HasSuffix(msg, ".json: no such file or directory)") {
+	if msg := err.Error(); !strings.HasPrefix(msg, head) || !strings.HasSuffix(msg, ".json: "+missing+")") {
 		t.Fatalf("Error() = %q, want today's text", msg)
 	}
 	var pathErr *fs.PathError
@@ -1900,7 +1905,7 @@ func TestDeniedPlanSaveKeepsRepair(t *testing.T) {
 	if code := finishCLI(err, fatalContext{}, &stderr); code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}
-	const want = "golem: plan approval denied; plan was not locked; the denied plan could not be saved for reference (no such file or directory)\n"
+	want := "golem: plan approval denied; plan was not locked; the denied plan could not be saved for reference (" + missing + ")\n"
 	if stderr.String() != want {
 		t.Fatalf("main's line = %q\nwant          %q", stderr.String(), want)
 	}

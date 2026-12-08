@@ -618,7 +618,7 @@ func TestParallelPathErrnoOnly(t *testing.T) {
 			if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), hostileMarker) {
 				t.Fatalf("err = %v, want a real ENOENT naming the marked path", err)
 			}
-			if line, want := taskLine(err), "agentflow task failed: no such file or directory\n"; line != want {
+			if line, want := taskLine(err), "agentflow task failed: "+missingPathWords(t)+"\n"; line != want {
 				t.Errorf("task line = %q, want %q", line, want)
 			}
 		})
