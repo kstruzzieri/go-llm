@@ -78,7 +78,9 @@ func interruptedCtx(ctx context.Context) bool { return errors.Is(ctx.Err(), cont
 // reports exit -1 (agentflow/runner_unix.go, runner.go), so such an exit is
 // the command's own, whenever an interrupt landed. A failure that carries no
 // exit, such as finish-run's FinishRunError, cannot show that and reads
-// "interrupted" after one. On Windows the cancel is TerminateProcess, whose
+// "interrupted" after one, unless a more specific cause was chosen before
+// this rule (a cap stop, an unrecorded edit, a fact the failure view vouches
+// for). On Windows the cancel is TerminateProcess, whose
 // exit 1 reads "exited 1", golem's wording there before #917.
 func exitedOnItsOwn(err error) bool {
 	ce := (*agentflow.CommandError)(nil)
