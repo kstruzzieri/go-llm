@@ -2709,20 +2709,24 @@ func TestAgentflowResumePreservesAlreadyStaleProof_RealCLI(t *testing.T) {
 
 func TestAgentflowResumeProofDisposition_RealCLI(t *testing.T) {
 	const newerSchema = `{"schema_version":"99.0.0"}`
+	// The refusal's Error() keeps AgentFlow's words; the status line is
+	// golem's (#917).
+	const proofRefusal = "\nresume: blocked: the existing proof .agent/proof-pack.json did not verify before resume: agentflow verify-proof exited 1; no recovery work was performed; inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume\n"
 	for _, test := range []struct {
 		name, answer string
 		failGate     bool
 		proof        string // replaces the staged proof when set
 		models       int
 		retryModels  int
-		wantErr      string
+		wantErr      string // in resume's Error()
+		wantStatus   string // in the human status
 	}{
 		{name: "settlement replaces stale", answer: "expected\n"},
 		{name: "serial loop replaces stale", answer: "wrong\n", failGate: true, models: 1},
 		{name: "settlement preserves newer schema", answer: "expected\n", proof: newerSchema,
-			wantErr: "verify existing proof before resume"},
+			wantErr: "verify existing proof before resume", wantStatus: proofRefusal},
 		{name: "serial loop preserves newer schema", answer: "wrong\n", failGate: true, proof: newerSchema, retryModels: 1,
-			wantErr: "verify existing proof before resume"},
+			wantErr: "verify existing proof before resume", wantStatus: proofRefusal},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir, runner, client, plan, planBytes := openSettlementAttempt(t, nil, test.answer)
@@ -2760,7 +2764,7 @@ func TestAgentflowResumeProofDisposition_RealCLI(t *testing.T) {
 					if !errors.As(err, &exit) || exit.ExitCode() != 3 {
 						t.Fatalf("status err=%v, want blocked exit 3\n%s", err, status.String())
 					}
-					if !jsonOutput && !strings.Contains(status.String(), test.wantErr) {
+					if !jsonOutput && !strings.Contains(status.String(), test.wantStatus) {
 						t.Fatalf("status omitted proof refusal: %s", status.String())
 					}
 				}

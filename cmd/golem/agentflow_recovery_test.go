@@ -539,12 +539,24 @@ func TestAgentflowRecoveryOutputEscapesTerminalControls(t *testing.T) {
 			Gates:   []agentflow.ResumabilityGate{{Kind: evil, Label: evil, Status: evil}},
 		},
 	}
-	var rendered bytes.Buffer
+	// The fail-closed report prints none of these fields; the resumable
+	// layout prints each one escaped, in bytes frozen since before #917.
+	var rendered, resumable bytes.Buffer
 	renderAgentflowStatus(&rendered, state, nil, recoveryDisposition{action: failClosed, exitCode: 3, description: "blocked", blockErr: errors.New(evil)}, false)
-	for _, control := range []string{"\x1b", "\u0085", "\nproof: verified\n"} {
-		if strings.Contains(rendered.String(), control) {
-			t.Fatalf("raw terminal control or forged line reached status output: %q", rendered.String())
+	renderAgentflowStatus(&resumable, state, nil, recoveryDisposition{action: resumeSerial, exitCode: 2, description: "enter the serial step loop"}, false)
+	for _, out := range []string{rendered.String(), resumable.String()} {
+		for _, control := range []string{"\x1b", "\u0085", "\nproof: verified\n"} {
+			if strings.Contains(out, control) {
+				t.Fatalf("raw terminal control or forged line reached status output: %q", out)
+			}
 		}
+	}
+	const shown = `P1\nproof: verified\x1b[2J\u0085`
+	want := "state: future\\x1b[2J\nreason: " + shown + "\nblocking: false\nattempt: " + shown + " owner=" + shown + " open=true\n" +
+		"lease: policy=unknown state=" + shown + " expires=" + shown + "\ngate: " + shown + " " + shown + " (" + shown + ")\n" +
+		"diagnostic: " + shown + "\nadvisory (display only): command=\"" + shown + "\" args=[\"" + shown + "\"]\nresume: enter the serial step loop\n"
+	if resumable.String() != want {
+		t.Fatalf("resumable status = %q\nwant %q", resumable.String(), want)
 	}
 
 	payload, err := json.Marshal(state)
