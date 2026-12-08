@@ -19,8 +19,8 @@ import (
 
 // Store openers must switch to WAL through EnableWAL and build file: URLs
 // through ResolveTarget. EnableWAL
-// retries the switch's SQLITE_BUSY, which busy_timeout cannot; both render
-// Windows paths SQLite accepts and reject UNC paths. A raw switch, a
+// retries the switch's SQLITE_BUSY, which busy_timeout cannot; ResolveTarget
+// renders Windows paths SQLite accepts and rejects UNC paths. A raw switch, a
 // hand-built file: URL, or a "file:" URI literal elsewhere reintroduces the
 // bugs of #619, so this test fails on any of them in a non-test Go file
 // outside this package. It reads string literals and tokens, not comments,
@@ -321,9 +321,10 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"cmd/llm-bench/judge_cache.go", "judgeCacheRun.open", []string{"openJudgeCacheTarget"}, resolvers},
 		{"cmd/llm-bench/judge_cache.go", "openJudgeCacheTarget", []string{"sqlitedsn.CheckMainFile"}, resolvers},
 		{"cmd/llm-bench/main.go", "refuseReportCacheAlias", []string{"pathsAlias"}, resolvers},
-		// llm-bench -capture-db resolves once (#891 Part B).
+		// feedback.NewSQLiteWeightReader resolves once (#891 Part B).
 		{"feedback/weights.go", "NewSQLiteWeightReader", []string{"sqlitedsn.ResolveTarget", "os.Stat", "openWeightReaderTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
 		{"feedback/weights.go", "openWeightReaderTarget", []string{"sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
+		// llm-bench -capture-db resolves once (#891 Part B).
 		{"cmd/llm-bench/capture.go", "openCaptureDB", []string{"sqlitedsn.ResolveTarget", "os.Stat", "openCaptureTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
 		{"cmd/llm-bench/capture.go", "openCaptureTarget", []string{"sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
 		{"cmd/llm-bench/capture.go", "runCapture", []string{"openCaptureDB"}, append(slices.Clone(resolvers), "os.Stat", "sqlitedsn.")},

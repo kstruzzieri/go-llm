@@ -330,7 +330,7 @@ func TestOpenHardenedDBDiskReturnsTheOpenedFile(t *testing.T) {
 	})
 }
 
-// keyPlacementRow opens input through OpenRecordStore and checks the key beside
+// checkKeyPlacement opens input through OpenRecordStore and checks the key beside
 // disk, a record created and read back on a replacement connection.
 func checkKeyPlacement(t *testing.T, input, disk string, notBeside ...string) {
 	t.Helper()
@@ -347,7 +347,15 @@ func checkKeyPlacement(t *testing.T, input, disk string, notBeside ...string) {
 	// from the folder beside Disk.
 	// A plain relative input is the same file as Disk, so only URIs and
 	// absolute spellings can differ.
-	if runtime.GOOS != "windows" && (strings.HasPrefix(input, "file:") || filepath.IsAbs(input)) && input+".keys" != disk+".keys" {
+	// A raw spelling whose directory is a link (macOS /var) reaches the same
+	// folder as Disk, so compare after walking its directory.
+	raw := input
+	if filepath.IsAbs(input) {
+		if d, err := filepath.EvalSymlinks(filepath.Dir(input)); err == nil {
+			raw = filepath.Join(d, filepath.Base(input))
+		}
+	}
+	if runtime.GOOS != "windows" && (strings.HasPrefix(input, "file:") || filepath.IsAbs(input)) && raw+".keys" != disk+".keys" {
 		if _, err := os.Lstat(input + ".keys"); !os.IsNotExist(err) {
 			t.Fatalf("a key folder exists at the raw spelling %q: %v", input+".keys", err)
 		}
@@ -378,8 +386,12 @@ func TestOpenRecordStoreKeyPlacement(t *testing.T) {
 	unix := runtime.GOOS != "windows"
 	t.Run("absolute", func(t *testing.T) {
 		t.Chdir(t.TempDir())
-		p := filepath.Join(t.TempDir(), "a.db")
-		checkKeyPlacement(t, p, p)
+		dir := t.TempDir()
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkKeyPlacement(t, filepath.Join(dir, "a.db"), filepath.Join(real, "a.db"))
 	})
 	t.Run("relative plain", func(t *testing.T) {
 		dir := t.TempDir()
@@ -404,8 +416,12 @@ func TestOpenRecordStoreKeyPlacement(t *testing.T) {
 			t.Skip("a ? or # in a file name is Unix only")
 		}
 		t.Chdir(t.TempDir())
-		p := filepath.Join(t.TempDir(), "a?b#c.db")
-		checkKeyPlacement(t, sqlitetest.FileURI(t, p, ""), p)
+		dir := t.TempDir()
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkKeyPlacement(t, sqlitetest.FileURI(t, filepath.Join(dir, "a?b#c.db"), ""), filepath.Join(real, "a?b#c.db"))
 	})
 	t.Run("symlinked final component", func(t *testing.T) {
 		if !unix {
