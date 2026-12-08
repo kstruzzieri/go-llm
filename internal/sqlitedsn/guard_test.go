@@ -279,6 +279,10 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		// memory's own resolver, behind PrepareDBFile, SecureDBFiles and
 		// DefaultRecordKeyDir.
 		{"memory/open.go", "diskPath", []string{"sqlitedsn.ResolveTarget"}, reresolve},
+		// memory takes the record key folder from its open's Disk (#891 B2).
+		{"memory/open.go", "OpenRecordStore", []string{"openRecordStore"}, append(slices.Clone(reresolve), "DefaultRecordKeyDir")},
+		{"memory/open.go", "openRecordStore", []string{"open", "RecordKeyDirFor"}, append(slices.Clone(reresolve), "DefaultRecordKeyDir")},
+		{"memory/open.go", "DefaultRecordKeyDir", []string{"diskPath", "RecordKeyDirFor"}, reresolve},
 		{"provider/routing_feedback_sqlite.go", "OpenSQLiteFeedbackStore", resolveOpen, reresolve},
 		{"transcript/store.go", "Open", resolveOpen, reresolve},
 		// Golem -rag-db resolves once, inside the checked read-only opener,
