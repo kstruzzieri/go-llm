@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -479,73 +478,52 @@ func TestOpenRecordStoreKeyPlacement(t *testing.T) {
 	})
 }
 
-// checkLegacyRow: real keys only at legacy are refused with the typed error
-// naming the original spelling; with the same keys beside the disk too, the
-// store reopens on those keys, creating no new identity.
+// checkLegacyRow: keys only at legacy are refused with the typed error naming
+// the original spelling. With a different real key beside the disk too, the
+// store reopens on the Disk-side key: a record signed after the reopen verifies
+// against that folder and not against the legacy one.
 func checkLegacyRow(t *testing.T, input, legacy, keyDir string) {
 	t.Helper()
-	// Seed a real identity at legacy, as a pre-#648 run left it.
-	seed, err := OpenRecordStore(context.Background(), input, RecordStoreConfig{KeyDir: legacy})
+	ctx := context.Background()
+	// A real identity at legacy, made by a store of its own, as a pre-#648 run
+	// left it (a scratch database keeps this database's identity unset).
+	scratch, err := OpenRecordStore(ctx, filepath.Join(t.TempDir(), "legacy.db"), RecordStoreConfig{KeyDir: legacy})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := seed.Store().Create(context.Background(), CreateRecordParams{Kind: KindSemantic, Content: "signed", WorkspaceID: "ws"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = seed.Close()
-	_, err = OpenRecordStore(context.Background(), input, RecordStoreConfig{})
+	_ = scratch.Close()
+	_, err = OpenRecordStore(ctx, input, RecordStoreConfig{})
 	le := (*LegacyKeyDirError)(nil)
 	if !errors.As(err, &le) || *le != (LegacyKeyDirError{Path: input, Legacy: legacy, KeyDir: keyDir}) {
 		t.Fatalf("OpenRecordStore = %#v, want a *LegacyKeyDirError for %q", err, input)
 	}
-	// The operator's move, kept as a copy so both locations hold keys; then
-	// legacy loses its current key, so only the Disk side can serve the reopen.
-	if err := os.MkdirAll(keyDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	err = filepath.WalkDir(legacy, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(legacy, p)
-		dst := filepath.Join(keyDir, rel)
-		if d.IsDir() {
-			return os.MkdirAll(dst, 0o700)
-		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(dst, b, 0o600)
-	})
+	// A different real identity beside the disk, for this database.
+	diskSide, err := OpenRecordStore(ctx, input, RecordStoreConfig{KeyDir: keyDir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.ReadFile(filepath.Join(keyDir, "current.pem"))
+	_ = diskSide.Close()
+	legacyKey, err := os.ReadFile(filepath.Join(legacy, "current.pem"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(legacy, "current.pem")); err != nil {
-		t.Fatal(err)
+	diskKey, err := os.ReadFile(filepath.Join(keyDir, "current.pem"))
+	if err != nil || string(legacyKey) == string(diskKey) {
+		t.Fatalf("want two different keys, got equal=%v err=%v", string(legacyKey) == string(diskKey), err)
 	}
-	rt, err := OpenRecordStore(context.Background(), input, RecordStoreConfig{})
+	rt, err := OpenRecordStore(ctx, input, RecordStoreConfig{})
 	if err != nil {
 		t.Fatalf("with keys beside the disk too: %v", err)
 	}
 	defer func() { _ = rt.Close() }()
-	if id := rt.Store().CreatedKeyID(); id != "" {
-		t.Fatalf("reopen created key %q; want the existing identity", id)
+	if _, err := rt.Store().Create(ctx, CreateRecordParams{Kind: KindSemantic, Content: "after", WorkspaceID: "ws"}); err != nil {
+		t.Fatal(err)
 	}
-	after, err := os.ReadFile(filepath.Join(keyDir, "current.pem"))
-	if err != nil || string(after) != string(before) {
-		t.Fatalf("Disk-side key changed across the reopen: %v", err)
+	if report, err := AuditRecords(ctx, rt.db, keyDir); err != nil || report.Verified != 1 {
+		t.Fatalf("audit against the Disk-side keys = %+v, %v; want 1 verified", report, err)
 	}
-	if _, err := os.Stat(filepath.Join(legacy, "current.pem")); !os.IsNotExist(err) {
-		t.Fatalf("the reopen used the legacy folder: %v", err)
-	}
-	if got, err := rt.Store().Get(context.Background(), rec.ID, RecordAccess{WorkspaceID: "ws"}); err != nil || got.Content != "signed" {
-		t.Fatalf("record signed before the reopen = %q, %v", got.Content, err)
+	if report, err := AuditRecords(ctx, rt.db, legacy); err == nil {
+		t.Fatalf("audit against the legacy keys = %+v; want a failure", report)
 	}
 }
 
