@@ -18,7 +18,7 @@ import (
 // runs migrations, and re-secures the file. Test helper: production opens the
 // shared handle via openMemoryRuntime instead.
 func openMemoryStore(ctx context.Context, dbPath string) (*memory.SQLiteStore, *sql.DB, error) {
-	db, err := openMemoryDB(ctx, dbPath)
+	db, disk, err := openMemoryDB(ctx, dbPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -27,7 +27,7 @@ func openMemoryStore(ctx context.Context, dbPath string) (*memory.SQLiteStore, *
 		_ = db.Close()
 		return nil, nil, fmt.Errorf("golem: init memory store: %w", err)
 	}
-	if err := chmodDBFiles(dbPath); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		_ = db.Close()
 		return nil, nil, err
 	}

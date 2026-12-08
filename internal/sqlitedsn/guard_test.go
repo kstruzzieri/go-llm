@@ -316,6 +316,12 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		// closures.
 		{"cmd/golem/audit_memory.go", "auditMemory", []string{"memoryDBPathForWorkspace", "withAuditStore"}, []string{"memory.DefaultRecordKeyDir", "memory.AuditRecords", "sqlitedsn."}},
 		{"cmd/golem/audit_memory.go", "auditMemoryRecords", []string{"memory.RecordKeyDirFor", "memory.AuditRecords"}, []string{"memory.DefaultRecordKeyDir", "sqlitedsn."}},
+		// Golem's memory runtime keys and secures its open's Disk (#891 B2, B5).
+		{"cmd/golem/memory.go", "openMemoryDB", []string{"memory.OpenHardenedDBDisk"}, reresolve},
+		{"cmd/golem/memory.go", "secureMemoryDBFiles", []string{"memory.SecureResolvedDBFiles"}, reresolve},
+		{"cmd/golem/memory_records.go", "openMemoryRuntime", []string{"openMemoryDB", "openRecords", "chmodMemoryDBFiles"}, append(slices.Clone(reresolve), "memory.DefaultRecordKeyDir")},
+		{"cmd/golem/memory_records.go", "openRecords", []string{"memory.RecordKeyDirFor", "newMemoryRecordStore"}, append(slices.Clone(reresolve), "memory.DefaultRecordKeyDir")},
+		{"cmd/golem/memory_records.go", "appendAgentMemoryTools", nil, reresolve},
 	}
 	for _, opener := range inventory {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {

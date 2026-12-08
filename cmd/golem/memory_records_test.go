@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +20,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/signing"
 )
@@ -241,8 +245,14 @@ func TestRecordIncompleteSigningReportsRecovery(t *testing.T) {
 		t.Fatalf("expected just agent memory to be unavailable: %+v", rt)
 	}
 	defer func() { _ = rt.db.Close() }()
+	// The headline names the path Golem generated; rt.dbPath is the file
+	// SQLite opened, which differs under a symlinked temp folder (macOS /var).
+	shown, err := memoryDBPathForWorkspace(getenv, root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	e := storeEntry(rt.issues)
-	if got := partsText(e.headline); !strings.Contains(got, shortHome(dbPath)+" has no signing initialization marker") {
+	if got := partsText(e.headline); !strings.Contains(got, shortHome(shown)+" has no signing initialization marker") {
 		t.Errorf("headline = %q", got)
 	}
 	if got := partsText(e.reason); got != "Existing key ID: "+key.KeyID() {
@@ -356,7 +366,7 @@ func TestRecordsOnlyLegacyKeyDirLeavesSchemaAlone(t *testing.T) {
 	if rt.records != nil || len(rt.issues) != 1 || rt.issues[0].cause != storeKeysLegacy {
 		t.Fatalf("runtime %+v, want the legacy-key move alone", rt)
 	}
-	db, err := openMemoryDB(context.Background(), target)
+	db, _, err := openMemoryDB(context.Background(), target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,6 +465,108 @@ func TestRecordNonKeyFailureIsTheStores(t *testing.T) {
 	}
 }
 
+// openRecords keys the store beside disk, the file its open used, never
+// beside a fresh resolution of the raw dbPath: here dbPath is a link to
+// another file, so a re-resolution lands elsewhere (#891 B2).
+func TestOpenRecordsKeysBesideTheOpenedDisk(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.db")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "memories.db")
+	sqlitetest.Symlink(t, target, dbPath)
+	db, disk, err := openMemoryDB(t.Context(), filepath.Join(dir, "opened.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var rt memoryRuntime
+	if si := openRecords(t.Context(), func(string) string { return "" }, t.TempDir(), db, dbPath, disk, nil, &rt); si.feature != 0 || rt.records == nil {
+		t.Fatalf("openRecords = %+v, records %v", si, rt.records)
+	}
+	if _, err := os.Stat(filepath.Join(disk+".keys", "current.pem")); err != nil {
+		t.Fatalf("no key beside the opened file: %v", err)
+	}
+	for _, p := range []string{target + ".keys", dbPath + ".keys"} {
+		if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("keys placed by re-resolving dbPath at %s: %v", p, err)
+		}
+	}
+}
+
+// chmodMemoryDBFiles secures the opened file as named. The guard reads
+// function bodies, not this package-level default, so the default is pinned
+// here.
+func TestChmodMemoryDBFilesDefault(t *testing.T) {
+	if reflect.ValueOf(chmodMemoryDBFiles).Pointer() != reflect.ValueOf(memory.SecureResolvedDBFiles).Pointer() {
+		t.Fatal("chmodMemoryDBFiles must default to memory.SecureResolvedDBFiles, which secures the opened file without resolving it again")
+	}
+}
+
+// The memory runtime keeps the file SQLite opened (the walked path, through
+// a symlinked data folder), secures it, and hands it to the agent-memory
+// tools, whose writes re-secure it (#891 B2, B5). Windows SQLite opens the
+// link's own path, so there is no walked path to compare there.
+func TestMemoryRuntimeSecuresTheOpenedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink fixture is Unix-only")
+	}
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
+	real, root := t.TempDir(), t.TempDir()
+	link := filepath.Join(t.TempDir(), "data")
+	sqlitetest.Symlink(t, real, link)
+	walked, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(walked, "golem", "memories.db")
+	var secured []string
+	old := chmodMemoryDBFiles
+	chmodMemoryDBFiles = func(p string) error {
+		secured = append(secured, p)
+		return old(p)
+	}
+	t.Cleanup(func() { chmodMemoryDBFiles = old })
+	getenv := func(k string) string {
+		if k == "XDG_DATA_HOME" {
+			return link
+		}
+		return ""
+	}
+	rt := openMemoryRuntime(t.Context(), getenv, root, false, true, nil)
+	if len(rt.issues) != 0 || rt.records == nil {
+		t.Fatalf("openMemoryRuntime = %+v", rt)
+	}
+	t.Cleanup(func() { _ = rt.db.Close() })
+	if rt.dbPath != want || !slices.Equal(secured, []string{want}) {
+		t.Fatalf("runtime keeps %q and secured %q; want the opened file %q", rt.dbPath, secured, want)
+	}
+	if err := os.Chmod(rt.dbPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var create agent.Tool
+	for _, tool := range appendAgentMemoryTools(nil, rt.records, rt.dbPath, workspaceID(root), &session{id: "s"}) {
+		if tool.Spec().Name == agenttools.AgentMemoryCreateToolName {
+			create = tool
+		}
+	}
+	if create == nil {
+		t.Fatal("no agent_memory_create tool")
+	}
+	if res, err := create.Invoke(t.Context(), json.RawMessage(`{"content":"synthetic note"}`)); err != nil || res.IsError {
+		t.Fatalf("create = %+v, %v", res, err)
+	}
+	info, err := os.Stat(rt.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("mode after an agent-memory write = %o, want 600", got)
+	}
+}
+
 func TestRecordsFailedSlashWriteSecuresSidecars(t *testing.T) {
 	for _, fields := range [][]string{{"/records", "--forget", "missing"}, {"/records", "--promote", "missing", "semantic"}} {
 		sess, path := newTestReplWithRecords(t)
@@ -483,8 +595,8 @@ func TestRecordsFailedSlashWriteSecuresSidecars(t *testing.T) {
 func newTestReplWithRecords(t *testing.T) (*replSession, string) {
 	t.Helper()
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "memories.db")
-	db, err := openMemoryDB(ctx, dbPath)
+	// dbPath is the file the open used, as the runtime keeps it.
+	db, dbPath, err := openMemoryDB(ctx, filepath.Join(t.TempDir(), "memories.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
@@ -1022,7 +1134,7 @@ func TestRecordsTerminalIntegrityErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openMemoryDB(ctx, path)
+	db, _, err := openMemoryDB(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}

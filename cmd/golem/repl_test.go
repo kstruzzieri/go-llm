@@ -2636,8 +2636,7 @@ func (hostileReader) Read([]byte) (int, error) { return 0, errors.New(hostileTex
 func closedMemorySession(t *testing.T) *replSession {
 	t.Helper()
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "memories.db")
-	db, err := openMemoryDB(ctx, path)
+	db, path, err := openMemoryDB(ctx, filepath.Join(t.TempDir(), "memories.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

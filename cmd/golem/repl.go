@@ -141,7 +141,7 @@ type replSession struct {
 	strictApproval bool
 
 	memory       *memory.SQLiteStore // nil => memory disabled (-no-memory or open failed)
-	memoryDBPath string              // used to re-secure SQLite sidecars after writes
+	memoryDBPath string              // the database file SQLite opened (the resolved Disk); re-secured after writes
 	workspaceID  string              // stable id used to scope memory create/list/search
 
 	records *memory.MemoryRecordStore // nil => agent memory disabled (-agent-memory absent or open failed)
