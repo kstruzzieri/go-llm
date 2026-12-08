@@ -61,17 +61,9 @@ func runCapture(ctx context.Context, opts captureOptions) (captureResult, error)
 	if strings.TrimSpace(opts.DBPath) == "" {
 		return captureResult{}, fmt.Errorf("capture db path is required")
 	}
-	info, err := os.Stat(opts.DBPath)
+	db, disk, err := openCaptureDB(ctx, opts.DBPath)
 	if err != nil {
-		return captureResult{}, fmt.Errorf("stat capture db %q: %w", opts.DBPath, err)
-	}
-	if info.IsDir() {
-		return captureResult{}, fmt.Errorf("capture db %q is a directory", opts.DBPath)
-	}
-
-	db, err := openReadOnlySQLite(opts.DBPath)
-	if err != nil {
-		return captureResult{}, fmt.Errorf("open capture db %q: %w", opts.DBPath, err)
+		return captureResult{}, err
 	}
 	defer func() { _ = db.Close() }()
 
@@ -80,7 +72,7 @@ func runCapture(ctx context.Context, opts captureOptions) (captureResult, error)
 	// conversations with no distinct rendered request.
 	messagesCol := "messages"
 	if has, herr := columnExists(ctx, db, "conversations", "rendered_messages"); herr != nil {
-		return captureResult{}, fmt.Errorf("inspect capture db %q: %w", opts.DBPath, herr)
+		return captureResult{}, fmt.Errorf("inspect capture db %q: %w", disk, herr)
 	} else if has {
 		messagesCol = "CASE WHEN rendered_messages != '' THEN rendered_messages ELSE messages END"
 	}
@@ -115,25 +107,39 @@ func columnExists(ctx context.Context, db *sql.DB, table, col string) (bool, err
 	return false, rows.Err()
 }
 
-func openReadOnlySQLite(path string) (*sql.DB, error) {
-	abs, err := filepath.Abs(path)
+// openCaptureDB resolves path once (a plain file name, never a URI), checks
+// the file SQLite will open, and opens that same Target read-only. The string
+// is the resolved file, for later error text (#891).
+func openCaptureDB(ctx context.Context, path string) (*sql.DB, string, error) {
+	t, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Literal, Policy: sqlitedsn.LiveReadOnly})
 	if err != nil {
-		return nil, err
+		return nil, "", fmt.Errorf("resolve capture db: %w", err)
 	}
-	u, err := sqlitedsn.FileURL(abs)
+	info, err := os.Stat(t.Disk)
 	if err != nil {
-		return nil, err
+		return nil, "", fmt.Errorf("stat capture db %q: %w", t.Disk, err)
 	}
-	q := u.Query()
-	q.Set("mode", "ro")
-	q.Add("_pragma", "query_only(1)")
-	u.RawQuery = q.Encode()
+	if info.IsDir() {
+		return nil, "", fmt.Errorf("capture db %q is a directory", t.Disk)
+	}
+	db, err := openCaptureTarget(ctx, t)
+	if err != nil {
+		return nil, "", fmt.Errorf("open capture db %q: %w", t.Disk, err)
+	}
+	return db, t.Disk, nil
+}
 
-	db, err := sql.Open("sqlite", u.String())
+// openCaptureTarget opens t's DSN and confirms SQLite opened t's Disk.
+func openCaptureTarget(ctx context.Context, t sqlitedsn.Target) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", t.DSN)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if err := sqlitedsn.CheckMainFile(ctx, db, t.Disk); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 

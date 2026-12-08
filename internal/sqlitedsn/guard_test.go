@@ -299,6 +299,10 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"cmd/llm-bench/judge_cache.go", "judgeCacheRun.open", []string{"openJudgeCacheTarget"}, resolvers},
 		{"cmd/llm-bench/judge_cache.go", "openJudgeCacheTarget", []string{"sqlitedsn.CheckMainFile"}, resolvers},
 		{"cmd/llm-bench/main.go", "refuseReportCacheAlias", []string{"pathsAlias"}, resolvers},
+		// llm-bench -capture-db resolves once (#891 Part B).
+		{"cmd/llm-bench/capture.go", "openCaptureDB", []string{"sqlitedsn.ResolveTarget", "os.Stat", "openCaptureTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
+		{"cmd/llm-bench/capture.go", "openCaptureTarget", []string{"sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
+		{"cmd/llm-bench/capture.go", "runCapture", []string{"openCaptureDB"}, append(slices.Clone(resolvers), "os.Stat", "sqlitedsn.")},
 	}
 	for _, opener := range inventory {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {
