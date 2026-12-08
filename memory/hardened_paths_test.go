@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -197,6 +199,12 @@ func TestOpenRecordStoreKeysBesideTheOpenedDisk(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")
+	// b is a real database file, so the hardening that follows the open acts on it.
+	bdb, _, err := openHardenedDB(context.Background(), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bdb.Close()
 	open := func(ctx context.Context, path string) (*sql.DB, string, error) {
 		db, _, err := openHardenedDB(ctx, path)
 		return db, b, err
@@ -217,38 +225,63 @@ func TestOpenRecordStoreKeysBesideTheOpenedDisk(t *testing.T) {
 // TestRecordKeyDirFor: the default key folder for an input whose resolved file
 // is already known.
 func TestRecordKeyDirFor(t *testing.T) {
-	t.Run("no file", func(t *testing.T) {
-		_, err := RecordKeyDirFor(":memory:", "")
-		if err == nil || !strings.Contains(err.Error(), "names no database file") || !strings.Contains(err.Error(), `":memory:"`) {
-			t.Fatalf("err = %v, want the no-database-file error quoting the input", err)
-		}
-	})
-	t.Run("beside the disk", func(t *testing.T) {
-		d := filepath.Join(t.TempDir(), "d.db")
-		got, err := RecordKeyDirFor(filepath.Join(t.TempDir(), "p.db"), d)
-		if err != nil || got != d+".keys" {
-			t.Fatalf("RecordKeyDirFor = %q, %v; want %q", got, err, d+".keys")
-		}
-	})
-	t.Run("legacy", func(t *testing.T) {
+	type keyDirCase struct {
+		name string
+		// setup returns the input and the resolved file, after preparing the
+		// working folder.
+		setup   func(t *testing.T) (path, disk string)
+		want    func(path, disk string) string // "" for an error
+		wantErr func(path, disk string) error  // nil: just the no-file text
+	}
+	legacyErr := func(path, disk string) error {
+		return &LegacyKeyDirError{Path: path, Legacy: path + ".keys", KeyDir: disk + ".keys"}
+	}
+	paths := func(t *testing.T) (string, string) {
 		dir := t.TempDir()
 		t.Chdir(dir)
-		p, d := filepath.Join(dir, "p.db"), filepath.Join(dir, "d.db")
-		if err := os.MkdirAll(p+".keys", 0o700); err != nil {
-			t.Fatal(err)
-		}
-		_, err := RecordKeyDirFor(p, d)
-		le := (*LegacyKeyDirError)(nil)
-		if !errors.As(err, &le) || *le != (LegacyKeyDirError{Path: p, Legacy: p + ".keys", KeyDir: d + ".keys"}) {
-			t.Fatalf("err = %#v, want the legacy refusal for %q", err, p)
-		}
-		if err := os.MkdirAll(d+".keys", 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := RecordKeyDirFor(p, d); err != nil || got != d+".keys" {
-			t.Fatalf("with keys beside the disk: %q, %v; want %q", got, err, d+".keys")
-		}
-	})
+		return filepath.Join(dir, "p.db"), filepath.Join(dir, "d.db")
+	}
+	cases := []keyDirCase{
+		{name: "no file", setup: func(*testing.T) (string, string) { return ":memory:", "" }},
+		{name: "beside the disk", setup: paths, want: func(_, disk string) string { return disk + ".keys" }},
+		{name: "legacy only", setup: func(t *testing.T) (string, string) {
+			p, d := paths(t)
+			if err := os.MkdirAll(p+".keys", 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return p, d
+		}, wantErr: legacyErr},
+		{name: "legacy and disk keys", setup: func(t *testing.T) (string, string) {
+			p, d := paths(t)
+			for _, k := range []string{p + ".keys", d + ".keys"} {
+				if err := os.MkdirAll(k, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return p, d
+		}, want: func(_, disk string) string { return disk + ".keys" }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path, disk := c.setup(t)
+			got, err := RecordKeyDirFor(path, disk)
+			switch {
+			case c.want != nil:
+				if err != nil || got != c.want(path, disk) {
+					t.Fatalf("RecordKeyDirFor = %q, %v; want %q", got, err, c.want(path, disk))
+				}
+			case c.wantErr != nil:
+				le := (*LegacyKeyDirError)(nil)
+				if !errors.As(err, &le) || *le != *c.wantErr(path, disk).(*LegacyKeyDirError) {
+					t.Fatalf("err = %#v, want %#v", err, c.wantErr(path, disk))
+				}
+			default:
+				if err == nil || !strings.Contains(err.Error(), "names no database file") || !strings.Contains(err.Error(), strconv.Quote(path)) {
+					t.Fatalf("err = %v, want the no-database-file error quoting the input", err)
+				}
+			}
+		})
+	}
 }
 
 // TestOpenHardenedDBDiskReturnsTheOpenedFile: the returned file is the one
@@ -310,6 +343,16 @@ func checkKeyPlacement(t *testing.T, input, disk string, notBeside ...string) {
 	if _, err := os.Stat(disk + ".keys/current.pem"); err != nil {
 		t.Fatalf("signing key not beside %q: %v", disk, err)
 	}
+	// The raw spelling plus ".keys" (a path under the working folder, which
+	// callers keep inside t.TempDir()) must stay absent wherever it differs
+	// from the folder beside Disk.
+	// A plain relative input is the same file as Disk, so only URIs and
+	// absolute spellings can differ.
+	if runtime.GOOS != "windows" && (strings.HasPrefix(input, "file:") || filepath.IsAbs(input)) && input+".keys" != disk+".keys" {
+		if _, err := os.Lstat(input + ".keys"); !os.IsNotExist(err) {
+			t.Fatalf("a key folder exists at the raw spelling %q: %v", input+".keys", err)
+		}
+	}
 	for _, p := range notBeside {
 		if _, err := os.Lstat(p + ".keys"); !os.IsNotExist(err) {
 			t.Fatalf("a key folder was made beside the spelling %q: %v", p, err)
@@ -335,6 +378,7 @@ func TestOpenRecordStoreKeyPlacement(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	unix := runtime.GOOS != "windows"
 	t.Run("absolute", func(t *testing.T) {
+		t.Chdir(t.TempDir())
 		p := filepath.Join(t.TempDir(), "a.db")
 		checkKeyPlacement(t, p, p)
 	})
@@ -360,6 +404,7 @@ func TestOpenRecordStoreKeyPlacement(t *testing.T) {
 		if !unix {
 			t.Skip("a ? or # in a file name is Unix only")
 		}
+		t.Chdir(t.TempDir())
 		p := filepath.Join(t.TempDir(), "a?b#c.db")
 		checkKeyPlacement(t, sqlitetest.FileURI(t, p, ""), p)
 	})
@@ -367,6 +412,7 @@ func TestOpenRecordStoreKeyPlacement(t *testing.T) {
 		if !unix {
 			t.Skip("Unix link walking")
 		}
+		t.Chdir(t.TempDir())
 		base := t.TempDir()
 		realDB := filepath.Join(base, "real.db")
 		if err := os.WriteFile(realDB, nil, 0o600); err != nil {
@@ -384,6 +430,7 @@ func TestOpenRecordStoreKeyPlacement(t *testing.T) {
 		if !unix {
 			t.Skip("Unix link walking")
 		}
+		t.Chdir(t.TempDir())
 		base := t.TempDir()
 		sub := filepath.Join(base, "real", "sub")
 		if err := os.MkdirAll(sub, 0o700); err != nil {
@@ -424,30 +471,82 @@ func TestOpenRecordStoreKeyPlacement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The legacy name "file:a/b.db.keys" is relative to the working folder.
+		if err := os.Mkdir("file:a", 0o700); err != nil {
+			t.Fatal(err)
+		}
 		checkLegacyRow(t, "file:a/b.db", "file:a/b.db.keys", filepath.Join(real, "a", "b.db.keys"))
 	})
 }
 
-// checkLegacyRow: keys only at legacy are refused with the typed error naming
-// the original spelling; with keys beside the disk too, the store opens.
+// checkLegacyRow: real keys only at legacy are refused with the typed error
+// naming the original spelling; with the same keys beside the disk too, the
+// store reopens on those keys, creating no new identity.
 func checkLegacyRow(t *testing.T, input, legacy, keyDir string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Join(legacy, "trusted"), 0o700); err != nil {
+	// Seed a real identity at legacy, as a pre-#648 run left it.
+	seed, err := OpenRecordStore(context.Background(), input, RecordStoreConfig{KeyDir: legacy})
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err := OpenRecordStore(context.Background(), input, RecordStoreConfig{})
+	rec, err := seed.Store().Create(context.Background(), CreateRecordParams{Kind: KindSemantic, Content: "signed", WorkspaceID: "ws"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = seed.Close()
+	_, err = OpenRecordStore(context.Background(), input, RecordStoreConfig{})
 	le := (*LegacyKeyDirError)(nil)
 	if !errors.As(err, &le) || *le != (LegacyKeyDirError{Path: input, Legacy: legacy, KeyDir: keyDir}) {
 		t.Fatalf("OpenRecordStore = %#v, want a *LegacyKeyDirError for %q", err, input)
 	}
+	// The operator's move, kept as a copy so both locations hold keys; then
+	// legacy loses its current key, so only the Disk side can serve the reopen.
 	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err = filepath.WalkDir(legacy, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(legacy, p)
+		dst := filepath.Join(keyDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dst, 0o700)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dst, b, 0o600)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(keyDir, "current.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(legacy, "current.pem")); err != nil {
 		t.Fatal(err)
 	}
 	rt, err := OpenRecordStore(context.Background(), input, RecordStoreConfig{})
 	if err != nil {
 		t.Fatalf("with keys beside the disk too: %v", err)
 	}
-	_ = rt.Close()
+	defer func() { _ = rt.Close() }()
+	if id := rt.Store().CreatedKeyID(); id != "" {
+		t.Fatalf("reopen created key %q; want the existing identity", id)
+	}
+	after, err := os.ReadFile(filepath.Join(keyDir, "current.pem"))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("Disk-side key changed across the reopen: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(legacy, "current.pem")); !os.IsNotExist(err) {
+		t.Fatalf("the reopen used the legacy folder: %v", err)
+	}
+	if got, err := rt.Store().Get(context.Background(), rec.ID, RecordAccess{WorkspaceID: "ws"}); err != nil || got.Content != "signed" {
+		t.Fatalf("record signed before the reopen = %q, %v", got.Content, err)
+	}
 }
 
 // TestOpenRecordStoreInMemory: an in-memory input has no file to keep keys
