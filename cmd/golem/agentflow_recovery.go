@@ -115,9 +115,6 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 	if err == nil {
 		state, err = client.NextAction(ctx)
 	}
-	// What the failed call's return knew: an interrupt, not a deadline
-	// (#917 F3, R1).
-	interrupted := interruptedCtx(ctx)
 	if err != nil {
 		if state.RawJSON != nil {
 			if jsonOutput {
@@ -132,7 +129,8 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 			return statusExit(3)
 		}
 		if !jsonOutput {
-			_, _ = fmt.Fprintf(out, "agentflow status unavailable: %s\n", agentflowFailureText(err, "agentflow could not be reached", interrupted))
+			// An interrupt, not a deadline (#917 F3, R1).
+			_, _ = fmt.Fprintf(out, "agentflow status unavailable: %s\n", agentflowFailureText(err, "agentflow could not be reached", interruptedCtx(ctx)))
 			return statusExit(3)
 		}
 		// JSON mode: only golem's words reach stderr (printed by main): an
