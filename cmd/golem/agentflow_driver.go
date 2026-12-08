@@ -1344,15 +1344,18 @@ type taskApprover struct {
 
 var _ agent.KeyedApprover = taskApprover{}
 
-// reasonLine returns the first line of a file-tool preview when it carries
-// agenttools.HarnessReferenceReasonPrefix (#784). Approvers print it and never
-// decide on it.
-func reasonLine(preview string) (string, bool) {
-	first, _, _ := strings.Cut(preview, "\n")
-	if !strings.HasPrefix(first, agenttools.HarnessReferenceReasonPrefix) {
-		return "", false
-	}
-	return first, true
+// harnessReasonNotice is the unattended approvers' second denial line when a
+// file-tool preview opens with agenttools.HarnessReferenceReasonPrefix (#784).
+// The reason itself names paths a repository file chose, such as a CLAUDE.md
+// import, so the line is golem's own words (#917 F1); the model's tool result
+// keeps the preview.
+const harnessReasonNotice = "golem: the harness check needs interactive approval for this write"
+
+// hasHarnessReason reports a file-tool preview whose first line carries
+// agenttools.HarnessReferenceReasonPrefix. Approvers print harnessReasonNotice
+// for it and never decide on it.
+func hasHarnessReason(preview string) bool {
+	return strings.HasPrefix(preview, agenttools.HarnessReferenceReasonPrefix)
 }
 
 // Approve delegates with no key, so a file-tool call reaching the plain entry
@@ -1369,8 +1372,8 @@ func (a taskApprover) ApproveKeyed(_ context.Context, call provider.ToolCall, pr
 		if a.notices != nil {
 			_, _ = fmt.Fprintf(a.notices, "golem: task step denied %s: harness file (%s)\n",
 				call.Function.Name, agenttools.HarnessApprovalNotice)
-			if reason, ok := reasonLine(preview); ok {
-				_, _ = fmt.Fprintln(a.notices, "golem: "+reason)
+			if hasHarnessReason(preview) {
+				_, _ = fmt.Fprintln(a.notices, harnessReasonNotice)
 			}
 		}
 		return agent.ApprovalDecision{}, nil

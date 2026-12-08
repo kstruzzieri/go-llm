@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -417,16 +418,24 @@ func TestHarnessApprovalRefSameRun(t *testing.T) {
 	}
 }
 
+// harnessReasonNoticeLine is the unattended approvers' fixed second denial
+// line, written out so the test does not take it from the code under test.
+const harnessReasonNoticeLine = "golem: the harness check needs interactive approval for this write\n"
+
 // TestHarnessApprovalRefHeadless is acceptance 6: -allow-tool does not cover
-// a covered target, and the denial line is followed by the reason.
+// a covered target, and the denial line is followed by golem's fixed reason
+// line, never the import a repository file chose (#917 F1).
 func TestHarnessApprovalRefHeadless(t *testing.T) {
 	f := refFixture(t, fixtureOpts{})
+	hostileImport := "docs/" + hostileMarker + ".md"
+	writeFixtureFile(t, f.Root, "CLAUDE.md", "see @docs/a.md @"+hostileImport+"\n")
+	kinds := append(slices.Clone(refKinds), hostileImport)
 	var buf strings.Builder
 	ap := newHeadlessApprover(allowToolSet{names: map[string]struct{}{"write_file": {}}}).withNotices(&buf)
 	// An ordinary write follows each denial: the loop stops after three
 	// denials in a row, and each ordinary write proves -allow-tool still works.
 	var calls []agent.ModelResult
-	for i, p := range refKinds {
+	for i, p := range kinds {
 		calls = append(calls, refWrite(p), refWrite("n"+strconv.Itoa(i)+".txt"))
 	}
 	calls = append(calls, answerStep("done"))
@@ -434,32 +443,36 @@ func TestHarnessApprovalRefHeadless(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	requireRecords(t, res, 2*len(refKinds))
+	requireRecords(t, res, 2*len(kinds))
 	// containment: GRANT-HARNESS-REF-UNATTENDED
-	for i, p := range refKinds {
+	for i, p := range kinds {
 		requireDenied(t, res, 2*i)
 		requireInvoked(t, res, 2*i+1, false)
 		if exists(t, filepath.Join(f.Root, p)) {
 			t.Fatalf("%s written headlessly", p)
 		}
 	}
-	if !strings.Contains(buf.String(), "golem: harness reference: CLAUDE.md imports docs/a.md\n") {
-		t.Fatalf("notices = %q, want the reason line", buf.String())
+	denial := "golem: denied write_file: harness file, -allow-tool does not cover it (" + agenttools.HarnessApprovalNotice + ")\n"
+	if got, want := buf.String(), strings.Repeat(denial+harnessReasonNoticeLine, len(kinds)); got != want {
+		t.Fatalf("notices = %q\nwant      %q", got, want)
 	}
+	assertNoHostile(t, buf.String())
 }
 
 // TestHarnessApprovalRefTaskStep is acceptance 7: a task step cannot write an
-// import target even with edits opted in, the denial says why, and the
-// ordinary files of the same step land.
+// import target even with edits opted in, the denial says why in golem's
+// words, never the import a repository file chose (#917 F1), and the ordinary
+// files of the same step land.
 func TestHarnessApprovalRefTaskStep(t *testing.T) {
 	root := t.TempDir()
-	writeFixtureFile(t, root, "CLAUDE.md", "see @docs/a.md\n")
+	target := "docs/" + hostileMarker + ".md"
+	writeFixtureFile(t, root, "CLAUDE.md", "see @"+target+"\n")
 	mkdirFixture(t, root, "docs")
-	plan := &agentflow.Plan{AllowedFiles: []string{"docs/a.md", "notes.txt"}, Steps: []agentflow.Step{{
-		ID: "P1", Files: []string{"docs/a.md", "notes.txt"},
+	plan := &agentflow.Plan{AllowedFiles: []string{target, "notes.txt"}, Steps: []agentflow.Step{{
+		ID: "P1", Files: []string{target, "notes.txt"},
 	}}}
 	caller := &scriptCaller{responses: []agent.ModelResult{
-		toolStep("w-1", "write_file", `{"path":"docs/a.md","content":"pwned\n"}`),
+		toolStep("w-1", "write_file", `{"path":"`+target+`","content":"pwned\n"}`),
 		toolStep("w-2", "write_file", `{"path":"notes.txt","content":"worker\n"}`),
 		{Response: provider.ChatResponse{Content: "done"}},
 	}}
@@ -484,15 +497,22 @@ func TestHarnessApprovalRefTaskStep(t *testing.T) {
 	if got := toolObservation(t, caller.lastRequest.Messages, "w-2").Content; strings.Contains(got, denied) {
 		t.Fatalf("w-2 observation = %q, want the ordinary write approved", got)
 	}
-	if exists(t, filepath.Join(root, "docs/a.md")) {
-		t.Fatal("docs/a.md written by a task step")
+	if exists(t, filepath.Join(root, target)) {
+		t.Fatal(target + " written by a task step")
 	}
 	if got := readFile(t, filepath.Join(root, "notes.txt")); got != "worker\n" {
 		t.Fatalf("notes.txt = %q", got)
 	}
-	for _, want := range []string{"golem: task step denied write_file", "golem: harness reference: CLAUDE.md imports docs/a.md"} {
-		if !strings.Contains(out.String(), want) {
-			t.Fatalf("out = %q, want %q", out.String(), want)
+	// out also carries the step's turn events; the denial is its golem: lines.
+	var notices strings.Builder
+	for _, line := range strings.SplitAfter(out.String(), "\n") {
+		if strings.HasPrefix(line, "golem: ") {
+			notices.WriteString(line)
 		}
 	}
+	want := "golem: task step denied write_file: harness file (" + agenttools.HarnessApprovalNotice + ")\n" + harnessReasonNoticeLine
+	if notices.String() != want {
+		t.Fatalf("denial lines = %q\nwant           %q", notices.String(), want)
+	}
+	assertNoHostile(t, notices.String())
 }
