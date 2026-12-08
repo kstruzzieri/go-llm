@@ -114,6 +114,10 @@ func TestTaskFailureBlockOutcome(t *testing.T) {
 			want: "agentflow task failed: agentflow run exited 1; golem could not confirm the attempt was recorded as blocked; agentflow block-step exited 2\n"},
 		{name: "block failed after a cancelled step", stepErr: fmt.Errorf("chat: %w", context.Canceled), blockErr: blockFail,
 			want: "agentflow task failed: interrupted; golem could not confirm the attempt was recorded as blocked; agentflow block-step exited 2\n"},
+		// The block's command is never the main cause, even when the step's
+		// own failure names nothing golem can say (Review Focus 2).
+		{name: "block failed after an opaque step failure", stepErr: errors.New(hostileText), blockErr: blockFail,
+			want: "agentflow task failed: the task did not finish; golem could not confirm the attempt was recorded as blocked; agentflow block-step exited 2\n"},
 		{name: "block failed without a typed cause", blockErr: errors.New(hostileText),
 			want: "agentflow task failed: agentflow run exited 1; golem could not confirm the attempt was recorded as blocked\n"},
 		{name: "block failed after a protected step", stepErr: canaryAbort(), blockErr: blockFail,
@@ -354,6 +358,26 @@ func TestResumeDirectBlocks(t *testing.T) {
 			}
 		})
 	}
+	// The resume writer's twin of the task row: a resumed step's opaque
+	// failure whose block also fails never names the block as the cause.
+	t.Run("resumed step whose block fails after an opaque failure", func(t *testing.T) {
+		fixture := newResumeFixture(t)
+		fixture.useAdvisoryLease()
+		inFlight := fixture.attemptState(t, "validation_missing", []agentflow.ResumabilityGate{{Kind: "command", Label: "go test ./...", Status: "missing"}})
+		inFlight.Resumability.Attempt.ID = "A-P1"
+		af := &fakeAF{nextSteps: []string{"P1"}, nextActions: []agentflow.NextActionState{fixture.noAttemptState(t, "step_unclaimed", true), inFlight},
+			failAt: map[string]error{"block-step": blockErr}}
+		d := &driver{af: af, plan: recoveryPlan(), runStep: func(context.Context, agentflow.Step, string, string) error { return errors.New(hostileText) }}
+		_, err := d.resume(context.Background(), fixture.root, fixture.planJSON, nil)
+		if want := "step P1 attempt A-P1: " + hostileText + "; record blocked attempt: " + blockErr.Error(); err == nil || err.Error() != want || !errors.As(err, new(*attemptBlockFailedError)) {
+			t.Fatalf("Error() = %v (%T)\nwant %s from *attemptBlockFailedError", err, err, want)
+		}
+		line := resumeLine(err)
+		assertNoHostile(t, line)
+		if want := "agentflow resume failed: the resume did not finish; golem could not confirm the attempt was recorded as blocked; agentflow block-step exited 2\n"; line != want {
+			t.Errorf("resume line = %q\nwant          %q", line, want)
+		}
+	})
 }
 
 // TestTaskFailureInterrupted: an interrupted task says so on its one line
