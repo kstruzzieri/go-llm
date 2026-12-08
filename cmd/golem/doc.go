@@ -376,8 +376,9 @@
 // and Agentflow task steps print "golem: task step denied <tool>: harness
 // file (<notice>)" and the same line, never the reason, which names paths a
 // repository file chose. Parallel Agentflow promotion refuses a whole batch,
-// writes and deletions, with "refuse parallel promotion: <path>: <reason>"
-// and applies nothing. Residuals: other variables and run-time command behavior;
+// writes and deletions, applies nothing and prints "agentflow task failed:
+// the task did not finish", never the covered path or the reason.
+// Residuals: other variables and run-time command behavior;
 // ancestor files below the fixed paths; skipped folders; permission rules
 // that are not commands; Copilot #file: references, YAML configuration,
 // custom Gemini contextFileName names, skill scripts mentioned in prose and

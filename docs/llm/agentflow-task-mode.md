@@ -331,8 +331,8 @@ directly into the existing serial step/tail driver. Before that tail calls
 of the task driver order in
 [Workflow routing in task mode](#workflow-routing-in-task-mode)). If AgentFlow
 still reports step or attempt work at that check, resume exits 1 without
-running `finish-run` or building a proof, names the state and step, and sends
-you to `-agentflow-status`, which reports whether `-agentflow-resume` can
+running `finish-run` or building a proof, names the state (not the step, whose
+id is AgentFlow's text), and sends you to `-agentflow-status`, which reports whether `-agentflow-resume` can
 recover. With Golem as the only writer this cannot happen; it catches an
 attempt another writer opened while resume ran. A failed check call also stops
 resume with exit 1 before `finish-run`.
@@ -938,8 +938,9 @@ eligible; either flag anywhere in the tracked canonical tree disables the
 optional cohort so gates cannot verify different bytes in a fresh worktree.
 Sparse checkouts carry those flags pervasively, so parallel mode always runs
 serially there. A dirty or non-toplevel canonical root is not a fallback case:
-task mode refuses to start and names the offending path, because promotion
-must never race uncommitted work.
+task mode refuses to start, because promotion must never race uncommitted
+work. It prints `agentflow task failed: the task did not finish` without the
+offending path, a name the repository chose; `git status` shows it.
 Each worker runs fresh in its own detached worktree after an opaque
 copy of canonical `.agent/` state. Golem validates worker diffs, promotes only
 those source bytes, and lets AgentFlow perform dry-run then real ledger
@@ -948,7 +949,8 @@ continues serially in the canonical root, which calls `finish-run` exactly
 once.
 
 Deterministic promotion, dry-run, or collision failures roll back canonical
-promotion; collision errors name each reported collision kind. During
+promotion; a collision prints `agentflow task failed: the worker ledgers
+collided`, without AgentFlow's collision kinds. During
 integration Golem holds an exclusive OS-level file lock under the Git dir —
 the kernel releases it if the process dies, so a crash cannot leave the
 workspace permanently locked, and the lock file itself persists between runs
