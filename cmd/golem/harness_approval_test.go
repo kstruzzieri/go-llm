@@ -514,5 +514,7 @@ func TestHarnessApprovalRefTaskStep(t *testing.T) {
 	if notices.String() != want {
 		t.Fatalf("denial lines = %q\nwant           %q", notices.String(), want)
 	}
-	assertNoHostile(t, notices.String())
+	// The whole stream, not only its golem: lines: a raw preview on a line of
+	// its own must not slip past the filter above (#917 R7).
+	assertNoHostile(t, out.String())
 }

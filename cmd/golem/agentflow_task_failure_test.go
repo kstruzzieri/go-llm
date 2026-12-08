@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -442,19 +443,57 @@ func stalledAgentflowOnPath(t *testing.T, ready string, code int) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-// cancelWhenReady cancels once ready exists: AgentFlow is running.
+// cancelWhenReady cancels once ready exists: AgentFlow is running. The
+// watcher stops with t, which waits for it, and only t's own goroutine
+// reports a watcher that gave up waiting (#917 R7).
 func cancelWhenReady(t *testing.T, ready string, cancel context.CancelFunc) {
 	t.Helper()
+	stop, timedOut := make(chan struct{}), make(chan bool, 1)
 	go func() {
-		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		deadline := time.After(20 * time.Second)
+		for {
 			if _, err := os.Stat(ready); err == nil {
 				cancel()
+				timedOut <- false
 				return
 			}
+			select {
+			case <-stop:
+				timedOut <- false
+				return
+			case <-deadline:
+				cancel()
+				timedOut <- true
+				return
+			case <-tick.C:
+			}
 		}
-		t.Error("agentflow never started")
-		cancel()
 	}()
+	t.Cleanup(func() {
+		close(stop)
+		if <-timedOut {
+			t.Error("agentflow never started")
+		}
+	})
+}
+
+// TestCancelWhenReadyStopsWithItsTest: the readiness watcher stops when its
+// test ends, so a ready file made afterwards cancels nothing (#917 R7).
+func TestCancelWhenReadyStopsWithItsTest(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "ready")
+	var calls atomic.Int32
+	t.Run("ends before ready", func(t *testing.T) {
+		cancelWhenReady(t, ready, func() { calls.Add(1) })
+	})
+	if err := os.WriteFile(ready, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("the watcher outlived its test: cancel ran %d times", n)
+	}
 }
 
 // TestAgentflowKilledByInterrupt: an interrupt that kills a running AgentFlow
