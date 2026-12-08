@@ -2635,6 +2635,7 @@ func (hostileReader) Read([]byte) (int, error) { return 0, errors.New(hostileTex
 // database/sql's own text.
 func closedMemorySession(t *testing.T) *replSession {
 	t.Helper()
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
 	ctx := context.Background()
 	db, path, err := openMemoryDB(ctx, filepath.Join(t.TempDir(), "memories.db"))
 	if err != nil {

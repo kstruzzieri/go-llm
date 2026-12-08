@@ -81,6 +81,7 @@ func TestMemorySystemFragment(t *testing.T) {
 }
 
 func TestOpenMemoryStoreHardening(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
 	dbPath := filepath.Join(t.TempDir(), "memories.db")
 	store, db, err := openMemoryStore(context.Background(), dbPath)
 	if err != nil {
@@ -104,6 +105,7 @@ func TestOpenMemoryStoreHardening(t *testing.T) {
 
 func newTestReplWithMemory(t *testing.T) (*replSession, string) {
 	t.Helper()
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
 	dbPath := filepath.Join(t.TempDir(), "memories.db")
 	store, db, err := openMemoryStore(context.Background(), dbPath)
 	if err != nil {

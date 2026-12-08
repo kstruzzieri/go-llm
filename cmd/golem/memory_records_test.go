@@ -216,6 +216,7 @@ func TestRecordSigningFailurePreservesUserMemory(t *testing.T) {
 
 // A first open can publish the key and exit before committing the marker.
 func TestRecordIncompleteSigningReportsRecovery(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
 	data, root := t.TempDir(), t.TempDir()
 	getenv := func(name string) string {
 		if name == "XDG_DATA_HOME" {
@@ -334,6 +335,7 @@ func TestRecordLegacyKeyDirIsTheMove(t *testing.T) {
 // any migration runs: the schema of the database they belong to is left as
 // it was.
 func TestRecordsOnlyLegacyKeyDirLeavesSchemaAlone(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
 	home := t.TempDir()
 	getenv := func(k string) string {
 		if k == "HOME" {
@@ -567,6 +569,62 @@ func TestMemoryRuntimeSecuresTheOpenedFile(t *testing.T) {
 	}
 }
 
+// A memories.db that is a symlink to another file is opened at its target:
+// the resolver follows a symlinked final component. The runtime secures the
+// target and its sidecars, and leaves a stray -wal beside the link, a file
+// SQLite never uses, as it found it (#891 B2). Windows SQLite opens the
+// link's own path.
+func TestMemoryRuntimeLeavesStraySidecarsAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink fixture is Unix-only")
+	}
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
+	data, root := t.TempDir(), t.TempDir()
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(realDir, "real.db")
+	link := filepath.Join(data, "golem", "memories.db")
+	stray := link + "-wal"
+	if err := os.Mkdir(filepath.Dir(link), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{target, stray} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sqlitetest.Symlink(t, target, link)
+	getenv := func(k string) string {
+		if k == "XDG_DATA_HOME" {
+			return data
+		}
+		return ""
+	}
+	// The deferred chmod runs when openMemoryRuntime returns.
+	rt := openMemoryRuntime(t.Context(), getenv, root, true, true, nil)
+	if len(rt.issues) != 0 || rt.user == nil || rt.records == nil {
+		t.Fatalf("openMemoryRuntime = %+v", rt)
+	}
+	t.Cleanup(func() { _ = rt.db.Close() })
+	if rt.dbPath != target {
+		t.Fatalf("runtime keeps %q, want the link's target %q", rt.dbPath, target)
+	}
+	for p, want := range map[string]os.FileMode{target: 0o600, stray: 0o644} {
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s mode = %o, want %o", p, got, want)
+		}
+	}
+}
+
 func TestRecordsFailedSlashWriteSecuresSidecars(t *testing.T) {
 	for _, fields := range [][]string{{"/records", "--forget", "missing"}, {"/records", "--promote", "missing", "semantic"}} {
 		sess, path := newTestReplWithRecords(t)
@@ -594,6 +652,7 @@ func TestRecordsFailedSlashWriteSecuresSidecars(t *testing.T) {
 
 func newTestReplWithRecords(t *testing.T) (*replSession, string) {
 	t.Helper()
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
 	ctx := context.Background()
 	// dbPath is the file the open used, as the runtime keeps it.
 	db, dbPath, err := openMemoryDB(ctx, filepath.Join(t.TempDir(), "memories.db"))
