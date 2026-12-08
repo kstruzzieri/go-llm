@@ -562,7 +562,7 @@ jobs:
         if: steps.scope.outputs.tier != 'skip'
         env:
           CGO_ENABLED: "0"
-        run: go test -count=1 -p 1 -v ./internal/sqlitedsn ./internal/sqlitetest ./transcript ./memory ./provider ./rag
+        run: go test -count=1 -p 1 -v ./internal/sqlitedsn ./internal/sqlitetest ./transcript ./memory ./provider ./rag ./feedback
 
       # Windows loads path-based FileInfo identities lazily. Compile smoke
       # cannot detect a replaced root being mistaken for the original (#658).
