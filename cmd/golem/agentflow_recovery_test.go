@@ -343,7 +343,7 @@ func TestAgentflowStatus_FailedGateDisposition(t *testing.T) {
 	rows = append(rows, row{name: "unknown status", advisory: true, gates: []agentflow.ResumabilityGate{
 		{Kind: "command", Label: "go test ./...", Status: "missing"},
 		{Kind: "command", Label: "go vet ./...", Status: "future"},
-	}, code: 3, want: `resume: blocked: agentflow gate \"go vet ./...\" has unknown status \"future\"`})
+	}, code: 3, want: "\nresume: blocked: agentflow reports a gate status golem does not know\n"})
 	for _, tt := range rows {
 		for _, jsonOutput := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/json=%t", tt.name, jsonOutput), func(t *testing.T) {
@@ -540,7 +540,7 @@ func TestAgentflowRecoveryOutputEscapesTerminalControls(t *testing.T) {
 		},
 	}
 	var rendered bytes.Buffer
-	renderAgentflowStatus(&rendered, state, nil, recoveryDisposition{failClosed, 3, evil}, false)
+	renderAgentflowStatus(&rendered, state, nil, recoveryDisposition{action: failClosed, exitCode: 3, description: "blocked", blockErr: errors.New(evil)}, false)
 	for _, control := range []string{"\x1b", "\u0085", "\nproof: verified\n"} {
 		if strings.Contains(rendered.String(), control) {
 			t.Fatalf("raw terminal control or forged line reached status output: %q", rendered.String())
@@ -656,7 +656,7 @@ func TestAgentflowStatusRendersRecordedBlockers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			state := agentflow.NextActionState{State: "step_unclaimed", Reason: "r", Diagnostics: []string{"d1"}, Command: "c", RecordedBlockers: json.RawMessage(tt.blockers)}
 			var out bytes.Buffer
-			renderAgentflowStatus(&out, state, nil, recoveryDisposition{failClosed, 3, "blocked"}, true)
+			renderAgentflowStatus(&out, state, nil, recoveryDisposition{action: resumeSerial, exitCode: 2, description: "enter the serial step loop"}, true)
 			rendered := out.String()
 			if got := linesWithPrefix(rendered, "recorded blocker"); !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("blocker lines = %q\nwant %q\noutput:\n%s", got, tt.want, rendered)
@@ -681,9 +681,12 @@ func TestAgentflowStatusRendersRecordedBlockers(t *testing.T) {
 }
 
 // #731 B1: blockers never change status's exit code, blocking or resume line,
-// and JSON status still relays AgentFlow's exact bytes.
+// and JSON status still relays AgentFlow's exact bytes. The advisory lease
+// keeps the state resumable (exit 2), whose report shows blockers; a
+// fail-closed report counts them (#917).
 func TestAgentflowStatusBlockersAreDisplayOnly(t *testing.T) {
 	fixture := newResumeFixture(t)
+	fixture.useAdvisoryLease()
 	state := fixture.noAttemptState(t, "step_unclaimed", true)
 	var baseExit int
 	var baseLines []string
@@ -698,6 +701,9 @@ func TestAgentflowStatusBlockersAreDisplayOnly(t *testing.T) {
 		exit := statusExitCode(t, runAgentflowStatusWithRunner(context.Background(), &human, fixture.root, false, &recoveryRunner{payload: payload}))
 		lines := append(linesWithPrefix(human.String(), "blocking: "), linesWithPrefix(human.String(), "resume: ")...)
 		if i == 0 {
+			if exit != 2 {
+				t.Fatalf("exit %d, want 2:\n%s", exit, human.String())
+			}
 			baseExit, baseLines = exit, lines
 		} else if exit != baseExit || !reflect.DeepEqual(lines, baseLines) {
 			t.Fatalf("blockers %s: exit %d lines %q, want exit %d lines %q", blockers, exit, lines, baseExit, baseLines)
@@ -713,15 +719,16 @@ func TestAgentflowStatusBlockersAreDisplayOnly(t *testing.T) {
 	}
 }
 
-// #731 B5: the malformed-projection status path still shows the blockers that
-// decoded, and JSON mode still relays the bytes.
+// #731 B5: the malformed-projection status path still counts the blockers
+// that decoded (#917: a fail-closed report shows no blocker's fields), and
+// JSON mode still relays the bytes.
 func TestAgentflowStatusMalformedProjectionStillShowsBlockers(t *testing.T) {
 	payload := []byte(`{"state":"step_unclaimed","reason":"r","blocking":"bad","diagnostics":[],"recorded_blockers":[` + currentBlockerJSON + `]}`)
 	var human bytes.Buffer
 	exit := statusExitCode(t, runAgentflowStatusWithRunner(context.Background(), &human, t.TempDir(), false, &recoveryRunner{payload: payload}))
-	if exit != 3 || !strings.Contains(human.String(), "\n"+currentBlockerLine+"\n") ||
-		!strings.Contains(human.String(), "\nresume: blocked by malformed Agentflow projection\n") {
-		t.Fatalf("status exit %d, want 3 with the blocker and the malformed disposition:\n%s", exit, human.String())
+	if exit != 3 || !strings.Contains(human.String(), " recorded_blockers=1 ") || strings.Contains(human.String(), "recorded blocker:") ||
+		!strings.Contains(human.String(), "\nresume: blocked: agentflow's next-action projection is malformed\n") {
+		t.Fatalf("status exit %d, want 3 with the blocker counted and the malformed disposition:\n%s", exit, human.String())
 	}
 	var relayed bytes.Buffer
 	exit = statusExitCode(t, runAgentflowStatusWithRunner(context.Background(), &relayed, t.TempDir(), true, &recoveryRunner{payload: payload}))
@@ -2055,7 +2062,7 @@ var failedGateRefusals = []struct {
 		f.projection()["attempt"].(map[string]any)["owner"] = "other"
 	},
 		resume: `agentflow resumability attempt "A1" is owned by "other", want "golem"`,
-		status: `: agentflow resumability attempt \"A1\" is owned by \"other\", want \"golem\"`},
+		status: ": agentflow resumability attempt is not owned by golem"},
 	{name: "continue not allowed", advisory: true, mutate: func(f *resumeFixture) {
 		f.projection()["recovery_actions"].([]any)[0].(map[string]any)["allowed"] = false
 	},
@@ -2281,7 +2288,7 @@ func TestAgentflowStatus_RetainedTimeoutBlocksResumableStates(t *testing.T) {
 							t.Fatalf("JSON output = %q, want exact payload %q", out.Bytes(), payload)
 						}
 					case receipt.timeout:
-						if want := "\nresume: blocked: " + wantTimeoutReport(fixture.root, "CR1") + "\n"; !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "blocking: true") {
+						if want := "\nresume: blocked: " + timeoutReceiptText(1) + "\n"; !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "blocking: true") {
 							t.Fatalf("output missing %q:\n%s", want, out.String())
 						}
 					default:
@@ -2937,7 +2944,7 @@ func TestReviewAmendmentReplacementIsRefused(t *testing.T) {
 			var out bytes.Buffer
 			err = runAgentflowStatusWithRunner(context.Background(), &out, fixture.root, false, &recoveryRunner{payload: payload})
 			var exit *agentflowStatusExit
-			if !errors.As(err, &exit) || exit.ExitCode() != 3 || !strings.Contains(out.String(), "\nresume: blocked: "+refusal+"\n") {
+			if !errors.As(err, &exit) || exit.ExitCode() != 3 || !strings.Contains(out.String(), "\nresume: blocked: "+reviewAmendmentFacts+"\n") {
 				t.Fatalf("err = %v, want exit 3 with the review refusal\n%s", err, out.String())
 			}
 		})
@@ -3068,7 +3075,7 @@ func TestStatusNamesOperatorAmendmentDecision(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 3 {
 		t.Fatalf("err = %v, want exit 3\n%s", err, out.String())
 	}
-	want := "\nresume: blocked: " + operatorAmendRefusal + "\n"
+	want := "\nresume: blocked: " + operatorAmendFacts + "\n"
 	if !strings.Contains(out.String(), want) {
 		t.Fatalf("status:\n%s\nwant line %q", out.String(), want)
 	}

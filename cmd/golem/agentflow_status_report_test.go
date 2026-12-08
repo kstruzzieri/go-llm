@@ -1,0 +1,878 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/agentflow"
+)
+
+// Golem's fixed words for status and resume reports (#917), written out so a
+// test never derives its expectation from the code under test.
+const (
+	unrecordedKeepText    = "to keep the files as they are, record each one with agentflow record-file-change, then resume"
+	unrecordedDiscardText = "to discard them, block the open attempt with agentflow block-step (step and attempt: resumability.step.id and resumability.attempt.id in golem -agentflow-status -json), then restore them, then resume; restoring first would settle the attempt on its gates without running the model"
+	unrecordedRecordText  = "the exact record command is in golem -agentflow-status -json, fields command and args; run it from this workspace or with the same -root"
+	timeoutRepairText     = "preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run; do not delete individual receipts"
+	historyRepairText     = "run -agentflow-status to see whether -agentflow-resume can continue it, or move .agent/ aside to start over"
+	incompatibleRepair    = "finish that run, or build its proof, with the AgentFlow version that wrote it, then move .agent/ aside before starting an AgentFlow 1.x run"
+	stepWorkRepairText    = "no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it"
+	operatorAmendFacts    = "an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended; to replace the attempt, run the amend-step it advises (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume"
+	reviewAmendmentFacts  = "the step (resumability.step.id in golem -agentflow-status -json) has an unfinished review amendment; resume would replace it with the step's own goal and drop the review findings, so it changes nothing; block the attempt if it is still open, then address the findings in a new -review-manifest round over the same plan"
+)
+
+// projectionLine is the fail-closed report's counts line.
+func projectionLine(steps, attempts, gates, diagnostics, blockers int) string {
+	return fmt.Sprintf("projection: steps=%d attempts=%d gates=%d diagnostics=%d recorded_blockers=%d (see golem -agentflow-status -json)\n",
+		steps, attempts, gates, diagnostics, blockers)
+}
+
+// timeoutReceiptText is the human words for an unrecoverable timeout receipt
+// on line of .agent/command-receipts.jsonl.
+func timeoutReceiptText(line int) string {
+	return fmt.Sprintf("the retained timeout receipt at .agent/command-receipts.jsonl line %d in this workspace cannot be superseded by a later attempt, so this workspace's ledger cannot pass AgentFlow run verification; ", line) + timeoutRepairText
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// statusOver runs -agentflow-status over payload at root and returns its
+// stdout, exit code and stderr diagnostic.
+func statusOver(t *testing.T, root string, payload []byte, jsonOutput bool) (string, int, string) {
+	t.Helper()
+	var out bytes.Buffer
+	err := runAgentflowStatusWithRunner(context.Background(), &out, root, jsonOutput, &recoveryRunner{payload: payload})
+	diagnostic := ""
+	if exit := (*agentflowStatusExit)(nil); errors.As(err, &exit) {
+		diagnostic = exit.diagnostic
+	}
+	return out.String(), statusExitCode(t, err), diagnostic
+}
+
+// hostileBlocker is one current recorded blocker whose free text holds the
+// marker.
+func hostileBlocker() []any {
+	return []any{map[string]any{"step_id": hostileText, "attempt_id": "A1", "event": "blocked", "reason": hostileText,
+		"recorded_at": nil, "attempt_owner": hostileText, "superseded_by": nil}}
+}
+
+// withHostileFreeText puts the marker in every next-action field no status
+// route validates: reason, gate, command, args after the first, top-level
+// diagnostics, recorded blockers.
+func withHostileFreeText(payload map[string]any, args []any, diagnostics []any) {
+	payload["reason"], payload["gate"], payload["command"] = hostileText, hostileText, hostileText
+	payload["args"], payload["diagnostics"], payload["recorded_blockers"] = args, diagnostics, hostileBlocker()
+}
+
+// TestFailClosedRoutes: a fail-closed status report is built from golem's
+// words and counts, never a field AgentFlow wrote (#917 F49, F53); JSON mode
+// still relays AgentFlow's exact bytes.
+func TestFailClosedRoutes(t *testing.T) {
+	missingDiagnostics := []any{"unrecorded: " + hostileText, "unrecorded: src/b.txt", "lease: " + hostileText}
+	missingReceipts := func(args []any) func(t *testing.T) (string, []byte) {
+		return func(t *testing.T) (string, []byte) {
+			f := newResumeFixture(t)
+			_ = f.attemptState(t, "file_receipts_missing", nil)
+			withHostileFreeText(f.payload, args, missingDiagnostics)
+			f.payload["recorded_blockers"] = []any{}
+			f.payload["step_id"] = hostileText
+			f.projection()["step"].(map[string]any)["id"] = hostileText
+			attempt := f.projection()["attempt"].(map[string]any)
+			attempt["id"], attempt["owner"] = hostileText, hostileText
+			return f.root, mustJSON(t, f.payload)
+		}
+	}
+	missingHead := "state: file_receipts_missing\nblocking: true\n" + projectionLine(1, 1, 0, 3, 0) +
+		"resume: blocked by missing file receipts\nunrecorded files: 2\n" + unrecordedKeepText + "\n" + unrecordedDiscardText + "\n"
+	for _, tt := range []struct {
+		name  string
+		setup func(t *testing.T) (root string, payload []byte)
+		want  string
+	}{
+		{name: "malformed projection", setup: func(t *testing.T) (string, []byte) {
+			payload := map[string]any{"state": "file_receipts_missing", "blocking": "bad", "step_id": hostileText}
+			withHostileFreeText(payload, []any{"record-file-change", hostileText}, missingDiagnostics)
+			return t.TempDir(), mustJSON(t, payload)
+		}, want: "state: file_receipts_missing\nblocking: true\n" + projectionLine(1, 0, 0, 3, 1) +
+			"resume: blocked: agentflow's next-action projection is malformed\n"},
+		{name: "inconsistent proof", setup: func(t *testing.T) (string, []byte) {
+			f := newResumeFixture(t)
+			f.useAdvisoryLease()
+			_ = f.noAttemptState(t, "complete", false)
+			withHostileFreeText(f.payload, []any{hostileText}, []any{hostileText})
+			writeAgentFile(t, f.root, "proof-pack.json", `{"checks":[{"status":"failed"},{"status":"passed"}]}`)
+			return f.root, mustJSON(t, f.payload)
+		}, want: "state: complete\nblocking: true\n" + projectionLine(0, 0, 0, 1, 1) +
+			"resume: blocked: the proof summary is inconsistent with the complete state; the proof has 1 failed checks\n"},
+		{name: "unknown state", setup: func(t *testing.T) (string, []byte) {
+			f := newResumeFixture(t)
+			_ = f.attemptState(t, "validation_missing", nil)
+			withHostileFreeText(f.payload, []any{"record-file-change", hostileText}, []any{"unrecorded: " + hostileText})
+			f.payload["state"], f.payload["step_id"] = hostileText, hostileText
+			f.projection()["step"].(map[string]any)["id"] = hostileText
+			attempt := f.projection()["attempt"].(map[string]any)
+			attempt["id"], attempt["owner"] = hostileText, hostileText
+			f.projection()["lease"].(map[string]any)["state"] = hostileText
+			f.projection()["gates"] = []any{map[string]any{"kind": hostileText, "label": hostileText, "status": hostileText}}
+			f.projection()["diagnostics"] = []any{map[string]any{"code": hostileText, "message": hostileText, "artifact": hostileText}}
+			return f.root, mustJSON(t, f.payload)
+		}, want: "state: an unrecognized state\nblocking: true\n" + projectionLine(1, 1, 1, 2, 1) +
+			"resume: unknown Agentflow state; update Golem before recovery\n"},
+		{name: "missing receipts with a record advisory", setup: missingReceipts([]any{"record-file-change", "--step", hostileText}),
+			want: missingHead + unrecordedRecordText + "\n"},
+		{name: "missing receipts without args", setup: missingReceipts([]any{}), want: missingHead},
+		{name: "missing receipts with record-file-change later", setup: missingReceipts([]any{"block-step", "record-file-change"}), want: missingHead},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, payload := tt.setup(t)
+			human, code, diagnostic := statusOver(t, root, payload, false)
+			if code != 3 || diagnostic != "" || human != tt.want {
+				t.Fatalf("exit %d diagnostic %q, human:\n%s\nwant exit 3 and:\n%s", code, diagnostic, human, tt.want)
+			}
+			assertNoHostile(t, human)
+			relayed, code, diagnostic := statusOver(t, root, payload, true)
+			if code != 3 || diagnostic != "" || relayed != string(payload) {
+				t.Fatalf("JSON exit %d diagnostic %q output %q; want 3, none and the payload", code, diagnostic, relayed)
+			}
+		})
+	}
+}
+
+// TestStatusNonFailClosedUnchanged: a resumable and a verified-complete status
+// keep their layout byte for byte (bytes captured before #917 PR B).
+func TestStatusNonFailClosedUnchanged(t *testing.T) {
+	t.Run("resumable", func(t *testing.T) {
+		f := newResumeFixture(t)
+		f.useAdvisoryLease()
+		_ = f.attemptState(t, "validation_missing", []agentflow.ResumabilityGate{
+			{Kind: "command", Label: "go test ./...", Status: "missing"},
+			{Kind: "command", Label: "go vet ./...", Status: "satisfied"},
+		})
+		f.payload["gate"] = "unit-tests"
+		f.payload["diagnostics"] = []string{"lease: renewed", "note: kept"}
+		f.payload["recorded_blockers"] = json.RawMessage("[" + currentBlockerJSON + "]")
+		human, code, _ := statusOver(t, f.root, mustJSON(t, f.payload), false)
+		const want = "state: validation_missing\nreason: validation_missing\nblocking: true\nstep: P1\ncurrent gate: unit-tests\nattempt: A1 owner=golem open=true\nlease: policy=advisory state=no_deadline\ngate: command go test ./... (missing)\ngate: command go vet ./... (satisfied)\ndiagnostic: lease: renewed\ndiagnostic: note: kept\nrecorded blocker: P1/A1 blocked at 2026-10-31T15:30:06+00:00 (owner golem): golem: gate execution failed\nadvisory (display only): command=\"sh\" args=[\"-c\" \"touch /tmp/advisory-must-not-run\"]\nresume: settle missing command gates, then continue serially\n"
+		if code != 2 || human != want {
+			t.Fatalf("exit %d, human:\n%q\nwant exit 2 and:\n%q", code, human, want)
+		}
+	})
+	t.Run("verified complete", func(t *testing.T) {
+		f := newResumeFixture(t)
+		f.useAdvisoryLease()
+		_ = f.noAttemptState(t, "complete", false)
+		writeAgentFile(t, f.root, "proof-pack.json", `{"checks":[{"status":"passed"},{"status":"warning"},{"status":"not_run"}]}`)
+		human, code, _ := statusOver(t, f.root, mustJSON(t, f.payload), false)
+		want := "state: complete\nreason: complete\nblocking: true\nlease: policy=advisory state=not_applicable\nresume: report verified proof without mutation\nproof: verified\nartifact: " +
+			filepath.Join(f.root, ".agent", "proof-pack.json") + "\nchecks: passed=1 warning=1 failed=0 not_run=1 skipped=0 not_applicable=0 total=3\n"
+		if code != 0 || human != want {
+			t.Fatalf("exit %d, human:\n%q\nwant exit 0 and:\n%q", code, human, want)
+		}
+	})
+}
+
+// writeLockedPlan replaces root's .agent/plan.lock.json with plan.
+func writeLockedPlan(t *testing.T, root string, plan *agentflow.Plan) {
+	t.Helper()
+	writeAgentFile(t, root, "plan.lock.json", string(mustJSON(t, plan)))
+}
+
+// TestStatusCheckReasons: each recovery check status runs names its reason in
+// golem's words, through the status report, while its Error() keeps today's
+// text with AgentFlow's and the ledger's values (#917 g2).
+func TestStatusCheckReasons(t *testing.T) {
+	missingGates := []agentflow.ResumabilityGate{
+		{Kind: "command", Label: "go test ./...", Status: "missing"},
+		{Kind: "command", Label: "go vet ./...", Status: "missing"},
+	}
+	setGates := func(gates ...map[string]any) func(*testing.T, *resumeFixture) {
+		return func(_ *testing.T, f *resumeFixture) {
+			list := make([]any, len(gates))
+			for i, g := range gates {
+				list[i] = g
+			}
+			f.projection()["gates"] = list
+		}
+	}
+	gate := func(kind, label, status string) map[string]any {
+		return map[string]any{"kind": kind, "label": label, "status": status}
+	}
+	attempt := func(f *resumeFixture) map[string]any { return f.projection()["attempt"].(map[string]any) }
+	step := func(f *resumeFixture) map[string]any { return f.projection()["step"].(map[string]any) }
+	timeoutRows := func(t *testing.T, f *resumeFixture) {
+		receipt := mustJSON(t, map[string]any{"schema_version": "1.0.0", "id": "CR1", "step_id": "P1", "attempt_id": hostileText, "decision": "timeout", "timed_out": true})
+		writeAgentFile(t, f.root, "command-receipts.jsonl", string(receipt)+"\n")
+		claimed := mustJSON(t, map[string]any{"schema_version": "1.0.0", "step_id": "P1", "attempt_id": hostileText, "event": "claimed"})
+		unknown := mustJSON(t, map[string]any{"schema_version": "1.0.0", "step_id": "P1", "attempt_id": hostileText, "event": hostileText})
+		writeAgentFile(t, f.root, "step-runs.jsonl", string(claimed)+"\n"+string(unknown)+"\n")
+	}
+	type row struct {
+		name     string
+		enforce  bool
+		setup    func(t *testing.T, f *resumeFixture)
+		producer func(t *testing.T, f resumeFixture) error // nil: validateStatusRecovery
+		wantErr  func(t *testing.T, f resumeFixture) string
+		want     string
+	}
+	fixed := func(s string) func(*testing.T, resumeFixture) string {
+		return func(*testing.T, resumeFixture) string { return s }
+	}
+	rows := []row{
+		{name: "unlocked contract", setup: func(_ *testing.T, f *resumeFixture) {
+			f.projection()["contract"].(map[string]any)["locked"] = false
+		}, wantErr: fixed("agentflow resumability contract is not locked"), want: "agentflow resumability contract is not locked"},
+		{name: "foreign agent", setup: func(_ *testing.T, f *resumeFixture) { f.projection()["agent_id"] = hostileText },
+			wantErr: fixed(fmt.Sprintf("agentflow resumability agent is %q, want %q", hostileText, "golem")),
+			want:    "agentflow resumability agent is not golem"},
+		{name: "step mismatch", setup: func(_ *testing.T, f *resumeFixture) { f.payload["step_id"] = hostileText },
+			wantErr: fixed(fmt.Sprintf("agentflow next-action step %q does not match resumability step %q", hostileText, "P1")),
+			want:    "agentflow next-action step does not match the resumability step"},
+		{name: "attempt required", setup: func(_ *testing.T, f *resumeFixture) { f.projection()["attempt"] = nil },
+			wantErr: fixed(`agentflow state "validation_missing" requires an open attempt`),
+			want:    "agentflow state validation_missing requires an open attempt"},
+		{name: "step and attempt states differ", setup: func(_ *testing.T, f *resumeFixture) { step(f)["state"] = hostileText },
+			wantErr: fixed(fmt.Sprintf("agentflow resumability step state %q does not match attempt state %q", hostileText, "claimed")),
+			want:    "agentflow resumability step state does not match the attempt state"},
+		{name: "attempt state", setup: func(_ *testing.T, f *resumeFixture) { step(f)["state"], attempt(f)["state"] = hostileText, hostileText },
+			wantErr: fixed(fmt.Sprintf("agentflow validation_missing attempt has state %q", hostileText)),
+			want:    "agentflow validation_missing attempt has a state recovery cannot continue"},
+		{name: "closed attempt", setup: func(_ *testing.T, f *resumeFixture) { attempt(f)["id"], attempt(f)["open"] = hostileText, false },
+			wantErr: fixed(fmt.Sprintf("agentflow resumability attempt %q is not open", hostileText)),
+			want:    "agentflow resumability attempt is not open"},
+		{name: "foreign owner", setup: func(_ *testing.T, f *resumeFixture) { attempt(f)["id"], attempt(f)["owner"] = hostileText, hostileText },
+			wantErr: fixed(fmt.Sprintf("agentflow resumability attempt %q is owned by %q, want %q", hostileText, hostileText, "golem")),
+			want:    "agentflow resumability attempt is not owned by golem"},
+		{name: "lease state", setup: func(_ *testing.T, f *resumeFixture) { f.projection()["lease"].(map[string]any)["state"] = hostileText },
+			wantErr: fixed(fmt.Sprintf("agentflow resumability lease state %q is not recoverable", hostileText)),
+			want:    "agentflow resumability lease state is not recoverable"},
+		{name: "duplicate continue", setup: func(_ *testing.T, f *resumeFixture) {
+			actions := f.projection()["recovery_actions"].([]any)
+			f.projection()["recovery_actions"] = append(actions, actions[0])
+		}, wantErr: fixed("agentflow resumability has duplicate continue actions"), want: "agentflow resumability has duplicate continue actions"},
+		{name: "continue not allowed", setup: func(_ *testing.T, f *resumeFixture) {
+			f.projection()["recovery_actions"].([]any)[0].(map[string]any)["allowed"] = false
+		}, wantErr: fixed("agentflow resumability does not allow automatic non-break-glass continue"),
+			want: "agentflow resumability does not allow automatic non-break-glass continue"},
+		{name: "completed step", setup: func(_ *testing.T, f *resumeFixture) {
+			f.payload["step_id"], step(f)["id"], step(f)["completed"] = hostileText, hostileText, true
+		}, wantErr: fixed("agentflow resumability open attempt belongs to a completed step"),
+			want: "agentflow resumability open attempt belongs to a completed step"},
+		{name: "plan read", setup: func(t *testing.T, f *resumeFixture) {
+			if err := os.Remove(filepath.Join(f.root, ".agent", "plan.lock.json")); err != nil {
+				t.Fatal(err)
+			}
+		}, wantErr: func(_ *testing.T, f resumeFixture) string {
+			return "read Agentflow locked plan for recovery status: open " + filepath.Join(f.root, ".agent", "plan.lock.json") + ": no such file or directory"
+		}, want: "golem could not read the locked plan .agent/plan.lock.json (no such file or directory)"},
+		{name: "plan parse", setup: func(t *testing.T, f *resumeFixture) {
+			writeAgentFile(t, f.root, "plan.lock.json", `{"objective":"`+hostileMarker)
+		}, wantErr: func(t *testing.T, _ resumeFixture) string {
+			var plan agentflow.Plan
+			err := decodeAgentflowPlanJSON([]byte(`{"objective":"`+hostileMarker), &plan)
+			if err == nil {
+				t.Fatal("malformed plan decoded")
+			}
+			return "parse Agentflow locked plan for recovery status: " + err.Error()
+		}, want: "golem could not parse the locked plan .agent/plan.lock.json"},
+		{name: "plan preflight", setup: func(t *testing.T, f *resumeFixture) {
+			plan := recoveryPlan()
+			plan.Steps[0].ID = hostileText
+			plan.Steps[0].Gates[0].Kind = "inspection"
+			writeLockedPlan(t, f.root, plan)
+		}, wantErr: func(t *testing.T, _ resumeFixture) string {
+			plan := recoveryPlan()
+			plan.Steps[0].ID = hostileText
+			plan.Steps[0].Gates[0].Kind = "inspection"
+			err := agentflow.PreflightP0(plan)
+			if err == nil || !strings.Contains(err.Error(), hostileMarker) {
+				t.Fatalf("preflight err = %v, want one naming the hostile step", err)
+			}
+			return "preflight Agentflow locked plan for recovery status: " + err.Error()
+		}, want: "the locked plan .agent/plan.lock.json is not valid"},
+		{name: "traceability", setup: func(t *testing.T, f *resumeFixture) {
+			plan := recoveryPlan()
+			plan.Steps[0].CriterionIDs = []string{hostileText}
+			writeLockedPlan(t, f.root, plan)
+		}, wantErr: func(t *testing.T, _ resumeFixture) string {
+			plan := recoveryPlan()
+			plan.Steps[0].CriterionIDs = []string{hostileText}
+			ds := agentflow.TraceabilityDiagnostics(*plan)
+			if len(ds) != 1 || !strings.Contains(ds[0].Message, hostileMarker) {
+				t.Fatalf("traceability diagnostics = %v, want one naming the marker", ds)
+			}
+			return "invalid locked plan traceability; [" + ds[0].Code + "] " + ds[0].Message
+		}, want: "the plan's traceability is not valid; traceability diagnostics: 1"},
+		{name: "unknown plan step", setup: func(_ *testing.T, f *resumeFixture) {
+			f.payload["step_id"], step(f)["id"] = hostileText, hostileText
+		}, wantErr: fixed(fmt.Sprintf("agentflow returned unknown step %q", hostileText)),
+			want: "agentflow returned a step the plan does not have"},
+		{name: "unknown gate status", setup: setGates(gate("command", "go test ./...", "missing"), gate("command", hostileText, hostileText)),
+			wantErr: fixed(fmt.Sprintf("agentflow gate %q has unknown status %q", hostileText, hostileText)),
+			want:    "agentflow reports a gate status golem does not know"},
+		{name: "unknown gate kind", setup: setGates(gate(hostileText, hostileText, "missing")),
+			wantErr: fixed(fmt.Sprintf("agentflow gate %q has unknown kind %q", hostileText, hostileText)),
+			want:    "agentflow reports a gate kind golem does not know"},
+		{name: "gate count", setup: setGates(gate("command", "go test ./...", "missing")),
+			wantErr: fixed("agentflow projected 1 command gates for 2 plan gates"), want: "agentflow projected 1 command gates for 2 plan gates"},
+		{name: "gate label", setup: setGates(gate("command", hostileText, "missing"), gate("command", "go vet ./...", "missing")),
+			wantErr: fixed(fmt.Sprintf("agentflow command gate 0 label %q does not match plan argv", hostileText)),
+			want:    "agentflow command gate 0's label does not match the plan's argv"},
+		{name: "finite enforced lease", enforce: true,
+			wantErr: fixed("agentflow resume blocks validation_missing under a finite enforced lease because Agentflow cannot guarantee duplicate-free, no-renew recovery"),
+			want:    "agentflow resume blocks validation_missing under a finite enforced lease because Agentflow cannot guarantee duplicate-free, no-renew recovery"},
+		{name: "unknown ledger event", setup: timeoutRows,
+			producer: func(_ *testing.T, f resumeFixture) error { return refuseUnrecoverableTimeout(f.root) },
+			wantErr:  fixed(fmt.Sprintf("attempt %q has an event this Golem does not know (%q)", hostileText, hostileText)),
+			want:     "the step-run ledger .agent/step-runs.jsonl records an attempt event this Golem does not know; update Golem"},
+		{name: "proof check status", setup: func(t *testing.T, f *resumeFixture) {
+			_ = f.noAttemptState(t, "complete", false)
+			writeAgentFile(t, f.root, "proof-pack.json", string(mustJSON(t, map[string]any{"checks": []any{map[string]any{"status": hostileText}}})))
+		}, producer: func(_ *testing.T, f resumeFixture) error {
+			_, err := verifiedAgentflowProofSummary(context.Background(), agentflow.NewOwnedClient(&recoveryRunner{}, f.root, "golem"))
+			return err
+		}, wantErr: fixed(fmt.Sprintf("parse Agentflow proof summary: unknown check status %q", hostileText)),
+			want: "the proof summary is inconsistent with the complete state; the proof summary could not be read"},
+	}
+	for _, tt := range rows {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newResumeFixture(t)
+			if !tt.enforce {
+				f.useAdvisoryLease()
+			}
+			_ = f.attemptState(t, "validation_missing", missingGates)
+			if tt.setup != nil {
+				tt.setup(t, &f)
+			}
+			var err error
+			if tt.producer != nil {
+				err = tt.producer(t, f)
+			} else {
+				err = validateStatusRecovery(f.root, f.state(t))
+			}
+			if want := tt.wantErr(t, f); err == nil || err.Error() != want {
+				t.Fatalf("producer err = %v\nwant %s", err, want)
+			}
+			human, code, _ := statusOver(t, f.root, mustJSON(t, f.payload), false)
+			if want := "\nresume: blocked: " + tt.want + "\n"; code != 3 || !strings.Contains(human, want) {
+				t.Fatalf("exit %d, human:\n%s\nwant exit 3 and line %q", code, human, want)
+			}
+			assertNoHostile(t, human)
+			if strings.Contains(human, f.root) {
+				t.Fatalf("status names the root:\n%s", human)
+			}
+		})
+	}
+}
+
+// TestResumeContractMismatch: resume names which contract failed, never a
+// digest (#917).
+func TestResumeContractMismatch(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		mutate   func(t *testing.T, f *resumeFixture)
+		approved bool
+		wantErr  func(t *testing.T, f resumeFixture) string
+		want     string
+	}{
+		{name: "task plan", mutate: func(_ *testing.T, f *resumeFixture) {
+			f.projection()["contract"].(map[string]any)["plan_sha256"] = strings.Repeat("0", 64)
+		}, wantErr: func(*testing.T, resumeFixture) string {
+			return "task plan does not match Agentflow resumability contract"
+		},
+			want: "the task plan does not match the plan in AgentFlow's resumability contract"},
+		{name: "execution contract", mutate: func(_ *testing.T, f *resumeFixture) {
+			f.projection()["contract"].(map[string]any)["execution_contract_sha256"] = strings.Repeat("0", 64)
+		}, wantErr: func(*testing.T, resumeFixture) string {
+			return "agentflow execution contract digest does not match resumability projection"
+		}, want: "the execution contract .agent/execution.contract.json does not match AgentFlow's resumability contract"},
+		{name: "missing execution contract", mutate: func(t *testing.T, f *resumeFixture) {
+			if err := os.Remove(filepath.Join(f.root, ".agent", "execution.contract.json")); err != nil {
+				t.Fatal(err)
+			}
+		}, wantErr: func(_ *testing.T, f resumeFixture) string {
+			return "read Agentflow execution contract: open " + filepath.Join(f.root, ".agent", "execution.contract.json") + ": no such file or directory"
+		}, want: "golem could not read the execution contract .agent/execution.contract.json (no such file or directory)"},
+		{name: "malformed workflow contract", mutate: func(t *testing.T, f *resumeFixture) {
+			writeAgentFile(t, f.root, "workflow.contract.json", `{`)
+		}, wantErr: func(t *testing.T, _ resumeFixture) string {
+			err := agentflow.ValidateMaterializedWorkflowContract([]byte(`{`))
+			if err == nil {
+				t.Fatal("malformed workflow contract validated")
+			}
+			return "validate Agentflow workflow contract: " + err.Error()
+		}, want: "the workflow contract .agent/workflow.contract.json is not valid"},
+		{name: "approved handoff", approved: true, wantErr: func(t *testing.T, f resumeFixture) string {
+			workflow, err := os.ReadFile(filepath.Join(f.root, ".agent", "workflow.contract.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			recommendation := defaultWorkflowRecommendation()
+			recommendation.Contract.ReviewDepth = "deep"
+			err = recommendation.VerifyMaterializedWorkflowContract(workflow)
+			if err == nil {
+				t.Fatal("mismatched handoff verified")
+			}
+			return "verify approved workflow handoff for resume: " + err.Error()
+		}, want: "the workflow contract .agent/workflow.contract.json does not match the approved workflow handoff"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newResumeFixture(t)
+			f.useAdvisoryLease()
+			_ = f.attemptState(t, "validation_missing", []agentflow.ResumabilityGate{
+				{Kind: "command", Label: "go test ./...", Status: "missing"},
+				{Kind: "command", Label: "go vet ./...", Status: "missing"},
+			})
+			contract := f.projection()["contract"].(map[string]any)
+			digests := []string{contract["plan_sha256"].(string), contract["execution_contract_sha256"].(string), strings.Repeat("0", 64)}
+			if tt.mutate != nil {
+				tt.mutate(t, &f)
+			}
+			var approved *agentflow.WorkflowRecommendation
+			if tt.approved {
+				recommendation := defaultWorkflowRecommendation()
+				recommendation.Contract.ReviewDepth = "deep"
+				approved = &recommendation
+			}
+			d := &driver{af: &fakeAF{nextActions: []agentflow.NextActionState{f.state(t)}}, plan: recoveryPlan()}
+			_, err := d.resume(context.Background(), f.root, f.planJSON, approved)
+			if want := tt.wantErr(t, f); err == nil || err.Error() != want {
+				t.Fatalf("resume err = %v\nwant %s", err, want)
+			}
+			line := resumeLine(err)
+			if want := "agentflow resume failed: " + tt.want + "\n"; line != want {
+				t.Fatalf("resume line = %q\nwant %q", line, want)
+			}
+			for _, digest := range digests {
+				if strings.Contains(line, digest) {
+					t.Fatalf("resume line shows a digest: %q", line)
+				}
+			}
+		})
+	}
+}
+
+// lockedReviewRoot is a root holding plan locked, an execution contract and one
+// step-run row: execution history a same-plan -review-manifest round may run
+// over.
+func lockedReviewRoot(t *testing.T, plan agentflow.Plan) string {
+	t.Helper()
+	root := t.TempDir()
+	var locked map[string]any
+	if err := json.Unmarshal(mustJSON(t, plan), &locked); err != nil {
+		t.Fatal(err)
+	}
+	locked["locked"], locked["locked_at"] = true, "2026-10-10T00:00:00+00:00"
+	writeAgentFile(t, root, "plan.lock.json", string(mustJSON(t, locked)))
+	writeAgentFile(t, root, "execution.contract.json", v1Contract)
+	writeAgentFile(t, root, "step-runs.jsonl", v1Row+"\n")
+	return root
+}
+
+// reviewFlags is a -plan run of plan with a -review-manifest.
+func reviewFlags(t *testing.T, plan agentflow.Plan) flags {
+	t.Helper()
+	f := flags{planPath: filepath.Join(t.TempDir(), "plan.json"), reviewManifest: filepath.Join(t.TempDir(), "review-manifest.json")}
+	if err := os.WriteFile(f.planPath, mustJSON(t, plan), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.reviewManifest, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// mainFatalLine is main's final stderr for err, and its exit code.
+func mainFatalLine(t *testing.T, err error) string {
+	t.Helper()
+	var stderr bytes.Buffer
+	if code := finishCLI(err, fatalContext{}, &stderr); code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if !describeFailure(err).recognized() {
+		t.Fatalf("err %v carries no golem facts", err)
+	}
+	return stderr.String()
+}
+
+// TestAgentflowRepairsKept: each repair golem names survives as golem's own
+// words through its real writer, with no step id, receipt id or root, while
+// Error() keeps today's text (#917 F51).
+func TestAgentflowRepairsKept(t *testing.T) {
+	hostileStep := func(f *resumeFixture) {
+		f.payload["step_id"] = hostileText
+		f.projection()["step"].(map[string]any)["id"] = hostileText
+	}
+	operatorState := func(t *testing.T, f *resumeFixture) {
+		_ = amendmentNeededState(t, f)
+		hostileStep(f)
+		f.projection()["recovery_actions"].([]any)[1].(map[string]any)["automatic"] = false
+	}
+	operatorErr := "an operator must decide whether to amend step " + hostileText + ": AgentFlow does not allow it unattended; to replace the attempt, run its advised amend-step, record the edit in the new attempt, then resume"
+	reviewState := func(t *testing.T, f *resumeFixture) {
+		_ = amendmentNeededState(t, f)
+		hostileStep(f)
+		writeAgentFile(t, f.root, "step-runs.jsonl", strings.ReplaceAll(reviewAmendmentRows, `"step_id":"P1"`, `"step_id":`+string(mustJSON(t, hostileText))))
+	}
+	reviewErr := "step " + hostileText + " has an unfinished review amendment; resume would replace it with the step's own goal and drop the review findings, so it changes nothing; block the attempt if it is still open, then address the findings in a new -review-manifest round over the same plan"
+	for _, tt := range []struct {
+		name    string
+		state   func(t *testing.T, f *resumeFixture)
+		wantErr string
+		want    string
+	}{
+		{"operator decision", operatorState, operatorErr, operatorAmendFacts},
+		{"review amendment", reviewState, reviewErr, reviewAmendmentFacts},
+	} {
+		t.Run(tt.name+"/status", func(t *testing.T) {
+			f := newResumeFixture(t)
+			f.useAdvisoryLease()
+			tt.state(t, &f)
+			human, code, _ := statusOver(t, f.root, mustJSON(t, f.payload), false)
+			if want := "\nresume: blocked: " + tt.want + "\n"; code != 3 || !strings.Contains(human, want) {
+				t.Fatalf("exit %d, human:\n%s\nwant exit 3 and line %q", code, human, want)
+			}
+			assertNoHostile(t, human)
+		})
+		t.Run(tt.name+"/resume", func(t *testing.T) {
+			f := newResumeFixture(t)
+			f.useAdvisoryLease()
+			tt.state(t, &f)
+			d := &driver{af: &fakeAF{nextActions: []agentflow.NextActionState{f.state(t)}}, plan: recoveryPlan()}
+			_, err := d.resume(context.Background(), f.root, f.planJSON, nil)
+			if err == nil || err.Error() != tt.wantErr {
+				t.Fatalf("resume err = %v\nwant %s", err, tt.wantErr)
+			}
+			if line, want := resumeLine(err), "agentflow resume failed: "+tt.want+"\n"; line != want {
+				t.Fatalf("resume line = %q\nwant %q", line, want)
+			}
+		})
+	}
+
+	// The receipt id passes receiptIDPattern and the root is reached through a
+	// symlink: the report names neither, only golem's file and line.
+	timeoutRoot := func(t *testing.T) (resumeFixture, string) {
+		f := newResumeFixture(t)
+		f.useAdvisoryLease()
+		_ = f.attemptState(t, "validation_missing", []agentflow.ResumabilityGate{
+			{Kind: "command", Label: "go test ./...", Status: "missing"},
+			{Kind: "command", Label: "go vet ./...", Status: "missing"},
+		})
+		receipt := strings.ReplaceAll(timeoutReceiptCR1, `"id":"CR1"`, `"id":"`+hostileMarker+`"`)
+		writeAgentFile(t, f.root, "command-receipts.jsonl", exitOneReceiptCR1+"\n"+receipt+"\n")
+		link := filepath.Join(t.TempDir(), "link-"+hostileMarker)
+		if err := os.Symlink(f.root, link); err != nil {
+			t.Fatal(err)
+		}
+		return f, link
+	}
+	t.Run("retained timeout/status", func(t *testing.T) {
+		f, link := timeoutRoot(t)
+		if err := refuseUnrecoverableTimeout(link); err == nil || err.Error() != wantTimeoutReport(link, hostileMarker) {
+			t.Fatalf("err = %v\nwant %s", err, wantTimeoutReport(link, hostileMarker))
+		}
+		human, code, _ := statusOver(t, link, mustJSON(t, f.payload), false)
+		if want := "\nresume: blocked: " + timeoutReceiptText(2) + "\n"; code != 3 || !strings.Contains(human, want) {
+			t.Fatalf("exit %d, human:\n%s\nwant exit 3 and line %q", code, human, want)
+		}
+		assertNoHostile(t, human)
+		if strings.Contains(human, f.root) || strings.Contains(human, link) {
+			t.Fatalf("status names the root:\n%s", human)
+		}
+	})
+	t.Run("retained timeout/resume", func(t *testing.T) {
+		f, link := timeoutRoot(t)
+		d := &driver{af: &fakeAF{nextActions: []agentflow.NextActionState{f.state(t)}}, plan: recoveryPlan()}
+		_, err := d.resume(context.Background(), link, f.planJSON, nil)
+		if err == nil || err.Error() != wantTimeoutReport(link, hostileMarker) {
+			t.Fatalf("resume err = %v\nwant %s", err, wantTimeoutReport(link, hostileMarker))
+		}
+		if line, want := resumeLine(err), "agentflow resume failed: "+timeoutReceiptText(2)+"\n"; line != want {
+			t.Fatalf("resume line = %q\nwant %q", line, want)
+		}
+	})
+
+	t.Run("execution history/-plan", func(t *testing.T) {
+		root := t.TempDir()
+		writeAgentFile(t, root, "plan.lock.json", v1Lock)
+		writeAgentFile(t, root, "execution.contract.json", v1Contract)
+		_, err := runFreshTaskOverFixture(t, root, flags{})
+		const want = "refusing a fresh -plan run: .agent/ holds AgentFlow execution history (.agent/execution.contract.json); " + historyRepairText
+		if err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		if line := mainFatalLine(t, err); line != "golem: "+want+"\n" {
+			t.Fatalf("fatal line = %q", line)
+		}
+	})
+	t.Run("execution history/-goal", func(t *testing.T) {
+		root := t.TempDir()
+		writeAgentFile(t, root, "step-runs.jsonl", v1Row+"\n")
+		caller := &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t))}}
+		err := runAgentflowAuthorWithClient(context.Background(), &bytes.Buffer{}, &bytes.Buffer{}, nil, newTestSession(t, caller, root), flags{goal: "x", goalSet: true}, root, &stubLocker{}, nil)
+		const want = "refusing to plan: .agent/ holds AgentFlow execution history (.agent/step-runs.jsonl has 1 entries); " + historyRepairText
+		if err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		if line := mainFatalLine(t, err); line != "golem: "+want+"\n" {
+			t.Fatalf("fatal line = %q", line)
+		}
+	})
+	t.Run("incompatible schema_version", func(t *testing.T) {
+		root := t.TempDir()
+		writeAgentFile(t, root, "execution.contract.json", string(mustJSON(t, map[string]any{"schema_version": hostileText})))
+		_, err := runFreshTaskOverFixture(t, root, flags{})
+		want := fmt.Sprintf("this workspace holds incompatible AgentFlow state (.agent/execution.contract.json schema_version %q); ", hostileText) + incompatibleRepair
+		if err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		line := mainFatalLine(t, err)
+		if want := "golem: this workspace holds incompatible AgentFlow state (.agent/execution.contract.json with an unsupported schema_version); " + incompatibleRepair + "\n"; line != want {
+			t.Fatalf("fatal line = %q\nwant %q", line, want)
+		}
+		assertNoHostile(t, line)
+	})
+	plan := agentflow.Compile(validTraceableIR())
+	t.Run("review round over a different plan", func(t *testing.T) {
+		other := plan
+		other.Objective = "a different plan"
+		root := lockedReviewRoot(t, plan)
+		_, err := runFreshTaskOverFixture(t, root, reviewFlags(t, other))
+		const history = "refusing a fresh -plan run: .agent/ holds AgentFlow execution history (.agent/execution.contract.json); " + historyRepairText
+		const hint = "; a -review-manifest round over this history needs the same plan as .agent/plan.lock.json"
+		if err == nil || err.Error() != history+hint {
+			t.Fatalf("err = %v\nwant %s", err, history+hint)
+		}
+		if line := mainFatalLine(t, err); line != "golem: "+history+hint+"\n" {
+			t.Fatalf("fatal line = %q", line)
+		}
+	})
+	t.Run("review round over an unrecoverable timeout", func(t *testing.T) {
+		root := lockedReviewRoot(t, plan)
+		writeAgentFile(t, root, "command-receipts.jsonl", strings.ReplaceAll(timeoutReceiptCR1, `"id":"CR1"`, `"id":"`+hostileMarker+`"`)+"\n")
+		_, err := runFreshTaskOverFixture(t, root, reviewFlags(t, plan))
+		if want := "refusing a -review-manifest round: " + wantTimeoutReport(root, hostileMarker); err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		line := mainFatalLine(t, err)
+		if want := "golem: " + timeoutReceiptText(1) + "; the -review-manifest round was refused\n"; line != want {
+			t.Fatalf("fatal line = %q\nwant %q", line, want)
+		}
+		assertNoHostile(t, line)
+	})
+
+	t.Run("step work remains", func(t *testing.T) {
+		for _, tt := range []struct {
+			next agentflow.NextStepExplanation
+			want string
+		}{
+			{agentflow.NextStepExplanation{ReasonCode: agentflow.NextStepOpenAttempts, Diagnostics: []string{"step " + hostileText + " has open attempt A1"}},
+				"agentflow reports open attempts and no eligible step; agentflow diagnostics: 1; " + stepWorkRepairText},
+			{agentflow.NextStepExplanation{ReasonCode: agentflow.NextStepDependenciesUnmet},
+				"agentflow reports unmet step dependencies and no eligible step; " + stepWorkRepairText},
+		} {
+			af := &fakeAF{explanations: []agentflow.NextStepExplanation{tt.next}}
+			d := &driver{af: af, plan: reviewPlan(), planPath: "plan.json", out: io.Discard}
+			_, err := d.run(context.Background())
+			why := ""
+			if len(tt.next.Diagnostics) > 0 {
+				why = " (" + strings.Join(tt.next.Diagnostics, "; ") + ")"
+			}
+			if want := fmt.Sprintf("agentflow reports no eligible step while step work remains: reason_code %q%s; ", tt.next.ReasonCode, why) + stepWorkRepairText; err == nil || err.Error() != want {
+				t.Fatalf("err = %v\nwant %s", err, want)
+			}
+			if line, want := taskLine(err), "agentflow task failed: "+tt.want+"\n"; line != want {
+				t.Fatalf("task line = %q\nwant %q", line, want)
+			}
+		}
+	})
+	t.Run("before finish-run", func(t *testing.T) {
+		stepID := hostileText
+		check := &agentflow.CommandError{Cmd: "next-action", Exit: 1, Stderr: hostileText}
+		for _, tt := range []struct {
+			name    string
+			af      *fakeAF
+			wantErr string
+			want    string
+		}{
+			{"step work", &fakeAF{nextActions: []agentflow.NextActionState{{State: "validation_missing", StepID: &stepID}}},
+				fmt.Sprintf("agentflow still reports step work before finish-run: state %q step %q; ", "validation_missing", hostileText) + stepWorkRepairText,
+				"agentflow still reports step work before finish-run (validation_missing); " + stepWorkRepairText},
+			{"unknown state", &fakeAF{nextActions: []agentflow.NextActionState{{State: hostileText}}},
+				fmt.Sprintf("agentflow still reports step work before finish-run: state %q; ", hostileText) + stepWorkRepairText,
+				"agentflow still reports step work before finish-run (an unrecognized state); " + stepWorkRepairText},
+			{"failing proof", &fakeAF{nextActions: []agentflow.NextActionState{{State: "proof_failing"}}},
+				"agentflow reports a failing proof before finish-run; finish-run would replace it, so no proof was built; inspect .agent/proof-pack.json, move it out of the workspace, then run -agentflow-status to see whether -agentflow-resume can build a new proof",
+				"agentflow reports a failing proof before finish-run; finish-run would replace it, so no proof was built; inspect .agent/proof-pack.json, move it out of the workspace, then run -agentflow-status to see whether -agentflow-resume can build a new proof"},
+			{"check failed", &fakeAF{nextActions: []agentflow.NextActionState{{State: "run_unverified"}}, failAt: map[string]error{"next-action": check}},
+				"check step work before finish-run: " + check.Error(),
+				"golem could not check for step work before finish-run: agentflow next-action exited 1"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				d := &driver{af: tt.af, plan: reviewPlan(), planPath: "plan.json", out: io.Discard,
+					runStep: func(context.Context, agentflow.Step, string, string) error { return nil }}
+				_, err := d.run(context.Background())
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("err = %v\nwant %s", err, tt.wantErr)
+				}
+				line := taskLine(err)
+				if want := "agentflow task failed: " + tt.want + "\n"; line != want {
+					t.Fatalf("task line = %q\nwant %q", line, want)
+				}
+				assertNoHostile(t, line)
+			})
+		}
+		if !errors.Is(errors.Unwrap(func() error {
+			d := &driver{af: &fakeAF{nextActions: []agentflow.NextActionState{{State: "run_unverified"}}, failAt: map[string]error{"next-action": check}},
+				plan: reviewPlan(), planPath: "plan.json", out: io.Discard, runStep: func(context.Context, agentflow.Step, string, string) error { return nil }}
+			_, err := d.run(context.Background())
+			return err
+		}()), check) {
+			t.Fatal("the step-work check no longer unwraps to next-action's error")
+		}
+	})
+
+	t.Run("proof repairs", func(t *testing.T) {
+		resumeWithProof := func(t *testing.T, proof func(root string), af *fakeAF) error {
+			f := newResumeFixture(t)
+			f.useAdvisoryLease()
+			_ = f.attemptState(t, "validation_missing", []agentflow.ResumabilityGate{
+				{Kind: "command", Label: "go test ./...", Status: "missing"},
+				{Kind: "command", Label: "go vet ./...", Status: "missing"},
+			})
+			proof(f.root)
+			af.nextActions = []agentflow.NextActionState{f.state(t)}
+			_, err := (&driver{af: af, plan: recoveryPlan()}).resume(context.Background(), f.root, f.planJSON, nil)
+			return err
+		}
+		verify := &agentflow.CommandError{Cmd: "verify-proof", Exit: 1, Stderr: hostileText}
+		err := resumeWithProof(t, func(root string) { writeAgentFile(t, root, "proof-pack.json", `{"checks":[]}`) },
+			&fakeAF{failAt: map[string]error{"verify-proof": verify}})
+		if want := "verify existing proof before resume: " + verify.Error() + "; no recovery work was performed; inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume"; err == nil || err.Error() != want || !errors.Is(err, verify) {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		if line, want := resumeLine(err), "agentflow resume failed: the existing proof .agent/proof-pack.json did not verify before resume: agentflow verify-proof exited 1; no recovery work was performed; inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume\n"; line != want {
+			t.Fatalf("resume line = %q\nwant %q", line, want)
+		}
+
+		err = resumeWithProof(t, func(root string) {
+			if err := os.Mkdir(filepath.Join(root, ".agent", "proof-pack.json"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, &fakeAF{})
+		if want := "existing proof before resume must be a regular file"; err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		if line, want := resumeLine(err), "agentflow resume failed: the existing proof .agent/proof-pack.json is not a regular file\n"; line != want {
+			t.Fatalf("resume line = %q\nwant %q", line, want)
+		}
+
+		root := t.TempDir()
+		writeAgentFile(t, root, "proof-pack.json", `{"checks":[]}`)
+		err = (&resumeProofGuard{path: filepath.Join(root, ".agent", "proof-pack.json"), present: true}).checkUnchanged()
+		const changed = "agentflow proof changed during resume; no replacement proof was built; inspect .agent/proof-pack.json and run -agentflow-status"
+		if err == nil || err.Error() != changed {
+			t.Fatalf("err = %v\nwant %s", err, changed)
+		}
+		if line := resumeLine(err); line != "agentflow resume failed: "+changed+"\n" {
+			t.Fatalf("resume line = %q", line)
+		}
+
+		for _, tt := range []struct{ proof, wantErr, want string }{
+			{`{"checks":[{"status":"failed"},{"status":"passed"}]}`, "proof summary contains 1 failed checks", "the proof has 1 failed checks"},
+			{`{`, "parse Agentflow proof summary: unexpected end of JSON input", "the proof summary could not be read"},
+		} {
+			root := t.TempDir()
+			writeAgentFile(t, root, "proof-pack.json", tt.proof)
+			_, err := verifiedAgentflowProofSummary(context.Background(), agentflow.NewOwnedClient(&recoveryRunner{}, root, "golem"))
+			if err == nil || err.Error() != tt.wantErr {
+				t.Fatalf("proof summary err = %v\nwant %s", err, tt.wantErr)
+			}
+			var line bytes.Buffer
+			reportResumeProofSummaryError(&line, err)
+			if want := "agentflow resume failed: " + tt.want + "\n"; line.String() != want {
+				t.Fatalf("resume proof line = %q\nwant %q", line.String(), want)
+			}
+		}
+	})
+}
+
+// TestResumeErrorsWithUnrecordedFiles: resume's refusals in a fail-closed
+// state name golem's facts and the ways past, never a path, a step id or an
+// attempt id; Error() keeps today's text (#917; #774).
+func TestResumeErrorsWithUnrecordedFiles(t *testing.T) {
+	diagnostics := []string{"unrecorded: " + hostileText, "unrecorded: src/b.txt", "lease: " + hostileText}
+	args := []string{"record-file-change", "--step", hostileText}
+	ways := "unrecorded files: 2; " + unrecordedKeepText + "; " + unrecordedDiscardText + "; " + unrecordedRecordText
+	listed := " (" + strings.Join(diagnostics, "; ") + "). "
+	t.Run("entry", func(t *testing.T) {
+		f := newResumeFixture(t)
+		state := f.attemptState(t, "file_receipts_missing", nil)
+		state.Diagnostics, state.Args = diagnostics, args
+		_, err := (&driver{af: &fakeAF{nextActions: []agentflow.NextActionState{state}}, plan: recoveryPlan()}).resume(context.Background(), f.root, f.planJSON, nil)
+		if want := `agentflow resume blocked in state "file_receipts_missing": blocked by missing file receipts` + listed + missingReceiptsWayOut; err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		line := resumeLine(err)
+		if want := "agentflow resume failed: resume stopped: agentflow reports file_receipts_missing; blocked by missing file receipts; " + ways + "\n"; line != want {
+			t.Fatalf("resume line = %q\nwant %q", line, want)
+		}
+		assertNoHostile(t, line)
+	})
+	t.Run("entry in another fail-closed state", func(t *testing.T) {
+		f := newResumeFixture(t)
+		state := f.attemptState(t, hostileText, nil)
+		_, err := (&driver{af: &fakeAF{nextActions: []agentflow.NextActionState{state}}, plan: recoveryPlan()}).resume(context.Background(), f.root, f.planJSON, nil)
+		if want := fmt.Sprintf("agentflow resume blocked in state %q: unknown Agentflow state; update Golem before recovery", hostileText); err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		line := resumeLine(err)
+		if want := "agentflow resume failed: resume stopped: agentflow reports an unrecognized state; unknown Agentflow state; update Golem before recovery\n"; line != want {
+			t.Fatalf("resume line = %q\nwant %q", line, want)
+		}
+	})
+	t.Run("before gates", func(t *testing.T) {
+		f := newResumeFixture(t)
+		f.useAdvisoryLease()
+		start := f.noAttemptState(t, "step_unclaimed", true)
+		missing := agentflow.NextActionState{State: "file_receipts_missing", Diagnostics: diagnostics, Args: args}
+		af := &fakeAF{nextSteps: []string{"P1"}, nextActions: []agentflow.NextActionState{start, missing, missing}}
+		d := &driver{af: af, plan: recoveryPlan(), runStep: func(context.Context, agentflow.Step, string, string) error { return nil }}
+		_, err := d.resume(context.Background(), f.root, f.planJSON, nil)
+		if want := "step P1 attempt A-P1 ended without recording its changed files, so no gate ran and the attempt stays open" + listed + missingReceiptsWayOut; err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		line := resumeLine(err)
+		if want := "agentflow resume failed: the attempt ended without recording its changed files, so no gate ran and the attempt stays open; " + ways + "\n"; line != want {
+			t.Fatalf("resume line = %q\nwant %q", line, want)
+		}
+		assertNoHostile(t, line)
+	})
+	t.Run("after settlement", func(t *testing.T) {
+		f := newResumeFixture(t)
+		f.useAdvisoryLease()
+		initial := f.attemptState(t, "step_uncompleted", nil)
+		failing := f.noAttemptState(t, "proof_failing", false)
+		_, err := (&driver{af: &fakeAF{nextActions: []agentflow.NextActionState{initial, failing}}, plan: recoveryPlan()}).resume(context.Background(), f.root, f.planJSON, nil)
+		if want := `agentflow resume blocked after settlement in state "proof_failing": blocked by failing proof`; err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		if line, want := resumeLine(err), "agentflow resume failed: resume stopped after settlement: agentflow reports proof_failing; blocked by failing proof\n"; line != want {
+			t.Fatalf("resume line = %q\nwant %q", line, want)
+		}
+	})
+}

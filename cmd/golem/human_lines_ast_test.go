@@ -192,6 +192,7 @@ var safePresenters = map[string][]int{
 	"sourceFailureText":         {0}, // the view, else the fallback and a typed managed-source requirement
 	"agentflowFailureText":      {0}, // the view, else an AgentFlow-typed cause, then lifecycle facts
 	"agentflowTaskFailureText":  {0}, // protected text alone, else golem's run and block outcomes, then the above
+	"proofSummaryText":          {0}, // golem's failed-check count, else the proof-summary phase and the view
 }
 
 // protectedViewFuncs may use runFailureMessage: describeFailure calls it only

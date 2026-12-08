@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,6 +18,13 @@ type resumeProofGuard struct {
 	digest  [sha256.Size]byte
 }
 
+// The proof's human words name golem's own path, never path, which holds the
+// root (#917).
+const (
+	existingProofReadText = "golem could not read the existing proof .agent/proof-pack.json"
+	existingProofText     = "the existing proof .agent/proof-pack.json"
+)
+
 func readResumeProof(path string) (resumeProofGuard, error) {
 	proof := resumeProofGuard{path: path}
 	info, err := os.Lstat(path)
@@ -26,27 +32,28 @@ func readResumeProof(path string) (resumeProofGuard, error) {
 		return proof, nil
 	}
 	if err != nil {
-		return proof, fmt.Errorf("read existing proof before resume: %w", err)
+		return proof, newIndexRefusal([]string{withErrno(existingProofReadText, err)}, "read existing proof before resume: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return proof, errors.New("existing proof before resume must be a regular file")
+		return proof, newIndexRefusal([]string{existingProofText + " is not a regular file"}, "existing proof before resume must be a regular file")
 	}
 	// The nonblocking open also handles a file replaced by a FIFO after Lstat.
 	f, err := openAgentflowStateFile(path)
 	if err != nil {
-		return proof, fmt.Errorf("open existing proof before resume: %w", err)
+		return proof, newIndexRefusal([]string{withErrno("golem could not open the existing proof .agent/proof-pack.json", err)}, "open existing proof before resume: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 	opened, err := f.Stat()
 	if err != nil {
-		return proof, fmt.Errorf("stat existing proof before resume: %w", err)
+		return proof, newIndexRefusal([]string{withErrno(existingProofReadText, err)}, "stat existing proof before resume: %w", err)
 	}
 	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return proof, errors.New("existing proof changed while opening before resume; expected the same regular file")
+		return proof, newIndexRefusal([]string{existingProofText + " changed while golem opened it"},
+			"existing proof changed while opening before resume; expected the same regular file")
 	}
 	hash := sha256.New()
 	if _, err := io.Copy(hash, f); err != nil {
-		return proof, fmt.Errorf("read existing proof before resume: %w", err)
+		return proof, newIndexRefusal([]string{withErrno(existingProofReadText, err)}, "read existing proof before resume: %w", err)
 	}
 	proof.present = true
 	copy(proof.digest[:], hash.Sum(nil))
@@ -60,7 +67,11 @@ func newResumeProofGuard(ctx context.Context, af afClient, root string) (*resume
 	}
 	if proof.present {
 		if err := af.VerifyProof(ctx); err != nil {
-			return nil, fmt.Errorf("verify existing proof before resume: %w; no recovery work was performed; inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume", err)
+			return nil, newIndexRefusal([]string{
+				agentflowProbeSentence(existingProofText+" did not verify before resume", err),
+				"no recovery work was performed",
+				"inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume",
+			}, "verify existing proof before resume: %w; no recovery work was performed; inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume", err)
 		}
 		if err := proof.checkUnchanged(); err != nil {
 			return nil, err
@@ -75,7 +86,7 @@ func (p *resumeProofGuard) checkUnchanged() error {
 		return err
 	}
 	if current != *p {
-		return errors.New("agentflow proof changed during resume; no replacement proof was built; inspect .agent/proof-pack.json and run -agentflow-status")
+		return statusRefusal("agentflow proof changed during resume; no replacement proof was built; inspect .agent/proof-pack.json and run -agentflow-status")
 	}
 	// This narrows the concurrent-writer window, but cannot make the check
 	// and AgentFlow's finish-run atomic (kstruzzieri/agentflow#58).

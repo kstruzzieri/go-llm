@@ -485,8 +485,10 @@ func TestAgentflowStatusReportsZeroXState_RealCLI(t *testing.T) {
 	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 {
 		t.Fatalf("status error = %v\n%s", statusErr, status.String())
 	}
-	if !strings.Contains(status.String(), "state: state_invalid") || !strings.Contains(status.String(), "incompatible with supported 1.0.0") {
-		t.Fatalf("status output = %s", status.String())
+	// AgentFlow's reason stays in -json; the report is golem's words (#917).
+	if out := status.String(); !strings.Contains(out, "state: state_invalid\nblocking: true\n") ||
+		!strings.Contains(out, "\nresume: blocked by invalid Agentflow state\n") || strings.Contains(out, "incompatible with supported") {
+		t.Fatalf("status output = %s", out)
 	}
 	if after := snapshotSmokeAgentTree(t, dir); !reflect.DeepEqual(after, before) {
 		t.Fatal("status mutated a 0.x .agent/ tree")
@@ -1354,7 +1356,7 @@ func TestAgentflowStoppedAmendmentWaitsForOperator_RealCLI(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			status := func(wantExit int, want ...string) {
+			status := func(wantExit int, want ...string) string {
 				t.Helper()
 				var out bytes.Buffer
 				err := runAgentflowStatusWithRunner(ctx, &out, dir, false, runner)
@@ -1367,6 +1369,7 @@ func TestAgentflowStoppedAmendmentWaitsForOperator_RealCLI(t *testing.T) {
 						t.Fatalf("status lacks %q:\n%s", line, out.String())
 					}
 				}
+				return out.String()
 			}
 			modelRuns := 0
 			d := &driver{af: client, plan: &plan, runStep: func(context.Context, agentflow.Step, string, string) error {
@@ -1395,7 +1398,11 @@ func TestAgentflowStoppedAmendmentWaitsForOperator_RealCLI(t *testing.T) {
 				}
 			}
 
-			status(3, "state: step_amendment_needed", tt.diagnostic, "resume: blocked: an operator must decide whether to amend step P1")
+			// The fail-closed report counts AgentFlow's diagnostics; it never
+			// prints them or the step id (#917).
+			if out := status(3, "state: step_amendment_needed", "\nresume: blocked: "+operatorAmendFacts+"\n"); strings.Contains(out, strings.TrimPrefix(tt.diagnostic, "diagnostic: ")) {
+				t.Fatalf("status prints AgentFlow's diagnostic:\n%s", out)
+			}
 			refused("an operator must decide whether to amend step P1")
 
 			runAdvised("amend-step")
@@ -1819,7 +1826,7 @@ func TestAgentflowUnrecoverableTimeoutIsRefused_RealCLI(t *testing.T) {
 	var status bytes.Buffer
 	statusErr := runAgentflowStatusWithRunner(ctx, &status, dir, false, runner)
 	var exit *agentflowStatusExit
-	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 || !strings.Contains(status.String(), "\nresume: blocked: "+report+"\n") {
+	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 || !strings.Contains(status.String(), "\nresume: blocked: "+timeoutReceiptText(1)+"\n") {
 		t.Fatalf("status = %v, want exit 3 with the timeout report\n%s", statusErr, status.String())
 	}
 
@@ -1827,7 +1834,7 @@ func TestAgentflowUnrecoverableTimeoutIsRefused_RealCLI(t *testing.T) {
 	resume.agentflowResume = true
 	caller := &recordingCaller{next: &scriptCaller{}}
 	_, stderr, err := runFixtureTask(t, dir, caller, resume)
-	if !errors.Is(err, errAgentflowTaskFailed) || !strings.HasPrefix(stderr, "agentflow resume failed: the resume did not finish\n") || len(caller.reqs) != 0 {
+	if !errors.Is(err, errAgentflowTaskFailed) || !strings.HasPrefix(stderr, "agentflow resume failed: "+timeoutReceiptText(1)+"\n") || len(caller.reqs) != 0 {
 		t.Fatalf("resume err = %v, model requests = %d\nstderr:\n%s", err, len(caller.reqs), stderr)
 	}
 
@@ -2121,7 +2128,7 @@ func TestAgentflowResumeRefusesTimedOutReviewAmendment_RealCLI(t *testing.T) {
 	var status bytes.Buffer
 	statusErr := runAgentflowStatusWithRunner(ctx, &status, dir, false, runner)
 	var exit *agentflowStatusExit
-	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 || !strings.Contains(status.String(), "\nresume: blocked: "+refusal+"\n") {
+	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 || !strings.Contains(status.String(), "\nresume: blocked: "+reviewAmendmentFacts+"\n") {
 		t.Fatalf("status = %v, want exit 3 with the review refusal\n%s", statusErr, status.String())
 	}
 	d := &driver{af: client, plan: &plan, runStep: func(context.Context, agentflow.Step, string, string) error {
@@ -2543,7 +2550,7 @@ func TestAgentflowReviewRoundStopsOnOpenAttempt_RealCLI(t *testing.T) {
 	if attempt, err := client.ClaimStep(context.Background(), "P1"); err != nil || attempt != "A1" {
 		t.Fatalf("claim = %q, %v; want A1", attempt, err)
 	}
-	assertReviewRoundStoppedOnStepWork(t, dir, "agentflow task failed: the task did not finish")
+	assertReviewRoundStoppedOnStepWork(t, dir, "agentflow task failed: agentflow reports open attempts and no eligible step; agentflow diagnostics: 1; "+stepWorkRepairText)
 }
 
 // #731: as above, with P2 depending on the open P1; AgentFlow reports
@@ -2556,7 +2563,7 @@ func TestAgentflowReviewRoundStopsOnUnmetDependency_RealCLI(t *testing.T) {
 	if attempt, err := client.ClaimStep(context.Background(), "P1"); err != nil || attempt != "A1" {
 		t.Fatalf("claim = %q, %v; want A1", attempt, err)
 	}
-	assertReviewRoundStoppedOnStepWork(t, dir, "agentflow task failed: the task did not finish")
+	assertReviewRoundStoppedOnStepWork(t, dir, "agentflow task failed: agentflow reports unmet step dependencies and no eligible step; agentflow diagnostics: 2; "+stepWorkRepairText)
 }
 
 // amendAfterExplainAF opens an amendment of P1 right after next-step --explain

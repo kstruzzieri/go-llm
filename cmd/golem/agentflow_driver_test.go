@@ -428,18 +428,22 @@ func assertLoopStoppedAtNextStep(t *testing.T, seq []string) {
 func TestDriver_SerialLoopStopsWhenStepWorkRemains(t *testing.T) {
 	const tail = "; no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it"
 	for _, tt := range []struct {
-		name string
-		next agentflow.NextStepExplanation
-		want string
+		name       string
+		next       agentflow.NextStepExplanation
+		want, line string
 	}{
 		{"open", agentflow.NextStepExplanation{ReasonCode: agentflow.NextStepOpenAttempts, Diagnostics: []string{"step P1 has open attempt A1 (owner golem)"}},
-			`agentflow reports no eligible step while step work remains: reason_code "open_attempts" (step P1 has open attempt A1 (owner golem))` + tail},
+			`agentflow reports no eligible step while step work remains: reason_code "open_attempts" (step P1 has open attempt A1 (owner golem))` + tail,
+			"agentflow reports open attempts and no eligible step; agentflow diagnostics: 1" + tail},
 		{"deps", agentflow.NextStepExplanation{ReasonCode: agentflow.NextStepDependenciesUnmet, Diagnostics: []string{"step P1 has open attempt A1 (owner golem)", "step P2 waits on unmet dependencies: P1"}},
-			`agentflow reports no eligible step while step work remains: reason_code "dependencies_unmet" (step P1 has open attempt A1 (owner golem); step P2 waits on unmet dependencies: P1)` + tail},
+			`agentflow reports no eligible step while step work remains: reason_code "dependencies_unmet" (step P1 has open attempt A1 (owner golem); step P2 waits on unmet dependencies: P1)` + tail,
+			"agentflow reports unmet step dependencies and no eligible step; agentflow diagnostics: 2" + tail},
 		{"bare", agentflow.NextStepExplanation{ReasonCode: agentflow.NextStepOpenAttempts},
-			`agentflow reports no eligible step while step work remains: reason_code "open_attempts"` + tail},
+			`agentflow reports no eligible step while step work remains: reason_code "open_attempts"` + tail,
+			"agentflow reports open attempts and no eligible step" + tail},
 		{"control characters", agentflow.NextStepExplanation{ReasonCode: agentflow.NextStepOpenAttempts, Diagnostics: []string{"step P1 has open attempt A1 (owner ev\x1b[2Jil)"}},
-			"agentflow reports no eligible step while step work remains: reason_code \"open_attempts\" (step P1 has open attempt A1 (owner ev\x1b[2Jil))" + tail},
+			"agentflow reports no eligible step while step work remains: reason_code \"open_attempts\" (step P1 has open attempt A1 (owner ev\x1b[2Jil))" + tail,
+			"agentflow reports open attempts and no eligible step; agentflow diagnostics: 1" + tail},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			af := &fakeAF{explanations: []agentflow.NextStepExplanation{tt.next}}
@@ -450,11 +454,11 @@ func TestDriver_SerialLoopStopsWhenStepWorkRemains(t *testing.T) {
 			}
 			assertLoopStoppedAtNextStep(t, af.seq)
 			// The error keeps AgentFlow's raw text; the human line prints none
-			// of it (#917).
+			// of it, only golem's words and a count (#917).
 			var printed bytes.Buffer
 			reportAgentflowResumeError(&printed, err)
-			if strings.Contains(printed.String(), "\x1b") || strings.Contains(printed.String(), "2Jil") {
-				t.Fatalf("printed error carries AgentFlow's diagnostic text: %q", printed.String())
+			if want := "agentflow resume failed: " + tt.line + "\n"; printed.String() != want {
+				t.Fatalf("printed = %q\nwant %q", printed.String(), want)
 			}
 		})
 	}

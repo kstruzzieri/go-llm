@@ -669,6 +669,7 @@ func TestUnrecoverableTimedOutReceipt(t *testing.T) {
 		ledger  *string // nil: no .agent/ at all
 		dir     bool    // command-receipts.jsonl is a directory
 		want    string
+		line    int // the receipt's physical line; 0: 1, or 2 for line2
 		wantErr string
 	}{
 		{name: "no .agent"},
@@ -680,7 +681,7 @@ func TestUnrecoverableTimedOutReceipt(t *testing.T) {
 		{name: "decision is case-sensitive", ledger: new(`{"id":"CR1","decision":"Timeout"}`)},
 		{name: "duplicate decision: last wins", ledger: new(`{"id":"CR1","decision":"timeout","decision":"allowed"}`)},
 		{name: "Python NaN", ledger: new(`{"id":"CR1","decision":"timeout","timeout_seconds":NaN}`), want: "CR1"},
-		{name: "first timeout; blank and CRLF lines skipped", ledger: new(`{"id":"CR1","decision":"allowed"}` + "\r\n\n" + `{"id":"CR2","decision":"timeout"}` + "\n" + `{"id":"CR3","decision":"timeout"}`), want: "CR2"},
+		{name: "first timeout; blank and CRLF lines skipped", ledger: new(`{"id":"CR1","decision":"allowed"}` + "\r\n\n" + `{"id":"CR2","decision":"timeout"}` + "\n" + `{"id":"CR3","decision":"timeout"}`), want: "CR2", line: 3},
 		{name: "numeric id falls back to the line", ledger: new("\n" + `{"id":7,"decision":"timeout"}`), want: line2},
 		{name: "empty id falls back to the line", ledger: new(`{"id":"","decision":"timeout"}`), want: line1},
 		{name: "missing id falls back to the line", ledger: new(`{"decision":"timeout"}`), want: line1},
@@ -719,7 +720,15 @@ func TestUnrecoverableTimedOutReceipt(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			got, err := unrecoverableTimedOutReceipt(root)
+			got, line, err := unrecoverableTimedOutReceipt(root)
+			wantLine := tt.line
+			switch {
+			case tt.want == "":
+			case wantLine == 0 && tt.want == line2:
+				wantLine = 2
+			case wantLine == 0:
+				wantLine = 1
+			}
 			switch {
 			case tt.dir:
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -730,8 +739,8 @@ func TestUnrecoverableTimedOutReceipt(t *testing.T) {
 					t.Fatalf("err = %v\nwant %s", err, tt.wantErr)
 				}
 			default:
-				if err != nil || got != tt.want {
-					t.Fatalf("unrecoverableTimedOutReceipt = %q, %v; want %q", got, err, tt.want)
+				if err != nil || got != tt.want || line != wantLine {
+					t.Fatalf("unrecoverableTimedOutReceipt = %q, line %d, %v; want %q, line %d", got, line, err, tt.want, wantLine)
 				}
 			}
 		})
@@ -780,7 +789,7 @@ func TestUnrecoverableTimedOutReceiptClassifiesAttempts(t *testing.T) {
 			root := t.TempDir()
 			writeAgentFile(t, root, "command-receipts.jsonl", tt.receipts)
 			writeAgentFile(t, root, "step-runs.jsonl", tt.stepRuns)
-			got, err := unrecoverableTimedOutReceipt(root)
+			got, _, err := unrecoverableTimedOutReceipt(root)
 			if tt.wantErr != "" {
 				if err == nil || err.Error() != tt.wantErr {
 					t.Fatalf("err = %v\nwant %s", err, tt.wantErr)
@@ -797,8 +806,14 @@ func TestUnrecoverableTimedOutReceiptClassifiesAttempts(t *testing.T) {
 func TestRefuseUnrecoverableTimeout(t *testing.T) {
 	root := t.TempDir()
 	writeAgentFile(t, root, "command-receipts.jsonl", `{"id":"CR1","decision":"allowed"}`+"\r\n\n"+`{"id":"CR2","decision":"timeout"}`+"\n"+`{"id":"CR3","decision":"timeout"}`)
-	if err := refuseUnrecoverableTimeout(root); err == nil || err.Error() != wantTimeoutReport(root, "CR2") {
+	err := refuseUnrecoverableTimeout(root)
+	if err == nil || err.Error() != wantTimeoutReport(root, "CR2") {
 		t.Fatalf("err = %v\nwant %s", err, wantTimeoutReport(root, "CR2"))
+	}
+	// #917: the human words name CR2's physical line, counting the CRLF row
+	// and the blank line before it, never the id or root.
+	if got, want := describeFailure(err).line(""), timeoutReceiptText(3); got != want {
+		t.Fatalf("human = %q\nwant %q", got, want)
 	}
 	for name, receipts := range map[string]string{
 		"exit-1 receipt":      exitOneReceiptCR1,

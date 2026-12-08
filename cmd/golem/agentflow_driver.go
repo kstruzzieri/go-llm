@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -331,7 +332,8 @@ func (d *driver) finishRun(ctx context.Context, proof *resumeProofGuard) (string
 func (d *driver) requireNoStepWork(ctx context.Context) error {
 	state, err := d.af.NextAction(ctx)
 	if err != nil {
-		return fmt.Errorf("check step work before finish-run: %w", err)
+		return newIndexRefusal([]string{agentflowProbeSentence("golem could not check for step work before finish-run", err)},
+			"check step work before finish-run: %w", err)
 	}
 	switch state.State {
 	case "run_unverified", "drift_failing", "proof_missing", "proof_stale", "complete":
@@ -341,7 +343,7 @@ func (d *driver) requireNoStepWork(ctx context.Context) error {
 		// (AgentFlow reports any hash or mismatch error as stale), so a
 		// failing proof here is malformed, from a newer AgentFlow, or failing
 		// for reasons Golem did not cause. finish-run would overwrite it.
-		return errors.New("agentflow reports a failing proof before finish-run; finish-run would replace it, so no proof was built; inspect .agent/proof-pack.json, move it out of the workspace, then run -agentflow-status to see whether -agentflow-resume can build a new proof")
+		return statusRefusal("agentflow reports a failing proof before finish-run; finish-run would replace it, so no proof was built; inspect .agent/proof-pack.json, move it out of the workspace, then run -agentflow-status to see whether -agentflow-resume can build a new proof")
 	}
 	where := fmt.Sprintf("state %q", state.State)
 	if state.StepID != nil {
@@ -350,8 +352,13 @@ func (d *driver) requireNoStepWork(ctx context.Context) error {
 	// Resume's verdict needs more than this state: the owned projection's
 	// agent identity and recovery actions (a fresh run's query is unowned) and
 	// resume's lease, mutation-safety and timeout checks. So the refusal defers
-	// it to -agentflow-status rather than predicting it.
-	return fmt.Errorf("agentflow still reports step work before finish-run: %s; no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it", where)
+	// it to -agentflow-status rather than predicting it. The step id is
+	// AgentFlow's text, so the human words name the state only (#917).
+	return newIndexRefusal([]string{
+		"agentflow still reports step work before finish-run (" + agentflowStateText(state.State) + ")",
+		"no proof was built",
+		"run -agentflow-status to see whether -agentflow-resume can recover it",
+	}, "agentflow still reports step work before finish-run: %s; no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it", where)
 }
 
 // runSerialSteps runs eligible steps until next-step --explain reports none
@@ -381,14 +388,25 @@ func (d *driver) runSerialSteps(ctx context.Context) error {
 }
 
 // stepWorkRemainsError is the serial loop's refusal when AgentFlow reports
-// step work but no eligible step. It carries AgentFlow's raw diagnostics on one
-// line; every sink prints errors through recoveryDisplayText.
+// step work but no eligible step. Error() carries AgentFlow's raw diagnostics
+// on one line; the human words name the reason in golem's words and count the
+// diagnostics, whose text names AgentFlow's step and attempt ids (#917).
+// next.ReasonCode is open_attempts or dependencies_unmet: runSerialSteps calls
+// it for no other.
 func stepWorkRemainsError(next agentflow.NextStepExplanation) error {
 	why := ""
 	if len(next.Diagnostics) > 0 {
 		why = " (" + strings.Join(next.Diagnostics, "; ") + ")"
 	}
-	return fmt.Errorf("agentflow reports no eligible step while step work remains: reason_code %q%s; no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it", next.ReasonCode, why)
+	facts := []string{"agentflow reports open attempts and no eligible step"}
+	if next.ReasonCode == agentflow.NextStepDependenciesUnmet {
+		facts[0] = "agentflow reports unmet step dependencies and no eligible step"
+	}
+	if len(next.Diagnostics) > 0 {
+		facts = append(facts, fmt.Sprintf("agentflow diagnostics: %d", len(next.Diagnostics)))
+	}
+	facts = append(facts, "no proof was built", "run -agentflow-status to see whether -agentflow-resume can recover it")
+	return newIndexRefusal(facts, "agentflow reports no eligible step while step work remains: reason_code %q%s; no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it", next.ReasonCode, why)
 }
 
 func (d *driver) runOneStep(ctx context.Context, id string) error {
@@ -723,7 +741,8 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	if !f.agentflowResume && !reviewOfLockedPlan {
 		if err := refuseAgentflowExecutionHistory(root, "refusing a fresh -plan run"); err != nil {
 			if f.reviewManifest != "" {
-				return fmt.Errorf("%w; a -review-manifest round over this history needs the same plan as .agent/plan.lock.json", err)
+				return newIndexRefusal(slices.Concat(firstHumanFacts(err), []string{"a -review-manifest round over this history needs the same plan as .agent/plan.lock.json"}),
+					"%w; a -review-manifest round over this history needs the same plan as .agent/plan.lock.json", err)
 			}
 			return err
 		}
@@ -732,7 +751,8 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 		// #642 A9: the same-plan review exception above skips the history
 		// guard, so it must not mutate a ledger that can never verify.
 		if err := refuseUnrecoverableTimeout(root); err != nil {
-			return fmt.Errorf("refusing a -review-manifest round: %w", err)
+			return newIndexRefusal(slices.Concat(firstHumanFacts(err), []string{"the -review-manifest round was refused"}),
+				"refusing a -review-manifest round: %w", err)
 		}
 	}
 	evidence, err := readEvidenceSidecar(f.evidencePath)
@@ -809,7 +829,7 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 		}
 		summary, err := verifiedAgentflowProofSummary(runCtx, client)
 		if err != nil {
-			reportAgentflowResumeError(stderr, err)
+			reportResumeProofSummaryError(stderr, err)
 			return errAgentflowTaskFailed
 		}
 		renderResumeResult(stdout, final, summary)
@@ -850,6 +870,13 @@ func reportAgentflowTaskError(out io.Writer, err error) {
 // facts about the failure, never the error's text (#917).
 func reportAgentflowResumeError(out io.Writer, err error) {
 	_, _ = fmt.Fprintln(out, "agentflow resume failed: "+agentflowTaskFailureText(err, "the resume did not finish"))
+}
+
+// reportResumeProofSummaryError prints a finished resume's proof-summary
+// failure: the failed-check count, else the phase and the view's cause
+// (#917).
+func reportResumeProofSummaryError(out io.Writer, err error) {
+	_, _ = fmt.Fprintln(out, "agentflow resume failed: "+proofSummaryText(err))
 }
 
 // readApprovedWorkflowHandoff verifies that the durable route report still
@@ -1019,7 +1046,8 @@ func validateTraceability(plan agentflow.Plan) error {
 	for _, diag := range ds {
 		fmt.Fprintf(&b, "; [%s] %s", diag.Code, diag.Message)
 	}
-	return errors.New(b.String())
+	// The messages name the plan's own ids, so the human words count them.
+	return newIndexRefusal([]string{"the plan's traceability is not valid", fmt.Sprintf("traceability diagnostics: %d", len(ds))}, "%s", b.String())
 }
 
 func resolveTaskPlanPath(path string) (string, error) {
