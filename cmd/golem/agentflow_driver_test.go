@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2448,4 +2449,402 @@ func TestTaskStepRunnerRunErrorsBlockAttempt(t *testing.T) {
 		}
 		assertFreshBlockContext(t, af.blocks)
 	})
+}
+
+// planTaskLine runs -plan over plan through main's writer: the returned error,
+// main's stderr and the exit code (#917).
+func planTaskLine(t *testing.T, plan agentflow.Plan) (string, int, error) {
+	t.Helper()
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(planPath, marshalPlanJSON(t, plan), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	err := runAgentflowTask(context.Background(), &stdout, &stderr, nil, &replSession{}, flags{
+		planPath: planPath, approveEdits: true, approveGates: true,
+		agentflowSrc: filepath.Join(t.TempDir(), "must-not-run"),
+	}, t.TempDir())
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("plan refusal used task output: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	var main bytes.Buffer
+	code := finishCLI(err, fatalContext{}, &main)
+	return main.String(), code, err
+}
+
+// assertPreflightChain: change 10 wraps PreflightP0's error once, and nothing
+// else moves: Error(), the exit code, and the targets main applies.
+func assertPreflightChain(t *testing.T, err error, plan agentflow.Plan) {
+	t.Helper()
+	shared := agentflow.PreflightP0(&plan)
+	if shared == nil || err == nil || err.Error() != shared.Error() {
+		t.Fatalf("err = %v, want PreflightP0's %v", err, shared)
+	}
+	if inner := errors.Unwrap(err); inner == nil || inner.Error() != shared.Error() || errors.Unwrap(inner) != nil {
+		t.Fatalf("Unwrap = %v, want PreflightP0's opaque error one level down", inner)
+	}
+	var ue *usageError
+	if errors.As(err, &ue) || errors.Is(err, errAgentflowTaskFailed) || !printsFailureLine(err) || exitCodeFor(err) != 1 {
+		t.Fatalf("classification moved: usage %t, task failed %t, prints %t, exit %d",
+			errors.As(err, &ue), errors.Is(err, errAgentflowTaskFailed), printsFailureLine(err), exitCodeFor(err))
+	}
+}
+
+// TestPlanSchemaMigrationRemedyKept: a -plan whose schema_version is not 1.x
+// keeps golem's migration remedy on main's line, without the plan's value
+// (#917 change 10).
+func TestPlanSchemaMigrationRemedyKept(t *testing.T) {
+	plan := agentflow.Compile(validTraceableIR())
+	plan.SchemaVersion = hostileText
+	line, code, err := planTaskLine(t, plan)
+	assertPreflightChain(t, err, plan)
+	if want := fmt.Sprintf("plan schema_version %q is not an AgentFlow 1.x plan; migrate it to schema_version 1.0.0 and review it again, or re-plan with -goal after moving any existing .agent/ aside", hostileText); err.Error() != want {
+		t.Fatalf("Error() = %q, want %q", err.Error(), want)
+	}
+	const want = "golem: the plan is not an AgentFlow 1.x plan; migrate it to schema_version 1.0.0 and review it again, or re-plan with -goal after moving any existing .agent/ aside\n"
+	if line != want || code != 1 {
+		t.Fatalf("main's line = %q exit %d\nwant          %q exit 1", line, code, want)
+	}
+	assertNoHostile(t, line)
+}
+
+// TestPreflightP0UntypedReasons: PreflightP0's other reasons name a step
+// AgentFlow's plan chose, so main's line is golem's fixed "the plan is not
+// valid", whatever the step id holds; the recovery-status caller keeps its own
+// words (#917 change 10).
+func TestPreflightP0UntypedReasons(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mutate func(*agentflow.Step)
+	}{
+		{"validation without a gate each", func(s *agentflow.Step) { s.Validation = append(s.Validation, "extra") }},
+		{"inspection gate", func(s *agentflow.Step) { s.Gates[0].Kind = "inspection" }},
+		{"command gate without run", func(s *agentflow.Step) { s.Gates[0].Run = nil }},
+		{"no command gate", func(s *agentflow.Step) { s.Gates, s.Validation = nil, nil }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			plan := agentflow.Compile(validTraceableIR())
+			plan.Steps[0].ID = hostileText
+			tt.mutate(&plan.Steps[0])
+			line, code, err := planTaskLine(t, plan)
+			assertPreflightChain(t, err, plan)
+			if !strings.Contains(err.Error(), hostileMarker) {
+				t.Fatalf("fixture: Error() %q does not name the hostile step", err.Error())
+			}
+			if line != "golem: the plan is not valid\n" || code != 1 {
+				t.Fatalf("main's line = %q exit %d, want the fixed sentence and exit 1", line, code)
+			}
+		})
+	}
+
+	t.Run("recovery status", func(t *testing.T) {
+		f := newResumeFixture(t)
+		f.useAdvisoryLease()
+		_ = f.attemptState(t, "validation_missing", []agentflow.ResumabilityGate{
+			{Kind: "command", Label: "go test ./...", Status: "missing"},
+			{Kind: "command", Label: "go vet ./...", Status: "missing"},
+		})
+		plan := recoveryPlan()
+		plan.Steps[0].ID = hostileText
+		plan.Steps[0].Gates[0].Kind = "inspection"
+		writeLockedPlan(t, f.root, plan)
+		err := validateStatusRecovery(f.root, f.state(t))
+		shared := agentflow.PreflightP0(plan)
+		if err == nil || shared == nil || err.Error() != "preflight Agentflow locked plan for recovery status: "+shared.Error() {
+			t.Fatalf("err = %v, want the recovery wrapper of %v", err, shared)
+		}
+		if inner := errors.Unwrap(err); inner == nil || inner.Error() != shared.Error() {
+			t.Fatalf("Unwrap = %v, want PreflightP0's error", inner)
+		}
+		if got := describeFailure(err).line(""); got != "the locked plan .agent/plan.lock.json is not valid" {
+			t.Fatalf("human words = %q", got)
+		}
+	})
+}
+
+// TestPlanBriefHandoffValidationFields: each -task-brief and
+// -workflow-handoff validation failure keeps its Error() and prints golem's
+// words with the typed field escaped and capped, so the remedy after it prints
+// whole (#917 K3).
+func TestPlanBriefHandoffValidationFields(t *testing.T) {
+	long := hostileEscape + strings.Repeat("v", 295) // 300 runes
+	if n := len([]rune(long)); n != 300 {
+		t.Fatalf("fixture is %d runes", n)
+	}
+	const capped = `"\x1b[31m` + "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv" + `…"` // 91 v
+	brief := func(mutate func(*agentflow.TaskBrief)) agentflow.TaskBrief {
+		b := agentflow.TaskBrief{SchemaVersion: agentflow.TaskBriefSchemaVersion, TaskType: "feature", DeclaredRisk: "high"}
+		mutate(&b)
+		return b
+	}
+	empty := []string{" "}
+	type row struct {
+		name    string
+		err     func(t *testing.T) error
+		wantErr string
+		want    string
+		wraps   bool
+		is      error // a target the kept chain still matches
+	}
+	rows := []row{
+		{name: "brief schema_version", err: func(*testing.T) error {
+			return validateExternalTaskBrief(brief(func(b *agentflow.TaskBrief) { b.SchemaVersion = long }), "high")
+		}, wantErr: fmt.Sprintf("task brief schema_version %q is incompatible; want 0.1.0", long),
+			want: "task brief schema_version " + capped + " is incompatible; want 0.1.0"},
+		{name: "brief task_type", err: func(*testing.T) error {
+			return validateExternalTaskBrief(brief(func(b *agentflow.TaskBrief) { b.TaskType = long }), "high")
+		}, wantErr: fmt.Sprintf("task brief task_type %q must be docs, bugfix, feature, or refactor", long),
+			want: "task brief task_type " + capped + " must be docs, bugfix, feature, or refactor"},
+		{name: "brief declared_risk", err: func(*testing.T) error {
+			return validateExternalTaskBrief(brief(func(b *agentflow.TaskBrief) { b.DeclaredRisk = long }), "high")
+		}, wantErr: fmt.Sprintf("task brief declared_risk %q must be low, medium, or high", long),
+			want: "task brief declared_risk " + capped + " must be low, medium, or high"},
+		{name: "plan risk", err: func(*testing.T) error {
+			return validateExternalTaskBrief(brief(func(*agentflow.TaskBrief) {}), long)
+		}, wantErr: fmt.Sprintf("task brief declared_risk %q does not match plan risk %q", "high", long),
+			want: `task brief declared_risk "high" does not match plan risk ` + capped},
+		{name: "brief blast_radius", err: func(*testing.T) error {
+			return validateExternalTaskBrief(brief(func(b *agentflow.TaskBrief) { b.BlastRadius = &long }), "high")
+		}, wantErr: fmt.Sprintf("task brief blast_radius %q is invalid", long),
+			want: "task brief blast_radius " + capped + " must be isolated, local, or cross_cutting"},
+		{name: "brief declared_size", err: func(*testing.T) error {
+			return validateExternalTaskBrief(brief(func(b *agentflow.TaskBrief) { b.DeclaredSize = &long }), "high")
+		}, wantErr: fmt.Sprintf("task brief declared_size %q is invalid", long),
+			want: "task brief declared_size " + capped + " must be xs, s, m, l, or xl"},
+		{name: "brief validation_needs", err: func(*testing.T) error {
+			return validateExternalTaskBrief(brief(func(b *agentflow.TaskBrief) { b.ValidationNeeds = &empty }), "high")
+		}, wantErr: "task brief validation_needs must contain non-empty strings",
+			want: "task brief validation_needs must contain non-empty strings"},
+	}
+
+	// The handoff rows share one approved pairing; each breaks one check.
+	plan := agentflow.Plan{Objective: "approved objective", RiskLevel: "low"}
+	approved := agentflow.TaskBriefFromPlan(plan, "feature")
+	recommendation := defaultWorkflowRecommendation()
+	contract, err := json.Marshal(recommendation.Contract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoff := func(t *testing.T, mutate func(map[string]any), contract []byte) (path, root string) {
+		t.Helper()
+		root = t.TempDir()
+		path, err := saveApprovedWorkflowHandoff(root, plan, approved, recommendation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mutate != nil {
+			var raw map[string]any
+			b, err := os.ReadFile(path)
+			if err == nil {
+				err = json.Unmarshal(b, &raw)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			mutate(raw)
+			if err := os.WriteFile(path, mustJSON(t, raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if contract != nil {
+			writeAgentFile(t, root, "workflow.contract.json", string(contract))
+		}
+		return path, root
+	}
+	read := func(mutate func(map[string]any), contract []byte, planJSON []byte, b agentflow.TaskBrief) func(t *testing.T) error {
+		return func(t *testing.T) error {
+			path, root := handoff(t, mutate, contract)
+			_, err := readApprovedWorkflowHandoff(path, root, planJSON, b)
+			return err
+		}
+	}
+	planJSON := marshalPlanJSON(t, plan)
+	other := approved
+	other.TaskType = "docs"
+	badContract := []byte(`{"schema_version":"` + hostileMarker + `"}`)
+	contractErr := recommendation.VerifyMaterializedWorkflowContract(badContract)
+	_, digestErr := canonicalPlanJSONSHA256([]byte(hostileText))
+	if contractErr == nil || digestErr == nil {
+		t.Fatalf("fixture: contract %v, digest %v, want both refused", contractErr, digestErr)
+	}
+	rows = append(rows,
+		row{name: "handoff schema_version", err: read(func(m map[string]any) { m["schema_version"] = long }, contract, planJSON, approved),
+			wantErr: fmt.Sprintf("approved workflow handoff schema_version %q is incompatible; want 0.1.0", long),
+			want:    "approved workflow handoff schema_version " + capped + " is incompatible; want 0.1.0"},
+		row{name: "handoff plan digest", err: read(nil, contract, []byte(hostileText), approved), wraps: true,
+			wantErr: "digest task plan for approved workflow handoff: " + digestErr.Error(),
+			want:    "golem could not digest the task plan for the approved workflow handoff"},
+		row{name: "handoff plan", err: read(nil, contract, marshalPlanJSON(t, agentflow.Plan{Objective: hostileText}), approved),
+			wantErr: "task plan does not match approved workflow handoff",
+			want:    "the task plan does not match the approved workflow handoff"},
+		row{name: "handoff brief", err: read(nil, contract, planJSON, other),
+			wantErr: "task brief does not match approved workflow handoff",
+			want:    "the task brief does not match the approved workflow handoff"},
+		row{name: "handoff contract read", err: read(nil, nil, planJSON, approved), wraps: true, is: fs.ErrNotExist,
+			want: "golem could not read AgentFlow's workflow contract .agent/workflow.contract.json (no such file or directory)"},
+		row{name: "handoff contract verify", err: read(nil, badContract, planJSON, approved),
+			wantErr: "verify approved workflow handoff: " + contractErr.Error(), wraps: true,
+			want: "AgentFlow's workflow contract .agent/workflow.contract.json does not verify against the approved workflow handoff"},
+	)
+	for _, tt := range rows {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.err(t)
+			if err == nil {
+				t.Fatal("no refusal")
+			}
+			if tt.wantErr != "" && err.Error() != tt.wantErr {
+				t.Fatalf("Error() = %q\nwant      %q", err.Error(), tt.wantErr)
+			}
+			if inner := errors.Unwrap(err); (inner != nil) != tt.wraps {
+				t.Fatalf("Unwrap = %v, want a child %t", inner, tt.wraps)
+			}
+			if tt.is != nil && !errors.Is(err, tt.is) {
+				t.Fatalf("errors.Is(err, %v) = false, want the chain kept", tt.is)
+			}
+			var main bytes.Buffer
+			if code := finishCLI(err, fatalContext{}, &main); code != 1 {
+				t.Fatalf("exit = %d, want 1", code)
+			}
+			if want := "golem: " + tt.want + "\n"; main.String() != want {
+				t.Fatalf("main's line = %q\nwant          %q", main.String(), want)
+			}
+			if strings.ContainsRune(main.String(), 0x1b) || strings.Contains(main.String(), hostileMarker) {
+				t.Fatalf("main's line carries raw text: %q", main.String())
+			}
+		})
+	}
+}
+
+// TestReviewLinesCleaned: the review round's lines escape what AgentFlow's
+// projection chose, each field once, while amend-step still receives the
+// original finding references (#917 (h)).
+func TestReviewLinesCleaned(t *testing.T) {
+	activeID := "RF-1" + hostileEscape + "\n"
+	run := reviewRun(true, activeFinding(activeID, "P1"),
+		agentflow.ReviewFinding{FindingID: "RF-2", Severity: "low", Status: "fixed" + hostileEscape})
+	run.ActiveBlocking = []string{activeID, "RF-3\t"}
+	af := &fakeAF{review: run}
+	var out bytes.Buffer
+	d := &driver{
+		af: af, plan: reviewPlan(), planPath: "plan.json", reviewManifest: "review.json", out: &out,
+		runStep: func(context.Context, agentflow.Step, string, string) error { return nil },
+	}
+	if _, err := d.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"\nreview RR-20260714T120000Z-1234abcd gate=fail amendment_ready=true active_blocking=RF-1\\x1b[31m\\n, RF-3\\t\n",
+		"\nreview finding RR-20260714T120000Z-1234abcd#RF-1\\x1b[31m\\n status=accepted amendment=queued\n",
+		"\nreview finding RR-20260714T120000Z-1234abcd#RF-2 status=fixed\\x1b[31m amendment=display-only\n",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output missing %q:\n%s", want, out.String())
+		}
+	}
+	assertNoHostile(t, out.String())
+	if want := "amend:P1:RR-20260714T120000Z-1234abcd#" + activeID; !slices.Contains(af.seq, want) {
+		t.Fatalf("amend-step did not receive the original reference %q: %q", want, af.seq)
+	}
+}
+
+// preparedParallelCoordinator is two prepared parallel workers over a real
+// repository, cleaned up when the test ends.
+func preparedParallelCoordinator(t *testing.T) *parallelCoordinator {
+	t.Helper()
+	c := newParallelCoordinator(newParallelTestRepo(t), parallelTestPlan("a.go", "b.go"), 2, nil)
+	if selected, err := c.selectWorkers(context.Background()); err != nil || !selected {
+		t.Fatalf("select workers = %v, %v", selected, err)
+	}
+	if err := c.prepareWorkers(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.preservedRoots()) != 2 {
+		t.Fatalf("prepared roots = %q, want 2", c.preservedRoots())
+	}
+	return c
+}
+
+func successfulDriver(proofErr error) *driver {
+	return &driver{
+		af: &fakeAF{proofError: proofErr}, plan: &agentflow.Plan{}, planPath: "plan.json", out: io.Discard,
+		runStep: func(context.Context, agentflow.Step, string, string) error { return nil },
+	}
+}
+
+// TestParallelCleanupWarningOneLine: a failed cleanup after a verified proof
+// is one warning line, golem's words and at most the view's cause, never
+// git's multi-line output; the proof still returns for its proof pack: line
+// (#917 F50).
+func TestParallelCleanupWarningOneLine(t *testing.T) {
+	t.Run("two git failures", func(t *testing.T) {
+		c := preparedParallelCoordinator(t)
+		real := make([]string, len(c.workers))
+		for i := range c.workers {
+			real[i] = c.workers[i].root
+			c.workers[i].root = filepath.Join(t.TempDir(), "worker\n"+hostileText+"\n")
+		}
+		t.Cleanup(func() {
+			for i := range c.workers {
+				c.workers[i].root = real[i]
+			}
+			if err := c.cleanup(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		var stderr bytes.Buffer
+		proof, err := runTaskDriver(context.Background(), successfulDriver(nil), c, &stderr)
+		if err != nil || proof != "proof-pack.md" {
+			t.Fatalf("proof = %q, %v; want the verified proof", proof, err)
+		}
+		if want := "warning: some parallel worktrees were not cleaned up\n"; stderr.String() != want {
+			t.Fatalf("stderr = %q\nwant     %q", stderr.String(), want)
+		}
+		// The fixture is what the line withholds: two joined git failures,
+		// each spanning lines and carrying the marker.
+		cleanupErr := c.cleanup(context.Background())
+		joined, ok := cleanupErr.(interface{ Unwrap() []error })
+		if !ok || len(joined.Unwrap()) != 2 || strings.Count(cleanupErr.Error(), hostileMarker) < 2 || strings.Count(cleanupErr.Error(), "\n") < 4 {
+			t.Fatalf("fixture: cleanup err = %q, want two multi-line git failures naming the marker", cleanupErr)
+		}
+	})
+
+	t.Run("errno cause", func(t *testing.T) {
+		c := preparedParallelCoordinator(t)
+		stray := filepath.Join(c.tempParent, "stray")
+		writeTestFile(t, stray, "x", 0o600)
+		t.Cleanup(func() {
+			_ = os.Remove(stray)
+			if err := c.cleanup(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		var stderr bytes.Buffer
+		proof, err := runTaskDriver(context.Background(), successfulDriver(nil), c, &stderr)
+		if err != nil || proof != "proof-pack.md" {
+			t.Fatalf("proof = %q, %v; want the verified proof", proof, err)
+		}
+		if want := "warning: some parallel worktrees were not cleaned up: directory not empty\n"; stderr.String() != want {
+			t.Fatalf("stderr = %q\nwant     %q", stderr.String(), want)
+		}
+	})
+}
+
+// TestParallelPreservedLinesUnchanged: a failed run still names every
+// preserved worktree, byte for byte as before #917.
+func TestParallelPreservedLinesUnchanged(t *testing.T) {
+	c := preparedParallelCoordinator(t)
+	roots := append([]string(nil), c.preservedRoots()...)
+	t.Cleanup(func() {
+		if err := c.cleanup(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	var stderr bytes.Buffer
+	if _, err := runTaskDriver(context.Background(), successfulDriver(errors.New(hostileText)), c, &stderr); err == nil {
+		t.Fatal("expected the proof failure")
+	}
+	want := "parallel worktree preserved: " + roots[0] + "\nparallel worktree preserved: " + roots[1] + "\n"
+	if stderr.String() != want {
+		t.Fatalf("stderr = %q\nwant     %q", stderr.String(), want)
+	}
 }

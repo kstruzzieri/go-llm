@@ -477,9 +477,16 @@ func (d *driver) runReviewAmendments(ctx context.Context) error {
 		return fmt.Errorf("invalid Agentflow review projection: %w", err)
 	}
 	if d.out != nil {
+		// The review run id and gate status are already checked
+		// (reviewAmendments, RecordReview); the ids and statuses below are
+		// AgentFlow's text, escaped once here and never for amend-step (#917).
 		blocking := "none"
 		if len(run.ActiveBlocking) > 0 {
-			blocking = strings.Join(run.ActiveBlocking, ", ")
+			ids := make([]string, len(run.ActiveBlocking))
+			for i, id := range run.ActiveBlocking {
+				ids[i] = displayField(id)
+			}
+			blocking = strings.Join(ids, ", ")
 		}
 		_, _ = fmt.Fprintf(d.out, "review %s gate=%s amendment_ready=%t active_blocking=%s\n",
 			run.ReviewRunID, run.GateStatus, run.AmendmentReady, blocking)
@@ -489,7 +496,7 @@ func (d *driver) runReviewAmendments(ctx context.Context) error {
 				mode = "queued"
 			}
 			_, _ = fmt.Fprintf(d.out, "review finding %s#%s status=%s amendment=%s\n",
-				run.ReviewRunID, finding.FindingID, finding.Status, mode)
+				run.ReviewRunID, displayField(finding.FindingID), displayField(finding.Status), mode)
 		}
 	}
 	for _, amendment := range amendments {
@@ -696,8 +703,9 @@ func runTaskDriver(ctx context.Context, d *driver, coordinator *parallelCoordina
 	}
 	if coordinator != nil {
 		if err := coordinator.cleanup(ctx); err != nil && stderr != nil {
-			//golem:pending-917 B §7.4 parallel cleanup warning, one line plus the view (F50)
-			_, _ = fmt.Fprintf(stderr, "warning: clean up parallel worktrees: %v\n", err)
+			// git's output spans lines and names the worktrees: one line of
+			// golem's words and the view's cause instead (#917 F50).
+			_, _ = fmt.Fprintln(stderr, "warning: "+phaseFailureText(err, "some parallel worktrees were not cleaned up"))
 		}
 	}
 	return proof, nil
@@ -721,7 +729,7 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 		return fmt.Errorf("parse plan: %w", err)
 	}
 	if err := agentflow.PreflightP0(&plan); err != nil {
-		return err
+		return newIndexRefusal(planPreflightFacts(plan), "%w", err)
 	}
 	if err := validateTraceability(plan); err != nil {
 		return err
@@ -860,6 +868,17 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	return nil
 }
 
+// planPreflightFacts are golem's words for a -plan PreflightP0 refused: the
+// migration remedy when the schema check is the cause, else a fixed sentence,
+// since the other reasons name a step the plan chose (#917 change 10).
+func planPreflightFacts(plan agentflow.Plan) []string {
+	if !agentflow.SupportedSchemaVersion(plan.SchemaVersion) {
+		return []string{"the plan is not an AgentFlow 1.x plan",
+			"migrate it to schema_version " + agentflow.PlanSchemaVersion + " and review it again, or re-plan with -goal after moving any existing .agent/ aside"}
+	}
+	return []string{"the plan is not valid"}
+}
+
 // reportAgentflowTaskError prints a failed task's one human line: golem's
 // facts about the failure, never the error's text (#917).
 func reportAgentflowTaskError(out io.Writer, err error) {
@@ -901,32 +920,37 @@ func readApprovedWorkflowHandoff(path, root string, planJSON []byte, brief agent
 	if err := dec.Decode(&handoff); err != nil {
 		return nil, fmt.Errorf("parse approved workflow handoff: %w", err)
 	}
+	// Each refusal below keeps its Error(); its human words show the
+	// user-named handoff's typed field capped, else golem's words (#917 K3).
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, fmt.Errorf("parse approved workflow handoff: trailing JSON")
+		return nil, newIndexRefusal([]string{"the approved workflow handoff has trailing JSON"}, "parse approved workflow handoff: trailing JSON")
 	}
 	if handoff.SchemaVersion != approvedWorkflowHandoffSchemaVersion {
-		return nil, fmt.Errorf("approved workflow handoff schema_version %q is incompatible; want %s", handoff.SchemaVersion, approvedWorkflowHandoffSchemaVersion)
+		return nil, newIndexRefusal([]string{"approved workflow handoff schema_version " + cappedQuotedField(handoff.SchemaVersion) + " is incompatible; want " + approvedWorkflowHandoffSchemaVersion},
+			"approved workflow handoff schema_version %q is incompatible; want %s", handoff.SchemaVersion, approvedWorkflowHandoffSchemaVersion)
 	}
 	planSHA256, err := canonicalPlanJSONSHA256(planJSON)
 	if err != nil {
-		return nil, fmt.Errorf("digest task plan for approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{"golem could not digest the task plan for the approved workflow handoff"}, "digest task plan for approved workflow handoff: %w", err)
 	}
 	if handoff.PlanSHA256 != planSHA256 {
-		return nil, fmt.Errorf("task plan does not match approved workflow handoff")
+		return nil, newIndexRefusal([]string{"the task plan does not match the approved workflow handoff"}, "task plan does not match approved workflow handoff")
 	}
 	taskBriefSHA256, err := canonicalJSONSHA256(brief)
 	if err != nil {
-		return nil, fmt.Errorf("digest task brief for approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{"golem could not digest the task brief for the approved workflow handoff"}, "digest task brief for approved workflow handoff: %w", err)
 	}
 	if handoff.TaskBriefSHA256 != taskBriefSHA256 {
-		return nil, fmt.Errorf("task brief does not match approved workflow handoff")
+		return nil, newIndexRefusal([]string{"the task brief does not match the approved workflow handoff"}, "task brief does not match approved workflow handoff")
 	}
 	materialized, err := os.ReadFile(filepath.Join(root, ".agent", "workflow.contract.json"))
 	if err != nil {
-		return nil, fmt.Errorf("read Agentflow contract for approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{withErrno("golem could not read AgentFlow's workflow contract .agent/workflow.contract.json", err)},
+			"read Agentflow contract for approved workflow handoff: %w", err)
 	}
 	if err := handoff.Recommendation.VerifyMaterializedWorkflowContract(materialized); err != nil {
-		return nil, fmt.Errorf("verify approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{"AgentFlow's workflow contract .agent/workflow.contract.json does not verify against the approved workflow handoff"},
+			"verify approved workflow handoff: %w", err)
 	}
 	return &handoff.Recommendation, nil
 }
@@ -1002,26 +1026,35 @@ func unionTaskBriefFacts(exact, supplied *[]string) *[]string {
 	return &out
 }
 
+// validateExternalTaskBrief's refusals keep their Error(); their human words
+// show the user-named brief's (or plan's) typed field capped, so the remedy
+// after it prints whole (#917 K3).
 func validateExternalTaskBrief(brief agentflow.TaskBrief, planRisk string) error {
 	if brief.SchemaVersion != agentflow.TaskBriefSchemaVersion {
-		return fmt.Errorf("task brief schema_version %q is incompatible; want %s", brief.SchemaVersion, agentflow.TaskBriefSchemaVersion)
+		return newIndexRefusal([]string{"task brief schema_version " + cappedQuotedField(brief.SchemaVersion) + " is incompatible; want " + agentflow.TaskBriefSchemaVersion},
+			"task brief schema_version %q is incompatible; want %s", brief.SchemaVersion, agentflow.TaskBriefSchemaVersion)
 	}
 	switch brief.TaskType {
 	case "docs", "bugfix", "feature", "refactor":
 	default:
-		return fmt.Errorf("task brief task_type %q must be docs, bugfix, feature, or refactor", brief.TaskType)
+		return newIndexRefusal([]string{"task brief task_type " + cappedQuotedField(brief.TaskType) + " must be docs, bugfix, feature, or refactor"},
+			"task brief task_type %q must be docs, bugfix, feature, or refactor", brief.TaskType)
 	}
 	if brief.DeclaredRisk != "low" && brief.DeclaredRisk != "medium" && brief.DeclaredRisk != "high" {
-		return fmt.Errorf("task brief declared_risk %q must be low, medium, or high", brief.DeclaredRisk)
+		return newIndexRefusal([]string{"task brief declared_risk " + cappedQuotedField(brief.DeclaredRisk) + " must be low, medium, or high"},
+			"task brief declared_risk %q must be low, medium, or high", brief.DeclaredRisk)
 	}
 	if brief.DeclaredRisk != planRisk {
-		return fmt.Errorf("task brief declared_risk %q does not match plan risk %q", brief.DeclaredRisk, planRisk)
+		return newIndexRefusal([]string{"task brief declared_risk " + cappedQuotedField(brief.DeclaredRisk) + " does not match plan risk " + cappedQuotedField(planRisk)},
+			"task brief declared_risk %q does not match plan risk %q", brief.DeclaredRisk, planRisk)
 	}
 	if brief.BlastRadius != nil && *brief.BlastRadius != "isolated" && *brief.BlastRadius != "local" && *brief.BlastRadius != "cross_cutting" {
-		return fmt.Errorf("task brief blast_radius %q is invalid", *brief.BlastRadius)
+		return newIndexRefusal([]string{"task brief blast_radius " + cappedQuotedField(*brief.BlastRadius) + " must be isolated, local, or cross_cutting"},
+			"task brief blast_radius %q is invalid", *brief.BlastRadius)
 	}
 	if brief.DeclaredSize != nil && *brief.DeclaredSize != "xs" && *brief.DeclaredSize != "s" && *brief.DeclaredSize != "m" && *brief.DeclaredSize != "l" && *brief.DeclaredSize != "xl" {
-		return fmt.Errorf("task brief declared_size %q is invalid", *brief.DeclaredSize)
+		return newIndexRefusal([]string{"task brief declared_size " + cappedQuotedField(*brief.DeclaredSize) + " must be xs, s, m, l, or xl"},
+			"task brief declared_size %q is invalid", *brief.DeclaredSize)
 	}
 	for field, values := range map[string]*[]string{"candidate_files": brief.CandidateFiles, "validation_needs": brief.ValidationNeeds} {
 		if values == nil {
@@ -1029,7 +1062,7 @@ func validateExternalTaskBrief(brief agentflow.TaskBrief, planRisk string) error
 		}
 		for _, value := range *values {
 			if strings.TrimSpace(value) == "" {
-				return fmt.Errorf("task brief %s must contain non-empty strings", field)
+				return newIndexRefusal([]string{"task brief " + field + " must contain non-empty strings"}, "task brief %s must contain non-empty strings", field)
 			}
 		}
 	}

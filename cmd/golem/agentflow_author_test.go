@@ -1474,8 +1474,10 @@ func TestRunAgentflowAuthor_ExhaustionReportsDiagnostics(t *testing.T) {
 	if client.locks != 2 {
 		t.Fatalf("bounded repair should use both submissions; lock attempts = %d", client.locks)
 	}
-	if !strings.Contains(errb.String(), "validation_error") || !strings.Contains(errb.String(), "steps[0].files must be non-empty") {
-		t.Fatalf("stderr missing rendered diagnostics:\n%s", errb.String())
+	// #917 K5: the human line counts the diagnostics and names their codes;
+	// the messages go to the model only.
+	if !strings.Contains(errb.String(), "plan rejected: 1 problems (validation_error)\n") || strings.Contains(errb.String(), "steps[0].files must be non-empty") {
+		t.Fatalf("stderr missing the rejected-plan summary:\n%s", errb.String())
 	}
 }
 
@@ -1802,4 +1804,112 @@ func TestRunAgentflowAuthor_DenialOnLastStepIsNotReportedAsStop(t *testing.T) {
 	if !errors.Is(err, errPlannerApprovalDenied) || strings.Contains(err.Error(), "agent run stopped") {
 		t.Fatalf("err = %v, want the approval denial without a stop reason", err)
 	}
+}
+
+// TestRejectedPlanSummaryCleansCodes: the human rejected-plan summary counts
+// every diagnostic and names each code once, in first-seen order, escaped and
+// capped; the messages never print (#917 K5).
+func TestRejectedPlanSummaryCleansCodes(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		diags []agentflow.Diagnostic
+		want  string
+	}{
+		{"deduplicated in first-seen order", []agentflow.Diagnostic{
+			{Code: "B", Message: hostileText}, {Code: "A", Message: hostileText}, {Code: "B", Message: hostileText},
+		}, "plan rejected: 3 problems (B, A)\n"},
+		{"escaped and capped", []agentflow.Diagnostic{
+			{Code: hostileEscape + "\n" + strings.Repeat("c", 300), Message: hostileText},
+		}, "plan rejected: 1 problems (" + `\x1b[31m\n` + strings.Repeat("c", 89) + "…)\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := rejectedPlanSummary(tt.diags)
+			if got != tt.want {
+				t.Fatalf("summary = %q\nwant      %q", got, tt.want)
+			}
+			assertNoHostile(t, got)
+		})
+	}
+}
+
+// TestGoalRejectedPlanLine: -goal's exhausted planner prints one summary line
+// of counts and codes, while the model still received every diagnostic's
+// message (#917 K5).
+func TestGoalRejectedPlanLine(t *testing.T) {
+	root := t.TempDir()
+	verr := &agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{
+		{Code: "validation_error", Message: "steps[0].files " + hostileMarker + hostileEscape},
+		{Code: "validation_error", Message: "cycle through " + hostileMarker},
+	}}
+	client := &stubLocker{lockErrs: []error{verr, verr}}
+	caller := &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t)), submitPlanCall(validIRJSON(t))}}
+	sess := newTestSession(t, caller, root)
+	var out, errb bytes.Buffer
+	err := runAgentflowAuthorWithClient(context.Background(), &out, &errb, nil, sess, flags{goal: "x", goalSet: true}, root, client, fixedApprover(true))
+	if !errors.Is(err, errPlannerRejected) {
+		t.Fatalf("err = %v, want errPlannerRejected", err)
+	}
+	const line = "plan rejected: 2 problems (validation_error)\n"
+	if !strings.HasSuffix(errb.String(), line) || strings.Count(errb.String(), "plan rejected") != 1 {
+		t.Fatalf("stderr does not end in the one summary line %q:\n%s", line, errb.String())
+	}
+	assertNoHostile(t, errb.String())
+	// The model's retry message is unchanged: the same renderer the B0 pin
+	// freezes, every message whole, inside the agent's untrusted-data fence.
+	const toModel = "plan rejected; fix these and resubmit:\n- [validation_error] steps[0].files SECRET-MARKER-917\x1b[31m\n- [validation_error] cycle through SECRET-MARKER-917\n"
+	found := false
+	for _, m := range caller.lastRequest.Messages {
+		if m.Role == "tool" && m.ToolName == submitPlanToolName && strings.Contains(m.Content, toModel) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the model did not receive the rejected plan's diagnostics %q: %+v", toModel, caller.lastRequest.Messages)
+	}
+}
+
+// TestDeniedPlanSaveKeepsRepair: a denied plan that could not be saved keeps
+// the denial and the save's errno words on main's line; the save error stays
+// out of the chain, as today's %v left it (#917).
+func TestDeniedPlanSaveKeepsRepair(t *testing.T) {
+	root := t.TempDir()
+	caller := &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t))}}
+	sess := newTestSession(t, caller, root)
+	// The planner lock is taken in the temp directory first, so the denial
+	// moves TMPDIR to a missing directory only when it is asked.
+	tmp := filepath.Join(t.TempDir(), hostileText, "missing")
+	t.Setenv("TMPDIR", os.Getenv("TMPDIR"))
+	deny := denyingApprover(func() { _ = os.Setenv("TMPDIR", tmp) })
+
+	err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, nil, sess, flags{goal: "x", goalSet: true}, root, &stubLocker{}, deny)
+	if !errors.Is(err, errPlannerApprovalDenied) {
+		t.Fatalf("err = %v, want approval denied", err)
+	}
+	head := "plan approval denied; plan was not locked (failed to save the denied plan for reference: create denied plan file: open " + tmp + "/golem-denied-plan-"
+	if msg := err.Error(); !strings.HasPrefix(msg, head) || !strings.HasSuffix(msg, ".json: no such file or directory)") {
+		t.Fatalf("Error() = %q, want today's text", msg)
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("the save error joined the chain: %v", err)
+	}
+	if got := errors.Unwrap(err); got != errPlannerApprovalDenied {
+		t.Fatalf("Unwrap = %v, want errPlannerApprovalDenied", got)
+	}
+	var stderr bytes.Buffer
+	if code := finishCLI(err, fatalContext{}, &stderr); code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	const want = "golem: plan approval denied; plan was not locked; the denied plan could not be saved for reference (no such file or directory)\n"
+	if stderr.String() != want {
+		t.Fatalf("main's line = %q\nwant          %q", stderr.String(), want)
+	}
+}
+
+// denyingApprover denies every call after running its hook.
+type denyingApprover func()
+
+func (a denyingApprover) Approve(context.Context, provider.ToolCall, string) (bool, error) {
+	a()
+	return false, nil
 }
