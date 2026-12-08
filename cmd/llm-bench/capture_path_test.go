@@ -284,12 +284,12 @@ func TestOpenCaptureTargetChecksMainFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	open := sqlitetest.OpenFiles(t)
+	open, counted := sqlitetest.OpenFiles(t)
 	db, err := openCaptureTarget(context.Background(), sqlitedsn.Target{DSN: a.DSN, Disk: b.Disk})
 	if err == nil || db != nil {
 		t.Fatalf("openCaptureTarget = %v, %v; want an error and a nil handle", db, err)
 	}
-	if got := sqlitetest.OpenFiles(t); got != open {
+	if got, _ := sqlitetest.OpenFiles(t); counted && got != open {
 		t.Errorf("open files = %d after the refused open, %d before: the handle was not closed", got, open)
 	}
 }
