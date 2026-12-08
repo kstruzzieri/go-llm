@@ -53,6 +53,9 @@ func TestStoreOpenersUseSharedHelpers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		for _, imp := range f.Imports {
+			checkSQLiteDSNImport(t, rel, imp)
+		}
 		for _, pos := range refsIn(f)["sqlitedsn.FileURL"] {
 			t.Errorf("%s references sqlitedsn.FileURL at %s; production openers build DSNs with sqlitedsn.ResolveTarget (#891)", rel, fileURLFset.Position(pos))
 		}
@@ -406,9 +409,7 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, imp := range f.Imports {
-				if imp.Path.Value == `"github.com/kstruzzieri/go-llm/internal/sqlitedsn"` && imp.Name != nil && imp.Name.Name != "sqlitedsn" {
-					t.Errorf("%s imports sqlitedsn as %s; import it as sqlitedsn, the name this guard reads", rel, imp.Name.Name)
-				}
+				checkSQLiteDSNImport(t, rel, imp)
 			}
 			for _, decl := range f.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
@@ -555,4 +556,21 @@ func calleeName(expr ast.Expr) string {
 		}
 	}
 	return ""
+}
+
+// checkSQLiteDSNImport fails when a production file imports internal/sqlitedsn
+// under any name but sqlitedsn. The path is compared unquoted, so a raw-string
+// (backtick) path cannot hide an alias or dot import from the selector scans,
+// which read the name sqlitedsn. A path that does not unquote is an error, not
+// a skip.
+func checkSQLiteDSNImport(t *testing.T, rel string, imp *ast.ImportSpec) {
+	t.Helper()
+	path, err := strconv.Unquote(imp.Path.Value)
+	if err != nil {
+		t.Errorf("%s has an import path %s that does not unquote: %v", rel, imp.Path.Value, err)
+		return
+	}
+	if path == "github.com/kstruzzieri/go-llm/internal/sqlitedsn" && imp.Name != nil && imp.Name.Name != "sqlitedsn" {
+		t.Errorf("%s imports sqlitedsn as %s; import it as sqlitedsn, the name this guard reads", rel, imp.Name.Name)
+	}
 }
