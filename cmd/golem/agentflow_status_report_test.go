@@ -117,11 +117,12 @@ func statusOver(t *testing.T, root string, payload []byte, jsonOutput bool) (str
 	return out.String(), statusExitCode(t, err), diagnostic
 }
 
-// hostileBlocker is one current recorded blocker whose free text holds the
-// marker.
+// hostileBlocker is one current recorded blocker whose every string field
+// holds the marker (#917 R4): the parser takes any non-empty step_id,
+// attempt_id and event, and any string reason, recorded_at and owner.
 func hostileBlocker() []any {
-	return []any{map[string]any{"step_id": hostileText, "attempt_id": "A1", "event": "blocked", "reason": hostileText,
-		"recorded_at": nil, "attempt_owner": hostileText, "superseded_by": nil}}
+	return []any{map[string]any{"step_id": hostileText, "attempt_id": hostileText, "event": hostileText, "reason": hostileText,
+		"recorded_at": hostileText, "attempt_owner": hostileText, "superseded_by": nil}}
 }
 
 // withHostileFreeText puts the marker in every next-action field no status
@@ -156,7 +157,7 @@ func withHostileProjection(f *resumeFixture) {
 // words and counts, never a field AgentFlow wrote (#917 F49, F53); JSON mode
 // still relays AgentFlow's exact bytes.
 func TestFailClosedRoutes(t *testing.T) {
-	missingDiagnostics := []any{"unrecorded: " + hostileText, "unrecorded: src/b.txt", "lease: " + hostileText}
+	missingDiagnostics := []any{"unrecorded: " + hostileText, "unrecorded: src/b" + hostileText, "lease: " + hostileText}
 	// missingReceipts holds the marker in every free-text field it carries
 	// (#917 M55); edit, when set, then changes the projection.
 	missingReceipts := func(args []any, edit func(f *resumeFixture)) func(t *testing.T) (string, []byte) {
@@ -997,7 +998,7 @@ func TestAgentflowRepairsKept(t *testing.T) {
 // state name golem's facts and the ways past, never a path, a step id or an
 // attempt id; Error() keeps today's text (#917; #774).
 func TestResumeErrorsWithUnrecordedFiles(t *testing.T) {
-	diagnostics := []string{"unrecorded: " + hostileText, "unrecorded: src/b.txt", "lease: " + hostileText}
+	diagnostics := []string{"unrecorded: " + hostileText, "unrecorded: src/b" + hostileText, "lease: " + hostileText}
 	args := []string{"record-file-change", "--step", hostileText}
 	ways := "unrecorded files: 2; " + unrecordedKeepText + "; " + unrecordedDiscardText + "; " + unrecordedRecordText
 	// A projected state with no resumability object has no ids to point to,
