@@ -356,7 +356,7 @@ func gateCreate(ctx context.Context, workspace *os.Root, c *scratchChange, work 
 	}
 	data, err := readStable(ctx, workspace, work)
 	if err != nil {
-		demote(fmt.Sprintf("create could not be read stably: %v", err))
+		demote("create could not be read stably: " + scratchFailureText("read", err))
 		return
 	}
 	c.hash = ContentHash(data)

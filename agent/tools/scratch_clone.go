@@ -29,6 +29,13 @@ var errScratchCloneUnsupported = errors.New("tools: scratch clone unsupported on
 // explicitly not a point-in-time coherence proof.
 var errSnapshotDrift = errors.New("tools: canonical tree changed during snapshot")
 
+// scratchLimitError is a snapshot or capture walk stopped by a configured
+// size cap. Its text is fixed and names no path, so a capture failure keeps
+// it where every other failure keeps only its operation and errno.
+type scratchLimitError string
+
+func (e scratchLimitError) Error() string { return string(e) }
+
 // snapshotEntry records one source entry's approval-relevant identity for
 // drift detection and for the diff layer (link counts, times, identity).
 type snapshotEntry struct {
@@ -162,7 +169,7 @@ func walkSource(ctx context.Context, src string, cfg ScratchConfig, visit func(r
 		if fi.Mode().IsRegular() {
 			size := fi.Size()
 			if size < 0 || size > cfg.MaxWorkspaceBytes-bytes {
-				return fmt.Errorf("tools: snapshot exceeds %d workspace bytes", cfg.MaxWorkspaceBytes)
+				return scratchLimitError(fmt.Sprintf("tools: snapshot exceeds %d workspace bytes", cfg.MaxWorkspaceBytes))
 			}
 			bytes += size
 		}
@@ -205,7 +212,7 @@ func walkSource(ctx context.Context, src string, cfg ScratchConfig, visit func(r
 		return snapshotManifest{}, err
 	}
 	if entries > cfg.MaxWorkspaceFiles {
-		return snapshotManifest{}, fmt.Errorf("tools: snapshot exceeds %d workspace entries", cfg.MaxWorkspaceFiles)
+		return snapshotManifest{}, scratchLimitError(fmt.Sprintf("tools: snapshot exceeds %d workspace entries", cfg.MaxWorkspaceFiles))
 	}
 	if err := walk(".", fi); err != nil {
 		return snapshotManifest{}, err
@@ -238,7 +245,7 @@ func readScratchDirNames(ctx context.Context, root *os.Root, rel string, expecte
 			}
 			names = append(names, name)
 			if len(names) > remaining {
-				return nil, fmt.Errorf("tools: snapshot exceeds %d workspace entries", limit)
+				return nil, scratchLimitError(fmt.Sprintf("tools: snapshot exceeds %d workspace entries", limit))
 			}
 		}
 		if errors.Is(err, io.EOF) {

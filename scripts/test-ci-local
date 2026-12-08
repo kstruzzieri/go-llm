@@ -290,6 +290,7 @@ darwin-smoke | Containment inventory (darwin-host) | @SKIPG@
 darwin-smoke | APFS stored spelling | @SKIPG@
 darwin-smoke | Credential tripwire aliases | @SKIPG@
 darwin-smoke | Scratch source binding | @SKIPG@
+darwin-smoke | Scratch error paths | @SKIPG@
 darwin-smoke | golem ops -watch PTY | @SKIPG@
 darwin-smoke | Select standalone Command Line Tools | @SKIPG@
 darwin-smoke | Seatbelt confinement (non-race) | @SKIPG@

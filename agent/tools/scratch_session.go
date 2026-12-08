@@ -95,11 +95,11 @@ func beginScratchSession(ctx context.Context, rt *scratchRuntime, spec execSpec)
 
 	s.reference = filepath.Join(s.refParent, "tree")
 	if s.manifest, err = snapshotCanonical(ctx, rt.root, s.reference, rt.cfg, rt.clone); err != nil {
-		return fail(fmt.Errorf("tools: snapshot canonical workspace: %w", err))
+		return fail(errors.New("tools: snapshot canonical workspace: " + scratchFailureText("snapshot", err)))
 	}
 	s.work = filepath.Join(s.execParent, "workspace")
 	if _, err = snapshotCanonical(ctx, s.reference, s.work, rt.cfg, rt.clone); err != nil {
-		return fail(fmt.Errorf("tools: clone scratch workspace: %w", err))
+		return fail(errors.New("tools: clone scratch workspace: " + scratchFailureText("snapshot", err)))
 	}
 	// Bind the accepted source pass to the approved objects (#553). This is
 	// the last source check before the command runs in the clone, not a
@@ -183,7 +183,7 @@ func (s *scratchSession) finish(ctx context.Context) {
 
 	out, err := diffTrees(ctx, s.reference, s.work, s.manifest, s.rt.cfg)
 	if err != nil {
-		out = scratchOutcome{truncated: true, captureErr: sanitizeScratchText(err.Error())}
+		out = scratchOutcome{truncated: true, captureErr: sanitizeScratchText(scratchFailureText("capture", err))}
 	}
 	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), s.rt.cfg.CaptureTimeout)
 	defer cancelCleanup()
@@ -315,9 +315,35 @@ func guardedRemoveAll(ctx context.Context, path string, created os.FileInfo) err
 		return fmt.Errorf("%w: %q; abandoning cleanup", errScratchRootReplaced, path)
 	}
 	if err := forcedRemoveAllContext(ctx, path, created); err != nil {
+		// Below the root every name is one the command could choose: keep
+		// the path-free sentinels the retry decision reads, and only the
+		// operation and errno of anything else.
+		if !errors.Is(err, errScratchRootReplaced) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			err = pathlessFailure("remove", err)
+		}
 		return fmt.Errorf("tools: remove scratch root %q: %w", path, err)
 	}
 	return nil
+}
+
+// scratchFailureText renders a failed snapshot or capture walk (op names
+// which) for the model. Those errors name tree children: the command chose
+// the work tree's, and setup's name canonical files no change row lists. Only
+// fixed text survives: a size cap, drift, a deadline, or the failed operation
+// and its errno.
+func scratchFailureText(op string, err error) string {
+	var limit scratchLimitError
+	switch {
+	case errors.As(err, &limit):
+		return limit.Error()
+	case errors.Is(err, errSnapshotDrift):
+		return "tree changed during " + op
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded.Error()
+	case errors.Is(err, context.Canceled):
+		return context.Canceled.Error()
+	}
+	return pathlessFailure(op, err).Error()
 }
 
 // forcedRemoveAllContext removes a session-private tree without following
@@ -391,7 +417,8 @@ func removeScratchContents(ctx context.Context, root *os.Root) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := root.Remove(name); err == nil || errors.Is(err, fs.ErrNotExist) {
+			removeErr := root.Remove(name)
+			if removeErr == nil || errors.Is(removeErr, fs.ErrNotExist) {
 				continue
 			}
 			child, err := root.OpenRoot(name)
@@ -400,7 +427,15 @@ func removeScratchContents(ctx context.Context, root *os.Root) error {
 				child, err = root.OpenRoot(name)
 			}
 			if err != nil {
-				return err
+				// A directory's removal fails as "not empty" by design, so
+				// the open says why it could not be emptied. Otherwise the
+				// removal's own failure leads: opening a file that would
+				// not unlink (an immutable one, say) only adds a pathless
+				// "not a directory".
+				if isDirNotEmptyErr(removeErr) {
+					return err
+				}
+				return errors.Join(removeErr, err)
 			}
 			childErr := removeScratchContents(ctx, child)
 			closeErr := child.Close()
