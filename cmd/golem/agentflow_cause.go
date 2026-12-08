@@ -30,16 +30,19 @@ func agentflowTypedCause(err error) string {
 		return "agentflow reported a version golem cannot read"
 	}
 	if ie := (*agentflow.IncompatibleError)(nil); errors.As(err, &ie) && ie != nil {
-		if ie.Problem == agentflow.UnknownReasonCode {
+		switch ie.Problem {
+		case agentflow.UnknownReasonCode:
 			return agentflowUnknownReasonSentence
+		case agentflow.MissingFeature:
+		default:
+			return "" // a problem this golem does not know: the view or fallback speaks
 		}
-		missing := make([]string, 0, len(ie.Missing))
-		for _, name := range ie.Missing {
-			missing = append(missing, cappedField(name))
-		}
-		lacks := strings.Join(missing, ", ")
+		lacks := cappedNames(", ", ie.Missing...)
 		if lacks == "" {
-			lacks = cappedField(ie.Command) + " " + cappedField(ie.Flag)
+			lacks = cappedNames(" ", ie.Command, ie.Flag)
+		}
+		if lacks == "" {
+			return ""
 		}
 		if ie.Upgrade {
 			lacks += "; upgrade AgentFlow"
@@ -50,6 +53,18 @@ func agentflowTypedCause(err error) string {
 		return "agentflow " + cappedField(ce.Cmd) + " exited " + strconv.Itoa(ce.Exit)
 	}
 	return ""
+}
+
+// cappedNames is each nonempty name, capped, joined with sep: "" when every
+// name is blank.
+func cappedNames(sep string, names ...string) string {
+	kept := make([]string, 0, len(names))
+	for _, name := range names {
+		if name != "" {
+			kept = append(kept, cappedField(name))
+		}
+	}
+	return strings.Join(kept, sep)
 }
 
 // agentflowFailureText is the failure view's line for an AgentFlow failure:

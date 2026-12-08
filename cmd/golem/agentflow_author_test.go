@@ -1261,6 +1261,8 @@ func TestGoalProbesNameGolemWords(t *testing.T) {
 		replies       map[string]goalProbeReply
 		line, wantErr string
 	}{
+		{"probe nonzero top-level help", map[string]goalProbeReply{"--help": {exit: 2}}, unavailable,
+			"agentflow unavailable: agentflow unavailable (--help failed): exit 2"},
 		{"probe nonzero help", map[string]goalProbeReply{"lock-plan --help": {exit: 2}}, unavailable,
 			"agentflow unavailable: agentflow lock-plan --help failed: exit 2"},
 		{"probe missing subcommand", map[string]goalProbeReply{"--help": {stdout: strings.Replace(goalProbeHelp, "lock-plan,", "", 1)}},

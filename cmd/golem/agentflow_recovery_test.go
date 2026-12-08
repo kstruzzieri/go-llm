@@ -168,7 +168,8 @@ func TestAgentflowStatus_JSONHidesVersionLaunchFailure(t *testing.T) {
 }
 
 // versionExitRunner fails `agentflow --version` with an exit code and stderr:
-// a broken install, where AgentFlow's own message is the diagnosis (#612).
+// a broken install. Golem's line names the command and its exit code; the
+// stderr stays in Error() only (#917).
 type versionExitRunner struct{ stderr string }
 
 func (r versionExitRunner) Run(context.Context, []string, []byte) ([]byte, []byte, int, error) {

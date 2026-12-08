@@ -33,10 +33,11 @@ const (
 )
 
 // VersionError is a rejected AgentFlow version: unparseable, too old or too
-// new. Its text is Golem's own plus the version AgentFlow printed, so status
-// may report it where it hides runner errors (#612). Its fields let a caller
-// word it without that text (#917): Major and Minor are the version read (zero
-// when malformed), MinMajor, MinMinor and MaxMajor the supported range.
+// new. Its Error() is Golem's text plus the version AgentFlow printed, quoted
+// and clipped (#612). Golem's status and -goal lines are built from its
+// fields instead, never that text (#917): Major and Minor are the version
+// read (zero when malformed), MinMajor, MinMinor and MaxMajor the supported
+// range.
 type VersionError struct {
 	Kind                         VersionErrorKind
 	Major, Minor                 int
@@ -171,23 +172,26 @@ func (c *Client) Probe(ctx context.Context) error {
 // the base Probe first, so ordinary task mode remains compatible with its
 // existing Agentflow contract.
 func (c *Client) ProbeReview(ctx context.Context) error {
-	return c.probeOptionalFeatures(ctx, requiredReviewFeatures, "", "", "")
+	return c.probeOptionalFeatures(ctx, requiredReviewFeatures, "", "", "", false)
 }
 
 // ProbeWorkflow checks Agentflow's stable recommendation and contract-writing
 // commands before Golem does model work or mutates proof state.
 func (c *Client) ProbeWorkflow(ctx context.Context) error {
-	return c.probeOptionalFeatures(ctx, requiredWorkflowFeatures, "workflow ", " (upgrade Agentflow)", " (upgrade Agentflow)")
+	return c.probeOptionalFeatures(ctx, requiredWorkflowFeatures, "workflow ", " (upgrade Agentflow)", " (upgrade Agentflow)", true)
 }
 
 // ProbeParallel checks the optional resumability surface used only by parallel
 // worktree execution. Callers run Probe first, preserving serial compatibility.
 func (c *Client) ProbeParallel(ctx context.Context) error {
 	return c.probeOptionalFeatures(ctx, requiredParallelFeatures, "parallel ", " (upgrade Agentflow)",
-		" (upgrade Agentflow)")
+		" (upgrade Agentflow)", true)
 }
 
-func (c *Client) probeOptionalFeatures(ctx context.Context, features []featureProbe, kind, missingSuffix, unavailableSuffix string) error {
+// probeOptionalFeatures checks features against `agentflow --help` and each
+// subcommand's --help. kind and the suffixes are the refusal's text; upgrade
+// is the typed fact that upgrading AgentFlow is the repair.
+func (c *Client) probeOptionalFeatures(ctx context.Context, features []featureProbe, kind, missingSuffix, unavailableSuffix string, upgrade bool) error {
 	hout, _, exit, err := c.r.Run(ctx, []string{"--help"}, nil)
 	if err != nil || exit != 0 {
 		return fmt.Errorf("agentflow unavailable (--help failed): %w", errOrExit(err, exit))
@@ -195,7 +199,7 @@ func (c *Client) probeOptionalFeatures(ctx context.Context, features []featurePr
 	help := string(hout)
 	for _, feature := range features {
 		if !helpHasToken(help, feature.subcommand) {
-			return &IncompatibleError{Problem: MissingFeature, Missing: []string{feature.subcommand}, Upgrade: missingSuffix != "",
+			return &IncompatibleError{Problem: MissingFeature, Missing: []string{feature.subcommand}, Upgrade: upgrade,
 				detail: fmt.Sprintf("agentflow is missing required %ssubcommand: %s%s", kind, feature.subcommand, missingSuffix)}
 		}
 		sout, _, exit, err := c.r.Run(ctx, []string{feature.subcommand, "--help"}, nil)
@@ -204,7 +208,7 @@ func (c *Client) probeOptionalFeatures(ctx context.Context, features []featurePr
 		}
 		for _, needle := range feature.needles {
 			if !helpHasToken(string(sout), needle) {
-				return &IncompatibleError{Problem: MissingFeature, Command: feature.subcommand, Flag: needle, Upgrade: unavailableSuffix != "",
+				return &IncompatibleError{Problem: MissingFeature, Command: feature.subcommand, Flag: needle, Upgrade: upgrade,
 					detail: fmt.Sprintf("agentflow %s %s unavailable%s", feature.subcommand, needle, unavailableSuffix)}
 			}
 		}
