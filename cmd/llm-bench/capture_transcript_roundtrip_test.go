@@ -14,6 +14,7 @@ import (
 )
 
 func TestCaptureReadsTranscriptStoreOutput(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	path := filepath.Join(t.TempDir(), "conv.db")
 	ts, err := transcript.Open(context.Background(), path)
 	if err != nil {
@@ -50,6 +51,7 @@ func TestCaptureReadsTranscriptStoreOutput(t *testing.T) {
 }
 
 func TestCaptureTranscriptRoundTripPreservesEffectiveSystemContext(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	path := filepath.Join(t.TempDir(), "conv.db")
 	ts, err := transcript.Open(context.Background(), path)
 	if err != nil {

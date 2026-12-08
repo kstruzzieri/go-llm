@@ -191,6 +191,7 @@ func TestConversationToTraceDeduplicatesRepeatedSystemMessages(t *testing.T) {
 // conversations DB that predates the rendered_messages column: capture must
 // detect its absence and read the canonical messages without erroring.
 func TestCaptureFallsBackToMessagesWhenNoRenderedColumn(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
@@ -394,6 +395,7 @@ func TestCaptureLimitCountsWrittenTraces(t *testing.T) {
 }
 
 func TestRunCaptureDoesNotMigrateSourceDB(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dbPath := filepath.Join(t.TempDir(), "source.sqlite")
 	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
@@ -464,6 +466,7 @@ func TestRunCaptureDoesNotMigrateSourceDB(t *testing.T) {
 // would fold the WAL into the main file and delete it. Capture must still read
 // the row that lives only in the WAL.
 func TestRunCaptureLeavesUncheckpointedWALUntouched(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := context.Background()
 	src := filepath.Join(t.TempDir(), "src.db")
 	w, err := sql.Open("sqlite", sqlitetest.FileURI(t, src, ""))

@@ -57,17 +57,19 @@ func memorySystemFragment(enabled bool) string {
 }
 
 // openMemoryDB prepares the hardened DB file and opens it WAL-mode
-// single-conn via the shared memory primitives. Store construction and the
+// single-conn via the shared memory primitives. It also returns the file
+// SQLite opened (the resolved Disk), which the caller keys and secures
+// without resolving dbPath again (#891). Store construction and the
 // post-migration chmod are the caller's job.
-func openMemoryDB(ctx context.Context, dbPath string) (*sql.DB, error) {
-	return memory.OpenHardenedDB(ctx, dbPath)
+func openMemoryDB(ctx context.Context, dbPath string) (*sql.DB, string, error) {
+	return memory.OpenHardenedDBDisk(ctx, dbPath)
 }
 
 func secureMemoryDBFiles(sess *replSession) {
 	if sess.memoryDBPath == "" {
 		return
 	}
-	_ = chmodDBFiles(sess.memoryDBPath)
+	_ = memory.SecureResolvedDBFiles(sess.memoryDBPath)
 }
 
 // cutFlag removes a leading "<flag>" token from s, returning the remainder and

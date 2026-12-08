@@ -97,15 +97,18 @@ func applyInputRules(fields []queryField, p Policy) (setters int, err error) {
 // value then wins; a non-empty TxLock drops every _txlock field (modernc reads
 // only the first) and forces _txlock=<TxLock>. Snapshot drops every mode,
 // immutable and cache field and forces mode=ro, immutable=1, cache=private.
-// No other field is added, dropped or reordered. Options that checkOptions
-// refuses are refused here too.
+// LiveReadOnly adds _pragma=busy_timeout(<ms>) when Busy is above zero, then
+// mode=ro and _pragma=query_only(1); it drops nothing, because its Literal
+// input has no query. No other field is added, dropped or reordered. Options
+// that checkOptions refuses are refused here too.
 func applyPolicy(fields []queryField, opts Options, setters int) ([]queryField, error) {
 	if err := checkOptions(opts); err != nil {
 		return nil, err
 	}
 	var drop []string
 	var add []queryField
-	if opts.Policy == ReadWrite {
+	switch opts.Policy {
+	case ReadWrite:
 		if opts.Busy > 0 && setters == 0 {
 			add = append(add, generatedField("_pragma", fmt.Sprintf("busy_timeout(%d)", opts.Busy.Milliseconds())))
 		}
@@ -113,9 +116,14 @@ func applyPolicy(fields []queryField, opts Options, setters int) ([]queryField, 
 			drop = []string{"_txlock"}
 			add = append(add, generatedField("_txlock", opts.TxLock))
 		}
-	} else {
+	case Snapshot:
 		drop = []string{"mode", "immutable", "cache"}
 		add = []queryField{generatedField("mode", "ro"), generatedField("immutable", "1"), generatedField("cache", "private")}
+	case LiveReadOnly:
+		if opts.Busy > 0 {
+			add = append(add, generatedField("_pragma", fmt.Sprintf("busy_timeout(%d)", opts.Busy.Milliseconds())))
+		}
+		add = append(add, generatedField("mode", "ro"), generatedField("_pragma", "query_only(1)"))
 	}
 	out := make([]queryField, 0, len(fields)+len(add))
 	for _, f := range fields {
@@ -129,22 +137,30 @@ func applyPolicy(fields []queryField, opts Options, setters int) ([]queryField, 
 
 // checkOptions refuses options that are a programming error, whatever the
 // input (#891, spec §5.1): an unknown form or policy, Busy or TxLock with
-// Snapshot, and a TxLock outside go-llm's lowercase vocabulary, so every
-// forced field passes the field checks again on a second resolution.
+// Snapshot, TxLock or a form other than Literal with LiveReadOnly, and a
+// TxLock outside go-llm's lowercase vocabulary, so every forced field passes
+// the field checks again on a second resolution.
 func checkOptions(opts Options) error {
-	if opts.Form != Lexical && opts.Form != Preserving {
+	if opts.Form != Lexical && opts.Form != Preserving && opts.Form != Literal {
 		return refuse(reasonOptions, "unknown form %d", opts.Form)
-	}
-	switch opts.TxLock {
-	case "", "deferred", "immediate", "exclusive":
-	default:
-		return refuse(reasonOptions, "TxLock %q must be deferred, immediate or exclusive", opts.TxLock)
 	}
 	switch opts.Policy {
 	case ReadWrite:
+		switch opts.TxLock {
+		case "", "deferred", "immediate", "exclusive":
+		default:
+			return refuse(reasonOptions, "TxLock %q must be deferred, immediate or exclusive", opts.TxLock)
+		}
 	case Snapshot:
 		if opts.Busy != 0 || opts.TxLock != "" {
-			return refuse(reasonOptions, "a Snapshot policy refuses Busy and TxLock; they apply only under ReadWrite")
+			return refuse(reasonOptions, "Snapshot requires Busy and TxLock to be unset")
+		}
+	case LiveReadOnly:
+		if opts.TxLock != "" {
+			return refuse(reasonOptions, "a LiveReadOnly policy refuses TxLock")
+		}
+		if opts.Form != Literal {
+			return refuse(reasonOptions, "a LiveReadOnly policy needs the Literal form")
 		}
 	default:
 		return refuse(reasonOptions, "unknown policy %d", opts.Policy)

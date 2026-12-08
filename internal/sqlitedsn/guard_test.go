@@ -18,20 +18,23 @@ import (
 )
 
 // Store openers must switch to WAL through EnableWAL and build file: URLs
-// through ResolveTarget, or FileURL for a literal file name. EnableWAL
-// retries the switch's SQLITE_BUSY, which busy_timeout cannot; both render
-// Windows paths SQLite accepts and reject UNC paths. A raw switch, a
+// through ResolveTarget. EnableWAL
+// retries the switch's SQLITE_BUSY, which busy_timeout cannot; ResolveTarget
+// renders Windows paths SQLite accepts and rejects UNC paths. A raw switch, a
 // hand-built file: URL, or a "file:" URI literal elsewhere reintroduces the
 // bugs of #619, so this test fails on any of them in a non-test Go file
 // outside this package. It reads string literals and tokens, not comments,
 // and cannot see a switch or URI assembled at run time or spelled another
-// way. AssertWAL in the per-opener cross-process tests still catches an
+// way. No production file may reference sqlitedsn.FileURL either: only
+// internal/sqlitetest builds a DSN that way (#891). AssertWAL in the per-opener cross-process tests still catches an
 // opener that never switches; one that switches without retrying is caught
 // there only statistically.
 func TestStoreOpenersUseSharedHelpers(t *testing.T) {
 	root := moduleRoot(t)
 	var hits []string
 	scanned := map[string]bool{} // files calling sqlitedsn.EnableWAL, by root-relative path
+	fileURLFset := token.NewFileSet()
+	testHelperDir := filepath.ToSlash(filepath.Join("internal", "sqlitetest")) + "/"
 	for _, rel := range moduleGoFiles(t, root) {
 		src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 		if err != nil {
@@ -43,9 +46,22 @@ func TestStoreOpenersUseSharedHelpers(t *testing.T) {
 		for _, h := range sqliteSetupHits(src) {
 			hits = append(hits, rel+":"+h)
 		}
+		if strings.HasPrefix(rel, testHelperDir) {
+			continue
+		}
+		f, err := parser.ParseFile(fileURLFset, filepath.Join(root, filepath.FromSlash(rel)), src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range f.Imports {
+			checkSQLiteDSNImport(t, rel, imp)
+		}
+		for _, pos := range refsIn(f)["sqlitedsn.FileURL"] {
+			t.Errorf("%s references sqlitedsn.FileURL at %s; production openers build DSNs with sqlitedsn.ResolveTarget (#891)", rel, fileURLFset.Position(pos))
+		}
 	}
 	if len(hits) > 0 {
-		t.Errorf("raw SQLite setup outside internal/sqlitedsn (#619): switch to WAL with sqlitedsn.EnableWAL (a raw switch fails at once with SQLITE_BUSY when openers race), and build DSNs with sqlitedsn.ResolveTarget, or sqlitedsn.FileURL for a literal file name (hand-built file: URLs break on Windows):\n%s", strings.Join(hits, "\n"))
+		t.Errorf("raw SQLite setup outside internal/sqlitedsn (#619): switch to WAL with sqlitedsn.EnableWAL (a raw switch fails at once with SQLITE_BUSY when openers race), and build DSNs with sqlitedsn.ResolveTarget (hand-built file: URLs break on Windows):\n%s", strings.Join(hits, "\n"))
 	}
 	// The walk scans nothing if a skip rule swallows the root or an opener's
 	// directory, and then the guard passes with a raw switch planted anywhere.
@@ -239,7 +255,9 @@ func moduleGoFiles(t *testing.T, root string) []string {
 // function that consumes a Target references none, so a second resolution
 // beside the first fails here however it is spelled. Forbidden calls are
 // counted by reference too. rag's, memory's and llm-bench's resolvers and
-// the consumers they hand a Target to are in the inventory; a method is
+// the consumers they hand a Target to are in the inventory, as are Part B's
+// readers (Golem audit, llm-bench -capture-db,
+// feedback.NewSQLiteWeightReader); a method is
 // named "Recv.method", its receiver's type name, pointer or value. A sweep
 // of every non-test .go file outside this package holds the inventory to
 // the code: a function or method that references ResolveTarget must be an
@@ -279,6 +297,10 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		// memory's own resolver, behind PrepareDBFile, SecureDBFiles and
 		// DefaultRecordKeyDir.
 		{"memory/open.go", "diskPath", []string{"sqlitedsn.ResolveTarget"}, reresolve},
+		// memory takes the record key folder from its open's Disk (#891 B2).
+		{"memory/open.go", "OpenRecordStore", []string{"openRecordStore"}, append(slices.Clone(reresolve), "DefaultRecordKeyDir")},
+		{"memory/open.go", "openRecordStore", []string{"open", "RecordKeyDirFor"}, append(slices.Clone(reresolve), "DefaultRecordKeyDir")},
+		{"memory/open.go", "DefaultRecordKeyDir", []string{"diskPath", "RecordKeyDirFor"}, reresolve},
 		{"provider/routing_feedback_sqlite.go", "OpenSQLiteFeedbackStore", resolveOpen, reresolve},
 		{"transcript/store.go", "Open", resolveOpen, reresolve},
 		// Golem -rag-db resolves once, inside the checked read-only opener,
@@ -299,6 +321,26 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"cmd/llm-bench/judge_cache.go", "judgeCacheRun.open", []string{"openJudgeCacheTarget"}, resolvers},
 		{"cmd/llm-bench/judge_cache.go", "openJudgeCacheTarget", []string{"sqlitedsn.CheckMainFile"}, resolvers},
 		{"cmd/llm-bench/main.go", "refuseReportCacheAlias", []string{"pathsAlias"}, resolvers},
+		// feedback.NewSQLiteWeightReader resolves once (#891 Part B).
+		{"feedback/weights.go", "NewSQLiteWeightReader", []string{"sqlitedsn.ResolveTarget", "os.Stat", "openWeightReaderTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
+		{"feedback/weights.go", "openWeightReaderTarget", []string{"sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
+		// llm-bench -capture-db resolves once (#891 Part B).
+		{"cmd/llm-bench/capture.go", "openCaptureDB", []string{"sqlitedsn.ResolveTarget", "os.Stat", "openCaptureTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
+		{"cmd/llm-bench/capture.go", "openCaptureTarget", []string{"sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
+		{"cmd/llm-bench/capture.go", "runCapture", []string{"openCaptureDB"}, append(slices.Clone(resolvers), "os.Stat", "sqlitedsn.")},
+		// Golem audit resolves its literal path once (#891 Part B).
+		{"cmd/golem/audit_store.go", "withAuditStore", []string{"observeAuditStore", "sqlitedsn.ResolveTarget", "withAuditTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
+		{"cmd/golem/audit_store.go", "withAuditTarget", []string{"os.Lstat", "os.Stat", "sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
+		// Its scan closure only hands disk to auditMemoryRecords; refsIn reads
+		// closures.
+		{"cmd/golem/audit_memory.go", "auditMemory", []string{"memoryDBPathForWorkspace", "withAuditStore"}, []string{"memory.DefaultRecordKeyDir", "memory.AuditRecords", "sqlitedsn."}},
+		{"cmd/golem/audit_memory.go", "auditMemoryRecords", []string{"memory.AuditRecords"}, []string{"memory.DefaultRecordKeyDir", "memory.RecordKeyDirFor", "sqlitedsn."}},
+		// Golem's memory runtime keys and secures its open's Disk (#891 B2, B5).
+		{"cmd/golem/memory.go", "openMemoryDB", []string{"memory.OpenHardenedDBDisk"}, reresolve},
+		{"cmd/golem/memory.go", "secureMemoryDBFiles", []string{"memory.SecureResolvedDBFiles"}, reresolve},
+		{"cmd/golem/memory_records.go", "openMemoryRuntime", []string{"openMemoryDB", "openRecords", "chmodMemoryDBFiles"}, append(slices.Clone(reresolve), "memory.DefaultRecordKeyDir")},
+		{"cmd/golem/memory_records.go", "openRecords", []string{"memory.RecordKeyDirFor", "newMemoryRecordStore"}, append(slices.Clone(reresolve), "memory.DefaultRecordKeyDir")},
+		{"cmd/golem/memory_records.go", "appendAgentMemoryTools", nil, reresolve},
 	}
 	for _, opener := range inventory {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {
@@ -368,9 +410,7 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, imp := range f.Imports {
-				if imp.Path.Value == `"github.com/kstruzzieri/go-llm/internal/sqlitedsn"` && imp.Name != nil && imp.Name.Name != "sqlitedsn" {
-					t.Errorf("%s imports sqlitedsn as %s; import it as sqlitedsn, the name this guard reads", rel, imp.Name.Name)
-				}
+				checkSQLiteDSNImport(t, rel, imp)
 			}
 			for _, decl := range f.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
@@ -517,4 +557,21 @@ func calleeName(expr ast.Expr) string {
 		}
 	}
 	return ""
+}
+
+// checkSQLiteDSNImport fails when a production file imports internal/sqlitedsn
+// under any name but sqlitedsn. The path is compared unquoted, so a raw-string
+// (backtick) path cannot hide an alias or dot import from the selector scans,
+// which read the name sqlitedsn. A path that does not unquote is an error, not
+// a skip.
+func checkSQLiteDSNImport(t *testing.T, rel string, imp *ast.ImportSpec) {
+	t.Helper()
+	path, err := strconv.Unquote(imp.Path.Value)
+	if err != nil {
+		t.Errorf("%s has an import path %s that does not unquote: %v", rel, imp.Path.Value, err)
+		return
+	}
+	if path == "github.com/kstruzzieri/go-llm/internal/sqlitedsn" && imp.Name != nil && imp.Name.Name != "sqlitedsn" {
+		t.Errorf("%s imports sqlitedsn as %s; import it as sqlitedsn, the name this guard reads", rel, imp.Name.Name)
+	}
 }
