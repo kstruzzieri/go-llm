@@ -122,6 +122,13 @@ type auditStoreObservation struct {
 	dir   os.FileInfo
 }
 
+// Go on Windows loads a path-based FileInfo's file ID lazily, by reopening
+// the path at its first os.SameFile (go1.27.1 os/stat_windows.go, and
+// loadFileId in os/types_windows.go). Without the forced load below,
+// os.SameFile(info, info) right after each stat, an observation would
+// identify whatever sits at the path later. A load that fails would leave
+// the identity to a later reopen, so it fails the observation. On Unix the
+// identity comes with the stat, and the forced load is always true.
 func observeAuditStore(path string) (auditStoreObservation, error) {
 	var o auditStoreObservation
 	// The folder as the kernel walks it: path minus its final element, never
@@ -135,6 +142,9 @@ func observeAuditStore(path string) (auditStoreObservation, error) {
 		return o, err
 	}
 	if err == nil {
+		if !os.SameFile(info, info) {
+			return o, os.ErrInvalid
+		}
 		o.dir = info
 	}
 	for i, suffix := range []string{"", "-wal", "-shm", "-journal"} {
@@ -145,7 +155,7 @@ func observeAuditStore(path string) (auditStoreObservation, error) {
 		if err != nil {
 			return o, err
 		}
-		if !info.Mode().IsRegular() {
+		if !info.Mode().IsRegular() || !os.SameFile(info, info) {
 			return o, os.ErrInvalid
 		}
 		o.files[i] = info

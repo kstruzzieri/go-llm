@@ -698,3 +698,52 @@ func TestAuditTargetChecksMainFile(t *testing.T) {
 		t.Fatalf("result = %+v; want %+v", got, want)
 	}
 }
+
+// A folder replaced between the observation and the resolution, by one
+// holding a hard link to the same main file, never reaches the scanner. It
+// runs natively on Windows (windows-sqlite), where a FileInfo's identity
+// loads lazily unless the observation forces it.
+func TestAuditStoreFolderReplacedBeforeResolution(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "A")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "audit.db")
+	auditStoreAt(t, path, "a") // closed: no handle open inside A, no sidecars
+	before, err := observeAuditStore(path)
+	if err != nil || before.files[0] == nil || before.dir == nil {
+		t.Fatalf("observeAuditStore = %+v, %v; want the main file and its folder", before, err)
+	}
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir+".old", "audit.db"), path); err != nil {
+		t.Fatal(err)
+	}
+	target, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Literal, Policy: sqlitedsn.Snapshot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	main, err := os.Lstat(target.Disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(main, before.files[0]) {
+		t.Fatalf("fixture: Disk %s is not the observed main file; only the folder may differ", target.Disk)
+	}
+	ran := false
+	got := withAuditTarget(context.Background(), path, before, target, func(*sql.DB, string) auditResult {
+		ran = true
+		return auditResult{outcome: "valid"}
+	})
+	if ran {
+		t.Error("a replaced folder reached the scanner")
+	}
+	if want := auditStoreChanged(path); !reflect.DeepEqual(got, want) {
+		t.Fatalf("result = %+v; want %+v", got, want)
+	}
+}
