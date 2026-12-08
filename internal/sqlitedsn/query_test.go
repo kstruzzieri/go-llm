@@ -247,7 +247,7 @@ func TestPolicyEdits(t *testing.T) {
 		{name: "Busy with Snapshot", opts: Options{Policy: Snapshot, Busy: time.Millisecond}, reasonErr: "Snapshot"},
 		{name: "negative Busy with Snapshot", opts: Options{Policy: Snapshot, Busy: -1}, reasonErr: "Snapshot"},
 		{name: "TxLock with Snapshot", opts: Options{Policy: Snapshot, TxLock: "immediate"}, reasonErr: "Snapshot"},
-		{name: "unknown policy", opts: Options{Policy: Policy(2)}, reasonErr: "policy"},
+		{name: "unknown policy", opts: Options{Policy: Policy(3)}, reasonErr: "policy"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

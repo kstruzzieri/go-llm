@@ -507,13 +507,31 @@ func TestResolveTargetRefusesBadOptions(t *testing.T) {
 		{Options{Policy: Snapshot, Busy: time.Second}, "Snapshot"},
 		{Options{Form: Preserving, Policy: Snapshot, Busy: -1}, "Snapshot"},
 		{Options{Form: Preserving, Policy: Snapshot, TxLock: "immediate"}, "Snapshot"},
-		{Options{Policy: Policy(2)}, "policy"},
-		{Options{Form: Form(2)}, "form"},
+		{Options{Policy: Policy(3)}, "policy"},
+		{Options{Form: Form(3)}, "form"},
+		{Options{Form: Lexical, Policy: LiveReadOnly}, "LiveReadOnly"},
+		{Options{Form: Preserving, Policy: LiveReadOnly}, "LiveReadOnly"},
+		{Options{Form: Literal, Policy: LiveReadOnly, TxLock: "immediate"}, "LiveReadOnly"},
 	}
 	for _, tc := range cases {
 		for _, input := range []string{"", ":memory:", "x.db", "file:x.db", "file::memory:"} {
 			checkRefused(t, input, tc.opts, tc.reason)
 		}
+	}
+}
+
+// TestResolveTargetLiteralOptionsAccepted: the Literal form is accepted under
+// every policy, and LiveReadOnly takes a Busy (#891 Part B). Mutation: refuse
+// Busy under LiveReadOnly as Snapshot does.
+func TestResolveTargetLiteralOptionsAccepted(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	inEmptyWorkDir(t)
+	for _, opts := range []Options{
+		{Form: Literal, Policy: LiveReadOnly, Busy: time.Second},
+		{Form: Literal, Policy: Snapshot},
+		{Form: Literal, Policy: ReadWrite},
+	} {
+		resolveOK(t, "x.db", opts)
 	}
 }
 

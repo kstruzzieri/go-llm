@@ -15,29 +15,34 @@ import (
 	"unicode/utf8"
 )
 
-// Form says how a non-URI input is read.
+// Form says how a plain-path input is read, and whether an input can be a
+// file: URI at all.
 type Form int
 
 const (
 	Lexical    Form = iota // D12 anchor + lexical cleaning; "" and ":memory:" are sentinels
 	Preserving             // kernel cwd + input, no cleaning; "" refused; ":memory:" is a filename
+	Literal                // plain path only: never a URI, no sentinels ("" refused, ":memory:" a file name); anchored and cleaned as Lexical's plain path
 )
 
 // Policy says what the opener forces.
 type Policy int
 
 const (
-	ReadWrite Policy = iota // caller's mode stands; optional busy default and _txlock
-	Snapshot                // mode=ro, immutable=1, cache=private forced; caller _pragma refused; must name a file
+	ReadWrite    Policy = iota // caller's mode stands; optional busy default and _txlock
+	Snapshot                   // mode=ro, immutable=1, cache=private forced; caller _pragma refused; must name a file
+	LiveReadOnly               // mode=ro and _pragma=query_only(1) forced, sees the WAL; Busy allowed, TxLock refused; Literal form only
 )
 
-// Options selects how an input is read and what its opener forces. Busy and
-// TxLock apply only under ReadWrite; setting either with Snapshot is refused.
-// A non-empty TxLock must be "deferred", "immediate" or "exclusive".
+// Options selects how an input is read and what its opener forces. Busy
+// applies under ReadWrite and LiveReadOnly, TxLock only under ReadWrite;
+// setting either with Snapshot, or TxLock with LiveReadOnly, is refused, and
+// so is LiveReadOnly with a form other than Literal. A non-empty TxLock must
+// be "deferred", "immediate" or "exclusive".
 type Options struct {
 	Form   Form
 	Policy Policy
-	Busy   time.Duration // ReadWrite only: go-llm's default busy_timeout; 0 adds none
+	Busy   time.Duration // ReadWrite: go-llm's default busy_timeout; LiveReadOnly: the busy_timeout; 0 adds none
 	TxLock string        // ReadWrite only: "" keeps the caller's _txlock fields; otherwise replaces all of them
 }
 
@@ -139,15 +144,17 @@ func DisplayCause(err error) string {
 // to every check, preparation and open that uses it.
 //
 // input is a plain path or a case-sensitive "file:" URI, and falls into one
-// row. A Sentinel ("" or ":memory:" under Lexical) comes back unchanged with
-// no Disk. A plain path, and a URI that names a file, get Disk: the absolute
-// path SQLite's own walk reaches (symlinks resolved, ".." applied after
-// them), from which the DSN is rendered, so the DSN names that file. A URI
-// that names no file (filename "" or ":memory:", or mode=memory after the
-// policy's edits) keeps its filename's bytes and has no Disk. A relative URI
-// filename or Preserving path is anchored at the kernel working directory, as
-// SQLite anchors it; a relative Lexical path at $PWD when $PWD is absolute,
-// clean and names the current directory, else at the kernel's (D1, D9, D12).
+// row; under Literal it is always a plain path, so "file:x.db" and ":memory:"
+// are file names. A Sentinel ("" or ":memory:" under Lexical) comes back
+// unchanged with no Disk. A plain path, and a URI that names a file, get
+// Disk: the absolute path SQLite's own walk reaches (symlinks resolved, ".."
+// applied after them), from which the DSN is rendered, so the DSN names that
+// file. A URI that names no file (filename "" or ":memory:", or mode=memory
+// after the policy's edits) keeps its filename's bytes and has no Disk. A
+// relative URI filename or Preserving path is anchored at the kernel working
+// directory, as SQLite anchors it; a relative Lexical or Literal path at $PWD
+// when $PWD is absolute, clean and names the current directory, else at the
+// kernel's (D1, D9, D12).
 // On Windows Disk is the full path SQLite computes with GetFullPathNameW (a
 // plain path's filepath.Abs): a relative name against the process working
 // directory, a drive-relative one (D:x.db) against that drive's own current
@@ -158,8 +165,9 @@ func DisplayCause(err error) string {
 // The query is read once, go-llm's settings are applied in that pass, and the
 // final query is checked as modernc will check it (spec §6, §7). Under
 // ReadWrite a mode=ro or mode=rw target must exist; under Snapshot the
-// read-only opener checks that itself. ResolveTarget creates and changes
-// nothing on disk. Every error returns Target{} (D13).
+// read-only opener checks that itself, and under LiveReadOnly the forced
+// mode=ro makes SQLite refuse a missing file at open. ResolveTarget creates
+// and changes nothing on disk. Every error returns Target{} (D13).
 func ResolveTarget(input string, opts Options) (Target, error) {
 	t, err := resolveTarget(input, opts)
 	if err != nil {
@@ -188,10 +196,11 @@ func resolveTarget(input string, opts Options) (Target, error) {
 	if input == "" {
 		return Target{}, refuse(reasonEmpty, "empty database path")
 	}
-	// 2. URI or plain. 3. URI checks. A plain path has no query: a '?' in it
-	// is part of the filename. Its NUL is refused before anything cleans it
-	// away (filepath.Clean drops a "foo\x00bar/.." component).
-	isURI := IsFileURI(input)
+	// 2. URI or plain; a Literal input is always plain. 3. URI checks. A
+	// plain path has no query: a '?' in it is part of the filename. Its NUL is
+	// refused before anything cleans it away (filepath.Clean drops a
+	// "foo\x00bar/.." component).
+	isURI := opts.Form != Literal && IsFileURI(input)
 	name, rawQuery := input, ""
 	if isURI {
 		var err error
@@ -314,8 +323,9 @@ func parseFileURI(input string) (name, rawQuery string, err error) {
 // fileDisk is step 6 for a file target (#891, spec §5.3, §5.4): anchor name,
 // then walk it as SQLite's unixFullPathname does. A URI filename or a
 // Preserving path is anchored at the kernel working directory with no
-// cleaning, so ".." still follows symlinks (D1, D9); a Lexical path is made
-// absolute and cleaned as filepath.Abs does, against lexicalWorkingDir (D12).
+// cleaning, so ".." still follows symlinks (D1, D9); a Lexical or Literal
+// path is made absolute and cleaned as filepath.Abs does, against
+// lexicalWorkingDir (D12).
 // Windows has its own rules (windowsDisk).
 func fileDisk(name string, isURI bool, form Form) (string, error) {
 	if runtime.GOOS == "windows" {
@@ -324,11 +334,11 @@ func fileDisk(name string, isURI bool, form Form) (string, error) {
 	abs := strings.HasPrefix(name, "/")
 	var p string
 	switch {
-	case abs && form == Lexical && !isURI:
+	case abs && form != Preserving && !isURI:
 		p = filepath.Clean(name)
 	case abs:
 		p = name
-	case form == Lexical && !isURI:
+	case form != Preserving && !isURI:
 		wd, err := lexicalWorkingDir()
 		if err != nil {
 			return "", refuse(reasonWorkingDir, "read the working directory: %w", err)
@@ -348,12 +358,13 @@ func fileDisk(name string, isURI bool, form Form) (string, error) {
 	return disk, nil
 }
 
-// lexicalWorkingDir is the anchor of a relative Lexical path (#891, D12):
-// $PWD when it is absolute, clean (no "." or ".." parts, no trailing slash)
-// and the same directory as ".", else the kernel working directory. Unlike
-// os.Getwd it never uses an unclean $PWD, whose validity can depend on a
-// folder the opener itself creates. The os.SameFile check needs no path, so
-// a qualifying $PWD still anchors when the kernel cannot read the directory.
+// lexicalWorkingDir is the anchor of a relative Lexical or Literal path
+// (#891, D12): $PWD when it is absolute, clean (no "." or ".." parts, no
+// trailing slash) and the same directory as ".", else the kernel working
+// directory. Unlike os.Getwd it never uses an unclean $PWD, whose validity
+// can depend on a folder the opener itself creates. The os.SameFile check
+// needs no path, so a qualifying $PWD still anchors when the kernel cannot
+// read the directory.
 func lexicalWorkingDir() (string, error) {
 	if pwd := os.Getenv("PWD"); filepath.IsAbs(pwd) && filepath.Clean(pwd) == pwd {
 		dot, errDot := os.Stat(".")

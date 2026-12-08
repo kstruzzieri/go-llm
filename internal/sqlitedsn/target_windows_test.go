@@ -193,3 +193,45 @@ func TestFileURLOnWindows(t *testing.T) {
 		t.Errorf("the DSN %q wrote marker %q into relative.db, want %q", rel.DSN, m, "relative")
 	}
 }
+
+// TestResolveTargetLiteralWindows (#891 Part B): a Literal path follows a
+// Lexical plain path's Windows rules under every policy. Disk is filepath.Abs's
+// result (GetFullPathNameW trims "x.db " to x.db, the file today's readers
+// open), and the rendered-path, UTF-8 and UNC refusals stand. A folder name
+// with a space and a file name with '%' render escaped. Mutation: read the
+// input as a URI or skip windowsDisk.
+func TestResolveTargetLiteralWindows(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	dir := t.TempDir()
+	t.Chdir(dir)
+	cwd := physicalDir(t, dir)
+	drive := filepath.Join(dir, "x.db")
+	abs, err := filepath.Abs(drive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, opts := range []Options{
+		{Form: Literal, Policy: Snapshot},
+		{Form: Literal, Policy: LiveReadOnly},
+		{Form: Literal, Policy: LiveReadOnly, Busy: time.Second},
+		{Form: Literal, Policy: ReadWrite},
+	} {
+		for input, want := range map[string]string{drive: abs, "x.db ": filepath.Join(cwd, "x.db")} {
+			if got := resolveOK(t, input, opts); got.Disk != want {
+				t.Errorf("ResolveTarget(%q, %+v).Disk = %q, want %q", input, opts, got.Disk, want)
+			}
+		}
+		checkReason(t, "x.db /", opts, "SQLite would read the rendered path", reasonRendered)
+		checkReason(t, "\xff.db", opts, "not valid UTF-8", reasonUTF8)
+		checkReason(t, `\\server\share\x.db`, opts, "UNC", reasonUNC)
+	}
+
+	folder := filepath.Join(dir, "audit files")
+	mkdirAll(t, folder)
+	disk := filepath.Join(physicalDir(t, folder), "100%.db")
+	escaped := strings.NewReplacer("%", "%25", " ", "%20").Replace(filepath.ToSlash(disk))
+	want := Target{DSN: "file:///" + escaped + "?mode=ro&immutable=1&cache=private", Disk: disk}
+	if got := resolveOK(t, disk, Options{Form: Literal, Policy: Snapshot}); got != want {
+		t.Errorf("ResolveTarget(%q, Literal Snapshot) = %+v, want %+v", disk, got, want)
+	}
+}
