@@ -380,7 +380,8 @@ func TestResolveTargetLexicalUsesCleanPWDOnly(t *testing.T) {
 // appends its own fields; the root directory is refused only under ReadWrite,
 // and a missing file resolves under every policy (a Literal input carries no
 // mode=ro or mode=rw, so nothing is stat'ed). A second resolution of Disk
-// gives the same Target. Mutations: read "file:" as a URI or ":memory:" as a
+// gives the same Target. The refusals run in an empty working directory,
+// which must stay empty. Mutations: read "file:" as a URI or ":memory:" as a
 // Sentinel; anchor as Preserving (link/../x.db walks to sub/x.db); reorder
 // LiveReadOnly's fields.
 func TestResolveTargetLiteral(t *testing.T) {
@@ -400,7 +401,7 @@ func TestResolveTargetLiteral(t *testing.T) {
 		{p + "/none.db", p + "/none.db"},
 		{"/", "/"},
 	}
-	for _, pol := range []struct {
+	pols := []struct {
 		opts  Options
 		query string
 	}{
@@ -408,11 +409,11 @@ func TestResolveTargetLiteral(t *testing.T) {
 		{Options{Form: Literal, Policy: LiveReadOnly}, "mode=ro&_pragma=query_only%281%29"},
 		{Options{Form: Literal, Policy: LiveReadOnly, Busy: time.Second}, "_pragma=busy_timeout%281000%29&mode=ro&_pragma=query_only%281%29"},
 		{Options{Form: Literal, Policy: ReadWrite}, ""},
-	} {
+	}
+	for _, pol := range pols {
 		for _, f := range files {
 			if f.disk == "/" && pol.opts.Policy == ReadWrite {
-				checkReason(t, f.input, pol.opts, "root directory", reasonRoot)
-				continue
+				continue // refused below
 			}
 			want := Target{DSN: "file://" + escapedPath(f.disk), Disk: f.disk}
 			if pol.query != "" {
@@ -426,9 +427,15 @@ func TestResolveTargetLiteral(t *testing.T) {
 				t.Errorf("resolving Disk %q again = %+v, want %+v", got.Disk, again, got)
 			}
 		}
-		checkReason(t, "", pol.opts, "empty database path", reasonEmpty)
-		checkReason(t, "a\x00b", pol.opts, "path has a NUL", reasonNUL)
 	}
+	t.Run("refusals", func(t *testing.T) {
+		inEmptyWorkDir(t)
+		for _, pol := range pols {
+			checkReason(t, "", pol.opts, "empty database path", reasonEmpty)
+			checkReason(t, "a\x00b", pol.opts, "path has a NUL", reasonNUL)
+		}
+		checkReason(t, "/", Options{Form: Literal, Policy: ReadWrite}, "root directory", reasonRoot)
+	})
 }
 
 // TestResolveTargetLiteralStalePWD (#891 Part B, D12): a Literal path uses
@@ -448,9 +455,10 @@ func TestResolveTargetLiteralStalePWD(t *testing.T) {
 
 // TestResolveTargetLiveReadOnlySettings (#891 Part B): every connection a
 // LiveReadOnly DSN opens, a replacement included, is query_only with the
-// requested busy_timeout, reads the seeded file and refuses a write.
-// Mutations: drop query_only(1) (query_only reads 0); drop the busy_timeout
-// field (it reads 0).
+// requested busy_timeout, reads the seeded marker and refuses a write. The
+// marker is read through the same connection before the write, so the write
+// fails for the settings, not for a missing table. Mutations: drop
+// query_only(1) (query_only reads 0); drop the busy_timeout field (it reads 0).
 func TestResolveTargetLiveReadOnlySettings(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
@@ -462,9 +470,6 @@ func TestResolveTargetLiveReadOnlySettings(t *testing.T) {
 		want int
 	}{{0, 0}, {time.Second, 1000}} {
 		got := resolveOK(t, "x.db", Options{Form: Literal, Policy: LiveReadOnly, Busy: tc.busy})
-		if m := readMarker(t, got.DSN); m != "seed" {
-			t.Errorf("DSN %q opens marker %q, want %q", got.DSN, m, "seed")
-		}
 		db, err := sql.Open("sqlite", got.DSN)
 		if err != nil {
 			t.Fatal(err)
@@ -475,6 +480,10 @@ func TestResolveTargetLiveReadOnlySettings(t *testing.T) {
 			conn, err := db.Conn(ctx)
 			if err != nil {
 				t.Fatalf("connection %d through %q: %v", i, got.DSN, err)
+			}
+			var marker string
+			if err := conn.QueryRowContext(ctx, "SELECT v FROM marker").Scan(&marker); err != nil || marker != "seed" {
+				t.Errorf("connection %d through %q: marker = %q, %v; want %q", i, got.DSN, marker, err, "seed")
 			}
 			var queryOnly, busy int
 			if err := conn.QueryRowContext(ctx, "PRAGMA query_only").Scan(&queryOnly); err != nil || queryOnly != 1 {

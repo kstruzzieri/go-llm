@@ -512,10 +512,11 @@ func TestResolveTargetRefusesBadOptions(t *testing.T) {
 		{Options{Form: Lexical, Policy: LiveReadOnly}, "LiveReadOnly"},
 		{Options{Form: Preserving, Policy: LiveReadOnly}, "LiveReadOnly"},
 		{Options{Form: Literal, Policy: LiveReadOnly, TxLock: "immediate"}, "LiveReadOnly"},
+		{Options{Form: Literal, Policy: LiveReadOnly, TxLock: "bogus"}, "LiveReadOnly"},
 	}
 	for _, tc := range cases {
 		for _, input := range []string{"", ":memory:", "x.db", "file:x.db", "file::memory:"} {
-			checkRefused(t, input, tc.opts, tc.reason)
+			checkReason(t, input, tc.opts, tc.reason, reasonOptions)
 		}
 	}
 }

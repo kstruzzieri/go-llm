@@ -197,9 +197,10 @@ func TestFileURLOnWindows(t *testing.T) {
 // TestResolveTargetLiteralWindows (#891 Part B): a Literal path follows a
 // Lexical plain path's Windows rules under every policy. Disk is filepath.Abs's
 // result (GetFullPathNameW trims "x.db " to x.db, the file today's readers
-// open), and the rendered-path, UTF-8 and UNC refusals stand. A folder name
-// with a space and a file name with '%' render escaped. Mutation: read the
-// input as a URI or skip windowsDisk.
+// open), and the rendered-path, UTF-8 and UNC refusals stand, changing
+// nothing in an empty working directory. A folder name with a space and a
+// file name with '%' render escaped. Mutation: read the input as a URI or
+// skip windowsDisk.
 func TestResolveTargetLiteralWindows(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
@@ -210,27 +211,33 @@ func TestResolveTargetLiteralWindows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, opts := range []Options{
+	all := []Options{
 		{Form: Literal, Policy: Snapshot},
 		{Form: Literal, Policy: LiveReadOnly},
 		{Form: Literal, Policy: LiveReadOnly, Busy: time.Second},
 		{Form: Literal, Policy: ReadWrite},
-	} {
+	}
+	for _, opts := range all {
 		for input, want := range map[string]string{drive: abs, "x.db ": filepath.Join(cwd, "x.db")} {
 			if got := resolveOK(t, input, opts); got.Disk != want {
 				t.Errorf("ResolveTarget(%q, %+v).Disk = %q, want %q", input, opts, got.Disk, want)
 			}
 		}
-		checkReason(t, "x.db /", opts, "SQLite would read the rendered path", reasonRendered)
-		checkReason(t, "\xff.db", opts, "not valid UTF-8", reasonUTF8)
-		checkReason(t, `\\server\share\x.db`, opts, "UNC", reasonUNC)
 	}
+	t.Run("refusals", func(t *testing.T) {
+		inEmptyWorkDir(t)
+		for _, opts := range all {
+			checkReason(t, "x.db /", opts, "SQLite would read the rendered path", reasonRendered)
+			checkReason(t, "\xff.db", opts, "not valid UTF-8", reasonUTF8)
+			checkReason(t, `\\server\share\x.db`, opts, "UNC", reasonUNC)
+		}
+	})
 
-	folder := filepath.Join(dir, "audit files")
-	mkdirAll(t, folder)
-	disk := filepath.Join(physicalDir(t, folder), "100%.db")
-	escaped := strings.NewReplacer("%", "%25", " ", "%20").Replace(filepath.ToSlash(disk))
-	want := Target{DSN: "file:///" + escaped + "?mode=ro&immutable=1&cache=private", Disk: disk}
+	mkdirAll(t, filepath.Join(dir, "audit files"))
+	disk := filepath.Join(cwd, "audit files", "100%.db")
+	// The temp prefix is escaped as the package escapes any path; the suffix
+	// under test is spelled out.
+	want := Target{DSN: "file://" + escapedPath(cwd) + "/audit%20files/100%25.db?mode=ro&immutable=1&cache=private", Disk: disk}
 	if got := resolveOK(t, disk, Options{Form: Literal, Policy: Snapshot}); got != want {
 		t.Errorf("ResolveTarget(%q, Literal Snapshot) = %+v, want %+v", disk, got, want)
 	}
