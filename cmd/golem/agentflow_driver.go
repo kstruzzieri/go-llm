@@ -1378,8 +1378,8 @@ var _ agent.KeyedApprover = taskApprover{}
 // harnessReasonNotice is the unattended approvers' second denial line when a
 // file-tool preview opens with agenttools.HarnessReferenceReasonPrefix (#784).
 // The reason itself names paths a repository file chose, such as a CLAUDE.md
-// import, so the line is golem's own words (#917 F1); the model's tool result
-// keeps the preview.
+// import, so the line is golem's own words (#917 F1). The model's tool result
+// is the dispatcher's "tool call denied by approver", which carries neither.
 const harnessReasonNotice = "golem: the harness check needs interactive approval for this write"
 
 // hasHarnessReason reports a file-tool preview whose first line carries

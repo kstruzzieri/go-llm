@@ -950,8 +950,10 @@ continues serially in the canonical root, which calls `finish-run` exactly
 once.
 
 Deterministic promotion, dry-run, or collision failures roll back canonical
-promotion; a collision prints `agentflow task failed: the worker ledgers
-collided`, without AgentFlow's collision kinds. During
+promotion. A collision the real aggregation finds prints `agentflow task
+failed: the worker ledgers collided`; one the dry run finds prints `agentflow
+task failed: the dry run of ledger aggregation failed`, as does any other
+dry-run failure. Neither shows AgentFlow's collision kinds. During
 integration Golem holds an exclusive OS-level file lock under the Git dir —
 the kernel releases it if the process dies, so a crash cannot leave the
 workspace permanently locked, and the lock file itself persists between runs
