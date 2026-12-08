@@ -897,7 +897,7 @@ func planPreflightFacts(plan agentflow.Plan) []string {
 // facts about the failure, never the error's text (#917). ctx is the task's
 // own context: when an interrupt cancelled it, the line says interrupted, not
 // the exit of an AgentFlow command the cancel killed (F3), unless the failure
-// is an AgentFlow command that exited by itself, which keeps its exit (R1,
+// is an AgentFlow command error carrying its own exit, which it keeps (R1,
 // interruptedCause). A deadline is not an interrupt.
 func reportAgentflowTaskError(ctx context.Context, out io.Writer, err error) {
 	_, _ = fmt.Fprintln(out, "agentflow task failed: "+agentflowTaskFailureText(err, "the task did not finish", interruptedCtx(ctx)))

@@ -525,12 +525,12 @@ unrecorded and both ways out. The step, the attempt and the files are in
 (exit `3`).
 
 To keep the files as they are, run the `record-file-change` that
-`golem -agentflow-status -json` advises for each one, then resume. The advised
-invocation is the executable in its `command` field with the arguments in its
-`args` field (your AgentFlow executable when `command` is empty); neither field
-alone is a command to run. Golem's line names only the fields AgentFlow set.
-Resume runs the attempt's gates and finishes it
-without running the model.
+`golem -agentflow-status -json` advises for each one, then resume. Run your
+AgentFlow executable once with the entries in its `args` field, from this
+workspace; its `command` field shows the same invocation rendered as an
+`agentflow ...` line, so do not add `args` to it. Golem's line names only the
+fields AgentFlow set. Resume runs the attempt's gates and finishes it without
+running the model.
 
 To discard them, do not just restore the files. A resume would then settle the
 open attempt on its gates without running the model. Block the open attempt
@@ -663,9 +663,9 @@ workspace. Likewise, the missing-receipts advice names
 them.
 
 To keep the edit, run the `amend-step` that `golem -agentflow-status -json`
-advises, then the `record-file-change` it advises next: each time, the
-executable in `command` with the arguments in `args`, as above. `amend-step` names `--agent
-golem`, which resume needs as the attempt's owner. `-agentflow-resume` then runs
+advises, then the `record-file-change` it advises next, each as above: your
+AgentFlow executable once with the entries in `args`. `amend-step` names
+`--agent golem`, which resume needs as the attempt's owner. `-agentflow-resume` then runs
 the attempt's missing gates and finishes it without running the model. To drop
 the edit, restore the file first, then do the same: AgentFlow's latest receipt
 still holds the dropped content, so it counts the restored file as an edit too.

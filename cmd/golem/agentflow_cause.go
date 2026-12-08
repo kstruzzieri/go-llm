@@ -72,13 +72,14 @@ func cappedNames(sep string, names ...string) string {
 // timed out (#917 R1).
 func interruptedCtx(ctx context.Context) bool { return errors.Is(ctx.Err(), context.Canceled) }
 
-// exitedOnItsOwn reports an AgentFlow command in err that exited by itself
-// (#917 R1, ruling R16). On Unix the runner kills a cancelled command's
-// process group with SIGKILL, and a killed command reports exit -1
-// (agentflow/runner_unix.go, runner.go), so an exit of 0 or more is the
-// command's own, whenever an interrupt landed. On Windows the cancel is
-// TerminateProcess, whose exit 1 reads "exited 1", golem's wording there
-// before #917.
+// exitedOnItsOwn reports an AgentFlow command error in err that carries an
+// exit of 0 or more (#917 R1, ruling R16). On Unix the runner kills a
+// cancelled command's process group with SIGKILL, and a killed command
+// reports exit -1 (agentflow/runner_unix.go, runner.go), so such an exit is
+// the command's own, whenever an interrupt landed. A failure that carries no
+// exit, such as finish-run's FinishRunError, cannot show that and reads
+// "interrupted" after one. On Windows the cancel is TerminateProcess, whose
+// exit 1 reads "exited 1", golem's wording there before #917.
 func exitedOnItsOwn(err error) bool {
 	ce := (*agentflow.CommandError)(nil)
 	return errors.As(err, &ce) && ce != nil && ce.Exit >= 0
@@ -86,8 +87,8 @@ func exitedOnItsOwn(err error) bool {
 
 // interruptedCause reports whether "interrupted" is a failure's cause: the
 // writer's context was cancelled (interrupted, never a deadline) and the
-// failure is not an AgentFlow command that exited by itself. The exit code is
-// the evidence, so an interrupt that lands after a command failed on its own,
+// failure is not an AgentFlow command error carrying its own exit. The exit
+// code is the evidence, so an interrupt that lands after such a failure,
 // during the block recording, the wait for parallel siblings or the lines
 // printed before the failure, keeps the command's exit (#917 R1, R16).
 func interruptedCause(err error, interrupted bool) bool {
