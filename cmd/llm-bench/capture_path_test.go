@@ -39,13 +39,19 @@ func markerDB(t *testing.T, path, v string) {
 func readMarker(t *testing.T, db *sql.DB) string {
 	t.Helper()
 	db.SetMaxIdleConns(0)
-	var got string
-	for range 2 {
+	var first string
+	for i := range 2 {
+		var got string
 		if err := db.QueryRow(`SELECT v FROM marker`).Scan(&got); err != nil {
 			t.Fatalf("read marker: %v", err)
 		}
+		if i == 0 {
+			first = got
+		} else if got != first {
+			t.Fatalf("second read = %q, first read = %q", got, first)
+		}
 	}
-	return got
+	return first
 }
 
 // captureCwd moves into a fresh folder and returns its physical path.
@@ -154,11 +160,13 @@ func TestOpenCaptureDBErrors(t *testing.T) {
 		}
 	})
 	t.Run("NUL", func(t *testing.T) {
-		captureCwd(t)
+		cwd := captureCwd(t)
+		before := sqlitetest.Tree(t, cwd)
 		_, _, err := openCaptureDB(ctx, "a\x00b")
 		if got := sqlitedsn.Reason(err); got != "the input has a NUL" {
 			t.Fatalf("Reason(%v) = %q", err, got)
 		}
+		sqlitetest.AssertTree(t, cwd, before)
 	})
 }
 
@@ -201,17 +209,35 @@ func TestOpenCaptureDBSettings(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	db.SetMaxIdleConns(0)
-	for range 2 {
+	for i := range 2 {
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
 		for pragma, want := range map[string]int{"query_only": 1, "busy_timeout": 0} {
 			var got int
-			if err := db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
-				t.Errorf("PRAGMA %s = %d, %v; want %d", pragma, got, err, want)
+			if err := conn.QueryRowContext(context.Background(), "PRAGMA "+pragma).Scan(&got); err != nil || got != want {
+				t.Errorf("connection %d: PRAGMA %s = %d, %v; want %d", i, pragma, got, err, want)
 			}
 		}
+		if _, err := conn.ExecContext(context.Background(), `DELETE FROM marker`); err == nil {
+			t.Errorf("connection %d: DELETE succeeded on a read-only capture handle", i)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := db.Exec(`DELETE FROM marker`); err == nil {
-		t.Error("DELETE succeeded on a read-only capture handle")
+}
+
+func TestRunCaptureRefusesEmptyPath(t *testing.T) {
+	cwd := captureCwd(t)
+	for _, p := range []string{"", "  \t"} {
+		_, err := runCapture(context.Background(), captureOptions{DBPath: p, OutputDir: filepath.Join(cwd, "out")})
+		if err == nil || err.Error() != "capture db path is required" {
+			t.Errorf("runCapture(%q) err = %v", p, err)
+		}
 	}
+	sqlitetest.AssertTree(t, cwd, map[string]string{})
 }
 
 func TestRunCaptureReadsTheFileItChecks(t *testing.T) {
