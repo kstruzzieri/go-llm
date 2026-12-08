@@ -636,23 +636,24 @@ func (w *cancelOnPreserved) Write(p []byte) (int, error) {
 	return w.Buffer.Write(p)
 }
 
-// TestLateInterruptKeepsExit: an AgentFlow command that exited by itself
-// keeps its exit on every writer when an interrupt lands afterwards, during
-// the block recording, the parallel siblings' wait or the preserved-worktree
-// lines; a deadline is never an interrupt (#917 R1, ruling R16). Error() is
+// TestLateInterruptKeepsExit: an AgentFlow command error that carries its
+// own exit keeps that exit on every writer when an interrupt lands
+// afterwards, during the block recording, the parallel siblings' wait or the
+// preserved-worktree lines; a failure with no such exit reads "interrupted"
+// then; a deadline is never an interrupt (#917 R1, ruling R16). Error() is
 // unchanged. A command the interrupt killed reads "interrupted"
 // (TestProbeSentenceInterrupted, TestAgentflowKilledByInterrupt).
 func TestLateInterruptKeepsExit(t *testing.T) {
-	t.Run("gate exit then interrupt during the block", func(t *testing.T) {
+	t.Run("gate failure then interrupt during the block", func(t *testing.T) {
 		for _, settle := range []struct {
 			name, errHead string
-			run           func(ctx context.Context, af afClient) error
+			run           func(t *testing.T, ctx context.Context, af afClient) error
 		}{
-			{"task attempt", `step P1 attempt A-P1: gate "go test" failed: `, func(ctx context.Context, af afClient) error {
+			{"task attempt", `step P1 attempt A-P1: gate "go test" failed: `, func(_ *testing.T, ctx context.Context, af afClient) error {
 				d := &driver{af: af, plan: stopTestPlan(), runStep: func(context.Context, agentflow.Step, string, string) error { return nil }}
 				return d.runOneStep(ctx, "P1")
 			}},
-			{"resume settlement", `step P1 attempt A1: gate "unit-tests" failed: `, func(ctx context.Context, af afClient) error {
+			{"resume settlement", `step P1 attempt A1: gate "unit-tests" failed: `, func(t *testing.T, ctx context.Context, af afClient) error {
 				state := recoveryAttemptState("validation_missing", []agentflow.ResumabilityGate{
 					{Kind: "command", Label: "go test ./...", Status: "missing"},
 					{Kind: "command", Label: "go vet ./...", Status: "missing"},
@@ -664,38 +665,52 @@ func TestLateInterruptKeepsExit(t *testing.T) {
 				return err
 			}},
 		} {
-			for _, block := range []struct {
+			for _, cause := range []struct {
 				name           string
 				err            error
 				errText, words string
 			}{
-				{"recorded", nil, "attempt recorded as blocked", "the attempt was recorded as blocked"},
-				{"unconfirmed", &agentflow.CommandError{Cmd: "block-step", Exit: 2},
-					"record blocked attempt: agentflow block-step: exit 2", "golem could not confirm the attempt was recorded as blocked; agentflow block-step exited 2"},
+				// An exit the gate reached by itself is kept (R1).
+				{"exit 7", &agentflow.CommandError{Cmd: "run", Exit: 7}, "agentflow run: exit 7", "agentflow run exited 7"},
+				// A failure that carries no exit of its own reads
+				// "interrupted" (R16): one that is not a command, and a
+				// child a deadline killed (-1).
+				{"non-command failure", errors.New("gate runner broke"), "gate runner broke", "interrupted"},
+				{"killed child", &agentflow.CommandError{Cmd: "run", Exit: -1}, "agentflow run: exit -1", "interrupted"},
 			} {
-				t.Run(settle.name+"/"+block.name, func(t *testing.T) {
-					ctx, cancel := context.WithCancel(context.Background())
-					defer cancel()
-					fails := map[string]error{"gate": &agentflow.CommandError{Cmd: "run", Exit: 7}}
-					if block.err != nil {
-						fails["block-step"] = block.err
-					}
-					af := cancelOnBlock{&fakeAF{failAt: fails}, cancel}
-					err := settle.run(ctx, af)
-					if !errors.Is(ctx.Err(), context.Canceled) || len(af.blocks) != 1 {
-						t.Fatalf("fixture: ctx = %v, blocks = %d; want the interrupt during the one block", ctx.Err(), len(af.blocks))
-					}
-					if want := settle.errHead + "agentflow run: exit 7; " + block.errText; err == nil || err.Error() != want {
-						t.Fatalf("Error() = %v\nwant %s", err, want)
-					}
-					var task, resume bytes.Buffer
-					reportAgentflowTaskError(ctx, &task, err)
-					reportAgentflowResumeError(ctx, &resume, err)
-					words := "agentflow run exited 7; " + block.words + "\n"
-					if task.String() != "agentflow task failed: "+words || resume.String() != "agentflow resume failed: "+words {
-						t.Errorf("lines = %q, %q; want the gate's exit", task.String(), resume.String())
-					}
-				})
+				for _, block := range []struct {
+					name           string
+					err            error
+					errText, words string
+				}{
+					{"recorded", nil, "attempt recorded as blocked", "the attempt was recorded as blocked"},
+					{"unconfirmed", &agentflow.CommandError{Cmd: "block-step", Exit: 2},
+						"record blocked attempt: agentflow block-step: exit 2", "golem could not confirm the attempt was recorded as blocked; agentflow block-step exited 2"},
+				} {
+					t.Run(settle.name+"/"+cause.name+"/"+block.name, func(t *testing.T) {
+						ctx, cancel := context.WithCancel(context.Background())
+						defer cancel()
+						fails := map[string]error{"gate": cause.err}
+						if block.err != nil {
+							fails["block-step"] = block.err
+						}
+						af := cancelOnBlock{&fakeAF{failAt: fails}, cancel}
+						err := settle.run(t, ctx, af)
+						if !errors.Is(ctx.Err(), context.Canceled) || len(af.blocks) != 1 {
+							t.Fatalf("fixture: ctx = %v, blocks = %d; want the interrupt during the one block", ctx.Err(), len(af.blocks))
+						}
+						if want := settle.errHead + cause.errText + "; " + block.errText; err == nil || err.Error() != want {
+							t.Fatalf("Error() = %v\nwant %s", err, want)
+						}
+						var task, resume bytes.Buffer
+						reportAgentflowTaskError(ctx, &task, err)
+						reportAgentflowResumeError(ctx, &resume, err)
+						words := cause.words + "; " + block.words + "\n"
+						if task.String() != "agentflow task failed: "+words || resume.String() != "agentflow resume failed: "+words {
+							t.Errorf("lines = %q, %q\nwant the main fact %q", task.String(), resume.String(), cause.words)
+						}
+					})
+				}
 			}
 		}
 	})
