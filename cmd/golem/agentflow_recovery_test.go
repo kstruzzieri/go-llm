@@ -493,11 +493,11 @@ func TestValidateAutomaticRecoveryActionRequiresExplicitNonBreakGlass(t *testing
 			projection := &agentflow.ResumabilityProjection{RecoveryActions: []agentflow.ResumabilityRecoveryAction{{
 				Action: action, Allowed: true, Automatic: true,
 			}}}
-			if err := validateAutomaticRecoveryAction(projection, action); err == nil {
+			if err := validateAutomaticRecoveryAction(agentflow.NextActionState{Resumability: projection}, action); err == nil {
 				t.Fatal("missing break_glass unexpectedly authorized recovery")
 			}
 			projection.RecoveryActions[0].BreakGlass = &explicitFalse
-			if err := validateAutomaticRecoveryAction(projection, action); err != nil {
+			if err := validateAutomaticRecoveryAction(agentflow.NextActionState{Resumability: projection}, action); err != nil {
 				t.Fatalf("explicit non-break-glass action rejected: %v", err)
 			}
 		})
@@ -3087,7 +3087,7 @@ func TestStatusNamesOperatorAmendmentDecision(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 3 {
 		t.Fatalf("err = %v, want exit 3\n%s", err, out.String())
 	}
-	want := "\nresume: blocked: " + operatorAmendFacts + "\n"
+	want := "\nresume: blocked: " + operatorAmendManualFacts + "\n"
 	if !strings.Contains(out.String(), want) {
 		t.Fatalf("status:\n%s\nwant line %q", out.String(), want)
 	}

@@ -299,7 +299,7 @@ func validateRecoveryProjection(state agentflow.NextActionState) error {
 			if projection.Step == nil || *projection.Step.Completed || !isEligibleUnclaimedStepState(projection.Step.State) {
 				return statusRefusal("agentflow step_unclaimed projection has ineligible step state")
 			}
-			if err := validateAutomaticRecoveryAction(projection, "claim"); err != nil {
+			if err := validateAutomaticRecoveryAction(state, "claim"); err != nil {
 				return err
 			}
 		case "step_amendment_needed":
@@ -308,7 +308,7 @@ func validateRecoveryProjection(state agentflow.NextActionState) error {
 			if projection.Step == nil || !*projection.Step.Completed {
 				return statusRefusal("agentflow step_amendment_needed projection has no completed step")
 			}
-			if err := validateAutomaticRecoveryAction(projection, "amend"); err != nil {
+			if err := validateAutomaticRecoveryAction(state, "amend"); err != nil {
 				return err
 			}
 		case "run_unverified", "drift_failing", "proof_missing", "proof_stale", "proof_failing", "complete":
@@ -389,9 +389,9 @@ func validateRecoveryProjection(state agentflow.NextActionState) error {
 		// The attempt can never complete; block-step is the close AgentFlow
 		// allows this caller (agentflow#70). Golem never reclaims: AgentFlow
 		// offers that only for an expired enforced lease, refused above.
-		return validateAutomaticRecoveryAction(projection, "block")
+		return validateAutomaticRecoveryAction(state, "block")
 	}
-	return validateAutomaticRecoveryAction(projection, "continue")
+	return validateAutomaticRecoveryAction(state, "continue")
 }
 
 // refuseCompletedStepAttempt refuses an open attempt on a step AgentFlow
@@ -443,7 +443,8 @@ func refuseReviewAmendmentReplacement(root string, state agentflow.NextActionSta
 	}, "step %s has an unfinished review amendment; resume would replace it with the step's own goal and drop the review findings, so it changes nothing; block the attempt if it is still open, then address the findings in a new -review-manifest round over the same plan", step)
 }
 
-func validateAutomaticRecoveryAction(projection *agentflow.ResumabilityProjection, action string) error {
+func validateAutomaticRecoveryAction(state agentflow.NextActionState, action string) error {
+	projection := state.Resumability
 	var matched *agentflow.ResumabilityRecoveryAction
 	for i := range projection.RecoveryActions {
 		if projection.RecoveryActions[i].Action != action {
@@ -458,9 +459,13 @@ func validateAutomaticRecoveryAction(projection *agentflow.ResumabilityProjectio
 	// or when a stopped attempt's edit was never verified (agentflow#73, #103).
 	// That is a decision to surface, not a fault in the projection.
 	if action == "amend" && matched != nil && matched.Allowed && !matched.Automatic && matched.BreakGlass != nil && !*matched.BreakGlass {
+		amend := "to replace the attempt, run agentflow amend-step on the step from this workspace, record the edit in the new attempt, then resume"
+		if advises(state, "amend-step") {
+			amend = "to replace the attempt, run the amend-step AgentFlow advises with your AgentFlow executable from this workspace (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume"
+		}
 		return newIndexRefusal([]string{
 			"an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended",
-			"to replace the attempt, run the amend-step it advises (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume",
+			amend,
 		}, "an operator must decide whether to amend step %s: AgentFlow does not allow it unattended; to replace the attempt, run its advised amend-step, record the edit in the new attempt, then resume", projection.Step.ID)
 	}
 	if matched == nil || !matched.Allowed || !matched.Automatic || matched.BreakGlass == nil || *matched.BreakGlass {
@@ -756,10 +761,37 @@ func unrecordedFilesAdvice(diagnostics []string) string {
 	return files + ". To keep the files as they are, run the record-file-change command -agentflow-status shows for each one, then resume. To discard them, block the open attempt with agentflow block-step, then restore them, then resume; restoring first would settle the attempt on its gates without running the model"
 }
 
+// advises reports next-action advising the AgentFlow subcommand cmd: only then
+// do its command and args fields hold that command (#917 R6, F2).
+func advises(state agentflow.NextActionState, cmd string) bool {
+	return len(state.Args) > 0 && state.Args[0] == cmd
+}
+
+// attemptIDFields names the -json fields that hold the step and attempt ids
+// to block, each only when the state golem holds has it (#917 F2): "" when
+// neither is there.
+func attemptIDFields(state agentflow.NextActionState) string {
+	var step, attempt bool
+	if p := state.Resumability; p != nil {
+		step = p.Step != nil && strings.TrimSpace(p.Step.ID) != ""
+		attempt = p.Attempt != nil && strings.TrimSpace(p.Attempt.ID) != ""
+	}
+	switch {
+	case step && attempt:
+		return " (step and attempt: resumability.step.id and resumability.attempt.id in golem -agentflow-status -json)"
+	case step:
+		return " (step: resumability.step.id in golem -agentflow-status -json)"
+	case attempt:
+		return " (attempt: resumability.attempt.id in golem -agentflow-status -json)"
+	}
+	return ""
+}
+
 // unrecordedFilesFacts is unrecordedFilesAdvice in golem's words (#917): the
 // count of files next-action reports unrecorded, never their paths, then both
 // ways past in the same order. Only an advisory that is record-file-change
-// points at the exact command, which -json shows with its paths.
+// points at the exact command, which -json shows with its paths, and only ids
+// the state holds are pointed to.
 func unrecordedFilesFacts(state agentflow.NextActionState) []string {
 	files := 0
 	for _, diagnostic := range state.Diagnostics {
@@ -770,9 +802,9 @@ func unrecordedFilesFacts(state agentflow.NextActionState) []string {
 	facts := []string{
 		fmt.Sprintf("unrecorded files: %d", files),
 		"to keep the files as they are, record each one with agentflow record-file-change, then resume",
-		"to discard them, block the open attempt with agentflow block-step (step and attempt: resumability.step.id and resumability.attempt.id in golem -agentflow-status -json), then restore them, then resume; restoring first would settle the attempt on its gates without running the model",
+		"to discard them, block the open attempt with agentflow block-step" + attemptIDFields(state) + ", then restore them, then resume; restoring first would settle the attempt on its gates without running the model",
 	}
-	if len(state.Args) > 0 && state.Args[0] == "record-file-change" {
+	if advises(state, "record-file-change") {
 		facts = append(facts, "the exact record command is in golem -agentflow-status -json, fields command and args; run it from this workspace or with the same -root")
 	}
 	return facts

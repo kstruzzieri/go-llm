@@ -21,13 +21,21 @@ import (
 const (
 	unrecordedKeepText    = "to keep the files as they are, record each one with agentflow record-file-change, then resume"
 	unrecordedDiscardText = "to discard them, block the open attempt with agentflow block-step (step and attempt: resumability.step.id and resumability.attempt.id in golem -agentflow-status -json), then restore them, then resume; restoring first would settle the attempt on its gates without running the model"
-	unrecordedRecordText  = "the exact record command is in golem -agentflow-status -json, fields command and args; run it from this workspace or with the same -root"
-	timeoutRepairText     = "preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run; do not delete individual receipts"
-	historyRepairText     = "run -agentflow-status to see whether -agentflow-resume can continue it, or move .agent/ aside to start over"
-	incompatibleRepair    = "finish that run, or build its proof, with the AgentFlow version that wrote it, then move .agent/ aside before starting an AgentFlow 1.x run"
-	stepWorkRepairText    = "no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it"
-	operatorAmendFacts    = "an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended; to replace the attempt, run the amend-step it advises (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume"
-	reviewAmendmentFacts  = "the step (resumability.step.id in golem -agentflow-status -json) has an unfinished review amendment; resume would replace it with the step's own goal and drop the review findings, so it changes nothing; block the attempt if it is still open, then address the findings in a new -review-manifest round over the same plan"
+	// The discard way past with only the ids the state holds (#917 F2).
+	unrecordedDiscardStepText = "to discard them, block the open attempt with agentflow block-step (step: resumability.step.id in golem -agentflow-status -json), then restore them, then resume; restoring first would settle the attempt on its gates without running the model"
+	unrecordedDiscardNoIDText = "to discard them, block the open attempt with agentflow block-step, then restore them, then resume; restoring first would settle the attempt on its gates without running the model"
+	unrecordedRecordText      = "the exact record command is in golem -agentflow-status -json, fields command and args; run it from this workspace or with the same -root"
+	timeoutRepairText         = "preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run; do not delete individual receipts"
+	historyRepairText         = "run -agentflow-status to see whether -agentflow-resume can continue it, or move .agent/ aside to start over"
+	incompatibleRepair        = "finish that run, or build its proof, with the AgentFlow version that wrote it, then move .agent/ aside before starting an AgentFlow 1.x run"
+	stepWorkRepairText        = "no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it"
+	operatorAmendLead         = "an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended"
+	// operatorAmendFacts is the refusal when next-action advises amend-step,
+	// as AgentFlow does; operatorAmendManualFacts names no JSON field, for an
+	// advisory that is absent or another command (#917 F2).
+	operatorAmendFacts       = operatorAmendLead + "; to replace the attempt, run the amend-step AgentFlow advises with your AgentFlow executable from this workspace (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume"
+	operatorAmendManualFacts = operatorAmendLead + "; to replace the attempt, run agentflow amend-step on the step from this workspace, record the edit in the new attempt, then resume"
+	reviewAmendmentFacts     = "the step (resumability.step.id in golem -agentflow-status -json) has an unfinished review amendment; resume would replace it with the step's own goal and drop the review findings, so it changes nothing; block the attempt if it is still open, then address the findings in a new -review-manifest round over the same plan"
 )
 
 // projectionLine is the fail-closed report's counts line.
@@ -79,26 +87,47 @@ func withHostileFreeText(payload map[string]any, args []any, diagnostics []any) 
 	payload["args"], payload["diagnostics"], payload["recorded_blockers"] = args, diagnostics, hostileBlocker()
 }
 
+// withHostileProjection puts the marker in every free-text field of f's
+// projection: the step and attempt identity and states, the lease, the agent,
+// the contract digests, one gate, the recovery actions and one diagnostic.
+func withHostileProjection(f *resumeFixture) {
+	f.payload["step_id"] = hostileText
+	projection := f.projection()
+	projection["agent_id"] = hostileText
+	contract := projection["contract"].(map[string]any)
+	contract["plan_sha256"], contract["execution_contract_sha256"] = hostileText, hostileText
+	step := projection["step"].(map[string]any)
+	step["id"], step["state"] = hostileText, hostileText
+	attempt := projection["attempt"].(map[string]any)
+	attempt["id"], attempt["owner"], attempt["state"] = hostileText, hostileText, hostileText
+	lease := projection["lease"].(map[string]any)
+	lease["policy"], lease["state"], lease["expires_at"] = hostileText, hostileText, hostileText
+	projection["gates"] = []any{map[string]any{"kind": hostileText, "label": hostileText, "status": hostileText}}
+	projection["recovery_actions"] = []any{map[string]any{"action": hostileText, "allowed": true, "automatic": true, "break_glass": false, "reason": hostileText}}
+	projection["diagnostics"] = []any{map[string]any{"code": hostileText, "message": hostileText, "artifact": hostileText}}
+}
+
 // TestFailClosedRoutes: a fail-closed status report is built from golem's
 // words and counts, never a field AgentFlow wrote (#917 F49, F53); JSON mode
 // still relays AgentFlow's exact bytes.
 func TestFailClosedRoutes(t *testing.T) {
 	missingDiagnostics := []any{"unrecorded: " + hostileText, "unrecorded: src/b.txt", "lease: " + hostileText}
-	missingReceipts := func(args []any) func(t *testing.T) (string, []byte) {
+	// missingReceipts holds the marker in every free-text field it carries
+	// (#917 M55); edit, when set, then changes the projection.
+	missingReceipts := func(args []any, edit func(f *resumeFixture)) func(t *testing.T) (string, []byte) {
 		return func(t *testing.T) (string, []byte) {
 			f := newResumeFixture(t)
 			_ = f.attemptState(t, "file_receipts_missing", nil)
 			withHostileFreeText(f.payload, args, missingDiagnostics)
-			f.payload["recorded_blockers"] = []any{}
-			f.payload["step_id"] = hostileText
-			f.projection()["step"].(map[string]any)["id"] = hostileText
-			attempt := f.projection()["attempt"].(map[string]any)
-			attempt["id"], attempt["owner"] = hostileText, hostileText
+			withHostileProjection(&f)
+			if edit != nil {
+				edit(&f)
+			}
 			return f.root, mustJSON(t, f.payload)
 		}
 	}
-	missingHead := "state: file_receipts_missing\nblocking: true\n" + projectionLine(1, 1, 0, 3, 0) +
-		"resume: blocked by missing file receipts\nunrecorded files: 2\n" + unrecordedKeepText + "\n" + unrecordedDiscardText + "\n"
+	missingWays := "resume: blocked by missing file receipts\nunrecorded files: 2\n" + unrecordedKeepText + "\n"
+	missingHead := "state: file_receipts_missing\nblocking: true\n" + projectionLine(1, 1, 1, 4, 1) + missingWays + unrecordedDiscardText + "\n"
 	for _, tt := range []struct {
 		name  string
 		setup func(t *testing.T) (root string, payload []byte)
@@ -123,20 +152,28 @@ func TestFailClosedRoutes(t *testing.T) {
 			f := newResumeFixture(t)
 			_ = f.attemptState(t, "validation_missing", nil)
 			withHostileFreeText(f.payload, []any{"record-file-change", hostileText}, []any{"unrecorded: " + hostileText})
-			f.payload["state"], f.payload["step_id"] = hostileText, hostileText
-			f.projection()["step"].(map[string]any)["id"] = hostileText
-			attempt := f.projection()["attempt"].(map[string]any)
-			attempt["id"], attempt["owner"] = hostileText, hostileText
-			f.projection()["lease"].(map[string]any)["state"] = hostileText
-			f.projection()["gates"] = []any{map[string]any{"kind": hostileText, "label": hostileText, "status": hostileText}}
-			f.projection()["diagnostics"] = []any{map[string]any{"code": hostileText, "message": hostileText, "artifact": hostileText}}
+			withHostileProjection(&f)
+			f.payload["state"] = hostileText
 			return f.root, mustJSON(t, f.payload)
 		}, want: "state: an unrecognized state\nblocking: true\n" + projectionLine(1, 1, 1, 2, 1) +
 			"resume: unknown Agentflow state; update Golem before recovery\n"},
-		{name: "missing receipts with a record advisory", setup: missingReceipts([]any{"record-file-change", "--step", hostileText}),
+		{name: "missing receipts with a record advisory", setup: missingReceipts([]any{"record-file-change", "--step", hostileText}, nil),
 			want: missingHead + unrecordedRecordText + "\n"},
-		{name: "missing receipts without args", setup: missingReceipts([]any{}), want: missingHead},
-		{name: "missing receipts with record-file-change later", setup: missingReceipts([]any{"block-step", "record-file-change"}), want: missingHead},
+		{name: "missing receipts without args", setup: missingReceipts([]any{}, nil), want: missingHead},
+		{name: "missing receipts with record-file-change later", setup: missingReceipts([]any{"block-step", "record-file-change"}, nil), want: missingHead},
+		// The discard way past points only to the ids the state holds (#917 F2).
+		{name: "missing receipts without an attempt", setup: missingReceipts([]any{}, func(f *resumeFixture) {
+			f.projection()["attempt"] = nil
+		}), want: "state: file_receipts_missing\nblocking: true\n" + projectionLine(1, 0, 1, 4, 1) + missingWays + unrecordedDiscardStepText + "\n"},
+		{name: "missing receipts with blank ids", setup: missingReceipts([]any{}, func(f *resumeFixture) {
+			f.projection()["step"].(map[string]any)["id"] = " "
+			f.projection()["attempt"].(map[string]any)["id"] = ""
+		}), want: "state: file_receipts_missing\nblocking: true\n" + projectionLine(1, 1, 1, 4, 1) + missingWays + unrecordedDiscardNoIDText + "\n"},
+		{name: "missing receipts without a resumability object", setup: func(t *testing.T) (string, []byte) {
+			payload := map[string]any{"state": "file_receipts_missing", "blocking": true, "step_id": hostileText, "resumability": nil}
+			withHostileFreeText(payload, []any{"record-file-change", hostileText}, missingDiagnostics)
+			return t.TempDir(), mustJSON(t, payload)
+		}, want: "state: file_receipts_missing\nblocking: true\n" + projectionLine(1, 0, 0, 3, 1) + missingWays + unrecordedDiscardNoIDText + "\n" + unrecordedRecordText + "\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root, payload := tt.setup(t)
@@ -517,10 +554,15 @@ func TestAgentflowRepairsKept(t *testing.T) {
 		f.payload["step_id"] = hostileText
 		f.projection()["step"].(map[string]any)["id"] = hostileText
 	}
-	operatorState := func(t *testing.T, f *resumeFixture) {
-		_ = amendmentNeededState(t, f)
-		hostileStep(f)
-		f.projection()["recovery_actions"].([]any)[1].(map[string]any)["automatic"] = false
+	operatorState := func(args ...any) func(t *testing.T, f *resumeFixture) {
+		return func(t *testing.T, f *resumeFixture) {
+			_ = amendmentNeededState(t, f)
+			hostileStep(f)
+			f.projection()["recovery_actions"].([]any)[1].(map[string]any)["automatic"] = false
+			if len(args) > 0 {
+				f.payload["command"], f.payload["args"] = "agentflow "+hostileText, args
+			}
+		}
 	}
 	operatorErr := "an operator must decide whether to amend step " + hostileText + ": AgentFlow does not allow it unattended; to replace the attempt, run its advised amend-step, record the edit in the new attempt, then resume"
 	reviewState := func(t *testing.T, f *resumeFixture) {
@@ -535,7 +577,10 @@ func TestAgentflowRepairsKept(t *testing.T) {
 		wantErr string
 		want    string
 	}{
-		{"operator decision", operatorState, operatorErr, operatorAmendFacts},
+		{"operator decision without an advisory", operatorState(), operatorErr, operatorAmendManualFacts},
+		{"operator decision advising amend-step", operatorState("amend-step", hostileText, "--reason", hostileText), operatorErr, operatorAmendFacts},
+		{"operator decision advising another command", operatorState("claim-step", hostileText), operatorErr, operatorAmendManualFacts},
+		{"operator decision advising amend-step later", operatorState("block-step", "amend-step"), operatorErr, operatorAmendManualFacts},
 		{"review amendment", reviewState, reviewErr, reviewAmendmentFacts},
 	} {
 		t.Run(tt.name+"/status", func(t *testing.T) {
@@ -818,6 +863,8 @@ func TestResumeErrorsWithUnrecordedFiles(t *testing.T) {
 	diagnostics := []string{"unrecorded: " + hostileText, "unrecorded: src/b.txt", "lease: " + hostileText}
 	args := []string{"record-file-change", "--step", hostileText}
 	ways := "unrecorded files: 2; " + unrecordedKeepText + "; " + unrecordedDiscardText + "; " + unrecordedRecordText
+	// A projected state with no resumability object has no ids to point to.
+	waysNoIDs := "unrecorded files: 2; " + unrecordedKeepText + "; " + unrecordedDiscardNoIDText + "; " + unrecordedRecordText
 	listed := " (" + strings.Join(diagnostics, "; ") + "). "
 	t.Run("entry", func(t *testing.T) {
 		f := newResumeFixture(t)
@@ -857,7 +904,7 @@ func TestResumeErrorsWithUnrecordedFiles(t *testing.T) {
 			t.Fatalf("err = %v\nwant %s", err, want)
 		}
 		line := resumeLine(err)
-		if want := "agentflow resume failed: the attempt ended without recording its changed files, so no gate ran and the attempt stays open; " + ways + "\n"; line != want {
+		if want := "agentflow resume failed: the attempt ended without recording its changed files, so no gate ran and the attempt stays open; " + waysNoIDs + "\n"; line != want {
 			t.Fatalf("resume line = %q\nwant %q", line, want)
 		}
 		assertNoHostile(t, line)

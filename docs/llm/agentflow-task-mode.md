@@ -649,8 +649,14 @@ in a completed step's scope that no receipt covers the same way. Status exits
 `3` and resume refuses before any change:
 
 ```text
-resume: blocked: an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended; to replace the attempt, run the amend-step it advises (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume
+resume: blocked: an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended; to replace the attempt, run the amend-step AgentFlow advises with your AgentFlow executable from this workspace (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume
 ```
+
+Golem points to `command` and `args` only when they hold an `amend-step`.
+Otherwise the line says to run `agentflow amend-step` on the step from this
+workspace. Likewise, the missing-receipts advice names
+`resumability.step.id` and `resumability.attempt.id` only when the state holds
+them.
 
 To keep the edit, run the `amend-step` command that
 `golem -agentflow-status -json` shows in its `command` and `args` fields, then
