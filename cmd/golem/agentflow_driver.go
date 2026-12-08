@@ -1316,8 +1316,8 @@ func reportAgentflowRecovery(ctx context.Context, out io.Writer, client *agentfl
 	}
 	if st, err := client.NextAction(ctx); err == nil {
 		_, _ = fmt.Fprintln(out, "agentflow next-action: "+agentflowStateText(st.State))
-		if st.Command != "" || len(st.Args) > 0 {
-			_, _ = fmt.Fprintln(out, "agentflow advisory (display only): the command is in golem -agentflow-status -json, fields command and args")
+		if fields := advisoryFields(st); fields != "" {
+			_, _ = fmt.Fprintln(out, "agentflow advisory (display only): the command is in golem -agentflow-status -json, "+fields)
 		}
 		for i := range st.Diagnostics {
 			_, _ = fmt.Fprintf(out, "  agentflow reported a diagnostic (%d of %d)\n", i+1, len(st.Diagnostics))

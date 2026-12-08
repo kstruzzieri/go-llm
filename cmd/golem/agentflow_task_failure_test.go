@@ -759,7 +759,7 @@ func (r *followUpRunner) Run(_ context.Context, args []string, _ []byte) ([]byte
 func TestRecoveryFollowUp(t *testing.T) {
 	const (
 		pointer  = "agentflow status is available with golem -agentflow-status\n"
-		advisory = "agentflow advisory (display only): the command is in golem -agentflow-status -json, fields command and args\n"
+		advisory = "agentflow advisory (display only): the command is in golem -agentflow-status -json, "
 	)
 	state := func(s agentflow.NextActionState) string {
 		b, err := json.Marshal(s)
@@ -781,10 +781,13 @@ func TestRecoveryFollowUp(t *testing.T) {
 			want: "agentflow next-action: validation_missing\n" + pointer},
 		{name: "unrecognized state", runner: followUpRunner{nextAction: state(agentflow.NextActionState{State: hostileText}), status: hostileText},
 			want: "agentflow next-action: an unrecognized state\n" + pointer},
+		// The advisory line names only the fields AgentFlow set (#917 R2).
 		{name: "advisory command", runner: followUpRunner{nextAction: state(agentflow.NextActionState{State: "validation_missing", Command: hostileText, Args: []string{hostileText}}), statusExit: 1},
-			want: "agentflow next-action: validation_missing\n" + advisory},
+			want: "agentflow next-action: validation_missing\n" + advisory + "fields command and args\n"},
 		{name: "advisory args only", runner: followUpRunner{nextAction: state(agentflow.NextActionState{State: "validation_missing", Args: []string{hostileText}}), statusExit: 1},
-			want: "agentflow next-action: validation_missing\n" + advisory},
+			want: "agentflow next-action: validation_missing\n" + advisory + "field args\n"},
+		{name: "advisory command only", runner: followUpRunner{nextAction: state(agentflow.NextActionState{State: "validation_missing", Command: hostileText}), statusExit: 1},
+			want: "agentflow next-action: validation_missing\n" + advisory + "field command\n"},
 		{name: "one diagnostic", runner: followUpRunner{nextAction: state(agentflow.NextActionState{State: "drift_failing", Diagnostics: []string{hostileText}}), statusExit: 1},
 			want: "agentflow next-action: drift_failing\n  agentflow reported a diagnostic (1 of 1)\n"},
 		{name: "two diagnostics", runner: followUpRunner{nextAction: state(agentflow.NextActionState{State: "drift_failing", Diagnostics: []string{hostileText, "\n" + hostileText}}), statusExit: 1},

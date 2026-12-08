@@ -525,7 +525,7 @@ unrecorded and both ways out. The step, the attempt and the files are in
 (exit `3`).
 
 To keep the files as they are, run the `record-file-change` command that
-`golem -agentflow-status -json` shows in its `command` and `args` fields for
+`golem -agentflow-status -json` shows in its `command` or `args` field for
 each one, then resume. Resume runs the attempt's gates and finishes it
 without running the model.
 
@@ -652,14 +652,15 @@ in a completed step's scope that no receipt covers the same way. Status exits
 resume: blocked: an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended; to replace the attempt, run the amend-step AgentFlow advises with your AgentFlow executable from this workspace (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume
 ```
 
-Golem points to `command` and `args` only when they hold an `amend-step`.
+Golem points to these fields only when `args` holds an `amend-step`, and
+names only the fields AgentFlow set: `field args` when `command` is empty.
 Otherwise the line says to run `agentflow amend-step` on the step from this
 workspace. Likewise, the missing-receipts advice names
 `resumability.step.id` and `resumability.attempt.id` only when the state holds
 them.
 
 To keep the edit, run the `amend-step` command that
-`golem -agentflow-status -json` shows in its `command` and `args` fields, then
+`golem -agentflow-status -json` shows in its `command` or `args` field, then
 the `record-file-change` command it shows next. `amend-step` names `--agent
 golem`, which resume needs as the attempt's owner. `-agentflow-resume` then runs
 the attempt's missing gates and finishes it without running the model. To drop
@@ -973,6 +974,6 @@ Still deferred:
 Golem reads `next-action`'s state to choose a resume disposition and, before
 `finish-run`, to confirm no step work remains. Its suggested command is
 advisory only: on a failed run Golem prints the state, says that a suggested
-command is in `golem -agentflow-status -json` (fields `command` and `args`),
-counts AgentFlow's diagnostics, and never executes the command. Proof state stays entirely
+command is in `golem -agentflow-status -json`, names the fields that hold it
+(`command`, `args` or both, whichever AgentFlow set), counts AgentFlow's diagnostics, and never executes the command. Proof state stays entirely
 adapter-driven, through the same typed calls the driver made on the way in.

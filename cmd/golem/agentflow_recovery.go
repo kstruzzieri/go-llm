@@ -464,7 +464,7 @@ func validateAutomaticRecoveryAction(state agentflow.NextActionState, action str
 	if action == "amend" && matched != nil && matched.Allowed && !matched.Automatic && matched.BreakGlass != nil && !*matched.BreakGlass {
 		amend := "to replace the attempt, run agentflow amend-step on the step from this workspace, record the edit in the new attempt, then resume"
 		if advises(state, "amend-step") {
-			amend = "to replace the attempt, run the amend-step AgentFlow advises with your AgentFlow executable from this workspace (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume"
+			amend = "to replace the attempt, run the amend-step AgentFlow advises with your AgentFlow executable from this workspace (" + advisoryFields(state) + " in golem -agentflow-status -json), record the edit in the new attempt, then resume"
 		}
 		return newIndexRefusal([]string{
 			"an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended",
@@ -770,6 +770,20 @@ func advises(state agentflow.NextActionState, cmd string) bool {
 	return len(state.Args) > 0 && state.Args[0] == cmd
 }
 
+// advisoryFields names the -json fields that hold next-action's advised
+// command, each only when AgentFlow set it (#917 R2): "" when neither is.
+func advisoryFields(state agentflow.NextActionState) string {
+	switch command, args := state.Command != "", len(state.Args) > 0; {
+	case command && args:
+		return "fields command and args"
+	case command:
+		return "field command"
+	case args:
+		return "field args"
+	}
+	return ""
+}
+
 // attemptIDFields names the -json fields that hold the step and attempt ids
 // to block, each only when the state golem holds has it (#917 F2): "" when
 // neither is there.
@@ -808,7 +822,7 @@ func unrecordedFilesFacts(state agentflow.NextActionState) []string {
 		"to discard them, block the open attempt with agentflow block-step" + attemptIDFields(state) + ", then restore them, then resume; restoring first would settle the attempt on its gates without running the model",
 	}
 	if advises(state, "record-file-change") {
-		facts = append(facts, "the exact record command is in golem -agentflow-status -json, fields command and args; run it from this workspace or with the same -root")
+		facts = append(facts, "the exact record command is in golem -agentflow-status -json, "+advisoryFields(state)+"; run it from this workspace or with the same -root")
 	}
 	return facts
 }

@@ -26,15 +26,18 @@ const (
 	unrecordedDiscardStepText = "to discard them, block the open attempt with agentflow block-step (step: resumability.step.id in golem -agentflow-status -json), then restore them, then resume; restoring first would settle the attempt on its gates without running the model"
 	unrecordedDiscardNoIDText = "to discard them, block the open attempt with agentflow block-step, then restore them, then resume; restoring first would settle the attempt on its gates without running the model"
 	unrecordedRecordText      = "the exact record command is in golem -agentflow-status -json, fields command and args; run it from this workspace or with the same -root"
-	timeoutRepairText         = "preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run; do not delete individual receipts"
-	historyRepairText         = "run -agentflow-status to see whether -agentflow-resume can continue it, or move .agent/ aside to start over"
-	incompatibleRepair        = "finish that run, or build its proof, with the AgentFlow version that wrote it, then move .agent/ aside before starting an AgentFlow 1.x run"
-	stepWorkRepairText        = "no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it"
-	operatorAmendLead         = "an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended"
+	// The record pointer when AgentFlow set args and no command (#917 R2).
+	unrecordedRecordArgsText = "the exact record command is in golem -agentflow-status -json, field args; run it from this workspace or with the same -root"
+	timeoutRepairText        = "preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run; do not delete individual receipts"
+	historyRepairText        = "run -agentflow-status to see whether -agentflow-resume can continue it, or move .agent/ aside to start over"
+	incompatibleRepair       = "finish that run, or build its proof, with the AgentFlow version that wrote it, then move .agent/ aside before starting an AgentFlow 1.x run"
+	stepWorkRepairText       = "no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it"
+	operatorAmendLead        = "an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended"
 	// operatorAmendFacts is the refusal when next-action advises amend-step,
 	// as AgentFlow does; operatorAmendManualFacts names no JSON field, for an
 	// advisory that is absent or another command (#917 F2).
 	operatorAmendFacts       = operatorAmendLead + "; to replace the attempt, run the amend-step AgentFlow advises with your AgentFlow executable from this workspace (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume"
+	operatorAmendArgsFacts   = operatorAmendLead + "; to replace the attempt, run the amend-step AgentFlow advises with your AgentFlow executable from this workspace (field args in golem -agentflow-status -json), record the edit in the new attempt, then resume"
 	operatorAmendManualFacts = operatorAmendLead + "; to replace the attempt, run agentflow amend-step on the step from this workspace, record the edit in the new attempt, then resume"
 	reviewAmendmentFacts     = "the step (resumability.step.id in golem -agentflow-status -json) has an unfinished review amendment; resume would replace it with the step's own goal and drop the review findings, so it changes nothing; block the attempt if it is still open, then address the findings in a new -review-manifest round over the same plan"
 )
@@ -201,6 +204,11 @@ func TestFailClosedRoutes(t *testing.T) {
 			"resume: unknown Agentflow state; update Golem before recovery\n"},
 		{name: "missing receipts with a record advisory", setup: missingReceipts([]any{"record-file-change", "--step", hostileText}, nil),
 			want: missingHead + unrecordedRecordText + "\n"},
+		// The pointer names only the fields AgentFlow set (#917 R2); with no
+		// args there is no record advisory to point to (the row below).
+		{name: "missing receipts with a record advisory in args only", setup: missingReceipts([]any{"record-file-change", "--step", hostileText}, func(f *resumeFixture) {
+			delete(f.payload, "command")
+		}), want: missingHead + unrecordedRecordArgsText + "\n"},
 		{name: "missing receipts without args", setup: missingReceipts([]any{}, nil), want: missingHead},
 		{name: "missing receipts with record-file-change later", setup: missingReceipts([]any{"block-step", "record-file-change"}, nil), want: missingHead},
 		// The discard way past points only to the ids the state holds (#917 F2).
@@ -678,6 +686,19 @@ func TestAgentflowRepairsKept(t *testing.T) {
 			}
 		}
 	}
+	// argsOnly is operatorState's advisory with no command (#917 R2).
+	argsOnly := func(args ...any) func(t *testing.T, f *resumeFixture) {
+		return func(t *testing.T, f *resumeFixture) {
+			operatorState(args...)(t, f)
+			delete(f.payload, "command")
+		}
+	}
+	// commandOnly advises amend-step in command alone: args, which names the
+	// subcommand, is empty, so golem gives the manual words (#917 R2).
+	commandOnly := func(t *testing.T, f *resumeFixture) {
+		operatorState()(t, f)
+		f.payload["command"], f.payload["args"] = "agentflow amend-step "+hostileText, []any{}
+	}
 	operatorErr := "an operator must decide whether to amend step " + hostileText + ": AgentFlow does not allow it unattended; to replace the attempt, run its advised amend-step, record the edit in the new attempt, then resume"
 	reviewState := func(t *testing.T, f *resumeFixture) {
 		_ = amendmentNeededState(t, f)
@@ -695,6 +716,8 @@ func TestAgentflowRepairsKept(t *testing.T) {
 		{"operator decision advising amend-step", operatorState("amend-step", hostileText, "--reason", hostileText), operatorErr, operatorAmendFacts},
 		{"operator decision advising another command", operatorState("claim-step", hostileText), operatorErr, operatorAmendManualFacts},
 		{"operator decision advising amend-step later", operatorState("block-step", "amend-step"), operatorErr, operatorAmendManualFacts},
+		{"operator decision advising amend-step in args only", argsOnly("amend-step", hostileText), operatorErr, operatorAmendArgsFacts},
+		{"operator decision advising amend-step in command only", commandOnly, operatorErr, operatorAmendManualFacts},
 		{"review amendment", reviewState, reviewErr, reviewAmendmentFacts},
 	} {
 		t.Run(tt.name+"/status", func(t *testing.T) {
@@ -977,8 +1000,10 @@ func TestResumeErrorsWithUnrecordedFiles(t *testing.T) {
 	diagnostics := []string{"unrecorded: " + hostileText, "unrecorded: src/b.txt", "lease: " + hostileText}
 	args := []string{"record-file-change", "--step", hostileText}
 	ways := "unrecorded files: 2; " + unrecordedKeepText + "; " + unrecordedDiscardText + "; " + unrecordedRecordText
-	// A projected state with no resumability object has no ids to point to.
-	waysNoIDs := "unrecorded files: 2; " + unrecordedKeepText + "; " + unrecordedDiscardNoIDText + "; " + unrecordedRecordText
+	// A projected state with no resumability object has no ids to point to,
+	// and the one below sets args and no command, so the record pointer
+	// names only args (#917 R2).
+	waysNoIDsArgs := "unrecorded files: 2; " + unrecordedKeepText + "; " + unrecordedDiscardNoIDText + "; " + unrecordedRecordArgsText
 	listed := " (" + strings.Join(diagnostics, "; ") + "). "
 	t.Run("entry", func(t *testing.T) {
 		f := newResumeFixture(t)
@@ -1018,7 +1043,7 @@ func TestResumeErrorsWithUnrecordedFiles(t *testing.T) {
 			t.Fatalf("err = %v\nwant %s", err, want)
 		}
 		line := resumeLine(err)
-		if want := "agentflow resume failed: the attempt ended without recording its changed files, so no gate ran and the attempt stays open; " + waysNoIDs + "\n"; line != want {
+		if want := "agentflow resume failed: the attempt ended without recording its changed files, so no gate ran and the attempt stays open; " + waysNoIDsArgs + "\n"; line != want {
 			t.Fatalf("resume line = %q\nwant %q", line, want)
 		}
 		assertNoHostile(t, line)
