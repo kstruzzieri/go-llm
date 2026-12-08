@@ -126,16 +126,25 @@ func recordBlocked(ctx context.Context, af afClient, step, attempt, reason strin
 // attempt of the step completes (agentflow#60).
 func blockAttempt(ctx context.Context, af afClient, step, attempt, reason string, cause error) error {
 	inner := fmt.Errorf("step %s attempt %s: %w", step, attempt, cause)
+	// Whether an interrupt had already landed when the failure returned: an
+	// interrupt during the block below does not make an exit the gate
+	// reached by itself read "interrupted" (#917 R1).
+	interrupted := interruptedCtx(ctx)
 	if berr := recordBlocked(ctx, af, step, attempt, reason); berr != nil {
-		return &attemptBlockFailedError{inner: inner, blockErr: berr}
+		return &attemptBlockFailedError{inner: inner, blockErr: berr, interrupted: interrupted}
 	}
-	return &attemptBlockedError{inner: inner}
+	return &attemptBlockedError{inner: inner, interrupted: interrupted}
 }
 
 // attemptBlockedError is a failed attempt AgentFlow recorded as blocked: the
 // "%w; attempt recorded as blocked" text it replaced, unwrapping to the
 // attempt's failure alone. agentflowTaskFailureText renders it (#917).
-type attemptBlockedError struct{ inner error }
+// interrupted is whether the attempt's context was cancelled when its
+// failure returned (#917 R1).
+type attemptBlockedError struct {
+	inner       error
+	interrupted bool
+}
 
 func (e *attemptBlockedError) Error() string {
 	return e.inner.Error() + "; attempt recorded as blocked"
@@ -146,8 +155,12 @@ func (e *attemptBlockedError) Unwrap() error { return e.inner }
 // attemptBlockFailedError is a failed attempt whose block golem could not
 // confirm: the "%w; %w" text it replaced, unwrapping to the attempt's failure
 // and then the block's. AgentFlow may have recorded the block before it failed
-// (agentflow/client.go BlockStep), so neither outcome is claimed.
-type attemptBlockFailedError struct{ inner, blockErr error }
+// (agentflow/client.go BlockStep), so neither outcome is claimed. interrupted
+// is as attemptBlockedError's.
+type attemptBlockFailedError struct {
+	inner, blockErr error
+	interrupted     bool
+}
 
 func (e *attemptBlockFailedError) Error() string { return e.inner.Error() + "; " + e.blockErr.Error() }
 
@@ -895,18 +908,18 @@ func planPreflightFacts(plan agentflow.Plan) []string {
 
 // reportAgentflowTaskError prints a failed task's one human line: golem's
 // facts about the failure, never the error's text (#917). ctx is the task's
-// own context: when it was cancelled, the line says interrupted, not the
-// exit of an AgentFlow command the cancel killed (F3).
+// own context: when an interrupt cancelled it, the line says interrupted, not
+// the exit of an AgentFlow command the cancel killed (F3), unless the failed
+// attempt's own context was still live when its failure returned (R1). A
+// deadline is not an interrupt.
 func reportAgentflowTaskError(ctx context.Context, out io.Writer, err error) {
-	interrupted := ctx.Err() != nil
-	_, _ = fmt.Fprintln(out, "agentflow task failed: "+agentflowTaskFailureText(err, "the task did not finish", interrupted))
+	_, _ = fmt.Fprintln(out, "agentflow task failed: "+agentflowTaskFailureText(err, "the task did not finish", interruptedCtx(ctx)))
 }
 
 // reportAgentflowResumeError prints a failed resume's one human line, as
 // reportAgentflowTaskError does.
 func reportAgentflowResumeError(ctx context.Context, out io.Writer, err error) {
-	interrupted := ctx.Err() != nil
-	_, _ = fmt.Fprintln(out, "agentflow resume failed: "+agentflowTaskFailureText(err, "the resume did not finish", interrupted))
+	_, _ = fmt.Fprintln(out, "agentflow resume failed: "+agentflowTaskFailureText(err, "the resume did not finish", interruptedCtx(ctx)))
 }
 
 // reportResumeProofSummaryError prints a finished resume's proof-summary

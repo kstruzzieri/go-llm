@@ -68,6 +68,10 @@ func cappedNames(sep string, names ...string) string {
 	return strings.Join(kept, sep)
 }
 
+// interruptedCtx reports an interrupt's evidence: ctx was cancelled, not
+// timed out (#917 R1).
+func interruptedCtx(ctx context.Context) bool { return errors.Is(ctx.Err(), context.Canceled) }
+
 // agentflowFailureText is the failure view's line for an AgentFlow failure:
 // the view decides first (a protected run alone, then admission, golem's own
 // facts), and an AgentFlow-typed cause fills its main fact only when it
@@ -117,8 +121,9 @@ func unconfirmedBlockFacts(blockErr error) []string {
 // closed one (else from err), outside lifecycle subtrees: golem's words for
 // an edit it could not confirm or a run that stopped at a cap, matched before
 // the nested command exit or cancellation, else agentflowFailureText's fact
-// (interrupted as it says), else fallback. The block's outcome follows, then
-// err's lifecycle facts.
+// (interrupted as it says, and for a closed attempt only when its context was
+// already cancelled as its failure returned, #917 R1), else fallback. The
+// block's outcome follows, then err's lifecycle facts.
 func agentflowTaskFailureText(err error, fallback string, interrupted bool) string {
 	whole := describeFailure(err)
 	if whole.protected != "" {
@@ -130,8 +135,10 @@ func agentflowTaskFailureText(err error, fallback string, interrupted bool) stri
 		switch b := e.(type) {
 		case *attemptBlockedError:
 			source, outcome = b.inner, []string{attemptBlockedText}
+			interrupted = interrupted && b.interrupted
 		case *attemptBlockFailedError:
 			source, outcome = b.inner, unconfirmedBlockFacts(b.blockErr)
+			interrupted = interrupted && b.interrupted
 		default:
 			return false
 		}
@@ -152,11 +159,12 @@ func agentflowTaskFailureText(err error, fallback string, interrupted bool) stri
 }
 
 // agentflowProbeSentence is a failed probe's human words: what is
-// unavailable, then "interrupted" when ctx was cancelled (a killed AgentFlow
-// reports only its exit, #917 F3), else AgentFlow's typed cause, else the
-// failure view's cause, when any names one.
+// unavailable, then "interrupted" when an interrupt had cancelled ctx (a
+// killed AgentFlow reports only its exit, #917 F3; a deadline is not an
+// interrupt, R1), else AgentFlow's typed cause, else the failure view's
+// cause, when any names one. Callers build it as the probe returns.
 func agentflowProbeSentence(ctx context.Context, what string, err error) string {
-	if ctx.Err() != nil {
+	if interruptedCtx(ctx) {
 		return what + ": " + causeFact(context.Canceled)
 	}
 	cause := agentflowTypedCause(err)

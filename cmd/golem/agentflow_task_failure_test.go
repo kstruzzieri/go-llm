@@ -528,7 +528,8 @@ func TestProbeSentenceInterrupted(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	t.Run("killed gate keeps the block outcome", func(t *testing.T) {
-		err := blockAttempt(context.Background(), &fakeAF{}, "P1", "A1", "gate failed", killed("run"))
+		// The interrupt had landed when the gate returned (#917 R1).
+		err := blockAttempt(ctx, &fakeAF{}, "P1", "A1", "gate failed", killed("run"))
 		if want := "step P1 attempt A1: agentflow run: exit -1; attempt recorded as blocked"; err.Error() != want {
 			t.Fatalf("Error() = %q, want %q", err.Error(), want)
 		}
@@ -558,6 +559,111 @@ func TestProbeSentenceInterrupted(t *testing.T) {
 		const want = "agentflow resume failed: the existing proof .agent/proof-pack.json did not verify before resume: interrupted; no recovery work was performed; inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume\n"
 		if line := resumeLine(err); line != want {
 			t.Errorf("resume line = %q\nwant %q", line, want)
+		}
+	})
+}
+
+// cancelOnBlock is an AgentFlow whose block-step lands an interrupt, as a
+// Ctrl-C during golem's detached block recording does.
+type cancelOnBlock struct {
+	*fakeAF
+	cancel context.CancelFunc
+}
+
+func (c cancelOnBlock) BlockStep(ctx context.Context, id, attempt, reason string) error {
+	c.cancel()
+	return c.fakeAF.BlockStep(ctx, id, attempt, reason)
+}
+
+// deadlineRunner reports every AgentFlow call as killed (exit -1, no error),
+// as the runner does for a command its context stopped.
+type deadlineRunner struct{}
+
+func (deadlineRunner) Run(context.Context, []string, []byte) ([]byte, []byte, int, error) {
+	return nil, nil, -1, nil
+}
+
+// TestLateInterruptKeepsExit: "interrupted" comes from what golem knew when
+// the failing AgentFlow call returned. A gate that exited 7 keeps its exit
+// when the interrupt lands during the block recording that follows, and a
+// deadline is never an interrupt (#917 R1). Error() is unchanged.
+func TestLateInterruptKeepsExit(t *testing.T) {
+	t.Run("gate exit then interrupt during the block", func(t *testing.T) {
+		for _, settle := range []struct {
+			name string
+			run  func(ctx context.Context, af afClient) error
+		}{
+			{"task attempt", func(ctx context.Context, af afClient) error {
+				d := &driver{af: af, plan: stopTestPlan(), runStep: func(context.Context, agentflow.Step, string, string) error { return nil }}
+				return d.runOneStep(ctx, "P1")
+			}},
+			{"resume settlement's blockAttempt", func(ctx context.Context, af afClient) error {
+				return blockAttempt(ctx, af, "P1", "A-P1", gateBlockReason, fmt.Errorf("gate %q failed: %w", "go test", &agentflow.CommandError{Cmd: "run", Exit: 7}))
+			}},
+		} {
+			for _, block := range []struct {
+				name           string
+				err            error
+				errText, words string
+			}{
+				{"recorded", nil, "attempt recorded as blocked", "the attempt was recorded as blocked"},
+				{"unconfirmed", &agentflow.CommandError{Cmd: "block-step", Exit: 2},
+					"record blocked attempt: agentflow block-step: exit 2", "golem could not confirm the attempt was recorded as blocked; agentflow block-step exited 2"},
+			} {
+				t.Run(settle.name+"/"+block.name, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					fails := map[string]error{"gate": &agentflow.CommandError{Cmd: "run", Exit: 7}}
+					if block.err != nil {
+						fails["block-step"] = block.err
+					}
+					af := cancelOnBlock{&fakeAF{failAt: fails}, cancel}
+					err := settle.run(ctx, af)
+					if !errors.Is(ctx.Err(), context.Canceled) || len(af.blocks) != 1 {
+						t.Fatalf("fixture: ctx = %v, blocks = %d; want the interrupt during the one block", ctx.Err(), len(af.blocks))
+					}
+					if want := `step P1 attempt A-P1: gate "go test" failed: agentflow run: exit 7; ` + block.errText; err == nil || err.Error() != want {
+						t.Fatalf("Error() = %v\nwant %s", err, want)
+					}
+					var task, resume bytes.Buffer
+					reportAgentflowTaskError(ctx, &task, err)
+					reportAgentflowResumeError(ctx, &resume, err)
+					words := "agentflow run exited 7; " + block.words + "\n"
+					if task.String() != "agentflow task failed: "+words || resume.String() != "agentflow resume failed: "+words {
+						t.Errorf("lines = %q, %q; want the gate's exit", task.String(), resume.String())
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		killed := &agentflow.CommandError{Cmd: "finish-run", Exit: -1}
+		if line := func() string { var b bytes.Buffer; reportAgentflowTaskError(ctx, &b, killed); return b.String() }(); line != "agentflow task failed: agentflow finish-run exited -1\n" {
+			t.Errorf("task line = %q", line)
+		}
+		if line := func() string { var b bytes.Buffer; reportAgentflowResumeError(ctx, &b, killed); return b.String() }(); line != "agentflow resume failed: agentflow finish-run exited -1\n" {
+			t.Errorf("resume line = %q", line)
+		}
+		blocked := blockAttempt(ctx, &fakeAF{}, "P1", "A1", gateBlockReason, &agentflow.CommandError{Cmd: "run", Exit: -1})
+		cancelled, stop := context.WithCancel(context.Background())
+		stop()
+		if line := func() string { var b bytes.Buffer; reportAgentflowTaskError(cancelled, &b, blocked); return b.String() }(); line != "agentflow task failed: agentflow run exited -1; the attempt was recorded as blocked\n" {
+			t.Errorf("an attempt that failed under a deadline reads %q", line)
+		}
+		d := &driver{af: &fakeAF{nextActions: []agentflow.NextActionState{{State: "run_unverified"}}, failAt: map[string]error{"next-action": &agentflow.CommandError{Cmd: "next-action", Exit: -1}}}, plan: reviewPlan()}
+		if line := taskLine(d.requireNoStepWork(ctx)); line != "agentflow task failed: golem could not check for step work before finish-run: agentflow next-action exited -1\n" {
+			t.Errorf("probe line = %q", line)
+		}
+		var status bytes.Buffer
+		err := runAgentflowStatusWithRunner(ctx, &status, t.TempDir(), false, deadlineRunner{})
+		if exit := (*agentflowStatusExit)(nil); !errors.As(err, &exit) || exit.ExitCode() != 3 {
+			t.Fatalf("status err = %v, want exit 3", err)
+		}
+		if want := "agentflow status unavailable: agentflow --version exited -1\n"; status.String() != want {
+			t.Errorf("status line = %q, want %q", status.String(), want)
 		}
 	})
 }
