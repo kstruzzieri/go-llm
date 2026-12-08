@@ -65,8 +65,9 @@ func TestReadResumeProof_RejectsFIFOWithoutBlocking(t *testing.T) {
 
 // TestReadResumeProofErrnoWords: readResumeProof's Lstat and open failures
 // print golem's own path and the OS's errno words, never the root, and keep
-// the stdlib error in Error() (#917 M59). The fstat and read failures after a
-// successful open have no deterministic fixture on a regular file.
+// the stdlib error in Error() (#917 M59). The read failure after a successful
+// open has a Windows row (TestReadResumeProofLockedRead); the fstat failure
+// has no deterministic fixture on a regular file.
 func TestReadResumeProofErrnoWords(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
