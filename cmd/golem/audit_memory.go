@@ -15,10 +15,20 @@ func auditMemory(ctx context.Context, root string) (result auditResult) {
 	if err != nil {
 		return auditResult{outcome: "incomplete", diagnostics: []auditDiagnostic{{code: "store-unavailable", message: "Store is unavailable or unsafe."}}}
 	}
-	return withAuditStore(ctx, path, func(db *sql.DB) auditResult {
-		report, err := memory.AuditRecords(ctx, db, path+".keys")
-		return auditMemoryResult(report, err, path)
+	return withAuditStore(ctx, path, func(db *sql.DB, disk string) auditResult {
+		return auditMemoryRecords(ctx, db, path, disk)
 	})
+}
+
+// auditMemoryRecords verifies the records in db, the store opened for path,
+// against the signing keys the writer keeps beside disk, the file opened.
+func auditMemoryRecords(ctx context.Context, db *sql.DB, path, disk string) auditResult {
+	keyDir, err := memory.RecordKeyDirFor(path, disk)
+	if err != nil {
+		return auditMemoryResult(memory.RecordAuditReport{}, err, path)
+	}
+	report, err := memory.AuditRecords(ctx, db, keyDir)
+	return auditMemoryResult(report, err, path)
 }
 
 func auditMemoryResult(report memory.RecordAuditReport, err error, path string) auditResult {

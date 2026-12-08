@@ -309,6 +309,13 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		{"cmd/llm-bench/capture.go", "openCaptureDB", []string{"sqlitedsn.ResolveTarget", "os.Stat", "openCaptureTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
 		{"cmd/llm-bench/capture.go", "openCaptureTarget", []string{"sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
 		{"cmd/llm-bench/capture.go", "runCapture", []string{"openCaptureDB"}, append(slices.Clone(resolvers), "os.Stat", "sqlitedsn.")},
+		// Golem audit resolves its literal path once (#891 Part B).
+		{"cmd/golem/audit_store.go", "withAuditStore", []string{"observeAuditStore", "sqlitedsn.ResolveTarget", "withAuditTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
+		{"cmd/golem/audit_store.go", "withAuditTarget", []string{"os.Lstat", "os.Stat", "sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
+		// Its scan closure only hands disk to auditMemoryRecords; refsIn reads
+		// closures.
+		{"cmd/golem/audit_memory.go", "auditMemory", []string{"memoryDBPathForWorkspace", "withAuditStore"}, []string{"memory.DefaultRecordKeyDir", "memory.AuditRecords", "sqlitedsn."}},
+		{"cmd/golem/audit_memory.go", "auditMemoryRecords", []string{"memory.RecordKeyDirFor", "memory.AuditRecords"}, []string{"memory.DefaultRecordKeyDir", "sqlitedsn."}},
 	}
 	for _, opener := range inventory {
 		t.Run(opener.file+"/"+opener.function, func(t *testing.T) {

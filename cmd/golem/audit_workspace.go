@@ -26,7 +26,7 @@ func auditWorkspace(ctx context.Context, root string) (result auditResult) {
 	if err != nil || validatePathOutsideWorkspace(path, canonical) != nil {
 		return auditStoreFailure(root, "incomplete", "store-unavailable", "Store is unavailable or unsafe.")
 	}
-	return withAuditStore(ctx, path, func(db *sql.DB) auditResult {
+	return withAuditStore(ctx, path, func(db *sql.DB, _ string) auditResult {
 		return scanAuditWorkspace(ctx, canonical, &checkpointStore{db: db, dbPath: path, workspaceHash: agenttools.ContentHash([]byte(canonical))}, readWorkspaceFileStable)
 	})
 }

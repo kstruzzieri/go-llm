@@ -50,6 +50,7 @@ type auditWorkspaceFixture struct {
 
 func newAuditWorkspaceFixture(t *testing.T) *auditWorkspaceFixture {
 	t.Helper()
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // the audit renders a DSN
 	root, data := t.TempDir(), t.TempDir()
 	t.Setenv("XDG_DATA_HOME", data)
 	s, err := openCheckpointStore(context.Background(), os.Getenv, root)
@@ -523,7 +524,7 @@ func TestAuditWorkspaceUniquePathChecks(t *testing.T) {
 			}
 			var calls []string
 			observations := 0
-			result := withAuditStore(context.Background(), f.store.dbPath, func(db *sql.DB) auditResult {
+			result := withAuditStore(context.Background(), f.store.dbPath, func(db *sql.DB, _ string) auditResult {
 				store := &checkpointStore{db: db, dbPath: f.store.dbPath, workspaceHash: f.store.workspaceHash}
 				return scanAuditWorkspace(context.Background(), f.root, store, func(root, path string, between func()) (fileState, error) {
 					calls = append(calls, path)
@@ -559,7 +560,7 @@ func TestAuditWorkspaceChangingFile(t *testing.T) {
 	if err := f.store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	got := withAuditStore(context.Background(), f.store.dbPath, func(db *sql.DB) auditResult {
+	got := withAuditStore(context.Background(), f.store.dbPath, func(db *sql.DB, _ string) auditResult {
 		return scanAuditWorkspace(context.Background(), f.root, &checkpointStore{db: db, dbPath: f.store.dbPath, workspaceHash: f.store.workspaceHash}, func(root, path string, _ func()) (fileState, error) {
 			return readWorkspaceFileStable(root, path, func() { f.write(path, "new") })
 		})
@@ -578,7 +579,7 @@ func TestAuditWorkspaceCanceledDuringObservation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	got := withAuditStore(ctx, f.store.dbPath, func(db *sql.DB) auditResult {
+	got := withAuditStore(ctx, f.store.dbPath, func(db *sql.DB, _ string) auditResult {
 		return scanAuditWorkspace(ctx, f.root, &checkpointStore{db: db, dbPath: f.store.dbPath, workspaceHash: f.store.workspaceHash}, func(root, path string, _ func()) (fileState, error) {
 			return readWorkspaceFileStable(root, path, func() { cancel() })
 		})

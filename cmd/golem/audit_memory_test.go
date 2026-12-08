@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -81,6 +82,7 @@ func TestAuditMemoryOutcomesAndPartialProgress(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 			root := t.TempDir()
 			dataHome := t.TempDir()
 			t.Setenv("XDG_DATA_HOME", dataHome)
@@ -132,6 +134,7 @@ func TestAuditMemoryOutcomesAndPartialProgress(t *testing.T) {
 }
 
 func TestAuditMemoryUserOnlyDatabaseIsNotConfigured(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	root := t.TempDir()
 	dataHome := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", dataHome)
@@ -184,5 +187,63 @@ func TestAuditMemoryUsesOnlyPublicErrorTags(t *testing.T) {
 	unconfirmed.Configured = false
 	if got := auditMemoryResult(unconfirmed, memory.ErrRecordAuditIncomplete, "/safe/memories.db"); got.outcome != "incomplete" {
 		t.Fatalf("configured=false error was reported as %q", got.outcome)
+	}
+}
+
+// The record keys are read beside disk, the file the audit opened, never
+// beside path.
+func TestAuditMemoryRecordsUsesDisk(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	disk := filepath.Join(t.TempDir(), "memories.db")
+	path := filepath.Join(t.TempDir(), "memories.db")
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, disk, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	store, err := memory.NewMemoryRecordStore(t.Context(), db, memory.RecordStoreConfig{KeyDir: disk + ".keys"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create(t.Context(), memory.CreateRecordParams{Kind: memory.KindSemantic, Content: "signed private body"}); err != nil {
+		t.Fatal(err)
+	}
+	got := auditMemoryRecords(t.Context(), db, path, disk)
+	if got.outcome != "valid" || got.checked != 1 || got.total == nil || *got.total != 1 || len(got.diagnostics) != 0 {
+		t.Fatalf("auditMemoryRecords(keys beside disk) = %+v, want valid with 1 of 1", got)
+	}
+	got = auditMemoryRecords(t.Context(), db, path, "")
+	want := auditResult{outcome: "incomplete", diagnostics: []auditDiagnostic{{code: "memory-record-incomplete", target: path, message: "Agent-memory record verification could not be completed."}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("auditMemoryRecords(no disk) = %+v, want %+v", got, want)
+	}
+}
+
+// A store written by Golem's own writer, in a data folder reached through a
+// symlinked parent, verifies against the writer's key folder.
+func TestAuditMemoryUsesWriterKeyFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink fixture is Unix-only")
+	}
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	root := t.TempDir()
+	link := filepath.Join(t.TempDir(), "data")
+	sqlitetest.Symlink(t, t.TempDir(), link)
+	t.Setenv("XDG_DATA_HOME", link)
+	rt := openMemoryRuntime(t.Context(), os.Getenv, root, false, true, nil)
+	if len(rt.issues) != 0 || rt.records == nil {
+		t.Fatalf("openMemoryRuntime = %+v", rt)
+	}
+	if _, err := rt.records.Create(t.Context(), memory.CreateRecordParams{Kind: memory.KindSemantic, Content: "writer private body"}); err != nil {
+		_ = rt.db.Close()
+		t.Fatal(err)
+	}
+	if err := rt.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := auditMemory(t.Context(), root)
+	if got.outcome != "valid" || got.checked != 1 || got.total == nil || *got.total != 1 || len(got.diagnostics) != 0 {
+		t.Fatalf("auditMemory = %+v, want valid with 1 of 1", got)
 	}
 }
