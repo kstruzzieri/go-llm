@@ -705,7 +705,13 @@ func runTaskDriver(ctx context.Context, d *driver, coordinator *parallelCoordina
 		if err := coordinator.cleanup(ctx); err != nil && stderr != nil {
 			// git's output spans lines and names the worktrees: one line of
 			// golem's words and the view's cause instead (#917 F50).
-			_, _ = fmt.Fprintln(stderr, "warning: "+phaseFailureText(err, "some parallel worktrees were not cleaned up"))
+			// cleanup removes the temporary parent only once every worktree
+			// is gone, so no worktree left means only the parent failed (F4).
+			phase := "some parallel worktrees were not cleaned up"
+			if len(coordinator.preservedRoots()) == 0 {
+				phase = "the parallel worktrees were removed, but golem could not remove their temporary folder"
+			}
+			_, _ = fmt.Fprintln(stderr, "warning: "+phaseFailureText(err, phase))
 		}
 	}
 	return proof, nil
@@ -858,6 +864,14 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 			return err
 		}
 	}
+	return finishAgentflowTask(ctx, runCtx, d, coordinator, client, stdout, stderr)
+}
+
+// finishAgentflowTask drives a fresh task under runCtx and writes its
+// outcome: any cleanup warning on stderr and the proof pack on stdout, or the
+// failure line and the recovery follow-up on stderr. ctx is the task's own
+// context, which the failure line reads.
+func finishAgentflowTask(ctx, runCtx context.Context, d *driver, coordinator *parallelCoordinator, client *agentflow.Client, stdout, stderr io.Writer) error {
 	proof, err := runTaskDriver(runCtx, d, coordinator, stderr)
 	if err != nil {
 		reportAgentflowTaskError(ctx, stderr, err)

@@ -2771,10 +2771,22 @@ func successfulDriver(proofErr error) *driver {
 	}
 }
 
+// finishedTask runs a fresh task's outer writer over c with a verified proof
+// and returns its stdout and stderr.
+func finishedTask(t *testing.T, c *parallelCoordinator) (string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	ctx := context.Background()
+	if err := finishAgentflowTask(ctx, ctx, successfulDriver(nil), c, nil, &stdout, &stderr); err != nil {
+		t.Fatalf("task = %v; want the verified proof", err)
+	}
+	return stdout.String(), stderr.String()
+}
+
 // TestParallelCleanupWarningOneLine: a failed cleanup after a verified proof
-// is one warning line, golem's words and at most the view's cause, never
-// git's multi-line output; the proof still returns for its proof pack: line
-// (#917 F50).
+// is one warning line on stderr, golem's words and at most the view's cause,
+// never git's multi-line output, and the proof pack: line still prints on
+// stdout (#917 F50, F4, M72).
 func TestParallelCleanupWarningOneLine(t *testing.T) {
 	t.Run("two git failures", func(t *testing.T) {
 		c := preparedParallelCoordinator(t)
@@ -2791,13 +2803,9 @@ func TestParallelCleanupWarningOneLine(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		var stderr bytes.Buffer
-		proof, err := runTaskDriver(context.Background(), successfulDriver(nil), c, &stderr)
-		if err != nil || proof != "proof-pack.md" {
-			t.Fatalf("proof = %q, %v; want the verified proof", proof, err)
-		}
-		if want := "warning: some parallel worktrees were not cleaned up\n"; stderr.String() != want {
-			t.Fatalf("stderr = %q\nwant     %q", stderr.String(), want)
+		stdout, stderr := finishedTask(t, c)
+		if want := "warning: some parallel worktrees were not cleaned up\n"; stderr != want || stdout != "proof pack: proof-pack.md\n" {
+			t.Fatalf("stdout = %q, stderr = %q\nwant the proof pack line and %q", stdout, stderr, want)
 		}
 		// The fixture is what the line withholds: two joined git failures,
 		// each spanning lines and carrying the marker.
@@ -2808,9 +2816,12 @@ func TestParallelCleanupWarningOneLine(t *testing.T) {
 		}
 	})
 
-	t.Run("errno cause", func(t *testing.T) {
+	// Every worktree is removed and only the temporary parent, which holds a
+	// stray file, stays: the warning says so, never that worktrees remain.
+	t.Run("parent only", func(t *testing.T) {
 		c := preparedParallelCoordinator(t)
-		stray := filepath.Join(c.tempParent, "stray")
+		parent := c.tempParent
+		stray := filepath.Join(parent, "stray")
 		writeTestFile(t, stray, "x", 0o600)
 		t.Cleanup(func() {
 			_ = os.Remove(stray)
@@ -2818,13 +2829,15 @@ func TestParallelCleanupWarningOneLine(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		var stderr bytes.Buffer
-		proof, err := runTaskDriver(context.Background(), successfulDriver(nil), c, &stderr)
-		if err != nil || proof != "proof-pack.md" {
-			t.Fatalf("proof = %q, %v; want the verified proof", proof, err)
+		stdout, stderr := finishedTask(t, c)
+		want := "warning: the parallel worktrees were removed, but golem could not remove their temporary folder: " + nonEmptyDirWords(t) + "\n"
+		if stderr != want || stdout != "proof pack: proof-pack.md\n" {
+			t.Fatalf("stdout = %q, stderr = %q\nwant the proof pack line and %q", stdout, stderr, want)
 		}
-		if want := "warning: some parallel worktrees were not cleaned up: directory not empty\n"; stderr.String() != want {
-			t.Fatalf("stderr = %q\nwant     %q", stderr.String(), want)
+		for _, w := range []string{"w1", "w2"} {
+			if _, err := os.Stat(filepath.Join(parent, w)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("fixture: worktree %s still there (%v), want only the parent left", w, err)
+			}
 		}
 	})
 }
@@ -2833,7 +2846,14 @@ func TestParallelCleanupWarningOneLine(t *testing.T) {
 // preserved worktree, byte for byte as before #917.
 func TestParallelPreservedLinesUnchanged(t *testing.T) {
 	c := preparedParallelCoordinator(t)
-	roots := append([]string(nil), c.preservedRoots()...)
+	// The fixture's worktrees, in plan order: selectWorkers names them w1
+	// and w2 under the temporary parent (#917 F5).
+	roots := []string{filepath.Join(c.tempParent, "w1"), filepath.Join(c.tempParent, "w2")}
+	for _, root := range roots {
+		if _, err := os.Stat(root); err != nil {
+			t.Fatalf("fixture: worktree %s: %v", root, err)
+		}
+	}
 	t.Cleanup(func() {
 		if err := c.cleanup(context.Background()); err != nil {
 			t.Error(err)

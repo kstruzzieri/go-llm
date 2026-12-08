@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -48,6 +49,34 @@ func projectionLine(steps, attempts, gates, diagnostics, blockers int) string {
 // on line of .agent/command-receipts.jsonl.
 func timeoutReceiptText(line int) string {
 	return fmt.Sprintf("the retained timeout receipt at .agent/command-receipts.jsonl line %d in this workspace cannot be superseded by a later attempt, so this workspace's ledger cannot pass AgentFlow run verification; ", line) + timeoutRepairText
+}
+
+// nativeErrnoWords is the OS's own words for the errno in err, which a real
+// call made, so an expectation holds on every platform (#917 F6).
+func nativeErrnoWords(t *testing.T, err error) string {
+	t.Helper()
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		t.Fatalf("fixture: %v carries no errno", err)
+	}
+	return errno.Error()
+}
+
+// missingPathWords is the OS's words for a path that does not exist.
+func missingPathWords(t *testing.T) string {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(t.TempDir(), "missing"))
+	return nativeErrnoWords(t, err)
+}
+
+// nonEmptyDirWords is the OS's words for removing a folder that holds a file.
+func nonEmptyDirWords(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "stray"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return nativeErrnoWords(t, os.Remove(dir))
 }
 
 func mustJSON(t *testing.T, v any) []byte {
