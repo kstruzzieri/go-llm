@@ -65,8 +65,44 @@ func nativeErrnoWords(t *testing.T, err error) string {
 	return errno.Error()
 }
 
-// missingWords stands in a row's wanted line for missingPathWords.
-const missingWords = "<missing path words>"
+// missingWords stands in a row's wanted line for missingPathWords, and
+// dirWords for dirReadWords.
+const (
+	missingWords = "<missing path words>"
+	dirWords     = "<directory read words>"
+)
+
+// dirReadWords is the OS's words for reading a folder as a file. Darwin's
+// words for a missing path are the spelling a hard-coded errno would use, so
+// a row that reads a folder is the one that tells the two apart there
+// (#917 R6).
+func dirReadWords(t *testing.T) string {
+	t.Helper()
+	return nativeErrnoWords(t, nativeReadError(t, t.TempDir()))
+}
+
+// errnoWordsIn replaces want's errno placeholders with the OS's words.
+func errnoWordsIn(t *testing.T, want string) string {
+	t.Helper()
+	if strings.Contains(want, missingWords) {
+		want = strings.ReplaceAll(want, missingWords, missingPathWords(t))
+	}
+	if strings.Contains(want, dirWords) {
+		want = strings.ReplaceAll(want, dirWords, dirReadWords(t))
+	}
+	return want
+}
+
+// replaceWithDir swaps the file at path for an empty folder.
+func replaceWithDir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // nativeReadError is the OS's error for reading path, which must fail.
 func nativeReadError(t *testing.T, path string) error {
@@ -367,6 +403,11 @@ func TestStatusCheckReasons(t *testing.T) {
 		}, wantErr: func(t *testing.T, f resumeFixture) string {
 			return "read Agentflow locked plan for recovery status: " + nativeReadError(t, filepath.Join(f.root, ".agent", "plan.lock.json")).Error()
 		}, want: "golem could not read the locked plan .agent/plan.lock.json (" + missingWords + ")"},
+		{name: "plan is a folder", setup: func(t *testing.T, f *resumeFixture) {
+			replaceWithDir(t, filepath.Join(f.root, ".agent", "plan.lock.json"))
+		}, wantErr: func(t *testing.T, f resumeFixture) string {
+			return "read Agentflow locked plan for recovery status: " + nativeReadError(t, filepath.Join(f.root, ".agent", "plan.lock.json")).Error()
+		}, want: "golem could not read the locked plan .agent/plan.lock.json (" + dirWords + ")"},
 		{name: "plan parse", setup: func(t *testing.T, f *resumeFixture) {
 			writeAgentFile(t, f.root, "plan.lock.json", `{"objective":"`+hostileMarker)
 		}, wantErr: func(t *testing.T, _ resumeFixture) string {
@@ -493,7 +534,7 @@ func TestStatusCheckReasons(t *testing.T) {
 				t.Fatalf("producer err = %v\nwant %s", err, want)
 			}
 			human, code, _ := statusOver(t, f.root, mustJSON(t, f.payload), false)
-			if want := "\nresume: blocked: " + strings.ReplaceAll(tt.want, missingWords, missingPathWords(t)) + "\n"; code != 3 || !strings.Contains(human, want) {
+			if want := "\nresume: blocked: " + errnoWordsIn(t, tt.want) + "\n"; code != 3 || !strings.Contains(human, want) {
 				t.Fatalf("exit %d, human:\n%s\nwant exit 3 and line %q", code, human, want)
 			}
 			assertNoHostile(t, human)
@@ -558,6 +599,18 @@ func TestResumeContractMismatch(t *testing.T) {
 		}, wantErr: func(t *testing.T, f resumeFixture) string {
 			return "read Agentflow workflow contract: " + nativeReadError(t, filepath.Join(f.root, ".agent", "workflow.contract.json")).Error()
 		}, want: "golem could not read the workflow contract .agent/workflow.contract.json (" + missingWords + ")"},
+		// A folder at the contract path gives words a hard-coded errno
+		// cannot match on any platform (#917 R6).
+		{name: "execution contract is a folder", mutate: func(t *testing.T, f *resumeFixture) {
+			replaceWithDir(t, filepath.Join(f.root, ".agent", "execution.contract.json"))
+		}, wantErr: func(t *testing.T, f resumeFixture) string {
+			return "read Agentflow execution contract: " + nativeReadError(t, filepath.Join(f.root, ".agent", "execution.contract.json")).Error()
+		}, want: "golem could not read the execution contract .agent/execution.contract.json (" + dirWords + ")"},
+		{name: "workflow contract is a folder", mutate: func(t *testing.T, f *resumeFixture) {
+			replaceWithDir(t, filepath.Join(f.root, ".agent", "workflow.contract.json"))
+		}, wantErr: func(t *testing.T, f resumeFixture) string {
+			return "read Agentflow workflow contract: " + nativeReadError(t, filepath.Join(f.root, ".agent", "workflow.contract.json")).Error()
+		}, want: "golem could not read the workflow contract .agent/workflow.contract.json (" + dirWords + ")"},
 		{name: "task plan digest", mutate: func(t *testing.T, f *resumeFixture) {
 			f.planJSON = mustJSON(t, []string{hostileText})
 		}, wantErr: func(*testing.T, resumeFixture) string {
@@ -610,7 +663,7 @@ func TestResumeContractMismatch(t *testing.T) {
 				t.Fatalf("resume err = %v\nwant %s", err, want)
 			}
 			line := resumeLine(err)
-			want := "agentflow resume failed: " + strings.ReplaceAll(tt.want, missingWords, missingPathWords(t)) + "\n"
+			want := "agentflow resume failed: " + errnoWordsIn(t, tt.want) + "\n"
 			if line != want {
 				t.Fatalf("resume line = %q\nwant %q", line, want)
 			}

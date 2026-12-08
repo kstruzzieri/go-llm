@@ -2691,6 +2691,21 @@ func TestPlanBriefHandoffValidationFields(t *testing.T) {
 			return err
 		}, wraps: true, is: fs.ErrNotExist,
 			want: "golem could not read AgentFlow's workflow contract .agent/workflow.contract.json (" + missingPathWords(t) + ")"},
+		// A folder at the contract path gives words a hard-coded errno cannot
+		// match on any platform (#917 R6).
+		row{name: "handoff contract is a folder", err: func(t *testing.T) error {
+			path, root := handoff(t, nil, nil)
+			contractPath := filepath.Join(root, ".agent", "workflow.contract.json")
+			if err := os.MkdirAll(contractPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			_, err := readApprovedWorkflowHandoff(path, root, planJSON, approved)
+			if want := "read Agentflow contract for approved workflow handoff: " + nativeReadError(t, contractPath).Error(); err == nil || err.Error() != want {
+				t.Fatalf("Error() = %v\nwant      %s", err, want)
+			}
+			return err
+		}, wraps: true,
+			want: "golem could not read AgentFlow's workflow contract .agent/workflow.contract.json (" + dirReadWords(t) + ")"},
 		row{name: "handoff contract verify", err: read(nil, badContract, planJSON, approved),
 			wantErr: "verify approved workflow handoff: " + contractErr.Error(), wraps: true,
 			want: "AgentFlow's workflow contract .agent/workflow.contract.json does not verify against the approved workflow handoff"},
