@@ -477,6 +477,9 @@ func TestAuditExitContractHelper(t *testing.T) {
 }
 
 func TestAuditExitContract(t *testing.T) {
+	// The audit renders a snapshot DSN in the child, which inherits this
+	// through auditProcessEnv; an ambient query limit would refuse it (#891).
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	secretMemory := "MEMORY-SECRET-447"
 	secretProof := "PROOF-SECRET-447"
 

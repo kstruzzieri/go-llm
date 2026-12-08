@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -164,6 +163,7 @@ func TestWeightReaderParityWithCollector(t *testing.T) {
 }
 
 func TestSQLiteWeightReaderSeesLiveWALWithoutWriting(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "feedback.db")
 	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
@@ -223,12 +223,7 @@ func TestSQLiteWeightReaderSeesLiveWALWithoutWriting(t *testing.T) {
 		t.Fatal("write through reader succeeded")
 	}
 
-	u := url.URL{Scheme: "file", Path: path}
-	q := u.Query()
-	q.Set("mode", "ro")
-	q.Set("immutable", "1")
-	u.RawQuery = q.Encode()
-	immutableDB, err := sql.Open("sqlite", u.String())
+	immutableDB, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, "mode=ro&immutable=1"))
 	if err != nil {
 		t.Fatalf("open immutable reader: %v", err)
 	}
@@ -244,6 +239,7 @@ func TestSQLiteWeightReaderSeesLiveWALWithoutWriting(t *testing.T) {
 }
 
 func TestSQLiteWeightReaderRejectsMissingAndUnmigratedDatabasesWithoutMutation(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := context.Background()
 	t.Run("missing", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "missing.db")
@@ -331,6 +327,7 @@ func TestSQLiteWeightReaderRejectsMissingAndUnmigratedDatabasesWithoutMutation(t
 }
 
 func TestSQLiteWeightReaderOpensMigratedReadOnlyFile(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "feedback.db")
 	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
@@ -349,6 +346,7 @@ func TestSQLiteWeightReaderOpensMigratedReadOnlyFile(t *testing.T) {
 	if err := os.Chmod(path, 0o444); err != nil {
 		t.Fatalf("chmod read-only: %v", err)
 	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 
 	reader, err := NewSQLiteWeightReader(ctx, path, CollectorConfig{})
 	if err != nil {
@@ -360,6 +358,7 @@ func TestSQLiteWeightReaderOpensMigratedReadOnlyFile(t *testing.T) {
 }
 
 func TestSQLiteWeightReaderZeroAndClosed(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := context.Background()
 	var zero SQLiteWeightReader
 	if _, err := zero.WeightsBatch(ctx, []string{"chunk"}); err == nil {
@@ -399,6 +398,7 @@ func TestSQLiteWeightReaderZeroAndClosed(t *testing.T) {
 // sit in an open writer's WAL and were never checkpointed, so validation must
 // read through the WAL rather than the main file alone.
 func TestSQLiteWeightReaderValidatesSchemaCommittedOnlyToWAL(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "feedback.db")
 	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
@@ -416,8 +416,7 @@ func TestSQLiteWeightReaderValidatesSchemaCommittedOnlyToWAL(t *testing.T) {
 		t.Fatalf("NewSignalStore: %v", err)
 	}
 	// Fixture check: the main file alone holds no schema version.
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=1"}
-	mainOnly, err := sql.Open("sqlite", u.String())
+	mainOnly, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, "mode=ro&immutable=1"))
 	if err != nil {
 		t.Fatalf("open immutable fixture check: %v", err)
 	}
@@ -454,6 +453,7 @@ func dirEntryNames(t *testing.T, dir string) []string {
 // (#591): rejecting a database never writes or deletes its main file or an
 // existing WAL; only SQLite's coordination sidecars may appear.
 func TestSQLiteWeightReaderRejectionKeepsMainAndWAL(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := t.Context()
 	t.Run("short main beside WAL", func(t *testing.T) {
 		src := filepath.Join(t.TempDir(), "src.db")
@@ -571,6 +571,7 @@ func TestSQLiteWeightReaderRejectionKeepsMainAndWAL(t *testing.T) {
 // keep a reader connection open. Leaving WAL mode needs exclusive access, so a
 // leaked connection makes the writer's journal_mode change fail as locked.
 func TestSQLiteWeightReaderClosesHandleOnRejection(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	for _, tc := range []struct {
 		name    string
 		setup   string
@@ -585,8 +586,7 @@ func TestSQLiteWeightReaderClosesHandleOnRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			path := filepath.Join(t.TempDir(), "rejected.db")
-			u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout(0)"}
-			w, err := sql.Open("sqlite", u.String())
+			w, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, "_pragma=busy_timeout(0)"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -616,6 +616,7 @@ func TestSQLiteWeightReaderClosesHandleOnRejection(t *testing.T) {
 // file in the working directory rather than render as a file://name URI,
 // which SQLite rejects as an authority.
 func TestSQLiteWeightReaderResolvesRelativePath(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := t.Context()
 	dir := t.TempDir()
 	w, err := sql.Open("sqlite", sqlitetest.FileURI(t, filepath.Join(dir, "rel.db"), ""))
@@ -646,6 +647,7 @@ func TestSQLiteWeightReaderResolvesRelativePath(t *testing.T) {
 }
 
 func TestSQLiteWeightReaderRejectsNonRegularFile(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dir := t.TempDir()
 	_, err := NewSQLiteWeightReader(t.Context(), dir, CollectorConfig{})
 	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
@@ -659,6 +661,7 @@ func TestSQLiteWeightReaderRejectsNonRegularFile(t *testing.T) {
 // BEGIN EXCLUSIVE blocks readers deterministically; WAL readers are blocked
 // only by close-time checkpoints and recovery, which a test cannot hold open.
 func TestSQLiteWeightReaderWaitsOutBriefLock(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "feedback.db")
 	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))

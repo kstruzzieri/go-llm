@@ -95,6 +95,13 @@ func OpenHardenedDB(ctx context.Context, path string) (*sql.DB, error) {
 	return db, err
 }
 
+// OpenHardenedDBDisk is OpenHardenedDB that also returns the file SQLite
+// opened ("" for an in-memory input), so a caller places files beside the
+// file it opened without resolving path again (#891).
+func OpenHardenedDBDisk(ctx context.Context, path string) (*sql.DB, string, error) {
+	return openHardenedDB(ctx, path)
+}
+
 // openHardenedDB is OpenHardenedDB that also returns the file SQLite opened
 // ("" for an in-memory database).
 func openHardenedDB(ctx context.Context, path string) (*sql.DB, string, error) {
@@ -210,8 +217,14 @@ var secureRecordFiles = SecureResolvedDBFiles
 // the handle and returns the error. Without an explicit KeyDir or injected
 // credentials, the signing keys live in a ".keys" directory beside the
 // database file SQLite opens, so an input naming no file is refused.
-func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig) (rt *RecordRuntime, err error) {
-	db, disk, err := openHardenedDB(ctx, path)
+func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig) (*RecordRuntime, error) {
+	return openRecordStore(ctx, path, config, openHardenedDB)
+}
+
+// openRecordStore is OpenRecordStore with the open injected: the key folder
+// comes from the file that open reports, never from resolving path again.
+func openRecordStore(ctx context.Context, path string, config RecordStoreConfig, open func(context.Context, string) (*sql.DB, string, error)) (rt *RecordRuntime, err error) {
+	db, disk, err := open(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +238,7 @@ func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig)
 		}
 	}()
 	if config.KeyDir == "" && config.Signer == nil && config.Verifiers == nil {
-		if config.KeyDir, err = DefaultRecordKeyDir(path); err != nil {
+		if config.KeyDir, err = RecordKeyDirFor(path, disk); err != nil {
 			return nil, err
 		}
 	}
@@ -250,6 +263,14 @@ func DefaultRecordKeyDir(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return RecordKeyDirFor(path, disk)
+}
+
+// RecordKeyDirFor is DefaultRecordKeyDir for a caller that already resolved
+// path: disk is the file SQLite opens for it (OpenHardenedDBDisk's result, ""
+// for an in-memory input, which is refused). The pre-#648 lookup is
+// path + ".keys" relative to the working folder at the call.
+func RecordKeyDirFor(path, disk string) (string, error) {
 	if disk == "" {
 		return "", fmt.Errorf("memory: record store %q names no database file to keep signing keys beside; set RecordStoreConfig.KeyDir or inject credentials", path)
 	}

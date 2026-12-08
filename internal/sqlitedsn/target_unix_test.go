@@ -3,9 +3,12 @@
 package sqlitedsn
 
 import (
+	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -368,4 +371,132 @@ func TestResolveTargetLexicalUsesCleanPWDOnly(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestResolveTargetLiteral (#891 Part B): under the Literal form every input
+// is a plain file name, anchored and cleaned as a Lexical plain path: "file:"
+// and ":memory:" are file names, "" and a NUL are refused, and '?', '#', '%',
+// '&', '=' and spaces are filename bytes the rendering escapes. Each policy
+// appends its own fields; the root directory is refused only under ReadWrite,
+// and a missing file resolves under every policy (a Literal input carries no
+// mode=ro or mode=rw, so nothing is stat'ed). A second resolution of Disk
+// gives the same Target. The refusals run in an empty working directory,
+// which must stay empty. Mutations: read "file:" as a URI or ":memory:" as a
+// Sentinel; anchor as Preserving (link/../x.db walks to sub/x.db); reorder
+// LiveReadOnly's fields.
+func TestResolveTargetLiteral(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	dir := t.TempDir()
+	t.Chdir(dir)
+	p := physicalDir(t, dir)
+	mkdirAll(t, filepath.Join(p, "sub", "deeper"))
+	symlinkOrSkip(t, filepath.Join(p, "sub", "deeper"), filepath.Join(p, "link"))
+	odd := p + "/a space%?#&mode=rw.db"
+	files := []struct{ input, disk string }{
+		{"x.db", p + "/x.db"},
+		{"file:x.db", p + "/file:x.db"},
+		{":memory:", p + "/:memory:"},
+		{odd, odd},
+		{"link/../x.db", p + "/x.db"},
+		{p + "/none.db", p + "/none.db"},
+		{"/", "/"},
+	}
+	pols := []struct {
+		opts  Options
+		query string
+	}{
+		{Options{Form: Literal, Policy: Snapshot}, "mode=ro&immutable=1&cache=private"},
+		{Options{Form: Literal, Policy: LiveReadOnly}, "mode=ro&_pragma=query_only%281%29"},
+		{Options{Form: Literal, Policy: LiveReadOnly, Busy: time.Second}, "_pragma=busy_timeout%281000%29&mode=ro&_pragma=query_only%281%29"},
+		{Options{Form: Literal, Policy: ReadWrite}, ""},
+	}
+	for _, pol := range pols {
+		for _, f := range files {
+			if f.disk == "/" && pol.opts.Policy == ReadWrite {
+				continue // refused below
+			}
+			want := Target{DSN: "file://" + escapedPath(f.disk), Disk: f.disk}
+			if pol.query != "" {
+				want.DSN += "?" + pol.query
+			}
+			got := resolveOK(t, f.input, pol.opts)
+			if got != want {
+				t.Errorf("ResolveTarget(%q, %+v) = %+v, want %+v", f.input, pol.opts, got, want)
+			}
+			if again := resolveOK(t, got.Disk, pol.opts); again != got {
+				t.Errorf("resolving Disk %q again = %+v, want %+v", got.Disk, again, got)
+			}
+		}
+	}
+	t.Run("refusals", func(t *testing.T) {
+		inEmptyWorkDir(t)
+		for _, pol := range pols {
+			checkReason(t, "", pol.opts, "empty database path", reasonEmpty)
+			checkReason(t, "a\x00b", pol.opts, "path has a NUL", reasonNUL)
+		}
+		checkReason(t, "/", Options{Form: Literal, Policy: ReadWrite}, "root directory", reasonRoot)
+	})
+}
+
+// TestResolveTargetLiteralStalePWD (#891 Part B, D12): a Literal path uses
+// Lexical's anchor, so a clean absolute $PWD that names another directory is
+// not used: x.db is anchored at the kernel working directory. Mutation: anchor
+// at $PWD without the os.SameFile check.
+func TestResolveTargetLiteralStalePWD(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	t.Setenv("PWD", physicalDir(t, t.TempDir()))
+	got := resolveOK(t, "x.db", Options{Form: Literal, Policy: LiveReadOnly})
+	if want := physicalDir(t, cwd) + "/x.db"; got.Disk != want {
+		t.Errorf("ResolveTarget(x.db, Literal LiveReadOnly).Disk = %q with a stale PWD, want %q", got.Disk, want)
+	}
+}
+
+// TestResolveTargetLiveReadOnlySettings (#891 Part B): every connection a
+// LiveReadOnly DSN opens, a replacement included, is query_only with the
+// requested busy_timeout, reads the seeded marker and refuses a write. The
+// marker is read through the same connection before the write, so the write
+// fails for the settings, not for a missing table. Mutations: drop
+// query_only(1) (query_only reads 0); drop the busy_timeout field (it reads 0).
+func TestResolveTargetLiveReadOnlySettings(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	dir := t.TempDir()
+	t.Chdir(dir)
+	seedMarker(t, filepath.Join(physicalDir(t, dir), "x.db"), "seed")
+	ctx := context.Background()
+	for _, tc := range []struct {
+		busy time.Duration
+		want int
+	}{{0, 0}, {time.Second, 1000}} {
+		got := resolveOK(t, "x.db", Options{Form: Literal, Policy: LiveReadOnly, Busy: tc.busy})
+		db, err := sql.Open("sqlite", got.DSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxIdleConns(0)
+		// With no idle connections kept, each Conn is a new connection.
+		for i := range 2 {
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatalf("connection %d through %q: %v", i, got.DSN, err)
+			}
+			var marker string
+			if err := conn.QueryRowContext(ctx, "SELECT v FROM marker").Scan(&marker); err != nil || marker != "seed" {
+				t.Errorf("connection %d through %q: marker = %q, %v; want %q", i, got.DSN, marker, err, "seed")
+			}
+			var queryOnly, busy int
+			if err := conn.QueryRowContext(ctx, "PRAGMA query_only").Scan(&queryOnly); err != nil || queryOnly != 1 {
+				t.Errorf("connection %d through %q: query_only = %d, %v; want 1", i, got.DSN, queryOnly, err)
+			}
+			if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busy); err != nil || busy != tc.want {
+				t.Errorf("connection %d through %q: busy_timeout = %d, %v; want %d", i, got.DSN, busy, err, tc.want)
+			}
+			if _, err := conn.ExecContext(ctx, "INSERT INTO marker VALUES ('written')"); err == nil {
+				t.Errorf("connection %d through %q: an INSERT succeeded; want it refused", i, got.DSN)
+			}
+			_ = conn.Close()
+		}
+		_ = db.Close()
+	}
 }

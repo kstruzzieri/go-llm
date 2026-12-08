@@ -18,7 +18,7 @@ import (
 // runs migrations, and re-secures the file. Test helper: production opens the
 // shared handle via openMemoryRuntime instead.
 func openMemoryStore(ctx context.Context, dbPath string) (*memory.SQLiteStore, *sql.DB, error) {
-	db, err := openMemoryDB(ctx, dbPath)
+	db, disk, err := openMemoryDB(ctx, dbPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -27,7 +27,7 @@ func openMemoryStore(ctx context.Context, dbPath string) (*memory.SQLiteStore, *
 		_ = db.Close()
 		return nil, nil, fmt.Errorf("golem: init memory store: %w", err)
 	}
-	if err := chmodDBFiles(dbPath); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		_ = db.Close()
 		return nil, nil, err
 	}
@@ -81,6 +81,7 @@ func TestMemorySystemFragment(t *testing.T) {
 }
 
 func TestOpenMemoryStoreHardening(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
 	dbPath := filepath.Join(t.TempDir(), "memories.db")
 	store, db, err := openMemoryStore(context.Background(), dbPath)
 	if err != nil {
@@ -104,6 +105,7 @@ func TestOpenMemoryStoreHardening(t *testing.T) {
 
 func newTestReplWithMemory(t *testing.T) (*replSession, string) {
 	t.Helper()
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // an inherited limit is not under test
 	dbPath := filepath.Join(t.TempDir(), "memories.db")
 	store, db, err := openMemoryStore(context.Background(), dbPath)
 	if err != nil {

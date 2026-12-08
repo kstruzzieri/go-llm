@@ -34,6 +34,9 @@ func IsFileURI(path string) bool { return strings.HasPrefix(path, "file:") }
 // created: SQLite ignores a fragment, but modernc reads it into the last query
 // value (#680).
 // FileURL rejects "". Callers handle ":memory:" before calling it.
+// Production openers use ResolveTarget; FileURL remains for
+// internal/sqlitetest.FileURI, which must never render through the resolver
+// under test (#891).
 func FileURL(path string) (*url.URL, error) {
 	if path == "" {
 		return nil, errors.New("sqlitedsn: empty database path")

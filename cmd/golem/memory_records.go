@@ -93,10 +93,10 @@ func appendAgentMemoryTools(tools []agent.Tool, records *memory.MemoryRecordStor
 	if sessn == nil {
 		return tools
 	}
-	// Every write path re-secures the DB file and its sidecars (#237 lesson).
-	// The hook rides on the library types themselves: wrapping them in a
+	// Every write path re-secures the DB file and its sidecars (#237 lesson);
+	// dbPath is the file the open used (memoryRuntime.dbPath). The hook rides on the library types themselves: wrapping them in a
 	// golem-local type would make them opaque to the Trusted approval floor.
-	secure := func() error { return chmodDBFiles(dbPath) }
+	secure := func() error { return memory.SecureResolvedDBFiles(dbPath) }
 	return append(tools,
 		agenttools.AgentMemoryCreate{S: records, WorkspaceID: workspaceID, SessionID: sid, AfterWrite: secure},
 		agenttools.AgentMemoryPromote{S: records, WorkspaceID: workspaceID, SessionID: sid, AfterWrite: secure},
@@ -109,13 +109,14 @@ type memoryRuntime struct {
 	user    *memory.SQLiteStore       // nil => user memories disabled
 	records *memory.MemoryRecordStore // nil => agent memory disabled
 	db      *sql.DB                   // shared handle; nil when nothing opened
-	dbPath  string
-	issues  []storeIssue // one per requested feature that failed
+	dbPath  string                    // the database file SQLite opened (the resolved Disk)
+	issues  []storeIssue              // one per requested feature that failed
 }
 
 // chmodMemoryDBFiles is the hardening step openMemoryRuntime ends with; a
 // variable so a test can fail it after the record store has been created.
-var chmodMemoryDBFiles = chmodDBFiles
+// It secures the opened file as named, never resolving it again.
+var chmodMemoryDBFiles = memory.SecureResolvedDBFiles
 
 // newMemoryRecordStore is the record store constructor; a variable so a test
 // can let another opener initialize agent memory right before it runs.
@@ -152,11 +153,13 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 		p, _ := memoryDBPath(getenv)
 		return both(storeIssueFor(getenv, root, 0, p, err))
 	}
-	db, err := openMemoryDB(ctx, dbPath)
+	// User-facing issues name dbPath; keys and chmods use disk, the file
+	// the open used (#891).
+	db, disk, err := openMemoryDB(ctx, dbPath)
 	if err != nil {
 		return both(storeIssueFor(getenv, root, 0, dbPath, err))
 	}
-	defer func() { _ = chmodDBFiles(dbPath) }()
+	defer func() { _ = memory.SecureResolvedDBFiles(disk) }()
 	if wantUser {
 		// Both stores run the same migration chain; a failure here is the
 		// shared file's, and the record store is not retried on it. A
@@ -170,7 +173,7 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 		rt.user = store
 	}
 	if wantRecords {
-		if si := openRecords(ctx, getenv, root, db, dbPath, emit, &rt); si.feature != 0 {
+		if si := openRecords(ctx, getenv, root, db, dbPath, disk, emit, &rt); si.feature != 0 {
 			rt.issues = append(rt.issues, si)
 		}
 	}
@@ -181,23 +184,24 @@ func openMemoryRuntime(ctx context.Context, getenv func(string) string, root str
 	// A -wal/-shm sidecar left with looser bits keeps them; re-secure.
 	// Report only still-live features: one that already failed above (e.g.
 	// record store construction) must not be reported a second time.
-	if cerr := chmodMemoryDBFiles(dbPath); cerr != nil {
+	if cerr := chmodMemoryDBFiles(disk); cerr != nil {
 		wantUser, wantRecords = rt.user != nil, rt.records != nil
 		_ = db.Close()
 		return both(storeIssueFor(getenv, root, 0, dbPath, &storeStageError{stage: storeSecure, err: cerr}))
 	}
-	rt.db, rt.dbPath = db, dbPath
+	rt.db, rt.dbPath = db, disk
 	return rt
 }
 
 // openRecords constructs the agent-memory store on db into rt.records, or
-// returns its issue. The keys live beside the file SQLite opens, as with
-// OpenRecordStore (#648): a symlinked memories.db keeps them beside its
-// target. Keys still where go-llm kept them before #648 are a move; a
-// failure that is not the signing identity's (the database, a cancellation)
-// is the shared file's, never worded as a key problem.
-func openRecords(ctx context.Context, getenv func(string) string, root string, db *sql.DB, dbPath string, emit func(string), rt *memoryRuntime) storeIssue {
-	keyDir, err := memory.DefaultRecordKeyDir(dbPath)
+// returns its issue. The keys live beside disk, the file db's open used, as
+// with OpenRecordStore (#648, #891): a symlinked memories.db keeps them
+// beside its target. dbPath is the raw path, named in issues and in the
+// pre-#648 legacy check. Keys still where go-llm kept them before #648 are a
+// move; a failure that is not the signing identity's (the database, a
+// cancellation) is the shared file's, never worded as a key problem.
+func openRecords(ctx context.Context, getenv func(string) string, root string, db *sql.DB, dbPath, disk string, emit func(string), rt *memoryRuntime) storeIssue {
+	keyDir, err := memory.RecordKeyDirFor(dbPath, disk)
 	if le := (*memory.LegacyKeyDirError)(nil); errors.As(err, &le) {
 		return storeIssue{feature: featureAgentMemory, cause: storeKeysLegacy, resource: le.Legacy, dest: le.KeyDir}
 	}
