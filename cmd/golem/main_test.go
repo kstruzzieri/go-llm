@@ -28,6 +28,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/fingerprint"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -549,7 +550,7 @@ func TestMainFeedbackConstructionGate(t *testing.T) {
 	root := t.TempDir()
 	paths, opens := 0, 0
 	getenv := func(string) string { paths++; return t.TempDir() }
-	opener := func(context.Context, string, string, func(string)) (*feedbackService, error) {
+	opener := func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 		opens++
 		return nil, errors.New("open failed")
 	}
@@ -560,7 +561,7 @@ func TestMainFeedbackConstructionGate(t *testing.T) {
 	}
 	db := filepath.Join(t.TempDir(), "feedback.db")
 	service, issue = openConfiguredFeedback(context.Background(), true, root, db, getenv, func(string) {}, opener)
-	if want := (storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, db), explicit: true}); service != nil || opens != 1 || issue != want {
+	if want := (storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, db, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite}), explicit: true}); service != nil || opens != 1 || issue != want {
 		t.Fatalf("open failure: service=%v issue=%+v opens=%d; want %+v", service, issue, opens, want)
 	}
 }
@@ -590,7 +591,7 @@ func TestRunFeedbackConstructionGate(t *testing.T) {
 				svc = feedbackServiceForStore(root, &feedbackBlockingStore{}, feedbackTestWarn(t))
 			}
 			err := run(append(append([]string{}, baseArgs...), tc.args...), stdin, stdout, stderr, runHooks{
-				openFeedback: func(context.Context, string, string, func(string)) (*feedbackService, error) {
+				openFeedback: func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 					opens++
 					if svc != nil {
 						return svc, nil
@@ -794,7 +795,7 @@ func TestRunRendersCumulativeFeedbackShutdownReport(t *testing.T) {
 	errStop := errors.New("stop after startup")
 
 	err := run([]string{"-config", configPath, "-root", root, "-feedback", "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
-		openFeedback: func(context.Context, string, string, func(string)) (*feedbackService, error) {
+		openFeedback: func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 			return svc, nil
 		},
 		startAutoIndex: func() func() { return func() {} },
@@ -869,7 +870,7 @@ func TestRunShutdownDrainsBorrowedWeighterBeforeFeedbackClose(t *testing.T) {
 
 			releaseResult := make(chan error, 1)
 			err := run(args, stdin, stdout, stderr, runHooks{
-				openFeedback: func(context.Context, string, string, func(string)) (*feedbackService, error) {
+				openFeedback: func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 					return svc, nil
 				},
 				startAutoIndex: func() func() {
@@ -2577,8 +2578,8 @@ func TestFatalDispatchSingleEntry(t *testing.T) {
 		"   local/dispatch-model is not declared with chat, stream and tool_call\n" +
 		"   Golem does not start.\n" +
 		"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for local/dispatch-model in"
-	if !strings.HasPrefix(part, want) || flat(part[len(want):]) != flat(cfg+", then restart golem (see docs/golem.md, Capability checks)") {
-		t.Errorf("fatal rendering =\n%s\nwant\n%s %s, then restart golem ...", part, want, cfg)
+	if !strings.HasPrefix(part, want) || flat(part[len(want):]) != flat(cfg+", then run again (see docs/golem.md, Capability checks)") {
+		t.Errorf("fatal rendering =\n%s\nwant\n%s %s, then run again ...", part, want, cfg)
 	}
 }
 
@@ -2644,7 +2645,7 @@ func TestFatalSummaryNotRepeated(t *testing.T) {
 	const want = "golem: model recommendation could not list any models\n" +
 		"   Golem does not start.\n" +
 		"   Fix: check that p is running at http://127.0.0.1:1, or fix its base_url in ~/proj/models.json\n"
-	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}, false); got != want {
+	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}, false, false); got != want {
 		t.Errorf("rendered =\n%q\nwant\n%q", got, want)
 	}
 }
@@ -2926,7 +2927,7 @@ func TestFatalLineOneGolemPrefix(t *testing.T) {
 	}
 }
 
-// fatalLine's escaped branches, a question that could not be shown and a
+// fatalLine's admission branches, a question that could not be shown and a
 // destination denial, also print one "golem: " when a caller wrapped the
 // error as "golem: ...".
 func TestFatalLineEscapedBranchesOneGolemPrefix(t *testing.T) {
@@ -2935,9 +2936,9 @@ func TestFatalLineEscapedBranchesOneGolemPrefix(t *testing.T) {
 		err  error
 		want string
 	}{
-		{fmt.Errorf("golem: /compact: %w", questionNotShown(errors.New("broken pipe"))),
-			"golem: /compact: the question could not be shown: broken pipe\n"},
-		{fmt.Errorf("golem: %w", denied), "golem: " + denied.Error() + "\n"},
+		{fmt.Errorf("golem: %w", &commandConsentError{command: "/compact", err: questionNotShown(errors.New("broken pipe"))}),
+			"golem: /compact: the question could not be shown, so no answer was accepted\n"},
+		{fmt.Errorf("golem: %w", denied), "golem: destination provider oc not admitted for agent\n"},
 	} {
 		if got := fatalLine(tc.err, repairFacts{}, consoleStyle{false, 80}); got != tc.want {
 			t.Errorf("fatalLine(%q) = %q, want %q", tc.err, got, tc.want)

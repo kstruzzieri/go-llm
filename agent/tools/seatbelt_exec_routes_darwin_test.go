@@ -13,6 +13,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,8 +64,15 @@ func buildSeatbeltExeArgs(t *testing.T, cc, dir, name, src string, extraArgs []s
 	args := append([]string{cfile, "-o", out}, extraArgs...)
 	build := exec.CommandContext(ctx, cc, args...)
 	build.Env = []string{"PATH=/usr/bin:/bin", "TMPDIR=" + t.TempDir()}
+	// A failure prints fixed text: the compiler's output can hold fixture
+	// paths and install names.
 	if b, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build %s: %v\n%s", name, err, b)
+		code := -1
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		}
+		t.Fatalf("compiling a fixture failed: exit %d, %d bytes of compiler output", code, len(b))
 	}
 	return out
 }

@@ -35,7 +35,7 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
 	resolveValue := value
@@ -47,7 +47,7 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 	}
 	resolved, ignored, err := resolveThinkOptions(ctx, sess.thinkModels, sess.selection.chain, resolveValue)
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
 	if err != nil {
@@ -65,11 +65,11 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
 	if err := sess.runtime.Replace(sess.baseSystem, sess.tools[sess.readToolCount:], candidate); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting could not be applied"))
 		return
 	}
 	_, _ = fmt.Fprintln(out, formatThinkOptions(candidate))
@@ -156,13 +156,13 @@ func (t *thinkIgnored) notice() string {
 	if t == nil {
 		return ""
 	}
-	return fmt.Sprintf("think: model %s does not support thinking; -think ignored", rawArgsLine(t.model))
+	return fmt.Sprintf("think: model %s does not support thinking; -think ignored", capCleaned(t.model, rawArgsLine))
 }
 
 // problem is the startup needs-attention entry for t.
 func (t thinkIgnored) problem() attentionEntry {
 	return attentionEntry{
-		headline:    parts("-think was ignored: ", field(t.model), " does not support thinking"),
+		headline:    parts("-think was ignored: ", cappedNamePart(t.model), " does not support thinking"),
 		consequence: "Golem works without thinking.",
 		fix:         parts("drop ", keep("-think"), ", or pick a model that supports thinking"),
 	}

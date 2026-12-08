@@ -685,6 +685,188 @@
       "artifacts": []
     },
     {
+      "id": "PATH-SEATBELT-LIBRARY-READ",
+      "source": "issue-923",
+      "requirement": "Under the Seatbelt backend a program outside the workspace that weak-links three files and opens each reads only the eligible one: a valid Mach-O library inside an excluded credential store (a synthetic home's .ssh) and a plain text file named as a library both fail with EPERM, while a library outside every blocked place is granted and read. A copy of the program built in the workspace is refused that library too, the profile names none of the refused paths, and no fixture content reaches the command's output. Outside this row: a process outside the sandbox running as the same user can swap or edit a granted library or link after admission, and the command can then read what is there for the job's lifetime; a program outside the workspace that the model wrote in an earlier session still has its load commands read, and gets only single-named Mach-O libraries outside the excluded stores; and a library host whose agent can write outside the workspace during the same session brings that case back (see the SandboxConfig doc comment).",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLinkedLibrariesHostile",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLinkedLibrariesHostile"
+        }
+      ],
+      "profiles": [
+        "seatbelt"
+      ],
+      "mutations": [
+        "M-501",
+        "M-503",
+        "M-543"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "PATH-SEATBELT-LIBRARY-SCOPE",
+      "source": "issue-923",
+      "requirement": "The Seatbelt library walk grants a read-only file literal only to a regular MH_DYLIB with one name, one install name and this CPU's plain slice, opened without following a link or blocking and checked on the descriptor it parses, and a metadata literal only to a link on its route that its read roots, the system roots and today's profile do not already cover. A link outside the system roots that leads to an already-readable regular file under a reviewed system root earns its metadata literal only, never a file literal, and that file is not opened. It grants nothing for a program that is not the approved object or carries LC_DYLD_ENVIRONMENT, nor through a program or route that passes through the workspace, the scratch source, the temp base, the data-volume root or an excluded credential or go-llm store, by spelling or by identity. Over a work bound (512 images, 8192 candidate attempts, 16 MiB of load commands, 64 run paths per image, 65536 route nodes, each charged as it is observed on any route, found, missing or refused), when its context ends or when it sees a library change during the walk, it grants nothing at all; a spelling or link target over 1024 bytes is refused before it is followed. When the library literals would make the wrapped launch's arguments and environment larger than 512 KiB, sized with the argument list the spawner passes, prepare uses today's profile with no library grant and no re-check. A library, link or route folder that changed after the walk, on a route that added a literal or led to an image that did, refuses the command at prepare's admission check and at dispatch with the fixed retry error; a changed exclusion refuses it when the rebuilt exclusion set blocks a node on such a route. A route that added nothing is not re-checked. Outside this row: changes by a same-user process after admission, a program the model wrote outside the workspace in an earlier session, and a library host whose agent can write outside the workspace in the same session (see PATH-SEATBELT-LIBRARY-READ).",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesRefusals",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesRefusals"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesExclusionLeaf",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesExclusionLeaf"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesBounds",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesBounds"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesFileChangedDuringWalk",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesFileChangedDuringWalk"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesOneRoutePerSpelling",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesOneRoutePerSpelling"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesUnchanged",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesUnchanged"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesUnchangedContributingRoute",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesUnchangedContributingRoute"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesUnchangedDirectories",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesUnchangedDirectories"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPrepareRefusesChangedLibrary",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltPrepareRefusesChangedLibrary"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltDispatchRefusesChangedLibrary",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltDispatchRefusesChangedLibrary"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPrepareLaunchBudget",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltPrepareLaunchBudget"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltLibrariesSystemRootLeafMetadataOnly",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltLibrariesSystemRootLeafMetadataOnly"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPrepareGrantsLinkedLibraries",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltPrepareGrantsLinkedLibraries"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestSeatbeltPrepareRecheckSkipsRedundantRoute",
+          "file": "agent/tools/seatbelt_libraries_darwin_test.go",
+          "func": "TestSeatbeltPrepareRecheckSkipsRedundantRoute"
+        }
+      ],
+      "profiles": [
+        "seatbelt"
+      ],
+      "mutations": [
+        "M-501",
+        "M-502",
+        "M-503",
+        "M-504",
+        "M-505",
+        "M-506",
+        "M-507",
+        "M-508",
+        "M-509",
+        "M-510",
+        "M-511",
+        "M-512",
+        "M-513",
+        "M-514",
+        "M-515",
+        "M-516",
+        "M-517",
+        "M-518",
+        "M-519",
+        "M-520",
+        "M-521",
+        "M-522",
+        "M-523",
+        "M-524",
+        "M-525",
+        "M-526",
+        "M-527",
+        "M-528",
+        "M-529",
+        "M-530",
+        "M-531",
+        "M-532",
+        "M-533",
+        "M-534",
+        "M-535",
+        "M-536",
+        "M-537",
+        "M-538",
+        "M-539",
+        "M-540",
+        "M-541",
+        "M-542",
+        "M-543",
+        "M-544",
+        "M-545",
+        "M-546",
+        "M-547",
+        "M-548",
+        "M-549",
+        "M-550",
+        "M-551",
+        "M-552",
+        "M-553"
+      ],
+      "artifacts": []
+    },
+    {
       "id": "MUT-WRITE",
       "source": "issue-452:53",
       "requirement": "A parent directory substituted at any write phase (before and after the temporary file, before the rename) never lets the write reach the outside-root or guard-denied sibling canaries (#552).",

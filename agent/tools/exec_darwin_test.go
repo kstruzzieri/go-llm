@@ -902,16 +902,17 @@ func TestSeatbeltStartReplacementRaceLeavesForeignDir(t *testing.T) {
 // --- Behavioral acceptance: real processes under real sandbox-exec ---
 
 // requireSeatbeltCapability gates behavioral tests on the real active probe.
-// Default mode skips with the probe's reason (e.g. a nested-sandbox host);
+// Default mode skips (e.g. on a nested-sandbox host);
 // GO_LLM_REQUIRE_SEATBELT=1 turns the skip into a hard failure so the release
-// gate cannot silently pass without exercising confinement.
+// gate cannot silently pass without exercising confinement. Both say fixed
+// text: the probe's error can carry what the probe command printed.
 func requireSeatbeltCapability(t *testing.T) {
 	t.Helper()
 	if _, err := newSeatbeltExecBackend(seatbeltTestCfg()); err != nil {
 		if os.Getenv("GO_LLM_REQUIRE_SEATBELT") == "1" {
-			t.Fatalf("GO_LLM_REQUIRE_SEATBELT=1 but Seatbelt is unavailable: %v", err)
+			t.Fatal("GO_LLM_REQUIRE_SEATBELT=1 but Seatbelt is unavailable on this host")
 		}
-		t.Skipf("Seatbelt unavailable on this host: %v", err)
+		t.Skip("Seatbelt unavailable on this host")
 	}
 }
 
@@ -1037,19 +1038,38 @@ func realSeatbeltRun(t *testing.T, cfg SandboxConfig, ws string, argv []string, 
 // seatbeltRunWith is realSeatbeltRun over a caller-built backend.
 func seatbeltRunWith(t *testing.T, backend commandRunner, ws string, argv []string, extraEnv ...string) execResult {
 	t.Helper()
+	return seatbeltRunWithOpts(t, backend, ws, argv, seatbeltRunOpts{env: extraEnv})
+}
+
+// seatbeltRunOpts are the optional parts of seatbeltRunWithOpts's spec.
+type seatbeltRunOpts struct {
+	env          []string     // appended to the sanitized base env
+	rootIdentity os.FileInfo  // spec.RootIdentity
+	notice       func(string) // spec.sandboxNotice, the operator's sink
+	fixed        bool         // an infra failure reports fixed text: no argv, error or stderr
+}
+
+// seatbeltRunWithOpts is seatbeltRunWith with opts applied to the spec.
+func seatbeltRunWithOpts(t *testing.T, backend commandRunner, ws string, argv []string, opts seatbeltRunOpts) execResult {
+	t.Helper()
 	spec := execSpec{
 		Path:          argv[0],
 		Argv:          argv,
 		Dir:           ws,
-		Env:           append([]string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}, extraEnv...),
+		Env:           append([]string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}, opts.env...),
 		WorkspaceRoot: ws,
 		ExeIdentity:   execIdentityOf(t, argv[0]),
+		RootIdentity:  opts.rootIdentity,
 		Screen:        testScreen(),
+		sandboxNotice: opts.notice,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	res, err := backend.Run(ctx, spec)
-	if err != nil {
+	switch {
+	case err != nil && opts.fixed:
+		t.Fatalf("infra failure running the command (stderr %d bytes)", len(res.Stderr))
+	case err != nil:
 		t.Fatalf("infra failure running %q: %v (stderr: %s)", argv, err, res.Stderr)
 	}
 	return res

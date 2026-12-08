@@ -65,6 +65,17 @@ var ErrSandboxPolicy = errors.New("tools: sandbox policy unavailable")
 // backend may enforce stricter isolation but must never silently provide
 // less. The zero value is the compatibility exception and means direct host
 // execution with no isolation.
+//
+// Under SandboxRuntimeSeatbelt a command may also read its approved program's
+// own linked libraries (#923), one file literal each, never a folder. The walk
+// that finds them trusts nothing in, or reached through, the places this
+// backend can name as writable by the model: the workspace, the source a
+// scratch run was copied from and the temp base. A host whose agent can also
+// write elsewhere during the same session (another tool, an MCP server) must
+// treat a program written there as the model's: its load commands are read,
+// and it can obtain any single-named Mach-O library for this CPU outside the
+// excluded credential and go-llm stores. A same-user process outside the
+// sandbox can still swap a granted library after the last admission check.
 type SandboxConfig struct {
 	Runtime      SandboxRuntime
 	AllowNetwork bool

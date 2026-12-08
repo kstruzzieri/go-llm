@@ -147,6 +147,7 @@ func (w *machineWriter) buildResult(res agent.Result, runErr error) headlessResu
 	if terminal == nil {
 		msg := "run produced no terminal event"
 		if runErr != nil {
+			//golem:machine-line golem.result.v1 error.message for a run with no terminal event
 			msg = runFailureMessage("", runErr)
 		}
 		code := resultCodeInvalidRequest
@@ -159,6 +160,7 @@ func (w *machineWriter) buildResult(res agent.Result, runErr error) headlessResu
 		return rec
 	}
 	if terminal.Type != "run.canceled" && canaryAborted(runErr) {
+		//golem:machine-line golem.result.v1 error.message for a canary after the terminal event
 		rec.Error = &headlessResultError{Code: "internal", Message: runFailureMessage("", runErr)}
 		rec.Grounding = nil
 		return rec

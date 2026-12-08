@@ -152,8 +152,10 @@ func TestOneShot_RunErrorToStderrNonzero(t *testing.T) {
 	if stdout.String() != "" {
 		t.Errorf("failed run must write nothing to stdout, got %q", stdout.String())
 	}
-	if !strings.Contains(stderr.String(), "model unreachable") {
-		t.Errorf("stderr must carry the failure reason:\n%s", stderr.String())
+	// An untyped error is foreign text: the line names golem's fallback, not
+	// the error's words.
+	if !strings.Contains(stderr.String(), "error: the run failed\n") || strings.Contains(stderr.String(), "model unreachable") {
+		t.Errorf("stderr must carry golem's failure line and no foreign text:\n%s", stderr.String())
 	}
 }
 

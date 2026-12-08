@@ -61,7 +61,7 @@ func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []s
 		RuntimeDigests: runtimeDigests(c.cfg, name, models, c.listings[name]),
 	})
 	if err != nil {
-		return reportCheckError(ctx, errOut, name, err)
+		return reportCheckError(ctx, errOut, name, models, err)
 	}
 	if err := printCheckPlan(errOut, plan); err != nil {
 		return fmt.Errorf("write check plan for provider %s: %w", quotedField(name), err)
@@ -78,7 +78,7 @@ func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []s
 		},
 	})
 	if err != nil {
-		return reportCheckError(ctx, errOut, name, err)
+		return reportCheckError(ctx, errOut, name, models, err)
 	}
 	for _, it := range plan.Items {
 		if !reported[it.Model] {
@@ -117,23 +117,34 @@ func runtimeDigests(cfg *config.Config, providerName string, models []string, li
 	return digests
 }
 
+// maxCheckBatch is configio's ceiling on distinct models in one check plan;
+// configio does not export it, so TestCheckBatchCeiling pins this copy to
+// PlanCheck's boundary (25 plans, 26 refuses).
+const maxCheckBatch = 25
+
 // reportCheckError prints why provider name was not checked and returns nil,
 // or returns ctx's error once the caller cancelled. The error is quoted and
-// cleaned: it can name config values.
-func reportCheckError(ctx context.Context, errOut io.Writer, name string, err error) error {
+// cleaned: it can name config values. models is what the check was asked to
+// plan: a refused batch counts its distinct IDs as PlanCheck does.
+func reportCheckError(ctx context.Context, errOut io.Writer, name string, models []string, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	// The code is configio's bounded word; the cause is the failure view's,
+	// never the error's own text (#917).
 	code, _ := configio.CodeOf(err)
+	head := "check: provider " + cappedQuotedField(name) + " not checked"
 	switch {
 	case code == configio.CodeBatchTooLarge:
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %s; keep fewer of its models in the agent chain\n", quotedField(name), code, quotedField(err.Error()))
+		distinct := len(slices.Compact(slices.Sorted(slices.Values(models))))
+		_, _ = fmt.Fprintf(errOut, "%s (%s): %s; keep fewer of its models in the agent chain\n", head, code,
+			describeFailure(err).line(fmt.Sprintf("%d distinct models; one check takes at most %d", distinct, maxCheckBatch)))
 	case errors.Is(err, provider.ErrEvidenceUnreadable):
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked: %s\n", quotedField(name), evidenceUnreadableReason)
+		_, _ = fmt.Fprintf(errOut, "%s: %s\n", head, evidenceUnreadableReason)
 	case code != "":
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked (%s): %s\n", quotedField(name), code, quotedField(err.Error()))
+		_, _ = fmt.Fprintf(errOut, "%s (%s): %s\n", head, code, describeFailure(err).line("the check could not complete"))
 	default:
-		_, _ = fmt.Fprintf(errOut, "check: provider %s not checked: %s\n", quotedField(name), quotedField(err.Error()))
+		_, _ = fmt.Fprintf(errOut, "%s: %s\n", head, describeFailure(err).line("the check could not complete"))
 	}
 	return nil
 }
@@ -201,5 +212,9 @@ func (c *modelsCheck) printResult(w io.Writer, r configio.CheckResult) {
 	case r.Code == "" && len(r.Answers) > 0 && c.store != nil:
 		saved = "not saved (store write failed)"
 	}
-	_, _ = fmt.Fprintf(w, "check result %s: %s; %s sent; %s\n", quotedField(r.Model), outcome, plural(r.Requests, "request", "requests"), saved)
+	quoteName := quotedField
+	if r.Code != "" {
+		quoteName = cappedQuotedField
+	}
+	_, _ = fmt.Fprintf(w, "check result %s: %s; %s sent; %s\n", quoteName(r.Model), outcome, plural(r.Requests, "request", "requests"), saved)
 }

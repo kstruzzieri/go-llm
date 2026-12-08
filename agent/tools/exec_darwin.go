@@ -234,7 +234,7 @@ type seatbeltProbeFunc func(context.Context, *seatbeltBackend) error
 // are command input, never policy (D5).
 const seatbeltTempBase = "/private/tmp"
 
-// seatbeltMaxSymlinkHops bounds the approved executable's symlink walk. It
+// seatbeltMaxSymlinkHops bounds one seatbeltWalkLinks walk. It
 // exceeds the kernel's MAXSYMLINKS (32), so every chain the kernel can
 // resolve fits; a longer chain could never launch and fails closed.
 const seatbeltMaxSymlinkHops = 40
@@ -411,6 +411,14 @@ func seatbeltTempCleanup(dir string, created os.FileInfo) func() error {
 // re-resolves that spelling at launch; a swap after this check stays the
 // documented residual, still confined by the profile.
 //
+// The profile also grants the approved program's own linked libraries
+// (seatbeltLinkedLibraries, #923), one read literal per file and one
+// metadata literal per link, when they add a literal and the launch fits
+// seatbeltLaunchBudget; the layout then carries the re-check (admitted) of
+// the routes that added one and of the images that led to them, which
+// admissionCheck runs. Otherwise the profile is today's, byte for byte,
+// with today's admission.
+//
 // It also returns the workspace walk the profile came from, the before-layout
 // of the post-run check (holdNewGit), with the execution workspace pinned.
 func (b *seatbeltBackend) prepare(spec execSpec) (execSpec, sandboxGitLayout, func() error, error) {
@@ -520,6 +528,20 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 		return fail(err)
 	}
 	ancestors = append(ancestors, literals...)
+	// The approved program's own linked libraries (#923): a file literal for
+	// each library, a metadata literal for each link on the way that today's
+	// profile lacks, nothing for anything the walk refuses. No usable home
+	// means no grant.
+	known := make(map[string]bool, len(ancestors))
+	for _, a := range ancestors {
+		known[a] = true
+	}
+	home, _ := os.UserHomeDir()
+	libs := seatbeltLinkedLibraries(ctx, seatbeltLibraryScope{
+		exeSpelled: spec.Path, canonExe: canonExe, exeIdentity: spec.ExeIdentity,
+		workspaceRoot: spec.WorkspaceRoot, rootIdentity: spec.RootIdentity, tempBase: canonBase,
+		systemRoots: sysRoots, readRoots: readRoots, home: home, getenv: os.Getenv, knownLinks: known,
+	})
 	// The workspace walk rejects an inode linked outside the workspace and
 	// finds the git layout whose metadata the profile denies writes to (#721).
 	// It is also the last workspace walk before spawn: a change after it is
@@ -545,7 +567,7 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 	}
 	layout = walked
 	layout.pin, layout.root = pin, spec.WorkspaceRoot
-	profile, err := buildSeatbeltProfile(seatbeltPolicy{
+	policy := seatbeltPolicy{
 		workspaceRoot:     spec.WorkspaceRoot,
 		tempRoot:          canonTemp,
 		exePath:           canonExe,
@@ -555,9 +577,36 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 		gitDirs:           layout.gitDirs,
 		gitReadOnlyDirs:   layout.moduleReadOnly,
 		gitIntermediates:  layout.intermediates,
-	})
+	}
+	profile, err := buildSeatbeltProfile(policy)
 	if err != nil {
 		return fail(err)
+	}
+	env := append(sandboxChildEnv(spec.Env, canonTemp), b.toolchain.EffectiveEnv(canonTemp)...)
+	argv := func(prof string) []string {
+		return append([]string{"sandbox-exec", "-p", prof, spec.Path}, spec.Argv[1:]...)
+	}
+	// The library literals join today's profile only when they add a literal
+	// it lacks and the launch still fits its budget; otherwise the command
+	// gets today's profile, byte for byte, and today's admission. A builder
+	// refusal (which the walk's own checks rule out) also keeps today's, so
+	// no library path reaches an error.
+	if len(libs.files)+len(libs.links) > 0 {
+		policy.metadataAncestors = append(slices.Clone(ancestors), libs.links...)
+		policy.libraryPaths = libs.files
+		with, err := buildSeatbeltProfile(policy)
+		// Sized as the spawner launches it: argv[0] is wrapped.Path.
+		launch := append([]string{b.execPath}, argv(with)[1:]...)
+		if err == nil && with != profile && seatbeltLaunchSize(launch, env) <= seatbeltLaunchBudget {
+			profile = with
+		} else {
+			libs = seatbeltLibraries{}
+		}
+	}
+	// After the workspace walk replaced the layout: admission re-walks what
+	// the grant came from (#923).
+	if len(libs.routes) > 0 {
+		layout.admitted = libs.unchanged
 	}
 	// Last, as bwrap does: an inheritable descriptor crosses the profile's
 	// write and network boundary, which Seatbelt never re-checks on it.
@@ -568,9 +617,9 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 		return fail(err)
 	}
 	wrapped := spec
-	wrapped.Env = append(sandboxChildEnv(spec.Env, canonTemp), b.toolchain.EffectiveEnv(canonTemp)...)
+	wrapped.Env = env
 	wrapped.Path = b.execPath
-	wrapped.Argv = append([]string{"sandbox-exec", "-p", profile, spec.Path}, spec.Argv[1:]...)
+	wrapped.Argv = argv(profile)
 	return wrapped, layout, cleanup, nil
 }
 
@@ -578,11 +627,39 @@ func (b *seatbeltBackend) prepareContext(ctx context.Context, spec execSpec) (ex
 // longer names the directory prepare pinned and walked.
 var errSeatbeltWorkspaceMoved = errors.New("tools: sandbox workspace moved or replaced before spawn")
 
+// errSeatbeltLibraryChanged refuses a command when something on a route
+// the profile's library grant came from changed after prepare checked it
+// (#923). Fixed text: it never names a library.
+var errSeatbeltLibraryChanged = errors.New("tools: a library the program links changed since the sandbox profile was built; retry")
+
+// seatbeltLaunchBudget caps the wrapped argument list and environment
+// together: half of this host's ARG_MAX (1 MiB), so the library literals
+// can never turn a launch that fits today into E2BIG (#923).
+const seatbeltLaunchBudget = 512 << 10
+
+// seatbeltLaunchSize is what argv and env take of ARG_MAX: each string and
+// its terminator, a pointer to each, and each array's NULL terminator.
+func seatbeltLaunchSize(argv, env []string) int {
+	n := 16
+	for _, s := range argv {
+		n += len(s) + 1 + 8
+	}
+	for _, s := range env {
+		n += len(s) + 1 + 8
+	}
+	return n
+}
+
 // admissionCheck refuses a command whose workspace moved or replaced since
-// its pin, or whose admission context has ended.
+// its pin, whose library grant's routes changed since prepare walked them
+// (before.admitted, #923), or whose admission context has ended. An ended
+// context keeps its own error, even when it ended the re-walk.
 func admissionCheck(ctx context.Context, before sandboxGitLayout) error {
 	if !sameWorkspaceRoot(before) {
 		return errSeatbeltWorkspaceMoved
+	}
+	if before.admitted != nil && !before.admitted(ctx) && ctx.Err() == nil {
+		return errSeatbeltLibraryChanged
 	}
 	return ctx.Err()
 }
@@ -602,8 +679,9 @@ func (b *seatbeltBackend) dispatch(ctx context.Context, before sandboxGitLayout,
 	return nil
 }
 
-// joinNotes is a private-temp note, when there is one, then the post-run
-// check's notes, one per line: a background job's cleanup note.
+// joinNotes is a private-temp note, when there is one, then held (the
+// blocked-load hint and the post-run check's notes), one per line: a
+// background job's cleanup note.
 func joinNotes(temp string, held []string) string {
 	if temp != "" {
 		held = append([]string{temp}, held...)
@@ -611,50 +689,143 @@ func joinNotes(temp string, held []string) string {
 	return strings.Join(held, "\n")
 }
 
-// seatbeltSymlinkChain resolves the approved spelling one component at a time
-// and returns every symlink it traverses, file or directory, at its
-// canonical-parent spelling: the path Seatbelt checks when execvp reads that
-// link. The walk must end at canonExe, the target the identity check
-// approved; any other end, or more than seatbeltMaxSymlinkHops links, fails
-// closed.
-func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
-	var links []string
-	resolved := "/"
-	rest := strings.Split(spelled, "/")
-	for len(rest) > 0 {
-		name := rest[0]
-		rest = rest[1:]
+// seatbeltWalkNode is one node a symlink walk observed: its path (a link at
+// its canonical-parent spelling), its Lstat info and, for a link, its target
+// text.
+type seatbeltWalkNode struct {
+	path   string
+	info   os.FileInfo
+	target string // links only
+}
+
+// errSeatbeltWalkRefused ends a walk whose allow callback refused a node.
+// Internal: never shown.
+var errSeatbeltWalkRefused = errors.New("tools: seatbelt walk refused a node")
+
+// errSeatbeltWalkHops ends a walk past seatbeltMaxSymlinkHops links.
+var errSeatbeltWalkHops = fmt.Errorf("tools: seatbelt walk traverses more than %d symlinks", seatbeltMaxSymlinkHops)
+
+// seatbeltLstat and seatbeltReadlink are the walk's filesystem calls, a seam
+// so tests can record lookup order.
+var (
+	seatbeltLstat    = os.Lstat
+	seatbeltReadlink = os.Readlink
+)
+
+// seatbeltWalkLinks resolves spelled one component at a time from "/", as the
+// kernel does, never cleaning it lexically, and returns every symlink it
+// traverses, file or directory, at its canonical-parent spelling with its
+// Lstat info and target text, and the node it ends on. Every node it observes
+// (the root, each directory, each link, the leaf) goes to allow (nil allows
+// all) right after its Lstat, before the walk reads it, descends into it or
+// applies a following "." or ".."; a refusal ends the walk with
+// errSeatbeltWalkRefused, whatever cause allow gave, so it never reads as a
+// not-found error. ".." climbs the resolved route, so it applies only after
+// every link before it has resolved. Only a directory takes a further
+// component, checked on the node as observed and before any lookup under
+// it: "." or ".." or a trailing slash after anything else is
+// syscall.ENOTDIR, and a name after it is the *fs.PathError (lstat, ENOTDIR)
+// the kernel would give that lookup, never fs.ErrNotExist. Lstat and Readlink
+// failures come back as the filesystem returned them, so a missing component
+// is fs.ErrNotExist. A link target longer than seatbeltLibraryMaxPath ends
+// the walk as a refusal (errSeatbeltWalkRefused) before it is followed.
+func seatbeltWalkLinks(spelled string, allow func(seatbeltWalkNode) error) ([]seatbeltWalkNode, seatbeltWalkNode, error) {
+	var none seatbeltWalkNode
+	observe := func(p string) (seatbeltWalkNode, error) {
+		fi, err := seatbeltLstat(p)
+		if err != nil {
+			return none, err
+		}
+		n := seatbeltWalkNode{path: p, info: fi}
+		if allow != nil && allow(n) != nil {
+			return none, fmt.Errorf("tools: seatbelt walk symlinks: %w", errSeatbeltWalkRefused)
+		}
+		return n, nil
+	}
+	root, err := observe("/")
+	if err != nil {
+		return nil, none, err
+	}
+	route := []seatbeltWalkNode{root} // symlink-free; each node is in the one before
+	var links []seatbeltWalkNode
+	// pending holds what is left of the spelling and of each link target
+	// being walked, innermost last. Components are cut off one at a time, so
+	// a hop never copies what remains.
+	pending := []string{spelled}
+	for len(pending) > 0 {
+		top := len(pending) - 1
+		name, after, more := strings.Cut(pending[top], "/")
+		if more {
+			pending[top] = after
+		} else {
+			pending = pending[:top]
+		}
+		cur := route[len(route)-1]
+		if !cur.info.IsDir() {
+			if name == "" || name == "." || name == ".." {
+				return nil, none, syscall.ENOTDIR
+			}
+			return nil, none, &os.PathError{Op: "lstat", Path: filepath.Join(cur.path, name), Err: syscall.ENOTDIR}
+		}
 		switch name {
 		case "", ".":
 			continue
 		case "..":
-			resolved = filepath.Dir(resolved)
+			if len(route) > 1 {
+				route = route[:len(route)-1]
+			}
 			continue
 		}
-		next := filepath.Join(resolved, name)
-		fi, err := os.Lstat(next)
+		n, err := observe(filepath.Join(cur.path, name))
 		if err != nil {
-			return nil, fmt.Errorf("tools: seatbelt walk executable symlinks: %w", err)
+			return nil, none, err
 		}
-		if fi.Mode()&os.ModeSymlink == 0 {
-			resolved = next
+		if n.info.Mode()&os.ModeSymlink == 0 {
+			route = append(route, n)
 			continue
 		}
 		if len(links) == seatbeltMaxSymlinkHops {
-			return nil, fmt.Errorf("tools: seatbelt executable %q traverses more than %d symlinks", spelled, seatbeltMaxSymlinkHops)
+			return nil, none, errSeatbeltWalkHops
 		}
-		links = append(links, next)
-		target, err := os.Readlink(next)
-		if err != nil {
-			return nil, fmt.Errorf("tools: seatbelt walk executable symlinks: %w", err)
+		if n.target, err = seatbeltReadlink(n.path); err != nil {
+			return nil, none, err
 		}
-		if filepath.IsAbs(target) {
-			resolved = "/"
+		// Checked before the target is followed, so an over-long target
+		// refuses the candidate rather than reading as a miss. symlink(2)
+		// refuses a target of MAXPATHLEN bytes or more, so on a local volume
+		// only a substituted Readlink reaches this.
+		if len(n.target) > seatbeltLibraryMaxPath {
+			return nil, none, fmt.Errorf("tools: seatbelt walk symlinks: link target too long: %w", errSeatbeltWalkRefused)
 		}
-		rest = append(strings.Split(target, "/"), rest...)
+		links = append(links, n)
+		if filepath.IsAbs(n.target) {
+			route = route[:1]
+		}
+		pending = append(pending, n.target)
 	}
-	if resolved != canonExe {
-		return nil, fmt.Errorf("tools: seatbelt executable %q resolves to %q, not the approved target %q", spelled, resolved, canonExe)
+	return links, route[len(route)-1], nil
+}
+
+// seatbeltSymlinkChain walks the approved spelling (seatbeltWalkLinks) and
+// returns every symlink it traverses at its canonical-parent spelling: the
+// path Seatbelt checks when execvp reads that link. The walk must end at
+// canonExe, the target the identity check approved; any other end, or more
+// than seatbeltMaxSymlinkHops links, fails closed, as does a link target
+// longer than MAXPATHLEN, which a local volume cannot hold.
+func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
+	nodes, leaf, err := seatbeltWalkLinks(spelled, nil)
+	if errors.Is(err, errSeatbeltWalkHops) {
+		return nil, fmt.Errorf("tools: seatbelt executable %q traverses more than %d symlinks", spelled, seatbeltMaxSymlinkHops)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("tools: seatbelt walk executable symlinks: %w", err)
+	}
+	if leaf.path != canonExe {
+		return nil, fmt.Errorf("tools: seatbelt executable %q resolves to %q, not the approved target %q", spelled, leaf.path, canonExe)
+	}
+	var links []string
+	for _, n := range nodes {
+		links = append(links, n.path)
 	}
 	return links, nil
 }
@@ -669,8 +840,10 @@ func seatbeltSymlinkChain(spelled, canonExe string) ([]string, error) {
 // After the runner returns, on every path, the private temp is cleaned and
 // the post-run check runs under its own budget. The notes come in this
 // order: the runner's own, the credential screen's summary (taken once,
-// after the check has screened the names it reports), the loader note, the
-// temp note, then the check's, which alone also reach the operator's sink.
+// after the check has screened the names it reports), the loader note,
+// SeatbeltLoadBlockedNote when the screened, capped stderr carries a dyld
+// marker, the temp note, then the check's. The hint and the check's notes
+// also reach the operator's sink.
 // An admission refusal spawns nothing and runs no check; its result keeps
 // the refusal's class (TimedOut for an ended deadline). A refused cleanup's
 // note is always on the error, and also in the result's notes for a
@@ -690,6 +863,9 @@ func (b *seatbeltBackend) Run(ctx context.Context, spec execSpec) (execResult, e
 		}
 		return refused, err
 	}
+	// Admission is over: the post-run check never reads the library routes'
+	// stamps, so the layout it keeps drops them.
+	before.admitted = nil
 	defer closePin(before)
 	res, runErr := b.runner.Run(ctx, wrapped)
 	loader := (runErr == nil && res.ExitCode != 0) || (runErr != nil && !res.TimedOut && ctx.Err() == nil)
@@ -701,6 +877,9 @@ func (b *seatbeltBackend) Run(ctx context.Context, spec execSpec) (execResult, e
 	if loader {
 		res.Notes = append(res.Notes, seatbeltLoaderNote)
 	}
+	if seatbeltLoadBlocked(res.Stderr) {
+		res.Notes = append(res.Notes, spec.reportSandboxNotes([]string{SeatbeltLoadBlockedNote})...)
+	}
 	if temp != "" {
 		res.Notes = append(res.Notes, temp)
 	}
@@ -709,39 +888,46 @@ func (b *seatbeltBackend) Run(ctx context.Context, spec execSpec) (execResult, e
 }
 
 // seatbeltProcess decorates the delegate background process with the guarded
-// private-temp cleanup and the post-run check, run exactly once, in that
-// order, after the underlying Wait. PID and Kill delegate unchanged via
-// embedding; the manager's group-termination and reap semantics are
-// untouched. Neither rewrites the process's exit code, managerKilled flag, or
-// error taxonomy; their notes are reported through cleanupNote.
+// private-temp cleanup, the blocked-load hint and the post-run check, run
+// exactly once, in that order, after the underlying Wait. PID and Kill
+// delegate unchanged via embedding; the manager's group-termination and reap
+// semantics are untouched. None rewrites the process's exit code,
+// managerKilled flag, or error taxonomy; their notes are reported through
+// cleanupNote.
 type seatbeltProcess struct {
 	backgroundProcess
 	cleanup func() error
+	hint    func() []string // the blocked-load hint; nil for none
 	check   func() []string // the post-run check; nil for none
 	once    sync.Once
 	note    string // set by the first Wait; read only after Wait returns
 }
 
 // Wait waits for the process, then, on the first call only, cleans the
-// private temp and runs the check, and drops both closures (and the
-// before-walk's snapshot the check holds) before the manager publishes the
-// reap. A second Wait keeps the first one's note.
+// private temp, takes the hint (the delegate's Wait has drained the output
+// copies, so the stderr matcher is final) and runs the check, and drops the
+// closures (and the before-walk's snapshot the check holds) before the
+// manager publishes the reap. A second Wait keeps the first one's note.
 func (p *seatbeltProcess) Wait() (int, bool, error) {
 	code, managerKilled, err := p.backgroundProcess.Wait()
 	p.once.Do(func() {
 		temp := cleanupNote(p.cleanup())
 		var held []string
+		if p.hint != nil {
+			held = p.hint()
+		}
 		if p.check != nil {
-			held = p.check()
+			held = append(held, p.check()...)
 		}
 		p.note = joinNotes(temp, held)
-		p.cleanup, p.check = nil, nil
+		p.cleanup, p.hint, p.check = nil, nil, nil
 	})
 	return code, managerKilled, err
 }
 
 // cleanupNote implements cleanupReporter: the private-temp cleanup's note,
-// then the post-run check's notes, one per line, or "".
+// then the blocked-load hint and the post-run check's notes, one per line,
+// or "".
 func (p *seatbeltProcess) cleanupNote() string { return p.note }
 
 // Start launches one background command under its per-invocation profile
@@ -755,10 +941,16 @@ func (b *seatbeltBackend) Start(spec execSpec, stdout, stderr io.Writer) (backgr
 // just before it spawns, an ended ctx ends it with ctx's error, so a start
 // canceled while queued never launches; such a refusal only cleans up. Once
 // spawned, the job has its own lifetime, and the returned process owns the
-// cleanup and the check at Wait/reap time. When the starter fails, the
-// child may have run already (unixStarter.Start kills and reaps it when it
-// cannot observe its exit), so the temp is cleaned and the check runs then,
-// and their notes join the starter's error.
+// cleanup, the hint and the check at Wait/reap time. The stderr writer, the
+// credential screen's input, is wrapped in a blockedLoadWriter, so a marker
+// in a line the screen withholds still earns the hint (spec residual 6.4.9);
+// the hint is fixed text and carries nothing of the line. A nil stderr is
+// io.Discard; a stdout that is the same destination writes through the
+// wrapper's peer, so the destination still sees one write at a time. When
+// the starter fails, the child may have run already (unixStarter.Start kills
+// and reaps it when it cannot observe its exit), so the temp is cleaned and
+// the check runs then, and their notes join the starter's error; such a
+// start earns no hint.
 func (b *seatbeltBackend) StartContext(ctx context.Context, spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
 	wrapped, before, cleanup, err := b.prepareContext(ctx, spec)
 	if err == nil {
@@ -767,14 +959,30 @@ func (b *seatbeltBackend) StartContext(ctx context.Context, spec execSpec, stdou
 	if err != nil {
 		return nil, err
 	}
+	// Admission is over: the post-run check, which the job keeps until it is
+	// reaped, never reads the library routes' stamps.
+	before.admitted = nil
 	check := func() []string {
 		defer closePin(before)
 		return spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
 	}
-	proc, err := b.starter.Start(wrapped, stdout, stderr)
+	if stderr == nil {
+		stderr = io.Discard // what a nil writer meant to the spawner: /dev/null
+	}
+	blocked := &blockedLoadWriter{w: stderr}
+	if interfaceEqual(stdout, stderr) {
+		stdout = blocked.peer()
+	}
+	hint := func() []string {
+		if !blocked.final() {
+			return nil
+		}
+		return spec.reportSandboxNotes([]string{SeatbeltLoadBlockedNote})
+	}
+	proc, err := b.starter.Start(wrapped, stdout, blocked)
 	if err != nil {
 		temp := cleanupNote(cleanup())
 		return nil, withCleanupNote(err, joinNotes(temp, check()))
 	}
-	return &seatbeltProcess{backgroundProcess: proc, cleanup: cleanup, check: check}, nil
+	return &seatbeltProcess{backgroundProcess: proc, cleanup: cleanup, hint: hint, check: check}, nil
 }

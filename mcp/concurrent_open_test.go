@@ -29,7 +29,7 @@ func TestOpenRetrievalFeedbackWeighterRejectsNonWAL(t *testing.T) {
 	path := filepath.ToSlash(filepath.Join(t.TempDir(), "x.db"))
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	db, _, err := openRetrievalFeedbackWeighter(t.Context(), "file:"+path+"?nolock=1")
+	db, _, err := openRetrievalFeedbackWeighter(t.Context(), sqlitetest.FileURI(t, path, "nolock=1"))
 	if err == nil {
 		_ = db.Close()
 		t.Fatal("open of a nolock database succeeded; want a WAL-mode error")

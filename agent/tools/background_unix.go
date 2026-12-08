@@ -76,15 +76,29 @@ type unixProcess struct {
 	pgid     int
 	observer processExitObserver
 	group    processGroupGuard
+
+	waited        sync.Once
+	code          int
+	managerKilled bool
+	waitErr       error
 }
 
 func (p *unixProcess) PID() int { return p.pgid }
 
-// Wait observes exit, seals the signal gate, then reaps. An ECHILD from the
-// observer means the numeric IDs can no longer be trusted. Other observation
-// failures require stopping the still-owned leader even if a manager stop
-// already signaled its original group.
+// Wait observes exit, seals the signal gate, then reaps, on the first call
+// only; every later call returns the first one's result. Observing again
+// would wait on, then close, an observer descriptor whose number may by
+// then belong to another file. An ECHILD from the observer means the
+// numeric IDs can no longer be trusted. Other observation failures require
+// stopping the still-owned leader even if a manager stop already signaled
+// its original group.
 func (p *unixProcess) Wait() (int, bool, error) {
+	p.waited.Do(func() { p.code, p.managerKilled, p.waitErr = p.wait() })
+	return p.code, p.managerKilled, p.waitErr
+}
+
+// wait is Wait's body, run once.
+func (p *unixProcess) wait() (int, bool, error) {
 	observeErr := p.observer.Wait()
 	_ = p.group.seal(observeErr)
 	_ = p.observer.Close()

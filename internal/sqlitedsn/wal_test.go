@@ -14,15 +14,18 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-// openWithTimeout opens path through WithBusyTimeout on one connection that
-// database/sql keeps idle, so a test sees the same physical connection again.
+// openWithTimeout opens path, resolved with timeout as go-llm's default
+// busy_timeout, on one connection that database/sql keeps idle, so a test
+// sees the same physical connection again. No caller tests the query limit,
+// so it pins the limit off.
 func openWithTimeout(t *testing.T, path string, timeout time.Duration) *sql.DB {
 	t.Helper()
-	dsn, err := WithBusyTimeout(path, timeout)
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	got, err := ResolveTarget(path, readWrite(timeout))
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", got.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,11 +36,13 @@ func openWithTimeout(t *testing.T, path string, timeout time.Duration) *sql.DB {
 }
 
 // pinnedHolder returns a pinned connection on path with a 5s busy_timeout,
-// for lock-holding fixtures. Its DSN is the plain path plus a query, which
-// modernc strips and applies, so it does not depend on FileURL.
+// for lock-holding fixtures. Its DSN is a file: URL the test escapes itself
+// (fileDSNFor), so a '?' or '#' in the temp directory stays part of the name
+// and the holder locks the same file as the code under test, without
+// depending on the resolver.
 func pinnedHolder(t *testing.T, path string) *sql.Conn {
 	t.Helper()
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", fileDSNFor(path, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +72,7 @@ func holdReserved(t *testing.T, path string) (release func()) {
 	t.Helper()
 	conn := pinnedHolder(t, path)
 	execConn(t, conn, "BEGIN IMMEDIATE")
-	probe, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	probe, err := sql.Open("sqlite", fileDSNFor(path, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +98,7 @@ func assertBusy(t *testing.T, err error) {
 
 func journalMode(t *testing.T, path string) string {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", fileDSNFor(path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +183,7 @@ func TestEnableWALCapsLockWaitsToBudget(t *testing.T) {
 // executing, one attempt spends the remaining budget twice.
 func TestEnableWALRefreshesCapBeforeExecute(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "refresh.db")
-	seed, err := sql.Open("sqlite", path)
+	seed, err := sql.Open("sqlite", fileDSNFor(path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,8 +317,9 @@ func TestEnableWALZeroTimeoutTriesOnce(t *testing.T) {
 }
 
 func TestEnableWALReturnsOtherErrorsAtOnce(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // not a limit test; it adds query fields
 	path := filepath.Join(t.TempDir(), "ro.db")
-	seed, err := sql.Open("sqlite", path)
+	seed, err := sql.Open("sqlite", fileDSNFor(path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

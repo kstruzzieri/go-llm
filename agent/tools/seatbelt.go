@@ -6,13 +6,17 @@ package tools
 // probe and process wiring live in exec_darwin.go.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -100,6 +104,9 @@ type seatbeltPolicy struct {
 	gitDirs          []string
 	gitReadOnlyDirs  []string
 	gitIntermediates []string
+	// libraryPaths are canonical linked-library files (#923), rendered as
+	// read-only file literals; never exec, never a subpath.
+	libraryPaths []string
 }
 
 // seatbeltBroadRoot rejects allowance positions that would reach beyond the
@@ -123,6 +130,29 @@ func seatbeltAllowancePath(kind, p string) (string, error) {
 	return sbplQuote(p)
 }
 
+// errSeatbeltLibraryPath is the fixed refusal for a library path the builder
+// cannot render; it never carries the path (#923).
+var errSeatbeltLibraryPath = errors.New("tools: seatbelt library path rejected")
+
+// seatbeltQuotePaths sorts, de-duplicates and validates paths of one kind,
+// returning their quoted forms. A "library" failure is reported as
+// errSeatbeltLibraryPath only; the path-bearing cause is dropped.
+func seatbeltQuotePaths(kind string, in []string) ([]string, error) {
+	paths := slices.Compact(slices.Sorted(slices.Values(in)))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		q, err := seatbeltAllowancePath(kind, p)
+		if err != nil {
+			if kind == "library" {
+				return nil, errSeatbeltLibraryPath
+			}
+			return nil, err
+		}
+		out = append(out, q)
+	}
+	return out, nil
+}
+
 // buildSeatbeltProfile renders the SBPL profile for one invocation:
 // deny-default, exec and reads restricted to the reviewed system roots and
 // declared toolchain roots (#722) + workspace + private temp + the exact
@@ -144,14 +174,13 @@ func buildSeatbeltProfile(p seatbeltPolicy) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sysRoots := slices.Compact(slices.Sorted(slices.Values(p.systemReadRoots)))
-	sysQ := make([]string, 0, len(sysRoots))
-	for _, root := range sysRoots {
-		q, err := seatbeltAllowancePath("system read root", root)
-		if err != nil {
-			return "", err
-		}
-		sysQ = append(sysQ, q)
+	sysQ, err := seatbeltQuotePaths("system read root", p.systemReadRoots)
+	if err != nil {
+		return "", err
+	}
+	libQ, err := seatbeltQuotePaths("library", p.libraryPaths)
+	if err != nil {
+		return "", err
 	}
 	ancestors := slices.Compact(slices.Sorted(slices.Values(p.metadataAncestors)))
 	ancQ := make([]string, 0, len(ancestors))
@@ -183,6 +212,9 @@ func buildSeatbeltProfile(p seatbeltPolicy) (string, error) {
 			b.WriteString("\n  (literal \"/dev/null\")")
 			b.WriteString("\n  (literal \"/dev/random\")")
 			b.WriteString("\n  (literal \"/dev/urandom\")")
+			for _, q := range libQ {
+				fmt.Fprintf(&b, "\n  (literal %s)", q)
+			}
 		}
 		b.WriteString(")\n")
 	}
@@ -394,6 +426,112 @@ func seatbeltConfigSupport(cfg SandboxConfig) error {
 // failure keeps its ordinary observation; the note only stops it from
 // reading as the command's whole story, and never as a pass.
 const seatbeltLoaderNote = "native sandbox (seatbelt) may deny loader, SDK or cache access outside its allowed roots; this is not a passing check"
+
+// SeatbeltLoadBlockedNote is the operator note a Seatbelt command earns when
+// its error output carries one of dyld's sandbox refusal markers (#923). It
+// is fixed text: it never echoes the output, and it never says the sandbox
+// blocked anything, since a command can print a marker itself. Golem matches
+// it exactly to name its read-root flag.
+const SeatbeltLoadBlockedNote = "native sandbox (seatbelt): the command's error output carries the marker dyld prints when the sandbox blocks a library load; if you confirm which toolchain folder is needed and trust its contents, it can be declared as a read-only root"
+
+// seatbeltBlockedMarkers are the phrasings dyld prints for a load the
+// sandbox refused, from strings /usr/lib/dyld on macOS 26.6.2; older
+// releases print the older ones.
+var seatbeltBlockedMarkers = [...]string{"(blocked by sandbox)", "file system sandbox blocked", "blocked by file system sandbox"}
+
+// seatbeltMarkerCarry is the most bytes blockedLoadWriter carries between
+// writes: one less than the longest marker, so a marker split across
+// writes still has at least one byte in the newest write.
+var seatbeltMarkerCarry = func() int {
+	n := 0
+	for _, m := range seatbeltBlockedMarkers {
+		n = max(n, len(m))
+	}
+	return n - 1
+}()
+
+// seatbeltLoadBlocked reports whether b holds any of dyld's sandbox refusal
+// markers. A yes/no answer only: nothing of b is kept or copied.
+func seatbeltLoadBlocked(b []byte) bool {
+	for _, m := range seatbeltBlockedMarkers {
+		if bytes.Contains(b, []byte(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+// blockedLoadWriter forwards a background command's stderr to w and latches
+// seen once a marker has passed through, even split across writes. Between
+// writes it keeps an owned copy of at most seatbeltMarkerCarry trailing
+// bytes and never retains p, which the caller may reuse. Write is safe for
+// concurrent use: mu covers matching and forwarding, so writes reach w one
+// at a time and in the order they were matched; seen may be read at any
+// time.
+type blockedLoadWriter struct {
+	w    io.Writer
+	mu   sync.Mutex
+	tail []byte
+	seen atomic.Bool
+}
+
+// Write matches all of p, then returns exactly w's result for p. It matches
+// p rather than the part w accepted: the command wrote all of p, so a short
+// write downstream does not unsay a marker.
+func (b *blockedLoadWriter) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.seen.Load() {
+		b.match(p)
+	}
+	return b.w.Write(p)
+}
+
+// peer is the stdout writer for a command whose stdout and stderr share b's
+// destination. The two streams then no longer share one pipe, since stderr
+// must be told apart to be matched; the peer forwards stdout to w unmatched,
+// under b's lock, so the destination still sees one write at a time, as it
+// would from a shared pipe. Only the interleaving of the two streams can
+// differ from the order the command wrote them.
+func (b *blockedLoadWriter) peer() io.Writer { return blockedLoadPeer{b} }
+
+// blockedLoadPeer is a blockedLoadWriter's peer: see peer.
+type blockedLoadPeer struct{ b *blockedLoadWriter }
+
+// Write forwards q to the shared destination under the writer's lock and
+// returns exactly its result.
+func (p blockedLoadPeer) Write(q []byte) (int, error) {
+	p.b.mu.Lock()
+	defer p.b.mu.Unlock()
+	return p.b.w.Write(q)
+}
+
+// final reports, once the command's output has drained, whether a marker
+// passed, and drops the carried tail: unscreened stderr bytes the writer has
+// no further use for, which the finished process would otherwise keep, since
+// it still references the writer.
+func (b *blockedLoadWriter) final() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tail = nil
+	return b.seen.Load()
+}
+
+// match checks p, and the carried tail joined to p's head for a marker that
+// spans the two, then carries the last bytes of tail+p. Caller holds mu.
+func (b *blockedLoadWriter) match(p []byte) {
+	joined := append(b.tail, p[:min(len(p), seatbeltMarkerCarry)]...)
+	if seatbeltLoadBlocked(joined) || seatbeltLoadBlocked(p) {
+		b.seen.Store(true)
+		b.tail = nil
+		return
+	}
+	src := joined // all of tail+p when p is shorter than the carry
+	if len(p) > seatbeltMarkerCarry {
+		src = p
+	}
+	b.tail = append(b.tail[:0], src[max(0, len(src)-seatbeltMarkerCarry):]...)
+}
 
 // cleanupNoteMax bounds one cleanup note so a long cause cannot crowd the
 // observation it rides on.

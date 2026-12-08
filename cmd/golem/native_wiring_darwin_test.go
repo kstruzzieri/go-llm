@@ -41,7 +41,7 @@ func TestNativeWiringToolchainNotice(t *testing.T) {
 		}
 	})
 	const before = "limits=deny-default profile with reviewed system reads, "
-	const after = "allowed workspace and private temp; network operations denied; no memory/CPU quota"
+	const after = "the approved program's linked libraries, allowed workspace and private temp; network operations denied; no memory/CPU quota"
 	quoted := func(values []string) string {
 		var out []string
 		for _, v := range values {

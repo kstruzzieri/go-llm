@@ -75,7 +75,7 @@ type checkpointStore struct {
 func checkpointDBPath(getenv func(string) string, root string) (string, error) {
 	base, err := dataDirBase(getenv)
 	if err != nil {
-		return "", err
+		return "", &dataPathError{err: err}
 	}
 	root, err = agenttools.CanonicalWorkspaceRoot(root)
 	if err != nil {
@@ -95,7 +95,7 @@ func openCheckpointStore(ctx context.Context, getenv func(string) string, root s
 		return nil, err
 	}
 	if err := validatePathOutsideWorkspace(path, root); err != nil {
-		return nil, err
+		return nil, &dataPathError{path: path, err: err}
 	}
 	canonicalRoot, err := agenttools.CanonicalWorkspaceRoot(root)
 	if err != nil {
@@ -157,8 +157,7 @@ func (s *checkpointStore) migrate(ctx context.Context) error {
 		return fmt.Errorf("golem: checkpoint schema version: %w", err)
 	}
 	if version > checkpointSchemaVersion {
-		return fmt.Errorf("golem: checkpoint db %s is schema v%d; this binary supports up to v%d",
-			s.dbPath, version, checkpointSchemaVersion)
+		return &checkpointSchemaError{path: s.dbPath, version: version, newest: checkpointSchemaVersion}
 	}
 	if version == checkpointSchemaVersion {
 		return nil
@@ -229,7 +228,7 @@ func (s *checkpointStore) migrate(ctx context.Context) error {
 			return errors.Join(fmt.Errorf("golem: checkpoint migration recovery check: %w", err), tx.Rollback())
 		}
 		if interrupted != 0 {
-			return errors.Join(errors.New("golem: finish checkpoint recovery/undo with the old binary before upgrading"), tx.Rollback())
+			return errors.Join(&checkpointUpgradeError{}, tx.Rollback())
 		}
 	}
 	for _, stmt := range stmts {
@@ -257,6 +256,58 @@ func (s *checkpointStore) Close() error {
 // an expected policy refusal, not store damage: the journal cancels the turn
 // but does not latch.
 var errCheckpointQuota = errors.New("golem: checkpoint prior-content quota exceeded")
+
+// checkpointQuotaError is a refused admission's counts: the prior bytes
+// unfinished (open and undoing) checkpoints hold, the write's own, and the
+// quota. Its Error() is the text it replaced, and it unwraps to
+// errCheckpointQuota alone, as checkpointQuotaOnly requires.
+type checkpointQuotaError struct{ held, need, max int64 }
+
+func (e *checkpointQuotaError) Error() string {
+	return fmt.Sprintf("%s: %d prior bytes held by active records, intent needs %d of %d",
+		errCheckpointQuota.Error(), e.held, e.need, e.max)
+}
+
+func (e *checkpointQuotaError) Unwrap() error { return errCheckpointQuota }
+
+// humanFacts is the refusal with its counts, true whether or not unfinished
+// checkpoints hold anything.
+func (e *checkpointQuotaError) humanFacts() []string {
+	return []string{fmt.Sprintf("the write's %d bytes of prior content do not fit the checkpoint prior-content quota (%d bytes, %d held by unfinished checkpoints), so it was refused",
+		e.need, e.max, e.held)}
+}
+
+// checkpointSchemaError is a checkpoint database a newer golem wrote. Its
+// Error() is the text it replaced; it wraps nothing.
+type checkpointSchemaError struct {
+	path            string
+	version, newest int
+}
+
+func (e *checkpointSchemaError) Error() string {
+	return fmt.Sprintf("golem: checkpoint db %s is schema v%d; this binary supports up to v%d", e.path, e.version, e.newest)
+}
+
+// humanFacts is the database and its schema, then the repair (#917).
+func (e *checkpointSchemaError) humanFacts() []string {
+	return []string{fmt.Sprintf("checkpoint database %s is schema v%d; this golem supports up to v%d", dataPathField(e.path), e.version, e.newest),
+		"upgrade golem to open it"}
+}
+
+// checkpointUpgradeError refuses to upgrade a checkpoint database while it
+// holds open or undoing checkpoints, which only the older golem can finish.
+// Its Error() is the text it replaced; it wraps nothing.
+type checkpointUpgradeError struct{}
+
+func (*checkpointUpgradeError) Error() string {
+	return "golem: finish checkpoint recovery/undo with the old binary before upgrading"
+}
+
+// humanFacts is the refusal, then the repair (#917).
+func (*checkpointUpgradeError) humanFacts() []string {
+	return []string{"the checkpoint database holds unfinished checkpoints from an older golem",
+		"finish their recovery or undo with that golem before upgrading"}
+}
 
 // checkpointInfo is one /checkpoints listing row.
 type checkpointInfo struct {
@@ -428,8 +479,7 @@ func (s *checkpointStore) prepareSignedIntent(ctx context.Context, goal string, 
 				`SELECT id FROM checkpoints WHERE state = ? ORDER BY id LIMIT 1`,
 				checkpointCompleted).Scan(&victim)
 			if verr == sql.ErrNoRows {
-				return fmt.Errorf("%w: %d prior bytes held by active records, intent needs %d of %d",
-					errCheckpointQuota, total, newBytes, s.maxPriorBytes)
+				return &checkpointQuotaError{held: total, need: newBytes, max: s.maxPriorBytes}
 			}
 			if verr != nil {
 				return fmt.Errorf("golem: checkpoint admission victim: %w", verr)

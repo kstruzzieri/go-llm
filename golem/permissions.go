@@ -29,8 +29,8 @@ const hostCommandWarning = "unsandboxed; runs with the host user's filesystem an
 // Spec section 7's native backend descriptions. commandPermissions builds each
 // runtime and network value's list whole, never by appending to another's.
 const (
-	limitSeatbeltProfile  = "deny-default profile with reviewed system reads, allowed workspace and private temp"
-	limitSeatbeltRoots    = "deny-default profile with reviewed system reads, declared read-only roots, allowed workspace and private temp"
+	limitSeatbeltProfile  = "deny-default profile with reviewed system reads, the approved program's linked libraries, allowed workspace and private temp"
+	limitSeatbeltRoots    = "deny-default profile with reviewed system reads, declared read-only roots, the approved program's linked libraries, allowed workspace and private temp"
 	limitNetworkDenied    = "network operations denied"
 	limitNoQuota          = "no memory/CPU quota"
 	limitNetworkAllowed   = "networking explicitly allowed by policy; filesystem limits remain"

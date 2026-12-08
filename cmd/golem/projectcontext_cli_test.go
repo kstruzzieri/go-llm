@@ -282,7 +282,7 @@ func TestProjectTrustInitialScriptedMatrix(t *testing.T) {
 					t.Fatal("preflight wrote stdout")
 				}
 				stderr := readRunTestFile(t, diag)
-				if kind == "strict-error" && !strings.Contains(stderr, "unavailable") || kind == "deadline" && !strings.Contains(stderr, "deadline exceeded") {
+				if kind == "strict-error" && !strings.Contains(stderr, "unavailable") || kind == "deadline" && !strings.Contains(stderr, "unavailable: timed out") {
 					t.Fatalf("missing cause: %s", stderr)
 				}
 			})

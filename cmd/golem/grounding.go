@@ -454,7 +454,7 @@ func (s *groundingService) verify(ctx context.Context, answer string, c *groundi
 
 	judge, usage, err := s.newJudge()
 	if err != nil {
-		return groundingReport{Status: groundingError, Reason: groundingReasonJudgeFailed}, err.Error(), true
+		return groundingReport{Status: groundingError, Reason: groundingReasonJudgeFailed}, describeFailure(err).line(groundingNotFinishedText), true
 	}
 	jctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -478,7 +478,7 @@ func (s *groundingService) verify(ctx context.Context, answer string, c *groundi
 		rep.Status, rep.Reason = groundingError, groundingReasonTimeout
 	case judgeErr != nil:
 		rep.Status, rep.Reason = groundingError, groundingReasonJudgeFailed
-		return rep, judgeErr.Error(), true
+		return rep, describeFailure(judgeErr).line(groundingNotFinishedText), true
 	case report == nil:
 		rep.Status, rep.Reason = groundingError, groundingReasonJudgeFailed
 	case len(report.Evidence) < len(evidence):
@@ -490,6 +490,11 @@ func (s *groundingService) verify(ctx context.Context, answer string, c *groundi
 	}
 	return rep, "", true
 }
+
+// groundingNotFinishedText is a judge failure's terminal diagnostic when
+// golem has no words for its cause: the judge's error text is the model
+// server's or the verifier's, never shown (#917).
+const groundingNotFinishedText = "the check did not finish"
 
 // groundingSummaryLine renders the single line the CLI prints. diagnostic is
 // terminal-only detail for a non-verdict outcome and is ignored for a verdict.

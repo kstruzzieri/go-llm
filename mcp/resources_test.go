@@ -20,6 +20,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/configview"
 	"github.com/kstruzzieri/go-llm/fingerprint"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -663,7 +664,7 @@ func TestConfigViewResource_LogBoundRegistryStartsNoCheck(t *testing.T) {
 	env := newTestEnv(t, http.NotFoundHandler(), WithConfig(cfgPath))
 	defer env.cleanup()
 
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "fingerprints.db"))
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, filepath.Join(t.TempDir(), "fingerprints.db"), ""))
 	if err != nil {
 		t.Fatal(err)
 	}

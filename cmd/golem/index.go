@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/kstruzzieri/go-llm/config"
@@ -35,9 +36,10 @@ type indexJob struct {
 	displayDBPath  string
 	sidecarPath    string
 	workspaceID    string
-	requestedModel string // embChain[0], the configured primary selector
-	out            io.Writer
-	pruneDeleted   bool // drop stored sources missing from the walk (startup auto refresh only)
+	requestedModel string    // embChain[0], the configured primary selector
+	out            io.Writer // golem's human lines
+	modelOut       io.Writer // today's line bytes, for the auto-index's model text; nil discards them
+	pruneDeleted   bool      // drop stored sources missing from the walk (startup auto refresh only)
 }
 
 // indexResult is executeIndex's outcome. exitErr is nil on a clean run,
@@ -75,38 +77,52 @@ func executeIndex(ctx context.Context, job indexJob) indexResult {
 			redacted++
 		}
 	}
-	if result.policyAffected {
-		_, _ = fmt.Fprintf(job.out, "index policy: %d skipped, %d redacted (%d indexed files)\n", skipped, redacted, status.IndexedFiles)
+	// say writes golem's human line to out and today's bytes to modelOut.
+	say := func(human, model string) {
+		_, _ = fmt.Fprint(job.out, human)
+		if job.modelOut != nil {
+			_, _ = fmt.Fprint(job.modelOut, model)
+		}
 	}
-	fail := func(err error) indexResult {
+	if result.policyAffected {
+		line := fmt.Sprintf("index policy: %d skipped, %d redacted (%d indexed files)\n", skipped, redacted, status.IndexedFiles)
+		say(line, line)
+	}
+	// fail names fallback when the view finds no safe cause in err.
+	fail := func(err error, fallback string) indexResult {
 		result.exitErr = errors.Join(errIndexFailed, indexErr, err)
-		_, _ = fmt.Fprintln(job.out, "golem index: "+indexFailureMessage(result.policyAffected, err))
+		model := "golem index: " + indexFailureMessage(result.policyAffected, err) + "\n" // the auto-index's model text, today's bytes (§7.3)
+		say("golem index: "+indexFailureText(result.policyAffected, "", err, fallback)+"\n", model)
 		return result
 	}
+	const buildFailed = "the index could not be built"
 	if err := ctx.Err(); err != nil {
-		return fail(err)
+		return fail(err, buildFailed)
 	}
 	if result.policyUnsafe {
-		return fail(errors.New("unsafe policy cleanup"))
+		return fail(errors.New("unsafe policy cleanup"), buildFailed)
 	}
 	if indexErr != nil && len(status.Errors) == 0 && !rag.IsSafeIndexSkip(indexErr) {
-		return fail(indexErr)
+		return fail(indexErr, buildFailed)
 	}
 
 	stats, err := job.store.Stats(ctx)
 	if err != nil {
-		return fail(fmt.Errorf("read stats: %w", err))
+		return fail(fmt.Errorf("read stats: %w", err), "the index statistics could not be read")
 	}
 	probe, err := job.store.ProbeVectorSpaces(ctx)
 	if err != nil {
-		return fail(fmt.Errorf("probe vector space: %w", err))
+		return fail(fmt.Errorf("probe vector space: %w", err), "the index vector space could not be read")
 	}
 	clean := len(probe.KnownIDs) == 1 && !probe.HasUnknown
 	if stats.TotalSources < 1 || !clean {
-		return fail(fmt.Errorf("corpus not usable (sources=%d, vector spaces=%v, legacy=%v); not writing index marker", stats.TotalSources, probe.KnownIDs, probe.HasUnknown))
+		// Untyped, so a walk's errno beside it still reaches the auto-index's
+		// line; the human words count the database's vector-space IDs.
+		return fail(fmt.Errorf("corpus not usable (sources=%d, vector spaces=%v, legacy=%v); not writing index marker", stats.TotalSources, probe.KnownIDs, probe.HasUnknown),
+			fmt.Sprintf("corpus not usable (sources=%d, vector spaces=%d, legacy=%t); not writing index marker", stats.TotalSources, len(probe.KnownIDs), probe.HasUnknown))
 	}
 	if err := chmodIndexDBFiles(job.dbPath); err != nil {
-		return fail(err)
+		return fail(err, "the index database permissions could not be set")
 	}
 
 	errCount := len(status.Errors) + safeSkips
@@ -120,16 +136,20 @@ func executeIndex(ctx context.Context, job indexJob) indexResult {
 		IndexedAt: time.Now().UTC().Format(time.RFC3339), Status: sidecarStatus, ErrorCount: errCount,
 	}
 	if err := writeSidecar(job.sidecarPath, sc); err != nil {
-		return fail(err)
+		return fail(err, "the index metadata could not be written")
 	}
 	displayPath := job.dbPath
 	if job.displayDBPath != "" {
 		displayPath = job.displayDBPath
 	}
-	_, _ = fmt.Fprintf(job.out, "indexed %d sources, %d chunks (%d errors) -> %s\n", stats.TotalSources, stats.TotalChunks, errCount, indexDiagnostic(displayPath))
+	summary := fmt.Sprintf("indexed %d sources, %d chunks (%d errors) -> ", stats.TotalSources, stats.TotalChunks, errCount)
+	say(summary+dataPathField(displayPath)+"\n", summary+indexDiagnostic(displayPath)+"\n")
 	if errCount > 0 {
-		if !result.policyAffected {
-			printCappedErrors(job.out, status.Errors, 10)
+		if !result.policyAffected && len(status.Errors) > 0 {
+			// K8: one count line; an error's text names files and causes golem cannot vouch for.
+			var model strings.Builder
+			printCappedErrors(&model, status.Errors, 10)
+			say(fmt.Sprintf("golem index: %d indexing errors\n", len(status.Errors)), model.String())
 		}
 		result.exitErr = errors.Join(errIndexFailed, indexErr)
 	}
@@ -142,11 +162,43 @@ func indexDiagnostic(text string) string {
 	return secretscan.Redact(text, secretscan.Scan(text))
 }
 
+// indexPolicyFailureText is every failure line's text once sensitive-content
+// policy affected the run, whatever the error.
+const indexPolicyFailureText = "sensitive-content policy affected this index; generation unavailable"
+
+// indexFailureMessage is a failure's model-facing text, today's bytes.
 func indexFailureMessage(policyAffected bool, err error) string {
 	if policyAffected {
-		return "sensitive-content policy affected this index; generation unavailable"
+		return indexPolicyFailureText
 	}
 	return indexDiagnostic(err.Error())
+}
+
+// indexFailureText is a failure's human text: the policy's fixed sentence
+// first, else lead and the failure view, or fallback when it finds no safe
+// cause (#917).
+func indexFailureText(policyAffected bool, lead string, err error, fallback string) string {
+	if policyAffected {
+		return indexPolicyFailureText
+	}
+	return lead + describeFailure(err).line(fallback)
+}
+
+// indexCleanupWarning is the superseded-generation cleanup warning: fixed
+// wording, since gcWarn carries a path and an OS error.
+func indexCleanupWarning(policyAffected bool) string {
+	if policyAffected {
+		return "superseded generation cleanup incomplete"
+	}
+	return "could not remove a superseded generation (will retry under the next writer lease)"
+}
+
+// indexSummaryWarning is the progressive-summary warning's detail.
+func indexSummaryWarning(policyAffected bool, err error) string {
+	if policyAffected {
+		return "sensitive-content policy affected this index"
+	}
+	return describeFailure(err).line("some sources were not summarized")
 }
 
 func printCappedErrors(w io.Writer, errs []string, limit int) {
@@ -181,7 +233,7 @@ func chmodIndexDBFiles(dbPath string) error {
 func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr error) {
 	defer func() {
 		if runErr != nil && !errors.Is(runErr, errIndexFailed) && !errors.Is(runErr, flag.ErrHelp) {
-			_, _ = fmt.Fprintln(out, "golem index: "+indexDiagnostic(runErr.Error()))
+			_, _ = fmt.Fprintln(out, "golem index: setup failed: "+describeFailure(runErr).line("the index run could not start"))
 			runErr = errors.Join(errIndexFailed, runErr)
 		}
 	}()
@@ -205,7 +257,7 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		_, _ = fmt.Fprintf(errOut, "golem index: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "golem index: %s\n", invalidFlagsText(args))
 		return errors.Join(errIndexFailed, err)
 	}
 
@@ -255,7 +307,7 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 	}
 	defer func() {
 		if closeErr := bundle.Close(); closeErr != nil {
-			_, _ = fmt.Fprintf(errOut, "golem: close provider bundle: %s\n", indexDiagnostic(closeErr.Error()))
+			_, _ = fmt.Fprintln(errOut, "golem: close provider bundle: "+describeFailure(closeErr).line("it did not close cleanly"))
 		}
 	}()
 
@@ -277,12 +329,12 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 		return errIndexFailed
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "golem index: %s\n", indexDiagnostic(err.Error()))
+		_, _ = fmt.Fprintln(out, "golem index: writer lease failed: "+describeFailure(err).line("the lock could not be taken"))
 		return errIndexFailed
 	}
 	defer func() {
 		if closeErr := lease.Close(); closeErr != nil {
-			_, _ = fmt.Fprintf(errOut, "golem: close index writer lease: %s\n", indexDiagnostic(closeErr.Error()))
+			_, _ = fmt.Fprintln(errOut, "golem: close index writer lease: "+describeFailure(closeErr).line("the lock was not released cleanly"))
 		}
 	}()
 
@@ -291,7 +343,7 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 	}, embChain, nil)
 	actualVectorSpace, err := probeAutoIndexEmbedder(ctx, embedder, embChain[0])
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "golem index: %s\n", indexDiagnostic(err.Error()))
+		_, _ = fmt.Fprintln(out, "golem index: embedding probe failed: "+describeFailure(err).line("the embedding route returned no usable vector"))
 		return errIndexFailed
 	}
 	built, err := buildIndexGeneration(ctx, generationBuildOptions{
@@ -307,28 +359,22 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 		out:                 out,
 	})
 	if built.gcWarn != "" {
-		warning := indexDiagnostic(built.gcWarn)
-		if built.index.policyAffected {
-			warning = "superseded generation cleanup incomplete"
-		}
-		_, _ = fmt.Fprintf(errOut, "golem index: warning: %s\n", warning)
+		_, _ = fmt.Fprintln(errOut, "golem index: warning: "+indexCleanupWarning(built.index.policyAffected))
 	}
+	lead, fallback := "indexing failed: ", "the index could not be built"
 	if err == nil {
+		lead, fallback = "publish failed: ", "the active index pointer was not written"
 		err = built.publish(ctx, dbPath, workspaceID, nil)
 	}
 	if err != nil {
-		_, _ = fmt.Fprintln(out, "golem index: "+indexFailureMessage(built.index.policyAffected, err))
+		_, _ = fmt.Fprintln(out, "golem index: "+indexFailureText(built.index.policyAffected, lead, err, fallback))
 		if built.retirementErr != nil {
 			_, _ = fmt.Fprintln(errOut, "golem index: "+indexRetirementFailureMessage)
 		}
 		return errors.Join(errIndexFailed, err)
 	}
 	if built.summaryErr != nil {
-		detail := indexDiagnostic(firstLine(built.summaryErr.Error()))
-		if built.index.policyAffected {
-			detail = "sensitive-content policy affected this index"
-		}
-		_, _ = fmt.Fprintf(errOut, "golem index: warning: progressive summaries incomplete: %s\n", detail)
+		_, _ = fmt.Fprintln(errOut, "golem index: warning: progressive summaries incomplete: "+indexSummaryWarning(built.index.policyAffected, built.summaryErr))
 	}
 	return built.index.exitErr
 }

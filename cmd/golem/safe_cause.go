@@ -48,6 +48,17 @@ func localDetail(err error) string {
 	return displayField(pe.Op) + " " + displayField(pe.Path) + ": " + errno.Error()
 }
 
+// errnoCause is the words of the OS error number in err, and nothing else:
+// never the operation or path a *fs.PathError carries beside it. A writer
+// that chose the path, or whose user typed it, may name it itself (#917).
+func errnoCause(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	return ""
+}
+
 // causeOr is safeCause(err), or fallback when err has no safe words: the
 // clause a late line prints after its colon. A cancelled context
 // anywhere in err reads "interrupted": the work was stopped, so neither a

@@ -49,7 +49,7 @@ func TestOpenRecordStoreKeysBesideTheFileSQLiteOpens(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "records.db")
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	rt, err := OpenRecordStore(context.Background(), fileURI(filepath.ToSlash(path)), RecordStoreConfig{})
+	rt, err := OpenRecordStore(context.Background(), sqlitetest.FileURI(t, path, ""), RecordStoreConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestOpenRecordStoreRefusesLegacyKeyDir(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "records.db")
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	input := fileURI(filepath.ToSlash(path))
+	input := sqlitetest.FileURI(t, path, "")
 	legacy := input + ".keys"
 	if err := os.MkdirAll(filepath.Join(legacy, "trusted"), 0o700); err != nil {
 		t.Skipf("cannot create the legacy key directory name here: %v", err)
@@ -110,7 +110,7 @@ func TestOpenRecordStoreReopensWithoutLegacyRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	inputs := map[string]string{
-		"file URI":         fileURI(filepath.ToSlash(filepath.Join(real, "a.db"))),
+		"file URI":         sqlitetest.FileURI(t, filepath.Join(real, "a.db"), ""),
 		"relative plain":   "b.db",
 		"symlinked parent": filepath.Join(base, "link", "c.db"),
 	}
@@ -139,7 +139,7 @@ func TestOpenHardenedDBRejectsNonWAL(t *testing.T) {
 	path := filepath.ToSlash(filepath.Join(t.TempDir(), "x.db"))
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	db, err := OpenHardenedDB(t.Context(), fileURI(path)+"?nolock=1")
+	db, err := OpenHardenedDB(t.Context(), sqlitetest.FileURI(t, path, "nolock=1"))
 	if err == nil {
 		_ = db.Close()
 		t.Fatal("open of a nolock database succeeded; want a WAL-mode error")
@@ -162,7 +162,7 @@ func TestPrepareAndSecureResolveTheirInput(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "m.db")
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	input := fileURI(filepath.ToSlash(path))
+	input := sqlitetest.FileURI(t, path, "")
 	if err := PrepareDBFile(input); err != nil {
 		t.Fatal(err)
 	}

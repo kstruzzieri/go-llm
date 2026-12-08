@@ -224,7 +224,7 @@ func (a *destinationAdmission) consent(ctx context.Context, m *provider.Destinat
 	// test the rendering used for "needs your OK", so the screen and the
 	// decision cannot disagree.
 	if a.consentMode() != renderAsking {
-		return baseline, false, fmt.Errorf("%w; pass -allow-destination %q to permit it", denied, uncovered[0].String())
+		return baseline, false, &admissionDeniedError{denied: denied, allow: uncovered[0].String()}
 	}
 	// Fail closed when the section did not print and golem would ask about an
 	// uncovered remote: the user has not seen what a yes admits, and a

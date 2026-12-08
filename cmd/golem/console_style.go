@@ -3,9 +3,11 @@ package main
 import (
 	"io"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // SGR parameters used by the console renderers.
@@ -180,3 +182,45 @@ func quotedField(s string) string {
 }
 
 var quoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
+// fieldCapRunes bounds one cleaned field of user or file text on a failure
+// line, so the repair after it prints whole (#917 spec §5.2). A longer field
+// is cut after a whole input rune and ends in fieldEllipsis.
+const (
+	fieldCapRunes = 100
+	fieldEllipsis = "…"
+)
+
+// cappedField is displayField(s), capped.
+func cappedField(s string) string { return capCleaned(s, displayField) }
+
+// cappedQuotedField is quotedField(s) with its cleaned text capped inside the
+// quotes.
+func cappedQuotedField(s string) string {
+	return `"` + capCleaned(s, func(v string) string { return displayField(quoteEscaper.Replace(v)) }) + `"`
+}
+
+// quotedFieldFits reports whether quotedField(s) prints whole: its text
+// between the quotes, measured after escaping, is within the cap. A width
+// taken before escaping undercounts quotes and backslashes, each printed as
+// two runes.
+func quotedFieldFits(s string) bool {
+	return utf8.RuneCountInString(displayField(quoteEscaper.Replace(s))) <= fieldCapRunes
+}
+
+// capCleaned is clean(s), cut to fieldCapRunes runes with the ellipsis. The
+// cut falls after a whole input rune, never inside the escape clean wrote for
+// one: clean works rune by rune looking only left, so clean of a prefix is a
+// prefix of clean(s), and the longest prefix that fits is found by search.
+// truncateRunes on the cleaned text could stop mid-escape.
+func capCleaned(s string, clean func(string) string) string {
+	whole := clean(s)
+	if utf8.RuneCountInString(whole) <= fieldCapRunes {
+		return whole
+	}
+	rs := []rune(strings.ToValidUTF8(s, "\ufffd")) // as displayField spells invalid bytes
+	n := sort.Search(len(rs), func(n int) bool {
+		return utf8.RuneCountInString(clean(string(rs[:n]))) > fieldCapRunes-utf8.RuneCountInString(fieldEllipsis)
+	}) - 1
+	return clean(string(rs[:n])) + fieldEllipsis
+}

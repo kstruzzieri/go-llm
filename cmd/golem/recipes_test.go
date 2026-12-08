@@ -96,17 +96,18 @@ func TestRecipeDiscovery(t *testing.T) {
 	if got := catalogNames(catalog); !reflect.DeepEqual(got, []string{"alpha", "review"}) {
 		t.Fatalf("catalog %v", got)
 	}
+	// Startup's wording; the recipe package's reasons are not shown (#917).
 	want := []string{
-		`recipes: "a.recipe.json": /dupe has duplicate recipe names`,
-		`recipes: "b.recipe.json": /dupe has duplicate recipe names`,
-		`recipes: "badcontext.recipe.json": invalid recipe: context: input "undeclared" is not declared`,
-		`recipes: "badgoal.recipe.json": invalid recipe: goal: input "undeclared" is not declared`,
-		`recipes: "help.recipe.json": /help is reserved by a built-in command`,
-		`recipes: "invalid.recipe.json": invalid recipe: decode: EOF`,
-		`recipes: "linked.recipe.json": candidate is not a regular file (symlinks are not allowed)`,
-		`recipes: "nested.recipe.json": candidate is not a regular file (symlinks are not allowed)`,
-		`recipes: "quit.recipe.json": /quit is reserved by a built-in command`,
-		`recipes: "recipes.recipe.json": /recipes is reserved by a built-in command`,
+		`recipes: recipe a.recipe.json was not loaded: another recipe is named /dupe`,
+		`recipes: recipe b.recipe.json was not loaded: another recipe is named /dupe`,
+		`recipes: recipe badcontext.recipe.json was not loaded: it is not a valid recipe`,
+		`recipes: recipe badgoal.recipe.json was not loaded: it is not a valid recipe`,
+		`recipes: recipe /help clashes with a built-in command (help.recipe.json)`,
+		`recipes: recipe invalid.recipe.json was not loaded: it is not a valid recipe`,
+		`recipes: recipe linked.recipe.json was not loaded: it is not a regular file`,
+		`recipes: recipe nested.recipe.json was not loaded: it is not a regular file`,
+		`recipes: recipe /quit clashes with a built-in command (quit.recipe.json)`,
+		`recipes: recipe /recipes clashes with a built-in command (recipes.recipe.json)`,
 	}
 	if !reflect.DeepEqual(diags, want) {
 		t.Fatalf("diagnostics:\n%s\nwant:\n%s", strings.Join(diags, "\n"), strings.Join(want, "\n"))
@@ -226,9 +227,9 @@ func TestRecipeArgumentsAndExpansion(t *testing.T) {
 func TestRecipeArgumentErrors(t *testing.T) {
 	usage := "usage: /review <target> [focus]\n  target: Change or path to review (required)\n  focus: Review emphasis (optional)\n"
 	for _, tc := range []struct{ tail, diagnostic string }{
-		{"", `recipe: missing required input "target"`},
+		{"", "recipe: the recipe's inputs did not match; run /recipes to see them"},
 		{"a b c", "recipe: too many arguments (want at most 2)"},
-		{`"open`, `recipe: unterminated '"' quote`},
+		{`"open`, "recipe: the recipe's inputs did not match; run /recipes to see them"},
 		{string([]byte{0xff}), "recipe: invocation contains invalid UTF-8"},
 	} {
 		t.Run(tc.diagnostic, func(t *testing.T) {
@@ -683,7 +684,7 @@ func TestRecipeNonregularCandidate(t *testing.T) {
 	}
 	defer func() { _ = listener.Close() }()
 	cat, diags, err := discoverRecipes(dir)
-	if err != nil || len(cat) != 0 || !reflect.DeepEqual(diags, []string{`recipes: "socket.recipe.json": candidate is not a regular file (symlinks are not allowed)`}) {
+	if err != nil || len(cat) != 0 || !reflect.DeepEqual(diags, []string{`recipes: recipe socket.recipe.json was not loaded: it is not a regular file`}) {
 		t.Fatalf("%v %v %v", cat, diags, err)
 	}
 }
@@ -777,9 +778,9 @@ func TestLoadRecipesSplitsReservedCollisions(t *testing.T) {
 	}
 	reload := slash(t, sess, "/recipes reload")
 	for _, line := range []string{
-		`recipes: "d1.recipe.json": /dupe has duplicate recipe names`, `recipes: "d2.recipe.json": /dupe has duplicate recipe names`,
-		`recipes: "h1.recipe.json": /help has duplicate recipe names`, `recipes: "h2.recipe.json": /help has duplicate recipe names`,
-		`recipes: "quit.recipe.json": /quit is reserved by a built-in command`,
+		`recipes: recipe d1.recipe.json was not loaded: another recipe is named /dupe`, `recipes: recipe d2.recipe.json was not loaded: another recipe is named /dupe`,
+		`recipes: recipe /help clashes with a built-in command (h1.recipe.json)`, `recipes: recipe /help clashes with a built-in command (h2.recipe.json)`,
+		`recipes: recipe /quit clashes with a built-in command (quit.recipe.json)`,
 	} {
 		if strings.Count(reload, line+"\n") != 1 {
 			t.Errorf("/recipes reload lacks %q:\n%s", line, reload)
@@ -793,4 +794,119 @@ func TestLoadRecipesSplitsReservedCollisions(t *testing.T) {
 		fix: `change "name" in ~/c\x1bd/help.recipe.json, then run /recipes reload`}); e != want {
 		t.Errorf("entry = %+v, want %+v", e, want)
 	}
+}
+
+// A /<recipe> invocation golem refused itself prints golem's words, which
+// TestChangedErrorChains pins to the old error bytes; a refusal from the
+// recipe or argument parser packages, whose text is untyped, prints golem's
+// fallback, and the usage block follows either way (#917, K3).
+func TestRecipeUsageErrorLines(t *testing.T) {
+	const fallback = "recipe: the recipe's inputs did not match; run /recipes to see them"
+	// Each half fits the recipe package's cap; with the separator golem adds,
+	// the message does not.
+	half := strings.Repeat("a", maxGoalBytes/2)
+	for _, tc := range []struct {
+		name, goal, context, tail, want string
+	}{
+		{"too many arguments", "", "", "a b c", "recipe: too many arguments (want at most 2)"},
+		{"invalid invocation", "", "", string([]byte{0xff}), "recipe: invocation contains invalid UTF-8"},
+		{"expanded message too large", "{{inputs.target}}", "{{inputs.target}}", half, fmt.Sprintf("recipe: expanded message exceeds %d bytes", maxGoalBytes)},
+		{"blank expansion", "{{inputs.target}}", "", `"   "`, "recipe: expanded message is blank"},
+		{"missing input", "", "", "", fallback},
+		{"unterminated quote", "", "", `"open`, fallback},
+		{"undeclared input", "{{inputs.undeclared}}", "", "x", fallback},
+		{"value over the package's cap", "{{inputs.target}}", "", strings.Repeat("a", maxGoalBytes+1), fallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := reviewRecipe()
+			if tc.goal != "" {
+				r.Goal, r.Context = tc.goal, tc.context
+			}
+			sess := &replSession{recipes: map[string]recipe.Recipe{"review": r}}
+			var out strings.Builder
+			goal, _ := dispatchSlash(t.Context(), &out, sess, "/review "+tc.tail)
+			first, rest, _ := strings.Cut(out.String(), "\n")
+			if goal != "" || first != tc.want || !strings.HasPrefix(rest, "usage: /review <target> [focus]\n") {
+				t.Errorf("goal=%q output=%q; want first line %q, then the usage", goal, out.String(), tc.want)
+			}
+			if strings.Contains(first, `"`) {
+				t.Errorf("a package's quoted name reached the line: %q", first)
+			}
+		})
+	}
+}
+
+// /recipes reload names each problem file in startup's words, never the
+// recipe package's reason or an OS error's path, and a folder it cannot read
+// by golem's sentence and the errno words (#917). The marker sits in a file's
+// JSON and in the folder's path.
+func TestRecipesReloadMatchesStartupWording(t *testing.T) {
+	dir := t.TempDir()
+	r := reviewRecipe()
+	writeRecipe(t, dir, "good.recipe.json", r)
+	r.Name = "dupe"
+	writeRecipe(t, dir, "a.recipe.json", r)
+	writeRecipe(t, dir, "b.recipe.json", r)
+	r.Name = "help"
+	writeRecipe(t, dir, "help.recipe.json", r)
+	if err := os.WriteFile(filepath.Join(dir, "bad.recipe.json"), []byte(`{"`+hostileMarker+`\u001b[31m": 1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "nested.recipe.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sess := &replSession{commandsDir: dir}
+	got := slash(t, sess, "/recipes reload")
+	want := strings.Join([]string{
+		"recipes: recipe a.recipe.json was not loaded: another recipe is named /dupe",
+		"recipes: recipe b.recipe.json was not loaded: another recipe is named /dupe",
+		"recipes: recipe bad.recipe.json was not loaded: it is not a valid recipe",
+		"recipes: recipe /help clashes with a built-in command (help.recipe.json)",
+		"recipes: recipe nested.recipe.json was not loaded: it is not a regular file",
+		"recipes: reloaded (1 command available)",
+	}, "\n") + "\n"
+	if got != want {
+		t.Errorf("reload =\n%s\nwant\n%s", got, want)
+	}
+	assertNoHostile(t, got)
+	// Each line is the startup entry's headline for the same problem (a
+	// collision's then names its file).
+	for _, p := range append(collisionEntries(sess.collisions), issueEntries(sess.recipeIssues)...) {
+		if line := "recipes: " + partsText(p.headline); !strings.Contains(got, line+"\n") && !strings.Contains(got, line+" (") {
+			t.Errorf("startup headline %q is not a reload line:\n%s", line, got)
+		}
+	}
+
+	marked := filepath.Join(t.TempDir(), hostileText)
+	if err := os.WriteFile(marked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sess.commandsDir = marked
+	got = slash(t, sess, "/recipes reload")
+	// The errno words are the OS's own for reading a file as a folder
+	// (ENOTDIR on Unix), read here so the line is pinned whole on any OS.
+	_, readErr := os.ReadDir(marked)
+	if errnoCause(readErr) == "" {
+		t.Fatalf("reading a file as a folder gave no errno: %v", readErr)
+	}
+	if want := "recipes: reload failed; previous commands kept: the recipe folder could not be read (" + errnoCause(readErr) + ")\n"; got != want || len(sess.recipes) != 1 {
+		t.Errorf("unreadable folder = %q, want %q", got, want)
+	}
+	assertNoHostile(t, got)
+}
+
+func collisionEntries(cs []recipeCollision) []attentionEntry {
+	var out []attentionEntry
+	for _, c := range cs {
+		out = append(out, c.problem())
+	}
+	return out
+}
+
+func issueEntries(is []recipeIssue) []attentionEntry {
+	var out []attentionEntry
+	for _, i := range is {
+		out = append(out, i.problem())
+	}
+	return out
 }

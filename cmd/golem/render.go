@@ -296,7 +296,8 @@ func (r *renderer) OnPressure(_ context.Context, e agent.PressureEvent) error {
 		e.Pressure.Level, e.Pressure.UsedPct*100, e.Pressure.Cause))
 }
 
-// resultSummary derives a terse one-line summary from the result. A tool-set
+// resultSummary derives a terse one-line summary from the result. A failure is
+// always just "error"; otherwise a tool-set
 // Preview wins; otherwise the summary is keyed on the tool name. Display-only.
 //
 // ToolResult.Truncated describes ToolResult.Content, which capOutput trimmed to
@@ -312,11 +313,13 @@ func (r *renderer) OnPressure(_ context.Context, e agent.PressureEvent) error {
 // which describe what the model was actually given.
 func (r *renderer) resultSummary(e agent.ToolResultEvent) string {
 	res := e.Result
+	// A failed tool's text is the tool's (or server's) to choose, so the human
+	// line names no cause; the model still receives the full result (#917, K4).
+	if res.IsError {
+		return "error"
+	}
 	if res.Preview != "" {
 		return res.Preview
-	}
-	if res.IsError {
-		return "error: " + firstLine(res.Content)
 	}
 	flatDiscarded := r.mixed && res.Context != nil
 	suffix := ""

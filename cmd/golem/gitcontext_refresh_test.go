@@ -220,7 +220,7 @@ func TestGitContextRefreshFailedReplaceLeavesSessionUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := refresh(t, sess)
-	if !strings.HasPrefix(got, "git context refresh failed: runtime: ") || !strings.Contains(got, "closed") {
+	if got != "git context refresh failed: "+contextNotInstalledText+"\n" {
 		t.Fatalf("refresh output = %q", got)
 	}
 	if sess.sysInputs != in || sess.baseSystem != system || !reflect.DeepEqual(sess.gitSnapshot, snap) || !reflect.DeepEqual(sess.projectContext, docs) {
@@ -264,4 +264,63 @@ func TestGitContextRefreshRuntimeSystemMatchesTrace(t *testing.T) {
 			t.Fatalf("%s records a different System than the runtime sent after refresh", f)
 		}
 	}
+}
+
+// A failed /git-context refresh says what failed in the startup problem's
+// words, never git's text, then whether the previous snapshot is kept or git
+// context is off; a cancelled refresh reads "interrupted"; a failed publish
+// is golem's fixed sentence (#917). The refused key holds the marker.
+func TestGitContextRefreshFailureState(t *testing.T) {
+	const refused = "git context refresh failed: the repository's local config defines a content filter driver"
+	plantFilter := func(t *testing.T, root string) {
+		t.Helper()
+		gitContextTestRun(t, root, "config", "--local", "filter."+hostileText+".clean", "cat")
+	}
+	t.Run("with a previous snapshot", func(t *testing.T) {
+		sess, root := newRefreshSession(t, &captureCaller{answer: "ok"})
+		system, block := sess.baseSystem, sess.gitSnapshot.Block
+		plantFilter(t, root)
+		got := refresh(t, sess)
+		if want := refused + "; the previous snapshot is kept\n"; got != want {
+			t.Errorf("refresh = %q, want %q", got, want)
+		}
+		assertNoHostile(t, got)
+		if sess.baseSystem != system || sess.gitSnapshot.Block != block || block == "" {
+			t.Error("the previous snapshot did not survive")
+		}
+	})
+	t.Run("without one", func(t *testing.T) {
+		root := gitContextTestRepo(t)
+		gitContextTestCommit(t, root, "tracked.go", "package x\n", "base")
+		sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
+		plantFilter(t, root)
+		got := refresh(t, sess)
+		if want := refused + "; git context is off\n"; got != want {
+			t.Errorf("refresh = %q, want %q", got, want)
+		}
+		assertNoHostile(t, got)
+		if sess.gitSnapshot.Block != "" || gitFences(sess.baseSystem) != 0 {
+			t.Error("a failed first refresh installed git context")
+		}
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		sess, _ := newRefreshSession(t, &captureCaller{answer: "ok"})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var out strings.Builder
+		_, _ = dispatchSlash(ctx, &out, sess, "/git-context refresh")
+		if got := out.String(); got != "interrupted\n" {
+			t.Errorf("cancelled refresh = %q, want %q", got, "interrupted\n")
+		}
+	})
+	t.Run("failed publish", func(t *testing.T) {
+		sess, root := newRefreshSession(t, &captureCaller{answer: "ok"})
+		gitContextTestRun(t, root, "checkout", "-q", "-b", "feature")
+		if err := sess.runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := refresh(t, sess), "git context refresh failed: the refreshed context could not be installed\n"; got != want {
+			t.Errorf("refresh = %q, want %q", got, want)
+		}
+	})
 }

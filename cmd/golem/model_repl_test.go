@@ -24,6 +24,7 @@ import (
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
 )
@@ -500,6 +501,7 @@ func assertModelTupleUnchanged(t *testing.T, before modelTuple, sess *replSessio
 // tools, selection, orchestrator, pressure capture, session identity -- and a
 // turn that still routes to the original backend.
 func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
+	longID := strings.Repeat("model", 32)
 	for _, tc := range []struct {
 		name    string
 		command string
@@ -512,12 +514,18 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 		{
 			name:    "unknown selector",
 			command: "/model set nope",
-			wantOut: "model unchanged: golem: /model set \"nope\": ambiguous with 2 providers configured (alt, primary); use provider/model\n",
+			wantOut: "model unchanged: \"nope\" is ambiguous with 2 providers configured (alt, primary); use provider/model\n",
 		},
 		{
 			name:    "empty role chain",
 			command: "/model set primary/",
-			wantOut: "model unchanged: golem: /model set \"primary/\": empty model id after provider \"primary\"; use provider/model\n",
+			wantOut: "model unchanged: \"primary/\" has no model id after provider \"primary\"; use provider/model\n",
+		},
+		{
+			name:    "long unlisted model",
+			command: "/model set primary/" + longID,
+			wantOut: "model unchanged: primary doesn't list model \"" + longID[:99] + "…\"\n" +
+				"   Golem keeps the current model.\n   Fix: pick a model name primary lists\n",
 		},
 		{
 			name:    "preflight capability gap",
@@ -536,7 +544,7 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 				// above it succeeded.
 				sess.tools = append(slices.Clone(sess.tools), duplicateNameTool{name: sess.tools[0].Spec().Name})
 			},
-			wantOut: "model unchanged: golem: duplicate tool name \"read_file\"\n",
+			wantOut: "model unchanged: the model could not be switched\n",
 			// Inspect rejects any extra before the duplicate check (#387).
 			extra: []string{"-profile", "trusted"},
 		},
@@ -548,7 +556,7 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			wantOut: "model unchanged: golem: runtime is closed\n",
+			wantOut: "model unchanged: golem's runtime has already shut down\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1058,9 +1066,9 @@ func TestModelSetRequiresExactlyOneDispatchEntry(t *testing.T) {
 		wantOut string
 	}{
 		{"missing", func(sess *replSession) { sess.tools = slices.Delete(slices.Clone(sess.tools), 4, 5) },
-			"model unchanged: golem: /model set: dispatch is enabled but 0 dispatch tools are registered; expected exactly one\n"},
+			"model unchanged: the model could not be switched\n"},
 		{"duplicated", func(sess *replSession) { sess.tools = append(slices.Clone(sess.tools), sess.tools[4]) },
-			"model unchanged: golem: /model set: dispatch is enabled but 2 dispatch tools are registered; expected exactly one\n"},
+			"model unchanged: the model could not be switched\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newModelSwitchFixture(t, "")
@@ -1104,7 +1112,7 @@ func TestModelSetRetentionNoticeTracksNewGrantAdmitted(t *testing.T) {
 		{
 			name: "denied remote consent grants nothing", script: "no\n",
 			interactive: true, command: "/model set cloudrole", wantAnswers: 1, wantNotice: false,
-			wantContains: "model unchanged: provider: destination cloud/" + remoteModelURL + " not admitted for agent\n",
+			wantContains: "model unchanged: destination cloud/" + remoteModelURL + " not admitted for agent\n",
 		},
 		{
 			name:        "noninteractive uncovered remote fails closed without reading",
@@ -1453,7 +1461,7 @@ func TestModelSetPublicationRechecksCancellation(t *testing.T) {
 		cancel()
 		var out strings.Builder
 		dispatchSlash(ctx, &out, sess, "/model set agent")
-		if got, want := out.String(), "model unchanged: context canceled\n"; got != want {
+		if got, want := out.String(), "model unchanged: interrupted\n"; got != want {
 			t.Fatalf("cancelled publication = %q, want %q", got, want)
 		}
 		assertModelTupleUnchanged(t, before, sess)
@@ -1502,7 +1510,7 @@ func TestModelStatusWithoutARuntime(t *testing.T) {
 		dispatchSlash(t.Context(), &out, &replSession{selection: modelSelection{requested: "coding"}}, line)
 		want := "model: runtime unavailable\n"
 		if line != "/model" {
-			want = "model unchanged: golem: /model set: runtime unavailable\n"
+			want = "model unchanged: the model could not be switched\n"
 		}
 		if out.String() != want {
 			t.Fatalf("%q = %q, want %q", line, out.String(), want)
@@ -2221,9 +2229,9 @@ func TestSwitchOutcomesShapes(t *testing.T) {
 
 // TestConsentNotShownBeatsDenial: a /model set whose consent section fails to
 // write wraps a denial and errConsentNotShown. The consent path wins at the
-// REPL line and at main's final line: today's text on one line, escaped, so
-// the tab in the closed writer's name prints as \t. The REPL ends before the
-// typed-ahead answer or goal is read.
+// REPL line and at main's final line, which names /model set: the denial and
+// the consent sentence, never the write error naming the closed writer. The
+// REPL ends before the typed-ahead answer or goal is read.
 func TestConsentNotShownBeatsDenial(t *testing.T) {
 	fx := newModelSwitchFixture(t, remoteModelURL)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
@@ -2241,14 +2249,14 @@ func TestConsentNotShownBeatsDenial(t *testing.T) {
 		if !errors.As(err, &denied) || !strings.Contains(err.Error(), "\t") {
 			t.Fatalf("err = %v, want a denial whose text carries the tab", err)
 		}
-		escaped := strings.ReplaceAll(err.Error(), "\t", `\t`)
-		if got, want := out.String(), "model unchanged: "+escaped+"\n"; got != want {
-			t.Errorf("REPL output =\n%q\nwant today's line, escaped\n%q", got, want)
+		line := "destination cloud/" + remoteModelURL + " not admitted for agent; the question could not be shown, so no answer was accepted"
+		if got, want := out.String(), "model unchanged: "+line+"\n"; got != want {
+			t.Errorf("REPL output =\n%q\nwant\n%q", got, want)
 		}
 		joined := discardIfConsentNotShown(err, closed, func(int) bool { return true }, func(*os.File) error {
 			return errors.New("tcflush:\tinput/output error")
 		})
-		want := escaped + `; typed-ahead input could not be discarded and may reach the shell: tcflush:\tinput/output error`
+		want := "/model set: " + line + "; typed-ahead input could not be discarded and may reach the shell"
 		if got := fatalLine(joined, repairFacts{}, consoleStyle{false, 80}); got != "golem: "+want+"\n" {
 			t.Errorf("main's final line =\n%q\nwant\n%q", got, "golem: "+want+"\n")
 		}
@@ -2265,13 +2273,13 @@ func hostileRemoteFixture(t *testing.T) modelSwitchFixture {
 	return fx
 }
 
-// TestDenialLinesEscaped pins that a denial keeps today's text, the
-// -allow-destination hint included, with a bidi override in a provider key
+// TestDenialLinesEscaped pins that a denial names its destination, purpose
+// and -allow-destination hint, with a bidi override in a provider key
 // escaped at every human writer, while the machine record keeps the raw bytes.
 func TestDenialLinesEscaped(t *testing.T) {
 	const bidi = "\u202e"
 	denial := func(url string) string {
-		return `provider: destination cl\u202eoud/` + url + ` not admitted for agent; pass -allow-destination "cl\u202eoud/` + url + `" to permit it`
+		return `destination cl\u202eoud/` + url + ` not admitted for agent; pass -allow-destination "cl\u202eoud/` + url + `" to permit it`
 	}
 	t.Run("destination admission", func(t *testing.T) {
 		adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cl"+bidi+"oud", "https://x.invalid/v1")}}, nil, false, &fakePrompt{})
@@ -2361,7 +2369,7 @@ func TestHostileNamesInWriters(t *testing.T) {
 func TestConsentNotShownDenialEscaped(t *testing.T) {
 	denied := &provider.DestinationDeniedError{Provider: "cl\x1b]0;pwn\x07oud", Purpose: "agent"}
 	err := fmt.Errorf("%w; the model-server section %w: %w", denied, errConsentNotShown, errors.New("section write failed"))
-	const want = `provider: destination provider cl\x1b]0;pwn\aoud not admitted for agent; the model-server section could not be shown: section write failed`
+	const want = `destination provider cl\x1b]0;pwn\aoud not admitted for agent; the question could not be shown, so no answer was accepted`
 	for _, tc := range []struct{ name, got, want string }{
 		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
 		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
@@ -2384,16 +2392,17 @@ func TestConsentNotShownDenialEscaped(t *testing.T) {
 	if err := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); !errors.Is(err, errConsentNotShown) {
 		t.Fatalf("runREPL = %v, want the consent surface not shown", err)
 	}
-	if got, want := out.String(), `destination admission: provider: destination cl\u202eoud/https://x.invalid/v1 not admitted for agent; the model-server section could not be shown: section write failed`+"\n"; got != want {
+	if got, want := out.String(), `destination admission: destination cl\u202eoud/https://x.invalid/v1 not admitted for agent; the question could not be shown, so no answer was accepted`+"\n"; got != want {
 		t.Errorf("destination admission =\n%q\nwant\n%q", got, want)
 	}
 }
 
 // TestJoinedDenialOneLine pins that a joined denial reads like main's fatal
-// line at every denial writer: its causes joined with "; ", never a literal \n.
+// line at every denial writer: one line naming the denial, never its foreign
+// sibling or a literal \n.
 func TestJoinedDenialOneLine(t *testing.T) {
 	err := errors.Join(&provider.DestinationDeniedError{Provider: "cl\u202eoud", Purpose: "agent"}, errors.New("second cause"))
-	const want = `provider: destination provider cl` + `\u202eoud not admitted for agent; second cause`
+	const want = `destination provider cl` + `\u202eoud not admitted for agent`
 	for _, tc := range []struct{ name, got, want string }{
 		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
 		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
@@ -2441,7 +2450,7 @@ func TestRefusalTextCancelled(t *testing.T) {
 		}
 	}
 	unshown := &preflightOutcomeError{err: fmt.Errorf("the question %w", errConsentNotShown), outcomes: oe.outcomes}
-	if got, want := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, unshown), "model unchanged: the question could not be shown\n"; got != want {
+	if got, want := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, unshown), "model unchanged: the question could not be shown, so no answer was accepted\n"; got != want {
 		t.Errorf("consent not shown = %q, want %q", got, want)
 	}
 }
@@ -2456,12 +2465,36 @@ func TestPreTurnDenialConsequence(t *testing.T) {
 	if err := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); err != nil {
 		t.Fatal(err)
 	}
-	const denied = "destination admission: provider: destination cloud/https://x.invalid/v1 not admitted for agent\n" +
+	const denied = "destination admission: destination cloud/https://x.invalid/v1 not admitted for agent\n" +
 		"The goal does not run; the REPL continues.\n"
 	if got, want := out.String(), denied+denied+"\n"; got != want {
 		t.Errorf("output =\n%q\nwant\n%q", got, want)
 	}
 	if n := src.goalReads.Load(); n != 3 || p.calls != 2 {
 		t.Errorf("ReadGoal calls = %d, questions = %d; want 3 (two goals, EOF) and 2", n, p.calls)
+	}
+}
+
+// TestModelSetKeepsRepair: /model set's refusal of a selector golem cannot
+// route keeps its provider/model repair, the selector and provider quoted
+// once, and nothing from the error's own text (#917).
+func TestModelSetKeepsRepair(t *testing.T) {
+	sess := newTestSession(t, &captureCaller{answer: "ok"}, t.TempDir())
+	eff, err := providerbootstrap.Materialize(&config.Config{Providers: map[string]config.ProviderConfig{
+		"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+		"q": {BaseURL: "http://127.0.0.1:2", APIFormat: "openai-compat"},
+	}}, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.selection.effective = eff
+	const flood = "no\u0301\u0301\u0301"
+	for _, tc := range []struct{ arg, want string }{
+		{flood, "model unchanged: " + quotedField(flood) + " is ambiguous with 2 providers configured (p, q); use provider/model\n"},
+		{"p/", `model unchanged: "p/" has no model id after provider "p"; use provider/model` + "\n"},
+	} {
+		if got := slash(t, sess, "/model set "+tc.arg); got != tc.want {
+			t.Errorf("/model set %s =\n%q\nwant\n%q", tc.arg, got, tc.want)
+		}
 	}
 }
