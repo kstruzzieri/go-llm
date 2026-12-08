@@ -449,14 +449,12 @@ func TestDriver_SerialLoopStopsWhenStepWorkRemains(t *testing.T) {
 				t.Fatalf("proof=%q err=%v\nwant %s", proof, err, tt.want)
 			}
 			assertLoopStoppedAtNextStep(t, af.seq)
-			// The error keeps AgentFlow's raw text; every sink escapes it.
+			// The error keeps AgentFlow's raw text; the human line prints none
+			// of it (#917).
 			var printed bytes.Buffer
 			reportAgentflowResumeError(&printed, err)
-			if strings.Contains(printed.String(), "\x1b") {
-				t.Fatalf("printed error carries a raw ESC: %q", printed.String())
-			}
-			if tt.name == "control characters" && !strings.Contains(printed.String(), `ev\x1b[2Jil`) {
-				t.Fatalf("printed error = %q, want the ESC escaped", printed.String())
+			if strings.Contains(printed.String(), "\x1b") || strings.Contains(printed.String(), "2Jil") {
+				t.Fatalf("printed error carries AgentFlow's diagnostic text: %q", printed.String())
 			}
 		})
 	}

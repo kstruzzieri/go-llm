@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -83,6 +84,64 @@ func agentflowFailureText(err error, fallback string) string {
 		}
 	}
 	return v.line(fallback)
+}
+
+// The block outcomes golem knows, and its words for an edit it could not
+// confirm. A failed block-step may still have recorded the block
+// (agentflow/client.go BlockStep), so its words claim neither outcome.
+const (
+	attemptBlockedText          = "the attempt was recorded as blocked"
+	attemptBlockUnconfirmedText = "golem could not confirm the attempt was recorded as blocked"
+	unreceiptedEditText         = "golem could not confirm an edit the model made was recorded, so the run stopped"
+)
+
+// unconfirmedBlockFacts is a failed block's words: golem could not confirm
+// it, then AgentFlow's typed cause when it names one.
+func unconfirmedBlockFacts(blockErr error) []string {
+	facts := []string{attemptBlockUnconfirmedText}
+	if cause := agentflowTypedCause(blockErr); cause != "" {
+		facts = append(facts, cause)
+	}
+	return facts
+}
+
+// agentflowTaskFailureText is the task and resume lines' text (#917). A
+// protected run anywhere in err prints its fixed text alone. Otherwise the
+// main fact comes from the failed attempt's own error when blockAttempt
+// closed one (else from err), outside lifecycle subtrees: golem's words for
+// an edit it could not confirm or a run that stopped at a cap, matched before
+// the nested command exit or cancellation, else agentflowFailureText's fact,
+// else fallback. The block's outcome follows, then err's lifecycle facts.
+func agentflowTaskFailureText(err error, fallback string) string {
+	whole := describeFailure(err)
+	if whole.protected != "" {
+		return whole.protected
+	}
+	source := err
+	var outcome []string
+	walkErrors(err, func(e error) bool {
+		switch b := e.(type) {
+		case *attemptBlockedError:
+			source, outcome = b.inner, []string{attemptBlockedText}
+		case *attemptBlockFailedError:
+			source, outcome = b.inner, unconfirmedBlockFacts(b.blockErr)
+		default:
+			return false
+		}
+		return true
+	})
+	source, _ = withoutLifecycle(source)
+	var main string
+	unreceipted, stopped := (*unreceiptedEditError)(nil), (*runStoppedError)(nil)
+	switch {
+	case errors.As(source, &unreceipted):
+		main = unreceiptedEditText
+	case errors.As(source, &stopped):
+		main = "the agent run stopped: " + stopped.reason.String() // StopReason's fixed tokens
+	default:
+		main = agentflowFailureText(source, fallback)
+	}
+	return strings.Join(slices.Concat([]string{main}, outcome, whole.lifecycle), "; ")
 }
 
 // agentflowProbeSentence is a failed probe's human words: what is

@@ -205,15 +205,20 @@ func (c *parallelCoordinator) runCohort(ctx context.Context) (ran bool, err erro
 	for i, worker := range c.workers {
 		inputs[i] = agentflow.AggregationInput{Root: worker.root, SourceID: worker.sourceID}
 	}
+	// Each aggregation failure carries golem's sentence for it (#917); a
+	// failed rollback joins it as its own lifecycle fact.
 	if _, err := c.aggregate(waveCtx, inputs, c.root, c.head, true); err != nil {
-		return true, parallelRollbackError(fmt.Errorf("dry-run aggregate ledgers: %w", err), promotion.rollback)
+		return true, parallelRollbackError(newIndexRefusal([]string{"the dry run of ledger aggregation failed"},
+			"dry-run aggregate ledgers: %w", err), promotion.rollback)
 	}
 	if _, err := c.aggregate(waveCtx, inputs, c.root, c.head, false); err != nil {
 		var collision *agentflow.AggregationCollisionError
 		if errors.As(err, &collision) {
-			return true, parallelRollbackError(fmt.Errorf("aggregate ledgers collision: %w", err), promotion.rollback)
+			return true, parallelRollbackError(newIndexRefusal([]string{"the worker ledgers collided"},
+				"aggregate ledgers collision: %w", err), promotion.rollback)
 		}
-		return true, fmt.Errorf("aggregate ledgers real-write outcome is ambiguous; promoted source preserved: %w", err)
+		return true, newIndexRefusal([]string{"the outcome of the ledger aggregation write is uncertain; the promoted source was preserved"},
+			"aggregate ledgers real-write outcome is ambiguous; promoted source preserved: %w", err)
 	}
 	return true, nil
 }
@@ -469,10 +474,22 @@ func parallelRollbackError(primary error, rollback func() error) error {
 		return primary
 	}
 	if err := rollback(); err != nil {
-		return errors.Join(primary, fmt.Errorf("rollback promoted source: %w", err))
+		return errors.Join(primary, &promotionRollbackError{cause: err})
 	}
 	return primary
 }
+
+// promotionRollbackError is promoted source that could not be rolled back,
+// joined beside the failure that asked for the rollback. Its Error() is the
+// text it replaced and it unwraps to its cause; its sentence is a lifecycle
+// fact, so it never becomes the failure's main cause (#917).
+type promotionRollbackError struct{ cause error }
+
+func (e *promotionRollbackError) Error() string {
+	return "rollback promoted source: " + e.cause.Error()
+}
+
+func (e *promotionRollbackError) Unwrap() error { return e.cause }
 
 func parallelPromotionPath(root, file string) (string, error) {
 	if file == "" || file != strings.TrimSpace(file) || strings.ContainsAny(file, "\\*?[\x00") ||
@@ -884,10 +901,23 @@ func (c *parallelCoordinator) releaseWorkspaceLock() error {
 	lock := c.lock
 	c.lock = nil
 	if err := lock.Close(); err != nil {
-		return fmt.Errorf("release parallel workspace lock: %w", err)
+		return &parallelLockReleaseError{cause: err}
 	}
 	return nil
 }
+
+// parallelLockReleaseError is a parallel workspace lock whose release failed,
+// joined beside the cohort's own outcome. Unlocking can succeed before the
+// close fails (index_lease_unix.go, index_lease_windows.go), so its sentence
+// says only that cleanup failed. Its Error() is the text it replaced and it
+// unwraps to its cause; its sentence is a lifecycle fact (#917).
+type parallelLockReleaseError struct{ cause error }
+
+func (e *parallelLockReleaseError) Error() string {
+	return "release parallel workspace lock: " + e.cause.Error()
+}
+
+func (e *parallelLockReleaseError) Unwrap() error { return e.cause }
 
 func (c *parallelCoordinator) recordBase(ctx context.Context) error {
 	abs, err := filepath.Abs(c.root)

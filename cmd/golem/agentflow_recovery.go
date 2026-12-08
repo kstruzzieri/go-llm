@@ -66,8 +66,22 @@ func resumeDisposition(state string) recoveryDisposition {
 	case "complete":
 		return recoveryDisposition{reportComplete, 0, "report verified proof without mutation"}
 	default:
-		return recoveryDisposition{failClosed, 3, "unknown Agentflow state; update Golem before recovery"}
+		return recoveryDisposition{failClosed, 3, unknownStateDescription}
 	}
+}
+
+// unknownStateDescription is resumeDisposition's words for a state it does
+// not know.
+const unknownStateDescription = "unknown Agentflow state; update Golem before recovery"
+
+// agentflowStateText is a next-action state for a human line (#917): the
+// state when resumeDisposition knows it, else golem's words, since the state
+// is AgentFlow's text.
+func agentflowStateText(state string) string {
+	if resumeDisposition(state).description == unknownStateDescription {
+		return "an unrecognized state"
+	}
+	return state
 }
 
 // agentflowStatusExit carries a status exit code. diagnostic, when set, is the
@@ -630,7 +644,8 @@ func settleAgentflowAttempt(ctx context.Context, client afClient, plan *agentflo
 		// AgentFlow 1.1 refuses to complete the attempt; blocking it lets a
 		// replacement supersede its timed-out receipt (agentflow#60, #70).
 		if err := recordBlocked(ctx, client, stepID, attemptID, resumeTimedOutBlockReason); err != nil {
-			return true, fmt.Errorf("step %s attempt %s: gate timed out; %w", stepID, attemptID, err)
+			return true, newIndexRefusal(append([]string{"the attempt's command gate timed out"}, unconfirmedBlockFacts(err)...),
+				"step %s attempt %s: gate timed out; %w", stepID, attemptID, err)
 		}
 	case "step_unverified":
 		if err := client.FinishStep(ctx, stepID, attemptID); err != nil {
@@ -654,7 +669,8 @@ func settleAgentflowAttempt(ctx context.Context, client afClient, plan *agentflo
 				continue
 			}
 			if err := recordBlocked(ctx, client, stepID, attemptID, resumeFailedGateBlockReason); err != nil {
-				return true, fmt.Errorf("step %s attempt %s: gate %q already failed; %w", stepID, attemptID, command.Label, err)
+				return true, newIndexRefusal(append([]string{"the attempt's command gate had already failed"}, unconfirmedBlockFacts(err)...),
+					"step %s attempt %s: gate %q already failed; %w", stepID, attemptID, command.Label, err)
 			}
 			return true, nil
 		}

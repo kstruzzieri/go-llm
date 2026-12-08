@@ -124,12 +124,33 @@ func recordBlocked(ctx context.Context, af afClient, step, attempt, reason strin
 // out needs nothing more: AgentFlow 1.1 supersedes its receipt once a later
 // attempt of the step completes (agentflow#60).
 func blockAttempt(ctx context.Context, af afClient, step, attempt, reason string, cause error) error {
-	err := fmt.Errorf("step %s attempt %s: %w", step, attempt, cause)
+	inner := fmt.Errorf("step %s attempt %s: %w", step, attempt, cause)
 	if berr := recordBlocked(ctx, af, step, attempt, reason); berr != nil {
-		return fmt.Errorf("%w; %w", err, berr)
+		return &attemptBlockFailedError{inner: inner, blockErr: berr}
 	}
-	return fmt.Errorf("%w; attempt recorded as blocked", err)
+	return &attemptBlockedError{inner: inner}
 }
+
+// attemptBlockedError is a failed attempt AgentFlow recorded as blocked: the
+// "%w; attempt recorded as blocked" text it replaced, unwrapping to the
+// attempt's failure alone. agentflowTaskFailureText renders it (#917).
+type attemptBlockedError struct{ inner error }
+
+func (e *attemptBlockedError) Error() string {
+	return e.inner.Error() + "; attempt recorded as blocked"
+}
+
+func (e *attemptBlockedError) Unwrap() error { return e.inner }
+
+// attemptBlockFailedError is a failed attempt whose block golem could not
+// confirm: the "%w; %w" text it replaced, unwrapping to the attempt's failure
+// and then the block's. AgentFlow may have recorded the block before it failed
+// (agentflow/client.go BlockStep), so neither outcome is claimed.
+type attemptBlockFailedError struct{ inner, blockErr error }
+
+func (e *attemptBlockFailedError) Error() string { return e.inner.Error() + "; " + e.blockErr.Error() }
+
+func (e *attemptBlockFailedError) Unwrap() []error { return []error{e.inner, e.blockErr} }
 
 // agentflowUnavailableError marks a failed version gate or capability probe.
 // A refused AgentFlow is not asked for recovery advice (#612 R10).
@@ -353,7 +374,8 @@ func (d *driver) runSerialSteps(ctx context.Context) error {
 		case agentflow.NextStepOpenAttempts, agentflow.NextStepDependenciesUnmet:
 			return stepWorkRemainsError(next)
 		default: // the client already refuses unknown codes
-			return fmt.Errorf("agentflow next-step reported unknown reason_code %q; update Golem", next.ReasonCode)
+			return newIndexRefusal([]string{agentflowUnknownReasonSentence},
+				"agentflow next-step reported unknown reason_code %q; update Golem", next.ReasonCode)
 		}
 	}
 }
@@ -810,8 +832,7 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	}
 	proof, err := runTaskDriver(runCtx, d, coordinator, stderr)
 	if err != nil {
-		//golem:pending-917 B §7.4 task failure through agentflowCause and the view (sweep D1)
-		_, _ = fmt.Fprintf(stderr, "agentflow task failed: %s\n", recoveryDisplayText(err.Error()))
+		reportAgentflowTaskError(stderr, err)
 		reportAgentflowRecovery(ctx, stderr, client, err)
 		return errAgentflowTaskFailed
 	}
@@ -819,9 +840,16 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	return nil
 }
 
+// reportAgentflowTaskError prints a failed task's one human line: golem's
+// facts about the failure, never the error's text (#917).
+func reportAgentflowTaskError(out io.Writer, err error) {
+	_, _ = fmt.Fprintln(out, "agentflow task failed: "+agentflowTaskFailureText(err, "the task did not finish"))
+}
+
+// reportAgentflowResumeError prints a failed resume's one human line: golem's
+// facts about the failure, never the error's text (#917).
 func reportAgentflowResumeError(out io.Writer, err error) {
-	//golem:pending-917 B §7.4 reportAgentflowResumeError uses the view (sweep D2)
-	_, _ = fmt.Fprintf(out, "agentflow resume failed: %s\n", recoveryDisplayText(err.Error()))
+	_, _ = fmt.Fprintln(out, "agentflow resume failed: "+agentflowTaskFailureText(err, "the resume did not finish"))
 }
 
 // readApprovedWorkflowHandoff verifies that the durable route report still
@@ -1180,31 +1208,31 @@ func writeStepGoalList(b *strings.Builder, values []string) {
 	}
 }
 
-// reportAgentflowRecovery prints the authoritative AgentFlow recovery state after
-// a failed run. next-action is advisory only: its command is printed, never
-// executed, so proof state stays adapter-driven. cause is the failure being
-// reported: when AgentFlow itself was unavailable (version gate or capability
-// probe) the binary is not asked for advice (#612 R10).
+// reportAgentflowRecovery prints the AgentFlow recovery follow-up after a
+// failed run, in golem's closed lines (#917): the next-action state when golem
+// knows it, that an advisory command exists, one counted line per diagnostic,
+// and where to read the status. AgentFlow's reason, command, diagnostics and
+// status text stay in golem -agentflow-status. next-action is advisory only:
+// its command is never executed, so proof state stays adapter-driven. cause
+// is the failure being reported: when AgentFlow itself was unavailable
+// (version gate or capability probe) the binary is not asked for advice (#612
+// R10).
 func reportAgentflowRecovery(ctx context.Context, out io.Writer, client *agentflow.Client, cause error) {
 	var unavailable *agentflowUnavailableError
 	if errors.As(cause, &unavailable) {
 		return // #612 R10: a refused AgentFlow gives no recovery advice
 	}
 	if st, err := client.NextAction(ctx); err == nil {
-		_, _ = fmt.Fprintf(out, "agentflow next-action: %s", recoveryDisplayText(st.State))
-		if st.Reason != "" {
-			_, _ = fmt.Fprintf(out, " (%s)", recoveryDisplayText(st.Reason))
-		}
-		_, _ = fmt.Fprintln(out)
+		_, _ = fmt.Fprintln(out, "agentflow next-action: "+agentflowStateText(st.State))
 		if st.Command != "" || len(st.Args) > 0 {
-			_, _ = fmt.Fprintf(out, "agentflow advisory (display only): command=%q args=%q\n", st.Command, st.Args)
+			_, _ = fmt.Fprintln(out, "agentflow advisory (display only): the command is in golem -agentflow-status -json, fields command and args")
 		}
-		for _, d := range st.Diagnostics {
-			_, _ = fmt.Fprintf(out, "  %s\n", recoveryDisplayText(d))
+		for i := range st.Diagnostics {
+			_, _ = fmt.Fprintf(out, "  agentflow reported a diagnostic (%d of %d)\n", i+1, len(st.Diagnostics))
 		}
 	}
 	if b, err := client.Status(ctx); err == nil && len(bytes.TrimSpace(b)) > 0 {
-		_, _ = fmt.Fprintf(out, "agentflow status (display only): %s\n", recoveryDisplayText(strings.TrimSpace(string(b))))
+		_, _ = fmt.Fprintln(out, "agentflow status is available with golem -agentflow-status")
 	}
 }
 

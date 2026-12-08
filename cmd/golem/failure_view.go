@@ -29,6 +29,8 @@ const (
 	typeaheadDiscardText       = "typed-ahead input could not be discarded and may reach the shell"
 	lineSourceCloseText        = "the terminal may not have been restored"
 	modelRestoreText           = "the recipe's model could not be restored"
+	parallelLockReleaseText    = "cleanup of the parallel workspace lock failed"
+	promotionRollbackText      = "golem could not roll back the promoted source, so the workspace may be partly changed"
 )
 
 // failureView is what a human line may say about a failure (#917): golem's
@@ -220,8 +222,10 @@ func admissionFacts(err error) []string {
 
 // lifecycleFacts are the sentences of the failures joined beside a main one,
 // wherever they sit: a typed-ahead discard (run's last step), a line-source
-// close (withLineSource) and a recipe model restore (runOnceWithRecipeHint).
-// A bare errModelRestoreFailed counts as a restore failure too.
+// close (withLineSource), a recipe model restore (runOnceWithRecipeHint), a
+// parallel workspace lock release (runCohort) and a promotion rollback
+// (parallelRollbackError). A bare errModelRestoreFailed counts as a restore
+// failure too. isLifecycle lists the same types.
 func lifecycleFacts(err error) []string {
 	var facts []string
 	if discard := (*typeaheadDiscardError)(nil); errors.As(err, &discard) {
@@ -232,6 +236,12 @@ func lifecycleFacts(err error) []string {
 	}
 	if errors.Is(err, errModelRestoreFailed) {
 		facts = append(facts, modelRestoreText)
+	}
+	if release := (*parallelLockReleaseError)(nil); errors.As(err, &release) {
+		facts = append(facts, parallelLockReleaseText)
+	}
+	if rollback := (*promotionRollbackError)(nil); errors.As(err, &rollback) {
+		facts = append(facts, promotionRollbackText)
 	}
 	return facts
 }
@@ -427,9 +437,11 @@ func (e *commandConsentError) Error() string { return e.err.Error() }
 func (e *commandConsentError) Unwrap() error { return e.err }
 
 // isLifecycle reports a failure golem joins beside the one it reports.
+// lifecycleFacts lists the same types.
 func isLifecycle(err error) bool {
 	switch err.(type) {
-	case *typeaheadDiscardError, *lineSourceCloseError, *modelRestoreError:
+	case *typeaheadDiscardError, *lineSourceCloseError, *modelRestoreError,
+		*parallelLockReleaseError, *promotionRollbackError:
 		return true
 	}
 	return false

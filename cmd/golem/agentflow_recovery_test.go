@@ -556,8 +556,11 @@ func TestAgentflowRecoveryOutputEscapesTerminalControls(t *testing.T) {
 	if strings.Contains(report.String(), "\x1b") || strings.Contains(report.String(), "\u0085") || strings.Contains(report.String(), "\nproof: verified\n") {
 		t.Fatalf("raw terminal control or forged line reached recovery report: %q", report.String())
 	}
-	if !strings.Contains(report.String(), "display only") {
-		t.Fatalf("advisory command was not labeled display-only: %q", report.String())
+	// This projection's null arrays fail next-action's decode, so only the
+	// status pointer prints, never the status bytes (#917; the advisory's
+	// display-only line is TestRecoveryFollowUp's).
+	if want := "agentflow status is available with golem -agentflow-status\n"; report.String() != want {
+		t.Fatalf("recovery report = %q, want %q", report.String(), want)
 	}
 
 	var resumeError bytes.Buffer

@@ -1545,7 +1545,7 @@ func TestAgentflowFailedStepRunIsBlockedAndResumes_RealCLI(t *testing.T) {
 	write := toolStep("w1", "write_file", `{"path":"src/answer.txt","content":"expected\n"}`)
 	failing := &errAfterCaller{inner: &scriptCaller{responses: []agent.ModelResult{write}}, failAt: 1, err: errors.New("provider down")}
 	_, stderr, err := runFixtureTask(t, dir, failing, fixtureTaskFlags(dir))
-	if line := failureLine(stderr); !errors.Is(err, errAgentflowTaskFailed) || !strings.HasPrefix(line, "agentflow task failed: step P1 attempt A1: ") || !strings.Contains(line, "; attempt recorded as blocked") {
+	if line := failureLine(stderr); !errors.Is(err, errAgentflowTaskFailed) || line != "agentflow task failed: the task did not finish; the attempt was recorded as blocked" {
 		t.Fatalf("run 1 err = %v\nstderr:\n%s", err, stderr)
 	}
 	if got := lastStepRunEvent(readStepRunEvents(t, dir), "A1"); got.Event != "blocked" || got.Reason != "golem: agent run failed" {
@@ -1594,10 +1594,10 @@ func TestAgentflowFailedGateIsBlockedAndResumes_RealCLI(t *testing.T) {
 		toolStep("w1", "write_file", `{"path":"src/answer.txt","content":"wrong\n"}`),
 		answerStep("done"),
 	}}, fixtureTaskFlags(dir))
-	// The display quotes the label as \" (recoveryDisplayText), and no timeout
-	// report follows the block.
+	// The line names the failed command and its exit code, never the gate's
+	// label or output (#917), and no timeout report follows the block.
 	if line := failureLine(stderr); !errors.Is(err, errAgentflowTaskFailed) ||
-		line != `agentflow task failed: step P1 attempt A1: gate \"unit-tests\" failed: agentflow run: exit 1; attempt recorded as blocked` {
+		line != "agentflow task failed: agentflow run exited 1; the attempt was recorded as blocked" {
 		t.Fatalf("run 1 err = %v\nstderr:\n%s", err, stderr)
 	}
 	if got := lastStepRunEvent(readStepRunEvents(t, dir), "A1"); got.Event != "blocked" || got.Reason != "golem: gate execution failed" {
@@ -1718,8 +1718,7 @@ func runTimedOutGateFixture(t *testing.T) (string, agentflow.Runner, string) {
 		answerStep("done"),
 	}}, fixtureTaskFlags(dir))
 	if line := failureLine(stderr); !errors.Is(err, errAgentflowTaskFailed) ||
-		!strings.HasPrefix(line, `agentflow task failed: step P1 attempt A1: gate \"slow-gate\" failed: agentflow run: exit 124: `) ||
-		!strings.HasSuffix(line, "; attempt recorded as blocked") {
+		line != "agentflow task failed: agentflow run exited 124; the attempt was recorded as blocked" {
 		t.Fatalf("run 1 err = %v\nstderr:\n%s", err, stderr)
 	}
 	if got := lastStepRunEvent(readStepRunEvents(t, dir), "A1"); got.Event != "blocked" || got.Reason != "golem: gate execution failed" {
@@ -1828,7 +1827,7 @@ func TestAgentflowUnrecoverableTimeoutIsRefused_RealCLI(t *testing.T) {
 	resume.agentflowResume = true
 	caller := &recordingCaller{next: &scriptCaller{}}
 	_, stderr, err := runFixtureTask(t, dir, caller, resume)
-	if !errors.Is(err, errAgentflowTaskFailed) || !strings.HasPrefix(stderr, "agentflow resume failed: "+report+"\n") || len(caller.reqs) != 0 {
+	if !errors.Is(err, errAgentflowTaskFailed) || !strings.HasPrefix(stderr, "agentflow resume failed: the resume did not finish\n") || len(caller.reqs) != 0 {
 		t.Fatalf("resume err = %v, model requests = %d\nstderr:\n%s", err, len(caller.reqs), stderr)
 	}
 
@@ -2544,8 +2543,7 @@ func TestAgentflowReviewRoundStopsOnOpenAttempt_RealCLI(t *testing.T) {
 	if attempt, err := client.ClaimStep(context.Background(), "P1"); err != nil || attempt != "A1" {
 		t.Fatalf("claim = %q, %v; want A1", attempt, err)
 	}
-	assertReviewRoundStoppedOnStepWork(t, dir,
-		`agentflow task failed: agentflow reports no eligible step while step work remains: reason_code \"open_attempts\" (step P1 has open attempt A1 (owner golem)); no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it`)
+	assertReviewRoundStoppedOnStepWork(t, dir, "agentflow task failed: the task did not finish")
 }
 
 // #731: as above, with P2 depending on the open P1; AgentFlow reports
@@ -2558,8 +2556,7 @@ func TestAgentflowReviewRoundStopsOnUnmetDependency_RealCLI(t *testing.T) {
 	if attempt, err := client.ClaimStep(context.Background(), "P1"); err != nil || attempt != "A1" {
 		t.Fatalf("claim = %q, %v; want A1", attempt, err)
 	}
-	assertReviewRoundStoppedOnStepWork(t, dir,
-		`agentflow task failed: agentflow reports no eligible step while step work remains: reason_code \"dependencies_unmet\" (step P1 has open attempt A1 (owner golem); step P2 waits on unmet dependencies: P1); no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it`)
+	assertReviewRoundStoppedOnStepWork(t, dir, "agentflow task failed: the task did not finish")
 }
 
 // amendAfterExplainAF opens an amendment of P1 right after next-step --explain
