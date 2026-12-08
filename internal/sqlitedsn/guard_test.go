@@ -18,20 +18,23 @@ import (
 )
 
 // Store openers must switch to WAL through EnableWAL and build file: URLs
-// through ResolveTarget, or FileURL for a literal file name. EnableWAL
+// through ResolveTarget. EnableWAL
 // retries the switch's SQLITE_BUSY, which busy_timeout cannot; both render
 // Windows paths SQLite accepts and reject UNC paths. A raw switch, a
 // hand-built file: URL, or a "file:" URI literal elsewhere reintroduces the
 // bugs of #619, so this test fails on any of them in a non-test Go file
 // outside this package. It reads string literals and tokens, not comments,
 // and cannot see a switch or URI assembled at run time or spelled another
-// way. AssertWAL in the per-opener cross-process tests still catches an
+// way. No production file may reference sqlitedsn.FileURL either: only
+// internal/sqlitetest builds a DSN that way (#891). AssertWAL in the per-opener cross-process tests still catches an
 // opener that never switches; one that switches without retrying is caught
 // there only statistically.
 func TestStoreOpenersUseSharedHelpers(t *testing.T) {
 	root := moduleRoot(t)
 	var hits []string
 	scanned := map[string]bool{} // files calling sqlitedsn.EnableWAL, by root-relative path
+	fileURLFset := token.NewFileSet()
+	testHelperDir := filepath.ToSlash(filepath.Join("internal", "sqlitetest")) + "/"
 	for _, rel := range moduleGoFiles(t, root) {
 		src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 		if err != nil {
@@ -43,9 +46,19 @@ func TestStoreOpenersUseSharedHelpers(t *testing.T) {
 		for _, h := range sqliteSetupHits(src) {
 			hits = append(hits, rel+":"+h)
 		}
+		if strings.HasPrefix(rel, testHelperDir) {
+			continue
+		}
+		f, err := parser.ParseFile(fileURLFset, filepath.Join(root, filepath.FromSlash(rel)), src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pos := range refsIn(f)["sqlitedsn.FileURL"] {
+			t.Errorf("%s references sqlitedsn.FileURL at %s; production openers build DSNs with sqlitedsn.ResolveTarget (#891)", rel, fileURLFset.Position(pos))
+		}
 	}
 	if len(hits) > 0 {
-		t.Errorf("raw SQLite setup outside internal/sqlitedsn (#619): switch to WAL with sqlitedsn.EnableWAL (a raw switch fails at once with SQLITE_BUSY when openers race), and build DSNs with sqlitedsn.ResolveTarget, or sqlitedsn.FileURL for a literal file name (hand-built file: URLs break on Windows):\n%s", strings.Join(hits, "\n"))
+		t.Errorf("raw SQLite setup outside internal/sqlitedsn (#619): switch to WAL with sqlitedsn.EnableWAL (a raw switch fails at once with SQLITE_BUSY when openers race), and build DSNs with sqlitedsn.ResolveTarget (hand-built file: URLs break on Windows):\n%s", strings.Join(hits, "\n"))
 	}
 	// The walk scans nothing if a skip rule swallows the root or an opener's
 	// directory, and then the guard passes with a raw switch planted anywhere.
@@ -239,7 +252,9 @@ func moduleGoFiles(t *testing.T, root string) []string {
 // function that consumes a Target references none, so a second resolution
 // beside the first fails here however it is spelled. Forbidden calls are
 // counted by reference too. rag's, memory's and llm-bench's resolvers and
-// the consumers they hand a Target to are in the inventory; a method is
+// the consumers they hand a Target to are in the inventory, as are Part B's
+// readers (Golem audit, llm-bench -capture-db,
+// feedback.NewSQLiteWeightReader); a method is
 // named "Recv.method", its receiver's type name, pointer or value. A sweep
 // of every non-test .go file outside this package holds the inventory to
 // the code: a function or method that references ResolveTarget must be an
