@@ -44,7 +44,7 @@ func TestAgentflowFailureTextOrder(t *testing.T) {
 		{"lifecycle alone", &lineSourceCloseError{cause: errors.New(hostileText)}, "the fallback; the terminal may not have been restored"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := agentflowFailureText(tc.err, "the fallback")
+			got := agentflowFailureText(tc.err, "the fallback", false)
 			assertNoHostile(t, got)
 			if got != tc.want {
 				t.Errorf("agentflowFailureText = %q, want %q", got, tc.want)

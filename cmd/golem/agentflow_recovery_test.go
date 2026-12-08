@@ -576,7 +576,7 @@ func TestAgentflowRecoveryOutputEscapesTerminalControls(t *testing.T) {
 	}
 
 	var resumeError bytes.Buffer
-	reportAgentflowResumeError(&resumeError, errors.New(evil))
+	reportAgentflowResumeError(context.Background(), &resumeError, errors.New(evil))
 	if strings.Contains(resumeError.String(), "\x1b") || strings.Contains(resumeError.String(), "\u0085") || strings.Contains(resumeError.String(), "\nproof: verified\n") {
 		t.Fatalf("raw terminal control or forged line reached resume error: %q", resumeError.String())
 	}

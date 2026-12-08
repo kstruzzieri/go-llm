@@ -457,7 +457,7 @@ func TestDriver_SerialLoopStopsWhenStepWorkRemains(t *testing.T) {
 			// The error keeps AgentFlow's raw text; the human line prints none
 			// of it, only golem's words and a count (#917).
 			var printed bytes.Buffer
-			reportAgentflowResumeError(&printed, err)
+			reportAgentflowResumeError(context.Background(), &printed, err)
 			if want := "agentflow resume failed: " + tt.line + "\n"; printed.String() != want {
 				t.Fatalf("printed = %q\nwant %q", printed.String(), want)
 			}

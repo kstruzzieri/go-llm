@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -22,14 +23,14 @@ import (
 // taskLine is the task writer's output for err.
 func taskLine(err error) string {
 	var b bytes.Buffer
-	reportAgentflowTaskError(&b, err)
+	reportAgentflowTaskError(context.Background(), &b, err)
 	return b.String()
 }
 
 // resumeLine is the resume writer's output for err.
 func resumeLine(err error) string {
 	var b bytes.Buffer
-	reportAgentflowResumeError(&b, err)
+	reportAgentflowResumeError(context.Background(), &b, err)
 	return b.String()
 }
 
@@ -420,6 +421,143 @@ func TestTaskFailureInterrupted(t *testing.T) {
 		err := d.runOneStep(ctx, "P1")
 		if want := "agentflow task failed: interrupted; the attempt was recorded as blocked\n"; taskLine(err) != want {
 			t.Errorf("task line = %q, want %q", taskLine(err), want)
+		}
+	})
+}
+
+// stalledAgentflowOnPath puts a fake agentflow on PATH whose --version exits
+// code, or, when code is 0, creates ready and waits to be killed, as a
+// long-running AgentFlow command does.
+func stalledAgentflowOnPath(t *testing.T, ready string, code int) {
+	t.Helper()
+	bin := t.TempDir()
+	body := "  : > " + shellQuote(ready) + "\n  sleep 30\n"
+	if code != 0 {
+		body = fmt.Sprintf("  exit %d\n", code)
+	}
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then\n" + body + "fi\nprintf '{}\\n'\n"
+	if err := os.WriteFile(filepath.Join(bin, "agentflow"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// cancelWhenReady cancels once ready exists: AgentFlow is running.
+func cancelWhenReady(t *testing.T, ready string, cancel context.CancelFunc) {
+	t.Helper()
+	go func() {
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(ready); err == nil {
+				cancel()
+				return
+			}
+		}
+		t.Error("agentflow never started")
+		cancel()
+	}()
+}
+
+// TestAgentflowKilledByInterrupt: an interrupt that kills a running AgentFlow
+// command reads "interrupted" on the task, resume and status lines, never the
+// exit the kill left (on Unix the runner reports -1 with no context.Canceled
+// in the chain); a command that exits by itself keeps its exit code (#917
+// F3).
+func TestAgentflowKilledByInterrupt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake AgentFlow is a shell script, and process-group cancellation is Unix-only")
+	}
+	planBytes, err := json.Marshal(agentflow.Compile(validTraceableIR()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(planPath, planBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	task := func(ctx context.Context, resume bool) string {
+		sess := &replSession{orch: agent.New(&scriptCaller{}, agent.ContextManager{}), maxSteps: 4, clock: time.Now}
+		var stderr bytes.Buffer
+		err := runAgentflowTask(ctx, io.Discard, &stderr, nil, sess, flags{planPath: planPath, approveEdits: true, approveGates: true, agentflowResume: resume}, t.TempDir())
+		if !errors.Is(err, errAgentflowTaskFailed) {
+			t.Fatalf("err = %v, want errAgentflowTaskFailed", err)
+		}
+		return stderr.String()
+	}
+	status := func(ctx context.Context) string {
+		var out bytes.Buffer
+		err := runAgentflowStatus(ctx, &out, t.TempDir(), "", nil, false)
+		if exit := (*agentflowStatusExit)(nil); !errors.As(err, &exit) || exit.ExitCode() != 3 {
+			t.Fatalf("err = %v, want status exit 3", err)
+		}
+		return out.String()
+	}
+	for _, tt := range []struct {
+		name string
+		run  func(ctx context.Context) string
+		lead string
+	}{
+		{"task", func(ctx context.Context) string { return task(ctx, false) }, "agentflow task failed: "},
+		{"resume", func(ctx context.Context) string { return task(ctx, true) }, "agentflow resume failed: "},
+		{"status", status, "agentflow status unavailable: "},
+	} {
+		t.Run(tt.name+"/interrupted", func(t *testing.T) {
+			ready := filepath.Join(t.TempDir(), "ready")
+			stalledAgentflowOnPath(t, ready, 0)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cancelWhenReady(t, ready, cancel)
+			if got, want := tt.run(ctx), tt.lead+"interrupted\n"; got != want {
+				t.Errorf("line = %q, want %q", got, want)
+			}
+		})
+		t.Run(tt.name+"/exit", func(t *testing.T) {
+			stalledAgentflowOnPath(t, filepath.Join(t.TempDir(), "ready"), 7)
+			if got, want := tt.run(context.Background()), tt.lead+"agentflow --version exited 7\n"; got != want {
+				t.Errorf("line = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestProbeSentenceInterrupted: a check that builds its facts where the
+// failure happens reads "interrupted" when its context was cancelled, not
+// the killed command's exit, and a killed gate keeps its block outcome;
+// Error() keeps the exit (#917 F3).
+func TestProbeSentenceInterrupted(t *testing.T) {
+	killed := func(cmd string) error { return &agentflow.CommandError{Cmd: cmd, Exit: -1} }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	t.Run("killed gate keeps the block outcome", func(t *testing.T) {
+		err := blockAttempt(context.Background(), &fakeAF{}, "P1", "A1", "gate failed", killed("run"))
+		if want := "step P1 attempt A1: agentflow run: exit -1; attempt recorded as blocked"; err.Error() != want {
+			t.Fatalf("Error() = %q, want %q", err.Error(), want)
+		}
+		var b bytes.Buffer
+		reportAgentflowTaskError(ctx, &b, err)
+		if want := "agentflow task failed: interrupted; the attempt was recorded as blocked\n"; b.String() != want {
+			t.Errorf("task line = %q, want %q", b.String(), want)
+		}
+	})
+	t.Run("before finish-run", func(t *testing.T) {
+		d := &driver{af: &fakeAF{nextActions: []agentflow.NextActionState{{State: "run_unverified"}}, failAt: map[string]error{"next-action": killed("next-action")}}, plan: reviewPlan()}
+		err := d.requireNoStepWork(ctx)
+		if want := "check step work before finish-run: agentflow next-action: exit -1"; err == nil || err.Error() != want {
+			t.Fatalf("err = %v\nwant %s", err, want)
+		}
+		if line, want := taskLine(err), "agentflow task failed: golem could not check for step work before finish-run: interrupted\n"; line != want {
+			t.Errorf("task line = %q\nwant %q", line, want)
+		}
+	})
+	t.Run("proof verify", func(t *testing.T) {
+		root := t.TempDir()
+		writeAgentFile(t, root, "proof-pack.json", `{"checks":[]}`)
+		_, err := newResumeProofGuard(ctx, &fakeAF{failAt: map[string]error{"verify-proof": killed("verify-proof")}}, root)
+		if err == nil || !strings.HasPrefix(err.Error(), "verify existing proof before resume: agentflow verify-proof: exit -1;") {
+			t.Fatalf("err = %v, want the killed verify-proof", err)
+		}
+		const want = "agentflow resume failed: the existing proof .agent/proof-pack.json did not verify before resume: interrupted; no recovery work was performed; inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume\n"
+		if line := resumeLine(err); line != want {
+			t.Errorf("resume line = %q\nwant %q", line, want)
 		}
 	})
 }

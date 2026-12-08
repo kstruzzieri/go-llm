@@ -129,7 +129,8 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 			return statusExit(3)
 		}
 		if !jsonOutput {
-			_, _ = fmt.Fprintf(out, "agentflow status unavailable: %s\n", agentflowFailureText(err, "agentflow could not be reached"))
+			interrupted := ctx.Err() != nil
+			_, _ = fmt.Fprintf(out, "agentflow status unavailable: %s\n", agentflowFailureText(err, "agentflow could not be reached", interrupted))
 			return statusExit(3)
 		}
 		// JSON mode: only golem's words reach stderr (printed by main): an

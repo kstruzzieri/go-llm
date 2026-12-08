@@ -332,7 +332,7 @@ func (d *driver) finishRun(ctx context.Context, proof *resumeProofGuard) (string
 func (d *driver) requireNoStepWork(ctx context.Context) error {
 	state, err := d.af.NextAction(ctx)
 	if err != nil {
-		return newIndexRefusal([]string{agentflowProbeSentence("golem could not check for step work before finish-run", err)},
+		return newIndexRefusal([]string{agentflowProbeSentence(ctx, "golem could not check for step work before finish-run", err)},
 			"check step work before finish-run: %w", err)
 	}
 	switch state.State {
@@ -831,7 +831,7 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	if f.agentflowResume {
 		final, err := d.resume(runCtx, root, planBytes, approvedRecommendation)
 		if err != nil {
-			reportAgentflowResumeError(stderr, err)
+			reportAgentflowResumeError(ctx, stderr, err)
 			reportAgentflowRecovery(ctx, stderr, client, err)
 			return errAgentflowTaskFailed
 		}
@@ -860,7 +860,7 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	}
 	proof, err := runTaskDriver(runCtx, d, coordinator, stderr)
 	if err != nil {
-		reportAgentflowTaskError(stderr, err)
+		reportAgentflowTaskError(ctx, stderr, err)
 		reportAgentflowRecovery(ctx, stderr, client, err)
 		return errAgentflowTaskFailed
 	}
@@ -880,15 +880,19 @@ func planPreflightFacts(plan agentflow.Plan) []string {
 }
 
 // reportAgentflowTaskError prints a failed task's one human line: golem's
-// facts about the failure, never the error's text (#917).
-func reportAgentflowTaskError(out io.Writer, err error) {
-	_, _ = fmt.Fprintln(out, "agentflow task failed: "+agentflowTaskFailureText(err, "the task did not finish"))
+// facts about the failure, never the error's text (#917). ctx is the task's
+// own context: when it was cancelled, the line says interrupted, not the
+// exit of an AgentFlow command the cancel killed (F3).
+func reportAgentflowTaskError(ctx context.Context, out io.Writer, err error) {
+	interrupted := ctx.Err() != nil
+	_, _ = fmt.Fprintln(out, "agentflow task failed: "+agentflowTaskFailureText(err, "the task did not finish", interrupted))
 }
 
-// reportAgentflowResumeError prints a failed resume's one human line: golem's
-// facts about the failure, never the error's text (#917).
-func reportAgentflowResumeError(out io.Writer, err error) {
-	_, _ = fmt.Fprintln(out, "agentflow resume failed: "+agentflowTaskFailureText(err, "the resume did not finish"))
+// reportAgentflowResumeError prints a failed resume's one human line, as
+// reportAgentflowTaskError does.
+func reportAgentflowResumeError(ctx context.Context, out io.Writer, err error) {
+	interrupted := ctx.Err() != nil
+	_, _ = fmt.Fprintln(out, "agentflow resume failed: "+agentflowTaskFailureText(err, "the resume did not finish", interrupted))
 }
 
 // reportResumeProofSummaryError prints a finished resume's proof-summary

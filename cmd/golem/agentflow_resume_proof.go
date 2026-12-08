@@ -68,7 +68,7 @@ func newResumeProofGuard(ctx context.Context, af afClient, root string) (*resume
 	if proof.present {
 		if err := af.VerifyProof(ctx); err != nil {
 			return nil, newIndexRefusal([]string{
-				agentflowProbeSentence(existingProofText+" did not verify before resume", err),
+				agentflowProbeSentence(ctx, existingProofText+" did not verify before resume", err),
 				"no recovery work was performed",
 				"inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume",
 			}, "verify existing proof before resume: %w; no recovery work was performed; inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume", err)
