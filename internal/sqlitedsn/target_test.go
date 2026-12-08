@@ -504,9 +504,10 @@ func TestResolveTargetRefusesBadOptions(t *testing.T) {
 	}{
 		{Options{TxLock: "bogus"}, "TxLock"},
 		{Options{TxLock: "IMMEDIATE"}, "TxLock"},
-		{Options{Policy: Snapshot, Busy: time.Second}, "Snapshot"},
+		{Options{Policy: Snapshot, Busy: time.Second}, "Snapshot requires Busy and TxLock to be unset"},
 		{Options{Form: Preserving, Policy: Snapshot, Busy: -1}, "Snapshot"},
 		{Options{Form: Preserving, Policy: Snapshot, TxLock: "immediate"}, "Snapshot"},
+		{Options{Policy: Snapshot, TxLock: "bogus"}, "Snapshot requires Busy and TxLock to be unset"},
 		{Options{Policy: Policy(3)}, "policy"},
 		{Options{Form: Form(3)}, "form"},
 		{Options{Form: Lexical, Policy: LiveReadOnly}, "LiveReadOnly"},

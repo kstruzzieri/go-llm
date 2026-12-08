@@ -23,11 +23,11 @@ func auditMemory(ctx context.Context, root string) (result auditResult) {
 // auditMemoryRecords verifies the records in db, the store opened for path,
 // against the signing keys the writer keeps beside disk, the file opened.
 func auditMemoryRecords(ctx context.Context, db *sql.DB, path, disk string) auditResult {
-	keyDir, err := memory.RecordKeyDirFor(path, disk)
-	if err != nil {
-		return auditMemoryResult(memory.RecordAuditReport{}, err, path)
+	if disk == "" {
+		return auditMemoryResult(memory.RecordAuditReport{}, memory.ErrRecordAuditIncomplete, path)
 	}
-	report, err := memory.AuditRecords(ctx, db, keyDir)
+	// AuditRecords establishes the schema and row count before it needs keys.
+	report, err := memory.AuditRecords(ctx, db, disk+".keys")
 	return auditMemoryResult(report, err, path)
 }
 

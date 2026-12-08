@@ -334,7 +334,7 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		// Its scan closure only hands disk to auditMemoryRecords; refsIn reads
 		// closures.
 		{"cmd/golem/audit_memory.go", "auditMemory", []string{"memoryDBPathForWorkspace", "withAuditStore"}, []string{"memory.DefaultRecordKeyDir", "memory.AuditRecords", "sqlitedsn."}},
-		{"cmd/golem/audit_memory.go", "auditMemoryRecords", []string{"memory.RecordKeyDirFor", "memory.AuditRecords"}, []string{"memory.DefaultRecordKeyDir", "sqlitedsn."}},
+		{"cmd/golem/audit_memory.go", "auditMemoryRecords", []string{"memory.AuditRecords"}, []string{"memory.DefaultRecordKeyDir", "memory.RecordKeyDirFor", "sqlitedsn."}},
 		// Golem's memory runtime keys and secures its open's Disk (#891 B2, B5).
 		{"cmd/golem/memory.go", "openMemoryDB", []string{"memory.OpenHardenedDBDisk"}, reresolve},
 		{"cmd/golem/memory.go", "secureMemoryDBFiles", []string{"memory.SecureResolvedDBFiles"}, reresolve},

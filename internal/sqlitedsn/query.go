@@ -139,30 +139,28 @@ func applyPolicy(fields []queryField, opts Options, setters int) ([]queryField, 
 // input (#891, spec §5.1): an unknown form or policy, Busy or TxLock with
 // Snapshot, TxLock or a form other than Literal with LiveReadOnly, and a
 // TxLock outside go-llm's lowercase vocabulary, so every forced field passes
-// the field checks again on a second resolution. LiveReadOnly's refusals come
-// before the TxLock spelling check, whose hint names values it refuses.
+// the field checks again on a second resolution.
 func checkOptions(opts Options) error {
 	if opts.Form != Lexical && opts.Form != Preserving && opts.Form != Literal {
 		return refuse(reasonOptions, "unknown form %d", opts.Form)
 	}
-	if opts.Policy == LiveReadOnly {
+	switch opts.Policy {
+	case ReadWrite:
+		switch opts.TxLock {
+		case "", "deferred", "immediate", "exclusive":
+		default:
+			return refuse(reasonOptions, "TxLock %q must be deferred, immediate or exclusive", opts.TxLock)
+		}
+	case Snapshot:
+		if opts.Busy != 0 || opts.TxLock != "" {
+			return refuse(reasonOptions, "Snapshot requires Busy and TxLock to be unset")
+		}
+	case LiveReadOnly:
 		if opts.TxLock != "" {
 			return refuse(reasonOptions, "a LiveReadOnly policy refuses TxLock")
 		}
 		if opts.Form != Literal {
 			return refuse(reasonOptions, "a LiveReadOnly policy needs the Literal form")
-		}
-	}
-	switch opts.TxLock {
-	case "", "deferred", "immediate", "exclusive":
-	default:
-		return refuse(reasonOptions, "TxLock %q must be deferred, immediate or exclusive", opts.TxLock)
-	}
-	switch opts.Policy {
-	case ReadWrite, LiveReadOnly:
-	case Snapshot:
-		if opts.Busy != 0 || opts.TxLock != "" {
-			return refuse(reasonOptions, "a Snapshot policy refuses Busy and TxLock; they apply only under ReadWrite")
 		}
 	default:
 		return refuse(reasonOptions, "unknown policy %d", opts.Policy)

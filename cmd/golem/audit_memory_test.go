@@ -190,8 +190,8 @@ func TestAuditMemoryUsesOnlyPublicErrorTags(t *testing.T) {
 	}
 }
 
-// The record keys are read beside disk, the file the audit opened, never
-// beside path.
+// A legacy key folder must not affect schema detection or record counts.
+// Only keys beside the file the audit opened may verify its records.
 func TestAuditMemoryRecordsUsesDisk(t *testing.T) {
 	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	disk := filepath.Join(t.TempDir(), "memories.db")
@@ -202,14 +202,32 @@ func TestAuditMemoryRecordsUsesDisk(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	db.SetMaxOpenConns(1)
-	store, err := memory.NewMemoryRecordStore(t.Context(), db, memory.RecordStoreConfig{KeyDir: disk + ".keys"})
+	if _, err := memory.NewStore(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	legacy := path + ".keys"
+	if err := os.Mkdir(legacy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got := auditMemoryRecords(t.Context(), db, path, disk)
+	if got.outcome != "not-configured" || got.total == nil || *got.total != 0 || len(got.diagnostics) != 0 {
+		t.Errorf("auditMemoryRecords(user only, legacy keys) = %+v, want not-configured with total 0", got)
+	}
+	store, err := memory.NewMemoryRecordStore(t.Context(), db, memory.RecordStoreConfig{KeyDir: legacy})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Create(t.Context(), memory.CreateRecordParams{Kind: memory.KindSemantic, Content: "signed private body"}); err != nil {
 		t.Fatal(err)
 	}
-	got := auditMemoryRecords(t.Context(), db, path, disk)
+	got = auditMemoryRecords(t.Context(), db, path, disk)
+	if got.outcome != "incomplete" || got.checked != 0 || got.total == nil || *got.total != 1 || !got.earlyStop {
+		t.Errorf("auditMemoryRecords(keys only beside original path) = %+v, want incomplete with 0 of 1", got)
+	}
+	if err := os.Rename(legacy, disk+".keys"); err != nil {
+		t.Fatal(err)
+	}
+	got = auditMemoryRecords(t.Context(), db, path, disk)
 	if got.outcome != "valid" || got.checked != 1 || got.total == nil || *got.total != 1 || len(got.diagnostics) != 0 {
 		t.Fatalf("auditMemoryRecords(keys beside disk) = %+v, want valid with 1 of 1", got)
 	}

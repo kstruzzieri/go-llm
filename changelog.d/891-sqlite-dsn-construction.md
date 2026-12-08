@@ -1,6 +1,6 @@
 ### Changed — SQLite stores work out which file to open the same way, and keep using the path they worked out (#891)
 
-go-llm's stores, Golem, the MCP server and llm-bench now decide which database file a name means in one shared place, once per open. A store checks, prepares and opens the same resolved path, and its later connections reuse that path, so changing folder after the open no longer moves the store. A relative `file:` name, and a relative path given to the read-only index opener (Golem's `-rag-db`) or to llm-bench's `-judge-cache`, is read from the folder the operating system says the program is in, as SQLite itself reads it. Other stores still read a relative path from the folder the shell reports (`$PWD`) when it names that same folder cleanly. From an ordinary folder every database opens where it did before. One uncommon Linux setup can find a different database after upgrading; Upgrading below says who and what to do.
+go-llm's stores, Golem, the MCP server and llm-bench now decide which database file a name means in one shared place, once per open. A store checks, prepares and opens the same resolved path, and its later connections reuse that path, so changing folder after the open no longer moves the store. A relative `file:` name, and a relative path given to the read-only index opener (Golem's `-rag-db`) or to llm-bench's `-judge-cache`, is read from the folder the operating system says the program is in, as SQLite itself reads it. Other stores still read a relative path from the folder the shell reports (`$PWD`) when it names that same folder cleanly. From an ordinary folder every database opens where it did before. The upgrade notes below cover the uncommon cases in which a relative path can select a different database.
 
 #### Upgrading
 
@@ -20,7 +20,7 @@ What you see after upgrading:
 - only the old `/b/x.db`: a new, empty database at `/a/x.db` (agent memory also makes a new signing key), and the read-only opener reports the file missing;
 - `mode=rw` or `mode=ro` with only the old file: refused, as the file is missing.
 
-A relative plain path given while `$PWD` is absolute but not clean (it has `.` or `..` parts, or a trailing slash), and names the working folder through an alias whose parent differs, now resolves from the operating system's folder too. Shells never set such a `$PWD`.
+On macOS and Linux, a relative plain path also resolves from the operating system's working directory when `$PWD` is absolute but unclean (for example, it contains `.`, `..` or a trailing slash). This changes which database opens whenever the old, lexically cleaned path names a different file, including either bind-mount case above.
 
 **Remedy:** give the old database's absolute path, as a plain path or as an absolute `file:` URI.
 

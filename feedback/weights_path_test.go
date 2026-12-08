@@ -199,6 +199,46 @@ func TestSQLiteWeightReaderSettings(t *testing.T) {
 	}
 }
 
+func TestSQLiteWeightReaderQueryParameterLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "feedback.db")
+	db := openMigrationDB(t, path)
+	if _, err := NewSignalStore(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	execMigrationSQL(t, db, `INSERT INTO feedback_aggregates (chunk_key, weighted_score) VALUES ('chunk', 0.5)`)
+
+	// Go requires fewer fields than an explicit limit. This reader needs
+	// three fields for mode=ro, busy_timeout and query_only.
+	t.Run("limit 3 refuses the reader", func(t *testing.T) {
+		t.Setenv("GODEBUG", "urlmaxqueryparams=3")
+		reader, err := NewSQLiteWeightReader(t.Context(), path, CollectorConfig{})
+		if reader != nil {
+			_ = reader.Close()
+			t.Fatal("reader opened with a three-field limit")
+		}
+		if err == nil || !strings.Contains(err.Error(), "number of URL query parameters exceeded limit") {
+			t.Fatalf("open error = %v, want a query parameter limit error", err)
+		}
+	})
+	for _, tc := range []struct{ name, godebug string }{
+		{"limit 4", "urlmaxqueryparams=4"},
+		{"default limit", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GODEBUG", tc.godebug)
+			reader, err := NewSQLiteWeightReader(t.Context(), path, CollectorConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = reader.Close() }()
+			weights, err := reader.WeightsBatch(t.Context(), []string{"chunk"})
+			if err != nil || weights["chunk"] != 0.5 {
+				t.Fatalf("WeightsBatch = %v, %v; want a chunk weight of 0.5", weights, err)
+			}
+		})
+	}
+}
+
 func TestOpenWeightReaderTargetChecksMainFile(t *testing.T) {
 	weightCwd(t)
 	weightMarkerDB(t, "a.db", "a")

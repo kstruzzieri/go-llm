@@ -4,16 +4,15 @@ Golem's `audit`, llm-bench's `-capture-db` and `feedback.NewSQLiteWeightReader` 
 
 #### Upgrading
 
-Affected: a relative path given to `-capture-db` or `feedback.NewSQLiteWeightReader` while `$PWD` is absolute but not clean (it has `.` or `..` parts, or a trailing slash) and names the working folder through an alias whose parent differs. The file is now read from the folder the operating system says the program is in. Shells never set such a `$PWD`. Golem `audit` takes only absolute paths Golem generates, so it is not affected. Existing signing-key folders do not move.
+On macOS and Linux, `-capture-db` and `feedback.NewSQLiteWeightReader` now resolve relative paths from the operating system's working directory when `$PWD` is absolute but unclean (for example, it contains `.`, `..` or a trailing slash). This can select a different database if the old, lexically cleaned path names another file. On Linux, two aliases of the working directory can share a parent and still expose different files under a nested mount. To keep reading the same database, pass its absolute path.
 
-**Remedy:** give the database's absolute path.
+`feedback.NewSQLiteWeightReader`, which Golem uses for behavioral feedback, now sets `PRAGMA query_only=1` on every connection. Its SQLite URI has three query parameters, up from two. With `GODEBUG=urlmaxqueryparams=3`, Go rejects the new URI and the reader cannot open the database. Use Go's default or set a positive limit of at least `4`.
 
 #### Other changes
 
 - llm-bench capture checks the file it reads. With `link -> /other/sub`, `-capture-db link/../chat.db` used to check `/other/chat.db` and read `./chat.db`; it now checks and reads `./chat.db`. A run that stopped because `/other/chat.db` was missing now reads `./chat.db`; a run that passed the check on `/other/chat.db` with no `./chat.db` now stops with a not-found error naming `./chat.db`.
 - On macOS and Linux, `-capture-db x.db/` (a trailing slash) used to fail with a not-a-directory error; it now reads `x.db`, as `feedback.NewSQLiteWeightReader` already did.
 - `-capture-db` and `feedback.NewSQLiteWeightReader` accept a path the operating system cannot follow but SQLite can: with `link -> missing/../x.db`, `missing` absent and `x.db` present, they now read `x.db`, as every other store already does.
-- `feedback.NewSQLiteWeightReader`'s connections also run `PRAGMA query_only=1`.
 - Golem `audit` also ends as "changed" when the file SQLite will read is not the file it observed, and when the store's folder is replaced during the check, even if the database file inside is the same file (a hard link). On Windows the before and after comparison now holds too, because file identities are taken when each observation is made.
 - Newly refused on Windows by these three readers, as by every other store: a path that is not valid UTF-8, a full path ending in a separator, and a path whose rendered name leads to another file, such as `x.db /` (a space before the final separator). The bare `x.db ` (a trailing space, no slash) still opens `x.db`.
 - Error wording changes in places; capture names the resolved file.
