@@ -189,7 +189,7 @@ func TestFailClosedRoutes(t *testing.T) {
 			writeAgentFile(t, f.root, "proof-pack.json", `{"checks":[{"status":"failed"},{"status":"passed"}]}`)
 			return f.root, mustJSON(t, f.payload)
 		}, want: "state: complete\nblocking: true\n" + projectionLine(0, 0, 0, 1, 1) +
-			"resume: blocked: the proof summary is inconsistent with the complete state; the proof has 1 failed checks\n"},
+			"resume: blocked: the proof summary is inconsistent with the complete state; the proof has 1 failed check\n"},
 		{name: "unknown state", setup: func(t *testing.T) (string, []byte) {
 			f := newResumeFixture(t)
 			_ = f.attemptState(t, "validation_missing", nil)
@@ -951,7 +951,8 @@ func TestAgentflowRepairsKept(t *testing.T) {
 		}
 
 		for _, tt := range []struct{ proof, wantErr, want string }{
-			{`{"checks":[{"status":"failed"},{"status":"passed"}]}`, "proof summary contains 1 failed checks", "the proof has 1 failed checks"},
+			{`{"checks":[{"status":"failed"},{"status":"passed"}]}`, "proof summary contains 1 failed checks", "the proof has 1 failed check"},
+			{`{"checks":[{"status":"failed"},{"status":"failed"}]}`, "proof summary contains 2 failed checks", "the proof has 2 failed checks"},
 			{`{`, "parse Agentflow proof summary: unexpected end of JSON input", "the proof summary could not be read"},
 		} {
 			root := t.TempDir()

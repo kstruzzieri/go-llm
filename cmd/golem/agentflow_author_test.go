@@ -1477,7 +1477,7 @@ func TestRunAgentflowAuthor_ExhaustionReportsDiagnostics(t *testing.T) {
 	}
 	// #917 K5: the human line counts the diagnostics and names their codes;
 	// the messages go to the model only.
-	if !strings.Contains(errb.String(), "plan rejected: 1 problems (validation_error)\n") || strings.Contains(errb.String(), "steps[0].files must be non-empty") {
+	if !strings.Contains(errb.String(), "plan rejected: 1 problem (validation_error)\n") || strings.Contains(errb.String(), "steps[0].files must be non-empty") {
 		t.Fatalf("stderr missing the rejected-plan summary:\n%s", errb.String())
 	}
 }
@@ -1821,7 +1821,7 @@ func TestRejectedPlanSummaryCleansCodes(t *testing.T) {
 		}, "plan rejected: 3 problems (B, A)\n"},
 		{"escaped and capped", []agentflow.Diagnostic{
 			{Code: hostileEscape + "\n" + strings.Repeat("c", 300), Message: hostileText},
-		}, "plan rejected: 1 problems (" + `\x1b[31m\n` + strings.Repeat("c", 89) + "…)\n"},
+		}, "plan rejected: 1 problem (" + `\x1b[31m\n` + strings.Repeat("c", 89) + "…)\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := rejectedPlanSummary(tt.diags)

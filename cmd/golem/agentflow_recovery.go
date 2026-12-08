@@ -209,7 +209,7 @@ func verifiedAgentflowProofSummary(ctx context.Context, client *agentflow.Client
 		return agentflow.ProofSummary{}, err
 	}
 	if summary.Failed != 0 {
-		return agentflow.ProofSummary{}, newIndexRefusal([]string{fmt.Sprintf("the proof has %d failed checks", summary.Failed)},
+		return agentflow.ProofSummary{}, newIndexRefusal([]string{"the proof has " + plural(summary.Failed, "failed check", "failed checks")},
 			"proof summary contains %d failed checks", summary.Failed)
 	}
 	return summary, nil

@@ -303,7 +303,7 @@ func rejectedPlanSummary(diags []agentflow.Diagnostic) string {
 			codes = append(codes, code)
 		}
 	}
-	return fmt.Sprintf("plan rejected: %d problems (%s)\n", len(diags), strings.Join(codes, ", "))
+	return "plan rejected: " + plural(len(diags), "problem", "problems") + " (" + strings.Join(codes, ", ") + ")\n"
 }
 
 func renderPlanPreview(plan agentflow.Plan) string {
