@@ -38,7 +38,7 @@ func TestMachineBytes917PlannerRetryMessage(t *testing.T) {
 // exit code.
 func TestMachineBytes917AgentflowStatusJSON(t *testing.T) {
 	for _, tt := range []struct{ name, version, diagnostic string }{
-		{"malformed", "agentflow " + hostileMarker + "\n", "cannot parse agentflow version \"SECRET-MARKER-917\""},
+		{"malformed", "agentflow " + hostileMarker + "\n", "agentflow reported a version golem cannot read"},
 		{"too old", "agentflow 1.2.2\n", "agentflow 1.2 is too old; need >= 1.3"},
 		{"too new", "agentflow 2.0.0\n", "agentflow 2.0 is newer than this Golem supports; need 1.x"},
 	} {

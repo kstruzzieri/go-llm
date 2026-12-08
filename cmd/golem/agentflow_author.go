@@ -1486,13 +1486,14 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 		if errors.Is(err, context.Canceled) || errors.Is(loopCtx.Err(), context.Canceled) {
 			return errPlannerInterrupted
 		}
-		return fmt.Errorf("agentflow unavailable: %w", err)
+		return newIndexRefusal([]string{agentflowProbeSentence("agentflow is unavailable", err)}, "agentflow unavailable: %w", err)
 	}
 	if err := client.ProbeWorkflow(loopCtx); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(loopCtx.Err(), context.Canceled) {
 			return errPlannerInterrupted
 		}
-		return fmt.Errorf("agentflow workflow routing unavailable: %w", err)
+		return newIndexRefusal([]string{agentflowProbeSentence("agentflow workflow routing is unavailable", err)},
+			"agentflow workflow routing unavailable: %w", err)
 	}
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {

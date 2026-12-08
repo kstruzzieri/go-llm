@@ -190,6 +190,7 @@ var safePresenters = map[string][]int{
 	"projectContextRefreshLine": {0}, // the trust error's human facts, the view on a cancel, or fixed text
 	"phaseFailureText":          {0}, // an /undo or /resume phase sentence, then the view
 	"sourceFailureText":         {0}, // the view, else the fallback and a typed managed-source requirement
+	"agentflowFailureText":      {0}, // the view, else an AgentFlow-typed cause, then lifecycle facts
 }
 
 // protectedViewFuncs may use runFailureMessage: describeFailure calls it only

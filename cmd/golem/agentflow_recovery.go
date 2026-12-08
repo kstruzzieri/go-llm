@@ -109,26 +109,21 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 			renderAgentflowStatus(out, state, nil, disposition, true)
 			return statusExit(3)
 		}
-		// CheckVersion wraps launch failures; an unset approved name keeps its
-		// own one-line text in both modes.
-		var unset *agentflow.EnvNotSetError
-		if errors.As(err, &unset) {
-			err = unset
-		}
 		if !jsonOutput {
-			//golem:pending-917 B §7.4 status unavailable through agentflowCause (sweep D4)
-			_, _ = fmt.Fprintf(out, "agentflow status unavailable: %s\n", recoveryDisplayText(err.Error()))
+			_, _ = fmt.Fprintf(out, "agentflow status unavailable: %s\n", agentflowFailureText(err, "agentflow could not be reached"))
 			return statusExit(3)
 		}
-		// JSON mode: only Golem-owned text reaches stderr (printed by main): an
-		// unset approved name or a rejected version. Other runner errors may
-		// carry arbitrary text and stay silent.
+		// JSON mode: only golem's words reach stderr (printed by main): an
+		// unset approved name or a rejected version. Other runner errors
+		// stay silent.
+		var unset *agentflow.EnvNotSetError
 		var versionErr *agentflow.VersionError
 		switch {
-		case unset != nil:
-			return &agentflowStatusExit{code: 3, diagnostic: unset.Error()}
+		case errors.As(err, &unset):
+			text, _ := sentinelText(unset)
+			return &agentflowStatusExit{code: 3, diagnostic: text}
 		case errors.As(err, &versionErr):
-			return &agentflowStatusExit{code: 3, diagnostic: versionErr.Error()}
+			return &agentflowStatusExit{code: 3, diagnostic: agentflowTypedCause(versionErr)}
 		}
 		return statusExit(3)
 	}

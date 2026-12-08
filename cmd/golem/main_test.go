@@ -1675,7 +1675,7 @@ const statusUnsetEnvName = "GOLEM_577_UNSET"
 func TestAgentflowStatusRunnerFailures(t *testing.T) {
 	const secret = "RUNNER-SECRET-577"
 	root := t.TempDir()
-	unsetLine := `agentflow: approved environment variable "GOLEM_577_UNSET" is not set`
+	unsetLine := `approved environment variable "GOLEM_577_UNSET" is not set`
 	for _, test := range []struct {
 		name               string
 		env                []string
@@ -1691,7 +1691,7 @@ func TestAgentflowStatusRunnerFailures(t *testing.T) {
 		},
 		{
 			name: "text unset approved name", env: []string{"GOLEM_AGENTFLOW_STATUS_UNSET=1", "GOLEM_AGENTFLOW_STATUS_TEXT=1"},
-			wantStdout: "agentflow status unavailable: " + strings.ReplaceAll(unsetLine, `"`, `\"`) + "\n",
+			wantStdout: "agentflow status unavailable: " + unsetLine + "\n",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -327,7 +327,7 @@ func sentinelText(err error) (string, bool) {
 		return blockedText(blocked), true
 	}
 	if unset := (*agentflow.EnvNotSetError)(nil); errors.As(err, &unset) && unset != nil {
-		return "approved environment variable " + quotedField(unset.Name) + " is not set", true
+		return "approved environment variable " + cappedQuotedField(unset.Name) + " is not set", true
 	}
 	return "", false
 }

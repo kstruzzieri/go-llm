@@ -175,9 +175,10 @@ func (r versionExitRunner) Run(context.Context, []string, []byte) ([]byte, []byt
 	return nil, []byte(r.stderr), 1, nil
 }
 
-// Human status keeps (sanitized) --version stderr as develop did; JSON status
-// stays silent because that text is not Golem's own.
-func TestAgentflowStatus_VersionExitKeepsStderrInHumanOnly(t *testing.T) {
+// A failed --version names the command and its exit code in human status,
+// never its stderr (#917); JSON status stays silent because that text is not
+// Golem's own.
+func TestAgentflowStatus_VersionExitWithholdsStderr(t *testing.T) {
 	runner := versionExitRunner{stderr: "boom: RUNNER-SECRET-577 missing module\x1b[2J\n"}
 
 	var human bytes.Buffer
@@ -186,8 +187,7 @@ func TestAgentflowStatus_VersionExitKeepsStderrInHumanOnly(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 3 || exit.diagnostic != "" {
 		t.Fatalf("human err = %v, want exit 3 without a stderr diagnostic", err)
 	}
-	const want = "agentflow status unavailable: agentflow unavailable (--version failed): " +
-		"agentflow --version: exit 1: boom: RUNNER-SECRET-577 missing module\\x1b[2J\n"
+	const want = "agentflow status unavailable: agentflow --version exited 1\n"
 	if human.String() != want {
 		t.Fatalf("human stdout = %q, want %q", human.String(), want)
 	}
@@ -577,10 +577,10 @@ func TestAgentflowRecoveryOutputEscapesTerminalControls(t *testing.T) {
 	if !strings.Contains(unavailable.String(), "agentflow status unavailable") {
 		t.Fatalf("status output = %q, want unavailable diagnostic", unavailable.String())
 	}
-	// The evil stderr must reach the output, escaped. Otherwise the absence
-	// checks above prove nothing (for example, if --version failed first).
-	if !strings.Contains(unavailable.String(), `proof: verified\x1b[2J`) {
-		t.Fatalf("status output = %q, want the escaped next-action stderr", unavailable.String())
+	// next-action, not --version, failed: the line names it and withholds
+	// its stderr (#917). Otherwise the absence checks above prove nothing.
+	if want := "agentflow status unavailable: agentflow next-action exited 1\n"; unavailable.String() != want {
+		t.Fatalf("status output = %q, want %q", unavailable.String(), want)
 	}
 }
 

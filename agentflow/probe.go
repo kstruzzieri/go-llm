@@ -22,12 +22,54 @@ var minVersion = [2]int{1, 3}
 
 const maxMajor = 1
 
+// VersionErrorKind is why checkVersion rejected a version.
+type VersionErrorKind uint8
+
+// The kinds of version rejection.
+const (
+	VersionMalformed VersionErrorKind = iota + 1 // no major.minor could be read
+	VersionTooOld                                // below MinMajor.MinMinor
+	VersionTooNew                                // a major above MaxMajor
+)
+
 // VersionError is a rejected AgentFlow version: unparseable, too old or too
 // new. Its text is Golem's own plus the version AgentFlow printed, so status
-// may report it where it hides runner errors (#612).
-type VersionError struct{ msg string }
+// may report it where it hides runner errors (#612). Its fields let a caller
+// word it without that text (#917): Major and Minor are the version read (zero
+// when malformed), MinMajor, MinMinor and MaxMajor the supported range.
+type VersionError struct {
+	Kind                         VersionErrorKind
+	Major, Minor                 int
+	MinMajor, MinMinor, MaxMajor int
+	msg                          string
+}
 
 func (e *VersionError) Error() string { return e.msg }
+
+// IncompatibleProblem is why an AgentFlow install cannot serve Golem.
+type IncompatibleProblem uint8
+
+// The kinds of incompatibility.
+const (
+	MissingFeature    IncompatibleProblem = iota + 1 // a required subcommand or flag is absent
+	UnknownReasonCode                                // a reason code this Golem does not know
+)
+
+// IncompatibleError is an AgentFlow install that lacks what Golem needs, or
+// that answered with a reason code Golem does not know. Its Error() is the
+// text it replaced and it unwraps to nothing, as that text did. Its fields
+// hold only Golem's own names: Missing the absent subcommands, or Command and
+// Flag the absent flag (Command alone for an unknown reason code), and
+// Upgrade whether upgrading AgentFlow is the repair.
+type IncompatibleError struct {
+	Problem       IncompatibleProblem
+	Command, Flag string
+	Missing       []string
+	Upgrade       bool
+	detail        string
+}
+
+func (e *IncompatibleError) Error() string { return e.detail }
 
 // CheckVersion runs only `agentflow --version` and the version gate. Status
 // calls it instead of Probe, then reads next-action, to stay read-only and
@@ -106,8 +148,8 @@ func (c *Client) Probe(ctx context.Context) error {
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("agentflow is missing required subcommands: %s (upgrade Agentflow)",
-			strings.Join(missing, ", "))
+		return &IncompatibleError{Problem: MissingFeature, Missing: missing, Upgrade: true,
+			detail: fmt.Sprintf("agentflow is missing required subcommands: %s (upgrade Agentflow)", strings.Join(missing, ", "))}
 	}
 	for _, feature := range requiredFeatures {
 		sout, _, exit, err := c.r.Run(ctx, []string{feature.subcommand, "--help"}, nil)
@@ -117,8 +159,8 @@ func (c *Client) Probe(ctx context.Context) error {
 		usage := string(sout)
 		for _, needle := range feature.needles {
 			if !helpHasToken(usage, needle) {
-				return fmt.Errorf("agentflow %s %s unavailable (upgrade Agentflow)",
-					feature.subcommand, needle)
+				return &IncompatibleError{Problem: MissingFeature, Command: feature.subcommand, Flag: needle, Upgrade: true,
+					detail: fmt.Sprintf("agentflow %s %s unavailable (upgrade Agentflow)", feature.subcommand, needle)}
 			}
 		}
 	}
@@ -153,7 +195,8 @@ func (c *Client) probeOptionalFeatures(ctx context.Context, features []featurePr
 	help := string(hout)
 	for _, feature := range features {
 		if !helpHasToken(help, feature.subcommand) {
-			return fmt.Errorf("agentflow is missing required %ssubcommand: %s%s", kind, feature.subcommand, missingSuffix)
+			return &IncompatibleError{Problem: MissingFeature, Missing: []string{feature.subcommand}, Upgrade: missingSuffix != "",
+				detail: fmt.Sprintf("agentflow is missing required %ssubcommand: %s%s", kind, feature.subcommand, missingSuffix)}
 		}
 		sout, _, exit, err := c.r.Run(ctx, []string{feature.subcommand, "--help"}, nil)
 		if err != nil || exit != 0 {
@@ -161,7 +204,8 @@ func (c *Client) probeOptionalFeatures(ctx context.Context, features []featurePr
 		}
 		for _, needle := range feature.needles {
 			if !helpHasToken(string(sout), needle) {
-				return fmt.Errorf("agentflow %s %s unavailable%s", feature.subcommand, needle, unavailableSuffix)
+				return &IncompatibleError{Problem: MissingFeature, Command: feature.subcommand, Flag: needle, Upgrade: unavailableSuffix != "",
+					detail: fmt.Sprintf("agentflow %s %s unavailable%s", feature.subcommand, needle, unavailableSuffix)}
 			}
 		}
 	}
@@ -196,6 +240,10 @@ func versionEcho(s string) string {
 }
 
 func checkVersion(s string) error {
+	rejected := func(kind VersionErrorKind, major, minor int, msg string) error {
+		return &VersionError{Kind: kind, Major: major, Minor: minor,
+			MinMajor: minVersion[0], MinMinor: minVersion[1], MaxMajor: maxMajor, msg: msg}
+	}
 	// Only the first non-empty line is the version; later lines (warnings,
 	// paths) are neither parsed nor echoed. It reads like "agentflow 1.0.0";
 	// anything after the second dot ("1.0.0rc1") is accepted.
@@ -203,7 +251,7 @@ func checkVersion(s string) error {
 	line = strings.TrimSpace(line)
 	fields := strings.Fields(line)
 	if len(fields) < 2 {
-		return &VersionError{fmt.Sprintf("cannot parse agentflow version from %q", versionEcho(line))}
+		return rejected(VersionMalformed, 0, 0, fmt.Sprintf("cannot parse agentflow version from %q", versionEcho(line)))
 	}
 	v := fields[len(fields)-1]
 	if fields[0] == "agentflow" {
@@ -211,19 +259,19 @@ func checkVersion(s string) error {
 	}
 	parts := strings.SplitN(v, ".", 3)
 	if len(parts) < 2 {
-		return &VersionError{fmt.Sprintf("cannot parse agentflow version %q", versionEcho(v))}
+		return rejected(VersionMalformed, 0, 0, fmt.Sprintf("cannot parse agentflow version %q", versionEcho(v)))
 	}
 	major, majorErr := strconv.Atoi(parts[0])
 	minor, minorErr := strconv.Atoi(parts[1])
 	// Atoi also accepts a leading sign; a version part is plain decimal.
 	if majorErr != nil || minorErr != nil || strings.ContainsAny(parts[0]+parts[1], "+-") {
-		return &VersionError{fmt.Sprintf("cannot parse agentflow version %q", versionEcho(v))}
+		return rejected(VersionMalformed, 0, 0, fmt.Sprintf("cannot parse agentflow version %q", versionEcho(v)))
 	}
 	if major < minVersion[0] || (major == minVersion[0] && minor < minVersion[1]) {
-		return &VersionError{fmt.Sprintf("agentflow %d.%d is too old; need >= %d.%d", major, minor, minVersion[0], minVersion[1])}
+		return rejected(VersionTooOld, major, minor, fmt.Sprintf("agentflow %d.%d is too old; need >= %d.%d", major, minor, minVersion[0], minVersion[1]))
 	}
 	if major > maxMajor {
-		return &VersionError{fmt.Sprintf("agentflow %d.%d is newer than this Golem supports; need %d.x", major, minor, maxMajor)}
+		return rejected(VersionTooNew, major, minor, fmt.Sprintf("agentflow %d.%d is newer than this Golem supports; need %d.x", major, minor, maxMajor))
 	}
 	return nil
 }

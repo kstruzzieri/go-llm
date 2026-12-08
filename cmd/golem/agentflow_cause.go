@@ -1,0 +1,85 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/kstruzzieri/go-llm/agentflow"
+)
+
+// agentflowUnknownReasonSentence is golem's words for a step reason code a
+// later AgentFlow may add. The code is AgentFlow's text, so it is not shown.
+const agentflowUnknownReasonSentence = "agentflow reported a step reason golem does not know; update Golem"
+
+// agentflowTypedCause is golem's words for the first AgentFlow-typed failure
+// in err, or "" when it has none (#917): a rejected version from its typed
+// fields, an incompatibility from golem's own command and flag names, and a
+// failed command by its name and exit code, never its stderr or the text
+// AgentFlow printed.
+func agentflowTypedCause(err error) string {
+	if v := (*agentflow.VersionError)(nil); errors.As(err, &v) && v != nil {
+		switch v.Kind {
+		case agentflow.VersionTooOld:
+			return fmt.Sprintf("agentflow %d.%d is too old; need >= %d.%d", v.Major, v.Minor, v.MinMajor, v.MinMinor)
+		case agentflow.VersionTooNew:
+			return fmt.Sprintf("agentflow %d.%d is newer than this Golem supports; need %d.x", v.Major, v.Minor, v.MaxMajor)
+		}
+		return "agentflow reported a version golem cannot read"
+	}
+	if ie := (*agentflow.IncompatibleError)(nil); errors.As(err, &ie) && ie != nil {
+		if ie.Problem == agentflow.UnknownReasonCode {
+			return agentflowUnknownReasonSentence
+		}
+		missing := make([]string, 0, len(ie.Missing))
+		for _, name := range ie.Missing {
+			missing = append(missing, cappedField(name))
+		}
+		lacks := strings.Join(missing, ", ")
+		if lacks == "" {
+			lacks = cappedField(ie.Command) + " " + cappedField(ie.Flag)
+		}
+		if ie.Upgrade {
+			lacks += "; upgrade AgentFlow"
+		}
+		return "agentflow lacks " + lacks
+	}
+	if ce := (*agentflow.CommandError)(nil); errors.As(err, &ce) && ce != nil {
+		return "agentflow " + cappedField(ce.Cmd) + " exited " + strconv.Itoa(ce.Exit)
+	}
+	return ""
+}
+
+// agentflowFailureText is the failure view's line for an AgentFlow failure:
+// the view decides first (a protected run alone, then admission, golem's own
+// facts), and an AgentFlow-typed cause fills its main fact only when it
+// vouches for nothing, outside the lifecycle failures and unless the work was
+// cancelled. Lifecycle facts still follow; fallback names what failed.
+func agentflowFailureText(err error, fallback string) string {
+	v := describeFailure(err)
+	if v.recognized() {
+		return v.line(fallback)
+	}
+	if primary, _ := withoutLifecycle(err); primary != nil && !errors.Is(primary, context.Canceled) {
+		if cause := agentflowTypedCause(primary); cause != "" {
+			v.main = cause
+		}
+	}
+	return v.line(fallback)
+}
+
+// agentflowProbeSentence is a failed probe's human words: what is
+// unavailable, then AgentFlow's typed cause, else the failure view's cause,
+// when either names one.
+func agentflowProbeSentence(what string, err error) string {
+	cause := agentflowTypedCause(err)
+	if cause == "" {
+		cause = describeFailure(err).main
+	}
+	if cause == "" {
+		return what
+	}
+	return what + ": " + cause
+}

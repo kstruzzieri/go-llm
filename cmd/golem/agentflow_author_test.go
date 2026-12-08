@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -1203,6 +1205,120 @@ func TestRunAgentflowAuthor_WorkflowProbeFailsBeforeModel(t *testing.T) {
 	}
 	if client.probes != 1 || client.workflowProbes != 1 || caller.i != 0 || client.recommendations != 0 || client.inits != 0 {
 		t.Fatalf("workflow probe failure crossed boundary: client=%+v model=%d", client, caller.i)
+	}
+}
+
+// goalProbeReply is one scripted AgentFlow reply.
+type goalProbeReply struct {
+	stdout string
+	exit   int
+	err    error
+}
+
+// goalProbeHelp lists every command Probe and ProbeWorkflow require.
+const goalProbeHelp = "usage: agentflow {init,init-execution,lock-plan,record-file-change,run,finish-step,finish-run,next-step,next-action,doctor,status,recommend-workflow,workflow-contract}"
+
+// goalProbeRunner answers -goal's probes as a supported AgentFlow with every
+// command and flag they require, except the replies keyed by argv. Its stderr
+// holds the marker. The argv named by interrupt sends on interrupts, then
+// waits for the loop's cancel and fails with an error that is not one.
+type goalProbeRunner struct {
+	replies    map[string]goalProbeReply
+	interrupt  string
+	interrupts chan<- struct{}
+}
+
+func (r goalProbeRunner) Run(ctx context.Context, args []string, _ []byte) ([]byte, []byte, int, error) {
+	key := strings.Join(args, " ")
+	if key == r.interrupt {
+		r.interrupts <- struct{}{}
+		<-ctx.Done()
+		return nil, nil, 0, errors.New(hostileText)
+	}
+	reply, ok := r.replies[key]
+	switch {
+	case ok:
+	case key == "--version":
+		reply.stdout = "agentflow 1.3.0\n"
+	case key == "--help":
+		reply.stdout = goalProbeHelp
+	default:
+		reply.stdout = "--root --json --from-json --agent --step --attempt --path --gate --confirm-risk --reason --explain --stdin --selected-profile"
+	}
+	return []byte(reply.stdout), []byte(hostileText), reply.exit, reply.err
+}
+
+// TestGoalProbesNameGolemWords: a failed -goal probe reaches main's line as
+// golem's sentence and one safe cause (#917): an incompatibility from its
+// typed fields, a launch failure's errno words, and the sentence alone for a
+// nonzero --help exit. Error() is unchanged; an interrupt seen only through
+// the loop's context still reads as an interrupt.
+func TestGoalProbesNameGolemWords(t *testing.T) {
+	eacces := &fs.PathError{Op: "fork/exec", Path: "/opt/" + hostileMarker + "/agentflow", Err: syscall.EACCES}
+	const unavailable, routing = "agentflow is unavailable", "agentflow workflow routing is unavailable"
+	for _, tt := range []struct {
+		name          string
+		replies       map[string]goalProbeReply
+		line, wantErr string
+	}{
+		{"probe nonzero help", map[string]goalProbeReply{"lock-plan --help": {exit: 2}}, unavailable,
+			"agentflow unavailable: agentflow lock-plan --help failed: exit 2"},
+		{"probe missing subcommand", map[string]goalProbeReply{"--help": {stdout: strings.Replace(goalProbeHelp, "lock-plan,", "", 1)}},
+			unavailable + ": agentflow lacks lock-plan; upgrade AgentFlow",
+			"agentflow unavailable: agentflow is missing required subcommands: lock-plan (upgrade Agentflow)"},
+		{"probe missing flag", map[string]goalProbeReply{"lock-plan --help": {stdout: "usage: lock-plan [--json]"}},
+			unavailable + ": agentflow lacks lock-plan --from-json; upgrade AgentFlow",
+			"agentflow unavailable: agentflow lock-plan --from-json unavailable (upgrade Agentflow)"},
+		{"probe launch failure", map[string]goalProbeReply{"--version": {err: eacces}}, unavailable + ": permission denied",
+			"agentflow unavailable: agentflow unavailable (--version failed): " + eacces.Error()},
+		{"workflow nonzero help", map[string]goalProbeReply{"recommend-workflow --help": {exit: 2}}, routing,
+			"agentflow workflow routing unavailable: agentflow recommend-workflow --help failed: exit 2"},
+		{"workflow missing subcommand", map[string]goalProbeReply{"--help": {stdout: strings.Replace(goalProbeHelp, "recommend-workflow,", "", 1)}},
+			routing + ": agentflow lacks recommend-workflow; upgrade AgentFlow",
+			"agentflow workflow routing unavailable: agentflow is missing required workflow subcommand: recommend-workflow (upgrade Agentflow)"},
+		{"workflow missing flag", map[string]goalProbeReply{"recommend-workflow --help": {stdout: "--stdin --json --reason"}},
+			routing + ": agentflow lacks recommend-workflow --selected-profile; upgrade AgentFlow",
+			"agentflow workflow routing unavailable: agentflow recommend-workflow --selected-profile unavailable (upgrade Agentflow)"},
+		{"workflow launch failure", map[string]goalProbeReply{"recommend-workflow --help": {err: eacces}}, routing + ": permission denied",
+			"agentflow workflow routing unavailable: agentflow recommend-workflow --help failed: " + eacces.Error()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			caller := &scriptCaller{}
+			sess := newTestSession(t, caller, root)
+			err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, nil, sess, flags{goal: "x", goalSet: true},
+				root, agentflow.NewClient(goalProbeRunner{replies: tt.replies}, root), nil)
+			if err == nil || err.Error() != tt.wantErr || errors.Unwrap(err) == nil {
+				t.Fatalf("err = %v, want %q wrapping the probe's error", err, tt.wantErr)
+			}
+			if facts := firstHumanFacts(err); len(facts) != 1 {
+				t.Errorf("facts = %q, want one", facts)
+			}
+			var stderr bytes.Buffer
+			if code := finishCLI(err, fatalContext{}, &stderr); code != 1 {
+				t.Errorf("exit = %d, want 1", code)
+			}
+			assertNoHostile(t, stderr.String())
+			if want := "golem: " + tt.line + "\n"; stderr.String() != want {
+				t.Errorf("stderr = %q, want %q", stderr.String(), want)
+			}
+			if caller.i != 0 {
+				t.Errorf("a failed probe reached the model")
+			}
+		})
+	}
+
+	for _, argv := range []string{"--version", "recommend-workflow --help"} {
+		t.Run("interrupt during "+argv, func(t *testing.T) {
+			root := t.TempDir()
+			interrupts := make(chan struct{}, 1)
+			runner := goalProbeRunner{interrupt: argv, interrupts: interrupts}
+			err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, interrupts, newTestSession(t, &scriptCaller{}, root),
+				flags{goal: "x", goalSet: true}, root, agentflow.NewClient(runner, root), nil)
+			if !errors.Is(err, errPlannerInterrupted) {
+				t.Fatalf("err = %v, want errPlannerInterrupted", err)
+			}
+		})
 	}
 }
 

@@ -331,3 +331,171 @@ func TestProbe_RejectsUnsupportedVersionBeforeHelp(t *testing.T) {
 		}
 	}
 }
+
+// TestCheckVersionKinds: every rejection carries its kind, the version it
+// read and the supported range, so golem can word it without the text
+// AgentFlow printed (#917). Error() is unchanged.
+func TestCheckVersionKinds(t *testing.T) {
+	for _, tt := range []struct {
+		out          string
+		kind         VersionErrorKind
+		major, minor int
+		want         string
+	}{
+		{"agentflow SECRET-MARKER-917\n", VersionMalformed, 0, 0, `cannot parse agentflow version "SECRET-MARKER-917"`},
+		{"agentflow\n", VersionMalformed, 0, 0, `cannot parse agentflow version from "agentflow"`},
+		{"agentflow 1.x\n", VersionMalformed, 0, 0, `cannot parse agentflow version "1.x"`},
+		{"agentflow +1.3.0\n", VersionMalformed, 0, 0, `cannot parse agentflow version "+1.3.0"`},
+		{"agentflow 1.2.2\n", VersionTooOld, 1, 2, "agentflow 1.2 is too old; need >= 1.3"},
+		{"agentflow 0.4.0\n", VersionTooOld, 0, 4, "agentflow 0.4 is too old; need >= 1.3"},
+		{"agentflow 2.0.0\n", VersionTooNew, 2, 0, "agentflow 2.0 is newer than this Golem supports; need 1.x"},
+	} {
+		t.Run(strings.TrimSpace(tt.out), func(t *testing.T) {
+			var got *VersionError
+			if err := checkVersion(tt.out); !errors.As(err, &got) || err.Error() != tt.want {
+				t.Fatalf("checkVersion(%q) = %v, want *VersionError %q", tt.out, err, tt.want)
+			}
+			want := VersionError{Kind: tt.kind, Major: tt.major, Minor: tt.minor,
+				MinMajor: minVersion[0], MinMinor: minVersion[1], MaxMajor: maxMajor, msg: tt.want}
+			if *got != want {
+				t.Fatalf("VersionError = %+v, want %+v", *got, want)
+			}
+		})
+	}
+}
+
+// TestIncompatibleErrorSites drives each of the five returns that carry
+// golem's own advice through a fake runner: the probe's missing subcommand
+// and missing flag, probeOptionalFeatures for workflow, parallel and review,
+// and next-step's unknown reason code. Each is an *IncompatibleError whose
+// Error() is the text it replaced and which unwraps to nothing, as that text
+// did. Upgrade is the "(upgrade Agentflow)" suffix.
+func TestIncompatibleErrorSites(t *testing.T) {
+	missingFlag := probeReplies(fullProbeHelp)
+	missingFlag["lock-plan"] = fakeReply{stdout: []byte("usage: lock-plan [--json]\n")}
+	for _, tt := range []struct {
+		name    string
+		replies map[string]fakeReply
+		call    func(*Client) error
+		want    IncompatibleError
+	}{
+		{
+			name: "probe missing subcommand",
+			replies: map[string]fakeReply{
+				"--version": {stdout: []byte("agentflow 1.3.0\n")},
+				"--help":    {stdout: []byte("usage: agentflow {init,doctor}")},
+			},
+			call: func(c *Client) error { return c.Probe(context.Background()) },
+			want: IncompatibleError{Problem: MissingFeature, Upgrade: true,
+				Missing: []string{"init-execution", "lock-plan", "record-file-change", "run", "finish-step", "finish-run", "next-step", "next-action", "status"},
+				detail:  "agentflow is missing required subcommands: init-execution, lock-plan, record-file-change, run, finish-step, finish-run, next-step, next-action, status (upgrade Agentflow)"},
+		},
+		{
+			name: "probe missing flag", replies: missingFlag,
+			call: func(c *Client) error { return c.Probe(context.Background()) },
+			want: IncompatibleError{Problem: MissingFeature, Command: "lock-plan", Flag: "--from-json", Upgrade: true,
+				detail: "agentflow lock-plan --from-json unavailable (upgrade Agentflow)"},
+		},
+		{
+			name:    "workflow missing subcommand",
+			replies: map[string]fakeReply{"--help": {stdout: []byte("usage: agentflow {workflow-contract}")}},
+			call:    func(c *Client) error { return c.ProbeWorkflow(context.Background()) },
+			want: IncompatibleError{Problem: MissingFeature, Missing: []string{"recommend-workflow"}, Upgrade: true,
+				detail: "agentflow is missing required workflow subcommand: recommend-workflow (upgrade Agentflow)"},
+		},
+		{
+			name: "workflow missing flag",
+			replies: map[string]fakeReply{
+				"--help":             {stdout: []byte("usage: agentflow {recommend-workflow,workflow-contract}")},
+				"recommend-workflow": {stdout: []byte("--stdin --json --reason")},
+			},
+			call: func(c *Client) error { return c.ProbeWorkflow(context.Background()) },
+			want: IncompatibleError{Problem: MissingFeature, Command: "recommend-workflow", Flag: "--selected-profile", Upgrade: true,
+				detail: "agentflow recommend-workflow --selected-profile unavailable (upgrade Agentflow)"},
+		},
+		{
+			name: "parallel missing subcommand",
+			replies: map[string]fakeReply{
+				"--help":      {stdout: []byte("usage: agentflow {next-action}")},
+				"next-action": {stdout: []byte("--root --agent --json")},
+			},
+			call: func(c *Client) error { return c.ProbeParallel(context.Background()) },
+			want: IncompatibleError{Problem: MissingFeature, Missing: []string{"aggregate-ledgers"}, Upgrade: true,
+				detail: "agentflow is missing required parallel subcommand: aggregate-ledgers (upgrade Agentflow)"},
+		},
+		{
+			name: "parallel missing flag",
+			replies: map[string]fakeReply{
+				"--help":      {stdout: []byte("usage: agentflow {next-action,aggregate-ledgers}")},
+				"next-action": {stdout: []byte("--root --json")},
+			},
+			call: func(c *Client) error { return c.ProbeParallel(context.Background()) },
+			want: IncompatibleError{Problem: MissingFeature, Command: "next-action", Flag: "--agent", Upgrade: true,
+				detail: "agentflow next-action --agent unavailable (upgrade Agentflow)"},
+		},
+		{
+			name:    "review missing subcommand",
+			replies: map[string]fakeReply{"--help": {stdout: []byte("usage: agentflow {amend-step}")}},
+			call:    func(c *Client) error { return c.ProbeReview(context.Background()) },
+			want: IncompatibleError{Problem: MissingFeature, Missing: []string{"record-review"},
+				detail: "agentflow is missing required subcommand: record-review"},
+		},
+		{
+			name: "review missing flag",
+			replies: map[string]fakeReply{
+				"--help":        {stdout: []byte("usage: agentflow {record-review,amend-step}")},
+				"record-review": {stdout: []byte("--root --json")},
+			},
+			call: func(c *Client) error { return c.ProbeReview(context.Background()) },
+			want: IncompatibleError{Problem: MissingFeature, Command: "record-review", Flag: "--manifest",
+				detail: "agentflow record-review --manifest unavailable"},
+		},
+		{
+			name:    "next-step unknown reason code",
+			replies: map[string]fakeReply{"next-step": {stdout: []byte(`{"diagnostics":[],"reason_code":"SECRET-MARKER-917","step":null}`)}},
+			call: func(c *Client) error {
+				_, err := c.ExplainNextStep(context.Background())
+				return err
+			},
+			want: IncompatibleError{Problem: UnknownReasonCode, Command: "next-step",
+				detail: `agentflow next-step reported unknown reason_code "SECRET-MARKER-917"; update Golem`},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newTestClient(tt.replies)
+			err := tt.call(c)
+			var got *IncompatibleError
+			if !errors.As(err, &got) {
+				t.Fatalf("err = %v, want *IncompatibleError", err)
+			}
+			if !reflect.DeepEqual(*got, tt.want) {
+				t.Fatalf("IncompatibleError = %#v, want %#v", *got, tt.want)
+			}
+			if err.Error() != tt.want.detail || errors.Unwrap(err) != nil {
+				t.Fatalf("Error() = %q unwrap = %v, want %q and no child", err.Error(), errors.Unwrap(err), tt.want.detail)
+			}
+		})
+	}
+
+	// A nonzero --help exit stays opaque; a nonzero --version exit stays a
+	// *CommandError. Neither is an incompatibility.
+	t.Run("nonzero help exit", func(t *testing.T) {
+		c, _ := newTestClient(map[string]fakeReply{"--version": {stdout: []byte("agentflow 1.3.0\n")}, "--help": {exit: 2}})
+		err := c.Probe(context.Background())
+		var incompatible *IncompatibleError
+		var ce *CommandError
+		if err == nil || errors.As(err, &incompatible) || errors.As(err, &ce) ||
+			err.Error() != "agentflow unavailable (--help failed): exit 2" {
+			t.Fatalf("err = %v, want the opaque --help failure", err)
+		}
+	})
+	t.Run("nonzero version exit", func(t *testing.T) {
+		c, _ := newTestClient(map[string]fakeReply{"--version": {exit: 1, stderr: []byte("SECRET-MARKER-917\n")}})
+		err := c.Probe(context.Background())
+		var incompatible *IncompatibleError
+		var ce *CommandError
+		if errors.As(err, &incompatible) || !errors.As(err, &ce) || ce.Cmd != "--version" || ce.Exit != 1 {
+			t.Fatalf("err = %v, want a --version *CommandError", err)
+		}
+	})
+}
