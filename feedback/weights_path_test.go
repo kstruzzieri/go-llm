@@ -109,6 +109,7 @@ func TestSQLiteWeightReaderSpellings(t *testing.T) {
 			}
 			cwd := weightCwd(t)
 			tc.setup(t, cwd)
+			before := sqlitetest.Tree(t, cwd)
 			r, err := NewSQLiteWeightReader(ctx, tc.input(cwd), CollectorConfig{})
 			if err != nil {
 				t.Fatalf("NewSQLiteWeightReader: %v", err)
@@ -117,18 +118,30 @@ func TestSQLiteWeightReaderSpellings(t *testing.T) {
 			if got := readWeightMarker(t, r.db); got != tc.want {
 				t.Errorf("marker = %q, want %q", got, tc.want)
 			}
+			sqlitetest.AssertTree(t, cwd, before)
 		})
 	}
 
 	t.Run("root is not a regular file", func(t *testing.T) {
 		weightCwd(t)
 		root := string(filepath.Separator)
-		if _, err := NewSQLiteWeightReader(ctx, root, CollectorConfig{}); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		_, err := NewSQLiteWeightReader(ctx, root, CollectorConfig{})
+		if runtime.GOOS == "windows" {
+			// The resolver refuses a drive root, which ends in a separator, before any stat.
+			if got := sqlitedsn.Reason(err); got != "the path names a directory" {
+				t.Fatalf("Reason = %q (err %v), want the directory refusal", got, err)
+			}
+			return
+		}
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("error = %v, want not a regular file", err)
 		}
 	})
 
 	t.Run("replacement connection reads the file it resolved", func(t *testing.T) {
+		if !unix {
+			t.Skip("Windows resolution keeps the link spelling, so a retargeted link is followed")
+		}
 		weightCwd(t)
 		weightMarkerDB(t, "A.db", "A")
 		weightMarkerDB(t, "B.db", "B")
@@ -199,9 +212,13 @@ func TestOpenWeightReaderTargetChecksMainFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	open := sqlitetest.OpenFiles(t)
 	db, err := openWeightReaderTarget(context.Background(), sqlitedsn.Target{DSN: a.DSN, Disk: b.Disk})
 	if err == nil || db != nil {
 		t.Fatalf("openWeightReaderTarget = %v, %v; want an error and a nil handle", db, err)
+	}
+	if got := sqlitetest.OpenFiles(t); got != open {
+		t.Errorf("open files = %d after the refused open, %d before: the handle was not closed", got, open)
 	}
 }
 

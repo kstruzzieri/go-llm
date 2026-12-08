@@ -82,6 +82,7 @@ func TestRunMigrationsIdempotent(t *testing.T) {
 
 func openMigrationDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
