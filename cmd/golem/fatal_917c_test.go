@@ -246,6 +246,8 @@ func TestFlagRefusalsKeepWords(t *testing.T) {
 			want: "golem: -mcp-tools #2: alias is already selected"},
 		{id: "I1-38 mcp-tools bad entry", args: []string{"-mcp-stdio", "fs=x", "-mcp-tools", "fs=a,b c"}, exit: 1,
 			want: "golem: -mcp-tools #1: entry 2 is not a tool name for this alias"},
+		{id: "I1-38 mcp-tools 129 names", args: []string{"-mcp-stdio", "fs=x", "-mcp-tools", "fs=" + strings.TrimSuffix(strings.Repeat("t,", 129), ",")}, exit: 1,
+			want: "golem: -mcp-tools #1: more than 128 names"},
 		{id: "I1-38 mcp-tools repeated entry", args: []string{"-mcp-stdio", "fs=x", "-mcp-tools", "fs=a,a"}, exit: 1,
 			want: "golem: -mcp-tools #1: entry 2 repeats a name"},
 		{id: "I2-06 mcp-env form", args: []string{"-mcp-stdio", "fs=x", "-mcp-env", "bad"}, exit: 1,
@@ -306,11 +308,12 @@ func TestAgentflowEnvRefusalNamesEntry(t *testing.T) {
 	}
 }
 
-// TestFlagValuesCapped: a user-typed -think or -output-format value is
-// escaped and capped, the valid-values list prints whole, and Error() keeps
-// the whole %q text.
+// TestFlagValuesCapped: a user-typed -think, -output-format or -base-url
+// value is escaped and capped, the rest of the line prints whole, and Error()
+// keeps the whole value as it was spelled.
 func TestFlagValuesCapped(t *testing.T) {
 	value := hostileMarker + hostileEscape + strings.Repeat("x", 300)
+	longURL := "http://127.0.0.1:1/llm" + strings.Repeat("x", 300) + "?q=1"
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -339,10 +342,24 @@ func TestFlagValuesCapped(t *testing.T) {
 			}
 		})
 	}
-	// Error() is unchanged: the whole value, quoted with %q.
+	// Error() is unchanged: the whole value, quoted with %q, or the whole
+	// display form of the URL.
 	_, err := parseOutputFormat(value)
-	if err == nil || !strings.Contains(err.Error(), strings.Repeat("x", 300)) || !strings.HasPrefix(err.Error(), `golem: invalid -output-format "SECRET-MARKER-917\x1b[31m`) {
-		t.Errorf("Error() changed: %v", err)
+	if want := "golem: invalid -output-format " + strconv.Quote(value) + " (want text, json, or stream-json)"; err == nil || err.Error() != want {
+		t.Errorf("-output-format Error() = %v\nwant %q", err, want)
+	}
+	_, err = parseFlags([]string{"-think", value})
+	if want := "golem: invalid -think " + strconv.Quote(strings.ToLower(value)) + " (want off, on, low, medium, or high)"; err == nil || err.Error() != want {
+		t.Errorf("-think Error() = %v\nwant %q", err, want)
+	}
+	_, err = validateBaseURLOverride(longURL, "-base-url")
+	if want := `golem: -base-url: URL "http://127.0.0.1:1/llm` + strings.Repeat("x", 300) +
+		`" (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)`; err == nil || err.Error() != want {
+		t.Errorf("-base-url Error() = %v\nwant %q", err, want)
+	}
+	if got, want := lineC2(t, err), `golem: -base-url: URL "http://127.0.0.1:1/llm`+strings.Repeat("x", 100-len("http://127.0.0.1:1/llm")-1)+
+		`…" (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)`+"\n"; got != want {
+		t.Errorf("-base-url line = %q\nwant         %q", got, want)
 	}
 }
 

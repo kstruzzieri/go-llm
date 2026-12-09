@@ -200,16 +200,32 @@ const invalidBaseURL = "<invalid base_url>"
 // schemes, no host, dot segments). Non-ASCII is escaped as destinationURL
 // does. Anything that fails is the value-free placeholder.
 func displayBaseURL(raw string) string {
+	canonical, ok := canonicalBaseURL(raw)
+	if !ok {
+		return invalidBaseURL
+	}
+	return asciiEscaped(canonical)
+}
+
+// canonicalBaseURL is displayBaseURL's form before escaping, and whether raw
+// has one.
+func canonicalBaseURL(raw string) (string, bool) {
 	u, err := url.Parse(raw)
 	if raw == "" || err != nil {
-		return invalidBaseURL
+		return "", false
 	}
 	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
 	canonical, _, err := provider.CanonicalEndpoint(u.String())
 	if err != nil {
-		return invalidBaseURL
+		return "", false
 	}
-	q := strconv.QuoteToASCII(canonical)
+	return canonical, true
+}
+
+// asciiEscaped is s with non-ASCII and non-printable runes escaped, rune by
+// rune, as strconv.QuoteToASCII spells them, without the quotes.
+func asciiEscaped(s string) string {
+	q := strconv.QuoteToASCII(s)
 	return q[1 : len(q)-1]
 }
 

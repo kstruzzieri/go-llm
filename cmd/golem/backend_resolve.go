@@ -31,18 +31,25 @@ func validateBaseURLOverride(raw, source string) (string, error) {
 	}
 	u, err := url.ParseRequestURI(v)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", golemText(fmt.Sprintf("golem: %s: URL %s must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v)))
+		return "", baseURLRefusal("golem: %s: URL %s must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, v)
 	}
 	// ParseRequestURI keeps "#" as a literal path byte (request-URIs carry no
 	// fragment), but the client's own url.Parse of the final concatenated URL
 	// WOULD treat it as a fragment delimiter — so check the raw value too.
 	if u.RawQuery != "" || u.ForceQuery || strings.Contains(v, "#") {
-		return "", golemText(fmt.Sprintf("golem: %s: URL %s (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v)))
+		return "", baseURLRefusal("golem: %s: URL %s (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, v)
 	}
 	if p := strings.TrimRight(u.Path, "/"); strings.HasSuffix(p, "/v1") {
-		return "", golemText(fmt.Sprintf("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %s", source, quotedBaseURL(v)))
+		return "", baseURLRefusal("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %s", source, v)
 	}
 	return v, nil
+}
+
+// baseURLRefusal is a rejected -base-url value's refusal: Error() names it
+// whole in display form, as before; the human line names it capped (#917
+// I5), since a path can be any length.
+func baseURLRefusal(format, source, raw string) error {
+	return newIndexRefusal([]string{fmt.Sprintf(strings.TrimPrefix(format, "golem: "), source, cappedBaseURL(raw))}, format, source, quotedBaseURL(raw))
 }
 
 // quotedBaseURL is a rejected -base-url value as shown: its display form in
@@ -53,6 +60,17 @@ func quotedBaseURL(raw string) string {
 		return `"` + d + `"`
 	}
 	return invalidBaseURL
+}
+
+// cappedBaseURL is quotedBaseURL capped to the field cap: the canonical form
+// is cut after a whole rune before it is escaped, so the cut never falls
+// inside an escape.
+func cappedBaseURL(raw string) string {
+	canonical, ok := canonicalBaseURL(raw)
+	if !ok {
+		return invalidBaseURL
+	}
+	return `"` + capCleaned(canonical, asciiEscaped) + `"`
 }
 
 const (
