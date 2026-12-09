@@ -19,11 +19,23 @@ import (
 // /consult is then unavailable rather than misconfigured.
 var ErrDisabled = errors.New("consult: no consultants configured")
 
-// ConfigError is a consultants file Load refused, with the rule it broke in
-// words that hold no value from the file, so a host can name the rule without
-// echoing what was written. Consultant is the 0-based index of the
-// declaration that broke it, the one Error() prints, or -1 for a rule about
-// the file itself. Error() and Unwrap are those of the error it stands for.
+// ConfigError is a consultants file or command that Load or a launch
+// refused, with the rule it broke in words that hold no value from the file,
+// so a host can name the rule without echoing what was written.
+//
+// Consultant is the 0-based index of the declaration that broke it, the one
+// Error() prints, or -1 when no declaration is named: a rule about the file
+// itself, or a command check at launch (the runner rechecks each command
+// with the same rules as Load, and names no declaration).
+//
+// Rule is golem-facing text such as "unsupported adapter (want claude or
+// codex)" or "command must not be a symlink": a literal, never a value from
+// the file or the file system.
+//
+// Error() is the text the refusal had before ConfigError existed. An error
+// that wrapped one cause with %w (a JSON decoder error, a file-system error)
+// still unwraps to that cause; one that wrapped nothing still does not, and
+// errors.As finds the *ConfigError in both.
 type ConfigError struct {
 	Consultant int
 	Rule       string
@@ -32,12 +44,36 @@ type ConfigError struct {
 
 func (e *ConfigError) Error() string { return e.err.Error() }
 
-func (e *ConfigError) Unwrap() error { return errors.Unwrap(e.err) }
+// configWrapError is a ConfigError over an error that wrapped one cause: it
+// unwraps to that cause, as the error it stands for did, and errors.As finds
+// its ConfigError. ConfigError itself has no Unwrap, so a refusal that wrapped
+// nothing keeps no Unwrap method.
+type configWrapError struct{ ce *ConfigError }
+
+func (e *configWrapError) Error() string { return e.ce.Error() }
+
+func (e *configWrapError) Unwrap() error { return errors.Unwrap(e.ce.err) }
+
+func (e *configWrapError) As(target any) bool {
+	if t, ok := target.(**ConfigError); ok {
+		*t = e.ce
+		return true
+	}
+	return false
+}
 
 // configError is err refused for rule, about the file until Load names the
-// declaration.
+// declaration: opaque or wrapping one cause, as err was.
 func configError(rule string, err error) error {
-	return &ConfigError{Consultant: -1, Rule: rule, err: err}
+	return newConfigError(-1, rule, err)
+}
+
+func newConfigError(consultant int, rule string, err error) error {
+	ce := &ConfigError{Consultant: consultant, Rule: rule, err: err}
+	if _, wraps := err.(interface{ Unwrap() error }); wraps {
+		return &configWrapError{ce: ce}
+	}
+	return ce
 }
 
 // Consultant is one explicitly trusted local consultant declaration.
@@ -149,7 +185,7 @@ func Load(explicit string) (map[string]Consultant, error) {
 			return nil, fmt.Errorf("consult: consultant %d: %w", i, err)
 		}
 		if _, dup := out[c.Name]; dup {
-			return nil, &ConfigError{Consultant: i, Rule: "duplicate consultant name", err: fmt.Errorf("consult: duplicate consultant name %q", c.Name)}
+			return nil, newConfigError(i, "duplicate consultant name", fmt.Errorf("consult: duplicate consultant name %q", c.Name))
 		}
 		out[c.Name] = c
 	}
