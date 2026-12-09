@@ -61,6 +61,13 @@ Consultants are declared in a JSON file, found in one of two ways:
   misconfiguration, both simply mean `/consult` is unavailable. A default file
   that exists but does not validate does fail startup.
 
+A startup failure from this file prints `golem: consultants.json entry N: <rule>`
+(or `consultants.json: <rule>` when no one entry is at fault, or
+`consultants.json could not be read (<cause>)`), then `fix consultants.json, or
+remove it to turn /consult off`. The line names the entry and the rule, never the
+file's own text. `consult.ConfigError` carries the same two fields for callers;
+its `Error()` text is unchanged.
+
 A file that loads but declares no consultants also leaves `/consult`
 unavailable: an empty list is nothing to consult, not a usable configuration.
 
