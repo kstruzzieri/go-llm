@@ -980,22 +980,23 @@ var mcpReplEntries = map[string]string{
 	"canceled deadline":              "headline=MCP server [fs] was not attached: attaching the server timed out | reason= | consequence=Golem works without its tools. | fix=check that MCP server [fs] is ready and responding, then restart golem | detail=",
 }
 
-// mcpStartupLines are the corpus's one-line refusals for startup under -p.
-// inspect and approve differ only in the retry ("run golem mcp inspect
-// again"). Tool names a server chose are counts; names the user typed and
-// fixed labels are kept.
+// mcpStartupLines are the corpus's one-line refusals for startup under -p;
+// mcpInspectLines and mcpApproveLines are golem mcp inspect's and approve's,
+// written out on their own (#917 I9): their headlines and cancellations name
+// the operation. Tool names a server chose are counts; names the user typed
+// and fixed labels are kept.
 var mcpStartupLines = map[string]string{
 	"env_unset one":                  "MCP server fs was not attached: TOKEN is not set; set TOKEN for fs",
 	"env_unset three":                "MCP server fs was not attached: A, B and C are not set; set A, B and C for fs",
 	"env_unset no names":             "MCP server fs was not attached: env_unset; check fs's server, then run golem again",
 	"pin_missing":                    "MCP server fs was not attached: it has no approved pin; " + mcpReviewFS,
 	"connection_missing":             "MCP server fs was not attached: its pin records no connection; " + mcpReviewFS,
-	"connection_changed":             "MCP server fs was not attached: its connection changed; Changed: argv and env; " + mcpReviewFS,
+	"connection_changed":             "MCP server fs was not attached: its connection changed; changed: argv and env; " + mcpReviewFS,
 	"connection_mismatch":            "MCP server fs was not attached: its connection does not match its pin; " + mcpReviewFS,
-	"catalog_changed":                "MCP server fs was not attached: its tool catalog changed; Pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
-	"catalog_changed candidate only": "MCP server fs was not attached: its tool catalog changed; Candidate " + mcpDigestB + "; " + mcpReviewFS,
-	"digest_mismatch":                "MCP server fs was not attached: its tool catalog does not match the approved digest; Pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
-	"selection_missing":              "MCP server fs was not attached: tools -mcp-tools selects are missing; Missing: read and write; check -mcp-tools for fs",
+	"catalog_changed":                "MCP server fs was not attached: its tool catalog changed; pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
+	"catalog_changed candidate only": "MCP server fs was not attached: its tool catalog changed; candidate " + mcpDigestB + "; " + mcpReviewFS,
+	"digest_mismatch":                "MCP server fs was not attached: its tool catalog does not match the approved digest; pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
+	"selection_missing":              "MCP server fs was not attached: tools -mcp-tools selects are missing; missing: read and write; check -mcp-tools for fs",
 	"pin_unavailable":                "MCP server fs was not attached: its pin could not be read; " + mcpPinStoreHint + ", then run golem again",
 	"unavailable":                    "MCP server fs was not attached: its server could not be reached; check fs's server, then run golem again",
 	"invalid_catalog":                "MCP server fs was not attached: its tool catalog is not valid; check fs's server, then run golem again",
@@ -1004,7 +1005,7 @@ var mcpStartupLines = map[string]string{
 	"launch_invalid without rule":    "MCP server fs was not attached: its command cannot be launched; check fs's -mcp-stdio command",
 	"redirect_refused":               "MCP server fs was not attached: its server redirected golem elsewhere; check fs's server, then run golem again",
 	"destination_refused":            "MCP server fs was not attached: its server is not an allowed destination; check fs's server, then run golem again",
-	"pin_durability":                 "MCP server fs was not attached: its pin may not have been saved; Its bytes may already be published; durability is unconfirmed; run golem again",
+	"pin_durability":                 "MCP server fs was not attached: its pin may not have been saved; its bytes may already be published, but their durability is unconfirmed; run golem again",
 	"pin_conflict":                   "MCP server fs was not attached: another golem changed its pin; run golem again",
 	"pin_contention":                 "MCP server fs was not attached: its pin was busy; run golem again",
 	"canceled":                       "MCP server fs was not attached: startup was canceled; run golem again",
@@ -1012,6 +1013,66 @@ var mcpStartupLines = map[string]string{
 	"hostile alias":                  "MCP server \"a b\\x1b[31m\" was not attached: its server could not be reached; check \"a b\\x1b[31m\"'s server, then run golem again",
 	"launch_invalid":                 "MCP server fs was not attached: executable not found or not executable; set the server command to the absolute path of an executable program, then run golem again",
 	"canceled deadline":              "MCP server fs was not attached: attaching the server timed out; check that MCP server fs is ready and responding, then run golem again",
+}
+
+var mcpInspectLines = map[string]string{
+	"env_unset one":                  "MCP server fs could not be inspected: TOKEN is not set; set TOKEN for fs",
+	"env_unset three":                "MCP server fs could not be inspected: A, B and C are not set; set A, B and C for fs",
+	"env_unset no names":             "MCP server fs could not be inspected: env_unset; check fs's server, then run golem mcp inspect again",
+	"pin_missing":                    "MCP server fs could not be inspected: it has no approved pin; " + mcpReviewFS,
+	"connection_missing":             "MCP server fs could not be inspected: its pin records no connection; " + mcpReviewFS,
+	"connection_changed":             "MCP server fs could not be inspected: its connection changed; changed: argv and env; " + mcpReviewFS,
+	"connection_mismatch":            "MCP server fs could not be inspected: its connection does not match its pin; " + mcpReviewFS,
+	"catalog_changed":                "MCP server fs could not be inspected: its tool catalog changed; pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
+	"catalog_changed candidate only": "MCP server fs could not be inspected: its tool catalog changed; candidate " + mcpDigestB + "; " + mcpReviewFS,
+	"digest_mismatch":                "MCP server fs could not be inspected: its tool catalog does not match the approved digest; pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
+	"selection_missing":              "MCP server fs could not be inspected: tools -mcp-tools selects are missing; missing: read and write; check -mcp-tools for fs",
+	"pin_unavailable":                "MCP server fs could not be inspected: its pin could not be read; " + mcpPinStoreHint + ", then run golem mcp inspect again",
+	"unavailable":                    "MCP server fs could not be inspected: its server could not be reached; check fs's server, then run golem mcp inspect again",
+	"invalid_catalog":                "MCP server fs could not be inspected: its tool catalog is not valid; check fs's server, then run golem mcp inspect again",
+	"incomplete_catalog":             "MCP server fs could not be inspected: its tool catalog was incomplete; check fs's server, then run golem mcp inspect again",
+	"invalid_config":                 "MCP server fs could not be inspected: its server specification is not valid; check fs's -mcp-stdio or -mcp-http value",
+	"launch_invalid without rule":    "MCP server fs could not be inspected: its command cannot be launched; check fs's -mcp-stdio command",
+	"redirect_refused":               "MCP server fs could not be inspected: its server redirected golem elsewhere; check fs's server, then run golem mcp inspect again",
+	"destination_refused":            "MCP server fs could not be inspected: its server is not an allowed destination; check fs's server, then run golem mcp inspect again",
+	"pin_durability":                 "MCP server fs could not be inspected: its pin may not have been saved; its bytes may already be published, but their durability is unconfirmed; run golem mcp inspect again",
+	"pin_conflict":                   "MCP server fs could not be inspected: another golem changed its pin; run golem mcp inspect again",
+	"pin_contention":                 "MCP server fs could not be inspected: its pin was busy; run golem mcp inspect again",
+	"canceled":                       "inspection of MCP server fs was canceled; run golem mcp inspect again with the same arguments",
+	"unknown reason":                 "MCP server fs could not be inspected: new_reason; check fs's server, then run golem mcp inspect again",
+	"hostile alias":                  "MCP server \"a b\\x1b[31m\" could not be inspected: its server could not be reached; check \"a b\\x1b[31m\"'s server, then run golem mcp inspect again",
+	"launch_invalid":                 "MCP server fs could not be inspected: executable not found or not executable; set the server command to the absolute path of an executable program, then run golem mcp inspect again",
+	"canceled deadline":              "inspection of MCP server fs timed out; run golem mcp inspect again with the same arguments",
+}
+
+var mcpApproveLines = map[string]string{
+	"env_unset one":                  "MCP server fs could not be approved: TOKEN is not set; set TOKEN for fs",
+	"env_unset three":                "MCP server fs could not be approved: A, B and C are not set; set A, B and C for fs",
+	"env_unset no names":             "MCP server fs could not be approved: env_unset; check fs's server, then run golem mcp approve again",
+	"pin_missing":                    "MCP server fs could not be approved: it has no approved pin; " + mcpReviewFS,
+	"connection_missing":             "MCP server fs could not be approved: its pin records no connection; " + mcpReviewFS,
+	"connection_changed":             "MCP server fs could not be approved: its connection changed; changed: argv and env; " + mcpReviewFS,
+	"connection_mismatch":            "MCP server fs could not be approved: its connection does not match its pin; " + mcpReviewFS,
+	"catalog_changed":                "MCP server fs could not be approved: its tool catalog changed; pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
+	"catalog_changed candidate only": "MCP server fs could not be approved: its tool catalog changed; candidate " + mcpDigestB + "; " + mcpReviewFS,
+	"digest_mismatch":                "MCP server fs could not be approved: its tool catalog does not match the -digest given; pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
+	"selection_missing":              "MCP server fs could not be approved: tools -mcp-tools selects are missing; missing: read and write; check -mcp-tools for fs",
+	"pin_unavailable":                "MCP server fs could not be approved: its pin could not be read; " + mcpPinStoreHint + ", then run golem mcp approve again",
+	"unavailable":                    "MCP server fs could not be approved: its server could not be reached; check fs's server, then run golem mcp approve again",
+	"invalid_catalog":                "MCP server fs could not be approved: its tool catalog is not valid; check fs's server, then run golem mcp approve again",
+	"incomplete_catalog":             "MCP server fs could not be approved: its tool catalog was incomplete; check fs's server, then run golem mcp approve again",
+	"invalid_config":                 "MCP server fs could not be approved: its server specification is not valid; check fs's -mcp-stdio or -mcp-http value",
+	"launch_invalid without rule":    "MCP server fs could not be approved: its command cannot be launched; check fs's -mcp-stdio command",
+	"redirect_refused":               "MCP server fs could not be approved: its server redirected golem elsewhere; check fs's server, then run golem mcp approve again",
+	"destination_refused":            "MCP server fs could not be approved: its server is not an allowed destination; check fs's server, then run golem mcp approve again",
+	"pin_durability":                 "MCP server fs could not be approved: its pin may not have been saved; its bytes may already be published, but their durability is unconfirmed; run golem mcp approve again",
+	"pin_conflict":                   "MCP server fs could not be approved: another golem changed its pin; run golem mcp approve again",
+	"pin_contention":                 "MCP server fs could not be approved: its pin was busy; run golem mcp approve again",
+	"canceled":                       "approval of MCP server fs was canceled; run golem mcp approve again with the same arguments",
+	"unknown reason":                 "MCP server fs could not be approved: new_reason; check fs's server, then run golem mcp approve again",
+	"hostile alias":                  "MCP server \"a b\\x1b[31m\" could not be approved: its server could not be reached; check \"a b\\x1b[31m\"'s server, then run golem mcp approve again",
+	"launch_invalid":                 "MCP server fs could not be approved: executable not found or not executable; set the server command to the absolute path of an executable program, then run golem mcp approve again",
+	"canceled deadline":              "approval of MCP server fs timed out; run golem mcp approve again with the same arguments",
 }
 
 const mcpReviewFS = "review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=fs, then golem mcp approve with the -digest and -connection it prints"
@@ -1043,15 +1104,29 @@ func TestMCPRefusalLines(t *testing.T) {
 	})
 	t.Run("one line per action", func(t *testing.T) {
 		for _, c := range corpus {
-			for action, retry := range map[string]string{"startup": "run golem again", "inspect": "run golem mcp inspect again", "approve": "run golem mcp approve again"} {
+			for action, lines := range map[string]map[string]string{"startup": mcpStartupLines, "inspect": mcpInspectLines, "approve": mcpApproveLines} {
 				line := strings.Join(mcpRefusalFacts(c.ae, action), "; ")
-				if want := strings.ReplaceAll(mcpStartupLines[c.name], "run golem again", retry); line != want {
+				if want, ok := lines[c.name]; !ok || line != want {
 					t.Errorf("%s %s:\n got %q\nwant %q", c.name, action, line, want)
 				}
 				if strings.ContainsAny(line, "\n\x1b") || strings.Contains(line, hostileMarker) {
 					t.Errorf("%s %s: the line is not one inert line: %q", c.name, action, line)
 				}
 			}
+		}
+	})
+
+	// A -mcp-env name can be any length: the one-line refusal caps it, the
+	// REPL entry keeps it whole (#917 I5).
+	t.Run("a long -mcp-env name is capped on one line", func(t *testing.T) {
+		long := strings.Repeat("N", 300)
+		ae := &mcpclient.AdmissionError{Alias: "fs", Reason: "env_unset", Names: []string{long}}
+		capped := `"` + strings.Repeat("N", 99) + `…"`
+		if got, want := strings.Join(mcpRefusalFacts(ae, "startup"), "; "), "MCP server fs was not attached: "+capped+" is not set; set "+capped+" for fs"; got != want {
+			t.Errorf("one line:\n got %q\nwant %q", got, want)
+		}
+		if got := entryDump(mcpRefusalProblem(ae)); !strings.Contains(got, "["+long+"] is not set") {
+			t.Errorf("the REPL entry lost the whole name: %q", got)
 		}
 	})
 
@@ -1064,7 +1139,13 @@ func TestMCPRefusalLines(t *testing.T) {
 	wantOneShot := func(t *testing.T, line string, extra ...string) {
 		t.Helper()
 		stderr, exit, err := mcpFatalRun(t, oneShot(extra...)...)
-		if strings.Count("\n"+stderr, "\n"+line+"\n") != 1 {
+		n := 0 // exact lines: two adjacent copies count as two
+		for _, l := range strings.Split(stderr, "\n") {
+			if l == line {
+				n++
+			}
+		}
+		if n != 1 {
 			t.Errorf("stderr lacks %q once:\n%s", line, stderr)
 		}
 		if !strings.HasSuffix(stderr, "\ngolem: MCP catalog admission failed\n") || exit != 1 || err.Error() != "golem: MCP catalog admission failed" {
@@ -1098,7 +1179,7 @@ func TestMCPRefusalLines(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantOneShot(t, "warning: mcp: MCP server fs was not attached: its tool catalog changed; Pinned "+mcpDigestA+"; candidate "+changed.CandidateDigest+"; 1 tool added; "+mcpReviewFS, "-mcp-http", "fs="+f.url)
+		wantOneShot(t, "warning: mcp: MCP server fs was not attached: its tool catalog changed; pinned "+mcpDigestA+"; candidate "+changed.CandidateDigest+"; 1 tool added; "+mcpReviewFS, "-mcp-http", "fs="+f.url)
 	})
 	t.Run("-p missing selection", func(t *testing.T) {
 		f := newTrustHTTPFixture(t)
@@ -1114,7 +1195,7 @@ func TestMCPRefusalLines(t *testing.T) {
 		if _, err := mcpclient.Approve(t.Context(), mcpClientImpl(), server, pins, approvalOf(inspection)); err != nil {
 			t.Fatal(err)
 		}
-		wantOneShot(t, "warning: mcp: MCP server sel was not attached: tools -mcp-tools selects are missing; Missing: write; check -mcp-tools for sel", "-mcp-http", "sel="+f.url, "-mcp-tools", "sel=read,write")
+		wantOneShot(t, "warning: mcp: MCP server sel was not attached: tools -mcp-tools selects are missing; missing: write; check -mcp-tools for sel", "-mcp-http", "sel="+f.url, "-mcp-tools", "sel=read,write")
 	})
 	t.Run("-p unset variable", func(t *testing.T) {
 		const unset = "GOLEM_917C_UNSET_PROBE_VAR"
@@ -1195,20 +1276,20 @@ func TestMCPRefusalLines(t *testing.T) {
 		}
 	}
 	t.Run("inspect", func(t *testing.T) {
-		err := trust(t, "inspect", "MCP server a was not attached: executable not found or not executable; set the server command to the absolute path of an executable program, then run golem mcp inspect again",
+		err := trust(t, "inspect", "MCP server a could not be inspected: executable not found or not executable; set the server command to the absolute path of an executable program, then run golem mcp inspect again",
 			`server "a": launch_invalid: mcpclient: executable not found or not executable`, "-mcp-stdio", "a="+filepath.Join(root, hostileMarker, "server"))
 		isRefusal(t, err, "launch_invalid")
-		err = trust(t, "inspect", "MCP server a was not attached: its server specification is not valid: endpoint must not carry userinfo; check a's -mcp-stdio or -mcp-http value",
+		err = trust(t, "inspect", "MCP server a could not be inspected: its server specification is not valid: endpoint must not carry userinfo; check a's -mcp-stdio or -mcp-http value",
 			`server "a": invalid_config: mcpclient: endpoint must not carry userinfo`, "-mcp-http", "a=http://u:"+hostileMarker+"@127.0.0.1:1")
 		isRefusal(t, err, "invalid_config")
-		err = trust(t, "inspect", "MCP server a was not attached: its server could not be reached; check a's server, then run golem mcp inspect again",
+		err = trust(t, "inspect", "MCP server a could not be inspected: its server could not be reached; check a's server, then run golem mcp inspect again",
 			`server "a": unavailable`, "-mcp-http", "a=http://127.0.0.1:1/"+hostileMarker)
 		isRefusal(t, err, "unavailable")
 	})
 	t.Run("approve", func(t *testing.T) {
 		f := newTrustHTTPFixture(t)
 		badHex := "hmac-sha256:" + strings.Repeat("0", 64)
-		err := trust(t, "approve", "MCP server a was not attached: its connection does not match its pin; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints",
+		err := trust(t, "approve", "MCP server a could not be approved: its connection does not match its pin; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints",
 			`server "a": connection_mismatch; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints`,
 			"-mcp-http", "a="+f.url, "-digest", mcpDigestA, "-connection", badHex)
 		isRefusal(t, err, "connection_mismatch")
@@ -1224,7 +1305,7 @@ func TestMCPRefusalLines(t *testing.T) {
 		}
 		conn := inspection.CandidateConnection.Fingerprint
 		review := "review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints"
-		err = trust(t, "approve", "MCP server a was not attached: its tool catalog does not match the approved digest; Candidate "+inspection.CandidateDigest+"; 2 tools added; "+review,
+		err = trust(t, "approve", "MCP server a could not be approved: its tool catalog does not match the -digest given; candidate "+inspection.CandidateDigest+"; 2 tools added; "+review,
 			`server "a": digest_mismatch; candidate `+inspection.CandidateDigest+"; added: mcp__a__"+hostileMarker+", mcp__a__read; "+review,
 			"-mcp-http", "a="+f.url, "-digest", mcpDigestB, "-connection", conn)
 		isRefusal(t, err, "digest_mismatch")
@@ -1262,7 +1343,7 @@ func TestMCPRefusalLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-		err = trust(t, "approve", "MCP server ro was not attached: its pin could not be read; "+mcpPinStoreHint+", then run golem mcp approve again",
+		err = trust(t, "approve", "MCP server ro could not be approved: its pin could not be read; "+mcpPinStoreHint+", then run golem mcp approve again",
 			`server "ro": pin_unavailable`, "-mcp-http", "ro="+f.url, "-digest", inspection.CandidateDigest, "-connection", inspection.CandidateConnection.Fingerprint)
 		isRefusal(t, err, "pin_unavailable")
 	})
