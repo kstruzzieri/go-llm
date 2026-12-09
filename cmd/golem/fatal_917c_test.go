@@ -743,14 +743,50 @@ func TestSetupRefusalFacts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}, func(string) string {
-				return "the signing key's folder is not a real folder only you can open; chmod 700 it and make sure you own it, then run golem again"
+				return "the signing key's folder could not be verified as a real folder only you can open; " +
+					"check that the signing-key folder is a real directory you own that only you can open, then run golem again"
+			}},
+			// A link to an owner-only folder: a chmod would change the
+			// target and leave golem refusing the link (#917 I2).
+			{"folder is a link", signing.ErrInsecureKeyDirectory, func(t *testing.T, key string) {
+				target := t.TempDir()
+				if err := os.Chmod(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(filepath.Dir(key)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Dir(key)); err != nil {
+					t.Fatal(err)
+				}
+			}, func(string) string {
+				return "the signing key's folder could not be verified as a real folder only you can open; " +
+					"check that the signing-key folder is a real directory you own that only you can open, then run golem again"
 			}},
 			{"not a regular file", signing.ErrKeyFileNotRegular, func(t *testing.T, key string) {
 				if err := os.MkdirAll(key, 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}, func(key string) string {
-				return "the signing key file " + dataPathField(key) + " is not a regular file"
+				return "the signing key file " + dataPathField(key) + " could not be verified as a regular file; check that it is a regular file you own, not a link, then run golem again"
+			}},
+			{"key file is a link", signing.ErrKeyFileNotRegular, func(t *testing.T, key string) {
+				dir := t.TempDir()
+				if err := os.Chmod(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				target := filepath.Join(dir, "key.pem")
+				if _, _, err := signing.LoadOrCreateEd25519(target); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(key), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, key); err != nil {
+					t.Fatal(err)
+				}
+			}, func(key string) string {
+				return "the signing key file " + dataPathField(key) + " could not be verified as a regular file; check that it is a regular file you own, not a link, then run golem again"
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

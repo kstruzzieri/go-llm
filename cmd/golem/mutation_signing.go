@@ -158,16 +158,21 @@ func (e mutationHistoryError) humanFacts() []string {
 // signingKeyFacts is a signing key that could not be loaded or created, by
 // signing's sentinels: the key file golem chose and its repair, or errno
 // words. Never the error's text, which names modes and paths it chose.
+// ErrInsecureKeyFile is reached only for a regular file golem opened, so its
+// chmod cannot follow a link; the folder and not-regular sentinels also cover
+// a link and a swap while golem opened it, so their repairs prescribe no
+// chmod, which would follow a link to whatever it names.
 func signingKeyFacts(keyPath string, err error) []string {
 	switch {
 	case errors.Is(err, signing.ErrInsecureKeyFile):
 		return []string{"the signing key file " + dataPathField(keyPath) + " has insecure permissions or ownership",
 			"chmod 600 it and make sure you own it, then run golem again"}
 	case errors.Is(err, signing.ErrInsecureKeyDirectory):
-		return []string{"the signing key's folder is not a real folder only you can open",
-			"chmod 700 it and make sure you own it, then run golem again"}
+		return []string{"the signing key's folder could not be verified as a real folder only you can open",
+			"check that the signing-key folder is a real directory you own that only you can open, then run golem again"}
 	case errors.Is(err, signing.ErrKeyFileNotRegular):
-		return []string{"the signing key file " + dataPathField(keyPath) + " is not a regular file"}
+		return []string{"the signing key file " + dataPathField(keyPath) + " could not be verified as a regular file",
+			"check that it is a regular file you own, not a link, then run golem again"}
 	case errors.Is(err, signing.ErrKeyFileDurability):
 		return []string{withErrno("golem could not confirm the signing key was saved durably", err)}
 	}
