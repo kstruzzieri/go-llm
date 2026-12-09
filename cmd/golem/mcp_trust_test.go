@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1372,4 +1374,131 @@ func TestMCPPromptWarningTypes(t *testing.T) {
 			t.Errorf("%s:\n got %q\nwant %q", tc.name, got, tc.want)
 		}
 	}
+}
+
+// TestMCPRefusalProducers runs reasons a real server or pin produces through
+// the one-line writers (#917 ledger 82): a redirect, a failing tools/list, a
+// pin from before connections were recorded and a pinned alias whose
+// connection changed. destination_refused has no producer here: the client
+// sends only to the admitted endpoint and refuses a redirect first, so the
+// corpus rows in TestMCPRefusalLines alone cover its words.
+func TestMCPRefusalProducers(t *testing.T) {
+	config, root := writeRunLifecycleConfig(t)
+	inspect := func(t *testing.T, line string, args ...string) {
+		t.Helper()
+		stderr, exit, err := mcpFatalRun(t, append([]string{"mcp", "inspect", "-root", root}, args...)...)
+		if want := "golem: " + line + "\n"; stderr != want || exit != 1 || !describeFailure(err).recognized() {
+			t.Errorf("exit %d, stderr\n%q\nwant\n%q", exit, stderr, want)
+		}
+		assertNoMarker(t, stderr)
+	}
+	warns := func(t *testing.T, line string, extra ...string) {
+		t.Helper()
+		args := append([]string{"-config", config, "-root", root, "-p", "hi", "-no-project-context", "-no-git-context", "-no-rag"}, extra...)
+		stderr, exit, err := mcpFatalRun(t, args...)
+		n := 0
+		for _, l := range strings.Split(stderr, "\n") {
+			if l == line {
+				n++
+			}
+		}
+		if n != 1 || exit != 1 || err == nil || err.Error() != "golem: MCP catalog admission failed" {
+			t.Errorf("exit %d, err %v, want %q once in stderr:\n%s", exit, err, line, stderr)
+		}
+		assertNoMarker(t, stderr)
+	}
+	approve := func(t *testing.T, alias, url string) string {
+		t.Helper()
+		pins, err := mcpclient.NewPinStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := mcpclient.HTTPServer(alias, url)
+		inspection, err := mcpclient.Inspect(t.Context(), mcpClientImpl(), server, pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mcpclient.Approve(t.Context(), mcpClientImpl(), server, pins, mcpclient.ApprovalDigests{Catalog: inspection.CandidateDigest, Connection: inspection.CandidateConnection.Fingerprint}); err != nil {
+			t.Fatal(err)
+		}
+		return inspection.PinPath
+	}
+	t.Run("redirect_refused", func(t *testing.T) {
+		target := newTrustHTTPFixture(t)
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.url+"/"+hostileMarker, http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(origin.Close)
+		inspect(t, "MCP server rd could not be inspected: its server redirected golem elsewhere; check rd's server, then run golem mcp inspect again",
+			"-mcp-http", "rd="+origin.URL)
+		if target.requests.Load() != 0 {
+			t.Error("the redirect was followed")
+		}
+	})
+	t.Run("incomplete_catalog", func(t *testing.T) {
+		f := newTrustHTTPFixture(t)
+		handler := gomcp.NewStreamableHTTPHandler(func(*http.Request) *gomcp.Server { return f.server }, nil)
+		failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				body, _ := io.ReadAll(r.Body)
+				var call struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				if json.Unmarshal(body, &call) == nil && call.Method == "tools/list" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":%q}}`, call.ID, hostileText)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		t.Cleanup(failing.Close)
+		inspect(t, "MCP server ic could not be inspected: its tool catalog was incomplete; check ic's server, then run golem mcp inspect again",
+			"-mcp-http", "ic="+failing.URL)
+	})
+	t.Run("connection_missing", func(t *testing.T) {
+		f := newTrustHTTPFixture(t)
+		pinPath := approve(t, "cm", f.url)
+		raw, err := os.ReadFile(pinPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A version-1 record: the catalog with no connection, as pins were
+		// written before connections were recorded.
+		var v2 struct {
+			Workspace string          `json:"workspace"`
+			Alias     string          `json:"alias"`
+			Digest    string          `json:"digest"`
+			Tools     json.RawMessage `json:"tools"`
+		}
+		if err := json.Unmarshal(raw, &v2); err != nil {
+			t.Fatal(err)
+		}
+		v1, err := json.Marshal(struct {
+			Version   int             `json:"version"`
+			Workspace string          `json:"workspace"`
+			Alias     string          `json:"alias"`
+			Digest    string          `json:"digest"`
+			Tools     json.RawMessage `json:"tools"`
+		}{1, v2.Workspace, v2.Alias, v2.Digest, v2.Tools})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pinPath, v1, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		warns(t, "warning: mcp: MCP server cm was not attached: its pin records no connection; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=cm, then golem mcp approve with the -digest and -connection it prints",
+			"-mcp-http", "cm="+f.url)
+	})
+	t.Run("connection_changed", func(t *testing.T) {
+		first, second := newTrustHTTPFixture(t), newTrustHTTPFixture(t)
+		approve(t, "cc", first.url)
+		warns(t, "warning: mcp: MCP server cc was not attached: its connection changed; changed: origin; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=cc, then golem mcp approve with the -digest and -connection it prints",
+			"-mcp-http", "cc="+second.url)
+		if second.requests.Load() != 0 {
+			t.Error("a changed connection was dialed")
+		}
+	})
 }
