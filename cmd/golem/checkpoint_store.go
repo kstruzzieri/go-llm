@@ -144,7 +144,9 @@ func openCheckpointStoreAt(ctx context.Context, path, root string) (*checkpointS
 	lease, err := acquireFlockLease(path + ".lock")
 	if err != nil {
 		if errors.Is(err, errIndexWriterLeaseHeld) {
-			return nil, fmt.Errorf("%w (lock %s)", errCheckpointLeaseHeld, path+".lock")
+			// The line names golem's own lock file (#917).
+			return nil, newIndexRefusal([]string{"another golem process holds this workspace's checkpoint store (lock " + dataPathField(path+".lock") + ")"},
+				"%w (lock %s)", errCheckpointLeaseHeld, path+".lock")
 		}
 		return nil, err
 	}

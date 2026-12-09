@@ -978,9 +978,15 @@ func TestCheckpointOpenKeepsInnerLines(t *testing.T) {
 		if !errors.Is(err, errCheckpointLeaseHeld) {
 			t.Fatalf("err = %v", err)
 		}
-		want := "golem: checkpoint store: golem: another golem process holds this workspace's checkpoint store (lock " + s.dbPath + ".lock)"
-		if got := lineC2(t, wrap(err)); got != want+"\n" || describeFailure(wrap(err)).recognized() {
-			t.Errorf("line = %q, want today's %q", got, want+"\n")
+		if want := "golem: another golem process holds this workspace's checkpoint store (lock " + s.dbPath + ".lock)"; err.Error() != want {
+			t.Errorf("Error() = %q, want %q", err.Error(), want)
+		}
+		if errors.Unwrap(err) != errCheckpointLeaseHeld {
+			t.Errorf("err unwraps to %v, want the lease sentinel", errors.Unwrap(err))
+		}
+		want := "golem: another golem process holds this workspace's checkpoint store (lock " + displayField(s.dbPath+".lock") + ")\n"
+		if got := lineC2(t, wrap(err)); got != want || !describeFailure(wrap(err)).recognized() {
+			t.Errorf("line = %q, want %q", got, want)
 		}
 	})
 	t.Run("schema too new", func(t *testing.T) {
