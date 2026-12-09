@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1542,6 +1543,7 @@ func TestGoalRefusals(t *testing.T) {
 		}
 	}
 	t.Run("B1 interrupted", func(t *testing.T) {
+		goalAuthorLock(t)
 		root := t.TempDir()
 		interrupts := make(chan struct{}, 1)
 		err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, interrupts, newTestSession(t, &scriptCaller{}, root),
@@ -1563,7 +1565,7 @@ func TestGoalRefusals(t *testing.T) {
 			t.Errorf("Error() = %q", err)
 		}
 	})
-	guard := func(t *testing.T, body string, dir bool) (error, string) {
+	guard := func(t *testing.T, body string, dir bool) (string, error) {
 		root := filepath.Join(t.TempDir(), hostileMarker)
 		path := filepath.Join(root, ".agent", "plan.lock.json")
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -1576,17 +1578,17 @@ func TestGoalRefusals(t *testing.T) {
 		} else if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return guardExistingPlan(root), path
+		return path, guardExistingPlan(root)
 	}
 	t.Run("B4 unreadable", func(t *testing.T) {
-		err, path := guard(t, "", true)
+		path, err := guard(t, "", true)
 		check(t, err, "golem: refusing to plan: golem could not read .agent/plan.lock.json (is a directory)\n", "", syscall.EISDIR)
 		if !strings.HasPrefix(err.Error(), "refusing to plan: cannot read existing "+path+": ") {
 			t.Errorf("Error() = %q", err)
 		}
 	})
 	t.Run("B5 not JSON", func(t *testing.T) {
-		err, path := guard(t, `{"objective":"`+hostileMarker, false)
+		path, err := guard(t, `{"objective":"`+hostileMarker, false)
 		check(t, err, "golem: refusing to plan: .agent/plan.lock.json is not valid plan JSON; resolve it via agentflow before planning\n", "")
 		if !strings.HasPrefix(err.Error(), "refusing to plan: "+path+" exists but is not valid plan JSON: ") ||
 			!strings.HasSuffix(err.Error(), "; resolve it via agentflow before planning") {
@@ -1604,11 +1606,12 @@ func TestGoalRefusals(t *testing.T) {
 			"resolve it via agentflow before planning", "holds an unlocked draft; resolve it via agentflow before planning"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err, path := guard(t, tc.body, false)
+			path, err := guard(t, tc.body, false)
 			check(t, err, "golem: refusing to plan: .agent/plan.lock.json "+tc.fact+"; "+tc.repair+"\n", "refusing to plan: "+path+" "+tc.text)
 		})
 	}
 	t.Run("B9 planner workspace", func(t *testing.T) {
+		goalAuthorLock(t)
 		err := authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{}, fixedApprover(true), func(root string) (string, flags) {
 			return filepath.Join(root, hostileMarker, "missing"), flags{goal: "x", goalSet: true}
 		})
@@ -1651,12 +1654,14 @@ func TestGoalRefusals(t *testing.T) {
 		check(t, err, "golem: plan approval denied; plan was not locked; the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json\n", "", errPlannerApprovalDenied)
 	})
 	t.Run("B14 rejected", func(t *testing.T) {
+		goalAuthorLock(t)
 		verr := &agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{{Code: "validation_error", Message: hostileMarker}}}
 		err := authorErr917c(t, &scriptCaller{responses: append(submit(t), submit(t)...)}, &stubLocker{lockErrs: []error{verr, verr}}, fixedApprover(true), nil)
 		check(t, err, "golem: planner could not produce a lockable plan within the submission budget\n",
 			"planner could not produce a lockable plan within the submission budget", errPlannerRejected)
 	})
 	t.Run("B16 no submission", func(t *testing.T) {
+		goalAuthorLock(t)
 		err := authorErr917c(t, &scriptCaller{responses: []agent.ModelResult{answerStep("no plan today")}}, &stubLocker{}, nil, nil)
 		check(t, err, "golem: the planner did not submit a plan\n", "the planner did not submit a plan", errPlannerNoSubmission)
 		if errors.Unwrap(err) != nil {
@@ -1664,6 +1669,7 @@ func TestGoalRefusals(t *testing.T) {
 		}
 	})
 	t.Run("B16 no submission at a cap", func(t *testing.T) {
+		goalAuthorLock(t)
 		root := t.TempDir()
 		if err := os.WriteFile(filepath.Join(root, "seed.txt"), []byte("seed\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -1717,13 +1723,34 @@ func (r goalLockRunner) Run(ctx context.Context, args []string, stdin []byte) ([
 	return []byte("{}"), nil, 0, nil
 }
 
+// goalAuthorLock skips a -goal test on a platform without the author lock,
+// after checking that the -goal flow refuses there with
+// errAgentflowAuthoringUnsupported (#917 I12).
+func goalAuthorLock(t *testing.T) {
+	t.Helper()
+	release, err := acquireAuthorLock(context.Background(), t.TempDir())
+	if err == nil {
+		release()
+		return
+	}
+	if !errors.Is(err, errAgentflowAuthoringUnsupported) {
+		t.Fatalf("acquireAuthorLock: %v", err)
+	}
+	if err := authorErr917c(t, &scriptCaller{}, &stubLocker{}, nil, nil); err != errAgentflowAuthoringUnsupported {
+		t.Fatalf("-goal without the author lock = %v, want errAgentflowAuthoringUnsupported", err)
+	}
+	t.Skip("the -goal author lock exists only on Unix")
+}
+
 // TestGoalTerminalErrors pins -goal's terminal lock failures (#917 I3-B11..B13,
-// R16): each names the step and one safe cause; a Ctrl-C before lock-plan
-// succeeded is still an interrupt with nothing locked, and one after it says
-// the plan is locked and how to see it. Error() and the chain are unchanged.
+// R16, I1, I7): each names the step and one safe cause. A Ctrl-C is an
+// interrupt wherever the lock got, with errPlannerInterrupted's Error() and
+// chain as before #917; only its line says what golem knows about the lock.
+// Error() and the chain of every other failure are unchanged.
 func TestGoalTerminalErrors(t *testing.T) {
-	const statusRepair = "; run golem -agentflow-status to see the locked run\n"
-	run := func(t *testing.T, root string, runner goalLockRunner, approver agent.Approver) (error, *scriptCaller) {
+	goalAuthorLock(t)
+	const statusRepair = "; run golem -agentflow-status from this workspace or with the same -root to see the locked run\n"
+	run := func(t *testing.T, root string, runner goalLockRunner, approver agent.Approver) (*scriptCaller, error) {
 		t.Helper()
 		caller := &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t))}}
 		interrupts := make(chan struct{}, 1)
@@ -1736,7 +1763,7 @@ func TestGoalTerminalErrors(t *testing.T) {
 		if err == nil {
 			t.Fatal("no error")
 		}
-		return err, caller
+		return caller, err
 	}
 	commandError := func(t *testing.T, err error, cmd string, exit int) *agentflow.CommandError {
 		t.Helper()
@@ -1745,6 +1772,23 @@ func TestGoalTerminalErrors(t *testing.T) {
 			t.Fatalf("errors.As(*CommandError) = %+v, want %s exit %d", ce, cmd, exit)
 		}
 		return ce
+	}
+	// interrupted checks an interrupt's error against the base's: the bare
+	// sentinel's text and identity, no lock failure and no cancellation below.
+	interrupted := func(t *testing.T, err error) {
+		t.Helper()
+		if err.Error() != "planning interrupted before a plan was locked" || !errors.Is(err, errPlannerInterrupted) {
+			t.Fatalf("err = %q, want errPlannerInterrupted", err)
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Errorf("errors.Is(err, context.Canceled) = true")
+		}
+		if te := (*terminalError)(nil); errors.As(err, &te) {
+			t.Errorf("errors.As(*terminalError) = true")
+		}
+		if ce := (*agentflow.CommandError)(nil); errors.As(err, &ce) {
+			t.Errorf("errors.As(*CommandError) = true")
+		}
 	}
 	line := func(t *testing.T, err error, want string) {
 		t.Helper()
@@ -1758,7 +1802,7 @@ func TestGoalTerminalErrors(t *testing.T) {
 		}
 	}
 	t.Run("init exits 2", func(t *testing.T) {
-		err, _ := run(t, t.TempDir(), goalLockRunner{replies: map[string]goalProbeReply{"init": {exit: 2}}}, nil)
+		_, err := run(t, t.TempDir(), goalLockRunner{replies: map[string]goalProbeReply{"init": {exit: 2}}}, nil)
 		ce := commandError(t, err, "init", 2)
 		if err.Error() != "agentflow init: "+ce.Error() || !strings.Contains(err.Error(), hostileMarker) {
 			t.Errorf("Error() = %q", err)
@@ -1766,32 +1810,30 @@ func TestGoalTerminalErrors(t *testing.T) {
 		if te := (*terminalError)(nil); !errors.As(err, &te) {
 			t.Errorf("errors.As(*terminalError) = false")
 		}
-		line(t, err, "golem: agentflow init failed after approval; no plan was locked: agentflow init exited 2\n")
+		line(t, err, "golem: agentflow init exited 2 after approval; no plan was locked\n")
 	})
 	t.Run("Ctrl-C during init", func(t *testing.T) {
-		err, _ := run(t, t.TempDir(), goalLockRunner{interrupt: "init"}, nil)
-		if !errors.Is(err, errPlannerInterrupted) {
-			t.Fatalf("err = %v, want errPlannerInterrupted", err)
+		_, err := run(t, t.TempDir(), goalLockRunner{interrupt: "init"}, nil)
+		interrupted(t, err)
+		if err != errPlannerInterrupted {
+			t.Errorf("err = %#v, want the bare sentinel", err)
 		}
 		line(t, err, "golem: planning interrupted before a plan was locked\n")
 	})
+	t.Run("Ctrl-C during lock-plan", func(t *testing.T) {
+		_, err := run(t, t.TempDir(), goalLockRunner{interrupt: "lock-plan"}, nil)
+		interrupted(t, err)
+		line(t, err, "golem: planning was interrupted while AgentFlow was locking the plan, so golem cannot tell whether it was locked; "+
+			"run golem -agentflow-status from this workspace or with the same -root to check\n")
+	})
 	t.Run("Ctrl-C during workflow-contract", func(t *testing.T) {
-		err, _ := run(t, t.TempDir(), goalLockRunner{interrupt: "workflow-contract"}, nil)
-		if errors.Is(err, errPlannerInterrupted) {
-			t.Fatalf("a Ctrl-C after the lock reads as before it: %v", err)
-		}
-		commandError(t, err, "workflow-contract", -1)
-		if err.Error() != "materialize Agentflow workflow contract after plan lock: agentflow workflow-contract: exit -1" {
-			t.Errorf("Error() = %q", err)
-		}
-		if te := (*terminalError)(nil); !errors.As(err, &te) {
-			t.Errorf("errors.As(*terminalError) = false")
-		}
-		line(t, err, "golem: the plan was locked, but golem could not materialize the workflow contract: interrupted"+statusRepair)
+		_, err := run(t, t.TempDir(), goalLockRunner{interrupt: "workflow-contract"}, nil)
+		interrupted(t, err)
+		line(t, err, "golem: planning was interrupted after the plan was locked"+statusRepair)
 	})
 	t.Run("lock-plan terminal", func(t *testing.T) {
 		reply := goalProbeReply{exit: 1, stdout: `{"errors":[{"code":"invalid_arguments","message":"` + hostileMarker + `"}]}`}
-		err, _ := run(t, t.TempDir(), goalLockRunner{replies: map[string]goalProbeReply{"lock-plan": reply}}, nil)
+		_, err := run(t, t.TempDir(), goalLockRunner{replies: map[string]goalProbeReply{"lock-plan": reply}}, nil)
 		ce := commandError(t, err, "lock-plan", 1)
 		if err.Error() != ce.Error() || !strings.Contains(err.Error(), hostileMarker) {
 			t.Errorf("Error() = %q", err)
@@ -1803,7 +1845,7 @@ func TestGoalTerminalErrors(t *testing.T) {
 	})
 	t.Run("lock-plan repairable", func(t *testing.T) {
 		reply := goalProbeReply{exit: 1, stdout: `{"errors":[{"code":"validation_error","message":"steps[0].files must be non-empty"}]}`}
-		err, caller := run(t, t.TempDir(), goalLockRunner{replies: map[string]goalProbeReply{"lock-plan": reply}}, nil)
+		caller, err := run(t, t.TempDir(), goalLockRunner{replies: map[string]goalProbeReply{"lock-plan": reply}}, nil)
 		if te := (*terminalError)(nil); errors.As(err, &te) || !errors.Is(err, errPlannerNoSubmission) {
 			t.Fatalf("err = %v, want the planner to have been asked to repair", err)
 		}
@@ -1823,7 +1865,7 @@ func TestGoalTerminalErrors(t *testing.T) {
 		}
 		missing := filepath.Join(t.TempDir(), hostileMarker, "missing")
 		t.Setenv("TMPDIR", os.Getenv("TMPDIR"))
-		err, _ := run(t, t.TempDir(), goalLockRunner{}, approvingHook(func() { _ = os.Setenv("TMPDIR", missing) }))
+		_, err := run(t, t.TempDir(), goalLockRunner{}, approvingHook(func() { _ = os.Setenv("TMPDIR", missing) }))
 		if !strings.HasPrefix(err.Error(), "create staged plan: open "+missing) || !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("Error() = %q", err)
 		}
@@ -1846,12 +1888,73 @@ func TestGoalTerminalErrors(t *testing.T) {
 				}
 			}
 		}
-		err, _ := run(t, root, goalLockRunner{hook: hook}, nil)
+		_, err := run(t, root, goalLockRunner{hook: hook}, nil)
 		if !strings.HasPrefix(err.Error(), "save approved Agentflow task brief after plan lock: ") || !errors.Is(err, fs.ErrPermission) {
 			t.Fatalf("Error() = %q", err)
 		}
 		line(t, err, "golem: the plan was locked, but golem could not save the approved task brief: permission denied"+statusRepair)
 	})
+}
+
+// TestGoalInterruptKeepsBaseResult pins Invoke's model-facing result for an
+// interrupt at each lock stage against the base (#917 I1): an empty
+// ToolResult and context.Canceled, with no terminal error recorded. Only the
+// stage is kept, for the run's human line.
+func TestGoalInterruptKeepsBaseResult(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		client *stubLocker
+		stage  lockStage
+	}{
+		{"init", &stubLocker{initErr: context.Canceled}, lockNotAttempted},
+		{"lock-plan", &stubLocker{lockStarted: make(chan struct{})}, lockInFlight},
+		{"workflow-contract", &stubLocker{materializeErr: context.Canceled}, lockConfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			canceled := false
+			as := &authorSession{client: tc.client, root: t.TempDir(), cancel: func() { canceled = true }}
+			tool := newSubmitPlanTool(as)
+			if _, err := tool.Plan(context.Background(), validIRJSON(t)); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			res, err := tool.Invoke(ctx, validIRJSON(t))
+			if !reflect.DeepEqual(res, agent.ToolResult{}) || err != context.Canceled {
+				t.Fatalf("Invoke = %+v, %v; want an empty result and context.Canceled", res, err)
+			}
+			if !canceled || as.terminalErr != nil || as.lockStage != tc.stage {
+				t.Errorf("canceled=%v terminalErr=%v stage=%d, want true, nil, %d", canceled, as.terminalErr, as.lockStage, tc.stage)
+			}
+		})
+	}
+}
+
+// TestInitFailureWords pins the init line's three forms (#917 ledger 72):
+// AgentFlow's exit rides on the command, another safe cause follows it, and
+// with none the line says only that init failed; each says nothing was locked.
+func TestInitFailureWords(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+		line  string
+	}{
+		{"exit", &agentflow.CommandError{Cmd: "init", Exit: 3, Stderr: hostileText}, "golem: agentflow init exited 3 after approval; no plan was locked\n"},
+		{"errno", &os.PathError{Op: "fork/exec", Path: hostileMarker, Err: syscall.ENOENT},
+			"golem: agentflow init failed after approval: no such file or directory; no plan was locked\n"},
+		{"none", errors.New(hostileText), "golem: agentflow init failed after approval; no plan was locked\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := &terminalError{err: fmt.Errorf("agentflow init: %w", tc.cause), step: initFailedText}
+			err := newIndexRefusal(lockFailureFacts(term), "%w", term)
+			if got := lineC2(t, err); got != tc.line {
+				t.Errorf("line = %q\nwant   %q", got, tc.line)
+			}
+			if err.Error() != "agentflow init: "+tc.cause.Error() {
+				t.Errorf("Error() = %q", err)
+			}
+		})
+	}
 }
 
 // c3StatusErr is a model server's failure: an HTTP status and a body the
@@ -1866,6 +1969,7 @@ func (c3StatusErr) HTTPStatusCode() int { return 500 }
 // already vouches for inside it survives, and consent keeps its own line
 // (#917 I3-B15).
 func TestGoalRunErrorLead(t *testing.T) {
+	goalAuthorLock(t)
 	runErr := func(t *testing.T, cause error) error {
 		t.Helper()
 		err := authorErr917c(t, errCaller{err: cause}, &stubLocker{}, nil, nil)
@@ -1899,8 +2003,8 @@ func TestGoalRunErrorLead(t *testing.T) {
 	}
 	t.Run("Error() unchanged", func(t *testing.T) {
 		err := runErr(t, c3StatusErr{})
-		if !strings.Contains(err.Error(), hostileMarker) {
-			t.Errorf("Error() = %q lost the run error's text", err)
+		if want := "chat: 500: " + hostileText; err.Error() != want {
+			t.Errorf("Error() = %q\nwant      %q", err, want)
 		}
 	})
 }
