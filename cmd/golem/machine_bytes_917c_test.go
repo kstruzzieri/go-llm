@@ -414,8 +414,7 @@ func authorErr917c(t *testing.T, caller agent.ModelCaller, client afLocker, appr
 //
 //	I2-03  -sandbox-developer-dir: outcome depends on the host's selected Xcode
 //	I2-05  -strict-approval network-denied variant: the first validation fails first
-//	I2-19  checkpoint recovery: needs a journal state golem never leaves in a temp dir
-//	I2-21  -scratch: TMPDIR inside the workspace does not refuse (only a missing TMPDIR does, pinned)
+//	I2-21  -scratch: neither TMPDIR inside the workspace nor a missing TMPDIR refuses at startup (exit 0)
 //	I3-A4  segment flag missing: the editor never produces it with a fake terminal
 //	I3-B2  authoring unsupported: exists only on non-unix builds
 //	I3-C1  resolve plan/brief/handoff: filepath.Abs fails only when Getwd fails
@@ -473,6 +472,9 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err := openCheckpointStore(ctx, testGetenv(file), t.TempDir())
+			if err == nil {
+				t.Fatal("the producer returned no error")
+			}
 			return fmt.Errorf("golem: checkpoint store: %w", err)
 		}},
 		{"I2-17 signing key permissions", func(t *testing.T) error {
@@ -514,12 +516,19 @@ func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = s.Close()
-			return fmt.Errorf("golem: checkpoint recovery: %w", j.recoverStartup(ctx, func(string) {}))
+			err = j.recoverStartup(ctx, func(string) {})
+			if err == nil {
+				t.Fatal("the producer returned no error")
+			}
+			return fmt.Errorf("golem: checkpoint recovery: %w", err)
 		}},
 		{"I2-20 checkpoint state", func(t *testing.T) error {
 			_, _, s := signingFixture(t)
 			_ = s.Close()
 			_, err := s.countState(ctx, checkpointUndoing)
+			if err == nil {
+				t.Fatal("the producer returned no error")
+			}
 			return fmt.Errorf("golem: checkpoint state: %w", err)
 		}},
 
