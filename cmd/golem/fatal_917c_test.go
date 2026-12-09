@@ -1371,7 +1371,10 @@ func TestDeferredCloseIsLifecycle(t *testing.T) {
 // file (its path when -consultants-config typed it), the entry and the rule
 // consult names, or errno words, then the repair; never a value from it.
 func TestConsultantsConfigLine(t *testing.T) {
-	const repair = "; fix consultants.json, or remove it to turn /consult off"
+	const (
+		repair         = "; fix consultants.json, or remove it to turn /consult off"
+		explicitRepair = "; fix it, or pass -consultants-config a valid version-1 file with an empty consultants list to turn /consult off"
+	)
 	invalid := `{"version":1,"consultants":[{"name":"c","adapter":"` + hostileMarker + `"}]}`
 	t.Run("relative", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -1380,7 +1383,7 @@ func TestConsultantsConfigLine(t *testing.T) {
 		}{{nil, 1}, {[]string{"-p", "hi"}, 2}} {
 			tmp := t.TempDir()
 			got := runC2(t, nil, append(append(liveArgs917c(t, tmp), "-consultants-config", "rel.json"), tc.args...)...)
-			wantC2(t, got, `golem: consultants.json "rel.json": config path must be absolute`+repair, tc.exit)
+			wantC2(t, got, `golem: consultants.json "rel.json": config path must be absolute`+explicitRepair, tc.exit)
 			if got.err == nil || got.err.Error() != "consult: config path must be absolute" {
 				t.Errorf("Error() = %v", got.err)
 			}
@@ -1389,7 +1392,7 @@ func TestConsultantsConfigLine(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		tmp := t.TempDir()
 		got := runC2(t, nil, append(liveArgs917c(t, tmp), "-consultants-config", "/nonexistent-917c/consultants.json")...)
-		wantC2(t, got, `golem: consultants.json "/nonexistent-917c/consultants.json" could not be read (no such file or directory)`+repair, 1)
+		wantC2(t, got, `golem: consultants.json "/nonexistent-917c/consultants.json" could not be read (no such file or directory)`+explicitRepair, 1)
 	})
 	t.Run("invalid entry", func(t *testing.T) {
 		tmp := t.TempDir()
@@ -1398,7 +1401,7 @@ func TestConsultantsConfigLine(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := runC2(t, nil, append(liveArgs917c(t, tmp), "-consultants-config", p)...)
-		wantC2(t, got, "golem: consultants.json "+cappedQuotedField(p)+" entry 1: unsupported adapter (want claude or codex)"+repair, 1)
+		wantC2(t, got, "golem: consultants.json "+cappedQuotedField(p)+" entry 1: unsupported adapter (want claude or codex)"+explicitRepair, 1)
 		if got.err == nil || got.err.Error() != `consult: consultant 0: unsupported adapter "`+hostileMarker+`"` {
 			t.Errorf("Error() = %v", got.err)
 		}

@@ -42,11 +42,14 @@ func loadConsultants(explicit string) (map[string]consult.Consultant, error) {
 // words: the file (its path when -consultants-config typed it), the entry
 // and the rule consult.ConfigError names, else errno words, then the repair.
 // Never the error's text, which quotes the file's values. Error() and the
-// chain are err's.
+// chain are err's. Only a missing default file turns /consult off: an
+// explicit file must load, so its repair is to fix it or give a valid empty
+// one (#917 I6).
 func consultConfigRefusal(explicit string, err error) error {
-	name := "consultants.json"
+	name, repair := "consultants.json", "fix consultants.json, or remove it to turn /consult off"
 	if explicit != "" {
 		name += " " + cappedQuotedField(explicit)
+		repair = "fix it, or pass -consultants-config a valid version-1 file with an empty consultants list to turn /consult off"
 	}
 	fact := name + " could not be read"
 	if ce := (*consult.ConfigError)(nil); errors.As(err, &ce) {
@@ -55,7 +58,7 @@ func consultConfigRefusal(explicit string, err error) error {
 			fact = name + " entry " + strconv.Itoa(ce.Consultant+1) + ": " + ce.Rule
 		}
 	}
-	return newIndexRefusal([]string{withErrno(fact, err), "fix consultants.json, or remove it to turn /consult off"}, "%w", err)
+	return newIndexRefusal([]string{withErrno(fact, err), repair}, "%w", err)
 }
 
 // consultFailureLine is the one operator line for an InspectAdvisory failure.
