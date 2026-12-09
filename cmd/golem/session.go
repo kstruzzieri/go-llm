@@ -136,19 +136,23 @@ func dataPathField(p string) string { return screenedField(p) }
 // dataPathFact is dataPathField for a failure fact, bounded (#917 I5): a path
 // whose screened form passes the field cap prints as "…" and its last
 // element, the name golem chose, never as a path cut partway, which could
-// name another file. The last element is taken from the screened whole path
-// and printed only when it is a plain copy of the original's: a redaction
-// can run across a separator, and the element screened alone would lose the
-// key that marked it (#917 NB1). Otherwise, or when even that is too long,
-// it prints as a fixed description.
+// name another file. The last element prints only when both screens leave
+// it untouched: the whole path's, since a redaction can run across a
+// separator and the element alone would lose the key that marked it (#917
+// NB1), and the element's own, since a scan of the whole path can step past
+// a label the element carries (a rejected "Bearer" body that runs over a
+// separator). Otherwise, or when even that is too long, it prints as a fixed
+// description. filepath.Base takes the last element of both, so a trailing
+// separator does not hide it.
 func dataPathFact(p string) string {
 	whole := dataPathField(p)
 	if utf8.RuneCountInString(whole) <= fieldCapRunes {
 		return whole
 	}
-	sep := string(filepath.Separator)
-	last := whole[strings.LastIndex(whole, sep)+1:]
-	if tail := fieldEllipsis + sep + last; last == displayField(filepath.Base(p)) && utf8.RuneCountInString(tail) <= fieldCapRunes {
+	base := filepath.Base(p)
+	shown := displayField(base)
+	last := filepath.Base(whole)
+	if tail := fieldEllipsis + string(filepath.Separator) + last; last == shown && screenedField(base) == shown && utf8.RuneCountInString(tail) <= fieldCapRunes {
 		return tail
 	}
 	return "(a path too long to show)"

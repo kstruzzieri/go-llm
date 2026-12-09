@@ -1133,6 +1133,8 @@ func TestDataPathFactBounded(t *testing.T) {
 		{"long folder with a secret", "/" + secret + "/" + strings.Repeat("d", 120) + "/telemetry.jsonl", "…/telemetry.jsonl"},
 		{"secret in a short path", "/home/" + secret + "/golem/traces", "/home/[REDACTED_SECRET]/golem/traces"},
 		{"long file name", "/tmp/" + strings.Repeat("f", 120), "(a path too long to show)"},
+		// filepath.Base of both forms: a trailing separator keeps the name.
+		{"trailing separator", "/" + strings.Repeat("d", 120) + "/cache/", "…/cache"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := dataPathFact(filepath.FromSlash(tc.path)); got != filepath.FromSlash(tc.want) {
@@ -1159,6 +1161,29 @@ func TestDataPathFactBounded(t *testing.T) {
 		if strings.Contains(dataPathFact(filepath.FromSlash(split)), part) {
 			t.Errorf("the fact holds part of the value: %q", part)
 		}
+	}
+	// A bearer token the whole-path scan steps past (#917 round 3): the
+	// earlier, rejected "Bearer" body runs over the separator and the next
+	// element's "Bearer" label, so only the element's own screen finds the
+	// token. Its body may cross a "/", so this is POSIX-only.
+	if filepath.Separator != '/' {
+		return
+	}
+	low, err := secrettest.Generate("bearer", map[string]string{"len": "8", "entropy": "low", "seed": "917-r3-low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	high, err := secrettest.Generate("bearer", map[string]string{"len": "32", "entropy": "high", "seed": "917-r3-high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimPrefix(high, "Bearer ")
+	bearer := "/" + strings.Repeat("d", 110) + "/" + low + "/" + high
+	if !strings.Contains(dataPathField(bearer), token) || screenedField(high) == displayField(high) {
+		t.Fatalf("fixture %q: want a token the whole-path screen misses and the element's own screen finds", bearer)
+	}
+	if got := dataPathFact(bearer); got != "(a path too long to show)" || strings.Contains(got, token) {
+		t.Errorf("dataPathFact over a stepped-past bearer token = %q, want the fixed description", got)
 	}
 }
 
