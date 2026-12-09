@@ -246,7 +246,12 @@ func (c *parallelCoordinator) promoteWorkers(ctx context.Context) (*parallelProm
 		err = ws.CheckHarnessPromotion(ctx, paths)
 	}
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("refuse parallel promotion: %w", err), promotion.close())
+		// The refusal names no path: a covered file's name and an import's
+		// target are repository text (#917 decision b).
+		return nil, errors.Join(newIndexRefusal([]string{
+			"golem refused to promote the parallel workers' changes: a changed file is, or is referenced by, an agent instruction or harness file, or could not be verified",
+			"the worker worktrees were preserved",
+		}, "refuse parallel promotion: %w", err), promotion.close())
 	}
 	for i, change := range changes {
 		if err := promotion.apply(change, snapshots[i]); err != nil {

@@ -28,6 +28,7 @@ const (
 	destinationNotAdmittedText = "a model server destination was not admitted"
 	typeaheadDiscardText       = "typed-ahead input could not be discarded and may reach the shell"
 	lineSourceCloseText        = "the terminal may not have been restored"
+	historyCloseText           = "the goal history could not be saved"
 	modelRestoreText           = "the recipe's model could not be restored"
 	parallelLockReleaseText    = "cleanup of the parallel workspace lock failed"
 	promotionRollbackText      = "golem could not roll back the promoted source, so the workspace may be partly changed"
@@ -243,19 +244,24 @@ func admissionFacts(err error) []string {
 }
 
 // lifecycleFacts are the sentences of the failures joined beside a main one,
-// wherever they sit: a typed-ahead discard (run's last step), a line-source
-// close (withLineSource), a recipe model restore (runOnceWithRecipeHint), a
-// parallel workspace lock release (runCohort), a promotion rollback
-// (parallelRollbackError) and a checkpoint store's close (run's deferred
-// closes). A bare errModelRestoreFailed counts as a restore failure too.
-// isLifecycle lists the same types.
+// wherever they sit: a typed-ahead discard (run's last step), a terminal left
+// in raw mode (a failed restore, or a line-source close golem has no other
+// words for), the goal history's close (editorSource.Close), a recipe model
+// restore (runOnceWithRecipeHint), a parallel workspace lock release
+// (runCohort), a promotion rollback (parallelRollbackError) and a checkpoint
+// store's close (run's deferred closes). A bare errModelRestoreFailed counts
+// as a restore failure too. isLifecycle lists the same types.
 func lifecycleFacts(err error) []string {
 	var facts []string
 	if discard := (*typeaheadDiscardError)(nil); errors.As(err, &discard) {
 		facts = append(facts, typeaheadDiscardText)
 	}
-	if closeErr := (*lineSourceCloseError)(nil); errors.As(err, &closeErr) {
+	restore, closeErr := (*terminalRestoreError)(nil), (*lineSourceCloseError)(nil)
+	if errors.As(err, &restore) || (errors.As(err, &closeErr) && !historyOnly(closeErr.cause)) {
 		facts = append(facts, lineSourceCloseText)
+	}
+	if history := (*historyCloseError)(nil); errors.As(err, &history) {
+		facts = append(facts, historyCloseText)
 	}
 	if errors.Is(err, errModelRestoreFailed) {
 		facts = append(facts, modelRestoreText)
@@ -347,7 +353,14 @@ var sentinelSentences = []struct {
 	{conversation.ErrNotFound, "no saved session matches"},
 	{rag.ErrDocumentChanged, "the managed source changed; retry"},
 	{analysis.ErrSupportVerifyMalformed, "the verifier's reply was malformed"},
+	// The line editor's framing defects end a goal read and an answer read
+	// alike, so every ReadAnswer caller reads them too (#917 I3-A4).
+	{errSegmentFlagMissing, lineFramingText},
+	{errTerminatorSwallowed, lineFramingText},
 }
+
+// lineFramingText is the line editor's framing defects' sentence.
+const lineFramingText = "the line editor lost track of where a line ended, so golem stopped reading"
 
 // sentinelText is golem's fixed sentence for a sentinel or typed refusal in
 // err, matched with errors.Is and errors.As, never by text. An interceptor
@@ -438,6 +451,42 @@ func (e *lineSourceCloseError) Error() string { return e.cause.Error() }
 
 func (e *lineSourceCloseError) Unwrap() error { return e.cause }
 
+// historyCloseError is the goal history file that failed to close, joined
+// into the line editor's close error. Its Error() is the close error's text,
+// as before; its sentence is a lifecycle fact of its own, never the
+// terminal's (#917 I3-A1).
+type historyCloseError struct{ cause error }
+
+func (e *historyCloseError) Error() string { return e.cause.Error() }
+
+func (e *historyCloseError) Unwrap() error { return e.cause }
+
+// terminalRestoreError is a raw-mode terminal golem could not restore, joined
+// onto the read it ended or into the line editor's close error. Its Error()
+// is the restore error's text, as before; its sentence is lineSourceCloseText
+// (#917 I3-A6).
+type terminalRestoreError struct{ cause error }
+
+func (e *terminalRestoreError) Error() string { return e.cause.Error() }
+
+func (e *terminalRestoreError) Unwrap() error { return e.cause }
+
+// historyOnly reports a close error whose every part, through errors.Join's
+// Unwrap() []error, is the goal history's: only then is the terminal not
+// blamed for it.
+func historyOnly(err error) bool {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, part := range j.Unwrap() {
+			if !historyOnly(part) {
+				return false
+			}
+		}
+		return true
+	}
+	_, ok := err.(*historyCloseError)
+	return ok
+}
+
 // modelRestoreError is a recipe's model that could not be restored after its
 // goal, joined beside the turn's own error. Its Error() is the two lines
 // errors.Join gave errModelRestoreFailed and the cause before it was typed,
@@ -484,8 +533,8 @@ func checkpointClosed(err error) error {
 // lifecycleFacts lists the same types.
 func isLifecycle(err error) bool {
 	switch err.(type) {
-	case *typeaheadDiscardError, *lineSourceCloseError, *modelRestoreError,
-		*parallelLockReleaseError, *promotionRollbackError, *checkpointCloseError:
+	case *typeaheadDiscardError, *lineSourceCloseError, *historyCloseError, *terminalRestoreError,
+		*modelRestoreError, *parallelLockReleaseError, *promotionRollbackError, *checkpointCloseError:
 		return true
 	}
 	return false

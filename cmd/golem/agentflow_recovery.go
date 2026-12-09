@@ -119,7 +119,7 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 		if state.RawJSON != nil {
 			if jsonOutput {
 				if _, writeErr := out.Write(state.RawJSON); writeErr != nil {
-					return fmt.Errorf("write Agentflow status: %w", writeErr)
+					return newIndexRefusal([]string{withErrno("golem could not write the AgentFlow status", writeErr)}, "write Agentflow status: %w", writeErr)
 				}
 				return statusExit(3)
 			}
@@ -180,7 +180,7 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 	}
 	if jsonOutput {
 		if _, err := out.Write(state.RawJSON); err != nil {
-			return fmt.Errorf("write Agentflow status: %w", err)
+			return newIndexRefusal([]string{withErrno("golem could not write the AgentFlow status", err)}, "write Agentflow status: %w", err)
 		}
 		return statusExit(disposition.exitCode)
 	}

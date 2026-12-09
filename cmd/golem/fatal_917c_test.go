@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +16,9 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/agentflow"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/consult"
 	"github.com/kstruzzieri/go-llm/internal/datadir"
@@ -1317,4 +1321,745 @@ func TestConsultantsConfigLine(t *testing.T) {
 		got := runC2(t, env, liveArgs917c(t, tmp)...)
 		wantC2(t, got, "golem: consultants.json entry 1: unsupported adapter (want claude or codex)"+repair, 1)
 	})
+}
+
+// readFailSource is a line source whose every read fails with err.
+type readFailSource struct{ err error }
+
+func (s readFailSource) ReadGoal(context.Context, string) (string, bool, error) {
+	return "", false, s.err
+}
+func (s readFailSource) ReadAnswer(context.Context, string) (string, bool, error) {
+	return "", false, s.err
+}
+func (readFailSource) RecordGoal(string)  {}
+func (readFailSource) IdleDisplay(string) {}
+func (readFailSource) Close() error       { return nil }
+
+// replErrC3 runs the REPL over src as main does, inside withLineSource, and
+// returns its error.
+func replErrC3(t *testing.T, src lineSource) error {
+	t.Helper()
+	sess := newTestSession(t, &scriptCaller{}, t.TempDir())
+	err := withLineSource(src, func(src lineSource) error { return runREPL(context.Background(), src, io.Discard, nil, sess) })
+	if err == nil {
+		t.Fatal("the REPL returned no error")
+	}
+	return err
+}
+
+const (
+	terminalC3 = "the terminal may not have been restored"
+	historyC3  = "the goal history could not be saved"
+	framingC3  = "the line editor lost track of where a line ended, so golem stopped reading"
+)
+
+// TestReplReadFailures: a REPL read that fails names what golem knows (an
+// over-long line, an oversized paste, a terminal read) and errno words, never
+// the stream's path; a read that failed only to restore the terminal reads
+// that lifecycle fact alone (#917 I3-A2, A3, A5, A6). Error() is unchanged.
+func TestReplReadFailures(t *testing.T) {
+	eio := &fs.PathError{Op: "read", Path: "/dev/stdin", Err: syscall.EIO}
+	for _, tc := range []struct {
+		name, line, text string
+		src              func(t *testing.T) lineSource
+		is               []error
+	}{
+		{name: "line too long", line: "golem: an input line is longer than golem's 1 MiB limit\n", text: bufio.ErrTooLong.Error(),
+			src: func(*testing.T) lineSource {
+				return newScannerSource(strings.NewReader(strings.Repeat("a", maxGoalBytes+1)), io.Discard)
+			}, is: []error{bufio.ErrTooLong}},
+		{name: "stdin errno", line: "golem: golem could not read terminal input (input/output error)\n", text: eio.Error(),
+			src: func(*testing.T) lineSource { return newScannerSource(&erroringReader{err: eio}, io.Discard) },
+			is:  []error{eio, syscall.EIO}},
+		{name: "oversized paste and a stream error", line: "golem: a pasted block is larger than golem's 1 MiB limit (input/output error)\n",
+			text: "bracketed paste exceeds 1 MiB\n" + eio.Error(),
+			src: func(t *testing.T) lineSource {
+				r := &chunkReader{chunks: [][]byte{[]byte(pasteOn + strings.Repeat("a", maxGoalBytes+2))}, err: eio}
+				return newEditorFixture(t, editorOpts{in: r}).src
+			}, is: []error{errPasteTooLarge, syscall.EIO}},
+		{name: "read and restore both fail", line: "golem: golem could not read terminal input (input/output error); " + terminalC3 + "\n",
+			text: eio.Error() + "\noperation not permitted\noperation not permitted",
+			src: func(t *testing.T) lineSource {
+				return newEditorFixture(t, editorOpts{in: &erroringReader{err: eio}, ops: &fakeTermOps{restoreErr: syscall.EPERM}}).src
+			}, is: []error{syscall.EIO, syscall.EPERM}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := replErrC3(t, tc.src(t))
+			if got := lineC2(t, err); got != tc.line {
+				t.Errorf("line = %q\nwant   %q", got, tc.line)
+			}
+			if err.Error() != tc.text {
+				t.Errorf("Error() = %q, want %q", err.Error(), tc.text)
+			}
+			for _, target := range tc.is {
+				if !errors.Is(err, target) {
+					t.Errorf("errors.Is(err, %v) = false", target)
+				}
+			}
+			if exitCodeFor(err) != 1 {
+				t.Errorf("exit = %d, want 1", exitCodeFor(err))
+			}
+		})
+	}
+	t.Run("restore alone", func(t *testing.T) {
+		err := replErrC3(t, newEditorFixture(t, editorOpts{in: strings.NewReader("hello\r"), ops: &fakeTermOps{restoreErr: syscall.EIO}}).src)
+		if got := describeFailure(err).line("golem stopped"); got != "golem stopped; "+terminalC3 {
+			t.Errorf("line = %q", got)
+		}
+		if !errors.Is(err, syscall.EIO) || err.Error() != "input/output error\ninput/output error" {
+			t.Errorf("err = %q", err)
+		}
+	})
+}
+
+// TestFramingSentinelEverywhere: the line editor's framing defects read one
+// sentence wherever a read ends on them: the REPL's goal read and the -goal
+// approval's answer read (#917 I3-A4).
+func TestFramingSentinelEverywhere(t *testing.T) {
+	t.Run("REPL, segment flag missing", func(t *testing.T) {
+		err := replErrC3(t, readFailSource{errSegmentFlagMissing})
+		if got := describeFailure(err).line("golem stopped"); got != framingC3 {
+			t.Errorf("line = %q", got)
+		}
+		if !errors.Is(err, errSegmentFlagMissing) || err.Error() != errSegmentFlagMissing.Error() {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("REPL editor, terminator swallowed", func(t *testing.T) {
+		f := newEditorFixture(t, editorOpts{in: strings.NewReader("x\rmore\r")})
+		if _, err := f.src.filter.Read(make([]byte, 64)); err != nil {
+			t.Fatalf("priming read: %v", err)
+		}
+		err := replErrC3(t, f.src)
+		if got := describeFailure(err).line("golem stopped"); got != framingC3 {
+			t.Errorf("line = %q", got)
+		}
+		if !errors.Is(err, errTerminatorSwallowed) {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("-goal approval", func(t *testing.T) {
+		root := t.TempDir()
+		sess := newTestSession(t, &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t))}}, root)
+		approver := newReplApprover(&stubAnswerSource{err: errSegmentFlagMissing}, io.Discard, false)
+		err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, nil, sess, flags{goal: "x", goalSet: true}, root, &stubLocker{}, approver)
+		if !errors.Is(err, errSegmentFlagMissing) {
+			t.Fatalf("err = %v", err)
+		}
+		if got, want := lineC2(t, err), "golem: the planner's model run failed: "+framingC3+"\n"; got != want {
+			t.Errorf("line = %q\nwant   %q", got, want)
+		}
+	})
+}
+
+// TestHistoryCloseIsItsOwnFact: a goal history that fails to close reads its
+// own sentence, never the terminal's; beside a terminal that was not
+// restored, both read (#917 I3-A1).
+func TestHistoryCloseIsItsOwnFact(t *testing.T) {
+	historyEditor := func(t *testing.T, opts editorOpts) *editorFixture {
+		xdg := t.TempDir()
+		opts.useHistory, opts.root = true, t.TempDir()
+		opts.getenv = func(k string) string {
+			if k == "XDG_DATA_HOME" {
+				return xdg
+			}
+			return ""
+		}
+		f := newEditorFixture(t, opts)
+		if f.src.hist == nil || f.src.hist.file == nil {
+			t.Fatal("the goal history did not open")
+		}
+		if err := f.src.hist.file.Close(); err != nil { // its own Close now fails
+			t.Fatal(err)
+		}
+		return f
+	}
+	t.Run("history alone", func(t *testing.T) {
+		f := historyEditor(t, editorOpts{})
+		err := withLineSource(f.src, func(lineSource) error { return nil })
+		if !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("err = %v, want the history close", err)
+		}
+		if got := describeFailure(err).line("golem stopped"); got != "golem stopped; "+historyC3 {
+			t.Errorf("line = %q", got)
+		}
+	})
+	t.Run("restore and history", func(t *testing.T) {
+		f := historyEditor(t, editorOpts{in: strings.NewReader("hello\r"), ops: &fakeTermOps{restoreErr: syscall.EIO}})
+		err := replErrC3(t, f.src)
+		if !errors.Is(err, os.ErrClosed) || !errors.Is(err, syscall.EIO) {
+			t.Fatalf("err = %v, want the restore and the history close", err)
+		}
+		if got := describeFailure(err).line("golem stopped"); got != "golem stopped; "+terminalC3+"; "+historyC3 {
+			t.Errorf("line = %q", got)
+		}
+	})
+}
+
+// approvingHook approves every call after running its hook.
+type approvingHook func()
+
+func (a approvingHook) Approve(context.Context, provider.ToolCall, string) (bool, error) {
+	a()
+	return true, nil
+}
+
+// TestGoalRefusals pins -goal's refusals (#917 I3-B1..B10, B14, B16): main's
+// line is golem's words, a typed root never prints, each sentinel keeps its
+// identity and every Error() its text.
+func TestGoalRefusals(t *testing.T) {
+	submit := func(t *testing.T) []agent.ModelResult { return []agent.ModelResult{submitPlanCall(validIRJSON(t))} }
+	check := func(t *testing.T, err error, line, text string, is ...error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("no error")
+		}
+		got := lineC2(t, err)
+		if got != line {
+			t.Errorf("line = %q\nwant   %q", got, line)
+		}
+		assertNoMarker(t, got)
+		if text != "" && err.Error() != text {
+			t.Errorf("Error() = %q\nwant      %q", err.Error(), text)
+		}
+		for _, target := range is {
+			if !errors.Is(err, target) {
+				t.Errorf("errors.Is(err, %v) = false", target)
+			}
+		}
+		if exitCodeFor(err) != 1 {
+			t.Errorf("exit = %d, want 1", exitCodeFor(err))
+		}
+	}
+	t.Run("B1 interrupted", func(t *testing.T) {
+		root := t.TempDir()
+		interrupts := make(chan struct{}, 1)
+		err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, interrupts, newTestSession(t, &scriptCaller{}, root),
+			flags{goal: "x", goalSet: true}, root, agentflow.NewClient(goalProbeRunner{interrupt: "--version", interrupts: interrupts}, root), nil)
+		check(t, err, "golem: planning interrupted before a plan was locked\n", "planning interrupted before a plan was locked", errPlannerInterrupted)
+	})
+	t.Run("B2 unsupported", func(t *testing.T) {
+		check(t, errAgentflowAuthoringUnsupported, "golem: Agentflow plan authoring is unsupported on this platform\n",
+			"golem: Agentflow plan authoring is unsupported on this platform", errAgentflowAuthoringUnsupported)
+	})
+	t.Run("B3 planner lock", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the planner lock exists only on Unix")
+		}
+		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), hostileMarker, "missing"))
+		err := authorErr917c(t, &scriptCaller{}, &stubLocker{}, nil, nil)
+		check(t, err, "golem: golem could not take the -goal planning lock in the temporary directory (no such file or directory)\n", "", fs.ErrNotExist)
+		if !strings.HasPrefix(err.Error(), "acquire planner lock: open temp directory: ") {
+			t.Errorf("Error() = %q", err)
+		}
+	})
+	guard := func(t *testing.T, body string, dir bool) (error, string) {
+		root := filepath.Join(t.TempDir(), hostileMarker)
+		path := filepath.Join(root, ".agent", "plan.lock.json")
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if dir {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return guardExistingPlan(root), path
+	}
+	t.Run("B4 unreadable", func(t *testing.T) {
+		err, path := guard(t, "", true)
+		check(t, err, "golem: refusing to plan: golem could not read .agent/plan.lock.json (is a directory)\n", "", syscall.EISDIR)
+		if !strings.HasPrefix(err.Error(), "refusing to plan: cannot read existing "+path+": ") {
+			t.Errorf("Error() = %q", err)
+		}
+	})
+	t.Run("B5 not JSON", func(t *testing.T) {
+		err, path := guard(t, `{"objective":"`+hostileMarker, false)
+		check(t, err, "golem: refusing to plan: .agent/plan.lock.json is not valid plan JSON; resolve it via agentflow before planning\n", "")
+		if !strings.HasPrefix(err.Error(), "refusing to plan: "+path+" exists but is not valid plan JSON: ") ||
+			!strings.HasSuffix(err.Error(), "; resolve it via agentflow before planning") {
+			t.Errorf("Error() = %q", err)
+		}
+		if se := (*json.SyntaxError)(nil); !errors.As(err, &se) {
+			t.Errorf("the JSON error left the chain: %v", err)
+		}
+	})
+	for _, tc := range []struct{ name, body, fact, repair, text string }{
+		{"B6 not scaffold", "{}", "is not the recognized AgentFlow scaffold", "resolve it before planning", "is not the recognized AgentFlow scaffold; resolve it before planning"},
+		{"B7 locked", `{"schema_version":"1","objective":"","steps":[],"locked":true}`, "is already locked",
+			"use agentflow to reset the run before re-planning", "is already locked; use agentflow to reset the run before re-planning"},
+		{"B8 draft", `{"schema_version":"1","objective":"o","steps":[],"locked":false}`, "holds an unlocked draft",
+			"resolve it via agentflow before planning", "holds an unlocked draft; resolve it via agentflow before planning"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err, path := guard(t, tc.body, false)
+			check(t, err, "golem: refusing to plan: .agent/plan.lock.json "+tc.fact+"; "+tc.repair+"\n", "refusing to plan: "+path+" "+tc.text)
+		})
+	}
+	t.Run("B9 planner workspace", func(t *testing.T) {
+		err := authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{}, fixedApprover(true), func(root string) (string, flags) {
+			return filepath.Join(root, hostileMarker, "missing"), flags{goal: "x", goalSet: true}
+		})
+		check(t, err, "golem: golem could not open the workspace for planning (no such file or directory)\n", "", fs.ErrNotExist)
+		if !strings.HasPrefix(err.Error(), "planner workspace: ") {
+			t.Errorf("Error() = %q", err)
+		}
+	})
+	t.Run("B10 denied plan saved", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the fixture moves the save through TMPDIR, which os.TempDir reads only on Unix")
+		}
+		tmp, err := os.MkdirTemp("/tmp", "golem-c3-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+		t.Setenv("TMPDIR", tmp)
+		err = authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{}, fixedApprover(false), nil)
+		const head = "plan approval denied; plan was not locked; denied plan saved for reference: "
+		path := strings.TrimPrefix(err.Error(), head)
+		if path == err.Error() || filepath.Dir(path) != tmp {
+			t.Fatalf("Error() = %q", err)
+		}
+		if _, statErr := os.Stat(path); statErr != nil {
+			t.Fatalf("the denied plan was not saved: %v", statErr)
+		}
+		check(t, err, `golem: plan approval denied; plan was not locked; the denied plan was saved for reference at "`+path+`"`+"\n", "", errPlannerApprovalDenied)
+	})
+	t.Run("B10 denied plan saved past the cap", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the fixture moves the save through TMPDIR, which os.TempDir reads only on Unix")
+		}
+		tmp := filepath.Join(t.TempDir(), strings.Repeat("d", 120))
+		if err := os.Mkdir(tmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", tmp)
+		err := authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{}, fixedApprover(false), nil)
+		check(t, err, "golem: plan approval denied; plan was not locked; the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json\n", "", errPlannerApprovalDenied)
+	})
+	t.Run("B14 rejected", func(t *testing.T) {
+		verr := &agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{{Code: "validation_error", Message: hostileMarker}}}
+		err := authorErr917c(t, &scriptCaller{responses: append(submit(t), submit(t)...)}, &stubLocker{lockErrs: []error{verr, verr}}, fixedApprover(true), nil)
+		check(t, err, "golem: planner could not produce a lockable plan within the submission budget\n",
+			"planner could not produce a lockable plan within the submission budget", errPlannerRejected)
+	})
+	t.Run("B16 no submission", func(t *testing.T) {
+		err := authorErr917c(t, &scriptCaller{responses: []agent.ModelResult{answerStep("no plan today")}}, &stubLocker{}, nil, nil)
+		check(t, err, "golem: the planner did not submit a plan\n", "the planner did not submit a plan", errPlannerNoSubmission)
+		if errors.Unwrap(err) != nil {
+			t.Errorf("the bare sentinel unwraps to %v", errors.Unwrap(err))
+		}
+	})
+	t.Run("B16 no submission at a cap", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "seed.txt"), []byte("seed\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sess := newTestSession(t, &scriptCaller{responses: []agent.ModelResult{toolStep("r1", "read_file", `{"path":"seed.txt"}`)}}, root)
+		sess.maxSteps = 1
+		err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, nil, sess, flags{goal: "x", goalSet: true}, root, &stubLocker{}, nil)
+		check(t, err, "golem: the planner did not submit a plan; the agent run stopped: step_cap_reached\n",
+			"the planner did not submit a plan: agent run stopped: step_cap_reached", errPlannerNoSubmission)
+		if stopped := (*runStoppedError)(nil); !errors.As(err, &stopped) || stopped.reason != agent.StepCapReached {
+			t.Errorf("errors.As(*runStoppedError) = %v", stopped)
+		}
+		if _, joined := err.(interface{ Unwrap() []error }); !joined {
+			t.Errorf("err %T no longer unwraps to both", err)
+		}
+	})
+}
+
+// goalLockRunner answers -goal's probes as goalProbeRunner does, recommends
+// trustWorkflowRecommendation and answers every other subcommand "{}", except
+// the replies keyed by subcommand, whose stderr holds the marker. hook sees
+// each subcommand before it runs. The subcommand named by interrupt sends on
+// interrupts, waits for the loop's cancel and reports exit -1, as the Unix
+// runner reports an AgentFlow it killed.
+type goalLockRunner struct {
+	replies    map[string]goalProbeReply
+	hook       func(sub string)
+	interrupt  string
+	interrupts chan<- struct{}
+}
+
+func (r goalLockRunner) Run(ctx context.Context, args []string, stdin []byte) ([]byte, []byte, int, error) {
+	sub := args[0]
+	if sub == "--version" || sub == "--help" || len(args) > 1 && args[1] == "--help" {
+		return goalProbeRunner{}.Run(ctx, args, stdin)
+	}
+	if r.hook != nil {
+		r.hook(sub)
+	}
+	if sub == r.interrupt {
+		r.interrupts <- struct{}{}
+		<-ctx.Done()
+		return nil, nil, -1, nil
+	}
+	if reply, ok := r.replies[sub]; ok {
+		return []byte(reply.stdout), []byte(hostileText), reply.exit, reply.err
+	}
+	if sub == "recommend-workflow" {
+		return []byte(trustWorkflowRecommendation), nil, 0, nil
+	}
+	return []byte("{}"), nil, 0, nil
+}
+
+// TestGoalTerminalErrors pins -goal's terminal lock failures (#917 I3-B11..B13,
+// R16): each names the step and one safe cause; a Ctrl-C before lock-plan
+// succeeded is still an interrupt with nothing locked, and one after it says
+// the plan is locked and how to see it. Error() and the chain are unchanged.
+func TestGoalTerminalErrors(t *testing.T) {
+	const statusRepair = "; run golem -agentflow-status to see the locked run\n"
+	run := func(t *testing.T, root string, runner goalLockRunner, approver agent.Approver) (error, *scriptCaller) {
+		t.Helper()
+		caller := &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t))}}
+		interrupts := make(chan struct{}, 1)
+		runner.interrupts = interrupts
+		if approver == nil {
+			approver = fixedApprover(true)
+		}
+		err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, interrupts, newTestSession(t, caller, root),
+			flags{goal: "x", goalSet: true}, root, agentflow.NewClient(runner, root), approver)
+		if err == nil {
+			t.Fatal("no error")
+		}
+		return err, caller
+	}
+	commandError := func(t *testing.T, err error, cmd string, exit int) *agentflow.CommandError {
+		t.Helper()
+		ce := (*agentflow.CommandError)(nil)
+		if !errors.As(err, &ce) || ce.Cmd != cmd || ce.Exit != exit {
+			t.Fatalf("errors.As(*CommandError) = %+v, want %s exit %d", ce, cmd, exit)
+		}
+		return ce
+	}
+	line := func(t *testing.T, err error, want string) {
+		t.Helper()
+		got := lineC2(t, err)
+		if got != want {
+			t.Errorf("line = %q\nwant   %q", got, want)
+		}
+		assertNoMarker(t, got)
+		if exitCodeFor(err) != 1 {
+			t.Errorf("exit = %d, want 1", exitCodeFor(err))
+		}
+	}
+	t.Run("init exits 2", func(t *testing.T) {
+		err, _ := run(t, t.TempDir(), goalLockRunner{replies: map[string]goalProbeReply{"init": {exit: 2}}}, nil)
+		ce := commandError(t, err, "init", 2)
+		if err.Error() != "agentflow init: "+ce.Error() || !strings.Contains(err.Error(), hostileMarker) {
+			t.Errorf("Error() = %q", err)
+		}
+		if te := (*terminalError)(nil); !errors.As(err, &te) {
+			t.Errorf("errors.As(*terminalError) = false")
+		}
+		line(t, err, "golem: agentflow init failed after approval; no plan was locked: agentflow init exited 2\n")
+	})
+	t.Run("Ctrl-C during init", func(t *testing.T) {
+		err, _ := run(t, t.TempDir(), goalLockRunner{interrupt: "init"}, nil)
+		if !errors.Is(err, errPlannerInterrupted) {
+			t.Fatalf("err = %v, want errPlannerInterrupted", err)
+		}
+		line(t, err, "golem: planning interrupted before a plan was locked\n")
+	})
+	t.Run("Ctrl-C during workflow-contract", func(t *testing.T) {
+		err, _ := run(t, t.TempDir(), goalLockRunner{interrupt: "workflow-contract"}, nil)
+		if errors.Is(err, errPlannerInterrupted) {
+			t.Fatalf("a Ctrl-C after the lock reads as before it: %v", err)
+		}
+		commandError(t, err, "workflow-contract", -1)
+		if err.Error() != "materialize Agentflow workflow contract after plan lock: agentflow workflow-contract: exit -1" {
+			t.Errorf("Error() = %q", err)
+		}
+		if te := (*terminalError)(nil); !errors.As(err, &te) {
+			t.Errorf("errors.As(*terminalError) = false")
+		}
+		line(t, err, "golem: the plan was locked, but golem could not materialize the workflow contract: interrupted"+statusRepair)
+	})
+	t.Run("lock-plan terminal", func(t *testing.T) {
+		reply := goalProbeReply{exit: 1, stdout: `{"errors":[{"code":"invalid_arguments","message":"` + hostileMarker + `"}]}`}
+		err, _ := run(t, t.TempDir(), goalLockRunner{replies: map[string]goalProbeReply{"lock-plan": reply}}, nil)
+		ce := commandError(t, err, "lock-plan", 1)
+		if err.Error() != ce.Error() || !strings.Contains(err.Error(), hostileMarker) {
+			t.Errorf("Error() = %q", err)
+		}
+		if te := (*terminalError)(nil); errors.As(err, &te) {
+			t.Errorf("a raw lock-plan error became a *terminalError")
+		}
+		line(t, err, "golem: golem could not lock the approved plan: agentflow lock-plan exited 1\n")
+	})
+	t.Run("lock-plan repairable", func(t *testing.T) {
+		reply := goalProbeReply{exit: 1, stdout: `{"errors":[{"code":"validation_error","message":"steps[0].files must be non-empty"}]}`}
+		err, caller := run(t, t.TempDir(), goalLockRunner{replies: map[string]goalProbeReply{"lock-plan": reply}}, nil)
+		if te := (*terminalError)(nil); errors.As(err, &te) || !errors.Is(err, errPlannerNoSubmission) {
+			t.Fatalf("err = %v, want the planner to have been asked to repair", err)
+		}
+		found := false
+		for _, m := range caller.lastRequest.Messages {
+			if m.Role == "tool" && strings.Contains(m.Content, "- [validation_error] steps[0].files must be non-empty") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("the planner never saw the rejection: %+v", caller.lastRequest.Messages)
+		}
+	})
+	t.Run("staging fails", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the fixture moves the stage through TMPDIR, which os.TempDir reads only on Unix")
+		}
+		missing := filepath.Join(t.TempDir(), hostileMarker, "missing")
+		t.Setenv("TMPDIR", os.Getenv("TMPDIR"))
+		err, _ := run(t, t.TempDir(), goalLockRunner{}, approvingHook(func() { _ = os.Setenv("TMPDIR", missing) }))
+		if !strings.HasPrefix(err.Error(), "create staged plan: open "+missing) || !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Error() = %q", err)
+		}
+		line(t, err, "golem: golem could not stage the approved plan: no such file or directory\n")
+	})
+	t.Run("saving the brief fails after the lock", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs Unix permissions that bind the current user")
+		}
+		root := t.TempDir()
+		agentDir := filepath.Join(root, ".agent")
+		t.Cleanup(func() { _ = os.Chmod(agentDir, 0o700) })
+		hook := func(sub string) {
+			if sub == "workflow-contract" {
+				if err := os.MkdirAll(agentDir, 0o700); err != nil {
+					t.Error(err)
+				}
+				if err := os.Chmod(agentDir, 0o500); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		err, _ := run(t, root, goalLockRunner{hook: hook}, nil)
+		if !strings.HasPrefix(err.Error(), "save approved Agentflow task brief after plan lock: ") || !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("Error() = %q", err)
+		}
+		line(t, err, "golem: the plan was locked, but golem could not save the approved task brief: permission denied"+statusRepair)
+	})
+}
+
+// c3StatusErr is a model server's failure: an HTTP status and a body the
+// server chose.
+type c3StatusErr struct{}
+
+func (c3StatusErr) Error() string       { return "chat: 500: " + hostileText }
+func (c3StatusErr) HTTPStatusCode() int { return 500 }
+
+// TestGoalRunErrorLead: -goal's planner run failure leads with golem's
+// words and keeps one safe cause, never the server's text; a fact golem
+// already vouches for inside it survives, and consent keeps its own line
+// (#917 I3-B15).
+func TestGoalRunErrorLead(t *testing.T) {
+	runErr := func(t *testing.T, cause error) error {
+		t.Helper()
+		err := authorErr917c(t, errCaller{err: cause}, &stubLocker{}, nil, nil)
+		if !errors.Is(err, cause) {
+			t.Fatalf("err = %v, want it to wrap %v", err, cause)
+		}
+		return err
+	}
+	for _, tc := range []struct {
+		name  string
+		cause error
+		line  string
+	}{
+		{"server status", c3StatusErr{}, "golem: the planner's model run failed: HTTP 500 Internal Server Error\n"},
+		{"sentinel", agent.ErrContextExhausted, "golem: the planner's model run failed: the conversation no longer fits the model's context; use /compact or /new\n"},
+		{"golem's facts", golemText("golem: the inner refusal"), "golem: the planner's model run failed: the inner refusal\n"},
+		{"no safe words", errors.New(hostileText), "golem: the planner's model run failed\n"},
+		{"consent", errConsentNotShown, "golem: " + consentNotShownText + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runErr(t, tc.cause)
+			got := lineC2(t, err)
+			if got != tc.line {
+				t.Errorf("line = %q\nwant   %q", got, tc.line)
+			}
+			assertNoMarker(t, got)
+			if exitCodeFor(err) != 1 {
+				t.Errorf("exit = %d, want 1", exitCodeFor(err))
+			}
+		})
+	}
+	t.Run("Error() unchanged", func(t *testing.T) {
+		err := runErr(t, c3StatusErr{})
+		if !strings.Contains(err.Error(), hostileMarker) {
+			t.Errorf("Error() = %q lost the run error's text", err)
+		}
+	})
+}
+
+// TestPlanEntryNamesInput: a -plan run input golem could not read or parse
+// names its flag, the path as typed (capped) and errno words, never the path
+// golem resolved or a parser's text (#917 I3-C1..C6).
+func TestPlanEntryNamesInput(t *testing.T) {
+	write := func(t *testing.T, name, body string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("C2 -plan missing", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Chdir(tmp)
+		got := runC2(t, nil, append(liveArgs917c(t, tmp), "-plan", "missing-plan.json", "-approve-plan-edits", "-approve-plan-gates")...)
+		wantC2(t, got, `golem: -plan "missing-plan.json" could not be read (no such file or directory)`, 1)
+		if got.err == nil || !strings.HasPrefix(got.err.Error(), "read plan: open ") || !errors.Is(got.err, fs.ErrNotExist) {
+			t.Errorf("err = %v", got.err)
+		}
+	})
+	t.Run("C3 -plan not JSON", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Chdir(tmp)
+		write(t, "plan.json", `{"objective":"`+hostileMarker+`" 5}`)
+		got := runC2(t, nil, append(liveArgs917c(t, tmp), "-plan", "plan.json", "-approve-plan-edits", "-approve-plan-gates")...)
+		wantC2(t, got, `golem: -plan "plan.json" is not valid plan JSON`, 1)
+		if got.err == nil || !strings.HasPrefix(got.err.Error(), "parse plan: ") {
+			t.Errorf("err = %v", got.err)
+		}
+	})
+	check := func(t *testing.T, err error, line, text string) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("no error")
+		}
+		if got := lineC2(t, err); got != line+"\n" {
+			t.Errorf("line = %q\nwant   %q", got, line+"\n")
+		}
+		assertNoMarker(t, lineC2(t, err))
+		if text != "" && err.Error() != text {
+			t.Errorf("Error() = %q\nwant      %q", err.Error(), text)
+		}
+		if exitCodeFor(err) != 1 {
+			t.Errorf("exit = %d, want 1", exitCodeFor(err))
+		}
+	}
+	t.Run("C2 C4 C5 -evidence", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		_, err := readEvidenceSidecar("ev.json")
+		check(t, err, `golem: -evidence "ev.json" could not be read (no such file or directory)`, "read evidence sidecar: open ev.json: no such file or directory")
+		write(t, "ev.json", `{"id":`+hostileMarker)
+		_, err = readEvidenceSidecar("ev.json")
+		check(t, err, `golem: -evidence "ev.json" is not valid JSON`, "")
+		write(t, "ev.json", `[{"id":"a","claim":"c","source":"s"},{"id":"`+hostileMarker+`"}]`)
+		_, err = readEvidenceSidecar("ev.json")
+		check(t, err, `golem: -evidence "ev.json" entry 1 requires id, claim, and source`, "evidence sidecar entry 1 requires id, claim, and source")
+	})
+	t.Run("C2 C4 C6 -task-brief", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		_, err := readExternalTaskBrief("tb.json", agentflow.Plan{})
+		check(t, err, `golem: -task-brief "tb.json" could not be read (no such file or directory)`, "")
+		if !strings.HasPrefix(err.Error(), "read task brief: open ") {
+			t.Errorf("Error() = %q", err)
+		}
+		write(t, "tb.json", `{"`+hostileMarker+`":1}`)
+		_, err = readExternalTaskBrief("tb.json", agentflow.Plan{})
+		if err == nil || !strings.Contains(err.Error(), hostileMarker) {
+			t.Fatalf("err = %v, want the decoder's text to quote the unknown key", err)
+		}
+		check(t, err, `golem: -task-brief "tb.json" is not valid JSON`, "")
+		write(t, "tb.json", "{} {}")
+		_, err = readExternalTaskBrief("tb.json", agentflow.Plan{})
+		check(t, err, `golem: -task-brief "tb.json" has trailing JSON`, "parse task brief: trailing JSON")
+	})
+	t.Run("C2 C4 -workflow-handoff", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		_, err := readApprovedWorkflowHandoff("wh.json", t.TempDir(), []byte("{}"), agentflow.TaskBrief{})
+		check(t, err, `golem: -workflow-handoff "wh.json" could not be read (no such file or directory)`, "")
+		write(t, "wh.json", `{"`+hostileMarker+`":1}`)
+		_, err = readApprovedWorkflowHandoff("wh.json", t.TempDir(), []byte("{}"), agentflow.TaskBrief{})
+		check(t, err, `golem: -workflow-handoff "wh.json" is not valid JSON`, "")
+		if !strings.Contains(err.Error(), hostileMarker) {
+			t.Errorf("Error() = %q", err)
+		}
+	})
+	t.Run("C2 -review-manifest", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		_, err := resolveReviewManifest("rm.json")
+		check(t, err, `golem: -review-manifest "rm.json" could not be read (no such file or directory)`, "")
+		if !strings.HasPrefix(err.Error(), "review manifest: stat ") || !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Error() = %q", err)
+		}
+	})
+	t.Run("C1 the working directory cannot be resolved", func(t *testing.T) {
+		gone := filepath.Join(t.TempDir(), "gone")
+		if err := os.Mkdir(gone, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(gone)
+		if err := os.Remove(gone); err != nil {
+			t.Skipf("this host cannot remove the working directory: %v", err)
+		}
+		t.Setenv("PWD", "")
+		if _, err := filepath.Abs("x"); err == nil {
+			t.Skip("this host still resolves a removed working directory (darwin's getcwd)")
+		}
+		err := runAgentflowTask(context.Background(), io.Discard, io.Discard, nil, nil, flags{planPath: "p.json"}, t.TempDir())
+		check(t, err, `golem: -plan "p.json" could not be resolved (no such file or directory)`, "")
+		_, err = readExternalTaskBrief("tb.json", agentflow.Plan{})
+		check(t, err, `golem: -task-brief "tb.json" could not be resolved (no such file or directory)`, "")
+		_, err = readApprovedWorkflowHandoff("wh.json", t.TempDir(), nil, agentflow.TaskBrief{})
+		check(t, err, `golem: -workflow-handoff "wh.json" could not be resolved (no such file or directory)`, "")
+		_, err = resolveReviewManifest("rm.json")
+		check(t, err, `golem: -review-manifest "rm.json" could not be resolved (no such file or directory)`, "")
+	})
+}
+
+// errnoWriter fails every write with err.
+type errnoWriter struct{ err error }
+
+func (w errnoWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// TestStatusWriteFailure: -agentflow-status -json that cannot write its
+// payload says so with errno words, exit 1 as before (#917 I3-D1).
+func TestStatusWriteFailure(t *testing.T) {
+	epipe := &fs.PathError{Op: "write", Path: "/dev/stdout", Err: syscall.EPIPE}
+	for _, payload := range []string{`{"state":"complete"}`, "not json"} {
+		t.Run(payload, func(t *testing.T) {
+			err := runAgentflowStatusWithRunner(context.Background(), errnoWriter{epipe}, t.TempDir(), true, &recoveryRunner{payload: []byte(payload)})
+			if err == nil || err.Error() != "write Agentflow status: "+epipe.Error() || !errors.Is(err, syscall.EPIPE) {
+				t.Fatalf("err = %v", err)
+			}
+			if got, want := lineC2(t, err), "golem: golem could not write the AgentFlow status (broken pipe)\n"; got != want {
+				t.Errorf("line = %q, want %q", got, want)
+			}
+			if exitCodeFor(err) != 1 {
+				t.Errorf("exit = %d, want 1", exitCodeFor(err))
+			}
+		})
+	}
+}
+
+// TestPromotionRefusalReported: a refused parallel promotion's task line says
+// golem refused it and kept the worker worktrees, never the covered path or
+// the import a repository file chose; Error() is unchanged (#917 decision b).
+func TestPromotionRefusalReported(t *testing.T) {
+	root := newParallelTestRepo(t)
+	imported := "docs/" + hostileMarker + ".md"
+	writeTestFile(t, filepath.Join(root, "CLAUDE.md"), "@"+imported+"\n", 0o600)
+	if err := os.Mkdir(filepath.Join(root, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(root, filepath.FromSlash(imported)), "a\n", 0o600)
+	runTestGit(t, root, "add", "-A")
+	runTestGit(t, root, "commit", "-q", "-m", "import a marked doc")
+
+	_, err := runHarnessCohort(t, root, imported, "src/q.go")
+	if err == nil || !strings.HasPrefix(err.Error(), "refuse parallel promotion: "+imported+": CLAUDE.md imports "+imported) {
+		t.Fatalf("Error() = %v", err)
+	}
+	var buf strings.Builder
+	reportAgentflowTaskError(context.Background(), &buf, fmt.Errorf("run parallel cohort: %w", err))
+	const want = "agentflow task failed: golem refused to promote the parallel workers' changes: a changed file is, or is referenced by, an agent instruction or harness file, or could not be verified; the worker worktrees were preserved\n"
+	if buf.String() != want {
+		t.Errorf("task line = %q\nwant        %q", buf.String(), want)
+	}
+	assertNoMarker(t, buf.String())
 }

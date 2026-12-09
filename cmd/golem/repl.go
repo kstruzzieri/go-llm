@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -261,6 +262,32 @@ func (s *replSession) repairFacts() repairFacts {
 	}, s.selection.resolveEndpoint)
 }
 
+// replReadFailure names a goal read that failed in golem's words (#917
+// I3-A2, A3, A5): an over-long line, an oversized paste or a terminal read,
+// with the errno words of the read's own error, never a stream's path. A
+// failure the view already vouches for, a framing sentinel and a lifecycle
+// failure alone (a terminal golem could not restore) keep their own words.
+// Error() and the chain are err's.
+func replReadFailure(err error) error {
+	rest, _ := withoutLifecycle(err)
+	if rest == nil || describeFailure(err).recognized() {
+		return err
+	}
+	if _, ok := sentinelText(rest); ok {
+		return err
+	}
+	var fact string
+	switch {
+	case errors.Is(rest, bufio.ErrTooLong):
+		fact = "an input line is longer than golem's 1 MiB limit"
+	case errors.Is(rest, errPasteTooLarge):
+		fact = withErrno("a pasted block is larger than golem's 1 MiB limit", rest)
+	default:
+		fact = withErrno("golem could not read terminal input", rest)
+	}
+	return newIndexRefusal([]string{fact}, "%w", err)
+}
+
 // runREPL reads lines from in, dispatching slash commands and running every
 // other line as an agent goal. A value on interrupts cancels the in-flight Run
 // without ending the loop. EOF (Ctrl-D) returns nil. A consent section or
@@ -279,7 +306,7 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			if ctx.Err() != nil {
 				return nil // ctx canceled at the prompt: exit quietly (idle Ctrl-C quit / shutdown)
 			}
-			return err // scanner failure (e.g. line too long): surface it, as before
+			return replReadFailure(err) // scanner failure (e.g. line too long): surface it, as before
 		}
 		if !ok {
 			_, _ = fmt.Fprintln(out)
@@ -396,7 +423,7 @@ func runOneShot(ctx context.Context, stdout, stderr io.Writer, interrupts <-chan
 		return errOneShotFailed // runOnce already reported the failure on stderr
 	}
 	if strings.TrimSpace(res.Answer) == "" {
-		return errors.New("one-shot: model produced no final answer")
+		return golemText("one-shot: model produced no final answer")
 	}
 	answer := res.Answer
 	if isTerminalOutput(stdout) {
