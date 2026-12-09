@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -409,5 +410,152 @@ func TestLoadDisabledMCPServers(t *testing.T) {
 				t.Fatalf("Load(%s) = %+v, %v; want declared server names", name, cs, err)
 			}
 		})
+	}
+}
+
+// TestConsultConfigErrorSites pins every refusal Load returns (#917): the
+// declaration it names (-1 for the file), the value-free rule a host may
+// print, and Error() byte for byte as it read before ConfigError existed.
+func TestConsultConfigErrorSites(t *testing.T) {
+	sub := func(body, old, new string) string { return strings.Replace(body, old, new, 1) }
+	second := `,{"name":"other","adapter":"claude","command":"@CMD@","model":"opus","trusted_process_egress":true}]}`
+	missing := filepath.Join(realTempDir(t), "missing-claude")
+	for _, tc := range []struct {
+		name, body, rule, err string
+		consultant            int
+	}{
+		{"unknown field", sub(goodConfig, `"model":"opus"`, `"model":"opus","args":["--evil"]`),
+			"config is not valid JSON, or has a field this version does not know", `consult: parse config: json: unknown field "args"`, -1},
+		{"trailing content", goodConfig + ` {}`, "trailing content after JSON object", "consult: parse config: trailing content after JSON object", -1},
+		{"version", sub(goodConfig, `"version":1`, `"version":2`), "unsupported config version (want 1)", "consult: unsupported config version 2", -1},
+		{"duplicate name", sub(goodConfig, `]}`, `,{"name":"claude","adapter":"claude","command":"@CMD@","model":"opus","trusted_process_egress":true}]}`),
+			"duplicate consultant name", `consult: duplicate consultant name "claude"`, 1},
+		{"bad name", sub(goodConfig, `"name":"claude"`, `"name":"Claude Max"`),
+			"name must match ^[a-z0-9][a-z0-9-]{0,31}$", "consult: consultant 0: name must match ^[a-z0-9][a-z0-9-]{0,31}$", 0},
+		{"adapter", sub(goodConfig, `"adapter":"claude"`, `"adapter":"future"`),
+			"unsupported adapter (want claude or codex)", `consult: consultant 0: unsupported adapter "future"`, 0},
+		{"transport", sub(goodConfig, `"adapter":"claude"`, `"adapter":"claude","transport":"app-server"`),
+			"unsupported transport for this adapter", `consult: consultant 0: unsupported transport "app-server" for adapter claude`, 0},
+		{"disabled mcp servers", sub(goodConfig, `"model":"opus"`, `"model":"opus","disabled_mcp_servers":["a"]`),
+			"disabled_mcp_servers requires Codex app-server and at most 32 unique names matching ^[A-Za-z0-9_-]{1,64}$",
+			"consult: consultant 0: disabled_mcp_servers requires Codex app-server and at most 32 unique names matching ^[A-Za-z0-9_-]{1,64}$", 0},
+		{"relative command", sub(goodConfig, `"command":"@CMD@"`, `"command":"claude"`),
+			"command must be an absolute path", "consult: consultant 0: command must be an absolute path", 0},
+		{"sha256", sub(goodConfig, `"sha256":""`, `"sha256":"ABC"`),
+			"sha256 must be 64 lowercase hex characters", "consult: consultant 0: sha256 must be 64 lowercase hex characters", 0},
+		{"model", sub(goodConfig, `"model":"opus"`, `"model":"sonnet"`),
+			"unsupported model for this adapter", `consult: consultant 0: unsupported model "sonnet" for adapter claude`, 0},
+		{"timeout", sub(goodConfig, `"timeout_seconds":120`, `"timeout_seconds":301`),
+			"timeout_seconds must be 0..300", "consult: consultant 0: timeout_seconds must be 0..300", 0},
+		{"output", sub(goodConfig, `"max_output_bytes":1048576`, `"max_output_bytes":-1`),
+			"max_output_bytes must be 0..1048576", "consult: consultant 0: max_output_bytes must be 0..1048576", 0},
+		{"egress", sub(goodConfig, `"trusted_process_egress":true`, `"trusted_process_egress":false`),
+			"trusted_process_egress must be true: consultant traffic is not filtered by go-llm",
+			"consult: consultant 0: trusted_process_egress must be true: consultant traffic is not filtered by go-llm", 0},
+		{"vendor runtime", sub(codexConfig, `"trusted_vendor_runtime":true`, `"trusted_vendor_runtime":false`),
+			"trusted_vendor_runtime must be true: Codex native configuration and host access are trusted",
+			"consult: consultant 0: trusted_vendor_runtime must be true: Codex native configuration and host access are trusted", 0},
+		{"command missing", strings.Replace(goodConfig, "@CMD@", missing, 1),
+			"command could not be checked", "consult: consultant 0: command: lstat " + missing + ": no such file or directory", 0},
+		{"command directory", strings.Replace(goodConfig, "@CMD@", realTempDir(t), 1),
+			"command must be a regular file", "consult: consultant 0: command must be a regular file", 0},
+		{"command through a symlinked folder", strings.Replace(goodConfig, "@CMD@", symlinkedParentCmd(t), 1),
+			"command path must not traverse symlinks", "consult: consultant 0: command path must not traverse symlinks", 0},
+		{"second entry", sub(goodConfig, `]}`, sub(second, `"model":"opus"`, `"model":"sonnet"`)),
+			"unsupported model for this adapter", `consult: consultant 1: unsupported model "sonnet" for adapter claude`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, _ := writeConfig(t, tc.body)
+			_, err := Load(path)
+			assertConfigError(t, err, tc.consultant, tc.rule, tc.err)
+		})
+	}
+	t.Run("command missing keeps its chain", func(t *testing.T) {
+		path, _ := writeConfig(t, strings.Replace(goodConfig, "@CMD@", missing, 1))
+		if _, err := Load(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("err = %v, want it to unwrap to os.ErrNotExist", err)
+		}
+	})
+	t.Run("relative path", func(t *testing.T) {
+		_, err := Load("consultants.json")
+		assertConfigError(t, err, -1, "config path must be absolute", "consult: config path must be absolute")
+	})
+	t.Run("symlinked file", func(t *testing.T) {
+		real, _ := writeConfig(t, goodConfig)
+		link := filepath.Join(realTempDir(t), "linked.json")
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(link)
+		assertConfigError(t, err, -1, "config path must not be a symlink", "consult: read config: config path must not be a symlink")
+	})
+	t.Run("folder", func(t *testing.T) {
+		_, err := Load(realTempDir(t))
+		assertConfigError(t, err, -1, "config path must be a regular file", "consult: read config: config path must be a regular file")
+	})
+	t.Run("too large", func(t *testing.T) {
+		big := filepath.Join(realTempDir(t), "big.json")
+		if err := os.WriteFile(big, append([]byte(goodConfig), make([]byte, maxConfigBytes)...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(big)
+		assertConfigError(t, err, -1, "config is too large", "consult: read config: config is too large: over 65536 bytes")
+	})
+	t.Run("swapped while opening", func(t *testing.T) {
+		path, _ := writeConfig(t, goodConfig)
+		other, _ := writeConfig(t, goodConfig)
+		restore := afterConfigLstat
+		t.Cleanup(func() { afterConfigLstat = restore })
+		afterConfigLstat = func(string) {
+			afterConfigLstat = nil
+			if err := os.Rename(other, path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := Load(path)
+		assertConfigError(t, err, -1, "config file identity changed while opening", "consult: read config: config file identity changed while opening")
+	})
+	t.Run("command permissions", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix mode and ownership checks only")
+		}
+		path, cmd := writeConfig(t, goodConfig)
+		if err := os.Chmod(cmd, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(path)
+		assertConfigError(t, err, 0, "command must not be group- or world-writable", "consult: consultant 0: command must not be group- or world-writable")
+		if err := os.Chmod(cmd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Dir(cmd)
+		if err := os.Chmod(dir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		_, err = Load(path)
+		assertConfigError(t, err, 0, "command and each folder above it must be owned by root or you, be real folders, and not be writable by others without the sticky bit",
+			"consult: consultant 0: path directories must not be group- or world-writable without the sticky bit")
+	})
+	t.Run("missing file is no rule", func(t *testing.T) {
+		_, err := Load(filepath.Join(realTempDir(t), "missing.json"))
+		if ce := (*ConfigError)(nil); err == nil || errors.As(err, &ce) || !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("err = %v, want an unreadable file with no rule", err)
+		}
+	})
+}
+
+// assertConfigError checks err's ConfigError and its unchanged Error().
+func assertConfigError(t *testing.T, err error, consultant int, rule, text string) {
+	t.Helper()
+	ce := (*ConfigError)(nil)
+	if !errors.As(err, &ce) {
+		t.Fatalf("err = %v, want a *ConfigError", err)
+	}
+	if ce.Consultant != consultant || ce.Rule != rule {
+		t.Errorf("ConfigError = {%d, %q}, want {%d, %q}", ce.Consultant, ce.Rule, consultant, rule)
+	}
+	if err.Error() != text {
+		t.Errorf("Error() =\n%q\nwant\n%q", err.Error(), text)
 	}
 }

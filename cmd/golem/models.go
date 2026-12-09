@@ -99,7 +99,9 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	if jsonOut {
 		doc, err = loadDocumentFor(configPath)
 		if err != nil {
-			return err
+			// Typed here, not in loadDocumentFor: ops reaches that loader and
+			// prints only the diagnostic (opsLoadError).
+			return newIndexRefusal(configLoadFacts(configPath, err), "%w", err)
 		}
 		if doc == nil {
 			if err := ctx.Err(); err != nil {

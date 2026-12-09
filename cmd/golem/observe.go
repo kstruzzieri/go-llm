@@ -42,25 +42,26 @@ func newObserv(getenv func(string) string, root string, trace, telemetry bool, c
 	}
 	base, err := dataDirBase(getenv)
 	if err != nil {
-		return nil, err
+		return nil, &dataPathError{err: err}
 	}
 	o := &observ{trace: trace, telemetry: telemetry, clock: clock}
 	if trace {
 		o.traceDir = filepath.Join(base, "golem", "traces")
 		if err := validatePathOutsideWorkspace(o.traceDir, root); err != nil {
-			return nil, err
+			return nil, &dataPathError{path: o.traceDir, err: err}
 		}
 		if err := os.MkdirAll(o.traceDir, sessionDirMode); err != nil {
-			return nil, fmt.Errorf("golem: create trace dir: %w", err)
+			return nil, newIndexRefusal([]string{withErrno("the trace folder "+dataPathField(o.traceDir)+" could not be created", err)}, "golem: create trace dir: %w", err)
 		}
 	}
 	if telemetry {
 		o.telemetryPath = filepath.Join(base, "golem", "telemetry.jsonl")
 		if err := validatePathOutsideWorkspace(o.telemetryPath, root); err != nil {
-			return nil, err
+			return nil, &dataPathError{path: o.telemetryPath, err: err}
 		}
-		if err := os.MkdirAll(filepath.Dir(o.telemetryPath), sessionDirMode); err != nil {
-			return nil, fmt.Errorf("golem: create telemetry dir: %w", err)
+		dir := filepath.Dir(o.telemetryPath)
+		if err := os.MkdirAll(dir, sessionDirMode); err != nil {
+			return nil, newIndexRefusal([]string{withErrno("the telemetry folder "+dataPathField(dir)+" could not be created", err)}, "golem: create telemetry dir: %w", err)
 		}
 	}
 	return o, nil

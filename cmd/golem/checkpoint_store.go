@@ -88,12 +88,43 @@ func checkpointDBPath(getenv func(string) string, root string) (string, error) {
 // openCheckpointStore acquires this workspace's exclusive checkpoint lease,
 // opens (creating if missing) the hardened DB, migrates to the current schema, and
 // re-secures every on-disk file. Any failure releases whatever was acquired
-// and returns the error: -allow-write startup fails closed on it (D6).
+// and returns the error: -allow-write startup fails closed on it (D6). A
+// failure nothing below speaks for names the store's path and errno words
+// (#917), for startup and /allow-write alike.
 func openCheckpointStore(ctx context.Context, getenv func(string) string, root string) (*checkpointStore, error) {
 	path, err := checkpointDBPath(getenv, root)
 	if err != nil {
 		return nil, err
 	}
+	s, err := openCheckpointStoreAt(ctx, path, root)
+	if err != nil {
+		if facts := checkpointFacts("the checkpoint store at "+dataPathField(path)+" could not be opened", err); facts != nil {
+			return nil, newIndexRefusal(facts, "%w", err)
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+// checkpointFacts is fact with err's errno words, for a checkpoint step's
+// failure, or nil when err already speaks: golem's own words below it, the
+// lease (its line names the lock file) or an interruption.
+func checkpointFacts(fact string, err error) []string {
+	if describeFailure(err).recognized() || errors.Is(err, errCheckpointLeaseHeld) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return []string{withErrno(fact, err)}
+}
+
+// checkpointStepError is a startup checkpoint step's failure as run reports
+// it: format's text, unwrapping to err, with fact unless err speaks for
+// itself (checkpointFacts).
+func checkpointStepError(fact, format string, err error) error {
+	return newIndexRefusal(checkpointFacts(fact, err), format, err)
+}
+
+// openCheckpointStoreAt is openCheckpointStore's work at the resolved path.
+func openCheckpointStoreAt(ctx context.Context, path, root string) (*checkpointStore, error) {
 	if err := validatePathOutsideWorkspace(path, root); err != nil {
 		return nil, &dataPathError{path: path, err: err}
 	}

@@ -12,9 +12,16 @@ import (
 
 func validateCommandPermissions(path string, info os.FileInfo) error {
 	if info.Mode().Perm()&0o022 != 0 {
-		return errors.New("command must not be group- or world-writable")
+		return configError("command must not be group- or world-writable", errors.New("command must not be group- or world-writable"))
 	}
-	return validatePathTrust(path, info)
+	if err := validatePathTrust(path, info); err != nil {
+		rule := "command and each folder above it must be owned by root or you, be real folders, and not be writable by others without the sticky bit"
+		if errno := syscall.Errno(0); errors.As(err, &errno) {
+			rule = "a folder above command could not be checked"
+		}
+		return configError(rule, err)
+	}
+	return nil
 }
 
 // Both executable paths and temp parents must resist replacement by other

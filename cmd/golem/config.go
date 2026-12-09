@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -39,7 +38,7 @@ func loadConfig(path string) (*config.Config, config.Origin, error) {
 	if path != "" {
 		cfg, err := config.Load(path)
 		if err != nil {
-			return nil, config.Origin{}, fmt.Errorf("golem: load config %q: %w", path, err)
+			return nil, config.Origin{}, newIndexRefusal(configLoadFacts(path, err), "golem: load config %q: %w", path, err)
 		}
 		return cfg, config.Origin{Source: config.OriginExplicit, Path: absoluteConfigPath(path)}, nil
 	}
@@ -48,10 +47,43 @@ func loadConfig(path string) (*config.Config, config.Origin, error) {
 		if errors.Is(err, config.ErrConfigNotFound) {
 			return nil, config.Origin{}, nil
 		}
-		return nil, config.Origin{}, withKeyRefusalRemedy(fmt.Errorf("golem: discover config: %w", err))
+		return nil, config.Origin{}, withKeyRefusalRemedy(newIndexRefusal(configLoadFacts("", err), "golem: discover config: %w", err))
 	}
 	origin.Path = absoluteConfigPath(origin.Path)
 	return cfg, origin, nil
+}
+
+// configName is the models.json a load failed on, as the user named it: the
+// -config path, else GO_LLM_CONFIG's, else the discovered file.
+func configName(path string) string {
+	if path == "" {
+		env, ok := os.LookupEnv("GO_LLM_CONFIG")
+		if !ok {
+			return "the discovered models.json"
+		}
+		path = env
+	}
+	return "models.json " + cappedQuotedField(path)
+}
+
+// configLoadFacts is a models.json load failure in golem's words: the file
+// with errno words when it could not be read, else its diagnostic code and
+// subject (control-free and bounded by config), and the key-refusal remedy.
+// Never the error's text, which can quote a base_url's password.
+func configLoadFacts(path string, err error) []string {
+	name := configName(path)
+	d, ok := config.DiagnosticOf(err)
+	if !ok || d.Code == config.CodeIO {
+		return []string{withErrno(name+" could not be read", err)}
+	}
+	fact := name + ": " + string(d.Code)
+	if d.Subject != "" {
+		fact += " " + d.Subject
+	}
+	if d.Code == config.CodeKeyReferenceRefused {
+		return []string{fact, keyRefusalRemedy}
+	}
+	return []string{fact}
 }
 
 // absoluteConfigPath makes a relative config path absolute at load time. On

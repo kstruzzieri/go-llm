@@ -2,8 +2,9 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -180,7 +181,10 @@ func declareToolchain(ctx context.Context, policy agenttools.SandboxConfig, f fl
 			typed[i], err = filepath.Abs(root)
 		}
 		if err != nil {
-			return policy, fmt.Errorf("golem: -sandbox-read-root: %w", err)
+			return policy, newIndexRefusal([]string{
+				withErrno("-sandbox-read-root "+cappedQuotedField(root)+" is not usable as a toolchain root", err),
+				"pass a toolchain directory outside the workspace and golem's data stores"},
+				"golem: -sandbox-read-root: %w", err)
 		}
 		roots[i] = canon
 	}
@@ -194,7 +198,7 @@ func declareToolchain(ctx context.Context, policy agenttools.SandboxConfig, f fl
 	if f.sandboxDeveloperDir {
 		dir, err := activeDeveloperDirectory(ctx)
 		if err != nil {
-			return policy, fmt.Errorf("golem: -sandbox-developer-dir: %w", err)
+			return policy, newIndexRefusal(developerDirFacts(err), "golem: -sandbox-developer-dir: %w", err)
 		}
 		policy.DeveloperDirectory = dir
 	}
@@ -218,6 +222,52 @@ func rebaseUnderRoot(path string, typed, canon []string) string {
 		}
 	}
 	return out
+}
+
+// developerDirFacts is a failed -sandbox-developer-dir in golem's words:
+// macOS's own requirement, the Command Line Tools repair when Xcode is
+// selected, else errno words. Never xcode-select's output: its stderr rides in
+// the error's text.
+func developerDirFacts(err error) []string {
+	switch {
+	case runtime.GOOS != "darwin":
+		return []string{"-sandbox seatbelt needs macOS"}
+	case errors.Is(err, errors.ErrUnsupported):
+		return []string{"-sandbox-developer-dir needs the standalone Command Line Tools as the active developer directory",
+			`run "sudo xcode-select --switch /Library/Developer/CommandLineTools", then run golem again`}
+	}
+	return []string{withErrno("-sandbox-developer-dir: the active developer directory could not be read", err)}
+}
+
+// sandboxRefusal is a native sandbox ValidateSandbox refused for this host:
+// the OS the runtime needs when this is not it, else the runtime with errno
+// words, then the repairs, the declared toolchain's first. strict marks the
+// network-denied copy -strict-approval checks. Error() is the text it
+// replaced, and it unwraps to err.
+func sandboxRefusal(policy agenttools.SandboxConfig, strict bool, err error) error {
+	rt := string(policy.Runtime) // validated: seatbelt or bwrap
+	var facts []string
+	switch {
+	case policy.Runtime == agenttools.SandboxRuntimeBwrap && runtime.GOOS != "linux":
+		facts = []string{"-sandbox bwrap needs Linux"}
+	case policy.Runtime == agenttools.SandboxRuntimeSeatbelt && runtime.GOOS != "darwin":
+		facts = []string{"-sandbox seatbelt needs macOS"}
+	default:
+		facts = []string{withErrno("-sandbox "+rt+" could not be set up for this workspace", err)}
+		if len(policy.ReadOnlyRoots)+len(policy.Env)+len(policy.TempEnv) > 0 {
+			facts = append(facts, "check the -sandbox-read-root, -sandbox-env and -sandbox-temp-env values")
+		}
+		if policy.Runtime == agenttools.SandboxRuntimeBwrap {
+			facts = append(facts, "check that bubblewrap is installed at /usr/bin/bwrap and user namespaces are allowed, or run without -sandbox")
+		} else {
+			facts = append(facts, "check that sandbox-exec runs on this Mac, or run without -sandbox")
+		}
+	}
+	if strict {
+		facts[0] = "with -strict-approval, " + facts[0]
+		return newIndexRefusal(facts, "golem: sandbox: network-denied variant for -strict-approval: %w", err)
+	}
+	return newIndexRefusal(facts, "golem: sandbox: %w", err)
 }
 
 // validateSandbox is agenttools.ValidateSandbox, replaceable only by this

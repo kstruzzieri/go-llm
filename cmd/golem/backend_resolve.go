@@ -27,20 +27,20 @@ import (
 func validateBaseURLOverride(raw, source string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
-		return "", fmt.Errorf("golem: %s: value is empty; pass the openai-compat server root, e.g. http://127.0.0.1:8081", source)
+		return "", golemText(fmt.Sprintf("golem: %s: value is empty; pass the openai-compat server root, e.g. http://127.0.0.1:8081", source))
 	}
 	u, err := url.ParseRequestURI(v)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("golem: %s: URL %s must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v))
+		return "", golemText(fmt.Sprintf("golem: %s: URL %s must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v)))
 	}
 	// ParseRequestURI keeps "#" as a literal path byte (request-URIs carry no
 	// fragment), but the client's own url.Parse of the final concatenated URL
 	// WOULD treat it as a fragment delimiter — so check the raw value too.
 	if u.RawQuery != "" || u.ForceQuery || strings.Contains(v, "#") {
-		return "", fmt.Errorf("golem: %s: URL %s (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v))
+		return "", golemText(fmt.Sprintf("golem: %s: URL %s (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, quotedBaseURL(v)))
 	}
 	if p := strings.TrimRight(u.Path, "/"); strings.HasSuffix(p, "/v1") {
-		return "", fmt.Errorf("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %s", source, quotedBaseURL(v))
+		return "", golemText(fmt.Sprintf("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %s", source, quotedBaseURL(v)))
 	}
 	return v, nil
 }

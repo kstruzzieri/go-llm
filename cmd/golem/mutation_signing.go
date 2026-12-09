@@ -59,7 +59,7 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 		if kid := signing.PublishedKeyIDOf(err); kid != "" {
 			identityReceipt(kid)
 		}
-		return nil, nil, fmt.Errorf("golem: signing key: %w", checkpointDisplayError{cause: err})
+		return nil, nil, newIndexRefusal(signingKeyFacts(keyPath, err), "golem: signing key: %w", checkpointDisplayError{cause: err})
 	}
 	if created {
 		identityReceipt(signer.KeyID())
@@ -148,3 +148,28 @@ func (e mutationHistoryError) Error() string {
 	return "golem: mutation receipt history invalid or unavailable; writes disabled"
 }
 func (e mutationHistoryError) Unwrap() error { return e.cause }
+
+// humanFacts is the refusal with its cause's errno words only: the cause can
+// carry unchecked record bytes.
+func (e mutationHistoryError) humanFacts() []string {
+	return []string{withErrno("the checkpoint receipt history could not be verified, so writes are disabled", e.cause)}
+}
+
+// signingKeyFacts is a signing key that could not be loaded or created, by
+// signing's sentinels: the key file golem chose and its repair, or errno
+// words. Never the error's text, which names modes and paths it chose.
+func signingKeyFacts(keyPath string, err error) []string {
+	switch {
+	case errors.Is(err, signing.ErrInsecureKeyFile):
+		return []string{"the signing key file " + dataPathField(keyPath) + " has insecure permissions or ownership",
+			"chmod 600 it and make sure you own it, then run golem again"}
+	case errors.Is(err, signing.ErrInsecureKeyDirectory):
+		return []string{"the signing key's folder is not a real folder only you can open",
+			"chmod 700 it and make sure you own it, then run golem again"}
+	case errors.Is(err, signing.ErrKeyFileNotRegular):
+		return []string{"the signing key file " + dataPathField(keyPath) + " is not a regular file"}
+	case errors.Is(err, signing.ErrKeyFileDurability):
+		return []string{withErrno("golem could not confirm the signing key was saved durably", err)}
+	}
+	return []string{withErrno("the signing key could not be loaded", err)}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
@@ -37,16 +39,29 @@ const delegateUseCase = "coding"
 // -delegate must not silently no-op.
 func resolveDelegateChain(cfg *config.Config, role string) ([]string, error) {
 	if cfg == nil {
-		return nil, fmt.Errorf("golem: -delegate requires a models.json with a %q role; none found", role)
+		return nil, newIndexRefusal([]string{"-delegate needs a models.json that defines the role " + cappedQuotedField(role)},
+			"golem: -delegate requires a models.json with a %q role; none found", role)
 	}
 	chain, err := cfg.RoleChain(role)
 	if err != nil {
-		return nil, fmt.Errorf("golem: -delegate-role %q: %w", role, err)
+		return nil, newIndexRefusal(roleFacts("-delegate-role", role, cfg), "golem: -delegate-role %q: %w", role, err)
 	}
 	if len(chain) == 0 {
-		return nil, fmt.Errorf("golem: -delegate-role %q resolved to an empty chain", role)
+		return nil, newIndexRefusal([]string{"-delegate-role " + cappedQuotedField(role) + " resolved to no models"},
+			"golem: -delegate-role %q resolved to an empty chain", role)
 	}
 	return chain, nil
+}
+
+// roleFacts names a -delegate-role or -dispatch-role models.json cannot
+// resolve: a role it does not define, or one whose fallbacks fail, then the
+// repair. Never the config's own error text.
+func roleFacts(flag, role string, cfg *config.Config) []string {
+	name := flag + " " + cappedQuotedField(role)
+	if _, ok := cfg.Models[role]; !ok {
+		return []string{name + " is not a role in models.json", "pass a role models.json defines under models, or add it there"}
+	}
+	return []string{name + "'s fallbacks could not be resolved in models.json", "check that role's fallbacks in models.json"}
 }
 
 // buildDelegateTool returns the delegate_code tool backed by a caller pinned
@@ -144,14 +159,16 @@ func resolveDispatchChain(cfg *config.Config, role string, parent providerbootst
 		return entries, nil
 	}
 	if cfg == nil {
-		return nil, fmt.Errorf("golem: -dispatch-role requires a models.json with a %q role; none found", role)
+		return nil, newIndexRefusal([]string{"-dispatch-role needs a models.json that defines the role " + cappedQuotedField(role)},
+			"golem: -dispatch-role requires a models.json with a %q role; none found", role)
 	}
 	resolved, err := cfg.RoleChainEntries(role)
 	if err != nil {
-		return nil, fmt.Errorf("golem: -dispatch-role %q: %w", role, err)
+		return nil, newIndexRefusal(roleFacts("-dispatch-role", role, cfg), "golem: -dispatch-role %q: %w", role, err)
 	}
 	if len(resolved) == 0 {
-		return nil, fmt.Errorf("golem: -dispatch-role %q resolved to an empty chain", role)
+		return nil, newIndexRefusal([]string{"-dispatch-role " + cappedQuotedField(role) + " resolved to no models"},
+			"golem: -dispatch-role %q resolved to an empty chain", role)
 	}
 	return resolved, nil
 }
@@ -280,9 +297,40 @@ func newDispatchTool(caller agent.ModelCaller, f flags, budget agent.Budget, fan
 func buildExecTools(root string, manager *agenttools.BackgroundManager, opts agenttools.ExecToolsOptions) ([]agent.Tool, error) {
 	tools, err := agenttools.NewExecToolsWithBackgroundOptions(root, manager, opts)
 	if err != nil {
-		return nil, fmt.Errorf("golem: build exec tools: %w", err)
+		err = fmt.Errorf("golem: build exec tools: %w", err)
+		if opts.Scratch.Enabled {
+			return nil, scratchRefusal(err, root, scratchTempBase())
+		}
+		return nil, err
 	}
 	return tools, nil
+}
+
+// scratchTempBase mirrors agent/tools' scratch parent: fixed policy paths on
+// darwin and linux, the OS default elsewhere.
+// ponytail: a mirror, not an export; keep it in step with agent/tools/scratch.go.
+func scratchTempBase() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "/private/tmp"
+	case "linux":
+		return "/tmp"
+	}
+	return os.TempDir()
+}
+
+// scratchRefusal names -scratch's temporary folder when it is why the exec
+// tools could not be built: inside the workspace (only a -root that contains
+// it puts it there), or unusable. Any other failure is returned unchanged.
+func scratchRefusal(err error, root, base string) error {
+	if errors.Is(validatePathOutsideWorkspace(base, root), pathguard.ErrInsideRoot) {
+		return newIndexRefusal([]string{"-scratch needs a temporary folder outside the workspace, but " + dataPathField(base) + " is inside it",
+			"pass a -root that does not contain it, then run golem again"}, "%w", err)
+	}
+	if _, serr := os.Stat(base); serr != nil {
+		return newIndexRefusal([]string{withErrno("golem could not set up -scratch temporary storage", serr)}, "%w", err)
+	}
+	return err
 }
 
 // buildExecMount is the ONE exec-mount seam (#372 D11): the background

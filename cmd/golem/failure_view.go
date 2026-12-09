@@ -31,6 +31,7 @@ const (
 	modelRestoreText           = "the recipe's model could not be restored"
 	parallelLockReleaseText    = "cleanup of the parallel workspace lock failed"
 	promotionRollbackText      = "golem could not roll back the promoted source, so the workspace may be partly changed"
+	checkpointCloseText        = "the checkpoint store did not close cleanly"
 )
 
 // failureView is what a human line may say about a failure (#917): golem's
@@ -244,9 +245,10 @@ func admissionFacts(err error) []string {
 // lifecycleFacts are the sentences of the failures joined beside a main one,
 // wherever they sit: a typed-ahead discard (run's last step), a line-source
 // close (withLineSource), a recipe model restore (runOnceWithRecipeHint), a
-// parallel workspace lock release (runCohort) and a promotion rollback
-// (parallelRollbackError). A bare errModelRestoreFailed counts as a restore
-// failure too. isLifecycle lists the same types.
+// parallel workspace lock release (runCohort), a promotion rollback
+// (parallelRollbackError) and a checkpoint store's close (run's deferred
+// closes). A bare errModelRestoreFailed counts as a restore failure too.
+// isLifecycle lists the same types.
 func lifecycleFacts(err error) []string {
 	var facts []string
 	if discard := (*typeaheadDiscardError)(nil); errors.As(err, &discard) {
@@ -263,6 +265,9 @@ func lifecycleFacts(err error) []string {
 	}
 	if rollback := (*promotionRollbackError)(nil); errors.As(err, &rollback) {
 		facts = append(facts, promotionRollbackText)
+	}
+	if closeErr := (*checkpointCloseError)(nil); errors.As(err, &closeErr) {
+		facts = append(facts, checkpointCloseText)
 	}
 	return facts
 }
@@ -457,12 +462,30 @@ func (e *commandConsentError) Error() string { return e.err.Error() }
 
 func (e *commandConsentError) Unwrap() error { return e.err }
 
+// checkpointCloseError is a checkpoint store that failed to close, joined
+// beside run's own error by its deferred close. Its Error() is the close
+// error's text, as before; its sentence is a lifecycle fact.
+type checkpointCloseError struct{ cause error }
+
+func (e *checkpointCloseError) Error() string { return e.cause.Error() }
+
+func (e *checkpointCloseError) Unwrap() error { return e.cause }
+
+// checkpointClosed types a checkpoint store's close error, and is untyped nil
+// for a clean close, so errors.Join drops it as it did.
+func checkpointClosed(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &checkpointCloseError{cause: err}
+}
+
 // isLifecycle reports a failure golem joins beside the one it reports.
 // lifecycleFacts lists the same types.
 func isLifecycle(err error) bool {
 	switch err.(type) {
 	case *typeaheadDiscardError, *lineSourceCloseError, *modelRestoreError,
-		*parallelLockReleaseError, *promotionRollbackError:
+		*parallelLockReleaseError, *promotionRollbackError, *checkpointCloseError:
 		return true
 	}
 	return false

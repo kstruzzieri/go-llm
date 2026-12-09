@@ -999,6 +999,24 @@ func golemLine(s string) string {
 	return "golem: " + strings.TrimPrefix(s, "golem: ")
 }
 
+// rootRepair is the way out of a -root golem cannot use.
+const rootRepair = "pass an existing directory to -root, or run golem from it"
+
+// rootFact names the -root that failed and what is wrong with it: the typed
+// value, or the working directory when -root kept its default.
+func rootFact(typed, what string) string {
+	if typed == "." {
+		return "the working directory " + what
+	}
+	return "-root " + cappedQuotedField(typed) + " " + what
+}
+
+// rootRefusal is a -root that could not be resolved. Its Error() is the
+// "resolve root: " text it replaced.
+func rootRefusal(typed string, err error) error {
+	return newIndexRefusal([]string{withErrno(rootFact(typed, "could not be resolved"), err), rootRepair}, "resolve root: %w", err)
+}
+
 // renderFatalPreflight is main's final text for a failed chain check: one
 // summary and every entry, worded for a startup that does not happen, with
 // their Detail: lines when verbose. The backend warnings folded into the
@@ -1258,10 +1276,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	root, err := filepath.Abs(f.root)
 	if err != nil {
-		return maybeUsageError(fmt.Errorf("resolve root: %w", err), headlessExitApplies(f))
+		return maybeUsageError(rootRefusal(f.root, err), headlessExitApplies(f))
 	}
 	if root, err = filepath.EvalSymlinks(root); err != nil {
-		return maybeUsageError(fmt.Errorf("resolve root: %w", err), headlessExitApplies(f))
+		return maybeUsageError(rootRefusal(f.root, err), headlessExitApplies(f))
 	}
 	// #576: a native backend this host cannot honor fails here, before any
 	// config, store, session, MCP connection or provider is touched, and never
@@ -1275,7 +1293,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return err
 		}
 		if err := validateSandbox(sandbox, root); err != nil {
-			return fmt.Errorf("golem: sandbox: %w", err)
+			return sandboxRefusal(sandbox, false, err)
 		}
 		// #584: -strict-approval runs an exposed conversation's commands on
 		// the network-denied copy; a copy this host cannot run refuses here.
@@ -1283,7 +1301,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			denied := sandbox
 			denied.AllowNetwork = false
 			if err := validateSandbox(denied, root); err != nil {
-				return fmt.Errorf("golem: sandbox: network-denied variant for -strict-approval: %w", err)
+				return sandboxRefusal(denied, true, err)
 			}
 		}
 	}
@@ -1408,7 +1426,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	eff, err := providerbootstrap.Materialize(cfg, f.ollamaURL, ocProv, ocURL)
 	if err != nil {
-		return maybeUsageError(err, headlessExitApplies(f))
+		return maybeUsageError(ollamaURLRefusal(err, cfg, f.ollamaURL), headlessExitApplies(f))
 	}
 	// Retained on sess.selection: a mid-session /model set plans its
 	// candidate under the SAME options, so the two plans cannot disagree
@@ -1979,7 +1997,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// The ledger event fires only when a late resource actually existed,
 		// so sessions that never mounted keep their exact shutdown sequence.
 		hadLate := sess.lateStore != nil || sess.lateManager != nil
-		runErr = errors.Join(runErr, sess.closeLateMounts())
+		runErr = errors.Join(runErr, checkpointClosed(sess.closeLateMounts()))
 		if hadLate && hooks.closed != nil {
 			hooks.closed("late-mounts")
 		}
@@ -2003,7 +2021,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		if cerr != nil {
 			return fmt.Errorf("golem: checkpoint store: %w", cerr)
 		}
-		defer func() { runErr = errors.Join(runErr, cpStore.Close()) }()
+		defer func() { runErr = errors.Join(runErr, checkpointClosed(cpStore.Close())) }()
 		if hooks.afterCheckpointOpen != nil {
 			if err := hooks.afterCheckpointOpen(cpStore); err != nil {
 				return err
@@ -2014,11 +2032,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return werr
 		}
 		if rerr := j.recoverStartup(ctx, receipt); rerr != nil {
-			return fmt.Errorf("golem: checkpoint recovery: %w", rerr)
+			return checkpointStepError("checkpoint recovery could not finish", "golem: checkpoint recovery: %w", rerr)
 		}
 		n, ierr := cpStore.countState(ctx, checkpointUndoing)
 		if ierr != nil {
-			return fmt.Errorf("golem: checkpoint state: %w", ierr)
+			return checkpointStepError("the checkpoint store could not be read", "golem: checkpoint state: %w", ierr)
 		}
 		undoPending = n
 		mounted := wt
@@ -2294,7 +2312,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	obsv, err := newObserv(os.Getenv, root, f.trace, f.telemetry, time.Now)
 	if err != nil {
-		return fmt.Errorf("golem: observability setup: %w", err)
+		return withLead("golem: observability setup: ", err)
 	}
 
 	budget := prep.budget
@@ -2326,6 +2344,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		Orchestrator:       orch,
 	})
 	if err != nil {
+		// A -root that names a file resolves; the runtime refuses it here.
+		if fi, serr := os.Stat(root); serr == nil && !fi.IsDir() {
+			return newIndexRefusal([]string{rootFact(f.root, "is not a directory"), rootRepair}, "%w", err)
+		}
 		return err
 	}
 	defer func() {

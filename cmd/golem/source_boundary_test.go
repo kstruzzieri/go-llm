@@ -42,8 +42,9 @@ func TestSourceConfigFailureAtCLI(t *testing.T) {
 	if err := os.WriteFile(document, []byte("note"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	exit, stdout, stderr := runFinishedEnv(t, nil, "source", "add", "-config", filepath.Join(root, "missing.json"), "-root", root, document)
-	if exit != 1 || stdout != "" || stderr != "golem: source add failed: models.json: io\n" {
+	missing := filepath.Join(root, "missing.json")
+	exit, stdout, stderr := runFinishedEnv(t, nil, "source", "add", "-config", missing, "-root", root, document)
+	if exit != 1 || stdout != "" || stderr != "golem: source add failed: models.json "+cappedQuotedField(missing)+" could not be read (no such file or directory)\n" {
 		t.Fatalf("exit %d, stdout %q, stderr %q", exit, stdout, stderr)
 	}
 }

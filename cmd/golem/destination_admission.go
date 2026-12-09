@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -89,12 +90,15 @@ func newDestinationAdmission(cfg destinationAdmissionConfig) (*destinationAdmiss
 		return nil, err
 	}
 	allowed := make([]provider.Destination, 0, len(cfg.AllowFlags))
-	for _, raw := range cfg.AllowFlags {
+	for i, raw := range cfg.AllowFlags {
 		d, err := provider.ParseDestinationFlag(raw)
 		if err != nil {
 			// Never echo the raw flag: it may carry the very credential the
-			// destination identity refuses to hold.
-			return nil, fmt.Errorf("golem: -allow-destination: %w", err)
+			// destination identity refuses to hold. Its position is named.
+			return nil, newIndexRefusal([]string{
+				"-allow-destination value " + strconv.Itoa(i+1) + ` is not "<provider>/<base URL>"`,
+				"pass the provider's name and canonical base URL, e.g. local/http://127.0.0.1:8081"},
+				"golem: -allow-destination: %w", err)
 		}
 		allowed = append(allowed, d)
 	}
@@ -537,6 +541,9 @@ func startupPromptYN(in io.Reader, out io.Writer) func(context.Context, string) 
 				}
 				line = append(line, buf[0])
 			}
+			if errors.Is(err, io.EOF) {
+				return false, newIndexRefusal([]string{"the startup question got no answer before input ended"}, "%w", err)
+			}
 			if err != nil {
 				return false, err
 			}
@@ -619,6 +626,30 @@ func (a *destinationAdmission) effectiveConfigForDiscovery(raw *config.Config) *
 	return raw
 }
 
+// ollamaURLRefusal names -ollama-url when it is the base URL Materialize
+// refused: it was given, its server is the one it overrides (the default
+// Ollama with no models.json, or a provider named "ollama" speaking that
+// format) and it fails NewDestination on its own. A config with no providers
+// (config validation refuses one first) is Materialize's other refusal. Any
+// other failure is returned unchanged.
+func ollamaURLRefusal(err error, cfg *config.Config, ollamaURL string) error {
+	if cfg != nil && len(cfg.Providers) == 0 {
+		return newIndexRefusal([]string{"models.json configures no providers"}, "%w", err)
+	}
+	if ollamaURL == "" || !errors.Is(err, provider.ErrDestinationInvalid) {
+		return err
+	}
+	if cfg != nil {
+		if pc, ok := cfg.Providers["ollama"]; !ok || (pc.APIFormat != "" && pc.APIFormat != "ollama") {
+			return err
+		}
+	}
+	if _, derr := provider.NewDestination("ollama", ollamaURL); derr == nil {
+		return err
+	}
+	return newIndexRefusal([]string{"-ollama-url is not a valid server URL", "pass the server root, e.g. http://127.0.0.1:11434"}, "%w", err)
+}
+
 // admitForSubcommand is the shared noninteractive admission sequence for the
 // semantic one-shot subcommands (models/index/source): materialize, plan,
 // render, admit via the exact -allow-destination set — NEVER a prompt (D10;
@@ -639,7 +670,7 @@ func admitForSubcommand(
 ) (*provider.DestinationGate, *providerbootstrap.NetworkPlan, *destinationAdmission, error) {
 	eff, err := providerbootstrap.Materialize(cfg, ollamaOverride, ocProv, ocURL)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, ollamaURLRefusal(err, cfg, ollamaOverride)
 	}
 	netPlan, err := providerbootstrap.BuildNetworkPlan(eff, routes, opts)
 	if err != nil {
