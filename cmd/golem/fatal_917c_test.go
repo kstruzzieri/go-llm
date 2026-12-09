@@ -1333,22 +1333,45 @@ func TestConfigLoadFacts(t *testing.T) {
 	// -p, -p's JSON and golem models -json share the line.
 	t.Run("provider base_url", func(t *testing.T) {
 		tmp := t.TempDir()
-		write := func(t *testing.T, baseURL string) string {
+		// write is a models.json whose agent model is on the first provider.
+		write := func(t *testing.T, providers ...[2]string) string {
 			cfg := filepath.Join(t.TempDir(), "models.json")
-			body := `{"providers":{"local":{"base_url":"` + baseURL + `","api_format":"openai-compat"}},` +
-				`"models":{"agent":{"name":"agent-model","provider":"local","type":"dense","context_window":32768,"capabilities":["chat"]}},"defaults":{"agent":"agent"}}`
+			var entries []string
+			for _, p := range providers {
+				entries = append(entries, strconv.Quote(p[0])+`:{"base_url":"`+p[1]+`","api_format":"openai-compat"}`)
+			}
+			body := `{"providers":{` + strings.Join(entries, ",") + `},` +
+				`"models":{"agent":{"name":"agent-model","provider":` + strconv.Quote(providers[0][0]) + `,"type":"dense","context_window":32768,"capabilities":["chat"]}},"defaults":{"agent":"agent"}}`
 			if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			return cfg
 		}
+		userinfo := "http://user:" + hostileMarker + "@127.0.0.1:1"
 		for _, tc := range []struct {
-			name, baseURL, line string
+			name      string
+			providers [][2]string
+			line      string
+			errPrefix string
 		}{
-			{"userinfo", "http://user:" + hostileMarker + "@127.0.0.1:1", `golem: provider "local": its base_url must not carry a user name or password; fix its base_url in models.json`},
-			{"another rule", "http://127.0.0.1:1/a/../" + hostileMarker, `golem: provider "local": its base_url is not a valid destination; fix its base_url in models.json`},
+			{"userinfo", [][2]string{{"local", userinfo}},
+				`golem: provider "local": its base_url must not carry a user name or password; fix its base_url in models.json`,
+				`providerbootstrap: provider: invalid destination: provider "local": `},
+			{"another rule", [][2]string{{"local", "http://127.0.0.1:1/a/../" + hostileMarker}},
+				`golem: provider "local": its base_url is not a valid destination; fix its base_url in models.json`,
+				`providerbootstrap: provider: invalid destination: provider "local": `},
+			// A key config accepts and NewDestination refuses, with a valid
+			// URL: the URL is not blamed (#917 NB2).
+			{"name with a line separator", [][2]string{{"lo\u2028cal", "http://127.0.0.1:1"}},
+				`golem: provider "lo\u2028cal": its name or base_url is not a valid destination; fix this provider's entry in models.json`,
+				`providerbootstrap: provider: invalid destination: `},
+			// Two refused providers: Materialize's map order picked one golem
+			// cannot see, so neither is named.
+			{"two invalid providers", [][2]string{{"local", userinfo}, {"other", userinfo}},
+				`golem: a provider in models.json: its name or base_url is not a valid destination; fix this provider's entry in models.json`,
+				`providerbootstrap: provider: invalid destination: provider "`},
 		} {
-			cfg := write(t, tc.baseURL)
+			cfg := write(t, tc.providers...)
 			for _, mode := range []struct {
 				name string
 				args []string
@@ -1362,7 +1385,7 @@ func TestConfigLoadFacts(t *testing.T) {
 				t.Run(tc.name+" "+mode.name, func(t *testing.T) {
 					got := runC2(t, nil, mode.args...)
 					wantC2(t, got, tc.line, mode.exit)
-					if !errors.Is(got.err, provider.ErrDestinationInvalid) || !strings.HasPrefix(got.err.Error(), "providerbootstrap: provider: invalid destination: provider \"local\": ") {
+					if !errors.Is(got.err, provider.ErrDestinationInvalid) || !strings.HasPrefix(got.err.Error(), tc.errPrefix) {
 						t.Errorf("Error() = %v", got.err)
 					}
 				})

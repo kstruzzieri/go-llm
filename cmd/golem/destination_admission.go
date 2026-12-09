@@ -632,12 +632,16 @@ func (a *destinationAdmission) effectiveConfigForDiscovery(raw *config.Config) *
 // ollamaURLRefusal names the base URL Materialize refused. -ollama-url when
 // it was given, its server is the one it overrides (the default Ollama with
 // no models.json, or a provider named "ollama" speaking that format) and it
-// fails NewDestination on its own; else the first models.json provider, by
-// name, whose own base_url fails it (#917 LC1), skipping the one -base-url
-// replaced (overridden): the key the user typed, and golem's own url.Parse
-// to say a user name or password is why, never the URL or the error's text.
-// A config with no providers (config validation refuses one first) is
-// Materialize's other refusal. Any other failure is returned unchanged.
+// fails NewDestination on its own; else the models.json providers whose own
+// name and base_url NewDestination refuses (#917 LC1, NB2), skipping one an
+// override replaced (overridden). Exactly one is named by the key the user
+// typed; with more, Materialize's map order picked one golem cannot see, so
+// none is named. The base_url is blamed only where golem's own check puts
+// the fault: its url.Parse finds a user name or password, or NewDestination
+// refuses the URL under a valid placeholder name; otherwise the name or the
+// URL is. Never the URL or the error's text. A config with no providers
+// (config validation refuses one first) is Materialize's other refusal. Any
+// other failure is returned unchanged.
 func ollamaURLRefusal(err error, cfg *config.Config, ollamaURL, overridden string) error {
 	if cfg != nil && len(cfg.Providers) == 0 {
 		return newIndexRefusal([]string{"models.json configures no providers"}, "%w", err)
@@ -658,21 +662,31 @@ func ollamaURLRefusal(err error, cfg *config.Config, ollamaURL, overridden strin
 	if cfg == nil {
 		return err
 	}
+	var failed []string
 	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
 		if name == overridden || (name == "ollama" && ollamaApplies) {
 			continue // Materialize dialed the override, which passed
 		}
-		raw := cfg.Providers[name].BaseURL
-		if _, derr := provider.NewDestination(name, raw); derr == nil {
-			continue
+		if _, derr := provider.NewDestination(name, cfg.Providers[name].BaseURL); derr != nil {
+			failed = append(failed, name)
 		}
-		why := "its base_url is not a valid destination"
-		if u, perr := url.Parse(raw); perr == nil && u.User != nil {
-			why = "its base_url must not carry a user name or password"
-		}
-		return newIndexRefusal([]string{"provider " + cappedQuotedField(name) + ": " + why, "fix its base_url in models.json"}, "%w", err)
 	}
-	return err
+	const entryRepair = "fix this provider's entry in models.json"
+	switch len(failed) {
+	case 0:
+		return err
+	case 1:
+	default:
+		return newIndexRefusal([]string{"a provider in models.json: its name or base_url is not a valid destination", entryRepair}, "%w", err)
+	}
+	raw := cfg.Providers[failed[0]].BaseURL
+	why, repair := "its name or base_url is not a valid destination", entryRepair
+	if u, perr := url.Parse(raw); perr == nil && u.User != nil {
+		why, repair = "its base_url must not carry a user name or password", "fix its base_url in models.json"
+	} else if _, derr := provider.NewDestination("provider", raw); derr != nil {
+		why, repair = "its base_url is not a valid destination", "fix its base_url in models.json"
+	}
+	return newIndexRefusal([]string{"provider " + cappedQuotedField(failed[0]) + ": " + why, repair}, "%w", err)
 }
 
 // admitForSubcommand is the shared noninteractive admission sequence for the
