@@ -1,22 +1,23 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agentflow"
 	"github.com/kstruzzieri/go-llm/mcpclient"
+	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/recipe"
+	"github.com/kstruzzieri/go-llm/signing"
+	"golang.org/x/term"
 )
 
 // These tests freeze the exit code of every fatal-line row #917 PR C rewords,
@@ -390,116 +391,321 @@ func TestMachineBytes917CExitCodes4Subcommands(t *testing.T) {
 	run917cRows(t, rows)
 }
 
+// authorErr917c runs the -goal flow (runAgentflowAuthorWithClient) over a
+// temp root with a scripted planner and a stub AgentFlow client, and returns
+// its error.
+func authorErr917c(t *testing.T, caller agent.ModelCaller, client afLocker, approver agent.Approver, mutate func(root string) (string, flags)) error {
+	t.Helper()
+	root := t.TempDir()
+	sess := newTestSession(t, caller, root)
+	f := flags{goal: "x", goalSet: true}
+	runRoot := root
+	if mutate != nil {
+		runRoot, f = mutate(root)
+	}
+	return runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, nil, sess, f, runRoot, client, approver)
+}
+
 // TestMachineBytes917CExitCodesProducers pins the rows an argv cannot reach
-// without a production seam: a real producer (named in the comment) or, where
-// the producer needs a whole AgentFlow, terminal or checkpoint fixture, an
-// error shaped as the producer's return site builds it, goes through main's
-// finishCLI. Each expected value is today's exit code.
+// by calling the real producer and passing its error through main's
+// finishCLI. Every row exits 1 (none is a usage error) except where noted.
+//
+// Not pinned here (no production seam reaches them on every host):
+//
+//	I2-03  -sandbox-developer-dir: outcome depends on the host's selected Xcode
+//	I2-05  -strict-approval network-denied variant: the first validation fails first
+//	I2-19  checkpoint recovery: needs a journal state golem never leaves in a temp dir
+//	I2-21  -scratch: TMPDIR inside the workspace does not refuse (only a missing TMPDIR does, pinned)
+//	I3-A4  segment flag missing: the editor never produces it with a fake terminal
+//	I3-B2  authoring unsupported: exists only on non-unix builds
+//	I3-C1  resolve plan/brief/handoff: filepath.Abs fails only when Getwd fails
+//	I4-M8  mcp -root resolve: the same Getwd failure
+//	I4-M18 admission canceled: only the 30 s connect timeout produces it
+//	I4-O4  ops -watch on Windows: build-tagged
+//	I4-O6  ops -watch with TERM=dumb: needs a terminal on stdout
+//	I4-W4  workbench models.json: the terminal check fires first
+//	I4-W5  workbench listen failure: needs file-descriptor exhaustion
+//	I4-D5  agent chain: config validation rejects an unknown role first
 func TestMachineBytes917CExitCodesProducers(t *testing.T) {
 	ctx := context.Background()
-	pathErr := &fs.PathError{Op: "read", Path: "/dev/stdin", Err: syscall.EIO}
 	cause := errors.New("cause")
-
-	// Real producers.
-	_, promptErr := startupPromptYN(strings.NewReader(""), io.Discard)(ctx, "q ")
-	data := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(data, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, storeErr := openCheckpointStore(ctx, func(k string) string {
-		if k == "XDG_DATA_HOME" {
-			return data
+	submit := func(t *testing.T) []agent.ModelResult { return []agent.ModelResult{submitPlanCall(validIRJSON(t))} }
+	badJSON := func(t *testing.T) string {
+		p := filepath.Join(t.TempDir(), "bad.json")
+		if err := os.WriteFile(p, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		return ""
-	}, t.TempDir())
-	guard := func(body string) error {
-		root := t.TempDir()
-		if body != "" {
+		return p
+	}
+	signingFixture := func(t *testing.T) (root, data string, s *checkpointStore) {
+		root, data = t.TempDir(), t.TempDir()
+		s, err := openCheckpointStore(ctx, testGetenv(data), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return root, data, s
+	}
+	guard := func(body string) func(t *testing.T) error {
+		return func(t *testing.T) error {
+			root := t.TempDir()
 			if err := os.MkdirAll(filepath.Join(root, ".agent"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(root, ".agent", "plan.lock.json"), []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			return guardExistingPlan(root)
 		}
-		return guardExistingPlan(root)
 	}
-	var plan agentflow.Plan
-	parseErr := decodeAgentflowPlanJSON([]byte("[]"), &plan)
-	closed, err := os.Create(filepath.Join(t.TempDir(), "closed"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = closed.Close()
-	statusErr := runAgentflowStatusWithRunner(ctx, closed, t.TempDir(), true, &recoveryRunner{payload: []byte(`{"state":"complete"}`)})
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	f := newTrustHTTPFixture(t)
-	trustErr := runMCPTrust(ctx, []string{"inspect", "-root", t.TempDir(), "-mcp-http", "a=" + f.url}, closed, io.Discard)
 
 	rows := []struct {
-		id   string
-		err  error
-		want int
+		id  string
+		err func(t *testing.T) error
 	}{
-		{"I2-03 sandbox-developer-dir", fmt.Errorf("golem: -sandbox-developer-dir: %w", cause), 1},
-		{"I2-05 strict-approval network-denied", fmt.Errorf("golem: sandbox: network-denied variant for -strict-approval: %w", cause), 1},
-		{"I2-13 startup question EOF", maybeUsageError(promptErr, false), 1},
-		{"I2-16 checkpoint store", fmt.Errorf("golem: checkpoint store: %w", storeErr), 1},
-		{"I2-17 signing key", &signingKeyError{keyPath: "/k", mutationID: "m", kid: "a", fileKid: "b"}, 1},
-		{"I2-18 mutation history", &mutationHistoryError{cause: cause}, 1},
-		{"I2-19 checkpoint recovery", fmt.Errorf("golem: checkpoint recovery: %w", cause), 1},
-		{"I2-20 checkpoint state", fmt.Errorf("golem: checkpoint state: %w", cause), 1},
-		{"I2-21 scratch exec tools", fmt.Errorf("golem: build exec tools: %w", cause), 1},
+		{"I2-13 startup question EOF", func(t *testing.T) error {
+			_, err := startupPromptYN(strings.NewReader(""), io.Discard)(ctx, "q ")
+			return maybeUsageError(err, false)
+		}},
+		{"I2-16 checkpoint store", func(t *testing.T) error {
+			file := filepath.Join(t.TempDir(), "file")
+			if err := os.WriteFile(file, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := openCheckpointStore(ctx, testGetenv(file), t.TempDir())
+			return fmt.Errorf("golem: checkpoint store: %w", err)
+		}},
+		{"I2-17 signing key permissions", func(t *testing.T) error {
+			root, data, s := signingFixture(t)
+			key := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
+			if _, _, err := signing.LoadOrCreateEd25519(key); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(key, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, nil)
+			return err
+		}},
+		{"I2-17 signing key not regular", func(t *testing.T) error {
+			root, data, s := signingFixture(t)
+			key := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
+			if err := os.MkdirAll(key, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, nil)
+			return err
+		}},
+		{"I2-18 mutation history", func(t *testing.T) error {
+			root, data, s := signingFixture(t)
+			checkpointSQL(t, s.db, `INSERT INTO mutation_receipts (mutation_id,intent_json) VALUES (?, '{}')`, "unchecked")
+			_, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, nil)
+			return err
+		}},
+		{"I2-19 checkpoint recovery", func(t *testing.T) error {
+			root, data, s := signingFixture(t)
+			_, j, err := buildWriteTools(root, s, func(k string) string {
+				if k == "XDG_DATA_HOME" {
+					return data
+				}
+				return ""
+			}, func(string) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = s.Close()
+			return fmt.Errorf("golem: checkpoint recovery: %w", j.recoverStartup(ctx, func(string) {}))
+		}},
+		{"I2-20 checkpoint state", func(t *testing.T) error {
+			_, _, s := signingFixture(t)
+			_ = s.Close()
+			_, err := s.countState(ctx, checkpointUndoing)
+			return fmt.Errorf("golem: checkpoint state: %w", err)
+		}},
 
-		{"I3-A1 line source close", &lineSourceCloseError{cause: cause}, 1},
-		{"I3-A2 line too long", bufio.ErrTooLong, 1},
-		{"I3-A3 stdin read", pathErr, 1},
-		{"I3-A4 segment flag", errSegmentFlagMissing, 1},
-		{"I3-A4 terminator swallowed", errTerminatorSwallowed, 1},
-		{"I3-A5 paste too large", errors.Join(errPasteTooLarge, pathErr), 1},
-		{"I3-A6 terminal restore", errors.Join(pathErr, syscall.ENOTTY), 1},
-		{"I3-A7 model restore", errors.Join(errModelRestoreFailed, &modelRestoreError{cause: cause}), 1},
-		{"I3-A8 no final answer -p", errors.New("one-shot: model produced no final answer"), 1},
-		{"I3-B1 planner interrupted", errPlannerInterrupted, 1},
-		{"I3-B2 authoring unsupported", errAgentflowAuthoringUnsupported, 1},
-		{"I3-B3 planner lock", fmt.Errorf("acquire planner lock: %w", pathErr), 1},
-		{"I3-B4 existing plan unreadable", fmt.Errorf("refusing to plan: cannot read existing %s: %w", "/p", pathErr), 1},
-		{"I3-B5 plan not JSON", guard("{"), 1},
-		{"I3-B6 plan not scaffold", guard("{}"), 1},
-		{"I3-B7 plan locked", guard(`{"schema_version":"1","objective":"","steps":[],"locked":true}`), 1},
-		{"I3-B8 plan draft", guard(`{"schema_version":"1","objective":"o","steps":[],"locked":false}`), 1},
-		{"I3-B9 planner workspace", fmt.Errorf("planner workspace: %w", pathErr), 1},
-		{"I3-B10 approval denied", errors.New("plan approval denied; plan was not locked; denied plan saved for reference: /tmp/p.json"), 1},
-		{"I3-B11 agentflow init", fmt.Errorf("agentflow init: %w", cause), 1},
-		{"I3-B12 lock-plan", fmt.Errorf("agentflow lock-plan: %w", cause), 1},
-		{"I3-B13 after plan lock", fmt.Errorf("materialize Agentflow workflow contract after plan lock: %w", cause), 1},
-		{"I3-B14 planner rejected", errPlannerRejected, 1},
-		{"I3-B15 planner run", fmt.Errorf("provider: %w", cause), 1},
-		{"I3-B16 no submission", fmt.Errorf("%w: %w", errPlannerNoSubmission, &runStoppedError{}), 1},
-		{"I3-C1 resolve plan", fmt.Errorf("resolve plan: %w", pathErr), 1},
-		{"I3-C3 parse plan", fmt.Errorf("parse plan: %w", parseErr), 1},
-		{"I3-C4 parse evidence", fmt.Errorf("parse evidence sidecar: %w", cause), 1},
-		{"I3-C5 evidence entry", errors.New("evidence sidecar entry 1 requires id, claim, and source"), 1},
-		{"I3-C6 task brief trailing", errors.New("parse task brief: trailing JSON"), 1},
-		{"I3-D1 write Agentflow status", statusErr, 1},
+		{"I3-A1 line source close", func(t *testing.T) error {
+			return withLineSource(&countingSource{closeIn: cause}, func(lineSource) error { return nil })
+		}},
+		{"I3-A2 line too long", func(t *testing.T) error {
+			sess := newTestSession(t, &scriptCaller{}, t.TempDir())
+			src := newScannerSource(strings.NewReader(strings.Repeat("a", maxGoalBytes+1)), io.Discard)
+			return runREPL(ctx, src, io.Discard, nil, sess)
+		}},
+		{"I3-A3 stdin read", func(t *testing.T) error {
+			sess := newTestSession(t, &scriptCaller{}, t.TempDir())
+			in, err := os.Open(os.DevNull)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = in.Close()
+			return runREPL(ctx, newScannerSource(in, io.Discard), io.Discard, nil, sess)
+		}},
+		{"I3-A4 terminator swallowed", func(t *testing.T) error {
+			f := newKeyFilter(strings.NewReader("a\nb\n"), maxGoalBytes)
+			tm := term.NewTerminal(termHarness{f}, "> ")
+			tm.SetBracketedPasteMode(true)
+			if _, err := tm.ReadLine(); err != nil {
+				t.Fatal(err)
+			}
+			_, err := tm.ReadLine()
+			return err
+		}},
+		{"I3-A5 paste too large", func(t *testing.T) error {
+			f := newKeyFilter(strings.NewReader(pasteOn+"abcdefghijkl"+pasteOff+"tail\r"), 8)
+			_, err := drain(t, f)
+			return err
+		}},
+		{"I3-A6 terminal restore", func(t *testing.T) error {
+			ops := &fakeTermOps{restoreErr: cause}
+			f := newEditorFixture(t, editorOpts{in: strings.NewReader("hello\r"), ops: ops})
+			_, _, err := f.readGoal(t)
+			return err
+		}},
+		{"I3-A7 model restore", func(t *testing.T) error {
+			fx := newModelSwitchFixture(t, "")
+			var err error
+			fx.withSession(t, []string{"-interceptors"}, func(t *testing.T, sess *replSession) {
+				installModelRecipe(sess, &recipe.ModelHint{Role: "swap"})
+				out := &recipeAfterRunWriter{match: "done", after: func() { _ = sess.runtime.Close() }}
+				err = runREPL(t.Context(), newCountingSource(sess, "/review project\nnext goal\n"), out, nil, sess)
+			})
+			return err
+		}},
 
-		{"I4-M8 resolve workspace", errors.New("mcp: -root: cannot resolve the workspace directory"), 1},
-		{"I4-M14 pin unavailable", &mcpclient.AdmissionError{Alias: "a", Reason: "pin_unavailable"}, 1},
-		{"I4-M18 canceled", &mcpclient.AdmissionError{Alias: "a", Reason: "canceled"}, 1},
-		{"I4-M19 write inspection", trustErr, 1},
-		{"I4-D5 agent chain", fmt.Errorf("providerbootstrap: resolve agent chain: %w", cause), 1},
-		{"I4-O4 watch on Windows", errors.New("golem ops: -watch is not supported on Windows"), 1},
-		{"I4-O6 watch dumb terminal", errors.New("golem ops: -watch needs an ANSI terminal (TERM=dumb)"), 1},
-		{"I4-W4 workbench models.json", errors.New("golem workbench: models.json not loaded"), 1},
-		{"I4-W5 workbench listen", fmt.Errorf("golem workbench: workbenchhttp: listen loopback: %w", &net.OpError{Op: "listen", Err: cause}), 1},
+		{"I3-A8 no final answer", func(t *testing.T) error {
+			caller := &scriptCaller{responses: []agent.ModelResult{{Response: provider.ChatResponse{Content: ""}}}}
+			return runOneShot(ctx, io.Discard, io.Discard, nil, newTestSession(t, caller, t.TempDir()), "anything")
+		}},
+		{"I3-B1 planner interrupted", func(t *testing.T) error {
+			root := t.TempDir()
+			interrupts := make(chan struct{}, 1)
+			runner := goalProbeRunner{interrupt: "--version", interrupts: interrupts}
+			return runAgentflowAuthorWithClient(ctx, io.Discard, io.Discard, interrupts, newTestSession(t, &scriptCaller{}, root),
+				flags{goal: "x", goalSet: true}, root, agentflow.NewClient(runner, root), nil)
+		}},
+		{"I3-B3 planner lock", func(t *testing.T) error {
+			t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+			return authorErr917c(t, &scriptCaller{}, &stubLocker{}, nil, nil)
+		}},
+		{"I3-B4 existing plan unreadable", func(t *testing.T) error {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, ".agent", "plan.lock.json"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return guardExistingPlan(root)
+		}},
+		{"I3-B5 plan not JSON", guard("{")},
+		{"I3-B6 plan not scaffold", guard("{}")},
+		{"I3-B7 plan locked", guard(`{"schema_version":"1","objective":"","steps":[],"locked":true}`)},
+		{"I3-B8 plan draft", guard(`{"schema_version":"1","objective":"o","steps":[],"locked":false}`)},
+		{"I3-B9 planner workspace", func(t *testing.T) error {
+			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{}, fixedApprover(true), func(root string) (string, flags) {
+				return filepath.Join(root, "missing"), flags{goal: "x", goalSet: true}
+			})
+		}},
+		{"I3-B10 approval denied", func(t *testing.T) error {
+			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{}, fixedApprover(false), nil)
+		}},
+		{"I3-B11 agentflow init", func(t *testing.T) error {
+			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{initErr: &agentflow.CommandError{Cmd: "init", Exit: 1}}, fixedApprover(true), nil)
+		}},
+		{"I3-B12 lock-plan", func(t *testing.T) error {
+			term := &agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{{Code: "invalid_arguments", Message: "boom"}}}
+			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{lockErrs: []error{term}}, fixedApprover(true), nil)
+		}},
+		{"I3-B13 after plan lock", func(t *testing.T) error {
+			return authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{materializeErr: &agentflow.CommandError{Cmd: "workflow-contract", Exit: 1}}, fixedApprover(true), nil)
+		}},
+		{"I3-B14 planner rejected", func(t *testing.T) error {
+			verr := &agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{{Code: "validation_error", Message: "m"}}}
+			return authorErr917c(t, &scriptCaller{responses: append(submit(t), submit(t)...)}, &stubLocker{lockErrs: []error{verr, verr}}, fixedApprover(true), nil)
+		}},
+		{"I3-B15 planner run", func(t *testing.T) error {
+			return authorErr917c(t, &repairFailureCaller{first: submitPlanCall(validIRJSON(t)), err: cause}, &stubLocker{lockErrs: []error{&agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{{Code: "validation_error", Message: "m"}}}}}, fixedApprover(true), nil)
+		}},
+		{"I3-B16 no submission", func(t *testing.T) error {
+			return authorErr917c(t, &captureCaller{answer: "no submission"}, &stubLocker{}, nil, nil)
+		}},
+		{"I3-C4 evidence sidecar not JSON", func(t *testing.T) error {
+			_, err := readEvidenceSidecar(badJSON(t))
+			return err
+		}},
+		{"I3-C4 task brief not JSON", func(t *testing.T) error {
+			_, err := readExternalTaskBrief(badJSON(t), agentflow.Plan{})
+			return err
+		}},
+		{"I3-C5 evidence entry", func(t *testing.T) error {
+			p := filepath.Join(t.TempDir(), "e.json")
+			if err := os.WriteFile(p, []byte(`{"id":"x"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := readEvidenceSidecar(p)
+			return err
+		}},
+		{"I3-C6 task brief trailing JSON", func(t *testing.T) error {
+			p := filepath.Join(t.TempDir(), "b.json")
+			if err := os.WriteFile(p, []byte("{} {}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := readExternalTaskBrief(p, agentflow.Plan{})
+			return err
+		}},
+		{"I3-D1 write Agentflow status", func(t *testing.T) error {
+			closed, err := os.Create(filepath.Join(t.TempDir(), "closed"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = closed.Close()
+			return runAgentflowStatusWithRunner(ctx, closed, t.TempDir(), true, &recoveryRunner{payload: []byte(`{"state":"complete"}`)})
+		}},
+
+		{"I4-M14 pin unavailable", func(t *testing.T) error {
+			t.Setenv("XDG_DATA_HOME", t.TempDir())
+			f := newTrustHTTPFixture(t)
+			root := t.TempDir()
+			conn := mcpConnection(t, root, "-mcp-http", "a="+f.url)
+			pins, err := mcpclient.NewPinStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inspection, err := mcpclient.Inspect(t.Context(), mcpClientImpl(), mcpclient.HTTPServer("a", f.url), pins)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Dir(inspection.PinPath)
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			out, _, err := trustCommand(t, "inspect", "-root", root, "-mcp-http", "a="+f.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := out[strings.Index(out, "candidate: ")+len("candidate: "):]
+			digest = digest[:strings.IndexByte(digest, '\n')]
+			_, _, err = trustCommand(t, "approve", "-root", root, "-mcp-http", "a="+f.url, "-digest", digest, "-connection", conn)
+			return err
+		}},
+		{"I4-M19 write inspection", func(t *testing.T) error {
+			t.Setenv("XDG_DATA_HOME", t.TempDir())
+			f := newTrustHTTPFixture(t)
+			closed, err := os.Create(filepath.Join(t.TempDir(), "closed"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = closed.Close()
+			return runMCPTrust(ctx, []string{"inspect", "-root", t.TempDir(), "-mcp-http", "a=" + f.url}, closed, io.Discard)
+		}},
 	}
 	for _, r := range rows {
 		t.Run(r.id, func(t *testing.T) {
-			if r.err == nil {
+			err := r.err(t)
+			if err == nil {
 				t.Fatal("the producer returned no error")
 			}
-			if got := finishCLI(r.err, fatalContext{}, io.Discard); got != r.want {
-				t.Errorf("exit = %d, want %d (%v)", got, r.want, r.err)
+			t.Logf("producer error: %.200v", err)
+			if got := finishCLI(err, fatalContext{}, io.Discard); got != 1 {
+				t.Errorf("exit = %d, want 1 (%v)", got, err)
 			}
 		})
 	}
