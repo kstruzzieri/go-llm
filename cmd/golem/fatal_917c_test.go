@@ -1768,26 +1768,44 @@ func TestGoalRefusals(t *testing.T) {
 			t.Errorf("Error() = %q", err)
 		}
 	})
-	t.Run("B10 denied plan saved", func(t *testing.T) {
+	// denied saves the plan into a TMPDIR folder named dir and returns the
+	// saved path and the error.
+	denied := func(t *testing.T, dir string) (string, error) {
+		t.Helper()
 		if runtime.GOOS == "windows" {
 			t.Skip("the fixture moves the save through TMPDIR, which os.TempDir reads only on Unix")
 		}
-		tmp, err := os.MkdirTemp("/tmp", "golem-c3-")
+		base, err := os.MkdirTemp("/tmp", "golem-c3-")
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+		t.Cleanup(func() { _ = os.RemoveAll(base) })
+		tmp := filepath.Join(base, dir)
+		if err := os.Mkdir(tmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
 		t.Setenv("TMPDIR", tmp)
 		err = authorErr917c(t, &scriptCaller{responses: submit(t)}, &stubLocker{}, fixedApprover(false), nil)
 		const head = "plan approval denied; plan was not locked; denied plan saved for reference: "
 		path := strings.TrimPrefix(err.Error(), head)
-		if path == err.Error() || filepath.Dir(path) != tmp {
+		if path == err.Error() || filepath.Dir(path) != tmp || err.Error() != head+path {
 			t.Fatalf("Error() = %q", err)
 		}
 		if _, statErr := os.Stat(path); statErr != nil {
 			t.Fatalf("the denied plan was not saved: %v", statErr)
 		}
-		check(t, err, `golem: plan approval denied; plan was not locked; the denied plan was saved for reference at "`+path+`"`+"\n", "", errPlannerApprovalDenied)
+		return path, err
+	}
+	t.Run("B10 denied plan saved", func(t *testing.T) {
+		// A quote and a backslash print escaped inside the quotes.
+		path, err := denied(t, `q"b\s`)
+		escaped := strings.ReplaceAll(strings.ReplaceAll(path, `\`, `\\`), `"`, `\"`)
+		check(t, err, `golem: plan approval denied; plan was not locked; the denied plan was saved for reference at "`+escaped+`"`+"\n", "", errPlannerApprovalDenied)
+	})
+	t.Run("B10 denied plan saved under a sensitive folder", func(t *testing.T) {
+		// A redacted folder would name a path that does not exist.
+		_, err := denied(t, secretTestValue())
+		check(t, err, "golem: plan approval denied; plan was not locked; the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json\n", "", errPlannerApprovalDenied)
 	})
 	t.Run("B10 denied plan saved past the cap", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
@@ -1836,6 +1854,25 @@ func TestGoalRefusals(t *testing.T) {
 			t.Errorf("err %T no longer unwraps to both", err)
 		}
 	})
+}
+
+// TestDeniedPlanFactCap: the denied plan's path prints quoted while its
+// printed form, escapes included, is within the cap, and by its pattern past
+// it (#917 I10).
+func TestDeniedPlanFactCap(t *testing.T) {
+	const pattern = "the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json"
+	for _, tc := range []struct{ name, path, want string }{
+		{"at the cap", "/" + strings.Repeat("a", 99), `the denied plan was saved for reference at "/` + strings.Repeat("a", 99) + `"`},
+		{"one past", "/" + strings.Repeat("a", 100), pattern},
+		{"escapes at the cap", "/" + strings.Repeat("a", 97) + `"`, `the denied plan was saved for reference at "/` + strings.Repeat("a", 97) + `\""`},
+		{"escapes one past", "/" + strings.Repeat("a", 98) + `"`, pattern},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deniedPlanSavedFact(tc.path); got != tc.want {
+				t.Errorf("fact = %q\nwant   %q", got, tc.want)
+			}
+		})
+	}
 }
 
 // goalLockRunner answers -goal's probes as goalProbeRunner does, recommends
