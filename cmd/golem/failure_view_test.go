@@ -31,6 +31,7 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/internal/secretscan/secrettest"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -1141,6 +1142,23 @@ func TestDataPathFactBounded(t *testing.T) {
 	}
 	if got := dataPathField(long); got != long {
 		t.Errorf("dataPathField cut a path: %q", got)
+	}
+	// A credential assignment whose value runs across the last separator
+	// (#917 NB1): the screen redacts it on the whole path, and the last
+	// element alone holds no key, so it would pass a screen of its own.
+	assign, err := secrettest.Generate("assignment", map[string]string{"key": "token", "len": "32", "seed": "917-nb1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := strings.TrimPrefix(assign, "token=")
+	split := "/" + strings.Repeat("d", 110) + "/token=" + value[:16] + "/" + value[16:]
+	if got := dataPathFact(filepath.FromSlash(split)); got != "(a path too long to show)" {
+		t.Errorf("dataPathFact over a split assignment = %q, want the fixed description", got)
+	}
+	for _, part := range []string{value[:16], value[16:]} {
+		if strings.Contains(dataPathFact(filepath.FromSlash(split)), part) {
+			t.Errorf("the fact holds part of the value: %q", part)
+		}
 	}
 }
 
