@@ -567,8 +567,12 @@ func TestSetupRefusalFacts(t *testing.T) {
 		}
 		got := runC2(t, nil, args...)
 		wantC2(t, got, "golem: -root "+cappedQuotedField(file)+" is not a directory; "+rootRepairC2, 1)
-		if got.err == nil || strings.Contains(got.err.Error(), rootRepairC2) {
-			t.Errorf("Error() took the facts: %v", got.err)
+		resolved, err := filepath.EvalSymlinks(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := fmt.Sprintf("golem: root %q is not a directory", resolved); got.err == nil || got.err.Error() != want {
+			t.Errorf("Error() = %v\nwant      %q", got.err, want)
 		}
 	})
 
@@ -721,26 +725,21 @@ func TestSetupRefusalFacts(t *testing.T) {
 		}
 	})
 
+	// I2-16 runs through main's own -allow-write wrapper and writer
+	// (ledger 63): the data directory's golem folder is a file.
 	t.Run("I2-16 checkpoint store", func(t *testing.T) {
-		file := filepath.Join(t.TempDir(), "file")
-		if err := os.WriteFile(file, nil, 0o600); err != nil {
+		tmp, data := t.TempDir(), t.TempDir()
+		if err := os.WriteFile(filepath.Join(data, "golem"), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		root := t.TempDir()
-		path, err := checkpointDBPath(testGetenv(file), root)
+		path, err := checkpointDBPath(testGetenv(data), tmp)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, inner := openCheckpointStoreAt(ctx, path, root)
-		_, err = openCheckpointStore(ctx, testGetenv(file), root)
-		if err == nil || inner == nil {
-			t.Fatal("the store opened under a file")
-		}
-		if err.Error() != inner.Error() || !errors.Is(err, syscall.ENOTDIR) {
-			t.Errorf("Error() = %q, want %q", err, inner)
-		}
-		if got, want := lineC2(t, fmt.Errorf("golem: checkpoint store: %w", err)), "golem: the checkpoint store at "+dataPathFact(path)+" could not be opened (not a directory)\n"; got != want {
-			t.Errorf("line = %q, want %q", got, want)
+		got := runC2(t, map[string]string{"XDG_DATA_HOME": data}, append(liveArgs917c(t, tmp), "-allow-write")...)
+		wantC2(t, got, "golem: the checkpoint store at "+dataPathFact(path)+" could not be opened (not a directory)", 1)
+		if want := "golem: checkpoint store: pathguard: resolve data path: lstat " + path + ": not a directory"; got.err == nil || got.err.Error() != want || !errors.Is(got.err, syscall.ENOTDIR) {
+			t.Errorf("Error() = %v\nwant      %q", got.err, want)
 		}
 	})
 	t.Run("I2-17 signing key", func(t *testing.T) {
