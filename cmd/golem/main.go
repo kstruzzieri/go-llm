@@ -377,7 +377,9 @@ func validateFlags(f flags) error {
 		}
 	}
 	if f.promptSet && strings.TrimSpace(f.prompt) == "" {
-		return newUsageError([]string{"-p requires a non-empty prompt"}, "golem: -p requires a non-empty prompt")
+		// runCLI's one usage wrapper gives exit 2: -p is set and the
+		// AgentFlow modes refused it above (#917 I3).
+		return golemText("golem: -p requires a non-empty prompt")
 	}
 	// #352: the requires-p check comes FIRST, so a non-headless invocation gets
 	// a plain mode error (exit 1) and never reaches the headless-classified
@@ -2308,7 +2310,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	obsv, err := newObserv(os.Getenv, root, f.trace, f.telemetry, time.Now)
 	if err != nil {
-		return withLead("golem: observability setup: ", err)
+		return observSetupError(err, os.Getenv, root, f.trace)
 	}
 
 	budget := prep.budget

@@ -1469,11 +1469,14 @@ const plannerBasePrompt = "You are Golem's planner. From the user's goal, author
 	"Planning is read-only: you may not edit files or run commands here. When ready, call submit_plan. " +
 	"If that submission is rejected you will receive diagnostics; fix them and make one final resubmission."
 
-const plannerApprovalDeniedText = "plan approval denied; plan was not locked"
+const (
+	plannerApprovalDeniedText = "plan approval denied; plan was not locked"
+	plannerNoSubmissionText   = "the planner did not submit a plan"
+)
 
 var (
 	errPlannerRejected               = golemText("planner could not produce a lockable plan within the submission budget")
-	errPlannerNoSubmission           = golemText("the planner did not submit a plan")
+	errPlannerNoSubmission           = golemText(plannerNoSubmissionText)
 	errPlannerInterrupted            = golemText("planning interrupted before a plan was locked")
 	errPlannerApprovalDenied         = golemText(plannerApprovalDeniedText)
 	errAgentflowAuthoringUnsupported = golemText("golem: Agentflow plan authoring is unsupported on this platform")
@@ -1481,20 +1484,20 @@ var (
 
 // plannerNoSubmissionError is a planner run that stopped (a cap, a budget)
 // before submit_plan was called. Its Error() is the text it replaced, the
-// sentinel's and the stop's joined with ": "; it unwraps to both (#917
-// I3-B16).
-type plannerNoSubmissionError struct{ reason agent.StopReason }
+// sentinel's and the stop's joined with ": "; it unwraps to both, the same
+// stop each time, as the %w it replaced did (#917 I3-B16).
+type plannerNoSubmissionError struct{ stop *runStoppedError }
 
 func (e *plannerNoSubmissionError) Error() string {
-	return errPlannerNoSubmission.Error() + ": " + (&runStoppedError{reason: e.reason}).Error()
+	return plannerNoSubmissionText + ": " + e.stop.Error()
 }
 
 func (e *plannerNoSubmissionError) Unwrap() []error {
-	return []error{errPlannerNoSubmission, &runStoppedError{reason: e.reason}}
+	return []error{errPlannerNoSubmission, e.stop}
 }
 
 func (e *plannerNoSubmissionError) humanFacts() []string {
-	return []string{errPlannerNoSubmission.Error(), "the agent run stopped: " + e.reason.String()}
+	return []string{plannerNoSubmissionText, "the agent run stopped: " + e.stop.reason.String()}
 }
 
 // lockedPlanRelText is how a -goal refusal names the plan lock: the
@@ -1712,7 +1715,7 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 		// runErr is nil here: the cases above take every non-nil error, so
 		// StopReason is meaningful (#611).
 		if res.StopReason != agent.Completed {
-			return &plannerNoSubmissionError{reason: res.StopReason}
+			return &plannerNoSubmissionError{stop: &runStoppedError{reason: res.StopReason}}
 		}
 		return errPlannerNoSubmission
 	}

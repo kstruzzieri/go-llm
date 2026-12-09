@@ -347,11 +347,28 @@ func TestFlagValuesCapped(t *testing.T) {
 }
 
 // TestEmptyPromptBothSites: -p "" and -p - with empty stdin print one line
-// and exit 2.
+// and exit 2. validateFlags' refusal is opaque golem text, as its
+// fmt.Errorf was; runCLI's one usage wrapper gives exit 2 in every mode
+// that reaches it (#917 I3).
 func TestEmptyPromptBothSites(t *testing.T) {
 	tmp := t.TempDir()
 	base := []string{"-config", filepath.Join(tmp, "missing.json"), "-root", tmp}
 	want := "golem: -p requires a non-empty prompt\n"
+	for _, mode := range [][]string{nil, {"-output-format", "json"}, {"-output-format", "stream-json"}, {"-goal", "x"}} {
+		stderr, exit, recognized := fatalRun917c(t, nil, append(append(append([]string{}, base...), mode...), "-p", "")...)
+		if stderr != want || exit != 2 || !recognized {
+			t.Errorf(`-p "" %q: stderr %q exit %d recognized %v`, mode, stderr, exit, recognized)
+		}
+	}
+	err := validateFlags(flags{promptSet: true, prompt: ""})
+	if ue := (*usageError)(nil); errors.As(err, &ue) || errors.Unwrap(err) != nil || err.Error() != "golem: -p requires a non-empty prompt" {
+		t.Errorf("validateFlags = %#v, want opaque golem text", err)
+	}
+	var fc fatalContext
+	cliErr := runCLI(&fc, append(append([]string{}, base...), "-p", ""), nil, nil, nil)
+	if ue := (*usageError)(nil); !errors.As(cliErr, &ue) || errors.Unwrap(cliErr) == nil || errors.As(errors.Unwrap(cliErr), &ue) {
+		t.Errorf("runCLI = %#v, want one usage wrapper over the validator's error", cliErr)
+	}
 	stderr, exit, recognized := fatalRun917c(t, nil, append(append([]string{}, base...), "-p", "")...)
 	if stderr != want || exit != 2 || !recognized {
 		t.Errorf(`-p "": stderr %q exit %d recognized %v`, stderr, exit, recognized)
@@ -946,6 +963,7 @@ func TestSetupRefusalFacts(t *testing.T) {
 			env    func(t *testing.T, tmp string) map[string]string
 			want   func(tmp string, env map[string]string) string
 			target error
+			text   func(t *testing.T, tmp string, env map[string]string) string // the whole original Error()
 		}{
 			{"trace folder is a file", "-trace", func(t *testing.T, _ string) map[string]string {
 				data := t.TempDir()
@@ -958,10 +976,12 @@ func TestSetupRefusalFacts(t *testing.T) {
 				return map[string]string{"XDG_DATA_HOME": data}
 			}, func(_ string, env map[string]string) string {
 				return "the trace folder " + dataPathField(filepath.Join(env["XDG_DATA_HOME"], "golem", "traces")) + " could not be created (not a directory)"
-			}, syscall.ENOTDIR},
+			}, syscall.ENOTDIR, func(_ *testing.T, _ string, env map[string]string) string {
+				return "golem: observability setup: golem: create trace dir: mkdir " + filepath.Join(env["XDG_DATA_HOME"], "golem", "traces") + ": not a directory"
+			}},
 			{"telemetry data dir unwritable", "-telemetry", func(t *testing.T, _ string) map[string]string {
-				if runtime.GOOS == "windows" {
-					t.Skip("POSIX modes")
+				if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+					t.Skip("needs POSIX modes that bind the current user")
 				}
 				data := t.TempDir()
 				if err := os.Chmod(data, 0o500); err != nil {
@@ -971,30 +991,66 @@ func TestSetupRefusalFacts(t *testing.T) {
 				return map[string]string{"XDG_DATA_HOME": data}
 			}, func(_ string, env map[string]string) string {
 				return "the telemetry folder " + dataPathField(filepath.Join(env["XDG_DATA_HOME"], "golem")) + " could not be created (permission denied)"
-			}, syscall.EACCES},
+			}, syscall.EACCES, func(_ *testing.T, _ string, env map[string]string) string {
+				return "golem: observability setup: golem: create telemetry dir: mkdir " + filepath.Join(env["XDG_DATA_HOME"], "golem") + ": permission denied"
+			}},
 			{"inside the workspace", "-trace", func(t *testing.T, tmp string) map[string]string {
 				return map[string]string{"XDG_DATA_HOME": filepath.Join(tmp, "data")}
 			}, func(_ string, env map[string]string) string {
 				return dataPathField(filepath.Join(env["XDG_DATA_HOME"], "golem", "traces")) + " resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"
-			}, pathguard.ErrInsideRoot},
+			}, pathguard.ErrInsideRoot, func(t *testing.T, tmp string, _ map[string]string) string {
+				resolved, err := filepath.EvalSymlinks(tmp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return fmt.Sprintf("golem: observability setup: pathguard: data path %q must be outside root %q", filepath.Join(resolved, "data", "golem", "traces"), resolved)
+			}},
+			// -telemetry alone: the file, not the trace folder, is named.
+			{"telemetry inside the workspace", "-telemetry", func(t *testing.T, tmp string) map[string]string {
+				return map[string]string{"XDG_DATA_HOME": filepath.Join(tmp, "data")}
+			}, func(_ string, env map[string]string) string {
+				return dataPathField(filepath.Join(env["XDG_DATA_HOME"], "golem", "telemetry.jsonl")) + " resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"
+			}, pathguard.ErrInsideRoot, func(t *testing.T, tmp string, _ map[string]string) string {
+				resolved, err := filepath.EvalSymlinks(tmp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return fmt.Sprintf("golem: observability setup: pathguard: data path %q must be outside root %q", filepath.Join(resolved, "data", "golem", "telemetry.jsonl"), resolved)
+			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				tmp := t.TempDir()
 				env := tc.env(t, tmp)
 				got := runC2(t, env, append(liveArgs917c(t, tmp), tc.flag)...)
 				wantC2(t, got, "golem: observability setup: "+tc.want(tmp, env), 1)
-				if got.err == nil || !strings.HasPrefix(got.err.Error(), "golem: observability setup: ") || !errors.Is(got.err, tc.target) {
-					t.Errorf("Error() = %v, want it to match %v", got.err, tc.target)
+				if got.err == nil || got.err.Error() != tc.text(t, tmp, env) || !errors.Is(got.err, tc.target) {
+					t.Errorf("Error() = %v\nwant      %q matching %v", got.err, tc.text(t, tmp, env), tc.target)
+				}
+				if dp := (*dataPathError)(nil); errors.As(got.err, &dp) {
+					t.Errorf("errors.As(*dataPathError) = true: the boundary added a node")
 				}
 			})
 		}
-		// newObserv's own data-dir leg, typed as every other store's.
+		// newObserv returns its data-directory and workspace refusals bare,
+		// as before #917; main's boundary words them (#917 I3).
 		_, err := newObserv(func(string) string { return "" }, t.TempDir(), true, false, nil)
 		if !errors.Is(err, datadir.ErrNoDataDir) {
 			t.Fatalf("err = %v, want datadir.ErrNoDataDir", err)
 		}
-		if got := lineC2(t, withLead("golem: observability setup: ", err)); got != "golem: observability setup: the data directory could not be found; set HOME or XDG_DATA_HOME to an absolute path, then run golem again\n" {
+		if dp := (*dataPathError)(nil); errors.As(err, &dp) {
+			t.Errorf("newObserv's error matches *dataPathError")
+		}
+		root := t.TempDir()
+		_, inside := newObserv(testGetenv(filepath.Join(root, "data")), root, false, true, nil)
+		if dp := (*dataPathError)(nil); !errors.Is(inside, pathguard.ErrInsideRoot) || errors.As(inside, &dp) {
+			t.Errorf("newObserv inside the workspace = %#v, want the bare pathguard refusal", inside)
+		}
+		boundary := observSetupError(err, func(string) string { return "" }, t.TempDir(), true)
+		if got := lineC2(t, boundary); got != "golem: observability setup: the data directory could not be found; set HOME or XDG_DATA_HOME to an absolute path, then run golem again\n" {
 			t.Errorf("line = %q", got)
+		}
+		if boundary.Error() != "golem: observability setup: "+err.Error() || errors.Unwrap(boundary) != err {
+			t.Errorf("boundary = %q unwrapping to %v, want one wrapper over %v", boundary, errors.Unwrap(boundary), err)
 		}
 	})
 }
@@ -1717,6 +1773,8 @@ func TestGoalRefusals(t *testing.T) {
 			"the planner did not submit a plan: agent run stopped: step_cap_reached", errPlannerNoSubmission)
 		if stopped := (*runStoppedError)(nil); !errors.As(err, &stopped) || stopped.reason != agent.StepCapReached {
 			t.Errorf("errors.As(*runStoppedError) = %v", stopped)
+		} else if !errors.Is(err, stopped) {
+			t.Errorf("errors.Is(err, the stop errors.As found) = false: the tree changed between walks")
 		}
 		if _, joined := err.(interface{ Unwrap() []error }); !joined {
 			t.Errorf("err %T no longer unwraps to both", err)
