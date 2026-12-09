@@ -156,7 +156,7 @@ func parseQuietly(fs *flag.FlagSet, args []string, helpOut io.Writer) error {
 		fs.Usage()
 		return flag.ErrHelp
 	}
-	return errors.New(invalidFlagsText(args))
+	return golemText(invalidFlagsText(args))
 }
 
 // invalidFlagsText is parseQuietly's failure in golem's words and a count,
@@ -253,13 +253,14 @@ func parseFlags(args []string) (flags, error) {
 		return flags{}, err
 	}
 	if fs.NArg() > 0 {
-		return flags{}, fmt.Errorf("golem: %d unexpected positional argument(s); every option must be a -flag", fs.NArg())
+		return flags{}, golemText(fmt.Sprintf("golem: %d unexpected positional argument(s); every option must be a -flag", fs.NArg()))
 	}
 	f.think = strings.ToLower(f.think)
 	switch f.think {
 	case "", "off", "on", "low", "medium", "high":
 	default:
-		return flags{}, fmt.Errorf("golem: invalid -think %q (want off, on, low, medium, or high)", f.think)
+		return flags{}, newIndexRefusal([]string{"invalid -think " + cappedQuotedField(f.think) + " (want off, on, low, medium, or high)"},
+			"golem: invalid -think %q (want off, on, low, medium, or high)", f.think)
 	}
 	fs.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
@@ -329,27 +330,33 @@ func validateFlags(f flags) error {
 		return err
 	}
 	if f.screenBudgetSet && (f.screenBudget < agenttools.MinCredentialScreenBudget || f.screenBudget > agenttools.MaxCredentialScreenBudget) {
-		return fmt.Errorf("golem: -credential-screen-budget %s is outside %s to %s", f.screenBudget, agenttools.MinCredentialScreenBudget, agenttools.MaxCredentialScreenBudget)
+		text := fmt.Sprintf("golem: -credential-screen-budget %s is outside %s to %s", f.screenBudget, agenttools.MinCredentialScreenBudget, agenttools.MaxCredentialScreenBudget)
+		return golemText(text)
 	}
 	if err := agentflow.ValidateEnvNames(f.agentflowEnv); err != nil {
-		return fmt.Errorf("golem: -agentflow-env: %w", err)
+		// The reason is agentflow's own text: the refused entry's one-based
+		// position, never its value (as audit's -agentflow-env refusal).
+		pos := 1 + slices.IndexFunc(f.agentflowEnv, func(name string) bool { return agentflow.ValidateEnvNames([]string{name}) != nil })
+		return newIndexRefusal([]string{fmt.Sprintf("-agentflow-env entry %d is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names", pos)},
+			"golem: -agentflow-env: %w", err)
 	}
 	if f.trustProjectContextSet {
 		if f.noProjectContext {
-			return fmt.Errorf("-trust-project-context conflicts with -no-project-context")
+			return golemText("-trust-project-context conflicts with -no-project-context")
 		}
 		if _, err := parseProjectContextDigest(f.trustProjectContext); err != nil {
-			return err
+			// /trust reads only err != nil; main's line names the format.
+			return golemText(projectContextDigestFormat)
 		}
 	}
 	if f.scratch && !f.allowExec {
-		return fmt.Errorf("golem: -scratch requires -allow-exec")
+		return golemText("golem: -scratch requires -allow-exec")
 	}
 	if f.agentflowStatus && f.agentflowResume {
-		return fmt.Errorf("golem: -agentflow-status and -agentflow-resume are mutually exclusive")
+		return golemText("golem: -agentflow-status and -agentflow-resume are mutually exclusive")
 	}
 	if f.jsonOutput && !f.agentflowStatus {
-		return fmt.Errorf("golem: -json is valid only with -agentflow-status")
+		return golemText("golem: -json is valid only with -agentflow-status")
 	}
 	if f.agentflowStatus || f.agentflowResume {
 		mode := "-agentflow-status"
@@ -357,29 +364,29 @@ func validateFlags(f flags) error {
 			mode = "-agentflow-resume"
 		}
 		if f.agentflowStatus && (f.planPath != "" || f.planWorkersSet || f.approveEdits || f.approveGates || f.taskBriefPath != "" || f.workflowHandoffPath != "") {
-			return fmt.Errorf("golem: %s is read-only and does not accept task execution flags", mode)
+			return golemText("golem: " + mode + " is read-only and does not accept task execution flags")
 		}
 		if f.agentflowResume && f.planPath == "" {
-			return fmt.Errorf("golem: %s requires -plan", mode)
+			return golemText("golem: " + mode + " requires -plan")
 		}
 		if f.agentflowResume && f.planWorkers != 1 {
-			return fmt.Errorf("golem: %s requires -plan-workers=1", mode)
+			return golemText("golem: " + mode + " requires -plan-workers=1")
 		}
 		if f.promptSet || f.goalSet || f.reviewManifest != "" || f.evidencePath != "" ||
 			f.wfProfileSet || f.wfReasonSet || f.workflowProfile != "" || f.workflowReason != "" ||
 			f.ragDB != "" || f.delegate || f.dispatch || len(f.mcpStdio) > 0 || len(f.mcpHTTP) > 0 || len(f.mcpTools) > 0 || len(f.mcpEnv) > 0 ||
 			f.allowWrite || f.allowExec || f.approvePlanLock {
-			return fmt.Errorf("golem: %s cannot be combined with planning, setup, review, or ambient tool flags", mode)
+			return golemText("golem: " + mode + " cannot be combined with planning, setup, review, or ambient tool flags")
 		}
 	}
 	if f.promptSet && strings.TrimSpace(f.prompt) == "" {
-		return fmt.Errorf("golem: -p requires a non-empty prompt")
+		return newUsageError([]string{"-p requires a non-empty prompt"}, "golem: -p requires a non-empty prompt")
 	}
 	// #352: the requires-p check comes FIRST, so a non-headless invocation gets
 	// a plain mode error (exit 1) and never reaches the headless-classified
 	// value check below.
 	if f.outputFormatSet && !f.promptSet {
-		return fmt.Errorf("golem: -output-format requires -p (one-shot mode)")
+		return golemText("golem: -output-format requires -p (one-shot mode)")
 	}
 	// A zero-value flags struct is used by tests and helpers; parseFlags always
 	// supplies the real default, "text". An explicitly empty value is invalid.
@@ -392,115 +399,115 @@ func validateFlags(f flags) error {
 	// (plain error, exit 1), then the headless-only exact-name check (usage
 	// error, exit 2).
 	if len(f.allowTools) > 0 && !f.promptSet {
-		return fmt.Errorf("golem: -allow-tool requires -p (one-shot mode); the REPL approves interactively")
+		return golemText("golem: -allow-tool requires -p (one-shot mode); the REPL approves interactively")
 	}
 	if _, err := newAllowToolSet(f.allowTools); err != nil {
 		return err
 	}
 	if f.promptSet && (f.fresh || f.sessionID != "") {
-		return fmt.Errorf("golem: -p (one-shot) is incompatible with -session and -fresh")
+		return golemText("golem: -p (one-shot) is incompatible with -session and -fresh")
 	}
 	if f.fresh && f.sessionID != "" {
-		return fmt.Errorf("golem: -fresh and -session are mutually exclusive")
+		return golemText("golem: -fresh and -session are mutually exclusive")
 	}
 	if f.noRag && f.ragDB != "" {
-		return fmt.Errorf("golem: -no-rag and -rag-db are mutually exclusive")
+		return golemText("golem: -no-rag and -rag-db are mutually exclusive")
 	}
 	if f.dispatchRole != "" && !f.dispatch {
-		return fmt.Errorf("golem: -dispatch-role requires -dispatch")
+		return golemText("golem: -dispatch-role requires -dispatch")
 	}
 	if f.pressureWarn < 0 || f.pressureWarn > 100 {
-		return fmt.Errorf("golem: -pressure-warn must be between 0 and 100")
+		return golemText("golem: -pressure-warn must be between 0 and 100")
 	}
 	if f.feedbackDB != "" && !f.feedback {
-		return fmt.Errorf("golem: -feedback-db requires -feedback")
+		return golemText("golem: -feedback-db requires -feedback")
 	}
 	if f.planWorkers < 0 || (f.planWorkersSet && f.planWorkers < 1) {
-		return fmt.Errorf("golem: -plan-workers must be positive")
+		return golemText("golem: -plan-workers must be positive")
 	}
 	if f.planPath == "" && (f.planWorkersSet || f.planWorkers > 1) {
-		return fmt.Errorf("golem: -plan-workers is valid only with -plan (task mode)")
+		return golemText("golem: -plan-workers is valid only with -plan (task mode)")
 	}
 	if f.reviewManifest != "" && f.planPath == "" {
-		return fmt.Errorf("golem: -review-manifest is valid only with -plan (task mode)")
+		return golemText("golem: -review-manifest is valid only with -plan (task mode)")
 	}
 	if f.taskBriefSet && strings.TrimSpace(f.taskBriefPath) == "" {
-		return fmt.Errorf("golem: -task-brief requires a non-empty path")
+		return golemText("golem: -task-brief requires a non-empty path")
 	}
 	if f.taskBriefPath != "" && f.planPath == "" {
-		return fmt.Errorf("golem: -task-brief is valid only with -plan (task mode)")
+		return golemText("golem: -task-brief is valid only with -plan (task mode)")
 	}
 	if f.workflowHandoffSet && strings.TrimSpace(f.workflowHandoffPath) == "" {
-		return fmt.Errorf("golem: -workflow-handoff requires a non-empty path")
+		return golemText("golem: -workflow-handoff requires a non-empty path")
 	}
 	if f.workflowHandoffPath != "" && f.planPath == "" {
-		return fmt.Errorf("golem: -workflow-handoff is valid only with -plan (task mode)")
+		return golemText("golem: -workflow-handoff is valid only with -plan (task mode)")
 	}
 	profileSet := f.wfProfileSet || f.workflowProfile != ""
 	reasonSet := f.wfReasonSet || f.workflowReason != ""
 	if profileSet != reasonSet ||
 		(profileSet && (strings.TrimSpace(f.workflowProfile) == "" || strings.TrimSpace(f.workflowReason) == "")) {
-		return fmt.Errorf("golem: -workflow-profile and a non-empty -workflow-reason must be supplied together")
+		return golemText("golem: -workflow-profile and a non-empty -workflow-reason must be supplied together")
 	}
 	if (profileSet || reasonSet) && f.planPath == "" && !f.goalSet {
-		return fmt.Errorf("golem: -workflow-profile/-workflow-reason apply only to -goal or -plan Agentflow modes")
+		return golemText("golem: -workflow-profile/-workflow-reason apply only to -goal or -plan Agentflow modes")
 	}
 	if f.workflowHandoffPath != "" && (profileSet || reasonSet) {
-		return fmt.Errorf("golem: -workflow-handoff already binds the approved route; do not pass -workflow-profile/-workflow-reason")
+		return golemText("golem: -workflow-handoff already binds the approved route; do not pass -workflow-profile/-workflow-reason")
 	}
 	if f.planPath != "" && f.promptSet {
-		return fmt.Errorf("golem: -plan (task mode) is incompatible with -p (one-shot)")
+		return golemText("golem: -plan (task mode) is incompatible with -p (one-shot)")
 	}
 	if f.planPath != "" && (f.allowWrite || f.allowExec) {
-		return fmt.Errorf("golem: -plan (task mode) uses -approve-plan-edits/-approve-plan-gates; do not pass -allow-write/-allow-exec")
+		return golemText("golem: -plan (task mode) uses -approve-plan-edits/-approve-plan-gates; do not pass -allow-write/-allow-exec")
 	}
 	if f.planPath != "" && f.ragDB != "" {
-		return fmt.Errorf("golem: -plan (task mode) does not use RAG; do not pass -rag-db")
+		return golemText("golem: -plan (task mode) does not use RAG; do not pass -rag-db")
 	}
 	if f.planPath != "" && f.delegate {
-		return fmt.Errorf("golem: -plan (task mode) does not attach delegate_code; proof-mode tools are built from the locked plan")
+		return golemText("golem: -plan (task mode) does not attach delegate_code; proof-mode tools are built from the locked plan")
 	}
 	if f.planPath != "" && f.dispatch {
-		return fmt.Errorf("golem: -plan (task mode) does not attach dispatch; proof-mode tools are built from the locked plan")
+		return golemText("golem: -plan (task mode) does not attach dispatch; proof-mode tools are built from the locked plan")
 	}
 	if f.planPath != "" && (len(f.mcpStdio) > 0 || len(f.mcpHTTP) > 0 || len(f.mcpTools) > 0 || len(f.mcpEnv) > 0) {
-		return fmt.Errorf("golem: -plan (task mode) does not attach MCP tools; proof-mode tools are built from the locked plan")
+		return golemText("golem: -plan (task mode) does not attach MCP tools; proof-mode tools are built from the locked plan")
 	}
 	if f.planPath != "" && (!f.approveEdits || !f.approveGates) {
-		return fmt.Errorf("golem: -plan (task mode) requires both -approve-plan-edits and -approve-plan-gates")
+		return golemText("golem: -plan (task mode) requires both -approve-plan-edits and -approve-plan-gates")
 	}
 	if f.goalSet && strings.TrimSpace(f.goal) == "" {
-		return fmt.Errorf("golem: -goal requires a non-empty goal")
+		return golemText("golem: -goal requires a non-empty goal")
 	}
 	if f.goalSet && f.planPath != "" {
-		return fmt.Errorf("golem: -goal (planning mode) is incompatible with -plan (task execution)")
+		return golemText("golem: -goal (planning mode) is incompatible with -plan (task execution)")
 	}
 	if f.goalSet && f.promptSet {
-		return fmt.Errorf("golem: -goal (planning mode) is incompatible with -p (one-shot)")
+		return golemText("golem: -goal (planning mode) is incompatible with -p (one-shot)")
 	}
 	if f.goalSet && (f.allowWrite || f.allowExec) {
-		return fmt.Errorf("golem: -goal (planning mode) is read-only; do not pass -allow-write/-allow-exec")
+		return golemText("golem: -goal (planning mode) is read-only; do not pass -allow-write/-allow-exec")
 	}
 	if f.goalSet && f.ragDB != "" {
-		return fmt.Errorf("golem: -goal (planning mode) does not use RAG; do not pass -rag-db")
+		return golemText("golem: -goal (planning mode) does not use RAG; do not pass -rag-db")
 	}
 	if f.goalSet && f.delegate {
-		return fmt.Errorf("golem: -goal (planning mode) does not attach delegate_code")
+		return golemText("golem: -goal (planning mode) does not attach delegate_code")
 	}
 	if f.goalSet && f.dispatch {
-		return fmt.Errorf("golem: -goal (planning mode) does not attach dispatch")
+		return golemText("golem: -goal (planning mode) does not attach dispatch")
 	}
 	if f.goalSet && (len(f.mcpStdio) > 0 || len(f.mcpHTTP) > 0 || len(f.mcpTools) > 0 || len(f.mcpEnv) > 0) {
-		return fmt.Errorf("golem: -goal (planning mode) does not attach MCP tools")
+		return golemText("golem: -goal (planning mode) does not attach MCP tools")
 	}
 	if f.goalSet && f.evidencePath != "" {
-		return fmt.Errorf("golem: -goal (planning mode) authors no evidence; do not pass -evidence")
+		return golemText("golem: -goal (planning mode) authors no evidence; do not pass -evidence")
 	}
 	if f.goalSet && (f.approveEdits || f.approveGates) {
-		return fmt.Errorf("golem: -goal (planning mode) does not execute; -approve-plan-edits/-approve-plan-gates apply to -plan")
+		return golemText("golem: -goal (planning mode) does not execute; -approve-plan-edits/-approve-plan-gates apply to -plan")
 	}
 	if f.approvePlanLock && !f.goalSet {
-		return fmt.Errorf("golem: -approve-plan-lock applies to -goal (planning mode) only")
+		return golemText("golem: -approve-plan-lock applies to -goal (planning mode) only")
 	}
 	return nil
 }
@@ -1174,7 +1181,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return runWorkbench(context.Background(), args[1:], stdin, stdout, stderr)
 		default:
 			// Unquoted: the argument may be a pasted secret.
-			return errors.New("unknown command (did you mean \"audit\", \"index\", \"models\", \"ops\", \"source\", \"workbench\", or \"mcp\"?)")
+			return golemText("unknown command (did you mean \"audit\", \"index\", \"models\", \"ops\", \"source\", \"workbench\", or \"mcp\"?)")
 		}
 	}
 
@@ -1186,7 +1193,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		return maybeUsageError(err, argsRequestOneShot(args))
 	}
 	if f.version && (f.promptSet || f.outputFormatSet || len(f.allowTools) > 0) {
-		return maybeUsageError(fmt.Errorf("golem: -version cannot be combined with one-shot flags"), headlessExitApplies(f))
+		return maybeUsageError(golemText("golem: -version cannot be combined with one-shot flags"), headlessExitApplies(f))
 	}
 	if f.version {
 		_, _ = fmt.Fprintln(stdout, versionString())
@@ -1221,7 +1228,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	mcpServers, merr := parseMCPServers(f.mcpStdio, f.mcpHTTP)
 	if merr != nil {
-		return maybeUsageError(errors.New("golem: invalid MCP server specification"), headlessExitApplies(f))
+		return maybeUsageError(golemText("golem: invalid MCP server specification"), headlessExitApplies(f))
 	}
 	mcpServers, merr = applyMCPTools(mcpServers, f.mcpTools)
 	if merr != nil {

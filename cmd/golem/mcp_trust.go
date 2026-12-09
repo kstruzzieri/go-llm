@@ -110,7 +110,7 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		return errors.New("mcp: invalid server specification")
 	}
 	if servers, err = withMCPPolicy(*root, servers, len(stdio), envFlags); err != nil {
-		return fmt.Errorf("mcp: %w", err)
+		return withLead("mcp: ", err)
 	}
 	pins, err := openMCPPins(*root)
 	if err != nil {

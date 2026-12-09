@@ -81,7 +81,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		return fmt.Errorf("golem models: %w", err)
+		return withLead("golem models: ", err)
 	}
 	fs.Visit(func(fl *flag.Flag) {
 		if fl.Name == "base-url" {

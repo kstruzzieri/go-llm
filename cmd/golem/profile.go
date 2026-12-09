@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -65,23 +64,23 @@ func validateSandboxFlags(f flags) error {
 		case "host", "seatbelt", "bwrap":
 		default:
 			// Value-free on purpose, like validateProfile.
-			return errors.New("golem: -sandbox must be host, seatbelt, or bwrap")
+			return golemText("golem: -sandbox must be host, seatbelt, or bwrap")
 		}
 	}
 	if f.sandboxNetworkSet && f.sandboxNetwork != "denied" && f.sandboxNetwork != "allowed" {
-		return errors.New("golem: -sandbox-network must be denied or allowed")
+		return golemText("golem: -sandbox-network must be denied or allowed")
 	}
 	if agentflowMode(f) {
 		if f.sandboxSet {
-			return errors.New("golem: -sandbox does not apply to " + afModes)
+			return golemText("golem: -sandbox does not apply to " + afModes)
 		}
 		if f.sandboxNetworkSet {
-			return errors.New("golem: -sandbox-network does not apply to " + afModes)
+			return golemText("golem: -sandbox-network does not apply to " + afModes)
 		}
 	}
 	policy := resolveSandbox(f)
 	if f.sandboxNetworkSet && !nativeSandbox(policy) {
-		return errors.New("golem: -sandbox-network requires -sandbox seatbelt or -sandbox bwrap")
+		return golemText("golem: -sandbox-network requires -sandbox seatbelt or -sandbox bwrap")
 	}
 	for _, opt := range []struct {
 		set  bool
@@ -93,7 +92,7 @@ func validateSandboxFlags(f flags) error {
 		{f.sandboxDeveloperDir, "-sandbox-developer-dir"},
 	} {
 		if opt.set && policy.Runtime != agenttools.SandboxRuntimeSeatbelt {
-			return errors.New("golem: " + opt.flag + " requires -sandbox seatbelt")
+			return golemText("golem: " + opt.flag + " requires -sandbox seatbelt")
 		}
 	}
 	// An empty value is usually an unset variable or a failed $(go env ...);
@@ -107,13 +106,13 @@ func validateSandboxFlags(f flags) error {
 		{f.sandboxTempEnv, "-sandbox-temp-env"},
 	} {
 		if slices.Contains(opt.vals, "") {
-			return errors.New("golem: " + opt.flag + " must not be empty")
+			return golemText("golem: " + opt.flag + " must not be empty")
 		}
 	}
 	for _, kv := range f.sandboxEnv {
 		if !strings.Contains(kv, "=") {
 			// Value-free: the library's table refuses the rest at startup.
-			return errors.New("golem: -sandbox-env must be NAME=VALUE")
+			return golemText("golem: -sandbox-env must be NAME=VALUE")
 		}
 	}
 	if !nativeSandbox(policy) {
@@ -136,7 +135,7 @@ func validateSandboxFlags(f flags) error {
 		{f.grounding, "-grounding"},
 	} {
 		if req.set {
-			return errors.New("golem: -sandbox " + f.sandbox + " does not admit " + req.flag)
+			return golemText("golem: -sandbox " + f.sandbox + " does not admit " + req.flag)
 		}
 	}
 	return nil
@@ -250,20 +249,20 @@ func validateProfile(f flags) error {
 	p, err := golemruntime.ParseProfile(f.profile)
 	if err != nil {
 		// Value-free on purpose, like parseQuietly: argv may hold a secret.
-		return errors.New("golem: -profile must be inspect, preview, or trusted")
+		return golemText("golem: -profile must be inspect, preview, or trusted")
 	}
 	if agentflowMode(f) {
-		return errors.New("golem: -profile does not apply to AgentFlow modes (-plan, -goal, -agentflow-status, -agentflow-resume)")
+		return golemText("golem: -profile does not apply to AgentFlow modes (-plan, -goal, -agentflow-status, -agentflow-resume)")
 	}
 	switch p {
 	case golemruntime.ProfilePreview:
-		return errors.New("golem: Preview unavailable: staged-workspace runtime requires #388/#389")
+		return golemText("golem: Preview unavailable: staged-workspace runtime requires #388/#389")
 	case golemruntime.ProfileInspect:
 		// -no-session only stops -agent-memory selecting a profile; against an
 		// explicit -profile inspect it is still a conflict (spec section 4).
 		f.noSession = false
 		if opt := trustedOptIn(f); opt != "" {
-			return errors.New("golem: -profile inspect conflicts with " + opt)
+			return golemText("golem: -profile inspect conflicts with " + opt)
 		}
 	}
 	return nil

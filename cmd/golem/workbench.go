@@ -79,10 +79,10 @@ func runWorkbench(ctx context.Context, args []string, stdin io.Reader, out, errO
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		return fmt.Errorf("golem workbench: %w", err)
+		return withLead("golem workbench: ", err)
 	}
 	if fs.NArg() > 0 {
-		return errors.New("golem workbench: unexpected argument (run with -help for usage)")
+		return golemText("golem workbench: unexpected argument (run with -help for usage)")
 	}
 	return runWorkbenchWithDeps(ctx, configPath, stdin, out, errOut, defaultWorkbenchDeps())
 }

@@ -40,10 +40,10 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		return fmt.Errorf("golem ops: %w", err)
+		return withLead("golem ops: ", err)
 	}
 	if fs.NArg() > 0 {
-		return errors.New("golem ops: unexpected argument (run with -help for usage)")
+		return golemText("golem ops: unexpected argument (run with -help for usage)")
 	}
 	if jsonOut && watch {
 		return errors.New("golem ops: -json cannot be combined with -watch")

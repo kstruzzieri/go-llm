@@ -177,6 +177,27 @@ func firstHumanFacts(err error) []string {
 	return facts
 }
 
+// golemText is an error whose text is golem's own sentence: Error() is text
+// and the human fact is the same words without a leading "golem: ", which the
+// line writer supplies. It wraps nothing.
+func golemText(text string) error {
+	return newIndexRefusal([]string{strings.TrimPrefix(text, "golem: ")}, "%s", text)
+}
+
+// withLead wraps err with only a command prefix (lead, such as "golem models: "):
+// Error() is lead + err.Error() and it unwraps to err. Its facts are a copy of
+// the first facts found in err's tree with lead prepended to the first one,
+// every later fact (a repair) kept; none when err has none, so the view falls
+// through to whatever else describes err.
+func withLead(lead string, err error) error {
+	var facts []string
+	if inner := firstHumanFacts(err); len(inner) > 0 {
+		facts = slices.Clone(inner)
+		facts[0] = strings.TrimPrefix(lead, "golem: ") + facts[0]
+	}
+	return newIndexRefusal(facts, "%s%w", lead, err)
+}
+
 // denialFact names a denial's target and purpose, each cleaned once:
 // "provider <name>" when the denial has no destination to name, "unknown
 // purpose" when it has no purpose, as the denial's own text does.

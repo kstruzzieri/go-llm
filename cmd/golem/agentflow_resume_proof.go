@@ -86,7 +86,7 @@ func (p *resumeProofGuard) checkUnchanged() error {
 		return err
 	}
 	if current != *p {
-		return statusRefusal("agentflow proof changed during resume; no replacement proof was built; inspect .agent/proof-pack.json and run -agentflow-status")
+		return golemText("agentflow proof changed during resume; no replacement proof was built; inspect .agent/proof-pack.json and run -agentflow-status")
 	}
 	// This narrows the concurrent-writer window, but cannot make the check
 	// and AgentFlow's finish-run atomic (kstruzzieri/agentflow#58).

@@ -37,7 +37,8 @@ func parseOutputFormat(v string) (outputFormat, error) {
 	case "stream-json":
 		return outputStreamJSON, nil
 	}
-	return 0, fmt.Errorf("golem: invalid -output-format %q (want text, json, or stream-json)", v)
+	return 0, newIndexRefusal([]string{"invalid -output-format " + cappedQuotedField(v) + " (want text, json, or stream-json)"},
+		"golem: invalid -output-format %q (want text, json, or stream-json)", v)
 }
 
 // machine reports whether this format writes machine-readable objects to
@@ -136,7 +137,7 @@ func resolveStdinPrompt(stdin io.Reader, isTTY bool) (string, error) {
 	// it is observable.
 	buf, err := io.ReadAll(io.LimitReader(stdin, maxGoalBytes+1))
 	if err != nil {
-		return "", wrapUsageError(fmt.Errorf("golem: read prompt from stdin: %w", err))
+		return "", newUsageError([]string{withErrno("read prompt from stdin", err)}, "golem: read prompt from stdin: %w", err)
 	}
 	if len(buf) > maxGoalBytes {
 		return "", newUsageError([]string{fmt.Sprintf("-p - prompt exceeds %d bytes", maxGoalBytes)}, "golem: -p - prompt exceeds %d bytes", maxGoalBytes)
