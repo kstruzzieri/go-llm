@@ -2327,6 +2327,44 @@ func TestPromotionRefusalReported(t *testing.T) {
 	assertNoMarker(t, buf.String())
 }
 
+// TestPromotionCheckInterrupted: a Ctrl-C during the promotion check reads
+// as an interrupt, not as the harness refusal, with the worktrees preserved;
+// Error() and the chain are the refusal's (#917 I8).
+func TestPromotionCheckInterrupted(t *testing.T) {
+	root, worker := t.TempDir(), t.TempDir()
+	writeTestFile(t, filepath.Join(root, "CLAUDE.md"), "@docs/a.md\n", 0o600)
+	writeTestFile(t, filepath.Join(root, "q.go"), "original\n", 0o600)
+	c := &parallelCoordinator{root: root, workers: []parallelWorker{{root: worker, paths: []string{"q.go"}, changedPaths: []string{"q.go"}}}}
+	rootFS, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := parallelSnapshot(rootFS, "q.go")
+	if closeErr := rootFS.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.baseSnapshots = map[string]parallelFileSnapshot{"q.go": snap}
+	writeTestFile(t, filepath.Join(worker, "q.go"), "worker\n", 0o600)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = c.promoteWorkers(ctx)
+	if err == nil || !strings.HasPrefix(err.Error(), "refuse parallel promotion: ") {
+		t.Fatalf("promoteWorkers() = %v, want the refusal", err)
+	}
+	if got := readTestFile(t, filepath.Join(root, "q.go")); got != "original\n" {
+		t.Fatalf("promoted after an interrupt: %q", got)
+	}
+	var buf strings.Builder
+	reportAgentflowTaskError(ctx, &buf, fmt.Errorf("run parallel cohort: %w", err))
+	const want = "agentflow task failed: golem was interrupted while checking the parallel workers' changes, so nothing was promoted; the worker worktrees were preserved\n"
+	if buf.String() != want {
+		t.Errorf("task line = %q\nwant        %q", buf.String(), want)
+	}
+}
+
 // TestSubcommandRefusalFacts pins #917 PR C's I4 subcommand rows: through
 // runCLI and finishCLI each line is golem's words, vouched for, with exit 1;
 // the producer-only rows (a terminal, a failed write) pass their real
