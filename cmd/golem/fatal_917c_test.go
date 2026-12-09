@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -2062,4 +2063,140 @@ func TestPromotionRefusalReported(t *testing.T) {
 		t.Errorf("task line = %q\nwant        %q", buf.String(), want)
 	}
 	assertNoMarker(t, buf.String())
+}
+
+// TestSubcommandRefusalFacts pins #917 PR C's I4 subcommand rows: through
+// runCLI and finishCLI each line is golem's words, vouched for, with exit 1;
+// the producer-only rows (a terminal, a failed write) pass their real
+// producer's error through main's line.
+func TestSubcommandRefusalFacts(t *testing.T) {
+	runFatalRows917c(t, []fatalRow917c{
+		{id: "I4-M1 usage", raw: true, args: []string{"mcp"}, exit: 1,
+			want: "golem: usage: golem mcp inspect|approve [-root .] -mcp-stdio 'alias=command args'|-mcp-http 'alias=https://endpoint' [-mcp-env 'alias=NAME,...'] [-digest sha256:… -connection hmac-sha256:…]"},
+		{id: "I4-M2 flags", raw: true, args: []string{"mcp", "inspect", "-nope"}, exit: 1, want: "golem: mcp: invalid command flags"},
+		{id: "I4-M3 -mcp-tools", raw: true, args: []string{"mcp", "inspect", "-mcp-tools", "a=x"}, exit: 1,
+			want: "golem: mcp: inspect and approve do not take -mcp-tools; they always review the complete catalog"},
+		{id: "I4-M4 empty -root", raw: true, args: []string{"mcp", "inspect", "-root", " ", "-mcp-http", "a=https://h"}, exit: 1, want: "golem: mcp: -root must not be empty"},
+		{id: "I4-M5 no server", raw: true, args: []string{"mcp", "inspect"}, exit: 1, want: "golem: mcp: exactly one -mcp-stdio or -mcp-http server is required"},
+		{id: "I4-M6 no alias", raw: true, args: []string{"mcp", "inspect", "-mcp-stdio", "x"}, exit: 1,
+			want: "golem: mcp: explicit alias= is required; use the alias from the startup notice"},
+		{id: "I4-M7 specification", raw: true, args: []string{"mcp", "inspect", "-mcp-stdio", "a="}, exit: 1, want: "golem: mcp: invalid server specification"},
+		{id: "I4-D2 -json", raw: true, args: []string{"models", "-json", "-probe-all"}, exit: 1, want: "golem: golem models: -json cannot be combined with -probe-all or -reprobe"},
+		{id: "I4-D4 -root", raw: true, args: []string{"models", "-root", "/nonexistent-917c"}, exit: 1,
+			want: `golem: -root "/nonexistent-917c" could not be resolved (no such file or directory); ` + rootRepairC2},
+		{id: "I4-O3 -json -watch", raw: true, args: []string{"ops", "-json", "-watch"}, exit: 1, want: "golem: golem ops: -json cannot be combined with -watch"},
+		{id: "I4-O5 no terminal", raw: true, args: []string{"ops", "-watch"}, exit: 1, want: "golem: golem ops: -watch needs a terminal on stdout"},
+		{id: "I4-O7 models.json", raw: true, args: []string{"ops", "-config", "/nonexistent-917c/models.json"}, exit: 1, want: "golem: golem ops: models.json not loaded: io"},
+		{id: "I4-W3 no terminal", raw: true, args: []string{"workbench"}, exit: 1,
+			want: "golem: golem workbench: needs a terminal on stdout so the capability link is never logged"},
+	})
+	t.Run("I4-O4 Windows", func(t *testing.T) {
+		saved := opsGOOS
+		opsGOOS = "windows"
+		t.Cleanup(func() { opsGOOS = saved })
+		runFatalRows917c(t, []fatalRow917c{{id: "-watch", raw: true, args: []string{"ops", "-watch"}, exit: 1, want: "golem: golem ops: -watch is not supported on Windows"}})
+	})
+	t.Run("I4-M9 pin store", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("XDG_DATA_HOME", root) // inside the workspace: the store refuses
+		stderr, exit, err := mcpFatalRun(t, "mcp", "inspect", "-root", root, "-mcp-stdio", "a=x")
+		want := "mcp: pin store unavailable; " + mcpPinStoreHint
+		if stderr != "golem: "+want+"\n" || exit != 1 || err.Error() != want || !describeFailure(err).recognized() {
+			t.Errorf("exit %d, err %v, stderr %q", exit, err, stderr)
+		}
+		if !errors.Is(err, pathguard.ErrInsideRoot) || errors.Is(err, datadir.ErrNoDataDir) {
+			t.Errorf("the store refusal's sentinels changed: %v", err)
+		}
+	})
+	t.Run("I4-O6 TERM=dumb", func(t *testing.T) {
+		err := runOpsWatch(t.Context(), nil, io.Discard, 1, opsTerm{terminal: true}, func(string) string { return "dumb" }, opsJob{})
+		if err == nil || err.Error() != "golem ops: -watch needs an ANSI terminal (TERM=dumb)" {
+			t.Fatalf("err = %v", err)
+		}
+		if got := lineC2(t, err); got != "golem: golem ops: -watch needs an ANSI terminal (TERM=dumb)\n" {
+			t.Errorf("line = %q", got)
+		}
+	})
+	t.Run("I4-D11 check plan write", func(t *testing.T) {
+		c := modelsCheck{cfg: &config.Config{
+			Providers: map[string]config.ProviderConfig{"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"}},
+			Models:    map[string]config.ModelConfig{"role": {Name: "m", Provider: "p", Type: "dense"}},
+		}}
+		err := c.checkProvider(t.Context(), "p", []string{"m"}, &limitedPlanWriter{err: syscall.EPIPE})
+		if err == nil || err.Error() != `write check plan for provider "p": broken pipe` || !errors.Is(err, syscall.EPIPE) {
+			t.Fatalf("err = %v", err)
+		}
+		if got := lineC2(t, err); got != "golem: the check plan for provider \"p\" could not be written (broken pipe)\n" {
+			t.Errorf("line = %q", got)
+		}
+		if exitCodeFor(err) != 1 {
+			t.Errorf("exit = %d", exitCodeFor(err))
+		}
+	})
+}
+
+// TestListenErrorNotRemote: a listener's own failure (listen, accept,
+// close) is local, so it reads its errno words, never a remote "no
+// response"; a dial is still a remote outcome.
+func TestListenErrorNotRemote(t *testing.T) {
+	opErr := func(op string) error {
+		return fmt.Errorf("golem workbench: %w", &net.OpError{Op: op, Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, Err: os.NewSyscallError("socket", syscall.EMFILE)})
+	}
+	for _, op := range []string{"listen", "accept", "close"} {
+		if kind, _ := classifyLookup(opErr(op)); kind != lookupOther {
+			t.Errorf("%s: classifyLookup = %v, want not a remote outcome", op, kind)
+		}
+		if got := describeFailure(opErr(op)).line("golem stopped"); got != "too many open files" {
+			t.Errorf("%s: line = %q, want the errno words", op, got)
+		}
+	}
+	if got := describeFailure(opErr("dial")).line("golem stopped"); got != "no response" {
+		t.Errorf("dial: line = %q, want no response", got)
+	}
+}
+
+// TestModelsKeepsInnerCause: golem models' agent-chain and provider-start
+// failures name their phase, then whatever the cause's view names (a config
+// diagnostic, an HTTP status, a timeout), with Error() and the chain
+// unchanged. Config validation rejects both failures before they can happen
+// through golem models today, so the wrapper is driven with each cause.
+func TestModelsKeepsInnerCause(t *testing.T) {
+	_, chainErr := providerbootstrap.PlanAgentRoute(&config.Config{Defaults: map[string]string{"agent": hostileMarker}})
+	if chainErr == nil {
+		t.Fatal("an unknown agent role resolved")
+	}
+	bad := filepath.Join(t.TempDir(), "models.json")
+	if err := os.WriteFile(bad, []byte(`{"providers":{"x":{"base_url":"http://[::1/`+hostileMarker+`","api_format":"openai-compat"}},"models":{},"defaults":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, diagErr := config.Load(bad)
+	if _, ok := config.DiagnosticOf(diagErr); !ok {
+		t.Fatalf("no config diagnostic: %v", diagErr)
+	}
+	status := &provider.HTTPStatusError{StatusCode: 500, Status: "500 " + hostileMarker}
+	timeout := fmt.Errorf("refresh: %w", context.DeadlineExceeded)
+	for _, tc := range []struct {
+		name, phase, format string
+		cause               error
+		line                string
+	}{
+		{"agent chain", "the agent model chain could not be resolved", "%w", chainErr, "golem: the agent model chain could not be resolved\n"},
+		{"agent chain config", "the agent model chain could not be resolved", "%w", diagErr, "golem: the agent model chain could not be resolved: models.json: provider_endpoint_invalid x\n"},
+		{"providers HTTP", "the providers could not be started", "bootstrap providers: %w", status, "golem: the providers could not be started: HTTP 500 Internal Server Error\n"},
+		{"providers timeout", "the providers could not be started", "bootstrap providers: %w", timeout, "golem: the providers could not be started: timed out\n"},
+		{"providers config", "the providers could not be started", "bootstrap providers: %w", diagErr, "golem: the providers could not be started: models.json: provider_endpoint_invalid x\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := modelsPhaseError(tc.phase, tc.format, tc.cause)
+			if want := fmt.Errorf(tc.format, tc.cause).Error(); err.Error() != want || errors.Unwrap(err) != tc.cause {
+				t.Errorf("Error() = %q (unwraps to %v), want %q over the cause", err, errors.Unwrap(err), want)
+			}
+			if got := lineC2(t, err); got != tc.line {
+				t.Errorf("line = %q, want %q", got, tc.line)
+			}
+			if exitCodeFor(err) != 1 {
+				t.Errorf("exit = %d", exitCodeFor(err))
+			}
+		})
+	}
 }

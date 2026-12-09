@@ -77,7 +77,8 @@ var opsClosedNames = map[string][]string{
 		"DestinationPurposeDiscovery", "DestinationPurposeHealth", "ErrDestinationDenied",
 		"NewDestination", "NewDestinationGate", "NewDestinationManifest"},
 	goLLM + "agent": {"ModelCallCapabilities", "SanitizePreview"},
-	"main":          {"golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "parseQuietly", "realTermOps", "sanitizeApprovalPreview", "termOps", "withLead"},
+	"main": {"golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
+		"sanitizeApprovalPreview", "termOps", "withErrno", "withLead"},
 }
 
 // workbenchClosedNames closes os specifically for workbench files, failing

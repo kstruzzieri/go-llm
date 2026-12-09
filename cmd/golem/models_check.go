@@ -64,7 +64,8 @@ func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []s
 		return reportCheckError(ctx, errOut, name, models, err)
 	}
 	if err := printCheckPlan(errOut, plan); err != nil {
-		return fmt.Errorf("write check plan for provider %s: %w", quotedField(name), err)
+		return newIndexRefusal([]string{withErrno("the check plan for provider "+cappedQuotedField(name)+" could not be written", err)},
+			"write check plan for provider %s: %w", quotedField(name), err)
 	}
 	if len(plan.Items) == 0 {
 		return nil

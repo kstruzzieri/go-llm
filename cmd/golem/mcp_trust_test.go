@@ -293,7 +293,7 @@ func TestMCPTrustEarlyOneShot(t *testing.T) {
 					t.Fatalf("diagnostics=%q", got)
 				}
 				reason := map[string]string{"absent": "pin_missing", "mismatch": "catalog_changed", "unavailable": "unavailable", "invalid": "invalid_catalog", "unreadable": "pin_unavailable"}[kind]
-				if reason != "" && !strings.Contains(got, `warning: mcp: server "fs": `+reason) {
+				if reason != "" && !strings.Contains(got, "warning: mcp: MCP server fs was not attached: "+mcpReasonWords[reason]+"; ") {
 					t.Fatalf("diagnostics=%q, want reason %s", got, reason)
 				}
 				if providerCalls.Load() != 0 {
@@ -768,7 +768,7 @@ func TestMCPFatalConfigNamesReason(t *testing.T) {
 				t.Fatalf("stdout=%q want=%q", got, want)
 			}
 			got := readRunTestFile(t, diag)
-			if !strings.Contains(got, "mcp: server \"fs\": invalid_config: mcpclient: endpoint must not carry userinfo\n") {
+			if !strings.Contains(got, "mcp: MCP server fs was not attached: its server specification is not valid: endpoint must not carry userinfo; check fs's -mcp-stdio or -mcp-http value\n") {
 				t.Fatalf("diagnostics=%q, want the alias, reason and rule", got)
 			}
 			if strings.Contains(got, "canary") || strings.Contains(got, "example.com") {
@@ -857,5 +857,438 @@ func TestPinStoreFailureNeverTypedNil(t *testing.T) {
 				t.Errorf("the cause leaked: %q", e.Error())
 			}
 		})
+	}
+}
+
+// mcpRefusalCase is one AdmissionError for the refusal renderers: built by
+// hand for each reason, or by a real producer where a hidden field (a launch
+// rule, a deadline cause) cannot be set from here.
+type mcpRefusalCase struct {
+	name string
+	ae   *mcpclient.AdmissionError
+}
+
+// mcpRefusalCorpus is every reason mcpclient reports (#917 I4 §3b), each
+// variant mcpRefusalProblem branches on, and a hostile alias and reason.
+func mcpRefusalCorpus(t *testing.T) []mcpRefusalCase {
+	t.Helper()
+	diff := mcpclient.CatalogDiff{Added: []string{"mcp__fs__" + hostileMarker, "mcp__fs__b"}, Removed: []string{"mcp__fs__old"},
+		Changed: []mcpclient.CatalogChange{{Name: "mcp__fs__read", Fields: []string{"description"}}}}
+	cases := []mcpRefusalCase{
+		{"env_unset one", &mcpclient.AdmissionError{Alias: "fs", Reason: "env_unset", Names: []string{"TOKEN"}}},
+		{"env_unset three", &mcpclient.AdmissionError{Alias: "fs", Reason: "env_unset", Names: []string{"A", "B", "C"}}},
+		{"env_unset no names", &mcpclient.AdmissionError{Alias: "fs", Reason: "env_unset"}},
+		{"pin_missing", &mcpclient.AdmissionError{Alias: "fs", Reason: "pin_missing"}},
+		{"connection_missing", &mcpclient.AdmissionError{Alias: "fs", Reason: "connection_missing"}},
+		{"connection_changed", &mcpclient.AdmissionError{Alias: "fs", Reason: "connection_changed", ConnectionChanges: []string{"argv", "env"}}},
+		{"connection_mismatch", &mcpclient.AdmissionError{Alias: "fs", Reason: "connection_mismatch"}},
+		{"catalog_changed", &mcpclient.AdmissionError{Alias: "fs", Reason: "catalog_changed", PinnedDigest: mcpDigestA, CandidateDigest: mcpDigestB, Diff: diff}},
+		{"catalog_changed candidate only", &mcpclient.AdmissionError{Alias: "fs", Reason: "catalog_changed", CandidateDigest: mcpDigestB}},
+		{"digest_mismatch", &mcpclient.AdmissionError{Alias: "fs", Reason: "digest_mismatch", PinnedDigest: mcpDigestA, CandidateDigest: mcpDigestB, Diff: diff}},
+		{"selection_missing", &mcpclient.AdmissionError{Alias: "fs", Reason: "selection_missing", Names: []string{"read", "write"}}},
+		{"pin_unavailable", &mcpclient.AdmissionError{Alias: "fs", Reason: "pin_unavailable"}},
+		{"unavailable", &mcpclient.AdmissionError{Alias: "fs", Reason: "unavailable"}},
+		{"invalid_catalog", &mcpclient.AdmissionError{Alias: "fs", Reason: "invalid_catalog"}},
+		{"incomplete_catalog", &mcpclient.AdmissionError{Alias: "fs", Reason: "incomplete_catalog"}},
+		{"invalid_config", &mcpclient.AdmissionError{Alias: "fs", Reason: "invalid_config"}},
+		{"launch_invalid without rule", &mcpclient.AdmissionError{Alias: "fs", Reason: "launch_invalid"}},
+		{"redirect_refused", &mcpclient.AdmissionError{Alias: "fs", Reason: "redirect_refused"}},
+		{"destination_refused", &mcpclient.AdmissionError{Alias: "fs", Reason: "destination_refused"}},
+		{"pin_durability", &mcpclient.AdmissionError{Alias: "fs", Reason: "pin_durability"}},
+		{"pin_conflict", &mcpclient.AdmissionError{Alias: "fs", Reason: "pin_conflict"}},
+		{"pin_contention", &mcpclient.AdmissionError{Alias: "fs", Reason: "pin_contention"}},
+		{"canceled", &mcpclient.AdmissionError{Alias: "fs", Reason: "canceled"}},
+		{"unknown reason", &mcpclient.AdmissionError{Alias: "fs", Reason: "new_reason"}},
+		{"hostile alias", &mcpclient.AdmissionError{Alias: "a b\x1b[31m", Reason: "unavailable"}},
+	}
+	// Real producers for the fields only mcpclient sets: a launch rule and
+	// its repair (the missing program's path holds the marker), and a
+	// deadline beneath canceled.
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateUserDirs(t)
+	expired, stop := context.WithTimeout(t.Context(), 0)
+	defer stop()
+	for _, p := range []struct {
+		name   string
+		ctx    context.Context
+		server mcpclient.Server
+	}{
+		{"launch_invalid", t.Context(), mcpclient.StdioServer("fs", []string{filepath.Join(root, hostileMarker, "server")}).WithDir(root)},
+		{"canceled deadline", expired, mcpclient.HTTPServer("fs", "http://127.0.0.1:9/mcp")},
+	} {
+		manager, warnings, err := connectMCP(p.ctx, root, []mcpclient.Server{p.server}, false)
+		if manager != nil {
+			_ = manager.Close()
+		}
+		var ae *mcpclient.AdmissionError
+		if err != nil || len(warnings) != 1 || !errors.As(warnings[0], &ae) {
+			t.Fatalf("%s: connectMCP = %v, %v", p.name, warnings, err)
+		}
+		cases = append(cases, mcpRefusalCase{p.name, ae})
+	}
+	return cases
+}
+
+// entryDump is an entry's every part, keep parts in brackets: what wraps and
+// what never splits, so two entries dump alike only if they draw alike.
+func entryDump(e attentionEntry) string {
+	dump := func(ps []textPart) string {
+		var b strings.Builder
+		for _, p := range ps {
+			if p.keep {
+				b.WriteString("[" + p.s + "]")
+			} else {
+				b.WriteString(p.s)
+			}
+		}
+		return b.String()
+	}
+	return "headline=" + dump(e.headline) + " | reason=" + dump(e.reason) + " | consequence=" + e.consequence + " | fix=" + dump(e.fix) + " | detail=" + e.detail
+}
+
+// mcpReplEntries are mcpRefusalProblem's entries before #917 PR C shared its
+// wording with the one-line refusals, part by part: the REPL's entry must
+// not change.
+var mcpReplEntries = map[string]string{
+	"env_unset one":                  "headline=MCP server [fs] was not attached: [TOKEN] is not set | reason= | consequence=Golem works without its tools. | fix=set [TOKEN] for [fs] | detail=",
+	"env_unset three":                "headline=MCP server [fs] was not attached: [A], [B] and [C] are not set | reason= | consequence=Golem works without its tools. | fix=set [A], [B] and [C] for [fs] | detail=",
+	"env_unset no names":             "headline=MCP server [fs] was not attached: [env_unset] | reason= | consequence=Golem works without its tools. | fix=check [fs]'s server, then restart golem | detail=",
+	"pin_missing":                    "headline=MCP server [fs] was not attached: it has no approved pin | reason= | consequence=Golem works without its tools. | fix=review with [golem mcp inspect] using the same [-root], server and [-mcp-env] arguments and explicit alias=[fs], then [golem mcp approve] with the [-digest] and [-connection] it prints | detail=",
+	"connection_missing":             "headline=MCP server [fs] was not attached: its pin records no connection | reason= | consequence=Golem works without its tools. | fix=review with [golem mcp inspect] using the same [-root], server and [-mcp-env] arguments and explicit alias=[fs], then [golem mcp approve] with the [-digest] and [-connection] it prints | detail=",
+	"connection_changed":             "headline=MCP server [fs] was not attached: its connection changed | reason=Changed: [argv] and [env]. | consequence=Golem works without its tools. | fix=review with [golem mcp inspect] using the same [-root], server and [-mcp-env] arguments and explicit alias=[fs], then [golem mcp approve] with the [-digest] and [-connection] it prints | detail=",
+	"connection_mismatch":            "headline=MCP server [fs] was not attached: its connection does not match its pin | reason= | consequence=Golem works without its tools. | fix=review with [golem mcp inspect] using the same [-root], server and [-mcp-env] arguments and explicit alias=[fs], then [golem mcp approve] with the [-digest] and [-connection] it prints | detail=",
+	"catalog_changed":                "headline=MCP server [fs] was not attached: its tool catalog changed | reason=Pinned [sha256:d076c0d77d90e89d7022d158c501320cb52ff0acfb18157506f397b195feb99e]; candidate [sha256:5ed6cdea197afcbc274e95c7b9eb7fa76263b49fb300dd5a43409054e2ae9bf3]; added: mcp__fs__SECRET-MARKER-917, mcp__fs__b; removed: mcp__fs__old; changed: mcp__fs__read (description). | consequence=Golem works without its tools. | fix=review with [golem mcp inspect] using the same [-root], server and [-mcp-env] arguments and explicit alias=[fs], then [golem mcp approve] with the [-digest] and [-connection] it prints | detail=",
+	"catalog_changed candidate only": "headline=MCP server [fs] was not attached: its tool catalog changed | reason=Candidate [sha256:5ed6cdea197afcbc274e95c7b9eb7fa76263b49fb300dd5a43409054e2ae9bf3]. | consequence=Golem works without its tools. | fix=review with [golem mcp inspect] using the same [-root], server and [-mcp-env] arguments and explicit alias=[fs], then [golem mcp approve] with the [-digest] and [-connection] it prints | detail=",
+	"digest_mismatch":                "headline=MCP server [fs] was not attached: its tool catalog does not match the approved digest | reason=Pinned [sha256:d076c0d77d90e89d7022d158c501320cb52ff0acfb18157506f397b195feb99e]; candidate [sha256:5ed6cdea197afcbc274e95c7b9eb7fa76263b49fb300dd5a43409054e2ae9bf3]; added: mcp__fs__SECRET-MARKER-917, mcp__fs__b; removed: mcp__fs__old; changed: mcp__fs__read (description). | consequence=Golem works without its tools. | fix=review with [golem mcp inspect] using the same [-root], server and [-mcp-env] arguments and explicit alias=[fs], then [golem mcp approve] with the [-digest] and [-connection] it prints | detail=",
+	"selection_missing":              "headline=MCP server [fs] was not attached: tools -mcp-tools selects are missing | reason=Missing: [read] and [write]. | consequence=Golem works without its tools. | fix=check [-mcp-tools] for [fs] | detail=",
+	"pin_unavailable":                "headline=MCP server [fs] was not attached: its pin could not be read | reason= | consequence=Golem works without its tools. | fix=check -root and the user data directory (golem/mcp-pins, including connection-hmac.pem), then restart golem | detail=",
+	"unavailable":                    "headline=MCP server [fs] was not attached: its server could not be reached | reason= | consequence=Golem works without its tools. | fix=check [fs]'s server, then restart golem | detail=",
+	"invalid_catalog":                "headline=MCP server [fs] was not attached: its tool catalog is not valid | reason= | consequence=Golem works without its tools. | fix=check [fs]'s server, then restart golem | detail=",
+	"incomplete_catalog":             "headline=MCP server [fs] was not attached: its tool catalog was incomplete | reason= | consequence=Golem works without its tools. | fix=check [fs]'s server, then restart golem | detail=",
+	"invalid_config":                 "headline=MCP server [fs] was not attached: its server specification is not valid | reason= | consequence=Golem works without its tools. | fix=check [fs]'s [-mcp-stdio] or [-mcp-http] value | detail=",
+	"launch_invalid without rule":    "headline=MCP server [fs] was not attached: its command cannot be launched | reason= | consequence=Golem works without its tools. | fix=check [fs]'s [-mcp-stdio] command | detail=",
+	"redirect_refused":               "headline=MCP server [fs] was not attached: its server redirected golem elsewhere | reason= | consequence=Golem works without its tools. | fix=check [fs]'s server, then restart golem | detail=",
+	"destination_refused":            "headline=MCP server [fs] was not attached: its server is not an allowed destination | reason= | consequence=Golem works without its tools. | fix=check [fs]'s server, then restart golem | detail=",
+	"pin_durability":                 "headline=MCP server [fs] was not attached: its pin may not have been saved | reason=Its bytes may already be published; durability is unconfirmed. | consequence=Golem works without its tools. | fix=run golem again | detail=",
+	"pin_conflict":                   "headline=MCP server [fs] was not attached: another golem changed its pin | reason= | consequence=Golem works without its tools. | fix=run golem again | detail=",
+	"pin_contention":                 "headline=MCP server [fs] was not attached: its pin was busy | reason= | consequence=Golem works without its tools. | fix=run golem again | detail=",
+	"canceled":                       "headline=MCP server [fs] was not attached: startup was canceled | reason= | consequence=Golem works without its tools. | fix=run golem again | detail=",
+	"unknown reason":                 "headline=MCP server [fs] was not attached: [new_reason] | reason= | consequence=Golem works without its tools. | fix=check [fs]'s server, then restart golem | detail=",
+	"hostile alias":                  "headline=MCP server [\"a b\\x1b[31m\"] was not attached: its server could not be reached | reason= | consequence=Golem works without its tools. | fix=check [\"a b\\x1b[31m\"]'s server, then restart golem | detail=",
+	"launch_invalid":                 "headline=MCP server [fs] was not attached: executable not found or not executable | reason= | consequence=Golem works without its tools. | fix=set the server command to the absolute path of an executable program, then restart golem | detail=",
+	"canceled deadline":              "headline=MCP server [fs] was not attached: attaching the server timed out | reason= | consequence=Golem works without its tools. | fix=check that MCP server [fs] is ready and responding, then restart golem | detail=",
+}
+
+// mcpStartupLines are the corpus's one-line refusals for startup under -p.
+// inspect and approve differ only in the retry ("run golem mcp inspect
+// again"). Tool names a server chose are counts; names the user typed and
+// fixed labels are kept.
+var mcpStartupLines = map[string]string{
+	"env_unset one":                  "MCP server fs was not attached: TOKEN is not set; set TOKEN for fs",
+	"env_unset three":                "MCP server fs was not attached: A, B and C are not set; set A, B and C for fs",
+	"env_unset no names":             "MCP server fs was not attached: env_unset; check fs's server, then run golem again",
+	"pin_missing":                    "MCP server fs was not attached: it has no approved pin; " + mcpReviewFS,
+	"connection_missing":             "MCP server fs was not attached: its pin records no connection; " + mcpReviewFS,
+	"connection_changed":             "MCP server fs was not attached: its connection changed; Changed: argv and env; " + mcpReviewFS,
+	"connection_mismatch":            "MCP server fs was not attached: its connection does not match its pin; " + mcpReviewFS,
+	"catalog_changed":                "MCP server fs was not attached: its tool catalog changed; Pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
+	"catalog_changed candidate only": "MCP server fs was not attached: its tool catalog changed; Candidate " + mcpDigestB + "; " + mcpReviewFS,
+	"digest_mismatch":                "MCP server fs was not attached: its tool catalog does not match the approved digest; Pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
+	"selection_missing":              "MCP server fs was not attached: tools -mcp-tools selects are missing; Missing: read and write; check -mcp-tools for fs",
+	"pin_unavailable":                "MCP server fs was not attached: its pin could not be read; " + mcpPinStoreHint + ", then run golem again",
+	"unavailable":                    "MCP server fs was not attached: its server could not be reached; check fs's server, then run golem again",
+	"invalid_catalog":                "MCP server fs was not attached: its tool catalog is not valid; check fs's server, then run golem again",
+	"incomplete_catalog":             "MCP server fs was not attached: its tool catalog was incomplete; check fs's server, then run golem again",
+	"invalid_config":                 "MCP server fs was not attached: its server specification is not valid; check fs's -mcp-stdio or -mcp-http value",
+	"launch_invalid without rule":    "MCP server fs was not attached: its command cannot be launched; check fs's -mcp-stdio command",
+	"redirect_refused":               "MCP server fs was not attached: its server redirected golem elsewhere; check fs's server, then run golem again",
+	"destination_refused":            "MCP server fs was not attached: its server is not an allowed destination; check fs's server, then run golem again",
+	"pin_durability":                 "MCP server fs was not attached: its pin may not have been saved; Its bytes may already be published; durability is unconfirmed; run golem again",
+	"pin_conflict":                   "MCP server fs was not attached: another golem changed its pin; run golem again",
+	"pin_contention":                 "MCP server fs was not attached: its pin was busy; run golem again",
+	"canceled":                       "MCP server fs was not attached: startup was canceled; run golem again",
+	"unknown reason":                 "MCP server fs was not attached: new_reason; check fs's server, then run golem again",
+	"hostile alias":                  "MCP server \"a b\\x1b[31m\" was not attached: its server could not be reached; check \"a b\\x1b[31m\"'s server, then run golem again",
+	"launch_invalid":                 "MCP server fs was not attached: executable not found or not executable; set the server command to the absolute path of an executable program, then run golem again",
+	"canceled deadline":              "MCP server fs was not attached: attaching the server timed out; check that MCP server fs is ready and responding, then run golem again",
+}
+
+const mcpReviewFS = "review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=fs, then golem mcp approve with the -digest and -connection it prints"
+
+// mcpFatalRun runs runCLI and finishCLI as main does, in the environment the
+// test set, and returns stderr, the exit code and run's error.
+func mcpFatalRun(t *testing.T, args ...string) (string, int, error) {
+	t.Helper()
+	in, out, errOut := runTestFiles(t)
+	var fc fatalContext
+	err := runCLI(&fc, args, in, out, errOut)
+	exit := finishCLI(err, fc, errOut)
+	return readRunTestFile(t, errOut), exit, err
+}
+
+// TestMCPRefusalLines pins #917 PR C's MCP refusal lines (spec §7.5): each
+// is one line built from the refusal's approved fields: alias, reason words
+// (with the launch or configuration rule), golem's repair ending in the
+// command to run again, labels, digests and the catalog change as counts.
+// Never a tool name a server chose, nor the hidden cause beneath it.
+func TestMCPRefusalLines(t *testing.T) {
+	corpus := mcpRefusalCorpus(t)
+	t.Run("the REPL entry is unchanged", func(t *testing.T) {
+		for _, c := range corpus {
+			if got := entryDump(mcpRefusalProblem(c.ae)); got != mcpReplEntries[c.name] {
+				t.Errorf("%s:\n got %q\nwant %q", c.name, got, mcpReplEntries[c.name])
+			}
+		}
+	})
+	t.Run("one line per action", func(t *testing.T) {
+		for _, c := range corpus {
+			for action, retry := range map[string]string{"startup": "run golem again", "inspect": "run golem mcp inspect again", "approve": "run golem mcp approve again"} {
+				line := strings.Join(mcpRefusalFacts(c.ae, action), "; ")
+				if want := strings.ReplaceAll(mcpStartupLines[c.name], "run golem again", retry); line != want {
+					t.Errorf("%s %s:\n got %q\nwant %q", c.name, action, line, want)
+				}
+				if strings.ContainsAny(line, "\n\x1b") || strings.Contains(line, hostileMarker) {
+					t.Errorf("%s %s: the line is not one inert line: %q", c.name, action, line)
+				}
+			}
+		}
+	})
+
+	config, root := writeRunLifecycleConfig(t) // a temporary data directory and home
+	oneShot := func(extra ...string) []string {
+		return append([]string{"-config", config, "-root", root, "-p", "hi", "-no-project-context", "-no-git-context", "-no-rag"}, extra...)
+	}
+	// -p prints each refused alias's line, then main's line; Error() and the
+	// machine record keep their bytes.
+	wantOneShot := func(t *testing.T, line string, extra ...string) {
+		t.Helper()
+		stderr, exit, err := mcpFatalRun(t, oneShot(extra...)...)
+		if strings.Count(stderr, "\n"+line+"\n") != 1 && !strings.HasPrefix(stderr, line+"\n") {
+			t.Errorf("stderr lacks %q once:\n%s", line, stderr)
+		}
+		if !strings.HasSuffix(stderr, "\ngolem: MCP catalog admission failed\n") || exit != 1 || err.Error() != "golem: MCP catalog admission failed" {
+			t.Errorf("exit %d, err %v, stderr:\n%s", exit, err, stderr)
+		}
+		if !describeFailure(err).recognized() {
+			t.Error("main's line is not golem's words")
+		}
+		assertNoMarker(t, stderr)
+	}
+	t.Run("-p first contact", func(t *testing.T) {
+		f := newTrustHTTPFixture(t)
+		wantOneShot(t, "warning: mcp: MCP server fs was not attached: it has no approved pin; "+mcpReviewFS, "-mcp-http", "fs="+f.url)
+	})
+	t.Run("-p catalog changed by a hostile tool name", func(t *testing.T) {
+		f := newTrustHTTPFixture(t)
+		server := mcpclient.HTTPServer("fs", f.url)
+		pins, err := mcpclient.NewPinStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inspection, err := mcpclient.Inspect(t.Context(), mcpClientImpl(), server, pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mcpclient.Approve(t.Context(), mcpClientImpl(), server, pins, mcpclient.ApprovalDigests{Catalog: mcpDigestA, Connection: inspection.CandidateConnection.Fingerprint}); err != nil {
+			t.Fatal(err)
+		}
+		f.server.AddTool(&gomcp.Tool{Name: hostileMarker, InputSchema: map[string]any{"type": "object"}}, func(context.Context, *gomcp.CallToolRequest) (*gomcp.CallToolResult, error) { return nil, nil })
+		changed, err := mcpclient.Inspect(t.Context(), mcpClientImpl(), server, pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOneShot(t, "warning: mcp: MCP server fs was not attached: its tool catalog changed; Pinned "+mcpDigestA+"; candidate "+changed.CandidateDigest+"; 1 tool added; "+mcpReviewFS, "-mcp-http", "fs="+f.url)
+	})
+	t.Run("-p missing selection", func(t *testing.T) {
+		f := newTrustHTTPFixture(t)
+		server := mcpclient.HTTPServer("sel", f.url)
+		pins, err := mcpclient.NewPinStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inspection, err := mcpclient.Inspect(t.Context(), mcpClientImpl(), server, pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mcpclient.Approve(t.Context(), mcpClientImpl(), server, pins, approvalOf(inspection)); err != nil {
+			t.Fatal(err)
+		}
+		wantOneShot(t, "warning: mcp: MCP server sel was not attached: tools -mcp-tools selects are missing; Missing: write; check -mcp-tools for sel", "-mcp-http", "sel="+f.url, "-mcp-tools", "sel=read,write")
+	})
+	t.Run("-p unset variable", func(t *testing.T) {
+		const unset = "GOLEM_917C_UNSET_PROBE_VAR"
+		t.Setenv(unset, "")
+		if err := os.Unsetenv(unset); err != nil {
+			t.Fatal(err)
+		}
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOneShot(t, "warning: mcp: MCP server probe was not attached: "+unset+" is not set; set "+unset+" for probe",
+			"-mcp-stdio", "probe="+strconv.Quote(executable)+" -test.run=^TestMCPEnvProbeProcess$ -- "+mcpEnvProbeMarker, "-mcp-env", "probe="+unset)
+	})
+	t.Run("-p missing program in a hostile path", func(t *testing.T) {
+		wantOneShot(t, "warning: mcp: MCP server fs was not attached: executable not found or not executable; set the server command to the absolute path of an executable program, then run golem again",
+			"-mcp-stdio", "fs="+filepath.Join(root, hostileMarker, "server"))
+	})
+	t.Run("-p unreachable server", func(t *testing.T) {
+		f := newTrustHTTPFixture(t)
+		server := mcpclient.HTTPServer("down", f.url+"/"+hostileMarker)
+		pins, err := mcpclient.NewPinStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inspection, err := mcpclient.Inspect(t.Context(), mcpClientImpl(), server, pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mcpclient.Approve(t.Context(), mcpClientImpl(), server, pins, approvalOf(inspection)); err != nil {
+			t.Fatal(err)
+		}
+		f.down.Store(true)
+		wantOneShot(t, "warning: mcp: MCP server down was not attached: its server could not be reached; check down's server, then run golem again", "-mcp-http", "down="+f.url+"/"+hostileMarker)
+	})
+	t.Run("-p pin store unavailable", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_DATA_HOME", file)
+		f := newTrustHTTPFixture(t)
+		wantOneShot(t, "warning: mcp: MCP server fs was not attached: its pin could not be read; "+mcpPinStoreHint+", then run golem again", "-mcp-http", "fs="+f.url)
+	})
+	t.Run("fatal configuration refusal", func(t *testing.T) {
+		stderr, exit, err := mcpFatalRun(t, oneShot("-mcp-http", "fs=https://user:"+hostileMarker+"@example.com/mcp")...)
+		const line = "\nmcp: MCP server fs was not attached: its server specification is not valid: endpoint must not carry userinfo; check fs's -mcp-stdio or -mcp-http value\n"
+		if strings.Count(stderr, line) != 1 || strings.Count(stderr, "MCP server") != 1 || !strings.HasSuffix(stderr, "\ngolem: MCP catalog admission failed\n") || exit != 1 {
+			t.Errorf("exit %d, stderr\n%s\nwant the line once:%s", exit, stderr, line)
+		}
+		assertNoMarker(t, stderr)
+		if err.Error() != "golem: MCP catalog admission failed" || !describeFailure(err).recognized() {
+			t.Errorf("main's error = %v", err)
+		}
+	})
+
+	// inspect and approve: main's line is the refusal's, Error() and the
+	// admission refusal in its chain unchanged.
+	trust := func(t *testing.T, action, line, errText string, args ...string) error {
+		t.Helper()
+		stderr, exit, err := mcpFatalRun(t, append([]string{"mcp", action, "-root", root}, args...)...)
+		if want := "golem: " + line + "\n"; stderr != want || exit != 1 {
+			t.Errorf("exit %d, stderr\n%q\nwant\n%q", exit, stderr, want)
+		}
+		if err == nil || err.Error() != errText || !describeFailure(err).recognized() {
+			t.Errorf("Error() = %v, want %q, recognized", err, errText)
+		}
+		assertNoMarker(t, stderr)
+		return err
+	}
+	isRefusal := func(t *testing.T, err error, reason string) {
+		t.Helper()
+		if ae := (*mcpclient.AdmissionError)(nil); !errors.As(err, &ae) || ae.Reason != reason {
+			t.Errorf("errors.As(AdmissionError) = %v, want reason %s", err, reason)
+		}
+		if ie := (*mcpclient.ApprovalInputError)(nil); errors.As(err, &ie) {
+			t.Error("a refusal reads as a malformed approval")
+		}
+	}
+	t.Run("inspect", func(t *testing.T) {
+		err := trust(t, "inspect", "MCP server a was not attached: executable not found or not executable; set the server command to the absolute path of an executable program, then run golem mcp inspect again",
+			`server "a": launch_invalid: mcpclient: executable not found or not executable`, "-mcp-stdio", "a="+filepath.Join(root, hostileMarker, "server"))
+		isRefusal(t, err, "launch_invalid")
+		err = trust(t, "inspect", "MCP server a was not attached: its server specification is not valid: endpoint must not carry userinfo; check a's -mcp-stdio or -mcp-http value",
+			`server "a": invalid_config: mcpclient: endpoint must not carry userinfo`, "-mcp-http", "a=http://u:"+hostileMarker+"@127.0.0.1:1")
+		isRefusal(t, err, "invalid_config")
+		err = trust(t, "inspect", "MCP server a was not attached: its server could not be reached; check a's server, then run golem mcp inspect again",
+			`server "a": unavailable`, "-mcp-http", "a=http://127.0.0.1:1/"+hostileMarker)
+		isRefusal(t, err, "unavailable")
+	})
+	t.Run("approve", func(t *testing.T) {
+		f := newTrustHTTPFixture(t)
+		badHex := "hmac-sha256:" + strings.Repeat("0", 64)
+		err := trust(t, "approve", "MCP server a was not attached: its connection does not match its pin; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints",
+			`server "a": connection_mismatch; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints`,
+			"-mcp-http", "a="+f.url, "-digest", mcpDigestA, "-connection", badHex)
+		isRefusal(t, err, "connection_mismatch")
+
+		f.server.AddTool(&gomcp.Tool{Name: hostileMarker, InputSchema: map[string]any{"type": "object"}}, func(context.Context, *gomcp.CallToolRequest) (*gomcp.CallToolResult, error) { return nil, nil })
+		pins, perr := mcpclient.NewPinStore(root)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		inspection, ierr := mcpclient.Inspect(t.Context(), mcpClientImpl(), mcpclient.HTTPServer("a", f.url), pins)
+		if ierr != nil {
+			t.Fatal(ierr)
+		}
+		conn := inspection.CandidateConnection.Fingerprint
+		review := "review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints"
+		err = trust(t, "approve", "MCP server a was not attached: its tool catalog does not match the approved digest; Candidate "+inspection.CandidateDigest+"; 2 tools added; "+review,
+			`server "a": digest_mismatch; candidate `+inspection.CandidateDigest+"; added: mcp__a__"+hostileMarker+", mcp__a__read; "+review,
+			"-mcp-http", "a="+f.url, "-digest", mcpDigestB, "-connection", conn)
+		isRefusal(t, err, "digest_mismatch")
+
+		for _, tc := range []struct{ field, digest, conn, line, text string }{
+			{"digest", "sha256:" + hostileMarker, conn, "-digest must be sha256: followed by 64 lowercase hex digits; copy it from golem mcp inspect",
+				"mcpclient: digest must be sha256: followed by 64 lowercase hex digits"},
+			{"connection", mcpDigestA, "hmac-sha256:" + hostileMarker, "-connection must be hmac-sha256: followed by 64 lowercase hex digits; copy it from golem mcp inspect",
+				"mcpclient: connection must be hmac-sha256: followed by 64 lowercase hex digits"},
+		} {
+			err = trust(t, "approve", tc.line, tc.text, "-mcp-http", "a="+f.url, "-digest", tc.digest, "-connection", tc.conn)
+			if ie := (*mcpclient.ApprovalInputError)(nil); !errors.As(err, &ie) || ie.Field != tc.field {
+				t.Errorf("errors.As(ApprovalInputError) = %v, want field %s", err, tc.field)
+			}
+			if ae := (*mcpclient.AdmissionError)(nil); errors.As(err, &ae) {
+				t.Error("a malformed approval reads as a refusal")
+			}
+		}
+	})
+	t.Run("approve over an unwritable pin", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs a directory permission the user cannot override")
+		}
+		f := newTrustHTTPFixture(t)
+		pins, err := mcpclient.NewPinStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inspection, err := mcpclient.Inspect(t.Context(), mcpClientImpl(), mcpclient.HTTPServer("ro", f.url), pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Dir(inspection.PinPath)
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		err = trust(t, "approve", "MCP server ro was not attached: its pin could not be read; "+mcpPinStoreHint+", then run golem mcp approve again",
+			`server "ro": pin_unavailable`, "-mcp-http", "ro="+f.url, "-digest", inspection.CandidateDigest, "-connection", inspection.CandidateConnection.Fingerprint)
+		isRefusal(t, err, "pin_unavailable")
+	})
+}
+
+func approvalOf(i *mcpclient.Inspection) mcpclient.ApprovalDigests {
+	return mcpclient.ApprovalDigests{Catalog: i.CandidateDigest, Connection: i.CandidateConnection.Fingerprint}
+}
+
+// TestMCPPromptWarningTypes: under -p each kind of warning Connect or
+// connectMCP can put in mcpWarns prints its own one line, and one golem
+// cannot read prints the fixed line, never its text.
+func TestMCPPromptWarningTypes(t *testing.T) {
+	refusal := &mcpclient.AdmissionError{Alias: "fs", Reason: "env_unset", Names: []string{"TOKEN"}}
+	blocked := &pinUnavailableError{refusal: &mcpclient.AdmissionError{Alias: "fs", Reason: "pin_unavailable"}, store: &pinStoreError{cause: errors.New(hostileMarker)}}
+	for _, tc := range []struct {
+		name    string
+		warning error
+		want    string
+	}{
+		{"refusal", refusal, "warning: mcp: MCP server fs was not attached: TOKEN is not set; set TOKEN for fs"},
+		{"pin store", blocked, "warning: mcp: MCP server fs was not attached: its pin could not be read; " + mcpPinStoreHint + ", then run golem again"},
+		{"unknown", fmt.Errorf("%s\x1b[31m", hostileMarker), "warning: mcp: a server reported a problem golem does not recognize"},
+	} {
+		if got := mcpPromptWarning(tc.warning); got != tc.want {
+			t.Errorf("%s:\n got %q\nwant %q", tc.name, got, tc.want)
+		}
 	}
 }

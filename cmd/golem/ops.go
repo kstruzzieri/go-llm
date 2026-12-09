@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -46,7 +45,7 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 		return golemText("golem ops: unexpected argument (run with -help for usage)")
 	}
 	if jsonOut && watch {
-		return errors.New("golem ops: -json cannot be combined with -watch")
+		return golemText("golem ops: -json cannot be combined with -watch")
 	}
 	if watch {
 		if err := opsWatchUnsupported(opsGOOS); err != nil {
@@ -54,7 +53,7 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 		}
 		fd, ok := terminalFd(out)
 		if !ok {
-			return errors.New("golem ops: -watch needs a terminal on stdout")
+			return golemText("golem ops: -watch needs a terminal on stdout")
 		}
 		src, err := newOpsSource(configPath, opsInterval)
 		if err != nil {
@@ -89,12 +88,12 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 
 // opsLoadError reports a configuration failure by its bounded diagnostic
 // only: config errors can quote a raw base_url (url.ParseRequestURI), and
-// golem ops never echoes configuration text.
+// golem ops never echoes configuration text. Its text is golem's words.
 func opsLoadError(prefix string, err error) error {
 	if d, ok := config.DiagnosticOf(err); ok {
-		return fmt.Errorf("%s: models.json not loaded: %s", prefix, configDiagnosticText(d))
+		return golemText(prefix + ": models.json not loaded: " + configDiagnosticText(d))
 	}
-	return fmt.Errorf("%s: models.json not loaded", prefix)
+	return golemText(prefix + ": models.json not loaded")
 }
 
 // configDiagnosticText is a config diagnostic's bounded words: its code, its

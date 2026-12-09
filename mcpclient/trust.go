@@ -28,6 +28,7 @@ type AdmissionError struct {
 	ConnectionChanges []string
 	detail            string // fixed text naming the launch rule, shown after Reason
 	launchRepair      string // fixed action for the failed rule
+	configRule        string // invalid_config's fixed rule; Error() never shows it, the wrapper around the refusal does
 	cause             error
 }
 
@@ -79,6 +80,12 @@ func (e *AdmissionError) NeedsReview() bool {
 func (e *AdmissionError) LaunchRule() (rule, repair string) {
 	return strings.TrimPrefix(e.detail, "mcpclient: "), e.launchRepair
 }
+
+// ConfigRule returns the configuration rule an invalid_config refusal
+// failed, or "" for any other refusal. Like LaunchRule's, it is fixed text
+// naming positions at most: never an endpoint, argument, environment value or
+// underlying error text.
+func (e *AdmissionError) ConfigRule() string { return e.configRule }
 
 // Unwrap permits cancellation/conflict checks without displaying the cause.
 func (e *AdmissionError) Unwrap() error { return e.cause }
@@ -281,14 +288,22 @@ func validateTrustConfig(servers []Server, pins *PinStore, policy envPolicy) err
 		seen[s.Alias] = true
 		if err := validateSelection(s); err != nil {
 			// Selection diagnostics contain only positions and fixed text.
-			return fmt.Errorf("%w: %s", admissionFailure(s.Alias, "invalid_config", err), err)
+			return fmt.Errorf("%w: %s", invalidConfig(s.Alias, err), err)
 		}
 		if err := validateLaunchPolicy(s, policy); err != nil {
 			// Launch-policy diagnostics contain only positions and fixed text.
-			return fmt.Errorf("%w: %s", admissionFailure(s.Alias, "invalid_config", err), err)
+			return fmt.Errorf("%w: %s", invalidConfig(s.Alias, err), err)
 		}
 	}
 	return nil
+}
+
+// invalidConfig is alias refused for the fixed configuration rule, which
+// ConfigRule returns without the package prefix.
+func invalidConfig(alias string, rule error) *AdmissionError {
+	failure := admissionFailure(alias, "invalid_config", rule)
+	failure.configRule = strings.TrimPrefix(rule.Error(), "mcpclient: ")
+	return failure
 }
 
 // ApprovalDigests binds an approval to both identities the operator reviewed
@@ -306,15 +321,28 @@ func Inspect(ctx context.Context, impl Implementation, server Server, pins *PinS
 	return inspectOrApprove(ctx, impl, server, pins, hostLaunchEnv(), nil)
 }
 
+// ApprovalInputError is an approval digest Approve refused for its form,
+// before anything was launched: Field is "digest" (ApprovalDigests.Catalog)
+// or "connection". Its text states the required form, never the value.
+type ApprovalInputError struct{ Field string }
+
+// Error states the form Field must take.
+func (e *ApprovalInputError) Error() string {
+	if e.Field == "connection" {
+		return "mcpclient: connection must be hmac-sha256: followed by 64 lowercase hex digits"
+	}
+	return "mcpclient: digest must be sha256: followed by 64 lowercase hex digits"
+}
+
 // Approve checks the connection fingerprint before anything is launched,
 // re-fetches the catalog, and replaces the captured pin revision only if both
 // digests equal the operator's.
 func Approve(ctx context.Context, impl Implementation, server Server, pins *PinStore, want ApprovalDigests) (*Inspection, error) {
 	if !digestRE.MatchString(want.Catalog) {
-		return nil, errors.New("mcpclient: digest must be sha256: followed by 64 lowercase hex digits")
+		return nil, &ApprovalInputError{Field: "digest"}
 	}
 	if !fingerprintRE.MatchString(want.Connection) {
-		return nil, errors.New("mcpclient: connection must be hmac-sha256: followed by 64 lowercase hex digits")
+		return nil, &ApprovalInputError{Field: "connection"}
 	}
 	return inspectOrApprove(ctx, impl, server, pins, hostLaunchEnv(), &want)
 }

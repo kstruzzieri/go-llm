@@ -392,4 +392,11 @@ func TestOpsLoadErrorRefusalRemedy(t *testing.T) {
 	if strings.Contains(got, "CANARY") {
 		t.Errorf("leaks variable name or secret: %q", got)
 	}
+	// #917 I4-O7: main's line keeps the diagnostic and the repair as golem's words.
+	if line := lineC2(t, opsLoadError("golem ops", workingDirRefusal)); line != "golem: "+want+"\n" {
+		t.Errorf("main's line = %q, want %q", line, "golem: "+want+"\n")
+	}
+	if !describeFailure(opsLoadError("golem ops", workingDirRefusal)).recognized() {
+		t.Error("main's line is not golem's words")
+	}
 }

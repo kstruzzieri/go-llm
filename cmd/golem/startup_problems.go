@@ -398,7 +398,7 @@ func storeEntry(g []storeIssue) attentionEntry {
 	case featureMCPPins:
 		// The pin store's path can carry credentials: name its folder only.
 		e.headline = parts("MCP server pins are off: the pin store could not be opened")
-		e.fix = pinStoreFix()
+		e.fix = pinStoreFix("restart golem")
 		return e
 	case featureSessions:
 		e.fix = parts("check that ", dir, " is writable, or pass ", keep("-no-session"))
@@ -863,8 +863,8 @@ func progressivePartialProblem(rf repairFacts) attentionEntry {
 }
 
 // pinStoreFix is the repair for a pin store golem could not use, the store
-// entry's and a per-alias pin_unavailable refusal's.
-func pinStoreFix() []textPart { return parts(mcpPinStoreHint + ", then restart golem") }
+// entry's and a per-alias pin_unavailable refusal's, ending in how to retry.
+func pinStoreFix(restart string) []textPart { return parts(mcpPinStoreHint + ", then " + restart) }
 
 // mcpFirstPinLine is the immediate line for a first pin (#857 C13), in
 // neutral words: nothing is wrong, and the pin is already on disk, so a later
@@ -914,10 +914,26 @@ var mcpReasonWords = map[string]string{
 	"canceled":            "startup was canceled",
 }
 
-// mcpRefusalProblem words an alias the REPL started without (#857 C15,
-// Decision 5) from AdmissionError's public facts. The repair is inspect and
-// approve only for the reasons approval fixes.
-func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
+// mcpDurabilityFact is pin_durability's fact.
+const mcpDurabilityFact = "Its bytes may already be published; durability is unconfirmed"
+
+// mcpUnknownWarning is the line for a warning golem cannot read: its text is
+// not known safe.
+const mcpUnknownWarning = "warning: mcp: a server reported a problem golem does not recognize"
+
+// mcpRefusalWording is an MCP refusal in golem's words from AdmissionError's
+// public facts (#857 C15, Decision 5), shared by the REPL's problem entry and
+// the one-line refusals (#917 §7.5). Each fact is nil when absent.
+type mcpRefusalWording struct {
+	headline, fix             []textPart
+	missing, changed, digests []textPart
+}
+
+// mcpRefusalWords words ae. The repair is inspect and approve only for the
+// reasons approval fixes. restart ends a repair the user retries after
+// ("restart golem"); again is the repair that is only a retry ("run golem
+// again").
+func mcpRefusalWords(ae *mcpclient.AdmissionError, restart, again string) mcpRefusalWording {
 	alias := field(ae.Alias)
 	list := func(names []string) []textPart {
 		out := make([]textPart, 0, 2*len(names))
@@ -937,7 +953,7 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 	if w, ok := mcpReasonWords[ae.Reason]; ok {
 		words = parts(w)
 	}
-	e := attentionEntry{consequence: "Golem works without its tools."}
+	var w mcpRefusalWording
 	switch {
 	case ae.Reason == "env_unset" && len(ae.Names) > 0:
 		verb := " is not set"
@@ -945,32 +961,52 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 			verb = " are not set"
 		}
 		words = parts(list(ae.Names), verb)
-		e.fix = parts("set ", list(ae.Names), " for ", alias)
+		w.fix = parts("set ", list(ae.Names), " for ", alias)
 	case ae.NeedsReview():
-		e.fix = parts("review with ", keep("golem mcp inspect"), " using the same ", keep("-root"), ", server and ", keep("-mcp-env"),
+		w.fix = parts("review with ", keep("golem mcp inspect"), " using the same ", keep("-root"), ", server and ", keep("-mcp-env"),
 			" arguments and explicit alias=", alias, ", then ", keep("golem mcp approve"), " with the ", keep("-digest"), " and ", keep("-connection"), " it prints")
 	case ae.Reason == "pin_unavailable":
-		e.fix = pinStoreFix()
+		w.fix = pinStoreFix(restart)
 	case ae.Reason == "selection_missing":
-		e.fix = parts("check ", keep("-mcp-tools"), " for ", alias)
+		w.fix = parts("check ", keep("-mcp-tools"), " for ", alias)
 	case ae.Reason == "canceled" && errors.Is(ae, context.DeadlineExceeded):
 		words = parts("attaching the server timed out")
-		e.fix = parts("check that MCP server ", alias, " is ready and responding, then restart golem")
+		w.fix = parts("check that MCP server ", alias, " is ready and responding, then "+restart)
 	case ae.Reason == "launch_invalid":
 		if rule, repair := ae.LaunchRule(); rule != "" {
 			words = parts(rule)
-			e.fix = parts(repair, ", then restart golem")
+			w.fix = parts(repair, ", then "+restart)
 		} else {
-			e.fix = parts("check ", alias, "'s ", keep("-mcp-stdio"), " command")
+			w.fix = parts("check ", alias, "'s ", keep("-mcp-stdio"), " command")
 		}
 	case ae.Reason == "invalid_config":
-		e.fix = parts("check ", alias, "'s ", keep("-mcp-stdio"), " or ", keep("-mcp-http"), " value")
+		w.fix = parts("check ", alias, "'s ", keep("-mcp-stdio"), " or ", keep("-mcp-http"), " value")
 	case ae.Reason == "pin_durability" || ae.Reason == "pin_conflict" || ae.Reason == "pin_contention" || ae.Reason == "canceled":
-		e.fix = parts("run golem again")
+		w.fix = parts(again)
 	default:
-		e.fix = parts("check ", alias, "'s server, then restart golem")
+		w.fix = parts("check ", alias, "'s server, then "+restart)
 	}
-	e.headline = parts("MCP server ", alias, " was not attached: ", words)
+	w.headline = parts("MCP server ", alias, " was not attached: ", words)
+	if ae.Reason == "selection_missing" && len(ae.Names) > 0 {
+		w.missing = parts("Missing: ", list(ae.Names))
+	}
+	if len(ae.ConnectionChanges) > 0 {
+		w.changed = parts("Changed: ", list(ae.ConnectionChanges))
+	}
+	if ae.CandidateDigest != "" {
+		w.digests = parts("Candidate ", field(ae.CandidateDigest))
+		if ae.PinnedDigest != "" {
+			w.digests = parts("Pinned ", field(ae.PinnedDigest), "; candidate ", field(ae.CandidateDigest))
+		}
+	}
+	return w
+}
+
+// mcpRefusalProblem words an alias the REPL started without as a problem
+// entry, the catalog change listed by name.
+func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
+	w := mcpRefusalWords(ae, "restart golem", "run golem again")
+	e := attentionEntry{headline: w.headline, consequence: "Golem works without its tools.", fix: w.fix}
 	// Each fact keeps its fields as parts, so wrapping never splits one.
 	addFact := func(fact ...any) {
 		if len(e.reason) > 0 {
@@ -978,17 +1014,14 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 		}
 		e.reason = append(e.reason, parts(fact...)...)
 	}
-	if ae.Reason == "selection_missing" && len(ae.Names) > 0 {
-		addFact("Missing: ", list(ae.Names), ".")
+	if w.missing != nil {
+		addFact(w.missing, ".")
 	}
-	if len(ae.ConnectionChanges) > 0 {
-		addFact("Changed: ", list(ae.ConnectionChanges), ".")
+	if w.changed != nil {
+		addFact(w.changed, ".")
 	}
-	if ae.CandidateDigest != "" {
-		digests := parts("Candidate ", field(ae.CandidateDigest))
-		if ae.PinnedDigest != "" {
-			digests = parts("Pinned ", field(ae.PinnedDigest), "; candidate ", field(ae.CandidateDigest))
-		}
+	if w.digests != nil {
+		digests := w.digests
 		if diff := ae.Diff.String(); diff != "" {
 			// The diff is a list, not one name: it wraps like prose.
 			digests = parts(digests, "; ", plain(displayField(diff)))
@@ -996,7 +1029,71 @@ func mcpRefusalProblem(ae *mcpclient.AdmissionError) attentionEntry {
 		addFact(digests, ".")
 	}
 	if ae.Reason == "pin_durability" {
-		addFact("Its bytes may already be published; durability is unconfirmed.")
+		addFact(mcpDurabilityFact + ".")
 	}
 	return e
+}
+
+// mcpRefusalFacts are an MCP refusal's facts for one line (#917 §7.5), in
+// mcpRefusalProblem's words with the configuration rule after the reason,
+// the catalog change as counts (a tool name is the server's choice) and a
+// repair ending in what to run again for action: "startup" (-p), "inspect"
+// or "approve".
+func mcpRefusalFacts(ae *mcpclient.AdmissionError, action string) []string {
+	retry := "run golem again"
+	if action != "startup" {
+		retry = "run golem mcp " + action + " again"
+	}
+	w := mcpRefusalWords(ae, retry, retry)
+	headline := partsText(w.headline)
+	if rule := ae.ConfigRule(); rule != "" {
+		headline += ": " + rule
+	}
+	facts := []string{headline}
+	for _, fact := range [][]textPart{w.missing, w.changed, w.digests} {
+		if fact != nil {
+			facts = append(facts, partsText(fact))
+		}
+	}
+	if counts := catalogChangeCounts(ae.Diff); counts != "" {
+		facts = append(facts, counts)
+	}
+	if ae.Reason == "pin_durability" {
+		facts = append(facts, mcpDurabilityFact)
+	}
+	return append(facts, partsText(w.fix))
+}
+
+// catalogChangeCounts is a catalog change as counts, "2 tools added, 1
+// removed", or "" when nothing changed.
+func catalogChangeCounts(d mcpclient.CatalogDiff) string {
+	var out []string
+	for _, c := range []struct {
+		n    int
+		verb string
+	}{{len(d.Added), "added"}, {len(d.Removed), "removed"}, {len(d.Changed), "changed"}} {
+		if c.n == 0 {
+			continue
+		}
+		noun := ""
+		if len(out) == 0 {
+			noun = " tools"
+			if c.n == 1 {
+				noun = " tool"
+			}
+		}
+		out = append(out, fmt.Sprintf("%d%s %s", c.n, noun, c.verb))
+	}
+	return strings.Join(out, ", ")
+}
+
+// mcpPromptWarning is a -p startup warning's one line: a refusal, or a pin
+// store blocking an alias (that alias's pin_unavailable refusal), in its
+// facts; anything else fixed text.
+func mcpPromptWarning(warning error) string {
+	var refusal *mcpclient.AdmissionError
+	if errors.As(warning, &refusal) {
+		return "warning: mcp: " + strings.Join(mcpRefusalFacts(refusal, "startup"), "; ")
+	}
+	return mcpUnknownWarning
 }

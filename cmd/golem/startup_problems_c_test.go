@@ -334,7 +334,7 @@ func TestEarlyFailureFlushesRecordedProblems(t *testing.T) {
 		entry := "-allow-write was ignored: -p cannot ask for approval"
 		flushed, fatal, ok := strings.Cut(stderr, "golem: MCP catalog admission failed")
 		if !ok || strings.Count(flat(flushed), entry) != 1 || strings.Contains(fatal, entry) ||
-			!strings.Contains(flushed, "warning: mcp: server \"fs\": pin_missing") {
+			!strings.Contains(flushed, "warning: mcp: MCP server fs was not attached: it has no approved pin; ") {
 			t.Errorf("the -allow-write entry is not flushed once before the fatal line:\n%s", stderr)
 		}
 	})

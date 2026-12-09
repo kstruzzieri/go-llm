@@ -1521,26 +1521,24 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		case errors.As(warning, &cut):
 			mcpDetails = append(mcpDetails, mcpTruncationDetail(cut))
 		case f.promptSet:
-			//golem:pending-917 C §7.5 -p MCP startup warning (sweep E4)
-			_, _ = fmt.Fprintln(stderr, "warning: mcp: "+warning.Error())
+			_, _ = fmt.Fprintln(stderr, mcpPromptWarning(warning))
 		case errors.As(warning, &blocked):
 		case errors.As(warning, &refusal):
 			view.problems = append(view.problems, mcpRefusalProblem(refusal))
 		default:
 			// Unreachable today (mcpclient reports notices and refusals only);
 			// fixed text, since an unknown error's text is not known safe.
-			_, _ = fmt.Fprintln(stderr, "warning: mcp: a server reported a problem golem does not recognize")
+			_, _ = fmt.Fprintln(stderr, mcpUnknownWarning)
 		}
 	}
 	mcpBlocked := mcpBlockedAliases(mcpWarns)
 	if mcpErr != nil || (f.promptSet && len(mcpBlocked) > 0) {
-		err := errors.New("golem: MCP catalog admission failed")
-		// An AdmissionError's text is alias, reason and a fixed rule; any
-		// other fatal error may carry paths, so it stays generic.
+		err := golemText("golem: MCP catalog admission failed")
+		// An AdmissionError is worded from its approved fields; any other
+		// fatal error may carry paths, so it stays generic.
 		var refusal *mcpclient.AdmissionError
 		if mcpErr != nil && errors.As(mcpErr, &refusal) {
-			//golem:pending-917 C §7.5 MCP startup refusal from approved fields
-			_, _ = fmt.Fprintln(stderr, "mcp: "+mcpErr.Error())
+			_, _ = fmt.Fprintln(stderr, "mcp: "+strings.Join(mcpRefusalFacts(refusal, "startup"), "; "))
 		} else {
 			_, _ = fmt.Fprintln(stderr, "mcp: catalog admission failed")
 		}

@@ -179,8 +179,8 @@ func TestMCPRefusedAliasRepairs(t *testing.T) {
 		if err == nil || exitCodeFor(err) != 1 || stdout != mcpUntrustedRecord {
 			t.Fatalf("exit %v (%d), stdout %q", err, exitCodeFor(err), stdout)
 		}
-		line := "warning: mcp: " + (&mcpclient.AdmissionError{Alias: "probe", Reason: "env_unset", Names: []string{unset}}).Error() + "\n"
-		if strings.Count(stderr, line) != 1 || strings.Contains(stderr, "was not attached") {
+		line := "warning: mcp: MCP server probe was not attached: " + unset + " is not set; set " + unset + " for probe\n"
+		if strings.Count(stderr, line) != 1 || strings.Contains(stderr, "Golem works without its tools") {
 			t.Errorf("want %q once and no entry:\n%s", line, stderr)
 		}
 	})
