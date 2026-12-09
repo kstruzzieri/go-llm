@@ -299,7 +299,7 @@ func buildExecTools(root string, manager *agenttools.BackgroundManager, opts age
 	if err != nil {
 		err = fmt.Errorf("golem: build exec tools: %w", err)
 		if opts.Scratch.Enabled {
-			return nil, scratchRefusal(err, root, scratchTempBase())
+			return nil, scratchRefusal(err, root, scratchTempBase(), opts.PromotionJournal != nil, runtime.GOOS)
 		}
 		return nil, err
 	}
@@ -319,10 +319,18 @@ func scratchTempBase() string {
 	return os.TempDir()
 }
 
-// scratchRefusal names -scratch's temporary folder when it is why the exec
-// tools could not be built: inside the workspace (only a -root that contains
-// it puts it there), or unusable. Any other failure is returned unchanged.
-func scratchRefusal(err error, root, base string) error {
+// scratchRefusal says why -scratch kept the exec tools from being built:
+// artifact promotion (-allow-write's mode) on a platform without it, which
+// agent/tools refuses before anything else it checks, or its temporary
+// folder inside the workspace (only a -root that contains it puts it there)
+// or unusable. Any other failure is returned unchanged. promote is whether
+// -allow-write asked for promotion; goos is the platform's.
+func scratchRefusal(err error, root, base string, promote bool, goos string) error {
+	// ponytail: mirrors agent/tools' scratchPromotionSupported (linux, darwin).
+	if promote && goos != "linux" && goos != "darwin" {
+		return newIndexRefusal([]string{"-scratch with -allow-write promotes artifacts, which golem does not support on " + goos,
+			"scratch capture works without -allow-write: drop it, or drop -scratch, then run golem again"}, "%w", err)
+	}
 	if errors.Is(validatePathOutsideWorkspace(base, root), pathguard.ErrInsideRoot) {
 		return newIndexRefusal([]string{"-scratch needs a temporary folder outside the workspace, but " + dataPathFact(base) + " is inside it",
 			"pass a -root that does not contain it, then run golem again"}, "%w", err)

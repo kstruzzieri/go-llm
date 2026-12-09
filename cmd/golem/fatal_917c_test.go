@@ -965,12 +965,26 @@ func TestSetupRefusalFacts(t *testing.T) {
 			t.Errorf("line = %q, want %q", got, want)
 		}
 		cause := fmt.Errorf("golem: build exec tools: %s", hostileMarker)
-		missing := scratchRefusal(cause, t.TempDir(), filepath.Join(t.TempDir(), "missing"))
+		missing := scratchRefusal(cause, t.TempDir(), filepath.Join(t.TempDir(), "missing"), false, runtime.GOOS)
 		if got := lineC2(t, missing); got != "golem: golem could not set up -scratch temporary storage (no such file or directory)\n" || missing.Error() != cause.Error() {
 			t.Errorf("missing base: line %q Error() %q", got, missing)
 		}
-		if other := scratchRefusal(cause, t.TempDir(), t.TempDir()); other != cause {
+		if other := scratchRefusal(cause, t.TempDir(), t.TempDir(), false, runtime.GOOS); other != cause {
 			t.Errorf("an unrelated failure was retyped: %v", other)
+		}
+		if other := scratchRefusal(cause, t.TempDir(), t.TempDir(), true, "linux"); other != cause {
+			t.Errorf("promotion on a platform with it was retyped: %v", other)
+		}
+		// Promotion on a platform without it (#917 I11): agent/tools' own
+		// refusal, worded with what golem knows.
+		unsupported := fmt.Errorf("golem: build exec tools: %w", errors.New("tools: scratch promotion is unsupported on this platform; construct without a promotion journal (S5)"))
+		got := scratchRefusal(unsupported, t.TempDir(), t.TempDir(), true, "windows")
+		if line := lineC2(t, got); line != "golem: -scratch with -allow-write promotes artifacts, which golem does not support on windows; "+
+			"scratch capture works without -allow-write: drop it, or drop -scratch, then run golem again\n" {
+			t.Errorf("unsupported promotion: line %q", line)
+		}
+		if got.Error() != unsupported.Error() || errors.Unwrap(got) != unsupported || exitCodeFor(got) != 1 {
+			t.Errorf("unsupported promotion: Error() %q, exit %d", got, exitCodeFor(got))
 		}
 	})
 	t.Run("I2-22 observability", func(t *testing.T) {
