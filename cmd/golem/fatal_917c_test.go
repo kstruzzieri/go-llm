@@ -28,6 +28,7 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/internal/secretscan/secrettest"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/signing"
@@ -1876,6 +1877,28 @@ func TestGoalRefusals(t *testing.T) {
 		// A redacted folder would name a path that does not exist.
 		_, err := denied(t, secretTestValue())
 		check(t, err, "golem: plan approval denied; plan was not locked; the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json\n", "", errPlannerApprovalDenied)
+	})
+	t.Run("B10 denied plan saved under a quoted assignment", func(t *testing.T) {
+		// A JSON-style "token":"<value>" folder: the scanner finds the
+		// quoted key on the path itself, not once its quotes are escaped
+		// (#917 round 2).
+		assign, genErr := secrettest.Generate("assignment", map[string]string{"key": "token", "sep": `":`, "quote": `"`, "len": "20", "seed": "917-i10"})
+		if genErr != nil {
+			t.Fatal(genErr)
+		}
+		dir := `"` + assign
+		if screenedField(dir) == displayField(dir) || screenedField(quoteEscaper.Replace(dir)) != displayField(quoteEscaper.Replace(dir)) {
+			t.Fatalf("fixture %q: want a credential the screen finds unquoted and misses escaped", dir)
+		}
+		path, err := denied(t, dir)
+		if !quotedFieldFits(path) {
+			t.Fatalf("path %q passes the cap: the fixture must fit it to test the screen", path)
+		}
+		line := lineC2(t, err)
+		check(t, err, "golem: plan approval denied; plan was not locked; the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json\n", "", errPlannerApprovalDenied)
+		if value := strings.TrimSuffix(strings.SplitN(assign, `":"`, 2)[1], `"`); strings.Contains(line, value) {
+			t.Errorf("the line holds the value: %q", line)
+		}
 	})
 	t.Run("B10 denied plan saved past the cap", func(t *testing.T) {
 		if runtime.GOOS == "windows" {

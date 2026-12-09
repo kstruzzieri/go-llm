@@ -1509,13 +1509,15 @@ func (e *plannerNoSubmissionError) humanFacts() []string {
 const lockedPlanRelText = ".agent/plan.lock.json"
 
 // deniedPlanSavedFact names where a denied plan was saved for reference: the
-// path golem created, quoted, when that rendering needs no redaction and fits
-// the cap, else the temporary directory and the name's pattern (#917 I3-B10,
-// I10). The rendering measured is the one printed: a redacted folder would
-// name a path that does not exist, and a cut one another file.
+// path golem created, quoted, when neither the path nor its quoted rendering
+// needs redaction and the rendering fits the cap, else the temporary
+// directory and the name's pattern (#917 I3-B10, I10). The rendering measured
+// is the one printed: a redacted folder would name a path that does not
+// exist, and a cut one another file. The original is screened too: escaping
+// a quoted key ("token":"...") hides it from the scanner (#917 round 2).
 func deniedPlanSavedFact(path string) string {
 	shown := displayField(quoteEscaper.Replace(path))
-	if screenedField(quoteEscaper.Replace(path)) == shown && utf8.RuneCountInString(shown) <= fieldCapRunes {
+	if screenedField(path) == displayField(path) && screenedField(quoteEscaper.Replace(path)) == shown && utf8.RuneCountInString(shown) <= fieldCapRunes {
 		return `the denied plan was saved for reference at "` + shown + `"`
 	}
 	return "the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json"
