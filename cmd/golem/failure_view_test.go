@@ -1118,6 +1118,32 @@ func TestScreenedFieldBothSpellings(t *testing.T) {
 	}
 }
 
+// TestDataPathFactBounded: a failure fact's data path is screened, then kept
+// within the field cap without cutting a path partway (#917 I5): a long path
+// prints as "…" and its file name, a long file name as a fixed description.
+// dataPathField stays whole for the success lines that name a kept path.
+func TestDataPathFactBounded(t *testing.T) {
+	long := "/" + strings.Repeat("d", 120) + "/golem/signing/agent-ed25519.pem"
+	short := "/home/u/.local/share/golem/checkpoints.db"
+	secret := secretTestValue()
+	for _, tc := range []struct{ name, path, want string }{
+		{"short", short, short},
+		{"long folder", long, "…/agent-ed25519.pem"},
+		{"long folder with a secret", "/" + secret + "/" + strings.Repeat("d", 120) + "/telemetry.jsonl", "…/telemetry.jsonl"},
+		{"secret in a short path", "/home/" + secret + "/golem/traces", "/home/[REDACTED_SECRET]/golem/traces"},
+		{"long file name", "/tmp/" + strings.Repeat("f", 120), "(a path too long to show)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := dataPathFact(filepath.FromSlash(tc.path)); got != filepath.FromSlash(tc.want) {
+				t.Errorf("dataPathFact = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := dataPathField(long); got != long {
+		t.Errorf("dataPathField cut a path: %q", got)
+	}
+}
+
 // The tools package quotes a name holding whitespace, a quote, a backslash or
 // a non-graphic rune (strconv.QuoteToGraphic), so the note golem receives
 // spells a tab before a token as backslash-t, gluing the "t" to it. A note

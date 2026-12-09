@@ -739,7 +739,7 @@ func TestSetupRefusalFacts(t *testing.T) {
 		if err.Error() != inner.Error() || !errors.Is(err, syscall.ENOTDIR) {
 			t.Errorf("Error() = %q, want %q", err, inner)
 		}
-		if got, want := lineC2(t, fmt.Errorf("golem: checkpoint store: %w", err)), "golem: the checkpoint store at "+dataPathField(path)+" could not be opened (not a directory)\n"; got != want {
+		if got, want := lineC2(t, fmt.Errorf("golem: checkpoint store: %w", err)), "golem: the checkpoint store at "+dataPathFact(path)+" could not be opened (not a directory)\n"; got != want {
 			t.Errorf("line = %q, want %q", got, want)
 		}
 	})
@@ -767,7 +767,7 @@ func TestSetupRefusalFacts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}, func(key string) string {
-				return "the signing key file " + dataPathField(key) + " has insecure permissions or ownership; chmod 600 it and make sure you own it, then run golem again"
+				return "the signing key file " + dataPathFact(key) + " has insecure permissions or ownership; chmod 600 it and make sure you own it, then run golem again"
 			}},
 			{"insecure folder", signing.ErrInsecureKeyDirectory, func(t *testing.T, key string) {
 				if err := os.MkdirAll(filepath.Dir(key), 0o755); err != nil {
@@ -802,7 +802,7 @@ func TestSetupRefusalFacts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}, func(key string) string {
-				return "the signing key file " + dataPathField(key) + " could not be verified as a regular file; check that it is a regular file you own, not a link, then run golem again"
+				return "the signing key file " + dataPathFact(key) + " could not be verified as a regular file; check that it is a regular file you own, not a link, then run golem again"
 			}},
 			{"key file is a link", signing.ErrKeyFileNotRegular, func(t *testing.T, key string) {
 				dir := t.TempDir()
@@ -820,7 +820,7 @@ func TestSetupRefusalFacts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}, func(key string) string {
-				return "the signing key file " + dataPathField(key) + " could not be verified as a regular file; check that it is a regular file you own, not a link, then run golem again"
+				return "the signing key file " + dataPathFact(key) + " could not be verified as a regular file; check that it is a regular file you own, not a link, then run golem again"
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -992,7 +992,7 @@ func TestSetupRefusalFacts(t *testing.T) {
 				}
 				return map[string]string{"XDG_DATA_HOME": data}
 			}, func(_ string, env map[string]string) string {
-				return "the trace folder " + dataPathField(filepath.Join(env["XDG_DATA_HOME"], "golem", "traces")) + " could not be created (not a directory)"
+				return "the trace folder " + dataPathFact(filepath.Join(env["XDG_DATA_HOME"], "golem", "traces")) + " could not be created (not a directory)"
 			}, syscall.ENOTDIR, func(_ *testing.T, _ string, env map[string]string) string {
 				return "golem: observability setup: golem: create trace dir: mkdir " + filepath.Join(env["XDG_DATA_HOME"], "golem", "traces") + ": not a directory"
 			}},
@@ -1007,14 +1007,14 @@ func TestSetupRefusalFacts(t *testing.T) {
 				t.Cleanup(func() { _ = os.Chmod(data, 0o700) })
 				return map[string]string{"XDG_DATA_HOME": data}
 			}, func(_ string, env map[string]string) string {
-				return "the telemetry folder " + dataPathField(filepath.Join(env["XDG_DATA_HOME"], "golem")) + " could not be created (permission denied)"
+				return "the telemetry folder " + dataPathFact(filepath.Join(env["XDG_DATA_HOME"], "golem")) + " could not be created (permission denied)"
 			}, syscall.EACCES, func(_ *testing.T, _ string, env map[string]string) string {
 				return "golem: observability setup: golem: create telemetry dir: mkdir " + filepath.Join(env["XDG_DATA_HOME"], "golem") + ": permission denied"
 			}},
 			{"inside the workspace", "-trace", func(t *testing.T, tmp string) map[string]string {
 				return map[string]string{"XDG_DATA_HOME": filepath.Join(tmp, "data")}
 			}, func(_ string, env map[string]string) string {
-				return dataPathField(filepath.Join(env["XDG_DATA_HOME"], "golem", "traces")) + " resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"
+				return dataPathFact(filepath.Join(env["XDG_DATA_HOME"], "golem", "traces")) + " resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"
 			}, pathguard.ErrInsideRoot, func(t *testing.T, tmp string, _ map[string]string) string {
 				resolved, err := filepath.EvalSymlinks(tmp)
 				if err != nil {
@@ -1026,7 +1026,7 @@ func TestSetupRefusalFacts(t *testing.T) {
 			{"telemetry inside the workspace", "-telemetry", func(t *testing.T, tmp string) map[string]string {
 				return map[string]string{"XDG_DATA_HOME": filepath.Join(tmp, "data")}
 			}, func(_ string, env map[string]string) string {
-				return dataPathField(filepath.Join(env["XDG_DATA_HOME"], "golem", "telemetry.jsonl")) + " resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"
+				return dataPathFact(filepath.Join(env["XDG_DATA_HOME"], "golem", "telemetry.jsonl")) + " resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"
 			}, pathguard.ErrInsideRoot, func(t *testing.T, tmp string, _ map[string]string) string {
 				resolved, err := filepath.EvalSymlinks(tmp)
 				if err != nil {
@@ -1096,7 +1096,7 @@ func TestCheckpointOpenKeepsInnerLines(t *testing.T) {
 		if errors.Unwrap(err) != errCheckpointLeaseHeld {
 			t.Errorf("err unwraps to %v, want the lease sentinel", errors.Unwrap(err))
 		}
-		want := "golem: another golem process holds this workspace's checkpoint store (lock " + displayField(s.dbPath+".lock") + ")\n"
+		want := "golem: another golem process holds this workspace's checkpoint store (lock " + dataPathFact(s.dbPath+".lock") + ")\n"
 		if got := lineC2(t, wrap(err)); got != want || !describeFailure(wrap(err)).recognized() {
 			t.Errorf("line = %q, want %q", got, want)
 		}
@@ -1112,7 +1112,7 @@ func TestCheckpointOpenKeepsInnerLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = openCheckpointStore(ctx, testGetenv(data), root)
-		want := fmt.Sprintf("golem: checkpoint database %s is schema v99; this golem supports up to v%d; upgrade golem to open it\n", displayField(s.dbPath), checkpointSchemaVersion)
+		want := fmt.Sprintf("golem: checkpoint database %s is schema v99; this golem supports up to v%d; upgrade golem to open it\n", dataPathFact(s.dbPath), checkpointSchemaVersion)
 		if got := lineC2(t, wrap(err)); got != want {
 			t.Errorf("line = %q, want %q", got, want)
 		}
@@ -1232,6 +1232,42 @@ func TestConfigLoadFacts(t *testing.T) {
 				assertNoMarker(t, got.stdout+got.stderr)
 				if d, ok := config.DiagnosticOf(got.err); !ok || d.Code != config.CodeProviderEndpointInvalid {
 					t.Errorf("DiagnosticOf = %+v %v", d, ok)
+				}
+			})
+		}
+	})
+	// A provider name config lets through: no control or format runes, but
+	// a line separator. One human projection cleans it for every writer;
+	// Error() and the diagnostic keep it (#917 I5, ledger 58).
+	t.Run("provider name with a line separator", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfg := filepath.Join(tmp, "models.json")
+		name := "lo\u2028cal"
+		body := `{"providers":{"` + name + `":{"base_url":"http://[bad","api_format":"openai-compat"}},` +
+			`"models":{"agent":{"name":"agent-model","provider":"` + name + `","type":"dense","context_window":32768,"capabilities":["chat"]}},"defaults":{"agent":"agent"}}`
+		if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name, line, text string
+			args             []string
+		}{
+			{"main", "golem: models.json " + cappedQuotedField(cfg) + `: provider_endpoint_invalid lo\u2028cal`, "",
+				append(append([]string{}, quiet917c...), "-root", tmp, "-config", cfg)},
+			{"ops", `golem: golem ops: models.json not loaded: provider_endpoint_invalid lo\u2028cal`,
+				"golem ops: models.json not loaded: provider_endpoint_invalid " + name, []string{"ops", "-config", cfg}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := runC2(t, nil, tc.args...)
+				wantC2(t, got, tc.line, 1)
+				if strings.Contains(got.stderr, "\u2028") {
+					t.Errorf("stderr holds a raw line separator: %q", got.stderr)
+				}
+				if d, ok := config.DiagnosticOf(got.err); tc.text == "" && (!ok || d.Subject != name) {
+					t.Errorf("DiagnosticOf = %+v %v, want the subject unchanged", d, ok)
+				}
+				if tc.text != "" && got.err.Error() != tc.text {
+					t.Errorf("Error() = %q, want %q", got.err, tc.text)
 				}
 			})
 		}

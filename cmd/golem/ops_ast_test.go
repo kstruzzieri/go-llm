@@ -77,7 +77,7 @@ var opsClosedNames = map[string][]string{
 		"DestinationPurposeDiscovery", "DestinationPurposeHealth", "ErrDestinationDenied",
 		"NewDestination", "NewDestinationGate", "NewDestinationManifest"},
 	goLLM + "agent": {"ModelCallCapabilities", "SanitizePreview"},
-	"main": {"golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
+	"main": {"displayField", "golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
 		"sanitizeApprovalPreview", "termOps", "withErrno", "withLead"},
 }
 

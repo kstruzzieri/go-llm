@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/internal/datadir"
@@ -118,7 +120,7 @@ func (e *dataPathError) humanFacts() []string {
 	case errors.Is(e.err, datadir.ErrNoDataDir):
 		return []string{"the data directory could not be found", "set HOME or XDG_DATA_HOME to an absolute path, then run golem again"}
 	case errors.Is(e.err, pathguard.ErrInsideRoot):
-		return []string{dataPathField(e.path) + " resolves inside this workspace",
+		return []string{dataPathFact(e.path) + " resolves inside this workspace",
 			"set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"}
 	}
 	return nil
@@ -126,8 +128,25 @@ func (e *dataPathError) humanFacts() []string {
 
 // dataPathField is one of golem's data paths for a human line, screened
 // (screenedField). Its folders come from HOME or XDG_DATA_HOME, so a
-// credential-shaped folder name prints as the placeholder (#917).
+// credential-shaped folder name prints as the placeholder (#917). It prints
+// whole: a success line names a path the user keeps (the index, a new
+// signing key). A failure fact uses dataPathFact.
 func dataPathField(p string) string { return screenedField(p) }
+
+// dataPathFact is dataPathField for a failure fact, bounded (#917 I5): a path
+// whose screened form passes the field cap prints as "…" and its last
+// element, the name golem chose, never as a path cut partway, which could
+// name another file; a last element too long for that prints as a fixed
+// description.
+func dataPathFact(p string) string {
+	if whole := dataPathField(p); utf8.RuneCountInString(whole) <= fieldCapRunes {
+		return whole
+	}
+	if tail := fieldEllipsis + string(filepath.Separator) + screenedField(filepath.Base(p)); utf8.RuneCountInString(tail) <= fieldCapRunes {
+		return tail
+	}
+	return "(a path too long to show)"
+}
 
 // screenedField is displayField with credential spans redacted from the raw
 // text and again from the cleaned text: escaping can join a token to the

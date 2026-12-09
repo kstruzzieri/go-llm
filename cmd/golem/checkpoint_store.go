@@ -98,7 +98,7 @@ func openCheckpointStore(ctx context.Context, getenv func(string) string, root s
 	}
 	s, err := openCheckpointStoreAt(ctx, path, root)
 	if err != nil {
-		if facts := checkpointFacts("the checkpoint store at "+dataPathField(path)+" could not be opened", err); facts != nil {
+		if facts := checkpointFacts("the checkpoint store at "+dataPathFact(path)+" could not be opened", err); facts != nil {
 			return nil, newIndexRefusal(facts, "%w", err)
 		}
 		return nil, err
@@ -145,7 +145,7 @@ func openCheckpointStoreAt(ctx context.Context, path, root string) (*checkpointS
 	if err != nil {
 		if errors.Is(err, errIndexWriterLeaseHeld) {
 			// The line names golem's own lock file (#917).
-			return nil, newIndexRefusal([]string{"another golem process holds this workspace's checkpoint store (lock " + dataPathField(path+".lock") + ")"},
+			return nil, newIndexRefusal([]string{"another golem process holds this workspace's checkpoint store (lock " + dataPathFact(path+".lock") + ")"},
 				"%w (lock %s)", errCheckpointLeaseHeld, path+".lock")
 		}
 		return nil, err
@@ -323,7 +323,7 @@ func (e *checkpointSchemaError) Error() string {
 
 // humanFacts is the database and its schema, then the repair (#917).
 func (e *checkpointSchemaError) humanFacts() []string {
-	return []string{fmt.Sprintf("checkpoint database %s is schema v%d; this golem supports up to v%d", dataPathField(e.path), e.version, e.newest),
+	return []string{fmt.Sprintf("checkpoint database %s is schema v%d; this golem supports up to v%d", dataPathFact(e.path), e.version, e.newest),
 		"upgrade golem to open it"}
 }
 

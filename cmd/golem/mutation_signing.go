@@ -115,7 +115,7 @@ func (e *signingKeyError) Error() string {
 // receipt's kid ("claims" for a missing file, "names" for a mismatch), then
 // the repair (#917).
 func (e *signingKeyError) humanFacts() []string {
-	file := "signing key file " + dataPathField(e.keyPath)
+	file := "signing key file " + dataPathFact(e.keyPath)
 	what := file + " is missing; a receipt claims kid " + displayField(e.kid)
 	if e.fileKid != "" {
 		what = file + " has kid " + displayField(e.fileKid) + ", but a receipt names kid " + displayField(e.kid)
@@ -165,13 +165,13 @@ func (e mutationHistoryError) humanFacts() []string {
 func signingKeyFacts(keyPath string, err error) []string {
 	switch {
 	case errors.Is(err, signing.ErrInsecureKeyFile):
-		return []string{"the signing key file " + dataPathField(keyPath) + " has insecure permissions or ownership",
+		return []string{"the signing key file " + dataPathFact(keyPath) + " has insecure permissions or ownership",
 			"chmod 600 it and make sure you own it, then run golem again"}
 	case errors.Is(err, signing.ErrInsecureKeyDirectory):
 		return []string{"the signing key's folder could not be verified as a real folder only you can open",
 			"check that the signing-key folder is a real directory you own that only you can open, then run golem again"}
 	case errors.Is(err, signing.ErrKeyFileNotRegular):
-		return []string{"the signing key file " + dataPathField(keyPath) + " could not be verified as a regular file",
+		return []string{"the signing key file " + dataPathFact(keyPath) + " could not be verified as a regular file",
 			"check that it is a regular file you own, not a link, then run golem again"}
 	case errors.Is(err, signing.ErrKeyFileDurability):
 		return []string{withErrno("golem could not confirm the signing key was saved durably", err)}

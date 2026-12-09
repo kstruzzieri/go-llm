@@ -52,7 +52,7 @@ func newObserv(getenv func(string) string, root string, trace, telemetry bool, c
 			return nil, err
 		}
 		if err := os.MkdirAll(o.traceDir, sessionDirMode); err != nil {
-			return nil, newIndexRefusal([]string{withErrno("the trace folder "+dataPathField(o.traceDir)+" could not be created", err)}, "golem: create trace dir: %w", err)
+			return nil, newIndexRefusal([]string{withErrno("the trace folder "+dataPathFact(o.traceDir)+" could not be created", err)}, "golem: create trace dir: %w", err)
 		}
 	}
 	if telemetry {
@@ -62,7 +62,7 @@ func newObserv(getenv func(string) string, root string, trace, telemetry bool, c
 		}
 		dir := filepath.Dir(o.telemetryPath)
 		if err := os.MkdirAll(dir, sessionDirMode); err != nil {
-			return nil, newIndexRefusal([]string{withErrno("the telemetry folder "+dataPathField(dir)+" could not be created", err)}, "golem: create telemetry dir: %w", err)
+			return nil, newIndexRefusal([]string{withErrno("the telemetry folder "+dataPathFact(dir)+" could not be created", err)}, "golem: create telemetry dir: %w", err)
 		}
 	}
 	return o, nil

@@ -91,13 +91,15 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 // golem ops never echoes configuration text. Its text is golem's words.
 func opsLoadError(prefix string, err error) error {
 	if d, ok := config.DiagnosticOf(err); ok {
-		return golemText(prefix + ": models.json not loaded: " + configDiagnosticText(d))
+		facts := configDiagnosticFacts(d)
+		facts[0] = prefix + ": models.json not loaded: " + facts[0]
+		return newIndexRefusal(facts, "%s", prefix+": models.json not loaded: "+configDiagnosticText(d))
 	}
 	return golemText(prefix + ": models.json not loaded")
 }
 
-// configDiagnosticText is a config diagnostic's bounded words: its code, its
-// subject, and golem's remedy for a refused key reference.
+// configDiagnosticText is a config diagnostic's bounded words for Error():
+// its code, its subject, and golem's remedy for a refused key reference.
 func configDiagnosticText(d config.Diagnostic) string {
 	msg := string(d.Code)
 	if d.Subject != "" { // already control-free and bounded by config
@@ -107,6 +109,21 @@ func configDiagnosticText(d config.Diagnostic) string {
 		msg += "; " + keyRefusalRemedy
 	}
 	return msg
+}
+
+// configDiagnosticFacts is a config diagnostic's one human projection (#917
+// I5): its code and its subject through the console cleaner, then golem's
+// remedy for a refused key reference. config bounds the subject and drops
+// controls, but lets line separators and mark floods through.
+func configDiagnosticFacts(d config.Diagnostic) []string {
+	fact := string(d.Code)
+	if d.Subject != "" {
+		fact += " " + displayField(d.Subject)
+	}
+	if d.Code == config.CodeKeyReferenceRefused {
+		return []string{fact, keyRefusalRemedy}
+	}
+	return []string{fact}
 }
 
 // terminalFd returns w's descriptor when w is a terminal.

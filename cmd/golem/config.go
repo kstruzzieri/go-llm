@@ -67,8 +67,7 @@ func configName(path string) string {
 }
 
 // configLoadFacts is a models.json load failure in golem's words: the file
-// with errno words when it could not be read, else its diagnostic code and
-// subject (control-free and bounded by config), and the key-refusal remedy.
+// with errno words when it could not be read, else configDiagnosticFacts.
 // Never the error's text, which can quote a base_url's password.
 func configLoadFacts(path string, err error) []string {
 	name := configName(path)
@@ -76,14 +75,9 @@ func configLoadFacts(path string, err error) []string {
 	if !ok || d.Code == config.CodeIO {
 		return []string{withErrno(name+" could not be read", err)}
 	}
-	fact := name + ": " + string(d.Code)
-	if d.Subject != "" {
-		fact += " " + d.Subject
-	}
-	if d.Code == config.CodeKeyReferenceRefused {
-		return []string{fact, keyRefusalRemedy}
-	}
-	return []string{fact}
+	facts := configDiagnosticFacts(d)
+	facts[0] = name + ": " + facts[0]
+	return facts
 }
 
 // absoluteConfigPath makes a relative config path absolute at load time. On

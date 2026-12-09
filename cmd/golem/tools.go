@@ -324,7 +324,7 @@ func scratchTempBase() string {
 // it puts it there), or unusable. Any other failure is returned unchanged.
 func scratchRefusal(err error, root, base string) error {
 	if errors.Is(validatePathOutsideWorkspace(base, root), pathguard.ErrInsideRoot) {
-		return newIndexRefusal([]string{"-scratch needs a temporary folder outside the workspace, but " + dataPathField(base) + " is inside it",
+		return newIndexRefusal([]string{"-scratch needs a temporary folder outside the workspace, but " + dataPathFact(base) + " is inside it",
 			"pass a -root that does not contain it, then run golem again"}, "%w", err)
 	}
 	if _, serr := os.Stat(base); serr != nil {

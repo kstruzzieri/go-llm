@@ -1433,7 +1433,7 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return displayField(path) + " resolves inside this workspace; " + insideFix, ""
+			return dataPathFact(path) + " resolves inside this workspace; " + insideFix, ""
 		}},
 		{"newer schema", true, func(t *testing.T, root string) (string, string) {
 			s, err := openCheckpointStore(context.Background(), os.Getenv, root)
@@ -1445,7 +1445,7 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 				t.Fatal(err)
 			}
 			return fmt.Sprintf("checkpoint database %s is schema v99; this golem supports up to v%d; upgrade golem to open it",
-				displayField(s.dbPath), checkpointSchemaVersion), ""
+				dataPathFact(s.dbPath), checkpointSchemaVersion), ""
 		}},
 		{"upgrade over unfinished checkpoints", true, func(t *testing.T, root string) (string, string) {
 			path := buildV1CheckpointDB(t, os.Getenv, root)
@@ -1464,7 +1464,7 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 			if err := os.Remove(keyPath); err != nil {
 				t.Fatal(err)
 			}
-			return "signing key file " + displayField(keyPath) + " is missing; a receipt claims kid " + kid + "; " + restore, receipt
+			return "signing key file " + dataPathFact(keyPath) + " is missing; a receipt claims kid " + kid + "; " + restore, receipt
 		}},
 		{"another signing key", false, func(t *testing.T, root string) (string, string) {
 			keyPath, kid, receipt := history(t, root)
@@ -1475,7 +1475,7 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return "signing key file " + displayField(keyPath) + " has kid " + other.KeyID() + ", but a receipt names kid " + kid + "; " + restore, receipt
+			return "signing key file " + dataPathFact(keyPath) + " has kid " + other.KeyID() + ", but a receipt names kid " + kid + "; " + restore, receipt
 		}},
 		{"signing folder inside the workspace", false, func(t *testing.T, root string) (string, string) {
 			data := os.Getenv("XDG_DATA_HOME")
@@ -1489,7 +1489,7 @@ func TestLateMountKeepsRepairs(t *testing.T) {
 				t.Fatal(err)
 			}
 			keyPath := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
-			return displayField(keyPath) + " resolves inside this workspace; " + insideFix, ""
+			return dataPathFact(keyPath) + " resolves inside this workspace; " + insideFix, ""
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

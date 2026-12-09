@@ -307,7 +307,7 @@ func causeFact(err error) string {
 		return text
 	}
 	if d, ok := config.DiagnosticOf(err); ok {
-		return "models.json: " + configDiagnosticText(d)
+		return "models.json: " + strings.Join(configDiagnosticFacts(d), "; ")
 	}
 	if kind, status := classifyLookup(err); kind != lookupOther {
 		// No operation or endpoint is known here, so only the words after ": " remain.
