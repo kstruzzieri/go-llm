@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1676,6 +1677,10 @@ func (a approvingHook) Approve(context.Context, provider.ToolCall, string) (bool
 	return true, nil
 }
 
+// plannerSentinels are -goal's sentinels: each refusal matches its own and
+// none of the others (ledger 75).
+var plannerSentinels = []error{errPlannerRejected, errPlannerNoSubmission, errPlannerInterrupted, errPlannerApprovalDenied, errAgentflowAuthoringUnsupported}
+
 // TestGoalRefusals pins -goal's refusals (#917 I3-B1..B10, B14, B16): main's
 // line is golem's words, a typed root never prints, each sentinel keeps its
 // identity and every Error() its text.
@@ -1697,6 +1702,11 @@ func TestGoalRefusals(t *testing.T) {
 		for _, target := range is {
 			if !errors.Is(err, target) {
 				t.Errorf("errors.Is(err, %v) = false", target)
+			}
+		}
+		for _, other := range plannerSentinels {
+			if !slices.Contains(is, other) && errors.Is(err, other) {
+				t.Errorf("errors.Is(err, %v) = true", other)
 			}
 		}
 		if exitCodeFor(err) != 1 {
@@ -1983,6 +1993,11 @@ func TestGoalTerminalErrors(t *testing.T) {
 		if errors.Is(err, context.Canceled) {
 			t.Errorf("errors.Is(err, context.Canceled) = true")
 		}
+		for _, other := range plannerSentinels {
+			if other != errPlannerInterrupted && errors.Is(err, other) {
+				t.Errorf("errors.Is(err, %v) = true", other)
+			}
+		}
 		if te := (*terminalError)(nil); errors.As(err, &te) {
 			t.Errorf("errors.As(*terminalError) = true")
 		}
@@ -2071,6 +2086,25 @@ func TestGoalTerminalErrors(t *testing.T) {
 		}
 		line(t, err, "golem: golem could not stage the approved plan: no such file or directory\n")
 	})
+	t.Run("saving the handoff fails after the lock", func(t *testing.T) {
+		orig := saveWorkflowHandoff
+		t.Cleanup(func() { saveWorkflowHandoff = orig })
+		saveWorkflowHandoff = func(string, agentflow.Plan, agentflow.TaskBrief, agentflow.WorkflowRecommendation) (string, error) {
+			return "", &fs.PathError{Op: "open", Path: hostileMarker, Err: syscall.ENOSPC}
+		}
+		root := t.TempDir()
+		_, err := run(t, root, goalLockRunner{}, nil)
+		if want := "save approved Agentflow workflow handoff after plan lock: open " + hostileMarker + ": no space left on device"; err.Error() != want || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("Error() = %q\nwant      %q", err, want)
+		}
+		if te := (*terminalError)(nil); !errors.As(err, &te) || errors.Is(err, errPlannerInterrupted) {
+			t.Errorf("err = %#v, want a terminal error, not an interrupt", err)
+		}
+		if briefs, _ := filepath.Glob(filepath.Join(root, ".agent", "golem-task-brief-*.json")); len(briefs) != 0 {
+			t.Errorf("the saved brief was left behind: %v", briefs)
+		}
+		line(t, err, "golem: the plan was locked, but golem could not save the workflow handoff: no space left on device"+statusRepair)
+	})
 	t.Run("saving the brief fails after the lock", func(t *testing.T) {
 		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 			t.Skip("needs Unix permissions that bind the current user")
@@ -2157,6 +2191,36 @@ func TestInitFailureWords(t *testing.T) {
 	}
 }
 
+// TestTaskStepAndAnswerLines pins two writer rows through main's line
+// (ledger 75): the task step's workspace (agentflow_driver.go's runner) and
+// a one-shot run whose model gave no final answer.
+func TestTaskStepAndAnswerLines(t *testing.T) {
+	t.Run("task step workspace", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), hostileMarker, "missing")
+		_, err := newTaskStepRunner(missing, &agentflow.Plan{}, &fakeAF{}, agent.New(&scriptCaller{}, agent.ContextManager{}), &replSession{maxSteps: 1}, true, io.Discard, nil, func() {})
+		_, wsErr := agenttools.NewWorkspace(missing)
+		if err == nil || wsErr == nil || err.Error() != wsErr.Error() || !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("err = %v, want the workspace error %v", err, wsErr)
+		}
+		got := lineC2(t, err)
+		if got != "golem: golem could not open the workspace for the task (no such file or directory)\n" {
+			t.Errorf("line = %q", got)
+		}
+		assertNoMarker(t, got)
+	})
+	t.Run("one-shot empty answer", func(t *testing.T) {
+		caller := &scriptCaller{responses: []agent.ModelResult{{Response: provider.ChatResponse{Content: "  \n"}}}}
+		var stdout, stderr strings.Builder
+		err := runOneShot(context.Background(), &stdout, &stderr, nil, newTestSession(t, caller, t.TempDir()), "anything")
+		if err == nil || err.Error() != "one-shot: model produced no final answer" || errors.Unwrap(err) != nil {
+			t.Fatalf("err = %#v", err)
+		}
+		if got := lineC2(t, err); got != "golem: one-shot: model produced no final answer\n" || exitCodeFor(err) != 1 {
+			t.Errorf("line = %q, exit %d", got, exitCodeFor(err))
+		}
+	})
+}
+
 // c3StatusErr is a model server's failure: an HTTP status and a body the
 // server chose.
 type c3StatusErr struct{}
@@ -2188,6 +2252,9 @@ func TestGoalRunErrorLead(t *testing.T) {
 		{"golem's facts", golemText("golem: the inner refusal"), "golem: the planner's model run failed: the inner refusal\n"},
 		{"no safe words", errors.New(hostileText), "golem: the planner's model run failed\n"},
 		{"consent", errConsentNotShown, "golem: " + consentNotShownText + "\n"},
+		// main's earlier branches still read a denial inside the run error
+		// (ledger 75).
+		{"denial", &provider.DestinationDeniedError{Provider: "cloud", Purpose: "planning"}, "golem: destination provider cloud not admitted for planning\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := runErr(t, tc.cause)
@@ -2201,6 +2268,13 @@ func TestGoalRunErrorLead(t *testing.T) {
 			}
 		})
 	}
+	t.Run("preflight", func(t *testing.T) {
+		cause := &preflightOutcomeError{err: errors.New(hostileText)}
+		err := runErr(t, cause)
+		if got, want := lineC2(t, err), lineC2(t, cause); got != want || strings.Contains(got, "the planner's model run failed") {
+			t.Errorf("line = %q, want the preflight writer's %q", got, want)
+		}
+	})
 	t.Run("Error() unchanged", func(t *testing.T) {
 		err := runErr(t, c3StatusErr{})
 		if want := "chat: 500: " + hostileText; err.Error() != want {

@@ -507,7 +507,7 @@ func (t *submitPlanTool) lock(ctx context.Context, plan agentflow.Plan, recommen
 		return "", "", &terminalError{err: fmt.Errorf("save approved Agentflow task brief after plan lock: %w", err),
 			step: lockedButText + "save the approved task brief", locked: true}
 	}
-	handoffPath, err := saveApprovedWorkflowHandoff(t.sess.root, plan, brief, recommendation)
+	handoffPath, err := saveWorkflowHandoff(t.sess.root, plan, brief, recommendation)
 	if err != nil {
 		_ = os.Remove(briefPath)
 		return "", "", &terminalError{err: fmt.Errorf("save approved Agentflow workflow handoff after plan lock: %w", err),
@@ -515,6 +515,10 @@ func (t *submitPlanTool) lock(ctx context.Context, plan agentflow.Plan, recommen
 	}
 	return briefPath, handoffPath, nil
 }
+
+// saveWorkflowHandoff is lock's handoff save; a test replaces it to fail
+// after the brief was saved, which no file-system fixture can do alone.
+var saveWorkflowHandoff = saveApprovedWorkflowHandoff
 
 func saveApprovedTaskBrief(root string, brief agentflow.TaskBrief) (string, error) {
 	return saveApprovedJSON(root, "golem-task-brief-*.json", brief)
