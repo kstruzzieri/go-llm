@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,6 +290,20 @@ func renderDiagnostics(diags []agentflow.Diagnostic) string {
 		fmt.Fprintf(&b, "- [%s] %s\n", d.Code, d.Message)
 	}
 	return b.String()
+}
+
+// rejectedPlanSummary is -goal's human line for the rejected plan: the count
+// and each code once, cleaned and capped, in first-seen order. The messages
+// are AgentFlow's and the model's text, so only the model reads them, in
+// renderDiagnostics (#917 K5).
+func rejectedPlanSummary(diags []agentflow.Diagnostic) string {
+	var codes []string
+	for _, d := range diags {
+		if code := cappedField(d.Code); !slices.Contains(codes, code) {
+			codes = append(codes, code)
+		}
+	}
+	return "plan rejected: " + plural(len(diags), "problem", "problems") + " (" + strings.Join(codes, ", ") + ")\n"
 }
 
 func renderPlanPreview(plan agentflow.Plan) string {
@@ -1369,11 +1384,13 @@ const plannerBasePrompt = "You are Golem's planner. From the user's goal, author
 	"Planning is read-only: you may not edit files or run commands here. When ready, call submit_plan. " +
 	"If that submission is rejected you will receive diagnostics; fix them and make one final resubmission."
 
+const plannerApprovalDeniedText = "plan approval denied; plan was not locked"
+
 var (
 	errPlannerRejected               = errors.New("planner could not produce a lockable plan within the submission budget")
 	errPlannerNoSubmission           = errors.New("the planner did not submit a plan")
 	errPlannerInterrupted            = errors.New("planning interrupted before a plan was locked")
-	errPlannerApprovalDenied         = errors.New("plan approval denied; plan was not locked")
+	errPlannerApprovalDenied         = errors.New(plannerApprovalDeniedText)
 	errAgentflowAuthoringUnsupported = errors.New("golem: Agentflow plan authoring is unsupported on this platform")
 )
 
@@ -1486,13 +1503,14 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 		if errors.Is(err, context.Canceled) || errors.Is(loopCtx.Err(), context.Canceled) {
 			return errPlannerInterrupted
 		}
-		return fmt.Errorf("agentflow unavailable: %w", err)
+		return newIndexRefusal([]string{agentflowProbeSentence(loopCtx, "agentflow is unavailable", err)}, "agentflow unavailable: %w", err)
 	}
 	if err := client.ProbeWorkflow(loopCtx); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(loopCtx.Err(), context.Canceled) {
 			return errPlannerInterrupted
 		}
-		return fmt.Errorf("agentflow workflow routing unavailable: %w", err)
+		return newIndexRefusal([]string{agentflowProbeSentence(loopCtx, "agentflow workflow routing is unavailable", err)},
+			"agentflow workflow routing unavailable: %w", err)
 	}
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
@@ -1544,7 +1562,8 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 		return nil
 	case as.approvalDenied:
 		if as.deniedPlanSaveErr != nil {
-			return fmt.Errorf("%w (failed to save the denied plan for reference: %v)", errPlannerApprovalDenied, as.deniedPlanSaveErr)
+			return newIndexRefusal([]string{plannerApprovalDeniedText, withErrno("the denied plan could not be saved for reference", as.deniedPlanSaveErr)},
+				"%w (failed to save the denied plan for reference: %v)", errPlannerApprovalDenied, as.deniedPlanSaveErr)
 		}
 		if as.deniedPlanPath != "" {
 			return fmt.Errorf("%w; denied plan saved for reference: %s", errPlannerApprovalDenied, as.deniedPlanPath)
@@ -1553,7 +1572,7 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 	case as.terminalErr != nil:
 		return as.terminalErr
 	case budgetExhausted && len(as.lastDiags) > 0:
-		_, _ = fmt.Fprint(stderr, renderDiagnostics(as.lastDiags))
+		_, _ = fmt.Fprint(stderr, rejectedPlanSummary(as.lastDiags))
 		return errPlannerRejected
 	case runErr != nil && !errors.Is(runErr, context.Canceled):
 		return runErr

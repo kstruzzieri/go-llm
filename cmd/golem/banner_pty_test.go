@@ -267,7 +267,7 @@ func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 		"models":       {args: []string{"models", "-config", cfg}, wantAny: []string{"agent-model"}},
 		"status":       {args: []string{"-config", cfg, "-root", root, "-agentflow-status"}, env: []string{stub}, wantExit: 3, wantAny: []string{"state: uninitialized"}},
 		"status json":  {args: []string{"-config", cfg, "-root", root, "-agentflow-status", "-json"}, env: []string{stub}, wantExit: 3, want: stubNextAction + "\n"},
-		"goal approve": {args: []string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-goal", "g", "-approve-plan-lock"}, wantExit: 1, wantAny: []string{"the planner did not submit a plan", "golem: agentflow unavailable"}},
+		"goal approve": {args: []string{"-config", cfg, "-root", root, "-no-probe", "-no-cap-probe", "-goal", "g", "-approve-plan-lock"}, wantExit: 1, wantAny: []string{"the planner did not submit a plan", "golem: agentflow is unavailable"}},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

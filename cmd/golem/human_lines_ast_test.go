@@ -43,7 +43,10 @@ import (
 // or call that holds a second sink call, beside it or nested in it, fails:
 //
 //	//golem:machine-line <reason>    a machine or model-facing writer
-//	//golem:pending-917 B|C <reason> a site PR B or PR C fixes (and unmarks)
+//	//golem:pending-917 C <reason>   a site PR C fixes (and unmarks)
+//
+// PR B fixed and unmarked every pending-917 B site, so a B marker is now
+// malformed: a new one fails like a misspelled marker.
 //
 // A marker without a reason, a misspelled marker and a marker that exempts
 // nothing all fail. A string formatted earlier and printed later, or an error
@@ -120,6 +123,9 @@ func TestHumanLineGuardSelfCheck(t *testing.T) {
 		{"presenter's lead is text", `fmt.Fprintln(w, withCause(err.Error(), err))`, []string{"err.Error()"}},
 		{"presenter's fallback is text", `job.notice(causeOr(err, "x: "+closeErr.Error()))`, []string{"closeErr.Error()"}},
 		{"presenter's error argument is not text", `fmt.Fprintln(w, withCause("lead", err), indexFailureText(true, "lead", err, "fallback"))`, nil},
+		{"AgentFlow presenter's fallback is text", `fmt.Fprintln(w, agentflowFailureText(err, "x: "+closeErr.Error()))`, []string{"closeErr.Error()"}},
+		{"AgentFlow task presenter's fallback is text", `fmt.Fprintln(w, agentflowTaskFailureText(err, "x: "+closeErr.Error()))`, []string{"closeErr.Error()"}},
+		{"AgentFlow presenters' error argument is not text", `fmt.Fprintln(w, agentflowFailureText(err, "x"), agentflowTaskFailureText(err, "y"), proofSummaryText(err))`, nil},
 		{"notify sink", `notify("note: " + err.Error())`, []string{"err.Error()"}},
 		{"marker covers two calls on its line", `fmt.Fprintln(w, err); fmt.Fprintln(w, closeErr) //golem:machine-line one`, []string{"covers more than one call"}},
 		{"marker covers one call's two arguments", `fmt.Fprintln(w, err, closeErr) //golem:machine-line one`, []string{"covers more than one finding"}},
@@ -136,7 +142,8 @@ func TestHumanLineGuardSelfCheck(t *testing.T) {
 		{"func literal body is its own statement", `fmt.Fprintln(w, run(func() error { return err }))`, nil},
 		{"machine marker trailing", `fmt.Fprintln(w, err) //golem:machine-line -json stdout`, nil},
 		{"machine marker above", "//golem:machine-line the model reads this\nfmt.Fprintln(w, err)", nil},
-		{"pending marker", "//golem:pending-917 B §7.4 status line\nfmt.Fprintln(w, err)", nil},
+		{"pending marker", "//golem:pending-917 C §7.5 MCP startup warning\nfmt.Fprintln(w, err)", nil},
+		{"pending marker for PR B is closed", "//golem:pending-917 B §7.4 status line\nfmt.Fprintln(w, err)", []string{"malformed marker", "err"}},
 		{"marker covers one call", "//golem:machine-line one\nfmt.Fprintln(w, err)\nfmt.Fprintln(w, err)", []string{"err"}},
 		{"trailing marker does not reach the next line", "fmt.Fprintln(w, err) //golem:machine-line one\nfmt.Fprintln(w, err)", []string{"err"}},
 		{"machine marker without reason", `fmt.Fprintln(w, err) //golem:machine-line`, []string{"malformed marker", "err"}},
@@ -190,6 +197,9 @@ var safePresenters = map[string][]int{
 	"projectContextRefreshLine": {0}, // the trust error's human facts, the view on a cancel, or fixed text
 	"phaseFailureText":          {0}, // an /undo or /resume phase sentence, then the view
 	"sourceFailureText":         {0}, // the view, else the fallback and a typed managed-source requirement
+	"agentflowFailureText":      {0}, // the view, else an AgentFlow-typed cause, then lifecycle facts
+	"agentflowTaskFailureText":  {0}, // protected text alone, else golem's run and block outcomes, then the above
+	"proofSummaryText":          {0}, // golem's failed-check count, else the proof-summary phase and the view
 }
 
 // protectedViewFuncs may use runFailureMessage: describeFailure calls it only
@@ -207,15 +217,14 @@ var errorTextMethods = map[string]bool{"Error": true, "Unwrap": true}
 var humanSinkNames = map[string]bool{"writeRunLine": true, "golemLine": true, "notice": true, "warn": true, "emit": true, "notify": true, "say": true}
 
 var (
-	errNamePattern   = regexp.MustCompile(`^(err|.*Err|.*err)$`)
-	markerLike       = regexp.MustCompile(`(?i)^//\s*golem[\s:_-]*(machine|pending)|^//golem:`)
-	machineMarker    = regexp.MustCompile(`^//golem:machine-line \S`)
-	pendingMarker    = regexp.MustCompile(`^//golem:pending-917 ([BC]) \S`)
-	notErrorIdents   = map[string]bool{"stderr": true, "Stderr": true}
-	fmtWriterFuncs   = map[string]int{"Fprint": 1, "Fprintf": 1, "Fprintln": 1, "Print": 0, "Printf": 0, "Println": 0}
-	ioWriterFuncs    = map[string]int{"WriteString": 1}
-	errorsBoolFuncs  = map[string]bool{"Is": true, "As": true}
-	pendingKindNames = map[string]string{"B": "pending-917 B", "C": "pending-917 C"}
+	errNamePattern  = regexp.MustCompile(`^(err|.*Err|.*err)$`)
+	markerLike      = regexp.MustCompile(`(?i)^//\s*golem[\s:_-]*(machine|pending)|^//golem:`)
+	machineMarker   = regexp.MustCompile(`^//golem:machine-line \S`)
+	pendingMarker   = regexp.MustCompile(`^//golem:pending-917 C \S`)
+	notErrorIdents  = map[string]bool{"stderr": true, "Stderr": true}
+	fmtWriterFuncs  = map[string]int{"Fprint": 1, "Fprintf": 1, "Fprintln": 1, "Print": 0, "Printf": 0, "Println": 0}
+	ioWriterFuncs   = map[string]int{"WriteString": 1}
+	errorsBoolFuncs = map[string]bool{"Is": true, "As": true}
 )
 
 type humanMarker struct {
@@ -256,11 +265,11 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 			kind := ""
 			if machineMarker.MatchString(c.Text) {
 				kind = "machine-line"
-			} else if m := pendingMarker.FindStringSubmatch(c.Text); m != nil {
-				kind = pendingKindNames[m[1]]
+			} else if pendingMarker.MatchString(c.Text) {
+				kind = "pending-917 C"
 			}
 			if kind == "" {
-				findings = append(findings, pos.String()+": malformed marker "+strconv.Quote(c.Text)+"; want //golem:machine-line <reason> or //golem:pending-917 B|C <reason>")
+				findings = append(findings, pos.String()+": malformed marker "+strconv.Quote(c.Text)+"; want //golem:machine-line <reason> or //golem:pending-917 C <reason>")
 				continue
 			}
 			markers[pos.Line] = &humanMarker{kind: kind, pos: pos}
