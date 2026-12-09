@@ -1008,16 +1008,14 @@ func mcpRefusalWords(ae *mcpclient.AdmissionError, action, restart, again string
 		if action == "approve" {
 			noun, verb = "approval", "approved"
 		}
-		switch {
-		case ae.Reason == "canceled":
+		w.headline = parts("MCP server ", alias, " could not be "+verb+": ", words)
+		if ae.Reason == "canceled" {
 			outcome := " was canceled"
 			if errors.Is(ae, context.DeadlineExceeded) {
 				outcome = " timed out"
 			}
 			w.headline = parts(noun+" of MCP server ", alias, outcome)
 			w.fix = parts("run ", keep("golem mcp "+action), " again with the same arguments")
-		default:
-			w.headline = parts("MCP server ", alias, " could not be "+verb+": ", words)
 		}
 	}
 	if ae.Reason == "selection_missing" && len(ae.Names) > 0 {
