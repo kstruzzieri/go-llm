@@ -325,13 +325,19 @@ func scratchTempBase() string {
 // it there) or unusable. Any other failure is returned unchanged. promote is
 // whether -allow-write asked for promotion; goos is the platform's.
 //
-// agent/tools refuses promotion with fixed text, so golem names it from its
-// own checks (#917 NB3): the platform lacks promotion, and the factory's
-// earlier steps pass, the workspace (golem builds it again) and the sandbox
-// root policy (ErrSandboxPolicy). Only the scratch runtime's promotion check
-// is left after them.
+// agent/tools refuses promotion with fixed text, so golem reads it from the
+// factory's own error, below buildExecTools' one wrapper, and its own
+// knowledge (#917 NB3): the platform lacks promotion and the factory error
+// wraps nothing. The factory's earlier failures golem can reach wrap their
+// cause (the workspace, the sandbox root policy's ErrSandboxPolicy); its
+// opaque ones before the promotion check refuse inputs golem never builds
+// (a scratch config other than {Enabled: true}, a screen budget validateFlags
+// refused, a manager without a backend). Nothing is reopened after the
+// failure.
+// ponytail: an opaque refusal agent/tools adds before its promotion check
+// would read as promotion; an exported sentinel there is the upgrade.
 func scratchRefusal(err error, root, base string, promote bool, goos string) error {
-	if promote && !scratchPromotionOn(goos) && !errors.Is(err, agenttools.ErrSandboxPolicy) && workspaceBuilds(root) {
+	if promote && !scratchPromotionOn(goos) && opaqueFactoryError(err) {
 		return newIndexRefusal([]string{"-scratch with -allow-write promotes artifacts, which golem does not support on " + goos,
 			"scratch capture works without -allow-write: drop it, or drop -scratch, then run golem again"}, "%w", err)
 	}
@@ -357,11 +363,18 @@ func scratchPromotionOn(goos string) bool {
 	return false
 }
 
-// workspaceBuilds reports whether agent/tools can open root as a workspace,
-// the exec factory's first step.
-func workspaceBuilds(root string) bool {
-	_, err := agenttools.NewWorkspace(root)
-	return err == nil
+// opaqueFactoryError reports whether err, buildExecTools' error, holds a
+// factory error that wraps nothing.
+func opaqueFactoryError(err error) bool {
+	factory := errors.Unwrap(err)
+	if factory == nil {
+		return false
+	}
+	switch factory.(type) {
+	case interface{ Unwrap() error }, interface{ Unwrap() []error }:
+		return false
+	}
+	return true
 }
 
 // buildExecMount is the ONE exec-mount seam (#372 D11): the background

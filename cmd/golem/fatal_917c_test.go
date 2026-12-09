@@ -979,9 +979,19 @@ func TestSetupRefusalFacts(t *testing.T) {
 			}
 		}
 		// On a platform without promotion, a failure from the factory's
-		// earlier steps keeps its old handling (#917 NB3): a workspace that
-		// does not build, the sandbox root policy.
-		if other := scratchRefusal(cause, filepath.Join(t.TempDir(), "missing"), t.TempDir(), true, "windows"); other != cause {
+		// earlier steps keeps its old handling (#917 NB3): the factory's
+		// real workspace refusal, read as it came back even once the root
+		// exists, and the sandbox root policy.
+		missingRoot := filepath.Join(t.TempDir(), "root")
+		_, ferr := agenttools.NewExecToolsWithBackgroundOptions(missingRoot, mgr, agenttools.ExecToolsOptions{Scratch: agenttools.ScratchConfig{Enabled: true}})
+		if ferr == nil {
+			t.Fatal("the factory built tools over a missing root")
+		}
+		if err := os.Mkdir(missingRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		workspace := fmt.Errorf("golem: build exec tools: %w", ferr)
+		if other := scratchRefusal(workspace, missingRoot, t.TempDir(), true, "windows"); other != workspace {
 			t.Errorf("a workspace failure was retyped as promotion: %v", other)
 		}
 		policy := fmt.Errorf("golem: build exec tools: %w", fmt.Errorf("tools: build exec tools: %w: %s", agenttools.ErrSandboxPolicy, hostileMarker))
