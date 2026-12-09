@@ -931,7 +931,8 @@ func TestIndexDataPathRedacted(t *testing.T) {
 	if err := runIndex(context.Background(), []string{"-config", configPath, "-root", root}, &out, &errOut); !errors.Is(err, errIndexFailed) {
 		t.Fatalf("err = %v, want the rendered failure", err)
 	}
-	want := "golem index: setup failed: " + strings.Replace(dbPath, token, "[REDACTED_SECRET]", 1) +
+	// dataPathFact bounds a long temporary path to its file name (#917 I5).
+	want := "golem index: setup failed: " + dataPathFact(dbPath) +
 		" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again\n"
 	if out.String() != want {
 		t.Errorf("stdout = %q, want %q", out.String(), want)

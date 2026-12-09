@@ -1025,7 +1025,7 @@ func TestChangedErrorChains(t *testing.T) {
 			t.Error("consumer targets changed")
 		}
 		// A path with no credential-shaped name keeps its cleaned bytes.
-		if got, want := describeFailure(err).line("x"), displayField(path)+" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"; got != want {
+		if got, want := describeFailure(err).line("x"), dataPathFact(path)+" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"; got != want {
 			t.Errorf("human = %q, want %q", got, want)
 		}
 	})

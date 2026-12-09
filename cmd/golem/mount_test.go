@@ -1158,7 +1158,7 @@ func TestAllowWriteSigningFailurePreservesRuntime(t *testing.T) {
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
 	// #917: the repair prints in golem's words (TestLateMountKeepsRepairs pins the line).
-	if !strings.HasPrefix(out.String(), "writes not enabled: signing key file "+displayField(keyPath)+" is missing; ") ||
+	if !strings.HasPrefix(out.String(), "writes not enabled: signing key file "+dataPathFact(keyPath)+" is missing; ") ||
 		!strings.HasSuffix(out.String(), "; restore the matching key from backup\n") || strings.Count(out.String(), "\n") != 1 {
 		t.Fatalf("missing-key mount output = %q", out.String())
 	}

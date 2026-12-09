@@ -121,10 +121,14 @@ func TestDataFactsSayRunGolemAgain(t *testing.T) {
 		data := filepath.Join(root, "data")
 		configPath, _ := subcommandHarness(t, "local")
 		exit, stdout, stderr := runFinishedEnv(t, map[string]string{"XDG_DATA_HOME": data}, "index", "-config", configPath, "-root", root)
-		want := "golem index: setup failed: " + filepath.Join(data, "golem", "indexes") + string(filepath.Separator)
-		if exit != 1 || !strings.HasPrefix(stderr, "── model servers ") || strings.Contains(stderr, "restart") || !strings.HasPrefix(stdout, want) ||
-			!strings.HasSuffix(stdout, " resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again\n") ||
-			strings.Count(stdout, "\n") != 1 {
+		dbPath, _, err := indexDBPath(testGetenv(data), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// dataPathFact bounds a long temporary path to its file name (#917 I5).
+		want := "golem index: setup failed: " + dataPathFact(dbPath) +
+			" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again\n"
+		if exit != 1 || !strings.HasPrefix(stderr, "── model servers ") || strings.Contains(stderr, "restart") || stdout != want {
 			t.Errorf("exit %d stdout %q stderr %q, want exit 1 and one index line", exit, stdout, stderr)
 		}
 	})
