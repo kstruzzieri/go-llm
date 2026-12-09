@@ -271,7 +271,12 @@ func TestAgentflowEnvRefusalNamesEntry(t *testing.T) {
 	if wantLine := "-agentflow-env entry 2 is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names"; line != wantLine || !v.recognized() {
 		t.Errorf("line = %q (recognized %v), want %q", line, v.recognized(), wantLine)
 	}
-	stderr, _, _ := fatalRun917c(t, nil, "-agentflow-env", "OK,BAD-NAME")
+	// On argv the flag does not split on commas: one entry, the first.
+	stderr, exit, _ := fatalRun917c(t, nil, "-agentflow-env", "OK,BAD-NAME")
+	wantStderr := "golem: -agentflow-env entry 1 is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names\n"
+	if stderr != wantStderr || exit != 1 {
+		t.Errorf("argv: stderr %q exit %d, want %q exit 1", stderr, exit, wantStderr)
+	}
 	if strings.Contains(stderr, "BAD-NAME") {
 		t.Errorf("stderr echoes the refused value: %q", stderr)
 	}

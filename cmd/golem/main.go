@@ -334,10 +334,7 @@ func validateFlags(f flags) error {
 		return golemText(text)
 	}
 	if err := agentflow.ValidateEnvNames(f.agentflowEnv); err != nil {
-		// The reason is agentflow's own text: the refused entry's one-based
-		// position, never its value (as audit's -agentflow-env refusal).
-		pos := 1 + slices.IndexFunc(f.agentflowEnv, func(name string) bool { return agentflow.ValidateEnvNames([]string{name}) != nil })
-		return newIndexRefusal([]string{fmt.Sprintf("-agentflow-env entry %d is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names", pos)},
+		return newIndexRefusal([]string{agentflowEnvRefusalFact(f.agentflowEnv)},
 			"golem: -agentflow-env: %w", err)
 	}
 	if f.trustProjectContextSet {
