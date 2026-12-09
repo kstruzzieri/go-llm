@@ -1308,17 +1308,64 @@ func TestConfigLoadFacts(t *testing.T) {
 				}
 			})
 		}
-		// A configured provider's own invalid base_url is not -ollama-url's.
+		// A configured provider's own invalid base_url is not -ollama-url's:
+		// the provider is named instead (#917 LC1).
 		cfg := &config.Config{Providers: map[string]config.ProviderConfig{"other": {BaseURL: "http://u:p@127.0.0.1:1", APIFormat: "openai-compat"}}}
 		_, err := providerbootstrap.Materialize(cfg, "ftp://x", "", "")
-		if err == nil || ollamaURLRefusal(err, cfg, "ftp://x") != err {
-			t.Errorf("a provider's own invalid base_url was blamed on -ollama-url: %v", err)
+		if got := lineC2(t, ollamaURLRefusal(err, cfg, "ftp://x", "")); err == nil ||
+			got != `golem: provider "other": its base_url must not carry a user name or password; fix its base_url in models.json`+"\n" {
+			t.Errorf("a provider's own invalid base_url: err %v line %q", err, got)
+		}
+		// A provider -base-url replaced is not named: Materialize dialed the override.
+		if got := ollamaURLRefusal(err, cfg, "", "other"); got != err {
+			t.Errorf("the overridden provider was named: %v", got)
 		}
 		// Materialize's other refusal, which config validation reaches first.
 		empty := &config.Config{}
 		_, err = providerbootstrap.Materialize(empty, "", "", "")
-		if got := lineC2(t, ollamaURLRefusal(err, empty, "")); err == nil || got != "golem: models.json configures no providers\n" {
+		if got := lineC2(t, ollamaURLRefusal(err, empty, "", "")); err == nil || got != "golem: models.json configures no providers\n" {
 			t.Errorf("no providers: err %v line %q", err, got)
+		}
+	})
+	// A base_url golem refuses as a destination names its provider, the rule
+	// golem's own parse finds and the repair, never the URL (#917 LC1): main,
+	// -p, -p's JSON and golem models -json share the line.
+	t.Run("provider base_url", func(t *testing.T) {
+		tmp := t.TempDir()
+		write := func(t *testing.T, baseURL string) string {
+			cfg := filepath.Join(t.TempDir(), "models.json")
+			body := `{"providers":{"local":{"base_url":"` + baseURL + `","api_format":"openai-compat"}},` +
+				`"models":{"agent":{"name":"agent-model","provider":"local","type":"dense","context_window":32768,"capabilities":["chat"]}},"defaults":{"agent":"agent"}}`
+			if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return cfg
+		}
+		for _, tc := range []struct {
+			name, baseURL, line string
+		}{
+			{"userinfo", "http://user:" + hostileMarker + "@127.0.0.1:1", `golem: provider "local": its base_url must not carry a user name or password; fix its base_url in models.json`},
+			{"another rule", "http://127.0.0.1:1/a/../" + hostileMarker, `golem: provider "local": its base_url is not a valid destination; fix its base_url in models.json`},
+		} {
+			cfg := write(t, tc.baseURL)
+			for _, mode := range []struct {
+				name string
+				args []string
+				exit int
+			}{
+				{"main", append(append([]string{}, quiet917c...), "-root", tmp, "-config", cfg), 1},
+				{"-p", append(append([]string{}, quiet917c...), "-root", tmp, "-config", cfg, "-p", "hi"), 2},
+				{"-p json", append(append([]string{}, quiet917c...), "-root", tmp, "-config", cfg, "-p", "hi", "-output-format", "json"), 2},
+				{"models -json", []string{"models", "-json", "-root", tmp, "-config", cfg}, 1},
+			} {
+				t.Run(tc.name+" "+mode.name, func(t *testing.T) {
+					got := runC2(t, nil, mode.args...)
+					wantC2(t, got, tc.line, mode.exit)
+					if !errors.Is(got.err, provider.ErrDestinationInvalid) || !strings.HasPrefix(got.err.Error(), "providerbootstrap: provider: invalid destination: provider \"local\": ") {
+						t.Errorf("Error() = %v", got.err)
+					}
+				})
+			}
 		}
 	})
 }

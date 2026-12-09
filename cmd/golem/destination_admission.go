@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -626,28 +629,50 @@ func (a *destinationAdmission) effectiveConfigForDiscovery(raw *config.Config) *
 	return raw
 }
 
-// ollamaURLRefusal names -ollama-url when it is the base URL Materialize
-// refused: it was given, its server is the one it overrides (the default
-// Ollama with no models.json, or a provider named "ollama" speaking that
-// format) and it fails NewDestination on its own. A config with no providers
-// (config validation refuses one first) is Materialize's other refusal. Any
-// other failure is returned unchanged.
-func ollamaURLRefusal(err error, cfg *config.Config, ollamaURL string) error {
+// ollamaURLRefusal names the base URL Materialize refused. -ollama-url when
+// it was given, its server is the one it overrides (the default Ollama with
+// no models.json, or a provider named "ollama" speaking that format) and it
+// fails NewDestination on its own; else the first models.json provider, by
+// name, whose own base_url fails it (#917 LC1), skipping the one -base-url
+// replaced (overridden): the key the user typed, and golem's own url.Parse
+// to say a user name or password is why, never the URL or the error's text.
+// A config with no providers (config validation refuses one first) is
+// Materialize's other refusal. Any other failure is returned unchanged.
+func ollamaURLRefusal(err error, cfg *config.Config, ollamaURL, overridden string) error {
 	if cfg != nil && len(cfg.Providers) == 0 {
 		return newIndexRefusal([]string{"models.json configures no providers"}, "%w", err)
 	}
-	if ollamaURL == "" || !errors.Is(err, provider.ErrDestinationInvalid) {
+	if !errors.Is(err, provider.ErrDestinationInvalid) {
 		return err
 	}
-	if cfg != nil {
-		if pc, ok := cfg.Providers["ollama"]; !ok || (pc.APIFormat != "" && pc.APIFormat != "ollama") {
-			return err
+	ollamaApplies := ollamaURL != ""
+	if cfg != nil && ollamaApplies {
+		pc, ok := cfg.Providers["ollama"]
+		ollamaApplies = ok && (pc.APIFormat == "" || pc.APIFormat == "ollama")
+	}
+	if ollamaApplies {
+		if _, derr := provider.NewDestination("ollama", ollamaURL); derr != nil {
+			return newIndexRefusal([]string{"-ollama-url is not a valid server URL", "pass the server root, e.g. http://127.0.0.1:11434"}, "%w", err)
 		}
 	}
-	if _, derr := provider.NewDestination("ollama", ollamaURL); derr == nil {
+	if cfg == nil {
 		return err
 	}
-	return newIndexRefusal([]string{"-ollama-url is not a valid server URL", "pass the server root, e.g. http://127.0.0.1:11434"}, "%w", err)
+	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
+		if name == overridden || (name == "ollama" && ollamaApplies) {
+			continue // Materialize dialed the override, which passed
+		}
+		raw := cfg.Providers[name].BaseURL
+		if _, derr := provider.NewDestination(name, raw); derr == nil {
+			continue
+		}
+		why := "its base_url is not a valid destination"
+		if u, perr := url.Parse(raw); perr == nil && u.User != nil {
+			why = "its base_url must not carry a user name or password"
+		}
+		return newIndexRefusal([]string{"provider " + cappedQuotedField(name) + ": " + why, "fix its base_url in models.json"}, "%w", err)
+	}
+	return err
 }
 
 // admitForSubcommand is the shared noninteractive admission sequence for the
@@ -670,7 +695,7 @@ func admitForSubcommand(
 ) (*provider.DestinationGate, *providerbootstrap.NetworkPlan, *destinationAdmission, error) {
 	eff, err := providerbootstrap.Materialize(cfg, ollamaOverride, ocProv, ocURL)
 	if err != nil {
-		return nil, nil, nil, ollamaURLRefusal(err, cfg, ollamaOverride)
+		return nil, nil, nil, ollamaURLRefusal(err, cfg, ollamaOverride, ocProv)
 	}
 	netPlan, err := providerbootstrap.BuildNetworkPlan(eff, routes, opts)
 	if err != nil {

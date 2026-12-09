@@ -1426,7 +1426,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	eff, err := providerbootstrap.Materialize(cfg, f.ollamaURL, ocProv, ocURL)
 	if err != nil {
-		return maybeUsageError(ollamaURLRefusal(err, cfg, f.ollamaURL), headlessExitApplies(f))
+		return maybeUsageError(ollamaURLRefusal(err, cfg, f.ollamaURL, ocProv), headlessExitApplies(f))
 	}
 	// Retained on sess.selection: a mid-session /model set plans its
 	// candidate under the SAME options, so the two plans cannot disagree
