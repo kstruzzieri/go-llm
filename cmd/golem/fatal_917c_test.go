@@ -973,8 +973,20 @@ func TestSetupRefusalFacts(t *testing.T) {
 		if other := scratchRefusal(cause, t.TempDir(), t.TempDir(), false, runtime.GOOS); other != cause {
 			t.Errorf("an unrelated failure was retyped: %v", other)
 		}
-		if other := scratchRefusal(cause, t.TempDir(), t.TempDir(), true, "linux"); other != cause {
-			t.Errorf("promotion on a platform with it was retyped: %v", other)
+		for _, goos := range []string{"linux", "android", "darwin", "ios"} {
+			if other := scratchRefusal(cause, t.TempDir(), t.TempDir(), true, goos); other != cause {
+				t.Errorf("promotion on %s, which has it, was retyped: %v", goos, other)
+			}
+		}
+		// On a platform without promotion, a failure from the factory's
+		// earlier steps keeps its old handling (#917 NB3): a workspace that
+		// does not build, the sandbox root policy.
+		if other := scratchRefusal(cause, filepath.Join(t.TempDir(), "missing"), t.TempDir(), true, "windows"); other != cause {
+			t.Errorf("a workspace failure was retyped as promotion: %v", other)
+		}
+		policy := fmt.Errorf("golem: build exec tools: %w", fmt.Errorf("tools: build exec tools: %w: %s", agenttools.ErrSandboxPolicy, hostileMarker))
+		if other := scratchRefusal(policy, t.TempDir(), t.TempDir(), true, "windows"); other != policy {
+			t.Errorf("a sandbox root policy failure was retyped as promotion: %v", other)
 		}
 		// Promotion on a platform without it (#917 I11): agent/tools' own
 		// refusal, worded with what golem knows.

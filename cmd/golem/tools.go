@@ -320,14 +320,18 @@ func scratchTempBase() string {
 }
 
 // scratchRefusal says why -scratch kept the exec tools from being built:
-// artifact promotion (-allow-write's mode) on a platform without it, which
-// agent/tools refuses before anything else it checks, or its temporary
-// folder inside the workspace (only a -root that contains it puts it there)
-// or unusable. Any other failure is returned unchanged. promote is whether
-// -allow-write asked for promotion; goos is the platform's.
+// artifact promotion (-allow-write's mode) on a platform without it, or its
+// temporary folder inside the workspace (only a -root that contains it puts
+// it there) or unusable. Any other failure is returned unchanged. promote is
+// whether -allow-write asked for promotion; goos is the platform's.
+//
+// agent/tools refuses promotion with fixed text, so golem names it from its
+// own checks (#917 NB3): the platform lacks promotion, and the factory's
+// earlier steps pass, the workspace (golem builds it again) and the sandbox
+// root policy (ErrSandboxPolicy). Only the scratch runtime's promotion check
+// is left after them.
 func scratchRefusal(err error, root, base string, promote bool, goos string) error {
-	// ponytail: mirrors agent/tools' scratchPromotionSupported (linux, darwin).
-	if promote && goos != "linux" && goos != "darwin" {
+	if promote && !scratchPromotionOn(goos) && !errors.Is(err, agenttools.ErrSandboxPolicy) && workspaceBuilds(root) {
 		return newIndexRefusal([]string{"-scratch with -allow-write promotes artifacts, which golem does not support on " + goos,
 			"scratch capture works without -allow-write: drop it, or drop -scratch, then run golem again"}, "%w", err)
 	}
@@ -339,6 +343,25 @@ func scratchRefusal(err error, root, base string, promote bool, goos string) err
 		return newIndexRefusal([]string{withErrno("golem could not set up -scratch temporary storage", serr)}, "%w", err)
 	}
 	return err
+}
+
+// scratchPromotionOn reports a platform where agent/tools promotes scratch
+// artifacts.
+// ponytail: mirrors agent/tools' scratch_promote_unix.go build tags
+// (linux || darwin), which android and ios also satisfy.
+func scratchPromotionOn(goos string) bool {
+	switch goos {
+	case "linux", "android", "darwin", "ios":
+		return true
+	}
+	return false
+}
+
+// workspaceBuilds reports whether agent/tools can open root as a workspace,
+// the exec factory's first step.
+func workspaceBuilds(root string) bool {
+	_, err := agenttools.NewWorkspace(root)
+	return err == nil
 }
 
 // buildExecMount is the ONE exec-mount seam (#372 D11): the background
