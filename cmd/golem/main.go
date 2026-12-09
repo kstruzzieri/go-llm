@@ -934,8 +934,8 @@ type fatalContext struct {
 // command or listing that failed when golem typed it. A failed chain check is
 // drawn from its outcomes, with rf's repairs, in style. A failed golem models
 // -json listing names its provider and bounded detail. A refused redirect is
-// a fixed sentence: its text holds the server's Location. A protected run or
-// golem's own facts read the failure view. Anything else is today's line.
+// a fixed sentence: its text holds the server's Location. Anything else reads
+// the failure view, "golem stopped" when golem can name nothing (#917).
 // Each opens with one "golem: " (golemLine). Only the text changes, never
 // err. It is fatalText without -v.
 func fatalLine(err error, rf repairFacts, style consoleStyle) string {
@@ -964,15 +964,13 @@ func fatalText(err error, rf repairFacts, style consoleStyle, verbose, headless 
 	if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
 		return golemLine(failed.line()) + "\n"
 	}
-	// golem's own facts (a protected run or a golem type's words) print now;
-	// anything else keeps today's text until main's fallback is inventoried,
-	// so an untyped repair is not lost.
-	if v := describeFailure(err); v.recognized() {
-		return golemLine(v.line(runFailedText)) + "\n"
-	}
-	//golem:pending-917 C §6.7 main's fatal fallback until the producer inventory
-	return golemLine(runFailureMessage("", err)) + "\n"
+	// Everything else is the failure view: golem's facts and at most a safe
+	// cause, never err's own text (#917 §6.7).
+	return golemLine(describeFailure(err).line(fatalFallbackText)) + "\n"
 }
+
+// fatalFallbackText is main's last line when golem can name nothing.
+const fatalFallbackText = "golem stopped"
 
 // consentLead names the command whose question could not be shown, when golem
 // typed it: a slash command, or a recipe's model hint.

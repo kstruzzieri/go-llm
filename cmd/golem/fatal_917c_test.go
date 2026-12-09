@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -962,8 +963,9 @@ func TestSetupRefusalFacts(t *testing.T) {
 }
 
 // TestCheckpointOpenKeepsInnerLines: the checkpoint store's open is typed
-// only where nothing below it speaks: the lease, a newer schema, an upgrade
-// refused, a data path and an interrupted open keep today's lines.
+// only where nothing below it speaks: the lease (its lock file), a newer
+// schema, an upgrade refused and a data path read their own lines, and an
+// interrupted open reads "interrupted".
 func TestCheckpointOpenKeepsInnerLines(t *testing.T) {
 	ctx := context.Background()
 	wrap := func(err error) error { return fmt.Errorf("golem: checkpoint store: %w", err) }
@@ -1038,8 +1040,8 @@ func TestCheckpointOpenKeepsInnerLines(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
-		if got, want := lineC2(t, wrap(err)), "golem: "+strings.TrimPrefix(wrap(err).Error(), "golem: ")+"\n"; got != want || describeFailure(wrap(err)).recognized() {
-			t.Errorf("line = %q, want today's %q", got, want)
+		if got := lineC2(t, wrap(err)); got != "golem: interrupted\n" || describeFailure(wrap(err)).recognized() {
+			t.Errorf("line = %q, want golem: interrupted", got)
 		}
 	})
 }
@@ -2224,6 +2226,93 @@ func TestModelsKeepsInnerCause(t *testing.T) {
 			}
 			if exitCodeFor(err) != 1 {
 				t.Errorf("exit = %d", exitCodeFor(err))
+			}
+		})
+	}
+}
+
+// TestFatalTextCorpus: main's last line for each failure of the presenter
+// corpus is "golem: " and the failure view's line, "golem stopped" where golem
+// can name nothing, never the error's own text; lifecycle failures alone read
+// "golem stopped" and their sentences (#917 §6.7). Exit codes are as before.
+func TestFatalTextCorpus(t *testing.T) {
+	hostile := errors.New(hostileText)
+	cases := hostileCorpus()
+	for i := range cases { // the corpus names its fallback "x"
+		if rest, ok := strings.CutPrefix(cases[i].want, "x"); ok && (rest == "" || strings.HasPrefix(rest, "; ")) {
+			cases[i].want = "golem stopped" + rest
+		}
+	}
+	// The lifecycle shapes their producers build: run's deferred checkpoint
+	// close (main.go), withLineSource's close (input.go) over the editor's
+	// restore retry and history close (lineeditor.go), and a read's restore.
+	restore := &terminalRestoreError{cause: hostile}
+	history := &historyCloseError{cause: hostile}
+	cases = append(cases,
+		corpusCase{"checkpoint close alone after success", errors.Join(nil, checkpointClosed(hostile)),
+			"golem stopped; the checkpoint store did not close cleanly"},
+		corpusCase{"untyped setup error and a checkpoint close", errors.Join(hostile, checkpointClosed(hostile)),
+			"golem stopped; the checkpoint store did not close cleanly"},
+		corpusCase{"goal history close alone", errors.Join(nil, &lineSourceCloseError{cause: errors.Join(history)}),
+			"golem stopped; the goal history could not be saved"},
+		corpusCase{"terminal restore alone", errors.Join(errors.Join(nil, restore), &lineSourceCloseError{cause: errors.Join(restore)}),
+			"golem stopped; the terminal may not have been restored"},
+		corpusCase{"terminal restore and goal history", errors.Join(errors.Join(nil, restore), &lineSourceCloseError{cause: errors.Join(restore, history)}),
+			"golem stopped; the terminal may not have been restored; the goal history could not be saved"},
+	)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var buf strings.Builder
+			exit := finishCLI(c.err, fatalContext{}, &buf)
+			assertNoHostile(t, buf.String())
+			if want := "golem: " + c.want + "\n"; buf.String() != want {
+				t.Errorf("stderr = %q, want %q", buf.String(), want)
+			}
+			wantExit := 1
+			if c.name == "golem facts beside foreign text" { // a usage error
+				wantExit = 2
+			}
+			if exit != wantExit {
+				t.Errorf("exit = %d, want %d", exit, wantExit)
+			}
+		})
+	}
+}
+
+// TestFatalTextUntypedFallback: a failure golem has no type or safe cause for
+// reads "golem: golem stopped" at main; a raw file error reads its errno words
+// only; a database's own text never prints (#917 §6.7).
+func TestFatalTextUntypedFallback(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var version int
+	// The shape checkpoint_store.go's migrate returns for a failed query.
+	sqlErr := db.QueryRowContext(t.Context(), `SELECT x FROM "`+hostileMarker+`"`).Scan(&version)
+	if sqlErr == nil || !strings.Contains(sqlErr.Error(), hostileMarker) {
+		t.Fatalf("SQLite error = %v, want one naming the marker", sqlErr)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"plain error", errors.New("golem: " + hostileText), "golem: golem stopped\n"},
+		{"raw path error", &fs.PathError{Op: "open", Path: filepath.Join(t.TempDir(), hostileText), Err: syscall.ENOENT},
+			"golem: " + syscall.ENOENT.Error() + "\n"},
+		{"SQLite text", fmt.Errorf("golem: checkpoint schema version: %w", sqlErr), "golem: golem stopped\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf strings.Builder
+			exit := finishCLI(tc.err, fatalContext{}, &buf)
+			assertNoHostile(t, buf.String())
+			if buf.String() != tc.want {
+				t.Errorf("stderr = %q, want %q", buf.String(), tc.want)
+			}
+			if exit != 1 {
+				t.Errorf("exit = %d, want 1", exit)
 			}
 		})
 	}
