@@ -1335,18 +1335,23 @@ func TestConfigLoadFacts(t *testing.T) {
 		// the provider is named instead (#917 LC1).
 		cfg := &config.Config{Providers: map[string]config.ProviderConfig{"other": {BaseURL: "http://u:p@127.0.0.1:1", APIFormat: "openai-compat"}}}
 		_, err := providerbootstrap.Materialize(cfg, "ftp://x", "", "")
-		if got := lineC2(t, ollamaURLRefusal(err, cfg, "ftp://x", "")); err == nil ||
+		if got := lineC2(t, ollamaURLRefusal(err, cfg, "ftp://x", "", "")); err == nil ||
 			got != `golem: provider "other": its base_url must not carry a user name or password; fix its base_url in models.json`+"\n" {
 			t.Errorf("a provider's own invalid base_url: err %v line %q", err, got)
 		}
-		// A provider -base-url replaced is not named: Materialize dialed the override.
-		if got := ollamaURLRefusal(err, cfg, "", "other"); got != err {
-			t.Errorf("the overridden provider was named: %v", got)
+		// A provider whose URL -base-url replaced with a valid one is checked
+		// by its name and that URL (#917 round 3): nothing here is refused.
+		if got := ollamaURLRefusal(err, cfg, "", "other", "http://127.0.0.1:1"); got != err {
+			t.Errorf("a provider dialing a valid override was named: %v", got)
+		}
+		// A fault in the -base-url URL is not models.json's.
+		if got := ollamaURLRefusal(err, cfg, "", "other", "http://u:p@127.0.0.1:1"); got != err {
+			t.Errorf("an invalid -base-url was blamed on models.json: %v", got)
 		}
 		// Materialize's other refusal, which config validation reaches first.
 		empty := &config.Config{}
 		_, err = providerbootstrap.Materialize(empty, "", "", "")
-		if got := lineC2(t, ollamaURLRefusal(err, empty, "", "")); err == nil || got != "golem: models.json configures no providers\n" {
+		if got := lineC2(t, ollamaURLRefusal(err, empty, "", "", "")); err == nil || got != "golem: models.json configures no providers\n" {
 			t.Errorf("no providers: err %v line %q", err, got)
 		}
 	})
@@ -1375,23 +1380,33 @@ func TestConfigLoadFacts(t *testing.T) {
 			providers [][2]string
 			line      string
 			errPrefix string
+			extra     []string // flags after the mode's own
 		}{
 			{"userinfo", [][2]string{{"local", userinfo}},
 				`golem: provider "local": its base_url must not carry a user name or password; fix its base_url in models.json`,
-				`providerbootstrap: provider: invalid destination: provider "local": `},
+				`providerbootstrap: provider: invalid destination: provider "local": `, nil},
 			{"another rule", [][2]string{{"local", "http://127.0.0.1:1/a/../" + hostileMarker}},
 				`golem: provider "local": its base_url is not a valid destination; fix its base_url in models.json`,
-				`providerbootstrap: provider: invalid destination: provider "local": `},
+				`providerbootstrap: provider: invalid destination: provider "local": `, nil},
 			// A key config accepts and NewDestination refuses, with a valid
 			// URL: the URL is not blamed (#917 NB2).
 			{"name with a line separator", [][2]string{{"lo\u2028cal", "http://127.0.0.1:1"}},
 				`golem: provider "lo\u2028cal": its name or base_url is not a valid destination; fix this provider's entry in models.json`,
-				`providerbootstrap: provider: invalid destination: `},
+				`providerbootstrap: provider: invalid destination: `, nil},
 			// Two refused providers: Materialize's map order picked one golem
 			// cannot see, so neither is named.
 			{"two invalid providers", [][2]string{{"local", userinfo}, {"other", userinfo}},
 				`golem: a provider in models.json: its name or base_url is not a valid destination; fix this provider's entry in models.json`,
-				`providerbootstrap: provider: invalid destination: provider "`},
+				`providerbootstrap: provider: invalid destination: provider "`, nil},
+			// -base-url replaces only the URL: the agent's provider is still
+			// refused by its name, so with another refused provider neither is
+			// named (#917 round 3), and alone it is named for its entry.
+			{"refused name under -base-url, and another", [][2]string{{"lo\u2028cal", "http://127.0.0.1:1"}, {"other", userinfo}},
+				`golem: a provider in models.json: its name or base_url is not a valid destination; fix this provider's entry in models.json`,
+				`providerbootstrap: provider: invalid destination: `, []string{"-base-url", "http://127.0.0.1:2"}},
+			{"refused name under -base-url", [][2]string{{"lo\u2028cal", "http://127.0.0.1:1"}},
+				`golem: provider "lo\u2028cal": its name or base_url is not a valid destination; fix this provider's entry in models.json`,
+				`providerbootstrap: provider: invalid destination: `, []string{"-base-url", "http://127.0.0.1:2"}},
 		} {
 			cfg := write(t, tc.providers...)
 			for _, mode := range []struct {
@@ -1405,7 +1420,7 @@ func TestConfigLoadFacts(t *testing.T) {
 				{"models -json", []string{"models", "-json", "-root", tmp, "-config", cfg}, 1},
 			} {
 				t.Run(tc.name+" "+mode.name, func(t *testing.T) {
-					got := runC2(t, nil, mode.args...)
+					got := runC2(t, nil, append(mode.args, tc.extra...)...)
 					wantC2(t, got, tc.line, mode.exit)
 					if !errors.Is(got.err, provider.ErrDestinationInvalid) || !strings.HasPrefix(got.err.Error(), tc.errPrefix) {
 						t.Errorf("Error() = %v", got.err)
