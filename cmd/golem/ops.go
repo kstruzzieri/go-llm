@@ -114,8 +114,14 @@ func configDiagnosticText(d config.Diagnostic) string {
 // configDiagnosticFacts is a config diagnostic's one human projection (#917
 // I5): its code and its subject through the console cleaner, then golem's
 // remedy for a refused key reference. config bounds the subject and drops
-// controls, but lets line separators and mark floods through.
+// controls, but lets line separators and mark floods through. A discovery
+// refusal names no file: config's only one is a GO_LLM_CONFIG that is set but
+// empty (config.discoverConfigPath), so golem names the variable and the
+// repair.
 func configDiagnosticFacts(d config.Diagnostic) []string {
+	if d.Code == config.CodeConfigDiscoveryInvalid {
+		return []string{"GO_LLM_CONFIG is set but empty", "unset it, or set it to a models.json path"}
+	}
 	fact := string(d.Code)
 	if d.Subject != "" {
 		fact += " " + displayField(d.Subject)

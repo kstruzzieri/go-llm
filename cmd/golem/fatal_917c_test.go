@@ -1220,9 +1220,20 @@ func TestConfigLoadFacts(t *testing.T) {
 	t.Run("GO_LLM_CONFIG empty", func(t *testing.T) {
 		tmp := t.TempDir()
 		got := runC2(t, map[string]string{"GO_LLM_CONFIG": ""}, append(append([]string{}, quiet917c...), "-root", tmp)...)
-		wantC2(t, got, `golem: models.json "": config_discovery_invalid`, 1)
+		// No file was named, so the line names the variable and its repair.
+		const repair = "unset it, or set it to a models.json path"
+		wantC2(t, got, "golem: GO_LLM_CONFIG is set but empty; "+repair, 1)
 		if got.err == nil || got.err.Error() != "golem: discover config: config: GO_LLM_CONFIG is set but empty" {
 			t.Errorf("Error() = %v", got.err)
+		}
+		// golem ops reads the same diagnostic: its line says the same, and
+		// its Error() keeps the code.
+		ops := opsLoadError("golem ops", got.err)
+		if line := lineC2(t, ops); line != "golem: golem ops: models.json not loaded: GO_LLM_CONFIG is set but empty; "+repair+"\n" {
+			t.Errorf("ops line = %q", line)
+		}
+		if ops.Error() != "golem ops: models.json not loaded: config_discovery_invalid" {
+			t.Errorf("ops Error() = %q", ops)
 		}
 	})
 	t.Run("GO_LLM_CONFIG missing", func(t *testing.T) {
@@ -2467,7 +2478,8 @@ func TestPlanEntryNamesInput(t *testing.T) {
 		check(t, err, `golem: -evidence "ev.json" is not valid JSON`, "")
 		write(t, "ev.json", `[{"id":"a","claim":"c","source":"s"},{"id":"`+hostileMarker+`"}]`)
 		_, err = readEvidenceSidecar("ev.json")
-		check(t, err, `golem: -evidence "ev.json" entry 1 requires id, claim, and source`, "evidence sidecar entry 1 requires id, claim, and source")
+		// The second entry: the human line counts from one, Error() from zero.
+		check(t, err, `golem: -evidence "ev.json" entry 2 requires id, claim, and source`, "evidence sidecar entry 1 requires id, claim, and source")
 	})
 	t.Run("C2 C4 C6 -task-brief", func(t *testing.T) {
 		t.Chdir(t.TempDir())

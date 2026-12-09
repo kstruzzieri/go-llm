@@ -1353,7 +1353,9 @@ func readEvidenceSidecar(path string) ([]agentflow.EvidenceEntry, error) {
 	}
 	for i, e := range entries {
 		if e.ID == "" || e.Claim == "" || e.Source == "" {
-			return nil, newIndexRefusal([]string{taskInputFact("-evidence", path, "entry "+strconv.Itoa(i)+" requires id, claim, and source")},
+			// The human line counts from one, as golem's other entry and
+			// value positions do; Error() keeps its zero-based index.
+			return nil, newIndexRefusal([]string{taskInputFact("-evidence", path, "entry "+strconv.Itoa(i+1)+" requires id, claim, and source")},
 				"evidence sidecar entry %d requires id, claim, and source", i)
 		}
 	}
