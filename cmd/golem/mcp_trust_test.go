@@ -1064,7 +1064,7 @@ func TestMCPRefusalLines(t *testing.T) {
 	wantOneShot := func(t *testing.T, line string, extra ...string) {
 		t.Helper()
 		stderr, exit, err := mcpFatalRun(t, oneShot(extra...)...)
-		if strings.Count(stderr, "\n"+line+"\n") != 1 && !strings.HasPrefix(stderr, line+"\n") {
+		if strings.Count("\n"+stderr, "\n"+line+"\n") != 1 {
 			t.Errorf("stderr lacks %q once:\n%s", line, stderr)
 		}
 		if !strings.HasSuffix(stderr, "\ngolem: MCP catalog admission failed\n") || exit != 1 || err.Error() != "golem: MCP catalog admission failed" {

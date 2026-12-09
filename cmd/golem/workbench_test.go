@@ -769,6 +769,9 @@ func TestSubcommandRefusalFactsWorkbench(t *testing.T) {
 		if got := lineC2(t, err); got != "golem: golem workbench: models.json not loaded: io\n" {
 			t.Errorf("line = %q", got)
 		}
+		if !describeFailure(err).recognized() {
+			t.Error("main's line is not golem's words")
+		}
 	})
 	t.Run("I4-W7 launch link write", func(t *testing.T) {
 		f := opsfixture.NewLlamaSwap(t)
@@ -786,6 +789,9 @@ func TestSubcommandRefusalFactsWorkbench(t *testing.T) {
 		}
 		if got := lineC2(t, err); got != "golem: the launch link could not be written (broken pipe)\n" {
 			t.Errorf("line = %q", got)
+		}
+		if !describeFailure(err).recognized() {
+			t.Error("main's line is not golem's words")
 		}
 		if exitCodeFor(err) != 1 {
 			t.Errorf("exit = %d", exitCodeFor(err))

@@ -2108,15 +2108,29 @@ func TestSubcommandRefusalFacts(t *testing.T) {
 			t.Errorf("the store refusal's sentinels changed: %v", err)
 		}
 	})
-	t.Run("I4-O6 TERM=dumb", func(t *testing.T) {
-		err := runOpsWatch(t.Context(), nil, io.Discard, 1, opsTerm{terminal: true}, func(string) string { return "dumb" }, opsJob{})
-		if err == nil || err.Error() != "golem ops: -watch needs an ANSI terminal (TERM=dumb)" {
-			t.Fatalf("err = %v", err)
-		}
-		if got := lineC2(t, err); got != "golem: golem ops: -watch needs an ANSI terminal (TERM=dumb)\n" {
-			t.Errorf("line = %q", got)
-		}
-	})
+	// The producer-only ops rows print their own text either way; what the
+	// row changes is that main vouches for it.
+	for _, tc := range []struct {
+		id   string
+		term opsTerm
+		want string
+	}{
+		{"I4-O5 runOpsWatch without a terminal", opsTerm{}, "golem ops: -watch needs a terminal on stdout"},
+		{"I4-O6 TERM=dumb", opsTerm{terminal: true}, "golem ops: -watch needs an ANSI terminal (TERM=dumb)"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			err := runOpsWatch(t.Context(), nil, io.Discard, 1, tc.term, func(string) string { return "dumb" }, opsJob{})
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("err = %v", err)
+			}
+			if got := lineC2(t, err); got != "golem: "+tc.want+"\n" {
+				t.Errorf("line = %q", got)
+			}
+			if !describeFailure(err).recognized() {
+				t.Error("main's line is not golem's words")
+			}
+		})
+	}
 	t.Run("I4-D11 check plan write", func(t *testing.T) {
 		c := modelsCheck{cfg: &config.Config{
 			Providers: map[string]config.ProviderConfig{"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"}},
@@ -2128,6 +2142,9 @@ func TestSubcommandRefusalFacts(t *testing.T) {
 		}
 		if got := lineC2(t, err); got != "golem: the check plan for provider \"p\" could not be written (broken pipe)\n" {
 			t.Errorf("line = %q", got)
+		}
+		if !describeFailure(err).recognized() {
+			t.Error("main's line is not golem's words")
 		}
 		if exitCodeFor(err) != 1 {
 			t.Errorf("exit = %d", exitCodeFor(err))
@@ -2175,6 +2192,7 @@ func TestModelsKeepsInnerCause(t *testing.T) {
 	}
 	status := &provider.HTTPStatusError{StatusCode: 500, Status: "500 " + hostileMarker}
 	timeout := fmt.Errorf("refresh: %w", context.DeadlineExceeded)
+	interrupted := fmt.Errorf("refresh %s: %w", hostileMarker, context.Canceled)
 	for _, tc := range []struct {
 		name, phase, format string
 		cause               error
@@ -2184,6 +2202,7 @@ func TestModelsKeepsInnerCause(t *testing.T) {
 		{"agent chain config", "the agent model chain could not be resolved", "%w", diagErr, "golem: the agent model chain could not be resolved: models.json: provider_endpoint_invalid x\n"},
 		{"providers HTTP", "the providers could not be started", "bootstrap providers: %w", status, "golem: the providers could not be started: HTTP 500 Internal Server Error\n"},
 		{"providers timeout", "the providers could not be started", "bootstrap providers: %w", timeout, "golem: the providers could not be started: timed out\n"},
+		{"providers interrupted", "the providers could not be started", "bootstrap providers: %w", interrupted, "golem: the providers could not be started: interrupted\n"},
 		{"providers config", "the providers could not be started", "bootstrap providers: %w", diagErr, "golem: the providers could not be started: models.json: provider_endpoint_invalid x\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2193,6 +2212,9 @@ func TestModelsKeepsInnerCause(t *testing.T) {
 			}
 			if got := lineC2(t, err); got != tc.line {
 				t.Errorf("line = %q, want %q", got, tc.line)
+			}
+			if !describeFailure(err).recognized() {
+				t.Error("main's line is not golem's words")
 			}
 			if exitCodeFor(err) != 1 {
 				t.Errorf("exit = %d", exitCodeFor(err))
