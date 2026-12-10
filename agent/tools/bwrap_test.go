@@ -317,11 +317,12 @@ func TestBwrapConfigSupport(t *testing.T) {
 	}
 }
 
-// TestBwrapConfigSupportRefusesToolchainFields pins the #440 rule for the
-// declared toolchain fields (#722, #883): bwrap enforces ReadOnlyRoots, Env
-// and TempEnv, while DeveloperDirectory stays macOS Seatbelt only and fails
-// construction naming the field.
-func TestBwrapConfigSupportRefusesToolchainFields(t *testing.T) {
+// TestBwrapConfigSupportToolchainFields pins the #440 rule for the declared
+// toolchain fields (#722, #883): bwrap enforces ReadOnlyRoots, Env and
+// TempEnv, DeveloperDirectory stays macOS Seatbelt only and fails
+// construction naming the field, and a declared root at or inside a TempEnv
+// directory is refused.
+func TestBwrapConfigSupportToolchainFields(t *testing.T) {
 	base := SandboxConfig{Runtime: SandboxRuntimeBwrap}
 	for _, tc := range []struct {
 		name string
