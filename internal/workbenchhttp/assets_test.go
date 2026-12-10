@@ -24,8 +24,16 @@ func TestEmbeddedAssetsNonEmptyAndSafe(t *testing.T) {
 		re   *regexp.Regexp
 	}{
 		{"inline style attribute", regexp.MustCompile(`(?i)\sstyle\s*=`)},
+		{"inline style tag", regexp.MustCompile(`(?is)<style\b`)},
 		{"inline event handler attribute", regexp.MustCompile(`(?i)\son[a-z]+\s*=`)},
 		{"inline script body", regexp.MustCompile(`(?is)<script[^>]*>[\s\S]*?\S[\s\S]*?</script>`)},
+	}
+	cssForbidden := []struct {
+		name string
+		re   *regexp.Regexp
+	}{
+		{"@keyframes animation", regexp.MustCompile(`(?i)@keyframes\b`)},
+		{"CSS gradient", regexp.MustCompile(`(?i)(linear|radial|conic)-gradient\s*\(`)},
 	}
 
 	for path, entry := range allowedAssets {
@@ -46,6 +54,13 @@ func TestEmbeddedAssetsNonEmptyAndSafe(t *testing.T) {
 			for _, fp := range htmlForbidden {
 				if fp.re.MatchString(src) {
 					t.Errorf("HTML asset %s contains forbidden pattern %s", entry.file, fp.name)
+				}
+			}
+		}
+		if strings.HasSuffix(entry.file, ".css") {
+			for _, fp := range cssForbidden {
+				if fp.re.MatchString(src) {
+					t.Errorf("CSS asset %s contains forbidden pattern %s", entry.file, fp.name)
 				}
 			}
 		}
@@ -93,6 +108,10 @@ func TestFrontendStructuralContracts(t *testing.T) {
 		`<script type="module" src="/assets/boot.js"></script>`,
 		`aria-live="polite"`,
 		`<main`,
+		`class="brand-mark"`,
+		`id="shortcuts-menu"`,
+		`id="controls-menu"`,
+		`id="report-popover"`,
 	} {
 		if !strings.Contains(index, want) {
 			t.Errorf("index.html missing %q", want)
@@ -104,7 +123,7 @@ func TestFrontendStructuralContracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	dom := string(domRaw)
-	for _, want := range []string{"moveBefore", "activeElement", "http://www.w3.org/2000/svg"} {
+	for _, want := range []string{"moveBefore", "activeElement", "http://www.w3.org/2000/svg", "term-help", "help-tip", "helpTerm"} {
 		if !strings.Contains(dom, want) {
 			t.Errorf("dom.js missing %q", want)
 		}
@@ -115,7 +134,7 @@ func TestFrontendStructuralContracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	ops := string(opsRaw)
-	for _, want := range []string{"backend_model", "configured", "provider", "reconcileKeyed"} {
+	for _, want := range []string{"backend_model", "configured", "provider", "reconcileKeyed", "latency_split", "insight-bar", "buildMarkdownReport"} {
 		if !strings.Contains(ops, want) {
 			t.Errorf("tabs/ops.js missing %q", want)
 		}

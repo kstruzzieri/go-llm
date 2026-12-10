@@ -8,7 +8,11 @@
       "retry_text": "",
       "checked_age_ms": 1000,
       "support_label": "supported",
-      "code_label": ""
+      "code_label": "",
+      "runtime_text": "llama-swap v235 (supported)",
+      "reachability_text": "OK",
+      "reachability_tone": "ok",
+      "observation_text": "since 1h · 0 gaps"
     },
     {
       "id": "opencode",
@@ -16,7 +20,11 @@
       "retry_text": "",
       "checked_age_ms": null,
       "support_label": "not_observed",
-      "code_label": "remote endpoint, not observed"
+      "code_label": "remote endpoint, not observed",
+      "runtime_text": "Not observed",
+      "reachability_text": "Not observed",
+      "reachability_tone": "muted",
+      "observation_text": "remote endpoint"
     }
   ],
   "models": [
@@ -47,13 +55,18 @@
           "summary": "n/a (not confirmed as a llama-swap model ID)",
           "unavailable_reason": "not confirmed as a llama-swap model ID",
           "calls_text": "n/a",
+          "calls_short": "n/a",
+          "has_errors": false,
           "errors_text": "n/a",
           "prompt_processed_text": "n/a",
           "prompt_usage_text": "n/a",
           "output_tokens_text": "n/a",
           "prefill_tps_text": "n/a",
           "decode_tps_text": "n/a",
+          "decode_short": "n/a",
           "duration_text": "n/a",
+          "duration_short": "n/a",
+          "latency_split": null,
           "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
           "stale": false,
           "age_ms": 1000
@@ -64,13 +77,18 @@
           "summary": "n/a (not confirmed as a llama-swap model ID)",
           "unavailable_reason": "not confirmed as a llama-swap model ID",
           "calls_text": "n/a",
+          "calls_short": "n/a",
+          "has_errors": false,
           "errors_text": "n/a",
           "prompt_processed_text": "n/a",
           "prompt_usage_text": "n/a",
           "output_tokens_text": "n/a",
           "prefill_tps_text": "n/a",
           "decode_tps_text": "n/a",
+          "decode_short": "n/a",
           "duration_text": "n/a",
+          "duration_short": "n/a",
+          "latency_split": null,
           "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
           "stale": false,
           "age_ms": 1000
@@ -106,13 +124,18 @@
           "summary": "1 calls, 0 errors; decode n=1 (too few samples); retained history unknown",
           "unavailable_reason": "",
           "calls_text": "1",
+          "calls_short": "1",
+          "has_errors": false,
           "errors_text": "0",
           "prompt_processed_text": "900 (n=1)",
           "prompt_usage_text": "n/a (no reported values)",
           "output_tokens_text": "300 (n=1)",
           "prefill_tps_text": "n/a (too few samples, n=1)",
           "decode_tps_text": "n/a (too few samples, n=1)",
+          "decode_short": "n/a",
           "duration_text": "n/a (too few samples, n=1)",
+          "duration_short": "n/a",
+          "latency_split": null,
           "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
           "stale": false,
           "age_ms": 1000
@@ -123,13 +146,18 @@
           "summary": "1 calls, 0 errors; decode n=1 (too few samples); retained history unknown",
           "unavailable_reason": "",
           "calls_text": "1",
+          "calls_short": "1",
+          "has_errors": false,
           "errors_text": "0",
           "prompt_processed_text": "900 (n=1)",
           "prompt_usage_text": "n/a (no reported values)",
           "output_tokens_text": "300 (n=1)",
           "prefill_tps_text": "n/a (too few samples, n=1)",
           "decode_tps_text": "n/a (too few samples, n=1)",
+          "decode_short": "n/a",
           "duration_text": "n/a (too few samples, n=1)",
+          "duration_short": "n/a",
+          "latency_split": null,
           "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
           "stale": false,
           "age_ms": 1000
@@ -165,13 +193,18 @@
           "summary": "1 calls, 0 errors; retained history unknown",
           "unavailable_reason": "",
           "calls_text": "1",
+          "calls_short": "1",
+          "has_errors": false,
           "errors_text": "0",
           "prompt_processed_text": "50 (n=1)",
           "prompt_usage_text": "n/a (no reported values)",
           "output_tokens_text": "n/a (no reported values)",
           "prefill_tps_text": "n/a (too few samples, n=1)",
           "decode_tps_text": "n/a (too few samples)",
+          "decode_short": "n/a",
           "duration_text": "n/a (too few samples, n=1)",
+          "duration_short": "n/a",
+          "latency_split": null,
           "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
           "stale": false,
           "age_ms": 1000
@@ -182,13 +215,18 @@
           "summary": "1 calls, 0 errors; retained history unknown",
           "unavailable_reason": "",
           "calls_text": "1",
+          "calls_short": "1",
+          "has_errors": false,
           "errors_text": "0",
           "prompt_processed_text": "50 (n=1)",
           "prompt_usage_text": "n/a (no reported values)",
           "output_tokens_text": "n/a (no reported values)",
           "prefill_tps_text": "n/a (too few samples, n=1)",
           "decode_tps_text": "n/a (too few samples)",
+          "decode_short": "n/a",
           "duration_text": "n/a (too few samples, n=1)",
+          "duration_short": "n/a",
+          "latency_split": null,
           "coverage_text": "retained history unknown: retention start unknown (llama-swap may have restarted) (2 retained rows)",
           "stale": false,
           "age_ms": 1000
@@ -220,5 +258,86 @@
       "stats": []
     }
   ],
+  "finding": {
+    "lead": "Finding:",
+    "tone": "warn",
+    "text": "llamacpp: llamacpp telemetry unavailable on models: malformed response"
+  },
+  "timeline": {
+    "span_label": "1h",
+    "ticks": [
+      {
+        "pos": 0,
+        "label": "09:00 (start)"
+      },
+      {
+        "pos": 0.25,
+        "label": "09:15"
+      },
+      {
+        "pos": 0.5,
+        "label": "09:30"
+      },
+      {
+        "pos": 0.75,
+        "label": "09:45"
+      },
+      {
+        "pos": 1,
+        "label": "10:00 (now)"
+      }
+    ],
+    "lanes": [
+      {
+        "id": "llamacpp/alias-name",
+        "provider": "llamacpp",
+        "backend_model": "alias-name",
+        "configured": true,
+        "segments": [
+          {
+            "from": 0,
+            "to": 1,
+            "state": "unknown",
+            "note": "Unknown — not confirmed as a llama-swap model ID"
+          }
+        ]
+      },
+      {
+        "id": "llamacpp/gemma4:31b",
+        "provider": "llamacpp",
+        "backend_model": "gemma4:31b",
+        "configured": true,
+        "segments": [
+          {
+            "from": 0,
+            "to": 0.7666666666666667,
+            "state": "unloaded",
+            "note": "Confirmed unloaded before 09:46"
+          },
+          {
+            "from": 0.7666666666666667,
+            "to": 1,
+            "state": "loaded",
+            "note": "loaded since 09:46"
+          }
+        ]
+      },
+      {
+        "id": "llamacpp/qwen3-embedding:8b",
+        "provider": "llamacpp",
+        "backend_model": "qwen3-embedding:8b",
+        "configured": true,
+        "segments": [
+          {
+            "from": 0,
+            "to": 1,
+            "state": "unloaded",
+            "note": "Confirmed unloaded"
+          }
+        ]
+      }
+    ],
+    "has_error": false
+  },
   "coverage_note": "stats are llama-swap's retained history (all clients); activity is unknown because llama-swap v235 publishes no reliable in-flight snapshot"
 }
