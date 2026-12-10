@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -122,39 +123,80 @@ func injectSpecLeaf(root reflect.Value, leaf specLeaf, bad string) {
 	target.Set(reflect.ValueOf([]string{bad}))
 }
 
-// paramStructTypes extracts every struct type reachable from a parameter
-// type by unwrapping pointers, slices (variadic included), arrays, and maps.
-// Other non-scalar kinds (e.g. func or interface options) fail the test so a
-// new option carrier cannot slip past the guard unclassified (#903).
+// classifyParamStructTypes extracts every named struct type reachable from a
+// parameter type by unwrapping pointers, slices (variadic included), arrays,
+// and maps. Bare top-level strings and scalars (or pure-scalar composites)
+// return nil. Unnamed structs, composite string-bearing parameters without a
+// struct (e.g. *string, []string, ...string, map[string]string), and other
+// non-scalar kinds (e.g. func or interface options) return an error so a new
+// option or string carrier cannot slip past the guard unclassified (#903).
+func classifyParamStructTypes(entry string, typ reflect.Type) ([]reflect.Type, error) {
+	if typ.Kind() == reflect.String || isScalarKind(typ.Kind()) {
+		return nil, nil
+	}
+	var walk func(reflect.Type) (structs []reflect.Type, hasString bool, err error)
+	walk = func(cur reflect.Type) ([]reflect.Type, bool, error) {
+		switch cur.Kind() {
+		case reflect.Struct:
+			if cur.Name() == "" {
+				return nil, false, fmt.Errorf("%s uses an unnamed struct (%s): name and classify it", entry, cur)
+			}
+			return []reflect.Type{cur}, false, nil
+		case reflect.Pointer, reflect.Slice, reflect.Array:
+			return walk(cur.Elem())
+		case reflect.Map:
+			ks, kStr, err := walk(cur.Key())
+			if err != nil {
+				return nil, false, err
+			}
+			vs, vStr, err := walk(cur.Elem())
+			if err != nil {
+				return nil, false, err
+			}
+			return append(ks, vs...), kStr || vStr, nil
+		case reflect.String:
+			return nil, true, nil
+		default:
+			if isScalarKind(cur.Kind()) {
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("%s has unclassified parameter type %s: classify it, and refuse invalid UTF-8 if it can carry a stored string",
+				entry, cur)
+		}
+	}
+	sts, hasString, err := walk(typ)
+	if err != nil {
+		return nil, err
+	}
+	if len(sts) == 0 && hasString {
+		return nil, fmt.Errorf("%s has unclassified string-bearing composite parameter type %s: classify it, and refuse invalid UTF-8 if it can carry a stored string",
+			entry, typ)
+	}
+	return sts, nil
+}
+
+// paramStructTypes is the fatal-on-error wrapper over classifyParamStructTypes
+// used by TestSpecStructsExhaustiveNonUTF8Refused (#903).
 func paramStructTypes(t *testing.T, entry string, typ reflect.Type) []reflect.Type {
 	t.Helper()
-	switch typ.Kind() {
-	case reflect.Struct:
-		return []reflect.Type{typ}
-	case reflect.Pointer, reflect.Slice, reflect.Array:
-		return paramStructTypes(t, entry, typ.Elem())
-	case reflect.Map:
-		return append(paramStructTypes(t, entry, typ.Key()), paramStructTypes(t, entry, typ.Elem())...)
-	case reflect.String:
-		return nil
-	default:
-		if isScalarKind(typ.Kind()) {
-			return nil
-		}
-		t.Fatalf("%s has unclassified parameter type %s: classify it, and refuse invalid UTF-8 if it can carry a stored string",
-			entry, typ)
-		return nil
+	sts, err := classifyParamStructTypes(entry, typ)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return sts
 }
 
 // TestParamStructTypesUnwrapsCompositeParams pins that paramStructTypes
 // unwraps pointer, slice, variadic, array, and map parameters to their
-// underlying struct types so a future refactor cannot silently drop one (#903).
+// underlying struct types and fails closed on unnamed structs, composite
+// string-without-struct carriers, and unclassifiable kinds so a future
+// refactor cannot silently drop one (#903).
 func TestParamStructTypesUnwrapsCompositeParams(t *testing.T) {
 	type sampleOpts struct{ Label string }
 	type keyStruct struct{ ID string }
 	var variadic func(...sampleOpts)
 	var variadicPtr func(...*sampleOpts)
+	var variadicStr func(...string)
 
 	cases := []struct {
 		name string
@@ -172,6 +214,7 @@ func TestParamStructTypesUnwrapsCompositeParams(t *testing.T) {
 		{"map key and value", reflect.TypeOf(map[keyStruct]*sampleOpts(nil)), []string{"keyStruct", "sampleOpts"}},
 		{"string", reflect.TypeOf(""), nil},
 		{"scalar", reflect.TypeOf(0), nil},
+		{"scalar slice", reflect.TypeOf([]int(nil)), nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -182,6 +225,38 @@ func TestParamStructTypesUnwrapsCompositeParams(t *testing.T) {
 			}
 			if !slices.Equal(got, c.want) {
 				t.Fatalf("paramStructTypes(%s) = %v, want %v", c.typ, got, c.want)
+			}
+		})
+	}
+
+	refused := []struct {
+		name    string
+		typ     reflect.Type
+		wantErr string
+	}{
+		{"func option", reflect.TypeOf(func() {}), "unclassified parameter type"},
+		{"interface option", reflect.TypeOf((*any)(nil)).Elem(), "unclassified parameter type"},
+		{"slice of interface", reflect.TypeOf([]any(nil)), "unclassified parameter type"},
+		{"chan", reflect.TypeOf((chan int)(nil)), "unclassified parameter type"},
+		{"unnamed struct", reflect.TypeOf(struct{ Label string }{}), "unnamed struct"},
+		{"ptr to unnamed struct", reflect.TypeOf((*struct{ Label string })(nil)), "unnamed struct"},
+		{"map of unnamed struct", reflect.TypeOf(map[string]struct{ Label string }(nil)), "unnamed struct"},
+		{"ptr to string", reflect.TypeOf((*string)(nil)), "string-bearing composite"},
+		{"slice of string", reflect.TypeOf([]string(nil)), "string-bearing composite"},
+		{"variadic string", reflect.TypeOf(variadicStr).In(0), "string-bearing composite"},
+		{"array of string", reflect.TypeOf([2]string{}), "string-bearing composite"},
+		{"map string to string", reflect.TypeOf(map[string]string(nil)), "string-bearing composite"},
+		{"map string to int", reflect.TypeOf(map[string]int(nil)), "string-bearing composite"},
+		{"map int to string", reflect.TypeOf(map[int]string(nil)), "string-bearing composite"},
+	}
+	for _, c := range refused {
+		t.Run("refuse/"+c.name, func(t *testing.T) {
+			sts, err := classifyParamStructTypes("Sample", c.typ)
+			if err == nil {
+				t.Fatalf("classifyParamStructTypes(%s) = %v, want error containing %q", c.typ, sts, c.wantErr)
+			}
+			if !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err, c.wantErr)
 			}
 		})
 	}
@@ -260,12 +335,8 @@ func TestSpecStructsExhaustiveNonUTF8Refused(t *testing.T) {
 	derived := map[string]bool{}
 	addDerived := func(entry string, fn reflect.Type, start int) {
 		for i := start; i < fn.NumIn(); i++ {
-			for _, st := range paramStructTypes(t, entry, fn.In(i)) {
-				name := st.Name()
-				if name == "" {
-					t.Fatalf("%s parameter %d uses an unnamed struct (%s): name and classify it", entry, i, st)
-				}
-				derived[entry+"."+name] = true
+			for _, st := range paramStructTypes(t, fmt.Sprintf("%s parameter %d", entry, i), fn.In(i)) {
+				derived[entry+"."+st.Name()] = true
 			}
 		}
 	}
@@ -336,10 +407,14 @@ func maps2Keys(m map[string]bool) []string {
 }
 
 // TestDocumentSettersAcceptValidNonASCII pins the acceptance half of #894:
-// every Document setter and NewDocument free-form field accepts valid
+// every Document setter with a free-form string (SetRoleOverrides only accepts
+// closed vocabularies) and every NewDocument free-form field accepts valid
 // non-ASCII UTF-8 (accented Latin, 4-byte runes, genuine U+FFFD, and
 // absolute URLs carrying them in the path) and preserves the exact bytes
 // across canonicalBytes save and ParseDocument reload (#904).
+//
+// Fixture coupling: validBaseConfigMap() seeds provider "p" and role "agent";
+// nonUTF8BootstrapSpec() seeds provider "p", role "r", and think_tags "<t>"/"</t>".
 func TestDocumentSettersAcceptValidNonASCII(t *testing.T) {
 	noEnv := DocumentOptions{LookupEnv: func(string) (string, bool) { return "", false }}
 	base, err := json.Marshal(validBaseConfigMap())
@@ -636,8 +711,8 @@ func TestDocumentSettersAcceptValidNonASCII(t *testing.T) {
 }
 
 // FuzzDocumentSettersUTF8Dichotomy pins the property #894 promises for
-// every free-form string a setter or NewDocument accepts: either the call
-// refuses it, and then an invalid-UTF-8 value is refused as such without
+// every free-form string a Document setter or NewDocument accepts: either the
+// call refuses it, and then an invalid-UTF-8 value is refused as such without
 // echoing it, or it is accepted and survives a save and reload byte for
 // byte. There is no third outcome where a value is saved rewritten. Where
 // the remaining validation rules are simple to state, valid UTF-8 inputs
@@ -675,48 +750,198 @@ func FuzzDocumentSettersUTF8Dichotomy(f *testing.F) {
 			}
 		}
 		url := "http://localhost:1/" + in
+		openTag := "<" + in + ">"
+		closeTag := "</" + in + ">"
+		roleFacts := ModelFacts{Key: provider.ModelKey{Provider: "p", Model: "m9"}, Type: "dense"}
+		roleOpts := SetRoleModelOpts{ConfirmUnknown: true}
+		// Fixture coupling: validBaseConfigMap() seeds provider "p" and role
+		// "agent" (so AddProvider refuses duplicate "p" and AddRoleModel /
+		// ForkRoleModel refuse duplicate "agent"); nonUTF8BootstrapSpec()
+		// seeds provider "p", role "r", and think_tags "<t>"/"</t>".
+		// base_url probes use mustAccept: false because url.ParseRequestURI
+		// plus scheme/host validity is not simple to restate here; valid
+		// non-ASCII URLs are pinned in TestDocumentSettersAcceptValidNonASCII.
 		probes := []struct {
 			label, candidate string
-			mustAccept       bool // when candidate is valid UTF-8, no other rule may refuse it
+			mustAccept       bool   // when candidate is valid UTF-8, no other rule may refuse it
+			refusalSubject   string // non-empty when invalid-UTF-8 refusal carries SubjectRole
 			run              func() (*Document, error)
 			kept             func(*Config, string) bool
 		}{
-			{"AddProvider name", in, in != "" && !strings.Contains(in, "/") && in != "p", edit(func(d *Document) error {
+			{"AddProvider name", in, in != "" && !strings.Contains(in, "/") && in != "p", "", edit(func(d *Document) error {
 				return d.AddProvider(in, ProviderSpec{BaseURL: "http://localhost:2"})
 			}), func(c *Config, v string) bool { _, ok := c.Providers[v]; return ok }},
-			{"AddProvider base_url", in, false, edit(func(d *Document) error {
+			{"AddProvider base_url", in, false /* URL grammar; pinned in unit test */, "", edit(func(d *Document) error {
 				return d.AddProvider("q", ProviderSpec{BaseURL: in})
 			}), func(c *Config, v string) bool { return c.Providers["q"].BaseURL == v }},
-			{"AddProvider base_url path", url, false, edit(func(d *Document) error {
+			{"AddProvider base_url path", url, false /* URL grammar; pinned in unit test */, "", edit(func(d *Document) error {
 				return d.AddProvider("q", ProviderSpec{BaseURL: url})
 			}), func(c *Config, v string) bool { return c.Providers["q"].BaseURL == v }},
-			{"UpdateProvider base_url", in, false, edit(func(d *Document) error {
+			{"UpdateProvider base_url", in, false /* URL grammar; pinned in unit test */, "", edit(func(d *Document) error {
 				return d.UpdateProvider("p", ProviderSpec{BaseURL: in})
 			}), func(c *Config, v string) bool { return c.Providers["p"].BaseURL == v }},
-			{"UpdateProvider base_url path", url, false, edit(func(d *Document) error {
+			{"UpdateProvider base_url path", url, false /* URL grammar; pinned in unit test */, "", edit(func(d *Document) error {
 				return d.UpdateProvider("p", ProviderSpec{BaseURL: url})
 			}), func(c *Config, v string) bool { return c.Providers["p"].BaseURL == v }},
-			{"SetProviderAPIKey", in, in != "" && !strings.Contains(in, "${"), edit(func(d *Document) error { return d.SetProviderAPIKey("p", in) }),
+			{"SetProviderAPIKey", in, in != "" && !strings.Contains(in, "${"), "", edit(func(d *Document) error { return d.SetProviderAPIKey("p", in) }),
 				func(c *Config, v string) bool { return c.Providers["p"].APIKey == v }},
-			{"BindUseCase", in, in != "", edit(func(d *Document) error { return d.BindUseCase(in, "agent") }),
+			{"BindUseCase", in, in != "", "", edit(func(d *Document) error { return d.BindUseCase(in, "agent") }),
 				func(c *Config, v string) bool { return c.Defaults[v] == "agent" }},
-			{"NewDocument provider name", in, in != "" && !strings.Contains(in, "/"), spec(func(s *BootstrapSpec) { s.ProviderName = in }),
+			{"AddRoleModel role", in, in != "" && in != "agent", "", edit(func(d *Document) error {
+				return d.AddRoleModel(in, roleFacts, roleOpts)
+			}), func(c *Config, v string) bool { _, ok := c.Models[v]; return ok }},
+			{"AddRoleModel provider", in, in != "" && !strings.Contains(in, "/"), "", edit(func(d *Document) error {
+				if utf8.ValidString(in) && in != "" && !strings.Contains(in, "/") && in != "p" {
+					if err := d.AddProvider(in, ProviderSpec{BaseURL: "http://localhost:2"}); err != nil {
+						return err
+					}
+				}
+				return d.AddRoleModel("x", ModelFacts{Key: provider.ModelKey{Provider: in, Model: "m9"}, Type: "dense"}, roleOpts)
+			}), func(c *Config, v string) bool { return c.Models["x"].Provider == v }},
+			{"AddRoleModel model name", in, in != "", "", edit(func(d *Document) error {
+				return d.AddRoleModel("x", ModelFacts{Key: provider.ModelKey{Provider: "p", Model: in}, Type: "dense"}, roleOpts)
+			}), func(c *Config, v string) bool { return c.Models["x"].Name == v }},
+			{"AddRoleModel parameters", in, true, "", edit(func(d *Document) error {
+				f := roleFacts
+				f.Parameters = in
+				return d.AddRoleModel("x", f, roleOpts)
+			}), func(c *Config, v string) bool { return c.Models["x"].Parameters == v }},
+			{"AddRoleModel description", in, true, "x", edit(func(d *Document) error {
+				desc := in
+				o := roleOpts
+				o.Description = &desc
+				return d.AddRoleModel("x", roleFacts, o)
+			}), func(c *Config, v string) bool { return c.Models["x"].Description == v }},
+			{"AddRoleModel fallback", in, in != "" && in != "x", "x", edit(func(d *Document) error {
+				if utf8.ValidString(in) && in != "" && in != "agent" && in != "x" {
+					if err := d.AddRoleModel(in, ModelFacts{Key: provider.ModelKey{Provider: "p", Model: "m8"}, Type: "dense"}, roleOpts); err != nil {
+						return err
+					}
+				}
+				fbs := []string{in}
+				o := roleOpts
+				o.Fallbacks = &fbs
+				return d.AddRoleModel("x", roleFacts, o)
+			}), func(c *Config, v string) bool { return slices.Equal(c.Models["x"].Fallbacks, []string{v}) }},
+			{"AddRoleModel think_tags open", openTag, openTag != "</t>", "x", edit(func(d *Document) error {
+				o := roleOpts
+				o.ThinkTags = &ThinkTagsConfig{Open: openTag, Close: "</t>"}
+				return d.AddRoleModel("x", roleFacts, o)
+			}), func(c *Config, v string) bool {
+				return c.Models["x"].ThinkTags != nil && c.Models["x"].ThinkTags.Open == v
+			}},
+			{"AddRoleModel think_tags close", closeTag, true, "x", edit(func(d *Document) error {
+				o := roleOpts
+				o.ThinkTags = &ThinkTagsConfig{Open: "<t>", Close: closeTag}
+				return d.AddRoleModel("x", roleFacts, o)
+			}), func(c *Config, v string) bool {
+				return c.Models["x"].ThinkTags != nil && c.Models["x"].ThinkTags.Close == v
+			}},
+			{"SetRoleModel model name", in, in != "", "", edit(func(d *Document) error {
+				_, err := d.SetRoleModel("agent", ModelFacts{Key: provider.ModelKey{Provider: "p", Model: in}, Type: "dense"}, roleOpts)
+				return err
+			}), func(c *Config, v string) bool { return c.Models["agent"].Name == v }},
+			{"SetRoleModel parameters", in, true, "", edit(func(d *Document) error {
+				f := roleFacts
+				f.Parameters = in
+				_, err := d.SetRoleModel("agent", f, roleOpts)
+				return err
+			}), func(c *Config, v string) bool { return c.Models["agent"].Parameters == v }},
+			{"SetRoleModel description", in, true, "agent", edit(func(d *Document) error {
+				desc := in
+				o := roleOpts
+				o.Description = &desc
+				_, err := d.SetRoleModel("agent", roleFacts, o)
+				return err
+			}), func(c *Config, v string) bool { return c.Models["agent"].Description == v }},
+			{"SetRoleModel fallback", in, in != "" && in != "agent", "agent", edit(func(d *Document) error {
+				if utf8.ValidString(in) && in != "" && in != "agent" {
+					if err := d.AddRoleModel(in, ModelFacts{Key: provider.ModelKey{Provider: "p", Model: "m8"}, Type: "dense"}, roleOpts); err != nil {
+						return err
+					}
+				}
+				fbs := []string{in}
+				o := roleOpts
+				o.Fallbacks = &fbs
+				_, err := d.SetRoleModel("agent", roleFacts, o)
+				return err
+			}), func(c *Config, v string) bool { return slices.Equal(c.Models["agent"].Fallbacks, []string{v}) }},
+			{"SetRoleModel think_tags open", openTag, openTag != "</t>", "agent", edit(func(d *Document) error {
+				o := roleOpts
+				o.ThinkTags = &ThinkTagsConfig{Open: openTag, Close: "</t>"}
+				_, err := d.SetRoleModel("agent", roleFacts, o)
+				return err
+			}), func(c *Config, v string) bool {
+				return c.Models["agent"].ThinkTags != nil && c.Models["agent"].ThinkTags.Open == v
+			}},
+			{"SetRoleModel think_tags close", closeTag, true, "agent", edit(func(d *Document) error {
+				o := roleOpts
+				o.ThinkTags = &ThinkTagsConfig{Open: "<t>", Close: closeTag}
+				_, err := d.SetRoleModel("agent", roleFacts, o)
+				return err
+			}), func(c *Config, v string) bool {
+				return c.Models["agent"].ThinkTags != nil && c.Models["agent"].ThinkTags.Close == v
+			}},
+			{"ForkRoleModel role", in, in != "" && in != "agent", "", edit(func(d *Document) error {
+				return d.ForkRoleModel("agent", in, roleFacts, ForkRoleModelOpts{SetRoleModelOpts: roleOpts})
+			}), func(c *Config, v string) bool { _, ok := c.Models[v]; return ok }},
+			{"ForkRoleModel model name", in, in != "", "", edit(func(d *Document) error {
+				return d.ForkRoleModel("agent", "agent-x", ModelFacts{Key: provider.ModelKey{Provider: "p", Model: in}, Type: "dense"},
+					ForkRoleModelOpts{SetRoleModelOpts: roleOpts})
+			}), func(c *Config, v string) bool { return c.Models["agent-x"].Name == v }},
+			{"ForkRoleModel parameters", in, true, "", edit(func(d *Document) error {
+				f := roleFacts
+				f.Parameters = in
+				return d.ForkRoleModel("agent", "agent-x", f, ForkRoleModelOpts{SetRoleModelOpts: roleOpts})
+			}), func(c *Config, v string) bool { return c.Models["agent-x"].Parameters == v }},
+			{"ForkRoleModel description", in, true, "agent-x", edit(func(d *Document) error {
+				desc := in
+				o := roleOpts
+				o.Description = &desc
+				return d.ForkRoleModel("agent", "agent-x", roleFacts, ForkRoleModelOpts{SetRoleModelOpts: o})
+			}), func(c *Config, v string) bool { return c.Models["agent-x"].Description == v }},
+			{"ForkRoleModel fallback", in, in != "" && in != "agent-x", "agent-x", edit(func(d *Document) error {
+				if utf8.ValidString(in) && in != "" && in != "agent" && in != "agent-x" {
+					if err := d.AddRoleModel(in, ModelFacts{Key: provider.ModelKey{Provider: "p", Model: "m8"}, Type: "dense"}, roleOpts); err != nil {
+						return err
+					}
+				}
+				fbs := []string{in}
+				o := roleOpts
+				o.Fallbacks = &fbs
+				return d.ForkRoleModel("agent", "agent-x", roleFacts, ForkRoleModelOpts{SetRoleModelOpts: o})
+			}), func(c *Config, v string) bool { return slices.Equal(c.Models["agent-x"].Fallbacks, []string{v}) }},
+			{"ForkRoleModel think_tags open", openTag, openTag != "</t>", "agent-x", edit(func(d *Document) error {
+				o := roleOpts
+				o.ThinkTags = &ThinkTagsConfig{Open: openTag, Close: "</t>"}
+				return d.ForkRoleModel("agent", "agent-x", roleFacts, ForkRoleModelOpts{SetRoleModelOpts: o})
+			}), func(c *Config, v string) bool {
+				return c.Models["agent-x"].ThinkTags != nil && c.Models["agent-x"].ThinkTags.Open == v
+			}},
+			{"ForkRoleModel think_tags close", closeTag, true, "agent-x", edit(func(d *Document) error {
+				o := roleOpts
+				o.ThinkTags = &ThinkTagsConfig{Open: "<t>", Close: closeTag}
+				return d.ForkRoleModel("agent", "agent-x", roleFacts, ForkRoleModelOpts{SetRoleModelOpts: o})
+			}), func(c *Config, v string) bool {
+				return c.Models["agent-x"].ThinkTags != nil && c.Models["agent-x"].ThinkTags.Close == v
+			}},
+			{"NewDocument provider name", in, in != "" && !strings.Contains(in, "/"), "", spec(func(s *BootstrapSpec) { s.ProviderName = in }),
 				func(c *Config, v string) bool { _, ok := c.Providers[v]; return ok }},
-			{"NewDocument base_url", in, false, spec(func(s *BootstrapSpec) { s.Provider.BaseURL = in }),
+			{"NewDocument base_url", in, false /* URL grammar; pinned in unit test */, "", spec(func(s *BootstrapSpec) { s.Provider.BaseURL = in }),
 				func(c *Config, v string) bool { return c.Providers["p"].BaseURL == v }},
-			{"NewDocument base_url path", url, false, spec(func(s *BootstrapSpec) { s.Provider.BaseURL = url }),
+			{"NewDocument base_url path", url, false /* URL grammar; pinned in unit test */, "", spec(func(s *BootstrapSpec) { s.Provider.BaseURL = url }),
 				func(c *Config, v string) bool { return c.Providers["p"].BaseURL == v }},
-			{"NewDocument role", in, in != "", spec(func(s *BootstrapSpec) { s.Role = in }),
+			{"NewDocument role", in, in != "", "", spec(func(s *BootstrapSpec) { s.Role = in }),
 				func(c *Config, v string) bool { _, ok := c.Models[v]; return ok && c.Defaults["agent"] == v }},
-			{"NewDocument model name", in, in != "", spec(func(s *BootstrapSpec) { s.Model.Name = in }),
+			{"NewDocument model name", in, in != "", "", spec(func(s *BootstrapSpec) { s.Model.Name = in }),
 				func(c *Config, v string) bool { return c.Models["r"].Name == v }},
-			{"NewDocument description", in, true, spec(func(s *BootstrapSpec) { s.Model.Description = in }),
+			{"NewDocument description", in, true, "", spec(func(s *BootstrapSpec) { s.Model.Description = in }),
 				func(c *Config, v string) bool { return c.Models["r"].Description == v }},
-			{"NewDocument parameters", in, true, spec(func(s *BootstrapSpec) { s.Model.Parameters = in }),
+			{"NewDocument parameters", in, true, "", spec(func(s *BootstrapSpec) { s.Model.Parameters = in }),
 				func(c *Config, v string) bool { return c.Models["r"].Parameters == v }},
-			{"NewDocument think_tags open", "<" + in + ">", "<"+in+">" != "</t>", spec(func(s *BootstrapSpec) { s.Model.ThinkTags.Open = "<" + in + ">" }),
+			{"NewDocument think_tags open", openTag, openTag != "</t>", "", spec(func(s *BootstrapSpec) { s.Model.ThinkTags.Open = openTag }),
 				func(c *Config, v string) bool { return c.Models["r"].ThinkTags.Open == v }},
-			{"NewDocument think_tags close", "</" + in + ">", true, spec(func(s *BootstrapSpec) { s.Model.ThinkTags.Close = "</" + in + ">" }),
+			{"NewDocument think_tags close", closeTag, true, "", spec(func(s *BootstrapSpec) { s.Model.ThinkTags.Close = closeTag }),
 				func(c *Config, v string) bool { return c.Models["r"].ThinkTags.Close == v }},
 		}
 		for _, p := range probes {
@@ -725,8 +950,12 @@ func FuzzDocumentSettersUTF8Dichotomy(f *testing.F) {
 				if err == nil {
 					t.Fatalf("%s: accepted %q, which is not valid UTF-8", p.label, p.candidate)
 				}
-				if dg, ok := DiagnosticOf(err); !ok || dg.SubjectKind != SubjectNone || dg.Subject != "" {
-					t.Fatalf("%s: refusal diagnostic %+v, want no subject", p.label, dg)
+				wantKind := SubjectNone
+				if p.refusalSubject != "" {
+					wantKind = SubjectRole
+				}
+				if dg, ok := DiagnosticOf(err); !ok || dg.SubjectKind != wantKind || dg.Subject != p.refusalSubject {
+					t.Fatalf("%s: refusal diagnostic %+v, want {%v %q}", p.label, dg, wantKind, p.refusalSubject)
 				}
 				if !strings.Contains(err.Error(), "not valid UTF-8") {
 					t.Fatalf("%s: error = %q, want it to say the value is not valid UTF-8", p.label, err)
