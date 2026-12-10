@@ -139,9 +139,10 @@ func dataPathField(p string) string { return screenedField(p) }
 // name another file. The last element prints only when both screens leave
 // it untouched: the whole path's, since a redaction can run across a
 // separator and the element alone would lose the key that marked it (#917
-// NB1), and the element's own, since a scan of the whole path can step past
-// a label the element carries (a rejected "Bearer" body that runs over a
-// separator). Otherwise, or when even that is too long, it prints as a fixed
+// NB1), and the element's own, a second check kept from when a scan of the
+// whole path could step past a label the element carries (a rejected
+// "Bearer" body that runs over a separator; the scanner examines that label
+// since #934). Otherwise, or when even that is too long, it prints as a fixed
 // description. filepath.Base takes the last element of both, so a trailing
 // separator does not hide it.
 func dataPathFact(p string) string {
