@@ -119,12 +119,12 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 		if state.RawJSON != nil {
 			if jsonOutput {
 				if _, writeErr := out.Write(state.RawJSON); writeErr != nil {
-					return fmt.Errorf("write Agentflow status: %w", writeErr)
+					return newIndexRefusal([]string{withErrno("golem could not write the AgentFlow status", writeErr)}, "write Agentflow status: %w", writeErr)
 				}
 				return statusExit(3)
 			}
 			disposition := recoveryDisposition{action: failClosed, exitCode: 3, description: "blocked by malformed Agentflow projection",
-				blockErr: statusRefusal("agentflow's next-action projection is malformed")}
+				blockErr: golemText("agentflow's next-action projection is malformed")}
 			renderAgentflowStatus(out, state, nil, disposition, true)
 			return statusExit(3)
 		}
@@ -180,7 +180,7 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 	}
 	if jsonOutput {
 		if _, err := out.Write(state.RawJSON); err != nil {
-			return fmt.Errorf("write Agentflow status: %w", err)
+			return newIndexRefusal([]string{withErrno("golem could not write the AgentFlow status", err)}, "write Agentflow status: %w", err)
 		}
 		return statusExit(disposition.exitCode)
 	}
@@ -192,12 +192,6 @@ func runAgentflowStatusWithRunner(ctx context.Context, out io.Writer, root strin
 // the report shows the check's own facts (#917 F49).
 func recoveryCheckRefused(err error) recoveryDisposition {
 	return recoveryDisposition{action: failClosed, exitCode: 3, description: "blocked by a recovery check", blockErr: err}
-}
-
-// statusRefusal is a recovery check's refusal whose text is golem's own
-// sentence: Error() and the human fact are the same words.
-func statusRefusal(sentence string) error {
-	return newIndexRefusal([]string{sentence}, "%s", sentence)
 }
 
 // verifiedAgentflowProofSummary returns the proof summary, refusing one with
@@ -238,41 +232,41 @@ func statusExit(code int) error {
 func validateRecoveryProjection(state agentflow.NextActionState) error {
 	projection := state.Resumability
 	if projection == nil {
-		return statusRefusal("agentflow resumability projection is missing")
+		return golemText("agentflow resumability projection is missing")
 	}
 	if projection.Contract == nil {
-		return statusRefusal("agentflow resumability contract is missing")
+		return golemText("agentflow resumability contract is missing")
 	}
 	if !projection.Contract.Locked {
-		return statusRefusal("agentflow resumability contract is not locked")
+		return golemText("agentflow resumability contract is not locked")
 	}
 	if projection.Contract.PlanSHA256 == "" || projection.Contract.ExecutionContractSHA256 == "" {
-		return statusRefusal("agentflow resumability contract digests are incomplete")
+		return golemText("agentflow resumability contract digests are incomplete")
 	}
 	if projection.AgentID != "golem" {
 		return newIndexRefusal([]string{"agentflow resumability agent is not golem"}, "agentflow resumability agent is %q, want %q", projection.AgentID, "golem")
 	}
 	if !projection.HasAttemptField() {
-		return statusRefusal("agentflow resumability attempt is missing")
+		return golemText("agentflow resumability attempt is missing")
 	}
 	if !projection.HasLeaseField() || projection.Lease == nil {
-		return statusRefusal("agentflow resumability lease is missing")
+		return golemText("agentflow resumability lease is missing")
 	}
 	if !projection.HasGatesField() {
-		return statusRefusal("agentflow resumability gates are missing")
+		return golemText("agentflow resumability gates are missing")
 	}
 	if !projection.HasRecoveryActionsField() {
-		return statusRefusal("agentflow resumability recovery actions are missing")
+		return golemText("agentflow resumability recovery actions are missing")
 	}
 	if !projection.HasDiagnosticsField() {
-		return statusRefusal("agentflow resumability diagnostics are missing")
+		return golemText("agentflow resumability diagnostics are missing")
 	}
 	if len(projection.Diagnostics) != 0 {
-		return statusRefusal("agentflow resumability reports diagnostics")
+		return golemText("agentflow resumability reports diagnostics")
 	}
 	if projection.Step != nil {
 		if strings.TrimSpace(projection.Step.ID) == "" || strings.TrimSpace(projection.Step.State) == "" || projection.Step.Completed == nil {
-			return statusRefusal("agentflow resumability step is incomplete")
+			return golemText("agentflow resumability step is incomplete")
 		}
 		if state.StepID != nil && *state.StepID != projection.Step.ID {
 			return newIndexRefusal([]string{"agentflow next-action step does not match the resumability step"},
@@ -282,13 +276,13 @@ func validateRecoveryProjection(state agentflow.NextActionState) error {
 
 	lease := projection.Lease
 	if lease.Policy == nil || (*lease.Policy != "advisory" && *lease.Policy != "enforce") {
-		return statusRefusal("agentflow resumability lease policy is missing or unknown")
+		return golemText("agentflow resumability lease policy is missing or unknown")
 	}
 	if lease.TTLMinutes == nil || *lease.TTLMinutes <= 0 || lease.GraceSeconds == nil || *lease.GraceSeconds < 0 {
-		return statusRefusal("agentflow resumability lease settings are missing or invalid")
+		return golemText("agentflow resumability lease settings are missing or invalid")
 	}
 	if lease.Exclusive != (*lease.Policy == "enforce") {
-		return statusRefusal("agentflow resumability lease exclusivity is inconsistent")
+		return golemText("agentflow resumability lease exclusivity is inconsistent")
 	}
 
 	attempt := projection.Attempt
@@ -298,7 +292,7 @@ func validateRecoveryProjection(state agentflow.NextActionState) error {
 			return newIndexRefusal([]string{"agentflow state " + state.State + " requires an open attempt"}, "agentflow state %q requires an open attempt", state.State)
 		case "step_unclaimed":
 			if projection.Step == nil || *projection.Step.Completed || !isEligibleUnclaimedStepState(projection.Step.State) {
-				return statusRefusal("agentflow step_unclaimed projection has ineligible step state")
+				return golemText("agentflow step_unclaimed projection has ineligible step state")
 			}
 			if err := validateAutomaticRecoveryAction(state, "claim"); err != nil {
 				return err
@@ -307,7 +301,7 @@ func validateRecoveryProjection(state agentflow.NextActionState) error {
 			// AgentFlow 1.1 (agentflow#70): a completed step needs a
 			// replacement attempt, which only amend-step opens.
 			if projection.Step == nil || !*projection.Step.Completed {
-				return statusRefusal("agentflow step_amendment_needed projection has no completed step")
+				return golemText("agentflow step_amendment_needed projection has no completed step")
 			}
 			if err := validateAutomaticRecoveryAction(state, "amend"); err != nil {
 				return err
@@ -323,12 +317,12 @@ func validateRecoveryProjection(state agentflow.NextActionState) error {
 			// terminal gates, which enforce their own policy.
 		}
 		if lease.State != "not_applicable" || lease.ExpiresAt != nil {
-			return statusRefusal("agentflow resumability lease is inconsistent without an attempt")
+			return golemText("agentflow resumability lease is inconsistent without an attempt")
 		}
 		return nil
 	}
 	if projection.Step == nil {
-		return statusRefusal("agentflow resumability attempt has no step")
+		return golemText("agentflow resumability attempt has no step")
 	}
 	switch state.State {
 	case "validation_missing", "step_unverified", "step_uncompleted", "attempt_timed_out":
@@ -338,7 +332,7 @@ func validateRecoveryProjection(state agentflow.NextActionState) error {
 			"agentflow state %q unexpectedly projects an open attempt", state.State)
 	}
 	if strings.TrimSpace(attempt.ID) == "" || strings.TrimSpace(attempt.State) == "" {
-		return statusRefusal("agentflow resumability attempt identity is incomplete")
+		return golemText("agentflow resumability attempt identity is incomplete")
 	}
 	if projection.Step.State != attempt.State {
 		return newIndexRefusal([]string{"agentflow resumability step state does not match the attempt state"},
@@ -370,11 +364,11 @@ func validateRecoveryProjection(state agentflow.NextActionState) error {
 	switch lease.State {
 	case "live":
 		if lease.ExpiresAt == nil || strings.TrimSpace(*lease.ExpiresAt) == "" {
-			return statusRefusal("agentflow live lease has no deadline")
+			return golemText("agentflow live lease has no deadline")
 		}
 	case "no_deadline":
 		if lease.ExpiresAt != nil {
-			return statusRefusal("agentflow no-deadline lease has a deadline")
+			return golemText("agentflow no-deadline lease has a deadline")
 		}
 	case "expired":
 		// AgentFlow lets a timed-out advisory attempt be blocked whatever its
@@ -417,7 +411,7 @@ func refuseCompletedStepAttempt(root string, state agentflow.NextActionState) er
 	if settleable && !hasFailedCommandGate(state) {
 		return nil
 	}
-	return statusRefusal("agentflow resumability open attempt belongs to a completed step")
+	return golemText("agentflow resumability open attempt belongs to a completed step")
 }
 
 // refuseReviewAmendmentReplacement refuses to replace an attempt of a step
@@ -553,7 +547,7 @@ func validateResumeProjection(root string, planJSON []byte, state agentflow.Next
 
 func projectedCommandGates(plan *agentflow.Plan, state agentflow.NextActionState) ([]agentflow.CommandGate, []agentflow.ResumabilityGate, error) {
 	if state.Resumability == nil || state.Resumability.Step == nil {
-		return nil, nil, statusRefusal("agentflow command-gate recovery requires a projected step")
+		return nil, nil, golemText("agentflow command-gate recovery requires a projected step")
 	}
 	step, ok := findStep(plan, state.Resumability.Step.ID)
 	if !ok {
@@ -651,13 +645,13 @@ func validateRecoveryMutationSafety(state agentflow.NextActionState) error {
 	}
 	switch state.State {
 	case "step_unclaimed":
-		return statusRefusal("agentflow resume blocks step_unclaimed under an enforced lease because claiming would enter non-atomic gate recovery")
+		return golemText("agentflow resume blocks step_unclaimed under an enforced lease because claiming would enter non-atomic gate recovery")
 	case "step_amendment_needed":
-		return statusRefusal("agentflow resume blocks step_amendment_needed under an enforced lease because amending would enter non-atomic gate recovery")
+		return golemText("agentflow resume blocks step_amendment_needed under an enforced lease because amending would enter non-atomic gate recovery")
 	case "attempt_timed_out":
 		// Blocking leaves step_unclaimed or step_amendment_needed, which an
 		// enforced lease refuses above, so refuse before the block.
-		return statusRefusal("agentflow resume blocks attempt_timed_out under an enforced lease because blocking the attempt would leave a step to claim or amend, which an enforced lease refuses")
+		return golemText("agentflow resume blocks attempt_timed_out under an enforced lease because blocking the attempt would leave a step to claim or amend, which an enforced lease refuses")
 	}
 	if projection.Lease.State == "live" && projection.Lease.ExpiresAt != nil {
 		switch state.State {
@@ -669,7 +663,7 @@ func validateRecoveryMutationSafety(state agentflow.NextActionState) error {
 	// #652 A6: blocking a failed-gate attempt leaves step_unclaimed, which the
 	// first check refuses under any enforce policy, so refuse before the block.
 	if hasFailedCommandGate(state) {
-		return statusRefusal("agentflow resume blocks validation_missing with a failed command gate under an enforced lease because blocking the attempt would leave step_unclaimed, which an enforced lease refuses")
+		return golemText("agentflow resume blocks validation_missing with a failed command gate under an enforced lease because blocking the attempt would leave step_unclaimed, which an enforced lease refuses")
 	}
 	return nil
 }

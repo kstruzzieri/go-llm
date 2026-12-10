@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -40,13 +39,13 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		return fmt.Errorf("golem ops: %w", err)
+		return withLead("golem ops: ", err)
 	}
 	if fs.NArg() > 0 {
-		return errors.New("golem ops: unexpected argument (run with -help for usage)")
+		return golemText("golem ops: unexpected argument (run with -help for usage)")
 	}
 	if jsonOut && watch {
-		return errors.New("golem ops: -json cannot be combined with -watch")
+		return golemText("golem ops: -json cannot be combined with -watch")
 	}
 	if watch {
 		if err := opsWatchUnsupported(opsGOOS); err != nil {
@@ -54,7 +53,7 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 		}
 		fd, ok := terminalFd(out)
 		if !ok {
-			return errors.New("golem ops: -watch needs a terminal on stdout")
+			return golemText("golem ops: -watch needs a terminal on stdout")
 		}
 		src, err := newOpsSource(configPath, opsInterval)
 		if err != nil {
@@ -89,16 +88,18 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 
 // opsLoadError reports a configuration failure by its bounded diagnostic
 // only: config errors can quote a raw base_url (url.ParseRequestURI), and
-// golem ops never echoes configuration text.
+// golem ops never echoes configuration text. Its text is golem's words.
 func opsLoadError(prefix string, err error) error {
 	if d, ok := config.DiagnosticOf(err); ok {
-		return fmt.Errorf("%s: models.json not loaded: %s", prefix, configDiagnosticText(d))
+		facts := configDiagnosticFacts(d)
+		facts[0] = prefix + ": models.json not loaded: " + facts[0]
+		return newIndexRefusal(facts, "%s", prefix+": models.json not loaded: "+configDiagnosticText(d))
 	}
-	return fmt.Errorf("%s: models.json not loaded", prefix)
+	return golemText(prefix + ": models.json not loaded")
 }
 
-// configDiagnosticText is a config diagnostic's bounded words: its code, its
-// subject, and golem's remedy for a refused key reference.
+// configDiagnosticText is a config diagnostic's bounded words for Error():
+// its code, its subject, and golem's remedy for a refused key reference.
 func configDiagnosticText(d config.Diagnostic) string {
 	msg := string(d.Code)
 	if d.Subject != "" { // already control-free and bounded by config
@@ -108,6 +109,27 @@ func configDiagnosticText(d config.Diagnostic) string {
 		msg += "; " + keyRefusalRemedy
 	}
 	return msg
+}
+
+// configDiagnosticFacts is a config diagnostic's one human projection (#917
+// I5): its code and its subject through the console cleaner, then golem's
+// remedy for a refused key reference. config bounds the subject and drops
+// controls, but lets line separators and mark floods through. A discovery
+// refusal names no file: config's only one is a GO_LLM_CONFIG that is set but
+// empty (config.discoverConfigPath), so golem names the variable and the
+// repair.
+func configDiagnosticFacts(d config.Diagnostic) []string {
+	if d.Code == config.CodeConfigDiscoveryInvalid {
+		return []string{"GO_LLM_CONFIG is set but empty", "unset it, or set it to a models.json path"}
+	}
+	fact := string(d.Code)
+	if d.Subject != "" {
+		fact += " " + cappedField(d.Subject)
+	}
+	if d.Code == config.CodeKeyReferenceRefused {
+		return []string{fact, keyRefusalRemedy}
+	}
+	return []string{fact}
 }
 
 // terminalFd returns w's descriptor when w is a terminal.

@@ -81,7 +81,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		return fmt.Errorf("golem models: %w", err)
+		return withLead("golem models: ", err)
 	}
 	fs.Visit(func(fl *flag.Flag) {
 		if fl.Name == "base-url" {
@@ -89,7 +89,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		}
 	})
 	if jsonOut && (probeAll || reprobe) {
-		return fmt.Errorf("golem models: -json cannot be combined with -probe-all or -reprobe")
+		return golemText("golem models: -json cannot be combined with -probe-all or -reprobe")
 	}
 
 	var doc *config.Document
@@ -99,7 +99,9 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	if jsonOut {
 		doc, err = loadDocumentFor(configPath)
 		if err != nil {
-			return err
+			// Typed here, not in loadDocumentFor: ops reaches that loader and
+			// prints only the diagnostic (opsLoadError).
+			return newIndexRefusal(configLoadFacts(configPath, err), "%w", err)
 		}
 		if doc == nil {
 			if err := ctx.Err(); err != nil {
@@ -118,10 +120,10 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 
 	root, err := filepath.Abs(rootFlag)
 	if err != nil {
-		return fmt.Errorf("resolve root: %w", err)
+		return rootRefusal(rootFlag, err)
 	}
 	if root, err = filepath.EvalSymlinks(root); err != nil {
-		return fmt.Errorf("resolve root: %w", err)
+		return rootRefusal(rootFlag, err)
 	}
 
 	// #477: plan and admit BEFORE discovery and bootstrap. -json lists the
@@ -130,25 +132,27 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	var routes []providerbootstrap.PlannedRoute
 	agentRoute, err := providerbootstrap.PlanAgentRoute(cfg)
 	if err != nil {
-		return err
+		// Config validation refuses an unknown or circular agent role first,
+		// so this is a backstop; its text may name a role.
+		return modelsPhaseError("the agent model chain could not be resolved", "%w", err)
 	}
 	if jsonOut {
 		routes = []providerbootstrap.PlannedRoute{{UseCase: "agent", Recommend: true}}
 	} else {
 		routes = []providerbootstrap.PlannedRoute{agentRoute}
 	}
-	explicitURL, _, err := explicitBaseURL(baseURL, baseURLSet, os.LookupEnv)
+	explicitURL, urlSource, err := explicitBaseURL(baseURL, baseURLSet, os.LookupEnv)
 	if err != nil {
 		return err
 	}
 	targetKey, _, targetOK := openAICompatTargetFromRoute(cfg, agentRoute)
-	ocProv, ocURL := "", ""
+	var override compatURLOverride
 	if explicitURL != "" && targetOK {
-		ocProv, ocURL = targetKey, explicitURL
+		override = compatURLOverride{provider: targetKey, url: explicitURL, source: urlSource}
 	}
 	gate, netPlan, adm, err := admitForSubcommand(ctx, cfg, routes,
 		providerbootstrap.PlanOptions{CapabilityProbes: !jsonOut},
-		allowDest, ollamaURL, ocProv, ocURL, "models", false, errOut)
+		allowDest, ollamaURL, override, "models", false, errOut)
 	if err != nil {
 		return err
 	}
@@ -212,7 +216,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		ActiveProviders:                 netPlan.ActiveProviders,
 	})
 	if err != nil {
-		return fmt.Errorf("bootstrap providers: %w", err)
+		return modelsPhaseError("the providers could not be started", "bootstrap providers: %w", err)
 	}
 	defer func() { _ = bundle.Close() }()
 
@@ -480,4 +484,11 @@ func declaringRole(cfg *config.Config, key provider.ModelKey) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// modelsPhaseError is a golem models phase that failed: the phase, then
+// whatever the cause's failure view names (#917 I4-D5, D9). Error() is
+// format's text over err, its one %w.
+func modelsPhaseError(phase, format string, err error) error {
+	return newIndexRefusal([]string{phaseFailureText(err, phase)}, format, err)
 }

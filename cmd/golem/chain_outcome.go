@@ -183,6 +183,11 @@ func classifyLookup(err error) (lookupKind, int) {
 	if errors.As(err, &ue) && ue.Op == "parse" {
 		return lookupOther, 0
 	}
+	// A listener's own failure (a workbench port, its Shutdown) is local,
+	// never a remote outcome: its errno words name it.
+	if errors.As(err, &oe) && (oe.Op == "listen" || oe.Op == "accept" || oe.Op == "close") {
+		return lookupOther, 0
+	}
 	if errors.As(err, &oe) || errors.As(err, &ue) {
 		return lookupTransport, 0
 	}

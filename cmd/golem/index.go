@@ -291,7 +291,7 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 		summarizeChain = summarizeRoute.Chain
 	}
 	gate, netPlan, _, err := admitForSubcommand(ctx, cfg, routes,
-		providerbootstrap.PlanOptions{}, allowDest, ollamaURL, "", "", "index", *noColor, errOut)
+		providerbootstrap.PlanOptions{}, allowDest, ollamaURL, compatURLOverride{}, "index", *noColor, errOut)
 	if err != nil {
 		return err
 	}

@@ -59,7 +59,7 @@ func loadMutationSigning(ctx context.Context, getenv func(string) string, root s
 		if kid := signing.PublishedKeyIDOf(err); kid != "" {
 			identityReceipt(kid)
 		}
-		return nil, nil, fmt.Errorf("golem: signing key: %w", checkpointDisplayError{cause: err})
+		return nil, nil, newIndexRefusal(signingKeyFacts(keyPath, err), "golem: signing key: %w", checkpointDisplayError{cause: err})
 	}
 	if created {
 		identityReceipt(signer.KeyID())
@@ -115,7 +115,7 @@ func (e *signingKeyError) Error() string {
 // receipt's kid ("claims" for a missing file, "names" for a mismatch), then
 // the repair (#917).
 func (e *signingKeyError) humanFacts() []string {
-	file := "signing key file " + dataPathField(e.keyPath)
+	file := "signing key file " + dataPathFact(e.keyPath)
 	what := file + " is missing; a receipt claims kid " + displayField(e.kid)
 	if e.fileKid != "" {
 		what = file + " has kid " + displayField(e.fileKid) + ", but a receipt names kid " + displayField(e.kid)
@@ -148,3 +148,33 @@ func (e mutationHistoryError) Error() string {
 	return "golem: mutation receipt history invalid or unavailable; writes disabled"
 }
 func (e mutationHistoryError) Unwrap() error { return e.cause }
+
+// humanFacts is the refusal with its cause's errno words only: the cause can
+// carry unchecked record bytes.
+func (e mutationHistoryError) humanFacts() []string {
+	return []string{withErrno("the checkpoint receipt history could not be verified, so writes are disabled", e.cause)}
+}
+
+// signingKeyFacts is a signing key that could not be loaded or created, by
+// signing's sentinels: the key file golem chose and its repair, or errno
+// words. Never the error's text, which names modes and paths it chose.
+// ErrInsecureKeyFile is reached only for a regular file golem opened, so its
+// chmod cannot follow a link; the folder and not-regular sentinels also cover
+// a link and a swap while golem opened it, so their repairs prescribe no
+// chmod, which would follow a link to whatever it names.
+func signingKeyFacts(keyPath string, err error) []string {
+	switch {
+	case errors.Is(err, signing.ErrInsecureKeyFile):
+		return []string{"the signing key file " + dataPathFact(keyPath) + " has insecure permissions or ownership",
+			"chmod 600 it and make sure you own it, then run golem again"}
+	case errors.Is(err, signing.ErrInsecureKeyDirectory):
+		return []string{"the signing key's folder could not be verified as a real folder only you can open",
+			"check that the signing-key folder is a real directory you own that only you can open, then run golem again"}
+	case errors.Is(err, signing.ErrKeyFileNotRegular):
+		return []string{"the signing key file " + dataPathFact(keyPath) + " could not be verified as a regular file",
+			"check that it is a regular file you own, not a link, then run golem again"}
+	case errors.Is(err, signing.ErrKeyFileDurability):
+		return []string{withErrno("golem could not confirm the signing key was saved durably", err)}
+	}
+	return []string{withErrno("the signing key could not be loaded", err)}
+}

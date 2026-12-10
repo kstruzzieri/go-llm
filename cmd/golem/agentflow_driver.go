@@ -343,7 +343,7 @@ func (d *driver) requireNoStepWork(ctx context.Context) error {
 		// (AgentFlow reports any hash or mismatch error as stale), so a
 		// failing proof here is malformed, from a newer AgentFlow, or failing
 		// for reasons Golem did not cause. finish-run would overwrite it.
-		return statusRefusal("agentflow reports a failing proof before finish-run; finish-run would replace it, so no proof was built; inspect .agent/proof-pack.json, move it out of the workspace, then run -agentflow-status to see whether -agentflow-resume can build a new proof")
+		return golemText("agentflow reports a failing proof before finish-run; finish-run would replace it, so no proof was built; inspect .agent/proof-pack.json, move it out of the workspace, then run -agentflow-status to see whether -agentflow-resume can build a new proof")
 	}
 	where := fmt.Sprintf("state %q", state.State)
 	if state.StepID != nil {
@@ -632,7 +632,7 @@ func newTaskStepRunner(root string, plan *agentflow.Plan, af afClient, orch *age
 	}
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
-		return nil, err
+		return nil, newIndexRefusal([]string{withErrno("golem could not open the workspace for the task", err)}, "%w", err)
 	}
 	undo := newMutationJournal(ws)
 	afJournal := newAgentflowJournal(af.RecordFileChange, cancel)
@@ -724,15 +724,15 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	// 1. Read + parse the plan document, preflight P0 gates.
 	planPath, err := resolveTaskPlanPath(f.planPath)
 	if err != nil {
-		return fmt.Errorf("resolve plan: %w", err)
+		return newIndexRefusal([]string{withErrno(taskInputFact("-plan", f.planPath, "could not be resolved"), err)}, "resolve plan: %w", err)
 	}
 	planBytes, err := os.ReadFile(planPath)
 	if err != nil {
-		return fmt.Errorf("read plan: %w", err)
+		return newIndexRefusal([]string{withErrno(taskInputFact("-plan", f.planPath, "could not be read"), err)}, "read plan: %w", err)
 	}
 	var plan agentflow.Plan
 	if err := decodeAgentflowPlanJSON(planBytes, &plan); err != nil {
-		return fmt.Errorf("parse plan: %w", err)
+		return newIndexRefusal([]string{taskInputFact("-plan", f.planPath, "is not valid plan JSON")}, "parse plan: %w", err)
 	}
 	if err := agentflow.PreflightP0(&plan); err != nil {
 		return newIndexRefusal(planPreflightFacts(plan), "%w", err)
@@ -926,17 +926,19 @@ func readApprovedWorkflowHandoff(path, root string, planJSON []byte, brief agent
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, fmt.Errorf("resolve approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{withErrno(taskInputFact("-workflow-handoff", path, "could not be resolved"), err)},
+			"resolve approved workflow handoff: %w", err)
 	}
 	b, err := os.ReadFile(abs)
 	if err != nil {
-		return nil, fmt.Errorf("read approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{withErrno(taskInputFact("-workflow-handoff", path, "could not be read"), err)},
+			"read approved workflow handoff: %w", err)
 	}
 	var handoff approvedWorkflowHandoff
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&handoff); err != nil {
-		return nil, fmt.Errorf("parse approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{taskInputFact("-workflow-handoff", path, "is not valid JSON")}, "parse approved workflow handoff: %w", err)
 	}
 	// Each refusal below keeps its Error(); its human words show the
 	// user-named handoff's typed field capped, else golem's words (#917 K3).
@@ -989,20 +991,22 @@ func readExternalTaskBrief(path string, plan agentflow.Plan) (agentflow.TaskBrie
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return agentflow.TaskBrief{}, fmt.Errorf("resolve task brief: %w", err)
+		return agentflow.TaskBrief{}, newIndexRefusal([]string{withErrno(taskInputFact("-task-brief", path, "could not be resolved"), err)},
+			"resolve task brief: %w", err)
 	}
 	b, err := os.ReadFile(abs)
 	if err != nil {
-		return agentflow.TaskBrief{}, fmt.Errorf("read task brief: %w", err)
+		return agentflow.TaskBrief{}, newIndexRefusal([]string{withErrno(taskInputFact("-task-brief", path, "could not be read"), err)},
+			"read task brief: %w", err)
 	}
 	var brief agentflow.TaskBrief
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&brief); err != nil {
-		return agentflow.TaskBrief{}, fmt.Errorf("parse task brief: %w", err)
+		return agentflow.TaskBrief{}, newIndexRefusal([]string{taskInputFact("-task-brief", path, "is not valid JSON")}, "parse task brief: %w", err)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return agentflow.TaskBrief{}, fmt.Errorf("parse task brief: trailing JSON")
+		return agentflow.TaskBrief{}, newIndexRefusal([]string{taskInputFact("-task-brief", path, "has trailing JSON")}, "parse task brief: trailing JSON")
 	}
 	if err := validateExternalTaskBrief(brief, plan.RiskLevel); err != nil {
 		return agentflow.TaskBrief{}, err
@@ -1151,10 +1155,11 @@ func resolveReviewManifest(path string) (string, error) {
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return "", fmt.Errorf("resolve review manifest: %w", err)
+		return "", newIndexRefusal([]string{withErrno(taskInputFact("-review-manifest", path, "could not be resolved"), err)},
+			"resolve review manifest: %w", err)
 	}
 	if _, err := os.Stat(abs); err != nil {
-		return "", fmt.Errorf("review manifest: %w", err)
+		return "", newIndexRefusal([]string{withErrno(taskInputFact("-review-manifest", path, "could not be read"), err)}, "review manifest: %w", err)
 	}
 	return abs, nil
 }
@@ -1315,6 +1320,14 @@ func reportAgentflowRecovery(ctx context.Context, out io.Writer, client *agentfl
 	}
 }
 
+// taskInputFact names a -plan run input golem could not use (#917
+// I3-C1..C6): its flag, the path as the user typed it (quoted and capped),
+// never the path golem resolved, then what went wrong. A parser's text, which
+// can quote the file, never prints.
+func taskInputFact(flag, typed, what string) string {
+	return flag + " " + cappedQuotedField(typed) + " " + what
+}
+
 // readEvidenceSidecar parses an optional evidence sidecar: either one object or
 // an array of objects. id, claim, and source are required before any AgentFlow
 // call (they are the CLI's own record-evidence requirements).
@@ -1324,7 +1337,7 @@ func readEvidenceSidecar(path string) ([]agentflow.EvidenceEntry, error) {
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read evidence sidecar: %w", err)
+		return nil, newIndexRefusal([]string{withErrno(taskInputFact("-evidence", path, "could not be read"), err)}, "read evidence sidecar: %w", err)
 	}
 	trimmed := strings.TrimSpace(string(b))
 	var entries []agentflow.EvidenceEntry
@@ -1336,11 +1349,14 @@ func readEvidenceSidecar(path string) ([]agentflow.EvidenceEntry, error) {
 		entries = []agentflow.EvidenceEntry{one}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("parse evidence sidecar: %w", err)
+		return nil, newIndexRefusal([]string{taskInputFact("-evidence", path, "is not valid JSON")}, "parse evidence sidecar: %w", err)
 	}
 	for i, e := range entries {
 		if e.ID == "" || e.Claim == "" || e.Source == "" {
-			return nil, fmt.Errorf("evidence sidecar entry %d requires id, claim, and source", i)
+			// The human line counts from one, as golem's other entry and
+			// value positions do; Error() keeps its zero-based index.
+			return nil, newIndexRefusal([]string{taskInputFact("-evidence", path, "entry "+strconv.Itoa(i+1)+" requires id, claim, and source")},
+				"evidence sidecar entry %d requires id, claim, and source", i)
 		}
 	}
 	return entries, nil

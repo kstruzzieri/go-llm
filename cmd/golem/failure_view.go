@@ -28,9 +28,11 @@ const (
 	destinationNotAdmittedText = "a model server destination was not admitted"
 	typeaheadDiscardText       = "typed-ahead input could not be discarded and may reach the shell"
 	lineSourceCloseText        = "the terminal may not have been restored"
+	historyCloseText           = "the goal history could not be saved"
 	modelRestoreText           = "the recipe's model could not be restored"
 	parallelLockReleaseText    = "cleanup of the parallel workspace lock failed"
 	promotionRollbackText      = "golem could not roll back the promoted source, so the workspace may be partly changed"
+	checkpointCloseText        = "the checkpoint store did not close cleanly"
 )
 
 // failureView is what a human line may say about a failure (#917): golem's
@@ -177,6 +179,27 @@ func firstHumanFacts(err error) []string {
 	return facts
 }
 
+// golemText is an error whose text is golem's own sentence: Error() is text
+// and the human fact is the same words without a leading "golem: ", which the
+// line writer supplies. It wraps nothing.
+func golemText(text string) error {
+	return newIndexRefusal([]string{strings.TrimPrefix(text, "golem: ")}, "%s", text)
+}
+
+// withLead wraps err with only a command prefix (lead, such as "golem models: "):
+// Error() is lead + err.Error() and it unwraps to err. Its facts are a copy of
+// the first facts found in err's tree with lead prepended to the first one,
+// every later fact (a repair) kept; none when err has none, so the view falls
+// through to whatever else describes err.
+func withLead(lead string, err error) error {
+	var facts []string
+	if inner := firstHumanFacts(err); len(inner) > 0 {
+		facts = slices.Clone(inner)
+		facts[0] = strings.TrimPrefix(lead, "golem: ") + facts[0]
+	}
+	return newIndexRefusal(facts, "%s%w", lead, err)
+}
+
 // denialFact names a denial's target and purpose, each cleaned once:
 // "provider <name>" when the denial has no destination to name, "unknown
 // purpose" when it has no purpose, as the denial's own text does.
@@ -221,18 +244,24 @@ func admissionFacts(err error) []string {
 }
 
 // lifecycleFacts are the sentences of the failures joined beside a main one,
-// wherever they sit: a typed-ahead discard (run's last step), a line-source
-// close (withLineSource), a recipe model restore (runOnceWithRecipeHint), a
-// parallel workspace lock release (runCohort) and a promotion rollback
-// (parallelRollbackError). A bare errModelRestoreFailed counts as a restore
-// failure too. isLifecycle lists the same types.
+// wherever they sit: a typed-ahead discard (run's last step), a terminal left
+// in raw mode (a failed restore, or a line-source close golem has no other
+// words for), the goal history's close (editorSource.Close), a recipe model
+// restore (runOnceWithRecipeHint), a parallel workspace lock release
+// (runCohort), a promotion rollback (parallelRollbackError) and a checkpoint
+// store's close (run's deferred closes). A bare errModelRestoreFailed counts
+// as a restore failure too. isLifecycle lists the same types.
 func lifecycleFacts(err error) []string {
 	var facts []string
 	if discard := (*typeaheadDiscardError)(nil); errors.As(err, &discard) {
 		facts = append(facts, typeaheadDiscardText)
 	}
-	if closeErr := (*lineSourceCloseError)(nil); errors.As(err, &closeErr) {
+	restore, closeErr := (*terminalRestoreError)(nil), (*lineSourceCloseError)(nil)
+	if errors.As(err, &restore) || (errors.As(err, &closeErr) && !historyOnly(closeErr.cause)) {
 		facts = append(facts, lineSourceCloseText)
+	}
+	if history := (*historyCloseError)(nil); errors.As(err, &history) {
+		facts = append(facts, historyCloseText)
 	}
 	if errors.Is(err, errModelRestoreFailed) {
 		facts = append(facts, modelRestoreText)
@@ -242,6 +271,9 @@ func lifecycleFacts(err error) []string {
 	}
 	if rollback := (*promotionRollbackError)(nil); errors.As(err, &rollback) {
 		facts = append(facts, promotionRollbackText)
+	}
+	if closeErr := (*checkpointCloseError)(nil); errors.As(err, &closeErr) {
+		facts = append(facts, checkpointCloseText)
 	}
 	return facts
 }
@@ -275,7 +307,7 @@ func causeFact(err error) string {
 		return text
 	}
 	if d, ok := config.DiagnosticOf(err); ok {
-		return "models.json: " + configDiagnosticText(d)
+		return "models.json: " + strings.Join(configDiagnosticFacts(d), "; ")
 	}
 	if kind, status := classifyLookup(err); kind != lookupOther {
 		// No operation or endpoint is known here, so only the words after ": " remain.
@@ -321,7 +353,14 @@ var sentinelSentences = []struct {
 	{conversation.ErrNotFound, "no saved session matches"},
 	{rag.ErrDocumentChanged, "the managed source changed; retry"},
 	{analysis.ErrSupportVerifyMalformed, "the verifier's reply was malformed"},
+	// The line editor's framing defects end a goal read and an answer read
+	// alike, so every ReadAnswer caller reads them too (#917 I3-A4).
+	{errSegmentFlagMissing, lineFramingText},
+	{errTerminatorSwallowed, lineFramingText},
 }
+
+// lineFramingText is the line editor's framing defects' sentence.
+const lineFramingText = "the line editor lost track of where a line ended, so golem stopped reading"
 
 // sentinelText is golem's fixed sentence for a sentinel or typed refusal in
 // err, matched with errors.Is and errors.As, never by text. An interceptor
@@ -412,6 +451,42 @@ func (e *lineSourceCloseError) Error() string { return e.cause.Error() }
 
 func (e *lineSourceCloseError) Unwrap() error { return e.cause }
 
+// historyCloseError is the goal history file that failed to close, joined
+// into the line editor's close error. Its Error() is the close error's text,
+// as before; its sentence is a lifecycle fact of its own, never the
+// terminal's (#917 I3-A1).
+type historyCloseError struct{ cause error }
+
+func (e *historyCloseError) Error() string { return e.cause.Error() }
+
+func (e *historyCloseError) Unwrap() error { return e.cause }
+
+// terminalRestoreError is a raw-mode terminal golem could not restore, joined
+// onto the read it ended or into the line editor's close error. Its Error()
+// is the restore error's text, as before; its sentence is lineSourceCloseText
+// (#917 I3-A6).
+type terminalRestoreError struct{ cause error }
+
+func (e *terminalRestoreError) Error() string { return e.cause.Error() }
+
+func (e *terminalRestoreError) Unwrap() error { return e.cause }
+
+// historyOnly reports a close error whose every part, through errors.Join's
+// Unwrap() []error, is the goal history's: only then is the terminal not
+// blamed for it.
+func historyOnly(err error) bool {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, part := range j.Unwrap() {
+			if !historyOnly(part) {
+				return false
+			}
+		}
+		return true
+	}
+	_, ok := err.(*historyCloseError)
+	return ok
+}
+
 // modelRestoreError is a recipe's model that could not be restored after its
 // goal, joined beside the turn's own error. Its Error() is the two lines
 // errors.Join gave errModelRestoreFailed and the cause before it was typed,
@@ -436,12 +511,30 @@ func (e *commandConsentError) Error() string { return e.err.Error() }
 
 func (e *commandConsentError) Unwrap() error { return e.err }
 
+// checkpointCloseError is a checkpoint store that failed to close, joined
+// beside run's own error by its deferred close. Its Error() is the close
+// error's text, as before; its sentence is a lifecycle fact.
+type checkpointCloseError struct{ cause error }
+
+func (e *checkpointCloseError) Error() string { return e.cause.Error() }
+
+func (e *checkpointCloseError) Unwrap() error { return e.cause }
+
+// checkpointClosed types a checkpoint store's close error, and is untyped nil
+// for a clean close, so errors.Join drops it as it did.
+func checkpointClosed(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &checkpointCloseError{cause: err}
+}
+
 // isLifecycle reports a failure golem joins beside the one it reports.
 // lifecycleFacts lists the same types.
 func isLifecycle(err error) bool {
 	switch err.(type) {
-	case *typeaheadDiscardError, *lineSourceCloseError, *modelRestoreError,
-		*parallelLockReleaseError, *promotionRollbackError:
+	case *typeaheadDiscardError, *lineSourceCloseError, *historyCloseError, *terminalRestoreError,
+		*modelRestoreError, *parallelLockReleaseError, *promotionRollbackError, *checkpointCloseError:
 		return true
 	}
 	return false

@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -89,12 +93,20 @@ func newDestinationAdmission(cfg destinationAdmissionConfig) (*destinationAdmiss
 		return nil, err
 	}
 	allowed := make([]provider.Destination, 0, len(cfg.AllowFlags))
-	for _, raw := range cfg.AllowFlags {
+	for i, raw := range cfg.AllowFlags {
 		d, err := provider.ParseDestinationFlag(raw)
 		if err != nil {
 			// Never echo the raw flag: it may carry the very credential the
-			// destination identity refuses to hold.
-			return nil, fmt.Errorf("golem: -allow-destination: %w", err)
+			// destination identity refuses to hold. Its position is named.
+			position := "-allow-destination value " + strconv.Itoa(i+1)
+			fact := position + ` is not "<provider>/<base URL>"`
+			var input *provider.DestinationInputError
+			if errors.As(err, &input) {
+				fact = position + ": " + input.Rule
+			}
+			return nil, newIndexRefusal([]string{fact,
+				"pass the provider's name and canonical base URL, e.g. local/http://127.0.0.1:8081"},
+				"golem: -allow-destination: %w", err)
 		}
 		allowed = append(allowed, d)
 	}
@@ -537,6 +549,9 @@ func startupPromptYN(in io.Reader, out io.Writer) func(context.Context, string) 
 				}
 				line = append(line, buf[0])
 			}
+			if errors.Is(err, io.EOF) {
+				return false, newIndexRefusal([]string{"the startup question got no answer before input ended"}, "%w", err)
+			}
 			if err != nil {
 				return false, err
 			}
@@ -619,6 +634,76 @@ func (a *destinationAdmission) effectiveConfigForDiscovery(raw *config.Config) *
 	return raw
 }
 
+// compatURLOverride records which configured endpoint an explicit override
+// replaces and which flag or environment variable supplied it.
+type compatURLOverride struct {
+	provider, url, source string
+}
+
+// destinationURLRefusal describes a failure to materialize the configured
+// destinations. An invalid URL override names its source. For models.json,
+// name the provider only when a single effective entry is invalid: the map
+// iteration in Materialize does not identify which of several failed first.
+func destinationURLRefusal(err error, cfg *config.Config, ollamaURL string, override compatURLOverride) error {
+	if cfg != nil && len(cfg.Providers) == 0 {
+		return newIndexRefusal([]string{"models.json configures no providers"}, "%w", err)
+	}
+	if !errors.Is(err, provider.ErrDestinationInvalid) {
+		return err
+	}
+	// Name the override only when Materialize actually rejected its URL.
+	var input *provider.DestinationInputError
+	if override.provider != "" && errors.As(err, &input) && input.URLProvider == override.provider {
+		return withHumanFacts([]string{override.source + ": " + input.Rule}, err)
+	}
+	ollamaApplies := ollamaURL != ""
+	if cfg != nil && ollamaApplies {
+		pc, ok := cfg.Providers["ollama"]
+		ollamaApplies = ok && (pc.APIFormat == "" || pc.APIFormat == "ollama")
+	}
+	if ollamaApplies {
+		if _, derr := provider.NewDestination("ollama", ollamaURL); derr != nil {
+			return newIndexRefusal([]string{"-ollama-url is not a valid server URL", "pass the server root, e.g. http://127.0.0.1:11434"}, "%w", err)
+		}
+	}
+	if cfg == nil {
+		return err
+	}
+	// effectiveURL is the URL Materialize gives name (effective.go).
+	effectiveURL := func(name string) string {
+		switch {
+		case override.provider != "" && name == override.provider:
+			return override.url
+		case name == "ollama" && ollamaApplies:
+			return ollamaURL
+		}
+		return cfg.Providers[name].BaseURL
+	}
+	var failed []string
+	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
+		if _, derr := provider.NewDestination(name, effectiveURL(name)); derr != nil {
+			failed = append(failed, name)
+		}
+	}
+	const entryRepair = "fix this provider's entry in models.json"
+	switch len(failed) {
+	case 0:
+		return err
+	case 1:
+	default:
+		return newIndexRefusal([]string{"a provider in models.json: its name or base_url is not a valid destination", entryRepair}, "%w", err)
+	}
+	name := failed[0]
+	raw := effectiveURL(name)
+	why, repair := "its name or base_url is not a valid destination", entryRepair
+	if u, perr := url.Parse(raw); perr == nil && u.User != nil {
+		why, repair = "its base_url must not carry a user name or password", "fix its base_url in models.json"
+	} else if _, derr := provider.NewDestination("provider", raw); derr != nil {
+		why, repair = "its base_url is not a valid destination", "fix its base_url in models.json"
+	}
+	return newIndexRefusal([]string{"provider " + cappedQuotedField(name) + ": " + why, repair}, "%w", err)
+}
+
 // admitForSubcommand is the shared noninteractive admission sequence for the
 // semantic one-shot subcommands (models/index/source): materialize, plan,
 // render, admit via the exact -allow-destination set — NEVER a prompt (D10;
@@ -632,14 +717,15 @@ func admitForSubcommand(
 	routes []providerbootstrap.PlannedRoute,
 	opts providerbootstrap.PlanOptions,
 	allow []string,
-	ollamaOverride, ocProv, ocURL string,
+	ollamaOverride string,
+	override compatURLOverride,
 	operation string,
 	noColor bool,
 	errOut io.Writer,
 ) (*provider.DestinationGate, *providerbootstrap.NetworkPlan, *destinationAdmission, error) {
-	eff, err := providerbootstrap.Materialize(cfg, ollamaOverride, ocProv, ocURL)
+	eff, err := providerbootstrap.Materialize(cfg, ollamaOverride, override.provider, override.url)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, destinationURLRefusal(err, cfg, ollamaOverride, override)
 	}
 	netPlan, err := providerbootstrap.BuildNetworkPlan(eff, routes, opts)
 	if err != nil {

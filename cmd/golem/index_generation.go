@@ -92,11 +92,17 @@ type generationBuildResult struct {
 // indexFullRepair is the repair every invalid-index refusal names.
 const indexFullRepair = `run "golem index -full" to rebuild`
 
-// indexRefusalError is a refusal or missing setting the index code builds from
-// a format, with human, golem's words for it: literals and counts, never a
-// path, a vector-space ID or a child's text (#917). Its Error() is the text it
-// replaced. It is opaque, as that text was: a format that wrapped with %w
-// builds an indexRefusalWrapError instead.
+// indexRefusalError is a refusal or missing setting golem builds from a
+// format, with human, golem's words for it: literals, counts, typed fields
+// cleaned once, never a vector-space ID or a child's text (#917). A path in
+// human is one the user typed (-root, -config, -plan, ..., through
+// cappedQuotedField), one golem created or chose in its own data directory
+// or temporary folder (through dataPathFact or deniedPlanSavedFact), or a
+// workspace file golem recorded for /undo (through cappedUndoPath, spec K9:
+// checkpoint recovery names the file it could not classify); never another
+// path a plan, model, server, subprocess or repository chose. Its Error() is
+// the text it replaced. It is opaque, as that text was: a format that wrapped
+// with %w builds an indexRefusalWrapError instead.
 type indexRefusalError struct {
 	err   error
 	human []string
@@ -116,7 +122,12 @@ func (e *indexRefusalWrapError) Unwrap() error { return errors.Unwrap(e.err) }
 // most one %w: fmt's several-%w error unwraps to a slice, which neither type
 // keeps.
 func newIndexRefusal(human []string, format string, args ...any) error {
-	err := fmt.Errorf(format, args...)
+	return withHumanFacts(human, fmt.Errorf(format, args...))
+}
+
+// withHumanFacts attaches display text to an opaque or single-cause error
+// while preserving its original text and immediate cause.
+func withHumanFacts(human []string, err error) error {
 	if _, wraps := err.(interface{ Unwrap() error }); wraps {
 		return &indexRefusalWrapError{indexRefusalError{err: err, human: human}}
 	}

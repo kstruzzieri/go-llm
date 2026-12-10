@@ -416,8 +416,9 @@ func (e *editorSource) read(ctx context.Context, prompt string, hist term.Histor
 		}); rerr != nil {
 			// Refuse to let a turn render on a terminal still in raw mode, where
 			// every unsynchronized renderer newline staircases. rawState is kept
-			// so Close can retry the restore exactly once.
-			err = errors.Join(err, rerr)
+			// so Close can retry the restore exactly once. The restore's own
+			// type names it, so a read error beside it is not blamed (#917).
+			err = errors.Join(err, &terminalRestoreError{cause: rerr})
 			line, ok = "", false
 			return
 		}
@@ -832,7 +833,7 @@ func (e *editorSource) Close() error {
 		if st := e.rawState; st != nil {
 			e.rawState = nil
 			if err := e.ops.Restore(e.stdinFD, st); err != nil {
-				e.closeErr = errors.Join(e.closeErr, err)
+				e.closeErr = errors.Join(e.closeErr, &terminalRestoreError{cause: err})
 			}
 		}
 		e.stopResizeDelivery()
@@ -846,7 +847,7 @@ func (e *editorSource) Close() error {
 		}
 		if e.hist != nil {
 			if err := e.hist.Close(); err != nil {
-				e.closeErr = errors.Join(e.closeErr, err)
+				e.closeErr = errors.Join(e.closeErr, &historyCloseError{cause: err})
 			}
 		}
 	})

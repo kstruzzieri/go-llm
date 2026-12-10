@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"os"
 	"runtime"
@@ -31,7 +30,7 @@ var opsGOOS = runtime.GOOS
 // ENABLE_VIRTUAL_TERMINAL_PROCESSING on stdout (see selectsEditor).
 func opsWatchUnsupported(goos string) error {
 	if goos == "windows" {
-		return errors.New("golem ops: -watch is not supported on Windows")
+		return golemText("golem ops: -watch is not supported on Windows")
 	}
 	return nil
 }
@@ -50,10 +49,10 @@ type opsJob struct {
 // errors and panics included.
 func runOpsWatch(ctx context.Context, src *opsSource, w io.Writer, fd int, ops termOps, getenv func(string) string, job opsJob) error {
 	if !ops.IsTerminal(fd) {
-		return errors.New("golem ops: -watch needs a terminal on stdout")
+		return golemText("golem ops: -watch needs a terminal on stdout")
 	}
 	if getenv("TERM") == "dumb" {
-		return errors.New("golem ops: -watch needs an ANSI terminal (TERM=dumb)")
+		return golemText("golem ops: -watch needs an ANSI terminal (TERM=dumb)")
 	}
 	// on records whether any byte of the latest altScreenOn write landed: a
 	// short write may already have switched screens or hidden the cursor. A

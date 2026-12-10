@@ -68,6 +68,7 @@ type authorSession struct {
 	workflowReason        string
 	taskBriefPath         string
 	workflowHandoffPath   string
+	lockStage             lockStage // how far the last lock got, for an interrupt's line
 }
 
 type submitPlanTool struct {
@@ -216,12 +217,17 @@ func (t *submitPlanTool) Invoke(ctx context.Context, args json.RawMessage) (agen
 	s.previewBrief = nil
 	briefPath, handoffPath, err := t.lock(ctx, plan, recommendation, brief)
 	if err != nil {
+		// An interrupt is an interrupt wherever the lock got: s.lockStage
+		// keeps how far, for the run's human line only (#917 I1, I7).
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			s.cancel()
 			return agent.ToolResult{}, context.Canceled
 		}
+		if s.lockStage == lockInFlight {
+			s.lockStage = lockNotAttempted // lock-plan answered on its own: nothing was locked
+		}
 		if term := classifyLockError(err); term != nil {
-			s.terminalErr = term
+			s.terminalErr = newIndexRefusal(lockFailureFacts(term), "%w", term)
 			s.cancel()
 			return agent.ToolResult{Content: "planner aborted: " + term.Error(), IsError: true}, nil
 		}
@@ -469,41 +475,50 @@ func extraLines(a, b []string) []string {
 // LockPlan itself writes the durable .agent/plan.lock.json.
 func (t *submitPlanTool) lock(ctx context.Context, plan agentflow.Plan, recommendation agentflow.WorkflowRecommendation, brief agentflow.TaskBrief) (string, string, error) {
 	if err := t.sess.client.Init(ctx); err != nil {
-		return "", "", &terminalError{fmt.Errorf("agentflow init: %w", err)}
+		return "", "", &terminalError{err: fmt.Errorf("agentflow init: %w", err), step: initFailedText}
 	}
 	b, err := json.MarshalIndent(plan, "", "  ")
 	if err != nil {
-		return "", "", &terminalError{fmt.Errorf("marshal compiled plan: %w", err)}
+		return "", "", &terminalError{err: fmt.Errorf("marshal compiled plan: %w", err), step: stageFailedText}
 	}
 	tmp, err := os.CreateTemp("", "golem-plan-*.json")
 	if err != nil {
-		return "", "", &terminalError{fmt.Errorf("create staged plan: %w", err)}
+		return "", "", &terminalError{err: fmt.Errorf("create staged plan: %w", err), step: stageFailedText}
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	if _, err := tmp.Write(b); err != nil {
 		_ = tmp.Close()
-		return "", "", &terminalError{fmt.Errorf("write staged plan %s: %w", tmp.Name(), err)}
+		return "", "", &terminalError{err: fmt.Errorf("write staged plan %s: %w", tmp.Name(), err), step: stageFailedText}
 	}
 	if err := tmp.Close(); err != nil {
-		return "", "", &terminalError{fmt.Errorf("close staged plan %s: %w", tmp.Name(), err)}
+		return "", "", &terminalError{err: fmt.Errorf("close staged plan %s: %w", tmp.Name(), err), step: stageFailedText}
 	}
+	t.sess.lockStage = lockInFlight
 	if err := t.sess.client.LockPlan(ctx, tmp.Name()); err != nil {
 		return "", "", err
 	}
+	t.sess.lockStage = lockConfirmed
 	if err := t.sess.client.MaterializeWorkflowContract(ctx, recommendation); err != nil {
-		return "", "", &terminalError{fmt.Errorf("materialize Agentflow workflow contract after plan lock: %w", err)}
+		return "", "", &terminalError{err: fmt.Errorf("materialize Agentflow workflow contract after plan lock: %w", err),
+			step: lockedButText + "materialize the workflow contract", locked: true}
 	}
 	briefPath, err := saveApprovedTaskBrief(t.sess.root, brief)
 	if err != nil {
-		return "", "", &terminalError{fmt.Errorf("save approved Agentflow task brief after plan lock: %w", err)}
+		return "", "", &terminalError{err: fmt.Errorf("save approved Agentflow task brief after plan lock: %w", err),
+			step: lockedButText + "save the approved task brief", locked: true}
 	}
-	handoffPath, err := saveApprovedWorkflowHandoff(t.sess.root, plan, brief, recommendation)
+	handoffPath, err := saveWorkflowHandoff(t.sess.root, plan, brief, recommendation)
 	if err != nil {
 		_ = os.Remove(briefPath)
-		return "", "", &terminalError{fmt.Errorf("save approved Agentflow workflow handoff after plan lock: %w", err)}
+		return "", "", &terminalError{err: fmt.Errorf("save approved Agentflow workflow handoff after plan lock: %w", err),
+			step: lockedButText + "save the workflow handoff", locked: true}
 	}
 	return briefPath, handoffPath, nil
 }
+
+// saveWorkflowHandoff is lock's handoff save; a test replaces it to fail
+// after the brief was saved, which no file-system fixture can do alone.
+var saveWorkflowHandoff = saveApprovedWorkflowHandoff
 
 func saveApprovedTaskBrief(root string, brief agentflow.TaskBrief) (string, error) {
 	return saveApprovedJSON(root, "golem-task-brief-*.json", brief)
@@ -1242,7 +1257,82 @@ func writeAgentflowPlanJSONString(dst *strings.Builder, value agentflowJSONStrin
 }
 
 // terminalError marks a fail-fast condition that no model repair can fix.
-type terminalError struct{ err error }
+// step is golem's sentence for the lock step that failed; locked is set once
+// lock-plan has succeeded, so the plan is locked whatever followed (#917
+// I3-B11..B13).
+type terminalError struct {
+	err    error
+	step   string
+	locked bool
+}
+
+// The lock steps' shared words. -agentflow-status reads the current
+// directory unless -root says otherwise, so the repair names both.
+const (
+	initFailedText   = "agentflow init failed after approval"
+	stageFailedText  = "golem could not stage the approved plan"
+	lockedButText    = "the plan was locked, but golem could not "
+	planStatusRepair = "run golem -agentflow-status from this workspace or with the same -root, reusing any -agentflow-src and -agentflow-env options"
+	lockedRunRepair  = planStatusRepair + " to see the locked run"
+)
+
+// lockFailureFacts is a terminal lock failure's words (#917 I3-B11..B13): the
+// step that failed (a raw lock-plan error is the lock itself), then one safe
+// cause (AgentFlow's typed cause, or errno words), then, once the plan is
+// locked, where to see the locked run. An init failure names AgentFlow's exit
+// on the command itself, then says nothing was locked. An interrupt never
+// reaches it: Invoke returns those as cancellations.
+func lockFailureFacts(err error) []string {
+	step, locked := "golem could not lock the approved plan", false
+	if te := (*terminalError)(nil); errors.As(err, &te) {
+		step, locked = te.step, te.locked
+	}
+	isInit := step == initFailedText
+	if ce := (*agentflow.CommandError)(nil); isInit && errors.As(err, &ce) && ce != nil {
+		return []string{"agentflow init exited " + strconv.Itoa(ce.Exit) + " after approval", "no plan was locked"}
+	}
+	cause := agentflowTypedCause(err)
+	if cause == "" {
+		cause = errnoCause(err)
+	}
+	if cause != "" {
+		step += ": " + cause
+	}
+	switch {
+	case isInit:
+		return []string{step, "no plan was locked"}
+	case locked:
+		return []string{step, lockedRunRepair}
+	}
+	return []string{step}
+}
+
+// lockStage is how far Invoke's lock got, for an interrupted run's human
+// line (#917 I1, I7): lock-plan's outcome is unknown while it runs, since
+// AgentFlow writes the lock itself, and the plan is locked once it returns.
+type lockStage int
+
+const (
+	lockNotAttempted lockStage = iota
+	lockInFlight
+	lockConfirmed
+)
+
+// interruptedError is errPlannerInterrupted as the run returns it: before a
+// lock was attempted, the sentinel itself; otherwise the sentinel under a
+// one-%w wrapper whose words say what golem knows about the lock. Error()
+// and errors.Is are the sentinel's either way, and nothing below it is a
+// lock failure, as before #917.
+func (s *authorSession) interruptedError() error {
+	switch s.lockStage {
+	case lockInFlight:
+		return newIndexRefusal([]string{"planning was interrupted while AgentFlow was locking the plan, so golem cannot tell whether it was locked",
+			planStatusRepair + " to check"}, "%w", errPlannerInterrupted)
+	case lockConfirmed:
+		return newIndexRefusal([]string{"planning was interrupted after the plan was locked", lockedRunRepair}, "%w", errPlannerInterrupted)
+	}
+	return errPlannerInterrupted
+}
 
 func (e *terminalError) Error() string { return e.err.Error() }
 func (e *terminalError) Unwrap() error { return e.err }
@@ -1384,15 +1474,59 @@ const plannerBasePrompt = "You are Golem's planner. From the user's goal, author
 	"Planning is read-only: you may not edit files or run commands here. When ready, call submit_plan. " +
 	"If that submission is rejected you will receive diagnostics; fix them and make one final resubmission."
 
-const plannerApprovalDeniedText = "plan approval denied; plan was not locked"
+const (
+	plannerApprovalDeniedText = "plan approval denied; plan was not locked"
+	plannerNoSubmissionText   = "the planner did not submit a plan"
+)
 
 var (
-	errPlannerRejected               = errors.New("planner could not produce a lockable plan within the submission budget")
-	errPlannerNoSubmission           = errors.New("the planner did not submit a plan")
-	errPlannerInterrupted            = errors.New("planning interrupted before a plan was locked")
-	errPlannerApprovalDenied         = errors.New(plannerApprovalDeniedText)
-	errAgentflowAuthoringUnsupported = errors.New("golem: Agentflow plan authoring is unsupported on this platform")
+	errPlannerRejected               = golemText("planner could not produce a lockable plan within the submission budget")
+	errPlannerNoSubmission           = golemText(plannerNoSubmissionText)
+	errPlannerInterrupted            = golemText("planning interrupted before a plan was locked")
+	errPlannerApprovalDenied         = golemText(plannerApprovalDeniedText)
+	errAgentflowAuthoringUnsupported = golemText("golem: Agentflow plan authoring is unsupported on this platform")
 )
+
+// plannerNoSubmissionError is a planner run that stopped (a cap, a budget)
+// before submit_plan was called. Its Error() is the text it replaced, the
+// sentinel's and the stop's joined with ": "; it unwraps to both, the same
+// stop each time, as the %w it replaced did (#917 I3-B16).
+type plannerNoSubmissionError struct{ stop *runStoppedError }
+
+func (e *plannerNoSubmissionError) Error() string {
+	return plannerNoSubmissionText + ": " + e.stop.Error()
+}
+
+func (e *plannerNoSubmissionError) Unwrap() []error {
+	return []error{errPlannerNoSubmission, e.stop}
+}
+
+func (e *plannerNoSubmissionError) humanFacts() []string {
+	return []string{plannerNoSubmissionText, "the agent run stopped: " + e.stop.reason.String()}
+}
+
+// lockedPlanRelText is how a -goal refusal names the plan lock: the
+// workspace-relative name every workspace shares, never the root it is in.
+const lockedPlanRelText = ".agent/plan.lock.json"
+
+// deniedPlanSavedFact names where a denied plan was saved for reference: the
+// path golem created, quoted, when neither the path nor its quoted rendering
+// needs redaction and the rendering fits the cap, else the temporary
+// directory and the name's pattern (#917 I3-B10, I10). The rendering measured
+// is the one printed: a redacted folder would name a path that does not
+// exist, and a cut one another file. The original is screened too: escaping
+// a quoted key ("token":"...") hides it from the scanner (#917 round 2).
+func deniedPlanSavedFact(path string) string {
+	const fallback = "the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json"
+	if !utf8.ValidString(path) {
+		return fallback
+	}
+	shown := displayField(quoteEscaper.Replace(path))
+	if screenedField(path) == displayField(path) && screenedField(quoteEscaper.Replace(path)) == shown && utf8.RuneCountInString(shown) <= fieldCapRunes {
+		return `the denied plan was saved for reference at "` + shown + `"`
+	}
+	return fallback
+}
 
 // guardExistingPlan refuses to proceed when locking would discard durable state.
 // An absent lock or AgentFlow's pristine unlocked scaffold (blank objective, no
@@ -1405,7 +1539,8 @@ func guardExistingPlan(root string) error {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return fmt.Errorf("refusing to plan: cannot read existing %s: %w", path, err)
+		return newIndexRefusal([]string{withErrno("refusing to plan: golem could not read "+lockedPlanRelText, err)},
+			"refusing to plan: cannot read existing %s: %w", path, err)
 	}
 	var existing struct {
 		SchemaVersion *string            `json:"schema_version"`
@@ -1414,17 +1549,21 @@ func guardExistingPlan(root string) error {
 		Locked        *bool              `json:"locked"`
 	}
 	if err := json.Unmarshal(b, &existing); err != nil {
-		return fmt.Errorf("refusing to plan: %s exists but is not valid plan JSON: %w; resolve it via agentflow before planning", path, err)
+		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRelText + " is not valid plan JSON", "resolve it via agentflow before planning"},
+			"refusing to plan: %s exists but is not valid plan JSON: %w; resolve it via agentflow before planning", path, err)
 	}
 	if existing.SchemaVersion == nil || strings.TrimSpace(*existing.SchemaVersion) == "" ||
 		existing.Objective == nil || existing.Steps == nil || existing.Locked == nil {
-		return fmt.Errorf("refusing to plan: %s is not the recognized AgentFlow scaffold; resolve it before planning", path)
+		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRelText + " is not the recognized AgentFlow scaffold", "resolve it before planning"},
+			"refusing to plan: %s is not the recognized AgentFlow scaffold; resolve it before planning", path)
 	}
 	if *existing.Locked {
-		return fmt.Errorf("refusing to plan: %s is already locked; use agentflow to reset the run before re-planning", path)
+		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRelText + " is already locked", "use agentflow to reset the run before re-planning"},
+			"refusing to plan: %s is already locked; use agentflow to reset the run before re-planning", path)
 	}
 	if strings.TrimSpace(*existing.Objective) != "" || len(*existing.Steps) > 0 {
-		return fmt.Errorf("refusing to plan: %s holds an unlocked draft; resolve it via agentflow before planning", path)
+		return newIndexRefusal([]string{"refusing to plan: " + lockedPlanRelText + " holds an unlocked draft", "resolve it via agentflow before planning"},
+			"refusing to plan: %s holds an unlocked draft; resolve it via agentflow before planning", path)
 	}
 	return nil
 }
@@ -1476,7 +1615,8 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 		if errors.Is(err, errAgentflowAuthoringUnsupported) {
 			return err
 		}
-		return fmt.Errorf("acquire planner lock: %w", err)
+		return newIndexRefusal([]string{withErrno("golem could not take the -goal planning lock in the temporary directory", err)},
+			"acquire planner lock: %w", err)
 	}
 	defer release()
 
@@ -1514,7 +1654,7 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 	}
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
-		return fmt.Errorf("planner workspace: %w", err)
+		return newIndexRefusal([]string{withErrno("golem could not open the workspace for planning", err)}, "planner workspace: %w", err)
 	}
 	ws.SetScopeGuard(func(rel string, _ bool) error { return denyProofState(rel) })
 
@@ -1566,7 +1706,8 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 				"%w (failed to save the denied plan for reference: %v)", errPlannerApprovalDenied, as.deniedPlanSaveErr)
 		}
 		if as.deniedPlanPath != "" {
-			return fmt.Errorf("%w; denied plan saved for reference: %s", errPlannerApprovalDenied, as.deniedPlanPath)
+			return newIndexRefusal([]string{plannerApprovalDeniedText, deniedPlanSavedFact(as.deniedPlanPath)},
+				"%w; denied plan saved for reference: %s", errPlannerApprovalDenied, as.deniedPlanPath)
 		}
 		return errPlannerApprovalDenied
 	case as.terminalErr != nil:
@@ -1575,17 +1716,20 @@ func runAgentflowAuthorWithClient(ctx context.Context, stdout, stderr io.Writer,
 		_, _ = fmt.Fprint(stderr, rejectedPlanSummary(as.lastDiags))
 		return errPlannerRejected
 	case runErr != nil && !errors.Is(runErr, context.Canceled):
-		return runErr
+		// golem's words lead, then one safe cause, never the run error's
+		// text; its lifecycle facts are the outer view's (#917 I3-B15).
+		rest, _ := withoutLifecycle(runErr)
+		return newIndexRefusal([]string{phaseFailureText(rest, "the planner's model run failed")}, "%w", runErr)
 	case errors.Is(runErr, context.Canceled):
 		// The loop was cancelled with no locked plan, diagnostics, or terminal
 		// error recorded: an operator interrupt (a successful/exhausted submit is
 		// handled by the cases above, which set those fields before cancelling).
-		return errPlannerInterrupted
+		return as.interruptedError()
 	default:
 		// runErr is nil here: the cases above take every non-nil error, so
 		// StopReason is meaningful (#611).
 		if res.StopReason != agent.Completed {
-			return fmt.Errorf("%w: %w", errPlannerNoSubmission, &runStoppedError{reason: res.StopReason})
+			return &plannerNoSubmissionError{stop: &runStoppedError{reason: res.StopReason}}
 		}
 		return errPlannerNoSubmission
 	}

@@ -43,10 +43,9 @@ import (
 // or call that holds a second sink call, beside it or nested in it, fails:
 //
 //	//golem:machine-line <reason>    a machine or model-facing writer
-//	//golem:pending-917 C <reason>   a site PR C fixes (and unmarks)
 //
-// PR B fixed and unmarked every pending-917 B site, so a B marker is now
-// malformed: a new one fails like a misspelled marker.
+// PRs B and C fixed and unmarked every pending-917 site, so a pending marker
+// of any PR is now malformed: a new one fails like a misspelled marker.
 //
 // A marker without a reason, a misspelled marker and a marker that exempts
 // nothing all fail. A string formatted earlier and printed later, or an error
@@ -142,7 +141,7 @@ func TestHumanLineGuardSelfCheck(t *testing.T) {
 		{"func literal body is its own statement", `fmt.Fprintln(w, run(func() error { return err }))`, nil},
 		{"machine marker trailing", `fmt.Fprintln(w, err) //golem:machine-line -json stdout`, nil},
 		{"machine marker above", "//golem:machine-line the model reads this\nfmt.Fprintln(w, err)", nil},
-		{"pending marker", "//golem:pending-917 C §7.5 MCP startup warning\nfmt.Fprintln(w, err)", nil},
+		{"pending marker for PR C is closed", "//golem:pending-917 C §7.5 MCP startup warning\nfmt.Fprintln(w, err)", []string{"malformed marker", "err"}},
 		{"pending marker for PR B is closed", "//golem:pending-917 B §7.4 status line\nfmt.Fprintln(w, err)", []string{"malformed marker", "err"}},
 		{"marker covers one call", "//golem:machine-line one\nfmt.Fprintln(w, err)\nfmt.Fprintln(w, err)", []string{"err"}},
 		{"trailing marker does not reach the next line", "fmt.Fprintln(w, err) //golem:machine-line one\nfmt.Fprintln(w, err)", []string{"err"}},
@@ -220,7 +219,6 @@ var (
 	errNamePattern  = regexp.MustCompile(`^(err|.*Err|.*err)$`)
 	markerLike      = regexp.MustCompile(`(?i)^//\s*golem[\s:_-]*(machine|pending)|^//golem:`)
 	machineMarker   = regexp.MustCompile(`^//golem:machine-line \S`)
-	pendingMarker   = regexp.MustCompile(`^//golem:pending-917 C \S`)
 	notErrorIdents  = map[string]bool{"stderr": true, "Stderr": true}
 	fmtWriterFuncs  = map[string]int{"Fprint": 1, "Fprintf": 1, "Fprintln": 1, "Print": 0, "Printf": 0, "Println": 0}
 	ioWriterFuncs   = map[string]int{"WriteString": 1}
@@ -265,11 +263,9 @@ func humanLineFindings(fset *token.FileSet, name string, src []byte) ([]string, 
 			kind := ""
 			if machineMarker.MatchString(c.Text) {
 				kind = "machine-line"
-			} else if pendingMarker.MatchString(c.Text) {
-				kind = "pending-917 C"
 			}
 			if kind == "" {
-				findings = append(findings, pos.String()+": malformed marker "+strconv.Quote(c.Text)+"; want //golem:machine-line <reason> or //golem:pending-917 C <reason>")
+				findings = append(findings, pos.String()+": malformed marker "+strconv.Quote(c.Text)+"; want //golem:machine-line <reason>")
 				continue
 			}
 			markers[pos.Line] = &humanMarker{kind: kind, pos: pos}

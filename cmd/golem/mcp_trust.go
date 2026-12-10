@@ -33,6 +33,11 @@ type pinStoreError struct{ cause error }
 
 func (e *pinStoreError) Error() string { return "mcp: pin store unavailable; " + mcpPinStoreHint }
 
+// humanFacts are its text: golem's words, never the cause's.
+func (e *pinStoreError) humanFacts() []string {
+	return []string{"mcp: pin store unavailable", mcpPinStoreHint}
+}
+
 func (e *pinStoreError) Is(target error) bool {
 	return (target == datadir.ErrNoDataDir || target == pathguard.ErrInsideRoot) && errors.Is(e.cause, target)
 }
@@ -60,7 +65,7 @@ func asPinStoreError(err error) *pinStoreError {
 
 func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 || (args[0] != "inspect" && args[0] != "approve") {
-		return errors.New("usage: golem mcp inspect|approve [-root .] -mcp-stdio 'alias=command args'|-mcp-http 'alias=https://endpoint' [-mcp-env 'alias=NAME,...'] [-digest sha256:… -connection hmac-sha256:…]")
+		return golemText("usage: golem mcp inspect|approve [-root .] -mcp-stdio 'alias=command args'|-mcp-http 'alias=https://endpoint' [-mcp-env 'alias=NAME,...'] [-digest sha256:… -connection hmac-sha256:…]")
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("golem mcp "+action, flag.ContinueOnError)
@@ -85,16 +90,16 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			fs.PrintDefaults()
 			return flag.ErrHelp
 		}
-		return errors.New("mcp: invalid command flags")
+		return golemText("mcp: invalid command flags")
 	}
 	if len(selection) > 0 {
-		return errors.New("mcp: inspect and approve do not take -mcp-tools; they always review the complete catalog")
+		return golemText("mcp: inspect and approve do not take -mcp-tools; they always review the complete catalog")
 	}
 	if strings.TrimSpace(*root) == "" {
-		return errors.New("mcp: -root must not be empty")
+		return golemText("mcp: -root must not be empty")
 	}
 	if fs.NArg() != 0 || len(stdio)+len(httpFlags) != 1 {
-		return errors.New("mcp: exactly one -mcp-stdio or -mcp-http server is required")
+		return golemText("mcp: exactly one -mcp-stdio or -mcp-http server is required")
 	}
 	spec := ""
 	if len(stdio) == 1 {
@@ -103,14 +108,14 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		spec = httpFlags[0]
 	}
 	if alias, _ := splitAlias(strings.TrimSpace(spec)); alias == "" {
-		return errors.New("mcp: explicit alias= is required; use the alias from the startup notice")
+		return golemText("mcp: explicit alias= is required; use the alias from the startup notice")
 	}
 	servers, err := parseMCPServers(stdio, httpFlags)
 	if err != nil {
-		return errors.New("mcp: invalid server specification")
+		return golemText("mcp: invalid server specification")
 	}
 	if servers, err = withMCPPolicy(*root, servers, len(stdio), envFlags); err != nil {
-		return fmt.Errorf("mcp: %w", err)
+		return withLead("mcp: ", err)
 	}
 	pins, err := openMCPPins(*root)
 	if err != nil {
@@ -123,7 +128,7 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		inspection, err = mcpclient.Approve(ctx, mcpClientImpl(), servers[0], pins, mcpclient.ApprovalDigests{Catalog: digest, Connection: connection})
 	}
 	if err != nil {
-		return err
+		return mcpTrustRefusal(err, action)
 	}
 	if action == "inspect" {
 		_, err = fmt.Fprint(stdout, inspection.String())
@@ -134,6 +139,26 @@ func runMCPTrust(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		line += "; " + diff
 	}
 	_, err = fmt.Fprintln(stderr, line)
+	return err
+}
+
+// mcpTrustRefusal is inspect's or approve's failure with golem's facts (#917
+// §7.5): a refusal from its approved fields, a malformed approval digest as
+// the flag's required form. Error() and the chain are err's; any other error
+// is returned as it is.
+func mcpTrustRefusal(err error, action string) error {
+	var refusal *mcpclient.AdmissionError
+	if errors.As(err, &refusal) {
+		return newIndexRefusal(mcpRefusalFacts(refusal, action), "%w", err)
+	}
+	var input *mcpclient.ApprovalInputError
+	if errors.As(err, &input) {
+		form := "-digest must be sha256:"
+		if input.Field == "connection" {
+			form = "-connection must be hmac-sha256:"
+		}
+		return newIndexRefusal([]string{form + " followed by 64 lowercase hex digits", "copy it from golem mcp inspect"}, "%w", err)
+	}
 	return err
 }
 

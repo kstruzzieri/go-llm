@@ -79,10 +79,10 @@ func runWorkbench(ctx context.Context, args []string, stdin io.Reader, out, errO
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		return fmt.Errorf("golem workbench: %w", err)
+		return withLead("golem workbench: ", err)
 	}
 	if fs.NArg() > 0 {
-		return errors.New("golem workbench: unexpected argument (run with -help for usage)")
+		return golemText("golem workbench: unexpected argument (run with -help for usage)")
 	}
 	return runWorkbenchWithDeps(ctx, configPath, stdin, out, errOut, defaultWorkbenchDeps())
 }
@@ -102,7 +102,7 @@ func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reade
 	}
 
 	if !deps.outIsTTY(out) {
-		return errors.New("golem workbench: needs a terminal on stdout so the capability link is never logged")
+		return golemText("golem workbench: needs a terminal on stdout so the capability link is never logged")
 	}
 
 	src, err := newOpsSource(configPath, deps.interval)
@@ -120,13 +120,13 @@ func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reade
 		GracefulWindow: deps.gracefulWindow,
 	})
 	if err != nil {
-		return fmt.Errorf("golem workbench: %w", err)
+		return newIndexRefusal([]string{withErrno("the workbench could not listen on a loopback port", err)}, "golem workbench: %w", err)
 	}
 
 	link, err := srv.MintLaunchURL()
 	if err != nil {
 		_ = srv.Shutdown(context.Background())
-		return fmt.Errorf("golem workbench: %w", err)
+		return newIndexRefusal([]string{withErrno("a launch link could not be minted", err)}, "golem workbench: %w", err)
 	}
 
 	runCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -173,19 +173,19 @@ func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reade
 			_, err := io.WriteString(out, s)
 			return err
 		}
-		action := "write launch link"
+		action, failed := "write launch link", "the launch link could not be written"
 		err := writeLine(link + "\n" + instructions + "\n")
 		if err == nil {
 			close(linkPrinted)
 			if interactive && runCtx.Err() == nil {
-				action = "write terminal output"
+				action, failed = "write terminal output", "the workbench's terminal output could not be written"
 				lines := make(chan string)
 				go readWorkbenchCommands(runCtx, stdin, lines)
 				err = runWorkbenchControls(runCtx, lines, srv, writeLine)
 			}
 		}
 		if err != nil && runCtx.Err() == nil {
-			terminalErr <- fmt.Errorf("golem workbench: %s: %w", action, err)
+			terminalErr <- newIndexRefusal([]string{withErrno(failed, err)}, "golem workbench: %s: %w", action, err)
 			cancel()
 		}
 	}()

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +52,7 @@ func newObserv(getenv func(string) string, root string, trace, telemetry bool, c
 			return nil, err
 		}
 		if err := os.MkdirAll(o.traceDir, sessionDirMode); err != nil {
-			return nil, fmt.Errorf("golem: create trace dir: %w", err)
+			return nil, newIndexRefusal([]string{withErrno("the trace folder "+dataPathFact(o.traceDir)+" could not be created", err)}, "golem: create trace dir: %w", err)
 		}
 	}
 	if telemetry {
@@ -59,11 +60,37 @@ func newObserv(getenv func(string) string, root string, trace, telemetry bool, c
 		if err := validatePathOutsideWorkspace(o.telemetryPath, root); err != nil {
 			return nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(o.telemetryPath), sessionDirMode); err != nil {
-			return nil, fmt.Errorf("golem: create telemetry dir: %w", err)
+		dir := filepath.Dir(o.telemetryPath)
+		if err := os.MkdirAll(dir, sessionDirMode); err != nil {
+			return nil, newIndexRefusal([]string{withErrno("the telemetry folder "+dataPathFact(dir)+" could not be created", err)}, "golem: create telemetry dir: %w", err)
 		}
 	}
 	return o, nil
+}
+
+// observSetupError is main's observability boundary: Error() and chain as
+// the fmt.Errorf it replaced, one wrapper over newObserv's error, with the
+// lead on its facts (#917 I3). newObserv returns its data-directory and
+// workspace refusals bare, as before #917, so their words are built here; the
+// path inside the workspace is the trace folder when -trace is on and it
+// resolves inside, else the telemetry file, the order newObserv checks them.
+func observSetupError(err error, getenv func(string) string, root string, trace bool) error {
+	const lead = "golem: observability setup: "
+	if len(firstHumanFacts(err)) > 0 {
+		return withLead(lead, err)
+	}
+	path := ""
+	if base, berr := dataDirBase(getenv); berr == nil {
+		path = filepath.Join(base, "golem", "telemetry.jsonl")
+		if traceDir := filepath.Join(base, "golem", "traces"); trace && validatePathOutsideWorkspace(traceDir, root) != nil {
+			path = traceDir
+		}
+	}
+	facts := slices.Clone((&dataPathError{path: path, err: err}).humanFacts())
+	if len(facts) > 0 {
+		facts[0] = strings.TrimPrefix(lead, "golem: ") + facts[0]
+	}
+	return newIndexRefusal(facts, lead+"%w", err)
 }
 
 // nextRunID mints a per-turn id: <unix-millis>-<pid>-<counter>. Deterministic

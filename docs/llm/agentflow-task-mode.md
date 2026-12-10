@@ -63,7 +63,9 @@ that route is visible. When a rejected lock leads to a repaired
 resubmission, the second preview appends a line-level delta against the previous
 one. A denial, EOF, or interruption before any approved submission leaves
 AgentFlow proof state unchanged; a denial also saves the compiled plan to a temp
-file named in the error so the authoring work can be inspected or adapted.
+file named in the error so the authoring work can be inspected or adapted (a
+path too long to print whole is named by its pattern,
+`golem-denied-plan-*.json` in the temporary directory).
 Approval initializes AgentFlow, locks `.agent/plan.lock.json`, and asks
 AgentFlow to materialize the exact validated candidate through
 `workflow-contract --from-json`. Golem never writes
@@ -178,6 +180,8 @@ Inspect a workspace without changing AgentFlow state:
 golem -root <workspace> -agentflow-status
 golem -root <workspace> -agentflow-status -json
 ```
+
+If planning used `-agentflow-src` or `-agentflow-env`, pass those options again so status uses the same AgentFlow runner.
 
 For a state Golem can resume or report (exit `0` or `2`), human status shows
 the authoritative `next-action` state and reason, current step/gate, attempt
@@ -576,7 +580,7 @@ worktree's ledger: the cohort fails, the worktree is preserved and its path
 printed, and the canonical ledger is untouched.
 
 Planning mode names a stop reason too:
-`golem: the planner did not submit a plan: agent run stopped: step_cap_reached`.
+`golem: the planner did not submit a plan; the agent run stopped: step_cap_reached`.
 
 #### Timed-out gates
 
@@ -951,6 +955,14 @@ those source bytes, and lets AgentFlow perform dry-run then real ledger
 aggregation; AgentFlow does not merge source files. Dependent work then
 continues serially in the canonical root, which calls `finish-run` exactly
 once.
+
+A worker change that is, or is referenced by, an agent instruction or
+harness file (see [Harness files always prompt](../golem.md#harness-files-always-prompt)) refuses the
+whole promotion before any byte is applied: `agentflow task failed: golem
+refused to promote the parallel workers' changes: a changed file is, or is
+referenced by, an agent instruction or harness file, or could not be verified;
+the worker worktrees were preserved`. It names no path, since the covered
+file and its reference are names the repository chose.
 
 Deterministic promotion, dry-run, or collision failures roll back canonical
 promotion. A collision the real aggregation finds prints `agentflow task

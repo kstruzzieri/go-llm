@@ -364,7 +364,7 @@ func (j *checkpointJournal) recoverStartup(ctx context.Context, emit func(string
 		unconfirmed := 0
 		for _, f := range g.files {
 			if !f.forwardMutationID.Valid || f.forwardMutationID.String == "" {
-				return errors.New("golem: checkpoint has no verifiable forward intent")
+				return newIndexRefusal([]string{"an unfinished checkpoint has no verifiable intent, so recovery stopped"}, "golem: checkpoint has no verifiable forward intent")
 			}
 			entry, err := j.store.loadReceipt(ctx, f.forwardMutationID.String)
 			if err != nil {
@@ -389,7 +389,9 @@ func (j *checkpointJournal) recoverStartup(ctx context.Context, emit func(string
 			}
 			live, err := j.liveState(f.path)
 			if err != nil {
-				return fmt.Errorf("golem: checkpoint recovery cannot classify %s: %w", checkpointDisplayText(f.path), checkpointDisplayError{cause: err})
+				// The path came from a model's tool call: screened and capped.
+				return newIndexRefusal([]string{withErrno("checkpoint recovery could not classify "+cappedUndoPath(f.path), err)},
+					"golem: checkpoint recovery cannot classify %s: %w", checkpointDisplayText(f.path), checkpointDisplayError{cause: err})
 			}
 			if live.equal(undoTargetFrom(live, f)) {
 				if err := j.store.recoverDropIntent(ctx, f.id); err != nil {
@@ -446,6 +448,14 @@ func undoPathText(path string) string {
 		return withheldPathText
 	}
 	return text
+}
+
+// cappedUndoPath is undoPathText, capped as a field on a failure line.
+func cappedUndoPath(path string) string {
+	if undoPathText(path) == withheldPathText {
+		return withheldPathText
+	}
+	return cappedField(path)
 }
 
 // checkpointDisplayError keeps errors.Is/As working while preventing a nested

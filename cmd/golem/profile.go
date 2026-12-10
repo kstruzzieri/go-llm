@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -65,23 +65,23 @@ func validateSandboxFlags(f flags) error {
 		case "host", "seatbelt", "bwrap":
 		default:
 			// Value-free on purpose, like validateProfile.
-			return errors.New("golem: -sandbox must be host, seatbelt, or bwrap")
+			return golemText("golem: -sandbox must be host, seatbelt, or bwrap")
 		}
 	}
 	if f.sandboxNetworkSet && f.sandboxNetwork != "denied" && f.sandboxNetwork != "allowed" {
-		return errors.New("golem: -sandbox-network must be denied or allowed")
+		return golemText("golem: -sandbox-network must be denied or allowed")
 	}
 	if agentflowMode(f) {
 		if f.sandboxSet {
-			return errors.New("golem: -sandbox does not apply to " + afModes)
+			return golemText("golem: -sandbox does not apply to " + afModes)
 		}
 		if f.sandboxNetworkSet {
-			return errors.New("golem: -sandbox-network does not apply to " + afModes)
+			return golemText("golem: -sandbox-network does not apply to " + afModes)
 		}
 	}
 	policy := resolveSandbox(f)
 	if f.sandboxNetworkSet && !nativeSandbox(policy) {
-		return errors.New("golem: -sandbox-network requires -sandbox seatbelt or -sandbox bwrap")
+		return golemText("golem: -sandbox-network requires -sandbox seatbelt or -sandbox bwrap")
 	}
 	for _, opt := range []struct {
 		set  bool
@@ -93,7 +93,7 @@ func validateSandboxFlags(f flags) error {
 		{f.sandboxDeveloperDir, "-sandbox-developer-dir"},
 	} {
 		if opt.set && policy.Runtime != agenttools.SandboxRuntimeSeatbelt {
-			return errors.New("golem: " + opt.flag + " requires -sandbox seatbelt")
+			return golemText("golem: " + opt.flag + " requires -sandbox seatbelt")
 		}
 	}
 	// An empty value is usually an unset variable or a failed $(go env ...);
@@ -107,13 +107,13 @@ func validateSandboxFlags(f flags) error {
 		{f.sandboxTempEnv, "-sandbox-temp-env"},
 	} {
 		if slices.Contains(opt.vals, "") {
-			return errors.New("golem: " + opt.flag + " must not be empty")
+			return golemText("golem: " + opt.flag + " must not be empty")
 		}
 	}
 	for _, kv := range f.sandboxEnv {
 		if !strings.Contains(kv, "=") {
 			// Value-free: the library's table refuses the rest at startup.
-			return errors.New("golem: -sandbox-env must be NAME=VALUE")
+			return golemText("golem: -sandbox-env must be NAME=VALUE")
 		}
 	}
 	if !nativeSandbox(policy) {
@@ -136,7 +136,7 @@ func validateSandboxFlags(f flags) error {
 		{f.grounding, "-grounding"},
 	} {
 		if req.set {
-			return errors.New("golem: -sandbox " + f.sandbox + " does not admit " + req.flag)
+			return golemText("golem: -sandbox " + f.sandbox + " does not admit " + req.flag)
 		}
 	}
 	return nil
@@ -181,7 +181,10 @@ func declareToolchain(ctx context.Context, policy agenttools.SandboxConfig, f fl
 			typed[i], err = filepath.Abs(root)
 		}
 		if err != nil {
-			return policy, fmt.Errorf("golem: -sandbox-read-root: %w", err)
+			return policy, newIndexRefusal([]string{
+				withErrno("-sandbox-read-root "+cappedQuotedField(root)+" is not usable as a toolchain root", err),
+				"pass a toolchain directory outside the workspace and golem's data stores"},
+				"golem: -sandbox-read-root: %w", err)
 		}
 		roots[i] = canon
 	}
@@ -195,7 +198,7 @@ func declareToolchain(ctx context.Context, policy agenttools.SandboxConfig, f fl
 	if f.sandboxDeveloperDir {
 		dir, err := activeDeveloperDirectory(ctx)
 		if err != nil {
-			return policy, fmt.Errorf("golem: -sandbox-developer-dir: %w", err)
+			return policy, newIndexRefusal(developerDirFacts(err), "golem: -sandbox-developer-dir: %w", err)
 		}
 		policy.DeveloperDirectory = dir
 	}
@@ -219,6 +222,52 @@ func rebaseUnderRoot(path string, typed, canon []string) string {
 		}
 	}
 	return out
+}
+
+// developerDirFacts is a failed -sandbox-developer-dir in golem's words:
+// macOS's own requirement, the Command Line Tools repair when Xcode is
+// selected, else errno words. Never xcode-select's output: its stderr rides in
+// the error's text.
+func developerDirFacts(err error) []string {
+	switch {
+	case runtime.GOOS != "darwin":
+		return []string{"-sandbox seatbelt needs macOS"}
+	case errors.Is(err, errors.ErrUnsupported):
+		return []string{"-sandbox-developer-dir needs the standalone Command Line Tools as the active developer directory",
+			`run "sudo xcode-select --switch /Library/Developer/CommandLineTools", then run golem again`}
+	}
+	return []string{withErrno("-sandbox-developer-dir: the active developer directory could not be read", err)}
+}
+
+// sandboxRefusal is a native sandbox ValidateSandbox refused for this host:
+// the OS the runtime needs when this is not it, else the runtime with errno
+// words, then the repairs, the declared toolchain's first. strict marks the
+// network-denied copy -strict-approval checks. Error() is the text it
+// replaced, and it unwraps to err.
+func sandboxRefusal(policy agenttools.SandboxConfig, strict bool, err error) error {
+	rt := string(policy.Runtime) // validated: seatbelt or bwrap
+	var facts []string
+	switch {
+	case policy.Runtime == agenttools.SandboxRuntimeBwrap && runtime.GOOS != "linux":
+		facts = []string{"-sandbox bwrap needs Linux"}
+	case policy.Runtime == agenttools.SandboxRuntimeSeatbelt && runtime.GOOS != "darwin":
+		facts = []string{"-sandbox seatbelt needs macOS"}
+	default:
+		facts = []string{withErrno("-sandbox "+rt+" could not be set up for this workspace", err)}
+		if len(policy.ReadOnlyRoots)+len(policy.Env)+len(policy.TempEnv) > 0 {
+			facts = append(facts, "check the -sandbox-read-root, -sandbox-env and -sandbox-temp-env values")
+		}
+		if policy.Runtime == agenttools.SandboxRuntimeBwrap {
+			facts = append(facts, "check that bubblewrap is installed at /usr/bin/bwrap and user namespaces are allowed, or run without -sandbox")
+		} else {
+			facts = append(facts, "check that sandbox-exec runs on this Mac, or run without -sandbox")
+		}
+	}
+	if strict {
+		facts[0] = "with -strict-approval, " + facts[0]
+		return newIndexRefusal(facts, "golem: sandbox: network-denied variant for -strict-approval: %w", err)
+	}
+	return newIndexRefusal(facts, "golem: sandbox: %w", err)
 }
 
 // validateSandbox is agenttools.ValidateSandbox, replaceable only by this
@@ -250,20 +299,20 @@ func validateProfile(f flags) error {
 	p, err := golemruntime.ParseProfile(f.profile)
 	if err != nil {
 		// Value-free on purpose, like parseQuietly: argv may hold a secret.
-		return errors.New("golem: -profile must be inspect, preview, or trusted")
+		return golemText("golem: -profile must be inspect, preview, or trusted")
 	}
 	if agentflowMode(f) {
-		return errors.New("golem: -profile does not apply to AgentFlow modes (-plan, -goal, -agentflow-status, -agentflow-resume)")
+		return golemText("golem: -profile does not apply to AgentFlow modes (-plan, -goal, -agentflow-status, -agentflow-resume)")
 	}
 	switch p {
 	case golemruntime.ProfilePreview:
-		return errors.New("golem: Preview unavailable: staged-workspace runtime requires #388/#389")
+		return golemText("golem: Preview unavailable: staged-workspace runtime requires #388/#389")
 	case golemruntime.ProfileInspect:
 		// -no-session only stops -agent-memory selecting a profile; against an
 		// explicit -profile inspect it is still a conflict (spec section 4).
 		f.noSession = false
 		if opt := trustedOptIn(f); opt != "" {
-			return errors.New("golem: -profile inspect conflicts with " + opt)
+			return golemText("golem: -profile inspect conflicts with " + opt)
 		}
 	}
 	return nil

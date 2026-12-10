@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -753,4 +754,47 @@ func TestWorkbenchBlockedTerminalOutput(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSubcommandRefusalFactsWorkbench: the workbench rows only a producer
+// reaches (#917 I4-W4 behind the terminal check, W7 a failed write) print
+// golem's words and at most errno words on main's line, Error() unchanged.
+func TestSubcommandRefusalFactsWorkbench(t *testing.T) {
+	deps := workbenchDeps{outIsTTY: func(io.Writer) bool { return true }, inIsTTY: func(io.Reader) bool { return false }}
+	t.Run("I4-W4 models.json", func(t *testing.T) {
+		err := runWorkbenchWithDeps(t.Context(), t.TempDir()+"/missing.json", strings.NewReader(""), io.Discard, io.Discard, deps)
+		if err == nil || err.Error() != "golem workbench: models.json not loaded: io" {
+			t.Fatalf("err = %v", err)
+		}
+		if got := lineC2(t, err); got != "golem: golem workbench: models.json not loaded: io\n" {
+			t.Errorf("line = %q", got)
+		}
+		if !describeFailure(err).recognized() {
+			t.Error("main's line is not golem's words")
+		}
+	})
+	t.Run("I4-W7 launch link write", func(t *testing.T) {
+		f := opsfixture.NewLlamaSwap(t)
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Close() // every write now fails with EPIPE
+		defer func() { _ = w.Close() }()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		err = runWorkbenchWithDeps(ctx, fixtureConfig(t, f.URL()), strings.NewReader(""), w, io.Discard, deps)
+		if err == nil || !strings.HasPrefix(err.Error(), "golem workbench: write launch link: ") || !errors.Is(err, syscall.EPIPE) {
+			t.Fatalf("err = %v", err)
+		}
+		if got := lineC2(t, err); got != "golem: the launch link could not be written (broken pipe)\n" {
+			t.Errorf("line = %q", got)
+		}
+		if !describeFailure(err).recognized() {
+			t.Error("main's line is not golem's words")
+		}
+		if exitCodeFor(err) != 1 {
+			t.Errorf("exit = %d", exitCodeFor(err))
+		}
+	})
 }

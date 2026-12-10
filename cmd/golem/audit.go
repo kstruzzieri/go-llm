@@ -123,8 +123,7 @@ func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 		// refused entry's one-based position, never its value. AgentFlow
 		// checks each name alone, in order, so the first name it refuses
 		// alone is the one it refused.
-		pos := 1 + slices.IndexFunc(f.agentflowEnv, func(name string) bool { return agentflow.ValidateEnvNames([]string{name}) != nil })
-		return auditFlags{}, auditFlagFailure(fmt.Sprintf("-agentflow-env entry %d is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names", pos),
+		return auditFlags{}, auditFlagFailure(agentflowEnvRefusalFact(f.agentflowEnv),
 			"golem audit: -agentflow-env: %w", err)
 	}
 	switch f.scope {
@@ -134,6 +133,15 @@ func parseAuditFlags(args []string, output io.Writer) (auditFlags, error) {
 			"golem audit: invalid -scope %q (want all, workspace, memory, or proofs)", f.scope)
 	}
 	return f, nil
+}
+
+// agentflowEnvRefusalFact is the sentence for a refused -agentflow-env list:
+// the refused entry's one-based position, never its value. AgentFlow checks
+// each name alone, in order, so the first name it refuses alone is the one it
+// refused. Audit and the main flags both print it.
+func agentflowEnvRefusalFact(names []string) string {
+	pos := 1 + slices.IndexFunc(names, func(name string) bool { return agentflow.ValidateEnvNames([]string{name}) != nil })
+	return fmt.Sprintf("-agentflow-env entry %d is refused; pass variable names only (values are read from the environment), not runner-owned or AGENTFLOW_ names", pos)
 }
 
 func runAudit(ctx context.Context, args []string, out, errOut io.Writer) error {

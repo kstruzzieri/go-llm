@@ -14,7 +14,8 @@ import (
 )
 
 // TestFinishCLIMatchesMain pins main's final writer (#917): every exit path
-// writes today's bytes and returns today's code.
+// writes its bytes and returns today's code; an error golem cannot name reads
+// "golem stopped".
 func TestFinishCLIMatchesMain(t *testing.T) {
 	plain := errors.New("boom")
 	cases := []struct {
@@ -34,8 +35,8 @@ func TestFinishCLIMatchesMain(t *testing.T) {
 		{"agentflow task failed", errAgentflowTaskFailed, "", 1},
 		{"source failed", errSourceFailed, "", 1},
 		{"reported models cancellation", &reportedModelsCancellation{}, "", 1},
-		{"unrecognized", plain, "golem: boom\n", 1},
-		{"usage error", wrapUsageError(plain), "golem: boom\n", 2},
+		{"unrecognized", plain, "golem: golem stopped\n", 1},
+		{"usage error", wrapUsageError(plain), "golem: golem stopped\n", 2},
 		{"golem facts", errors.Join(plain, newUsageError([]string{"-p requires a non-empty prompt"}, "golem: -p requires a non-empty prompt")),
 			"golem: -p requires a non-empty prompt\n", 2},
 	}
@@ -110,8 +111,8 @@ func TestDenialRepairFinalLine(t *testing.T) {
 }
 
 // TestFatalFactsBranch: main's line prints golem's facts when the failure view
-// vouches for them, whatever rides beside; an error golem cannot name keeps
-// today's text until main's fallback is inventoried.
+// vouches for them, whatever rides beside; an error golem cannot name reads
+// "golem stopped", never its own text.
 func TestFatalFactsBranch(t *testing.T) {
 	facts := newUsageError([]string{"-p requires a non-empty prompt"}, "golem: -p requires a non-empty prompt")
 	canary := &agent.BlockedError{Findings: []agent.Finding{{Interceptor: "canary", Verdict: agent.VerdictAbort, Detail: hostileText}}}
@@ -125,7 +126,7 @@ func TestFatalFactsBranch(t *testing.T) {
 		{"golem facts with a lifecycle failure", errors.Join(facts, &lineSourceCloseError{cause: errors.New(hostileText)}),
 			"golem: -p requires a non-empty prompt; the terminal may not have been restored\n", 2},
 		{"protected run", errors.Join(canary, errors.New(hostileText)), "golem: run aborted: canary detected outside system instructions\n", 1},
-		{"unrecognized", errors.New(hostileText), "golem: " + hostileText + "\n", 1},
+		{"unrecognized", errors.New(hostileText), "golem: golem stopped\n", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer

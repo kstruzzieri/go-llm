@@ -31,6 +31,7 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/internal/secretscan/secrettest"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/ollama"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -1025,7 +1026,7 @@ func TestChangedErrorChains(t *testing.T) {
 			t.Error("consumer targets changed")
 		}
 		// A path with no credential-shaped name keeps its cleaned bytes.
-		if got, want := describeFailure(err).line("x"), displayField(path)+" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"; got != want {
+		if got, want := describeFailure(err).line("x"), dataPathFact(path)+" resolves inside this workspace; set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"; got != want {
 			t.Errorf("human = %q, want %q", got, want)
 		}
 	})
@@ -1115,6 +1116,74 @@ func TestScreenedFieldBothSpellings(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestDataPathFactBounded: a failure fact's data path is screened, then kept
+// within the field cap without cutting a path partway (#917 I5): a long path
+// prints as "…" and its file name, a long file name as a fixed description.
+// dataPathField stays whole for the success lines that name a kept path.
+func TestDataPathFactBounded(t *testing.T) {
+	long := "/" + strings.Repeat("d", 120) + "/golem/signing/agent-ed25519.pem"
+	short := "/home/u/.local/share/golem/checkpoints.db"
+	secret := secretTestValue()
+	for _, tc := range []struct{ name, path, want string }{
+		{"short", short, short},
+		{"long folder", long, "…/agent-ed25519.pem"},
+		{"long folder with a secret", "/" + secret + "/" + strings.Repeat("d", 120) + "/telemetry.jsonl", "…/telemetry.jsonl"},
+		{"secret in a short path", "/home/" + secret + "/golem/traces", "/home/[REDACTED_SECRET]/golem/traces"},
+		{"long file name", "/tmp/" + strings.Repeat("f", 120), "(a path too long to show)"},
+		// filepath.Base of both forms: a trailing separator keeps the name.
+		{"trailing separator", "/" + strings.Repeat("d", 120) + "/cache/", "…/cache"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := dataPathFact(filepath.FromSlash(tc.path)); got != filepath.FromSlash(tc.want) {
+				t.Errorf("dataPathFact = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := dataPathField(long); got != long {
+		t.Errorf("dataPathField cut a path: %q", got)
+	}
+	// A credential assignment whose value runs across the last separator
+	// (#917 NB1): the screen redacts it on the whole path, and the last
+	// element alone holds no key, so it would pass a screen of its own.
+	assign, err := secrettest.Generate("assignment", map[string]string{"key": "token", "len": "32", "seed": "917-nb1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := strings.TrimPrefix(assign, "token=")
+	split := "/" + strings.Repeat("d", 110) + "/token=" + value[:16] + "/" + value[16:]
+	if got := dataPathFact(filepath.FromSlash(split)); got != "(a path too long to show)" {
+		t.Errorf("dataPathFact over a split assignment = %q, want the fixed description", got)
+	}
+	for _, part := range []string{value[:16], value[16:]} {
+		if strings.Contains(dataPathFact(filepath.FromSlash(split)), part) {
+			t.Errorf("the fact holds part of the value: %q", part)
+		}
+	}
+	// A bearer token the whole-path scan steps past (#917 round 3): the
+	// earlier, rejected "Bearer" body runs over the separator and the next
+	// element's "Bearer" label, so only the element's own screen finds the
+	// token. Its body may cross a "/", so this is POSIX-only.
+	if filepath.Separator != '/' {
+		return
+	}
+	low, err := secrettest.Generate("bearer", map[string]string{"len": "8", "entropy": "low", "seed": "917-r3-low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	high, err := secrettest.Generate("bearer", map[string]string{"len": "32", "entropy": "high", "seed": "917-r3-high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimPrefix(high, "Bearer ")
+	bearer := "/" + strings.Repeat("d", 110) + "/" + low + "/" + high
+	if !strings.Contains(dataPathField(bearer), token) || screenedField(high) == displayField(high) {
+		t.Fatalf("fixture %q: want a token the whole-path screen misses and the element's own screen finds", bearer)
+	}
+	if got := dataPathFact(bearer); got != "(a path too long to show)" || strings.Contains(got, token) {
+		t.Errorf("dataPathFact over a stepped-past bearer token = %q, want the fixed description", got)
 	}
 }
 
