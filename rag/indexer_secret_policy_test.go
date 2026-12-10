@@ -428,6 +428,9 @@ func TestIndexFilePolicySupportedKinds(t *testing.T) {
 		{SensitiveSecretAssignment, "token=" + body, "token=[REDACTED_SECRET]"},
 		{SensitivePrivateKey, "-----BEGIN " + "PRIVATE KEY-----\r\nbody\r\n-----END " + "PRIVATE KEY-----", "[REDACTED_SECRET]\r\n\r\n"},
 		{SensitivePaymentCard, "45320198" + "7654321" + "5", "[REDACTED_PAYMENT_CARD]"},
+		{SensitiveBearerToken, "Bearer Bearer " + body, "Bearer Bearer [REDACTED_SECRET]"},
+		{SensitiveGitHubToken, "ghp_ghp_" + body, "ghp_[REDACTED_SECRET]"},
+		{SensitivePrivateKey, "-----BEGIN " + "PRIVATE KEY-----\r\nbody\r\n-----END " + "PRIVATE KEY-----" + "BEGIN " + "PRIVATE KEY-----\r\nbody\r\n-----END " + "PRIVATE KEY-----", "[REDACTED_SECRET]\r\n\r\n\r\n\r\n"},
 	} {
 		t.Run(string(tc.kind), func(t *testing.T) {
 			idx, store, calls := policyTestIndexer(t)

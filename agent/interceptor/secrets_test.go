@@ -41,6 +41,8 @@ func TestSecretsInputBlocksAllKindsAndOrigins(t *testing.T) {
 		{"secret_assignment", "token=" + "aB3dE7fG9hJ2" + "kL4mN6pQ8"},
 		{"private_key", "-----BEGIN " + "PRIVATE KEY-----\nplaceholder\n-----END " + "PRIVATE KEY-----"},
 		{"payment_card", "45320198" + "7654321" + "5"},
+		{"bearer_token", "Bearer Bearer " + "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0"},
+		{"github_token", "ghp_ghp_" + "aB3dE7fG9hJ2" + "kL4mN6"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			for _, origin := range []agent.Origin{agent.OriginUnknown, agent.OriginUser, agent.OriginSystem, agent.OriginModel, agent.OriginWorkspace, agent.OriginForeign, agent.Origin(99)} {
@@ -131,6 +133,7 @@ func secretArgumentCases() []struct {
 	escaped := strings.ReplaceAll(value, "sk-", `\u0073k-`)
 	generic := "aB3dE7fG9hJ2" + "kL4mN6pQ8"
 	github := "ghp_" + "aB3dE7fG9hJ2" + "kL4mN6"
+	bearer := "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0"
 	return []struct {
 		name, raw string
 		kinds     []string
@@ -151,6 +154,9 @@ func secretArgumentCases() []struct {
 		{"nested assignment", `{"p":[{"\u0074oken":"` + generic + `"}]}`, []string{"secret_assignment"}},
 		{"duplicate member preserves first", `{"\u0074oken":"` + generic + `","\u0074oken":null}`, []string{"secret_assignment"}},
 		{"duplicate member preserves last", `{"\u0074oken":null,"\u0074oken":"` + generic + `"}`, []string{"secret_assignment"}},
+		{"bearer label behind a bearer label", `{"p":"Bearer Bearer ` + bearer + `"}`, []string{"bearer_token"}},
+		{"decoded bearer label behind a bearer label", `{"p":"Bearer\u0020Bearer\u0020` + bearer + `"}`, []string{"bearer_token"}},
+		{"provider prefix behind its own prefix", `{"p":"ghp_` + github + `"}`, []string{"github_token"}},
 		{"siblings cannot supply value", `{"\u0074oken":"short","p":"` + generic + `"}`, nil},
 		{"null consumes key", `{"\u0074oken":null,"p":"` + generic + `"}`, nil},
 		{"number consumes key", `{"\u0074oken":1,"p":"` + generic + `"}`, nil},
