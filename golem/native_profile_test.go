@@ -581,6 +581,7 @@ func TestNativePermissionsCopy(t *testing.T) {
 		netAllowed      = "networking explicitly allowed by policy; filesystem limits remain"
 		bwrapMounts     = "reviewed read-only system mounts, workspace/snapshot and private temp"
 		bwrapRoots      = "reviewed read-only system mounts, declared read-only roots, workspace/snapshot and private temp"
+		rootSockets     = "pathname Unix sockets reachable inside the shared workspace or a declared read-only root remain a channel"
 		bwrapCaps       = "all capabilities dropped by the backend"
 		bwrapMemory     = "RLIMIT_AS per-process virtual address space plus separate private tmpfs quotas; not aggregate process-tree memory"
 	)
@@ -637,7 +638,7 @@ func TestNativePermissionsCopy(t *testing.T) {
 		}, CommandPermissions{
 			Runtime: "bwrap", Network: "ip-denied", Limits: []string{
 				"IP network namespace isolated",
-				"pathname Unix sockets reachable inside the shared workspace remain a channel",
+				rootSockets,
 				bwrapRoots, bwrapCaps,
 			},
 			ReadOnlyRoots: []string{"/usr/local/go"},
@@ -862,6 +863,7 @@ func TestCommandPermissionsStrictLine(t *testing.T) {
 	const (
 		strictLine  = "strict approval denies network to commands once a conversation is exposed"
 		unixSockets = "pathname Unix sockets reachable inside the shared workspace remain a channel"
+		rootSockets = "pathname Unix sockets reachable inside the shared workspace or a declared read-only root remain a channel"
 	)
 	for _, tc := range []struct {
 		name   string
@@ -874,6 +876,7 @@ func TestCommandPermissionsStrictLine(t *testing.T) {
 		{"seatbelt allowed", agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeSeatbelt, AllowNetwork: true}, []string{strictLine}},
 		{"bwrap allowed", agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeBwrap, AllowNetwork: true}, []string{strictLine, unixSockets}},
 		{"bwrap allowed with memory cap", agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeBwrap, AllowNetwork: true, MemoryCapMB: 512}, []string{strictLine, unixSockets}},
+		{"bwrap allowed with a root", agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeBwrap, AllowNetwork: true, ReadOnlyRoots: []string{"/usr/local/go"}}, []string{strictLine, rootSockets}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			command := func(strict bool) CommandPermissions {

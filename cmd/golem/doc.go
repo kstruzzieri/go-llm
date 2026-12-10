@@ -75,8 +75,8 @@
 // host Trusted session, a toolchain and caches inside the workspace, or a
 // declared toolchain (below); Golem never widens the policy on its own.
 // Bubblewrap's network denial is ip-denied: pathname Unix sockets inside the
-// shared workspace stay reachable. -sandbox does not confine /consult,
-// git-context helpers, MCP servers or the /edit editor.
+// shared workspace or a declared toolchain root stay reachable. -sandbox does
+// not confine /consult, git-context helpers, MCP servers or the /edit editor.
 //
 // -sandbox seatbelt and -sandbox bwrap can declare a toolchain outside the
 // workspace (#722, #883): -sandbox-read-root, -sandbox-env and
@@ -90,14 +90,16 @@
 // retargeting a link takes effect only at the next startup. A root may not
 // overlap the workspace; may not be or cover home, the temp base (/private/tmp
 // on macOS, /tmp on Linux; $TMPDIR under /private/var/folders on macOS is not
-// refused) or a broad system folder (including /proc, /dev and /sys on Linux);
-// may not be or lie inside go-llm's own go-llm-seatbelt-* and go-llm-scratch-*
-// temp directories; and may not be, cover or lie inside ~/.ssh, ~/.gnupg,
-// ~/.aws, ~/.docker, ~/.kube, ~/.netrc, ~/.config, ~/.claude, ~/.codex,
-// ~/Library/Keychains or Golem's own data and config stores. Those are
-// specific exclusions, not a proof that a root holds nothing sensitive:
-// declare only folders every command may read, and keep their contents
-// trusted, since processes outside Golem can still change them.
+// refused) or a broad system folder (including /proc, /dev, /sys and
+// /run/user on Linux); may not be or lie inside go-llm's own
+// go-llm-seatbelt-* and go-llm-scratch-* temp directories; and may not be,
+// cover or lie inside ~/.ssh, ~/.gnupg, ~/.aws, ~/.docker, ~/.kube, ~/.netrc,
+// ~/.config, ~/.claude, ~/.codex, ~/Library/Keychains or Golem's own data and
+// config stores, nor on Linux $XDG_RUNTIME_DIR (or anything under /run/user),
+// which holds agent sockets. Those are specific exclusions, not a proof that
+// a root holds nothing sensitive: declare only folders every command may
+// read, and keep their contents trusted, since processes outside Golem can
+// still change them.
 // -sandbox-env NAME=VALUE (repeatable) sets a variable from a closed table:
 // GOMODCACHE (a path inside a -sandbox-read-root, respelled under the root's
 // canonical spelling), GOPROXY=off, GOTOOLCHAIN=local and

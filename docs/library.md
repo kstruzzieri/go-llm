@@ -368,7 +368,7 @@ Under strict approval every consequential action in it needs a fresh approval.
 
 | Field | Platforms | Meaning |
 |---|---|---|
-| `ReadOnlyRoots []string` | Seatbelt, Bubblewrap | Canonical folders commands may read and run, never write. |
+| `ReadOnlyRoots []string` | Seatbelt, Bubblewrap | Canonical folders commands may read and run, never write. Under Bubblewrap a Unix socket inside one stays connectable even with network denied. |
 | `DeveloperDirectory string` | Seatbelt only | `""` is off. Otherwise a canonical folder declared like a root; commands also get `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and `PYTHONDONTWRITEBYTECODE=1`, and construction runs the selection-link ownership check. |
 | `Env []SandboxEnv` | Seatbelt, Bubblewrap | Variables from a closed table: `GOMODCACHE` (inside a declared root), `GOPROXY=off`, `GOTOOLCHAIN=local`, `GOFLAGS=-buildvcs=false`. Anything else is refused. |
 | `TempEnv []string` | Seatbelt, Bubblewrap | Variables pointed into each command's private temp; `GOCACHE` becomes `<private temp>/gocache` (`/tmp/gocache` under Bubblewrap). |

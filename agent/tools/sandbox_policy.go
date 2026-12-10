@@ -147,9 +147,13 @@ var toolchainRuntimeTemps = []string{"go-llm-seatbelt-", "go-llm-scratch-"}
 // XDG_DATA_HOME) and, when that is relocated, still under the default
 // ~/.local/share, where old sessions and the signing key may remain; and its
 // config store under the user config directory, derived as os.UserConfigDir
-// does but from home and getenv.
+// does but from home and getenv. Off darwin it also excludes an absolute
+// XDG_RUNTIME_DIR (#883): the user's agent sockets (gpg-agent, the keyring,
+// the session bus) live there, and a read-only bind does not stop a connect.
+// Its default place, /run/user, is refused by bwrapBroadToolchainRoot, so an
+// unset variable does not open it.
 func toolchainExclusions(home string, getenv func(string) string) ([]string, error) {
-	out := make([]string, 0, len(toolchainExcludedHome)+5)
+	out := make([]string, 0, len(toolchainExcludedHome)+6)
 	for _, rel := range toolchainExcludedHome {
 		out = append(out, filepath.Join(home, rel))
 	}
@@ -163,8 +167,13 @@ func toolchainExclusions(home string, getenv func(string) string) ([]string, err
 	config := filepath.Join(home, ".config")
 	if runtime.GOOS == "darwin" {
 		config = filepath.Join(home, "Library", "Application Support")
-	} else if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
-		config = dir
+	} else {
+		if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
+			config = dir
+		}
+		if dir := getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(dir) {
+			out = append(out, dir)
+		}
 	}
 	return append(out, filepath.Join(config, "go-llm")), nil
 }
@@ -184,10 +193,12 @@ func seatbeltBroadToolchainRoot(p string) bool {
 }
 
 // bwrapBroadToolchainRoot reports whether p is a Linux top-level system/mount
-// root or lies under a virtual kernel/device mount (/proc, /dev, /sys) that
-// Bubblewrap replaces or isolates, so no declared root may name or cover it.
+// root, lies under a virtual kernel/device mount (/proc, /dev, /sys) that
+// Bubblewrap replaces or isolates, or lies under /run/user, the per-user
+// runtime directories that hold agent sockets a read-only bind leaves
+// connectable: no declared root may name or cover any of them.
 func bwrapBroadToolchainRoot(p string) bool {
-	return bwrapBroadRoot(p) || pathCovers("/proc", p) || pathCovers("/dev", p) || pathCovers("/sys", p)
+	return bwrapBroadRoot(p) || pathCovers("/proc", p) || pathCovers("/dev", p) || pathCovers("/sys", p) || pathCovers("/run/user", p)
 }
 
 // admitRoots checks each declared root against the host (#722 D7) for Seatbelt

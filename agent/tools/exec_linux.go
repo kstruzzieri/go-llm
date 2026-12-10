@@ -202,9 +202,8 @@ type bwrapBackend struct {
 	runner         commandRunner
 	starter        backgroundStarter
 	collect        func(workspaceRoot string) (roots []string, aliases map[string]string, layoutDirs []string, links map[string]string, err error)
-	roots          []string      // declared roots (#883), admitted at construction
-	toolchain      SandboxConfig // owned copy for EffectiveEnv (#883)
-	postRunChecker               // the post-run check's lock (held), shared with its before-walks
+	roots          []string // declared roots (#883), admitted at construction
+	postRunChecker          // the post-run check's lock (held), shared with its before-walks
 }
 
 // newBwrapExecBackend constructs the real bwrap backend, failing closed when
@@ -259,7 +258,6 @@ func newBwrapExecBackendAt(bwrapPath, prlimitPath string, probe bwrapProbeFunc, 
 		starter:     unixStarter{},
 		collect:     defaultBwrapCollect,
 		roots:       roots,
-		toolchain:   cfg.Clone(),
 	}, nil
 }
 
@@ -475,7 +473,7 @@ func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execS
 		topLevelLinks:     links,
 		etcLiterals:       etc,
 		payloadEnv:        sandboxChildEnv(spec.Env, "/tmp"),
-		toolchainEnv:      b.toolchain.EffectiveEnv("/tmp"),
+		toolchainEnv:      b.cfg.EffectiveEnv("/tmp"),
 		allowNetwork:      b.cfg.AllowNetwork,
 		tmpfsSizeBytes:    b.capBytes,
 		gitWritable:       mountPaths(slices.Concat(layout.dotGitDirs, layout.gitDirs)),

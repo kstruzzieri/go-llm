@@ -78,7 +78,8 @@ func TestNativeWiringToolchainNotice(t *testing.T) {
 			t.Errorf("Command = %+v, want roots %q and Env %q", got, wantRoots, wantEnv)
 		}
 	})
-	const before = "limits=IP network namespace isolated; pathname Unix sockets reachable inside the shared workspace remain a channel; reviewed read-only system mounts, "
+	const sockets = "limits=IP network namespace isolated; pathname Unix sockets reachable inside the shared workspace"
+	const mounts = " remain a channel; reviewed read-only system mounts, "
 	const after = "workspace/snapshot and private temp; all capabilities dropped by the backend"
 	quoted := func(values []string) string {
 		var out []string
@@ -87,12 +88,12 @@ func TestNativeWiringToolchainNotice(t *testing.T) {
 		}
 		return "[" + strings.Join(out, ", ") + "]"
 	}
-	want := before + "declared read-only roots, " + after + " read-only-roots=" + quoted(wantRoots) + " env=" + quoted(wantEnv)
+	want := sockets + " or a declared read-only root" + mounts + "declared read-only roots, " + after + " read-only-roots=" + quoted(wantRoots) + " env=" + quoted(wantEnv)
 	if !strings.Contains(lines[0], want) || strings.Contains(lines[0], link) {
 		t.Fatalf("startup notice %q, want %q and not the link %s", lines[0], want, link)
 	}
 	lines = withGolem(t, config, root, policy, []string{"-allow-exec"}, func(*replSession) {})
-	if !strings.Contains(lines[0], before+after+" scratch=") {
+	if !strings.Contains(lines[0], sockets+mounts+after+" scratch=") {
 		t.Fatalf("default bwrap permissions changed: %s", lines[0])
 	}
 

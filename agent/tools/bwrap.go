@@ -128,13 +128,26 @@ func bwrapMemoryCapBytes(memoryCapMB int) (int64, error) {
 // only (#722, #883); MemoryCapMB must survive the checked byte conversion.
 // DropCaps is accepted: the backend always drops ALL, which satisfies any
 // requested subset under the #440 ceiling contract. ReadOnlyRoots, Env and
-// TempEnv are enforced by bwrap (#883).
+// TempEnv are enforced by bwrap (#883), except a TempEnv directory with a
+// declared root at or inside it: the private /tmp shares the host's spelling,
+// so the root would be bound read-only over the directory the variable names.
+// (A root above it is /tmp or /, which admission refuses.)
 func bwrapConfigSupport(cfg SandboxConfig) error {
 	if cfg.CPULimit != 0 {
 		return fmt.Errorf("tools: bwrap cannot enforce CPULimit")
 	}
 	if cfg.DeveloperDirectory != "" {
 		return fmt.Errorf("tools: bwrap cannot enforce DeveloperDirectory")
+	}
+	for _, name := range cfg.TempEnv {
+		dir, ok := sandboxTempEnv[name]
+		if !ok {
+			continue // normalization refuses names outside the table
+		}
+		dir = "/tmp/" + dir
+		if slices.ContainsFunc(cfg.ReadOnlyRoots, func(r string) bool { return pathCovers(dir, r) }) {
+			return fmt.Errorf("tools: bwrap cannot enforce TempEnv %s: a declared root is at or inside its private directory %q", name, dir)
+		}
 	}
 	_, err := bwrapMemoryCapBytes(cfg.MemoryCapMB)
 	return err

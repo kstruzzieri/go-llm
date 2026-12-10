@@ -389,7 +389,8 @@ func approvalForSandbox(cfg SandboxConfig) sandboxApproval {
 func renderSandboxLine(cfg SandboxConfig) string {
 	network := "denied"
 	// bwrap unshares the IP network namespace, but pathname Unix sockets in
-	// the shared workspace remain reachable.
+	// the shared workspace and in any declared read-only root (#883) remain
+	// reachable.
 	if cfg.Runtime == SandboxRuntimeBwrap {
 		network = "ip-denied"
 	}

@@ -14387,3 +14387,52 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: pass (3.518s, not skipped, `GO_LLM_REQUIRE_BWRAP=1`). Mutant: FAIL `TestNativeBackendToolchainGoBuildAndTest` (`native_toolchain_linux_test.go:283: ["go" "build" "./..."] exited 1: bwrap: execvp /usr/local/go/bin/go: No such file or directory`). Restored: pass (3.565s).
 - Kind: guard
 - Notes: Satisfies the #883 acceptance criterion proving that omitting the declared read-only root bind turns the bwrap `go build` behavioral test red.
+
+## M-557 — A bwrap declared root in the user's runtime directory is refused
+- Affected refs: PATH-BWRAP-TOOLCHAIN-ROOT-ADMISSION: `TestAdmitRootsBwrap`
+- Baseline: #883 worktree (`feat/883-bwrap-toolchain-roots` at `5e7c9c9d`, with the review fixes)
+- Platform: linux (amd64, Arch Linux, kernel `7.3.6-arch1-2`, bubblewrap 0.13.1, go1.27.1), systemd scope capped at `MemoryMax=5G` with no swap, serial, 60 s test timeout, `GO_LLM_REQUIRE_BWRAP=1`
+- Profile / command: bwrap / `GO_LLM_REQUIRE_BWRAP=1 go test -p 1 -count=1 -timeout 60s -v -run '^TestAdmitRootsBwrap$' ./agent/tools`
+- Patch:
+  ```diff
+  diff --git a/agent/tools/sandbox_policy.go b/agent/tools/sandbox_policy.go
+  --- a/agent/tools/sandbox_policy.go
+  +++ b/agent/tools/sandbox_policy.go
+  @@ -171,9 +171,6 @@ func toolchainExclusions(home string, getenv func(string) string) ([]string, err
+   		if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
+   			config = dir
+   		}
+  -		if dir := getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(dir) {
+  -			out = append(out, dir)
+  -		}
+   	}
+   	return append(out, filepath.Join(config, "go-llm")), nil
+   }
+  ```
+- Baseline: pass (0.01s, not skipped, `GO_LLM_REQUIRE_BWRAP=1`). Mutant: FAIL `TestAdmitRootsBwrap/runtime_dir` (`sandbox_policy_test.go:529: admitRootsFor("<scratch>/runtime") = <nil>, want refusal naming the excluded "<scratch>/runtime"`, and the same line for `<scratch>/runtime/gnupg`). Restored: pass (0.01s).
+- Kind: guard
+- Notes: The patch drops the `XDG_RUNTIME_DIR` exclusion, so the stand-in runtime directory and a folder inside it are admitted as declared roots. A read-only bind does not stop a connect: measured on this host through the real backend, a command with the IP network denied reached a host listener on a Unix socket inside a declared root, and wrote to a named pipe there. The control in the same subtest admits both folders while the variable names another directory.
+
+## M-558 — A bwrap declared root under /run/user is refused whatever the environment says
+- Affected refs: PATH-BWRAP-TOOLCHAIN-ROOT-ADMISSION: `TestAdmitRootsBwrap`
+- Baseline: #883 worktree (`feat/883-bwrap-toolchain-roots` at `5e7c9c9d`, with the review fixes)
+- Platform: linux (amd64, Arch Linux, kernel `7.3.6-arch1-2`, bubblewrap 0.13.1, go1.27.1), systemd scope capped at `MemoryMax=5G` with no swap, serial, 60 s test timeout, `GO_LLM_REQUIRE_BWRAP=1`
+- Profile / command: bwrap / `GO_LLM_REQUIRE_BWRAP=1 go test -p 1 -count=1 -timeout 60s -v -run '^(TestAdmitRootsBwrap|TestBuildBwrapArgsDeclaredRootRejections)$' ./agent/tools`
+- Patch:
+  ```diff
+  diff --git a/agent/tools/sandbox_policy.go b/agent/tools/sandbox_policy.go
+  --- a/agent/tools/sandbox_policy.go
+  +++ b/agent/tools/sandbox_policy.go
+  @@ -198,7 +198,7 @@ func seatbeltBroadToolchainRoot(p string) bool {
+   // runtime directories that hold agent sockets a read-only bind leaves
+   // connectable: no declared root may name or cover any of them.
+   func bwrapBroadToolchainRoot(p string) bool {
+  -	return bwrapBroadRoot(p) || pathCovers("/proc", p) || pathCovers("/dev", p) || pathCovers("/sys", p) || pathCovers("/run/user", p)
+  +	return bwrapBroadRoot(p) || pathCovers("/proc", p) || pathCovers("/dev", p) || pathCovers("/sys", p)
+   }
+   
+   // admitRoots checks each declared root against the host (#722 D7) for Seatbelt
+  ```
+- Baseline: pass (0.01s, not skipped, `GO_LLM_REQUIRE_BWRAP=1`). Mutant: FAIL `TestAdmitRootsBwrap/runtime_dirs` and `TestAdmitRootsBwrap/under_a_runtime_dir` (`sandbox_policy_test.go:499: admitRootsFor("/run/user/1000/gnupg") = <nil>, want reason "broad"`), and `TestBuildBwrapArgsDeclaredRootRejections/runtime_dirs` and `/under_runtime` (`bwrap_test.go:667: accepted invalid declared root "/run/user/1000/gnupg"`). Restored: pass (0.01s).
+- Kind: guard
+- Notes: The patch drops the `/run/user` subtree from the Linux broad-root rule, which covers the runtime directory's default place when `XDG_RUNTIME_DIR` is unset (M-557 covers a relocated one). The rule's neighbours stay admissible: `/run/media/u/disk/go` and `/run/username` are checked not broad in the same test.

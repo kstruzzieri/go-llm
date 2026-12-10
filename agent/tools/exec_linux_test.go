@@ -2621,7 +2621,8 @@ func TestBwrapFactoryRootOverlap(t *testing.T) {
 
 // TestBwrapPrepareRootWorkspace pins prepare's own re-check: it bypasses
 // validateWorkspace, so a spec whose workspace overlaps a declared root must
-// fail there before spawning anything.
+// fail there before spawning anything. The wanted text is prepare's own: the
+// argv builder refuses the same overlap later, with a different message.
 func TestBwrapPrepareRootWorkspace(t *testing.T) {
 	base := wsTempDir(t)
 	root := mkdirT(t, filepath.Join(base, "root"))
@@ -2639,8 +2640,8 @@ func TestBwrapPrepareRootWorkspace(t *testing.T) {
 		"root inside the workspace": base,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, _, err := b.prepare(bwrapTestSpec(t, ws)); err == nil || !strings.Contains(err.Error(), "overlaps") {
-				t.Fatalf("prepare(%q) = %v, want an overlap refusal", ws, err)
+			if _, _, err := b.prepare(bwrapTestSpec(t, ws)); err == nil || !strings.Contains(err.Error(), "overlaps the workspace root") {
+				t.Fatalf("prepare(%q) = %v, want prepare's overlap refusal", ws, err)
 			}
 		})
 	}

@@ -136,6 +136,7 @@ func standInHome(t *testing.T) string {
 	home := mkdirT(t, filepath.Join(base, "home"))
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_RUNTIME_DIR", "")
 	return home
 }
 
@@ -435,6 +436,10 @@ func TestAdmitRootsBwrap(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	broadLink := filepath.Join(scratch, "broad-link")
+	if err := os.Symlink("/usr", broadLink); err != nil {
+		t.Fatal(err)
+	}
 
 	admitted := []string{
 		mkdirT(t, filepath.Join(tempBase, "go-llm-a0-fixture", "modcache")),
@@ -444,7 +449,7 @@ func TestAdmitRootsBwrap(t *testing.T) {
 		t.Fatalf("valid control refused: %v", err)
 	}
 	// Non-filesystem broad-root predicate check for realistic Linux toolchain roots.
-	for _, okPath := range []string{"/usr/local", "/usr/local/go", "/opt/go", "/nix/store", "/home/ubuntu/go/pkg/mod"} {
+	for _, okPath := range []string{"/usr/local", "/usr/local/go", "/opt/go", "/nix/store", "/home/ubuntu/go/pkg/mod", "/run/media/u/disk/go", "/run/username"} {
 		if bwrapBroadToolchainRoot(okPath) {
 			t.Errorf("bwrapBroadToolchainRoot(%q) = true, want false", okPath)
 		}
@@ -462,7 +467,10 @@ func TestAdmitRootsBwrap(t *testing.T) {
 		{"under /proc", "/proc/1", "broad", nil},
 		{"under /dev", "/dev/shm", "broad", nil},
 		{"under /sys", "/sys/fs", "broad", nil},
+		{"runtime dirs", "/run/user", "broad", nil},
+		{"under a runtime dir", "/run/user/1000/gnupg", "broad", nil},
 		{"symlink", link, "canonical spelling " + `"` + target + `"`, nil},
+		{"link to a broad root", broadLink, "resolves to a broad root", nil},
 		{"dangling link", dangling, "cannot be resolved", nil},
 		{"regular file", file, "not a directory", nil},
 		{"home", home, "home directory", nil},
@@ -492,4 +500,34 @@ func TestAdmitRootsBwrap(t *testing.T) {
 			}
 		})
 	}
+
+	// XDG_RUNTIME_DIR holds the user's agent sockets, and a read-only bind
+	// does not stop a connect: the directory, and a folder inside it, are
+	// excluded wherever the variable is honored (everywhere but darwin). The
+	// same folders are admitted while the variable names another place.
+	t.Run("runtime dir", func(t *testing.T) {
+		runtimeDir := mkdirT(t, filepath.Join(scratch, "runtime"))
+		agents := mkdirT(t, filepath.Join(runtimeDir, "gnupg"))
+		named := func(dir string) func(string) string {
+			return func(k string) string {
+				if k == "XDG_RUNTIME_DIR" {
+					return dir
+				}
+				return env[k]
+			}
+		}
+		for _, root := range []string{runtimeDir, agents} {
+			if err := admitRootsFor([]string{root}, home, tempBase, named(target), bwrapBroadToolchainRoot); err != nil {
+				t.Fatalf("control: admitRootsFor(%q) with another runtime dir = %v", root, err)
+			}
+			err := admitRootsFor([]string{root}, home, tempBase, named(runtimeDir), bwrapBroadToolchainRoot)
+			if runtime.GOOS == "darwin" {
+				if err != nil {
+					t.Errorf("admitRootsFor(%q) = %v; darwin ignores XDG_RUNTIME_DIR", root, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), `excluded "`+runtimeDir+`"`) {
+				t.Errorf("admitRootsFor(%q) = %v, want refusal naming the excluded %q", root, err, runtimeDir)
+			}
+		}
+	})
 }

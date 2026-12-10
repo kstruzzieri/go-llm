@@ -347,6 +347,25 @@ func TestBwrapConfigSupportRefusesToolchainFields(t *testing.T) {
 	if err := bwrapConfigSupport(base); err != nil {
 		t.Fatalf("control config rejected: %v", err)
 	}
+	// The private /tmp shares the host's spelling, so a declared root at or
+	// inside a TempEnv directory would be bound read-only over it.
+	temp := base
+	temp.TempEnv = []string{"GOCACHE"}
+	temp.ReadOnlyRoots = []string{"/tmp/modcache", "/tmp/gocache-other"}
+	if err := bwrapConfigSupport(temp); err != nil {
+		t.Fatalf("roots beside the TempEnv directory rejected: %v", err)
+	}
+	for _, root := range []string{"/tmp/gocache", "/tmp/gocache/ab"} {
+		temp.ReadOnlyRoots = []string{"/usr/local/go", root}
+		if err := bwrapConfigSupport(temp); err == nil || !strings.Contains(err.Error(), "TempEnv GOCACHE") {
+			t.Fatalf("bwrapConfigSupport(root %s over GOCACHE) = %v, want an error naming TempEnv GOCACHE", root, err)
+		}
+		noTemp := temp
+		noTemp.TempEnv = nil
+		if err := bwrapConfigSupport(noTemp); err != nil {
+			t.Fatalf("root %s without TempEnv rejected: %v", root, err)
+		}
+	}
 }
 
 // TestBuildBwrapArgsExeBindOnlyWhenUncovered pins the executable-literal
@@ -631,6 +650,8 @@ func TestBuildBwrapArgsDeclaredRootRejections(t *testing.T) {
 		"under /proc":      {"/proc/1", "broad root"},
 		"under /dev":       {"/dev/shm", "broad root"},
 		"under /sys":       {"/sys/fs", "broad root"},
+		"runtime dirs":     {"/run/user", "broad root"},
+		"under runtime":    {"/run/user/1000/gnupg", "broad root"},
 		"relative":         {"usr/local/go", "clean absolute"},
 		"non-clean":        {"/usr/local/../go", "clean absolute"},
 		"control char":     {"/usr/local/\ngo", "clean absolute"},
