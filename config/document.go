@@ -81,9 +81,9 @@ type DocumentOptions struct {
 // ParseDocument is the low-level parse seam: caller-owned bytes in (copied,
 // never aliased), Document out. Performs no filesystem I/O. Input bytes must
 // be valid UTF-8 (RFC 8259 §8.1); invalid UTF-8 is refused before decoding
-// with CodeParseError naming the first invalid byte offset without echoing
-// content. The bytes go through the same finalize pipeline as Load —
-// validation is NOT deferred.
+// with CodeParseError, its cause an *InvalidUTF8Error naming the first
+// invalid byte offset without echoing content. The bytes go through the same
+// finalize pipeline as Load — validation is NOT deferred.
 func ParseDocument(data []byte, origin Origin, opts DocumentOptions) (*Document, error) {
 	owned := append([]byte(nil), data...)
 	return newDocumentEnv(owned, origin, opts.LookupEnv)

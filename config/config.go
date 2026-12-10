@@ -520,8 +520,8 @@ func discoverConfigPath() (string, OriginSource, error) {
 
 // Load reads a models.json file from path, parses it, applies defaults, and validates.
 // Input bytes must be valid UTF-8 (RFC 8259 §8.1); invalid UTF-8 is refused
-// before JSON decoding with CodeParseError naming the first invalid byte
-// offset without echoing the file's content.
+// before JSON decoding with CodeParseError, its cause an *InvalidUTF8Error
+// naming the first invalid byte offset without echoing the file's content.
 // As part of loading, ${ENV} references in each provider's api_key are expanded
 // from the environment (see expandProviderAPIKeys); this happens only on the
 // file-backed Load path, so programmatically constructed Config values keep
@@ -529,18 +529,28 @@ func discoverConfigPath() (string, OriginSource, error) {
 // directory the file is in.
 func Load(path string) (*Config, error) { return loadFrom(path, OriginExplicit) }
 
+// InvalidUTF8Error is the cause of a CodeParseError for models.json bytes
+// that are not valid UTF-8 (#899); match it with errors.As. Offset is the
+// 0-based byte offset of the first invalid sequence. It never carries the
+// bytes or the text around them, which may be a secret such as an api_key.
+type InvalidUTF8Error struct{ Offset int }
+
+// Error names the offset only.
+func (e *InvalidUTF8Error) Error() string {
+	return fmt.Sprintf("invalid UTF-8 at byte offset %d", e.Offset)
+}
+
 // checkRawUTF8 refuses models.json bytes that are not valid UTF-8 (RFC 8259
 // §8.1), preventing encoding/json from silently substituting U+FFFD into
 // decoded strings and preventing invalid bytes in unknown fields from
-// persisting across Document saves (#899). The error names only the first
-// invalid byte offset, never the bad byte or surrounding text (which may be a
-// secret such as an api_key).
+// persisting across Document saves (#899). The cause is an
+// *InvalidUTF8Error.
 func checkRawUTF8(path string, data []byte) error {
 	if utf8.Valid(data) {
 		return nil
 	}
 	return diagWrap(CodeParseError, SubjectNone, "",
-		fmt.Errorf("config: parse %q: invalid UTF-8 at byte offset %d", path, firstInvalidUTF8Offset(data)))
+		fmt.Errorf("config: parse %q: %w", path, &InvalidUTF8Error{Offset: firstInvalidUTF8Offset(data)}))
 }
 
 // firstInvalidUTF8Offset returns the 0-based byte offset of the first invalid

@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -125,6 +126,10 @@ func TestLoadRefusesInvalidUTF8(t *testing.T) {
 		}
 		if strings.Contains(msg, secretMarker) {
 			t.Errorf("%s: error leaked value text: %q", label, msg)
+		}
+		var bad *InvalidUTF8Error
+		if !errors.As(err, &bad) || bad.Offset != wantOffset {
+			t.Errorf("%s: errors.As *InvalidUTF8Error = %+v, want offset %d", label, bad, wantOffset)
 		}
 		if strings.Contains(msg, "\ufffd") || !utf8.ValidString(msg) {
 			t.Errorf("%s: error contains replacement rune or invalid UTF-8: %q", label, msg)

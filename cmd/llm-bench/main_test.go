@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1175,6 +1176,40 @@ func TestDefaultJudgeRefusesWorkingDirKey(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "set GO_LLM_CONFIG or pass -judge-model") || strings.Contains(err.Error(), "CANARY-776") {
 		t.Errorf("bad message: %v", err)
+	}
+}
+
+// TestDefaultJudgeReturnsLoadFailure: a config that exists but no longer
+// loads (here, bytes that are not UTF-8, #899) is an error, never the
+// fallback judge, so the judge cannot change silently; a config that loads
+// but names no judge still takes the fallback.
+func TestDefaultJudgeReturnsLoadFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "models.json")
+	t.Setenv("GO_LLM_CONFIG", path)
+	valid := `{"providers":{"local":{"base_url":"http://127.0.0.1:1"}},"models":{"judge":{"name":"judge-from-config","type":"dense","provider":"local"}},"defaults":{}}`
+	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := defaultJudgeModelName(); err != nil || got != "judge-from-config" {
+		t.Fatalf("valid config: got %q, %v; want judge-from-config", got, err)
+	}
+
+	bad := strings.Replace(valid, "judge-from-config", "judge-from-config-\xe9", 1)
+	if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := defaultJudgeModelName()
+	var invalid *config.InvalidUTF8Error
+	if got != "" || !errors.As(err, &invalid) || !strings.Contains(err.Error(), "pass -judge-model") {
+		t.Fatalf("non-UTF-8 config: got %q, %v; want an InvalidUTF8Error, not the fallback", got, err)
+	}
+
+	noJudge := `{"providers":{"local":{"base_url":"http://127.0.0.1:1"}},"models":{},"defaults":{}}`
+	if err := os.WriteFile(path, []byte(noJudge), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := defaultJudgeModelName(); err != nil || got != fallbackJudgeModel {
+		t.Fatalf("config without a judge: got %q, %v; want fallback", got, err)
 	}
 }
 
