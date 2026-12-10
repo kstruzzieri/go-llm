@@ -3,6 +3,7 @@
 // - Tracks monotonic sessionGen to discard late responses (including stale 401s)
 // - Stores token in memory first, sessionStorage second (try/catch fallback banner)
 // - Polls GET /api/v1/ops/board every 2 s (max 1 in flight, 5 s timeout), ticks ages locally every 1 s
+// - Wires Light/Dark/System appearance, Pause/Resume, keyboard shortcuts, and Share report (.md) popover
 // - Separates console connection lost, session ended (401), clock-skew stale, and backend errors.
 
 import {
@@ -16,6 +17,7 @@ import { createOpsTab } from "./tabs/ops.js";
 
 const LAUNCH_HASH_RE = /^#k=([A-Za-z0-9_-]{43})$/;
 const SESSION_STORAGE_KEY = "golem.workbench.session";
+const SCHEME_STORAGE_KEY = "golem-wb-scheme";
 const REDIRECTED_INPUT_HINT = "If terminal input is redirected, restart golem workbench for a new link.";
 const POLL_INTERVAL_MS = 2000;
 const AGE_TICK_MS = 1000;
@@ -26,9 +28,11 @@ const CLOCK_SKEW_THRESHOLD_MS = 5000;
 export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   const modeTag = document.getElementById("mode-tag");
   const ribbonConfig = document.getElementById("ribbon-config");
+  const ribbonConfigSource = document.getElementById("ribbon-config-source");
   const ribbonBackends = document.getElementById("ribbon-backends");
   const ribbonAttention = document.getElementById("ribbon-attention");
   const ribbonPollState = document.getElementById("ribbon-poll-state");
+  const pauseBtn = document.getElementById("btn-pause");
   const tabBar = document.getElementById("tab-bar");
   const bannersEl = document.getElementById("banners");
   const announcerEl = document.getElementById("live-announcer");
@@ -36,6 +40,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   const footerEl = document.getElementById("coverage-footer");
 
   let token = null;
+  let lastSubmittedSecret = null;
   let sessionGen = 0;
   let metaLoaded = false;
   let tabs = [{ id: "ops", label: "Ops" }];
@@ -49,6 +54,8 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   let inFlight = false;
   let activeAbort = null;
   let hasMountedOps = false;
+  let paused = false;
+  let awaitingResumePoll = false;
   let lastReceiptMono = null;
   let lastReceiptWall = null;
   let degradedReason = null; // null | "connection_lost" | "clock_skew"
@@ -59,7 +66,37 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   let lastBannerSig = "";
   let lastAnnouncedAttentionKey = null;
 
-  const opsTab = createOpsTab();
+  function announceMessage(msg) {
+    if (!announcerEl) {
+      return;
+    }
+    setTextIfChanged(announcerEl, msg);
+  }
+
+  function openReportPopover() {
+    const pop = document.getElementById("report-popover");
+    const preview = document.getElementById("report-preview");
+    const copyBtn = document.getElementById("report-copy-btn");
+    const md = opsTab.buildMarkdownReport();
+    if (preview) {
+      setTextIfChanged(preview, md);
+    }
+    if (copyBtn) {
+      setTextIfChanged(copyBtn, "Copy to clipboard");
+    }
+    if (pop && typeof pop.showPopover === "function") {
+      try {
+        pop.showPopover();
+      } catch {
+        // Ignore already-open popover.
+      }
+    }
+  }
+
+  const opsTab = createOpsTab({
+    onShareReport: openReportPopover,
+    onAnnounce: announceMessage,
+  });
 
   function parseTabFromRoute(route) {
     if (typeof route === "string" && route.startsWith("#/")) {
@@ -170,6 +207,10 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   }
 
   function updatePollRibbon() {
+    if (pauseBtn) {
+      setTextIfChanged(pauseBtn, paused ? "Resume" : "Pause");
+      pauseBtn.setAttribute("aria-pressed", paused ? "true" : "false");
+    }
     if (sessionEnded) {
       setTextIfChanged(ribbonPollState, "Session ended");
       setClassIfChanged(ribbonPollState, "state-error");
@@ -191,6 +232,11 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       return;
     }
     mainEl.classList.remove("board-stale");
+    if (paused) {
+      setTextIfChanged(ribbonPollState, "Paused");
+      setClassIfChanged(ribbonPollState, "");
+      return;
+    }
     if (lastReceiptMono !== null && pollTimer !== null) {
       setTextIfChanged(ribbonPollState, "Live (2s)");
       setClassIfChanged(ribbonPollState, "");
@@ -240,8 +286,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     if (lastAnnouncedAttentionKey === null) {
       lastAnnouncedAttentionKey = key;
       if (count > 0) {
-        setTextIfChanged(
-          announcerEl,
+        announceMessage(
           `${count} attention ${count === 1 ? "item" : "items"}. Top: ${top.severity} ${top.subject}: ${top.text}`
         );
       }
@@ -252,10 +297,9 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     }
     lastAnnouncedAttentionKey = key;
     if (count === 0) {
-      setTextIfChanged(announcerEl, "Attention cleared: no active items.");
+      announceMessage("Attention cleared: no active items.");
     } else {
-      setTextIfChanged(
-        announcerEl,
+      announceMessage(
         `${count} attention ${count === 1 ? "item" : "items"}. Top: ${top.severity} ${top.subject}: ${top.text}`
       );
     }
@@ -283,7 +327,9 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   function startTimers() {
     stopTimers();
     pollTimer = window.setInterval(() => {
-      void pollBoard();
+      if (!paused) {
+        void pollBoard();
+      }
     }, POLL_INTERVAL_MS);
     ageTimer = window.setInterval(tickAges, AGE_TICK_MS);
     updatePollRibbon();
@@ -312,7 +358,15 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   }
 
   function tickAges() {
-    if (sessionEnded || bootstrapError || degradedReason || lastReceiptMono === null || lastReceiptWall === null) {
+    if (
+      paused ||
+      awaitingResumePoll ||
+      sessionEnded ||
+      bootstrapError ||
+      degradedReason ||
+      lastReceiptMono === null ||
+      lastReceiptWall === null
+    ) {
       return;
     }
     const monoElapsed = performance.now() - lastReceiptMono;
@@ -390,6 +444,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     }
     clearToken();
     stopTimers();
+    awaitingResumePoll = false;
     sessionEnded = true;
     degradedReason = null;
     renderBanners();
@@ -421,6 +476,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
         return;
       }
       if (!resp.ok) {
+        awaitingResumePoll = false;
         degradedReason = "connection_lost";
         renderBanners();
         updatePollRibbon();
@@ -431,6 +487,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       if (gen !== sessionGen) {
         return;
       }
+      awaitingResumePoll = false;
       degradedReason = "connection_lost";
       renderBanners();
       updatePollRibbon();
@@ -447,6 +504,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
 
     lastReceiptMono = performance.now();
     lastReceiptWall = Date.now();
+    awaitingResumePoll = false;
     degradedReason = null;
     serverTimingUncertain = Boolean(snap.timing_uncertain);
     bootstrapError = null;
@@ -454,7 +512,13 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
 
     const cfgSource = snap.config ? snap.config.source || "-" : "-";
     const cfgRev = disp.config_revision_short || "-";
-    setTextIfChanged(ribbonConfig, `${cfgSource} (${cfgRev})`);
+    setTextIfChanged(ribbonConfig, `rev ${cfgRev}`);
+    if (ribbonConfig && typeof ribbonConfig.setAttribute === "function") {
+      ribbonConfig.setAttribute("title", `Config source: ${cfgSource} (rev ${cfgRev})`);
+    }
+    if (ribbonConfigSource) {
+      setTextIfChanged(ribbonConfigSource, `${cfgSource} (${cfgRev})`);
+    }
     setTextIfChanged(ribbonBackends, disp.backend_summary || "-");
     const attns = Array.isArray(snap.attention) ? snap.attention : [];
     setTextIfChanged(ribbonAttention, String(attns.length));
@@ -476,6 +540,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   async function exchangeSecret(secret, gen) {
     bootstrapError = null;
     sessionEnded = false;
+    awaitingResumePoll = false;
     degradedReason = null;
     metaLoaded = false;
     inFlight = false;
@@ -520,12 +585,182 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     }
   }
 
+  function togglePause() {
+    paused = !paused;
+    awaitingResumePoll = !paused && Boolean(token && !sessionEnded);
+    announceMessage(paused ? "Polling paused" : "Polling resumed");
+    updatePollRibbon();
+    if (!paused && token && !sessionEnded) {
+      void pollBoard();
+    }
+  }
+
+  function wireShellControls() {
+    if (pauseBtn) {
+      pauseBtn.addEventListener("click", togglePause);
+    }
+
+    // Theme appearance switcher inside View options popover
+    if (typeof document.querySelectorAll === "function") {
+      const schemeBtns = Array.from(document.querySelectorAll("[data-scheme]"));
+      const applyScheme = (value) => {
+        const meta =
+          typeof document.querySelector === "function"
+            ? document.querySelector('meta[name="color-scheme"]')
+            : null;
+        if (meta) {
+          meta.content = value;
+        }
+        try {
+          if (value === "light dark") {
+            window.localStorage.removeItem(SCHEME_STORAGE_KEY);
+          } else {
+            window.localStorage.setItem(SCHEME_STORAGE_KEY, value);
+          }
+        } catch {
+          // Ignore blocked localStorage.
+        }
+        for (const b of schemeBtns) {
+          b.setAttribute("aria-pressed", b.dataset.scheme === value ? "true" : "false");
+        }
+      };
+      for (const b of schemeBtns) {
+        b.addEventListener("click", () => applyScheme(b.dataset.scheme));
+      }
+      const meta =
+        typeof document.querySelector === "function"
+          ? document.querySelector('meta[name="color-scheme"]')
+          : null;
+      if (meta && schemeBtns.length > 0) {
+        applyScheme(meta.content || "light dark");
+      }
+    }
+
+    // Share report (.md) popover actions
+    const closeReportBtn = document.getElementById("report-close-btn");
+    if (closeReportBtn) {
+      closeReportBtn.addEventListener("click", () => {
+        const pop = document.getElementById("report-popover");
+        if (pop && typeof pop.hidePopover === "function") {
+          try {
+            pop.hidePopover();
+          } catch {
+            // Ignore already-closed popover.
+          }
+        }
+      });
+    }
+
+    const copyReportBtn = document.getElementById("report-copy-btn");
+    if (copyReportBtn) {
+      let copyResetTimer = null;
+      copyReportBtn.addEventListener("click", () => {
+        const preview = document.getElementById("report-preview");
+        const md = preview ? preview.textContent : "";
+        const flashLabel = (label, announcement) => {
+          setTextIfChanged(copyReportBtn, label);
+          announceMessage(announcement);
+          if (copyResetTimer !== null) {
+            window.clearTimeout(copyResetTimer);
+          }
+          copyResetTimer = window.setTimeout(() => {
+            copyResetTimer = null;
+            setTextIfChanged(copyReportBtn, "Copy to clipboard");
+          }, 1500);
+        };
+        if (
+          typeof navigator === "undefined" ||
+          !navigator.clipboard ||
+          typeof navigator.clipboard.writeText !== "function"
+        ) {
+          flashLabel(
+            "Clipboard unavailable",
+            "Clipboard API unavailable; select and copy the preview manually"
+          );
+          return;
+        }
+        Promise.resolve(navigator.clipboard.writeText(md)).then(
+          () => flashLabel("Copied ✓", "Copied redacted Markdown report"),
+          () => flashLabel("Copy failed", "Failed to copy redacted Markdown report")
+        );
+      });
+    }
+
+    const downloadReportBtn = document.getElementById("report-download-btn");
+    if (downloadReportBtn) {
+      downloadReportBtn.addEventListener("click", () => {
+        const preview = document.getElementById("report-preview");
+        const md = preview ? preview.textContent : "";
+        if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+          return;
+        }
+        const blob = new Blob([md + "\n"], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = el("a", {
+          attrs: { href: url, download: "golem-workbench-ops-snapshot.md" },
+        });
+        if (document.body) {
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+        }
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        announceMessage("Downloaded golem-workbench-ops-snapshot.md");
+      });
+    }
+
+    // Keyboard shortcuts (j/k step model, / focus filter, w toggle window, p pause, ? shortcuts)
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", (e) => {
+        const tag = e.target && e.target.tagName;
+        const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+        if (typing) {
+          if (e.key === "Escape" && e.target.id === "ops-filter-input") {
+            opsTab.clearFilter();
+            if (typeof e.target.blur === "function") {
+              e.target.blur();
+            }
+          }
+          return;
+        }
+        if (e.metaKey || e.ctrlKey || e.altKey) {
+          return;
+        }
+        if (e.key === "p") {
+          togglePause();
+        } else if (e.key === "w") {
+          opsTab.toggleWindow();
+        } else if (e.key === "/") {
+          e.preventDefault();
+          opsTab.focusFilter();
+        } else if (e.key === "?") {
+          const pop = document.getElementById("shortcuts-menu");
+          if (pop && typeof pop.togglePopover === "function") {
+            try {
+              pop.togglePopover();
+            } catch {
+              // Ignore unsupported popover toggle.
+            }
+          }
+        } else if (e.key === "j") {
+          opsTab.stepSelection(1);
+        } else if (e.key === "k") {
+          opsTab.stepSelection(-1);
+        }
+      });
+    }
+  }
+
   window.addEventListener("hashchange", () => {
     const rawHash = window.location.hash || "";
     const match = LAUNCH_HASH_RE.exec(rawHash);
     if (match) {
       const secret = match[1];
       window.history.replaceState(null, "", window.location.pathname + currentRoute);
+      if (secret === lastSubmittedSecret) {
+        return;
+      }
+      lastSubmittedSecret = secret;
       sessionGen += 1;
       stopTimers();
       void exchangeSecret(secret, sessionGen);
@@ -538,6 +773,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     }
   });
 
+  wireShellControls();
   renderTabs();
 
   // Check if a newer #k= link arrived while boot.js was dynamically importing app.js.
@@ -550,6 +786,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
 
   // Initial bootstrap path.
   if (bootSecret) {
+    lastSubmittedSecret = bootSecret;
     sessionGen += 1;
     void exchangeSecret(bootSecret, sessionGen);
     return;
