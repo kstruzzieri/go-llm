@@ -1,7 +1,20 @@
 // Zero-import bootstrap entry script.
-// Captures #k=<43-char base64url> and scrubs location.hash synchronously BEFORE
-// any await, sessionStorage access, or child module import so a failed module
-// fetch can never leave the single-use launch secret in browser history.
+// 1. Applies any persisted Light (Stone) / Dark (Obsidian) color-scheme synchronously.
+// 2. Captures #k=<43-char base64url> and scrubs location.hash synchronously BEFORE
+//    any await, sessionStorage access, or child module import so a failed module
+//    fetch can never leave the single-use launch secret in browser history.
+
+try {
+  const savedScheme = window.localStorage.getItem("golem-wb-scheme");
+  if (savedScheme === "light" || savedScheme === "dark") {
+    const metaScheme = document.querySelector('meta[name="color-scheme"]');
+    if (metaScheme) {
+      metaScheme.content = savedScheme;
+    }
+  }
+} catch {
+  // Ignore blocked localStorage.
+}
 
 const LAUNCH_HASH_RE = /^#k=([A-Za-z0-9_-]{43})$/;
 const rawHash = window.location.hash || "";

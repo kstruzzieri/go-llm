@@ -8,46 +8,131 @@
   <link rel="stylesheet" href="/assets/workbench.css">
 </head>
 <body>
-  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+  <a href="#main-content" class="skip-link sr-only">Skip to main content</a>
 
-  <header class="workbench-header">
-    <div class="status-ribbon" id="status-ribbon">
-      <div class="ribbon-brand">
-        <h1 class="brand-title">Golem Workbench</h1>
-        <span class="mode-tag" id="mode-tag">read-only</span>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="140 120 744 880" role="img" aria-hidden="true">
+          <g>
+            <polygon class="g-s4 g-outline" points="156 783 282 700 410 813 249 908" />
+            <polygon class="g-s2" points="156 783 282 700 319 778 249 908" />
+            <polygon class="g-s5" points="319 778 410 813 249 908" />
+            <polygon class="g-s4 g-outline" points="868 783 742 700 614 813 775 908" />
+            <polygon class="g-s2" points="868 783 742 700 705 778 775 908" />
+            <polygon class="g-s5" points="705 778 614 813 775 908" />
+            <polygon class="g-s3 g-outline" points="304 720 512 617 720 720 691 915 512 982 333 915" />
+            <polygon class="g-s1" points="304 720 512 617 512 781 386 837" />
+            <polygon class="g-s2" points="512 617 720 720 638 838 512 781" />
+            <polygon class="g-s4" points="386 837 512 781 512 982 333 915" />
+            <polygon class="g-s5" points="512 781 638 838 691 915 512 982" />
+            <path class="g-seam" d="M512 617v365M304 720l208 61 208-61M386 837l-53 78M638 838l53 77" />
+            <path class="g-core" d="M512 702v92" />
+            <path class="g-core" d="M512 794l76 44v77l-76 44-76-44v-88l76-44 68 39" />
+            <path class="g-core" d="M548 860h-42l-30 18 36 28 56-30v-16" />
+          </g>
+          <g>
+            <polygon class="g-s3 g-outline" points="369 142 655 142 758 314 731 579 632 694 512 736 392 694 293 579 266 314" />
+            <polygon class="g-s1" points="369 142 512 142 512 256 330 213" />
+            <polygon class="g-s2" points="512 142 655 142 694 213 512 256" />
+            <polygon class="g-s2" points="330 213 512 256 512 718 392 694 293 579 266 314" />
+            <polygon class="g-s3" points="512 256 694 213 758 314 731 579 632 694 512 718" />
+            <polygon class="g-s4" points="266 314 293 579 392 694 346 512 330 213" />
+            <polygon class="g-s5" points="758 314 731 579 632 694 678 512 694 213" />
+            <polygon class="g-s5" points="392 694 512 718 632 694 594 755 430 755" />
+            <path class="g-seam" d="M512 142v594M330 213l182 43 182-43M293 579l99 115 120 24 120-24 99-115" />
+            <polygon class="g-dark" points="351 380 476 389 479 448 344 448 336 392" />
+            <polygon class="g-accent" points="365 397 462 402 462 433 356 433 353 402" />
+            <polygon class="g-dark" points="673 380 548 389 545 448 680 448 688 392" />
+            <polygon class="g-accent" points="659 397 562 402 562 433 668 433 671 402" />
+            <polygon class="g-dark" points="348 314 474 331 468 354 361 340" />
+            <polygon class="g-dark" points="676 314 550 331 556 354 663 340" />
+            <polygon class="g-dark" points="447 558 577 558 562 586 462 586" />
+            <polygon class="g-dark" points="397 723 627 723 595 767 429 767" />
+          </g>
+        </svg>
+        <span class="brand-wordmark">g<span class="brand-o">o</span>lem</span>
+        <span class="brand-sub">workbench</span>
       </div>
-      <dl class="ribbon-metrics" aria-label="Operational summary">
-        <div class="ribbon-item">
-          <dt>Config</dt>
-          <dd id="ribbon-config">-</dd>
-        </div>
-        <div class="ribbon-item">
-          <dt>Backends</dt>
-          <dd id="ribbon-backends">-</dd>
-        </div>
-        <div class="ribbon-item">
-          <dt>Attention</dt>
-          <dd id="ribbon-attention">0</dd>
-        </div>
-        <div class="ribbon-item">
-          <dt>Status</dt>
-          <dd id="ribbon-poll-state">Connecting</dd>
-        </div>
-      </dl>
-    </div>
 
-    <nav class="tab-bar" aria-label="Workbench" id="tab-bar"></nav>
+      <nav class="primary-nav" aria-label="Workbench sections" id="tab-bar"></nav>
+
+      <div class="topbar-meta">
+        <span id="ribbon-config" class="mono">-</span>
+        <span class="meta-sep" aria-hidden="true">/</span>
+        <span id="mode-tag">read-only</span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <span id="ribbon-poll-state">Connecting</span>
+        <button type="button" class="ghost-btn" id="btn-pause" aria-pressed="false">Pause</button>
+        <button type="button" class="ghost-btn" popovertarget="shortcuts-menu" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+        <button type="button" class="ghost-btn" popovertarget="controls-menu" aria-haspopup="true">View options</button>
+      </div>
+    </div>
   </header>
 
-  <div class="banners" id="banners"></div>
-  <div class="visually-hidden" id="live-announcer" aria-live="polite" aria-atomic="true"></div>
+  <div id="shortcuts-menu" class="menu-popover" popover>
+    <div class="menu-group">
+      <div class="menu-title">Keyboard shortcuts</div>
+      <div class="kbd-grid">
+        <span><kbd>j</kbd> / <kbd>k</kbd></span><span>Next / previous model row</span>
+        <span><kbd>/</kbd></span><span>Focus model filter</span>
+        <span><kbd>w</kbd></span><span>Toggle 15m / 1h window</span>
+        <span><kbd>p</kbd></span><span>Pause / resume polling</span>
+        <span><kbd>?</kbd></span><span>Toggle this shortcut menu</span>
+        <span><kbd>Esc</kbd></span><span>Clear filter or close popover</span>
+      </div>
+    </div>
+    <div class="menu-group">
+      <div class="menu-title">Field definitions</div>
+      <div class="muted">Hover, focus, or click any dotted label to read what a metric or status means.</div>
+    </div>
+  </div>
 
-  <main id="main-content" class="workbench-main" tabindex="-1">
+  <div id="controls-menu" class="menu-popover" popover>
+    <div class="menu-group" role="group" aria-label="Color scheme">
+      <div class="menu-title">Appearance</div>
+      <button type="button" class="menu-option" data-scheme="light dark" aria-pressed="true">System default</button>
+      <button type="button" class="menu-option" data-scheme="light" aria-pressed="false">Light (Stone)</button>
+      <button type="button" class="menu-option" data-scheme="dark" aria-pressed="false">Dark (Obsidian)</button>
+    </div>
+    <div class="menu-group">
+      <div class="menu-title">Operational summary</div>
+      <dl class="menu-kv">
+        <dt>Config</dt>
+        <dd id="ribbon-config-source">-</dd>
+        <dt>Backends</dt>
+        <dd id="ribbon-backends">-</dd>
+        <dt>Attention</dt>
+        <dd id="ribbon-attention">0</dd>
+      </dl>
+    </div>
+  </div>
+
+  <div id="report-popover" class="report-popover" popover role="dialog" aria-labelledby="report-popover-title">
+    <div class="report-popover-head">
+      <h2 id="report-popover-title">Share Ops snapshot (.md)</h2>
+      <button type="button" class="ghost-btn" id="report-close-btn">Close</button>
+    </div>
+    <p class="section-desc" id="report-popover-desc">Redacted Markdown summary ready to paste into GitHub issues, PRs, or bug reports. Excludes API keys, prompts, and workspace source.</p>
+    <pre id="report-preview" class="payload-box"></pre>
+    <div class="report-popover-actions">
+      <button type="button" class="ghost-btn" id="report-download-btn">Download .md</button>
+      <button type="button" class="primary-btn" id="report-copy-btn">Copy to clipboard</button>
+    </div>
+  </div>
+
+  <div class="banners" id="banners"></div>
+  <div class="sr-only" id="live-announcer" aria-live="polite" aria-atomic="true"></div>
+
+  <main id="main-content" class="container" tabindex="-1">
     <p class="empty-state" id="boot-status">Initializing session...</p>
   </main>
 
   <footer class="workbench-footer">
-    <p id="coverage-footer"></p>
+    <div class="workbench-footer-inner">
+      <span id="coverage-footer"></span>
+      <span class="mono">GET /api/v1/ops/board</span>
+    </div>
   </footer>
 
   <script type="module" src="/assets/boot.js"></script>

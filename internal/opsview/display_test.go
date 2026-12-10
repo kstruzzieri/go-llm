@@ -340,4 +340,202 @@ func TestBuildBoardDisplayEmptyCollectionsAndCoverageNote(t *testing.T) {
 	if d.ConfigRevisionShort != "-" {
 		t.Fatalf("ConfigRevisionShort = %q, want -", d.ConfigRevisionShort)
 	}
+	if d.Timeline.Ticks == nil || d.Timeline.Lanes == nil {
+		t.Fatalf("nil slices in empty Timeline: %+v", d.Timeline)
+	}
+	if d.Finding.Lead != "Finding:" || d.Finding.Text == "" {
+		t.Fatalf("empty Finding = %+v", d.Finding)
+	}
+}
+
+func TestLatencySplitGateAndVerdicts(t *testing.T) {
+	calls, errs := 6, 0
+	pSum, oSum := int64(12000), int64(1800)
+	prefillSlow, decodeFast := 50.0, 200.0
+	prefillFast, decodeSlow := 1000.0, 40.0
+	prefillBal, decodeBal := 1000.0, 150.0
+
+	cases := []struct {
+		name      string
+		stats     Stats
+		wantNil   bool
+		wantBound string
+	}{
+		{
+			name: "n=4 below threshold returns nil",
+			stats: Stats{
+				Window:                "15m",
+				Calls:                 &calls,
+				Errors:                &errs,
+				PromptTokensProcessed: TokenSum{Sum: &pSum, N: 4},
+				OutputTokens:          TokenSum{Sum: &oSum, N: 4},
+				PrefillTPS:            Dist{P50: &prefillFast, N: 4},
+				DecodeTPS:             Dist{P50: &decodeSlow, N: 4},
+			},
+			wantNil: true,
+		},
+		{
+			name: "missing decode P50 returns nil",
+			stats: Stats{
+				Window:                "15m",
+				Calls:                 &calls,
+				Errors:                &errs,
+				PromptTokensProcessed: TokenSum{Sum: &pSum, N: 6},
+				OutputTokens:          TokenSum{Sum: &oSum, N: 6},
+				PrefillTPS:            Dist{P50: &prefillFast, N: 6},
+				DecodeTPS:             Dist{P50: nil, N: 6},
+			},
+			wantNil: true,
+		},
+		{
+			name: "n=6 output-bound",
+			stats: Stats{
+				Window:                "15m",
+				Calls:                 &calls,
+				Errors:                &errs,
+				PromptTokensProcessed: TokenSum{Sum: &pSum, N: 6},
+				OutputTokens:          TokenSum{Sum: &oSum, N: 6},
+				PrefillTPS:            Dist{P50: &prefillFast, N: 6},
+				DecodeTPS:             Dist{P50: &decodeSlow, N: 6},
+			},
+			wantBound: "Output-bound",
+		},
+		{
+			name: "n=6 prompt-bound",
+			stats: Stats{
+				Window:                "15m",
+				Calls:                 &calls,
+				Errors:                &errs,
+				PromptTokensProcessed: TokenSum{Sum: &pSum, N: 6},
+				OutputTokens:          TokenSum{Sum: &oSum, N: 6},
+				PrefillTPS:            Dist{P50: &prefillSlow, N: 6},
+				DecodeTPS:             Dist{P50: &decodeFast, N: 6},
+			},
+			wantBound: "Prompt-bound",
+		},
+		{
+			name: "n=6 balanced",
+			stats: Stats{
+				Window:                "15m",
+				Calls:                 &calls,
+				Errors:                &errs,
+				PromptTokensProcessed: TokenSum{Sum: &pSum, N: 6},
+				OutputTokens:          TokenSum{Sum: &oSum, N: 6},
+				PrefillTPS:            Dist{P50: &prefillBal, N: 6},
+				DecodeTPS:             Dist{P50: &decodeBal, N: 6},
+			},
+			wantBound: "Balanced split",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wd := FormatWindowStats(tc.stats, 0)
+			if tc.wantNil {
+				if wd.LatencySplit != nil {
+					t.Fatalf("LatencySplit = %+v, want nil", wd.LatencySplit)
+				}
+				return
+			}
+			if wd.LatencySplit == nil {
+				t.Fatal("LatencySplit = nil, want non-nil")
+			}
+			if wd.LatencySplit.PrefillPct+wd.LatencySplit.DecodePct != 100 {
+				t.Fatalf("split percentages do not sum to 100: %+v", wd.LatencySplit)
+			}
+			if !strings.HasPrefix(wd.LatencySplit.Verdict, tc.wantBound) {
+				t.Fatalf("Verdict = %q, want prefix %q", wd.LatencySplit.Verdict, tc.wantBound)
+			}
+		})
+	}
+}
+
+func TestTimelineAndFindingHonesty(t *testing.T) {
+	since := "2026-10-05T09:18:00.000Z"
+	t1 := "2026-10-05T09:30:00.000Z"
+	t2 := "2026-10-05T09:45:00.000Z"
+	ollamaAbsent := ReasonOllamaAbsent
+
+	// 1. Multi-model swap contention on llama-swap + Ollama honest unknown prior state + remote excluded.
+	snap := Snapshot{
+		Version:     1,
+		Mode:        ModeServe,
+		GeneratedAt: "2026-10-05T10:00:00.000Z",
+		Backends: []Backend{
+			{
+				ID: "llamacpp", Hosting: "local",
+				Runtime:      Runtime{Kind: "llama-swap", Support: "supported"},
+				Reachability: Reachability{State: ReachOK},
+				Observation:  Observation{Since: &since, Gaps: 0},
+			},
+			{
+				ID: "ollama", Hosting: "local",
+				Runtime:      Runtime{Kind: "ollama", Support: "supported"},
+				Reachability: Reachability{State: ReachOK},
+				Observation:  Observation{Since: &since, Gaps: 0},
+			},
+			{
+				ID: "opencode", Hosting: "remote",
+				Reachability: Reachability{State: StateNotObserved},
+			},
+		},
+		Models: []Model{
+			{
+				ID: "llamacpp/gemma4:31b", Provider: "llamacpp", BackendModel: "gemma4:31b", Configured: true,
+				Residency: Residency{State: StateLoaded},
+				Loads: &Loads{
+					Count: 2, Since: &since, SampleMs: 2000,
+					Transitions: []TransitionView{{To: StateLoaded, At: t1}, {To: StateUnloaded, At: t2}, {To: StateLoaded, At: "2026-10-05T09:50:00.000Z"}},
+				},
+			},
+			{
+				ID: "llamacpp/qwen3.6:35b", Provider: "llamacpp", BackendModel: "qwen3.6:35b", Configured: true,
+				Residency: Residency{State: StateUnloaded},
+				Loads: &Loads{
+					Count: 3, Since: &since, SampleMs: 2000,
+					Transitions: []TransitionView{{To: StateLoaded, At: t2}, {To: StateUnloaded, At: "2026-10-05T09:50:00.000Z"}},
+				},
+			},
+			{
+				ID: "ollama/qwen3-embedding:8b", Provider: "ollama", BackendModel: "qwen3-embedding:8b", Configured: true,
+				Residency: Residency{State: StateUnknown, Reason: &ollamaAbsent},
+				Loads: &Loads{
+					Count: 1, Since: &since, SampleMs: 2000,
+					Transitions: []TransitionView{{To: StateLoaded, At: t1}, {To: StateUnknown, At: t2}},
+				},
+			},
+			{
+				ID: "opencode/glm-5.1", Provider: "opencode", BackendModel: "glm-5.1", Configured: true,
+				Residency: Residency{State: StateNotObserved},
+			},
+		},
+		Attention: []Attention{},
+	}
+
+	d := BuildBoardDisplay(snap, 0)
+	if len(d.Timeline.Lanes) != 3 {
+		t.Fatalf("len(Timeline.Lanes) = %d, want 3 (remote model excluded)", len(d.Timeline.Lanes))
+	}
+	if d.Timeline.SpanLabel != "42m" {
+		t.Fatalf("SpanLabel = %q, want 42m", d.Timeline.SpanLabel)
+	}
+	// Ollama lane must never guess prior state as unloaded.
+	ollamaLane := d.Timeline.Lanes[2]
+	if ollamaLane.Segments[0].State != StateUnknown {
+		t.Fatalf("Ollama initial segment = %q, want unknown (never guessed unloaded)", ollamaLane.Segments[0].State)
+	}
+	// Finding detects VRAM contention alternation.
+	if d.Finding.Tone != "warn" || !strings.Contains(d.Finding.Text, "alternated 5 observed loads on llamacpp") {
+		t.Fatalf("Finding = %+v, want warn with swap alternation", d.Finding)
+	}
+
+	// 2. Unreachable backend escalates Finding to err and marks Timeline.HasError.
+	snap.Backends[1].Reachability.State = ReachUnreachable
+	d2 := BuildBoardDisplay(snap, 0)
+	if !d2.Timeline.HasError {
+		t.Fatal("Timeline.HasError = false when local backend unreachable")
+	}
+	if d2.Finding.Tone != "err" || !strings.Contains(d2.Finding.Text, "ollama is unreachable") {
+		t.Fatalf("unreachable Finding = %+v, want err naming ollama", d2.Finding)
+	}
 }
