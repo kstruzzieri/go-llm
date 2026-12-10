@@ -1162,10 +1162,11 @@ func TestDataPathFactBounded(t *testing.T) {
 			t.Errorf("the fact holds part of the value: %q", part)
 		}
 	}
-	// A bearer token the whole-path scan steps past (#917 round 3): the
-	// earlier, rejected "Bearer" body runs over the separator and the next
-	// element's "Bearer" label, so only the element's own screen finds the
-	// token. Its body may cross a "/", so this is POSIX-only.
+	// A bearer token behind an earlier, rejected "Bearer" body that runs over
+	// the separator and the next element's "Bearer" label (#917 round 3). The
+	// whole-path scan used to step past that label, so only the element's own
+	// screen found the token; since #934 both find it. Its body may cross a
+	// "/", so this is POSIX-only.
 	if filepath.Separator != '/' {
 		return
 	}
@@ -1179,11 +1180,14 @@ func TestDataPathFactBounded(t *testing.T) {
 	}
 	token := strings.TrimPrefix(high, "Bearer ")
 	bearer := "/" + strings.Repeat("d", 110) + "/" + low + "/" + high
-	if !strings.Contains(dataPathField(bearer), token) || screenedField(high) == displayField(high) {
-		t.Fatalf("fixture %q: want a token the whole-path screen misses and the element's own screen finds", bearer)
+	if strings.Contains(dataPathField(bearer), token) {
+		t.Errorf("fixture %q: the whole-path screen left the token behind the earlier label", bearer)
+	}
+	if screenedField(high) == displayField(high) {
+		t.Fatalf("fixture %q: the element's own screen does not find the token", bearer)
 	}
 	if got := dataPathFact(bearer); got != "(a path too long to show)" || strings.Contains(got, token) {
-		t.Errorf("dataPathFact over a stepped-past bearer token = %q, want the fixed description", got)
+		t.Errorf("dataPathFact over a bearer token behind an earlier label = %q, want the fixed description", got)
 	}
 }
 

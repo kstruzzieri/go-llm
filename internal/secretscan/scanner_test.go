@@ -3,8 +3,10 @@ package secretscan
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProviderTokens(t *testing.T) {
@@ -176,6 +178,219 @@ func TestScanHasNoPrefixCutoff(t *testing.T) {
 	checkScan(t, prefix+value, []Finding{{Kind: NPMToken, Start: len(prefix), End: len(prefix) + len(value)}})
 }
 
+// TestLaterStartInsideEarlierCandidate pins that a Bearer label, provider
+// prefix or BEGIN marker is still examined when it lies inside the text an
+// earlier one measured, whether that earlier candidate was reported or not.
+func TestLaterStartInsideEarlierCandidate(t *testing.T) {
+	t.Parallel()
+	first := "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0"
+	second := "zY9xW8vU7tS6" + "rQ5pO4nM3lK2"
+	body := "aB3dE7fG9hJ2" + "kL4mN6"
+	card := "45320198" + "7654321" + "5"
+	begin, end := envelopeMarkers("PRIVATE KEY")
+	type row struct {
+		name, input string
+		want        []Finding
+	}
+	rows := []row{
+		{"bearer label is the candidate", "Bearer Bearer " + second, []Finding{{Kind: BearerToken, Start: 14, End: 38}}},
+		{"bearer label any case then tab", "bearer BEARER\t" + second, []Finding{{Kind: BearerToken, Start: 14, End: 38}}},
+		{"bearer label after dot", "Bearer x.Bearer " + second, []Finding{{Kind: BearerToken, Start: 16, End: 40}}},
+		{"bearer label after slash", "Bearer x/Bearer " + second, []Finding{{Kind: BearerToken, Start: 16, End: 40}}},
+		{"bearer label after tilde", "Bearer x~Bearer " + second, []Finding{{Kind: BearerToken, Start: 16, End: 40}}},
+		{"bearer label after plus", "Bearer x+Bearer " + second, []Finding{{Kind: BearerToken, Start: 16, End: 40}}},
+		{"bearer label ends a reported token", "Bearer " + first + "/Bearer " + second, []Finding{{Kind: BearerToken, Start: 7, End: 38}, {Kind: BearerToken, Start: 39, End: 63}}},
+		{"bearer label ends a low-entropy candidate", "Bearer " + strings.Repeat("a", 20) + ".Bearer " + second, []Finding{{Kind: BearerToken, Start: 35, End: 59}}},
+		{"bearer word after a letter is no label", "Bearer xBearer " + second, nil},
+		{"bearer word after an underscore is no label", "Bearer x_Bearer " + second, nil},
+		{"bearer word after a dash is no label", "Bearer x-Bearer " + second, nil},
+		{"github prefix twice", "ghp_ghp_" + body, []Finding{{Kind: GitHubToken, Start: 4, End: 26}}},
+		{"npm prefix twice", "npm_npm_" + body, []Finding{{Kind: NPMToken, Start: 4, End: 26}}},
+		{"github prefix after a refused start", "aghp_ghp_" + body, []Finding{{Kind: GitHubToken, Start: 5, End: 27}}},
+		{"openai prefix twice is one token", "sk-sk-" + body, []Finding{{Kind: OpenAIToken, Start: 0, End: 24}}},
+		{"slack prefix twice is one token", "xoxb-xoxb-" + body, []Finding{{Kind: SlackToken, Start: 0, End: 28}}},
+		{"bearer label before a card", "Bearer Bearer aB3dE7fG." + card, []Finding{{Kind: BearerToken, Start: 14, End: 39}}},
+		{"github prefix before a card", "ghp_ghp_" + card, []Finding{{Kind: GitHubToken, Start: 4, End: 24}}},
+	}
+	// A second envelope can share one to five dashes with the first: its BEGIN
+	// marker with the tail of the first END marker, or with that marker's head.
+	// Either way the two spans overlap and resolve into one.
+	for shared := 1; shared <= 5; shared++ {
+		tail := begin + "k" + end + begin[shared:] + "\n" + second + "\n" + end
+		head := begin + begin + end[shared:] + "\n" + second + "\n" + end
+		rows = append(rows,
+			row{fmt.Sprintf("next begin shares %d dashes with the end marker's tail", shared), tail, []Finding{{Kind: PrivateKey, Start: 0, End: len(tail)}}},
+			row{fmt.Sprintf("second begin shares %d dashes with the end marker's head", shared), head, []Finding{{Kind: PrivateKey, Start: 0, End: len(head)}}},
+		)
+	}
+	for _, tt := range rows {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			checkScan(t, tt.input, tt.want)
+			if tt.want == nil {
+				return
+			}
+			redacted := Redact(tt.input, Scan(tt.input))
+			for _, value := range []string{second, body, card} {
+				if strings.Contains(tt.input, value) && strings.Contains(redacted, value) {
+					t.Error("Redact left the value that follows the later start")
+				}
+			}
+			checkScan(t, redacted, nil)
+		})
+	}
+}
+
+// acceptedStarts lists every offset where the Bearer, provider and private-key
+// rules accept a start. Only that boundary rule is restated here; what follows
+// a start is judged by Scan itself.
+func acceptedStarts(text string) []int {
+	var starts []int
+	for i := 0; i+6 <= len(text); i++ {
+		if strings.EqualFold(text[i:i+6], "Bearer") && (i == 0 || !alphabet(text[i-1], "_-")) {
+			starts = append(starts, i)
+		}
+	}
+	each := func(marker string, accept func(at int) bool) {
+		for next := 0; ; next++ {
+			i := strings.Index(text[next:], marker)
+			if i < 0 {
+				return
+			}
+			if next += i; accept(next) {
+				starts = append(starts, next)
+			}
+		}
+	}
+	for _, rule := range providerRules {
+		each(rule.prefix, func(at int) bool { return at == 0 || !alphabet(text[at-1], rule.extra) })
+	}
+	for _, label := range privateKeyLabels {
+		begin, _ := envelopeMarkers(label)
+		each(begin, func(int) bool { return true })
+	}
+	return starts
+}
+
+// uncoveredFromStart reports whether scanning from some accepted start finds a
+// span that the scan of the whole text leaves uncovered, and how many spans it
+// compared. Text before a start can add findings but never excuses one, so a
+// sound scanner always covers them. It compares coverage only: kinds, spans
+// that are too wide, and a rule missing from both scans are for other tests.
+func uncoveredFromStart(text string) (uncovered bool, compared int) {
+	full := Scan(text)
+	for _, at := range acceptedStarts(text) {
+		for _, alone := range Scan(text[at:]) {
+			compared++
+			if !slices.ContainsFunc(full, func(f Finding) bool { return f.Start <= at+alone.Start && at+alone.End <= f.End }) {
+				uncovered = true
+			}
+		}
+	}
+	return uncovered, compared
+}
+
+// TestScanCoversEveryAcceptedStart checks every string built from a few atoms
+// up to a fixed length, so it also reaches shapes no table row lists.
+func TestScanCoversEveryAcceptedStart(t *testing.T) {
+	t.Parallel()
+	token := "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0"
+	body := "aB3dE7fG9hJ2" + "kL4mN6"
+	begin, end := envelopeMarkers("PRIVATE KEY")
+	type atom struct{ name, text string }
+	provider := []atom{{"underscore", "_"}, {"x", "x"}, {"body", body}}
+	for _, rule := range providerRules {
+		provider = append(provider, atom{rule.prefix, rule.prefix})
+	}
+	for _, set := range []struct {
+		name  string
+		depth int
+		atoms []atom
+	}{
+		{"bearer", 7, []atom{{"Bearer", "Bearer"}, {"space", " "}, {"dot", "."}, {"x", "x"}, {"token", token}}},
+		{"bearer separators", 5, []atom{{"Bearer", "Bearer"}, {"space", " "}, {"tab", "\t"}, {"slash", "/"}, {"equals", "="}, {"dash", "-"}, {"underscore", "_"}, {"token", token}}},
+		{"provider", 3, provider},
+		{"provider fragments", 4, []atom{{"ghp_", "ghp_"}, {"npm_", "npm_"}, {"gh", "gh"}, {"p_", "p_"}, {"x", "x"}, {"underscore", "_"}, {"body", body}}},
+		{"private key", 4, []atom{{"begin", begin}, {"end", end}, {"begin-tail", begin[5:]}, {"end-tail", end[5:]}, {"begin-less-one", begin[1:]}, {"end-less-one", end[1:]}, {"k", "k"}, {"newline", "\n"}}},
+	} {
+		t.Run(set.name, func(t *testing.T) {
+			t.Parallel()
+			total := 0
+			var names []string
+			var walk func(text string)
+			walk = func(text string) {
+				if text != "" {
+					uncovered, compared := uncoveredFromStart(text)
+					total += compared
+					if uncovered {
+						t.Fatalf("scan from an accepted start found a span the full scan missed; atoms: %s", strings.Join(names, " "))
+					}
+				}
+				if len(names) == set.depth {
+					return
+				}
+				for _, next := range set.atoms {
+					names = append(names, next.name)
+					walk(text + next.text)
+					names = names[:len(names)-1]
+				}
+			}
+			walk("")
+			if total == 0 {
+				t.Fatal("no span was compared, so the check proved nothing")
+			}
+		})
+	}
+}
+
+// TestScanLongChainsOfStarts pins the findings on long chains of starts and
+// guards linear time. A cursor that measures a candidate again for every start
+// inside it cannot finish these rows in the time allowed; the allowance is far
+// above what a single pass needs, so a slow runner does not trip it.
+func TestScanLongChainsOfStarts(t *testing.T) {
+	t.Parallel()
+	token := "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0"
+	body := "aB3dE7fG9hJ2" + "kL4mN6"
+	begin, end := envelopeMarkers("PRIVATE KEY")
+	const whole = -1 // one finding spanning the whole input
+	for _, tt := range []struct {
+		name, unit, tail string
+		size             int
+		want             func(units int) int
+	}{
+		{"bearer labels only", "Bearer ", "", 4 << 20, func(int) int { return 0 }},
+		{"bearer label inside each candidate", "Bearer x.Bearer ", "", 4 << 20, func(int) int { return 0 }},
+		{"bearer tokens", "Bearer " + token + " ", "", 4 << 20, func(units int) int { return units }},
+		{"openai prefixes in one run", "sk-", "", 4 << 20, func(int) int { return whole }},
+		{"github prefixes too short", "ghp_", "", 4 << 20, func(int) int { return 0 }},
+		{"github prefix twice per token", "ghp_ghp_" + body + " ", "", 4 << 20, func(units int) int { return units }},
+		{"envelopes sharing dashes", begin + end[5:], "", 4 << 20, func(int) int { return whole }},
+		{"begin markers before one end", begin, end, 16 << 20, func(int) int { return whole }},
+	} {
+		// Rows run one at a time so they do not compete with each other for the
+		// allowance.
+		t.Run(tt.name, func(t *testing.T) {
+			units := tt.size / len(tt.unit)
+			input := strings.Repeat(tt.unit, units) + tt.tail
+			done := make(chan []Finding, 1)
+			go func() { done <- Scan(input) }()
+			select {
+			case got := <-done:
+				if want := tt.want(units); want == whole {
+					if len(got) != 1 || got[0].Start != 0 || got[0].End != len(input) {
+						t.Errorf("Scan chain (%d bytes) = %d findings, want one spanning the input", len(input), len(got))
+					}
+				} else if len(got) != want {
+					t.Errorf("Scan chain (%d bytes) = %d findings, want %d", len(input), len(got), want)
+				}
+			case <-time.After(2 * time.Minute):
+				// The scan cannot be cancelled; it ends with the test binary.
+				t.Fatalf("Scan chain (%d bytes) still running after 2m: a cursor measures its candidate once per start", len(input))
+			}
+		})
+	}
+}
+
 func TestPrivateKeysAndRedaction(t *testing.T) {
 	t.Parallel()
 	for _, label := range []string{"PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY", "OPENSSH PRIVATE KEY"} {
@@ -295,7 +510,12 @@ func TestOverlapResolution(t *testing.T) {
 }
 
 func FuzzScan(f *testing.F) {
-	for _, seed := range []string{"", "\r\n\n\r", "[REDACTED_PAYMENT_CARD]", "${EXAMPLE_TOKEN}", "\"'\\,;]}#", "token=", "Bearer ", "sk-", " -- 123 -- "} {
+	seedBegin, seedEnd := envelopeMarkers("PRIVATE KEY")
+	for _, seed := range []string{
+		"", "\r\n\n\r", "[REDACTED_PAYMENT_CARD]", "${EXAMPLE_TOKEN}", "\"'\\,;]}#", "token=", "Bearer ", "sk-", " -- 123 -- ",
+		"Bearer aB3dE7fG9hJ2" + "kL4mN6pQ8rS0", "x.Bearer aB3dE7fG9hJ2" + "kL4mN6pQ8rS0", "ghp_ghp_aB3dE7fG9hJ2" + "kL4mN6",
+		seedEnd + seedBegin[5:] + "\nk", seedBegin + seedEnd[5:] + "\nk",
+	} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, suffix string) {
@@ -324,6 +544,13 @@ func FuzzScan(f *testing.F) {
 			if Redact(redacted, remaining) != redacted {
 				t.Fatal("Redact is not idempotent")
 			}
+			// The check rescans from every start, so it is kept to short inputs.
+			if len(input) > 4<<10 {
+				continue
+			}
+			if uncovered, _ := uncoveredFromStart(input); uncovered {
+				t.Fatal("Scan from an accepted start found a span the full scan missed")
+			}
 		}
 	})
 }
@@ -340,7 +567,7 @@ func lineBreaks(value string) string {
 
 func BenchmarkScan(b *testing.B) {
 	body := "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0"
-	begin, _ := envelopeMarkers("PRIVATE KEY")
+	begin, end := envelopeMarkers("PRIVATE KEY")
 	for _, sample := range []struct{ name, text string }{
 		{"clean_source", "func add(a, b int) int { return a + b }\n"},
 		{"many_candidates", "token=\"" + body + "\"\nBearer " + body + "\nsk-" + body + "\n"},
@@ -348,6 +575,10 @@ func BenchmarkScan(b *testing.B) {
 		{"digit_separator_run", "1234567890 --  -- "},
 		{"nested_unquoted_keys", "token=" + strings.Repeat("x", 256) + ":"},
 		{"dense_nested_keys", "token=api_key:password="},
+		{"bearer_label_in_candidate", "Bearer x.Bearer "},
+		{"provider_prefix_chain", "ghp_ghp_"},
+		{"provider_prefix_in_run", "sk-"},
+		{"envelopes_sharing_dashes", begin + end[5:]},
 	} {
 		for _, size := range []int{64 << 10, 1 << 20, 8 << 20} {
 			b.Run(fmt.Sprintf("%s/%dKiB", sample.name, size>>10), func(b *testing.B) {
