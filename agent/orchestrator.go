@@ -377,12 +377,13 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 				}
 			}
 		}
+		assembleStart := o.now()
 		assembled, pressure, atrace, err := manager.AssembleWithTrace(ctx, in, stepSchemaTokens, budget)
 		// Emit pressure before the model call on the success path and on the
 		// exhaustion path; skip only opaque compactor failures (pressure is zero).
 		if err == nil || errors.Is(err, ErrContextExhausted) {
 			if po, ok := obs.(PressureObserver); ok {
-				if perr := po.OnPressure(ctx, PressureEvent{Step: step, Pressure: pressure}); perr != nil {
+				if perr := po.OnPressure(ctx, PressureEvent{Step: step, Pressure: pressure, StartedAt: assembleStart}); perr != nil {
 					return res, perr
 				}
 			}
@@ -434,7 +435,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		// one (TestMixedTraceWithNoRowsIsStillNonNil), which is why length is the
 		// wrong test.
 		if cao, ok := obs.(ContextAssemblyObserver); ok && atrace.Subjects != nil {
-			if aerr := cao.OnContextAssembly(ctx, ContextAssemblyEvent{Step: step, Trace: atrace}); aerr != nil {
+			if aerr := cao.OnContextAssembly(ctx, ContextAssemblyEvent{Step: step, Trace: atrace, StartedAt: o.now()}); aerr != nil {
 				return res, aerr
 			}
 		}
@@ -579,7 +580,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		published := resp
 		published.ToolCalls = cloneToolCalls(resp.ToolCalls)
 		if err := obs.OnStep(ctx, StepEvent{
-			Index: step, Response: published, RouteOutcome: modelResult.RouteOutcome, Pressure: pressure, Latency: modelLatency,
+			Index: step, Response: published, RouteOutcome: modelResult.RouteOutcome, Pressure: pressure, Latency: modelLatency, StartedAt: modelStart,
 		}); err != nil {
 			return res, err
 		}

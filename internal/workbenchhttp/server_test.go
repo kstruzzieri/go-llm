@@ -11,14 +11,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/internal/configproj"
 	"github.com/kstruzzieri/go-llm/internal/opsview"
+	"github.com/kstruzzieri/go-llm/internal/runview"
 )
 
 type fakeProvider struct {
-	snap opsview.Snapshot
+	snap   opsview.Snapshot
+	notice *opsview.ConfigNoticeDisplay
+	runs   runview.Snapshot
+	cfg    configproj.Snapshot
 }
 
-func (f *fakeProvider) OpsSnapshot() opsview.Snapshot { return f.snap }
+func (f *fakeProvider) OpsSnapshot() opsview.Snapshot                 { return f.snap }
+func (f *fakeProvider) OpsConfigNotice() *opsview.ConfigNoticeDisplay { return f.notice }
+func (f *fakeProvider) RunsSnapshot(context.Context) runview.Snapshot {
+	if f.runs.Version == 0 {
+		return runview.Snapshot{Version: runview.SnapshotVersion, Telemetry: runview.TelemetrySnapshot{State: runview.TelemetryStateNotPresent, Runs: []runview.RunSummary{}}, Receipts: runview.ReceiptLedger{State: runview.LedgerStateNotPresent, Receipts: []runview.ReceiptEntry{}}}
+	}
+	return f.runs
+}
+func (f *fakeProvider) ConfigSnapshot(context.Context) configproj.Snapshot {
+	if f.cfg.Version == 0 {
+		return configproj.Snapshot{Version: configproj.SnapshotVersion}
+	}
+	return f.cfg
+}
 
 func sampleProvider() *fakeProvider {
 	rev := "abcdef123456"
@@ -129,7 +147,7 @@ func TestServerBindsLoopbackOnlyAndServesDataFreeRoot(t *testing.T) {
 	}
 
 	// Unauthenticated /api/v1/* endpoints return 401 with security headers.
-	for _, path := range []string{"/api/v1/meta", "/api/v1/ops/snapshot", "/api/v1/ops/board"} {
+	for _, path := range []string{"/api/v1/meta", "/api/v1/ops/snapshot", "/api/v1/ops/board", "/api/v1/runs", "/api/v1/config"} {
 		resp, err := client.Get(srv.BaseURL() + path)
 		if err != nil {
 			t.Fatal(err)
@@ -320,8 +338,29 @@ func TestServerAuthenticatedEndpointsAndDisplayParity(t *testing.T) {
 	if err := json.Unmarshal(authedGet("/api/v1/meta"), &meta); err != nil {
 		t.Fatal(err)
 	}
-	if meta.Version != 1 || meta.Mode != "read_only" || len(meta.Tabs) != 1 || meta.Tabs[0].ID != "ops" || meta.Tabs[0].Label != "Ops" {
+	if meta.Version != 1 || meta.Mode != "read_only" || len(meta.Tabs) != 3 ||
+		meta.Tabs[0].ID != "ops" || meta.Tabs[0].Label != "Ops" ||
+		meta.Tabs[1].ID != "runs" || meta.Tabs[1].Label != "Runs" ||
+		meta.Tabs[2].ID != "profiles" || meta.Tabs[2].Label != "Profiles & Recipes" {
 		t.Fatalf("unexpected meta: %+v", meta)
+	}
+
+	// /api/v1/runs
+	var runs runview.Snapshot
+	if err := json.Unmarshal(authedGet("/api/v1/runs"), &runs); err != nil {
+		t.Fatal(err)
+	}
+	if runs.Version != runview.SnapshotVersion {
+		t.Fatalf("unexpected runs version: %+v", runs)
+	}
+
+	// /api/v1/config
+	var cfgSnap configproj.Snapshot
+	if err := json.Unmarshal(authedGet("/api/v1/config"), &cfgSnap); err != nil {
+		t.Fatal(err)
+	}
+	if cfgSnap.Version != configproj.SnapshotVersion {
+		t.Fatalf("unexpected config version: %+v", cfgSnap)
 	}
 
 	// /api/v1/ops/snapshot emits pure opsview v1 with mode: "serve".
@@ -363,6 +402,8 @@ func TestServerAssetAllowlistAndTraversalRefused(t *testing.T) {
 		{"/assets/app.js", "text/javascript; charset=utf-8"},
 		{"/assets/dom.js", "text/javascript; charset=utf-8"},
 		{"/assets/tabs/ops.js", "text/javascript; charset=utf-8"},
+		{"/assets/tabs/runs.js", "text/javascript; charset=utf-8"},
+		{"/assets/tabs/profiles.js", "text/javascript; charset=utf-8"},
 	} {
 		resp, err := client.Get(srv.BaseURL() + tc.path)
 		if err != nil {

@@ -13,7 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/internal/configproj"
 	"github.com/kstruzzieri/go-llm/internal/opsview"
+	"github.com/kstruzzieri/go-llm/internal/runview"
 )
 
 const (
@@ -30,6 +32,9 @@ const (
 // blocking backend I/O inside OpsSnapshot.
 type Provider interface {
 	OpsSnapshot() opsview.Snapshot
+	OpsConfigNotice() *opsview.ConfigNoticeDisplay
+	RunsSnapshot(ctx context.Context) runview.Snapshot
+	ConfigSnapshot(ctx context.Context) configproj.Snapshot
 }
 
 // Options configures a Workbench Server.
@@ -102,7 +107,7 @@ func New(opts Options) (*Server, error) {
 		gracefulWindow: graceful,
 	}
 
-	routes := make(map[string]routeSpec, len(allowedAssets)+4)
+	routes := make(map[string]routeSpec, len(allowedAssets)+6)
 	for path, entry := range allowedAssets {
 		routes[path] = routeSpec{
 			method:  http.MethodGet,
@@ -129,6 +134,16 @@ func New(opts Options) (*Server, error) {
 		method:  http.MethodGet,
 		auth:    authSession,
 		handler: s.handleOpsBoard,
+	}
+	routes["/api/v1/runs"] = routeSpec{
+		method:  http.MethodGet,
+		auth:    authSession,
+		handler: s.handleRuns,
+	}
+	routes["/api/v1/config"] = routeSpec{
+		method:  http.MethodGet,
+		auth:    authSession,
+		handler: s.handleConfig,
 	}
 
 	s.httpServer = &http.Server{
@@ -303,6 +318,8 @@ func (s *Server) handleMeta(w http.ResponseWriter, _ *http.Request) {
 		Mode:    "read_only",
 		Tabs: []TabDescriptor{
 			{ID: "ops", Label: "Ops"},
+			{ID: "runs", Label: "Runs"},
+			{ID: "profiles", Label: "Profiles & Recipes"},
 		},
 	})
 }
@@ -313,8 +330,18 @@ func (s *Server) handleOpsSnapshot(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleOpsBoard(w http.ResponseWriter, _ *http.Request) {
 	snap := s.provider.OpsSnapshot()
+	disp := opsview.BuildBoardDisplay(snap, 0)
+	disp.ConfigNotice = s.provider.OpsConfigNotice()
 	writeJSON(w, http.StatusOK, BoardResponse{
 		Snapshot: snap,
-		Display:  opsview.BuildBoardDisplay(snap, 0),
+		Display:  disp,
 	})
+}
+
+func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.provider.RunsSnapshot(r.Context()))
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.provider.ConfigSnapshot(r.Context()))
 }

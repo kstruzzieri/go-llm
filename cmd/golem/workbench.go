@@ -9,26 +9,42 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/configproj"
 	"github.com/kstruzzieri/go-llm/internal/opsbackend"
 	"github.com/kstruzzieri/go-llm/internal/opsview"
+	"github.com/kstruzzieri/go-llm/internal/runview"
 	"github.com/kstruzzieri/go-llm/internal/workbenchhttp"
 )
 
 const workbenchShutdownHardLimit = 5 * time.Second
 
-// workbenchDeps holds injectable terminal and timing seams so cross-platform
-// unit tests can exercise TTY refusal, stdin rotation/revocation, blocked
-// reads, and shutdown cutoffs without OS-specific PTY plumbing.
+// workbenchDeps holds injectable terminal, timing, and read-only path seams so
+// cross-platform unit tests can exercise TTY refusal, stdin rotation/revocation,
+// reload generation fencing, and privacy sentinels cleanly.
 type workbenchDeps struct {
 	outIsTTY       func(io.Writer) bool
 	inIsTTY        func(io.Reader) bool
 	interval       time.Duration
+	reloadInterval time.Duration
 	gracefulWindow time.Duration
+
+	// Optional read-only projection overrides (empty/nil uses host defaults).
+	dataDirBase   string
+	workspaceRoot string
+	storeRoot     string
+	commandsDir   string
+	consultPath   string
+	consultAbsent bool
+	lookupEnv     func(string) (string, bool)
+	loadDoc       func(string) (*config.Document, error)
 }
 
 func defaultWorkbenchDeps() workbenchDeps {
@@ -37,7 +53,10 @@ func defaultWorkbenchDeps() workbenchDeps {
 		outIsTTY:       func(w io.Writer) bool { return isTermValue(w, ops) },
 		inIsTTY:        func(r io.Reader) bool { return isTermValue(r, ops) },
 		interval:       opsInterval,
+		reloadInterval: opsInterval,
 		gracefulWindow: workbenchhttp.DefaultGracefulShutdownWindow,
+		workspaceRoot:  ".",
+		loadDoc:        loadDocumentFor,
 	}
 }
 
@@ -49,24 +68,270 @@ func isTermValue(v any, ops termOps) bool {
 	return ops.IsTerminal(int(f.Fd()))
 }
 
-// workbenchOpsProvider serves cached collector observations projected against
-// the current wall and monotonic clocks without ever triggering backend I/O
-// inside an HTTP handler.
-type workbenchOpsProvider struct {
-	src *opsSource
-	obs atomic.Pointer[opsbackend.Observations]
+// workbenchState is one immutable generation-fenced bundle joining active
+// configuration, revision, backend specs, opsSource, latest observations, and
+// bounded diagnostics. Published atomically via atomic.Pointer so HTTP handlers
+// never see torn config/observation combinations.
+type workbenchState struct {
+	gen          uint64
+	originSource config.OriginSource
+	originPath   string
+	revision     string
+	specs        []opsbackend.BackendSpec
+	doc          *config.Document
+	src          *opsSource
+	obs          opsbackend.Observations
+	reloadDiag   *configproj.ReloadDiagnostic
+	readOnlyDiag *config.Diagnostic
 }
 
-func (p *workbenchOpsProvider) store(obs opsbackend.Observations) {
-	p.obs.Store(&obs)
+// workbenchOpsProvider serves cached collector observations and read-only
+// Runs/Config projections backed by an atomic generation-fenced workbenchState.
+type workbenchOpsProvider struct {
+	mu         sync.Mutex
+	state      atomic.Pointer[workbenchState]
+	tickCancel context.CancelFunc
+	tickCtx    context.Context
+	parentCtx  context.Context
+	resyncCh   chan struct{}
+	interval   time.Duration
+
+	runReader *runview.Reader
+	cfgInput  configproj.Input
+}
+
+func newWorkbenchProvider(parentCtx context.Context, doc *config.Document, deps workbenchDeps) *workbenchOpsProvider {
+	src, specs := buildOpsSourceFromDoc(doc, deps.interval, nil)
+	originSource, originPath, revision, readOnlyDiag := docIdentity(doc)
+	tctx, tcancel := context.WithCancel(parentCtx)
+
+	wsRoot := deps.workspaceRoot
+	if wsRoot == "" {
+		wsRoot = "."
+	}
+	p := &workbenchOpsProvider{
+		tickCancel: tcancel,
+		tickCtx:    tctx,
+		parentCtx:  parentCtx,
+		resyncCh:   make(chan struct{}, 1),
+		interval:   deps.interval,
+		runReader: runview.NewReader(runview.Options{
+			DataDirBase:   deps.dataDirBase,
+			WorkspaceRoot: wsRoot,
+		}),
+		cfgInput: configproj.Input{
+			StoreRoot:     deps.storeRoot,
+			CommandsDir:   deps.commandsDir,
+			ConsultPath:   deps.consultPath,
+			ConsultAbsent: deps.consultAbsent,
+			LookupEnv:     deps.lookupEnv,
+		},
+	}
+	p.state.Store(&workbenchState{
+		gen:          1,
+		originSource: originSource,
+		originPath:   originPath,
+		revision:     revision,
+		specs:        specs,
+		doc:          doc,
+		src:          src,
+		obs:          src.collector.InitialObservations(),
+		readOnlyDiag: readOnlyDiag,
+	})
+	return p
+}
+
+func docIdentity(doc *config.Document) (config.OriginSource, string, string, *config.Diagnostic) {
+	if doc == nil {
+		return "", "", "", nil
+	}
+	origin := doc.Origin()
+	var roDiag *config.Diagnostic
+	if d, ro := doc.ReadOnly(); ro {
+		cp := d
+		roDiag = &cp
+	}
+	return origin.Source, origin.Path, doc.Revision(), roDiag
+}
+
+func (p *workbenchOpsProvider) snapshotTickTarget() (uint64, *opsSource, context.Context) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.state.Load()
+	return st.gen, st.src, p.tickCtx
+}
+
+// commitObservations publishes obs only when the active generation still matches
+// tickGen, discarding any late or blocked tick from a superseded generation.
+func (p *workbenchOpsProvider) commitObservations(tickGen uint64, obs opsbackend.Observations) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cur := p.state.Load()
+	if cur == nil || cur.gen != tickGen {
+		return false
+	}
+	next := *cur
+	next.obs = obs
+	p.state.Store(&next)
+	return true
+}
+
+// applyReloadResult atomically reconciles a freshly loaded Document (or bounded
+// load error) against the current generation:
+//   - err == nil ALWAYS clears reloadDiag (even when reverting to an identical
+//     revision R1 after a failed edit).
+//   - Changed doc with identical backend specs reuses the existing Collector
+//     (preserving 20-transition residency history) while bumping gen++.
+//   - Changed backend specs constructs a fresh Collector, cancels the prior
+//     generation's tickCtx, bumps gen++, resets initial observations, and
+//     signals an immediate resync tick.
+//   - err != nil preserves last-good (gen, src, doc, obs) and attaches a
+//     bounded path-free reloadDiag.
+func (p *workbenchOpsProvider) applyReloadResult(doc *config.Document, err error) (resynced bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	cur := p.state.Load()
+	if err != nil {
+		diag := boundedReloadDiagnostic(err)
+		if cur.reloadDiag != nil && *cur.reloadDiag == diag {
+			return false
+		}
+		next := *cur
+		next.reloadDiag = &diag
+		p.state.Store(&next)
+		return false
+	}
+
+	newSource, newPath, newRev, newRODiag := docIdentity(doc)
+	if newSource == cur.originSource && newPath == cur.originPath && newRev == cur.revision {
+		if cur.reloadDiag != nil {
+			next := *cur
+			next.reloadDiag = nil
+			p.state.Store(&next)
+		}
+		return false
+	}
+
+	// Build candidate specs to check whether collector history can be preserved.
+	var newSpecs []opsbackend.BackendSpec
+	if doc != nil {
+		cfg := doc.Config()
+		names := make([]string, 0, len(cfg.Providers))
+		for name := range cfg.Providers {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			pr := cfg.Providers[name]
+			newSpecs = append(newSpecs, opsbackend.BackendSpec{Provider: name, BaseURL: pr.BaseURL, APIFormat: pr.APIFormat, APIKey: pr.APIKey})
+		}
+	}
+
+	nextGen := cur.gen + 1
+	if slices.Equal(cur.specs, newSpecs) && cur.src != nil {
+		newSrc, canonSpecs := buildOpsSourceFromDoc(doc, p.interval, cur.src.collector)
+		p.state.Store(&workbenchState{
+			gen:          nextGen,
+			originSource: newSource,
+			originPath:   newPath,
+			revision:     newRev,
+			specs:        canonSpecs,
+			doc:          doc,
+			src:          newSrc,
+			obs:          cur.obs,
+			reloadDiag:   nil,
+			readOnlyDiag: newRODiag,
+		})
+		return false
+	}
+
+	// Backend specs changed: cancel superseded tick context and spin up a fresh collector.
+	if p.tickCancel != nil {
+		p.tickCancel()
+	}
+	p.tickCtx, p.tickCancel = context.WithCancel(p.parentCtx)
+	newSrc, canonSpecs := buildOpsSourceFromDoc(doc, p.interval, nil)
+	p.state.Store(&workbenchState{
+		gen:          nextGen,
+		originSource: newSource,
+		originPath:   newPath,
+		revision:     newRev,
+		specs:        canonSpecs,
+		doc:          doc,
+		src:          newSrc,
+		obs:          newSrc.collector.InitialObservations(),
+		reloadDiag:   nil,
+		readOnlyDiag: newRODiag,
+	})
+	select {
+	case p.resyncCh <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (p *workbenchOpsProvider) closeTicks() {
+	p.mu.Lock()
+	cancel := p.tickCancel
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func boundedReloadDiagnostic(err error) configproj.ReloadDiagnostic {
+	if d, ok := config.DiagnosticOf(err); ok {
+		return configproj.ReloadDiagnostic{
+			Code:    string(d.Code),
+			Subject: d.Subject,
+		}
+	}
+	return configproj.ReloadDiagnostic{Code: "io"}
 }
 
 func (p *workbenchOpsProvider) OpsSnapshot() opsview.Snapshot {
-	obs := p.obs.Load()
-	if obs == nil {
-		return p.src.view(p.src.collector.InitialObservations(), opsview.ModeServe)
+	st := p.state.Load()
+	return st.src.view(st.obs, opsview.ModeServe)
+}
+
+func (p *workbenchOpsProvider) OpsConfigNotice() *opsview.ConfigNoticeDisplay {
+	st := p.state.Load()
+	if st.reloadDiag != nil {
+		msg := "Latest models.json edit failed (" + st.reloadDiag.Code
+		if st.reloadDiag.Subject != "" {
+			msg += " " + st.reloadDiag.Subject
+		}
+		msg += "); serving last-good configuration."
+		return &opsview.ConfigNoticeDisplay{
+			Tone:    "warn",
+			Code:    st.reloadDiag.Code,
+			Subject: st.reloadDiag.Subject,
+			Message: msg,
+		}
 	}
-	return p.src.view(*obs, opsview.ModeServe)
+	if st.readOnlyDiag != nil {
+		return &opsview.ConfigNoticeDisplay{
+			Tone:    "warn",
+			Code:    string(st.readOnlyDiag.Code),
+			Subject: st.readOnlyDiag.Subject,
+			Message: "Active models.json has duplicate JSON keys (" + string(st.readOnlyDiag.Code) + "); treated as read-only.",
+		}
+	}
+	return nil
+}
+
+func (p *workbenchOpsProvider) RunsSnapshot(ctx context.Context) runview.Snapshot {
+	return p.runReader.Snapshot(ctx, p.OpsSnapshot())
+}
+
+func (p *workbenchOpsProvider) ConfigSnapshot(ctx context.Context) configproj.Snapshot {
+	st := p.state.Load()
+	in := p.cfgInput
+	in.Doc = st.doc
+	in.ReloadDiagnostic = st.reloadDiag
+	in.Ops = st.src.view(st.obs, opsview.ModeServe)
+	return configproj.Build(ctx, in)
 }
 
 // runWorkbench implements `golem workbench`: the foreground, read-only,
@@ -88,32 +353,42 @@ func runWorkbench(ctx context.Context, args []string, stdin io.Reader, out, errO
 }
 
 func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reader, out, errOut io.Writer, deps workbenchDeps) error {
+	defaults := defaultWorkbenchDeps()
 	if deps.outIsTTY == nil {
-		deps.outIsTTY = defaultWorkbenchDeps().outIsTTY
+		deps.outIsTTY = defaults.outIsTTY
 	}
 	if deps.inIsTTY == nil {
-		deps.inIsTTY = defaultWorkbenchDeps().inIsTTY
+		deps.inIsTTY = defaults.inIsTTY
 	}
 	if deps.interval <= 0 {
 		deps.interval = opsInterval
 	}
+	if deps.reloadInterval <= 0 {
+		deps.reloadInterval = deps.interval
+	}
 	if deps.gracefulWindow <= 0 {
 		deps.gracefulWindow = workbenchhttp.DefaultGracefulShutdownWindow
+	}
+	if deps.loadDoc == nil {
+		deps.loadDoc = loadDocumentFor
 	}
 
 	if !deps.outIsTTY(out) {
 		return golemText("golem workbench: needs a terminal on stdout so the capability link is never logged")
 	}
 
-	src, err := newOpsSource(configPath, deps.interval)
+	doc, err := deps.loadDoc(configPath)
 	if err != nil {
 		return opsLoadError("golem workbench", err)
 	}
 
-	prov := &workbenchOpsProvider{src: src}
-	// Publish initial configured backend classifications immediately so first
-	// paint never waits on tick 1 and never reports zero-value timing_uncertain.
-	prov.store(src.collector.InitialObservations())
+	runCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	runCtx, cancel := context.WithCancel(runCtx)
+	defer cancel()
+
+	prov := newWorkbenchProvider(runCtx, doc, deps)
+	defer prov.closeTicks()
 
 	srv, err := workbenchhttp.New(workbenchhttp.Options{
 		Provider:       prov,
@@ -129,11 +404,6 @@ func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reade
 		return newIndexRefusal([]string{withErrno("a launch link could not be minted", err)}, "golem workbench: %w", err)
 	}
 
-	runCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stopSignals()
-	runCtx, cancel := context.WithCancel(runCtx)
-	defer cancel()
-
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- srv.Run()
@@ -148,7 +418,19 @@ func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reade
 		case <-runCtx.Done():
 		case <-linkPrinted:
 			if runCtx.Err() == nil {
-				runWorkbenchCollector(runCtx, src, prov, deps.interval)
+				runWorkbenchCollector(runCtx, prov, deps.interval)
+			}
+		}
+	}()
+
+	reloadDone := make(chan struct{})
+	go func() {
+		defer close(reloadDone)
+		select {
+		case <-runCtx.Done():
+		case <-linkPrinted:
+			if runCtx.Err() == nil {
+				runWorkbenchReloader(runCtx, configPath, deps.loadDoc, prov, deps.reloadInterval)
 			}
 		}
 	}()
@@ -191,17 +473,15 @@ func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reade
 	}()
 
 	<-runCtx.Done()
+	prov.closeTicks()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), workbenchShutdownHardLimit)
 	defer shutCancel()
 	shutErr := srv.Shutdown(shutCtx)
 	srv.RevokeAll()
 	serr := <-serveErr
 	<-collectDone
+	<-reloadDone
 
-	// Interrupt and join an outstanding write when the descriptor supports it.
-	// Otherwise the sole write already in progress ends with the CLI process.
-	// The reader never writes, and the output owner checks cancellation before
-	// starting another write.
 	select {
 	case <-terminalDone:
 	default:
@@ -225,10 +505,33 @@ func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reade
 	return nil
 }
 
-func runWorkbenchCollector(ctx context.Context, src *opsSource, prov *workbenchOpsProvider, interval time.Duration) {
-	if obs := src.tick(ctx); ctx.Err() == nil {
-		prov.store(obs)
+func runWorkbenchCollector(ctx context.Context, prov *workbenchOpsProvider, interval time.Duration) {
+	doTick := func() {
+		tickGen, src, tickCtx := prov.snapshotTickTarget()
+		if ctx.Err() != nil || tickCtx.Err() != nil {
+			return
+		}
+		obs := src.tick(tickCtx)
+		if ctx.Err() == nil && tickCtx.Err() == nil {
+			prov.commitObservations(tickGen, obs)
+		}
 	}
+	doTick()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-prov.resyncCh:
+			doTick()
+		case <-ticker.C:
+			doTick()
+		}
+	}
+}
+
+func runWorkbenchReloader(ctx context.Context, configPath string, loadDoc func(string) (*config.Document, error), prov *workbenchOpsProvider, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -239,9 +542,11 @@ func runWorkbenchCollector(ctx context.Context, src *opsSource, prov *workbenchO
 			if ctx.Err() != nil {
 				return
 			}
-			if obs := src.tick(ctx); ctx.Err() == nil {
-				prov.store(obs)
+			doc, err := loadDoc(configPath)
+			if ctx.Err() != nil {
+				return
 			}
+			prov.applyReloadResult(doc, err)
 		}
 	}
 }

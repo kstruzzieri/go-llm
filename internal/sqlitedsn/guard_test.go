@@ -331,6 +331,8 @@ func TestHardenedOpenersResolveDiskPath(t *testing.T) {
 		// Golem audit resolves its literal path once (#891 Part B).
 		{"cmd/golem/audit_store.go", "withAuditStore", []string{"observeAuditStore", "sqlitedsn.ResolveTarget", "withAuditTarget"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
 		{"cmd/golem/audit_store.go", "withAuditTarget", []string{"os.Lstat", "os.Stat", "sql.Open", "sqlitedsn.CheckMainFile"}, resolvers},
+		// Workbench Runs receipt ledger resolves its literal path once (#937).
+		{"internal/runview/receipts.go", "Reader.scanReceiptLedger", []string{"sqlitedsn.ResolveTarget", "os.Lstat", "os.Stat", "sql.Open", "sqlitedsn.CheckMainFile"}, append(slices.Clone(reresolve), "sqlitedsn.FileURL")},
 		// Its scan closure only hands disk to auditMemoryRecords; refsIn reads
 		// closures.
 		{"cmd/golem/audit_memory.go", "auditMemory", []string{"memoryDBPathForWorkspace", "withAuditStore"}, []string{"memory.DefaultRecordKeyDir", "memory.AuditRecords", "sqlitedsn."}},

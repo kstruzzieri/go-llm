@@ -447,3 +447,9 @@ func (b builder) loads(v view, name string) *Loads {
 	}
 	return l
 }
+
+// NormalizeOllama reduces an Ollama model name to Ollama's shortest display
+// form so telemetry and Ops model names compare consistently.
+func NormalizeOllama(name string) string {
+	return opsbackend.NormalizeOllama(name)
+}

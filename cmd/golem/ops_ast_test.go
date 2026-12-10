@@ -15,19 +15,55 @@ import (
 
 const goLLM = "github.com/kstruzzieri/go-llm/"
 
-// opsScanGlobs are the files scanned as ops and workbench code, relative to
-// cmd/golem. Build-tagged files are parsed whatever the host OS.
-var opsScanGlobs = []string{"ops*.go", "workbench*.go", "../../internal/opsbackend/*.go", "../../internal/opsview/*.go", "../../internal/workbenchhttp/*.go"}
+// opsScanGlobs are the files scanned as ops, workbench, and Stage 1 read-only
+// projection code, relative to cmd/golem. Build-tagged files are parsed
+// whatever the host OS.
+var opsScanGlobs = []string{
+	"ops*.go",
+	"workbench*.go",
+	"../../internal/opsbackend/*.go",
+	"../../internal/opsview/*.go",
+	"../../internal/workbenchhttp/*.go",
+	"../../internal/runview/*.go",
+	"../../internal/configproj/*.go",
+	"../../internal/golemmeta/*.go",
+	"../../internal/datadir/*.go",
+	"../../internal/pathguard/*.go",
+}
 
-// isWorkbenchFile reports whether rel belongs to Golem Workbench (which has
-// stricter os-write closures and its own scoped stdlib/module imports).
-func isWorkbenchFile(rel string) bool {
-	return strings.HasPrefix(rel, "cmd/golem/workbench") || strings.HasPrefix(rel, "internal/workbenchhttp/")
+type astScope string
+
+const (
+	scopeOps           astScope = "ops"
+	scopeWorkbenchHTTP astScope = "workbenchhttp"
+	scopeWorkbenchMain astScope = "workbench_main"
+	scopeRunview       astScope = "runview"
+	scopeConfigproj    astScope = "configproj"
+	scopeSharedMeta    astScope = "shared_meta"
+)
+
+func scopeFor(rel string) astScope {
+	switch {
+	case strings.HasPrefix(rel, "internal/workbenchhttp/"):
+		return scopeWorkbenchHTTP
+	case strings.HasPrefix(rel, "cmd/golem/workbench"):
+		return scopeWorkbenchMain
+	case strings.HasPrefix(rel, "internal/runview/"):
+		return scopeRunview
+	case strings.HasPrefix(rel, "internal/configproj/"):
+		return scopeConfigproj
+	case strings.HasPrefix(rel, "internal/golemmeta/"),
+		strings.HasPrefix(rel, "internal/datadir/"),
+		strings.HasPrefix(rel, "internal/pathguard/"):
+		return scopeSharedMeta
+	default:
+		return scopeOps
+	}
 }
 
 // opsGuardedRefs are the package-qualified names that build an HTTP client
 // or transport, issue a request, open or listen on a socket, resolve names,
-// start a process or make a raw system call.
+// open a SQL database, start a process, or make a raw system call.
 var opsGuardedRefs = map[string][]string{
 	"net/http": {"Client", "Transport", "DefaultClient", "DefaultTransport", "Get", "Head", "Post", "PostForm",
 		"NewRequest", "NewRequestWithContext", "NewFileTransport", "NewFileTransportFS",
@@ -38,8 +74,9 @@ var opsGuardedRefs = map[string][]string{
 		"ListenUnix", "ListenUnixgram", "FileConn", "FileListener", "FilePacketConn",
 		"LookupAddr", "LookupCNAME", "LookupHost", "LookupIP", "LookupMX", "LookupNS", "LookupPort", "LookupSRV",
 		"LookupTXT", "ResolveIPAddr", "ResolveTCPAddr", "ResolveUDPAddr", "Resolver", "DefaultResolver"},
-	"crypto/tls": {"Dial", "DialWithDialer", "Dialer"},
-	"os":         {"StartProcess"},
+	"crypto/tls":   {"Dial", "DialWithDialer", "Dialer"},
+	"database/sql": {"Open", "OpenDB"},
+	"os":           {"StartProcess"},
 	"syscall": {"Socket", "Socketpair", "Connect", "Bind", "Listen", "Accept",
 		"Sendto", "Sendmsg", "SendmsgN", "ForkExec", "Exec", "StartProcess", "Kill",
 		"Open", "Creat", "Openat", "Read", "Write", "Pwrite", "Unlink", "Rename",
@@ -48,10 +85,9 @@ var opsGuardedRefs = map[string][]string{
 	goLLM + "provider": {"GuardHTTPClient"},
 }
 
-// opsPermittedRefs is every guarded reference ops code may make, keyed by
-// file, declaration and name, with its exact count: the one guarded and
-// allowlisted construction (spec §4.2) and getsid. A reference anywhere
-// else, a changed count, or an entry no longer present fails.
+// opsPermittedRefs is every guarded reference scanned code may make, keyed by
+// file, declaration and name, with its exact count. A reference anywhere else,
+// a changed count, or an entry no longer present fails.
 var opsPermittedRefs = map[string]int{
 	"internal/opsbackend/client.go client net/http.Client":                          1, // the hc field
 	"internal/opsbackend/client.go newClient net/http.Transport":                    2, // fallback literal, DefaultTransport assertion
@@ -63,14 +99,12 @@ var opsPermittedRefs = map[string]int{
 	"cmd/golem/ops_watch_unix.go watchJob syscall.Kill":                             1, // SIGTSTP self-stop in golem ops -watch job control
 	"internal/workbenchhttp/server.go New net.Listen":                               1, // literal ("tcp", "127.0.0.1:0") enforced by checkLoopbackListen
 	"internal/workbenchhttp/server.go Server.Run method.Serve":                      1, // single loopback http.Server.Serve site
+	"internal/runview/receipts.go Reader.scanReceiptLedger database/sql.Open":       1, // single read-only Snapshot SQLite open site
 }
 
-// opsClosedNames lists the only names ops code may use from packages that
-// also reach backends (provider builds routers, slot and warmth probes;
-// agent runs models) and from golem's own package-level declarations
-// outside ops*.go ("main", where model admission, discovery and routers
-// live; checked for ops files, while the helpers they reach are scanned
-// instead). Every entry must be in use.
+// opsClosedNames lists the only names ops/workbench code may use from packages
+// that also reach backends or execute mutations, plus golem's own main helpers.
+// Every entry must be in use.
 var opsClosedNames = map[string][]string{
 	goLLM + "provider": {"Capability", "CapEmbed", "CapGenerate", "CapInsert",
 		"Destination", "DestinationEdge", "DestinationGate", "DestinationPolicy",
@@ -81,64 +115,150 @@ var opsClosedNames = map[string][]string{
 		"sanitizeApprovalPreview", "termOps", "withErrno", "withLead"},
 }
 
-// workbenchClosedNames closes os specifically for workbench files, failing
-// shut against filesystem mutation primitives (Create, OpenFile, WriteFile,
-// Rename, Remove, MkdirAll, CreateTemp, Truncate, Chmod, Symlink, OpenRoot)
-// while keeping terminal ops*.go permissions unchanged.
-var workbenchClosedNames = map[string][]string{
-	"os": {"File", "Interrupt", "Signal"},
+// scopedClosedNames closes security-sensitive packages per scope. Every entry
+// in each scope must be in use (verified by finish()).
+var scopedClosedNames = map[astScope]map[string][]string{
+	scopeWorkbenchMain: {
+		"os": {"File", "Interrupt"},
+	},
+	scopeWorkbenchHTTP: {
+		"os": {}, // zero direct os references permitted in workbenchhttp
+	},
+	scopeRunview: {
+		"os": {"OpenRoot", "FileInfo", "Stat", "Lstat", "SameFile", "ErrNotExist", "ErrInvalid", "ModeSymlink", "Getenv"},
+		goLLM + "signing": {
+			"LoadEd25519", "Verifier",
+			"ErrUninitializedKey", "ErrInsecureKeyFile", "ErrInsecureKeyDirectory", "ErrKeyFileNotRegular",
+		},
+		goLLM + "internal/sqlitedsn": {
+			"ResolveTarget", "CheckMainFile", "Options", "Literal", "Snapshot",
+		},
+		goLLM + "agent/tools": {
+			"CanonicalWorkspaceRoot", "ContentHash", "DecodeMutationReceipt", "VerifyMutationReceipt",
+			"MutationReceipt", "MutationReceiptBody",
+		},
+	},
+	scopeConfigproj: {
+		"os": {"OpenRoot", "Root", "FileInfo", "ErrNotExist", "ModeSymlink", "SameFile", "UserConfigDir", "LookupEnv"},
+		goLLM + "consult": {
+			"Load", "ErrDisabled", "ConfigError", "Consultant",
+		},
+		goLLM + "profiles": {
+			"Store", "NewStoreWithOptions", "DefaultStoreWithOptions", "Info", "ID",
+			"CodeOf", "CodeStoreUnsafe", "CodeConfigInvalid", "CodeNotFound", "CodeIO", "CodeInvalidID",
+		},
+	},
+	scopeSharedMeta: {
+		"os": {"PathSeparator", "Stat", "Lstat", "SameFile", "ErrNotExist"},
+	},
 }
 
-// workbenchScopedImports lists imports permitted ONLY in workbench files
-// (cmd/golem/workbench*.go and internal/workbenchhttp/*.go), never in terminal
-// ops*.go or opsbackend/opsview.
-var workbenchScopedImports = []string{
-	goLLM + "internal/workbenchhttp",
-	"bufio", "crypto/rand", "crypto/subtle", "embed", "encoding/base64", "io/fs",
+// scopedModuleImports lists the non-stdlib imports permitted for each scope.
+// Keeping these per-scope prevents runview/configproj permissions from leaking
+// into terminal ops or workbenchhttp. Every entry must be in use.
+var scopedModuleImports = map[astScope][]string{
+	scopeOps: {
+		goLLM + "agent", goLLM + "config", goLLM + "configview", goLLM + "provider",
+		goLLM + "internal/opsbackend", goLLM + "internal/opsview", goLLM + "internal/promptfence",
+		"golang.org/x/term",
+	},
+	scopeWorkbenchMain: {
+		goLLM + "config", goLLM + "internal/configproj", goLLM + "internal/opsbackend",
+		goLLM + "internal/opsview", goLLM + "internal/runview", goLLM + "internal/workbenchhttp",
+	},
+	scopeWorkbenchHTTP: {
+		goLLM + "internal/configproj", goLLM + "internal/opsview", goLLM + "internal/runview",
+	},
+	scopeRunview: {
+		goLLM + "agent/tools", goLLM + "internal/agenttrace", goLLM + "internal/datadir",
+		goLLM + "internal/opsview", goLLM + "internal/pathguard", goLLM + "internal/sqlitedsn",
+		goLLM + "signing", "modernc.org/sqlite", "modernc.org/sqlite/lib",
+	},
+	scopeConfigproj: {
+		goLLM + "config", goLLM + "configview", goLLM + "consult",
+		goLLM + "internal/golemmeta", goLLM + "internal/opsview", goLLM + "profiles", goLLM + "recipe",
+	},
+	scopeSharedMeta: {},
 }
 
-// opsAllowedModuleImports are the only non-stdlib packages ops code and the
-// golem helpers it reaches may use; any other (ollama, openaicompat,
-// configio, providerbootstrap, x/net, ...) reaches the network outside the
-// guard. Every entry must be in use.
-var opsAllowedModuleImports = []string{
-	goLLM + "agent", goLLM + "config", goLLM + "configview", goLLM + "provider",
-	goLLM + "internal/opsbackend", goLLM + "internal/opsview", goLLM + "internal/promptfence",
-	goLLM + "internal/workbenchhttp",
-	"golang.org/x/term",
+// scopedStdImports lists the stdlib imports permitted ONLY inside specific
+// scopes (beyond commonStdImports). Every entry must be in use.
+var scopedStdImports = map[astScope][]string{
+	scopeOps: {
+		"bytes", "flag", "maps", "net", "net/http", "net/url", "os", "os/signal",
+		"runtime", "sort", "sync/atomic", "syscall", "text/tabwriter", "unicode", "unicode/utf8",
+	},
+	scopeWorkbenchMain: {
+		"bufio", "flag", "os", "os/signal", "sync/atomic", "syscall",
+	},
+	scopeWorkbenchHTTP: {
+		"bytes", "crypto/rand", "crypto/subtle", "embed", "encoding/base64", "io/fs",
+		"net", "net/http", "sync/atomic",
+	},
+	scopeRunview: {
+		"bufio", "database/sql", "os", "path/filepath",
+	},
+	scopeConfigproj: {
+		"net", "net/url", "os",
+	},
+	scopeSharedMeta: {
+		"os", "path/filepath",
+	},
 }
 
-// opsAllowedStdImports closes the standard library to what ops code and the
-// golem helpers it reaches use today. Every entry must be in use.
-var opsAllowedStdImports = []string{"bufio", "bytes", "cmp", "context", "crypto/rand", "crypto/subtle",
-	"embed", "encoding/base64", "encoding/json", "errors", "flag", "fmt", "io", "io/fs",
-	"maps", "math", "net", "net/http", "net/url", "os", "os/signal", "runtime", "slices", "sort", "strconv", "strings",
-	"sync", "sync/atomic", "syscall", "text/tabwriter", "time", "unicode", "unicode/utf8"}
+// commonStdImports are pure, side-effect-free standard library packages
+// allowed in any scope. Every entry must be in use.
+var commonStdImports = []string{
+	"cmp", "context", "encoding/json", "errors", "fmt", "io", "math", "slices", "strconv", "strings", "sync", "time",
+}
 
-// opsForbiddenImports may never be allowed: they reach the network, run
-// programs, or defeat this scan (cgo, unsafe go:linkname, reflection,
-// plugins).
+// opsForbiddenImports may never be allowed in any scope: they reach the
+// network, run programs, or defeat this scan.
 var opsForbiddenImports = []string{"C", "unsafe", "reflect", "plugin", "os/exec",
 	"net/http/httputil", "net/http/httptest", "net/rpc",
 	goLLM + "configio", goLLM + "internal/providerbootstrap"}
 
-// opsForbiddenIdent are the probe, bootstrap, server-bypass, and Stage 1 write
-// method entry points that may never appear in ops or workbench code.
-var opsForbiddenIdent = []string{"NewOpenAICompatSlotSource", "NewOllamaWarmthSource", "ProbeToolCall",
+// opsForbiddenIdent are probe, bootstrap, server-bypass, and Stage 1 write/tx
+// entry points that may never appear in any scanned file (package-qualified or
+// receiver-based).
+var opsForbiddenIdent = []string{
+	// Backend probes / bootstrap / server bypasses
+	"NewOpenAICompatSlotSource", "NewOllamaWarmthSource", "ProbeToolCall",
 	"RefreshInventory", "providerbootstrap", "admitForSubcommand",
 	"ListenAndServe", "ListenAndServeTLS", "ServeTLS",
-	"SaveNew", "SaveNewAs", "SaveReplace", "SaveReplaceAs", "SaveAs", "Export"}
+	// *os.Root / os write methods
+	"Create", "OpenFile", "WriteFile", "Mkdir", "MkdirAll", "Remove", "RemoveAll",
+	"Rename", "Symlink", "Link", "Chmod", "Chown", "Chtimes", "Truncate", "CreateTemp",
+	// config.Document mutators & writers
+	"SaveNew", "SaveNewAs", "SaveReplace", "SaveReplaceAs",
+	"AddProvider", "UpdateProvider", "RemoveProvider",
+	"SetProviderAPIKey", "ClearProviderAPIKey", "ClearAllProviderAPIKeys",
+	"SetRoleModel", "AddRoleModel", "ForkRoleModel", "RemoveRole",
+	"BindUseCase", "UnbindUseCase", "SetRoleOverrides",
+	// profiles writers
+	"SaveAs", "Export",
+	// signing creation / signing / HMAC
+	"LoadOrCreateEd25519", "LoadOrCreateHMAC", "SignMutationReceipt",
+	"GenerateEd25519", "NewEd25519Signer", "LoadHMAC", "NewHMAC",
+	// consult execution
+	"NewRunner",
+	// SQLite write / tx methods
+	"Exec", "ExecContext", "Begin", "BeginTx",
+}
 
-// TestOpsCodeUsesOnlyGuardedClients scans golem ops code for HTTP clients,
-// sockets, processes or probe entry points that bypass the allowlist. It
-// also scans, transitively, every golem declaration ops code reaches in
-// other cmd/golem files, with every method of each type reached. Calls into
-// other packages are bounded by the import and closed-name lists, not
-// followed. It supplements the dispatch canary, which proves only exercised
-// paths.
+// TestOpsCodeUsesOnlyGuardedClients scans golem ops, workbench, and Stage 1
+// read-only projection packages for HTTP clients, sockets, SQLite opens,
+// processes, filesystem writes, or config/signing mutators that violate Stage 1
+// read-only invariants.
 func TestOpsCodeUsesOnlyGuardedClients(t *testing.T) {
-	g := &opsGuard{t: t, fset: token.NewFileSet(), sites: map[string][]string{}, used: map[string]bool{},
-		golem: map[string][]opsDecl{}, methods: map[string][]opsDecl{}, reached: map[ast.Node]bool{}}
+	g := &opsGuard{
+		t: t, fset: token.NewFileSet(),
+		sites:   map[string][]string{},
+		used:    map[string]bool{},
+		golem:   map[string][]opsDecl{},
+		methods: map[string][]opsDecl{},
+		reached: map[ast.Node]bool{},
+	}
 	var opsDecls []opsDecl
 	opsTypes := map[string]bool{}
 	for _, pat := range opsScanGlobs {
@@ -206,31 +326,28 @@ func TestOpsCodeUsesOnlyGuardedClients(t *testing.T) {
 	g.finish()
 }
 
-// opsFile is one parsed file and how its declarations are checked.
 type opsFile struct {
 	rel     string
-	imports map[string]string // local name -> import path
-	main    bool              // package main (cmd/golem)
-	ops     bool              // ops code itself, not a golem helper it reaches
+	scope   astScope
+	imports map[string]string
+	main    bool
+	ops     bool
 }
 
-// opsDecl is one top-level declaration and its label.
 type opsDecl struct {
 	file *opsFile
 	name string
 	node ast.Node
 }
 
-// opsGuard accumulates findings across every scanned declaration.
 type opsGuard struct {
 	t       *testing.T
-	errs    []string // if report != nil, errors are appended here instead of t.Errorf
 	report  func(string)
 	fset    *token.FileSet
-	sites   map[string][]string  // guarded references by "file decl pkg.Name"
-	used    map[string]bool      // closed names and allowed imports in use
-	golem   map[string][]opsDecl // golem declarations outside ops*.go, by name
-	methods map[string][]opsDecl // golem methods outside ops*.go, by receiver type
+	sites   map[string][]string
+	used    map[string]bool
+	golem   map[string][]opsDecl
+	methods map[string][]opsDecl
 	reached map[ast.Node]bool
 	queue   []opsDecl
 }
@@ -261,7 +378,7 @@ func (g *opsGuard) parseSource(rel, src string, main, ops bool) (*ast.File, *ops
 }
 
 func (g *opsGuard) makeOpsFile(f *ast.File, rel string, main, ops bool) *opsFile {
-	of := &opsFile{rel: rel, imports: map[string]string{}, main: main, ops: ops}
+	of := &opsFile{rel: rel, scope: scopeFor(rel), imports: map[string]string{}, main: main, ops: ops}
 	for _, is := range f.Imports {
 		p, _ := strconv.Unquote(is.Path.Value)
 		name := p[strings.LastIndex(p, "/")+1:]
@@ -273,9 +390,6 @@ func (g *opsGuard) makeOpsFile(f *ast.File, rel string, main, ops bool) *opsFile
 	return of
 }
 
-// checkImports refuses dot imports and any import outside the allowlists,
-// blank ones included. Workbench-scoped imports are permitted only in
-// workbench files.
 func (g *opsGuard) checkImports(f *ast.File, rel string) {
 	for _, is := range f.Imports {
 		p, _ := strconv.Unquote(is.Path.Value)
@@ -284,46 +398,46 @@ func (g *opsGuard) checkImports(f *ast.File, rel string) {
 			continue
 		}
 		if why := g.importRefusal(p, rel); why != "" {
-			g.errorf("%s: ops code may not import %s (%s)", g.fset.Position(is.Pos()), p, why)
+			g.errorf("%s: %s code may not import %s (%s)", g.fset.Position(is.Pos()), scopeFor(rel), p, why)
 		}
 	}
 }
 
-// importRefusal reports why p is not allowed in rel, or "" and marks it used.
 func (g *opsGuard) importRefusal(p, rel string) string {
-	switch {
-	case slices.Contains(opsForbiddenImports, p):
+	sc := scopeFor(rel)
+	if slices.Contains(opsForbiddenImports, p) {
 		return "in opsForbiddenImports"
-	case p == "syscall" && strings.HasPrefix(rel, "internal/workbenchhttp/"):
-		return "syscall is forbidden in internal/workbenchhttp/"
-	case slices.Contains(workbenchScopedImports, p) && !isWorkbenchFile(rel):
-		return "workbench-only import may not be used outside workbench files"
-	case !strings.Contains(strings.SplitN(p, "/", 2)[0], "."):
-		if !slices.Contains(opsAllowedStdImports, p) {
-			return "not in opsAllowedStdImports"
-		}
-	case !slices.Contains(opsAllowedModuleImports, p):
-		if strings.HasPrefix(p, goLLM+"internal/") {
-			return "not in opsAllowedModuleImports; an internal package allowed there must also join opsScanGlobs"
-		}
-		return "not in opsAllowedModuleImports"
 	}
-	g.used[p] = true
-	return ""
+	if p == "syscall" && sc == scopeWorkbenchHTTP {
+		return "syscall is forbidden in internal/workbenchhttp/"
+	}
+	isStd := !strings.Contains(strings.SplitN(p, "/", 2)[0], ".")
+	if isStd {
+		if slices.Contains(commonStdImports, p) {
+			g.used["common:"+p] = true
+			return ""
+		}
+		if slices.Contains(scopedStdImports[sc], p) {
+			g.used[string(sc)+":std:"+p] = true
+			return ""
+		}
+		return fmt.Sprintf("not in scopedStdImports[%q]", sc)
+	}
+	if slices.Contains(scopedModuleImports[sc], p) {
+		g.used[string(sc)+":mod:"+p] = true
+		return ""
+	}
+	if strings.HasPrefix(p, goLLM+"internal/") {
+		return fmt.Sprintf("not in scopedModuleImports[%q]; internal packages must also join opsScanGlobs", sc)
+	}
+	return fmt.Sprintf("not in scopedModuleImports[%q]", sc)
 }
 
-// scan applies every rule to one declaration and queues the golem
-// declarations it reaches.
 func (g *opsGuard) scan(d opsDecl) {
 	g.reached[d.node] = true
 	if fd, ok := d.node.(*ast.FuncDecl); ok && fd.Body == nil {
-		g.t.Errorf("%s: %s has no body (assembly or go:linkname)", g.fset.Position(fd.Pos()), d.name)
+		g.errorf("%s: %s has no body (assembly or go:linkname)", g.fset.Position(fd.Pos()), d.name)
 	}
-	// Names the declaration binds itself, and identifiers that name a
-	// field, method or struct key rather than a package-level declaration.
-	// ponytail: scope by name, not by block. A declaration that binds a
-	// local x and also refers to golem's package-level x passes; go/types
-	// would close that at the cost of loading all of package main.
 	locals, notRef := map[string]bool{}, map[*ast.Ident]bool{}
 	ast.Inspect(d.node, func(n ast.Node) bool {
 		switch x := n.(type) {
@@ -351,7 +465,7 @@ func (g *opsGuard) scan(d opsDecl) {
 			for _, l := range []*ast.FieldList{x.TypeParams, x.Params, x.Results} {
 				bindFields(locals, l)
 			}
-		case *ast.Field: // struct fields, methods and parameters
+		case *ast.Field:
 			for _, id := range x.Names {
 				notRef[id] = true
 			}
@@ -361,9 +475,6 @@ func (g *opsGuard) scan(d opsDecl) {
 			notRef[x.Name] = true
 			bindFields(locals, x.Recv)
 		case *ast.CompositeLit:
-			// Keys name struct fields, except in a map literal, where
-			// they are values. A named map type is not recognized, so
-			// its keys are skipped too.
 			if _, isMap := x.Type.(*ast.MapType); !isMap {
 				for _, e := range x.Elts {
 					if kv, ok := e.(*ast.KeyValueExpr); ok {
@@ -378,8 +489,7 @@ func (g *opsGuard) scan(d opsDecl) {
 		}
 		return true
 	})
-	// Collect every direct (or parenthesized) net.Listen(...) call so bare
-	// function-value indirection (f := net.Listen; f(...)) is rejected.
+
 	validatedListen := map[*ast.SelectorExpr]bool{}
 	ast.Inspect(d.node, func(n ast.Node) bool {
 		switch x := n.(type) {
@@ -409,8 +519,6 @@ func (g *opsGuard) scan(d opsDecl) {
 					break
 				}
 			}
-			// Guard receiver-based (*http.Server).Serve calls (or method values)
-			// so only the single permitted listener serve site exists.
 			if x.Sel.Name == "Serve" {
 				key := d.file.rel + " " + d.name + " method.Serve"
 				g.sites[key] = append(g.sites[key], g.fset.Position(x.Pos()).String())
@@ -463,9 +571,8 @@ func (g *opsGuard) enqueue(d opsDecl) {
 	}
 }
 
-// ref checks one package-qualified reference.
 func (g *opsGuard) ref(d opsDecl, pkg, name string, pos token.Pos) {
-	if !d.file.ops { // a helper's file imports are not ops code's; check each use
+	if !d.file.ops {
 		if why := g.importRefusal(pkg, d.file.rel); why != "" {
 			g.errorf("%s: %s, reached from ops code, uses %s.%s (%s)", g.fset.Position(pos), d.name, pkg, name, why)
 		}
@@ -479,11 +586,13 @@ func (g *opsGuard) ref(d opsDecl, pkg, name string, pos token.Pos) {
 }
 
 func (g *opsGuard) closed(d opsDecl, pkg, name string, pos token.Pos) {
-	if isWorkbenchFile(d.file.rel) {
-		if allowed, closed := workbenchClosedNames[pkg]; closed {
+	if scMap, hasScope := scopedClosedNames[d.file.scope]; hasScope {
+		if allowed, closed := scMap[pkg]; closed {
 			if !slices.Contains(allowed, name) {
-				g.errorf("%s: %s uses %s.%s, not in workbenchClosedNames[%q]", g.fset.Position(pos), d.name, pkg, name, pkg)
+				g.errorf("%s: %s uses %s.%s, not in scopedClosedNames[%q][%q]", g.fset.Position(pos), d.name, pkg, name, d.file.scope, pkg)
+				return
 			}
+			g.used[string(d.file.scope)+":closed:"+pkg+"."+name] = true
 			return
 		}
 	}
@@ -493,12 +602,11 @@ func (g *opsGuard) closed(d opsDecl, pkg, name string, pos token.Pos) {
 	}
 	if !slices.Contains(allowed, name) {
 		g.errorf("%s: %s uses %s.%s, not in opsClosedNames[%q]", g.fset.Position(pos), d.name, pkg, name, pkg)
+		return
 	}
-	g.used[pkg+"."+name] = true
+	g.used["ops:closed:"+pkg+"."+name] = true
 }
 
-// finish compares guarded references with opsPermittedRefs and reports
-// allowances no longer in use.
 func (g *opsGuard) finish() {
 	keys := slices.Collect(maps.Keys(g.sites))
 	for k := range opsPermittedRefs {
@@ -528,22 +636,41 @@ func (g *opsGuard) finish() {
 	}
 	for _, pkg := range slices.Sorted(maps.Keys(opsClosedNames)) {
 		for _, name := range opsClosedNames[pkg] {
-			if !g.used[pkg+"."+name] {
-				g.t.Errorf("opsClosedNames[%q] permits %s, which ops code no longer uses: remove it", pkg, name)
+			if !g.used["ops:closed:"+pkg+"."+name] {
+				g.t.Errorf("opsClosedNames[%q] permits %s, which scanned code no longer uses: remove it", pkg, name)
 			}
 		}
 	}
-	for list, paths := range map[string][]string{"opsAllowedStdImports": opsAllowedStdImports, "opsAllowedModuleImports": opsAllowedModuleImports} {
-		for _, p := range paths {
-			if !g.used[p] {
-				g.t.Errorf("%s permits %s, which ops code no longer uses: remove it", list, p)
+	for _, sc := range slices.Sorted(maps.Keys(scopedClosedNames)) {
+		for _, pkg := range slices.Sorted(maps.Keys(scopedClosedNames[sc])) {
+			for _, name := range scopedClosedNames[sc][pkg] {
+				if !g.used[string(sc)+":closed:"+pkg+"."+name] {
+					g.t.Errorf("scopedClosedNames[%q][%q] permits %s, which %s no longer uses: remove it", sc, pkg, name, sc)
+				}
+			}
+		}
+	}
+	for _, p := range commonStdImports {
+		if !g.used["common:"+p] {
+			g.t.Errorf("commonStdImports permits %s, which scanned code no longer uses: remove it", p)
+		}
+	}
+	for _, sc := range slices.Sorted(maps.Keys(scopedStdImports)) {
+		for _, p := range scopedStdImports[sc] {
+			if !g.used[string(sc)+":std:"+p] {
+				g.t.Errorf("scopedStdImports[%q] permits %s, which %s no longer uses: remove it", sc, p, sc)
+			}
+		}
+	}
+	for _, sc := range slices.Sorted(maps.Keys(scopedModuleImports)) {
+		for _, p := range scopedModuleImports[sc] {
+			if !g.used[string(sc)+":mod:"+p] {
+				g.t.Errorf("scopedModuleImports[%q] permits %s, which %s no longer uses: remove it", sc, p, sc)
 			}
 		}
 	}
 }
 
-// eachDecl calls fn for each top-level declaration in d with its label: a
-// function (Type.Method for a method), or each type or value spec.
 func eachDecl(d ast.Decl, fn func(name string, n ast.Node)) {
 	switch d := d.(type) {
 	case *ast.FuncDecl:
@@ -553,7 +680,7 @@ func eachDecl(d ast.Decl, fn func(name string, n ast.Node)) {
 			if s, ok := t.(*ast.StarExpr); ok {
 				t = s.X
 			}
-			if ix, ok := t.(*ast.IndexExpr); ok { // generic receiver
+			if ix, ok := t.(*ast.IndexExpr); ok {
 				t = ix.X
 			}
 			if id, ok := t.(*ast.Ident); ok {
@@ -573,7 +700,6 @@ func eachDecl(d ast.Decl, fn func(name string, n ast.Node)) {
 	}
 }
 
-// boundNames returns the package-level names a declaration binds.
 func boundNames(n ast.Node) []string {
 	switch n := n.(type) {
 	case *ast.FuncDecl:
@@ -590,7 +716,6 @@ func boundNames(n ast.Node) []string {
 	return nil
 }
 
-// bindFields records the names a parameter, result or receiver list binds.
 func bindFields(locals map[string]bool, l *ast.FieldList) {
 	if l == nil {
 		return
@@ -603,8 +728,8 @@ func bindFields(locals map[string]bool, l *ast.FieldList) {
 }
 
 // TestOpsASTGuardRejectsWorkbenchViolations exercises negative AST cases to
-// prove the Stage 1 read-only, loopback-only, and scoped-import guards catch
-// forbidden receiver calls, non-loopback listeners, os writes, and leaked imports.
+// prove every Stage 1 read-only, loopback-only, SQLite snapshot, signing,
+// consult, profiles, and per-package scoped-import guard catches mutants.
 func TestOpsASTGuardRejectsWorkbenchViolations(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -620,10 +745,70 @@ func TestOpsASTGuardRejectsWorkbenchViolations(t *testing.T) {
 			wantSub: "forbidden reference SaveReplace",
 		},
 		{
-			name:    "receiver SaveAs rejected",
-			rel:     "internal/workbenchhttp/bad.go",
-			src:     `package workbenchhttp; func f(store any) { _ = store.SaveAs() }`,
+			name:    "receiver SetProviderAPIKey rejected in configproj",
+			rel:     "internal/configproj/bad.go",
+			src:     `package configproj; func f(doc any) { _ = doc.SetProviderAPIKey("p", "k") }`,
+			wantSub: "forbidden reference SetProviderAPIKey",
+		},
+		{
+			name:    "receiver SaveAs rejected in configproj",
+			rel:     "internal/configproj/bad.go",
+			src:     `package configproj; func f(store any) { _ = store.SaveAs() }`,
 			wantSub: "forbidden reference SaveAs",
+		},
+		{
+			name:    "root.Create write method rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; import "os"; func f(r *os.Root) { _, _ = r.Create("x") }`,
+			wantSub: "forbidden reference Create",
+		},
+		{
+			name:    "root.OpenFile write method rejected in configproj",
+			rel:     "internal/configproj/bad.go",
+			src:     `package configproj; import "os"; func f(r *os.Root) { _, _ = r.OpenFile("x", 0, 0) }`,
+			wantSub: "forbidden reference OpenFile",
+		},
+		{
+			name:    "db.ExecContext rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; func f(db any) { _, _ = db.ExecContext(nil, "DELETE FROM x") }`,
+			wantSub: "forbidden reference ExecContext",
+		},
+		{
+			name:    "db.BeginTx rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; func f(db any) { _, _ = db.BeginTx(nil, nil) }`,
+			wantSub: "forbidden reference BeginTx",
+		},
+		{
+			name:    "signing.LoadOrCreateEd25519 rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; import "github.com/kstruzzieri/go-llm/signing"; func f() { _, _, _ = signing.LoadOrCreateEd25519("k") }`,
+			wantSub: "forbidden reference LoadOrCreateEd25519",
+		},
+		{
+			name:    "sqlitedsn.ReadWrite rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; import "github.com/kstruzzieri/go-llm/internal/sqlitedsn"; var _ = sqlitedsn.ReadWrite`,
+			wantSub: `not in scopedClosedNames["runview"]`,
+		},
+		{
+			name:    "consult.NewRunner rejected in configproj",
+			rel:     "internal/configproj/bad.go",
+			src:     `package configproj; import "github.com/kstruzzieri/go-llm/consult"; func f() { _ = consult.NewRunner() }`,
+			wantSub: "forbidden reference NewRunner",
+		},
+		{
+			name:    "database/sql import rejected in configproj",
+			rel:     "internal/configproj/bad.go",
+			src:     `package configproj; import "database/sql"; var _ = sql.ErrNoRows`,
+			wantSub: `not in scopedStdImports["configproj"]`,
+		},
+		{
+			name:      "unpermitted sql.Open site flagged in runview",
+			rel:       "internal/runview/other.go",
+			src:       `package runview; import "database/sql"; func f() { _, _ = sql.Open("sqlite", ":memory:") }`,
+			wantSites: true,
 		},
 		{
 			name:    "receiver ListenAndServe rejected",
@@ -668,22 +853,22 @@ func TestOpsASTGuardRejectsWorkbenchViolations(t *testing.T) {
 			wantSub: "syscall is forbidden in internal/workbenchhttp/",
 		},
 		{
-			name:    "os.WriteFile in workbench rejected",
+			name:    "os.OpenRoot in internal/workbenchhttp rejected",
 			rel:     "internal/workbenchhttp/bad.go",
-			src:     `package workbenchhttp; import "os"; func f() { _ = os.WriteFile("x", nil, 0o600) }`,
-			wantSub: `not in workbenchClosedNames["os"]`,
+			src:     `package workbenchhttp; import "os"; func f() { _, _ = os.OpenRoot(".") }`,
+			wantSub: `not in scopedStdImports["workbenchhttp"]`,
 		},
 		{
-			name:    "os.OpenRoot in workbench rejected",
+			name:    "os.OpenRoot in cmd/golem/workbench.go rejected",
 			rel:     "cmd/golem/workbench.go",
 			src:     `package main; import "os"; func f() { _, _ = os.OpenRoot(".") }`,
-			wantSub: `not in workbenchClosedNames["os"]`,
+			wantSub: `not in scopedClosedNames["workbench_main"]["os"]`,
 		},
 		{
 			name:    "workbench-only import in terminal ops rejected",
 			rel:     "cmd/golem/ops_extra.go",
 			src:     `package main; import "crypto/rand"; var _ = rand.Reader`,
-			wantSub: "workbench-only import",
+			wantSub: `not in scopedStdImports["ops"]`,
 		},
 		{
 			name:    "forbidden configio import rejected",

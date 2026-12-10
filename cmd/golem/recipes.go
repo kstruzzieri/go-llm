@@ -12,19 +12,14 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kstruzzieri/go-llm/internal/golemmeta"
 	"github.com/kstruzzieri/go-llm/internal/mcpstdio"
 	"github.com/kstruzzieri/go-llm/recipe"
 )
 
 // Keep this list in agreement with dispatchSlash's command switch. Recipe
 // lookup stays in its default clause so built-ins always retain precedence.
-var recipeReservedCommands = []string{
-	"/exit", "/quit", "/trust", "/help", "/recipes", "/context", "/clear", "/new",
-	"/sessions", "/search-sessions", "/resume", "/consult", "/model", "/undo",
-	"/checkpoints", "/jobs", "/remember", "/forget", "/memories", "/records",
-	"/tools", "/auto-edits", "/grants", "/edit", "/allow-write", "/allow-exec",
-	"/git-context", "/compact", "/think", "/status",
-}
+var recipeReservedCommands = golemmeta.ReservedSlashCommands()
 
 // recipeContextSeparator joins an expanded goal and its nonempty context into
 // the ONE user message; the byte check in invokeRecipe counts it once.

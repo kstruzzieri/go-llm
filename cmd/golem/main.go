@@ -23,6 +23,7 @@ import (
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/golemmeta"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
@@ -2462,7 +2463,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	if lineSourceModeFor(f) == sourceREPL {
 		if base, err := os.UserConfigDir(); err == nil {
-			sess.commandsDir = filepath.Join(base, "go-llm", "commands")
+			sess.commandsDir = golemmeta.CommandsDir(base)
 		}
 	}
 	if hooks.afterSessionReady != nil {

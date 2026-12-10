@@ -134,9 +134,31 @@ func TestFrontendStructuralContracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	ops := string(opsRaw)
-	for _, want := range []string{"backend_model", "configured", "provider", "reconcileKeyed", "latency_split", "insight-bar", "buildMarkdownReport"} {
+	for _, want := range []string{"backend_model", "configured", "provider", "reconcileKeyed", "latency_split", "insight-bar", "buildMarkdownReport", "applyRoute"} {
 		if !strings.Contains(ops, want) {
 			t.Errorf("tabs/ops.js missing %q", want)
+		}
+	}
+
+	runsRaw, err := fs.ReadFile(embeddedAssets, "assets/tabs/runs.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := string(runsRaw)
+	for _, want := range []string{"createRunsTab", "renderWaterfallSvg", "renderPressureCacheSvg", "verified_applied", "unverified_key_unavailable", "unverified_key_mismatch", "coincident_load", "buildMarkdownReport", "applyRoute"} {
+		if !strings.Contains(runs, want) {
+			t.Errorf("tabs/runs.js missing %q", want)
+		}
+	}
+
+	profilesRaw, err := fs.ReadFile(embeddedAssets, "assets/tabs/profiles.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles := string(profilesRaw)
+	for _, want := range []string{"createProfilesTab", "renderRouteFlowSvg", "Simulated — live backends untouched", "Reset simulation", "literal_redacted", "buildMarkdownReport", "applyRoute"} {
+		if !strings.Contains(profiles, want) {
+			t.Errorf("tabs/profiles.js missing %q", want)
 		}
 	}
 }
