@@ -72,7 +72,7 @@ func TestNativeWiringToolchainNotice(t *testing.T) {
 		{"workspace", []string{"-sandbox", "seatbelt", "-sandbox-read-root", root}, "overlaps the workspace root"},
 		{"empty", []string{"-sandbox", "seatbelt", "-sandbox-read-root", ""}, "-sandbox-read-root must not be empty"},
 		{"proxy", []string{"-sandbox", "seatbelt", "-sandbox-env", "GOPROXY=https://proxy.golang.org"}, `GOPROXY accepts only "off"`},
-		{"host", []string{"-sandbox-read-root", real}, "-sandbox-read-root requires -sandbox seatbelt"},
+		{"host", []string{"-sandbox-read-root", real}, "-sandbox-read-root requires -sandbox seatbelt or -sandbox bwrap"},
 		{"excluded", []string{"-sandbox", "seatbelt", "-sandbox-read-root", ssh}, "excluded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

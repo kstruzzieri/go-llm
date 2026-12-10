@@ -37,6 +37,7 @@ const (
 	limitBwrapIPDenied    = "IP network namespace isolated"
 	limitBwrapUnixSockets = "pathname Unix sockets reachable inside the shared workspace remain a channel"
 	limitBwrapMounts      = "reviewed read-only system mounts, workspace/snapshot and private temp"
+	limitBwrapRoots       = "reviewed read-only system mounts, declared read-only roots, workspace/snapshot and private temp"
 	limitBwrapCaps        = "all capabilities dropped by the backend"
 	limitBwrapMemory      = "RLIMIT_AS per-process virtual address space plus separate private tmpfs quotas; not aggregate process-tree memory"
 	// limitStrictNarrows follows a native network-allowed policy's limits
@@ -188,9 +189,13 @@ func runtimePermissions(s agenttools.SandboxConfig, strict bool) CommandPermissi
 		}
 		return CommandPermissions{Runtime: "seatbelt", Network: "denied", Limits: []string{profile, limitNetworkDenied, limitNoQuota}}
 	case agenttools.SandboxRuntimeBwrap:
-		c := CommandPermissions{Runtime: "bwrap", Network: "ip-denied", Limits: []string{limitBwrapIPDenied, limitBwrapUnixSockets, limitBwrapMounts, limitBwrapCaps}}
+		mounts := limitBwrapMounts
+		if len(s.ReadOnlyRoots) > 0 {
+			mounts = limitBwrapRoots
+		}
+		c := CommandPermissions{Runtime: "bwrap", Network: "ip-denied", Limits: []string{limitBwrapIPDenied, limitBwrapUnixSockets, mounts, limitBwrapCaps}}
 		if s.AllowNetwork {
-			c = CommandPermissions{Runtime: "bwrap", Network: "allowed", Limits: []string{limitNetworkAllowed, limitBwrapMounts, limitBwrapCaps}}
+			c = CommandPermissions{Runtime: "bwrap", Network: "allowed", Limits: []string{limitNetworkAllowed, mounts, limitBwrapCaps}}
 		}
 		if s.MemoryCapMB > 0 {
 			c.Limits = append(c.Limits, limitBwrapMemory)

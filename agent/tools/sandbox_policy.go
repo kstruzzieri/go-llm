@@ -177,8 +177,27 @@ func overlaps(a, b string) bool {
 	return pathguard.ValidateOutside(a, b) != nil || pathguard.ValidateOutside(b, a) != nil
 }
 
-// admitRoots checks each declared root against the host (#722 D7) before any
-// backend uses it: not a broad root nor covering one; resolvable; not home
+// seatbeltBroadToolchainRoot reports whether p is or covers a macOS broad or
+// data-bearing root that no Seatbelt declared root may name.
+func seatbeltBroadToolchainRoot(p string) bool {
+	return seatbeltBroadRoot(p) || pathCovers(p, "/System/Volumes/Data")
+}
+
+// bwrapBroadToolchainRoot reports whether p is a Linux top-level system/mount
+// root or lies under a virtual kernel/device mount (/proc, /dev, /sys) that
+// Bubblewrap replaces or isolates, so no declared root may name or cover it.
+func bwrapBroadToolchainRoot(p string) bool {
+	return bwrapBroadRoot(p) || pathCovers("/proc", p) || pathCovers("/dev", p) || pathCovers("/sys", p)
+}
+
+// admitRoots checks each declared root against the host (#722 D7) for Seatbelt
+// before the backend uses it.
+func admitRoots(roots []string, home, tempBase string, getenv func(string) string) error {
+	return admitRootsFor(roots, home, tempBase, getenv, seatbeltBroadToolchainRoot)
+}
+
+// admitRootsFor checks each declared root against the host (#722 D7, #883)
+// before a backend uses it: not a broad root under broad; resolvable; not home
 // nor covering it; not the temp base nor covering it, nor one of go-llm's
 // runtime directories under it; not one of the excluded stores
 // (toolchainExclusions), inside one, or covering one; its own canonical
@@ -188,7 +207,7 @@ func overlaps(a, b string) bool {
 // resolve links, while verifying a spelling lists the root's parents: an
 // excluded store is never listed. The exclusions are specific, not a proof
 // that a root holds nothing sensitive.
-func admitRoots(roots []string, home, tempBase string, getenv func(string) string) error {
+func admitRootsFor(roots []string, home, tempBase string, getenv func(string) string, broad func(string) bool) error {
 	if len(roots) == 0 {
 		return nil
 	}
@@ -204,12 +223,15 @@ func admitRoots(roots []string, home, tempBase string, getenv func(string) strin
 		return fmt.Errorf("tools: declared roots: temp base: %w", err)
 	}
 	for _, root := range roots {
-		if seatbeltBroadRoot(root) || pathCovers(root, "/System/Volumes/Data") {
+		if broad(root) {
 			return fmt.Errorf("tools: declared root %q is or covers a broad root", root)
 		}
 		resolved, err := filepath.EvalSymlinks(root)
 		if err != nil {
 			return fmt.Errorf("tools: declared root %q cannot be resolved: %w", root, err)
+		}
+		if broad(resolved) {
+			return fmt.Errorf("tools: declared root %q resolves to a broad root", root)
 		}
 		if pathguard.ValidateOutside(home, root) != nil {
 			return fmt.Errorf("tools: declared root %q is or covers the home directory", root)

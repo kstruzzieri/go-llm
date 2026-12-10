@@ -685,6 +685,69 @@
       "artifacts": []
     },
     {
+      "id": "PATH-BWRAP-TOOLCHAIN-ROOT-WRITE",
+      "source": "issue-883",
+      "requirement": "Under the Bubblewrap backend a declared toolchain root (SandboxConfig.ReadOnlyRoots) is bound read-only (--ro-bind, never --bind) and is readable, even when it lives under host /tmp, while a command cannot create a file under it; the same command writes inside the workspace. Outside this row: a declared root is a host path, so a process outside Golem running as the same user can still change its contents.",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./agent/tools",
+          "test": "TestBwrapToolchainRootWriteDenied",
+          "file": "agent/tools/exec_linux_test.go",
+          "func": "TestBwrapToolchainRootWriteDenied"
+        },
+        {
+          "package": "./golem",
+          "test": "TestNativeBackendToolchainGoBuildAndTest",
+          "file": "golem/native_toolchain_linux_test.go",
+          "func": "TestNativeBackendToolchainGoBuildAndTest"
+        }
+      ],
+      "profiles": [
+        "bwrap"
+      ],
+      "mutations": [
+        "M-554",
+        "M-556"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "PATH-BWRAP-TOOLCHAIN-ROOT-ADMISSION",
+      "source": "issue-883",
+      "requirement": "Under the Bubblewrap backend a declared toolchain root is refused at construction, with ErrSandboxPolicy, when it is or covers a Linux broad root (including /proc, /dev and /sys subtrees), home or the /tmp temp base, lies in a go-llm runtime temp directory, is, covers or lies inside an excluded credential or go-llm store (including stores relocated by XDG_DATA_HOME), cannot be resolved, is not a directory, or is not its own canonical spelling. The exclusions are specific folders, not a proof that an admitted root holds nothing sensitive.",
+      "status": "verified",
+      "owner": "",
+      "layer": "focused",
+      "exempt": "",
+      "scenarios": [],
+      "refs": [
+        {
+          "package": "./agent/tools",
+          "test": "TestAdmitRootsBwrap",
+          "file": "agent/tools/sandbox_policy_test.go",
+          "func": "TestAdmitRootsBwrap"
+        },
+        {
+          "package": "./agent/tools",
+          "test": "TestBwrapConstructionRefusals",
+          "file": "agent/tools/exec_linux_test.go",
+          "func": "TestBwrapConstructionRefusals"
+        }
+      ],
+      "profiles": [
+        "bwrap"
+      ],
+      "mutations": [
+        "M-555"
+      ],
+      "artifacts": []
+    },
+    {
       "id": "PATH-SEATBELT-LIBRARY-READ",
       "source": "issue-923",
       "requirement": "Under the Seatbelt backend a program outside the workspace that weak-links three files and opens each reads only the eligible one: a valid Mach-O library inside an excluded credential store (a synthetic home's .ssh) and a plain text file named as a library both fail with EPERM, while a library outside every blocked place is granted and read. A copy of the program built in the workspace is refused that library too, the profile names none of the refused paths, and no fixture content reaches the command's output. Outside this row: a process outside the sandbox running as the same user can swap or edit a granted library or link after admission, and the command can then read what is there for the job's lifetime; a program outside the workspace that the model wrote in an earlier session still has its load commands read, and gets only single-named Mach-O libraries outside the excluded stores; and a library host whose agent can write outside the workspace during the same session brings that case back (see the SandboxConfig doc comment).",

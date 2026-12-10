@@ -14317,3 +14317,73 @@ M-428, M-429 and M-446 document the old name-folding and listed-name implementat
 - Baseline: PASS (the fifteen owners exited 0 before the first mutant: 116 passing tests and subtests, none skipped). Mutant: FAIL `TestSeatbeltPrepareLaunchBudget/over_budget_falls_back` (`seatbelt_libraries_darwin_test.go:2394: one byte over budget, the profile is not today's`). Restored: the unmodified source (`agent/tools/*.go` SHA-256 identical before and after) passed the same run again after the last mutant (116 passing, none skipped).
 - Kind: guard
 - Notes: The spawner runs the sandbox-exec path as argv[0]; the patch sizes the launch with the shorter name `sandbox-exec`, so a launch a few bytes over the budget keeps the library literals and their re-check.
+
+## M-554 — A bwrap declared toolchain root is mounted read-only, never writable
+- Affected refs: PATH-BWRAP-TOOLCHAIN-ROOT-WRITE: `TestBwrapToolchainRootWriteDenied`
+- Baseline: #883 worktree (`feat/883-bwrap-toolchain-roots` over `2fe48705`)
+- Platform: linux (arm64, Ubuntu 24.04.5 LTS, kernel `6.10.14-linuxkit`, bubblewrap 0.9.0, go1.27.1), privileged container capped at `--memory=2g`, serial, 60 s test timeout, `GO_LLM_REQUIRE_BWRAP=1`
+- Profile / command: bwrap / `GO_LLM_REQUIRE_BWRAP=1 go test -count=1 -timeout 60s -run '^TestBwrapToolchainRootWriteDenied$' ./agent/tools`
+- Patch:
+  ```diff
+  diff --git a/agent/tools/bwrap.go b/agent/tools/bwrap.go
+  --- a/agent/tools/bwrap.go
+  +++ b/agent/tools/bwrap.go
+  @@ -417,7 +417,7 @@ func buildBwrapArgs(p bwrapPolicy) ([]string, error) {
+   	}
+   	args = append(args, "--tmpfs", "/tmp")
+   	for _, root := range declaredRoots {
+  -		args = append(args, "--ro-bind", root, root)
+  +		args = append(args, "--bind", root, root)
+   	}
+   	args = append(args, "--bind", p.workspaceRoot, p.workspaceRoot)
+  ```
+- Baseline: pass (0.020s, not skipped, `GO_LLM_REQUIRE_BWRAP=1`). Mutant: FAIL `TestBwrapToolchainRootWriteDenied` (`exec_linux_test.go:2756: touch under a declared root succeeded (stdout="" stderr="")`). Restored: pass (0.021s).
+- Kind: guard
+- Notes: Changing `--ro-bind` to `--bind` makes the declared root writable inside the namespace, so `touch` creates a file there and fails the behavioral test. Positive controls (reading a marker in the declared root and writing a file inside the workspace) pass at baseline.
+
+## M-555 — Bwrap construction refuses a declared root that fails admission
+- Affected refs: PATH-BWRAP-TOOLCHAIN-ROOT-ADMISSION: `TestBwrapConstructionRefusals`
+- Baseline: #883 worktree (`feat/883-bwrap-toolchain-roots` over `2fe48705`)
+- Platform: linux (arm64, Ubuntu 24.04.5 LTS, kernel `6.10.14-linuxkit`, bubblewrap 0.9.0, go1.27.1), privileged container capped at `--memory=2g`, serial, 60 s test timeout, `GO_LLM_REQUIRE_BWRAP=1`
+- Profile / command: bwrap / `GO_LLM_REQUIRE_BWRAP=1 go test -count=1 -timeout 60s -run '^TestBwrapConstructionRefusals$/^home$' ./agent/tools`
+- Patch:
+  ```diff
+  diff --git a/agent/tools/exec_linux.go b/agent/tools/exec_linux.go
+  --- a/agent/tools/exec_linux.go
+  +++ b/agent/tools/exec_linux.go
+  @@ -224,7 +224,7 @@ func newBwrapExecBackendAt(bwrapPath, prlimitPath string, probe bwrapProbeFunc,
+   		if err != nil {
+   			return nil, fmt.Errorf("tools: bwrap declared roots: %w", err)
+   		}
+  -		if err := admitRootsFor(roots, home, bwrapTempBase, os.Getenv, bwrapBroadToolchainRoot); err != nil {
+  +		if err := error(nil); err != nil || home == "" {
+   			return nil, err
+   		}
+   	}
+  ```
+- Baseline: pass (0.011s, not skipped, `GO_LLM_REQUIRE_BWRAP=1`). Mutant: FAIL `TestBwrapConstructionRefusals/home` (`exec_linux_test.go:2568: ValidateSandbox = <nil>, want ErrSandboxPolicy with reason "home directory"`). Restored: pass (0.010s).
+- Kind: guard
+- Notes: Dropping the `admitRootsFor` call at bwrap construction lets a root equal to the stand-in home pass `ValidateSandbox`, failing the construction-level proof even though `TestAdmitRootsBwrap` exercises `admitRootsFor` directly.
+
+## M-556 — Dropping the bwrap declared-root bind turns the Go build test red
+- Affected refs: PATH-BWRAP-TOOLCHAIN-ROOT-WRITE: `TestNativeBackendToolchainGoBuildAndTest`
+- Baseline: #883 worktree (`feat/883-bwrap-toolchain-roots` over `2fe48705`)
+- Platform: linux (arm64, Ubuntu 24.04.5 LTS, kernel `6.10.14-linuxkit`, bubblewrap 0.9.0, go1.27.1), privileged container capped at `--memory=2g`, serial, 120 s test timeout, `GO_LLM_REQUIRE_BWRAP=1`
+- Profile / command: bwrap / `GO_LLM_REQUIRE_BWRAP=1 go test -count=1 -timeout 120s -run '^TestNativeBackendToolchainGoBuildAndTest$' ./golem`
+- Patch:
+  ```diff
+  diff --git a/agent/tools/bwrap.go b/agent/tools/bwrap.go
+  --- a/agent/tools/bwrap.go
+  +++ b/agent/tools/bwrap.go
+  @@ -417,7 +417,7 @@ func buildBwrapArgs(p bwrapPolicy) ([]string, error) {
+   	}
+   	args = append(args, "--tmpfs", "/tmp")
+   	for _, root := range declaredRoots {
+  -		args = append(args, "--ro-bind", root, root)
+  +		_ = root
+   	}
+   	args = append(args, "--bind", p.workspaceRoot, p.workspaceRoot)
+  ```
+- Baseline: pass (3.518s, not skipped, `GO_LLM_REQUIRE_BWRAP=1`). Mutant: FAIL `TestNativeBackendToolchainGoBuildAndTest` (`native_toolchain_linux_test.go:283: ["go" "build" "./..."] exited 1: bwrap: execvp /usr/local/go/bin/go: No such file or directory`). Restored: pass (3.565s).
+- Kind: guard
+- Notes: Satisfies the #883 acceptance criterion proving that omitting the declared read-only root bind turns the bwrap `go build` behavioral test red.

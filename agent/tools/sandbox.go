@@ -43,9 +43,10 @@ const SandboxRuntimeSeatbelt SandboxRuntime = "seatbelt"
 
 // SandboxRuntimeBwrap selects the Linux Bubblewrap backend (#441): a fresh
 // user/mount/pid namespace set per invocation, deny-default by construction,
-// with network unshared unless AllowNetwork is true. Selecting it off Linux,
-// or on a host whose namespace-capability probe fails, fails closed at
-// construction.
+// with reviewed read-only system mounts, any declared read-only toolchain
+// roots (#883), the workspace and a private /tmp, and network unshared unless
+// AllowNetwork is true. Selecting it off Linux, or on a host whose
+// namespace-capability probe fails, fails closed at construction.
 const SandboxRuntimeBwrap SandboxRuntime = "bwrap"
 
 // ErrSandboxPolicy reports that a selected sandbox policy cannot be honored

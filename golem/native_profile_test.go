@@ -580,6 +580,7 @@ func TestNativePermissionsCopy(t *testing.T) {
 		noQuota         = "no memory/CPU quota"
 		netAllowed      = "networking explicitly allowed by policy; filesystem limits remain"
 		bwrapMounts     = "reviewed read-only system mounts, workspace/snapshot and private temp"
+		bwrapRoots      = "reviewed read-only system mounts, declared read-only roots, workspace/snapshot and private temp"
 		bwrapCaps       = "all capabilities dropped by the backend"
 		bwrapMemory     = "RLIMIT_AS per-process virtual address space plus separate private tmpfs quotas; not aggregate process-tree memory"
 	)
@@ -627,6 +628,30 @@ func TestNativePermissionsCopy(t *testing.T) {
 		}},
 		{"bwrap allowed with memory cap", agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeBwrap, AllowNetwork: true, MemoryCapMB: 512}, CommandPermissions{
 			Runtime: "bwrap", Network: "allowed", Limits: []string{netAllowed, bwrapMounts, bwrapCaps, bwrapMemory},
+		}},
+		{"bwrap denied with a root", agenttools.SandboxConfig{
+			Runtime:       agenttools.SandboxRuntimeBwrap,
+			ReadOnlyRoots: []string{"/usr/local/go"},
+			Env:           []agenttools.SandboxEnv{{Name: "GOPROXY", Value: "off"}},
+			TempEnv:       []string{"GOCACHE"},
+		}, CommandPermissions{
+			Runtime: "bwrap", Network: "ip-denied", Limits: []string{
+				"IP network namespace isolated",
+				"pathname Unix sockets reachable inside the shared workspace remain a channel",
+				bwrapRoots, bwrapCaps,
+			},
+			ReadOnlyRoots: []string{"/usr/local/go"},
+			Env:           []string{"GOCACHE=<private temp>/gocache", "GOPROXY=off"},
+		}},
+		{"bwrap allowed with a root", agenttools.SandboxConfig{
+			Runtime:       agenttools.SandboxRuntimeBwrap,
+			AllowNetwork:  true,
+			ReadOnlyRoots: []string{"/usr/local/go"},
+		}, CommandPermissions{
+			Runtime:       "bwrap",
+			Network:       "allowed",
+			Limits:        []string{netAllowed, bwrapRoots, bwrapCaps},
+			ReadOnlyRoots: []string{"/usr/local/go"},
 		}},
 	}
 	for _, tc := range tests {
