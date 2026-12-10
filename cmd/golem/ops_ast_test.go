@@ -77,7 +77,7 @@ var opsClosedNames = map[string][]string{
 		"DestinationPurposeDiscovery", "DestinationPurposeHealth", "ErrDestinationDenied",
 		"NewDestination", "NewDestinationGate", "NewDestinationManifest"},
 	goLLM + "agent": {"ModelCallCapabilities", "SanitizePreview"},
-	"main": {"displayField", "golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
+	"main": {"cappedField", "golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
 		"sanitizeApprovalPreview", "termOps", "withErrno", "withLead"},
 }
 
@@ -112,7 +112,7 @@ var opsAllowedModuleImports = []string{
 // golem helpers it reaches use today. Every entry must be in use.
 var opsAllowedStdImports = []string{"bufio", "bytes", "cmp", "context", "crypto/rand", "crypto/subtle",
 	"embed", "encoding/base64", "encoding/json", "errors", "flag", "fmt", "io", "io/fs",
-	"maps", "math", "net", "net/http", "net/url", "os", "os/signal", "runtime", "slices", "strconv", "strings",
+	"maps", "math", "net", "net/http", "net/url", "os", "os/signal", "runtime", "slices", "sort", "strconv", "strings",
 	"sync", "sync/atomic", "syscall", "text/tabwriter", "time", "unicode", "unicode/utf8"}
 
 // opsForbiddenImports may never be allowed: they reach the network, run
