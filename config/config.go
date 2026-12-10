@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -518,12 +519,43 @@ func discoverConfigPath() (string, OriginSource, error) {
 }
 
 // Load reads a models.json file from path, parses it, applies defaults, and validates.
+// Input bytes must be valid UTF-8 (RFC 8259 §8.1); invalid UTF-8 is refused
+// before JSON decoding with CodeParseError naming the first invalid byte
+// offset without echoing the file's content.
 // As part of loading, ${ENV} references in each provider's api_key are expanded
 // from the environment (see expandProviderAPIKeys); this happens only on the
 // file-backed Load path, so programmatically constructed Config values keep
 // api_key literal. Naming the path is consent: references expand whatever
 // directory the file is in.
 func Load(path string) (*Config, error) { return loadFrom(path, OriginExplicit) }
+
+// checkRawUTF8 refuses models.json bytes that are not valid UTF-8 (RFC 8259
+// §8.1), preventing encoding/json from silently substituting U+FFFD into
+// decoded strings and preventing invalid bytes in unknown fields from
+// persisting across Document saves (#899). The error names only the first
+// invalid byte offset, never the bad byte or surrounding text (which may be a
+// secret such as an api_key).
+func checkRawUTF8(path string, data []byte) error {
+	if utf8.Valid(data) {
+		return nil
+	}
+	return diagWrap(CodeParseError, SubjectNone, "",
+		fmt.Errorf("config: parse %q: invalid UTF-8 at byte offset %d", path, firstInvalidUTF8Offset(data)))
+}
+
+// firstInvalidUTF8Offset returns the 0-based byte offset of the first invalid
+// UTF-8 sequence in data. Genuine U+FFFD (3-byte \xef\xbf\xbd) decodes with
+// size 3 and is skipped; invalid sequences decode as (utf8.RuneError, 1).
+func firstInvalidUTF8Offset(data []byte) int {
+	for i := 0; i < len(data); {
+		r, size := utf8.DecodeRune(data[i:])
+		if r == utf8.RuneError && size == 1 {
+			return i
+		}
+		i += size
+	}
+	return len(data)
+}
 
 // loadFrom is Load with the origin that chose path; OriginWorkingDir
 // refuses key references (see refuseKeyRefs).
@@ -532,6 +564,9 @@ func loadFrom(path string, src OriginSource) (*Config, error) {
 	if err != nil {
 		return nil, diagWrap(CodeIO, SubjectNone, "",
 			fmt.Errorf("config: read %q: %w", path, err))
+	}
+	if err := checkRawUTF8(path, data); err != nil {
+		return nil, err
 	}
 
 	var cfg Config
