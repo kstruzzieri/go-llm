@@ -1413,20 +1413,20 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: delegateUseCase, Chain: delegateChain})
 	}
 
-	explicitURL, _, err := explicitBaseURL(f.baseURL, f.baseURLSet, os.LookupEnv)
+	explicitURL, urlSource, err := explicitBaseURL(f.baseURL, f.baseURLSet, os.LookupEnv)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
 	targetKey, _, targetOK := openAICompatTargetFromRoute(cfg, activeRoute)
-	ocProv, ocURL := "", ""
+	var override compatURLOverride
 	if explicitURL != "" && targetOK {
 		// The explicit override lands in the EFFECTIVE config before the
 		// manifest derives (I9): what the user consents to is what dials.
-		ocProv, ocURL = targetKey, explicitURL
+		override = compatURLOverride{provider: targetKey, url: explicitURL, source: urlSource}
 	}
-	eff, err := providerbootstrap.Materialize(cfg, f.ollamaURL, ocProv, ocURL)
+	eff, err := providerbootstrap.Materialize(cfg, f.ollamaURL, override.provider, override.url)
 	if err != nil {
-		return maybeUsageError(ollamaURLRefusal(err, cfg, f.ollamaURL, ocProv, ocURL), headlessExitApplies(f))
+		return maybeUsageError(destinationURLRefusal(err, cfg, f.ollamaURL, override), headlessExitApplies(f))
 	}
 	// Retained on sess.selection: a mid-session /model set plans its
 	// candidate under the SAME options, so the two plans cannot disagree

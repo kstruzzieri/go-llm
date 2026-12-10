@@ -1054,7 +1054,7 @@ var mcpApproveLines = map[string]string{
 	"pin_missing":                    "MCP server fs could not be approved: it has no approved pin; " + mcpReviewFS,
 	"connection_missing":             "MCP server fs could not be approved: its pin records no connection; " + mcpReviewFS,
 	"connection_changed":             "MCP server fs could not be approved: its connection changed; changed: argv and env; " + mcpReviewFS,
-	"connection_mismatch":            "MCP server fs could not be approved: its connection does not match its pin; " + mcpReviewFS,
+	"connection_mismatch":            "MCP server fs could not be approved: its connection does not match the -connection given; " + mcpReviewFS,
 	"catalog_changed":                "MCP server fs could not be approved: its tool catalog changed; pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
 	"catalog_changed candidate only": "MCP server fs could not be approved: its tool catalog changed; candidate " + mcpDigestB + "; " + mcpReviewFS,
 	"digest_mismatch":                "MCP server fs could not be approved: its tool catalog does not match the -digest given; pinned " + mcpDigestA + "; candidate " + mcpDigestB + "; 2 tools added, 1 removed, 1 changed; " + mcpReviewFS,
@@ -1291,7 +1291,7 @@ func TestMCPRefusalLines(t *testing.T) {
 	t.Run("approve", func(t *testing.T) {
 		f := newTrustHTTPFixture(t)
 		badHex := "hmac-sha256:" + strings.Repeat("0", 64)
-		err := trust(t, "approve", "MCP server a could not be approved: its connection does not match its pin; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints",
+		err := trust(t, "approve", "MCP server a could not be approved: its connection does not match the -connection given; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints",
 			`server "a": connection_mismatch; review with golem mcp inspect using the same -root, server and -mcp-env arguments and explicit alias=a, then golem mcp approve with the -digest and -connection it prints`,
 			"-mcp-http", "a="+f.url, "-digest", mcpDigestA, "-connection", badHex)
 		isRefusal(t, err, "connection_mismatch")
@@ -1345,7 +1345,7 @@ func TestMCPRefusalLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-		err = trust(t, "approve", "MCP server ro could not be approved: its pin could not be read; "+mcpPinStoreHint+", then run golem mcp approve again",
+		err = trust(t, "approve", "MCP server ro could not be approved: its pin could not be updated; "+mcpPinStoreHint+", then run golem mcp approve again",
 			`server "ro": pin_unavailable`, "-mcp-http", "ro="+f.url, "-digest", inspection.CandidateDigest, "-connection", inspection.CandidateConnection.Fingerprint)
 		isRefusal(t, err, "pin_unavailable")
 	})

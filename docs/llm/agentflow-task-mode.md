@@ -181,6 +181,8 @@ golem -root <workspace> -agentflow-status
 golem -root <workspace> -agentflow-status -json
 ```
 
+If planning used `-agentflow-src` or `-agentflow-env`, pass those options again so status uses the same AgentFlow runner.
+
 For a state Golem can resume or report (exit `0` or `2`), human status shows
 the authoritative `next-action` state and reason, current step/gate, attempt
 owner and lease, typed gate statuses, diagnostics, and the serial resume

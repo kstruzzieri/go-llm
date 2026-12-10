@@ -124,7 +124,7 @@ func configDiagnosticFacts(d config.Diagnostic) []string {
 	}
 	fact := string(d.Code)
 	if d.Subject != "" {
-		fact += " " + displayField(d.Subject)
+		fact += " " + cappedField(d.Subject)
 	}
 	if d.Code == config.CodeKeyReferenceRefused {
 		return []string{fact, keyRefusalRemedy}

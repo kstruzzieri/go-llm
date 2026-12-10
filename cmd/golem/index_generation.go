@@ -122,7 +122,12 @@ func (e *indexRefusalWrapError) Unwrap() error { return errors.Unwrap(e.err) }
 // most one %w: fmt's several-%w error unwraps to a slice, which neither type
 // keeps.
 func newIndexRefusal(human []string, format string, args ...any) error {
-	err := fmt.Errorf(format, args...)
+	return withHumanFacts(human, fmt.Errorf(format, args...))
+}
+
+// withHumanFacts attaches display text to an opaque or single-cause error
+// while preserving its original text and immediate cause.
+func withHumanFacts(human []string, err error) error {
 	if _, wraps := err.(interface{ Unwrap() error }); wraps {
 		return &indexRefusalWrapError{indexRefusalError{err: err, human: human}}
 	}

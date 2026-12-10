@@ -1269,10 +1269,11 @@ type terminalError struct {
 // The lock steps' shared words. -agentflow-status reads the current
 // directory unless -root says otherwise, so the repair names both.
 const (
-	initFailedText  = "agentflow init failed after approval"
-	stageFailedText = "golem could not stage the approved plan"
-	lockedButText   = "the plan was locked, but golem could not "
-	lockedRunRepair = "run golem -agentflow-status from this workspace or with the same -root to see the locked run"
+	initFailedText   = "agentflow init failed after approval"
+	stageFailedText  = "golem could not stage the approved plan"
+	lockedButText    = "the plan was locked, but golem could not "
+	planStatusRepair = "run golem -agentflow-status from this workspace or with the same -root, reusing any -agentflow-src and -agentflow-env options"
+	lockedRunRepair  = planStatusRepair + " to see the locked run"
 )
 
 // lockFailureFacts is a terminal lock failure's words (#917 I3-B11..B13): the
@@ -1326,7 +1327,7 @@ func (s *authorSession) interruptedError() error {
 	switch s.lockStage {
 	case lockInFlight:
 		return newIndexRefusal([]string{"planning was interrupted while AgentFlow was locking the plan, so golem cannot tell whether it was locked",
-			"run golem -agentflow-status from this workspace or with the same -root to check"}, "%w", errPlannerInterrupted)
+			planStatusRepair + " to check"}, "%w", errPlannerInterrupted)
 	case lockConfirmed:
 		return newIndexRefusal([]string{"planning was interrupted after the plan was locked", lockedRunRepair}, "%w", errPlannerInterrupted)
 	}
@@ -1516,11 +1517,15 @@ const lockedPlanRelText = ".agent/plan.lock.json"
 // exist, and a cut one another file. The original is screened too: escaping
 // a quoted key ("token":"...") hides it from the scanner (#917 round 2).
 func deniedPlanSavedFact(path string) string {
+	const fallback = "the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json"
+	if !utf8.ValidString(path) {
+		return fallback
+	}
 	shown := displayField(quoteEscaper.Replace(path))
 	if screenedField(path) == displayField(path) && screenedField(quoteEscaper.Replace(path)) == shown && utf8.RuneCountInString(shown) <= fieldCapRunes {
 		return `the denied plan was saved for reference at "` + shown + `"`
 	}
-	return "the denied plan was saved for reference in the temporary directory as golem-denied-plan-*.json"
+	return fallback
 }
 
 // guardExistingPlan refuses to proceed when locking would discard durable state.

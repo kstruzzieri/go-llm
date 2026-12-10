@@ -28,6 +28,7 @@ type AdmissionError struct {
 	ConnectionChanges []string
 	detail            string // fixed text naming the launch rule, shown after Reason
 	launchRepair      string // fixed action for the failed rule
+	pinUpdateFailed   bool   // approval reached the pin replacement step
 	configRule        string // invalid_config's fixed rule; Error() never shows it, the wrapper around the refusal does
 	cause             error
 }
@@ -86,6 +87,10 @@ func (e *AdmissionError) LaunchRule() (rule, repair string) {
 // naming positions at most: never an endpoint, argument, environment value or
 // underlying error text.
 func (e *AdmissionError) ConfigRule() string { return e.configRule }
+
+// PinUpdateFailed reports a pin_unavailable refusal during replacement of an
+// approved pin, after the current revision was successfully read.
+func (e *AdmissionError) PinUpdateFailed() bool { return e.pinUpdateFailed }
 
 // Unwrap permits cancellation/conflict checks without displaying the cause.
 func (e *AdmissionError) Unwrap() error { return e.cause }
@@ -395,7 +400,9 @@ func inspectOrApprove(ctx context.Context, impl Implementation, server Server, p
 			return nil, failure
 		}
 		if err = pins.replacePin(ctx, server.Alias, revision, entry); err != nil {
-			return nil, admissionFailure(server.Alias, "pin_unavailable", err)
+			failure := admissionFailure(server.Alias, "pin_unavailable", err)
+			failure.pinUpdateFailed = failure.Reason == "pin_unavailable"
+			return nil, failure
 		}
 	}
 	return result, nil

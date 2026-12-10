@@ -141,18 +141,18 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	} else {
 		routes = []providerbootstrap.PlannedRoute{agentRoute}
 	}
-	explicitURL, _, err := explicitBaseURL(baseURL, baseURLSet, os.LookupEnv)
+	explicitURL, urlSource, err := explicitBaseURL(baseURL, baseURLSet, os.LookupEnv)
 	if err != nil {
 		return err
 	}
 	targetKey, _, targetOK := openAICompatTargetFromRoute(cfg, agentRoute)
-	ocProv, ocURL := "", ""
+	var override compatURLOverride
 	if explicitURL != "" && targetOK {
-		ocProv, ocURL = targetKey, explicitURL
+		override = compatURLOverride{provider: targetKey, url: explicitURL, source: urlSource}
 	}
 	gate, netPlan, adm, err := admitForSubcommand(ctx, cfg, routes,
 		providerbootstrap.PlanOptions{CapabilityProbes: !jsonOut},
-		allowDest, ollamaURL, ocProv, ocURL, "models", false, errOut)
+		allowDest, ollamaURL, override, "models", false, errOut)
 	if err != nil {
 		return err
 	}

@@ -1290,7 +1290,10 @@ func TestConfigLoadFacts(t *testing.T) {
 	t.Run("provider name with a line separator", func(t *testing.T) {
 		tmp := t.TempDir()
 		cfg := filepath.Join(tmp, "models.json")
-		name := "lo\u2028cal"
+		// The subject fits config's 64-byte limit, but rendering every separator
+		// as six ASCII characters takes the field past the 100-rune console cap.
+		name := "a" + strings.Repeat("\u2028", 21)
+		shown := "a" + strings.Repeat(`\u2028`, 16) + "…"
 		body := `{"providers":{"` + name + `":{"base_url":"http://[bad","api_format":"openai-compat"}},` +
 			`"models":{"agent":{"name":"agent-model","provider":"` + name + `","type":"dense","context_window":32768,"capabilities":["chat"]}},"defaults":{"agent":"agent"}}`
 		if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
@@ -1300,9 +1303,9 @@ func TestConfigLoadFacts(t *testing.T) {
 			name, line, text string
 			args             []string
 		}{
-			{"main", "golem: models.json " + cappedQuotedField(cfg) + `: provider_endpoint_invalid lo\u2028cal`, "",
+			{"main", "golem: models.json " + cappedQuotedField(cfg) + ": provider_endpoint_invalid " + shown, "",
 				append(append([]string{}, quiet917c...), "-root", tmp, "-config", cfg)},
-			{"ops", `golem: golem ops: models.json not loaded: provider_endpoint_invalid lo\u2028cal`,
+			{"ops", "golem: golem ops: models.json not loaded: provider_endpoint_invalid " + shown,
 				"golem ops: models.json not loaded: provider_endpoint_invalid " + name, []string{"ops", "-config", cfg}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1346,23 +1349,26 @@ func TestConfigLoadFacts(t *testing.T) {
 		// the provider is named instead (#917 LC1).
 		cfg := &config.Config{Providers: map[string]config.ProviderConfig{"other": {BaseURL: "http://u:p@127.0.0.1:1", APIFormat: "openai-compat"}}}
 		_, err := providerbootstrap.Materialize(cfg, "ftp://x", "", "")
-		if got := lineC2(t, ollamaURLRefusal(err, cfg, "ftp://x", "", "")); err == nil ||
+		if got := lineC2(t, destinationURLRefusal(err, cfg, "ftp://x", compatURLOverride{})); err == nil ||
 			got != `golem: provider "other": its base_url must not carry a user name or password; fix its base_url in models.json`+"\n" {
 			t.Errorf("a provider's own invalid base_url: err %v line %q", err, got)
 		}
-		// A provider whose URL -base-url replaced with a valid one is checked
-		// by its name and that URL (#917 round 3): nothing here is refused.
-		if got := ollamaURLRefusal(err, cfg, "", "other", "http://127.0.0.1:1"); got != err {
-			t.Errorf("a provider dialing a valid override was named: %v", got)
+		// Materialize reports the effective URL, so an override that passes
+		// validation succeeds even when the configured URL was invalid.
+		if _, validErr := providerbootstrap.Materialize(cfg, "", "other", "http://127.0.0.1:1"); validErr != nil {
+			t.Fatal(validErr)
 		}
-		// A fault in the -base-url URL is not models.json's.
-		if got := ollamaURLRefusal(err, cfg, "", "other", "http://u:p@127.0.0.1:1"); got != err {
-			t.Errorf("an invalid -base-url was blamed on models.json: %v", got)
+		override := compatURLOverride{"other", "http://u:p@127.0.0.1:1", sourceFlagBaseURL}
+		_, err = providerbootstrap.Materialize(cfg, "", override.provider, override.url)
+		got := destinationURLRefusal(err, cfg, "", override)
+		if lineC2(t, got) != "golem: -base-url: base URL must not carry userinfo\n" ||
+			got.Error() != err.Error() || errors.Unwrap(got) != errors.Unwrap(err) {
+			t.Errorf("override refusal: %v; line %q", got, lineC2(t, got))
 		}
 		// Materialize's other refusal, which config validation reaches first.
 		empty := &config.Config{}
 		_, err = providerbootstrap.Materialize(empty, "", "", "")
-		if got := lineC2(t, ollamaURLRefusal(err, empty, "", "", "")); err == nil || got != "golem: models.json configures no providers\n" {
+		if got := lineC2(t, destinationURLRefusal(err, empty, "", compatURLOverride{})); err == nil || got != "golem: models.json configures no providers\n" {
 			t.Errorf("no providers: err %v line %q", err, got)
 		}
 	})
@@ -1442,6 +1448,34 @@ func TestConfigLoadFacts(t *testing.T) {
 	})
 }
 
+// TestExplicitURLRefusal checks the source of the effective override and
+// preserves Materialize's error and the machine-output contract.
+func TestExplicitURLRefusal(t *testing.T) {
+	cfg := embeddingCfgC2(t)
+	root := t.TempDir()
+	bad := "ftp://127.0.0.1/" + hostileMarker
+	for _, tc := range []struct {
+		name, source string
+		args         []string
+		env          map[string]string
+		exit         int
+	}{
+		{"headless flag wins", "-base-url", []string{"-p", "hi", "-output-format", "json", "-base-url", bad}, map[string]string{"GO_LLM_BASE_URL": "http://127.0.0.1:1"}, 2},
+		{"headless environment", "GO_LLM_BASE_URL", []string{"-p", "hi", "-output-format", "json"}, map[string]string{"GO_LLM_BASE_URL": bad}, 2},
+		{"models flag", "-base-url", []string{"models", "-json", "-base-url", bad}, nil, 1},
+		{"models environment", "GO_LLM_BASE_URL", []string{"models", "-json"}, map[string]string{"GO_LLM_BASE_URL": bad}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append(tc.args, "-root", root, "-config", cfg)
+			got := runC2(t, tc.env, args...)
+			wantC2(t, got, "golem: "+tc.source+": base URL scheme must be http or https", tc.exit)
+			if got.stdout != "" || !errors.Is(got.err, provider.ErrDestinationInvalid) {
+				t.Errorf("stdout = %q, error = %v", got.stdout, got.err)
+			}
+		})
+	}
+}
+
 // embeddingCfgC2 is a models.json with an agent and an embedding model on a
 // server nothing dials: admission refuses first.
 func embeddingCfgC2(t *testing.T) string {
@@ -1474,6 +1508,20 @@ func TestAllowDestinationNamesFlag(t *testing.T) {
 			wantC2(t, got, "golem: "+fmt.Sprintf(form, 2), tc.exit)
 			if got.err == nil || got.err.Error() != "golem: -allow-destination: "+parseErr.Error() || !errors.Is(got.err, provider.ErrDestinationInvalid) {
 				t.Errorf("Error() = %v", got.err)
+			}
+		}
+	})
+	t.Run("valid syntax with invalid destination", func(t *testing.T) {
+		for _, tc := range []struct{ grant, rule string }{
+			{"local/ftp://127.0.0.1/" + hostileMarker, "base URL scheme must be http or https"},
+			{"local/http://u:" + hostileMarker + "@localhost", "base URL must not carry userinfo"},
+			{hostileMarker + "\n/http://localhost", "provider name is invalid"},
+		} {
+			got := runC2(t, nil, "models", "-root", t.TempDir(), "-allow-destination", "local/http://localhost", "-allow-destination", tc.grant)
+			wantC2(t, got, "golem: -allow-destination value 2: "+tc.rule+"; pass the provider's name and canonical base URL, e.g. local/http://127.0.0.1:8081", 1)
+			_, parseErr := provider.ParseDestinationFlag(tc.grant)
+			if got.err.Error() != "golem: -allow-destination: "+parseErr.Error() || !errors.Is(got.err, provider.ErrDestinationInvalid) {
+				t.Errorf("error = %v", got.err)
 			}
 		}
 	})
@@ -2028,6 +2076,7 @@ func TestDeniedPlanFactCap(t *testing.T) {
 	for _, tc := range []struct{ name, path, want string }{
 		{"at the cap", "/" + strings.Repeat("a", 99), `the denied plan was saved for reference at "/` + strings.Repeat("a", 99) + `"`},
 		{"one past", "/" + strings.Repeat("a", 100), pattern},
+		{"invalid UTF-8 in temp directory", "/tmp/\xff/golem-denied-plan-1.json", pattern},
 		{"escapes at the cap", "/" + strings.Repeat("a", 97) + `"`, `the denied plan was saved for reference at "/` + strings.Repeat("a", 97) + `\""`},
 		{"escapes one past", "/" + strings.Repeat("a", 98) + `"`, pattern},
 	} {
@@ -2100,7 +2149,7 @@ func goalAuthorLock(t *testing.T) {
 // Error() and the chain of every other failure are unchanged.
 func TestGoalTerminalErrors(t *testing.T) {
 	goalAuthorLock(t)
-	const statusRepair = "; run golem -agentflow-status from this workspace or with the same -root to see the locked run\n"
+	const statusRepair = "; run golem -agentflow-status from this workspace or with the same -root, reusing any -agentflow-src and -agentflow-env options to see the locked run\n"
 	run := func(t *testing.T, root string, runner goalLockRunner, approver agent.Approver) (*scriptCaller, error) {
 		t.Helper()
 		caller := &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t))}}
@@ -2180,7 +2229,7 @@ func TestGoalTerminalErrors(t *testing.T) {
 		_, err := run(t, t.TempDir(), goalLockRunner{interrupt: "lock-plan"}, nil)
 		interrupted(t, err)
 		line(t, err, "golem: planning was interrupted while AgentFlow was locking the plan, so golem cannot tell whether it was locked; "+
-			"run golem -agentflow-status from this workspace or with the same -root to check\n")
+			"run golem -agentflow-status from this workspace or with the same -root, reusing any -agentflow-src and -agentflow-env options to check\n")
 	})
 	t.Run("Ctrl-C during workflow-contract", func(t *testing.T) {
 		_, err := run(t, t.TempDir(), goalLockRunner{interrupt: "workflow-contract"}, nil)

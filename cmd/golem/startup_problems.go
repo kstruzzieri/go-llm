@@ -966,8 +966,17 @@ func mcpRefusalWords(ae *mcpclient.AdmissionError, action, restart, again string
 	if w, ok := mcpReasonWords[ae.Reason]; ok {
 		words = parts(w)
 	}
-	if action == "approve" && ae.Reason == "digest_mismatch" {
-		words = parts("its tool catalog does not match the ", keep("-digest"), " given")
+	if action == "approve" {
+		switch ae.Reason {
+		case "digest_mismatch":
+			words = parts("its tool catalog does not match the ", keep("-digest"), " given")
+		case "connection_mismatch":
+			words = parts("its connection does not match the ", keep("-connection"), " given")
+		case "pin_unavailable":
+			if ae.PinUpdateFailed() {
+				words = parts("its pin could not be updated")
+			}
+		}
 	}
 	var w mcpRefusalWording
 	switch {
