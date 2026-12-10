@@ -32,40 +32,51 @@ type Finding struct {
 	End   int
 }
 
+// providerRules lists the provider token shapes: a literal prefix, then at
+// least minimum body bytes drawn from letters, digits and extra. The byte
+// before the prefix must be outside that same alphabet.
+var providerRules = []struct {
+	prefix  string
+	kind    Kind
+	minimum int
+	extra   string
+}{
+	{"sk-", OpenAIToken, 17, "_-"},
+	{"ghp_", GitHubToken, 16, ""},
+	{"github_pat_", GitHubToken, 16, "_"},
+	{"glpat-", GitLabToken, 16, "_-"},
+	{"xoxb-", SlackToken, 10, "-"},
+	{"xoxa-", SlackToken, 10, "-"},
+	{"xoxp-", SlackToken, 10, "-"},
+	{"xoxr-", SlackToken, 10, "-"},
+	{"xoxs-", SlackToken, 10, "-"},
+	{"npm_", NPMToken, 16, ""},
+}
+
+// privateKeyLabels lists the PEM labels whose BEGIN/END envelopes are findings.
+var privateKeyLabels = []string{"PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY", "OPENSSH PRIVATE KEY"}
+
 // Scan examines the complete text and returns findings in source order.
 func Scan(text string) []Finding {
 	var findings []Finding
-	for _, rule := range []struct {
-		prefix  string
-		kind    Kind
-		minimum int
-		extra   string
-	}{
-		{"sk-", OpenAIToken, 17, "_-"},
-		{"ghp_", GitHubToken, 16, ""},
-		{"github_pat_", GitHubToken, 16, "_"},
-		{"glpat-", GitLabToken, 16, "_-"},
-		{"xoxb-", SlackToken, 10, "-"},
-		{"xoxa-", SlackToken, 10, "-"},
-		{"xoxp-", SlackToken, 10, "-"},
-		{"xoxr-", SlackToken, 10, "-"},
-		{"xoxs-", SlackToken, 10, "-"},
-		{"npm_", NPMToken, 16, ""},
-	} {
+	for _, rule := range providerRules {
 		for next := 0; next < len(text); {
 			i := strings.Index(text[next:], rule.prefix)
 			if i < 0 {
 				break
 			}
 			start := next + i
+			// Keep the search cursor independent of the body measured below: a
+			// later prefix can begin inside it (ghp_ghp_...) and must be examined
+			// too. Refusing the boundary first keeps a run of prefixes linear.
+			next = start + 1
+			if start > 0 && alphabet(text[start-1], rule.extra) {
+				continue
+			}
 			body := start + len(rule.prefix)
 			end := body
 			for end < len(text) && alphabet(text[end], rule.extra) {
 				end++
-			}
-			next = end
-			if start > 0 && alphabet(text[start-1], rule.extra) {
-				continue
 			}
 			if end-body >= rule.minimum && !mask(text[body:end]) {
 				findings = append(findings, Finding{Kind: rule.kind, Start: start, End: end})
@@ -208,7 +219,7 @@ func replaceSpans(text string, findings []Finding) string {
 }
 
 func scanPrivateKeys(text string, findings []Finding) []Finding {
-	for _, label := range []string{"PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY", "OPENSSH PRIVATE KEY"} {
+	for _, label := range privateKeyLabels {
 		begin, end := "-----BEGIN "+label+"-----", "-----END "+label+"-----"
 		for next := 0; next < len(text); {
 			start := strings.Index(text[next:], begin)
@@ -221,8 +232,12 @@ func scanPrivateKeys(text string, findings []Finding) []Finding {
 			if finish < 0 {
 				break
 			}
-			next = body + finish + len(end)
-			findings = append(findings, Finding{Kind: PrivateKey, Start: start, End: next})
+			findings = append(findings, Finding{Kind: PrivateKey, Start: start, End: body + finish + len(end)})
+			// Resume at the first offset where a BEGIN marker would reach into
+			// the END marker just matched. A BEGIN that stops short of it closes
+			// at this same END and adds no span; one that shares the END marker's
+			// dashes can only close at a later END, so it must be examined too.
+			next = body + finish - len(begin) + 1
 		}
 	}
 	return findings
@@ -341,7 +356,10 @@ func scanBearer(text string, findings []Finding) []Finding {
 		for end < len(text) && text[end] == '=' {
 			end++
 		}
-		i = max(i+6, end-1)
+		// Keep the label cursor independent of this candidate: a later label can
+		// lie inside it ("Bearer x.Bearer token") and must be examined too. A
+		// label is followed by a space or tab and a candidate holds neither, so
+		// no two labels read the same bytes and the scan stays linear.
 		if bodyEnd == start || end < len(text) && alphabet(text[end], "._~+/-") {
 			continue
 		}
