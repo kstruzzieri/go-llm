@@ -86,11 +86,32 @@ function attentionRowClass(severity) {
   }
 }
 
-function escapeMDCell(val) {
+function escapeMDText(val) {
   return String(val ?? "-")
     .replaceAll("\r", " ")
-    .replaceAll("\n", " ")
-    .replaceAll("|", "\\|");
+    .replaceAll("\n", " ");
+}
+
+function escapeMDCell(val) {
+  return escapeMDText(val).replaceAll("|", "\\|");
+}
+
+function escapeMDCode(val) {
+  const safe = escapeMDCell(val);
+  let maxRun = 0;
+  for (const m of safe.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) {
+      maxRun = m[0].length;
+    }
+  }
+  const fence = "`".repeat(maxRun + 1);
+  const pad =
+    safe.startsWith("`") ||
+    safe.endsWith("`") ||
+    (safe.startsWith(" ") && safe.endsWith(" "))
+      ? " "
+      : "";
+  return `${fence}${pad}${safe}${pad}${fence}`;
 }
 
 function formatHHMM(iso) {
@@ -199,8 +220,9 @@ function renderSwapTimelineSvg(timeline, selectedKey, onSelect) {
 
     const segments = Array.isArray(lane.segments) ? lane.segments : [];
     for (const seg of segments) {
-      const sx = xOf(seg.from);
-      const sw = Math.max(3, xOf(seg.to) - sx);
+      const rawX = xOf(seg.from);
+      const sw = Math.max(3, xOf(seg.to) - rawX);
+      const sx = Math.min(rawX, w - padR - sw);
       const titleText = seg.note ? `${rawLabel}: ${seg.note}` : `${rawLabel}: ${seg.state}`;
 
       if (seg.state === "loaded") {
@@ -740,6 +762,7 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
     inspLoadsChartHost
   );
 
+  let copyJsonResetTimer = null;
   const copyJsonBtn = el("button", {
     className: "inline-link",
     text: "Copy sanitized JSON",
@@ -761,12 +784,31 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
           null,
           2
         );
-        if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(payload).catch(() => {});
+        const flashJson = (label, announcement) => {
+          setTextIfChanged(copyJsonBtn, label);
+          if (typeof onAnnounce === "function") {
+            onAnnounce(announcement);
+          }
+          if (copyJsonResetTimer !== null) {
+            clearTimeout(copyJsonResetTimer);
+          }
+          copyJsonResetTimer = setTimeout(() => {
+            copyJsonResetTimer = null;
+            setTextIfChanged(copyJsonBtn, "Copy sanitized JSON");
+          }, 1500);
+        };
+        if (
+          typeof navigator === "undefined" ||
+          !navigator.clipboard ||
+          typeof navigator.clipboard.writeText !== "function"
+        ) {
+          flashJson("Clipboard unavailable", "Clipboard API unavailable");
+          return;
         }
-        if (typeof onAnnounce === "function") {
-          onAnnounce(`Copied opsview JSON for ${pair.model.provider}/${pair.model.backend_model}`);
-        }
+        Promise.resolve(navigator.clipboard.writeText(payload)).then(
+          () => flashJson("Copied ✓", `Copied opsview JSON for ${pair.model.provider}/${pair.model.backend_model}`),
+          () => flashJson("Copy failed", `Failed to copy opsview JSON for ${pair.model.provider}/${pair.model.backend_model}`)
+        );
       },
     },
   });
@@ -1208,19 +1250,19 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
     const backendBits = backends.map((b, i) => {
       const bd = backendDisplays[i];
       const reach = bd?.reachability_text || b.reachability?.state || "unknown";
-      return `\`${escapeMDCell(b.id)}\` (${escapeMDCell(reach)})`;
+      return `${escapeMDCode(b.id)} (${escapeMDCell(reach)})`;
     });
 
     const lines = [
-      `## Golem Workbench — Ops Snapshot (config \`${escapeMDCell(source)}\`, rev \`${escapeMDCell(rev)}\`, window \`${selectedWindow}\`)`,
+      `## Golem Workbench — Ops Snapshot (config ${escapeMDCode(source)}, rev ${escapeMDCode(rev)}, window ${escapeMDCode(selectedWindow)})`,
       "",
       `- **Backends:** ${backendBits.length > 0 ? backendBits.join(", ") : "none configured"}`,
     ];
     if (disp.finding?.text) {
-      lines.push(`- **Finding:** ${disp.finding.text}`);
+      lines.push(`- **Finding:** ${escapeMDText(disp.finding.text)}`);
     }
     if (disp.coverage_note) {
-      lines.push(`- **Coverage:** ${disp.coverage_note}`);
+      lines.push(`- **Coverage:** ${escapeMDText(disp.coverage_note)}`);
     }
     lines.push(
       "",
@@ -1238,7 +1280,7 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
       const decode = win ? win.decode_short || "n/a" : "n/a";
       const dur = win ? win.duration_short || "n/a" : "n/a";
       lines.push(
-        `| \`${escapeMDCell(m.backend_model || m.id)}\` | \`${escapeMDCell(m.provider)}\` | ${escapeMDCell(residencyLabel(md.residency?.state))} | ${escapeMDCell(md.used_by_text || "-")} | ${escapeMDCell(calls)} | ${escapeMDCell(decode)} | ${escapeMDCell(dur)} |`
+        `| ${escapeMDCode(m.backend_model || m.id)} | ${escapeMDCode(m.provider)} | ${escapeMDCell(residencyLabel(md.residency?.state))} | ${escapeMDCell(md.used_by_text || "-")} | ${escapeMDCell(calls)} | ${escapeMDCell(decode)} | ${escapeMDCell(dur)} |`
       );
     }
 

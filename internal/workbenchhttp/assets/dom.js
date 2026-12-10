@@ -348,8 +348,14 @@ function showTip(btn, tip) {
 }
 
 function scheduleHideTip(tip) {
+  if (tip && tip._pinnedByClick) {
+    return;
+  }
   clearTipTimers();
   hideTipTimer = setTimeout(() => {
+    if (tip && tip._pinnedByClick) {
+      return;
+    }
     if (
       tip.isConnected &&
       typeof tip.matches === "function" &&
@@ -395,8 +401,11 @@ function bindToggleListenerOnce() {
       if (isOpen) {
         activeTip = tip;
         positionTipFallback(btn, tip);
-      } else if (activeTip === tip) {
-        activeTip = null;
+      } else {
+        tip._pinnedByClick = false;
+        if (activeTip === tip) {
+          activeTip = null;
+        }
       }
     },
     true
@@ -442,9 +451,19 @@ export function helpTerm(label, key) {
     el("span", { className: "help-tip-body", text: entry.body })
   );
 
-  // Stop clicks on header/label help buttons from triggering parent row selection.
+  // Stop clicks on header/label help buttons from triggering parent row selection,
+  // and pin a hover-opened tooltip open on first click instead of toggling it closed.
   btn.addEventListener("click", (e) => {
     e.stopPropagation();
+    const isOpen =
+      typeof tip.matches === "function" && tip.matches(":popover-open");
+    if (isOpen && !tip._pinnedByClick) {
+      e.preventDefault();
+      clearTipTimers();
+      tip._pinnedByClick = true;
+      return;
+    }
+    tip._pinnedByClick = !isOpen;
   });
 
   // Progressive enhancement: WCAG 1.4.13 hover/focus fallback when interestfor is unsupported.

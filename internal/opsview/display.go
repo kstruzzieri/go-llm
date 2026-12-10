@@ -870,7 +870,52 @@ func buildLaneSegments(m Model, b Backend, backendDown bool, startTime, endTime 
 		})
 	}
 
+	var bSince time.Time
+	var bSincePos float64
+	hasBSince := false
+	if b.Observation.Since != nil && *b.Observation.Since != "" && span > 0 && !startTime.IsZero() {
+		if t, err := time.Parse(time.RFC3339, *b.Observation.Since); err == nil {
+			bSince = t.UTC()
+			hasBSince = true
+			if bSince.After(startTime) {
+				clamped := bSince
+				if !endTime.IsZero() && clamped.After(endTime) {
+					clamped = endTime
+				}
+				bSincePos = float64(clamped.Sub(startTime)) / float64(span)
+				if bSincePos < 0 {
+					bSincePos = 0
+				}
+				if bSincePos > 1 {
+					bSincePos = 1
+				}
+			}
+		}
+	}
+
+	clockFmt := "15:04"
+	if span > 0 && span < 2*time.Minute {
+		clockFmt = "15:04:05"
+	}
+
 	if len(trs) == 0 {
+		if hasBSince && b.Observation.Gaps == 0 && bSincePos > 0.001 && bSincePos < 0.999 &&
+			termState != StateUnknown && termState != "error" {
+			return []TimelineSegment{
+				{
+					From:  0,
+					To:    bSincePos,
+					State: StateUnknown,
+					Note:  "Prior state unknown (before " + bSince.Format(clockFmt) + ")",
+				},
+				{
+					From:  bSincePos,
+					To:    1,
+					State: termState,
+					Note:  laneNote(m, termState),
+				},
+			}
+		}
 		return []TimelineSegment{{
 			From:  0,
 			To:    1,
@@ -879,46 +924,92 @@ func buildLaneSegments(m Model, b Backend, backendDown bool, startTime, endTime 
 		}}
 	}
 
-	clockFmt := "15:04"
-	if span < 2*time.Minute {
-		clockFmt = "15:04:05"
-	}
-
 	var segs []TimelineSegment
 	if trs[0].pos > 0.001 {
-		initState := StateUnknown
-		initNote := "Prior state unknown"
-		if b.Runtime.Kind == "llama-swap" &&
+		canConfirmPriorUnloaded := b.Runtime.Kind == "llama-swap" &&
+			b.Observation.Gaps == 0 &&
 			m.Loads != nil && m.Loads.Gaps == 0 && len(m.Loads.Transitions) < 20 &&
 			m.Residency.Reason == nil &&
-			(trs[0].to == StateLoaded || trs[0].to == StateLoading) {
-			initState = StateUnloaded
-			initNote = "Confirmed unloaded before " + trs[0].at.Format(clockFmt)
+			(trs[0].to == StateLoaded || trs[0].to == StateLoading)
+		if canConfirmPriorUnloaded && hasBSince && bSincePos > 0.001 {
+			if bSincePos < trs[0].pos-0.001 {
+				segs = append(segs, TimelineSegment{
+					From:  0,
+					To:    bSincePos,
+					State: StateUnknown,
+					Note:  "Prior state unknown (before " + bSince.Format(clockFmt) + ")",
+				})
+				segs = append(segs, TimelineSegment{
+					From:  bSincePos,
+					To:    trs[0].pos,
+					State: StateUnloaded,
+					Note:  "Confirmed unloaded before " + trs[0].at.Format(clockFmt),
+				})
+			} else {
+				segs = append(segs, TimelineSegment{
+					From:  0,
+					To:    trs[0].pos,
+					State: StateUnknown,
+					Note:  "Prior state unknown",
+				})
+			}
+		} else {
+			initState := StateUnknown
+			initNote := "Prior state unknown"
+			if canConfirmPriorUnloaded {
+				initState = StateUnloaded
+				initNote = "Confirmed unloaded before " + trs[0].at.Format(clockFmt)
+			}
+			segs = append(segs, TimelineSegment{
+				From:  0,
+				To:    trs[0].pos,
+				State: initState,
+				Note:  initNote,
+			})
 		}
-		segs = append(segs, TimelineSegment{
-			From:  0,
-			To:    trs[0].pos,
-			State: initState,
-			Note:  initNote,
-		})
 	}
 
 	for i, tr := range trs {
+		isLast := i == len(trs)-1
 		nextPos := 1.0
 		var note string
-		if i+1 < len(trs) {
+		if !isLast {
 			nextPos = trs[i+1].pos
 			note = fmt.Sprintf("%s %s → %s", tr.to, tr.at.Format(clockFmt), trs[i+1].at.Format(clockFmt))
 		} else {
 			note = fmt.Sprintf("%s since %s", tr.to, tr.at.Format(clockFmt))
 		}
-		segState := tr.to
-		if i == len(trs)-1 && (backendDown || m.Residency.Stale) {
-			segState = termState
-			note = laneNote(m, termState)
-		}
-		if nextPos-tr.pos < 0.001 {
+		if !isLast && nextPos-tr.pos < 0.001 {
 			continue
+		}
+		segState := tr.to
+		if isLast {
+			if backendDown || m.Residency.Stale {
+				segState = termState
+				note = laneNote(m, termState)
+			} else if segState != termState {
+				// Current residency diverged from the last recorded transition
+				// (for example across a collector breakPeriod() observation gap).
+				// Mark the gap interval unknown when a post-gap observation
+				// baseline timestamp is available, then show current termState.
+				if hasBSince && bSincePos > tr.pos+0.001 && bSincePos < 0.999 {
+					segs = append(segs, TimelineSegment{
+						From:  tr.pos,
+						To:    bSincePos,
+						State: StateUnknown,
+						Note:  "State unknown across observation gap",
+					})
+					segs = append(segs, TimelineSegment{
+						From:  bSincePos,
+						To:    1.0,
+						State: termState,
+						Note:  laneNote(m, termState),
+					})
+					continue
+				}
+				segState = termState
+				note = laneNote(m, termState)
+			}
 		}
 		segs = append(segs, TimelineSegment{
 			From:  tr.pos,

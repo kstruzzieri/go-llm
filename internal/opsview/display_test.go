@@ -539,3 +539,147 @@ func TestTimelineAndFindingHonesty(t *testing.T) {
 		t.Fatalf("unreachable Finding = %+v, want err naming ollama", d2.Finding)
 	}
 }
+
+func TestTimelineGapAndBoundaryHonesty(t *testing.T) {
+	t.Run("post-gap residency divergence reconciles terminal state", func(t *testing.T) {
+		firstSince := "2026-10-05T09:00:00.000Z"
+		postGapSince := "2026-10-05T09:30:00.000Z"
+		snap := Snapshot{
+			Version:     1,
+			Mode:        ModeServe,
+			GeneratedAt: "2026-10-05T10:00:00.000Z",
+			Backends: []Backend{{
+				ID: "llamacpp", Hosting: "local",
+				Runtime:      Runtime{Kind: "llama-swap", Support: "supported"},
+				Reachability: Reachability{State: ReachOK},
+				Observation:  Observation{Since: &postGapSince, Periods: 2, Gaps: 1},
+			}},
+			Models: []Model{{
+				ID: "llamacpp/gemma4:31b", Provider: "llamacpp", BackendModel: "gemma4:31b", Configured: true,
+				Residency: Residency{State: StateUnloaded},
+				Loads: &Loads{
+					Count: 1, Since: &firstSince, Gaps: 1, SampleMs: 2000,
+					Transitions: []TransitionView{{To: StateLoaded, At: "2026-10-05T09:15:00.000Z"}},
+				},
+			}},
+		}
+		d := BuildBoardDisplay(snap, 0)
+		segs := d.Timeline.Lanes[0].Segments
+		if len(segs) != 3 {
+			t.Fatalf("len(Segments) = %d, want 3 (prior unknown, gap unknown, post-gap unloaded): %+v", len(segs), segs)
+		}
+		if segs[0].State != StateUnknown || segs[1].State != StateUnknown || segs[2].State != StateUnloaded {
+			t.Fatalf("segment states = [%s, %s, %s], want [unknown, unknown, unloaded]", segs[0].State, segs[1].State, segs[2].State)
+		}
+	})
+
+	t.Run("staggered backend observation start keeps pre-observation interval unknown", func(t *testing.T) {
+		earlySince := "2026-10-05T09:00:00.000Z"
+		lateSince := "2026-10-05T09:30:00.000Z"
+		snap := Snapshot{
+			Version:     1,
+			Mode:        ModeServe,
+			GeneratedAt: "2026-10-05T10:00:00.000Z",
+			Backends: []Backend{
+				{
+					ID: "ollama", Hosting: "local",
+					Runtime:      Runtime{Kind: "ollama", Support: "supported"},
+					Reachability: Reachability{State: ReachOK},
+					Observation:  Observation{Since: &earlySince, Gaps: 0},
+				},
+				{
+					ID: "llamacpp", Hosting: "local",
+					Runtime:      Runtime{Kind: "llama-swap", Support: "supported"},
+					Reachability: Reachability{State: ReachOK},
+					Observation:  Observation{Since: &lateSince, Gaps: 0},
+				},
+			},
+			Models: []Model{
+				{
+					ID: "ollama/embed", Provider: "ollama", BackendModel: "embed", Configured: true,
+					Residency: Residency{State: StateUnknown},
+				},
+				{
+					ID: "llamacpp/gemma4:31b", Provider: "llamacpp", BackendModel: "gemma4:31b", Configured: true,
+					Residency: Residency{State: StateLoaded},
+					Loads: &Loads{
+						Count: 1, Since: &lateSince, Gaps: 0, SampleMs: 2000,
+						Transitions: []TransitionView{{To: StateLoaded, At: "2026-10-05T09:45:00.000Z"}},
+					},
+				},
+			},
+		}
+		d := BuildBoardDisplay(snap, 0)
+		segs := d.Timeline.Lanes[1].Segments
+		if len(segs) != 3 {
+			t.Fatalf("len(Segments) = %d, want 3 (pre-obs unknown, confirmed unloaded, loaded): %+v", len(segs), segs)
+		}
+		if segs[0].State != StateUnknown || segs[1].State != StateUnloaded || segs[2].State != StateLoaded {
+			t.Fatalf("segment states = [%s, %s, %s], want [unknown, unloaded, loaded]", segs[0].State, segs[1].State, segs[2].State)
+		}
+	})
+
+	t.Run("backend gap prevents confirming unloaded before first transition even when model gaps is 0", func(t *testing.T) {
+		earlySince := "2026-10-05T09:00:00.000Z"
+		postGapSince := "2026-10-05T09:20:00.000Z"
+		snap := Snapshot{
+			Version:     1,
+			Mode:        ModeServe,
+			GeneratedAt: "2026-10-05T10:00:00.000Z",
+			Backends: []Backend{{
+				ID: "llamacpp", Hosting: "local",
+				Runtime:      Runtime{Kind: "llama-swap", Support: "supported"},
+				Reachability: Reachability{State: ReachOK},
+				Observation:  Observation{Since: &postGapSince, Periods: 2, Gaps: 1},
+			}},
+			Models: []Model{
+				{
+					ID: "llamacpp/older", Provider: "llamacpp", BackendModel: "older", Configured: true,
+					Residency: Residency{State: StateUnloaded},
+					Loads:     &Loads{Count: 0, Since: &earlySince, Gaps: 1, SampleMs: 2000},
+				},
+				{
+					ID: "llamacpp/newer", Provider: "llamacpp", BackendModel: "newer", Configured: true,
+					Residency: Residency{State: StateLoaded},
+					Loads: &Loads{
+						Count: 1, Since: &postGapSince, Gaps: 0, SampleMs: 2000,
+						Transitions: []TransitionView{{To: StateLoaded, At: "2026-10-05T09:40:00.000Z"}},
+					},
+				},
+			},
+		}
+		d := BuildBoardDisplay(snap, 0)
+		segs := d.Timeline.Lanes[1].Segments
+		if len(segs) != 2 || segs[0].State != StateUnknown || segs[1].State != StateLoaded {
+			t.Fatalf("newer lane segments = %+v, want [unknown, loaded]", segs)
+		}
+	})
+
+	t.Run("very recent final transition is not dropped", func(t *testing.T) {
+		since := "2026-10-05T09:00:00.000Z"
+		snap := Snapshot{
+			Version:     1,
+			Mode:        ModeServe,
+			GeneratedAt: "2026-10-05T10:00:00.000Z",
+			Backends: []Backend{{
+				ID: "llamacpp", Hosting: "local",
+				Runtime:      Runtime{Kind: "llama-swap", Support: "supported"},
+				Reachability: Reachability{State: ReachOK},
+				Observation:  Observation{Since: &since, Gaps: 0},
+			}},
+			Models: []Model{{
+				ID: "llamacpp/gemma4:31b", Provider: "llamacpp", BackendModel: "gemma4:31b", Configured: true,
+				Residency: Residency{State: StateLoaded},
+				Loads: &Loads{
+					Count: 1, Since: &since, Gaps: 0, SampleMs: 2000,
+					Transitions: []TransitionView{{To: StateLoaded, At: "2026-10-05T09:59:59.000Z"}},
+				},
+			}},
+		}
+		d := BuildBoardDisplay(snap, 0)
+		segs := d.Timeline.Lanes[0].Segments
+		if len(segs) != 2 || segs[1].State != StateLoaded {
+			t.Fatalf("recent transition segments = %+v, want trailing loaded segment preserved", segs)
+		}
+	})
+}

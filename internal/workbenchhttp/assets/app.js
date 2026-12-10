@@ -55,6 +55,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   let activeAbort = null;
   let hasMountedOps = false;
   let paused = false;
+  let awaitingResumePoll = false;
   let lastReceiptMono = null;
   let lastReceiptWall = null;
   let degradedReason = null; // null | "connection_lost" | "clock_skew"
@@ -359,6 +360,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   function tickAges() {
     if (
       paused ||
+      awaitingResumePoll ||
       sessionEnded ||
       bootstrapError ||
       degradedReason ||
@@ -442,6 +444,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     }
     clearToken();
     stopTimers();
+    awaitingResumePoll = false;
     sessionEnded = true;
     degradedReason = null;
     renderBanners();
@@ -473,6 +476,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
         return;
       }
       if (!resp.ok) {
+        awaitingResumePoll = false;
         degradedReason = "connection_lost";
         renderBanners();
         updatePollRibbon();
@@ -483,6 +487,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       if (gen !== sessionGen) {
         return;
       }
+      awaitingResumePoll = false;
       degradedReason = "connection_lost";
       renderBanners();
       updatePollRibbon();
@@ -499,6 +504,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
 
     lastReceiptMono = performance.now();
     lastReceiptWall = Date.now();
+    awaitingResumePoll = false;
     degradedReason = null;
     serverTimingUncertain = Boolean(snap.timing_uncertain);
     bootstrapError = null;
@@ -534,6 +540,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   async function exchangeSecret(secret, gen) {
     bootstrapError = null;
     sessionEnded = false;
+    awaitingResumePoll = false;
     degradedReason = null;
     metaLoaded = false;
     inFlight = false;
@@ -580,6 +587,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
 
   function togglePause() {
     paused = !paused;
+    awaitingResumePoll = !paused && Boolean(token && !sessionEnded);
     announceMessage(paused ? "Polling paused" : "Polling resumed");
     updatePollRibbon();
     if (!paused && token && !sessionEnded) {
@@ -645,17 +653,36 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
 
     const copyReportBtn = document.getElementById("report-copy-btn");
     if (copyReportBtn) {
+      let copyResetTimer = null;
       copyReportBtn.addEventListener("click", () => {
         const preview = document.getElementById("report-preview");
         const md = preview ? preview.textContent : "";
-        if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(md).catch(() => {});
+        const flashLabel = (label, announcement) => {
+          setTextIfChanged(copyReportBtn, label);
+          announceMessage(announcement);
+          if (copyResetTimer !== null) {
+            window.clearTimeout(copyResetTimer);
+          }
+          copyResetTimer = window.setTimeout(() => {
+            copyResetTimer = null;
+            setTextIfChanged(copyReportBtn, "Copy to clipboard");
+          }, 1500);
+        };
+        if (
+          typeof navigator === "undefined" ||
+          !navigator.clipboard ||
+          typeof navigator.clipboard.writeText !== "function"
+        ) {
+          flashLabel(
+            "Clipboard unavailable",
+            "Clipboard API unavailable; select and copy the preview manually"
+          );
+          return;
         }
-        setTextIfChanged(copyReportBtn, "Copied ✓");
-        announceMessage("Copied redacted Markdown report");
-        window.setTimeout(() => {
-          setTextIfChanged(copyReportBtn, "Copy to clipboard");
-        }, 1500);
+        Promise.resolve(navigator.clipboard.writeText(md)).then(
+          () => flashLabel("Copied ✓", "Copied redacted Markdown report"),
+          () => flashLabel("Copy failed", "Failed to copy redacted Markdown report")
+        );
       });
     }
 

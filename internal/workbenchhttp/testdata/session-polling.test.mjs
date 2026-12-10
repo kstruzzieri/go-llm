@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import { start } from "../assets/app.js";
+import { helpTerm } from "../assets/dom.js";
 import { createOpsTab } from "../assets/tabs/ops.js";
 
 const session = "/api/v1/session";
@@ -102,8 +103,9 @@ function openWorkbench(t, respond) {
   });
   start({ initialSecret: "first fixture" });
   return {
+    elements,
     status: () => elements.get("ribbon-poll-state").textContent,
-    banner: () => elements.get("banners").children[0].textContent,
+    banner: () => elements.get("banners").children[0]?.textContent || "",
     requests: (path) => calls.mock.calls.filter(call => call.arguments[0] === path).length,
     rotate() {
       location.hash = "#k=" + "n".repeat(43);
@@ -311,4 +313,120 @@ test("ops master-detail renders role labels, window toggle, latency split gate, 
   assert.match(md, /## Golem Workbench — Ops Snapshot/);
   assert.match(md, /`gemma4:31b`/);
   assert.match(md, /Redacted read-only export/);
+});
+
+test("resuming after a >6s pause does not flash connection_lost before resume poll settles", async t => {
+  let releaseResumeBoard;
+  let boardCalls = 0;
+  const app = openWorkbench(t, path => {
+    if (path !== board) return success(path);
+    boardCalls += 1;
+    if (boardCalls === 2) {
+      return new Promise(resolve => {
+        releaseResumeBoard = () => resolve(success(path));
+      });
+    }
+    return success(path);
+  });
+  await nextTurn();
+  assert.equal(app.status(), "Live (2s)");
+
+  // Pause polling, advance virtual clock well past STALE_POLL_GRACE_MS (6000ms), then resume.
+  const pauseBtn = app.elements.get("btn-pause");
+  pauseBtn.dispatchEvent(new Event("click"));
+  assert.equal(app.status(), "Paused");
+  t.mock.timers.tick(10000);
+  pauseBtn.dispatchEvent(new Event("click"));
+  assert.equal(app.status(), "Live (2s)");
+
+  // Age tick while resume poll is still in flight must NOT flash connection_lost.
+  t.mock.timers.tick(1000);
+  assert.equal(app.status(), "Live (2s)");
+  assert.equal(app.banner(), "");
+
+  releaseResumeBoard();
+  await nextTurn();
+  assert.equal(app.status(), "Live (2s)");
+});
+
+test("report copy button surfaces clipboard errors instead of claiming Copied", async t => {
+  const app = openWorkbench(t, path => success(path));
+  await nextTurn();
+
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    else delete globalThis.navigator;
+  });
+
+  const copyBtn = document.getElementById("report-copy-btn");
+  document.getElementById("report-preview").textContent = "# sample";
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { clipboard: { writeText: () => Promise.reject(new Error("denied")) } },
+  });
+  copyBtn.dispatchEvent(new Event("click"));
+  await nextTurn();
+  assert.equal(copyBtn.textContent, "Copy failed");
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {},
+  });
+  copyBtn.dispatchEvent(new Event("click"));
+  assert.equal(copyBtn.textContent, "Clipboard unavailable");
+});
+
+test("markdown export escapes backticks and strips newlines in finding and model names", t => {
+  const { doc } = makeFakeDocument();
+  globalThis.document = doc;
+  t.after(() => { delete globalThis.document; });
+
+  const tab = createOpsTab();
+  tab.render({
+    snapshot: {
+      config: { source: "file" },
+      backends: [{ id: "local`id", reachability: { state: "ok" } }],
+      models: [{ configured: true, provider: "local`id", backend_model: "m`1|bad\nline", id: "x" }],
+    },
+    display: {
+      config_revision_short: "abc12345",
+      coverage_note: "line1\nline2",
+      finding: { lead: "Finding:", tone: "warn", text: "first line\n## injected heading" },
+      backends: [{ id: "local`id", reachability_text: "OK" }],
+      models: [{ residency: { state: "loaded" }, used_by_text: "agent", stats: [] }],
+    },
+  });
+
+  const md = tab.buildMarkdownReport();
+  assert.ok(!md.includes("\n## injected heading"), "finding newlines must be flattened");
+  assert.match(md, /``m`1\\\|bad line``/);
+  assert.match(md, /- \*\*Coverage:\*\* line1 line2/);
+});
+
+test("clicking a hover-opened helpTerm pins tooltip open instead of toggling it closed", t => {
+  const { doc } = makeFakeDocument();
+  globalThis.document = doc;
+  t.after(() => { delete globalThis.document; });
+
+  const [btn, tip] = helpTerm("Reachability", "reachability");
+  // Simulate a tooltip already opened via hover/interest (not yet pinned by click).
+  tip.matches = (sel) => sel === ":popover-open";
+
+  let prevented = false;
+  const ev = new Event("click", { cancelable: true });
+  const origPrevent = ev.preventDefault.bind(ev);
+  ev.preventDefault = () => { prevented = true; origPrevent(); };
+  btn.dispatchEvent(ev);
+  assert.equal(prevented, true, "first click on hover-opened tooltip must prevent native toggle-close");
+  assert.equal(tip._pinnedByClick, true);
+
+  // Second click allows native toggle-close and clears pinned state.
+  let secondPrevented = false;
+  const ev2 = new Event("click", { cancelable: true });
+  ev2.preventDefault = () => { secondPrevented = true; };
+  btn.dispatchEvent(ev2);
+  assert.equal(secondPrevented, false);
+  assert.equal(tip._pinnedByClick, false);
 });
