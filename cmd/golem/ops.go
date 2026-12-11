@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -91,34 +92,48 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 // golem ops never echoes configuration text. Its text is golem's words.
 func opsLoadError(prefix string, err error) error {
 	if d, ok := config.DiagnosticOf(err); ok {
-		facts := configDiagnosticFacts(d)
+		facts := configDiagnosticFacts(d, err)
 		facts[0] = prefix + ": models.json not loaded: " + facts[0]
-		return newIndexRefusal(facts, "%s", prefix+": models.json not loaded: "+configDiagnosticText(d))
+		return newIndexRefusal(facts, "%s", prefix+": models.json not loaded: "+configDiagnosticText(d, err))
 	}
 	return golemText(prefix + ": models.json not loaded")
 }
 
+// configRemedy is golem's repair for a config failure, "" when it has none:
+// its flag for a refused key reference, and for a file that is not UTF-8
+// (#899) the offset config found, since golem shows no parser text and tools
+// such as jq accept such a file. The offset is a number, never file content.
+func configRemedy(d config.Diagnostic, err error) string {
+	var bad *config.InvalidUTF8Error
+	switch {
+	case d.Code == config.CodeKeyReferenceRefused:
+		return keyRefusalRemedy
+	case d.Code == config.CodeParseError && errors.As(err, &bad):
+		return "not valid UTF-8 at byte offset " + strconv.Itoa(bad.Offset) + "; fix that byte or save the file as UTF-8"
+	}
+	return ""
+}
+
 // configDiagnosticText is a config diagnostic's bounded words for Error():
-// its code, its subject, and golem's remedy for a refused key reference.
-func configDiagnosticText(d config.Diagnostic) string {
+// its code, its subject, and golem's remedy (configRemedy).
+func configDiagnosticText(d config.Diagnostic, err error) string {
 	msg := string(d.Code)
 	if d.Subject != "" { // already control-free and bounded by config
 		msg += " " + d.Subject
 	}
-	if d.Code == config.CodeKeyReferenceRefused {
-		msg += "; " + keyRefusalRemedy
+	if remedy := configRemedy(d, err); remedy != "" {
+		msg += "; " + remedy
 	}
 	return msg
 }
 
 // configDiagnosticFacts is a config diagnostic's one human projection (#917
 // I5): its code and its subject through the console cleaner, then golem's
-// remedy for a refused key reference. config bounds the subject and drops
-// controls, but lets line separators and mark floods through. A discovery
-// refusal names no file: config's only one is a GO_LLM_CONFIG that is set but
-// empty (config.discoverConfigPath), so golem names the variable and the
-// repair.
-func configDiagnosticFacts(d config.Diagnostic) []string {
+// remedy (configRemedy). config bounds the subject and drops controls, but
+// lets line separators and mark floods through. A discovery refusal names no
+// file: config's only one is a GO_LLM_CONFIG that is set but empty
+// (config.discoverConfigPath), so golem names the variable and the repair.
+func configDiagnosticFacts(d config.Diagnostic, err error) []string {
 	if d.Code == config.CodeConfigDiscoveryInvalid {
 		return []string{"GO_LLM_CONFIG is set but empty", "unset it, or set it to a models.json path"}
 	}
@@ -126,8 +141,8 @@ func configDiagnosticFacts(d config.Diagnostic) []string {
 	if d.Subject != "" {
 		fact += " " + cappedField(d.Subject)
 	}
-	if d.Code == config.CodeKeyReferenceRefused {
-		return []string{fact, keyRefusalRemedy}
+	if remedy := configRemedy(d, err); remedy != "" {
+		return []string{fact, remedy}
 	}
 	return []string{fact}
 }

@@ -636,6 +636,41 @@ func TestRenderSandboxLineNewFields(t *testing.T) {
 	}
 }
 
+func TestBwrapApprovalPreviewAndKeyWithDeclaredRoots(t *testing.T) {
+	base := mustNormalizeSandbox(t, SandboxConfig{Runtime: SandboxRuntimeBwrap})
+	withRoots := mustNormalizeSandbox(t, SandboxConfig{
+		Runtime:       SandboxRuntimeBwrap,
+		ReadOnlyRoots: []string{"/usr/local/go", "/home/u/gomod"},
+		Env: []SandboxEnv{
+			{Name: "GOMODCACHE", Value: "/home/u/gomod"},
+			{Name: "GOPROXY", Value: "off"},
+			{Name: "GOTOOLCHAIN", Value: "local"},
+			{Name: "GOFLAGS", Value: "-buildvcs=false"},
+		},
+		TempEnv: []string{"GOCACHE"},
+	})
+	baseApp := approvalForSandbox(base)
+	rootsApp := approvalForSandbox(withRoots)
+	if baseApp.keyComponent == rootsApp.keyComponent {
+		t.Fatalf("declared roots did not change bwrap approval key: %s", rootsApp.keyComponent)
+	}
+	added := mustNormalizeSandbox(t, SandboxConfig{
+		Runtime:       SandboxRuntimeBwrap,
+		ReadOnlyRoots: []string{"/usr/local/go", "/home/u/gomod", "/opt/py"},
+		Env:           withRoots.Env,
+		TempEnv:       withRoots.TempEnv,
+	})
+	if approvalForSandbox(added).keyComponent == rootsApp.keyComponent {
+		t.Fatalf("adding a declared root did not change bwrap approval key")
+	}
+	wantPreview := `runtime="bwrap" network=ip-denied memory_cap=none cpu_limit=none drop_caps=[] temp=private git_metadata=ro(existing)` +
+		` read_only_roots=["/home/u/gomod","/usr/local/go"]` +
+		` env=["GOCACHE=<private temp>/gocache","GOFLAGS=-buildvcs=false","GOMODCACHE=/home/u/gomod","GOPROXY=off","GOTOOLCHAIN=local"]`
+	if rootsApp.preview != wantPreview {
+		t.Fatalf("bwrap preview =\n%s\nwant\n%s", rootsApp.preview, wantPreview)
+	}
+}
+
 func TestSandboxEffectiveEnv(t *testing.T) {
 	if got := (SandboxConfig{}).EffectiveEnv("<private temp>"); len(got) != 0 {
 		t.Fatalf("zero config EffectiveEnv = %q, want none", got)

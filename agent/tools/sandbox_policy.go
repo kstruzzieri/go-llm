@@ -147,9 +147,13 @@ var toolchainRuntimeTemps = []string{"go-llm-seatbelt-", "go-llm-scratch-"}
 // XDG_DATA_HOME) and, when that is relocated, still under the default
 // ~/.local/share, where old sessions and the signing key may remain; and its
 // config store under the user config directory, derived as os.UserConfigDir
-// does but from home and getenv.
+// does but from home and getenv. Off darwin it also excludes an absolute
+// XDG_RUNTIME_DIR (#883): the user's agent sockets (gpg-agent, the keyring,
+// the session bus) live there, and a read-only bind does not stop a connect.
+// Its default place, /run/user, is refused by bwrapBroadToolchainRoot, so an
+// unset variable does not open it.
 func toolchainExclusions(home string, getenv func(string) string) ([]string, error) {
-	out := make([]string, 0, len(toolchainExcludedHome)+5)
+	out := make([]string, 0, len(toolchainExcludedHome)+6)
 	for _, rel := range toolchainExcludedHome {
 		out = append(out, filepath.Join(home, rel))
 	}
@@ -163,8 +167,13 @@ func toolchainExclusions(home string, getenv func(string) string) ([]string, err
 	config := filepath.Join(home, ".config")
 	if runtime.GOOS == "darwin" {
 		config = filepath.Join(home, "Library", "Application Support")
-	} else if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
-		config = dir
+	} else {
+		if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
+			config = dir
+		}
+		if dir := getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(dir) {
+			out = append(out, dir)
+		}
 	}
 	return append(out, filepath.Join(config, "go-llm")), nil
 }
@@ -177,8 +186,29 @@ func overlaps(a, b string) bool {
 	return pathguard.ValidateOutside(a, b) != nil || pathguard.ValidateOutside(b, a) != nil
 }
 
-// admitRoots checks each declared root against the host (#722 D7) before any
-// backend uses it: not a broad root nor covering one; resolvable; not home
+// seatbeltBroadToolchainRoot reports whether p is or covers a macOS broad or
+// data-bearing root that no Seatbelt declared root may name.
+func seatbeltBroadToolchainRoot(p string) bool {
+	return seatbeltBroadRoot(p) || pathCovers(p, "/System/Volumes/Data")
+}
+
+// bwrapBroadToolchainRoot reports whether p is a Linux top-level system/mount
+// root, lies under a virtual kernel/device mount (/proc, /dev, /sys) that
+// Bubblewrap replaces or isolates, or lies under /run/user, the per-user
+// runtime directories that hold agent sockets a read-only bind leaves
+// connectable: no declared root may name or cover any of them.
+func bwrapBroadToolchainRoot(p string) bool {
+	return bwrapBroadRoot(p) || pathCovers("/proc", p) || pathCovers("/dev", p) || pathCovers("/sys", p) || pathCovers("/run/user", p)
+}
+
+// admitRoots checks each declared root against the host (#722 D7) for Seatbelt
+// before the backend uses it.
+func admitRoots(roots []string, home, tempBase string, getenv func(string) string) error {
+	return admitRootsFor(roots, home, tempBase, getenv, seatbeltBroadToolchainRoot)
+}
+
+// admitRootsFor checks each declared root against the host (#722 D7, #883)
+// before a backend uses it: not a broad root under broad; resolvable; not home
 // nor covering it; not the temp base nor covering it, nor one of go-llm's
 // runtime directories under it; not one of the excluded stores
 // (toolchainExclusions), inside one, or covering one; its own canonical
@@ -188,7 +218,7 @@ func overlaps(a, b string) bool {
 // resolve links, while verifying a spelling lists the root's parents: an
 // excluded store is never listed. The exclusions are specific, not a proof
 // that a root holds nothing sensitive.
-func admitRoots(roots []string, home, tempBase string, getenv func(string) string) error {
+func admitRootsFor(roots []string, home, tempBase string, getenv func(string) string, broad func(string) bool) error {
 	if len(roots) == 0 {
 		return nil
 	}
@@ -204,12 +234,15 @@ func admitRoots(roots []string, home, tempBase string, getenv func(string) strin
 		return fmt.Errorf("tools: declared roots: temp base: %w", err)
 	}
 	for _, root := range roots {
-		if seatbeltBroadRoot(root) || pathCovers(root, "/System/Volumes/Data") {
+		if broad(root) {
 			return fmt.Errorf("tools: declared root %q is or covers a broad root", root)
 		}
 		resolved, err := filepath.EvalSymlinks(root)
 		if err != nil {
 			return fmt.Errorf("tools: declared root %q cannot be resolved: %w", root, err)
+		}
+		if broad(resolved) {
+			return fmt.Errorf("tools: declared root %q resolves to a broad root", root)
 		}
 		if pathguard.ValidateOutside(home, root) != nil {
 			return fmt.Errorf("tools: declared root %q is or covers the home directory", root)

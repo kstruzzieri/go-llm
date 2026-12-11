@@ -364,14 +364,14 @@ Under strict approval every consequential action in it needs a fresh approval.
 
 ## Native sandbox and declared toolchain roots
 
-`tools.SandboxConfig` is the permission ceiling for a sandboxed exec runtime. On macOS, `SandboxRuntimeSeatbelt` can also run a toolchain that lives outside the workspace, from folders the host declares (#722). The fields are Seatbelt only; the Bubblewrap and host runtimes refuse them with `ErrSandboxPolicy`, as do the public constructors.
+`tools.SandboxConfig` is the permission ceiling for a sandboxed exec runtime. Both `SandboxRuntimeSeatbelt` (macOS, #722) and `SandboxRuntimeBwrap` (Linux, #883) can run a toolchain that lives outside the workspace from folders the host declares. `ReadOnlyRoots`, `Env` and `TempEnv` work on both Seatbelt and Bubblewrap; `DeveloperDirectory` is macOS Seatbelt only (Bubblewrap refuses it with `ErrSandboxPolicy`). The host runtime refuses all four fields with `ErrSandboxPolicy`, as do the public constructors.
 
-| Field | Meaning |
-|---|---|
-| `ReadOnlyRoots []string` | Canonical folders commands may read and run, never write. |
-| `DeveloperDirectory string` | `""` is off. Otherwise a canonical folder declared like a root; commands also get `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and `PYTHONDONTWRITEBYTECODE=1`, and construction runs the selection-link ownership check. |
-| `Env []SandboxEnv` | Variables from a closed table: `GOMODCACHE` (inside a declared root), `GOPROXY=off`, `GOTOOLCHAIN=local`, `GOFLAGS=-buildvcs=false`. Anything else is refused. |
-| `TempEnv []string` | Variables pointed into each command's private temp; `GOCACHE` becomes `<private temp>/gocache`. |
+| Field | Platforms | Meaning |
+|---|---|---|
+| `ReadOnlyRoots []string` | Seatbelt, Bubblewrap | Canonical folders commands may read and run, never write. Under Bubblewrap a Unix socket inside one stays connectable even with network denied. |
+| `DeveloperDirectory string` | Seatbelt only | `""` is off. Otherwise a canonical folder declared like a root; commands also get `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and `PYTHONDONTWRITEBYTECODE=1`, and construction runs the selection-link ownership check. |
+| `Env []SandboxEnv` | Seatbelt, Bubblewrap | Variables from a closed table: `GOMODCACHE` (inside a declared root), `GOPROXY=off`, `GOTOOLCHAIN=local`, `GOFLAGS=-buildvcs=false`. Anything else is refused. |
+| `TempEnv []string` | Seatbelt, Bubblewrap | Variables pointed into each command's private temp; `GOCACHE` becomes `<private temp>/gocache` (`/tmp/gocache` under Bubblewrap). |
 
 Helpers:
 

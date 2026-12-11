@@ -199,6 +199,14 @@ captured final assistant answer into `golden.final_answer_substring`,
 redacts absolute local paths, obvious secret values, bearer tokens,
 authorization headers, URL credentials, private key blocks, and email
 addresses, and skips conversations that cannot form a replayable trace.
+Capture also takes out the value of a label that one of those patterns
+rewrites before the label's own pattern reads it (`Bearer Bearer
+<token>`, `password: password: <value>`). For private key blocks and
+provider tokens it also uses the shared secret scanner (the
+[shapes Golem documents](../golem.md#interceptors-and-secret-detection)),
+which finds a key block that shares dashes with the one before it and a
+token beside an underscore. The scanner's other rules are not applied:
+capture does not redact payment-card numbers.
 The first capture PR uses `conversation/` as the source of truth;
 feedback-linked sampling comes later because the current `feedback/`
 schema does not store a conversation id.
