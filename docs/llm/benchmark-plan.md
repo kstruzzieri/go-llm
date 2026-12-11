@@ -199,7 +199,9 @@ First implementation slice:
 - Local Ollama-backed `llm-judge` scorer for `AnswerQuality`
 - Dedicated `-judge-model` selection. When omitted, `cmd/llm-bench`
   reads the reference `models.json` `judge` role when available, then
-  falls back to `gemma4:31b`.
+  falls back to `gemma4:31b` when no `models.json` is found or it names no
+  judge. A `models.json` that cannot be loaded, including a `GO_LLM_CONFIG`
+  that names a missing file, stops the run with its error.
 - Optional `-judge-ollama-url` and `-judge-timeout` keep judge placement
   and timeout budget separate from candidate replay.
 - Anti-self-preference guard: a candidate model is skipped rather than

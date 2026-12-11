@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -1369,8 +1370,8 @@ func TestStartupViewHostileNames(t *testing.T) {
 		}
 	})
 	// A provider name with a line break is refused before the view (the
-	// destination check). Invalid UTF-8 cannot survive the config parse: JSON
-	// decoding replaces it with U+FFFD, so the view only ever sees valid text.
+	// destination check). Invalid UTF-8 in models.json is refused at config
+	// parse (#899), while a genuine U+FFFD still loads and reaches the view.
 	t.Run("such provider names never reach the view raw", func(t *testing.T) {
 		raw := func(s string) string { return strings.ReplaceAll(s, `\xff`, "\xff") } // %q writes \xff, which JSON has not got
 		run := func(prov string) (string, error) {
@@ -1383,8 +1384,13 @@ func TestStartupViewHostileNames(t *testing.T) {
 		if stderr, err := run("lo\ncal"); err == nil || !strings.Contains(err.Error(), "must not contain line-breaking or control characters") || strings.Contains(stderr, "── golem") {
 			t.Errorf("a line break in a provider name: run = %v, stderr:\n%s", err, stderr)
 		}
-		if stderr, err := run("lo\xffcal"); err != nil || !utf8.ValidString(stderr) || !strings.Contains(stderr, "agent-model on lo\ufffdcal (local)") {
+		if stderr, err := run("lo\xffcal"); err == nil || strings.Contains(stderr, "── golem") {
 			t.Errorf("invalid UTF-8 in a provider name: run = %v, stderr:\n%q", err, stderr)
+		} else if d, ok := config.DiagnosticOf(err); !ok || d.Code != config.CodeParseError || !strings.Contains(err.Error(), "invalid UTF-8 at byte offset") {
+			t.Errorf("invalid UTF-8 in a provider name: diag = %+v (ok=%v) err = %v", d, ok, err)
+		}
+		if stderr, err := run("lo\ufffdcal"); err != nil || !utf8.ValidString(stderr) || !strings.Contains(stderr, "agent-model on lo\ufffdcal (local)") {
+			t.Errorf("genuine U+FFFD in a provider name: run = %v, stderr:\n%q", err, stderr)
 		}
 	})
 }

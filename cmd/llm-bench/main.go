@@ -1566,18 +1566,26 @@ func pathListInputs(flagName string, paths []string) [][2]string {
 }
 
 // defaultJudgeModelName returns the configured judge model, or the fallback
-// when no config is found. A refused working-directory key reference is
-// returned as an error rather than silently falling back (#776).
+// when no config is found or it names no judge. Any other load failure is
+// returned, never replaced by the fallback, as golem does: a config that
+// cannot be loaded (a refused working-directory key reference, #776; bytes
+// that are not UTF-8, #899; a GO_LLM_CONFIG naming a missing file) must not
+// silently change which model judges.
 func defaultJudgeModelName() (string, error) {
 	cfg, err := config.Default()
-	if err == nil {
+	switch {
+	case err == nil:
 		if m := cfg.RoleConfig("judge"); m != nil && strings.TrimSpace(m.Name) != "" {
 			return strings.TrimSpace(m.Name), nil
 		}
-	} else if d, ok := config.DiagnosticOf(err); ok && d.Code == config.CodeKeyReferenceRefused {
+		return fallbackJudgeModel, nil
+	case errors.Is(err, config.ErrConfigNotFound):
+		return fallbackJudgeModel, nil
+	}
+	if d, ok := config.DiagnosticOf(err); ok && d.Code == config.CodeKeyReferenceRefused {
 		return "", fmt.Errorf("%w; set GO_LLM_CONFIG or pass -judge-model", err)
 	}
-	return fallbackJudgeModel, nil
+	return "", fmt.Errorf("%w; fix models.json or pass -judge-model", err)
 }
 
 func calibrationExitCode(verdict string) int {
