@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/kstruzzieri/go-llm/conversation"
+	"github.com/kstruzzieri/go-llm/internal/secretscan"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 
 	_ "modernc.org/sqlite"
@@ -746,46 +748,340 @@ func defaultRedactor() redactor {
 	}
 }
 
-var (
-	absolutePathPattern  = regexp.MustCompile(`(?i)(?:/(?:Users|home|private|var|tmp|Volumes|opt|etc|usr|workspace|mnt)/[^\s,'"()]+)|(?:[A-Z]:\\[^\s,'"()]+)`)
-	secretPattern        = regexp.MustCompile(`(?i)(["']?[A-Z0-9_./:-]*(?:api[_-]?key|apikey|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|password|passwd|private[_-]?key|authorization)["']?\s*[:=]\s*)(["']?)([^"',\s;&}]+)(["']?)`)
-	authHeaderPattern    = regexp.MustCompile(`(?i)\bAuthorization\s*:\s*[^\s,;&]+(?:\s+[^\s,;&]+)?`)
-	bearerPattern        = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`)
-	tokenValuePattern    = regexp.MustCompile(`(?i)\b(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{16,})\b`)
-	urlCredentialPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^@\s/]+)@`)
-	privateKeyPattern    = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	emailPattern         = regexp.MustCompile(`(?i)\b[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}\b`)
+// The label-then-value patterns, each written as its label and its value. The
+// patterns below join the two; labelPasses matches them apart, so that every
+// label is examined on its own.
+const (
+	authLabel   = `\bAuthorization\s*:\s*`
+	authValue   = `([^\s,;&]+)(?:\s+[^\s,;&]+)?`
+	bearerLabel = `\bBearer\s+`
+	bearerValue = `([A-Za-z0-9._~+/-]+)=*`
+	secretLabel = `["']?[A-Z0-9_./:-]*(?:api[_-]?key|apikey|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|password|passwd|private[_-]?key|authorization)["']?\s*[:=]\s*`
+	secretValue = `(["']?)([^"',\s;&}]+)(["']?)`
 )
 
+// pathTrailing is the punctuation a path match loses from its end (pathBase).
+const pathTrailing = `.,;:`
+
+// PEM private-key block delimiters shared by privateKeyPattern and scannedKeyBlocks.
+const (
+	privateKeyBegin = `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`
+	privateKeyEnd   = `-----END [A-Z0-9 ]*PRIVATE KEY-----`
+)
+
+var (
+	absolutePathPattern    = regexp.MustCompile(`(?i)(?:/(?:Users|home|private|var|tmp|Volumes|opt|etc|usr|workspace|mnt)/[^\s,'"()]+)|(?:[A-Z]:\\[^\s,'"()]+)`)
+	secretPattern          = regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretValue)
+	authHeaderPattern      = regexp.MustCompile(`(?i)` + authLabel + authValue)
+	bearerPattern          = regexp.MustCompile(`(?i)` + bearerLabel + bearerValue)
+	tokenValuePattern      = regexp.MustCompile(`(?i)\b(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{16,})\b`)
+	urlCredentialPattern   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^@\s/]+)@`)
+	privateKeyPattern      = regexp.MustCompile(`(?s)` + privateKeyBegin + `.*?` + privateKeyEnd)
+	privateKeyBeginPattern = regexp.MustCompile(privateKeyBegin)
+	privateKeyEndPattern   = regexp.MustCompile(privateKeyEnd)
+	emailPattern           = regexp.MustCompile(`(?i)\b[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}\b`)
+)
+
+// Redact removes credentials and personal details from s. The patterns run in
+// turn, each on the text the one before it left. What they miss is found on
+// the text as given, before any of them rewrites it, and taken out of their
+// result afterwards: nothing a pattern replaces can come back, and no pattern
+// reads anything but what it always read (#934).
 func (r redactor) Redact(s string) string {
 	if s == "" {
 		return ""
 	}
-	s = privateKeyPattern.ReplaceAllString(s, r.secretPlaceholder)
-	s = absolutePathPattern.ReplaceAllStringFunc(s, func(match string) string {
-		base := pathBase(match)
+	missed := mergeSpans(append(consumedLabelValues(s), scannedKeyBlocks(s)...))
+	t := r.applyPatterns(s)
+	if len(missed) > 0 {
+		t.text = t.without(missed, r.secretPlaceholder)
+	}
+	return r.redactScannedTokens(t.text)
+}
+
+// applyPatterns runs the patterns in turn and keeps track of where each byte
+// of the result came from.
+func (r redactor) applyPatterns(s string) traced {
+	secret := []piece{{lit: r.secretPlaceholder}}
+	whole := func(string, []int) []piece { return secret }
+	t := traced{text: s}
+	t = t.replace(privateKeyPattern, whole)
+	t = t.replace(absolutePathPattern, func(text string, m []int) []piece {
+		base := pathBase(text[m[0]:m[1]])
 		if base == "" {
-			return r.pathPlaceholder
+			return []piece{{lit: r.pathPlaceholder}}
 		}
-		return r.pathPlaceholder + "/" + base
+		end := m[0] + len(strings.TrimRight(text[m[0]:m[1]], pathTrailing))
+		return []piece{{lit: r.pathPlaceholder + "/"}, {from: end - len(base), to: end}}
 	})
-	s = urlCredentialPattern.ReplaceAllString(s, "${1}"+r.secretPlaceholder+"@")
-	s = authHeaderPattern.ReplaceAllString(s, "Authorization: "+r.secretPlaceholder)
-	s = bearerPattern.ReplaceAllString(s, "Bearer "+r.secretPlaceholder)
-	s = secretPattern.ReplaceAllStringFunc(s, func(match string) string {
-		parts := secretPattern.FindStringSubmatch(match)
-		if len(parts) != 5 {
-			return r.secretPlaceholder
+	t = t.replace(urlCredentialPattern, func(_ string, m []int) []piece {
+		return []piece{{from: m[2], to: m[3]}, {lit: r.secretPlaceholder + "@"}}
+	})
+	t = t.replace(authHeaderPattern, func(string, []int) []piece {
+		return []piece{{lit: "Authorization: " + r.secretPlaceholder}}
+	})
+	t = t.replace(bearerPattern, func(string, []int) []piece {
+		return []piece{{lit: "Bearer " + r.secretPlaceholder}}
+	})
+	t = t.replace(secretPattern, func(_ string, m []int) []piece {
+		// The label and the quotes around the value stay.
+		return []piece{{from: m[2], to: m[3]}, {from: m[4], to: m[5]}, {lit: r.secretPlaceholder}, {from: m[8], to: m[9]}}
+	})
+	t = t.replace(tokenValuePattern, whole)
+	return t.replace(emailPattern, func(string, []int) []piece {
+		return []piece{{lit: r.emailPlaceholder}}
+	})
+}
+
+// traced is text under redaction with the source of each byte: origin[i] is
+// the offset of text[i] in the text Redact was given, or -1 for a byte a
+// replacement wrote. A nil origin means nothing has been replaced yet.
+type traced struct {
+	text   string
+	origin []int
+}
+
+// piece is one part of what replaces a match: text to write or, when lit is
+// empty, the bytes [from, to) of the text to keep.
+type piece struct {
+	lit      string
+	from, to int
+}
+
+// replace rewrites every match of re as the pieces with returns for it, given
+// the text and the match's submatch offsets. It matches what
+// regexp.ReplaceAllString would.
+func (t traced) replace(re *regexp.Regexp, with func(text string, m []int) []piece) traced {
+	matches := re.FindAllStringSubmatchIndex(t.text, -1)
+	if len(matches) == 0 {
+		return t
+	}
+	if t.origin == nil {
+		t.origin = make([]int, len(t.text))
+		for i := range t.origin {
+			t.origin[i] = i
 		}
-		return parts[1] + parts[2] + r.secretPlaceholder + parts[4]
-	})
-	s = tokenValuePattern.ReplaceAllString(s, r.secretPlaceholder)
-	s = emailPattern.ReplaceAllString(s, r.emailPlaceholder)
-	return s
+	}
+	var text strings.Builder
+	origin := make([]int, 0, len(t.origin))
+	done := 0
+	keep := func(from, to int) {
+		text.WriteString(t.text[from:to])
+		origin = append(origin, t.origin[from:to]...)
+	}
+	for _, m := range matches {
+		keep(done, m[0])
+		for _, p := range with(t.text, m) {
+			if p.lit == "" {
+				keep(p.from, p.to)
+				continue
+			}
+			text.WriteString(p.lit)
+			for range len(p.lit) {
+				origin = append(origin, -1)
+			}
+		}
+		done = m[1]
+	}
+	keep(done, len(t.text))
+	return traced{text.String(), origin}
+}
+
+// without returns the text with every byte that came from one of spans, and
+// that no pattern replaced, written over by with: once for each run of such
+// bytes. The spans are offsets in the original text, in order, not
+// overlapping.
+func (t traced) without(spans [][2]int, with string) string {
+	if t.origin == nil {
+		return replaceSpans(t.text, spans, with)
+	}
+	var b strings.Builder
+	next, covered := 0, false
+	for i, from := range t.origin {
+		for from >= 0 && next < len(spans) && spans[next][1] <= from {
+			next++
+		}
+		if from >= 0 && next < len(spans) && spans[next][0] <= from {
+			if !covered {
+				b.WriteString(with)
+			}
+			covered = true
+			continue
+		}
+		covered = false
+		b.WriteByte(t.text[i])
+	}
+	return b.String()
+}
+
+// The shared secret scanner is used for the two shapes the patterns cannot
+// express: key blocks and provider tokens. Its other rules (Bearer tokens,
+// assignments, payment cards) are not applied.
+
+// scannedKeyBlocks lists the private-key blocks the scanner reports in s.
+// privateKeyPattern misses a block whose BEGIN line shares dashes with the END
+// line before it, because its match takes those dashes (#934).
+func scannedKeyBlocks(s string) [][2]int {
+	var spans [][2]int
+	for _, f := range secretscan.Scan(s) {
+		if f.Kind != secretscan.PrivateKey {
+			continue
+		}
+		// A finding that overlaps another kind spans both. Keep to the
+		// blocks: the rest is for the patterns.
+		block := s[f.Start:f.End]
+		from, to := 0, len(block)
+		if m := privateKeyBeginPattern.FindStringIndex(block); m != nil {
+			from = m[0]
+		}
+		if ends := privateKeyEndPattern.FindAllStringIndex(block, -1); len(ends) > 0 {
+			to = ends[len(ends)-1][1]
+		}
+		if from >= to {
+			from, to = 0, len(block)
+		}
+		spans = append(spans, [2]int{f.Start + from, f.Start + to})
+	}
+	return spans
+}
+
+// redactScannedTokens replaces the provider tokens the scanner reports in what
+// the patterns left. tokenValuePattern asks for a word boundary on both sides
+// and an underscore is a word character, so it misses a token behind its own
+// prefix ("npm_npm_<token>") or between underscores (#934). It reads the
+// redacted text, not the text as given: replacing a key block can uncover a
+// token that the block's last dash had kept the scanner from reading.
+func (r redactor) redactScannedTokens(s string) string {
+	var spans [][2]int
+	for _, f := range secretscan.Scan(s) {
+		switch f.Kind {
+		case secretscan.OpenAIToken, secretscan.GitHubToken, secretscan.GitLabToken, secretscan.SlackToken, secretscan.NPMToken:
+			spans = append(spans, [2]int{f.Start, f.End})
+		}
+	}
+	if len(spans) == 0 {
+		return s
+	}
+	return replaceSpans(s, spans, r.secretPlaceholder)
+}
+
+// mergeSpans sorts spans by start and joins those that overlap.
+func mergeSpans(spans [][2]int) [][2]int {
+	slices.SortFunc(spans, func(a, b [2]int) int { return a[0] - b[0] })
+	merged := spans[:0]
+	for _, span := range spans {
+		if n := len(merged); n > 0 && span[0] < merged[n-1][1] {
+			merged[n-1][1] = max(merged[n-1][1], span[1])
+		} else {
+			merged = append(merged, span)
+		}
+	}
+	return merged
+}
+
+// replaceSpans writes with in place of each span of s. The spans are in
+// source order and do not overlap.
+func replaceSpans(s string, spans [][2]int, with string) string {
+	var b strings.Builder
+	done := 0
+	for _, span := range spans {
+		b.WriteString(s[done:span[0]])
+		b.WriteString(with)
+		done = span[1]
+	}
+	b.WriteString(s[done:])
+	return b.String()
+}
+
+// labelPass is one label-then-value pattern, split in two. value is anchored
+// where a label ends. Its group run is the value's first run, within which a
+// later label of the same pass has no value of its own, and its group replace
+// is the part the pattern replaces.
+type labelPass struct {
+	label, value *regexp.Regexp
+	run, replace int
+}
+
+// labelPasses lists the label patterns.
+var labelPasses = []labelPass{
+	{regexp.MustCompile(`(?i)` + authLabel), regexp.MustCompile(`^` + authValue), 1, 0},
+	{regexp.MustCompile(`(?i)` + bearerLabel), regexp.MustCompile(`^` + bearerValue), 1, 0},
+	{regexp.MustCompile(`(?i)` + secretLabel), regexp.MustCompile(`^` + secretValue), 2, 2},
+}
+
+// labelUse is one label of a pass that has a value after it.
+type labelUse struct {
+	start, end int // the label
+	valueEnd   int // where the value, which starts at end, stops
+	runEnd     int // where the value's first run stops
+	from, to   int // the part of the value the pattern replaces
+}
+
+// uses lists every label of the pass in s that has a value, in source order.
+// Each value is read once: a label that ends inside the first run of the value
+// before it has the rest of that value as its own, so no long run of labels
+// is measured once per label.
+func (p labelPass) uses(s string) []labelUse {
+	var uses []labelUse
+	for _, at := range p.label.FindAllStringIndex(s, -1) {
+		u := labelUse{start: at[0], end: at[1], from: at[1]}
+		if n := len(uses); n > 0 && u.end < uses[n-1].runEnd {
+			u.valueEnd, u.runEnd, u.to = uses[n-1].valueEnd, uses[n-1].runEnd, uses[n-1].to
+		} else if m := p.value.FindStringSubmatchIndex(s[u.end:]); m != nil {
+			u.valueEnd, u.runEnd = u.end+m[1], u.end+m[2*p.run+1]
+			u.from, u.to = u.end+m[2*p.replace], u.end+m[2*p.replace+1]
+		} else {
+			continue
+		}
+		uses = append(uses, u)
+	}
+	return uses
+}
+
+// consumedLabelValues lists the value of every label in s whose text overlaps
+// what a pattern rewrites: another label's value, or the punctuation a path
+// match drops from its end. Each pattern replaces what it matches, so such a
+// label can be gone before its own pattern reads it, and its value stays: in
+// "Bearer Bearer <token>" the first label takes the second as its value
+// (#934). A value listed here that its pattern did replace costs nothing:
+// Redact takes out only what is still there.
+func consumedLabelValues(s string) [][2]int {
+	var uses [][]labelUse
+	var rewritten [][2]int
+	for _, pass := range labelPasses {
+		uses = append(uses, pass.uses(s))
+		for _, u := range uses[len(uses)-1] {
+			rewritten = append(rewritten, [2]int{u.end, u.valueEnd})
+		}
+	}
+	if len(rewritten) == 0 {
+		return nil
+	}
+	for _, at := range absolutePathPattern.FindAllStringIndex(s, -1) {
+		if kept := at[0] + len(strings.TrimRight(s[at[0]:at[1]], pathTrailing)); kept < at[1] {
+			rewritten = append(rewritten, [2]int{kept, at[1]})
+		}
+	}
+	slices.SortFunc(rewritten, func(a, b [2]int) int { return a[0] - b[0] })
+	var values [][2]int
+	for _, pass := range uses {
+		next, reach := 0, 0
+		for _, u := range pass {
+			// Every span that starts before this label ends. The label's own
+			// value starts where it ends, so it is never one of them.
+			for ; next < len(rewritten) && rewritten[next][0] < u.end; next++ {
+				reach = max(reach, rewritten[next][1])
+			}
+			if u.start < reach {
+				values = append(values, [2]int{u.from, u.to})
+			}
+		}
+	}
+	return values
 }
 
 func pathBase(path string) string {
-	path = strings.TrimRight(path, `.,;:`)
+	path = strings.TrimRight(path, pathTrailing)
 	idx := strings.LastIndexAny(path, `/\`)
 	if idx < 0 || idx == len(path)-1 {
 		return ""

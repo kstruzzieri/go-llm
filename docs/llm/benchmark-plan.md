@@ -148,7 +148,10 @@ First implementation slice:
   so simple one-user-turn traces can replay against the current harness.
 - Capture redacts absolute local paths, obvious secret assignments,
   bearer tokens, authorization headers, URL credentials, private key
-  blocks, and email addresses before files are written.
+  blocks, and email addresses before files are written. It also takes out
+  the value of a label that one of those patterns rewrites first, and
+  uses the shared secret scanner for private key blocks and provider
+  tokens.
 - Conversations without a system prompt, user turn, final assistant
   answer, or parseable tool-call JSON are skipped with a warning.
 - Tool-call names and tool-result turns are captured, and `llm-bench`
