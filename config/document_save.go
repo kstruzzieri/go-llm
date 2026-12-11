@@ -314,10 +314,10 @@ func mergeNode(raw, auth json.RawMessage, n *schemaNode) (json.RawMessage, error
 
 // checkAuthoredUTF8 refuses an authored configuration holding a string that
 // is not valid UTF-8: json.Marshal would save U+FFFD in its place, and a
-// rewritten name could collapse onto an existing entry. Loaded files decode
-// to valid UTF-8 and the setters and NewDocument refuse such strings up
-// front, so this fires only if a future path bypasses them. The error never
-// names the field or value.
+// rewritten name could collapse onto an existing entry. Loaded files are
+// checked for valid UTF-8 before decoding and the setters and NewDocument
+// refuse such strings up front, so this fires only if a future path bypasses
+// them. The error never names the field or value.
 func checkAuthoredUTF8(a *Config) error {
 	if a == nil {
 		return nil
@@ -356,11 +356,15 @@ func checkAuthoredUTF8(a *Config) error {
 // calls are byte-identical. Known schema fields mirror the authored struct
 // (cleared = deleted); unknown fields survive at top, entry, and nested
 // levels; ${ENV} api_key literals never expand. rawBytes may be []byte("{}")
-// for from-scratch documents. An authored string that is not valid UTF-8
-// fails closed (checkAuthoredUTF8) instead of being saved rewritten.
+// for from-scratch documents. An authored string or rawBytes payload that is
+// not valid UTF-8 fails closed instead of being saved rewritten or invalid.
 func renderCanonical(rawBytes []byte, authored *Config) ([]byte, error) {
 	if err := checkAuthoredUTF8(authored); err != nil {
 		return nil, err
+	}
+	if !utf8.Valid(rawBytes) {
+		return nil, diagWrap(CodeRenderError, SubjectNone, "",
+			errors.New("config: render: raw configuration contains invalid UTF-8"))
 	}
 	authBytes, err := json.Marshal(authored)
 	if err != nil {
