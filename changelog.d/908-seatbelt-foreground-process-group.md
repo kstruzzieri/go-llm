@@ -1,3 +1,0 @@
-### Changed — Seatbelt ends a command's leftover processes when it exits (#908)
-
-On macOS with `-sandbox seatbelt`, when a foreground command, a scratch run or post-write verification exits, Golem now sends `SIGKILL` to that command's process group before it reports the result, as it already does when a background job ends. A helper or server that a command leaves running in its group stops when the command ends; use `start_command` for long-running programs. A leftover in the group that held the command's output no longer delays the result by two seconds or turns it into `command failed to run`. A process that has left the command's process group, as daemonizing tools do, keeps running and can still cause that delay.

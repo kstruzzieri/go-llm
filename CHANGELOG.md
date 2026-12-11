@@ -6,6 +6,556 @@ All notable changes to `go-llm` are documented here. Downstream consumers
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-11
+
+### Added — Golem Workbench Runs and Profiles & Recipes tabs (#937)
+
+- Added additive `StartedAt` timestamps to `agent` observer events (`StepEvent`, `ToolResultEvent`, `PressureEvent`, `ContextAssemblyEvent`) and `started_at` (`omitempty`) on `internal/agenttrace` SchemaVersion 2 child spans so parallel tool calls record actual Phase 2 launch overlap while preserving byte-identical output for legacy zero-value callers.
+- Extracted `internal/golemmeta` as the shared single source of truth for Golem's reserved slash-command list and default commands directory path.
+- Added `internal/runview` and query-free `GET /api/v1/runs` for Tab 2 (**Runs**): rooted regular-file tail reader for `telemetry.jsonl` (4 MiB tail, 64 KiB/line recovery, 50 runs, 500 spans/run preserving terminal `run` spans), hardened `sqlitedsn.Snapshot` verification ledger for current-workspace Mutation Receipts (last 100 rows, Ed25519 public verifier, stat-fingerprinted caching, all 5 explicit verification states, zero `Path`/`goal`/`prior_content` leakage), offline Ops cold-load correlation (`+opsInterval` right-edge window, Ollama normalization, `TimingUncertain` suppression), and redacted Markdown export.
+- Added `internal/configproj` and query-free `GET /api/v1/config` for Tab 3 (**Profiles & Recipes**): pure config-only `configview.Build` paired with offline Ops route-health overlays, 3-state redacted credential projection (`none` / `${ENV_VAR}` presence / `literal_redacted`), synthetic presence-only `LookupEnv` for inactive profiles (64-profile cap, `CodeStoreUnsafe` resilience preserving Curated profiles), rooted metadata-only Slash Recipes scanning (128 cap, withholding `goal`/`context`/`default`), bounded `/consult` status (withholding executable paths and SHA-256 digests), and redacted Markdown export.
+- Added generation-fenced atomic `models.json` live reload in `cmd/golem/workbench.go` (independent 2 s poll, collector preservation on unchanged backend specs, superseded tick cancellation on backend spec changes, last-good retention with bounded `config_notice` clearing on revert-to-R1, and configless transitions).
+- Upgraded the zero-build ES-module Workbench shell (`internal/workbenchhttp/assets/`) with 3-tab `/api/v1/meta`, deep-link preservation before `/api/v1/meta`, active-tab mounting, per-endpoint `AbortController` isolation, tab-scoped keyboard shortcuts (`1`/`2`/`3`, Ops-only `j`/`k`/`/`/`w`), composite-key cross-tab hash navigation, `tabs/runs.js` (synchronized Span Waterfall and Context Pressure / Prompt Cache SVGs + independent Workspace Mutation Receipts panel), and `tabs/profiles.js` (interactive Route & Fallback Flow SVG + strictly in-memory browser-only What-if outage simulator).
+- Refactored `cmd/golem/ops_ast_test.go` into strict per-package read-only AST scopes (`ops`, `workbenchhttp`, `workbench_main`, `runview`, `configproj`, `shared_meta`) with universal `*os.Root` write bans, single-site `sql.Open` snapshot pinning, SQL write/tx bans, `config.Document` mutator bans, `signing` creation/signing bans, and `consult`/`profiles` read-only closures.
+
+### Security — The secret scanner no longer steps over a credential that begins inside an earlier candidate (#934)
+
+go-llm's secret scanner finds credentials in text so that Golem, the agent interceptors, the RAG indexer and the MCP tools can redact or block them. Three of its searches moved their position to the end of the text they had just measured, so a second credential whose start lay inside that text was never examined, and it was neither reported nor redacted:
+
+- **Bearer tokens.** In `Bearer Bearer <token>`, and in `Bearer x.Bearer <token>` with `.`, `/`, `~` or `+` before the second label, the token went unreported. In `Bearer <token>/Bearer <token>` the first token was redacted and the second was left in place.
+- **GitHub and npm tokens.** `ghp_ghp_<token>` and `npm_npm_<token>` went unreported.
+- **Private keys.** A second PEM block of the same key type whose `BEGIN` line shared one or more dashes with the first block's `END` line went unreported, so its key body stayed in the text.
+
+A credential that begins inside an earlier candidate is now found. An ordinary `Authorization: Bearer <token>` header, a single provider token and PEM blocks on their own lines were always found, and still are.
+
+#### What changes for callers
+
+- Text holding one of the shapes above is now reported: an agent run with the `Secrets` interceptor enabled blocks it where it used to pass, the RAG indexer skips or redacts the file according to its policy, and redacted output no longer shows the second credential.
+- A newly found span can overlap a finding that was already reported. The two merge as overlapping findings always have, and the merged finding takes the higher-priority kind. For example, in `ghp_ghp_<card number>`, or in `Bearer Bearer <letters>.<card number>`, the card number used to be reported as a payment card and is now part of a GitHub-token or Bearer-token finding, replaced by `[REDACTED_SECRET]` instead of `[REDACTED_PAYMENT_CARD]`. A card number on its own after `Bearer Bearer ` is still a payment card.
+- Because the kind can change, so can the policy that applies. The `Secrets` interceptor still blocks such text but names the new kind in its rule. A RAG indexer set to redact only payment cards now skips a file like the examples above, since it holds a token kind left at Skip; one set to redact only that token kind now redacts and indexes it.
+- These searches still take time in proportion to the length of the text, including on text built to repeat the shapes above.
+
+### Security — llm-bench capture no longer leaves a credential behind a label an earlier pattern rewrote (#934)
+
+`llm-bench` capture exports conversations as trace files and redacts them first. Its redaction applied a list of patterns in turn. Each pattern replaced what it matched, so a label lying in that text was gone before its own pattern ran, and the value behind it stayed in the exported file:
+
+- **A label twice.** `Bearer Bearer <token>`, `password: password: <value>` and `Authorization: Authorization: Basic <credentials>` kept the last word, whatever its length.
+- **A label inside another label's value.** `Bearer x.Bearer <token>`, `Authorization: x password: <value>`, `Bearer password: <value>` and `token="password: <value>"` kept the value.
+- **A label that ends a path.** `/home/me/token: <value>` kept the value, because the path match dropped the colon.
+
+Two more shapes were missed for a related reason, a match that took part of the next credential or could not start beside an underscore:
+
+- **Private keys.** A second PEM block whose `BEGIN` line shared dashes with the first block's `END` line kept its key body.
+- **Provider tokens.** `npm_npm_<token>` and a token between underscores, such as `x_npm_<token>_y`, were not redacted.
+
+Capture still applies the same patterns in the same order. It now also finds these on the text as it was given, before any pattern rewrites it, and takes them out of the result: the value of every label that lies in another label's value or ends a path, and the key blocks that go-llm's shared secret scanner reports. Last, it replaces the provider tokens the scanner reports in the redacted text. Traces captured earlier are not rewritten; capture them again to apply this.
+
+#### What changes in captured traces
+
+- Everything the patterns replaced before is replaced exactly as before. The new steps only take more out, so nothing that was redacted becomes visible.
+- The value after a label that lies in another label's value is replaced even when it is an ordinary word: `token: password: is required` is now `token: [REDACTED_SECRET] [REDACTED_SECRET] required`.
+- Where the scanner reports a provider token inside a quoted value that it also reports as a secret, the whole value is replaced.
+- The scanner's other rules are not applied, so capture still does not redact payment-card numbers.
+
+### Security — Scratch-mode errors no longer show the model a file name it was not already shown (#926)
+
+In scratch mode, Golem takes a private snapshot of the workspace, runs the command in a private copy of that snapshot with its own temporary folder, compares the copy with the snapshot afterwards, and then deletes the copy and the snapshot. The workspace itself is never deleted. If taking the snapshot, comparing, reading a new file, or deleting failed, the error could name the file it failed on, and that error did not pass through the credential screen that withholds credential paths and values from command output. A command could put a credential-shaped name, or a credential value read from the workspace, in front of the model, for example by leaving an unreadable folder in the copy or a file that cannot be deleted in its temporary folder, which `scratch_changes` never lists. An unreadable file already in the workspace could likewise be named when the next scratch command failed to start. These errors now keep only fixed text: a size limit that was reached, a note that a tree changed during the snapshot or comparison, a timeout, or the operation that failed and the system's error, for example `cleanup-error: tools: remove scratch root \"/private/tmp/go-llm-scratch-exec-123\": removeat: operation not permitted`. A new file that could not be read is still listed by name in its own row, but the reason beside it no longer repeats the name. A file that cannot be deleted is now reported by the deletion that failed, not by a later, misleading `not a directory`, and a folder that cannot be emptied is reported by why it could not be opened, not by `directory not empty`. The list of changed workspace files in `scratch_changes` is otherwise unchanged. The macOS sandbox temp cleanup note from #920 uses the same rendering.
+
+### Added — Seatbelt commands load their program's linked libraries (#923)
+
+A command run under `-sandbox seatbelt` can now load the libraries its approved program links, so a Homebrew program such as `bash` or `jq` runs without a declared root. Before the command starts, Golem reads which libraries the program names and lets the command read each of those files, one at a time, and see (metadata only, not contents) each symlink on the way to them, and nothing else new. It never grants a folder, never lets a library run as a program, and never grants a file in, or reached through, a place the model or a command could have written (the workspace, a scratch run's source, `/private/tmp`) or one of the excluded credential and go-llm stores. A granted file must be a single-named macOS library for this machine's CPU, so a key or token file named as a library gets nothing. The work is bounded; over a bound the command gets no library grant and runs as before. If a granted library, or a link or folder on the way to it, changes before the command starts, the command is refused with a fixed message that names no path.
+
+The `permissions:` line now reads `... reviewed system reads, the approved program's linked libraries, allowed workspace and private temp` (with `declared read-only roots` before the new phrase when roots are declared).
+
+When a Seatbelt command's error output carries the marker dyld prints for a library load the sandbox blocked, the result gets a fixed note, and Golem suggests restarting with `-sandbox-read-root DIR` for a toolchain folder you have checked and trust. The note names no path, and a command can print the marker itself. Library hosts can match the note as `tools.SeatbeltLoadBlockedNote`.
+
+Libraries a program loads at run time (`dlopen`, Python extension modules, Node add-ons) and the data and standard-library files a toolchain reads still need a declared root. Homebrew's `git` and `python3` still failed when re-measured without declared roots. A process outside the sandbox running as you can still swap a granted library after the last check, and a library host whose agent can write outside the workspace in the same session must treat programs written there as the model's; see "Linked libraries under Seatbelt" in `docs/golem.md`.
+
+### Security — A failed macOS sandbox temp cleanup no longer shows the model a file name the command chose (#920)
+
+On macOS, each sandboxed command gets a private temporary folder that Golem deletes when the command ends. If that deletion failed, the note Golem added to the command's result could name a file inside the folder that could not be removed. The command chooses those names, and the note did not pass through the credential screen that withholds credential paths and values from command output, so a command could put a credential-shaped name, or a credential value read from the workspace, in front of the model by creating such a file and making it impossible to delete. The note now names only the temporary folder Golem created, the operation that failed and the system's error when there is one, for example `tools: seatbelt temp /private/tmp/go-llm-seatbelt-123 not removed: unlinkat: permission denied`, on `run_command`, `start_command`, `command_status`, `stop_command`, verifier results and `/jobs` alike. What could not be removed stays in the folder, as before.
+
+### Fixed — Golem's turn and subcommand failure lines show only golem's words and a safe cause (#917)
+
+A failure Golem reports while you work, or from the subcommands below, now says what failed in Golem's own words and adds a cause only when it is safe to print: `interrupted` for a step you stopped, a bounded description of a model server's answer such as `HTTP 500`, or the system's error words such as `permission denied`. The line no longer repeats text that a model server, a model, a subprocess, a database or a file chose, even escaped. Where Golem knows a repair, such as a flag to pass or a command to run, the line keeps it. A model selector, session id, job handle, editor name or flag value that Golem repeats from your input or configuration is cut to 100 characters, so the repair after it still prints whole.
+
+- **REPL turns and slash commands.** The turn's `error:` and `checkpoint:` lines and its warnings (for example `warning: the session could not be saved`), and the failure lines of `/clear`, `/new`, `/sessions`, `/search-sessions`, `/resume`, `/edit`, `/think`, `/remember`, `/forget`, `/memories`, `/records`, `/undo`, `/checkpoints`, `/compact`, `/model set`, `/jobs stop`, `/allow-write`, `/allow-exec`, `/recipes reload`, `/git-context refresh` and `/trust`. A recipe invoked with inputs it cannot take prints `recipe: the recipe's inputs did not match; run /recipes to see them` and its usage. A grounding check that could not finish says so, and a malformed verifier reply reads `the verifier's reply was malformed`. A tool-check problem for a recommended model names its provider, not the model name from the server's list. When a candidate model's context window is missing or too small and no other model can take the request, the line says to check `context_window` in models.json; when a candidate is paused after repeated failures and no other model can take it, it says to try again shortly.
+- **A failed tool's line** shows `< error` and no tool text. The model still reads the tool's whole result.
+- **Subcommands.** `golem index`, `golem source add|rm|reindex|list`, `golem audit` and `golem models check` print Golem's sentence and a safe cause. `golem mcp inspect` and `golem mcp approve` are not covered yet. `golem models check` names how many distinct models a refused batch held and the most one check takes, and `golem audit` names the position of a refused `-agentflow-env` entry. A partial `golem index` run prints `golem index: N indexing errors` instead of one line per failed file. `golem source list` shows `last error: the last index attempt failed; run golem source reindex <id>`. A writer lock held by another process reads `workspace index writer lease already held`, and an incomplete cleanup of an old index is a fixed warning.
+- **Golem's last error line.** When a run stops on an error Golem itself raised, the line uses Golem's words. A `-p`, `-plan`, `-goal` or `-agentflow-resume` run whose tool-capability check fails at startup ends its repair with `then run again` instead of `then restart golem`, and a data or configuration folder problem ends with `then run golem again` wherever it prints.
+
+#### Compatibility
+
+Only human text changes. The `golem.result.v1` record, `run.failed` events in `-output-format stream-json`, every `-json` output (including `golem source list -json`'s `last_error`), exit codes, headless stdout and everything the model reads (tool results, retrieval failure text) keep their bytes. Withheld detail stays where it was kept before: in those records and in `-trace` for runs it records. Scripts that parsed failure text on stderr should read the result records.
+
+### Fixed — Golem's startup, MCP and last error lines show only golem's words and a safe cause (#917)
+
+Golem's last error line, its startup failures and its MCP refusal lines used to print the text of whatever error they were handed, which could carry a password from a `base_url`, command output from `xcode-select`, a tool name or other text a repository, a server or a model chose. They now print only golem's own sentence, the facts golem matched (the input that failed, the file or flag, an operating-system reason in plain words) and, at most, a safe cause. Flag and validation refusals keep their words.
+
+#### Golem
+
+- Startup failures name their input: the `models.json` path, `-root`, the `-sandbox` flags, the signing key, the checkpoint store and the scratch directory, with errno words such as `no such file or directory`. A `models.json` that is read but does not parse or validate prints the file with its diagnostic code and subject, as `golem ops` does (`models.json "<path>": model_invalid m`), not the rule's text (`config: model "m": type is required` before). A `GO_LLM_CONFIG` that is set but empty reads `GO_LLM_CONFIG is set but empty; unset it, or set it to a models.json path`. A `base_url` password in `models.json` is no longer printed: the line names the provider and says its `base_url` must not carry a user name or password, then `fix its base_url in models.json`. `xcode-select` output is no longer printed.
+- MCP refusal lines render from approved fields: the `-p` warning, the fatal startup refusal and `golem mcp inspect` and `golem mcp approve`. A changed catalog is reported as counts, with no tool names, and each refusal ends with golem's repair. `golem mcp inspect` and `approve` name their own operation (`MCP server fs could not be inspected: ...`, `inspection of MCP server fs was canceled`), not startup's.
+- `-goal`: Ctrl-C after the plan was locked now says the plan was locked, and Ctrl-C while AgentFlow was locking it says golem cannot tell whether it was locked; both point to `golem -agentflow-status` from the workspace or with the same `-root`, reusing any `-agentflow-src` and `-agentflow-env` options. Both used to say "before a plan was locked", which the error's text still says. An `agentflow init` failure after approval names its exit: `agentflow init exited 2 after approval; no plan was locked`. A refused parallel promotion names its reason and says the worker worktrees were preserved. `consultants.json` failures read `consultants.json entry N: <rule>` followed by `fix consultants.json, or remove it to turn /consult off`; a file named by `-consultants-config` is quoted after the name, and its repair is to fix it or pass a valid version-1 file with an empty consultants list.
+- A failure golem cannot name reads `golem: golem stopped`. Where the underlying error is kept depends on the mode and the failure: a one-shot run's `-output-format json` record (`golem.result.v1`) carries it when the run writes one, and `-trace` when it records the run. A protected one-shot run's `-output-format json` record holds a safe message instead of the underlying error. Before the run starts, only `destination_denied`, `provider_unavailable`, `project_context_untrusted` and `mcp_untrusted` write a record; other early failures write none (docs/golem.md, Machine-readable output).
+
+#### Library
+
+- `mcpclient`: new `ApprovalInputError` and `(*AdmissionError).ConfigRule()`. `consult`: new `ConfigError`. `Error()` text is unchanged for all three.
+
+#### Compatibility
+
+- Exit codes, `-json`, `golem.result.v1`, stream-json and model-facing text are unchanged. Only human lines on stderr and stdout change words: the which-input startup rows, the MCP refusal lines, the `-goal` terminal lines and the `models.json` password, as above.
+
+### Fixed — Golem's AgentFlow failure lines show only golem's words and a safe cause (#917)
+
+When an AgentFlow task, resume, status check or planning run fails, Golem now says what failed in its own words and adds a cause only when it is safe to print: an AgentFlow version, an AgentFlow command or flag that is missing (by Golem's own name for it), an AgentFlow command that exited and its exit code, `interrupted`, or the system's error words such as `permission denied`. These lines no longer repeat text that AgentFlow, a model, a validation gate or a file in `.agent/` chose, even escaped. Where Golem knows a repair, the line keeps it.
+
+- **Task and resume failures.** `agentflow task failed:` and `agentflow resume failed:` name the step's cause, then what Golem knows about closing the attempt: `the attempt was recorded as blocked`, or `golem could not confirm the attempt was recorded as blocked` when the block itself failed, since AgentFlow may still have recorded it. A run stopped at a cap reads `the agent run stopped: <reason>`, a gate whose command failed reads `agentflow run exited <code>`, and an edit AgentFlow did not record reads `golem could not confirm an edit the model made was recorded, so the run stopped`. A failed parallel run names its own problem, such as a ledger collision or a promoted change Golem could not roll back; a failed cleanup of the parallel workspace lock follows the main cause instead of replacing it, and a failed cleanup of the parallel worktrees, which can follow a run whose proof verified, prints one warning line instead of git's output: `warning: some parallel worktrees were not cleaned up`, or, when every worktree was removed and only their temporary folder stayed, `warning: the parallel worktrees were removed, but golem could not remove their temporary folder` and the system's error words. A step denied a harness file write prints `golem: the harness check needs interactive approval for this write` instead of the reason, which names a path a repository file chose, and `-p` prints the same line. A run you interrupt reads `interrupted`, even when AgentFlow was stopped mid-command, unless Golem already holds a more specific cause: a run stopped at a cap or an edit AgentFlow did not record keeps its line, and an AgentFlow command error that carries the command's own exit code (`agentflow <command> exited <code>`) keeps its exit code. A timeout is not an interrupt. On Windows, an AgentFlow command an interrupt stopped reads its exit code (`exited 1`).
+- **Repairs no longer print AgentFlow's values.** Step ids, attempt ids, receipt ids, gate labels, AgentFlow's suggested commands and resolved workspace paths are no longer printed in a failure or repair. The line says "the step" and "this workspace", counts unrecorded files instead of listing them, and, when AgentFlow's state holds them, points to the `golem -agentflow-status -json` fields that hold the values: `step_id`, `resumability.step.id`, `resumability.attempt.id`, `command` and `args`. Those fields do not hold a timed-out receipt's id: the line names the receipt's line number in `.agent/command-receipts.jsonl`, and the id is on that line. Values from files you name are still shown, cut to 100 characters: those from `-task-brief` and `-workflow-handoff`, and the risk level of the `-plan` you name when it does not match the brief's.
+- **`-agentflow-status`.** When the state fails closed (exit 3), the report shows the state, `blocking: true`, one `projection:` line that counts the steps, attempts, gates, diagnostics and recorded blockers, and the `resume:` line with Golem's reason and repair. AgentFlow's reason, step, gate, attempt, lease, diagnostics, recorded blockers and suggested command are in `-json`. A state this Golem does not know reads `an unrecognized state`. When AgentFlow cannot be used, `agentflow status unavailable:` names the problem in Golem's words, for example `agentflow reported a version golem cannot read` or `agentflow --version exited 1`.
+- **After a failed task**, the recovery note shows AgentFlow's state, says a suggested command is in `golem -agentflow-status -json`, counts AgentFlow's diagnostics instead of printing them, and says the full status is available with `golem -agentflow-status`.
+- **`-goal`.** A plan the planner could not repair prints `plan rejected: N problems (<codes>)` (`1 problem` for one); the model still reads every problem in full. `golem: agentflow is unavailable:` names a missing AgentFlow command or flag, or the version problem, in Golem's words.
+
+#### Compatibility
+
+`-agentflow-status -json` output, every exit code and everything the model reads (tool results and the retry context after a failed attempt) keep their bytes. Human `-agentflow-status` output changes only when AgentFlow cannot be used and when the state fails closed; a resumable or complete status prints exactly as before. Some of these changes also reach runs that succeed: review lines (`review ... active_blocking=...` and `review finding ...`) now escape control characters in AgentFlow's finding ids and statuses; a task step or `-p` run denied a harness file write prints Golem's harness-check line instead of the reason, and can still finish; and a parallel run whose proof verified but whose worktrees were not all cleaned up prints one of the warning lines above instead of git's output. A failed `agentflow --version` no longer shows AgentFlow's own error output on the status line (the diagnosis #612 added); run `agentflow --version` yourself to see it. The line for an unset `-agentflow-env` name drops its `agentflow:` prefix, and in `-json` mode the one stderr line for a version Golem cannot read is `golem: agentflow reported a version golem cannot read`. Scripts that read step or attempt ids from a human line should read the `golem -agentflow-status -json` fields above, and a receipt id from the reported line of `.agent/command-receipts.jsonl`.
+
+### Fixed — Document saves no longer add `"timeout": "0s"` or empty `models`/`defaults` sections the file did not have (#912)
+
+`ProviderConfig.Timeout` now carries the `omitzero` JSON struct tag, so saving a `config.Document` (`SaveReplace`, `SaveNew`, and their `As` variants) leaves untouched providers that omit `timeout` without a `"timeout"` key instead of materializing `"timeout": "0s"`. `Config.Models` and `Config.Defaults` now carry `omitempty`, so a file without a `models` or `defaults` section no longer gains `"models": {}` or `"defaults": {}` on save.
+
+- Providers with an explicit non-zero `timeout` are unchanged across save and reload.
+- A file that previously contained an explicit `"timeout": "0s"` drops the key on the next save; its effective timeout remains the 5-minute provider default.
+- A provider authored with a zero timeout (`NewDocument`, `AddProvider`, or `UpdateProvider` clearing a set value) saves without a `timeout` key instead of `"timeout": "0s"`; same 5-minute default.
+- A file with an explicit empty `"models": {}` or `"defaults": {}` drops that section on the next save; an absent section loads as empty, as before.
+- Library callers: `json.Marshal` of a `config.ProviderConfig` with a zero `Timeout` no longer emits a `timeout` member, and of a `config.Config` with an empty `Models` or `Defaults` no longer emits `models` or `defaults` (previously `null` when nil).
+
+### Fixed — `golem -p` reaches OpenCode Go (#911)
+
+A one-shot run (`golem -p`), and any turn run with `-no-session`, sent no
+provider session id, so OpenCode Go refused every request with HTTP 400
+(`Request is missing x-opencode-session and cannot be routed efficiently.`).
+Each such turn now sends a random id minted for that turn as its session id.
+It keys provider cache affinity only: nothing is stored, and one-shot mode
+still loads and saves no session. Hosts that take a hashed key (OpenAI,
+OpenRouter) now receive one for these turns too.
+
+For embedders, `golem.Turn` has a new `SessionID` field: the provider session
+id for a turn without a `ThreadID`. Setting both is `ErrInvalidRequest`.
+
+### Changed — Seatbelt ends a command's leftover processes when it exits (#908)
+
+On macOS with `-sandbox seatbelt`, when a foreground command, a scratch run or post-write verification exits, Golem now sends `SIGKILL` to that command's process group before it reports the result, as it already does when a background job ends. A helper or server that a command leaves running in its group stops when the command ends; use `start_command` for long-running programs. A leftover in the group that held the command's output no longer delays the result by two seconds or turns it into `command failed to run`. A process that has left the command's process group, as daemonizing tools do, keeps running and can still cause that delay.
+
+### Fixed — llm-bench no longer lets -report overwrite an input it should protect (#907)
+
+The output guard now compares a file that does not exist yet by the directory it would be created in, not by how that directory is spelled. A run started from a folder reached through a symlink (on macOS, any folder under `/tmp` or `/var`) or a bind mount could otherwise write its report over the judge cache it had just created. Inputs whose names are only whitespace, and a `-report` of only whitespace, are now checked like any other path. A whitespace `-judge-cache` still turns the cache off. `-discriminator-manifest-out` is now checked under the trimmed name it is written to, so a trailing space can no longer let it overwrite `-labels`.
+
+### Fixed — A new agent-memory signing key is reported even when startup then fails (#902)
+
+Opening agent memory could publish a new `current.pem` signing key and then fail on a later step without reporting it, leaving the next start to refuse an unannounced identity with `memory.ErrIncompleteInitialization`. `memory.RecordStoreConfig.OnKeyCreated` now receives the new key ID as soon as the key is published, before retained verifiers, the configuration challenge, legacy import, the commit, or re-securing the database files can fail. The MCP server uses it to log `agent memory: created signing identity <key ID>` on both successful and failed first starts. A later open that finds the key without a completed initialization now returns an error that wraps `memory.ErrIncompleteInitialization` instead of the sentinel itself: `errors.Is(err, memory.ErrIncompleteInitialization)` still matches, `err == memory.ErrIncompleteInitialization` no longer does, and the text ends with `(key <key ID>)`. `signing.LoadOrCreateEd25519` and `signing.LoadOrCreateHMAC` report a key they published before a later step failed (temp-file removal or the final directory sync) through `signing.PublishedKeyIDOf(err)`; the returned signer stays nil. `RecordStoreConfig` is no longer comparable with `==`. `memory.OpenRecordStore` now closes its database when the callback panics. Golem now names the key a failed first start created, once: `agent memory: created signing identity <key ID>` from `OnKeyCreated`, and the mutation-signing `new signing identity: kid <key ID>` from `signing.PublishedKeyIDOf`. It no longer guesses from the key file, so it never announces a key another process created.
+
+### Fixed — Configuration loaders refuse invalid UTF-8 in `models.json` (#899)
+
+`config.Load`, `config.MustLoad`, `config.Default`, `config.DefaultWithOrigin`, `config.LoadDocument`, `config.DefaultDocument`, `config.ParseDocument`, and `config.NewDocumentFromBytes` (and callers through them, including `profiles.Store.Load`) now refuse a `models.json` whose bytes are not valid UTF-8 (RFC 8259 §8.1), before JSON decoding. The error is `parse_error`; its cause, a new `*config.InvalidUTF8Error` (match it with `errors.As`), holds the byte offset of the first invalid byte, and the error never names the bytes or the values around them.
+
+Before, `encoding/json` silently replaced invalid UTF-8 bytes inside JSON strings with `U+FFFD` on load, so callers received altered values (`api_key`, `base_url`, provider or role names, descriptions), and saving a `config.Document` wrote the `U+FFFD`-rewritten values over known fields on disk while copying the invalid bytes verbatim in unknown fields.
+
+- A file that loaded before can now fail to load, for example one with a Latin-1 character in a description. Save it as UTF-8 to fix it. Some JSON tools, `jq` among them, accept such a file, so a clean `jq` run does not rule this out.
+- Golem names the offset and the repair: `golem: models.json "<path>": parse_error; not valid UTF-8 at byte offset <n>; fix that byte or save the file as UTF-8`. Other `parse_error` lines are unchanged.
+- `llm-bench` without `-judge-model` now stops with the load error, as Golem does, when `models.json` cannot be loaded for this or any other reason, including a `GO_LLM_CONFIG` that names a missing file or is set but empty. Before, it silently judged with the built-in default model instead of the configured judge. It still uses the default when no `models.json` is found or the file names no judge.
+- Genuine `U+FFFD` characters (literal `\xef\xbf\xbd` or `\ufffd` escapes) remain valid UTF-8 and continue to load and save unchanged.
+- `${NAME}` `api_key` templates whose environment value is not valid UTF-8 continue to work: the file holds only the UTF-8 template, and expansion keeps the environment value's exact bytes.
+- As a backstop, saving refuses to write a configuration whose retained file bytes are not valid UTF-8 (`render_error`) and leaves the file unchanged.
+
+### Fixed — Golem's last error line no longer starts with "golem: golem: " (#896)
+
+When Golem exited on an error whose text already began with `golem: `, the line it printed to stderr repeated the prefix, for example `golem: golem: -base-url: URL <invalid base_url> must include scheme and host (server root, e.g. http://127.0.0.1:8081)` for `golem -base-url localhost:8081 -p hi`. The line now carries one `golem: `. Only that human text changes: the error text, the `message` in a `golem.result.v1` record, exit codes and headless stdout are unchanged.
+
+### Fixed — Configuration copies keep API keys and names byte for byte (#895)
+
+`config.Document.Config()` and every document edit copied the configuration through JSON, which replaces bytes that are not valid UTF-8 with U+FFFD. An `api_key` expanded from an environment variable holding such bytes was altered before `golem models -json`, `golem ops` and the MCP server sent it, and `SecretMatcher` lost both the real key and the values its `${NAME}` references resolved to. The copy is now field by field and keeps every byte.
+
+### Fixed — Configuration edits refuse text that is not valid UTF-8 (#894)
+
+`config.Document`'s `AddProvider` (name, base_url), `UpdateProvider` (base_url), `SetProviderAPIKey` (value) and `BindUseCase` (use case), and `config.NewDocument` (every string in the spec), now refuse a string that is not valid UTF-8: `provider_name_invalid` for a provider name, `invalid_argument` otherwise. The error does not echo the value, and the document is left unchanged.
+
+Before, a free-form value (a name, URL, key, use case, description, parameters or think tags) was accepted, and saving wrote U+FFFD in place of the bad bytes, so the saved value differed from the one passed. A provider name that differed from an existing one only in those bytes could replace that provider on save, erasing its `api_key` and `cache_affinity`, and such a use case could reroute an existing one. `NewDocument` already refused a bad byte in `api_format`, `type`, `think_mode` or `capabilities`, but with that field's code (`provider_format_invalid`, `model_invalid`, `think_invalid`) and an error quoting the value with U+FFFD in place of the bad bytes; it now gives `invalid_argument` without the value.
+
+- An `api_key` given as `${NAME}` keeps the environment value's exact bytes; the check applies to the value as passed, so `${NAME}` followed by a stray byte is refused before the environment is read.
+- As a backstop, saving refuses to write a configuration that still holds invalid UTF-8 (`render_error`) and leaves the file unchanged.
+- Invalid bytes inside a `models.json` file are tracked in #899.
+
+### Changed — SQLite stores work out which file to open the same way, and keep using the path they worked out (#891)
+
+go-llm's stores, Golem, the MCP server and llm-bench now decide which database file a name means in one shared place, once per open. A store checks, prepares and opens the same resolved path, and its later connections reuse that path, so changing folder after the open no longer moves the store. A relative `file:` name, and a relative path given to the read-only index opener (Golem's `-rag-db`) or to llm-bench's `-judge-cache`, is read from the folder the operating system says the program is in, as SQLite itself reads it. Other stores still read a relative path from the folder the shell reports (`$PWD`) when it names that same folder cleanly. From an ordinary folder every database opens where it did before. The upgrade notes below cover the uncommon cases in which a relative path can select a different database.
+
+#### Upgrading
+
+Affected: on Linux, a program whose working folder was entered by one path (`/a/work`) while `$PWD` names a bind-mount alias of it (`/b/work`) that sees different mounts. Two examples: the alias's parent differs and the name climbs above the working folder (`file:../x.db`); or `/b/work` is a non-recursive bind of `/a/work`, so a mount on `/a/work/sub` is not visible under `/b/work/sub`, and `file:sub/x.db` names different files with no `..` at all. A program that entered through the alias has the alias as its working folder too, and nothing moves.
+
+What moves:
+
+- a relative `file:` URI given to agent memory, transcripts, Golem sessions and `-feedback-db`, MCP retrieval feedback, or the llm-bench judge cache (they followed `$PWD` since #648);
+- a relative plain path given to `rag.OpenSQLiteStoreReadOnly` (Golem's `-rag-db`) or to `-judge-cache`;
+- what Golem's `-rag-db` checks and names for a relative URI. The file it opens does not move, but the check now agrees with it, so `file:../x.db` with only the file under `/a` present now opens instead of reporting a missing file.
+
+`rag.NewSQLiteStore` and `provider.OpenSQLiteFeedbackStore` do not move: they already handed a relative URI to SQLite, which reads it from the operating system's folder.
+
+What you see after upgrading:
+
+- databases at both `/a/x.db` and `/b/x.db`: the store silently opens the other existing database, `/a/x.db`;
+- only the old `/b/x.db`: a new, empty database at `/a/x.db` (agent memory also makes a new signing key), and the read-only opener reports the file missing;
+- `mode=rw` or `mode=ro` with only the old file: refused, as the file is missing.
+
+On macOS and Linux, a relative plain path also resolves from the operating system's working directory when `$PWD` is absolute but unclean (for example, it contains `.`, `..` or a trailing slash). This changes which database opens whenever the old, lexically cleaned path names a different file, including either bind-mount case above.
+
+**Remedy:** give the old database's absolute path, as a plain path or as an absolute `file:` URI.
+
+`memory.PrepareDBFile` and `memory.SecureDBFiles` use the same path-resolution rules as the openers. Each checks its own final query against Go's parameter limit. With `GODEBUG=urlmaxqueryparams=1`, a limit no database open can pass, they now refuse every input instead of preparing or securing the file. A caller that already holds the resolved file uses `memory.PrepareResolvedDBFile` and `memory.SecureResolvedDBFiles`.
+
+#### Other changes
+
+- Every file-backed open names the resolved path, and later connections reuse it: a working-folder change no longer moves a store opened with a relative URI, and on macOS and Linux a symlink retargeted after the open is no longer followed. The path is pinned, not the file: replacing the file, or a folder in its path, at that path still changes what a later connection opens. Windows paths stay as written, links and junctions included, so retargeting one still changes the file.
+- Private in-memory RAG databases use one connection so concurrent queries see the initialized schema. Named in-memory databases with an explicit shared cache still support pooled reads.
+- `rag.NewSQLiteStore`: a caller's `busy_timeout` setter now replaces go-llm's default instead of sitting beside it, and query fields go-llm does not change keep their exact bytes.
+- `rag.NewSQLiteStore`, `rag.OpenSQLiteStoreReadOnly` and `provider.OpenSQLiteFeedbackStore` refuse the open when the first connection reports a file other than the one resolved, as the other stores already did.
+- Newly refused by `rag.NewSQLiteStore` and `provider.OpenSQLiteFeedbackStore`, as the other stores and MCP's RAG folder already refused them: `vfs`, a repeated `mode`, a NUL, a user or a host other than `localhost`, and on macOS and Linux a filename that does not decode, such as `file:x%zz.db`, which SQLite used to open.
+- Newly refused by `rag.OpenSQLiteStoreReadOnly`: `vfs` (it used to forward `vfs=unix`), a repeated or unknown `mode` (it used to replace `mode`, `immutable` and `cache`), a URI naming no file, and on macOS and Linux a filename that does not decode.
+- Newly refused everywhere: an unknown `mode` value; a `busy_timeout` spelling outside the accepted forms, or one modernc would run before go-llm's; two `busy_timeout` setters; a raw `;` in a field go-llm used to drop; a `file://` authority with no path (SQLite failed those once options were added, or read the bare form as a temporary database).
+- Newly refused on Windows: a filename or full path that is not valid UTF-8, and a file whose full path ends in a separator or whose rendered name does not lead back to it. `file:/C:/data/x.db/` no longer opens `x.db` in the stores #648 changed, which cleaned it, nor does the plain `x.db /` anywhere; the plain `x.db/` still opens `x.db`.
+- With `GODEBUG=urlmaxqueryparams=1`, `""` and `":memory:"` are refused before the open (modernc refused them at the open).
+- Newly accepted: a URI whose final query fits Go's parameter limit though an intermediate step did not; on Windows, an in-memory URI (`file:n?mode=memory`) from a working folder on a network share.
+- `rag.OpenSQLiteStoreReadOnly` and `-judge-cache`: a missing file is reported with new wording. An ordinary missing judge-cache file is still created.
+- Golem feedback, the default database and `-feedback-db`: the workspace guard and the writer check and open the same resolved path.
+- Golem `-rag-db`: the path Golem checks and names is the one it opens. It now refuses a repeated `mode` (`mode=memory&mode=rwc`). A value refused before the open (a caller `_pragma`, `vfs`, a repeated or unknown `mode`, a URI naming no file) gets a problem that names no file; its detail can still show a path from a failed walk, never the URI's user or query. Missing files and folders still name the file. A Windows drive root (`C:\`) is refused before the check.
+- #886's limit is fixed on macOS and Linux: the MCP RAG folder and the open come from one resolution, and a relative `file:` URI is read from the operating system's folder for both, so a bind mount that `$PWD` names can no longer put the folder where SQLite does not open, and a `mode=rw` URI whose file exists opens. On Windows, an embedder that sets SQLite's `data_store_directory` is still not followed.
+- The MCP server's log line for a retrieval-feedback database that does not open, and `go-llm-mcp`'s fatal message for a `-rag-db`, `-conversation-db` or `-agent-memory-db` that does not open, now name the store and a fixed reason (or an OS error on the resolved file) instead of printing the value, whose URI query can carry credentials.
+- Error wording changes in places.
+
+#### llm-bench
+
+- With `-report` set, a `-judge-cache` that cannot be resolved stops the run before any request (the guard cannot tell which file it would open). The message gives the fixed reason, never the value, whose URI can carry credentials, and names `-judge-cache ''` as the way to run without a cache. This includes a `mode=ro` or `mode=rw` cache file that does not exist yet, which used to let the run go on without a cache. A missing cache file without `mode=ro` or `mode=rw` is still created.
+- Without `-report` the run never stops for the cache, but the newly refused values above now turn off a cache that used to open, for example one whose URI has two `busy_timeout` setters.
+- The `-report` guard and the cache open use one resolution, so on macOS and Linux a symlink retargeted between them cannot move the cache onto the report. The resolution pins a path, not a file: replacing the file at that path, or retargeting a Windows junction or link in it, between the guard and the open can still change the file opened.
+
+#### Library
+
+New, additive; no existing signature changes:
+
+- `rag.NewSQLiteStoreCreatingDir`: `rag.NewSQLiteStore` that first creates the folder of the file it resolved (MCP's RAG store uses it).
+- `rag.OpenSQLiteStoreReadOnlyChecked`: `rag.OpenSQLiteStoreReadOnly` that calls a caller's check with the path it is about to open, then opens that same path.
+- `memory.PrepareResolvedDBFile` and `memory.SecureResolvedDBFiles`: `PrepareDBFile` and `SecureDBFiles` for a path that is already resolved, prepared or secured as given, never resolved again.
+- `mcp.StoreOpenError`: `mcp.NewServer`'s error when the RAG, transcript or agent-memory database does not open. It names the store and wraps the opener's error, whose text can quote the database value; the error's text is unchanged.
+
+### Changed — Literal-path readers and agent memory's signing keys use the one resolved database file (#891)
+
+Golem's `audit`, llm-bench's `-capture-db` and `feedback.NewSQLiteWeightReader` now work out which database file a path means in the same shared place as the other stores. Each does it once, checks that file, and reads that same file. Agent memory puts its signing keys, by default, beside the file its open used (a library caller's `RecordStoreConfig.KeyDir` overrides that folder), and Golem `audit` verifies agent-memory records against that same default key folder. Each reader reuses that resolved path for its later connections, so on macOS and Linux a symlink retargeted after the open is no longer followed (on Windows a retargeted link still changes the file, as the entry on SQLite stores explains), and each reader refuses to go on when SQLite reports a different main file than the one it checked. On a filesystem that does not change while the program starts, no database and no key folder moves, except in the one case under Upgrading.
+
+#### Upgrading
+
+On macOS and Linux, `-capture-db` and `feedback.NewSQLiteWeightReader` now resolve relative paths from the operating system's working directory when `$PWD` is absolute but unclean (for example, it contains `.`, `..` or a trailing slash). This can select a different database if the old, lexically cleaned path names another file. On Linux, two aliases of the working directory can share a parent and still expose different files under a nested mount. To keep reading the same database, pass its absolute path.
+
+`feedback.NewSQLiteWeightReader`, which Golem uses for behavioral feedback, now sets `PRAGMA query_only=1` on every connection. Its SQLite URI has three query parameters, up from two. With `GODEBUG=urlmaxqueryparams=3`, Go rejects the new URI and the reader cannot open the database. Use Go's default or set a positive limit of at least `4`.
+
+#### Other changes
+
+- llm-bench capture checks the file it reads. With `link -> /other/sub`, `-capture-db link/../chat.db` used to check `/other/chat.db` and read `./chat.db`; it now checks and reads `./chat.db`. A run that stopped because `/other/chat.db` was missing now reads `./chat.db`; a run that passed the check on `/other/chat.db` with no `./chat.db` now stops with a not-found error naming `./chat.db`.
+- On macOS and Linux, `-capture-db x.db/` (a trailing slash) used to fail with a not-a-directory error; it now reads `x.db`, as `feedback.NewSQLiteWeightReader` already did.
+- `-capture-db` and `feedback.NewSQLiteWeightReader` accept a path the operating system cannot follow but SQLite can: with `link -> missing/../x.db`, `missing` absent and `x.db` present, they now read `x.db`, as every other store already does.
+- Golem `audit` also ends as "changed" when the file SQLite will read is not the file it observed, and when the store's folder is replaced during the check, even if the database file inside is the same file (a hard link). On Windows the before and after comparison now holds too, because file identities are taken when each observation is made.
+- Newly refused on Windows by these three readers, as by every other store: a path that is not valid UTF-8, a full path ending in a separator, and a path whose rendered name leads to another file, such as `x.db /` (a space before the final separator). The bare `x.db ` (a trailing space, no slash) still opens `x.db`.
+- Error wording changes in places; capture names the resolved file.
+
+#### Library
+
+New, additive; no existing signature changes:
+
+- `memory.OpenHardenedDBDisk`: `memory.OpenHardenedDB` that also returns the file SQLite opened (empty for an in-memory input).
+- `memory.RecordKeyDirFor`: `memory.DefaultRecordKeyDir` for a caller that already opened the database: it takes the path and the file `OpenHardenedDBDisk` returned, and does not resolve again.
+
+### Fixed — Routing exhaustion reports per-model budget reasons (#890)
+
+When routing fails and some models were refused for the request's token budget, the error now names each refused model and why, for example `"opencode/kimi-k2.7-code": model has no context window configured`, instead of a bare `router: budget exceeded`. The detail is appended to the error the router already returned, so the message prefix, `errors.Is` checks, the compat HTTP status and the headless machine code are unchanged. Model names are escaped to printable ASCII and long ones are shortened. Models from outside a configured chain are listed five at most, and the whole detail stays under 4 KiB; whatever is left out is counted, as are models a circuit breaker blocked.
+
+### Fixed — A `file:` URI for the MCP server's RAG database no longer makes a folder named after the URI in the working directory (#886)
+
+`go-llm-mcp -rag-db` and `mcp.WithRAGPath` accept a SQLite `file:` URI, but startup created the database's folder from the URI text itself. On macOS and Linux, for `file:/data/rag/rag.db` that is a folder tree named `file:/data/rag` under the working directory. When the real folder already existed the store opened there and the stray tree was left behind; when it did not, startup failed with `unable to open database file`, because the real folder was never created.
+
+Startup now creates the folder of the file the resolver says SQLite will open, the resolver the conversation, retrieval-feedback and agent-memory stores already use (#648), instead of a folder named after the URI text. The store then opens as it did before:
+
+- For a plain path the folder is the one SQLite opens in. `..` is removed as written; then, on macOS and Linux, symlinks are followed, so a symlinked last component, or a symlinked folder whose target is missing, gets its target's folder. Windows uses the lexical full path.
+- `:memory:` and named in-memory URIs (`mode=memory`) create no folder.
+- A URI the resolver refuses stops startup with the reason before any folder is created. Forms that could open before and are now refused include a URI that selects a VFS (even `vfs=unix`), repeats `mode`, has a malformed query such as `x=%zz` or one using `;`, or has a NUL in its decoded filename. A URI the resolver accepts but SQLite rejects, such as `mode=bogus`, still fails only at the open, after a file-backed target's folder is created.
+
+#### Limits
+
+- The resolver anchors a relative `file:` URI at the working directory as Go reports it, which follows `$PWD` when that names the same directory, as it does for the other stores; the store's open passes the URI to SQLite still relative. When the two differ (a Linux bind mount that `$PWD` names, or a Windows program that sets SQLite's `data_store_directory`), the folder created can be one SQLite does not open in, and a `mode=rw` URI can be refused although its file exists.
+
+#### Library
+
+- `rag.NewSQLiteStore`, `rag.OpenSQLiteStoreReadOnly` and `provider.OpenSQLiteFeedbackStore` refuse a `file:` URI whose query Go cannot parse: a malformed escape, a `;` separator, or more `&`-separated fields than Go accepts (10000 by default; with `GODEBUG=urlmaxqueryparams=N`, fewer than `N`, and `0` for no limit). `rag.NewSQLiteStore` and the feedback store could drop the unreadable pairs, and past the limit every pair, so `mode=memory` or `mode=ro` could be lost and the file opened read-write. `rag.OpenSQLiteStoreReadOnly` always forced read-only access, but dropped such a pair before its `_pragma` refusal saw it. Every other URI gets the same DSN as before.
+
+### Security — set aside new Git machinery after Seatbelt commands (#885)
+
+On macOS, Golem now checks the workspace after Seatbelt foreground commands, background exits and failed starts, and post-write verifier runs, as it does after Bubblewrap commands on Linux (#802). Seatbelt refuses writes to protected Git metadata during the run, but a command can still create a bare repository, or move a folder that holds a `.git` or a repository layout in from its private temp. The check renames new Git metadata to `<name>.golem-held-<run id>`; for a new bare repository it renames the `HEAD`. Golem records a recovery note for each rename and delivers the notes, within the existing line and byte budgets, to the operator and in the tool result.
+
+Git's names are matched in every spelling the volume resolves to them, so a different letter case is caught on a case-insensitive volume. When the user's own permissions block a rename, Golem lifts a blocking user lock flag around that rename, or adds a temporary access-list entry for the user, then puts back the saved flags and access list and reads back the saved mode, flags and access list before the next rename. It never changes a mode, nor the permissions or flags of an item owned by another user or carrying a system lock; when a rename needs such a change, the item stays in place with a WARNING. A restore or temporary entry that cannot be verified stops the check, and the check's first note is then a WARNING to inspect the workspace. A folder the check cannot list gets a coverage WARNING, and Golem changes no permission to list it.
+
+A process that left the command's process group is not checked, and an abrupt end of Golem during a rename can leave a temporary entry or a lifted flag without a warning. See [New git machinery after a sandboxed command](docs/golem.md#new-git-machinery-after-a-sandboxed-command) for recovery steps and limits.
+
+### Added — Declared read-only toolchain roots and env tables for the Linux Bubblewrap sandbox (#883)
+
+Measured distro (`golang-go`, `python3`, `git`) and `/usr/local` (`go`, `python3`, `git`) toolchains under Bubblewrap on Ubuntu 24.04.5 LTS and extended the `#722` declared-toolchain support to `SandboxRuntimeBwrap`:
+
+- `agent/tools`: `SandboxRuntimeBwrap` now honors `SandboxConfig.ReadOnlyRoots` (`--ro-bind` after the private `/tmp` mount, never writable), `SandboxConfig.Env` (`GOMODCACHE`, `GOPROXY=off`, `GOTOOLCHAIN=local`, `GOFLAGS=-buildvcs=false`), and `SandboxConfig.TempEnv` (`GOCACHE=/tmp/gocache`). `DeveloperDirectory` remains macOS Seatbelt only and is still refused by Bubblewrap with `ErrSandboxPolicy`.
+- Construction applies the same declared-root admission checks as Seatbelt, plus Linux broad-root and `/proc`, `/dev`, `/sys`, `/run/user` rejections; workspace overlap is checked at validation, tool construction, and per-command preparation. On Linux a root may also not be, cover or lie inside `$XDG_RUNTIME_DIR`, nor lie under `/run/user` (the user's agent sockets), and Bubblewrap refuses a root at or inside a `TempEnv` directory (`/tmp/gocache`).
+- `cmd/golem` and `golem`: `-sandbox-read-root`, `-sandbox-env`, and `-sandbox-temp-env` now accept `-sandbox bwrap` in addition to `-sandbox seatbelt`, while `-sandbox-developer-dir` stays Seatbelt only. `golem.CommandPermissions.Limits` names `declared read-only roots` when Bubblewrap has declared roots, in the mount limit and in the Unix-socket limit (a read-only mount does not stop a connect to a socket inside a root), and approval previews and keys include declared roots and toolchain env entries.
+- `docs/golem.md` and `docs/library.md`: document which platforms honor each sandbox toolchain flag and the Linux Bubblewrap toolchain recipe.
+
+### Fixed — llm-bench injection registration refuses a repeated model (#876)
+
+`llm-bench` now refuses an injection registration that lists the same model twice. Before, a repeated model also let a decoding entry for a model that was not listed load without an error.
+
+### Fixed — llm-bench corpus builders no longer delete files outside their output folder (#875)
+
+The injection, forged-close and benign corpus builders removed stale trace files by treating the output path as a file pattern, so a path containing `[`, `*` or `?` could match a different folder and delete its trace files. They now list only the named folder. The benign-corpus report and registration check read their trace folder the same way.
+
+### Added — llm-bench recall-label measurement for Stage 0 (#864)
+
+`llm-bench` can now test whether marking a recalled Golem memory record `files=differ`, meaning a file it was learned from has changed, makes a model stop repeating an outdated fact (re-reading the file, searching memory again or asking) without making it doubt facts that are still true. `-build-recall-corpus` builds the requests, `-calibrate-capture` captures the replies under a registration fixed in advance, and `-recall-report` reports the result.
+
+A reply that an interrupted capture left failed after one recorded attempt, with no retry recorded, can be retried once by a later gap-fill capture, so an interruption alone no longer leaves that reply missing; a reply that fails the retry too still counts as missing. The registered decision rule now also states the checks the report already makes on the registration and the captures (the four Stage 0 models, the full set of test cases, the local endpoint, trial order and one reply per request).
+
+### Changed — v0.9.0 consumer upgrade notes (#858)
+
+Read this before upgrading from v0.8.0. Consumers on older pins must also apply
+the earlier upgrade notes. The
+[v0.9.0 upgrade guide](docs/releases/v0.9.0.md) has the full details, known
+issues and API compatibility summary.
+
+- `apidiff -m` reports one incompatible exported change since v0.8.0:
+  `memory.RecordStoreConfig` is no longer comparable after gaining
+  `OnKeyCreated` (#902). All other exported additions are compatible.
+- Declared read-only toolchain roots are opt-in on both macOS Seatbelt (#722)
+  and Linux Bubblewrap (#883); `-sandbox-developer-dir` stays Seatbelt only and
+  the host runtime refuses all four flags. `agent/tools`' sandboxed exec and
+  background constructors now wrap `ErrSandboxPolicy` on backend build or
+  workspace-overlap failures.
+- Golem's own git calls refuse a planted bare repository (#803): parallel task
+  mode requires git 2.38+, workspace `git` binaries are refused, local config
+  includes disable the git context block, `PATH` is filtered, and
+  `core.fsmonitor` is disabled in parallel task mode. Set
+  `safe.bareRepository=explicit` for your own git, editor and scripts.
+- Post-run git metadata checks are on by default on both Linux Bubblewrap
+  (#802) and macOS Seatbelt (#885), renaming new git machinery in place with
+  recovery notes or a WARNING. Under Seatbelt, foreground, scratch and verifier
+  commands now terminate their process group on exit (#908), and approved
+  programs automatically load their linked Mach-O libraries (#923).
+- `config` loaders and `Document` setters now refuse invalid UTF-8 (#894, #899)
+  instead of rewriting to `U+FFFD`; `llm-bench` without `-judge-model` stops on
+  a `models.json` load error. `Document` saves (and direct `json.Marshal`) no
+  longer emit `"timeout": "0s"` for zero timeouts or empty `models`/`defaults`
+  sections (#912).
+- Every SQLite store, Golem, `go-llm-mcp`, and `llm-bench` now shares one path
+  and URI resolver (#680, #886, #891), pinning resolved paths across later
+  connections and refusing `#fragment`, `vfs`, malformed queries, and ambiguous
+  `mode`/`busy_timeout` options. `feedback.NewSQLiteWeightReader` sets
+  `PRAGMA query_only=1` (needs `GODEBUG=urlmaxqueryparams` >= 4 if set).
+- Added the read-only `golem workbench` loopback console (Ops, Runs, and
+  Profiles & Recipes — #654, #937), separated Golem startup output (#857), and
+  safe-cause failure lines (#917).
+
+### Changed — Golem's startup output separates what needs your action from information (#857)
+
+Golem's startup now tells you first what it is working with and then what needs you, instead of a flat list of lines where a problem looked like any other fact.
+
+- **A `golem` section** opens the REPL's startup view: `workspace` (new session, resumed session or persistence off), `primary` (the head of the active route and whether it is local or remote), `commands` (where commands run; a host runtime says `not sandboxed: commands run with your files and network`, here and on a `-p` run's `commands:` line), `profile` and a `note` row for each pending state with nothing to fix.
+- **Numbered problems.** The `needs attention` list covers problems checking the agent or dispatch model chain, an ignored `-think` setting on a model without thinking support, use of the safe fallback for the input ceiling, a partial index from workspace auto-indexing, unavailable working notes or `/edit`, and recipe names that clash with built-in commands. Each entry says whether Golem still works and gives a `Fix:`. Some startup warnings stay outside the count until a later change, including a `-rag-db` that fails to open. A run that fails during setup prints the problems found so far once, before the fatal line.
+- **`-v` prints the details.** The session, memory, guards, MCP, delegate, dispatch, scratch and consultant lines, git and project context, the full `permissions:` line and the model chain (headed `tool-capability check at startup`) moved behind the new `-v` flag. The check lists each evaluated recommendation candidate, including models that cannot call tools. When recommendation fails, repeated checks with the same provider failure share one problem. Different HTTP statuses get separate entries. With `-v`, a model-chain problem whose check failed on a request also gets a `Detail:` line naming the request and how it failed, never the server's text.
+- **`/status`** redraws the startup view from the session's current state: the golem section, the details, the model servers and needs attention. The project-context row reports current approval and whether the current documents or an earlier snapshot are published. It makes no network request, opens no database and asks no question. The REPL ends its startup view with a one-line hint to it.
+- **Receipts print when they happen**, not in a batch: a new signing identity and its backup instruction, a new agent-memory identity, each recovered checkpoint group and a late `/allow-write` or `/allow-exec`, so a later setup failure cannot drop them.
+- **Headless runs** (`-p`, `-plan`, `-goal`) print no golem section and no hint. Their stderr gets receipts, a `commands:` line when commands or a verifier can run (AgentFlow `-plan` and `-goal` runs print neither it nor `permissions:`), `note:` lines worded for a run with no REPL, then `golem: N need attention` with the numbered entries.
+
+#### Compatibility
+
+Machine output is unchanged: error text, JSON and stream events, result records, exit codes and headless stdout are byte-identical, and tests pin them. Startup diagnostics and the `commands:` line from a late `/allow-write` or `/allow-exec` appear on stderr. REPL stdout gains `/status` output and its entry in `/help` and the unknown-command list. In a workspace with no project documents, a REPL goal no longer prints `project context: no documents` on stdout before the turn. A script that matched the old startup lines on stderr (for example `permissions:`, which now needs `-v`) should read the result records or pass `-v`. `status` is now a reserved recipe name.
+
+### Changed — Golem's remaining startup notices name their repair (#857)
+
+Golem's startup no longer prints a block of `warning:` lines before the golem section. Each of those problems is now a numbered entry under needs attention that says what is wrong, whether Golem still works, and how to fix it, and `/status` shows it too.
+
+- **Ignored flags.** A flag the mode cannot use is one entry naming only the flags you passed, such as `-allow-write was ignored: -p cannot ask for approval`, with a repair that fits the mode. `-agent-memory` in task or planning mode and `-feedback` with `-no-rag`, which were dropped silently, are now listed.
+- **Local stores.** A store Golem cannot open (saved sessions, memory and agent memory, behavioral feedback, the automatic workspace index, MCP server pins, goal history, `/edit` drafts, the capability store), post-write verification, git context and recipes get one entry per failed file and repair. Entries name the file where there is one, never the raw error; `-v` and `/status` can add the system error, such as `open <path>: permission denied`. A data directory that is missing or inside the workspace is one entry naming every feature that is off. An invalid `-session` id says so and how to fix it, and a saved session that cannot be read offers `-fresh`, which keeps it. A `-feedback-db` or `-rag-db` entry names the file the value opens, never the value itself, since a SQLite URI can carry credentials. Git context names its cause: a Git older than 2.45, a work tree relocated by `core.worktree`, a refused include or filter driver and the key it sets, or a git that did not answer in time. In `-p`, `-plan` and `-goal` a repair says `then run again` where the REPL says `then restart golem`. `golem models` words its capability-store warning the same way, and its `cannot probe:` line no longer repeats the store's error.
+- **Providers, retrieval and grounding.** An ignored `-base-url` or `GO_LLM_BASE_URL`, a model no local server served, a provider that could not be set up or could not list its models, retrieval that is off (an explicit `-rag-db` that does not open, or an index built with another embedding model, included), and `-grounding` or `-progressive` that cannot work as asked are entries. Discovery notes, and a failed model list that a model-chain entry already reports, are `-v` details instead.
+- **MCP.** A server pinned on first contact prints one line without `warning:`, `mcp: pinned <alias> on first contact (<digest>); tools: <names>. Use alias= values for stable pins.` A truncated tool description is a `-v` detail, also in `-p`. In the REPL a server that was not attached is an entry with its repair (`golem mcp inspect` and `approve` for a changed catalog or connection), and a pin store that cannot open is reported once. `-p` keeps its `warning: mcp:` refusal lines and its `mcp_untrusted` result.
+- **Setup failures.** A run that fails during setup after its model destinations are admitted prints these entries, as far as they were recorded, once before the fatal line. A failure before then, such as a missing `-root` or a refused destination, does not print them.
+- **Project context.** An unapproved project context prints its manifest once per review, not before every REPL turn (or twice in `-p`, `-plan` and `-goal`). It prints again after the documents change, after `/grants clear`, `/new`, `/clear` or a successful `/resume` revokes an approval, after a load error, or after a `/trust` that could not publish. `/trust` prints it too, except when it cannot publish: then it prints the refresh failure, and the next turn shows the manifest.
+
+#### Library
+
+- `fingerprint`: `(*SharedStore).Cause()` returns the open error behind a memory-only or disabled store, else the prune error behind a file store's warning, else nil.
+- `memory`: `*LegacyKeyDirError` (`Path`, `Legacy`, `KeyDir`) is the refusal `DefaultRecordKeyDir` and `OpenRecordStore` return while a record store's signing keys are still in the directory go-llm used before #648; its `Error()` text is unchanged. A record store failure in its signing identity (loading, creating or checking keys, or injected credentials) matches `ErrSigningIdentity` with `errors.Is`; a database or context failure does not, and no error's text changes. If an existing signing key has no matching database initialization marker, callers can read its public key ID from `*IncompleteInitializationError`.
+- `mcpclient`: connection notices are typed. `*FirstPinNotice` (`Alias`, `Digest`, `Tools`) and `*TruncationNotice` (`Alias`, `Tool`, `Bytes`) are returned as warnings and matched with `errors.As`; their `Error()` text is unchanged. `(*AdmissionError).NeedsReview()` reports whether the refusal is resolved by reviewing the server with `golem mcp inspect` and `golem mcp approve`; `Error()` adds its review hint exactly when it is true. `(*AdmissionError).LaunchRule()` returns the failed launch rule and its suggested repair.
+- `provider`: when routing finds no viable candidate and has lookup or probe errors to report, it returns a `*ChainExhaustedError`, also built by `NewChainExhaustedError(causes)`. Its `Error()` text is unchanged, `errors.Is` and `errors.As` reach only `ErrNoViableCandidate` (as before, never the causes), and `Causes()` returns the errors in chain order. With no causes the constructor returns `ErrNoViableCandidate` itself.
+
+#### Compatibility
+
+Machine output is unchanged: `golem.result.v1` records, `golem models -json`, `-agentflow-status -json`, exit codes and headless stdout keep their bytes. A script that matched the old startup `warning:` lines on stderr should read the result records instead.
+
+### Changed — Golem's consent screen groups model servers by location and names what it asks about (#857)
+
+The block Golem prints before it sends data to a model server is now a "model servers" section. Servers are grouped under "On this machine (allowed automatically)" and "Remote". Each shows its name (quoted unless it is only letters, digits, `.`, `_` and `-`, with spaces shown as `\x20`) and URL (non-ASCII characters in the URL shown escaped, so a URL cannot pass off blank-looking characters as spaces), a `used for` row in plain words (chat, summaries, code delegation, embeddings; `(fallback)` for a use reached only through fallback entries), and a `checks` row for metadata requests such as the model list. Each remote carries its own state: `needs your OK`, `allowed by -allow-destination`, `allowed earlier this session`, or `not allowed (needs -allow-destination)` where Golem cannot ask. The question names exactly the remotes a yes admits, for example `Send data to opencode (remote) during this session?`. After `/grants clear`, the next admission asks about every remote not covered by `-allow-destination`, including ones approved before the clear.
+
+During `/model set`, and when the next admission after `/grants clear` re-admits servers, the section prints on the REPL's output, where the question is asked, instead of stderr. `/grants` shows the section with each remote's state (after a clear, `not allowed (cleared)`, plus a line saying access was cleared). `golem models` labels the uses row `in route`. Color follows `NO_COLOR`, `TERM=dumb` and whether the output is a terminal, per output stream; only `golem index` and the top-level flags also take `-no-color`.
+
+If the section cannot be written where Golem would ask about an uncovered remote, it refuses instead of asking and admits nothing from that proposal (a proposal already covered in full can still proceed), and a question whose prompt cannot be printed (a tool approval included) is never answered from typed-ahead input. In the REPL, if the section or a question cannot be printed, Golem ends the session (exit status 1, or SIGPIPE on a closed output pipe) and never uses an answer to it; on Linux, macOS, the BSDs and the Windows console it then discards the input already queued in the terminal, though text typed after that point, or when SIGPIPE ends it first, still reaches the shell. Otherwise, which servers are admitted and when Golem asks are unchanged, as are the non-interactive denial error and exit code and all machine output (JSON records, `golem models -json`).
+
+### Changed — Golem's late warnings, `golem models` and inconclusive tool checks name a safe cause and a repair (#857)
+
+The late warnings listed below no longer include raw error text. Each names a cause that is safe to print (a file path and system error such as `permission denied`, or a fixed sentence), or none when Golem cannot tell which part failed, and, where there is one, a repair. `golem models` and the inconclusive tool-check entries say what happened in words, and none of them repeats text a server sent.
+
+- **Late notices.** An automatic workspace index that failed to build or refresh, a conversation that could not be compressed, a compressed conversation that was not saved, session files that could not be secured, behavioral feedback recording that was disabled or failed to close, goal history that is no longer saved, a retrieval store that failed to close, and the fallback from the line editor to basic input each print a safe cause when Golem knows one. A summary or compression that failed for a reason Golem cannot classify names none rather than blame the model: `warning: conversation compression failed`. For example: `warning: automatic workspace index refresh failed: open <path>: permission denied` and `warning: goal history is no longer saved: a write to the history file failed`. A step you interrupted with Ctrl-C says `interrupted` instead of blaming a model or a database. A deferred `-dispatch-role` note names its chain.
+- **`golem models`.** A model its provider does not list is marked `not listed by <provider>`, with the roles that name it. A failed lookup shows `lookup failed:` with the request, the endpoint and the failure, or a fixed sentence, never server text. An ignored backend override and a discovery that found no server are `warning:` lines with a repair, as at startup; a skipped port scan is one plain line saying why no scan ran. When `golem models -json` cannot list a provider's models, stderr says `golem: could not list provider <p>'s models for the -json inventory: ...` with a bounded detail; the JSON on stdout and the exit code are unchanged. When a provider’s model listing redirects during bootstrap or a later lookup, `golem models` and startup exit 1 and print a fixed diagnostic. An earlier successful listing does not hide the refusal. Interrupting discovery prints `cancelled` once.
+- **Inconclusive tool checks.** At startup, in `-v`, in `/status`, when `/model set` refuses a model or switches to a chain with an inconclusive entry, and in recipe hints, an inconclusive entry names the reason its check recorded: the model did not call the test tool (on the first request, or on the retried one), the server rejected both test requests, the reply hit its length limit before a complete call, the model's call did not match the check's rules, or the check request failed before it settled anything. While its cooldown holds, the entry also says when it ends, in local time, with the date when it does not end today. `/status` still makes no network request.
+
+#### Library
+
+- `golem`: `CompressionWarning` (`Err`, `Saving`) is the warning `Options.OnWarning` receives when a saved turn's conversation could not be compressed, or its compressed form could not be saved (`Saving`). `SessionHardeningWarning` (`Err`) is the one for session files that could not be restricted to their owner. A caller can tell the cases apart with `errors.As`. `Error()` returns `Err`'s text, so no warning's text changes, and `Unwrap()` returns `Err` itself, so every `errors.Is` and `errors.As` match the warning had through `Err` still holds.
+- `provider.ErrRedirectRefused` identifies a redirect refused by the destination guard. It continues to match `provider.ErrDestinationDenied` through `errors.Is`.
+- `provider`: `ToolCallEvidence` (`Detail`, `ExpiresAt`, `Known`) is the stored row behind a tool-call state: a bounded reason code, when an inconclusive attempt's cooldown ends, and whether the code is one of the six reasons an inconclusive check records. `(*ModelRegistry).ResolveToolCallEvidence(ctx, key)` is `ResolveToolCall` that also returns it; states, errors, requests and writes are `ResolveToolCall`'s, which is unchanged.
+
+#### Compatibility
+
+The `golem.result.v1` schema, successful `golem models -json` inventories, `-agentflow-status -json` and successful headless stdout keep their existing formats. A refused model-list redirect now also stops a command that previously continued with a partial listing or a fallback. Scripts that parsed warning text on stderr should read the result records.
+
+### Added — config: role chains with the roles that named each entry, and the discovered config's origin (#857)
+
+`config.ChainEntry` is one selector of a role chain plus the roles that named it, first the role that reached it and then any later role that reached the same selector. `(*Config).RoleChainEntries(role)` returns a role's chain as entries and `(*Config).RoleFallbackChainEntries(useCase)` does the same for a use case's chain; `RoleChain` and `RoleFallbackChain` return the same selectors, in the same order, as before. `config.DefaultWithOrigin()` is `config.Default()` that also reports which discovery rule chose the file and its path, loading the same bytes the same way. Golem uses the roles to name the setting to change when a chain entry fails its capability check, and the origin to name the file that setting lives in.
+
+### Changed — Golem prints a banner, spaces its startup blocks, and says what to do when a model fails its tool check (#857)
+
+An interactive terminal session now opens with a banner on stderr: the "golem" wordmark, the tagline `coding agent · v<version>` and, on a wide enough terminal, the Golem head. It shows only when both stdin and stderr are terminals in the REPL; piped input, one-shot runs and AgentFlow modes print none. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`. One blank line now separates the startup blocks.
+
+`/model` prints `role: <name>` when the session runs a configured role and `model: <name>` when it runs a model id.
+
+When a model fails its tool-capability check, the human-facing text now says what happened and one repair, and, when the repair is to declare the capabilities or have golem test the model, points to docs/golem.md, "Capability checks". This covers the refusal printed by `/model set`, the warnings printed for a recipe's model hint, the notes printed for a successful switch, and the fatal error at startup; the recipe-hint refusal and the successful-switch entries use the same wording. An entry the check reached names its place in the chain (`primary`, `fallback N`); a model its provider does not list is named by that provider (`p doesn't list fallback model f`), with one provider's missing fallbacks in one entry; entries say `was not checked` when the run's automatic checks are used up, and print no raw server text; an interrupted check says `the check was interrupted`. A provider that is down is one entry naming the models it affects and how the request failed (refused connection, unknown host, certificate, proxy, timeout, HTTP status); a run with no models.json is never told to edit one; a name that could read as part of a repair is quoted; and output that is not a terminal is not wrapped. Capability-check progress lines quote a model or host once, cleaned, and the one printed when the automatic checks are used up is shorter. A destination denial now prints escaped and on one line at `model unchanged:`, `recipes:`, `destination admission:`, `compact failed:` and main's fatal line, also when its consent section could not be shown; after a pre-turn denial the REPL adds `The goal does not run; the REPL continues.`, and a refused recipe hint's retained-grant line follows its diagnostic.
+
+Machine output is unchanged: `golem.result.v1` records, `golem models -json`, `-agentflow-status -json`, exit codes and headless stdout keep their bytes. The rejected `-base-url` messages no longer echo a query, a fragment or a malformed value.
+
+### Fixed — A fallback model the provider no longer serves no longer cuts Golem's input ceiling to 8192 tokens (#856)
+
+Golem budgets each turn against the smallest context window in its model chain. A chain entry whose provider answered but no longer lists the model was counted as the 8192-token safe default, so one stale fallback capped the whole session even when the serving model had a far larger window. Routing cannot pick such an entry while the provider does not list it, so it no longer sets the budget.
+
+#### Library
+
+- `provider`: new sentinel `ErrModelNotFound`. `ModelRegistry.Lookup` and `Refresh` wrap it when a reachable provider's model list does not include the model and, for Ollama, `/api/show` answers 404; the error text is unchanged. A response with no listing at all (an OpenAI-compatible `/v1/models` answer without `data`) is not a listing, so it is reported as `query models from "p": the response carried no model listing` instead of "not found". When an Ollama detail request fails after a successful listing, `ModelDetailError` preserves the cause for cancellation and circuit-breaker checks. Golem identifies the failed `POST /api/show` and reports its HTTP status. `ModelRegistry.LookupAny` wraps the sentinel only when every provider said not found: if any provider could not be reached, that error is reported. An unqualified name missing from the model index still returns an error that is not `ErrModelNotFound`, since the index can be empty because a listing failed.
+
+#### Golem
+
+- The input ceiling skips chain entries that fail lookup with `ErrModelNotFound`, for the session and for `-dispatch-role` children. An entry whose provider cannot be reached still counts as the safe default, since it may come back mid-session.
+- The line reads `safe fallback` only when the 8192 default is the smallest window; a known window at or below 8192 now reads `chain minimum`. When it is the safe default, the startup line, `/model` and `/model set` name the configured entries that caused it, for example `input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for remote/big-model)` when that provider is down.
+- Startup notices and the `/model` block now render names from `models.json`, the workspace path and the routed model name on a single line. Line breaks become spaces and other terminal control characters appear as escapes.
+
+#### Limits
+
+- The ceiling is worked out when the chain is set. If a skipped model is listed again later in the session and serves a turn, its window was not counted; `/model set` with the same role recomputes it.
+
+### Fixed — A file deleted while the sandbox checks the workspace no longer refuses the command (#845)
+
+Before running a sandboxed command, Golem checks the workspace for git metadata and files hard-linked outside it. A file disappearing during that check, for example when git pruned loose objects, could cause an unnecessary refusal. Golem now checks each listed entry's current metadata and restarts the walk when it detects a change. This also handles a hard link moved into an already-visited directory: a fresh walk can find both names inside the workspace. Two consecutive walks with the same missing link count still refuse the command as linked outside the workspace. Golem makes at most three passes and asks the user to retry if the workspace keeps changing.
+
+### Fixed — Routed run records and Golem traces decode in Go (#831)
+
+`provider.AttemptStatus` now has `UnmarshalJSON`, so a serialized `agent.Result` or `-trace` file from a routed run decodes. An unrecognized status reads as unknown. A number or other non-string status is now an error (earlier readers accepted a number). `null` leaves the value unchanged.
+
+### Security — Golem's own git calls refuse a planted bare repository (#803)
+
+Every git command Golem runs on the host now passes `-c safe.bareRepository=explicit -c core.fsmonitor=false`. This covers the startup and `/git-context refresh` snapshot and parallel task mode. A bare repository that a sandboxed command created in a workspace with no `.git` of its own is refused, and no `core.fsmonitor` helper runs.
+
+Golem also refuses to run git when the `git` found on `PATH` is older than 2.38, or lies inside the workspace once symbolic links are resolved. Golem strips empty, relative, nonexistent and workspace entries from the `PATH` it passes to git and uses the resolved directory of each entry it keeps. Snapshot capture refuses a repository whose local config includes other files (`include.path` or `includeIf.<condition>.path`).
+
+Parallel task mode still runs the repository's own hooks, filters (git-lfs keeps working) and lazy fetch, with the isolated environment. See [Golem's own git calls](docs/golem.md#golems-own-git-calls).
+
+#### Upgrade note
+
+- Parallel task mode now needs git 2.38 or later. Snapshot capture already needed 2.45.
+- A `git` executable inside the workspace (for example a workspace directory on `PATH`, or `~/bin/git` and asdf or mise shims when `-root` is your home directory) is refused.
+- A repository that uses `include.path` or `includeIf` in its local config gets a startup warning (`git context disabled: ...`) instead of the git context block.
+- Parallel task mode no longer runs `core.fsmonitor` helpers. macOS and Windows users with git's built-in monitor may see slower `status` in parallel task mode.
+- If a hook or filter found a helper through a workspace, relative or empty `PATH` entry (for example, direnv's `PATH_add bin`), install the helper in a trusted directory outside the workspace and add that directory to `PATH`.
+- Version-manager shims (asdf, mise) that pick the real git from files in the workspace remain a trust input, as does a program your config names by an absolute path inside the workspace.
+
+### Security — A bare repository a sandboxed command plants stays a documented limit on macOS (#803)
+
+A sandboxed command can still create a bare repository in the workspace (a directory holding `HEAD`, `objects` and `refs`) or change the config or hooks of an existing one. Host Git can discover a bare repository when run from that directory or below it, including when the bare repository is the workspace root. Its configuration can cause Git to run programs outside the sandbox. On Linux, after each Bubblewrap command Golem tries to rename a new bare repository's `HEAD` (#802). Host Git can discover the repository until that rename succeeds, and a failed check or rename leaves it live with a WARNING. A changed config or hooks of an existing bare repository is not set aside (#869).
+
+A Seatbelt rule for new `HEAD` entries in the workspace broke bare fixtures and operations that create entries named `head`. It still allowed a rename from private temp into the workspace. Extending the rule to private temp blocked that rename and broke Git dependencies in Cargo, direct Go module fetches, and Bundler. Both variants left the config and hooks of existing bare repositories writable, so neither rule shipped.
+
+#### What to do
+
+- With Git 2.38 or later, run `git config --global safe.bareRepository explicit` for your own Git commands.
+- Editors, IDEs, and scripts can pass `-c safe.bareRepository=explicit` on each host Git invocation, as Golem does.
+
+The setting rejects ordinary bare repositories discovered implicitly. Git still honors `--git-dir` and `GIT_DIR`, and can exempt paths it recognizes as `.git`, linked-worktree, or submodule metadata. See [What each backend enforces](docs/golem.md#what-each-backend-enforces).
+
+### Security — new Git machinery is set aside after the command, with a WARNING when that fails (#802)
+
+On Linux, Golem checks the pinned workspace after Bubblewrap foreground commands, background exits and failed starts, and post-write verifier runs. It tries to rename new Git metadata in place to `<name>.golem-held-<run id>`. For a new bare repository it renames the Git-valid `HEAD` and preserves the containing directory. On macOS, Seatbelt refuses writes to protected Git metadata during execution.
+
+Each rename produces a recovery note that Golem displays directly to the operator and includes in the tool result. A failed check or rename can leave metadata live and produces a WARNING. The command’s credential screen checks paths before they appear in notes. Restore a held entry by checking its contents and renaming it back, working from the last note upward. See the [Golem guide](docs/golem.md#new-git-machinery-after-a-bubblewrap-command) for overlapping jobs, reporting limits and host Git settings.
+
+### Added — Set a role's description, fallbacks and sampling options when creating, retargeting or forking it (#739)
+
+A host that forks a shared role onto a different model no longer has to keep the old model's note, sampling options and fallback chain. `config.SetRoleModelOpts` gains three optional fields, `Description *string`, `Fallbacks *[]string` and `Options *SamplingOptions`, which `AddRoleModel`, `SetRoleModel` and `ForkRoleModel` (through `ForkRoleModelOpts`) apply.
+
+- `nil` keeps today's behavior: zero on create, kept on retarget, copied from the source on fork. A fork with all three `nil` saves the same bytes as before.
+- A non-nil value replaces the role's value and is deep-copied. An empty value (`""`, an empty list, `SamplingOptions{}`) clears it, so the saved entry has no `description`, `fallbacks` or `options` key. An options value with any field set, including an explicit `temperature: 0`, is kept.
+- Fallbacks are validated as in `models.json` (known role, no self-reference, no cycle, compatible kind) and options likewise (finite `temperature` of at least 0, `0 < top_p <= 1`, `top_k` of at least 0). A description, fallback name or `think_tags` delimiter that is not valid UTF-8 is refused too. Each of these refusals is `model_invalid` and leaves the document unchanged; a NaN or infinite value is refused, not a panic. A bad option, description or fallback name names the role being written; a fallback cycle names the first role, in sorted order, whose fallback chain reaches the cycle, which need not be the role being written.
+- The three setters now refuse a target role name, provider, model or parameters string that is not valid UTF-8 as `invalid_argument`. Before, a provider or existing-role name like that was refused as not found; other malformed strings that reached the saved file were written with U+FFFD in place of the bad bytes, and a new role name could merge into an existing role named with U+FFFD.
+- Roles sharing one provider/model share its sampling defaults, so giving one of them options that differ from another's non-nil options is `selector_conflict`. A role with no options does not conflict, and clearing one role's options can leave a sibling's options in effect for that provider/model.
+- Replacing `options` keeps members of the saved `options` object that this version does not know (written by a newer go-llm) and drops known ones the new value does not set. Clearing `options` and saving removes the object.
+
+#### Upgrading
+
+- A positional (unkeyed) `SetRoleModelOpts{...}` literal no longer compiles; use field names.
+
+### Added — Declared read-only toolchain roots for the macOS Seatbelt sandbox (#722)
+
+A host can now declare folders outside the workspace that Seatbelt commands may read and run but never write, so a Go, git or Python toolchain can run under `-sandbox seatbelt`.
+
+#### Library
+
+- `agent/tools`: `SandboxConfig.ReadOnlyRoots`, `SandboxConfig.DeveloperDirectory`, `SandboxConfig.Env` (`[]SandboxEnv`, a closed table: `GOMODCACHE` inside a declared root, `GOPROXY=off`, `GOTOOLCHAIN=local`, `GOFLAGS=-buildvcs=false`) and `SandboxConfig.TempEnv` (`GOCACHE` under each command's private temp).
+- `SandboxConfig.Clone` copies every slice; `SandboxConfig.EffectiveEnv` lists every variable the backend adds; `CanonicalToolchainRoot` returns the canonical spelling a root must use; `ActiveDeveloperDirectory` (macOS) requires the standalone Command Line Tools to be selected.
+- `golem.CommandPermissions` gains `ReadOnlyRoots`, `DeveloperDirectory` and `Env`; the approval preview shows them.
+- Bubblewrap and the host runtime refuse all four fields with `ErrSandboxPolicy`. The exec constructors now wrap `ErrSandboxPolicy` too.
+
+#### Golem
+
+- New flags `-sandbox-read-root`, `-sandbox-env NAME=VALUE`, `-sandbox-temp-env NAME` and `-sandbox-developer-dir`, with a Go recipe in `docs/golem.md`.
+
+#### Limits
+
+- A declared root is a path, not a guarded copy: a process outside Golem can change its contents, so declare only trusted folders.
+- Admission refuses specific folders (home, `/private/tmp` and go-llm's own temp directories in it, broad system folders, credential folders, go-llm's own stores). That is not a proof that an admitted root holds nothing sensitive.
+- Declared roots must use canonical spellings. The CLI and `CanonicalToolchainRoot` reject paths containing a `..` component before resolving symlinks. A changed symlink requires a restart and a new approval.
+- The developer-directory link-ownership check is not the confinement boundary; the declared, admitted folder is. `go.work` workspaces with modules outside the workspace and cgo are not supported.
+
+### Fixed — A SQLite file: URI with a #fragment is refused before anything is created (#680)
+
+The RAG store (`rag.NewSQLiteStore` and `rag.OpenSQLiteStoreReadOnly`) and the routing-feedback store (`provider.OpenSQLiteFeedbackStore`) now refuse a `file:` URI with a non-empty `#fragment`, with an error naming the URI, before any file is touched. Before, the read-write openers could leave the database file behind when modernc rejected a connection parameter the fragment had been read into, and the read-only opener opened the file with the fragment in its query. A plain path containing `#` is unaffected: there `#` is part of the file name. llm-bench's `-judge-cache` still ignores a fragment, as SQLite does.
+
+### Added — golem workbench read-only operations board (#654)
+
+Added `golem workbench`, a foreground, read-only, pure-Go loopback browser host for Golem Workbench (superseding the unshipped `golem ops serve` design; see `CONTEXT.md`, `docs/adr/0001-golem-workbench-host-and-build-architecture.md`, and `docs/adr/0002-workbench-trust-and-provenance-boundaries.md`).
+
+- **Loopback HTTP shell (`internal/workbenchhttp`):** binds `127.0.0.1:0` with no address/port override, enforces exact `Host`, `Origin`, Fetch Metadata, raw origin-form path, `OPTIONS *` refusal, strict CSP/COOP/CORP/no-store headers on every response, single-use 256-bit `#k=` launch secrets (2-minute TTL), up to 8 active session tokens (12-hour inactivity expiry), 1 KiB strict-key JSON session exchange, and two-stage graceful shutdown within 5 seconds.
+- **Shared Go display core (`internal/opsview/display.go`, `internal/opsbackend`):** extracted `BuildBoardDisplay` so `golem ops` and `GET /api/v1/ops/board` share one Go-tested implementation of all honesty rules, and added `Collector.InitialObservations()` for non-blocking startup before tick 1 completes.
+- **Zero-build ES-module Ops board:** embedded native ES modules and inline SVG (`boot.js` synchronous `#k=` scrub and theme restore before child imports, `hashchange` re-auth with session-generation tracking and duplicate-secret deduplication, `sessionStorage` fallback banner, dark-graphite topbar with Golem vector mark and Light (Stone) / Dark (Obsidian) themes, accessible `.term-help` native popover tooltips with WCAG 1.4.13 fallbacks, shared multi-model residency & swap timeline SVG, deterministic Finding bar, master-detail models table & inspector with focus-preserving keyed reconciliation, 15m/1h stats toggle, `n >= 5`-gated prefill vs. decode latency split bar, redacted `Share report (.md)` preview/copy/download popover, and polite `aria-live` attention announcements).
+- **CLI integration (`cmd/golem/workbench.go`):** registered `golem workbench [-config <path>]` with non-TTY stdout refusal, terminal `Enter` link rotation and `r + Enter` session revocation, and unified per-file AST security guards covering `cmd/golem/workbench*.go` and `internal/workbenchhttp/*.go`.
+
 ## [0.8.0] - 2026-11-19
 
 ### Changed — v0.8.0 consumer upgrade notes (#823)

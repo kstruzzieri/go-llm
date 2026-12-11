@@ -1,3 +1,0 @@
-### Fixed — A SQLite file: URI with a #fragment is refused before anything is created (#680)
-
-The RAG store (`rag.NewSQLiteStore` and `rag.OpenSQLiteStoreReadOnly`) and the routing-feedback store (`provider.OpenSQLiteFeedbackStore`) now refuse a `file:` URI with a non-empty `#fragment`, with an error naming the URI, before any file is touched. Before, the read-write openers could leave the database file behind when modernc rejected a connection parameter the fragment had been read into, and the read-only opener opened the file with the fragment in its query. A plain path containing `#` is unaffected: there `#` is part of the file name. llm-bench's `-judge-cache` still ignores a fragment, as SQLite does.
