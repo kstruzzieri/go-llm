@@ -682,9 +682,12 @@ func TestRedactorKeepsOrdinaryLabelOutput(t *testing.T) {
 		{"bearer   aB3dE7fG9hJ2" + "kL4mN6pQ8rS0", "Bearer [REDACTED_SECRET]"},
 		{"-----BEGIN " + "RSA PRIVATE KEY-----\nabc\ndef\n-----END " + "RSA PRIVATE KEY-----\nafter", "[REDACTED_SECRET]\nafter"},
 		{"at 1796896132437 id 45320198" + "76543215 or 4532 0198 7654 3215", "at 1796896132437 id 45320198" + "76543215 or 4532 0198 7654 3215"},
-		// The scanner reports this quoted value as one finding with the key
-		// block in it. Only the block is taken from it, not the word after.
+		// The scanner reports these quoted values as one finding with the key
+		// block in it. Only the block is taken from it, not the surrounding text,
+		// even when that text carries partial PEM markers or dashes.
 		{`secret: "-----BEGIN ` + "PRIVATE KEY-----\nk\n-----END " + `PRIVATE KEY----- token" : hunter2`, `secret: "[REDACTED_SECRET] token" : [REDACTED_SECRET]`},
+		{`secret: "-----BEGIN ` + "PRIVATE KEY-----\nk\n-----END " + `PRIVATE KEY----- note abcdef123456 -----"`, `secret: "[REDACTED_SECRET] note abcdef123456 -----"`},
+		{`secret: "prefix -----BEGIN note -----BEGIN ` + "PRIVATE KEY-----\nk\n-----END " + `PRIVATE KEY-----"`, `secret: "[REDACTED_SECRET] -----BEGIN note [REDACTED_SECRET]"`},
 		// A value that is part of a path keeps the file name the path
 		// pattern leaves: its label is not one a pattern rewrites.
 		{"/home/me/token=abc/notes.txt", "[REDACTED_PATH]/notes.txt"},

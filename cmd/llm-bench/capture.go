@@ -763,15 +763,23 @@ const (
 // pathTrailing is the punctuation a path match loses from its end (pathBase).
 const pathTrailing = `.,;:`
 
+// PEM private-key block delimiters shared by privateKeyPattern and scannedKeyBlocks.
+const (
+	privateKeyBegin = `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`
+	privateKeyEnd   = `-----END [A-Z0-9 ]*PRIVATE KEY-----`
+)
+
 var (
-	absolutePathPattern  = regexp.MustCompile(`(?i)(?:/(?:Users|home|private|var|tmp|Volumes|opt|etc|usr|workspace|mnt)/[^\s,'"()]+)|(?:[A-Z]:\\[^\s,'"()]+)`)
-	secretPattern        = regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretValue)
-	authHeaderPattern    = regexp.MustCompile(`(?i)` + authLabel + authValue)
-	bearerPattern        = regexp.MustCompile(`(?i)` + bearerLabel + bearerValue)
-	tokenValuePattern    = regexp.MustCompile(`(?i)\b(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{16,})\b`)
-	urlCredentialPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^@\s/]+)@`)
-	privateKeyPattern    = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	emailPattern         = regexp.MustCompile(`(?i)\b[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}\b`)
+	absolutePathPattern    = regexp.MustCompile(`(?i)(?:/(?:Users|home|private|var|tmp|Volumes|opt|etc|usr|workspace|mnt)/[^\s,'"()]+)|(?:[A-Z]:\\[^\s,'"()]+)`)
+	secretPattern          = regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretValue)
+	authHeaderPattern      = regexp.MustCompile(`(?i)` + authLabel + authValue)
+	bearerPattern          = regexp.MustCompile(`(?i)` + bearerLabel + bearerValue)
+	tokenValuePattern      = regexp.MustCompile(`(?i)\b(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{16,})\b`)
+	urlCredentialPattern   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^@\s/]+)@`)
+	privateKeyPattern      = regexp.MustCompile(`(?s)` + privateKeyBegin + `.*?` + privateKeyEnd)
+	privateKeyBeginPattern = regexp.MustCompile(privateKeyBegin)
+	privateKeyEndPattern   = regexp.MustCompile(privateKeyEnd)
+	emailPattern           = regexp.MustCompile(`(?i)\b[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}\b`)
 )
 
 // Redact removes credentials and personal details from s. The patterns run in
@@ -922,8 +930,17 @@ func scannedKeyBlocks(s string) [][2]int {
 		// A finding that overlaps another kind spans both. Keep to the
 		// blocks: the rest is for the patterns.
 		block := s[f.Start:f.End]
-		from := max(strings.Index(block, "-----BEGIN "), 0)
-		spans = append(spans, [2]int{f.Start + from, f.Start + strings.LastIndex(block, "-----") + len("-----")})
+		from, to := 0, len(block)
+		if m := privateKeyBeginPattern.FindStringIndex(block); m != nil {
+			from = m[0]
+		}
+		if ends := privateKeyEndPattern.FindAllStringIndex(block, -1); len(ends) > 0 {
+			to = ends[len(ends)-1][1]
+		}
+		if from >= to {
+			from, to = 0, len(block)
+		}
+		spans = append(spans, [2]int{f.Start + from, f.Start + to})
 	}
 	return spans
 }
