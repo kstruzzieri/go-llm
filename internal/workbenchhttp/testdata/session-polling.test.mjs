@@ -6,19 +6,35 @@ import test from "node:test";
 import { start } from "../assets/app.js";
 import { helpTerm } from "../assets/dom.js";
 import { createOpsTab } from "../assets/tabs/ops.js";
+import { createRunsTab } from "../assets/tabs/runs.js";
+import { createProfilesTab } from "../assets/tabs/profiles.js";
 
 const session = "/api/v1/session";
 const meta = "/api/v1/meta";
 const board = "/api/v1/ops/board";
+const runsAPI = "/api/v1/runs";
+const configAPI = "/api/v1/config";
 
 function success(path) {
   switch (path) {
     case session:
       return Response.json({ token: "fixture" }, { status: 201 });
     case meta:
-      return Response.json({ mode: "read_only" });
+      return Response.json({
+        version: 1,
+        mode: "read_only",
+        tabs: [
+          { id: "ops", label: "Ops" },
+          { id: "runs", label: "Runs" },
+          { id: "profiles", label: "Profiles & Recipes" },
+        ],
+      });
     case board:
       return Response.json({ snapshot: {}, display: {} });
+    case runsAPI:
+      return Response.json({ version: 1, telemetry: { state: "empty", runs: [] }, receipts: { state: "not_present", receipts: [] }, display: {} });
+    case configAPI:
+      return Response.json({ version: 1, active: { profile: { id: "active", providers: [], roles: [] } }, profiles: { profiles: [] }, recipes: { recipes: [], problems: [] }, consult: { status: "disabled", consultants: [] }, display: {} });
     default:
       throw new Error("unexpected request " + path);
   }
@@ -83,15 +99,15 @@ function makeFakeDocument() {
   return { doc, elements };
 }
 
-function openWorkbench(t, respond) {
+function openWorkbench(t, respond, initialRoute = "#/ops") {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const { doc, elements } = makeFakeDocument();
   globalThis.document = doc;
   const view = new EventTarget();
-  const location = { hash: "#/ops", pathname: "/" };
+  const location = { hash: initialRoute, pathname: "/" };
   globalThis.window = Object.assign(view, {
     location,
-    history: { replaceState() { location.hash = "#/ops"; } },
+    history: { replaceState() { location.hash = initialRoute; } },
     sessionStorage: { setItem() {} },
     localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
     setTimeout, clearTimeout, setInterval, clearInterval,
@@ -101,7 +117,7 @@ function openWorkbench(t, respond) {
     delete globalThis.window;
     delete globalThis.document;
   });
-  start({ initialSecret: "first fixture" });
+  start({ initialSecret: "first fixture", initialRoute });
   return {
     elements,
     status: () => elements.get("ribbon-poll-state").textContent,
@@ -429,4 +445,290 @@ test("clicking a hover-opened helpTerm pins tooltip open instead of toggling it 
   btn.dispatchEvent(ev2);
   assert.equal(secondPrevented, false);
   assert.equal(tip._pinnedByClick, false);
+});
+
+test("cold-open deep link to #/runs survives /api/v1/meta and stays mounted across Ops polls", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const { doc, elements } = makeFakeDocument();
+  globalThis.document = doc;
+  const view = new EventTarget();
+  const location = { hash: "#/runs?run=r1", pathname: "/" };
+  globalThis.window = Object.assign(view, {
+    location,
+    history: { replaceState() {} },
+    sessionStorage: { setItem() {}, getItem() { return null; }, removeItem() {} },
+    localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+  });
+  const calls = t.mock.method(globalThis, "fetch", async (path) => success(path));
+  t.after(() => {
+    delete globalThis.window;
+    delete globalThis.document;
+  });
+
+  start({ initialSecret: "first fixture", initialRoute: "#/runs?run=r1" });
+  await nextTurn();
+  await nextTurn();
+
+  const mainChild = elements.get("main-content").children[0];
+  assert.equal(mainChild?.getAttribute("id"), "runs-tab-root", "Runs tab must stay mounted after Ops poll");
+  assert.ok(calls.mock.calls.some((c) => c.arguments[0] === runsAPI), "Runs tab should fetch /api/v1/runs");
+  assert.equal(elements.get("footer-endpoint").textContent, "GET /api/v1/runs");
+
+  // Advance another 2s Ops poll: Runs tab MUST stay mounted (never hijacked back to Ops).
+  t.mock.timers.tick(2000);
+  await nextTurn();
+  assert.equal(elements.get("main-content").children[0]?.getAttribute("id"), "runs-tab-root");
+});
+
+test("Profiles What-if outage simulator is strictly in-memory (zero HTTP) and labels simulated state", t => {
+  const { doc } = makeFakeDocument();
+  globalThis.document = doc;
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("What-if simulator must never emit HTTP requests");
+  });
+  t.after(() => { delete globalThis.document; });
+
+  const tab = createProfilesTab();
+  tab.render({
+    active: { ready: true, revision: "abc12345" },
+    profiles: {
+      profiles: [{
+        id: "active",
+        label: "Active models.json",
+        provenance: "active",
+        providers: [
+          { name: "local", endpoint: "http://127.0.0.1:8080", api_format: "openai-compat", loopback: true, ops_state: "ok", auth_kind: "none", auth_label: "None (loopback)" },
+          { name: "ollama", endpoint: "http://localhost:11434", api_format: "ollama", loopback: true, ops_state: "ok", auth_kind: "none", auth_label: "None (loopback)" },
+        ],
+        roles: [{
+          use_case: "chat",
+          primary: "local/qwen3:8b",
+          primary_provider: "local",
+          primary_model: "qwen3:8b",
+          fallbacks: [{ selector: "ollama/llama3:latest", provider: "ollama", backend_model: "llama3:latest", reachability: "ok", is_fallback: true }],
+          chain: [
+            { selector: "local/qwen3:8b", provider: "local", backend_model: "qwen3:8b", reachability: "ok", is_fallback: false },
+            { selector: "ollama/llama3:latest", provider: "ollama", backend_model: "llama3:latest", reachability: "ok", is_fallback: true },
+          ],
+          health: "primary_reachable",
+          health_label: "Primary reachable",
+        }],
+      }],
+    },
+    recipes: { state: "empty", recipes: [], problems: [] },
+    consult: { status: "disabled", consultants: [] },
+    display: { headline: "All 1 observed local route(s) reachable on primary", tone: "ok", finding_text: "1 primary reachable", markdown_report: "# Report" },
+  });
+
+  const toggleBtn = findByClass("whatif-toggle", tab.root);
+  assert.ok(toggleBtn, "expected what-if toggle button for local provider");
+  toggleBtn.dispatchEvent(new Event("click"));
+
+  const text = collectText(tab.root);
+  assert.match(text, /Simulated — live backends untouched/);
+  assert.match(text, /\(Simulated\) Fallback available/);
+  assert.equal(fetchMock.mock.calls.length, 0, "What-if simulator must emit zero HTTP calls");
+});
+
+test("Profiles What-if simulator reports Unknown instead of Blocked when fallback reachability is unobserved", t => {
+  const { doc } = makeFakeDocument();
+  globalThis.document = doc;
+  t.after(() => { delete globalThis.document; });
+
+  const tab = createProfilesTab();
+  tab.render({
+    active: { ready: true, revision: "abc12345" },
+    profiles: {
+      profiles: [{
+        id: "active",
+        label: "Active models.json",
+        provenance: "active",
+        providers: [
+          { name: "local", endpoint: "http://127.0.0.1:8080", api_format: "openai-compat", loopback: true, ops_state: "ok", auth_kind: "none", auth_label: "None (loopback)" },
+          { name: "direct", endpoint: "http://127.0.0.1:8081", api_format: "openai-compat", loopback: true, ops_state: "not_observed", auth_kind: "none", auth_label: "None (loopback)" },
+        ],
+        roles: [{
+          use_case: "chat",
+          primary: "local/qwen3:8b",
+          primary_provider: "local",
+          primary_model: "qwen3:8b",
+          fallbacks: [{ selector: "direct/qwen3:4b", provider: "direct", backend_model: "qwen3:4b", reachability: "not_observed", is_fallback: true }],
+          chain: [
+            { selector: "local/qwen3:8b", provider: "local", backend_model: "qwen3:8b", reachability: "ok", is_fallback: false },
+            { selector: "direct/qwen3:4b", provider: "direct", backend_model: "qwen3:4b", reachability: "not_observed", is_fallback: true },
+          ],
+          health: "primary_reachable",
+          health_label: "Primary reachable",
+        }],
+      }],
+    },
+    recipes: { state: "empty", recipes: [], problems: [] },
+    consult: { status: "disabled", consultants: [] },
+    display: { headline: "All 1 observed local route(s) reachable on primary", tone: "ok", finding_text: "1 primary reachable", markdown_report: "# Report" },
+  });
+
+  // Toggle only "local" down -> fallback "direct" is not_observed, so health must be Unknown, not Blocked.
+  const toggles = [];
+  (function walk(n) {
+    const cls = String(n.className || "").split(/\s+/);
+    if (cls.includes("whatif-toggle")) toggles.push(n);
+    for (const c of n.children || []) walk(c);
+  })(tab.root);
+  assert.equal(toggles.length, 2);
+  toggles[0].dispatchEvent(new Event("click"));
+
+  let text = collectText(tab.root);
+  assert.match(text, /\(Simulated\) Unknown \(not observed\)/);
+  assert.doesNotMatch(text, /\(Simulated\) Blocked/);
+  assert.match(text, /1 unknown across 1 use case\(s\)/);
+
+  // Now also simulate "direct" down -> all hops unreachable -> Blocked.
+  const refreshedToggles = [];
+  (function walk(n) {
+    const cls = String(n.className || "").split(/\s+/);
+    if (cls.includes("whatif-toggle")) refreshedToggles.push(n);
+    for (const c of n.children || []) walk(c);
+  })(tab.root);
+  refreshedToggles[1].dispatchEvent(new Event("click"));
+  text = collectText(tab.root);
+  assert.match(text, /\(Simulated\) Blocked \(unreachable\)/);
+});
+
+test("Runs tab renders recorded waterfall, point markers, and independent receipt ledger", t => {
+  const { doc } = makeFakeDocument();
+  globalThis.document = doc;
+  t.after(() => { delete globalThis.document; });
+
+  const tab = createRunsTab();
+  tab.render({
+    telemetry: {
+      state: "ok",
+      runs: [{
+        run_id: "run-937",
+        status: "completed",
+        duration_ms: 500,
+        steps: 1,
+        tool_calls: 1,
+        max_used_pct: 0.42,
+        timing_source: "recorded",
+        primary_model: "local/qwen3:8b",
+        spans: [
+          { span_id: "s-stage", kind: "runtime_stage", step: 0, label: "assemble", offset_ms: 0, duration_ms: 0, point_marker: true },
+          { span_id: "s-step", kind: "model_step", step: 0, label: "local/qwen3:8b", provider: "local", backend_model: "qwen3:8b", offset_ms: 10, duration_ms: 300, point_marker: false },
+          { span_id: "s-tool", kind: "tool_call", step: 0, label: "read_file", tool_name: "read_file", offset_ms: 315, duration_ms: 80, point_marker: false, invoked: true },
+        ],
+        pressure_points: [{ step: 0, offset_ms: 10, used_pct: 0.42, cached_reported: true, cached_ratio: 0.75 }],
+      }],
+    },
+    receipts: {
+      state: "ok",
+      key_state: "available",
+      receipts: [{ sequence: 1, mutation_id: "MUT123", timestamp: "2026-12-10T12:00:00Z", status: "verified_applied", operation: "modify", before_hash_short: "aaaa", after_hash_short: "bbbb" }],
+    },
+    display: {
+      summary_line: "1 recent runs",
+      telemetry_scope_notice: "Global user telemetry",
+      receipts_scope_notice: "Current workspace ledger",
+      traces_disclosure: "Stage 2 -include-traces",
+      receipts_headline: "1/1 recent workspace receipts verified",
+      receipts_tone: "ok",
+      runs: [{ run_id: "run-937", headline: "Completed cleanly", tone: "ok", finding_text: "1 step", timing_notice: "Recorded", markdown_report: "# Run 937" }],
+    },
+  });
+
+  const text = collectText(tab.root);
+  assert.match(text, /run-937/);
+  assert.match(text, /Verified \(applied\)/);
+  assert.match(text, /Stage 2 -include-traces/);
+  assert.equal(tab.buildMarkdownReport(), "# Run 937");
+  const inspect = findVisible(tab.root, node => node.getAttribute("aria-label") === "Inspect span");
+  assert.equal(inspect.tagName, "SELECT");
+  inspect.value = "s-tool";
+  inspect.dispatchEvent(new Event("change"));
+  assert.equal(inspect.value, "s-tool");
+  assert.ok(findVisible(tab.root, node => node.textContent === "s-tool"));
+});
+
+function findVisible(node, match) {
+  if (node.hidden) return undefined;
+  if (match(node)) return node;
+  for (const child of node.children || []) {
+    const found = findVisible(child, match);
+    if (found) return found;
+  }
+}
+
+for (const [route, api] of [["#/profiles", configAPI], ["#/runs", runsAPI]]) {
+  test(route + " retries a failed cold load and lets a slow response finish across polls", async t => {
+    let attempts = 0;
+    let finished = 0;
+    const app = openWorkbench(t, (path, { signal }) => {
+      if (path !== api) return success(path);
+      if (++attempts === 1) return new Response(null, { status: 503 });
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          finished++;
+          resolve(success(path));
+        }, 3000);
+        signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        });
+      });
+    }, route);
+    await nextTurn();
+    for (let i = 0; i < 6; i++) {
+      t.mock.timers.tick(1000);
+      await nextTurn();
+    }
+    assert.ok(app.requests(board) >= 3);
+    assert.ok(finished > 0, "polls must allow the retried request to finish");
+  });
+}
+
+test("Runs matches provider and model together, and offers the report with no matching runs", t => {
+  globalThis.document = makeFakeDocument().doc;
+  t.after(() => { delete globalThis.document; });
+  const tab = createRunsTab();
+  const params = new URLSearchParams({ provider: "alpha", model: "org/model" });
+  tab.applyRoute(params);
+  tab.render({
+    telemetry: { runs: [
+      { run_id: "alpha-run", models: ["alpha/org/model"] },
+      { run_id: "beta-run", models: ["beta/org/model"] },
+    ] },
+    receipts: { state: "ok", receipts: [] },
+    display: { default_markdown_report: "# Receipts" },
+  });
+  assert.match(collectText(tab.root), /alpha-run/);
+  assert.doesNotMatch(collectText(tab.root), /beta-run/);
+  params.set("provider", "other");
+  tab.applyRoute(params);
+  assert.ok(findVisible(tab.root, n => n.textContent === "Share report (.md)"));
+  assert.equal(tab.buildMarkdownReport(), "# Receipts");
+});
+
+test("Profiles links to Ops only for a matched endpoint and supports keyboard diagram selection", t => {
+  globalThis.document = makeFakeDocument().doc;
+  t.after(() => { delete globalThis.document; });
+  const tab = createProfilesTab({ onNavigate() {} });
+  function profile(id, port, matched) {
+    return {
+      id, label: id, provenance: id === "active" ? "active" : "user",
+      providers: [{ name: "local", endpoint: "http://localhost:" + port, loopback: true, ops_matched: matched }],
+      roles: [{ use_case: "chat", primary: "local/org/model", primary_provider: "local", primary_model: "org/model", chain: [] }],
+    };
+  }
+  tab.render({ profiles: { profiles: [profile("active", 8000, true), profile("user/saved", 9000, false)] } });
+  const link = n => n.textContent === "Inspect in Ops →";
+  assert.ok(findVisible(tab.root, link));
+  tab.applyRoute(new URLSearchParams({ profile: "user/saved" }));
+  assert.equal(findVisible(tab.root, link), undefined);
+  const select = findVisible(tab.root, n => n.tagName === "SELECT" && n.getAttribute("aria-label") === "Focus route diagram");
+  assert.ok(select);
+  const value = select.children.at(-1).getAttribute("value");
+  select.value = value;
+  select.dispatchEvent(new Event("change"));
+  assert.equal(select.value, value);
 });

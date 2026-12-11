@@ -87,6 +87,25 @@ export function setClassIfChanged(node, cls) {
   }
 }
 
+export function parseHashRoute(hash) {
+  const raw = typeof hash === "string" && hash.startsWith("#/") ? hash.slice(2) : "ops";
+  const qIdx = raw.indexOf("?");
+  const tabPart = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).split(/[/?#]/)[0] || "ops";
+  const params = new URLSearchParams(qIdx >= 0 ? raw.slice(qIdx + 1) : "");
+  return { tab: tabPart, params };
+}
+
+export function buildHashRoute(tab, paramsObj = {}) {
+  const parts = [];
+  for (const [k, v] of Object.entries(paramsObj)) {
+    if (v === undefined || v === null || v === "") {
+      continue;
+    }
+    parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+  }
+  return parts.length > 0 ? `#/${encodeURIComponent(tab)}?${parts.join("&")}` : `#/${encodeURIComponent(tab)}`;
+}
+
 // formatAgeMs mirrors opsview.FormatAge for local 1 s monotonic ticking.
 export function formatAgeMs(ms) {
   const clamped = Math.max(0, Number(ms) || 0);
@@ -224,6 +243,46 @@ export const FIELD_HELP = {
   latencySplit: {
     title: "Prefill vs. decode split",
     body: "Estimates how much of median request time went into reading the prompt (prefill) versus generating tokens (decode). Only drawn when n ≥ 5 retained samples exist for both.",
+  },
+  telemetryScope: {
+    title: "Run Telemetry scope",
+    body: "Read from the user's global telemetry.jsonl across workspaces. Carries content-light timing, token, pressure, and tool metadata only — never prompts, file contents, or tool outputs.",
+  },
+  timingSource: {
+    title: "Span timing source",
+    body: "Recorded timing uses per-span started_at timestamps so parallel tool calls show genuine overlap. Legacy v2 runs without child started_at are laid out sequentially from durations.",
+  },
+  promptCache: {
+    title: "Prompt cache hit ratio",
+    body: "Fraction of prompt tokens served from backend KV cache when reported by the provider. Reads not reported when a backend omits cache counters.",
+  },
+  contextPressure: {
+    title: "Context pressure",
+    body: "Percentage of effective model input budget occupied during assembly at each step, aligned with the span waterfall clock.",
+  },
+  mutationReceipts: {
+    title: "Workspace Mutation Receipts",
+    body: "Independent Ed25519-signed ledger in the current workspace's checkpoints database (last 100 rows). Verifies signature and workspace binding without exposing file paths, goals, or prior bytes.",
+  },
+  routeHealth: {
+    title: "Live route health",
+    body: "Computed offline by joining configured primary and fallback providers against live Ops backend reachability. Unloaded local models stay honest and are never marked ineligible.",
+  },
+  whatIfOutage: {
+    title: "What-if outage simulator",
+    body: "Strictly in-memory browser simulation to preview fallback blast radius if a local provider goes down. Sends zero HTTP requests and never modifies live backends or config.",
+  },
+  authRef: {
+    title: "Credential reference",
+    body: "Shows whether a provider uses no key, an ${ENV_VAR} reference (boolean set/unset only), or a redacted literal key. Secret values never cross the Workbench boundary.",
+  },
+  slashRecipes: {
+    title: "Slash Recipes",
+    body: "Metadata-only view of valid *.recipe.json files in Golem's commands directory. Prompt goals, context blocks, and input default values are withheld in Stage 1.",
+  },
+  consultStatus: {
+    title: "/consult adapters",
+    body: "Read-only status from consultants.json showing adapter, model, transport, and trust flags. Executable paths, argv, and SHA-256 digests are withheld.",
   },
 };
 

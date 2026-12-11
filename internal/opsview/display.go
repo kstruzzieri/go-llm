@@ -21,13 +21,24 @@ const CoverageNote = "stats are llama-swap's retained history (all clients); act
 // must escape for its own output medium (opsCell for terminal, textContent for
 // DOM).
 type BoardDisplay struct {
-	ConfigRevisionShort string            `json:"config_revision_short"`
-	BackendSummary      string            `json:"backend_summary"`
-	Backends            []BackendDisplay  `json:"backends"`
-	Models              []ModelDisplay    `json:"models"`
-	Finding             OpsFindingDisplay `json:"finding"`
-	Timeline            TimelineDisplay   `json:"timeline"`
-	CoverageNote        string            `json:"coverage_note"`
+	ConfigRevisionShort string               `json:"config_revision_short"`
+	ConfigNotice        *ConfigNoticeDisplay `json:"config_notice,omitempty"`
+	BackendSummary      string               `json:"backend_summary"`
+	Backends            []BackendDisplay     `json:"backends"`
+	Models              []ModelDisplay       `json:"models"`
+	Finding             OpsFindingDisplay    `json:"finding"`
+	Timeline            TimelineDisplay      `json:"timeline"`
+	CoverageNote        string               `json:"coverage_note"`
+}
+
+// ConfigNoticeDisplay carries an additive bounded configuration notice (such
+// as a live-reload parse failure or duplicate-key read-only warning) on
+// BoardDisplay without mutating frozen opsview.Snapshot v1.
+type ConfigNoticeDisplay struct {
+	Tone    string `json:"tone"`
+	Code    string `json:"code"`
+	Subject string `json:"subject,omitempty"`
+	Message string `json:"message"`
 }
 
 // OpsFindingDisplay holds the deterministic one-line operational finding

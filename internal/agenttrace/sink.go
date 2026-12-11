@@ -60,6 +60,13 @@ func (s *TelemetrySink) record(v any) {
 	}
 }
 
+func formatStartedAt(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
 func (s *TelemetrySink) OnStep(_ context.Context, e agent.StepEvent) error {
 	span := modelStepSpan{
 		SchemaVersion: SchemaVersion,
@@ -68,6 +75,7 @@ func (s *TelemetrySink) OnStep(_ context.Context, e agent.StepEvent) error {
 		ParentID:      s.runID + "-run",
 		Kind:          "model_step",
 		Step:          e.Index,
+		StartedAt:     formatStartedAt(e.StartedAt),
 		DurationMS:    ms(e.Latency),
 		Usage: usageLite{
 			Prompt:     e.Response.Usage.PromptTokens,
@@ -112,6 +120,7 @@ func (s *TelemetrySink) OnToolResult(_ context.Context, e agent.ToolResultEvent)
 		ParentID:      fmt.Sprintf("%s-step-%d", s.runID, e.Step),
 		Kind:          "tool_call",
 		Step:          e.Step,
+		StartedAt:     formatStartedAt(e.StartedAt),
 		Name:          e.Call.Function.Name,
 		Effect:        effectString(e.Effect.Class),
 		Invoked:       e.Invoked,
@@ -160,6 +169,7 @@ func (s *TelemetrySink) OnPressure(_ context.Context, e agent.PressureEvent) err
 		Kind:            "runtime_stage",
 		Stage:           "assemble",
 		Step:            e.Step,
+		StartedAt:       formatStartedAt(e.StartedAt),
 		Level:           p.Level.String(),
 		Cause:           p.Cause.String(),
 		Mitigation:      p.Mitigation.String(),
@@ -191,6 +201,7 @@ func (s *TelemetrySink) OnContextAssembly(_ context.Context, e agent.ContextAsse
 		ParentID:           s.runID + "-run",
 		Kind:               "context_assembly",
 		Step:               e.Step,
+		StartedAt:          formatStartedAt(e.StartedAt),
 		MaxTokens:          tr.MaxTokens,
 		UsedTokens:         tr.EstimatedTokensUsed,
 		FreeTokens:         tr.EstimatedTokensFree,

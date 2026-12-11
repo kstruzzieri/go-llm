@@ -14,6 +14,7 @@ import (
 	"time"
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/signing"
 )
@@ -81,8 +82,7 @@ func checkpointDBPath(getenv func(string) string, root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	hash := strings.TrimPrefix(workspaceID(root), "workspace:")
-	return filepath.Join(base, "golem", "checkpoints", hash+".db"), nil
+	return datadir.CheckpointDBPath(base, root), nil
 }
 
 // openCheckpointStore acquires this workspace's exclusive checkpoint lease,

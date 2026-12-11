@@ -24,6 +24,7 @@ type StepEvent struct {
 	RouteOutcome *provider.RouteOutcome
 	Pressure     Pressure
 	Latency      time.Duration
+	StartedAt    time.Time
 }
 
 // ToolCallEvent reports a tool about to be invoked (post-approval). Call and
@@ -67,7 +68,8 @@ type ToolResultEvent struct {
 	// Blocked mirrors ToolCallRecord.Blocked (#436). Result is the final
 	// observation the model will see (replaced or annotated), as a private
 	// clone: writing to it does not change State.
-	Blocked bool
+	Blocked   bool
+	StartedAt time.Time
 }
 
 // ToolResultObserver is an OPTIONAL extension of Observer. When an Observer also
@@ -94,8 +96,9 @@ type PressureObserver interface {
 
 // PressureEvent reports the per-turn context pressure computed during assembly.
 type PressureEvent struct {
-	Step     int
-	Pressure Pressure
+	Step      int
+	Pressure  Pressure
+	StartedAt time.Time
 }
 
 // ThinkingEvent reports a streamed reasoning delta from the model, separated
@@ -117,8 +120,9 @@ type ThinkingObserver interface {
 // ContextAssemblyEvent is one mixed assembly's content-free trace, tagged with
 // the step whose model call it assembled.
 type ContextAssemblyEvent struct {
-	Step  int
-	Trace ContextAssemblyTrace
+	Step      int
+	Trace     ContextAssemblyTrace
+	StartedAt time.Time
 }
 
 // ContextAssemblyObserver is an OPTIONAL extension of Observer. When an Observer

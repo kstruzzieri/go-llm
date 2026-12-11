@@ -2,14 +2,13 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
 
+	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/memory"
 	_ "modernc.org/sqlite"
 )
@@ -18,8 +17,7 @@ import (
 // canonical root), matching resolveSessionID's default branch so session and
 // memory agree on workspace identity.
 func workspaceID(root string) string {
-	sum := sha256.Sum256([]byte(root))
-	return "workspace:" + hex.EncodeToString(sum[:])[:16]
+	return "workspace:" + datadir.WorkspaceKey(root)
 }
 
 // memoryDBPath locates the memory DB OUTSIDE the repo, under the per-user data

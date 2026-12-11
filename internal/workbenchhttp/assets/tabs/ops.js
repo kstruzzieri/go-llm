@@ -12,6 +12,7 @@ import {
   formatAgeMs,
   reconcileKeyed,
   helpTerm,
+  buildHashRoute,
 } from "../dom.js";
 
 // Composite key prevents collisions when provider names contain ":".
@@ -454,7 +455,7 @@ function renderLoadsSvg(loads, loadsSummary, generatedAt) {
   return svg;
 }
 
-export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
+export function createOpsTab({ onShareReport = null, onAnnounce = null, onNavigate = null } = {}) {
   const root = el("div", { className: "ops-view" });
 
   let latestBoard = null;
@@ -462,6 +463,7 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
   let filterText = "";
   let showBackendOnly = true;
   let selectedModelKey = null;
+  let pendingRoute = null;
   let visiblePairs = [];
   let lastTimelineSig = "";
   let lastSplitSig = "";
@@ -813,6 +815,51 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
     },
   });
 
+  const inspectRunsBtn = el("button", {
+    className: "inline-link",
+    text: "Inspect runs →",
+    attrs: { type: "button" },
+    events: {
+      click: () => {
+        const pair = findSelectedPair();
+        if (!pair || typeof onNavigate !== "function") {
+          return;
+        }
+        onNavigate(
+          buildHashRoute("runs", {
+            provider: pair.model.provider || "",
+            model: pair.model.backend_model || "",
+          })
+        );
+      },
+    },
+  });
+
+  const inspectProfilesBtn = el("button", {
+    className: "inline-link",
+    text: "Inspect roles in Profiles →",
+    attrs: { type: "button" },
+    events: {
+      click: () => {
+        const pair = findSelectedPair();
+        if (!pair || typeof onNavigate !== "function") {
+          return;
+        }
+        const firstRole =
+          Array.isArray(pair.model.used_by) && pair.model.used_by.length > 0
+            ? pair.model.used_by[0].use_case || ""
+            : "";
+        onNavigate(
+          buildHashRoute("profiles", {
+            profile: "active",
+            role: firstRole,
+            provider: pair.model.provider || "",
+          })
+        );
+      },
+    },
+  });
+
   const inspBody = el(
     "div",
     {},
@@ -830,7 +877,7 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
     inspStatsBlock,
     inspSplitBlock,
     inspLoadsBlock,
-    el("div", { className: "link-row" }, copyJsonBtn)
+    el("div", { className: "link-row" }, inspectRunsBtn, inspectProfilesBtn, copyJsonBtn)
   );
   inspBody.hidden = true;
 
@@ -1234,6 +1281,57 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
     }
   }
 
+  function applyRoute(params) {
+    if (!params) {
+      return;
+    }
+    const provider = params.get("provider") || "";
+    const model = params.get("model") || "";
+    const configured = params.get("configured");
+    if (!provider && !model) {
+      return;
+    }
+    pendingRoute = { provider, model, configured };
+    if (configured === "0" && !showBackendOnly) {
+      showBackendOnly = true;
+      backendOnlyCheckbox.checked = true;
+    }
+    if (latestBoard) {
+      tryResolvePendingRoute();
+      rerenderModelsAndInspector();
+      renderTimeline();
+    }
+  }
+
+  function tryResolvePendingRoute() {
+    if (!pendingRoute || !latestBoard) {
+      return;
+    }
+    const models = Array.isArray(latestBoard.snapshot?.models) ? latestBoard.snapshot.models : [];
+    const wantCfg =
+      pendingRoute.configured === "1" ? true : pendingRoute.configured === "0" ? false : null;
+    const match =
+      models.find(
+        (m) =>
+          (wantCfg === null || Boolean(m.configured) === wantCfg) &&
+          String(m.provider || "") === pendingRoute.provider &&
+          String(m.backend_model || "") === pendingRoute.model
+      ) ||
+      models.find(
+        (m) =>
+          String(m.provider || "") === pendingRoute.provider &&
+          String(m.backend_model || "") === pendingRoute.model
+      );
+    if (match) {
+      selectedModelKey = modelCompositeKey(match);
+      if (filterText) {
+        filterText = "";
+        filterInput.value = "";
+      }
+      pendingRoute = null;
+    }
+  }
+
   function clearFilter() {
     filterText = "";
     filterInput.value = "";
@@ -1339,6 +1437,7 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
     setTextIfChanged(findingText, finding.text || "");
 
     // 4. Models master-detail + shared swap timeline
+    tryResolvePendingRoute();
     rerenderModelsAndInspector();
     renderTimeline();
   }
@@ -1346,6 +1445,7 @@ export function createOpsTab({ onShareReport = null, onAnnounce = null } = {}) {
   return {
     root,
     render,
+    applyRoute,
     setWindow,
     toggleWindow,
     stepSelection,

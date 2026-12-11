@@ -132,6 +132,7 @@ type modelStepSpan struct {
 	ParentID      string       `json:"parent_id"`
 	Kind          string       `json:"kind"` // "model_step"
 	Step          int          `json:"step"`
+	StartedAt     string       `json:"started_at,omitempty"`
 	DurationMS    float64      `json:"duration_ms"`
 	Model         string       `json:"model,omitempty"`
 	PlannedModel  string       `json:"planned_model,omitempty"`
@@ -148,6 +149,7 @@ type toolCallSpan struct {
 	ParentID      string `json:"parent_id"`
 	Kind          string `json:"kind"` // "tool_call"
 	Step          int    `json:"step"`
+	StartedAt     string `json:"started_at,omitempty"`
 	Name          string `json:"name"`
 	Effect        string `json:"effect,omitempty"`
 	Invoked       bool   `json:"invoked"`
@@ -180,6 +182,7 @@ type runtimeStageSpan struct {
 	Kind          string  `json:"kind"`
 	Stage         string  `json:"stage"`
 	Step          int     `json:"step"`
+	StartedAt     string  `json:"started_at,omitempty"`
 	Level         string  `json:"level"`
 	Cause         string  `json:"cause"`
 	Mitigation    string  `json:"mitigation"`
@@ -217,6 +220,7 @@ type contextAssemblySpan struct {
 	ParentID           string `json:"parent_id"`
 	Kind               string `json:"kind"` // "context_assembly"
 	Step               int    `json:"step"`
+	StartedAt          string `json:"started_at,omitempty"`
 	MaxTokens          int    `json:"max_tokens"`
 	UsedTokens         int    `json:"used_tokens"`
 	FreeTokens         int    `json:"free_tokens"`

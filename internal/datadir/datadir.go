@@ -4,6 +4,8 @@
 package datadir
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"path/filepath"
 )
@@ -50,4 +52,15 @@ func SessionDBPath(getenv func(string) string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(base, "golem", "sessions.db"), nil
+}
+
+// WorkspaceKey returns the on-disk identifier for a canonical workspace root.
+func WorkspaceKey(canonicalRoot string) string {
+	sum := sha256.Sum256([]byte(canonicalRoot))
+	return hex.EncodeToString(sum[:8])
+}
+
+// CheckpointDBPath locates the checkpoint ledger for a canonical workspace root.
+func CheckpointDBPath(base, canonicalRoot string) string {
+	return filepath.Join(base, "golem", "checkpoints", WorkspaceKey(canonicalRoot)+".db")
 }

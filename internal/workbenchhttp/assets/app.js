@@ -2,9 +2,12 @@
 // - Owns hashchange re-auth with strict #k=<43-char base64url> matching and sync scrub
 // - Tracks monotonic sessionGen to discard late responses (including stale 401s)
 // - Stores token in memory first, sessionStorage second (try/catch fallback banner)
-// - Polls GET /api/v1/ops/board every 2 s (max 1 in flight, 5 s timeout), ticks ages locally every 1 s
-// - Wires Light/Dark/System appearance, Pause/Resume, keyboard shortcuts, and Share report (.md) popover
-// - Separates console connection lost, session ended (401), clock-skew stale, and backend errors.
+// - Preserves deep links before /api/v1/meta loads and mounts only the active tab
+// - Maintains per-endpoint AbortController map so tab fetches never cancel Ops polling
+// - Polls GET /api/v1/ops/board every 2 s, refreshes /api/v1/config on revision /
+//   config_notice / backend-reachability digest changes, and loads /api/v1/runs on demand
+// - Wires Light/Dark/System appearance, Pause/Resume, tab-scoped keyboard shortcuts,
+//   and dynamic per-tab Share report (.md) popover + footer provenance.
 
 import {
   el,
@@ -12,8 +15,11 @@ import {
   setClassIfChanged,
   formatAgeMs,
   reconcileKeyed,
+  parseHashRoute,
 } from "./dom.js";
 import { createOpsTab } from "./tabs/ops.js";
+import { createRunsTab } from "./tabs/runs.js";
+import { createProfilesTab } from "./tabs/profiles.js";
 
 const LAUNCH_HASH_RE = /^#k=([A-Za-z0-9_-]{43})$/;
 const SESSION_STORAGE_KEY = "golem.workbench.session";
@@ -38,33 +44,44 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   const announcerEl = document.getElementById("live-announcer");
   const mainEl = document.getElementById("main-content");
   const footerEl = document.getElementById("coverage-footer");
+  const footerEndpointEl = document.getElementById("footer-endpoint");
 
   let token = null;
   let lastSubmittedSecret = null;
   let sessionGen = 0;
   let metaLoaded = false;
-  let tabs = [{ id: "ops", label: "Ops" }];
+  let tabs = [
+    { id: "ops", label: "Ops" },
+    { id: "runs", label: "Runs" },
+    { id: "profiles", label: "Profiles & Recipes" },
+  ];
   let currentRoute =
     typeof initialRoute === "string" && initialRoute.startsWith("#/")
       ? initialRoute
       : "#/ops";
-  let activeTabId = parseTabFromRoute(currentRoute);
+  let activeTabId = parseHashRoute(currentRoute).tab;
+  let mountedTabId = null;
   let pollTimer = null;
   let ageTimer = null;
-  let inFlight = false;
-  let activeAbort = null;
-  let hasMountedOps = false;
+  let opsInFlight = false;
+  const activeAborts = new Map();
   let paused = false;
   let awaitingResumePoll = false;
   let lastReceiptMono = null;
   let lastReceiptWall = null;
   let degradedReason = null; // null | "connection_lost" | "clock_skew"
   let serverTimingUncertain = false;
+  let configNotice = null;
   let sessionEnded = false;
   let storageWarning = false;
   let bootstrapError = null;
   let lastBannerSig = "";
   let lastAnnouncedAttentionKey = null;
+  let lastOpsCoverageNote = "";
+  let configTriggerDigest = "";
+  let loadedConfigDigest = "";
+  let runsLoaded = false;
+  let configLoaded = false;
 
   function announceMessage(msg) {
     if (!announcerEl) {
@@ -73,13 +90,39 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     setTextIfChanged(announcerEl, msg);
   }
 
+  function activeReportMeta() {
+    if (activeTabId === "runs") {
+      return {
+        title: "Share Runs telemetry report (.md)",
+        filename: "golem-workbench-runs-report.md",
+        markdown: runsTab.buildMarkdownReport(),
+      };
+    }
+    if (activeTabId === "profiles") {
+      return {
+        title: "Share Profiles & Recipes report (.md)",
+        filename: "golem-workbench-profiles-report.md",
+        markdown: profilesTab.buildMarkdownReport(),
+      };
+    }
+    return {
+      title: "Share Ops snapshot (.md)",
+      filename: "golem-workbench-ops-report.md",
+      markdown: opsTab.buildMarkdownReport(),
+    };
+  }
+
   function openReportPopover() {
     const pop = document.getElementById("report-popover");
+    const titleEl = document.getElementById("report-popover-title");
     const preview = document.getElementById("report-preview");
     const copyBtn = document.getElementById("report-copy-btn");
-    const md = opsTab.buildMarkdownReport();
+    const rep = activeReportMeta();
+    if (titleEl) {
+      setTextIfChanged(titleEl, rep.title);
+    }
     if (preview) {
-      setTextIfChanged(preview, md);
+      setTextIfChanged(preview, rep.markdown);
     }
     if (copyBtn) {
       setTextIfChanged(copyBtn, "Copy to clipboard");
@@ -93,23 +136,102 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     }
   }
 
+  function navigateTo(route) {
+    if (typeof route !== "string" || !route.startsWith("#/")) {
+      return;
+    }
+    currentRoute = route;
+    if (window.location && window.location.hash !== route) {
+      window.location.hash = route;
+      // In minimal test harnesses where hash assignment does not fire hashchange,
+      // apply immediately; idempotent if hashchange also fires.
+      applyRouteState(route);
+      return;
+    }
+    applyRouteState(route);
+  }
+
   const opsTab = createOpsTab({
     onShareReport: openReportPopover,
     onAnnounce: announceMessage,
+    onNavigate: navigateTo,
   });
 
-  function parseTabFromRoute(route) {
-    if (typeof route === "string" && route.startsWith("#/")) {
-      const id = route.slice(2).split(/[/?#]/)[0];
-      if (id) {
-        return id;
+  const runsTab = createRunsTab({
+    onRefresh: () => void fetchRuns(),
+    onShareReport: openReportPopover,
+    onAnnounce: announceMessage,
+    onNavigate: navigateTo,
+  });
+
+  const profilesTab = createProfilesTab({
+    onRefresh: () => void fetchConfig(),
+    onShareReport: openReportPopover,
+    onAnnounce: announceMessage,
+    onNavigate: navigateTo,
+  });
+
+  function tabInstance(id) {
+    if (id === "runs") return runsTab;
+    if (id === "profiles") return profilesTab;
+    return opsTab;
+  }
+
+  function updateFooterForActiveTab() {
+    if (activeTabId === "runs") {
+      setTextIfChanged(
+        footerEl,
+        "Run Telemetry is global user history (telemetry.jsonl); Mutation Receipts are scoped to the current workspace ledger."
+      );
+      if (footerEndpointEl) setTextIfChanged(footerEndpointEl, "GET /api/v1/runs");
+      return;
+    }
+    if (activeTabId === "profiles") {
+      setTextIfChanged(
+        footerEl,
+        "Read-only catalog & offline Ops route-health projection; credentials, recipe templates, and consultant paths are withheld."
+      );
+      if (footerEndpointEl) setTextIfChanged(footerEndpointEl, "GET /api/v1/config");
+      return;
+    }
+    if (lastOpsCoverageNote) {
+      setTextIfChanged(footerEl, lastOpsCoverageNote);
+    }
+    if (footerEndpointEl) setTextIfChanged(footerEndpointEl, "GET /api/v1/ops/board");
+  }
+
+  function mountActiveTab() {
+    if (!token && !mountedTabId) {
+      return;
+    }
+    const inst = tabInstance(activeTabId);
+    if (mountedTabId !== activeTabId) {
+      mainEl.replaceChildren(inst.root);
+      mountedTabId = activeTabId;
+    }
+    updateFooterForActiveTab();
+  }
+
+  function applyRouteState(route) {
+    const parsed = parseHashRoute(route);
+    activeTabId = parsed.tab;
+    renderTabs();
+    const inst = tabInstance(activeTabId);
+    if (typeof inst.applyRoute === "function") {
+      inst.applyRoute(parsed.params);
+    }
+    if (token && !sessionEnded) {
+      mountActiveTab();
+      if (activeTabId === "runs") {
+        void fetchRuns();
+      } else if (activeTabId === "profiles") {
+        void fetchConfig();
       }
     }
-    return "ops";
   }
 
   function updateBootPlaceholder(msg) {
-    if (hasMountedOps) {
+    if (mountedTabId) {
       return;
     }
     const statusEl = document.getElementById("boot-status");
@@ -142,6 +264,8 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   function clearToken() {
     token = null;
     metaLoaded = false;
+    runsLoaded = false;
+    configLoaded = false;
     try {
       window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
     } catch {
@@ -188,6 +312,13 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
         cls: "banner banner-warn",
         role: "status",
         text: "Collector detected a system clock jump and discarded prior samples while refreshing.",
+      });
+    }
+    if (configNotice && configNotice.message && !sessionEnded) {
+      specs.push({
+        cls: configNotice.tone === "err" ? "banner banner-err" : "banner banner-warn",
+        role: "status",
+        text: configNotice.message,
       });
     }
 
@@ -247,7 +378,8 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   }
 
   function renderTabs() {
-    if (!tabs.some((t) => t.id === activeTabId) && tabs.length > 0) {
+    // Preserve cold-open deep links (#/runs?..., #/profiles?...) until /api/v1/meta loads.
+    if (metaLoaded && !tabs.some((t) => t.id === activeTabId) && tabs.length > 0) {
       activeTabId = tabs[0].id;
     }
     reconcileKeyed(
@@ -305,15 +437,15 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     }
   }
 
-  function abortInFlight() {
-    if (activeAbort) {
-      activeAbort.abort();
-      activeAbort = null;
+  function abortAllInFlight() {
+    for (const controller of activeAborts.values()) {
+      controller.abort();
     }
+    activeAborts.clear();
   }
 
   function stopTimers() {
-    abortInFlight();
+    abortAllInFlight();
     if (pollTimer !== null) {
       window.clearInterval(pollTimer);
       pollTimer = null;
@@ -325,7 +457,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   }
 
   function startTimers() {
-    stopTimers();
+    if (pollTimer !== null) return;
     pollTimer = window.setInterval(() => {
       if (!paused) {
         void pollBoard();
@@ -335,9 +467,13 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     updatePollRibbon();
   }
 
-  async function fetchJSON(url, init, { readErrorBody = false } = {}) {
+  async function fetchJSON(endpointKey, url, init, { readErrorBody = false } = {}) {
+    const prev = activeAborts.get(endpointKey);
+    if (prev) {
+      prev.abort();
+    }
     const controller = new AbortController();
-    activeAbort = controller;
+    activeAborts.set(endpointKey, controller);
     const timer = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
       const response = await fetch(url, { ...init, signal: controller.signal });
@@ -351,8 +487,8 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       return { status: response.status, ok: response.ok, data };
     } finally {
       window.clearTimeout(timer);
-      if (activeAbort === controller) {
-        activeAbort = null;
+      if (activeAborts.get(endpointKey) === controller) {
+        activeAborts.delete(endpointKey);
       }
     }
   }
@@ -400,7 +536,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       return false;
     }
     try {
-      const resp = await fetchJSON("/api/v1/meta", {
+      const resp = await fetchJSON("meta", "/api/v1/meta", {
         method: "GET",
         headers: { "X-Golem-Workbench-Session": token },
       });
@@ -438,6 +574,60 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     }
   }
 
+  async function fetchRuns() {
+    if (!token || sessionEnded || activeAborts.has("runs")) {
+      return;
+    }
+    const gen = sessionGen;
+    try {
+      const resp = await fetchJSON("runs", "/api/v1/runs", {
+        method: "GET",
+        headers: { "X-Golem-Workbench-Session": token },
+      });
+      if (gen !== sessionGen) return;
+      if (resp.status === 401) {
+        handleSessionEnded(gen);
+        return;
+      }
+      if (!resp.ok) return;
+      runsLoaded = true;
+      runsTab.render(resp.data);
+      if (activeTabId === "runs") {
+        mountActiveTab();
+      }
+    } catch {
+      // Aborted or transient network failure; Ops loop reports connection loss.
+    }
+  }
+
+  async function fetchConfig() {
+    if (!token || sessionEnded || activeAborts.has("config")) {
+      return;
+    }
+    const gen = sessionGen;
+    try {
+      const digest = configTriggerDigest;
+      const resp = await fetchJSON("config", "/api/v1/config", {
+        method: "GET",
+        headers: { "X-Golem-Workbench-Session": token },
+      });
+      if (gen !== sessionGen) return;
+      if (resp.status === 401) {
+        handleSessionEnded(gen);
+        return;
+      }
+      if (!resp.ok) return;
+      configLoaded = true;
+      loadedConfigDigest = digest;
+      profilesTab.render(resp.data);
+      if (activeTabId === "profiles") {
+        mountActiveTab();
+      }
+    } catch {
+      // Aborted or transient network failure; Ops loop reports connection loss.
+    }
+  }
+
   function handleSessionEnded(gen) {
     if (gen !== sessionGen) {
       return;
@@ -452,11 +642,11 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   }
 
   async function pollBoard() {
-    if (!token || inFlight || sessionEnded) {
+    if (!token || opsInFlight || sessionEnded) {
       return;
     }
     const gen = sessionGen;
-    inFlight = true;
+    opsInFlight = true;
     try {
       if (!metaLoaded) {
         const ok = await loadMeta(gen);
@@ -464,7 +654,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
           return;
         }
       }
-      const resp = await fetchJSON("/api/v1/ops/board", {
+      const resp = await fetchJSON("ops", "/api/v1/ops/board", {
         method: "GET",
         headers: { "X-Golem-Workbench-Session": token },
       });
@@ -493,7 +683,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       updatePollRibbon();
     } finally {
       if (gen === sessionGen) {
-        inFlight = false;
+        opsInFlight = false;
       }
     }
   }
@@ -507,6 +697,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     awaitingResumePoll = false;
     degradedReason = null;
     serverTimingUncertain = Boolean(snap.timing_uncertain);
+    configNotice = disp.config_notice || null;
     bootstrapError = null;
     sessionEnded = false;
 
@@ -523,13 +714,30 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     const attns = Array.isArray(snap.attention) ? snap.attention : [];
     setTextIfChanged(ribbonAttention, String(attns.length));
 
-    if (!hasMountedOps) {
-      mainEl.replaceChildren(opsTab.root);
-      hasMountedOps = true;
-    }
     opsTab.render(board);
     if (disp.coverage_note) {
-      setTextIfChanged(footerEl, disp.coverage_note);
+      lastOpsCoverageNote = disp.coverage_note;
+    }
+
+    // Mount strictly the active tab (never hijacking Runs or Profiles back to Ops).
+    mountActiveTab();
+
+    // Auto-refresh /api/v1/config when config.revision, config_notice, or backend
+    // reachability digest changes.
+    const backends = Array.isArray(snap.backends) ? snap.backends : [];
+    const reachDigest = backends.map((b) => `${b.id}:${b.reachability?.state || ""}`).join(",");
+    configTriggerDigest = JSON.stringify([
+      snap.config?.revision || "",
+      disp.config_notice || null,
+      reachDigest,
+    ]);
+    if ((activeTabId === "profiles" || configLoaded) &&
+        (!configLoaded || loadedConfigDigest !== configTriggerDigest)) {
+      void fetchConfig();
+    }
+
+    if (activeTabId === "runs" && !runsLoaded) {
+      void fetchRuns();
     }
 
     announceAttention(attns);
@@ -543,12 +751,14 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     awaitingResumePoll = false;
     degradedReason = null;
     metaLoaded = false;
-    inFlight = false;
+    runsLoaded = false;
+    configLoaded = false;
+    opsInFlight = false;
     renderBanners();
     updatePollRibbon();
 
     try {
-      const resp = await fetchJSON("/api/v1/session", {
+      const resp = await fetchJSON("session", "/api/v1/session", {
         method: "POST",
         mode: "cors",
         headers: {
@@ -562,6 +772,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       }
       if (resp.status === 201) {
         persistToken(resp.data.token);
+        applyRouteState(currentRoute);
         await pollBoard();
         if (gen === sessionGen && !sessionEnded) {
           startTimers();
@@ -691,13 +902,14 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       downloadReportBtn.addEventListener("click", () => {
         const preview = document.getElementById("report-preview");
         const md = preview ? preview.textContent : "";
+        const rep = activeReportMeta();
         if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
           return;
         }
         const blob = new Blob([md + "\n"], { type: "text/markdown;charset=utf-8" });
         const url = URL.createObjectURL(blob);
         const link = el("a", {
-          attrs: { href: url, download: "golem-workbench-ops-snapshot.md" },
+          attrs: { href: url, download: rep.filename },
         });
         if (document.body) {
           document.body.appendChild(link);
@@ -705,17 +917,21 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
           link.remove();
         }
         window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-        announceMessage("Downloaded golem-workbench-ops-snapshot.md");
+        announceMessage(`Downloaded ${rep.filename}`);
       });
     }
 
-    // Keyboard shortcuts (j/k step model, / focus filter, w toggle window, p pause, ? shortcuts)
+    // Keyboard shortcuts: 1/2/3 global tab switching, Ops-only j/k///w gated to activeTabId === "ops".
     if (typeof document.addEventListener === "function") {
       document.addEventListener("keydown", (e) => {
         const tag = e.target && e.target.tagName;
-        const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+        const typing =
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          Boolean(e.target && e.target.isContentEditable);
         if (typing) {
-          if (e.key === "Escape" && e.target.id === "ops-filter-input") {
+          if (e.key === "Escape" && activeTabId === "ops" && e.target.id === "ops-filter-input") {
             opsTab.clearFilter();
             if (typeof e.target.blur === "function") {
               e.target.blur();
@@ -726,13 +942,14 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
         if (e.metaKey || e.ctrlKey || e.altKey) {
           return;
         }
-        if (e.key === "p") {
+        if (e.key === "1") {
+          navigateTo("#/ops");
+        } else if (e.key === "2") {
+          navigateTo("#/runs");
+        } else if (e.key === "3") {
+          navigateTo("#/profiles");
+        } else if (e.key === "p") {
           togglePause();
-        } else if (e.key === "w") {
-          opsTab.toggleWindow();
-        } else if (e.key === "/") {
-          e.preventDefault();
-          opsTab.focusFilter();
         } else if (e.key === "?") {
           const pop = document.getElementById("shortcuts-menu");
           if (pop && typeof pop.togglePopover === "function") {
@@ -742,10 +959,17 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
               // Ignore unsupported popover toggle.
             }
           }
-        } else if (e.key === "j") {
-          opsTab.stepSelection(1);
-        } else if (e.key === "k") {
-          opsTab.stepSelection(-1);
+        } else if (activeTabId === "ops") {
+          if (e.key === "w") {
+            opsTab.toggleWindow();
+          } else if (e.key === "/") {
+            e.preventDefault();
+            opsTab.focusFilter();
+          } else if (e.key === "j") {
+            opsTab.stepSelection(1);
+          } else if (e.key === "k") {
+            opsTab.stepSelection(-1);
+          }
         }
       });
     }
@@ -767,14 +991,21 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       return;
     }
     if (rawHash.startsWith("#/")) {
+      if (rawHash === currentRoute) {
+        return;
+      }
       currentRoute = rawHash;
-      activeTabId = parseTabFromRoute(rawHash);
-      renderTabs();
+      applyRouteState(rawHash);
     }
   });
 
   wireShellControls();
   renderTabs();
+  const initialParsed = parseHashRoute(currentRoute);
+  const initInst = tabInstance(initialParsed.tab);
+  if (typeof initInst.applyRoute === "function") {
+    initInst.applyRoute(initialParsed.params);
+  }
 
   // Check if a newer #k= link arrived while boot.js was dynamically importing app.js.
   let bootSecret = initialSecret;
@@ -797,6 +1028,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     token = stored;
     sessionGen += 1;
     const gen = sessionGen;
+    applyRouteState(currentRoute);
     void (async () => {
       await pollBoard();
       if (gen === sessionGen && !sessionEnded) {
@@ -806,8 +1038,8 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     return;
   }
 
-  sessionEnded = true;
+  bootstrapError =
+    `No active session. Open the launch link printed by golem workbench (or press Enter in its terminal for a fresh link). ${REDIRECTED_INPUT_HINT}`;
   renderBanners();
   updatePollRibbon();
-  updateBootPlaceholder("No active session. Open the launch link printed by golem workbench.");
 }
