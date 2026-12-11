@@ -25,8 +25,9 @@ issues and API compatibility summary.
   programs automatically load their linked Mach-O libraries (#923).
 - `config` loaders and `Document` setters now refuse invalid UTF-8 (#894, #899)
   instead of rewriting to `U+FFFD`; `llm-bench` without `-judge-model` stops on
-  a `models.json` load error. `Document` saves no longer materialize
-  `"timeout": "0s"` onto providers without a timeout (#912).
+  a `models.json` load error. `Document` saves (and direct `json.Marshal`) no
+  longer emit `"timeout": "0s"` for zero timeouts or empty `models`/`defaults`
+  sections (#912).
 - Every SQLite store, Golem, `go-llm-mcp`, and `llm-bench` now shares one path
   and URI resolver (#680, #886, #891), pinning resolved paths across later
   connections and refusing `#fragment`, `vfs`, malformed queries, and ambiguous
