@@ -1286,6 +1286,68 @@ func TestConfigLoadFacts(t *testing.T) {
 			})
 		}
 	})
+	// A models.json that is not UTF-8 (#899) is refused as parse_error. golem
+	// shows no parser text, so every command's line names the first bad
+	// byte's offset and the repair, and never the bytes or the value around
+	// them. Another parse_error gets no such remedy.
+	t.Run("invalid UTF-8", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfg := filepath.Join(tmp, "models.json")
+		body := `{"providers":{"local":{"base_url":"http://127.0.0.1:1","api_format":"openai-compat"}},` +
+			`"models":{"agent":{"name":"agent-model","provider":"local","type":"dense","context_window":32768,"capabilities":["chat"],` +
+			`"description":"caf` + "\xe9 " + hostileMarker + `"}},"defaults":{"agent":"agent"}}`
+		if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		doc := filepath.Join(tmp, "note.txt")
+		if err := os.WriteFile(doc, []byte("note"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		remedy := "not valid UTF-8 at byte offset " + strconv.Itoa(strings.Index(body, "\xe9")) + "; fix that byte or save the file as UTF-8"
+		fact := "models.json " + cappedQuotedField(cfg) + ": parse_error; " + remedy
+		for _, tc := range []struct {
+			name           string
+			args           []string
+			stdout, stderr string
+		}{
+			{"main", append(append([]string{}, quiet917c...), "-root", tmp, "-config", cfg), "", "golem: " + fact},
+			{"models", []string{"models", "-root", tmp, "-config", cfg}, "", "golem: " + fact},
+			{"models -json", []string{"models", "-json", "-root", tmp, "-config", cfg}, "", "golem: " + fact},
+			{"index", []string{"index", "-root", tmp, "-config", cfg}, "golem index: setup failed: " + fact, ""},
+			{"source add", []string{"source", "add", "-root", tmp, "-config", cfg, doc}, "", "golem: source add failed: " + fact},
+			{"ops", []string{"ops", "-config", cfg}, "", "golem: golem ops: models.json not loaded: parse_error; " + remedy},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := runC2(t, nil, tc.args...)
+				line := func(s string) string {
+					if s == "" {
+						return ""
+					}
+					return s + "\n"
+				}
+				if got.stdout != line(tc.stdout) || got.stderr != line(tc.stderr) || got.exit != 1 {
+					t.Errorf("stdout %q stderr %q exit %d, want %q %q 1", got.stdout, got.stderr, got.exit, line(tc.stdout), line(tc.stderr))
+				}
+				assertNoMarker(t, got.stdout+got.stderr)
+				if tc.name == "ops" { // ops keeps only golem's words: no config chain
+					if want := "golem ops: models.json not loaded: parse_error; " + remedy; got.err == nil || got.err.Error() != want {
+						t.Errorf("Error() = %v, want %q", got.err, want)
+					}
+					return
+				}
+				if d, ok := config.DiagnosticOf(got.err); !ok || d.Code != config.CodeParseError || !strings.Contains(got.err.Error(), "invalid UTF-8 at byte offset") {
+					t.Errorf("DiagnosticOf = %+v %v, err = %v", d, ok, got.err)
+				}
+			})
+		}
+		t.Run("syntax error gets no UTF-8 remedy", func(t *testing.T) {
+			if err := os.WriteFile(cfg, []byte(`{"providers":`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got := runC2(t, nil, append(append([]string{}, quiet917c...), "-root", tmp, "-config", cfg)...)
+			wantC2(t, got, "golem: models.json "+cappedQuotedField(cfg)+": parse_error", 1)
+		})
+	})
 	// A provider name config lets through: no control or format runes, but
 	// a line separator. One human projection cleans it for every writer;
 	// Error() and the diagnostic keep it (#917 I5, ledger 58).

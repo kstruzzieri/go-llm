@@ -1918,27 +1918,49 @@ func TestRoleModelInvalidUTF8ArgumentsRefused(t *testing.T) {
 		return f
 	}
 	cases := []struct {
-		name string
-		run  func(d *Document) error
+		name      string
+		hasMarker bool
+		run       func(d *Document) error
 	}{
-		{"add role name", func(d *Document) error { return d.AddRoleModel("\x80", forkFacts(), o) }},
-		{"fork role name", func(d *Document) error {
+		{"add role name", false, func(d *Document) error { return d.AddRoleModel("\x80", forkFacts(), o) }},
+		{"add role name no echo", true, func(d *Document) error { return d.AddRoleModel("SYNMARK\x80", forkFacts(), o) }},
+		{"set role name no echo", true, func(d *Document) error {
+			_, err := d.SetRoleModel("SYNMARK\x80", forkFacts(), o)
+			return err
+		}},
+		{"fork role name", false, func(d *Document) error {
 			fo := forkOpts("slots", "think_tags")
 			fo.SetRoleModelOpts = o
 			return d.ForkRoleModel("agent", "\x80", forkFacts(), fo)
 		}},
-		{"add provider", func(d *Document) error {
+		{"fork role name no echo", true, func(d *Document) error {
+			fo := forkOpts("slots", "think_tags")
+			fo.SetRoleModelOpts = o
+			return d.ForkRoleModel("agent", "SYNMARK\x80", forkFacts(), fo)
+		}},
+		{"add provider", false, func(d *Document) error {
 			return d.AddRoleModel("new", badFacts(func(f *ModelFacts) { f.Key.Provider = "local\xff" }), eligibleAddOpts())
 		}},
-		{"add model", func(d *Document) error {
+		{"add provider no echo", true, func(d *Document) error {
+			return d.AddRoleModel("new", badFacts(func(f *ModelFacts) { f.Key.Provider = "SYNMARK\xff" }), eligibleAddOpts())
+		}},
+		{"add model", false, func(d *Document) error {
 			return d.AddRoleModel("new", badFacts(func(f *ModelFacts) { f.Key.Model = "m\x80" }), eligibleAddOpts())
 		}},
-		{"set parameters", func(d *Document) error {
+		{"add model no echo", true, func(d *Document) error {
+			return d.AddRoleModel("new", badFacts(func(f *ModelFacts) { f.Key.Model = "SYNMARK\x80" }), eligibleAddOpts())
+		}},
+		{"set parameters", false, func(d *Document) error {
 			_, err := d.SetRoleModel("agent", badFacts(func(f *ModelFacts) { f.Parameters = "7B\x80" }),
 				SetRoleModelOpts{ConfirmUnknown: true})
 			return err
 		}},
-		{"fork model", func(d *Document) error {
+		{"set parameters no echo", true, func(d *Document) error {
+			_, err := d.SetRoleModel("agent", badFacts(func(f *ModelFacts) { f.Parameters = "SYNMARK\x80" }),
+				SetRoleModelOpts{ConfirmUnknown: true})
+			return err
+		}},
+		{"fork model", false, func(d *Document) error {
 			return forkIntent(d, badFacts(func(f *ModelFacts) { f.Key.Model = "m\x80" }), SetRoleModelOpts{})
 		}},
 	}
@@ -1950,6 +1972,9 @@ func TestRoleModelInvalidUTF8ArgumentsRefused(t *testing.T) {
 			assertDiag(t, err, CodeInvalidArgument, SubjectNone, "")
 			if !strings.Contains(err.Error(), "not valid UTF-8") {
 				t.Fatalf("refused for the wrong reason: %v", err)
+			}
+			if c.hasMarker {
+				assertNoEcho(t, err, "SYNMARK")
 			}
 			before.assertUnchanged(t, d)
 		})

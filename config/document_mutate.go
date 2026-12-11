@@ -162,10 +162,13 @@ func validateRoleFacts(op, role string, facts ModelFacts) error {
 	// U+FFFD: a role name could collide on save with an existing U+FFFD
 	// role, and a name or fact would be saved differently from what was
 	// validated.
-	for _, s := range []string{role, facts.Key.Provider, facts.Key.Model, facts.Parameters} {
+	if err := refuseNonUTF8(CodeInvalidArgument, op, "role", role); err != nil {
+		return err
+	}
+	for _, s := range []string{facts.Key.Provider, facts.Key.Model, facts.Parameters} {
 		if !utf8.ValidString(s) {
 			return diagWrap(CodeInvalidArgument, SubjectNone, "",
-				fmt.Errorf("config: %s %q: role, provider, model or parameters is not valid UTF-8", op, role))
+				fmt.Errorf("config: %s %q: provider, model or parameters is not valid UTF-8", op, role))
 		}
 	}
 	if facts.Key.Provider == "" || facts.Key.Model == "" {

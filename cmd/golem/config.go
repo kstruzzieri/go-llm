@@ -75,7 +75,7 @@ func configLoadFacts(path string, err error) []string {
 	if !ok || d.Code == config.CodeIO {
 		return []string{withErrno(name+" could not be read", err)}
 	}
-	facts := configDiagnosticFacts(d)
+	facts := configDiagnosticFacts(d, err)
 	if d.Code != config.CodeConfigDiscoveryInvalid { // no file was named: the variable is the input
 		facts[0] = name + ": " + facts[0]
 	}
