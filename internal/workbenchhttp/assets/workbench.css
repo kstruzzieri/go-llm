@@ -1248,6 +1248,10 @@ table.data-table tbody th {
   flex-wrap: wrap;
 }
 
+.section > .section-desc {
+  margin-bottom: 10px;
+}
+
 .notice-bar {
   display: flex;
   align-items: center;
@@ -1255,11 +1259,17 @@ table.data-table tbody th {
   gap: 12px;
   flex-wrap: wrap;
   padding: 10px 14px;
+  margin-bottom: 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface);
   font-size: 12.5px;
   color: var(--text-secondary);
+}
+
+.chart-stack > .notice-bar,
+.chart-stack > .whatif-bar {
+  margin-bottom: 0;
 }
 
 .notice-bar.warn {
@@ -1326,7 +1336,8 @@ table.data-table tbody th {
 .run-strip {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 10px;
+  gap: 12px;
+  margin-bottom: 14px;
 }
 
 .run-card {
