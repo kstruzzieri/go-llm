@@ -56,7 +56,7 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 // ProviderConfig holds connection settings for an LLM provider (e.g. Ollama, vLLM).
 type ProviderConfig struct {
 	BaseURL   string   `json:"base_url"`
-	Timeout   Duration `json:"timeout"`
+	Timeout   Duration `json:"timeout,omitzero"`
 	APIKey    string   `json:"api_key,omitempty"`
 	APIFormat string   `json:"api_format,omitempty"`
 	// SlotDiscovery opts this provider into runtime slot-capability
@@ -195,11 +195,13 @@ type ThinkTagsConfig struct {
 	Close string `json:"close"`
 }
 
-// Config is the top-level configuration loaded from models.json.
+// Config is the top-level configuration loaded from models.json. An empty
+// Models or Defaults is omitted when encoded, so saving a Document never adds
+// a section the file did not have (#912); an absent section loads as empty.
 type Config struct {
 	Providers map[string]ProviderConfig `json:"providers"`
-	Models    map[string]ModelConfig    `json:"models"`
-	Defaults  map[string]string         `json:"defaults"`
+	Models    map[string]ModelConfig    `json:"models,omitempty"`
+	Defaults  map[string]string         `json:"defaults,omitempty"`
 
 	// resolved is the private, nonserialized sidecar SecretMatcher reads:
 	// per provider, the values its api_key's ${NAME} references resolved

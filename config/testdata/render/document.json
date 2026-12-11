@@ -14,8 +14,7 @@
     "local": {
       "api_format": "openai-compat",
       "api_key": "${DOC_TEST_KEY}",
-      "base_url": "http://localhost:8080",
-      "timeout": "0s"
+      "base_url": "http://localhost:8080"
     }
   }
 }
