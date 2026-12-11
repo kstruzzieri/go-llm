@@ -36,14 +36,17 @@ const (
 	limitNetworkAllowed   = "networking explicitly allowed by policy; filesystem limits remain"
 	limitBwrapIPDenied    = "IP network namespace isolated"
 	limitBwrapUnixSockets = "pathname Unix sockets reachable inside the shared workspace remain a channel"
+	limitBwrapRootSockets = "pathname Unix sockets reachable inside the shared workspace or a declared read-only root remain a channel"
 	limitBwrapMounts      = "reviewed read-only system mounts, workspace/snapshot and private temp"
+	limitBwrapRoots       = "reviewed read-only system mounts, declared read-only roots, workspace/snapshot and private temp"
 	limitBwrapCaps        = "all capabilities dropped by the backend"
 	limitBwrapMemory      = "RLIMIT_AS per-process virtual address space plus separate private tmpfs quotas; not aggregate process-tree memory"
 	// limitStrictNarrows follows a native network-allowed policy's limits
 	// under strict approval (#584): an exposed conversation's commands run on
 	// the network-denied copy. On bwrap that copy is ip-denied, so its
 	// pathname socket channel applies; the network-allowed row does not list
-	// limitBwrapUnixSockets, so the strict line adds it after this one.
+	// limitBwrapUnixSockets (limitBwrapRootSockets with declared roots), so
+	// the strict line adds it after this one.
 	limitStrictNarrows = "strict approval denies network to commands once a conversation is exposed"
 )
 
@@ -188,15 +191,21 @@ func runtimePermissions(s agenttools.SandboxConfig, strict bool) CommandPermissi
 		}
 		return CommandPermissions{Runtime: "seatbelt", Network: "denied", Limits: []string{profile, limitNetworkDenied, limitNoQuota}}
 	case agenttools.SandboxRuntimeBwrap:
-		c := CommandPermissions{Runtime: "bwrap", Network: "ip-denied", Limits: []string{limitBwrapIPDenied, limitBwrapUnixSockets, limitBwrapMounts, limitBwrapCaps}}
+		// #883: a read-only bind does not stop a connect, so a declared root
+		// is named in the socket limit as well as the mount limit.
+		mounts, sockets := limitBwrapMounts, limitBwrapUnixSockets
+		if len(s.ReadOnlyRoots) > 0 {
+			mounts, sockets = limitBwrapRoots, limitBwrapRootSockets
+		}
+		c := CommandPermissions{Runtime: "bwrap", Network: "ip-denied", Limits: []string{limitBwrapIPDenied, sockets, mounts, limitBwrapCaps}}
 		if s.AllowNetwork {
-			c = CommandPermissions{Runtime: "bwrap", Network: "allowed", Limits: []string{limitNetworkAllowed, limitBwrapMounts, limitBwrapCaps}}
+			c = CommandPermissions{Runtime: "bwrap", Network: "allowed", Limits: []string{limitNetworkAllowed, mounts, limitBwrapCaps}}
 		}
 		if s.MemoryCapMB > 0 {
 			c.Limits = append(c.Limits, limitBwrapMemory)
 		}
 		if strict && s.AllowNetwork {
-			c.Limits = append(c.Limits, limitStrictNarrows, limitBwrapUnixSockets)
+			c.Limits = append(c.Limits, limitStrictNarrows, sockets)
 		}
 		return c
 	}

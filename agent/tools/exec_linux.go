@@ -28,6 +28,10 @@ const (
 	// never resolved through PATH: PATH is command input, not authority.
 	bwrapExecPath   = "/usr/bin/bwrap"
 	prlimitExecPath = "/usr/bin/prlimit"
+	// bwrapTempBase is the fixed Linux temp base used by declared-root
+	// admission to reject /tmp itself and go-llm's runtime temp directories
+	// under it (#883), mirroring seatbeltTempBase on macOS.
+	bwrapTempBase = "/tmp"
 	// bwrapProbeTimeout bounds the active capability probe.
 	bwrapProbeTimeout = 5 * time.Second
 	// bwrapProbeOutputCap bounds captured probe diagnostics.
@@ -198,7 +202,8 @@ type bwrapBackend struct {
 	runner         commandRunner
 	starter        backgroundStarter
 	collect        func(workspaceRoot string) (roots []string, aliases map[string]string, layoutDirs []string, links map[string]string, err error)
-	postRunChecker // the post-run check's lock (held), shared with its before-walks
+	roots          []string // declared roots (#883), admitted at construction
+	postRunChecker          // the post-run check's lock (held), shared with its before-walks
 }
 
 // newBwrapExecBackend constructs the real bwrap backend, failing closed when
@@ -211,6 +216,16 @@ func newBwrapExecBackend(cfg SandboxConfig) (execBackend, error) {
 func newBwrapExecBackendAt(bwrapPath, prlimitPath string, probe bwrapProbeFunc, cfg SandboxConfig) (execBackend, error) {
 	if err := bwrapConfigSupport(cfg); err != nil {
 		return nil, err
+	}
+	roots := declaredRoots(cfg)
+	if len(roots) > 0 {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("tools: bwrap declared roots: %w", err)
+		}
+		if err := admitRootsFor(roots, home, bwrapTempBase, os.Getenv, bwrapBroadToolchainRoot); err != nil {
+			return nil, err
+		}
 	}
 	capBytes, err := bwrapMemoryCapBytes(cfg.MemoryCapMB)
 	if err != nil {
@@ -237,11 +252,12 @@ func newBwrapExecBackendAt(bwrapPath, prlimitPath string, probe bwrapProbeFunc, 
 	return &bwrapBackend{
 		bwrapPath:   bwrapPath,
 		prlimitPath: prlimitPath,
-		cfg:         cfg,
+		cfg:         cfg.Clone(),
 		capBytes:    capBytes,
 		runner:      unixRunner{deferScreenNotes: true},
 		starter:     unixStarter{},
 		collect:     defaultBwrapCollect,
+		roots:       roots,
 	}, nil
 }
 
@@ -361,6 +377,13 @@ func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execS
 	if !posixCleanAbs(spec.WorkspaceRoot) || bwrapBroadRoot(spec.WorkspaceRoot) {
 		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap workspace root %q must be a canonical non-root path", spec.WorkspaceRoot)
 	}
+	// Each command re-checks the declared roots against its own workspace
+	// (scratch rewrites it), mirroring Seatbelt's prepareContext (#883).
+	for _, root := range b.roots {
+		if pathCovers(root, spec.WorkspaceRoot) || pathCovers(spec.WorkspaceRoot, root) {
+			return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap declared root %q overlaps the workspace root %q", root, spec.WorkspaceRoot)
+		}
+	}
 	roots, aliases, layoutDirs, links, err := b.collect(spec.WorkspaceRoot)
 	if err != nil {
 		return execSpec{}, sandboxGitLayout{}, err
@@ -445,10 +468,12 @@ func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execS
 		chdir:             spec.Dir,
 		systemReadRoots:   roots,
 		systemRootAliases: aliases,
+		declaredReadRoots: b.roots,
 		topLevelDirs:      layoutDirs,
 		topLevelLinks:     links,
 		etcLiterals:       etc,
 		payloadEnv:        sandboxChildEnv(spec.Env, "/tmp"),
+		toolchainEnv:      b.cfg.EffectiveEnv("/tmp"),
 		allowNetwork:      b.cfg.AllowNetwork,
 		tmpfsSizeBytes:    b.capBytes,
 		gitWritable:       mountPaths(slices.Concat(layout.dotGitDirs, layout.gitDirs)),

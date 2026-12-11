@@ -90,11 +90,13 @@ func validateSandboxFlags(f flags) error {
 		{len(f.sandboxReadRoots) > 0, "-sandbox-read-root"},
 		{len(f.sandboxEnv) > 0, "-sandbox-env"},
 		{len(f.sandboxTempEnv) > 0, "-sandbox-temp-env"},
-		{f.sandboxDeveloperDir, "-sandbox-developer-dir"},
 	} {
-		if opt.set && policy.Runtime != agenttools.SandboxRuntimeSeatbelt {
-			return golemText("golem: " + opt.flag + " requires -sandbox seatbelt")
+		if opt.set && !nativeSandbox(policy) {
+			return golemText("golem: " + opt.flag + " requires -sandbox seatbelt or -sandbox bwrap")
 		}
+	}
+	if f.sandboxDeveloperDir && policy.Runtime != agenttools.SandboxRuntimeSeatbelt {
+		return golemText("golem: -sandbox-developer-dir requires -sandbox seatbelt")
 	}
 	// An empty value is usually an unset variable or a failed $(go env ...);
 	// filepath.Abs would turn an empty root into the working directory.
