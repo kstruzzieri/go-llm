@@ -531,6 +531,70 @@ test("Profiles What-if outage simulator is strictly in-memory (zero HTTP) and la
   assert.equal(fetchMock.mock.calls.length, 0, "What-if simulator must emit zero HTTP calls");
 });
 
+test("Profiles What-if simulator reports Unknown instead of Blocked when fallback reachability is unobserved", t => {
+  const { doc } = makeFakeDocument();
+  globalThis.document = doc;
+  t.after(() => { delete globalThis.document; });
+
+  const tab = createProfilesTab();
+  tab.render({
+    active: { ready: true, revision: "abc12345" },
+    profiles: {
+      profiles: [{
+        id: "active",
+        label: "Active models.json",
+        provenance: "active",
+        providers: [
+          { name: "local", endpoint: "http://127.0.0.1:8080", api_format: "openai-compat", loopback: true, ops_state: "ok", auth_kind: "none", auth_label: "None (loopback)" },
+          { name: "direct", endpoint: "http://127.0.0.1:8081", api_format: "openai-compat", loopback: true, ops_state: "not_observed", auth_kind: "none", auth_label: "None (loopback)" },
+        ],
+        roles: [{
+          use_case: "chat",
+          primary: "local/qwen3:8b",
+          primary_provider: "local",
+          primary_model: "qwen3:8b",
+          fallbacks: [{ selector: "direct/qwen3:4b", provider: "direct", backend_model: "qwen3:4b", reachability: "not_observed", is_fallback: true }],
+          chain: [
+            { selector: "local/qwen3:8b", provider: "local", backend_model: "qwen3:8b", reachability: "ok", is_fallback: false },
+            { selector: "direct/qwen3:4b", provider: "direct", backend_model: "qwen3:4b", reachability: "not_observed", is_fallback: true },
+          ],
+          health: "primary_reachable",
+          health_label: "Primary reachable",
+        }],
+      }],
+    },
+    recipes: { state: "empty", recipes: [], problems: [] },
+    consult: { status: "disabled", consultants: [] },
+    display: { headline: "All 1 observed local route(s) reachable on primary", tone: "ok", finding_text: "1 primary reachable", markdown_report: "# Report" },
+  });
+
+  // Toggle only "local" down -> fallback "direct" is not_observed, so health must be Unknown, not Blocked.
+  const toggles = [];
+  (function walk(n) {
+    const cls = String(n.className || "").split(/\s+/);
+    if (cls.includes("whatif-toggle")) toggles.push(n);
+    for (const c of n.children || []) walk(c);
+  })(tab.root);
+  assert.equal(toggles.length, 2);
+  toggles[0].dispatchEvent(new Event("click"));
+
+  let text = collectText(tab.root);
+  assert.match(text, /\(Simulated\) Unknown \(not observed\)/);
+  assert.doesNotMatch(text, /\(Simulated\) Blocked/);
+  assert.match(text, /1 unknown across 1 use case\(s\)/);
+
+  // Now also simulate "direct" down -> all hops unreachable -> Blocked.
+  const refreshedToggles = [];
+  (function walk(n) {
+    const cls = String(n.className || "").split(/\s+/);
+    if (cls.includes("whatif-toggle")) refreshedToggles.push(n);
+    for (const c of n.children || []) walk(c);
+  })(tab.root);
+  refreshedToggles[1].dispatchEvent(new Event("click"));
+  text = collectText(tab.root);
+  assert.match(text, /\(Simulated\) Blocked \(unreachable\)/);
+});
+
 test("Runs tab renders recorded waterfall, point markers, and independent receipt ledger", t => {
   const { doc } = makeFakeDocument();
   globalThis.document = doc;

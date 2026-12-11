@@ -76,9 +76,14 @@ function computeEffectiveRouteHealth(role, simulatedDown) {
       }
     }
     for (let i = 1; i < chain.length; i++) {
-      if (effectiveHopReachability(chain[i], simulatedDown) === "remote_grant_required") {
+      const fbReach = effectiveHopReachability(chain[i], simulatedDown);
+      if (fbReach === "unreachable") {
+        continue;
+      }
+      if (fbReach === "remote_grant_required") {
         return { health: "remote_grant_required", label: "Remote grant required" };
       }
+      return { health: "unknown", label: "Unknown (not observed)" };
     }
     return { health: "blocked", label: "Blocked (unreachable)" };
   }
@@ -593,19 +598,30 @@ export function createProfilesTab({ onRefresh = null, onShareReport = null, onAn
     let blocked = 0;
     let fallback = 0;
     let ok = 0;
+    let remote = 0;
+    let unknown = 0;
     for (const r of roles) {
       const eff = computeEffectiveRouteHealth(r, simulatedDown);
       if (eff.health === "blocked") blocked++;
       else if (eff.health === "fallback_available") fallback++;
       else if (eff.health === "primary_reachable") ok++;
+      else if (eff.health === "remote_grant_required") remote++;
+      else unknown++;
     }
     const prefix = isSim ? "(Simulated — live backends untouched) " : `${prof?.label || "Profile"}: `;
     const tone = blocked > 0 ? "err" : fallback > 0 ? "warn" : ok > 0 ? "ok" : "";
+    const parts = [
+      `${ok} primary reachable`,
+      `${fallback} fallback available`,
+      `${blocked} blocked`,
+    ];
+    if (remote > 0) parts.push(`${remote} remote grant required`);
+    if (unknown > 0) parts.push(`${unknown} unknown`);
     setClassIfChanged(findingBar, tone ? `insight-bar ${tone}` : "insight-bar");
     setTextIfChanged(findingLead, `${prefix}Route impact:`);
     setTextIfChanged(
       findingText,
-      `${ok} primary reachable · ${fallback} fallback available · ${blocked} blocked across ${roles.length} use case(s).`
+      `${parts.join(" · ")} across ${roles.length} use case(s).`
     );
   }
 

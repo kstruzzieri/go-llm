@@ -402,3 +402,114 @@ func TestActiveConfigReadOnlyDuplicateKeysSurfaced(t *testing.T) {
 		t.Fatalf("Active ReadOnly = %v (%+v), want true with duplicate_keys", snap.Active.ReadOnly, snap.Active.ReadOnlyDiagnostic)
 	}
 }
+
+func TestRouteHealthHonestyWithUnobservedFallbacksAndEndpointPathMatching(t *testing.T) {
+	rawActive := `{
+		"providers": {
+			"swap": {"base_url": "http://127.0.0.1:8080/", "api_format": "openai-compat"},
+			"direct": {"base_url": "http://127.0.0.1:8081", "api_format": "openai-compat"},
+			"dead": {"base_url": "http://127.0.0.1:8082", "api_format": "openai-compat"},
+			"cloud": {"base_url": "https://api.example.com", "api_format": "openai-compat"}
+		},
+		"models": {
+			"m_swap": {"provider": "swap", "name": "gemma4:31b", "type": "dense", "fallbacks": ["m_direct"]},
+			"m_direct": {"provider": "direct", "name": "gemma4:9b", "type": "dense"},
+			"m_dead_only": {"provider": "swap", "name": "gemma4:31b", "type": "dense", "fallbacks": ["m_dead"]},
+			"m_dead": {"provider": "dead", "name": "qwen3:8b", "type": "dense"},
+			"m_local_before_cloud": {"provider": "swap", "name": "gemma4:31b", "type": "dense", "fallbacks": ["m_direct", "m_cloud"]},
+			"m_cloud_before_local": {"provider": "swap", "name": "gemma4:31b", "type": "dense", "fallbacks": ["m_cloud", "m_direct"]},
+			"m_cloud": {"provider": "cloud", "name": "gpt-test", "type": "dense"}
+		},
+		"defaults": {
+			"unobserved_fb": "m_swap",
+			"all_down": "m_dead_only",
+			"local_then_cloud": "m_local_before_cloud",
+			"cloud_then_local": "m_cloud_before_local"
+		}
+	}`
+	doc, err := config.ParseDocument([]byte(rawActive), config.Origin{Source: config.OriginExplicit}, config.DocumentOptions{})
+	if err != nil {
+		t.Fatalf("ParseDocument: %v", err)
+	}
+
+	storeRoot := t.TempDir()
+	pdir := filepath.Join(storeRoot, "profiles")
+	if err := os.MkdirAll(pdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Inactive profile A uses root http://127.0.0.1:8081 -> matches active "direct".
+	// Inactive profile B uses path-prefixed http://127.0.0.1:8081/v1 -> must NOT match active root backend.
+	profRoot := `{
+		"providers": {"direct": {"base_url": "http://127.0.0.1:8081", "api_format": "openai-compat"}},
+		"models": {"chat": {"provider": "direct", "name": "gemma4:9b", "type": "dense"}},
+		"defaults": {"chat": "chat"}
+	}`
+	profPrefixed := `{
+		"providers": {"direct": {"base_url": "http://127.0.0.1:8081/v1", "api_format": "openai-compat"}},
+		"models": {"chat": {"provider": "direct", "name": "gemma4:9b", "type": "dense"}},
+		"defaults": {"chat": "chat"}
+	}`
+	if err := os.WriteFile(filepath.Join(pdir, "root-match.json"), []byte(profRoot), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pdir, "prefixed-mismatch.json"), []byte(profPrefixed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opsSnap := opsview.Snapshot{
+		Backends: []opsview.Backend{
+			{ID: "swap", Endpoint: strPtr("http://127.0.0.1:8080"), Hosting: "local", Reachability: opsview.Reachability{State: opsview.ReachUnreachable}},
+			{ID: "direct", Endpoint: strPtr("http://127.0.0.1:8081"), Hosting: "local", Reachability: opsview.Reachability{State: opsview.StateNotObserved}},
+			{ID: "dead", Endpoint: strPtr("http://127.0.0.1:8082"), Hosting: "local", Reachability: opsview.Reachability{State: opsview.ReachUnreachable}},
+			{ID: "cloud", Endpoint: strPtr("https://api.example.com"), Hosting: "remote", Reachability: opsview.Reachability{State: opsview.StateNotObserved}},
+		},
+	}
+	// Create a second opsSnap where "direct" is ReachOK to test root vs path-prefixed tuple matching.
+	opsDirectOK := opsview.Snapshot{
+		Backends: []opsview.Backend{
+			{ID: "direct", Endpoint: strPtr("http://127.0.0.1:8081"), Hosting: "local", Reachability: opsview.Reachability{State: opsview.ReachOK}},
+		},
+	}
+
+	snap := Build(context.Background(), Input{
+		Doc:           doc,
+		Ops:           opsSnap,
+		StoreRoot:     storeRoot,
+		CommandsDir:   t.TempDir(),
+		ConsultAbsent: true,
+	})
+	roleByUC := map[string]RoleRouteView{}
+	for _, r := range snap.Active.Profile.Roles {
+		roleByUC[r.UseCase] = r
+	}
+	if got := roleByUC["unobserved_fb"].Health; got != RouteHealthUnknown {
+		t.Fatalf("unobserved_fb health = %q, want %q (never Blocked when fallback is not_observed)", got, RouteHealthUnknown)
+	}
+	if got := roleByUC["all_down"].Health; got != RouteHealthBlocked {
+		t.Fatalf("all_down health = %q, want %q", got, RouteHealthBlocked)
+	}
+	if got := roleByUC["local_then_cloud"].Health; got != RouteHealthUnknown {
+		t.Fatalf("local_then_cloud health = %q, want %q", got, RouteHealthUnknown)
+	}
+	if got := roleByUC["cloud_then_local"].Health; got != RouteHealthRemoteGrantRequired {
+		t.Fatalf("cloud_then_local health = %q, want %q", got, RouteHealthRemoteGrantRequired)
+	}
+
+	snapTuple := Build(context.Background(), Input{
+		Doc:           doc,
+		Ops:           opsDirectOK,
+		StoreRoot:     storeRoot,
+		CommandsDir:   t.TempDir(),
+		ConsultAbsent: true,
+	})
+	profByID := map[string]ProfileView{}
+	for _, p := range snapTuple.Profiles.Profiles {
+		profByID[p.ID] = p
+	}
+	if !profByID["user/root-match"].Providers[0].OpsMatched || profByID["user/root-match"].Providers[0].OpsState != opsview.ReachOK {
+		t.Fatalf("user/root-match provider = %+v, want OpsMatched=true state=ok", profByID["user/root-match"].Providers[0])
+	}
+	if profByID["user/prefixed-mismatch"].Providers[0].OpsMatched || profByID["user/prefixed-mismatch"].Providers[0].OpsState != "unknown" {
+		t.Fatalf("path-prefixed inactive profile falsely matched root active backend: %+v", profByID["user/prefixed-mismatch"].Providers[0])
+	}
+}

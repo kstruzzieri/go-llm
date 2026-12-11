@@ -382,3 +382,104 @@ func TestReadTelemetryTail4MiBCutAnd50RunCap(t *testing.T) {
 		t.Fatalf("newest run = %q, want run-054", snap.Telemetry.Runs[0].RunID)
 	}
 }
+
+func TestIncompleteRunMaxPressureLevelAndCompactionAggregation(t *testing.T) {
+	dataDir := t.TempDir()
+	wsDir := t.TempDir()
+	telPath := filepath.Join(dataDir, "golem", "telemetry.jsonl")
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// Multi-step incomplete run (no terminal "run" span):
+	// step 0 starts at "ok", step 1 reaches "warn" with 1 compaction (both runtime_stage and model_step),
+	// step 2 runtime_stage reaches "critical", step 3 drops back to "ok" after another compaction.
+	lines := []string{
+		mustJSON(t, map[string]any{
+			"schema_version": agenttrace.SchemaVersion,
+			"run_id":         "inc-pressure",
+			"span_id":        "inc-pressure-step-0",
+			"parent_id":      "inc-pressure-run",
+			"kind":           "model_step",
+			"step":           0,
+			"started_at":     t0.Format(time.RFC3339Nano),
+			"duration_ms":    100,
+			"model":          "local/qwen3:8b",
+			"pressure":       map[string]any{"used_pct": 0.20, "level": "ok", "input_tokens": 200, "input_budget": 1000},
+		}),
+		mustJSON(t, map[string]any{
+			"schema_version": agenttrace.SchemaVersion,
+			"run_id":         "inc-pressure",
+			"span_id":        "inc-pressure-stage-1",
+			"parent_id":      "inc-pressure-run",
+			"kind":           "runtime_stage",
+			"stage":          "assemble",
+			"step":           1,
+			"started_at":     t0.Add(200 * time.Millisecond).Format(time.RFC3339Nano),
+			"level":          "warn",
+			"used_pct":       0.82,
+			"compactions":    1,
+			"input_tokens":   820,
+			"input_budget":   1000,
+		}),
+		mustJSON(t, map[string]any{
+			"schema_version": agenttrace.SchemaVersion,
+			"run_id":         "inc-pressure",
+			"span_id":        "inc-pressure-step-1",
+			"parent_id":      "inc-pressure-run",
+			"kind":           "model_step",
+			"step":           1,
+			"started_at":     t0.Add(210 * time.Millisecond).Format(time.RFC3339Nano),
+			"duration_ms":    100,
+			"model":          "local/qwen3:8b",
+			"pressure":       map[string]any{"used_pct": 0.82, "level": "warn", "compactions": 1, "input_tokens": 820, "input_budget": 1000},
+		}),
+		mustJSON(t, map[string]any{
+			"schema_version": agenttrace.SchemaVersion,
+			"run_id":         "inc-pressure",
+			"span_id":        "inc-pressure-stage-2",
+			"parent_id":      "inc-pressure-run",
+			"kind":           "runtime_stage",
+			"stage":          "assemble",
+			"step":           2,
+			"started_at":     t0.Add(400 * time.Millisecond).Format(time.RFC3339Nano),
+			"level":          "critical",
+			"used_pct":       0.96,
+			"input_tokens":   960,
+			"input_budget":   1000,
+		}),
+		mustJSON(t, map[string]any{
+			"schema_version": agenttrace.SchemaVersion,
+			"run_id":         "inc-pressure",
+			"span_id":        "inc-pressure-step-3",
+			"parent_id":      "inc-pressure-run",
+			"kind":           "model_step",
+			"step":           3,
+			"started_at":     t0.Add(500 * time.Millisecond).Format(time.RFC3339Nano),
+			"duration_ms":    80,
+			"model":          "local/qwen3:8b",
+			"pressure":       map[string]any{"used_pct": 0.35, "level": "ok", "compactions": 1, "input_tokens": 350, "input_budget": 1000},
+		}),
+	}
+	writeJSONLines(t, telPath, lines)
+
+	r := NewReader(Options{DataDirBase: dataDir, WorkspaceRoot: wsDir})
+	snap := r.Snapshot(context.Background(), opsview.Snapshot{})
+	if len(snap.Telemetry.Runs) != 1 {
+		t.Fatalf("runs = %d, want 1", len(snap.Telemetry.Runs))
+	}
+	run := snap.Telemetry.Runs[0]
+	if run.Status != "incomplete" {
+		t.Fatalf("Status = %q, want incomplete", run.Status)
+	}
+	if run.MaxUsedPct != 0.96 {
+		t.Fatalf("MaxUsedPct = %v, want 0.96", run.MaxUsedPct)
+	}
+	if run.MaxPressureLevel != "critical" {
+		t.Fatalf("MaxPressureLevel = %q, want critical (must not stick at step 0 ok)", run.MaxPressureLevel)
+	}
+	if run.Compactions != 2 {
+		t.Fatalf("Compactions = %d, want 2 (deduplicated per step across runtime_stage and model_step)", run.Compactions)
+	}
+	if !strings.Contains(snap.Display.Runs[0].FindingText, "peak context 96% (critical)") {
+		t.Fatalf("FindingText = %q, want peak context 96%% (critical)", snap.Display.Runs[0].FindingText)
+	}
+}

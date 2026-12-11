@@ -70,22 +70,33 @@ func buildOpsIndex(activeDoc *config.Document, ops opsview.Snapshot) opsBackendI
 		byName:  make(map[string]opsview.Backend, len(ops.Backends)),
 		byTuple: make(map[opsBackendTuple]opsview.Backend, len(ops.Backends)),
 	}
-	activeFormats := map[string]string{}
+	type activeProviderMeta struct {
+		baseURL   string
+		apiFormat string
+	}
+	activeMeta := map[string]activeProviderMeta{}
 	if activeDoc != nil {
 		if cfg := activeDoc.Config(); cfg != nil {
 			for name, p := range cfg.Providers {
-				activeFormats[name] = normalizeAPIFormat(p.APIFormat)
+				activeMeta[name] = activeProviderMeta{
+					baseURL:   p.BaseURL,
+					apiFormat: normalizeAPIFormat(p.APIFormat),
+				}
 			}
 		}
 	}
 	for _, b := range ops.Backends {
 		idx.byName[b.ID] = b
-		if b.Endpoint != nil && *b.Endpoint != "" {
-			if fmtStr, ok := activeFormats[b.ID]; ok {
+		if meta, ok := activeMeta[b.ID]; ok {
+			rawEndpoint := meta.baseURL
+			if rawEndpoint == "" && b.Endpoint != nil {
+				rawEndpoint = *b.Endpoint
+			}
+			if rawEndpoint != "" {
 				idx.byTuple[opsBackendTuple{
 					name:      b.ID,
-					endpoint:  normalizeEndpointKey(*b.Endpoint),
-					apiFormat: fmtStr,
+					endpoint:  normalizeEndpointKey(rawEndpoint),
+					apiFormat: meta.apiFormat,
 				}] = b
 			}
 		}
@@ -216,9 +227,15 @@ func projectProvider(
 	if isActive {
 		matched, ok = opsIdx.byName[ps.Name]
 	} else if loopback {
+		rawEndpoint := ps.Endpoint
+		if cfg != nil {
+			if p, hasProv := cfg.Providers[ps.Name]; hasProv && p.BaseURL != "" {
+				rawEndpoint = p.BaseURL
+			}
+		}
 		matched, ok = opsIdx.byTuple[opsBackendTuple{
 			name:      ps.Name,
-			endpoint:  normalizeEndpointKey(ps.Endpoint),
+			endpoint:  normalizeEndpointKey(rawEndpoint),
 			apiFormat: normalizeAPIFormat(ps.APIFormat),
 		}]
 	}
@@ -354,9 +371,13 @@ func computeRouteHealth(hops []RouteHopView) string {
 			}
 		}
 		for _, fb := range hops[1:] {
+			if fb.Reachability == "unreachable" {
+				continue
+			}
 			if fb.Reachability == "remote_grant_required" {
 				return RouteHealthRemoteGrantRequired
 			}
+			return RouteHealthUnknown
 		}
 		return RouteHealthBlocked
 	default:
@@ -406,11 +427,30 @@ func normalizeAPIFormat(apiFormat string) string {
 }
 
 func normalizeEndpointKey(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
+		return strings.ToLower(strings.TrimRight(trimmed, "/"))
 	}
-	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+	var b strings.Builder
+	b.WriteString(strings.ToLower(u.Scheme))
+	b.WriteString("://")
+	if u.User != nil {
+		b.WriteString("auth@")
+	}
+	b.WriteString(strings.ToLower(u.Host))
+	if path := strings.TrimRight(u.EscapedPath(), "/"); path != "" {
+		b.WriteString(path)
+	}
+	if u.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(u.RawQuery)
+	}
+	if u.Fragment != "" {
+		b.WriteByte('#')
+		b.WriteString(u.EscapedFragment())
+	}
+	return b.String()
 }
 
 func isLoopbackEndpoint(raw string) bool {

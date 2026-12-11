@@ -409,6 +409,8 @@ func buildRunSummary(acc *runAccumulator, tailTruncated bool) (RunSummary, time.
 
 	providerSet := map[string]bool{}
 	modelSet := map[string]bool{}
+	compactionsByStep := map[int]int{}
+	deriveMaxPressureLevel := acc.runSpan == nil || acc.runSpan.MaxPressureLevel == ""
 	modelStepCount := 0
 	spans := make([]SpanView, 0, len(acc.children))
 	cursorMS := 0.0
@@ -523,8 +525,11 @@ func buildRunSummary(acc *runAccumulator, tailTruncated bool) (RunSummary, time.
 				if p.UsedPct > sum.MaxUsedPct {
 					sum.MaxUsedPct = p.UsedPct
 				}
-				if sum.MaxPressureLevel == "" {
-					sum.MaxPressureLevel = p.Level
+				if deriveMaxPressureLevel {
+					raisePressureLevel(&sum.MaxPressureLevel, p.Level)
+				}
+				if p.Compactions > compactionsByStep[ch.Step] {
+					compactionsByStep[ch.Step] = p.Compactions
 				}
 			}
 			// Append pressure & cache point for model_step chart.
@@ -612,6 +617,12 @@ func buildRunSummary(acc *runAccumulator, tailTruncated bool) (RunSummary, time.
 			if ch.UsedPct > sum.MaxUsedPct {
 				sum.MaxUsedPct = ch.UsedPct
 			}
+			if deriveMaxPressureLevel {
+				raisePressureLevel(&sum.MaxPressureLevel, ch.Level)
+			}
+			if ch.Compactions > compactionsByStep[ch.Step] {
+				compactionsByStep[ch.Step] = ch.Compactions
+			}
 
 		case "context_assembly":
 			sv.Label = "context_assembly"
@@ -640,6 +651,9 @@ func buildRunSummary(acc *runAccumulator, tailTruncated bool) (RunSummary, time.
 
 	if acc.runSpan == nil {
 		sum.Steps = modelStepCount
+		for _, c := range compactionsByStep {
+			sum.Compactions += c
+		}
 		maxEnd := 0.0
 		for _, sp := range spans {
 			if end := sp.OffsetMS + sp.DurationMS; end > maxEnd {
@@ -677,4 +691,28 @@ func splitModelSelector(selector string) (provider, backendModel string, ok bool
 		return "", "", false
 	}
 	return prov, rest, true
+}
+
+func pressureLevelRank(level string) int {
+	switch level {
+	case "ok":
+		return 1
+	case "watch":
+		return 2
+	case "warn":
+		return 3
+	case "critical":
+		return 4
+	default:
+		return 0
+	}
+}
+
+func raisePressureLevel(dst *string, candidate string) {
+	if candidate == "" {
+		return
+	}
+	if *dst == "" || pressureLevelRank(candidate) > pressureLevelRank(*dst) {
+		*dst = candidate
+	}
 }
