@@ -1088,7 +1088,7 @@ func TestSaveOmitsZeroProviderTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertSaved := func(t *testing.T, file string) {
+	savedProviders := func(t *testing.T, file string) map[string]map[string]json.RawMessage {
 		t.Helper()
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -1100,13 +1100,19 @@ func TestSaveOmitsZeroProviderTimeout(t *testing.T) {
 		if err := json.Unmarshal(data, &top); err != nil {
 			t.Fatalf("unmarshal saved json: %v", err)
 		}
-		if rawTimeout, has := top.Providers["omitted"]["timeout"]; has {
+		return top.Providers
+	}
+
+	assertSaved := func(t *testing.T, file string) {
+		t.Helper()
+		providers := savedProviders(t, file)
+		if rawTimeout, has := providers["omitted"]["timeout"]; has {
 			t.Fatalf("untouched provider materialized timeout: %s", rawTimeout)
 		}
-		if rawTimeout, has := top.Providers["explicit_zero"]["timeout"]; has {
+		if rawTimeout, has := providers["explicit_zero"]["timeout"]; has {
 			t.Fatalf("explicit 0s provider kept timeout: %s", rawTimeout)
 		}
-		got, has := top.Providers["explicit_set"]["timeout"]
+		got, has := providers["explicit_set"]["timeout"]
 		if !has || string(got) != `"30s"` {
 			t.Fatalf("explicit_set timeout = %s (present=%v), want \"30s\"", got, has)
 		}
@@ -1138,7 +1144,7 @@ func TestSaveOmitsZeroProviderTimeout(t *testing.T) {
 		assertSaved(t, newPath)
 	})
 
-	t.Run("MarshalAndClone", func(t *testing.T) {
+	t.Run("Marshal", func(t *testing.T) {
 		b, err := json.Marshal(ProviderConfig{BaseURL: "http://localhost:1"})
 		if err != nil {
 			t.Fatal(err)
@@ -1146,12 +1152,96 @@ func TestSaveOmitsZeroProviderTimeout(t *testing.T) {
 		if bytes.Contains(b, []byte(`"timeout"`)) {
 			t.Fatalf("marshaled zero-timeout ProviderConfig contains timeout: %s", b)
 		}
-		cloned := d.authored.clone()
-		if cloned.Providers["omitted"].Timeout.Duration != 0 {
-			t.Fatalf("cloned zero timeout = %v, want 0", cloned.Providers["omitted"].Timeout.Duration)
+	})
+
+	// Clearing a set timeout through the edit path must delete the key, not
+	// leave the raw "30s" behind: struct levels of the merge mirror authored
+	// known keys, so an omitted key counts as deleted.
+	t.Run("UpdateProviderClearsTimeout", func(t *testing.T) {
+		// A fresh document: SaveNew above moved d's origin to another file.
+		fresh := loadTestDoc(t, raw)
+		freshPath := fresh.Origin().Path
+		spec, err := fresh.AuthoredProvider("explicit_set")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if cloned.Providers["explicit_set"].Timeout.Duration != 30*time.Second {
-			t.Fatalf("cloned 30s timeout = %v, want 30s", cloned.Providers["explicit_set"].Timeout.Duration)
+		spec.Timeout = Duration{}
+		if err := fresh.UpdateProvider("explicit_set", spec); err != nil {
+			t.Fatal(err)
+		}
+		if err := fresh.SaveReplace(freshPath, fresh.Revision()); err != nil {
+			t.Fatal(err)
+		}
+		if rawTimeout, has := savedProviders(t, freshPath)["explicit_set"]["timeout"]; has {
+			t.Fatalf("cleared timeout still saved: %s", rawTimeout)
+		}
+		reloaded, err := Load(freshPath)
+		if err != nil {
+			t.Fatalf("reload saved config: %v", err)
+		}
+		if got := reloaded.Provider("explicit_set").Timeout.Duration; got != 5*time.Minute {
+			t.Fatalf("reloaded cleared timeout = %v, want 5m", got)
+		}
+	})
+}
+
+// Same class as #912: Config.Models and Config.Defaults use omitempty so a
+// save never adds an empty "models" or "defaults" section the file did not
+// have; an explicit empty section normalizes to absent, and a populated one
+// survives.
+func TestSaveOmitsEmptyTopLevelSections(t *testing.T) {
+	const provider = `"providers": {"p": {"base_url": "http://localhost:1"}}`
+	cases := []struct {
+		name string
+		raw  string
+		want map[string]bool // top-level section -> present after save
+	}{
+		{"absent", `{` + provider + `}`,
+			map[string]bool{"models": false, "defaults": false}},
+		{"explicit empty", `{` + provider + `, "models": {}, "defaults": {}}`,
+			map[string]bool{"models": false, "defaults": false}},
+		{"populated", `{` + provider + `, "models": {"a": {"name": "m", "provider": "p", "type": "dense"}}, "defaults": {"chat": "a"}}`,
+			map[string]bool{"models": true, "defaults": true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := loadTestDoc(t, tc.raw)
+			replacePath := d.Origin().Path
+			if err := d.SaveReplace(replacePath, d.Revision()); err != nil {
+				t.Fatal(err)
+			}
+			newPath := filepath.Join(t.TempDir(), "new.json")
+			if err := d.SaveNew(newPath); err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range []string{replacePath, newPath} {
+				data, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var top map[string]json.RawMessage
+				if err := json.Unmarshal(data, &top); err != nil {
+					t.Fatalf("unmarshal saved json: %v", err)
+				}
+				for section, want := range tc.want {
+					if got, has := top[section]; has != want {
+						t.Fatalf("%s: %q present=%v (%s), want present=%v", filepath.Base(file), section, has, got, want)
+					}
+				}
+				if _, err := Load(file); err != nil {
+					t.Fatalf("reload %s: %v", filepath.Base(file), err)
+				}
+			}
+		})
+	}
+
+	t.Run("Marshal", func(t *testing.T) {
+		b, err := json.Marshal(Config{Providers: map[string]ProviderConfig{"p": {BaseURL: "http://localhost:1"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte(`"models"`)) || bytes.Contains(b, []byte(`"defaults"`)) {
+			t.Fatalf("marshaled Config with empty sections contains them: %s", b)
 		}
 	})
 }
