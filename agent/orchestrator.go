@@ -435,7 +435,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		// one (TestMixedTraceWithNoRowsIsStillNonNil), which is why length is the
 		// wrong test.
 		if cao, ok := obs.(ContextAssemblyObserver); ok && atrace.Subjects != nil {
-			if aerr := cao.OnContextAssembly(ctx, ContextAssemblyEvent{Step: step, Trace: atrace, StartedAt: o.now()}); aerr != nil {
+			if aerr := cao.OnContextAssembly(ctx, ContextAssemblyEvent{Step: step, Trace: atrace, StartedAt: assembleStart}); aerr != nil {
 				return res, aerr
 			}
 		}

@@ -78,7 +78,8 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   let lastBannerSig = "";
   let lastAnnouncedAttentionKey = null;
   let lastOpsCoverageNote = "";
-  let lastConfigTriggerDigest = "";
+  let configTriggerDigest = "";
+  let loadedConfigDigest = "";
   let runsLoaded = false;
   let configLoaded = false;
 
@@ -456,7 +457,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   }
 
   function startTimers() {
-    stopTimers();
+    if (pollTimer !== null) return;
     pollTimer = window.setInterval(() => {
       if (!paused) {
         void pollBoard();
@@ -574,7 +575,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   }
 
   async function fetchRuns() {
-    if (!token || sessionEnded) {
+    if (!token || sessionEnded || activeAborts.has("runs")) {
       return;
     }
     const gen = sessionGen;
@@ -600,11 +601,12 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
   }
 
   async function fetchConfig() {
-    if (!token || sessionEnded) {
+    if (!token || sessionEnded || activeAborts.has("config")) {
       return;
     }
     const gen = sessionGen;
     try {
+      const digest = configTriggerDigest;
       const resp = await fetchJSON("config", "/api/v1/config", {
         method: "GET",
         headers: { "X-Golem-Workbench-Session": token },
@@ -616,6 +618,7 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
       }
       if (!resp.ok) return;
       configLoaded = true;
+      loadedConfigDigest = digest;
       profilesTab.render(resp.data);
       if (activeTabId === "profiles") {
         mountActiveTab();
@@ -723,19 +726,14 @@ export function start({ initialSecret = null, initialRoute = "#/ops" } = {}) {
     // reachability digest changes.
     const backends = Array.isArray(snap.backends) ? snap.backends : [];
     const reachDigest = backends.map((b) => `${b.id}:${b.reachability?.state || ""}`).join(",");
-    const triggerDigest = JSON.stringify([
+    configTriggerDigest = JSON.stringify([
       snap.config?.revision || "",
       disp.config_notice || null,
       reachDigest,
     ]);
-    if (triggerDigest !== lastConfigTriggerDigest) {
-      const hadPrev = lastConfigTriggerDigest !== "";
-      lastConfigTriggerDigest = triggerDigest;
-      if (activeTabId === "profiles" && (hadPrev || !configLoaded)) {
-        void fetchConfig();
-      } else if (hadPrev && configLoaded) {
-        void fetchConfig();
-      }
+    if ((activeTabId === "profiles" || configLoaded) &&
+        (!configLoaded || loadedConfigDigest !== configTriggerDigest)) {
+      void fetchConfig();
     }
 
     if (activeTabId === "runs" && !runsLoaded) {

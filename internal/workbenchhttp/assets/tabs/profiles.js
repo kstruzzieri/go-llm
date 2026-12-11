@@ -369,6 +369,13 @@ export function createProfilesTab({ onRefresh = null, onShareReport = null, onAn
   );
 
   const flowChartHost = el("div");
+  const flowSelect = el("select", {
+    attrs: { "aria-label": "Focus route diagram" },
+    events: { change: () => {
+      focusTarget = flowSelect.value ? JSON.parse(flowSelect.value) : null;
+      renderCurrent();
+    } },
+  });
   const clearFocusBtn = el("button", {
     className: "inline-link",
     text: "Clear blast-radius focus",
@@ -423,6 +430,7 @@ export function createProfilesTab({ onRefresh = null, onShareReport = null, onAn
         el("h3", {}, helpTerm("Route & fallback flow", "routeHealth")),
         clearFocusBtn
       ),
+      el("label", {}, "Focus route diagram ", flowSelect),
       flowChartHost
     ),
     el(
@@ -893,6 +901,15 @@ export function createProfilesTab({ onRefresh = null, onShareReport = null, onAn
       resetSimBtn.hidden = !hasSim;
 
       clearFocusBtn.hidden = !focusTarget;
+      const targets = [
+        ...(selected.roles || []).map(r => ({ kind: "role", id: r.use_case })),
+        ...(selected.providers || []).map(p => ({ kind: "provider", id: p.name })),
+      ];
+      flowSelect.replaceChildren(
+        el("option", { text: "All routes", attrs: { value: "" } }),
+        ...targets.map(t => el("option", { text: t.kind + ": " + t.id, attrs: { value: JSON.stringify(t) } }))
+      );
+      flowSelect.value = focusTarget ? JSON.stringify(focusTarget) : "";
       flowChartHost.replaceChildren(
         renderRouteFlowSvg(selected, simulatedDown, focusTarget, (nextTarget) => {
           focusTarget = nextTarget;
@@ -913,7 +930,7 @@ export function createProfilesTab({ onRefresh = null, onShareReport = null, onAn
           const badge = healthBadge(eff.health, eff.label, hasSim);
           const primProv = provByName.get(r.primary_provider);
           const fbText = (r.fallbacks || []).map((f) => f.selector).join(" → ") || "-";
-          const canInspectOps = Boolean(primProv?.loopback && r.primary_provider && r.primary_model && typeof onNavigate === "function");
+          const canInspectOps = Boolean(primProv?.loopback && primProv.ops_matched && r.primary_provider && r.primary_model && typeof onNavigate === "function");
           return el(
             "tr",
             {},

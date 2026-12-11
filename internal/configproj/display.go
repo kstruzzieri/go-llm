@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/kstruzzieri/go-llm/internal/workbenchfmt"
 )
 
 // Stage2EditDisclosure explains why Stage 1 Workbench keeps configuration
@@ -140,7 +142,7 @@ func buildConfigMarkdown(
 		}
 		fmt.Fprintf(&b, "- **Revision:** `%s`\n", rev)
 	}
-	fmt.Fprintf(&b, "- **Route impact:** %s — %s\n", headline, finding)
+	fmt.Fprintf(&b, "- **Route impact:** %s — %s\n", workbenchfmt.Line(headline), workbenchfmt.Line(finding))
 	fmt.Fprintf(&b, "- **Mode:** %s\n", Stage2EditDisclosure)
 
 	if len(active.Profile.Roles) > 0 {
@@ -156,8 +158,8 @@ func buildConfigMarkdown(
 			if len(fbs) > 0 {
 				fbText = strings.Join(fbs, " → ")
 			}
-			fmt.Fprintf(&b, "| %s | `%s` | %s | %s |\n",
-				mdCell(r.UseCase), mdCell(r.Primary), mdCell(fbText), mdCell(r.HealthLabel))
+			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
+				workbenchfmt.Cell(r.UseCase), workbenchfmt.Code(workbenchfmt.Cell(r.Primary)), workbenchfmt.Cell(fbText), workbenchfmt.Cell(r.HealthLabel))
 		}
 	}
 
@@ -166,8 +168,8 @@ func buildConfigMarkdown(
 		b.WriteString("| Provider | Endpoint | Format | Auth | Ops Reachability |\n")
 		b.WriteString("| --- | --- | --- | --- | --- |\n")
 		for _, p := range active.Profile.Providers {
-			fmt.Fprintf(&b, "| %s | `%s` | %s | %s | %s |\n",
-				mdCell(p.Name), mdCell(p.Endpoint), mdCell(p.APIFormat), mdCell(p.AuthLabel), mdCell(p.OpsState))
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n",
+				workbenchfmt.Cell(p.Name), workbenchfmt.Code(workbenchfmt.Cell(p.Endpoint)), workbenchfmt.Cell(p.APIFormat), workbenchfmt.Cell(p.AuthLabel), workbenchfmt.Cell(p.OpsState))
 		}
 	}
 
@@ -180,11 +182,4 @@ func buildConfigMarkdown(
 	fmt.Fprintf(&b, "- **Slash recipes:** %d loaded, %d problem(s)\n", len(recipes.Recipes), len(recipes.Problems))
 	fmt.Fprintf(&b, "- **/consult:** %s (%d consultant(s))\n", consultStatus.Status, len(consultStatus.Consultants))
 	return b.String()
-}
-
-func mdCell(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "|", "\\|")
-	return s
 }

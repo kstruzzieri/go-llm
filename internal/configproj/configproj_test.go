@@ -513,3 +513,43 @@ func TestRouteHealthHonestyWithUnobservedFallbacksAndEndpointPathMatching(t *tes
 		t.Fatalf("path-prefixed inactive profile falsely matched root active backend: %+v", profByID["user/prefixed-mismatch"].Providers[0])
 	}
 }
+
+func TestReportEscapesModelAndUseCase(t *testing.T) {
+	raw := `{"providers":{"local":{"base_url":"http://localhost:8081"}},"models":{"chat":{"provider":"local","name":"model` + "\x60" + `v2","type":"dense"}},"defaults":{"primary\nbackup":"chat"}}`
+	doc, err := config.ParseDocument([]byte(raw), config.Origin{Source: config.OriginExplicit}, config.DocumentOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := t.TempDir()
+	snap := Build(t.Context(), Input{Doc: doc, StoreRoot: store, CommandsDir: store, ConsultAbsent: true, Ops: opsview.Snapshot{
+		Backends: []opsview.Backend{{ID: "local", Reachability: opsview.Reachability{State: opsview.ReachUnreachable}}},
+	}})
+	report := snap.Display.MarkdownReport
+	if strings.Contains(report, "primary\nbackup") {
+		t.Error("valid use-case name splits the shared finding across lines")
+	}
+	if !strings.Contains(report, "\x60\x60local/model\x60v2\x60\x60") {
+		t.Error("literal backtick in valid model ID ends code span early")
+	}
+}
+
+func TestProfileRedactsModelPaths(t *testing.T) {
+	const path = "/Users/synthetic-user/workspace/models/example.gguf"
+	store := t.TempDir()
+	raw := `{"providers":{"local":{"base_url":"http://localhost:8081","api_format":"openai-compat"}},"models":{"chat":{"provider":"local","name":"` + path + `","type":"dense"}},"defaults":{"chat":"chat"}}`
+	doc, err := config.ParseDocument([]byte(raw), config.Origin{Source: config.OriginExplicit}, config.DocumentOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := Build(t.Context(), Input{Doc: doc, StoreRoot: store, CommandsDir: store, ConsultAbsent: true})
+	body, err := json.Marshal(result.Active.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), path) {
+		t.Error("absolute model file path reached active profile JSON")
+	}
+	if strings.Contains(result.Display.MarkdownReport, path) {
+		t.Error("absolute model file path reached Profiles Share report")
+	}
+}

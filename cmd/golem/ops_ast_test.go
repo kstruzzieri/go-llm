@@ -27,6 +27,7 @@ var opsScanGlobs = []string{
 	"../../internal/runview/*.go",
 	"../../internal/configproj/*.go",
 	"../../internal/golemmeta/*.go",
+	"../../internal/workbenchfmt/*.go",
 	"../../internal/datadir/*.go",
 	"../../internal/pathguard/*.go",
 }
@@ -52,7 +53,7 @@ func scopeFor(rel string) astScope {
 		return scopeRunview
 	case strings.HasPrefix(rel, "internal/configproj/"):
 		return scopeConfigproj
-	case strings.HasPrefix(rel, "internal/golemmeta/"),
+	case strings.HasPrefix(rel, "internal/golemmeta/"), strings.HasPrefix(rel, "internal/workbenchfmt/"),
 		strings.HasPrefix(rel, "internal/datadir/"),
 		strings.HasPrefix(rel, "internal/pathguard/"):
 		return scopeSharedMeta
@@ -134,7 +135,7 @@ var scopedClosedNames = map[astScope]map[string][]string{
 			"ResolveTarget", "CheckMainFile", "Options", "Literal", "Snapshot",
 		},
 		goLLM + "agent/tools": {
-			"CanonicalWorkspaceRoot", "ContentHash", "DecodeMutationReceipt", "VerifyMutationReceipt",
+			"CanonicalWorkspaceRoot", "ContentHash", "DecodeMutationReceipt", "MaxMutationReceiptBytes", "VerifyMutationReceipt",
 			"MutationReceipt", "MutationReceiptBody",
 		},
 	},
@@ -158,11 +159,13 @@ var scopedClosedNames = map[astScope]map[string][]string{
 // into terminal ops or workbenchhttp. Every entry must be in use.
 var scopedModuleImports = map[astScope][]string{
 	scopeOps: {
+		goLLM + "internal/workbenchfmt",
 		goLLM + "agent", goLLM + "config", goLLM + "configview", goLLM + "provider",
 		goLLM + "internal/opsbackend", goLLM + "internal/opsview", goLLM + "internal/promptfence",
 		"golang.org/x/term",
 	},
 	scopeWorkbenchMain: {
+		goLLM + "internal/workbenchfmt",
 		goLLM + "config", goLLM + "internal/configproj", goLLM + "internal/opsbackend",
 		goLLM + "internal/opsview", goLLM + "internal/runview", goLLM + "internal/workbenchhttp",
 	},
@@ -170,11 +173,13 @@ var scopedModuleImports = map[astScope][]string{
 		goLLM + "internal/configproj", goLLM + "internal/opsview", goLLM + "internal/runview",
 	},
 	scopeRunview: {
+		goLLM + "internal/workbenchfmt",
 		goLLM + "agent/tools", goLLM + "internal/agenttrace", goLLM + "internal/datadir",
 		goLLM + "internal/opsview", goLLM + "internal/pathguard", goLLM + "internal/sqlitedsn",
 		goLLM + "signing", "modernc.org/sqlite", "modernc.org/sqlite/lib",
 	},
 	scopeConfigproj: {
+		goLLM + "internal/workbenchfmt",
 		goLLM + "config", goLLM + "configview", goLLM + "consult",
 		goLLM + "internal/golemmeta", goLLM + "internal/opsview", goLLM + "profiles", goLLM + "recipe",
 	},
@@ -202,7 +207,7 @@ var scopedStdImports = map[astScope][]string{
 		"net", "net/url", "os",
 	},
 	scopeSharedMeta: {
-		"os", "path/filepath",
+		"crypto/sha256", "encoding/hex", "os", "path/filepath",
 	},
 }
 
@@ -228,7 +233,7 @@ var opsForbiddenIdent = []string{
 	"ListenAndServe", "ListenAndServeTLS", "ServeTLS",
 	// *os.Root / os write methods
 	"Create", "OpenFile", "WriteFile", "Mkdir", "MkdirAll", "Remove", "RemoveAll",
-	"Rename", "Symlink", "Link", "Chmod", "Chown", "Chtimes", "Truncate", "CreateTemp",
+	"Rename", "Symlink", "Link", "Chmod", "Chown", "Lchown", "Chtimes", "Truncate", "CreateTemp",
 	// config.Document mutators & writers
 	"SaveNew", "SaveNewAs", "SaveReplace", "SaveReplaceAs",
 	"AddProvider", "UpdateProvider", "RemoveProvider",
@@ -761,6 +766,12 @@ func TestOpsASTGuardRejectsWorkbenchViolations(t *testing.T) {
 			rel:     "internal/runview/bad.go",
 			src:     `package runview; import "os"; func f(r *os.Root) { _, _ = r.Create("x") }`,
 			wantSub: "forbidden reference Create",
+		},
+		{
+			name:    "os.Lchown rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; import "os"; var _ = os.Lchown`,
+			wantSub: "forbidden reference Lchown",
 		},
 		{
 			name:    "root.OpenFile write method rejected in configproj",

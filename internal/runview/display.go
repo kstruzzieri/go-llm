@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/kstruzzieri/go-llm/internal/workbenchfmt"
 )
 
 // BuildRunsDisplay composes deterministic Go-authored Finding bars, badge
@@ -143,11 +145,10 @@ func buildRunDisplay(run RunSummary, receipts ReceiptLedger, generatedAt time.Ti
 	tokText := fmt.Sprintf("%d prompt / %d completion", run.PromptTokens, run.CompletionTokens)
 	cacheText := "not reported"
 	if run.CachedReported {
-		pct := 0.0
-		if run.PromptTokens > 0 {
-			pct = 100 * float64(run.CachedTokens) / float64(run.PromptTokens)
+		cacheText = fmt.Sprintf("%d cached", run.CachedTokens)
+		if run.CacheMeasuredPromptTokens > 0 {
+			cacheText += fmt.Sprintf(" (%.0f%% of measured prompt tokens)", 100*float64(run.CachedTokens)/float64(run.CacheMeasuredPromptTokens))
 		}
-		cacheText = fmt.Sprintf("%d cached (%.0f%%)", run.CachedTokens, pct)
 	}
 	timingNotice := "Recorded span start times (true parallel overlap)."
 	if run.TimingSource == TimingEstimated {
@@ -157,8 +158,11 @@ func buildRunDisplay(run RunSummary, receipts ReceiptLedger, generatedAt time.Ti
 		timingNotice += " Earlier spans were truncated by capture caps."
 	}
 
-	askCmd := fmt.Sprintf("golem -p \"Inspect telemetry run %s (%s, %s, %d steps, max context %.0f%%) and explain bottlenecks\"",
-		run.RunID, run.Status, durText, run.Steps, run.MaxUsedPct*100)
+	askCmd := ""
+	if safeCommandField(run.RunID) && safeCommandField(run.Status) {
+		askCmd = fmt.Sprintf("golem -p \"Inspect telemetry run %s (%s, %s, %d steps, max context %.0f%%) and explain bottlenecks\"",
+			run.RunID, run.Status, durText, run.Steps, run.MaxUsedPct*100)
+	}
 
 	return RunDisplay{
 		RunID:           run.RunID,
@@ -174,6 +178,21 @@ func buildRunDisplay(run RunSummary, receipts ReceiptLedger, generatedAt time.Ti
 	}
 }
 
+// Only portable identifier characters may enter a command offered for copying.
+func safeCommandField(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		letter := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+		digit := c >= '0' && c <= '9'
+		if !letter && !digit && !strings.ContainsRune("-_.", c) {
+			return false
+		}
+	}
+	return true
+}
+
 func buildRunFinding(run RunSummary) (headline, tone, text string) {
 	dur := formatDurationMS(run.DurationMS)
 	switch {
@@ -186,6 +205,9 @@ func buildRunFinding(run RunSummary) (headline, tone, text string) {
 	case run.Status == "incomplete":
 		tone = "warn"
 		headline = "Run incomplete (no terminal run span)"
+	case run.StopReason != "" && run.StopReason != "completed":
+		tone = "warn"
+		headline = "Run stopped: " + strings.ReplaceAll(run.StopReason, "_", " ")
 	case run.SecretFindings > 0:
 		tone = "warn"
 		headline = fmt.Sprintf("%d secret finding(s) intercepted", run.SecretFindings)
@@ -213,11 +235,11 @@ func buildRunFinding(run RunSummary) (headline, tone, text string) {
 		details = append(details, "primary "+run.PrimaryModel)
 	}
 	details = append(details, fmt.Sprintf("peak context %.0f%% (%s)", run.MaxUsedPct*100, run.MaxPressureLevel))
-	if run.CachedReported && run.PromptTokens > 0 {
-		details = append(details, fmt.Sprintf("prompt cache %.0f%%", 100*float64(run.CachedTokens)/float64(run.PromptTokens)))
+	if run.CachedReported && run.CacheMeasuredPromptTokens > 0 {
+		details = append(details, fmt.Sprintf("prompt cache %.0f%% of measured tokens", 100*float64(run.CachedTokens)/float64(run.CacheMeasuredPromptTokens)))
 	}
 	if run.StopReason != "" && run.StopReason != "completed" {
-		details = append(details, "stop: "+run.StopReason)
+		details = append(details, "stop: "+workbenchfmt.Line(run.StopReason))
 	}
 	return headline, tone, strings.Join(details, " · ")
 }
@@ -231,15 +253,15 @@ func buildRunMarkdown(
 	var b strings.Builder
 	b.WriteString("# Golem Workbench — Run Telemetry Report (Redacted)\n\n")
 	fmt.Fprintf(&b, "- **Generated:** %s\n", generatedAt.UTC().Format(time.RFC3339))
-	fmt.Fprintf(&b, "- **Run ID:** `%s`\n", run.RunID)
-	fmt.Fprintf(&b, "- **Status:** %s", run.Status)
+	fmt.Fprintf(&b, "- **Run ID:** %s\n", workbenchfmt.Code(run.RunID))
+	fmt.Fprintf(&b, "- **Status:** %s", workbenchfmt.Line(run.Status))
 	if run.StopReason != "" {
-		fmt.Fprintf(&b, " (%s)", run.StopReason)
+		fmt.Fprintf(&b, " (%s)", workbenchfmt.Line(run.StopReason))
 	}
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "- **Duration:** %s\n", durText)
 	fmt.Fprintf(&b, "- **Tokens:** %s · **Cache:** %s\n", tokText, cacheText)
-	fmt.Fprintf(&b, "- **Finding:** %s — %s\n", headline, finding)
+	fmt.Fprintf(&b, "- **Finding:** %s — %s\n", workbenchfmt.Line(headline), workbenchfmt.Line(finding))
 	fmt.Fprintf(&b, "- **Timing:** %s\n", timingNotice)
 	fmt.Fprintf(&b, "- **Scope:** %s\n", TelemetryScopeNotice)
 	if run.CorrelationNote != "" {
@@ -275,8 +297,8 @@ func buildRunMarkdown(
 		if sp.PointMarker {
 			durCell = "point"
 		}
-		fmt.Fprintf(&b, "| %d | %s | `%s` | +%s | %s | %s |\n",
-			sp.Step, sp.Kind, sanitizeMarkdownCell(sp.Label), formatDurationMS(sp.OffsetMS), durCell, sanitizeMarkdownCell(strings.Join(notes, ", ")))
+		fmt.Fprintf(&b, "| %d | %s | %s | +%s | %s | %s |\n",
+			sp.Step, workbenchfmt.Cell(sp.Kind), workbenchfmt.Code(workbenchfmt.Cell(sp.Label)), formatDurationMS(sp.OffsetMS), durCell, workbenchfmt.Cell(strings.Join(notes, ", ")))
 	}
 
 	writeReceiptsMarkdownSection(&b, receipts)
@@ -312,11 +334,4 @@ func formatDurationMS(ms float64) string {
 		return fmt.Sprintf("%.2fs", ms/1000)
 	}
 	return fmt.Sprintf("%.0fms", ms)
-}
-
-func sanitizeMarkdownCell(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "|", "\\|")
-	return s
 }

@@ -6,7 +6,7 @@ import (
 	"net/http"
 )
 
-//go:embed assets/index.html assets/workbench.css assets/boot.js assets/app.js assets/dom.js assets/tabs/ops.js assets/tabs/runs.js assets/tabs/profiles.js
+//go:embed assets/golem.svg assets/index.html assets/workbench.css assets/boot.js assets/app.js assets/dom.js assets/tabs/ops.js assets/tabs/runs.js assets/tabs/profiles.js
 var embeddedAssets embed.FS
 
 type assetEntry struct {
@@ -17,6 +17,7 @@ type assetEntry struct {
 // allowedAssets maps exact HTTP paths to embedded files and explicit MIME types.
 // index.html is served only at "/" (never under /assets/).
 var allowedAssets = map[string]assetEntry{
+	"/assets/golem.svg":        {file: "assets/golem.svg", contentType: "image/svg+xml"},
 	"/":                        {file: "assets/index.html", contentType: "text/html; charset=utf-8"},
 	"/assets/workbench.css":    {file: "assets/workbench.css", contentType: "text/css; charset=utf-8"},
 	"/assets/boot.js":          {file: "assets/boot.js", contentType: "text/javascript; charset=utf-8"},

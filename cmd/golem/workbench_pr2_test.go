@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,9 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
 	"github.com/kstruzzieri/go-llm/internal/opsbackend"
 	"github.com/kstruzzieri/go-llm/internal/opsfixture"
+	"github.com/kstruzzieri/go-llm/internal/opsview"
+	"github.com/kstruzzieri/go-llm/internal/runview"
+	"github.com/kstruzzieri/go-llm/internal/workbenchfmt"
 	"github.com/kstruzzieri/go-llm/internal/workbenchhttp"
 	"github.com/kstruzzieri/go-llm/signing"
 
@@ -158,6 +162,7 @@ func TestWorkbenchConfiglessToConfiguredTransitions(t *testing.T) {
 func TestWorkbenchEndToEndPrivacySentinelsAndQueryFreeRoutes(t *testing.T) {
 	// Unique planted sentinels covering every §4.7 sensitive source.
 	const (
+		privateModelPath      = "/models/private-test-dir/workbench.gguf"
 		sentinelGoal          = "SENTINEL_CHECKPOINT_GOAL_937_DO_NOT_LEAK"
 		sentinelPriorContent  = "SENTINEL_PRIOR_FILE_BYTES_937_DO_NOT_LEAK"
 		sentinelRelPath       = "secret_dir_937/private_vault_file_937.go"
@@ -206,6 +211,12 @@ func TestWorkbenchEndToEndPrivacySentinelsAndQueryFreeRoutes(t *testing.T) {
 		"status":         "completed",
 		"stop_reason":    "completed",
 	})
+	modelStep := mustMarshal(t, map[string]any{
+		"schema_version": agenttrace.SchemaVersion, "run_id": "run-privacy-1", "kind": "model_step",
+		"span_id": "run-privacy-step", "model": "local/" + privateModelPath, "planned_model": "local/" + privateModelPath,
+	})
+	telBytes = append(telBytes, '\n')
+	telBytes = append(telBytes, modelStep...)
 	if err := os.WriteFile(filepath.Join(dataDir, "golem", "telemetry.jsonl"), append(telBytes, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +231,7 @@ func TestWorkbenchEndToEndPrivacySentinelsAndQueryFreeRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	wsHash := agenttools.ContentHash([]byte(canonWS))
-	dbPath := filepath.Join(dataDir, "golem", "checkpoints", wsHash+".db")
+	dbPath := filepath.Join(dataDir, "golem", "checkpoints", wsHash[:16]+".db")
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +314,7 @@ func TestWorkbenchEndToEndPrivacySentinelsAndQueryFreeRoutes(t *testing.T) {
 			"cloud_lit": {"base_url": "https://lit.example.com", "api_format": "openai-compat", "api_key": "` + sentinelLiteralKey + `"}
 		},
 		"models": {
-			"chat": {"provider": "local", "name": "gemma4:31b", "type": "dense"}
+			"chat": {"provider": "local", "name": "` + privateModelPath + `", "type": "dense"}
 		},
 		"defaults": {"chat": "chat"}
 	}`
@@ -371,6 +382,7 @@ func TestWorkbenchEndToEndPrivacySentinelsAndQueryFreeRoutes(t *testing.T) {
 	}
 
 	sentinels := []string{
+		privateModelPath,
 		sentinelGoal,
 		sentinelPriorContent,
 		sentinelRelPath,
@@ -406,6 +418,12 @@ func TestWorkbenchEndToEndPrivacySentinelsAndQueryFreeRoutes(t *testing.T) {
 			t.Fatalf("GET %s status = %d body=%s", route, resp.StatusCode, string(body))
 		}
 		text := string(body)
+		switch route {
+		case "/api/v1/ops/snapshot", "/api/v1/ops/board", "/api/v1/runs", "/api/v1/config":
+			if !strings.Contains(text, "local/"+workbenchfmt.Model(privateModelPath)) {
+				t.Errorf("%s missing shared model alias", route)
+			}
+		}
 		for _, s := range sentinels {
 			if strings.Contains(text, s) {
 				t.Fatalf("route %s leaked sentinel %q", route, s)
@@ -432,4 +450,59 @@ func mustMarshal(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestWorkbenchReadsSignedCheckpointWriter(t *testing.T) {
+	fx := newAuditWorkspaceFixture(t)
+	ctx := t.Context()
+	path, before, goal := "fixture/synthetic-receipt-path.go", "synthetic-prior-content-942", "synthetic-goal-942"
+	afterHash := agenttools.ContentHash([]byte("after"))
+	for _, apply := range []bool{true, false} {
+		body := fx.body(path, agenttools.ContentHash([]byte(before)), afterHash)
+		rec := agenttools.MutationRecord{Path: path, PriorContent: []byte(before), Existed: true, AfterHash: afterHash, At: testNow}
+		_, ref, err := fx.store.prepareSignedIntent(ctx, goal, testNow, rec, fx.raw(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if apply {
+			body.Kind = "applied"
+			if err := fx.store.commitSignedIntent(ctx, ref, fx.raw(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := fx.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := runview.NewReader(runview.Options{DataDirBase: os.Getenv("XDG_DATA_HOME"), WorkspaceRoot: fx.root})
+	ledger := r.Snapshot(ctx, opsview.Snapshot{}).Receipts
+	if ledger.State != runview.LedgerStateOK || ledger.Counts.VerifiedApplied != 1 || ledger.Counts.VerifiedIntentOnly != 1 {
+		t.Fatalf("state=%s key=%s counts=%+v (hash=%s expected=%s)", ledger.State, ledger.KeyState, ledger.Counts, ledger.WorkspaceHashShort, fx.store.workspaceHash[:12])
+	}
+	b, err := json.Marshal(ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, str := range []string{path, before, goal} {
+		if strings.Contains(string(b), str) {
+			t.Fatal("private fixture field in ledger")
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		keyDir := filepath.Dir(fx.key)
+		for _, tc := range []struct {
+			mode     os.FileMode
+			state    string
+			verified int
+		}{{0755, runview.KeyStateUnsafe, 0}, {0700, runview.KeyStateAvailable, 1}} {
+			if err := os.Chmod(keyDir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			next := r.Snapshot(ctx, opsview.Snapshot{}).Receipts
+			if next.KeyState != tc.state || next.Counts.VerifiedApplied != tc.verified {
+				t.Fatalf("after chmod %o, key %s, counts %+v", tc.mode, next.KeyState, next.Counts)
+			}
+		}
+	}
 }

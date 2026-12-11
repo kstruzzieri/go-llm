@@ -6,6 +6,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/configview"
+	"github.com/kstruzzieri/go-llm/internal/workbenchfmt"
 	"github.com/kstruzzieri/go-llm/profiles"
 )
 
@@ -115,7 +116,7 @@ func loadCatalogProfile(
 
 func boundedProfileError(err error) *DiagnosticView {
 	if d, ok := config.DiagnosticOf(err); ok {
-		return &DiagnosticView{Code: string(d.Code), Subject: d.Subject}
+		return &DiagnosticView{Code: string(d.Code), Subject: workbenchfmt.Selector(d.Subject)}
 	}
 	switch code := profiles.CodeOf(err); code {
 	case profiles.CodeStoreUnsafe,

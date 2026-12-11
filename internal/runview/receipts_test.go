@@ -27,7 +27,7 @@ func createCheckpointDB(t *testing.T, dataDir, wsDir string, schemaVersion int) 
 		t.Fatal(err)
 	}
 	wsHash = agenttools.ContentHash([]byte(canon))
-	dbPath = filepath.Join(dataDir, "golem", "checkpoints", wsHash+".db")
+	dbPath = filepath.Join(dataDir, "golem", "checkpoints", wsHash[:16]+".db")
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +202,11 @@ func TestReadReceiptsAllFiveStatesAndPrivacyWithholding(t *testing.T) {
 	id5, int5, app5 := signReceiptPair(t, signer, wrongWSHash, pathSentinel, h1, h2, "", t0.Add(4*time.Minute))
 	insertReceiptRow(t, dbPath, id5, int5, &app5)
 
+	const rawID = "private workspace/receipt"
+	insertReceiptRow(t, dbPath, rawID, int1, nil)
+	oversized := strings.Repeat("x", agenttools.MaxMutationReceiptBytes+1)
+	insertReceiptRow(t, dbPath, "oversized", oversized, nil)
+
 	r := NewReader(Options{DataDirBase: dataDir, WorkspaceRoot: wsDir})
 	snap := r.Snapshot(context.Background(), opsview.Snapshot{})
 
@@ -212,7 +217,7 @@ func TestReadReceiptsAllFiveStatesAndPrivacyWithholding(t *testing.T) {
 		t.Fatalf("KeyState = %q, want available", snap.Receipts.KeyState)
 	}
 	c := snap.Receipts.Counts
-	if c.Total != 5 || c.VerifiedApplied != 1 || c.VerifiedIntentOnly != 1 || c.UnverifiedKeyMismatch != 1 || c.Invalid != 2 {
+	if c.Total != 7 || c.VerifiedApplied != 1 || c.VerifiedIntentOnly != 1 || c.UnverifiedKeyMismatch != 1 || c.Invalid != 4 {
 		t.Fatalf("unexpected counts: %+v", c)
 	}
 
@@ -242,7 +247,7 @@ func TestReadReceiptsAllFiveStatesAndPrivacyWithholding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{goalSentinel, priorSentinel, pathSentinel, "BEGIN PRIVATE KEY"} {
+	for _, secret := range []string{goalSentinel, priorSentinel, pathSentinel, rawID, oversized, "BEGIN PRIVATE KEY"} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("runview snapshot leaked %q", secret)
 		}

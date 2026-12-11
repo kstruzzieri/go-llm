@@ -120,3 +120,62 @@ func TestCorrelateOpsLoadsWindowNormalizationAndSuppression(t *testing.T) {
 		}
 	})
 }
+
+func TestOverlappingSpansCountEachLoadOnce(t *testing.T) {
+	start := "2026-12-10T12:00:00Z"
+	next := "2026-12-10T12:00:00.5Z"
+	run := RunSummary{
+		StartedAt: &start, TimingSource: TimingRecorded,
+		Spans: []SpanView{
+			{Kind: "model_step", Provider: "local", BackendModel: "demo", StartedAt: &start, DurationMS: 200},
+			{Kind: "model_step", Provider: "local", BackendModel: "demo", StartedAt: &next, DurationMS: 100},
+		},
+	}
+	tel := TelemetrySnapshot{Runs: []RunSummary{run}}
+	model := opsview.Model{
+		Provider: "local", BackendModel: "demo",
+		Loads: &opsview.Loads{Transitions: []opsview.TransitionView{
+			{At: "2026-12-10T12:00:01Z", To: "loaded"},
+		}},
+	}
+	correlateOpsLoads(&tel, opsview.Snapshot{IntervalMs: 2000, Models: []opsview.Model{model}})
+	if n := tel.Runs[0].ColdLoadEvents; n != 1 {
+		t.Errorf("one Ops transition yielded cold_load_events=%d", n)
+	}
+}
+
+func TestCacheRateUsesMeasuredPromptTokens(t *testing.T) {
+	a := runAccumulator{children: []rawTelemetrySpan{
+		{Kind: "model_step", Usage: &SpanUsage{Prompt: 100, Cached: 100, CachedReported: true}},
+		{Step: 1, Kind: "model_step", Usage: &SpanUsage{Prompt: 900}},
+	}}
+	s, _ := buildRunSummary(&a, false)
+	d := buildRunDisplay(s, ReceiptLedger{}, time.Now())
+	if s.PromptTokens != 1000 || !strings.Contains(d.CacheText, "100% of measured prompt tokens") {
+		t.Errorf("total=%d, display=%q", s.PromptTokens, d.CacheText)
+	}
+}
+
+func TestBudgetStopFinding(t *testing.T) {
+	s := RunSummary{Status: "completed", StopReason: "budget_reached"}
+	title, tone, detail := buildRunFinding(s)
+	if tone != "warn" || !strings.Contains(title, "budget reached") {
+		t.Errorf("%s: %s (%s)", tone, title, detail)
+	}
+}
+
+func TestAskGolemCommandUsesPortableIdentifiers(t *testing.T) {
+	for _, tc := range []struct {
+		id, status string
+		available  bool
+	}{
+		{"run-1", "completed", true},
+		{"two words", "completed", false},
+		{"run-1", "observer's status", false},
+	} {
+		d := buildRunDisplay(RunSummary{RunID: tc.id, Status: tc.status}, ReceiptLedger{}, time.Time{})
+		if got := d.AskGolemCommand != ""; got != tc.available {
+			t.Errorf("availability for %q %q = %v, want %v", tc.id, tc.status, got, tc.available)
+		}
+	}
+}

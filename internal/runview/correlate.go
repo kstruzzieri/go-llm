@@ -85,6 +85,7 @@ func correlateOpsLoads(tel *TelemetrySnapshot, ops opsview.Snapshot) {
 		}
 		runStart = runStart.UTC()
 
+		observed := make(map[loadTransition]bool)
 		if run.TimingSource == TimingRecorded {
 			for j := range run.Spans {
 				sp := &run.Spans[j]
@@ -101,7 +102,7 @@ func correlateOpsLoads(tel *TelemetrySnapshot, ops opsview.Snapshot) {
 					provider: sp.Provider,
 					model:    normalizeOpsModelName(backendKind[sp.Provider], sp.BackendModel),
 				}
-				if match, ok := findCoincidentLoad(loadsByKey[key], spanStart, spanEnd); ok {
+				if match, ok := trackCoincidentLoads(observed, key, loadsByKey[key], spanStart, spanEnd); ok {
 					sp.CoincidentLoad = &CoincidentLoad{
 						Provider:     match.provider,
 						BackendModel: match.backendModel,
@@ -109,7 +110,6 @@ func correlateOpsLoads(tel *TelemetrySnapshot, ops opsview.Snapshot) {
 						At:           match.atRaw,
 						Notice:       fmt.Sprintf("Coincident load observed by Ops at %s (poll window +%ds; not a measured cold-load duration).", match.atRaw, int(opsInterval.Seconds())),
 					}
-					run.ColdLoadEvents++
 				}
 			}
 		} else {
@@ -127,7 +127,7 @@ func correlateOpsLoads(tel *TelemetrySnapshot, ops opsview.Snapshot) {
 				if matchedModel[key] {
 					continue
 				}
-				if match, ok := findCoincidentLoad(loadsByKey[key], runStart, runEnd); ok {
+				if match, ok := trackCoincidentLoads(observed, key, loadsByKey[key], runStart, runEnd); ok {
 					matchedModel[key] = true
 					sp.CoincidentLoad = &CoincidentLoad{
 						Provider:     match.provider,
@@ -136,10 +136,10 @@ func correlateOpsLoads(tel *TelemetrySnapshot, ops opsview.Snapshot) {
 						At:           match.atRaw,
 						Notice:       fmt.Sprintf("Coincident load observed by Ops during this run window at %s (estimated legacy timing; not a measured cold-load duration).", match.atRaw),
 					}
-					run.ColdLoadEvents++
 				}
 			}
 		}
+		run.ColdLoadEvents = len(observed)
 	}
 }
 
@@ -150,11 +150,23 @@ func normalizeOpsModelName(runtimeKind, model string) string {
 	return model
 }
 
-func findCoincidentLoad(loads []indexedOpsLoad, windowStart, windowEnd time.Time) (indexedOpsLoad, bool) {
+type loadTransition struct {
+	key opsLoadKey
+	at  time.Time
+}
+
+// Track every distinct observation while returning the first for the span annotation.
+func trackCoincidentLoads(observed map[loadTransition]bool, key opsLoadKey, loads []indexedOpsLoad, start, end time.Time) (indexedOpsLoad, bool) {
+	var first indexedOpsLoad
+	found := false
 	for _, item := range loads {
-		if !item.at.Before(windowStart) && !item.at.After(windowEnd) {
-			return item, true
+		if item.at.Before(start) || item.at.After(end) {
+			continue
+		}
+		observed[loadTransition{key, item.at}] = true
+		if !found {
+			first, found = item, true
 		}
 	}
-	return indexedOpsLoad{}, false
+	return first, found
 }

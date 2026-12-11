@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/internal/opsbackend"
+	"github.com/kstruzzieri/go-llm/internal/workbenchfmt"
 )
 
 const (
@@ -122,7 +123,8 @@ func (b builder) attention() []Attention {
 	// configview reports a missing models.json as Ready false plus a
 	// config_missing diagnostic, so the diagnostics alone say it once.
 	for _, d := range b.in.Config.Diagnostics {
-		add(SevWarning, AttnConfigProblem, d.Subject, strings.TrimSpace("models.json problem: "+d.Code+" "+d.Subject))
+		subject := b.displaySelector(d.Subject)
+		add(SevWarning, AttnConfigProblem, subject, strings.TrimSpace("models.json problem: "+d.Code+" "+subject))
 	}
 	if n := len(b.in.Observations.Backends); n > 0 && remote == n {
 		add(SevInfo, AttnCoverageNote, "", "every configured provider is remote, so nothing is observed")
@@ -223,6 +225,9 @@ func (b builder) modelErrors(o opsbackend.BackendObservation) ([]Attention, int)
 		case len(model) > opsbackend.MaxNameLen:
 			long++
 		default:
+			if b.in.Mode == ModeServe {
+				model = workbenchfmt.Model(model)
+			}
 			out = append(out, Attention{Severity: SevSerious, Reason: AttnModelErrors, Subject: o.Provider + "/" + model,
 				Text: fmt.Sprintf("at least %d retained requests to %s on %s returned non-2xx in the last 10 min (newest at %s)", a.n, model, o.Provider, deref(stamp(a.newest)))})
 		}

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/signing"
@@ -25,10 +26,8 @@ type auditStoreObservation struct {
 	dir   os.FileInfo
 }
 
-type keyFileObservation struct {
-	info   os.FileInfo
-	exists bool
-	unsafe bool
+type receiptKeyIdentity struct {
+	id, state, code string
 }
 
 func (r *Reader) readReceipts(ctx context.Context) ReceiptLedger {
@@ -53,7 +52,7 @@ func (r *Reader) readReceipts(ctx context.Context) ReceiptLedger {
 		return baseLedger
 	}
 
-	dbPath := filepath.Join(base, "golem", "checkpoints", wsHash+".db")
+	dbPath := datadir.CheckpointDBPath(base, canonical)
 	keyPath := filepath.Join(base, "golem", "signing", "agent-ed25519.pem")
 	if isUNCOrDoubleSlash(dbPath) || pathguard.ValidateOutside(dbPath, canonical) != nil {
 		baseLedger.State = LedgerStateUnavailable
@@ -78,15 +77,18 @@ func (r *Reader) readReceipts(ctx context.Context) ReceiptLedger {
 	}
 
 	keyPathSafe := !isUNCOrDoubleSlash(keyPath) && pathguard.ValidateOutside(keyPath, canonical) == nil
-	keyObs := observeKeyFile(keyPath, keyPathSafe)
+	verifier, state, code := loadReceiptVerifier(keyPath, keyPathSafe)
+	key := receiptKeyIdentity{state: state, code: code}
+	if verifier != nil {
+		key.id = verifier.KeyID()
+	}
 
-	// Fast path: reuse verified ledger when both DB sidecars and key file stats
-	// are completely unchanged since the last verified read.
-	if cached, ok := r.loadCachedLedger(dbPath, before, keyPath, keyObs); ok {
+	// Reuse signature checks only while the ledger and the currently trusted key agree.
+	if cached, ok := r.loadCachedLedger(dbPath, before, keyPath, key); ok {
 		return cached
 	}
 
-	ledger, cacheable := r.scanReceiptLedger(ctx, dbPath, before, keyPath, keyPathSafe, wsHash)
+	ledger, cacheable := r.scanReceiptLedger(ctx, dbPath, before, key, verifier, wsHash)
 	ledger.WorkspaceHashShort = baseLedger.WorkspaceHashShort
 	ledger.ScopeNotice = ReceiptsScopeNotice
 	ledger.WindowLimit = maxReceiptsWindow
@@ -94,19 +96,19 @@ func (r *Reader) readReceipts(ctx context.Context) ReceiptLedger {
 		ledger.Receipts = []ReceiptEntry{}
 	}
 	if cacheable {
-		r.storeCachedLedger(dbPath, before, keyPath, keyObs, ledger)
+		r.storeCachedLedger(dbPath, before, keyPath, key, ledger)
 	}
 	return ledger
 }
 
-func (r *Reader) loadCachedLedger(dbPath string, dbObs auditStoreObservation, keyPath string, keyObs keyFileObservation) (ReceiptLedger, bool) {
+func (r *Reader) loadCachedLedger(dbPath string, dbObs auditStoreObservation, keyPath string, key receiptKeyIdentity) (ReceiptLedger, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	c := r.cachedLedger
 	if c == nil || c.dbPath != dbPath || c.keyPath != keyPath {
 		return ReceiptLedger{}, false
 	}
-	if !auditStoreUnchanged(c.dbObs, dbObs) || !keyObsUnchanged(c.keyObs, keyObs) {
+	if !auditStoreUnchanged(c.dbObs, dbObs) || c.key != key {
 		return ReceiptLedger{}, false
 	}
 	cp := c.ledger
@@ -114,7 +116,7 @@ func (r *Reader) loadCachedLedger(dbPath string, dbObs auditStoreObservation, ke
 	return cp, true
 }
 
-func (r *Reader) storeCachedLedger(dbPath string, dbObs auditStoreObservation, keyPath string, keyObs keyFileObservation, ledger ReceiptLedger) {
+func (r *Reader) storeCachedLedger(dbPath string, dbObs auditStoreObservation, keyPath string, key receiptKeyIdentity, ledger ReceiptLedger) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cp := ledger
@@ -123,7 +125,7 @@ func (r *Reader) storeCachedLedger(dbPath string, dbObs auditStoreObservation, k
 		dbPath:  dbPath,
 		dbObs:   dbObs,
 		keyPath: keyPath,
-		keyObs:  keyObs,
+		key:     key,
 		ledger:  cp,
 	}
 }
@@ -132,8 +134,8 @@ func (r *Reader) scanReceiptLedger(
 	ctx context.Context,
 	dbPath string,
 	before auditStoreObservation,
-	keyPath string,
-	keyPathSafe bool,
+	key receiptKeyIdentity,
+	verifier signing.Verifier,
 	wsHash string,
 ) (ledger ReceiptLedger, cacheable bool) {
 	ledger = ReceiptLedger{
@@ -245,16 +247,17 @@ func (r *Reader) scanReceiptLedger(
 		return ledger, false
 	}
 
-	// Load public verifier via signing.LoadEd25519 -> Verifier() and drop the
-	// private signer immediately. Never create keys or leak raw paths/errors.
-	verifier, keyState, keyCode := loadReceiptVerifier(keyPath, keyPathSafe)
-	ledger.KeyState = keyState
-	ledger.KeyCode = keyCode
+	ledger.KeyState = key.state
+	ledger.KeyCode = key.code
 
 	// Query at most maxReceiptsWindow+1 rows to detect truncation cleanly.
 	rows, err := db.QueryContext(ctx,
-		`SELECT sequence, mutation_id, intent_json, applied_json FROM mutation_receipts ORDER BY sequence DESC LIMIT ?`,
-		maxReceiptsWindow+1,
+		`SELECT sequence,
+ CASE WHEN length(CAST(mutation_id AS BLOB)) <= ?1 THEN mutation_id ELSE '' END,
+ CASE WHEN length(CAST(intent_json AS BLOB)) <= ?1 THEN intent_json ELSE '' END,
+ CASE WHEN length(CAST(applied_json AS BLOB)) > ?1 THEN '' ELSE applied_json END
+ FROM mutation_receipts ORDER BY sequence DESC LIMIT ?2`,
+		agenttools.MaxMutationReceiptBytes, maxReceiptsWindow+1,
 	)
 	if err != nil {
 		ledger.State = classifySQLiteError(err)
@@ -364,10 +367,9 @@ func verifyReceiptRow(
 		return ReceiptEntry{}, err
 	}
 	entry := ReceiptEntry{
-		Sequence:   seq,
-		MutationID: mutationID,
-		Status:     ReceiptStatusInvalid,
-		Operation:  "unknown",
+		Sequence:  seq,
+		Status:    ReceiptStatusInvalid,
+		Operation: "unknown",
 	}
 
 	// Step 1: strict decode of intent_json (and applied_json if present) +
@@ -376,6 +378,7 @@ func verifyReceiptRow(
 	if err != nil || intent.Body.Kind != "intent" || intent.Body.MutationID != mutationID {
 		return entry, nil
 	}
+	entry.MutationID = intent.Body.MutationID
 	entry.Timestamp = intent.Body.Timestamp
 	entry.Operation = receiptOperation(intent.Body)
 	entry.UndoOf = intent.Body.UndoOf
@@ -516,33 +519,6 @@ func auditStoreUnchanged(before, after auditStoreObservation) bool {
 		}
 	}
 	return true
-}
-
-func observeKeyFile(path string, safe bool) keyFileObservation {
-	if !safe {
-		return keyFileObservation{unsafe: true}
-	}
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return keyFileObservation{}
-	}
-	if err != nil || !info.Mode().IsRegular() || !os.SameFile(info, info) {
-		return keyFileObservation{unsafe: true}
-	}
-	return keyFileObservation{info: info, exists: true}
-}
-
-func keyObsUnchanged(a, b keyFileObservation) bool {
-	if a.unsafe != b.unsafe || a.exists != b.exists {
-		return false
-	}
-	if !a.exists {
-		return true
-	}
-	return os.SameFile(a.info, b.info) &&
-		a.info.Size() == b.info.Size() &&
-		a.info.Mode() == b.info.Mode() &&
-		a.info.ModTime().Equal(b.info.ModTime())
 }
 
 func classifySQLiteError(err error) string {

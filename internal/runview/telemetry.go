@@ -16,6 +16,7 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
 	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/internal/pathguard"
+	"github.com/kstruzzieri/go-llm/internal/workbenchfmt"
 )
 
 type rawTelemetrySpan struct {
@@ -486,8 +487,9 @@ func buildRunSummary(acc *runAccumulator, tailTruncated bool) (RunSummary, time.
 		switch ch.Kind {
 		case "model_step":
 			modelStepCount++
+			ch.Model = workbenchfmt.Selector(ch.Model)
 			sv.Model = ch.Model
-			sv.PlannedModel = ch.PlannedModel
+			sv.PlannedModel = workbenchfmt.Selector(ch.PlannedModel)
 			sv.FallbacksUsed = ch.FallbacksUsed
 			sv.WasSticky = ch.WasSticky
 			sum.FallbacksUsed += ch.FallbacksUsed
@@ -513,6 +515,7 @@ func buildRunSummary(acc *runAccumulator, tailTruncated bool) (RunSummary, time.
 				if u.CachedReported {
 					sum.CachedReported = true
 					sum.CachedTokens += u.Cached
+					sum.CacheMeasuredPromptTokens += u.Prompt
 				}
 				if u.CacheWriteReported {
 					sum.CacheWriteReported = true
@@ -583,8 +586,9 @@ func buildRunSummary(acc *runAccumulator, tailTruncated bool) (RunSummary, time.
 			sv.IsError = ch.IsError
 			sv.Truncated = ch.Truncated
 			sv.ContentBytes = ch.ContentBytes
+			ch.DelegatedModel = workbenchfmt.Selector(ch.DelegatedModel)
 			sv.DelegatedModel = ch.DelegatedModel
-			sv.DelegatedPlannedModel = ch.DelegatedPlannedModel
+			sv.DelegatedPlannedModel = workbenchfmt.Selector(ch.DelegatedPlannedModel)
 			sv.DelegatedFallbacksUsed = ch.DelegatedFallbacksUsed
 			sum.FallbacksUsed += ch.DelegatedFallbacksUsed
 			if ch.DelegatedModel != "" {

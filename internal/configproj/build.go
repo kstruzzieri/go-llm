@@ -12,6 +12,7 @@ import (
 	"github.com/kstruzzieri/go-llm/configview"
 	"github.com/kstruzzieri/go-llm/internal/golemmeta"
 	"github.com/kstruzzieri/go-llm/internal/opsview"
+	"github.com/kstruzzieri/go-llm/internal/workbenchfmt"
 )
 
 type opsBackendIndex struct {
@@ -116,6 +117,7 @@ func buildActiveConfig(
 	}
 	if reloadDiag != nil {
 		cp := *reloadDiag
+		cp.Subject = workbenchfmt.Selector(cp.Subject)
 		out.ReloadDiagnostic = &cp
 	}
 
@@ -186,12 +188,15 @@ func projectDocumentProfile(
 		Roles:       make([]RoleRouteView, 0, len(cv.Bindings)),
 		Models:      cv.Models,
 	}
+	for i := range prof.Models {
+		prof.Models[i].Selector = workbenchfmt.Selector(prof.Models[i].Selector)
+	}
 	if prof.Models == nil {
 		prof.Models = []configview.ModelSummary{}
 	}
 	if d, ro := doc.ReadOnly(); ro {
 		prof.ReadOnly = true
-		prof.ReadOnlyDiagnostic = &DiagnosticView{Code: string(d.Code), Subject: d.Subject}
+		prof.ReadOnlyDiagnostic = &DiagnosticView{Code: string(d.Code), Subject: workbenchfmt.Selector(d.Subject)}
 	}
 
 	provMap := make(map[string]ProviderView, len(cv.Providers))
@@ -298,6 +303,7 @@ func projectAuth(
 func projectRoleRoute(rb configview.RoleBinding, providers map[string]ProviderView) RoleRouteView {
 	hops := make([]RouteHopView, 0, len(rb.Chain))
 	for i, sel := range rb.Chain {
+		sel = workbenchfmt.Selector(sel)
 		prov, model := splitSelector(sel)
 		pv, exists := providers[prov]
 		reach := "unknown"
@@ -406,7 +412,7 @@ func projectDiagnostics(diags []configview.Diagnostic) []DiagnosticView {
 	}
 	out := make([]DiagnosticView, 0, len(diags))
 	for _, d := range diags {
-		out = append(out, DiagnosticView{Code: d.Code, Subject: d.Subject})
+		out = append(out, DiagnosticView{Code: d.Code, Subject: workbenchfmt.Selector(d.Subject)})
 	}
 	return out
 }

@@ -92,8 +92,8 @@ type Options struct {
 }
 
 // Reader loads bounded Run Telemetry and verified current-workspace Mutation
-// Receipts, caching the verified receipt ledger per unchanged (db, key) stat
-// fingerprint so repeated HTTP polls stay well inside latency budgets.
+// Receipts. It reuses a verified ledger while the checkpoint files and the
+// identity and availability of the signing key remain unchanged.
 type Reader struct {
 	dataDirBase   string
 	workspaceRoot string
@@ -108,7 +108,7 @@ type cachedReceiptLedger struct {
 	dbPath  string
 	dbObs   auditStoreObservation
 	keyPath string
-	keyObs  keyFileObservation
+	key     receiptKeyIdentity
 	ledger  ReceiptLedger
 }
 
@@ -199,6 +199,9 @@ type RunSummary struct {
 	CorrelationNote    string          `json:"correlation_note,omitempty"`
 	Spans              []SpanView      `json:"spans"`
 	PressurePoints     []PressurePoint `json:"pressure_points"`
+
+	// CacheMeasuredPromptTokens counts prompt tokens from steps reporting cache use.
+	CacheMeasuredPromptTokens int `json:"cache_measured_prompt_tokens"`
 }
 
 // SpanView is one child span within a RunSummary waterfall.

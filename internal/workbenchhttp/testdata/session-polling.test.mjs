@@ -99,15 +99,15 @@ function makeFakeDocument() {
   return { doc, elements };
 }
 
-function openWorkbench(t, respond) {
+function openWorkbench(t, respond, initialRoute = "#/ops") {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const { doc, elements } = makeFakeDocument();
   globalThis.document = doc;
   const view = new EventTarget();
-  const location = { hash: "#/ops", pathname: "/" };
+  const location = { hash: initialRoute, pathname: "/" };
   globalThis.window = Object.assign(view, {
     location,
-    history: { replaceState() { location.hash = "#/ops"; } },
+    history: { replaceState() { location.hash = initialRoute; } },
     sessionStorage: { setItem() {} },
     localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
     setTimeout, clearTimeout, setInterval, clearInterval,
@@ -117,7 +117,7 @@ function openWorkbench(t, respond) {
     delete globalThis.window;
     delete globalThis.document;
   });
-  start({ initialSecret: "first fixture" });
+  start({ initialSecret: "first fixture", initialRoute });
   return {
     elements,
     status: () => elements.get("ribbon-poll-state").textContent,
@@ -642,4 +642,93 @@ test("Runs tab renders recorded waterfall, point markers, and independent receip
   assert.match(text, /Verified \(applied\)/);
   assert.match(text, /Stage 2 -include-traces/);
   assert.equal(tab.buildMarkdownReport(), "# Run 937");
+  const inspect = findVisible(tab.root, node => node.getAttribute("aria-label") === "Inspect span");
+  assert.equal(inspect.tagName, "SELECT");
+  inspect.value = "s-tool";
+  inspect.dispatchEvent(new Event("change"));
+  assert.equal(inspect.value, "s-tool");
+  assert.ok(findVisible(tab.root, node => node.textContent === "s-tool"));
+});
+
+function findVisible(node, match) {
+  if (node.hidden) return undefined;
+  if (match(node)) return node;
+  for (const child of node.children || []) {
+    const found = findVisible(child, match);
+    if (found) return found;
+  }
+}
+
+for (const [route, api] of [["#/profiles", configAPI], ["#/runs", runsAPI]]) {
+  test(route + " retries a failed cold load and lets a slow response finish across polls", async t => {
+    let attempts = 0;
+    let finished = 0;
+    const app = openWorkbench(t, (path, { signal }) => {
+      if (path !== api) return success(path);
+      if (++attempts === 1) return new Response(null, { status: 503 });
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          finished++;
+          resolve(success(path));
+        }, 3000);
+        signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        });
+      });
+    }, route);
+    await nextTurn();
+    for (let i = 0; i < 6; i++) {
+      t.mock.timers.tick(1000);
+      await nextTurn();
+    }
+    assert.ok(app.requests(board) >= 3);
+    assert.ok(finished > 0, "polls must allow the retried request to finish");
+  });
+}
+
+test("Runs matches provider and model together, and offers the report with no matching runs", t => {
+  globalThis.document = makeFakeDocument().doc;
+  t.after(() => { delete globalThis.document; });
+  const tab = createRunsTab();
+  const params = new URLSearchParams({ provider: "alpha", model: "org/model" });
+  tab.applyRoute(params);
+  tab.render({
+    telemetry: { runs: [
+      { run_id: "alpha-run", models: ["alpha/org/model"] },
+      { run_id: "beta-run", models: ["beta/org/model"] },
+    ] },
+    receipts: { state: "ok", receipts: [] },
+    display: { default_markdown_report: "# Receipts" },
+  });
+  assert.match(collectText(tab.root), /alpha-run/);
+  assert.doesNotMatch(collectText(tab.root), /beta-run/);
+  params.set("provider", "other");
+  tab.applyRoute(params);
+  assert.ok(findVisible(tab.root, n => n.textContent === "Share report (.md)"));
+  assert.equal(tab.buildMarkdownReport(), "# Receipts");
+});
+
+test("Profiles links to Ops only for a matched endpoint and supports keyboard diagram selection", t => {
+  globalThis.document = makeFakeDocument().doc;
+  t.after(() => { delete globalThis.document; });
+  const tab = createProfilesTab({ onNavigate() {} });
+  function profile(id, port, matched) {
+    return {
+      id, label: id, provenance: id === "active" ? "active" : "user",
+      providers: [{ name: "local", endpoint: "http://localhost:" + port, loopback: true, ops_matched: matched }],
+      roles: [{ use_case: "chat", primary: "local/org/model", primary_provider: "local", primary_model: "org/model", chain: [] }],
+    };
+  }
+  tab.render({ profiles: { profiles: [profile("active", 8000, true), profile("user/saved", 9000, false)] } });
+  const link = n => n.textContent === "Inspect in Ops →";
+  assert.ok(findVisible(tab.root, link));
+  tab.applyRoute(new URLSearchParams({ profile: "user/saved" }));
+  assert.equal(findVisible(tab.root, link), undefined);
+  const select = findVisible(tab.root, n => n.tagName === "SELECT" && n.getAttribute("aria-label") === "Focus route diagram");
+  assert.ok(select);
+  const value = select.children.at(-1).getAttribute("value");
+  select.value = value;
+  select.dispatchEvent(new Event("change"));
+  assert.equal(select.value, value);
 });

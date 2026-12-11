@@ -21,6 +21,7 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/opsbackend"
 	"github.com/kstruzzieri/go-llm/internal/opsview"
 	"github.com/kstruzzieri/go-llm/internal/runview"
+	"github.com/kstruzzieri/go-llm/internal/workbenchfmt"
 	"github.com/kstruzzieri/go-llm/internal/workbenchhttp"
 )
 
@@ -284,7 +285,7 @@ func boundedReloadDiagnostic(err error) configproj.ReloadDiagnostic {
 	if d, ok := config.DiagnosticOf(err); ok {
 		return configproj.ReloadDiagnostic{
 			Code:    string(d.Code),
-			Subject: d.Subject,
+			Subject: workbenchfmt.Selector(d.Subject),
 		}
 	}
 	return configproj.ReloadDiagnostic{Code: "io"}
@@ -314,7 +315,7 @@ func (p *workbenchOpsProvider) OpsConfigNotice() *opsview.ConfigNoticeDisplay {
 		return &opsview.ConfigNoticeDisplay{
 			Tone:    "warn",
 			Code:    string(st.readOnlyDiag.Code),
-			Subject: st.readOnlyDiag.Subject,
+			Subject: workbenchfmt.Selector(st.readOnlyDiag.Subject),
 			Message: "Active models.json has duplicate JSON keys (" + string(st.readOnlyDiag.Code) + "); treated as read-only.",
 		}
 	}

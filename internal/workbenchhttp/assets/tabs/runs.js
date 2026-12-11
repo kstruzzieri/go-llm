@@ -410,13 +410,20 @@ export function createRunsTab({ onRefresh = null, onShareReport = null, onAnnoun
     "div",
     { className: "insight-bar" },
     el("div", {}, findingLead, " ", findingText),
-    el("div", { className: "section-actions" }, askBtn, shareBtn)
+    el("div", { className: "section-actions" }, askBtn)
   );
   findingBar.hidden = true;
 
   // Waterfall + Pressure charts + Span Inspector
   const timingNoticeEl = el("p", { className: "section-desc" });
   const waterfallHost = el("div");
+  const spanSelect = el("select", {
+    attrs: { "aria-label": "Inspect span" },
+    events: { change: () => {
+      selectedSpanId = spanSelect.value;
+      renderCurrent();
+    } },
+  });
   const cacheLegendEl = el("span", { className: "muted" });
   const pressureHost = el("div");
 
@@ -440,6 +447,7 @@ export function createRunsTab({ onRefresh = null, onShareReport = null, onAnnoun
         )
       ),
       timingNoticeEl,
+      el("label", {}, "Inspect span ", spanSelect),
       waterfallHost
     ),
     el(
@@ -554,7 +562,7 @@ export function createRunsTab({ onRefresh = null, onShareReport = null, onAnnoun
       "div",
       { className: "section-head" },
       el("h1", { text: "Run Telemetry" }),
-      el("div", { className: "section-actions" }, refreshBtn)
+      el("div", { className: "section-actions" }, refreshBtn, shareBtn)
     ),
     summaryLine,
     scopeNotice,
@@ -575,7 +583,7 @@ export function createRunsTab({ onRefresh = null, onShareReport = null, onAnnoun
     const exact = wantProv && wantModel ? `${wantProv}/${wantModel}` : "";
     return runs.filter((r) => {
       const models = Array.isArray(r.models) ? r.models : [];
-      if (exact && models.includes(exact)) return true;
+      if (exact) return models.includes(exact);
       if (wantProv && Array.isArray(r.providers) && r.providers.includes(wantProv) && !wantModel) return true;
       if (wantModel && models.some((m) => m.endsWith("/" + wantModel) || m === wantModel)) return true;
       return false;
@@ -603,7 +611,6 @@ export function createRunsTab({ onRefresh = null, onShareReport = null, onAnnoun
       return;
     }
     selectedSpanId = sp.span_id;
-    spanInspEmpty.hidden = false;
     spanInspEmpty.hidden = true;
     spanInspBody.hidden = false;
 
@@ -863,6 +870,15 @@ export function createRunsTab({ onRefresh = null, onShareReport = null, onAnnoun
       setTextIfChanged(timingNoticeEl, (rd?.timing_notice || "") + timingExtra);
       setTextIfChanged(cacheLegendEl, rd?.cache_text ? `Cache: ${rd.cache_text}` : "");
 
+      renderSpanInspector(selected);
+      const spans = selected.spans || [];
+      spanSelect.disabled = spans.length === 0;
+      spanSelect.replaceChildren(...spans.map(sp => el("option", {
+        text: "Step " + sp.step + " · " + (sp.label || sp.kind),
+        attrs: { value: sp.span_id },
+      })));
+      spanSelect.value = selectedSpanId || "";
+      askBtn.disabled = !rd?.ask_golem_command;
       waterfallHost.replaceChildren(
         renderWaterfallSvg(selected, selectedSpanId, (spanId) => {
           selectedSpanId = spanId;
@@ -870,7 +886,6 @@ export function createRunsTab({ onRefresh = null, onShareReport = null, onAnnoun
         })
       );
       pressureHost.replaceChildren(renderPressureCacheSvg(selected));
-      renderSpanInspector(selected);
     }
 
     renderReceipts(receipts, disp);
