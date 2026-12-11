@@ -46,10 +46,12 @@ type bwrapPolicy struct {
 	chdir             string
 	systemReadRoots   []string
 	systemRootAliases map[string]string // original destination -> canonical source
+	declaredReadRoots []string          // host-declared read-only toolchain roots (#883): --ro-bind only, never writable
 	topLevelDirs      []string          // exact fixed-layout directory binds
 	topLevelLinks     map[string]string // dest -> relative link target
 	etcLiterals       []string
-	payloadEnv        []string // ordered approved NAME=VALUE entries
+	payloadEnv        []string // ordered approved NAME=VALUE entries from defaultExecEnvAllowlist
+	toolchainEnv      []string // ordered approved NAME=VALUE entries from SandboxConfig.EffectiveEnv("/tmp") (#883)
 	allowNetwork      bool
 	tmpfsSizeBytes    int64
 	gitWritable       []string // dot-git dirs and git dirs: rw self-bind (un-renamable mount point)
@@ -122,26 +124,29 @@ func bwrapMemoryCapBytes(memoryCapMB int) (int64, error) {
 
 // bwrapConfigSupport rejects ceiling fields bwrap cannot faithfully enforce.
 // CPULimit is a cores fraction with no rlimit equivalent (RLIMIT_CPU counts
-// seconds), so it fails construction; MemoryCapMB must survive the checked
-// byte conversion. DropCaps is accepted: the backend always drops ALL, which
-// satisfies any requested subset under the #440 ceiling contract.
+// seconds), so it fails construction; DeveloperDirectory is macOS Seatbelt
+// only (#722, #883); MemoryCapMB must survive the checked byte conversion.
+// DropCaps is accepted: the backend always drops ALL, which satisfies any
+// requested subset under the #440 ceiling contract. ReadOnlyRoots, Env and
+// TempEnv are enforced by bwrap (#883), except a TempEnv directory with a
+// declared root at or inside it: the private /tmp shares the host's spelling,
+// so the root would be bound read-only over the directory the variable names.
+// (A root above it is /tmp or /, which admission refuses.)
 func bwrapConfigSupport(cfg SandboxConfig) error {
 	if cfg.CPULimit != 0 {
 		return fmt.Errorf("tools: bwrap cannot enforce CPULimit")
 	}
-	// The declared toolchain fields (#722) are macOS Seatbelt only; bwrap
-	// refuses them rather than silently ignoring a request it cannot honor.
-	for _, f := range []struct {
-		name string
-		set  bool
-	}{
-		{"ReadOnlyRoots", len(cfg.ReadOnlyRoots) > 0},
-		{"DeveloperDirectory", cfg.DeveloperDirectory != ""},
-		{"Env", len(cfg.Env) > 0},
-		{"TempEnv", len(cfg.TempEnv) > 0},
-	} {
-		if f.set {
-			return fmt.Errorf("tools: bwrap cannot enforce %s", f.name)
+	if cfg.DeveloperDirectory != "" {
+		return fmt.Errorf("tools: bwrap cannot enforce DeveloperDirectory")
+	}
+	for _, name := range cfg.TempEnv {
+		dir, ok := sandboxTempEnv[name]
+		if !ok {
+			continue // normalization refuses names outside the table
+		}
+		dir = "/tmp/" + dir
+		if slices.ContainsFunc(cfg.ReadOnlyRoots, func(r string) bool { return pathCovers(dir, r) }) {
+			return fmt.Errorf("tools: bwrap cannot enforce TempEnv %s: a declared root is at or inside its private directory %q", name, dir)
 		}
 	}
 	_, err := bwrapMemoryCapBytes(cfg.MemoryCapMB)
@@ -153,7 +158,7 @@ func bwrapConfigSupport(cfg SandboxConfig) error {
 // allowlist names are accepted: the payload environment crosses the TCB as
 // bwrap argv, so a malformed, duplicated, or unexpected name fails closed
 // instead of widening what one approval can express.
-func bwrapPayloadEnvArgs(env []string) ([]string, error) {
+func bwrapPayloadEnvArgs(env []string) ([]string, map[string]bool, error) {
 	allowed := make(map[string]bool, len(defaultExecEnvAllowlist))
 	for _, name := range defaultExecEnvAllowlist {
 		allowed[name] = true
@@ -163,10 +168,48 @@ func bwrapPayloadEnvArgs(env []string) ([]string, error) {
 	for _, kv := range env {
 		name, value, ok := strings.Cut(kv, "=")
 		if !ok || name == "" || !allowed[name] {
-			return nil, fmt.Errorf("tools: bwrap payload env entry %q is not an approved NAME=VALUE allowlist entry", kv)
+			return nil, nil, fmt.Errorf("tools: bwrap payload env entry %q is not an approved NAME=VALUE allowlist entry", kv)
 		}
 		if seen[name] {
-			return nil, fmt.Errorf("tools: bwrap payload env name %q is duplicated", name)
+			return nil, nil, fmt.Errorf("tools: bwrap payload env name %q is duplicated", name)
+		}
+		seen[name] = true
+		args = append(args, "--setenv", name, value)
+	}
+	return args, seen, nil
+}
+
+// bwrapToolchainEnvArgs renders the closed-table toolchain environment
+// (SandboxConfig.EffectiveEnv("/tmp"), #883) as bwrap --setenv arguments.
+// Each entry must come from sandboxEnvFixed, GOMODCACHE inside a declared
+// read-only root, or sandboxTempEnv under /tmp, and must not duplicate a
+// name already emitted in payloadEnv or toolchainEnv.
+func bwrapToolchainEnvArgs(env, declaredRoots []string, seen map[string]bool) ([]string, error) {
+	args := make([]string, 0, len(env)*3)
+	for _, kv := range env {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || name == "" {
+			return nil, fmt.Errorf("tools: bwrap toolchain env entry is malformed")
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("tools: bwrap toolchain env name %q is duplicated", name)
+		}
+		switch {
+		case name == "GOMODCACHE":
+			inRoot := slices.ContainsFunc(declaredRoots, func(r string) bool { return pathCovers(r, value) })
+			if !toolchainPath(value) || !inRoot {
+				return nil, fmt.Errorf("tools: bwrap toolchain env GOMODCACHE must be a clean absolute path inside a declared read-only root")
+			}
+		case sandboxEnvFixed[name] != "":
+			if value != sandboxEnvFixed[name] {
+				return nil, fmt.Errorf("tools: bwrap toolchain env %s accepts only %q", name, sandboxEnvFixed[name])
+			}
+		case sandboxTempEnv[name] != "":
+			if want := "/tmp/" + sandboxTempEnv[name]; value != want {
+				return nil, fmt.Errorf("tools: bwrap toolchain env %s accepts only %q", name, want)
+			}
+		default:
+			return nil, fmt.Errorf("tools: bwrap toolchain env name is outside the approved table")
 		}
 		seen[name] = true
 		args = append(args, "--setenv", name, value)
@@ -176,17 +219,17 @@ func bwrapPayloadEnvArgs(env []string) ([]string, error) {
 
 // bwrapExeCoveredByReadOnly reports whether the resolved executable path is
 // lexically inside one of the read-only mounted regions (a reviewed system
-// root, a fixed-layout directory bind, a fixed-layout symlink whose canonical
-// target the collector already verified is covered, or a git metadata
-// read-only mount). Among the git mounts containing the executable the deepest
-// decides, because a later, deeper mount covers a shallower one: an executable
-// in a writable git dir nested under a read-only container is not covered and
-// keeps its read-only literal.
-func bwrapExeCoveredByReadOnly(exe string, sysRoots, layoutDirs, linkDests, gitReadOnly, gitWritable []string) bool {
+// root, a declared read-only root, a fixed-layout directory bind, a
+// fixed-layout symlink whose canonical target the collector already verified
+// is covered, or a git metadata read-only mount). Among the git mounts
+// containing the executable the deepest decides, because a later, deeper mount
+// covers a shallower one: an executable in a writable git dir nested under a
+// read-only container is not covered and keeps its read-only literal.
+func bwrapExeCoveredByReadOnly(exe string, sysRoots, declaredRoots, layoutDirs, linkDests, gitReadOnly, gitWritable []string) bool {
 	within := func(root string) bool {
 		return exe == root || strings.HasPrefix(exe, root+"/")
 	}
-	for _, set := range [][]string{sysRoots, layoutDirs, linkDests} {
+	for _, set := range [][]string{sysRoots, declaredRoots, layoutDirs, linkDests} {
 		for _, root := range set {
 			if within(root) {
 				return true
@@ -332,7 +375,24 @@ func buildBwrapArgs(p bwrapPolicy) ([]string, error) {
 		}
 	}
 
-	envArgs, err := bwrapPayloadEnvArgs(p.payloadEnv)
+	declaredRoots := slices.Compact(slices.Sorted(slices.Values(p.declaredReadRoots)))
+	for _, root := range declaredRoots {
+		if !toolchainPath(root) {
+			return nil, fmt.Errorf("tools: bwrap declared read root %q must be a clean absolute path of valid UTF-8 with no control characters", root)
+		}
+		if bwrapBroadToolchainRoot(root) {
+			return nil, fmt.Errorf("tools: bwrap declared read root %q is or covers a broad root", root)
+		}
+		if pathCovers(root, p.workspaceRoot) || pathCovers(p.workspaceRoot, root) {
+			return nil, fmt.Errorf("tools: bwrap declared read root %q overlaps workspace %q", root, p.workspaceRoot)
+		}
+	}
+
+	envArgs, seenEnv, err := bwrapPayloadEnvArgs(p.payloadEnv)
+	if err != nil {
+		return nil, err
+	}
+	toolchainEnvArgs, err := bwrapToolchainEnvArgs(p.toolchainEnv, declaredRoots, seenEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -341,6 +401,7 @@ func buildBwrapArgs(p bwrapPolicy) ([]string, error) {
 	args := bwrapIsolationArgs(p.allowNetwork)
 	args = append(args, "--clearenv")
 	args = append(args, envArgs...)
+	args = append(args, toolchainEnvArgs...)
 	args = append(args, "--proc", "/proc", "--dev", "/dev")
 	if p.tmpfsSizeBytes > 0 {
 		args = append(args, "--size", size)
@@ -361,12 +422,16 @@ func buildBwrapArgs(p bwrapPolicy) ([]string, error) {
 	for _, lit := range etcLits {
 		args = append(args, "--ro-bind", lit, lit)
 	}
-	// The private /tmp mounts before the workspace bind so a workspace living
-	// under the host's /tmp is bound over the tmpfs and stays visible.
+	// The private /tmp mounts before declared roots and the workspace bind so
+	// a declared root or workspace living under the host's /tmp is bound over
+	// the tmpfs and stays visible.
 	if p.tmpfsSizeBytes > 0 {
 		args = append(args, "--size", size)
 	}
 	args = append(args, "--tmpfs", "/tmp")
+	for _, root := range declaredRoots {
+		args = append(args, "--ro-bind", root, root)
+	}
 	args = append(args, "--bind", p.workspaceRoot, p.workspaceRoot)
 	// Git metadata mounts follow the workspace bind and precede the executable
 	// literal, so an executable inside a writable git dir keeps its read-only
@@ -386,7 +451,7 @@ func buildBwrapArgs(p bwrapPolicy) ([]string, error) {
 	// blocks self-modification of the approved binary -- except where the
 	// workspace itself sits under a fixed-layout directory, where the layout
 	// bind already covers it and that secondary property does not apply.
-	if !bwrapExeCoveredByReadOnly(p.exePath, sysRoots, layoutDirs, linkDests, p.gitReadOnly, p.gitWritable) {
+	if !bwrapExeCoveredByReadOnly(p.exePath, sysRoots, declaredRoots, layoutDirs, linkDests, p.gitReadOnly, p.gitWritable) {
 		args = append(args, "--ro-bind", p.exePath, p.exePath)
 	}
 	args = append(args, "--chdir", p.chdir)

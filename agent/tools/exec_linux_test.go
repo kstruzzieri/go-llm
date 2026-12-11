@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1400,28 +1401,17 @@ func TestBwrapAcceptsScratchStampedExecutable(t *testing.T) {
 	}
 }
 
-// TestNewExecBackendBwrapToolchainSentinel pins that the declared toolchain
-// fields (#722) refused by bwrap reach the public path wrapping
-// ErrSandboxPolicy, from the bwrap refusal itself rather than normalization.
+// TestNewExecBackendBwrapToolchainSentinel pins that DeveloperDirectory (#722,
+// #883) stays macOS Seatbelt only and reaches the public ValidateSandbox path
+// wrapping ErrSandboxPolicy from the bwrap refusal itself.
 func TestNewExecBackendBwrapToolchainSentinel(t *testing.T) {
-	for _, tc := range []struct {
-		field string
-		cfg   SandboxConfig
-	}{
-		{"ReadOnlyRoots", SandboxConfig{Runtime: SandboxRuntimeBwrap, ReadOnlyRoots: []string{t.TempDir()}}},
-		{"DeveloperDirectory", SandboxConfig{Runtime: SandboxRuntimeBwrap, DeveloperDirectory: t.TempDir()}},
-		{"Env", SandboxConfig{Runtime: SandboxRuntimeBwrap, Env: []SandboxEnv{{Name: "GOPROXY", Value: "off"}}}},
-		{"TempEnv", SandboxConfig{Runtime: SandboxRuntimeBwrap, TempEnv: []string{"GOCACHE"}}},
-	} {
-		t.Run(tc.field, func(t *testing.T) {
-			err := ValidateSandbox(tc.cfg, t.TempDir())
-			if !errors.Is(err, ErrSandboxPolicy) {
-				t.Fatalf("ValidateSandbox err = %v, want ErrSandboxPolicy", err)
-			}
-			if !strings.Contains(err.Error(), "bwrap cannot enforce "+tc.field) {
-				t.Fatalf("ValidateSandbox err = %v, want the bwrap refusal naming %s", err, tc.field)
-			}
-		})
+	cfg := SandboxConfig{Runtime: SandboxRuntimeBwrap, DeveloperDirectory: t.TempDir()}
+	err := ValidateSandbox(cfg, t.TempDir())
+	if !errors.Is(err, ErrSandboxPolicy) {
+		t.Fatalf("ValidateSandbox err = %v, want ErrSandboxPolicy", err)
+	}
+	if !strings.Contains(err.Error(), "bwrap cannot enforce DeveloperDirectory") {
+		t.Fatalf("ValidateSandbox err = %v, want the bwrap refusal naming DeveloperDirectory", err)
 	}
 }
 
@@ -2513,5 +2503,330 @@ func TestBwrapLockedParentKeepsPreexistingHEAD(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(newRepo, "HEAD")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("new HEAD still present: %v", err)
+	}
+}
+
+// --- declared read-only toolchain roots under Bubblewrap (#883) ---
+
+// TestBwrapConstructionRefusals pins construction-time refusal of declared
+// roots (#883) through the public ValidateSandbox path: each wraps
+// ErrSandboxPolicy and names its reason. HOME is a stand-in, so nothing
+// under the real home is consulted.
+func TestBwrapConstructionRefusals(t *testing.T) {
+	requireBwrapCapability(t)
+	home := standInHome(t)
+	base := wsTempDir(t)
+	ws := mkdirT(t, filepath.Join(base, "ws"))
+	toolsDir := mkdirT(t, filepath.Join(base, "tools"))
+	if err := ValidateSandbox(SandboxConfig{Runtime: SandboxRuntimeBwrap, ReadOnlyRoots: []string{toolsDir}}, ws); err != nil {
+		t.Fatalf("valid control refused: %v", err)
+	}
+	dangling := filepath.Join(base, "dangling")
+	if err := os.Symlink(filepath.Join(base, "missing"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(toolsDir, link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sshDir := mkdirT(t, filepath.Join(home, ".ssh"))
+	golemData := mkdirT(t, filepath.Join(home, ".local", "share", "golem"))
+	outer := mkdirT(t, filepath.Join(base, "outer"))
+	outerWS := mkdirT(t, filepath.Join(outer, "ws"))
+	rows := []struct {
+		name   string
+		cfg    SandboxConfig
+		ws     string
+		reason string
+	}{
+		{"home", SandboxConfig{ReadOnlyRoots: []string{home}}, ws, "home directory"},
+		{"parent of home", SandboxConfig{ReadOnlyRoots: []string{filepath.Dir(home)}}, ws, "home directory"},
+		{"broad /usr", SandboxConfig{ReadOnlyRoots: []string{"/usr"}}, ws, "broad root"},
+		{"broad /opt", SandboxConfig{ReadOnlyRoots: []string{"/opt"}}, ws, "broad root"},
+		{"broad /dev/shm", SandboxConfig{ReadOnlyRoots: []string{"/dev/shm"}}, ws, "broad root"},
+		{"temp base /tmp", SandboxConfig{ReadOnlyRoots: []string{"/tmp"}}, ws, "broad root"},
+		{"symlink", SandboxConfig{ReadOnlyRoots: []string{link}}, ws, "canonical spelling"},
+		{"dangling link", SandboxConfig{ReadOnlyRoots: []string{dangling}}, ws, "cannot be resolved"},
+		{"regular file", SandboxConfig{ReadOnlyRoots: []string{file}}, ws, "not a directory"},
+		{"control character", SandboxConfig{ReadOnlyRoots: []string{toolsDir + "/a\nb"}}, ws, "control characters"},
+		{"credential store .ssh", SandboxConfig{ReadOnlyRoots: []string{sshDir}}, ws, "excluded"},
+		{"go-llm data dir", SandboxConfig{ReadOnlyRoots: []string{golemData}}, ws, "excluded"},
+		{"root covering workspace", SandboxConfig{ReadOnlyRoots: []string{outer}}, outerWS, "overlaps"},
+		{"root equal workspace", SandboxConfig{ReadOnlyRoots: []string{ws}}, ws, "overlaps"},
+		{"developer directory", SandboxConfig{DeveloperDirectory: toolsDir}, ws, "bwrap cannot enforce DeveloperDirectory"},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			r.cfg.Runtime = SandboxRuntimeBwrap
+			err := ValidateSandbox(r.cfg, r.ws)
+			// containment: PATH-BWRAP-TOOLCHAIN-ROOT-ADMISSION
+			if !errors.Is(err, ErrSandboxPolicy) || !strings.Contains(err.Error(), r.reason) {
+				t.Fatalf("ValidateSandbox = %v, want ErrSandboxPolicy with reason %q", err, r.reason)
+			}
+		})
+	}
+}
+
+// TestBwrapFactoryRootOverlap pins the construction check where each exec
+// factory meets its workspace: a declared root overlapping the workspace is
+// refused with ErrSandboxPolicy, while the same factory over a disjoint
+// workspace builds.
+func TestBwrapFactoryRootOverlap(t *testing.T) {
+	requireBwrapCapability(t)
+	standInHome(t)
+	base := wsTempDir(t)
+	root := mkdirT(t, filepath.Join(base, "root"))
+	inside := mkdirT(t, filepath.Join(root, "ws"))
+	outside := mkdirT(t, filepath.Join(base, "ws"))
+	cfg := SandboxConfig{Runtime: SandboxRuntimeBwrap, ReadOnlyRoots: []string{root}}
+	scratch := ExecToolsOptions{Scratch: ScratchConfig{Enabled: true}}
+	factories := map[string]func(ws string) error{
+		"plain": func(ws string) error { _, err := NewSandboxedExecTools(ws, cfg); return err },
+		"scratch": func(ws string) error {
+			_, err := NewSandboxedExecToolsWithOptions(ws, cfg, scratch)
+			return err
+		},
+		"background": func(ws string) error {
+			m, err := NewSandboxedBackgroundManager(cfg)
+			if err != nil {
+				return err
+			}
+			_, err = NewExecToolsWithBackground(ws, m)
+			return err
+		},
+		"background scratch": func(ws string) error {
+			m, err := NewSandboxedBackgroundManager(cfg)
+			if err != nil {
+				return err
+			}
+			_, err = NewExecToolsWithBackgroundOptions(ws, m, scratch)
+			return err
+		},
+	}
+	for name, build := range factories {
+		t.Run(name, func(t *testing.T) {
+			if err := build(outside); err != nil {
+				t.Fatalf("valid control refused: %v", err)
+			}
+			if err := build(inside); !errors.Is(err, ErrSandboxPolicy) || !strings.Contains(err.Error(), "overlaps") {
+				t.Fatalf("overlapping root = %v, want ErrSandboxPolicy overlap refusal", err)
+			}
+		})
+	}
+}
+
+// TestBwrapPrepareRootWorkspace pins prepare's own re-check: it bypasses
+// validateWorkspace, so a spec whose workspace overlaps a declared root must
+// fail there before spawning anything. The wanted text is prepare's own: the
+// argv builder refuses the same overlap later, with a different message.
+func TestBwrapPrepareRootWorkspace(t *testing.T) {
+	base := wsTempDir(t)
+	root := mkdirT(t, filepath.Join(base, "root"))
+	outside := mkdirT(t, filepath.Join(base, "ws"))
+	b := testBwrapBackend(&captureRunner{}, &captureStarter{proc: fakeProcess{}}, SandboxConfig{Runtime: SandboxRuntimeBwrap}, 0)
+	b.roots = []string{root}
+	_, before, err := b.prepare(bwrapTestSpec(t, outside))
+	if err != nil {
+		t.Fatalf("valid control refused: %v", err)
+	}
+	closePin(before)
+	for name, ws := range map[string]string{
+		"workspace is the root":     root,
+		"workspace inside the root": mkdirT(t, filepath.Join(root, "ws")),
+		"root inside the workspace": base,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, _, err := b.prepare(bwrapTestSpec(t, ws)); err == nil || !strings.Contains(err.Error(), "overlaps the workspace root") {
+				t.Fatalf("prepare(%q) = %v, want prepare's overlap refusal", ws, err)
+			}
+		})
+	}
+}
+
+// TestBwrapPrepareToolchainPolicy pins how prepare wires declared roots and
+// toolchain env (#883) into the bwrap argv: each declared root is --ro-bind
+// after --tmpfs /tmp (never --bind), EffectiveEnv("/tmp") is passed as
+// --setenv after payloadEnv, and an executable inside a declared root omits
+// a redundant literal bind.
+func TestBwrapPrepareToolchainPolicy(t *testing.T) {
+	standInHome(t)
+	base := wsTempDir(t)
+	ws := mkdirT(t, filepath.Join(base, "ws"))
+	goroot := mkdirT(t, filepath.Join(base, "goroot"))
+	mod := mkdirT(t, filepath.Join(base, "mod"))
+	exe := filepath.Join(goroot, "bin", "go")
+	if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := SandboxConfig{
+		Runtime:       SandboxRuntimeBwrap,
+		ReadOnlyRoots: []string{goroot, mod},
+		Env: []SandboxEnv{
+			{Name: "GOMODCACHE", Value: mod}, {Name: "GOPROXY", Value: "off"},
+			{Name: "GOTOOLCHAIN", Value: "local"}, {Name: "GOFLAGS", Value: "-buildvcs=false"},
+		},
+		TempEnv: []string{"GOCACHE"},
+	}
+	runner := &captureRunner{}
+	good := writeFakeBinary(t, 0o755)
+	probe := &recordingProbe{t: t}
+	backend, err := newBwrapExecBackendAt(good, good, probe.probe, cfg)
+	if err != nil {
+		t.Fatalf("construction: %v", err)
+	}
+	b := backend.(*bwrapBackend)
+	b.runner = runner
+	spec := bwrapTestSpec(t, ws)
+	spec.Path = exe
+	spec.Argv = []string{"go", "version"}
+	spec.ExeIdentity = execIdentityOf(t, exe)
+	if _, err := b.Run(context.Background(), spec); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	joined := " " + strings.Join(runner.spec.Argv, " ") + " "
+	for _, must := range []string{
+		" --tmpfs /tmp --ro-bind " + goroot + " " + goroot + " --ro-bind " + mod + " " + mod + " --bind " + ws + " " + ws + " ",
+		" --setenv GOCACHE /tmp/gocache ",
+		" --setenv GOFLAGS -buildvcs=false ",
+		" --setenv GOMODCACHE " + mod + " ",
+		" --setenv GOPROXY off ",
+		" --setenv GOTOOLCHAIN local ",
+	} {
+		if !strings.Contains(joined, must) {
+			t.Fatalf("bwrap argv missing %q:\n%q", must, runner.spec.Argv)
+		}
+	}
+	if strings.Contains(joined, " --bind "+goroot+" ") || strings.Contains(joined, " --bind "+mod+" ") {
+		t.Fatalf("declared root mounted writable: %q", runner.spec.Argv)
+	}
+	if strings.Contains(joined, " --ro-bind "+exe+" ") {
+		t.Fatalf("executable inside declared root got redundant literal bind: %q", runner.spec.Argv)
+	}
+}
+
+// TestBwrapToolchainRootWriteDenied proves under the real Bubblewrap backend
+// that a declared read-only root is readable (even when it lives under host
+// /tmp) and cannot be written, while the same command writes inside the
+// workspace.
+func TestBwrapToolchainRootWriteDenied(t *testing.T) {
+	requireBwrapCapability(t)
+	standInHome(t)
+	base := wsTempDir(t)
+	ws := mkdirT(t, filepath.Join(base, "ws"))
+	root := mkdirT(t, filepath.Join(base, "tools"))
+	marker := filepath.Join(root, "marker.txt")
+	if err := os.WriteFile(marker, []byte("declared-root-ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := SandboxConfig{Runtime: SandboxRuntimeBwrap, ReadOnlyRoots: []string{root}}
+	backend, err := newBwrapExecBackend(cfg)
+	if err != nil {
+		t.Fatalf("newBwrapExecBackend: %v", err)
+	}
+	run := func(script string) execResult {
+		t.Helper()
+		res, err := backend.Run(context.Background(), bwrapShSpec(t, ws, script))
+		if err != nil {
+			t.Fatalf("run %q: %v", script, err)
+		}
+		return res
+	}
+	// Positive controls: read under declared root and write inside workspace.
+	if res := run("cat " + marker); res.ExitCode != 0 || string(res.Stdout) != "declared-root-ok\n" {
+		t.Fatalf("read under declared root: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	wsFile := filepath.Join(ws, "ok.txt")
+	if res := run("touch " + wsFile); res.ExitCode != 0 {
+		t.Fatalf("workspace write control: exit=%d stderr=%q", res.ExitCode, res.Stderr)
+	}
+	if _, err := os.Stat(wsFile); err != nil {
+		t.Fatalf("workspace write did not land: %v", err)
+	}
+	// Negative assertion: writing under the declared root must be refused.
+	// containment: PATH-BWRAP-TOOLCHAIN-ROOT-WRITE
+	probe := filepath.Join(root, "planted")
+	res := run("touch " + probe)
+	if res.ExitCode == 0 {
+		t.Fatalf("touch under a declared root succeeded (stdout=%q stderr=%q)", res.Stdout, res.Stderr)
+	}
+	if _, err := os.Lstat(probe); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("host stat of denied write under declared root: %v, want fs.ErrNotExist", err)
+	}
+}
+
+// TestBwrapToolchainFrozenAgainstMutation proves mutating SandboxConfig slices
+// after construction reaches neither the bwrap backend's declared roots, nor
+// the command's environment, nor the verifier slot's binding.
+func TestBwrapToolchainFrozenAgainstMutation(t *testing.T) {
+	requireBwrapCapability(t)
+	standInHome(t)
+	base := wsTempDir(t)
+	ws := mkdirT(t, filepath.Join(base, "ws"))
+	root := mkdirT(t, filepath.Join(base, "root"))
+	other := mkdirT(t, filepath.Join(base, "other"))
+	marker := filepath.Join(root, "marker")
+	if err := os.WriteFile(marker, []byte("root-marker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := SandboxConfig{
+		Runtime:       SandboxRuntimeBwrap,
+		ReadOnlyRoots: []string{root, other},
+		Env:           []SandboxEnv{{Name: "GOMODCACHE", Value: root}, {Name: "GOPROXY", Value: "off"}},
+		TempEnv:       []string{"GOCACHE"},
+	}
+	want := cfg.Clone()
+	list, err := NewSandboxedExecTools(ws, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot, err := NewVerifierSlot(ws, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ReadOnlyRoots[0] = other
+	cfg.Env[0].Value = other
+	cfg.Env[1] = SandboxEnv{Name: "GOTOOLCHAIN", Value: "local"}
+	cfg.TempEnv[0] = "HOME"
+
+	if !slot.BoundTo(ws, want) {
+		t.Error("the verifier slot's binding followed the caller's mutation")
+	}
+	rc := list[0].(*RunCommand)
+	run := func(argv ...string) string {
+		t.Helper()
+		raw, err := json.Marshal(map[string][]string{"argv": argv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rc.Plan(context.Background(), raw); err != nil {
+			t.Fatal(err)
+		}
+		res, err := rc.Invoke(context.Background(), raw)
+		if err != nil || !strings.Contains(res.Content, "exit code: 0\n") {
+			t.Fatalf("%q = %v:\n%s", argv, err, res.Content)
+		}
+		return res.Content
+	}
+	if out := run("/bin/cat", marker); !strings.Contains(out, "root-marker") {
+		t.Errorf("cat of the frozen root's marker:\n%s", out)
+	}
+	out := run("/usr/bin/env")
+	lines := strings.Split(out, "\n")
+	for _, kv := range want.EffectiveEnv("/tmp") {
+		if !slices.Contains(lines, kv) {
+			t.Errorf("the command's environment lacks %s:\n%s", kv, out)
+		}
+	}
+	for _, kv := range []string{"GOMODCACHE=" + other, "GOTOOLCHAIN=local"} {
+		if slices.Contains(lines, kv) {
+			t.Errorf("the command's environment has the mutated %s", kv)
+		}
 	}
 }

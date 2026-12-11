@@ -240,24 +240,34 @@ func TestValidateFlagsSandbox(t *testing.T) {
 		{"network with host", []string{"-sandbox", "host", "-sandbox-network", "allowed"}, networkNative},
 		{"inspect seatbelt", []string{"-profile", "inspect", "-sandbox", "seatbelt"}, inspectSandbox},
 
-		// #722: the declared toolchain flags are Seatbelt-only; validation
-		// parses -sandbox-env's shape and leaves its table to the library.
+		// #722, #883: -sandbox-read-root, -sandbox-env and -sandbox-temp-env
+		// work on both seatbelt and bwrap; -sandbox-developer-dir is seatbelt
+		// only. Validation parses -sandbox-env's shape and leaves its table
+		// to the library.
 		{"seatbelt toolchain", []string{"-sandbox", "seatbelt", "-sandbox-read-root", "/a", "-sandbox-read-root", "/b",
 			"-sandbox-env", "GOPROXY=off", "-sandbox-env", "GOFLAGS=", "-sandbox-temp-env", "GOCACHE", "-sandbox-developer-dir"}, ""},
+		{"bwrap toolchain", []string{"-sandbox", "bwrap", "-sandbox-read-root", "/a", "-sandbox-read-root", "/b",
+			"-sandbox-env", "GOPROXY=off", "-sandbox-env", "GOFLAGS=", "-sandbox-temp-env", "GOCACHE"}, ""},
 		{"env without equals", []string{"-sandbox", "seatbelt", "-sandbox-env", "GOPROXY"}, "golem: -sandbox-env must be NAME=VALUE"},
+		{"bwrap env without equals", []string{"-sandbox", "bwrap", "-sandbox-env", "GOPROXY"}, "golem: -sandbox-env must be NAME=VALUE"},
 		// An empty value (an unset variable, a failed $(go env GOROOT)) is
 		// refused, never resolved: filepath.Abs("") is the working directory.
 		{"empty read root", []string{"-sandbox", "seatbelt", "-sandbox-read-root", "/a", "-sandbox-read-root", ""}, "golem: -sandbox-read-root must not be empty"},
+		{"bwrap empty read root", []string{"-sandbox", "bwrap", "-sandbox-read-root", ""}, "golem: -sandbox-read-root must not be empty"},
 		{"empty env", []string{"-sandbox", "seatbelt", "-sandbox-env", ""}, "golem: -sandbox-env must not be empty"},
 		{"empty temp env", []string{"-sandbox", "seatbelt", "-sandbox-temp-env", ""}, "golem: -sandbox-temp-env must not be empty"},
 	}
 	for _, tool := range [][]string{
-		{"-sandbox-read-root", "/a"}, {"-sandbox-env", "GOPROXY=off"}, {"-sandbox-temp-env", "GOCACHE"}, {"-sandbox-developer-dir"},
+		{"-sandbox-read-root", "/a"}, {"-sandbox-env", "GOPROXY=off"}, {"-sandbox-temp-env", "GOCACHE"},
 	} {
-		want := "golem: " + tool[0] + " requires -sandbox seatbelt"
-		for _, sel := range [][]string{nil, {"-sandbox", "host"}, {"-sandbox", "bwrap"}} {
+		want := "golem: " + tool[0] + " requires -sandbox seatbelt or -sandbox bwrap"
+		for _, sel := range [][]string{nil, {"-sandbox", "host"}} {
 			rows = append(rows, row{tool[0] + " with " + fmt.Sprint(sel), append(slices.Clone(sel), tool...), want})
 		}
+	}
+	for _, sel := range [][]string{nil, {"-sandbox", "host"}, {"-sandbox", "bwrap"}} {
+		rows = append(rows, row{"-sandbox-developer-dir with " + fmt.Sprint(sel), append(slices.Clone(sel), "-sandbox-developer-dir"),
+			"golem: -sandbox-developer-dir requires -sandbox seatbelt"})
 	}
 	for _, rt := range []string{"seatbelt", "bwrap"} {
 		for _, sel := range trustedSelectors {
@@ -345,6 +355,10 @@ func TestResolveSandbox(t *testing.T) {
 			sandboxEnv: stringSliceFlag{"GOPROXY=off", "GOMODCACHE=/a/m=x"}, sandboxTempEnv: stringSliceFlag{"GOCACHE"}, sandboxDeveloperDir: true},
 			agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeSeatbelt, ReadOnlyRoots: []string{"/b", "/a"},
 				Env: []agenttools.SandboxEnv{{Name: "GOPROXY", Value: "off"}, {Name: "GOMODCACHE", Value: "/a/m=x"}}, TempEnv: []string{"GOCACHE"}}},
+		{"bwrap toolchain", flags{sandbox: "bwrap", sandboxSet: true, sandboxReadRoots: stringSliceFlag{"/usr/local/go"},
+			sandboxEnv: stringSliceFlag{"GOPROXY=off", "GOMODCACHE=/usr/local/go/mod"}, sandboxTempEnv: stringSliceFlag{"GOCACHE"}},
+			agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeBwrap, ReadOnlyRoots: []string{"/usr/local/go"},
+				Env: []agenttools.SandboxEnv{{Name: "GOPROXY", Value: "off"}, {Name: "GOMODCACHE", Value: "/usr/local/go/mod"}}, TempEnv: []string{"GOCACHE"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := resolveSandbox(tc.f); !reflect.DeepEqual(got, tc.want) {
@@ -448,9 +462,9 @@ func TestParseFlags_SandboxHelp(t *testing.T) {
 	for _, want := range []string{
 		"  -sandbox string\n    \tcommand sandbox for Trusted sessions: host (default), seatbelt (macOS) or bwrap (Linux); fails closed when unavailable; does not confine /consult, git context, MCP servers or the /edit editor\n",
 		"  -sandbox-network string\n    \tnetwork policy for -sandbox seatbelt|bwrap: denied (default) or allowed\n",
-		"  -sandbox-read-root value\n    \tread-only toolchain directory for -sandbox seatbelt commands (repeatable): readable and runnable, never writable; resolved to its canonical spelling at startup; refused if it overlaps the workspace or a credential or data store\n",
-		"  -sandbox-env value\n    \tset NAME=VALUE for -sandbox seatbelt commands (repeatable) from a closed table: GOMODCACHE=<path inside a -sandbox-read-root>, GOPROXY=off, GOTOOLCHAIN=local, GOFLAGS=-buildvcs=false\n",
-		"  -sandbox-temp-env value\n    \tpoint NAME into each -sandbox seatbelt command's private temp (repeatable) from a closed table: GOCACHE (<private temp>/gocache)\n",
+		"  -sandbox-read-root value\n    \tread-only toolchain directory for -sandbox seatbelt|bwrap commands (repeatable): readable and runnable, never writable; resolved to its canonical spelling at startup; refused if it overlaps the workspace or a credential or data store\n",
+		"  -sandbox-env value\n    \tset NAME=VALUE for -sandbox seatbelt|bwrap commands (repeatable) from a closed table: GOMODCACHE=<path inside a -sandbox-read-root>, GOPROXY=off, GOTOOLCHAIN=local, GOFLAGS=-buildvcs=false\n",
+		"  -sandbox-temp-env value\n    \tpoint NAME into each -sandbox seatbelt|bwrap command's private temp (repeatable) from a closed table: GOCACHE (<private temp>/gocache)\n",
 		"  -sandbox-developer-dir\n    \tfor -sandbox seatbelt: declare the standalone Command Line Tools read-only (requires xcode-select to select them), so git, python3 and Go's VCS stamping run, and set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null and PYTHONDONTWRITEBYTECODE=1\n",
 	} {
 		if !strings.Contains(string(help), want) {

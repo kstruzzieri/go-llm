@@ -75,43 +75,48 @@
 // host Trusted session, a toolchain and caches inside the workspace, or a
 // declared toolchain (below); Golem never widens the policy on its own.
 // Bubblewrap's network denial is ip-denied: pathname Unix sockets inside the
-// shared workspace stay reachable. -sandbox does not confine /consult,
-// git-context helpers, MCP servers or the /edit editor.
+// shared workspace or a declared toolchain root stay reachable. -sandbox does
+// not confine /consult, git-context helpers, MCP servers or the /edit editor.
 //
-// -sandbox seatbelt can declare a toolchain outside the workspace (#722); the
-// four flags below require it, and bwrap and host refuse them.
+// -sandbox seatbelt and -sandbox bwrap can declare a toolchain outside the
+// workspace (#722, #883): -sandbox-read-root, -sandbox-env and
+// -sandbox-temp-env work on both Seatbelt (macOS) and Bubblewrap (Linux),
+// while -sandbox-developer-dir is macOS Seatbelt only (bwrap refuses it).
+// -sandbox host refuses all four.
 // -sandbox-read-root (repeatable) names a directory commands may read and run
 // but never write. Golem resolves each to its canonical spelling once at
 // startup, symlinks resolved, and the permissions line and every command's
 // approval preview show that spelling; the session keeps that directory, so
 // retargeting a link takes effect only at the next startup. A root may not
-// overlap the workspace; may not be or cover home, /private/tmp ($TMPDIR
-// under /private/var/folders is not refused) or a broad system folder; may
-// not be or lie inside go-llm's own /private/tmp/go-llm-seatbelt-* and
-// /private/tmp/go-llm-scratch-* directories; and may not be, cover or lie
-// inside ~/.ssh, ~/.gnupg, ~/.aws, ~/.docker, ~/.kube, ~/.netrc, ~/.config,
-// ~/.claude, ~/.codex, ~/Library/Keychains or Golem's own data and config
-// stores. Those are specific exclusions, not a proof that a root holds
-// nothing sensitive: declare only folders every command may read, and keep
-// their contents trusted, since processes outside Golem can still change
-// them.
+// overlap the workspace; may not be or cover home, the temp base (/private/tmp
+// on macOS, /tmp on Linux; $TMPDIR under /private/var/folders on macOS is not
+// refused) or a broad system folder (including /proc, /dev, /sys and
+// /run/user on Linux); may not be or lie inside go-llm's own
+// go-llm-seatbelt-* and go-llm-scratch-* temp directories; and may not be,
+// cover or lie inside ~/.ssh, ~/.gnupg, ~/.aws, ~/.docker, ~/.kube, ~/.netrc,
+// ~/.config, ~/.claude, ~/.codex, ~/Library/Keychains or Golem's own data and
+// config stores, nor on Linux $XDG_RUNTIME_DIR (or anything under /run/user),
+// which holds agent sockets. Those are specific exclusions, not a proof that
+// a root holds nothing sensitive: declare only folders every command may
+// read, and keep their contents trusted, since processes outside Golem can
+// still change them.
 // -sandbox-env NAME=VALUE (repeatable) sets a variable from a closed table:
 // GOMODCACHE (a path inside a -sandbox-read-root, respelled under the root's
 // canonical spelling), GOPROXY=off, GOTOOLCHAIN=local and
 // GOFLAGS=-buildvcs=false; anything else is refused without echoing the
 // value. -sandbox-temp-env NAME (repeatable) points a variable into each
-// command's private temp: GOCACHE becomes <private temp>/gocache, a cold
-// cache for every command, so a full test suite may need a run_command
-// timeout_seconds above the 60 s default (at most 600) and a go test -timeout
-// below it; the cache (several hundred MB for a go-llm-sized build) is
-// written under /private/tmp and deleted when the command ends.
-// -sandbox-developer-dir declares the active developer directory
-// when xcode-select points to the standalone Command Line Tools, so git,
-// python3 and Go's VCS stamping run, and adds
-// GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null and
-// PYTHONDONTWRITEBYTECODE=1. The system's selection still chooses which
-// folder is declared; a full Xcode selection is refused. The selection
-// link check it adds is not the confinement boundary.
+// command's private temp: GOCACHE becomes <private temp>/gocache (/tmp/gocache
+// under bwrap), a cold cache for every command, so a full test suite may need
+// a run_command timeout_seconds above the 60 s default (at most 600) and a go
+// test -timeout below it; the cache (several hundred MB for a go-llm-sized
+// build) is written under /private/tmp on macOS or the private /tmp tmpfs on
+// Linux and discarded when the command ends.
+// -sandbox-developer-dir (macOS Seatbelt only) declares the active developer
+// directory when xcode-select points to the standalone Command Line Tools, so
+// git, python3 and Go's VCS stamping run, and adds GIT_CONFIG_NOSYSTEM=1,
+// GIT_CONFIG_GLOBAL=/dev/null and PYTHONDONTWRITEBYTECODE=1. The system's
+// selection still chooses which folder is declared; a full Xcode selection is
+// refused. The selection link check it adds is not the confinement boundary.
 //
 // A Go recipe: seed a module cache outside the workspace on the host (for
 // example GOMODCACHE=$HOME/gomod go mod download in the module), put
