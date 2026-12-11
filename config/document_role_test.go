@@ -1365,8 +1365,7 @@ const forkNilIntentGolden = `{
       "api_format": "openai-compat",
       "base_url": "http://localhost:1",
       "future_provider_field": true,
-      "slot_discovery": true,
-      "timeout": "0s"
+      "slot_discovery": true
     }
   }
 }

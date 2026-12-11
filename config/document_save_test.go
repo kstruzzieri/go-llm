@@ -1059,3 +1059,99 @@ func TestRenderCanonicalRefusesNonUTF8Authored(t *testing.T) {
 		}
 	})
 }
+
+// Regression for #912: ProviderConfig.Timeout uses omitzero so saving a
+// Document does not materialize "timeout": "0s" onto untouched providers that
+// omitted the key, while explicit non-zero timeouts survive and explicit "0s"
+// normalizes to absent (same 5m default).
+func TestSaveOmitsZeroProviderTimeout(t *testing.T) {
+	raw := `{
+  "providers": {
+    "omitted": {"base_url": "http://localhost:11434"},
+    "explicit_zero": {"base_url": "http://localhost:11435", "timeout": "0s"},
+    "explicit_set": {"base_url": "http://localhost:11436", "timeout": "30s"}
+  },
+  "models": {
+    "a": {"name": "m1", "provider": "omitted", "type": "dense"},
+    "b": {"name": "m2", "provider": "explicit_set", "type": "dense"}
+  },
+  "defaults": {"chat": "a"}
+}`
+	d := loadTestDoc(t, raw)
+	path := d.Origin().Path
+
+	// Mutate something unrelated to providers (a default route).
+	if err := d.BindUseCase("chat", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SaveReplace(path, d.Revision()); err != nil {
+		t.Fatal(err)
+	}
+
+	assertSaved := func(t *testing.T, file string) {
+		t.Helper()
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var top struct {
+			Providers map[string]map[string]json.RawMessage `json:"providers"`
+		}
+		if err := json.Unmarshal(data, &top); err != nil {
+			t.Fatalf("unmarshal saved json: %v", err)
+		}
+		if rawTimeout, has := top.Providers["omitted"]["timeout"]; has {
+			t.Fatalf("untouched provider materialized timeout: %s", rawTimeout)
+		}
+		if rawTimeout, has := top.Providers["explicit_zero"]["timeout"]; has {
+			t.Fatalf("explicit 0s provider kept timeout: %s", rawTimeout)
+		}
+		got, has := top.Providers["explicit_set"]["timeout"]
+		if !has || string(got) != `"30s"` {
+			t.Fatalf("explicit_set timeout = %s (present=%v), want \"30s\"", got, has)
+		}
+
+		reloaded, err := Load(file)
+		if err != nil {
+			t.Fatalf("reload saved config: %v", err)
+		}
+		if got := reloaded.Provider("omitted").Timeout.Duration; got != 5*time.Minute {
+			t.Fatalf("reloaded omitted default timeout = %v, want 5m", got)
+		}
+		if got := reloaded.Provider("explicit_zero").Timeout.Duration; got != 5*time.Minute {
+			t.Fatalf("reloaded explicit_zero default timeout = %v, want 5m", got)
+		}
+		if got := reloaded.Provider("explicit_set").Timeout.Duration; got != 30*time.Second {
+			t.Fatalf("reloaded explicit_set timeout = %v, want 30s", got)
+		}
+	}
+
+	t.Run("SaveReplace", func(t *testing.T) {
+		assertSaved(t, path)
+	})
+
+	t.Run("SaveNew", func(t *testing.T) {
+		newPath := filepath.Join(t.TempDir(), "new.json")
+		if err := d.SaveNew(newPath); err != nil {
+			t.Fatal(err)
+		}
+		assertSaved(t, newPath)
+	})
+
+	t.Run("MarshalAndClone", func(t *testing.T) {
+		b, err := json.Marshal(ProviderConfig{BaseURL: "http://localhost:1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte(`"timeout"`)) {
+			t.Fatalf("marshaled zero-timeout ProviderConfig contains timeout: %s", b)
+		}
+		cloned := d.authored.clone()
+		if cloned.Providers["omitted"].Timeout.Duration != 0 {
+			t.Fatalf("cloned zero timeout = %v, want 0", cloned.Providers["omitted"].Timeout.Duration)
+		}
+		if cloned.Providers["explicit_set"].Timeout.Duration != 30*time.Second {
+			t.Fatalf("cloned 30s timeout = %v, want 30s", cloned.Providers["explicit_set"].Timeout.Duration)
+		}
+	})
+}
