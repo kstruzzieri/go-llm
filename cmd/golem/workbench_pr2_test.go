@@ -126,6 +126,62 @@ func TestWorkbenchReloadGenerationFencingRevertAndHistoryPreservation(t *testing
 	}
 }
 
+// A reload that keeps the collector must keep the clock it stamps with: a
+// fresh clock beside the old collector reads every observation as a clock
+// jump, and view() then drops every reading until restart.
+func TestWorkbenchReloadKeepsCollectorClock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := `{
+		"providers": {"local": {"base_url": "http://127.0.0.1:8080", "api_format": "openai-compat"}},
+		"models": {"chat": {"provider": "local", "name": "qwen3:8b", "type": "dense"}},
+		"defaults": {"chat": "chat"}
+	}`
+	cfgSameSpecs := `{
+		"providers": {"local": {"base_url": "http://127.0.0.1:8080", "api_format": "openai-compat"}},
+		"models": {
+			"chat": {"provider": "local", "name": "qwen3:8b", "type": "dense"},
+			"fast": {"provider": "local", "name": "qwen3:4b", "type": "dense"}
+		},
+		"defaults": {"chat": "fast"}
+	}`
+	prov := newWorkbenchProvider(ctx, parseDocJSON(t, cfg), defaultWorkbenchDeps())
+	defer prov.closeTicks()
+
+	// Drive the first generation from a controllable clock.
+	wall := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var mono time.Duration
+	clock := opsbackend.Clock{Wall: func() time.Time { return wall }, Mono: func() time.Duration { return mono }}
+	st := prov.state.Load()
+	src := *st.src
+	src.clock = clock
+	src.collector = opsbackend.NewCollector(st.specs, opsbackend.Options{Interval: src.interval, Clock: clock})
+	next := *st
+	next.src = &src
+	next.obs = src.collector.InitialObservations()
+	prov.state.Store(&next)
+
+	// Time passes on that clock, well past the 1 s skew threshold.
+	wall = wall.Add(10 * time.Second)
+	mono += 10 * time.Second
+
+	if prov.applyReloadResult(parseDocJSON(t, cfgSameSpecs), nil) {
+		t.Fatal("specs-unchanged reload should not resync")
+	}
+	st2 := prov.state.Load()
+	if st2.src.collector != src.collector {
+		t.Fatal("specs-unchanged reload replaced the collector")
+	}
+	for name, obs := range map[string]opsbackend.Observations{
+		"carried observation": st2.obs,
+		"later observation":   st2.src.collector.InitialObservations(),
+	} {
+		if snap := st2.src.view(obs, opsview.ModeServe); snap.TimingUncertain {
+			t.Errorf("%s after specs-unchanged reload is timing_uncertain: the reloaded source measures skew on a clock the reused collector never used", name)
+		}
+	}
+}
+
 func TestWorkbenchConfiglessToConfiguredTransitions(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -182,7 +182,8 @@ func (p *workbenchOpsProvider) commitObservations(tickGen uint64, obs opsbackend
 //   - err == nil ALWAYS clears reloadDiag (even when reverting to an identical
 //     revision R1 after a failed edit).
 //   - Changed doc with identical backend specs reuses the existing Collector
-//     (preserving 20-transition residency history) while bumping gen++.
+//     and the clock it stamps with (preserving 20-transition residency
+//     history) while bumping gen++.
 //   - Changed backend specs constructs a fresh Collector, cancels the prior
 //     generation's tickCtx, bumps gen++, resets initial observations, and
 //     signals an immediate resync tick.
@@ -231,7 +232,7 @@ func (p *workbenchOpsProvider) applyReloadResult(doc *config.Document, err error
 
 	nextGen := cur.gen + 1
 	if slices.Equal(cur.specs, newSpecs) && cur.src != nil {
-		newSrc, canonSpecs := buildOpsSourceFromDoc(doc, p.interval, cur.src.collector)
+		newSrc, canonSpecs := buildOpsSourceFromDoc(doc, p.interval, cur.src)
 		p.state.Store(&workbenchState{
 			gen:          nextGen,
 			originSource: newSource,

@@ -180,10 +180,15 @@ func newOpsSource(configPath string, interval time.Duration) (*opsSource, error)
 
 // buildOpsSourceFromDoc constructs an opsSource from an already-loaded Document
 // (or nil when configless), returning the canonical sorted BackendSpecs copy.
-// When reuseCollector is non-nil (caller verified specs are unchanged), the
-// existing collector and its transition history are preserved verbatim.
-func buildOpsSourceFromDoc(doc *config.Document, interval time.Duration, reuseCollector *opsbackend.Collector) (*opsSource, []opsbackend.BackendSpec) {
+// When reuse is non-nil (caller verified specs are unchanged), its collector,
+// transition history and clock are kept together: the collector stamps
+// observations on that clock, so a fresh one would read every observation as
+// a clock jump and view would drop it.
+func buildOpsSourceFromDoc(doc *config.Document, interval time.Duration, reuse *opsSource) (*opsSource, []opsbackend.BackendSpec) {
 	clock := opsbackend.SystemClock()
+	if reuse != nil {
+		clock = reuse.clock
+	}
 	s := &opsSource{
 		cfg:      configview.Build(modelsJSONInput(doc, configview.Inventory{})),
 		interval: interval,
@@ -203,8 +208,8 @@ func buildOpsSourceFromDoc(doc *config.Document, interval time.Duration, reuseCo
 			specs = append(specs, opsbackend.BackendSpec{Provider: name, BaseURL: p.BaseURL, APIFormat: p.APIFormat, APIKey: p.APIKey})
 		}
 	}
-	if reuseCollector != nil {
-		s.collector = reuseCollector
+	if reuse != nil {
+		s.collector = reuse.collector
 	} else {
 		s.collector = opsbackend.NewCollector(specs, opsbackend.Options{Interval: interval, Clock: s.clock})
 	}

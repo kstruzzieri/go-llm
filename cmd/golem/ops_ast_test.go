@@ -119,8 +119,26 @@ var opsClosedNames = map[string][]string{
 // scopedClosedNames closes security-sensitive packages per scope. Every entry
 // in each scope must be in use (verified by finish()).
 var scopedClosedNames = map[astScope]map[string][]string{
+	scopeOps: {
+		"os":      {"File", "Getenv", "Interrupt", "Signal"},
+		"syscall": {"Getpgrp", "Getsid", "SIGCONT", "SIGSTOP", "SIGTERM", "SIGTSTP", "SYS_GETSID"},
+		goLLM + "config": {
+			"CodeConfigDiscoveryInvalid", "CodeKeyReferenceRefused", "CodeParseError", "DefaultDocument",
+			"Diagnostic", "DiagnosticOf", "Document", "ErrConfigNotFound", "InvalidUTF8Error", "LoadDocument",
+			"Origin", "OriginProgrammatic",
+		},
+		goLLM + "configview":           {"Build", "BuildInput", "DocSnapshot", "Inventory", "Snapshot"},
+		goLLM + "internal/promptfence": {"FlattenLine"},
+		"golang.org/x/term":            {"GetSize", "IsTerminal", "MakeRaw", "Restore", "State"},
+	},
 	scopeWorkbenchMain: {
-		"os": {"File", "Interrupt"},
+		"os":      {"File", "Interrupt"},
+		"syscall": {"Errno", "SIGTERM"},
+		goLLM + "config": {
+			"CodeKeyReferenceRefused", "DefaultDocument", "Diagnostic", "DiagnosticOf", "Document",
+			"ErrConfigNotFound", "LoadDocument", "OriginSource",
+		},
+		"golang.org/x/term": {"GetSize", "IsTerminal", "MakeRaw", "Restore", "State"},
 	},
 	scopeWorkbenchHTTP: {
 		"os": {}, // zero direct os references permitted in workbenchhttp
@@ -134,13 +152,22 @@ var scopedClosedNames = map[astScope]map[string][]string{
 		goLLM + "internal/sqlitedsn": {
 			"ResolveTarget", "CheckMainFile", "Options", "Literal", "Snapshot",
 		},
+		goLLM + "internal/agenttrace": {"SchemaVersion"},
+		"modernc.org/sqlite":          {"Error"},
+		"modernc.org/sqlite/lib":      {"SQLITE_CORRUPT", "SQLITE_ERROR", "SQLITE_NOTADB"},
 		goLLM + "agent/tools": {
 			"CanonicalWorkspaceRoot", "ContentHash", "DecodeMutationReceipt", "MaxMutationReceiptBytes", "VerifyMutationReceipt",
 			"MutationReceipt", "MutationReceiptBody",
 		},
 	},
 	scopeConfigproj: {
-		"os": {"OpenRoot", "Root", "FileInfo", "ErrNotExist", "ModeSymlink", "SameFile", "UserConfigDir", "LookupEnv"},
+		goLLM + "config": {"Config", "DiagnosticOf", "Document", "DocumentOptions"},
+		goLLM + "configview": {
+			"Build", "BuildInput", "Diagnostic", "DocSnapshot", "Inventory", "ModelSummary",
+			"ProviderSummary", "RoleBinding", "Snapshot",
+		},
+		goLLM + "recipe": {"MaxBytes", "Parse", "Recipe", "ValidateTemplates"},
+		"os":             {"OpenRoot", "Root", "FileInfo", "ErrNotExist", "ModeSymlink", "SameFile", "UserConfigDir", "LookupEnv"},
 		goLLM + "consult": {
 			"Load", "ErrDisabled", "ConfigError", "Consultant",
 		},
@@ -165,7 +192,7 @@ var scopedModuleImports = map[astScope][]string{
 		"golang.org/x/term",
 	},
 	scopeWorkbenchMain: {
-		goLLM + "internal/workbenchfmt",
+		goLLM + "internal/workbenchfmt", "golang.org/x/term",
 		goLLM + "config", goLLM + "internal/configproj", goLLM + "internal/opsbackend",
 		goLLM + "internal/opsview", goLLM + "internal/runview", goLLM + "internal/workbenchhttp",
 	},
@@ -247,8 +274,12 @@ var opsForbiddenIdent = []string{
 	"GenerateEd25519", "NewEd25519Signer", "LoadHMAC", "NewHMAC",
 	// consult execution
 	"NewRunner",
-	// SQLite write / tx methods
-	"Exec", "ExecContext", "Begin", "BeginTx",
+	// SQLite write / tx methods, and the driver that opens around sql.Open
+	"Exec", "ExecContext", "Begin", "BeginTx", "Driver",
+	// signing with a loaded key
+	"Sign",
+	// os and syscall writes not named above
+	"MkdirTemp", "Mkfifo", "Mknod", "Fchmod", "Fchown", "Unlinkat", "Renameat", "Utimes", "UtimesNano", "Futimes",
 }
 
 // TestOpsCodeUsesOnlyGuardedClients scans golem ops, workbench, and Stage 1
@@ -256,14 +287,7 @@ var opsForbiddenIdent = []string{
 // processes, filesystem writes, or config/signing mutators that violate Stage 1
 // read-only invariants.
 func TestOpsCodeUsesOnlyGuardedClients(t *testing.T) {
-	g := &opsGuard{
-		t: t, fset: token.NewFileSet(),
-		sites:   map[string][]string{},
-		used:    map[string]bool{},
-		golem:   map[string][]opsDecl{},
-		methods: map[string][]opsDecl{},
-		reached: map[ast.Node]bool{},
-	}
+	g := newOpsGuard(t)
 	var opsDecls []opsDecl
 	opsTypes := map[string]bool{}
 	for _, pat := range opsScanGlobs {
@@ -281,10 +305,10 @@ func TestOpsCodeUsesOnlyGuardedClients(t *testing.T) {
 				rel = "cmd/golem/" + rel
 			}
 			f, of := g.parse(path, rel, main, true)
-			g.checkImports(f, of.rel)
+			g.checkImports(f, of.scope)
 			for _, d := range f.Decls {
 				eachDecl(d, func(name string, n ast.Node) {
-					opsDecls = append(opsDecls, opsDecl{of, name, n})
+					opsDecls = append(opsDecls, opsDecl{of, name, n, of.scope})
 					if ts, ok := n.(*ast.TypeSpec); ok && main {
 						opsTypes[ts.Name.Name] = true
 					}
@@ -302,25 +326,50 @@ func TestOpsCodeUsesOnlyGuardedClients(t *testing.T) {
 			continue
 		}
 		f, of := g.parse(path, "cmd/golem/"+path, true, false)
-		for _, d := range f.Decls {
-			eachDecl(d, func(name string, n ast.Node) {
-				if fd, ok := n.(*ast.FuncDecl); ok && fd.Recv != nil {
-					recv := strings.SplitN(name, ".", 2)[0]
-					if opsTypes[recv] {
-						t.Errorf("%s: method %s is declared outside ops*.go on an ops type: move it into an ops file", g.fset.Position(fd.Pos()), name)
-					}
-					g.methods[recv] = append(g.methods[recv], opsDecl{of, name, n})
-					return
-				}
-				for _, id := range boundNames(n) {
-					if id != "_" {
-						g.golem[id] = append(g.golem[id], opsDecl{of, name, n})
-					}
-				}
-			})
-		}
+		g.addGolemDecls(f, of, opsTypes)
 	}
-	for _, d := range opsDecls {
+	g.scanAll(opsDecls)
+	g.finishSites()
+	g.finishUnused()
+}
+
+func newOpsGuard(t *testing.T) *opsGuard {
+	return &opsGuard{
+		t: t, fset: token.NewFileSet(),
+		sites:   map[string][]string{},
+		used:    map[string]bool{},
+		golem:   map[string][]opsDecl{},
+		methods: map[string][]opsDecl{},
+		reached: map[reachKey]bool{},
+	}
+}
+
+// addGolemDecls records the declarations of a package main file outside the
+// scanned set, so references from scanned code can reach them.
+func (g *opsGuard) addGolemDecls(f *ast.File, of *opsFile, opsTypes map[string]bool) {
+	for _, d := range f.Decls {
+		eachDecl(d, func(name string, n ast.Node) {
+			if fd, ok := n.(*ast.FuncDecl); ok && fd.Recv != nil {
+				recv := strings.SplitN(name, ".", 2)[0]
+				if opsTypes[recv] {
+					g.errorf("%s: method %s is declared outside ops*.go on an ops type: move it into an ops file", g.fset.Position(fd.Pos()), name)
+				}
+				g.methods[recv] = append(g.methods[recv], opsDecl{file: of, name: name, node: n})
+				return
+			}
+			for _, id := range boundNames(n) {
+				if id != "_" {
+					g.golem[id] = append(g.golem[id], opsDecl{file: of, name: name, node: n})
+				}
+			}
+		})
+	}
+}
+
+// scanAll scans decls, then every helper they reach, each under the scope of
+// the code that reached it.
+func (g *opsGuard) scanAll(decls []opsDecl) {
+	for _, d := range decls {
 		g.scan(d)
 	}
 	for len(g.queue) > 0 {
@@ -328,7 +377,6 @@ func TestOpsCodeUsesOnlyGuardedClients(t *testing.T) {
 		g.queue = g.queue[1:]
 		g.scan(d)
 	}
-	g.finish()
 }
 
 type opsFile struct {
@@ -339,10 +387,20 @@ type opsFile struct {
 	ops     bool
 }
 
+// opsDecl is one declaration and the scope its rules come from: its own
+// file's scope when scanned directly, and the reaching declaration's scope
+// when it is a package main helper, so a helper is held to the rules of every
+// scope that calls it.
 type opsDecl struct {
-	file *opsFile
-	name string
-	node ast.Node
+	file  *opsFile
+	name  string
+	node  ast.Node
+	scope astScope
+}
+
+type reachKey struct {
+	node  ast.Node
+	scope astScope
 }
 
 type opsGuard struct {
@@ -353,7 +411,7 @@ type opsGuard struct {
 	used    map[string]bool
 	golem   map[string][]opsDecl
 	methods map[string][]opsDecl
-	reached map[ast.Node]bool
+	reached map[reachKey]bool
 	queue   []opsDecl
 }
 
@@ -395,21 +453,20 @@ func (g *opsGuard) makeOpsFile(f *ast.File, rel string, main, ops bool) *opsFile
 	return of
 }
 
-func (g *opsGuard) checkImports(f *ast.File, rel string) {
+func (g *opsGuard) checkImports(f *ast.File, sc astScope) {
 	for _, is := range f.Imports {
 		p, _ := strconv.Unquote(is.Path.Value)
 		if is.Name != nil && is.Name.Name == "." {
 			g.errorf("%s: dot import of %s hides what ops code calls", g.fset.Position(is.Pos()), p)
 			continue
 		}
-		if why := g.importRefusal(p, rel); why != "" {
-			g.errorf("%s: %s code may not import %s (%s)", g.fset.Position(is.Pos()), scopeFor(rel), p, why)
+		if why := g.importRefusal(p, sc); why != "" {
+			g.errorf("%s: %s code may not import %s (%s)", g.fset.Position(is.Pos()), sc, p, why)
 		}
 	}
 }
 
-func (g *opsGuard) importRefusal(p, rel string) string {
-	sc := scopeFor(rel)
+func (g *opsGuard) importRefusal(p string, sc astScope) string {
 	if slices.Contains(opsForbiddenImports, p) {
 		return "in opsForbiddenImports"
 	}
@@ -439,63 +496,14 @@ func (g *opsGuard) importRefusal(p, rel string) string {
 }
 
 func (g *opsGuard) scan(d opsDecl) {
-	g.reached[d.node] = true
+	g.reached[reachKey{d.node, d.scope}] = true
 	if fd, ok := d.node.(*ast.FuncDecl); ok && fd.Body == nil {
 		g.errorf("%s: %s has no body (assembly or go:linkname)", g.fset.Position(fd.Pos()), d.name)
 	}
-	locals, notRef := map[string]bool{}, map[*ast.Ident]bool{}
-	ast.Inspect(d.node, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.AssignStmt:
-			if x.Tok == token.DEFINE {
-				for _, e := range x.Lhs {
-					if id, ok := e.(*ast.Ident); ok {
-						locals[id.Name] = true
-					}
-				}
-			}
-		case *ast.RangeStmt:
-			if x.Tok == token.DEFINE {
-				for _, e := range []ast.Expr{x.Key, x.Value} {
-					if id, ok := e.(*ast.Ident); ok {
-						locals[id.Name] = true
-					}
-				}
-			}
-		case *ast.ValueSpec:
-			for _, id := range x.Names {
-				locals[id.Name] = true
-			}
-		case *ast.FuncType:
-			for _, l := range []*ast.FieldList{x.TypeParams, x.Params, x.Results} {
-				bindFields(locals, l)
-			}
-		case *ast.Field:
-			for _, id := range x.Names {
-				notRef[id] = true
-			}
-		case *ast.TypeSpec:
-			locals[x.Name.Name] = true
-		case *ast.FuncDecl:
-			notRef[x.Name] = true
-			bindFields(locals, x.Recv)
-		case *ast.CompositeLit:
-			if _, isMap := x.Type.(*ast.MapType); !isMap {
-				for _, e := range x.Elts {
-					if kv, ok := e.(*ast.KeyValueExpr); ok {
-						if id, ok := kv.Key.(*ast.Ident); ok {
-							notRef[id] = true
-						}
-					}
-				}
-			}
-		case *ast.SelectorExpr:
-			notRef[x.Sel] = true
-		}
-		return true
-	})
+	locals, notRef := localBindings(d.node)
 
 	validatedListen := map[*ast.SelectorExpr]bool{}
+	validatedOpen := map[*ast.SelectorExpr]bool{}
 	ast.Inspect(d.node, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.CallExpr:
@@ -512,6 +520,10 @@ func (g *opsGuard) scan(d opsDecl) {
 					validatedListen[sel] = true
 					g.checkLoopbackListen(d, x)
 				}
+				if id, ok := sel.X.(*ast.Ident); ok && d.file.imports[id.Name] == "database/sql" && sel.Sel.Name == "Open" {
+					validatedOpen[sel] = true
+					g.checkSnapshotOpen(d, x)
+				}
 			}
 		case *ast.SelectorExpr:
 			if id, ok := x.X.(*ast.Ident); ok {
@@ -519,6 +531,9 @@ func (g *opsGuard) scan(d opsDecl) {
 					notRef[id] = true
 					if pkg == "net" && x.Sel.Name == "Listen" && !validatedListen[x] {
 						g.errorf("%s: %s references net.Listen outside a direct literal call", g.fset.Position(x.Pos()), d.name)
+					}
+					if pkg == "database/sql" && x.Sel.Name == "Open" && !validatedOpen[x] {
+						g.errorf("%s: %s references database/sql.Open outside a direct call", g.fset.Position(x.Pos()), d.name)
 					}
 					g.ref(d, pkg, x.Sel.Name, x.Pos())
 					break
@@ -532,23 +547,269 @@ func (g *opsGuard) scan(d opsDecl) {
 			if slices.Contains(opsForbiddenIdent, x.Name) {
 				g.errorf("%s: forbidden reference %s (opsForbiddenIdent)", g.fset.Position(x.Pos()), x.Name)
 			}
-			if !d.file.main || locals[x.Name] || notRef[x] || len(g.golem[x.Name]) == 0 {
+			if !d.file.main || notRef[x] || locals.binds(x) || len(g.golem[x.Name]) == 0 {
 				return true
 			}
 			if d.file.ops {
 				g.closed(d, "main", x.Name, x.Pos())
 			}
 			for _, r := range g.golem[x.Name] {
-				g.enqueue(r)
+				g.enqueue(r, d.scope)
 				if _, ok := r.node.(*ast.TypeSpec); ok {
 					for _, m := range g.methods[x.Name] {
-						g.enqueue(m)
+						g.enqueue(m, d.scope)
 					}
 				}
 			}
 		}
 		return true
 	})
+}
+
+// localBinding is a name declared inside a declaration and the source range
+// where it shadows package main: from the end of its declaring statement (the
+// start of the body for parameters and range variables) to the end of its
+// enclosing block, as Go scopes it.
+type localBinding struct {
+	name     string
+	from, to token.Pos
+}
+
+type localScope []localBinding
+
+func (ls localScope) binds(id *ast.Ident) bool {
+	for _, b := range ls {
+		if b.name == id.Name && b.from <= id.Pos() && id.Pos() < b.to {
+			return true
+		}
+	}
+	return false
+}
+
+func isScopeNode(n ast.Node) bool {
+	switch n.(type) {
+	case *ast.BlockStmt, *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt,
+		*ast.TypeSwitchStmt, *ast.CaseClause, *ast.CommClause, *ast.FuncDecl, *ast.FuncLit:
+		return true
+	}
+	return false
+}
+
+// localBindings returns every local name in node with the range it is in
+// scope, and the identifiers that name something rather than refer to it
+// (declared names, fields, selectors, composite literal keys).
+func localBindings(node ast.Node) (localScope, map[*ast.Ident]bool) {
+	var locals localScope
+	notRef := map[*ast.Ident]bool{}
+	var stack []ast.Node
+	enclosingEnd := func() token.Pos {
+		for i := len(stack) - 1; i >= 0; i-- {
+			if isScopeNode(stack[i]) {
+				return stack[i].End()
+			}
+		}
+		return node.End()
+	}
+	bind := func(id *ast.Ident, from, to token.Pos) {
+		notRef[id] = true
+		if id.Name != "_" {
+			locals = append(locals, localBinding{id.Name, from, to})
+		}
+	}
+	bindList := func(l *ast.FieldList, from, to token.Pos) {
+		if l == nil {
+			return
+		}
+		for _, f := range l.List {
+			for _, id := range f.Names {
+				bind(id, from, to)
+			}
+		}
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			if x.Tok == token.DEFINE {
+				for _, e := range x.Lhs {
+					if id, ok := e.(*ast.Ident); ok {
+						bind(id, x.End(), enclosingEnd())
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			if x.Tok == token.DEFINE {
+				for _, e := range []ast.Expr{x.Key, x.Value} {
+					if id, ok := e.(*ast.Ident); ok {
+						bind(id, x.Body.Pos(), x.End())
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, id := range x.Names {
+				bind(id, x.End(), enclosingEnd())
+			}
+		case *ast.TypeSpec:
+			bind(x.Name, x.Name.Pos(), enclosingEnd())
+			bindList(x.TypeParams, x.Pos(), x.End())
+		case *ast.FuncType:
+			// Parameters scope over their function; in a bare func type
+			// (a field or parameter type) they scope over nothing outside it.
+			from, to := x.Pos(), x.End()
+			if len(stack) > 0 {
+				switch parent := stack[len(stack)-1].(type) {
+				case *ast.FuncDecl, *ast.FuncLit:
+					from, to = parent.Pos(), parent.End()
+				}
+			}
+			for _, l := range []*ast.FieldList{x.TypeParams, x.Params, x.Results} {
+				bindList(l, from, to)
+			}
+		case *ast.Field:
+			for _, id := range x.Names {
+				notRef[id] = true
+			}
+		case *ast.FuncDecl:
+			notRef[x.Name] = true
+			bindList(x.Recv, x.Pos(), x.End())
+		case *ast.CompositeLit:
+			if _, isMap := x.Type.(*ast.MapType); !isMap {
+				for _, e := range x.Elts {
+					if kv, ok := e.(*ast.KeyValueExpr); ok {
+						if id, ok := kv.Key.(*ast.Ident); ok {
+							notRef[id] = true
+						}
+					}
+				}
+			}
+		case *ast.SelectorExpr:
+			notRef[x.Sel] = true
+		}
+		stack = append(stack, n)
+		return true
+	})
+	return locals, notRef
+}
+
+// checkSnapshotOpen holds the one permitted sql.Open to a read-only snapshot:
+// its DSN must be <target>.DSN, <target> bound once in the declaration, by
+// sqlitedsn.ResolveTarget with an Options literal naming Policy:
+// sqlitedsn.Snapshot, and never assigned to or addressed afterwards.
+func (g *opsGuard) checkSnapshotOpen(d opsDecl, call *ast.CallExpr) {
+	at := g.fset.Position(call.Pos())
+	want := "must open <target>.DSN from sqlitedsn.ResolveTarget(..., sqlitedsn.Options{..., Policy: sqlitedsn.Snapshot})"
+	if len(call.Args) != 2 {
+		g.errorf("%s: %s calls sql.Open with %d args; %s", at, d.name, len(call.Args), want)
+		return
+	}
+	dsn, ok := call.Args[1].(*ast.SelectorExpr)
+	var target *ast.Ident
+	if ok && dsn.Sel.Name == "DSN" {
+		target, _ = dsn.X.(*ast.Ident)
+	}
+	if target == nil {
+		g.errorf("%s: %s %s", at, d.name, want)
+		return
+	}
+	name := target.Name
+	isPkg := func(e ast.Expr, pkg, sel string) bool {
+		s, ok := e.(*ast.SelectorExpr)
+		if !ok || s.Sel.Name != sel {
+			return false
+		}
+		id, ok := s.X.(*ast.Ident)
+		return ok && d.file.imports[id.Name] == pkg
+	}
+	root := func(e ast.Expr) *ast.Ident {
+		for {
+			switch x := e.(type) {
+			case *ast.Ident:
+				return x
+			case *ast.SelectorExpr:
+				e = x.X
+			case *ast.IndexExpr:
+				e = x.X
+			case *ast.StarExpr:
+				e = x.X
+			case *ast.ParenExpr:
+				e = x.X
+			default:
+				return nil
+			}
+		}
+	}
+	binds, snapshot := 0, false
+	ast.Inspect(d.node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			for i, e := range x.Lhs {
+				r := root(e)
+				if r == nil || r.Name != name {
+					continue
+				}
+				if x.Tok != token.DEFINE || r != e {
+					g.errorf("%s: %s assigns to %s, which sql.Open reads", g.fset.Position(x.Pos()), d.name, name)
+					continue
+				}
+				binds++
+				if i != 0 || len(x.Rhs) != 1 {
+					continue
+				}
+				c, ok := x.Rhs[0].(*ast.CallExpr)
+				if !ok || !isPkg(c.Fun, goLLM+"internal/sqlitedsn", "ResolveTarget") || len(c.Args) != 2 {
+					continue
+				}
+				opts, ok := c.Args[1].(*ast.CompositeLit)
+				if !ok || !isPkg(opts.Type, goLLM+"internal/sqlitedsn", "Options") {
+					continue
+				}
+				for _, el := range opts.Elts {
+					if kv, ok := el.(*ast.KeyValueExpr); ok {
+						if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Policy" && isPkg(kv.Value, goLLM+"internal/sqlitedsn", "Snapshot") {
+							snapshot = true
+						}
+					}
+				}
+			}
+		case *ast.IncDecStmt:
+			if r := root(x.X); r != nil && r.Name == name {
+				g.errorf("%s: %s assigns to %s, which sql.Open reads", g.fset.Position(x.Pos()), d.name, name)
+			}
+		case *ast.UnaryExpr:
+			if r := root(x.X); x.Op == token.AND && r != nil && r.Name == name {
+				g.errorf("%s: %s takes the address of %s, which sql.Open reads", g.fset.Position(x.Pos()), d.name, name)
+			}
+		case *ast.ValueSpec:
+			for _, id := range x.Names {
+				if id.Name == name {
+					binds++
+				}
+			}
+		case *ast.RangeStmt:
+			for _, e := range []ast.Expr{x.Key, x.Value} {
+				if id, ok := e.(*ast.Ident); ok && id.Name == name {
+					binds++
+				}
+			}
+		case *ast.Field:
+			for _, id := range x.Names {
+				if id.Name == name {
+					binds++
+				}
+			}
+		}
+		return true
+	})
+	if binds != 1 {
+		g.errorf("%s: %s binds %s %d times; %s", at, d.name, name, binds, want)
+		return
+	}
+	if !snapshot {
+		g.errorf("%s: %s %s", at, d.name, want)
+	}
 }
 
 func (g *opsGuard) checkLoopbackListen(d opsDecl, call *ast.CallExpr) {
@@ -569,16 +830,17 @@ func (g *opsGuard) checkLoopbackListen(d opsDecl, call *ast.CallExpr) {
 	}
 }
 
-func (g *opsGuard) enqueue(d opsDecl) {
-	if !g.reached[d.node] {
-		g.reached[d.node] = true
+func (g *opsGuard) enqueue(d opsDecl, sc astScope) {
+	d.scope = sc
+	if k := (reachKey{d.node, sc}); !g.reached[k] {
+		g.reached[k] = true
 		g.queue = append(g.queue, d)
 	}
 }
 
 func (g *opsGuard) ref(d opsDecl, pkg, name string, pos token.Pos) {
 	if !d.file.ops {
-		if why := g.importRefusal(pkg, d.file.rel); why != "" {
+		if why := g.importRefusal(pkg, d.scope); why != "" {
 			g.errorf("%s: %s, reached from ops code, uses %s.%s (%s)", g.fset.Position(pos), d.name, pkg, name, why)
 		}
 	}
@@ -591,13 +853,13 @@ func (g *opsGuard) ref(d opsDecl, pkg, name string, pos token.Pos) {
 }
 
 func (g *opsGuard) closed(d opsDecl, pkg, name string, pos token.Pos) {
-	if scMap, hasScope := scopedClosedNames[d.file.scope]; hasScope {
+	if scMap, hasScope := scopedClosedNames[d.scope]; hasScope {
 		if allowed, closed := scMap[pkg]; closed {
 			if !slices.Contains(allowed, name) {
-				g.errorf("%s: %s uses %s.%s, not in scopedClosedNames[%q][%q]", g.fset.Position(pos), d.name, pkg, name, d.file.scope, pkg)
+				g.errorf("%s: %s uses %s.%s, not in scopedClosedNames[%q][%q]", g.fset.Position(pos), d.name, pkg, name, d.scope, pkg)
 				return
 			}
-			g.used[string(d.file.scope)+":closed:"+pkg+"."+name] = true
+			g.used[string(d.scope)+":closed:"+pkg+"."+name] = true
 			return
 		}
 	}
@@ -612,7 +874,8 @@ func (g *opsGuard) closed(d opsDecl, pkg, name string, pos token.Pos) {
 	g.used["ops:closed:"+pkg+"."+name] = true
 }
 
-func (g *opsGuard) finish() {
+// finishSites compares every guarded reference found with opsPermittedRefs.
+func (g *opsGuard) finishSites() {
 	keys := slices.Collect(maps.Keys(g.sites))
 	for k := range opsPermittedRefs {
 		if _, ok := g.sites[k]; !ok {
@@ -636,13 +899,21 @@ func (g *opsGuard) finish() {
 		if len(where) > 0 {
 			only = "only in " + strings.Join(where, ", ")
 		}
-		g.t.Errorf("guarded reference %s: found %d, permitted %d by opsPermittedRefs, at %v (%s is permitted %s)",
+		g.errorf("guarded reference %s: found %d, permitted %d by opsPermittedRefs, at %v (%s is permitted %s)",
 			key, len(g.sites[key]), opsPermittedRefs[key], g.sites[key], ref, only)
+	}
+}
+
+// finishUnused fails every allowance the scan never needed, and every module
+// import that is neither scanned nor closed to named uses.
+func (g *opsGuard) finishUnused() {
+	for _, msg := range unclosedModuleImports(scopedModuleImports, scopedClosedNames, opsClosedNames, opsScanGlobs) {
+		g.errorf("%s", msg)
 	}
 	for _, pkg := range slices.Sorted(maps.Keys(opsClosedNames)) {
 		for _, name := range opsClosedNames[pkg] {
 			if !g.used["ops:closed:"+pkg+"."+name] {
-				g.t.Errorf("opsClosedNames[%q] permits %s, which scanned code no longer uses: remove it", pkg, name)
+				g.errorf("opsClosedNames[%q] permits %s, which scanned code no longer uses: remove it", pkg, name)
 			}
 		}
 	}
@@ -650,29 +921,65 @@ func (g *opsGuard) finish() {
 		for _, pkg := range slices.Sorted(maps.Keys(scopedClosedNames[sc])) {
 			for _, name := range scopedClosedNames[sc][pkg] {
 				if !g.used[string(sc)+":closed:"+pkg+"."+name] {
-					g.t.Errorf("scopedClosedNames[%q][%q] permits %s, which %s no longer uses: remove it", sc, pkg, name, sc)
+					g.errorf("scopedClosedNames[%q][%q] permits %s, which %s no longer uses: remove it", sc, pkg, name, sc)
 				}
 			}
 		}
 	}
 	for _, p := range commonStdImports {
 		if !g.used["common:"+p] {
-			g.t.Errorf("commonStdImports permits %s, which scanned code no longer uses: remove it", p)
+			g.errorf("commonStdImports permits %s, which scanned code no longer uses: remove it", p)
 		}
 	}
 	for _, sc := range slices.Sorted(maps.Keys(scopedStdImports)) {
 		for _, p := range scopedStdImports[sc] {
 			if !g.used[string(sc)+":std:"+p] {
-				g.t.Errorf("scopedStdImports[%q] permits %s, which %s no longer uses: remove it", sc, p, sc)
+				g.errorf("scopedStdImports[%q] permits %s, which %s no longer uses: remove it", sc, p, sc)
 			}
 		}
 	}
 	for _, sc := range slices.Sorted(maps.Keys(scopedModuleImports)) {
 		for _, p := range scopedModuleImports[sc] {
 			if !g.used[string(sc)+":mod:"+p] {
-				g.t.Errorf("scopedModuleImports[%q] permits %s, which %s no longer uses: remove it", sc, p, sc)
+				g.errorf("scopedModuleImports[%q] permits %s, which %s no longer uses: remove it", sc, p, sc)
 			}
 		}
+	}
+}
+
+// unclosedModuleImports names each non-stdlib import a scope permits that the
+// guard neither scans (an internal package in globs) nor closes to named uses
+// (scopedClosed for that scope, or opsClosed): through such a package any
+// exported write path would pass unseen.
+func unclosedModuleImports(mods map[astScope][]string, scopedClosed map[astScope]map[string][]string, opsClosed map[string][]string, globs []string) []string {
+	scanned := map[string]bool{}
+	for _, gl := range globs {
+		if rest, ok := strings.CutPrefix(gl, "../../"); ok {
+			scanned[goLLM+strings.TrimSuffix(rest, "/*.go")] = true
+		}
+	}
+	var out []string
+	for _, sc := range slices.Sorted(maps.Keys(mods)) {
+		for _, p := range mods[sc] {
+			_, closed := scopedClosed[sc][p]
+			_, opsWide := opsClosed[p]
+			if !scanned[p] && !closed && !opsWide {
+				out = append(out, fmt.Sprintf("scopedModuleImports[%q] permits %s, which is neither scanned (opsScanGlobs) nor closed to named uses (scopedClosedNames[%q])", sc, p, sc))
+			}
+		}
+	}
+	return out
+}
+
+// TestOpsASTGuardRequiresClosedUnscannedImports pins the rule finishUnused
+// applies to the real tables.
+func TestOpsASTGuardRequiresClosedUnscannedImports(t *testing.T) {
+	mods := map[astScope][]string{scopeRunview: {goLLM + "internal/agenttrace", goLLM + "internal/datadir", goLLM + "signing", goLLM + "provider"}}
+	closed := map[astScope]map[string][]string{scopeRunview: {goLLM + "signing": {"Verifier"}}}
+	ops := map[string][]string{goLLM + "provider": {"Destination"}}
+	got := unclosedModuleImports(mods, closed, ops, []string{"../../internal/datadir/*.go"})
+	if len(got) != 1 || !strings.Contains(got[0], goLLM+"internal/agenttrace") {
+		t.Fatalf("unclosedModuleImports = %q, want only internal/agenttrace (datadir is scanned, signing and provider are closed)", got)
 	}
 }
 
@@ -721,27 +1028,16 @@ func boundNames(n ast.Node) []string {
 	return nil
 }
 
-func bindFields(locals map[string]bool, l *ast.FieldList) {
-	if l == nil {
-		return
-	}
-	for _, f := range l.List {
-		for _, id := range f.Names {
-			locals[id.Name] = true
-		}
-	}
-}
-
 // TestOpsASTGuardRejectsWorkbenchViolations exercises negative AST cases to
 // prove every Stage 1 read-only, loopback-only, SQLite snapshot, signing,
 // consult, profiles, and per-package scoped-import guard catches mutants.
 func TestOpsASTGuardRejectsWorkbenchViolations(t *testing.T) {
 	cases := []struct {
-		name      string
-		rel       string
-		src       string
-		wantSub   string
-		wantSites bool
+		name    string
+		rel     string
+		src     string
+		helpers []guardSrc
+		wantSub string
 	}{
 		{
 			name:    "receiver SaveReplace rejected",
@@ -816,10 +1112,10 @@ func TestOpsASTGuardRejectsWorkbenchViolations(t *testing.T) {
 			wantSub: `not in scopedStdImports["configproj"]`,
 		},
 		{
-			name:      "unpermitted sql.Open site flagged in runview",
-			rel:       "internal/runview/other.go",
-			src:       `package runview; import "database/sql"; func f() { _, _ = sql.Open("sqlite", ":memory:") }`,
-			wantSites: true,
+			name:    "unpermitted sql.Open site flagged in runview",
+			rel:     "internal/runview/other.go",
+			src:     `package runview; import "database/sql"; func f() { _, _ = sql.Open("sqlite", ":memory:") }`,
+			wantSub: "internal/runview/other.go f database/sql.Open: found 1, permitted 0",
 		},
 		{
 			name:    "receiver ListenAndServe rejected",
@@ -852,10 +1148,10 @@ func TestOpsASTGuardRejectsWorkbenchViolations(t *testing.T) {
 			wantSub: `references net.Listen outside a direct literal call`,
 		},
 		{
-			name:      "http.ServeFile flagged as guarded site",
-			rel:       "internal/workbenchhttp/bad.go",
-			src:       `package workbenchhttp; import "net/http"; func f(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, "/etc/passwd") }`,
-			wantSites: true,
+			name:    "http.ServeFile flagged as guarded site",
+			rel:     "internal/workbenchhttp/bad.go",
+			src:     `package workbenchhttp; import "net/http"; func f(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, "/etc/passwd") }`,
+			wantSub: "internal/workbenchhttp/bad.go f net/http.ServeFile: found 1, permitted 0",
 		},
 		{
 			name:    "syscall import in internal/workbenchhttp rejected",
@@ -894,48 +1190,157 @@ func TestOpsASTGuardRejectsWorkbenchViolations(t *testing.T) {
 			wantSub: "in opsForbiddenImports",
 		},
 		{
-			name:      "package-level http.Serve flagged as guarded site",
-			rel:       "internal/workbenchhttp/bad.go",
-			src:       `package workbenchhttp; import "net/http"; func f() { _ = http.Serve(nil, nil) }`,
-			wantSites: true,
+			name:    "package-level http.Serve flagged as guarded site",
+			rel:     "internal/workbenchhttp/bad.go",
+			src:     `package workbenchhttp; import "net/http"; func f() { _ = http.Serve(nil, nil) }`,
+			wantSub: "internal/workbenchhttp/bad.go f net/http.Serve: found 1, permitted 0",
 		},
 		{
-			name:      "unpermitted method Serve flagged as guarded site",
-			rel:       "internal/workbenchhttp/other.go",
-			src:       `package workbenchhttp; func f(s any) { _ = s.Serve(nil) }`,
-			wantSites: true,
+			name:    "unpermitted method Serve flagged as guarded site",
+			rel:     "internal/workbenchhttp/other.go",
+			src:     `package workbenchhttp; func f(s any) { _ = s.Serve(nil) }`,
+			wantSub: "internal/workbenchhttp/other.go f method.Serve: found 1, permitted 0",
+		},
+
+		// The one permitted sql.Open must open a Snapshot target, unchanged.
+		{
+			name: "sql.Open of a target resolved without Snapshot rejected",
+			rel:  "internal/runview/receipts.go",
+			src: `package runview; import ("database/sql"; "github.com/kstruzzieri/go-llm/internal/sqlitedsn"); type Reader struct{}
+func (r *Reader) scanReceiptLedger(p string) { target, _ := sqlitedsn.ResolveTarget(p, sqlitedsn.Options{Form: sqlitedsn.Literal}); _, _ = sql.Open("sqlite", target.DSN) }`,
+			wantSub: "Policy: sqlitedsn.Snapshot",
+		},
+		{
+			name: "sql.Open of a rewritten target DSN rejected",
+			rel:  "internal/runview/receipts.go",
+			src: `package runview; import ("database/sql"; "github.com/kstruzzieri/go-llm/internal/sqlitedsn"); type Reader struct{}
+func (r *Reader) scanReceiptLedger(p string) { target, _ := sqlitedsn.ResolveTarget(p, sqlitedsn.Options{Form: sqlitedsn.Literal, Policy: sqlitedsn.Snapshot}); target.DSN = "file:x?mode=rwc"; _, _ = sql.Open("sqlite", target.DSN) }`,
+			wantSub: "assigns to target",
+		},
+		{
+			name: "sql.Open of a DSN not taken from the target rejected",
+			rel:  "internal/runview/receipts.go",
+			src: `package runview; import "database/sql"; type Reader struct{}
+func (r *Reader) scanReceiptLedger(dsn string) { _, _ = sql.Open("sqlite", dsn) }`,
+			wantSub: "must open <target>.DSN",
+		},
+		{
+			name: "sql.Open of a rebound target rejected",
+			rel:  "internal/runview/receipts.go",
+			src: `package runview; import ("database/sql"; "github.com/kstruzzieri/go-llm/internal/sqlitedsn"); type Reader struct{}
+func (r *Reader) scanReceiptLedger(p string) { target, _ := sqlitedsn.ResolveTarget(p, sqlitedsn.Options{Form: sqlitedsn.Literal, Policy: sqlitedsn.Snapshot}); _ = target; { target := struct{ DSN string }{"file:x?mode=rwc"}; _, _ = sql.Open("sqlite", target.DSN) } }`,
+			wantSub: "binds target 2 times",
+		},
+		{
+			name: "address of the opened target rejected",
+			rel:  "internal/runview/receipts.go",
+			src: `package runview; import ("database/sql"; "github.com/kstruzzieri/go-llm/internal/sqlitedsn"); type Reader struct{}
+func (r *Reader) scanReceiptLedger(p string, mutate func(any)) { target, _ := sqlitedsn.ResolveTarget(p, sqlitedsn.Options{Form: sqlitedsn.Literal, Policy: sqlitedsn.Snapshot}); mutate(&target); _, _ = sql.Open("sqlite", target.DSN) }`,
+			wantSub: "takes the address of target",
+		},
+		{
+			name:    "sql.Open as a function value rejected",
+			rel:     "internal/runview/receipts.go",
+			src:     `package runview; import "database/sql"; type Reader struct{}; func (r *Reader) scanReceiptLedger() { open := sql.Open; _, _ = open("sqlite", "file:x?mode=rwc") }`,
+			wantSub: "references database/sql.Open outside a direct call",
+		},
+
+		// Write paths through allowed packages.
+		{
+			name:    "Sign on a loaded signer rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; import "github.com/kstruzzieri/go-llm/signing"; func f() { s, _ := signing.LoadEd25519("k"); _, _ = s.Sign(nil, "golem.mutation-receipt/v1", nil) }`,
+			wantSub: "forbidden reference Sign",
+		},
+		{
+			name:    "SQLite driver opened directly rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; import "modernc.org/sqlite"; func f() { _, _ = (&sqlite.Driver{}).Open("file:x?mode=rwc") }`,
+			wantSub: "forbidden reference Driver",
+		},
+		{
+			name:    "driver reopened from a database handle rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; import "database/sql"; func f(db *sql.DB) { _, _ = db.Driver().Open("file:x?mode=rwc") }`,
+			wantSub: "forbidden reference Driver",
+		},
+		{
+			name:    "agenttrace writer rejected in runview",
+			rel:     "internal/runview/bad.go",
+			src:     `package runview; import "github.com/kstruzzieri/go-llm/internal/agenttrace"; func f() { _ = agenttrace.WriteTrace }`,
+			wantSub: `not in scopedClosedNames["runview"]["github.com/kstruzzieri/go-llm/internal/agenttrace"]`,
+		},
+		{
+			name:    "os.MkdirTemp rejected in terminal ops",
+			rel:     "cmd/golem/ops_extra.go",
+			src:     `package main; import "os"; func f() { _, _ = os.MkdirTemp("", "x") }`,
+			wantSub: "forbidden reference MkdirTemp",
+		},
+		{
+			name:    "syscall.Mkfifo rejected in cmd/golem/workbench.go",
+			rel:     "cmd/golem/workbench.go",
+			src:     `package main; import "syscall"; func f() { _ = syscall.Mkfifo("x", 0) }`,
+			wantSub: `not in scopedClosedNames["workbench_main"]["syscall"]`,
+		},
+
+		// Helpers are scanned under the scope of the code that reaches them.
+		{
+			name:    "helper reached from workbench.go checked as workbench_main",
+			rel:     "cmd/golem/workbench.go",
+			src:     `package main; func f() { zzHelper() }`,
+			helpers: []guardSrc{{"cmd/golem/zz_helper.go", `package main; import "os"; func zzHelper() { _ = os.Setenv("A", "b") }`}},
+			wantSub: `zzHelper uses os.Setenv, not in scopedClosedNames["workbench_main"]["os"]`,
+		},
+		{
+			name:    "local in a closed block does not hide a later helper call",
+			rel:     "cmd/golem/workbench.go",
+			src:     `package main; func f() { { zzEvil := 0; _ = zzEvil }; zzEvil() }`,
+			helpers: []guardSrc{{"cmd/golem/zz_evil.go", `package main; import "os"; func zzEvil() { _ = os.WriteFile("x", nil, 0o600) }`}},
+			wantSub: "forbidden reference WriteFile",
+		},
+		{
+			name:    "self-named local does not hide the helper it copies",
+			rel:     "cmd/golem/workbench.go",
+			src:     `package main; func f() { zzEvil := zzEvil; zzEvil() }`,
+			helpers: []guardSrc{{"cmd/golem/zz_evil.go", `package main; import "os"; func zzEvil() { _ = os.WriteFile("x", nil, 0o600) }`}},
+			wantSub: "forbidden reference WriteFile",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var errs []string
-			g := &opsGuard{
-				t: t, fset: token.NewFileSet(),
-				report:  func(s string) { errs = append(errs, s) },
-				sites:   map[string][]string{},
-				used:    map[string]bool{},
-				golem:   map[string][]opsDecl{},
-				methods: map[string][]opsDecl{},
-				reached: map[ast.Node]bool{},
-			}
-			f, of := g.parseSource(tc.rel, tc.src, strings.HasPrefix(tc.rel, "cmd/golem/"), true)
-			g.checkImports(f, of.rel)
-			for _, d := range f.Decls {
-				eachDecl(d, func(name string, n ast.Node) {
-					g.scan(opsDecl{of, name, n})
-				})
-			}
-			if tc.wantSites {
-				if len(g.sites) == 0 {
-					t.Fatalf("expected guarded site to be recorded, got none (errs=%v)", errs)
-				}
-				return
-			}
+			errs := runOpsGuardOn(t, []guardSrc{{tc.rel, tc.src}}, tc.helpers)
 			joined := strings.Join(errs, "\n")
 			if !strings.Contains(joined, tc.wantSub) {
 				t.Fatalf("errors = %q, want substring %q", joined, tc.wantSub)
 			}
 		})
 	}
+}
+
+type guardSrc struct{ rel, src string }
+
+// runOpsGuardOn scans scanned as ops/workbench code and helpers as the rest of
+// package main, follows helper references like the repository scan does, and
+// returns every report, guarded-site counts included.
+func runOpsGuardOn(t *testing.T, scanned, helpers []guardSrc) []string {
+	t.Helper()
+	var errs []string
+	g := newOpsGuard(t)
+	g.report = func(s string) { errs = append(errs, s) }
+	var decls []opsDecl
+	for _, s := range scanned {
+		f, of := g.parseSource(s.rel, s.src, strings.HasPrefix(s.rel, "cmd/golem/"), true)
+		g.checkImports(f, of.scope)
+		for _, d := range f.Decls {
+			eachDecl(d, func(name string, n ast.Node) { decls = append(decls, opsDecl{of, name, n, of.scope}) })
+		}
+	}
+	for _, s := range helpers {
+		f, of := g.parseSource(s.rel, s.src, true, false)
+		g.addGolemDecls(f, of, nil)
+	}
+	g.scanAll(decls)
+	g.finishSites()
+	return errs
 }
