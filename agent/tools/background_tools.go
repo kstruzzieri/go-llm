@@ -244,7 +244,7 @@ func (t *StartCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.Too
 	if t.scratchRT != nil {
 		p.scratch = t.scratchRT.approval
 	}
-	t.store(ContentHash(raw), p)
+	t.store(ctx, ContentHash(raw), p)
 	if t.scratchRT != nil {
 		// Outer budget: setup + admission/publication + capture allowance +
 		// grace (D6). A successful publication returns long before capture,
@@ -269,7 +269,7 @@ func (t *StartCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.Too
 // The manager owns the spec's screen from the call on; only a path that
 // returns before calling it releases the screen here.
 func (t *StartCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolResult, error) {
-	pp, ok := t.consume(ContentHash(raw))
+	pp, ok := t.consume(ctx, ContentHash(raw))
 	if !ok {
 		return errResult("start preview missing; retry"), nil
 	}
