@@ -1813,9 +1813,14 @@ the run's `run.failed` event; the CLI adds `empty_answer`,
 provider's final reply to the run's model request, after any fallback, is an
 HTTP 4xx other than 401, 403 and 429, the code is `provider_rejected`: the
 provider refused the request (for example a model it does not serve, or a
-prompt larger than its context). 429 stays `provider_unavailable`, 401 and 403
-stay `internal`, and an earlier code such as `policy_blocked` still wins. The
-record has no separate HTTP status field; the status text is in `message`.
+prompt larger than its context). When the provider rejects credentials with
+HTTP 401 or 403, the code is `provider_auth`: the `run.failed` event carries
+the configured provider name in its `provider` field (never server-supplied
+response text, status text, headers, or key material), while the frozen
+`golem.result.v1` record keeps its two-field `error` (`code` and `message`)
+unchanged. 429 stays `provider_unavailable`, and an earlier code such as
+`policy_blocked` still wins. The record has no separate HTTP status field;
+for `provider_rejected`, the status text is in `message`.
 When a turn's final reply holds reasoning but no answer and a step is left, Golem
 spends one tool-free follow-up step asking the model for its answer alone, in
 `-p` runs and REPL turns alike; the `-trace` record's `result` shows it as a
