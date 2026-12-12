@@ -1833,6 +1833,15 @@ spends one tool-free follow-up step asking the model for its answer alone, in
 follow-up produced no answer or could not run (no step left, or it did not fit
 the context window). If the follow-up cannot run, the original reply's
 `truncated` reason is preserved. If it runs, its own finish reason applies.
+When a turn reaches `-max-steps` without producing a final answer, `-p` runs
+automatically spend one bounded tool-free wrap-up call summarizing what was
+completed, verified, and what remains; `stopReason` stays `step_cap_reached`
+(and the `-trace` record logs a `step_cap_soft_land` event and
+`soft_land_on_step_cap: true` on the request). In the interactive REPL, Golem
+first prompts `Reached step limit (N/N). Continue for +10 steps, or summarize now? [C]ontinue / [s]ummarize / [q]uit`:
+`C` (or Enter) extends the turn by `+10` steps with tool history intact, `s`
+runs the same tool-free wrap-up summary, and `q` (or EOF) stops immediately
+without an extra model call.
 The result record
 has **no size cap** — a large answer is one large line, so do not read the
 stream with a fixed 64 KiB line buffer. To tell the two shapes apart: a protocol

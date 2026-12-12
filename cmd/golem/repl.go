@@ -762,6 +762,8 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		// Mirrors golem.Runtime.Run's turn request; TestFinalAnswerRecoveryWire_TraceAndTelemetry
 		// pins both (two requests sent, and the trace says true) (#767).
 		RecoverThinkingOnlyAnswer: true,
+		// Mirrors the turn request below (#947).
+		SoftLandOnStepCap: true,
 	}
 	// A session's id is its provider session id (#533). Without one (-p,
 	// -no-session) the turn gets a fresh random id that only keys provider
@@ -772,6 +774,21 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		threadID = sess.session.id
 	} else {
 		sessionID = rand.Text()
+	}
+	// #947: interactive REPL turns prompt before summarizing so the user can
+	// continue seamlessly (+10 steps) without paying for an unnecessary wrap-up
+	// call. One-shot (-p) passes a nil lineSource and soft-lands automatically.
+	var onStepCap func(context.Context, agent.StepCapEvent) (agent.StepCapDecision, error)
+	if src != nil {
+		onStepCap = func(pctx context.Context, ev agent.StepCapEvent) (agent.StepCapDecision, error) {
+			return promptStepCap(pctx, src, renderOut, rend.breakLine, ev, func(extra int) {
+				rend.maxSteps = ev.MaxSteps + extra
+			}, func() {
+				if rend.maxSteps == 0 {
+					rend.maxSteps = ev.MaxSteps
+				}
+			})
+		}
 	}
 	// The capture is composed FIRST, ahead of the renderer/sink/feedback/
 	// grounding fanout above: that fanout stops at the first observer error,
@@ -789,7 +806,9 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		Observer:  observer,
 		Advisory:  sess.advisory, // staged by /consult; consumed by this turn only (#382)
 		// The Run rotates the snapshot key if its text exposes it (#430).
-		SystemKeys: sess.sysInputs.systemKeys(),
+		SystemKeys:        sess.sysInputs.systemKeys(),
+		SoftLandOnStepCap: true,
+		OnStepCap:         onStepCap,
 	}, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
 	// interrupt or provider error must stay undoable. The error is joined
@@ -946,6 +965,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 			Budget:                    req.Budget,
 			ToolSchemaHash:            toolSchemaHash(sess.tools),
 			RecoverThinkingOnlyAnswer: req.RecoverThinkingOnlyAnswer,
+			SoftLandOnStepCap:         req.SoftLandOnStepCap,
 			ModelHint:                 lastRoutedModel(res),
 		}
 		startedStr := startedAt.UTC().Format(time.RFC3339Nano)
@@ -974,6 +994,54 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	}
 	rend.finalFooter(res, runDuration)
 	return res, nil
+}
+
+// stepCapContinueSteps is the per-continuation step increment offered by the
+// interactive REPL prompt when a turn reaches its step cap (#947).
+const stepCapContinueSteps = 10
+
+// promptStepCap asks the user in an interactive REPL how to handle a turn that
+// reached its step limit (#947): continue for +10 steps (default on Enter),
+// synthesize a tool-free wrap-up summary, or stop immediately without an extra
+// model call. EOF stops cleanly; Ctrl-C normalizes to context.Canceled; a
+// prompt write failure wraps errConsentNotShown so runREPL ends cleanly.
+func promptStepCap(ctx context.Context, src lineSource, out io.Writer, beforeWrite func() error, ev agent.StepCapEvent, onContinue func(extra int), onSummarize func()) (agent.StepCapDecision, error) {
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return agent.StepCapDecision{}, questionNotShown(err)
+		}
+	}
+	prompt := fmt.Sprintf("Reached step limit (%d/%d). Continue for +%d steps, or summarize now? [C]ontinue / [s]ummarize / [q]uit ",
+		ev.StepsUsed, ev.MaxSteps, stepCapContinueSteps)
+	line, ok, err := src.ReadAnswer(ctx, prompt)
+	if errors.Is(err, errInterrupted) {
+		_, _ = fmt.Fprintln(out)
+		return agent.StepCapDecision{}, context.Canceled
+	}
+	if err != nil {
+		_, _ = fmt.Fprintln(out)
+		return agent.StepCapDecision{}, err
+	}
+	if !ok {
+		_, _ = fmt.Fprintln(out)
+		return agent.StepCapDecision{Action: agent.StepCapStop}, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "", "c", "continue":
+		if onContinue != nil {
+			onContinue(stepCapContinueSteps)
+		}
+		return agent.StepCapDecision{Action: agent.StepCapContinue, ExtraSteps: stepCapContinueSteps}, nil
+	case "s", "summarize":
+		if onSummarize != nil {
+			onSummarize()
+		}
+		return agent.StepCapDecision{Action: agent.StepCapSummarize}, nil
+	case "q", "quit":
+		return agent.StepCapDecision{Action: agent.StepCapStop}, nil
+	default:
+		return agent.StepCapDecision{Action: agent.StepCapStop}, nil
+	}
 }
 
 // sessionSaveRefused reports a session-persistence failure that refused the

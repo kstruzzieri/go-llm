@@ -103,8 +103,12 @@ func (r *renderer) OnStep(_ context.Context, e agent.StepEvent) error {
 	if e.RouteOutcome != nil {
 		model = e.RouteOutcome.ActualModel.String()
 	}
-	line := fmt.Sprintf("%s · %.1fs · ctx %.0f%% · step %d/%d",
-		model, lat, e.Pressure.UsedPct*100, e.Index+1, r.maxSteps)
+	stepLabel := fmt.Sprintf("step %d/%d", e.Index+1, r.maxSteps)
+	if r.maxSteps > 0 && e.Index >= r.maxSteps {
+		stepLabel = "wrap-up"
+	}
+	line := fmt.Sprintf("%s · %.1fs · ctx %.0f%% · %s",
+		model, lat, e.Pressure.UsedPct*100, stepLabel)
 	return r.writeDim(line)
 }
 

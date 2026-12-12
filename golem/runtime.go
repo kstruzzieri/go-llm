@@ -262,6 +262,14 @@ type Turn struct {
 	// holds them after any rotation; a host that recomposes System should
 	// carry those forward.
 	SystemKeys []string
+	// SoftLandOnStepCap enables one bounded tool-free wrap-up synthesis call if
+	// the turn reaches MaxSteps without emitting a final answer (#947). Off by
+	// default so existing embedded callers keep exact step-cap behavior.
+	SoftLandOnStepCap bool
+	// OnStepCap, when non-nil, is invoked when the turn reaches its step cap
+	// without emitting a final answer (#947). It can extend the turn (+N
+	// steps), request a tool-free wrap-up summary, or stop immediately.
+	OnStepCap func(context.Context, agent.StepCapEvent) (agent.StepCapDecision, error)
 }
 
 // CompactionReport estimates the persisted history a later turn replays (user
@@ -651,6 +659,10 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 		StrictExempt:   strictExemptNames(snap.tools),
 		// #767: AgentFlow and dispatch children build their own requests and stay off.
 		RecoverThinkingOnlyAnswer: true,
+		// #947: opt-in per turn so embedded callers keep exact step-cap behavior
+		// while the CLI enables soft landing and interactive continuation.
+		SoftLandOnStepCap: turn.SoftLandOnStepCap,
+		OnStepCap:         turn.OnStepCap,
 	}
 	if thread != nil {
 		request.History = thread.history()

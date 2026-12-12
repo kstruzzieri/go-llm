@@ -1901,6 +1901,93 @@ func TestUnansweredRunDoesNotPersistPartialTurn(t *testing.T) {
 	}
 }
 
+func TestStepCapSoftLandPersistsSummaryAndReportsStepCapReached(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", root)
+	store := &mapSessionStore{}
+	runtime, err := golem.New(context.Background(), golem.Options{
+		Root:         root,
+		MaxSteps:     1,
+		Profile:      golem.ProfileTrusted,
+		Tools:        []agent.Tool{previewTool{}},
+		SessionStore: store,
+		Orchestrator: agent.New(&toolCaller{}, agent.ContextManager{}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var events []golem.Event
+	result, err := runtime.Run(context.Background(), golem.Turn{
+		ThreadID:          "thread-softland",
+		RunID:             "run-softland",
+		Message:           "look it up",
+		SoftLandOnStepCap: true,
+	}, func(e golem.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Answer != "done" || result.StopReason != agent.StepCapReached {
+		t.Fatalf("result = %#v, want synthesized answer with StepCapReached", result)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if store.saves != 1 {
+		t.Fatalf("store saves = %d, want 1", store.saves)
+	}
+	if len(events) == 0 || events[len(events)-1].Type != "run.finished" {
+		t.Fatalf("events = %+v, want terminal run.finished", events)
+	}
+	var fin struct {
+		StopReason string `json:"stopReason"`
+	}
+	if err := json.Unmarshal(events[len(events)-1].Payload, &fin); err != nil {
+		t.Fatalf("unmarshal run.finished: %v", err)
+	}
+	if fin.StopReason != "step_cap_reached" {
+		t.Errorf("run.finished stopReason = %q, want step_cap_reached", fin.StopReason)
+	}
+}
+
+func TestStepCapOnStepCapContinueCompletesThroughRuntime(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", root)
+	runtime, err := golem.New(context.Background(), golem.Options{
+		Root:         root,
+		MaxSteps:     1,
+		Profile:      golem.ProfileTrusted,
+		Tools:        []agent.Tool{previewTool{}},
+		Orchestrator: agent.New(&toolCaller{}, agent.ContextManager{}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = runtime.Close() }()
+
+	var gotEvent agent.StepCapEvent
+	result, err := runtime.Run(context.Background(), golem.Turn{
+		RunID:             "run-continue",
+		Message:           "look it up",
+		SoftLandOnStepCap: true,
+		OnStepCap: func(_ context.Context, ev agent.StepCapEvent) (agent.StepCapDecision, error) {
+			gotEvent = ev
+			return agent.StepCapDecision{Action: agent.StepCapContinue, ExtraSteps: 2}, nil
+		},
+	}, func(golem.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if gotEvent != (agent.StepCapEvent{StepsUsed: 1, MaxSteps: 1}) {
+		t.Errorf("StepCapEvent = %+v, want {1 1}", gotEvent)
+	}
+	if result.StopReason != agent.Completed || result.Answer != "done" {
+		t.Errorf("result = %+v, want Completed with answer done", result)
+	}
+}
+
 func TestStatefulThreadCompressesHistoryIntoDurableSummary(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", root)
