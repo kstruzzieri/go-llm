@@ -242,8 +242,9 @@ type ChatResponse struct {
 	Done      bool       `json:"done"`
 	Partial   bool       `json:"partial,omitempty"`
 	// FinishReason is the server's reason the generation ended ("stop",
-	// "length", "tool_calls", ...), set only by the openai-compat provider
-	// and empty on a cancelled partial.
+	// "length", "tool_calls", "content_filter", ...), mapped from
+	// openai-compat finish_reason and Ollama done_reason. Empty when the
+	// provider reports nothing or on a cancelled partial.
 	FinishReason string        `json:"finish_reason,omitempty"`
 	Usage        Usage         `json:"usage,omitempty"`
 	Latency      LatencyInfo   `json:"latency,omitempty"`
@@ -271,11 +272,15 @@ type GenerateRequest struct {
 
 // GenerateResponse is the provider-agnostic response from text generation.
 type GenerateResponse struct {
-	Model        string                `json:"model"`
-	Provider     string                `json:"provider"`
-	Response     string                `json:"response"`
-	Done         bool                  `json:"done"`
-	Partial      bool                  `json:"partial,omitempty"`
+	Model    string `json:"model"`
+	Provider string `json:"provider"`
+	Response string `json:"response"`
+	Done     bool   `json:"done"`
+	Partial  bool   `json:"partial,omitempty"`
+	// FinishReason is the server's reason the generation ended ("stop",
+	// "length", ...), mapped from openai-compat finish_reason and Ollama
+	// done_reason. Empty when unreported or on a cancelled partial.
+	FinishReason string                `json:"finish_reason,omitempty"`
 	Usage        Usage                 `json:"usage,omitempty"`
 	Latency      LatencyInfo           `json:"latency,omitempty"`
 	Confidence   *CompletionConfidence `json:"confidence,omitempty"`

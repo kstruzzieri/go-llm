@@ -281,14 +281,14 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Derive finish_reason from usage: "length" when MaxTokens was set and the
-	// response exhausted the budget, else "stop". We do not emit "tool_calls"
-	// here — the completions endpoint is not tool-aware.
-	// TODO(#48): Ollama's done_reason isn't surfaced by provider — finish_reason
-	// may misreport "stop" when the upstream actually hit num_predict.
-	finish := "stop"
-	if req.MaxTokens != nil && *req.MaxTokens > 0 && resp.Usage.CompletionTokens >= *req.MaxTokens {
-		finish = "length"
+	// Forward the upstream finish_reason when reported; otherwise derive from
+	// usage ("length" when MaxTokens was set and exhausted, else "stop").
+	finish := resp.FinishReason
+	if finish == "" {
+		finish = "stop"
+		if req.MaxTokens != nil && *req.MaxTokens > 0 && resp.Usage.CompletionTokens >= *req.MaxTokens {
+			finish = "length"
+		}
 	}
 
 	id := completionResponseID(r.Context())
@@ -415,19 +415,17 @@ func (s *Server) serveCompletionsStream(w http.ResponseWriter, r *http.Request, 
 	var lastRouteReason string
 
 	streamErr := plan.ExecuteGenerateStream(r.Context(), func(chunk provider.GenerateResponse) error {
-		// Derive finish_reason on the Done chunk. Completions are not
-		// tool-aware, so the rule collapses to "length" vs "stop".
-		// TODO(#48): Ollama's done_reason isn't surfaced by provider —
-		// finish_reason may misreport "stop" when the upstream actually hit
-		// num_predict but arrived with CompletionTokens==0. Same caveat as
-		// the non-streaming branch; a future DoneReason plumbing will fix
-		// both sites.
+		// Forward upstream finish_reason on the Done chunk when reported;
+		// otherwise derive from usage ("length" vs "stop").
 		var finish *string
 		if chunk.Done {
 			sawDone = true
-			reason := "stop"
-			if rr.Options.NumPredict > 0 && chunk.Usage.CompletionTokens >= rr.Options.NumPredict {
-				reason = "length"
+			reason := chunk.FinishReason
+			if reason == "" {
+				reason = "stop"
+				if rr.Options.NumPredict > 0 && chunk.Usage.CompletionTokens >= rr.Options.NumPredict {
+					reason = "length"
+				}
 			}
 			finish = &reason
 			if chunk.Confidence != nil {

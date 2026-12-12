@@ -546,6 +546,38 @@ func TestCompletions_FinishReasonStop(t *testing.T) {
 	}
 }
 
+// TestCompletions_FinishReasonForwardedFromProvider verifies that an explicit
+// upstream GenerateResponse.FinishReason (e.g. "length" from llama.cpp or
+// Ollama done_reason) is forwarded even when max_tokens was not set and
+// CompletionTokens is zero.
+func TestCompletions_FinishReasonForwardedFromProvider(t *testing.T) {
+	srv, teardown := newCompletionFixtureWithResponse(t, func(req provider.GenerateRequest) *provider.GenerateResponse {
+		return &provider.GenerateResponse{
+			Model:        req.Model,
+			Provider:     "ollama",
+			Response:     "cut off",
+			Done:         true,
+			FinishReason: "length",
+		}
+	})
+	defer teardown()
+
+	rec := doCompletion(t, srv, map[string]any{
+		"model":  "ollama/qwen3:8b",
+		"prompt": "write a long essay",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var out CompletionResponse
+	if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Choices[0].FinishReason != "length" {
+		t.Errorf("finish_reason = %q, want length", out.Choices[0].FinishReason)
+	}
+}
+
 // TestCompletions_RequestIDFallback verifies that when the handler is invoked
 // through a path that bypasses requestIDMiddleware, the response ID gets a
 // generated random-hex suffix rather than the bare "cmpl_" string. The regex
@@ -785,6 +817,44 @@ func TestCompletions_Streaming_FinishReasonLength(t *testing.T) {
 	final := chunks[0]
 	if final.Choices[0].FinishReason == nil || *final.Choices[0].FinishReason != "length" {
 		t.Errorf("finish_reason = %v, want length", final.Choices[0].FinishReason)
+	}
+}
+
+// TestCompletions_Streaming_FinishReasonForwardedFromProvider verifies that an
+// explicit upstream FinishReason on the Done chunk is forwarded even without
+// max_tokens or CompletionTokens usage counts.
+func TestCompletions_Streaming_FinishReasonForwardedFromProvider(t *testing.T) {
+	srv, teardown := newStreamingCompletionServer(t, func(_ context.Context, req provider.GenerateRequest, fn func(provider.GenerateResponse) error) error {
+		if err := fn(provider.GenerateResponse{Model: req.Model, Response: "cut "}); err != nil {
+			return err
+		}
+		return fn(provider.GenerateResponse{
+			Model:        req.Model,
+			Response:     "off",
+			Done:         true,
+			FinishReason: "length",
+		})
+	})
+	defer teardown()
+
+	rec := doCompletion(t, srv, map[string]any{
+		"model":  "ollama/qwen3:8b",
+		"prompt": "write a long essay",
+		"stream": true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	chunks := decodeCompletionSSEChunks(t, rec.Body.String())
+	if len(chunks) != 2 {
+		t.Fatalf("got %d chunks, want 2", len(chunks))
+	}
+	if chunks[0].Choices[0].FinishReason != nil {
+		t.Errorf("interim chunk finish_reason = %v, want nil", *chunks[0].Choices[0].FinishReason)
+	}
+	final := chunks[1]
+	if final.Choices[0].FinishReason == nil || *final.Choices[0].FinishReason != "length" {
+		t.Errorf("final finish_reason = %v, want length", final.Choices[0].FinishReason)
 	}
 }
 
