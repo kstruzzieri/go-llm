@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -28,10 +27,7 @@ type PromoteArtifact struct {
 	// installPromotedCreate and tests inject post-install failures.
 	install func(string, scratchChange) (bool, error)
 
-	mu         sync.Mutex
-	argsHash   string
-	pending    promotePending
-	hasPending bool
+	plans pendingPlanCache[promotePending]
 }
 
 // promotePending is the immutable deep copy Plan caches and Invoke consumes:
@@ -104,7 +100,7 @@ func promoteOutcomeDigest(out scratchOutcome) string {
 
 // Plan validates the selection and caches an immutable pending promotion.
 // Any refusal happens here, before an approval prompt ever renders.
-func (t *PromoteArtifact) Plan(_ context.Context, raw json.RawMessage) (agent.ToolPlan, error) {
+func (t *PromoteArtifact) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolPlan, error) {
 	eff := t.Effect()
 	var args promoteArtifactArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
@@ -141,9 +137,7 @@ func (t *PromoteArtifact) Plan(_ context.Context, raw json.RawMessage) (agent.To
 		return agent.ToolPlan{Effect: eff}, fmt.Errorf("%q is not promotable: %s", args.Path, reason)
 	}
 	p := promotePending{id: args.ID, path: args.Path, change: *selected, digest: promoteOutcomeDigest(out)}
-	t.mu.Lock()
-	t.argsHash, t.pending, t.hasPending = ContentHash(raw), p, true
-	t.mu.Unlock()
+	t.plans.store(ctx, ContentHash(raw), p)
 	preview := fmt.Sprintf(
 		"promote scratch artifact:\n  id:     %s\n  path:   %q\n  size=%d mode=%04o hash=%s\n  parent: %q (identity pinned)\n%s",
 		p.id, p.path, p.change.size, p.change.mode.Perm(), shortHash(p.change.hash), p.change.parent.path, p.change.preview)
@@ -158,16 +152,9 @@ func shortHash(h string) string {
 }
 
 // consumePending returns and clears the cached plan only on an exact
-// raw-args hash match, so Invoke fails closed on any drift.
-func (t *PromoteArtifact) consumePending(argsHash string) (promotePending, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if !t.hasPending || t.argsHash != argsHash {
-		return promotePending{}, false
-	}
-	p := t.pending
-	t.hasPending, t.pending, t.argsHash = false, promotePending{}, ""
-	return p, true
+// call-scope and raw-args hash match, so Invoke fails closed on any drift.
+func (t *PromoteArtifact) consumePending(ctx context.Context, argsHash string) (promotePending, bool) {
+	return t.plans.consume(ctx, argsHash)
 }
 
 // Invoke consumes the approved pending promotion, atomically claims the
@@ -178,7 +165,7 @@ func (t *PromoteArtifact) consumePending(argsHash string) (promotePending, bool)
 // the path consumed/indeterminate — journal recovery or /undo is the only
 // repair path.
 func (t *PromoteArtifact) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolResult, error) {
-	p, ok := t.consumePending(ContentHash(raw))
+	p, ok := t.consumePending(ctx, ContentHash(raw))
 	if !ok {
 		return errResult("promote preview missing; retry"), nil
 	}

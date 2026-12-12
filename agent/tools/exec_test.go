@@ -412,7 +412,7 @@ func TestPlanValid(t *testing.T) {
 		t.Errorf("preview missing argv:\n%s", plan.Preview)
 	}
 	// pending plan is stashed under the raw-args hash
-	if _, ok := rc.consume(ContentHash(raw)); !ok {
+	if _, ok := rc.consume(context.Background(), ContentHash(raw)); !ok {
 		t.Error("expected stashed pending plan")
 	}
 	_ = root

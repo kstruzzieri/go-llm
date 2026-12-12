@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -227,33 +226,21 @@ type pendingPlan struct {
 	approvalKey  string // the key Plan returned; "" means a human approved it
 }
 
-// mutatingBase holds the single pending plan shared by a tool's Plan/Invoke pair.
-// Only the most recent successful Plan is retained; a denied call simply leaves it
-// to be overwritten by the next Plan.
+// mutatingBase holds the bounded per-call pending plans shared by a mutating
+// tool's Plan/Invoke pairs (#822).
 type mutatingBase struct {
-	mu       sync.Mutex
-	argsHash string
-	plan     pendingPlan
-	hasPlan  bool
+	plans pendingPlanCache[pendingPlan]
 }
 
-func (b *mutatingBase) store(argsHash string, p pendingPlan) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.argsHash, b.plan, b.hasPlan = argsHash, p, true
+func (b *mutatingBase) store(ctx context.Context, argsHash string, p pendingPlan) {
+	b.plans.store(ctx, argsHash, p)
 }
 
-// consume returns and clears the pending plan only if argsHash matches the stored
-// one. A mismatch (or no plan) returns ok=false so Invoke fails closed.
-func (b *mutatingBase) consume(argsHash string) (pendingPlan, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.hasPlan || b.argsHash != argsHash {
-		return pendingPlan{}, false
-	}
-	p := b.plan
-	b.hasPlan, b.plan, b.argsHash = false, pendingPlan{}, ""
-	return p, true
+// consume returns and clears the pending plan only if both the call scope and
+// argsHash match a live stored entry. Any mismatch returns ok=false so Invoke
+// fails closed.
+func (b *mutatingBase) consume(ctx context.Context, argsHash string) (pendingPlan, bool) {
+	return b.plans.consume(ctx, argsHash)
 }
 
 // record forwards to the journal when one is configured.
