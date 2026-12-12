@@ -6,13 +6,13 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/agent/internal/plancleanup"
 )
 
 const (
 	// defaultPlanCacheCap bounds how many pending plans one shared tool
 	// instance retains concurrently (#822). Generous enough for concurrent
-	// threads/runs sharing a tool while capping memory from denied or
-	// abandoned plans.
+	// threads/runs sharing a tool while bounding abandoned direct plans.
 	defaultPlanCacheCap = 64
 
 	// defaultPlanCacheTTL expires abandoned pending plans after a bounded
@@ -33,9 +33,8 @@ type planCacheEntry[T any] struct {
 
 // pendingPlanCache stores pending plans computed in Plan and consumed once in
 // Invoke, keyed by (agent.ToolCallScope(ctx), argsHash) with a bounded entry
-// count and TTL expiry (#822). Concurrent runs sharing a tool instance cannot
-// evict or consume each other's plans; any scope, argument, or expiry mismatch
-// fails closed.
+// count and TTL expiry (#822). A dispatch releases its entry even if Invoke
+// never consumes it. Scope, argument and expiry mismatches fail closed.
 type pendingPlanCache[T any] struct {
 	mu         sync.Mutex
 	entries    map[planCacheKey]planCacheEntry[T]
@@ -96,7 +95,16 @@ func (c *pendingPlanCache[T]) evictOldestLocked() {
 }
 
 func (c *pendingPlanCache[T]) store(ctx context.Context, argsHash string, p T) {
-	c.storeScoped(agent.ToolCallScope(ctx), argsHash, p)
+	scope := agent.ToolCallScope(ctx)
+	c.storeScoped(scope, argsHash, p)
+	if scope != "" {
+		// Delete only this call's entry. A successful consume already removed it.
+		plancleanup.Register(ctx, func() {
+			c.mu.Lock()
+			delete(c.entries, planCacheKey{scope: scope, argsHash: argsHash})
+			c.mu.Unlock()
+		})
+	}
 }
 
 func (c *pendingPlanCache[T]) storeScoped(scope, argsHash string, p T) {

@@ -3,8 +3,10 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/agent/agenttest"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -165,6 +168,9 @@ func (t invokeOnlyTool) Invoke(ctx context.Context, args json.RawMessage) (agent
 }
 
 func TestConcurrentRuns_SharedRunCommandDifferentArgs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix exec semantics")
+	}
 	root := t.TempDir()
 	ws := mustWorkspace(t, root)
 	pathDir := t.TempDir()
@@ -331,6 +337,54 @@ func (p *pauseApprover) Approve(ctx context.Context, _ provider.ToolCall, _ stri
 	}
 }
 
+// startPausedRun returns once the first run is waiting for approval.
+// The returned function releases it and verifies that it used its own plan.
+func startPausedRun(t *testing.T, tool agent.Tool, args json.RawMessage) func() {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	pa := &pauseApprover{entered: make(chan struct{}), release: make(chan struct{})}
+	mc := &singleCallModel{call: provider.ToolCall{
+		ID: "run-a", Type: "function",
+		Function: provider.ToolCallFunction{Name: tool.Spec().Name, Arguments: args},
+	}}
+	var res agent.Result
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		res, err = agent.New(mc, agent.ContextManager{}).Run(ctx, agent.Request{
+			Goal: "run A", Tools: []agent.Tool{tool}, Approver: pa,
+		}, nil)
+	}()
+
+	select {
+	case <-pa.entered:
+	case <-done:
+		var reason string
+		for _, msg := range res.Messages {
+			if msg.Role == "tool" {
+				reason = msg.Content
+			}
+		}
+		t.Fatalf("run A ended before approval: err=%v, result=%q", err, reason)
+	case <-ctx.Done():
+		t.Fatalf("waiting for run A approval: %v", ctx.Err())
+	}
+	return func() {
+		t.Helper()
+		close(pa.release)
+		select {
+		case <-done:
+			if err != nil || len(res.ToolCalls) != 1 || !res.ToolCalls[0].Invoked || res.ToolCalls[0].IsError {
+				t.Fatalf("run A failed: err=%v, calls=%+v", err, res.ToolCalls)
+			}
+		case <-ctx.Done():
+			t.Fatalf("waiting for run A to finish: %v", ctx.Err())
+		}
+	}
+}
+
 type approveAll struct{}
 
 func (approveAll) Approve(context.Context, provider.ToolCall, string) (bool, error) {
@@ -340,34 +394,19 @@ func (approveAll) Approve(context.Context, provider.ToolCall, string) (bool, err
 func TestPlanCannotBeConsumedByDifferentRunOrDifferentArgs(t *testing.T) {
 	root := t.TempDir()
 	ws := mustWorkspace(t, root)
-	pathDir := t.TempDir()
-	writeExecutable(t, filepath.Join(pathDir, "mycmd"), "#!/bin/sh\n")
-	t.Setenv("PATH", pathDir)
 
 	t.Run("run_command", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix exec semantics")
+		}
+		pathDir := t.TempDir()
+		writeExecutable(t, filepath.Join(pathDir, "mycmd"), "#!/bin/sh\n")
+		t.Setenv("PATH", pathDir)
 		runner := &recordingRunner{}
 		rc := NewRunCommand(ws, runner)
 		sameArgs := json.RawMessage(`{"argv":["mycmd","shared"]}`)
 
-		pa := &pauseApprover{entered: make(chan struct{}), release: make(chan struct{})}
-		runADone := make(chan agent.Result, 1)
-		runAErr := make(chan error, 1)
-		go func() {
-			mc := &singleCallModel{call: provider.ToolCall{
-				ID:       "run-a",
-				Type:     "function",
-				Function: provider.ToolCallFunction{Name: "run_command", Arguments: sameArgs},
-			}}
-			res, err := agent.New(mc, agent.ContextManager{}).Run(context.Background(), agent.Request{
-				Goal:     "run A",
-				Tools:    []agent.Tool{rc},
-				Approver: pa,
-			}, nil)
-			runADone <- res
-			runAErr <- err
-		}()
-
-		<-pa.entered // Run A has planned and is waiting for approval.
+		finish := startPausedRun(t, rc, sameArgs)
 
 		// 1. Direct unscoped Invoke with identical args cannot steal Run A's plan.
 		directRes, err := rc.Invoke(context.Background(), sameArgs)
@@ -397,14 +436,7 @@ func TestPlanCannotBeConsumedByDifferentRunOrDifferentArgs(t *testing.T) {
 		}
 
 		// 3. Releasing Run A succeeds cleanly — its plan was untouched.
-		close(pa.release)
-		if err := <-runAErr; err != nil {
-			t.Fatalf("run A error: %v", err)
-		}
-		resA := <-runADone
-		if len(resA.ToolCalls) != 1 || resA.ToolCalls[0].IsError {
-			t.Fatalf("run A failed: %+v", resA.ToolCalls)
-		}
+		finish()
 		if len(runner.argvs) != 1 {
 			t.Fatalf("runner executed %d times, want 1", len(runner.argvs))
 		}
@@ -414,25 +446,7 @@ func TestPlanCannotBeConsumedByDifferentRunOrDifferentArgs(t *testing.T) {
 		wf := NewWriteFile(ws, nil)
 		sameArgs := json.RawMessage(`{"path":"isolated.txt","content":"from-run-a\n"}`)
 
-		pa := &pauseApprover{entered: make(chan struct{}), release: make(chan struct{})}
-		runADone := make(chan agent.Result, 1)
-		runAErr := make(chan error, 1)
-		go func() {
-			mc := &singleCallModel{call: provider.ToolCall{
-				ID:       "wf-a",
-				Type:     "function",
-				Function: provider.ToolCallFunction{Name: "write_file", Arguments: sameArgs},
-			}}
-			res, err := agent.New(mc, agent.ContextManager{}).Run(context.Background(), agent.Request{
-				Goal:     "write A",
-				Tools:    []agent.Tool{wf},
-				Approver: pa,
-			}, nil)
-			runADone <- res
-			runAErr <- err
-		}()
-
-		<-pa.entered
+		finish := startPausedRun(t, wf, sameArgs)
 
 		// Unscoped Invoke with identical args cannot steal Run A's plan.
 		directRes, err := wf.Invoke(context.Background(), sameArgs)
@@ -459,17 +473,96 @@ func TestPlanCannotBeConsumedByDifferentRunOrDifferentArgs(t *testing.T) {
 		}
 
 		// Releasing Run A writes the file cleanly.
-		close(pa.release)
-		if err := <-runAErr; err != nil {
-			t.Fatalf("write run A error: %v", err)
-		}
-		resA := <-runADone
-		if len(resA.ToolCalls) != 1 || resA.ToolCalls[0].IsError {
-			t.Fatalf("write run A failed: %+v", resA.ToolCalls)
-		}
+		finish()
 		got, err := os.ReadFile(filepath.Join(root, "isolated.txt"))
 		if err != nil || string(got) != "from-run-a\n" {
 			t.Fatalf("isolated.txt = (%q, %v), want from-run-a", got, err)
 		}
 	})
+}
+
+func TestPendingPlanCache_DenialsDoNotEvictWaitingWrite(t *testing.T) {
+	root := t.TempDir()
+	wf := NewWriteFile(mustWorkspace(t, root), nil)
+	// Make the cache just large enough for the two overlapping calls.
+	wf.plans.maxEntries = 2
+	finish := startPausedRun(t, wf, json.RawMessage(`{"path":"waiting.txt","content":"approved"}`))
+	for range wf.plans.maxEntries {
+		rec, seen := runStrictCall(t, wf, `{"path":"denied.txt","content":"denied"}`, nil, nil)
+		if !rec.Denied || rec.Invoked {
+			t.Fatalf("expected denial, got %+v, result %q", rec, seen)
+		}
+	}
+	finish()
+	if got, err := os.ReadFile(filepath.Join(root, "waiting.txt")); err != nil || string(got) != "approved" {
+		t.Fatalf("waiting write = (%q, %v), want approved", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "denied.txt")); !os.IsNotExist(err) {
+		t.Fatalf("denied write: stat error = %v, want absent", err)
+	}
+}
+
+type abortPlanObserver struct {
+	agenttest.RecorderObserver
+	err error
+}
+
+func (o *abortPlanObserver) OnToolCall(context.Context, agent.ToolCallEvent) error {
+	return o.err
+}
+
+func TestPendingPlanCache_DispatchAbort(t *testing.T) {
+	stop := errors.New("stop before invoke")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for _, tc := range []struct {
+		name     string
+		ctx      context.Context
+		approver agent.Approver
+		observer agent.Observer
+		wantErr  error
+	}{
+		{"approval error", t.Context(), &recordingApprover{err: stop}, nil, stop},
+		{"observer error", t.Context(), approveAll{}, &abortPlanObserver{err: stop}, stop},
+		{"cancellation", ctx, &freshYes{onApprove: func(context.Context) { cancel() }}, nil, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wf := NewWriteFile(mustWorkspace(t, t.TempDir()), nil)
+			const args = `{"path":"file.txt","content":"x"}`
+			// A direct plan with the same hash must survive the aborted dispatch.
+			mustPlan(t, wf, json.RawMessage(args))
+			model := &proposalRunCaller{responses: callScript("write_file", args)}
+			_, err := agent.New(model, agent.ContextManager{}).Run(tc.ctx, agent.Request{
+				Goal: "abort", Tools: []agent.Tool{wf}, Approver: tc.approver,
+			}, tc.observer)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Run error = %v, want %v", err, tc.wantErr)
+			}
+			if _, ok := wf.consume(t.Context(), ContentHash([]byte(args))); !ok {
+				t.Fatal("dispatch discarded the direct plan")
+			}
+			if got := len(wf.plans.entries); got != 0 {
+				t.Fatalf("aborted dispatch retained %d pending plans", got)
+			}
+		})
+	}
+}
+
+func TestPendingPlanCache_InvocationBudget(t *testing.T) {
+	wf := NewWriteFile(mustWorkspace(t, t.TempDir()), nil)
+	script := callScript("write_file", `{"path":"allowed.txt","content":"ok"}`)
+	second := callScript("write_file", `{"path":"over-budget.txt","content":"no"}`)[0].Response.ToolCalls[0]
+	second.ID = "write_file-2"
+	script[0].Response.ToolCalls = append(script[0].Response.ToolCalls, second)
+	o := agent.New(&proposalRunCaller{responses: script}, agent.ContextManager{},
+		agent.WithToolInvocationLimit(agent.ToolInvocationLimit{Tool: "write_file", Max: 1}))
+	ap := &freshYes{}
+	res, err := o.Run(t.Context(), agent.Request{Goal: "two writes", Tools: []agent.Tool{wf}, Approver: ap}, nil)
+	if err != nil || len(ap.previews) != 2 || len(res.ToolCalls) != 2 || res.ToolCalls[0].IsError ||
+		res.ToolCalls[1].Invoked || !res.ToolCalls[1].IsError {
+		t.Fatalf("expected a successful write and a budget refusal, got %+v, err=%v", res.ToolCalls, err)
+	}
+	if got := len(wf.plans.entries); got != 0 {
+		t.Fatalf("budget refusal retained %d pending plans", got)
+	}
 }

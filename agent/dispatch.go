@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kstruzzieri/go-llm/agent/internal/plancleanup"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -371,6 +372,10 @@ func (o *Orchestrator) dispatch(ctx context.Context, reg *toolRegistry, call pro
 	approver Approver, obs Observer, step int, gov *restraintGovernor, ic *interceptorRun) (ToolResult, Effect, ToolCallRecord, bool, time.Time, error) {
 
 	callCtx, _ := withToolCallScope(ctx)
+	// Planning tools always dispatch serially. Release their pending plans on
+	// every exit, even when approval, the budget or an observer prevents Invoke.
+	callCtx, cleanup := plancleanup.With(callCtx)
+	defer cleanup()
 	p, err := o.prepareCall(callCtx, reg, call, approver, obs, step, gov, ic)
 	if err != nil {
 		return ToolResult{}, p.effect, p.rec, p.inspectResult, time.Time{}, err
