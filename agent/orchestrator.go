@@ -624,7 +624,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 				res.Answer = resp.Content
 			}
 			res.Messages = resultMessages(state, historyLen)
-			res.StopReason = Completed
+			res.StopReason = finalStopReason(resp)
 			res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
 			return res, nil
 		}
@@ -639,7 +639,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			state.Messages = append(state.Messages, assistantMessage(resp))
 			res.Answer = resp.Content
 			res.Messages = resultMessages(state, historyLen)
-			res.StopReason = Completed
+			res.StopReason = finalStopReason(resp)
 			res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
 			return res, nil
 		}
@@ -664,6 +664,15 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 	res.Messages = resultMessages(state, historyLen)
 	res.Events = append(res.Events, EventRecord{Step: maxSteps - 1, Kind: "stop"})
 	return res, nil
+}
+
+// finalStopReason returns Truncated when a final model reply ended because of
+// the output token limit ("length"), and Completed otherwise (#793).
+func finalStopReason(resp provider.ChatResponse) StopReason {
+	if resp.FinishReason == "length" {
+		return Truncated
+	}
+	return Completed
 }
 
 // appendFenceEvents records one step's fence-key refresh: a fence_rotation

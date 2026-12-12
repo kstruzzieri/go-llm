@@ -34,6 +34,7 @@ const (
 	BudgetReached
 	ToolErrorCapReached
 	RepeatLimitReached
+	Truncated
 )
 
 func (s StopReason) String() string {
@@ -48,6 +49,8 @@ func (s StopReason) String() string {
 		return "tool_error_cap_reached"
 	case RepeatLimitReached:
 		return "repeat_limit_reached"
+	case Truncated:
+		return "truncated"
 	default:
 		return "unknown"
 	}

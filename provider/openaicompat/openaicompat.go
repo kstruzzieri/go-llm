@@ -506,10 +506,11 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 	}
 
 	return &provider.GenerateResponse{
-		Model:    model,
-		Provider: p.name,
-		Response: text,
-		Done:     true,
+		Model:        model,
+		Provider:     p.name,
+		Response:     text,
+		Done:         true,
+		FinishReason: resp.Choices[0].FinishReason,
 		Usage: provider.Usage{
 			PromptTokens:     resp.Usage.PromptTokens,
 			CompletionTokens: resp.Usage.CompletionTokens,
@@ -575,13 +576,18 @@ func (p *Provider) GenerateStream(ctx context.Context, req provider.GenerateRequ
 		}
 		choice := chunk.Choices[0]
 		isFinal := choice.FinishReason != nil
+		var finishReason string
+		if isFinal {
+			finishReason = *choice.FinishReason
+		}
 
 		resp := provider.GenerateResponse{
-			Model:    lastModel,
-			Provider: p.name,
-			Response: choice.Text,
-			Done:     isFinal,
-			Usage:    lastUsage,
+			Model:        lastModel,
+			Provider:     p.name,
+			Response:     choice.Text,
+			Done:         isFinal,
+			FinishReason: finishReason,
+			Usage:        lastUsage,
 		}
 		if err := fn(resp); err != nil {
 			callbackErr = err

@@ -107,3 +107,69 @@ func TestChat_FinishReasonReachesCaller(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerate_FinishReasonReachesCaller(t *testing.T) {
+	for _, reason := range []string{"stop", "length", ""} {
+		name := reason
+		if name == "" {
+			name = "unreported"
+		}
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(completionResponse{
+					Model: "m",
+					Choices: []completionChoice{{
+						Text:         "hi",
+						FinishReason: reason,
+					}},
+				})
+			}))
+			defer srv.Close()
+
+			p := NewProvider(NewClient(srv.URL))
+			resp, err := p.Generate(context.Background(), provider.GenerateRequest{Model: "m", Prompt: "p"})
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			if resp.FinishReason != reason {
+				t.Errorf("Generate FinishReason = %q, want %q", resp.FinishReason, reason)
+			}
+		})
+	}
+}
+
+func TestGenerateStream_FinishReasonReachesCaller(t *testing.T) {
+	for _, reason := range []string{"stop", "length"} {
+		t.Run(reason, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				for _, c := range []completionChunk{
+					{Model: "m", Choices: []completionChunkChoice{{Text: "hi"}}},
+					{Model: "m", Choices: []completionChunkChoice{{FinishReason: stringPtr(reason)}}},
+				} {
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", marshalJSON(t, c))
+				}
+				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+
+			p := NewProvider(NewClient(srv.URL))
+			var last provider.GenerateResponse
+			err := p.GenerateStream(context.Background(), provider.GenerateRequest{Model: "m", Prompt: "p"}, func(r provider.GenerateResponse) error {
+				if !r.Done && r.FinishReason != "" {
+					t.Errorf("interim chunk carried FinishReason = %q", r.FinishReason)
+				}
+				last = r
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			if !last.Done || last.FinishReason != reason {
+				t.Errorf("final chunk = %+v, want Done with FinishReason %q", last, reason)
+			}
+		})
+	}
+}
