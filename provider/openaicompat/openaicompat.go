@@ -1067,13 +1067,22 @@ func (a *streamToolCallAccumulator) Snapshot() []provider.ToolCall {
 	out := make([]provider.ToolCall, 0, len(a.order))
 	for _, index := range a.order {
 		call := a.calls[index]
+		raw := call.arguments
+		if call.argMode == fragModeEncoded {
+			// Fragments were unwrapped from OpenAI's JSON-string envelope as
+			// they arrived. Re-wrap the assembled text once so Snapshot runs
+			// the exact same envelope normalization as non-streaming Chat —
+			// preserving scalar literals ("42", "true", "null") and preventing
+			// a second unwrap of a JSON string holding an object (#810).
+			raw = mustJSONRawString(string(call.arguments))
+		}
 		out = append(out, provider.ToolCall{
 			ID:   call.id,
 			Type: firstNonEmpty(call.callType, "function"),
 			Function: provider.ToolCallFunction{
 				Index:     index,
 				Name:      call.name,
-				Arguments: normalizeToolCallArguments(call.arguments),
+				Arguments: normalizeToolCallArguments(raw),
 			},
 		})
 	}
