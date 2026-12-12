@@ -170,6 +170,10 @@ var ErrProviderMismatch = errors.New("router: provider mismatch between qualifie
 // routing feedback records no failure or latency against the model.
 var ErrContentDenied = errors.New("provider: request content denied: configured credential")
 
+// ErrCredentialsRejected is matched via errors.Is by CredentialsRejectedError
+// when a provider backend rejects the request's credentials (HTTP 401 or 403).
+var ErrCredentialsRejected = errors.New("provider: credentials rejected")
+
 // ---------------------------------------------------------------------------
 // BreakerState
 // ---------------------------------------------------------------------------
@@ -261,6 +265,83 @@ func httpStatusCode(err error) (int, bool) {
 		return statusErr.HTTPStatusCode(), true
 	}
 	return 0, false
+}
+
+// ---------------------------------------------------------------------------
+// CredentialsRejectedError
+// ---------------------------------------------------------------------------
+
+// CredentialsRejectedError is returned by the router when a candidate provider
+// rejects the request's credentials with HTTP 401 or 403 (#709). Provider is
+// the configured provider name (the key in models.json's providers map), never
+// text returned by the server. Error formats only Provider and StatusCode and
+// never includes response body, status text, headers, or key material; Unwrap
+// preserves the underlying error so existing errors.As callers keep working.
+type CredentialsRejectedError struct {
+	// Provider is the configured provider name from models.json.
+	Provider string
+	// StatusCode is the HTTP status code returned by the provider (401 or 403).
+	StatusCode int
+	// Err is the underlying HTTP status error, preserved for errors.As callers.
+	Err error
+}
+
+// Error implements the error interface using only the configured provider name
+// and numeric status code.
+func (e *CredentialsRejectedError) Error() string {
+	if e == nil {
+		return ErrCredentialsRejected.Error()
+	}
+	if e.Provider == "" {
+		return fmt.Sprintf("provider rejected credentials (HTTP %d)", e.StatusCode)
+	}
+	return fmt.Sprintf("provider %s rejected credentials (HTTP %d)", strconv.QuoteToASCII(e.Provider), e.StatusCode)
+}
+
+// Unwrap returns the underlying error so callers using errors.As for
+// HTTPStatusError or adapter-specific status errors continue to match.
+func (e *CredentialsRejectedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// Is allows errors.Is(err, ErrCredentialsRejected) to match any
+// CredentialsRejectedError.
+func (e *CredentialsRejectedError) Is(target error) bool {
+	return target == ErrCredentialsRejected
+}
+
+// HTTPStatusCode exposes the numeric HTTP status code through the shared
+// status-code error contract.
+func (e *CredentialsRejectedError) HTTPStatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.StatusCode
+}
+
+// wrapCredentialsRejected wraps an HTTP 401/403 candidate error in a
+// CredentialsRejectedError naming providerName. Non-401/403 errors and errors
+// already carrying a CredentialsRejectedError are returned unchanged.
+func wrapCredentialsRejected(providerName string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *CredentialsRejectedError
+	if errors.As(err, &existing) {
+		return err
+	}
+	code, ok := httpStatusCode(err)
+	if !ok || (code != 401 && code != 403) {
+		return err
+	}
+	return &CredentialsRejectedError{
+		Provider:   providerName,
+		StatusCode: code,
+		Err:        err,
+	}
 }
 
 // ---------------------------------------------------------------------------

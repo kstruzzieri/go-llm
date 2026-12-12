@@ -1,0 +1,5 @@
+### Added — Classify provider HTTP 401/403 as `provider_auth` naming the configured provider (#709)
+
+- Added `provider.ErrCredentialsRejected` and `provider.CredentialsRejectedError{Provider, StatusCode, Err}` in `provider/router_errors.go`, wrapped by `provider.RoutePlan` across `ExecuteChat`, `ExecuteChatStream`, `ExecuteGenerate`, `ExecuteGenerateStream`, and `ExecuteEmbed` whenever the failing candidate answers HTTP 401 or 403. `CredentialsRejectedError.Error()` formats only the configured provider name and numeric status code (never server response text, status text, headers, or key material) while preserving `Unwrap()` for `errors.As` callers.
+- Mapped `provider.ErrCredentialsRejected` on the run's model call to the new `run.failed` code `provider_auth` in `golem/runtime.go`, exposing the configured provider name on `run.failed`'s optional `provider` field (and via `errors.As` to `FailureMessage` presenters) while keeping `golem.result.v1`'s frozen two-key `error` object (`code`, `message`) unchanged.
+- Documented `provider_auth` in `docs/golem.md`.

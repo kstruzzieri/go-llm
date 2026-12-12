@@ -350,9 +350,11 @@ func TestDispatchPreflightProviderFailureWritesResultAndExitsOne(t *testing.T) {
 
 // TestHeadlessProviderRejectionCodes wires the real openai-compat client,
 // router and runtime to a stub server whose chat endpoint refuses the request
-// (#740). A 4xx other than 401, 403 and 429 is provider_rejected in both the
-// run.failed event and the golem.result.v1 record; the message is the
-// existing diagnostic, unchanged, and the payload has no other field.
+// (#740, #709). A 4xx other than 401, 403 and 429 is provider_rejected in both
+// the run.failed event and the golem.result.v1 record; 401 and 403 are
+// provider_auth naming the configured provider in run.failed while keeping
+// golem.result.v1's frozen two-key error object unchanged; 429 is
+// provider_unavailable.
 func TestHeadlessProviderRejectionCodes(t *testing.T) {
 	for _, tc := range []struct {
 		status int
@@ -363,8 +365,8 @@ func TestHeadlessProviderRejectionCodes(t *testing.T) {
 		{http.StatusRequestEntityTooLarge, "provider_rejected"},
 		{http.StatusUnprocessableEntity, "provider_rejected"},
 		{http.StatusTooManyRequests, "provider_unavailable"},
-		{http.StatusUnauthorized, "internal"},
-		{http.StatusForbidden, "internal"},
+		{http.StatusUnauthorized, "provider_auth"},
+		{http.StatusForbidden, "provider_auth"},
 	} {
 		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
 			t.Setenv("XDG_DATA_HOME", t.TempDir())
@@ -420,23 +422,46 @@ func TestHeadlessProviderRejectionCodes(t *testing.T) {
 					failed = append(failed, ev.Payload)
 				}
 			}
-			if len(failed) != 1 || len(failed[0]) != 2 {
-				t.Fatalf("run.failed payloads = %v, want one with exactly code and message", failed)
+			wantKeys := 2
+			if tc.code == "provider_auth" {
+				wantKeys = 3
+			}
+			if len(failed) != 1 || len(failed[0]) != wantKeys {
+				t.Fatalf("run.failed payloads = %v, want one with %d keys", failed, wantKeys)
 			}
 			var code, message string
 			if json.Unmarshal(failed[0]["code"], &code) != nil || json.Unmarshal(failed[0]["message"], &message) != nil {
 				t.Fatalf("run.failed payload = %v", failed[0])
 			}
-			wantMessage := fmt.Sprintf("provider: openaicompat: chat stream: openaicompat: %d %s: stub refused", tc.status, http.StatusText(tc.status))
+			var wantMessage string
+			if tc.code == "provider_auth" {
+				var prov string
+				if err := json.Unmarshal(failed[0]["provider"], &prov); err != nil || prov != "local" {
+					t.Fatalf("run.failed provider = %s (%v), want \"local\"", failed[0]["provider"], err)
+				}
+				wantMessage = fmt.Sprintf(`provider "local" rejected credentials (HTTP %d)`, tc.status)
+				if strings.Contains(message, "stub refused") || strings.Contains(message, http.StatusText(tc.status)) {
+					t.Fatalf("provider_auth message leaked server text: %q", message)
+				}
+			} else {
+				wantMessage = fmt.Sprintf("provider: openaicompat: chat stream: openaicompat: %d %s: stub refused", tc.status, http.StatusText(tc.status))
+			}
 			if code != tc.code || message != wantMessage {
 				t.Fatalf("run.failed = %q / %q, want %q / %q", code, message, tc.code, wantMessage)
 			}
 
 			rec := decodeResult(t, lines[len(lines)-1])
 			var status string
-			var recErr struct{ Code, Message string }
-			if json.Unmarshal(rec["status"], &status) != nil || json.Unmarshal(rec["error"], &recErr) != nil {
+			var rawRecErr map[string]json.RawMessage
+			if json.Unmarshal(rec["status"], &status) != nil || json.Unmarshal(rec["error"], &rawRecErr) != nil {
 				t.Fatalf("record = %v", rec)
+			}
+			if len(rawRecErr) != 2 {
+				t.Fatalf("golem.result.v1 error keys = %v, want frozen 2-key {code, message}", rawRecErr)
+			}
+			var recErr struct{ Code, Message string }
+			if err := json.Unmarshal(rec["error"], &recErr); err != nil {
+				t.Fatalf("record error = %v", err)
 			}
 			if status != "error" || recErr.Code != code || recErr.Message != message {
 				t.Fatalf("record status %q error %+v, want error with the event's code and message", status, recErr)

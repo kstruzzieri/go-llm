@@ -700,10 +700,13 @@ func isCancellation(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// failurePayload is the run.failed event body.
+// failurePayload is the run.failed event body. Provider is populated only for
+// provider_auth failures, from the configured provider name on
+// provider.CredentialsRejectedError (never from server-supplied response text).
 type failurePayload struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+	Provider string `json:"provider,omitempty"`
 }
 
 // runFailedPayload centralizes every run.failed construction: classify the
@@ -719,11 +722,18 @@ func (r *Runtime) runFailedPayload(err, modelErr error) failurePayload {
 	if errors.Is(err, ErrRunConflict) {
 		code = "run_conflict"
 	}
+	var providerName string
+	if code == "provider_auth" {
+		var authErr *provider.CredentialsRejectedError
+		if errors.As(modelErr, &authErr) && authErr != nil {
+			providerName = authErr.Provider
+		}
+	}
 	message := err.Error()
 	if r.failureMessage != nil {
 		message = r.failureMessage(code, err)
 	}
-	return failurePayload{Code: code, Message: truncateErrorMessage(message)}
+	return failurePayload{Code: code, Message: truncateErrorMessage(message), Provider: providerName}
 }
 
 // terminalFailure picks the terminal event for err. The payload is built only
@@ -773,12 +783,22 @@ func failureCode(err, modelErr error) string {
 	// describes the host's own sink, not the policy.
 	case errors.Is(err, agent.ErrAdvisoryBlocked):
 		return "policy_blocked"
+	// A provider rejecting this run's model credentials (HTTP 401/403) carries
+	// a typed CredentialsRejectedError naming the configured provider (#709).
+	case providerAuth(modelErr):
+		return "provider_auth"
 	// Last, so only a failure that was "internal" changes (#740).
 	case providerRejected(modelErr):
 		return "provider_rejected"
 	default:
 		return "internal"
 	}
+}
+
+// providerAuth reports whether this run's model call ended with a
+// CredentialsRejectedError (HTTP 401 or 403 from a configured provider).
+func providerAuth(modelErr error) bool {
+	return errors.Is(modelErr, provider.ErrCredentialsRejected)
 }
 
 // providerRejected classifies the error recorded by the orchestrator for this

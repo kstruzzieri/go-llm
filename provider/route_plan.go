@@ -271,6 +271,7 @@ func (rp *RoutePlan) ExecuteChat(ctx context.Context) (*ChatResponse, error) {
 	start := time.Now()
 	resp, err := rp.Provider.Chat(bctx, req)
 	release()
+	err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
 	attempts = append(attempts, makeAttempt(rp.Profile.Key, err, time.Since(start)))
 
 	fallbacksUsed := 0
@@ -297,6 +298,7 @@ func (rp *RoutePlan) ExecuteChat(ctx context.Context) (*ChatResponse, error) {
 			fbStart := time.Now()
 			resp, err = fb.Provider.Chat(fbCtx, fbReq)
 			fbRelease()
+			err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
 			attempts = append(attempts, makeAttempt(fb.Profile.Key, err, time.Since(fbStart)))
 			if err == nil {
 				fallbacksUsed = i + 1
@@ -421,6 +423,9 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 		// execution result agree.
 		err = nil
 	}
+	if callbackErr == nil || !errors.Is(err, callbackErr) {
+		err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
+	}
 
 	if !streamDone {
 		if callbackErr != nil {
@@ -499,6 +504,9 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 					// See primary streamDone handling above.
 					err = nil
 				}
+				if fbCallbackErr == nil || !errors.Is(err, fbCallbackErr) {
+					err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
+				}
 
 				if !fbStreamDone {
 					if fbCallbackErr != nil {
@@ -567,6 +575,7 @@ func (rp *RoutePlan) ExecuteGenerate(ctx context.Context) (*GenerateResponse, er
 	start := time.Now()
 	resp, err := rp.Provider.Generate(bctx, req)
 	release()
+	err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
 	attempts = append(attempts, makeAttempt(rp.Profile.Key, err, time.Since(start)))
 
 	fallbacksUsed := 0
@@ -590,6 +599,7 @@ func (rp *RoutePlan) ExecuteGenerate(ctx context.Context) (*GenerateResponse, er
 			fbStart := time.Now()
 			resp, err = fb.Provider.Generate(fbCtx, fbReq)
 			fbRelease()
+			err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
 			attempts = append(attempts, makeAttempt(fb.Profile.Key, err, time.Since(fbStart)))
 			if err == nil {
 				fallbacksUsed = i + 1
@@ -695,6 +705,9 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 		// execution result agree.
 		err = nil
 	}
+	if callbackErr == nil || !errors.Is(err, callbackErr) {
+		err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
+	}
 
 	if !streamDone {
 		if callbackErr != nil {
@@ -772,6 +785,9 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 				if fbStreamDone && err != nil && (fbCallbackErr == nil || !errors.Is(err, fbCallbackErr)) {
 					// See primary streamDone handling above.
 					err = nil
+				}
+				if fbCallbackErr == nil || !errors.Is(err, fbCallbackErr) {
+					err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
 				}
 
 				if !fbStreamDone {
@@ -868,6 +884,7 @@ func (rp *RoutePlan) ExecuteEmbed(ctx context.Context) (*EmbedResponse, error) {
 			// attempt, no signals; return the original error.
 			return nil, aErr.Unwrap()
 		}
+		err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
 		attempts = append(attempts, makeAttempt(rp.Profile.Key, err, time.Since(start)))
 	} else {
 		// Conservative per-caller bracket (§4) for providers without
@@ -880,6 +897,7 @@ func (rp *RoutePlan) ExecuteEmbed(ctx context.Context) (*EmbedResponse, error) {
 		start := time.Now()
 		resp, err = rp.Provider.Embed(bctx, req)
 		release()
+		err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
 		attempts = append(attempts, makeAttempt(rp.Profile.Key, err, time.Since(start)))
 	}
 
@@ -915,6 +933,7 @@ func (rp *RoutePlan) ExecuteEmbed(ctx context.Context) (*EmbedResponse, error) {
 					err = aErr
 					break
 				}
+				err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
 				attempts = append(attempts, makeAttempt(fb.Profile.Key, err, time.Since(fbStart)))
 			} else {
 				fbRelease, fbAdmErr := rp.acquireFor(ctx, fb.Profile.Key)
@@ -926,6 +945,7 @@ func (rp *RoutePlan) ExecuteEmbed(ctx context.Context) (*EmbedResponse, error) {
 				fbStart := time.Now()
 				resp, err = fb.Provider.Embed(fbCtx, fbReq)
 				fbRelease()
+				err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
 				attempts = append(attempts, makeAttempt(fb.Profile.Key, err, time.Since(fbStart)))
 			}
 			if err == nil {
