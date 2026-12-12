@@ -107,11 +107,11 @@ var opsPermittedRefs = map[string]int{
 // that also reach backends or execute mutations, plus golem's own main helpers.
 // Every entry must be in use.
 var opsClosedNames = map[string][]string{
-	goLLM + "provider": {"Capability", "CapEmbed", "CapGenerate", "CapInsert",
+	goLLM + "provider": {"Capability",
 		"Destination", "DestinationEdge", "DestinationGate", "DestinationPolicy",
 		"DestinationPurposeDiscovery", "DestinationPurposeHealth", "ErrDestinationDenied",
 		"NewDestination", "NewDestinationGate", "NewDestinationManifest"},
-	goLLM + "agent": {"ModelCallCapabilities", "SanitizePreview"},
+	goLLM + "agent": {"SanitizePreview", "UseCaseRequirements"},
 	"main": {"cappedField", "golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
 		"sanitizeApprovalPreview", "termOps", "withErrno", "withLead"},
 }
