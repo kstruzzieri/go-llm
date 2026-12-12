@@ -497,9 +497,11 @@ func TestStartCommandInvokeExecutableSwapFailsClosed(t *testing.T) {
 	mustPlan(t, sc, raw)
 	// White-box the pending plan's resolved path, then swap the binary at a
 	// guaranteed-new inode via sibling + rename.
-	sc.mu.Lock()
-	resolved := sc.plan.path
-	sc.mu.Unlock()
+	pp, ok := sc.plans.peek(context.Background(), ContentHash(raw))
+	if !ok {
+		t.Fatal("expected stashed pending plan")
+	}
+	resolved := pp.path
 	pathDir := filepath.Dir(resolved)
 	swapped := filepath.Join(pathDir, "mycmd.new")
 	writeExecutable(t, swapped, "#!/bin/sh\n# inode B\n")

@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kstruzzieri/go-llm/agent/internal/plancleanup"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -228,11 +229,12 @@ func appendInvokedToolCallRecord(res *Result, step int, rec ToolCallRecord, rout
 //     caller must NOT Invoke; use result directly.
 //   - result == nil: tool and effect are populated; the caller runs invokeCall.
 type preparedCall struct {
-	call   provider.ToolCall
-	tool   Tool
-	effect Effect
-	rec    ToolCallRecord
-	result *ToolResult
+	call      provider.ToolCall
+	tool      Tool
+	effect    Effect
+	rec       ToolCallRecord
+	result    *ToolResult
+	callScope string
 	// inspectResult marks a non-invoked diagnostic that includes model- or
 	// tool-derived text rather than a fixed orchestrator message.
 	inspectResult bool
@@ -369,7 +371,12 @@ func (o *Orchestrator) invokeCall(ctx context.Context, tool Tool, effect Effect,
 func (o *Orchestrator) dispatch(ctx context.Context, reg *toolRegistry, call provider.ToolCall,
 	approver Approver, obs Observer, step int, gov *restraintGovernor, ic *interceptorRun) (ToolResult, Effect, ToolCallRecord, bool, time.Time, error) {
 
-	p, err := o.prepareCall(ctx, reg, call, approver, obs, step, gov, ic)
+	callCtx, _ := withToolCallScope(ctx)
+	// Planning tools always dispatch serially. Release their pending plans on
+	// every exit, even when approval, the budget or an observer prevents Invoke.
+	callCtx, cleanup := plancleanup.With(callCtx)
+	defer cleanup()
+	p, err := o.prepareCall(callCtx, reg, call, approver, obs, step, gov, ic)
 	if err != nil {
 		return ToolResult{}, p.effect, p.rec, p.inspectResult, time.Time{}, err
 	}
@@ -377,7 +384,7 @@ func (o *Orchestrator) dispatch(ctx context.Context, reg *toolRegistry, call pro
 		return *p.result, p.effect, p.rec, p.inspectResult, o.now(), nil
 	}
 	start := o.now()
-	out, err := o.invokeCall(ctx, p.tool, p.effect, p.call.Function.Arguments) // the canonical, inspected bytes
+	out, err := o.invokeCall(callCtx, p.tool, p.effect, p.call.Function.Arguments) // the canonical, inspected bytes
 	if err != nil {
 		return out, p.effect, p.rec, false, start, err
 	}
