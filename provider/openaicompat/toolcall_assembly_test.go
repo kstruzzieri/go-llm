@@ -82,10 +82,14 @@ func TestStreamToolCallAccumulator_AssembledArguments(t *testing.T) {
 		{name: "empty string envelope", fragments: []string{`""`}, wantNil: true},
 		{name: "envelope, object in two fragments", fragments: []string{`"{\"q\""`, `":\"go\"}"`}, want: `{"q":"go"}`},
 		{name: "envelope, truncated object", fragments: []string{`"{\"q\":\"g"`}, want: `"{\"q\":\"g"`},
-		{name: "envelope, JSON string holding an object", fragments: []string{`"\"{\\\"q\\\":1}\""`}, want: `{"q":1}`},
+		{name: "envelope, JSON string holding an object", fragments: []string{`"\"{\\\"q\\\":1}\""`}, want: `"\"{\\\"q\\\":1}\""`},
 		{name: "envelope, plain text", fragments: []string{`"hello"`}, want: `"hello"`},
-		{name: "envelope, number", fragments: []string{`"42"`}, want: `42`},
-		{name: "envelope, the word null", fragments: []string{`"null"`}, wantNil: true},
+		{name: "envelope, number", fragments: []string{`"42"`}, want: `"42"`},
+		{name: "envelope, split number", fragments: []string{`"4"`, `"2"`}, want: `"42"`},
+		{name: "envelope, bool", fragments: []string{`"tr"`, `"ue"`}, want: `"true"`},
+		{name: "envelope, the word null", fragments: []string{`"null"`}, want: `"null"`},
+		{name: "envelope, split null", fragments: []string{`"nu"`, `"ll"`}, want: `"null"`},
+		{name: "envelope, whitespace only", fragments: []string{`"   "`}, want: `"   "`},
 		{name: "envelope then a raw-looking fragment", fragments: []string{`"{\"q\""`, `:"go"}`}, want: `{"q":"go"}`},
 		{name: "raw, whole object", fragments: []string{`{"q":"go"}`}, want: `{"q":"go"}`},
 		{name: "raw, object in two fragments", fragments: []string{`{"q"`, `:"go"}`}, want: `{"q":"go"}`},
@@ -101,6 +105,54 @@ func TestStreamToolCallAccumulator_AssembledArguments(t *testing.T) {
 			}
 			assertToolCall(t, acc.Snapshot(), 0, tt.want, tt.wantNil)
 		})
+	}
+}
+
+// TestStreamToolCallAccumulator_MatchesNonStreamingNormalization verifies that
+// every JSON-string-enveloped wire value produces the exact same normalized
+// Arguments whether delivered in one non-streaming Chat response, one streamed
+// envelope fragment, or split across multiple streamed envelope fragments (#810).
+func TestStreamToolCallAccumulator_MatchesNonStreamingNormalization(t *testing.T) {
+	innerValues := []string{
+		"",
+		"   ",
+		"42",
+		"true",
+		"false",
+		"null",
+		"hello",
+		`{"q":"go"}`,
+		`[1,2,3]`,
+		`"{\"q\":1}"`,
+		`{"q":"truncated`,
+	}
+	for _, inner := range innerValues {
+		wire := envelope(t, inner)
+		want := normalizeToolCallArguments(json.RawMessage(wire))
+
+		t.Run("single/"+inner, func(t *testing.T) {
+			var acc streamToolCallAccumulator
+			acc.Add([]chatToolCall{toolCallOpen(0)})
+			acc.Add([]chatToolCall{argFragment(wire)})
+			got := acc.Snapshot()[0].Function.Arguments
+			if (got == nil) != (want == nil) || string(got) != string(want) {
+				t.Fatalf("streamed single(%q) = %q (nil=%t), want %q (nil=%t)", wire, got, got == nil, want, want == nil)
+			}
+		})
+
+		if len(inner) >= 2 {
+			t.Run("split/"+inner, func(t *testing.T) {
+				var acc streamToolCallAccumulator
+				acc.Add([]chatToolCall{toolCallOpen(0)})
+				mid := len(inner) / 2
+				acc.Add([]chatToolCall{argFragment(envelope(t, inner[:mid]))})
+				acc.Add([]chatToolCall{argFragment(envelope(t, inner[mid:]))})
+				got := acc.Snapshot()[0].Function.Arguments
+				if (got == nil) != (want == nil) || string(got) != string(want) {
+					t.Fatalf("streamed split(%q) = %q (nil=%t), want %q (nil=%t)", wire, got, got == nil, want, want == nil)
+				}
+			})
+		}
 	}
 }
 
