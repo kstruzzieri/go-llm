@@ -126,6 +126,9 @@ func TestRoute_BudgetRefusals_StrictChain(t *testing.T) {
 	)
 	msg := routeRefusalErr(t, r, refusalRequest([]string{"test/small", "test/nowin"}, true), ErrBudgetExceeded)
 	assertOnce(t, msg, `"test/small": input `)
+	if !strings.Contains(msg, "far exceeds 2048 budget") {
+		t.Errorf("small model's reason lacks its 2048-token budget:\n%s", msg)
+	}
 	assertOnce(t, msg, refusalEntry("test/nowin", noWindowReason))
 	assertBefore(t, msg, `"test/small": `, `"test/nowin": `)
 }
@@ -140,7 +143,77 @@ func TestRoute_BudgetRefusals_ChainAndTail(t *testing.T) {
 	msg := routeRefusalErr(t, r, refusalRequest([]string{"test/zz-nowin"}, false), ErrBudgetExceeded)
 	assertOnce(t, msg, refusalEntry("test/zz-nowin", noWindowReason))
 	assertOnce(t, msg, `"test/small": input `)
+	if !strings.Contains(msg, "far exceeds 2048 budget") {
+		t.Errorf("small model's reason lacks its 2048-token budget:\n%s", msg)
+	}
 	assertBefore(t, msg, `"test/zz-nowin": `, `"test/small": `)
+}
+
+// TestRoute_BudgetRefusals_DistinguishesMissingWindowFromOversizedPrompt pins
+// that a missing context_window and a prompt exceeding a known window produce
+// distinct error messages on both the global and chain paths (with multiple
+// rejected candidates so per-model reasons appear), while both still match
+// errors.Is(err, ErrBudgetExceeded) (#890).
+func TestRoute_BudgetRefusals_DistinguishesMissingWindowFromOversizedPrompt(t *testing.T) {
+	smallPrompt := []ChatMessage{{Role: "user", Content: "hi"}}
+	largePrompt := []ChatMessage{{Role: "user", Content: strings.Repeat("x ", 20_000)}}
+
+	for _, tc := range []struct {
+		name         string
+		missingChain []string
+		knownChain   []string
+		strict       bool
+	}{
+		{"global", nil, nil, false},
+		{"strict chain", []string{"test/nowin-a", "test/nowin-b"}, []string{"test/small-a", "test/small-b"}, true},
+		{"non-strict chain", []string{"test/nowin-a"}, []string{"test/small-a"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			missingRouter := newRefusalRouter(t, nil,
+				refusalProfile("test", "nowin-a", 0, TierGood),
+				refusalProfile("test", "nowin-b", 0, TierGood),
+			)
+			knownRouter := newRefusalRouter(t, nil,
+				refusalProfile("test", "small-a", 4096, TierGood),
+				refusalProfile("test", "small-b", 4096, TierGood),
+			)
+
+			missingMsg := routeRefusalErr(t, missingRouter, RoutingRequest{
+				UseCase:        "chat",
+				RequiredCaps:   CapChat,
+				PreferredChain: tc.missingChain,
+				StrictChain:    tc.strict,
+				Messages:       smallPrompt,
+			}, ErrBudgetExceeded)
+
+			oversizedMsg := routeRefusalErr(t, knownRouter, RoutingRequest{
+				UseCase:        "chat",
+				RequiredCaps:   CapChat,
+				PreferredChain: tc.knownChain,
+				StrictChain:    tc.strict,
+				Messages:       largePrompt,
+			}, ErrBudgetExceeded)
+
+			if missingMsg == oversizedMsg {
+				t.Fatalf("missing-window and oversized-prompt produced identical error:\n%s", missingMsg)
+			}
+			for _, k := range []string{"test/nowin-a", "test/nowin-b"} {
+				assertOnce(t, missingMsg, refusalEntry(k, noWindowReason))
+			}
+			if strings.Contains(missingMsg, "far exceeds") {
+				t.Errorf("missing-window error mentions prompt overflow:\n%s", missingMsg)
+			}
+			for _, k := range []string{"test/small-a", "test/small-b"} {
+				assertOnce(t, oversizedMsg, strconv.QuoteToASCII(k)+": input ")
+			}
+			if strings.Count(oversizedMsg, "far exceeds 2048 budget") != 2 {
+				t.Errorf("oversized-prompt error lacks per-model 2048 budget detail:\n%s", oversizedMsg)
+			}
+			if strings.Contains(oversizedMsg, noWindowReason) {
+				t.Errorf("oversized-prompt error mentions missing window:\n%s", oversizedMsg)
+			}
+		})
+	}
 }
 
 func mixedBreakerRouter(t *testing.T) *Router {
