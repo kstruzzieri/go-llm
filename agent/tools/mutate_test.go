@@ -55,16 +55,17 @@ func TestUnifiedDiffChangeTrimsCommon(t *testing.T) {
 
 func TestPendingPlanStoreConsumeByArgsHash(t *testing.T) {
 	var base mutatingBase
+	ctx := context.Background()
 	pp := pendingPlan{path: "a.txt", afterContent: []byte("x")}
-	base.store("HASH1", pp)
-	if _, ok := base.consume("WRONG"); ok {
+	base.store(ctx, "HASH1", pp)
+	if _, ok := base.consume(ctx, "WRONG"); ok {
 		t.Fatal("consume with wrong hash must fail")
 	}
-	got, ok := base.consume("HASH1")
+	got, ok := base.consume(ctx, "HASH1")
 	if !ok || got.path != "a.txt" {
 		t.Fatalf("consume HASH1: ok=%v got=%+v", ok, got)
 	}
-	if _, ok := base.consume("HASH1"); ok {
+	if _, ok := base.consume(ctx, "HASH1"); ok {
 		t.Fatal("second consume must fail (plan cleared)")
 	}
 }

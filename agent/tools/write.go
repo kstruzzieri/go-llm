@@ -99,7 +99,7 @@ func (t *WriteFile) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolPl
 	content := []byte(args.Content)
 	key, reason := t.ws.fileToolApprovalKey(ctx, args.Path)
 	preview := harnessPreview(reason, unifiedDiff(args.Path, prior, content, priorExists))
-	t.store(ContentHash(raw), pendingPlan{
+	t.store(ctx, ContentHash(raw), pendingPlan{
 		path:         args.Path,
 		priorContent: prior,
 		priorExists:  priorExists,
@@ -113,7 +113,7 @@ func (t *WriteFile) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolPl
 }
 
 func (t *WriteFile) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolResult, error) {
-	pp, ok := t.consume(ContentHash(raw))
+	pp, ok := t.consume(ctx, ContentHash(raw))
 	if !ok {
 		return errResult("mutation preview missing; retry"), nil
 	}

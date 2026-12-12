@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
@@ -155,27 +154,15 @@ type execPending struct {
 }
 
 type execPlanCache struct {
-	mu       sync.Mutex
-	argsHash string
-	plan     execPending
-	hasPlan  bool
+	plans pendingPlanCache[execPending]
 }
 
-func (c *execPlanCache) store(argsHash string, p execPending) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.argsHash, c.plan, c.hasPlan = argsHash, p, true
+func (c *execPlanCache) store(ctx context.Context, argsHash string, p execPending) {
+	c.plans.store(ctx, argsHash, p)
 }
 
-func (c *execPlanCache) consume(argsHash string) (execPending, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.hasPlan || c.argsHash != argsHash {
-		return execPending{}, false
-	}
-	p := c.plan
-	c.hasPlan, c.plan, c.argsHash = false, execPending{}, ""
-	return p, true
+func (c *execPlanCache) consume(ctx context.Context, argsHash string) (execPending, bool) {
+	return c.plans.consume(ctx, argsHash)
 }
 
 // cappedBuffer stores at most cap bytes but ALWAYS consumes every Write, so a child
@@ -409,7 +396,7 @@ func (t *RunCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolP
 	if t.scratchRT != nil {
 		p.scratch = t.scratchRT.approval
 	}
-	t.store(ContentHash(raw), p)
+	t.store(ctx, ContentHash(raw), p)
 	// The credential screen's pre-run walk is bounded by its budget, which is
 	// added here and never to the fingerprinted timeout.
 	eff.Timeout = timeout + t.ws.screenBudget()
@@ -548,14 +535,14 @@ func resolveExecDir(ws *Workspace, dir string) (abs, label string, identity os.F
 // recheckExecPlan, then spawns through the backend the plan was approved for. Non-zero
 // exit is a normal observation; only infra failures are tool errors.
 func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolResult, error) {
-	pp, ok := t.consume(ContentHash(raw))
+	pp, ok := t.consume(ctx, ContentHash(raw))
 	if !ok {
 		return errResult("exec preview missing; retry"), nil
 	}
-	// One pending plan serves every run sharing this tool, so a plan approved
-	// in the other suspension state may reach this run (#584): refuse it
-	// rather than run with network the approver was told was denied, or the
-	// reverse.
+	// Refuse a plan approved in the other suspension state (#584) — e.g. when
+	// exposure flips during approval or direct callers share an unscoped
+	// context — rather than run with network the approver was told was denied,
+	// or the reverse.
 	if t.variant().active(ctx) != (pp.narrowed != nil) {
 		return errResult(approvalStateChanged), nil
 	}
