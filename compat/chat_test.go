@@ -1307,6 +1307,7 @@ func TestCompat_UpstreamFinishReasonWins(t *testing.T) {
 	rows := []struct{ upstream, want string }{
 		{"length", "length"},
 		{"stop", "tool_calls"},
+		{"vendor_other", "unknown"},
 	}
 	for _, row := range rows {
 		t.Run("non-streaming upstream "+row.upstream, func(t *testing.T) {

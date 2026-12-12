@@ -303,22 +303,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Derive finish_reason from response state. OpenAI's ordering is:
-	// "tool_calls" when the model emitted any function invocations; else
-	// "length" when MaxTokens was set and the response exhausted the budget;
-	// else "stop".
-	finish := "stop"
-	if len(resp.ToolCalls) > 0 {
-		finish = "tool_calls"
-	} else if req.MaxTokens != nil && *req.MaxTokens > 0 && resp.Usage.CompletionTokens >= *req.MaxTokens {
-		finish = "length"
-	}
-	// A nonempty upstream reason wins, except that a reply carrying tool calls
-	// whose upstream reason is "stop" still reports "tool_calls": some servers
-	// send stop with tool calls, and clients key their tool loop on tool_calls.
-	if resp.FinishReason != "" && (resp.FinishReason != "stop" || len(resp.ToolCalls) == 0) {
-		finish = resp.FinishReason
-	}
+	finish := finishReason(resp.Finish(), len(resp.ToolCalls) > 0, resp.Usage.CompletionTokens, rr.Options.NumPredict)
 
 	out := ChatCompletionResponse{
 		ID:      chatResponseID(r.Context()),
@@ -420,12 +405,7 @@ func (s *Server) serveChatStream(w http.ResponseWriter, r *http.Request, rr prov
 		}
 		var finish *string
 		if chunk.Done {
-			reason := chunk.FinishReason
-			// As in the non-streaming branch: upstream wins, but "stop" with
-			// tool calls still reports "tool_calls".
-			if reason == "" || (reason == "stop" && len(chunk.ToolCalls) > 0) {
-				reason = deriveStreamFinishReason(chunk, rr.Options.NumPredict)
-			}
+			reason := finishReason(chunk.Finish(), len(chunk.ToolCalls) > 0, chunk.Usage.CompletionTokens, rr.Options.NumPredict)
 			finish = &reason
 		}
 		return sw.writeEvent(ChatCompletionChunk{
@@ -479,19 +459,17 @@ func (s *Server) serveChatStream(w http.ResponseWriter, r *http.Request, rr prov
 	_ = sw.writeDone()
 }
 
-// deriveStreamFinishReason mirrors the non-streaming branch's finish_reason
-// logic for the Done chunk of a stream. Priority:
-//   - "tool_calls" when the final chunk carried any tool invocations.
-//   - "length" when MaxTokens was set and usage reached the cap.
-//   - "stop" otherwise.
-//
-// numPredict is 0 when MaxTokens was unset, in which case we cannot infer a
-// length stop and default to "stop".
-func deriveStreamFinishReason(chunk provider.ChatResponse, numPredict int) string {
-	if len(chunk.ToolCalls) > 0 {
+// finishReason applies the same fallback to chat and text completions in
+// both response modes. Some servers send "stop" alongside tool calls, but
+// clients rely on "tool_calls" to continue their tool loop.
+func finishReason(info provider.FinishInfo, hasCalls bool, used, limit int) string {
+	if hasCalls && (!info.Reported || info.Reason == provider.FinishStop) {
 		return "tool_calls"
 	}
-	if numPredict > 0 && chunk.Usage.CompletionTokens >= numPredict {
+	if info.Reported {
+		return string(info.Reason)
+	}
+	if limit > 0 && used >= limit {
 		return "length"
 	}
 	return "stop"

@@ -152,6 +152,35 @@ func TestProgressiveWithSummarizeFallbackProducesGenerator(t *testing.T) {
 	}
 }
 
+func TestSourceSummaryGeneratorTruncation(t *testing.T) {
+	const partial = `{"abstract":"ok","overview":"cut`
+	for _, tc := range []struct {
+		name, reason, content string
+		wantErr, truncated    bool
+	}{
+		{"token limit", "length", partial, true, true},
+		{"normal stop", "stop", partial, true, false},
+		{"unreported", "", partial, true, false},
+		{"schema error at cap", "length", `{"other":"bad"}`, true, false},
+		{"complete at cap", "length", partial + `"}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			generate := sourceSummaryGenerator([]string{"provider/summary"}, func(context.Context, provider.RoutingRequest) (*provider.ChatResponse, error) {
+				return &provider.ChatResponse{
+					Provider: "provider", Model: "summary", Content: tc.content, Done: true, FinishReason: tc.reason,
+				}, nil
+			})
+			_, err := generate(t.Context(), rag.SourceSummaryInput{
+				Source: "pkg/a.go",
+				Chunks: []rag.Chunk{{Content: "package a", Source: "pkg/a.go", StartLine: 1, EndLine: 1}},
+			})
+			if (err != nil) != tc.wantErr || errors.Is(err, errSourceSummaryTruncated) != tc.truncated {
+				t.Fatalf("error = %v, want error=%t truncated=%t", err, tc.wantErr, tc.truncated)
+			}
+		})
+	}
+}
+
 func TestSourceSummaryGeneratorProviderFailure(t *testing.T) {
 	wantErr := errors.New("provider offline")
 	generate := sourceSummaryGenerator([]string{"provider/summary"}, func(context.Context, provider.RoutingRequest) (*provider.ChatResponse, error) {

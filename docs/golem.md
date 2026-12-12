@@ -1803,9 +1803,19 @@ The result record is a separate, versioned contract:
 ```
 
 Every key is always present (`null` over absent). `status` is `completed`,
-`error`, or `canceled`; `stopReason` is `completed`, `step_cap_reached`,
-`budget_reached`, `tool_error_cap_reached`, or `repeat_limit_reached`; `error`
-carries a bounded `code` plus a diagnostic `message` (runtime codes come from
+`error`, or `canceled`. The possible values of `stopReason` are `completed`,
+`step_cap_reached`, `budget_reached`, `tool_error_cap_reached`,
+`repeat_limit_reached`, and `truncated`.
+
+When the model reaches its output token limit, Golem runs any complete
+tool calls in order and drops unfinished calls from the conversation. If
+the run ends on that reply, `stopReason` is `truncated`. A nonblank partial
+answer is returned with `status` set to `completed`. Check `stopReason` before
+treating the answer as complete. The `run.finished` event also reports
+`truncated`. A full JSON trace stores the numeric `result.StopReason` value
+`5` and the model's `finish_reason` of `length` on the step response.
+
+`error` carries a bounded `code` plus a diagnostic `message` (runtime codes come from
 the run's `run.failed` event; the CLI adds `empty_answer`,
 `project_context_untrusted`, `mcp_untrusted`,
 `provider_unavailable`, and `destination_denied`); `grounding` is the same
@@ -1826,7 +1836,9 @@ spends one tool-free follow-up step asking the model for its answer alone, in
 `-p` runs and REPL turns alike; the `-trace` record's `result` shows it as a
 `final_answer_retry` event. `empty_answer` also covers a turn whose
 follow-up produced no answer or could not run (no step left, or it did not fit
-the context window). The result record
+the context window). If the follow-up cannot run, the original reply's
+`truncated` reason is preserved. If it runs, its own finish reason applies.
+The result record
 has **no size cap** — a large answer is one large line, so do not read the
 stream with a fixed 64 KiB line buffer. To tell the two shapes apart: a protocol
 event has a top-level `protocol` key and never `schema`; the result record has

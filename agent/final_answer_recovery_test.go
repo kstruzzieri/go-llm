@@ -646,24 +646,25 @@ func TestFinalAnswerRecoveryTailFit(t *testing.T) {
 			adv := testAdvisory()
 			mustFit += price.estimate(renderAdvisoryLines(advisoryPlaceholderOpen, advisoryPlaceholderClose, recoveryGoal, *adv)) - price.estimate(recoveryGoal)
 		}
-		cases := []struct {
+		type fitCase struct {
 			suffix    string
 			ceiling   int
 			failPress bool
-		}{
-			{"exact fit", mustFit, false},
-			{"minus 1", mustFit - 1, false},
+			reason    string
+			wantStop  StopReason
+		}
+		cases := []fitCase{
+			{suffix: "exact fit", ceiling: mustFit},
+			{suffix: "minus 1", ceiling: mustFit - 1},
+			{suffix: "minus 1 after length", ceiling: mustFit - 1, reason: "length", wantStop: Truncated},
 		}
 		if !v.mixed && !v.advised {
-			cases = append(cases, struct {
-				suffix    string
-				ceiling   int
-				failPress bool
-			}{"minus 1 pressure observer fails", mustFit - 1, true})
+			cases = append(cases, fitCase{suffix: "minus 1 pressure observer fails", ceiling: mustFit - 1, failPress: true})
 		}
 		for _, tc := range cases {
 			t.Run(v.name+" "+tc.suffix, func(t *testing.T) {
 				c := &recoveryCaller{script: []recoveryStep{spyStep(""), thinkingOnlyStep("The code word is PELICAN."), answerStep("PELICAN")}}
+				c.script[1].result.Response.FinishReason = tc.reason
 				o := New(c, ContextManager{Mixed: v.mixed, Estimate: est})
 				obs := newRecoveryObs()
 				if tc.failPress {
@@ -747,8 +748,8 @@ func TestFinalAnswerRecoveryTailFit(t *testing.T) {
 				if len(c.reqs) != 2 {
 					t.Fatalf("calls = %d, want 2 (the recovery does not fit)", len(c.reqs))
 				}
-				if res.Answer != "" || res.StopReason != Completed {
-					t.Errorf("Answer = %q, StopReason = %v; want empty and Completed", res.Answer, res.StopReason)
+				if res.Answer != "" || res.StopReason != tc.wantStop {
+					t.Errorf("Answer = %q, StopReason = %v; want empty and %v", res.Answer, res.StopReason, tc.wantStop)
 				}
 				if n := countKind(res.Events, "final_answer_retry"); n != 0 {
 					t.Errorf("events = %s, want no retry", eventLog(res.Events))
