@@ -397,7 +397,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 					return res, cerr
 				}
 				res.Answer = ""
-				res.StopReason = Completed
+				res.StopReason = finalStopReason(res.Steps[len(res.Steps)-1].Response)
 				res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
 				return res, nil
 			}
@@ -547,6 +547,7 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			return res, err
 		}
 		resp := modelResult.Response
+		resp.FinishReason = provider.NormalizeFinishReason(resp.FinishReason)
 		res.Usage = addUsage(res.Usage, resp.Usage)
 
 		// #436: inspect before the turn is recorded or published. A blocked
@@ -614,9 +615,16 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
 			return res, nil
 		}
-		if recovering {
-			// #767: the recovery step always ends the run. Its tool calls are
-			// dropped undispatched, and a blank reply leaves no empty turn.
+		// Keep the full reply in the step record. Only complete calls from
+		// a length-limited batch may reach dispatch or the next prompt.
+		cutOffCalls := false
+		if !recovering && len(resp.ToolCalls) > 0 && resp.Finish().Reason == provider.FinishLength {
+			resp.ToolCalls = slices.DeleteFunc(slices.Clone(resp.ToolCalls), incompleteToolCall)
+			cutOffCalls = len(resp.ToolCalls) == 0
+		}
+		if recovering || cutOffCalls {
+			// A tool-free recovery or an unfinished tool request ends the
+			// run. Neither should leave a blank turn or start another retry.
 			if strings.TrimSpace(resp.Content) != "" {
 				accepted := resp
 				accepted.ToolCalls = nil
@@ -666,10 +674,18 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 	return res, nil
 }
 
+// incompleteToolCall checks the structure of a call at the token limit.
+// Native Ollama calls can omit the ID and type. Argument schema validation
+// and tool lookup still belong to the ordinary dispatch path.
+func incompleteToolCall(c provider.ToolCall) bool {
+	return (c.Type != "" && c.Type != "function") ||
+		strings.TrimSpace(c.Function.Name) == "" || !c.HasObjectArguments()
+}
+
 // finalStopReason returns Truncated when a final model reply ended because of
 // the output token limit ("length"), and Completed otherwise (#793).
 func finalStopReason(resp provider.ChatResponse) StopReason {
-	if resp.FinishReason == "length" {
+	if resp.Finish().Reason == provider.FinishLength {
 		return Truncated
 	}
 	return Completed

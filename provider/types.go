@@ -190,6 +190,13 @@ type ToolCall struct {
 	Function ToolCallFunction `json:"function"`
 }
 
+// HasObjectArguments reports whether the arguments form a complete JSON
+// object. Adapters may preserve incomplete JSON as a quoted string.
+func (c ToolCall) HasObjectArguments() bool {
+	args := bytes.TrimSpace(c.Function.Arguments)
+	return len(args) > 0 && args[0] == '{' && json.Valid(args)
+}
+
 // ToolCallFunction holds the name and parsed arguments of a tool call.
 type ToolCallFunction struct {
 	Index     int             `json:"index"`
@@ -241,10 +248,9 @@ type ChatResponse struct {
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 	Done      bool       `json:"done"`
 	Partial   bool       `json:"partial,omitempty"`
-	// FinishReason is the server's reason the generation ended ("stop",
-	// "length", "tool_calls", "content_filter", ...), mapped from
-	// openai-compat finish_reason and Ollama done_reason. Empty when the
-	// provider reports nothing or on a cancelled partial.
+	// FinishReason maps finish_reason or done_reason to a known reason or
+	// "unknown". Empty when unreported or on a cancelled partial. Use Finish
+	// to distinguish those cases from a reported but unknown reason.
 	FinishReason string        `json:"finish_reason,omitempty"`
 	Usage        Usage         `json:"usage,omitempty"`
 	Latency      LatencyInfo   `json:"latency,omitempty"`
@@ -277,9 +283,8 @@ type GenerateResponse struct {
 	Response string `json:"response"`
 	Done     bool   `json:"done"`
 	Partial  bool   `json:"partial,omitempty"`
-	// FinishReason is the server's reason the generation ended ("stop",
-	// "length", ...), mapped from openai-compat finish_reason and Ollama
-	// done_reason. Empty when unreported or on a cancelled partial.
+	// FinishReason has the same mapping as ChatResponse.FinishReason.
+	// Use Finish for the classification and reporting flag.
 	FinishReason string                `json:"finish_reason,omitempty"`
 	Usage        Usage                 `json:"usage,omitempty"`
 	Latency      LatencyInfo           `json:"latency,omitempty"`

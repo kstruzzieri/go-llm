@@ -240,7 +240,7 @@ func (p *Provider) Chat(ctx context.Context, req provider.ChatRequest) (*provide
 		Done:      true,
 		Usage:     u,
 
-		FinishReason: resp.Choices[0].FinishReason,
+		FinishReason: provider.NormalizeFinishReason(resp.Choices[0].FinishReason),
 	}, nil
 }
 
@@ -413,7 +413,7 @@ func (p *Provider) ChatStream(ctx context.Context, req provider.ChatRequest, fn 
 		}
 		if choice.FinishReason != nil {
 			finished = true
-			finishReason = *choice.FinishReason
+			finishReason = provider.NormalizeFinishReason(*choice.FinishReason)
 			if err := parser.Flush(); err != nil {
 				callbackErr = err
 				break
@@ -510,7 +510,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 		Provider:     p.name,
 		Response:     text,
 		Done:         true,
-		FinishReason: resp.Choices[0].FinishReason,
+		FinishReason: provider.NormalizeFinishReason(resp.Choices[0].FinishReason),
 		Usage: provider.Usage{
 			PromptTokens:     resp.Usage.PromptTokens,
 			CompletionTokens: resp.Usage.CompletionTokens,
@@ -578,7 +578,7 @@ func (p *Provider) GenerateStream(ctx context.Context, req provider.GenerateRequ
 		isFinal := choice.FinishReason != nil
 		var finishReason string
 		if isFinal {
-			finishReason = *choice.FinishReason
+			finishReason = provider.NormalizeFinishReason(*choice.FinishReason)
 		}
 
 		resp := provider.GenerateResponse{

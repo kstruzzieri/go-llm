@@ -2,7 +2,6 @@ package probers
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -165,7 +164,7 @@ func streamAnswers(final provider.ChatResponse, recipe fingerprint.ProbeRecipe, 
 		tool = probeYes("tool_call", fingerprint.DetailToolCalled)
 	case misidentified || complete > 0:
 		tool = toolAttempt(fingerprint.DetailToolCallInvalid)
-	case final.FinishReason == "length":
+	case final.Finish().Reason == provider.FinishLength:
 		tool = toolAttempt(fingerprint.DetailCutOff)
 	case calls > 0:
 		tool = toolAttempt(fingerprint.DetailToolCallInvalid)
@@ -192,11 +191,8 @@ func toolAttempt(detail string) fingerprint.ProbeAnswer {
 }
 
 // completeToolCall reports whether c meets the probe's certification rule:
-// the expected name, a call ID, function type, and arguments that, trimmed,
-// are a JSON object. The dispatcher checks only the name and json.Valid, so
-// this is the stricter of the two on purpose.
+// the expected name, a call ID, explicit function type, and object arguments.
 func completeToolCall(c provider.ToolCall, expectedName string) bool {
-	args := bytes.TrimSpace(c.Function.Arguments)
 	return c.Function.Name == expectedName && c.ID != "" && c.Type == "function" &&
-		len(args) > 0 && args[0] == '{' && json.Valid(args)
+		c.HasObjectArguments()
 }

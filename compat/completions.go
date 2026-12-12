@@ -281,15 +281,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Forward the upstream finish_reason when reported; otherwise derive from
-	// usage ("length" when MaxTokens was set and exhausted, else "stop").
-	finish := resp.FinishReason
-	if finish == "" {
-		finish = "stop"
-		if req.MaxTokens != nil && *req.MaxTokens > 0 && resp.Usage.CompletionTokens >= *req.MaxTokens {
-			finish = "length"
-		}
-	}
+	finish := finishReason(resp.Finish(), false, resp.Usage.CompletionTokens, rr.Options.NumPredict)
 
 	id := completionResponseID(r.Context())
 	routeReason := ""
@@ -420,13 +412,7 @@ func (s *Server) serveCompletionsStream(w http.ResponseWriter, r *http.Request, 
 		var finish *string
 		if chunk.Done {
 			sawDone = true
-			reason := chunk.FinishReason
-			if reason == "" {
-				reason = "stop"
-				if rr.Options.NumPredict > 0 && chunk.Usage.CompletionTokens >= rr.Options.NumPredict {
-					reason = "length"
-				}
-			}
+			reason := finishReason(chunk.Finish(), false, chunk.Usage.CompletionTokens, rr.Options.NumPredict)
 			finish = &reason
 			if chunk.Confidence != nil {
 				v := chunk.Confidence.Score

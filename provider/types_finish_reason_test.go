@@ -46,6 +46,42 @@ func TestGenerateResponse_FinishReasonJSON(t *testing.T) {
 	}
 }
 
+func TestResponseFinish(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want FinishInfo
+	}{
+		{"", FinishInfo{Reason: FinishUnknown}},
+		{"stop", FinishInfo{Reason: FinishStop, Reported: true}},
+		{"length", FinishInfo{Reason: FinishLength, Reported: true}},
+		{"tool_calls", FinishInfo{Reason: FinishToolCalls, Reported: true}},
+		{"content_filter", FinishInfo{Reason: FinishContentFilter, Reported: true}},
+		{"unknown", FinishInfo{Reason: FinishUnknown, Reported: true}},
+		{"vendor_other", FinishInfo{Reason: FinishUnknown, Reported: true}},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			// Responses from custom providers and previously saved traces
+			// may contain a reason the built-in adapters would normalize.
+			chat := ChatResponse{FinishReason: tc.raw}
+			gen := GenerateResponse{FinishReason: tc.raw}
+			if chat.Finish() != tc.want || gen.Finish() != tc.want {
+				t.Fatalf("chat=%+v, generate=%+v, want %+v", chat.Finish(), gen.Finish(), tc.want)
+			}
+			wire, err := json.Marshal(ChatResponse{FinishReason: NormalizeFinishReason(tc.raw)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var restored ChatResponse
+			if err := json.Unmarshal(wire, &restored); err != nil {
+				t.Fatal(err)
+			}
+			if restored.Finish() != tc.want {
+				t.Errorf("restored=%+v, want %+v", restored.Finish(), tc.want)
+			}
+		})
+	}
+}
+
 func TestOllamaProvider_FinishReason(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -54,6 +90,7 @@ func TestOllamaProvider_FinishReason(t *testing.T) {
 	}{
 		{"length", "length", "length"},
 		{"stop", "stop", "stop"},
+		{"vendor-specific", "vendor_other", "unknown"},
 		{"unreported stays empty", "", ""},
 	}
 	for _, tc := range cases {
@@ -169,6 +206,34 @@ func TestOllamaProvider_FinishReason(t *testing.T) {
 				t.Errorf("GenerateStream Done chunk FinishReason = %q (Done=%t), want %q", last.FinishReason, last.Done, tc.want)
 			}
 		})
+	}
+}
+
+func TestOllamaProvider_LengthToolCallsCollectedOnce(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for _, name := range []string{"first", "second"} {
+			_, _ = fmt.Fprintf(w, `{"model":"m","message":{"tool_calls":[{"function":{"name":%q,"arguments":{}}}]},"done":false}`+"\n", name)
+		}
+		_, _ = fmt.Fprintln(w, `{"model":"m","message":{},"done":true,"done_reason":"length"}`)
+	}))
+	defer srv.Close()
+	p := NewOllamaProvider(ollama.NewClient(ollama.WithBaseURL(srv.URL)), WithThinkMode(ThinkNone))
+	var done ChatResponse
+	cb, getFinal := Collect(func(chunk ChatResponse) error {
+		if chunk.Done {
+			done = chunk
+		}
+		return nil
+	})
+	req := ChatRequest{Model: "m", Messages: []ChatMessage{{Role: "user", Content: "run"}}}
+	if err := p.ChatStream(t.Context(), req, cb); err != nil {
+		t.Fatal(err)
+	}
+	for _, reply := range []ChatResponse{getFinal(), done} {
+		calls := reply.ToolCalls
+		if reply.Finish().Reason != FinishLength || len(calls) != 2 || calls[0].Function.Name != "first" || calls[1].Function.Name != "second" {
+			t.Errorf("want both tool calls once in order, got %+v", reply)
+		}
 	}
 }
 
