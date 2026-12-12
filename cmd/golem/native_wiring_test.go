@@ -272,14 +272,16 @@ func golemWorkspace(t *testing.T) (configPath, root string) {
 
 // withGolem starts golem through run(), the production construction path,
 // with -profile trusted, the policy's -sandbox flags and extra, then calls fn
-// on the session run built and stops the run. It also pins the runtime's
-// policy: run() must hand the golem runtime the selected backend, and its
-// startup permissions: line must name it.
-func withGolem(t *testing.T, configPath, root string, policy agenttools.SandboxConfig, extra []string, fn func(*replSession)) {
+// on the session run built and lets the REPL end on its scripted EOF. It also
+// pins the runtime's policy: run() must hand the golem runtime the selected
+// backend, and its startup permissions: line must name it. It returns the
+// permissions: lines of the -v details (#857: the line moved there; it is
+// drawn at the transition, after fn, so a mount fn made is in it).
+func withGolem(t *testing.T, configPath, root string, policy agenttools.SandboxConfig, extra []string, fn func(*replSession)) []string {
 	t.Helper()
 	args := []string{"-config", configPath, "-root", root, "-profile", "trusted",
 		"-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-rag",
-		"-no-project-context", "-no-git-context", "-no-auto-index"}
+		"-no-project-context", "-no-git-context", "-no-auto-index", "-v"}
 	if nativeSandbox(policy) {
 		args = append(args, "-sandbox", string(policy.Runtime))
 		if policy.AllowNetwork {
@@ -288,7 +290,6 @@ func withGolem(t *testing.T, configPath, root string, policy agenttools.SandboxC
 	}
 	args = append(args, extra...)
 	stdin, stdout, stderr := runTestFiles(t)
-	errStop := errors.New("stop after the wiring probe")
 	runtimeName := "host"
 	if nativeSandbox(policy) {
 		runtimeName = string(policy.Runtime)
@@ -299,14 +300,15 @@ func withGolem(t *testing.T, configPath, root string, policy agenttools.SandboxC
 				t.Errorf("runtime command policy = %q, want %q", got, runtimeName)
 			}
 			fn(sess)
-			return errStop
+			return nil
 		},
 	})
-	if !errors.Is(err, errStop) {
-		t.Fatalf("run %q = %v, want the probe stop\nstderr:\n%s", args, err, readRunTestFile(t, stderr))
+	if err != nil {
+		t.Fatalf("run %q = %v\nstderr:\n%s", args, err, readRunTestFile(t, stderr))
 	}
 	var permissions []string
-	for _, line := range strings.Split(readRunTestFile(t, stderr), "\n") {
+	_, details, _ := strings.Cut(readRunTestFile(t, stderr), "── details")
+	for _, line := range strings.Split(details, "\n") {
 		if strings.HasPrefix(line, "permissions: ") {
 			t.Logf("%s", line)
 			permissions = append(permissions, line)
@@ -315,6 +317,7 @@ func withGolem(t *testing.T, configPath, root string, policy agenttools.SandboxC
 	if len(permissions) == 0 || !strings.Contains(permissions[0], " commands="+runtimeName+" ") {
 		t.Fatalf("startup permissions: lines %q, want the first to carry \" commands=%s \"", permissions, runtimeName)
 	}
+	return permissions
 }
 
 // wiringCase is one probe run first under the host policy and then under the
@@ -639,7 +642,7 @@ func TestNativeWiringToolchainMatrix(t *testing.T) {
 			t.Fatalf("%s: buildVerifier: %v", tc.argv[0], err)
 		}
 		if cmd == nil {
-			t.Logf("%s: path=%s host=%q refused: %s", tc.argv[0], path, strings.TrimSpace(string(version)), notice)
+			t.Logf("%s: path=%s host=%q refused: %s", tc.argv[0], path, strings.TrimSpace(string(version)), notice.text)
 			continue
 		}
 		if err := sess.verifier.Set(cmd); err != nil {

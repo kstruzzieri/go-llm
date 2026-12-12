@@ -81,7 +81,7 @@ func newFixtureAt(t *testing.T, root string, opts fixtureOpts) *fixture {
 	// mount them: the journaled write tools over a per-fixture checkpoint
 	// store, and the foreground plus background exec set over one manager.
 	store := openTestStore(t, f.Root)
-	writeTools, journal, _, err := buildWriteTools(f.Root, store, testStoreGetenv(store))
+	writeTools, journal, err := buildWriteTools(f.Root, store, testStoreGetenv(store), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -18,15 +18,17 @@ import (
 // per-step callbacks so their ordering contract is falsifiable. err, when set,
 // is returned from OnContextAssembly.
 type asmRec struct {
-	events []ContextAssemblyEvent
-	log    []string // "pressure:<step>" / "assembly:<step>" in call order
-	err    error
+	pressure []PressureEvent
+	events   []ContextAssemblyEvent
+	log      []string // "pressure:<step>" / "assembly:<step>" in call order
+	err      error
 }
 
 func (r *asmRec) OnStep(context.Context, StepEvent) error         { return nil }
 func (r *asmRec) OnToolCall(context.Context, ToolCallEvent) error { return nil }
 func (r *asmRec) OnToken(context.Context, TokenEvent) error       { return nil }
 func (r *asmRec) OnPressure(_ context.Context, e PressureEvent) error {
+	r.pressure = append(r.pressure, e)
 	r.log = append(r.log, fmt.Sprintf("pressure:%d", e.Step))
 	return nil
 }
@@ -258,6 +260,11 @@ func TestOnContextAssemblyFollowsOnPressure(t *testing.T) {
 	rec := &asmRec{}
 	if _, err := assemblyRun(t, rec, true, mixedTraceSet(), 0, 2); err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+	for _, event := range rec.events {
+		if event.StartedAt.IsZero() || !event.StartedAt.Equal(rec.pressure[event.Step].StartedAt) {
+			t.Errorf("step %d assembly and pressure disagree on assembly start", event.Step)
+		}
 	}
 	want := []string{"pressure:0", "pressure:1", "assembly:1", "pressure:2", "assembly:2"}
 	if !slices.Equal(rec.log, want) {

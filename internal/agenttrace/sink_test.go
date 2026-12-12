@@ -657,3 +657,71 @@ func TestTelemetryRunSpanCountsEvents(t *testing.T) {
 		})
 	}
 }
+
+func TestTelemetrySinkChildSpanStartedAt(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(125 * time.Millisecond)
+	t2 := t0.Add(250 * time.Millisecond)
+	t3 := t0.Add(375 * time.Millisecond)
+	t4 := t0.Add(500 * time.Millisecond)
+
+	t.Run("emits started_at when non-zero", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "t.jsonl")
+		sink, err := NewTelemetrySink(path, "runS", t0, func() time.Time { return t0.Add(time.Second) })
+		if err != nil {
+			t.Fatalf("NewTelemetrySink: %v", err)
+		}
+		ctx := context.Background()
+		_ = sink.OnPressure(ctx, agent.PressureEvent{Step: 0, StartedAt: t1})
+		_ = sink.OnContextAssembly(ctx, agent.ContextAssemblyEvent{Step: 0, StartedAt: t2})
+		_ = sink.OnStep(ctx, agent.StepEvent{Index: 0, StartedAt: t3, Latency: 100 * time.Millisecond})
+		_ = sink.OnToolResult(ctx, agent.ToolResultEvent{
+			Step:      0,
+			StartedAt: t4,
+			Call:      provider.ToolCall{Function: provider.ToolCallFunction{Name: "read_file"}},
+			Invoked:   true,
+			Latency:   50 * time.Millisecond,
+		})
+		_ = sink.Close()
+
+		want := map[string]string{
+			"runtime_stage":    t1.UTC().Format(time.RFC3339Nano),
+			"context_assembly": t2.UTC().Format(time.RFC3339Nano),
+			"model_step":       t3.UTC().Format(time.RFC3339Nano),
+			"tool_call":        t4.UTC().Format(time.RFC3339Nano),
+		}
+		seen := map[string]bool{}
+		for _, s := range readSpans(t, path) {
+			kind := s["kind"].(string)
+			seen[kind] = true
+			if got := s["started_at"]; got != want[kind] {
+				t.Errorf("%s started_at = %v, want %q", kind, got, want[kind])
+			}
+		}
+		if len(seen) != len(want) {
+			t.Fatalf("seen kinds = %v, want %v", seen, want)
+		}
+	})
+
+	t.Run("omits started_at when zero for v2 byte identity", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "t.jsonl")
+		sink, err := NewTelemetrySink(path, "runZ", t0, func() time.Time { return t0 })
+		if err != nil {
+			t.Fatalf("NewTelemetrySink: %v", err)
+		}
+		ctx := context.Background()
+		_ = sink.OnPressure(ctx, agent.PressureEvent{Step: 0})
+		_ = sink.OnContextAssembly(ctx, agent.ContextAssemblyEvent{Step: 0})
+		_ = sink.OnStep(ctx, agent.StepEvent{Index: 0})
+		_ = sink.OnToolResult(ctx, agent.ToolResultEvent{Step: 0, Call: provider.ToolCall{Function: provider.ToolCallFunction{Name: "read_file"}}})
+		_ = sink.Close()
+
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"started_at"`) {
+			t.Fatalf("zero StartedAt must omit started_at:\n%s", raw)
+		}
+	})
+}

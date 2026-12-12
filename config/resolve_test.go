@@ -611,3 +611,89 @@ func TestConfig_RoleChain_CycleErrors(t *testing.T) {
 		t.Fatal("RoleChain(cycle) = nil error, want error")
 	}
 }
+
+func TestRoleChainEntriesSharedSelector(t *testing.T) {
+	cfg := &Config{
+		Models: map[string]ModelConfig{
+			"agent": {Name: "main", Provider: "local", Fallbacks: []string{"a", "b"}},
+			"a":     {Name: "m", Provider: "p"},
+			"b":     {Name: "m", Provider: "p"},
+		},
+	}
+	got, err := cfg.RoleChainEntries("agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ChainEntry{
+		{Selector: "local/main", Roles: []string{"agent"}},
+		{Selector: "p/m", Roles: []string{"a", "b"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("entries = %+v, want %+v", got, want)
+	}
+}
+
+func TestRoleChainEntriesDiamond(t *testing.T) {
+	cfg := &Config{
+		Models: map[string]ModelConfig{
+			"top":   {Name: "t", Provider: "p", Fallbacks: []string{"left", "right"}},
+			"left":  {Name: "l", Provider: "p", Fallbacks: []string{"base"}},
+			"right": {Name: "r", Provider: "p", Fallbacks: []string{"base"}},
+			"base":  {Name: "b", Provider: "p"},
+		},
+	}
+	got, err := cfg.RoleChainEntries("top")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ChainEntry{
+		{Selector: "p/t", Roles: []string{"top"}},
+		{Selector: "p/l", Roles: []string{"left"}},
+		{Selector: "p/b", Roles: []string{"base"}},
+		{Selector: "p/r", Roles: []string{"right"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("entries = %+v, want %+v (base reached twice must be listed once)", got, want)
+	}
+}
+
+func TestRoleChainMatchesEntries(t *testing.T) {
+	fixtures := map[string]*Config{
+		"linear": {Models: map[string]ModelConfig{
+			"coding": {Name: "coder", Provider: "local", Fallbacks: []string{"fast"}},
+			"fast":   {Name: "speedy", Provider: "local"},
+		}},
+		"shared": {Models: map[string]ModelConfig{
+			"agent": {Name: "main", Provider: "local", Fallbacks: []string{"a", "b"}},
+			"a":     {Name: "m", Provider: "p"},
+			"b":     {Name: "m", Provider: "p"},
+		}},
+		"diamond": {Models: map[string]ModelConfig{
+			"top":   {Name: "t", Provider: "p", Fallbacks: []string{"left", "right"}},
+			"left":  {Name: "l", Provider: "p", Fallbacks: []string{"base"}},
+			"right": {Name: "r", Provider: "p", Fallbacks: []string{"base"}},
+			"base":  {Name: "b", Provider: "p"},
+		}},
+		"unset-provider": {Models: map[string]ModelConfig{"x": {Name: "m"}}},
+	}
+	roles := map[string]string{"linear": "coding", "shared": "agent", "diamond": "top", "unset-provider": "x"}
+	for name, cfg := range fixtures {
+		t.Run(name, func(t *testing.T) {
+			chain, err := cfg.RoleChain(roles[name])
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := cfg.RoleChainEntries(roles[name])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sels []string
+			for _, e := range entries {
+				sels = append(sels, e.Selector)
+			}
+			if !reflect.DeepEqual(chain, sels) {
+				t.Fatalf("RoleChain = %v, entries' selectors = %v", chain, sels)
+			}
+		})
+	}
+}

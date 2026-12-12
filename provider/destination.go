@@ -26,6 +26,10 @@ var ErrDestinationInvalid = errors.New("provider: invalid destination")
 // denied destination is a policy outcome, not an unreachable server.
 var ErrDestinationDenied = errors.New("provider: destination denied")
 
+// ErrRedirectRefused marks a redirect the destination guard refused. It wraps
+// ErrDestinationDenied and carries no address from the response.
+var ErrRedirectRefused = fmt.Errorf("%w: redirect refused by destination guard", ErrDestinationDenied)
+
 // Destination is the canonical identity of one reachable model endpoint:
 // a provider key plus its normalized base URL. Credentials, model names, and
 // use cases are deliberately excluded, so the identity is safe to render and
@@ -79,14 +83,35 @@ func (d Destination) String() string { return d.provider + "/" + d.baseURL }
 // error below includes the raw input.
 func NewDestination(providerName, rawBaseURL string) (Destination, error) {
 	if err := validateDestinationProviderName(providerName); err != nil {
-		return Destination{}, fmt.Errorf("%w: %s", ErrDestinationInvalid, err)
+		return Destination{}, &DestinationInputError{Rule: "provider name is invalid", message: fmt.Sprintf("%s: %s", ErrDestinationInvalid, err)}
 	}
-	canonical, local, err := canonicalizeEndpoint(rawBaseURL)
-	if err != nil {
-		return Destination{}, fmt.Errorf("%w: provider %q: %s", ErrDestinationInvalid, providerName, err)
+	canonical, local, rule := canonicalizeEndpoint(rawBaseURL)
+	if rule != "" {
+		return Destination{}, &DestinationInputError{
+			URLProvider: providerName,
+			Rule:        rule,
+			message:     fmt.Sprintf("%s: provider %q: %s", ErrDestinationInvalid, providerName, rule),
+		}
 	}
 	return Destination{provider: providerName, baseURL: canonical, local: local}, nil
 }
+
+// DestinationInputError identifies an invalid provider name or base URL.
+// Rule is a fixed diagnostic suitable for display. Error retains the
+// original diagnostic, which may include the provider name.
+type DestinationInputError struct {
+	// URLProvider identifies the configured provider when its URL failed
+	// validation. It is empty when the provider name itself was invalid.
+	URLProvider string
+	Rule        string
+	message     string
+}
+
+// Error returns the original destination validation message.
+func (e *DestinationInputError) Error() string { return e.message }
+
+// Unwrap identifies all such refusals as ErrDestinationInvalid.
+func (e *DestinationInputError) Unwrap() error { return ErrDestinationInvalid }
 
 // validateDestinationProviderName accepts a strict SUBSET of what
 // config.ValidateProviderName accepts. The rule is duplicated rather than
@@ -153,50 +178,54 @@ func ParseDestinationFlag(s string) (Destination, error) {
 // (default port, trailing slash, case, IP notation) share a form; localhost and
 // 127.0.0.1 do not. Errors never contain the URL.
 func CanonicalEndpoint(rawBaseURL string) (canonical string, local bool, err error) {
-	return canonicalizeEndpoint(rawBaseURL)
+	canonical, local, rule := canonicalizeEndpoint(rawBaseURL)
+	if rule != "" {
+		return "", false, errors.New(rule)
+	}
+	return canonical, local, nil
 }
 
 // canonicalizeEndpoint implements DestinationSchemeVersion. Its output is a
 // fixed point: canonicalizing an already-canonical value returns it unchanged,
 // so a key derived on a later pass always matches the grant issued earlier.
-// Returned errors never contain raw.
-func canonicalizeEndpoint(raw string) (canonical string, local bool, err error) {
+// A nonempty rule is the fixed reason for rejecting the URL. It never contains raw.
+func canonicalizeEndpoint(raw string) (canonical string, local bool, rule string) {
 	if raw == "" {
-		return "", false, errors.New("base URL is empty")
+		return "", false, "base URL is empty"
 	}
 	// url.ParseRequestURI does not split fragments; it would fold "#frag" into
 	// the path and we would canonicalize a destination the user never wrote.
 	// Reject on the raw text instead. An escaped "%23" carries no literal "#"
 	// and is unaffected.
 	if strings.Contains(raw, "#") {
-		return "", false, errors.New("base URL must not carry a fragment")
+		return "", false, "base URL must not carry a fragment"
 	}
 	u, err := url.ParseRequestURI(raw)
 	if err != nil {
-		return "", false, errors.New("base URL is not an absolute URL")
+		return "", false, "base URL is not an absolute URL"
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", false, errors.New("base URL scheme must be http or https")
+		return "", false, "base URL scheme must be http or https"
 	}
 	if u.Opaque != "" {
-		return "", false, errors.New("base URL must not be opaque")
+		return "", false, "base URL must not be opaque"
 	}
 	if u.User != nil {
-		return "", false, errors.New("base URL must not carry userinfo")
+		return "", false, "base URL must not carry userinfo"
 	}
 	if u.RawQuery != "" || u.ForceQuery {
-		return "", false, errors.New("base URL must not carry a query")
+		return "", false, "base URL must not carry a query"
 	}
 	host := strings.ToLower(u.Hostname())
 	if host == "" {
-		return "", false, errors.New("base URL must include a host")
+		return "", false, "base URL must include a host"
 	}
 	// An IPv6 zone ID is meaningless as a consent identity, and its escaped
 	// form ("%25en0" -> "%en0") would make the canonical output fail its own
 	// re-normalization, breaking the fixed-point property.
 	if strings.Contains(host, "%") {
-		return "", false, errors.New("base URL host must not carry a zone ID")
+		return "", false, "base URL host must not carry a zone ID"
 	}
 	// Equivalent IP spellings are the same endpoint, so collapsing them is a
 	// safe merge: "::1" and "0:0:0:0:0:0:0:1" must not become two grants.
@@ -223,10 +252,10 @@ func canonicalizeEndpoint(raw string) (canonical string, local bool, err error) 
 	// reject. Both spellings are checked: a server may resolve "%2e%2e" as a
 	// dot segment even though the escaped form does not look like one.
 	if hasDotSegment(path) || hasDotSegment(strings.TrimRight(u.Path, "/")) {
-		return "", false, errors.New("base URL path must not contain \".\" or \"..\" segments")
+		return "", false, "base URL path must not contain \".\" or \"..\" segments"
 	}
 	local = host == "localhost" || (ip != nil && ip.IsLoopback())
-	return scheme + "://" + hostPart + path, local, nil
+	return scheme + "://" + hostPart + path, local, ""
 }
 
 // hasDotSegment reports whether any "/"-separated segment is "." or "..".

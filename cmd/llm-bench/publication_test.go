@@ -10,6 +10,27 @@ import (
 	"testing"
 )
 
+// TestPublicationTargetsAliasUnderPWDAlias pins #907's second caller: two
+// publication targets that do not exist yet compare by the identity of the
+// directory they would be created in, not by its spelling.
+func TestPublicationTargetsAliasUnderPWDAlias(t *testing.T) {
+	real, _ := makePWDAliasFixture(t)
+	inspect := func(path string) publicationTarget {
+		t.Helper()
+		target, err := inspectFilePublicationTarget(path)
+		if err != nil {
+			t.Fatalf("inspectFilePublicationTarget(%q): %v", path, err)
+		}
+		return target
+	}
+	if !publicationTargetsAlias(inspect("new.json"), inspect(filepath.Join(real, "new.json"))) {
+		t.Error("new.json under a PWD alias and its physical spelling do not alias")
+	}
+	if publicationTargetsAlias(inspect("new.json"), inspect(filepath.Join(real, "other.json"))) {
+		t.Error("new.json and other.json alias")
+	}
+}
+
 func TestPublishFileSetStageFailurePreservesExistingFiles(t *testing.T) {
 	dir := t.TempDir()
 	oldPath := filepath.Join(dir, "old.json")

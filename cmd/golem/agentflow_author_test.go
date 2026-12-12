@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -1089,10 +1092,21 @@ func TestRunAgentflowAuthor_InstallsProofStateReadGuard(t *testing.T) {
 	if err := runAgentflowAuthorWithClient(context.Background(), &out, &errb, nil, sess, flags{goal: "x", goalSet: true}, root, &stubLocker{}, fixedApprover(true)); err != nil {
 		t.Fatal(err)
 	}
-	// The .agent read must have been denied (guard wired), not served. The
-	// workspace collapses guard vetoes to the stable scope-denial message so
-	// host policy text never reaches model-visible output.
-	if !strings.Contains(errb.String(), "path denied by workspace policy") {
+	// The .agent read must have been denied (guard wired), not served. A served
+	// read prints "< N lines"; a denial prints a bare "< error" (the human line
+	// never carries tool text, #917), and the model sees the stable
+	// scope-denial message.
+	// The model's own tool result still names the guard's denial.
+	var modelSaw bool
+	for _, m := range caller.lastRequest.Messages {
+		if m.Role == "tool" && strings.Contains(m.Content, "path denied by workspace policy") {
+			modelSaw = true
+		}
+	}
+	if !modelSaw {
+		t.Errorf("model did not receive the guard's denial; guard not wired? messages: %+v", caller.lastRequest.Messages)
+	}
+	if !strings.Contains(errb.String(), "< error\n") {
 		t.Errorf("planner did not deny the .agent read; guard not wired?\nstderr:\n%s", errb.String())
 	}
 	// The flow still locks after the denied read + valid submission.
@@ -1192,6 +1206,122 @@ func TestRunAgentflowAuthor_WorkflowProbeFailsBeforeModel(t *testing.T) {
 	}
 	if client.probes != 1 || client.workflowProbes != 1 || caller.i != 0 || client.recommendations != 0 || client.inits != 0 {
 		t.Fatalf("workflow probe failure crossed boundary: client=%+v model=%d", client, caller.i)
+	}
+}
+
+// goalProbeReply is one scripted AgentFlow reply.
+type goalProbeReply struct {
+	stdout string
+	exit   int
+	err    error
+}
+
+// goalProbeHelp lists every command Probe and ProbeWorkflow require.
+const goalProbeHelp = "usage: agentflow {init,init-execution,lock-plan,record-file-change,run,finish-step,finish-run,next-step,next-action,doctor,status,recommend-workflow,workflow-contract}"
+
+// goalProbeRunner answers -goal's probes as a supported AgentFlow with every
+// command and flag they require, except the replies keyed by argv. Its stderr
+// holds the marker. The argv named by interrupt sends on interrupts, then
+// waits for the loop's cancel and fails with an error that is not one.
+type goalProbeRunner struct {
+	replies    map[string]goalProbeReply
+	interrupt  string
+	interrupts chan<- struct{}
+}
+
+func (r goalProbeRunner) Run(ctx context.Context, args []string, _ []byte) ([]byte, []byte, int, error) {
+	key := strings.Join(args, " ")
+	if key == r.interrupt {
+		r.interrupts <- struct{}{}
+		<-ctx.Done()
+		return nil, nil, 0, errors.New(hostileText)
+	}
+	reply, ok := r.replies[key]
+	switch {
+	case ok:
+	case key == "--version":
+		reply.stdout = "agentflow 1.3.0\n"
+	case key == "--help":
+		reply.stdout = goalProbeHelp
+	default:
+		reply.stdout = "--root --json --from-json --agent --step --attempt --path --gate --confirm-risk --reason --explain --stdin --selected-profile"
+	}
+	return []byte(reply.stdout), []byte(hostileText), reply.exit, reply.err
+}
+
+// TestGoalProbesNameGolemWords: a failed -goal probe reaches main's line as
+// golem's sentence and one safe cause (#917): an incompatibility from its
+// typed fields, a launch failure's errno words, and the sentence alone for a
+// nonzero --help exit. Error() is unchanged; an interrupt seen only through
+// the loop's context still reads as an interrupt.
+func TestGoalProbesNameGolemWords(t *testing.T) {
+	eacces := &fs.PathError{Op: "fork/exec", Path: "/opt/" + hostileMarker + "/agentflow", Err: syscall.EACCES}
+	const unavailable, routing = "agentflow is unavailable", "agentflow workflow routing is unavailable"
+	for _, tt := range []struct {
+		name          string
+		replies       map[string]goalProbeReply
+		line, wantErr string
+	}{
+		{"probe nonzero top-level help", map[string]goalProbeReply{"--help": {exit: 2}}, unavailable,
+			"agentflow unavailable: agentflow unavailable (--help failed): exit 2"},
+		{"probe nonzero help", map[string]goalProbeReply{"lock-plan --help": {exit: 2}}, unavailable,
+			"agentflow unavailable: agentflow lock-plan --help failed: exit 2"},
+		{"probe missing subcommand", map[string]goalProbeReply{"--help": {stdout: strings.Replace(goalProbeHelp, "lock-plan,", "", 1)}},
+			unavailable + ": agentflow lacks lock-plan; upgrade AgentFlow",
+			"agentflow unavailable: agentflow is missing required subcommands: lock-plan (upgrade Agentflow)"},
+		{"probe missing flag", map[string]goalProbeReply{"lock-plan --help": {stdout: "usage: lock-plan [--json]"}},
+			unavailable + ": agentflow lacks lock-plan --from-json; upgrade AgentFlow",
+			"agentflow unavailable: agentflow lock-plan --from-json unavailable (upgrade Agentflow)"},
+		{"probe launch failure", map[string]goalProbeReply{"--version": {err: eacces}}, unavailable + ": permission denied",
+			"agentflow unavailable: agentflow unavailable (--version failed): " + eacces.Error()},
+		{"workflow nonzero help", map[string]goalProbeReply{"recommend-workflow --help": {exit: 2}}, routing,
+			"agentflow workflow routing unavailable: agentflow recommend-workflow --help failed: exit 2"},
+		{"workflow missing subcommand", map[string]goalProbeReply{"--help": {stdout: strings.Replace(goalProbeHelp, "recommend-workflow,", "", 1)}},
+			routing + ": agentflow lacks recommend-workflow; upgrade AgentFlow",
+			"agentflow workflow routing unavailable: agentflow is missing required workflow subcommand: recommend-workflow (upgrade Agentflow)"},
+		{"workflow missing flag", map[string]goalProbeReply{"recommend-workflow --help": {stdout: "--stdin --json --reason"}},
+			routing + ": agentflow lacks recommend-workflow --selected-profile; upgrade AgentFlow",
+			"agentflow workflow routing unavailable: agentflow recommend-workflow --selected-profile unavailable (upgrade Agentflow)"},
+		{"workflow launch failure", map[string]goalProbeReply{"recommend-workflow --help": {err: eacces}}, routing + ": permission denied",
+			"agentflow workflow routing unavailable: agentflow recommend-workflow --help failed: " + eacces.Error()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			caller := &scriptCaller{}
+			sess := newTestSession(t, caller, root)
+			err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, nil, sess, flags{goal: "x", goalSet: true},
+				root, agentflow.NewClient(goalProbeRunner{replies: tt.replies}, root), nil)
+			if err == nil || err.Error() != tt.wantErr || errors.Unwrap(err) == nil {
+				t.Fatalf("err = %v, want %q wrapping the probe's error", err, tt.wantErr)
+			}
+			if facts := firstHumanFacts(err); len(facts) != 1 {
+				t.Errorf("facts = %q, want one", facts)
+			}
+			var stderr bytes.Buffer
+			if code := finishCLI(err, fatalContext{}, &stderr); code != 1 {
+				t.Errorf("exit = %d, want 1", code)
+			}
+			assertNoHostile(t, stderr.String())
+			if want := "golem: " + tt.line + "\n"; stderr.String() != want {
+				t.Errorf("stderr = %q, want %q", stderr.String(), want)
+			}
+			if caller.i != 0 {
+				t.Errorf("a failed probe reached the model")
+			}
+		})
+	}
+
+	for _, argv := range []string{"--version", "recommend-workflow --help"} {
+		t.Run("interrupt during "+argv, func(t *testing.T) {
+			root := t.TempDir()
+			interrupts := make(chan struct{}, 1)
+			runner := goalProbeRunner{interrupt: argv, interrupts: interrupts}
+			err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, interrupts, newTestSession(t, &scriptCaller{}, root),
+				flags{goal: "x", goalSet: true}, root, agentflow.NewClient(runner, root), nil)
+			if !errors.Is(err, errPlannerInterrupted) {
+				t.Fatalf("err = %v, want errPlannerInterrupted", err)
+			}
+		})
 	}
 }
 
@@ -1345,8 +1475,10 @@ func TestRunAgentflowAuthor_ExhaustionReportsDiagnostics(t *testing.T) {
 	if client.locks != 2 {
 		t.Fatalf("bounded repair should use both submissions; lock attempts = %d", client.locks)
 	}
-	if !strings.Contains(errb.String(), "validation_error") || !strings.Contains(errb.String(), "steps[0].files must be non-empty") {
-		t.Fatalf("stderr missing rendered diagnostics:\n%s", errb.String())
+	// #917 K5: the human line counts the diagnostics and names their codes;
+	// the messages go to the model only.
+	if !strings.Contains(errb.String(), "plan rejected: 1 problem (validation_error)\n") || strings.Contains(errb.String(), "steps[0].files must be non-empty") {
+		t.Fatalf("stderr missing the rejected-plan summary:\n%s", errb.String())
 	}
 }
 
@@ -1673,4 +1805,116 @@ func TestRunAgentflowAuthor_DenialOnLastStepIsNotReportedAsStop(t *testing.T) {
 	if !errors.Is(err, errPlannerApprovalDenied) || strings.Contains(err.Error(), "agent run stopped") {
 		t.Fatalf("err = %v, want the approval denial without a stop reason", err)
 	}
+}
+
+// TestRejectedPlanSummaryCleansCodes: the human rejected-plan summary counts
+// every diagnostic and names each code once, in first-seen order, escaped and
+// capped; the messages never print (#917 K5).
+func TestRejectedPlanSummaryCleansCodes(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		diags []agentflow.Diagnostic
+		want  string
+	}{
+		{"deduplicated in first-seen order", []agentflow.Diagnostic{
+			{Code: "B", Message: hostileText}, {Code: "A", Message: hostileText}, {Code: "B", Message: hostileText},
+		}, "plan rejected: 3 problems (B, A)\n"},
+		{"escaped and capped", []agentflow.Diagnostic{
+			{Code: hostileEscape + "\n" + strings.Repeat("c", 300), Message: hostileText},
+		}, "plan rejected: 1 problem (" + `\x1b[31m\n` + strings.Repeat("c", 89) + "…)\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := rejectedPlanSummary(tt.diags)
+			if got != tt.want {
+				t.Fatalf("summary = %q\nwant      %q", got, tt.want)
+			}
+			assertNoHostile(t, got)
+		})
+	}
+}
+
+// TestGoalRejectedPlanLine: -goal's exhausted planner prints one summary line
+// of counts and codes, while the model still received every diagnostic's
+// message (#917 K5).
+func TestGoalRejectedPlanLine(t *testing.T) {
+	root := t.TempDir()
+	verr := &agentflow.CommandError{Cmd: "lock-plan", Exit: 1, Errors: []agentflow.StructuredError{
+		{Code: "validation_error", Message: "steps[0].files " + hostileMarker + hostileEscape},
+		{Code: "validation_error", Message: "cycle through " + hostileMarker},
+	}}
+	client := &stubLocker{lockErrs: []error{verr, verr}}
+	caller := &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t)), submitPlanCall(validIRJSON(t))}}
+	sess := newTestSession(t, caller, root)
+	var out, errb bytes.Buffer
+	err := runAgentflowAuthorWithClient(context.Background(), &out, &errb, nil, sess, flags{goal: "x", goalSet: true}, root, client, fixedApprover(true))
+	if !errors.Is(err, errPlannerRejected) {
+		t.Fatalf("err = %v, want errPlannerRejected", err)
+	}
+	const line = "plan rejected: 2 problems (validation_error)\n"
+	if !strings.HasSuffix(errb.String(), line) || strings.Count(errb.String(), "plan rejected") != 1 {
+		t.Fatalf("stderr does not end in the one summary line %q:\n%s", line, errb.String())
+	}
+	assertNoHostile(t, errb.String())
+	// The model's retry message is unchanged: the same renderer the B0 pin
+	// freezes, every message whole, inside the agent's untrusted-data fence.
+	const toModel = "plan rejected; fix these and resubmit:\n- [validation_error] steps[0].files SECRET-MARKER-917\x1b[31m\n- [validation_error] cycle through SECRET-MARKER-917\n"
+	found := false
+	for _, m := range caller.lastRequest.Messages {
+		if m.Role == "tool" && m.ToolName == submitPlanToolName && strings.Contains(m.Content, toModel) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the model did not receive the rejected plan's diagnostics %q: %+v", toModel, caller.lastRequest.Messages)
+	}
+}
+
+// TestDeniedPlanSaveKeepsRepair: a denied plan that could not be saved keeps
+// the denial and the save's errno words on main's line; the save error stays
+// out of the chain, as today's %v left it (#917).
+func TestDeniedPlanSaveKeepsRepair(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture moves the save through TMPDIR, which os.TempDir reads only on Unix, and its path holds an escape byte Windows file names refuse")
+	}
+	missing := missingPathWords(t)
+	root := t.TempDir()
+	caller := &scriptCaller{responses: []agent.ModelResult{submitPlanCall(validIRJSON(t))}}
+	sess := newTestSession(t, caller, root)
+	// The planner lock is taken in the temp directory first, so the denial
+	// moves TMPDIR to a missing directory only when it is asked.
+	tmp := filepath.Join(t.TempDir(), hostileText, "missing")
+	t.Setenv("TMPDIR", os.Getenv("TMPDIR"))
+	deny := denyingApprover(func() { _ = os.Setenv("TMPDIR", tmp) })
+
+	err := runAgentflowAuthorWithClient(context.Background(), io.Discard, io.Discard, nil, sess, flags{goal: "x", goalSet: true}, root, &stubLocker{}, deny)
+	if !errors.Is(err, errPlannerApprovalDenied) {
+		t.Fatalf("err = %v, want approval denied", err)
+	}
+	head := "plan approval denied; plan was not locked (failed to save the denied plan for reference: create denied plan file: open " + tmp + "/golem-denied-plan-"
+	if msg := err.Error(); !strings.HasPrefix(msg, head) || !strings.HasSuffix(msg, ".json: "+missing+")") {
+		t.Fatalf("Error() = %q, want today's text", msg)
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("the save error joined the chain: %v", err)
+	}
+	if got := errors.Unwrap(err); got != errPlannerApprovalDenied {
+		t.Fatalf("Unwrap = %v, want errPlannerApprovalDenied", got)
+	}
+	var stderr bytes.Buffer
+	if code := finishCLI(err, fatalContext{}, &stderr); code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	want := "golem: plan approval denied; plan was not locked; the denied plan could not be saved for reference (" + missing + ")\n"
+	if stderr.String() != want {
+		t.Fatalf("main's line = %q\nwant          %q", stderr.String(), want)
+	}
+}
+
+// denyingApprover denies every call after running its hook.
+type denyingApprover func()
+
+func (a denyingApprover) Approve(context.Context, provider.ToolCall, string) (bool, error) {
+	a()
+	return false, nil
 }

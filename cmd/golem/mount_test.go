@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,7 +19,9 @@ import (
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
+	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/signing"
 )
 
 // Pins fragment ORDER and separators against the real fragment functions.
@@ -530,7 +533,7 @@ func TestAllowWriteFailsClosedAfterConstruction(t *testing.T) {
 	before, system := strings.Join(names(sess.tools), ","), sess.baseSystem
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-	if !strings.Contains(out.String(), "writes not enabled: runtime:") || !strings.Contains(out.String(), "edit_file") {
+	if !strings.HasSuffix(out.String(), "writes not enabled: runtime: the write tools could not be installed\n") {
 		t.Fatalf("out = %q", out.String())
 	}
 	if sess.allowWrite || sess.journal != nil || sess.lateStore != nil || sess.writeToolCount != 0 ||
@@ -647,7 +650,7 @@ func TestAllowExecFailsClosedAfterConstruction(t *testing.T) {
 	before, system := strings.Join(names(sess.tools), ","), sess.baseSystem
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-exec")
-	if !strings.HasPrefix(out.String(), "exec not enabled: runtime:") || !strings.Contains(out.String(), "run_command") {
+	if out.String() != "exec not enabled: runtime: the command tools could not be installed\n" {
 		t.Fatalf("out = %q", out.String())
 	}
 	if sess.allowExec || sess.bgManager != nil || sess.baseSystem != system || strings.Join(names(sess.tools), ",") != before ||
@@ -778,7 +781,7 @@ func TestAllowWriteReportsRecoveryEvenWhenTheMountFails(t *testing.T) {
 	if err := os.WriteFile(target, []byte("C0"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wt, journal, _, err := buildWriteTools(root, staged, os.Getenv)
+	wt, journal, err := buildWriteTools(root, staged, os.Getenv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -864,7 +867,7 @@ func TestAllowWriteReportsInterruptedUndo(t *testing.T) {
 	if err := os.WriteFile(target, []byte("U0"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wt, journal, _, err := buildWriteTools(root, staged, os.Getenv)
+	wt, journal, err := buildWriteTools(root, staged, os.Getenv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -872,7 +875,7 @@ func TestAllowWriteReportsInterruptedUndo(t *testing.T) {
 	if res := applyTool(t, wt, "write_file", map[string]any{"path": "u.txt", "content": "U1"}); res.IsError {
 		t.Fatal(res.Content)
 	}
-	if _, err := journal.recoverStartup(ctx); err != nil {
+	if err := journal.recoverStartup(ctx, nil); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
 	groups, err := staged.newestCompleted(ctx, 1)
@@ -900,7 +903,7 @@ func TestAllowWriteReportsVerifierWarning(t *testing.T) {
 	sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-	if !strings.Contains(out.String(), "writes enabled") || !strings.Contains(out.String(), "verification disabled") {
+	if !strings.Contains(out.String(), "writes enabled") || !strings.Contains(out.String(), "post-write verification is off: .golem.json is not valid\n") {
 		t.Fatalf("out = %q", out.String())
 	}
 	if got := slotState(sess); got != "disabled" {
@@ -932,24 +935,24 @@ func TestAllowWritePolicyFailurePublishesNothing(t *testing.T) {
 	valid := `{"verify":{"argv":["` + self + `","__golem_exec_helper__","echo","ok"]}}`
 	for _, tc := range []struct {
 		name  string
-		build func(t *testing.T, root string, policy agenttools.SandboxConfig) (*agenttools.VerifyCommand, string, error)
+		build func(t *testing.T, root string, policy agenttools.SandboxConfig) (*agenttools.VerifyCommand, verifierNotice, error)
 		want  string
 	}{
 		{
 			name: "unsupported backend",
-			build: func(_ *testing.T, root string, _ agenttools.SandboxConfig) (*agenttools.VerifyCommand, string, error) {
+			build: func(_ *testing.T, root string, _ agenttools.SandboxConfig) (*agenttools.VerifyCommand, verifierNotice, error) {
 				return buildVerifier(root, otherOSBackend(), 0)
 			},
-			want: "writes not enabled: verifier: tools: verify command backend: tools: sandbox policy unavailable: ",
+			want: "writes not enabled: verifier: the sandbox policy is unavailable\n",
 		},
 		{
 			name: "command bound to another root",
-			build: func(t *testing.T, _ string, policy agenttools.SandboxConfig) (*agenttools.VerifyCommand, string, error) {
+			build: func(t *testing.T, _ string, policy agenttools.SandboxConfig) (*agenttools.VerifyCommand, verifierNotice, error) {
 				other := t.TempDir()
 				writeGolemJSON(t, other, valid)
 				return buildVerifier(other, policy, 0)
 			},
-			want: "writes not enabled: verifier: tools: verify command does not match the session root or sandbox policy\n",
+			want: "writes not enabled: verifier: the verify command does not match the session root or sandbox policy\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -960,7 +963,7 @@ func TestAllowWritePolicyFailurePublishesNothing(t *testing.T) {
 			orig := buildVerifierFn
 			t.Cleanup(func() { buildVerifierFn = orig })
 			calls := 0
-			buildVerifierFn = func(r string, p agenttools.SandboxConfig, _ time.Duration) (*agenttools.VerifyCommand, string, error) {
+			buildVerifierFn = func(r string, p agenttools.SandboxConfig, _ time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
 				calls++
 				return tc.build(t, r, p)
 			}
@@ -1007,9 +1010,9 @@ func TestAllowWritePolicyFailurePublishesNothing(t *testing.T) {
 func TestAllowWriteDisabledVerifierStillMounts(t *testing.T) {
 	for _, tc := range []struct{ name, body, notice string }{
 		{"malformed config", `{"verify":`,
-			"verification disabled: .golem.json: invalid JSON: unexpected EOF\n"},
+			"post-write verification is off: .golem.json is not valid\n"},
 		{"missing executable", `{"verify":{"argv":["definitely-not-on-path-347"]}}`,
-			`verification disabled: tools: verify command: resolve "definitely-not-on-path-347": executable "definitely-not-on-path-347" not found in PATH` + "\n"},
+			"post-write verification is off: its command could not be prepared\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -1071,7 +1074,7 @@ func TestLateExecUsesSessionPolicy(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("buildExecMountFn sandbox = %+v, want %+v", got, want)
 	}
-	if out.String() != "exec not enabled: stub: no backend\n" || sess.allowExec {
+	if out.String() != "exec not enabled: the command tools could not be built\n" || sess.allowExec {
 		t.Fatalf("out = %q allowExec = %t", out.String(), sess.allowExec)
 	}
 }
@@ -1101,14 +1104,16 @@ func TestAllowWriteLateSetFailureDisablesVisibly(t *testing.T) {
 	if calls != 1 || !sess.allowWrite {
 		t.Fatalf("setVerifierFn calls = %d, allowWrite = %t; want 1, true", calls, sess.allowWrite)
 	}
-	if !strings.Contains(out.String(), "verification disabled: stub refusal\n") {
+	if !strings.Contains(out.String(), "write access is on; post-write verification is off for this session\n") {
 		t.Fatalf("out = %q, want the disabled notice", out.String())
 	}
 	if got := slotState(sess); got != "disabled" {
 		t.Fatalf("slot state = %q, want disabled", got)
 	}
-	if len(notices) != 1 || !strings.HasSuffix(notices[0], " verification=disabled") {
-		t.Fatalf("permissions notices = %q, want one ending verification=disabled", notices)
+	// #857: the commands row precedes the permissions line; a disabled
+	// verifier runs nothing, so no commands are mounted.
+	if len(notices) != 2 || notices[0] != "commands: none mounted (/allow-exec enables them)" || !strings.HasSuffix(notices[1], " verification=disabled") {
+		t.Fatalf("notices = %q, want the commands row, then permissions ending verification=disabled", notices)
 	}
 }
 
@@ -1132,7 +1137,7 @@ func TestAllowWriteSigningFailurePreservesRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tools, journal, _, err := buildWriteTools(root, store, os.Getenv)
+	tools, journal, err := buildWriteTools(root, store, os.Getenv, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1152,7 +1157,9 @@ func TestAllowWriteSigningFailurePreservesRuntime(t *testing.T) {
 	sess.grants.grant(grantScopeFiles, agenttools.WriteClassApprovalKey)
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
-	if !strings.HasPrefix(out.String(), "writes not enabled: golem: signing key missing:") || strings.Contains(out.String(), "new signing identity") {
+	// #917: the repair prints in golem's words (TestLateMountKeepsRepairs pins the line).
+	if !strings.HasPrefix(out.String(), "writes not enabled: signing key file "+dataPathFact(keyPath)+" is missing; ") ||
+		!strings.HasSuffix(out.String(), "; restore the matching key from backup\n") || strings.Count(out.String(), "\n") != 1 {
 		t.Fatalf("missing-key mount output = %q", out.String())
 	}
 	if sess.allowWrite || sess.journal != nil || sess.lateStore != nil || sess.writeToolCount != 0 ||
@@ -1175,5 +1182,351 @@ func TestAllowWriteSigningFailurePreservesRuntime(t *testing.T) {
 	}
 	if caller.system != system || strings.Join(caller.tools, ",") != before {
 		t.Fatal("signing failure changed the runtime's provider request")
+	}
+}
+
+// viewOr is a corpus line with fallback in place of the corpus's "x"
+// fallback, so a mount site's own fallback reads where no fact matched.
+func viewOr(want, fallback string) string {
+	if rest, ok := strings.CutPrefix(want, "x"); ok {
+		return fallback + rest
+	}
+	return want
+}
+
+// Every /allow-write and /allow-exec failure line is golem's sentence plus
+// the failure view (#917): a cause golem cannot vouch for never prints, the
+// sentence keeps its step, and the line prints once, where it did.
+func TestLateMountLinesCorpus(t *testing.T) {
+	seams := []struct {
+		name, command, lead, fallback string
+		inject                        func(err error)
+	}{
+		{"checkpoint store", "/allow-write", "writes not enabled: checkpoint store: ", "it could not be opened", func(err error) {
+			openCheckpointStoreFn = func(context.Context, func(string) string, string) (*checkpointStore, error) { return nil, err }
+		}},
+		{"verifier", "/allow-write", "writes not enabled: verifier: ", "the post-write verifier could not be set up", func(err error) {
+			buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
+				return nil, verifierNotice{}, err
+			}
+		}},
+		{"exec tools", "/allow-exec", "exec not enabled: ", "the command tools could not be built", func(err error) {
+			buildExecMountFn = func(string, agenttools.SandboxConfig, agenttools.ExecToolsOptions) (*agenttools.BackgroundManager, []agent.Tool, error) {
+				return nil, nil, err
+			}
+		}},
+	}
+	for _, site := range seams {
+		for _, c := range hostileCorpus() {
+			t.Run(site.name+"/"+c.name, func(t *testing.T) {
+				origStore, origVerifier, origExec := openCheckpointStoreFn, buildVerifierFn, buildExecMountFn
+				t.Cleanup(func() { openCheckpointStoreFn, buildVerifierFn, buildExecMountFn = origStore, origVerifier, origExec })
+				sess := newMountSession(t, &captureCaller{answer: "ok"}, t.TempDir())
+				site.inject(c.err)
+				var out strings.Builder
+				_, _ = dispatchSlash(context.Background(), &out, sess, site.command)
+				want := site.lead + viewOr(c.want, site.fallback) + "\n"
+				// The verifier is built after the write tools, whose new
+				// signing identity receipt may come first.
+				if !strings.HasSuffix(out.String(), want) || strings.Count(out.String(), site.lead) != 1 {
+					t.Fatalf("out = %q, want it to end in %q", out.String(), want)
+				}
+				assertNoHostile(t, out.String())
+				if sess.allowWrite || sess.allowExec {
+					t.Fatal("a failed mount enabled a capability")
+				}
+			})
+		}
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := `{"verify":{"argv":["` + self + `","__golem_exec_helper__","echo","ok"]}}`
+	for _, tc := range []struct {
+		name, command, golemJSON, want string
+		host                           []agent.Tool
+		setup                          func(t *testing.T)
+	}{
+		{name: "write runtime", command: "/allow-write", host: []agent.Tool{fakeNamedTool{name: "edit_file"}},
+			want: "writes not enabled: runtime: the write tools could not be installed\n"},
+		{name: "exec runtime", command: "/allow-exec", host: []agent.Tool{fakeNamedTool{name: "run_command"}},
+			want: "exec not enabled: runtime: the command tools could not be installed\n"},
+		{name: "verifier binding", command: "/allow-write", golemJSON: valid, setup: func(t *testing.T) {
+			orig := buildVerifierFn
+			t.Cleanup(func() { buildVerifierFn = orig })
+			buildVerifierFn = func(_ string, p agenttools.SandboxConfig, _ time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
+				other := t.TempDir()
+				writeGolemJSON(t, other, valid)
+				return orig(other, p, 0)
+			}
+		}, want: "writes not enabled: verifier: the verify command does not match the session root or sandbox policy\n"},
+		// A repository mistake is a notice, not a failure: writes mount and
+		// the notice is the startup headline, never the resolver's words.
+		{name: "verifier notice", command: "/allow-write", golemJSON: `{"verify":{"argv":["` + hostileMarker + `"]}}`,
+			want: "post-write verification is off: its command could not be prepared\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if tc.golemJSON != "" {
+				writeGolemJSON(t, root, tc.golemJSON)
+			}
+			sess := newMountSession(t, &captureCaller{answer: "ok"}, root, tc.host...)
+			if tc.setup != nil {
+				tc.setup(t)
+			}
+			var out strings.Builder
+			_, _ = dispatchSlash(context.Background(), &out, sess, tc.command)
+			if !strings.Contains(out.String(), tc.want) || strings.Count(out.String(), strings.SplitN(tc.want, ":", 2)[0]) != 1 {
+				t.Fatalf("out = %q, want one %q", out.String(), tc.want)
+			}
+			assertNoHostile(t, out.String())
+		})
+	}
+}
+
+// A checkpoint count that fails after the store opened prints golem's step
+// line (#917), and the store is still released: when that release also
+// fails, it is a second line of its own, in golem's words, never dropped.
+func TestAllowWriteCheckpointStateLines(t *testing.T) {
+	const state = "writes not enabled: checkpoint state: it could not be read\n"
+	for _, tc := range []struct {
+		name      string
+		failClose bool
+		want      string
+	}{
+		{"count fails", false, state},
+		{"count and close fail", true, state + "close checkpoint store: bad file descriptor\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.failClose && runtime.GOOS == "windows" {
+				t.Skip("the lease is released by handle on Windows; the unix flock path is the one this case breaks")
+			}
+			orig, origObserver := openCheckpointStoreFn, checkpointQueryObserver
+			t.Cleanup(func() { openCheckpointStoreFn, checkpointQueryObserver = orig, origObserver })
+			var store *checkpointStore
+			openCheckpointStoreFn = func(ctx context.Context, getenv func(string) string, root string) (*checkpointStore, error) {
+				s, err := orig(ctx, getenv, root)
+				store = s
+				return s, err
+			}
+			checkpointQueryObserver = func(op string) {
+				if op != "count "+string(checkpointUndoing) || store == nil {
+					return
+				}
+				if _, err := store.db.Exec(`ALTER TABLE checkpoints RENAME TO checkpoints_gone`); err != nil {
+					t.Errorf("break the count: %v", err)
+				}
+				if tc.failClose {
+					// The lease's own file closed underneath it: unlocking
+					// and closing it at release both fail.
+					_ = store.lease.file.Close()
+				}
+			}
+			sess := newMountSession(t, &captureCaller{answer: "ok"}, t.TempDir())
+			var out strings.Builder
+			_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
+			// The first mount announces the new signing identity, then the
+			// failure lines: the whole output, nothing before or between.
+			keyPath := filepath.Join(os.Getenv("XDG_DATA_HOME"), "golem", "signing", "agent-ed25519.pem")
+			signer, err := signing.LoadEd25519(keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity := "new signing identity: kid " + signer.KeyID() + " (key file " + keyPath + ")\n" +
+				"Back up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history.\n"
+			if got, want := out.String(), identity+tc.want; got != want {
+				t.Fatalf("out =\n%q\nwant\n%q", got, want)
+			}
+			if sess.allowWrite {
+				t.Fatal("a failed mount enabled writes")
+			}
+		})
+	}
+}
+
+// A verifier the slot refuses after a clean build (#917): the writes are
+// already published, so the line says so in golem's words, never the
+// refusal's, and the slot is disabled with a reason.
+func TestAllowWriteVerifierFnFails(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeGolemJSON(t, root, `{"verify":{"argv":["`+self+`","__golem_exec_helper__","echo","ok"]}}`)
+	sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
+	origSet, origDisable := setVerifierFn, disableVerifierFn
+	t.Cleanup(func() { setVerifierFn, disableVerifierFn = origSet, origDisable })
+	setVerifierFn = func(*agenttools.VerifierSlot, *agenttools.VerifyCommand) error { return errors.New(hostileText) }
+	var reasons []string
+	disableVerifierFn = func(s *agenttools.VerifierSlot, reason string) {
+		reasons = append(reasons, reason)
+		origDisable(s, reason)
+	}
+	var out strings.Builder
+	_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
+	const want = "write access is on; post-write verification is off for this session\n"
+	if !sess.allowWrite || strings.Count(out.String(), want) != 1 {
+		t.Fatalf("allowWrite = %t, out = %q; want one %q", sess.allowWrite, out.String(), want)
+	}
+	assertNoHostile(t, out.String())
+	if len(reasons) != 1 || reasons[0] == "" || slotState(sess) != "disabled" {
+		t.Fatalf("disable reasons = %q, slot = %s; want one nonempty reason and a disabled slot", reasons, slotState(sess))
+	}
+}
+
+// TestLateMountKeepsRepairs: a late mount step that fails with one of golem's
+// repairs prints that repair in golem's words (#917), from the real producer:
+// the data directory (missing, or inside the workspace), the checkpoint
+// schema (newer, or an upgrade over unfinished checkpoints) and the signing
+// key (missing, another key, or its folder inside the workspace). The data
+// directory's name carries an escape, which prints cleaned, and a receipt ID
+// a database row holds never prints. Startup's fatal line keeps the repair.
+func TestLateMountKeepsRepairs(t *testing.T) {
+	const (
+		insideFix = "set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"
+		restore   = "restore the matching key from backup"
+	)
+	// history writes one signed receipt through the real write tools and
+	// returns the key file, its kid and the receipt's ID.
+	history := func(t *testing.T, root string) (string, string, string) {
+		t.Helper()
+		store, err := openCheckpointStore(context.Background(), os.Getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tools, journal, err := buildWriteTools(root, store, os.Getenv, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beginTestTurn(t, journal, "history")
+		if result := applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "abc"}); result.IsError {
+			t.Fatal(result.Content)
+		}
+		mustSealTurn(t, journal)
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data := os.Getenv("XDG_DATA_HOME")
+		keyPath := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
+		signer, err := signing.LoadEd25519(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return keyPath, signer.KeyID(), readHostMutationReceipts(t, data, root)[0].Body.MutationID
+	}
+	for _, tc := range []struct {
+		name  string
+		store bool // the store step's failure ("checkpoint store: "), else the write tools'
+		setup func(t *testing.T, root string) (facts, hidden string)
+	}{
+		{"no data directory", true, func(t *testing.T, _ string) (string, string) {
+			t.Setenv("XDG_DATA_HOME", "")
+			t.Setenv("HOME", "")
+			return "the data directory could not be found; set HOME or XDG_DATA_HOME to an absolute path, then run golem again", ""
+		}},
+		{"data directory inside the workspace", true, func(t *testing.T, root string) (string, string) {
+			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "d\x1b[31m"))
+			path, err := checkpointDBPath(os.Getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return dataPathFact(path) + " resolves inside this workspace; " + insideFix, ""
+		}},
+		{"newer schema", true, func(t *testing.T, root string) (string, string) {
+			s, err := openCheckpointStore(context.Background(), os.Getenv, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpointSQL(t, s.db, "PRAGMA user_version = 99")
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return fmt.Sprintf("checkpoint database %s is schema v99; this golem supports up to v%d; upgrade golem to open it",
+				dataPathFact(s.dbPath), checkpointSchemaVersion), ""
+		}},
+		{"upgrade over unfinished checkpoints", true, func(t *testing.T, root string) (string, string) {
+			path := buildV1CheckpointDB(t, os.Getenv, root)
+			db, err := memory.OpenHardenedDB(context.Background(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpointSQL(t, db, `UPDATE checkpoints SET state = 'open'`)
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return "the checkpoint database holds unfinished checkpoints from an older golem; finish their recovery or undo with that golem before upgrading", ""
+		}},
+		{"signing key missing", false, func(t *testing.T, root string) (string, string) {
+			keyPath, kid, receipt := history(t, root)
+			if err := os.Remove(keyPath); err != nil {
+				t.Fatal(err)
+			}
+			return "signing key file " + dataPathFact(keyPath) + " is missing; a receipt claims kid " + kid + "; " + restore, receipt
+		}},
+		{"another signing key", false, func(t *testing.T, root string) (string, string) {
+			keyPath, kid, receipt := history(t, root)
+			if err := os.Remove(keyPath); err != nil {
+				t.Fatal(err)
+			}
+			other, _, err := signing.LoadOrCreateEd25519(keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return "signing key file " + dataPathFact(keyPath) + " has kid " + other.KeyID() + ", but a receipt names kid " + kid + "; " + restore, receipt
+		}},
+		{"signing folder inside the workspace", false, func(t *testing.T, root string) (string, string) {
+			data := os.Getenv("XDG_DATA_HOME")
+			keys := filepath.Join(root, "keys")
+			for _, dir := range []string{keys, filepath.Join(data, "golem")} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(keys, filepath.Join(data, "golem", "signing")); err != nil {
+				t.Fatal(err)
+			}
+			keyPath := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
+			return dataPathFact(keyPath) + " resolves inside this workspace; " + insideFix, ""
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
+			t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "d\x1b[31m"))
+			facts, hidden := tc.setup(t, root)
+			lead := ""
+			if tc.store {
+				lead = "checkpoint store: "
+			}
+			var out strings.Builder
+			_, _ = dispatchSlash(context.Background(), &out, sess, "/allow-write")
+			if want := "writes not enabled: " + lead + facts + "\n"; out.String() != want || sess.allowWrite {
+				t.Errorf("/allow-write = %q, want %q and no writes", out.String(), want)
+			}
+			assertNoHostile(t, out.String())
+			if hidden != "" && strings.Contains(out.String(), hidden) {
+				t.Errorf("/allow-write printed the receipt ID %s", hidden)
+			}
+			// Startup returns the same producer's error, wrapped as main wraps it.
+			store, err := openCheckpointStore(context.Background(), os.Getenv, root)
+			if tc.store {
+				if store != nil {
+					_ = store.Close()
+				}
+				err = fmt.Errorf("golem: checkpoint store: %w", err)
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, err = buildWriteTools(root, store, os.Getenv, nil)
+				_ = store.Close()
+			}
+			if got, want := fatalText(err, repairFacts{}, consoleStyle{}, false, false), "golem: "+facts+"\n"; got != want {
+				t.Errorf("startup = %q, want %q", got, want)
+			}
+		})
 	}
 }

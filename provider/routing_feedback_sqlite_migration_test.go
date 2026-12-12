@@ -14,6 +14,7 @@ import (
 	"modernc.org/sqlite"
 
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 // newMigrationTestDB opens an isolated in-memory database that survives
@@ -495,7 +496,7 @@ func TestMigrationLockAndIOErrors(t *testing.T) {
 	if err := newMigrationStore(t.Context(), b); err != nil {
 		t.Fatalf("retry after lock: %v", err)
 	}
-	missing, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "missing-directory", "db.sqlite"))
+	missing, err := sql.Open("sqlite", sqlitetest.FileURI(t, filepath.Join(t.TempDir(), "missing-directory", "db.sqlite"), ""))
 	if err != nil {
 		t.Fatal(err)
 	}

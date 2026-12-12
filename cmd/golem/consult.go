@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,9 @@ func loadConsultants(explicit string) (map[string]consult.Consultant, error) {
 	if errors.Is(err, consult.ErrDisabled) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, consultConfigRefusal(explicit, err)
+	}
 	// A well-formed file declaring no consultants is the same state as no file:
 	// there is nothing /consult could reach. Returning the empty map instead
 	// would advertise the command, announce nothing at startup, and answer every
@@ -29,9 +33,32 @@ func loadConsultants(explicit string) (map[string]consult.Consultant, error) {
 	// consultants.json", which is imprecise for this one case; the string is
 	// pinned by docs/consult.md.)
 	if len(m) == 0 {
-		return nil, err
+		return nil, nil
 	}
-	return m, err
+	return m, nil
+}
+
+// consultConfigRefusal is a consultants.json that did not load, in golem's
+// words: the file (its path when -consultants-config typed it), the entry
+// and the rule consult.ConfigError names, else errno words, then the repair.
+// Never the error's text, which quotes the file's values. Error() and the
+// chain are err's. Only a missing default file turns /consult off: an
+// explicit file must load, so its repair is to fix it or give a valid empty
+// one (#917 I6).
+func consultConfigRefusal(explicit string, err error) error {
+	name, repair := "consultants.json", "fix consultants.json, or remove it to turn /consult off"
+	if explicit != "" {
+		name += " " + cappedQuotedField(explicit)
+		repair = "fix it, or pass -consultants-config a valid version-1 file with an empty consultants list to turn /consult off"
+	}
+	fact := name + " could not be read"
+	if ce := (*consult.ConfigError)(nil); errors.As(err, &ce) {
+		fact = name + ": " + ce.Rule
+		if ce.Consultant >= 0 {
+			fact = name + " entry " + strconv.Itoa(ce.Consultant+1) + ": " + ce.Rule
+		}
+	}
+	return newIndexRefusal([]string{withErrno(fact, err), repair}, "%w", err)
 }
 
 // consultFailureLine is the one operator line for an InspectAdvisory failure.
@@ -95,8 +122,8 @@ func handleConsult(ctx context.Context, out io.Writer, sess *replSession, line s
 	}
 	c, ok := sess.consultants[name]
 	if !ok {
-		// name is user-typed; %q escapes it so it cannot rewrite the line.
-		_, _ = fmt.Fprintf(out, "unknown consultant %q\n", name)
+		// name is user-typed; quotedField escapes it so it cannot rewrite the line.
+		_, _ = fmt.Fprintf(out, "unknown consultant %s\n", quotedField(name))
 		return
 	}
 	runCtx, cancel := interruptContext(ctx, sess.interrupts)

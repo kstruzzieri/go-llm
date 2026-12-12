@@ -76,8 +76,8 @@ func prepareStdio(p preparedServer, s Server, le launchEnv) (preparedServer, err
 		p.transport = s.tr
 		return p, nil
 	}
-	invalid := func(detail string, cause error) (preparedServer, error) {
-		return preparedServer{}, launchInvalid(s.Alias, detail, cause)
+	invalid := func(detail, repair string, cause error) (preparedServer, error) {
+		return preparedServer{}, launchInvalid(s.Alias, detail, repair, cause)
 	}
 	if le.policy.id == windowsEnvPolicy.id {
 		// Go appends PATHEXT entries verbatim during both LookPath and
@@ -85,14 +85,15 @@ func prepareStdio(p preparedServer, s Server, le launchEnv) (preparedServer, err
 		// different executable from the launcher we fingerprinted.
 		pathExt, _ := le.lookup("PATHEXT")
 		if strings.ContainsAny(pathExt, `:\/`) {
-			return invalid("mcpclient: PATHEXT must not contain path delimiters", nil)
+			return invalid("mcpclient: PATHEXT must not contain path delimiters", "remove path delimiters from PATHEXT", nil)
 		}
 	}
+	const repairDir = "check that the server's working directory exists and is accessible"
 	dir := s.dir
 	if dir == "" {
 		wd, err := le.getwd()
 		if err != nil {
-			return invalid("mcpclient: cannot determine the working directory", err)
+			return invalid("mcpclient: cannot determine the working directory", repairDir, err)
 		}
 		dir = wd
 	}
@@ -101,10 +102,10 @@ func prepareStdio(p preparedServer, s Server, le launchEnv) (preparedServer, err
 	// later changes the identity instead of silently moving the server.
 	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return invalid(notDir, err)
+		return invalid(notDir, repairDir, err)
 	}
 	if info, statErr := os.Stat(dir); statErr != nil || !info.IsDir() {
-		return invalid(notDir, statErr)
+		return invalid(notDir, repairDir, statErr)
 	}
 	// Validation rejects an empty command; an unvalidated one reaches
 	// resolveLauncher's empty-executable refusal instead of panicking here.
@@ -114,11 +115,11 @@ func prepareStdio(p preparedServer, s Server, le launchEnv) (preparedServer, err
 	}
 	launcher, err := resolveLauncher(argv0, dir, le.lookPath)
 	if err != nil {
-		return invalid(err.Error(), err) // fixed text by construction
+		return invalid(err.Error(), "set the server command to the absolute path of an executable program", err) // resolveLauncher returns fixed text
 	}
 	target, err := filepath.EvalSymlinks(launcher)
 	if err != nil {
-		return invalid("mcpclient: executable symlink target cannot be resolved", err)
+		return invalid("mcpclient: executable symlink target cannot be resolved", "point the server command at an existing executable", err)
 	}
 	env, unset := buildServerEnv(le.policy, s.env, le.lookup)
 	if len(unset) > 0 {
@@ -155,14 +156,16 @@ func prepareHTTP(p preparedServer, s Server) (preparedServer, error) {
 // invalidIdentity is the launch_invalid detail for an identity that cannot be
 // fingerprinted (argv or a path that is not valid UTF-8).
 const invalidIdentity = "mcpclient: connection identity is not valid UTF-8"
+const repairIdentity = "use valid UTF-8 in the server command, arguments and paths"
 
 // launchInvalid blocks alias as an unusable launch with a bare
 // *AdmissionError. detail is fixed text an operator can act on, never a path,
 // argv or OS error; the cause stays reachable through errors.Is and errors.As.
-func launchInvalid(alias, detail string, cause error) *AdmissionError {
+func launchInvalid(alias, detail, repair string, cause error) *AdmissionError {
 	failure := admissionFailure(alias, "launch_invalid", cause)
 	if failure.Reason == "launch_invalid" { // not canceled, say: the detail would misname it
 		failure.detail = detail
+		failure.launchRepair = repair
 	}
 	return failure
 }

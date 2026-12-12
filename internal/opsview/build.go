@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/internal/opsbackend"
+	"github.com/kstruzzieri/go-llm/internal/workbenchfmt"
 )
 
 // maxBackendOnly bounds unconfigured models per backend (the collector's
@@ -75,10 +76,17 @@ func (b builder) view(o opsbackend.BackendObservation) view {
 
 func anyAge(time.Duration) bool { return true }
 
+func (b builder) displaySelector(selector string) string {
+	if b.in.Mode == ModeServe {
+		return workbenchfmt.Selector(selector)
+	}
+	return selector
+}
+
 func (b builder) config() ConfigView {
 	c := ConfigView{Source: b.in.Config.Origin.Source, Ready: b.in.Config.Ready, Revision: strPtr(b.in.Revision), Diagnostics: []Diagnostic{}}
 	for _, d := range b.in.Config.Diagnostics {
-		c.Diagnostics = append(c.Diagnostics, Diagnostic{Code: d.Code, Subject: d.Subject})
+		c.Diagnostics = append(c.Diagnostics, Diagnostic{Code: d.Code, Subject: b.displaySelector(d.Subject)})
 	}
 	return c
 }
@@ -247,7 +255,11 @@ func (b builder) model(id, prov, name string, configured bool, v view, used []Us
 	if used == nil {
 		used = []UsedBy{}
 	}
-	m := Model{ID: id, Provider: prov, BackendModel: name, Configured: configured, UsedBy: used, Stats: []Stats{}}
+	displayName := name
+	if b.in.Mode == ModeServe {
+		displayName = workbenchfmt.Model(name)
+	}
+	m := Model{ID: b.displaySelector(id), Provider: prov, BackendModel: displayName, Configured: configured, UsedBy: used, Stats: []Stats{}}
 	if !v.known {
 		reason := ReasonUnknownProvider
 		m.Residency = Residency{State: StateUnknown, Reason: &reason, Envelope: Envelope{Source: "none"}}
@@ -446,4 +458,10 @@ func (b builder) loads(v view, name string) *Loads {
 		}
 	}
 	return l
+}
+
+// NormalizeOllama reduces an Ollama model name to Ollama's shortest display
+// form so telemetry and Ops model names compare consistently.
+func NormalizeOllama(name string) string {
+	return opsbackend.NormalizeOllama(name)
 }

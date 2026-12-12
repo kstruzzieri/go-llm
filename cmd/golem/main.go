@@ -23,7 +23,10 @@ import (
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/golemmeta"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/mcpclient"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/provider/openaicompat"
@@ -32,6 +35,7 @@ import (
 
 type flags struct {
 	version             bool // -version: print build identity and exit
+	verbose             bool // -v: print startup details
 	configPath          string
 	root                string
 	prompt              string
@@ -120,6 +124,12 @@ type flags struct {
 	sandboxSet        bool
 	sandboxNetwork    string
 	sandboxNetworkSet bool
+	// The declared toolchain for -sandbox seatbelt (#722): roots and env as
+	// typed; run resolves the roots and the developer directory once.
+	sandboxReadRoots    stringSliceFlag
+	sandboxEnv          stringSliceFlag
+	sandboxTempEnv      stringSliceFlag
+	sandboxDeveloperDir bool
 	// -credential-screen-budget: how long the credential screen may read the
 	// workspace before each command. screenBudgetSet distinguishes a typed
 	// value: validateFlags checks the range only then, so a zero nobody typed
@@ -147,13 +157,20 @@ func parseQuietly(fs *flag.FlagSet, args []string, helpOut io.Writer) error {
 		fs.Usage()
 		return flag.ErrHelp
 	}
-	return fmt.Errorf("invalid command-line flags in %d argument(s); run with -help for usage", len(args))
+	return golemText(invalidFlagsText(args))
+}
+
+// invalidFlagsText is parseQuietly's failure in golem's words and a count,
+// never argv, so a subcommand prints it as its own line (#917).
+func invalidFlagsText(args []string) string {
+	return fmt.Sprintf("invalid command-line flags in %d argument(s); run with -help for usage", len(args))
 }
 
 func parseFlags(args []string) (flags, error) {
 	var f flags
 	fs := flag.NewFlagSet("golem", flag.ContinueOnError)
 	fs.BoolVar(&f.version, "version", false, "print golem build version and exit")
+	fs.BoolVar(&f.verbose, "v", false, "print startup details (sessions, memory, guards, model chain, permissions)")
 	fs.StringVar(&f.configPath, "config", "", "path to models.json (default: auto-discover)")
 	fs.StringVar(&f.root, "root", ".", "workspace root the tools are scoped to")
 	fs.StringVar(&f.ollamaURL, "ollama-url", "", "override Ollama base URL")
@@ -227,19 +244,24 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.profile, "profile", "", "permission profile: inspect (default, workspace reads only) or trusted; preview is reserved")
 	fs.StringVar(&f.sandbox, "sandbox", "", "command sandbox for Trusted sessions: host (default), seatbelt (macOS) or bwrap (Linux); fails closed when unavailable; does not confine /consult, git context, MCP servers or the /edit editor")
 	fs.StringVar(&f.sandboxNetwork, "sandbox-network", "", "network policy for -sandbox seatbelt|bwrap: denied (default) or allowed")
+	fs.Var(&f.sandboxReadRoots, "sandbox-read-root", "read-only toolchain directory for -sandbox seatbelt|bwrap commands (repeatable): readable and runnable, never writable; resolved to its canonical spelling at startup; refused if it overlaps the workspace or a credential or data store")
+	fs.Var(&f.sandboxEnv, "sandbox-env", "set NAME=VALUE for -sandbox seatbelt|bwrap commands (repeatable) from a closed table: GOMODCACHE=<path inside a -sandbox-read-root>, GOPROXY=off, GOTOOLCHAIN=local, GOFLAGS=-buildvcs=false")
+	fs.Var(&f.sandboxTempEnv, "sandbox-temp-env", "point NAME into each -sandbox seatbelt|bwrap command's private temp (repeatable) from a closed table: GOCACHE (<private temp>/gocache)")
+	fs.BoolVar(&f.sandboxDeveloperDir, "sandbox-developer-dir", false, "for -sandbox seatbelt: declare the standalone Command Line Tools read-only (requires xcode-select to select them), so git, python3 and Go's VCS stamping run, and set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null and PYTHONDONTWRITEBYTECODE=1")
 	fs.Var(&f.allowTools, "allow-tool", "one-shot mode: mount and non-interactively approve one exact built-in gated tool by name (repeatable; write_file, edit_file, run_command, start_command, stop_command); creates no session grants; MCP tools and submit_plan are never eligible; requires -p")
 	// main() prefixes "golem: " when it prints the error.
 	if err := parseQuietly(fs, args, nil); err != nil {
 		return flags{}, err
 	}
 	if fs.NArg() > 0 {
-		return flags{}, fmt.Errorf("golem: %d unexpected positional argument(s); every option must be a -flag", fs.NArg())
+		return flags{}, golemText(fmt.Sprintf("golem: %d unexpected positional argument(s); every option must be a -flag", fs.NArg()))
 	}
 	f.think = strings.ToLower(f.think)
 	switch f.think {
 	case "", "off", "on", "low", "medium", "high":
 	default:
-		return flags{}, fmt.Errorf("golem: invalid -think %q (want off, on, low, medium, or high)", f.think)
+		return flags{}, newIndexRefusal([]string{"invalid -think " + cappedQuotedField(f.think) + " (want off, on, low, medium, or high)"},
+			"golem: invalid -think %q (want off, on, low, medium, or high)", f.think)
 	}
 	fs.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
@@ -309,27 +331,30 @@ func validateFlags(f flags) error {
 		return err
 	}
 	if f.screenBudgetSet && (f.screenBudget < agenttools.MinCredentialScreenBudget || f.screenBudget > agenttools.MaxCredentialScreenBudget) {
-		return fmt.Errorf("golem: -credential-screen-budget %s is outside %s to %s", f.screenBudget, agenttools.MinCredentialScreenBudget, agenttools.MaxCredentialScreenBudget)
+		text := fmt.Sprintf("golem: -credential-screen-budget %s is outside %s to %s", f.screenBudget, agenttools.MinCredentialScreenBudget, agenttools.MaxCredentialScreenBudget)
+		return golemText(text)
 	}
 	if err := agentflow.ValidateEnvNames(f.agentflowEnv); err != nil {
-		return fmt.Errorf("golem: -agentflow-env: %w", err)
+		return newIndexRefusal([]string{agentflowEnvRefusalFact(f.agentflowEnv)},
+			"golem: -agentflow-env: %w", err)
 	}
 	if f.trustProjectContextSet {
 		if f.noProjectContext {
-			return fmt.Errorf("-trust-project-context conflicts with -no-project-context")
+			return golemText("-trust-project-context conflicts with -no-project-context")
 		}
 		if _, err := parseProjectContextDigest(f.trustProjectContext); err != nil {
-			return err
+			// /trust reads only err != nil; main's line names the format.
+			return golemText(projectContextDigestFormat)
 		}
 	}
 	if f.scratch && !f.allowExec {
-		return fmt.Errorf("golem: -scratch requires -allow-exec")
+		return golemText("golem: -scratch requires -allow-exec")
 	}
 	if f.agentflowStatus && f.agentflowResume {
-		return fmt.Errorf("golem: -agentflow-status and -agentflow-resume are mutually exclusive")
+		return golemText("golem: -agentflow-status and -agentflow-resume are mutually exclusive")
 	}
 	if f.jsonOutput && !f.agentflowStatus {
-		return fmt.Errorf("golem: -json is valid only with -agentflow-status")
+		return golemText("golem: -json is valid only with -agentflow-status")
 	}
 	if f.agentflowStatus || f.agentflowResume {
 		mode := "-agentflow-status"
@@ -337,29 +362,31 @@ func validateFlags(f flags) error {
 			mode = "-agentflow-resume"
 		}
 		if f.agentflowStatus && (f.planPath != "" || f.planWorkersSet || f.approveEdits || f.approveGates || f.taskBriefPath != "" || f.workflowHandoffPath != "") {
-			return fmt.Errorf("golem: %s is read-only and does not accept task execution flags", mode)
+			return golemText("golem: " + mode + " is read-only and does not accept task execution flags")
 		}
 		if f.agentflowResume && f.planPath == "" {
-			return fmt.Errorf("golem: %s requires -plan", mode)
+			return golemText("golem: " + mode + " requires -plan")
 		}
 		if f.agentflowResume && f.planWorkers != 1 {
-			return fmt.Errorf("golem: %s requires -plan-workers=1", mode)
+			return golemText("golem: " + mode + " requires -plan-workers=1")
 		}
 		if f.promptSet || f.goalSet || f.reviewManifest != "" || f.evidencePath != "" ||
 			f.wfProfileSet || f.wfReasonSet || f.workflowProfile != "" || f.workflowReason != "" ||
 			f.ragDB != "" || f.delegate || f.dispatch || len(f.mcpStdio) > 0 || len(f.mcpHTTP) > 0 || len(f.mcpTools) > 0 || len(f.mcpEnv) > 0 ||
 			f.allowWrite || f.allowExec || f.approvePlanLock {
-			return fmt.Errorf("golem: %s cannot be combined with planning, setup, review, or ambient tool flags", mode)
+			return golemText("golem: " + mode + " cannot be combined with planning, setup, review, or ambient tool flags")
 		}
 	}
 	if f.promptSet && strings.TrimSpace(f.prompt) == "" {
-		return fmt.Errorf("golem: -p requires a non-empty prompt")
+		// runCLI's one usage wrapper gives exit 2: -p is set and the
+		// AgentFlow modes refused it above (#917 I3).
+		return golemText("golem: -p requires a non-empty prompt")
 	}
 	// #352: the requires-p check comes FIRST, so a non-headless invocation gets
 	// a plain mode error (exit 1) and never reaches the headless-classified
 	// value check below.
 	if f.outputFormatSet && !f.promptSet {
-		return fmt.Errorf("golem: -output-format requires -p (one-shot mode)")
+		return golemText("golem: -output-format requires -p (one-shot mode)")
 	}
 	// A zero-value flags struct is used by tests and helpers; parseFlags always
 	// supplies the real default, "text". An explicitly empty value is invalid.
@@ -372,115 +399,115 @@ func validateFlags(f flags) error {
 	// (plain error, exit 1), then the headless-only exact-name check (usage
 	// error, exit 2).
 	if len(f.allowTools) > 0 && !f.promptSet {
-		return fmt.Errorf("golem: -allow-tool requires -p (one-shot mode); the REPL approves interactively")
+		return golemText("golem: -allow-tool requires -p (one-shot mode); the REPL approves interactively")
 	}
 	if _, err := newAllowToolSet(f.allowTools); err != nil {
 		return err
 	}
 	if f.promptSet && (f.fresh || f.sessionID != "") {
-		return fmt.Errorf("golem: -p (one-shot) is incompatible with -session and -fresh")
+		return golemText("golem: -p (one-shot) is incompatible with -session and -fresh")
 	}
 	if f.fresh && f.sessionID != "" {
-		return fmt.Errorf("golem: -fresh and -session are mutually exclusive")
+		return golemText("golem: -fresh and -session are mutually exclusive")
 	}
 	if f.noRag && f.ragDB != "" {
-		return fmt.Errorf("golem: -no-rag and -rag-db are mutually exclusive")
+		return golemText("golem: -no-rag and -rag-db are mutually exclusive")
 	}
 	if f.dispatchRole != "" && !f.dispatch {
-		return fmt.Errorf("golem: -dispatch-role requires -dispatch")
+		return golemText("golem: -dispatch-role requires -dispatch")
 	}
 	if f.pressureWarn < 0 || f.pressureWarn > 100 {
-		return fmt.Errorf("golem: -pressure-warn must be between 0 and 100")
+		return golemText("golem: -pressure-warn must be between 0 and 100")
 	}
 	if f.feedbackDB != "" && !f.feedback {
-		return fmt.Errorf("golem: -feedback-db requires -feedback")
+		return golemText("golem: -feedback-db requires -feedback")
 	}
 	if f.planWorkers < 0 || (f.planWorkersSet && f.planWorkers < 1) {
-		return fmt.Errorf("golem: -plan-workers must be positive")
+		return golemText("golem: -plan-workers must be positive")
 	}
 	if f.planPath == "" && (f.planWorkersSet || f.planWorkers > 1) {
-		return fmt.Errorf("golem: -plan-workers is valid only with -plan (task mode)")
+		return golemText("golem: -plan-workers is valid only with -plan (task mode)")
 	}
 	if f.reviewManifest != "" && f.planPath == "" {
-		return fmt.Errorf("golem: -review-manifest is valid only with -plan (task mode)")
+		return golemText("golem: -review-manifest is valid only with -plan (task mode)")
 	}
 	if f.taskBriefSet && strings.TrimSpace(f.taskBriefPath) == "" {
-		return fmt.Errorf("golem: -task-brief requires a non-empty path")
+		return golemText("golem: -task-brief requires a non-empty path")
 	}
 	if f.taskBriefPath != "" && f.planPath == "" {
-		return fmt.Errorf("golem: -task-brief is valid only with -plan (task mode)")
+		return golemText("golem: -task-brief is valid only with -plan (task mode)")
 	}
 	if f.workflowHandoffSet && strings.TrimSpace(f.workflowHandoffPath) == "" {
-		return fmt.Errorf("golem: -workflow-handoff requires a non-empty path")
+		return golemText("golem: -workflow-handoff requires a non-empty path")
 	}
 	if f.workflowHandoffPath != "" && f.planPath == "" {
-		return fmt.Errorf("golem: -workflow-handoff is valid only with -plan (task mode)")
+		return golemText("golem: -workflow-handoff is valid only with -plan (task mode)")
 	}
 	profileSet := f.wfProfileSet || f.workflowProfile != ""
 	reasonSet := f.wfReasonSet || f.workflowReason != ""
 	if profileSet != reasonSet ||
 		(profileSet && (strings.TrimSpace(f.workflowProfile) == "" || strings.TrimSpace(f.workflowReason) == "")) {
-		return fmt.Errorf("golem: -workflow-profile and a non-empty -workflow-reason must be supplied together")
+		return golemText("golem: -workflow-profile and a non-empty -workflow-reason must be supplied together")
 	}
 	if (profileSet || reasonSet) && f.planPath == "" && !f.goalSet {
-		return fmt.Errorf("golem: -workflow-profile/-workflow-reason apply only to -goal or -plan Agentflow modes")
+		return golemText("golem: -workflow-profile/-workflow-reason apply only to -goal or -plan Agentflow modes")
 	}
 	if f.workflowHandoffPath != "" && (profileSet || reasonSet) {
-		return fmt.Errorf("golem: -workflow-handoff already binds the approved route; do not pass -workflow-profile/-workflow-reason")
+		return golemText("golem: -workflow-handoff already binds the approved route; do not pass -workflow-profile/-workflow-reason")
 	}
 	if f.planPath != "" && f.promptSet {
-		return fmt.Errorf("golem: -plan (task mode) is incompatible with -p (one-shot)")
+		return golemText("golem: -plan (task mode) is incompatible with -p (one-shot)")
 	}
 	if f.planPath != "" && (f.allowWrite || f.allowExec) {
-		return fmt.Errorf("golem: -plan (task mode) uses -approve-plan-edits/-approve-plan-gates; do not pass -allow-write/-allow-exec")
+		return golemText("golem: -plan (task mode) uses -approve-plan-edits/-approve-plan-gates; do not pass -allow-write/-allow-exec")
 	}
 	if f.planPath != "" && f.ragDB != "" {
-		return fmt.Errorf("golem: -plan (task mode) does not use RAG; do not pass -rag-db")
+		return golemText("golem: -plan (task mode) does not use RAG; do not pass -rag-db")
 	}
 	if f.planPath != "" && f.delegate {
-		return fmt.Errorf("golem: -plan (task mode) does not attach delegate_code; proof-mode tools are built from the locked plan")
+		return golemText("golem: -plan (task mode) does not attach delegate_code; proof-mode tools are built from the locked plan")
 	}
 	if f.planPath != "" && f.dispatch {
-		return fmt.Errorf("golem: -plan (task mode) does not attach dispatch; proof-mode tools are built from the locked plan")
+		return golemText("golem: -plan (task mode) does not attach dispatch; proof-mode tools are built from the locked plan")
 	}
 	if f.planPath != "" && (len(f.mcpStdio) > 0 || len(f.mcpHTTP) > 0 || len(f.mcpTools) > 0 || len(f.mcpEnv) > 0) {
-		return fmt.Errorf("golem: -plan (task mode) does not attach MCP tools; proof-mode tools are built from the locked plan")
+		return golemText("golem: -plan (task mode) does not attach MCP tools; proof-mode tools are built from the locked plan")
 	}
 	if f.planPath != "" && (!f.approveEdits || !f.approveGates) {
-		return fmt.Errorf("golem: -plan (task mode) requires both -approve-plan-edits and -approve-plan-gates")
+		return golemText("golem: -plan (task mode) requires both -approve-plan-edits and -approve-plan-gates")
 	}
 	if f.goalSet && strings.TrimSpace(f.goal) == "" {
-		return fmt.Errorf("golem: -goal requires a non-empty goal")
+		return golemText("golem: -goal requires a non-empty goal")
 	}
 	if f.goalSet && f.planPath != "" {
-		return fmt.Errorf("golem: -goal (planning mode) is incompatible with -plan (task execution)")
+		return golemText("golem: -goal (planning mode) is incompatible with -plan (task execution)")
 	}
 	if f.goalSet && f.promptSet {
-		return fmt.Errorf("golem: -goal (planning mode) is incompatible with -p (one-shot)")
+		return golemText("golem: -goal (planning mode) is incompatible with -p (one-shot)")
 	}
 	if f.goalSet && (f.allowWrite || f.allowExec) {
-		return fmt.Errorf("golem: -goal (planning mode) is read-only; do not pass -allow-write/-allow-exec")
+		return golemText("golem: -goal (planning mode) is read-only; do not pass -allow-write/-allow-exec")
 	}
 	if f.goalSet && f.ragDB != "" {
-		return fmt.Errorf("golem: -goal (planning mode) does not use RAG; do not pass -rag-db")
+		return golemText("golem: -goal (planning mode) does not use RAG; do not pass -rag-db")
 	}
 	if f.goalSet && f.delegate {
-		return fmt.Errorf("golem: -goal (planning mode) does not attach delegate_code")
+		return golemText("golem: -goal (planning mode) does not attach delegate_code")
 	}
 	if f.goalSet && f.dispatch {
-		return fmt.Errorf("golem: -goal (planning mode) does not attach dispatch")
+		return golemText("golem: -goal (planning mode) does not attach dispatch")
 	}
 	if f.goalSet && (len(f.mcpStdio) > 0 || len(f.mcpHTTP) > 0 || len(f.mcpTools) > 0 || len(f.mcpEnv) > 0) {
-		return fmt.Errorf("golem: -goal (planning mode) does not attach MCP tools")
+		return golemText("golem: -goal (planning mode) does not attach MCP tools")
 	}
 	if f.goalSet && f.evidencePath != "" {
-		return fmt.Errorf("golem: -goal (planning mode) authors no evidence; do not pass -evidence")
+		return golemText("golem: -goal (planning mode) authors no evidence; do not pass -evidence")
 	}
 	if f.goalSet && (f.approveEdits || f.approveGates) {
-		return fmt.Errorf("golem: -goal (planning mode) does not execute; -approve-plan-edits/-approve-plan-gates apply to -plan")
+		return golemText("golem: -goal (planning mode) does not execute; -approve-plan-edits/-approve-plan-gates apply to -plan")
 	}
 	if f.approvePlanLock && !f.goalSet {
-		return fmt.Errorf("golem: -approve-plan-lock applies to -goal (planning mode) only")
+		return golemText("golem: -approve-plan-lock applies to -goal (planning mode) only")
 	}
 	return nil
 }
@@ -489,31 +516,20 @@ func validateFlags(f flags) error {
 // AgentFlow task mode (-plan) that one-shot mode forces for -p, plus disabling
 // RAG/auto-index: task mode drives a locked plan with a step-scoped toolset and
 // must not open sessions, memory, compression, RAG, or the auto-index worker.
-func applyTaskMode(f flags) (flags, []string) {
+// It reports the flags in asked (the flags as passed) that it ignores.
+func applyTaskMode(asked, f flags) (flags, []ignoredFlags) {
 	if f.planPath == "" {
 		return f, nil
 	}
-	var warns []string
-	if f.sessionID != "" || f.fresh {
-		warns = append(warns, "task mode: -session/-fresh ignored (task mode does not persist a session)")
-	}
-	if f.feedback {
-		warns = append(warns, "task mode: -feedback ignored (task mode does not use RAG or feedback ranking)")
-	}
-	if f.trace || f.telemetry {
-		warns = append(warns, "task mode: -trace/-telemetry are not wired for the task run; the AgentFlow proof pack is the durable record")
-	}
-	if f.grounding {
-		warns = append(warns, "task mode: -grounding ignored (task mode runs a locked plan, not answer turns)")
-		f.grounding = false
-	}
+	ignored := agentflowIgnored(asked, modeTask)
+	f.grounding = false
 	f.noSession = true
 	f.noCompress = true
 	f.noMemory = true
 	f.agentMemory = false
 	f.noAutoIndex = true
 	f.noRag = true
-	return f, warns
+	return f, ignored
 }
 
 // applyGoalMode forces the same non-interactive, ambient-state-free defaults for
@@ -521,32 +537,18 @@ func applyTaskMode(f flags) (flags, []string) {
 // runs read-only with no session, memory, compression, RAG, auto-index, or
 // feedback. Project-context (-no-project-context) is deliberately left untouched:
 // AGENTS.md instructions are planning input, not ambient conversational state.
-func applyGoalMode(f flags) (flags, []string) {
+// It reports the flags in asked (the flags as passed) that it ignores.
+func applyGoalMode(asked, f flags) (flags, []ignoredFlags) {
 	if !f.goalSet {
 		return f, nil
 	}
-	var warns []string
-	if f.sessionID != "" || f.fresh {
-		warns = append(warns, "planning mode: -session/-fresh ignored (planning mode does not persist a session)")
-	}
-	if f.feedback {
-		warns = append(warns, "planning mode: -feedback ignored (planning mode does not use RAG or feedback ranking)")
-	}
-	if f.trace || f.telemetry {
-		warns = append(warns, "planning mode: -trace/-telemetry are not wired for the planner run; the locked plan is the durable record")
-	}
-	if f.grounding {
-		warns = append(warns, "planning mode: -grounding ignored (planning mode authors a plan, it runs no answer turn)")
-		f.grounding = false
-	}
-	if f.think != "" {
-		// The planner force-disables extended thinking on its request, and
-		// -think sets nothing else, so the flag cannot take effect. Clearing
-		// it here also skips the think chain lookup entirely -- registry
-		// metadata reads for a mode that authors one plan and exits (#476 D4).
-		warns = append(warns, "planning mode: -think ignored (the planner disables extended thinking)")
-		f.think = ""
-	}
+	ignored := agentflowIgnored(asked, modePlanning)
+	f.grounding = false
+	// The planner force-disables extended thinking on its request, and
+	// -think sets nothing else, so the flag cannot take effect. Clearing
+	// it here also skips the think chain lookup entirely -- registry
+	// metadata reads for a mode that authors one plan and exits (#476 D4).
+	f.think = ""
 	f.noSession = true
 	f.noCompress = true
 	f.noMemory = true
@@ -555,65 +557,87 @@ func applyGoalMode(f flags) (flags, []string) {
 	f.noRag = true
 	f.feedback = false
 	f.feedbackDB = ""
-	return f, warns
+	return f, ignored
 }
 
 // applyOneShotMode forces the scripting-safe defaults -p implies: no session
 // persistence, no post-turn compression, no memory DB, and no approval-gated
 // tools (there is no interactive approver to answer the prompt, so
-// -allow-write/-allow-exec are dropped with a warning instead of dangling
-// unanswerable approvals).
-func applyOneShotMode(f flags) (flags, []string) {
+// -allow-write/-allow-exec are dropped as a problem instead of dangling
+// unanswerable approvals). It reports the flags in asked (the flags as
+// passed) that it ignores; the gates and the names both read asked, so an
+// entry always names a flag. No earlier mode changes the allow flags or
+// -scratch, so f and asked agree on them.
+func applyOneShotMode(asked, f flags) (flags, []ignoredFlags) {
 	if !f.promptSet {
 		return f, nil
 	}
-	var warns []string
+	var ignored []ignoredFlags
 	f.noSession = true
 	f.noCompress = true
 	f.noMemory = true
-	if f.allowWrite || f.allowExec {
-		warns = append(warns, "one-shot: -allow-write/-allow-exec ignored (approval prompts need the REPL); write/exec tools unavailable")
+	if asked.allowWrite || asked.allowExec {
+		var names []string
+		if asked.allowWrite {
+			names = append(names, "-allow-write")
+		}
+		if asked.allowExec {
+			names = append(names, "-allow-exec")
+		}
+		ignored = append(ignored, ignoredFlags{mode: modeOneShot, kind: ignoredApproval, flags: names})
 		f.allowWrite = false
 		f.allowExec = false
-		if f.scratch {
-			warns = append(warns, "one-shot: -scratch ignored (it requires interactive -allow-exec)")
+		if asked.scratch {
+			ignored = append(ignored, ignoredFlags{mode: modeOneShot, kind: ignoredScratch, flags: []string{"-scratch"}})
 			f.scratch = false
 		}
 	}
-	return f, warns
+	return f, ignored
 }
 
+// normalizeFlags applies the mode rules to asked, the flags as passed, in
+// run's order: task mode, planning mode, one-shot, then agent memory's session
+// gate. It returns the effective flags, every
+// flag a mode or gate ignored (rows A1-A9, in recorded order, each naming
+// only flags in asked), and whether agent memory survives its gate.
+// Normalization is the mode functions'; nothing here changes a flag.
+func normalizeFlags(asked flags) (f flags, ignored []ignoredFlags, wantAgentMemory bool) {
+	f, ignored = applyTaskMode(asked, asked)
+	f, goal := applyGoalMode(asked, f)
+	f, oneShot := applyOneShotMode(asked, f)
+	ignored = append(append(ignored, goal...), oneShot...)
+	wantAgentMemory, agentMemory := agentMemoryRequest(asked, f)
+	if agentMemory != nil {
+		ignored = append(ignored, *agentMemory)
+	}
+	return f, ignored, wantAgentMemory
+}
+
+// startupInfo is the startup lines decided before the session is built. The
+// classifiers below split them: startupFixedDetails and startupStartDetails
+// go to the -v details.
 type startupInfo struct {
-	workspace          string
-	agentflowState     bool
-	backendLine        string
-	useRecommend       bool
-	activeUseCase      string // the mode's routing use case; names the recommend notice (#476 D5)
-	suppliedByUseCase  string // Defaults key that supplied the active role
-	bootstrapWarns     []error
-	preflightWarns     []string
-	retrieveLine       string
-	retrieveOmitted    bool
-	retrieveRequested  bool // -rag-db, -no-rag, or auto suppress the generic no-index notice
-	thinkLine          string
-	inputCeilingLine   string
-	sessionLine        string
-	projectContextLine string
-	gitContextLine     string
-	memoryLine         string
-	agentMemoryLine    string
-	mcpLine            string
-	delegateLine       string
-	scratchLine        string
-	dispatchLine       string
-	interceptorLine    string
-	consultLine        string
-	// summarizeModel and activeModel are the first strict selectors of the
-	// summarize and active routes ("" when a route has no chain); with
-	// summarizePriced they drive the shared-model notice.
-	summarizeModel  string
-	activeModel     string
-	summarizePriced bool
+	backendLine       string
+	activeUseCase     string // the mode's routing use case (#476 D5)
+	suppliedByUseCase string // Defaults key that supplied the active role
+	retrieveLine      string // "" for a partial index, which is a problem
+	retrieveOmitted   bool
+	retrieveRequested bool   // -rag-db, -no-rag, or auto suppress the generic no-index notice
+	inputCeilingLine  string // "" for a safe fallback, which is a problem
+	sessionLine       string
+	memoryLine        string
+	agentMemoryLine   string
+	mcpLine           string
+	delegateLine      string
+	scratchLine       string
+	dispatchLine      string // set only for -dispatch-role; a parent-following dispatch is a live detail
+	interceptorLine   string
+	consultLine       string
+	// backendDetails are the backend details no chain check changes (#857
+	// C2); mcpDetails the MCP truncation details (C14). Each sits with the
+	// line it explains.
+	backendDetails []string
+	mcpDetails     []string
 }
 
 // summarizeNoticeInputs derives the three summarize-notice fields from the
@@ -636,80 +660,75 @@ func summarizeNoticeInputs(summarize, active []string, prices map[provider.Model
 	return summarizeModel, activeModel, priced
 }
 
-// startupNotices renders the human-facing startup lines (written to stderr).
-func startupNotices(info startupInfo) []string {
+// startupFixedDetails are the -v detail lines that cannot change after
+// startup: the backend line first, its details after it, the MCP details
+// after the MCP line. The discovery-miss and bootstrap details are not
+// fixed: the view inserts them after the backend's (startupView.fixed).
+// Their untrusted fields were cleaned where each line was built.
+func startupFixedDetails(info startupInfo) []string {
 	var out []string
-	out = append(out, "workspace: "+info.workspace)
-	if info.agentflowState {
-		out = append(out, "agentflow state detected: inspect with -agentflow-status; resume with -agentflow-resume -plan <plan>")
-	}
-	if info.backendLine != "" {
-		out = append(out, info.backendLine)
-	}
-	if info.sessionLine != "" {
-		out = append(out, info.sessionLine)
-	}
-	if info.memoryLine != "" {
-		out = append(out, info.memoryLine)
-	}
-	if info.agentMemoryLine != "" {
-		out = append(out, info.agentMemoryLine)
-	}
-	if info.mcpLine != "" {
-		out = append(out, info.mcpLine)
-	}
-	if info.delegateLine != "" {
-		out = append(out, info.delegateLine)
-	}
-	if info.scratchLine != "" {
-		out = append(out, info.scratchLine)
-	}
-	if info.dispatchLine != "" {
-		out = append(out, info.dispatchLine)
-	}
-	if info.interceptorLine != "" {
-		out = append(out, info.interceptorLine)
-	}
-	if info.consultLine != "" {
-		out = append(out, info.consultLine)
-	}
-	if info.projectContextLine != "" {
-		out = append(out, info.projectContextLine)
-	}
-	if info.gitContextLine != "" {
-		out = append(out, info.gitContextLine)
-	}
-	if info.retrieveLine != "" {
-		out = append(out, info.retrieveLine)
+	for _, group := range [][]string{
+		{info.backendLine}, info.backendDetails,
+		{info.memoryLine, info.agentMemoryLine, info.mcpLine}, info.mcpDetails,
+		{info.delegateLine, info.scratchLine, info.dispatchLine, info.interceptorLine, info.consultLine},
+	} {
+		for _, l := range group {
+			if l != "" {
+				out = append(out, l)
+			}
+		}
 	}
 	if info.activeUseCase == config.UseCasePlanning && info.suppliedByUseCase != "" && info.suppliedByUseCase != info.activeUseCase {
 		out = append(out, "planning route: using defaults."+info.suppliedByUseCase)
 	}
-	if info.useRecommend {
-		out = append(out, recommendNotice(info.activeUseCase))
-	}
-	if info.thinkLine != "" {
-		out = append(out, info.thinkLine)
-	}
-	if info.inputCeilingLine != "" {
-		out = append(out, info.inputCeilingLine)
-	}
-	if info.summarizeModel != "" && info.summarizeModel == info.activeModel && info.summarizePriced {
-		out = append(out, "notice: summarize uses the same model as chat ("+info.summarizeModel+"); set defaults.summarize to a cheaper model to lower compression cost")
-	}
-	for _, w := range info.bootstrapWarns {
-		out = append(out, "warning: "+w.Error())
-	}
-	for _, w := range info.preflightWarns {
-		out = append(out, "warning: "+w)
-	}
+	return out
+}
+
+// startupStartDetails are the -v detail lines true at startup only: the
+// session, retrieval as it started, and a healthy input ceiling. /status
+// shows its own retrieve row instead.
+func startupStartDetails(info startupInfo) []string {
 	// The generic no-index notice is only meaningful when retrieve was NOT
 	// requested. When -rag-db was given but failed, a specific "retrieve
-	// disabled: ..." warning above already explains why.
+	// disabled: ..." warning already explains why.
+	noIndex := ""
 	if info.retrieveOmitted && !info.retrieveRequested {
-		out = append(out, "retrieve unavailable: no RAG index configured; using file/search tools")
+		noIndex = "retrieve unavailable: no RAG index configured; using file/search tools"
+	}
+	var out []string
+	for _, l := range []string{info.sessionLine, info.retrieveLine, noIndex, info.inputCeilingLine} {
+		if l != "" {
+			out = append(out, l)
+		}
 	}
 	return out
+}
+
+// startupDispatchLine is the dispatch detail for chain, its head cleaned.
+func startupDispatchLine(chain []string) string {
+	head := "model recommendation"
+	if len(chain) > 0 {
+		head = displayField(chain[0])
+	}
+	return "dispatch: enabled -> " + head
+}
+
+// startupDelegateLine is the delegate detail, its selector cleaned.
+func startupDelegateLine(head string) string {
+	return "delegate: enabled -> " + displayField(head)
+}
+
+// startupMCPLine is the MCP detail, each blocked alias cleaned.
+func startupMCPLine(attached, configured int, blocked []string) string {
+	line := fmt.Sprintf("mcp: attached %d tool(s) from %d configured server(s)", attached, configured)
+	if len(blocked) > 0 {
+		cleaned := make([]string, len(blocked))
+		for i, b := range blocked {
+			cleaned[i] = displayField(b)
+		}
+		line += fmt.Sprintf("; blocked %d alias(es): %s", len(blocked), strings.Join(cleaned, ", "))
+	}
+	return line
 }
 
 // interceptorsFor is the ONE place the flag becomes a chain (#514 D2, #575):
@@ -843,33 +862,217 @@ func nonNilVerifier(v agent.Verifier) agent.Verifier {
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
-		// -h / -help: the flag package already printed usage to stderr; help
-		// is not a failure, so exit cleanly without a spurious "golem:" line.
-		if errors.Is(err, flag.ErrHelp) {
-			return
-		}
-		var statusErr *agentflowStatusExit
-		if errors.As(err, &statusErr) {
-			if statusErr.diagnostic != "" {
-				_, _ = fmt.Fprintf(os.Stderr, "golem: %s\n", statusErr.diagnostic)
-			}
-			os.Exit(statusErr.ExitCode())
-		}
-		if code, ok := auditExitCode(err); ok {
-			os.Exit(code)
-		}
-		// runIndex/runOneShot already rendered their own output; just exit non-zero.
-		if errors.Is(err, errIndexFailed) || errors.Is(err, errOneShotFailed) || errors.Is(err, errAgentflowTaskFailed) || errors.Is(err, errSourceFailed) {
-			os.Exit(exitCodeFor(err))
-		}
-		_, _ = fmt.Fprintf(os.Stderr, "golem: %s\n", runFailureMessage("", err))
-		os.Exit(exitCodeFor(err))
+	var fc fatalContext
+	err := runCLI(&fc, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	os.Exit(finishCLI(err, fc, os.Stderr))
+}
+
+// finishCLI is main's final writer: it writes err's human line to stderr, if
+// it has one, and returns the exit code main passes to os.Exit. A nil err and
+// help (-h / -help) return 0 and write nothing.
+func finishCLI(err error, fc fatalContext, stderr io.Writer) int {
+	if err == nil {
+		return 0
 	}
+	// -h / -help: the flag package already printed usage to stderr; help
+	// is not a failure, so exit cleanly without a spurious "golem:" line.
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	var statusErr *agentflowStatusExit
+	if errors.As(err, &statusErr) {
+		if statusErr.diagnostic != "" {
+			_, _ = io.WriteString(stderr, golemLine(statusErr.diagnostic)+"\n")
+		}
+		return statusErr.ExitCode()
+	}
+	if code, ok := auditExitCode(err); ok {
+		return code
+	}
+	// A command that rendered its own failure only needs the exit status.
+	if !printsFailureLine(err) {
+		return exitCodeFor(err)
+	}
+	_, _ = io.WriteString(stderr, fatalText(err, fc.facts, responseStyle(stderr, fc.noColor), fc.verbose, fc.headless))
+	return exitCodeFor(err)
+}
+
+// printsFailureLine reports whether main writes a "golem: ..." line for err.
+// It is false for help, an agentflow status exit with no diagnostic, an audit
+// exit, and the failures whose own output is already rendered. run uses it so
+// the blank line that sets that line off is written only when a line follows.
+func printsFailureLine(err error) bool {
+	if errors.Is(err, flag.ErrHelp) {
+		return false
+	}
+	var statusErr *agentflowStatusExit
+	if errors.As(err, &statusErr) {
+		return statusErr.diagnostic != ""
+	}
+	if _, ok := auditExitCode(err); ok {
+		return false
+	}
+	var cancelled *reportedModelsCancellation
+	if errors.As(err, &cancelled) {
+		return false
+	}
+	return !errors.Is(err, errIndexFailed) && !errors.Is(err, errOneShotFailed) && !errors.Is(err, errAgentflowTaskFailed) && !errors.Is(err, errSourceFailed)
+}
+
+// fatalContext is what main's final line needs from the run that failed: its
+// repair facts and its -no-color choice. run fills it once they are known; a
+// failure before then renders with none, and names nothing it cannot back.
+type fatalContext struct {
+	facts   repairFacts
+	noColor bool
+	verbose bool // -v: a fatal chain check shows its entries' Detail: lines
+	// headless is a run with no session to restart: a fatal chain check's
+	// repair says to run again (#917).
+	headless bool
+}
+
+// fatalLine is main's final human text for err, newline included. A consent
+// surface that could not be shown and a destination denial, a subcommand's
+// included, read the failure view's facts on one line (#917), after the
+// command or listing that failed when golem typed it. A failed chain check is
+// drawn from its outcomes, with rf's repairs, in style. A failed golem models
+// -json listing names its provider and bounded detail. A refused redirect is
+// a fixed sentence: its text holds the server's Location. Anything else reads
+// the failure view, "golem stopped" when golem can name nothing (#917).
+// Each opens with one "golem: " (golemLine). Only the text changes, never
+// err. It is fatalText without -v.
+func fatalLine(err error, rf repairFacts, style consoleStyle) string {
+	return fatalText(err, rf, style, false, false)
+}
+
+// fatalText is fatalLine with -v: a failed chain check's entries also show
+// their Detail: lines when verbose (#857 Decision 11).
+func fatalText(err error, rf repairFacts, style consoleStyle, verbose, headless bool) string {
+	if errors.Is(err, errConsentNotShown) {
+		return golemLine(consentLead(err)+describeFailure(err).line(consentNotShownText)) + "\n"
+	}
+	if oe, ok := preflightOutcomesOf(err); ok {
+		return renderFatalPreflight(oe, rf, style, verbose, headless)
+	}
+	if denied := (*provider.DestinationDeniedError)(nil); errors.As(err, &denied) {
+		lead := ""
+		if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
+			lead = failed.lead()
+		}
+		return golemLine(lead+describeFailure(err).line(destinationNotAdmittedText)) + "\n"
+	}
+	if errors.Is(err, provider.ErrRedirectRefused) {
+		return golemLine(redirectRefusedText) + "\n"
+	}
+	if failed := (*modelsInventoryError)(nil); errors.As(err, &failed) {
+		return golemLine(failed.line()) + "\n"
+	}
+	// Everything else is the failure view: golem's facts and at most a safe
+	// cause, never err's own text (#917 §6.7).
+	return golemLine(describeFailure(err).line(fatalFallbackText)) + "\n"
+}
+
+// fatalFallbackText is main's last line when golem can name nothing.
+const fatalFallbackText = "golem stopped"
+
+// consentLead names the command whose question could not be shown, when golem
+// typed it: a slash command, or a recipe's model hint.
+func consentLead(err error) string {
+	if c := (*commandConsentError)(nil); errors.As(err, &c) {
+		return c.command + ": "
+	}
+	if errors.Is(err, errRecipeHintRefused) {
+		return recipeHintRefusedLead
+	}
+	return ""
+}
+
+// redirectRefusedText is the human text of a refused redirect. The guard
+// returns provider.ErrRedirectRefused inside the *url.Error net/http
+// builds from the server's Location header, so the error's text is the
+// server's and no configured name is typed beside it (#857 X1).
+const redirectRefusedText = "a model server answered with a redirect, which golem does not follow; check that the provider's base_url is the address the server serves"
+
+// golemLine is s behind one "golem: ". Many errors are built as
+// "golem: ...", and main must not print the prefix twice. Only the text
+// changes, never err.
+func golemLine(s string) string {
+	return "golem: " + strings.TrimPrefix(s, "golem: ")
+}
+
+// rootRepair is the way out of a -root golem cannot use.
+const rootRepair = "pass an existing directory to -root, or run golem from it"
+
+// rootFact names the -root that failed and what is wrong with it: the typed
+// value, or the working directory when -root kept its default.
+func rootFact(typed, what string) string {
+	if typed == "." {
+		return "the working directory " + what
+	}
+	return "-root " + cappedQuotedField(typed) + " " + what
+}
+
+// rootRefusal is a -root that could not be resolved. Its Error() is the
+// "resolve root: " text it replaced.
+func rootRefusal(typed string, err error) error {
+	return newIndexRefusal([]string{withErrno(rootFact(typed, "could not be resolved"), err), rootRepair}, "resolve root: %w", err)
+}
+
+// renderFatalPreflight is main's final text for a failed chain check: one
+// summary and every entry, worded for a startup that does not happen, with
+// their Detail: lines when verbose. The backend warnings folded into the
+// error are machine text; the failure flush draws them as problems (#857).
+func renderFatalPreflight(oe *preflightOutcomeError, rf repairFacts, style consoleStyle, verbose, headless bool) string {
+	entries := outcomeEntries(groupOutcomes(oe.outcomes, rf, false), callerFatal, rf)
+	if headless { // no session to restart
+		entries = rewordRestart(entries, "then run again")
+	}
+	return renderCommandResponse(style, "golem: ", fatalSummary(oe, rf), entries, verbose, true) + "\n"
+}
+
+// fatalSummary names the chain whose check failed.
+func fatalSummary(oe *preflightOutcomeError, rf repairFacts) string {
+	const failed = " chain failed its tool-capability check"
+	chain := chainAgent
+	if len(oe.outcomes) > 0 {
+		chain = oe.outcomes[0].chain // one check, one chain
+	}
+	switch {
+	case chain == chainDispatch:
+		return "the dispatch" + failed
+	case chain == chainRecommend:
+		for _, o := range oe.outcomes {
+			if o.cause != outcomeLookupFailed || o.key.Provider != "" {
+				return recommendationUnconfirmed
+			}
+		}
+		return "model recommendation could not list any models"
+	case rf.defaultsKey == "defaults.planning": // a -goal run
+		return "the planning" + failed
+	}
+	return "the agent" + failed
+}
+
+// discardIfConsentNotShown is run's last step when a consent surface could not
+// be shown (errConsentNotShown): golem is about to exit without reading what
+// the user typed or pasted for it, and the shell it exits to would run that
+// input. On a terminal stdin it discards the queued input; on any other error,
+// or a stdin that is not a terminal, it does nothing. A failed discard is
+// joined into runErr, so the user learns the input may reach the shell.
+func discardIfConsentNotShown(runErr error, stdin *os.File, isTerminal func(int) bool, discard func(*os.File) error) error {
+	if !errors.Is(runErr, errConsentNotShown) || stdin == nil || !isTerminal(int(stdin.Fd())) {
+		return runErr
+	}
+	if err := discard(stdin); err != nil {
+		return errors.Join(runErr, &typeaheadDiscardError{cause: err})
+	}
+	return runErr
 }
 
 func colorEnabled(out *os.File, noColor bool) bool {
-	return colorPermitted(noColor) && realTermOps{}.IsTerminal(int(out.Fd()))
+	fd := int(out.Fd())
+	ops := consoleTermOps{}
+	return colorPermitted(noColor) && ops.IsTerminal(fd) && ops.supportsANSI(fd)
 }
 
 // colorPermitted holds the flag/environment gates separately from the TTY
@@ -883,7 +1086,7 @@ func colorPermitted(noColor bool) bool {
 // path; it neither replaces composition nor coordinates shutdown.
 type runHooks struct {
 	canaryEntropy       io.Reader
-	openFeedback        func(context.Context, string, string, func(string)) (*feedbackService, error)
+	openFeedback        func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error)
 	startAutoIndex      func() func()
 	afterAutoIndexStart func(lineSourceMode, agent.Tool, *feedbackService) error
 	afterCheckpointOpen func(*checkpointStore) error
@@ -922,7 +1125,56 @@ func formatFeedbackReport(report feedbackReport) string {
 		report.attempted, report.completed, report.dropped, dropReasons, report.presentationDuplicates, report.presentationJoinMisses)
 }
 
-func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) (runErr error) {
+// runtimeWarning is the golem.Runtime OnWarning the CLI installs: each
+// warning is one stderr line worded from its type, never from its text.
+func runtimeWarning(stderr io.Writer) func(error) {
+	return func(err error) {
+		var compression *golemruntime.CompressionWarning
+		var hardening *golemruntime.SessionHardeningWarning
+		line := "warning: a background session step failed"
+		switch {
+		case errors.As(err, &compression) && compression.Saving:
+			line = "warning: the compressed conversation was not saved: " + causeOr(err, "the session database reported an error")
+		case errors.As(err, &compression):
+			line = withCause("warning: conversation compression failed", err)
+		case errors.As(err, &hardening):
+			line = "warning: session files could not be secured: " + causeOr(err, "their permissions could not be set")
+		}
+		_, _ = fmt.Fprintln(stderr, line)
+	}
+}
+
+// retrievalCloseLine is the late line for a retrieval store that failed to
+// close at exit.
+func retrievalCloseLine(err error) string {
+	return "warning: retrieval close failed: " + causeOr(err, "the index database reported an error")
+}
+
+// run is runCLI with no fatal context, as the in-process tests call it.
+func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) error {
+	return runCLI(nil, args, stdin, stdout, stderr, testHooks...)
+}
+
+// runCLI is golem's whole run. fc, when not nil, receives what main's final
+// line needs as soon as run knows it.
+func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...runHooks) (runErr error) {
+	// Registered first so it runs last: withLineSource has closed the line
+	// source, so the terminal is cooked again, before queued input is dropped.
+	defer func() {
+		runErr = discardIfConsentNotShown(runErr, stdin, realTermOps{}.IsTerminal, discardTypedAhead)
+	}()
+	// One per run: startup blocks on stderr are one blank line apart. On a
+	// failure, a last separator sets main's fatal line one block below them.
+	spacer := &blockSpacer{}
+	// The startup view: recorded as setup decides, printed once at the mode's
+	// transition (startupView.transition).
+	view := &startupView{}
+	turnStarted := false // set just before a turn, plan or REPL runs: output after it is not a startup block, so no separator
+	defer func() {
+		if runErr != nil && !turnStarted && printsFailureLine(runErr) {
+			spacer.separate(stderr)
+		}
+	}()
 	var hooks runHooks
 	if len(testHooks) > 0 {
 		hooks = testHooks[0]
@@ -941,9 +1193,11 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			return runOps(context.Background(), args[1:], stdin, stdout, stderr)
 		case "source":
 			return runSource(context.Background(), args[1:], stdin, stdout, stderr)
+		case "workbench":
+			return runWorkbench(context.Background(), args[1:], stdin, stdout, stderr)
 		default:
 			// Unquoted: the argument may be a pasted secret.
-			return errors.New("unknown command (did you mean \"audit\", \"index\", \"models\", \"ops\", \"source\", or \"mcp\"?)")
+			return golemText("unknown command (did you mean \"audit\", \"index\", \"models\", \"ops\", \"source\", \"workbench\", or \"mcp\"?)")
 		}
 	}
 
@@ -955,7 +1209,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		return maybeUsageError(err, argsRequestOneShot(args))
 	}
 	if f.version && (f.promptSet || f.outputFormatSet || len(f.allowTools) > 0) {
-		return maybeUsageError(fmt.Errorf("golem: -version cannot be combined with one-shot flags"), headlessExitApplies(f))
+		return maybeUsageError(golemText("golem: -version cannot be combined with one-shot flags"), headlessExitApplies(f))
 	}
 	if f.version {
 		_, _ = fmt.Fprintln(stdout, versionString())
@@ -976,10 +1230,10 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	}
 	if f.promptSet {
 		if len(f.prompt) > maxGoalBytes {
-			return newUsageError("golem: -p prompt exceeds %d bytes", maxGoalBytes)
+			return newUsageError([]string{fmt.Sprintf("-p prompt exceeds %d bytes", maxGoalBytes)}, "golem: -p prompt exceeds %d bytes", maxGoalBytes)
 		}
 		if !utf8.ValidString(f.prompt) {
-			return newUsageError("golem: -p prompt must be valid UTF-8")
+			return newUsageError([]string{"-p prompt must be valid UTF-8"}, "golem: -p prompt must be valid UTF-8")
 		}
 	}
 	// #352: the value was validated above, so this cannot fail; the error is
@@ -990,31 +1244,43 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	}
 	mcpServers, merr := parseMCPServers(f.mcpStdio, f.mcpHTTP)
 	if merr != nil {
-		return maybeUsageError(errors.New("golem: invalid MCP server specification"), headlessExitApplies(f))
+		return maybeUsageError(golemText("golem: invalid MCP server specification"), headlessExitApplies(f))
 	}
 	mcpServers, merr = applyMCPTools(mcpServers, f.mcpTools)
 	if merr != nil {
 		return maybeUsageError(fmt.Errorf("golem: %w", merr), headlessExitApplies(f))
 	}
-	f, taskWarns := applyTaskMode(f)
-	f, goalWarns := applyGoalMode(f)
-	taskWarns = append(taskWarns, goalWarns...)
-	f, oneShotWarns := applyOneShotMode(f)
-	oneShotWarns = append(taskWarns, oneShotWarns...)
+	// #857: the ignored-flag problems name only flags as passed. They are
+	// recorded now, so the failure flush prints them; the
+	// -allow-write/-allow-exec entry (approval) learns what -allow-tool
+	// mounted once the gated tools are built.
+	f, ignored, wantAgentMemory := normalizeFlags(f)
+	approvalAt := -1 // the approval entry's index in view.problems
+	var approval ignoredFlags
+	for _, ig := range ignored {
+		if ig.kind == ignoredApproval {
+			approvalAt, approval = len(view.problems), ig
+		}
+		view.problems = append(view.problems, ig.problem())
+	}
 	// #387: resolved after normalization, so a dropped flag selects nothing.
-	profile, profileNotice := resolveProfile(f)
+	profile, profileNotice, profileReason := resolveProfile(f)
+	view.profileReason = profileReason
 	// #576: the one frozen policy every exec mount, verifier, slot and the
 	// runtime receive; validateFlags already rejected bad values.
 	sandbox := resolveSandbox(f)
 	f = applyProfileGates(f, profile, sandbox)
+	if p := feedbackNoRagProblem(f); p != nil {
+		view.problems = append(view.problems, *p)
+	}
 	retrievalEnabled := !f.suppressAutoTools && !f.noRag
 
 	root, err := filepath.Abs(f.root)
 	if err != nil {
-		return maybeUsageError(fmt.Errorf("resolve root: %w", err), headlessExitApplies(f))
+		return maybeUsageError(rootRefusal(f.root, err), headlessExitApplies(f))
 	}
 	if root, err = filepath.EvalSymlinks(root); err != nil {
-		return maybeUsageError(fmt.Errorf("resolve root: %w", err), headlessExitApplies(f))
+		return maybeUsageError(rootRefusal(f.root, err), headlessExitApplies(f))
 	}
 	// #576: a native backend this host cannot honor fails here, before any
 	// config, store, session, MCP connection or provider is touched, and never
@@ -1022,8 +1288,13 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// cleared first, before this probe or any spawn; host sessions keep them.
 	if nativeSandbox(sandbox) {
 		clearInheritedDescriptors()
+		// #722: once per run and after the descriptors are cleared, since
+		// the developer directory comes from a spawned xcode-select.
+		if sandbox, err = declareToolchain(context.Background(), sandbox, f); err != nil {
+			return err
+		}
 		if err := validateSandbox(sandbox, root); err != nil {
-			return fmt.Errorf("golem: sandbox: %w", err)
+			return sandboxRefusal(sandbox, false, err)
 		}
 		// #584: -strict-approval runs an exposed conversation's commands on
 		// the network-denied copy; a copy this host cannot run refuses here.
@@ -1031,7 +1302,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			denied := sandbox
 			denied.AllowNetwork = false
 			if err := validateSandbox(denied, root); err != nil {
-				return fmt.Errorf("golem: sandbox: network-denied variant for -strict-approval: %w", err)
+				return sandboxRefusal(denied, true, err)
 			}
 		}
 	}
@@ -1045,7 +1316,13 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		return runAgentflowStatus(ctx, stdout, root, f.agentflowSrc, f.agentflowEnv, f.jsonOutput)
 	}
 
-	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f)
+	stdinTerm := realTermOps{}.IsTerminal(int(stdin.Fd()))
+	if bannerEligible(f, stdinTerm, realTermOps{}.IsTerminal(int(stderr.Fd()))) {
+		// Not a consent surface: a failed write is ignored.
+		_ = spacer.writeBlock(stderr, renderBanner(styleFor(stderr, f.noColor), baseVersion()))
+	}
+
+	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f, spacer)
 	if err != nil {
 		reportPreRunFailure(stdout, outFormat, "project_context_untrusted", err)
 		return err
@@ -1056,10 +1333,11 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// headless surface; the classification stops at these pure-config sites —
 	// provider bootstrap, discovery, and probing below stay exit 1 (a provider
 	// failure is never caller misuse).
-	cfg, err := loadConfig(f.configPath)
+	cfg, origin, err := loadConfig(f.configPath)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
+	loaded := cfg != nil
 	autoDBPath, autoWorkspaceID, autoErr := indexDBPathForWorkspace(os.Getenv, root)
 
 	// #477 required ordering: resolve every enabled route and build the
@@ -1089,7 +1367,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		routes = append(routes, summarizeRoute)
 	}
 	if embChainErr == nil && retrievalEnabled {
-		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: "embedding", Chain: embChain})
+		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: embeddingUseCase, Chain: embChain})
 	}
 	if f.grounding && cfg != nil {
 		// Grounding (#348, merged via #480) binds the extract and verify use
@@ -1108,17 +1386,24 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		routes = append(routes, groundingRoutes...)
 	}
 	var dchain []string
+	var droles [][]string
+	// The dispatch route's slot when it follows the parent (a /model set
+	// replaces it); -dispatch-role keeps its own route.
+	dispatchSlot := -1
 	if f.dispatch {
 		// -dispatch is rejected in goal mode at validation, so whenever this
 		// branch runs the active route IS the agent route the children
 		// default to.
-		dchain, err = resolveDispatchChain(cfg, f.dispatchRole, activeRoute.Chain)
-		if err != nil {
-			return maybeUsageError(err, headlessExitApplies(f))
+		dentries, derr := resolveDispatchChain(cfg, f.dispatchRole, activeRoute)
+		if derr != nil {
+			return maybeUsageError(derr, headlessExitApplies(f))
 		}
-		routes = append(routes, providerbootstrap.PlannedRoute{
-			UseCase: dispatchUseCase, Chain: dchain, Recommend: len(dchain) == 0,
-		})
+		droute := dispatchRoute(dentries)
+		dchain, droles = droute.Chain, droute.Roles
+		if f.dispatchRole == "" {
+			dispatchSlot = len(routes)
+		}
+		routes = append(routes, droute)
 	}
 	var delegateChain []string
 	if f.delegate {
@@ -1129,20 +1414,20 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: delegateUseCase, Chain: delegateChain})
 	}
 
-	explicitURL, _, err := explicitBaseURL(f.baseURL, f.baseURLSet, os.LookupEnv)
+	explicitURL, urlSource, err := explicitBaseURL(f.baseURL, f.baseURLSet, os.LookupEnv)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
 	targetKey, _, targetOK := openAICompatTargetFromRoute(cfg, activeRoute)
-	ocProv, ocURL := "", ""
+	var override compatURLOverride
 	if explicitURL != "" && targetOK {
 		// The explicit override lands in the EFFECTIVE config before the
 		// manifest derives (I9): what the user consents to is what dials.
-		ocProv, ocURL = targetKey, explicitURL
+		override = compatURLOverride{provider: targetKey, url: explicitURL, source: urlSource}
 	}
-	eff, err := providerbootstrap.Materialize(cfg, f.ollamaURL, ocProv, ocURL)
+	eff, err := providerbootstrap.Materialize(cfg, f.ollamaURL, override.provider, override.url)
 	if err != nil {
-		return maybeUsageError(err, headlessExitApplies(f))
+		return maybeUsageError(destinationURLRefusal(err, cfg, f.ollamaURL, override), headlessExitApplies(f))
 	}
 	// Retained on sess.selection: a mid-session /model set plans its
 	// candidate under the SAME options, so the two plans cannot disagree
@@ -1154,8 +1439,8 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	}
 
 	gate := provider.NewDestinationGate()
-	stdinTerminal := realTermOps{}.IsTerminal(int(stdin.Fd()))
-	interactive := destinationAdmissionInteractive(f, stdinTerminal)
+	interactive := destinationAdmissionInteractive(f, stdinTerm)
+	keySources := keySourceLines(cfg)
 	adm, err := newDestinationAdmission(destinationAdmissionConfig{
 		Gate:        gate,
 		Edges:       netPlan.Edges,
@@ -1163,7 +1448,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		Interactive: interactive,
 		PromptYN:    startupPromptYN(stdin, stderr),
 		Out:         stderr,
-		KeySources:  keySourceLines(cfg),
+		KeySources:  keySources,
+		NoColor:     f.noColor,
+		Spacer:      spacer,
 	})
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
@@ -1175,33 +1462,97 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		reportPreRunFailure(stdout, outFormat, resultCodeDestDenied, err)
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
+	// The failure flush (#857): a setup step that fails after admission
+	// prints the problems recorded so far, once, before main's fatal line.
+	// Registered after the separator defer, so it runs first and the fatal
+	// line keeps its blank line. flushFacts is set once bootstrap can name
+	// repairs; problems recorded before then need none.
+	var flushFacts func() repairFacts
+	defer func() {
+		if runErr != nil {
+			view.flush(stderr, spacer, flushFacts, f)
+		}
+	}()
+	// Problems whose inputs were settled before admission are recorded now,
+	// so any later setup failure flushes them. Their repairs need only the
+	// config's path, known before bootstrap.
+	earlyFacts := repairFacts{configPath: shortHome(configRepairPath(origin, loaded)), loaded: loaded}
+	// retrievalProblem says a retrieval problem is listed, so -grounding's
+	// own entry can point at it.
+	retrievalProblem := autoErr != nil && retrievalEnabled && f.ragDB == ""
+	if retrievalProblem {
+		p, _, _ := indexDBPath(os.Getenv, root)
+		view.addStore(storeIssueFor(os.Getenv, root, featureAutoIndex, p, autoErr))
+	}
+	// #477 D8: the summarize chain is the frozen route resolved before
+	// admission; a recommend route is the empty chain.
+	if f.progressive && autoIndexEnabled(f, autoErr, embChainErr) && len(summarizeRoute.Chain) == 0 {
+		view.problems = append(view.problems, progressivePartialProblem(earlyFacts))
+	}
+	// -no-rag keeps retrieval off whatever is built below; the other
+	// -grounding problems wait for the retrieval build.
+	if p := groundingProblem(f, false, false, false, "", earlyFacts); p != nil && f.noRag {
+		view.problems = append(view.problems, *p)
+	}
 
 	// Keep admitted sessions through tool assembly, and close them on every
 	// later startup failure as well as normal exit. No provider probe precedes this.
 	mcpManager, mcpWarns, mcpErr := connectMCP(ctx, root, mcpServers, f.promptSet)
+	var mcpDetails []string // C14, placed with the MCP line in the -v details
 	defer func() {
 		if mcpManager != nil {
 			_ = mcpManager.Close()
 		}
 	}()
 	// Emit trust decisions now: a later provider failure must not hide a pin
-	// already created at first contact. Package diagnostics exclude raw errors.
+	// already created at first contact (#857 C13-C15). In -p every refusal
+	// keeps its frozen line: it can be the only explanation of the fatal
+	// refusal below. In the REPL a refused alias is a problem, and one the pin
+	// store blocked is the store's entry, recorded below.
 	for _, warning := range mcpWarns {
-		_, _ = fmt.Fprintln(stderr, "warning: mcp: "+warning.Error())
+		var (
+			first   *mcpclient.FirstPinNotice
+			cut     *mcpclient.TruncationNotice
+			blocked *pinUnavailableError
+			refusal *mcpclient.AdmissionError
+		)
+		switch {
+		case errors.As(warning, &first):
+			_, _ = fmt.Fprintln(stderr, mcpFirstPinLine(first))
+		case errors.As(warning, &cut):
+			mcpDetails = append(mcpDetails, mcpTruncationDetail(cut))
+		case f.promptSet:
+			_, _ = fmt.Fprintln(stderr, mcpPromptWarning(warning))
+		case errors.As(warning, &blocked):
+		case errors.As(warning, &refusal):
+			view.problems = append(view.problems, mcpRefusalProblem(refusal))
+		default:
+			// Unreachable today (mcpclient reports notices and refusals only);
+			// fixed text, since an unknown error's text is not known safe.
+			_, _ = fmt.Fprintln(stderr, mcpUnknownWarning)
+		}
 	}
 	mcpBlocked := mcpBlockedAliases(mcpWarns)
 	if mcpErr != nil || (f.promptSet && len(mcpBlocked) > 0) {
-		err := errors.New("golem: MCP catalog admission failed")
-		// An AdmissionError's text is alias, reason and a fixed rule; any
-		// other fatal error may carry paths, so it stays generic.
+		err := golemText("golem: MCP catalog admission failed")
+		// An AdmissionError is worded from its approved fields; any other
+		// fatal error may carry paths, so it stays generic.
 		var refusal *mcpclient.AdmissionError
 		if mcpErr != nil && errors.As(mcpErr, &refusal) {
-			_, _ = fmt.Fprintln(stderr, "mcp: "+mcpErr.Error())
+			_, _ = fmt.Fprintln(stderr, "mcp: "+strings.Join(mcpRefusalFacts(refusal, "startup"), "; "))
 		} else {
 			_, _ = fmt.Fprintln(stderr, "mcp: catalog admission failed")
 		}
 		reportPreRunFailure(stdout, outFormat, "mcp_untrusted", err)
 		return err
+	}
+	// A pin store that cannot open blocks every alias, each named above; the
+	// store is one problem, in the data-directory entry when that is why.
+	for _, w := range mcpWarns {
+		if pse := (*pinStoreError)(nil); errors.As(w, &pse) {
+			view.addStore(storeIssueFor(os.Getenv, root, featureMCPPins, "", pse))
+			break
+		}
 	}
 
 	// Guarded, loopback-only discovery runs strictly after admission: each
@@ -1221,6 +1572,10 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	if err != nil {
 		return err
 	}
+	// #857 C1-C3: recorded now, so a failure before bootstrap names them;
+	// C1 is redrawn with the full repair facts once bootstrap returns.
+	view.backendIssues = backendRes.issues
+	view.backend, _ = backendProblems(backendRes.issues, earlyFacts)
 	if backendRes.source == "discovered" {
 		pinned, perr := provider.NewDestination(backendRes.providerKey, backendRes.baseURL)
 		if perr != nil {
@@ -1236,17 +1591,18 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// answers, and still opens the store for a derived input ceiling.
 	var evidenceLog fingerprint.EvidenceStore
 	var profileStore fingerprint.Store
-	capStoreWarn := ""
+	capStatus := fingerprint.StoreDisabled
 	if !f.noCapProbe || f.inputCeiling <= 0 {
-		capHandle, warning := openCapProbeStore(ctx, os.Getenv, root)
+		capHandle, capIssue := openCapProbeStore(ctx, os.Getenv, root)
 		if capHandle != nil {
+			capStatus = capHandle.Status()
 			profileStore = capHandle.Profiles()
 			if !f.noCapProbe {
 				evidenceLog = capHandle.Log()
 			}
 			defer func() { _ = capHandle.Close() }()
 		}
-		capStoreWarn = warning
+		view.addStore(capIssue)
 	}
 
 	// The usage ledger exists before bootstrap so bootstrap-time model calls
@@ -1259,7 +1615,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		OpenAICompatURLOverride:         backendRes.baseURL,
 		FingerprintProfileStore:         profileStore,
 		EvidenceLog:                     evidenceLog, // nil when -no-cap-probe or open fully failed
-		CapabilityProbeProgress:         probeProgressPrinter(stderr),
+		CapabilityProbeProgress:         probeProgressPrinter(stderr, configuredKeys(cfg, netPlan.Routes)),
 		DestinationGate:                 gate,
 		ActiveProviders:                 netPlan.ActiveProviders,
 		// #424: -interceptors also refuses a non-loopback openai-compat
@@ -1287,13 +1643,31 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	if !f.noCapProbe && evidenceLog != nil {
 		resolver = bundle.Models // concrete *provider.ModelRegistry; always non-nil after bootstrap
 	}
+	repairs := func() repairFacts {
+		return newRepairFacts(bundle.Config, origin, loaded, repairRun{
+			planning: f.goalSet, ollamaOverride: f.ollamaURL != "", readsSaved: readsSavedAnswers(resolver, capStatus),
+			probeAllElsewhere: probeAllElsewhere(cfg, activeRoute, backendRes, explicitURL, f.noProbe),
+		}, resolveEndpoint)
+	}
+	flushFacts = repairs
+	// The backend problems no check changes (#857 C1) and the C2 detail,
+	// with the full repair facts. A discovery miss (C3) and the bootstrap
+	// problems (C4-C6) are facts, worded where the entries and details are
+	// assembled against the checks drawn beside them, so /status weighs them
+	// against its own check (Decisions 3 and 4).
+	view.bootstrap = bootstrapIssues(bundle.Warnings, func(p string) []string { return edgePurposes(netPlan.Edges, p) }, resolveEndpoint)
+	var backendDetails []string
+	view.backend, backendDetails = backendProblems(backendRes.issues, repairs())
+	if fc != nil {
+		fc.facts, fc.noColor, fc.verbose, fc.headless = repairs(), f.noColor, f.verbose, !isREPLMode(f)
+	}
 	// The ONE post-admission preparation sequence (#376 M4): preflight,
 	// thinking, ceiling, budget, caller — shared with /model set so the two
 	// paths cannot drift. It runs HERE, after admission installed the gate,
 	// because it reads model metadata and may probe.
 	//
-	// In goal mode f.think is always "" (applyGoalMode clears it with a
-	// warning), so thinking performs no chain lookups there by construction.
+	// In goal mode f.think is always "" (applyGoalMode clears it and records
+	// a problem), so thinking performs no chain lookups there by construction.
 	prep, err := prepareModel(ctx, modelPreparation{
 		models:          bundle.Models,
 		router:          bundle.Router,
@@ -1305,8 +1679,14 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		outputReserve:   f.outputReserve,
 		pressureWarn:    f.pressureWarn,
 	})
-	warns := append(backendRes.warns, prep.warnings...)
+	// The chain checks are the view's (#857); prep.warnings and
+	// backendRes.warns stay the machine text the failure below folds into
+	// its error. The human view draws the failed check's entries and, in the
+	// flush, the provider problems they leave.
 	if err != nil {
+		if po, ok := preflightOutcomesOf(err); ok {
+			view.failedCheck = po.outcomes
+		}
 		if len(backendRes.warns) > 0 {
 			err = fmt.Errorf("%s\n%w", strings.Join(backendRes.warns, "\n"), err)
 		}
@@ -1318,33 +1698,34 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, err)
 		return err
 	}
-	warns = append(warns, oneShotWarns...)
-	if capStoreWarn != "" {
-		warns = append(warns, capStoreWarn)
-	}
 
-	thinkOpts, thinkLine := prep.thinkOpts, prep.thinkNotice
+	view.chain = prep.outcomes
+	thinkOpts := prep.thinkOpts
+	if prep.thinkIgnored != nil {
+		view.problems = append(view.problems, prep.thinkIgnored.problem())
+	}
 	inputCeiling := prep.ceiling
-
-	if autoErr != nil && retrievalEnabled && f.ragDB == "" {
-		warns = append(warns, "retrieve auto-index disabled: "+autoErr.Error())
+	inputCeilingLine := inputCeiling.line()
+	if inputCeiling.source == inputCeilingSafeFallback {
+		view.problems = append(view.problems, inputCeiling.problem(repairs()))
+		view.ceilingEntry = len(view.problems)
+		inputCeilingLine = ""
 	}
+
 	feedbackOpener := hooks.openFeedback
 	if feedbackOpener == nil {
 		feedbackOpener = openFeedbackService
 	}
-	feedbackSvc, feedbackWarning := openConfiguredFeedback(ctx, f.feedback && !f.noRag, root, f.feedbackDB, os.Getenv,
+	feedbackSvc, feedbackIssue := openConfiguredFeedback(ctx, f.feedback && !f.noRag, root, f.feedbackDB, os.Getenv,
 		func(line string) { _, _ = fmt.Fprintln(stderr, line) }, feedbackOpener)
-	if feedbackWarning != "" {
-		warns = append(warns, feedbackWarning)
-	}
+	view.addStore(feedbackIssue)
 	defer func() {
 		report, closeErr := feedbackSvc.close()
 		if line := formatFeedbackReport(report); line != "" {
 			_, _ = fmt.Fprintln(stderr, line)
 		}
 		if closeErr != nil {
-			_, _ = fmt.Fprintln(stderr, "behavioral feedback close failed: "+closeErr.Error())
+			_, _ = fmt.Fprintln(stderr, "behavioral feedback close failed: "+causeOr(closeErr, "the feedback database reported an error"))
 		}
 		if hooks.closed != nil {
 			hooks.closed("feedback")
@@ -1353,17 +1734,17 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	feedbackWeighter := feedbackSvc.behavioralWeighter()
 
 	// Grounding (#348) is resolved BEFORE retrieval so its recorder can be
-	// threaded into every retriever generation golem builds. The chain warning
-	// is held rather than emitted: if retrieval also turns out to be
-	// unavailable, that is the one warning worth printing.
+	// threaded into every retriever generation golem builds. The missing
+	// route is held rather than reported: if retrieval also turns out to be
+	// unavailable, that is the one problem worth listing.
 	var (
-		groundingRec       *evidenceRecorder
-		groundingSvc       *groundingService
-		groundingChainWarn string
+		groundingRec     *evidenceRecorder
+		groundingSvc     *groundingService
+		groundingMissing string
 	)
 	if f.grounding {
 		groundingRec = newEvidenceRecorder(groundingEvidenceMaxBytes)
-		groundingSvc, groundingChainWarn = newGroundingService(bundle.Config, bundle.Router, groundingRec, usage)
+		groundingSvc, groundingMissing = newGroundingService(bundle.Config, bundle.Router, groundingRec, usage)
 		if groundingSvc == nil {
 			groundingRec = nil // no verifier: capture nothing and wrap nothing
 		}
@@ -1373,28 +1754,36 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	retrieveLine := ""
 	retrieveRequested := f.ragDB != "" || f.noRag
 	var ready *readyRetrieve
+	var mountedRetrieval *readyRetrieve // whichever branch below mounts, for /status
 	if autoIndexEnabled(f, autoErr, embChainErr) {
 		// Install a valid prior immutable generation before the background
 		// refresh starts. The wrapper remains warming only on a true first run.
 		ready = newReadyRetrieve(warmingRetrieveMessage)
 		defer func() {
 			if closeErr := ready.close(); closeErr != nil {
-				_, _ = fmt.Fprintln(stderr, closeErr)
+				_, _ = fmt.Fprintln(stderr, retrievalCloseLine(closeErr))
 			}
 			if hooks.closed != nil {
 				hooks.closed("retrieval")
 			}
 		}()
-		retrieve = ready
+		retrieve, mountedRetrieval = ready, ready
 		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrieveOpts{
 			autoDBPath:  autoDBPath,
 			workspaceID: autoWorkspaceID, weighter: feedbackWeighter, progressive: f.progressive, recorder: groundingRec,
 			usage: usage,
 		})
-		warns = append(warns, rr.warns...)
+		if rr.issue != nil {
+			view.problems = append(view.problems, rr.issue.problem(repairs()))
+			retrievalProblem = true
+		}
 		if rr.reader != nil {
 			ready.install(rr.reader, rr.line)
 			retrieveLine = rr.line + "; refresh in background"
+			if rr.partial != nil {
+				view.problems = append(view.problems, rr.partial.problem())
+				retrieveLine = ""
+			}
 		} else {
 			retrieveLine = "retrieve: auto-index warming in background"
 		}
@@ -1423,18 +1812,25 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			// -rag-db run must never start.
 			wrapped := newReadyRetrieve(warmingRetrieveMessage)
 			wrapped.install(rr.reader, rr.line)
-			retrieve = wrapped
+			retrieve, mountedRetrieval = wrapped, wrapped
 			defer func() {
 				if closeErr := wrapped.close(); closeErr != nil {
-					_, _ = fmt.Fprintln(stderr, closeErr)
+					_, _ = fmt.Fprintln(stderr, retrievalCloseLine(closeErr))
 				}
 				if hooks.closed != nil {
 					hooks.closed("retrieval")
 				}
 			}()
 		}
-		warns = append(warns, rr.warns...)
+		if rr.issue != nil {
+			view.problems = append(view.problems, rr.issue.problem(repairs()))
+			retrievalProblem = true
+		}
 		retrieveLine = rr.line
+		if rr.partial != nil {
+			view.problems = append(view.problems, rr.partial.problem())
+			retrieveLine = ""
+		}
 		retrieveRequested = retrieveRequested || rr.suppressNotice
 	}
 	tools, err := buildTools(root, nil)
@@ -1455,8 +1851,10 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 
 	// A warming readyRetrieve counts as available: its later generation is built
 	// through the same recorder.
-	if warn := groundingStartupWarning(f.grounding, retrieve != nil, groundingChainWarn); warn != "" {
-		warns = append(warns, warn)
+	if p := groundingProblem(f, retrieve != nil, retrievalProblem, embChainErr != nil, groundingMissing, repairs()); p != nil {
+		if !f.noRag { // -no-rag's was recorded after admission
+			view.problems = append(view.problems, *p)
+		}
 		groundingSvc = nil
 	}
 
@@ -1496,8 +1894,15 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			// own context-derived ceiling.
 			// Labelled "dispatch", not the routing use case, so a dispatch-only
 			// entry is not reported as an agent fallback.
-			dwarns, perr := preflightToolCapable(ctx, bundle.Models, dchain, dispatchPreflightLabel, resolveEndpoint, resolver)
-			warns = append(warns, dwarns...)
+			// A failed check is main's to draw; a passing one is the view's.
+			_, douts, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
+				chain: dchain, roles: droles, label: dispatchPreflightLabel, kind: chainDispatch,
+			}, resolveEndpoint, resolver)
+			if perr != nil {
+				view.failedCheck = douts
+			} else {
+				view.dispatch = douts
+			}
 			if perr != nil {
 				if isPreflightCapabilityError(perr) {
 					return maybeUsageError(perr, headlessExitApplies(f))
@@ -1507,7 +1912,12 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			}
 			// Same constant the dispatch caller below routes with, so the
 			// child's ceiling and the child's route can never disagree.
-			childCeiling = resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil).ceiling
+			limit, err := resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil)
+			if err != nil {
+				reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, err)
+				return err
+			}
+			childCeiling = limit.ceiling
 		}
 		dispatchNotice = newFeedbackNotifier(func(line string) {
 			_, _ = fmt.Fprintln(stderr, line)
@@ -1519,11 +1929,11 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			return derr
 		}
 		tools = append(tools, dpt)
-		head := "model recommendation"
-		if len(dchain) > 0 {
-			head = dchain[0]
+		// A parent-following dispatch is a live detail (it follows /model
+		// set); only an explicit role's line is fixed.
+		if f.dispatchRole != "" {
+			dispatchLine = startupDispatchLine(dchain)
 		}
-		dispatchLine = fmt.Sprintf("dispatch: enabled -> %s", head)
 	}
 	interceptorLine := interceptorsNotice(f.interceptors, interceptorsFor(f, canary))
 	// #575 D5: /consult admits staged advice only under the FULL chain. The
@@ -1540,12 +1950,13 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		consultLine = fmt.Sprintf("consult: %s", plural(len(consultants), "consultant", "consultants"))
 	}
 
-	wantAgentMemory, agentMemoryWarn := agentMemoryRequest(f.agentMemory, f.noSession)
-	if agentMemoryWarn != "" {
-		warns = append(warns, agentMemoryWarn)
+	// Durable receipts are immediate stderr lines, outside the spacer and the
+	// startup view: a later startup failure must not drop them.
+	receipt := func(line string) { _, _ = fmt.Fprintln(stderr, line) }
+	mrt := openMemoryRuntime(ctx, os.Getenv, root, !f.noMemory, wantAgentMemory, receipt)
+	for _, si := range mrt.issues {
+		view.addStore(si)
 	}
-	mrt := openMemoryRuntime(ctx, os.Getenv, root, !f.noMemory, wantAgentMemory)
-	warns = append(warns, mrt.warns...)
 	// Human memory (/remember, /forget, /memories) stays open under Inspect;
 	// only the model-facing tool and its prompt fragment are gated (#387).
 	memoryEnabled := mrt.user != nil
@@ -1585,7 +1996,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		// The ledger event fires only when a late resource actually existed,
 		// so sessions that never mounted keep their exact shutdown sequence.
 		hadLate := sess.lateStore != nil || sess.lateManager != nil
-		runErr = errors.Join(runErr, sess.closeLateMounts())
+		runErr = errors.Join(runErr, checkpointClosed(sess.closeLateMounts()))
 		if hadLate && hooks.closed != nil {
 			hooks.closed("late-mounts")
 		}
@@ -1595,10 +2006,12 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// startup order (and toolSchemaHash) exactly.
 	mountAt := len(tools)
 	writeToolCount := 0
+	var gatedMounted []agent.Tool // what -allow-tool mounted, for the approval entry
 
 	var journal *checkpointJournal
+	undoPending := 0
 	var verifyCmd *agenttools.VerifyCommand
-	var verifyNotice string
+	var verifyNotice verifierNotice
 	if buildWrite {
 		// D6: -allow-write fails closed on ANY checkpoint lifecycle failure
 		// (store, lease, migration, recovery, state query, hardening) rather
@@ -1607,34 +2020,28 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		if cerr != nil {
 			return fmt.Errorf("golem: checkpoint store: %w", cerr)
 		}
-		defer func() { runErr = errors.Join(runErr, cpStore.Close()) }()
+		defer func() { runErr = errors.Join(runErr, checkpointClosed(cpStore.Close())) }()
 		if hooks.afterCheckpointOpen != nil {
 			if err := hooks.afterCheckpointOpen(cpStore); err != nil {
 				return err
 			}
 		}
-		wt, j, identityNotice, werr := buildWriteTools(root, cpStore, os.Getenv)
+		wt, j, werr := buildWriteTools(root, cpStore, os.Getenv, receipt)
 		if werr != nil {
 			return werr
 		}
-		if identityNotice != "" {
-			warns = append(warns, identityNotice)
+		if rerr := j.recoverStartup(ctx, receipt); rerr != nil {
+			return checkpointStepError("checkpoint recovery could not finish", "golem: checkpoint recovery: %w", rerr)
 		}
-		notice, rerr := j.recoverStartup(ctx)
-		if rerr != nil {
-			return fmt.Errorf("golem: checkpoint recovery: %w", rerr)
+		n, ierr := cpStore.countState(ctx, checkpointUndoing)
+		if ierr != nil {
+			return checkpointStepError("the checkpoint store could not be read", "golem: checkpoint state: %w", ierr)
 		}
-		if notice != "" {
-			warns = append(warns, notice)
-		}
-		if n, ierr := cpStore.countState(ctx, checkpointUndoing); ierr != nil {
-			return fmt.Errorf("golem: checkpoint state: %w", ierr)
-		} else if n > 0 {
-			warns = append(warns, fmt.Sprintf("an interrupted undo exists (%d checkpoint(s)); /undo resumes it", n))
-		}
+		undoPending = n
 		mounted := wt
 		if !f.allowWrite {
 			mounted = filterAllowedTools(wt, allowTools)
+			gatedMounted = append(gatedMounted, mounted...)
 		}
 		tools = append(tools, mounted...)
 		writeToolCount = len(mounted)
@@ -1653,8 +2060,8 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			if verifyCmd, verifyNotice, verr = buildVerifierFn(root, sandbox, f.screenBudget); verr != nil {
 				return fmt.Errorf("golem: verifier: %w", verr)
 			}
-			if verifyNotice != "" {
-				warns = append(warns, verifyNotice)
+			if verifyNotice.text != "" {
+				view.problems = append(view.problems, verifyNotice.problem)
 			}
 		}
 	}
@@ -1703,8 +2110,16 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		if f.allowExec {
 			tools = append(tools, et...)
 		} else {
-			tools = append(tools, filterAllowedTools(et, allowTools)...)
+			filtered := filterAllowedTools(et, allowTools)
+			tools = append(tools, filtered...)
+			gatedMounted = append(gatedMounted, filtered...)
 		}
+	}
+	if approvalAt >= 0 {
+		for _, t := range gatedMounted {
+			approval.mounted = append(approval.mounted, t.Spec().Name)
+		}
+		view.problems[approvalAt] = approval.problem()
 	}
 
 	delegateLine := ""
@@ -1714,7 +2129,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			return derr
 		}
 		tools = append(tools, dt)
-		delegateLine = fmt.Sprintf("delegate: enabled -> %s", dchain[0])
+		delegateLine = startupDelegateLine(dchain[0])
 	}
 
 	mcpAttached := false
@@ -1727,10 +2142,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			count = len(mcpTools)
 			mcpAttached = count > 0
 		}
-		mcpLine = fmt.Sprintf("mcp: attached %d tool(s) from %d configured server(s)", count, len(mcpServers))
-		if len(mcpBlocked) > 0 {
-			mcpLine += fmt.Sprintf("; blocked %d alias(es): %s", len(mcpBlocked), strings.Join(mcpBlocked, ", "))
-		}
+		mcpLine = startupMCPLine(count, len(mcpServers), mcpBlocked)
 	}
 
 	// #372: replSession owns composition. These are the same inputs the
@@ -1765,15 +2177,13 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// and injects nothing (D8). The composed order is project then Git
 	// regardless of capture order (injectedContext).
 	var gitSnap gitContextSnapshot
-	gitContextLine := ""
 	if !f.noGitContext {
 		if snap, gerr := loadGitContext(ctx, "git", root); gerr != nil {
-			warns = append(warns, "git context disabled: "+gerr.Error())
+			view.problems = append(view.problems, gitContextProblem(gerr))
 		} else {
 			gitSnap = snap
 			if snap.Absence == gitContextPresent {
 				sysIn.gitContext = snap.Block
-				gitContextLine = "git context: " + gitContextNotice(snap.State)
 			}
 		}
 	}
@@ -1782,18 +2192,26 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 
 	var sessn *session
 	var sessionLine string
+	view.sessionState = "persistence off"
 	if !f.noSession {
 		switch dbPath, derr := sessionDBPathForWorkspace(os.Getenv, root); {
 		case derr != nil:
-			warns = append(warns, "session disabled: "+derr.Error())
+			p, _ := sessionDBPath(os.Getenv)
+			view.addStore(storeIssueFor(os.Getenv, root, featureSessions, p, derr))
 		default:
 			if id, ierr := resolveSessionID(sessionIDOpts{fresh: f.fresh, explicit: f.sessionID, root: root}); ierr != nil {
-				warns = append(warns, "session disabled: "+ierr.Error())
+				view.problems = append(view.problems, invalidSessionProblem(f.sessionID))
 			} else if s, info, oerr := openSession(ctx, dbPath, id); oerr != nil {
-				warns = append(warns, "session disabled: "+oerr.Error())
+				issue := storeIssueFor(os.Getenv, root, featureSessions, dbPath, oerr)
+				issue.explicit = f.sessionID != ""
+				view.addStore(issue)
 			} else {
 				sessn = s
 				sessionLine = info.line()
+				view.sessionState = "new session"
+				if info.resumed {
+					view.sessionState = "resumed session"
+				}
 			}
 		}
 	}
@@ -1815,27 +2233,20 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	if memoryEnabled {
 		memoryLine = "memory: enabled"
 	}
-	agentMemoryLine := agentMemoryNotice(agentMemoryEnabled, sessn != nil)
-	if agentMemoryEnabled && mrt.records.CreatedKeyID() != "" {
-		agentMemoryLine += "; created signing identity " + mrt.records.CreatedKeyID()
+	agentMemoryLine, notesDisabled := agentMemoryNotice(agentMemoryEnabled, sessn != nil)
+	if notesDisabled {
+		view.problems = append(view.problems, workingNotesProblem())
 	}
-	summarizeModel, activeModel, summarizePriced := summarizeNoticeInputs(summarizeRoute.Chain, plan.chain, bundle.Prices)
-	for _, line := range startupNotices(startupInfo{
-		workspace:         root,
-		agentflowState:    shouldShowAgentflowHint(f) && agentflowStateDetected(root),
+	summarizeModel, _, summarizePriced := summarizeNoticeInputs(summarizeRoute.Chain, plan.chain, bundle.Prices)
+	info := startupInfo{
 		backendLine:       backendRes.notice,
-		useRecommend:      plan.useRecommend,
 		activeUseCase:     plan.useCase,
 		suppliedByUseCase: plan.suppliedByUseCase,
-		bootstrapWarns:    bundle.Warnings,
-		preflightWarns:    warns,
 		retrieveLine:      retrieveLine,
 		retrieveOmitted:   retrieveOmitted,
 		retrieveRequested: retrieveRequested,
-		thinkLine:         thinkLine,
-		inputCeilingLine:  inputCeiling.line(),
+		inputCeilingLine:  inputCeilingLine,
 		sessionLine:       sessionLine,
-		gitContextLine:    gitContextLine,
 		memoryLine:        memoryLine,
 		agentMemoryLine:   agentMemoryLine,
 		mcpLine:           mcpLine,
@@ -1844,12 +2255,17 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		dispatchLine:      dispatchLine,
 		interceptorLine:   interceptorLine,
 		consultLine:       consultLine,
-		summarizeModel:    summarizeModel,
-		activeModel:       activeModel,
-		summarizePriced:   summarizePriced,
-	}) {
-		_, _ = fmt.Fprintln(stderr, line)
+		backendDetails:    backendDetails,
+		mcpDetails:        mcpDetails,
 	}
+	view.addFixedDetails(info)
+	view.startDetails = append(view.startDetails, startupStartDetails(info)...)
+	// A headless run has no golem section, so its profile selection is a
+	// start detail; AgentFlow modes make no profile claim (profileNotice "").
+	if !isREPLMode(f) && profileNotice != "" {
+		view.startDetails = append(view.startDetails, profileNotice)
+	}
+	view.agentflowNote = shouldShowAgentflowHint(f) && agentflowStateDetected(root)
 
 	// #477 D8: the summarize chain comes from the frozen route resolved
 	// before admission — never re-resolved here. A recommend route is the
@@ -1857,9 +2273,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	summarizeChain := summarizeRoute.Chain
 	var sourceSummarizer rag.SourceSummaryGenerator
 	if f.progressive && autoIndexEnabled(f, autoErr, embChainErr) {
-		if len(summarizeChain) == 0 {
-			_, _ = fmt.Fprintln(stderr, "golem: warning: "+progressiveNoChainWarning(true))
-		}
+		// With no summarize route, its problem was recorded after admission.
 		sourceSummarizer = routerSourceSummaryGenerator(bundle.Router, summarizeChain, usage)
 	}
 
@@ -1884,8 +2298,8 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		if serr != nil {
 			return fmt.Errorf("golem: verifier slot: %w", serr)
 		}
-		if verifyNotice != "" {
-			slot.Disable(verifyNotice)
+		if verifyNotice.text != "" {
+			disableVerifierFn(slot, verifyNotice.text)
 		}
 		if serr := slot.Set(verifyCmd); serr != nil {
 			return fmt.Errorf("golem: verifier: %w", serr)
@@ -1897,7 +2311,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 
 	obsv, err := newObserv(os.Getenv, root, f.trace, f.telemetry, time.Now)
 	if err != nil {
-		return fmt.Errorf("golem: observability setup: %w", err)
+		return observSetupError(err, os.Getenv, root, f.trace)
 	}
 
 	budget := prep.budget
@@ -1918,19 +2332,21 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		// The REPL line reader accepts lines up to 1 MiB; keep the runtime's
 		// message bound in lockstep so a pasted log or diff is not rejected.
 		MaxMessageBytes: maxGoalBytes,
-		FailureMessage:  runFailureMessage,
+		FailureMessage:  runFailureMessage, //golem:machine-line the runtime's run.failed message (stream-json, golem.result.v1)
 		ModelOptions:    thinkOpts,
 		Summarizer:      summarizer,
 		// The CLI is the trusted host: -trace records include model reasoning.
 		RetainReasoning:    true,
 		DisableCompression: f.noCompress,
 		StrictApproval:     f.strictApproval,
-		OnWarning: func(err error) {
-			_, _ = fmt.Fprintf(stderr, "warning: %v\n", err)
-		},
-		Orchestrator: orch,
+		OnWarning:          runtimeWarning(stderr),
+		Orchestrator:       orch,
 	})
 	if err != nil {
+		// A -root that names a file resolves; the runtime refuses it here.
+		if fi, serr := os.Stat(root); serr == nil && !fi.IsDir() {
+			return newIndexRefusal([]string{rootFact(f.root, "is not a directory"), rootRepair}, "%w", err)
+		}
 		return err
 	}
 	defer func() {
@@ -1939,15 +2355,6 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			hooks.closed("runtime")
 		}
 	}()
-	// #387: stderr only, so machine output keeps its schema. AgentFlow modes
-	// keep their own tool policy and make no profile claim.
-	if !agentflowMode(f) {
-		if profileNotice != "" {
-			_, _ = fmt.Fprintln(stderr, profileNotice)
-		}
-		_, _ = fmt.Fprintln(stderr, renderPermissions(runtime.EffectivePermissions()))
-	}
-
 	renderOut := stdout
 	if f.promptSet {
 		renderOut = stderr
@@ -1962,7 +2369,11 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		tools:            tools,
 		baseSystem:       baseSystem,
 		root:             root,
-		stdinTerminal:    stdinTerminal,
+		stdinTerminal:    stdinTerm,
+		undoPending:      undoPending,
+		summarizeModel:   summarizeModel,
+		summarizePriced:  summarizePriced,
+		routes:           routes,
 		sysInputs:        sysIn,
 		gitSnapshot:      gitSnap,
 		noGitContext:     f.noGitContext,
@@ -1977,6 +2388,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		maxSteps:         f.maxSteps,
 		startupBudget:    budget,
 		color:            colorEnabled(renderOut, f.noColor),
+		noColor:          f.noColor,
 		retrieveOmitted:  retrieveOmitted,
 		session:          sessn,
 		strictApproval:   f.strictApproval,
@@ -1986,6 +2398,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		destAdmission:    adm,
 		headlessApprover: headlessApproverFor(allowTools).withNotices(stderr),
 		machine:          newMachineWriter(stdout, outFormat),
+		configOrigin:     origin,
+		configLoaded:     loaded,
+		stdoutFile:       stdout,
 		allowWrite:       f.allowWrite,
 		allowExec:        f.allowExec,
 		mcpAttached:      mcpAttached,
@@ -2004,11 +2419,17 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		grounding:        groundingSvc,
 		thinkModels:      bundle.Models,
 		selection: modelSelection{
-			requested:     startupSelector(cfg, activeRoute),
-			chain:         slices.Clone(plan.chain),
-			useCase:       plan.useCase,
-			useRecommend:  plan.useRecommend,
-			ceilingSource: inputCeiling.source,
+			requested:              startupSelector(cfg, activeRoute),
+			requestedKind:          startupSelectorKind(cfg, activeRoute),
+			chain:                  slices.Clone(plan.chain),
+			useCase:                plan.useCase,
+			useRecommend:           plan.useRecommend,
+			ceilingSource:          inputCeiling.source,
+			ceilingFallbackFrom:    inputCeiling.fallbackFrom,
+			ceilingReason:          inputCeiling.fallbackReason,
+			ceilingSelectors:       inputCeiling.fallbackSelectors,
+			ceilingFailedLookups:   inputCeiling.failedLookups,
+			ceilingExplicitReserve: inputCeiling.explicitReserve,
 			// The frozen inputs a later /model set re-prepares from: exactly
 			// the values used above, never re-resolved (#376 M2).
 			effective:       bundle.Effective,
@@ -2016,6 +2437,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			router:          bundle.Router,
 			resolveEndpoint: resolveEndpoint,
 			resolver:        resolver,
+			readsSaved:      readsSavedAnswers(resolver, capStatus),
 			planOpts:        planOpts,
 			flags:           f,
 			orchVerifier:    orchVerifier,
@@ -2026,10 +2448,14 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		projectContext:         &projectState,
 		projectContextScripted: scriptedProjectContext(f),
 	}
+	// What /status reads beside the live state (#857).
+	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mountedRetrieval, f.ragDB != "" && retrievalEnabled
+	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
+	sess.selection.checkOutcomes = prep.outcomes
 	if pendingTrust {
 		projectState.approve(grants, projectState.digest)
 		sess.publishedProjectKey = projectState.grantKey
-		showPublishedProjectContext(stderr, sess, nil)
+		showPublishedProjectContext(stderr, sess, nil, spacer)
 	}
 
 	if sess.maxSteps == 0 {
@@ -2037,7 +2463,7 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	}
 	if lineSourceModeFor(f) == sourceREPL {
 		if base, err := os.UserConfigDir(); err == nil {
-			sess.commandsDir = filepath.Join(base, "go-llm", "commands")
+			sess.commandsDir = golemmeta.CommandsDir(base)
 		}
 	}
 	if hooks.afterSessionReady != nil {
@@ -2149,14 +2575,39 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		startAutoIndex = hooks.startAutoIndex
 	}
 
-	// One boundary for both AgentFlow routes, after setup hooks and immediately
-	// before invocation. Internal planner/task steps keep this captured snapshot.
-	invokeAgentflow := func(src lineSource) error {
-		runCtx, cancel := interruptContext(ctx, interrupts)
+	// beginWork is every mode's switch from setup to work: the startup view,
+	// then the auto-index job, so its notices never interleave the view.
+	// stop is deferred by the caller; it is a no-op when nothing started.
+	beginWork := func(mode lineSourceMode) (stop func(), err error) {
+		view.transition(stderr, spacer, sess, f, repairs())
+		if startAutoIndex == nil {
+			return func() {}, nil
+		}
+		stop = startAutoIndex()
+		if hooks.afterAutoIndexStart != nil {
+			if err := hooks.afterAutoIndexStart(mode, retrieve, feedbackSvc); err != nil {
+				return stop, err
+			}
+		}
+		return stop, nil
+	}
+
+	// One boundary for both AgentFlow routes, after setup hooks: the project
+	// context refresh runs first, inside the invocation's interrupt context, so
+	// a trust failure is reported before the startup view (C10-14). Internal
+	// planner/task steps keep this captured snapshot.
+	runAgentflow := func(mode lineSourceMode, src lineSource) error {
+		runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 		defer cancel()
 		if err := refreshProjectContext(runCtx, stderr, sess); err != nil {
 			return err
 		}
+		stop, err := beginWork(mode)
+		defer stop()
+		if err != nil {
+			return err
+		}
+		turnStarted = true
 		if f.goalSet {
 			return runAgentflowAuthor(runCtx, src, stdout, stderr, interrupts, sess, f, root)
 		}
@@ -2167,26 +2618,17 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	// can actually happen, so the modes that never read stdin open no reader.
 	//
 	// Auto-indexing is orthogonal to input and every branch must start it when
-	// enabled: shouldStartAutoIndex excludes only -p and -goal, so -plan wants
-	// the background refresh without wanting a reader. Only the REPL has to
-	// bind the idle display first, which is why it starts the job itself rather
-	// than here. Keeping the guarded call in all three branches makes that
+	// enabled (through beginWork): shouldStartAutoIndex excludes only -p and
+	// -goal, so -plan wants the background refresh without wanting a reader.
+	// Only the REPL has to bind the idle display first, which is why it begins
+	// work inside its source. Keeping the call in all three branches makes that
 	// invariant structural -- a branch that forgets it leaves the retrieve
-	// wrapper on its warming message for the whole run while the startup banner
+	// wrapper on its warming message for the whole run while the startup view
 	// has already announced a refresh that never starts.
 	switch lineSourceModeFor(f) {
 	case sourceAnswerOnly:
 		// Interactive -goal reads only the plan-lock approval: a source, but
 		// no idle display and no history.
-		if startAutoIndex != nil {
-			stopAutoIndex := startAutoIndex()
-			defer stopAutoIndex()
-			if hooks.afterAutoIndexStart != nil {
-				if err := hooks.afterAutoIndexStart(sourceAnswerOnly, retrieve, feedbackSvc); err != nil {
-					return err
-				}
-			}
-		}
 		return withLineSource(newInput(inputConfig{
 			Stdin:       stdin,
 			Stdout:      stdout,
@@ -2196,28 +2638,24 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			Root:        root,
 			OnInterrupt: onInterrupt,
 		}), func(src lineSource) error {
-			return invokeAgentflow(src)
+			return runAgentflow(sourceAnswerOnly, src)
 		})
 	case sourceNone:
-		if startAutoIndex != nil {
-			stopAutoIndex := startAutoIndex()
-			defer stopAutoIndex()
-			if hooks.afterAutoIndexStart != nil {
-				if err := hooks.afterAutoIndexStart(sourceNone, retrieve, feedbackSvc); err != nil {
-					return err
-				}
-			}
+		if f.goalSet || f.planPath != "" {
+			return runAgentflow(sourceNone, nil)
 		}
-		if f.goalSet {
-			return invokeAgentflow(nil)
+		// runOneShot refreshes project context itself, after the view.
+		stop, err := beginWork(sourceNone)
+		defer stop()
+		if err != nil {
+			return err
 		}
-		if f.planPath != "" {
-			return invokeAgentflow(nil)
-		}
+		turnStarted = true
 		return runOneShot(ctx, stdout, stderr, interrupts, sess, f.prompt)
 	}
 
-	loadRecipes(stderr, sess)
+	loadRecipes(sess)
+	view.collisions, view.recipes = sess.collisions, sess.recipeIssues
 
 	// /edit is wired regardless of -no-editor: the flag disables the inline
 	// line editor, not external composition. Availability is still gated on
@@ -2226,9 +2664,15 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 	if derr != nil {
 		// Reported, not discarded. Leaving goalEditor nil rendered "/edit
 		// requires an interactive terminal", which sends a user with a HOME-less
-		// environment hunting a terminal problem that does not exist.
-		_, _ = fmt.Fprintf(stderr, "golem: /edit unavailable: %v\n", derr)
+		// environment hunting a terminal problem that does not exist. The
+		// error's own text names nothing the repair needs.
+		view.addStore(storeIssueFor(os.Getenv, root, featureEditDrafts, "", derr))
 	} else {
+		// A read-only look at the drafts location: inside the workspace it is
+		// a problem now, and Compose's own guard still refuses each draft.
+		if dir := filepath.Join(base, "golem"); errors.Is(validatePathOutsideWorkspace(dir, root), pathguard.ErrInsideRoot) {
+			view.addStore(storeIssueFor(os.Getenv, root, featureEditDrafts, dir, pathguard.ErrInsideRoot))
+		}
 		sess.goalEditor = &ttyGoalEditor{
 			stdin: stdin, stdout: stdout, stderr: stderr,
 			getenv:  os.Getenv,
@@ -2244,8 +2688,11 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		Stderr:     stderr,
 		NoEditor:   f.noEditor,
 		UseHistory: true, // only the default REPL reads goals worth recalling
-		Getenv:     os.Getenv,
-		Root:       root,
+		// A history that cannot open joins the startup problems; recall
+		// keeps this session's goals.
+		HistoryIssue: view.addStore,
+		Getenv:       os.Getenv,
+		Root:         root,
 		// Raw mode disables ISIG, so the editor sees Ctrl-C as an in-band
 		// byte; it delivers the event to the same policy owner the SIGINT
 		// handler uses, keeping one interrupt taxonomy for both modes.
@@ -2255,6 +2702,9 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 		// through the SAME lineSource as every other read, never a second
 		// stdin reader racing the editor.
 		sess.destAdmission.setPrompt(lineSourcePromptYN(src))
+		// ...and draw the section above that question on the stream the line
+		// source prints to (inputConfig.Out defaults to Stdout), not stderr.
+		sess.destAdmission.setReplOut(stdout)
 		// Bound before the auto-index goroutine can emit a notice, so no
 		// asynchronous message is ever rendered through the default display
 		// while a source exists.
@@ -2265,17 +2715,16 @@ func run(args []string, stdin *os.File, stdout, stderr *os.File, testHooks ...ru
 			// and signal.Stop cannot render through a closed source.
 			defer sess.control.setIdleDisplay(nil)
 		}
-		if startAutoIndex != nil {
-			stopAutoIndex := startAutoIndex()
-			// Cancels and joins the writer before withLineSource closes the
-			// source, so no notice can reach a closed source.
-			defer stopAutoIndex()
-			if hooks.afterAutoIndexStart != nil {
-				if err := hooks.afterAutoIndexStart(sourceREPL, retrieve, feedbackSvc); err != nil {
-					return err
-				}
-			}
+		// After the recipe, editor and source setup, so their output lands
+		// above the view. stop cancels and joins the auto-index writer before
+		// withLineSource closes the source, so no notice can reach a closed
+		// source.
+		stop, err := beginWork(sourceREPL)
+		defer stop()
+		if err != nil {
+			return err
 		}
+		turnStarted = true
 		return runREPL(replCtx, src, stdout, interrupts, sess)
 	})
 }

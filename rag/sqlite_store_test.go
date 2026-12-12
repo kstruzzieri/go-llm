@@ -89,17 +89,18 @@ func TestNewSQLiteStoreAcceptsRelativePath(t *testing.T) {
 }
 
 func TestNewSQLiteStorePreservesFileURI(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	path := filepath.Join(t.TempDir(), "uri.db")
 	fileURL, err := sqlitedsn.FileURL(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	uri := fileURL.String() + "?cache=shared&mode=rwc&_pragma=foreign_keys(1)"
-	dsn, err := sqliteReadWriteDSN(uri)
+	target, err := sqlitedsn.ResolveTarget(uri, readWriteOptions)
 	if err != nil {
-		t.Fatalf("sqliteReadWriteDSN(file URI) error: %v", err)
+		t.Fatalf("ResolveTarget(file URI, RAG's options) error: %v", err)
 	}
-	parsed, err := url.Parse(dsn)
+	parsed, err := url.Parse(target.DSN)
 	if err != nil {
 		t.Fatalf("parse DSN: %v", err)
 	}
@@ -144,27 +145,28 @@ func TestNewSQLiteStorePreservesFileURI(t *testing.T) {
 }
 
 func TestSQLiteReadWriteDSNPreservesSpecialDSNs(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	t.Run("shared memory URI", func(t *testing.T) {
-		dsn, err := sqliteReadWriteDSN("file::memory:?cache=shared")
+		target, err := sqlitedsn.ResolveTarget("file::memory:?cache=shared", readWriteOptions)
 		if err != nil {
 			t.Fatal(err)
 		}
-		parsed, err := url.Parse(dsn)
+		parsed, err := url.Parse(target.DSN)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if parsed.Scheme != "file" || parsed.Opaque != ":memory:" || parsed.Query().Get("cache") != "shared" {
-			t.Fatalf("DSN = %q, want shared in-memory file URI", dsn)
+		if parsed.Scheme != "file" || parsed.Opaque != ":memory:" || parsed.Query().Get("cache") != "shared" || target.Disk != "" {
+			t.Fatalf("Target = %+v, want a shared in-memory file URI naming no file", target)
 		}
 	})
 
 	t.Run("empty", func(t *testing.T) {
-		dsn, err := sqliteReadWriteDSN("")
+		target, err := sqlitedsn.ResolveTarget("", readWriteOptions)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if dsn != "" {
-			t.Fatalf("DSN = %q, want empty DSN preserved", dsn)
+		if target != (sqlitedsn.Target{}) {
+			t.Fatalf("Target = %+v, want the empty DSN preserved, naming no file", target)
 		}
 		store, err := NewSQLiteStore("")
 		if err != nil {
@@ -1765,5 +1767,104 @@ func TestProbeVectorSpaces_threeKnown_returnsBookends(t *testing.T) {
 	want := VectorSpaceProbe{KnownIDs: []string{"A", "Z"}, HasUnknown: false}
 	if !reflect.DeepEqual(probe, want) {
 		t.Errorf("probe = %+v, want %+v", probe, want)
+	}
+}
+
+// TestNewSQLiteStoreRefusesAQueryItCannotRead: URL.Query drops every pair of
+// a query past Go's parameter limit, so rebuilding the DSN from it would lose
+// mode=memory and open a disk file. The open must fail instead and create
+// nothing (#886). GODEBUG pins a small limit so the ambient setting cannot
+// hide it.
+func TestNewSQLiteStoreRefusesAQueryItCannotRead(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=3")
+	t.Chdir(t.TempDir())
+	store, err := NewSQLiteStore("file:x.db?mode=memory&a=1&b=2")
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("NewSQLiteStore succeeded; want a query error")
+	}
+	if !strings.Contains(err.Error(), "query") {
+		t.Fatalf("err = %v, want a query error", err)
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+		t.Fatalf("working directory after the refused open: %v, %v; want it empty", entries, err)
+	}
+}
+
+// A file: URI fragment is refused before modernc opens, and so creates, the
+// file (#680).
+func TestNewSQLiteStoreRejectsURIFragment(t *testing.T) {
+	dir := t.TempDir()
+	u, err := sqlitedsn.FileURL(filepath.Join(dir, "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewSQLiteStore(u.String() + "#frag")
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("NewSQLiteStore accepted a URI fragment")
+	}
+	if !strings.Contains(err.Error(), "has a fragment") {
+		t.Errorf("NewSQLiteStore error = %v, want a \"has a fragment\" error", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("refused open left %d entries in %s, first %q", len(entries), dir, entries[0].Name())
+	}
+}
+
+// The read-only opener refuses a fragment with the early diagnostic and leaves
+// an existing database and its directory untouched (#680).
+func TestOpenSQLiteStoreReadOnlyRejectsURIFragment(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "r.db")
+	rw, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	listing := func() []string {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		return names
+	}
+	beforeNames := listing()
+	beforeBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := sqlitedsn.FileURL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenSQLiteStoreReadOnly(u.String() + "#frag")
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("OpenSQLiteStoreReadOnly accepted a URI fragment")
+	}
+	if !strings.Contains(err.Error(), "has a fragment") {
+		t.Errorf("OpenSQLiteStoreReadOnly error = %v, want a \"has a fragment\" error", err)
+	}
+	if got := listing(); !slices.Equal(got, beforeNames) {
+		t.Errorf("directory listing = %q, want %q", got, beforeNames)
+	}
+	afterBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(afterBytes, beforeBytes) {
+		t.Error("refused read-only open changed the database file")
 	}
 }

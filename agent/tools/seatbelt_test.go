@@ -1,11 +1,17 @@
 package tools
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSBPLQuotePreservesBytesAndEscapes(t *testing.T) {
@@ -238,9 +244,116 @@ func TestSeatbeltProfileDeterministicOverInputOrder(t *testing.T) {
 	a := basePolicy()
 	a.systemReadRoots = []string{"/usr/lib", "/bin", "/bin"}
 	a.metadataAncestors = []string{"/private/tmp", "/", "/usr", "/private", "/usr"}
+	a.libraryPaths = []string{"/opt/lib/b.dylib", "/opt/lib/a.dylib", "/opt/lib/b.dylib"}
 	b := basePolicy()
-	if mustProfile(t, a) != mustProfile(t, b) {
+	b.libraryPaths = []string{"/opt/lib/a.dylib", "/opt/lib/b.dylib"}
+	pa := mustProfile(t, a)
+	if pa != mustProfile(t, b) {
 		t.Fatal("input order/duplication changed the rendered profile")
+	}
+	for _, lib := range []string{"/opt/lib/a.dylib", "/opt/lib/b.dylib"} {
+		if strings.Count(pa, "(literal \""+lib+"\")") != 1 {
+			t.Fatal("a library literal is not rendered exactly once")
+		}
+	}
+}
+
+// blockOf returns the text of the "(allow <op>" form, from its opening paren
+// through the matching close, skipping SBPL string literals. It fails if the
+// form is absent or never closes.
+func blockOf(t *testing.T, prof, op string) string {
+	t.Helper()
+	start := strings.Index(prof, "(allow "+op+"\n")
+	if start < 0 {
+		t.Fatalf("no %s rule", op)
+	}
+	depth, inStr := 0, false
+	for i := start; i < len(prof); i++ {
+		c := prof[i]
+		switch {
+		case inStr && c == '\\':
+			i++
+		case c == '"':
+			inStr = !inStr
+		case inStr:
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+			if depth == 0 {
+				return prof[start : i+1]
+			}
+		}
+	}
+	t.Fatalf("cannot identify the close of the %s rule", op)
+	return ""
+}
+
+func TestSeatbeltBlockOfStopsAtOwnClose(t *testing.T) {
+	prof := "(allow file-read*\n  (literal \"/a/)b\\\"(c\")\n  (subpath \"/x\"))\n" +
+		"  (allow file-read*\n  (literal \"/sibling\"))\n(allow other\n  (literal \"/z\"))\n"
+	got := blockOf(t, prof, "file-read*")
+	want := "(allow file-read*\n  (literal \"/a/)b\\\"(c\")\n  (subpath \"/x\"))"
+	if got != want {
+		t.Fatalf("blockOf = %q, want %q", got, want)
+	}
+	if strings.Contains(got, "/sibling") {
+		t.Fatal("blockOf ran past its own close")
+	}
+}
+
+func TestSeatbeltProfileLibraryPaths(t *testing.T) {
+	const lib = "/opt/homebrew/Cellar/readline/8.3.6/lib/libreadline.8.3.dylib"
+	p := basePolicy()
+	p.libraryPaths = []string{lib}
+	prof := mustProfile(t, p)
+	lit := "(literal \"" + lib + "\")"
+	if !strings.Contains(blockOf(t, prof, "file-read*"), lit) {
+		t.Fatal("library literal missing from the file-read* block")
+	}
+	if strings.Contains(blockOf(t, prof, "process-exec*"), lib) {
+		t.Fatal("library path rendered in the process-exec* block")
+	}
+	if strings.Count(prof, lib) != 1 {
+		t.Fatal("library path rendered outside the file-read* literal")
+	}
+	for _, line := range strings.Split(prof, "\n") {
+		if strings.Contains(line, "(subpath ") && strings.Contains(line, lib) {
+			t.Fatal("library path rendered as a subpath")
+		}
+	}
+	// Control: with no libraries the golden profile is unchanged.
+	if strings.Contains(mustProfile(t, basePolicy()), "libreadline") {
+		t.Fatal("control profile mentions the library")
+	}
+}
+
+func TestSeatbeltProfileRejectsBroadLibraryPaths(t *testing.T) {
+	p := basePolicy()
+	p.libraryPaths = []string{"/opt/lib/ok.dylib"}
+	mustProfile(t, p) // control: a good path builds
+	const want = "tools: seatbelt library path rejected"
+	for _, tc := range []struct{ name, path string }{
+		{"volume root", "/"},
+		{"bare System", "/System"},
+		{"data volume file", "/System/Volumes/Data/Users/x/lib.dylib"},
+		{"relative", "relative.dylib"},
+		{"dot-dot", "/a/../b.dylib"},
+		{"control byte", "/a/\x01.dylib"},
+		{"invalid utf8", "/a/\xff.dylib"},
+		{"empty", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := basePolicy()
+			p.libraryPaths = []string{"/opt/lib/ok.dylib", tc.path}
+			_, err := buildSeatbeltProfile(p)
+			if !errors.Is(err, errSeatbeltLibraryPath) {
+				t.Fatalf("library path not refused with the fixed error (err nil: %v)", err == nil)
+			}
+			if err.Error() != want {
+				t.Fatal("library refusal text is not the fixed diagnostic")
+			}
+		})
 	}
 }
 
@@ -467,4 +580,213 @@ func TestSeatbeltProfileGitDeterministic(t *testing.T) {
 	if got := mustProfile(t, p); got != want {
 		t.Fatalf("not deterministic:\n%s\n%s", got, want)
 	}
+}
+
+// TestSeatbeltLoadBlocked: each dyld marker, alone or inside a dyld-shaped
+// line, reads as a blocked load; an ordinary refusal or the bare word
+// sandbox does not.
+func TestSeatbeltLoadBlocked(t *testing.T) {
+	for i, m := range blockedLoadMarkers {
+		if !seatbeltLoadBlocked([]byte(m)) {
+			t.Errorf("marker %d alone: not matched", i)
+		}
+		if !seatbeltLoadBlocked([]byte(blockedLoadLine(m))) {
+			t.Errorf("marker %d in a dyld-shaped line: not matched", i)
+		}
+	}
+	for i, s := range []string{"", "Operation not permitted", "sandbox", "cat: /x/.ssh/id: Operation not permitted\n"} {
+		if seatbeltLoadBlocked([]byte(s)) {
+			t.Errorf("non-marker %d: matched", i)
+		}
+	}
+}
+
+// blockedLoadMarkers are dyld's three sandbox refusal phrasings (spec 8.2),
+// spelled here rather than read from seatbeltBlockedMarkers so that
+// dropping one there fails its rows.
+var blockedLoadMarkers = []string{"(blocked by sandbox)", "file system sandbox blocked", "blocked by file system sandbox"}
+
+// blockedLoadLine is a synthetic dyld-shaped refusal carrying marker m.
+func blockedLoadLine(m string) string {
+	return "dyld[4242]: Library not loaded: /opt/fix/lib/libfix.dylib\n" +
+		"  Referenced from: <00000000-0000-0000-0000-000000000000> /opt/fix/bin/prog\n" +
+		"  Reason: tried: '/opt/fix/lib/libfix.dylib' " + m + ", '/usr/lib/libfix.dylib' (no such file)\n"
+}
+
+// recordingWriter keeps every byte written to it and answers each Write
+// with n (capped at len(p)) and err when err is set, else len(p), nil.
+// Safe for concurrent use.
+type recordingWriter struct {
+	mu  sync.Mutex
+	got []byte
+	n   int
+	err error
+}
+
+func (w *recordingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.got = append(w.got, p...)
+	if w.err != nil {
+		return min(w.n, len(p)), w.err
+	}
+	return len(p), nil
+}
+
+// TestSeatbeltBlockedLoadWriter: for every marker, the writer latches seen
+// whether the marker arrives in one write, split at any byte boundary,
+// one byte at a time, or from a buffer the caller overwrites after each
+// write; it never latches without a marker; and every write reaches the
+// downstream writer unchanged, its (n, err) returned as is.
+func TestSeatbeltBlockedLoadWriter(t *testing.T) {
+	// feed writes each chunk through a fresh writer and returns it with
+	// what downstream received. reuse copies each chunk into one buffer
+	// and overwrites that buffer with junk after the write.
+	feed := func(t *testing.T, chunks [][]byte, reuse bool) (*blockedLoadWriter, []byte) {
+		t.Helper()
+		down := &recordingWriter{}
+		w := &blockedLoadWriter{w: down}
+		buf := make([]byte, 0, 256)
+		for _, c := range chunks {
+			p := c
+			if reuse {
+				buf = append(buf[:0], c...)
+				p = buf
+			}
+			if n, err := w.Write(p); n != len(p) || err != nil {
+				t.Fatalf("write: n %d of %d, err %v", n, len(p), err)
+			}
+			if reuse {
+				for i := range buf {
+					buf[i] = '#'
+				}
+			}
+		}
+		return w, down.got
+	}
+	for i, m := range blockedLoadMarkers {
+		line := blockedLoadLine(m)
+		at := strings.Index(line, m)
+		t.Run(fmt.Sprintf("marker %d", i), func(t *testing.T) {
+			if w, got := feed(t, [][]byte{[]byte(line)}, false); !w.seen.Load() || string(got) != line {
+				t.Errorf("one write: seen %v, downstream intact %v", w.seen.Load(), string(got) == line)
+			}
+			for _, reuse := range []bool{false, true} {
+				for cut := range len(line) + 1 {
+					w, got := feed(t, [][]byte{[]byte(line[:cut]), []byte(line[cut:])}, reuse)
+					if !w.seen.Load() || string(got) != line {
+						t.Errorf("split at %d (reuse %v): seen %v, downstream intact %v", cut, reuse, w.seen.Load(), string(got) == line)
+					}
+				}
+				var bytewise [][]byte
+				for j := range len(line) {
+					bytewise = append(bytewise, []byte{line[j]})
+				}
+				if w, got := feed(t, bytewise, reuse); !w.seen.Load() || string(got) != line {
+					t.Errorf("one byte at a time (reuse %v): seen %v, downstream intact %v", reuse, w.seen.Load(), string(got) == line)
+				}
+			}
+			// The marker less its last byte, then a different byte: no
+			// write ever holds the marker, nor do any two joined.
+			near := line[:at+len(m)-1] + "\x00" + line[at+len(m):]
+			for cut := range len(near) + 1 {
+				if w, _ := feed(t, [][]byte{[]byte(near[:cut]), []byte(near[cut:])}, true); w.seen.Load() {
+					t.Errorf("a marker cut short, split at %d: seen", cut)
+				}
+			}
+			// Present twice: seen latches at the first marker and holds.
+			w := &blockedLoadWriter{w: io.Discard}
+			for j, c := range []string{line, "ordinary output\n", line} {
+				if _, _ = w.Write([]byte(c)); !w.seen.Load() {
+					t.Errorf("present twice: not seen after write %d", j)
+				}
+			}
+		})
+	}
+	t.Run("absent", func(t *testing.T) {
+		chunks := [][]byte{[]byte("cat: /x/.ssh/id: Operation not permitted\n"), []byte("sandbox"), []byte(" blocked\n")}
+		if w, _ := feed(t, chunks, true); w.seen.Load() {
+			t.Error("seen with no marker")
+		}
+	})
+	t.Run("downstream result passes through", func(t *testing.T) {
+		errShort := errors.New("short write")
+		down := &recordingWriter{n: 3, err: errShort}
+		w := &blockedLoadWriter{w: down}
+		p := []byte(blockedLoadLine(blockedLoadMarkers[0]))
+		n, err := w.Write(p)
+		if n != 3 || err != errShort {
+			t.Errorf("Write returned n %d err %v; want 3 and the downstream error", n, err)
+		}
+		if !bytes.Equal(down.got, p) {
+			t.Error("downstream did not receive the write unchanged")
+		}
+		if !w.seen.Load() {
+			t.Error("a short downstream write hid the marker the command wrote")
+		}
+	})
+	// hammer writes 50 copies of p through each writer, all concurrently.
+	hammer := func(ws []io.Writer, ps [][]byte) {
+		var wg sync.WaitGroup
+		for i, w := range ws {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					_, _ = w.Write(ps[i])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	ordinary := []byte("ordinary output\n")
+	marked := []byte(blockedLoadLine(blockedLoadMarkers[1]))
+	t.Run("concurrent writes", func(t *testing.T) {
+		sink := &overlapSink{}
+		w := &blockedLoadWriter{w: sink}
+		ws := []io.Writer{w, w, w, w}
+		hammer(ws, [][]byte{marked, ordinary, ordinary, ordinary})
+		if !w.seen.Load() || sink.overlaps.Load() != 0 {
+			t.Errorf("seen %v, overlapping writes downstream %d; want seen and none", w.seen.Load(), sink.overlaps.Load())
+		}
+		if want := int64(50*len(marked) + 150*len(ordinary)); sink.bytes.Load() != want {
+			t.Errorf("downstream got %d bytes; want %d", sink.bytes.Load(), want)
+		}
+	})
+	t.Run("aliased destination", func(t *testing.T) {
+		// One destination for both streams: the peer (stdout) shares the
+		// writer's lock, so no writes overlap, and only stderr's bytes
+		// are matched.
+		sink := &overlapSink{}
+		w := &blockedLoadWriter{w: sink}
+		hammer([]io.Writer{w, w.peer()}, [][]byte{ordinary, marked})
+		if w.seen.Load() || sink.overlaps.Load() != 0 {
+			t.Errorf("seen %v from a stdout marker, overlapping writes %d; want neither", w.seen.Load(), sink.overlaps.Load())
+		}
+		hammer([]io.Writer{w, w.peer()}, [][]byte{marked, ordinary})
+		if !w.seen.Load() || sink.overlaps.Load() != 0 {
+			t.Errorf("seen %v from a stderr marker, overlapping writes %d; want seen and none", w.seen.Load(), sink.overlaps.Load())
+		}
+		if want := int64(100 * (len(marked) + len(ordinary))); sink.bytes.Load() != want {
+			t.Errorf("downstream got %d bytes; want %d", sink.bytes.Load(), want)
+		}
+	})
+}
+
+// overlapSink counts Write calls that overlap another in flight; each call
+// lingers so an unserialized caller overlaps. It keeps no bytes, only a
+// count, so it needs no lock of its own.
+type overlapSink struct {
+	inFlight, overlaps atomic.Int32
+	bytes              atomic.Int64
+}
+
+func (s *overlapSink) Write(p []byte) (int, error) {
+	if s.inFlight.Add(1) > 1 {
+		s.overlaps.Add(1)
+	}
+	time.Sleep(20 * time.Microsecond)
+	s.bytes.Add(int64(len(p)))
+	s.inFlight.Add(-1)
+	return len(p), nil
 }

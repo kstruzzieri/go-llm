@@ -9,6 +9,16 @@ import (
 	"strings"
 )
 
+// ErrInsideRoot is matched (errors.Is) by the two errors ValidateOutside returns
+// for a path inside the root, and by none of its resolve or compare errors.
+var ErrInsideRoot = errors.New("pathguard: path inside root")
+
+// insideRoot carries an inside-root error's text and reports ErrInsideRoot.
+type insideRoot string
+
+func (e insideRoot) Error() string        { return string(e) }
+func (e insideRoot) Is(target error) bool { return target == ErrInsideRoot }
+
 // ValidateOutside rejects path when its resolved location is root or below it.
 func ValidateOutside(path, root string) error {
 	resolvedPath, err := resolveExistingAncestors(path)
@@ -24,7 +34,7 @@ func ValidateOutside(path, root string) error {
 		return fmt.Errorf("pathguard: compare data path to root: %w", err)
 	}
 	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
-		return fmt.Errorf("pathguard: data path %q must be outside root %q", resolvedPath, resolvedRoot)
+		return insideRoot(fmt.Sprintf("pathguard: data path %q must be outside root %q", resolvedPath, resolvedRoot))
 	}
 	// The lexical check misses on-disk aliasing the resolver cannot normalize
 	// (case folding, Unicode normalization on case-insensitive filesystems), so
@@ -34,7 +44,7 @@ func ValidateOutside(path, root string) error {
 		return fmt.Errorf("pathguard: compare data path identity to root: %w", err)
 	}
 	if inside {
-		return fmt.Errorf("pathguard: data path %q resolves inside root %q", resolvedPath, resolvedRoot)
+		return insideRoot(fmt.Sprintf("pathguard: data path %q resolves inside root %q", resolvedPath, resolvedRoot))
 	}
 	return nil
 }

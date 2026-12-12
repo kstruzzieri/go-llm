@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,6 +17,8 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	feedbackpkg "github.com/kstruzzieri/go-llm/feedback"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -27,6 +28,17 @@ func feedbackCall(id, name, args string) provider.ToolCall {
 
 func feedbackTestWarn(t *testing.T) func(string) {
 	return func(line string) { t.Log(line) }
+}
+
+// openFeedbackServiceAt resolves dbPath with openConfiguredFeedback's options
+// and opens the writer on that Target, for tests that open the writer
+// directly, without the workspace guard.
+func openFeedbackServiceAt(ctx context.Context, root, dbPath string, warn func(string)) (*feedbackService, error) {
+	target, err := sqlitedsn.ResolveTarget(dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("open %q: %w", dbPath, err)
+	}
+	return openFeedbackService(ctx, root, target, dbPath, warn)
 }
 
 type feedbackBlockingStore struct {
@@ -221,7 +233,7 @@ func TestFeedbackObserverDoesNotCreditDistinctPOSIXBackslashPath(t *testing.T) {
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
-	svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +252,7 @@ func TestFeedbackObserverDoesNotCreditDistinctPOSIXBackslashPath(t *testing.T) {
 func TestFeedbackObserverRecordsFirstPresentationAndLaterRead(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
-	svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +296,7 @@ func TestFeedbackObserverRecordsFirstPresentationAndLaterRead(t *testing.T) {
 	if againErr != err || again.attempted != report.attempted || again.completed != report.completed || again.dropped != report.dropped {
 		t.Fatalf("repeated close changed report: first=%+v second=%+v errors=%v/%v", report, again, err, againErr)
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +334,7 @@ func TestFeedbackObserverRecordsFirstPresentationAndLaterRead(t *testing.T) {
 func TestFeedbackServiceReSecuresSQLiteFilesAfterWorkerWritesAndClose(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
-	svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +435,7 @@ func TestFeedbackServiceCrossesProductionWeightGates(t *testing.T) {
 		waitFeedbackCompleted(t, svc, count*3)
 	}
 
-	first, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	first, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -431,7 +443,7 @@ func TestFeedbackServiceCrossesProductionWeightGates(t *testing.T) {
 	if _, err := first.close(); err != nil {
 		t.Fatal(err)
 	}
-	second, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	second, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +477,7 @@ func TestFeedbackServiceCrossesProductionWeightGates(t *testing.T) {
 func TestFeedbackServiceReadIsAtomicAcrossRetrievalWindows(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
-	svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +509,7 @@ func TestFeedbackServiceReadIsAtomicAcrossRetrievalWindows(t *testing.T) {
 	if report.attempted != 5 || report.completed != 4 || report.dropped != 1 || report.reasons[dropOperationFailed] != 1 {
 		t.Fatalf("report = %+v", report)
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +533,7 @@ func TestFeedbackServiceReadIsAtomicAcrossRetrievalWindows(t *testing.T) {
 func TestFeedbackObserverFiltersAndIsolatesRuns(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
-	svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -592,7 +604,7 @@ func TestFeedbackServiceFinishRunClearsPendingRetrieval(t *testing.T) {
 func TestFeedbackObserverCreditsEachRetrievalOncePerKey(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
-	svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +625,7 @@ func TestFeedbackObserverCreditsEachRetrievalOncePerKey(t *testing.T) {
 	_ = results.OnToolResult(context.Background(), agent.ToolResultEvent{Step: 6, Call: feedbackCall("read-2", "read_file", `{"path":"a.go"}`), Invoked: true})
 	_ = results.OnToolResult(context.Background(), agent.ToolResultEvent{Step: 7, Call: feedbackCall("read-3", "read_file", `{"path":"a.go"}`), Invoked: true})
 	_, _ = svc.close()
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -718,7 +730,7 @@ func TestFeedbackServiceUsesCallbackEventTime(t *testing.T) {
 
 func assertFeedbackSignalCount(t *testing.T, dbPath, kind string, want int) {
 	t.Helper()
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1468,7 +1480,7 @@ func TestFeedbackServiceCommittedMaintenanceFailureCompletesThenDisables(t *test
 func TestFeedbackServiceDisabledRecordingKeepsWeightsReadable(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
-	svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1504,7 +1516,7 @@ func TestFeedbackServiceDisabledRecordingKeepsWeightsReadable(t *testing.T) {
 }
 
 func TestFeedbackServiceConcurrentAdmissionAndClose(t *testing.T) {
-	svc, err := openFeedbackService(context.Background(), t.TempDir(), filepath.Join(t.TempDir(), "feedback.db"), feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), t.TempDir(), filepath.Join(t.TempDir(), "feedback.db"), feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1535,7 +1547,7 @@ func TestFeedbackServiceConcurrentAdmissionAndClose(t *testing.T) {
 }
 
 func TestFeedbackServiceAdmissionStopBoundary(t *testing.T) {
-	svc, err := openFeedbackService(context.Background(), t.TempDir(), filepath.Join(t.TempDir(), "feedback.db"), feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), t.TempDir(), filepath.Join(t.TempDir(), "feedback.db"), feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1601,7 +1613,7 @@ func TestFeedbackServiceAdmissionStopBoundary(t *testing.T) {
 func TestFeedbackServiceCloseDiscardsUnexpiredWindow(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
-	svc, err := openFeedbackService(context.Background(), root, dbPath, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(context.Background(), root, dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1660,13 +1672,13 @@ func TestFeedbackConfiguredFalseDoesNothing(t *testing.T) {
 	dir := t.TempDir()
 	paths, opens := 0, 0
 	getenv := func(string) string { paths++; return dir }
-	opener := func(context.Context, string, string, func(string)) (*feedbackService, error) {
+	opener := func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 		opens++
 		return nil, nil
 	}
-	svc, warning := openConfiguredFeedback(context.Background(), false, dir, "", getenv, feedbackTestWarn(t), opener)
-	if svc != nil || warning != "" || paths != 0 || opens != 0 {
-		t.Fatalf("svc=%v warning=%q path calls=%d open calls=%d", svc, warning, paths, opens)
+	svc, issue := openConfiguredFeedback(context.Background(), false, dir, "", getenv, feedbackTestWarn(t), opener)
+	if svc != nil || issue != (storeIssue{}) || paths != 0 || opens != 0 {
+		t.Fatalf("svc=%v issue=%+v path calls=%d open calls=%d", svc, issue, paths, opens)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 0 {
@@ -1718,8 +1730,11 @@ func TestOpenFeedbackServiceReadsSchemaThroughUncheckpointedWAL(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "feedback.db")
 	openDB := func(query string) *sql.DB {
 		t.Helper()
-		u := url.URL{Scheme: "file", Path: dbPath, RawQuery: query}
-		db, err := sql.Open("sqlite", u.String())
+		dsn := golemFileURI(dbPath)
+		if query != "" {
+			dsn += "?" + query
+		}
+		db, err := sql.Open("sqlite", dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1767,7 +1782,7 @@ func TestOpenFeedbackServiceReadsSchemaThroughUncheckpointedWAL(t *testing.T) {
 		t.Fatal("fixture invalid: migrations already reached the main file")
 	}
 	// 6. The real opener.
-	svc, err := openFeedbackService(ctx, t.TempDir(), dbPath, feedbackTestWarn(t))
+	svc, err := openFeedbackServiceAt(ctx, t.TempDir(), dbPath, feedbackTestWarn(t))
 	if err != nil {
 		t.Fatalf("openFeedbackService with an uncheckpointed WAL: %v", err)
 	}

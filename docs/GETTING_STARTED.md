@@ -306,10 +306,11 @@ the config elsewhere. Literal keys and the user config are unchanged.
   scanned regardless, so this flag just silences local discovery when you are
   not running a local backend. A provider with an `api_key` is never scanned
   either, so its key cannot reach another local port: only its configured URL
-  is probed, and if that does not serve the model Golem prints
-  `openai-compat backend discovery skipped: provider "<key>" has an api_key;
-  pass -base-url to use another port`. Keyless providers still find a moved
-  local backend.
+  is probed, and if that does not serve the model, `-v` shows
+  `openai-compat discovery: port scan skipped for <key> (it has an api_key)`
+  among the startup details, and `golem models` prints the same line. Pass
+  `-base-url` to use another port. Keyless providers still find a moved local
+  backend.
 - `-no-cap-probe` — turns off automatic tool-capability checks. For a model
   with no declared or catalog-known `tool_call` capability and no stored
   answer, golem sends the streamed `chat-stream-tools` check: up to two real
@@ -322,7 +323,9 @@ the config elsewhere. Literal keys and the user config are unchanged.
   minutes for the `check_failed` attempt a check leaves when it sent a request
   and then failed with a server error, its own timeout, or a broken or
   oversized reply; a 4xx leaves none); answers in the old `capability_probes`
-  table no longer count. With `-no-cap-probe`, routing
+  table no longer count. The startup view, `-v` and `/status` name the reason
+  an inconclusive attempt recorded and when its cooldown ends (see
+  [Capability checks](golem.md#capability-checks)). With `-no-cap-probe`, routing
   also ignores stored answers. Declaring `capabilities` explicitly (as in the
   example above) makes the check unnecessary: an explicit declaration is
   authoritative and no check is sent.
@@ -330,10 +333,20 @@ the config elsewhere. Literal keys and the user config are unchanged.
   Server root, without `/v1`, used exactly as given; also disables discovery.
 - `golem models -probe-all` / `golem models -reprobe` — subcommand flags for
   explicit capability checks: `-probe-all` checks every agent-chain entry
-  without fresh answers, `-reprobe` checks them again even when fresh. Both
+  without a fresh yes or no answer, so an inconclusive one is checked again;
+  `-reprobe` checks them again even when fresh. Both
   print the plan before sending and each result after, on stderr, and delete
   nothing. Use these when checking provenance with `golem models`; they are not
   top-level `golem` flags.
+  They run as a separate process, so pass the same `-config`, server override
+  flags (`-base-url` or `$GO_LLM_BASE_URL`, `-ollama-url`), `-no-probe` if you
+  used it (without it, discovery can reach a different server) and
+  `-allow-destination` as the run you are checking; a remote approved at the
+  REPL prompt must be passed with `-allow-destination`, because this command
+  never prompts. Models with an
+  explicit `capabilities` list are skipped; a role's list replaces the mask, so
+  it must name `chat`, `stream` and `tool_call`. See
+  [Capability checks](golem.md#capability-checks).
 
 ### Capabilities the agent loop needs
 

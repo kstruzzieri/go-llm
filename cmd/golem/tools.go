@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -12,6 +14,8 @@ import (
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -35,16 +39,29 @@ const delegateUseCase = "coding"
 // -delegate must not silently no-op.
 func resolveDelegateChain(cfg *config.Config, role string) ([]string, error) {
 	if cfg == nil {
-		return nil, fmt.Errorf("golem: -delegate requires a models.json with a %q role; none found", role)
+		return nil, newIndexRefusal([]string{"-delegate needs a models.json that defines the role " + cappedQuotedField(role)},
+			"golem: -delegate requires a models.json with a %q role; none found", role)
 	}
 	chain, err := cfg.RoleChain(role)
 	if err != nil {
-		return nil, fmt.Errorf("golem: -delegate-role %q: %w", role, err)
+		return nil, newIndexRefusal(roleFacts("-delegate-role", role, cfg), "golem: -delegate-role %q: %w", role, err)
 	}
 	if len(chain) == 0 {
-		return nil, fmt.Errorf("golem: -delegate-role %q resolved to an empty chain", role)
+		return nil, newIndexRefusal([]string{"-delegate-role " + cappedQuotedField(role) + " resolved to no models"},
+			"golem: -delegate-role %q resolved to an empty chain", role)
 	}
 	return chain, nil
+}
+
+// roleFacts names a -delegate-role or -dispatch-role models.json cannot
+// resolve: a role it does not define, or one whose fallbacks fail, then the
+// repair. Never the config's own error text.
+func roleFacts(flag, role string, cfg *config.Config) []string {
+	name := flag + " " + cappedQuotedField(role)
+	if _, ok := cfg.Models[role]; !ok {
+		return []string{name + " is not a role in models.json", "pass a role models.json defines under models, or add it there"}
+	}
+	return []string{name + "'s fallbacks could not be resolved in models.json", "check that role's fallbacks in models.json"}
 }
 
 // buildDelegateTool returns the delegate_code tool backed by a caller pinned
@@ -122,28 +139,57 @@ const dispatchUseCase = "agent"
 // argument only for labels; routing still uses dispatchUseCase.
 const dispatchPreflightLabel = "dispatch"
 
-// resolveDispatchChain returns the chain dispatch children route down. An
-// empty role follows parentChain verbatim (which may itself be empty:
-// recommend mode) so children route to the already-resident primary model and
-// never force a model swap. An explicit role resolves its own chain and fails
-// loudly when it cannot — an explicit -dispatch-role must not silently no-op.
-// The caller owns preflighting an explicit chain: the run-level agent
-// preflight only covers the parent chain.
-func resolveDispatchChain(cfg *config.Config, role string, parentChain []string) ([]string, error) {
+// resolveDispatchChain returns the chain dispatch children route down, with
+// the roles that named each entry. An empty role follows the parent route's
+// chain and Roles verbatim (which may be empty: recommend mode) so children
+// route to the already-resident primary model and never force a model swap.
+// An explicit role resolves its own chain and fails loudly when it cannot —
+// an explicit -dispatch-role must not silently no-op. The caller owns
+// preflighting an explicit chain: the run-level agent preflight only covers
+// the parent chain.
+func resolveDispatchChain(cfg *config.Config, role string, parent providerbootstrap.PlannedRoute) ([]config.ChainEntry, error) {
 	if role == "" {
-		return parentChain, nil
+		entries := make([]config.ChainEntry, len(parent.Chain))
+		for i, sel := range parent.Chain {
+			entries[i].Selector = sel
+			if len(parent.Roles) > 0 { // empty or parallel to Chain (BuildNetworkPlan)
+				entries[i].Roles = parent.Roles[i]
+			}
+		}
+		return entries, nil
 	}
 	if cfg == nil {
-		return nil, fmt.Errorf("golem: -dispatch-role requires a models.json with a %q role; none found", role)
+		return nil, newIndexRefusal([]string{"-dispatch-role needs a models.json that defines the role " + cappedQuotedField(role)},
+			"golem: -dispatch-role requires a models.json with a %q role; none found", role)
 	}
-	resolved, err := cfg.RoleChain(role)
+	resolved, err := cfg.RoleChainEntries(role)
 	if err != nil {
-		return nil, fmt.Errorf("golem: -dispatch-role %q: %w", role, err)
+		return nil, newIndexRefusal(roleFacts("-dispatch-role", role, cfg), "golem: -dispatch-role %q: %w", role, err)
 	}
 	if len(resolved) == 0 {
-		return nil, fmt.Errorf("golem: -dispatch-role %q resolved to an empty chain", role)
+		return nil, newIndexRefusal([]string{"-dispatch-role " + cappedQuotedField(role) + " resolved to no models"},
+			"golem: -dispatch-role %q resolved to an empty chain", role)
 	}
 	return resolved, nil
+}
+
+// dispatchRoute is the planned route dispatch children bind: the entries'
+// selectors as Chain and their roles as the parallel Roles. Roles stays nil
+// when no entry carries any (an inherited chain whose parent had none), and
+// an empty chain is a recommend route.
+func dispatchRoute(entries []config.ChainEntry) providerbootstrap.PlannedRoute {
+	r := providerbootstrap.PlannedRoute{UseCase: dispatchUseCase, Recommend: len(entries) == 0}
+	hasRoles := false
+	for _, e := range entries {
+		r.Chain = append(r.Chain, e.Selector)
+		hasRoles = hasRoles || e.Roles != nil
+	}
+	if hasRoles {
+		for _, e := range entries {
+			r.Roles = append(r.Roles, e.Roles)
+		}
+	}
+	return r
 }
 
 // dispatchFanout is the resolved fan-out policy newDispatchTool applies:
@@ -251,9 +297,84 @@ func newDispatchTool(caller agent.ModelCaller, f flags, budget agent.Budget, fan
 func buildExecTools(root string, manager *agenttools.BackgroundManager, opts agenttools.ExecToolsOptions) ([]agent.Tool, error) {
 	tools, err := agenttools.NewExecToolsWithBackgroundOptions(root, manager, opts)
 	if err != nil {
-		return nil, fmt.Errorf("golem: build exec tools: %w", err)
+		err = fmt.Errorf("golem: build exec tools: %w", err)
+		if opts.Scratch.Enabled {
+			return nil, scratchRefusal(err, root, scratchTempBase(), opts.PromotionJournal != nil, runtime.GOOS)
+		}
+		return nil, err
 	}
 	return tools, nil
+}
+
+// scratchTempBase mirrors agent/tools' scratch parent: fixed policy paths on
+// darwin and linux, the OS default elsewhere.
+// ponytail: a mirror, not an export; keep it in step with agent/tools/scratch.go.
+func scratchTempBase() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "/private/tmp"
+	case "linux":
+		return "/tmp"
+	}
+	return os.TempDir()
+}
+
+// scratchRefusal says why -scratch kept the exec tools from being built:
+// artifact promotion (-allow-write's mode) on a platform without it, or its
+// temporary folder inside the workspace (only a -root that contains it puts
+// it there) or unusable. Any other failure is returned unchanged. promote is
+// whether -allow-write asked for promotion; goos is the platform's.
+//
+// agent/tools refuses promotion with fixed text, so golem reads it from the
+// factory's own error, below buildExecTools' one wrapper, and its own
+// knowledge (#917 NB3): the platform lacks promotion and the factory error
+// wraps nothing. The factory's earlier failures golem can reach wrap their
+// cause (the workspace, the sandbox root policy's ErrSandboxPolicy); its
+// opaque ones before the promotion check refuse inputs golem never builds
+// (a scratch config other than {Enabled: true}, a screen budget validateFlags
+// refused, a manager without a backend). Nothing is reopened after the
+// failure.
+// ponytail: an opaque refusal agent/tools adds before its promotion check
+// would read as promotion; an exported sentinel there is the upgrade.
+func scratchRefusal(err error, root, base string, promote bool, goos string) error {
+	if promote && !scratchPromotionOn(goos) && opaqueFactoryError(err) {
+		return newIndexRefusal([]string{"-scratch with -allow-write promotes artifacts, which golem does not support on " + goos,
+			"scratch capture works without -allow-write: drop it, or drop -scratch, then run golem again"}, "%w", err)
+	}
+	if errors.Is(validatePathOutsideWorkspace(base, root), pathguard.ErrInsideRoot) {
+		return newIndexRefusal([]string{"-scratch needs a temporary folder outside the workspace, but " + dataPathFact(base) + " is inside it",
+			"pass a -root that does not contain it, then run golem again"}, "%w", err)
+	}
+	if _, serr := os.Stat(base); serr != nil {
+		return newIndexRefusal([]string{withErrno("golem could not set up -scratch temporary storage", serr)}, "%w", err)
+	}
+	return err
+}
+
+// scratchPromotionOn reports a platform where agent/tools promotes scratch
+// artifacts.
+// ponytail: mirrors agent/tools' scratch_promote_unix.go build tags
+// (linux || darwin), which android and ios also satisfy.
+func scratchPromotionOn(goos string) bool {
+	switch goos {
+	case "linux", "android", "darwin", "ios":
+		return true
+	}
+	return false
+}
+
+// opaqueFactoryError reports whether err, buildExecTools' error, holds a
+// factory error that wraps nothing.
+func opaqueFactoryError(err error) bool {
+	factory := errors.Unwrap(err)
+	if factory == nil {
+		return false
+	}
+	switch factory.(type) {
+	case interface{ Unwrap() error }, interface{ Unwrap() []error }:
+		return false
+	}
+	return true
 }
 
 // buildExecMount is the ONE exec-mount seam (#372 D11): the background
@@ -279,18 +400,19 @@ func buildExecMount(root string, sandbox agenttools.SandboxConfig, opts agenttoo
 // checkpoint journal that backs /undo and /checkpoints (#355), both bound to
 // one Workspace over root and the workspace's leased store. Built for
 // startup -allow-write, one-shot -allow-tool write_file/edit_file, and the
-// REPL's /allow-write (#372).
-func buildWriteTools(root string, store *checkpointStore, getenv func(string) string) ([]agent.Tool, *checkpointJournal, string, error) {
+// REPL's /allow-write (#372). emit receives the signing-identity receipt when
+// a key is created (nil is allowed).
+func buildWriteTools(root string, store *checkpointStore, getenv func(string) string, emit func(string)) ([]agent.Tool, *checkpointJournal, error) {
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("golem: build write tools: %w", err)
+		return nil, nil, fmt.Errorf("golem: build write tools: %w", err)
 	}
-	signer, verifier, notice, err := loadMutationSigning(context.Background(), getenv, root, store)
+	signer, verifier, err := loadMutationSigning(context.Background(), getenv, root, store, emit)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, err
 	}
 	journal := newCheckpointJournal(ws, store, signer, verifier)
-	return agenttools.NewMutatingTools(ws, journal), journal, notice, nil
+	return agenttools.NewMutatingTools(ws, journal), journal, nil
 }
 
 // buildTools returns golem's read-only tool set: the file tools
@@ -331,7 +453,7 @@ func newChainEmbedder(route embedRouteFunc, chain []string, usage *usageLedger) 
 			return rag.EmbedResult{}, fmt.Errorf("golem: embedding router unavailable")
 		}
 		rr := provider.RoutingRequest{
-			UseCase:        "embedding",
+			UseCase:        embeddingUseCase,
 			Input:          inputs,
 			RequiredCaps:   provider.CapEmbed,
 			ExpectedOutput: provider.DefaultExpectedOutput("embedding"),
@@ -387,22 +509,25 @@ func embedResultFromResponse(resp *provider.EmbedResponse) rag.EmbedResult {
 // embeddingChain returns the configured embedding fallback chain.
 func embeddingChain(cfg *config.Config) ([]string, error) {
 	if cfg == nil {
-		return nil, fmt.Errorf("no provider configured for embeddings")
+		return nil, newIndexRefusal([]string{"no provider configured for embeddings"}, "no provider configured for embeddings")
 	}
 	if _, ok := cfg.Defaults["embedding"]; !ok {
-		return nil, fmt.Errorf("no embedding model configured (set defaults.embedding in models.json)")
+		return nil, newIndexRefusal([]string{"no embedding model configured", "set defaults.embedding in models.json"},
+			"no embedding model configured (set defaults.embedding in models.json)")
 	}
 	chain, err := cfg.RoleFallbackChain("embedding")
 	if err != nil || len(chain) == 0 {
 		if err != nil {
 			return nil, fmt.Errorf("resolve embedding chain: %w", err)
 		}
-		return nil, fmt.Errorf("embedding fallback chain is empty")
+		return nil, newIndexRefusal([]string{"the embedding fallback chain is empty"}, "embedding fallback chain is empty")
 	}
 	return chain, nil
 }
 
-// buildGatedRetriever stats dbPath, opens it, probes its stored vector space,
+// buildGatedRetriever opens dbPath, an automatic index generation's path: it
+// checks the embedding config, stats dbPath's file and opens that same file
+// (one resolution), probes its stored vector space,
 // reads store stats for startup display, and applies the §6.1 gate against
 // expected. It returns (tool, decision, stats, err):
 //   - tool/decision/stats set, err nil when the corpus is registerable
@@ -415,28 +540,72 @@ func embeddingChain(cfg *config.Config) ([]string, error) {
 //
 // usage is the session's usage ledger for query embeddings, or nil.
 //
-// rec is the -grounding evidence recorder, or nil. It is the ONE place golem
-// builds a retrieve tool, so wrapping here is what reaches the explicit
-// -rag-db generation, the discovered auto index, and every background
-// auto-index replacement alike.
+// rec is the -grounding evidence recorder, or nil.
+//
+// A failed stat names dbPath as given, not as resolved (retrieveOpts.generation).
+// An explicit -rag-db goes through buildGatedRetrieverAt, which names the
+// resolved file.
 func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provider.Router, dbPath string, expected []string, weighter rag.BehavioralWeighter, progressive bool, rec *evidenceRecorder, usage *usageLedger) (*retrievalReader, vsDecision, rag.StoreStats, error) {
-	if cfg == nil || router == nil {
-		return nil, vsDecision{}, rag.StoreStats{}, fmt.Errorf("golem: no provider configured for embeddings")
+	reader, dec, stats, _, err := buildGatedRetrieverAt(ctx, cfg, router, dbPath, expected, retrieveOpts{
+		weighter: weighter, progressive: progressive, recorder: rec, usage: usage, generation: true,
+	})
+	return reader, dec, stats, err
+}
+
+// buildGatedRetrieverAt is buildGatedRetriever for dbPath, the raw -rag-db
+// value or a generation's path, opened with its own options and the
+// read-only opener's checks. It resolves dbPath once (D16): the opener's
+// check records disk, the file it will open, then checks the embedding
+// config and stats disk, so an embedding failure opens nothing. It also
+// returns disk, "" when the resolver refused dbPath.
+//
+// It is the ONE place golem builds a retrieve tool, so wrapping in the
+// -grounding recorder here is what reaches the explicit -rag-db generation,
+// the discovered auto index, and every background auto-index replacement
+// alike.
+func buildGatedRetrieverAt(ctx context.Context, cfg *config.Config, router *provider.Router, dbPath string, expected []string, opts retrieveOpts) (*retrievalReader, vsDecision, rag.StoreStats, string, error) {
+	// A stage the startup problem names is a *retrieveStageError (#857 C7);
+	// any other failure is unreadable. The text is unchanged either way.
+	stage := func(kind retrieveIssueKind, err error) error { return &retrieveStageError{kind: kind, err: err} }
+	var disk string
+	var embChain []string
+	check := func() error {
+		if cfg == nil || router == nil {
+			return stage(retrieveNoEmbedding, fmt.Errorf("golem: no provider configured for embeddings"))
+		}
+		chain, err := embeddingChain(cfg)
+		if err != nil {
+			return stage(retrieveNoEmbedding, err)
+		}
+		embChain = chain
+		info, err := os.Stat(disk)
+		if err != nil {
+			if pe := (*fs.PathError)(nil); opts.generation && errors.As(err, &pe) {
+				pe.Path = dbPath // the generation as golem found it; the errno stays
+			}
+			err = fmt.Errorf("golem: rag-db %q: %w", dbPath, err)
+			if errors.Is(err, fs.ErrNotExist) {
+				err = stage(retrieveNotFound, err)
+			}
+			return err
+		}
+		if info.IsDir() {
+			return stage(retrieveDirectory, fmt.Errorf("golem: rag-db %q is a directory, not a SQLite file", dbPath))
+		}
+		return nil
 	}
-	embChain, err := embeddingChain(cfg)
+	// checkErr is the check's own error, returned as is: the opener wraps it.
+	var checkErr error
+	store, err := rag.OpenSQLiteStoreReadOnlyChecked(ctx, dbPath, func(d string) error {
+		disk = d
+		checkErr = check()
+		return checkErr
+	})
+	if checkErr != nil {
+		return nil, vsDecision{}, rag.StoreStats{}, disk, checkErr
+	}
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, err
-	}
-	info, err := os.Stat(dbPath)
-	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, fmt.Errorf("golem: rag-db %q: %w", dbPath, err)
-	}
-	if info.IsDir() {
-		return nil, vsDecision{}, rag.StoreStats{}, fmt.Errorf("golem: rag-db %q is a directory, not a SQLite file", dbPath)
-	}
-	store, err := rag.OpenSQLiteStoreReadOnly(dbPath)
-	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, fmt.Errorf("golem: open index db %q: %w", dbPath, err)
+		return nil, vsDecision{}, rag.StoreStats{}, disk, fmt.Errorf("golem: open index db %q: %w", dbPath, err)
 	}
 	closeStore := func(cause error) error {
 		if closeErr := store.Close(); closeErr != nil {
@@ -446,20 +615,20 @@ func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provid
 	}
 	stats, err := store.Stats(ctx)
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, closeStore(fmt.Errorf("golem: read index stats %q: %w", dbPath, err))
+		return nil, vsDecision{}, rag.StoreStats{}, disk, closeStore(stage(retrieveStats, fmt.Errorf("golem: read index stats %q: %w", dbPath, err)))
 	}
 	if stats.EmbeddingFormat != rag.EmbeddingFormatEmpty && stats.EmbeddingFormat != rag.EmbeddingFormatPackedFloat32 {
-		return nil, vsDecision{}, stats, closeStore(fmt.Errorf(
+		return nil, vsDecision{}, stats, disk, closeStore(stage(retrieveFormat, fmt.Errorf(
 			"golem: rag-db %q uses embedding format %s; explicit indexes are read-only and will not be migrated; rebuild it deliberately or remove -rag-db to use the packed auto index",
-			dbPath, stats.EmbeddingFormat))
+			dbPath, stats.EmbeddingFormat)))
 	}
 	probe, err := store.ProbeVectorSpaces(ctx)
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, closeStore(fmt.Errorf("golem: probe index db %q: %w", dbPath, err))
+		return nil, vsDecision{}, rag.StoreStats{}, disk, closeStore(stage(retrieveVectorSpaces, fmt.Errorf("golem: probe index db %q: %w", dbPath, err)))
 	}
 	dec := vsGateDecision(probe.KnownIDs, probe.HasUnknown, expected)
 	if !dec.register {
-		return nil, dec, stats, closeStore(nil)
+		return nil, dec, stats, disk, closeStore(nil)
 	}
 	queryChain := embChain
 	queryModel := embChain[0]
@@ -471,21 +640,21 @@ func buildGatedRetriever(ctx context.Context, cfg *config.Config, router *provid
 	}
 	embedder := newChainEmbedder(func(rc context.Context, rr provider.RoutingRequest) (embedExecutor, error) {
 		return router.Route(rc, rr)
-	}, queryChain, usage)
+	}, queryChain, opts.usage)
 	retr, err := rag.NewRetrieverWithEmbedder(embedder, store, rag.WithRetrieverModel(queryModel))
 	if err != nil {
-		return nil, vsDecision{}, rag.StoreStats{}, closeStore(fmt.Errorf("golem: build retriever for %q: %w", dbPath, err))
+		return nil, vsDecision{}, rag.StoreStats{}, disk, closeStore(fmt.Errorf("golem: build retriever for %q: %w", dbPath, err))
 	}
-	store.SetBehavioralWeighter(weighter)
+	store.SetBehavioralWeighter(opts.weighter)
 	// Typed, not any-plus-assertion: groundingRetriever is exactly the method
 	// set agenttools.Retrieve needs, so a wrapper that loses one fails to
 	// compile here instead of silently downgrading retrieval at run time.
 	var source groundingRetriever = retr
-	if rec != nil {
-		source = &recordingRetriever{inner: retr, rec: rec}
+	if opts.recorder != nil {
+		source = &recordingRetriever{inner: retr, rec: opts.recorder}
 	}
-	tool := &agenttools.Retrieve{R: source, K: 5, MaxTokens: 2048, Progressive: progressive}
-	return newOwnedRetrievalReader(tool, store), dec, stats, nil
+	tool := &agenttools.Retrieve{R: source, K: 5, MaxTokens: 2048, Progressive: opts.progressive}
+	return newOwnedRetrievalReader(tool, store), dec, stats, disk, nil
 }
 
 // effectClassName renders an agent.EffectClass bitset for /tools. The agent

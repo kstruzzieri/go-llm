@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1175,5 +1176,85 @@ func TestDefaultJudgeRefusesWorkingDirKey(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "set GO_LLM_CONFIG or pass -judge-model") || strings.Contains(err.Error(), "CANARY-776") {
 		t.Errorf("bad message: %v", err)
+	}
+}
+
+// TestDefaultJudgeReturnsLoadFailure: a config that exists but no longer
+// loads (here, bytes that are not UTF-8, #899) is an error, never the
+// fallback judge, so the judge cannot change silently; a config that loads
+// but names no judge still takes the fallback.
+func TestDefaultJudgeReturnsLoadFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "models.json")
+	t.Setenv("GO_LLM_CONFIG", path)
+	valid := `{"providers":{"local":{"base_url":"http://127.0.0.1:1"}},"models":{"judge":{"name":"judge-from-config","type":"dense","provider":"local"}},"defaults":{}}`
+	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := defaultJudgeModelName(); err != nil || got != "judge-from-config" {
+		t.Fatalf("valid config: got %q, %v; want judge-from-config", got, err)
+	}
+
+	bad := strings.Replace(valid, "judge-from-config", "judge-from-config-\xe9", 1)
+	if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := defaultJudgeModelName()
+	var invalid *config.InvalidUTF8Error
+	if got != "" || !errors.As(err, &invalid) || !strings.Contains(err.Error(), "pass -judge-model") {
+		t.Fatalf("non-UTF-8 config: got %q, %v; want an InvalidUTF8Error, not the fallback", got, err)
+	}
+
+	noJudge := `{"providers":{"local":{"base_url":"http://127.0.0.1:1"}},"models":{},"defaults":{}}`
+	if err := os.WriteFile(path, []byte(noJudge), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := defaultJudgeModelName(); err != nil || got != fallbackJudgeModel {
+		t.Fatalf("config without a judge: got %q, %v; want fallback", got, err)
+	}
+}
+
+func TestMainRefusesRecallTraces(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "recall.json")
+	raw, err := json.Marshal(validRecallTrace())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tracePath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assembly := `{"id":"assembly","system":"sys","turns":[{"role":"user","content":"question"}],"assembly_eval":{"mode":"topline","pair_id":"pair"}}`
+	if err := os.WriteFile(filepath.Join(dir, "assembly.json"), []byte(assembly), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, traces, outputFlag, wantError string
+		flags                               []string
+	}{
+		{"plain", tracePath, "-report", "recall traces require -calibrate-capture with -registration", []string{"-scorer", "exact-match"}},
+		{"mixed assembly capture", filepath.Join(dir, "*.json"), "-labels-out", "recall traces cannot share one capture with injection or assembly traces", []string{"-calibrate-capture"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outPath := filepath.Join(t.TempDir(), "out")
+			args := append([]string{"-traces", tc.traces, "-models", "fake", "-ollama-url", server.URL, tc.outputFlag, outPath}, tc.flags...)
+			cmd := exec.Command(os.Args[0], args...)
+			cmd.Env = append(os.Environ(), "LLM_BENCH_TEST_MAIN=1")
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), tc.wantError) {
+				t.Fatalf("recall trace run was not refused: %v\n%s", err, out)
+			}
+			if _, err := os.Stat(outPath); !os.IsNotExist(err) {
+				t.Fatalf("output created before refusing: %v", err)
+			}
+			if n := hits.Load(); n != 0 {
+				t.Fatalf("candidate server saw %d request(s) before the refusal", n)
+			}
+		})
 	}
 }

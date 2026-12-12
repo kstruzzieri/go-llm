@@ -416,3 +416,102 @@ func TestParallelContextCancel(t *testing.T) {
 		t.Fatalf("exited workers = %d, want %d (Wait must join every started worker)", got, n)
 	}
 }
+
+type startedAtObserver struct {
+	steps     []StepEvent
+	tools     []ToolResultEvent
+	pressures []PressureEvent
+	contexts  []ContextAssemblyEvent
+}
+
+func (o *startedAtObserver) OnStep(_ context.Context, e StepEvent) error {
+	o.steps = append(o.steps, e)
+	return nil
+}
+func (o *startedAtObserver) OnToolCall(context.Context, ToolCallEvent) error { return nil }
+func (o *startedAtObserver) OnToken(context.Context, TokenEvent) error       { return nil }
+func (o *startedAtObserver) OnToolResult(_ context.Context, e ToolResultEvent) error {
+	o.tools = append(o.tools, e)
+	return nil
+}
+func (o *startedAtObserver) OnPressure(_ context.Context, e PressureEvent) error {
+	o.pressures = append(o.pressures, e)
+	return nil
+}
+func (o *startedAtObserver) OnContextAssembly(_ context.Context, e ContextAssemblyEvent) error {
+	o.contexts = append(o.contexts, e)
+	return nil
+}
+
+// TestParallelToolResultStartedAtReflectsLaunchNotWait proves that a fast tool
+// launched in parallel with a slow tool records its actual Phase 2 start time,
+// not the post-g.Wait() Phase 3 emission time.
+func TestParallelToolResultStartedAtReflectsLaunchNotWait(t *testing.T) {
+	fast := slowReadTool{name: "fast", d: 25 * time.Millisecond}
+	slow := slowReadTool{name: "slow", d: 180 * time.Millisecond}
+	mc := &scriptedCaller{responses: []ModelResult{
+		{Response: provider.ChatResponse{ToolCalls: []provider.ToolCall{tc("fast", `{}`), tc("slow", `{}`)}}},
+		{Response: provider.ChatResponse{Content: "done", Done: true}},
+	}}
+	o := newTestOrchestrator(mc)
+	obs := &startedAtObserver{}
+	before := time.Now()
+	if _, err := o.Run(context.Background(), Request{Goal: "q", Tools: []Tool{fast, slow}}, obs); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(obs.tools) != 2 {
+		t.Fatalf("got %d tool results, want 2", len(obs.tools))
+	}
+	fastEv, slowEv := obs.tools[0], obs.tools[1]
+	if fastEv.StartedAt.IsZero() || slowEv.StartedAt.IsZero() {
+		t.Fatalf("StartedAt must be non-zero: fast=%v slow=%v", fastEv.StartedAt, slowEv.StartedAt)
+	}
+	if fastEv.StartedAt.Before(before) {
+		t.Fatalf("fast StartedAt %v precedes run start %v", fastEv.StartedAt, before)
+	}
+	// slow takes 180ms; if StartedAt were captured after g.Wait() (Phase 3),
+	// both timestamps would be >= 180ms after run start.
+	if lag := fastEv.StartedAt.Sub(before); lag >= 120*time.Millisecond {
+		t.Fatalf("fast StartedAt lag = %v (want < 120ms); looks captured after g.Wait() instead of Phase 2 launch", lag)
+	}
+	if lag := slowEv.StartedAt.Sub(before); lag >= 120*time.Millisecond {
+		t.Fatalf("slow StartedAt lag = %v (want < 120ms); looks captured after g.Wait() instead of Phase 2 launch", lag)
+	}
+	// Both launched concurrently in Phase 2, so their start times are close
+	// together, and fast's start + latency finishes well before slow completes.
+	diff := fastEv.StartedAt.Sub(slowEv.StartedAt)
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 100*time.Millisecond {
+		t.Fatalf("parallel tools started %v apart (fast=%v slow=%v); expected concurrent launch", diff, fastEv.StartedAt, slowEv.StartedAt)
+	}
+	slowEnd := slowEv.StartedAt.Add(slowEv.Latency)
+	fastEnd := fastEv.StartedAt.Add(fastEv.Latency)
+	if !fastEnd.Before(slowEnd) {
+		t.Fatalf("fast end (%v) should precede slow end (%v) when launched concurrently", fastEnd, slowEnd)
+	}
+}
+
+func TestObserverEventsRecordStartedAt(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clk := &fakeClock{t: t0}
+	mc := &scriptedCaller{responses: []ModelResult{
+		{Response: provider.ChatResponse{ToolCalls: []provider.ToolCall{tc("missing", `{}`)}}},
+		{Response: provider.ChatResponse{Content: "ok", Done: true}},
+	}}
+	o := New(mc, ContextManager{Mixed: true}, WithClock(clk.now))
+	obs := &startedAtObserver{}
+	if _, err := o.Run(context.Background(), Request{Goal: "hi"}, obs); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(obs.pressures) == 0 || !obs.pressures[0].StartedAt.Equal(t0) {
+		t.Fatalf("PressureEvent.StartedAt = %+v, want %v", obs.pressures, t0)
+	}
+	if len(obs.steps) == 0 || !obs.steps[0].StartedAt.Equal(t0) {
+		t.Fatalf("StepEvent.StartedAt = %+v, want %v", obs.steps, t0)
+	}
+	if len(obs.tools) == 0 || !obs.tools[0].StartedAt.Equal(t0) {
+		t.Fatalf("synthetic ToolResultEvent.StartedAt = %+v, want %v", obs.tools, t0)
+	}
+}

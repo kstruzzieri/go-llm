@@ -62,7 +62,7 @@ func TestResolveModelSelectionExactRoleBeatsSameNamedModel(t *testing.T) {
 	// Rule 1. "coder" is a configured ROLE and also a syntactically valid
 	// bare model id for the sole provider. The role wins, so the chain is
 	// the role's configured model, not "vllm/coder".
-	route, err := resolveModelSelection(modelSelEffective(t, modelSelSoleProviderConfig()), "coder")
+	route, _, err := resolveModelSelection(modelSelEffective(t, modelSelSoleProviderConfig()), "coder")
 	if err != nil {
 		t.Fatalf("resolveModelSelection: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestResolveModelSelectionExactRoleBeatsSameNamedQualifiedSelector(t *testin
 	// plus model "big" would have selected a different chain entirely.
 	cfg := modelSelTwoProviderConfig()
 	cfg.Models["vllm/big"] = config.ModelConfig{Name: "qwen3-32b", Provider: "ollama"}
-	route, err := resolveModelSelection(modelSelEffective(t, cfg), "vllm/big")
+	route, _, err := resolveModelSelection(modelSelEffective(t, cfg), "vllm/big")
 	if err != nil {
 		t.Fatalf("resolveModelSelection: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestResolveModelSelectionRoleNamedRecommendIsStillARole(t *testing.T) {
 	// marker.
 	cfg := modelSelSoleProviderConfig()
 	cfg.Models["recommend"] = config.ModelConfig{Name: "mistral-small", Provider: "vllm"}
-	route, err := resolveModelSelection(modelSelEffective(t, cfg), "recommend")
+	route, _, err := resolveModelSelection(modelSelEffective(t, cfg), "recommend")
 	if err != nil {
 		t.Fatalf("resolveModelSelection: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestResolveModelSelectionPreservesCompleteOrderedFallbacks(t *testing.T) {
 		"mid":     {Name: "medium", Provider: "vllm", Fallbacks: []string{"backup"}},
 		"backup":  {Name: "small", Provider: "ollama"},
 	}
-	route, err := resolveModelSelection(modelSelEffective(t, cfg), "primary")
+	route, _, err := resolveModelSelection(modelSelEffective(t, cfg), "primary")
 	if err != nil {
 		t.Fatalf("resolveModelSelection: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestResolveModelSelectionPreservesCompleteOrderedFallbacks(t *testing.T) {
 func TestResolveModelSelectionQualifiedKeepsSlashedSuffix(t *testing.T) {
 	// Rule 2. The FIRST slash separates the provider; the entire remaining
 	// suffix is the model id, slashes and all.
-	route, err := resolveModelSelection(modelSelEffective(t, modelSelTwoProviderConfig()),
+	route, _, err := resolveModelSelection(modelSelEffective(t, modelSelTwoProviderConfig()),
 		"vllm/meta-llama/Llama-3.3-70B-Instruct")
 	if err != nil {
 		t.Fatalf("resolveModelSelection: %v", err)
@@ -162,7 +162,7 @@ func TestResolveModelSelectionCanonicalizesBeforeParseSelector(t *testing.T) {
 	// The shared parser cuts at the first slash. Because the resolver hands
 	// it an already-canonical "provider/rest", the slashed model id survives
 	// intact -- this is what canonicalizing BEFORE shared parsing buys.
-	route, err := resolveModelSelection(modelSelEffective(t, modelSelSoleProviderConfig()),
+	route, _, err := resolveModelSelection(modelSelEffective(t, modelSelSoleProviderConfig()),
 		"meta-llama/Llama-3.3-70B-Instruct")
 	if err != nil {
 		t.Fatalf("resolveModelSelection: %v", err)
@@ -194,7 +194,7 @@ func TestResolveModelSelectionBareIDWithSoleProvider(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			route, err := resolveModelSelection(eff, tt.input)
+			route, _, err := resolveModelSelection(eff, tt.input)
 			if err != nil {
 				t.Fatalf("resolveModelSelection(%q): %v", tt.input, err)
 			}
@@ -235,7 +235,7 @@ func TestResolveModelSelectionErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			route, err := resolveModelSelection(modelSelEffective(t, tt.cfg), tt.input)
+			route, _, err := resolveModelSelection(modelSelEffective(t, tt.cfg), tt.input)
 			if err == nil {
 				t.Fatalf("resolveModelSelection(%q) = %+v, want an error", tt.input, route)
 			}
@@ -251,7 +251,7 @@ func TestResolveModelSelectionErrors(t *testing.T) {
 
 func TestResolveModelSelectionNilEffective(t *testing.T) {
 	// A resolver with no frozen config must say so, not panic.
-	if _, err := resolveModelSelection(nil, "coder"); err == nil {
+	if _, _, err := resolveModelSelection(nil, "coder"); err == nil {
 		t.Fatal("resolveModelSelection(nil) = nil error, want a failure")
 	} else if want := "golem: /model set: no effective configuration"; err.Error() != want {
 		t.Errorf("error = %q, want %q", err.Error(), want)
@@ -276,7 +276,7 @@ func TestResolveModelSelectionPlansThroughFrozenDestinations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
-	route, err := resolveModelSelection(eff, "primary")
+	route, _, err := resolveModelSelection(eff, "primary")
 	if err != nil {
 		t.Fatalf("resolveModelSelection: %v", err)
 	}
@@ -315,9 +315,20 @@ func TestResolveModelSelectionPerformsNoProviderIO(t *testing.T) {
 	cfg.Providers["vllm"] = config.ProviderConfig{BaseURL: srv.URL, APIFormat: "openai-compat"}
 	eff := modelSelEffective(t, cfg)
 	for _, input := range []string{"coder", "vllm/qwen3-coder", "meta-llama/Llama-3.3-70B-Instruct", "vllm/", "", "nope"} {
-		_, _ = resolveModelSelection(eff, input)
+		_, _, _ = resolveModelSelection(eff, input)
 	}
 	if got := hits.Load(); got != 0 {
 		t.Errorf("provider received %d requests during resolution, want 0", got)
+	}
+}
+
+// A dispatch slot equal to the active slot never overwrites the active
+// route a switch published (final review, deferred minor 23).
+func TestSwitchedRoutesDispatchSlotNeverActive(t *testing.T) {
+	r := func(u string) providerbootstrap.PlannedRoute { return providerbootstrap.PlannedRoute{UseCase: u} }
+	sess := &replSession{routes: []providerbootstrap.PlannedRoute{r("old agent"), r("other")}, activeRoute: 0, dispatchRoute: 0}
+	got := switchedRoutes(sess, []providerbootstrap.PlannedRoute{r("new agent"), r("new dispatch")})
+	if got[0].UseCase != "new agent" || got[1].UseCase != "other" {
+		t.Errorf("routes = %+v", got)
 	}
 }

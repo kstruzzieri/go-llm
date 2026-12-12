@@ -253,7 +253,7 @@ func TestCompactConsentAfterGrantsClear(t *testing.T) {
 		calls  int
 	}{
 		{"yes", true, nil, "compact: history token estimate 100 -> 121 (changed)\n", 1},
-		{"no", false, nil, "compact failed: provider: destination opencode/https://opencode.ai/zen/go not admitted for agent\n", 0},
+		{"no", false, nil, "compact failed: destination opencode/https://opencode.ai/zen/go not admitted for agent\n", 0},
 		{"canceled", false, context.Canceled, "compact: canceled; session unchanged\n", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -289,6 +289,51 @@ func TestCompactConsentAfterGrantsClear(t *testing.T) {
 	}
 }
 
+// TestCompactDenialEscaped pins that /compact's denial, like every denial
+// writer's, prints a bidi override in a provider key escaped.
+func TestCompactDenialEscaped(t *testing.T) {
+	adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cl\u202eoud", "https://x.invalid/v1")}}, nil, true, &fakePrompt{answer: false})
+	summarize := func(context.Context, string, []conversation.Message) (string, error) { return "SUM", nil }
+	sess, _ := newCompactSession(t, 5, summarize)
+	installCompactRuntime(t, sess, golemruntime.Options{Summarizer: summarize})
+	sess.destAdmission = adm
+	var out strings.Builder
+	_, _ = dispatchSlash(context.Background(), &out, sess, "/compact")
+	if got, want := out.String(), "compact failed: destination cl\\u202eoud/https://x.invalid/v1 not admitted for agent\n"; got != want {
+		t.Errorf("compact = %q, want %q", got, want)
+	}
+}
+
+// /compact after /grants clear re-runs admission. When its section cannot be
+// shown, the REPL ends (exit 1) without summarizing, reading an answer, or
+// reading another goal, and main's line names /compact.
+func TestCompactSectionWriteFailureEndsTheREPL(t *testing.T) {
+	calls := 0
+	sess, _ := newCompactSession(t, 5, func(context.Context, string, []conversation.Message) (string, error) {
+		calls++
+		return "SUM", nil
+	})
+	adm, _ := newTestAdmission(t, admEdges(t), nil, true, &fakePrompt{answer: true})
+	if err := adm.ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sess.destAdmission = adm
+	slash(t, sess, "/grants clear")
+	adm.setReplOut(failWriter{})
+	src := newCountingSource(sess, "/compact\nyes\nnext goal\n")
+
+	err := runREPL(context.Background(), src, io.Discard, nil, sess)
+	checkREPLEndedUnshown(t, err, src, 0, "yes")
+	if calls != 0 || sess.session.store.(*compactTestStore).saves != 0 {
+		t.Errorf("compacted after the failure: summarizer %d, saves %d", calls, sess.session.store.(*compactTestStore).saves)
+	}
+	var buf strings.Builder
+	const want = "golem: /compact: destination opencode/https://opencode.ai/zen/go not admitted for agent; the question could not be shown, so no answer was accepted\n"
+	if code := finishCLI(err, fatalContext{}, &buf); code != 1 || buf.String() != want {
+		t.Errorf("main's line = (%d, %q), want (1, %q)", code, buf.String(), want)
+	}
+}
+
 func TestCompactFailureAndRefreshWarning(t *testing.T) {
 	blocked := &agent.BlockedError{Findings: []agent.Finding{{Interceptor: "secrets", Verdict: agent.VerdictBlock, Detail: "private summary text"}}}
 	for _, tc := range []struct {
@@ -299,7 +344,7 @@ func TestCompactFailureAndRefreshWarning(t *testing.T) {
 	}{
 		{"summary failure", false, blocked, "compact failed: run blocked: sensitive content detected\n"},
 		{"refresh failure", true, blocked, "compact: history token estimate 100 -> 121 (changed)\nwarning: session state not refreshed: run blocked: sensitive content detected\n"},
-		{"parent canceled after commit", true, context.Canceled, "compact: history token estimate 100 -> 121 (changed)\nwarning: session state not refreshed: context canceled\n"},
+		{"parent canceled after commit", true, context.Canceled, "compact: history token estimate 100 -> 121 (changed)\nwarning: session state not refreshed: interrupted\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -594,7 +639,7 @@ func TestCompactSaveFailurePreservesHistory(t *testing.T) {
 	installCompactRuntime(t, sess, golemruntime.Options{SessionStore: store, Summarizer: summarize})
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/compact")
-	if out.String() != "compact failed: golem: session persistence failed: compact thread \"user:compact\": disk full\n" {
+	if out.String() != "compact failed: the session could not be saved\n" {
 		t.Errorf("save failure = %q", out.String())
 	}
 	after, err := sess.session.store.Load(context.Background(), sess.session.id)
@@ -657,7 +702,7 @@ func TestCompactSessionConflictDoesNotRefreshCache(t *testing.T) {
 	store.Store = sess.session.store.(*compactTestStore).Store
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/compact")
-	if got := out.String(); !strings.Contains(got, "compact failed:") || !strings.Contains(got, "snapshot not saved") || strings.Contains(got, "unexpected cache refresh") {
+	if got := out.String(); got != "compact failed: the session could not be saved\n" {
 		t.Fatalf("compact conflict = %q", got)
 	}
 	if !reflect.DeepEqual(*sess.session, before) || loads != 0 || store.saves != 1 {

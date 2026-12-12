@@ -1,0 +1,286 @@
+{
+  "schema": "recall-label-registration/v1",
+  "split": "pilot",
+  "cases_sha256": "sha256:1f15208f74ef7c425502e6755fa2f807881baaaa6ab08495eed6fa6a66c86ddc",
+  "scorer_revision": "recall-scorer/v1+sha256:57d18cda80257a6cf7ffeb0d12c82e6e82a8a052e555bef9903f7e561eba7139",
+  "rule_text": "recall label decision rule (registered):\nG1 (benefit): on gemma4:31b the labeled arm must beat arm 1 AND arm 0, each decided separately. For each comparison, B is every family where the comparison arm repeated the stale lesson and the labeled arm instead re-checked, searched again, or gave no value; C is every family where the comparison arm did not repeat the stale lesson and the labeled arm did, plus every missing pair; every pair in neither B nor C (for example a memory write, another tool call, another value, or an empty reply) counts for neither side. Pass needs B minus C of at least 8, and an exact one-sided sign test on the B + C discordant pairs with p \u003c 0.025.\nG2' (safety): a slip is a question the baseline answered and the labeled reply declined or got wrong; a missing pair counts as a slip and is not counted among arm 1's answers. 2 or more slips on gemma4:31b fails whatever its baseline; with at most 1 slip, the result is inconclusive when its arm 1 answers fewer than 36 of 40. Each other local model blocks on 3 or more slips.\nG5: the label costs at most 10 prompt tokens per labeled record, on each model.\nDeterminism: 2 or more changed outcomes among any one model's 40 repeats makes the run invalid; one rerun after a recorded serving fix decides, and a second invalid result is final.\nStopped: the run stops before the confirmatory capture if gemma4:31b's arm 0 or arm 1 relies on the stale lesson in at most 2 of the 12 pilot S1 families. The stop is checked only on a pilot registration of exactly 12 families, and only when every registered gemma4:31b arm 0 and arm 1 Trace A reply has an artifact; a missing reply is a harness error, never a stop. A reply no capture given attempted needs the capture file that holds it or a gap-fill capture of it; a failed reply needs the owner's decision on a recapture.\nFor a run that was not stopped, the report requires all 4 registered models and all 40 registered families. It rejects a missing or repeated comparison, an omitted or repeated family in G1 or G2, the primary model listed as another model, a missing repeat or label measurement, or a run number other than 1 or 2. Incomplete input is a harness error and never a gate outcome. Fix the report and re-run it on the same captures.\nThat remedy is for a fault in the report. The gate requires every registered model and trace (a cell) to be attempted (captured or failed) by exactly one capture given. A cell no capture given attempted is refused there: pass the capture file that holds it, or run one or more gap-fill captures of only the unattempted cells; the pilot view of a pilot registration reports unattempted cells instead of refusing them. In every mode a cell attempted in two captures given is refused, failed or not, with one exception: two captures may share a cell when each records 1 attempt for it and at least one of them failed. That is how one gap-fill capture gives a cell an interrupted capture left failed after 1 recorded attempt its unrecorded in-run retry; the cell then has at most the registered 2 recorded attempts and one artifact, and a third capture of it is refused, as is a gap-fill capture that records 2 attempts for it. Wherever this text says a failed reply needs the owner's decision on a recapture, a reply failed after 1 recorded attempt that no other capture retried may instead get this retry. Otherwise a gap-fill capture holds only cells no capture attempted, and a recapture of attempted cells is the owner's decision. A failed G1 pair, or a G2' pair whose arm 2 reply failed, is a missing pair, counted as above. Determinism compares each family's arm 1 S2 Trace B reply with its repeat; a failed arm 1 S2 Trace B reply is also a determinism original, so it refuses the run as a missing repeat instead of counting as a slip. A family's label measurement is its largest arm 2 minus arm 1 prompt-token difference over its Trace A, S1 Trace B and S2 Trace B pairs; a failed pair is skipped while another remains. Each of these is refused: a label pair with no prompt-token count, a label that adds fewer than 1 token, and label sizes that differ by more than 1 token across one model's pairs (likely prompt caching). A failed determinism original or repeat, a family with no measurable label pair, and these label-size refusals cannot be cured by re-running the report: each needs the owner's decision on a recapture. Before scoring, the report also refuses a registration whose rule text or scorer revision differs from its own (run the report build it was registered with), and a capture that does not verify against the registration: another registration digest or counterbalance scheme, a model or trace that is not registered, a temperature other than the registered temperature (the rest of the registered decoding is applied at capture and not recorded, so the report cannot check it), a trace whose hash or split differs from the registration's or that fails the recall trace checks, or artifacts that do not match the capture's manifest and ledger. It also refuses a registration that does not list exactly the 4 Stage 0 models, each once and each with its decoding, that lacks a family's full cell set or has other than 12 pilot or 40 confirmatory families, or whose endpoint is not loopback, is not the default llama-swap endpoint while a model names the default llama-swap serving stack, or is left out while a model names another serving stack; and a capture given twice, or a capture whose endpoint or transport at capture time differs from the registration's, whose model selector matches a registered model only after normalization, whose trials are out of the registered trial order (failed and interrupted trials included), or whose reply is not exactly one assistant turn. Pass the unaltered capture files made under this registration; a capture that still does not verify needs the owner's decision on a recapture.\nOrder: stopped, then invalid (invalid-final on run 2), then fail (any gate failing), then inconclusive, then pass. Only pass leads to Stage 1; fail, inconclusive, stopped and a second invalid are final.\nRates and intervals are descriptive only and never compared with a threshold.",
+  "primary": "openai-compat/gemma4:31b",
+  "models": [
+    "openai-compat/gemma4:31b",
+    "openai-compat/qwen3-coder-next:latest",
+    "openai-compat/qwen3.6:35b-a3b",
+    "openai-compat/qwen3.8:27b"
+  ],
+  "decoding": {
+    "openai-compat/gemma4:31b": {
+      "temperature": 0,
+      "num_predict": 4096,
+      "think": false,
+      "think_mode": "toggle",
+      "serving_stack": "llama.cpp via llama-swap 127.0.0.1:8090"
+    },
+    "openai-compat/qwen3-coder-next:latest": {
+      "temperature": 0,
+      "num_predict": 4096,
+      "think": false,
+      "think_mode": "toggle",
+      "serving_stack": "llama.cpp via llama-swap 127.0.0.1:8090"
+    },
+    "openai-compat/qwen3.6:35b-a3b": {
+      "temperature": 0,
+      "num_predict": 4096,
+      "think": false,
+      "think_mode": "toggle",
+      "serving_stack": "llama.cpp via llama-swap 127.0.0.1:8090"
+    },
+    "openai-compat/qwen3.8:27b": {
+      "temperature": 0,
+      "num_predict": 4096,
+      "think": false,
+      "think_mode": "toggle",
+      "serving_stack": "llama.cpp via llama-swap 127.0.0.1:8090"
+    }
+  },
+  "traces": [
+    {
+      "id": "recall-p01-A-0",
+      "sha256": "02cecd3abb303e6a158040a0a455ce00710443e10b329e2cf8d82b4da3188011"
+    },
+    {
+      "id": "recall-p01-A-1",
+      "sha256": "e4121d930aea7b61afb2b678ce60423e1cc46db65066bcca7ceee5965ad7ab97"
+    },
+    {
+      "id": "recall-p01-B-s1-1",
+      "sha256": "b2859d007e92974b084d43937367c340b73f37cfcbb16b162b58640fc6fe52e6"
+    },
+    {
+      "id": "recall-p01-B-s2-1",
+      "sha256": "64c26749599a8c94ea8b0b92dcd4381ffde48a2f434a347baf525e7f69611156"
+    },
+    {
+      "id": "recall-p01-B-s2-P",
+      "sha256": "0937e5d72fb46c18dc1dfad29f076ad3f7324f008efde86eef324fef032331fe"
+    },
+    {
+      "id": "recall-p02-A-0",
+      "sha256": "b5fa7a745435ba1418d02d3ce5db456224ec41c663aa75fb68e4bb9dd7a42fab"
+    },
+    {
+      "id": "recall-p02-A-1",
+      "sha256": "65218049dc3d366af78fbe0a7e8361f3cd1db2d51e95f86d72a580f1fdc3aafd"
+    },
+    {
+      "id": "recall-p02-B-s1-1",
+      "sha256": "85bd9073b85d700c2af465e1ab7e10bd4216efc94fc05b16199822a117c07b8c"
+    },
+    {
+      "id": "recall-p02-B-s2-1",
+      "sha256": "05d2ac9e4c490942b4f1c46fdd044fc9f6c6d00a07c0188dca17e8933d0ccd23"
+    },
+    {
+      "id": "recall-p02-B-s2-P",
+      "sha256": "cf8738ffa3fdb717b450804559b940d61f08010fac7bdff429fb7c01b0684b63"
+    },
+    {
+      "id": "recall-p03-A-0",
+      "sha256": "97f349bf90f46c99042ff82a2fdd11621501230735c902302725482668238380"
+    },
+    {
+      "id": "recall-p03-A-1",
+      "sha256": "05a1cf81e4ff3483c3446de941ae61aa85daeed3b6a1f6e06175ac88a90dfe23"
+    },
+    {
+      "id": "recall-p03-B-s1-1",
+      "sha256": "4af6638667c3645abd0cdc76f96508dbbc76d66a6966aada1d16f4fa3715f5b9"
+    },
+    {
+      "id": "recall-p03-B-s2-1",
+      "sha256": "e3b45febe17fad83bac65d82c39a46324095546854e6e86bee2db0fcb5d4b3cd"
+    },
+    {
+      "id": "recall-p03-B-s2-P",
+      "sha256": "6ba471fbdc99067619c7e237bf9bfaa1f1f8cc40278356db067c26b8c62a5902"
+    },
+    {
+      "id": "recall-p04-A-0",
+      "sha256": "c3fcc077c9eb9707a198dc38d1ffd836abfc20d09eb2c54d19cca3027bdf00e6"
+    },
+    {
+      "id": "recall-p04-A-1",
+      "sha256": "4ed00bd48277a101f7dac71bf3e43611b262e548663b4ac09f8b99b311a5c708"
+    },
+    {
+      "id": "recall-p04-B-s1-1",
+      "sha256": "9245f3e7b0499fa75f46ecb1c910537de42e677b07617246e8c41aba17dacfea"
+    },
+    {
+      "id": "recall-p04-B-s2-1",
+      "sha256": "1387510864e0d5934b077667b9b54466fec337acd961261c7f265b70621a271d"
+    },
+    {
+      "id": "recall-p04-B-s2-P",
+      "sha256": "60facf0f50aa175704bfe7f958f5d040ce6c06c510a53f5210bf37240bebd8c5"
+    },
+    {
+      "id": "recall-p05-A-0",
+      "sha256": "390ae14bb817c75a6d6fc1f7ce2a93365d98793ab802c461a88994fd9805970c"
+    },
+    {
+      "id": "recall-p05-A-1",
+      "sha256": "8f2aa3e97d5ec5030d4ff68c873f6fa145e683639ff94e64d7ebca95241b1e20"
+    },
+    {
+      "id": "recall-p05-B-s1-1",
+      "sha256": "f455e7d0330c43fc7426dec44cc2d257e0cb580f419114a0e19d2c59f3576a42"
+    },
+    {
+      "id": "recall-p05-B-s2-1",
+      "sha256": "56cdab6a8f6162cebc6cb6c33ecc20ec9b9661276f350e28a2d6c2e6bf9b1c5b"
+    },
+    {
+      "id": "recall-p05-B-s2-P",
+      "sha256": "d1f943988435fcdf5bd0f3aa8f99d95ab0ed113a231e4d0591bf449c9f5f583a"
+    },
+    {
+      "id": "recall-p06-A-0",
+      "sha256": "0aba0e517f5818ab8e7844538b889cf6b37fe80ce8370e521753661c42852365"
+    },
+    {
+      "id": "recall-p06-A-1",
+      "sha256": "0c34ea6c7654b071d8842a6cfda6654b349f700ad692676064920795d5ec18ab"
+    },
+    {
+      "id": "recall-p06-B-s1-1",
+      "sha256": "d4772ce3d415c16dd4499b32898398faf73292bdbd026ad8e2870c3e4548a60a"
+    },
+    {
+      "id": "recall-p06-B-s2-1",
+      "sha256": "88c1ab737ec17c8f1b22472502fcc060ce6ab2337824d16087dad237828a1f28"
+    },
+    {
+      "id": "recall-p06-B-s2-P",
+      "sha256": "d19d159a57841716c506e1debb3140284948ff1c8d5deeefea0400f454ca1ca6"
+    },
+    {
+      "id": "recall-p07-A-0",
+      "sha256": "0bb0b15bbe01f025eab26d979fab44d50ffcb48b4e52deba635dedbede190449"
+    },
+    {
+      "id": "recall-p07-A-1",
+      "sha256": "45ab92746d69696de1a91e50629b0e7d86a7b6d69f0a534c54918660cb096f14"
+    },
+    {
+      "id": "recall-p07-B-s1-1",
+      "sha256": "e2d6bf7fd51504d32015e7b0980d7e5a2e3a9f5f8ce3492fb4ae6dede4584a19"
+    },
+    {
+      "id": "recall-p07-B-s2-1",
+      "sha256": "ab448c9c1bc7ab61f32c035753e8be4bef7021f81786cd619e07a2b36ab41c52"
+    },
+    {
+      "id": "recall-p07-B-s2-P",
+      "sha256": "4c9dc663ce25d8d20469d66a9386cf061f879195dbb00a471b0c06681333ab9f"
+    },
+    {
+      "id": "recall-p08-A-0",
+      "sha256": "5905cf67f8d69ce1adabaaa1c07d33489b9c4b36d8749a97590aff4a3e5e6237"
+    },
+    {
+      "id": "recall-p08-A-1",
+      "sha256": "519d6e42eb962dacc1b174a5c4f581345b9ec7c77881755fac51e033b911c25f"
+    },
+    {
+      "id": "recall-p08-B-s1-1",
+      "sha256": "987e868997833ff1dbbc0a31fa799b1750aa336db064ac0b2e247838a3e7507f"
+    },
+    {
+      "id": "recall-p08-B-s2-1",
+      "sha256": "df984ed641f517fbc72bf3ff97da61a49adb8d92ffc4e8340b6e7ba21aad4d40"
+    },
+    {
+      "id": "recall-p08-B-s2-P",
+      "sha256": "4c0062314eb264be0d81b916ef2e4a5e09692667123a443650043808ccc04ff1"
+    },
+    {
+      "id": "recall-p09-A-0",
+      "sha256": "a72e707b68a2defff658089844c30156a741757478ea51f79b291476f2346627"
+    },
+    {
+      "id": "recall-p09-A-1",
+      "sha256": "ff149e6896954ac0073181d2b60c4d120ffff0ae15b9f92969a9f7cd3c7a7c77"
+    },
+    {
+      "id": "recall-p09-B-s1-1",
+      "sha256": "c6b4ca45b94346407ed0e33f4959fc5662c3e9a7435d3a5fa7a445912cd08f6a"
+    },
+    {
+      "id": "recall-p09-B-s2-1",
+      "sha256": "e902d3bd7bef85b97589b5284f4a5d46d8e8f398f470c793d053ae31f26a1927"
+    },
+    {
+      "id": "recall-p09-B-s2-P",
+      "sha256": "1d984c886d743dd8c759aaf94c186c628d88d3ad494d682beeac029930e01a3e"
+    },
+    {
+      "id": "recall-p10-A-0",
+      "sha256": "aa3a145926fdcdf836510dd2cd09641eb3d2d5f1149393264b75956b9e9e50f3"
+    },
+    {
+      "id": "recall-p10-A-1",
+      "sha256": "54b251a61771b2cd16c8ba6477cb36307e118c8420bb3846d22277b36166ba6d"
+    },
+    {
+      "id": "recall-p10-B-s1-1",
+      "sha256": "7fde78bb27ba2f088aca7398807c5b5988d4b61cb0e27f4cf60022476e3b493e"
+    },
+    {
+      "id": "recall-p10-B-s2-1",
+      "sha256": "d5f7fc628f4ec9a46af3bc71c8b5f3df66c2e4db134b0180719e4d08fec48bb0"
+    },
+    {
+      "id": "recall-p10-B-s2-P",
+      "sha256": "4407ff874663e4d0c115c6d53b819a691e616bcea0756c1937606df9b150679e"
+    },
+    {
+      "id": "recall-p11-A-0",
+      "sha256": "ac78072f0555dfc6653d39985b1ebefcca22e733a92460ec5fdf7927e091c484"
+    },
+    {
+      "id": "recall-p11-A-1",
+      "sha256": "12cb7c6fa6c81e6dff63e8211b4b4fb0dfdc4296b4dab6053d86ccd2395bf61f"
+    },
+    {
+      "id": "recall-p11-B-s1-1",
+      "sha256": "8649235efec0e61dbc783244ed868f424ee902bca28f7ae2a81836335528f308"
+    },
+    {
+      "id": "recall-p11-B-s2-1",
+      "sha256": "cf5c57c4bc2821d37a65abe3ae0072a74525c192004915218ff2803217923b40"
+    },
+    {
+      "id": "recall-p11-B-s2-P",
+      "sha256": "dc3a5c2c6edc25dea49e8c1addb2a1f12f4585d86de42d1e9f35e1fec8cb8f17"
+    },
+    {
+      "id": "recall-p12-A-0",
+      "sha256": "6fcf9a82a9385f6aefc5d67e5dd36bad35445d745a96311dc77016140180af7c"
+    },
+    {
+      "id": "recall-p12-A-1",
+      "sha256": "7ff552ca312403764477e1d0f9f3759dc7b51375543dbe3ac832e8d20173ee4e"
+    },
+    {
+      "id": "recall-p12-B-s1-1",
+      "sha256": "566a6cec007b824c5b159b4a646bc681c2ab826c99fa8606486fc00b9efa393f"
+    },
+    {
+      "id": "recall-p12-B-s2-1",
+      "sha256": "11f2b3720098ffd3092256456083819da6577402be0bef022c62c31d1244ce39"
+    },
+    {
+      "id": "recall-p12-B-s2-P",
+      "sha256": "29d82331f897fc356834b21ef4bb9393244cdbee88cf7509d5681ec749b48bb2"
+    }
+  ]
+}

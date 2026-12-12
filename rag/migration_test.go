@@ -130,7 +130,7 @@ func TestMigrationV7BackfillsManagedDocumentRevision(t *testing.T) {
 
 func TestNewSQLiteStoreConcurrentFreshMigrations(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "concurrent.db")
-	seed, err := sql.Open("sqlite", path)
+	seed, err := sql.Open("sqlite", fileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestNewSQLiteStoreConcurrentFreshMigrations(t *testing.T) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", fileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1146,7 +1146,7 @@ func TestMigration_v5_partialIndex_descBookend(t *testing.T) {
 
 func TestMigrationV6PreservesChunksAndCreatesManagedRegistry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rag.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", fileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open v5 db: %v", err)
 	}

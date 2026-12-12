@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -225,5 +226,44 @@ func TestInspectionRendersConnectionWithoutSecrets(t *testing.T) {
 	text = inspected.String()
 	if !strings.Contains(text, "connection origin: \""+httpServer.URL+"\"\n") || strings.Contains(text, "canary") {
 		t.Fatalf("http inspection:\n%s", text)
+	}
+}
+
+// TestApprovalInputError: a malformed approval is an *ApprovalInputError
+// naming the field, its text the fixed form it always had, and it wraps
+// nothing; it is never an admission refusal.
+func TestApprovalInputError(t *testing.T) {
+	s, counter := countedServer(t, []string{"a"}, tool("read"))
+	pins := testPins(t)
+	good := "sha256:" + strings.Repeat("0", 64)
+	goodConn := "hmac-sha256:" + strings.Repeat("0", 64)
+	for _, tt := range []struct {
+		bad   ApprovalDigests
+		field string
+		text  string
+	}{
+		{ApprovalDigests{Catalog: "bad", Connection: goodConn}, "digest", "mcpclient: digest must be sha256: followed by 64 lowercase hex digits"},
+		{ApprovalDigests{Connection: goodConn}, "digest", "mcpclient: digest must be sha256: followed by 64 lowercase hex digits"},
+		{ApprovalDigests{Catalog: good}, "connection", "mcpclient: connection must be hmac-sha256: followed by 64 lowercase hex digits"},
+		{ApprovalDigests{Catalog: good, Connection: good}, "connection", "mcpclient: connection must be hmac-sha256: followed by 64 lowercase hex digits"},
+	} {
+		_, err := Approve(context.Background(), Implementation{Name: "test"}, s, pins, tt.bad)
+		var input *ApprovalInputError
+		if !errors.As(err, &input) || input.Field != tt.field {
+			t.Fatalf("Approve(%+v) = %#v, want an *ApprovalInputError for %q", tt.bad, err, tt.field)
+		}
+		if err.Error() != tt.text {
+			t.Errorf("Error() = %q, want %q", err.Error(), tt.text)
+		}
+		if errors.Unwrap(err) != nil {
+			t.Errorf("Unwrap() = %v, want nothing", errors.Unwrap(err))
+		}
+		var refusal *AdmissionError
+		if errors.As(err, &refusal) {
+			t.Errorf("a malformed approval is an admission refusal: %v", refusal)
+		}
+	}
+	if counter.dials.Load() != 0 {
+		t.Fatal("a malformed approval launched the server")
 	}
 }

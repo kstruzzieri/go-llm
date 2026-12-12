@@ -317,6 +317,58 @@ func TestBwrapConfigSupport(t *testing.T) {
 	}
 }
 
+// TestBwrapConfigSupportToolchainFields pins the #440 rule for the declared
+// toolchain fields (#722, #883): bwrap enforces ReadOnlyRoots, Env and
+// TempEnv, DeveloperDirectory stays macOS Seatbelt only and fails
+// construction naming the field, and a declared root at or inside a TempEnv
+// directory is refused.
+func TestBwrapConfigSupportToolchainFields(t *testing.T) {
+	base := SandboxConfig{Runtime: SandboxRuntimeBwrap}
+	for _, tc := range []struct {
+		name string
+		mod  func(*SandboxConfig)
+	}{
+		{"ReadOnlyRoots", func(c *SandboxConfig) { c.ReadOnlyRoots = []string{"/opt/toolchain"} }},
+		{"Env", func(c *SandboxConfig) { c.Env = []SandboxEnv{{Name: "GOPROXY", Value: "off"}} }},
+		{"TempEnv", func(c *SandboxConfig) { c.TempEnv = []string{"GOCACHE"} }},
+	} {
+		t.Run(tc.name+" accepted", func(t *testing.T) {
+			cfg := base
+			tc.mod(&cfg)
+			if err := bwrapConfigSupport(cfg); err != nil {
+				t.Fatalf("bwrapConfigSupport(%s) = %v, want nil", tc.name, err)
+			}
+		})
+	}
+	dev := base
+	dev.DeveloperDirectory = "/opt/developer"
+	if err := bwrapConfigSupport(dev); err == nil || !strings.Contains(err.Error(), "DeveloperDirectory") {
+		t.Fatalf("bwrapConfigSupport(DeveloperDirectory) = %v, want an error naming DeveloperDirectory", err)
+	}
+	if err := bwrapConfigSupport(base); err != nil {
+		t.Fatalf("control config rejected: %v", err)
+	}
+	// The private /tmp shares the host's spelling, so a declared root at or
+	// inside a TempEnv directory would be bound read-only over it.
+	temp := base
+	temp.TempEnv = []string{"GOCACHE"}
+	temp.ReadOnlyRoots = []string{"/tmp/modcache", "/tmp/gocache-other"}
+	if err := bwrapConfigSupport(temp); err != nil {
+		t.Fatalf("roots beside the TempEnv directory rejected: %v", err)
+	}
+	for _, root := range []string{"/tmp/gocache", "/tmp/gocache/ab"} {
+		temp.ReadOnlyRoots = []string{"/usr/local/go", root}
+		if err := bwrapConfigSupport(temp); err == nil || !strings.Contains(err.Error(), "TempEnv GOCACHE") {
+			t.Fatalf("bwrapConfigSupport(root %s over GOCACHE) = %v, want an error naming TempEnv GOCACHE", root, err)
+		}
+		noTemp := temp
+		noTemp.TempEnv = nil
+		if err := bwrapConfigSupport(noTemp); err != nil {
+			t.Fatalf("root %s without TempEnv rejected: %v", root, err)
+		}
+	}
+}
+
 // TestBuildBwrapArgsExeBindOnlyWhenUncovered pins the executable-literal
 // rule: a bind into an already read-only-mounted region fails mountpoint
 // creation and is redundant, so it is emitted only for workspace-resident
@@ -532,5 +584,125 @@ func TestBuildBwrapArgsExeLiteralFollowsGitMounts(t *testing.T) {
 	// containment: GITMETA-BUILDERS
 	if exe < 0 || hooks < 0 || dotgit < 0 || exe < hooks || exe < dotgit {
 		t.Fatalf("exe literal must follow every git mount: %q", got)
+	}
+}
+
+func TestBuildBwrapArgsDeclaredRootsAndToolchainEnv(t *testing.T) {
+	p := validBwrapPolicy()
+	p.exePath = "/usr/local/go/bin/go"
+	p.declaredReadRoots = []string{"/tmp/modcache", "/usr/local/go", "/tmp/modcache"}
+	p.toolchainEnv = []string{
+		"GOCACHE=/tmp/gocache",
+		"GOFLAGS=-buildvcs=false",
+		"GOMODCACHE=/tmp/modcache",
+		"GOPROXY=off",
+		"GOTOOLCHAIN=local",
+	}
+	origRoots := slices.Clone(p.declaredReadRoots)
+	got, err := buildBwrapArgs(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.declaredReadRoots, origRoots) {
+		t.Fatalf("caller declaredReadRoots mutated: %q", p.declaredReadRoots)
+	}
+	joined := " " + strings.Join(got, " ") + " "
+	// Declared roots must sit after --tmpfs /tmp (so /tmp/... roots stay visible)
+	// and before --bind workspaceRoot, always as --ro-bind, sorted and deduped.
+	wantMounts := " --tmpfs /tmp --ro-bind /tmp/modcache /tmp/modcache --ro-bind /usr/local/go /usr/local/go --bind /home/u/proj /home/u/proj "
+	if !strings.Contains(joined, wantMounts) {
+		t.Fatalf("declared root mount order mismatch:\n got %q\nwant substring %q", got, wantMounts)
+	}
+	if strings.Contains(joined, " --bind /tmp/modcache ") || strings.Contains(joined, " --bind /usr/local/go ") {
+		t.Fatalf("declared root bound writable: %q", got)
+	}
+	// Executable under declared root is already covered: no redundant --ro-bind.
+	if strings.Contains(joined, " --ro-bind /usr/local/go/bin/go ") {
+		t.Fatalf("executable under declared root got redundant literal bind: %q", got)
+	}
+	// Toolchain env entries follow payloadEnv after --clearenv.
+	wantEnv := " --setenv TMPDIR /tmp --setenv GOCACHE /tmp/gocache --setenv GOFLAGS -buildvcs=false --setenv GOMODCACHE /tmp/modcache --setenv GOPROXY off --setenv GOTOOLCHAIN local "
+	if !strings.Contains(joined, wantEnv) {
+		t.Fatalf("toolchain env args mismatch:\n got %q\nwant substring %q", got, wantEnv)
+	}
+	// Executable outside declared roots still keeps its literal bind.
+	p2 := p
+	p2.exePath = "/opt/custom/bin/tool"
+	got2, err := buildBwrapArgs(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(" "+strings.Join(got2, " ")+" ", " --ro-bind /opt/custom/bin/tool /opt/custom/bin/tool ") {
+		t.Fatalf("uncovered executable lost its literal bind: %q", got2)
+	}
+}
+
+func TestBuildBwrapArgsDeclaredRootRejections(t *testing.T) {
+	cases := map[string]struct {
+		root string
+		frag string
+	}{
+		"volume root":      {"/", "broad root"},
+		"top-level /usr":   {"/usr", "broad root"},
+		"top-level /opt":   {"/opt", "broad root"},
+		"top-level /etc":   {"/etc", "broad root"},
+		"top-level /home":  {"/home", "broad root"},
+		"top-level /tmp":   {"/tmp", "broad root"},
+		"under /proc":      {"/proc/1", "broad root"},
+		"under /dev":       {"/dev/shm", "broad root"},
+		"under /sys":       {"/sys/fs", "broad root"},
+		"runtime dirs":     {"/run/user", "broad root"},
+		"under runtime":    {"/run/user/1000/gnupg", "broad root"},
+		"relative":         {"usr/local/go", "clean absolute"},
+		"non-clean":        {"/usr/local/../go", "clean absolute"},
+		"control char":     {"/usr/local/\ngo", "clean absolute"},
+		"equals workspace": {"/home/u/proj", "overlaps workspace"},
+		"covers workspace": {"/home/u", "overlaps workspace"},
+		"inside workspace": {"/home/u/proj/vendor", "overlaps workspace"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validBwrapPolicy()
+			p.declaredReadRoots = []string{tc.root}
+			if _, err := buildBwrapArgs(p); err == nil {
+				t.Fatalf("accepted invalid declared root %q", tc.root)
+			} else if !strings.Contains(err.Error(), tc.frag) {
+				t.Fatalf("error %q must mention %q", err, tc.frag)
+			}
+		})
+	}
+}
+
+func TestBuildBwrapArgsToolchainEnvRejections(t *testing.T) {
+	cases := map[string]struct {
+		roots []string
+		env   []string
+		frag  string
+	}{
+		"malformed":           {nil, []string{"GOPROXY"}, "malformed"},
+		"empty name":          {nil, []string{"=off"}, "malformed"},
+		"unknown name":        {nil, []string{"LD_PRELOAD=/evil.so"}, "outside the approved table"},
+		"developer dir env":   {nil, []string{"GIT_CONFIG_NOSYSTEM=1"}, "outside the approved table"},
+		"wrong GOPROXY":       {nil, []string{"GOPROXY=https://proxy.golang.org"}, `GOPROXY accepts only "off"`},
+		"wrong GOFLAGS":       {nil, []string{"GOFLAGS=-toolexec=/bin/sh"}, `GOFLAGS accepts only "-buildvcs=false"`},
+		"wrong GOTOOLCHAIN":   {nil, []string{"GOTOOLCHAIN=auto"}, `GOTOOLCHAIN accepts only "local"`},
+		"wrong GOCACHE":       {nil, []string{"GOCACHE=/home/u/cache"}, `GOCACHE accepts only "/tmp/gocache"`},
+		"GOMODCACHE no roots": {nil, []string{"GOMODCACHE=/usr/local/mod"}, "inside a declared read-only root"},
+		"GOMODCACHE outside":  {[]string{"/usr/local/go"}, []string{"GOMODCACHE=/opt/mod"}, "inside a declared read-only root"},
+		"GOMODCACHE unclean":  {[]string{"/usr/local/go"}, []string{"GOMODCACHE=/usr/local/go/../etc"}, "inside a declared read-only root"},
+		"duplicate in table":  {nil, []string{"GOPROXY=off", "GOPROXY=off"}, "duplicated"},
+		"duplicates payload":  {nil, []string{"PATH=/usr/bin"}, "duplicated"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validBwrapPolicy()
+			p.declaredReadRoots = tc.roots
+			p.toolchainEnv = tc.env
+			if _, err := buildBwrapArgs(p); err == nil {
+				t.Fatalf("accepted invalid toolchain env %q", tc.env)
+			} else if !strings.Contains(err.Error(), tc.frag) {
+				t.Fatalf("error %q must mention %q", err, tc.frag)
+			}
+		})
 	}
 }

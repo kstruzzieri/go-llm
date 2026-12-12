@@ -20,8 +20,13 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/internal/agenttrace"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/recipe"
 )
 
 // This file pins the /model command surface (#376 M5/M6): the read-only
@@ -63,12 +68,13 @@ func TestModelStatusRendersTheLiteralBlock(t *testing.T) {
 			name: "strict chain",
 			sel: modelSelection{
 				requested:     "coding",
+				requestedKind: selectorRole,
 				chain:         []string{"local/big", "local/small"},
 				useCase:       "agent",
 				ceilingSource: inputCeilingChainMinimum,
 			},
 			opts: provider.ModelOptions{ThinkEffort: "high"},
-			want: "model: coding\n" +
+			want: "role: coding\n" +
 				"chain: local/big -> local/small (strict; use case: agent)\n" +
 				"input ceiling: 28672 tokens (chain minimum)\n" +
 				"think: high\n" +
@@ -88,6 +94,24 @@ func TestModelStatusRendersTheLiteralBlock(t *testing.T) {
 				"input ceiling: 28672 tokens (safe fallback; model context metadata unavailable)\n" +
 				"think: default (model decides)\n" +
 				"last routed: test/agent-model\n",
+		},
+		{
+			// #856: the status line names the entries behind a safe default,
+			// as the startup line does.
+			name: "safe fallback names its entries",
+			sel: modelSelection{
+				requested:           "coding",
+				requestedKind:       selectorRole,
+				chain:               []string{"local/big", "cloud/down"},
+				useCase:             "agent",
+				ceilingSource:       inputCeilingSafeFallback,
+				ceilingFallbackFrom: "cloud/down",
+			},
+			want: "role: coding\n" +
+				"chain: local/big -> cloud/down (strict; use case: agent)\n" +
+				"input ceiling: 28672 tokens (safe fallback; model context metadata unavailable for cloud/down)\n" +
+				"think: default (model decides)\n" +
+				"last routed: not yet routed\n",
 		},
 		{
 			name: "explicit ceiling and thinking off",
@@ -163,6 +187,10 @@ type modelBackend struct {
 	armed   atomic.Bool
 	barrier chan struct{}
 	entered chan struct{}
+	// parkCancelled closes when a parked request's context is canceled
+	// before release: the client gave up on it.
+	parkCancelled chan struct{}
+	cancelOnce    sync.Once
 	// echoCanary makes the backend answer with the session canary nonce it
 	// finds in the system prompt, which is the only way to prove end to end
 	// that the canary detector is still installed on the republished
@@ -189,7 +217,7 @@ func (b *modelBackend) chatBodies() []string {
 
 func newModelBackend(t *testing.T, label string, ids ...string) *modelBackend {
 	t.Helper()
-	b := &modelBackend{label: label, barrier: make(chan struct{}), entered: make(chan struct{})}
+	b := &modelBackend{label: label, barrier: make(chan struct{}), entered: make(chan struct{}), parkCancelled: make(chan struct{})}
 	t.Cleanup(b.release)
 	data := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -204,6 +232,7 @@ func newModelBackend(t *testing.T, label string, ids ...string) *modelBackend {
 				select {
 				case <-b.barrier:
 				case <-r.Context().Done():
+					b.cancelOnce.Do(func() { close(b.parkCancelled) })
 					return
 				}
 			}
@@ -253,10 +282,10 @@ type modelSwitchFixture struct {
 func newModelSwitchFixture(t *testing.T, remoteURL string) modelSwitchFixture {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	// run() reads os.UserConfigDir (consultants.json, REPL commands); keep the
-	// developer's real config out of the run.
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateUserDirs(t)
+	// An inherited GO_LLM_BASE_URL would replace the fixture's local primary
+	// at startup; set to "" it still counts as an override, so unset it.
+	unsetenvForTest(t, sourceEnvBaseURL)
 	primary := newModelBackend(t, "primary", "agent-model", "agent-model-b", "weak-model")
 	alt := newModelBackend(t, "alt", "alt-model")
 	providers := fmt.Sprintf(`"primary": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"},
@@ -344,7 +373,7 @@ func TestModelSetPublishesTheNewConfiguration(t *testing.T) {
 		sess.lastModel = "primary/agent-model"
 		beforeChats := fx.primary.chats.Load()
 
-		want := "model: swap\n" +
+		want := "role: swap\n" +
 			"chain: alt/alt-model (strict; use case: agent)\n" +
 			"input ceiling: 14336 tokens (chain minimum)\n" +
 			"think: default (model decides)\n" +
@@ -399,6 +428,7 @@ type modelTuple struct {
 	options   provider.ModelOptions
 	toolNames []string
 	requested string
+	kind      selectorKind
 	chain     []string
 	useCase   string
 	recommend bool
@@ -441,6 +471,7 @@ func snapshotModelTuple(sess *replSession) modelTuple {
 		options:   sess.runtime.ModelOptions(),
 		toolNames: names,
 		requested: sess.selection.requested,
+		kind:      sess.selection.requestedKind,
 		chain:     append([]string(nil), sess.selection.chain...),
 		useCase:   sess.selection.useCase,
 		recommend: sess.selection.useRecommend,
@@ -470,6 +501,7 @@ func assertModelTupleUnchanged(t *testing.T, before modelTuple, sess *replSessio
 // tools, selection, orchestrator, pressure capture, session identity -- and a
 // turn that still routes to the original backend.
 func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
+	longID := strings.Repeat("model", 32)
 	for _, tc := range []struct {
 		name    string
 		command string
@@ -482,17 +514,26 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 		{
 			name:    "unknown selector",
 			command: "/model set nope",
-			wantOut: "model unchanged: golem: /model set \"nope\": ambiguous with 2 providers configured (alt, primary); use provider/model\n",
+			wantOut: "model unchanged: \"nope\" is ambiguous with 2 providers configured (alt, primary); use provider/model\n",
 		},
 		{
 			name:    "empty role chain",
 			command: "/model set primary/",
-			wantOut: "model unchanged: golem: /model set \"primary/\": empty model id after provider \"primary\"; use provider/model\n",
+			wantOut: "model unchanged: \"primary/\" has no model id after provider \"primary\"; use provider/model\n",
+		},
+		{
+			name:    "long unlisted model",
+			command: "/model set primary/" + longID,
+			wantOut: "model unchanged: primary doesn't list model \"" + longID[:99] + "…\"\n" +
+				"   Golem keeps the current model.\n   Fix: pick a model name primary lists\n",
 		},
 		{
 			name:    "preflight capability gap",
 			command: "/model set weak",
-			wantOut: "model unchanged: golem: tool-capability preflight failed:\nagent fallback \"primary/weak-model\" is not tool-capable (chat|stream|tool_call); if it supports function calling, add \"capabilities\": [\"chat\",\"generate\",\"stream\",\"tool_call\"] to the model entry for \"primary/weak-model\" in models.json\n",
+			// The chain check's entry, worded for a refused switch (#857).
+			wantOut: "model unchanged: primary/weak-model is not declared with chat, stream and tool_call\n" +
+				"   Golem keeps the current model.\n" +
+				"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for primary/weak-model in ~/models.json, then restart golem (see docs/golem.md, Capability checks)\n",
 		},
 		{
 			name:    "tool validation at publication",
@@ -503,7 +544,7 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 				// above it succeeded.
 				sess.tools = append(slices.Clone(sess.tools), duplicateNameTool{name: sess.tools[0].Spec().Name})
 			},
-			wantOut: "model unchanged: golem: duplicate tool name \"read_file\"\n",
+			wantOut: "model unchanged: the model could not be switched\n",
 			// Inspect rejects any extra before the duplicate check (#387).
 			extra: []string{"-profile", "trusted"},
 		},
@@ -515,11 +556,11 @@ func TestModelSetFailuresPreserveTheCompleteTuple(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			wantOut: "model unchanged: golem: runtime is closed\n",
+			wantOut: "model unchanged: golem's runtime has already shut down\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fx := newModelSwitchFixture(t, "")
+			fx := newModelSwitchFixture(t, "").underHome(t)
 			fx.withSession(t, tc.extra, func(t *testing.T, sess *replSession) {
 				sess.pressure = &pressureCapture{runID: "kept"}
 				sess.lastModel = "primary/agent-model"
@@ -596,6 +637,25 @@ func (c *countingModelSource) goals() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.recorded...)
+}
+
+// checkREPLEndedUnshown asserts runREPL ended on errConsentNotShown with exit
+// status 1 after reading one goal line and the given number of answers, and
+// that the line typed for the question is still the next unread line.
+func checkREPLEndedUnshown(t *testing.T, err error, src *countingModelSource, answers int64, unread string) {
+	t.Helper()
+	if !errors.Is(err, errConsentNotShown) || exitCodeFor(err) != 1 {
+		t.Fatalf("runREPL = %v (exit %d), want errConsentNotShown and exit 1", err, exitCodeFor(err))
+	}
+	if n := src.goalReads.Load(); n != 1 {
+		t.Errorf("ReadGoal calls = %d, want 1: nothing is read after the failure", n)
+	}
+	if n := src.answers.Load(); n != answers {
+		t.Errorf("ReadAnswer calls = %d, want %d", n, answers)
+	}
+	if line, _, _ := src.inner.ReadGoal(context.Background(), ""); line != unread {
+		t.Errorf("next unread line = %q, want %q: no answer is read or discarded", line, unread)
+	}
 }
 
 // newCountingSource wires a scripted scanner behind the counting seam and
@@ -700,6 +760,70 @@ func TestModelSetScriptedRemoteConsentConsumesExactlyOneLine(t *testing.T) {
 	})
 }
 
+// TestModelSetSectionWriteFailureEndsTheREPL is the scripted consent sequence
+// with a REPL writer that refuses every write: the section cannot be shown, so
+// the REPL ends (exit 1) without reading an answer or another goal. Neither
+// "yes" nor "test prompt" runs as a goal, nothing is switched or admitted,
+// and the "yes" typed for the question is still unread.
+func TestModelSetSectionWriteFailureEndsTheREPL(t *testing.T) {
+	fx := newModelSwitchFixture(t, remoteModelURL)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		src := newCountingSource(sess, "/model set cloudrole\nyes\ntest prompt\n")
+		sess.destAdmission.setReplOut(failWriter{})
+		before := snapshotModelTuple(sess).withoutTurnState()
+		altBefore, primaryBefore := fx.alt.chats.Load(), fx.primary.chats.Load()
+		err := runREPL(t.Context(), src, io.Discard, nil, sess)
+		checkREPLEndedUnshown(t, err, src, 0, "yes")
+		if !errors.Is(err, provider.ErrDestinationDenied) || !strings.Contains(err.Error(), "model-server section could not be shown") {
+			t.Errorf("err = %v, want the denial saying the section could not be shown", err)
+		}
+		if len(src.goals()) != 0 {
+			t.Errorf("recorded goals = %q, want none", src.goals())
+		}
+		if fx.primary.chats.Load() != primaryBefore || fx.alt.chats.Load() != altBefore {
+			t.Errorf("chat requests after the failure: primary %d, alt %d; want none", fx.primary.chats.Load()-primaryBefore, fx.alt.chats.Load()-altBefore)
+		}
+		if after := snapshotModelTuple(sess).withoutTurnState(); !reflect.DeepEqual(before, after) {
+			t.Errorf("the refused switch changed the model:\nbefore %+v\nafter  %+v", before, after)
+		}
+		if _, err := sess.destAdmission.gate.Bind(context.Background(), modelSetUseCase, "cloud"); !errors.Is(err, provider.ErrDestinationDenied) {
+			t.Errorf("cloud admitted after the refused switch: Bind = %v", err)
+		}
+	})
+}
+
+// TestModelSetQuestionWriteFailureEndsTheREPL: the section prints, but the
+// question's prompt, which the line source prints, does not. The REPL ends the
+// same way: the answer read returns at once, reading nothing.
+func TestModelSetQuestionWriteFailureEndsTheREPL(t *testing.T) {
+	fx := newModelSwitchFixture(t, remoteModelURL)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		// No REPL writer is bound here, so the section goes to the startup
+		// writer, which works; only the line source's output fails.
+		src := &countingModelSource{inner: newScannerSource(strings.NewReader("/model set cloudrole\nyes\ntest prompt\n"), failWriter{})}
+		sess.destAdmission.setPrompt(lineSourcePromptYN(src))
+		before := snapshotModelTuple(sess).withoutTurnState()
+		altBefore, primaryBefore := fx.alt.chats.Load(), fx.primary.chats.Load()
+		err := runREPL(t.Context(), src, io.Discard, nil, sess)
+		checkREPLEndedUnshown(t, err, src, 1, "yes")
+		if !strings.Contains(err.Error(), "the question could not be shown") {
+			t.Errorf("err = %v, want it to say the question could not be shown", err)
+		}
+		if len(src.goals()) != 0 {
+			t.Errorf("recorded goals = %q, want none", src.goals())
+		}
+		if fx.primary.chats.Load() != primaryBefore || fx.alt.chats.Load() != altBefore {
+			t.Errorf("chat requests after the failure: primary %d, alt %d; want none", fx.primary.chats.Load()-primaryBefore, fx.alt.chats.Load()-altBefore)
+		}
+		if after := snapshotModelTuple(sess).withoutTurnState(); !reflect.DeepEqual(before, after) {
+			t.Errorf("the refused switch changed the model:\nbefore %+v\nafter  %+v", before, after)
+		}
+		if _, err := sess.destAdmission.gate.Bind(context.Background(), modelSetUseCase, "cloud"); !errors.Is(err, provider.ErrDestinationDenied) {
+			t.Errorf("cloud admitted after the refused switch: Bind = %v", err)
+		}
+	})
+}
+
 // TestModelSetParksTheLoopUntilResolutionFinishes holds a resolvable
 // candidate inside its metadata lookup and proves the REPL asks for no second
 // goal until the operation resolves -- and that a Ctrl-C there cancels the
@@ -707,6 +831,10 @@ func TestModelSetScriptedRemoteConsentConsumesExactlyOneLine(t *testing.T) {
 // that follows.
 func TestModelSetParksTheLoopUntilResolutionFinishes(t *testing.T) {
 	fx := newModelSwitchFixture(t, "")
+	// Both providers' 5s timeouts become 60s, far past every wait below, so
+	// only the interrupt can end the parked listing.
+	fx.patchConfig(t, `"timeout": "5s"`, `"timeout": "60s"`)
+	fx.patchConfig(t, `"timeout": "5s"`, `"timeout": "60s"`)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
 		src := newCountingSource(sess, "/model set swap\ntest prompt\n")
 		before := snapshotModelTuple(sess).withoutTurnState()
@@ -721,8 +849,22 @@ func TestModelSetParksTheLoopUntilResolutionFinishes(t *testing.T) {
 			t.Errorf("ReadGoal calls while the resolution is parked = %d, want 1", n)
 		}
 		interrupts <- struct{}{}
-		if err := <-done; err != nil {
-			t.Fatalf("runREPL: %v", err)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runREPL: %v", err)
+			}
+		case <-time.After(30 * time.Second): // backstop: the timeouts are 60s
+			t.Fatal("the REPL did not return after the interrupt; the resolution waited for a timeout")
+		}
+		// The parked listing saw its request canceled before release, with
+		// no timeout near: the interrupt reached the in-flight resolution,
+		// which is what interruptContext's scope (and its watcher join before
+		// the next prompt) exists to do.
+		select {
+		case <-fx.alt.parkCancelled:
+		case <-time.After(10 * time.Second):
+			t.Error("the parked listing's request was never canceled")
 		}
 		fx.alt.release()
 
@@ -731,10 +873,7 @@ func TestModelSetParksTheLoopUntilResolutionFinishes(t *testing.T) {
 		if got := snapshotModelTuple(sess).withoutTurnState(); !reflect.DeepEqual(before, got) {
 			t.Errorf("cancelled switch mutated session state:\nbefore %+v\nafter  %+v", before, got)
 		}
-		// "context canceled", not a transport timeout: the interrupt reached
-		// the in-flight resolution, which is what interruptContext's scope
-		// (and its watcher join before the next prompt) exists to do.
-		if !strings.Contains(out.String(), "model unchanged:") || !strings.Contains(out.String(), "context canceled") {
+		if !strings.Contains(out.String(), "model unchanged: the check was interrupted. Golem keeps the current model.\n") {
 			t.Errorf("cancelled switch did not report an interrupted rollback:\n%s", out.String())
 		}
 		if got := src.goals(); !reflect.DeepEqual(got, []string{"test prompt"}) {
@@ -927,9 +1066,9 @@ func TestModelSetRequiresExactlyOneDispatchEntry(t *testing.T) {
 		wantOut string
 	}{
 		{"missing", func(sess *replSession) { sess.tools = slices.Delete(slices.Clone(sess.tools), 4, 5) },
-			"model unchanged: golem: /model set: dispatch is enabled but 0 dispatch tools are registered; expected exactly one\n"},
+			"model unchanged: the model could not be switched\n"},
 		{"duplicated", func(sess *replSession) { sess.tools = append(slices.Clone(sess.tools), sess.tools[4]) },
-			"model unchanged: golem: /model set: dispatch is enabled but 2 dispatch tools are registered; expected exactly one\n"},
+			"model unchanged: the model could not be switched\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newModelSwitchFixture(t, "")
@@ -973,7 +1112,7 @@ func TestModelSetRetentionNoticeTracksNewGrantAdmitted(t *testing.T) {
 		{
 			name: "denied remote consent grants nothing", script: "no\n",
 			interactive: true, command: "/model set cloudrole", wantAnswers: 1, wantNotice: false,
-			wantContains: "model unchanged: provider: destination cloud/" + remoteModelURL + " not admitted for agent\n",
+			wantContains: "model unchanged: destination cloud/" + remoteModelURL + " not admitted for agent\n",
 		},
 		{
 			name:        "noninteractive uncovered remote fails closed without reading",
@@ -1085,7 +1224,7 @@ func TestModelRecommendationBecomesStrictOnTheFirstSuccessfulSet(t *testing.T) {
 			t.Fatal("a FAILED set left recommendation mode")
 		}
 
-		want := "model: swap\n" +
+		want := "role: swap\n" +
 			"chain: alt/alt-model (strict; use case: agent)\n" +
 			"input ceiling: 14336 tokens (chain minimum)\n" +
 			"think: default (model decides)\n" +
@@ -1099,7 +1238,7 @@ func TestModelRecommendationBecomesStrictOnTheFirstSuccessfulSet(t *testing.T) {
 		// A second strict selection behaves like any other; there is no
 		// selector that returns to recommendation.
 		if got := slash(t, sess, "/model set agentb"); !strings.HasPrefix(got,
-			"model: agentb\nchain: primary/agent-model-b (strict; use case: agent)\n") {
+			"role: agentb\nchain: primary/agent-model-b (strict; use case: agent)\n") {
 			t.Fatalf("second set = %q", got)
 		}
 		if sess.selection.useRecommend {
@@ -1114,7 +1253,7 @@ func TestModelRecommendationBecomesStrictOnTheFirstSuccessfulSet(t *testing.T) {
 func TestModelSetTreatsARoleNamedRecommendAsAnOrdinaryRole(t *testing.T) {
 	fx := newModelSwitchFixture(t, "")
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
-		want := "model: recommend\n" +
+		want := "role: recommend\n" +
 			"chain: primary/agent-model-b (strict; use case: agent)\n" +
 			"input ceiling: 6144 tokens (chain minimum)\n" +
 			"think: default (model decides)\n" +
@@ -1184,7 +1323,7 @@ func TestModelSetWorksWithoutASession(t *testing.T) {
 		if sess.session != nil {
 			t.Fatal("--no-session still built a session")
 		}
-		if got := slash(t, sess, "/model set swap"); !strings.HasPrefix(got, "model: swap\n") {
+		if got := slash(t, sess, "/model set swap"); !strings.HasPrefix(got, "role: swap\n") {
 			t.Fatalf("/model set under --no-session = %q", got)
 		}
 		res, err := runOnce(t.Context(), io.Discard, nil, sess, "who serves", nil)
@@ -1228,7 +1367,7 @@ func TestModelSetRegatesThinkingAgainstTheNewChain(t *testing.T) {
 		fx := newModelSwitchFixture(t, "")
 		fx.withSession(t, []string{"-think", "high"}, func(t *testing.T, sess *replSession) {
 			want := "think: model alt/alt-model does not support thinking; -think ignored\n" +
-				"model: swap\n" +
+				"role: swap\n" +
 				"chain: alt/alt-model (strict; use case: agent)\n" +
 				"input ceiling: 14336 tokens (chain minimum)\n" +
 				"think: default (model decides)\n" +
@@ -1289,19 +1428,21 @@ func TestModelSetRebindsTheOrchestratorAndTraceBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Only the budget metadata matters here, and the full TraceRecord does
-		// not round-trip through encoding/json (provider.AttemptStatus), so
-		// the record is read through a minimal shape.
-		var rec struct {
-			Request struct {
-				Budget agent.Budget `json:"budget"`
-			} `json:"request"`
-		}
+		var rec agenttrace.TraceRecord
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			t.Fatal(err)
 		}
 		if rec.Request.Budget.InputCeiling != 14336 {
 			t.Fatalf("trace budget = %+v, want the republished ceiling 14336", rec.Request.Budget)
+		}
+		attempts := 0
+		for _, st := range rec.Result.Steps {
+			if st.RouteOutcome != nil {
+				attempts += len(st.RouteOutcome.Attempts)
+			}
+		}
+		if attempts == 0 {
+			t.Fatalf("trace records no route attempts across %d steps", len(rec.Result.Steps))
 		}
 	})
 }
@@ -1320,7 +1461,7 @@ func TestModelSetPublicationRechecksCancellation(t *testing.T) {
 		cancel()
 		var out strings.Builder
 		dispatchSlash(ctx, &out, sess, "/model set agent")
-		if got, want := out.String(), "model unchanged: context canceled\n"; got != want {
+		if got, want := out.String(), "model unchanged: interrupted\n"; got != want {
 			t.Fatalf("cancelled publication = %q, want %q", got, want)
 		}
 		assertModelTupleUnchanged(t, before, sess)
@@ -1369,7 +1510,7 @@ func TestModelStatusWithoutARuntime(t *testing.T) {
 		dispatchSlash(t.Context(), &out, &replSession{selection: modelSelection{requested: "coding"}}, line)
 		want := "model: runtime unavailable\n"
 		if line != "/model" {
-			want = "model unchanged: golem: /model set: runtime unavailable\n"
+			want = "model unchanged: the model could not be switched\n"
 		}
 		if out.String() != want {
 			t.Fatalf("%q = %q, want %q", line, out.String(), want)
@@ -1575,18 +1716,14 @@ func TestModelSetExtensionShowsKeySource(t *testing.T) {
 	}
 	var atPrompt string
 	stderr := fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
-		out, ok := sess.destAdmission.out.(*os.File)
-		if !ok {
-			t.Fatalf("admission Out is %T, want the run's stderr file", sess.destAdmission.out)
-		}
-		src := newScannerSource(strings.NewReader("yes\n"), io.Discard)
+		// Bound as run() binds the REPL: the section and the question share
+		// the line source's writer, read here before the answer is.
+		var replOut strings.Builder
+		sess.destAdmission.setReplOut(&replOut)
+		src := newScannerSource(strings.NewReader("yes\n"), &replOut)
 		inner := lineSourcePromptYN(src)
 		sess.destAdmission.setPrompt(func(ctx context.Context, prompt string) (bool, error) {
-			b, err := os.ReadFile(out.Name())
-			if err != nil {
-				t.Fatal(err)
-			}
-			atPrompt = string(b)
+			atPrompt = replOut.String()
 			return inner(ctx, prompt)
 		})
 		got := slash(t, sess, "/model set cloudrole")
@@ -1597,10 +1734,767 @@ func TestModelSetExtensionShowsKeySource(t *testing.T) {
 			t.Errorf("canary leaked into slash output: %q", got)
 		}
 	})
-	if !strings.Contains(atPrompt, "      sends api_key from $CANARY_VAR\n") {
+	// Anchored to the cloud block: the header line, then the value-column
+	// rows down to the key line.
+	if !strings.Contains(atPrompt, "\n  cloud    https://model-switch.invalid/v1  needs your OK\n"+
+		"           used for  chat\n"+
+		"           checks    model list\n"+
+		"           sends api_key from $CANARY_VAR\n") {
 		t.Errorf("extension consent screen missing the key source:\n%s", atPrompt)
 	}
 	if strings.Contains(atPrompt, canary) || strings.Contains(stderr, canary) {
 		t.Errorf("canary leaked into captured output:\n%s", stderr)
+	}
+}
+
+// TestModelSetSectionOnAnswerWriter drives the real REPL through run(): the
+// /model set consent section is drawn on the line source's writer (stdout)
+// before the question is asked there, and none of it reaches stderr. Both
+// orientations run, so neither stream's kind (pipe or file) picks the writer.
+func TestModelSetSectionOnAnswerWriter(t *testing.T) {
+	const question = "Send data to cloud (remote) during this session? [y/N] "
+	const cloudRow = "\n  cloud    https://model-switch.invalid/v1  needs your OK\n"
+	for _, stdoutPipe := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stdout pipe %v", stdoutPipe), func(t *testing.T) {
+			fx := newModelSwitchFixture(t, remoteModelURL)
+			stdin, outFile, errFile := runTestFiles(t)
+			if _, err := stdin.WriteString("/model set cloudrole\nyes\n"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stdin.Seek(0, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+			piped := make(chan string, 1)
+			go func() {
+				b, _ := io.ReadAll(pr)
+				piped <- string(b)
+			}()
+			stdout, stderr := pw, errFile
+			if !stdoutPipe {
+				stdout, stderr = outFile, pw
+			}
+			runErr := run([]string{"-config", fx.configPath, "-root", fx.root,
+				"-no-probe", "-no-cap-probe", "-no-memory", "-no-rag", "-no-project-context",
+				"-no-git-context", "-no-auto-index", "-no-editor", "-no-session"}, stdin, stdout, stderr)
+			_ = pw.Close()
+			outText, errText := <-piped, readRunTestFile(t, errFile)
+			if !stdoutPipe {
+				outText, errText = readRunTestFile(t, outFile), outText
+			}
+			if runErr != nil {
+				t.Fatalf("run = %v\nstdout:\n%s\nstderr:\n%s", runErr, outText, errText)
+			}
+			q := strings.Index(outText, question)
+			if q < 0 {
+				t.Fatalf("question not asked on stdout:\n%s", outText)
+			}
+			s := strings.Index(outText, "\u2500\u2500 model servers")
+			if s < 0 || s > q || !strings.Contains(outText[s:q], cloudRow) {
+				t.Errorf("section not on stdout before the question:\n%s", outText)
+			}
+			var leaks []string
+			for _, leak := range []string{"model-switch.invalid", "needs your OK", "\nRemote\n", question} {
+				if strings.Contains(errText, leak) {
+					leaks = append(leaks, leak)
+				}
+			}
+			if len(leaks) > 0 {
+				t.Errorf("stderr carries %q of the /model set section:\n%s", leaks, errText)
+			}
+		})
+	}
+}
+
+// #856 end to end through /model set and the real registry: a fallback its
+// (reachable) provider does not list leaves the chain's own minimum, and a
+// fallback whose provider cannot be reached keeps the safe default and is
+// named in the status block.
+func TestModelSetCeilingSkipsAMissingFallbackAndNamesAnUnreachableOne(t *testing.T) {
+	fx := newModelSwitchFixture(t, "")
+	raw, err := os.ReadFile(fx.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const caps = `"capabilities": ["chat", "generate", "stream", "tool_call"]`
+	text := strings.Replace(string(raw), `"providers": {`,
+		`"providers": {"down": {"base_url": "http://127.0.0.1:1", "api_format": "openai-compat", "timeout": "5s"},`, 1)
+	text = strings.Replace(text, `"models": {`, `"models": {
+    "gone": {"name": "gone-model", "provider": "alt", "type": "dense", `+caps+`},
+    "offline": {"name": "offline-model", "provider": "down", "type": "dense", `+caps+`},
+    "swapgone": {"name": "alt-model", "provider": "alt", "type": "dense", "context_window": 16384, "think_mode": "none", `+caps+`, "fallbacks": ["gone"]},
+    "swapdown": {"name": "alt-model", "provider": "alt", "type": "dense", "context_window": 16384, "think_mode": "none", `+caps+`, "fallbacks": ["offline"]},`, 1)
+	if err := os.WriteFile(fx.configPath, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for down/offline-model)\n"
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		if got, want := slash(t, sess, "/model set swapgone"), "input ceiling: 14336 tokens (chain minimum)\n"; !strings.Contains(got, want) {
+			t.Errorf("/model set swapgone =\n%s\nwant it to contain %q", got, want)
+		}
+		if got := slash(t, sess, "/model set swapdown"); !strings.Contains(got, want) {
+			t.Errorf("/model set swapdown =\n%s\nwant it to contain %q", got, want)
+		}
+		if got := slash(t, sess, "/model"); !strings.Contains(got, want) {
+			t.Errorf("/model after the switch =\n%s\nwant it to contain %q", got, want)
+		}
+	})
+
+	// The same chain chosen at startup: /model reads the names startup kept.
+	text = strings.Replace(text, `"defaults": {"agent": "agent"`, `"defaults": {"agent": "swapdown"`, 1)
+	if err := os.WriteFile(fx.configPath, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		if got := slash(t, sess, "/model"); !strings.Contains(got, want) {
+			t.Errorf("/model at startup =\n%s\nwant it to contain %q", got, want)
+		}
+	})
+}
+
+// #856: the /model block shows selector text from models.json and the
+// provider's routed model name; none reaches the terminal raw.
+func TestModelStatusRendersNamesInert(t *testing.T) {
+	sess := &replSession{
+		runtime: newModelStatusRuntime(t, agent.Budget{InputCeiling: 8192}, provider.ModelOptions{}),
+		selection: modelSelection{
+			requested:           "role\x1b[2J",
+			chain:               []string{"p/a\x1b]0;x\x07", "p/b"},
+			useCase:             "agent",
+			ceilingSource:       inputCeilingSafeFallback,
+			ceilingFallbackFrom: "p/b\nforged: line",
+		},
+		lastModel: "served\x1b[31m",
+	}
+	got := slash(t, sess, "/model")
+	if strings.ContainsAny(got, "\x1b\x07") || strings.Count(got, "\n") != 5 {
+		t.Fatalf("/model = %q, want five inert lines", got)
+	}
+}
+
+// TestModelStatusRoleLabel pins the kind recorded where a selection is made:
+// the status names a role as a role and a model as a model, never guessing
+// from the text.
+func TestModelStatusRoleLabel(t *testing.T) {
+	// Selector -> kind -> status line, with the real resolver and renderer.
+	cfg := modelSelSoleProviderConfig()
+	cfg.Models["x/y"] = config.ModelConfig{Name: "xy-model", Provider: "vllm"}
+	eff := modelSelEffective(t, cfg)
+	for _, tc := range []struct{ name, input, want string }{
+		{"role", "coder", "role: coder\n"},
+		{"provider/model", "vllm/alt-model", "model: vllm/alt-model\n"},
+		{"bare model, one provider", "alt-model", "model: alt-model\n"},
+		{"role named x/y", "x/y", "role: x/y\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, kind, err := resolveModelSelection(eff, tc.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess := &replSession{
+				runtime:   newModelStatusRuntime(t, agent.Budget{InputCeiling: 100}, provider.ModelOptions{}),
+				selection: modelSelection{requested: tc.input, requestedKind: kind, chain: []string{"vllm/m"}, useCase: "agent"},
+			}
+			var out strings.Builder
+			writeModelStatus(&out, sess)
+			if got := out.String(); !strings.HasPrefix(got, tc.want) {
+				t.Fatalf("status = %q, want prefix %q", got, tc.want)
+			}
+		})
+	}
+
+	// The live paths: startup, /model set, and recommendation mode.
+	t.Run("startup role", func(t *testing.T) {
+		fx := newModelSwitchFixture(t, "")
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			if got := slash(t, sess, "/model"); !strings.HasPrefix(got, "role: agent\n") {
+				t.Fatalf("status = %q", got)
+			}
+		})
+	})
+	t.Run("set role then provider/model", func(t *testing.T) {
+		fx := newModelSwitchFixture(t, "")
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			if got := slash(t, sess, "/model set swap"); !strings.HasPrefix(got, "role: swap\n") {
+				t.Fatalf("set role = %q", got)
+			}
+			if got := slash(t, sess, "/model set alt/alt-model"); !strings.HasPrefix(got, "model: alt/alt-model\n") {
+				t.Fatalf("set model = %q", got)
+			}
+		})
+	})
+	t.Run("recommendation", func(t *testing.T) {
+		fx := newModelSwitchFixture(t, "")
+		fx.dropAgentDefault(t)
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			if got := slash(t, sess, "/model"); !strings.HasPrefix(got, "model: none configured\n") {
+				t.Fatalf("status = %q", got)
+			}
+		})
+	})
+}
+
+// TestRecipeRoleHintKind pins that a recipe's role hint publishes a role kind
+// while it runs and the earlier model kind returns on restoration.
+func TestRecipeRoleHintKind(t *testing.T) {
+	fx := newModelSwitchFixture(t, "")
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		_ = slash(t, sess, "/model set alt/alt-model")
+		if sess.selection.requestedKind != selectorModel {
+			t.Fatalf("kind after set = %v, want selectorModel", sess.selection.requestedKind)
+		}
+		restore, err := applyRecipeModelHint(t.Context(), io.Discard, sess, recipeInvocationHint{command: "/review", hint: recipe.ModelHint{Role: "agentb"}})
+		if err != nil || restore == nil {
+			t.Fatalf("apply = %v restore nil=%v", err, restore == nil)
+		}
+		if sess.selection.requestedKind != selectorRole || sess.selection.requested != "agentb" {
+			t.Fatalf("hinted selection = %q kind %v", sess.selection.requested, sess.selection.requestedKind)
+		}
+		sess.lastModel = "primary/agent-model-b"
+		if err := restore(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if sess.selection.requestedKind != selectorModel || sess.selection.requested != "alt/alt-model" {
+			t.Fatalf("restored selection = %q kind %v", sess.selection.requested, sess.selection.requestedKind)
+		}
+		if sess.lastModel != "primary/agent-model-b" {
+			t.Fatalf("last routed = %q, want the hinted value kept", sess.lastModel)
+		}
+	})
+}
+
+// underHome moves the fixture config into $HOME, which the fixture set to a
+// temp dir, so a repair names it ~/models.json whatever the temp path is.
+func (fx modelSwitchFixture) underHome(t *testing.T) modelSwitchFixture {
+	t.Helper()
+	raw, err := os.ReadFile(fx.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.configPath = filepath.Join(os.Getenv("HOME"), "models.json")
+	if err := os.WriteFile(fx.configPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return fx
+}
+
+// patchConfig replaces old with repl, once, in the fixture config.
+func (fx modelSwitchFixture) patchConfig(t *testing.T, old, repl string) {
+	t.Helper()
+	raw, err := os.ReadFile(fx.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patched := strings.Replace(string(raw), old, repl, 1)
+	if patched == string(raw) {
+		t.Fatalf("config patch %q changed nothing; the fixture drifted", old)
+	}
+	if err := os.WriteFile(fx.configPath, []byte(patched), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// addRoles adds role entries to the fixture config.
+func (fx modelSwitchFixture) addRoles(t *testing.T, roles ...string) {
+	t.Helper()
+	fx.patchConfig(t, `"recommend": {`, strings.Join(roles, ",\n    ")+",\n    "+`"recommend": {`)
+}
+
+// nolistRole names a model the primary backend does not list, with no
+// capabilities declared.
+const nolistRole = `"nolist": {"name": "plain-model", "provider": "primary", "type": "dense", "context_window": 32768}`
+
+// TestModelSetRefusedInconclusive drives a direct provider/model selector
+// through the real route builder to spec 18.5 item 1's layout: the headline
+// on the model unchanged line, then the reason, the consequence and the
+// model-level repair at a 3-space indent, and the retained-grant line last.
+// A direct selector names no role, even though cloudrole names this model.
+func TestModelSetRefusedInconclusive(t *testing.T) {
+	fx := newModelSwitchFixture(t, remoteModelURL).underHome(t)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		key := provider.ModelKey{Provider: "cloud", Model: "remote-model"}
+		sess.selection.models = fakeReg{byKey: map[provider.ModelKey]provider.Capability{key: provider.CapChat | provider.CapStream}}
+		sess.selection.resolver = &fakeToolResolver{states: map[provider.ModelKey]fingerprint.CapProbeState{key: fingerprint.CapProbeInconclusive}}
+		src := &countingModelSource{inner: newScannerSource(strings.NewReader("yes\n"), io.Discard)}
+		sess.destAdmission.setPrompt(lineSourcePromptYN(src))
+		want := "model unchanged: cloud/remote-model is not confirmed to call tools\n" +
+			"   The tool-call check was inconclusive.\n" +
+			"   Golem keeps the current model.\n" +
+			"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for cloud/remote-model in ~/models.json, then restart golem (see docs/golem.md, Capability checks)\n" +
+			destinationGrantRetainedNotice + "\n"
+		if got := slash(t, sess, "/model set cloud/remote-model"); got != want {
+			t.Fatalf("/model set cloud/remote-model =\n%s\nwant\n%s", got, want)
+		}
+		if n := src.answers.Load(); n != 1 {
+			t.Errorf("ReadAnswer calls = %d, want the one consent answer", n)
+		}
+	})
+}
+
+// configlessRepairPath is where golem would load a config from first, as a
+// repair names it.
+func configlessRepairPath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		t.Skipf("no user config dir: %v", err)
+	}
+	p := filepath.Join(dir, "go-llm", "models.json")
+	if rest, ok := strings.CutPrefix(p, os.Getenv("HOME")+string(filepath.Separator)); ok {
+		return "~/" + filepath.ToSlash(rest)
+	}
+	return p
+}
+
+// TestModelSetRefusedNotCheckedRepairs pins the used-up repair: always the
+// model-level declaration in the config golem loaded, plus the -probe-all
+// pointer only for an undeclared model in the configured agent chain. A role
+// with no capability list gets the full list, and a run with no loaded config
+// is told to create the file golem would load first. No role is ever named.
+func TestModelSetRefusedNotCheckedRepairs(t *testing.T) {
+	const (
+		declare = `if you know it calls tools, declare "chat", "stream" and "tool_call" for `
+		restart = `, then restart golem (see docs/golem.md, Capability checks)`
+		pointer = `; or have golem test it: golem models -probe-all, run with the same config and server flags (see docs/golem.md, Capability checks)`
+	)
+	for _, tc := range []struct {
+		name, command, model string
+		configless, inChain  bool
+	}{
+		{name: "agent chain, undeclared", command: "/model set primary/plain-model", model: "primary/plain-model", inChain: true},
+		{name: "outside the agent chain", command: "/model set primary/other-model", model: "primary/other-model"},
+		{name: "existing role with no list", command: "/model set nolist", model: "primary/plain-model", inChain: true},
+		{name: "configless", command: "/model set primary/other-model", model: "primary/other-model", configless: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newModelSwitchFixture(t, "").underHome(t)
+			fx.addRoles(t, nolistRole)
+			fx.patchConfig(t, `"agent": {"name": "agent-model",`, `"agent": {"fallbacks": ["nolist"], "name": "agent-model",`)
+			fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+				spent := fmt.Errorf("provider: resolve: %w", provider.ErrAutomaticProbeBudgetExhausted)
+				plain, other := provider.ModelKey{Provider: "primary", Model: "plain-model"}, provider.ModelKey{Provider: "primary", Model: "other-model"}
+				sess.selection.models = fakeReg{byKey: map[provider.ModelKey]provider.Capability{plain: provider.CapChat | provider.CapStream, other: provider.CapChat | provider.CapStream}}
+				sess.selection.resolver = &fakeToolResolver{errs: map[provider.ModelKey]error{plain: spent, other: spent}}
+				sess.selection.readsSaved = true // as a session with checks on and its store on disk
+				cfgPath := "~/models.json"
+				if tc.configless {
+					sess.configLoaded = false
+					cfgPath = configlessRepairPath(t)
+				}
+				got := slash(t, sess, tc.command)
+				head := "model unchanged: " + tc.model + " was not checked\n" +
+					"   This run's automatic checks are used up.\n" +
+					"   It may still work; golem keeps the current model.\n" +
+					"   Fix: "
+				if !strings.HasPrefix(got, head) {
+					t.Fatalf("%s =\n%s\nwant it to start\n%s", tc.command, got, head)
+				}
+				fix := declare + tc.model + " in " + cfgPath + restart
+				if tc.configless {
+					fix = `if you know it calls tools, create ` + cfgPath + ` declaring "chat", "stream" and "tool_call" for ` + tc.model + restart
+				}
+				if tc.inChain {
+					fix += pointer
+				}
+				if g, w := flat(got[len(head):]), flat(fix); g != w {
+					t.Errorf("fix =\n%s\nwant\n%s", g, w)
+				}
+				if tc.inChain && !strings.Contains(got, "golem models -probe-all") {
+					t.Errorf("the copyable command is split:\n%s", got)
+				}
+				if strings.Contains(got, "nolist") {
+					t.Errorf("the repair names a role:\n%s", got)
+				}
+			})
+		})
+	}
+}
+
+// TestModelSetPrimaryOnlyAndTwoEntry pins the positions: a one-entry chain
+// never says primary or fallback, and a two-entry failure is numbered under
+// the summary.
+func TestModelSetPrimaryOnlyAndTwoEntry(t *testing.T) {
+	fx := newModelSwitchFixture(t, "").underHome(t)
+	fx.addRoles(t, nolistRole,
+		`"weakpair": {"name": "weak-model", "provider": "primary", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream"], "fallbacks": ["nolist"]}`)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		if one := slash(t, sess, "/model set weak"); !strings.HasPrefix(one, "model unchanged: primary/weak-model is not declared") ||
+			strings.Contains(one, "fallback") || strings.Contains(one, "(primary)") {
+			t.Errorf("/model set weak =\n%s", one)
+		}
+		want := "model unchanged: the chain failed its tool-capability check\n" +
+			"   1  primary/weak-model (primary) is not declared with chat, stream and tool_call\n" +
+			"      Golem keeps the current model.\n" +
+			"      Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for primary/weak-model in ~/models.json, then restart golem (see docs/golem.md, Capability checks)\n" +
+			"   2  primary doesn't list fallback model plain-model\n" +
+			"      Golem keeps the current model.\n" +
+			"      Fix: in ~/models.json, set nolist to a model name primary lists, or remove it from the fallback lists\n"
+		if got := slash(t, sess, "/model set weakpair"); got != want {
+			t.Errorf("/model set weakpair =\n%s\nwant\n%s", got, want)
+		}
+	})
+}
+
+// TestModelSetSuccessWithWarnings pins a switch that passed with a missing
+// primary and a deferred fallback: the entry says the chain passed and that
+// /model shows it, never which model will serve, and the deferred fallback is
+// a note. The status block follows.
+func TestModelSetSuccessWithWarnings(t *testing.T) {
+	fx := newModelSwitchFixture(t, "").underHome(t)
+	fx.addRoles(t, `"mixed": {"name": "plain-model", "provider": "primary", "type": "dense", "context_window": 32768, "fallbacks": ["agentb", "weak"]}`)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		// With a resolver, the entry after the first capable one is deferred.
+		resolver := &fakeToolResolver{}
+		sess.selection.resolver = resolver
+		got := slash(t, sess, "/model set mixed")
+		want := "primary doesn't list the primary model plain-model\n" +
+			"   The chain passed its check; /model shows it.\n" +
+			"   Fix: in ~/models.json, set mixed to a model name primary lists\n" +
+			"note: primary/weak-model (fallback 2) will be checked before golem first routes to it\n" +
+			"role: mixed\n"
+		if !strings.HasPrefix(got, want) {
+			t.Errorf("/model set mixed =\n%s\nwant it to start\n%s", got, want)
+		}
+		if strings.Contains(got, "serve") {
+			t.Errorf("the response claims which model will serve:\n%s", got)
+		}
+		if len(resolver.calls) != 0 {
+			t.Errorf("a deferred fallback was checked: %v", resolver.calls)
+		}
+	})
+}
+
+// TestSwitchOutcomesShapes pins the success writer's three shapes: a clean
+// switch prints nothing, a deferred-only one only notes, and a failed
+// fallback with a deferred one the entry, then the note.
+func TestSwitchOutcomesShapes(t *testing.T) {
+	at := func(model string, pos, n int, cause outcomeCause) chainOutcome {
+		key := provider.ModelKey{Provider: "p", Model: model}
+		return chainOutcome{chain: chainAgent, selector: key.String(), key: key, position: pos, chainLen: n, cause: cause}
+	}
+	for _, tc := range []struct {
+		name string
+		outs []chainOutcome
+		want string
+	}{
+		{"clean", []chainOutcome{at("a", 0, 2, outcomePassed), at("b", 1, 2, outcomePassed)}, ""},
+		{"deferred only", []chainOutcome{at("a", 0, 3, outcomePassed), at("b", 1, 3, outcomeDeferred), at("c", 2, 3, outcomeDeferred)},
+			"note: p/b (fallback 1) will be checked before golem first routes to it\n" +
+				"note: p/c (fallback 2) will be checked before golem first routes to it"},
+		{"failed fallback, then deferred", []chainOutcome{at("a", 0, 3, outcomePassed), at("b", 1, 3, outcomeNotDeclared), at("c", 2, 3, outcomeDeferred)},
+			"p/b (fallback 1) is not declared with chat, stream and tool_call\n" +
+				"   The chain passed its check; /model shows it.\n" +
+				"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for\n" +
+				"        p/b in ~/m.json, then restart golem (see docs/golem.md, Capability\n" +
+				"        checks)\n" +
+				"note: p/c (fallback 2) will be checked before golem first routes to it"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := renderSwitchOutcomes(consoleStyle{false, 80}, "", tc.outs, repairFacts{configPath: "~/m.json", loaded: true}, callerSwitchWarned)
+			if got != tc.want {
+				t.Errorf("got\n%q\nwant\n%q", got, tc.want)
+			}
+		})
+	}
+	two := renderSwitchOutcomes(consoleStyle{false, 80}, "", []chainOutcome{at("a", 0, 3, outcomePassed), at("b", 1, 3, outcomeNotDeclared), at("c", 2, 3, outcomeNotDeclared)},
+		repairFacts{configPath: "~/m.json", loaded: true}, callerSwitchWarned)
+	if !strings.HasPrefix(two, "2 chain entries need attention\n   1  p/b (fallback 1) is not declared") {
+		t.Errorf("two problems =\n%s", two)
+	}
+	// The count is chain entries, not entries drawn: a not-listed group holds
+	// the provider's missing fallbacks together.
+	roled := func(o chainOutcome, role string) chainOutcome {
+		o.cause, o.roles = outcomeNotListed, []string{role}
+		return o
+	}
+	three := renderSwitchOutcomes(consoleStyle{false, 80}, "", []chainOutcome{roled(at("m", 0, 4, 0), "main"), roled(at("f", 1, 4, 0), "fb1"),
+		roled(at("g", 2, 4, 0), "fb2"), at("ok", 3, 4, outcomePassed)}, repairFacts{configPath: "~/m.json", loaded: true, rolesFor: func(o chainOutcome) []string { return o.roles }}, callerSwitchWarned)
+	if first, _, _ := strings.Cut(three, "\n"); first != "3 chain entries need attention" {
+		t.Errorf("three missing entries =\n%s", three)
+	}
+	// A bare selector checked on two providers is one chain entry drawn twice.
+	bare := func(prov string, cause outcomeCause) chainOutcome {
+		return chainOutcome{chain: chainAgent, selector: "bare", key: provider.ModelKey{Provider: prov, Model: "bare"}, chainLen: 2, cause: cause}
+	}
+	one := renderSwitchOutcomes(consoleStyle{false, 80}, "", []chainOutcome{bare("p", outcomeNoToolCall), bare("q", outcomeInconclusive), at("ok", 1, 2, outcomePassed)},
+		repairFacts{configPath: "~/m.json", loaded: true}, callerSwitchWarned)
+	if first, _, _ := strings.Cut(one, "\n"); first != "1 chain entry needs attention" {
+		t.Errorf("bare selector on two providers =\n%s", one)
+	}
+}
+
+// TestConsentNotShownBeatsDenial: a /model set whose consent section fails to
+// write wraps a denial and errConsentNotShown. The consent path wins at the
+// REPL line and at main's final line, which names /model set: the denial and
+// the consent sentence, never the write error naming the closed writer. The
+// REPL ends before the typed-ahead answer or goal is read.
+func TestConsentNotShownBeatsDenial(t *testing.T) {
+	fx := newModelSwitchFixture(t, remoteModelURL)
+	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+		closed, err := os.Create(filepath.Join(t.TempDir(), "repl\tout"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = closed.Close()
+		sess.destAdmission.setReplOut(closed)
+		src := newCountingSource(sess, "/model set cloudrole\nyes\nhello\n")
+		var out strings.Builder
+		err = runREPL(t.Context(), src, &out, nil, sess)
+		checkREPLEndedUnshown(t, err, src, 0, "yes")
+		var denied *provider.DestinationDeniedError
+		if !errors.As(err, &denied) || !strings.Contains(err.Error(), "\t") {
+			t.Fatalf("err = %v, want a denial whose text carries the tab", err)
+		}
+		line := "destination cloud/" + remoteModelURL + " not admitted for agent; the question could not be shown, so no answer was accepted"
+		if got, want := out.String(), "model unchanged: "+line+"\n"; got != want {
+			t.Errorf("REPL output =\n%q\nwant\n%q", got, want)
+		}
+		joined := discardIfConsentNotShown(err, closed, func(int) bool { return true }, func(*os.File) error {
+			return errors.New("tcflush:\tinput/output error")
+		})
+		want := "/model set: " + line + "; typed-ahead input could not be discarded and may reach the shell"
+		if got := fatalLine(joined, repairFacts{}, consoleStyle{false, 80}); got != "golem: "+want+"\n" {
+			t.Errorf("main's final line =\n%q\nwant\n%q", got, "golem: "+want+"\n")
+		}
+	})
+}
+
+// hostileRemoteFixture is the remote fixture with the remote provider's key
+// holding U+202E (allowed in a provider key; only Cc, Zl and Zp are refused).
+func hostileRemoteFixture(t *testing.T) modelSwitchFixture {
+	t.Helper()
+	fx := newModelSwitchFixture(t, remoteModelURL)
+	fx.patchConfig(t, `"cloud": {`, `"cl\u202eoud": {`)
+	fx.patchConfig(t, `"provider": "cloud"`, `"provider": "cl\u202eoud"`)
+	return fx
+}
+
+// TestDenialLinesEscaped pins that a denial names its destination, purpose
+// and -allow-destination hint, with a bidi override in a provider key
+// escaped at every human writer, while the machine record keeps the raw bytes.
+func TestDenialLinesEscaped(t *testing.T) {
+	const bidi = "\u202e"
+	denial := func(url string) string {
+		return `destination cl\u202eoud/` + url + ` not admitted for agent; pass -allow-destination "cl\u202eoud/` + url + `" to permit it`
+	}
+	t.Run("destination admission", func(t *testing.T) {
+		adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cl"+bidi+"oud", "https://x.invalid/v1")}}, nil, false, &fakePrompt{})
+		var out strings.Builder
+		src := &countingModelSource{inner: newScannerSource(strings.NewReader("hello\n"), io.Discard)}
+		if err := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); err != nil {
+			t.Fatal(err)
+		}
+		if want := "destination admission: " + denial("https://x.invalid/v1") + "\n"; !strings.Contains(out.String(), want) || strings.Contains(out.String(), bidi) {
+			t.Errorf("output =\n%q\nwant it to contain\n%q", out.String(), want)
+		}
+	})
+	t.Run("model unchanged", func(t *testing.T) {
+		hostileRemoteFixture(t).withSession(t, nil, func(t *testing.T, sess *replSession) {
+			sess.destAdmission.setPrompt(nil)
+			if got, want := slash(t, sess, "/model set cloudrole"), "model unchanged: "+denial(remoteModelURL)+"\n"; got != want {
+				t.Errorf("/model set cloudrole =\n%q\nwant\n%q", got, want)
+			}
+		})
+	})
+	t.Run("recipes", func(t *testing.T) {
+		hostileRemoteFixture(t).withSession(t, nil, func(t *testing.T, sess *replSession) {
+			installModelRecipe(sess, &recipe.ModelHint{Role: "cloudrole"})
+			src := newCountingSource(sess, "/review project\n")
+			sess.destAdmission.setPrompt(nil)
+			var out strings.Builder
+			if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
+				t.Fatal(err)
+			}
+			if want := "recipes: recipe model hint refused: " + denial(remoteModelURL) + "\n"; !strings.Contains(out.String(), want) || strings.Contains(out.String(), bidi) {
+				t.Errorf("output =\n%q\nwant it to contain\n%q", out.String(), want)
+			}
+		})
+	})
+	t.Run("main", func(t *testing.T) {
+		const url = "https://opencode.invalid/zen/go"
+		cfg := cfg857(t, prov857("cl"+bidi+"oud", url), model857("agent", "remote-model", "cl"+bidi+"oud", full857), `"agent":"agent"`)
+		exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", "json")...)
+		if exit != 2 {
+			t.Errorf("exit = %d, want 2", exit)
+		}
+		wantMsg := "provider: destination cl" + bidi + "oud/" + url + ` not admitted for agent; pass -allow-destination "cl\u202eoud/` + url + `" to permit it`
+		if msg := recordMessage857(t, stdout); msg != wantMsg {
+			t.Errorf("decoded message =\n%q\nwant the raw bytes\n%q", msg, wantMsg)
+		}
+		if want := "\ngolem: " + denial(url) + "\n"; !strings.HasSuffix(stderr, want) {
+			t.Errorf("stderr =\n%q\nwant it to end\n%q", stderr, want)
+		}
+	})
+}
+
+// TestHostileNamesInWriters (Review Focus 1): the hostile role and model of
+// Task 6 come out escaped in a /model set response, a recipe refusal and
+// main's fatal line; no raw control, escape or bidi rune survives.
+func TestHostileNamesInWriters(t *testing.T) {
+	key := provider.ModelKey{Provider: "p", Model: "m\x1b[31m"}
+	origin := config.Origin{Source: config.OriginExplicit, Path: "/cfg/models.json"}
+	oe := &preflightOutcomeError{err: errors.New("frozen machine text"), outcomes: []chainOutcome{{
+		chain: chainAgent, selector: key.String(), key: key, chainLen: 1, roles: []string{"evil\nrole\u202e"}, cause: outcomeNotListed,
+	}}}
+	facts := newRepairFacts(nil, origin, true, repairRun{}, nil)
+	sess := &replSession{configOrigin: origin, configLoaded: true}
+	const fix = `Fix: in /cfg/models.json, set "evil\nrole\u202e" to a model name p lists`
+	for _, tc := range []struct{ name, got, want string }{
+		{"main", fatalLine(oe, facts, consoleStyle{false, 200}), `golem: the agent chain failed its tool-capability check p doesn't list model "m\x1b[31m" Golem does not start. ` + fix},
+		{"model set", refusalText(t.Context(), sess, "model unchanged: ", "the chain failed its tool-capability check", callerSwitchRefused, oe),
+			`model unchanged: p doesn't list model "m\x1b[31m" Golem keeps the current model. ` + fix},
+		{"recipe", refusalText(t.Context(), sess, "recipes: ", "the hinted chain failed its tool-capability check", callerRecipeRefused, &recipeHintRefusedError{err: oe}),
+			`recipes: p doesn't list model "m\x1b[31m" The recipe's goal does not run; the current model stays. ` + fix},
+	} {
+		if flat(tc.got) != tc.want {
+			t.Errorf("%s =\n%q\nwant\n%q", tc.name, tc.got, tc.want)
+		}
+		for _, raw := range []string{"\x1b", "\u202e", "evil\nrole"} {
+			if strings.Contains(tc.got, raw) {
+				t.Errorf("%s carries raw %q:\n%q", tc.name, raw, tc.got)
+			}
+		}
+	}
+}
+
+// TestConsentNotShownDenialEscaped pins that a denial inside a consent
+// surface that could not be shown comes out escaped at every writer. A
+// destination refuses a control rune in its provider key, so the REPL's
+// admission path is driven with a bidi override; the other writers take an
+// ESC/OSC sequence.
+func TestConsentNotShownDenialEscaped(t *testing.T) {
+	denied := &provider.DestinationDeniedError{Provider: "cl\x1b]0;pwn\x07oud", Purpose: "agent"}
+	err := fmt.Errorf("%w; the model-server section %w: %w", denied, errConsentNotShown, errors.New("section write failed"))
+	const want = `destination provider cl\x1b]0;pwn\aoud not admitted for agent; the question could not be shown, so no answer was accepted`
+	for _, tc := range []struct{ name, got, want string }{
+		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
+		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s =\n%q\nwant\n%q", tc.name, tc.got, tc.want)
+		}
+	}
+
+	adm, aerr := newDestinationAdmission(destinationAdmissionConfig{
+		Gate: provider.NewDestinationGate(), Interactive: true, PromptYN: (&fakePrompt{answer: true}).ask, Out: failWriter{},
+		Edges: []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cl\u202eoud", "https://x.invalid/v1")}},
+	})
+	if aerr != nil {
+		t.Fatal(aerr)
+	}
+	adm.setReplOut(failWriter{})
+	var out strings.Builder
+	src := &countingModelSource{inner: newScannerSource(strings.NewReader("hello\n"), io.Discard)}
+	if err := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); !errors.Is(err, errConsentNotShown) {
+		t.Fatalf("runREPL = %v, want the consent surface not shown", err)
+	}
+	if got, want := out.String(), `destination admission: destination cl\u202eoud/https://x.invalid/v1 not admitted for agent; the question could not be shown, so no answer was accepted`+"\n"; got != want {
+		t.Errorf("destination admission =\n%q\nwant\n%q", got, want)
+	}
+}
+
+// TestJoinedDenialOneLine pins that a joined denial reads like main's fatal
+// line at every denial writer: one line naming the denial, never its foreign
+// sibling or a literal \n.
+func TestJoinedDenialOneLine(t *testing.T) {
+	err := errors.Join(&provider.DestinationDeniedError{Provider: "cl\u202eoud", Purpose: "agent"}, errors.New("second cause"))
+	const want = `destination provider cl` + `\u202eoud not admitted for agent`
+	for _, tc := range []struct{ name, got, want string }{
+		{"main", fatalLine(err, repairFacts{}, consoleStyle{false, 80}), "golem: " + want + "\n"},
+		{"model set", refusalText(t.Context(), &replSession{}, "model unchanged: ", "summary", callerSwitchRefused, err), "model unchanged: " + want + "\n"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s =\n%q\nwant\n%q", tc.name, tc.got, tc.want)
+		}
+	}
+	// The question's reader is the one seam that hands ensure an error as is.
+	adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cloud", "https://x.invalid/v1")}}, nil, true, &fakePrompt{err: err})
+	var out strings.Builder
+	src := &countingModelSource{inner: newScannerSource(strings.NewReader("hello\n"), io.Discard)}
+	if rerr := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if got, w := out.String(), "destination admission: "+want+"\nThe goal does not run; the REPL continues.\n\n"; got != w {
+		t.Errorf("pre-turn denial =\n%q\nwant\n%q", got, w)
+	}
+}
+
+// TestRefusalTextCancelled: an interrupt must not unescape a denial, and a
+// cancelled check says it was interrupted, never an earlier server's text.
+func TestRefusalTextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	sess := &replSession{}
+	denied := &provider.DestinationDeniedError{Provider: "cl\u202eoud", Purpose: "agent"}
+	got := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, denied)
+	if strings.Contains(got, "\u202e") || !strings.Contains(got, `cl\u202eoud`) {
+		t.Errorf("cancelled denial not escaped: %q", got)
+	}
+	oe := &preflightOutcomeError{err: errors.New(`tool-capability probe failed: "500 Internal Server Error: MARKBODY"`), outcomes: []chainOutcome{
+		{chainLen: 2, cause: outcomeCheckFailed}, {chainLen: 2, position: 1, cause: outcomeNotChecked},
+	}}
+	for _, tc := range []struct {
+		name, got, want string
+	}{
+		{"model set", refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, oe),
+			"model unchanged: the check was interrupted. Golem keeps the current model.\n"},
+		{"recipe", refusalText(ctx, sess, "recipes: ", "summary", callerRecipeRefused, &recipeHintRefusedError{err: oe}),
+			"recipes: the check was interrupted. The recipe's goal does not run; the current model stays.\n"},
+	} {
+		if tc.got != tc.want || strings.Contains(tc.got, "MARKBODY") {
+			t.Errorf("%s: cancelled outcomes = %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	unshown := &preflightOutcomeError{err: fmt.Errorf("the question %w", errConsentNotShown), outcomes: oe.outcomes}
+	if got, want := refusalText(ctx, sess, "model unchanged: ", "summary", callerSwitchRefused, unshown), "model unchanged: the question could not be shown, so no answer was accepted\n"; got != want {
+		t.Errorf("consent not shown = %q, want %q", got, want)
+	}
+}
+
+// TestPreTurnDenialConsequence: an ordinary pre-turn denial prints its line
+// and what it means, and the REPL reads the next goal.
+func TestPreTurnDenialConsequence(t *testing.T) {
+	p := &fakePrompt{answer: false}
+	adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cloud", "https://x.invalid/v1")}}, nil, true, p)
+	src := &countingModelSource{inner: newScannerSource(strings.NewReader("first goal\nsecond goal\n"), io.Discard)}
+	var out strings.Builder
+	if err := runREPL(t.Context(), src, &out, nil, &replSession{destAdmission: adm}); err != nil {
+		t.Fatal(err)
+	}
+	const denied = "destination admission: destination cloud/https://x.invalid/v1 not admitted for agent\n" +
+		"The goal does not run; the REPL continues.\n"
+	if got, want := out.String(), denied+denied+"\n"; got != want {
+		t.Errorf("output =\n%q\nwant\n%q", got, want)
+	}
+	if n := src.goalReads.Load(); n != 3 || p.calls != 2 {
+		t.Errorf("ReadGoal calls = %d, questions = %d; want 3 (two goals, EOF) and 2", n, p.calls)
+	}
+}
+
+// TestModelSetKeepsRepair: /model set's refusal of a selector golem cannot
+// route keeps its provider/model repair, the selector and provider quoted
+// once, and nothing from the error's own text (#917).
+func TestModelSetKeepsRepair(t *testing.T) {
+	sess := newTestSession(t, &captureCaller{answer: "ok"}, t.TempDir())
+	eff, err := providerbootstrap.Materialize(&config.Config{Providers: map[string]config.ProviderConfig{
+		"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+		"q": {BaseURL: "http://127.0.0.1:2", APIFormat: "openai-compat"},
+	}}, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.selection.effective = eff
+	const flood = "no\u0301\u0301\u0301"
+	for _, tc := range []struct{ arg, want string }{
+		{flood, "model unchanged: " + quotedField(flood) + " is ambiguous with 2 providers configured (p, q); use provider/model\n"},
+		{"p/", `model unchanged: "p/" has no model id after provider "p"; use provider/model` + "\n"},
+	} {
+		if got := slash(t, sess, "/model set "+tc.arg); got != tc.want {
+			t.Errorf("/model set %s =\n%q\nwant\n%q", tc.arg, got, tc.want)
+		}
 	}
 }

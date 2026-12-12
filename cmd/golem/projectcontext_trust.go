@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,30 +20,88 @@ import (
 	"github.com/kstruzzieri/go-llm/projectcontext"
 )
 
-type projectContextTrustError struct{ message string }
+// projectContextTrustError is a required project-context digest the
+// documents did not match. message is the machine text (Error(), the bytes
+// -json and the result record carry); the fields build the human form, which
+// names a load failure in golem's words, never its Error() (#917). cause is
+// display-only: the error never unwraps to it.
+type projectContextTrustError struct {
+	message     string
+	expected    string // the required digest, formatted
+	actual      string // the documents' digest, formatted; "" with no documents
+	reason      string // why a present digest is not trusted
+	unavailable bool   // the documents could not be loaded
+	cause       error  // the load failure, when unavailable
+}
 
 func (e *projectContextTrustError) Error() string { return e.message }
 
+// human is the refusal as every human writer prints it.
+func (e *projectContextTrustError) human() string {
+	actual := "no documents"
+	switch {
+	case e.unavailable:
+		actual = "unavailable: " + projectContextCauseText(e.cause)
+	case e.actual != "":
+		actual = e.actual + " (" + e.reason + ")"
+	}
+	return "project context untrusted: expected " + e.expected + "; actual " + actual
+}
+
+func (e *projectContextTrustError) humanFacts() []string { return []string{e.human()} }
+
+// projectContextCauseText is a document load failure in golem's words: the
+// failure view, never the error's text, which names the files' paths.
+func projectContextCauseText(cause error) string {
+	return describeFailure(cause).line("the documents could not be read")
+}
+
+// projectContextDigestFormat is the refusal of a digest that is not a
+// lowercase sha256 hex digest.
+const projectContextDigestFormat = "project context digest must be sha256: followed by 64 lowercase hexadecimal digits"
+
+// projectContextNotInstalledText is a failed publish of refreshed project
+// context: the runtime did not take the new prompt inputs.
+const projectContextNotInstalledText = "project context refresh failed: " + contextNotInstalledText
+
+// projectContextRefreshLine is a turn's failed project-context refresh: the
+// trust refusal's sentence, "interrupted" when the turn was cancelled, and
+// otherwise a failed publication, which keeps its "project context refresh
+// failed" lead with any recognized cause after it; a publication error's own
+// sentinel alone would drop what failed.
+func projectContextRefreshLine(err error) string {
+	if te := (*projectContextTrustError)(nil); errors.As(err, &te) && te != nil {
+		return te.human()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return describeFailure(err).line(projectContextNotInstalledText)
+	}
+	return phaseFailureText(err, projectContextNotInstalledText)
+}
+
 func scriptedProjectContext(f flags) bool { return f.promptSet || f.goalSet || f.planPath != "" }
 
-func preflightProjectContext(ctx context.Context, out io.Writer, root string, f flags) (projectContextState, bool, error) {
+func preflightProjectContext(ctx context.Context, out io.Writer, root string, f flags, spacer *blockSpacer) (projectContextState, bool, error) {
 	if f.noProjectContext {
 		return projectContextState{disabled: true}, false, nil
 	}
 	docs, loadErr := loadProjectContextDocs(ctx, root, os.Getenv)
 	state := newProjectContextState(root, docs, false, nil)
+	state.unavailable = loadErr != nil
 	if f.trustProjectContextSet && scriptedProjectContext(f) {
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
 		state.requiredDigest = &digest
 	}
-	showProjectContext(out, state, loadErr, scriptedProjectContext(f))
+	// state is what run keeps as the live state, so the mark set here is the
+	// one the first observation consults.
+	state.noteShown(showProjectContext(out, state, loadErr, scriptedProjectContext(f), spacer))
 	pending := false
 	if f.trustProjectContextSet {
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
 		pending = loadErr == nil && len(docs) > 0 && digest == state.digest
 		if !pending {
 			err := state.requirementError(digest, loadErr)
-			_, _ = fmt.Fprintln(out, err)
+			_, _ = fmt.Fprintln(out, err.human())
 			if scriptedProjectContext(f) {
 				return state, false, err
 			}
@@ -51,31 +110,46 @@ func preflightProjectContext(ctx context.Context, out io.Writer, root string, f 
 	return state, pending, ctx.Err()
 }
 
-func (s projectContextState) requirementError(expected [32]byte, cause error) error {
+func (s projectContextState) requirementError(expected [32]byte, cause error) *projectContextTrustError {
+	e := &projectContextTrustError{expected: formatProjectContextDigest(expected), unavailable: cause != nil, cause: cause}
 	actual := "no documents"
 	if cause != nil {
 		actual = "unavailable: " + gitContextText(cause.Error())
 	} else if len(s.docs) > 0 {
-		reason := "local approval required"
+		e.reason = "local approval required"
 		if s.digest == expected && s.lastApprovedGrantKey != "" && s.grantKey != s.lastApprovedGrantKey {
-			reason = "source identity changed; " + reason
+			e.reason = "source identity changed; " + e.reason
 		}
-		actual = formatProjectContextDigest(s.digest) + " (" + reason + ")"
+		e.actual = formatProjectContextDigest(s.digest)
+		actual = e.actual + " (" + e.reason + ")"
 	}
-	return &projectContextTrustError{message: fmt.Sprintf("project context untrusted: expected %s; actual %s", formatProjectContextDigest(expected), actual)}
+	e.message = fmt.Sprintf("project context untrusted: expected %s; actual %s", e.expected, actual)
+	return e
 }
 
-func showProjectContext(out io.Writer, state projectContextState, cause error, scripted bool) {
+// showProjectContext writes the manifest (or the load-error line) as one
+// startup block through spacer; a nil spacer (the REPL) writes it unspaced.
+// A discovery that found no documents writes nothing: startup shows it as a
+// -v detail, and an explicit /trust prints it itself (R12-1). It reports
+// whether the untrusted manifest reached a visible writer: a failed write or
+// io.Discard (the silent observation in /trust) never counts as shown (K1).
+// state is a copy, so the caller records the result on the live state.
+func showProjectContext(out io.Writer, state projectContextState, cause error, scripted bool, spacer *blockSpacer) bool {
 	if cause != nil {
-		_, _ = fmt.Fprintln(out, "project context unavailable: "+gitContextText(cause.Error()))
-		return
+		_ = spacer.writeBlock(out, "project context unavailable: "+projectContextCauseText(cause)+"\n")
+		return false
 	}
-	manifest := projectContextManifest(state.docs, state.digest, nil, scripted)
-	_, _ = io.WriteString(out, manifest)
+	if len(state.docs) == 0 {
+		return false
+	}
+	return spacer.writeBlock(out, projectContextManifest(state.docs, state.digest, nil, scripted)) == nil && out != io.Discard
 }
 
 // observeProjectContext revokes authority immediately; publication may still fail
-// and must be retried against the last successfully installed inputs.
+// and must be retried against the last successfully installed inputs. A caller
+// that must stay silent passes io.Discard itself: showProjectContext counts a
+// write to any other writer (a buffer, a wrapper around io.Discard) as shown,
+// which would hide the manifest of a grant key the user never saw (K1).
 func observeProjectContext(ctx context.Context, out io.Writer, sess *replSession) error {
 	s := sess.projectContext
 	if s == nil || s.disabled {
@@ -86,8 +160,17 @@ func observeProjectContext(ctx context.Context, out io.Writer, sess *replSession
 		docs = nil
 	}
 	s.replace(sess.root, docs, sess.grants)
-	if err != nil || !s.trusted(sess.grants) {
-		showProjectContext(out, *s, err, sess.projectContextScripted)
+	s.unavailable = err != nil
+	// K1: the untrusted manifest prints once per review of one grant key. A
+	// load error or trust ends the review, so the next untrusted sight prints.
+	switch {
+	case err != nil:
+		s.shown.set = false
+		showProjectContext(out, *s, err, sess.projectContextScripted, nil)
+	case s.trusted(sess.grants):
+		s.shown.set = false
+	case !s.shown.set || s.shown.grantKey != s.grantKey:
+		s.noteShown(showProjectContext(out, *s, nil, sess.projectContextScripted, nil))
 	}
 	return err
 }
@@ -142,28 +225,31 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 	}
 	cause := observeProjectContext(ctx, io.Discard, sess)
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintln(out, gitContextText(err.Error()))
+		_, _ = fmt.Fprintln(out, describeFailure(err).line("interrupted"))
 		return
 	}
 	// Parse only after rediscovery has revoked any changed local identity.
+	// refusal is the line printed after the manifest when no consent took.
 	var consent bool
-	var consentErr error
+	var refusal string
 	var digest [32]byte
 	switch len(fields) {
 	case 1:
 	case 2:
-		digest, consentErr = parseProjectContextDigest(fields[1])
-		if consentErr == nil {
-			consent = cause == nil && len(s.docs) > 0 && digest == s.digest
-			if !consent {
-				consentErr = s.requirementError(digest, cause)
-			}
+		var err error
+		if digest, err = parseProjectContextDigest(fields[1]); err != nil {
+			refusal = projectContextDigestFormat
+		} else if consent = cause == nil && len(s.docs) > 0 && digest == s.digest; !consent {
+			refusal = s.requirementError(digest, cause).human()
 		}
 	default:
-		consentErr = fmt.Errorf("usage: /trust [sha256:<64 lowercase hex digits>]")
+		refusal = "usage: /trust [sha256:<64 lowercase hex digits>]"
 	}
 	if err := publishProjectContext(sess, sess.gitSnapshot, consent || s.trusted(sess.grants)); err != nil {
-		_, _ = fmt.Fprintln(out, "project context refresh failed: "+gitContextText(err.Error()))
+		_, _ = fmt.Fprintln(out, phaseFailureText(err, projectContextNotInstalledText))
+		// No manifest printed and no approval took: the next turn shows the
+		// manifest again rather than trust an earlier sight of it (K1).
+		s.shown.set = false
 		return
 	}
 	if consent {
@@ -172,19 +258,25 @@ func handleTrust(ctx context.Context, out io.Writer, sess *replSession, fields [
 		}
 		s.approve(sess.grants, digest)
 	}
-	showPublishedProjectContext(out, sess, cause)
-	if consentErr != nil {
-		_, _ = fmt.Fprintln(out, consentErr)
+	if cause == nil && len(s.docs) == 0 {
+		// Asked for explicitly, so the empty result is shown.
+		_, _ = io.WriteString(out, projectContextManifest(nil, s.digest, nil, sess.projectContextScripted))
+	} else {
+		showPublishedProjectContext(out, sess, cause, nil)
+	}
+	if refusal != "" {
+		_, _ = fmt.Fprintln(out, refusal)
 	}
 }
 
 // Read retention from the actual published frame. The keyed headers cannot be
 // reproduced by captured file bytes, and full content comparison avoids treating
 // a document-authored truncation notice as a renderer decision.
-func showPublishedProjectContext(out io.Writer, sess *replSession, cause error) {
+func showPublishedProjectContext(out io.Writer, sess *replSession, cause error, spacer *blockSpacer) {
 	s := sess.projectContext
 	if cause != nil || !s.trusted(sess.grants) {
-		showProjectContext(out, *s, cause, sess.projectContextScripted)
+		// Always prints; a visible manifest still counts as this review's sight.
+		s.noteShown(showProjectContext(out, *s, cause, sess.projectContextScripted, spacer))
 		return
 	}
 	frame := sess.sysInputs.projectContext
@@ -205,8 +297,7 @@ func showPublishedProjectContext(out io.Writer, sess *replSession, cause error) 
 		}
 	}
 	manifest := projectContextManifest(s.docs, s.digest, statuses, sess.projectContextScripted)
-	_, _ = io.WriteString(out, manifest)
-	_, _ = fmt.Fprintln(out, "project context approved: "+formatProjectContextDigest(s.digest))
+	_ = spacer.writeBlock(out, manifest+"project context approved: "+formatProjectContextDigest(s.digest)+"\n")
 }
 
 const (
@@ -229,9 +320,19 @@ type projectContextState struct {
 	digest         [32]byte
 	grantKey       string
 	disabled       bool
+	unavailable    bool // the last discovery failed: "no documents" is never inferred from an error
 	requiredDigest *[32]byte
 	// Diagnostic history only; live authority always comes from approvalGrants.
 	lastApprovedGrantKey string
+	// shown marks that the untrusted manifest for grantKey reached a visible
+	// writer, so later observations of the same review stay quiet (K1). Only
+	// the live state carries it: replace drops it with a changed key, and it is
+	// cleared by approval, a trusted observation, a load error, and a /trust
+	// whose publication failed (handleTrust).
+	shown struct {
+		grantKey string
+		set      bool
+	}
 }
 
 func newProjectContextState(root string, docs []projectcontext.Document, disabled bool, requiredDigest *[32]byte) projectContextState {
@@ -258,9 +359,22 @@ func (s *projectContextState) approve(grants *approvalGrants, digest [32]byte) b
 	}
 	grants.grant(grantScopeProjectContext, s.grantKey)
 	s.lastApprovedGrantKey = s.grantKey
+	// A later revocation (/grants clear, /new, /clear, /resume) needs a fresh
+	// review, even before any observation sees the approval.
+	s.shown.set = false
 	return true
 }
 
+// noteShown records a visible untrusted-manifest write (showProjectContext's
+// result) against the current grant key.
+func (s *projectContextState) noteShown(wrote bool) {
+	if wrote {
+		s.shown.grantKey, s.shown.set = s.grantKey, true
+	}
+}
+
+// replace keeps the state, shown mark included, when the grant key is unchanged;
+// a changed key (a move, an edit, or no documents) starts with no mark.
 func (s *projectContextState) replace(root string, docs []projectcontext.Document, grants *approvalGrants) bool {
 	next := newProjectContextState(root, docs, s.disabled, s.requiredDigest)
 	if next.grantKey == s.grantKey {
@@ -276,12 +390,12 @@ func parseProjectContextDigest(value string) ([32]byte, error) {
 	const prefix = "sha256:"
 	var digest [32]byte
 	if len(value) != len(prefix)+hex.EncodedLen(len(digest)) || !strings.HasPrefix(value, prefix) {
-		return digest, fmt.Errorf("project context digest must be sha256: followed by 64 lowercase hexadecimal digits")
+		return digest, errors.New(projectContextDigestFormat)
 	}
 	encoded := value[len(prefix):]
 	for _, c := range encoded {
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return digest, fmt.Errorf("project context digest must be sha256: followed by 64 lowercase hexadecimal digits")
+			return digest, errors.New(projectContextDigestFormat)
 		}
 	}
 	_, _ = hex.Decode(digest[:], []byte(encoded))

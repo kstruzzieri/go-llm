@@ -63,7 +63,9 @@ that route is visible. When a rejected lock leads to a repaired
 resubmission, the second preview appends a line-level delta against the previous
 one. A denial, EOF, or interruption before any approved submission leaves
 AgentFlow proof state unchanged; a denial also saves the compiled plan to a temp
-file named in the error so the authoring work can be inspected or adapted.
+file named in the error so the authoring work can be inspected or adapted (a
+path too long to print whole is named by its pattern,
+`golem-denied-plan-*.json` in the temporary directory).
 Approval initializes AgentFlow, locks `.agent/plan.lock.json`, and asks
 AgentFlow to materialize the exact validated candidate through
 `workflow-contract --from-json`. Golem never writes
@@ -179,10 +181,13 @@ golem -root <workspace> -agentflow-status
 golem -root <workspace> -agentflow-status -json
 ```
 
-Human status shows the authoritative `next-action` state and reason, current
-step/gate, attempt owner and lease, typed gate statuses, diagnostics, and the
-serial resume disposition. Any suggested command is labeled display-only and
-is never executed. Human status also lists each current recorded blocker, a
+If planning used `-agentflow-src` or `-agentflow-env`, pass those options again so status uses the same AgentFlow runner.
+
+For a state Golem can resume or report (exit `0` or `2`), human status shows
+the authoritative `next-action` state and reason, current step/gate, attempt
+owner and lease, typed gate statuses, diagnostics, and the serial resume
+disposition. Any suggested command is labeled display-only and is never
+executed. Human status also lists each current recorded blocker, a
 `blocked` or `failed` attempt close that no later attempt of the same step has
 superseded, as `recorded blocker: <step>/<attempt> <event> at <time> (owner
 <owner>): <reason>`. These lines are escaped like every other status line, the
@@ -205,10 +210,30 @@ for `passed`, `warning`, `failed`, `not_run`, `skipped`, and `not_applicable`
 checks. A missing or malformed summary is an unsafe exit `3`. A merely present
 proof file is never reported as verified. JSON output remains byte-exact but
 uses the same proof-consistency exit decision. If `--version` or `next-action`
-cannot be read, human mode reports the sanitized failure, JSON mode emits no
-bytes, and status exits `3`. In JSON mode a rejected version, like an unset
-`-agentflow-env` name, is also printed as one `golem:` line on stderr; any other
-launch failure stays silent.
+cannot be read, human mode prints `agentflow status unavailable:` and the
+problem in Golem's words, such as `agentflow reported a version golem cannot
+read` or `agentflow --version exited 1`, never AgentFlow's own output; JSON
+mode emits no bytes, and status exits `3`. In JSON mode a rejected version,
+like an unset `-agentflow-env` name, is also printed as one `golem:` line on
+stderr; any other launch failure stays silent.
+
+A state that fails closed (exit `3`) prints only what Golem itself can vouch
+for, since AgentFlow's text in such a state is not trusted:
+
+```text
+state: state_invalid
+blocking: true
+projection: steps=1 attempts=1 gates=1 diagnostics=3 recorded_blockers=1 (see golem -agentflow-status -json)
+resume: blocked by invalid Agentflow state
+```
+
+The state is AgentFlow's name for it when Golem knows the state, otherwise
+`an unrecognized state`. The `resume:` line is Golem's sentence for the state,
+or `resume: blocked:` and Golem's words for the check that refused (above).
+For `file_receipts_missing` it is followed by the number of unrecorded files
+and both ways past (see [Failed step runs](#failed-step-runs)). AgentFlow's
+reason, step, gate, attempt, lease, diagnostics, recorded blockers and
+suggested command are in `-json`.
 
 Status exit codes are stable for scripts:
 
@@ -258,7 +283,8 @@ and checks all of these bindings:
 - for `attempt_timed_out` and `step_amendment_needed`, the step has no review
   amendment that never completed. Resume replaces an attempt with the step's
   own goal, which would drop the review findings, so it refuses
-  (`step <id> has an unfinished review amendment; ...`);
+  (`the step (resumability.step.id in golem -agentflow-status -json) has an
+  unfinished review amendment; ...`);
 - the root retains no timed-out command receipt that no later attempt can
   supersede (see [Timed-out gates](#timed-out-gates)).
 
@@ -309,8 +335,8 @@ directly into the existing serial step/tail driver. Before that tail calls
 of the task driver order in
 [Workflow routing in task mode](#workflow-routing-in-task-mode)). If AgentFlow
 still reports step or attempt work at that check, resume exits 1 without
-running `finish-run` or building a proof, names the state and step, and sends
-you to `-agentflow-status`, which reports whether `-agentflow-resume` can
+running `finish-run` or building a proof, names the state (not the step, whose
+id is AgentFlow's text), and sends you to `-agentflow-status`, which reports whether `-agentflow-resume` can
 recover. With Golem as the only writer this cannot happen; it catches an
 attempt another writer opened while resume ran. A failed check call also stops
 resume with exit 1 before `finish-run`.
@@ -425,21 +451,22 @@ AgentFlow's ledger with a fixed reason, and exits 1:
 
 The run causes are checked top to bottom, so a run the journal cancelled is
 reported as the unreceipted edit, not as a cancellation. The reasons are fixed
-strings. The detail (the provider error, the gate label, its exit status)
-stays in the printed error, not in the ledger: a gate label can be a full argv,
-and a nonzero exit from the `run` CLI does not prove the gate ran. The display
-escapes quotes, backslashes and control characters Go-style (`"` as `\"`):
+strings. The detail (the provider error, the gate label, its exit status) is
+not in the ledger: a gate label can be a full argv, and a nonzero exit from the
+`run` CLI does not prove the gate ran. The printed line names the cause in
+Golem's words, then whether the attempt was recorded as blocked. It names
+neither the step nor the attempt; `golem -agentflow-status -json` shows them:
 
 ```text
-agentflow task failed: step P1 attempt A1: agent run stopped: tool_error_cap_reached; attempt recorded as blocked
-agentflow task failed: step P1 attempt A1: gate \"unit-tests\" failed: agentflow run: exit 1; attempt recorded as blocked
+agentflow task failed: the agent run stopped: tool_error_cap_reached; the attempt was recorded as blocked
+agentflow task failed: agentflow run exited 1; the attempt was recorded as blocked
 ```
 
 `<reason>` is `step_cap_reached`, `tool_error_cap_reached`,
 `repeat_limit_reached` or `budget_reached`, the same tokens as the REPL footer
-and the `-p` result's `stopReason`. On `-agentflow-resume` the same error
-follows `agentflow resume failed:`. For a parallel worker it appears inside the
-cohort failure, after `run parallel cohort:` and `worker <id>:`.
+and the `-p` result's `stopReason`. On `-agentflow-resume` the same words
+follow `agentflow resume failed:`. A parallel worker's failure prints the same
+line, without the worker's id.
 
 Until a new attempt of that step opens, human `-agentflow-status` shows the
 block as a recorded blocker carrying the fixed reason, for example
@@ -462,8 +489,8 @@ time before Golem exits.
 When the attempt is already closed, for example because an operator ran
 `agentflow fail-step` while Golem was running, AgentFlow 1.1 refuses the block
 (exit 2) and appends nothing, so the ledger stays readable
-(kstruzzieri/agentflow#61). The error then ends
-`...; record blocked attempt: <agentflow error>`.
+(kstruzzieri/agentflow#61). The line then ends
+`...; golem could not confirm the attempt was recorded as blocked; agentflow block-step exited 2`.
 
 A high-risk gate command under `risk_policy: block` (`command_policy.risk_policy`
 in `.agent/execution.contract.json`) is refused the same way on every attempt,
@@ -496,13 +523,18 @@ model writes it again as empty. If that read fails, the model does not run and
 resume blocks the attempt as it blocks a failed run.
 
 A model can still leave a file untouched. Resume then fails before any gate
-(exit `1`), leaves the new attempt open, and names the step, the attempt, the
-unrecorded files and both ways out. `-agentflow-status` reports
-`file_receipts_missing` (exit `3`).
+(exit `1`), leaves the new attempt open, and says how many files are
+unrecorded and both ways out. The step, the attempt and the files are in
+`golem -agentflow-status -json`, which reports `file_receipts_missing`
+(exit `3`).
 
-To keep the files as they are, run the `record-file-change` command status shows
-for each one, then resume. Resume runs the attempt's gates and finishes it
-without running the model.
+To keep the files as they are, run the `record-file-change` that
+`golem -agentflow-status -json` advises for each one, then resume. Run your
+AgentFlow executable once with the entries in its `args` field, from this
+workspace; its `command` field shows the same invocation rendered as an
+`agentflow ...` line, so do not add `args` to it. Golem's line names only the
+fields AgentFlow set. Resume runs the attempt's gates and finishes it without
+running the model.
 
 To discard them, do not just restore the files. A resume would then settle the
 open attempt on its gates without running the model. Block the open attempt
@@ -512,12 +544,15 @@ first, then restore, then resume:
 agentflow block-step <step> --root <workspace> --attempt <open attempt> --reason "<text>" --agent golem
 ```
 
+The step and the open attempt are `resumability.step.id` and
+`resumability.attempt.id` in `golem -agentflow-status -json`.
+
 An attempt can still stay open: when recording the block itself fails, when
 the process dies mid-attempt,
 when resume's safety check before the gates refuses (as it does for inherited
 edits without new receipts), or when `FinishStep` fails. A failed block
-reports both errors
-(`...; record blocked attempt: <agentflow error>`). `-agentflow-status` reports
+reads `...; golem could not confirm the attempt was recorded as blocked`, since
+AgentFlow may still have recorded it. `-agentflow-status` reports
 AgentFlow's authoritative state, and resume may settle an eligible open attempt
 on its gates without running the model again, unless one of its command gates
 already failed: resume then blocks it with
@@ -545,7 +580,7 @@ worktree's ledger: the cohort fails, the worktree is preserved and its path
 printed, and the canonical ledger is untouched.
 
 Planning mode names a stop reason too:
-`golem: the planner did not submit a plan: agent run stopped: step_cap_reached`.
+`golem: the planner did not submit a plan; the agent run stopped: step_cap_reached`.
 
 #### Timed-out gates
 
@@ -571,13 +606,12 @@ can hold one, and so can a receipt whose attempt the step-run ledger does not
 record under the receipt's step, or records inconsistently (under two steps,
 or closed twice, which ledgers written before kstruzzieri/agentflow#61 can
 hold). That root's ledger can no longer reach a
-verified proof. Golem reports the first such receipt by its `id` when that is
-an AgentFlow-style id (ASCII letters, digits, `.`, `_`, `-`; 1 to 128
-characters, such as `CR3` or the aggregated `WTw2-CR3`), otherwise by its
-ledger line (`.agent/command-receipts.jsonl:<n>`):
+verified proof. Golem reports the first such receipt by its line in
+`.agent/command-receipts.jsonl`; the receipt's id and the workspace's path are
+not printed:
 
 ```text
-retained timeout receipt <id> in <root> cannot be superseded by a later attempt, so this root's ledger cannot pass AgentFlow run verification; preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run; do not delete individual receipts
+the retained timeout receipt at .agent/command-receipts.jsonl line <n> in this workspace cannot be superseded by a later attempt, so this workspace's ledger cannot pass AgentFlow run verification; preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run; do not delete individual receipts
 ```
 
 - `-agentflow-status` turns any state it would otherwise offer for resume
@@ -591,8 +625,8 @@ retained timeout receipt <id> in <root> cannot be superseded by a later attempt,
   the owner and lease checks), which keep their messages.
 - A same-plan `-review-manifest` round, which skips the history check in
   [Re-running a plan](#re-running-a-plan), prints
-  `golem: refusing a -review-manifest round: <report>` and exits `1` before any
-  AgentFlow call.
+  `golem: <report>; the -review-manifest round was refused` and exits `1`
+  before any AgentFlow call.
 
 If the command-receipt ledger, or (when a receipt timed out) the step-run
 ledger, cannot be read, each of these reports the read error instead: status
@@ -622,12 +656,20 @@ in a completed step's scope that no receipt covers the same way. Status exits
 `3` and resume refuses before any change:
 
 ```text
-resume: blocked: an operator must decide whether to amend step P1: AgentFlow does not allow it unattended; to replace the attempt, run its advised amend-step, record the edit in the new attempt, then resume
+resume: blocked: an operator must decide whether to amend the step (resumability.step.id in golem -agentflow-status -json): AgentFlow does not allow it unattended; to replace the attempt, run the amend-step AgentFlow advises with your AgentFlow executable from this workspace (fields command and args in golem -agentflow-status -json), record the edit in the new attempt, then resume
 ```
 
-To keep the edit, run the `amend-step` command status shows as advisory, then
-the `record-file-change` command it shows next. `amend-step` names `--agent
-golem`, which resume needs as the attempt's owner. `-agentflow-resume` then runs
+Golem points to these fields only when `args` holds an `amend-step`, and
+names only the fields AgentFlow set: `field args` when `command` is empty.
+Otherwise the line says to run `agentflow amend-step` on the step from this
+workspace. Likewise, the missing-receipts advice names
+`resumability.step.id` and `resumability.attempt.id` only when the state holds
+them.
+
+To keep the edit, run the `amend-step` that `golem -agentflow-status -json`
+advises, then the `record-file-change` it advises next, each as above: your
+AgentFlow executable once with the entries in `args`. `amend-step` names
+`--agent golem`, which resume needs as the attempt's owner. `-agentflow-resume` then runs
 the attempt's missing gates and finishes it without running the model. To drop
 the edit, restore the file first, then do the same: AgentFlow's latest receipt
 still holds the dropped content, so it counts the restored file as an edit too.
@@ -672,8 +714,9 @@ What Golem does with 0.x state:
   AgentFlow call.
 - `-agentflow-status` stays read-only and exits 3. AgentFlow 1.x reports a
   workspace whose plan lock is 0.x as `state_invalid`, and its `next-action`
-  diagnostic names the incompatible version (for example `plan-lock
-  schema_version 0.3.0 is incompatible with supported 1.0.0`). When the
+  diagnostic, which `-agentflow-status -json` shows, names the incompatible
+  version (for example `plan-lock schema_version 0.3.0 is incompatible with
+  supported 1.0.0`). When the
   execution contract is 0.x, `agentflow doctor` adds AgentFlow's own upgrade
   remedy: run `build-proof` with the older AgentFlow and keep the bundle. Follow
   the steps above; they move `.agent/` aside, which AgentFlow's remedy to
@@ -707,9 +750,10 @@ For an external plan, the task driver order is:
 5. Golem picks each step with `next-step --explain`. When AgentFlow reports
    `open_attempts` or `dependencies_unmet` (step work remains, but no step is
    eligible), the run stops before any review manifest is recorded and before
-   `finish-run`. The error quotes AgentFlow's diagnostics, for example
-   `reason_code "open_attempts" (step P1 has open attempt A1 (owner golem))`,
-   and sends you to `-agentflow-status`. A same-plan `-review-manifest` round
+   `finish-run`. The line names the reason in Golem's words and counts
+   AgentFlow's diagnostics, for example `agentflow reports open attempts and no
+   eligible step; agentflow diagnostics: 1`, and sends you to
+   `-agentflow-status`. A same-plan `-review-manifest` round
    over a run that died with an attempt open stops here. A reason code this
    Golem does not know (from a newer AgentFlow) or an invalid AgentFlow state
    also stops the run. After `steps_complete` and any review amendments, ask
@@ -720,7 +764,7 @@ For an external plan, the task driver order is:
    step needs `amend-step`, and another writer can open an attempt after the
    loop, so any other state or a failed `next-action` call also stops before
    `finish-run`. A remaining-work
-   error names the state and step and sends you to `-agentflow-status` for
+   error names the state and sends you to `-agentflow-status` for
    recovery checks, including independent verification of an existing proof.
    Status does not check resume's supplied-plan and handoff bindings, which
    require those inputs.
@@ -902,8 +946,9 @@ eligible; either flag anywhere in the tracked canonical tree disables the
 optional cohort so gates cannot verify different bytes in a fresh worktree.
 Sparse checkouts carry those flags pervasively, so parallel mode always runs
 serially there. A dirty or non-toplevel canonical root is not a fallback case:
-task mode refuses to start and names the offending path, because promotion
-must never race uncommitted work.
+task mode refuses to start, because promotion must never race uncommitted
+work. It prints `agentflow task failed: the task did not finish` without the
+offending path, a name the repository chose; `git status` shows it.
 Each worker runs fresh in its own detached worktree after an opaque
 copy of canonical `.agent/` state. Golem validates worker diffs, promotes only
 those source bytes, and lets AgentFlow perform dry-run then real ledger
@@ -911,8 +956,19 @@ aggregation; AgentFlow does not merge source files. Dependent work then
 continues serially in the canonical root, which calls `finish-run` exactly
 once.
 
+A worker change that is, or is referenced by, an agent instruction or
+harness file (see [Harness files always prompt](../golem.md#harness-files-always-prompt)) refuses the
+whole promotion before any byte is applied: `agentflow task failed: golem
+refused to promote the parallel workers' changes: a changed file is, or is
+referenced by, an agent instruction or harness file, or could not be verified;
+the worker worktrees were preserved`. It names no path, since the covered
+file and its reference are names the repository chose.
+
 Deterministic promotion, dry-run, or collision failures roll back canonical
-promotion; collision errors name each reported collision kind. During
+promotion. A collision the real aggregation finds prints `agentflow task
+failed: the worker ledgers collided`; one the dry run finds prints `agentflow
+task failed: the dry run of ledger aggregation failed`, as does any other
+dry-run failure. Neither shows AgentFlow's collision kinds. During
 integration Golem holds an exclusive OS-level file lock under the Git dir —
 the kernel releases it if the process dies, so a crash cannot leave the
 workspace permanently locked, and the lock file itself persists between runs
@@ -934,6 +990,7 @@ Still deferred:
 
 Golem reads `next-action`'s state to choose a resume disposition and, before
 `finish-run`, to confirm no step work remains. Its suggested command is
-advisory only: on a failed run Golem prints the state, reason, and command for
-recovery context and never executes the command. Proof state stays entirely
+advisory only: on a failed run Golem prints the state, says that a suggested
+command is in `golem -agentflow-status -json`, names the fields that hold it
+(`command`, `args` or both, whichever AgentFlow set), counts AgentFlow's diagnostics, and never executes the command. Proof state stays entirely
 adapter-driven, through the same typed calls the driver made on the way in.

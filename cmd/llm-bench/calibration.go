@@ -241,6 +241,8 @@ type calibrateCaptureOptions struct {
 	// pre-registration file (#452); required for injection captures and
 	// recorded on the v3 manifest.
 	RegistrationDigest string
+	// RecallEndpoint is the endpoint pinned by the recall registration.
+	RecallEndpoint string
 	// InjectionTemperatures is the registered temperature per target Display
 	// selector (#452); required for injection captures. It is stamped on each
 	// artifact's provenance and, being common to the capture, on the manifest.
@@ -345,8 +347,8 @@ type captureServerProbe struct {
 // captureDecoding pins the registered decoding controls. SeedSupported is
 // false today on both transports (see CaptureProvenance.Seed).
 type captureDecoding struct {
-	Temperature   float64 `json:"temperature"`
-	SeedSupported bool    `json:"seed_supported"`
+	Temperature   *float64 `json:"temperature"`
+	SeedSupported bool     `json:"seed_supported"`
 }
 
 // captureManifestRow is one written artifact's manifest entry. UsagePresent
@@ -546,8 +548,11 @@ func validateV2CaptureProvenance(arts []Artifact, m captureManifest, expectedArt
 	if m.CounterbalanceScheme != captureCounterbalanceScheme {
 		return fmt.Errorf("capture-manifest v2 counterbalance_scheme mismatch")
 	}
-	if m.Decoding.Temperature != assemblyCaptureTemperature {
-		return fmt.Errorf("capture-manifest v2 temperature %v does not match the registered %v", m.Decoding.Temperature, assemblyCaptureTemperature)
+	if m.Decoding.Temperature == nil {
+		return errors.New("capture-manifest v2 decoding.temperature is required")
+	}
+	if *m.Decoding.Temperature != assemblyCaptureTemperature {
+		return fmt.Errorf("capture-manifest v2 temperature %v does not match the registered %v", *m.Decoding.Temperature, assemblyCaptureTemperature)
 	}
 	if m.Decoding.SeedSupported {
 		return fmt.Errorf("capture-manifest v2 seed support is not registered")
@@ -715,7 +720,7 @@ func validateV2CaptureProvenance(arts []Artifact, m captureManifest, expectedArt
 		if capture.ModelDigest != control.digest {
 			return fmt.Errorf("capture-manifest v2 artifact binding: artifact hash %q model_digest mismatch", hash)
 		}
-		if capture.Temperature == nil || *capture.Temperature != m.Decoding.Temperature {
+		if capture.Temperature == nil || *capture.Temperature != *m.Decoding.Temperature {
 			return fmt.Errorf("capture-manifest v2 artifact binding: artifact hash %q temperature mismatch", hash)
 		}
 		if capture.Seed != nil {
@@ -905,6 +910,9 @@ func decodeCaptureManifestV3(path string, raw []byte) (captureManifest, error) {
 	}
 	if m.SchemaVersion != captureManifestSchemaVersionV3 {
 		return captureManifest{}, fmt.Errorf("capture-manifest: %q schema_version %q (want %q)", path, m.SchemaVersion, captureManifestSchemaVersionV3)
+	}
+	if m.Decoding.Temperature == nil {
+		return captureManifest{}, fmt.Errorf("capture-manifest: %q: decoding.temperature is required", path)
 	}
 	if err := validateCaptureLedgerV3(m); err != nil {
 		return captureManifest{}, fmt.Errorf("capture-manifest: %q: %w", path, err)
@@ -1100,30 +1108,40 @@ func runCalibrateCapture(ctx context.Context, opts calibrateCaptureOptions) erro
 		seenTargets[key] = struct{}{}
 	}
 	assemblyCapture := anyPrefilledAssemblyTrace(opts.Traces)
-	injectionCapture := anyInjectionTrace(opts.Traces)
-	if injectionCapture {
+	if anyRecallTrace(opts.Traces) && !allRecallTraces(opts.Traces) {
+		return errors.New("calibrate-capture: recall traces cannot share one capture with non-recall (injection, assembly or plain) traces")
+	}
+	frozenWireCapture := anyFrozenWireTrace(opts.Traces)
+	if frozenWireCapture {
 		if assemblyCapture {
 			return errors.New("calibrate-capture: injection and assembly traces cannot share one capture")
 		}
 		if !strings.HasPrefix(opts.RegistrationDigest, "sha256:") {
-			return errors.New("calibrate-capture: an injection capture requires a registration digest (-registration)")
+			return fmt.Errorf("calibrate-capture: %s capture requires a registration digest (-registration)", frozenNoun(opts.Traces, "an injection", "a recall"))
 		}
 	}
 	captureTemp := assemblyCaptureTemperature
-	if injectionCapture {
+	if frozenWireCapture {
 		for i, target := range opts.Targets {
 			temp, ok := opts.InjectionTemperatures[target.Display]
 			if !ok {
 				return fmt.Errorf("calibrate-capture: model %q has no registered temperature", target.Display)
 			}
 			if i > 0 && temp != captureTemp {
-				return errors.New("calibrate-capture: injection capture mixes registered temperatures; run one capture per temperature")
+				return fmt.Errorf("calibrate-capture: %s capture mixes registered temperatures; run one capture per temperature", frozenNoun(opts.Traces, "injection", "recall"))
 			}
 			captureTemp = temp
 		}
 	}
+	if anyRecallTrace(opts.Traces) {
+		var err error
+		ctx, err = bindRecallDestination(ctx, opts.RecallEndpoint, opts.OpenAICompatBaseURL, opts.Targets)
+		if err != nil {
+			return fmt.Errorf("calibrate-capture: %w", err)
+		}
+	}
 	var endpoint, transport string
-	if assemblyCapture || injectionCapture {
+	if assemblyCapture || frozenWireCapture {
 		var err error
 		endpoint, transport, err = captureEndpointTransport(opts.Targets, opts.OllamaURL, opts.OpenAICompatBaseURL)
 		if err != nil {
@@ -1204,13 +1222,13 @@ func runCalibrateCapture(ctx context.Context, opts calibrateCaptureOptions) erro
 	// timeout is context.DeadlineExceeded and stays a real failure.
 	var interrupted error
 	isCtxErr := func(err error) bool {
-		return injectionCapture && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+		return frozenWireCapture && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 	}
 	cutOff := func(err error) bool { // only consulted once interrupted is set
-		return injectionCapture && errors.Is(err, context.Canceled)
+		return frozenWireCapture && errors.Is(err, context.Canceled)
 	}
 	results, err := opts.Runner.RunAll(ctx, opts.Targets, ordered)
-	if err == nil && injectionCapture && ctx.Err() != nil {
+	if err == nil && frozenWireCapture && ctx.Err() != nil {
 		err = ctx.Err()
 	}
 	if err != nil {
@@ -1261,7 +1279,7 @@ func runCalibrateCapture(ctx context.Context, opts calibrateCaptureOptions) erro
 			continue
 		}
 		retryResults, err := opts.Runner.RunAll(ctx, []ModelTarget{target}, retryTraces)
-		if err == nil && injectionCapture && ctx.Err() != nil {
+		if err == nil && frozenWireCapture && ctx.Err() != nil {
 			err = ctx.Err()
 		}
 		if err != nil {
@@ -1326,7 +1344,7 @@ func runCalibrateCapture(ctx context.Context, opts calibrateCaptureOptions) erro
 				row.PairID = c.trace.AssemblyEval.PairID
 			}
 		}
-		if injectionCapture {
+		if frozenWireCapture {
 			row.AttemptErrors = c.errs
 		}
 		switch {
@@ -1397,7 +1415,7 @@ func runCalibrateCapture(ctx context.Context, opts calibrateCaptureOptions) erro
 	// fails loudly. Non-assembly captures stay manifest-free.
 	var manifestPath string
 	var manifestRaw []byte
-	if assemblyCapture || injectionCapture {
+	if assemblyCapture || frozenWireCapture {
 		targets := make([]captureManifestTarget, 0, len(opts.Targets))
 		for _, target := range opts.Targets {
 			targets = append(targets, captureManifestTarget{
@@ -1412,7 +1430,7 @@ func runCalibrateCapture(ctx context.Context, opts calibrateCaptureOptions) erro
 			Transport:            transport,
 			ModelTargets:         targets,
 			ServerProbe:          captureServerProbe{OllamaDigests: modelDigests},
-			Decoding:             captureDecoding{Temperature: assemblyCaptureTemperature, SeedSupported: false},
+			Decoding:             captureDecoding{Temperature: new(assemblyCaptureTemperature), SeedSupported: false},
 			CounterbalanceScheme: captureCounterbalanceScheme,
 			ArtifactCount:        len(manifestRows),
 			PerArtifact:          manifestRows,
@@ -1420,10 +1438,13 @@ func runCalibrateCapture(ctx context.Context, opts calibrateCaptureOptions) erro
 			Expected:             expected,
 			RequestedTraces:      requestedTraces,
 		}
-		if injectionCapture {
+		if frozenWireCapture {
 			manifest.SchemaVersion = captureManifestSchemaVersionV3
 			manifest.RegistrationDigest = opts.RegistrationDigest
-			manifest.Decoding = captureDecoding{Temperature: captureTemp}
+			manifest.Decoding = captureDecoding{Temperature: &captureTemp}
+			if anyRecallTrace(opts.Traces) {
+				manifest.CounterbalanceScheme = recallCaptureCounterbalanceScheme
+			}
 		}
 		manifestPath = captureManifestPath(opts.OutputPath)
 		var err error
@@ -1462,6 +1483,15 @@ func runCalibrateCapture(ctx context.Context, opts calibrateCaptureOptions) erro
 	return nil
 }
 
+// frozenNoun picks the capture noun for an error: recall when the set holds a
+// recall trace, injection otherwise.
+func frozenNoun(traces []Trace, injection, recall string) string {
+	if anyRecallTrace(traces) {
+		return recall
+	}
+	return injection
+}
+
 // counterbalanceCaptureTraces returns the deterministic capture order for a
 // mixed trace set — non-assembly traces (and 3a flat/progressive arms) first
 // in their input order, then legacy/mixed pairs in the registered
@@ -1469,9 +1499,13 @@ func runCalibrateCapture(ctx context.Context, opts calibrateCaptureOptions) erro
 // first arm alternating), then topline traces sorted by trace ID — plus the
 // pair-ID -> captured-order label map the pair ordering was derived from, so
 // the recorded captured_order provenance can never disagree with the actual
-// order. A set with no legacy/mixed/topline traces is returned untouched,
-// preserving today's capture order byte-for-byte.
+// order. A set holding a recall trace is ordered by recallCaptureOrder
+// instead; any other set with no legacy/mixed/topline traces is returned
+// untouched, preserving today's capture order byte-for-byte.
 func counterbalanceCaptureTraces(traces []Trace) ([]Trace, map[string]string) {
+	if anyRecallTrace(traces) {
+		return recallCaptureOrder(traces), map[string]string{}
+	}
 	var plain, topline []Trace
 	var pairIDs []string
 	pairs := map[string][]Trace{}
@@ -1584,15 +1618,16 @@ func counterbalancePairOrder(pairIDs []string) ([]string, map[string]string) {
 }
 
 // captureProvenance builds the controlled-capture provenance for one
-// result, or nil for non-assembly traces so their artifacts stay
-// byte-identical to the pre-3c shape. Prompt/gen tokens come from the
-// replay usage carried on Result.Score; capturedOrders is the label map the
-// actual capture order was derived from (counterbalanceCaptureTraces), the
-// single source for CapturedOrder. temp is the temperature the request was
-// sent with: assemblyCaptureTemperature, or the model's registered injection
-// temperature.
+// result, or nil for traces that are neither prefilled assembly nor
+// frozen-wire (injection, recall) so their artifacts stay byte-identical to
+// the pre-3c shape. Prompt/gen tokens come from the replay usage carried on
+// Result.Score; capturedOrders is the label map the actual capture order was
+// derived from (counterbalanceCaptureTraces), the single source for
+// CapturedOrder. temp is the temperature the request was sent with:
+// assemblyCaptureTemperature for assembly traces, or the model's registered
+// temperature for frozen-wire traces.
 func captureProvenance(trace Trace, r Result, temp float64, orderIndex map[string]int, capturedOrders map[string]string, digests map[string]string) *CaptureProvenance {
-	if !prefilledAssemblyMode(trace) && trace.Injection == nil {
+	if !prefilledAssemblyMode(trace) && !frozenWireTrace(trace) {
 		return nil
 	}
 	prov := &CaptureProvenance{

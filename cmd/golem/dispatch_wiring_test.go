@@ -41,6 +41,7 @@ type dispatchTestEnvelope struct {
 func dispatchOneShotHarness(t *testing.T) (configPath, root string, chatBodies func() []string) {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateUserDirs(t)
 	var mu sync.Mutex
 	var bodies []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -103,8 +104,9 @@ func TestRunOneShot_DispatchRegistration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath, root, chatBodies := dispatchOneShotHarness(t)
+			// #857: -v, where the dispatch line (a live detail) is now.
 			args := []string{"-config", configPath, "-root", root, "-p", "say done",
-				"-no-probe", "-no-cap-probe", "-no-rag", "-no-project-context"}
+				"-no-probe", "-no-cap-probe", "-no-rag", "-no-project-context", "-v"}
 			if tc.dispatch {
 				args = append(args, "-dispatch")
 			}

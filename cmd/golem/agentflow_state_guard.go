@@ -100,7 +100,12 @@ func refuseAgentflowExecutionHistory(root, prefix string) error {
 	if history == "" {
 		return nil
 	}
-	return fmt.Errorf("%s: .agent/ holds AgentFlow execution history (%s); run -agentflow-status to see whether -agentflow-resume can continue it, or move .agent/ aside to start over", prefix, history)
+	// prefix is golem's literal and history names golem's own files and a
+	// count, so both are facts.
+	return newIndexRefusal([]string{
+		prefix + ": .agent/ holds AgentFlow execution history (" + history + ")",
+		"run -agentflow-status to see whether -agentflow-resume can continue it, or move .agent/ aside to start over",
+	}, "%s: .agent/ holds AgentFlow execution history (%s); run -agentflow-status to see whether -agentflow-resume can continue it, or move .agent/ aside to start over", prefix, history)
 }
 
 // receiptIDPattern admits only AgentFlow-style receipt ids: CR<n>
@@ -118,28 +123,33 @@ var receiptIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 // means none. AgentFlow 1.1 verifies a superseded receipt, and its next-action
 // leads a blocked, failed, abandoned or still-open attempt to a replacement
 // (agentflow#60, #70), so those pass. The id is the receipt's own when it
-// matches receiptIDPattern, else the ledger line. Read-only: it never edits or
-// deletes receipts.
-func unrecoverableTimedOutReceipt(root string) (string, error) {
+// matches receiptIDPattern, else the ledger line; line is the receipt's
+// physical line in .agent/command-receipts.jsonl, which golem's human words
+// name instead of the id (#917). Read-only: it never edits or deletes
+// receipts.
+func unrecoverableTimedOutReceipt(root string) (id string, line int, err error) {
 	const name = "command-receipts.jsonl"
 	dir := filepath.Join(root, ".agent")
 	b, err := readAgentflowState(dir, name)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	type receipt struct{ id, step, attempt string }
+	type receipt struct {
+		id, step, attempt string
+		line              int
+	}
 	var timedOut []receipt
-	for i, line := range bytes.Split(b, []byte("\n")) {
-		if len(bytes.TrimSpace(line)) == 0 {
+	for i, text := range bytes.Split(b, []byte("\n")) {
+		if len(bytes.TrimSpace(text)) == 0 {
 			continue // AgentFlow skips blank lines too
 		}
 		where := fmt.Sprintf(".agent/%s:%d", name, i+1)
-		value, err := parseAgentflowJSON(line)
+		value, err := parseAgentflowJSON(text)
 		row, isObject := value.(agentflowJSONObject)
 		if err != nil || !isObject {
-			return "", incompatibleAgentflowState(where, "unreadable")
+			return "", 0, incompatibleAgentflowState(where, "unreadable", "unreadable")
 		}
-		r, isTimeout := receipt{id: where}, false
+		r, isTimeout := receipt{id: where, line: i + 1}, false
 		for _, member := range row { // the parser already folds duplicate keys, last wins
 			s, isString := member.value.(agentflowJSONString)
 			switch {
@@ -170,28 +180,31 @@ func unrecoverableTimedOutReceipt(root string) (string, error) {
 		}
 	}
 	if len(timedOut) == 0 {
-		return "", nil // the step-run ledger is read only when it matters
+		return "", 0, nil // the step-run ledger is read only when it matters
 	}
 	rows, err := readStepRunRows(dir)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	attempts := stepRunAttempts(rows)
 	for _, r := range timedOut {
 		a, known := attempts[r.attempt]
 		if r.step == "" || !known || a.step != r.step || a.inconsistent {
-			return r.id, nil
+			return r.id, r.line, nil
 		}
 		switch a.last {
 		case "completed":
-			return r.id, nil
+			return r.id, r.line, nil
 		case "blocked", "failed", "abandoned", "claimed", "amendment_started", "in_progress", "verified":
 		default:
-			// A newer AgentFlow 1.x may add an event: fail closed.
-			return "", fmt.Errorf("attempt %q has an event this Golem does not know (%q)", r.attempt, a.last)
+			// A newer AgentFlow 1.x may add an event: fail closed. The
+			// attempt id and event are the ledger's text, so the human words
+			// name neither.
+			return "", 0, newIndexRefusal([]string{"the step-run ledger .agent/step-runs.jsonl records an attempt event this Golem does not know; update Golem"},
+				"attempt %q has an event this Golem does not know (%q)", r.attempt, a.last)
 		}
 	}
-	return "", nil
+	return "", 0, nil
 }
 
 // stepRunRow is one row of a step-run ledger that names a string step_id and
@@ -217,7 +230,7 @@ func readStepRunRows(dir string) ([]stepRunRow, error) {
 		value, err := parseAgentflowJSON(line)
 		object, isObject := value.(agentflowJSONObject)
 		if err != nil || !isObject {
-			return nil, incompatibleAgentflowState(fmt.Sprintf(".agent/%s:%d", name, i+1), "unreadable")
+			return nil, incompatibleAgentflowState(fmt.Sprintf(".agent/%s:%d", name, i+1), "unreadable", "unreadable")
 		}
 		var row stepRunRow
 		var hasStep, hasAttempt bool
@@ -341,7 +354,7 @@ func attemptHasFileReceipt(dir, attempt string) (bool, error) {
 		value, err := parseAgentflowJSON(line)
 		row, isObject := value.(agentflowJSONObject)
 		if err != nil || !isObject {
-			return false, incompatibleAgentflowState(fmt.Sprintf(".agent/%s:%d", name, i+1), "unreadable")
+			return false, incompatibleAgentflowState(fmt.Sprintf(".agent/%s:%d", name, i+1), "unreadable", "unreadable")
 		}
 		for _, member := range row {
 			if s, isString := member.value.(agentflowJSONString); isString && agentflowJSONStringEqualASCII(member.key, "attempt_id") && string(s) == attempt {
@@ -356,12 +369,18 @@ func attemptHasFileReceipt(dir, attempt string) (bool, error) {
 // that no attempt can supersede. AgentFlow's verify-run rejects it, so no
 // recovery of that root reaches a proof (#642 A9). Golem never points at
 // init-execution --force: that overwrites the contract and ledgers.
+// Its human words name golem's own file and the receipt's line, never the
+// receipt id or root (#917 decision (j)).
 func refuseUnrecoverableTimeout(root string) error {
-	id, err := unrecoverableTimedOutReceipt(root)
+	id, line, err := unrecoverableTimedOutReceipt(root)
 	if err != nil || id == "" {
 		return err
 	}
-	return fmt.Errorf("retained timeout receipt %s in %s cannot be superseded by a later attempt, so this root's ledger cannot pass AgentFlow run verification; preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run; do not delete individual receipts", id, root)
+	return newIndexRefusal([]string{
+		fmt.Sprintf("the retained timeout receipt at .agent/command-receipts.jsonl line %d in this workspace cannot be superseded by a later attempt, so this workspace's ledger cannot pass AgentFlow run verification", line),
+		"preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run",
+		"do not delete individual receipts",
+	}, "retained timeout receipt %s in %s cannot be superseded by a later attempt, so this root's ledger cannot pass AgentFlow run verification; preserve the complete .agent/ directory by archiving it outside the working tree, then initialize and validate a new run; do not delete individual receipts", id, root)
 }
 
 // lockedPlanMatches reports whether .agent/plan.lock.json holds the same plan
@@ -389,16 +408,16 @@ func readAgentflowState(dir, name string) ([]byte, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, incompatibleAgentflowState(".agent/"+name, "unreadable")
+		return nil, incompatibleAgentflowState(".agent/"+name, "unreadable", "unreadable")
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return nil, incompatibleAgentflowState(".agent/"+name, "unreadable")
+		return nil, incompatibleAgentflowState(".agent/"+name, "unreadable", "unreadable")
 	}
 	b, err := io.ReadAll(f)
 	if err != nil {
-		return nil, incompatibleAgentflowState(".agent/"+name, "unreadable")
+		return nil, incompatibleAgentflowState(".agent/"+name, "unreadable", "unreadable")
 	}
 	return b, nil
 }
@@ -410,10 +429,12 @@ func readAgentflowState(dir, name string) ([]byte, error) {
 func checkAgentflowStateVersion(where string, b []byte) error {
 	version, ok := agentflowStateSchemaVersion(b)
 	if !ok {
-		return incompatibleAgentflowState(where, "unreadable")
+		return incompatibleAgentflowState(where, "unreadable", "unreadable")
 	}
 	if !agentflow.SupportedSchemaVersion(version) {
-		return incompatibleAgentflowState(where, fmt.Sprintf("schema_version %q", version))
+		// .agent/ is not a file the user named (a cloned repo can carry it),
+		// so the human words withhold the value (#917).
+		return incompatibleAgentflowState(where, fmt.Sprintf("schema_version %q", version), "with an unsupported schema_version")
 	}
 	return nil
 }
@@ -433,6 +454,12 @@ func agentflowStateSchemaVersion(b []byte) (string, bool) {
 	return "", false
 }
 
-func incompatibleAgentflowState(where, what string) error {
-	return fmt.Errorf("this workspace holds incompatible AgentFlow state (%s %s); finish that run, or build its proof, with the AgentFlow version that wrote it, then move .agent/ aside before starting an AgentFlow 1.x run", where, what)
+// incompatibleAgentflowState refuses .agent/ state this Golem cannot use. where
+// is golem's file name and line; what names the problem in Error(), shown in
+// the human words (#917), which withhold a value the file chose.
+func incompatibleAgentflowState(where, what, shown string) error {
+	return newIndexRefusal([]string{
+		"this workspace holds incompatible AgentFlow state (" + where + " " + shown + ")",
+		"finish that run, or build its proof, with the AgentFlow version that wrote it, then move .agent/ aside before starting an AgentFlow 1.x run",
+	}, "this workspace holds incompatible AgentFlow state (%s %s); finish that run, or build its proof, with the AgentFlow version that wrote it, then move .agent/ aside before starting an AgentFlow 1.x run", where, what)
 }

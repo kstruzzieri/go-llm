@@ -75,6 +75,24 @@ func TestExitCodeTaxonomy(t *testing.T) {
 	}
 }
 
+// main's stderr line for a question that could not be shown is one line of
+// golem's words even when errors.Join added a cause, and the error keeps its
+// chain. An error golem cannot name reads "golem stopped" (#917).
+func TestCLIFailureLineConsentNotShownIsOneLine(t *testing.T) {
+	err := errors.Join(questionNotShown(errors.New("write /dev/stdout: broken pipe")), context.Canceled)
+	const want = "golem: the question could not be shown, so no answer was accepted\n"
+	if got := fatalLine(err, repairFacts{}, consoleStyle{false, 80}); got != want {
+		t.Errorf("fatalLine = %q, want %q", got, want)
+	}
+	if !errors.Is(err, errConsentNotShown) || !errors.Is(err, context.Canceled) || exitCodeFor(err) != 1 {
+		t.Errorf("chain or exit code changed: %v (exit %d)", err, exitCodeFor(err))
+	}
+	other := errors.Join(errors.New("a"), errors.New("b"))
+	if got := fatalLine(other, repairFacts{}, consoleStyle{false, 80}); got != "golem: golem stopped\n" {
+		t.Errorf("fatalLine(other, repairFacts{}, consoleStyle{false, 80}) = %q, want golem: golem stopped", got)
+	}
+}
+
 func TestHeadlessCallerConfigurationFailuresExitTwo(t *testing.T) {
 	configPath, root, _ := admissionHarness(t, "https://opencode.invalid/zen/go")
 	base := admissionArgs(configPath, root)

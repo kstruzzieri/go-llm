@@ -14,6 +14,7 @@ import (
 	"time"
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/signing"
 )
@@ -75,27 +76,57 @@ type checkpointStore struct {
 func checkpointDBPath(getenv func(string) string, root string) (string, error) {
 	base, err := dataDirBase(getenv)
 	if err != nil {
-		return "", err
+		return "", &dataPathError{err: err}
 	}
 	root, err = agenttools.CanonicalWorkspaceRoot(root)
 	if err != nil {
 		return "", err
 	}
-	hash := strings.TrimPrefix(workspaceID(root), "workspace:")
-	return filepath.Join(base, "golem", "checkpoints", hash+".db"), nil
+	return datadir.CheckpointDBPath(base, root), nil
 }
 
 // openCheckpointStore acquires this workspace's exclusive checkpoint lease,
 // opens (creating if missing) the hardened DB, migrates to the current schema, and
 // re-secures every on-disk file. Any failure releases whatever was acquired
-// and returns the error: -allow-write startup fails closed on it (D6).
+// and returns the error: -allow-write startup fails closed on it (D6). A
+// failure nothing below speaks for names the store's path and errno words
+// (#917), for startup and /allow-write alike.
 func openCheckpointStore(ctx context.Context, getenv func(string) string, root string) (*checkpointStore, error) {
 	path, err := checkpointDBPath(getenv, root)
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePathOutsideWorkspace(path, root); err != nil {
+	s, err := openCheckpointStoreAt(ctx, path, root)
+	if err != nil {
+		if facts := checkpointFacts("the checkpoint store at "+dataPathFact(path)+" could not be opened", err); facts != nil {
+			return nil, newIndexRefusal(facts, "%w", err)
+		}
 		return nil, err
+	}
+	return s, nil
+}
+
+// checkpointFacts is fact with err's errno words, for a checkpoint step's
+// failure, or nil when err already speaks: golem's own words below it, the
+// lease (its line names the lock file) or an interruption.
+func checkpointFacts(fact string, err error) []string {
+	if describeFailure(err).recognized() || errors.Is(err, errCheckpointLeaseHeld) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return []string{withErrno(fact, err)}
+}
+
+// checkpointStepError is a startup checkpoint step's failure as run reports
+// it: format's text, unwrapping to err, with fact unless err speaks for
+// itself (checkpointFacts).
+func checkpointStepError(fact, format string, err error) error {
+	return newIndexRefusal(checkpointFacts(fact, err), format, err)
+}
+
+// openCheckpointStoreAt is openCheckpointStore's work at the resolved path.
+func openCheckpointStoreAt(ctx context.Context, path, root string) (*checkpointStore, error) {
+	if err := validatePathOutsideWorkspace(path, root); err != nil {
+		return nil, &dataPathError{path: path, err: err}
 	}
 	canonicalRoot, err := agenttools.CanonicalWorkspaceRoot(root)
 	if err != nil {
@@ -113,7 +144,9 @@ func openCheckpointStore(ctx context.Context, getenv func(string) string, root s
 	lease, err := acquireFlockLease(path + ".lock")
 	if err != nil {
 		if errors.Is(err, errIndexWriterLeaseHeld) {
-			return nil, fmt.Errorf("%w (lock %s)", errCheckpointLeaseHeld, path+".lock")
+			// The line names golem's own lock file (#917).
+			return nil, newIndexRefusal([]string{"another golem process holds this workspace's checkpoint store (lock " + dataPathFact(path+".lock") + ")"},
+				"%w (lock %s)", errCheckpointLeaseHeld, path+".lock")
 		}
 		return nil, err
 	}
@@ -157,8 +190,7 @@ func (s *checkpointStore) migrate(ctx context.Context) error {
 		return fmt.Errorf("golem: checkpoint schema version: %w", err)
 	}
 	if version > checkpointSchemaVersion {
-		return fmt.Errorf("golem: checkpoint db %s is schema v%d; this binary supports up to v%d",
-			s.dbPath, version, checkpointSchemaVersion)
+		return &checkpointSchemaError{path: s.dbPath, version: version, newest: checkpointSchemaVersion}
 	}
 	if version == checkpointSchemaVersion {
 		return nil
@@ -229,7 +261,7 @@ func (s *checkpointStore) migrate(ctx context.Context) error {
 			return errors.Join(fmt.Errorf("golem: checkpoint migration recovery check: %w", err), tx.Rollback())
 		}
 		if interrupted != 0 {
-			return errors.Join(errors.New("golem: finish checkpoint recovery/undo with the old binary before upgrading"), tx.Rollback())
+			return errors.Join(&checkpointUpgradeError{}, tx.Rollback())
 		}
 	}
 	for _, stmt := range stmts {
@@ -257,6 +289,58 @@ func (s *checkpointStore) Close() error {
 // an expected policy refusal, not store damage: the journal cancels the turn
 // but does not latch.
 var errCheckpointQuota = errors.New("golem: checkpoint prior-content quota exceeded")
+
+// checkpointQuotaError is a refused admission's counts: the prior bytes
+// unfinished (open and undoing) checkpoints hold, the write's own, and the
+// quota. Its Error() is the text it replaced, and it unwraps to
+// errCheckpointQuota alone, as checkpointQuotaOnly requires.
+type checkpointQuotaError struct{ held, need, max int64 }
+
+func (e *checkpointQuotaError) Error() string {
+	return fmt.Sprintf("%s: %d prior bytes held by active records, intent needs %d of %d",
+		errCheckpointQuota.Error(), e.held, e.need, e.max)
+}
+
+func (e *checkpointQuotaError) Unwrap() error { return errCheckpointQuota }
+
+// humanFacts is the refusal with its counts, true whether or not unfinished
+// checkpoints hold anything.
+func (e *checkpointQuotaError) humanFacts() []string {
+	return []string{fmt.Sprintf("the write's %d bytes of prior content do not fit the checkpoint prior-content quota (%d bytes, %d held by unfinished checkpoints), so it was refused",
+		e.need, e.max, e.held)}
+}
+
+// checkpointSchemaError is a checkpoint database a newer golem wrote. Its
+// Error() is the text it replaced; it wraps nothing.
+type checkpointSchemaError struct {
+	path            string
+	version, newest int
+}
+
+func (e *checkpointSchemaError) Error() string {
+	return fmt.Sprintf("golem: checkpoint db %s is schema v%d; this binary supports up to v%d", e.path, e.version, e.newest)
+}
+
+// humanFacts is the database and its schema, then the repair (#917).
+func (e *checkpointSchemaError) humanFacts() []string {
+	return []string{fmt.Sprintf("checkpoint database %s is schema v%d; this golem supports up to v%d", dataPathFact(e.path), e.version, e.newest),
+		"upgrade golem to open it"}
+}
+
+// checkpointUpgradeError refuses to upgrade a checkpoint database while it
+// holds open or undoing checkpoints, which only the older golem can finish.
+// Its Error() is the text it replaced; it wraps nothing.
+type checkpointUpgradeError struct{}
+
+func (*checkpointUpgradeError) Error() string {
+	return "golem: finish checkpoint recovery/undo with the old binary before upgrading"
+}
+
+// humanFacts is the refusal, then the repair (#917).
+func (*checkpointUpgradeError) humanFacts() []string {
+	return []string{"the checkpoint database holds unfinished checkpoints from an older golem",
+		"finish their recovery or undo with that golem before upgrading"}
+}
 
 // checkpointInfo is one /checkpoints listing row.
 type checkpointInfo struct {
@@ -322,6 +406,16 @@ func canonicalCheckpointPath(p string) string {
 
 func formatCheckpointTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
+// checkpointHardeningError is returned only after a successful commit.
+type checkpointHardeningError struct{ error }
+
+func (e *checkpointHardeningError) Unwrap() error { return e.error }
+
+func checkpointCommitted(err error) bool {
+	var hardeningErr *checkpointHardeningError
+	return err == nil || errors.As(err, &hardeningErr)
+}
+
 // execTx runs fn inside one transaction and re-secures the DB files afterward
 // on every path (a WAL/SHM sidecar left with looser bits keeps them). A
 // hardening failure is an operation failure, never ignored.
@@ -340,7 +434,10 @@ func (s *checkpointStore) execTx(ctx context.Context, fn func(*sql.Tx) error) er
 	if err := tx.Commit(); err != nil {
 		return errors.Join(fmt.Errorf("golem: checkpoint tx commit: %w", err), s.secure())
 	}
-	return s.secure()
+	if err := s.secure(); err != nil {
+		return &checkpointHardeningError{err}
+	}
+	return nil
 }
 
 // requireOneRow converts a conditional UPDATE/DELETE result into a hard state
@@ -415,8 +512,7 @@ func (s *checkpointStore) prepareSignedIntent(ctx context.Context, goal string, 
 				`SELECT id FROM checkpoints WHERE state = ? ORDER BY id LIMIT 1`,
 				checkpointCompleted).Scan(&victim)
 			if verr == sql.ErrNoRows {
-				return fmt.Errorf("%w: %d prior bytes held by active records, intent needs %d of %d",
-					errCheckpointQuota, total, newBytes, s.maxPriorBytes)
+				return &checkpointQuotaError{held: total, need: newBytes, max: s.maxPriorBytes}
 			}
 			if verr != nil {
 				return fmt.Errorf("golem: checkpoint admission victim: %w", verr)
@@ -741,8 +837,15 @@ func (s *checkpointStore) undoingGroups(ctx context.Context) ([]checkpointGroup,
 	return s.loadGroups(ctx, checkpointUndoing, 0, true)
 }
 
+// checkpointQueryObserver, when set, is told of every countState query. It is
+// nil in production; a test sets it to see a query whose result is discarded.
+var checkpointQueryObserver func(op string)
+
 // countState reports how many checkpoints sit in the given state.
 func (s *checkpointStore) countState(ctx context.Context, state checkpointState) (int, error) {
+	if checkpointQueryObserver != nil {
+		checkpointQueryObserver("count " + string(state))
+	}
 	var n int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM checkpoints WHERE state = ?`, state).Scan(&n); err != nil {

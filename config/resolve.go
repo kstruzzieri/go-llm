@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -201,6 +202,14 @@ func toSet(items []string) map[string]bool {
 	return s
 }
 
+// ChainEntry is one selector of a role chain and the roles that named it:
+// the first role to reach the selector, then each later role that reached the
+// same selector, in traversal order.
+type ChainEntry struct {
+	Selector string
+	Roles    []string
+}
+
 // RoleFallbackChain returns the ordered chain of model selectors for a use-case
 // role: the primary model first, then each fallback in declared order, then
 // transitively each fallback's fallbacks. Optional auxiliary use-cases first
@@ -213,11 +222,21 @@ func toSet(items []string) map[string]bool {
 // surface as an error. Availability is NOT filtered — that is the Router's
 // job via breakers, warmth, and gates.
 func (c *Config) RoleFallbackChain(useCase string) ([]string, error) {
+	entries, err := c.RoleFallbackChainEntries(useCase)
+	if err != nil {
+		return nil, err
+	}
+	return selectorsOf(entries), nil
+}
+
+// RoleFallbackChainEntries is RoleFallbackChain with the roles that named
+// each selector.
+func (c *Config) RoleFallbackChainEntries(useCase string) ([]ChainEntry, error) {
 	role, ok := c.RoleForUseCase(useCase)
 	if !ok {
 		return nil, fmt.Errorf("config: unknown use-case %q", useCase)
 	}
-	return c.RoleChain(role)
+	return c.RoleChainEntries(role)
 }
 
 // RoleChain returns the ordered, first-seen-unique chain of provider-qualified
@@ -227,16 +246,38 @@ func (c *Config) RoleFallbackChain(useCase string) ([]string, error) {
 // RoleFallbackChain — callers that already hold a role name (not a use-case)
 // use it to reach a specialist without a use-case mapping.
 func (c *Config) RoleChain(role string) ([]string, error) {
-	var chain []string
-	seen := make(map[string]bool)    // dedupe on selector string
-	onStack := make(map[string]bool) // cycle detection on role
-	if err := c.walkRole(role, &chain, seen, onStack); err != nil {
+	entries, err := c.RoleChainEntries(role)
+	if err != nil {
 		return nil, err
 	}
-	return chain, nil
+	return selectorsOf(entries), nil
 }
 
-func (c *Config) walkRole(role string, chain *[]string, seen, onStack map[string]bool) error {
+// RoleChainEntries is the one role traversal: RoleChain is its selectors. A
+// selector reached again through another role keeps its position and gains
+// that role's name.
+func (c *Config) RoleChainEntries(role string) ([]ChainEntry, error) {
+	var entries []ChainEntry
+	index := make(map[string]int)    // selector -> position in entries
+	onStack := make(map[string]bool) // cycle detection on role
+	if err := c.walkRole(role, &entries, index, onStack); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func selectorsOf(entries []ChainEntry) []string {
+	if entries == nil {
+		return nil
+	}
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.Selector
+	}
+	return out
+}
+
+func (c *Config) walkRole(role string, entries *[]ChainEntry, index map[string]int, onStack map[string]bool) error {
 	if onStack[role] {
 		return fmt.Errorf("config: circular fallback at role %q", role)
 	}
@@ -254,12 +295,14 @@ func (c *Config) walkRole(role string, chain *[]string, seen, onStack map[string
 		provider = "ollama"
 	}
 	selector := provider + "/" + m.Name
-	if !seen[selector] {
-		seen[selector] = true
-		*chain = append(*chain, selector)
+	if i, seen := index[selector]; !seen {
+		index[selector] = len(*entries)
+		*entries = append(*entries, ChainEntry{Selector: selector, Roles: []string{role}})
+	} else if e := &(*entries)[i]; !slices.Contains(e.Roles, role) {
+		e.Roles = append(e.Roles, role)
 	}
 	for _, fb := range m.Fallbacks {
-		if err := c.walkRole(fb, chain, seen, onStack); err != nil {
+		if err := c.walkRole(fb, entries, index, onStack); err != nil {
 			return err
 		}
 	}

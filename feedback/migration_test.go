@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/url"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,6 +12,8 @@ import (
 	"time"
 
 	"modernc.org/sqlite"
+
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 func openTestDB(t *testing.T) *sql.DB {
@@ -81,8 +82,8 @@ func TestRunMigrationsIdempotent(t *testing.T) {
 
 func openMigrationDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout(5000)"}
-	db, err := sql.Open("sqlite", u.String())
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,8 +332,7 @@ func TestMigrationCurrentSchemaReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current schema behind writer: %v", err)
 	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
-	ro, err := sql.Open("sqlite", u.String())
+	ro, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, "mode=ro&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +372,7 @@ func TestMigrationLockAndIOErrors(t *testing.T) {
 	if err := newMigrationStore(t.Context(), b); err != nil {
 		t.Fatalf("retry after lock: %v", err)
 	}
-	missing, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "missing-directory", "db.sqlite"))
+	missing, err := sql.Open("sqlite", sqlitetest.FileURI(t, filepath.Join(t.TempDir(), "missing-directory", "db.sqlite"), ""))
 	if err != nil {
 		t.Fatal(err)
 	}

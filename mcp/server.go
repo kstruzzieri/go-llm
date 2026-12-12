@@ -331,20 +331,22 @@ func defaultRAGPath() string {
 // retrievals or outcomes. On any failure it closes the db and returns an error;
 // the caller logs and continues with neutral ranking (non-fatal).
 func openRetrievalFeedbackWeighter(ctx context.Context, path string) (*sql.DB, rag.BehavioralWeighter, error) {
-	// The DSN gives every connection a 5s busy_timeout, including
-	// replacements database/sql opens after a context-cancelled statement.
-	// disk is the file SQLite opens for it; feedback data is behavioral
-	// telemetry, so that file (0600, parent 0700) is the one prepared and
-	// secured, never the raw path (#648). Resolve runs before anything is
-	// created, so an input it rejects leaves nothing behind.
-	dsn, disk, err := sqlitedsn.Resolve(path, 5*time.Second)
+	// path is resolved once (#891). The DSN gives every connection a 5s
+	// busy_timeout, including replacements database/sql opens after a
+	// context-cancelled statement. Disk is the file SQLite opens for it;
+	// feedback data is behavioral telemetry, so that file (0600, parent
+	// 0700) is the one prepared, checked and secured, never the raw path
+	// (#648) and never a second resolution of it. Resolution runs before
+	// anything is created, so an input it rejects leaves nothing behind.
+	t, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
 	if err != nil {
 		return nil, nil, fmt.Errorf("open retrieval feedback db %q: %w", path, err)
 	}
-	if err := memory.PrepareDBFile(disk); err != nil {
+	disk := t.Disk
+	if err := memory.PrepareResolvedDBFile(disk); err != nil {
 		return nil, nil, err
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", t.DSN)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open retrieval feedback db %q: %w", path, err)
 	}
@@ -366,12 +368,29 @@ func openRetrievalFeedbackWeighter(ctx context.Context, path string) (*sql.DB, r
 	// SQLite creates WAL/SHM sidecars with the DB file's mode, but sidecars
 	// left by an earlier, looser DB keep theirs: re-secure all three to 0600.
 	// Telemetry must never leak through a sidecar.
-	if err := memory.SecureDBFiles(disk); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		_ = db.Close()
 		return nil, nil, err
 	}
 	return db, feedback.NewWeightReader(store, feedback.DefaultConfig()), nil
 }
+
+// StoreOpenError is NewServer's error when a database it was asked to open
+// fails (#891). Store names which: "RAG store", "transcript store" or
+// "agent memory store". Err is the opener's error, kept for errors.Is and
+// errors.As; its text, and so Error's, can quote the database input the
+// option was given, a file: URI's query included. A display that must not
+// print that input prints Store and a bounded cause of Err instead.
+type StoreOpenError struct {
+	Store string
+	Err   error
+}
+
+// Error is "mcp: open <Store>: " and Err's text.
+func (e *StoreOpenError) Error() string { return "mcp: open " + e.Store + ": " + e.Err.Error() }
+
+// Unwrap returns Err.
+func (e *StoreOpenError) Unwrap() error { return e.Err }
 
 // NewServer creates and initializes an MCP server with the given options.
 // Failures during initialization are non-fatal: the server starts in
@@ -472,20 +491,22 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 	// Step 4: Open RAG store if not disabled (before model resolution
 	// so that rebuildDerivedClients can wire up indexer/retriever).
 	if !s.ragDisabled && s.ragPath != "" {
-		parentDir := filepath.Dir(s.ragPath)
-		if err := os.MkdirAll(parentDir, 0o755); err != nil {
-			cleanupStartupFailure()
-			return nil, fmt.Errorf("mcp: create RAG directory %q: %w", parentDir, err)
-		}
-		store, err := rag.NewSQLiteStore(s.ragPath)
+		// One resolution gives both the folder and the open (#891, D5): the
+		// folder of the file SQLite opens, never the raw input's (for a
+		// file: URI that would be a "file:..." folder in the working
+		// directory, #886). An input the resolver refuses creates nothing;
+		// an in-memory database gets no folder.
+		store, err := rag.NewSQLiteStoreCreatingDir(s.ragPath)
 		if err != nil {
 			cleanupStartupFailure()
-			return nil, fmt.Errorf("mcp: open RAG store: %w", err)
+			return nil, &StoreOpenError{Store: "RAG store", Err: err}
 		}
 		s.store = store
 		if s.feedbackDBPath != "" {
 			if fdb, weighter, err := openRetrievalFeedbackWeighter(ctx, s.feedbackDBPath); err != nil {
-				log.Printf("mcp: behavioral feedback disabled: %v", err)
+				// The error can quote the database input, a URI query
+				// included (#891): log the stage and a bounded cause.
+				log.Printf("mcp: behavioral feedback disabled: open retrieval feedback db: %s", sqlitedsn.DisplayCause(err))
 			} else {
 				s.feedbackDB = fdb
 				store.SetBehavioralWeighter(weighter)
@@ -502,7 +523,7 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 		ts, err := transcript.Open(ctx, s.transcriptDBPath)
 		if err != nil {
 			cleanupStartupFailure()
-			return nil, fmt.Errorf("mcp: open transcript store: %w", err)
+			return nil, &StoreOpenError{Store: "transcript store", Err: err}
 		}
 		s.transcriptStore = ts
 	}
@@ -511,15 +532,19 @@ func NewServer(ctx context.Context, opts ...Option) (*Server, error) {
 	// WithAgentMemoryPath is set). Failure is fatal, matching the transcript
 	// store: the caller explicitly asked for agent memory here.
 	if s.agentMemoryPath != "" {
-		rt, err := memory.OpenRecordStore(ctx, s.agentMemoryPath, memory.RecordStoreConfig{Writer: memory.WriterMCP})
+		// A new key is announced when it is published, so the report
+		// survives an open that then fails.
+		rt, err := memory.OpenRecordStore(ctx, s.agentMemoryPath, memory.RecordStoreConfig{
+			Writer: memory.WriterMCP,
+			OnKeyCreated: func(keyID string) {
+				log.Printf("agent memory: created signing identity %s", keyID)
+			},
+		})
 		if err != nil {
 			cleanupStartupFailure()
-			return nil, fmt.Errorf("mcp: open agent memory store: %w", err)
+			return nil, &StoreOpenError{Store: "agent memory store", Err: err}
 		}
 		s.agentMemory = rt
-		if rt.Store().CreatedKeyID() != "" {
-			log.Printf("agent memory: created signing identity %s", rt.Store().CreatedKeyID())
-		}
 	}
 
 	// Step 5: Resolve models and rebuild derived clients (non-fatal).

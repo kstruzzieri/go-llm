@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -124,12 +125,33 @@ func recordBlocked(ctx context.Context, af afClient, step, attempt, reason strin
 // out needs nothing more: AgentFlow 1.1 supersedes its receipt once a later
 // attempt of the step completes (agentflow#60).
 func blockAttempt(ctx context.Context, af afClient, step, attempt, reason string, cause error) error {
-	err := fmt.Errorf("step %s attempt %s: %w", step, attempt, cause)
+	inner := fmt.Errorf("step %s attempt %s: %w", step, attempt, cause)
 	if berr := recordBlocked(ctx, af, step, attempt, reason); berr != nil {
-		return fmt.Errorf("%w; %w", err, berr)
+		return &attemptBlockFailedError{inner: inner, blockErr: berr}
 	}
-	return fmt.Errorf("%w; attempt recorded as blocked", err)
+	return &attemptBlockedError{inner: inner}
 }
+
+// attemptBlockedError is a failed attempt AgentFlow recorded as blocked: the
+// "%w; attempt recorded as blocked" text it replaced, unwrapping to the
+// attempt's failure alone. agentflowTaskFailureText renders it (#917).
+type attemptBlockedError struct{ inner error }
+
+func (e *attemptBlockedError) Error() string {
+	return e.inner.Error() + "; attempt recorded as blocked"
+}
+
+func (e *attemptBlockedError) Unwrap() error { return e.inner }
+
+// attemptBlockFailedError is a failed attempt whose block golem could not
+// confirm: the "%w; %w" text it replaced, unwrapping to the attempt's failure
+// and then the block's. AgentFlow may have recorded the block before it failed
+// (agentflow/client.go BlockStep), so neither outcome is claimed.
+type attemptBlockFailedError struct{ inner, blockErr error }
+
+func (e *attemptBlockFailedError) Error() string { return e.inner.Error() + "; " + e.blockErr.Error() }
+
+func (e *attemptBlockFailedError) Unwrap() []error { return []error{e.inner, e.blockErr} }
 
 // agentflowUnavailableError marks a failed version gate or capability probe.
 // A refused AgentFlow is not asked for recovery advice (#612 R10).
@@ -310,7 +332,8 @@ func (d *driver) finishRun(ctx context.Context, proof *resumeProofGuard) (string
 func (d *driver) requireNoStepWork(ctx context.Context) error {
 	state, err := d.af.NextAction(ctx)
 	if err != nil {
-		return fmt.Errorf("check step work before finish-run: %w", err)
+		return newIndexRefusal([]string{agentflowProbeSentence(ctx, "golem could not check for step work before finish-run", err)},
+			"check step work before finish-run: %w", err)
 	}
 	switch state.State {
 	case "run_unverified", "drift_failing", "proof_missing", "proof_stale", "complete":
@@ -320,7 +343,7 @@ func (d *driver) requireNoStepWork(ctx context.Context) error {
 		// (AgentFlow reports any hash or mismatch error as stale), so a
 		// failing proof here is malformed, from a newer AgentFlow, or failing
 		// for reasons Golem did not cause. finish-run would overwrite it.
-		return errors.New("agentflow reports a failing proof before finish-run; finish-run would replace it, so no proof was built; inspect .agent/proof-pack.json, move it out of the workspace, then run -agentflow-status to see whether -agentflow-resume can build a new proof")
+		return golemText("agentflow reports a failing proof before finish-run; finish-run would replace it, so no proof was built; inspect .agent/proof-pack.json, move it out of the workspace, then run -agentflow-status to see whether -agentflow-resume can build a new proof")
 	}
 	where := fmt.Sprintf("state %q", state.State)
 	if state.StepID != nil {
@@ -329,8 +352,13 @@ func (d *driver) requireNoStepWork(ctx context.Context) error {
 	// Resume's verdict needs more than this state: the owned projection's
 	// agent identity and recovery actions (a fresh run's query is unowned) and
 	// resume's lease, mutation-safety and timeout checks. So the refusal defers
-	// it to -agentflow-status rather than predicting it.
-	return fmt.Errorf("agentflow still reports step work before finish-run: %s; no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it", where)
+	// it to -agentflow-status rather than predicting it. The step id is
+	// AgentFlow's text, so the human words name the state only (#917).
+	return newIndexRefusal([]string{
+		"agentflow still reports step work before finish-run (" + agentflowStateText(state.State) + ")",
+		"no proof was built",
+		"run -agentflow-status to see whether -agentflow-resume can recover it",
+	}, "agentflow still reports step work before finish-run: %s; no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it", where)
 }
 
 // runSerialSteps runs eligible steps until next-step --explain reports none
@@ -353,20 +381,32 @@ func (d *driver) runSerialSteps(ctx context.Context) error {
 		case agentflow.NextStepOpenAttempts, agentflow.NextStepDependenciesUnmet:
 			return stepWorkRemainsError(next)
 		default: // the client already refuses unknown codes
-			return fmt.Errorf("agentflow next-step reported unknown reason_code %q; update Golem", next.ReasonCode)
+			return newIndexRefusal([]string{agentflowUnknownReasonSentence},
+				"agentflow next-step reported unknown reason_code %q; update Golem", next.ReasonCode)
 		}
 	}
 }
 
 // stepWorkRemainsError is the serial loop's refusal when AgentFlow reports
-// step work but no eligible step. It carries AgentFlow's raw diagnostics on one
-// line; every sink prints errors through recoveryDisplayText.
+// step work but no eligible step. Error() carries AgentFlow's raw diagnostics
+// on one line; the human words name the reason in golem's words and count the
+// diagnostics, whose text names AgentFlow's step and attempt ids (#917).
+// next.ReasonCode is open_attempts or dependencies_unmet: runSerialSteps calls
+// it for no other.
 func stepWorkRemainsError(next agentflow.NextStepExplanation) error {
 	why := ""
 	if len(next.Diagnostics) > 0 {
 		why = " (" + strings.Join(next.Diagnostics, "; ") + ")"
 	}
-	return fmt.Errorf("agentflow reports no eligible step while step work remains: reason_code %q%s; no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it", next.ReasonCode, why)
+	facts := []string{"agentflow reports open attempts and no eligible step"}
+	if next.ReasonCode == agentflow.NextStepDependenciesUnmet {
+		facts[0] = "agentflow reports unmet step dependencies and no eligible step"
+	}
+	if len(next.Diagnostics) > 0 {
+		facts = append(facts, fmt.Sprintf("agentflow diagnostics: %d", len(next.Diagnostics)))
+	}
+	facts = append(facts, "no proof was built", "run -agentflow-status to see whether -agentflow-resume can recover it")
+	return newIndexRefusal(facts, "agentflow reports no eligible step while step work remains: reason_code %q%s; no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it", next.ReasonCode, why)
 }
 
 func (d *driver) runOneStep(ctx context.Context, id string) error {
@@ -437,9 +477,16 @@ func (d *driver) runReviewAmendments(ctx context.Context) error {
 		return fmt.Errorf("invalid Agentflow review projection: %w", err)
 	}
 	if d.out != nil {
+		// The review run id and gate status are already checked
+		// (reviewAmendments, RecordReview); the ids and statuses below are
+		// AgentFlow's text, escaped once here and never for amend-step (#917).
 		blocking := "none"
 		if len(run.ActiveBlocking) > 0 {
-			blocking = strings.Join(run.ActiveBlocking, ", ")
+			ids := make([]string, len(run.ActiveBlocking))
+			for i, id := range run.ActiveBlocking {
+				ids[i] = displayField(id)
+			}
+			blocking = strings.Join(ids, ", ")
 		}
 		_, _ = fmt.Fprintf(d.out, "review %s gate=%s amendment_ready=%t active_blocking=%s\n",
 			run.ReviewRunID, run.GateStatus, run.AmendmentReady, blocking)
@@ -449,7 +496,7 @@ func (d *driver) runReviewAmendments(ctx context.Context) error {
 				mode = "queued"
 			}
 			_, _ = fmt.Fprintf(d.out, "review finding %s#%s status=%s amendment=%s\n",
-				run.ReviewRunID, finding.FindingID, finding.Status, mode)
+				run.ReviewRunID, displayField(finding.FindingID), displayField(finding.Status), mode)
 		}
 	}
 	for _, amendment := range amendments {
@@ -585,7 +632,7 @@ func newTaskStepRunner(root string, plan *agentflow.Plan, af afClient, orch *age
 	}
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
-		return nil, err
+		return nil, newIndexRefusal([]string{withErrno("golem could not open the workspace for the task", err)}, "%w", err)
 	}
 	undo := newMutationJournal(ws)
 	afJournal := newAgentflowJournal(af.RecordFileChange, cancel)
@@ -656,7 +703,15 @@ func runTaskDriver(ctx context.Context, d *driver, coordinator *parallelCoordina
 	}
 	if coordinator != nil {
 		if err := coordinator.cleanup(ctx); err != nil && stderr != nil {
-			_, _ = fmt.Fprintf(stderr, "warning: clean up parallel worktrees: %v\n", err)
+			// git's output spans lines and names the worktrees: one line of
+			// golem's words and the view's cause instead (#917 F50).
+			// cleanup removes the temporary parent only once every worktree
+			// is gone, so no worktree left means only the parent failed (F4).
+			phase := "some parallel worktrees were not cleaned up"
+			if len(coordinator.preservedRoots()) == 0 {
+				phase = "the parallel worktrees were removed, but golem could not remove their temporary folder"
+			}
+			_, _ = fmt.Fprintln(stderr, "warning: "+phaseFailureText(err, phase))
 		}
 	}
 	return proof, nil
@@ -669,18 +724,18 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	// 1. Read + parse the plan document, preflight P0 gates.
 	planPath, err := resolveTaskPlanPath(f.planPath)
 	if err != nil {
-		return fmt.Errorf("resolve plan: %w", err)
+		return newIndexRefusal([]string{withErrno(taskInputFact("-plan", f.planPath, "could not be resolved"), err)}, "resolve plan: %w", err)
 	}
 	planBytes, err := os.ReadFile(planPath)
 	if err != nil {
-		return fmt.Errorf("read plan: %w", err)
+		return newIndexRefusal([]string{withErrno(taskInputFact("-plan", f.planPath, "could not be read"), err)}, "read plan: %w", err)
 	}
 	var plan agentflow.Plan
 	if err := decodeAgentflowPlanJSON(planBytes, &plan); err != nil {
-		return fmt.Errorf("parse plan: %w", err)
+		return newIndexRefusal([]string{taskInputFact("-plan", f.planPath, "is not valid plan JSON")}, "parse plan: %w", err)
 	}
 	if err := agentflow.PreflightP0(&plan); err != nil {
-		return err
+		return newIndexRefusal(planPreflightFacts(plan), "%w", err)
 	}
 	if err := validateTraceability(plan); err != nil {
 		return err
@@ -700,7 +755,8 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	if !f.agentflowResume && !reviewOfLockedPlan {
 		if err := refuseAgentflowExecutionHistory(root, "refusing a fresh -plan run"); err != nil {
 			if f.reviewManifest != "" {
-				return fmt.Errorf("%w; a -review-manifest round over this history needs the same plan as .agent/plan.lock.json", err)
+				return newIndexRefusal(slices.Concat(firstHumanFacts(err), []string{"a -review-manifest round over this history needs the same plan as .agent/plan.lock.json"}),
+					"%w; a -review-manifest round over this history needs the same plan as .agent/plan.lock.json", err)
 			}
 			return err
 		}
@@ -709,7 +765,8 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 		// #642 A9: the same-plan review exception above skips the history
 		// guard, so it must not mutate a ledger that can never verify.
 		if err := refuseUnrecoverableTimeout(root); err != nil {
-			return fmt.Errorf("refusing a -review-manifest round: %w", err)
+			return newIndexRefusal(slices.Concat(firstHumanFacts(err), []string{"the -review-manifest round was refused"}),
+				"refusing a -review-manifest round: %w", err)
 		}
 	}
 	evidence, err := readEvidenceSidecar(f.evidencePath)
@@ -780,13 +837,13 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	if f.agentflowResume {
 		final, err := d.resume(runCtx, root, planBytes, approvedRecommendation)
 		if err != nil {
-			reportAgentflowResumeError(stderr, err)
+			reportAgentflowResumeError(ctx, stderr, err)
 			reportAgentflowRecovery(ctx, stderr, client, err)
 			return errAgentflowTaskFailed
 		}
 		summary, err := verifiedAgentflowProofSummary(runCtx, client)
 		if err != nil {
-			reportAgentflowResumeError(stderr, err)
+			reportResumeProofSummaryError(stderr, err)
 			return errAgentflowTaskFailed
 		}
 		renderResumeResult(stdout, final, summary)
@@ -807,9 +864,17 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 			return err
 		}
 	}
+	return finishAgentflowTask(ctx, runCtx, d, coordinator, client, stdout, stderr)
+}
+
+// finishAgentflowTask drives a fresh task under runCtx and writes its
+// outcome: any cleanup warning on stderr and the proof pack on stdout, or the
+// failure line and the recovery follow-up on stderr. ctx is the task's own
+// context, which the failure line reads.
+func finishAgentflowTask(ctx, runCtx context.Context, d *driver, coordinator *parallelCoordinator, client *agentflow.Client, stdout, stderr io.Writer) error {
 	proof, err := runTaskDriver(runCtx, d, coordinator, stderr)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "agentflow task failed: %s\n", recoveryDisplayText(err.Error()))
+		reportAgentflowTaskError(ctx, stderr, err)
 		reportAgentflowRecovery(ctx, stderr, client, err)
 		return errAgentflowTaskFailed
 	}
@@ -817,8 +882,38 @@ func runAgentflowTask(ctx context.Context, stdout, stderr io.Writer, interrupts 
 	return nil
 }
 
-func reportAgentflowResumeError(out io.Writer, err error) {
-	_, _ = fmt.Fprintf(out, "agentflow resume failed: %s\n", recoveryDisplayText(err.Error()))
+// planPreflightFacts are golem's words for a -plan PreflightP0 refused: the
+// migration remedy when the schema check is the cause, else a fixed sentence,
+// since the other reasons name a step the plan chose (#917 change 10).
+func planPreflightFacts(plan agentflow.Plan) []string {
+	if !agentflow.SupportedSchemaVersion(plan.SchemaVersion) {
+		return []string{"the plan is not an AgentFlow 1.x plan",
+			"migrate it to schema_version " + agentflow.PlanSchemaVersion + " and review it again, or re-plan with -goal after moving any existing .agent/ aside"}
+	}
+	return []string{"the plan is not valid"}
+}
+
+// reportAgentflowTaskError prints a failed task's one human line: golem's
+// facts about the failure, never the error's text (#917). ctx is the task's
+// own context: when an interrupt cancelled it, the line says interrupted, not
+// the exit of an AgentFlow command the cancel killed (F3), unless the failure
+// is an AgentFlow command error carrying its own exit, which it keeps (R1,
+// interruptedCause). A deadline is not an interrupt.
+func reportAgentflowTaskError(ctx context.Context, out io.Writer, err error) {
+	_, _ = fmt.Fprintln(out, "agentflow task failed: "+agentflowTaskFailureText(err, "the task did not finish", interruptedCtx(ctx)))
+}
+
+// reportAgentflowResumeError prints a failed resume's one human line, as
+// reportAgentflowTaskError does.
+func reportAgentflowResumeError(ctx context.Context, out io.Writer, err error) {
+	_, _ = fmt.Fprintln(out, "agentflow resume failed: "+agentflowTaskFailureText(err, "the resume did not finish", interruptedCtx(ctx)))
+}
+
+// reportResumeProofSummaryError prints a finished resume's proof-summary
+// failure: the failed-check count, else the phase and the view's cause
+// (#917).
+func reportResumeProofSummaryError(out io.Writer, err error) {
+	_, _ = fmt.Fprintln(out, "agentflow resume failed: "+proofSummaryText(err))
 }
 
 // readApprovedWorkflowHandoff verifies that the durable route report still
@@ -831,44 +926,51 @@ func readApprovedWorkflowHandoff(path, root string, planJSON []byte, brief agent
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, fmt.Errorf("resolve approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{withErrno(taskInputFact("-workflow-handoff", path, "could not be resolved"), err)},
+			"resolve approved workflow handoff: %w", err)
 	}
 	b, err := os.ReadFile(abs)
 	if err != nil {
-		return nil, fmt.Errorf("read approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{withErrno(taskInputFact("-workflow-handoff", path, "could not be read"), err)},
+			"read approved workflow handoff: %w", err)
 	}
 	var handoff approvedWorkflowHandoff
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&handoff); err != nil {
-		return nil, fmt.Errorf("parse approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{taskInputFact("-workflow-handoff", path, "is not valid JSON")}, "parse approved workflow handoff: %w", err)
 	}
+	// Each refusal below keeps its Error(); its human words show the
+	// user-named handoff's typed field capped, else golem's words (#917 K3).
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, fmt.Errorf("parse approved workflow handoff: trailing JSON")
+		return nil, newIndexRefusal([]string{"the approved workflow handoff has trailing JSON"}, "parse approved workflow handoff: trailing JSON")
 	}
 	if handoff.SchemaVersion != approvedWorkflowHandoffSchemaVersion {
-		return nil, fmt.Errorf("approved workflow handoff schema_version %q is incompatible; want %s", handoff.SchemaVersion, approvedWorkflowHandoffSchemaVersion)
+		return nil, newIndexRefusal([]string{"approved workflow handoff schema_version " + cappedQuotedField(handoff.SchemaVersion) + " is incompatible; want " + approvedWorkflowHandoffSchemaVersion},
+			"approved workflow handoff schema_version %q is incompatible; want %s", handoff.SchemaVersion, approvedWorkflowHandoffSchemaVersion)
 	}
 	planSHA256, err := canonicalPlanJSONSHA256(planJSON)
 	if err != nil {
-		return nil, fmt.Errorf("digest task plan for approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{"golem could not digest the task plan for the approved workflow handoff"}, "digest task plan for approved workflow handoff: %w", err)
 	}
 	if handoff.PlanSHA256 != planSHA256 {
-		return nil, fmt.Errorf("task plan does not match approved workflow handoff")
+		return nil, newIndexRefusal([]string{"the task plan does not match the approved workflow handoff"}, "task plan does not match approved workflow handoff")
 	}
 	taskBriefSHA256, err := canonicalJSONSHA256(brief)
 	if err != nil {
-		return nil, fmt.Errorf("digest task brief for approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{"golem could not digest the task brief for the approved workflow handoff"}, "digest task brief for approved workflow handoff: %w", err)
 	}
 	if handoff.TaskBriefSHA256 != taskBriefSHA256 {
-		return nil, fmt.Errorf("task brief does not match approved workflow handoff")
+		return nil, newIndexRefusal([]string{"the task brief does not match the approved workflow handoff"}, "task brief does not match approved workflow handoff")
 	}
 	materialized, err := os.ReadFile(filepath.Join(root, ".agent", "workflow.contract.json"))
 	if err != nil {
-		return nil, fmt.Errorf("read Agentflow contract for approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{withErrno("golem could not read AgentFlow's workflow contract .agent/workflow.contract.json", err)},
+			"read Agentflow contract for approved workflow handoff: %w", err)
 	}
 	if err := handoff.Recommendation.VerifyMaterializedWorkflowContract(materialized); err != nil {
-		return nil, fmt.Errorf("verify approved workflow handoff: %w", err)
+		return nil, newIndexRefusal([]string{"AgentFlow's workflow contract .agent/workflow.contract.json does not verify against the approved workflow handoff"},
+			"verify approved workflow handoff: %w", err)
 	}
 	return &handoff.Recommendation, nil
 }
@@ -889,20 +991,22 @@ func readExternalTaskBrief(path string, plan agentflow.Plan) (agentflow.TaskBrie
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return agentflow.TaskBrief{}, fmt.Errorf("resolve task brief: %w", err)
+		return agentflow.TaskBrief{}, newIndexRefusal([]string{withErrno(taskInputFact("-task-brief", path, "could not be resolved"), err)},
+			"resolve task brief: %w", err)
 	}
 	b, err := os.ReadFile(abs)
 	if err != nil {
-		return agentflow.TaskBrief{}, fmt.Errorf("read task brief: %w", err)
+		return agentflow.TaskBrief{}, newIndexRefusal([]string{withErrno(taskInputFact("-task-brief", path, "could not be read"), err)},
+			"read task brief: %w", err)
 	}
 	var brief agentflow.TaskBrief
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&brief); err != nil {
-		return agentflow.TaskBrief{}, fmt.Errorf("parse task brief: %w", err)
+		return agentflow.TaskBrief{}, newIndexRefusal([]string{taskInputFact("-task-brief", path, "is not valid JSON")}, "parse task brief: %w", err)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return agentflow.TaskBrief{}, fmt.Errorf("parse task brief: trailing JSON")
+		return agentflow.TaskBrief{}, newIndexRefusal([]string{taskInputFact("-task-brief", path, "has trailing JSON")}, "parse task brief: trailing JSON")
 	}
 	if err := validateExternalTaskBrief(brief, plan.RiskLevel); err != nil {
 		return agentflow.TaskBrief{}, err
@@ -944,26 +1048,35 @@ func unionTaskBriefFacts(exact, supplied *[]string) *[]string {
 	return &out
 }
 
+// validateExternalTaskBrief's refusals keep their Error(); their human words
+// show the user-named brief's (or plan's) typed field capped, so the remedy
+// after it prints whole (#917 K3).
 func validateExternalTaskBrief(brief agentflow.TaskBrief, planRisk string) error {
 	if brief.SchemaVersion != agentflow.TaskBriefSchemaVersion {
-		return fmt.Errorf("task brief schema_version %q is incompatible; want %s", brief.SchemaVersion, agentflow.TaskBriefSchemaVersion)
+		return newIndexRefusal([]string{"task brief schema_version " + cappedQuotedField(brief.SchemaVersion) + " is incompatible; want " + agentflow.TaskBriefSchemaVersion},
+			"task brief schema_version %q is incompatible; want %s", brief.SchemaVersion, agentflow.TaskBriefSchemaVersion)
 	}
 	switch brief.TaskType {
 	case "docs", "bugfix", "feature", "refactor":
 	default:
-		return fmt.Errorf("task brief task_type %q must be docs, bugfix, feature, or refactor", brief.TaskType)
+		return newIndexRefusal([]string{"task brief task_type " + cappedQuotedField(brief.TaskType) + " must be docs, bugfix, feature, or refactor"},
+			"task brief task_type %q must be docs, bugfix, feature, or refactor", brief.TaskType)
 	}
 	if brief.DeclaredRisk != "low" && brief.DeclaredRisk != "medium" && brief.DeclaredRisk != "high" {
-		return fmt.Errorf("task brief declared_risk %q must be low, medium, or high", brief.DeclaredRisk)
+		return newIndexRefusal([]string{"task brief declared_risk " + cappedQuotedField(brief.DeclaredRisk) + " must be low, medium, or high"},
+			"task brief declared_risk %q must be low, medium, or high", brief.DeclaredRisk)
 	}
 	if brief.DeclaredRisk != planRisk {
-		return fmt.Errorf("task brief declared_risk %q does not match plan risk %q", brief.DeclaredRisk, planRisk)
+		return newIndexRefusal([]string{"task brief declared_risk " + cappedQuotedField(brief.DeclaredRisk) + " does not match plan risk " + cappedQuotedField(planRisk)},
+			"task brief declared_risk %q does not match plan risk %q", brief.DeclaredRisk, planRisk)
 	}
 	if brief.BlastRadius != nil && *brief.BlastRadius != "isolated" && *brief.BlastRadius != "local" && *brief.BlastRadius != "cross_cutting" {
-		return fmt.Errorf("task brief blast_radius %q is invalid", *brief.BlastRadius)
+		return newIndexRefusal([]string{"task brief blast_radius " + cappedQuotedField(*brief.BlastRadius) + " must be isolated, local, or cross_cutting"},
+			"task brief blast_radius %q is invalid", *brief.BlastRadius)
 	}
 	if brief.DeclaredSize != nil && *brief.DeclaredSize != "xs" && *brief.DeclaredSize != "s" && *brief.DeclaredSize != "m" && *brief.DeclaredSize != "l" && *brief.DeclaredSize != "xl" {
-		return fmt.Errorf("task brief declared_size %q is invalid", *brief.DeclaredSize)
+		return newIndexRefusal([]string{"task brief declared_size " + cappedQuotedField(*brief.DeclaredSize) + " must be xs, s, m, l, or xl"},
+			"task brief declared_size %q is invalid", *brief.DeclaredSize)
 	}
 	for field, values := range map[string]*[]string{"candidate_files": brief.CandidateFiles, "validation_needs": brief.ValidationNeeds} {
 		if values == nil {
@@ -971,7 +1084,7 @@ func validateExternalTaskBrief(brief agentflow.TaskBrief, planRisk string) error
 		}
 		for _, value := range *values {
 			if strings.TrimSpace(value) == "" {
-				return fmt.Errorf("task brief %s must contain non-empty strings", field)
+				return newIndexRefusal([]string{"task brief " + field + " must contain non-empty strings"}, "task brief %s must contain non-empty strings", field)
 			}
 		}
 	}
@@ -988,7 +1101,8 @@ func validateTraceability(plan agentflow.Plan) error {
 	for _, diag := range ds {
 		fmt.Fprintf(&b, "; [%s] %s", diag.Code, diag.Message)
 	}
-	return errors.New(b.String())
+	// The messages name the plan's own ids, so the human words count them.
+	return newIndexRefusal([]string{"the plan's traceability is not valid", fmt.Sprintf("traceability diagnostics: %d", len(ds))}, "%s", b.String())
 }
 
 func resolveTaskPlanPath(path string) (string, error) {
@@ -1041,10 +1155,11 @@ func resolveReviewManifest(path string) (string, error) {
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return "", fmt.Errorf("resolve review manifest: %w", err)
+		return "", newIndexRefusal([]string{withErrno(taskInputFact("-review-manifest", path, "could not be resolved"), err)},
+			"resolve review manifest: %w", err)
 	}
 	if _, err := os.Stat(abs); err != nil {
-		return "", fmt.Errorf("review manifest: %w", err)
+		return "", newIndexRefusal([]string{withErrno(taskInputFact("-review-manifest", path, "could not be read"), err)}, "review manifest: %w", err)
 	}
 	return abs, nil
 }
@@ -1177,32 +1292,40 @@ func writeStepGoalList(b *strings.Builder, values []string) {
 	}
 }
 
-// reportAgentflowRecovery prints the authoritative AgentFlow recovery state after
-// a failed run. next-action is advisory only: its command is printed, never
-// executed, so proof state stays adapter-driven. cause is the failure being
-// reported: when AgentFlow itself was unavailable (version gate or capability
-// probe) the binary is not asked for advice (#612 R10).
+// reportAgentflowRecovery prints the AgentFlow recovery follow-up after a
+// failed run, in golem's closed lines (#917): the next-action state when golem
+// knows it, that an advisory command exists, one counted line per diagnostic,
+// and where to read the status. AgentFlow's reason, command, diagnostics and
+// status text stay in golem -agentflow-status. next-action is advisory only:
+// its command is never executed, so proof state stays adapter-driven. cause
+// is the failure being reported: when AgentFlow itself was unavailable
+// (version gate or capability probe) the binary is not asked for advice (#612
+// R10).
 func reportAgentflowRecovery(ctx context.Context, out io.Writer, client *agentflow.Client, cause error) {
 	var unavailable *agentflowUnavailableError
 	if errors.As(cause, &unavailable) {
 		return // #612 R10: a refused AgentFlow gives no recovery advice
 	}
 	if st, err := client.NextAction(ctx); err == nil {
-		_, _ = fmt.Fprintf(out, "agentflow next-action: %s", recoveryDisplayText(st.State))
-		if st.Reason != "" {
-			_, _ = fmt.Fprintf(out, " (%s)", recoveryDisplayText(st.Reason))
+		_, _ = fmt.Fprintln(out, "agentflow next-action: "+agentflowStateText(st.State))
+		if fields := advisoryFields(st); fields != "" {
+			_, _ = fmt.Fprintln(out, "agentflow advisory (display only): the command is in golem -agentflow-status -json, "+fields)
 		}
-		_, _ = fmt.Fprintln(out)
-		if st.Command != "" || len(st.Args) > 0 {
-			_, _ = fmt.Fprintf(out, "agentflow advisory (display only): command=%q args=%q\n", st.Command, st.Args)
-		}
-		for _, d := range st.Diagnostics {
-			_, _ = fmt.Fprintf(out, "  %s\n", recoveryDisplayText(d))
+		for i := range st.Diagnostics {
+			_, _ = fmt.Fprintf(out, "  agentflow reported a diagnostic (%d of %d)\n", i+1, len(st.Diagnostics))
 		}
 	}
 	if b, err := client.Status(ctx); err == nil && len(bytes.TrimSpace(b)) > 0 {
-		_, _ = fmt.Fprintf(out, "agentflow status (display only): %s\n", recoveryDisplayText(strings.TrimSpace(string(b))))
+		_, _ = fmt.Fprintln(out, "agentflow status is available with golem -agentflow-status")
 	}
+}
+
+// taskInputFact names a -plan run input golem could not use (#917
+// I3-C1..C6): its flag, the path as the user typed it (quoted and capped),
+// never the path golem resolved, then what went wrong. A parser's text, which
+// can quote the file, never prints.
+func taskInputFact(flag, typed, what string) string {
+	return flag + " " + cappedQuotedField(typed) + " " + what
 }
 
 // readEvidenceSidecar parses an optional evidence sidecar: either one object or
@@ -1214,7 +1337,7 @@ func readEvidenceSidecar(path string) ([]agentflow.EvidenceEntry, error) {
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read evidence sidecar: %w", err)
+		return nil, newIndexRefusal([]string{withErrno(taskInputFact("-evidence", path, "could not be read"), err)}, "read evidence sidecar: %w", err)
 	}
 	trimmed := strings.TrimSpace(string(b))
 	var entries []agentflow.EvidenceEntry
@@ -1226,11 +1349,14 @@ func readEvidenceSidecar(path string) ([]agentflow.EvidenceEntry, error) {
 		entries = []agentflow.EvidenceEntry{one}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("parse evidence sidecar: %w", err)
+		return nil, newIndexRefusal([]string{taskInputFact("-evidence", path, "is not valid JSON")}, "parse evidence sidecar: %w", err)
 	}
 	for i, e := range entries {
 		if e.ID == "" || e.Claim == "" || e.Source == "" {
-			return nil, fmt.Errorf("evidence sidecar entry %d requires id, claim, and source", i)
+			// The human line counts from one, as golem's other entry and
+			// value positions do; Error() keeps its zero-based index.
+			return nil, newIndexRefusal([]string{taskInputFact("-evidence", path, "entry "+strconv.Itoa(i+1)+" requires id, claim, and source")},
+				"evidence sidecar entry %d requires id, claim, and source", i)
 		}
 	}
 	return entries, nil
@@ -1252,15 +1378,18 @@ type taskApprover struct {
 
 var _ agent.KeyedApprover = taskApprover{}
 
-// reasonLine returns the first line of a file-tool preview when it carries
-// agenttools.HarnessReferenceReasonPrefix (#784). Approvers print it and never
-// decide on it.
-func reasonLine(preview string) (string, bool) {
-	first, _, _ := strings.Cut(preview, "\n")
-	if !strings.HasPrefix(first, agenttools.HarnessReferenceReasonPrefix) {
-		return "", false
-	}
-	return first, true
+// harnessReasonNotice is the unattended approvers' second denial line when a
+// file-tool preview opens with agenttools.HarnessReferenceReasonPrefix (#784).
+// The reason itself names paths a repository file chose, such as a CLAUDE.md
+// import, so the line is golem's own words (#917 F1). The model's tool result
+// is the dispatcher's "tool call denied by approver", which carries neither.
+const harnessReasonNotice = "golem: the harness check needs interactive approval for this write"
+
+// hasHarnessReason reports a file-tool preview whose first line carries
+// agenttools.HarnessReferenceReasonPrefix. Approvers print harnessReasonNotice
+// for it and never decide on it.
+func hasHarnessReason(preview string) bool {
+	return strings.HasPrefix(preview, agenttools.HarnessReferenceReasonPrefix)
 }
 
 // Approve delegates with no key, so a file-tool call reaching the plain entry
@@ -1277,8 +1406,8 @@ func (a taskApprover) ApproveKeyed(_ context.Context, call provider.ToolCall, pr
 		if a.notices != nil {
 			_, _ = fmt.Fprintf(a.notices, "golem: task step denied %s: harness file (%s)\n",
 				call.Function.Name, agenttools.HarnessApprovalNotice)
-			if reason, ok := reasonLine(preview); ok {
-				_, _ = fmt.Fprintln(a.notices, "golem: "+reason)
+			if hasHarnessReason(preview) {
+				_, _ = fmt.Fprintln(a.notices, harnessReasonNotice)
 			}
 		}
 		return agent.ApprovalDecision{}, nil

@@ -19,6 +19,63 @@ import (
 // /consult is then unavailable rather than misconfigured.
 var ErrDisabled = errors.New("consult: no consultants configured")
 
+// ConfigError is a consultants file or command that Load or a launch
+// refused, with the rule it broke in words that hold no value from the file,
+// so a host can name the rule without echoing what was written.
+//
+// Consultant is the 0-based index of the declaration that broke it, the one
+// Error() prints, or -1 when no declaration is named: a rule about the file
+// itself, or a command check at launch (the runner rechecks each command
+// with the same rules as Load, and names no declaration).
+//
+// Rule is golem-facing text such as "unsupported adapter (want claude or
+// codex)" or "command must not be a symlink": a literal, never a value from
+// the file or the file system.
+//
+// Error() is the text the refusal had before ConfigError existed. An error
+// that wrapped one cause with %w (a JSON decoder error, a file-system error)
+// still unwraps to that cause; one that wrapped nothing still does not, and
+// errors.As finds the *ConfigError in both.
+type ConfigError struct {
+	Consultant int
+	Rule       string
+	err        error
+}
+
+func (e *ConfigError) Error() string { return e.err.Error() }
+
+// configWrapError is a ConfigError over an error that wrapped one cause: it
+// unwraps to that cause, as the error it stands for did, and errors.As finds
+// its ConfigError. ConfigError itself has no Unwrap, so a refusal that wrapped
+// nothing keeps no Unwrap method.
+type configWrapError struct{ ce *ConfigError }
+
+func (e *configWrapError) Error() string { return e.ce.Error() }
+
+func (e *configWrapError) Unwrap() error { return errors.Unwrap(e.ce.err) }
+
+func (e *configWrapError) As(target any) bool {
+	if t, ok := target.(**ConfigError); ok {
+		*t = e.ce
+		return true
+	}
+	return false
+}
+
+// configError is err refused for rule, about the file until Load names the
+// declaration: opaque or wrapping one cause, as err was.
+func configError(rule string, err error) error {
+	return newConfigError(-1, rule, err)
+}
+
+func newConfigError(consultant int, rule string, err error) error {
+	ce := &ConfigError{Consultant: consultant, Rule: rule, err: err}
+	if _, wraps := err.(interface{ Unwrap() error }); wraps {
+		return &configWrapError{ce: ce}
+	}
+	return ce
+}
+
 // Consultant is one explicitly trusted local consultant declaration.
 type Consultant struct {
 	Name    string `json:"name"`
@@ -93,7 +150,7 @@ func Load(explicit string) (map[string]Consultant, error) {
 			return nil, fmt.Errorf("%w: %v", ErrDisabled, err)
 		}
 	} else if !filepath.IsAbs(path) {
-		return nil, errors.New("consult: config path must be absolute")
+		return nil, configError("config path must be absolute", errors.New("consult: config path must be absolute"))
 	}
 	raw, err := readConfigFile(path)
 	if err != nil {
@@ -106,24 +163,29 @@ func Load(explicit string) (map[string]Consultant, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("consult: parse config: %w", err)
+		return nil, configError("config is not valid JSON, or has a field this version does not know", fmt.Errorf("consult: parse config: %w", err))
 	}
 	// Reject trailing content after the object: one file, one config.
 	var trailing json.RawMessage
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, errors.New("consult: parse config: trailing content after JSON object")
+		return nil, configError("trailing content after JSON object", errors.New("consult: parse config: trailing content after JSON object"))
 	}
 	if cfg.Version != 1 {
-		return nil, fmt.Errorf("consult: unsupported config version %d", cfg.Version)
+		return nil, configError("unsupported config version (want 1)", fmt.Errorf("consult: unsupported config version %d", cfg.Version))
 	}
 	out := make(map[string]Consultant, len(cfg.Consultants))
 	for i := range cfg.Consultants {
 		c := cfg.Consultants[i]
 		if err := validate(&c); err != nil {
+			// validateCommand is shared with every launch, so the index is
+			// attached here, never inside it.
+			if ce := (*ConfigError)(nil); errors.As(err, &ce) {
+				ce.Consultant = i
+			}
 			return nil, fmt.Errorf("consult: consultant %d: %w", i, err)
 		}
 		if _, dup := out[c.Name]; dup {
-			return nil, fmt.Errorf("consult: duplicate consultant name %q", c.Name)
+			return nil, newConfigError(i, "duplicate consultant name", fmt.Errorf("consult: duplicate consultant name %q", c.Name))
 		}
 		out[c.Name] = c
 	}
@@ -151,10 +213,10 @@ func readConfigFile(path string) ([]byte, error) {
 		afterConfigLstat(path)
 	}
 	if before.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("config path must not be a symlink")
+		return nil, configError("config path must not be a symlink", errors.New("config path must not be a symlink"))
 	}
 	if !before.Mode().IsRegular() {
-		return nil, errors.New("config path must be a regular file")
+		return nil, configError("config path must be a regular file", errors.New("config path must be a regular file"))
 	}
 	f, err := openConfigFile(path)
 	if err != nil {
@@ -166,48 +228,54 @@ func readConfigFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if !after.Mode().IsRegular() {
-		return nil, errors.New("config path must be a regular file")
+		return nil, configError("config path must be a regular file", errors.New("config path must be a regular file"))
 	}
 	if !os.SameFile(before, after) {
-		return nil, errors.New("config file identity changed while opening")
+		return nil, configError("config file identity changed while opening", errors.New("config file identity changed while opening"))
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(raw) > maxConfigBytes {
-		return nil, fmt.Errorf("config is too large: over %d bytes", maxConfigBytes)
+		return nil, configError("config is too large", fmt.Errorf("config is too large: over %d bytes", maxConfigBytes))
 	}
 	return raw, nil
 }
 
 // validate checks one consultant declaration and applies the documented
-// defaults for timeout_seconds and max_output_bytes in place.
+// defaults for timeout_seconds and max_output_bytes in place. Each refusal is
+// a ConfigError whose rule names no value from the declaration.
 func validate(c *Consultant) error {
 	switch {
 	case !nameRE.MatchString(c.Name):
-		return errors.New("name must match ^[a-z0-9][a-z0-9-]{0,31}$")
+		return configError("name must match ^[a-z0-9][a-z0-9-]{0,31}$", errors.New("name must match ^[a-z0-9][a-z0-9-]{0,31}$"))
 	case c.Adapter != claudeAdapter && c.Adapter != codexAdapter:
-		return fmt.Errorf("unsupported adapter %q", c.Adapter)
+		return configError("unsupported adapter (want claude or codex)", fmt.Errorf("unsupported adapter %q", c.Adapter))
 	case !supportedTransport(c.Adapter, c.Transport):
-		return fmt.Errorf("unsupported transport %q for adapter %s", c.Transport, c.Adapter)
+		return configError("unsupported transport for this adapter", fmt.Errorf("unsupported transport %q for adapter %s", c.Transport, c.Adapter))
 	case !validDisabledMCPServers(c.Adapter, c.Transport, c.DisabledMCPServers):
-		return errors.New("disabled_mcp_servers requires Codex app-server and at most 32 unique names matching ^[A-Za-z0-9_-]{1,64}$")
+		const rule = "disabled_mcp_servers requires Codex app-server and at most 32 unique names matching ^[A-Za-z0-9_-]{1,64}$"
+		return configError(rule, errors.New(rule))
 	case !filepath.IsAbs(c.Command):
-		return errors.New("command must be an absolute path")
+		return configError("command must be an absolute path", errors.New("command must be an absolute path"))
 	case c.SHA256 != "" && !shaRE.MatchString(c.SHA256):
-		return errors.New("sha256 must be 64 lowercase hex characters")
+		return configError("sha256 must be 64 lowercase hex characters", errors.New("sha256 must be 64 lowercase hex characters"))
 	case !supportedModel(c.Adapter, c.Model):
-		return fmt.Errorf("unsupported model %q for adapter %s", c.Model, c.Adapter)
+		return configError("unsupported model for this adapter", fmt.Errorf("unsupported model %q for adapter %s", c.Model, c.Adapter))
 	case c.TimeoutSeconds < 0 || c.TimeoutSeconds > maxTimeoutSeconds:
-		return fmt.Errorf("timeout_seconds must be 0..%d", maxTimeoutSeconds)
+		err := fmt.Errorf("timeout_seconds must be 0..%d", maxTimeoutSeconds)
+		return configError(err.Error(), err)
 	case c.MaxOutputBytes < 0 || c.MaxOutputBytes > maxOutputBytes:
-		return fmt.Errorf("max_output_bytes must be 0..%d", maxOutputBytes)
+		err := fmt.Errorf("max_output_bytes must be 0..%d", maxOutputBytes)
+		return configError(err.Error(), err)
 	case !c.TrustedProcessEgress:
-		return errors.New("trusted_process_egress must be true: consultant traffic is not filtered by go-llm")
+		const rule = "trusted_process_egress must be true: consultant traffic is not filtered by go-llm"
+		return configError(rule, errors.New(rule))
 	}
 	if c.Adapter == codexAdapter && !c.TrustedVendorRuntime {
-		return errors.New("trusted_vendor_runtime must be true: Codex native configuration and host access are trusted")
+		const rule = "trusted_vendor_runtime must be true: Codex native configuration and host access are trusted"
+		return configError(rule, errors.New(rule))
 	}
 	if _, err := validateCommand(c.Command); err != nil {
 		return err
@@ -222,28 +290,29 @@ func validate(c *Consultant) error {
 }
 
 // validateCommand is shared by config loading and every executable launch.
+// Its refusals are ConfigErrors about the file; Load names the declaration.
 func validateCommand(path string) (os.FileInfo, error) {
 	if !filepath.IsAbs(path) {
-		return nil, errors.New("command must be an absolute path")
+		return nil, configError("command must be an absolute path", errors.New("command must be an absolute path"))
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, fmt.Errorf("command: %w", err)
+		return nil, configError("command could not be checked", fmt.Errorf("command: %w", err))
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("command must not be a symlink")
+		return nil, configError("command must not be a symlink", errors.New("command must not be a symlink"))
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("command must be a regular file")
+		return nil, configError("command must be a regular file", errors.New("command must be a regular file"))
 	}
 	// Lstat only inspects the leaf: reject a command reached through a
 	// symlinked parent directory too, so the path cannot be redirected.
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return nil, fmt.Errorf("command: %w", err)
+		return nil, configError("command could not be checked", fmt.Errorf("command: %w", err))
 	}
 	if resolved != path {
-		return nil, errors.New("command path must not traverse symlinks")
+		return nil, configError("command path must not traverse symlinks", errors.New("command path must not traverse symlinks"))
 	}
 	if err := validateCommandPermissions(path, info); err != nil {
 		return nil, err

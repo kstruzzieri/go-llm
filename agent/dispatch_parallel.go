@@ -92,6 +92,7 @@ func (o *Orchestrator) runToolCallsParallel(ctx context.Context, res *Result, st
 	// never invoked: its result is copied through. Invocation uses the
 	// canonical prepared call, never the model's slice.
 	results := make([]ToolResult, len(prepared))
+	starts := make([]time.Time, len(prepared))
 	latencies := make([]time.Duration, len(prepared))
 	invoked := make([]bool, len(prepared))
 	invokeErrors := make([]error, len(prepared))
@@ -99,11 +100,13 @@ func (o *Orchestrator) runToolCallsParallel(ctx context.Context, res *Result, st
 	g.SetLimit(parallelToolCallLimit)
 	for i := range prepared {
 		if prepared[i].result != nil {
+			starts[i] = o.now()
 			results[i] = *prepared[i].result
 			continue
 		}
 		g.Go(func() error {
 			start := o.now()
+			starts[i] = start
 			results[i], invokeErrors[i] = o.invokeCall(gctx, prepared[i].tool, prepared[i].effect, prepared[i].call.Function.Arguments)
 			invoked[i] = invokeErrors[i] == nil
 			latencies[i] = o.now().Sub(start)
@@ -132,7 +135,7 @@ func (o *Orchestrator) runToolCallsParallel(ctx context.Context, res *Result, st
 			rec.Invoked = true
 			rec.Latency = latencies[i]
 		}
-		stop, err := o.recordResult(ctx, res, state, obs, gov, step, prepared[i].call, prepared[i].effect, rec, results[i], prepared[i].inspectResult, b, ic)
+		stop, err := o.recordResultWithStart(ctx, res, state, obs, gov, step, prepared[i].call, prepared[i].effect, rec, results[i], prepared[i].inspectResult, starts[i], b, ic)
 		if err != nil {
 			appendTrailingToolCallRecords(res, step, prepared, results, latencies, invoked, i+1)
 			return err

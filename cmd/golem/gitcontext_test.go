@@ -225,14 +225,14 @@ func TestGitLocalFilterDriverUsesRepositoryConfig(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", global)
 	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
 	root := gitContextTestRepo(t)
-	if key, err := gitLocalFilterDriver(context.Background(), "git", root); err != nil || key != "" {
+	if key, _, err := gitLocalFilterDriver(context.Background(), "git", root); err != nil || key != "" {
 		t.Fatalf("trusted global definition: key=%q err=%v", key, err)
 	}
 	// Only the config precheck runs; no file is assigned a filter and no
 	// status or driver is executed. GIT_CONFIG must not redirect this query.
 	gitContextTestRun(t, root, "config", "--local", "filter.sample name.clean", "unused")
 	t.Setenv("GIT_CONFIG", os.DevNull)
-	if key, err := gitLocalFilterDriver(context.Background(), "git", root); err != nil || key != "filter.sample name.clean" {
+	if key, worktree, err := gitLocalFilterDriver(context.Background(), "git", root); err != nil || key != "filter.sample name.clean" || worktree {
 		t.Fatalf("repository definition: key=%q err=%v", key, err)
 	}
 }
@@ -599,7 +599,7 @@ func TestLoadGitContextBareRepoWarns(t *testing.T) {
 		t.Fatalf("bare repository classified as absence %v; want an error the startup path warns about", snap.Absence)
 	}
 	var exit *gitExitError
-	if !errors.As(err, &exit) || !strings.Contains(err.Error(), "work tree") {
+	if !errors.As(err, &exit) || !strings.Contains(err.Error(), "safe.bareRepository") {
 		t.Fatalf("err=%v, want Git's bare-repository refusal surfaced", err)
 	}
 }
@@ -662,37 +662,54 @@ func TestLoadGitContextRawCapKeepsExactCounts(t *testing.T) {
 // alone would render the intermediate path in the prefix line and let status
 // enumerate the ancestor. The toplevel must be the repository discovered from
 // root, nothing else.
+// A sibling target does not contain root at all; it is the same refusal, not
+// a failed git status.
 func TestLoadGitContextRejectsRedirectedWorktree(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(parent, "sibling-secret.txt"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	root := filepath.Join(parent, "evil")
-	if err := os.Mkdir(root, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	gitContextTestRun(t, root, "-c", "init.defaultBranch=main", "init", "-q")
-	gitContextTestCommit(t, root, "tracked.go", "package x\n", "base")
-	gitContextTestRun(t, root, "config", "core.worktree", "../..") // relative to the .git directory
-	if got := strings.TrimSpace(gitContextTestRun(t, root, "rev-parse", "--show-toplevel")); got != parent {
-		t.Fatalf("fixture: Git did not relocate the work tree (toplevel=%q, want %q)", got, parent)
-	}
+	for _, tc := range []struct{ name, worktree, toplevel string }{
+		{"ancestor", "../..", ""}, // relative to the .git directory
+		{"sibling", "../../sibling", "sibling"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(parent, "sibling-secret.txt"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(parent, "sibling"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			root := filepath.Join(parent, "evil")
+			if err := os.Mkdir(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			gitContextTestRun(t, root, "-c", "init.defaultBranch=main", "init", "-q")
+			gitContextTestCommit(t, root, "tracked.go", "package x\n", "base")
+			gitContextTestRun(t, root, "config", "core.worktree", tc.worktree)
+			want := filepath.Join(parent, tc.toplevel)
+			if got := strings.TrimSpace(gitContextTestRun(t, root, "rev-parse", "--show-toplevel")); filepath.FromSlash(got) != want {
+				t.Fatalf("fixture: Git did not relocate the work tree (toplevel=%q, want %q)", got, want)
+			}
 
-	snap, err := loadGitContext(context.Background(), "git", root)
-	if err == nil {
-		t.Fatalf("redirected work tree accepted: prefix=%q block=\n%s", snap.State.Prefix, snap.Block)
-	}
-	if !strings.Contains(err.Error(), "discovered") {
-		t.Fatalf("err=%v, want a toplevel/discovery mismatch", err)
-	}
-	if strings.Contains(snap.Block, "sibling-secret") {
-		t.Fatalf("ancestor content reached the block:\n%s", snap.Block)
+			snap, err := loadGitContext(context.Background(), "git", root)
+			if err == nil {
+				t.Fatalf("redirected work tree accepted: prefix=%q block=\n%s", snap.State.Prefix, snap.Block)
+			}
+			if !strings.Contains(err.Error(), "discovered") {
+				t.Fatalf("err=%v, want a toplevel/discovery mismatch", err)
+			}
+			// The startup entry names core.worktree, not a failed git status.
+			if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != gitRefusedRelocated {
+				t.Fatalf("err=%#v, want a gitContextError of kind %q", err, gitRefusedRelocated)
+			}
+			if strings.Contains(snap.Block, "sibling-secret") {
+				t.Fatalf("ancestor content reached the block:\n%s", snap.Block)
+			}
+		})
 	}
 }
 

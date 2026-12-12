@@ -133,7 +133,7 @@ func TestThinkSupportGate(t *testing.T) {
 
 	t.Run("unset flag: zero options, no lookups, no notice", func(t *testing.T) {
 		reg := &thinkFakeReg{byKey: map[provider.ModelKey]provider.ThinkMode{k1: provider.ThinkNone}}
-		opts, notice := resolveThinkOptions(ctx, reg, []string{"ollama/m1"}, "")
+		opts, notice := resolveThinkText(t, ctx, reg, []string{"ollama/m1"}, "")
 		if opts.Think != nil || opts.ThinkEffort != "" {
 			t.Errorf("options = %+v, want zero", opts)
 		}
@@ -147,7 +147,7 @@ func TestThinkSupportGate(t *testing.T) {
 
 	t.Run("empty chain (recommend mode): options applied, no notice", func(t *testing.T) {
 		reg := &thinkFakeReg{}
-		opts, notice := resolveThinkOptions(ctx, reg, nil, "on")
+		opts, notice := resolveThinkText(t, ctx, reg, nil, "on")
 		if opts.Think == nil || !*opts.Think {
 			t.Errorf("options = %+v, want Think=true", opts)
 		}
@@ -161,7 +161,7 @@ func TestThinkSupportGate(t *testing.T) {
 			byKey:   map[provider.ModelKey]provider.ThinkMode{k1: provider.ThinkNone},
 			byModel: map[string][]provider.ThinkMode{"m2": {provider.ThinkNone}},
 		}
-		opts, notice := resolveThinkOptions(ctx, reg, []string{"ollama/m1", "m2"}, "high")
+		opts, notice := resolveThinkText(t, ctx, reg, []string{"ollama/m1", "m2"}, "high")
 		if opts.Think != nil || opts.ThinkEffort != "" {
 			t.Errorf("options = %+v, want zero", opts)
 		}
@@ -173,12 +173,21 @@ func TestThinkSupportGate(t *testing.T) {
 		}
 	})
 
+	t.Run("model name stays on one line in the thinking notice", func(t *testing.T) {
+		key := provider.ModelKey{Provider: "ollama", Model: "m1\nv2"}
+		reg := &thinkFakeReg{byKey: map[provider.ModelKey]provider.ThinkMode{key: provider.ThinkNone}}
+		_, notice := resolveThinkText(t, ctx, reg, []string{key.String()}, "on")
+		if want := "think: model ollama/m1 v2 does not support thinking; -think ignored"; notice != want {
+			t.Errorf("notice = %q, want %q", notice, want)
+		}
+	})
+
 	t.Run("mixed chain: options applied, no notice", func(t *testing.T) {
 		reg := &thinkFakeReg{byKey: map[provider.ModelKey]provider.ThinkMode{
 			k1: provider.ThinkNone,
 			k2: provider.ThinkToggle,
 		}}
-		opts, notice := resolveThinkOptions(ctx, reg, []string{"ollama/m1", "ollama/m2"}, "on")
+		opts, notice := resolveThinkText(t, ctx, reg, []string{"ollama/m1", "ollama/m2"}, "on")
 		if opts.Think == nil || !*opts.Think {
 			t.Errorf("options = %+v, want Think=true", opts)
 		}
@@ -189,7 +198,7 @@ func TestThinkSupportGate(t *testing.T) {
 
 	t.Run("provider/model selector uses Lookup", func(t *testing.T) {
 		reg := &thinkFakeReg{byKey: map[provider.ModelKey]provider.ThinkMode{k1: provider.ThinkToggle}}
-		_, _ = resolveThinkOptions(ctx, reg, []string{"ollama/m1"}, "on")
+		_, _ = resolveThinkText(t, ctx, reg, []string{"ollama/m1"}, "on")
 		if len(reg.lookupCalls) != 1 || reg.lookupCalls[0] != k1 {
 			t.Errorf("Lookup calls = %v, want exactly [%v]", reg.lookupCalls, k1)
 		}
@@ -200,7 +209,7 @@ func TestThinkSupportGate(t *testing.T) {
 
 	t.Run("bare selector uses LookupAny", func(t *testing.T) {
 		reg := &thinkFakeReg{byModel: map[string][]provider.ThinkMode{"m2": {provider.ThinkToggle}}}
-		_, _ = resolveThinkOptions(ctx, reg, []string{"m2"}, "on")
+		_, _ = resolveThinkText(t, ctx, reg, []string{"m2"}, "on")
 		if len(reg.lookupAnyCalls) != 1 || reg.lookupAnyCalls[0] != "m2" {
 			t.Errorf("LookupAny calls = %v, want exactly [m2]", reg.lookupAnyCalls)
 		}
@@ -211,7 +220,7 @@ func TestThinkSupportGate(t *testing.T) {
 
 	t.Run("lookup error fails open: options applied, no notice", func(t *testing.T) {
 		reg := &thinkFakeReg{errByKey: map[provider.ModelKey]error{k1: context.DeadlineExceeded}}
-		opts, notice := resolveThinkOptions(ctx, reg, []string{"ollama/m1"}, "on")
+		opts, notice := resolveThinkText(t, ctx, reg, []string{"ollama/m1"}, "on")
 		if opts.Think == nil || !*opts.Think {
 			t.Errorf("options = %+v, want Think=true (fail open)", opts)
 		}
@@ -224,7 +233,7 @@ func TestThinkSupportGate(t *testing.T) {
 		reg := &thinkFakeReg{byModel: map[string][]provider.ThinkMode{
 			"m2": {provider.ThinkNone, provider.ThinkToggle},
 		}}
-		opts, notice := resolveThinkOptions(ctx, reg, []string{"m2"}, "on")
+		opts, notice := resolveThinkText(t, ctx, reg, []string{"m2"}, "on")
 		if opts.Think == nil || !*opts.Think {
 			t.Errorf("options = %+v, want Think=true (fail open)", opts)
 		}
@@ -235,7 +244,7 @@ func TestThinkSupportGate(t *testing.T) {
 
 	t.Run("nil profile with nil error fails open", func(t *testing.T) {
 		reg := &thinkFakeReg{nilByKey: map[provider.ModelKey]bool{k1: true}}
-		opts, notice := resolveThinkOptions(ctx, reg, []string{"ollama/m1"}, "on")
+		opts, notice := resolveThinkText(t, ctx, reg, []string{"ollama/m1"}, "on")
 		if opts.Think == nil || !*opts.Think {
 			t.Errorf("options = %+v, want Think=true (fail open)", opts)
 		}
@@ -246,7 +255,7 @@ func TestThinkSupportGate(t *testing.T) {
 
 	t.Run("bare selector with no matching provider fails open", func(t *testing.T) {
 		reg := &thinkFakeReg{}
-		opts, notice := resolveThinkOptions(ctx, reg, []string{"ghost"}, "on")
+		opts, notice := resolveThinkText(t, ctx, reg, []string{"ghost"}, "on")
 		if opts.Think == nil || !*opts.Think {
 			t.Errorf("options = %+v, want Think=true (fail open)", opts)
 		}
@@ -292,7 +301,7 @@ func TestThinkSupportGate_AllModesAndInputs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reg := &thinkFakeReg{byKey: map[provider.ModelKey]provider.ThinkMode{key: tt.mode}}
-			got, gotNotice := resolveThinkOptions(context.Background(), reg, []string{"test/m"}, tt.value)
+			got, gotNotice := resolveThinkText(t, context.Background(), reg, []string{"test/m"}, tt.value)
 			if gotNotice != tt.wantNotice {
 				t.Fatalf("notice = %q, want %q", gotNotice, tt.wantNotice)
 			}
@@ -307,4 +316,15 @@ func TestThinkSupportGate_AllModesAndInputs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// resolveThinkText is resolveThinkOptions with its typed ignore as the notice
+// text /think and /model set print, which these cases pin unchanged.
+func resolveThinkText(t *testing.T, ctx context.Context, src capChecker, chain []string, flagVal string) (provider.ModelOptions, string) {
+	t.Helper()
+	opts, ignored, err := resolveThinkOptions(ctx, src, chain, flagVal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return opts, ignored.notice()
 }

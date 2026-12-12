@@ -153,9 +153,10 @@ Place immediate `<name>.recipe.json` files in
 standard XDG config directory. The directory is independent of the workspace
 and `models.json` path. Golem does not create it automatically. There is no
 workspace recipe search, recursive discovery, path override, or file watcher.
-An absent or empty directory is silent and loads no commands. Unavailable or
-unreadable directories produce a startup diagnostic on stderr; built-ins stay
-usable. Recipes are not discovered for `-p`, `-goal`, or machine output modes.
+An absent or empty directory is silent and loads no commands. An unavailable
+or unreadable directory, and each file that does not load, is a numbered
+problem in the REPL's startup needs-attention list and in `/status`; built-ins
+stay usable. Recipes are not discovered for `-p`, `-goal`, or machine output modes.
 
 The JSON `name` is the command identity and need not match the filename.
 Only the exact `.recipe.json` suffix is selected. Directory symlinks are
@@ -167,9 +168,12 @@ template. An exact loaded `/recipe` is allowed; otherwise `/recipe` suggests
 `/recipes` without executing it.
 
 At startup and explicit reload, Golem validates JSON, metadata, and active
-references in both templates before publishing the catalog. Errors identify
-filenames, fields, and keys without printing template bodies, defaults, or
-supplied arguments. Discovery performs no provider calls or capability probes,
+references in both templates before publishing the catalog. At startup each
+file that does not load is one entry naming the file and why, for example
+`recipe bad.recipe.json was not loaded: it is not a valid recipe`, with
+`/recipes reload` as the repair; reload diagnostics identify filenames,
+fields, and keys. Neither prints template bodies, defaults, or supplied
+arguments. Discovery performs no provider calls or capability probes,
 so missing model-hint bindings and offline providers do not remove otherwise
 valid commands from the catalog.
 
@@ -252,7 +256,7 @@ Report defects with file references and explain their impact.
 Bare `/review-change` prints:
 
 ```text
-recipe: missing required input "target"
+recipe: the recipe's inputs did not match; run /recipes to see them
 usage: /review-change <target> [focus]
   target: Change or path to review (required)
   focus: Review emphasis (optional)

@@ -279,7 +279,7 @@ func (r *Runtime) saveThread(ctx context.Context, active *activeRun, budget agen
 	}
 	compacted, changed, err := r.compressConversation(ctx, budget, candidate, false)
 	if err != nil {
-		r.reportCompressionWarning(candidate.ID, err)
+		r.reportCompressionWarning(candidate.ID, err, false)
 		return nil
 	}
 	if !changed {
@@ -287,7 +287,7 @@ func (r *Runtime) saveThread(ctx context.Context, active *activeRun, budget agen
 	}
 	revision, err = store.store.Save(ctx, compacted)
 	if err != nil {
-		r.reportCompressionWarning(candidate.ID, fmt.Errorf("save compressed conversation: %w", err))
+		r.reportCompressionWarning(candidate.ID, fmt.Errorf("save compressed conversation: %w", err), true)
 		return nil
 	}
 	compacted.Revision = revision
@@ -301,9 +301,42 @@ func (r *Runtime) secureThreadStore(store *threadStore) {
 		return
 	}
 	if err := memory.SecureDBFiles(store.path); err != nil {
-		r.reportWarning(fmt.Errorf("golem: secure session database: %w", err))
+		r.reportWarning(&SessionHardeningWarning{Err: fmt.Errorf("golem: secure session database: %w", err)})
 	}
 }
+
+// CompressionWarning is the warning Options.OnWarning receives when a saved
+// turn's conversation could not be compressed, or its compressed form could
+// not be saved. The turn itself stays saved. Error returns Err's text, the
+// warning's text before this type existed. Unwrap returns Err itself, so every
+// errors.Is and errors.As match the warning had through Err still holds.
+type CompressionWarning struct {
+	// Err is the cause, wrapped with the thread it concerns.
+	Err error
+	// Saving reports that compressing succeeded and saving the compressed
+	// conversation failed.
+	Saving bool
+}
+
+// Error returns Err's text.
+func (w *CompressionWarning) Error() string { return w.Err.Error() }
+
+// Unwrap returns Err.
+func (w *CompressionWarning) Unwrap() error { return w.Err }
+
+// SessionHardeningWarning is the warning Options.OnWarning receives when the
+// session database files could not be restricted to their owner. Error returns
+// Err's text and Unwrap returns Err, as for CompressionWarning.
+type SessionHardeningWarning struct {
+	// Err is the cause.
+	Err error
+}
+
+// Error returns Err's text.
+func (w *SessionHardeningWarning) Error() string { return w.Err.Error() }
+
+// Unwrap returns Err.
+func (w *SessionHardeningWarning) Unwrap() error { return w.Err }
 
 func (r *Runtime) reportWarning(err error) {
 	if r.onWarning != nil {
@@ -311,8 +344,8 @@ func (r *Runtime) reportWarning(err error) {
 	}
 }
 
-func (r *Runtime) reportCompressionWarning(threadID string, err error) {
-	r.reportWarning(fmt.Errorf("golem: compress thread %q: %w", threadID, err))
+func (r *Runtime) reportCompressionWarning(threadID string, err error, saving bool) {
+	r.reportWarning(&CompressionWarning{Err: fmt.Errorf("golem: compress thread %q: %w", threadID, err), Saving: saving})
 }
 
 // compressConversation compresses current against budget, which the caller

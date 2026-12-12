@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/kstruzzieri/go-llm/provider"
 )
 
 func writeTempConfig(t *testing.T, body string) string {
@@ -311,4 +314,353 @@ func TestNilLookupRechecksAmbientOnMutation(t *testing.T) {
 	}
 	t.Setenv("AMBIENT_KEY", "")
 	assertDiag(t, d.BindUseCase("chat", "agent"), CodeKeyReferenceUnavailable, SubjectProvider, "p")
+}
+
+// synLookup serves synthetic environment values to a Document.
+func synLookup(env map[string]string) DocumentOptions {
+	return DocumentOptions{LookupEnv: func(k string) (string, bool) { v, ok := env[k]; return v, ok }}
+}
+
+// An api_key expanded from the environment can hold bytes that are not
+// UTF-8 (POSIX allows them). Document.Config must return them exactly, so
+// a caller dials with the configured key and the SecretMatcher keeps the
+// values each ${NAME} resolved to. Failures never print the key.
+func TestDocumentConfigKeepsNonUTF8EnvKeyBytes(t *testing.T) {
+	const partA, partB = "syn\xff\xfe-key-part-a", "syn-key-part-b\x80" // synthetic
+	base := validBaseConfigMap()
+	base["providers"].(map[string]any)["p"].(map[string]any)["api_key"] = "${SYN_A}.${SYN_B}"
+	raw, _ := json.Marshal(base)
+	d, err := ParseDocument(raw, Origin{Source: OriginExplicit},
+		synLookup(map[string]string{"SYN_A": partA, "SYN_B": partB}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := d.Config()
+	if cfg.Providers["p"].APIKey != partA+"."+partB {
+		t.Fatal("Document.Config rewrote the api_key bytes")
+	}
+	wantMatch(t, "Document.Config components", cfg.SecretMatcher(), true, partA, partB)
+	if got := cfg.APIKeyRefNames("p"); !slices.Equal(got, []string{"SYN_A", "SYN_B"}) {
+		t.Fatalf("APIKeyRefNames = %v, want [SYN_A SYN_B] (record went stale)", got)
+	}
+}
+
+// assertNoEcho fails unless err is a refusal whose message and diagnostic
+// subject both omit marker, so a refused value cannot leak through either
+// channel, whether quoted, escaped or repaired to U+FFFD.
+func assertNoEcho(t *testing.T, err error, marker string) {
+	t.Helper()
+	if marker == "" {
+		t.Fatal("assertNoEcho: an empty marker matches every error")
+	}
+	if err == nil {
+		t.Fatal("assertNoEcho: want a refusal, got nil")
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("error echoes the refused value: %q", err)
+	}
+	if d, ok := DiagnosticOf(err); ok && strings.Contains(d.Subject, marker) {
+		t.Fatalf("diagnostic subject echoes the refused value: %q", d.Subject)
+	}
+}
+
+// p\uFFFD and chat\uFFFD decode to genuine U+FFFD names (valid UTF-8; ASCII
+// escapes here keep tool-call serializers from stripping literal U+FFFD);
+// "fast" gives BindUseCase a distinct target from chat\uFFFD's "agent" so
+// route clobbering is observable; "gone" and "spare" plus a fork of "agent"
+// let setup populate providerDrops, modelDrops and modelRawSeeds together.
+const nonUTF8Fixture = `{
+  "providers": {
+    "p": {"base_url": "http://localhost:1234"},
+    "p\uFFFD": {"base_url": "http://localhost:1", "api_format": "openai-compat",
+      "api_key": "syn-old-test", "cache_affinity": "openai"},
+    "gone": {"base_url": "http://localhost:3"}
+  },
+  "models": {
+    "agent": {"name": "m", "type": "dense", "provider": "p", "future_role_field": true},
+    "fast": {"name": "m2", "type": "dense", "provider": "p"},
+    "spare": {"name": "m3", "type": "dense", "provider": "p"}
+  },
+  "defaults": {"agent": "agent", "chat\uFFFD": "agent"}
+}`
+
+// loadAllPendingNonUTF8Doc loads nonUTF8Fixture with unsaved bookkeeping in
+// all three raw maps (a provider tombstone, a fork seed, a role tombstone),
+// so a refusal that resets any of them fails the unchanged-state check.
+func loadAllPendingNonUTF8Doc(t *testing.T) *Document {
+	t.Helper()
+	d := loadTestDoc(t, nonUTF8Fixture)
+	if err := d.RemoveProvider("gone"); err != nil {
+		t.Fatal(err)
+	}
+	facts := ModelFacts{Key: provider.ModelKey{Provider: "p", Model: "m4"}, Type: "dense"}
+	if err := d.ForkRoleModel("agent", "agent-fork", facts,
+		ForkRoleModelOpts{SetRoleModelOpts: SetRoleModelOpts{ConfirmUnknown: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RemoveRole("spare"); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.providerDrops) == 0 || len(d.modelDrops) == 0 || len(d.modelRawSeeds) == 0 {
+		t.Fatalf("setup: want pending provider drops, model drops and seeds, got %d, %d and %d",
+			len(d.providerDrops), len(d.modelDrops), len(d.modelRawSeeds))
+	}
+	return d
+}
+
+// A string that is not valid UTF-8 would be saved with U+FFFD in place of
+// the bad bytes, so the provider and binding setters refuse it up front,
+// without echoing it and with the document unchanged (#894).
+func TestProviderSettersRefuseNonUTF8(t *testing.T) {
+	spec := ProviderSpec{BaseURL: "http://localhost:2", APIFormat: "openai-compat"}
+	const leakyURL = "http://u:SYNMARK@localhost:2/\xff"
+	cases := []struct {
+		name      string
+		code      ErrorCode
+		hasMarker bool
+		run       func(*Document) error
+	}{
+		{"add provider name collides with p\uFFFD", CodeProviderNameInvalid, false,
+			func(d *Document) error { return d.AddProvider("p\xff", spec) }},
+		{"add provider name", CodeProviderNameInvalid, true,
+			func(d *Document) error { return d.AddProvider("SYNMARK\xff", spec) }},
+		{"add provider name with slash", CodeProviderNameInvalid, true,
+			func(d *Document) error { return d.AddProvider("a/SYNMARK\xff", spec) }},
+		{"add provider base_url", CodeInvalidArgument, true,
+			func(d *Document) error { return d.AddProvider("q", ProviderSpec{BaseURL: leakyURL}) }},
+		// The refused edits target p\uFFFD, which holds a key and a
+		// cache_affinity, so a refusal that disturbs the target shows.
+		{"update provider base_url", CodeInvalidArgument, true,
+			func(d *Document) error { return d.UpdateProvider("p\uFFFD", ProviderSpec{BaseURL: leakyURL}) }},
+		{"update missing provider base_url", CodeInvalidArgument, true,
+			func(d *Document) error { return d.UpdateProvider("missing", ProviderSpec{BaseURL: leakyURL}) }},
+		{"set api key literal", CodeInvalidArgument, true,
+			func(d *Document) error { return d.SetProviderAPIKey("p\uFFFD", "syn-SYNMARK-\xff\xfe-key") }},
+		{"set api key on missing provider", CodeInvalidArgument, true,
+			func(d *Document) error { return d.SetProviderAPIKey("missing", "syn-SYNMARK-\xff") }},
+		{"bind use case collides with chat\uFFFD", CodeInvalidArgument, false,
+			func(d *Document) error { return d.BindUseCase("chat\xff", "fast") }},
+		{"bind use case", CodeInvalidArgument, true,
+			func(d *Document) error { return d.BindUseCase("SYNMARK\xff", "fast") }},
+		{"bind use case, missing role", CodeInvalidArgument, true,
+			func(d *Document) error { return d.BindUseCase("SYNMARK\xff", "missing") }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := loadAllPendingNonUTF8Doc(t)
+			before := snapshotDoc(t, d)
+			err := c.run(d)
+			assertDiag(t, err, c.code, SubjectNone, "")
+			if !strings.Contains(err.Error(), "not valid UTF-8") {
+				t.Fatalf("error = %q, want it to say the value is not valid UTF-8", err)
+			}
+			if c.hasMarker {
+				assertNoEcho(t, err, "SYNMARK")
+			}
+			before.assertUnchanged(t, d)
+		})
+	}
+}
+
+// Before #894, AddProvider("p\xff") was saved as "p\uFFFD" and replaced the
+// existing provider of that name, erasing its api_key and cache_affinity;
+// BindUseCase("chat\xff") likewise rerouted "chat\uFFFD". Refused, the save
+// keeps both, and the genuine U+FFFD names stay usable.
+func TestAddProviderNonUTF8KeepsExistingProviderOnSave(t *testing.T) {
+	path := writeTempConfig(t, nonUTF8Fixture)
+	d, err := LoadDocument(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := ProviderSpec{BaseURL: "http://localhost:2", APIFormat: "openai-compat"}
+	if err := d.AddProvider("p\xff", spec); err == nil {
+		t.Error(`AddProvider("p\xff") accepted`)
+	}
+	if err := d.BindUseCase("chat\xff", "fast"); err == nil {
+		t.Error(`BindUseCase("chat\xff") accepted`)
+	}
+	if err := d.SaveReplace(path, d.Revision()); err != nil {
+		t.Fatal(err)
+	}
+	re, err := LoadDocument(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := re.Config()
+	got, ok := cfg.Providers["p\uFFFD"]
+	if !ok || got.APIKey != "syn-old-test" || got.CacheAffinity != "openai" || got.BaseURL != "http://localhost:1" {
+		t.Fatalf("saved p\uFFFD lost fields: present=%v key kept=%v affinity=%q base_url=%q",
+			ok, got.APIKey == "syn-old-test", got.CacheAffinity, got.BaseURL)
+	}
+	if cfg.Defaults["chat\uFFFD"] != "agent" {
+		t.Fatalf("saved chat\uFFFD routes to %q, want agent", cfg.Defaults["chat\uFFFD"])
+	}
+	assertDiag(t, re.AddProvider("p\uFFFD", spec), CodeProviderExists, SubjectProvider, "p\uFFFD")
+	if err := re.BindUseCase("chat\uFFFD", "fast"); err != nil {
+		t.Fatalf("BindUseCase on a genuine U+FFFD name: %v", err)
+	}
+	if got := re.Config().Defaults["chat\uFFFD"]; got != "fast" {
+		t.Fatalf("chat\uFFFD routes to %q after rebinding, want fast", got)
+	}
+	assertNoEcho(t, re.AddProvider("SYNMARK\xff", spec), "\uFFFD")
+}
+
+// The check applies to the api_key as passed: a ${NAME} reference followed
+// by a stray byte is refused before the environment is read, while a plain
+// reference whose environment value is not UTF-8 keeps its exact bytes.
+func TestSetProviderAPIKeyChecksValueAsPassed(t *testing.T) {
+	const envVal = "syn-env-\xff\xfe-value" // synthetic
+	calls := 0
+	lookup := func(name string) (string, bool) {
+		calls++
+		if name == "SYN" {
+			return envVal, true
+		}
+		return "", false
+	}
+	raw, _ := json.Marshal(validBaseConfigMap())
+	d, err := ParseDocument(raw, Origin{Source: OriginExplicit}, DocumentOptions{LookupEnv: lookup})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls = 0
+	before := snapshotDoc(t, d)
+	err = d.SetProviderAPIKey("p", "${SYN}\xff")
+	assertDiag(t, err, CodeInvalidArgument, SubjectNone, "")
+	if !strings.Contains(err.Error(), "not valid UTF-8") {
+		t.Fatalf("error = %q, want it to say the value is not valid UTF-8", err)
+	}
+	assertNoEcho(t, err, "SYN")
+	if calls != 0 {
+		t.Fatalf("LookupEnv called %d times; want the refusal before any lookup", calls)
+	}
+	before.assertUnchanged(t, d)
+
+	if err := d.SetProviderAPIKey("p", "${SYN}"); err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 {
+		t.Fatal("the ${SYN} reference was not resolved through LookupEnv")
+	}
+	cfg := d.Config()
+	if cfg.Providers["p"].APIKey != envVal {
+		t.Fatal("expanded api_key bytes were rewritten")
+	}
+	wantMatch(t, "SecretMatcher", cfg.SecretMatcher(), true, envVal)
+	if got := cfg.APIKeyRefNames("p"); !slices.Equal(got, []string{"SYN"}) {
+		t.Fatalf("APIKeyRefNames = %v, want [SYN]", got)
+	}
+	if out := renderToString(t, d); !strings.Contains(out, `"${SYN}"`) || strings.Contains(out, "syn-env-") {
+		t.Fatal("render must hold the ${SYN} template and never the expanded value")
+	}
+}
+
+// cloneFixture populates every map, slice and pointer reachable from
+// Config, with non-UTF-8 bytes in keys, cross-references and credentials.
+// It is not a valid config; clone does not validate.
+func cloneFixture() *Config {
+	const prov, role, key = "syn\xffprov", "role\xfe", "syn-key-\xfe\xff-0001"
+	return &Config{
+		Providers: map[string]ProviderConfig{prov: {
+			BaseURL: "http://u:p\xff@localhost:1", Timeout: Duration{5}, APIKey: key,
+			APIFormat: "openai-compat", SlotDiscovery: true, CacheAffinity: "none",
+		}},
+		Models: map[string]ModelConfig{role: {
+			Name: "m\xff", Provider: prov, Description: "d\x80", Type: "dense",
+			Capabilities: []string{"chat"}, Fallbacks: []string{role},
+			Options: &SamplingOptions{
+				Temperature: provider.Ptr(0.2), TopP: provider.Ptr(0.9), TopK: provider.Ptr(40),
+			},
+			ThinkTags: &ThinkTagsConfig{Open: "<t\xff>", Close: "</t>"},
+			Price: &ModelPrice{
+				Input: 1, Output: 2, CachedInput: provider.Ptr(0.1), CacheWrite: provider.Ptr(0.2),
+				problem: "kept",
+			},
+		}},
+		Defaults: map[string]string{"agent": role},
+		resolved: map[string]resolvedKey{prov: {
+			effective: key, components: []string{key}, names: []string{"SYN"},
+		}},
+	}
+}
+
+// referenceFields lists, as Type.Field, every map, slice, pointer,
+// interface, chan or func field reachable from t.
+func referenceFields(t reflect.Type) []string {
+	var out []string
+	seen := map[reflect.Type]bool{}
+	var walk func(reflect.Type)
+	walk = func(t reflect.Type) {
+		for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Map || t.Kind() == reflect.Array {
+			t = t.Elem()
+		}
+		if t.Kind() != reflect.Struct || seen[t] {
+			return
+		}
+		seen[t] = true
+		for i := range t.NumField() {
+			f := t.Field(i)
+			switch f.Type.Kind() {
+			case reflect.Map, reflect.Slice, reflect.Pointer, reflect.Interface, reflect.Chan, reflect.Func:
+				out = append(out, t.Name()+"."+f.Name)
+			}
+			walk(f.Type)
+		}
+	}
+	walk(t)
+	return out
+}
+
+// Config.clone must be byte-exact and share no reference with its source.
+// A map, slice or pointer field added anywhere under Config fails here
+// until cloneFixture populates it, and then until clone deep-copies it.
+func TestConfigCloneIsByteExactAndSharesNothing(t *testing.T) {
+	orig := cloneFixture()
+	cp := orig.clone()
+	if !reflect.DeepEqual(orig, cp) {
+		t.Fatal("clone is not an exact copy (bytes or fields changed)")
+	}
+	covered := map[string]bool{}
+	var walk func(path string, a, b reflect.Value)
+	walk = func(path string, a, b reflect.Value) {
+		switch a.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Map:
+			if a.IsNil() || (a.Kind() != reflect.Pointer && a.Len() == 0) {
+				return
+			}
+			covered[path] = true
+			if a.Pointer() == b.Pointer() {
+				t.Errorf("%s: clone shares memory with the original", path)
+			}
+			switch a.Kind() {
+			case reflect.Pointer:
+				walk(path, a.Elem(), b.Elem())
+			case reflect.Slice:
+				for i := range a.Len() {
+					walk(path, a.Index(i), b.Index(i))
+				}
+			case reflect.Map:
+				for it := a.MapRange(); it.Next(); {
+					walk(path, it.Value(), b.MapIndex(it.Key()))
+				}
+			}
+		case reflect.Array:
+			for i := range a.Len() {
+				walk(path, a.Index(i), b.Index(i))
+			}
+		case reflect.Struct:
+			for i := range a.NumField() {
+				walk(a.Type().Name()+"."+a.Type().Field(i).Name, a.Field(i), b.Field(i))
+			}
+		case reflect.Interface, reflect.Chan, reflect.Func:
+			t.Errorf("%s: clone cannot deep-copy a %s", path, a.Kind())
+		}
+	}
+	walk("Config", reflect.ValueOf(orig).Elem(), reflect.ValueOf(cp).Elem())
+	for _, f := range referenceFields(reflect.TypeOf(Config{})) {
+		if !covered[f] {
+			t.Errorf("cloneFixture leaves %s nil or empty: populate it so this test checks clone copies it", f)
+		}
+	}
 }

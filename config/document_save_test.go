@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -898,4 +899,349 @@ func TestRewriteRawSectionMissingSection(t *testing.T) {
 	if string(raw["models"]) != `{"reused":{"from_source":true}}` {
 		t.Fatalf("seed did not replace stale target: %s", raw["models"])
 	}
+}
+
+// utf8JoinPath appends a struct field name to a reflection path label.
+func utf8JoinPath(path, name string) string {
+	if path == "" {
+		return name
+	}
+	return path + "." + name
+}
+
+// authoredStringPaths lists, by type, every place a Config holds a string
+// that rendering encodes: string fields, slice elements and map keys and
+// values, through pointers and nested structs. Unexported fields (resolved,
+// ModelPrice.problem) are never rendered and are skipped. Any other kind
+// (an array, an interface) fails the test: setNthAuthoredString cannot
+// reach strings inside it, so it must be classified first.
+func authoredStringPaths(t *testing.T, typ reflect.Type, path string) []string {
+	t.Helper()
+	switch typ.Kind() {
+	case reflect.String:
+		return []string{path}
+	case reflect.Pointer:
+		return authoredStringPaths(t, typ.Elem(), path)
+	case reflect.Slice:
+		return authoredStringPaths(t, typ.Elem(), path+"[]")
+	case reflect.Map:
+		return append(authoredStringPaths(t, typ.Key(), path+"{key}"), authoredStringPaths(t, typ.Elem(), path+"{}")...)
+	case reflect.Struct:
+		var out []string
+		for i := range typ.NumField() {
+			if f := typ.Field(i); f.IsExported() {
+				out = append(out, authoredStringPaths(t, f.Type, utf8JoinPath(path, f.Name))...)
+			}
+		}
+		return out
+	}
+	if !isScalarKind(typ.Kind()) {
+		t.Fatalf("unclassified Config field kind %s at %s: teach authoredStringPaths, setNthAuthoredString "+
+			"and checkAuthoredUTF8 about it", typ.Kind(), path)
+	}
+	return nil
+}
+
+// setNthAuthoredString sets the n-th string site reachable from v, labeled
+// as authoredStringPaths labels it, to bad and returns its path; ok is false
+// once n is past the last site. Map values are copied, edited and stored
+// back, since they are not addressable.
+func setNthAuthoredString(v reflect.Value, path string, n *int, bad string) (string, bool) {
+	switch v.Kind() {
+	case reflect.String:
+		if *n == 0 {
+			v.SetString(bad)
+			return path, true
+		}
+		*n--
+	case reflect.Pointer:
+		if !v.IsNil() {
+			return setNthAuthoredString(v.Elem(), path, n, bad)
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			if p, ok := setNthAuthoredString(v.Index(i), path+"[]", n, bad); ok {
+				return p, true
+			}
+		}
+	case reflect.Map:
+		for _, k := range v.MapKeys() {
+			val := v.MapIndex(k)
+			nk := reflect.New(k.Type()).Elem()
+			nk.Set(k)
+			if p, ok := setNthAuthoredString(nk, path+"{key}", n, bad); ok {
+				v.SetMapIndex(k, reflect.Value{})
+				v.SetMapIndex(nk, val)
+				return p, true
+			}
+			nv := reflect.New(val.Type()).Elem()
+			nv.Set(val)
+			if p, ok := setNthAuthoredString(nv, path+"{}", n, bad); ok {
+				v.SetMapIndex(k, nv)
+				return p, true
+			}
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if f := v.Type().Field(i); f.IsExported() {
+				if p, ok := setNthAuthoredString(v.Field(i), utf8JoinPath(path, f.Name), n, bad); ok {
+					return p, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// renderCanonical is the last point before encoding/json rewrites invalid
+// UTF-8 to U+FFFD and collapses names that then collide, so it refuses an
+// authored string that is not valid UTF-8 (#894). The setters and
+// NewDocument refuse such strings first; this covers a future path that
+// bypasses them. Every string site in Config, found by reflection, is tried.
+func TestRenderCanonicalRefusesNonUTF8Authored(t *testing.T) {
+	baseline := func() *Config {
+		return &Config{
+			Providers: map[string]ProviderConfig{"p": {BaseURL: "http://localhost:1", APIKey: "syn-key",
+				APIFormat: "openai-compat", CacheAffinity: "openai"}},
+			Models: map[string]ModelConfig{"r": {Name: "m", Provider: "p", Description: "d", Type: "dense",
+				Parameters: "7B", Capabilities: []string{"chat"}, Fallbacks: []string{"r2"}, ThinkMode: "toggle",
+				ThinkTags: &ThinkTagsConfig{Open: "<t>", Close: "</t>"}, Options: &SamplingOptions{}, Price: &ModelPrice{}}},
+			Defaults: map[string]string{"agent": "r"},
+		}
+	}
+	if _, err := renderCanonical([]byte("{}"), baseline()); err != nil {
+		t.Fatalf("baseline render: %v", err)
+	}
+	var got []string
+	for n := 0; ; n++ {
+		cfg, k := baseline(), n
+		path, ok := setNthAuthoredString(reflect.ValueOf(cfg).Elem(), "", &k, "<SYNMARK\xff>")
+		if !ok {
+			break
+		}
+		got = append(got, path)
+		t.Run(path, func(t *testing.T) {
+			_, err := renderCanonical([]byte("{}"), cfg)
+			assertDiag(t, err, CodeRenderError, SubjectNone, "")
+			if !strings.Contains(err.Error(), "invalid UTF-8") {
+				t.Fatalf("error = %q, want it to name invalid UTF-8", err)
+			}
+			assertNoEcho(t, err, "SYNMARK")
+		})
+	}
+	want := authoredStringPaths(t, reflect.TypeOf(Config{}), "")
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("string sites tried %v, want every authored string %v: populate the baseline", got, want)
+	}
+
+	t.Run("save leaves the file untouched", func(t *testing.T) {
+		path := writeTempConfig(t, nonUTF8Fixture)
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := LoadDocument(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulates a setter that skipped its check: saved, "p\xff" would
+		// become "p\uFFFD" and replace the existing provider of that name.
+		d.authored.Providers["p\xff"] = ProviderConfig{BaseURL: "http://localhost:9"}
+		assertDiag(t, d.SaveReplace(path, d.Revision()), CodeRenderError, SubjectNone, "")
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("a refused save changed the file")
+		}
+	})
+}
+
+// Regression for #912: ProviderConfig.Timeout uses omitzero so saving a
+// Document does not materialize "timeout": "0s" onto untouched providers that
+// omitted the key, while explicit non-zero timeouts survive and explicit "0s"
+// normalizes to absent (same 5m default).
+func TestSaveOmitsZeroProviderTimeout(t *testing.T) {
+	raw := `{
+  "providers": {
+    "omitted": {"base_url": "http://localhost:11434"},
+    "explicit_zero": {"base_url": "http://localhost:11435", "timeout": "0s"},
+    "explicit_set": {"base_url": "http://localhost:11436", "timeout": "30s"}
+  },
+  "models": {
+    "a": {"name": "m1", "provider": "omitted", "type": "dense"},
+    "b": {"name": "m2", "provider": "explicit_set", "type": "dense"}
+  },
+  "defaults": {"chat": "a"}
+}`
+	d := loadTestDoc(t, raw)
+	path := d.Origin().Path
+
+	// Mutate something unrelated to providers (a default route).
+	if err := d.BindUseCase("chat", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SaveReplace(path, d.Revision()); err != nil {
+		t.Fatal(err)
+	}
+
+	savedProviders := func(t *testing.T, file string) map[string]map[string]json.RawMessage {
+		t.Helper()
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var top struct {
+			Providers map[string]map[string]json.RawMessage `json:"providers"`
+		}
+		if err := json.Unmarshal(data, &top); err != nil {
+			t.Fatalf("unmarshal saved json: %v", err)
+		}
+		return top.Providers
+	}
+
+	assertSaved := func(t *testing.T, file string) {
+		t.Helper()
+		providers := savedProviders(t, file)
+		if rawTimeout, has := providers["omitted"]["timeout"]; has {
+			t.Fatalf("untouched provider materialized timeout: %s", rawTimeout)
+		}
+		if rawTimeout, has := providers["explicit_zero"]["timeout"]; has {
+			t.Fatalf("explicit 0s provider kept timeout: %s", rawTimeout)
+		}
+		got, has := providers["explicit_set"]["timeout"]
+		if !has || string(got) != `"30s"` {
+			t.Fatalf("explicit_set timeout = %s (present=%v), want \"30s\"", got, has)
+		}
+
+		reloaded, err := Load(file)
+		if err != nil {
+			t.Fatalf("reload saved config: %v", err)
+		}
+		if got := reloaded.Provider("omitted").Timeout.Duration; got != 5*time.Minute {
+			t.Fatalf("reloaded omitted default timeout = %v, want 5m", got)
+		}
+		if got := reloaded.Provider("explicit_zero").Timeout.Duration; got != 5*time.Minute {
+			t.Fatalf("reloaded explicit_zero default timeout = %v, want 5m", got)
+		}
+		if got := reloaded.Provider("explicit_set").Timeout.Duration; got != 30*time.Second {
+			t.Fatalf("reloaded explicit_set timeout = %v, want 30s", got)
+		}
+	}
+
+	t.Run("SaveReplace", func(t *testing.T) {
+		assertSaved(t, path)
+	})
+
+	t.Run("SaveNew", func(t *testing.T) {
+		newPath := filepath.Join(t.TempDir(), "new.json")
+		if err := d.SaveNew(newPath); err != nil {
+			t.Fatal(err)
+		}
+		assertSaved(t, newPath)
+	})
+
+	t.Run("Marshal", func(t *testing.T) {
+		b, err := json.Marshal(ProviderConfig{BaseURL: "http://localhost:1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte(`"timeout"`)) {
+			t.Fatalf("marshaled zero-timeout ProviderConfig contains timeout: %s", b)
+		}
+	})
+
+	// Clearing a set timeout through the edit path must delete the key, not
+	// leave the raw "30s" behind: struct levels of the merge mirror authored
+	// known keys, so an omitted key counts as deleted.
+	t.Run("UpdateProviderClearsTimeout", func(t *testing.T) {
+		// A fresh document: SaveNew above moved d's origin to another file.
+		fresh := loadTestDoc(t, raw)
+		freshPath := fresh.Origin().Path
+		spec, err := fresh.AuthoredProvider("explicit_set")
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec.Timeout = Duration{}
+		if err := fresh.UpdateProvider("explicit_set", spec); err != nil {
+			t.Fatal(err)
+		}
+		if err := fresh.SaveReplace(freshPath, fresh.Revision()); err != nil {
+			t.Fatal(err)
+		}
+		if rawTimeout, has := savedProviders(t, freshPath)["explicit_set"]["timeout"]; has {
+			t.Fatalf("cleared timeout still saved: %s", rawTimeout)
+		}
+		reloaded, err := Load(freshPath)
+		if err != nil {
+			t.Fatalf("reload saved config: %v", err)
+		}
+		if got := reloaded.Provider("explicit_set").Timeout.Duration; got != 5*time.Minute {
+			t.Fatalf("reloaded cleared timeout = %v, want 5m", got)
+		}
+	})
+}
+
+// Same class as #912: Config.Models and Config.Defaults use omitempty so a
+// save never adds an empty "models" or "defaults" section the file did not
+// have; an explicit empty section normalizes to absent, and a populated one
+// survives.
+func TestSaveOmitsEmptyTopLevelSections(t *testing.T) {
+	const provider = `"providers": {"p": {"base_url": "http://localhost:1"}}`
+	cases := []struct {
+		name string
+		raw  string
+		want map[string]bool // top-level section -> present after save
+	}{
+		{"absent", `{` + provider + `}`,
+			map[string]bool{"models": false, "defaults": false}},
+		{"explicit empty", `{` + provider + `, "models": {}, "defaults": {}}`,
+			map[string]bool{"models": false, "defaults": false}},
+		{"populated", `{` + provider + `, "models": {"a": {"name": "m", "provider": "p", "type": "dense"}}, "defaults": {"chat": "a"}}`,
+			map[string]bool{"models": true, "defaults": true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := loadTestDoc(t, tc.raw)
+			replacePath := d.Origin().Path
+			if err := d.SaveReplace(replacePath, d.Revision()); err != nil {
+				t.Fatal(err)
+			}
+			newPath := filepath.Join(t.TempDir(), "new.json")
+			if err := d.SaveNew(newPath); err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range []string{replacePath, newPath} {
+				data, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var top map[string]json.RawMessage
+				if err := json.Unmarshal(data, &top); err != nil {
+					t.Fatalf("unmarshal saved json: %v", err)
+				}
+				for section, want := range tc.want {
+					if got, has := top[section]; has != want {
+						t.Fatalf("%s: %q present=%v (%s), want present=%v", filepath.Base(file), section, has, got, want)
+					}
+				}
+				if _, err := Load(file); err != nil {
+					t.Fatalf("reload %s: %v", filepath.Base(file), err)
+				}
+			}
+		})
+	}
+
+	t.Run("Marshal", func(t *testing.T) {
+		b, err := json.Marshal(Config{Providers: map[string]ProviderConfig{"p": {BaseURL: "http://localhost:1"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte(`"models"`)) || bytes.Contains(b, []byte(`"defaults"`)) {
+			t.Fatalf("marshaled Config with empty sections contains them: %s", b)
+		}
+	})
 }

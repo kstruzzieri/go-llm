@@ -340,7 +340,7 @@ func TestThinkReplacementFailurePreservesOptions(t *testing.T) {
 	tool.name = ""
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/think high")
-	if got := out.String(); got != "think: golem: tool with empty name\n" {
+	if got := out.String(); got != "think: the thinking setting could not be applied\n" {
 		t.Fatalf("output = %q", got)
 	}
 	assertThinkOptions(t, sess.runtime.ModelOptions(), &falseValue, "")
@@ -383,7 +383,7 @@ func TestThinkUnavailableStates(t *testing.T) {
 		_, _ = dispatchSlash(context.Background(), &out, sess, "/think")
 		_, _ = dispatchSlash(context.Background(), &out, sess, "/think default")
 		_, _ = dispatchSlash(context.Background(), &out, sess, "/think high")
-		if got := out.String(); got != "think: default (model decides)\nthink: default (model decides)\nthink: golem: runtime is closed\n" {
+		if got := out.String(); got != "think: default (model decides)\nthink: default (model decides)\nthink: golem's runtime has already shut down\n" {
 			t.Fatalf("output = %q", got)
 		}
 		assertThinkOptions(t, sess.runtime.ModelOptions(), nil, "")
@@ -412,7 +412,7 @@ func TestThinkCancellationBeforeReplacePreservesOptions(t *testing.T) {
 	reg.onLookup = cancel
 	var out strings.Builder
 	_, _ = dispatchSlash(ctx, &out, sess, "/think high")
-	if got := out.String(); got != "think: context canceled\n" {
+	if got := out.String(); got != "think: interrupted\n" {
 		t.Fatalf("output = %q", got)
 	}
 	assertThinkOptions(t, sess.runtime.ModelOptions(), &falseValue, "")
@@ -428,7 +428,7 @@ func TestThinkAlreadyCanceledSkipsResolution(t *testing.T) {
 	cancel()
 	var out strings.Builder
 	_, _ = dispatchSlash(ctx, &out, sess, "/think high")
-	if got := out.String(); got != "think: context canceled\n" {
+	if got := out.String(); got != "think: interrupted\n" {
 		t.Fatalf("output = %q", got)
 	}
 	if len(reg.lookupCalls) != 0 || len(reg.lookupAnyCalls) != 0 || tool.calls.Load() != 0 {

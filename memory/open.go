@@ -30,27 +30,35 @@ const (
 // itself (0600), re-chmodding an existing file so a previously-loosened DB
 // is re-secured on open. Existing parent directories are left alone because
 // DB paths may live under shared/user-configured directories. path may be any
-// input sqlitedsn.Resolve accepts; the file prepared is the one SQLite opens
-// for it, and an input naming no file (an in-memory database) prepares
-// nothing.
+// input the package's openers accept; the file prepared is the one SQLite
+// opens for it, and an input naming no file (an in-memory database) prepares
+// nothing. A caller that already resolved path uses PrepareResolvedDBFile.
 func PrepareDBFile(path string) error {
 	disk, err := diskPath(path)
-	if err != nil || disk == "" {
+	if err != nil {
 		return err
 	}
-	return prepareDiskFile(disk)
+	return PrepareResolvedDBFile(disk)
 }
 
-// diskPath is the file SQLite opens for path, "" for none (#648).
+// diskPath is the file SQLite opens for path, "" for none (#648, #891).
 func diskPath(path string) (string, error) {
-	_, disk, err := sqlitedsn.Resolve(path, 0)
+	t, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite})
 	if err != nil {
 		return "", fmt.Errorf("memory: resolve db %q: %w", path, err)
 	}
-	return disk, nil
+	return t.Disk, nil
 }
 
-func prepareDiskFile(disk string) error {
+// PrepareResolvedDBFile is PrepareDBFile without the resolution: disk must
+// already be the file SQLite opens (the Disk go-llm's internal/sqlitedsn
+// resolver returned), and it is prepared exactly as given, so the file
+// prepared is the one the caller checked and opens (#891). "" (an input
+// naming no file) prepares nothing.
+func PrepareResolvedDBFile(disk string) error {
+	if disk == "" {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(disk), dbDirMode); err != nil {
 		return fmt.Errorf("memory: create db dir %q: %w", filepath.Dir(disk), err)
 	}
@@ -74,8 +82,8 @@ func prepareDiskFile(disk string) error {
 // including replacements database/sql opens after a context-cancelled
 // statement, a 5s busy_timeout. The file prepared and secured is the one
 // SQLite opens for path, which can differ from path itself for a file: URI,
-// ".." after a symlink, or a symlinked final component; sqlitedsn.Resolve
-// computes it before anything is created, so an input it rejects is never
+// ".." after a symlink, or a symlinked final component. path is resolved
+// once, before anything is created, so an input the resolver rejects is never
 // created, and the open fails if SQLite then reports a different file. The WAL
 // switch retries within that timeout, or until ctx's deadline if sooner, when
 // another opener races it, and the open fails if the connection cannot use WAL
@@ -87,36 +95,42 @@ func OpenHardenedDB(ctx context.Context, path string) (*sql.DB, error) {
 	return db, err
 }
 
+// OpenHardenedDBDisk is OpenHardenedDB that also returns the file SQLite
+// opened ("" for an in-memory input), so a caller places files beside the
+// file it opened without resolving path again (#891).
+func OpenHardenedDBDisk(ctx context.Context, path string) (*sql.DB, string, error) {
+	return openHardenedDB(ctx, path)
+}
+
 // openHardenedDB is OpenHardenedDB that also returns the file SQLite opened
 // ("" for an in-memory database).
 func openHardenedDB(ctx context.Context, path string) (*sql.DB, string, error) {
-	dsn, disk, err := sqlitedsn.Resolve(path, 5*time.Second)
+	t, err := sqlitedsn.ResolveTarget(path, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
 	if err != nil {
 		return nil, "", fmt.Errorf("memory: open db %q: %w", path, err)
 	}
-	if disk != "" {
-		if err := prepareDiskFile(disk); err != nil {
-			return nil, "", err
-		}
+	disk := t.Disk
+	if err := PrepareResolvedDBFile(disk); err != nil {
+		return nil, "", err
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", t.DSN)
 	if err != nil {
 		return nil, "", fmt.Errorf("memory: open db %q: %w", path, err)
 	}
 	db.SetMaxOpenConns(1)
 	if err := sqlitedsn.CheckMainFile(ctx, db, disk); err != nil {
 		_ = db.Close()
-		_ = secureDiskFiles(disk)
+		_ = SecureResolvedDBFiles(disk)
 		return nil, "", fmt.Errorf("memory: open db %q: %w", path, err)
 	}
 	if err := sqlitedsn.EnableWAL(ctx, db); err != nil {
 		_ = db.Close()
-		_ = secureDiskFiles(disk)
+		_ = SecureResolvedDBFiles(disk)
 		return nil, "", fmt.Errorf("memory: db PRAGMA journal_mode=WAL: %w", err)
 	}
 	// Sidecars an older run left loose keep their bits when SQLite reopens
 	// them; secure them now rather than at the caller's first SecureDBFiles.
-	if err := secureDiskFiles(disk); err != nil {
+	if err := SecureResolvedDBFiles(disk); err != nil {
 		_ = db.Close()
 		return nil, "", err
 	}
@@ -129,17 +143,23 @@ func openHardenedDB(ctx context.Context, path string) (*sql.DB, string, error) {
 // migrations and after every write: SQLite gives a new sidecar the DB file's
 // mode, but a sidecar left with looser bits (by an older run or a looser DB
 // file) keeps them.
-// path may be any input sqlitedsn.Resolve accepts: the files secured are the
-// ones SQLite opens for it, and an in-memory input secures nothing.
+// path may be any input the package's openers accept: the files secured are
+// the ones SQLite opens for it, and an in-memory input secures nothing. A
+// caller that already resolved path uses SecureResolvedDBFiles.
 func SecureDBFiles(path string) error {
 	disk, err := diskPath(path)
 	if err != nil {
 		return err
 	}
-	return secureDiskFiles(disk)
+	return SecureResolvedDBFiles(disk)
 }
 
-func secureDiskFiles(disk string) error {
+// SecureResolvedDBFiles is SecureDBFiles without the resolution: disk must
+// already be the file SQLite opens (the Disk go-llm's internal/sqlitedsn
+// resolver returned), and it and its -wal/-shm sidecars are secured exactly
+// as named, never resolved again (#891). "" (an input naming no file)
+// secures nothing.
+func SecureResolvedDBFiles(disk string) error {
 	if disk == "" {
 		return nil
 	}
@@ -183,10 +203,14 @@ type RecordRuntime struct {
 func (r *RecordRuntime) Store() *MemoryRecordStore { return r.store }
 
 // Secure re-chmods the DB file and sidecars (per-write invariant).
-func (r *RecordRuntime) Secure() error { return SecureDBFiles(r.dbPath) }
+func (r *RecordRuntime) Secure() error { return SecureResolvedDBFiles(r.dbPath) }
 
 // Close closes the underlying database handle.
 func (r *RecordRuntime) Close() error { return r.db.Close() }
+
+// secureRecordFiles re-secures the database files after a successful build;
+// injectable only for tests of a failure after initialization commits.
+var secureRecordFiles = SecureResolvedDBFiles
 
 // OpenRecordStore opens path hardened, runs the package migrations, and
 // re-secures the files migrations may have (re)created. Any failure closes
@@ -194,25 +218,35 @@ func (r *RecordRuntime) Close() error { return r.db.Close() }
 // credentials, the signing keys live in a ".keys" directory beside the
 // database file SQLite opens, so an input naming no file is refused.
 func OpenRecordStore(ctx context.Context, path string, config RecordStoreConfig) (*RecordRuntime, error) {
-	db, disk, err := openHardenedDB(ctx, path)
+	return openRecordStore(ctx, path, config, openHardenedDB)
+}
+
+// openRecordStore is OpenRecordStore with the open injected: the key folder
+// comes from the file that open reports, never from resolving path again.
+func openRecordStore(ctx context.Context, path string, config RecordStoreConfig, open func(context.Context, string) (*sql.DB, string, error)) (rt *RecordRuntime, err error) {
+	db, disk, err := open(ctx, path)
 	if err != nil {
 		return nil, err
 	}
-	if config.KeyDir == "" && config.Signer == nil && config.Verifiers == nil {
-		if config.KeyDir, err = DefaultRecordKeyDir(path); err != nil {
+	// Until the runtime owns db, close it and best-effort re-secure disk
+	// files on every exit, including a panic from config.OnKeyCreated:
+	// migrations may have created loose sidecars before failing.
+	defer func() {
+		if rt == nil {
 			_ = db.Close()
+			_ = SecureResolvedDBFiles(disk)
+		}
+	}()
+	if config.KeyDir == "" && config.Signer == nil && config.Verifiers == nil {
+		if config.KeyDir, err = RecordKeyDirFor(path, disk); err != nil {
 			return nil, err
 		}
 	}
 	store, err := NewMemoryRecordStore(ctx, db, config)
 	if err != nil {
-		_ = db.Close()
-		// Best-effort: migrations may have created loose sidecars before failing.
-		_ = secureDiskFiles(disk)
 		return nil, err
 	}
-	if err := secureDiskFiles(disk); err != nil {
-		_ = db.Close()
+	if err := secureRecordFiles(disk); err != nil {
 		return nil, err
 	}
 	return &RecordRuntime{store: store, db: db, dbPath: disk}, nil
@@ -229,6 +263,14 @@ func DefaultRecordKeyDir(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return RecordKeyDirFor(path, disk)
+}
+
+// RecordKeyDirFor is DefaultRecordKeyDir for a caller that already resolved
+// path: disk is the file SQLite opens for it (OpenHardenedDBDisk's result, ""
+// for an in-memory input, which is refused). The pre-#648 lookup is
+// path + ".keys" relative to the working folder at the call.
+func RecordKeyDirFor(path, disk string) (string, error) {
 	if disk == "" {
 		return "", fmt.Errorf("memory: record store %q names no database file to keep signing keys beside; set RecordStoreConfig.KeyDir or inject credentials", path)
 	}
@@ -263,5 +305,19 @@ func checkLegacyKeyDir(path, keyDir string) error {
 	if !legacyInfo.IsDir() {
 		return nil
 	}
-	return fmt.Errorf("memory: signing keys for %q are in %q, where go-llm kept them before it resolved database paths (#648); move that directory to %q (mv %q %q) and reopen", path, legacy, keyDir, legacy, keyDir)
+	return &LegacyKeyDirError{Path: path, Legacy: legacy, KeyDir: keyDir}
+}
+
+// LegacyKeyDirError is the refusal DefaultRecordKeyDir (and so
+// OpenRecordStore) returns while a record store's signing keys are still in
+// Legacy, the directory derived from the raw database path Path, where go-llm
+// kept them before #648. The operator moves Legacy to KeyDir, beside the file
+// SQLite opens, and reopens.
+type LegacyKeyDirError struct {
+	Path, Legacy, KeyDir string
+}
+
+// Error names both directories and the move to make.
+func (e *LegacyKeyDirError) Error() string {
+	return fmt.Sprintf("memory: signing keys for %q are in %q, where go-llm kept them before it resolved database paths (#648); move that directory to %q (mv %q %q) and reopen", e.Path, e.Legacy, e.KeyDir, e.Legacy, e.KeyDir)
 }

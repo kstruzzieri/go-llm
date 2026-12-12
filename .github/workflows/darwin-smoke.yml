@@ -19,15 +19,49 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed paths
+        id: scope
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = main ]; then
+            tier=full
+          else
+            rc=0
+            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
+            case "$rc" in
+              0)
+                # The base commit's classifier, never the checkout's copy.
+                scope="$(mktemp)"
+                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
+                bash "$scope" "$BASE" >"$scope.out"
+                tier=''
+                for t in skip docs full; do
+                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
+                done
+                rm -f "$scope" "$scope.out"
+                ;;
+              1) tier=full ;;
+              *) echo "::error::git diff failed with status $rc"; exit 1 ;;
+            esac
+          fi
+          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
 
       - name: Changelog script self-test
         run: ./scripts/test-changelog-fold
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        if: steps.scope.outputs.tier != 'skip'
         with:
           go-version-file: go.mod
 
       - name: Compile smoke
+        if: steps.scope.outputs.tier != 'skip'
         run: go test -run '^$' ./...
 
       # Native darwin runtime coverage for background command execution
@@ -35,17 +69,20 @@ jobs:
       # paths that kill and reap real process groups, and the #481 exit
       # observer regressions (a child that exits before registration).
       - name: Background exec runtime
+        if: steps.scope.outputs.tier != 'skip'
         run: go test -race -run 'TestBackground(Process|Manager)|TestRunBackground|TestJobs|TestProcessExitObserver' ./agent/tools ./cmd/golem
 
       # Workspace mutation boundary (#552) on APFS: the case/normalization
       # alias suites skip on case-sensitive Linux filesystems, and the Darwin
       # O_SEARCH / RENAME_EXCL descriptor paths differ from Linux.
       - name: Workspace mutation boundary
+        if: steps.scope.outputs.tier != 'skip'
         run: go test -race -count=1 -run '^TestMutation' ./agent/tools ./cmd/golem
 
       # The containment inventory's darwin-host profile: every mandatory ref
       # must run and pass natively, no skip allowed (#452).
       - name: Containment inventory (darwin-host)
+        if: steps.scope.outputs.tier != 'skip'
         env:
           GO_LLM_CI_COMMIT: ${{ github.sha }}
           GO_LLM_CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -57,6 +94,7 @@ jobs:
       # proof, parser and fallback tests. The foreign-filesystem fixture is
       # optional and is deliberately outside this selection.
       - name: APFS stored spelling
+        if: steps.scope.outputs.tier != 'skip'
         shell: bash
         run: |
           go test -race -count=1 -v -run '^(TestStoredNameFS|TestParseStoredEntry|TestCanonicalName(Stored|Hardlink|Symlink|APFS)|TestCanonicalPathForUndoUsesStoredName|TestProvenSpellingFallbacks)' ./agent/tools | tee "$RUNNER_TEMP/apfs-spelling.txt"
@@ -79,6 +117,7 @@ jobs:
       # so does any count of passing tests other than the four (a rename
       # would otherwise run nothing and pass).
       - name: Credential tripwire aliases
+        if: steps.scope.outputs.tier != 'skip'
         shell: bash
         run: |
           go test -race -count=1 -v -run '^TestCredentialAlias' ./agent/tools | tee "$RUNNER_TEMP/credential-alias.txt"
@@ -99,6 +138,7 @@ jobs:
       # prefix, so Linux CI skips or cannot reach them. A skip fails the step,
       # and so does a missing pass of the production-path alias test.
       - name: Scratch source binding
+        if: steps.scope.outputs.tier != 'skip'
         shell: bash
         run: |
           go test -race -count=1 -v -run '^TestScratchSource' ./agent/tools | tee "$RUNNER_TEMP/scratch-source.txt"
@@ -111,12 +151,33 @@ jobs:
             exit 1
           fi
 
+      # Scratch error text names no file the command chose: the cleanup case
+      # plants an immutable file (chflags uchg) and the full-directory case an
+      # ACL deny (chmod +a), both macOS-only, so Linux CI skips them. A skip
+      # fails the step, and so does a missing pass of either test.
+      - name: Scratch error paths
+        if: steps.scope.outputs.tier != 'skip'
+        shell: bash
+        run: |
+          go test -race -count=1 -v -run '^(TestScratchErrorsHideCommandChosenNames|TestScratchCleanupReportsOpenFailureOfFullDirectory)$' ./agent/tools | tee "$RUNNER_TEMP/scratch-error-paths.txt"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/scratch-error-paths.txt"; then
+            echo "::error::scratch error path tests skipped on macOS"
+            exit 1
+          fi
+          for want in 'TestScratchErrorsHideCommandChosenNames/cleanup' 'TestScratchCleanupReportsOpenFailureOfFullDirectory'; do
+            if ! grep -q -- "--- PASS: $want " "$RUNNER_TEMP/scratch-error-paths.txt"; then
+              echo "::error::$want did not pass (renamed or not selected)"
+              exit 1
+            fi
+          done
+
       # golem ops -watch on a real Darwin PTY (#654): screen and cursor
       # restored on exit, on SIGINT and on SIGTERM, frames that follow a
       # resize, and Ctrl-Z job control in helper processes, with and without
       # a job-control session. Linux CI runs the same tests. A rename would
       # match nothing and pass, so the step requires exactly the five to pass.
       - name: golem ops -watch PTY
+        if: steps.scope.outputs.tier != 'skip'
         shell: bash
         run: |
           go test -race -count=1 -v -run '^TestOpsWatch(RealPTY|Job)' ./cmd/golem | tee "$RUNNER_TEMP/ops-watch-pty.txt"
@@ -126,6 +187,14 @@ jobs:
             exit 1
           fi
 
+      # #722 supports the standalone Command Line Tools. Select them on this
+      # disposable runner before either broad suite invokes the system shims.
+      - name: Select standalone Command Line Tools
+        if: steps.scope.outputs.tier != 'skip'
+        run: |
+          sudo /usr/bin/xcode-select --switch /Library/Developer/CommandLineTools
+          test -L /private/var/select/developer_dir
+
       # Real Seatbelt confinement (#442). GO_LLM_REQUIRE_SEATBELT=1 turns a
       # skip into a hard failure, so a runner that cannot apply Seatbelt (a
       # nested sandbox) fails the gate rather than silently passing. The
@@ -134,15 +203,45 @@ jobs:
       # rest under the detector. ./golem adds the native-session tests that
       # need this backend (TestNativeBackend*) or this filesystem
       # (TestSeatbeltSession*, case-insensitive APFS) (#576).
+      # GO_LLM_REQUIRE_PRIVILEGED_FIXTURES=1 makes the post-run check's
+      # foreign-owner and system-lock leaves (#885) fail instead of skip when
+      # `sudo -n` is unavailable. Only their fixture coordinator uses sudo;
+      # the check itself runs as the runner's ordinary user, which the
+      # tests assert.
       - name: Seatbelt confinement (non-race)
+        if: steps.scope.outputs.tier != 'skip'
         env:
           GO_LLM_REQUIRE_SEATBELT: "1"
+          GO_LLM_REQUIRE_PRIVILEGED_FIXTURES: "1"
         run: go test -count=1 -run '^(TestSeatbelt|TestSBPL|TestProbeSeatbelt|TestScratchSeatbelt|TestNewExecBackendSeatbelt|TestNativeBackend)' ./agent/tools ./golem
 
       - name: Seatbelt confinement (race)
+        if: steps.scope.outputs.tier != 'skip'
         env:
           GO_LLM_REQUIRE_SEATBELT: "1"
+          GO_LLM_REQUIRE_PRIVILEGED_FIXTURES: "1"
         run: go test -race -count=1 -run '^(TestSeatbelt|TestSBPL|TestProbeSeatbelt|TestScratchSeatbelt|TestNewExecBackendSeatbelt|TestNativeBackend)' ./agent/tools ./golem
+
+      # Declared toolchain roots (#722) end to end: go build and go test with
+      # an offline module cache, python3, git and VCS stamping through Golem
+      # turns, and a denial with the active selection link's metadata grant
+      # removed. Require all three tests to pass without a skip.
+      - name: Declared toolchain roots
+        if: steps.scope.outputs.tier != 'skip'
+        shell: bash
+        env:
+          GO_LLM_REQUIRE_SEATBELT: "1"
+        run: |
+          set -o pipefail; go test -count=1 -timeout 300s -v -run '^(TestNativeBackend(ToolchainGoBuildAndTest|DeveloperTools)|TestSeatbeltDeveloperLinkLiterals)$' ./agent/tools ./golem | tee "$RUNNER_TEMP/toolchain-roots.txt"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/toolchain-roots.txt"; then
+            echo "::error::declared toolchain tests skipped: a skip is not evidence"
+            exit 1
+          fi
+          passed=$(grep -cE -- '^--- PASS: Test' "$RUNNER_TEMP/toolchain-roots.txt" || true)
+          if [ "$passed" -ne 3 ]; then
+            echo "::error::expected 3 passing top-level declared toolchain tests, saw $passed"
+            exit 1
+          fi
 
       # The Seatbelt backend's native spawner (#712), unsandboxed: no launchd
       # connection in the child, the registered-port guard, signal and
@@ -152,6 +251,7 @@ jobs:
       # subtests (23 top-level tests). A rename would otherwise run nothing
       # and pass.
       - name: Native spawner (race)
+        if: steps.scope.outputs.tier != 'skip'
         shell: bash
         run: |
           go test -race -count=1 -v -run '^(TestNativeCmd|TestUnixRunner|TestMach|TestInspectMachState|TestEnsureRegisteredPorts)' ./agent/tools | tee "$RUNNER_TEMP/native-spawner.txt"
@@ -174,6 +274,7 @@ jobs:
       # start, child Mach state, reattach, kickstart, enable/disable) plus
       # the print test's parent.
       - name: Seatbelt launchd (opt-in)
+        if: steps.scope.outputs.tier != 'skip'
         shell: bash
         env:
           GO_LLM_REQUIRE_SEATBELT: "1"
@@ -196,6 +297,7 @@ jobs:
       # A rename would match nothing and pass, so the step requires exactly
       # this OS's top-level tests to pass and none to skip.
       - name: Golem native wiring (non-race)
+        if: steps.scope.outputs.tier != 'skip'
         shell: bash
         env:
           GO_LLM_REQUIRE_SEATBELT: "1"
@@ -206,13 +308,13 @@ jobs:
             exit 1
           fi
           passed=$(grep -cE -- '^--- PASS: TestNativeWiring[A-Za-z]+ ' "$RUNNER_TEMP/native-wiring-darwin.txt" || true)
-          if [ "$passed" -ne 10 ]; then
-            echo "::error::expected 10 passing top-level native wiring tests, saw $passed"
+          if [ "$passed" -ne 11 ]; then
+            echo "::error::expected 11 passing top-level native wiring tests, saw $passed"
             exit 1
           fi
 
       - name: Upload native wiring evidence
-        if: always()
+        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier != 'skip'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-wiring-darwin
@@ -222,8 +324,10 @@ jobs:
       # The containment inventory's seatbelt profile, without race: its
       # helper-process legs skip under race instrumentation (#452).
       - name: Containment inventory (seatbelt)
+        if: steps.scope.outputs.tier != 'skip'
         env:
           GO_LLM_REQUIRE_SEATBELT: "1"
+          GO_LLM_REQUIRE_PRIVILEGED_FIXTURES: "1"
           GO_LLM_CI_COMMIT: ${{ github.sha }}
           GO_LLM_CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -231,7 +335,7 @@ jobs:
           GO_LLM_CI_TREE="$tree" go run ./internal/containmentinv/check -inventory docs/security/containment-inventory.json -profile seatbelt -evidence-out "$RUNNER_TEMP/containment-seatbelt.json"
 
       - name: Upload containment evidence
-        if: always()
+        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier != 'skip'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: containment-darwin

@@ -200,7 +200,7 @@ Golem returns a completed answer alongside `golem.ErrSessionPersistence` and the
 underlying conflict if the raw turn could not be saved. Its terminal event is
 `run.failed` with code `session_conflict`; it does not automatically retry or
 replay tools. The CLI REPL reports such a turn as an error rather than a
-"session not saved" warning. SQLite busy errors, including lock timeouts, are
+"the session could not be saved" warning. SQLite busy errors, including lock timeouts, are
 treated the same way and retain their original database error rather than
 becoming CAS conflicts: both mean another writer holds or advanced the session,
 unlike an environmental disk failure, which stays a warning. Only the REPL
@@ -361,6 +361,34 @@ reports the option.
 A conversation that has history and no record, whether saved before this version
 or by a `SessionStore` that drops the field, reads as unknown for its lifetime.
 Under strict approval every consequential action in it needs a fresh approval.
+
+## Native sandbox and declared toolchain roots
+
+`tools.SandboxConfig` is the permission ceiling for a sandboxed exec runtime. Both `SandboxRuntimeSeatbelt` (macOS, #722) and `SandboxRuntimeBwrap` (Linux, #883) can run a toolchain that lives outside the workspace from folders the host declares. `ReadOnlyRoots`, `Env` and `TempEnv` work on both Seatbelt and Bubblewrap; `DeveloperDirectory` is macOS Seatbelt only (Bubblewrap refuses it with `ErrSandboxPolicy`). The host runtime refuses all four fields with `ErrSandboxPolicy`, as do the public constructors.
+
+| Field | Platforms | Meaning |
+|---|---|---|
+| `ReadOnlyRoots []string` | Seatbelt, Bubblewrap | Canonical folders commands may read and run, never write. Under Bubblewrap a Unix socket inside one stays connectable even with network denied. |
+| `DeveloperDirectory string` | Seatbelt only | `""` is off. Otherwise a canonical folder declared like a root; commands also get `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and `PYTHONDONTWRITEBYTECODE=1`, and construction runs the selection-link ownership check. |
+| `Env []SandboxEnv` | Seatbelt, Bubblewrap | Variables from a closed table: `GOMODCACHE` (inside a declared root), `GOPROXY=off`, `GOTOOLCHAIN=local`, `GOFLAGS=-buildvcs=false`. Anything else is refused. |
+| `TempEnv []string` | Seatbelt, Bubblewrap | Variables pointed into each command's private temp; `GOCACHE` becomes `<private temp>/gocache` (`/tmp/gocache` under Bubblewrap). |
+
+Helpers:
+
+- `SandboxConfig.Clone()` returns a copy that shares no slice with the original; copy before you keep or mutate a config.
+- `SandboxConfig.EffectiveEnv(privateTemp)` returns, sorted, every `NAME=value` the backend adds. Pass `"<private temp>"` to display it; the preview and `golem.CommandPermissions.Env` use it.
+- `tools.CanonicalToolchainRoot(path)` returns the canonical spelling (symlinks resolved, filesystem spelling) that a declared root must use. Pass the original path before building the config. The helper rejects any `..` component before cleaning or resolving symlinks. The config pins the resolved folder: retargeting the link you resolved changes nothing until you resolve again and rebuild, with a new key and approval. A root whose own path later becomes a link, or that disappears, fails the next construction.
+- `tools.ActiveDeveloperDirectory(ctx)` (macOS) runs `xcode-select -p` with `DEVELOPER_DIR` removed, under a timeout, and returns the canonical standalone Command Line Tools directory. An Xcode bundle selection returns an error that wraps `ErrSandboxPolicy` and `errors.ErrUnsupported`.
+
+`PATH` is not a field: a library host must put `GOROOT/bin` on its own process `PATH`, and `PATH` is refused in `Env`.
+
+`golem.CommandPermissions` reports `ReadOnlyRoots`, `DeveloperDirectory` and `Env` for display.
+
+The limits are the CLI's, stated in [Declared toolchain roots under Seatbelt](golem.md#declared-toolchain-roots-under-seatbelt): declared roots are paths, not guarded copies, so their contents are the host's responsibility and a process outside the library can change them; admission excludes specific credential and go-llm folders, which is not a proof that a declared folder holds nothing sensitive; and the developer-directory link check is not the confinement boundary, the declared and admitted folder is.
+
+Seatbelt also lets each command read its approved program's own linked libraries (#923), one file each, under the limits in [Linked libraries under Seatbelt](golem.md#linked-libraries-under-seatbelt). Those limits know only the places the backend can name as writable by the model: the workspace, the source a scratch run was copied from and the temp base. A host whose agent can also write elsewhere during the same session (another tool, an MCP server) must treat a program written there as the model's: its load commands are read, and it can obtain any single-named Mach-O library for this CPU outside the excluded stores. The `SandboxConfig` doc comment says the same.
+
+When a Seatbelt command's error output carries one of dyld's blocked-load markers, the tool result carries `tools.SeatbeltLoadBlockedNote` as a note line, and a receiver installed with `tools.WithSandboxNotice` gets the same fixed text, which names no path. A host can compare a notice to it exactly and print its own advice, as Golem does with `-sandbox-read-root`. A command can print the marker itself, so treat the note as a reason to look, not as proof the sandbox blocked a load.
 
 ## RAG Details
 

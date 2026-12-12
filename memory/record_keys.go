@@ -36,11 +36,55 @@ type RecordStoreConfig struct {
 	KeyDir     string
 	Writer     RecordWriter
 	Initialize bool
+
+	// OnKeyCreated, when non-nil, is called once with the new key ID as soon
+	// as this open publishes a filesystem identity in KeyDir: before retained
+	// verifiers load, the identity is challenged, legacy records import, the
+	// initialization commits, or OpenRecordStore re-secures the files. It is
+	// called even when the open then fails, since the key stays on disk. It
+	// runs while the initialization holds the database write lock, so it
+	// must return quickly (log or record the ID) and must not use the store's
+	// database.
+	OnKeyCreated func(keyID string)
 }
 
 // ErrIncompleteInitialization requires operator recovery: the filesystem
 // identity exists but the database has no committed signing initialization.
+// The returned error wraps it and names that identity's key ID.
 var ErrIncompleteInitialization = errors.New("memory: signing initialization incomplete; operator recovery required")
+
+// IncompleteInitializationError identifies the existing filesystem key when
+// the database has no committed signing initialization.
+type IncompleteInitializationError struct {
+	KeyID string // public ID of the existing signing key
+}
+
+// Error names the incomplete initialization and the key that needs recovery.
+func (e *IncompleteInitializationError) Error() string {
+	return fmt.Sprintf("%s (key %s)", ErrIncompleteInitialization, e.KeyID)
+}
+
+// Unwrap preserves the ErrIncompleteInitialization sentinel for callers.
+func (e *IncompleteInitializationError) Unwrap() error { return ErrIncompleteInitialization }
+
+// ErrSigningIdentity is matched (errors.Is) by a NewMemoryRecordStore or
+// OpenRecordStore failure in its signing identity: loading, creating or
+// checking the keys in KeyDir and their retained verifiers, or the injected
+// credentials. A database or context failure never matches it. Matching it
+// changes no error's text.
+var ErrSigningIdentity = errors.New("memory: signing identity failure")
+
+// signingIdentityError marks err for ErrSigningIdentity, keeping its text and
+// chain.
+type signingIdentityError struct{ err error }
+
+func (e *signingIdentityError) Error() string        { return e.err.Error() }
+func (e *signingIdentityError) Unwrap() error        { return e.err }
+func (e *signingIdentityError) Is(target error) bool { return target == ErrSigningIdentity }
+
+// loadOrCreateRecordKey is injectable only for tests of failures after a key
+// is published.
+var loadOrCreateRecordKey = signing.LoadOrCreateEd25519
 
 func (c RecordStoreConfig) origin() (string, error) {
 	switch c.Writer {
@@ -135,7 +179,12 @@ func (s *MemoryRecordStore) initializeSigning(ctx context.Context, config Record
 // configureSigning loads or creates the filesystem identity, or takes the
 // injected pair, challenges it, and installs it on s. It reports whether it
 // created the identity. It must not use s.db; see initializeSigning.
-func (s *MemoryRecordStore) configureSigning(ctx context.Context, config RecordStoreConfig, initialized bool) (bool, error) {
+func (s *MemoryRecordStore) configureSigning(ctx context.Context, config RecordStoreConfig, initialized bool) (_ bool, err error) {
+	defer func() {
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			err = &signingIdentityError{err: err}
+		}
+	}()
 	if initialized && config.Initialize {
 		return false, errors.New("memory: record signing initialization already complete")
 	}
@@ -147,13 +196,24 @@ func (s *MemoryRecordStore) configureSigning(ctx context.Context, config RecordS
 		if initialized {
 			current, err = signing.LoadEd25519(currentPath)
 		} else {
-			current, created, err = signing.LoadOrCreateEd25519(currentPath)
+			current, created, err = loadOrCreateRecordKey(currentPath)
+			if created {
+				// Announce before anything else can fail: the key is on disk
+				// whatever this open does next.
+				id := signing.PublishedKeyIDOf(err)
+				if err == nil {
+					id = current.KeyID()
+				}
+				if id != "" && config.OnKeyCreated != nil {
+					config.OnKeyCreated(id)
+				}
+			}
 		}
 		if err != nil {
 			return false, fmt.Errorf("memory: load signing identity: %w", err)
 		}
 		if !initialized && !created {
-			return false, ErrIncompleteInitialization
+			return false, &IncompleteInitializationError{KeyID: current.KeyID()}
 		}
 		config.Signer = current
 		config.Verifiers, err = loadRecordVerifiers(config.KeyDir, current.Verifier())

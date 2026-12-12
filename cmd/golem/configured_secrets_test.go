@@ -25,7 +25,7 @@ import (
 const (
 	sensitiveFixedMessage   = "run blocked: sensitive content detected"
 	sensitiveTraceWarning   = "warning: trace not written: sensitive content detected"
-	sessionNotSavedWarnLead = "warning: session not saved:"
+	sessionNotSavedWarnLead = "warning: the session could not be saved"
 )
 
 // configuredSecretFixture is a synthetic stand-in for a configured credential.
@@ -331,8 +331,16 @@ func TestConfiguredSecretsJoinedErrorsPresentFixedMessage(t *testing.T) {
 						t.Error("a checkpoint line was printed after a sensitive block")
 					}
 				}
-			} else if !leaksFixture(out.String()) {
-				t.Error("control printed no joined cause, so the leak check above could not fail")
+			} else {
+				// The control's error carries the fixture, so a line that
+				// printed the error's text would trip the leak check above;
+				// no turn line prints it.
+				if !leaksFixture(err.Error()) {
+					t.Error("control error carries no joined cause, so the leak check above could not fail")
+				}
+				if leaksFixture(out.String()) {
+					t.Error("a control line printed the joined cause")
+				}
 			}
 			if writer == nil {
 				return
@@ -528,13 +536,14 @@ func TestConfiguredSecretsEmptySetSessionRuns(t *testing.T) {
 	value := configuredSecretFixture()
 	writeConfiguredProbe(t, fx.root, value)
 	fx.primary.chatResponse = configuredScript(value)
-	stderr := fx.withSession(t, []string{"-interceptors", "-dispatch"}, func(t *testing.T, sess *replSession) {
+	fx.withSession(t, []string{"-interceptors", "-dispatch"}, func(t *testing.T, sess *replSession) {
 		for _, o := range sessionSurfaces(t, sess, fx.primary) {
 			checkConfiguredRun(t, o, exposesResult, "")
 		}
 		checkConfiguredRun(t, dispatchObservation(t, sess, fx.primary), exposesScore, "")
 	})
-	if lines := strings.Split(strings.TrimSpace(stderr), "\n"); !slices.Contains(lines, fullNoticeLine) {
+	// #857: the chain line is a -v detail printed at the transition.
+	if lines := strings.Split(strings.TrimSpace(fx.toEOF(t, []string{"-interceptors", "-dispatch", "-v"})), "\n"); !slices.Contains(lines, fullNoticeLine) {
 		t.Errorf("startup lines = %q, want the line %q", lines, fullNoticeLine)
 	}
 }
@@ -553,7 +562,7 @@ func TestModelSwitchKeepsConfiguredSecrets(t *testing.T) {
 	writeConfiguredProbe(t, fx.root, rotated)
 	fx.withSession(t, []string{"-interceptors", "-dispatch"}, func(t *testing.T, sess *replSession) {
 		t.Setenv("GOLEM_T_KEY", rotated)
-		mustSlash(t, sess, "/model set swap", "model: swap\n")
+		mustSlash(t, sess, "/model set swap", "role: swap\n")
 		for _, tc := range []struct{ name, value, blockedAs string }{
 			{"startup key", startup, configuredBlockedText},
 			{"rotated value", rotated, ""},
@@ -613,7 +622,9 @@ func TestInterceptorsNoticeNamesConfiguredSecrets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newModelSwitchFixture(t, "")
 			withConfiguredKey(t, fx, configuredSecretFixture())
-			stderr := fx.withSession(t, tc.args, func(*testing.T, *replSession) {})
+			// #857: the chain line is a -v detail printed at the transition,
+			// so the run goes to its scripted EOF with -v.
+			stderr := fx.toEOF(t, append(slices.Clone(tc.args), "-v"))
 			if leaksFixture(stderr) || strings.Contains(stderr, "GOLEM_T_KEY") {
 				t.Fatal("startup output names the credential or its variable")
 			}

@@ -488,9 +488,11 @@ func TestRunLateMountPermissionsNotice(t *testing.T) {
 					profile = "inspect"
 				}
 				var sess *replSession
+				// #857: -v, so the startup permissions line (a detail now) is
+				// the first of the counted notices, as before.
 				err := run([]string{"-profile", profile, "-config", configPath, "-root", root,
 					"-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-rag",
-					"-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
+					"-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 					afterSessionReady: func(ready *replSession) error {
 						sess = ready
 						sess.stdinTerminal = mode != "pipe"
@@ -554,9 +556,10 @@ func TestPermissionsNoticeAfterMount(t *testing.T) {
 				writeGolemJSON(t, root, tc.golemJSON)
 			}
 			stdin, stdout, stderr := stdinFileWith(t, tc.command+"\n")
+			// #857: -v, where the startup permissions line is now.
 			err := run([]string{"-profile", "trusted", "-config", configPath, "-root", root,
 				"-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-rag",
-				"-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
+				"-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 				afterSessionReady: func(ready *replSession) error {
 					ready.stdinTerminal = true
 					return nil
@@ -585,9 +588,9 @@ func TestStartupVerifierPolicyErrorAbortsStartup(t *testing.T) {
 	orig := buildVerifierFn
 	t.Cleanup(func() { buildVerifierFn = orig })
 	calls := 0
-	buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, string, error) {
+	buildVerifierFn = func(string, agenttools.SandboxConfig, time.Duration) (*agenttools.VerifyCommand, verifierNotice, error) {
 		calls++
-		return nil, "", fmt.Errorf("stub backend: %w", agenttools.ErrSandboxPolicy)
+		return nil, verifierNotice{}, fmt.Errorf("stub backend: %w", agenttools.ErrSandboxPolicy)
 	}
 	stdin, stdout, stderr := runTestFiles(t)
 	ready := false

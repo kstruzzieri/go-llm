@@ -61,8 +61,11 @@ type goalHistory struct {
 	// with cross-process locking.
 	needsSeparator bool
 
-	degraded  bool
-	warn      func(string)
+	degraded bool
+	warn     func(string)
+	// opening, set while the history opens, takes an open failure in place
+	// of the warning.
+	opening   func(error)
 	warnOnce  sync.Once
 	closeOnce sync.Once
 	closeErr  error
@@ -72,7 +75,20 @@ type goalHistory struct {
 // to memory-only with one warning rather than blocking input: a session must
 // never fail to accept a goal because history could not be written.
 func newGoalHistory(getenv func(string) string, root string, warn func(string)) *goalHistory {
+	return openGoalHistory(getenv, root, warn, nil)
+}
+
+// openGoalHistory is newGoalHistory, except that a failure to open the
+// history goes to issue, when set, in place of the warning.
+func openGoalHistory(getenv func(string) string, root string, warn func(string), issue func(storeIssue)) *goalHistory {
 	h := &goalHistory{warn: warn}
+	if issue != nil {
+		h.opening = func(err error) {
+			p, _ := historyFilePath(getenv, root)
+			issue(storeIssueFor(getenv, root, featureHistory, p, err))
+		}
+		defer func() { h.opening = nil }()
+	}
 	h.write = func(b []byte) (int, error) {
 		if h.file == nil {
 			return 0, os.ErrClosed
@@ -122,16 +138,24 @@ func newGoalHistory(getenv func(string) string, root string, warn func(string)) 
 // replaced so the name is a legal Windows path component, and refuses any
 // location inside the workspace itself.
 func historyPath(getenv func(string) string, root string) (string, error) {
+	p, err := historyFilePath(getenv, root)
+	if err != nil {
+		return "", err
+	}
+	if err := validatePathOutsideWorkspace(p, root); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+// historyFilePath is historyPath's path, not yet validated.
+func historyFilePath(getenv func(string) string, root string) (string, error) {
 	base, err := dataDirBase(getenv)
 	if err != nil {
 		return "", err
 	}
 	name := strings.ReplaceAll(workspaceID(root), ":", "-")
-	p := filepath.Join(base, "golem", "history", name)
-	if err := validatePathOutsideWorkspace(p, root); err != nil {
-		return "", err
-	}
-	return p, nil
+	return filepath.Join(base, "golem", "history", name), nil
 }
 
 // load reads the last maxHistoryEntries decodable records from the already-open
@@ -141,9 +165,10 @@ func historyPath(getenv func(string) string, root string) (string, error) {
 // A record that fails to decode is skipped rather than fatal: a torn or
 // hand-edited file must not cost the user the rest of their history.
 func (h *goalHistory) load() {
+	// A failure here is a read, not an open: the file is already open.
 	size, err := h.fileSize()
 	if err != nil {
-		h.degrade(err)
+		h.degrade(&storeStageError{stage: storeRead, err: err})
 		return
 	}
 
@@ -197,10 +222,10 @@ func (h *goalHistory) load() {
 		// should hear about once, they cannot arise from an ordinary crash, and
 		// unlike an undecodable record they mean an entire goal was dropped
 		// rather than a fragment. Writes stay enabled either way.
-		h.warn(fmt.Sprintf("golem: skipped %d oversized history record(s)", skipped))
+		h.warn(fmt.Sprintf("goal history: skipped %d oversized record(s)", skipped))
 	}
 	if readErr != nil {
-		h.degrade(readErr)
+		h.degrade(&storeStageError{stage: storeRead, err: readErr})
 	}
 }
 
@@ -380,18 +405,27 @@ func recallableEntry(s string) bool {
 // never blocked by a history failure.
 func (h *goalHistory) degrade(err error) {
 	h.degraded = true
+	trigger, closeFailed := err, false
 	if h.file != nil {
 		// Fold a close failure into the same warning instead of dropping it.
 		// Close() afterwards reports nil, since closeOnce sees the file already
 		// gone, so this is the only place the user can learn about it.
 		if cerr := h.file.Close(); cerr != nil {
 			err = fmt.Errorf("%w (and closing the file failed: %v)", err, cerr)
+			closeFailed = true
 		}
 		h.file = nil
 	}
 	h.warnOnce.Do(func() {
-		if h.warn != nil {
-			h.warn(fmt.Sprintf("warning: goal history disabled for this session: %v", err))
+		switch {
+		case h.opening != nil:
+			h.opening(err)
+		case h.warn != nil:
+			line := "warning: goal history is no longer saved: " + causeOr(trigger, "a write to the history file failed")
+			if closeFailed {
+				line += "; closing the history file also failed"
+			}
+			h.warn(line)
 		}
 	})
 }

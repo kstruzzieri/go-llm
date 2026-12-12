@@ -28,6 +28,10 @@ const (
 	// never resolved through PATH: PATH is command input, not authority.
 	bwrapExecPath   = "/usr/bin/bwrap"
 	prlimitExecPath = "/usr/bin/prlimit"
+	// bwrapTempBase is the fixed Linux temp base used by declared-root
+	// admission to reject /tmp itself and go-llm's runtime temp directories
+	// under it (#883), mirroring seatbeltTempBase on macOS.
+	bwrapTempBase = "/tmp"
 	// bwrapProbeTimeout bounds the active capability probe.
 	bwrapProbeTimeout = 5 * time.Second
 	// bwrapProbeOutputCap bounds captured probe diagnostics.
@@ -191,13 +195,15 @@ func defaultBwrapCollect(workspaceRoot string) (roots []string, aliases map[stri
 // namespaces by rewriting the re-checked spec to the [prlimit] bwrap chain
 // and delegating to the host unix implementations.
 type bwrapBackend struct {
-	bwrapPath   string
-	prlimitPath string
-	cfg         SandboxConfig
-	capBytes    int64 // checked once by bwrapMemoryCapBytes
-	runner      commandRunner
-	starter     backgroundStarter
-	collect     func(workspaceRoot string) (roots []string, aliases map[string]string, layoutDirs []string, links map[string]string, err error)
+	bwrapPath      string
+	prlimitPath    string
+	cfg            SandboxConfig
+	capBytes       int64 // checked once by bwrapMemoryCapBytes
+	runner         commandRunner
+	starter        backgroundStarter
+	collect        func(workspaceRoot string) (roots []string, aliases map[string]string, layoutDirs []string, links map[string]string, err error)
+	roots          []string // declared roots (#883), admitted at construction
+	postRunChecker          // the post-run check's lock (held), shared with its before-walks
 }
 
 // newBwrapExecBackend constructs the real bwrap backend, failing closed when
@@ -210,6 +216,16 @@ func newBwrapExecBackend(cfg SandboxConfig) (execBackend, error) {
 func newBwrapExecBackendAt(bwrapPath, prlimitPath string, probe bwrapProbeFunc, cfg SandboxConfig) (execBackend, error) {
 	if err := bwrapConfigSupport(cfg); err != nil {
 		return nil, err
+	}
+	roots := declaredRoots(cfg)
+	if len(roots) > 0 {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("tools: bwrap declared roots: %w", err)
+		}
+		if err := admitRootsFor(roots, home, bwrapTempBase, os.Getenv, bwrapBroadToolchainRoot); err != nil {
+			return nil, err
+		}
 	}
 	capBytes, err := bwrapMemoryCapBytes(cfg.MemoryCapMB)
 	if err != nil {
@@ -236,11 +252,12 @@ func newBwrapExecBackendAt(bwrapPath, prlimitPath string, probe bwrapProbeFunc, 
 	return &bwrapBackend{
 		bwrapPath:   bwrapPath,
 		prlimitPath: prlimitPath,
-		cfg:         cfg,
+		cfg:         cfg.Clone(),
 		capBytes:    capBytes,
-		runner:      unixRunner{},
+		runner:      unixRunner{deferScreenNotes: true},
 		starter:     unixStarter{},
 		collect:     defaultBwrapCollect,
+		roots:       roots,
 	}, nil
 }
 
@@ -341,20 +358,35 @@ func bwrapRejectInheritableFDs() error {
 // receives a non-nil empty environment — the approved payload environment
 // crosses only as --setenv policy arguments, so loader-control variables can
 // never reach the TCB binaries. The stamped WorkspaceRoot is consumed as-is;
-// re-resolving it here could silently change the policy after approval.
-func (b *bwrapBackend) prepare(spec execSpec) (execSpec, error) {
+// re-resolving it here could silently change the policy after approval. It
+// also returns the workspace walk the mounts came from, the before-layout of
+// the post-run check (holdNewGit).
+func (b *bwrapBackend) prepare(spec execSpec) (execSpec, sandboxGitLayout, error) {
+	return b.prepareContext(context.Background(), spec)
+}
+
+// prepareContext is prepare under ctx: a wait for another job's post-run
+// check, and the before-walk itself, end with ctx's error once ctx ends.
+func (b *bwrapBackend) prepareContext(ctx context.Context, spec execSpec) (execSpec, sandboxGitLayout, error) {
 	if len(spec.Argv) == 0 || spec.Path == "" || spec.Dir == "" {
-		return execSpec{}, errors.New("tools: bwrap requires a non-empty argv, executable path, and working directory")
+		return execSpec{}, sandboxGitLayout{}, errors.New("tools: bwrap requires a non-empty argv, executable path, and working directory")
 	}
 	if spec.WorkspaceRoot == "" {
-		return execSpec{}, errors.New("tools: bwrap requires a workspace root in the exec spec")
+		return execSpec{}, sandboxGitLayout{}, errors.New("tools: bwrap requires a workspace root in the exec spec")
 	}
 	if !posixCleanAbs(spec.WorkspaceRoot) || bwrapBroadRoot(spec.WorkspaceRoot) {
-		return execSpec{}, fmt.Errorf("tools: bwrap workspace root %q must be a canonical non-root path", spec.WorkspaceRoot)
+		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap workspace root %q must be a canonical non-root path", spec.WorkspaceRoot)
+	}
+	// Each command re-checks the declared roots against its own workspace
+	// (scratch rewrites it), mirroring Seatbelt's prepareContext (#883).
+	for _, root := range b.roots {
+		if pathCovers(root, spec.WorkspaceRoot) || pathCovers(spec.WorkspaceRoot, root) {
+			return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap declared root %q overlaps the workspace root %q", root, spec.WorkspaceRoot)
+		}
 	}
 	roots, aliases, layoutDirs, links, err := b.collect(spec.WorkspaceRoot)
 	if err != nil {
-		return execSpec{}, err
+		return execSpec{}, sandboxGitLayout{}, err
 	}
 	etc := append([]string(nil), bwrapEtcLiterals...)
 	if b.cfg.AllowNetwork {
@@ -362,7 +394,7 @@ func (b *bwrapBackend) prepare(spec execSpec) (execSpec, error) {
 	}
 	etc, err = safeEtcPolicyPaths(etc, spec.WorkspaceRoot, canonicalHome())
 	if err != nil {
-		return execSpec{}, err
+		return execSpec{}, sandboxGitLayout{}, err
 	}
 	// Resolve the approved executable before it becomes a bind source.
 	// --ro-bind resolves its source in the kernel, so binding a symlink
@@ -375,14 +407,14 @@ func (b *bwrapBackend) prepare(spec execSpec) (execSpec, error) {
 	// --argv0 retains the spelling only as inert process-visible data.
 	canonExe, err := filepath.EvalSymlinks(spec.Path)
 	if err != nil {
-		return execSpec{}, fmt.Errorf("tools: bwrap resolve executable target: %w", err)
+		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap resolve executable target: %w", err)
 	}
 	fi, serr := os.Stat(canonExe)
 	if serr != nil {
-		return execSpec{}, fmt.Errorf("tools: bwrap inspect executable target: %w", serr)
+		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap inspect executable target: %w", serr)
 	}
 	if !fi.Mode().IsRegular() {
-		return execSpec{}, fmt.Errorf("tools: bwrap executable %q resolves to a non-regular file", spec.Path)
+		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: bwrap executable %q resolves to a non-regular file", spec.Path)
 	}
 	// The resolved target must be the approved object (spec.ExeIdentity,
 	// #553) before it becomes the bind source and the launched path. This is
@@ -391,18 +423,44 @@ func (b *bwrapBackend) prepare(spec execSpec) (execSpec, error) {
 	// resolution of canonExe; a swap after it stays the documented residual
 	// (#484). A nil identity is refused, never skipped.
 	if spec.ExeIdentity == nil || !os.SameFile(fi, spec.ExeIdentity) {
-		return execSpec{}, errors.New("executable changed since approval; retry")
+		return execSpec{}, sandboxGitLayout{}, errors.New("executable changed since approval; retry")
 	}
 	// The workspace walk rejects an inode linked outside the workspace and
 	// finds the git layout the argv mounts read-only or un-renamable (#721).
 	// It is the last workspace walk before spawn: metadata created after it
 	// is residual R1, and a change racing it is the documented same-UID race.
-	layout, err := inspectSandboxWorkspace(spec.WorkspaceRoot)
+	// It takes held, so another job's post-run check cannot have a directory
+	// opened up or half held under it.
+	// The root is pinned first, so the post-run check can tell whether the
+	// path still names the directory this walk saw (pinWorkspace).
+	pin, err := pinWorkspace(spec.WorkspaceRoot)
 	if err != nil {
-		return execSpec{}, err
+		return execSpec{}, sandboxGitLayout{}, fmt.Errorf("tools: pin sandbox workspace: %w", err)
 	}
-	if err := bwrapRejectSymlinkedGitMetadata(spec.WorkspaceRoot, layout.metadata); err != nil {
-		return execSpec{}, err
+	pinnedRoot := procFd(int(pin.Fd())) + "/."
+	fail := func(err error) (execSpec, sandboxGitLayout, error) {
+		_ = pin.Close()
+		return execSpec{}, sandboxGitLayout{}, err
+	}
+	if err := b.lockHeld(ctx); err != nil {
+		return fail(err)
+	}
+	layout, err := inspectSandboxWorkspaceNamed(ctx, newPathRootView(pinnedRoot, filepath.WalkDir), spec.WorkspaceRoot)
+	b.unlockHeld()
+	if err != nil {
+		return fail(err)
+	}
+	layout.pin, layout.root = pin, spec.WorkspaceRoot
+	if err := bwrapRejectSymlinkedGitMetadata(pinnedRoot, layout.metadata); err != nil {
+		return fail(err)
+	}
+	// bwrap's mount sources and destinations use the approved workspace path.
+	mountPaths := func(paths []string) []string {
+		for i, p := range paths {
+			rel, _ := filepath.Rel(pinnedRoot, p)
+			paths[i] = filepath.Join(spec.WorkspaceRoot, rel)
+		}
+		return paths
 	}
 	args, err := buildBwrapArgs(bwrapPolicy{
 		workspaceRoot:     spec.WorkspaceRoot,
@@ -410,18 +468,20 @@ func (b *bwrapBackend) prepare(spec execSpec) (execSpec, error) {
 		chdir:             spec.Dir,
 		systemReadRoots:   roots,
 		systemRootAliases: aliases,
+		declaredReadRoots: b.roots,
 		topLevelDirs:      layoutDirs,
 		topLevelLinks:     links,
 		etcLiterals:       etc,
 		payloadEnv:        sandboxChildEnv(spec.Env, "/tmp"),
+		toolchainEnv:      b.cfg.EffectiveEnv("/tmp"),
 		allowNetwork:      b.cfg.AllowNetwork,
 		tmpfsSizeBytes:    b.capBytes,
-		gitWritable:       slices.Concat(layout.dotGitDirs, layout.gitDirs),
-		gitReadOnly: slices.Concat(layout.containers, layout.intermediates, layout.metadata,
-			layout.moduleReadOnly, layout.gitFiles),
+		gitWritable:       mountPaths(slices.Concat(layout.dotGitDirs, layout.gitDirs)),
+		gitReadOnly: mountPaths(slices.Concat(layout.containers, layout.intermediates, layout.metadata,
+			layout.moduleReadOnly, layout.gitFiles)),
 	})
 	if err != nil {
-		return execSpec{}, err
+		return fail(err)
 	}
 	wrapped := spec
 	wrapped.Env = []string{} // non-nil: the outer prlimit/bwrap chain inherits nothing
@@ -432,27 +492,68 @@ func (b *bwrapBackend) prepare(spec execSpec) (execSpec, error) {
 		wrapped.Path = b.prlimitPath
 	}
 	if err := bwrapRejectInheritableFDs(); err != nil {
-		return execSpec{}, err
+		return fail(err)
 	}
-	return wrapped, nil
+	if !sameWorkspaceRoot(layout) {
+		return fail(errors.New("tools: sandbox workspace moved or replaced before spawn"))
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	return wrapped, layout, nil
 }
 
 // Run executes one foreground command inside its per-invocation namespaces.
-// The private tmpfs mounts vanish with the namespace, so no cleanup exists.
+// The private tmpfs mounts vanish with the namespace. Once the command
+// returns, on every path, the post-run check sets aside the git machinery it
+// created, and its notes join the result's, which exec renders on the error
+// paths too.
 func (b *bwrapBackend) Run(ctx context.Context, spec execSpec) (execResult, error) {
-	wrapped, err := b.prepare(spec)
+	wrapped, before, err := b.prepareContext(ctx, spec)
 	if err != nil {
-		return execResult{}, err
+		return execResult{TimedOut: errors.Is(err, context.DeadlineExceeded)}, err
 	}
-	return b.runner.Run(ctx, wrapped)
+	defer closePin(before)
+	res, err := b.runner.Run(ctx, wrapped)
+	held := spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
+	if spec.Screen != nil {
+		res.Notes = append(res.Notes, spec.Screen.notes()...)
+	}
+	res.Notes = append(res.Notes, held...)
+	return res, err
 }
 
 // Start launches one background command through the same preparation as Run;
-// the manager's group-termination and reap semantics are untouched.
+// the manager's group-termination and reap semantics are untouched. The
+// post-run check runs when the job exits (heldGitProcess). When the starter
+// fails, the child may have run already (unixStarter.Start kills and reaps it
+// when it cannot observe its exit), so the check runs then too, and its notes
+// join the error.
 func (b *bwrapBackend) Start(spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
-	wrapped, err := b.prepare(spec)
+	return b.StartContext(context.Background(), spec, stdout, stderr)
+}
+
+// StartContext is Start under ctx, the start's admission context: while the
+// start waits for another job's post-run check or walks the workspace, and
+// just before it spawns, an ended ctx ends it with ctx's error, so a start
+// cancelled while queued never launches. Once spawned, the job has its own
+// lifetime.
+func (b *bwrapBackend) StartContext(ctx context.Context, spec execSpec, stdout, stderr io.Writer) (backgroundProcess, error) {
+	wrapped, before, err := b.prepareContext(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
-	return b.starter.Start(wrapped, stdout, stderr)
+	if err := ctx.Err(); err != nil {
+		closePin(before)
+		return nil, err
+	}
+	proc, err := b.starter.Start(wrapped, stdout, stderr)
+	if err != nil {
+		defer closePin(before)
+		return nil, withCleanupNote(err, strings.Join(spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen)), "\n"))
+	}
+	return &heldGitProcess{backgroundProcess: proc, check: func() []string {
+		defer closePin(before)
+		return spec.reportSandboxNotes(b.holdNewGit(before, spec.Screen))
+	}}, nil
 }

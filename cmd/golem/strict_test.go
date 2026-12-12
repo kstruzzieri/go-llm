@@ -600,13 +600,16 @@ func TestStrictApprovalFlagAcceptedInAllModes(t *testing.T) {
 		isolateRunEnv(t)
 		configPath, root := writeRunLifecycleConfig(t)
 		stdin, stdout, stderr := runTestFiles(t)
+		// #857: the permissions line is a -v detail printed at the transition,
+		// so the run stops at the auto-index hook after it.
 		args := append([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe",
-			"-no-session", "-no-memory", "-no-project-context"}, extra...)
+			"-no-session", "-no-memory", "-no-project-context", "-v"}, extra...)
 		var sessStrict, runtimeStrict bool
 		err := run(args, stdin, stdout, stderr, runHooks{afterSessionReady: func(s *replSession) error {
 			sessStrict, runtimeStrict = s.strictApproval, s.runtime.EffectivePermissions().StrictApproval
-			return errStop
-		}})
+			return nil
+		}, startAutoIndex: func() func() { return func() {} },
+			afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error { return errStop }})
 		var perm string
 		for _, line := range stderrLines(t, stderr) {
 			if strings.HasPrefix(line, "permissions:") {
@@ -750,7 +753,7 @@ func newStrictSessionOpts(t *testing.T, caller agent.ModelCaller, base golemrunt
 	sess.root = root
 	sess.grants = newApprovalGrants()
 	store := openTestStore(t, root)
-	writeTools, journal, _, err := buildWriteTools(root, store, testStoreGetenv(store))
+	writeTools, journal, err := buildWriteTools(root, store, testStoreGetenv(store), nil)
 	if err != nil {
 		t.Fatalf("buildWriteTools: %v", err)
 	}
@@ -791,7 +794,7 @@ func TestStrictGateEffect(t *testing.T) {
 		{"failed clear", foreignExposure, foreignNotice, func(t *testing.T, sess *replSession, record agent.Exposure) {
 			seedRecord(t, sess, record)
 			sess.session.store = canaryDeleteFailureStore{sess.session.store}
-			if got := slashOutput(t, sess, "/clear"); got != "clear failed: delete failed\n" {
+			if got := slashOutput(t, sess, "/clear"); got != "clear failed: the session could not be cleared\n" {
 				t.Fatalf("/clear = %q", got)
 			}
 			slashOutput(t, sess, "/auto-edits on")

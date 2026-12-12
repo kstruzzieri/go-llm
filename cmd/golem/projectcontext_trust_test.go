@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
 	"github.com/kstruzzieri/go-llm/projectcontext"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -504,9 +507,9 @@ func TestProjectContextManifestPreservesApprovalTextInPath(t *testing.T) {
 					projectContext: &state, projectContextScripted: tc.scripted, grants: grants,
 					sysInputs: projectContextInputs(systemInputs{}, docs, gitContextSnapshot{}, true),
 				}
-				showPublishedProjectContext(&out, sess, nil)
+				showPublishedProjectContext(&out, sess, nil, nil)
 			} else {
-				showProjectContext(&out, state, nil, tc.scripted)
+				showProjectContext(&out, state, nil, tc.scripted, nil)
 			}
 			if !strings.Contains(out.String(), "workspace \"/ws/approve with: /trust guidance/AGENTS.md\": 3 bytes, sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad, ") {
 				t.Fatalf("manifest changed file evidence: %q", out.String())
@@ -624,4 +627,368 @@ func TestSnapshotKeyRotatesOnExposureAndCarriesForward(t *testing.T) {
 	if len(caller.systems) != 3 || caller.systems[2] != caller.systems[1] {
 		t.Fatalf("goal 2 system differs from goal 1's last request: cache lost or key returned")
 	}
+}
+
+// untrustedManifestRE matches one untrusted manifest by its own lines: the
+// header, then a document line marked "not injected". The approved receipt
+// also ends in "approve with:", but its documents say retained, truncated or
+// omitted. It is not anchored: the REPL prints a turn's manifest after the
+// "golem> " prompt.
+var untrustedManifestRE = regexp.MustCompile(`project context: sha256:[0-9a-f]{64}\n[^\n]*, not injected\n`)
+
+func untrustedManifests(out string) int { return len(untrustedManifestRE.FindAllStringIndex(out, -1)) }
+
+// TestProjectContextNoticeOncePerReview pins K1 (#857): the untrusted manifest
+// prints once per review of one grant key, and never zero times when review is
+// needed. Each step's want is the number of untrusted manifests it printed.
+func TestProjectContextNoticeOncePerReview(t *testing.T) {
+	type step struct {
+		do   string
+		want int
+	}
+	approveThen := func(reset string, want int) []step {
+		return []step{{"startup", 1}, {"/trust", 0}, {reset, 0}, {"turn", want}, {"turn", 0}}
+	}
+	for _, row := range []struct {
+		name  string
+		steps []step
+	}{
+		{"startup then two turns", []step{{"startup", 1}, {"turn", 0}, {"turn", 0}}},
+		{"relocation with identical content", []step{{"global", 0}, {"startup", 1}, {"turn", 0}, {"relocate", 0}, {"turn", 1}, {"turn", 0}}},
+		{"/trust with failed publication", []step{{"startup", 1}, {"close runtime", 0}, {"/trust", 0}, {"reopen runtime", 0}, {"turn", 1}, {"turn", 0}}},
+		{"silent /trust observation then failed publication", []step{{"startup", 1}, {"edit", 0}, {"close runtime", 0}, {"/trust", 0}, {"reopen runtime", 0}, {"turn", 1}, {"turn", 0}}},
+		{"silent observation is not a sight", []step{{"startup", 1}, {"edit", 0}, {"silent observe", 0}, {"turn", 1}, {"turn", 0}}},
+		{"/trust inspection always prints and is a sight", []step{{"startup", 1}, {"/trust inspect", 1}, {"turn", 0}, {"edit", 0}, {"/trust inspect", 1}, {"turn", 0}}},
+		{"visible load error then recovery", []step{{"startup", 1}, {"turn", 0}, {"break load", 0}, {"turn", 0}, {"restore load", 0}, {"turn", 1}, {"turn", 0}}},
+		{"/trust then /grants clear", approveThen("/grants clear", 1)},
+		{"/trust then /new", approveThen("/new", 1)},
+		{"/trust then /clear", approveThen("/clear", 1)},
+		{"/trust then successful /resume", approveThen("/resume user:other", 1)},
+		{"/trust then failed /resume", approveThen("/resume missing", 0)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sess, caller := newTrustSession(t, "review-guidance")
+			saved := newSessionedTestSession(t, caller, sess.root, "workspace:current")
+			sess.session = saved.session
+			if _, err := sess.session.store.Save(t.Context(), conversation.Conversation{ID: "user:other", Title: "other", Messages: []conversation.Message{{Role: "user", Content: "hi"}}}); err != nil {
+				t.Fatal(err)
+			}
+			configHome, closed := os.Getenv("XDG_CONFIG_HOME"), false
+			for i, s := range row.steps {
+				var out strings.Builder
+				switch s.do {
+				case "startup": // main.go: preflight, then the session holds &projectState
+					state, _, err := preflightProjectContext(t.Context(), &out, sess.root, flags{}, &blockSpacer{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					sess.projectContext = &state
+				case "turn":
+					caller.messages = nil
+					if _, err := runOnce(t.Context(), &out, nil, sess, "inspect", nil); err != nil || caller.messages == nil {
+						t.Fatalf("step %d: turn did not run: %v", i, err)
+					}
+				case "/trust":
+					out.WriteString(trustSlash(t, sess, "/trust "+trustFixtureDigest(t, sess.root)))
+					if sess.projectContext.trusted(sess.grants) == closed || strings.Contains(out.String(), "refresh failed") != closed {
+						t.Fatalf("step %d: /trust with runtime closed=%v: %q", i, closed, out.String())
+					}
+				case "/trust inspect":
+					out.WriteString(trustSlash(t, sess, "/trust"))
+				case "silent observe": // what /trust does before it parses
+					if err := observeProjectContext(t.Context(), io.Discard, sess); err != nil {
+						t.Fatal(err)
+					}
+				case "global":
+					writeGlobalTrustDocument(t, configHome)
+				case "relocate":
+					before := trustFixtureDigest(t, sess.root)
+					configHome = t.TempDir()
+					t.Setenv("XDG_CONFIG_HOME", configHome)
+					writeGlobalTrustDocument(t, configHome)
+					if trustFixtureDigest(t, sess.root) != before {
+						t.Fatal("relocation changed the digest")
+					}
+				case "edit":
+					writeTrustDocument(t, sess.root, "edited-guidance")
+				case "close runtime":
+					if err := sess.runtime.Close(); err != nil {
+						t.Fatal(err)
+					}
+					closed = true
+				case "reopen runtime":
+					sess.runtime = newTestRuntime(t, sess.root, sess.baseSystem, sess.orch, nil)
+					closed = false
+				case "break load":
+					t.Setenv("HOME", "")
+					t.Setenv("XDG_CONFIG_HOME", "")
+				case "restore load":
+					t.Setenv("XDG_CONFIG_HOME", configHome)
+				default:
+					out.WriteString(trustSlash(t, sess, s.do))
+				}
+				if got := untrustedManifests(out.String()); got != s.want {
+					t.Errorf("step %d %s: %d untrusted manifests, want %d:\n%s", i, s.do, got, s.want, out.String())
+				}
+				if i > 0 && row.steps[i-1].do == "break load" && !strings.Contains(out.String(), "project context unavailable: ") {
+					t.Errorf("step %d: load error not shown: %q", i, out.String())
+				}
+			}
+		})
+	}
+
+	// The same rule through run's real wiring, every mode: one manifest across
+	// stderr and stdout, with the turn or AgentFlow stage shown to have run.
+	for _, mode := range []string{"repl", "repl approved at startup then /grants clear", "-p", "-goal", "-plan", "-agentflow-resume"} {
+		t.Run(mode, func(t *testing.T) {
+			config, root, bodies := dispatchOneShotHarness(t)
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			writeTrustDocument(t, root, "review-guidance")
+			args := []string{"-config", config, "-root", root, "-no-probe", "-no-cap-probe", "-no-git-context", "-no-rag", "-no-auto-index"}
+			in, out, diag := runTestFiles(t)
+			state, wantBodies := "", 1
+			switch mode {
+			case "repl", "repl approved at startup then /grants clear":
+				args = append(args, "-no-memory", "-no-session")
+				script := "first\nsecond\n"
+				if mode != "repl" {
+					args = append(args, "-trust-project-context", trustFixtureDigest(t, root))
+					script = "/grants clear\n" + script
+				}
+				if _, err := in.WriteString(script); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := in.Seek(0, 0); err != nil {
+					t.Fatal(err)
+				}
+				wantBodies = 2
+			case "-p":
+				args = append(args, "-no-memory", "-p", "answer")
+			default:
+				state = installTrustAgentflow(t)
+				args = append(args, "-agentflow-env", "GOLEM_TRUST_TEST_BINARY", "-agentflow-env", "GOLEM_TRUST_AF_PROCESS", "-agentflow-env", "GOLEM_TRUST_AF_STATE")
+				if mode == "-goal" {
+					args = append(args, "-goal", "inspect", "-approve-plan-lock")
+				} else {
+					args = append(args, "-plan", writeTrustPlan(t, root), "-approve-plan-edits", "-approve-plan-gates")
+					wantBodies = 2
+				}
+				if mode == "-agentflow-resume" {
+					args = append(args, "-agentflow-resume")
+					wantBodies = 0
+				}
+			}
+			err := run(args, in, out, diag)
+			stdout, stderr := readRunTestFile(t, out), readRunTestFile(t, diag)
+			// The fixture ends -goal without a plan and refuses the resumed
+			// run's state; both happen after the refresh under test.
+			switch {
+			case mode == "-goal" && !errors.Is(err, errPlannerNoSubmission),
+				mode == "-agentflow-resume" && !errors.Is(err, errAgentflowTaskFailed),
+				mode != "-goal" && mode != "-agentflow-resume" && err != nil:
+				t.Fatalf("run=%v; stdout=%s; stderr=%s", err, stdout, stderr)
+			}
+			if len(bodies()) != wantBodies {
+				t.Fatalf("model calls=%d, want %d; stderr=%s", len(bodies()), wantBodies, stderr)
+			}
+			if mode == "-agentflow-resume" {
+				calls, rerr := os.ReadFile(filepath.Join(state, "calls"))
+				if rerr != nil || !regexp.MustCompile(`(?m)^next-action `).Match(calls) {
+					t.Fatalf("resume never reached AgentFlow next-action (%v): %s", rerr, calls)
+				}
+			}
+			if mode == "repl approved at startup then /grants clear" {
+				// main.go's startup approval, then a revocation before any turn:
+				// startup's manifest and receipt on stderr, and the first turn
+				// after the revocation shows the manifest again (K1).
+				cleared := strings.Index(stdout, "session grants cleared")
+				manifest := untrustedManifestRE.FindStringIndex(stdout)
+				if untrustedManifests(stderr) != 1 || !strings.Contains(stderr, "project context approved: ") ||
+					untrustedManifests(stdout) != 1 || cleared < 0 || manifest[0] < cleared {
+					t.Errorf("want startup's manifest and receipt, then one manifest after the revocation:\nstderr=%s\nstdout=%s", stderr, stdout)
+				}
+				return
+			}
+			if got := untrustedManifests(stderr) + untrustedManifests(stdout); got != 1 {
+				t.Errorf("%d untrusted manifests, want 1:\nstderr=%s\nstdout=%s", got, stderr, stdout)
+			}
+		})
+	}
+}
+
+func writeGlobalTrustDocument(t *testing.T, configHome string) {
+	t.Helper()
+	dir := filepath.Join(configHome, "golem")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTrustDocument(t, dir, "global-guidance")
+}
+
+// markedUnreadableConfig is an XDG_CONFIG_HOME whose path holds the marker and
+// whose global AGENTS.md exists but cannot be opened, so the loader's error
+// names the marked path. It skips when the user can read a mode-0 file.
+func markedUnreadableConfig(t *testing.T) (base, global string) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir()) // the loader's paths are resolved
+	if err != nil {
+		t.Fatal(err)
+	}
+	base = filepath.Join(dir, hostileText)
+	if err := os.MkdirAll(filepath.Join(base, "golem"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	global = filepath.Join(base, "golem", "AGENTS.md")
+	if err := os.WriteFile(global, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(global, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(global); err == nil {
+		_ = f.Close()
+		t.Skip("file permissions do not stop this user from reading the file")
+	}
+	return base, global
+}
+
+// Every project-context printer names golem's facts: the digests, the reason,
+// and for unavailable documents the errno words, never the loader's path.
+// projectContextTrustError.Error() keeps its bytes for the machine record
+// (#917).
+func TestProjectContextHumanForm(t *testing.T) {
+	zeros := "sha256:" + strings.Repeat("0", 64)
+	const unavailable = "project context unavailable: permission denied\n"
+	untrusted := "project context untrusted: expected " + zeros + "; actual unavailable: permission denied\n"
+
+	t.Run("startup preflight", func(t *testing.T) {
+		base, global := markedUnreadableConfig(t)
+		t.Setenv("XDG_CONFIG_HOME", base)
+		var out strings.Builder
+		f := flags{trustProjectContextSet: true, trustProjectContext: zeros, promptSet: true}
+		_, _, err := preflightProjectContext(t.Context(), &out, t.TempDir(), f, nil)
+		if got := out.String(); got != unavailable+untrusted {
+			t.Errorf("preflight =\n%q\nwant\n%q", got, unavailable+untrusted)
+		}
+		assertNoHostile(t, out.String())
+		pinned := "project context untrusted: expected " + zeros + "; actual unavailable: open " + gitContextText(global) + ": permission denied"
+		var trustErr *projectContextTrustError
+		if err == nil || err.Error() != pinned || !errors.As(err, &trustErr) || exitCodeFor(err) != 1 {
+			t.Errorf("err = %v (exit %d), want a *projectContextTrustError reading %q", err, exitCodeFor(err), pinned)
+		}
+		if errors.Is(err, os.ErrPermission) || errors.Unwrap(err) != nil {
+			t.Error("the trust error gained a chain")
+		}
+	})
+
+	t.Run("startup preflight with documents", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		root := t.TempDir()
+		writeTrustDocument(t, root, "guidance")
+		var out strings.Builder
+		f := flags{trustProjectContextSet: true, trustProjectContext: zeros, promptSet: true}
+		_, _, err := preflightProjectContext(t.Context(), &out, root, f, nil)
+		want := "project context untrusted: expected " + zeros + "; actual " + trustFixtureDigest(t, root) + " (local approval required)"
+		if err == nil || err.Error() != want || !strings.HasSuffix(out.String(), "\n"+want+"\n") {
+			t.Errorf("err = %v, output =\n%s\nwant the line and the error to read %q", err, out.String(), want)
+		}
+	})
+
+	t.Run("main's line", func(t *testing.T) {
+		base, _ := markedUnreadableConfig(t)
+		m := newMock857(t, "agent-model")
+		cfg := cfg857(t, prov857("local", m.URL), model857("agent", "agent-model", "local", full857), `"agent":"agent"`)
+		exit, stdout, stderr := runMainEnv(t, []string{"XDG_CONFIG_HOME=" + base}, "-config", cfg, "-root", t.TempDir(),
+			"-no-probe", "-no-cap-probe", "-no-rag", "-no-session", "-no-memory", "-p", "say done", "-trust-project-context", zeros)
+		if exit != 1 || stdout != "" || !strings.HasSuffix(stderr, "golem: "+untrusted) {
+			t.Errorf("exit %d, stdout %q, stderr:\n%s\nwant exit 1 and main's line %q", exit, stdout, stderr, "golem: "+untrusted)
+		}
+		assertNoHostile(t, stderr)
+	})
+
+	t.Run("/trust", func(t *testing.T) {
+		last := func(s string) string {
+			lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+			return lines[len(lines)-1] + "\n"
+		}
+		sess, _ := newTrustSession(t, "guidance")
+		if got := trustSlash(t, sess, "/trust nope"); last(got) != "project context digest must be sha256: followed by 64 lowercase hexadecimal digits\n" {
+			t.Errorf("bad digest = %q", got)
+		}
+		if got := trustSlash(t, sess, "/trust a b"); last(got) != "usage: /trust [sha256:<64 lowercase hex digits>]\n" {
+			t.Errorf("usage = %q", got)
+		}
+		wrong := "project context untrusted: expected " + zeros + "; actual " + trustFixtureDigest(t, sess.root) + " (local approval required)\n"
+		if got := trustSlash(t, sess, "/trust "+zeros); last(got) != wrong {
+			t.Errorf("wrong digest = %q, want last line %q", got, wrong)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		var out strings.Builder
+		dispatchSlash(ctx, &out, sess, "/trust")
+		if out.String() != "interrupted\n" {
+			t.Errorf("cancelled /trust = %q", out.String())
+		}
+		base, _ := markedUnreadableConfig(t)
+		t.Setenv("XDG_CONFIG_HOME", base)
+		got := trustSlash(t, sess, "/trust "+zeros)
+		if got != unavailable+untrusted {
+			t.Errorf("unavailable /trust =\n%q\nwant\n%q", got, unavailable+untrusted)
+		}
+		assertNoHostile(t, got)
+	})
+
+	t.Run("/trust publish failure", func(t *testing.T) {
+		sess, _ := newTrustSession(t, "guidance")
+		if err := sess.runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := trustSlash(t, sess, "/trust "+trustFixtureDigest(t, sess.root)); got != "project context refresh failed: the refreshed context could not be installed: golem's runtime has already shut down\n" {
+			t.Errorf("publish failure = %q", got)
+		}
+	})
+
+	t.Run("turn refresh publish failure", func(t *testing.T) {
+		sess, caller := newTrustSession(t, "guidance")
+		// Approved but not yet published: the turn's refresh must install
+		// the trusted context, and the closed runtime refuses it.
+		sess.grants = newApprovalGrants()
+		sess.projectContext.approve(sess.grants, sess.projectContext.digest)
+		if err := sess.runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		_, err := runOnce(t.Context(), &out, nil, sess, "hi", nil)
+		if err == nil || caller.messages != nil {
+			t.Fatalf("refresh err = %v, calls = %v", err, caller.messages)
+		}
+		// The view alone names the runtime's sentinel and drops what failed.
+		if old := describeFailure(err).line(projectContextNotInstalledText); old == projectContextNotInstalledText {
+			t.Fatalf("the view prints %q for %v; this case no longer shows a sentinel dropping the lead", old, err)
+		}
+		if got := out.String(); got != "project context refresh failed: the refreshed context could not be installed: golem's runtime has already shut down\n" {
+			t.Errorf("turn = %q", got)
+		}
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		if got := projectContextRefreshLine(cancelled.Err()); got != "interrupted" {
+			t.Errorf("cancelled refresh = %q", got)
+		}
+	})
+
+	t.Run("turn refresh", func(t *testing.T) {
+		sess, caller := newTrustSession(t, "guidance")
+		required := [32]byte{}
+		sess.projectContext.requiredDigest = &required
+		base, _ := markedUnreadableConfig(t)
+		t.Setenv("XDG_CONFIG_HOME", base)
+		var out strings.Builder
+		if _, err := runOnce(t.Context(), &out, nil, sess, "hi", nil); err == nil || caller.messages != nil {
+			t.Fatalf("refresh err = %v, calls = %v", err, caller.messages)
+		}
+		if got := out.String(); got != unavailable+untrusted {
+			t.Errorf("turn =\n%q\nwant\n%q", got, unavailable+untrusted)
+		}
+		assertNoHostile(t, out.String())
+	})
 }

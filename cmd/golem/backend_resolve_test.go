@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 )
 
@@ -639,19 +641,39 @@ func TestResolveBackend_IgnoredOverrideWarningNamesTheActiveUseCase(t *testing.T
 	}
 }
 
+// #857: the backend line is the first -v detail (workspace became a golem
+// row, and the first headless detail ahead of these); PR 3 retired the batch.
+// The discovery details follow it, before the other fixed details, and an
+// MCP truncation detail follows the MCP line.
 func TestStartupNotices_BackendLine(t *testing.T) {
-	lines := startupNotices(startupInfo{
-		workspace:   "/w",
-		backendLine: "openai-compat backend: resolved to http://127.0.0.1:8083 (configured http://127.0.0.1:8080 did not serve \"gemma4:31b\")",
-	})
-	if len(lines) < 2 {
-		t.Fatalf("lines = %v", lines)
+	const backend = "openai-compat backend: resolved to http://127.0.0.1:8083 (configured http://127.0.0.1:8080 did not serve \"gemma4:31b\")"
+	info := startupInfo{
+		backendLine:    backend,
+		memoryLine:     "memory: enabled",
+		mcpLine:        "mcp: 1 tool from 1 server",
+		delegateLine:   "delegate: enabled -> agent",
+		backendDetails: []string{"openai-compat discovery: port scan skipped for p (it has an api_key)", "openai-compat discovery: no local server served gemma4:31b"},
+		mcpDetails:     []string{"mcp: fs: tool read description truncated to 7 bytes"},
 	}
-	if lines[0] != "workspace: /w" {
-		t.Fatalf("lines[0] = %q", lines[0])
+	want := []string{backend, "openai-compat discovery: port scan skipped for p (it has an api_key)", "openai-compat discovery: no local server served gemma4:31b",
+		"memory: enabled", "mcp: 1 tool from 1 server", "mcp: fs: tool read description truncated to 7 bytes", "delegate: enabled -> agent"}
+	if lines := startupFixedDetails(info); !slices.Equal(lines, want) {
+		t.Fatalf("details =\n%q\nwant\n%q", lines, want)
 	}
-	if !strings.Contains(lines[1], "openai-compat backend: resolved to") {
-		t.Fatalf("lines[1] = %q, want the backend line directly after workspace", lines[1])
+}
+
+// The startup fixed details are appended, never assigned over: a detail
+// recorded earlier survives, and the bootstrap details still sit right after
+// the backend line and its details.
+func TestFixedDetailsAppendAfterEarlierDetails(t *testing.T) {
+	const backend, scan = "openai-compat backend: using http://127.0.0.1:8083 from -base-url (discovery disabled)",
+		"openai-compat discovery: port scan skipped for p (it has an api_key)"
+	v := &startupView{fixedDetails: []string{"early: detail"}, bootstrap: []bootstrapIssue{{provider: "sum", op: "list"}}}
+	v.addFixedDetails(startupInfo{backendLine: backend, backendDetails: []string{scan}, memoryLine: "memory: enabled"})
+	chain := []chainOutcome{{chain: chainAgent, key: provider.ModelKey{Provider: "sum", Model: "m"}, cause: outcomeLookupFailed}}
+	want := []string{"early: detail", backend, scan, "bootstrap: sum: model list failed", "memory: enabled"}
+	if got := v.fixed(chain); !slices.Equal(got, want) {
+		t.Errorf("details =\n%q\nwant\n%q", got, want)
 	}
 }
 
@@ -713,5 +735,80 @@ func TestIsLoopbackURL(t *testing.T) {
 				t.Fatalf("isLoopbackURL(%q) = %v, want %v", tt.raw, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestRejectedOverrideMessages pins that a rejected -base-url names its URL
+// through displayBaseURL: a query, a fragment and an unparsable value never
+// reach the message, which only a human reads (#857).
+func TestRejectedOverrideMessages(t *testing.T) {
+	const queryOrFragment = `golem: -base-url: URL "http://127.0.0.1:1" (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)`
+	for _, tt := range []struct{ raw, want string }{
+		{"http://127.0.0.1:1/?k=SECRETQ", queryOrFragment},
+		{"http://127.0.0.1:1/#SECRETF", queryOrFragment},
+		{"http://127.0.0.1:1/v1", `golem: -base-url: pass the server root without the /v1 suffix (the client appends API paths): got "http://127.0.0.1:1/v1"`},
+		{"SECRETBAD::", `golem: -base-url: URL <invalid base_url> must include scheme and host (server root, e.g. http://127.0.0.1:8081)`},
+		{"localhost:8081", `golem: -base-url: URL <invalid base_url> must include scheme and host (server root, e.g. http://127.0.0.1:8081)`},
+		{"http://h:1/a/%2e%2e/b?x=SECRETQ", `golem: -base-url: URL <invalid base_url> (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)`},
+		{"http://h:1/a/%2e%2e/v1", `golem: -base-url: pass the server root without the /v1 suffix (the client appends API paths): got <invalid base_url>`},
+	} {
+		_, err := validateBaseURLOverride(tt.raw, "-base-url")
+		if err == nil || err.Error() != tt.want || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("validateBaseURLOverride(%q) = %v\nwant %q", tt.raw, err, tt.want)
+		}
+	}
+}
+
+// TestDiscoveredNoticeEscapesModel pins the discovered-backend notice: both
+// URLs in display form, and the model cleaned and quoted once, so a
+// combining-mark flood cannot draw over the lines around it (#857, C9-6).
+func TestDiscoveredNoticeEscapesModel(t *testing.T) {
+	model := "m" + strings.Repeat("́", 4)
+	fp := &fakeProber{returnURL: "http://127.0.0.1:8083"}
+	res, err := resolveBackend(context.Background(), ocConfig("llamacpp", model, "http://127.0.0.1:8080"), backendResolveOpts{
+		lookupEnv: noEnv, prober: fp.probe,
+	})
+	if err != nil {
+		t.Fatalf("resolveBackend: %v", err)
+	}
+	want := `openai-compat backend: resolved to http://127.0.0.1:8083 (configured http://127.0.0.1:8080 did not serve "m` +
+		"\u0301\u0301" + `\u0301\u0301")`
+	if res.notice != want {
+		t.Errorf("notice =\n%q\nwant\n%q", res.notice, want)
+	}
+}
+
+// TestResolveBackendCanceledScanIsNoMiss: a scan the caller canceled found
+// nothing because it stopped, not because no server serves the model, so it
+// records no discovery miss for any caller to draw (startup's problem, golem
+// models' warning). Its machine warning keeps its text, guarded or not
+// (#857 X5).
+func TestResolveBackendCanceledScanIsNoMiss(t *testing.T) {
+	cfg := ocConfig("llamacpp", "gemma4:31b", "http://127.0.0.1:8080")
+	for _, guarded := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		probes := 0
+		prober := func(_ context.Context, _ []string, _ string, _ ...openaicompat.ClientOption) (string, error) {
+			probes++
+			cancel() // Ctrl-C arrives mid-scan
+			return "", fmt.Errorf("openaicompat: discover: %w", context.Canceled)
+		}
+		o := backendResolveOpts{lookupEnv: noEnv, prober: prober}
+		if guarded {
+			o.guardCandidate = func(string) (*http.Client, context.Context, error) { return &http.Client{}, ctx, nil }
+		}
+		res, err := resolveBackend(ctx, cfg, o)
+		if err != nil {
+			t.Fatalf("guarded=%v: resolveBackend: %v", guarded, err)
+		}
+		if probes != 1 {
+			t.Errorf("guarded=%v: probes = %d, want the scan to stop at the cancel", guarded, probes)
+		}
+		if len(res.issues) != 0 {
+			t.Errorf("guarded=%v: issues = %+v, want none for a canceled scan", guarded, res.issues)
+		}
+		if len(res.warns) != 1 || !strings.HasPrefix(res.warns[0], "openai-compat backend discovery: ") {
+			t.Errorf("guarded=%v: warns = %q, want the discovery warning kept", guarded, res.warns)
+		}
 	}
 }

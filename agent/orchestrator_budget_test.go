@@ -95,9 +95,10 @@ func TestRunBudgetAdmissionAfterAssembly(t *testing.T) {
 	for _, mixed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mixed=%v", mixed), func(t *testing.T) {
 			req := Request{Goal: "q", Budget: Budget{InputCeiling: 8192, OutputReserve: 64, TotalTokens: 100000}, Tools: []Tool{structuredTool{}}}
+			fixedClock := WithClock(func() time.Time { return time.Unix(0, 0) })
 			baseline := &toolThenAnswerCaller{}
 			want := &pressureRec{}
-			if _, err := New(baseline, ContextManager{Mixed: mixed}).Run(t.Context(), req, want); err != nil {
+			if _, err := New(baseline, ContextManager{Mixed: mixed}, fixedClock).Run(t.Context(), req, want); err != nil {
 				t.Fatal(err)
 			}
 			if len(want.pressures) != 2 {
@@ -108,7 +109,7 @@ func TestRunBudgetAdmissionAfterAssembly(t *testing.T) {
 			req.Budget.TotalTokens = 1
 			tiny := &toolThenAnswerCaller{}
 			tinyObs := &pressureRec{}
-			res, err := New(tiny, ContextManager{Mixed: mixed}).Run(t.Context(), req, tinyObs)
+			res, err := New(tiny, ContextManager{Mixed: mixed}, fixedClock).Run(t.Context(), req, tinyObs)
 			if err != nil || res.StopReason != BudgetReached || len(tiny.reqs) != 0 {
 				t.Fatalf("tiny: %+v, %v; calls=%d", res, err, len(tiny.reqs))
 			}
@@ -122,7 +123,7 @@ func TestRunBudgetAdmissionAfterAssembly(t *testing.T) {
 			req.Budget.TotalTokens = want.pressures[0].Pressure.InputTokens + 64 + 1
 			limited := &toolThenAnswerCaller{}
 			got := &pressureRec{}
-			res, err = New(limited, ContextManager{Mixed: mixed}).Run(t.Context(), req, got)
+			res, err = New(limited, ContextManager{Mixed: mixed}, fixedClock).Run(t.Context(), req, got)
 			if err != nil || res.StopReason != BudgetReached || len(limited.reqs) != 1 || len(res.Messages) != 3 {
 				t.Fatalf("limited: %+v, %v; calls=%d", res, err, len(limited.reqs))
 			}
@@ -153,7 +154,7 @@ func TestRunBudgetFixedGeneration(t *testing.T) {
 					return echoCall(fmt.Sprint(len(caps)), fmt.Sprintf("{\"n\":%d}", len(caps))), nil
 				})
 				obs := &pressureRec{}
-				res, err := New(mc, ContextManager{}).Run(t.Context(), Request{
+				res, err := New(mc, ContextManager{}, WithClock(func() time.Time { return time.Unix(0, 0) })).Run(t.Context(), Request{
 					Goal: "q", MaxSteps: 3, Tools: []Tool{echoTool{name: "echo"}},
 					Budget: Budget{TotalTokens: total}, Options: provider.ModelOptions{NumPredict: predict},
 				}, obs)

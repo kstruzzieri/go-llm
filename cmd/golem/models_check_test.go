@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -18,9 +19,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/configio"
 	"github.com/kstruzzieri/go-llm/configview"
@@ -293,9 +296,9 @@ func mcConfig(url, format string, models ...string) string {
 // mcOpen opens the shared store golem uses for root.
 func mcOpen(t *testing.T, root string) *fingerprint.SharedStore {
 	t.Helper()
-	h, warn := openCapProbeStore(context.Background(), os.Getenv, root)
-	if h == nil || warn != "" {
-		t.Fatalf("openCapProbeStore: %v, %q", h, warn)
+	h, issue := openCapProbeStore(context.Background(), os.Getenv, root)
+	if h == nil || issue != (storeIssue{}) {
+		t.Fatalf("openCapProbeStore: %v, %+v", h, issue)
 	}
 	return h
 }
@@ -591,15 +594,36 @@ func over25() []string {
 	return models
 }
 
-// mcAtMost is the limit configio's refusal names, whatever its value.
-var mcAtMost = regexp.MustCompile(`at most \d+`)
+// TestCheckBatchCeiling pins golem's copy of configio's batch ceiling to
+// PlanCheck's own boundary: the most models it plans is maxCheckBatch.
+func TestCheckBatchCeiling(t *testing.T) {
+	cfg := &config.Config{Providers: map[string]config.ProviderConfig{
+		"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+	}, Models: map[string]config.ModelConfig{}}
+	models := make([]string, maxCheckBatch+1)
+	for i := range models {
+		models[i] = fmt.Sprintf("m%02d", i)
+		cfg.Models["r"+models[i]] = config.ModelConfig{Name: models[i], Provider: "p", Type: "dense"}
+	}
+	plan := func(models []string) error {
+		_, err := configio.PlanCheck(t.Context(), "p", models, agent.ModelCallCapabilities(true), configio.CheckOptions{Config: cfg})
+		return err
+	}
+	if err := plan(models[:maxCheckBatch]); err != nil {
+		t.Fatalf("%d models: %v; want a plan", maxCheckBatch, err)
+	}
+	if code, _ := configio.CodeOf(plan(models)); code != configio.CodeBatchTooLarge {
+		t.Fatalf("%d models: code %q; want %q", len(models), code, configio.CodeBatchTooLarge)
+	}
+}
 
-// wantBatchRefused fails unless stderr gives the refusal with its limit and
-// the bounded instruction, and no plan, and nothing was checked or written.
+// wantBatchRefused fails unless stderr gives golem's refusal with its code
+// and the bounded instruction, never configio's text (#917), and no plan,
+// and nothing was checked or written.
 func wantBatchRefused(t *testing.T, stderr string, rows int) {
 	t.Helper()
-	if !strings.Contains(stderr, "batch_too_large") || !mcAtMost.MatchString(stderr) ||
-		!strings.Contains(stderr, "keep fewer of its models in the agent chain") || strings.Contains(stderr, "check plan") {
+	if !strings.Contains(stderr, "(batch_too_large): 26 distinct models; one check takes at most 25; keep fewer of its models in the agent chain\n") ||
+		strings.Contains(stderr, "configio") || strings.Contains(stderr, "check plan") {
 		t.Fatalf("stderr does not refuse the batch:\n%s", stderr)
 	}
 	if rows != 0 {
@@ -699,12 +723,14 @@ func TestGolemModels_PlanAndResultsOnStderr(t *testing.T) {
 	}
 }
 
-// TestGolemModels_StoreDisabledCannotProbe pins today's message when the store
-// cannot be opened at all: no check is sent and the listing still prints.
+// TestGolemModels_StoreDisabledCannotProbe pins the message when the store
+// cannot be opened at all: the B10 warning, then no check is sent and the
+// listing still prints. No error text reaches either line (#857).
 func TestGolemModels_StoreDisabledCannotProbe(t *testing.T) {
 	old := openModelsStore
-	openModelsStore = func(context.Context, func(string) string, string) (*fingerprint.SharedStore, string) {
-		return nil, "fingerprint cache disabled: test"
+	path := filepath.Join(t.TempDir(), "golem", "fingerprints.db")
+	openModelsStore = func(context.Context, func(string) string, string) (*fingerprint.SharedStore, storeIssue) {
+		return nil, storeIssue{feature: featureCapDisabled, cause: storeOpen, resource: path}
 	}
 	t.Cleanup(func() { openModelsStore = old })
 	srv := newMCServer(t)
@@ -712,8 +738,9 @@ func TestGolemModels_StoreDisabledCannotProbe(t *testing.T) {
 	e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "mystery"))
 	for _, flag := range []string{"-probe-all", "-reprobe"} {
 		stdout, stderr := e.mustRun(t, srv, flag)
-		want := "cannot probe: capability-probe store unavailable (fingerprint cache disabled: test); showing cached provenance only"
-		if !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "check plan") {
+		warning := "warning: capability checks are not saved: " + path + " could not be opened\n"
+		want := "cannot probe: capability-probe store unavailable; showing cached provenance only\n"
+		if !strings.Contains(stderr.String(), warning+"   Golem relies on declared capabilities.\n   Fix: check that "+filepath.Dir(path)+" is writable, then run golem models again\n") || !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "check plan") {
 			t.Fatalf("%s stderr:\n%s", flag, stderr)
 		}
 		if !strings.Contains(stdout.String(), "lc/mystery\t") {
@@ -1105,7 +1132,7 @@ func TestGolemCheckOutput_QuotesEndpointHost(t *testing.T) {
 	if err := printCheckPlan(&plan, configio.CheckPlan{Provider: "p", EndpointHost: host}); err != nil {
 		t.Fatal(err)
 	}
-	probeProgressPrinter(&progress)(provider.CapabilityProbeProgress{
+	probeProgressPrinter(&progress, allConfigured)(provider.CapabilityProbeProgress{
 		Key: provider.ModelKey{Provider: "p", Model: "m"}, EndpointHost: host, Method: "chat-stream-tools",
 		Stage: "started", ReservedRequests: 2, MaxOutputTokensPerRequest: 2048,
 	})
@@ -1113,5 +1140,49 @@ func TestGolemCheckOutput_QuotesEndpointHost(t *testing.T) {
 		if strings.ContainsRune(out, '\u202e') || !strings.Contains(out, `"ev\u202eil:11434"`) {
 			t.Fatalf("%s line %q; want the host quoted and escaped", name, out)
 		}
+	}
+}
+
+// Each golem models check refusal branch prints golem's sentence plus the
+// failure view, never configio's or a server's text; the batch keeps its
+// repair (#917).
+func TestModelsCheckAllBranches(t *testing.T) {
+	const marks = "p\u0301\u0302\u0303"
+	cfg := &config.Config{Providers: map[string]config.ProviderConfig{
+		marks: {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"},
+	}}
+	plan := func(models []string) error {
+		t.Helper()
+		_, err := configio.PlanCheck(t.Context(), marks, models, agent.ModelCallCapabilities(true), configio.CheckOptions{Config: cfg})
+		if err == nil {
+			t.Fatal("PlanCheck accepted the plan")
+		}
+		return err
+	}
+	head := `check: provider "p` + "\u0301\u0302" + `\u0303" not checked`
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"batch keeps its repair", plan(over25()),
+			head + " (batch_too_large): 26 distinct models; one check takes at most 25; keep fewer of its models in the agent chain\n"},
+		{"known code", plan([]string{"m\x00" + hostileText}), head + " (invalid_argument): the check could not complete\n"},
+		{"known code beside an errno", fmt.Errorf("%w: %w", plan([]string{"m\x00" + hostileText}), &fs.PathError{Op: hostileText, Path: hostileText, Err: syscall.EACCES}),
+			head + " (invalid_argument): " + syscall.EACCES.Error() + "\n"},
+		{"default", errors.New(hostileText), head + ": the check could not complete\n"},
+		{"default server error", fmt.Errorf("run: %w", httpStatus500(hostileText)), head + ": HTTP 500 Internal Server Error\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			// A repeated entry is one model, as PlanCheck counts it.
+			if err := reportCheckError(t.Context(), &out, marks, append(over25(), "m00", "m25"), tc.err); err != nil {
+				t.Fatal(err)
+			}
+			if out.String() != tc.want {
+				t.Errorf("line = %q, want %q", out.String(), tc.want)
+			}
+			assertNoHostile(t, out.String())
+		})
 	}
 }

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/internal/datadir"
@@ -95,6 +97,74 @@ func validatePathOutsideWorkspace(p, root string) error {
 	return pathguard.ValidateOutside(p, root)
 }
 
+// dataPathError is a store or key path golem could not place in its data
+// directory: there is none, or the path resolves inside the workspace. Its
+// Error() and chain are the cause's own; it adds the startup repairs (rows B1
+// and B2) for a late mount's line (#917). path is golem's own path for the
+// store or key, never the resolved one inside the workspace.
+type dataPathError struct {
+	path string // "" when there is no data directory
+	err  error
+}
+
+func (e *dataPathError) Error() string { return e.err.Error() }
+
+func (e *dataPathError) Unwrap() error { return e.err }
+
+// humanFacts is what is wrong, then the repair; nothing for a cause that is
+// neither, so the failure view reads on below it. The repair says "then run
+// golem again": the fact prints in the REPL, at -p's fatal line and in
+// subcommands alike, and its lead is "golem: " at main.
+func (e *dataPathError) humanFacts() []string {
+	switch {
+	case errors.Is(e.err, datadir.ErrNoDataDir):
+		return []string{"the data directory could not be found", "set HOME or XDG_DATA_HOME to an absolute path, then run golem again"}
+	case errors.Is(e.err, pathguard.ErrInsideRoot):
+		return []string{dataPathFact(e.path) + " resolves inside this workspace",
+			"set XDG_DATA_HOME to a folder outside it, or remove the link that leads into it, then run golem again"}
+	}
+	return nil
+}
+
+// dataPathField is one of golem's data paths for a human line, screened
+// (screenedField). Its folders come from HOME or XDG_DATA_HOME, so a
+// credential-shaped folder name prints as the placeholder (#917). It prints
+// whole: a success line names a path the user keeps (the index, a new
+// signing key). A failure fact uses dataPathFact.
+func dataPathField(p string) string { return screenedField(p) }
+
+// dataPathFact is dataPathField for a failure fact, bounded (#917 I5): a path
+// whose screened form passes the field cap prints as "…" and its last
+// element, the name golem chose, never as a path cut partway, which could
+// name another file. The last element prints only when both screens leave
+// it untouched: the whole path's, since a redaction can run across a
+// separator and the element alone would lose the key that marked it (#917
+// NB1), and the element's own, a second check kept from when a scan of the
+// whole path could step past a label the element carries (a rejected
+// "Bearer" body that runs over a separator; the scanner examines that label
+// since #934). Otherwise, or when even that is too long, it prints as a fixed
+// description. filepath.Base takes the last element of both, so a trailing
+// separator does not hide it.
+func dataPathFact(p string) string {
+	whole := dataPathField(p)
+	if utf8.RuneCountInString(whole) <= fieldCapRunes {
+		return whole
+	}
+	base := filepath.Base(p)
+	shown := displayField(base)
+	last := filepath.Base(whole)
+	if tail := fieldEllipsis + string(filepath.Separator) + last; last == shown && screenedField(base) == shown && utf8.RuneCountInString(tail) <= fieldCapRunes {
+		return tail
+	}
+	return "(a path too long to show)"
+}
+
+// screenedField is displayField with credential spans redacted from the raw
+// text and again from the cleaned text: escaping can join a token to the
+// letter before it ("\tsk-...") or change its spelling, so neither scan alone
+// sees both (#917).
+func screenedField(s string) string { return indexDiagnostic(displayField(indexDiagnostic(s))) }
+
 const (
 	sessionDirMode  os.FileMode = 0o700
 	sessionFileMode os.FileMode = 0o600
@@ -138,16 +208,18 @@ func openSession(ctx context.Context, dbPath, id string) (*session, sessionInfo,
 	// The DSN gives every connection a 5s busy_timeout, including
 	// replacements database/sql opens after a context-cancelled statement.
 	// disk is the file SQLite opens for it; it is the one prepared and
-	// secured, never the raw path (#648). Resolve runs before anything is
-	// created, so an input it rejects leaves nothing behind.
-	dsn, disk, err := sqlitedsn.Resolve(dbPath, 5*time.Second)
+	// secured, never the raw path (#648), and it is not resolved again
+	// (#891). The resolution runs before anything is created, so an input it
+	// rejects leaves nothing behind.
+	target, err := sqlitedsn.ResolveTarget(dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: 5 * time.Second})
 	if err != nil {
 		return nil, sessionInfo{}, fmt.Errorf("golem: open session db %q: %w", dbPath, err)
 	}
-	if err := prepareDBFile(disk); err != nil {
+	disk := target.Disk
+	if err := memory.PrepareResolvedDBFile(disk); err != nil {
 		return nil, sessionInfo{}, err
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", target.DSN)
 	if err != nil {
 		return nil, sessionInfo{}, fmt.Errorf("golem: open session db %q: %w", dbPath, err)
 	}
@@ -165,11 +237,11 @@ func openSession(ctx context.Context, dbPath, id string) (*session, sessionInfo,
 	store, err := conversation.NewStore(ctx, db) // runs migrations (may create -wal/-shm)
 	if err != nil {
 		_ = db.Close()
-		return nil, sessionInfo{}, fmt.Errorf("golem: init session store: %w", err)
+		return nil, sessionInfo{}, &storeStageError{stage: storeSchema, err: fmt.Errorf("golem: init session store: %w", err)}
 	}
-	if err := chmodDBFiles(disk); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		_ = db.Close()
-		return nil, sessionInfo{}, err
+		return nil, sessionInfo{}, &storeStageError{stage: storeSecure, err: err}
 	}
 
 	s := &session{db: db, dbPath: disk, store: store, id: id}
@@ -187,7 +259,7 @@ func openSession(ctx context.Context, dbPath, id string) (*session, sessionInfo,
 		// new session; nothing to load
 	default:
 		_ = db.Close()
-		return nil, sessionInfo{}, fmt.Errorf("golem: load session %q: %w", id, lerr)
+		return nil, sessionInfo{}, &storeStageError{stage: storeLoad, err: fmt.Errorf("golem: load session %q: %w", id, lerr)}
 	}
 	return s, info, nil
 }

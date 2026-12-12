@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 	"github.com/kstruzzieri/go-llm/signing"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -36,7 +37,11 @@ func recordTestConfig(t *testing.T) RecordStoreConfig {
 // migration redefine the historical input this regression is meant to pin.
 func legacyRecordDB(t *testing.T, path string, count int) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	dsn := path
+	if path != ":memory:" {
+		dsn = sqlitetest.FileURI(t, path, "")
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +327,7 @@ func TestRecordInitializationClaimHoldsWriteLock(t *testing.T) {
 	if _, err := NewStore(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	other, err := sql.Open("sqlite", path)
+	other, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,6 +447,67 @@ func TestRecordKeyLifecycle(t *testing.T) {
 	}
 	if got, err := rt.Store().Search(ctx, "needle", RecordSearchOptions{}); got != nil || !errors.Is(err, ErrRecordIntegrity) {
 		t.Fatalf("partial result after retired verifier loss: count=%d err=%v", len(got), err)
+	}
+}
+
+// ErrSigningIdentity tells a host whether a record store failed on its
+// signing identity or on something else (the database, a cancellation), so it
+// can word the repair; matching it changes no error's text.
+func TestRecordSigningIdentityErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		damage   func(t *testing.T, path string)
+		ctx      func() context.Context
+		identity bool
+	}{
+		{name: "lost current key", identity: true, damage: func(t *testing.T, path string) {
+			if err := os.Remove(path + ".keys/current.pem"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "retained verifiers unreadable", identity: true, damage: func(t *testing.T, path string) {
+			if err := os.WriteFile(path+".keys/trusted", []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "signing table missing", damage: func(t *testing.T, path string) {
+			db, err := OpenHardenedDB(context.Background(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			if _, err := db.Exec(`DROP TABLE memory_record_signing`); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "canceled", damage: func(*testing.T, string) {}, ctx: func() context.Context {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "records.db")
+			rt, err := OpenRecordStore(context.Background(), path, RecordStoreConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			tc.damage(t, path)
+			ctx := context.Background()
+			if tc.ctx != nil {
+				ctx = tc.ctx()
+			}
+			_, err = OpenRecordStore(ctx, path, RecordStoreConfig{})
+			if err == nil || errors.Is(err, ErrSigningIdentity) != tc.identity {
+				t.Fatalf("OpenRecordStore = %v; errors.Is(ErrSigningIdentity) = %t, want %t", err, errors.Is(err, ErrSigningIdentity), tc.identity)
+			}
+			if strings.Contains(err.Error(), ErrSigningIdentity.Error()) {
+				t.Fatalf("the marker changed the text: %q", err)
+			}
+		})
 	}
 }
 

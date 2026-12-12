@@ -232,8 +232,8 @@ func TestBuildVerifierFromWorkspace(t *testing.T) {
 	writeGolemJSON(t, root, `{"verify":{"argv":["`+self+`","__golem_exec_helper__","echo","ok"]}}`)
 
 	v, warn, err := buildVerifier(root, agenttools.SandboxConfig{}, 0)
-	if err != nil || warn != "" {
-		t.Fatalf("unexpected err %v / warning %q", err, warn)
+	if err != nil || warn.text != "" {
+		t.Fatalf("unexpected err %v / warning %q", err, warn.text)
 	}
 	if v == nil {
 		t.Fatal("a valid config must arm a verifier")
@@ -258,13 +258,13 @@ func TestBuildVerifierScreenBudget(t *testing.T) {
 			writeGolemJSON(t, root, `{"verify":{"argv":["`+self+`","__golem_exec_helper__","echo","ok"]}}`)
 			v, warn, err := buildVerifier(root, agenttools.SandboxConfig{}, tc.budget)
 			if tc.wantErr != "" {
-				if v != nil || warn != "" || err == nil || err.Error() != tc.wantErr {
-					t.Fatalf("%s: command %t, warning %q, error %v; want only the budget error", tc.label, v != nil, warn, err)
+				if v != nil || warn.text != "" || err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("%s: command %t, warning %q, error %v; want only the budget error", tc.label, v != nil, warn.text, err)
 				}
 				return
 			}
-			if v == nil || warn != "" || err != nil {
-				t.Fatalf("%s: command %t, warning %q, error %v; want a command", tc.label, v != nil, warn, err)
+			if v == nil || warn.text != "" || err != nil {
+				t.Fatalf("%s: command %t, warning %q, error %v; want a command", tc.label, v != nil, warn.text, err)
 			}
 		})
 	}
@@ -275,30 +275,36 @@ func TestBuildVerifierAbsentConfigArmsNothingQuietly(t *testing.T) {
 	if v != nil || err != nil {
 		t.Fatalf("expected no verifier and no error, got %+v, %v", v, err)
 	}
-	if warn != "" {
-		t.Fatalf("an absent config must be silent, got %q", warn)
+	if warn.text != "" || warn.problem.headline != nil {
+		t.Fatalf("an absent config must be silent, got %+v", warn)
 	}
 }
 
 func TestBuildVerifierInvalidConfigWarnsAndDisables(t *testing.T) {
-	cases := map[string]string{
-		"malformed":          `{"verify":`,
-		"unknown field":      `{"verify":{"argv":["go"],"shell":true}}`,
-		"missing executable": `{"verify":{"argv":["definitely-not-on-path-347"]}}`,
+	// The problem (#857 B12) names the stage: a file that does not load, or
+	// a command that cannot be prepared from a valid one.
+	const invalid, prepared = "post-write verification is off: .golem.json is not valid", "post-write verification is off: its command could not be prepared"
+	cases := map[string]struct{ body, headline string }{
+		"malformed":          {`{"verify":`, invalid},
+		"unknown field":      {`{"verify":{"argv":["go"],"shell":true}}`, invalid},
+		"missing executable": {`{"verify":{"argv":["definitely-not-on-path-347"]}}`, prepared},
 	}
-	for name, body := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
-			writeGolemJSON(t, root, body)
+			writeGolemJSON(t, root, tc.body)
 			v, warn, err := buildVerifier(root, agenttools.SandboxConfig{}, 0)
 			if v != nil || err != nil {
 				t.Fatalf("an invalid config must arm nothing and stay non-fatal, got %+v, %v", v, err)
 			}
-			if warn == "" {
+			if warn.text == "" {
 				t.Fatal("an invalid config must warn")
 			}
-			if !strings.Contains(warn, "verification disabled") {
-				t.Fatalf("warning must say verification is off: %q", warn)
+			if !strings.HasPrefix(warn.text, "verification disabled: ") {
+				t.Fatalf("warning must say verification is off: %q", warn.text)
+			}
+			if got := partsText(warn.problem.headline); got != tc.headline || warn.problem.consequence != "Writes are not verified." {
+				t.Fatalf("problem = %q / %q, want %q", got, warn.problem.consequence, tc.headline)
 			}
 		})
 	}
@@ -349,8 +355,8 @@ func TestBuildVerifierClassification(t *testing.T) {
 			if (cmd != nil) != tc.wantCmd {
 				t.Fatalf("command = %v, want present=%t", cmd, tc.wantCmd)
 			}
-			if notice != tc.notice {
-				t.Fatalf("notice = %q, want %q", notice, tc.notice)
+			if notice.text != tc.notice {
+				t.Fatalf("notice = %q, want %q", notice.text, tc.notice)
 			}
 			if tc.policyErr {
 				if !errors.Is(err, agenttools.ErrSandboxPolicy) {
@@ -368,11 +374,12 @@ func TestBuildVerifierClassification(t *testing.T) {
 // so no separate gate can drift away from the flag rules.
 func TestVerificationArmedOnlyInInteractiveWriteMode(t *testing.T) {
 	t.Run("one-shot clears allow-write before anything is loaded", func(t *testing.T) {
-		got, warns := applyOneShotMode(flags{promptSet: true, prompt: "hi", allowWrite: true})
+		asked := flags{promptSet: true, prompt: "hi", allowWrite: true}
+		got, ignored := applyOneShotMode(asked, asked)
 		if got.allowWrite {
 			t.Fatal("one-shot must clear allowWrite")
 		}
-		if len(warns) == 0 {
+		if len(ignored) == 0 {
 			t.Fatal("one-shot must explain that write mode was dropped")
 		}
 	})
@@ -405,8 +412,8 @@ func TestVerifierIsFrozenAtStartup(t *testing.T) {
 	}
 	writeGolemJSON(t, root, `{"verify":{"argv":["`+self+`","__golem_exec_helper__","echo","first"]}}`)
 	v, warn, err := buildVerifier(root, agenttools.SandboxConfig{}, 0)
-	if err != nil || warn != "" || v == nil {
-		t.Fatalf("buildVerifier: v=%v warn=%q err=%v", v, warn, err)
+	if err != nil || warn.text != "" || v == nil {
+		t.Fatalf("buildVerifier: v=%v warn=%q err=%v", v, warn.text, err)
 	}
 	before := v.Command()
 

@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"maps"
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -40,13 +40,13 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
-		return fmt.Errorf("golem ops: %w", err)
+		return withLead("golem ops: ", err)
 	}
 	if fs.NArg() > 0 {
-		return errors.New("golem ops: unexpected argument (run with -help for usage)")
+		return golemText("golem ops: unexpected argument (run with -help for usage)")
 	}
 	if jsonOut && watch {
-		return errors.New("golem ops: -json cannot be combined with -watch")
+		return golemText("golem ops: -json cannot be combined with -watch")
 	}
 	if watch {
 		if err := opsWatchUnsupported(opsGOOS); err != nil {
@@ -54,7 +54,7 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 		}
 		fd, ok := terminalFd(out)
 		if !ok {
-			return errors.New("golem ops: -watch needs a terminal on stdout")
+			return golemText("golem ops: -watch needs a terminal on stdout")
 		}
 		src, err := newOpsSource(configPath, opsInterval)
 		if err != nil {
@@ -89,19 +89,62 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 
 // opsLoadError reports a configuration failure by its bounded diagnostic
 // only: config errors can quote a raw base_url (url.ParseRequestURI), and
-// golem ops never echoes configuration text.
+// golem ops never echoes configuration text. Its text is golem's words.
 func opsLoadError(prefix string, err error) error {
 	if d, ok := config.DiagnosticOf(err); ok {
-		msg := string(d.Code)
-		if d.Subject != "" { // already control-free and bounded by config
-			msg += " " + d.Subject
-		}
-		if d.Code == config.CodeKeyReferenceRefused {
-			msg += "; " + keyRefusalRemedy
-		}
-		return fmt.Errorf("%s: models.json not loaded: %s", prefix, msg)
+		facts := configDiagnosticFacts(d, err)
+		facts[0] = prefix + ": models.json not loaded: " + facts[0]
+		return newIndexRefusal(facts, "%s", prefix+": models.json not loaded: "+configDiagnosticText(d, err))
 	}
-	return fmt.Errorf("%s: models.json not loaded", prefix)
+	return golemText(prefix + ": models.json not loaded")
+}
+
+// configRemedy is golem's repair for a config failure, "" when it has none:
+// its flag for a refused key reference, and for a file that is not UTF-8
+// (#899) the offset config found, since golem shows no parser text and tools
+// such as jq accept such a file. The offset is a number, never file content.
+func configRemedy(d config.Diagnostic, err error) string {
+	var bad *config.InvalidUTF8Error
+	switch {
+	case d.Code == config.CodeKeyReferenceRefused:
+		return keyRefusalRemedy
+	case d.Code == config.CodeParseError && errors.As(err, &bad):
+		return "not valid UTF-8 at byte offset " + strconv.Itoa(bad.Offset) + "; fix that byte or save the file as UTF-8"
+	}
+	return ""
+}
+
+// configDiagnosticText is a config diagnostic's bounded words for Error():
+// its code, its subject, and golem's remedy (configRemedy).
+func configDiagnosticText(d config.Diagnostic, err error) string {
+	msg := string(d.Code)
+	if d.Subject != "" { // already control-free and bounded by config
+		msg += " " + d.Subject
+	}
+	if remedy := configRemedy(d, err); remedy != "" {
+		msg += "; " + remedy
+	}
+	return msg
+}
+
+// configDiagnosticFacts is a config diagnostic's one human projection (#917
+// I5): its code and its subject through the console cleaner, then golem's
+// remedy (configRemedy). config bounds the subject and drops controls, but
+// lets line separators and mark floods through. A discovery refusal names no
+// file: config's only one is a GO_LLM_CONFIG that is set but empty
+// (config.discoverConfigPath), so golem names the variable and the repair.
+func configDiagnosticFacts(d config.Diagnostic, err error) []string {
+	if d.Code == config.CodeConfigDiscoveryInvalid {
+		return []string{"GO_LLM_CONFIG is set but empty", "unset it, or set it to a models.json path"}
+	}
+	fact := string(d.Code)
+	if d.Subject != "" {
+		fact += " " + cappedField(d.Subject)
+	}
+	if remedy := configRemedy(d, err); remedy != "" {
+		return []string{fact, remedy}
+	}
+	return []string{fact}
 }
 
 // terminalFd returns w's descriptor when w is a terminal.
@@ -131,10 +174,25 @@ func newOpsSource(configPath string, interval time.Duration) (*opsSource, error)
 	if err != nil {
 		return nil, err
 	}
+	src, _ := buildOpsSourceFromDoc(doc, interval, nil)
+	return src, nil
+}
+
+// buildOpsSourceFromDoc constructs an opsSource from an already-loaded Document
+// (or nil when configless), returning the canonical sorted BackendSpecs copy.
+// When reuse is non-nil (caller verified specs are unchanged), its collector,
+// transition history and clock are kept together: the collector stamps
+// observations on that clock, so a fresh one would read every observation as
+// a clock jump and view would drop it.
+func buildOpsSourceFromDoc(doc *config.Document, interval time.Duration, reuse *opsSource) (*opsSource, []opsbackend.BackendSpec) {
+	clock := opsbackend.SystemClock()
+	if reuse != nil {
+		clock = reuse.clock
+	}
 	s := &opsSource{
 		cfg:      configview.Build(modelsJSONInput(doc, configview.Inventory{})),
 		interval: interval,
-		clock:    opsbackend.SystemClock(),
+		clock:    clock,
 	}
 	var specs []opsbackend.BackendSpec
 	if doc != nil {
@@ -150,8 +208,12 @@ func newOpsSource(configPath string, interval time.Duration) (*opsSource, error)
 			specs = append(specs, opsbackend.BackendSpec{Provider: name, BaseURL: p.BaseURL, APIFormat: p.APIFormat, APIKey: p.APIKey})
 		}
 	}
-	s.collector = opsbackend.NewCollector(specs, opsbackend.Options{Interval: interval, Clock: s.clock})
-	return s, nil
+	if reuse != nil {
+		s.collector = reuse.collector
+	} else {
+		s.collector = opsbackend.NewCollector(specs, opsbackend.Options{Interval: interval, Clock: s.clock})
+	}
+	return s, specs
 }
 
 func (s *opsSource) tick(ctx context.Context) opsbackend.Observations { return s.collector.Tick(ctx) }

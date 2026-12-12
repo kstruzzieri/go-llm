@@ -485,8 +485,10 @@ func TestAgentflowStatusReportsZeroXState_RealCLI(t *testing.T) {
 	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 {
 		t.Fatalf("status error = %v\n%s", statusErr, status.String())
 	}
-	if !strings.Contains(status.String(), "state: state_invalid") || !strings.Contains(status.String(), "incompatible with supported 1.0.0") {
-		t.Fatalf("status output = %s", status.String())
+	// AgentFlow's reason stays in -json; the report is golem's words (#917).
+	if out := status.String(); !strings.Contains(out, "state: state_invalid\nblocking: true\n") ||
+		!strings.Contains(out, "\nresume: blocked by invalid Agentflow state\n") || strings.Contains(out, "incompatible with supported") {
+		t.Fatalf("status output = %s", out)
 	}
 	if after := snapshotSmokeAgentTree(t, dir); !reflect.DeepEqual(after, before) {
 		t.Fatal("status mutated a 0.x .agent/ tree")
@@ -1354,7 +1356,7 @@ func TestAgentflowStoppedAmendmentWaitsForOperator_RealCLI(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			status := func(wantExit int, want ...string) {
+			status := func(wantExit int, want ...string) string {
 				t.Helper()
 				var out bytes.Buffer
 				err := runAgentflowStatusWithRunner(ctx, &out, dir, false, runner)
@@ -1367,6 +1369,7 @@ func TestAgentflowStoppedAmendmentWaitsForOperator_RealCLI(t *testing.T) {
 						t.Fatalf("status lacks %q:\n%s", line, out.String())
 					}
 				}
+				return out.String()
 			}
 			modelRuns := 0
 			d := &driver{af: client, plan: &plan, runStep: func(context.Context, agentflow.Step, string, string) error {
@@ -1395,7 +1398,11 @@ func TestAgentflowStoppedAmendmentWaitsForOperator_RealCLI(t *testing.T) {
 				}
 			}
 
-			status(3, "state: step_amendment_needed", tt.diagnostic, "resume: blocked: an operator must decide whether to amend step P1")
+			// The fail-closed report counts AgentFlow's diagnostics; it never
+			// prints them or the step id (#917).
+			if out := status(3, "state: step_amendment_needed", "\nresume: blocked: "+operatorAmendFacts+"\n"); strings.Contains(out, strings.TrimPrefix(tt.diagnostic, "diagnostic: ")) {
+				t.Fatalf("status prints AgentFlow's diagnostic:\n%s", out)
+			}
 			refused("an operator must decide whether to amend step P1")
 
 			runAdvised("amend-step")
@@ -1545,7 +1552,7 @@ func TestAgentflowFailedStepRunIsBlockedAndResumes_RealCLI(t *testing.T) {
 	write := toolStep("w1", "write_file", `{"path":"src/answer.txt","content":"expected\n"}`)
 	failing := &errAfterCaller{inner: &scriptCaller{responses: []agent.ModelResult{write}}, failAt: 1, err: errors.New("provider down")}
 	_, stderr, err := runFixtureTask(t, dir, failing, fixtureTaskFlags(dir))
-	if line := failureLine(stderr); !errors.Is(err, errAgentflowTaskFailed) || !strings.HasPrefix(line, "agentflow task failed: step P1 attempt A1: ") || !strings.Contains(line, "; attempt recorded as blocked") {
+	if line := failureLine(stderr); !errors.Is(err, errAgentflowTaskFailed) || line != "agentflow task failed: the task did not finish; the attempt was recorded as blocked" {
 		t.Fatalf("run 1 err = %v\nstderr:\n%s", err, stderr)
 	}
 	if got := lastStepRunEvent(readStepRunEvents(t, dir), "A1"); got.Event != "blocked" || got.Reason != "golem: agent run failed" {
@@ -1594,10 +1601,10 @@ func TestAgentflowFailedGateIsBlockedAndResumes_RealCLI(t *testing.T) {
 		toolStep("w1", "write_file", `{"path":"src/answer.txt","content":"wrong\n"}`),
 		answerStep("done"),
 	}}, fixtureTaskFlags(dir))
-	// The display quotes the label as \" (recoveryDisplayText), and no timeout
-	// report follows the block.
+	// The line names the failed command and its exit code, never the gate's
+	// label or output (#917), and no timeout report follows the block.
 	if line := failureLine(stderr); !errors.Is(err, errAgentflowTaskFailed) ||
-		line != `agentflow task failed: step P1 attempt A1: gate \"unit-tests\" failed: agentflow run: exit 1; attempt recorded as blocked` {
+		line != "agentflow task failed: agentflow run exited 1; the attempt was recorded as blocked" {
 		t.Fatalf("run 1 err = %v\nstderr:\n%s", err, stderr)
 	}
 	if got := lastStepRunEvent(readStepRunEvents(t, dir), "A1"); got.Event != "blocked" || got.Reason != "golem: gate execution failed" {
@@ -1718,8 +1725,7 @@ func runTimedOutGateFixture(t *testing.T) (string, agentflow.Runner, string) {
 		answerStep("done"),
 	}}, fixtureTaskFlags(dir))
 	if line := failureLine(stderr); !errors.Is(err, errAgentflowTaskFailed) ||
-		!strings.HasPrefix(line, `agentflow task failed: step P1 attempt A1: gate \"slow-gate\" failed: agentflow run: exit 124: `) ||
-		!strings.HasSuffix(line, "; attempt recorded as blocked") {
+		line != "agentflow task failed: agentflow run exited 124; the attempt was recorded as blocked" {
 		t.Fatalf("run 1 err = %v\nstderr:\n%s", err, stderr)
 	}
 	if got := lastStepRunEvent(readStepRunEvents(t, dir), "A1"); got.Event != "blocked" || got.Reason != "golem: gate execution failed" {
@@ -1820,7 +1826,7 @@ func TestAgentflowUnrecoverableTimeoutIsRefused_RealCLI(t *testing.T) {
 	var status bytes.Buffer
 	statusErr := runAgentflowStatusWithRunner(ctx, &status, dir, false, runner)
 	var exit *agentflowStatusExit
-	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 || !strings.Contains(status.String(), "\nresume: blocked: "+report+"\n") {
+	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 || !strings.Contains(status.String(), "\nresume: blocked: "+timeoutReceiptText(1)+"\n") {
 		t.Fatalf("status = %v, want exit 3 with the timeout report\n%s", statusErr, status.String())
 	}
 
@@ -1828,7 +1834,7 @@ func TestAgentflowUnrecoverableTimeoutIsRefused_RealCLI(t *testing.T) {
 	resume.agentflowResume = true
 	caller := &recordingCaller{next: &scriptCaller{}}
 	_, stderr, err := runFixtureTask(t, dir, caller, resume)
-	if !errors.Is(err, errAgentflowTaskFailed) || !strings.HasPrefix(stderr, "agentflow resume failed: "+report+"\n") || len(caller.reqs) != 0 {
+	if !errors.Is(err, errAgentflowTaskFailed) || !strings.HasPrefix(stderr, "agentflow resume failed: "+timeoutReceiptText(1)+"\n") || len(caller.reqs) != 0 {
 		t.Fatalf("resume err = %v, model requests = %d\nstderr:\n%s", err, len(caller.reqs), stderr)
 	}
 
@@ -2122,7 +2128,7 @@ func TestAgentflowResumeRefusesTimedOutReviewAmendment_RealCLI(t *testing.T) {
 	var status bytes.Buffer
 	statusErr := runAgentflowStatusWithRunner(ctx, &status, dir, false, runner)
 	var exit *agentflowStatusExit
-	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 || !strings.Contains(status.String(), "\nresume: blocked: "+refusal+"\n") {
+	if !errors.As(statusErr, &exit) || exit.ExitCode() != 3 || !strings.Contains(status.String(), "\nresume: blocked: "+reviewAmendmentFacts+"\n") {
 		t.Fatalf("status = %v, want exit 3 with the review refusal\n%s", statusErr, status.String())
 	}
 	d := &driver{af: client, plan: &plan, runStep: func(context.Context, agentflow.Step, string, string) error {
@@ -2544,8 +2550,7 @@ func TestAgentflowReviewRoundStopsOnOpenAttempt_RealCLI(t *testing.T) {
 	if attempt, err := client.ClaimStep(context.Background(), "P1"); err != nil || attempt != "A1" {
 		t.Fatalf("claim = %q, %v; want A1", attempt, err)
 	}
-	assertReviewRoundStoppedOnStepWork(t, dir,
-		`agentflow task failed: agentflow reports no eligible step while step work remains: reason_code \"open_attempts\" (step P1 has open attempt A1 (owner golem)); no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it`)
+	assertReviewRoundStoppedOnStepWork(t, dir, "agentflow task failed: agentflow reports open attempts and no eligible step; agentflow diagnostics: 1; "+stepWorkRepairText)
 }
 
 // #731: as above, with P2 depending on the open P1; AgentFlow reports
@@ -2558,8 +2563,7 @@ func TestAgentflowReviewRoundStopsOnUnmetDependency_RealCLI(t *testing.T) {
 	if attempt, err := client.ClaimStep(context.Background(), "P1"); err != nil || attempt != "A1" {
 		t.Fatalf("claim = %q, %v; want A1", attempt, err)
 	}
-	assertReviewRoundStoppedOnStepWork(t, dir,
-		`agentflow task failed: agentflow reports no eligible step while step work remains: reason_code \"dependencies_unmet\" (step P1 has open attempt A1 (owner golem); step P2 waits on unmet dependencies: P1); no proof was built; run -agentflow-status to see whether -agentflow-resume can recover it`)
+	assertReviewRoundStoppedOnStepWork(t, dir, "agentflow task failed: agentflow reports unmet step dependencies and no eligible step; agentflow diagnostics: 2; "+stepWorkRepairText)
 }
 
 // amendAfterExplainAF opens an amendment of P1 right after next-step --explain
@@ -2705,20 +2709,24 @@ func TestAgentflowResumePreservesAlreadyStaleProof_RealCLI(t *testing.T) {
 
 func TestAgentflowResumeProofDisposition_RealCLI(t *testing.T) {
 	const newerSchema = `{"schema_version":"99.0.0"}`
+	// The refusal's Error() keeps AgentFlow's words; the status line is
+	// golem's (#917).
+	const proofRefusal = "\nresume: blocked: the existing proof .agent/proof-pack.json did not verify before resume: agentflow verify-proof exited 1; no recovery work was performed; inspect .agent/proof-pack.json and move it out of the workspace before retrying -agentflow-resume\n"
 	for _, test := range []struct {
 		name, answer string
 		failGate     bool
 		proof        string // replaces the staged proof when set
 		models       int
 		retryModels  int
-		wantErr      string
+		wantErr      string // in resume's Error()
+		wantStatus   string // in the human status
 	}{
 		{name: "settlement replaces stale", answer: "expected\n"},
 		{name: "serial loop replaces stale", answer: "wrong\n", failGate: true, models: 1},
 		{name: "settlement preserves newer schema", answer: "expected\n", proof: newerSchema,
-			wantErr: "verify existing proof before resume"},
+			wantErr: "verify existing proof before resume", wantStatus: proofRefusal},
 		{name: "serial loop preserves newer schema", answer: "wrong\n", failGate: true, proof: newerSchema, retryModels: 1,
-			wantErr: "verify existing proof before resume"},
+			wantErr: "verify existing proof before resume", wantStatus: proofRefusal},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir, runner, client, plan, planBytes := openSettlementAttempt(t, nil, test.answer)
@@ -2756,7 +2764,7 @@ func TestAgentflowResumeProofDisposition_RealCLI(t *testing.T) {
 					if !errors.As(err, &exit) || exit.ExitCode() != 3 {
 						t.Fatalf("status err=%v, want blocked exit 3\n%s", err, status.String())
 					}
-					if !jsonOutput && !strings.Contains(status.String(), test.wantErr) {
+					if !jsonOutput && !strings.Contains(status.String(), test.wantStatus) {
 						t.Fatalf("status omitted proof refusal: %s", status.String())
 					}
 				}

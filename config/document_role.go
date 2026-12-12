@@ -37,8 +37,7 @@ func (d *Document) UnbindUseCase(useCase string) error {
 // AddRoleModel atomically creates a new role born complete: identity and
 // capacity from facts, overrides only as re-asserted in opts (deep-copied;
 // SetRoleModel option semantics, documented there). Description, Fallbacks,
-// and Options start zero — the Slice B contract does not name them for
-// creation; additive later if a consumer asks. The eligibility gate runs
+// and Options start zero unless opts sets them (#739). The eligibility gate runs
 // with full SetRoleModel semantics: an unrouted new role evaluates
 // unknown/no_requirements and needs ConfirmUnknown; a supplied capabilities
 // override joining an existing selector gates every selector role, because
@@ -70,7 +69,9 @@ func (d *Document) AddRoleModel(role string, facts ModelFacts, opts SetRoleModel
 			Type: facts.Type, Parameters: facts.Parameters,
 			ContextWindow: facts.ContextWindow, Dimensions: facts.Dimensions,
 		}
-		applyRoleOverridesFromOpts(&m, opts)
+		if err := applyRoleOverridesFromOpts(role, &m, opts); err != nil {
+			return err
+		}
 		if a.Models == nil {
 			a.Models = map[string]ModelConfig{}
 		}
@@ -262,7 +263,9 @@ func validateConfirmDrops(confirm []string) ([]string, error) {
 // mechanism (spec §1) — then starts from a deep clone of the complete typed
 // source role and overlays the new selector/capacity plus opts re-assertions.
 // Copy-by-default preserves future typed fields unless a later contract
-// explicitly gives them replacement/drop semantics. The SetRoleModel
+// explicitly gives them replacement/drop semantics. Description, Fallbacks
+// and Options are copied unless opts sets them (#739); an emptied one is
+// absent from the saved entry, whatever the source's raw entry holds. The SetRoleModel
 // preservation table defines the fields cleared or re-asserted. The
 // source's projection-hidden ThinkTags/Slots follow the exact
 // drop-confirmation rule: the computed set must be confirmed verbatim in
@@ -318,7 +321,9 @@ func (d *Document) ForkRoleModel(sourceRole, role string, facts ModelFacts, opts
 			m.Price = nil           // a price belongs to one model; never carried to another
 		}
 		m.Dimensions = facts.Dimensions
-		applyRoleOverridesFromOpts(&m, opts.SetRoleModelOpts)
+		if err := applyRoleOverridesFromOpts(role, &m, opts.SetRoleModelOpts); err != nil {
+			return err
+		}
 		a.Models[role] = m
 		return nil
 	}, func() {
@@ -451,8 +456,9 @@ func (d *Document) forkSeedSourceLocked(sourceRole string) (json.RawMessage, boo
 	var raw struct {
 		Models map[string]json.RawMessage `json:"models"`
 	}
-	// rawBytes is parse-valid by Document invariant. Mirror Config.clone's
-	// bug backstop: never silently turn invariant corruption into a lossy fork.
+	// rawBytes is parse-valid by Document invariant, so a parse failure is a
+	// bug: panic rather than silently turn invariant corruption into a lossy
+	// fork.
 	if err := json.Unmarshal(d.rawBytes, &raw); err != nil {
 		panic(fmt.Sprintf("config: fork seed parse raw: %v", err))
 	}

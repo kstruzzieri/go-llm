@@ -353,6 +353,20 @@ func TestUnixRunnerOutputCap(t *testing.T) {
 	}
 }
 
+// fixtureDeadline delivers DeadlineExceeded on demand so helper startup time
+// cannot consume the timeout under test. The public run_command test also
+// exercises a real timer.
+func fixtureDeadline(t *testing.T) (context.Context, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	t.Cleanup(func() { cancel(context.Canceled) })
+	return fixtureDeadlineContext{ctx}, func() { cancel(context.DeadlineExceeded) }
+}
+
+type fixtureDeadlineContext struct{ context.Context }
+
+func (c fixtureDeadlineContext) Err() error { return context.Cause(c.Context) }
+
 // TestUnixRunnerGroupKillReapsChild verifies that the Setpgid + group-kill machinery
 // in unixRunner actually reaps grandchildren that share the leader's process group,
 // not just the leader itself.
@@ -362,8 +376,8 @@ func TestUnixRunnerGroupKillReapsChild(t *testing.T) {
 			pidfile := t.TempDir() + "/grandchild.pid"
 
 			r := unixRunner{spawn: sc.spawn}
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			defer cancel()
+			ctx, expire := fixtureDeadline(t)
+			spec := helperSpec(t, "groupkill", pidfile)
 
 			// Run the "groupkill" helper in the background so we can poll the pidfile
 			// while it runs.
@@ -373,7 +387,7 @@ func TestUnixRunnerGroupKillReapsChild(t *testing.T) {
 			}
 			done := make(chan result, 1)
 			go func() {
-				res, err := r.Run(ctx, helperSpec(t, "groupkill", pidfile))
+				res, err := r.Run(ctx, spec)
 				done <- result{res, err}
 			}()
 
@@ -395,7 +409,7 @@ func TestUnixRunnerGroupKillReapsChild(t *testing.T) {
 				t.Fatal("timed out waiting for grandchild pidfile to appear")
 			}
 
-			// Wait for the runner to finish (context timeout fires, group-kill issued).
+			expire()
 			r2 := <-done
 			if !r2.res.TimedOut {
 				t.Errorf("want TimedOut=true, got TimedOut=%v err=%v", r2.res.TimedOut, r2.err)

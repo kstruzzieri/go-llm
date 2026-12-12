@@ -2,7 +2,10 @@ package main
 
 import (
 	"errors"
-	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
@@ -19,31 +22,116 @@ import (
 // lets them silently disagree; carrying both on one value makes the mismatch
 // unrepresentable (#476 I5).
 type chainPlan struct {
-	chain             []string // strict PreferredChain when non-empty
-	useRecommend      bool     // true => empty-Model recommend (no applicable default, or nil cfg)
-	useCase           string   // the routing use case this plan was resolved FOR
-	suppliedByUseCase string   // Defaults key that supplied the active role
+	chain             []string   // strict PreferredChain when non-empty
+	roles             [][]string // empty, or parallel to chain (BuildNetworkPlan enforces it): the roles that named each entry
+	useRecommend      bool       // true => empty-Model recommend (no applicable default, or nil cfg)
+	useCase           string     // the routing use case this plan was resolved FOR
+	suppliedByUseCase string     // Defaults key that supplied the active role
 }
 
-// loadConfig applies golem's config-discovery rules. An explicit path that
-// fails to load is fatal; auto-discovery that finds nothing returns (nil, nil)
-// so the caller passes Config:nil to providerbootstrap.New (default Ollama).
-func loadConfig(path string) (*config.Config, error) {
+// loadConfig applies golem's config-discovery rules and reports where the
+// config came from. An explicit path that fails to load is fatal;
+// auto-discovery that finds nothing returns (nil, Origin{}, nil) so the caller
+// passes Config:nil to providerbootstrap.New (default Ollama). A relative
+// winning path is made absolute before it is stored; "loaded" is cfg != nil.
+func loadConfig(path string) (*config.Config, config.Origin, error) {
 	if path != "" {
 		cfg, err := config.Load(path)
 		if err != nil {
-			return nil, fmt.Errorf("golem: load config %q: %w", path, err)
+			return nil, config.Origin{}, newIndexRefusal(configLoadFacts(path, err), "golem: load config %q: %w", path, err)
 		}
-		return cfg, nil
+		return cfg, config.Origin{Source: config.OriginExplicit, Path: absoluteConfigPath(path)}, nil
 	}
-	cfg, err := config.Default()
+	cfg, origin, err := config.DefaultWithOrigin()
 	if err != nil {
 		if errors.Is(err, config.ErrConfigNotFound) {
-			return nil, nil
+			return nil, config.Origin{}, nil
 		}
-		return nil, withKeyRefusalRemedy(fmt.Errorf("golem: discover config: %w", err))
+		return nil, config.Origin{}, withKeyRefusalRemedy(newIndexRefusal(configLoadFacts("", err), "golem: discover config: %w", err))
 	}
-	return cfg, nil
+	origin.Path = absoluteConfigPath(origin.Path)
+	return cfg, origin, nil
+}
+
+// configName is the models.json a load failed on, as the user named it: the
+// -config path, else GO_LLM_CONFIG's, else the discovered file.
+func configName(path string) string {
+	if path == "" {
+		env, ok := os.LookupEnv("GO_LLM_CONFIG")
+		if !ok {
+			return "the discovered models.json"
+		}
+		path = env
+	}
+	return "models.json " + cappedQuotedField(path)
+}
+
+// configLoadFacts is a models.json load failure in golem's words: the file
+// with errno words when it could not be read, else configDiagnosticFacts.
+// Never the error's text, which can quote a base_url's password.
+func configLoadFacts(path string, err error) []string {
+	name := configName(path)
+	d, ok := config.DiagnosticOf(err)
+	if !ok || d.Code == config.CodeIO {
+		return []string{withErrno(name+" could not be read", err)}
+	}
+	facts := configDiagnosticFacts(d, err)
+	if d.Code != config.CodeConfigDiscoveryInvalid { // no file was named: the variable is the input
+		facts[0] = name + ": " + facts[0]
+	}
+	return facts
+}
+
+// absoluteConfigPath makes a relative config path absolute at load time. On
+// POSIX it joins the working directory without Clean: filepath.Abs would fold
+// ".." lexically, naming a different file than os.ReadFile read when the path
+// crosses a symlink. Windows has drive-relative and root-relative forms only
+// the OS resolves, so it uses filepath.Abs. On failure the path is returned
+// unchanged.
+func absoluteConfigPath(p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
+		return p
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return p
+	}
+	return strings.TrimSuffix(cwd, "/") + "/" + p
+}
+
+// configRepairPath names the file a config repair should edit: the loaded
+// config's path, else where a new user config would go.
+func configRepairPath(origin config.Origin, loaded bool) string {
+	if loaded {
+		return origin.Path
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "go-llm/models.json in your user config directory"
+	}
+	return filepath.Join(dir, "go-llm", "models.json")
+}
+
+// shortHome shortens a path under the home directory to ~/rest. Only a true
+// directory prefix counts: /home/userx is not under /home/user.
+func shortHome(p string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	if p == home {
+		return "~"
+	}
+	if prefix := home + string(filepath.Separator); strings.HasPrefix(p, prefix) {
+		return "~/" + filepath.ToSlash(strings.TrimPrefix(p, prefix))
+	}
+	return p
 }
 
 // planActiveRoute resolves the SINGLE model route this process runs on (#476
@@ -92,6 +180,7 @@ func recommendNotice(useCase string) string {
 func chainPlanFor(route providerbootstrap.PlannedRoute) chainPlan {
 	return chainPlan{
 		chain:             route.Chain,
+		roles:             route.Roles,
 		useRecommend:      route.Recommend,
 		useCase:           route.UseCase,
 		suppliedByUseCase: route.SuppliedByUseCase,

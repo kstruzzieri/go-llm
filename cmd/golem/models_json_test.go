@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -461,5 +463,154 @@ func TestModelsJSONReturnsWholeListingWithoutPerModelLookups(t *testing.T) {
 	}
 	if got := requests.Load(); got != 2 {
 		t.Errorf("backend requests = %d, want one bootstrap refresh and one inventory listing", got)
+	}
+}
+
+// TestModelsJSONFailureFatalLineSafe: a provider whose listing fails the -json
+// inventory still exits 1 with empty stdout, and main's final line names the
+// provider and the failure in bounded words, never the server's reason phrase
+// or body (#857).
+func TestModelsJSONFailureFatalLineSafe(t *testing.T) {
+	a := newMock857(t, "agent-model")
+	bad, _ := reasonServer857c(t, "BODY-MARKER-T7\x1b[31mX", "REASON-MARKER-T7")
+	cfg := twoProviders857c(t, a.URL, bad.URL, "other-model")
+	dir := t.TempDir()
+	files := make([]*os.File, 3)
+	for i, name := range []string{"stdin", "stdout", "stderr"} {
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		files[i] = f
+	}
+	exit := runGolemMainFiles(t, files[0], files[1], files[2], nil, "models", "-json", "-config", cfg, "-root", t.TempDir(), "-no-probe")
+	stdout, err := os.ReadFile(files[1].Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := os.ReadFile(files[2].Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit != 1 || len(stdout) != 0 {
+		t.Errorf("exit = %d, stdout = %q; want 1 and empty", exit, stdout)
+	}
+	// The admission manifest comes first; the final line is the failure's.
+	want := "\ngolem: could not list provider b's models for the -json inventory: model list (GET /v1/models) at " + bad.URL + ": HTTP 500 Internal Server Error\n"
+	if !strings.HasSuffix(string(stderr), want) || strings.Count(string(stderr), "golem: ") != 1 {
+		t.Errorf("stderr =\n%q\nwant one golem line, ending it:\n%q", stderr, want)
+	}
+	if strings.Contains(string(stderr), "MARKER") || strings.Contains(string(stderr), "\x1b") {
+		t.Errorf("server text or a raw ESC reached stderr: %q", stderr)
+	}
+	// The error itself is unchanged: the text and chain fmt.Errorf %w gave it.
+	cause := errors.New("listing failed")
+	typed, wrapped := &modelsInventoryError{provider: "bad", err: cause}, fmt.Errorf("list models for -json inventory from provider %q: %w", "bad", cause)
+	if typed.Error() != wrapped.Error() || errors.Unwrap(typed) != errors.Unwrap(wrapped) {
+		t.Errorf("typed error = %q unwrapping to %v; want %q unwrapping to %v", typed.Error(), errors.Unwrap(typed), wrapped.Error(), errors.Unwrap(wrapped))
+	}
+	// A failure with no bounded words reads as the fixed sentence, and the
+	// provider's name is cleaned once.
+	odd := &modelsInventoryError{provider: "b\x1b\nc", err: errors.New("RAW-MARKER")}
+	if got, want := fatalLine(odd, repairFacts{}, consoleStyle{}), `golem: could not list provider "b\x1b\nc"'s models for the -json inventory: the model listing could not be determined`+"\n"; got != want {
+		t.Errorf("fatal line = %q, want %q", got, want)
+	}
+	// A listing the gate denied names the listing and the denial's facts, each
+	// cleaned once.
+	denied := &modelsInventoryError{provider: "b\x1b", err: &provider.DestinationDeniedError{Provider: "b\x1b", Purpose: "model_refresh"}}
+	if got, want := fatalLine(denied, repairFacts{}, consoleStyle{}), `golem: could not list provider "b\x1b"'s models for the -json inventory: destination provider b\x1b not admitted for model_refresh`+"\n"; got != want {
+		t.Errorf("denied listing line = %q, want the denial's %q", got, want)
+	}
+}
+
+// TestRedirectOnFirstListingFatalLineSafe: a model server that answers the
+// first listing with a redirect is refused by the destination guard, which
+// returns provider.ErrRedirectRefused inside the *url.Error net/http
+// builds from the server's Location header. main's final line, in golem
+// models text and -json modes and at an ordinary startup, is a fixed sentence
+// that repeats nothing the server sent; the exit code and empty stdout are
+// unchanged (#857 X1).
+func TestRedirectOnFirstListingFatalLineSafe(t *testing.T) {
+	const marker = "LOCATION-MARKER-X1"
+	var lists atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lists.Add(1)
+		http.Redirect(w, r, "http://127.0.0.1:1/"+marker+"?token="+marker, http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := cfg857(t, prov857("a", srv.URL), model857("agent", "agent-model", "a", full857), `"agent":"agent"`)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"models", []string{"models", "-config", cfg, "-root", t.TempDir(), "-no-probe"}},
+		{"models -json", []string{"models", "-json", "-config", cfg, "-root", t.TempDir(), "-no-probe"}},
+		// -no-probe: no port scan, so the first bootstrap listing is the mock's.
+		{"startup", []string{"-p", "hi", "-config", cfg, "-root", t.TempDir(), "-no-auto-index", "-no-probe"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := lists.Load()
+			dir := t.TempDir()
+			files := make([]*os.File, 3)
+			for i, name := range []string{"stdin", "stdout", "stderr"} {
+				f, err := os.Create(filepath.Join(dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = f.Close() }()
+				files[i] = f
+			}
+			exit := runGolemMainFiles(t, files[0], files[1], files[2], nil, tc.args...)
+			stdout, err := os.ReadFile(files[1].Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stderr, err := os.ReadFile(files[2].Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lists.Load() == before {
+				t.Fatal("the server saw no request; the redirect path was not exercised")
+			}
+			if exit != 1 || len(stdout) != 0 {
+				t.Errorf("exit = %d, stdout = %q; want 1 and empty", exit, stdout)
+			}
+			if strings.Contains(string(stderr), marker) {
+				t.Errorf("the server's Location reached stderr:\n%s", stderr)
+			}
+			if want := "\ngolem: " + redirectRefusedText + "\n"; !strings.HasSuffix(string(stderr), want) {
+				t.Errorf("stderr =\n%q\nwant it to end with %q", stderr, want)
+			}
+		})
+	}
+}
+
+// TestRedirectRefusalWritersFixedSentence: every human writer that renders a
+// destination denial (main's final line, a refused /model set or recipe hint)
+// prints the fixed sentence for a refused redirect, whose error text holds
+// the server's Location, and names the facts of golem's own typed denial.
+// The error itself is not touched (#857 X1).
+func TestRedirectRefusalWritersFixedSentence(t *testing.T) {
+	const marker = "LOCATION-MARKER-X1"
+	redirect := fmt.Errorf("bootstrap providers: %w", &url.Error{Op: "Get", URL: "http://x/" + marker,
+		Err: provider.ErrRedirectRefused})
+	typed := fmt.Errorf("refresh: %w", &provider.DestinationDeniedError{Provider: "b", Purpose: "model_refresh"})
+	for _, tc := range []struct {
+		err        error
+		want, lead string
+	}{
+		{redirect, redirectRefusedText, ""},
+		{typed, "destination provider b not admitted for model_refresh", ""},
+	} {
+		if got, want := fatalLine(tc.err, repairFacts{}, consoleStyle{}), "golem: "+tc.want+"\n"; got != want {
+			t.Errorf("fatalLine(%q) = %q, want %q", tc.err, got, want)
+		}
+		if got, want := refusalText(t.Context(), nil, "model unchanged: ", "", callerSwitchRefused, tc.err), "model unchanged: "+tc.want+"\n"; got != want {
+			t.Errorf("refusalText(%q) = %q, want %q", tc.err, got, want)
+		}
+	}
+	if !strings.Contains(redirect.Error(), marker) || !errors.Is(redirect, provider.ErrDestinationDenied) {
+		t.Errorf("redirect error = %q; the fixture must carry the Location and the sentinel", redirect)
 	}
 }

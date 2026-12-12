@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -156,14 +155,14 @@ func applyMCPTools(servers []mcpclient.Server, flags []string) ([]mcpclient.Serv
 	for n, raw := range flags {
 		alias, list, ok := strings.Cut(strings.TrimSpace(raw), "=")
 		if !ok || !golemAliasRE.MatchString(alias) {
-			return nil, fmt.Errorf("-mcp-tools #%d: expected alias=name[,name...]", n+1)
+			return nil, golemText(fmt.Sprintf("-mcp-tools #%d: expected alias=name[,name...]", n+1))
 		}
 		i, known := index[alias]
 		if !known {
-			return nil, fmt.Errorf("-mcp-tools #%d: alias is not a configured MCP server", n+1)
+			return nil, golemText(fmt.Sprintf("-mcp-tools #%d: alias is not a configured MCP server", n+1))
 		}
 		if selected[alias] {
-			return nil, fmt.Errorf("-mcp-tools #%d: alias is already selected", n+1)
+			return nil, golemText(fmt.Sprintf("-mcp-tools #%d: alias is already selected", n+1))
 		}
 		selected[alias] = true
 		var names []string
@@ -171,7 +170,7 @@ func applyMCPTools(servers []mcpclient.Server, flags []string) ([]mcpclient.Serv
 			names = strings.Split(list, ",")
 		}
 		if len(names) > maxMCPToolsPerAlias {
-			return nil, fmt.Errorf("-mcp-tools #%d: more than %d names", n+1, maxMCPToolsPerAlias)
+			return nil, golemText(fmt.Sprintf("-mcp-tools #%d: more than %d names", n+1, maxMCPToolsPerAlias))
 		}
 		seen := make(map[string]bool, len(names))
 		for e := range names {
@@ -180,10 +179,10 @@ func applyMCPTools(servers []mcpclient.Server, flags []string) ([]mcpclient.Serv
 			name := strings.TrimSpace(names[e])
 			names[e] = name
 			if !mcpToolNameRE.MatchString(name) || len("mcp__"+alias+"__"+name) > maxMCPToolName {
-				return nil, fmt.Errorf("-mcp-tools #%d: entry %d is not a tool name for this alias", n+1, e+1)
+				return nil, golemText(fmt.Sprintf("-mcp-tools #%d: entry %d is not a tool name for this alias", n+1, e+1))
 			}
 			if seen[name] {
-				return nil, fmt.Errorf("-mcp-tools #%d: entry %d repeats a name", n+1, e+1)
+				return nil, golemText(fmt.Sprintf("-mcp-tools #%d: entry %d repeats a name", n+1, e+1))
 			}
 			seen[name] = true
 		}
@@ -206,7 +205,7 @@ func withMCPPolicy(root string, servers []mcpclient.Server, stdioCount int, envF
 	dir, err := agenttools.CanonicalWorkspaceRoot(root)
 	if err != nil {
 		// Its errors carry the path; never surface them.
-		return nil, errors.New("-root: cannot resolve the workspace directory")
+		return nil, golemText("-root: cannot resolve the workspace directory")
 	}
 	index := make(map[string]int, len(servers))
 	for i, server := range servers {
@@ -216,17 +215,17 @@ func withMCPPolicy(root string, servers []mcpclient.Server, stdioCount int, envF
 	for n, raw := range envFlags {
 		alias, list, ok := strings.Cut(strings.TrimSpace(raw), "=")
 		if !ok || !golemAliasRE.MatchString(alias) || list == "" {
-			return nil, fmt.Errorf("-mcp-env #%d: expected alias=NAME[,NAME...]", n+1)
+			return nil, golemText(fmt.Sprintf("-mcp-env #%d: expected alias=NAME[,NAME...]", n+1))
 		}
 		i, known := index[alias]
 		if !known {
-			return nil, fmt.Errorf("-mcp-env #%d: alias is not a configured MCP server", n+1)
+			return nil, golemText(fmt.Sprintf("-mcp-env #%d: alias is not a configured MCP server", n+1))
 		}
 		if i >= stdioCount {
-			return nil, fmt.Errorf("-mcp-env #%d: alias is not a stdio MCP server", n+1)
+			return nil, golemText(fmt.Sprintf("-mcp-env #%d: alias is not a stdio MCP server", n+1))
 		}
 		if configured[alias] {
-			return nil, fmt.Errorf("-mcp-env #%d: alias is already configured", n+1)
+			return nil, golemText(fmt.Sprintf("-mcp-env #%d: alias is already configured", n+1))
 		}
 		configured[alias] = true
 		vars, err := mcpEnvVars(n+1, list, runtime.GOOS == "windows")
@@ -255,14 +254,14 @@ func mcpEnvVars(n int, list string, foldCase bool) ([]mcpclient.EnvVar, error) {
 		// "A, B" (as PR 1's -mcp-tools does after review).
 		name = strings.TrimSpace(name)
 		if !mcpEnvNameRE.MatchString(name) {
-			return nil, fmt.Errorf("-mcp-env #%d: entry %d is not a variable name", n, e+1)
+			return nil, golemText(fmt.Sprintf("-mcp-env #%d: entry %d is not a variable name", n, e+1))
 		}
 		key := name
 		if foldCase {
 			key = strings.ToUpper(name)
 		}
 		if seen[key] {
-			return nil, fmt.Errorf("-mcp-env #%d: entry %d repeats a name", n, e+1)
+			return nil, golemText(fmt.Sprintf("-mcp-env #%d: entry %d repeats a name", n, e+1))
 		}
 		seen[key] = true
 		vars[e] = mcpclient.InheritEnv(name)

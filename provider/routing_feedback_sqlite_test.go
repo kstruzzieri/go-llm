@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
@@ -241,7 +243,7 @@ func TestOpenSQLiteFeedbackStoreInMemory(t *testing.T) {
 // journal mode "delete".
 func TestOpenSQLiteFeedbackStoreRejectsNonWAL(t *testing.T) {
 	path := filepath.ToSlash(filepath.Join(t.TempDir(), "feedback.db"))
-	store, err := OpenSQLiteFeedbackStore(t.Context(), "file:"+path+"?nolock=1", SQLiteFeedbackStoreConfig{})
+	store, err := OpenSQLiteFeedbackStore(t.Context(), sqlitetest.FileURI(t, path, "nolock=1"), SQLiteFeedbackStoreConfig{})
 	if err == nil {
 		_ = store.Close()
 		t.Fatal("open of a nolock database succeeded; want a WAL-mode error")
@@ -272,5 +274,30 @@ func TestOpenSQLiteFeedbackStoreWaitsForLockedWALFile(t *testing.T) {
 	sqlitetest.AssertNewConnectionBusyTimeout(t, store.db, 5*time.Second)
 	if err := store.Close(); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+}
+
+// A file: URI fragment is refused before modernc opens, and so creates, the
+// file (#680).
+func TestOpenSQLiteFeedbackStoreRejectsURIFragment(t *testing.T) {
+	dir := t.TempDir()
+	u, err := sqlitedsn.FileURL(filepath.Join(dir, "f.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenSQLiteFeedbackStore(context.Background(), u.String()+"#frag", SQLiteFeedbackStoreConfig{})
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("OpenSQLiteFeedbackStore accepted a URI fragment")
+	}
+	if !strings.Contains(err.Error(), "has a fragment") {
+		t.Errorf("OpenSQLiteFeedbackStore error = %v, want a \"has a fragment\" error", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("refused open left %d entries in %s, first %q", len(entries), dir, entries[0].Name())
 	}
 }

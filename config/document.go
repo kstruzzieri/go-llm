@@ -79,8 +79,11 @@ type DocumentOptions struct {
 }
 
 // ParseDocument is the low-level parse seam: caller-owned bytes in (copied,
-// never aliased), Document out. Performs no filesystem I/O. The bytes go
-// through the same finalize pipeline as Load — validation is NOT deferred.
+// never aliased), Document out. Performs no filesystem I/O. Input bytes must
+// be valid UTF-8 (RFC 8259 §8.1); invalid UTF-8 is refused before decoding
+// with CodeParseError, its cause an *InvalidUTF8Error naming the first
+// invalid byte offset without echoing content. The bytes go through the same
+// finalize pipeline as Load — validation is NOT deferred.
 func ParseDocument(data []byte, origin Origin, opts DocumentOptions) (*Document, error) {
 	owned := append([]byte(nil), data...)
 	return newDocumentEnv(owned, origin, opts.LookupEnv)
@@ -135,6 +138,9 @@ func newDocument(data []byte, origin Origin) (*Document, error) {
 }
 
 func newDocumentEnv(data []byte, origin Origin, env func(string) (string, bool)) (*Document, error) {
+	if err := checkRawUTF8(origin.Path, data); err != nil {
+		return nil, err
+	}
 	var authored Config
 	if err := json.Unmarshal(data, &authored); err != nil {
 		return nil, diagWrap(CodeParseError, SubjectNone, "", fmt.Errorf("config: parse %q: %w", origin.Path, err))
@@ -201,27 +207,52 @@ func (d *Document) Config() *Config {
 	return d.effective.clone()
 }
 
-// clone deep-copies via JSON round-trip. Configs are no longer solely
-// parse-derived: programmatic mutations must uphold the parse-boundary
-// invariants (validate plus the entry-point guards enforce them; e.g.
-// Duration's non-negative rule). The clone panics remain the backstop for
-// bugs, never a reachable rejection path. Expansion is NOT re-triggered —
-// it lives in finalize, not UnmarshalJSON. JSON skips the unexported
-// resolved sidecar, so it is deep-copied explicitly.
+// clone deep-copies field by field. A JSON round trip would rewrite bytes
+// that are not UTF-8 to U+FFFD, and an api_key expanded from the
+// environment, or a Config built in Go, can hold such bytes (Document
+// setters refuse them up front). Struct
+// assignment copies every value field, exported or not; each map, slice
+// and pointer is copied here by hand (TestConfigCloneIsByteExactAndSharesNothing
+// fails for one that is not). Expansion is NOT re-triggered: it lives in
+// finalize.
 func (c *Config) clone() *Config {
-	data, err := json.Marshal(c)
-	if err != nil {
-		panic(fmt.Sprintf("config: clone marshal: %v", err))
+	out := &Config{
+		Providers: maps.Clone(c.Providers), // ProviderConfig holds only values
+		Defaults:  maps.Clone(c.Defaults),
+		resolved:  maps.Clone(c.resolved),
 	}
-	var out Config
-	if err := json.Unmarshal(data, &out); err != nil {
-		panic(fmt.Sprintf("config: clone unmarshal: %v", err))
+	if c.Models != nil {
+		out.Models = make(map[string]ModelConfig, len(c.Models))
+		for name, m := range c.Models {
+			m.Capabilities = slices.Clone(m.Capabilities)
+			m.Fallbacks = slices.Clone(m.Fallbacks)
+			if m.Options != nil {
+				o := *m.Options
+				o.Temperature, o.TopP, o.TopK = clonePtr(o.Temperature), clonePtr(o.TopP), clonePtr(o.TopK)
+				m.Options = &o
+			}
+			m.ThinkTags = clonePtr(m.ThinkTags)
+			if m.Price != nil {
+				p := *m.Price
+				p.CachedInput, p.CacheWrite = clonePtr(p.CachedInput), clonePtr(p.CacheWrite)
+				m.Price = &p
+			}
+			out.Models[name] = m
+		}
 	}
-	out.resolved = maps.Clone(c.resolved)
 	for name, rk := range out.resolved {
 		rk.components = slices.Clone(rk.components)
 		rk.names = slices.Clone(rk.names)
 		out.resolved[name] = rk
 	}
-	return &out
+	return out
+}
+
+// clonePtr returns a pointer to a copy of *p, or nil for nil.
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }

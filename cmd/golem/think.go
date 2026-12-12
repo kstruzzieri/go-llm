@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -34,7 +35,7 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
 	resolveValue := value
@@ -44,13 +45,17 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 		_, _ = fmt.Fprintln(out, "think: model configuration unavailable")
 		return
 	}
-	resolved, notice := resolveThinkOptions(ctx, sess.thinkModels, sess.selection.chain, resolveValue)
+	resolved, ignored, err := resolveThinkOptions(ctx, sess.thinkModels, sess.selection.chain, resolveValue)
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
-	if notice != "" {
-		_, _ = fmt.Fprintln(out, notice)
+	if err != nil {
+		_, _ = fmt.Fprintln(out, "think: "+redirectRefusedText)
+		return
+	}
+	if ignored != nil {
+		_, _ = fmt.Fprintln(out, ignored.notice())
 		return
 	}
 	current := sess.runtime.ModelOptions()
@@ -60,11 +65,11 @@ func handleThink(ctx context.Context, out io.Writer, sess *replSession, fields [
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting was not changed"))
 		return
 	}
 	if err := sess.runtime.Replace(sess.baseSystem, sess.tools[sess.readToolCount:], candidate); err != nil {
-		_, _ = fmt.Fprintf(out, "think: %v\n", err)
+		_, _ = fmt.Fprintln(out, "think: "+describeFailure(err).line("the thinking setting could not be applied"))
 		return
 	}
 	_, _ = fmt.Fprintln(out, formatThinkOptions(candidate))
@@ -142,46 +147,74 @@ func applyThinkOptions(current, resolved provider.ModelOptions) provider.ModelOp
 	return current
 }
 
+// thinkIgnored is -think dropped because no model in the chain supports
+// thinking. model is the chain head it names, as configured (uncleaned).
+type thinkIgnored struct{ model string }
+
+// notice is the one-line text /think and /model set print; "" for nil.
+func (t *thinkIgnored) notice() string {
+	if t == nil {
+		return ""
+	}
+	return fmt.Sprintf("think: model %s does not support thinking; -think ignored", capCleaned(t.model, rawArgsLine))
+}
+
+// problem is the startup needs-attention entry for t.
+func (t thinkIgnored) problem() attentionEntry {
+	return attentionEntry{
+		headline:    parts("-think was ignored: ", cappedNamePart(t.model), " does not support thinking"),
+		consequence: "Golem works without thinking.",
+		fix:         parts("drop ", keep("-think"), ", or pick a model that supports thinking"),
+	}
+}
+
 // resolveThinkOptions gates -think on the configured agent chain's effective
 // ThinkMode. Empty chain = recommend mode => fail open (selection happens at
 // routing). If every resolved configured candidate is ThinkNone => zero
-// options + one-line notice. Mixed chains and lookup failures fail open;
+// options + the typed ignore. Refused redirects stop the operation. Mixed
+// chains and other lookup failures leave the requested options in place;
 // RoutePlan clears wire controls for a selected ThinkNone fallback. Keys off
 // ThinkMode, not CapThinking (openai-compat never advertises CapThinking).
 // Selector semantics match the tool-capability preflight: provider/model via
 // Lookup, bare model via LookupAny.
-func resolveThinkOptions(ctx context.Context, src capChecker, chain []string, flagVal string) (provider.ModelOptions, string) {
+func resolveThinkOptions(ctx context.Context, src capChecker, chain []string, flagVal string) (provider.ModelOptions, *thinkIgnored, error) {
 	if flagVal == "" {
-		return provider.ModelOptions{}, ""
+		return provider.ModelOptions{}, nil, nil
 	}
 	opts := thinkModelOptions(flagVal)
 	if len(chain) == 0 {
-		return opts, ""
+		return opts, nil, nil
 	}
 	for _, sel := range chain {
 		if key, parsed := parseSelector(sel); parsed {
 			p, err := src.Lookup(ctx, key)
+			if errors.Is(err, provider.ErrRedirectRefused) {
+				return provider.ModelOptions{}, nil, provider.ErrRedirectRefused
+			}
 			if err != nil || p == nil {
-				return opts, "" // fail open: diagnostics must not make startup brittle
+				return opts, nil, nil // fail open: diagnostics must not make startup brittle
 			}
 			if p.ThinkMode != provider.ThinkNone {
-				return opts, "" // mixed chain: routing may select a thinking model
+				return opts, nil, nil // mixed chain: routing may select a thinking model
 			}
 			continue
 		}
 		// Bare model name: resolve across providers; the candidate counts as
 		// ThinkNone only when every matching profile is ThinkNone.
 		profs, err := src.LookupAny(ctx, sel)
+		if errors.Is(err, provider.ErrRedirectRefused) {
+			return provider.ModelOptions{}, nil, provider.ErrRedirectRefused
+		}
 		if err != nil || len(profs) == 0 {
-			return opts, "" // fail open (error or unknown selector)
+			return opts, nil, nil // fail open (error or unknown selector)
 		}
 		for _, p := range profs {
 			if p == nil || p.ThinkMode != provider.ThinkNone {
-				return opts, ""
+				return opts, nil, nil
 			}
 		}
 	}
 	// Every configured candidate resolved and none supports thinking: suppress
 	// the options and tell the user once. chain[0] is a ThinkNone example.
-	return provider.ModelOptions{}, fmt.Sprintf("think: model %s does not support thinking; -think ignored", chain[0])
+	return provider.ModelOptions{}, &thinkIgnored{model: chain[0]}, nil
 }

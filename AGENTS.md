@@ -6,7 +6,7 @@
 
 **Local backends:** each `models.json` provider picks its wire API with `api_format`. **llama.cpp (`llama-server`, `api_format: openai-compat`) is the primary backend**; Ollama (`api_format: ollama`, the default when omitted) is fully supported. `ollama/` is the native Ollama client; `provider/openaicompat` + `provider.Router` reach any OpenAI `/v1` server (llama.cpp, vLLM, LM Studio). `cmd/llm-bench` runs against llama.cpp.
 
-**Consumers:** Firn IDE (custom Wails IDE), Flux ML (Wails ML dev environment), Quantum Trader (Go+Python trading platform)
+**Consumers:** Firn IDE, Flux ML, Quantum Trader | **Glossary & ADRs:** [CONTEXT.md](CONTEXT.md), `docs/adr/`
 
 ## Architecture
 
@@ -38,7 +38,7 @@ go-llm/
 ├── prefetch/        # Predictive cache-warming engine for RAG retrieval
 ├── compat/          # OpenAI-compatible endpoint shim (chat, completions, model aliases, concurrency limiter)
 ├── cmd/
-│   ├── golem/       # Golem CLI agent REPL; input goes through one lineSource seam (x/term line editor on a TTY, bufio.Scanner otherwise)
+│   ├── golem/       # Golem CLI REPL, ops, workbench (`internal/workbenchhttp/`); one lineSource seam (x/term on TTY, Scanner otherwise)
 │   ├── go-llm-mcp/  # Standalone MCP server binary (stdio + HTTP/2)
 │   ├── fim-smoke/   # FIM smoke-test harness
 │   └── llm-bench/   # Model evaluation harness (AnswerQuality, tool-use, tool-restraint, latency, tokens; paired Δ + bootstrap CIs; llama.cpp via openai-compat)
@@ -59,7 +59,7 @@ Keep minimal. Allowed external dependencies:
 - `golang.org/x/sync` — concurrency primitives (errgroup for bounded worker pools)
 - `golang.org/x/net` — h2c HTTP/2 cleartext transport (only imported by `mcp/`)
 - `golang.org/x/term` — VT100 line editor for the Golem REPL prompt (only imported by `cmd/golem/`). Pinned to v0.42.0, the version already selected transitively, so promoting it moves no other module.
-- `golang.org/x/sys` — already required transitively; imported directly by `agent/tools/` (build-tagged: darwin/linux background exit watching, CoW cloning via clonefile/FICLONE, the no-replace promotion install for #443, the exec screen's directory read for #789, and Windows workspace identity capture), `cmd/golem/`'s Linux and Darwin PTY tests, and `profiles/`'s Windows directory-fsync (build-tagged, mirrors `config/`'s pair)
+- `golang.org/x/sys` — already transitive; build-tagged in `agent/tools/` (exit watching, CoW cloning, no-replace install, directory reads, workspace identity), `mcpclient/` (pins), `config/`, `profiles/` and `signing/` (Windows directory fsync), `cmd/golem/` (typed-ahead flush), `internal/sqlitedsn/` (cwd), `consult/` tests
 - `github.com/modelcontextprotocol/go-sdk` — official MCP Go SDK (imported by `mcp/` server side, `mcpclient/` client side, and `cmd/llm-bench/`)
 - `github.com/parquet-go/parquet-go` — Parquet file writer (only imported by `rag/parquet/`)
 - `github.com/santhosh-tekuri/jsonschema/v6` — JSON Schema validator (only imported by `cmd/llm-bench/`)
@@ -82,7 +82,7 @@ This is the native `ollama/` client's wire API (the `ollama` provider format). T
 Base URL: `http://localhost:11434`
 
 | Endpoint | Method | Purpose |
-|----------|--------|---------|
+|---|---|---|
 | `/api/chat` | POST | Chat completions (streaming/non-streaming) |
 | `/api/generate` | POST | Raw text generation |
 | `/api/embed` | POST | Generate embeddings |
@@ -96,17 +96,11 @@ Base URL: `http://localhost:11434`
   "model": "gemma4:31b",
   "messages": [{"role": "user", "content": "hello"}],
   "stream": true,
-  "options": {
-    "temperature": 0.7,
-    "num_predict": 2048,
-    "num_ctx": 32768
-  }
+  "options": {"temperature": 0.7, "num_predict": 2048, "num_ctx": 32768}
 }
 ```
 
-Model names in examples reflect the current `models.json` defaults but are
-not required by `go-llm` — any model the configured provider can load
-works. See `docs/llm/` for the reference lineup and BYO guidance.
+Example model names are the current `models.json` defaults, not requirements: any model the configured provider can load works. See `docs/llm/` for the reference lineup and BYO guidance.
 
 ### Embed Request
 ```json

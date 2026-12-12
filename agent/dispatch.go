@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/provider"
@@ -74,7 +75,7 @@ func (o *Orchestrator) runToolCallsSerial(ctx context.Context, res *Result, stat
 
 	for i, call := range calls {
 		res.Events = append(res.Events, EventRecord{Step: step, Kind: "tool_call"})
-		out, effect, rec, inspectResult, err := o.dispatch(ctx, reg, call, approver, obs, step, gov, ic)
+		out, effect, rec, inspectResult, startedAt, err := o.dispatch(ctx, reg, call, approver, obs, step, gov, ic)
 		if err != nil {
 			if errors.Is(err, errRunBudgetExhausted) {
 				res.Events = res.Events[:len(res.Events)-1] // budget refused this call before invocation
@@ -82,7 +83,7 @@ func (o *Orchestrator) runToolCallsSerial(ctx context.Context, res *Result, stat
 			appendInvokedToolCallRecord(res, step, rec, out.RouteOutcome)
 			return err // hard abort: preserve post-Invoke metadata, but publish no observation or OnToolResult
 		}
-		stop, err := o.recordResult(ctx, res, state, obs, gov, step, call, effect, rec, out, inspectResult, b, ic)
+		stop, err := o.recordResultWithStart(ctx, res, state, obs, gov, step, call, effect, rec, out, inspectResult, startedAt, b, ic)
 		if err != nil {
 			return err
 		}
@@ -109,6 +110,12 @@ func (o *Orchestrator) runToolCallsSerial(ctx context.Context, res *Result, stat
 func (o *Orchestrator) recordResult(ctx context.Context, res *Result, state *State, obs Observer,
 	gov *restraintGovernor, step int, call provider.ToolCall, effect Effect, rec ToolCallRecord,
 	out ToolResult, inspectResult bool, b *batch, ic *interceptorRun) (stop bool, err error) {
+	return o.recordResultWithStart(ctx, res, state, obs, gov, step, call, effect, rec, out, inspectResult, time.Time{}, b, ic)
+}
+
+func (o *Orchestrator) recordResultWithStart(ctx context.Context, res *Result, state *State, obs Observer,
+	gov *restraintGovernor, step int, call provider.ToolCall, effect Effect, rec ToolCallRecord,
+	out ToolResult, inspectResult bool, startedAt time.Time, b *batch, ic *interceptorRun) (stop bool, err error) {
 	provenance := bytes.Clone(out.Provenance)
 
 	if o.ctxMgr.Mixed {
@@ -182,7 +189,7 @@ func (o *Orchestrator) recordResult(ctx context.Context, res *Result, state *Sta
 		if err := tro.OnToolResult(ctx, ToolResultEvent{
 			Step: step, Call: cloneToolCall(call), Effect: cloneEffect(effect), Result: published,
 			Denied: rec.Denied, Invoked: rec.Invoked, Latency: rec.Latency,
-			AutoApproved: rec.AutoApproved, Blocked: rec.Blocked,
+			AutoApproved: rec.AutoApproved, Blocked: rec.Blocked, StartedAt: startedAt,
 		}); err != nil {
 			return false, err
 		}
@@ -360,27 +367,27 @@ func (o *Orchestrator) invokeCall(ctx context.Context, tool Tool, effect Effect,
 // A cancelled PARENT context after invoke is a hard abort (distinct from a tool's
 // own per-call timeout, which stays a model-visible IsError observation).
 func (o *Orchestrator) dispatch(ctx context.Context, reg *toolRegistry, call provider.ToolCall,
-	approver Approver, obs Observer, step int, gov *restraintGovernor, ic *interceptorRun) (ToolResult, Effect, ToolCallRecord, bool, error) {
+	approver Approver, obs Observer, step int, gov *restraintGovernor, ic *interceptorRun) (ToolResult, Effect, ToolCallRecord, bool, time.Time, error) {
 
 	p, err := o.prepareCall(ctx, reg, call, approver, obs, step, gov, ic)
 	if err != nil {
-		return ToolResult{}, p.effect, p.rec, p.inspectResult, err
+		return ToolResult{}, p.effect, p.rec, p.inspectResult, time.Time{}, err
 	}
 	if p.result != nil {
-		return *p.result, p.effect, p.rec, p.inspectResult, nil
+		return *p.result, p.effect, p.rec, p.inspectResult, o.now(), nil
 	}
 	start := o.now()
 	out, err := o.invokeCall(ctx, p.tool, p.effect, p.call.Function.Arguments) // the canonical, inspected bytes
 	if err != nil {
-		return out, p.effect, p.rec, false, err
+		return out, p.effect, p.rec, false, start, err
 	}
 	p.rec.Invoked = true
 	p.rec.Latency = o.now().Sub(start)
 	p.rec.IsError = out.IsError
 	if ctx.Err() != nil {
-		return out, p.effect, p.rec, false, ctx.Err() // parent cancelled -> hard abort
+		return out, p.effect, p.rec, false, start, ctx.Err() // parent cancelled -> hard abort
 	}
-	return out, p.effect, p.rec, false, nil
+	return out, p.effect, p.rec, false, start, nil
 }
 
 // approve applies the fail-safe: a nil approver denies any call that reaches it

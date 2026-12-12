@@ -71,6 +71,23 @@ func TestProjectTrustAgentflowProcess(t *testing.T) {
 		reply = `{"state":"run_unverified"}`
 	case args[0] == "finish-run":
 		reply = `{"ok":true}`
+		// A case that pins the proof pack names where finish-run writes it; the
+		// real agentflow creates the file before replying.
+		if path, err := os.ReadFile(filepath.Join(stateDir, "proof-path")); err == nil {
+			if err := os.MkdirAll(filepath.Dir(string(path)), 0700); err != nil {
+				os.Exit(2)
+			}
+			if err := os.WriteFile(string(path), []byte(`{"checks":[{"id":"unit-tests","status":"passed"}]}`), 0600); err != nil {
+				os.Exit(2)
+			}
+		}
+	}
+	// A case may script one subcommand's reply with <state>/reply.<subcommand>;
+	// capability probes (--help, --version) keep the fixture's own answers.
+	if args[0] != "--version" && args[0] != "--help" && (len(args) < 2 || args[1] != "--help") {
+		if data, err := os.ReadFile(filepath.Join(stateDir, "reply."+args[0])); err == nil {
+			reply = string(data)
+		}
 	}
 	fmt.Print(reply)
 	os.Exit(0)
@@ -102,6 +119,25 @@ func installTrustAgentflow(t *testing.T) string {
 	return state
 }
 
+// writeTrustPlan writes a two-step plan (P1, P2) the fixture above walks.
+func writeTrustPlan(t *testing.T, root string) string {
+	t.Helper()
+	plan := agentflow.Compile(validTraceableIR())
+	plan.Steps[0].ID = "P1"
+	next := plan.Steps[0]
+	next.ID = "P2"
+	plan.Steps = append(plan.Steps, next)
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "plan.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestProjectTrustAgentflowProviderWire(t *testing.T) {
 	for _, mode := range []string{"goal", "plan"} {
 		for _, approved := range []bool{false, true} {
@@ -118,20 +154,7 @@ func TestProjectTrustAgentflowProviderWire(t *testing.T) {
 				if mode == "goal" {
 					args = append(args, "-goal", "inspect", "-approve-plan-lock")
 				} else {
-					plan := agentflow.Compile(validTraceableIR())
-					plan.Steps[0].ID = "P1"
-					next := plan.Steps[0]
-					next.ID = "P2"
-					plan.Steps = append(plan.Steps, next)
-					data, err := json.Marshal(plan)
-					if err != nil {
-						t.Fatal(err)
-					}
-					path := filepath.Join(root, "plan.json")
-					if err := os.WriteFile(path, data, 0600); err != nil {
-						t.Fatal(err)
-					}
-					args = append(args, "-plan", path, "-approve-plan-edits", "-approve-plan-gates")
+					args = append(args, "-plan", writeTrustPlan(t, root), "-approve-plan-edits", "-approve-plan-gates")
 					t.Setenv("GOLEM_TRUST_AF_EDIT", filepath.Join(root, "AGENTS.md"))
 					args = append(args, "-agentflow-env", "GOLEM_TRUST_AF_EDIT")
 				}

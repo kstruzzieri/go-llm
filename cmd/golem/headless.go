@@ -37,7 +37,8 @@ func parseOutputFormat(v string) (outputFormat, error) {
 	case "stream-json":
 		return outputStreamJSON, nil
 	}
-	return 0, fmt.Errorf("golem: invalid -output-format %q (want text, json, or stream-json)", v)
+	return 0, newIndexRefusal([]string{"invalid -output-format " + cappedQuotedField(v) + " (want text, json, or stream-json)"},
+		"golem: invalid -output-format %q (want text, json, or stream-json)", v)
 }
 
 // machine reports whether this format writes machine-readable objects to
@@ -86,8 +87,10 @@ func newAllowToolSet(values []string) (allowToolSet, error) {
 	set := allowToolSet{names: make(map[string]struct{}, len(values))}
 	for _, v := range values {
 		if _, ok := allowed[v]; !ok {
+			want := strings.Join(allowToolNames, ", ")
 			return allowToolSet{}, newUsageError(
-				"golem: unknown -allow-tool %q (want one of: %s)", v, strings.Join(allowToolNames, ", "))
+				[]string{"unknown -allow-tool " + cappedQuotedField(v) + " (want one of: " + want + ")"},
+				"golem: unknown -allow-tool %q (want one of: %s)", v, want)
 		}
 		set.names[v] = struct{}{}
 	}
@@ -127,19 +130,20 @@ func stdinPromptRequested(f flags) bool {
 // and only the emptiness check trims.
 func resolveStdinPrompt(stdin io.Reader, isTTY bool) (string, error) {
 	if isTTY {
-		return "", newUsageError(`golem: -p - reads the prompt from stdin; pipe or redirect input (e.g. echo "..." | golem -p -)`)
+		const text = `-p - reads the prompt from stdin; pipe or redirect input (e.g. echo "..." | golem -p -)`
+		return "", newUsageError([]string{text}, "golem: "+text)
 	}
 	// cap+1 so a prompt exactly at the cap is admitted and the first byte over
 	// it is observable.
 	buf, err := io.ReadAll(io.LimitReader(stdin, maxGoalBytes+1))
 	if err != nil {
-		return "", wrapUsageError(fmt.Errorf("golem: read prompt from stdin: %w", err))
+		return "", newUsageError([]string{withErrno("read prompt from stdin", err)}, "golem: read prompt from stdin: %w", err)
 	}
 	if len(buf) > maxGoalBytes {
-		return "", newUsageError("golem: -p - prompt exceeds %d bytes", maxGoalBytes)
+		return "", newUsageError([]string{fmt.Sprintf("-p - prompt exceeds %d bytes", maxGoalBytes)}, "golem: -p - prompt exceeds %d bytes", maxGoalBytes)
 	}
 	if strings.TrimSpace(string(buf)) == "" {
-		return "", newUsageError("golem: -p requires a non-empty prompt")
+		return "", newUsageError([]string{"-p requires a non-empty prompt"}, "golem: -p requires a non-empty prompt")
 	}
 	return string(buf), nil
 }
@@ -235,8 +239,9 @@ func (a *headlessApprover) Approve(ctx context.Context, call provider.ToolCall, 
 
 // ApproveKeyed approves iff the exact tool name was named by -allow-tool and
 // the call is not a harness file write (#725, #784), which it denies with one
-// line to the notices writer, plus the preview's reason line when it has one. A canceled context denies and returns the error so
-// the run aborts, matching the interactive approver's cancellation semantics.
+// line to the notices writer, plus harnessReasonNotice when the preview has a
+// reason line. A canceled context denies and returns the error so the run
+// aborts, matching the interactive approver's cancellation semantics.
 func (a *headlessApprover) ApproveKeyed(ctx context.Context, call provider.ToolCall, preview, key string) (agent.ApprovalDecision, error) {
 	if err := ctx.Err(); err != nil {
 		return agent.ApprovalDecision{}, err
@@ -245,8 +250,8 @@ func (a *headlessApprover) ApproveKeyed(ctx context.Context, call provider.ToolC
 		if a.notices != nil {
 			_, _ = fmt.Fprintf(a.notices, "golem: denied %s: harness file, -allow-tool does not cover it (%s)\n",
 				call.Function.Name, agenttools.HarnessApprovalNotice)
-			if reason, ok := reasonLine(preview); ok {
-				_, _ = fmt.Fprintln(a.notices, "golem: "+reason)
+			if hasHarnessReason(preview) {
+				_, _ = fmt.Fprintln(a.notices, harnessReasonNotice)
 			}
 		}
 		return agent.ApprovalDecision{}, nil

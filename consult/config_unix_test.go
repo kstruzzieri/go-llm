@@ -3,6 +3,9 @@
 package consult
 
 import (
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -36,5 +39,41 @@ func TestLoadDoesNotBlockOnAFIFO(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Load blocked on a FIFO: startup would hang forever")
+	}
+}
+
+// ownedFileInfo is a FileInfo whose owner is uid, for the trust rules a test
+// user cannot set up on disk.
+type ownedFileInfo struct {
+	mode fs.FileMode
+	uid  uint32
+}
+
+func (i ownedFileInfo) Name() string       { return "cmd" }
+func (i ownedFileInfo) Size() int64        { return 0 }
+func (i ownedFileInfo) Mode() fs.FileMode  { return i.mode }
+func (i ownedFileInfo) ModTime() time.Time { return time.Time{} }
+func (i ownedFileInfo) IsDir() bool        { return i.mode.IsDir() }
+func (i ownedFileInfo) Sys() any           { return &syscall.Stat_t{Uid: i.uid} }
+
+// TestCommandTrustNamesTheRule: the Unix trust check's ConfigError names the
+// rule that failed, with validatePathTrust's text as before (#917 I6).
+func TestCommandTrustNamesTheRule(t *testing.T) {
+	other := uint32(os.Geteuid() + 1)
+	err := validateCommandPermissions("/x/cmd", ownedFileInfo{mode: 0o700, uid: other})
+	ce := (*ConfigError)(nil)
+	if !errors.As(err, &ce) || ce.Rule != "command and each folder above it must be owned by root or you" ||
+		err.Error() != "path and its parents must be owned by root or the current user" {
+		t.Errorf("owner: err = %v, rule %+v", err, ce)
+	}
+	if _, wraps := err.(interface{ Unwrap() error }); wraps {
+		t.Errorf("owner: %T gained an Unwrap", err)
+	}
+	missing := filepath.Join(realTempDir(t), "missing", "cmd")
+	err = validateCommandPermissions(missing, ownedFileInfo{mode: 0o700, uid: uint32(os.Geteuid())})
+	pe := (*fs.PathError)(nil)
+	if !errors.As(err, &ce) || ce.Rule != "a folder above command could not be checked" || !errors.As(err, &pe) ||
+		err.Error() != "path parent: lstat "+filepath.Dir(missing)+": no such file or directory" {
+		t.Errorf("missing parent: err = %v, rule %+v", err, ce)
 	}
 }

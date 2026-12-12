@@ -62,6 +62,10 @@ func TestConnectionChangedBlocksBeforeLaunch(t *testing.T) {
 	if want := "server \"fs\": first pin " + pinned.digest() + "; connection pinned; tools: mcp__fs__read; use explicit alias= values for stable pins"; len(w) != 1 || w[0].Error() != want {
 		t.Fatalf("first contact notices = %v, want exactly %q", w, want)
 	}
+	var fp *FirstPinNotice
+	if !errors.As(w[0], &fp) || fp.Alias != "fs" {
+		t.Fatalf("first contact notice %T is not a *FirstPinNotice for fs", w[0])
+	}
 	before := pinBytes(t, pins, "fs")
 	changed, counter := countedServer(t, []string{"b"}, tool("read"))
 	m, w = connectOnce(t, pins, false, changed)

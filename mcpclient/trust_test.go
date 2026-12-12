@@ -743,3 +743,60 @@ func TestTrustFirstPinNoticeSurvivesCancellation(t *testing.T) {
 		})
 	}
 }
+
+// TestConfigRule: an invalid_config refusal names its rule through
+// ConfigRule, without the package prefix and without changing Error(), the
+// refusal's own text or its chain; every other refusal has none.
+func TestConfigRule(t *testing.T) {
+	impl := Implementation{Name: "test"}
+	digests := ApprovalDigests{Catalog: "sha256:" + strings.Repeat("0", 64), Connection: "hmac-sha256:" + strings.Repeat("0", 64)}
+	for _, tt := range []struct {
+		name   string
+		server Server
+		rule   string
+	}{
+		{"launch policy", HTTPServer("fs", "https://user:secret@example.com/mcp"), "endpoint must not carry userinfo"},
+		{"selection", Server{Alias: "fs", tr: &failingTransport{err: errors.New("unreachable")}}.WithTools("read", "bad name"), "tool selection entry 2 is not a valid tool name"},
+	} {
+		pins := testPins(t)
+		_, _, connectErr := Connect(t.Context(), impl, []Server{tt.server}, ConnectOptions{Pins: pins})
+		_, inspectErr := Inspect(t.Context(), impl, tt.server, pins)
+		_, approveErr := Approve(t.Context(), impl, tt.server, pins, digests)
+		for operation, err := range map[string]error{"Connect": connectErr, "Inspect": inspectErr, "Approve": approveErr} {
+			var failure *AdmissionError
+			if !errors.As(err, &failure) || failure.Reason != "invalid_config" {
+				t.Fatalf("%s %s = %v, want invalid_config", tt.name, operation, err)
+			}
+			if got := failure.ConfigRule(); got != tt.rule {
+				t.Errorf("%s %s: ConfigRule() = %q, want %q", tt.name, operation, got, tt.rule)
+			}
+			if want := `server "fs": invalid_config: mcpclient: ` + tt.rule; err.Error() != want {
+				t.Errorf("%s %s: Error() = %q, want %q", tt.name, operation, err.Error(), want)
+			}
+			if got := failure.Error(); got != `server "fs": invalid_config` {
+				t.Errorf("%s %s: the refusal's own text = %q, want no rule in it", tt.name, operation, got)
+			}
+			if errors.Unwrap(err) != error(failure) {
+				t.Errorf("%s %s: the outer error does not unwrap to the refusal", tt.name, operation)
+			}
+			if cause := errors.Unwrap(failure); cause == nil || cause.Error() != "mcpclient: "+tt.rule {
+				t.Errorf("%s %s: the refusal's cause = %v, want the rule", tt.name, operation, cause)
+			}
+			if rule, repair := failure.LaunchRule(); rule != "" || repair != "" {
+				t.Errorf("%s %s: LaunchRule() = %q, %q, want none", tt.name, operation, rule, repair)
+			}
+		}
+	}
+	// No other refusal carries a configuration rule.
+	pins := testPins(t)
+	_, w, err := Connect(t.Context(), impl, []Server{StdioServer("fs", []string{filepath.Join(t.TempDir(), "missing")}).WithDir(t.TempDir())}, ConnectOptions{Pins: pins})
+	var launch *AdmissionError
+	if err != nil || len(w) != 1 || !errors.As(w[0], &launch) || launch.Reason != "launch_invalid" {
+		t.Fatalf("missing program = %v, %v, want launch_invalid", w, err)
+	}
+	for _, ae := range []*AdmissionError{launch, {Alias: "fs", Reason: "invalid_config"}, {Alias: "fs", Reason: "unavailable"}} {
+		if got := ae.ConfigRule(); got != "" {
+			t.Errorf("%s: ConfigRule() = %q, want none", ae.Reason, got)
+		}
+	}
+}

@@ -8,16 +8,19 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -25,6 +28,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/fingerprint"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -43,11 +47,25 @@ const dataHomeChosenEnv = "GOLEM_TEST_DATA_HOME_CHOSEN"
 // them touches the data directory: two report exactly what they inherit, and
 // three end in os.Exit, which would strand a temp dir made here.
 func TestMain(m *testing.M) {
-	scrubbed := slices.ContainsFunc([]string{"TestContainmentHelper", "TestMCPEnvProbeProcess", "TestMCPTrustStdioProcess", "TestProjectTrustAgentflowProcess"}, func(name string) bool {
+	// Helpers report exactly what they inherit, and every child inherits the
+	// environment cleaned below, so nothing is changed before this exit.
+	scrubbed := slices.ContainsFunc([]string{"TestContainmentHelper", "TestMCPEnvProbeProcess", "TestMCPTrustStdioProcess", "TestProjectTrustAgentflowProcess", "TestEnvReportHelper"}, func(name string) bool {
 		return slices.Contains(os.Args, "-test.run=^"+name+"$")
 	})
 	if scrubbed || os.Getenv(dataHomeChosenEnv) != "" {
 		os.Exit(m.Run())
+	}
+	// The developer's backend, config and proxies never reach a test: every
+	// in-process run and every child that inherits this environment sees
+	// none. A test that wants a backend or config sets it with t.Setenv.
+	// Proxies are cleared here or not at all: http.ProxyFromEnvironment reads
+	// them once per process, so a t.Setenv never reaches it, and a remote test
+	// endpoint would otherwise be worded as the proxy's failure.
+	for _, name := range []string{sourceEnvBaseURL, "GO_LLM_CONFIG",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		if err := os.Unsetenv(name); err != nil {
+			panic(err)
+		}
 	}
 	dir, err := os.MkdirTemp("", "golem-test-data-*")
 	if err != nil {
@@ -60,6 +78,11 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv(dataHomeChosenEnv, "1"); err != nil {
 		panic(err)
 	}
+	// E1's parent is launched with an exact environment and checks that its
+	// exec child gets that HOME: it brings its own home.
+	if !slices.Contains(os.Args, "-test.run=^TestContainmentE1Parent$") {
+		isolateTestHome(filepath.Join(dir, "home"))
+	}
 	// A race-built child sleeps 1s at exit (GORACE atexit_sleep_ms), and these
 	// tests start over a hundred of them. Children inherit this; races are still
 	// reported while they run, and this process keeps its own exit sleep.
@@ -71,6 +94,115 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// TestEnvReportHelper is not a test. Re-executed with GOLEM_ENV_REPORT set,
+// as a scrubbed helper, it prints the cleaned names it inherited.
+func TestEnvReportHelper(t *testing.T) {
+	if os.Getenv("GOLEM_ENV_REPORT") == "" {
+		return
+	}
+	for _, name := range []string{"HTTPS_PROXY", "GO_LLM_CONFIG"} {
+		if v, ok := os.LookupEnv(name); ok {
+			fmt.Printf("%s=%s\n", name, v)
+		}
+	}
+	os.Exit(0)
+}
+
+// TestScrubbedHelpersSeeWhatTheyInherit pins that TestMain changes nothing
+// before a scrubbed helper runs: a helper that reports its environment must
+// report what it was launched with, a proxy or a config included.
+func TestScrubbedHelpersSeeWhatTheyInherit(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEnvReportHelper$")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GOLEM_ENV_REPORT=1",
+		"HTTPS_PROXY=http://canary.invalid:1", "GO_LLM_CONFIG=/canary/models.json"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"HTTPS_PROXY=http://canary.invalid:1", "GO_LLM_CONFIG=/canary/models.json"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the helper did not inherit %s; it reported %q", want, out)
+		}
+	}
+}
+
+// TestHomeIsUnderTempDir pins that an in-process run, or a child inheriting
+// this process's environment, finds no developer home: HOME and
+// XDG_CONFIG_HOME on POSIX, USERPROFILE, APPDATA and LOCALAPPDATA on Windows
+// all point under TestMain's temp dir, while go keeps its own caches.
+func TestHomeIsUnderTempDir(t *testing.T) {
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"} {
+		v := os.Getenv(name)
+		if rel, err := filepath.Rel(testDataHome, v); v == "" || err != nil || !filepath.IsLocal(rel) {
+			t.Errorf("%s = %q; want it under %q", name, v, testDataHome)
+		}
+	}
+	for _, name := range []string{"GOCACHE", "GOPATH", "GOMODCACHE"} {
+		if v := os.Getenv(name); v == "" || strings.HasPrefix(v, testDataHome) {
+			t.Errorf("%s = %q; want it pinned where go had it, outside the test home", name, v)
+		}
+	}
+	for _, f := range []func() (string, error){os.UserHomeDir, os.UserConfigDir} {
+		if d, err := f(); err != nil || !strings.HasPrefix(d, testDataHome) {
+			t.Errorf("user dir = %q, %v; want it under %q", d, err, testDataHome)
+		}
+	}
+}
+
+// isolateTestHome points the test process's home at home, so an in-process
+// run, and every child inheriting this environment, reads no developer
+// config, recipes or consultants: HOME and XDG_CONFIG_HOME on POSIX,
+// USERPROFILE, APPDATA and LOCALAPPDATA on Windows. go keeps its caches,
+// toolchains and settings: GOCACHE, GOPATH, GOMODCACHE and GOENV are pinned
+// first to what `go env` reports. A test that wants a home of its own sets it
+// with t.Setenv.
+func isolateTestHome(home string) {
+	// What go itself resolves, `go env -w` settings included; the platform
+	// defaults only when go cannot be run.
+	names := []string{"GOCACHE", "GOPATH", "GOMODCACHE", "GOENV"}
+	values := make([]string, len(names))
+	if out, err := exec.Command("go", append([]string{"env"}, names...)...).Output(); err == nil {
+		if lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n"); len(lines) == len(names) {
+			for i, l := range lines {
+				values[i] = strings.TrimRight(l, "\r")
+			}
+		}
+	}
+	defaults := []func() (string, error){
+		func() (string, error) { d, err := os.UserCacheDir(); return filepath.Join(d, "go-build"), err },
+		func() (string, error) { d, err := os.UserHomeDir(); return filepath.Join(d, "go"), err },
+		func() (string, error) { d, err := os.UserHomeDir(); return filepath.Join(d, "go", "pkg", "mod"), err },
+		func() (string, error) { d, err := os.UserConfigDir(); return filepath.Join(d, "go", "env"), err },
+	}
+	for i, name := range names {
+		if _, set := os.LookupEnv(name); set {
+			continue
+		}
+		v := values[i]
+		if v == "" {
+			d, err := defaults[i]()
+			if err != nil {
+				continue
+			}
+			v = d
+		}
+		if err := os.Setenv(name, v); err != nil {
+			panic(err)
+		}
+	}
+	for name, v := range map[string]string{
+		"HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"APPDATA": filepath.Join(home, "AppData", "Roaming"), "LOCALAPPDATA": filepath.Join(home, "AppData", "Local"),
+	} {
+		if err := os.MkdirAll(v, 0o700); err != nil {
+			panic(err)
+		}
+		if err := os.Setenv(name, v); err != nil {
+			panic(err)
+		}
+	}
+}
+
 func TestDataHomeIsUnderTempDir(t *testing.T) {
 	got := os.Getenv("XDG_DATA_HOME")
 	rel, err := filepath.Rel(os.TempDir(), got)
@@ -79,6 +211,17 @@ func TestDataHomeIsUnderTempDir(t *testing.T) {
 	}
 	if info, err := os.Stat(got); err != nil || !info.IsDir() {
 		t.Fatalf("data home is not a directory: %v", err)
+	}
+}
+
+// TestDeveloperEnvScrubbed pins that no in-process run and no child that
+// inherits this process's environment sees the developer's GO_LLM_BASE_URL or
+// GO_LLM_CONFIG: either would point golem at a real server or config.
+func TestDeveloperEnvScrubbed(t *testing.T) {
+	for _, name := range []string{sourceEnvBaseURL, "GO_LLM_CONFIG"} {
+		if v, ok := os.LookupEnv(name); ok {
+			t.Errorf("%s is set in the test process (%d bytes)", name, len(v))
+		}
 	}
 }
 
@@ -178,40 +321,41 @@ func openTestTerminal(t *testing.T) *os.File {
 	return terminal
 }
 
+// #857: the no-index line is a start -v detail, the recommendation notice a
+// live one, and the workspace a golem row. PR 3 retired the batch: its
+// warnings are problems or details (TestNoLegacyBatchMatrix).
 func TestStartupNotices(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:       "/abs/root",
-		useRecommend:    true,
-		bootstrapWarns:  []error{errors.New("provider lab: refresh models failed")},
-		preflightWarns:  []string{`agent fallback "ollama/m1" is not tool-capable (chat|stream|tool_call)`},
-		retrieveOmitted: true,
-	})
-	joined := strings.Join(got, "\n")
-	for _, want := range []string{
-		"workspace: /abs/root",
-		"no defaults.agent configured; using model recommendation",
-		"warning: provider lab: refresh models failed",
-		"ollama/m1",
-		"retrieve unavailable: no RAG index configured; using file/search tools",
+	info := startupInfo{retrieveOmitted: true}
+	sess := &replSession{selection: modelSelection{useRecommend: true, useCase: "agent"}}
+	for _, tc := range []struct {
+		where string
+		lines []string
+		want  []string
+	}{
+		{"start details", startupStartDetails(info), []string{"retrieve unavailable: no RAG index configured; using file/search tools"}},
+		{"live details", liveDetails(sess, false), []string{"no defaults.agent configured; using model recommendation"}},
+		{"workspace row", []string{partsText(workspaceParts("/abs/root", "new session"))}, []string{"/abs/root  (new session)"}},
 	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("notices missing %q in:\n%s", want, joined)
+		joined := strings.Join(tc.lines, "\n")
+		for _, want := range tc.want {
+			if !strings.Contains(joined, want) {
+				t.Errorf("%s missing %q in:\n%s", tc.where, want, joined)
+			}
 		}
 	}
 }
 
 func TestStartupNotices_PlanningFallbackSource(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:         "/r",
+	// #857: a fixed -v detail.
+	got := startupFixedDetails(startupInfo{
 		activeUseCase:     config.UseCasePlanning,
 		suppliedByUseCase: "analysis",
 	})
 	if joined := strings.Join(got, "\n"); !strings.Contains(joined, "planning route: using defaults.analysis") {
-		t.Fatalf("startup notices missing planning fallback source:\n%s", joined)
+		t.Fatalf("startup details missing planning fallback source:\n%s", joined)
 	}
 
-	got = startupNotices(startupInfo{
-		workspace:         "/r",
+	got = startupFixedDetails(startupInfo{
 		activeUseCase:     config.UseCasePlanning,
 		suppliedByUseCase: config.UseCasePlanning,
 	})
@@ -221,57 +365,53 @@ func TestStartupNotices_PlanningFallbackSource(t *testing.T) {
 }
 
 func TestStartupNotices_RequestedRetrieveSuppressesGenericLine(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:         "/r",
-		retrieveOmitted:   true,
-		retrieveRequested: true,
-		preflightWarns:    []string{`retrieve disabled: rag-db "/x.db": no such file or directory`},
-	})
-	joined := strings.Join(got, "\n")
-	if !strings.Contains(joined, "retrieve disabled:") {
-		t.Errorf("expected the specific retrieve-disabled reason, got:\n%s", joined)
-	}
-	if strings.Contains(joined, "no RAG index configured") {
-		t.Errorf("generic no-index line must be suppressed when -rag-db was requested, got:\n%s", joined)
+	// #857: the specific reason is a problem (TestRetrieveStartupStages); the
+	// generic line, a detail, is suppressed only when retrieval was requested.
+	for _, requested := range []bool{false, true} {
+		info := startupInfo{retrieveOmitted: true, retrieveRequested: requested}
+		joined := strings.Join(slices.Concat(startupFixedDetails(info), startupStartDetails(info)), "\n")
+		if got := strings.Contains(joined, "no RAG index configured"); got == requested {
+			t.Errorf("requested=%v: generic no-index line shown=%v:\n%s", requested, got, joined)
+		}
 	}
 }
 
-// summarizeSharedNotice is the exact line (ruling in the Task 4.4 brief) that
-// names the shared model.
+// summarizeSharedNotice is the exact note (ruling in the Task 4.4 brief, as a
+// #857 note without its old "notice: " prefix) that names the shared model.
 func summarizeSharedNotice(sel string) string {
-	return "notice: summarize uses the same model as chat (" + sel + "); set defaults.summarize to a cheaper model to lower compression cost"
+	return "summarize uses the same model as chat (" + sel + "); set defaults.summarize to a cheaper model to lower compression cost"
 }
 
-// The notice fires only when all three hold: a summarize model exists, it is
-// the active chat model, and it has a price to lower. Each row isolates one
+// The note shows only when all three hold: a summarize model exists, it is
+// the current chain head, and it has a price to lower. Each row isolates one
 // conjunct so dropping any of them turns a row red.
 func TestStartupNotices_SummarizeSharesChatModel(t *testing.T) {
+	type in struct {
+		summarize string
+		chain     []string
+		priced    bool
+	}
 	for _, tc := range []struct {
 		name string
-		info startupInfo
+		in   in
 		want bool
 	}{
-		{name: "same model and priced",
-			info: startupInfo{summarizeModel: "primary/m", activeModel: "primary/m", summarizePriced: true}, want: true},
-		{name: "same model and unpriced",
-			info: startupInfo{summarizeModel: "primary/m", activeModel: "primary/m"}},
-		{name: "different models",
-			info: startupInfo{summarizeModel: "alt/m", activeModel: "primary/m", summarizePriced: true}},
-		{name: "no summarize route",
-			info: startupInfo{activeModel: "primary/m", summarizePriced: true}},
-		{name: "recommendation mode: no active chain",
-			info: startupInfo{summarizeModel: "primary/m", summarizePriced: true}},
-		{name: "neither side has a model",
-			info: startupInfo{summarizePriced: true}},
+		{name: "same model and priced", in: in{"primary/m", []string{"primary/m"}, true}, want: true},
+		{name: "same model and unpriced", in: in{"primary/m", []string{"primary/m"}, false}},
+		{name: "different models", in: in{"alt/m", []string{"primary/m"}, true}},
+		{name: "no summarize route", in: in{"", []string{"primary/m"}, true}},
+		{name: "recommendation mode: no active chain", in: in{"primary/m", nil, true}},
+		{name: "neither side has a model", in: in{"", nil, true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.info.workspace = "/r"
-			got := strings.Join(startupNotices(tc.info), "\n")
-			if has := strings.Contains(got, "notice: summarize uses the same model"); has != tc.want {
-				t.Fatalf("notice present = %v, want %v:\n%s", has, tc.want, got)
+			sess := &replSession{summarizeModel: tc.in.summarize, summarizePriced: tc.in.priced, selection: modelSelection{chain: tc.in.chain}}
+			notes := liveNotes(sess, &startupView{}, false)
+			got := strings.Join(notes, "\n")
+			if has := strings.Contains(got, "summarize uses the same model"); has != tc.want {
+				t.Fatalf("note present = %v, want %v:\n%s", has, tc.want, got)
 			}
-			if tc.want && !slices.Contains(startupNotices(tc.info), summarizeSharedNotice(tc.info.summarizeModel)) {
-				t.Fatalf("notice line not exact:\n%s", got)
+			if tc.want && !slices.Contains(notes, summarizeSharedNotice(tc.in.summarize)) {
+				t.Fatalf("note not exact:\n%s", got)
 			}
 		})
 	}
@@ -330,15 +470,16 @@ func TestSummarizeNoticeInputs(t *testing.T) {
 	}
 }
 
-// Through run(): the notice reaches stderr only when the summarize route and
-// the active route resolve to the same priced model.
+// Through run(): the note reaches stderr only when the summarize route and
+// the active route resolve to the same priced model. #857: it is a golem
+// section note drawn at the transition, so each run goes to its scripted EOF.
 func TestRunStartupNoticeSummarizeSharesChat(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		edit  func(string) string
 		extra []string
 		want  bool
-		also  string // a startup line the run must also print, proving the mode under test
+		also  string // a golem row the run must also print, proving the mode under test
 	}{
 		{name: "shared and priced", edit: priceAgentRole, want: true},
 		{name: "shared and unpriced", edit: func(s string) string { return s }},
@@ -353,7 +494,7 @@ func TestRunStartupNoticeSummarizeSharesChat(t *testing.T) {
 		// model to share. Building the notice inputs must not index it.
 		{name: "priced in recommendation mode", edit: func(s string) string {
 			return strings.Replace(priceAgentRole(s), `"agent": "agent", `, "", 1)
-		}, also: "no defaults.agent configured; using model recommendation"},
+		}, also: `^primary +model recommendation \(use case: agent\)$`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newModelSwitchFixture(t, "")
@@ -364,16 +505,17 @@ func TestRunStartupNoticeSummarizeSharesChat(t *testing.T) {
 			if err := os.WriteFile(fx.configPath, []byte(tc.edit(string(raw))), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			stderr := fx.withSession(t, tc.extra, func(*testing.T, *replSession) {})
-			// Absent rows look for the prefix, not one exact line: a notice
+			stderr := fx.toEOF(t, tc.extra)
+			// Absent rows look for the prefix, not one exact line: a note
 			// that named any other model must fail them too.
-			if has := strings.Contains(stderr, "notice: summarize uses the same model"); has != tc.want {
-				t.Fatalf("notice present = %v, want %v; stderr:\n%s", has, tc.want, stderr)
+			if has := strings.Contains(stderr, "summarize uses the same model"); has != tc.want {
+				t.Fatalf("note present = %v, want %v; stderr:\n%s", has, tc.want, stderr)
 			}
-			if tc.want && !strings.Contains(stderr, summarizeSharedNotice("primary/agent-model")) {
-				t.Fatalf("notice line not exact; stderr:\n%s", stderr)
+			exact := regexp.MustCompile(`^note +` + regexp.QuoteMeta(summarizeSharedNotice("primary/agent-model")) + `$`)
+			if got := placements(stderr, exact); tc.want && (len(got) != 1 || got[0] != "golem") {
+				t.Fatalf("note row not exact (in %v); stderr:\n%s", got, stderr)
 			}
-			if !strings.Contains(stderr, tc.also) {
+			if tc.also != "" && len(placements(stderr, regexp.MustCompile(tc.also))) != 1 {
 				t.Fatalf("stderr missing %q:\n%s", tc.also, stderr)
 			}
 		})
@@ -408,18 +550,19 @@ func TestMainFeedbackConstructionGate(t *testing.T) {
 	root := t.TempDir()
 	paths, opens := 0, 0
 	getenv := func(string) string { paths++; return t.TempDir() }
-	opener := func(context.Context, string, string, func(string)) (*feedbackService, error) {
+	opener := func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 		opens++
 		return nil, errors.New("open failed")
 	}
 
-	service, warning := openConfiguredFeedback(context.Background(), false, root, "", getenv, func(string) {}, opener)
-	if service != nil || warning != "" || paths != 0 || opens != 0 {
-		t.Fatalf("flag-off gate: service=%v warning=%q paths=%d opens=%d", service, warning, paths, opens)
+	service, issue := openConfiguredFeedback(context.Background(), false, root, "", getenv, func(string) {}, opener)
+	if service != nil || issue != (storeIssue{}) || paths != 0 || opens != 0 {
+		t.Fatalf("flag-off gate: service=%v issue=%+v paths=%d opens=%d", service, issue, paths, opens)
 	}
-	service, warning = openConfiguredFeedback(context.Background(), true, root, filepath.Join(t.TempDir(), "feedback.db"), getenv, func(string) {}, opener)
-	if service != nil || opens != 1 || strings.Count(warning, "behavioral feedback disabled") != 1 {
-		t.Fatalf("open failure: service=%v warning=%q opens=%d", service, warning, opens)
+	db := filepath.Join(t.TempDir(), "feedback.db")
+	service, issue = openConfiguredFeedback(context.Background(), true, root, db, getenv, func(string) {}, opener)
+	if want := (storeIssue{feature: featureFeedback, cause: storeOpen, resource: resolvedDisk(t, db, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite}), explicit: true}); service != nil || opens != 1 || issue != want {
+		t.Fatalf("open failure: service=%v issue=%+v opens=%d; want %+v", service, issue, opens, want)
 	}
 }
 
@@ -448,7 +591,7 @@ func TestRunFeedbackConstructionGate(t *testing.T) {
 				svc = feedbackServiceForStore(root, &feedbackBlockingStore{}, feedbackTestWarn(t))
 			}
 			err := run(append(append([]string{}, baseArgs...), tc.args...), stdin, stdout, stderr, runHooks{
-				openFeedback: func(context.Context, string, string, func(string)) (*feedbackService, error) {
+				openFeedback: func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 					opens++
 					if svc != nil {
 						return svc, nil
@@ -467,7 +610,7 @@ func TestRunFeedbackConstructionGate(t *testing.T) {
 				t.Fatalf("feedback opens = %d, want %d", opens, tc.wantOpens)
 			}
 			warningText := readRunTestFile(t, stderr)
-			if got := strings.Count(warningText, "behavioral feedback disabled"); got != tc.wantWarnings {
+			if got := strings.Count(warningText, "behavioral feedback is off:"); got != tc.wantWarnings {
 				t.Fatalf("feedback warnings = %d, want %d; stderr:\n%s", got, tc.wantWarnings, warningText)
 			}
 			if strings.Contains(warningText, "behavioral feedback: attempted=") {
@@ -502,7 +645,9 @@ func TestRunReportsDerivedInputCeilingFromConfig(t *testing.T) {
 	configPath, root := writeRunLifecycleConfig(t)
 	stdin, stdout, stderr := runTestFiles(t)
 	errStop := errors.New("stop after startup")
-	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
+	// #857: -v, where the ceiling line is now; the details print before the
+	// auto-index hook this run stops at.
+	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
 		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
 			return errStop
@@ -531,9 +676,9 @@ func TestRunReportsDerivedInputCeilingFromFingerprint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handle, warning := openCapProbeStore(context.Background(), os.Getenv, root)
-	if handle == nil || warning != "" {
-		t.Fatalf("open fingerprint store = %v, warning %q", handle, warning)
+	handle, issue := openCapProbeStore(context.Background(), os.Getenv, root)
+	if handle == nil || issue != (storeIssue{}) {
+		t.Fatalf("open fingerprint store = %v, issue %+v", handle, issue)
 	}
 	if err := handle.Profiles().Save(context.Background(), fingerprint.Profile{
 		BackendID:        "test",
@@ -551,7 +696,7 @@ func TestRunReportsDerivedInputCeilingFromFingerprint(t *testing.T) {
 
 	stdin, stdout, stderr := runTestFiles(t)
 	errStop := errors.New("stop after startup")
-	err = run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
+	err = run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
 		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
 			return errStop
@@ -586,7 +731,7 @@ func TestRunWarnsWhenFingerprintCacheDegradesWithCapProbeDisabled(t *testing.T) 
 	if !errors.Is(err, errStop) {
 		t.Fatalf("run error = %v, want test stop", err)
 	}
-	if got := readRunTestFile(t, stderr); !strings.Contains(got, "fingerprint cache degraded to in-memory") {
+	if got := readRunTestFile(t, stderr); !strings.Contains(flat(got), "capability check results last for this run only: "+filepath.Join(blocker, "golem", "fingerprints.db")+" could not be opened") {
 		t.Fatalf("stderr missing fingerprint degradation warning:\n%s", got)
 	}
 }
@@ -645,12 +790,12 @@ func TestRunRendersCumulativeFeedbackShutdownReport(t *testing.T) {
 		presentationDuplicates: 6,
 		presentationJoinMisses: 7,
 	}
-	closeErr := errors.New("close failed")
+	closeErr := errors.New("close failed " + plainMarker)
 	svc.closeWriter = func() error { return closeErr }
 	errStop := errors.New("stop after startup")
 
 	err := run([]string{"-config", configPath, "-root", root, "-feedback", "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
-		openFeedback: func(context.Context, string, string, func(string)) (*feedbackService, error) {
+		openFeedback: func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 			return svc, nil
 		},
 		startAutoIndex: func() func() { return func() {} },
@@ -666,8 +811,9 @@ func TestRunRendersCumulativeFeedbackShutdownReport(t *testing.T) {
 	if !strings.Contains(got, want) {
 		t.Fatalf("stderr missing cumulative report %q:\n%s", want, got)
 	}
-	if count := strings.Count(got, "behavioral feedback close failed: close failed"); count != 1 {
-		t.Fatalf("close error count = %d, want 1; stderr:\n%s", count, got)
+	// An untyped close error has no safe words: the line names the database.
+	if count := strings.Count(got, "behavioral feedback close failed: the feedback database reported an error\n"); count != 1 || strings.Contains(got, plainMarker) {
+		t.Fatalf("close error count = %d, want 1 and no error text; stderr:\n%s", count, got)
 	}
 }
 
@@ -724,7 +870,7 @@ func TestRunShutdownDrainsBorrowedWeighterBeforeFeedbackClose(t *testing.T) {
 
 			releaseResult := make(chan error, 1)
 			err := run(args, stdin, stdout, stderr, runHooks{
-				openFeedback: func(context.Context, string, string, func(string)) (*feedbackService, error) {
+				openFeedback: func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error) {
 					return svc, nil
 				},
 				startAutoIndex: func() func() {
@@ -838,13 +984,55 @@ func (t runBorrowingTool) Invoke(ctx context.Context, _ json.RawMessage) (agent.
 	return agent.ToolResult{Content: "done"}, err
 }
 
+// isolateUserDirs gives one test its own home and config dirs, as
+// isolateTestHome does for the whole package: HOME and XDG_CONFIG_HOME on
+// POSIX, USERPROFILE, APPDATA and LOCALAPPDATA on Windows. TestMain already
+// keeps every test off the developer's real dirs; this stops tests sharing
+// TestMain's one temp home, so a file one test leaves where run() reads
+// os.UserConfigDir (consultants.json, REPL commands) never reaches another's.
+func isolateUserDirs(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir()) // os.UserConfigDir on Windows
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+}
+
+// C6: a malformed consultants.json in the config dir a test starts with (in
+// the package, TestMain's shared temp home; here a dir of the test's own)
+// never reaches a run set up by writeRunLifecycleConfig.
+func TestRunLifecycleConfigIsolatesUserDirs(t *testing.T) {
+	poisoned := t.TempDir()
+	t.Setenv("HOME", poisoned)
+	t.Setenv("USERPROFILE", poisoned)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(poisoned, ".config"))
+	t.Setenv("APPDATA", filepath.Join(poisoned, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(poisoned, "AppData", "Local"))
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "go-llm"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go-llm", "consultants.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath, root := writeRunLifecycleConfig(t)
+	runStartupPrep(t, configPath, root)
+}
+
 func writeRunLifecycleConfig(t *testing.T) (string, string) {
 	t.Helper()
 	// run() opens the shared fingerprint DB whenever the ceiling is derived,
 	// even under -no-cap-probe; isolate every lifecycle test from the
-	// developer's real $XDG_DATA_HOME/golem/fingerprints.db. Tests that need
-	// a custom location override after calling this helper.
+	// developer's real $XDG_DATA_HOME/golem/fingerprints.db, and give the run
+	// its own home and config dirs (isolateUserDirs). Tests that need a custom
+	// location override after calling this helper.
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	isolateUserDirs(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -980,8 +1168,8 @@ func TestValidateFlags(t *testing.T) {
 }
 
 func TestStartupNotices_SessionLine(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:   "/r",
+	// #857: a start detail.
+	got := startupStartDetails(startupInfo{
 		sessionLine: "session: workspace:abcd (new)",
 	})
 	joined := strings.Join(got, "\n")
@@ -991,9 +1179,9 @@ func TestStartupNotices_SessionLine(t *testing.T) {
 }
 
 func TestStartupNotices_MCPLine(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace: "/r",
-		mcpLine:   "mcp: attached 3 tool(s) from 2 configured server(s)",
+	// #857: a fixed -v detail.
+	got := startupFixedDetails(startupInfo{
+		mcpLine: "mcp: attached 3 tool(s) from 2 configured server(s)",
 	})
 	joined := strings.Join(got, "\n")
 	if !strings.Contains(joined, "mcp: attached 3 tool(s) from 2 configured server(s)") {
@@ -1067,17 +1255,16 @@ func TestParseFlagsAllowExec(t *testing.T) {
 	}
 }
 
+// #857: the project-context detail (a discovery that found no documents) is
+// informational, never rendered as a warning.
 func TestStartupNoticesProjectContextLineIsInformational(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:          "/abs/root",
-		projectContextLine: "project context: loaded 2 file(s)",
-	})
-	joined := strings.Join(got, "\n")
-	if !strings.Contains(joined, "project context: loaded 2 file(s)") {
-		t.Fatalf("startup notices missing project context line:\n%s", joined)
+	sess := &replSession{projectContext: &projectContextState{}}
+	joined := strings.Join(liveDetails(sess, true), "\n")
+	if !strings.Contains(joined, "project context: no documents") {
+		t.Fatalf("startup details missing project context line:\n%s", joined)
 	}
 	if strings.Contains(joined, "warning: project context") {
-		t.Fatalf("project context loaded line must not be rendered as a warning:\n%s", joined)
+		t.Fatalf("project context line must not be rendered as a warning:\n%s", joined)
 	}
 }
 
@@ -1139,7 +1326,8 @@ func TestAgentMemoryFlag(t *testing.T) {
 }
 
 func TestStartupNoticesAgentMemoryLine(t *testing.T) {
-	lines := startupNotices(startupInfo{workspace: "/w", agentMemoryLine: "agent memory: enabled"})
+	// #857: the healthy line is a fixed -v detail.
+	lines := startupFixedDetails(startupInfo{agentMemoryLine: "agent memory: enabled"})
 	joined := strings.Join(lines, "\n")
 	if !strings.Contains(joined, "agent memory: enabled") {
 		t.Errorf("notices missing agent memory line: %v", lines)
@@ -1147,7 +1335,8 @@ func TestStartupNoticesAgentMemoryLine(t *testing.T) {
 }
 
 func TestStartupNotices_DelegateLine(t *testing.T) {
-	lines := startupNotices(startupInfo{workspace: "/w", delegateLine: "delegate: enabled -> local/coder"})
+	// #857: a fixed -v detail.
+	lines := startupFixedDetails(startupInfo{delegateLine: startupDelegateLine("local/coder")})
 	found := false
 	for _, l := range lines {
 		if l == "delegate: enabled -> local/coder" {
@@ -1256,17 +1445,17 @@ func TestShouldPlanSummarize(t *testing.T) {
 }
 
 func applyOneShotForTest(f flags) flags {
-	f, _ = applyOneShotMode(f)
+	f, _ = applyOneShotMode(f, f)
 	return f
 }
 
 func applyTaskForTest(f flags) flags {
-	f, _ = applyTaskMode(f)
+	f, _ = applyTaskMode(f, f)
 	return f
 }
 
 func applyGoalForTest(f flags) flags {
-	f, _ = applyGoalMode(f)
+	f, _ = applyGoalMode(f, f)
 	return f
 }
 
@@ -1297,13 +1486,13 @@ func TestAutoIndexEnabled(t *testing.T) {
 }
 
 func TestStartupNotices_AutoWarmingSuppressesGenericLine(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:         "/abs/root",
+	info := startupInfo{
 		retrieveLine:      "retrieve: auto-index warming in background",
 		retrieveOmitted:   false,
 		retrieveRequested: true,
-	})
-	joined := strings.Join(got, "\n")
+	}
+	// #857: the warming line is a start detail, as the generic line would be.
+	joined := strings.Join(append(startupStartDetails(info), startupFixedDetails(info)...), "\n")
 	if !strings.Contains(joined, "retrieve: auto-index warming in background") {
 		t.Errorf("missing warming line in %q", joined)
 	}
@@ -1486,7 +1675,7 @@ const statusUnsetEnvName = "GOLEM_577_UNSET"
 func TestAgentflowStatusRunnerFailures(t *testing.T) {
 	const secret = "RUNNER-SECRET-577"
 	root := t.TempDir()
-	unsetLine := `agentflow: approved environment variable "GOLEM_577_UNSET" is not set`
+	unsetLine := `approved environment variable "GOLEM_577_UNSET" is not set`
 	for _, test := range []struct {
 		name               string
 		env                []string
@@ -1502,7 +1691,7 @@ func TestAgentflowStatusRunnerFailures(t *testing.T) {
 		},
 		{
 			name: "text unset approved name", env: []string{"GOLEM_AGENTFLOW_STATUS_UNSET=1", "GOLEM_AGENTFLOW_STATUS_TEXT=1"},
-			wantStdout: "agentflow status unavailable: " + strings.ReplaceAll(unsetLine, `"`, `\"`) + "\n",
+			wantStdout: "agentflow status unavailable: " + unsetLine + "\n",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1610,10 +1799,11 @@ func TestAgentflowStartupHintOnlyInOrdinaryInteractiveMode(t *testing.T) {
 		})
 	}
 
-	lines := startupNotices(startupInfo{workspace: "/work", agentflowState: true})
+	// #857: a note (the REPL records it; see shouldShowAgentflowHint above).
+	lines := liveNotes(&replSession{}, &startupView{agentflowNote: true}, false)
 	want := "agentflow state detected: inspect with -agentflow-status; resume with -agentflow-resume -plan <plan>"
 	if !strings.Contains(strings.Join(lines, "\n"), want) {
-		t.Fatalf("startup notices missing %q: %v", want, lines)
+		t.Fatalf("startup notes missing %q: %v", want, lines)
 	}
 }
 
@@ -1701,7 +1891,8 @@ func TestValidateFlags_PlanRejectsAmbientToolFlags(t *testing.T) {
 }
 
 func TestApplyTaskMode_DisablesPersistentAndAmbientState(t *testing.T) {
-	f, _ := applyTaskMode(flags{planPath: "plan.json", agentMemory: true})
+	asked := flags{planPath: "plan.json", agentMemory: true}
+	f, _ := applyTaskMode(asked, asked)
 	if !f.noSession || !f.noCompress || !f.noMemory || !f.noAutoIndex || !f.noRag || f.agentMemory {
 		t.Fatalf("task-mode defaults not applied: %+v", f)
 	}
@@ -1723,18 +1914,20 @@ func TestValidateFlags_PlanRequiresBothApprovals(t *testing.T) {
 	}
 }
 
-func TestApplyTaskMode_WarnsOnIgnoredFlags(t *testing.T) {
-	f, warns := applyTaskMode(flags{planPath: "plan.json", trace: true})
-	if len(warns) == 0 {
-		t.Fatal("expected a warning when -trace is set in task mode")
+func TestApplyTaskMode_ReportsIgnoredFlags(t *testing.T) {
+	asked := flags{planPath: "plan.json", trace: true}
+	f, ignored := applyTaskMode(asked, asked)
+	if len(ignored) != 1 || partsText(ignored[0].problem().headline) != "-trace was ignored for task mode's work" {
+		t.Fatalf("expected one problem when -trace is set in task mode, got %+v", ignored)
 	}
 	if !f.noSession {
 		t.Fatalf("task-mode defaults should still apply: %+v", f)
 	}
 
-	_, warns = applyTaskMode(flags{planPath: "plan.json"})
-	if len(warns) != 0 {
-		t.Fatalf("expected no warnings when no ignored flags are set, got %v", warns)
+	asked = flags{planPath: "plan.json"}
+	_, ignored = applyTaskMode(asked, asked)
+	if len(ignored) != 0 {
+		t.Fatalf("expected no problems when no ignored flags are set, got %v", ignored)
 	}
 }
 
@@ -1878,7 +2071,8 @@ func TestParseFlags_AgentflowWorkflowRouting(t *testing.T) {
 }
 
 func TestApplyGoalMode_DisablesAmbientStateButKeepsProjectContext(t *testing.T) {
-	f, _ := applyGoalMode(flags{goalSet: true, agentMemory: true, feedback: true, feedbackDB: "x.db"})
+	asked := flags{goalSet: true, agentMemory: true, feedback: true, feedbackDB: "x.db"}
+	f, _ := applyGoalMode(asked, asked)
 	if !f.noSession || !f.noCompress || !f.noMemory || !f.noAutoIndex || !f.noRag || f.agentMemory {
 		t.Fatalf("planning-mode ambient shutdown not applied: %+v", f)
 	}
@@ -1889,51 +2083,52 @@ func TestApplyGoalMode_DisablesAmbientStateButKeepsProjectContext(t *testing.T) 
 		t.Fatal("planning mode must leave project context enabled")
 	}
 	// Non-goal flags flow through untouched.
-	g, warns := applyGoalMode(flags{})
-	if g.noSession || g.noRag || len(warns) != 0 {
-		t.Fatalf("applyGoalMode must be a no-op without -goal: %+v warns=%v", g, warns)
+	g, ignored := applyGoalMode(flags{}, flags{})
+	if g.noSession || g.noRag || len(ignored) != 0 {
+		t.Fatalf("applyGoalMode must be a no-op without -goal: %+v ignored=%v", g, ignored)
 	}
 }
 
-func TestApplyGoalMode_WarnsOnIgnoredFlags(t *testing.T) {
-	_, warns := applyGoalMode(flags{goalSet: true, sessionID: "chat"})
-	if len(warns) == 0 {
-		t.Fatal("expected a warning when -session is set in planning mode")
+func TestApplyGoalMode_ReportsIgnoredFlags(t *testing.T) {
+	for _, tc := range []struct {
+		asked flags
+		want  string
+	}{
+		{flags{goalSet: true, sessionID: "chat"}, "-session was ignored: planning mode keeps no session"},
+		{flags{goalSet: true, trace: true}, "-trace was ignored for planning mode's work"},
+	} {
+		_, ignored := applyGoalMode(tc.asked, tc.asked)
+		if len(ignored) != 1 || partsText(ignored[0].problem().headline) != tc.want {
+			t.Fatalf("applyGoalMode(%+v) = %+v, want one problem %q", tc.asked, ignored, tc.want)
+		}
 	}
-	_, warns = applyGoalMode(flags{goalSet: true, trace: true})
-	if len(warns) == 0 {
-		t.Fatal("expected a warning when -trace is set in planning mode")
-	}
-	_, warns = applyGoalMode(flags{goalSet: true})
-	if len(warns) != 0 {
-		t.Fatalf("expected no warnings when no ignored flags are set, got %v", warns)
+	_, ignored := applyGoalMode(flags{goalSet: true}, flags{goalSet: true})
+	if len(ignored) != 0 {
+		t.Fatalf("expected no problems when no ignored flags are set, got %v", ignored)
 	}
 }
 
 func TestApplyGoalMode_ThinkIsClearedLoudly(t *testing.T) {
 	// -think cannot take effect in planning mode: the planner force-disables
 	// extended thinking, and the flag sets nothing else. It must be IGNORED
-	// LOUDLY -- a warning plus a cleared flag -- and the cleared flag is also
+	// LOUDLY -- a problem plus a cleared flag -- and the cleared flag is also
 	// what guarantees the startup think lookup performs no registry reads in
 	// goal mode (#476 D4): resolveThinkOptions with an empty flag value
 	// returns before touching the chain.
-	f, warns := applyGoalMode(flags{goalSet: true, think: "hard"})
+	asked := flags{goalSet: true, think: "hard"}
+	f, ignored := applyGoalMode(asked, asked)
 	if f.think != "" {
 		t.Errorf("think = %q, want cleared", f.think)
 	}
-	found := false
-	for _, w := range warns {
-		if strings.Contains(w, "-think ignored") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("no -think warning surfaced; a silently dead flag is worse than a rejected one: %v", warns)
+	const want = "-think was ignored: the planner turns thinking off | The plan is written without extended thinking. | drop -think"
+	if len(ignored) != 1 || problemText(ignored[0].problem()) != want {
+		t.Errorf("no -think problem surfaced; a silently dead flag is worse than a rejected one: want %q, got %+v", want, ignored)
 	}
 }
 
 func TestStartupNotices_DispatchLine(t *testing.T) {
-	lines := startupNotices(startupInfo{workspace: "/w", dispatchLine: "dispatch: enabled -> local/speedy"})
+	// #857: an explicit -dispatch-role's line is a fixed -v detail.
+	lines := startupFixedDetails(startupInfo{dispatchLine: startupDispatchLine([]string{"local/speedy"})})
 	found := false
 	for _, l := range lines {
 		if l == "dispatch: enabled -> local/speedy" {
@@ -2070,18 +2265,13 @@ func TestScratchFlagRequiresAllowExec(t *testing.T) {
 
 func TestScratchFlagDroppedInOneShotMode(t *testing.T) {
 	f := flags{promptSet: true, allowExec: true, scratch: true}
-	out, warns := applyOneShotMode(f)
+	out, ignored := applyOneShotMode(f, f)
 	if out.scratch || out.allowExec {
 		t.Fatalf("one-shot must drop scratch with exec: %+v", out)
 	}
-	found := false
-	for _, w := range warns {
-		if strings.Contains(w, "-scratch") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("dropping -scratch in one-shot mode must warn about -scratch specifically")
+	const want = "-scratch was ignored: it needs an interactive -allow-exec"
+	if len(ignored) != 2 || partsText(ignored[1].problem().headline) != want {
+		t.Fatalf("dropping -scratch in one-shot mode must be its own problem %q, got %+v", want, ignored)
 	}
 }
 
@@ -2100,19 +2290,20 @@ func TestParseFlagsGitContextOptOut(t *testing.T) {
 }
 
 // The Git line is informational and follows the project-context line; when
-// there is no repository (or the flag is set) no line appears at all.
+// there is no repository (or the flag is set) no line appears at all. #857:
+// both are live -v details.
 func TestStartupNoticesGitContextAfterProjectContext(t *testing.T) {
-	got := startupNotices(startupInfo{
-		workspace:          "/r",
-		projectContextLine: "project context: loaded 1 file(s)",
-		gitContextLine:     "git context: main, clean, 5 recent commits",
-	})
-	joined := strings.Join(got, "\n")
-	p, g := strings.Index(joined, "project context: loaded"), strings.Index(joined, "git context: main, clean, 5 recent commits")
+	sess := &replSession{
+		projectContext: &projectContextState{},
+		gitSnapshot:    gitContextSnapshot{Block: "x", State: gitState{Branch: "main", TotalCommits: 5}},
+	}
+	joined := strings.Join(liveDetails(sess, true), "\n")
+	p, g := strings.Index(joined, "project context: no documents"), strings.Index(joined, "git context: main, clean, 5 recent commits")
 	if p < 0 || g < 0 || g < p {
 		t.Fatalf("want project context then git context, got:\n%s", joined)
 	}
-	if joined := strings.Join(startupNotices(startupInfo{workspace: "/r"}), "\n"); strings.Contains(joined, "git context") {
+	sess.gitSnapshot = gitContextSnapshot{}
+	if joined := strings.Join(liveDetails(sess, true), "\n"); strings.Contains(joined, "git context") {
 		t.Fatalf("absent Git context must print nothing, got:\n%s", joined)
 	}
 }
@@ -2181,6 +2372,11 @@ func TestGolemMainArgsHelper(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &args); err != nil {
 		os.Exit(99)
 	}
+	if dir := os.Getenv("GOLEM_MAIN_DIR"); dir != "" { // the working directory golem starts in
+		if err := os.Chdir(dir); err != nil {
+			os.Exit(98)
+		}
+	}
 	os.Args = append([]string{"golem"}, args...)
 	main()
 	os.Exit(0)
@@ -2236,7 +2432,8 @@ func TestMainHelpPrintsUsageToStderr(t *testing.T) {
 	for _, arg := range []string{"-h", "-help", "--help"} {
 		exit, stdout, stderr := runGolemMain(t, arg)
 		if exit != 0 || stdout != "" || !strings.HasPrefix(stderr, "Usage of golem:\n") ||
-			!strings.Contains(stderr, "  -agentflow-env value\n") || strings.Contains(stderr, "golem: ") {
+			!strings.Contains(stderr, "  -agentflow-env value\n") || strings.Contains(stderr, "golem: ") ||
+			!strings.Contains(stderr, "  -v\tprint startup details (sessions, memory, guards, model chain, permissions)\n") {
 			t.Fatalf("%s: exit/stdout/stderr = %d / %q / %q", arg, exit, stdout, stderr)
 		}
 		if first == "" {
@@ -2272,5 +2469,479 @@ func TestAgentflowEnvValidationKeepsModeExitCodes(t *testing.T) {
 				t.Fatalf("run error = %v (exit %d), want -agentflow-env error with exit %d", err, exitCodeFor(err), tc.want)
 			}
 		})
+	}
+}
+
+// #856: startup notices carry names from models.json and the workspace path,
+// which may come from an untrusted checkout; none reaches the terminal raw.
+func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
+	// #857: the safe-fallback ceiling, the think ignore and the retrieval
+	// problems (PR 3 retired the batch) are entries; the names they carry
+	// reach them cleaned.
+	ceiling := inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "x\ny", fallbackSelectors: []string{"x\ny"}}
+	think := thinkIgnored{model: "tag\nvariant/\x1b[2J"}
+	for _, e := range []attentionEntry{ceiling.problem(repairFacts{configPath: "~/m.json", loaded: true}), think.problem()} {
+		if text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{e}, false, ""); strings.ContainsAny(text, "\x1b\x07") || strings.Count(text, "\n") != 3 {
+			t.Errorf("entry = %q, want three inert lines under the rule", text)
+		}
+	}
+	hostile := retrieveIssue{kind: retrieveMismatch, path: "/r\x1b]0;owned\x07.db", stored: "first line\nsecond line", expected: []string{"x\x1b[2J"}}
+	if text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{hostile.problem(repairFacts{})}, false, ""); strings.ContainsAny(text, "\x1b\x07") || strings.Contains(text, "line\nsecond") {
+		t.Errorf("retrieval entry = %q, want its path and vector spaces inert", text)
+	}
+	// #857: the workspace moved to the golem section, cleaned per field.
+	if row := partsText(workspaceParts("/r\x1b]0;owned\x07\nnext", "new session")); row != `/r\x1b]0;owned\a\nnext  (new session)` {
+		t.Errorf("workspace row = %q, want the escapes shown as text", row)
+	}
+}
+
+// runMainOutputs runs the real main with null stdin, as run857 does, and
+// returns the exit code, stdout and stderr.
+func runMainOutputs(t *testing.T, args ...string) (exit int, stdout, stderr string) {
+	t.Helper()
+	return runMainEnv(t, nil, args...)
+}
+
+// fatalFrom is main's fatal rendering in stderr: from its summary line on.
+func fatalFrom(t *testing.T, stderr, summary string) string {
+	t.Helper()
+	i := strings.Index(stderr, "golem: "+summary+"\n")
+	if i < 0 {
+		t.Fatalf("stderr has no fatal summary %q:\n%s", summary, stderr)
+	}
+	return stderr[i:]
+}
+
+// flat collapses every run of whitespace, so wrapped text compares as one line.
+func flat(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// fallbacks857 gives a model857 role a fallback list.
+func fallbacks857(role string, names ...string) string {
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = fmt.Sprintf("%q", n)
+	}
+	return strings.Replace(role, `"type":"dense"`, `"type":"dense","fallbacks":[`+strings.Join(q, ",")+`]`, 1)
+}
+
+// TestFatalPreflightRenderedOnce pins main's fatal line for a failed agent
+// chain: one summary, then each entry numbered and worded for a startup
+// failure, with none of the frozen machine message on stderr, while the
+// machine output keeps Task 0's golden (exit 2, no record).
+func TestFatalPreflightRenderedOnce(t *testing.T) {
+	m := newMock857(t, "agent-model", "fb-model")
+	cfg := cfg857(t, prov857("local", m.URL),
+		fallbacks857(model857("agent", "agent-model", "local", weak857), "fb")+","+model857("fb", "fb-model", "local", weak857), `"agent":"agent"`)
+	for _, format := range machineFormats857 {
+		t.Run(format, func(t *testing.T) {
+			exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", format)...)
+			if exit != 2 || stdout != "" {
+				t.Errorf("exit = %d, stdout = %q; want Task 0's capability-gap golden: exit 2, no record", exit, stdout)
+			}
+			const summary = "the agent chain failed its tool-capability check"
+			if n := strings.Count(stderr, summary); n != 1 {
+				t.Errorf("summary printed %d times, want once:\n%s", n, stderr)
+			}
+			part := fatalFrom(t, stderr, summary)
+			if !strings.HasPrefix(part, "golem: "+summary+"\n   1  local/agent-model (primary) is not declared with chat,") {
+				t.Errorf("the first entry does not follow the summary, numbered:\n%s", part)
+			}
+			if !strings.Contains(part, "\n   2  local/fb-model (fallback 1) is not declared with chat,") {
+				t.Errorf("the second entry is not numbered with its position:\n%s", part)
+			}
+			if n := strings.Count(part, "\n      Golem does not start.\n"); n != 2 {
+				t.Errorf("%d entries say Golem does not start, want 2:\n%s", n, part)
+			}
+			for _, legacy := range []string{"agent fallback", "tool-capability preflight failed:"} {
+				if strings.Contains(stderr, legacy) {
+					t.Errorf("stderr carries the machine text %q:\n%s", legacy, stderr)
+				}
+			}
+		})
+	}
+}
+
+// TestFatalDispatchSingleEntry pins a one-entry -dispatch-role failure: the
+// dispatch summary, then the entry unnumbered and with no position.
+func TestFatalDispatchSingleEntry(t *testing.T) {
+	m := newMock857(t, "agent-model", "dispatch-model")
+	cfg := cfg857(t, prov857("local", m.URL),
+		model857("agent", "agent-model", "local", full857)+","+model857("analysis", "dispatch-model", "local", weak857),
+		`"agent":"agent","analysis":"analysis"`)
+	exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-dispatch", "-dispatch-role", "analysis", "-output-format", "json")...)
+	if exit != 2 || stdout != "" {
+		t.Errorf("exit = %d, stdout = %q; want exit 2 and no record", exit, stdout)
+	}
+	const summary = "the dispatch chain failed its tool-capability check"
+	part := fatalFrom(t, stderr, summary)
+	want := "golem: " + summary + "\n" +
+		"   local/dispatch-model is not declared with chat, stream and tool_call\n" +
+		"   Golem does not start.\n" +
+		"   Fix: if you know it calls tools, declare \"chat\", \"stream\" and \"tool_call\" for local/dispatch-model in"
+	if !strings.HasPrefix(part, want) || flat(part[len(want):]) != flat(cfg+", then run again (see docs/golem.md, Capability checks)") {
+		t.Errorf("fatal rendering =\n%s\nwant\n%s %s, then run again ...", part, want, cfg)
+	}
+}
+
+// recommend857 is a config with two undeclared models and no defaults, so
+// golem recommends and, under -no-cap-probe, confirms nothing.
+func recommend857(t *testing.T) string {
+	t.Helper()
+	m := newMock857(t, "m1", "m2")
+	return cfg857(t, prov857("local", m.URL), model857("r1", "m1", "local", "")+","+model857("r2", "m2", "local", ""), ``)
+}
+
+// TestFatalRecommendationThroughMain pins a recommendation that found
+// nothing: its summary and the defaults.agent repair naming the loaded config.
+func TestFatalRecommendationThroughMain(t *testing.T) {
+	cfg := recommend857(t)
+	exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", "json")...)
+	if exit != 2 || stdout != "" {
+		t.Errorf("exit = %d, stdout = %q; want exit 2 and no record", exit, stdout)
+	}
+	const summary = "no recommended model could be confirmed to call tools"
+	part := fatalFrom(t, stderr, summary)
+	if !strings.HasPrefix(part, "golem: "+summary+"\n   Golem does not start.\n   Fix: set defaults.agent in") {
+		t.Errorf("layout:\n%s", part)
+	}
+	if got, want := flat(part), flat("golem: "+summary+" Golem does not start. Fix: set defaults.agent in "+cfg+" to a role whose model calls tools"); got != want {
+		t.Errorf("fatal rendering =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestFatalSummary pins main's summary for each chain a check runs on.
+func TestFatalSummary(t *testing.T) {
+	listing := chainOutcome{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}
+	refused := chainOutcome{chain: chainRecommend, key: provider.ModelKey{Provider: "p", Model: "c"}, position: -1, cause: outcomeNotChecked}
+	for _, tt := range []struct {
+		name, defaultsKey string
+		outcomes          []chainOutcome
+		want              string
+	}{
+		{"agent", "defaults.agent", []chainOutcome{{chain: chainAgent, cause: outcomeNotDeclared}}, "the agent chain failed its tool-capability check"},
+		{"no outcomes", "defaults.agent", nil, "the agent chain failed its tool-capability check"},
+		{"planning", "defaults.planning", []chainOutcome{{chain: chainAgent, cause: outcomeNotDeclared}}, "the planning chain failed its tool-capability check"},
+		{"dispatch under -goal", "defaults.planning", []chainOutcome{{chain: chainDispatch, cause: outcomeNotDeclared}}, "the dispatch chain failed its tool-capability check"},
+		{"recommend with a candidate", "defaults.agent", []chainOutcome{listing, refused}, "no recommended model could be confirmed to call tools"},
+		{"recommend with no listing", "defaults.agent", []chainOutcome{listing, listing}, "model recommendation could not list any models"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			oe := &preflightOutcomeError{outcomes: tt.outcomes}
+			if got := fatalSummary(oe, repairFacts{defaultsKey: tt.defaultsKey}); got != tt.want {
+				t.Errorf("fatalSummary = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestFatalSummaryNotRepeated pins that a lone entry whose headline is the
+// summary is drawn inline, once: every provider's listing failed in
+// recommendation mode.
+func TestFatalSummaryNotRepeated(t *testing.T) {
+	oe := &preflightOutcomeError{err: errors.New("golem: tool-capability preflight (recommend): down"),
+		outcomes: []chainOutcome{{chain: chainRecommend, position: -1, cause: outcomeLookupFailed}}}
+	rf := repairFacts{configPath: "~/proj/models.json", loaded: true, defaultsKey: "defaults.agent", providers: []string{"p"},
+		endpointFor: func(string) string { return "http://127.0.0.1:1" }}
+	const want = "golem: model recommendation could not list any models\n" +
+		"   Golem does not start.\n" +
+		"   Fix: check that p is running at http://127.0.0.1:1, or fix its base_url in ~/proj/models.json\n"
+	if got := renderFatalPreflight(oe, rf, consoleStyle{false, 200}, false, false); got != want {
+		t.Errorf("rendered =\n%q\nwant\n%q", got, want)
+	}
+}
+
+// TestConfiglessFatalNamesEndpointAndFlag runs main with no models.json
+// anywhere (isolated home and config dirs, an empty working directory, no
+// GO_LLM_CONFIG) and -ollama-url at a closed port: the fatal repair names that
+// endpoint and -ollama-url, from the effective config, and no file to edit.
+func TestConfiglessFatalNamesEndpointAndFlag(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "http://" + ln.Addr().String()
+	_ = ln.Close()
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	_, out, errOut := runTestFiles(t)
+	exit := runGolemMainFiles(t, in, out, errOut, []string{"GOLEM_MAIN_DIR=" + t.TempDir()},
+		"-ollama-url", url, "-no-session", "-no-memory", "-no-rag", "-no-project-context", "-p", "hi")
+	stderr := readRunTestFile(t, errOut)
+	if want := "Fix: check that ollama is running at " + url + ", or fix -ollama-url"; !strings.Contains(flat(stderr), want) {
+		t.Errorf("stderr =\n%s\nwant it to hold %q", stderr, want)
+	}
+	if strings.Contains(stderr, "models.json") {
+		t.Errorf("a configless run is told about a models.json:\n%s", stderr)
+	}
+	if exit != 1 {
+		t.Errorf("exit = %d, want 1 (a provider failure)", exit)
+	}
+}
+
+// A goal applies -base-url to b, while golem models applies it to a and
+// checks its fallback b/bm at b's configured URL. The repair is useful
+// only if the goal checked b/bm at that same endpoint.
+func TestGoalBaseURLProbeAllEndpoint(t *testing.T) {
+	ma := newMock857(t, "am")
+	mb := newMock857(t, "bm")
+	mb.probe = func(w http.ResponseWriter, _ *http.Request) { // answers in words, never with the tool
+		_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"no tools here"}}]}`+"\n\n"+
+			`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\n"+
+			`data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":4,"total_tokens":44}}`+"\n\ndata: [DONE]\n\n")
+	}
+	override := newMock857(t, "bm")
+	override.probe = mb.probe
+	cfg := cfg857(t, prov857("a", ma.URL)+","+prov857("b", mb.URL),
+		`"agent":{"name":"am","provider":"a","type":"dense","context_window":32768,"capabilities":`+full857+`,"fallbacks":["planb"]},`+
+			model857("planb", "bm", "b", ""),
+		`"agent":"agent","planning":"planb"`)
+	for _, tc := range []struct {
+		name        string
+		baseURL     string
+		wantPointer bool
+	}{
+		{"no override", "", true},
+		{"same endpoint", mb.URL, true},
+		{"different endpoint", override.URL, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configuredBefore, overrideBefore := mb.probes.Load(), override.probes.Load()
+			args := []string{"-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-session", "-no-memory", "-no-rag",
+				"-no-project-context", "-goal", "plan it"}
+			if tc.baseURL != "" {
+				args = append(args, "-base-url", tc.baseURL)
+			}
+			exit, _, stderr := runMainOutputs(t, args...)
+			if exit != 1 || !strings.Contains(stderr, "b/bm is not confirmed to call tools") {
+				t.Fatalf("exit %d, want exit 1 and an inconclusive check for b/bm:\n%s", exit, stderr)
+			}
+			configuredHit := mb.probes.Load() > configuredBefore
+			overrideHit := override.probes.Load() > overrideBefore
+			if configuredHit != (tc.baseURL != override.URL) || overrideHit != (tc.baseURL == override.URL) {
+				t.Fatalf("unexpected probe destination: configured hit = %t, override hit = %t", configuredHit, overrideHit)
+			}
+			if got := strings.Contains(stderr, "golem models -probe-all"); got != tc.wantPointer {
+				t.Errorf("probe-all suggestion = %t, want %t:\n%s", got, tc.wantPointer, stderr)
+			}
+		})
+	}
+}
+
+// TestFatalPreflightFlushesBackendProblem: a backend warning folded into a
+// fatal preflight's error (machine text) is a problem in the failure flush,
+// before main's summary, and never a "golem: <warning>" line (#857 C1).
+func TestFatalPreflightFlushesBackendProblem(t *testing.T) {
+	cfg := recommend857(t)
+	_, _, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-base-url", "http://127.0.0.1:1", "-output-format", "json")...)
+	flushed, fatal, ok := strings.Cut(stderr, "golem: no recommended model could be confirmed to call tools\n   Golem does not start.")
+	want := "golem: 1 needs attention 1 -base-url was ignored: the agent route has no openai-compat primary"
+	if !ok || !strings.Contains(flat(flushed), want) || strings.Contains(stderr, "-base-url ignored:") || strings.Contains(fatal, "-base-url") {
+		t.Errorf("stderr =\n%s\nwant the flush to hold %q before the summary, and no legacy line", stderr, want)
+	}
+}
+
+// markerServer answers every request 500 with reason phrase MARKREASON and
+// body MARKBODY, and counts the requests.
+func markerServer(t *testing.T) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 500 MARKREASON\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nMARKBODY")
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// portSubs maps srv's loopback address to the <PORT> token, as mock857.subs.
+func portSubs(srv *httptest.Server) map[string]string {
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	return map[string]string{"127.0.0.1:" + port: "127.0.0.1:<PORT>"}
+}
+
+// markCfg writes a config into a directory named MARKCFG and returns its path.
+func markCfg(t *testing.T, body string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "MARKCFG")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestSafeTextMarkers pins section 9 at the converted writers: a listing that
+// answers 500 with its own reason phrase and body reaches main's fatal
+// rendering and a /model set response as the numeric status only, while the
+// repair names the config golem loaded and the machine record is Task 0's.
+func TestSafeTextMarkers(t *testing.T) {
+	t.Run("main", func(t *testing.T) {
+		srv, hits := markerServer(t)
+		cfg := markCfg(t, `{"providers":{`+prov857("local", srv.URL)+`},"models":{`+model857("agent", "agent-model", "local", full857)+`},"defaults":{"agent":"agent"}}`)
+		exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-no-cap-probe", "-output-format", "json")...)
+		if hits.Load() == 0 {
+			t.Fatal("the marker server was never reached")
+		}
+		if exit != 1 {
+			t.Errorf("exit = %d, want 1", exit)
+		}
+		const wantMsg = "golem: tool-capability preflight failed:\nagent fallback \"local/agent-model\": cannot reach provider \"local\" at \"http://127.0.0.1:<PORT>\" (GET /v1/models -> 500 Internal Server Error); check server/base_url"
+		if msg := recordMessage857(t, string(normalize857([]byte(stdout), portSubs(srv)))); msg != wantMsg {
+			t.Errorf("decoded message =\n%q\nwant Task 0's\n%q", msg, wantMsg)
+		}
+		part := fatalFrom(t, stderr, "the agent chain failed its tool-capability check")
+		for _, marker := range []string{"MARKBODY", "MARKREASON"} {
+			if strings.Contains(part, marker) {
+				t.Errorf("the fatal rendering carries %s:\n%s", marker, part)
+			}
+		}
+		if !strings.Contains(part, "MARKCFG") || !strings.Contains(part, "HTTP 500") {
+			t.Errorf("the fatal rendering does not name the status and the loaded config:\n%s", part)
+		}
+	})
+	t.Run("model set", func(t *testing.T) {
+		srv, hits := markerServer(t)
+		fx := newModelSwitchFixture(t, "")
+		fx.configPath = markCfg(t, fmt.Sprintf(`{"providers": {
+    "primary": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"},
+    "bad": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"}},
+  "models": {
+    "agent": {"name": "agent-model", "provider": "primary", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream", "tool_call"]},
+    "badrole": {"name": "bad-model", "provider": "bad", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream", "tool_call"]}},
+  "defaults": {"agent": "agent"}}`, fx.primary.url, srv.URL))
+		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
+			got := slash(t, sess, "/model set badrole")
+			if hits.Load() == 0 {
+				t.Fatal("the marker server was never reached")
+			}
+			if !strings.HasPrefix(flat(got), "model unchanged: bad answered the model list (GET /v1/models) request for bad/bad-model with HTTP 500 Golem keeps the current model. Fix:") {
+				t.Errorf("/model set badrole =\n%s", got)
+			}
+			for _, marker := range []string{"MARKBODY", "MARKREASON"} {
+				if strings.Contains(got, marker) {
+					t.Errorf("the response carries %s:\n%s", marker, got)
+				}
+			}
+			if !strings.Contains(got, "MARKCFG") {
+				t.Errorf("the repair does not name the loaded config:\n%s", got)
+			}
+		})
+	})
+}
+
+// A good listing followed by a failed tool check keeps the HTTP status on
+// human surfaces. Only the frozen machine record includes the response body.
+func TestProbePathMarkers(t *testing.T) {
+	t.Run("main", func(t *testing.T) {
+		m := newMock857(t, "agent-model")
+		m.probe = func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "MARKBODY", http.StatusInternalServerError)
+		}
+		cfg := cfg857(t, prov857("local", m.URL), model857("agent", "agent-model", "local", ""), `"agent":"agent"`)
+		exit, stdout, stderr := runMainOutputs(t, headless857(t, cfg, "-output-format", "json")...)
+		if m.probes.Load() == 0 {
+			t.Fatal("the mock never received the capability check")
+		}
+		if exit != 1 {
+			t.Errorf("exit = %d, want 1", exit)
+		}
+		const wantMsg = "golem: tool-capability preflight failed:\nagent fallback \"local/agent-model\": tool-capability probe failed: \"fingerprint: openaicompat chat-stream-tools probe \\\"agent-model\\\": provider: openaicompat: chat stream: openaicompat: 500 Internal Server Error: MARKBODY\"; if it supports function calling, add \"capabilities\": [\"chat\",\"generate\",\"stream\",\"tool_call\"] to the model entry for \"local/agent-model\" in models.json"
+		if msg := recordMessage857(t, string(normalize857([]byte(stdout), m.subs()))); msg != wantMsg {
+			t.Errorf("decoded message =\n%q\nwant Task 0's\n%q", msg, wantMsg)
+		}
+		part := fatalFrom(t, stderr, "the agent chain failed its tool-capability check")
+		if strings.Contains(part, "MARKBODY") || !strings.Contains(part, "local/agent-model's tool-call check failed (HTTP 500)") {
+			t.Errorf("the fatal rendering:\n%s", part)
+		}
+	})
+	t.Run("model set", func(t *testing.T) {
+		srv := newMCServer(t)
+		srv.ids = []string{"a", "b"}
+		srv.reply = func(w http.ResponseWriter, _ *http.Request, model string, _ int) {
+			if model == "b" {
+				http.Error(w, "MARKBODY", http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, mcCalled)
+		}
+		e := newMCEnv(t, fmt.Sprintf(`{"providers": {"lc": {"base_url": %q, "api_format": "openai-compat"}},
+  "models": {"r0": {"name": "a", "provider": "lc", "type": "dense", "context_window": 32768, "capabilities": ["chat", "generate", "stream", "tool_call"]},
+    "rb": {"name": "b", "provider": "lc", "type": "dense", "context_window": 32768}},
+  "defaults": {"agent": "r0"}}`, srv.URL))
+		var got string
+		stderr, err := autoRun(t, e, nil, func(sess *replSession) error {
+			var out strings.Builder
+			_, _ = dispatchSlash(t.Context(), &out, sess, "/model set rb")
+			got = out.String()
+			return errAutoReady
+		})
+		if !errors.Is(err, errAutoReady) {
+			t.Fatalf("run = %v\nstderr:\n%s", err, stderr)
+		}
+		if srv.checksOf("b") == 0 {
+			t.Fatal("the mock never received b's capability check")
+		}
+		if strings.Contains(got, "MARKBODY") || !strings.HasPrefix(got, "model unchanged: lc/b's tool-call check failed (HTTP 429)\n   Golem keeps the current model.\n   Fix: wait for lc's rate limit to reset") {
+			t.Errorf("/model set rb =\n%s", got)
+		}
+	})
+}
+
+// TestFatalLineOneGolemPrefix pins main's fatal line to one "golem: " prefix.
+// Many errors already open with "golem: " (the -base-url check, the
+// positional-argument check); main used to add a second. An error without the
+// prefix (the flag package's) still gets exactly one.
+func TestFatalLineOneGolemPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string // main's last stderr line
+	}{
+		{"base-url without scheme", []string{"-base-url", "localhost:8081", "-p", "hi"},
+			"golem: -base-url: URL <invalid base_url> must include scheme and host (server root, e.g. http://127.0.0.1:8081)"},
+		{"positional argument", []string{"-p", "hi", "stray"},
+			"golem: 1 unexpected positional argument(s); every option must be a -flag"},
+		{"unprefixed flag error", []string{"-no-such-flag"},
+			"golem: invalid command-line flags in 1 argument(s); run with -help for usage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exit, stdout, stderr := runMainOutputs(t, tc.args...)
+			lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+			if exit == 0 || stdout != "" || lines[len(lines)-1] != tc.want || strings.Contains(stderr, "golem: golem: ") {
+				t.Errorf("exit = %d, stdout = %q, stderr =\n%s\nwant a failure whose last line is %q, with one prefix", exit, stdout, stderr, tc.want)
+			}
+		})
+	}
+}
+
+// fatalLine's admission branches, a question that could not be shown and a
+// destination denial, also print one "golem: " when a caller wrapped the
+// error as "golem: ...".
+func TestFatalLineEscapedBranchesOneGolemPrefix(t *testing.T) {
+	denied := &provider.DestinationDeniedError{Provider: "oc", Purpose: "agent"}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("golem: %w", &commandConsentError{command: "/compact", err: questionNotShown(errors.New("broken pipe"))}),
+			"golem: /compact: the question could not be shown, so no answer was accepted\n"},
+		{fmt.Errorf("golem: %w", denied), "golem: destination provider oc not admitted for agent\n"},
+	} {
+		if got := fatalLine(tc.err, repairFacts{}, consoleStyle{false, 80}); got != tc.want {
+			t.Errorf("fatalLine(%q) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }

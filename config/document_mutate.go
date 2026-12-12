@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -106,6 +108,19 @@ type SetRoleModelOpts struct {
 	Capabilities []string
 	ThinkMode    string
 	ThinkTags    *ThinkTagsConfig
+	// Description, Fallbacks and Options are role-level intent. nil keeps
+	// today's behavior: zero on AddRoleModel, kept on SetRoleModel, copied
+	// from the source on ForkRoleModel. Non-nil replaces the value,
+	// deep-copied; an empty value clears it (stored as "", nil, nil). Unlike
+	// Capabilities, absence never clears. Options are validated as
+	// models.json options are, and fallbacks by the finalize gate (known
+	// roles, no self-reference, no cycle, compatible kind); a description
+	// or fallback name must be valid UTF-8. Each refusal is model_invalid.
+	// Two roles sharing one provider/model with different non-nil Options
+	// are a selector_conflict.
+	Description *string
+	Fallbacks   *[]string
+	Options     *SamplingOptions
 }
 
 // SetRoleModelResult reports non-fatal outcomes. Zero value on any error.
@@ -126,9 +141,36 @@ type SetRoleModelResult struct {
 	Verdict      provider.CapVerdict
 }
 
+// refuseNonUTF8 refuses a caller string that is not valid UTF-8: the saved
+// file is JSON, and encoding rewrites such bytes to U+FFFD, so the value
+// would be saved differently from what was passed, and a name could collide
+// with an existing U+FFFD entry. op and field are fixed labels, never
+// caller values, so the error cannot echo what was refused; the subject is
+// SubjectNone because diagWrap would repair it to U+FFFD, which can name a
+// different, real entry.
+func refuseNonUTF8(code ErrorCode, op, field, value string) error {
+	if utf8.ValidString(value) {
+		return nil
+	}
+	return diagWrap(code, SubjectNone, "", fmt.Errorf("config: %s: %s is not valid UTF-8", op, field))
+}
+
 // validateRoleFacts applies the shared facts argument checks. op names the
 // calling operation for pinned message compatibility.
 func validateRoleFacts(op, role string, facts ModelFacts) error {
+	// The saved file is JSON, and encoding it rewrites invalid UTF-8 to
+	// U+FFFD: a role name could collide on save with an existing U+FFFD
+	// role, and a name or fact would be saved differently from what was
+	// validated.
+	if err := refuseNonUTF8(CodeInvalidArgument, op, "role", role); err != nil {
+		return err
+	}
+	for _, s := range []string{facts.Key.Provider, facts.Key.Model, facts.Parameters} {
+		if !utf8.ValidString(s) {
+			return diagWrap(CodeInvalidArgument, SubjectNone, "",
+				fmt.Errorf("config: %s %q: provider, model or parameters is not valid UTF-8", op, role))
+		}
+	}
 	if facts.Key.Provider == "" || facts.Key.Model == "" {
 		return diagWrap(CodeInvalidArgument, SubjectNone, "",
 			fmt.Errorf("config: %s %q: empty provider or model", op, role))
@@ -213,7 +255,46 @@ func gateRoleEligibility(a *Config, op, role string, facts ModelFacts, opts SetR
 
 // applyRoleOverridesFromOpts installs the deep-copied re-assertions per the
 // cleared-unless-re-asserted preservation table; Slots is always cleared.
-func applyRoleOverridesFromOpts(m *ModelConfig, opts SetRoleModelOpts) {
+// The role-level intent fields replace only when non-nil (#739). Options
+// are validated before m changes, as NewDocument does: the saved file is
+// JSON, which cannot hold NaN or infinity.
+func applyRoleOverridesFromOpts(role string, m *ModelConfig, opts SetRoleModelOpts) error {
+	if err := validateSamplingOptions(role, opts.Options); err != nil {
+		return err
+	}
+	// Saving also rewrites invalid UTF-8 to U+FFFD (see validateRoleFacts),
+	// so an unchecked fallback name could resolve to a different role once
+	// reloaded, and free-form text would be saved rewritten. Closed
+	// vocabularies (capabilities, think_mode) are refused by finalize.
+	var text []string
+	if opts.Description != nil {
+		text = append(text, *opts.Description)
+	}
+	if opts.Fallbacks != nil {
+		text = append(text, *opts.Fallbacks...)
+	}
+	if opts.ThinkTags != nil {
+		text = append(text, opts.ThinkTags.Open, opts.ThinkTags.Close)
+	}
+	for _, s := range text {
+		if !utf8.ValidString(s) {
+			// The rejected text is not echoed: a description may be private.
+			return diagWrap(CodeModelInvalid, SubjectRole, role,
+				fmt.Errorf("config: model %q: description, fallback or think_tags is not valid UTF-8", role))
+		}
+	}
+	if opts.Description != nil {
+		m.Description = *opts.Description
+	}
+	if opts.Fallbacks != nil {
+		m.Fallbacks = nil
+		if len(*opts.Fallbacks) > 0 {
+			m.Fallbacks = slices.Clone(*opts.Fallbacks)
+		}
+	}
+	if opts.Options != nil {
+		m.Options = cloneSamplingOptions(*opts.Options)
+	}
 	if len(opts.Capabilities) > 0 {
 		m.Capabilities = append([]string(nil), opts.Capabilities...)
 	} else {
@@ -227,10 +308,32 @@ func applyRoleOverridesFromOpts(m *ModelConfig, opts SetRoleModelOpts) {
 		m.ThinkTags = nil
 	}
 	m.Slots = 0
+	return nil
+}
+
+// cloneSamplingOptions deep-copies so with fresh pointees; the zero value
+// (no field set) becomes nil, so the saved entry has no options key. An
+// explicit zero such as temperature 0 is a set field and is kept.
+func cloneSamplingOptions(so SamplingOptions) *SamplingOptions {
+	if so == (SamplingOptions{}) {
+		return nil
+	}
+	var out SamplingOptions
+	if so.Temperature != nil {
+		out.Temperature = provider.Ptr(*so.Temperature)
+	}
+	if so.TopP != nil {
+		out.TopP = provider.Ptr(*so.TopP)
+	}
+	if so.TopK != nil {
+		out.TopK = provider.Ptr(*so.TopK)
+	}
+	return &out
 }
 
 // SetRoleModel points role at a different provider/model. Preservation:
-// Fallbacks/Description/Options preserved (role-level intent); identity and
+// Fallbacks/Description/Options preserved (role-level intent) unless opts
+// sets them (non-nil replaces, an empty value clears; #739); identity and
 // capacity replaced from facts (empty = unknown, never stale);
 // Capabilities, ThinkMode, ThinkTags CLEARED unless re-asserted; Slots
 // CLEARED unconditionally; QualityCtxCeiling and Price CLEARED only when the
@@ -287,7 +390,9 @@ func (d *Document) SetRoleModel(role string, facts ModelFacts, opts SetRoleModel
 			m.Price = nil           // a price belongs to one model; never carried to another
 		}
 		m.Dimensions = facts.Dimensions
-		applyRoleOverridesFromOpts(&m, opts)
+		if err := applyRoleOverridesFromOpts(role, &m, opts); err != nil {
+			return err
+		}
 		a.Models[role] = m
 		res = drops
 		return nil
@@ -394,6 +499,9 @@ func sortedStringKeys[V any](m map[string]V) []string {
 
 // BindUseCase points a use case at an EXISTING role (edits defaults). Role
 // existence is checked explicitly; chain validity rides the finalize gate.
+// A use case that is not valid UTF-8 is refused with CodeInvalidArgument,
+// without echoing it: saving would rewrite it, possibly onto an existing
+// binding.
 func (d *Document) BindUseCase(useCase, role string) error {
 	return d.mutate(func(a *Config) error {
 		// Inside the closure so the central read-only gate wins for invalid
@@ -401,6 +509,9 @@ func (d *Document) BindUseCase(useCase, role string) error {
 		if useCase == "" || role == "" {
 			return diagWrap(CodeInvalidArgument, SubjectNone, "",
 				fmt.Errorf("config: bind use case: empty use case or role"))
+		}
+		if err := refuseNonUTF8(CodeInvalidArgument, "bind use case", "use case", useCase); err != nil {
+			return err
 		}
 		if _, ok := a.Models[role]; !ok {
 			return diagWrap(CodeRoleNotFound, SubjectRole, role,

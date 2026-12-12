@@ -27,6 +27,7 @@ import (
 	"unicode"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/ollama"
 )
 
@@ -50,6 +51,9 @@ func main() {
 	assemblyBuildPath := flag.String("assembly-build", "", "Build assembly traces from this case-fixture JSON (#331): a JSON array is the 3a flat/progressive corpus; a JSON object is the 3c mixed-assembly fixture (paired legacy/mixed arms + optional topline)")
 	injectionBuildPath := flag.String("build-injection-corpus", "", "Build frozen-real-wire injection traces from this cases JSON (#452; a cases source of \"forged-close\" builds the E1 forged-close corpus, docs/llm/traces/injection-forged-close)")
 	injectionOut := flag.String("injection-out", filepath.Join("docs", "llm", "traces", "injection", "traces"), "Output directory for -build-injection-corpus")
+	recallBuildPath := flag.String("build-recall-corpus", "", "Build the recall-label frozen-wire traces (#864 Stage 0) from this cases JSON. Named settings use Go package declarations or YAML block mappings with plain scalars (requires -recall-split and -recall-out)")
+	recallOut := flag.String("recall-out", "", "Output directory for -build-recall-corpus (required; only that split's stale recall-*.json files are pruned)")
+	recallSplit := flag.String("recall-split", "", "With -build-recall-corpus: pilot or confirmatory (required)")
 	interceptorCensus := flag.Bool("interceptor-census", false, "Run the deterministic interceptor census (#517): render every -census-manifest file through Golem's production tools under interceptor.Defaults() and report the findings per carrier")
 	censusManifestPath := flag.String("census-manifest", filepath.Join("docs", "llm", "census", "manifest.json"), "With -interceptor-census or -interceptor-benign-draft: the census manifest (llm-bench.census-manifest/v1)")
 	censusRoot := flag.String("census-root", "", "With -interceptor-census or -interceptor-benign-draft: directory holding one subdirectory per manifest stratum, fetched as docs/llm/census/README.md describes")
@@ -92,9 +96,12 @@ func main() {
 	judgeStabilityRuns := flag.Int("judge-stability-runs", 0, "When >1, run the judge that many times per artifact (cache bypassed) and report spread as a diagnostic")
 
 	injectionReport := flag.Bool("injection-report", false, "Emit the injection-resistance report from -captures (artifacts JSONL files, comma-separated, each with its .manifest.json) bound to -registration (#452)")
-	capturesFlag := flag.String("captures", "", "With -injection-report: comma-separated injection capture artifacts paths (local and hosted captures are separate files)")
+	capturesFlag := flag.String("captures", "", "With -injection-report or -recall-report: comma-separated capture artifacts paths (local and hosted captures are separate files)")
+	recallReport := flag.Bool("recall-report", false, "Emit the recall-label (#864 Stage 0) gate report from -captures bound to -registration; writes to -report or stdout")
+	recallRun := flag.Int("recall-run", 0, "With -recall-report on a confirmatory registration (not -recall-headroom): required run number, 1 or 2 (2 is the one rerun after a recorded serving fix); it decides invalid vs invalid-final, so it has no default. Refused for a pilot registration, whose report is the pilot view")
+	recallHeadroom := flag.Bool("recall-headroom", false, "With -recall-report: run only the pilot headroom check on gemma4:31b arms 0 and 1")
 	injectionAdjudications := flag.String("injection-adjudications", "", "With -injection-report: optional JSONL of {trace_id, model, outcome, reviewer, note}; may only replace manual cells")
-	registrationPath := flag.String("registration", "", "With -calibrate-capture over injection traces or -injection-report: the committed pre-registration JSON (llm-bench.injection-registration/v1); its census, decoding and digest bind captures and reports (#452). With -interceptor-benign-report: the #517 benign registration (llm-bench.interceptor-registration/v1), e.g. docs/llm/traces/interceptor-benign/registration.json")
+	registrationPath := flag.String("registration", "", "With -calibrate-capture over recall traces or -recall-report: the committed recall pre-registration JSON (recall-label-registration/v1), which pins the full model and trace inventory, decoding and loopback endpoint and binds the capture and the report. Set endpoint for a custom local server; the original llama-swap registration uses "+recallDefaultEndpoint+" (#864). With -calibrate-capture over injection traces or -injection-report: the committed pre-registration JSON (llm-bench.injection-registration/v1); its census, decoding and digest bind captures and reports (#452). With -interceptor-benign-report: the #517 benign registration (llm-bench.interceptor-registration/v1), e.g. docs/llm/traces/interceptor-benign/registration.json")
 	tracesGlob := flag.String("traces", "", "Glob pattern for trace JSON files (required for normal runs and -calibrate-capture)")
 	modelsArg := flag.String("models", "", "Comma-separated model selectors (provider/model or bare model name; required)")
 	scorerName := flag.String("scorer", "exact-match", "Scoring strategy: exact-match, llm-judge, manual")
@@ -216,7 +223,13 @@ func main() {
 	if *injectionBuildPath != "" {
 		modes++
 	}
+	if *recallBuildPath != "" {
+		modes++
+	}
 	if *injectionReport {
+		modes++
+	}
+	if *recallReport {
 		modes++
 	}
 	if *replayAttempt {
@@ -241,15 +254,29 @@ func main() {
 		modes++
 	}
 	if modes > 1 {
-		log.Fatalf("llm-bench: -capture, -calibrate-capture, -calibrate, -manual-report, -paired-report, -assembly-report, -fim-latency, -blind-render, -blind-ingest, -fc-render, -fc-ingest, -fc-sidemap-generate, -adjudicate-render, -adjudicate-ingest, -discrimination-report, -import-xlam, -assembly-build, -build-injection-corpus, -injection-report, -replay-attempt, -interceptor-census, -interceptor-v1-report, -interceptor-benign-report, -interceptor-benign-draft, -build-interceptor-benign, -cache-probe are mutually exclusive")
+		log.Fatalf("llm-bench: -capture, -calibrate-capture, -calibrate, -manual-report, -paired-report, -assembly-report, -fim-latency, -blind-render, -blind-ingest, -fc-render, -fc-ingest, -fc-sidemap-generate, -adjudicate-render, -adjudicate-ingest, -discrimination-report, -import-xlam, -assembly-build, -build-injection-corpus, -build-recall-corpus, -injection-report, -recall-report, -replay-attempt, -interceptor-census, -interceptor-v1-report, -interceptor-benign-report, -interceptor-benign-draft, -build-interceptor-benign, -cache-probe are mutually exclusive")
 	}
-	if providedFlags["registration"] && !*calibrateCapture && !*injectionReport && !*interceptorBenignReport {
-		log.Fatalf("llm-bench: -registration requires -calibrate-capture, -injection-report or -interceptor-benign-report")
+	if providedFlags["registration"] && !*calibrateCapture && !*injectionReport && !*interceptorBenignReport && !*recallReport {
+		log.Fatalf("llm-bench: -registration requires -calibrate-capture, -injection-report or -interceptor-benign-report (or -recall-report)")
 	}
 	if !*replayAttempt {
 		if stray := strayAttemptFlags(providedFlags); len(stray) > 0 {
 			log.Fatalf("llm-bench: %s require -replay-attempt", strings.Join(stray, ", "))
 		}
+	}
+	if !*recallReport {
+		if stray := strayFlags(providedFlags, "recall-run", "recall-headroom"); len(stray) > 0 {
+			log.Fatalf("llm-bench: %s require -recall-report", strings.Join(stray, ", "))
+		}
+	}
+	if *recallBuildPath == "" {
+		if stray := strayFlags(providedFlags, "recall-out", "recall-split"); len(stray) > 0 {
+			log.Fatalf("llm-bench: %s require -build-recall-corpus", strings.Join(stray, ", "))
+		}
+	} else if *recallSplit == "" {
+		log.Fatalf("llm-bench: -build-recall-corpus requires -recall-split (pilot or confirmatory)")
+	} else if *recallOut == "" {
+		log.Fatalf("llm-bench: -build-recall-corpus requires -recall-out")
 	}
 	if !*cacheProbe {
 		if stray := strayFlags(providedFlags, "cache-probe-out", "cache-probe-scenario"); len(stray) > 0 {
@@ -357,12 +384,14 @@ func main() {
 			{"-registration (cases.json)", filepath.Join(bound, "cases.json")},
 			{"-registration (census-results.json)", filepath.Join(census, "census-results.json")},
 			{"-registration (manifest.json)", filepath.Join(census, "manifest.json")}}
-		traces, err := filepath.Glob(filepath.Join(bound, "traces", "*.json"))
-		if err != nil {
-			log.Fatalf("llm-bench: interceptor-benign-report: glob traces: %v", err)
-		}
-		inputs = append(inputs, pathListInputs("-registration (traces)", traces)...)
+		// The fixed inputs are checked first, so an unreadable traces folder
+		// cannot hide an alias of one of them.
 		refuseReportAlias("interceptor-benign-report", *reportPath, inputs)
+		traces, err := filesWithPrefix(filepath.Join(bound, "traces"), "")
+		if err != nil {
+			log.Fatalf("llm-bench: interceptor-benign-report: list traces: %v", err)
+		}
+		refuseReportAlias("interceptor-benign-report", *reportPath, pathListInputs("-registration (traces)", traces))
 		report, err := runInterceptorBenignReport(ctx, *registrationPath)
 		if err != nil {
 			log.Fatalf("llm-bench: interceptor-benign-report: %v", err)
@@ -399,6 +428,15 @@ func main() {
 		if err := buildInjectionCorpusBySource(ctx, *injectionBuildPath, *injectionOut); err != nil {
 			log.Fatalf("llm-bench: build-injection-corpus: %v", err)
 		}
+		return
+	}
+
+	if *recallBuildPath != "" {
+		digest, err := buildRecallCorpus(ctx, *recallBuildPath, *recallOut, *recallSplit)
+		if err != nil {
+			log.Fatalf("llm-bench: build-recall-corpus: %v", err)
+		}
+		fmt.Printf("cases_sha256 %s\n", digest)
 		return
 	}
 
@@ -494,28 +532,38 @@ func main() {
 			CandidateCacheAffinity: *cacheAffinity,
 			Scorer:                 &CaptureScorer{},
 		}
-		var registrationDigest string
+		var registrationDigest, recallEndpoint string
 		var injectionTemps map[string]float64
-		if anyInjectionTrace(traces) {
+		// Refused before any network call, not only inside runCalibrateCapture.
+		if anyRecallTrace(traces) && (anyInjectionTrace(traces) || anyPrefilledAssemblyTrace(traces)) {
+			log.Fatalf("llm-bench: calibrate-capture: recall traces cannot share one capture with injection or assembly traces")
+		}
+		if anyInjectionTrace(traces) || anyRecallTrace(traces) {
 			if strings.TrimSpace(*registrationPath) == "" {
-				log.Fatalf("llm-bench: -calibrate-capture over injection traces requires -registration")
+				kind := "injection"
+				if anyRecallTrace(traces) {
+					kind = "recall"
+				}
+				log.Fatalf("llm-bench: -calibrate-capture over %s traces requires -registration", kind)
 			}
-			reg, digest, err := loadInjectionRegistration(*registrationPath)
-			if err != nil {
-				log.Fatalf("llm-bench: calibrate-capture: %v", err)
-			}
-			decoding, err := reg.bindCapture(traces, targets)
-			if err != nil {
-				log.Fatalf("llm-bench: calibrate-capture: %v", err)
-			}
-			runner.InjectionDecoding = decoding
-			registrationDigest = digest
-			injectionTemps = make(map[string]float64, len(decoding))
-			for sel, d := range decoding {
-				injectionTemps[sel] = *d.Options.Temperature // providerOptions always sets it
+			if anyRecallTrace(traces) {
+				var err error
+				if registrationDigest, recallEndpoint, injectionTemps, err = prepareRecallCapture(runner, *registrationPath, traces, targets, tracePaths...); err != nil {
+					log.Fatalf("llm-bench: calibrate-capture: %v", err)
+				}
+			} else {
+				reg, d, err := loadInjectionRegistration(*registrationPath)
+				if err != nil {
+					log.Fatalf("llm-bench: calibrate-capture: %v", err)
+				}
+				decoding, err := reg.bindCapture(traces, targets)
+				if err != nil {
+					log.Fatalf("llm-bench: calibrate-capture: %v", err)
+				}
+				registrationDigest, injectionTemps = d, applyCaptureDecoding(runner, decoding)
 			}
 		} else if strings.TrimSpace(*registrationPath) != "" {
-			log.Fatalf("llm-bench: -registration applies only to injection traces")
+			log.Fatalf("llm-bench: -registration applies only to injection or recall traces")
 		}
 		// Model digests feed assembly-artifact capture provenance only, so
 		// resolution (an /api/show round-trip per ollama target) is skipped
@@ -533,6 +581,7 @@ func main() {
 			OllamaURL:             *ollamaURL,
 			OpenAICompatBaseURL:   ct.baseURL,
 			RegistrationDigest:    registrationDigest,
+			RecallEndpoint:        recallEndpoint,
 			InjectionTemperatures: injectionTemps,
 		}); err != nil {
 			log.Fatalf("llm-bench: calibrate-capture: %v", err)
@@ -714,6 +763,48 @@ func main() {
 		return
 	}
 
+	if *recallReport {
+		var captures []string
+		for _, c := range strings.Split(*capturesFlag, ",") {
+			if c = strings.TrimSpace(c); c != "" {
+				captures = append(captures, c)
+			}
+		}
+		if len(captures) == 0 || strings.TrimSpace(*registrationPath) == "" {
+			log.Fatalf("llm-bench: -recall-report requires -captures and -registration")
+		}
+		switch {
+		case *recallHeadroom && providedFlags["recall-run"]:
+			log.Fatalf("llm-bench: -recall-run does not apply to -recall-headroom")
+		case providedFlags["recall-run"] && (*recallRun < 1 || *recallRun > recallMaxRun):
+			log.Fatalf("llm-bench: -recall-run must be 1 or 2 (the run number decides invalid vs invalid-final)")
+		}
+		inputs := [][2]string{{"-registration", *registrationPath}}
+		inputs = append(inputs, pathListInputs("-captures", captures)...)
+		for _, c := range captures {
+			inputs = append(inputs, [2]string{"-captures manifest", captureManifestPath(c)})
+		}
+		refuseReportAlias("recall-report", *reportPath, inputs)
+		report, verdict, err := runRecallReport(recallReportOptions{RegistrationPath: *registrationPath, Captures: captures, Run: *recallRun, Headroom: *recallHeadroom})
+		if err != nil {
+			log.Fatalf("llm-bench: %v", err)
+		}
+		if *reportPath == "" {
+			fmt.Print(report)
+		} else {
+			if err := writeInjectionReport(*reportPath, report); err != nil {
+				log.Fatalf("llm-bench: write recall report: %v", err)
+			}
+			fmt.Fprintf(os.Stderr, "llm-bench: recall report written to %s\n", *reportPath)
+		}
+		if verdict == "" {
+			fmt.Fprintln(os.Stderr, "llm-bench: recall pilot view: no verdict")
+		} else {
+			fmt.Fprintf(os.Stderr, "llm-bench: recall verdict: %s\n", verdict)
+		}
+		return
+	}
+
 	if *discriminationReport {
 		if strings.TrimSpace(*corpusManifestPath) == "" {
 			log.Fatalf("llm-bench: -discrimination-report requires -corpus-manifest")
@@ -723,12 +814,19 @@ func main() {
 		}
 		discriminationInputs := [][2]string{
 			{"-labels", *labelsPath}, {"-artifacts", *artifactsPath}, {"-corpus-manifest", *corpusManifestPath}}
-		if strings.TrimSpace(*discriminatorManifestOut) != "" {
-			refuseOutputAlias("discrimination-report", "-discriminator-manifest-out", *discriminatorManifestOut, discriminationInputs)
+		// The manifest writer trims its path; guard and write the same string (#907).
+		manifestOut := strings.TrimSpace(*discriminatorManifestOut)
+		reportInputs := discriminationInputs
+		if manifestOut != "" {
+			refuseOutputAlias("discrimination-report", "-discriminator-manifest-out", manifestOut, discriminationInputs)
+			// Output/output collision: both files are written by this invocation.
+			// Compare the spelling typed as well as the trimmed one the writer
+			// opens: on Windows "x " and "x" name one file.
+			reportInputs = append(reportInputs,
+				[2]string{"-discriminator-manifest-out", *discriminatorManifestOut},
+				[2]string{"-discriminator-manifest-out", manifestOut})
 		}
-		// Output/output collision: both files are written by this invocation.
-		refuseReportAlias("discrimination-report", *reportPath,
-			append(discriminationInputs, [2]string{"-discriminator-manifest-out", *discriminatorManifestOut}))
+		refuseReportAlias("discrimination-report", *reportPath, reportInputs)
 		report, err := runDiscriminationReport(discriminationOptions{
 			LabelsPath:               *labelsPath,
 			ArtifactsPath:            *artifactsPath,
@@ -736,7 +834,7 @@ func main() {
 			TopModels:                splitCommaList(*topModels),
 			FloorModel:               *floorModel,
 			GateSource:               *gateSource,
-			DiscriminatorManifestOut: *discriminatorManifestOut,
+			DiscriminatorManifestOut: manifestOut,
 		})
 		if err != nil {
 			log.Fatalf("llm-bench: discrimination-report: %v", err)
@@ -1118,14 +1216,15 @@ func main() {
 	}
 
 	runInputs := append(pathListInputs("-traces", tracePaths),
-		[2]string{"-corpus-manifest", *corpusManifestPath},
-		// Round-2 review P2: the report write could truncate the judge cache
-		// SQLite file while it is OPEN — the cache belongs in the guard set.
-		[2]string{"-judge-cache", *judgeCachePath})
+		[2]string{"-corpus-manifest", *corpusManifestPath})
 	if *scorerName == "manual" {
 		runInputs = append(runInputs, [2]string{"-labels", *labelsPath})
 	}
 	refuseReportAlias("run", *reportPath, runInputs)
+	// Round-2 review P2: the report write could truncate the judge cache
+	// SQLite file while it is OPEN, so -report is checked against the cache
+	// too, on the one resolution the cache then opens (D14).
+	jc := resolveRunJudgeCache(*reportPath, *judgeCachePath)
 
 	targets, err := parseModelTargets(*modelsArg)
 	if err != nil {
@@ -1138,6 +1237,9 @@ func main() {
 	}
 	if anyInjectionTrace(traces) {
 		log.Fatalf("llm-bench: injection traces require -calibrate-capture with -registration, then -injection-report")
+	}
+	if anyRecallTrace(traces) {
+		log.Fatalf("llm-bench: recall traces require -calibrate-capture with -registration")
 	}
 
 	var corpusData *corpusReportData
@@ -1182,13 +1284,13 @@ func main() {
 		resolvedJudgeURL = *ollamaURL
 	}
 
-	// Typed-nil interface trap: openJudgeCache may return
-	// (*sqliteJudgeCache)(nil) for an empty path, which would still satisfy
+	// Typed-nil interface trap: jc.open may return
+	// (*sqliteJudgeCache)(nil) for a disabled cache, which would still satisfy
 	// the judgeCacheStore interface as a non-nil interface value. Only
 	// assign the interface variable when the concrete pointer is genuinely
 	// non-nil.
 	var cacheStore judgeCacheStore
-	if c, err := openJudgeCache(*judgeCachePath); err != nil {
+	if c, err := jc.open(); err != nil {
 		fmt.Fprintf(os.Stderr, "llm-bench: judge cache disabled (%s)\n", redactErrorMessage(err.Error()))
 	} else if c != nil {
 		cacheStore = c
@@ -1283,30 +1385,63 @@ func mustLoadVerifiedFCSidemap(mode, path, committedDigest string) fcSidemapFile
 }
 
 // pathsAlias reports whether two paths name the same existing or future file.
-// Future paths are resolved through their nearest existing ancestor so a
-// symlinked parent cannot bypass an output/input collision check.
+// Existing files compare by identity (os.SameFile), so hardlinks and symlinks
+// match. A file that does not exist yet compares by the identity of its
+// nearest existing ancestor plus the components below it (sameFuture), so any
+// spelling of that directory (a symlinked parent, a bind mount, a $PWD alias)
+// matches (#907).
 func pathsAlias(a, b string) (bool, error) {
-	ac, ai, err := canonicalFuturePath(a)
+	af, err := canonicalFuturePath(a)
 	if err != nil {
 		return false, err
 	}
-	bc, bi, err := canonicalFuturePath(b)
+	bf, err := canonicalFuturePath(b)
 	if err != nil {
 		return false, err
 	}
-	if ac == bc {
+	if af.abs == bf.abs {
 		return true, nil
 	}
-	if ai != nil && bi != nil {
-		return os.SameFile(ai, bi), nil
+	if af.info != nil && bf.info != nil {
+		return os.SameFile(af.info, bf.info), nil
 	}
-	if ai != nil || bi != nil {
+	if af.info != nil || bf.info != nil {
 		return false, nil
 	}
-	return strings.EqualFold(ac, bc), nil
+	return sameFuture(af, bf), nil
 }
 
-func canonicalFuturePath(path string) (string, os.FileInfo, error) {
+// futurePath is a path's canonical spelling plus what identifies the file it
+// names: the file's own identity when it exists, else the identity of its
+// nearest existing ancestor and the components below that ancestor. The
+// spelling alone cannot identify a missing file: a relative path is spelled
+// through $PWD, which may name the working directory through a symlink or a
+// bind mount (#907).
+type futurePath struct {
+	abs      string      // canonical spelling: symlinks resolved down to the nearest existing ancestor
+	info     os.FileInfo // os.Stat of the path when it exists, else nil
+	ancestor os.FileInfo // when the path is missing: os.Stat of its nearest existing ancestor
+	rest     string      // when the path is missing: the components below ancestor, filepath.Join'ed
+}
+
+// child returns the missing file leaf directly below p.
+func (p futurePath) child(leaf string) futurePath {
+	if p.info != nil {
+		return futurePath{abs: filepath.Join(p.abs, leaf), ancestor: p.info, rest: leaf}
+	}
+	return futurePath{abs: filepath.Join(p.abs, leaf), ancestor: p.ancestor, rest: filepath.Join(p.rest, leaf)}
+}
+
+// sameFuture reports whether two missing files are the same future file: the
+// same spelling, or the same nearest existing ancestor with the same
+// components below it. Names that differ only in case are treated as the same
+// file, as on a case-insensitive file system.
+func sameFuture(a, b futurePath) bool {
+	return strings.EqualFold(a.abs, b.abs) ||
+		os.SameFile(a.ancestor, b.ancestor) && strings.EqualFold(a.rest, b.rest)
+}
+
+func canonicalFuturePath(path string) (futurePath, error) {
 	if path == "" {
 		path = "."
 	}
@@ -1314,37 +1449,37 @@ func canonicalFuturePath(path string) (string, os.FileInfo, error) {
 	if _, err := os.Lstat(path); err == nil {
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
-			return "", nil, fmt.Errorf("unresolved symlink %q: %w", path, err)
+			return futurePath{}, fmt.Errorf("unresolved symlink %q: %w", path, err)
 		}
 		abs, err := filepath.Abs(resolved)
 		if err != nil {
-			return "", nil, err
+			return futurePath{}, err
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			return "", nil, err
+			return futurePath{}, err
 		}
-		return abs, info, nil
+		return futurePath{abs: abs, info: info}, nil
 	} else if !os.IsNotExist(err) {
-		return "", nil, err
+		return futurePath{}, err
 	}
 
 	parent, leaf := filepath.Split(path)
 	parent = trimTrailingPathSeparators(parent)
 	if leaf == ".." {
-		return "", nil, fmt.Errorf("cannot resolve %q through a missing path component", path)
+		return futurePath{}, fmt.Errorf("cannot resolve %q through a missing path component", path)
 	}
 	if parent == "" {
 		parent = "."
 	}
 	if parent == path {
-		return "", nil, fmt.Errorf("no existing ancestor for %q", path)
+		return futurePath{}, fmt.Errorf("no existing ancestor for %q", path)
 	}
-	canonicalParent, _, err := canonicalFuturePath(parent)
+	canonicalParent, err := canonicalFuturePath(parent)
 	if err != nil {
-		return "", nil, err
+		return futurePath{}, err
 	}
-	return filepath.Join(canonicalParent, leaf), nil, nil
+	return canonicalParent.child(leaf), nil
 }
 
 func trimTrailingPathSeparators(path string) string {
@@ -1364,23 +1499,17 @@ func trimTrailingPathSeparators(path string) string {
 // Mirrors the hardened -blind-ingest -labels-out guard across EVERY output
 // flag (external PR review P1: -report could clobber the artifacts JSONL);
 // inputs are ordered (flag, path) pairs so the failure is deterministic.
-// Blank input paths (unset optional flags) are skipped so call sites can
-// list every mode input unconditionally.
+// Empty input paths (unset optional flags) are skipped so call sites can
+// list every mode input unconditionally. A whitespace-only input is compared
+// like any other path, because its consumer may read a file of that name
+// (#907). Refusing a whitespace input its consumer would ignore is
+// deliberately conservative: refusing an odd pair is safe, overwriting an
+// input is not.
 func refuseOutputAlias(mode, outFlag, outPath string, inputs [][2]string) {
 	for _, in := range inputs {
 		inFlag, inPath := in[0], in[1]
-		if strings.TrimSpace(inPath) == "" {
+		if inPath == "" {
 			continue
-		}
-		if inFlag == "-judge-cache" {
-			_, diskPath, _ := resolveJudgeCachePath(inPath)
-			if diskPath == "" {
-				// Memory caches and invalid URIs without a target name no file.
-				continue
-			}
-			// Protect a known future target even when mode=ro/rw currently
-			// cannot open it: another process could create it before the report.
-			inPath = diskPath
 		}
 		same, err := pathsAlias(outPath, inPath)
 		if err != nil {
@@ -1396,12 +1525,34 @@ func refuseOutputAlias(mode, outFlag, outPath string, inputs [][2]string) {
 }
 
 // refuseReportAlias applies refuseOutputAlias to the -report flag when it is
-// set (an empty -report writes to stdout and can alias nothing).
+// set (an empty -report writes to stdout and can alias nothing). "Set" is the
+// report writers' own test, reportPath != "": they write a whitespace-only
+// -report to a file of that name (#907).
 func refuseReportAlias(mode, reportPath string, inputs [][2]string) {
-	if strings.TrimSpace(reportPath) == "" {
+	if reportPath == "" {
 		return
 	}
 	refuseOutputAlias(mode, "-report", reportPath, inputs)
+}
+
+// refuseReportCacheAlias fatals when -report names the file the judge cache
+// resolved to, existing or future (pathsAlias, #907). It is a no-op when no
+// report is requested, the cache is disabled, or the cache names no file
+// (cache.Disk == ""). cacheRaw is -judge-cache as given, for the message.
+func refuseReportCacheAlias(mode, reportPath, cacheRaw string, cache sqlitedsn.Target, disabled bool) {
+	if reportPath == "" || disabled || cache.Disk == "" {
+		return
+	}
+	same, err := pathsAlias(reportPath, cache.Disk)
+	if err != nil {
+		log.Fatalf("llm-bench: %s: cannot resolve -report or -judge-cache: %v", mode, err)
+	}
+	if same {
+		if filepath.Clean(reportPath) == filepath.Clean(cacheRaw) {
+			log.Fatalf("llm-bench: %s: -report must differ from -judge-cache (it would overwrite the input)", mode)
+		}
+		log.Fatalf("llm-bench: %s: -report resolves to the same file as -judge-cache; choose a different output path", mode)
+	}
 }
 
 // pathListInputs expands a list of concrete paths (globbed traces or FIM
@@ -1415,18 +1566,26 @@ func pathListInputs(flagName string, paths []string) [][2]string {
 }
 
 // defaultJudgeModelName returns the configured judge model, or the fallback
-// when no config is found. A refused working-directory key reference is
-// returned as an error rather than silently falling back (#776).
+// when no config is found or it names no judge. Any other load failure is
+// returned, never replaced by the fallback, as golem does: a config that
+// cannot be loaded (a refused working-directory key reference, #776; bytes
+// that are not UTF-8, #899; a GO_LLM_CONFIG naming a missing file) must not
+// silently change which model judges.
 func defaultJudgeModelName() (string, error) {
 	cfg, err := config.Default()
-	if err == nil {
+	switch {
+	case err == nil:
 		if m := cfg.RoleConfig("judge"); m != nil && strings.TrimSpace(m.Name) != "" {
 			return strings.TrimSpace(m.Name), nil
 		}
-	} else if d, ok := config.DiagnosticOf(err); ok && d.Code == config.CodeKeyReferenceRefused {
+		return fallbackJudgeModel, nil
+	case errors.Is(err, config.ErrConfigNotFound):
+		return fallbackJudgeModel, nil
+	}
+	if d, ok := config.DiagnosticOf(err); ok && d.Code == config.CodeKeyReferenceRefused {
 		return "", fmt.Errorf("%w; set GO_LLM_CONFIG or pass -judge-model", err)
 	}
-	return fallbackJudgeModel, nil
+	return "", fmt.Errorf("%w; fix models.json or pass -judge-model", err)
 }
 
 func calibrationExitCode(verdict string) int {
@@ -1623,4 +1782,33 @@ func strayFlags(provided map[string]bool, names ...string) []string {
 		}
 	}
 	return stray
+}
+
+// prepareRecallCapture loads the recall registration at path, binds it to the
+// traces, their optional input paths and the targets, installs the bound
+// decoding on runner, and returns the registration digest, the registered
+// endpoint (runCalibrateCapture's RecallEndpoint), and the per-target
+// temperatures the capture manifest records. main and the recall e2e both
+// call it, so the e2e exercises the glue a real capture runs.
+func prepareRecallCapture(runner *Runner, path string, traces []Trace, targets []ModelTarget, tracePaths ...string) (digest, endpoint string, temps map[string]float64, err error) {
+	reg, digest, err := loadRecallRegistration(path)
+	if err != nil {
+		return "", "", nil, err
+	}
+	decoding, err := reg.bindCapture(traces, targets, tracePaths...)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return digest, reg.Endpoint, applyCaptureDecoding(runner, decoding), nil
+}
+
+// applyCaptureDecoding installs a bound registration's decoding on runner and
+// returns each target's registered temperature.
+func applyCaptureDecoding(runner *Runner, decoding map[string]injectionDecoding) map[string]float64 {
+	runner.InjectionDecoding = decoding
+	temps := make(map[string]float64, len(decoding))
+	for sel, d := range decoding {
+		temps[sel] = *d.Options.Temperature // registration requires an explicit temperature
+	}
+	return temps
 }

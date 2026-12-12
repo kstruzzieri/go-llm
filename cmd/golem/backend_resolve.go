@@ -22,26 +22,55 @@ import (
 // fragment is rejected: the client builds requests by string concatenation
 // (base + "/v1/..."), so "http://h:8080?x=1" would swallow the API path into
 // the query string and every call would silently hit "/". URLs in error
-// messages are userinfo-redacted (never leak credentials into logs).
+// messages are in display form (displayBaseURL: no userinfo, query or
+// fragment), and only a human reads them.
 func validateBaseURLOverride(raw, source string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
-		return "", fmt.Errorf("golem: %s: value is empty; pass the openai-compat server root, e.g. http://127.0.0.1:8081", source)
+		return "", golemText(fmt.Sprintf("golem: %s: value is empty; pass the openai-compat server root, e.g. http://127.0.0.1:8081", source))
 	}
 	u, err := url.ParseRequestURI(v)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("golem: %s: URL %q must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, redactBaseURL(v))
+		return "", baseURLRefusal("golem: %s: URL %s must include scheme and host (server root, e.g. http://127.0.0.1:8081)", source, v)
 	}
 	// ParseRequestURI keeps "#" as a literal path byte (request-URIs carry no
 	// fragment), but the client's own url.Parse of the final concatenated URL
 	// WOULD treat it as a fragment delimiter — so check the raw value too.
 	if u.RawQuery != "" || u.ForceQuery || strings.Contains(v, "#") {
-		return "", fmt.Errorf("golem: %s: URL %q must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, redactBaseURL(v))
+		return "", baseURLRefusal("golem: %s: URL %s (query and fragment not shown) must not carry a query or fragment (server root only, e.g. http://127.0.0.1:8081)", source, v)
 	}
 	if p := strings.TrimRight(u.Path, "/"); strings.HasSuffix(p, "/v1") {
-		return "", fmt.Errorf("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %q", source, redactBaseURL(v))
+		return "", baseURLRefusal("golem: %s: pass the server root without the /v1 suffix (the client appends API paths): got %s", source, v)
 	}
 	return v, nil
+}
+
+// baseURLRefusal is a rejected -base-url value's refusal: Error() names it
+// whole in display form, as before; the human line names it capped (#917
+// I5), since a path can be any length.
+func baseURLRefusal(format, source, raw string) error {
+	return newIndexRefusal([]string{fmt.Sprintf(strings.TrimPrefix(format, "golem: "), source, cappedBaseURL(raw))}, format, source, quotedBaseURL(raw))
+}
+
+// quotedBaseURL is a rejected -base-url value as shown: its display form in
+// quotes (already escaped by displayBaseURL), or the bare placeholder, which
+// must not read as what was typed.
+func quotedBaseURL(raw string) string {
+	if d := displayBaseURL(raw); d != invalidBaseURL {
+		return `"` + d + `"`
+	}
+	return invalidBaseURL
+}
+
+// cappedBaseURL is quotedBaseURL capped to the field cap: the canonical form
+// is cut after a whole rune before it is escaped, so the cut never falls
+// inside an escape.
+func cappedBaseURL(raw string) string {
+	canonical, ok := canonicalBaseURL(raw)
+	if !ok {
+		return invalidBaseURL
+	}
+	return `"` + capCleaned(canonical, asciiEscaped) + `"`
 }
 
 const (
@@ -78,11 +107,15 @@ type backendProber func(ctx context.Context, candidates []string, wantModel stri
 // cannot drift apart (spec: one small value used by both). A zero value means
 // "use the configured URL as-is, nothing to report".
 type backendResolution struct {
-	providerKey string   // openai-compat provider to override; "" => none
-	baseURL     string   // override URL; "" => none
-	source      string   // sourceFlagBaseURL | sourceEnvBaseURL | "discovered" | ""
-	notice      string   // positive startup line ("" => none)
-	warns       []string // non-fatal problems to surface
+	providerKey string // openai-compat provider to override; "" => none
+	baseURL     string // override URL; "" => none
+	source      string // sourceFlagBaseURL | sourceEnvBaseURL | "discovered" | ""
+	notice      string // positive startup line ("" => none)
+	// warns are the non-fatal problems as machine text: the primary
+	// preflight error carries them. issues are the same problems as facts,
+	// for the human view: startup and golem models draw those (#857 C1-C3).
+	warns  []string
+	issues []backendIssue
 }
 
 // diagSource returns the source label preflight diagnostics should attach to
@@ -155,6 +188,7 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 			res.warns = append(res.warns, fmt.Sprintf(
 				"%s ignored: no openai-compat %s provider to apply it to (no applicable %s route, unresolvable, or primary model's provider is not openai-compat)",
 				source, routeUseCase, routeUseCase))
+			res.issues = append(res.issues, backendIssue{kind: backendOverrideIgnored, source: source, useCase: routeUseCase})
 		}
 		return res, nil
 	}
@@ -165,7 +199,7 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 			baseURL:     explicitURL,
 			source:      source,
 			notice: fmt.Sprintf("openai-compat backend: using %s from %s (discovery disabled)",
-				redactBaseURL(explicitURL), source),
+				displayBaseURL(explicitURL), source),
 		}, nil
 	}
 
@@ -183,7 +217,8 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 		// Probe only the configured URL; the user can pass -base-url.
 		configured := strings.TrimRight(pc.BaseURL, "/")
 		skip := backendResolution{warns: []string{fmt.Sprintf(
-			"openai-compat backend discovery skipped: provider %q has an api_key; pass -base-url to use another port", key)}}
+			"openai-compat backend discovery skipped: provider %q has an api_key; pass -base-url to use another port", key)},
+			issues: []backendIssue{{kind: backendScanSkipped, provider: key}}}
 		hc, pctx := &http.Client{Timeout: backendProbeTimeout}, ctx
 		if o.guardCandidate != nil {
 			// The configured URL goes through the same #477 guard a scan
@@ -217,9 +252,15 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 		hit, derr = o.prober(ctx, candidates, model, copts...)
 	}
 	if derr != nil {
-		return backendResolution{warns: []string{
+		res := backendResolution{warns: []string{
 			fmt.Sprintf("openai-compat backend discovery: %q", derr), // quoted: may carry a candidate server's text
-		}}, nil
+		}}
+		// A canceled scan stopped; it did not find that no server serves
+		// the model, so no caller draws a miss with a start-the-server fix.
+		if ctx.Err() == nil {
+			res.issues = []backendIssue{{kind: backendNoServer, provider: key, model: model}}
+		}
+		return res, nil
 	}
 	if hit == strings.TrimRight(pc.BaseURL, "/") {
 		return backendResolution{}, nil // configured URL serves; nothing to do
@@ -228,8 +269,8 @@ func resolveBackend(ctx context.Context, cfg *config.Config, o backendResolveOpt
 		providerKey: key,
 		baseURL:     hit,
 		source:      "discovered",
-		notice: fmt.Sprintf("openai-compat backend: resolved to %s (configured %s did not serve %q)",
-			redactBaseURL(hit), redactBaseURL(pc.BaseURL), model),
+		notice: fmt.Sprintf("openai-compat backend: resolved to %s (configured %s did not serve %s)",
+			displayBaseURL(hit), displayBaseURL(pc.BaseURL), quotedField(model)),
 	}, nil
 }
 

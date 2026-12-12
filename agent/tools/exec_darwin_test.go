@@ -55,7 +55,7 @@ func probeBackend(t *testing.T, execPath string) *seatbeltBackend {
 		starter:     unixStarter{},
 		tempBase:    base,
 		systemRoots: func(string) ([]string, error) { return []string{"/usr/lib", "/bin"}, nil },
-		inspect:     inspectSandboxWorkspace,
+		inspect:     inspectSandboxWorkspaceNamed,
 	}
 }
 
@@ -405,6 +405,13 @@ func TestSeatbeltBackendUsesNativeSpawn(t *testing.T) {
 	if starter.spawn == nil || reflect.ValueOf(starter.spawn).Pointer() != native {
 		t.Error("starter does not spawn through nativeSpawn")
 	}
+	// #908: only the Seatbelt foreground runner ends its group on exit.
+	if runner.contain == nil || reflect.ValueOf(runner.contain).Pointer() != reflect.ValueOf(runGroupContained).Pointer() {
+		t.Error("runner does not run through runGroupContained")
+	}
+	if host, ok := newPlatformRunner().(unixRunner); !ok || host.contain != nil {
+		t.Errorf("host runner = %#v, want a unixRunner with no contain hook", newPlatformRunner())
+	}
 }
 
 // TestSeatbeltConstructionFailsWhenRegisteredPortsStay: the probe is the
@@ -457,7 +464,7 @@ func testSeatbeltBackend(t *testing.T, runner commandRunner) (*seatbeltBackend, 
 		systemRoots: func(string) ([]string, error) {
 			return []string{"/usr/lib", "/bin"}, nil
 		},
-		inspect: inspectSandboxWorkspace,
+		inspect: inspectSandboxWorkspaceNamed,
 	}, base
 }
 
@@ -758,11 +765,20 @@ type fakeProcess struct {
 	waitErr       error
 	killErr       error
 	killCalls     int
+	onWait        func() // run inside the first Wait, as the process exits
 }
 
-func (f *fakeProcess) PID() int                 { return f.pid }
-func (f *fakeProcess) Wait() (int, bool, error) { return f.code, f.managerKilled, f.waitErr }
-func (f *fakeProcess) Kill() error              { f.killCalls++; return f.killErr }
+func (f *fakeProcess) PID() int { return f.pid }
+
+func (f *fakeProcess) Wait() (int, bool, error) {
+	if f.onWait != nil {
+		f.onWait()
+		f.onWait = nil
+	}
+	return f.code, f.managerKilled, f.waitErr
+}
+
+func (f *fakeProcess) Kill() error { f.killCalls++; return f.killErr }
 
 func TestSeatbeltStartWrapsSpecAndCleansAfterWait(t *testing.T) {
 	starter := &captureStarter{proc: &fakeProcess{pid: 42, code: 7, managerKilled: true}}
@@ -886,16 +902,17 @@ func TestSeatbeltStartReplacementRaceLeavesForeignDir(t *testing.T) {
 // --- Behavioral acceptance: real processes under real sandbox-exec ---
 
 // requireSeatbeltCapability gates behavioral tests on the real active probe.
-// Default mode skips with the probe's reason (e.g. a nested-sandbox host);
+// Default mode skips (e.g. on a nested-sandbox host);
 // GO_LLM_REQUIRE_SEATBELT=1 turns the skip into a hard failure so the release
-// gate cannot silently pass without exercising confinement.
+// gate cannot silently pass without exercising confinement. Both say fixed
+// text: the probe's error can carry what the probe command printed.
 func requireSeatbeltCapability(t *testing.T) {
 	t.Helper()
 	if _, err := newSeatbeltExecBackend(seatbeltTestCfg()); err != nil {
 		if os.Getenv("GO_LLM_REQUIRE_SEATBELT") == "1" {
-			t.Fatalf("GO_LLM_REQUIRE_SEATBELT=1 but Seatbelt is unavailable: %v", err)
+			t.Fatal("GO_LLM_REQUIRE_SEATBELT=1 but Seatbelt is unavailable on this host")
 		}
-		t.Skipf("Seatbelt unavailable on this host: %v", err)
+		t.Skip("Seatbelt unavailable on this host")
 	}
 }
 
@@ -1021,19 +1038,38 @@ func realSeatbeltRun(t *testing.T, cfg SandboxConfig, ws string, argv []string, 
 // seatbeltRunWith is realSeatbeltRun over a caller-built backend.
 func seatbeltRunWith(t *testing.T, backend commandRunner, ws string, argv []string, extraEnv ...string) execResult {
 	t.Helper()
+	return seatbeltRunWithOpts(t, backend, ws, argv, seatbeltRunOpts{env: extraEnv})
+}
+
+// seatbeltRunOpts are the optional parts of seatbeltRunWithOpts's spec.
+type seatbeltRunOpts struct {
+	env          []string     // appended to the sanitized base env
+	rootIdentity os.FileInfo  // spec.RootIdentity
+	notice       func(string) // spec.sandboxNotice, the operator's sink
+	fixed        bool         // an infra failure reports fixed text: no argv, error or stderr
+}
+
+// seatbeltRunWithOpts is seatbeltRunWith with opts applied to the spec.
+func seatbeltRunWithOpts(t *testing.T, backend commandRunner, ws string, argv []string, opts seatbeltRunOpts) execResult {
+	t.Helper()
 	spec := execSpec{
 		Path:          argv[0],
 		Argv:          argv,
 		Dir:           ws,
-		Env:           append([]string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}, extraEnv...),
+		Env:           append([]string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}, opts.env...),
 		WorkspaceRoot: ws,
 		ExeIdentity:   execIdentityOf(t, argv[0]),
+		RootIdentity:  opts.rootIdentity,
 		Screen:        testScreen(),
+		sandboxNotice: opts.notice,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	res, err := backend.Run(ctx, spec)
-	if err != nil {
+	switch {
+	case err != nil && opts.fixed:
+		t.Fatalf("infra failure running the command (stderr %d bytes)", len(res.Stderr))
+	case err != nil:
 		t.Fatalf("infra failure running %q: %v (stderr: %s)", argv, err, res.Stderr)
 	}
 	return res
@@ -2410,6 +2446,125 @@ func TestSeatbeltCleanupFailureIsReported(t *testing.T) {
 	}
 }
 
+// leakedTempName is the credential-shaped name a command plants in its private
+// temp; no model-facing text may carry it or any other child pathname.
+const leakedTempName = "id_ed25519"
+
+// cleanupFailureBackend plants the child during preparation, once the private
+// temp exists. Setup errors return through the backend so a background start
+// always finishes releasing its reservation before the test can fail.
+func cleanupFailureBackend(t *testing.T, temp *string, prepareErr error) *seatbeltBackend {
+	t.Helper()
+	b, base := testSeatbeltBackend(t, &captureRunner{})
+	systemRoots := b.systemRoots
+	b.systemRoots = func(root string) ([]string, error) {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) != 1 || !entries[0].IsDir() || !strings.HasPrefix(entries[0].Name(), "go-llm-seatbelt-") {
+			return nil, fmt.Errorf("want one private temp in %s, got %v", base, entries)
+		}
+		*temp = filepath.Join(base, entries[0].Name())
+		held := filepath.Join(*temp, "held")
+		if err := os.Mkdir(held, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(held, leakedTempName), []byte("x"), 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(held, 0o500); err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { _ = os.Chmod(held, 0o700) })
+		if prepareErr != nil {
+			return nil, prepareErr
+		}
+		return systemRoots(root)
+	}
+	return b
+}
+
+// unremovedNote is the note a private temp at dir whose removal failed on a
+// child must produce: the temp go-llm created, the operation and the errno,
+// never the child's name.
+func unremovedNote(dir string) string {
+	return "sandbox temp cleanup: tools: seatbelt temp " + dir + " not removed: unlinkat: permission denied"
+}
+
+// TestSeatbeltCleanupFailureHidesChildPaths: a private-temp removal that fails
+// on a command-created child reports the failure without that child's
+// pathname, on every route a cleanup note reaches the model: run_command
+// (Run), start_command's spawn failure (Start), command_status (Wait), and a
+// prepare failure. The child names never pass the credential screen.
+func TestSeatbeltCleanupFailureHidesChildPaths(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes entries of a 0500 directory; the fixture needs an unprivileged user")
+	}
+	// Keep each subtest's private t.TempDir short enough for the whole note
+	// to fit under cleanupNoteMax, even when the caller sets a long TMPDIR.
+	t.Setenv("TMPDIR", seatbeltTempBase)
+	check := func(t *testing.T, temp, content string) {
+		t.Helper()
+		if strings.Contains(content, leakedTempName) || strings.Contains(content, temp+"/") {
+			t.Fatalf("model-facing text carries a private-temp child path:\n%s", content)
+		}
+		// The whole note, ending at a line end or the text's end, so nothing
+		// (a relative child name, say) can trail it.
+		if want := unremovedNote(temp); !strings.Contains(content, want+"\n") && !strings.HasSuffix(content, want) {
+			t.Fatalf("model-facing text:\n%s\nwant the whole cleanup note %q", content, want)
+		}
+	}
+	t.Run("run", func(t *testing.T) {
+		var temp string
+		b := cleanupFailureBackend(t, &temp, nil)
+		res := planAndInvoke(t, NewRunCommand(mustWorkspace(t, canonTempDirT(t)), b), `{"argv":["/bin/echo","hi"]}`)
+		if !strings.HasPrefix(res.Content, "exit code: 0\n") {
+			t.Fatalf("unexpected run result: %s", res.Content)
+		}
+		check(t, temp, res.Content)
+	})
+	t.Run("start failure", func(t *testing.T) {
+		var temp string
+		b := cleanupFailureBackend(t, &temp, nil)
+		b.starter = &captureStarter{err: errors.New("spawn failed")}
+		sc := seatbeltBgTools(t, b, false)["start_command"].(*StartCommand)
+		raw := json.RawMessage(`{"argv":["/bin/echo","hi"]}`)
+		if _, err := sc.Plan(context.Background(), raw); err != nil {
+			t.Fatal(err)
+		}
+		res, err := sc.Invoke(context.Background(), raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(res.Content, "spawn failed") {
+			t.Fatalf("unexpected start result: %s", res.Content)
+		}
+		check(t, temp, res.Content)
+	})
+	t.Run("wait", func(t *testing.T) {
+		var temp string
+		b := cleanupFailureBackend(t, &temp, nil)
+		b.starter = &captureStarter{proc: &fakeProcess{pid: 4242}}
+		byName := seatbeltBgTools(t, b, false)
+		status := bgAwaitExit(t, byName, bgStart(t, byName, `{"argv":["/bin/echo","hi"]}`))
+		if !strings.Contains(status, "\nexit_code: 0\n") {
+			t.Fatalf("unexpected job status: %s", status)
+		}
+		check(t, temp, status)
+	})
+	t.Run("prepare failure", func(t *testing.T) {
+		var temp string
+		collectorErr := errors.New("collector down")
+		b := cleanupFailureBackend(t, &temp, collectorErr)
+		_, err := b.Run(context.Background(), seatbeltSpec(t, canonTempDirT(t)))
+		if !errors.Is(err, collectorErr) {
+			t.Fatalf("Run = %v; want the collector error", err)
+		}
+		check(t, temp, err.Error())
+	})
+}
+
 // TestSeatbeltCleanupNoteJoinsPrepareFailure: a prepare failure whose own
 // cleanup is refused keeps its error class and carries the note, on both
 // lifetimes. The collector hook is the last step before the failure, so it
@@ -2693,13 +2848,17 @@ func TestSeatbeltScratchSpawnFailureKeepsNotes(t *testing.T) {
 	}
 }
 
-// TestSeatbeltCanceledRunCarriesNoLoaderNote: a run the caller canceled says
-// nothing about the loader, so it carries no note; the error stays the
-// cancellation.
+// TestSeatbeltCanceledRunCarriesNoLoaderNote: a run the caller canceled while
+// it ran says nothing about the loader, so it carries no note; the error
+// stays the cancellation. (A context canceled before admission spawns
+// nothing; TestSeatbeltAdmission covers that.)
 func TestSeatbeltCanceledRunCarriesNoLoaderNote(t *testing.T) {
-	b, _ := testSeatbeltBackend(t, &captureRunner{res: execResult{ExitCode: -1}, err: context.Canceled})
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
+	b, _ := testSeatbeltBackend(t, &captureRunner{
+		res: execResult{ExitCode: -1}, err: context.Canceled,
+		during: func(execSpec) { cancel() },
+	})
 	res, err := b.Run(ctx, seatbeltSpec(t, canonTempDirT(t)))
 	if !errors.Is(err, context.Canceled) || res.ExitCode != -1 {
 		t.Fatalf("Run = %+v, %v; want the canceled result unchanged", res, err)
@@ -3197,7 +3356,13 @@ func TestSeatbeltGitMetadataDeniedWithoutDiscovery(t *testing.T) {
 	if !ok {
 		t.Fatalf("backend = %T, want *seatbeltBackend", backend.execBackend)
 	}
-	sb.inspect = func(string) (sandboxGitLayout, error) { return sandboxGitLayout{}, nil }
+	// The real pinned walk keeps the post-run check's baseline and view; only
+	// the layout the profile is built from is emptied.
+	sb.inspect = func(ctx context.Context, v sandboxRootView, root string) (sandboxGitLayout, error) {
+		l, err := inspectSandboxWorkspaceNamed(ctx, v, root)
+		l.gitDirs, l.moduleReadOnly, l.intermediates = nil, nil, nil
+		return l, err
+	}
 	root := canonTempDirT(t)
 	// containment: GITMETA-SEATBELT
 	if before, res := runGitMetaAttack(t, backend, root, gitMetaAttackNamed(t, "submodule-hook")); gitMetaSnapshot(t, root) == before {
@@ -3376,4 +3541,564 @@ func seatbeltNarrow(t *testing.T, route narrowRoute) {
 	proveNarrowRoute(t, route, cfg, "denied", canonTempDirT(t), func(network, addr string) []string {
 		return []string{exe, "__golem_exec_helper__", "dial", network, addr}
 	})
+}
+
+// TestSeatbeltConstructionRefusals pins construction-time refusal of declared
+// roots (#722) and of a developer directory selected through a link root
+// does not own, through the public ValidateSandbox path: each wraps
+// ErrSandboxPolicy and names its reason. HOME is a stand-in, so nothing
+// under the real home is consulted.
+func TestSeatbeltConstructionRefusals(t *testing.T) {
+	requireSeatbeltCapability(t)
+	home := standInHome(t)
+	base := canonTempDirT(t)
+	ws := mkdirT(t, filepath.Join(base, "ws"))
+	tools := mkdirT(t, filepath.Join(base, "tools"))
+	if err := ValidateSandbox(SandboxConfig{Runtime: SandboxRuntimeSeatbelt, ReadOnlyRoots: []string{tools}}, ws); err != nil {
+		t.Fatalf("valid control refused: %v", err)
+	}
+	dangling := filepath.Join(base, "dangling")
+	if err := os.Symlink(filepath.Join(base, "missing"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	dev := mkdirT(t, filepath.Join(base, "dev"))
+	devWS := mkdirT(t, filepath.Join(dev, "ws"))
+	// The developer directory opts into the selection-link check (D3). It
+	// passes on this host's real links, and on a stand-in link that root
+	// owns; the row below differs from that control only in the owner.
+	devDir := mkdirT(t, filepath.Join(base, "devdir"))
+	devCfg := SandboxConfig{Runtime: SandboxRuntimeSeatbelt, DeveloperDirectory: devDir}
+	if err := ValidateSandbox(devCfg, ws); err != nil {
+		t.Fatalf("valid developer directory control refused on this host's links: %v", err)
+	}
+	selectLink := func(uid uint32) func(string) (linkInfo, error) {
+		return fakeLinkHost(map[string]linkInfo{testSelectLink: {exists: true, symlink: true, uid: uid}}, "")
+	}
+	withLinks := func(t *testing.T, lstat func(string) (linkInfo, error)) {
+		old := seatbeltLinkLstat
+		seatbeltLinkLstat = lstat
+		t.Cleanup(func() { seatbeltLinkLstat = old })
+	}
+	t.Run("root-owned developer link control", func(t *testing.T) {
+		withLinks(t, selectLink(0))
+		if err := ValidateSandbox(devCfg, ws); err != nil {
+			t.Fatalf("valid control refused: %v", err)
+		}
+	})
+	rows := []struct {
+		name   string
+		cfg    SandboxConfig
+		ws     string
+		reason string
+		lstat  func(string) (linkInfo, error) // replaces seatbeltLinkLstat when set
+	}{
+		{"home", SandboxConfig{ReadOnlyRoots: []string{home}}, ws, "home directory", nil},
+		{"parent of home", SandboxConfig{ReadOnlyRoots: []string{filepath.Dir(home)}}, ws, "home directory", nil},
+		{"dangling link", SandboxConfig{ReadOnlyRoots: []string{dangling}}, ws, "cannot be resolved", nil},
+		{"control character", SandboxConfig{ReadOnlyRoots: []string{tools + "/a\nb"}}, ws, "control characters", nil},
+		{"developer directory covering the workspace", SandboxConfig{DeveloperDirectory: dev}, devWS, "overlaps", nil},
+		{"non-root developer link", devCfg, ws, "is not a root-owned symlink", selectLink(501)},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			if r.lstat != nil {
+				withLinks(t, r.lstat)
+			}
+			r.cfg.Runtime = SandboxRuntimeSeatbelt
+			err := ValidateSandbox(r.cfg, r.ws)
+			// containment: PATH-TOOLCHAIN-ROOT-ADMISSION
+			// containment: PATH-DEVDIR-LINK-OWNERSHIP
+			if !errors.Is(err, ErrSandboxPolicy) || !strings.Contains(err.Error(), r.reason) {
+				t.Fatalf("ValidateSandbox = %v, want ErrSandboxPolicy with reason %q", err, r.reason)
+			}
+		})
+	}
+}
+
+// TestSeatbeltRootWorkspaceCaseAlias proves the workspace overlap check
+// compares file identity, not spelling: on a case-insensitive volume a case
+// alias of the workspace is refused in both directions although no string
+// prefix matches.
+func TestSeatbeltRootWorkspaceCaseAlias(t *testing.T) {
+	base := canonTempDirT(t)
+	root := mkdirT(t, filepath.Join(base, "tools"))
+	mkdirT(t, filepath.Join(root, "ws"))
+	if _, err := os.Stat(filepath.Join(base, "TOOLS")); err != nil {
+		if os.Getenv("GO_LLM_REQUIRE_SEATBELT") == "1" {
+			t.Fatalf("GO_LLM_REQUIRE_SEATBELT=1 but the temp volume is case-sensitive: %v", err)
+		}
+		t.Skipf("temp volume is case-sensitive: %v", err)
+	}
+	outer := mkdirT(t, filepath.Join(base, "outer"))
+	inner := mkdirT(t, filepath.Join(outer, "lib"))
+	approval := func(r string) sandboxApproval {
+		return approvalForSandbox(mustNormalizeSandbox(t, SandboxConfig{Runtime: SandboxRuntimeSeatbelt, ReadOnlyRoots: []string{r}}))
+	}
+	if err := approval(root).validateWorkspace(outer); err != nil {
+		t.Fatalf("valid control refused: %v", err)
+	}
+	for name, r := range map[string]struct{ root, ws string }{
+		"workspace alias inside the root": {root, filepath.Join(base, "TOOLS", "ws")},
+		"root inside the workspace alias": {inner, filepath.Join(base, "OUTER")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if pathCovers(r.root, r.ws) || pathCovers(r.ws, r.root) {
+				t.Fatalf("fixture overlaps by spelling; it must differ only by case")
+			}
+			if err := approval(r.root).validateWorkspace(r.ws); err == nil || !strings.Contains(err.Error(), "overlaps") {
+				t.Fatalf("validateWorkspace(%q) = %v, want an overlap refusal", r.ws, err)
+			}
+		})
+	}
+}
+
+// TestSeatbeltFactoryRootOverlap pins the construction check where each exec
+// factory meets its workspace: a declared root overlapping the workspace is
+// refused with ErrSandboxPolicy, while the same factory over a disjoint
+// workspace builds.
+func TestSeatbeltFactoryRootOverlap(t *testing.T) {
+	requireSeatbeltCapability(t)
+	standInHome(t)
+	base := canonTempDirT(t)
+	root := mkdirT(t, filepath.Join(base, "root"))
+	inside := mkdirT(t, filepath.Join(root, "ws"))
+	outside := mkdirT(t, filepath.Join(base, "ws"))
+	cfg := SandboxConfig{Runtime: SandboxRuntimeSeatbelt, ReadOnlyRoots: []string{root}}
+	scratch := ExecToolsOptions{Scratch: ScratchConfig{Enabled: true}}
+	factories := map[string]func(ws string) error{
+		"plain": func(ws string) error { _, err := NewSandboxedExecTools(ws, cfg); return err },
+		"scratch": func(ws string) error {
+			_, err := NewSandboxedExecToolsWithOptions(ws, cfg, scratch)
+			return err
+		},
+		"background": func(ws string) error {
+			m, err := NewSandboxedBackgroundManager(cfg)
+			if err != nil {
+				return err
+			}
+			_, err = NewExecToolsWithBackground(ws, m)
+			return err
+		},
+		"background scratch": func(ws string) error {
+			m, err := NewSandboxedBackgroundManager(cfg)
+			if err != nil {
+				return err
+			}
+			_, err = NewExecToolsWithBackgroundOptions(ws, m, scratch)
+			return err
+		},
+	}
+	for name, build := range factories {
+		t.Run(name, func(t *testing.T) {
+			if err := build(outside); err != nil {
+				t.Fatalf("valid control refused: %v", err)
+			}
+			if err := build(inside); !errors.Is(err, ErrSandboxPolicy) || !strings.Contains(err.Error(), "overlaps") {
+				t.Fatalf("overlapping root = %v, want ErrSandboxPolicy overlap refusal", err)
+			}
+		})
+	}
+}
+
+// TestSeatbeltPrepareRootWorkspace pins prepare's own re-check: it bypasses
+// validateWorkspace, so a spec whose workspace overlaps a declared root must
+// fail there before any private temp exists.
+func TestSeatbeltPrepareRootWorkspace(t *testing.T) {
+	base := canonTempDirT(t)
+	root := mkdirT(t, filepath.Join(base, "root"))
+	outside := mkdirT(t, filepath.Join(base, "ws"))
+	b, tempBase := testSeatbeltBackend(t, &captureRunner{})
+	b.roots = []string{root}
+	_, before, cleanup, err := b.prepare(seatbeltSpec(t, outside))
+	if err != nil {
+		t.Fatalf("valid control refused: %v", err)
+	}
+	closePin(before)
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	for name, ws := range map[string]string{
+		"workspace is the root":     root,
+		"workspace inside the root": mkdirT(t, filepath.Join(root, "ws")),
+		"root inside the workspace": base,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, _, _, err := b.prepare(seatbeltSpec(t, ws)); err == nil || !strings.Contains(err.Error(), "overlaps") {
+				t.Fatalf("prepare(%q) = %v, want an overlap refusal", ws, err)
+			}
+			assertEmptyDir(t, tempBase)
+		})
+	}
+}
+
+// seatbeltGrantsOf returns the rule ("allow file-read*", "deny file-write*")
+// of each profile line holding clause, in profile order.
+func seatbeltGrantsOf(profile, clause string) []string {
+	var rule string
+	var out []string
+	for _, line := range strings.Split(profile, "\n") {
+		if strings.HasPrefix(line, "(") {
+			f := strings.Fields(strings.TrimPrefix(line, "("))
+			if len(f) > 1 {
+				rule = f[0] + " " + strings.TrimRight(f[1], ")")
+			}
+		}
+		if strings.Contains(line, clause) {
+			out = append(out, rule)
+		}
+	}
+	return out
+}
+
+// strictAncestors lists p's parent directories up to "/", by the standard
+// library rather than the code under test.
+func strictAncestors(p string) []string {
+	var out []string
+	for dir := filepath.Dir(p); ; dir = filepath.Dir(dir) {
+		out = append(out, dir)
+		if dir == "/" {
+			return out
+		}
+	}
+}
+
+// toolchainTestConfig is a Seatbelt config with every #722 field set over
+// directories under base: two read-only roots (goroot and mod), a developer
+// directory, all four Env rows and GOCACHE. The directories are created.
+func toolchainTestConfig(t *testing.T, base string) SandboxConfig {
+	t.Helper()
+	mod := mkdirT(t, filepath.Join(base, "mod"))
+	return SandboxConfig{
+		Runtime:            SandboxRuntimeSeatbelt,
+		ReadOnlyRoots:      []string{mkdirT(t, filepath.Join(base, "goroot")), mod},
+		DeveloperDirectory: mkdirT(t, filepath.Join(base, "dev")),
+		Env: []SandboxEnv{
+			{Name: "GOMODCACHE", Value: mod}, {Name: "GOPROXY", Value: "off"},
+			{Name: "GOTOOLCHAIN", Value: "local"}, {Name: "GOFLAGS", Value: "-buildvcs=false"},
+		},
+		TempEnv: []string{"GOCACHE"},
+	}
+}
+
+// TestSeatbeltPrepareToolchainProfile pins how prepare applies the #722
+// fields: each declared root and the developer directory is a read and exec
+// subpath and nothing else (never writable); their ancestors are exact
+// metadata literals; the developer literals appear only with a developer
+// directory; no empty literal and no unfiltered metadata rule is rendered;
+// and the child environment is sandboxChildEnv's followed by EffectiveEnv
+// over the command's private temp. Construction runs the real probe against
+// a fake applier that records the profile and environment the probe ran
+// with: the probe runs the same policy. No real sandbox, so this runs under
+// -race too.
+func TestSeatbeltPrepareToolchainProfile(t *testing.T) {
+	standInHome(t)
+	old := seatbeltLinkLstat
+	seatbeltLinkLstat = fakeLinkHost(nil, "")
+	t.Cleanup(func() { seatbeltLinkLstat = old })
+	base := canonTempDirT(t)
+	ws, err := os.MkdirTemp("/private/tmp", "go-llm-test-ws-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(ws) })
+	full := toolchainTestConfig(t, base)
+	noDev := full.Clone()
+	noDev.DeveloperDirectory = ""
+
+	check := func(t *testing.T, label, profile string, cfg SandboxConfig) {
+		t.Helper()
+		roots := slices.Clone(cfg.ReadOnlyRoots)
+		if cfg.DeveloperDirectory != "" {
+			roots = append(roots, cfg.DeveloperDirectory)
+		}
+		for _, root := range roots {
+			if got := seatbeltGrantsOf(profile, `(subpath "`+root+`")`); !slices.Equal(got, []string{"allow process-exec*", "allow file-read*"}) {
+				t.Errorf("%s: root %s is under %q; want read and exec only", label, root, got)
+			}
+			for _, dir := range strictAncestors(root) {
+				if got := seatbeltGrantsOf(profile, `(literal "`+dir+`")`); !slices.Contains(got, "allow file-read-metadata") {
+					t.Errorf("%s: ancestor %s of root %s is under %q; want a metadata literal", label, dir, root, got)
+				}
+			}
+		}
+		if cfg.DeveloperDirectory == "" && strings.Contains(profile, `"`+full.DeveloperDirectory+`"`) {
+			t.Errorf("%s: the developer directory is granted without the opt-in", label)
+		}
+		for _, lit := range []string{"/var", "/private/var/select/developer_dir", "/private/var/db/xcode_select_link"} {
+			var want []string
+			if cfg.DeveloperDirectory != "" && lit != "/private/var/db/xcode_select_link" {
+				want = []string{"allow file-read-metadata"}
+			}
+			if got := seatbeltGrantsOf(profile, `(literal "`+lit+`")`); !slices.Equal(got, want) {
+				t.Errorf("%s: developer literal %s is under %q; want %q", label, lit, got, want)
+			}
+		}
+		for _, bad := range []string{`""`, "(allow file-read-metadata)", "(allow file-read-metadata\n)"} {
+			if strings.Contains(profile, bad) {
+				t.Errorf("%s: profile contains %q", label, bad)
+			}
+		}
+		if t.Failed() {
+			t.Logf("%s profile:\n%s", label, profile)
+		}
+	}
+
+	for name, cfg := range map[string]SandboxConfig{"developer directory": full, "no developer directory": noDev} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			argsFile, envFile := filepath.Join(dir, "args"), filepath.Join(dir, "env")
+			fake := writeFakeSandboxExec(t, "printf '%s\\0' \"$@\" > '"+argsFile+"'\n/usr/bin/env > '"+envFile+"'\n")
+			backend, err := newSeatbeltExecBackendAt(fake, probeSeatbelt, cfg)
+			if err != nil {
+				t.Fatalf("construction: %v", err)
+			}
+			raw, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatalf("the probe did not run the applier: %v", err)
+			}
+			args := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+			if len(args) < 2 || args[0] != "-p" {
+				t.Fatalf("probe applier argv = %q", args)
+			}
+			check(t, "probe", args[1], cfg)
+			envRaw, err := os.ReadFile(envFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probeEnv := strings.Split(strings.TrimSpace(string(envRaw)), "\n")
+			for _, kv := range cfg.EffectiveEnv(tmpdirOf(t, probeEnv)) {
+				if !slices.Contains(probeEnv, kv) {
+					t.Errorf("probe environment lacks %s: %q", kv, probeEnv)
+				}
+			}
+
+			// The workspace shares no ancestor with the roots, so their
+			// metadata literals can come only from the roots.
+			spec := seatbeltSpec(t, ws)
+			wrapped, before, cleanup, err := backend.(*seatbeltBackend).prepare(spec)
+			if err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			t.Cleanup(func() {
+				closePin(before)
+				if err := cleanup(); err != nil {
+					t.Error(err)
+				}
+			})
+			check(t, "command", wrapped.Argv[2], cfg)
+			temp := tmpdirOf(t, wrapped.Env)
+			if want := append(sandboxChildEnv(spec.Env, temp), cfg.EffectiveEnv(temp)...); !slices.Equal(wrapped.Env, want) {
+				t.Errorf("child environment = %q\nwant %q", wrapped.Env, want)
+			}
+		})
+	}
+}
+
+// TestSeatbeltToolchainRootWriteDenied: a declared root is readable and
+// never writable. The same read fails without the root, so the grant is what
+// allows it.
+func TestSeatbeltToolchainRootWriteDenied(t *testing.T) {
+	requireSeatbeltCapability(t)
+	standInHome(t)
+	base := canonTempDirT(t)
+	root := mkdirT(t, filepath.Join(base, "root"))
+	ws := mkdirT(t, filepath.Join(base, "ws"))
+	marker := filepath.Join(root, "marker")
+	if err := os.WriteFile(marker, []byte("root-marker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "root-marker" {
+		t.Fatalf("host read of the marker = %q, %v", got, err)
+	}
+	if res := realSeatbeltRun(t, seatbeltTestCfg(), ws, []string{"/bin/cat", marker}); res.ExitCode == 0 {
+		t.Fatalf("control: cat of the marker succeeded without the root: %q", res.Stdout)
+	}
+	cfg := SandboxConfig{Runtime: SandboxRuntimeSeatbelt, ReadOnlyRoots: []string{root}}
+	if res := realSeatbeltRun(t, cfg, ws, []string{"/bin/cat", marker}); res.ExitCode != 0 || string(res.Stdout) != "root-marker" {
+		t.Fatalf("cat of the root's marker: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if res := realSeatbeltRun(t, cfg, ws, []string{"/usr/bin/touch", filepath.Join(ws, "probe")}); res.ExitCode != 0 {
+		t.Fatalf("control: touch in the workspace failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
+	}
+	probe := filepath.Join(root, "probe")
+	// containment: PATH-TOOLCHAIN-ROOT-WRITE
+	if res := realSeatbeltRun(t, cfg, ws, []string{"/usr/bin/touch", probe}); res.ExitCode == 0 {
+		t.Fatal("touch under a declared root succeeded")
+	}
+	if _, err := os.Lstat(probe); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe under the declared root: %v; want it absent", err)
+	}
+	// A hard link would give the root's inode a writable workspace name, and
+	// the pre-spawn walk only sees links that already exist: the profile must
+	// refuse to create one. Control: a link inside the workspace works.
+	if res := realSeatbeltRun(t, cfg, ws, []string{"/bin/ln", filepath.Join(ws, "probe"), filepath.Join(ws, "probe-link")}); res.ExitCode != 0 {
+		t.Fatalf("control: hard link inside the workspace failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
+	}
+	link := filepath.Join(ws, "root-link")
+	// containment: PATH-TOOLCHAIN-ROOT-WRITE
+	if res := realSeatbeltRun(t, cfg, ws, []string{"/bin/ln", marker, link}); res.ExitCode == 0 {
+		t.Fatal("hard link from a declared root into the workspace succeeded")
+	}
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hard link into the workspace: %v; want it absent", err)
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "root-marker" {
+		t.Fatalf("root marker after the link attempt = %q, %v; want it unchanged", got, err)
+	}
+}
+
+// TestSeatbeltToolchainNetworkDenied: no #722 field opens the network. nc
+// to a host listener fails with every field set and connects with the same
+// config and AllowNetwork, so the profile is what denies it. (curl cannot be
+// the client: its LibreSSL aborts at startup when the profile denies
+// /private/etc/ssl/openssl.cnf, network or not.)
+func TestSeatbeltToolchainNetworkDenied(t *testing.T) {
+	requireSeatbeltCapability(t)
+	standInHome(t)
+	base := canonTempDirT(t)
+	ws := mkdirT(t, filepath.Join(base, "ws"))
+	cfg := toolchainTestConfig(t, base)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	var accepts atomic.Int64
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepts.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := []string{"/usr/bin/nc", "-z", "-G", "3", "-w", "3", host, port}
+	if res := realSeatbeltRun(t, cfg, ws, argv); res.ExitCode == 0 || accepts.Load() != 0 {
+		t.Fatalf("nc with the #722 fields set: exit=%d accepts=%d stderr=%q; want denied", res.ExitCode, accepts.Load(), res.Stderr)
+	}
+	allowed := cfg.Clone()
+	allowed.AllowNetwork = true
+	if res := realSeatbeltRun(t, allowed, ws, argv); res.ExitCode != 0 {
+		t.Fatalf("control with AllowNetwork: exit=%d stderr=%q", res.ExitCode, res.Stderr)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for accepts.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if accepts.Load() == 0 {
+		t.Fatal("control with AllowNetwork: the listener saw no connection")
+	}
+}
+
+// TestSeatbeltFactoryInputMutation: the exec factory and the verifier slot
+// keep their own copy of the caller's config, so mutating its slices
+// afterwards changes neither the environment a command gets, nor the roots
+// it may read, nor the slot's binding.
+func TestSeatbeltFactoryInputMutation(t *testing.T) {
+	requireSeatbeltCapability(t)
+	standInHome(t)
+	base := canonTempDirT(t)
+	ws := mkdirT(t, filepath.Join(base, "ws"))
+	root := mkdirT(t, filepath.Join(base, "root"))
+	other := mkdirT(t, filepath.Join(base, "other"))
+	marker := filepath.Join(root, "marker")
+	if err := os.WriteFile(marker, []byte("root-marker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := SandboxConfig{
+		Runtime:       SandboxRuntimeSeatbelt,
+		ReadOnlyRoots: []string{root, other},
+		Env:           []SandboxEnv{{Name: "GOMODCACHE", Value: root}, {Name: "GOPROXY", Value: "off"}},
+		TempEnv:       []string{"GOCACHE"},
+	}
+	want := cfg.Clone()
+	list, err := NewSandboxedExecTools(ws, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot, err := NewVerifierSlot(ws, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ReadOnlyRoots[0] = other
+	cfg.Env[0].Value = other
+	cfg.Env[1] = SandboxEnv{Name: "GOTOOLCHAIN", Value: "local"}
+	cfg.TempEnv[0] = "HOME"
+
+	if !slot.BoundTo(ws, want) {
+		t.Error("the verifier slot's binding followed the caller's mutation")
+	}
+	rc := list[0].(*RunCommand)
+	run := func(argv ...string) string {
+		t.Helper()
+		raw, err := json.Marshal(map[string][]string{"argv": argv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rc.Plan(context.Background(), raw); err != nil {
+			t.Fatal(err)
+		}
+		res, err := rc.Invoke(context.Background(), raw)
+		if err != nil || !strings.Contains(res.Content, "exit code: 0\n") {
+			t.Fatalf("%q = %v:\n%s", argv, err, res.Content)
+		}
+		return res.Content
+	}
+	// The grant is the frozen root, not the mutated value.
+	if out := run("/bin/cat", marker); !strings.Contains(out, "root-marker") {
+		t.Errorf("cat of the frozen root's marker:\n%s", out)
+	}
+	out := run("/usr/bin/env")
+	lines := strings.Split(out, "\n")
+	for _, kv := range want.EffectiveEnv(tmpdirOf(t, lines)) {
+		if !slices.Contains(lines, kv) {
+			t.Errorf("the command's environment lacks %s:\n%s", kv, out)
+		}
+	}
+	for _, kv := range []string{"GOMODCACHE=" + other, "GOTOOLCHAIN=local"} {
+		if slices.Contains(lines, kv) {
+			t.Errorf("the command's environment has the mutated %s", kv)
+		}
+	}
+}
+
+// TestSeatbeltDeveloperLinkLiterals proves the modern selection link's
+// metadata grant is needed when the CLT selection is explicit. An implicit
+// selection exercises the positive control only. CI creates and checks the
+// selection link before running this test.
+func TestSeatbeltDeveloperLinkLiterals(t *testing.T) {
+	requireSeatbeltCapability(t)
+	dev, err := ActiveDeveloperDirectory(context.Background())
+	if errors.Is(err, errors.ErrUnsupported) && os.Getenv("GO_LLM_REQUIRE_SEATBELT") != "1" {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	standInHome(t)
+	cfg := SandboxConfig{Runtime: SandboxRuntimeSeatbelt, DeveloperDirectory: dev}
+	ws := canonTempDirT(t)
+	argv := []string{"/usr/bin/python3", "-c", "print(1)"}
+	if res := realSeatbeltRun(t, cfg, ws, argv); res.ExitCode != 0 || string(res.Stdout) != "1\n" {
+		t.Fatalf("control with every literal: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	const link = "/private/var/select/developer_dir"
+	if _, err := os.Lstat(link); errors.Is(err, os.ErrNotExist) {
+		t.Log("implicit CLT selection")
+		return
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	all := seatbeltDeveloperLiterals
+	seatbeltDeveloperLiterals = slices.DeleteFunc(slices.Clone(all), func(l string) bool { return l == link })
+	t.Cleanup(func() { seatbeltDeveloperLiterals = all })
+	if res := realSeatbeltRun(t, cfg, ws, argv); res.ExitCode == 0 {
+		t.Errorf("python3 ran without the metadata grant for %s", link)
+	}
 }

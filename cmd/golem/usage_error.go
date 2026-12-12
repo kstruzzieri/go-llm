@@ -14,14 +14,25 @@ import (
 // The boundary is deliberately structural rather than message-based: a call
 // site either wraps its error at a pre-run boundary or it does not. No error
 // prose is ever parsed to classify an exit.
-type usageError struct{ err error }
+//
+// human is golem's words for a failure built from a format: literals and
+// cleaned fields, kept apart from the Error() text (#917). A wrapped error has
+// none, so the failure view searches below it.
+type usageError struct {
+	err   error
+	human []string
+}
 
 func (e *usageError) Error() string { return e.err.Error() }
 func (e *usageError) Unwrap() error { return e.err }
 
-// newUsageError builds a pre-run failure from a format string.
-func newUsageError(format string, args ...any) error {
-	return &usageError{err: fmt.Errorf(format, args...)}
+// humanFacts is the usage error's human words, empty for a wrapped error.
+func (e *usageError) humanFacts() []string { return e.human }
+
+// newUsageError builds a pre-run failure from a format string, with human,
+// golem's words for it.
+func newUsageError(human []string, format string, args ...any) error {
+	return &usageError{err: fmt.Errorf(format, args...), human: human}
 }
 
 // wrapUsageError marks an existing error as a pre-run failure, preserving it

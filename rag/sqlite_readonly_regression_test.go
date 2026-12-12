@@ -2,6 +2,7 @@ package rag
 
 import (
 	"database/sql"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -46,7 +47,7 @@ func TestOpenSQLiteStoreReadOnlyRejectsCallerPragmasBeforeSQL(t *testing.T) {
 
 			// Check the source even when the opener reports an error: rejecting
 			// after driver connection setup is too late to prevent side effects.
-			db, err := sql.Open("sqlite", path)
+			db, err := sql.Open("sqlite", fileURI(t, path, ""))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -180,5 +181,27 @@ func seedReadOnlyMarkerStore(t *testing.T, path, marker string) {
 	}
 	if _, err := store.db.Exec("INSERT INTO readonly_marker VALUES (?)", marker); err != nil {
 		t.Fatalf("insert marker in %q: %v", path, err)
+	}
+}
+
+// TestOpenSQLiteStoreReadOnlyRefusesAQueryItCannotRead: URL.Query drops a pair
+// it cannot parse, so a caller _pragma spelled that way slipped past the
+// _pragma refusal; the open fails on the query instead (#886).
+func TestOpenSQLiteStoreReadOnlyRefusesAQueryItCannotRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source.db")
+	seedReadOnlyMarkerStore(t, path, "original")
+	u, err := sqlitedsn.FileURL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No query-parameter limit, so the refusal can only come from the escape.
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
+	store, err := OpenSQLiteStoreReadOnly(u.String() + "?_pragma=%zz")
+	if store != nil {
+		_ = store.Close()
+	}
+	var escape url.EscapeError
+	if !errors.As(err, &escape) {
+		t.Fatalf("OpenSQLiteStoreReadOnly(?_pragma=%%zz) err = %v, want the query's escape error", err)
 	}
 }

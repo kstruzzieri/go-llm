@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -54,31 +55,30 @@ const modelSetUseCase = "agent"
 // Callers derive the CLI plan with chainPlanFor and feed this same value to
 // network planning, so the consumed chain and the admitted one cannot
 // diverge.
-func resolveModelSelection(eff *providerbootstrap.Effective, input string) (providerbootstrap.PlannedRoute, error) {
+func resolveModelSelection(eff *providerbootstrap.Effective, input string) (providerbootstrap.PlannedRoute, selectorKind, error) {
 	if eff == nil {
-		return providerbootstrap.PlannedRoute{}, fmt.Errorf("golem: /model set: no effective configuration")
+		return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf("golem: /model set: no effective configuration")
 	}
 	sel := strings.TrimSpace(input)
 	if sel == "" {
-		return providerbootstrap.PlannedRoute{}, fmt.Errorf("golem: /model set: empty selector")
+		return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf("golem: /model set: empty selector")
 	}
 	cfg := eff.Config()
 
 	if _, isRole := cfg.Models[sel]; isRole {
 		route, err := providerbootstrap.PlanRoleRoute(cfg, sel, modelSetUseCase)
 		if err != nil {
-			return providerbootstrap.PlannedRoute{}, fmt.Errorf("golem: /model set: %w", err)
+			return providerbootstrap.PlannedRoute{}, selectorUnset, fmt.Errorf("golem: /model set: %w", err)
 		}
-		return route, nil
+		return route, selectorRole, nil
 	}
 
 	if prov, model, qualified := strings.Cut(sel, "/"); qualified {
 		if _, configured := cfg.Providers[prov]; configured {
 			if model == "" {
-				return providerbootstrap.PlannedRoute{}, fmt.Errorf(
-					"golem: /model set %q: empty model id after provider %q; use provider/model", sel, prov)
+				return providerbootstrap.PlannedRoute{}, selectorUnset, &modelSetError{selector: sel, provider: prov}
 			}
-			return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{sel}}, nil
+			return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{sel}}, selectorModel, nil
 		}
 	}
 
@@ -90,11 +90,37 @@ func resolveModelSelection(eff *providerbootstrap.Effective, input string) (prov
 	}
 	sort.Strings(keys)
 	if len(keys) != 1 {
-		return providerbootstrap.PlannedRoute{}, fmt.Errorf(
-			"golem: /model set %q: ambiguous with %d providers configured (%s); use provider/model",
-			sel, len(keys), strings.Join(keys, ", "))
+		return providerbootstrap.PlannedRoute{}, selectorUnset, &modelSetError{selector: sel, providers: keys}
 	}
-	return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{keys[0] + "/" + sel}}, nil
+	return providerbootstrap.PlannedRoute{UseCase: modelSetUseCase, Chain: []string{keys[0] + "/" + sel}}, selectorModel, nil
+}
+
+// modelSetError is /model set's refusal of a selector golem cannot route
+// to one model, with the provider/model repair: a configured provider with no
+// model id after it, or a bare id while several providers are configured.
+// Its Error() is the text it replaced; it wraps nothing.
+type modelSetError struct {
+	selector  string
+	provider  string   // the provider named before an empty model id
+	providers []string // the configured providers, sorted, when the bare id is ambiguous; nil otherwise
+}
+
+func (e *modelSetError) Error() string {
+	if e.providers == nil {
+		return fmt.Sprintf("golem: /model set %s: empty model id after provider %s; use provider/model", quotedField(e.selector), quotedField(e.provider))
+	}
+	return fmt.Sprintf("golem: /model set %s: ambiguous with %d providers configured (%s); use provider/model",
+		quotedField(e.selector), len(e.providers), displayField(strings.Join(e.providers, ", ")))
+}
+
+// humanFacts is what is wrong with the selector, then the repair.
+func (e *modelSetError) humanFacts() []string {
+	what := cappedQuotedField(e.selector) + " has no model id after provider " + cappedQuotedField(e.provider)
+	if e.providers != nil {
+		what = cappedQuotedField(e.selector) + " is ambiguous with " + strconv.Itoa(len(e.providers)) +
+			" providers configured (" + cappedField(strings.Join(e.providers, ", ")) + ")"
+	}
+	return []string{what, "use provider/model"}
 }
 
 // modelPreparation is the input to the ONE post-admission preparation
@@ -128,13 +154,14 @@ type modelPreparation struct {
 // caller validates this whole value first and only then publishes, so a
 // failed preparation installs nothing.
 type preparedModel struct {
-	plan        chainPlan              // the plan these outputs were resolved for
-	warnings    []string               // per-entry preflight diagnostics, in chain order
-	thinkOpts   provider.ModelOptions  // ONLY Think/ThinkEffort are meaningful
-	thinkNotice string                 // one-line explanation when thinking was cleared
-	ceiling     inputCeilingResolution // value + source, for the startup/status line
-	budget      agent.Budget           // derived from the ceiling, reserve, and warn percent
-	caller      agent.ModelCaller      // strict chain caller for the orchestrator factory
+	plan         chainPlan              // the plan these outputs were resolved for
+	warnings     []string               // per-entry preflight diagnostics, in chain order
+	outcomes     []chainOutcome         // the same checks, typed, for the human writers
+	thinkOpts    provider.ModelOptions  // ONLY Think/ThinkEffort are meaningful
+	thinkIgnored *thinkIgnored          // set when thinking was cleared
+	ceiling      inputCeilingResolution // value + source, for the startup/status line
+	budget       agent.Budget           // derived from the ceiling, reserve, and warn percent
+	caller       agent.ModelCaller      // strict chain caller for the orchestrator factory
 }
 
 // prepareModel runs the post-admission preparation for one already-admitted
@@ -154,13 +181,21 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 	// caller still owns: a later switch that reused that array would reach
 	// into a live caller. Every output below carries this owned copy.
 	in.plan.chain = slices.Clone(in.plan.chain)
-	warnings, err := preflightToolCapable(ctx, in.models, in.plan.chain, in.plan.useCase, in.resolveEndpoint, in.resolver)
+	warnings, outcomes, err := preflightToolCapable(ctx, in.models, chainRoute{
+		chain: in.plan.chain, roles: in.plan.roles, label: in.plan.useCase, kind: chainAgent,
+	}, in.resolveEndpoint, in.resolver)
 	if err != nil {
-		return preparedModel{plan: in.plan, warnings: warnings}, err
+		return preparedModel{plan: in.plan, warnings: warnings, outcomes: outcomes}, err
 	}
-	thinkOpts, thinkNotice := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
-	ceiling := resolveInputCeiling(ctx, in.models, in.plan.chain, in.plan.useCase,
+	thinkOpts, ignored, err := resolveThinkOptions(ctx, in.models, in.plan.chain, in.think)
+	if err != nil {
+		return preparedModel{}, err
+	}
+	ceiling, err := resolveInputCeiling(ctx, in.models, in.plan.chain, in.plan.useCase,
 		in.inputCeiling, in.outputReserve, in.resolver != nil)
+	if err != nil {
+		return preparedModel{}, err
+	}
 	budget := agent.Budget{InputCeiling: ceiling.ceiling, OutputReserve: in.outputReserve}
 	if in.pressureWarn > 0 {
 		// The agent package owns the band layout (single source of truth for
@@ -168,15 +203,26 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 		budget.Pressure = agent.PressureThresholdsForWarn(float64(in.pressureWarn) / 100)
 	}
 	return preparedModel{
-		plan:        in.plan,
-		warnings:    warnings,
-		thinkOpts:   thinkOpts,
-		thinkNotice: thinkNotice,
-		ceiling:     ceiling,
-		budget:      budget,
-		caller:      newActiveChainCaller(in.router, in.plan),
+		plan:         in.plan,
+		warnings:     warnings,
+		outcomes:     outcomes,
+		thinkOpts:    thinkOpts,
+		thinkIgnored: ignored,
+		ceiling:      ceiling,
+		budget:       budget,
+		caller:       newActiveChainCaller(in.router, in.plan),
 	}, nil
 }
+
+// selectorKind records what kind of name the selector was where the selection
+// was made, so the status line never guesses a kind from the text later.
+type selectorKind uint8
+
+const (
+	selectorUnset selectorKind = iota
+	selectorRole
+	selectorModel
+)
 
 // modelSelection is the CLI's private record of WHICH model this session runs
 // on (#376 M4 step 8). It is initialized at startup from exactly the values
@@ -187,10 +233,23 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 // a live caller.
 type modelSelection struct {
 	requested     string             // the selector text: the configured role at startup, the /model set argument after a switch
+	requestedKind selectorKind       // what requested names, recorded where it was chosen
 	chain         []string           // canonical chain, owned copy; empty under useRecommend
 	useCase       string             // the routing use case the chain is served under
 	useRecommend  bool               // startup recommendation mode; the first successful set clears it for good
 	ceilingSource inputCeilingSource // which rule produced the live input ceiling
+	// The chain entries behind a safe-fallback ceiling, as the ceiling line
+	// names them; "" otherwise.
+	ceilingFallbackFrom string
+	// The safe fallback's cause, as inputCeilingResolution records it, so
+	// /status names its repair (#857).
+	ceilingReason          fallbackReason
+	ceilingSelectors       []string
+	ceilingFailedLookups   []string
+	ceilingExplicitReserve bool
+	// checkOutcomes are this selection's last published tool-capability
+	// check: what /status and the startup notes read (#857).
+	checkOutcomes []chainOutcome
 
 	// Frozen preparation inputs: the exact bundle and flag values startup
 	// passed to BuildNetworkPlan, prepareModel, newDispatchTool, and
@@ -203,6 +262,7 @@ type modelSelection struct {
 	router          *provider.Router
 	resolveEndpoint endpointResolver
 	resolver        toolCallResolver // nil under -no-cap-probe: no active probing
+	readsSaved      bool             // readsSavedAnswers at startup: -probe-all's saved answer reaches a later run
 	planOpts        providerbootstrap.PlanOptions
 	flags           flags
 	orchVerifier    agent.Verifier // the REPL's VerifierSlot (#576), or nil outside the REPL
@@ -227,6 +287,14 @@ func startupSelector(cfg *config.Config, route providerbootstrap.PlannedRoute) s
 	return cfg.Defaults[route.SuppliedByUseCase]
 }
 
+// startupSelectorKind is selectorRole exactly when startupSelector names one.
+func startupSelectorKind(cfg *config.Config, route providerbootstrap.PlannedRoute) selectorKind {
+	if startupSelector(cfg, route) != "" {
+		return selectorRole
+	}
+	return selectorUnset
+}
+
 // chainLine renders the /model "chain:" line. Recommendation mode names the
 // strategy rather than a head selector: calling a chain head the serving
 // model is exactly the confusion M6 forbids.
@@ -236,6 +304,10 @@ func (s modelSelection) chainLine() string {
 	}
 	return fmt.Sprintf("%s (strict; use case: %s)", strings.Join(s.chain, " -> "), s.useCase)
 }
+
+// modelStatusChainLine is the /model "chain:" line, cleaned as the role and
+// model lines are.
+func modelStatusChainLine(s modelSelection) string { return "chain: " + displayField(s.chainLine()) }
 
 // modelStatusUsage is the single line every malformed /model form prints.
 // Reaching it resolves nothing, so a malformed command performs no provider
@@ -286,8 +358,11 @@ type modelSwitch struct {
 	newOrch     func() *agent.Orchestrator
 	options     provider.ModelOptions
 	budget      agent.Budget
-	warnings    []string
 	thinkNotice string
+	// routes are the candidate's planned routes: the active route, then the
+	// parent-following dispatch route when dispatch follows the parent.
+	// handleModelSet publishes them to the session's route slots.
+	routes []providerbootstrap.PlannedRoute
 }
 
 // handleModelSet runs the whole switch synchronously inside slash dispatch
@@ -319,15 +394,19 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 		}
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "model unchanged: %s\n", runFailureMessage("", err))
+		_, _ = io.WriteString(out, refusalText(ctx, sess, "model unchanged: ", "the chain failed its tool-capability check", callerSwitchRefused, err))
 		if newGrantAdmitted {
 			_, _ = fmt.Fprintln(out, destinationGrantRetainedNotice)
+		}
+		if errors.Is(err, errConsentNotShown) {
+			sess.consentNotShown = &commandConsentError{command: "/model set", err: err} // runREPL ends the session
 		}
 		return
 	}
 	// Infallible CLI bookkeeping, in the synchronous handler, before the next
 	// prompt (#376 M4 step 8).
 	sess.selection = sw.selection
+	sess.routes = switchedRoutes(sess, sw.routes)
 	sess.tools = sw.tools
 	sess.orch = sw.orch
 	sess.newOrchestrator = sw.newOrch
@@ -336,10 +415,82 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	if sw.thinkNotice != "" {
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)
 	}
-	for _, w := range sw.warnings {
-		_, _ = fmt.Fprintln(out, w)
+	if report := renderSwitchOutcomes(responseStyle(sess.stdoutFile, sess.noColor), "", sw.selection.checkOutcomes, sess.repairFacts(), callerSwitchWarned); report != "" {
+		_, _ = fmt.Fprintln(out, report)
 	}
 	writeModelStatus(out, sess)
+}
+
+// recipeHintRefusedLead is what a refused recipe model hint's line says
+// before the failure view.
+const recipeHintRefusedLead = "recipe model hint refused: "
+
+// refusalText is a refused command's response after lead, newline included.
+// A consent surface that could not be shown reads the failure view's facts on
+// one line (#917). A check the user interrupted says so in a fixed line: its outcomes
+// would misreport the interrupt, and its error can carry an earlier server's
+// text. Chain outcomes are drawn as entries worded for caller, styled on the
+// session's stdout; a destination denial reads the failure view; a refused
+// redirect is a fixed sentence. A recipe's refusal says its hint was refused
+// before each of these; anything else reads the view, or the fallback that
+// names what the caller could not do.
+func refusalText(ctx context.Context, sess *replSession, lead, summary string, caller callerKind, err error) string {
+	refused := lead
+	if caller == callerRecipeRefused {
+		refused += recipeHintRefusedLead
+	}
+	if errors.Is(err, errConsentNotShown) {
+		return refused + describeFailure(err).line(consentNotShownText) + "\n"
+	}
+	if oe, ok := preflightOutcomesOf(err); ok {
+		if ctx.Err() != nil {
+			// Any cause but outcomeNotChecked: the caller's plain consequence.
+			return lead + "the check was interrupted. " + caller.consequenceFor(outcomeCheckFailed, 1) + "\n"
+		}
+		rf := sess.repairFacts()
+		if groups := groupOutcomes(oe.outcomes, rf, false); len(groups) > 0 {
+			return renderCommandResponse(responseStyle(sess.stdoutFile, sess.noColor), lead, summary, outcomeEntries(groups, caller, rf), false, false) + "\n"
+		}
+	}
+	var denied *provider.DestinationDeniedError
+	if errors.As(err, &denied) {
+		return refused + describeFailure(err).line(destinationNotAdmittedText) + "\n"
+	}
+	if errors.Is(err, provider.ErrRedirectRefused) {
+		return refused + redirectRefusedText + "\n"
+	}
+	fallback := "the model could not be switched"
+	if caller == callerRecipeRefused {
+		fallback = "the hinted model could not be applied"
+	}
+	return refused + describeFailure(err).line(fallback) + "\n"
+}
+
+// renderSwitchOutcomes is what a successful switch reports about its chain
+// check (no trailing newline): the problem entries worded for caller, then a
+// note per deferred entry. A clean switch reports nothing.
+func renderSwitchOutcomes(style consoleStyle, lead string, outs []chainOutcome, rf repairFacts, caller callerKind) string {
+	var problems [][]chainOutcome
+	var lines []string
+	// Chain entries, by position: a not-listed group holds several, and a bare
+	// selector checked on two providers is one entry with two outcomes.
+	entries := map[int]bool{}
+	for _, g := range groupOutcomes(outs, rf, true) {
+		if g[0].cause != outcomeDeferred {
+			problems = append(problems, g)
+			for _, o := range g {
+				entries[o.position] = true
+			}
+			continue
+		}
+		note := append([]textPart{plain("note: ")}, outcomeEntry(g, caller, rf).headline...)
+		lines = append(lines, wrapParts(note, style.width, "", "   ")...)
+	}
+	if len(problems) > 0 {
+		summary := plural(len(entries), "chain entry needs attention", "chain entries need attention")
+		lines = append([]string{renderCommandResponse(style, lead, summary, outcomeEntries(problems, caller, rf), false, false)}, lines...)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // prepareModelSwitch resolves, admits, and builds a complete candidate
@@ -352,16 +503,16 @@ func prepareModelSwitch(ctx context.Context, sess *replSession, arg string) (mod
 	}
 
 	// 1. Selector -> the ONE planned route everything downstream consumes.
-	route, err := resolveModelSelection(sess.selection.effective, arg)
+	route, kind, err := resolveModelSelection(sess.selection.effective, arg)
 	if err != nil {
 		return modelSwitch{}, false, err
 	}
 
-	return prepareModelRoute(ctx, sess, route, arg)
+	return prepareModelRoute(ctx, sess, route, arg, kind)
 }
 
 // prepareModelRoute admits and prepares an already resolved interactive route.
-func prepareModelRoute(ctx context.Context, sess *replSession, route providerbootstrap.PlannedRoute, requested string) (modelSwitch, bool, error) {
+func prepareModelRoute(ctx context.Context, sess *replSession, route providerbootstrap.PlannedRoute, requested string, kind selectorKind) (modelSwitch, bool, error) {
 	if sess.runtime == nil {
 		return modelSwitch{}, false, errors.New("golem: /model set: runtime unavailable")
 	}
@@ -374,7 +525,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		// Children follow the parent, so the dispatch purpose must be
 		// admitted in the SAME decision; asking about it later would split
 		// one consent question in two.
-		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: dispatchUseCase, Chain: route.Chain})
+		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: dispatchUseCase, Chain: route.Chain, Roles: route.Roles})
 	}
 	netPlan, err := providerbootstrap.BuildNetworkPlan(sel.effective, routes, sel.planOpts)
 	if err != nil {
@@ -421,6 +572,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 
 	next := sel
 	next.requested = requested
+	next.requestedKind = kind
 	// A THIRD copy, not prep.plan.chain: that array is already retained by the
 	// caller prepareModel built and, under default dispatch, by the child
 	// caller rebuildDispatchTool built from it. The selection is the one
@@ -430,6 +582,12 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 	next.useCase = prep.plan.useCase
 	next.useRecommend = false // the first successful set is strict for the process lifetime
 	next.ceilingSource = prep.ceiling.source
+	next.ceilingFallbackFrom = prep.ceiling.fallbackFrom
+	next.ceilingReason = prep.ceiling.fallbackReason
+	next.ceilingSelectors = prep.ceiling.fallbackSelectors
+	next.ceilingFailedLookups = prep.ceiling.failedLookups
+	next.ceilingExplicitReserve = prep.ceiling.explicitReserve
+	next.checkOutcomes = prep.outcomes
 	return modelSwitch{
 		selection:   next,
 		tools:       newTools,
@@ -437,9 +595,27 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		newOrch:     newOrch,
 		options:     applyThinkOptions(sess.runtime.ModelOptions(), prep.thinkOpts),
 		budget:      prep.budget,
-		warnings:    prep.warnings,
-		thinkNotice: prep.thinkNotice,
+		thinkNotice: prep.thinkIgnored.notice(),
+		routes:      routes,
 	}, newGrantAdmitted, nil
+}
+
+// switchedRoutes is sess.routes with the active route's slot, and the
+// parent-following dispatch route's when there is one (never the active
+// slot), replaced by a published switch's routes: a fresh slice, so nothing
+// sharing the old one changes. A session without route slots keeps its
+// routes.
+func switchedRoutes(sess *replSession, routes []providerbootstrap.PlannedRoute) []providerbootstrap.PlannedRoute {
+	i, j := sess.activeRoute, sess.dispatchRoute
+	if i < 0 || i >= len(sess.routes) || len(routes) == 0 {
+		return sess.routes
+	}
+	next := slices.Clone(sess.routes)
+	next[i] = routes[0]
+	if j >= 0 && j < len(next) && j != i && len(routes) > 1 {
+		next[j] = routes[1]
+	}
+	return next
 }
 
 // dispatchToolIndex locates the single registered dispatch tool. Exactly one
@@ -510,22 +686,28 @@ func writeModelStatus(out io.Writer, sess *replSession) {
 		return
 	}
 	sel := sess.selection
-	requested := sel.requested
-	if requested == "" {
+	// Selector text comes from models.json or the /model set argument, and
+	// the last routed name from the provider: render each as one inert line.
+	switch {
+	case sel.requested == "":
 		// Startup recommendation mode: no role was configured, so there is no
 		// selector text to echo.
-		requested = "none configured"
+		_, _ = fmt.Fprintln(out, "model: none configured")
+	case sel.requestedKind == selectorRole:
+		_, _ = fmt.Fprintf(out, "role: %s\n", displayField(sel.requested))
+	default:
+		_, _ = fmt.Fprintf(out, "model: %s\n", displayField(sel.requested))
 	}
-	_, _ = fmt.Fprintf(out, "model: %s\n", requested)
-	_, _ = fmt.Fprintf(out, "chain: %s\n", sel.chainLine())
+	_, _ = fmt.Fprintln(out, modelStatusChainLine(sel))
 	_, _ = fmt.Fprintln(out, inputCeilingResolution{
-		ceiling: sess.runtime.Budget().InputCeiling,
-		source:  sel.ceilingSource,
+		ceiling:      sess.runtime.Budget().InputCeiling,
+		source:       sel.ceilingSource,
+		fallbackFrom: sel.ceilingFallbackFrom,
 	}.line())
 	_, _ = fmt.Fprintln(out, formatThinkOptions(sess.runtime.ModelOptions()))
 	last := sess.lastModel
 	if last == "" {
 		last = "not yet routed"
 	}
-	_, _ = fmt.Fprintf(out, "last routed: %s\n", last)
+	_, _ = fmt.Fprintf(out, "last routed: %s\n", displayField(last))
 }

@@ -16,14 +16,29 @@ var (
 	errModelRestoreFailed = errors.New("recipe model restoration failed")
 )
 
+// recipeHintRefusedError is a refused recipe model hint. Error keeps the
+// "recipe model hint refused: <cause>" bytes, and errors.Is and errors.As reach
+// both the sentinel and every cause. grantRetained says a new remote grant was
+// taken before the refusal, so the REPL prints the retained-grant line after
+// the diagnostic.
+type recipeHintRefusedError struct {
+	err           error
+	grantRetained bool
+}
+
+func (e *recipeHintRefusedError) Error() string {
+	return errRecipeHintRefused.Error() + ": " + e.err.Error()
+}
+func (e *recipeHintRefusedError) Unwrap() []error { return []error{errRecipeHintRefused, e.err} }
+
 // applyRecipeModelHint returns cleanup only after publishing the complete tuple.
 // Pure lookup failure is advisory; every failure after resolution refuses the goal.
 func applyRecipeModelHint(ctx context.Context, out io.Writer, sess *replSession, invocation recipeInvocationHint) (func(context.Context) error, error) {
-	refused := func(err error) (func(context.Context) error, error) {
-		return nil, fmt.Errorf("%w: %w", errRecipeHintRefused, err)
+	refused := func(err error, grantRetained bool) (func(context.Context) error, error) {
+		return nil, &recipeHintRefusedError{err: err, grantRetained: grantRetained}
 	}
 	if sess.runtime == nil {
-		return refused(errors.New("runtime unavailable"))
+		return refused(errors.New("runtime unavailable"), false)
 	}
 	sel := sess.selection
 	role, arm, key := invocation.hint.Role, "role", invocation.hint.Role
@@ -52,31 +67,26 @@ func applyRecipeModelHint(ctx context.Context, out io.Writer, sess *replSession,
 		err = errors.New("no effective configuration")
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "recipes: %s: model hint %s %q unavailable; using current model\n", gitContextText(invocation.command), arm, key)
+		_, _ = fmt.Fprintf(out, "recipes: %s: model hint %s %s unavailable; using current model\n", gitContextText(invocation.command), arm, quotedField(key))
 		return nil, nil
 	}
 	if !sel.useRecommend && slices.Equal(sel.chain, route.Chain) && sel.useCase == route.UseCase {
 		return nil, nil
 	}
-	sw, admitted, err := prepareModelRoute(ctx, sess, route, role)
+	sw, admitted, err := prepareModelRoute(ctx, sess, route, role, selectorRole)
 	if err != nil {
-		if admitted {
-			_, _ = fmt.Fprintln(out, destinationGrantRetainedNotice)
-		}
-		return refused(err)
+		return refused(err, admitted)
 	}
 	saved := modelSwitch{selection: sel, tools: slices.Clone(sess.tools), orch: sess.orch, newOrch: sess.newOrchestrator, options: sess.runtime.ModelOptions(), budget: sess.runtime.Budget()}
 	if err := sw.publishRecipeModel(ctx, sess); err != nil {
-		if admitted {
-			_, _ = fmt.Fprintln(out, destinationGrantRetainedNotice)
-		}
-		return refused(err)
+		return refused(err, admitted)
 	}
 	if sw.thinkNotice != "" {
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)
 	}
-	for _, warning := range sw.warnings {
-		_, _ = fmt.Fprintln(out, warning)
+	lead := "recipes: model hint " + displayField(role) + ": "
+	if report := renderSwitchOutcomes(responseStyle(sess.stdoutFile, sess.noColor), lead, sw.selection.checkOutcomes, sess.repairFacts(), callerRecipeWarned); report != "" {
+		_, _ = fmt.Fprintln(out, report)
 	}
 	return func(ctx context.Context) error { return saved.publishRecipeModel(ctx, sess) }, nil
 }

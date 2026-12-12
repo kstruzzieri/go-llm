@@ -22,7 +22,6 @@
     "local": {
       "api_key": "${DOC_TEST_KEY}",
       "base_url": "http://localhost:8080",
-      "timeout": "0s",
       "x-provider-note": "keep me too"
     }
   },

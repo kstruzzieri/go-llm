@@ -64,8 +64,8 @@ func TestBreakingEditSurfacesInTheSameTurn(t *testing.T) {
 	}
 
 	cmd, warn, err := buildVerifier(root, agenttools.SandboxConfig{}, 0)
-	if err != nil || warn != "" || cmd == nil {
-		t.Fatalf("buildVerifier: cmd=%v warn=%q err=%v", cmd, warn, err)
+	if err != nil || warn.text != "" || cmd == nil {
+		t.Fatalf("buildVerifier: cmd=%v warn=%q err=%v", cmd, warn.text, err)
 	}
 	verifier := newTestVerifierSlot(t, root)
 	if err := verifier.Set(cmd); err != nil {

@@ -106,6 +106,8 @@ type backgroundJob struct {
 // rings, reaping, retention of completed jobs, and a serialized shutdown that
 // leaves no process behind. Model tools use the package-private start/status/
 // tail operations; hosts use the exported List, Stop, and Shutdown.
+// On Unix the host must leave this manager's children for it to reap. Its
+// group signals rely on the unreaped leader pinning the process group ID.
 type BackgroundManager struct {
 	backend resolvedExecBackend
 	random  io.Reader
@@ -138,7 +140,7 @@ func NewBackgroundManager() *BackgroundManager {
 func NewSandboxedBackgroundManager(cfg SandboxConfig) (*BackgroundManager, error) {
 	backend, err := newExecBackend(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("tools: build background manager: %w", err)
+		return nil, fmt.Errorf("tools: build background manager: %w: %w", ErrSandboxPolicy, err)
 	}
 	return newBackgroundManagerWithBackend(backend, rand.Reader), nil
 }
@@ -215,10 +217,24 @@ func (m *BackgroundManager) startWrapped(ctx context.Context, backend resolvedEx
 	if spec.Screen == nil {
 		return JobStatus{}, errNoOutputScreen
 	}
+	// The process can complete its post-run inspection during Start or Wait.
+	// Buffer its already bounded notices so a slow terminal cannot delay
+	// releasing a reservation or publishing the final job state.
+	deliver := spec.sandboxNotice
+	var notices []string
+	if deliver != nil {
+		spec.sandboxNotice = func(note string) { notices = append(notices, note) }
+	}
+	notify := func() {
+		for _, note := range notices {
+			deliver(note)
+		}
+	}
 	owned := false // true once reap owns the screen
 	defer func() {
 		if !owned {
 			spec.Screen.release()
+			notify()
 		}
 	}()
 	handle, err := m.readHandle()
@@ -254,7 +270,12 @@ func (m *BackgroundManager) startWrapped(ctx context.Context, backend resolvedEx
 	stdout := newTailRing(backgroundRingCap)
 	stderr := newTailRing(backgroundRingCap)
 	outStream, errStream := spec.Screen.stream(stdout), spec.Screen.stream(stderr)
-	proc, err := backend.Start(spec, outStream, errStream)
+	var proc backgroundProcess
+	if cs, ok := backend.execBackend.(contextStarter); ok {
+		proc, err = cs.StartContext(ctx, spec, outStream, errStream)
+	} else {
+		proc, err = backend.Start(spec, outStream, errStream)
+	}
 	if err != nil {
 		m.releaseReservation(handle)
 		return JobStatus{}, fmt.Errorf("start background command: %w", err)
@@ -306,7 +327,10 @@ func (m *BackgroundManager) startWrapped(ctx context.Context, backend resolvedEx
 	m.mu.Unlock()
 	m.startWG.Done()
 	owned = true
-	go m.reap(job)
+	go func() {
+		m.reap(job)
+		notify()
+	}()
 	return st, nil
 }
 

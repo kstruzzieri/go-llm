@@ -35,6 +35,7 @@ const (
 type SharedStore struct {
 	status  StoreStatus
 	warning string
+	cause   error // open or prune error behind warning; nil when there is none
 	db      *sql.DB
 	sqlite  *SQLiteStore
 	secured *securingStore // nil for memory-only and disabled
@@ -64,12 +65,14 @@ func OpenSharedStore(ctx context.Context, getenv func(string) string, workspaceR
 	if merr == nil {
 		return &SharedStore{
 			status:  StoreMemoryOnly,
+			cause:   err,
 			warning: fmt.Sprintf("fingerprint cache degraded to in-memory: %v", err),
 			db:      db, sqlite: st, pin: pin,
 		}, nil
 	}
 	return &SharedStore{
 		status:  StoreDisabled,
+		cause:   err,
 		warning: fmt.Sprintf("fingerprint cache disabled: %v (memory fallback failed: %v)", err, merr),
 	}, nil
 }
@@ -141,13 +144,18 @@ func openSharedFile(ctx context.Context, getenv func(string) string, root string
 		_ = memory.SecureDBFiles(path) // best-effort: failed migrations may leave loose sidecars
 		return nil, err
 	}
-	warning := pruneWarning(ctx, store.Prune(ctx, time.Now()))
+	pruneErr := store.Prune(ctx, time.Now())
+	warning := pruneWarning(ctx, pruneErr)
+	var cause error
+	if warning != "" {
+		cause = pruneErr
+	}
 	if err := memory.SecureDBFiles(path); err != nil { // migrations and the prune may create -wal/-shm
 		_ = db.Close()
 		return nil, err
 	}
 	return &SharedStore{
-		status: StoreFile, warning: warning, db: db, sqlite: store,
+		status: StoreFile, warning: warning, cause: cause, db: db, sqlite: store,
 		secured: &securingStore{SQLiteStore: store, path: path},
 	}, nil
 }
@@ -174,6 +182,11 @@ func (s *SharedStore) Status() StoreStatus { return s.status }
 // Warning is why the store is not file-backed, or why a file-backed store could
 // not be pruned at open; empty when there is neither.
 func (s *SharedStore) Warning() string { return s.warning }
+
+// Cause is the open error behind a memory-only or disabled store, else the prune
+// error behind a file store's warning, else nil. It is kept before Warning's
+// text is formatted from it.
+func (s *SharedStore) Cause() error { return s.cause }
 
 // Log is the evidence log, or a nil interface when the store is disabled.
 // Every write re-secures the file's sidecars.

@@ -14,6 +14,10 @@ import (
 	"unicode"
 )
 
+// fakeGitVersion is prepended to every fake git script so the version probe
+// every host git call makes sees a supported git.
+const fakeGitVersion = "if [ \"$1\" = \"--version\" ]; then echo 'git version 2.56.0'; exit 0; fi\n"
+
 // fakeGit writes an executable /bin/sh script standing in for git. The
 // deadline and malformed-output cases need a controllable process; the
 // script sees the same argv and cwd the real capture would pass.
@@ -23,7 +27,7 @@ func fakeGit(t *testing.T, body string) string {
 		t.Skip("/bin/sh not available")
 	}
 	path := filepath.Join(t.TempDir(), "git")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+fakeGitVersion+body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -46,13 +50,14 @@ func fakeGitRoot(t *testing.T) string {
 
 func TestRunGitDisablesLazyFetch(t *testing.T) {
 	t.Setenv("GIT_NO_LAZY_FETCH", "0")
-	fake := fakeGit(t, "printf '%s\\n' \"$1\" \"$GIT_NO_LAZY_FETCH\"\n")
+	fake := fakeGit(t, "printf '%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$GIT_NO_LAZY_FETCH\"\n")
 	out, err := runGit(t.Context(), fake, t.TempDir(), "--version")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := out.String(); got != "--no-lazy-fetch\n1\n" {
-		t.Errorf("runGit lazy-fetch option and environment = %q, want %q", got, "--no-lazy-fetch\n1\n")
+	want := strings.Join(hostGitPrefix, "\n") + "\n--no-lazy-fetch\n1\n"
+	if got := out.String(); got != want {
+		t.Errorf("runGit prefix, lazy-fetch option and environment = %q, want %q", got, want)
 	}
 	if got := envValues(hostGitEnv(), "GIT_NO_LAZY_FETCH"); len(got) != 0 {
 		t.Errorf("hostGitEnv forwarded the parent lazy-fetch setting: %q", got)
@@ -60,7 +65,7 @@ func TestRunGitDisablesLazyFetch(t *testing.T) {
 }
 
 func TestLoadGitContextRequiresLazyFetchControl(t *testing.T) {
-	fake := fakeGit(t, `if [ "$1" = "--no-lazy-fetch" ]; then
+	fake := fakeGit(t, `if [ "$5" = "--no-lazy-fetch" ]; then
   printf 'unknown option: --no-lazy-fetch\n' >&2
   exit 129
 fi
@@ -69,6 +74,51 @@ fi
 	var exit *gitExitError
 	if !errors.As(err, &exit) || exit.code != 129 || snap.Block != "" {
 		t.Errorf("loadGitContext(unsupported Git) = %+v, %v, want no block and exit 129", snap, err)
+	}
+}
+
+// Git older than 2.45 rejects --no-lazy-fetch (a 2.38 to 2.44 git exits
+// 129; an older one is refused before it runs). Either way the error names
+// the version, parsed from git --version, which runs only after the failure.
+func TestLoadGitContextNamesOldGit(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("/bin/sh not available")
+	}
+	for _, tc := range []struct {
+		name, version string
+		major, minor  int
+	}{
+		{"2.44 rejects the option", "2.44.0", 2, 44},
+		{"2.34 is refused", "2.34.1", 2, 34},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// argv[1] is --version for requireHostGit's probe; argv[5] is
+			// --version for golem's own, after the host prefix.
+			script := "#!/bin/sh\n" +
+				`if [ "$1" = "--version" ] || [ "$5" = "--version" ]; then echo 'git version ` + tc.version + `'; exit 0; fi` + "\n" +
+				`if [ "$5" = "--no-lazy-fetch" ]; then printf 'unknown option: --no-lazy-fetch\n' >&2; exit 129; fi` + "\n"
+			fake := filepath.Join(t.TempDir(), "git")
+			if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_, err := loadGitContext(t.Context(), fake, t.TempDir())
+			ge := (*gitContextError)(nil)
+			if !errors.As(err, &ge) || ge.kind != gitTooOld || ge.major != tc.major || ge.minor != tc.minor {
+				t.Fatalf("loadGitContext = %#v, want a gitContextError of kind %q for %d.%d", err, gitTooOld, tc.major, tc.minor)
+			}
+		})
+	}
+	// A supported git that fails the same way is not called old. Its own
+	// --version (argv[5], after the host prefix) answers, so the floor
+	// comparison runs; 2.45 is the floor itself.
+	for _, version := range []string{"2.45.0", "2.56.0"} {
+		fake := fakeGit(t, `if [ "$5" = "--version" ]; then echo 'git version `+version+`'; exit 0; fi
+if [ "$5" = "--no-lazy-fetch" ]; then exit 129; fi
+`)
+		_, err := loadGitContext(t.Context(), fake, t.TempDir())
+		if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != "" {
+			t.Fatalf("loadGitContext(%s failing) = %#v, want a plain status failure", version, err)
+		}
 	}
 }
 
@@ -82,7 +132,7 @@ func TestGitLocalFilterDriverRequiresCompleteRecords(t *testing.T) {
 	}{
 		{name: "trusted scopes", output: `system\000filter.one.clean\000global\000filter.two.process\000`},
 		{name: "local", output: `local\000filter.sample.clean\000`, wantKey: "filter.sample.clean"},
-		{name: "worktree whitespace", output: `worktree\000filter.sample name\tpart.process\000`, wantKey: `filter.sample name\tpart.process`},
+		{name: "worktree whitespace", output: `worktree\000filter.sample name\tpart.process\000`, wantKey: "filter.sample name\tpart.process"},
 		{name: "unterminated", output: `global\000filter.sample.clean`, wantErr: true},
 		{name: "missing key", output: `global\000`, wantErr: true},
 		{name: "empty key", output: `global\000\000`, wantErr: true},
@@ -98,7 +148,7 @@ func TestGitLocalFilterDriverRequiresCompleteRecords(t *testing.T) {
 				t.Cleanup(func() { gitContextRawCap = saved })
 			}
 			fake := fakeGit(t, "printf '"+tc.output+"'\n")
-			key, err := gitLocalFilterDriver(context.Background(), fake, t.TempDir())
+			key, _, err := gitLocalFilterDriver(context.Background(), fake, t.TempDir())
 			if (err != nil) != tc.wantErr || key != tc.wantKey {
 				t.Fatalf("gitLocalFilterDriver(%q) = %q, %v; want key %q, error %v", tc.name, key, err, tc.wantKey, tc.wantErr)
 			}
@@ -220,6 +270,10 @@ func TestLoadGitContextDeadlineWithPipeHoldingGrandchild(t *testing.T) {
 	if elapsed > time.Second {
 		t.Fatalf("capture took %v after a 200ms deadline; the grandchild's pipe was waited on", elapsed)
 	}
+	// The startup entry says git did not answer in time.
+	if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != gitTimedOut {
+		t.Fatalf("err=%#v, want a gitContextError of kind %q", err, gitTimedOut)
+	}
 }
 
 // The 2 s deadline is shared by all four calls, not granted per call: two
@@ -244,9 +298,10 @@ esac
 	}
 }
 
-// A successful rev-parse whose output is relative, outside the workspace, or
-// unterminated is rejected before status runs. No line-count check: embedded
-// newlines are legal path bytes and are validated as part of the path.
+// A successful rev-parse whose output is relative, outside the workspace,
+// unterminated or holds a NUL is rejected before status runs. No line-count
+// check: embedded newlines are legal path bytes and are validated as part of
+// the path; a NUL never is.
 func TestLoadGitContextRejectsMalformedToplevelShapes(t *testing.T) {
 	root := fakeGitRoot(t)
 	for _, tc := range []struct{ name, printf string }{
@@ -254,6 +309,7 @@ func TestLoadGitContextRejectsMalformedToplevelShapes(t *testing.T) {
 		{"outside root", `printf '/definitely/elsewhere\n'`},
 		{"unterminated", `printf '/x'`},
 		{"trailing slash (not clean)", `printf '%s/\n' "$PWD"`},
+		{"embedded NUL", `printf '/tmp/bad\000name\n'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sentinel := filepath.Join(t.TempDir(), "status-ran")
@@ -268,6 +324,15 @@ esac
 			}
 			if _, statErr := os.Stat(sentinel); statErr == nil {
 				t.Fatalf("status ran after a rejected toplevel (%v)", err)
+			}
+			// A clean absolute toplevel elsewhere is a relocated work tree;
+			// a malformed one stays a plain failure.
+			want := ""
+			if tc.name == "outside root" {
+				want = gitRefusedRelocated
+			}
+			if ge := (*gitContextError)(nil); !errors.As(err, &ge) || ge.kind != want {
+				t.Fatalf("err=%#v, want a gitContextError of kind %q", err, want)
 			}
 		})
 	}
@@ -296,7 +361,7 @@ func fakeGitOnPath(t *testing.T, body string) {
 		t.Skip("/bin/sh not available")
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\n"+fakeGitVersion+body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -309,7 +374,7 @@ func TestGitContextRefreshRetainsOnFailure(t *testing.T) {
 	in, system, snap := sess.sysInputs, sess.baseSystem, sess.gitSnapshot
 	fakeGitOnPath(t, "printf 'fatal: \\033[31mboom\\n' >&2\nexit 128\n")
 	got := refresh(t, sess)
-	if got != `git context refresh failed: git --no-lazy-fetch --no-pager rev-parse --show-toplevel: exit status 128: fatal: \x1b[31mboom`+"\n" {
+	if got != "git context refresh failed: git status failed; the previous snapshot is kept\n" {
 		t.Fatalf("refresh output = %q", got)
 	}
 	if strings.ContainsRune(got, 0x1b) {

@@ -107,10 +107,9 @@ docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local -
 - `golangci-lint run`
 - `go test -race -timeout 30m ./...`
 
-The race pass sets its own 30-minute per-binary timeout. Go's 10-minute default
-is too short for `cmd/golem` run natively on a macOS host: about 14 minutes
-there even on a lightly loaded machine, against about 3 minutes in Docker. The
-GitHub workflow keeps the default, which still leaves its Linux runners room.
+Local CI and both Linux race jobs use a 30-minute timeout per test binary.
+`cmd/golem` can take about 14 minutes under the race detector on macOS, and
+`cmd/llm-bench` can exceed ten minutes on GitHub's Linux runners.
 
 `full` runs the pre-push suite plus:
 
@@ -281,8 +280,11 @@ installation's repository into a separate, minimal build directory. From there
 it runs the equivalent of:
 
 ```bash
-GO_LLM_CI_SOURCE=/path/to/export GO_LLM_CI_TREE=<tree> GO_LLM_CI_COMMIT=<commit> docker compose --env-file /dev/null -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode full
+GO_LLM_CI_SOURCE=/path/to/export GO_LLM_CI_TREE=<tree> GO_LLM_CI_COMMIT=<commit> docker compose --env-file /dev/null -f docker-compose.ci.yml run --build --rm -T ci ./scripts/ci-local --mode full
 ```
+
+`-T` disables pseudo-terminal allocation because Git supplies ref updates on
+standard input even when the hook writes its output to a terminal.
 
 `GO_LLM_CI_TREE` and `GO_LLM_CI_COMMIT` name the gated tree and the pushed
 commit; the Compose service passes both through, and the containment evidence
@@ -345,13 +347,14 @@ git config core.hooksPath .githooks
 
 The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`.
 
-The workflow runs the full race-test suite on two toolchains, logging `go version`
+On a `full` run (see [Changed-path tiers](#changed-path-tiers)), the workflow
+runs the full race-test suite on two toolchains, logging `go version`
 immediately before each run:
 
 | Check | Toolchain | Checks |
 | --- | --- | --- |
-| `Lint & Test` | `go-version-file: go.mod` (the `toolchain` directive) | CI/changelog self-tests and guards, lint, formatting, security contracts, race tests, cross-platform compile smoke (`cmd/golem` and `cmd/go-llm-mcp` builds for every release target, plus `go vet ./...` for Windows, FreeBSD and darwin amd64/arm64, all cgo-off), and GoReleaser config validation |
-| `Test (oldest supported Go)` | `actions/setup-go` resolves the `go-version: '1.N.x'` query in `ci.yml` | `go test -race ./...` only |
+| `Lint & Test` | `go-version-file: go.mod` (the `toolchain` directive) | CI/changelog self-tests and guards, lint, formatting, security contracts, non-race benchmark report and capture tests, race tests, cross-platform compile smoke (`cmd/golem` and `cmd/go-llm-mcp` builds for every release target, plus `go vet ./...` for Windows, FreeBSD and darwin amd64/arm64, all cgo-off), and GoReleaser config validation |
+| `Test (oldest supported Go)` | `actions/setup-go` resolves the `go-version: '1.N.x'` query in `ci.yml` | `go test -race -timeout 30m ./...` only |
 | `Windows SQLite URIs` | `go-version-file: go.mod` on `windows-latest` | With `CGO_ENABLED=0`: `go test -count=1 -p 1 -v` (one package at a time, so the lock-budget timing tests are not starved) on `./internal/sqlitedsn ./internal/sqlitetest ./transcript ./memory ./provider ./rag`, covering native Windows path resolution, SQLite URI parsing, the Windows VFS and each store opener's own tests (concurrent first opens, fail-closed WAL, sidecars), which the Linux compile smoke cannot exercise; then the workspace identity and undo tests in `./agent/tools` and `./cmd/golem` (#658). `-v` keeps the lock-holder tests' logged timings visible |
 
 The compatibility job sets `GOTOOLCHAIN=local` for both its version log and tests,
@@ -378,6 +381,44 @@ The Darwin background-exec selector also runs the #481 exit-observer
 regressions (`TestProcessExitObserverAlreadyExitedChildRecovers` and
 `TestProcessExitObserverRegistrationFailsClosed`); `scripts/test-ci-local` pins
 that selector alongside the Seatbelt ones.
+
+### Changed-path tiers
+
+A pull request that changes only documents does not need every check a code
+change does. Each job's first step after checkout, `Classify changed paths`,
+runs `scripts/ci-scope` on what GitHub's test merge commit adds over its base
+(`git diff HEAD^1 HEAD`) and publishes one tier; the job's later steps are
+gated on it. Every required check still runs and reports.
+
+| Tier | Paths (every changed path must qualify) | What runs |
+| --- | --- | --- |
+| `skip` | `docs/releases/*.md`, `changelog.d/*.md` except `changelog.d/README.md` | the CI and changelog self-tests and guards; every other step is skipped |
+| `docs` | other `docs/` `.md` and `.json` files (not `docs/llm/`), top-level `*.md`, `assets/` `.svg` and `.png` | `Lint & Test`: the guards, security contracts and `go test -count=1 ./...` without `-race`; the native jobs as usual; `Test (oldest supported Go)` skips its test |
+| `full` | anything else | everything |
+
+A path is `full` whatever its folder when the classifier cannot judge it
+safely: a mode other than a regular file, a byte outside `[A-Za-z0-9._/-]`, a
+`.`, `..`, trailing-dot, over-255-byte or Windows-reserved component, or a
+`.go` file in any folder above it (a Go package can embed files below it).
+Every path is `full` while the tree has names that collide under case
+folding, any entry with a byte outside that set, or any symlink other than
+the known external `DEVELOPMENT_PRINCIPLES.md` link. The classify step runs
+the base commit's `scripts/ci-scope`, never the checkout's copy, and a pull
+request that changes `scripts/ci-scope`, any `.gitattributes` or `.github/`
+(in any letter case) runs `full` without asking it, as does a pull request
+into `main` or a manual run. A classifier error, or output other than
+exactly one tier, fails the job; it never skips work.
+
+Anything that reads or cites a `skip`-tier path (a test, a script, a workflow
+step, or a data file such as the containment inventory) must move that path
+out of the tier in `scripts/ci-scope`, and anything that reads a `docs`-tier
+path in a lane the docs tier skips must make that path `full`.
+`scripts/test-ci-scope` pins the classifier and the shipped classify step;
+`scripts/test-ci-local` pins each job's gates.
+
+Retargeting an open pull request to another base starts no workflow, so the
+checks from the old base stand. After retargeting, push or close and reopen
+the pull request so CI reruns.
 
 ### Containment inventory profiles (#452)
 
@@ -406,13 +447,15 @@ its own statement so a failed resolution fails the step under `bash -e`. It
 writes `$RUNNER_TEMP/containment-<profile>.json` (the agentflow steps add
 `-installed` or `-source`), and each job uploads its files as a
 `containment-*` artifact under `if: always()`, so a failed run's evidence is
-published too. `scripts/test-ci-local` pins every checker step and upload, so
-removing one fails the self-test.
+published too. On the `skip` tier the checker steps do not run and no
+evidence is uploaded. `scripts/test-ci-local` pins every checker step and
+upload, so removing one fails the self-test.
 
 The Windows checkout converts line endings (the runner's git sets
-`core.autocrlf`, and the repository has no `.gitattributes`), so the windows
-profile's `source_digest` differs from the other profiles' for the same
-commit. Evidence from different profiles names one source through `tree`
+`core.autocrlf`; the root `.gitattributes` pins only `scripts/ci-scope` to LF,
+and `agent/testdata/hardening/.gitattributes` keeps `*.input` and `*.want`
+byte-exact), so the windows profile's `source_digest` differs from the other
+profiles' for the same commit. Evidence from different profiles names one source through `tree`
 and `commit`; `source_digest` compares runs within a platform. Nothing checks
 the profiles against each other.
 
@@ -439,4 +482,4 @@ filesystem still skip in the container; the native Darwin job covers those.
 
 ## Notes
 
-The CI image is based on `golang:1.27.1-alpine`, pinned to the patch release on the `toolchain` line in `go.mod`, which the GitHub lint job also uses. A floating minor tag can move to a newer patch whose export data the pinned golangci-lint cannot read, which fails the gate's lint stage on every branch. Bump the image tag, the `toolchain` line and `GOLANGCI_LINT_VERSION` in `Dockerfile.ci` together. It installs `build-base` and sets `CGO_ENABLED=1` because Go's race detector requires cgo support even though the module itself avoids cgo-only dependencies.
+The CI image is based on `golang:1.27.1-alpine`, pinned to the patch release on the `toolchain` line in `go.mod`, which the GitHub lint job also uses. A floating minor tag can move to a newer patch whose export data the pinned golangci-lint cannot read, which fails the gate's lint stage on every branch. Bump the image tag, the `toolchain` line and `GOLANGCI_LINT_VERSION` in `Dockerfile.ci` together, and replace the base image digest with the new tag's multi-platform index digest (`docker buildx imagetools inspect golang:<version>-alpine` prints it as `Digest:`). The digest pin and the absence of a `# syntax=` line keep a cached build off the network: with either a frontend image or a bare tag, BuildKit asks Docker Hub, through the host's credential helper, for the current digest on every build, so every push paid a registry lookup that could hang for as long as the helper did. With neither, the hook's `--build` finishes from cache with no registry request; only a changed `Dockerfile.ci` or an empty build cache pulls. It installs `build-base` and sets `CGO_ENABLED=1` because Go's race detector requires cgo support even though the module itself avoids cgo-only dependencies.

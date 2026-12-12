@@ -289,7 +289,8 @@ func (c *Client) ExplainNextStep(ctx context.Context) (NextStepExplanation, erro
 	switch code {
 	case NextStepEligible, NextStepDependenciesUnmet, NextStepOpenAttempts, NextStepStepsComplete:
 	default:
-		return NextStepExplanation{}, fmt.Errorf("agentflow next-step reported unknown reason_code %q; update Golem", code)
+		return NextStepExplanation{}, &IncompatibleError{Problem: UnknownReasonCode, Command: "next-step",
+			detail: fmt.Sprintf("agentflow next-step reported unknown reason_code %q; update Golem", code)}
 	}
 	var diagnosticValues []*string // distinguish JSON null from an empty string
 	if string(rawDiagnostics) == "null" || json.Unmarshal(rawDiagnostics, &diagnosticValues) != nil {

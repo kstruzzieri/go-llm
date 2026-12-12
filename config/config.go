@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -55,7 +56,7 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 // ProviderConfig holds connection settings for an LLM provider (e.g. Ollama, vLLM).
 type ProviderConfig struct {
 	BaseURL   string   `json:"base_url"`
-	Timeout   Duration `json:"timeout"`
+	Timeout   Duration `json:"timeout,omitzero"`
 	APIKey    string   `json:"api_key,omitempty"`
 	APIFormat string   `json:"api_format,omitempty"`
 	// SlotDiscovery opts this provider into runtime slot-capability
@@ -194,11 +195,13 @@ type ThinkTagsConfig struct {
 	Close string `json:"close"`
 }
 
-// Config is the top-level configuration loaded from models.json.
+// Config is the top-level configuration loaded from models.json. An empty
+// Models or Defaults is omitted when encoded, so saving a Document never adds
+// a section the file did not have (#912); an absent section loads as empty.
 type Config struct {
 	Providers map[string]ProviderConfig `json:"providers"`
-	Models    map[string]ModelConfig    `json:"models"`
-	Defaults  map[string]string         `json:"defaults"`
+	Models    map[string]ModelConfig    `json:"models,omitempty"`
+	Defaults  map[string]string         `json:"defaults,omitempty"`
 
 	// resolved is the private, nonserialized sidecar SecretMatcher reads:
 	// per provider, the values its api_key's ${NAME} references resolved
@@ -433,11 +436,23 @@ func (c *Config) ProviderFor(role string) *ProviderConfig {
 // it by explicit path (Load) or name it in GO_LLM_CONFIG to use its
 // references. Literal keys load from any location.
 func Default() (*Config, error) {
+	cfg, _, err := DefaultWithOrigin()
+	return cfg, err
+}
+
+// DefaultWithOrigin is Default that also reports which rule chose the file
+// and the path it chose (relative as discovered). On error the Origin is
+// zero.
+func DefaultWithOrigin() (*Config, Origin, error) {
 	path, src, err := discoverConfigPath()
 	if err != nil {
-		return nil, err
+		return nil, Origin{}, err
 	}
-	return loadFrom(path, src)
+	cfg, err := loadFrom(path, src)
+	if err != nil {
+		return nil, Origin{}, err
+	}
+	return cfg, Origin{Source: src, Path: path}, nil
 }
 
 // discoverConfigPath resolves the models.json discovery order shared by
@@ -506,12 +521,53 @@ func discoverConfigPath() (string, OriginSource, error) {
 }
 
 // Load reads a models.json file from path, parses it, applies defaults, and validates.
+// Input bytes must be valid UTF-8 (RFC 8259 §8.1); invalid UTF-8 is refused
+// before JSON decoding with CodeParseError, its cause an *InvalidUTF8Error
+// naming the first invalid byte offset without echoing the file's content.
 // As part of loading, ${ENV} references in each provider's api_key are expanded
 // from the environment (see expandProviderAPIKeys); this happens only on the
 // file-backed Load path, so programmatically constructed Config values keep
 // api_key literal. Naming the path is consent: references expand whatever
 // directory the file is in.
 func Load(path string) (*Config, error) { return loadFrom(path, OriginExplicit) }
+
+// InvalidUTF8Error is the cause of a CodeParseError for models.json bytes
+// that are not valid UTF-8 (#899); match it with errors.As. Offset is the
+// 0-based byte offset of the first invalid sequence. It never carries the
+// bytes or the text around them, which may be a secret such as an api_key.
+type InvalidUTF8Error struct{ Offset int }
+
+// Error names the offset only.
+func (e *InvalidUTF8Error) Error() string {
+	return fmt.Sprintf("invalid UTF-8 at byte offset %d", e.Offset)
+}
+
+// checkRawUTF8 refuses models.json bytes that are not valid UTF-8 (RFC 8259
+// §8.1), preventing encoding/json from silently substituting U+FFFD into
+// decoded strings and preventing invalid bytes in unknown fields from
+// persisting across Document saves (#899). The cause is an
+// *InvalidUTF8Error.
+func checkRawUTF8(path string, data []byte) error {
+	if utf8.Valid(data) {
+		return nil
+	}
+	return diagWrap(CodeParseError, SubjectNone, "",
+		fmt.Errorf("config: parse %q: %w", path, &InvalidUTF8Error{Offset: firstInvalidUTF8Offset(data)}))
+}
+
+// firstInvalidUTF8Offset returns the 0-based byte offset of the first invalid
+// UTF-8 sequence in data. Genuine U+FFFD (3-byte \xef\xbf\xbd) decodes with
+// size 3 and is skipped; invalid sequences decode as (utf8.RuneError, 1).
+func firstInvalidUTF8Offset(data []byte) int {
+	for i := 0; i < len(data); {
+		r, size := utf8.DecodeRune(data[i:])
+		if r == utf8.RuneError && size == 1 {
+			return i
+		}
+		i += size
+	}
+	return len(data)
+}
 
 // loadFrom is Load with the origin that chose path; OriginWorkingDir
 // refuses key references (see refuseKeyRefs).
@@ -520,6 +576,9 @@ func loadFrom(path string, src OriginSource) (*Config, error) {
 	if err != nil {
 		return nil, diagWrap(CodeIO, SubjectNone, "",
 			fmt.Errorf("config: read %q: %w", path, err))
+	}
+	if err := checkRawUTF8(path, data); err != nil {
+		return nil, err
 	}
 
 	var cfg Config

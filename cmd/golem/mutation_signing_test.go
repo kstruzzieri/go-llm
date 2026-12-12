@@ -15,6 +15,33 @@ import (
 	"github.com/kstruzzieri/go-llm/signing"
 )
 
+// The new-identity notice names the key file as golem's data paths are named
+// (dataPathField): a credential-shaped folder in XDG_DATA_HOME prints as the
+// placeholder (#917 B4).
+func TestMutationSigningIdentityNoticeRedactsPath(t *testing.T) {
+	secret := secretTestValue()
+	root, data := t.TempDir(), filepath.Join(t.TempDir(), secret)
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	s, err := openCheckpointStore(ctx, testGetenv(data), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	var emitted []string
+	signer, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, func(l string) { emitted = append(emitted, l) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(data), "[REDACTED_SECRET]", "golem", "signing", "agent-ed25519.pem")
+	want := "new signing identity: kid " + signer.KeyID() + " (key file " + path + ")\nBack up this shared key securely; losing it disables writes and authenticated undo for existing workspace receipt history."
+	if len(emitted) != 1 || emitted[0] != want || strings.Contains(emitted[0], secret[3:]) {
+		t.Fatalf("notice = %q, want %q", emitted, want)
+	}
+}
+
 func TestMutationSigningIdentityLifecycle(t *testing.T) {
 	root, data := t.TempDir(), filepath.Join(t.TempDir(), "data\nforged\x1b")
 	if err := os.Mkdir(data, 0700); err != nil {
@@ -26,13 +53,18 @@ func TestMutationSigningIdentityLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	signer, verifier, notice, err := loadMutationSigning(ctx, testGetenv(data), root, s)
+	var emitted []string
+	signer, verifier, err := loadMutationSigning(ctx, testGetenv(data), root, s, func(l string) { emitted = append(emitted, l) })
 	if err != nil {
 		t.Fatal(err)
 	}
 	if signer.KeyID() != verifier.KeyID() || signer.Algorithm() != signing.AlgEd25519 {
-		t.Fatalf("identity binding/notice = %q", notice)
+		t.Fatalf("identity binding/notice = %q", emitted)
 	}
+	if len(emitted) != 1 {
+		t.Fatalf("new identity emitted %d times, want once: %q", len(emitted), emitted)
+	}
+	notice := emitted[0]
 	path := filepath.Join(data, "golem", "signing", "agent-ed25519.pem")
 	escapedPath := strings.NewReplacer("\n", "\\n", "\x1b", "\\x1b").Replace(path)
 	private, err := os.ReadFile(path)
@@ -56,9 +88,10 @@ func TestMutationSigningIdentityLifecycle(t *testing.T) {
 			t.Fatalf("mode = %o", info.Mode().Perm())
 		}
 	}
-	next, _, notice, err := loadMutationSigning(ctx, testGetenv(data), root, s)
-	if err != nil || next.KeyID() != signer.KeyID() || notice != "" {
-		t.Fatalf("reload identity/notice: %q, %v", notice, err)
+	reuse := func(l string) { t.Fatalf("reload announced the identity again: %q", l) }
+	next, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, reuse)
+	if err != nil || next.KeyID() != signer.KeyID() {
+		t.Fatalf("reload identity: %v", err)
 	}
 	if reloaded, err := os.ReadFile(path); err != nil || !bytes.Equal(private, reloaded) {
 		t.Fatal("reload overwrote the signing key")
@@ -84,13 +117,16 @@ func TestMutationSigningIdentityLifecycle(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	missingSigner, missingVerifier, missingNotice, err := loadMutationSigning(ctx, testGetenv(data), root, s)
+	missingSigner, missingVerifier, err := loadMutationSigning(ctx, testGetenv(data), root, s, reuse)
 	if err != nil {
 		assertNoPrivateKeyDiagnostic(t, err.Error(), private)
 	}
 	wantMissing := "golem: signing key missing: key file " + escapedPath + " is required by receipt " + body.MutationID + " claiming kid " + signer.KeyID() + "; restore the matching key from backup; writes disabled to preserve receipt integrity"
-	if err == nil || err.Error() != wantMissing || missingSigner != nil || missingVerifier != nil || missingNotice != "" {
+	if err == nil || err.Error() != wantMissing || missingSigner != nil || missingVerifier != nil {
 		t.Fatalf("missing historical identity: %v, want %q and no identity/notice", err, wantMissing)
+	}
+	if typed := (*signingKeyError)(nil); !errors.As(err, &typed) || typed.fileKid != "" {
+		t.Fatalf("missing historical identity = %#v, want a *signingKeyError naming no file kid (#917)", err)
 	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatal("missing historical key was recreated")
@@ -103,7 +139,7 @@ func TestMutationSigningIdentityLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err = loadMutationSigning(ctx, testGetenv(data), root, s)
+	_, _, err = loadMutationSigning(ctx, testGetenv(data), root, s, nil)
 	if err != nil {
 		assertNoPrivateKeyDiagnostic(t, err.Error(), private)
 		assertNoPrivateKeyDiagnostic(t, err.Error(), before)
@@ -111,6 +147,9 @@ func TestMutationSigningIdentityLifecycle(t *testing.T) {
 	want := "golem: signing key mismatch: receipt " + body.MutationID + " names kid " + signer.KeyID() + ", but key file " + escapedPath + " has kid " + other.KeyID() + "; writes disabled to preserve receipt integrity"
 	if err == nil || err.Error() != want || strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "\nforged") {
 		t.Fatalf("mismatch diagnostic = %v", err)
+	}
+	if typed := (*signingKeyError)(nil); !errors.As(err, &typed) || typed.fileKid != other.KeyID() {
+		t.Fatalf("mismatch = %#v, want a *signingKeyError naming the file's kid (#917)", err)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(before, after) {
@@ -126,7 +165,7 @@ func TestMutationSigningRefusesInvalidHistoryBeforeCreatingKey(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	checkpointSQL(t, s.db, `INSERT INTO mutation_receipts (mutation_id,intent_json) VALUES (?, '{}')`, "unchecked\ncontrol\x1b")
-	_, _, _, err = loadMutationSigning(context.Background(), testGetenv(data), root, s)
+	_, _, err = loadMutationSigning(context.Background(), testGetenv(data), root, s, nil)
 	if err == nil || err.Error() != "golem: mutation receipt history invalid or unavailable; writes disabled" {
 		t.Fatalf("invalid history = %v", err)
 	}
@@ -166,7 +205,7 @@ func TestMutationSigningRefusesUnsafePaths(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, _, _, err := loadMutationSigning(context.Background(), testGetenv(data), root, s); err == nil {
+			if _, _, err := loadMutationSigning(context.Background(), testGetenv(data), root, s, nil); err == nil {
 				t.Fatal("unsafe signing path accepted")
 			}
 		})
@@ -182,7 +221,7 @@ func TestMutationSigningPreservesCancellation(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, _, err = loadMutationSigning(ctx, testGetenv(data), root, s)
+	_, _, err = loadMutationSigning(ctx, testGetenv(data), root, s, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("lost initialization cancellation: %v", err)
 	}
@@ -199,7 +238,7 @@ func TestMutationSigningRejectsCorruptRetainedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	signer, _, _, err := loadMutationSigning(ctx, testGetenv(data), root, s)
+	signer, _, err := loadMutationSigning(ctx, testGetenv(data), root, s, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +254,7 @@ func TestMutationSigningRejectsCorruptRetainedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkpointSQL(t, s.db, `INSERT INTO mutation_receipts (mutation_id,intent_json) VALUES (?,?)`, body.MutationID, string(raw))
-	_, _, _, err = loadMutationSigning(ctx, testGetenv(data), root, s)
+	_, _, err = loadMutationSigning(ctx, testGetenv(data), root, s, nil)
 	if err == nil || !errors.Is(err, signing.ErrInvalidSignature) {
 		t.Fatalf("invalid retained evidence not authenticated or lost cause: %v", err)
 	}

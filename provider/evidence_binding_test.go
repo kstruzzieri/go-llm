@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/fingerprint"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 const (
@@ -30,7 +31,7 @@ var logT0 = time.UnixMilli(1_800_000_000_000)
 
 func openEvidenceLog(t *testing.T, path string) *fingerprint.SQLiteStore {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"))
 	if err != nil {
 		t.Fatalf("open %s: %v", path, err)
 	}

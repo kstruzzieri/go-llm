@@ -3,7 +3,10 @@
 package tools
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -43,6 +46,109 @@ func waitForPidfile(t *testing.T, path string) int {
 	}
 	t.Fatalf("timed out waiting for pidfile %s", path)
 	return 0
+}
+
+// Model loss of child ownership at either observer stage. Only the signal
+// recorder sees the targets; cmd.Wait still collects the short-lived fixture.
+func TestBackgroundProcessLostOwnershipSuppressesSignals(t *testing.T) {
+	for _, atSetup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("atSetup=%t", atSetup), func(t *testing.T) {
+			lost := fmt.Errorf("waitid: %w", syscall.ECHILD)
+			starter := unixStarter{observe: func(int) (processExitObserver, error) {
+				if atSetup {
+					return nil, lost
+				}
+				return failedObserver{lost}, nil
+			}}
+			p, err := starter.start(helperSpec(t, "echo", "done"), io.Discard, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var targets []int
+			p.group.signal = func(pid int, _ syscall.Signal) error {
+				targets = append(targets, pid)
+				return nil
+			}
+			if atSetup {
+				// The error is already known when start returns.
+				if err := p.Kill(); err != nil {
+					t.Errorf("Kill before Wait: %v", err)
+				}
+			}
+			_, _, err = p.Wait()
+			if !errors.Is(err, syscall.ECHILD) {
+				t.Errorf("Wait error = %v, want ECHILD", err)
+			}
+			if err := p.Kill(); err != nil {
+				t.Errorf("Kill after Wait: %v", err)
+			}
+			if len(targets) != 0 {
+				t.Errorf("signal targets after ECHILD = %v, want none", targets)
+			}
+		})
+	}
+}
+
+// countingObserver and countingCmd count the exit observations, observer
+// closes and reaps a unixProcess performs.
+type countingObserver struct {
+	processExitObserver
+	waits, closes int
+}
+
+func (o *countingObserver) Wait() error  { o.waits++; return o.processExitObserver.Wait() }
+func (o *countingObserver) Close() error { o.closes++; return o.processExitObserver.Close() }
+
+type countingCmd struct {
+	procCmd
+	waits int
+}
+
+func (c *countingCmd) Wait() error { c.waits++; return c.procCmd.Wait() }
+
+// TestBackgroundProcessWaitOnce: a second Wait returns the first one's
+// result and never observes, closes the observer or reaps again: after the
+// first close the observer's descriptor number may belong to another file.
+func TestBackgroundProcessWaitOnce(t *testing.T) {
+	for _, sc := range spawnerCases() {
+		t.Run(sc.name, func(t *testing.T) {
+			spawn := sc.spawn
+			if spawn == nil {
+				spawn = osExecSpawn
+			}
+			var cmd *countingCmd
+			var obs *countingObserver
+			starter := unixStarter{
+				spawn: func(ctx context.Context, spec execSpec, stdout, stderr io.Writer) procCmd {
+					cmd = &countingCmd{procCmd: spawn(ctx, spec, stdout, stderr)}
+					return cmd
+				},
+				observe: func(pid int) (processExitObserver, error) {
+					o, err := newProcessExitObserver(pid)
+					if err != nil {
+						return nil, err
+					}
+					obs = &countingObserver{processExitObserver: o}
+					return obs, nil
+				},
+			}
+			proc, err := starter.Start(helperSpec(t, "fail"), io.Discard, io.Discard)
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			code, killed, err := proc.Wait()
+			if code != 3 || killed || err != nil {
+				t.Fatalf("first Wait = (%d, %v, %v), want (3, false, nil)", code, killed, err)
+			}
+			code2, killed2, err2 := proc.Wait()
+			if code2 != code || killed2 != killed || err2 != err {
+				t.Errorf("second Wait = (%d, %v, %v), want the first's (%d, %v, %v)", code2, killed2, err2, code, killed, err)
+			}
+			if obs.waits != 1 || obs.closes != 1 || cmd.waits != 1 {
+				t.Errorf("observer waits %d, closes %d, reaps %d; want 1 each", obs.waits, obs.closes, cmd.waits)
+			}
+		})
+	}
 }
 
 // TestBackgroundProcessNilStdinEOF proves direct execution with the nil-stdin

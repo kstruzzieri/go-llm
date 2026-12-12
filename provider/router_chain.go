@@ -12,7 +12,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 )
 
 // routeChain is the chain-first counterpart to the global-scoring branch in
@@ -134,6 +136,11 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 	seen := make(map[ModelKey]bool)
 	breakerCount, budgetCount := 0, 0
 	resolvedAny := false
+	// Diagnostics only (#890): budget refusals and breaker-blocked keys for
+	// the exhaustion error. They never touch seen or the counts that
+	// classify it.
+	var chainRefused, tailRefused []scoredCandidate
+	blocked := make(map[ModelKey]bool)
 	for _, profiles := range chainSteps {
 		stepSurvivors := r.scoreChainStep(ctx, profiles, req, snap)
 		for _, sc := range stepSurvivors {
@@ -147,6 +154,7 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 			seen[sc.profile.Key] = true
 			if math.IsInf(sc.bd.breakerPenalty, -1) {
 				breakerCount++
+				blocked[sc.profile.Key] = true
 				continue
 			}
 			switch sc.budget.Decision {
@@ -156,14 +164,17 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 				truncatable = append(truncatable, sc)
 			case BudgetReject:
 				budgetCount++
+				chainRefused = append(chainRefused, sc)
 				continue
 			}
 		}
 	}
 
 	if !req.StrictChain && len(tailProfiles) > 0 {
-		tail := r.scoreRecommendTail(ctx, tailProfiles, req, seen, snap)
+		tail, refused, tailBlocked := r.scoreRecommendTail(ctx, tailProfiles, req, seen, snap)
 		working = append(working, tail...)
+		tailRefused = refused
+		maps.Copy(blocked, tailBlocked)
 	}
 
 	if len(working) == 0 {
@@ -176,7 +187,8 @@ func (r *Router) routeChain(ctx context.Context, req RoutingRequest) (*RoutePlan
 			plan.Degraded = true
 			return plan, ErrBudgetAdaptationRequired
 		}
-		return nil, r.classifyChainExhaustion(resolvedAny, breakerCount, budgetCount, lookupErrs)
+		return nil, withBudgetRefusals(r.classifyChainExhaustion(resolvedAny, breakerCount, budgetCount, lookupErrs),
+			chainRefused, tailRefused, blocked)
 	}
 
 	maxFb := r.defaultOpts.maxFallbacks
@@ -359,10 +371,13 @@ func (r *Router) scoreRecommendTail(
 	req RoutingRequest,
 	seen map[ModelKey]bool,
 	snap *feedbackSnapshot,
-) []scoredCandidate {
+) (tail, refused []scoredCandidate, blocked map[ModelKey]bool) {
 	scored := r.scoreChainStep(ctx, profiles, req, snap)
 
-	tail := make([]scoredCandidate, 0, len(scored))
+	// refused and blocked are diagnostics for the exhaustion error (#890).
+	// Only a selected candidate marks its key seen: a refused snapshot must
+	// not hide a lower-scoring executable snapshot of the same key.
+	tail = make([]scoredCandidate, 0, len(scored))
 	for _, sc := range scored {
 		if seen[sc.profile.Key] {
 			continue
@@ -371,15 +386,22 @@ func (r *Router) scoreRecommendTail(
 			continue
 		}
 		if math.IsInf(sc.bd.breakerPenalty, -1) {
+			if blocked == nil {
+				blocked = make(map[ModelKey]bool)
+			}
+			blocked[sc.profile.Key] = true
 			continue
 		}
 		if sc.budget.Decision != BudgetOK {
+			if sc.budget.Decision == BudgetReject {
+				refused = append(refused, sc)
+			}
 			continue
 		}
 		seen[sc.profile.Key] = true
 		tail = append(tail, sc)
 	}
-	return tail
+	return tail, refused, blocked
 }
 
 // classifyChainExhaustion picks the most informative error when chain routing
@@ -388,7 +410,7 @@ func (r *Router) scoreRecommendTail(
 func (r *Router) classifyChainExhaustion(resolvedAny bool, breakerCount, budgetCount int, lookupErrs []error) error {
 	if !resolvedAny {
 		if len(lookupErrs) > 0 {
-			return fmt.Errorf("%w: %s", ErrNoViableCandidate, errors.Join(lookupErrs...))
+			return NewChainExhaustedError(lookupErrs)
 		}
 		return ErrNoViableCandidate
 	}
@@ -400,3 +422,37 @@ func (r *Router) classifyChainExhaustion(resolvedAny bool, breakerCount, budgetC
 	}
 	return ErrNoViableCandidate
 }
+
+// ChainExhaustedError is the no-viable-candidate error of a chain route whose
+// entries failed to resolve. The non-chain Route path returns it too, when
+// capability probes leave no viable candidate; Causes are then the probe
+// diagnostics. Its text is the joined causes' text, and errors.Is/As see only
+// ErrNoViableCandidate, never the causes, so no reader of a route error
+// changes behavior; Causes hands them to a caller that asks.
+type ChainExhaustedError struct {
+	text   string
+	causes []error
+}
+
+// NewChainExhaustedError builds the error for the given lookup errors, in chain
+// order. causes must be non-empty: with none it returns ErrNoViableCandidate
+// itself. Its text is what fmt.Errorf("%w: %s", ErrNoViableCandidate,
+// errors.Join(causes...)) prints, including when every cause is nil.
+func NewChainExhaustedError(causes []error) error {
+	if len(causes) == 0 {
+		return ErrNoViableCandidate
+	}
+	return &ChainExhaustedError{
+		text:   fmt.Errorf("%w: %s", ErrNoViableCandidate, errors.Join(causes...)).Error(),
+		causes: slices.Clone(causes),
+	}
+}
+
+// Error returns the text, which names ErrNoViableCandidate and the causes.
+func (e *ChainExhaustedError) Error() string { return e.text }
+
+// Unwrap exposes ErrNoViableCandidate alone.
+func (e *ChainExhaustedError) Unwrap() error { return ErrNoViableCandidate }
+
+// Causes returns the lookup errors in chain order, or the probe diagnostics.
+func (e *ChainExhaustedError) Causes() []error { return slices.Clone(e.causes) }

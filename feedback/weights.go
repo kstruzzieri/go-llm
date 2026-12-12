@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 
@@ -82,15 +82,15 @@ type SQLiteWeightReader struct {
 
 // NewSQLiteWeightReader opens an existing migrated feedback database read-only
 // and validates its schema on the handle that then serves reads, so the check
-// sees committed WAL pages under SQLite's locks. dbPath is made absolute and
-// cleaned lexically (filepath.Abs), so a relative path resolves against the
-// working directory and ".." after a symlinked component resolves lexically,
-// matching the writer's sqlitedsn path handling. A path that is not a regular
-// file, or a file smaller than one SQLite page, is rejected before any SQLite
-// open. It never writes or deletes the main file or an existing WAL, and never
-// changes schema or data, with one exception normal operation never triggers:
-// if the main file shrinks below one page between the size check and the
-// open, SQLite may delete the WAL beside it. Like any read-only SQLite
+// sees committed WAL pages under SQLite's locks. dbPath is a file name, never a
+// URI. A relative path resolves against the working folder ($PWD when it is
+// absolute, clean and names that folder), and ".." is cleaned lexically. Every
+// connection names the walked file and runs query_only. A path that is not a
+// regular file, or a file smaller than one SQLite page, is rejected before any
+// SQLite open. It never writes or deletes the main file or an existing WAL, and
+// never changes schema or data, with one exception normal operation never
+// triggers: if the main file shrinks below one page between the size check and
+// the open, SQLite may delete the WAL beside it. Like any read-only SQLite
 // connection, it may create the database's coordination sidecars, a -shm file
 // and an empty -wal when a WAL-mode database has none, including beside a
 // database it then rejects. A WAL-mode database whose sidecars can be neither
@@ -101,23 +101,20 @@ func NewSQLiteWeightReader(ctx context.Context, dbPath string, config CollectorC
 	if dbPath == "" {
 		return nil, fmt.Errorf("feedback: open SQLite weight reader: empty path")
 	}
-	abs, err := filepath.Abs(dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("feedback: open SQLite weight reader: resolve path %q: %w", dbPath, err)
-	}
-	// FileURL renders the path as a URI SQLite accepts on every OS. It runs
-	// before the Stat below, so a path it rejects is never touched.
-	u, err := sqlitedsn.FileURL(abs)
+	// The busy timeout is in the DSN so a connection database/sql opens to
+	// replace a discarded one keeps it. SQLite's default is 0: fail at once as
+	// SQLITE_BUSY.
+	t, err := sqlitedsn.ResolveTarget(dbPath, sqlitedsn.Options{Form: sqlitedsn.Literal, Policy: sqlitedsn.LiveReadOnly, Busy: time.Second})
 	if err != nil {
 		return nil, fmt.Errorf("feedback: open SQLite weight reader: %w", err)
 	}
 	want := migrations[len(migrations)-1].version
-	info, err := os.Stat(abs)
+	info, err := os.Stat(t.Disk)
 	if err != nil {
 		return nil, fmt.Errorf("feedback: open SQLite weight reader: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("feedback: open SQLite weight reader %q: not a regular file", abs)
+		return nil, fmt.Errorf("feedback: open SQLite weight reader %q: not a regular file", t.Disk)
 	}
 	// SQLite's minimum page size is 512 bytes, so a shorter file holds no
 	// schema. Reject it before any SQLite open: SQLite deletes the WAL beside a
@@ -127,20 +124,30 @@ func NewSQLiteWeightReader(ctx context.Context, dbPath string, config CollectorC
 	if info.Size() < 512 {
 		return nil, fmt.Errorf("feedback: validate SQLite weight reader schema: database file size %d is smaller than one SQLite page (512 bytes); want version %d", info.Size(), want)
 	}
-	q := u.Query()
-	q.Set("mode", "ro")
-	// In the DSN so a connection database/sql opens to replace a discarded one
-	// keeps it. SQLite's default is 0: fail at once as SQLITE_BUSY.
-	q.Set("_pragma", "busy_timeout(1000)")
-	u.RawQuery = q.Encode()
-	db, err := sql.Open("sqlite", u.String())
+	db, err := openWeightReaderTarget(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	store := &SQLiteSignalStore{db: db}
+	return &SQLiteWeightReader{db: db, reader: NewWeightReader(store, config)}, nil
+}
+
+// openWeightReaderTarget opens t's DSN, confirms SQLite opened t's Disk, and
+// validates the schema version. It closes the handle on any failure.
+func openWeightReaderTarget(ctx context.Context, t sqlitedsn.Target) (*sql.DB, error) {
+	want := migrations[len(migrations)-1].version
+	db, err := sql.Open("sqlite", t.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("feedback: open SQLite weight reader: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("feedback: open SQLite weight reader %q: %w", abs, err)
+		return nil, fmt.Errorf("feedback: open SQLite weight reader %q: %w", t.Disk, err)
+	}
+	if err := sqlitedsn.CheckMainFile(ctx, db, t.Disk); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("feedback: open SQLite weight reader %q: %w", t.Disk, err)
 	}
 	version, err := currentSchemaVersion(ctx, db)
 	if err != nil {
@@ -151,8 +158,7 @@ func NewSQLiteWeightReader(ctx context.Context, dbPath string, config CollectorC
 		_ = db.Close()
 		return nil, fmt.Errorf("feedback: validate SQLite weight reader schema: version %d, want %d", version, want)
 	}
-	store := &SQLiteSignalStore{db: db}
-	return &SQLiteWeightReader{db: db, reader: NewWeightReader(store, config)}, nil
+	return db, nil
 }
 
 // WeightsBatch returns gated behavioral weights from the live database.

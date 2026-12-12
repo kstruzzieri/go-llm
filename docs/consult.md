@@ -61,12 +61,23 @@ Consultants are declared in a JSON file, found in one of two ways:
   misconfiguration, both simply mean `/consult` is unavailable. A default file
   that exists but does not validate does fail startup.
 
+A startup failure from this file prints `golem: consultants.json entry N: <rule>`
+(or `consultants.json: <rule>` when no one entry is at fault, or
+`consultants.json could not be read (<cause>)`), then `fix consultants.json, or
+remove it to turn /consult off`. With `-consultants-config`, the name is
+followed by the quoted path, as in `consultants.json "<path>" entry N: <rule>`,
+and the repair is `fix it, or pass -consultants-config a valid version-1 file
+with an empty consultants list to turn /consult off`: removing a file the flag
+names fails the next startup. The line names the entry and the rule, never the
+file's own text. `consult.ConfigError` carries the same two fields for callers;
+its `Error()` text is unchanged.
+
 A file that loads but declares no consultants also leaves `/consult`
 unavailable: an empty list is nothing to consult, not a usable configuration.
 
-When at least one consultant loads, the startup banner carries a
-`consult: 1 consultant` line (`consult: 3 consultants` for more than one).
-There is no line when `/consult` is disabled.
+When at least one consultant loads, the startup details (shown with `-v`)
+carry a `consult: 1 consultant` line (`consult: 3 consultants` for more than
+one); `/status` shows it too. There is no line when `/consult` is disabled.
 
 ## `consultants.json`
 

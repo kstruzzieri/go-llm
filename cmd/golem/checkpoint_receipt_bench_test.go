@@ -25,7 +25,7 @@ func BenchmarkCheckpointReceiptHistory(b *testing.B) {
 				b.Fatal(err)
 			}
 			b.Cleanup(func() { _ = store.Close() })
-			signer, verifier, _, err := loadMutationSigning(ctx, getenv, root, store)
+			signer, verifier, err := loadMutationSigning(ctx, getenv, root, store, nil)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -76,7 +76,7 @@ func BenchmarkCheckpointReceiptHistory(b *testing.B) {
 			b.Run("startup", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					if _, _, _, err := loadMutationSigning(ctx, getenv, root, store); err != nil {
+					if _, _, err := loadMutationSigning(ctx, getenv, root, store, nil); err != nil {
 						b.Fatal(err)
 					}
 				}

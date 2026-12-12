@@ -4,9 +4,20 @@
 package datadir
 
 import (
-	"fmt"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"path/filepath"
 )
+
+// ErrNoDataDir is matched (errors.Is) by every Base failure.
+var ErrNoDataDir = errors.New("datadir: no data dir")
+
+// noDataDir carries a Base failure's text and reports ErrNoDataDir.
+type noDataDir string
+
+func (e noDataDir) Error() string        { return string(e) }
+func (e noDataDir) Is(target error) bool { return target == ErrNoDataDir }
 
 // Base resolves the per-user data dir base ($XDG_DATA_HOME if absolute, else
 // $HOME/.local/share). A relative XDG_DATA_HOME is ignored; a relative or
@@ -21,12 +32,12 @@ func Base(getenv func(string) string) (string, error) {
 		home := getenv("HOME")
 		if home == "" {
 			if relativeXDG {
-				return "", fmt.Errorf("golem: cannot locate session data dir (XDG_DATA_HOME is relative and HOME unset)")
+				return "", noDataDir("golem: cannot locate session data dir (XDG_DATA_HOME is relative and HOME unset)")
 			}
-			return "", fmt.Errorf("golem: cannot locate session data dir (HOME and XDG_DATA_HOME unset)")
+			return "", noDataDir("golem: cannot locate session data dir (HOME and XDG_DATA_HOME unset)")
 		}
 		if !filepath.IsAbs(home) {
-			return "", fmt.Errorf("golem: cannot locate session data dir (HOME is relative)")
+			return "", noDataDir("golem: cannot locate session data dir (HOME is relative)")
 		}
 		dir = filepath.Join(home, ".local", "share")
 	}
@@ -41,4 +52,15 @@ func SessionDBPath(getenv func(string) string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(base, "golem", "sessions.db"), nil
+}
+
+// WorkspaceKey returns the on-disk identifier for a canonical workspace root.
+func WorkspaceKey(canonicalRoot string) string {
+	sum := sha256.Sum256([]byte(canonicalRoot))
+	return hex.EncodeToString(sum[:8])
+}
+
+// CheckpointDBPath locates the checkpoint ledger for a canonical workspace root.
+func CheckpointDBPath(base, canonicalRoot string) string {
+	return filepath.Join(base, "golem", "checkpoints", WorkspaceKey(canonicalRoot)+".db")
 }

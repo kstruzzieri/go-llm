@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -120,7 +121,7 @@ func TestValidateFlagsProfile(t *testing.T) {
 	}
 }
 
-// resolveArgs mirrors run: parse, then task/goal/one-shot normalization, then
+// resolveArgs mirrors run: parse, then normalizeFlags, then
 // resolution. It skips validateFlags on purpose so a selector can be set alone
 // (-scratch without -allow-exec), which isolates each trustedOptIn row.
 func resolveArgs(t *testing.T, args ...string) (golemruntime.Profile, string) {
@@ -129,10 +130,9 @@ func resolveArgs(t *testing.T, args ...string) (golemruntime.Profile, string) {
 	if err != nil {
 		t.Fatalf("parseFlags(%q) = %v", args, err)
 	}
-	f, _ = applyTaskMode(f)
-	f, _ = applyGoalMode(f)
-	f, _ = applyOneShotMode(f)
-	return resolveProfile(f)
+	f, _, _ = normalizeFlags(f)
+	p, notice, _ := resolveProfile(f)
+	return p, notice
 }
 
 func TestResolveProfile(t *testing.T) {
@@ -239,6 +239,35 @@ func TestValidateFlagsSandbox(t *testing.T) {
 		{"network without sandbox", []string{"-sandbox-network", "denied"}, networkNative},
 		{"network with host", []string{"-sandbox", "host", "-sandbox-network", "allowed"}, networkNative},
 		{"inspect seatbelt", []string{"-profile", "inspect", "-sandbox", "seatbelt"}, inspectSandbox},
+
+		// #722, #883: -sandbox-read-root, -sandbox-env and -sandbox-temp-env
+		// work on both seatbelt and bwrap; -sandbox-developer-dir is seatbelt
+		// only. Validation parses -sandbox-env's shape and leaves its table
+		// to the library.
+		{"seatbelt toolchain", []string{"-sandbox", "seatbelt", "-sandbox-read-root", "/a", "-sandbox-read-root", "/b",
+			"-sandbox-env", "GOPROXY=off", "-sandbox-env", "GOFLAGS=", "-sandbox-temp-env", "GOCACHE", "-sandbox-developer-dir"}, ""},
+		{"bwrap toolchain", []string{"-sandbox", "bwrap", "-sandbox-read-root", "/a", "-sandbox-read-root", "/b",
+			"-sandbox-env", "GOPROXY=off", "-sandbox-env", "GOFLAGS=", "-sandbox-temp-env", "GOCACHE"}, ""},
+		{"env without equals", []string{"-sandbox", "seatbelt", "-sandbox-env", "GOPROXY"}, "golem: -sandbox-env must be NAME=VALUE"},
+		{"bwrap env without equals", []string{"-sandbox", "bwrap", "-sandbox-env", "GOPROXY"}, "golem: -sandbox-env must be NAME=VALUE"},
+		// An empty value (an unset variable, a failed $(go env GOROOT)) is
+		// refused, never resolved: filepath.Abs("") is the working directory.
+		{"empty read root", []string{"-sandbox", "seatbelt", "-sandbox-read-root", "/a", "-sandbox-read-root", ""}, "golem: -sandbox-read-root must not be empty"},
+		{"bwrap empty read root", []string{"-sandbox", "bwrap", "-sandbox-read-root", ""}, "golem: -sandbox-read-root must not be empty"},
+		{"empty env", []string{"-sandbox", "seatbelt", "-sandbox-env", ""}, "golem: -sandbox-env must not be empty"},
+		{"empty temp env", []string{"-sandbox", "seatbelt", "-sandbox-temp-env", ""}, "golem: -sandbox-temp-env must not be empty"},
+	}
+	for _, tool := range [][]string{
+		{"-sandbox-read-root", "/a"}, {"-sandbox-env", "GOPROXY=off"}, {"-sandbox-temp-env", "GOCACHE"},
+	} {
+		want := "golem: " + tool[0] + " requires -sandbox seatbelt or -sandbox bwrap"
+		for _, sel := range [][]string{nil, {"-sandbox", "host"}} {
+			rows = append(rows, row{tool[0] + " with " + fmt.Sprint(sel), append(slices.Clone(sel), tool...), want})
+		}
+	}
+	for _, sel := range [][]string{nil, {"-sandbox", "host"}, {"-sandbox", "bwrap"}} {
+		rows = append(rows, row{"-sandbox-developer-dir with " + fmt.Sprint(sel), append(slices.Clone(sel), "-sandbox-developer-dir"),
+			"golem: -sandbox-developer-dir requires -sandbox seatbelt"})
 	}
 	for _, rt := range []string{"seatbelt", "bwrap"} {
 		for _, sel := range trustedSelectors {
@@ -320,6 +349,16 @@ func TestResolveSandbox(t *testing.T) {
 			agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeSeatbelt}},
 		{"bwrap allowed", flags{sandbox: "bwrap", sandboxSet: true, sandboxNetwork: "allowed", sandboxNetworkSet: true},
 			agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeBwrap, AllowNetwork: true}},
+		// #722: roots pass through as typed and the developer directory stays
+		// unset: run resolves both once, since this function runs twice.
+		{"seatbelt toolchain", flags{sandbox: "seatbelt", sandboxSet: true, sandboxReadRoots: stringSliceFlag{"/b", "/a"},
+			sandboxEnv: stringSliceFlag{"GOPROXY=off", "GOMODCACHE=/a/m=x"}, sandboxTempEnv: stringSliceFlag{"GOCACHE"}, sandboxDeveloperDir: true},
+			agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeSeatbelt, ReadOnlyRoots: []string{"/b", "/a"},
+				Env: []agenttools.SandboxEnv{{Name: "GOPROXY", Value: "off"}, {Name: "GOMODCACHE", Value: "/a/m=x"}}, TempEnv: []string{"GOCACHE"}}},
+		{"bwrap toolchain", flags{sandbox: "bwrap", sandboxSet: true, sandboxReadRoots: stringSliceFlag{"/usr/local/go"},
+			sandboxEnv: stringSliceFlag{"GOPROXY=off", "GOMODCACHE=/usr/local/go/mod"}, sandboxTempEnv: stringSliceFlag{"GOCACHE"}},
+			agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeBwrap, ReadOnlyRoots: []string{"/usr/local/go"},
+				Env: []agenttools.SandboxEnv{{Name: "GOPROXY", Value: "off"}, {Name: "GOMODCACHE", Value: "/usr/local/go/mod"}}, TempEnv: []string{"GOCACHE"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := resolveSandbox(tc.f); !reflect.DeepEqual(got, tc.want) {
@@ -380,6 +419,12 @@ func TestRenderPermissionsFormat(t *testing.T) {
 		{"native without limits", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: read,
 			Command: golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "allowed"}, Verification: golemruntime.Verification{State: "none"}},
 			"permissions: profile=trusted tools=read_file,list commands=seatbelt network=allowed limits= scratch=off verification=none"},
+		{"native toolchain", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: read,
+			Command: golemruntime.CommandPermissions{Runtime: "seatbelt", Network: "denied", Limits: []string{"L1"},
+				ReadOnlyRoots: []string{"/opt/go", "/opt/mod cache"}, DeveloperDirectory: "/Library/Developer/CommandLineTools",
+				Env: []string{"GOCACHE=<private temp>/gocache", "GOPROXY=off"}},
+			Verification: golemruntime.Verification{State: "none"}},
+			`permissions: profile=trusted tools=read_file,list commands=seatbelt network=denied limits=L1 read-only-roots=["/opt/go", "/opt/mod cache"] developer-dir="/Library/Developer/CommandLineTools" env=["GOCACHE=<private temp>/gocache", "GOPROXY=off"] scratch=off verification=none`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := renderPermissions(tc.ep); got != tc.want {
@@ -417,6 +462,10 @@ func TestParseFlags_SandboxHelp(t *testing.T) {
 	for _, want := range []string{
 		"  -sandbox string\n    \tcommand sandbox for Trusted sessions: host (default), seatbelt (macOS) or bwrap (Linux); fails closed when unavailable; does not confine /consult, git context, MCP servers or the /edit editor\n",
 		"  -sandbox-network string\n    \tnetwork policy for -sandbox seatbelt|bwrap: denied (default) or allowed\n",
+		"  -sandbox-read-root value\n    \tread-only toolchain directory for -sandbox seatbelt|bwrap commands (repeatable): readable and runnable, never writable; resolved to its canonical spelling at startup; refused if it overlaps the workspace or a credential or data store\n",
+		"  -sandbox-env value\n    \tset NAME=VALUE for -sandbox seatbelt|bwrap commands (repeatable) from a closed table: GOMODCACHE=<path inside a -sandbox-read-root>, GOPROXY=off, GOTOOLCHAIN=local, GOFLAGS=-buildvcs=false\n",
+		"  -sandbox-temp-env value\n    \tpoint NAME into each -sandbox seatbelt|bwrap command's private temp (repeatable) from a closed table: GOCACHE (<private temp>/gocache)\n",
+		"  -sandbox-developer-dir\n    \tfor -sandbox seatbelt: declare the standalone Command Line Tools read-only (requires xcode-select to select them), so git, python3 and Go's VCS stamping run, and set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null and PYTHONDONTWRITEBYTECODE=1\n",
 	} {
 		if !strings.Contains(string(help), want) {
 			t.Fatalf("help lacks %q:\n%s", want, help)
@@ -457,6 +506,125 @@ func TestNativeProbeBeforeResources(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("XDG_DATA_HOME has %d entries (first %q), want none", len(entries), entries[0].Name())
+	}
+}
+
+func TestPermissionsQuoteMarkFloods(t *testing.T) {
+	path := "/toolchain/b" + strings.Repeat("\u0301", 8)
+	got := renderPermissions(golemruntime.EffectivePermissions{Command: golemruntime.CommandPermissions{
+		Runtime: "seatbelt", ReadOnlyRoots: []string{path}, DeveloperDirectory: path, Env: []string{"GOMODCACHE=" + path},
+	}})
+	want := "/toolchain/b\u0301\u0301" + strings.Repeat(`\u0301`, 6)
+	if strings.Count(got, want) != 3 || strings.Contains(got, path) {
+		t.Errorf("permissions = %s", got)
+	}
+}
+
+// TestRunDeclaresToolchainOnce: run resolves each -sandbox-read-root to its
+// canonical spelling (a symlink to the real directory), respells a GOMODCACHE
+// typed through a root the same way, and asks for the active developer
+// directory exactly once, although resolveSandbox runs twice; the startup
+// probe receives that one policy. A GOMODCACHE outside every typed root
+// passes through unchanged, and the library then refuses it. A root or
+// developer directory that cannot be resolved stops run before the probe.
+// Portable: both backend seams are stubbed, and the missing config stops a
+// good run.
+func TestRunDeclaresToolchainOnce(t *testing.T) {
+	const devDir = "/Library/Developer/CommandLineTools"
+	devFailed := errors.New("no developer directory")
+	real := canonicalDir(t, t.TempDir())
+	link := filepath.Join(t.TempDir(), "toolchain")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	// A sibling sharing the link's name as a prefix: lexically outside it.
+	outside := link + "x/mod"
+	for _, tc := range []struct {
+		name        string
+		root, gomod string
+		devErr      error
+		wantGomod   string
+		wantErr     string // "" means the policy reaches the probe
+	}{
+		{"resolved", link, filepath.Join(link, "mod"), nil, filepath.Join(real, "mod"), ""},
+		{"parent after symlink", link + "/..", real, nil, "",
+			"golem: -sandbox-read-root: " + agenttools.ErrSandboxPolicy.Error() + ": toolchain root must not contain a '..' component"},
+		{"module cache is the root", link, link, nil, real, ""},
+		{"module cache outside every root", link, outside, nil, outside, ""},
+		{"missing root", filepath.Join(real, "missing"), filepath.Join(real, "missing"), nil, "", "golem: -sandbox-read-root: "},
+		{"developer directory fails", link, link, devFailed, "", "golem: -sandbox-developer-dir: no developer directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateRunEnv(t)
+			var probes []agenttools.SandboxConfig
+			savedProbe, savedDev := validateSandbox, activeDeveloperDirectory
+			t.Cleanup(func() { validateSandbox, activeDeveloperDirectory = savedProbe, savedDev })
+			validateSandbox = func(cfg agenttools.SandboxConfig, _ string) error {
+				probes = append(probes, cfg)
+				return nil
+			}
+			devCalls := 0
+			activeDeveloperDirectory = func(context.Context) (string, error) {
+				devCalls++
+				return devDir, tc.devErr
+			}
+			stdin, stdout, stderr := runTestFiles(t)
+			err := run([]string{"-config", filepath.Join(t.TempDir(), "missing-models.json"), "-root", t.TempDir(),
+				"-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context",
+				"-sandbox", "seatbelt", "-sandbox-read-root", tc.root, "-sandbox-env", "GOPROXY=off",
+				"-sandbox-env", "GOMODCACHE=" + tc.gomod, "-sandbox-temp-env", "GOCACHE", "-sandbox-developer-dir"}, stdin, stdout, stderr)
+			if tc.wantErr != "" {
+				if err == nil || !strings.HasPrefix(err.Error(), tc.wantErr) || len(probes) != 0 {
+					t.Fatalf("run = %v with %d probes, want %q before any probe", err, len(probes), tc.wantErr)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "golem: load config") {
+				t.Fatalf("run = %v, want the missing config's error after the sandbox checks", err)
+			}
+			if devCalls != 1 {
+				t.Fatalf("ActiveDeveloperDirectory calls = %d, want 1", devCalls)
+			}
+			want := []agenttools.SandboxConfig{{Runtime: agenttools.SandboxRuntimeSeatbelt, ReadOnlyRoots: []string{real},
+				DeveloperDirectory: devDir, Env: []agenttools.SandboxEnv{{Name: "GOPROXY", Value: "off"}, {Name: "GOMODCACHE", Value: tc.wantGomod}},
+				TempEnv: []string{"GOCACHE"}}}
+			if !reflect.DeepEqual(probes, want) {
+				t.Fatalf("probes = %+v, want %+v", probes, want)
+			}
+			// The real check refuses a module cache outside every root by its
+			// pure table check, before any backend: on every OS, value-free.
+			verr := agenttools.ValidateSandbox(probes[0], t.TempDir())
+			if refused := verr != nil && strings.Contains(verr.Error(), "GOMODCACHE must be a clean absolute path inside a declared root"); refused != (tc.wantGomod == outside) {
+				t.Fatalf("ValidateSandbox = %v, want a GOMODCACHE refusal only for the module cache outside every root", verr)
+			}
+			if verr != nil && strings.Contains(verr.Error(), outside) {
+				t.Fatalf("ValidateSandbox echoed the refused value: %v", verr)
+			}
+		})
+	}
+}
+
+// rebaseUnderRoot respells only clean absolute paths lexically in a typed
+// root, under the longest such root: an inner root may be a link of its own,
+// and the longest match is where the path resolves.
+func TestRebaseUnderRoot(t *testing.T) {
+	typed := []string{"/t", "/t/inner", "/u"}
+	canon := []string{"/c", "/elsewhere", "/u"}
+	for _, tc := range []struct{ in, want string }{
+		{"/t", "/c"},
+		{"/t/mod", "/c/mod"},
+		{"/t/inner/mod", "/elsewhere/mod"},
+		{"/t/innerx/mod", "/c/innerx/mod"},
+		{"/tx/mod", "/tx/mod"},
+		{"/u/mod", "/u/mod"},
+		{"/other/mod", "/other/mod"},
+		{"t/mod", "t/mod"},
+		{"/t/../etc", "/t/../etc"},
+		{"/t/mod/", "/t/mod/"},
+	} {
+		if got := rebaseUnderRoot(tc.in, typed, canon); got != tc.want {
+			t.Errorf("rebaseUnderRoot(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
@@ -533,7 +701,9 @@ func TestInspectStartupCapabilities(t *testing.T) {
 	stdin, stdout, stderr := stdinFileWith(t, "/remember x\n/tools\n")
 	var sess *replSession
 	var perms golemruntime.EffectivePermissions
-	err = run(args, stdin, stdout, stderr, runHooks{
+	// #857: -v, so the memory line and any retrieve line (both details now)
+	// are on stderr for the checks below.
+	err = run(append(append([]string{}, args...), "-v"), stdin, stdout, stderr, runHooks{
 		afterSessionReady: func(s *replSession) error {
 			sess = s
 			perms = s.runtime.EffectivePermissions()
@@ -547,7 +717,7 @@ func TestInspectStartupCapabilities(t *testing.T) {
 		t.Fatal("session was not captured")
 	}
 	errOut := readRunTestFile(t, stderr)
-	if strings.Contains(errOut, "Allow this session") || strings.Contains(errOut, "embeddings.invalid") {
+	if strings.Contains(errOut, "Send data to") || strings.Contains(errOut, "embeddings.invalid") {
 		t.Fatalf("inspect startup asked about the embedding destination:\n%s", errOut)
 	}
 	if perms.Profile != golemruntime.ProfileInspect || sess.profile != golemruntime.ProfileInspect {
@@ -567,7 +737,7 @@ func TestInspectStartupCapabilities(t *testing.T) {
 	if strings.Contains(sess.baseSystem, fragment) || sess.sysInputs.memory {
 		t.Fatalf("inspect system prompt advertises memory_search:\n%s", sess.baseSystem)
 	}
-	for _, unwanted := range []string{"retrieve unavailable", "retrieve:", "retrieve auto-index", "retrieve disabled"} {
+	for _, unwanted := range []string{"retrieve unavailable", "retrieve:", "retrieve auto-index", "warning: automatic workspace index", "retrieve disabled", "retrieval is off"} {
 		if strings.Contains(errOut, unwanted) {
 			t.Errorf("stderr carries %q under inspect:\n%s", unwanted, errOut)
 		}
@@ -609,22 +779,23 @@ func TestInspectSilencesAutoIndexPathWarning(t *testing.T) {
 			if !errors.Is(err, errStop) {
 				t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
 			}
-			if got := strings.Contains(readRunTestFile(t, stderr), "retrieve auto-index disabled"); got != tc.want {
+			if got := strings.Contains(flat(readRunTestFile(t, stderr)), "the automatic workspace index"); got != tc.want {
 				t.Fatalf("auto-index path warning = %t, want %t\nstderr:\n%s", got, tc.want, readRunTestFile(t, stderr))
 			}
 		})
 	}
 }
 
+// #857: the permissions line is a -v detail printed at the transition, so the
+// REPL runs to its scripted EOF with -v.
 func TestStartupNoticeInspectNamesTrustedRestore(t *testing.T) {
 	isolateRunEnv(t)
 	configPath, root := writeRunLifecycleConfig(t)
 	stdin, stdout, stderr := runTestFiles(t)
-	errStop := errors.New("stop at session ready")
 	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe",
-		"-no-session", "-no-memory", "-no-project-context"}, stdin, stdout, stderr,
-		runHooks{afterSessionReady: func(*replSession) error { return errStop }})
-	if !errors.Is(err, errStop) {
+		"-no-session", "-no-memory", "-no-project-context", "-v"}, stdin, stdout, stderr,
+		runHooks{startAutoIndex: func() func() { return func() {} }})
+	if err != nil {
 		t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
 	}
 	lines := stderrLines(t, stderr)
@@ -644,29 +815,42 @@ func TestStartupNoticeInspectNamesTrustedRestore(t *testing.T) {
 
 func TestStartupNoticeTrustedHost(t *testing.T) {
 	const host = "commands=host (unsandboxed; runs with the host user's filesystem and network authority)"
+	// #857: the REPL discloses host commands and the selection in the golem
+	// section's commands and profile rows, in the default view, and the full
+	// permissions line as a -v detail; both print at the transition, so each
+	// run goes to its scripted EOF.
 	t.Run("selected by -allow-exec", func(t *testing.T) {
-		isolateRunEnv(t)
-		configPath, root := writeRunLifecycleConfig(t)
-		stdin, stdout, stderr := runTestFiles(t)
-		errStop := errors.New("stop at session ready")
-		var got golemruntime.Profile
-		err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe",
-			"-no-session", "-no-memory", "-no-rag", "-no-project-context", "-allow-exec"}, stdin, stdout, stderr,
-			runHooks{afterSessionReady: func(s *replSession) error { got = s.profile; return errStop }})
-		if !errors.Is(err, errStop) {
-			t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
+		start := func(t *testing.T, extra ...string) []string {
+			t.Helper()
+			isolateRunEnv(t)
+			configPath, root := writeRunLifecycleConfig(t)
+			stdin, stdout, stderr := runTestFiles(t)
+			var got golemruntime.Profile
+			err := run(append([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe",
+				"-no-session", "-no-memory", "-no-rag", "-no-project-context", "-allow-exec"}, extra...), stdin, stdout, stderr,
+				runHooks{afterSessionReady: func(s *replSession) error { got = s.profile; return nil }, startAutoIndex: func() func() { return func() {} }})
+			if err != nil {
+				t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
+			}
+			if got != golemruntime.ProfileTrusted {
+				t.Fatalf("session profile = %s, want trusted", got)
+			}
+			return stderrLines(t, stderr)
 		}
-		if got != golemruntime.ProfileTrusted {
-			t.Fatalf("session profile = %s, want trusted", got)
-		}
-		lines := stderrLines(t, stderr)
+		// The default view: the required host disclosure and the selection.
+		lines := start(t)
 		for _, want := range []string{
-			"profile: trusted (selected by -allow-exec)",
-			"permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command " + host + " scratch=off verification=absent",
+			"commands   not sandboxed: commands run with your files and network",
+			"profile    trusted (-allow-exec)",
 		} {
 			if !slices.Contains(lines, want) {
-				t.Errorf("stderr lines = %q, want %q", lines, want)
+				t.Errorf("default stderr lines = %q, want %q", lines, want)
 			}
+		}
+		// -v adds the full permissions line.
+		lines = start(t, "-v")
+		if want := "permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command " + host + " scratch=off verification=absent"; !slices.Contains(lines, want) {
+			t.Errorf("-v stderr lines = %q, want %q", lines, want)
 		}
 	})
 	t.Run("one-shot json keeps the record clean", func(t *testing.T) {
@@ -677,8 +861,9 @@ func TestStartupNoticeTrustedHost(t *testing.T) {
 		}))
 		t.Cleanup(server.Close)
 		stdin, stdout, stderr := runTestFiles(t)
+		// #857: -v, where the permissions line is now.
 		err := run([]string{"-config", configPath, "-root", root, "-base-url", server.URL, "-no-probe", "-no-cap-probe",
-			"-no-rag", "-no-project-context", "-profile", "trusted", "-p", "hi", "-output-format", "json"},
+			"-no-rag", "-no-project-context", "-profile", "trusted", "-p", "hi", "-output-format", "json", "-v"},
 			stdin, stdout, stderr)
 		if err != nil {
 			t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
@@ -729,19 +914,21 @@ func TestAgentflowModesPrintNoProfileNotice(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			stdin, stdout, stderr := runTestFiles(t)
-			errStop := errors.New("stop at session ready")
 			var got golemruntime.Profile
+			// #857: the profile and permissions lines would print at the
+			// transition, with -v, so the run goes past it; the AgentFlow
+			// invocation after it may fail, which is not under test.
 			args := append([]string{"-config", configPath, "-root", root, "-base-url", server.URL,
-				"-no-probe", "-no-cap-probe", "-no-project-context"}, tc.args...)
-			err := run(args, stdin, stdout, stderr, runHooks{afterSessionReady: func(s *replSession) error {
+				"-no-probe", "-no-cap-probe", "-no-project-context", "-v"}, tc.args...)
+			_ = run(args, stdin, stdout, stderr, runHooks{afterSessionReady: func(s *replSession) error {
 				got = s.runtime.EffectivePermissions().Profile
-				return errStop
-			}})
-			if !errors.Is(err, errStop) {
-				t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
-			}
+				return nil
+			}, startAutoIndex: func() func() { return func() {} }})
 			if got != golemruntime.ProfileTrusted {
-				t.Fatalf("agentflow runtime profile = %s, want trusted", got)
+				t.Fatalf("agentflow runtime profile = %s, want trusted\nstderr:\n%s", got, readRunTestFile(t, stderr))
+			}
+			if !strings.Contains(readRunTestFile(t, stderr), "── details") {
+				t.Fatalf("the run never reached the transition:\n%s", readRunTestFile(t, stderr))
 			}
 			for _, line := range stderrLines(t, stderr) {
 				if strings.HasPrefix(line, "permissions:") || strings.HasPrefix(line, "profile:") {

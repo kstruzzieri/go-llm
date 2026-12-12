@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kstruzzieri/go-llm/conversation"
+	"github.com/kstruzzieri/go-llm/internal/secretscan"
+	"github.com/kstruzzieri/go-llm/internal/sqlitetest"
 )
 
 type fakeConversationStore struct {
@@ -190,8 +193,9 @@ func TestConversationToTraceDeduplicatesRepeatedSystemMessages(t *testing.T) {
 // conversations DB that predates the rendered_messages column: capture must
 // detect its absence and read the canonical messages without erroring.
 func TestCaptureFallsBackToMessagesWhenNoRenderedColumn(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	path := filepath.Join(t.TempDir(), "legacy.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, path, ""))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
@@ -393,8 +397,9 @@ func TestCaptureLimitCountsWrittenTraces(t *testing.T) {
 }
 
 func TestRunCaptureDoesNotMigrateSourceDB(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	dbPath := filepath.Join(t.TempDir(), "source.sqlite")
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatalf("open source db: %v", err)
 	}
@@ -440,7 +445,7 @@ func TestRunCaptureDoesNotMigrateSourceDB(t *testing.T) {
 		t.Fatalf("written = %#v, want 1 trace", result.Written)
 	}
 
-	db, err = sql.Open("sqlite", dbPath)
+	db, err = sql.Open("sqlite", sqlitetest.FileURI(t, dbPath, ""))
 	if err != nil {
 		t.Fatalf("reopen source db: %v", err)
 	}
@@ -463,9 +468,10 @@ func TestRunCaptureDoesNotMigrateSourceDB(t *testing.T) {
 // would fold the WAL into the main file and delete it. Capture must still read
 // the row that lives only in the WAL.
 func TestRunCaptureLeavesUncheckpointedWALUntouched(t *testing.T) {
+	t.Setenv("GODEBUG", "urlmaxqueryparams=0")
 	ctx := context.Background()
 	src := filepath.Join(t.TempDir(), "src.db")
-	w, err := sql.Open("sqlite", src)
+	w, err := sql.Open("sqlite", sqlitetest.FileURI(t, src, ""))
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}
@@ -551,6 +557,278 @@ private key body
 		if !strings.Contains(got, want) {
 			t.Fatalf("redacted text %q missing %q", got, want)
 		}
+	}
+}
+
+// TestRedactorFindsCredentialBehindEarlierLabel pins that a credential is gone
+// from captured text when it begins inside text an earlier label, prefix or
+// key block already claimed (#934). The patterns alone miss these: a match
+// takes the second label as the first one's value and leaves what follows it.
+func TestRedactorFindsCredentialBehindEarlierLabel(t *testing.T) {
+	token := "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0"
+	body := "aB3dE7fG9hJ2" + "kL4mN6"
+	begin, end := "-----BEGIN "+"PRIVATE KEY-----", "-----END "+"PRIVATE KEY-----"
+	for _, tc := range []struct{ name, input, secret string }{
+		{"bearer label twice", "Bearer Bearer " + token, token},
+		{"bearer label inside the first value", "Bearer x.Bearer " + token, token},
+		{"authorization header with the label twice", "Authorization: Bearer Bearer " + token, token},
+		{"assignment key twice", "token: token: " + token, token},
+		{"npm prefix twice", "npm_npm_" + body, body},
+		// The key block's last dash hides the prefix until the block is
+		// replaced, and the underscore after the token hides it from the
+		// token pattern.
+		{"token after a key block and before an underscore", begin + "\nk\n" + end + "xoxb-" + token + "_x", token},
+		{"npm token between underscores", "x_npm_" + body + "_y", body},
+		// The token pattern takes the underscore and what follows it; the
+		// scanner's token stops before the underscore.
+		{"token with an underscore tail", "ghp_" + body + "_hunter2", "hunter2"},
+		{"key block sharing the previous block's dashes", begin + "\nfirst\n" + end + begin[5:] + "\nsecond-key-body\n" + end, "second-key-body"},
+		// The key pattern closes a block at any END line; the scanner needs
+		// the same label on both lines and reports the inner block only.
+		{"key block closed by another label's END line", "-----BEGIN " + "RSA PRIVATE KEY-----\nfirst-key-body\n" + begin + "\nk\n" + end, "first-key-body"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := defaultRedactor().Redact(tc.input); strings.Contains(got, tc.secret) {
+				t.Errorf("Redact left the credential in place: %q", got)
+			}
+			// Tool-call arguments reach the redactor one decoded string at a time.
+			raw, err := json.Marshal(map[string]string{"note": tc.input})
+			if err != nil {
+				t.Fatal(err)
+			}
+			args, err := redactRawJSON(raw, defaultRedactor())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(args), tc.secret) {
+				t.Errorf("redactRawJSON left the credential in place: %s", args)
+			}
+		})
+	}
+}
+
+// TestRedactorFindsValueBehindConsumedLabel pins that a label's value is gone
+// when a pattern rewrites the label before its own pattern reads it, whatever
+// the value's length: the label sits in another label's value, or ends in the
+// colon a path match drops. A key joined to a provider token keeps the old
+// result (#934).
+func TestRedactorFindsValueBehindConsumedLabel(t *testing.T) {
+	body := "aB3dE7fG9hJ2" + "kL4mN6"
+	for _, tc := range []struct{ name, input, secret string }{
+		{"bearer label twice", "Bearer Bearer short12", "short12"},
+		{"bearer label inside a bearer value", "Bearer x.Bearer short12", "short12"},
+		{"assignment key twice", "password: password: hunter2", "hunter2"},
+		{"three keys in a row", "token: password: api_key: zzz9", "zzz9"},
+		{"quoted key inside a quoted value", `token="password: hunter2"`, "hunter2"},
+		{"key ends an assignment value before a quote", `token=password="hunter2"`, "hunter2"},
+		{"authorization label twice", "Authorization: Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"},
+		{"authorization label twice without spaces", "Authorization:Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"},
+		{"bearer label twice in a header", "Authorization: Bearer Bearer short12", "short12"},
+		{"key inside a header value", "Authorization: x password: hunter2", "hunter2"},
+		{"key joined to the header label", "Authorization:password : hunter2", "hunter2"},
+		{"key inside a bearer value", "Bearer password: hunter2", "hunter2"},
+		{"key and separator inside a bearer value", "Bearer token=abc12", "abc12"},
+		// The path match drops the colon, and the label with it.
+		{"key ends a path", "/home/me/token: hunter2", "hunter2"},
+		{"header label ends a path", "/home/me/Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"},
+		{"key joined to a provider token", "ghp_" + body + "token: hunter2", "hunter2"},
+		{"key joined to a provider token by a dash", "sk-" + body + "-password: hunter2", "hunter2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := defaultRedactor().Redact(tc.input); strings.Contains(got, tc.secret) {
+				t.Errorf("Redact left the value in place: %q", got)
+			}
+		})
+	}
+}
+
+// TestRedactorWritesOnePlaceholderForWhatItTakesOut pins the whole output where
+// Redact takes out what the patterns left: one placeholder for each run, with
+// everything the patterns wrote still in place.
+func TestRedactorWritesOnePlaceholderForWhatItTakesOut(t *testing.T) {
+	begin, end := "-----BEGIN "+"PRIVATE KEY-----", "-----END "+"PRIVATE KEY-----"
+	for _, tc := range []struct{ input, want string }{
+		{"Bearer Bearer short12", "Bearer [REDACTED_SECRET] [REDACTED_SECRET]"},
+		{"password: password: hunter2 and more", "password: [REDACTED_SECRET] [REDACTED_SECRET] and more"},
+		{begin + "\nfirst\n" + end + begin[5:] + "\nsecond\n" + end + "\nafter", "[REDACTED_SECRET][REDACTED_SECRET]\nafter"},
+	} {
+		if got := defaultRedactor().Redact(tc.input); got != tc.want {
+			t.Errorf("Redact(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+// TestRedactorKeepsOrdinaryLabelOutput pins the output for labels no earlier
+// step rewrites, nested ones included: finding consumed labels must leave
+// these as they were.
+func TestRedactorKeepsOrdinaryLabelOutput(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"Authorization: Bearer abc", "Authorization: [REDACTED_SECRET]"},
+		{"Authorization: Basic abc xyz", "Authorization: [REDACTED_SECRET] xyz"},
+		{"token: Bearer abc", "token: [REDACTED_SECRET] [REDACTED_SECRET]"},
+		{"bearer   abc", "Bearer [REDACTED_SECRET]"},
+		{"token=token=x", "token=[REDACTED_SECRET]"},
+		{"password=secret=abc", "password=[REDACTED_SECRET]"},
+		{"token: Authorization: Basic abc xyz", "token: [REDACTED_SECRET] [REDACTED_SECRET] xyz"},
+		{"https://x-access-token:abc@github.com/o/r.git", "https://[REDACTED_SECRET]@github.com/o/r.git"},
+		{`{"api_key": "abc", "note": "x"}`, `{"api_key": "[REDACTED_SECRET]", "note": "x"}`},
+		{"/home/me/bearer abc", "[REDACTED_PATH]/Bearer [REDACTED_SECRET]"},
+		{"/home/me/token=abc", "[REDACTED_PATH]/token=[REDACTED_SECRET]"},
+		{"see /home/me/notes.txt: token: abc", "see [REDACTED_PATH]/notes.txt token: [REDACTED_SECRET]"},
+		// The scanner's other rules are not applied. A long token keeps its
+		// rewritten label, a key block is one placeholder with no line breaks,
+		// and a run of digits the scanner would call a payment card stays:
+		// about one millisecond timestamp in ten passes the card checksum.
+		{"bearer   aB3dE7fG9hJ2" + "kL4mN6pQ8rS0", "Bearer [REDACTED_SECRET]"},
+		{"-----BEGIN " + "RSA PRIVATE KEY-----\nabc\ndef\n-----END " + "RSA PRIVATE KEY-----\nafter", "[REDACTED_SECRET]\nafter"},
+		{"at 1796896132437 id 45320198" + "76543215 or 4532 0198 7654 3215", "at 1796896132437 id 45320198" + "76543215 or 4532 0198 7654 3215"},
+		// The scanner reports these quoted values as one finding with the key
+		// block in it. Only the block is taken from it, not the surrounding text,
+		// even when that text carries partial PEM markers or dashes.
+		{`secret: "-----BEGIN ` + "PRIVATE KEY-----\nk\n-----END " + `PRIVATE KEY----- token" : hunter2`, `secret: "[REDACTED_SECRET] token" : [REDACTED_SECRET]`},
+		{`secret: "-----BEGIN ` + "PRIVATE KEY-----\nk\n-----END " + `PRIVATE KEY----- note abcdef123456 -----"`, `secret: "[REDACTED_SECRET] note abcdef123456 -----"`},
+		{`secret: "prefix -----BEGIN note -----BEGIN ` + "PRIVATE KEY-----\nk\n-----END " + `PRIVATE KEY-----"`, `secret: "[REDACTED_SECRET] -----BEGIN note [REDACTED_SECRET]"`},
+		// A value that is part of a path keeps the file name the path
+		// pattern leaves: its label is not one a pattern rewrites.
+		{"/home/me/token=abc/notes.txt", "[REDACTED_PATH]/notes.txt"},
+		// The email pattern takes the address whole. Replacing the token in
+		// its first part before that would leave the rest of the address.
+		{"zebra9ghp_ghp_aB3dE7fG9hJ2" + "kL4mN6user@example.com", "[REDACTED_EMAIL]"},
+		// The second label's value lies inside the first one's, which the
+		// pattern replaces: replacing it here too would cost the word after.
+		{"Authorization:Authorization:Basic abc xyz", "Authorization: [REDACTED_SECRET] xyz"},
+	} {
+		if got := defaultRedactor().Redact(tc.input); got != tc.want {
+			t.Errorf("Redact(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+// consumedLabelValuesLongWay is consumedLabelValues with nothing saved: every
+// label's value is read with the pattern, and every label is compared with
+// every span.
+func consumedLabelValuesLongWay(s string) [][2]int {
+	var uses []labelUse
+	var rewritten, values [][2]int
+	for _, pass := range labelPasses {
+		for _, at := range pass.label.FindAllStringIndex(s, -1) {
+			if m := pass.value.FindStringSubmatchIndex(s[at[1]:]); m != nil {
+				uses = append(uses, labelUse{start: at[0], end: at[1], from: at[1] + m[2*pass.replace], to: at[1] + m[2*pass.replace+1]})
+				rewritten = append(rewritten, [2]int{at[1], at[1] + m[1]})
+			}
+		}
+	}
+	for _, at := range absolutePathPattern.FindAllStringIndex(s, -1) {
+		if kept := at[0] + len(strings.TrimRight(s[at[0]:at[1]], pathTrailing)); kept < at[1] {
+			rewritten = append(rewritten, [2]int{kept, at[1]})
+		}
+	}
+	for _, u := range uses {
+		if slices.ContainsFunc(rewritten, func(span [2]int) bool { return span[0] < u.end && u.start < span[1] }) {
+			values = append(values, [2]int{u.from, u.to})
+		}
+	}
+	return mergeSpans(values)
+}
+
+// redactorAtoms are the pieces FuzzRedactor builds its text from, so that
+// labels, separators, values and credentials meet in every order.
+var redactorAtoms = []string{
+	"Bearer", "bearer", "Authorization", "token", "password", "api_key", "Basic", " ", "\t", "\n", ":", "=", `"`, "'", ",", ";", "&", "}",
+	".", "/", "-", "_", "@", "x", "abc", "hunter2", "/home/me/", "https://", "[REDACTED_SECRET]", "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0", "ghp_" + "aB3dE7fG9hJ2" + "kL4mN6", "sk-", "45320198" + "76543215",
+	"npm_", "xoxb-", "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----", "BEGIN " + "PRIVATE KEY-----",
+}
+
+// patternsOnly is Redact as it was before #934: the patterns in turn, with
+// the regexp package's own replacing, and nothing else.
+func patternsOnly(r redactor, s string) string {
+	s = privateKeyPattern.ReplaceAllString(s, r.secretPlaceholder)
+	s = absolutePathPattern.ReplaceAllStringFunc(s, func(match string) string {
+		if base := pathBase(match); base != "" {
+			return r.pathPlaceholder + "/" + base
+		}
+		return r.pathPlaceholder
+	})
+	s = urlCredentialPattern.ReplaceAllString(s, "${1}"+r.secretPlaceholder+"@")
+	s = authHeaderPattern.ReplaceAllString(s, "Authorization: "+r.secretPlaceholder)
+	s = bearerPattern.ReplaceAllString(s, "Bearer "+r.secretPlaceholder)
+	s = secretPattern.ReplaceAllStringFunc(s, func(match string) string {
+		parts := secretPattern.FindStringSubmatch(match)
+		return parts[1] + parts[2] + r.secretPlaceholder + parts[4]
+	})
+	s = tokenValuePattern.ReplaceAllString(s, r.secretPlaceholder)
+	return emailPattern.ReplaceAllString(s, r.emailPlaceholder)
+}
+
+// FuzzRedactor reads the fuzzed bytes as text and as a sequence of
+// redactorAtoms. It checks consumedLabelValues against the long way; that
+// applyPatterns prints what the patterns alone print; that no value word
+// shows where the patterns alone hid it; and that the scanner reports no
+// provider token, Bearer token or private key in redacted text. A generic
+// assignment is not checked: the scanner can report one over placeholders and
+// the words around them.
+func FuzzRedactor(f *testing.F) {
+	token := "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0"
+	for _, seed := range []string{
+		"", "Bearer Bearer " + token, "token: token: " + token, "npm_npm_" + token, "x_npm_" + token + "_y", "xoxb-" + token[:10],
+		`secret = "` + token + " 45320198" + `76543215"`, "token=[REDACTED_SECRET]" + token,
+		// The token is reported only once the key block before it is replaced.
+		"-----BEGIN " + "PRIVATE KEY-----\nk\n-----END " + "PRIVATE KEY-----sk-" + token,
+	} {
+		f.Add([]byte(seed))
+	}
+	for _, seed := range [][]byte{{0, 7, 0, 7, 25}, {2, 10, 2, 10, 6, 7, 25}, {3, 11, 3, 11, 3, 11, 22}, {30, 3, 10, 7, 25}, {26, 3, 10, 7, 25}, {35, 9, 23, 9, 36, 37, 9, 29, 9, 36}, {33, 33, 29, 21, 23}} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var built strings.Builder
+		for _, b := range data {
+			built.WriteString(redactorAtoms[int(b)%len(redactorAtoms)])
+		}
+		r := defaultRedactor()
+		for _, input := range []string{string(data), built.String()} {
+			if got, want := mergeSpans(consumedLabelValues(input)), consumedLabelValuesLongWay(input); !slices.Equal(got, want) {
+				t.Fatalf("consumedLabelValues(%q) = %v, the long way gives %v", input, got, want)
+			}
+			before := patternsOnly(r, input)
+			if got := r.applyPatterns(input).text; got != before {
+				t.Fatalf("applyPatterns(%q) = %q, the patterns give %q", input, got, before)
+			}
+			redacted := r.Redact(input)
+			for _, finding := range secretscan.Scan(redacted) {
+				if finding.Kind != secretscan.SecretAssignment && finding.Kind != secretscan.PaymentCard {
+					t.Fatalf("Redact(%q) = %q, where the scanner reports a %s", input, redacted, finding.Kind)
+				}
+			}
+			for _, value := range []string{"hunter2", "abc", token} {
+				if strings.Count(redacted, value) > strings.Count(before, value) {
+					t.Fatalf("Redact(%q) = %q shows %q, which the patterns alone hid: %q", input, redacted, value, before)
+				}
+			}
+		}
+	})
+}
+
+// TestRedactorLongRunsOfLabels guards linear time. A pass that reads a value
+// again for every label inside it cannot finish these in the time allowed,
+// which is far above what one reading needs.
+func TestRedactorLongRunsOfLabels(t *testing.T) {
+	const size = 1 << 20
+	for _, unit := range []string{"token=", "password: ", "Bearer ", "Authorization:"} {
+		t.Run(unit, func(t *testing.T) {
+			input := strings.Repeat(unit, size/len(unit)) + "hunter2"
+			done := make(chan string, 1)
+			go func() { done <- defaultRedactor().Redact(input) }()
+			select {
+			case got := <-done:
+				if strings.Contains(got, "hunter2") {
+					t.Errorf("Redact left the value after %d labels", size/len(unit))
+				}
+			case <-time.After(2 * time.Minute):
+				// Redact cannot be cancelled; it ends with the test binary.
+				t.Fatalf("Redact still running after 2m on %d bytes", len(input))
+			}
+		})
 	}
 }
 

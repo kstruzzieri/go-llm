@@ -2,14 +2,13 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
 
+	"github.com/kstruzzieri/go-llm/internal/datadir"
 	"github.com/kstruzzieri/go-llm/memory"
 	_ "modernc.org/sqlite"
 )
@@ -18,8 +17,7 @@ import (
 // canonical root), matching resolveSessionID's default branch so session and
 // memory agree on workspace identity.
 func workspaceID(root string) string {
-	sum := sha256.Sum256([]byte(root))
-	return "workspace:" + hex.EncodeToString(sum[:])[:16]
+	return "workspace:" + datadir.WorkspaceKey(root)
 }
 
 // memoryDBPath locates the memory DB OUTSIDE the repo, under the per-user data
@@ -57,17 +55,19 @@ func memorySystemFragment(enabled bool) string {
 }
 
 // openMemoryDB prepares the hardened DB file and opens it WAL-mode
-// single-conn via the shared memory primitives. Store construction and the
+// single-conn via the shared memory primitives. It also returns the file
+// SQLite opened (the resolved Disk), which the caller keys and secures
+// without resolving dbPath again (#891). Store construction and the
 // post-migration chmod are the caller's job.
-func openMemoryDB(ctx context.Context, dbPath string) (*sql.DB, error) {
-	return memory.OpenHardenedDB(ctx, dbPath)
+func openMemoryDB(ctx context.Context, dbPath string) (*sql.DB, string, error) {
+	return memory.OpenHardenedDBDisk(ctx, dbPath)
 }
 
 func secureMemoryDBFiles(sess *replSession) {
 	if sess.memoryDBPath == "" {
 		return
 	}
-	_ = chmodDBFiles(sess.memoryDBPath)
+	_ = memory.SecureResolvedDBFiles(sess.memoryDBPath)
 }
 
 // cutFlag removes a leading "<flag>" token from s, returning the remainder and
@@ -109,7 +109,7 @@ func handleRemember(ctx context.Context, out io.Writer, sess *replSession, line 
 	}
 	m, err := sess.memory.Add(ctx, memory.AddParams{Text: text, Scope: scope, WorkspaceID: ws, SourceSessionID: src})
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "remember failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "remember failed: "+describeFailure(err).line("the memory could not be saved"))
 		return
 	}
 	secureMemoryDBFiles(sess)
@@ -127,11 +127,11 @@ func handleForget(ctx context.Context, out io.Writer, sess *replSession, fields 
 	}
 	m, err := sess.memory.ResolveVisible(ctx, fields[1], sess.workspaceID)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "forget failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "forget failed: "+describeFailure(err).line("the memory could not be forgotten"))
 		return
 	}
 	if err := sess.memory.SoftDelete(ctx, m.ID); err != nil {
-		_, _ = fmt.Fprintf(out, "forget failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "forget failed: "+describeFailure(err).line("the memory could not be forgotten"))
 		return
 	}
 	secureMemoryDBFiles(sess)
@@ -158,11 +158,11 @@ func handleMemories(ctx context.Context, out io.Writer, sess *replSession, field
 func setMemoryScope(ctx context.Context, out io.Writer, sess *replSession, idPrefix string, scope memory.Scope, ws string) {
 	m, err := sess.memory.ResolveVisible(ctx, idPrefix, sess.workspaceID)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "failed: "+describeFailure(err).line("the memory's scope could not be changed"))
 		return
 	}
 	if err := sess.memory.SetScope(ctx, m.ID, scope, ws); err != nil {
-		_, _ = fmt.Fprintf(out, "failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "failed: "+describeFailure(err).line("the memory's scope could not be changed"))
 		return
 	}
 	secureMemoryDBFiles(sess)
@@ -172,7 +172,7 @@ func setMemoryScope(ctx context.Context, out io.Writer, sess *replSession, idPre
 func listMemories(ctx context.Context, out io.Writer, sess *replSession) {
 	ms, err := sess.memory.List(ctx, memory.ListOptions{WorkspaceID: sess.workspaceID})
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "memories failed: %v\n", err)
+		_, _ = fmt.Fprintln(out, "memories failed: "+describeFailure(err).line("the memories could not be listed"))
 		return
 	}
 	if len(ms) == 0 {

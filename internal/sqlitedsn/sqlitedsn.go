@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -31,7 +30,13 @@ func IsFileURI(path string) bool { return strings.HasPrefix(path, "file:") }
 // A relative or rooted URI filename is checked as SQLite will resolve it,
 // against the working directory at the time of the call. A drive letter mapped
 // to a network share is not detected and has the same WAL limits.
+// A file: URI with a non-empty #fragment is rejected before anything is
+// created: SQLite ignores a fragment, but modernc reads it into the last query
+// value (#680).
 // FileURL rejects "". Callers handle ":memory:" before calling it.
+// Production openers use ResolveTarget; FileURL remains for
+// internal/sqlitetest.FileURI, which must never render through the resolver
+// under test (#891).
 func FileURL(path string) (*url.URL, error) {
 	if path == "" {
 		return nil, errors.New("sqlitedsn: empty database path")
@@ -40,6 +45,9 @@ func FileURL(path string) (*url.URL, error) {
 		u, err := url.Parse(path)
 		if err != nil {
 			return nil, fmt.Errorf("sqlitedsn: parse URI %q: %w", path, err)
+		}
+		if u.Fragment != "" {
+			return nil, fmt.Errorf("sqlitedsn: URI %q has a fragment, which modernc would read into the query", u.String())
 		}
 		if runtime.GOOS == "windows" {
 			if err := windowsURIFilename(u, filepath.Abs); err != nil {
@@ -54,41 +62,21 @@ func FileURL(path string) (*url.URL, error) {
 	}
 	if runtime.GOOS == "windows" {
 		if abs, err = windowsURIPath(abs); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("sqlitedsn: %w", err)
 		}
 	}
 	return &url.URL{Scheme: "file", Path: abs}, nil
 }
 
-// FileURLPreservingPath is FileURL without lexical path cleaning on Unix.
-// Plain relative paths are made absolute by prepending the working directory,
-// keeping symlinks and ".." for SQLite to resolve in filesystem order. This
-// lets read-only callers open the same file as os.Stat of the original path.
-// File URIs are kept as given; Windows uses FileURL's native path resolution
-// and UNC/device-path checks.
-func FileURLPreservingPath(path string) (*url.URL, error) {
-	if path == "" || strings.HasPrefix(path, "file:") || runtime.GOOS == "windows" {
-		return FileURL(path)
-	}
-	if !filepath.IsAbs(path) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return nil, fmt.Errorf("sqlitedsn: resolve path %q: %w", path, err)
-		}
-		// filepath.Join would erase symlink/.. before SQLite sees it.
-		path = wd + string(filepath.Separator) + path
-	}
-	return &url.URL{Scheme: "file", Path: path}, nil
-}
-
 // windowsURIPath turns an absolute Windows path into the path of a file: URL
 // ("/C:/dir/x.db"). Only drive-letter paths qualify: UNC (\\server\share) and
 // device (\\?\, \\.\) paths start with two separators instead. It is plain
-// string handling so every OS can test it.
+// string handling so every OS can test it. Its error has no package prefix:
+// each caller adds the one it needs.
 func windowsURIPath(abs string) (string, error) {
 	p := strings.ReplaceAll(abs, `\`, "/")
 	if len(p) < 3 || !isASCIILetter(p[0]) || p[1] != ':' || p[2] != '/' {
-		return "", fmt.Errorf("sqlitedsn: %q is not a local drive-letter path; UNC and device paths are not supported (SQLite WAL does not work on network filesystems)", abs)
+		return "", fmt.Errorf("%q is not a local drive-letter path; UNC and device paths are not supported (SQLite WAL does not work on network filesystems)", abs)
 	}
 	return "/" + p, nil
 }
@@ -143,27 +131,6 @@ func isASCIILetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <
 // replacing a connection as long as another one holds it open.
 func SharedMemoryURI(name string) string {
 	return "file:" + name + "?mode=memory&cache=shared"
-}
-
-// WithBusyTimeout returns a DSN for path whose every connection starts with the
-// given busy_timeout, including connections database/sql opens to replace a
-// discarded one. A one-off PRAGMA configures only the connection that ran it,
-// and database/sql discards a modernc connection after a context-cancelled
-// statement run outside a transaction. "" and ":memory:" are returned
-// unchanged. Any other path goes through FileURL: a "file:" URI keeps its query
-// parameters, including its own busy_timeout pragma, which then replaces
-// timeout (modernc leaves the order of two busy_timeout pragmas undefined); a
-// plain path is made absolute and escaped, so '?', '#', and '%' in a file name
-// stay part of the path.
-func WithBusyTimeout(path string, timeout time.Duration) (string, error) {
-	if path == "" || path == ":memory:" {
-		return path, nil
-	}
-	u, err := FileURL(path)
-	if err != nil {
-		return "", err
-	}
-	return withBusyTimeout(u, timeout), nil
 }
 
 // EnableWAL switches db's database to WAL journal mode. The switch upgrades a

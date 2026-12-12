@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,9 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/feedback"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/rag"
 )
 
@@ -174,67 +177,90 @@ func normalizeFeedbackPath(root, name string) (string, bool) {
 	return filepath.ToSlash(rel), true
 }
 
-func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB string, getenv func(string) string, warn func(string), open func(context.Context, string, string, func(string)) (*feedbackService, error)) (*feedbackService, string) {
+// openConfiguredFeedback opens behavioral feedback when enabled: the default
+// per-workspace database, or explicitDB (-feedback-db). It resolves the
+// database name once and hands that Target to open, so the workspace guard
+// checks the file the writer opens (#891 D14). Its checks run in this order:
+// the disabled fast path, the default path's own validation, the
+// resolution, the refusal of an input naming no file, then the workspace
+// check on that file.
+func openConfiguredFeedback(ctx context.Context, enabled bool, root, explicitDB string, getenv func(string) string, warn func(string), open func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error)) (*feedbackService, storeIssue) {
+	return openConfiguredFeedbackWith(ctx, enabled, root, explicitDB, getenv, warn, open, sqlitedsn.ResolveTarget)
+}
+
+// openConfiguredFeedbackWith is openConfiguredFeedback with its one
+// resolution passed in, so a test can change the filesystem around it.
+func openConfiguredFeedbackWith(ctx context.Context, enabled bool, root, explicitDB string, getenv func(string) string, warn func(string), open func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error), resolve func(string, sqlitedsn.Options) (sqlitedsn.Target, error)) (*feedbackService, storeIssue) {
 	if !enabled {
-		return nil, ""
+		return nil, storeIssue{}
 	}
+	explicit := explicitDB != ""
 	dbPath := explicitDB
-	var err error
-	if dbPath == "" {
-		dbPath, err = feedbackDBPathForWorkspace(getenv, root)
-	} else {
-		// Guard the file SQLite opens, not the raw input: a file: URI or a
-		// ".." after a symlink can name a file inside the workspace while
-		// the raw string looks outside it (#648). Keep the URI options for
-		// the opener while checking its resolved file.
-		var disk string
-		disk, err = feedbackDiskPath(dbPath)
-		if err == nil {
-			err = validatePathOutsideWorkspace(disk, root)
+	if !explicit {
+		var err error
+		if dbPath, err = feedbackDBPathForWorkspace(getenv, root); err != nil {
+			p, _ := feedbackDBPath(getenv, root)
+			return nil, storeIssueFor(getenv, root, featureFeedback, p, err)
 		}
 	}
-	if err != nil {
-		return nil, "behavioral feedback disabled: " + err.Error()
+	// Guard the file SQLite opens, not the raw input: a file: URI or a ".."
+	// after a symlink can name a file inside the workspace while the raw
+	// string looks outside it (#648), and a data folder retargeted after the
+	// default path's validation would reach the writer unchecked. The DSN
+	// keeps the URI options and gives every connection a 1s busy_timeout.
+	target, err := resolve(dbPath, sqlitedsn.Options{Form: sqlitedsn.Lexical, Policy: sqlitedsn.ReadWrite, Busy: time.Second})
+	if err == nil && target.Disk == "" {
+		// An in-memory database: the weight reader opens Disk.
+		err = errors.New("names no database file; the feedback store needs one")
 	}
-	svc, err := open(ctx, root, dbPath, warn)
 	if err != nil {
-		return nil, "behavioral feedback disabled: " + err.Error()
+		// A refusal, never a missing file: a removed working directory
+		// fails the resolution with os.ErrNotExist too.
+		if explicit {
+			return nil, storeIssue{feature: featureFeedback, cause: storeFlagUnusable, detail: safeCause(err), explicit: true}
+		}
+		return nil, storeIssue{feature: featureFeedback, cause: storeOpen, resource: dbPath, detail: safeCause(err)}
 	}
-	return svc, ""
+	if err := validatePathOutsideWorkspace(target.Disk, root); err != nil {
+		switch {
+		case !explicit:
+			return nil, storeIssueFor(getenv, root, featureFeedback, dbPath, err)
+		case errors.Is(err, pathguard.ErrInsideRoot):
+			return nil, storeIssue{feature: featureFeedback, cause: storeFlagInside}
+		default:
+			return nil, storeIssue{feature: featureFeedback, cause: storeOpen, resource: target.Disk, detail: safeCause(err), explicit: true}
+		}
+	}
+	// A problem names the file SQLite opens for an explicit value, whose URI
+	// user or query can carry credentials, and the default path as its own
+	// validation names it.
+	shown := dbPath
+	if explicit {
+		shown = target.Disk
+	}
+	svc, err := open(ctx, root, target, dbPath, warn)
+	if err != nil {
+		issue := storeIssueFor(getenv, root, featureFeedback, shown, err)
+		issue.explicit = explicit
+		return nil, issue
+	}
+	return svc, storeIssue{}
 }
 
-// feedbackDiskPath is the file SQLite opens for a -feedback-db value. The
-// weight reader opens that file directly, so an input naming none (an
-// in-memory database) is refused.
-func feedbackDiskPath(dbPath string) (string, error) {
-	_, disk, err := sqlitedsn.Resolve(dbPath, 0)
-	if err != nil {
-		return "", fmt.Errorf("open %q: %w", dbPath, err)
-	}
-	if disk == "" {
-		return "", fmt.Errorf("open %q: names no database file; the feedback store needs one", dbPath)
-	}
-	return disk, nil
-}
-
-func openFeedbackService(ctx context.Context, root, dbPath string, warn func(string)) (*feedbackService, error) {
-	// The DSN gives every connection a 1s busy_timeout, including
-	// replacements database/sql opens after a context-cancelled statement.
-	// disk is the file SQLite opens for it: the writer prepares and secures
-	// it and the weight reader opens it, never the raw path (#648). Resolve
-	// runs before anything is created, so an input it rejects leaves nothing
-	// behind.
-	dsn, disk, err := sqlitedsn.Resolve(dbPath, time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("open %q: %w", dbPath, err)
-	}
+// openFeedbackService opens the feedback writer and its weight reader on
+// target, the one resolution openConfiguredFeedback checked (#891 D14); it
+// never resolves dbPath, the raw input, which only names the store in
+// errors. The writer prepares, opens and secures target.Disk, and the weight
+// reader opens it too (#648); an input naming no file is refused.
+func openFeedbackService(ctx context.Context, root string, target sqlitedsn.Target, dbPath string, warn func(string)) (*feedbackService, error) {
+	disk := target.Disk
 	if disk == "" {
 		return nil, fmt.Errorf("open %q: names no database file; the feedback store needs one", dbPath)
 	}
-	if err := prepareDBFile(disk); err != nil {
+	if err := memory.PrepareResolvedDBFile(disk); err != nil {
 		return nil, err
 	}
-	writer, err := sql.Open("sqlite", dsn)
+	writer, err := sql.Open("sqlite", target.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("open %q: %w", dbPath, err)
 	}
@@ -256,7 +282,7 @@ func openFeedbackService(ctx context.Context, root, dbPath string, warn func(str
 	if err != nil {
 		return nil, err
 	}
-	if err := chmodDBFiles(disk); err != nil {
+	if err := memory.SecureResolvedDBFiles(disk); err != nil {
 		return nil, err
 	}
 	collector := feedback.NewManualCollector(store, feedback.DefaultConfig())
@@ -414,7 +440,7 @@ func (s *feedbackService) disable(class string, err error) {
 		if s.workerGate != nil {
 			s.workerGate("before-warning")
 		}
-		s.warn.notify("warning: behavioral feedback recording disabled (" + class + "): " + err.Error())
+		s.warn.notify("warning: behavioral feedback recording disabled (" + class + "): " + causeOr(err, "the feedback database reported an error"))
 	}
 }
 
@@ -789,14 +815,22 @@ func (s *feedbackService) close() (feedbackReport, error) {
 // indexDBPathForWorkspace. It is validated to live outside the workspace so it
 // is never indexed or edited.
 func feedbackDBPathForWorkspace(getenv func(string) string, root string) (string, error) {
+	dbPath, err := feedbackDBPath(getenv, root)
+	if err != nil {
+		return "", err
+	}
+	if err := validatePathOutsideWorkspace(dbPath, root); err != nil {
+		return "", err
+	}
+	return dbPath, nil
+}
+
+// feedbackDBPath is feedbackDBPathForWorkspace's path, not yet validated.
+func feedbackDBPath(getenv func(string) string, root string) (string, error) {
 	base, err := dataDirBase(getenv)
 	if err != nil {
 		return "", err
 	}
 	key := strings.TrimPrefix(workspaceID(root), "workspace:")
-	dbPath := filepath.Join(base, "golem", "retrieval-feedback", key+".db")
-	if err := validatePathOutsideWorkspace(dbPath, root); err != nil {
-		return "", err
-	}
-	return dbPath, nil
+	return filepath.Join(base, "golem", "retrieval-feedback", key+".db"), nil
 }

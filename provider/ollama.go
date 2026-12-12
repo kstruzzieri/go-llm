@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -203,7 +204,11 @@ func (p *OllamaProvider) ModelInfo(ctx context.Context, name string) (*ModelInfo
 	info := ollamaModelInfo(detail)
 	if info.Digest == "" {
 		// Same digest Models reports for this model, so the two paths agree.
-		if listed, err := p.client.ListModels(ctx); err == nil {
+		listed, err := p.client.ListModels(ctx)
+		if errors.Is(err, ErrRedirectRefused) {
+			return nil, err
+		}
+		if err == nil {
 			want := ollamaTaggedName(name)
 			for _, m := range listed {
 				if ollamaTaggedName(m.Name) == want {

@@ -289,6 +289,49 @@ func TestProjectTrustFailedRemovalCannotCallLiveProvider(t *testing.T) {
 	}
 }
 
+func TestStatusAfterProjectContextRefreshFails(t *testing.T) {
+	for _, tc := range []struct{ change, row string }{
+		{"cancelled", "unavailable; an earlier context is still published"},
+		{"discovery failed", "unavailable; an earlier context is still published"},
+		{"removed", "no documents; an earlier context is still published"},
+		{"changed", "not approved, an earlier context is still published"},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			sess, _ := newTrustSession(t, "original")
+			sess.startup = &startupView{}
+			trustSlash(t, sess, "/trust "+trustFixtureDigest(t, sess.root))
+			if out := statusOut(t, sess); !strings.Contains(out, "\nproject context: approved, published\n") {
+				t.Fatalf("before refresh:\n%s", out)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch tc.change {
+			case "cancelled":
+				cancel()
+			case "discovery failed":
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(sess.root, "AGENTS.md"))
+			case "removed":
+				if err := os.Remove(filepath.Join(sess.root, "AGENTS.md")); err != nil {
+					t.Fatal(err)
+				}
+			case "changed":
+				writeTrustDocument(t, sess.root, "revised")
+			}
+			if tc.change != "cancelled" {
+				// Reject removal after discovery, leaving the earlier frame installed.
+				sess.tools = append(sess.tools, nil)
+			}
+			err := refreshProjectContext(ctx, io.Discard, sess)
+			if err == nil || (tc.change == "cancelled" && !errors.Is(err, context.Canceled)) {
+				t.Fatalf("refresh after %s: %v", tc.change, err)
+			}
+			if out := statusOut(t, sess); !strings.Contains(out, "\nproject context: "+tc.row+"\n") {
+				t.Errorf("after refresh:\n%s", out)
+			}
+		})
+	}
+}
+
 type trustMountCounter struct{ specs int }
 
 func (c *trustMountCounter) Spec() agent.ToolSpec {

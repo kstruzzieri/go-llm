@@ -454,7 +454,7 @@ func (s *groundingService) verify(ctx context.Context, answer string, c *groundi
 
 	judge, usage, err := s.newJudge()
 	if err != nil {
-		return groundingReport{Status: groundingError, Reason: groundingReasonJudgeFailed}, err.Error(), true
+		return groundingReport{Status: groundingError, Reason: groundingReasonJudgeFailed}, describeFailure(err).line(groundingNotFinishedText), true
 	}
 	jctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -478,7 +478,7 @@ func (s *groundingService) verify(ctx context.Context, answer string, c *groundi
 		rep.Status, rep.Reason = groundingError, groundingReasonTimeout
 	case judgeErr != nil:
 		rep.Status, rep.Reason = groundingError, groundingReasonJudgeFailed
-		return rep, judgeErr.Error(), true
+		return rep, describeFailure(judgeErr).line(groundingNotFinishedText), true
 	case report == nil:
 		rep.Status, rep.Reason = groundingError, groundingReasonJudgeFailed
 	case len(report.Evidence) < len(evidence):
@@ -490,6 +490,11 @@ func (s *groundingService) verify(ctx context.Context, answer string, c *groundi
 	}
 	return rep, "", true
 }
+
+// groundingNotFinishedText is a judge failure's terminal diagnostic when
+// golem has no words for its cause: the judge's error text is the model
+// server's or the verifier's, never shown (#917).
+const groundingNotFinishedText = "the check did not finish"
 
 // groundingSummaryLine renders the single line the CLI prints. diagnostic is
 // terminal-only detail for a non-verdict outcome and is ignored for a verdict.
@@ -538,25 +543,20 @@ func boundGroundingText(text string, maxBytes int) string {
 	return strings.TrimSpace(flat[:end])
 }
 
-// groundingNoChainWarning is the startup notice when the verifier's side-task
-// use-cases resolve to nothing. Same shape as the -progressive summary notice:
-// the flag is a no-op, not a fatal misconfiguration.
-const groundingNoChainWarning = "-grounding had no effect: no verify/extract, analysis, " +
-	"or chat default is configured, so no verifier model could be selected"
-
-// newGroundingService builds the production service. Returns (nil, warning)
-// when either stage's chain cannot resolve, so the caller can disable the
-// feature with one notice instead of failing every turn. Each successful judge
-// call is recorded in usage under "grounding" (nil records nothing).
+// newGroundingService builds the production service. Returns (nil, useCase)
+// for the first stage whose chain cannot resolve (extract, then verify), so
+// the caller can disable the feature with one problem instead of failing
+// every turn. Each successful judge call is recorded in usage under
+// "grounding" (nil records nothing).
 func newGroundingService(cfg *config.Config, router *provider.Router, rec *evidenceRecorder, usage *usageLedger) (*groundingService, string) {
 	if cfg == nil || router == nil || rec == nil {
-		return nil, groundingNoChainWarning
+		return nil, config.UseCaseExtract
 	}
 	chains := make(map[string][]string, 2)
 	for _, useCase := range []string{config.UseCaseExtract, config.UseCaseVerify} {
 		chain, err := cfg.RoleFallbackChain(useCase)
 		if err != nil || len(chain) == 0 {
-			return nil, groundingNoChainWarning
+			return nil, useCase
 		}
 		chains[useCase] = chain
 	}
@@ -588,25 +588,42 @@ func newGroundingService(cfg *config.Config, router *provider.Router, rec *evide
 	}, ""
 }
 
-// groundingNoRetrieveWarning is the startup notice when -grounding is on but no
-// retrieve tool is mounted. A warming auto-index wrapper still counts as
-// available: its later generation is built through the same recorder.
-const groundingNoRetrieveWarning = "-grounding had no effect: the retrieve tool is not available, " +
-	"so no turn can produce retrieval evidence to verify"
-
-// groundingStartupWarning returns the single startup notice for -grounding, or
-// "" when the feature is off or usable. Retrieval unavailability wins over an
-// unresolved verifier chain: two lines about one disabled flag read like two
-// separate problems, and retrieval is the one the user acts on first.
-func groundingStartupWarning(enabled, retrievalAvailable bool, chainWarn string) string {
+// groundingProblem is the one startup problem for -grounding (#857 C10,
+// C11), or nil when the flag is off or usable. A warming auto-index wrapper
+// counts as retrieval: its later generation is built through the same
+// recorder. Retrieval being off wins over an unresolved verifier route: two
+// entries about one disabled flag read like two problems, and retrieval is
+// the one the user acts on first. retrievalProblem says a retrieval problem
+// is already listed above this one; noEmbedding says no embedding chain
+// resolves, so no index can be built; missing is the use case
+// newGroundingService could not route ("" for none).
+func groundingProblem(f flags, retrievalAvailable, retrievalProblem, noEmbedding bool, missing string, rf repairFacts) *attentionEntry {
+	e := attentionEntry{consequence: "Answers are not checked against retrieved evidence."}
 	switch {
-	case !enabled:
-		return ""
+	case !f.grounding:
+		return nil
 	case !retrievalAvailable:
-		return groundingNoRetrieveWarning
+		e.headline = parts(keep("-grounding"), " had no effect: retrieval is off")
+		// ponytail: no suppressAutoTools branch. Inspect and a native
+		// sandbox, the two that keep retrieval off, refuse -grounding at
+		// validation (validateProfile, validateSandboxFlags).
+		switch {
+		case f.noRag:
+			e.fix = parts("drop ", keep("-no-rag"), ", or drop ", keep("-grounding"))
+		case retrievalProblem:
+			e.fix = parts("fix the retrieval problem above, or drop ", keep("-grounding"))
+		case noEmbedding:
+			e.fix = parts("set defaults.embedding", inConfig(rf), ", or drop ", keep("-grounding"))
+		default:
+			e.fix = parts("build the workspace index with ", keep("golem index"), ", or drop ", keep("-grounding"))
+		}
+	case missing != "":
+		e.headline = parts(keep("-grounding"), " had no effect: no "+missing+" model is configured")
+		e.fix = parts("set defaults."+missing, inConfig(rf), ", then restart golem, or drop ", keep("-grounding"))
 	default:
-		return chainWarn
+		return nil
 	}
+	return &e
 }
 
 // beginTurn clears the previous turn's captured evidence. Nil-safe so the

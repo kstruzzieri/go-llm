@@ -1,6 +1,6 @@
 # Golem terminal agent
 
-Golem is the local coding agent bundled with go-llm. This is the full guide;
+Golem is the coding agent bundled with go-llm. This is the full guide;
 the [README](../README.md#terminal-quick-start) keeps the short version.
 Related: [consulting an external subscription CLI](consult.md),
 [recipes](recipes.md), [agent memory](memory.md), [model backends](backends.md).
@@ -34,23 +34,63 @@ A profile fixes the authority Golem grants the model. There is no in-session pro
 Choose the profile with `-profile inspect|trusted`:
 
 - **Explicit profile wins.** `-profile inspect` with any Trusted opt-in below is a usage error, never silently promoted to Trusted. `-profile trusted` chooses a ceiling, not an approval: writes and commands still need `-allow-write` / `-allow-exec` (or the matching `/allow-*` command) and each call still needs approval.
-- **No profile means Inspect, unless a legacy opt-in survives.** These flags select Trusted when `-profile` is omitted: `-allow-write`, `-allow-exec`, `-scratch`, `-allow-tool`, `-rag-db`, `-agent-memory` (with a session), `-delegate`, `-dispatch`, `-mcp-stdio`, `-mcp-http`, `-progressive`, `-grounding` and `-sandbox` (any value, `host` included). Startup then prints `profile: trusted (selected by <flag>)` to stderr. `-feedback` selects nothing.
-- **One-shot normalization runs first.** In `-p`, `-allow-write` and `-allow-exec` (and the `-scratch` that goes with them) are dropped with a warning and select nothing, so the run stays Inspect; a surviving `-allow-tool` selects Trusted. `-profile inspect -p ... -allow-write` is still a usage error.
+- **No profile means Inspect, unless a legacy opt-in survives.** These flags select Trusted when `-profile` is omitted: `-allow-write`, `-allow-exec`, `-scratch`, `-allow-tool`, `-rag-db`, `-agent-memory` (with a session), `-delegate`, `-dispatch`, `-mcp-stdio`, `-mcp-http`, `-progressive`, `-grounding` and `-sandbox` (any value, `host` included). Startup then shows `trusted (<flag>)` in the golem section's `profile` row; a headless run prints `profile: trusted (selected by <flag>)` under `-v`. `-feedback` selects nothing.
+- **One-shot normalization runs first.** In `-p`, `-allow-write` and `-allow-exec` (and the `-scratch` that goes with them) are dropped, listed under needs attention, and select nothing, so the run stays Inspect; a surviving `-allow-tool` selects Trusted. `-profile inspect -p ... -allow-write` is still a usage error.
 - **AgentFlow modes keep their own tool policy.** `-plan`, `-goal`, `-agentflow-status` and `-agentflow-resume` run as Trusted without a notice, and `-profile` is rejected alongside them.
 - **Preview is reserved.** `-profile preview` exits with `Preview unavailable: staged-workspace runtime requires #388/#389` and starts no session.
 - **Independent of the profile, `-credential-screen-budget` bounds the credential read before each command.** Default `5s`, range `5s` to `5m`; raise it only for a very large workspace. See [Interceptors and secret detection](#interceptors-and-secret-detection).
 - **`-sandbox` chooses where Trusted commands run.** The default is the host. `-sandbox seatbelt` (macOS) or `-sandbox bwrap` (Linux) runs commands and post-write verification in a native sandbox, and `-sandbox-network denied|allowed` sets its network policy. `-profile inspect` with either flag is a usage error. See [Native command sandbox](#native-command-sandbox--sandbox).
 
-Every interactive or one-shot session (AgentFlow modes excepted) prints a startup line to stderr with the effective permissions, after any `profile: trusted (selected by ...)` line. For example, with no flags and then with `-allow-exec -no-rag -no-memory`; the Trusted tool list varies with the flags and also includes `retrieve`, `memory_search` and the other tools whose features are on. A native `-sandbox` adds `network=` and `limits=` after `commands=` ([example](#what-each-backend-enforces)):
+An interactive terminal session (stdin and stderr both a terminal) opens with a six-line banner on stderr: a half-block "golem" wordmark over the tagline `coding agent · v<version>`, and the Golem head beside it when the terminal is wide enough. The tagline says `dev` only when the build carries no version; a `go build` from a source checkout shows its pseudo-version (such as `v0.8.1-0.20261129120346-56663223c2f0`), so the head needs a wider terminal. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`, and the banner never shows for piped input, one-shot runs or AgentFlow modes. Startup blocks are separated by one blank line.
+
+At startup the REPL prints what Golem is working with, then what needs your action, so a problem is not buried in a list of facts. For example, with `-allow-exec`:
+
+```text
+── golem ───────────────────────────────────────────────────────────────────────
+workspace  ~/projects/ws  (new session)
+primary    agent-m-2 · qwen3.6:35b-a3b on llamacpp (local)
+commands   not sandboxed: commands run with your files and network
+profile    trusted (-allow-exec)
+
+── 1 needs attention ───────────────────────────────────────────────────────────
+1  opencode doesn't list 2 fallback models: deepseek-v4-flash, mimo-v2.5
+   Golem works without them.
+   Fix: in ~/.config/go-llm/models.json, set cloud-flash and cloud-mimo to model
+        names opencode lists, or remove them from the fallback lists
+
+/status shows destinations, guards, permissions and the model chain
+```
+
+- **The golem section** lists `workspace` (with `new session`, `resumed session` or `persistence off`), `primary` (the head of the active route, with whether it is local or remote), `commands`, `profile` and a `note` row for each piece of state that needs no fix, such as an interrupted undo. The `commands` row is the required disclosure of where commands run: a host runtime reads `not sandboxed: commands run with your files and network`, in every mode. With strict approval and network access allowed, the row explains what happens to commands approved after exposure. Seatbelt says `strict approval denies network to commands approved after exposure`. Bubblewrap says `strict approval denies IP network to commands approved after exposure (Unix sockets allowed)`. AgentFlow runs show neither `commands` nor `profile`.
+- **Needs attention** appears only when something needs you. Each numbered problem says what is wrong, whether Golem still works, and a `Fix:` line naming the repair and where to make it. The list also covers a flag Golem ignored (naming only the flags you passed), a local store it could not open (one entry per file and repair; a data directory that is missing or inside the workspace is one entry naming every feature that is off), a `-base-url` or `GO_LLM_BASE_URL` that did not apply, a model no local openai-compat server served, a provider it could not set up or whose model list failed (unless a model-chain entry already reports it), retrieval, `-grounding` or `-progressive` that cannot work as asked (an explicit `-rag-db` that does not open included), git context or post-write verification that is off, a recipe that did not load, and, in the REPL, an MCP server that was not attached. A few events print one line when they happen instead: an MCP server pinned on first contact, and goal history that skipped oversized records. With `-v` and in `/status`, a problem whose check failed on a request also gets a dim `Detail:` line naming the request and how it failed (an HTTP status, a timeout, a refused connection), never the server's text, and a problem with a file can name the system error (`open <path>: permission denied`); other problems have none.
+- **The hint** is the last line, in the REPL only, and points at `/status`.
+- **`-v` prints the details** between the golem section and needs attention: the session, memory, guards, MCP (with any tool description Golem shortened), delegate, dispatch, scratch and consultant lines, openai-compat discovery notes, a provider's failed model list when a model-chain problem already reports it, git and project context, the input ceiling, the full `permissions:` line (not in AgentFlow `-plan` and `-goal` runs), and the model chain under `tool-capability check at startup`. In recommendation mode the list includes each candidate the tool check evaluated and its result. An inconclusive entry or candidate adds its recorded reason and, while its cooldown holds, when it ends: `primary    r0 · lc/a  inconclusive: the server rejected both test requests; cooldown expires at Dec 6 06:45`. The `permissions:` line quotes each read-only root, developer directory and environment entry, escaping excess combining marks. `/status` shows the same line. The `profile: trusted (selected by <flag>)` text of a headless run is a detail as well.
+- **Receipts print when they happen**, not in a batch at the end: a new signing identity and its backup instruction, a new agent-memory identity (also when agent memory then fails to open), each recovered checkpoint group, and a later `/allow-write` or `/allow-exec`, which prints its `commands:` row and the updated `permissions:` line. Repeated, refused or failed mounts print neither. A group whose seal committed prints its recovery receipts even if securing the database files then fails.
+- **Headless runs** (`-p`, `-plan`, `-goal`) print no golem section and no hint. Their stderr gets receipts as they happen, then a `commands:` line when commands or a verifier can run (AgentFlow `-plan` and `-goal` runs print neither it nor `permissions:`), `note:` lines, and, when something needs you, `golem: N need attention` followed by the numbered entries, with repairs worded for a run that has no REPL (`then run again` where the REPL says `then restart golem`). `-v` adds the details.
+- **If setup fails** after Golem has admitted the model destinations, the problems found so far print once before the fatal line, without the golem section. A failure before then, such as a missing `-root` or a refused destination, does not print the needs-attention block.
+
+Started in your home folder with `XDG_DATA_HOME` unset, for example, Golem's data directory (`~/.local/share/golem`) is inside the workspace, so the features that keep data there stay off, and one entry says so:
+
+```text
+── 1 needs attention ───────────────────────────────────────────────────────────
+1  golem's data directory is inside this workspace: ~/.local/share/golem
+   Off: saved sessions, memory, saved goal history and /edit drafts. Capability
+   check results last for this run only.
+   Golem works without them.
+   Fix: run golem from a project folder, or set XDG_DATA_HOME to a folder
+        outside it, then restart golem
+```
+
+Result JSON, stream events, exit codes and the text of every error are unchanged; the startup view goes to stderr only. No index, memory database or stored conversation is migrated or deleted: Inspect only stops mounting the tools that read them. Library hosts get the same information from `Runtime.EffectivePermissions()`; see [least privilege](least-privilege.md#runtime-profiles-387).
+
+Color follows the same rules as the banner (`NO_COLOR`, `TERM=dumb`, `-no-color`): labels are cyan, rules and the hint are dim, the problem number and the needs-attention title are yellow bold, as is the `commands` value when it reads `not sandboxed`, and `Fix:` is green bold.
+
+The `permissions:` lines look like this, with no flags and then with `-allow-exec -no-rag -no-memory`, under `-v` (the Trusted tool list varies with the flags and also includes `retrieve`, `memory_search` and the other tools whose features are on; a native `-sandbox` adds `network=` and `limits=` after `commands=`, [example](#what-each-backend-enforces)):
 
 ```text
 permissions: profile=inspect tools=read_file,search,glob,list commands=n/a scratch=off verification=none; restart with -profile trusted to enable retrieval, memory tools, writes or commands
 permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command commands=host (unsandboxed; runs with the host user's filesystem and network authority) scratch=off verification=absent
 ```
-
-A successful `/allow-write` or `/allow-exec` prints the updated permissions to stderr. Repeated, refused or failed mounts print no additional permissions line.
-
-Result JSON and stream events are unchanged; the notices go to stderr only. No index, memory database or stored conversation is migrated or deleted: Inspect only stops mounting the tools that read them. Library hosts get the same information from `Runtime.EffectivePermissions()`; see [least privilege](least-privilege.md#runtime-profiles-387).
 
 ## Workspace RAG index
 
@@ -112,10 +152,11 @@ adopt its generation.
 
 `-progressive` is opt-in and does two things. It generates and serves the L0/L1
 source summaries, using `defaults.summarize` and falling back to an existing
-`analysis` or `chat` default; with none configured, Golem warns that the
-summary half had no effect and every source keeps the deterministic metadata
-overview. It also switches the agent runtime to **mixed context assembly**,
-which allocates RAG results, conversation spans and agent-memory records at
+`analysis` or `chat` default; with none configured, startup lists
+`-progressive is partial: no summarize model is configured` under needs
+attention and every source keeps the deterministic metadata overview. It also
+switches the agent runtime to **mixed context assembly**, which allocates RAG
+results, conversation spans and agent-memory records at
 mixed fidelity under one global token budget instead of dropping whole tool
 results. That rewrites the model-visible bytes of every tool anchor, so the
 transcript a run sends differs from the non-`-progressive` one even when no
@@ -177,13 +218,92 @@ host when that URL is `https` ([Cache affinity](backends.md#cache-affinity)). Op
 `prompt_cache_key` and OpenRouter an `x-session-id`; each is an HMAC of the
 thread id under a random secret minted per process, so it changes when Golem
 restarts and is not the thread id. OpenCode gets the raw thread id as
-`x-opencode-session`, which its endpoint requires. Every other host, local
-llama.cpp and Ollama included, gets none of them. Set `"cache_affinity": "none"`
+`x-opencode-session`, which its endpoint requires. A turn with no session
+(`-p`, `-no-session`) uses a random id minted for that turn in place of the
+thread id, so it is never stored and ties the request to nothing else. Every
+other host, local llama.cpp and Ollama included, gets none of them. Set `"cache_affinity": "none"`
 on a provider to send nothing.
+
+### Capability checks
+
+When a model's tool-call support is not declared, golem checks it by itself
+(see `-no-cap-probe` under [What Golem calls](#what-golem-calls)). When a
+check cannot settle it, golem says what happened and gives a repair.
+An inconclusive check names the reason it recorded: the model did not call the
+test tool (or did not on the retried request), the server rejected both test
+requests, the reply hit its length limit before a complete call, the model's
+call did not match the check's rules, or the check request failed before it
+settled anything. A check with no recorded reason keeps `The tool-call check
+was inconclusive.` While the check's cooldown holds (24 hours, or 5 minutes
+after a failed request), the entry also says when it ends, in local time, with
+the date when that is not today. Golem skips its own check of that model while
+it can read a matching attempt whose cooldown holds; an attempt the store could
+not save, or a changed model, can be checked again sooner:
+
+```
+1  lc/a (primary) is not confirmed to call tools
+   The tool-call check was inconclusive: the server rejected both test requests.
+   Its cooldown expires at Dec 6 06:45.
+```
+
+An inconclusive recommendation names the provider whose recommended model's check was inconclusive, not the model: that name comes from the server's model list. Failed candidates on one provider share a problem when the check fails the same way. HTTP 401 and HTTP 429 get separate repairs.
+If the recommendation finds no suitable candidate, golem says so and the
+repair names `defaults.agent` (`defaults.planning` for a planning run) in your
+`models.json`: set it to a role whose model calls tools, or create the file
+with such a role when there is none.
+When the provider rate-limits a tool check, golem shows HTTP 429 and asks
+you to wait for the limit to reset.
+
+A failed provider lookup groups the affected models in one entry and reports
+the available cause, such as a refused connection, a missing host, a
+certificate error, or an HTTP status. A failed proxy connection points to
+the proxy settings. If a request times out through
+a proxy, check whether the provider is reachable through it. A configless run
+names the server and its flag, or the config file you can create.
+A name that could read as part of the repair (a space, a
+quote, a comma or another symbol) is shown in quotes. When the output is not
+a terminal, each entry line is printed whole rather than wrapped. The
+declare-or-test repairs come in two kinds.
+
+**Declare it.** An explicit `capabilities` list on a role is authoritative:
+golem sends no check for it and skips it. The list replaces the capability
+mask, so it must name `chat`, `stream` and `tool_call`, for example
+`"capabilities": ["chat", "stream", "tool_call"]`. A role may omit the list,
+but every explicit list for the same provider and model must resolve to the
+same mask, or the config fails to load. With no config file, write a minimal
+one: a provider and a role naming the model. Restart golem afterwards.
+
+**Have golem test it.** `golem models -probe-all` sends the same check the
+automatic checks use (streamed for OpenAI-compatible servers, `/api/show`
+metadata for Ollama) to every agent-chain entry that has no fresh definitive
+answer, and skips entries
+with an explicit declaration. It runs as a separate process, so give it the
+same `-config`, the same server override flags (`-base-url`, or its env form
+`$GO_LLM_BASE_URL`, and `-ollama-url`), `-no-probe` if you used it (without it,
+discovery can reach a different server) and the same `-allow-destination` as
+the run that failed; otherwise it checks different servers or is refused. A
+remote you approved at the REPL prompt must be passed with
+`-allow-destination`, because this command never prompts. It prints its plan before sending and each
+result after, on stderr. A result line ending `saved` is kept in the capability
+store, and the next run with capability checks on reads it; `saved (memory only)`
+means the store could not be opened on disk, so that answer is gone when the
+command exits; `golem models` then also prints `warning: capability check
+results last for this run only: <path> could not be opened` with its repair.
+
+A repair suggests `golem models -probe-all` only when it can help: the check
+was inconclusive, was not sent because the run's automatic checks were used up,
+or failed; the model is an undeclared entry of the agent chain; the run reads
+saved answers (not `-no-cap-probe`, whose runs ignore them); and `golem models`
+would reach that model's server at the same address. It is not suggested for a
+model recorded as not calling tools (that answer is fresh, so there is nothing
+to check). In a `-goal` run, the planning route can ignore `-base-url` or
+apply it to a different provider than the agent route used by `golem models`.
+The suggestion also accounts for local discovery when the routes look for
+different models.
 
 ## Opt in to write and exec
 
-Opt in to project mutation explicitly. Either flag selects the Trusted [profile](#runtime-profiles) when `-profile` is omitted and prints `profile: trusted (selected by <flag>)`; add `-profile trusted` to say so explicitly.
+Opt in to project mutation explicitly. Either flag selects the Trusted [profile](#runtime-profiles) when `-profile` is omitted and shows `profile    trusted (<flag>)` in the startup golem section; add `-profile trusted` to say so explicitly.
 
 ```bash
 # Show diffs and apply write/edit tool calls only after approval.
@@ -217,11 +337,11 @@ reusable approvals suspended: this conversation's provenance is unknown (history
 
 The source is shown as one line with terminal controls made visible, because an MCP tool name comes from the server; `history` means history Golem has no record for, and foreign content with no recorded source shows no parentheses. On the host runtime the prompt for `run_command`, `start_command` or post-write verification adds `network is not confined`: an approved command there still has your network authority. The preview, the interceptor risk line and the harness file notice appear as they would otherwise.
 
-**Network narrowing on a native sandbox.** With `-sandbox seatbelt` or `-sandbox bwrap` and `-sandbox-network allowed`, an exposed conversation's commands run with network denied. A `run_command` (scratch included), a `start_command` or a post-write verification approved while the conversation is exposed runs on a copy of the session's policy with network denied, and its prompt's `sandbox:` line shows that copy: `network=denied` on Seatbelt, `network=ip-denied` on Bubblewrap, where a pathname Unix socket inside the workspace stays reachable as it does for every `ip-denied` command. Nothing else changes, and nothing falls back to the original policy: if the copy cannot be built, the call fails. A command approved while the conversation was clean runs as approved, network included, and a background job that is already running keeps its network. A command whose conversation changed state between its prompt and its run is refused with `approval state changed; retry`. Startup checks the copy as it checks the backend itself: with `-strict-approval` and `-sandbox-network allowed`, a host that cannot run the network-denied copy stops startup with an error before any config, store or session is touched. The `permissions:` line's `limits=` then ends with `strict approval denies network to commands once a conversation is exposed`, and on Bubblewrap with `pathname Unix sockets reachable inside the shared workspace remain a channel` after it. A native session with network denied has nothing to narrow, and a host session has no OS boundary to narrow, so only the host session's prompt says `network is not confined`.
+**Network narrowing on a native sandbox.** With `-sandbox seatbelt` or `-sandbox bwrap` and `-sandbox-network allowed`, strict approval narrows the network policy for commands approved after exposure. A `run_command` (scratch included), a `start_command` or a post-write verification approved while the conversation is exposed runs on a copy of the session's policy with network denied, and its prompt's `sandbox:` line shows that copy: `network=denied` on Seatbelt, `network=ip-denied` on Bubblewrap, where a pathname Unix socket inside the workspace stays reachable as it does for every `ip-denied` command. Nothing else changes, and nothing falls back to the original policy: if the copy cannot be built, the call fails. A command approved while the conversation was clean runs as approved, network included, and a background job that is already running keeps its network. A command whose conversation changed state between its prompt and its run is refused with `approval state changed; retry`. Startup checks the copy as it checks the backend itself: with `-strict-approval` and `-sandbox-network allowed`, a host that cannot run the network-denied copy stops startup with an error before any config, store or session is touched. The `permissions:` line's `limits=` then ends with `strict approval denies network to commands once a conversation is exposed`, and on Bubblewrap with `pathname Unix sockets reachable inside the shared workspace remain a channel` after it. A native session with network denied has nothing to narrow, and a host session has no OS boundary to narrow, so only the host session's prompt says `network is not confined`.
 
 For library hosts, narrowing follows each command tool's own backend, not the runtime's option: a natively sandboxed command tool whose policy allows network narrows in any strict run that is exposed. That includes a tool named in `agent.Request.StrictExempt`, which changes only whether a tool that declares it needs no approval is asked, not where a command runs. `golem.New` validates the copy only when `StrictApproval` is set and its own `Sandbox` is native and allows network; with strict approval off, a native session is not refused for it. A runtime whose own policy is host validates none of its tools' copies at start, so such a tool whose copy cannot be built fails at its first narrowed command, again without falling back.
 
-The flag does not select the Trusted profile, because it only narrows what approvals can do. Startup's `permissions:` line adds `strict-approval=on (exposed by MCP results, accepted /consult advice or unrecorded history)` after `verification=`. There is no in-session toggle in this version. `-p` and the AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) accept the flag, where it has no effect today beyond the startup check of the network-denied variant, which can still refuse startup on a host that cannot build it (see the second table below).
+The flag does not select the Trusted profile, because it only narrows what approvals can do. The `permissions:` line (under `-v` and in `/status`) adds `strict-approval=on (exposed by MCP results, accepted /consult advice or unrecorded history)` after `verification=`. There is no in-session toggle in this version. `-p` and the AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) accept the flag, where it has no effect today beyond the startup check of the network-denied variant, which can still refuse startup on a host that cannot build it (see the second table below).
 
 **Seeing the state.** With the flag, `/grants` adds one line after the grant count:
 
@@ -304,49 +424,127 @@ golem -root /path/to/project -sandbox bwrap -sandbox-network allowed -allow-exec
 
 - **`-sandbox host|seatbelt|bwrap`**, default `host`. Nothing is chosen automatically by OS. Any explicit `-sandbox`, `host` included, selects the Trusted [profile](#runtime-profiles) when `-profile` is omitted, and `-profile inspect` with `-sandbox` or `-sandbox-network` is a usage error.
 - **`-sandbox-network denied|allowed`**, default `denied`, requires `-sandbox seatbelt` or `-sandbox bwrap`. With `host`, explicit or default, it is a usage error: the host cannot enforce a network policy. The one setting covers commands and verification.
+- **`-sandbox-read-root DIR`, `-sandbox-env NAME=VALUE`, `-sandbox-temp-env NAME`, `-sandbox-developer-dir`** declare a toolchain outside the workspace. The first three (all repeatable) work on both `-sandbox seatbelt` (macOS) and `-sandbox bwrap` (Linux); `-sandbox-developer-dir` is macOS Seatbelt only and `-sandbox bwrap` refuses it. `-sandbox host` refuses all four. See [Declared toolchain roots](#declared-toolchain-roots).
 - **It fails closed.** Startup checks the backend against the canonical workspace root before any config, store, session, MCP connection or provider is touched. A backend this host cannot run (a missing `sandbox-exec` or `bwrap`, a failed probe, a root the backend cannot bound) stops startup with an error. Golem never falls back to the host, and no later command or verification failure retries there.
 - **Inherited descriptors are cleared.** Before the startup probe, a native session marks every descriptor Golem inherited above stdio close-on-exec, so a descriptor a launcher left open (a CI runner's, or a shell redirection) never reaches a sandboxed command. A sandboxed command could otherwise write or connect through it whatever the backend allows. Host sessions keep their inherited descriptors. Library hosts get a refusal instead: both backends refuse to construct or spawn while an unknown descriptor above stdio lacks close-on-exec. On macOS, the audit identifies libSystem's `com.apple.netsrc` resolver socket and marks it close-on-exec before construction and each spawn. The parent can keep using it; sandboxed children cannot inherit it. Failure to set the flag refuses the spawn.
-- **The policy is frozen.** Startup mounts, `/allow-write` and `/allow-exec` all use it. A late mount whose backend cannot honor the policy publishes nothing and leaves the session as it was. A mistake in `.golem.json` still costs only a `verification disabled: ...` notice, as on the host.
+- **A Seatbelt command's leftover processes end with it.** When a command, a scratch run or post-write verification exits under Seatbelt, Golem sends `SIGKILL` to the command's process group before it reaps the command and reports the result, as it does when a background job ends. A server or watcher a command leaves running in that group stops then; start long-running programs with `start_command`. Under Bubblewrap the command's PID namespace ends everything it started.
+- **The policy is frozen.** Startup mounts, `/allow-write` and `/allow-exec` all use it. A late mount whose backend cannot honor the policy publishes nothing and leaves the session as it was. A mistake in `.golem.json` still only turns verification off, as on the host: startup lists `post-write verification is off: .golem.json is not valid` under needs attention, and a later `/allow-write` prints `verification disabled: ...`.
 - **A native session mounts less.** It mounts the workspace reads, writes, command and scratch tools only: no retrieval, auto-index, embedding route or model memory tools (`/remember`, `/forget` and `/memories` still work). `-rag-db`, `-agent-memory` (with a session), `-delegate`, `-dispatch`, `-mcp-stdio`, `-mcp-http`, `-progressive` and `-grounding` are usage errors with a native `-sandbox`; nothing is partially mounted.
-- **AgentFlow modes reject both flags.** `-plan`, `-goal`, `-agentflow-status` and `-agentflow-resume` keep their own host workflows.
+- **AgentFlow modes reject every sandbox flag.** `-plan`, `-goal`, `-agentflow-status` and `-agentflow-resume` keep their own host workflows.
 - **One-shot.** In `-p`, the command tools `-allow-tool` names run under the selected backend. One-shot still never reads `.golem.json`, installs post-write verification or enables scratch.
 
 ### What each backend enforces
 
-After `commands=`, the `permissions:` line shows the runtime and, for a native backend, its `network=` value and `limits=`, projected from the policy the commands run under. Under a native backend, the approval previews for `run_command`, `start_command` and verification add a `sandbox:` line for the same policy.
+After `commands=`, the `permissions:` line (printed under `-v` and shown by `/status`) shows the runtime and, for a native backend, its `network=` value and `limits=`, projected from the policy the commands run under. Under a native backend, the approval previews for `run_command`, `start_command` and verification add a `sandbox:` line for the same policy.
 
 | Selection | `commands=` and `network=` | `limits=` |
 |---|---|---|
 | `host` (default) | `host (unsandboxed; runs with the host user's filesystem and network authority)`, with no `network=` | not shown |
-| `seatbelt` | `seatbelt network=denied` | `deny-default profile with reviewed system reads, allowed workspace and private temp; network operations denied; no memory/CPU quota` |
-| `seatbelt`, `-sandbox-network allowed` | `seatbelt network=allowed` | `deny-default profile with reviewed system reads, allowed workspace and private temp; networking explicitly allowed by policy; filesystem limits remain; no memory/CPU quota` |
+| `seatbelt` | `seatbelt network=denied` | `deny-default profile with reviewed system reads, the approved program's linked libraries, allowed workspace and private temp; network operations denied; no memory/CPU quota` |
+| `seatbelt`, `-sandbox-network allowed` | `seatbelt network=allowed` | `deny-default profile with reviewed system reads, the approved program's linked libraries, allowed workspace and private temp; networking explicitly allowed by policy; filesystem limits remain; no memory/CPU quota` |
 | `bwrap` | `bwrap network=ip-denied` | `IP network namespace isolated; pathname Unix sockets reachable inside the shared workspace remain a channel; reviewed read-only system mounts, workspace/snapshot and private temp; all capabilities dropped by the backend` |
 | `bwrap`, `-sandbox-network allowed` | `bwrap network=allowed` | `networking explicitly allowed by policy; filesystem limits remain; reviewed read-only system mounts, workspace/snapshot and private temp; all capabilities dropped by the backend` |
 
 With `-strict-approval`, both `-sandbox-network allowed` rows add `strict approval denies network to commands once a conversation is exposed` at the end of `limits=`, and the Bubblewrap row then adds `pathname Unix sockets reachable inside the shared workspace remain a channel` after it; see [Strict approval](#strict-approval--strict-approval).
 
+With a declared toolchain (`-sandbox-read-root` or `-sandbox-developer-dir`), Seatbelt's first limit reads `deny-default profile with reviewed system reads, declared read-only roots, the approved program's linked libraries, allowed workspace and private temp`, Bubblewrap's mount limit reads `reviewed read-only system mounts, declared read-only roots, workspace/snapshot and private temp` and its socket limit reads `pathname Unix sockets reachable inside the shared workspace or a declared read-only root remain a channel`, and `read-only-roots=`, `developer-dir=` (Seatbelt only) and `env=` follow `limits=` when set; see [Declared toolchain roots](#declared-toolchain-roots).
+
 For example, `-sandbox seatbelt -allow-exec` on macOS prints:
 
 ```text
-permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command commands=seatbelt network=denied limits=deny-default profile with reviewed system reads, allowed workspace and private temp; network operations denied; no memory/CPU quota scratch=off verification=absent
+permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command commands=seatbelt network=denied limits=deny-default profile with reviewed system reads, the approved program's linked libraries, allowed workspace and private temp; network operations denied; no memory/CPU quota scratch=off verification=absent
 ```
 
 Read the limits literally:
 
-- **The host is unsandboxed.** Host commands and a host verifier run with your filesystem and network authority. The sanitized environment is not confinement. The `permissions:` line says so even when verification is the only thing that runs commands.
+- **The host is unsandboxed.** Host commands and a host verifier run with your filesystem and network authority. The sanitized environment is not confinement. The `commands` row of the startup golem section and the `permissions:` line say so even when verification is the only thing that runs commands.
 - **Seatbelt has no memory or CPU quota.** Nothing bounds how much memory or CPU a Seatbelt command uses.
-- **Bubblewrap's `ip-denied` isolates IP networking only.** A pathname Unix socket inside the shared workspace stays reachable from a sandboxed command, so a host process listening on one is a channel out of the sandbox.
+- **Bubblewrap's `ip-denied` isolates IP networking only.** A pathname Unix socket inside the shared workspace or a declared toolchain root stays reachable from a sandboxed command, so a host process listening on one is a channel out of the sandbox. A read-only mount stops file writes, not a connect, so do not declare a folder that holds sockets a command should not reach.
 - **`allowed` is permission, not a connectivity guarantee.** It lifts the backend's network denial; whether anything is reachable depends on your network. The filesystem limits stay.
-- **Seatbelt limits executable paths.** Programs can execute only from the reviewed system roots, workspace, private temp or the exact approved executable path. Execute permission alone does not let a child run an unreadable binary outside those allowances.
+- **Seatbelt limits executable paths.** Programs can execute only from the reviewed system roots, any declared toolchain roots, workspace, private temp or the exact approved executable path. Execute permission alone does not let a child run an unreadable binary outside those allowances.
 - **Descriptors a library host opens during a spawn.** Under Bubblewrap the descriptor audit and the spawn remain separate operations; library hosts must keep descriptors they open concurrently close-on-exec. Seatbelt commands start with only stdio open (close-on-exec by default), so no other descriptor reaches them.
 - **Seatbelt commands start with no launchd connection.** They cannot ask launchd to start, enable, disable or list your jobs. Other task special ports are untouched. The host process's legacy registered-port table is emptied before each Seatbelt command starts.
+- **On macOS a process that leaves the command's process group keeps running.** Seatbelt has no process namespace. A process that calls `setsid` or moves to another process group, as daemonizing tools do, is not ended when the command exits. It can still change the workspace. If it keeps the command's output open, the result is delayed by two seconds. A command that otherwise succeeded then reports `command failed to run`. A command that exited with a nonzero code still reports that code. Under Bubblewrap the escaped process ends with the command's PID namespace.
 - **Jobs that watch files can still fire.** A launchd job you set up to watch a path inside the workspace (`WatchPaths`, `QueueDirectories`) can still be triggered by a sandboxed write.
-- **With network allowed, Unix sockets the profile can reach are reachable.** Seatbelt allows connecting to a Unix-domain socket at a path the profile lets the command resolve: the workspace, the private temp, or a reviewed system root. Sockets elsewhere, such as the SSH agent's launchd socket under `/var/run`, were refused in a production-profile test.
-- **Git metadata is read-only to a sandboxed command under Seatbelt.** Seatbelt refuses writes to the hooks, `info`, `config`, `config.worktree`, `commondir` and `gitdir` of every `.git` in the workspace and of the submodule and linked-worktree git directories under `.git/modules` and `.git/worktrees`, and to the `.git` entry itself. Creating any of them during the run is refused too, in any letter case. The rules leave git's ordinary repository writes (the index, objects and refs) allowed, but git itself does not currently start under the Seatbelt profile (see [Seatbelt diagnostics and compatibility](#seatbelt-diagnostics-and-compatibility)). Measured with git under these rules alone, these fail: anything that writes the repository's config (`git config`, including `core.hooksPath`; `git remote add` and `set-url`; setting an upstream branch, which git can report as an error yet still exit 0), `git sparse-checkout`, `git worktree add`, `remove` and `prune`, `git submodule update --init`, and `git init` or `git clone` into the workspace without `--bare`. `git init --bare` succeeds (see the bare-repository limit below). Hooks you keep inside the working tree with `core.hooksPath` are ordinary workspace files and stay writable. If a git directory's `hooks`, `info`, `config`, `config.worktree`, `commondir` or `gitdir` (including a submodule's or linked worktree's own) is a symbolic link into the workspace, it is not protected here: a sandboxed command can write through the link to its target, and git uses what it wrote. Bubblewrap refuses to start a command in that layout.
-- **Bubblewrap protects the git metadata that exists when the command starts.** It refuses the same writes for those paths but cannot refuse a new file created inside a git directory (`commondir`, `config.worktree`, or `hooks`/`info` when absent) or a new repository; `git init` and `git clone` into the workspace work there. The tests run add, commit, checkout, stash, gc and rebase, and commits in a submodule, a nested repository and a linked worktree, under Bubblewrap; `git config` (including `core.hooksPath`), `git sparse-checkout`, `git worktree add` and `git submodule update --init` fail there. `git remote add`, `set-url` and setting an upstream branch also write the repository's config, so they are expected to fail too. Bubblewrap cannot refuse renaming a submodule's, linked worktree's or nested repository's checkout directory aside and putting a new directory with its own `.git` in its place; the host's next git there uses the new `.git`. On a case-insensitive network or FUSE filesystem a differently-cased spelling can bypass this protection. Hooks you keep inside the working tree with `core.hooksPath` are ordinary workspace files and stay writable. If a git metadata entry (`hooks`, `info`, `config`, `config.worktree`, `commondir` or `gitdir`) is a symbolic link, Bubblewrap refuses to start the command, because a read-only mount would protect the link's target but not the link itself. It checks only those entries, not the files inside `hooks` or `info`.
+- **With network allowed, Unix sockets the profile can reach are reachable.** Seatbelt allows connecting to a Unix-domain socket at a path the profile lets the command resolve: the workspace, the private temp, a reviewed system root, or a declared toolchain root (so do not declare a folder that holds sockets a command should not reach). Sockets elsewhere, such as the SSH agent's launchd socket under `/var/run`, were refused in a production-profile test.
+- **Git metadata is read-only to a sandboxed command under Seatbelt.** Seatbelt refuses writes to the hooks, `info`, `config`, `config.worktree`, `commondir` and `gitdir` of every `.git` in the workspace and of the submodule and linked-worktree git directories under `.git/modules` and `.git/worktrees`, and to the `.git` entry itself. Creating any of them during the run is refused too, in any letter case. A folder the command moves in from its private temp can still bring a `.git` or a repository layout with it; the check after the command sets that aside ([below](#new-git-machinery-after-a-sandboxed-command)). The rules leave git's ordinary repository writes (the index, objects and refs) allowed, but git itself does not currently start under the Seatbelt profile (see [Seatbelt diagnostics and compatibility](#seatbelt-diagnostics-and-compatibility)). Measured with git under these rules alone, these fail: anything that writes the repository's config (`git config`, including `core.hooksPath`; `git remote add` and `set-url`; setting an upstream branch, which git can report as an error yet still exit 0), `git sparse-checkout`, `git worktree add`, `remove` and `prune`, `git submodule update --init`, and `git init` or `git clone` into the workspace without `--bare`. `git init --bare` succeeds (see the bare-repository limit below). Hooks you keep inside the working tree with `core.hooksPath` are ordinary workspace files and stay writable. If a git directory's `hooks`, `info`, `config`, `config.worktree`, `commondir` or `gitdir` (including a submodule's or linked worktree's own) is a symbolic link into the workspace, it is not protected here: a sandboxed command can write through the link to its target, and git uses what it wrote. Bubblewrap refuses to start a command in that layout.
+- **Bubblewrap protects the git metadata that exists when the command starts.** It refuses the same writes for those paths but cannot refuse a new file created inside a git directory (`commondir`, `config.worktree`, or `hooks`/`info` when absent) or a new repository; `git init` and `git clone` into the workspace work there. After the command, Golem sets what it created aside ([below](#new-git-machinery-after-a-sandboxed-command)). The tests run add, commit, checkout, stash, gc and rebase, and commits in a submodule, a nested repository and a linked worktree, under Bubblewrap; `git config` (including `core.hooksPath`), `git sparse-checkout`, `git worktree add` and `git submodule update --init` fail there. `git remote add`, `set-url` and setting an upstream branch also write the repository's config, so they are expected to fail too. Bubblewrap cannot refuse renaming a submodule's, linked worktree's or nested repository's checkout directory aside and putting a new directory with its own `.git` in its place; the check after the command sets that new `.git` aside. On a case-insensitive network or FUSE filesystem a differently-cased spelling can get past the read-only mounts during the run; the check after it matches those spellings too. Hooks you keep inside the working tree with `core.hooksPath` are ordinary workspace files and stay writable. If a git metadata entry (`hooks`, `info`, `config`, `config.worktree`, `commondir` or `gitdir`) is a symbolic link, Bubblewrap refuses to start the command, because a read-only mount would protect the link's target but not the link itself. It checks only those entries, not the files inside `hooks` or `info`.
 - **Metadata that leads into the workspace stays writable on both backends.** A file inside `.git/hooks` or `.git/info` that is a symbolic link to a file elsewhere in the workspace (such as `.git/hooks/pre-commit` linked to `scripts/pre-commit`), any git metadata file that is a hard link to a workspace file, and a file the repository's config pulls in with `[include]` or `[includeIf]` when it lies elsewhere in the workspace or inside `.git` under a name that is not protected are ordinary files a sandboxed command can change. Git runs or reads what it wrote, as with `core.hooksPath`.
 - **A submodule named under `hooks/` or `info/` is read-only.** On both backends, a submodule whose name has a directory called `hooks` or `info` before its last part (for example `hooks/shared`) has its whole git directory read-only inside the sandbox, so git commands that write in that submodule fail there.
-- **Git directories outside `.git` are not protected.** On both backends, a git directory kept inside the workspace somewhere other than `.git`, `.git/modules` or `.git/worktrees` (for example one made with `git init --separate-git-dir` into the workspace) is not recognized: its hooks and config stay writable, and only the `.git` file pointing at it is protected. A `.git` that is itself a symbolic link is not protected either. A sandboxed command can also create a directory that git treats as a bare repository (one holding `HEAD`, `objects` and `refs`); `git init --bare` succeeds inside the sandbox on both backends. Git run from inside that directory, or from the workspace root when the workspace has no `.git` of its own, reads that directory's config, which can run commands on the host. Run `git config --global safe.bareRepository explicit` (git 2.38 or later) so git uses a bare repository only when you name it; a program that runs git as you can pass `-c safe.bareRepository=explicit`.
+- **Existing git directories the pre-run check does not recognize are not protected.** On both backends, a git directory kept inside the workspace somewhere other than `.git`, `.git/modules` or `.git/worktrees` (for example one made with `git init --separate-git-dir` into the workspace) is not recognized: its hooks and config stay writable, and only the `.git` file pointing at it is protected. A `.git` that is itself a symbolic link is not protected either. The same goes for an existing bare repository, the directory a `.git` file points to, and, in a case-insensitive directory, a spelling of `.git` found only by filesystem lookup (ordinary case variants such as `.Git` are recognized): the read-only protection does not cover them, so a hook added to an existing `hooks` folder or a config edited in place there is not caught. On both backends the check after each command still sets aside new git directories and the new or replaced metadata it can identify.
+- **Host Git can run commands from a bare repository in the workspace.** On both backends, a sandboxed command can create a bare repository (a directory holding `HEAD`, `objects` and `refs`) or change the config or hooks of an existing one, such as a fixture under `testdata/`. Host Git can discover the bare repository when run from that directory or a subdirectory, including when the bare repository is the workspace root. The repository's configuration can cause Git to run programs outside the sandbox. Neither sandbox refuses either during the run. After each command, Golem tries to rename a new bare repository's `HEAD` (see [New git machinery after a sandboxed command](#new-git-machinery-after-a-sandboxed-command)). Host Git can discover the repository until that rename succeeds; a failed check or rename leaves it live and produces a WARNING. On either backend, a changed config or hooks of an existing bare repository is not set aside.
+
+  A Seatbelt rule against creating new `HEAD` entries in the workspace broke bare test fixtures and operations that create entries named `head`. It still allowed a rename from the command's private temp into the workspace. Extending the rule to private temp blocked that rename and broke Git dependencies in Cargo, direct Go module fetches, and Bundler. Both variants left the config and hooks of existing bare repositories writable, so neither rule shipped.
+
+  With Git 2.38 or later, run `git config --global safe.bareRepository explicit` for your own Git commands. Editors, IDEs, and scripts can pass `-c safe.bareRepository=explicit` on each host Git invocation, as [Golem does](#golems-own-git-calls). The setting rejects ordinary bare repositories discovered implicitly. Git still honors `--git-dir` and `GIT_DIR`, and can exempt paths it recognizes as `.git`, linked-worktree, or submodule metadata. See [Git's documentation](https://git-scm.com/docs/BreakingChanges.html).
+
+<a id="new-git-machinery-after-a-bubblewrap-command"></a>
+
+### New git machinery after a sandboxed command
+
+Golem checks the workspace after a sandboxed foreground command, a background exit or failed start, and a post-write verifier run: after a Bubblewrap command on Linux and after a Seatbelt command on macOS. It compares the workspace with its pre-command snapshot and tries to set new Git machinery aside. A failed rename can leave the entry live and produces a WARNING. Seatbelt also refuses writes to the protected `.git` entry and its protected metadata during execution, so on macOS the check mostly finds what arrives another way: a new bare repository, or a `.git` or repository layout inside a folder the command moved in from its private temp. A foreground Seatbelt command's check runs once Golem has signalled the command's original process group and the command itself has exited.
+
+**What is set aside.**
+
+- A new `.git` entry anywhere in the workspace: a directory, a file or a symbolic link.
+- A new `hooks`, `info`, `config`, `config.worktree`, `commondir` or `gitdir` in a git directory (a `.git`, or a submodule's or linked worktree's git directory under `.git/modules` or `.git/worktrees`).
+- A new `modules` or `worktrees` folder in a git directory, as a whole, or a new symbolic link at either name (the link itself is renamed; it is never followed).
+- A new repository layout anywhere else, such as a bare repository: a folder with a Git-valid `HEAD` and searchable `objects` and `refs` directories. A linked worktree’s `commondir` selects the directory in which those markers must exist. A stale or malformed pointer leaves `HEAD` in place. Golem warns when it cannot check a pointer, including one that leaves the workspace or passes through a symbolic link. The check uses the kernel’s search-permission decision, including directory ACLs. Under Bubblewrap it also accounts for its own temporary owner grants, and an inherited absolute `GIT_OBJECT_DIRECTORY` supplies the objects path when Git can access it. Under Seatbelt, an absolute override inside the workspace, spelled under the workspace path as Golem verified it, is resolved through the workspace folder Golem opened before the command; another spelling of the workspace path, or a path outside the workspace, is never accessed, and the layout gets a warning. A relative override depends on where Git is started and produces a warning. A symlink at a required directory marker also produces a warning. A folder whose `objects` and `refs` were placeholder files before the run counts as new once the command makes them real. Golem renames only its `HEAD`, and the `HEAD` of each new repository inside it, so the folder itself stays where it is. It may be a folder you already had, or the workspace root; when its `HEAD` was there before the run, the rename is a WARNING (below).
+
+In directories that may resolve alternative spellings, both walks look up Git’s own names, and the rename uses that same name in the pinned parent directory. Other hard links to the file retain their names. On ext4, f2fs and tmpfs, lookups depend on the directory’s casefold flag. Each walk reads XFS geometry once per device. It uses lookups on XFS when the `ascii-ci` flag is set or the geometry cannot be read. Btrfs uses exact listings. Other filesystems, including overlay and unknown types, use lookups, as do directories whose probes fail. Outside lookup directories, the check matches listed names exactly. The command’s read-only mounts continue to come from the pre-spawn mount inspection. On macOS every directory uses lookups, so any spelling the volume resolves to one of Git’s names is matched. Both walks and the renames reach entries through the workspace folder Golem opened before the command; on macOS no path component is followed through a symbolic link, and a volume mounted below the workspace is walked like any other folder.
+
+Each entry is renamed in place to `<name>.golem-held-<run id>`, where the run id is eight hex digits shared by everything one check sets aside (`-2`, `-3` and so on are added when that name is taken). Nothing is deleted. A move retains its exemption when the entry keeps its identity and recognized kind. An additional hard link in a Git slot counts as a new entry. New metadata in a repository you had, which the command moved into a new `.git` or other new folder, is set aside on its own before that folder is renamed.
+
+**Locked entries on macOS.** A command can make an entry hard to rename, with a lock flag, a read-only folder or an access-list entry that denies deletion. Golem first tries an ordinary rename that never replaces an existing name; one that needs no change goes ahead whoever owns the entry and whatever its permissions. If permissions refuse it, Golem takes one step at a time and retries after each:
+
+1. It clears a blocking user lock flag (`uchg`, `uappnd`) on the entry or its folder for that call only, then sets the saved flags back and reads them back.
+2. If the entry’s own access list denies your user deletion, it adds a temporary entry to that access list allowing your user to delete it.
+3. If the rename is still refused, it adds a temporary entry to the folder’s access list allowing your user to remove the entry and add it under its new name.
+
+Each temporary entry names only your user, goes first, grants only what that rename needs and is never inherited. Golem changes no mode, and set-user-ID, set-group-ID and sticky bits stay as they were. While a lock flag is cleared, the item’s existing mode and access list apply to everyone for that moment. Before its first change to an item Golem saves the item’s mode, flags and access list. After each rename, successful or not, it puts every changed item back, newest change first, and reads its mode, flags and access list back before the next rename starts. Golem changes neither the permissions nor the flags of an item owned by another user or with a system lock flag (`schg`, `sappnd`), of anything on a volume that is not local, ignores ownership, has no access lists or decides access opaquely, or of anything when your user’s identity does not resolve back to your user. It lifts no lock flag on an item that also has flags other than `uchg`, `uappnd`, `nodump`, `opaque` and `hidden`, changes no item whose access list has entries or flags the check does not handle, adds no entry to a full access list, and changes only a limited number of items in one check. Golem still tries the ordinary rename first, so such an item can still be renamed when no change is needed. When a rename needs a change these rules forbid, the entry stays in place with a WARNING, and the check goes on with the next entry.
+
+**Folders the check cannot list.** On macOS, Golem warns when it cannot fully inspect a folder. It may still set aside new git metadata it can identify there. Other repositories may remain active. Inspect the affected folder and its contents before using git there, including at a new name reported by a hold note. Golem changes nothing on macOS in order to list a folder. Under Bubblewrap, the check opens up a folder you own that the command made unreadable, within its limit, and gives the folder its exact mode back afterward.
+
+**If a restore fails on macOS.** If a temporary-permission check fails on macOS, Golem stops that command’s Git check. Its first Git warning asks you to inspect the workspace before using Git. New metadata may still be active. When the recovery detail fits, it gives the last-known location and the settings to check. After a stop, Golem still tries to put back every earlier change, newest first, and reads back mode, flags and access list, but makes no further changes or renames in that check; the stop warning covers every hold it did not attempt. When another program changed an item’s access list during the check to one that is neither the list Golem saved nor the one it set, Golem leaves that access list as it found it and stops. If the Golem process itself ends abruptly during a check, a temporary access-list entry or a cleared lock flag can remain with no warning. `ls -led` shows an item’s access list and `ls -lOd` its flags. A temporary entry names your user and allows only deletion, or removing and adding entries in a folder. Remove one with `chmod -a#` and set flags back with `chflags`, to the values a warning gives.
+
+On a synthetic 298k-file tree, the measured extra before-walk cost was about 30 ms on ext4 and 125 ms on overlay, and the post-run check took about 230 ms and 260 ms respectively. On macOS, on a warm 300k-file APFS tree with other work running, the scan before a command took about 2.9 s, the post-run walk about 0.4 s, and a rename that needed a temporary entry on its folder about 1 ms. A command waits for an active check on the same backend. Cleanup has its own 30-second budget, including that wait, inspection, and renames. An expired budget produces a workspace-wide WARNING. A filesystem operation already in progress can take longer, and Golem still restores temporary permissions.
+
+**How it looks.** Golem displays screened recovery notes and warnings directly in the terminal as cleanup finishes, including for background jobs and verifiers. Foreground tool results carry the same notes before stdout. A background job also retains them for `command_status`, `stop_command`, and `/jobs`. For example:
+
+```text
+note: held back new git metadata: sub/.git/HEAD → sub/.git/HEAD.golem-held-1a2b3c4d (rename it back to restore)
+note: held back new git metadata: sub/.git → sub/.git.golem-held-1a2b3c4d (rename it back to restore)
+```
+
+When the check cannot do its job, it says so with a WARNING:
+
+- `WARNING: could not compare <path> with its state before the run (<reason>); do not run git there until you have checked it`. The check leaves the entry in place when its baseline is unknown.
+- `WARNING: could not set aside new git metadata at <path> (<reason>); do not run git in that directory until you have checked it`. When the entry or a folder above it was moved or replaced during the run, `(it was moved or replaced during the run)` follows the path.
+- `WARNING: could not check <folder> for new git metadata (<reason>); do not run git in it or below it until you have checked it`, for a folder it could not read.
+- `WARNING: moved a HEAD that was there before the run: <path> → <held path> (the command made its folder a repository; rename it back once you have checked the folder)`.
+- `WARNING: the workspace was moved or replaced during the run; the post-run git check was skipped (<workspace>)`. The check compares the workspace with the folder it saw before the command, and that folder is no longer at the path, so nothing is set aside there.
+- `WARNING: could not restore the mode of <folder> to <mode> (<reason>); set it back by hand`, under Bubblewrap. A folder you own that the command made unreadable or unwritable is opened up for the check and then given its exact mode back; this says when that failed.
+- `WARNING: could not restore the permissions of <path> to mode <mode>, flags <flags> and <access list> (<reason>); set them back by hand before using git`, on macOS, when a temporary change could not be put back or verified. It also says `a temporary allow entry for your user may remain` when the check added one.
+- `WARNING: the post-run git check stopped early (a temporary permission check failed); check the workspace before using git`, on macOS. It comes first among the check’s notes.
+
+A check reports up to 50 lines, with warnings first. On overflow it keeps 49 details and uses the last line for the omitted counts and run ID. Searching for `*.golem-held-<run id>*` locates successful renames. Omitted failure paths cannot be recovered from that suffix. The command’s credential screen withholds flagged paths and paths it cannot screen completely. Other paths are quoted when needed and shortened after 200 bytes. A shortened or withheld rename note preserves the actual held suffix, including any collision number. Background status and stop also apply their own 4 KiB result budget and count omitted note lines. A failed verifier reserves room for its diagnostic output. The terminal display receives a check's notes before those result budgets apply.
+
+**How to restore.** Look at what you are bringing back first: read the hooks and config. Then rename each entry back to the name in its note, working from the last note upward. The notes list a `HEAD` before the folder that holds it, so going upward renames the folder back before its `HEAD`. If a folder was moved during the run, a note can name its old path: check where the entry actually is before renaming anything back.
+
+**Suggested setting.** Run `git config --global safe.bareRepository explicit` ([above](#what-each-backend-enforces)), so host git rejects ordinary bare repositories it discovers implicitly.
+
+**Limits.**
+
+- Git’s in-progress rebase and sequencer state falls outside this protection.
+- **While a command runs, what it plants is live.** Until a command, or a background command, ends and its check finishes, host git can run what it planted. That includes git run by an editor or IDE that polls the repository in the background.
+- **Some replacements of existing folders are not caught.**
+- **Git machinery you create yourself is set aside too.** If you run `git init` or create a previously absent `hooks` directory in a recognized Git directory while a sandboxed command is running, the check cannot tell it from the command's. Rename it back.
+- **Golem never changes the permissions of an item owned by another user.** It can still rename such an item when its folder allows that; when the rename needs a change to the item itself, the check emits a warning instead. Git's `safe.directory` refuses such repositories by default, but `safe.directory=*` would run them.
+- **Another writer may still be active after a check finishes.** Commands run outside the lock used for walks and renames. A second job can keep writing during or after the first job’s check. Separate Golem processes, a verifier, and a second backend variant such as network-denied execution can also run independent checks. Under Bubblewrap, concurrent mode restoration can leave a directory with owner access added. On macOS, another writer can change an item between the check’s read and its own change; an access list someone else changed to neither the saved nor the temporary one, or a read-back that does not match, stops the check (above).
+- **On macOS, a process that left the command's process group is not checked.** On macOS, a process outside a command's original process group may continue running after the command ends, and what it writes later is not checked. Bubblewrap ends processes in the command's PID namespace when the namespace ends.
+- During shutdown or parent cancellation the operator can still receive cleanup notices. A canceled verifier may have no model-facing observation.
+- **Some rare cases are not handled exactly.** Concurrent writes by other programs, directories replaced during a run, case-insensitive filesystems and unusual mount layouts can leave a new entry in place or set an unchanged entry aside. Each is reported where the check can detect it.
+- **Git environment overrides.** The check handles `GIT_OBJECT_DIRECTORY` as described above. Other inherited overrides, including `GIT_COMMON_DIR`, can change which repository a later Git invocation discovers.
 
 ### Post-write verification under -sandbox
 
@@ -365,17 +563,78 @@ The workspace's `.golem.json` `verify` command (read only when writes are enable
 
 ### Seatbelt diagnostics and compatibility
 
-Seatbelt's profile reads files only under reviewed system roots (`/System/Library`, `/System/Cryptexes/OS`, `/usr/bin`, `/usr/lib`, `/usr/libexec`, `/usr/share`, `/bin` and `/sbin`), the workspace, its private temp and the approved executable. It allows a program to *execute* only from those same roots, the workspace, its private temp or the approved executable's canonical path: a child cannot run a binary outside them, whether it is reached directly, through a workspace symlink, through an outside shebang interpreter, or through `posix_spawn`. Beyond those it grants only path metadata on the directories leading to them (and on each symlink node along the approved executable's own link chain), `/dev/null`, `/dev/random` and `/dev/urandom`, the top-level entry names of `/` (dyld needs them) and `hw.` hardware sysctls (the Go runtime reads them at startup). A tool that loads libraries, an SDK, a toolchain or a cache from anywhere else, such as Homebrew, a version manager or a cache under your home directory, can fail in the dynamic loader or at startup. The stock `/usr/bin/git` `xcode-select` shim is a known failing case. The startup probe renders the backend's own profile — the same system roots, private temp, metadata and network setting a session uses — for a throwaway workspace and runs a program through it, so a macOS release that rejects any rule the profile uses fails startup rather than passing and failing every command. It still proves only that the profile applies and a program starts under it, not that your toolchain loads, and it does not detect read-root drift (the dyld shared cache maps through the shared region).
+Seatbelt's profile reads files only under reviewed system roots (`/System/Library`, `/System/Cryptexes/OS`, `/usr/bin`, `/usr/lib`, `/usr/libexec`, `/usr/share`, `/bin` and `/sbin`), any toolchain roots the host declares ([below](#declared-toolchain-roots-under-seatbelt)), the workspace, its private temp and the approved executable, plus that program's own linked libraries, one file each ([below](#linked-libraries-under-seatbelt)). It allows a program to *execute* only from those same roots, the workspace, its private temp or the approved executable's canonical path: a child cannot run a binary outside them, whether it is reached directly, through a workspace symlink, through an outside shebang interpreter, or through `posix_spawn`. Beyond those it grants only path metadata on the directories leading to them (and on each symlink node along the approved executable's own link chain or on the way to a granted library and, with `-sandbox-developer-dir`, on `/var` and `/private/var/select/developer_dir`), `/dev/null`, `/dev/random` and `/dev/urandom`, the top-level entry names of `/` (dyld needs them) and `hw.` hardware sysctls (the Go runtime reads them at startup). A tool that loads a library its program does not link (a library opened at run time with `dlopen`, a Python extension module, a Node add-on), or reads an SDK, a toolchain, its own data or a cache from anywhere else, such as Homebrew, a version manager or a cache under your home directory, can fail in the dynamic loader or at startup. The stock `/usr/bin/git` `xcode-select` shim fails unless the developer directory is declared (`-sandbox-developer-dir`). The startup probe renders the backend's own profile — the same system roots, private temp, metadata and network setting a session uses — for a throwaway workspace and runs a program through it, so a macOS release that rejects any rule the profile uses fails startup rather than passing and failing every command. It still proves only that the profile applies and a program starts under it, not that your toolchain loads, and it does not detect read-root drift (the dyld shared cache maps through the shared region).
 
-- **Most measured toolchains on `PATH` failed.** In the measured matrix, the Homebrew `python3`, `node`, `npm` and `git`, the uv-installed `python3`, a Go toolchain outside the workspace, and the stock `/usr/bin/git` and `/usr/bin/python3` (`xcode-select` shims) all failed under Seatbelt, in dyld, at startup or in the shim's developer-directory lookup. A version-manager tool outside the roots (an nvm-installed Node, say) does not run at all: the execute allowance stops it before the loader. A toolchain and its caches relocated inside the workspace did run: a copied Go root with `GOCACHE`, `GOMODCACHE` and `GOPATH` inside the workspace, and a copied relocatable Python.
+- **Without declared roots, many measured toolchains on `PATH` still fail.** Re-measured with the linked-library grant (macOS 26.6.2, Apple silicon, no declared roots), Homebrew's `bash -c 'echo $BASH_VERSION'`, `jq` on a workspace file and `node --version` ran. Homebrew's `git --version` still failed, exiting 128 with `Operation not permitted` in its error output, and `python3 -c pass` still failed, exiting 1 without that phrase. Neither printed one of dyld's blocked-load markers, so neither got the blocked-load note. The measurement does not show why either failed. In the earlier matrix, without the grant, Homebrew's `npm`, the uv-installed `python3`, a Go toolchain outside the workspace, and the stock `/usr/bin/git` and `/usr/bin/python3` (`xcode-select` shims) also failed, in dyld, at startup or in the shim's developer-directory lookup; those were not re-measured. A version-manager tool outside the roots (an nvm-installed Node, say) does not run at all: the execute allowance stops it before the loader. A toolchain and its caches relocated inside the workspace did run: a copied Go root with `GOCACHE`, `GOMODCACHE` and `GOPATH` inside the workspace, and a copied relocatable Python.
 - **A refused program reached through `PATH` reads as "not found".** When a command runs a tool by name and it resolves to a path outside the allowances, macOS refuses the `execve`; the C library's `execvp` then falls back to `stat`, which the profile also denies, and the lookup moves on through `PATH`. The result is `<tool>: No such file or directory` (exit 127), not "not permitted", so a missing-looking tool may in fact be present but outside the roots. A tool run by an explicit path instead reports `Operation not permitted` (exit 126). This is the Darwin `execvp` path; other shells or launchers may word it differently.
 - **An approved script needs its interpreter inside the roots too.** When the approved command is a script, the allowance covers the script, not the program named on its `#!` line. A script whose interpreter lives outside the roots is refused when `sandbox-exec` runs it, as `sandbox-exec: execvp() of '<script>' failed: Operation not permitted` (exit 71).
 - **Seatbelt's `allowed` network does not resolve names.** With `-sandbox-network allowed`, connects to IP addresses work but hostname resolution fails (`nodename nor servname provided`), so a check that names a host cannot reach it.
 - **Failed runs carry a loader note.** A foreground Seatbelt command or verification that exits nonzero or fails to spawn (not one that timed out or was canceled) keeps its ordinary result and adds `note: native sandbox (seatbelt) may deny loader, SDK or cache access outside its allowed roots; this is not a passing check`. Golem does not name a denied path the OS did not report; any loader output is in the bounded stderr.
-- **Cleanup failures are reported.** When Seatbelt's private temp directory cannot be cleaned up, `run_command`, verification, `command_status`, `stop_command` and `/jobs` show `note: sandbox temp cleanup: <cause>`. The exit code and error are unchanged, and a successful command does not hide the note. A cleanup failure for the *startup probe's* own throwaway workspace is different: it fails startup, so a native session never begins over a probe directory it could not reap.
+- **A blocked library load carries a second note.** When a Seatbelt command's error output contains one of the markers dyld prints when the sandbox blocks a library load, the result adds `note: native sandbox (seatbelt): the command's error output carries the marker dyld prints when the sandbox blocks a library load; if you confirm which toolchain folder is needed and trust its contents, it can be declared as a read-only root`, whatever the exit code, and Golem prints `note: a command's error output carries the marker dyld prints when the sandbox blocks a library load; if you confirm which toolchain folder it needs and trust its contents, restart golem with -sandbox-read-root DIR to let commands read and run files there`. A command can print the marker itself, so the note says only that the output carries it, never that the sandbox blocked something, and it names no path: find the folder yourself and declare it only if you trust everything in it. The note covers loader refusals only. A tool refused a configuration, data or standard-library file shows its own error and gets no second note. The markers and the loader behavior the note relies on were measured on macOS 26.6.2 only; another release may word them differently, so a missing note does not show that no library load was blocked. A foreground command, verification or scratch run is checked on its bounded, screened stderr capture, so a marker past the cap or in a line the credential screen withheld is missed; a background job is checked as its stderr streams, before the credential screen.
+- **Cleanup failures are reported.** When Seatbelt's private temp directory cannot be cleaned up, `run_command`, verification, `command_status`, `stop_command` and `/jobs` show `note: sandbox temp cleanup: <cause>`. The cause names the private temp directory, the failed operation and the system error, never a file inside the directory: the command chose those names, and the note does not pass the credential screen. The exit code and error are unchanged, and a successful command does not hide the note. A cleanup failure for the *startup probe's* own throwaway workspace is different: it fails startup, so a native session never begins over a probe directory it could not reap.
 - **A sandboxed parent reports Seatbelt unavailable.** The startup probe applies a deny-default profile, which macOS refuses inside an existing Seatbelt sandbox, so Golem started inside one (another tool's sandboxed shell, for example) fails startup with `-sandbox seatbelt`.
 
-**Recovery.** When a toolchain cannot run under Seatbelt, start a new host Trusted session for that work (pass `-sandbox host`, or omit `-sandbox` and keep your Trusted flags), or use a toolchain and caches laid out inside the workspace. Never broaden the policy instead: Golem never retries on the host or enables the network on its own, and no flag adds home, SDK or Homebrew read roots.
+**Recovery.** When a toolchain cannot run under Seatbelt, start a new host Trusted session for that work (pass `-sandbox host`, or omit `-sandbox` and keep your Trusted flags), or use a toolchain and caches laid out inside the workspace. Or declare the toolchain, folder by folder, as described next. Never broaden the policy instead: Golem never retries on the host, enables the network or adds a read root on its own, and the blocked-load note only suggests a flag: the only read roots beyond the reviewed system roots are folders you declare with the flags below, each admitted and shown in the preview. The one file-level exception is the approved program's own linked libraries, granted one file at a time under the limits [below](#linked-libraries-under-seatbelt).
+
+### Linked libraries under Seatbelt
+
+Before a command runs, Golem reads the load commands of the approved program and of each library they lead to, following dyld's published search rules, and adds a read-only literal to the profile for each library file it finds and a metadata literal for each symlink on the way that the profile does not already cover. A symlink leading to a file under a reviewed system root, which the profile already reads, gets only its metadata literal. It never adds a folder, never lets a library run as a program, and stops at three limits:
+
+- **Only places a model or command could not have written.** The walk reads nothing from, and grants nothing in or through, the workspace, the folder a scratch run was copied from, `/private/tmp`, the data-volume root `/System/Volumes/Data` or an excluded store (the list under [declared roots](#declared-toolchain-roots-under-seatbelt)). It checks every folder, symlink and symlink target on the way, by spelling and by file identity, so a case, Unicode or data-volume spelling does not hide one. A program located in one of those places, or one that carries `LC_DYLD_ENVIRONMENT`, gets no library grant at all, and so does every command when Golem has no usable home directory.
+- **Only single-named libraries.** A granted file is a regular file with one name that parses, from the descriptor Golem opened, as a Mach-O dynamic library for this CPU with one install name. A key, a token store or a document never parses that way, so a program that names one as a library gets nothing for it.
+- **Bounded work.** At most 512 images per command (the program included), 8192 candidate attempts, 1 MiB of load commands per image and 16 MiB in all, 64 run paths per image, 32 fat slices per file and 65536 counted route entries (each folder, link or file found on any route tried, whether or not the route reaches a library; finding one more ends the walk, and a name that does not exist ends its route without being counted, at most once per attempt). Going over any of these, or the walk itself seeing a library, link or folder change while it reads, drops every library literal, and the command runs with the profile it would have had without the grant. A command canceled during the walk does not run: admission stops with the cancellation. A library spelling or symlink target over 1024 bytes, a path with more than 40 symlinks, or a malformed image refuses only that library. When the library literals would make `sandbox-exec`'s arguments and environment larger than 512 KiB, the command also gets the profile without them.
+
+Every granted file and link, and every folder and link on each route that led to one, is checked again when the command is prepared and again just before it starts. A change first found by one of those checks refuses the command with `tools: a library the program links changed since the sandbox profile was built; retry`, which names no path; unlike a change the walk itself sees, it does not fall back to the profile without the grant. A route that added nothing the profile lacked and led to no library that did (one through a link on the approved program's own path, say) is not checked again, and an excluded store that moved since the walk refuses the command only when it now covers a folder, link or file on a checked route. The `permissions:` line names the grant in fixed words (`the approved program's linked libraries`); neither it nor the approval preview lists the files.
+
+What the limits leave open:
+
+- **A same-user swap after the last check.** A process outside the sandbox running as you can swap or edit a granted library or link after that check, and the command then reads what is there for as long as it runs. That process could already read it; the re-check narrows the window, it does not close it.
+- **A program the model wrote in an earlier session.** A program outside the workspace that the model wrote in an earlier session (in another workspace, or a host session) still has its load commands read, and obtains only single-named Mach-O libraries outside the excluded stores.
+- **A granted library is readable whole**, by every process of the command and not only by dyld, for as long as the command runs. The check establishes that it is a library, not that it holds nothing private.
+- **The walk is not dyld.** It can grant a library dyld does not load, which still passes the limits, or miss one dyld needs, in which case the load is blocked and the command fails as it did before, usually with the blocked-load note.
+- **A library host's other writers.** The location limit knows the workspace, the scratch source and the temp base, which are the only places a native Golem session lets the model write: its file tools stay in the workspace and it refuses MCP servers. A host embedding the library whose agent can also write elsewhere during the same session (another tool, an MCP server) brings back the earlier-session case for programs written there (see the `SandboxConfig` doc comment).
+
+The grant covers only what load commands name. A library a program opens at run time (`dlopen`, a Python extension module, a Node add-on) and the data, configuration and standard-library files a toolchain reads still need a [declared root](#declared-toolchain-roots-under-seatbelt).
+
+<a id="declared-toolchain-roots-under-seatbelt"></a>
+
+### Declared toolchain roots
+
+A Go, git or Python toolchain that lives outside the workspace can run under `-sandbox seatbelt` (macOS) or `-sandbox bwrap` (Linux) if you declare the folders and settings it needs. Under Seatbelt, the [linked-library grant](#linked-libraries-under-seatbelt) lets a program load the libraries it links, while libraries opened at run time and toolchain data files still need a declared root. Under Bubblewrap, distro packages under `/usr/bin`, `/usr/lib` and `/usr/share` (such as Ubuntu 24.04's `python3` and `git`) already run without declared roots, while Go builds and tests need `GOCACHE` in `/tmp` and a declared module cache root, and `/usr/local` installs (such as `/usr/local/go` or a `/usr/local` Python) need their folder declared as a read-only root.
+
+Which platforms honor each flag (no command or model argument can set any of them):
+
+| Flag | macOS (`-sandbox seatbelt`) | Linux (`-sandbox bwrap`) | Host (`-sandbox host`) |
+|---|---|---|---|
+| `-sandbox-read-root DIR` (repeatable) | Honored (`file-read*` + `process-exec*` subpath, never writable) | Honored (`--ro-bind`, never writable) | Refused at startup |
+| `-sandbox-env NAME=VALUE` (repeatable) | Honored (closed table) | Honored (closed table) | Refused at startup |
+| `-sandbox-temp-env NAME` (repeatable) | Honored (`GOCACHE` under `/private/tmp/go-llm-seatbelt-*`) | Honored (`GOCACHE` under private `/tmp` tmpfs) | Refused at startup |
+| `-sandbox-developer-dir` | Honored (standalone Command Line Tools via `xcode-select`) | Refused at startup | Refused at startup |
+
+- **`-sandbox-read-root DIR`** (repeatable) names a folder commands may read and run but never write. Pass the original path. Golem rejects any `..` component and resolves symlinks once at startup. The `permissions:` line and every command's approval preview show the canonical path, and the session keeps that folder: retargeting a symlink takes effect only after a restart, which asks for a new approval.
+- **`-sandbox-env NAME=VALUE`** (repeatable) sets a variable from a closed table: `GOMODCACHE` (a path inside a declared root, respelled under the root's canonical spelling), `GOPROXY=off`, `GOTOOLCHAIN=local` and `GOFLAGS=-buildvcs=false`. Any other name or value is refused, and a refused value is not echoed.
+- **`-sandbox-temp-env NAME`** (repeatable) points a variable into each command's private temp. The one name today is `GOCACHE`, which becomes `<private temp>/gocache` (`/tmp/gocache` under Bubblewrap): a cold cache for every command, so a full test suite can need a `run_command` `timeout_seconds` above the 60 s default (at most 600) and a `go test -timeout` below it. The cache is written under `/private/tmp` on macOS (and deleted when the command ends) or in the command's private `/tmp` tmpfs on Linux (held in memory and discarded when the namespace exits; a `-sandbox-read-root` at or inside `/tmp/gocache` is refused there, since it would be mounted read-only over the cache); a cold build of a project the size of go-llm writes several hundred MB, once per command, so background commands running at the same time each need that space.
+- **`-sandbox-developer-dir`** (macOS Seatbelt only) declares the active developer directory (`xcode-select -p`: the standalone Command Line Tools at `/Library/Developer/CommandLineTools`) so `git`, `python3` and Go's version-control stamping can run. It also sets `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and `PYTHONDONTWRITEBYTECODE=1`. A full Xcode selection is refused at startup. The preview shows every variable the declaration adds.
+
+A Go recipe: seed a module cache outside the workspace on the host (for example `GOMODCACHE=$HOME/gomod go mod download` in the module), put `$(go env GOROOT)/bin` first on the shell's `PATH` (commands inherit Golem's `PATH`; no flag sets it), and start Golem with the command below (substitute `-sandbox bwrap` on Linux). Run every step in the module's folder: where `go` switches to the toolchain a module asks for, `go env GOROOT` run elsewhere names the base toolchain, and with `GOTOOLCHAIN=local` commands then fail with `requires go >=`.
+
+```bash
+golem -root /path/to/project -allow-write -allow-exec \
+  -sandbox seatbelt -sandbox-read-root "$(go env GOROOT)" \
+  -sandbox-read-root "$HOME/gomod" -sandbox-env GOMODCACHE="$HOME/gomod" \
+  -sandbox-env GOPROXY=off -sandbox-env GOTOOLCHAIN=local \
+  -sandbox-env GOFLAGS=-buildvcs=false -sandbox-temp-env GOCACHE
+```
+
+On Linux with distro `golang-go`, `$(go env GOROOT)` is already under `/usr/lib`, so you need only declare `$HOME/gomod`, the `GOMODCACHE`/`GOPROXY`/`GOTOOLCHAIN`/`GOFLAGS` variables, and `-sandbox-temp-env GOCACHE` (declaring `$(go env GOROOT)` as well is harmless). On Linux with an upstream `/usr/local/go` tarball (or a `/usr/local` Python), declare `/usr/local/go` (or `/usr/local`) with `-sandbox-read-root`. On macOS without `-sandbox-developer-dir` commands have no `git`, so keep `GOFLAGS=-buildvcs=false`; with it, drop that row to stamp builds. In a linked git worktree builds stay unstamped unless the main repository's `.git` is declared too (or `-buildvcs=false` is kept). `go.work` workspaces with modules outside the workspace, and cgo, are not supported.
+
+What this does and does not protect:
+
+- **No new write access.** Writes under a declared root stay denied, and the network is as `-sandbox-network` says, with one Bubblewrap exception: a command can connect to a Unix socket, or write to a named pipe, that sits inside a declared root even with the network denied, because a read-only mount does not stop either. A root that overlaps the workspace is refused at startup, when the command tools are built, and again when each command is prepared.
+- **A root is a path, not a guarded copy.** Declared roots are not protected by the operating system the way the system folders are. A process outside Golem running as you can change a root's contents, and a sandboxed command then runs what it finds. Declare only folders you keep trusted.
+- **The exclusion list is specific folders, not a proof of safety.** A root may not be or cover your home folder, the temp base (`/private/tmp` on macOS, where your `$TMPDIR` under `/private/var/folders` is not refused; `/tmp` on Linux) or a broad system folder; may not be or lie inside go-llm's own temp directories `go-llm-seatbelt-*` and `go-llm-scratch-*` under that temp base; and may not be, cover or lie inside `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.docker`, `~/.kube`, `~/.netrc`, `~/.config`, `~/.claude`, `~/.codex`, `~/Library/Keychains` or go-llm's own data stores (`golem` and `go-llm` under `XDG_DATA_HOME`, and under the default `~/.local/share` too) and its config store (`~/Library/Application Support/go-llm` on macOS; `$XDG_CONFIG_HOME/go-llm` or `~/.config/go-llm` on Linux). On Linux it also may not be, cover or lie inside `$XDG_RUNTIME_DIR`, nor lie anywhere under `/run/user` (its usual place, refused even when the variable is unset): the GnuPG agent, the keyring and the session bus keep their sockets there. On macOS the broad system folders refused are `/`, `/System` and `/System/Volumes/Data` (`/usr`, `/Library` and `/opt/homebrew` are not refused); on Linux the broad system folders refused are `/`, top-level system and mount roots (`/bin`, `/boot`, `/dev`, `/etc`, `/home`, `/lib`, `/lib32`, `/lib64`, `/lost+found`, `/media`, `/mnt`, `/nix`, `/opt`, `/proc`, `/root`, `/run`, `/sbin`, `/snap`, `/srv`, `/sys`, `/tmp`, `/usr`, `/var`), and anything under `/proc`, `/dev`, `/sys` or `/run/user` (`/usr/local`, `/usr/local/go`, `/opt/go` and `~/go/pkg/mod` are not refused). Nothing says a folder outside that list holds nothing sensitive: declare only folders every command may read.
+- **Roots must be canonical spellings.** The library refuses a root that is or passes through a symlink. Golem resolves your flags to canonical spellings at startup, so a symlinked path works but stays pinned to its target for the session. Library hosts call `tools.CanonicalToolchainRoot` and declare the result.
+- **The developer-directory link check is not the boundary.** With `-sandbox-developer-dir` (macOS only), construction also checks that each of `/private/var/select/developer_dir` and `/private/var/db/xcode_select_link` that exists is a symlink owned by root in a directory chain owned by root. On a stock system that check cannot fire. The system's selection still chooses which folder is declared; what bounds it is that the folder is declared, admitted like any other root and shown in the preview.
 
 ### What -sandbox does not confine
 
@@ -392,7 +651,9 @@ Native confinement through Golem's own startup and late-mount paths is exercised
 
 ## REPL commands
 
-Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/grants`, `/auto-edits`, and `/allow-write` / `/allow-exec` to enable the guarded tools mid-session without restarting, Trusted profile only; Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), plus `/context`, `/think`, `/model`, `/tools`, `/edit`, and `/exit`. Any other line is sent to the agent as the current goal.
+Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/grants`, `/auto-edits`, and `/allow-write` / `/allow-exec` to enable the guarded tools mid-session without restarting, Trusted profile only; Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), plus `/status`, `/context`, `/think`, `/model`, `/tools`, `/edit`, and `/exit`. Any other line is sent to the agent as the current goal.
+
+`/status` redraws the startup view from the session's current state: the golem section, the details, the model-server section and needs attention. It reads local state only: it makes no network request, opens no database and asks no question. Its needs-attention block carries the dim qualifier `at startup, the model chain at its last check, and recipe names now`: most problems were recorded at startup; the model chain, and an input ceiling that fell back for it, is the one from the last tool-capability check, whose inconclusive entries keep the reason that check recorded and show the cooldown's end only while it still holds when `/status` draws; and recipe name clashes are the current set, which a successful `/recipes reload` replaces. Things you changed since startup show as they are now: `/allow-write` and `/allow-exec` mounts, an approved or cleared project-context trust, a completed `/undo`. The project-context row also says whether the current documents are published or an earlier snapshot is still installed. `status` is a reserved recipe name: a recipe called `status` is listed under needs attention as clashing with a built-in command, with a `Fix:` to change its `name` and run `/recipes reload`.
 
 `/context` accepts no arguments and reads the last assembled request from the latest attempted runtime turn, without calling a model, summarizer, registry, or session store. It shows estimated input tokens against that assembly's retained budget, pressure classification, and the five retained bucket estimates when available. These are estimates, not provider-measured usage. The configured input ceiling and explicit output reserve are printed separately; a zero explicit reserve does not imply that the provider reserves no output. The command works with `--no-session` and pressure warnings disabled. Successful `/new`, `/clear`, and `/resume` clear the sample; failed or disabled session commands preserve it. A runtime turn that fails before assembly has no sample. Manual or automatic compaction, `/think`, and system/tool changes leave the historical sample intact, so it may predate the current configuration and cannot predict the next goal. The next real turn replaces it with its actual assembly estimate. `/compact` reports its separate stored-history estimates, and `/git-context refresh` retains its existing meaning.
 
@@ -400,7 +661,7 @@ Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resu
 
 `/compact` accepts no arguments and compacts the current session's persisted history. It keeps the newest four completed user/assistant exchanges, including their tool chains, along with system messages and any unresolved tool-call tail, and folds older messages into the existing progressive summary. The summarizer receives only the user and assistant text of the folded messages, never tool results. The command reports history token estimates that count only the user and assistant text Golem replays to the model plus the rendered summary; stored tool results and tool-call details are not counted, so tool-heavy threads show small numbers. The estimates also exclude the live prompt, tool schemas, and current turn. Unless `--no-compress` is set, Golem also compresses on its own after a saved goal once this estimate passes half the input ceiling, folding history down to half of that threshold, so the summary at the start of every request is rewritten once and then left alone for several goals. Every repeat with an existing summary can invoke the summarizer again, with model latency and provider charges even when the result is `(unchanged)`. A `(changed)` result can have a larger estimate, especially for short histories where the summary's trust-boundary wrapper outweighs the removed messages. The command is unavailable with `--no-session` or `--no-compress`. Cancellation or another failure before a successful save preserves the previous session snapshot; only a successful save replaces it.
 
-Approval prompts that offer an `a` answer also accept "always this session", and the prompt names the grant's scope because the two classes are deliberately asymmetric: `a` on a command prompt (`a=always this command`) covers only that exact command, while `a` on an edit prompt (`a=all edits this session`) enables auto-approval for **every** write/edit in the workspace — it is `/auto-edits on`, not "always this file". Writes to agent instruction and harness configuration files are the exception: `write_file` and `edit_file` always prompt `[y/N]` for them, `a` denies, no answer creates a grant, and `/auto-edits` does not cover them (see [Harness files always prompt](#harness-files-always-prompt)). `/auto-edits on|off` toggles the write/edit grant explicitly, `/grants` counts the active session grants (and, with [`-strict-approval`](#strict-approval--strict-approval), shows the conversation's exposure), and `/grants clear` revokes them all without touching history. Grants are in-memory only and die with `/new`, `/clear`, a successful `/resume`, or process exit. Destination admission keeps its own lifetime: admitted destinations survive conversation resets and model switches, `/grants` lists them alongside the approval-grant count, and only `/grants clear` revokes them — after which the next goal re-runs the admission prompt.
+Approval prompts that offer an `a` answer also accept "always this session", and the prompt names the grant's scope because the two classes are deliberately asymmetric: `a` on a command prompt (`a=always this command`) covers only that exact command, while `a` on an edit prompt (`a=all edits this session`) enables auto-approval for **every** write/edit in the workspace — it is `/auto-edits on`, not "always this file". Writes to agent instruction and harness configuration files are the exception: `write_file` and `edit_file` always prompt `[y/N]` for them, `a` denies, no answer creates a grant, and `/auto-edits` does not cover them (see [Harness files always prompt](#harness-files-always-prompt)). `/auto-edits on|off` toggles the write/edit grant explicitly, `/grants` counts the active session grants (and, with [`-strict-approval`](#strict-approval--strict-approval), shows the conversation's exposure), and `/grants clear` revokes them all without touching history. Grants are in-memory only and die with `/new`, `/clear`, a successful `/resume`, or process exit. Destination admission keeps its own lifetime: admitted destinations survive conversation resets and model switches, `/grants` lists them alongside the approval-grant count, and only `/grants clear` revokes them. After a clear, local and `-allow-destination`-covered servers are re-admitted without a question (unless you answer no, which admits nothing), and the next admission asks about every other remote, including ones approved before the clear; that re-admission prints the model-server section on the REPL's output, as `/model set` does, and if that section cannot be shown when the admission needs your OK, the session ends (exit status 1, or SIGPIPE on a closed output pipe; nothing is admitted) instead of asking, whether the admission comes before a goal, from `/compact`, or from a recipe's model hint. `/grants` shows the model-server section with each remote's state (after a clear, `not allowed (cleared)`, with a line saying access was cleared by `/grants clear`); its uses and `(fallback)` marks are as admitted, not as the routes now stand: a route switched away from stays listed, and a use a later switch made primary can still read `(fallback)`.
 
 `/allow-write` and `/allow-exec` work only in the Trusted profile. They mount exactly the tools the startup flags would, under the session's frozen `-sandbox` policy, with the same approval prompts, undo journal, and post-write verification; they are one-way for the session and never grant approval by themselves. With `-scratch`, promotion stays as it was at startup and `/allow-write` says so. In any other profile, including the default Inspect, they are refused before any store, key or manager is opened, for example `/allow-write is unavailable in profile inspect: restart with -profile trusted -allow-write`; a profile cannot change mid-session, so restart with the named flags. Likewise `/undo`, `/checkpoints`, `/auto-edits` and `/jobs` answer `writes disabled in profile inspect: restart with -profile trusted -allow-write` (or `exec disabled in profile inspect: restart with -profile trusted -allow-exec`) when the capability is not mounted; under Trusted they suggest `/allow-write` or `/allow-exec` instead.
 
@@ -478,10 +739,10 @@ Counters are clamped per request: a negative counter counts as 0, cached never e
 
 ### Startup notice
 
-When the summarize route and the active chat route start with the same model and that model has a nonzero `input` or `output` price, Golem prints this line at startup:
+When the summarize route and the active chat route start with the same model and that model has a nonzero `input` or `output` price, Golem shows this as a `note` row in the startup golem section (a `note:` line on stderr in a headless run). It is a note, not a numbered problem, because nothing is broken. `/status` re-reads it against the current chat model:
 
 ```text
-notice: summarize uses the same model as chat (<provider/model>); set defaults.summarize to a cheaper model to lower compression cost
+note       summarize uses the same model as chat (<provider/model>); set defaults.summarize to a cheaper model to lower compression cost
 ```
 
 The summarize model serves compression and `-progressive` source summaries, so a cheaper one lowers both. The notice is not printed when the models differ, when the model is unpriced or priced at 0 (there is no cost to lower), when no summarize route is planned, when the summarize route names no model (no `summarize`, `analysis` or `chat` default), or when the active chain is empty (no `defaults.agent`).
@@ -505,7 +766,7 @@ The per-user Ed25519 identity lives outside the workspace at
 `<dataDirBase>/golem/signing/agent-ed25519.pem`, in an owner-only directory/file
 with symlink checks. It is loaded once per write-enabled runtime; read-only
 sessions do not touch the key. A first creation prints a new-identity notice and
-backup guidance. **Back up this shared key securely:** losing it disables writes
+backup guidance at that moment, not batched with later startup output. **Back up this shared key securely:** losing it disables writes
 and authenticated undo for existing receipt history in every workspace using
 that identity. Keep backups private; the key authorizes receipt signing.
 `agent_id` is the key ID, not a model or session identity. Retained receipt history
@@ -660,19 +921,57 @@ switches it for the rest of the process. Every other form prints
 read-only — no registry lookup, capability probe, or model call:
 
 ```text
-model: coding
+role: coding
 chain: local/big -> local/small (strict; use case: agent)
 input ceiling: 28672 tokens (chain minimum)
 think: high
 last routed: not yet routed
 ```
 
-`chain:` is the ordered fallback chain the session routes under, not the
+The first line is `role: <name>` when the session runs a configured role and
+`model: <name>` when `set` was given a model id. `chain:` is the ordered fallback chain the session routes under, not the
 serving model; `last routed:` is the model that actually served a turn and
-reads `not yet routed` until one has. A successful `set` prints this same
-block, preceded by any thinking notice and per-entry preflight warnings.
+reads `not yet routed` until one has. `input ceiling:` comes from the
+smallest context window in the chain. An entry its provider answers for but
+does not list is left out: routing cannot pick it while that stays true. An
+entry whose window is unknown, or whose provider cannot be reached, counts as
+8192 tokens. When that 8192 is the smallest, the line reads `safe fallback`
+and names those entries, as in `input ceiling: 8192 tokens (safe fallback;
+model context metadata unavailable for remote/big-model)` when the `remote`
+server is down; a known window at or below 8192 reads `chain minimum`.
+Startup and `/status` name the repair for each affected model. Fix a failed
+lookup and restart Golem. Set `context_window` in the config for a model
+that resolved without a usable window. In recommendation mode or without an
+editable config, choose a model with a known window or configure a role with
+`context_window` and select it. If no eligible model has a usable window,
+goals are refused even with an explicit `-input-ceiling`. If the output reserve consumes every
+eligible window, Golem starts but refuses goals on that route until you
+lower the reserve or use models with larger windows.
+
+A successful `set` prints this same block, preceded by any thinking notice, then
+any chain entries that need attention (worded as in the refusal below, with
+`The chain passed its check; /model shows it.` in place of the refusal's
+consequence, and numbered under `N chain entries need attention` when there
+are two or more), then `note: <entry> will be checked before golem first routes to
+it` for each fallback the check stopped before.
 Resolution, admission, cancellation, and publication failures print
 `model unchanged:` with the reason and change nothing.
+When the chain fails its tool-capability check, each entry of the refusal
+says what happened, that golem keeps the current model, and one `Fix:` line.
+An entry the check reached names its place when the chain has more than one
+entry, as in `p/m (fallback 2) is recorded as not calling tools`; it says
+`was not checked` when the run's automatic checks are used up, or `is not
+confirmed to call tools` when the check was inconclusive, followed by the
+check's recorded reason and cooldown as at startup (see
+[Capability checks](#capability-checks)). A model its provider
+does not list is named by that provider instead (`p doesn't list the primary
+model m`, `p doesn't list fallback model f`), and one provider's missing
+fallbacks share one entry (`p doesn't list 2 fallback models: f, g`). The
+`Fix:` line points to [Capability checks](#capability-checks) when the repair
+is to declare the capabilities or have golem test the model, and otherwise
+names its own fix. Two or more entries are numbered under `model unchanged:
+the chain failed its tool-capability check`; a check you interrupt prints
+`model unchanged: the check was interrupted. Golem keeps the current model.`
 
 `set` resolves its argument against the configuration the process started
 with, in three steps. An exact configured role — a key of `models` — wins and
@@ -705,15 +1004,25 @@ The command runs synchronously in the REPL loop: the next goal is read only
 after it finishes, under the new configuration on success and the old one on
 failure. Ctrl-C cancels resolution and leaves the previous configuration live.
 When the candidate's routes reach a remote destination the session has not
-already been permitted, the existing destination-consent surface renders the
-complete proposed manifest and asks once; the next input line answers that
-prompt exactly as it would for any other prompt, so a line typed after the
+already been permitted, the existing destination-consent surface prints the
+model-server section on the REPL's output (where the question is asked, not
+stderr), names exactly the remotes a yes admits, and asks once; the next input
+line answers that prompt exactly as it would for any other prompt, so a line typed after the
 command is consumed as the answer rather than kept as a future goal. That
 holds for every REPL, terminal or piped: consent is read through the same
 line source as goals, so a script that switches to an uncovered remote must
 either pass `-allow-destination` or supply `y`/`yes` on the line after the
-command — any other line denies. Where no consent prompt is bound at all — the
-headless modes `-p`, `-plan`, and `-goal -approve-plan-lock`, which have no
+command — any other line denies. If Golem cannot show the section or the
+question (its output fails to write), it never uses an answer to it: it prints
+one line on stderr naming what it could not show and ends the session with exit
+status 1 (a closed output pipe can end it by SIGPIPE instead; nothing is
+admitted either way), so the line typed for the question is never read as a
+goal. On Linux, macOS, the BSDs and the Windows console, Golem then discards
+the input already queued in the terminal, so the shell does not run it (if the
+discard fails, the stderr line says so); text typed after that point, or when a
+closed output pipe ends Golem by SIGPIPE first, still reaches the shell. A tool approval whose question cannot be
+shown ends the session the same way. Where no consent prompt is bound at all —
+the headless modes `-p`, `-plan`, and `-goal -approve-plan-lock`, which have no
 `/model`, and startup admission outside a terminal — an uncovered remote fails
 closed instead and names the exact `-allow-destination` value that would
 cover it. Neither `/model` nor `/model set` is recorded or sent as
@@ -738,8 +1047,9 @@ a session grant, and the failure adds
 Reusing an existing grant, a local destination, or an exact
 `-allow-destination` flag grants nothing new and prints no such notice.
 Switching away from a route is not revocation either: `/grants` lists the
-session's destination authority, including routes that are no longer active,
-and `/grants clear` revokes all of it.
+servers the session has admitted or may re-admit, with each remote's state,
+including routes that are no longer active, and `/grants clear` revokes all of
+them (after a clear nothing is admitted until the next admission).
 
 ## golem ops
 
@@ -864,6 +1174,41 @@ refuses to start on Windows, when stdout is not a terminal, and with
 - Rows containing wide (CJK) characters may misalign.
 - `-watch` is not available on Windows.
 
+## golem workbench
+
+`golem workbench` launches **Golem Workbench**: a foreground, read-only, pure-Go loopback browser application built from `//go:embed` static ES modules and inline SVG over versioned `/api/v1/*` JSON endpoints (see [ADR-0001](adr/0001-golem-workbench-host-and-build-architecture.md) and [ADR-0002](adr/0002-workbench-trust-and-provenance-boundaries.md)). It supersedes the unshipped `golem ops serve` subcommand while leaving `golem ops` (`-json`, `-watch`) unchanged for terminal checks.
+
+```bash
+golem workbench                              # start loopback Workbench on 127.0.0.1:<ephemeral-port>
+golem workbench -config /path/to/models.json # default: auto-discover (see Config and endpoint flags)
+```
+
+There is deliberately no `-addr` or `-port` flag, so no non-loopback bind can be expressed.
+
+**Security model and session lifecycle.**
+
+- **Non-TTY refusal:** `golem workbench` refuses to start unless stdout is a terminal, preventing the capability launch link from landing in log files or CI output.
+- **Ephemeral loopback listener:** binds `127.0.0.1:0` and prints literal `http://127.0.0.1:<port>/#k=<secret>` (never `localhost`).
+- **Single-use capability link:** `<secret>` is 256 bits of `crypto/rand` entropy (43-character raw base64url), valid for 2 minutes, and consumed atomically on its first redemption. A zero-import entry script (`boot.js`) captures `#k=` in memory and scrubs `location.hash` synchronously via `history.replaceState` before loading child ES modules, then exchanges it via `POST /api/v1/session` (requiring `X-Golem-Workbench: 1` and exact `Origin`) for a per-tab bearer session token stored in `sessionStorage` (with an in-memory fallback warning if browser storage is blocked). No cookies are used.
+- **Strict HTTP boundary:** every request is validated against exact `Host` (`127.0.0.1:<port>`), canonical origin-form path (no redirects, queries, dot segments, or encoded separators), exact `Origin` on all non-`GET`/`HEAD` requests, Fetch Metadata (`Sec-Fetch-Site`: `same-origin` on all `/api/*`, allowing `none`, or `same-site`/`cross-site` top-level `navigate`, only on data-free `GET /`; non-browser callers without `Sec-Fetch-Site` are accepted), and `403` with zero CORS headers on `OPTIONS` (including `OPTIONS *`). Every handler response sets `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, and a strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'`).
+- **Session cap and terminal controls:** up to 8 active session tokens per server instance, each expiring after 12 hours of request inactivity. When stdin is a terminal:
+  - Press **Enter** to mint and print a new launch link (invalidating any prior unredeemed secret). Pasting a new link into an already-open tab re-authenticates in place without losing tab state.
+  - Type **`r` + Enter** to revoke every active session token and any unredeemed secret (`401` on subsequent polls; press Enter for a new link).
+- With redirected stdin, restart `golem workbench` to get a fresh launch link. **Ctrl-C** or `SIGTERM` stops the server within five seconds in either input mode.
+- **Read-only Stage 1 posture:** `golem workbench` never writes to disk, never loads or unloads models, never runs subprocesses, and never contacts remote providers.
+
+**Honesty rules, tabs, and live updates.**
+
+- **Tab 1 — Ops (`GET /api/v1/ops/board`, `GET /api/v1/ops/snapshot`):** pairs the frozen `opsview` v1 snapshot (`mode: "serve"`) with Go-composed display strings (`internal/opsview/display.go`) shared verbatim with `golem ops`: unavailable `null` values never masquerade as measured `0`, unconfirmed aliases explain `unconfirmed_model_id` instead of ring coverage, activity is always `unknown` (never `idle`), and stale retained history is explicitly flagged. Startup is non-blocking (`no_sample` for local providers, `not_observed` for remote providers). Polls run every 2 seconds (at most one in flight, never triggering extra backend collection ticks); ages tick locally on `performance.now()` and freeze under a distinct *"last observed (stale — reconnecting)"* degraded banner on lost console connectivity or system sleep/resume clock jumps (> 5 s), separated cleanly from *"Session ended"* (`401`) and in-snapshot backend failures.
+- **Tab 2 — Runs (`GET /api/v1/runs`, `internal/runview`):** displays content-light **Run Telemetry** (`telemetry.jsonl`, last 4 MiB tail, 50 newest runs, 500 spans/run preserving terminal `run` spans) alongside an independent **Current Workspace Mutation Receipts** ledger (`checkpoints/<workspace-hash>.db` opened read-only via `sqlitedsn.Snapshot`, newest 100 receipts verified with `signing.LoadEd25519` → public verifier). Child spans carrying additive `started_at` render true parallel tool overlap (`timing_source: "recorded"`), while legacy v2 logs lay out sequentially with an explicit disclosure (`timing_source: "estimated_from_durations"`). Offline Ops cold-load correlation marks coincident `loaded` transitions within `[start, end + opsInterval]` (suppressed when `timing_uncertain` is true) without inventing cold-load durations. Run Telemetry is explicitly labeled as global user history and never fabricated onto workspace-scoped Mutation Receipts; prompts, workspace source, relative paths (`MutationReceiptBody.Path`), `checkpoints.goal`, `checkpoint_files.prior_content`, and Stage 2 content-full `traces/` are withheld.
+- **Tab 3 — Profiles & Recipes (`GET /api/v1/config`, `internal/configproj`):** projects active `models.json`, embedded Curated and user Profiles (up to 64, resilient to `CodeStoreUnsafe` while preserving Curated entries), metadata-only Slash Recipes (up to 128 via `os.OpenRoot`, withholding `goal`, `context`, and input `default`), and bounded `/consult` adapter status (withholding executable paths, argv, and SHA-256 digests). Provider credentials project strictly as `none`, `${ENV_VAR}` presence only, or `literal_redacted`. Live route health is computed offline against Ops reachability without misclassifying unloaded local/Ollama models as `none-eligible`. An in-memory browser-only **What-if outage simulator** previews fallback blast radius with zero HTTP requests and explicit `(Simulated — live backends untouched)` labeling.
+- **Atomic live config reload:** an independent 2-second config watcher polls `models.json` and publishes an immutable generation-fenced bundle (`atomic.Pointer`). Edits that leave backend specs unchanged preserve accumulated Ops collector transition history; edits that change backend specs cancel superseded ticks and start a fresh collector; malformed edits keep the last-good configuration active behind a bounded `config_notice` banner that clears automatically on any valid reload (including reverting to the prior revision).
+- **Navigation, shortcuts & redacted export:** cross-tab deep links use client-only composite-key hashes (`#/ops?configured=1&provider=...&model=...`, `#/runs?...`, `#/profiles?...`), never HTTP query parameters. Global shortcuts `1` / `2` / `3` switch tabs (`p` pauses, `?` opens shortcuts, and `j` / `k` / `/` / `w` apply on Ops). Every tab supports a redacted `Share report (.md)` export.
+
+**Cross-platform support.**
+
+`golem workbench` is 100% pure Go with zero Node.js build dependencies and runs on macOS, Linux, and Windows.
+
 ## Git context
 
 When `-root` is inside a Git work tree, Golem injects one bounded repository
@@ -881,18 +1226,29 @@ and helper-resistant: argv-only `git` with `--no-optional-locks` and
 [Golem's own git calls](#golems-own-git-calls)) that enforces
 `GIT_NO_LAZY_FETCH=1`, one 2 s deadline, no status inside submodules (a changed
 submodule HEAD is reported, modified
-submodule content is not), and a refusal when the repository's own `.git/config`
+submodule content is not), and a refusal when the repository's local or worktree config
 defines a content filter driver (`filter.<name>.clean`/`.process`; git-lfs's
-global definitions are fine) or relocates the work tree with `core.worktree`.
-Capture also passes `--no-lazy-fetch`; Git versions without this option stop
-capture with a warning. Missing objects cause a capture error rather than a
-fetch from a configured remote.
+global definitions are fine), relocates the work tree with `core.worktree`, or
+includes another file (`include.path` or `includeIf.<condition>.path`).
+Capture also passes `--no-lazy-fetch`, which needs Git 2.45 or later; with an
+older Git, startup lists `git context is off: Git <X.Y> is older than 2.45`
+with the repair `install Git 2.45 or later, or pass -no-git-context` (Golem
+asks `git --version` for this only after capture fails). Missing
+objects cause a capture error rather than a fetch from a configured remote.
 Linked worktrees, submodules, and subdirectory roots report the workspace
 actually opened. Status covers the whole repository; file tools can access only
 paths beneath the workspace `prefix:` and use those paths with the prefix removed.
 A non-repository or a missing `git` is silent; any other capture failure,
-including those refusals, prints one stderr warning and injects
-nothing.
+including those refusals, injects nothing and is one entry under needs
+attention that names its cause. A refused include or filter driver names the
+key (`It sets include.path.`) and opens the relevant configuration when you
+run the suggested `git config --local -e` or `git config --worktree -e`
+command. Both commands also work in linked checkouts. For a relocated work tree,
+`git config --show-origin --get core.worktree` locates the setting to remove.
+You can also pass `-no-git-context` to disable capture.
+The 2 s deadline reads `git context is off: git did not answer in time`. Any
+other failure names the step, such as `git context is off: git status failed`
+with the repair `run git status in the workspace to see why, or pass -no-git-context`.
 `-no-git-context` disables capture and refresh and leaves the prompt
 byte-identical to a non-repository run. Inside the REPL, `/git-context refresh`
 re-captures and replaces the block atomically for the next turn, reporting
@@ -975,8 +1331,8 @@ Golem runs `git` itself in two places: parallel task mode (`-plan-workers`
 above 1) creates, checks and removes worker worktrees, and the session's git
 context snapshot reads the branch, status and recent commits. Those `git`
 processes, and everything they start (repository hooks such as
-`post-checkout`, checkout and clean filters, and `core.fsmonitor` helpers),
-receive an environment Golem builds from scratch:
+`post-checkout`, and checkout and clean filters) receive an environment
+Golem builds from scratch:
 
 - **Baseline:** `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `XDG_CONFIG_HOME`,
   `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_NOSYSTEM`, when set.
@@ -1020,6 +1376,66 @@ This keeps provider keys away from repository code; it does not confine that
 code. Hooks, filters and helpers still run as you with the baseline and can
 read your files under `HOME`. Your global and system git configuration is
 trusted: a filter it defines runs during the snapshot.
+
+Every `git` command Golem runs on the host follows the first three rules below;
+the fourth applies only to the snapshot:
+
+- It passes `-c safe.bareRepository=explicit -c core.fsmonitor=false`. The first
+  setting rejects ordinary bare repositories during discovery. See
+  [What each backend enforces](#what-each-backend-enforces) for Git's exceptions.
+  The second setting disables filesystem monitor helpers.
+- Golem refuses `git` older than 2.38. It runs `git --version` once for each
+  `git` binary to check.
+- Golem refuses a `git` found on `PATH` that, after symbolic links are
+  resolved, lies inside the workspace. A relative `git` path is refused too.
+  When the workspace is your home directory, this refuses a git installed under
+  it (for example `~/bin/git`, or asdf or mise shims), because a sandboxed
+  command can write anywhere in the workspace and could replace that git. This
+  is intended.
+- Only the snapshot refuses a repository whose local or worktree config includes
+  another file (`include.path` or `includeIf.<condition>.path`). Startup lists
+  `git context is off: the repository's local config includes another file`
+  (or `the worktree's config`), and the key it sets, under needs attention.
+  `/git-context refresh` prints
+  `git context refresh failed: ...` and keeps the previous block.
+
+Parallel task mode still runs the repository's own hooks, filters (so git-lfs
+keeps working) and lazy fetch, with the environment above. Only `core.fsmonitor`
+helpers are newly off. A sandboxed command can still reach these through:
+
+- On Bubblewrap, creating `hooks/`, `info/`, `config.worktree` or `commondir`
+  in a git directory where they are absent when the command starts. Golem
+  tries to set them aside after the command
+  ([New git machinery after a sandboxed command](#new-git-machinery-after-a-sandboxed-command)),
+  but they are live while the command runs, and stay live when that fails.
+- On both backends, an include target, a `core.hooksPath` or a linked hook that
+  lies in the workspace.
+- A git directory outside `.git`, which is
+  [not protected](#native-command-sandbox--sandbox).
+
+Git honors `.git/commondir`, which redirects local config (and with it
+filters). Because Bubblewrap cannot refuse creating it, the snapshot's premise
+that local config is read-only does not hold on Bubblewrap while a command
+runs, or afterwards when the post-run check could not set a new `commondir`
+aside.
+
+Golem keeps some trust on purpose: your global and system git config, the files
+they include, and a working-tree `.gitattributes` that chooses a filter you
+defined there. Programs git starts by name, such as a filter command from your
+global config (git-lfs installs `git-lfs filter-process`), `ssh` for a fetch, or
+commands inside your own global hooks, are looked up on `PATH`. For every git
+it runs, Golem drops empty entries (which mean the current directory), relative
+entries, entries inside the workspace and entries that do not exist or cannot
+be resolved. It also drops directories whose resolved names contain the
+platform's `PATH` separator. Golem passes each remaining directory by its
+resolved path so retargeting a symbolic link cannot redirect the lookup.
+Parallel task mode's hooks see that filtered `PATH`. Version-manager shims
+(asdf, mise) that pick the
+real git from files in the workspace are still a trust input, and so is a
+program your config names by an absolute path inside the workspace.
+If you start Golem with `-root` inside a `.git` directory,
+`.git/worktrees/<name>` or `.git/modules/<name>`, git treats that root as a
+repository by its path. That is a root you chose.
 
 ## Grant security and observation fencing
 
@@ -1091,7 +1507,7 @@ same fixed `run blocked: sensitive content detected` diagnostic and history and
 trace handling as a Secrets block. A blocked dispatch child reports
 `Partial result unavailable: blocked: sensitive content` instead of its last
 message. Findings name only `configured_secrets` and the rule
-`configured_secret`; the startup notice names the guard, never a value, a count
+`configured_secret`; the startup `guards:` detail names the guard, never a value, a count
 or where one came from. Without `-interceptors` nothing checks tool arguments
 for configured credentials, and the guard does not scan input, answers,
 thinking or tool results; the outbound check below covers what is sent to a
@@ -1213,7 +1629,7 @@ before inspection keep their existing behavior. A
 caller-owned blocked `agent.Result` can still contain the original goal, so
 library callers must not persist it verbatim.
 
-Two guards run on every tool call in every Golem session, on the agent and on every dispatch child, with or without `-interceptors` (#575); together with the scoped-child refusal reporter above they are the startup notice's `guards:` line. Argument invariants refuse a call before it is planned or approved, so session grants and `-allow-tool` cannot override a refusal, and the model sees `tool call blocked by interceptor invariants (<rule>)` as a tool error. They cover `write_file`/`edit_file`/`promote_artifact` under a `.git`, `.ssh`, `.gnupg`, `.aws` or `.kube` component (a hook under `.git/hooks` is code execution at the next commit), `read_file` of a credential path: anything under `.ssh`, `.gnupg`, `.aws` or `.kube`, a `.env` or `.env.*` file other than the committed templates `.env.example`, `.env.sample`, `.env.template` and `.env.dist`, `.netrc`, `_netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, or a `config` file under `.git` (a direct-read tripwire on names, not confinement: `search` skips the same files and `dispatch` refuses a scope at or below `.git`, `.ssh`, `.gnupg`, `.aws` or `.kube`, but `retrieve`, MCP tools, `edit_file`'s pre-approval match errors, and copies or hard links under other names can still expose the same bytes; command output is screened as described below), and a `run_command`/`start_command` whose argv is an inline `sh`/`bash`/`dash`/`ksh`/`zsh` script that pipes a `curl`/`wget` stdout fetch into a bare shell (optionally `-s`, or `-s --` and arguments, optionally under `sudo`). The outer shell is read with `-c` alone or among `-e`, `-u`, `-x`, `-l` and `-i` (separate or clustered, as in `-lic`), `-o errexit`/`nounset`/`xtrace`, `-o pipefail` (bash, zsh and ksh only) and `--`, the script being the first operand; any other option form, parse-only `-n` included, is not read and so never blocked, and neither is a pipeline whose fetch or sink is preceded by a quoted `"NAME=value"` word (the shell runs that word as the command). Paths are matched relative to the workspace root (a session rooted inside one of these directories is not covered), after the host's own normalization plus a case fold that also maps the spellings filesystems treat as one name (APFS opens `.ssh` for `.ſsh` and `.ßh`, HFS+ ignores zero-width joiners and non-joiners, bidirectional and deprecated format controls, and the BOM, and Windows reads `.env` through `.env::$DATA`), and the guard reads arguments the way the tool's decoder does, so `Path` is guarded like `path` and two equivalent spellings are blocked as ambiguous. A `run_command` or `start_command` is also refused (`credential_path`) when an argv word, the executable included, names a credential path: the whole word, the text after any `=`, `:` or `@` in it, the pattern after a long-form git pathspec's magic (`:(top).env`), or the text after a one-letter short option, so `cat .env`, `node --env-file=.env app.js`, `git show HEAD~2:.env`, `curl -d @.env` and `grep -f.env x` are refused, and the fields of an inline shell script (`sh -c '...'`, also behind `env` or `timeout`), cut on whitespace and shell punctuation, are tested the same way. A git exclusion pathspec (`:!x`, `:^x`, or `:(...)` magic that includes `exclude`) is exempt as a whole argv word only, so `git log -p -- . ':(exclude,glob)**/.env'` runs as a direct argv call, while inside an inline shell script the pathspec is cut into fields and refused. A command that names a credential file only to leave it out is refused too (`grep -r --exclude=.env x .`, `rsync -a --exclude .env a/ b/`, `find . -name .env`, `sh -c 'echo .env >> .gitignore'`); to leave one out, use a git exclusion pathspec as a direct argv word, or for other tools a pattern that does not spell the name (`--exclude=.e*`, `-name .en?`). An ordinary argv word is tested whole and at those cut points only, so `git commit -m "fix .env loading"` is not refused (the same message inside `sh -c` is), and a script handed to another program inside one word, such as `git -c 'alias.x=!cat .env' x` or `python3 -c "..."`, is not refused by this rule either. Its output still meets the screen below, which withholds the workspace's current credential values; committed content printed that way is among the residuals. A `run_command` or `start_command` whose `dir` is at or below a `.git`, `.ssh`, `.gnupg`, `.aws` or `.kube` component is refused (`protected_dir`); a directory change the command makes itself (`env -C .git cat config`, `cd` in a script, `git -C`) is not, and its output relies on the screen. The egress classifier reads every exec-class call whose arguments carry a top-level `argv` string array (`run_command`, `start_command`, and MCP tools, whose labels reflect their opaque arguments rather than verified execution), labels each one whose argv is not on its quiet set by what that argv reaches, and the approval prompt shows it on the risk line, including grant-covered auto-approvals: `interceptor risk 20 · egress: network (git push)`. Classes and weights are `privileged` 20 (sudo, doas, su), `network` 20 (curl, wget, ssh, rsync, git push/fetch/pull/clone, docker, kubectl, gh, cloud CLIs, or an inline script naming one), `package-manager` 10 (npm, pip, cargo, brew, go get/install/mod, python -m pip, ...), `interpreter` 0 (a shell or python/node/perl/ruby running a script), and `unknown` 10 for anything off the explicit quiet set (coreutils, make, go test, git status, formatters and linters), including any wrapper option or git/go subcommand the classifier does not model, any shell option form it does not read, and any inline script it cannot read literally (expansions, `;`, `&&`, extra lines); a readable script whose network command is not literally in command position (`command curl`, `exec curl`, a nested shell, zsh `=curl`) stays `interpreter` 0. These are shape checks on the argv, not a sandbox: `go build` may still download modules, `make` runs whatever the Makefile says, and quiet commands such as `find -exec`, `awk` `system()` or `git -c` options can still run anything; the badge exists so you can prefer `y` over `a` when a command reaches out. No score or badge revokes a grant. A hard line-count limit on edits is deferred; the existing 256 KiB write bounds remain. Three consecutive refusals or other tool errors stop the run (`tool_error_cap_reached`); a capped turn skips verification of the batch that hit the cap, keeps earlier writes (undoable with `/undo`) and running background jobs, and is never saved (it has no answer). A `-p` run capped this way exits 1: text format prints `golem: one-shot: model produced no final answer` on stderr, and `json` or `stream-json` report `status: error` with `empty_answer`. `golem.result.v1`, protocol-v1 events and exit codes are unchanged. Headless approval shows no risk line; the stderr footer appends ` · risk N` whenever a guard produced a finding, now also without `-interceptors`.
+Two guards run on every tool call in every Golem session, on the agent and on every dispatch child, with or without `-interceptors` (#575); together with the scoped-child refusal reporter above they are the `guards:` line of the startup details (`-v` and `/status`). Argument invariants refuse a call before it is planned or approved, so session grants and `-allow-tool` cannot override a refusal, and the model sees `tool call blocked by interceptor invariants (<rule>)` as a tool error. They cover `write_file`/`edit_file`/`promote_artifact` under a `.git`, `.ssh`, `.gnupg`, `.aws` or `.kube` component (a hook under `.git/hooks` is code execution at the next commit), `read_file` of a credential path: anything under `.ssh`, `.gnupg`, `.aws` or `.kube`, a `.env` or `.env.*` file other than the committed templates `.env.example`, `.env.sample`, `.env.template` and `.env.dist`, `.netrc`, `_netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, or a `config` file under `.git` (a direct-read tripwire on names, not confinement: `search` skips the same files and `dispatch` refuses a scope at or below `.git`, `.ssh`, `.gnupg`, `.aws` or `.kube`, but `retrieve`, MCP tools, `edit_file`'s pre-approval match errors, and copies or hard links under other names can still expose the same bytes; command output is screened as described below), and a `run_command`/`start_command` whose argv is an inline `sh`/`bash`/`dash`/`ksh`/`zsh` script that pipes a `curl`/`wget` stdout fetch into a bare shell (optionally `-s`, or `-s --` and arguments, optionally under `sudo`). The outer shell is read with `-c` alone or among `-e`, `-u`, `-x`, `-l` and `-i` (separate or clustered, as in `-lic`), `-o errexit`/`nounset`/`xtrace`, `-o pipefail` (bash, zsh and ksh only) and `--`, the script being the first operand; any other option form, parse-only `-n` included, is not read and so never blocked, and neither is a pipeline whose fetch or sink is preceded by a quoted `"NAME=value"` word (the shell runs that word as the command). Paths are matched relative to the workspace root (a session rooted inside one of these directories is not covered), after the host's own normalization plus a case fold that also maps the spellings filesystems treat as one name (APFS opens `.ssh` for `.ſsh` and `.ßh`, HFS+ ignores zero-width joiners and non-joiners, bidirectional and deprecated format controls, and the BOM, and Windows reads `.env` through `.env::$DATA`), and the guard reads arguments the way the tool's decoder does, so `Path` is guarded like `path` and two equivalent spellings are blocked as ambiguous. A `run_command` or `start_command` is also refused (`credential_path`) when an argv word, the executable included, names a credential path: the whole word, the text after any `=`, `:` or `@` in it, the pattern after a long-form git pathspec's magic (`:(top).env`), or the text after a one-letter short option, so `cat .env`, `node --env-file=.env app.js`, `git show HEAD~2:.env`, `curl -d @.env` and `grep -f.env x` are refused, and the fields of an inline shell script (`sh -c '...'`, also behind `env` or `timeout`), cut on whitespace and shell punctuation, are tested the same way. A git exclusion pathspec (`:!x`, `:^x`, or `:(...)` magic that includes `exclude`) is exempt as a whole argv word only, so `git log -p -- . ':(exclude,glob)**/.env'` runs as a direct argv call, while inside an inline shell script the pathspec is cut into fields and refused. A command that names a credential file only to leave it out is refused too (`grep -r --exclude=.env x .`, `rsync -a --exclude .env a/ b/`, `find . -name .env`, `sh -c 'echo .env >> .gitignore'`); to leave one out, use a git exclusion pathspec as a direct argv word, or for other tools a pattern that does not spell the name (`--exclude=.e*`, `-name .en?`). An ordinary argv word is tested whole and at those cut points only, so `git commit -m "fix .env loading"` is not refused (the same message inside `sh -c` is), and a script handed to another program inside one word, such as `git -c 'alias.x=!cat .env' x` or `python3 -c "..."`, is not refused by this rule either. Its output still meets the screen below, which withholds the workspace's current credential values; committed content printed that way is among the residuals. A `run_command` or `start_command` whose `dir` is at or below a `.git`, `.ssh`, `.gnupg`, `.aws` or `.kube` component is refused (`protected_dir`); a directory change the command makes itself (`env -C .git cat config`, `cd` in a script, `git -C`) is not, and its output relies on the screen. The egress classifier reads every exec-class call whose arguments carry a top-level `argv` string array (`run_command`, `start_command`, and MCP tools, whose labels reflect their opaque arguments rather than verified execution), labels each one whose argv is not on its quiet set by what that argv reaches, and the approval prompt shows it on the risk line, including grant-covered auto-approvals: `interceptor risk 20 · egress: network (git push)`. Classes and weights are `privileged` 20 (sudo, doas, su), `network` 20 (curl, wget, ssh, rsync, git push/fetch/pull/clone, docker, kubectl, gh, cloud CLIs, or an inline script naming one), `package-manager` 10 (npm, pip, cargo, brew, go get/install/mod, python -m pip, ...), `interpreter` 0 (a shell or python/node/perl/ruby running a script), and `unknown` 10 for anything off the explicit quiet set (coreutils, make, go test, git status, formatters and linters), including any wrapper option or git/go subcommand the classifier does not model, any shell option form it does not read, and any inline script it cannot read literally (expansions, `;`, `&&`, extra lines); a readable script whose network command is not literally in command position (`command curl`, `exec curl`, a nested shell, zsh `=curl`) stays `interpreter` 0. These are shape checks on the argv, not a sandbox: `go build` may still download modules, `make` runs whatever the Makefile says, and quiet commands such as `find -exec`, `awk` `system()` or `git -c` options can still run anything; the badge exists so you can prefer `y` over `a` when a command reaches out. No score or badge revokes a grant. A hard line-count limit on edits is deferred; the existing 256 KiB write bounds remain. Three consecutive refusals or other tool errors stop the run (`tool_error_cap_reached`); a capped turn skips verification of the batch that hit the cap, keeps earlier writes (undoable with `/undo`) and running background jobs, and is never saved (it has no answer). A `-p` run capped this way exits 1: text format prints `golem: one-shot: model produced no final answer` on stderr, and `json` or `stream-json` report `status: error` with `empty_answer`. `golem.result.v1`, protocol-v1 events and exit codes are unchanged. Headless approval shows no risk line; the stderr footer appends ` · risk N` whenever a guard produced a finding, now also without `-interceptors`.
 
 Command output is screened before the model sees it, in every session and with no switch (#777). `run_command`, `start_command` (both streams of a background job) and the post-write verifier capture stdout and stderr through one screen, which cuts each stream into lines at `\n` and `\r` and matches bytes on a copy of each line with ANSI CSI color sequences removed; a line with a match is delivered from that copy, without its colors. Just before each command starts, Golem walks the workspace and reads every credential-path file, and what it reads becomes the screen's keys: each line of 8 bytes or more and, in a `NAME=value` file such as `.env`, `.npmrc`, `.pypirc` or `.aws/credentials`, each value of 8 bytes or more as written, inside its quotes, or up to a `#` or a whitespace-then-`;`; every occurrence in the output is replaced by `[withheld: credential-path content (credential_path)]` and the rest of the line is kept. This withholds ordinary values too: with `HOST=localhost` and `NODE_ENV=development` in `.env`, `localhost` and `development` are withheld wherever a command prints them. The `config` directly inside each `.git` directory the walk meets is read as a credential source as well, for its lines, the userinfo of each `scheme://user:password@host` URL in it (whole, its user and password parts, and their percent-decoded forms) and its `extraheader` values; a `.git` that is a symbolic link or a file (the gitfile of a linked worktree or a submodule) is passed over, as credential-named symbolic links are. A line of any other credential file that is itself such a URL (the text before its first `://` holds no `=`, space or tab), as each line of `.git-credentials` is, gives the same userinfo keys, so a credential helper that prints the password alone is screened. The userinfo is read up to the first `/`, space or tab after `://`, so a hand-written URL whose userinfo holds an unencoded space or tab is not keyed from that byte on, and its password is not a key (git writes those bytes percent-encoded, and the decoded form is a key). The read does not apply the workspace scope guard, so a credential file the guard hides from the model is still read so that its values can be withheld; the content never leaves the process, the keys are dropped when the command's capture ends, and every command reads the files again. A line in which a `:`-separated field other than the last names a credential path is replaced whole by the same marker: the `grep -rn`, `rg` and `git grep` shape `.env:3:...`, and also error messages such as `Error: cannot load /app/.env: ENOENT`. A line that contains `diff -` or `+++ ` followed by text naming a credential path, as the patch header for a `.env` does in `git log -p`, `git diff` or `git show`, ends that stream's output: from that line on the stream shows one marker, which says to rerun as a direct argv call that excludes the file, for example `git log -p -- . ':(exclude,glob)**/.env'`; the other stream is unaffected, and a line of prose or shell trace that matches (`+ git diff --stat .env`) cuts the stream the same way. A line over 32 KiB (32768 bytes) also ends its stream's output with a marker, because it cannot be screened; such a line used to show its first 32 KiB. A background job's unterminated last line is held until the job prints a `\n` or `\r`, exits or is stopped, so `command_tail` does not show it before then. A result in which anything was withheld or cut carries `note: credential screen: N match(es) withheld from output (credential_path)`: a foreground result shows its notes before `--- stdout ---`, the verifier's observation before the command's output, and `command_status` and `stop_command` show a background job's notes (while it runs, the count so far). When the read is incomplete, the command still runs and both streams are withheld, with the two exceptions below: the result shows the exit code and one note, `note: credential screen: output withheld; credential files could not be read completely (<cause>)`, where the cause is a file over 256 KiB, a line over 16 KiB, a `.git/config` line with more than 32 `name=` pairs, more than 4096 distinct keys (a value several files hold counts once), keys over 1 MiB in all, the time budget exhausted, an entry that could not be opened, read or listed, with its quoted path, or `listed without metadata: "<path>"`. The walk examines directories, files at a credential path, and entries the directory listing does not report as regular files (symbolic links, FIFOs, sockets, devices, entries of unknown type); an entry the listing reports as a regular file, under any other name, is not examined and cannot by itself cause withholding (it still adds listing time). On a filesystem whose listing does not report entry types, every entry is examined, as before #789, and the walk is no cheaper than it was. `listed without metadata` means the reader reached an entry the walk never examined: it is a bug, so report it. A permission failure on an examined entry is among the causes, so a directory this process cannot read (a database volume owned by another user, a build directory left behind by `sudo`) withholds every command's output until it is moved or its permissions are changed. The exceptions: an examined entry that vanished or changed during the read is announced (`note: credential screen: N entr(ies) changed during the read and were skipped; output screened without them`) and the output is delivered; and a workspace root that was replaced or cannot be opened or listed means the command is not run (`working directory changed since approval; retry` or `workspace root changed since approval; retry` when that is found before the walk starts, `credential screen failed; command not run: ...` when the walk finds it). On platforms other than Linux and macOS no credential file is read and exec output is always withheld, with the cause `no hardened workspace walk on this platform`. The walk has its own time budget, 5 seconds unless the person running Golem sets `-credential-screen-budget` (from `5s` to `5m`, one value for the session; a value outside that range is a startup error). The budget is added to the tool's timeout and never to the command's approved timeout (`start_command`'s 10 seconds become 15 under the default); approval fingerprints and grants are unchanged. Before every command the walk lists each directory outside `.git`, `vendor`, `node_modules` and `.superpowers` and examines only the entries described above, so its cost grows mainly with the number of directories. Measured with the benchmark that builds the screen, on one Apple-silicon Mac (APFS): a tree of 355,611 entries in about 36,000 directories (about one entry in ten a directory, 12 files per leaf directory) took 1.7 to 2.1 s, against 3.8 s before this change, and the large-tree test's median is 1.6 s; a tree of 100,000 entries (50 files per directory) took 0.25 s, against 0.5 s before. On the same Mac under Linux (an ext4 volume in Docker) the 355,611-entry tree took 0.6 s and a directory-heavy tree of 1,000,000 entries 1.7 s. On the Mac, the directory-heavy tree of 1,000,000 entries took 10.2 s, so the default budget is reached somewhere between about 355,000 and 1,000,000 entries in that shape; a tree of 1,000,000 entries (50 files per directory) took 4.6 s. These are measurements on that machine and those trees, not guarantees: a slower disk or a larger or deeper tree costs more. A tree that exhausts the budget (a big build or data directory, a Python environment, nested worktrees) makes every command wait the whole budget and withholds its output. A longer `-credential-screen-budget` makes such a workspace usable, not fast: every command waits for the read, and the set budget is what is added to the tool's timeout. Screening time also grows with the number of keys and the size of the output.
 
@@ -1257,9 +1673,9 @@ Commands are read on a best-effort basis. Golem follows `cd` inside a shell stri
 
 The search is bounded and skips places no one should have to wade through: `.git`, `node_modules`, `vendor` and the other folders the file tools already ignore, the build-output folders target, build, dist, out, .venv, venv, __pycache__, .gradle, .next and .tox, any folder that holds its own `.git` entry (nested repositories, worktrees, submodules), and folders this user cannot search. The bounds are 100,000 directory entries and 100,000 checks for links inside covered subtrees per call, 256 KiB per configuration file, 32 MiB read per call, five import hops, 64 `cd` or working-directory folders per shell string or argument list and 100,000 resolution steps per configuration file. A dangling symlink chain is followed up to 40 links; a longer one makes the set incomplete.
 
-Fail closed. If Golem cannot finish the search, every `write_file` and `edit_file` call prompts, not only the ones that touch a referenced file. That happens when a harness file or an ancestor file such as `~/.claude/settings.json` cannot be read, is not valid JSON or TOML (an empty file is fine), is not a regular file, or crosses a bound (`<file> names too many paths`). An import that sits behind a folder this user cannot search counts as absent; a file that exists but cannot be read makes the set incomplete. The prompt says why. The first line of the preview is `harness reference: <reason>`, naming the file or the limit. `-p` prints `golem: harness reference: ...` after its denial line, and Agentflow task steps print `golem: task step denied <tool>: harness file (<notice>)` followed by the same reason line. If the answer changed between the preview and the write, the write fails with `harness files changed or could not be checked since preview; retry`.
+Fail closed. If Golem cannot finish the search, every `write_file` and `edit_file` call prompts, not only the ones that touch a referenced file. That happens when a harness file or an ancestor file such as `~/.claude/settings.json` cannot be read, is not valid JSON or TOML (an empty file is fine), is not a regular file, or crosses a bound (`<file> names too many paths`). An import that sits behind a folder this user cannot search counts as absent; a file that exists but cannot be read makes the set incomplete. The prompt says why. The first line of the preview is `harness reference: <reason>`, naming the file or the limit. `-p` prints `golem: the harness check needs interactive approval for this write` after its denial line, and Agentflow task steps print `golem: task step denied <tool>: harness file (<notice>)` followed by the same line. Neither prints the reason itself, which names paths a repository file chose, and the model's tool result is the usual `tool call denied by approver`; an interactive run's prompt shows the reason. If the answer changed between the preview and the write, the write fails with `harness files changed or could not be checked since preview; retry`.
 
-Agentflow parallel promotion applies the same check to a whole batch, writes and deletions both. If any path in it is covered, Golem refuses the batch with `refuse parallel promotion: <path>: <reason>` and applies nothing.
+Agentflow parallel promotion applies the same check to a whole batch, writes and deletions both. If any path in it is covered, or the check cannot finish, Golem refuses the batch, applies nothing, keeps the worker worktrees and prints `agentflow task failed: golem refused to promote the parallel workers' changes: a changed file is, or is referenced by, an agent instruction or harness file, or could not be verified; the worker worktrees were preserved`. A Ctrl-C during the check prints `agentflow task failed: golem was interrupted while checking the parallel workers' changes, so nothing was promoted; the worker worktrees were preserved` instead. The refusal does not report the covered path or the reason, which a repository file chose: compare the batch's files with the harness files above to find it.
 
 Residuals, documented and not fixed:
 
@@ -1294,7 +1710,9 @@ The aggregate digest covers the complete logical document set: source (`global` 
 
 For reproducible CI, set `XDG_CONFIG_HOME` to a controlled absolute directory before inspection and execution. Keep global `golem/AGENTS.md` presence and bytes identical wherever the digest is used. A controlled configuration directory with no `golem/AGENTS.md` creates a workspace-only set. `-config` selects the model configuration; unsetting `XDG_CONFIG_HOME` falls back to `$HOME/.config`, so neither isolates global guidance.
 
-A trust grant never enables tools, edits, commands, destinations, plan actions, or restored sessions. It is cleared by `/new`, `/clear`, successful `/resume`, `/grants clear`, and process exit. Changed content, source, path, order, document presence, a read/discovery failure, or an empty set also removes the grant and project block. Golem checks this before each operator goal and each AgentFlow authoring or task invocation; internal provider calls and workflow steps reuse that captured snapshot. `/git-context refresh` also validates project guidance. Use `-no-project-context` to disable discovery, hashing, approval, and injection; then `/trust` reports that project context is disabled.
+A trust grant never enables tools, edits, commands, destinations, plan actions, or restored sessions. It is cleared by `/new`, `/clear`, successful `/resume`, `/grants clear`, and process exit. Changed content, source, path, order, document presence, a read/discovery failure, or an empty set revokes the grant. If refresh is interrupted or the runtime cannot remove the published block, the goal stops and `/status` identifies the earlier publication. Golem checks this before each operator goal and each AgentFlow authoring or task invocation; internal provider calls and workflow steps reuse that captured snapshot. `/git-context refresh` also validates project guidance. Use `-no-project-context` to disable discovery, hashing, approval, and injection; then `/trust` reports that project context is disabled.
+
+An unapproved snapshot's manifest prints once per review, in the REPL, `-p`, `-plan` and `-goal`: at startup, then again only after the documents change, after an approval is revoked (`/grants clear`, `/new`, `/clear`, a successful `/resume`), after a load error, or after a `/trust` that could not publish. `/trust` prints it too, except when it cannot publish: then it prints the refresh failure, and the next turn shows the manifest.
 
 For a script, supply exact consent with `-trust-project-context sha256:<64 lowercase hex digits>`. The flag is optional: without it, an unapproved snapshot is skipped and the run continues without project guidance. In `-p`, `-goal`, and `-plan`, a supplied digest is a required precondition. A mismatch, no documents, unavailable snapshot, or loss of the approved local snapshot before invocation writes a diagnostic to stderr and exits 1 before provider, planner, or task execution. This is distinct from malformed flag syntax and combining the flag with `-no-project-context`, which remain usage errors. The startup flag is consumed once and does not reapprove a snapshot after a reset or later change. Scripts that depend on project guidance should pass the exact flag and enforce safety through tool and destination permissions; guidance is advisory.
 
@@ -1315,16 +1733,27 @@ warnings, and errors go to stderr. One-shot implies
 `-no-session`, `-no-compress`, and `-no-memory` (nothing is persisted, and no
 memory DB is opened), and `-allow-write`/`-allow-exec` are ignored because
 there is no interactive approver to answer the prompt — use `-allow-tool`
-instead.
+instead. Golem lists the ignored flags you passed on stderr, for example with
+`-allow-write`:
+
+```text
+golem: 1 needs attention
+   1  -allow-write was ignored: -p cannot ask for approval
+      Read tools stay mounted; no write tools are.
+      Fix: name tools with -allow-tool (for example -allow-tool write_file), or
+           run golem interactively with -allow-write
+```
 
 A one-shot run starts in the read-only Inspect [profile](#runtime-profiles)
 unless a surviving explicit opt-in selects Trusted: `-allow-write` and
-`-allow-exec` (with their `-scratch`) are dropped with a warning and select
-nothing, while `-allow-tool` (and the other Trusted opt-ins) select Trusted and print
-`profile: trusted (selected by <flag>)`. The profile notice and the
-`permissions:` line go to stderr, so captured stdout and the JSON and
+`-allow-exec` (with their `-scratch`) are dropped and select nothing, while
+`-allow-tool` (and the other Trusted opt-ins) select Trusted and print
+`profile: trusted (selected by <flag>)` under `-v`. The startup view
+goes to stderr, so captured stdout and the JSON and
 stream-JSON outputs keep their schema. `-profile inspect` combined with a flag
 that would select Trusted is a usage error.
+
+A headless run (`-p`, `-plan`, `-goal`, including `-goal -approve-plan-lock`) prints its startup output to stderr in this order, and stdout stays byte-identical: consent and trust output where it applies; receipts and other immediate events as they happen; a `commands:` line with the backend and network policy when commands or a verifier can run (AgentFlow `-plan` and `-goal` runs print neither it nor the `-v` `permissions:` line); `note:` lines worded for a run with no REPL, such as `note: an interrupted undo exists; run golem interactively with -allow-write and use /undo`; then `golem: N need attention` with the numbered problems, each with a `Fix:` that works in that mode. There is no golem section, no hint and no REPL-only advice. `-v` adds the details.
 
 Generate a commit message from a staged diff:
 
@@ -1432,10 +1861,21 @@ Golem can attach external tools with `-mcp-stdio 'fs=command args'` or
 `-mcp-http 'fs=https://endpoint'`. Use explicit, stable aliases. Ordinary REPL
 startup pins the first complete valid catalog (including an empty catalog),
 together with the connection it came from, in private user data outside the
-workspace and prints the catalog digest and tool names on stderr. A later
-catalog change blocks the entire alias, closes its session, and reports a
-names-only diff; a changed connection blocks it before launch (below). Other
-healthy aliases remain available; the startup summary counts blocked aliases
+workspace and prints one line with the catalog digest and tool names on
+stderr:
+
+```text
+mcp: pinned notes on first contact (sha256:6cdf38a1ac986ccf1187d5c6f35a56a0e885af48a42bf0850d0fb7d589aca33c); tools: mcp__notes__list_notes, mcp__notes__read_note. Use alias= values for stable pins.
+```
+
+A later catalog change blocks the entire alias, closes its session, and reports a
+names-only diff; a changed connection blocks it before launch (below). In the
+REPL each blocked alias is a numbered problem, `MCP server <alias> was not
+attached: <reason>`, whose next line says what changed (for a catalog, the
+pinned and candidate digests and the changed tool names), and whose `Fix:`
+names the repair: for a changed catalog or connection, the `golem mcp inspect`
+and `approve` commands below. Other healthy aliases remain available; the
+startup summary counts blocked aliases
 separately from tools.
 
 Narrow an attached server to the tools a task needs with
@@ -1588,7 +2028,8 @@ value share a digest; duplicate keys and malformed Unicode already discarded by
 the SDK cannot be recovered. A catalog over 128 tools, 100 pages, or 32 KiB per
 canonical schema is rejected as a whole, as are incomplete listings, repeated
 cursors, nil entries, duplicate names, and invalid names/schemas. Description
-truncation alone remains valid and produces a notice.
+truncation alone remains valid; `-v` shows it as a detail
+(`mcp: notes: tool read_note description truncated to 8192 bytes`).
 
 TOFU detects definition and connection drift after first contact. It cannot
 validate prose, protect against an initially malicious server, or detect

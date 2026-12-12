@@ -9,23 +9,51 @@
 // is omitted, a surviving legacy opt-in (-allow-write, -allow-exec, -scratch,
 // -allow-tool, -rag-db, -agent-memory, -delegate, -dispatch, -mcp-stdio,
 // -mcp-http, -progressive, -grounding, or -sandbox with any value) selects
-// Trusted and a "profile: trusted (selected by <flag>)" notice goes to stderr;
+// Trusted and the startup golem section's profile row names the flag (a
+// headless run's "profile: trusted (selected by <flag>)" is a -v detail);
 // an explicit -profile inspect with one of them is a usage error. In Trusted,
 // -allow-write and -allow-exec opt into approval-gated mutation and command
 // execution (commands run unsandboxed on the host unless -sandbox selects a
 // native backend; see below), and retrieve can be enabled for a prebuilt RAG
 // index. The REPL's /allow-write and /allow-exec work only in Trusted and are
-// refused in Inspect with restart guidance. Startup prints a "permissions:"
-// line to stderr naming the profile, mounted tools, command runtime (with a
-// native backend's network policy and limits), scratch and verification
-// state. Session, memory, and agent-memory features write per-user databases
-// outside the workspace. For thinking-capable models, -think off|on|low|medium|high
-// drives reasoning behavior and captured thinking renders dim above the
-// answer (a no-op with a notice when the model does not support thinking).
-// In the REPL, /think off|on|low|medium|high applies the same support gate to
-// subsequent turns. /think reports the runtime setting; /think default removes
-// the override so the model decides. Active turns, history, and pending input
-// are preserved. The setting survives /new, /clear, and /resume within this
+// refused in Inspect with restart guidance. In the REPL, startup prints a
+// golem section to stderr (workspace, primary model, where commands run,
+// profile), then, when something needs action, a numbered needs-attention list
+// whose entries each carry a Fix: line, then a hint that /status redraws the
+// view from current state. The list covers ignored flags (naming only the
+// flags passed), local stores that could not open (one entry per file and
+// repair; a missing data directory, or one inside the workspace, is one entry
+// naming every feature that is off), a -base-url or GO_LLM_BASE_URL that did
+// not apply, a model no local openai-compat server served, providers that
+// could not be set up or whose model list failed (unless a model-chain entry
+// already reports it), retrieval, -grounding and -progressive problems (an
+// explicit -rag-db that does not open included), git context, post-write
+// verification, recipes, and MCP servers the REPL did not attach. A headless
+// run's repairs say "then run again" where the REPL's say "then restart
+// golem". An MCP first pin prints one line when it happens.
+// A headless run prints no golem section and no hint:
+// a "commands:" line when commands or a verifier can run, any "note:" lines,
+// then the needs-attention list when there is one. With -v the details print
+// just before needs attention: after the golem section, or after a headless
+// run's commands and note lines. They include the "permissions:" line naming
+// the profile, mounted tools, command runtime (with a native backend's network
+// policy and limits), scratch and verification state. In recommendation mode,
+// -v and /status list each candidate the tool check evaluated and its result;
+// an inconclusive entry or candidate adds the reason its check recorded and,
+// while the cooldown holds, when it ends.
+// When recommendation fails, distinct HTTP statuses get separate repairs.
+// /status also reports whether the current project guidance or an earlier
+// snapshot is still published. AgentFlow -plan and
+// -goal runs print neither the "commands:" line nor "permissions:". Session,
+// memory, and agent-memory features write per-user databases outside the
+// workspace.
+// For thinking-capable models, -think off|on|low|medium|high drives reasoning
+// behavior and captured thinking renders dim above the answer (a no-op with a
+// notice when the model does not support thinking). In the REPL,
+// /think off|on|low|medium|high applies the same support gate to subsequent
+// turns. /think reports the runtime setting; /think default removes the
+// override so the model decides. Active turns, history, and pending input are
+// preserved. The setting survives /new, /clear, and /resume within this
 // process, but is not stored across restarts. The -goal planner still disables
 // extended thinking.
 //
@@ -41,13 +69,73 @@
 // A native session mounts no retrieval, auto-index or model memory tools and
 // rejects -rag-db, -agent-memory (with a session), -delegate, -dispatch,
 // -mcp-stdio, -mcp-http, -progressive and -grounding; AgentFlow modes reject
-// both sandbox flags. Seatbelt sets no memory or CPU quota and may deny
+// every sandbox flag. Seatbelt sets no memory or CPU quota and may deny
 // loader, SDK or cache access outside its reviewed roots: a failed foreground
 // command or verification carries a note saying so, and the recovery is a new
-// host Trusted session or a toolchain and caches inside the workspace, never a
-// broader policy. Bubblewrap's network denial is ip-denied: pathname Unix
-// sockets inside the shared workspace stay reachable. -sandbox does not
-// confine /consult, git-context helpers, MCP servers or the /edit editor.
+// host Trusted session, a toolchain and caches inside the workspace, or a
+// declared toolchain (below); Golem never widens the policy on its own.
+// Bubblewrap's network denial is ip-denied: pathname Unix sockets inside the
+// shared workspace or a declared toolchain root stay reachable. -sandbox does
+// not confine /consult, git-context helpers, MCP servers or the /edit editor.
+//
+// -sandbox seatbelt and -sandbox bwrap can declare a toolchain outside the
+// workspace (#722, #883): -sandbox-read-root, -sandbox-env and
+// -sandbox-temp-env work on both Seatbelt (macOS) and Bubblewrap (Linux),
+// while -sandbox-developer-dir is macOS Seatbelt only (bwrap refuses it).
+// -sandbox host refuses all four.
+// -sandbox-read-root (repeatable) names a directory commands may read and run
+// but never write. Golem resolves each to its canonical spelling once at
+// startup, symlinks resolved, and the permissions line and every command's
+// approval preview show that spelling; the session keeps that directory, so
+// retargeting a link takes effect only at the next startup. A root may not
+// overlap the workspace; may not be or cover home, the temp base (/private/tmp
+// on macOS, /tmp on Linux; $TMPDIR under /private/var/folders on macOS is not
+// refused) or a broad system folder (including /proc, /dev, /sys and
+// /run/user on Linux); may not be or lie inside go-llm's own
+// go-llm-seatbelt-* and go-llm-scratch-* temp directories; and may not be,
+// cover or lie inside ~/.ssh, ~/.gnupg, ~/.aws, ~/.docker, ~/.kube, ~/.netrc,
+// ~/.config, ~/.claude, ~/.codex, ~/Library/Keychains or Golem's own data and
+// config stores, nor on Linux $XDG_RUNTIME_DIR (or anything under /run/user),
+// which holds agent sockets. Those are specific exclusions, not a proof that
+// a root holds nothing sensitive: declare only folders every command may
+// read, and keep their contents trusted, since processes outside Golem can
+// still change them.
+// -sandbox-env NAME=VALUE (repeatable) sets a variable from a closed table:
+// GOMODCACHE (a path inside a -sandbox-read-root, respelled under the root's
+// canonical spelling), GOPROXY=off, GOTOOLCHAIN=local and
+// GOFLAGS=-buildvcs=false; anything else is refused without echoing the
+// value. -sandbox-temp-env NAME (repeatable) points a variable into each
+// command's private temp: GOCACHE becomes <private temp>/gocache (/tmp/gocache
+// under bwrap), a cold cache for every command, so a full test suite may need
+// a run_command timeout_seconds above the 60 s default (at most 600) and a go
+// test -timeout below it; the cache (several hundred MB for a go-llm-sized
+// build) is written under /private/tmp on macOS or the private /tmp tmpfs on
+// Linux and discarded when the command ends.
+// -sandbox-developer-dir (macOS Seatbelt only) declares the active developer
+// directory when xcode-select points to the standalone Command Line Tools, so
+// git, python3 and Go's VCS stamping run, and adds GIT_CONFIG_NOSYSTEM=1,
+// GIT_CONFIG_GLOBAL=/dev/null and PYTHONDONTWRITEBYTECODE=1. The system's
+// selection still chooses which folder is declared; a full Xcode selection is
+// refused. The selection link check it adds is not the confinement boundary.
+//
+// A Go recipe: seed a module cache outside the workspace on the host (for
+// example GOMODCACHE=$HOME/gomod go mod download in the module), put
+// $(go env GOROOT)/bin first on the shell's PATH (commands inherit Golem's
+// PATH; no flag sets it), and start golem with the flags below. Run every
+// step in the module's folder: where go switches to the toolchain a module
+// asks for, go env GOROOT run elsewhere names the base toolchain, and with
+// GOTOOLCHAIN=local commands then fail with "requires go >=".
+//
+//	-sandbox seatbelt -sandbox-read-root "$(go env GOROOT)"
+//	-sandbox-read-root "$HOME/gomod" -sandbox-env GOMODCACHE="$HOME/gomod"
+//	-sandbox-env GOPROXY=off -sandbox-env GOTOOLCHAIN=local
+//	-sandbox-env GOFLAGS=-buildvcs=false -sandbox-temp-env GOCACHE
+//
+// Without -sandbox-developer-dir commands have no git, so keep
+// GOFLAGS=-buildvcs=false; with it, drop that row to stamp builds. In a linked
+// git worktree builds stay unstamped unless the main repository's .git is
+// declared too (or -buildvcs=false is kept). go.work workspaces with modules
+// outside the workspace and cgo are not supported.
 //
 // -credential-screen-budget sets how long the credential screen may spend
 // reading the workspace before each command (#777, #789): 5s to 5m, default
@@ -288,12 +376,14 @@
 // incomplete. If the search cannot finish (an unreadable or malformed harness
 // file, an ancestor ~/.claude/settings.json included, or a crossed bound),
 // every file-tool write prompts. The preview's first line, "harness
-// reference: <reason>", names the cause; -p prints "golem: harness
-// reference: ..." after its denial line, and Agentflow task steps print
-// "golem: task step denied <tool>: harness file (<notice>)" and the same
-// line. Parallel Agentflow promotion refuses a whole batch, writes and
-// deletions, with "refuse parallel promotion: <path>: <reason>" and applies
-// nothing. Residuals: other variables and run-time command behavior;
+// reference: <reason>", names the cause; -p prints "golem: the harness
+// check needs interactive approval for this write" after its denial line,
+// and Agentflow task steps print "golem: task step denied <tool>: harness
+// file (<notice>)" and the same line, never the reason, which names paths a
+// repository file chose. Parallel Agentflow promotion refuses a whole batch,
+// writes and deletions, applies nothing and prints "agentflow task failed:
+// the task did not finish", never the covered path or the reason.
+// Residuals: other variables and run-time command behavior;
 // ancestor files below the fixed paths; skipped folders; permission rules
 // that are not commands; Copilot #file: references, YAML configuration,
 // custom Gemini contextFileName names, skill scripts mentioned in prose and
@@ -436,8 +526,8 @@
 // binds no script bytes: an approved verifier runs whatever the workspace
 // holds. The command is resolved and frozen when writes are enabled, so
 // editing .golem.json after that point changes nothing until the next run; a
-// malformed file warns and disables verification rather than failing the
-// session.
+// malformed file disables verification, listed under needs attention, rather
+// than failing the session.
 //
 // Verification runs under the session's -sandbox policy, also in a
 // write-only session, and always checks the canonical workspace: its approval
@@ -533,9 +623,9 @@
 // The two verifier stages route by their own extract/verify side-task
 // use-cases at background priority, so grounding never displaces the primary
 // agent model; with no verify/extract, analysis, or chat default configured,
-// startup warns once and the flag has no effect. Verifier tokens are reported
-// only on the grounding line and in the trace, never in the run's own usage
-// footer or in telemetry.
+// startup lists it under needs attention and the flag has no effect. Verifier
+// tokens are reported only on the grounding line and in the trace, never in
+// the run's own usage footer or in telemetry.
 //
 // What the verdict MEANS is narrower than "is this answer correct". It measures
 // only whether each claim is supported by the retrieval evidence in that
@@ -562,7 +652,8 @@
 // the evidence it cites, and any missing-evidence queries - under the trace's
 // "grounding" key. That trace is content-full and already carries workspace
 // text; telemetry receives no grounding field at all. Task and planning modes
-// ignore -grounding with a warning, since neither runs an answer turn.
+// ignore -grounding and list it under needs attention, since neither runs an
+// answer turn.
 //
 // Planning mode (-goal "<text>"): a model authors an AgentFlow plan for
 // the goal using read-only tools, Golem compiles and locks it via agentflow
