@@ -463,8 +463,10 @@ agentflow task failed: agentflow run exited 1; the attempt was recorded as block
 ```
 
 `<reason>` is `step_cap_reached`, `tool_error_cap_reached`,
-`repeat_limit_reached` or `budget_reached`, the same tokens as the REPL footer
-and the `-p` result's `stopReason`. On `-agentflow-resume` the same words
+`repeat_limit_reached`, `budget_reached`, or `truncated`, the same tokens as the
+REPL footer and the `-p` result's `stopReason`. A `truncated` reply reached the
+model's output token limit and blocks the attempt even if it includes a
+partial answer. On `-agentflow-resume` the same words
 follow `agentflow resume failed:`. A parallel worker's failure prints the same
 line, without the worker's id.
 
