@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +26,11 @@ const finalAnswerNudge = "Your last reply had reasoning but no answer. Reply now
 // step's wire request only, never kept in State. It is non-empty because some
 // providers reject an empty assistant message that is not the last one.
 const finalAnswerPlaceholder = "(reasoning only, no reply)"
+
+// stepCapSoftLandPrompt is the user turn of the tool-free wrap-up synthesis
+// step when a run reaches MaxSteps (#947). It is sent on that step's wire
+// request only, never kept in State.
+const stepCapSoftLandPrompt = "Step limit reached. Do not call tools. Concisely summarize what you completed, verified, and any remaining blockers or next steps."
 
 // Orchestrator runs the plan->act->observe loop. It must not be copied after use.
 type Orchestrator struct {
@@ -302,7 +308,10 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 	var hidden []bool // aligned to state.Messages
 	// #767: set when a thinking-only final step earned one tool-free retry.
 	recovering := false
-	for step := 0; step < maxSteps; step++ {
+	// #947: set when MaxSteps was reached and one tool-free wrap-up call runs.
+	softLanding := false
+	for step := 0; step < maxSteps || softLanding; step++ {
+		toolFree := recovering || softLanding
 		// Rotate every live key the previous step's text exposed, then key
 		// the tool messages it appended, now that verifyBatch has finished
 		// with them. Step 0 also scans the summary and staged advice for
@@ -318,25 +327,31 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			}
 		}
 		var tail []provider.ChatMessage
-		if recovering {
+		switch {
+		case recovering:
 			// Scan the same wire-only messages we price and send below.
 			tail = []provider.ChatMessage{
 				{Role: "assistant", Content: finalAnswerPlaceholder},
 				{Role: "user", Content: finalAnswerNudge},
 			}
-			for _, m := range tail {
-				pinned = append(pinned, m.Content)
+		case softLanding:
+			// #947: wire-only wrap-up prompt, scanned, priced, and never kept in State.
+			tail = []provider.ChatMessage{
+				{Role: "user", Content: stepCapSoftLandPrompt},
 			}
+		}
+		for _, m := range tail {
+			pinned = append(pinned, m.Content)
 		}
 		next, rotated, limited, preRotated = refreshFenceKeys(&state, liveAdvisory, next, pinned...)
 		if limited {
 			scanSafeThrough = len(state.Messages)
 		}
-		if recovering {
-			// #767: the tail scan may rotate a key, and a recovery whose tail
-			// does not fit returns before the events below. Record this scan's
-			// events now; that site then records only what the mixed
-			// post-assembly scan adds.
+		if toolFree {
+			// #767 / #947: the tail scan may rotate a key, and a tool-free step
+			// whose tail does not fit returns before the events below. Record
+			// this scan's events now; that site then records only what the
+			// mixed post-assembly scan adds.
 			res.Events = appendFenceEvents(res.Events, step, rotated, limited)
 			rotated, limited = 0, false
 		}
@@ -359,10 +374,10 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			manager.advisoryTokens = max(0, extra)
 		}
 		stepSpecs, stepSchemaTokens := specs, toolSchemaTokens
-		if recovering {
-			// #767: the recovery step offers no tools, and its wire-only tail
-			// joins the advisory's reserve, priced by the estimator this
-			// assembly will use (guarded on the mixed path).
+		if toolFree {
+			// #767 / #947: the recovery/wrap-up step offers no tools, and its
+			// wire-only tail joins the advisory's reserve, priced by the
+			// estimator this assembly will use (guarded on the mixed path).
 			stepSpecs, stepSchemaTokens = nil, 0
 			pricer := manager
 			if manager.Mixed && hasStructuredAnchor(in) {
@@ -373,6 +388,9 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 				var addOK bool
 				manager.advisoryTokens, addOK = checkedTokenAdd(manager.advisoryTokens, cost)
 				if !costOK || !addOK {
+					if softLanding {
+						res.Messages = resultMessages(state, historyLen)
+					}
 					return res, ErrContextExhausted
 				}
 			}
@@ -389,15 +407,19 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			}
 		}
 		if err != nil {
-			if recovering && errors.Is(err, ErrContextExhausted) {
-				// #767: a recovery that does not fit ends the run as the
-				// thinking-only step would have, without its empty turn.
+			if toolFree && errors.Is(err, ErrContextExhausted) {
+				// #767 / #947: a recovery or step-cap wrap-up that does not fit
+				// ends cleanly without fabricating a hard error or an empty turn.
 				res.Messages = resultMessages(state, historyLen)
 				if cerr := ctx.Err(); cerr != nil {
 					return res, cerr
 				}
 				res.Answer = ""
-				res.StopReason = finalStopReason(res.Steps[len(res.Steps)-1].Response)
+				if softLanding {
+					res.StopReason = StepCapReached
+				} else {
+					res.StopReason = finalStopReason(res.Steps[len(res.Steps)-1].Response)
+				}
 				res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
 				return res, nil
 			}
@@ -457,8 +479,8 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		tokenLogged := false
 		modelStart := o.now()
 		chatReq := buildChatRequest(assembled, stepSpecs, req.Budget.OutputReserve, req.Options, advisory, advisoryFence)
-		if recovering {
-			// #767: on the wire copy only. assembled may alias State's
+		if toolFree {
+			// #767 / #947: on the wire copy only. assembled may alias State's
 			// backing array (a custom Compactor can return its prefix).
 			chatReq.Messages = append(chatReq.Messages, tail...)
 		}
@@ -472,12 +494,18 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			if !errors.Is(err, errRunBudgetExhausted) {
 				return res, err
 			}
-			res.StopReason = BudgetReached
+			if softLanding {
+				res.StopReason = StepCapReached
+			} else {
+				res.StopReason = BudgetReached
+			}
 			res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
 			return res, nil
 		}
 		if recovering {
 			res.Events = append(res.Events, EventRecord{Step: step, Kind: "final_answer_retry"}) // #767
+		} else if softLanding {
+			res.Events = append(res.Events, EventRecord{Step: step, Kind: "step_cap_soft_land"}) // #947
 		}
 		// cbErr is the error this run's own stream callback returned, if any.
 		// A provider hands it back as Chat's error, so Chat's error is then not
@@ -585,9 +613,9 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		}); err != nil {
 			return res, err
 		}
-		if recovering {
-			// #767: a caller may cancel and still return success; the budget
-			// branch checks cancellation only once the budget is spent.
+		if toolFree {
+			// #767 / #947: a caller may cancel and still return success; the
+			// budget branch checks cancellation only once the budget is spent.
 			if err := ctx.Err(); err != nil {
 				res.Messages = resultMessages(state, historyLen)
 				return res, err
@@ -600,8 +628,8 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 				return res, err
 			}
 			content := resp.Content
-			if recovering && strings.TrimSpace(content) == "" {
-				content = "" // #767: Golem saves a thread on a non-empty Answer
+			if toolFree && strings.TrimSpace(content) == "" {
+				content = "" // #767 / #947: Golem saves a thread on a non-empty Answer
 			}
 			// Keep accepted text, but never persist unexecuted tool-call residue.
 			if content != "" {
@@ -610,7 +638,11 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 				state.Messages = append(state.Messages, assistantMessage(accepted))
 			}
 			res.Answer = content
-			res.StopReason = BudgetReached
+			if softLanding {
+				res.StopReason = StepCapReached
+			} else {
+				res.StopReason = BudgetReached
+			}
 			res.Messages = resultMessages(state, historyLen)
 			res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
 			return res, nil
@@ -618,13 +650,13 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 		// Keep the full reply in the step record. Only complete calls from
 		// a length-limited batch may reach dispatch or the next prompt.
 		cutOffCalls := false
-		if !recovering && len(resp.ToolCalls) > 0 && resp.Finish().Reason == provider.FinishLength {
+		if !toolFree && len(resp.ToolCalls) > 0 && resp.Finish().Reason == provider.FinishLength {
 			resp.ToolCalls = slices.DeleteFunc(slices.Clone(resp.ToolCalls), incompleteToolCall)
 			cutOffCalls = len(resp.ToolCalls) == 0
 		}
-		if recovering || cutOffCalls {
-			// A tool-free recovery or an unfinished tool request ends the
-			// run. Neither should leave a blank turn or start another retry.
+		if toolFree || cutOffCalls {
+			// A tool-free recovery/wrap-up or an unfinished tool request ends
+			// the run. None should leave a blank turn or start another retry.
 			if strings.TrimSpace(resp.Content) != "" {
 				accepted := resp
 				accepted.ToolCalls = nil
@@ -632,7 +664,11 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 				res.Answer = resp.Content
 			}
 			res.Messages = resultMessages(state, historyLen)
-			res.StopReason = finalStopReason(resp)
+			if softLanding {
+				res.StopReason = StepCapReached
+			} else {
+				res.StopReason = finalStopReason(resp)
+			}
 			res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
 			return res, nil
 		}
@@ -666,6 +702,49 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 			res.Messages = resultMessages(state, historyLen)
 			res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
 			return res, nil
+		}
+		if !softLanding && step+1 == maxSteps {
+			if req.OnStepCap != nil {
+				if err := ctx.Err(); err != nil {
+					res.StopReason = StepCapReached
+					res.Messages = resultMessages(state, historyLen)
+					return res, err
+				}
+				res.StopReason = StepCapReached
+				decision, cerr := req.OnStepCap(ctx, StepCapEvent{StepsUsed: step + 1, MaxSteps: maxSteps})
+				if cerr != nil {
+					res.Messages = resultMessages(state, historyLen)
+					return res, cerr
+				}
+				if err := ctx.Err(); err != nil {
+					res.Messages = resultMessages(state, historyLen)
+					return res, err
+				}
+				switch decision.Action {
+				case StepCapContinue:
+					if decision.ExtraSteps > 0 {
+						res.StopReason = Completed
+						if decision.ExtraSteps > math.MaxInt-maxSteps {
+							maxSteps = math.MaxInt
+						} else {
+							maxSteps += decision.ExtraSteps
+						}
+						continue
+					}
+				case StepCapSummarize:
+					softLanding = true
+					continue
+				}
+			} else if req.SoftLandOnStepCap {
+				if err := ctx.Err(); err != nil {
+					res.StopReason = StepCapReached
+					res.Messages = resultMessages(state, historyLen)
+					return res, err
+				}
+				res.StopReason = StepCapReached
+				softLanding = true
+				continue
+			}
 		}
 	}
 	res.StopReason = StepCapReached

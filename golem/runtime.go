@@ -262,6 +262,14 @@ type Turn struct {
 	// holds them after any rotation; a host that recomposes System should
 	// carry those forward.
 	SystemKeys []string
+	// SoftLandOnStepCap enables one bounded tool-free wrap-up synthesis call if
+	// the turn reaches MaxSteps without emitting a final answer (#947). Off by
+	// default so existing embedded callers keep exact step-cap behavior.
+	SoftLandOnStepCap bool
+	// OnStepCap, when non-nil, is invoked when the turn reaches its step cap
+	// without emitting a final answer (#947). It can extend the turn (+N
+	// steps), request a tool-free wrap-up summary, or stop immediately.
+	OnStepCap func(context.Context, agent.StepCapEvent) (agent.StepCapDecision, error)
 }
 
 // CompactionReport estimates the persisted history a later turn replays (user
@@ -651,6 +659,10 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 		StrictExempt:   strictExemptNames(snap.tools),
 		// #767: AgentFlow and dispatch children build their own requests and stay off.
 		RecoverThinkingOnlyAnswer: true,
+		// #947: opt-in per turn so embedded callers keep exact step-cap behavior
+		// while the CLI enables soft landing and interactive continuation.
+		SoftLandOnStepCap: turn.SoftLandOnStepCap,
+		OnStepCap:         turn.OnStepCap,
 	}
 	if thread != nil {
 		request.History = thread.history()
@@ -700,10 +712,13 @@ func isCancellation(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// failurePayload is the run.failed event body.
+// failurePayload is the run.failed event body. Provider is populated only for
+// provider_auth failures, from the configured provider name on
+// provider.CredentialsRejectedError (never from server-supplied response text).
 type failurePayload struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+	Provider string `json:"provider,omitempty"`
 }
 
 // runFailedPayload centralizes every run.failed construction: classify the
@@ -719,11 +734,20 @@ func (r *Runtime) runFailedPayload(err, modelErr error) failurePayload {
 	if errors.Is(err, ErrRunConflict) {
 		code = "run_conflict"
 	}
+	var providerName string
+	if code == "provider_auth" {
+		var authErr *provider.CredentialsRejectedError
+		if errors.As(modelErr, &authErr) && authErr != nil {
+			// Bound both display fields before JSON escaping. The typed
+			// error keeps the full identity for the host.
+			providerName = truncateDisplay(authErr.Provider)
+		}
+	}
 	message := err.Error()
 	if r.failureMessage != nil {
 		message = r.failureMessage(code, err)
 	}
-	return failurePayload{Code: code, Message: truncateErrorMessage(message)}
+	return failurePayload{Code: code, Message: truncateErrorMessage(message), Provider: providerName}
 }
 
 // terminalFailure picks the terminal event for err. The payload is built only
@@ -773,12 +797,22 @@ func failureCode(err, modelErr error) string {
 	// describes the host's own sink, not the policy.
 	case errors.Is(err, agent.ErrAdvisoryBlocked):
 		return "policy_blocked"
+	// A provider rejecting this run's model credentials (HTTP 401/403) carries
+	// a typed CredentialsRejectedError naming the configured provider (#709).
+	case providerAuth(modelErr):
+		return "provider_auth"
 	// Last, so only a failure that was "internal" changes (#740).
 	case providerRejected(modelErr):
 		return "provider_rejected"
 	default:
 		return "internal"
 	}
+}
+
+// providerAuth reports whether this run's model call ended with a
+// CredentialsRejectedError (HTTP 401 or 403 from a configured provider).
+func providerAuth(modelErr error) bool {
+	return errors.Is(modelErr, provider.ErrCredentialsRejected)
 }
 
 // providerRejected classifies the error recorded by the orchestrator for this

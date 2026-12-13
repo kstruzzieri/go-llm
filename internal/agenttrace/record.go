@@ -34,6 +34,9 @@ type TraceMeta struct {
 	// RecoverThinkingOnlyAnswer is agent.Request's opt-in (#767), so a replay
 	// of the recorded request keeps it.
 	RecoverThinkingOnlyAnswer bool
+	// SoftLandOnStepCap is agent.Request's opt-in (#947), so a replay of the
+	// recorded request keeps it.
+	SoftLandOnStepCap bool
 }
 
 // TraceRequest is the serialized request side of a trace.
@@ -49,6 +52,9 @@ type TraceRequest struct {
 	// RecoverThinkingOnlyAnswer is omitted when false, so a trace without the
 	// opt-in stays byte-identical.
 	RecoverThinkingOnlyAnswer bool `json:"recover_thinking_only_answer,omitempty"`
+	// SoftLandOnStepCap is omitted when false, so a trace without the opt-in
+	// stays byte-identical.
+	SoftLandOnStepCap bool `json:"soft_land_on_step_cap,omitempty"`
 }
 
 // TraceRecord is one content-full run trace (#238). It embeds agent.Result but

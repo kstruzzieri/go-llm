@@ -1819,17 +1819,28 @@ treating the answer as complete. The `run.finished` event also reports
 `truncated`. A full JSON trace stores the numeric `result.StopReason` value
 `5` and the model's `finish_reason` of `length` on the step response.
 
-`error` carries a bounded `code` plus a diagnostic `message` (runtime codes come from
-the run's `run.failed` event; the CLI adds `empty_answer`,
+`error` carries a bounded `code` plus a diagnostic `message` (runtime codes normally
+come from the run's `run.failed` event; the CLI adds `empty_answer`,
 `project_context_untrusted`, `mcp_untrusted`,
 `provider_unavailable`, and `destination_denied`); `grounding` is the same
 `-grounding` report object, field for field, when verification ran. When the
 provider's final reply to the run's model request, after any fallback, is an
 HTTP 4xx other than 401, 403 and 429, the code is `provider_rejected`: the
 provider refused the request (for example a model it does not serve, or a
-prompt larger than its context). 429 stays `provider_unavailable`, 401 and 403
-stay `internal`, and an earlier code such as `policy_blocked` still wins. The
-record has no separate HTTP status field; the status text is in `message`.
+prompt larger than its context). When the provider rejects credentials with
+HTTP 401 or 403, the `run.failed` event reports `provider_auth` and carries
+the configured name in `provider`. This display field is capped at 8 KiB.
+Hosts can use `errors.As` on the error returned by `Run` to get the full
+name and numeric status from `*provider.CredentialsRejectedError`.
+
+For these two statuses, the final `golem.result.v1` record in both `json`
+and `stream-json` retains the legacy `internal` code and the two-field
+`error` object (`code`, `message`). The diagnostic text changes for privacy.
+Both the event and the record use the configured provider name and numeric
+status and omit server-supplied text, headers and credentials.
+429 stays `provider_unavailable`, and an earlier code such as
+`policy_blocked` still wins. The record has no separate HTTP status field;
+for `provider_rejected`, the status text is in `message`.
 When a turn's final reply holds reasoning but no answer and a step is left, Golem
 spends one tool-free follow-up step asking the model for its answer alone, in
 `-p` runs and REPL turns alike; the `-trace` record's `result` shows it as a
@@ -1837,6 +1848,15 @@ spends one tool-free follow-up step asking the model for its answer alone, in
 follow-up produced no answer or could not run (no step left, or it did not fit
 the context window). If the follow-up cannot run, the original reply's
 `truncated` reason is preserved. If it runs, its own finish reason applies.
+When a turn reaches `-max-steps` without producing a final answer, `-p` runs
+automatically spend one bounded tool-free wrap-up call summarizing what was
+completed, verified, and what remains; `stopReason` stays `step_cap_reached`
+(and the `-trace` record logs a `step_cap_soft_land` event and
+`soft_land_on_step_cap: true` on the request). In the interactive REPL, Golem
+first prompts `Reached step limit (N/N). Continue for +10 steps, or summarize now? [C]ontinue / [s]ummarize / [q]uit`:
+`C` (or Enter) extends the turn by `+10` steps with tool history intact, `s`
+runs the same tool-free wrap-up summary, and `q` (or EOF) stops immediately
+without an extra model call.
 The result record
 has **no size cap** — a large answer is one large line, so do not read the
 stream with a fixed 64 KiB line buffer. To tell the two shapes apart: a protocol
