@@ -271,6 +271,7 @@ func (rp *RoutePlan) ExecuteChat(ctx context.Context) (*ChatResponse, error) {
 	start := time.Now()
 	resp, err := rp.Provider.Chat(bctx, req)
 	release()
+	err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
 	attempts = append(attempts, makeAttempt(rp.Profile.Key, err, time.Since(start)))
 
 	fallbacksUsed := 0
@@ -297,6 +298,7 @@ func (rp *RoutePlan) ExecuteChat(ctx context.Context) (*ChatResponse, error) {
 			fbStart := time.Now()
 			resp, err = fb.Provider.Chat(fbCtx, fbReq)
 			fbRelease()
+			err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
 			attempts = append(attempts, makeAttempt(fb.Profile.Key, err, time.Since(fbStart)))
 			if err == nil {
 				fallbacksUsed = i + 1
@@ -322,6 +324,23 @@ func (rp *RoutePlan) ExecuteChat(ctx context.Context) (*ChatResponse, error) {
 // ---------------------------------------------------------------------------
 // Execute — Chat stream
 // ---------------------------------------------------------------------------
+
+// streamAttemptError distinguishes a callback abort from a provider failure
+// using the callback's own record. Comparing arbitrary callback errors with
+// errors.Is can miss a slice-valued error or panic on a wrapper containing one.
+func streamAttemptError(providerName string, err, callbackErr error, done bool) error {
+	if callbackErr != nil {
+		if err == nil {
+			return callbackErr
+		}
+		return err // preserve any context the provider added to the callback error
+	}
+	if done {
+		// An accepted final chunk takes precedence over later transport errors.
+		return nil
+	}
+	return wrapCredentialsRejected(providerName, err)
+}
 
 // ExecuteChatStream dispatches a streaming chat request to the selected
 // provider. Fallback is only attempted when the primary fails with an
@@ -414,13 +433,7 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 
 	err := rp.Provider.ChatStream(bctx, req, wrappedFn)
 	release()
-	if streamDone && err != nil && (callbackErr == nil || !errors.Is(err, callbackErr)) {
-		// A provider may still surface transport/read errors after it has
-		// delivered a final Done chunk accepted by the callback. Treat the
-		// accepted terminal chunk as authoritative so feedback and the returned
-		// execution result agree.
-		err = nil
-	}
+	err = streamAttemptError(rp.Profile.Key.Provider, err, callbackErr, streamDone)
 
 	if !streamDone {
 		if callbackErr != nil {
@@ -433,7 +446,7 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 		}
 	}
 
-	if err != nil && IsInfrastructureError(err) {
+	if callbackErr == nil && IsInfrastructureError(err) {
 		rp.recordFailure(rp.Profile.Key, err)
 
 		// Only attempt fallback if no user-visible content was delivered.
@@ -495,10 +508,7 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 
 				err = fb.Provider.ChatStream(fbCtx, fbReq, wrappedFbFn)
 				fbRelease()
-				if fbStreamDone && err != nil && (fbCallbackErr == nil || !errors.Is(err, fbCallbackErr)) {
-					// See primary streamDone handling above.
-					err = nil
-				}
+				err = streamAttemptError(fb.Profile.Key.Provider, err, fbCallbackErr, fbStreamDone)
 
 				if !fbStreamDone {
 					if fbCallbackErr != nil {
@@ -515,7 +525,7 @@ func (rp *RoutePlan) ExecuteChatStream(ctx context.Context, fn func(ChatResponse
 					fallbacksUsed = i + 1
 					break
 				}
-				if IsInfrastructureError(err) {
+				if fbCallbackErr == nil && IsInfrastructureError(err) {
 					rp.recordFailure(fb.Profile.Key, err)
 					// Only continue to next fallback if this one did not deliver content.
 					if delivered {
@@ -567,6 +577,7 @@ func (rp *RoutePlan) ExecuteGenerate(ctx context.Context) (*GenerateResponse, er
 	start := time.Now()
 	resp, err := rp.Provider.Generate(bctx, req)
 	release()
+	err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
 	attempts = append(attempts, makeAttempt(rp.Profile.Key, err, time.Since(start)))
 
 	fallbacksUsed := 0
@@ -590,6 +601,7 @@ func (rp *RoutePlan) ExecuteGenerate(ctx context.Context) (*GenerateResponse, er
 			fbStart := time.Now()
 			resp, err = fb.Provider.Generate(fbCtx, fbReq)
 			fbRelease()
+			err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
 			attempts = append(attempts, makeAttempt(fb.Profile.Key, err, time.Since(fbStart)))
 			if err == nil {
 				fallbacksUsed = i + 1
@@ -688,13 +700,7 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 
 	err := rp.Provider.GenerateStream(bctx, req, wrappedFn)
 	release()
-	if streamDone && err != nil && (callbackErr == nil || !errors.Is(err, callbackErr)) {
-		// A provider may still surface transport/read errors after it has
-		// delivered a final Done chunk accepted by the callback. Treat the
-		// accepted terminal chunk as authoritative so feedback and the returned
-		// execution result agree.
-		err = nil
-	}
+	err = streamAttemptError(rp.Profile.Key.Provider, err, callbackErr, streamDone)
 
 	if !streamDone {
 		if callbackErr != nil {
@@ -707,7 +713,7 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 		}
 	}
 
-	if err != nil && IsInfrastructureError(err) {
+	if callbackErr == nil && IsInfrastructureError(err) {
 		rp.recordFailure(rp.Profile.Key, err)
 
 		// Only attempt fallback if no user-visible content was delivered.
@@ -769,10 +775,7 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 
 				err = fb.Provider.GenerateStream(fbCtx, fbReq, wrappedFbFn)
 				fbRelease()
-				if fbStreamDone && err != nil && (fbCallbackErr == nil || !errors.Is(err, fbCallbackErr)) {
-					// See primary streamDone handling above.
-					err = nil
-				}
+				err = streamAttemptError(fb.Profile.Key.Provider, err, fbCallbackErr, fbStreamDone)
 
 				if !fbStreamDone {
 					if fbCallbackErr != nil {
@@ -789,7 +792,7 @@ func (rp *RoutePlan) ExecuteGenerateStream(ctx context.Context, fn func(Generate
 					fallbacksUsed = i + 1
 					break
 				}
-				if IsInfrastructureError(err) {
+				if fbCallbackErr == nil && IsInfrastructureError(err) {
 					rp.recordFailure(fb.Profile.Key, err)
 					// Only continue to next fallback if this one did not deliver content.
 					if delivered {
@@ -868,6 +871,7 @@ func (rp *RoutePlan) ExecuteEmbed(ctx context.Context) (*EmbedResponse, error) {
 			// attempt, no signals; return the original error.
 			return nil, aErr.Unwrap()
 		}
+		err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
 		attempts = append(attempts, makeAttempt(rp.Profile.Key, err, time.Since(start)))
 	} else {
 		// Conservative per-caller bracket (§4) for providers without
@@ -880,6 +884,7 @@ func (rp *RoutePlan) ExecuteEmbed(ctx context.Context) (*EmbedResponse, error) {
 		start := time.Now()
 		resp, err = rp.Provider.Embed(bctx, req)
 		release()
+		err = wrapCredentialsRejected(rp.Profile.Key.Provider, err)
 		attempts = append(attempts, makeAttempt(rp.Profile.Key, err, time.Since(start)))
 	}
 
@@ -915,6 +920,7 @@ func (rp *RoutePlan) ExecuteEmbed(ctx context.Context) (*EmbedResponse, error) {
 					err = aErr
 					break
 				}
+				err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
 				attempts = append(attempts, makeAttempt(fb.Profile.Key, err, time.Since(fbStart)))
 			} else {
 				fbRelease, fbAdmErr := rp.acquireFor(ctx, fb.Profile.Key)
@@ -926,6 +932,7 @@ func (rp *RoutePlan) ExecuteEmbed(ctx context.Context) (*EmbedResponse, error) {
 				fbStart := time.Now()
 				resp, err = fb.Provider.Embed(fbCtx, fbReq)
 				fbRelease()
+				err = wrapCredentialsRejected(fb.Profile.Key.Provider, err)
 				attempts = append(attempts, makeAttempt(fb.Profile.Key, err, time.Since(fbStart)))
 			}
 			if err == nil {

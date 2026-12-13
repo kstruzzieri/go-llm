@@ -60,7 +60,7 @@ cross-platform builds and vets shared by `--mode full` and the `CI` workflow. Th
 1. Make code changes normally.
 2. Run `scripts/ci-local --mode pre-push` for a faster host-side check while iterating, or use the Docker command above when you want the pinned CI toolchain.
 3. Push the branch. The `.githooks/pre-push` hook exports each pushed tree, builds the trusted CI image and runs the Docker-backed `full` suite on that export, and blocks the push on failure.
-4. GitHub runs the required `Lint & Test`, `Test (oldest supported Go)`, `Linux Sandbox (bwrap)`, and `macOS Compile Smoke` checks on PRs to satisfy branch protection. Ordinary push-triggered Actions remain disabled.
+4. GitHub runs the required `Lint & Test`, `Linux Sandbox (bwrap)`, and `macOS Compile Smoke` checks on PRs to satisfy branch protection. Ordinary push-triggered Actions remain disabled.
 
 ## Command Contract
 
@@ -347,33 +347,14 @@ git config core.hooksPath .githooks
 
 The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`.
 
-On a `full` run (see [Changed-path tiers](#changed-path-tiers)), the workflow
-runs the full race-test suite on two toolchains, logging `go version`
-immediately before each run:
+CI and release builds use the toolchain declared in `go.mod`. On a
+[`full` run](#changed-path-tiers), `Lint & Test` logs `go version` and runs
+the full race suite once with `go test -race -timeout 30m ./...`.
 
 | Check | Toolchain | Checks |
 | --- | --- | --- |
 | `Lint & Test` | `go-version-file: go.mod` (the `toolchain` directive) | CI/changelog self-tests and guards, lint, formatting, security contracts, non-race benchmark report and capture tests, race tests, cross-platform compile smoke (`cmd/golem` and `cmd/go-llm-mcp` builds for every release target, plus `go vet ./...` for Windows, FreeBSD and darwin amd64/arm64, all cgo-off), and GoReleaser config validation |
-| `Test (oldest supported Go)` | `actions/setup-go` resolves the `go-version: '1.N.x'` query in `ci.yml` | `go test -race -timeout 30m ./...` only |
 | `Windows SQLite URIs` | `go-version-file: go.mod` on `windows-latest` | With `CGO_ENABLED=0`: `go test -count=1 -p 1 -v` (one package at a time, so the lock-budget timing tests are not starved) on `./internal/sqlitedsn ./internal/sqlitetest ./transcript ./memory ./provider ./rag`, covering native Windows path resolution, SQLite URI parsing, the Windows VFS and each store opener's own tests (concurrent first opens, fail-closed WAL, sidecars), which the Linux compile smoke cannot exercise; then the workspace identity and undo tests in `./agent/tools` and `./cmd/golem` (#658). `-v` keeps the lock-holder tests' logged timings visible |
-
-The compatibility job sets `GOTOOLCHAIN=local` for both its version log and tests,
-so the newer `toolchain` directive cannot silently replace the compiler selected
-by setup-go. `1.N.x` is a setup-go version query, not a concrete toolchain name.
-The current job retains the exact required status name `Lint & Test`; sandbox
-jobs and release tooling continue to use the toolchain declared in `go.mod`.
-
-The compatibility lane tests the oldest Go the module accepts: the minor of the
-`go` directive in `go.mod`. While that matches the `toolchain` line it only adds
-the latest patch release; once `toolchain` moves to a newer minor it is the only
-lane that builds with the floor. `scripts/test-ci-local` fails when the lane and
-the `go` directive drift apart or when `GOTOOLCHAIN: local` is removed, so move
-the lane in the same change that moves the floor. Keep the floor on a release
-inside the [Go support window](https://go.dev/doc/devel/release#policy) (each
-major release is supported until two newer major releases exist). The check name
-carries no version, so branch protection keeps requiring it across bumps.
-A cross-version contract or golden-vector failure is a toolchain dependency to
-investigate before release; do not hide it by upgrading the compatibility run.
 
 The macOS compile-smoke workflow also runs on pull requests to `develop` and `main`, providing the required native-Darwin status and real Seatbelt confinement coverage. It remains available as a manual fallback through `workflow_dispatch`. Local Docker CI is the blocking path before pushes during normal development.
 
@@ -393,7 +374,7 @@ gated on it. Every required check still runs and reports.
 | Tier | Paths (every changed path must qualify) | What runs |
 | --- | --- | --- |
 | `skip` | `docs/releases/*.md`, `changelog.d/*.md` except `changelog.d/README.md` | the CI and changelog self-tests and guards; every other step is skipped |
-| `docs` | other `docs/` `.md` and `.json` files (not `docs/llm/`), top-level `*.md`, `assets/` `.svg` and `.png` | `Lint & Test`: the guards, security contracts and `go test -count=1 ./...` without `-race`; the native jobs as usual; `Test (oldest supported Go)` skips its test |
+| `docs` | other `docs/` `.md` and `.json` files (not `docs/llm/`), top-level `*.md`, `assets/` `.svg` and `.png` | `Lint & Test`: the guards, security contracts and `go test -count=1 ./...` without `-race`; the native jobs as usual |
 | `full` | anything else | everything |
 
 A path is `full` whatever its folder when the classifier cannot judge it

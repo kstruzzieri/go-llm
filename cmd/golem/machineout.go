@@ -99,8 +99,8 @@ func writeJSONLine(out io.Writer, v any) error {
 // record carries "schema" and never "protocol".
 const resultSchema = "golem.result.v1"
 
-// CLI-owned failure codes. Runtime failures copy the bounded public run.failed
-// code instead; these cover what the runtime never sees.
+// CLI-owned failure codes cover what the runtime never sees. Runtime failures
+// generally copy the public run.failed code, subject to v1 compatibility below.
 const (
 	resultCodeEmptyAnswer    = "empty_answer"
 	resultCodeProviderPreRun = "provider_unavailable"
@@ -195,6 +195,11 @@ func (w *machineWriter) buildResult(res agent.Result, runErr error) headlessResu
 		}
 		_ = json.Unmarshal(terminal.Payload, &payload)
 		rec.Status = "error"
+		// Keep the pre-#709 code for v1 consumers. Only the event gains
+		// provider_auth. Both use the safe message, never the raw HTTP cause.
+		if payload.Code == "provider_auth" {
+			payload.Code = "internal"
+		}
 		rec.Error = &headlessResultError{Code: payload.Code, Message: payload.Message}
 		rec.Grounding = nil
 	}

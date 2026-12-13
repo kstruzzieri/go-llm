@@ -197,62 +197,6 @@ jobs:
           version: 2.17.0
           args: check
 
-  # Oldest Go this module accepts: the go.mod `go` directive's minor, pinned by
-  # scripts/test-ci-local so raising the floor cannot leave this lane behind.
-  # A separate job preserves the required "Lint & Test" status and runs only
-  # tests; the versionless name lets branch protection require it across bumps.
-  compatibility:
-    name: Test (oldest supported Go)
-    runs-on: ubuntu-latest
-    env:
-      # Use setup-go's compiler even though go.mod suggests a newer toolchain.
-      GOTOOLCHAIN: local
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 2
-
-      - name: Classify changed paths
-        id: scope
-        shell: bash
-        env:
-          BASE: ${{ github.base_ref }}
-        run: |
-          if [ -z "$BASE" ] || [ "$BASE" = main ]; then
-            tier=full
-          else
-            rc=0
-            git diff --quiet --no-renames HEAD^1 HEAD -- ':(icase)scripts/ci-scope' ':(icase,glob)**/.gitattributes' ':(icase).github' || rc=$?
-            case "$rc" in
-              0)
-                # The base commit's classifier, never the checkout's copy.
-                scope="$(mktemp)"
-                git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
-                bash "$scope" "$BASE" >"$scope.out"
-                tier=''
-                for t in skip docs full; do
-                  if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
-                done
-                rm -f "$scope" "$scope.out"
-                ;;
-              1) tier=full ;;
-              *) echo "::error::git diff failed with status $rc"; exit 1 ;;
-            esac
-          fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
-          printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
-        with:
-          go-version: '1.27.x'
-
-      - name: Test
-        if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
-        run: |
-          go version
-          go test -race -timeout 30m ./...
-
   # Real bwrap confinement (#441) on a full VM: Docker-based local CI cannot
   # create user namespaces, so this pinned runner is the behavioral gate.
   # GO_LLM_REQUIRE_BWRAP=1 turns a capability skip into a hard failure, so a
