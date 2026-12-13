@@ -282,8 +282,9 @@ type CredentialsRejectedError struct {
 	Provider string
 	// StatusCode is the HTTP status code returned by the provider (401 or 403).
 	StatusCode int
-	// Err is the underlying HTTP status error, preserved for errors.As callers.
-	Err error
+	// Err preserves the underlying error for errors.As. It can include
+	// server-supplied text and must stay out of serialized diagnostics.
+	Err error `json:"-"`
 }
 
 // Error implements the error interface using only the configured provider name

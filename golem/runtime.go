@@ -726,7 +726,9 @@ func (r *Runtime) runFailedPayload(err, modelErr error) failurePayload {
 	if code == "provider_auth" {
 		var authErr *provider.CredentialsRejectedError
 		if errors.As(modelErr, &authErr) && authErr != nil {
-			providerName = authErr.Provider
+			// Bound both display fields before JSON escaping. The typed
+			// error keeps the full identity for the host.
+			providerName = truncateDisplay(authErr.Provider)
 		}
 	}
 	message := err.Error()

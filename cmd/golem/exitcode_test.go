@@ -352,8 +352,8 @@ func TestDispatchPreflightProviderFailureWritesResultAndExitsOne(t *testing.T) {
 // router and runtime to a stub server whose chat endpoint refuses the request
 // (#740, #709). A 4xx other than 401, 403 and 429 is provider_rejected in both
 // the run.failed event and the golem.result.v1 record; 401 and 403 are
-// provider_auth naming the configured provider in run.failed while keeping
-// golem.result.v1's frozen two-key error object unchanged; 429 is
+// provider_auth in run.failed and retain the legacy internal code in the
+// final v1 record. Both surfaces use the sanitized diagnostic. A 429 stays
 // provider_unavailable.
 func TestHeadlessProviderRejectionCodes(t *testing.T) {
 	for _, tc := range []struct {
@@ -396,19 +396,26 @@ func TestHeadlessProviderRejectionCodes(t *testing.T) {
 			if err := os.WriteFile(configPath, []byte(configJSON), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			stdin, stdout, stderr := runTestFiles(t)
-			runErr := run([]string{"-config", configPath, "-root", root, "-base-url", server.URL,
-				"-p", "say done", "-output-format", "stream-json",
-				"-no-probe", "-no-cap-probe", "-no-rag", "-no-project-context", "-no-session", "-no-memory"},
-				stdin, stdout, stderr)
-			if got := chatPosts.Load(); got != 1 {
-				t.Fatalf("chat POSTs = %d, want 1; stderr:\n%s", got, readRunTestFile(t, stderr))
-			}
-			if got := exitCodeFor(runErr); got != 1 {
-				t.Fatalf("exit = %d (err %v), want 1", got, runErr)
+			runFormat := func(format string) string {
+				t.Helper()
+				stdin, stdout, stderr := runTestFiles(t)
+				before := chatPosts.Load()
+				runErr := run([]string{"-config", configPath, "-root", root, "-base-url", server.URL,
+					"-p", "say done", "-output-format", format,
+					"-no-probe", "-no-cap-probe", "-no-rag", "-no-project-context", "-no-session", "-no-memory"},
+					stdin, stdout, stderr)
+				if got := chatPosts.Load() - before; got != 1 {
+					t.Fatalf("chat POSTs = %d, want 1; stderr:\n%s", got, readRunTestFile(t, stderr))
+				}
+				if got := exitCodeFor(runErr); got != 1 {
+					t.Fatalf("exit = %d (err %v), want 1", got, runErr)
+				}
+
+				return readRunTestFile(t, stdout)
 			}
 
-			lines := strings.Split(strings.TrimSuffix(readRunTestFile(t, stdout), "\n"), "\n")
+			out := runFormat("stream-json")
+			lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 			var failed []map[string]json.RawMessage
 			for _, line := range lines[:len(lines)-1] {
 				var ev struct {
@@ -448,6 +455,19 @@ func TestHeadlessProviderRejectionCodes(t *testing.T) {
 			}
 			if code != tc.code || message != wantMessage {
 				t.Fatalf("run.failed = %q / %q, want %q / %q", code, message, tc.code, wantMessage)
+			}
+
+			if tc.code == "provider_auth" {
+				// Pin the complete v1 trailer in both formats. The event alone
+				// gains a new code and field. Neither surface echoes server text.
+				want := fmt.Sprintf(`{"schema":"golem.result.v1","status":"error","answer":null,"stopReason":null,"model":null,"error":{"code":"internal","message":"provider \"local\" rejected credentials (HTTP %d)"},"grounding":null}`+"\n", tc.status)
+				if !strings.HasSuffix(out, "\n"+want) {
+					t.Errorf("stream-json trailer = %s, want %s", lines[len(lines)-1], want)
+				}
+				if got := runFormat("json"); got != want {
+					t.Errorf("json result = %s, want %s", got, want)
+				}
+				return
 			}
 
 			rec := decodeResult(t, lines[len(lines)-1])

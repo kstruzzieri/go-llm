@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -44,6 +46,84 @@ func TestCredentialsRejectedError_ContractAndPrivacy(t *testing.T) {
 	var nilErr *CredentialsRejectedError
 	if nilErr.HTTPStatusCode() != 0 || nilErr.Unwrap() != nil || nilErr.Error() == "" {
 		t.Fatalf("nil receiver methods misbehaved: code=%d unwrap=%v err=%q", nilErr.HTTPStatusCode(), nilErr.Unwrap(), nilErr.Error())
+	}
+}
+
+func TestCredentialsRejectedError_JSONOmitsCause(t *testing.T) {
+	raw := &HTTPStatusError{StatusCode: 403, Status: "secret server reason"}
+	err := wrapCredentialsRejected("alpha", raw)
+	data, marshalErr := json.Marshal(err)
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 2 || string(fields["Provider"]) != "\"alpha\"" || string(fields["StatusCode"]) != "403" {
+		t.Fatalf("JSON = %s, want only configured provider and numeric status", data)
+	}
+	if !errors.Is(err, raw) {
+		t.Fatal("original HTTP error must remain accessible in process")
+	}
+}
+
+// A slice cannot be an equality target. A value wrapper around it looks
+// comparable by type, but comparing its interface field panics.
+type callbackStatus []int
+
+func (callbackStatus) Error() string         { return "host aborted" }
+func (e callbackStatus) HTTPStatusCode() int { return e[0] }
+
+type callbackWrapper struct{ error }
+
+func (e callbackWrapper) Unwrap() error { return e.error }
+
+func TestRoutePlan_CredentialsRejectedCallbackErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"pointer", &HTTPStatusError{StatusCode: 401}},
+		{"slice", callbackStatus{401}},
+		{"wrapped_slice", callbackWrapper{callbackStatus{403}}},
+		{"host_unavailable", callbackStatus{503}},
+	} {
+		for _, stream := range []string{"chat", "generate"} {
+			for _, fallback := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/fallback=%t", tc.name, stream, fallback), func(t *testing.T) {
+					rec := &rpMockRecorder{}
+					p := &rpMockProvider{
+						name:             "stream",
+						chatStreamChunks: []ChatResponse{{}},
+						genStreamChunks:  []GenerateResponse{{}},
+					}
+					plan := newTestPlan(p, rec)
+					wantFailures := 0
+					if fallback {
+						unavailable := &HTTPStatusError{StatusCode: 503}
+						primary := newTestPlan(&rpMockProvider{
+							name: "primary", chatStreamErr: unavailable, genStreamErr: unavailable,
+						}, rec)
+						primary.Fallbacks = []RoutePlan{*plan}
+						plan = primary
+						wantFailures = 1
+					}
+					var err error
+					if stream == "chat" {
+						err = plan.ExecuteChatStream(t.Context(), func(ChatResponse) error { return tc.err })
+					} else {
+						err = plan.ExecuteGenerateStream(t.Context(), func(GenerateResponse) error { return tc.err })
+					}
+					if !reflect.DeepEqual(err, tc.err) || errors.Is(err, ErrCredentialsRejected) {
+						t.Fatalf("got %T %v, want unchanged callback error %T", err, err, tc.err)
+					}
+					if got := rec.getFailures(); len(got) != wantFailures {
+						t.Fatalf("breaker failures = %v, want %d provider failures", got, wantFailures)
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -197,25 +277,6 @@ func TestRoutePlan_CredentialsRejectedAcrossOperationsAndFallbacks(t *testing.T)
 		}
 		if !IsInfrastructureError(err) {
 			t.Fatalf("500 fallback should stay infrastructure error: %v", err)
-		}
-	})
-
-	t.Run("stream_callback_401_is_not_wrapped_as_provider_auth", func(t *testing.T) {
-		cbErr := &HTTPStatusError{StatusCode: 401, Status: "401 from callback"}
-		primary := &rpMockProvider{
-			name:             "alpha",
-			caps:             CapChat | CapStream,
-			chatStreamChunks: []ChatResponse{{Content: "chunk"}},
-		}
-		plan := newTestPlan(primary, &rpMockRecorder{})
-		err := plan.ExecuteChatStream(context.Background(), func(ChatResponse) error {
-			return cbErr
-		})
-		if errors.Is(err, ErrCredentialsRejected) {
-			t.Fatalf("callback 401 must not be wrapped as provider CredentialsRejectedError: %v", err)
-		}
-		if !errors.Is(err, cbErr) {
-			t.Fatalf("err = %v, want callback error", err)
 		}
 	})
 }

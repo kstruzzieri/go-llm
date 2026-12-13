@@ -141,6 +141,44 @@ func TestRunProviderAuth_OpenAICompat401And403(t *testing.T) {
 	}
 }
 
+func TestRunProviderAuth_ProviderDisplayBound(t *testing.T) {
+	const limit = 8 * 1024
+	for _, tc := range []struct {
+		name, providerName string
+	}{
+		{"at_limit", strings.Repeat("&", limit)},
+		{"json_escaping", strings.Repeat("&", 22000)},
+		{"multibyte", strings.Repeat("界", limit)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cause := &provider.CredentialsRejectedError{Provider: tc.providerName, StatusCode: 401}
+			typ, payload, runErr := runFailure(t, golem.Options{
+				Orchestrator: agent.New(errorCaller{err: cause}, agent.ContextManager{}),
+				// Exercise maximum escaping of both fields in the same envelope.
+				FailureMessage: func(string, error) string { return strings.Repeat("&", limit) },
+			}, golem.Turn{})
+			if typ != "run.failed" || codeOf(t, payload) != "provider_auth" {
+				t.Fatalf("last event = %q, want run.failed with provider_auth", typ)
+			}
+			var got string
+			if err := json.Unmarshal(payload["provider"], &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(tc.providerName) == limit {
+				if got != tc.providerName {
+					t.Error("name at the display limit was changed")
+				}
+			} else if len(got) > limit || !strings.HasSuffix(got, "…[truncated]") || strings.ContainsRune(got, '\uFFFD') {
+				t.Errorf("provider display did not truncate cleanly (%d bytes)", len(got))
+			}
+			var auth *provider.CredentialsRejectedError
+			if !errors.As(runErr, &auth) || auth.Provider != tc.providerName {
+				t.Error("Run lost the full provider identity")
+			}
+		})
+	}
+}
+
 func TestRunApproverCredentialsRejectedIsNotProviderAuth(t *testing.T) {
 	approverErr := &provider.CredentialsRejectedError{Provider: "other", StatusCode: 401}
 	approver := &failingApprover{err: approverErr}
