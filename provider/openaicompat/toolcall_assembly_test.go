@@ -99,9 +99,13 @@ func TestStreamToolCallAccumulator_AssembledArguments(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var acc streamToolCallAccumulator
-			acc.Add([]chatToolCall{toolCallOpen(0)})
+			if err := acc.Add([]chatToolCall{toolCallOpen(0)}); err != nil {
+				t.Fatalf("Add open: %v", err)
+			}
 			for _, f := range tt.fragments {
-				acc.Add([]chatToolCall{argFragment(f)})
+				if err := acc.Add([]chatToolCall{argFragment(f)}); err != nil {
+					t.Fatalf("Add fragment: %v", err)
+				}
 			}
 			assertToolCall(t, acc.Snapshot(), 0, tt.want, tt.wantNil)
 		})
@@ -132,8 +136,12 @@ func TestStreamToolCallAccumulator_MatchesNonStreamingNormalization(t *testing.T
 
 		t.Run("single/"+inner, func(t *testing.T) {
 			var acc streamToolCallAccumulator
-			acc.Add([]chatToolCall{toolCallOpen(0)})
-			acc.Add([]chatToolCall{argFragment(wire)})
+			if err := acc.Add([]chatToolCall{toolCallOpen(0)}); err != nil {
+				t.Fatalf("Add open: %v", err)
+			}
+			if err := acc.Add([]chatToolCall{argFragment(wire)}); err != nil {
+				t.Fatalf("Add fragment: %v", err)
+			}
 			got := acc.Snapshot()[0].Function.Arguments
 			if (got == nil) != (want == nil) || string(got) != string(want) {
 				t.Fatalf("streamed single(%q) = %q (nil=%t), want %q (nil=%t)", wire, got, got == nil, want, want == nil)
@@ -143,10 +151,16 @@ func TestStreamToolCallAccumulator_MatchesNonStreamingNormalization(t *testing.T
 		if len(inner) >= 2 {
 			t.Run("split/"+inner, func(t *testing.T) {
 				var acc streamToolCallAccumulator
-				acc.Add([]chatToolCall{toolCallOpen(0)})
+				if err := acc.Add([]chatToolCall{toolCallOpen(0)}); err != nil {
+					t.Fatalf("Add open: %v", err)
+				}
 				mid := len(inner) / 2
-				acc.Add([]chatToolCall{argFragment(envelope(t, inner[:mid]))})
-				acc.Add([]chatToolCall{argFragment(envelope(t, inner[mid:]))})
+				if err := acc.Add([]chatToolCall{argFragment(envelope(t, inner[:mid]))}); err != nil {
+					t.Fatalf("Add first half: %v", err)
+				}
+				if err := acc.Add([]chatToolCall{argFragment(envelope(t, inner[mid:]))}); err != nil {
+					t.Fatalf("Add second half: %v", err)
+				}
 				got := acc.Snapshot()[0].Function.Arguments
 				if (got == nil) != (want == nil) || string(got) != string(want) {
 					t.Fatalf("streamed split(%q) = %q (nil=%t), want %q (nil=%t)", wire, got, got == nil, want, want == nil)
@@ -168,7 +182,9 @@ func TestStreamToolCallAccumulator_ManyFragments(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/kept=%d", mode, kept), func(t *testing.T) {
 				var acc streamToolCallAccumulator
 				var sent strings.Builder
-				acc.Add([]chatToolCall{toolCallOpen(3)})
+				if err := acc.Add([]chatToolCall{toolCallOpen(3)}); err != nil {
+					t.Fatalf("Add open: %v", err)
+				}
 				for _, f := range frags[:kept] {
 					// Whitespace at the edge of a raw fragment, or at the
 					// end of the assembled text, is trimmed. Keep it out so
@@ -179,7 +195,9 @@ func TestStreamToolCallAccumulator_ManyFragments(t *testing.T) {
 						wire = f
 					}
 					sent.WriteString(f)
-					acc.Add([]chatToolCall{argFragment(wire)})
+					if err := acc.Add([]chatToolCall{argFragment(wire)}); err != nil {
+						t.Fatalf("Add fragment: %v", err)
+					}
 				}
 				want := sent.String()
 				if kept < n {
@@ -196,8 +214,12 @@ func TestStreamToolCallAccumulator_ManyFragments(t *testing.T) {
 // snapshot intact.
 func TestStreamToolCallAccumulator_SnapshotOwnsItsBytes(t *testing.T) {
 	var acc streamToolCallAccumulator
-	acc.Add([]chatToolCall{toolCallOpen(0)})
-	acc.Add([]chatToolCall{argFragment(envelope(t, `{"q":"go"}`))})
+	if err := acc.Add([]chatToolCall{toolCallOpen(0)}); err != nil {
+		t.Fatalf("Add open: %v", err)
+	}
+	if err := acc.Add([]chatToolCall{argFragment(envelope(t, `{"q":"go"}`))}); err != nil {
+		t.Fatalf("Add fragment: %v", err)
+	}
 
 	first := acc.Snapshot()
 	assertToolCall(t, first, 0, `{"q":"go"}`, false)
@@ -224,7 +246,9 @@ func TestStreamToolCallAccumulator_AllocatedBytesStayLinear(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		var acc streamToolCallAccumulator
 		for _, d := range deltas {
-			acc.Add(d)
+			if err := acc.Add(d); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
 		}
 		calls := acc.Snapshot()
 		runtime.ReadMemStats(&after)
