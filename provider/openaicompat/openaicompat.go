@@ -283,6 +283,12 @@ func withCacheUsage(u provider.Usage, w usage) provider.Usage {
 // after at least one chunk has been received, the parser is flushed and a
 // final synthetic Done+Partial chunk is emitted (carrying whatever tool
 // calls had been accumulated so far) before the context error is returned.
+//
+// Stream bounds: ChatStream enforces the Client's StreamLimits (SSE event
+// count, tool-call count, per-call and total tool-call argument bytes, and
+// per-call metadata bytes). If any limit is exceeded, reading stops
+// immediately, no Done or Done+Partial chunk is emitted, and an error
+// wrapping ErrStreamLimitExceeded (*StreamLimitError) is returned.
 func (p *Provider) ChatStream(ctx context.Context, req provider.ChatRequest, fn func(provider.ChatResponse) error) error {
 	if fn == nil {
 		return fmt.Errorf("provider: openaicompat: chat stream: callback function is required")
@@ -297,16 +303,19 @@ func (p *Provider) ChatStream(ctx context.Context, req provider.ChatRequest, fn 
 	}
 	defer func() { _ = reader.Close() }()
 
+	limits := p.client.streamLimits.withDefaults()
 	var (
 		lastModel      string
 		lastUsage      provider.Usage
 		chunksReceived int
+		eventsRead     int
 		callbackErr    error
+		limitErr       error
 		streamErr      error
 		finished       bool
 		finishReason   string
 		seenUsage      bool
-		toolCalls      streamToolCallAccumulator
+		toolCalls      = newStreamToolCallAccumulator(limits)
 	)
 
 	mode := p.effectiveThinkMode(req)
@@ -336,9 +345,16 @@ func (p *Provider) ChatStream(ctx context.Context, req provider.ChatRequest, fn 
 	for {
 		payload, readErr := reader.Next()
 		if readErr != nil {
-			if !errors.Is(readErr, errStreamDone) {
+			if errors.Is(readErr, ErrStreamLimitExceeded) {
+				limitErr = readErr
+			} else if !errors.Is(readErr, errStreamDone) {
 				streamErr = readErr
 			}
+			break
+		}
+		eventsRead++
+		if eventsRead > limits.MaxEvents {
+			limitErr = &StreamLimitError{Limit: "events", Max: limits.MaxEvents}
 			break
 		}
 
@@ -390,7 +406,10 @@ func (p *Provider) ChatStream(ctx context.Context, req provider.ChatRequest, fn 
 		choice := chunk.Choices[0]
 
 		if len(choice.Delta.ToolCalls) > 0 {
-			toolCalls.Add(choice.Delta.ToolCalls)
+			if err := toolCalls.Add(choice.Delta.ToolCalls); err != nil {
+				limitErr = err
+				break
+			}
 		}
 		// Native reasoning text arrives on its own delta field, separate from
 		// content and from the inline-tag parser. Emit it directly as a Thinking
@@ -424,6 +443,9 @@ func (p *Provider) ChatStream(ctx context.Context, req provider.ChatRequest, fn 
 
 	if callbackErr != nil {
 		return callbackErr
+	}
+	if limitErr != nil {
+		return fmt.Errorf("provider: openaicompat: chat stream: %w", limitErr)
 	}
 	if ctx.Err() != nil {
 		if chunksReceived > 0 && !finished {
@@ -525,7 +547,10 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 
 // GenerateStream sends a streaming /v1/completions request. Each chunk's
 // delta text is forwarded to fn. Cancellation policy matches ChatStream:
-// emit a final Done+Partial chunk if cancelled mid-stream.
+// emit a final Done+Partial chunk if cancelled mid-stream. If the stream
+// exceeds the Client's StreamLimits.MaxEvents (or consecutive non-data SSE
+// lines), reading stops immediately with no Done or Done+Partial chunk and
+// an error wrapping ErrStreamLimitExceeded is returned.
 func (p *Provider) GenerateStream(ctx context.Context, req provider.GenerateRequest, fn func(provider.GenerateResponse) error) error {
 	if fn == nil {
 		return fmt.Errorf("provider: openaicompat: generate stream: callback function is required")
@@ -538,11 +563,14 @@ func (p *Provider) GenerateStream(ctx context.Context, req provider.GenerateRequ
 	}
 	defer func() { _ = reader.Close() }()
 
+	limits := p.client.streamLimits.withDefaults()
 	var (
 		lastModel      string
 		lastUsage      provider.Usage
 		chunksReceived int
+		eventsRead     int
 		callbackErr    error
+		limitErr       error
 		streamErr      error
 		finished       bool
 	)
@@ -550,9 +578,16 @@ func (p *Provider) GenerateStream(ctx context.Context, req provider.GenerateRequ
 	for {
 		payload, readErr := reader.Next()
 		if readErr != nil {
-			if !errors.Is(readErr, errStreamDone) {
+			if errors.Is(readErr, ErrStreamLimitExceeded) {
+				limitErr = readErr
+			} else if !errors.Is(readErr, errStreamDone) {
 				streamErr = readErr
 			}
+			break
+		}
+		eventsRead++
+		if eventsRead > limits.MaxEvents {
+			limitErr = &StreamLimitError{Limit: "events", Max: limits.MaxEvents}
 			break
 		}
 
@@ -601,6 +636,9 @@ func (p *Provider) GenerateStream(ctx context.Context, req provider.GenerateRequ
 
 	if callbackErr != nil {
 		return callbackErr
+	}
+	if limitErr != nil {
+		return fmt.Errorf("provider: openaicompat: generate stream: %w", limitErr)
 	}
 
 	if ctx.Err() != nil {
@@ -966,10 +1004,18 @@ func toProviderToolCalls(calls []chatToolCall) []provider.ToolCall {
 }
 
 type streamToolCallAccumulator struct {
-	order        []int
-	calls        map[int]*streamToolCall
-	lastIndex    int
-	hasLastIndex bool
+	limits        StreamLimits
+	order         []int
+	calls         map[int]*streamToolCall
+	lastIndex     int
+	hasLastIndex  bool
+	totalArgBytes int
+}
+
+func newStreamToolCallAccumulator(limits StreamLimits) streamToolCallAccumulator {
+	return streamToolCallAccumulator{
+		limits: limits.withDefaults(),
+	}
 }
 
 type streamToolCall struct {
@@ -1014,35 +1060,80 @@ const (
 //
 // Add only appends: its cost is proportional to the deltas it is given, not
 // to what has accumulated. Assembled calls come from Snapshot.
-func (a *streamToolCallAccumulator) Add(deltas []chatToolCall) {
+//
+// Add enforces the accumulator's StreamLimits (tool-call count, per-call and
+// total argument bytes, and per-call metadata bytes) BEFORE allocating or
+// mutating state for an offending delta. On violation it returns a
+// *StreamLimitError wrapping ErrStreamLimitExceeded.
+func (a *streamToolCallAccumulator) Add(deltas []chatToolCall) error {
+	if a.limits == (StreamLimits{}) {
+		a.limits = a.limits.withDefaults()
+	}
 	if a.calls == nil {
-		a.calls = make(map[int]*streamToolCall, len(deltas))
+		a.calls = make(map[int]*streamToolCall, min(len(deltas), a.limits.MaxToolCalls))
 	}
 	for position, delta := range deltas {
 		index := a.resolveIndex(delta, position)
 		call := a.calls[index]
-		if call == nil {
+		isNew := call == nil
+		if isNew && len(a.calls) >= a.limits.MaxToolCalls {
+			return &StreamLimitError{Limit: "tool_calls", Max: a.limits.MaxToolCalls}
+		}
+
+		var curID, curType, curName string
+		var curArgLen int
+		var curMode fragmentMode
+		if call != nil {
+			curID = call.id
+			curType = call.callType
+			curName = call.name
+			curArgLen = len(call.arguments)
+			curMode = call.argMode
+		}
+
+		nextID := curID
+		if delta.ID != "" {
+			nextID = delta.ID
+		}
+		nextType := curType
+		if delta.Type != "" {
+			nextType = delta.Type
+		}
+		nextName := curName
+		if delta.Function.Name != "" {
+			nextName = delta.Function.Name
+		}
+		if len(nextID)+len(nextType)+len(nextName) > maxToolCallMetadataBytes {
+			return &StreamLimitError{Limit: "tool_call_metadata_bytes", Max: maxToolCallMetadataBytes}
+		}
+
+		fragment, mode := decodeToolCallArgumentFragment(delta.Function.Arguments, curMode)
+		if len(fragment) > a.limits.MaxToolCallArgBytes-curArgLen {
+			return &StreamLimitError{Limit: "tool_call_arg_bytes", Max: a.limits.MaxToolCallArgBytes}
+		}
+		if len(fragment) > a.limits.MaxTotalToolCallArgBytes-a.totalArgBytes {
+			return &StreamLimitError{Limit: "total_tool_call_arg_bytes", Max: a.limits.MaxTotalToolCallArgBytes}
+		}
+
+		if isNew {
 			call = &streamToolCall{}
 			a.calls[index] = call
 			a.order = append(a.order, index)
 		}
-		if delta.ID != "" {
-			call.id = delta.ID
-		}
-		if delta.Type != "" {
-			call.callType = delta.Type
-		}
-		if delta.Function.Name != "" {
-			call.name = delta.Function.Name
-		}
-		fragment, mode := decodeToolCallArgumentFragment(delta.Function.Arguments, call.argMode)
+		call.id = nextID
+		call.callType = nextType
+		call.name = nextName
 		if call.argMode == fragModeUnknown {
 			call.argMode = mode
 		}
-		call.arguments = append(call.arguments, fragment...)
+		if len(fragment) > 0 {
+			call.arguments = append(call.arguments, fragment...)
+			a.totalArgBytes += len(fragment)
+		}
 		a.lastIndex = index
 		a.hasLastIndex = true
 	}
+	return nil
 }
 
 // resolveIndex implements the index-precedence rules documented on Add.
