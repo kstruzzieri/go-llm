@@ -26,7 +26,7 @@ func TestProbeRecipes_FixedVersionsAndBudgets(t *testing.T) {
 			Message: "Call get_time.",
 		},
 		{
-			Method: "chat-stream-tools", Adapter: "openai-compat", Version: 1,
+			Method: "chat-stream-tools", Adapter: "openai-compat", Version: 2,
 			Capabilities:  []string{"chat", "stream", "tool_call"},
 			UsualRequests: 1, MaxRequests: 2, MaxOutputTokensPerRequest: 2048,
 			RequestTimeout: 3 * time.Minute, MaxResponseBytes: mib,

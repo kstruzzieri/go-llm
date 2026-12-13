@@ -295,9 +295,11 @@ func runModelsWith(
 		_, _ = fmt.Fprintln(out, "configure a defaults.agent chain in models.json to list per-entry capabilities.")
 		return nil
 	}
+	var checkErr error
 	if checks != nil {
-		if err := checks.run(ctx, chain, errOut); err != nil {
-			return err
+		checkErr = checks.run(ctx, chain, errOut)
+		if checkErr != nil && !errors.Is(checkErr, errAllCheckPlansRefused) {
+			return checkErr
 		}
 	}
 
@@ -309,7 +311,7 @@ func runModelsWith(
 		key, parsed := parseSelector(sel)
 		if !parsed {
 			// Bare selector: no single provider/model to explain per-entry.
-			_, _ = fmt.Fprintf(out, "%s\t(bare selector; resolved across providers at route time)\n", displayField(sel))
+			_, _ = fmt.Fprintf(out, "%s\t(bare selector; resolved across providers at route time)\n", quotedField(sel))
 			continue
 		}
 		entry := chainOutcome{selector: sel, key: key}
@@ -339,7 +341,10 @@ func runModelsWith(
 		}
 		_, _ = fmt.Fprintln(out, renderModelLine(sel, key, exp, cfg, now))
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return checkErr
 }
 
 // modelsLookupText is a failed request's bounded detail, or a fixed sentence
@@ -358,7 +363,7 @@ func modelsLookupText(l lookupDetail) string {
 // the roles that named it when known; any other failure gives its bounded
 // detail, or a fixed sentence. Each field is cleaned once.
 func modelsFailedRow(o chainOutcome) string {
-	row := cappedField(o.selector) + "\t"
+	row := cappedQuotedField(o.selector) + "\t"
 	if o.cause != outcomeNotListed {
 		return row + "lookup failed: " + modelsLookupText(o.lookup)
 	}
@@ -378,7 +383,7 @@ func modelsFailedRow(o chainOutcome) string {
 // another role declares caps for the same key) and a remediation hint line.
 // The selector is cleaned once.
 func renderModelLine(sel string, key provider.ModelKey, exp provider.ToolCallExplanation, cfg *config.Config, now time.Time) string {
-	line := fmt.Sprintf("%s\tcaps=%s\t%s", displayField(sel), exp.Caps.String(), toolCallField(exp, now))
+	line := fmt.Sprintf("%s\tcaps=%s\t%s", quotedField(sel), exp.Caps.String(), toolCallField(exp, now))
 	if opts := samplingDefaultsForKey(cfg, key); opts != nil {
 		if field := samplingDefaultsField(opts); field != "" {
 			line += "\t" + field

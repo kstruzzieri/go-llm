@@ -158,7 +158,7 @@ func TestRunModels_LiveOllamaNoBesideInconclusiveAttempts(t *testing.T) {
 	}
 	out, _ := e.mustRun(t, srv)
 	for _, tag := range srv.tags {
-		want := "lc/" + tag.name + "\tcaps=chat|generate|stream\ttool_call=MISSING (runtime)"
+		want := "\"lc/" + tag.name + "\"\tcaps=chat|generate|stream\ttool_call=MISSING (runtime)"
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("listing missing %q:\n%s", want, out)
 		}
@@ -377,9 +377,9 @@ func TestModelsTextNotListedAndSafe(t *testing.T) {
 			t.Fatalf("runModels: %v\nstderr:\n%s", err, errOut.String())
 		}
 		for _, want := range []string{
-			"b/other-model\tlookup failed: model list (GET /v1/models) at " + bad.URL + ": HTTP 500 Internal Server Error\n",
-			"a/missing-model\tnot listed by a (role \"gone\")\n",
-			"c/empty-model\t" + modelsGeneric + "\n",
+			"\"b/other-model\"\tlookup failed: model list (GET /v1/models) at " + bad.URL + ": HTTP 500 Internal Server Error\n",
+			"\"a/missing-model\"\tnot listed by a (role \"gone\")\n",
+			"\"c/empty-model\"\t" + modelsGeneric + "\n",
 		} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("listing missing %q:\n%s", want, out.String())
@@ -402,17 +402,17 @@ func TestModelsTextNotListedAndSafe(t *testing.T) {
 				goneKey:   fmt.Errorf("provider: lookup p/gone: %w", provider.ErrModelNotFound),
 			},
 		}
-		chain := []string{"bare\x1b", "p/ok\x1bX", "p/detail", "p/gone"}
+		chain := []string{"bare\"\\\x1b", "p/ok\x1bX", "p/detail", "p/gone"}
 		roles := [][]string{{"r0"}, {"r1"}, {"r2"}, {"gone\nx", "also"}}
 		var out, errOut bytes.Buffer
 		if err := runModelsWith(context.Background(), reg, chain, roles, nil, nil, nil, &out, &errOut); err != nil {
 			t.Fatal(err)
 		}
-		want := `bare\x1b` + "\t(bare selector; resolved across providers at route time)\n" +
-			`p/ok\x1bX` + "\tcaps=chat\ttool_call=MISSING (runtime)\n" +
+		want := `"bare\"\\\x1b"` + "\t(bare selector; resolved across providers at route time)\n" +
+			`"p/ok\x1bX"` + "\tcaps=chat\ttool_call=MISSING (runtime)\n" +
 			`  if it supports function calling, add "capabilities": ["chat","generate","stream","tool_call"] to the model entry for "p/ok\x1bX" in models.json` + "\n" +
-			"p/detail\t" + modelsGeneric + "\n" +
-			`p/gone` + "\tnot listed by p (role " + `"gone\nx", "also")` + "\n"
+			"\"p/detail\"\t" + modelsGeneric + "\n" +
+			`"p/gone"` + "\tnot listed by p (role " + `"gone\nx", "also")` + "\n"
 		if got := out.String(); got != want {
 			t.Errorf("listing =\n%s\nwant\n%s", got, want)
 		}
@@ -430,7 +430,7 @@ func TestModelsTextSharedSelectorNamesBothRoles(t *testing.T) {
 	if err := runModels(context.Background(), []string{"-config", cfg, "-root", t.TempDir(), "-no-probe"}, &out, &errOut); err != nil {
 		t.Fatalf("runModels: %v\nstderr:\n%s", err, errOut.String())
 	}
-	if want := "a/missing-model\tnot listed by a (role \"x\", \"y\")\n"; !strings.Contains(out.String(), want) {
+	if want := "\"a/missing-model\"\tnot listed by a (role \"x\", \"y\")\n"; !strings.Contains(out.String(), want) {
 		t.Errorf("listing missing %q:\n%s", want, out.String())
 	}
 }
@@ -452,7 +452,7 @@ func TestModelsTextUnknownErrorHasSentence(t *testing.T) {
 	if err := runModelsWith(context.Background(), reg, []string{"p/a", "p/b", "q\x1b/c"}, nil, nil, nil, nil, &out, &errOut); err != nil {
 		t.Fatal(err)
 	}
-	want := "p/a\t" + modelsGeneric + "\np/b\t" + modelsGeneric + "\n" + `q\x1b/c` + "\tnot listed by " + `"q\x1b"` + "\n"
+	want := "\"p/a\"\t" + modelsGeneric + "\n\"p/b\"\t" + modelsGeneric + "\n" + `"q\x1b/c"` + "\tnot listed by " + `"q\x1b"` + "\n"
 	if got := out.String(); got != want {
 		t.Errorf("listing =\n%s\nwant\n%s", got, want)
 	}

@@ -114,9 +114,10 @@ type RunOptions struct {
 // chat-stream-tools whose reply proved chat, tool_call_invalid included) is an
 // answer, and its answered access row commits in the same transaction as its
 // answers. A 403 or 404, whatever became of its body, is held with its
-// observation time. Once a model in this call has answered, every refusal held
-// or still to come is model_refused: the key works and this model is refused
-// to it, saved as a refused access row with its status and that time, in a
+// observation time. A tools 404 stays refused and unsaved even when another
+// model answers, since the gateway may lack a route that supports tools.
+// Once a model in this call has answered, other refusals are model_refused,
+// each saved as a refused access row with its status and that time, in a
 // transaction of its own. A refusal no model in this call corroborated is
 // refused once every check has finished, and saved nowhere, since a refused key
 // cannot be told from a refused model. A request_rejected attempt, a metadata
@@ -343,7 +344,7 @@ func (r *checkRun) preflight(ctx context.Context, store fingerprint.EvidenceRead
 
 // checkOutcome is one model's finished check: the result to report, the rows
 // that file its answers, and its access record: answered for a completed
-// stream, refused for a 403 or 404, nil otherwise.
+// stream, refused for a 403 or a non-tools 404, nil otherwise.
 type checkOutcome struct {
 	result CheckResult
 	rows   []fingerprint.EvidenceRow
@@ -374,15 +375,13 @@ func (r *checkRun) check(ctx context.Context, it planItem) {
 	}
 }
 
-// classify turns a check that returned into its outcome: a coded failure with
-// no rows (a 403 or 404 is refused, with a refused access record of its status
-// and completedAt), or its answers, the rows that file them
-// (fingerprint.AnswerRows) and, for a completed stream, an answered access
-// record.
+// classify builds the result and any rows to commit. A failure carries no
+// answers. Only refusals another stream can confirm get an access record.
 func (r *checkRun) classify(model string, recipe fingerprint.ProbeRecipe, res fingerprint.CapabilityProbeResult, err error, completedAt time.Time) checkOutcome {
 	out := checkOutcome{result: CheckResult{Model: model, Method: recipe.Method, Requests: max(res.Requests, 0)}}
 	if err != nil {
-		if out.result.Code = checkCode(err); out.result.Code == CodeRefused {
+		out.result.Code = checkCode(err)
+		if out.result.Code == CodeRefused && !errors.Is(err, probers.ErrToolsNotFound) {
 			out.access = &fingerprint.ModelAccess{Model: model, State: fingerprint.AccessRefused, HTTPStatus: checkStatus(err), ObservedAt: completedAt}
 		}
 		return out
@@ -440,10 +439,12 @@ func (r *checkRun) corroborate(ctx context.Context) {
 	}
 }
 
-// flush settles a corroborated refusal as model_refused: its refused access
-// row alone, in a transaction of its own.
+// flush promotes a held refusal only if it carries an access record.
+// A tools 404 keeps the same callback order but remains unsaved.
 func (r *checkRun) flush(ctx context.Context, out checkOutcome) {
-	out.result.Code = CodeModelRefused
+	if out.access != nil {
+		out.result.Code = CodeModelRefused
+	}
 	r.settle(ctx, out)
 }
 

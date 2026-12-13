@@ -1052,13 +1052,16 @@ func TestChatStream_NoToolsMaxTokensOne(t *testing.T) {
 			t.Error("chat-stream request carries tools")
 		}
 	})
-	for _, code := range []int{400, 422} {
+	for _, code := range []int{400, 404, 422} {
 		t.Run(fmt.Sprintf("a %d stops there", code), func(t *testing.T) {
 			stub := newProbeStub(t, statusStep(code))
 			res, err := newStreamProber(stub.srv.URL).ProbeCapabilities(context.Background(), "m", req)
 			assertFailed(t, res, err, stub, 1)
 			if got, ok := statusOf(err); !ok || got != code {
 				t.Errorf("err = %v, want HTTPStatusCode() %d", err, code)
+			}
+			if errors.Is(err, ErrToolsNotFound) {
+				t.Errorf("plain chat marked as a tools failure: %v", err)
 			}
 		})
 	}
@@ -1279,6 +1282,9 @@ func TestChatStreamTools_OtherStatusesFail(t *testing.T) {
 			assertFailed(t, res, err, stub, 1)
 			if got, ok := statusOf(err); !ok || got != code {
 				t.Errorf("err = %v, want HTTPStatusCode() %d", err, code)
+			}
+			if errors.Is(err, ErrToolsNotFound) != (code == http.StatusNotFound) {
+				t.Errorf("tools 404 classification for status %d: %v", code, err)
 			}
 		})
 	}

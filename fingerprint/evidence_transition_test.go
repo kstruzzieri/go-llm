@@ -119,7 +119,7 @@ func TestNextReadingTransition(t *testing.T) {
 		{
 			name: "a row this binary does not understand never counts",
 			rows: []EvidenceRow{
-				evRow(1, evDay(-1), asNo, withVersion(2), expiring(evDay(4))),
+				evRow(1, evDay(-1), asNo, withVersion(3), expiring(evDay(4))),
 				evRow(2, future, withMethod("nope")),
 			},
 		},

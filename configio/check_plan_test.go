@@ -81,7 +81,7 @@ func cpRow(b provider.EvidenceBinding, model, digest, capability string, state f
 	r := fingerprint.EvidenceRow{
 		KeyVersion: fingerprint.EvidenceKeyVersion, Endpoint: b.Endpoint, Adapter: b.Adapter,
 		Model: model, Digest: digest, Capability: capability, Source: source, Kind: kind,
-		State: state, Method: method, MethodVersion: 1, ObservedAt: at,
+		State: state, Method: method, MethodVersion: fingerprint.MethodVersion(method), ObservedAt: at,
 	}
 	r.FreshUntil, r.ExpiresAt = fingerprint.ExpiryFor(r, 0)
 	return r
@@ -335,6 +335,22 @@ func TestPlanCheck_ListedUnderOtherOllamaSpelling(t *testing.T) {
 	cpList(t, store, cpBinding(t, cfg, "lc"), cpKey, "m:latest")
 	p, err := PlanCheck(t.Context(), "lc", []string{"m"}, cpTools, CheckOptions{Config: cfg, Store: store})
 	cpWantCode(t, p, err, CodeListingRequired)
+}
+
+func TestPlanCheck_RetiredToolsRecipeDoesNotSkipCheck(t *testing.T) {
+	cfg := cpConfig(nil)
+	store := newStore(t)
+	lc := cpBinding(t, cfg, "lc")
+	cpList(t, store, lc, cpKey, "m")
+	rows := cpYes(lc, "m", "chat", "stream", "tool_call")
+	for i := range rows {
+		rows[i].MethodVersion = 1
+	}
+	cpAppend(t, store, rows...)
+	p := cpPlan(t, cfg, store, "lc", []string{"m"}, cpTools, false)
+	if got := cpPlanned(p); !slices.Equal(got, []string{"m"}) {
+		t.Fatalf("planned %q; want m checked again after the recipe change", got)
+	}
 }
 
 func TestPlanCheck_AllFreshIsEmpty(t *testing.T) {

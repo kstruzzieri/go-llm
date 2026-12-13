@@ -1372,6 +1372,7 @@ func TestResolveToolCall_CooldownDoesNotCrossIdentity(t *testing.T) {
 	native := mustBinding(t, resolveEndpoint, "ollama")
 	otherAdapter := attemptRow(native, logDigest, logT0, "")
 	otherAdapter.Method, otherAdapter.Source = fingerprint.MethodOllamaShow, fingerprint.EvidenceSourceProvider
+	otherAdapter.MethodVersion = fingerprint.MethodVersion(otherAdapter.Method)
 	cases := map[string]fingerprint.EvidenceRow{
 		"another digest":    attemptRow(b, "sha256:other", logT0, fingerprint.DetailToolIgnored),
 		"the other adapter": otherAdapter,

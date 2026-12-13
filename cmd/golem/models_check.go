@@ -32,6 +32,10 @@ type modelsCheck struct {
 	memoryOnly bool
 }
 
+// errAllCheckPlansRefused follows the per-provider diagnostics. The listing
+// can still be printed, then the command exits unsuccessfully.
+var errAllCheckPlansRefused = errors.New("all provider check plans were refused")
+
 // run checks the chain's qualified entries, grouped by provider, providers in
 // sorted order; a bare selector names no provider and is not checked. For each
 // provider it prints the plan, then one line per result, on errOut. A provider
@@ -44,31 +48,38 @@ func (c *modelsCheck) run(ctx context.Context, chain []string, errOut io.Writer)
 			byProvider[key.Provider] = append(byProvider[key.Provider], key.Model)
 		}
 	}
+	anyAccepted := false
 	for _, name := range slices.Sorted(maps.Keys(byProvider)) {
-		if err := c.checkProvider(ctx, name, byProvider[name], errOut); err != nil {
+		accepted, err := c.checkProvider(ctx, name, byProvider[name], errOut)
+		if err != nil {
 			return err
 		}
+		anyAccepted = anyAccepted || accepted
+	}
+	if len(byProvider) > 0 && !anyAccepted {
+		return errAllCheckPlansRefused
 	}
 	return nil
 }
 
-// checkProvider plans, shows and runs one provider's check. Results arrive in
+// checkProvider reports whether the provider's plan was accepted. An empty
+// plan and a run with individual model failures both count. Results arrive in
 // completion order, so they are matched to the plan by model; a planned model
 // with no result was skipped because its answers became fresh.
-func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []string, errOut io.Writer) error {
+func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []string, errOut io.Writer) (bool, error) {
 	plan, err := configio.PlanCheck(ctx, name, models, agent.ModelCallCapabilities(true), configio.CheckOptions{
 		Config: c.cfg, Store: c.store, Force: c.force,
 		RuntimeDigests: runtimeDigests(c.cfg, name, models, c.listings[name]),
 	})
 	if err != nil {
-		return reportCheckError(ctx, errOut, name, models, err)
+		return false, reportCheckError(ctx, errOut, name, models, err)
 	}
 	if err := printCheckPlan(errOut, plan); err != nil {
-		return newIndexRefusal([]string{withErrno("the check plan for provider "+cappedQuotedField(name)+" could not be written", err)},
+		return false, newIndexRefusal([]string{withErrno("the check plan for provider "+cappedQuotedField(name)+" could not be written", err)},
 			"write check plan for provider %s: %w", quotedField(name), err)
 	}
 	if len(plan.Items) == 0 {
-		return nil
+		return true, nil
 	}
 	reported := make(map[string]bool, len(plan.Items))
 	err = configio.RunCheck(ctx, plan, configio.RunOptions{
@@ -79,14 +90,14 @@ func (c *modelsCheck) checkProvider(ctx context.Context, name string, models []s
 		},
 	})
 	if err != nil {
-		return reportCheckError(ctx, errOut, name, models, err)
+		return false, reportCheckError(ctx, errOut, name, models, err)
 	}
 	for _, it := range plan.Items {
 		if !reported[it.Model] {
 			_, _ = fmt.Fprintf(errOut, "check result %s: not checked: answer became fresh\n", quotedField(it.Model))
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // runtimeDigests maps each of models to the content digest listing (the
@@ -193,7 +204,14 @@ func printCheckPlan(out io.Writer, plan configio.CheckPlan) error {
 // so that is not mistaken for a failed check.
 func (c *modelsCheck) printResult(w io.Writer, r configio.CheckResult) {
 	outcome := string(r.Code)
-	if r.Code == "" {
+	switch r.Code {
+	case configio.CodeRefused:
+		if r.Method == fingerprint.MethodOllamaShow {
+			outcome += " (check the name with ollama list and pull the model if missing)"
+		} else {
+			outcome += " (check the model name, API key access and tool support)"
+		}
+	case "":
 		parts := make([]string, 0, len(r.Answers))
 		for _, a := range r.Answers {
 			part := a.Capability + "=" + a.State

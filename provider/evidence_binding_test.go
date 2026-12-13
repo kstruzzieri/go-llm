@@ -64,7 +64,7 @@ func logRow(b EvidenceBinding, capability string, state fingerprint.CapProbeStat
 		KeyVersion: fingerprint.EvidenceKeyVersion, Endpoint: b.Endpoint, Adapter: b.Adapter,
 		Model: logModel, Digest: digest, Capability: capability,
 		Source: fingerprint.EvidenceSourceProbe, Kind: fingerprint.EvidenceKindAnswer, State: state,
-		Method: fingerprint.MethodChatStreamTools, MethodVersion: 1, ObservedAt: at,
+		Method: fingerprint.MethodChatStreamTools, MethodVersion: fingerprint.MethodVersion(fingerprint.MethodChatStreamTools), ObservedAt: at,
 	}
 	r.FreshUntil, r.ExpiresAt = fingerprint.ExpiryFor(r, 0)
 	return r
@@ -74,6 +74,7 @@ func logRow(b EvidenceBinding, capability string, state fingerprint.CapProbeStat
 func showRow(b EvidenceBinding, capability string, state fingerprint.CapProbeState, digest string, at time.Time) fingerprint.EvidenceRow {
 	r := logRow(b, capability, state, digest, at)
 	r.Adapter, r.Method, r.Source = fingerprint.AdapterOllama, fingerprint.MethodOllamaShow, fingerprint.EvidenceSourceProvider
+	r.MethodVersion = fingerprint.MethodVersion(r.Method)
 	return r
 }
 
