@@ -149,6 +149,68 @@ func TestConfigViewResourceReportsAutoDiscoveredOrigin(t *testing.T) {
 	}
 }
 
+func TestConfigViewResourceProviderKeySource(t *testing.T) {
+	const (
+		synthLiteral = "SYNTHETIC-816-MCP-LITERAL-KEY"
+		synthEnvA    = "SYNTHETIC-816-MCP-ENV-ALPHA"
+		synthEnvB    = "SYNTHETIC-816-MCP-ENV-BRAVO"
+	)
+	t.Setenv("MCP_816_KEY_A", synthEnvA)
+	t.Setenv("MCP_816_KEY_B", synthEnvB)
+
+	cfgPath := filepath.Join(t.TempDir(), "models.json")
+	cfgBody := `{
+  "providers": {
+    "keyless": {"base_url": "http://localhost:1", "api_format": "openai-compat"},
+    "lit": {"base_url": "http://localhost:2", "api_format": "openai-compat", "api_key": "` + synthLiteral + `"},
+    "single": {"base_url": "http://localhost:3", "api_format": "openai-compat", "api_key": "${MCP_816_KEY_A}"},
+    "multi": {"base_url": "http://localhost:4", "api_format": "openai-compat", "api_key": "${MCP_816_KEY_A}:${MCP_816_KEY_B}"}
+  },
+  "models": {"agent": {"name": "m1", "provider": "keyless", "type": "dense"}},
+  "defaults": {"chat": "agent"}
+}`
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := newTestEnv(t, http.NotFoundHandler(), WithConfig(cfgPath))
+	defer env.cleanup()
+
+	result, err := env.session.ReadResource(context.Background(), &gomcp.ReadResourceParams{
+		URI: "go-llm://configview/v1",
+	})
+	if err != nil {
+		t.Fatalf("ReadResource() error = %v", err)
+	}
+	raw := result.Contents[0].Text
+	for _, secret := range []string{synthLiteral, synthEnvA, synthEnvB} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("go-llm://configview/v1 leaked secret token")
+		}
+	}
+
+	var snap configview.Snapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+		t.Fatalf("configview/v1 not a Snapshot: %v", err)
+	}
+	byName := map[string]configview.ProviderSummary{}
+	for _, p := range snap.Providers {
+		byName[p.Name] = p
+	}
+	if p := byName["keyless"]; p.HasKey || p.KeySource != configview.KeySourceNone || len(p.KeyRefNames) != 0 {
+		t.Errorf("keyless = %+v, want HasKey=false KeySource=\"\" KeyRefNames=nil", p)
+	}
+	if p := byName["lit"]; !p.HasKey || p.KeySource != configview.KeySourceLiteral || len(p.KeyRefNames) != 0 {
+		t.Errorf("lit = %+v, want HasKey=true KeySource=literal KeyRefNames=nil", p)
+	}
+	if p := byName["single"]; !p.HasKey || p.KeySource != configview.KeySourceEnvRef || len(p.KeyRefNames) != 1 || p.KeyRefNames[0] != "MCP_816_KEY_A" {
+		t.Errorf("single = %+v, want HasKey=true KeySource=env_ref KeyRefNames=[MCP_816_KEY_A]", p)
+	}
+	if p := byName["multi"]; !p.HasKey || p.KeySource != configview.KeySourceEnvRef || len(p.KeyRefNames) != 2 || p.KeyRefNames[0] != "MCP_816_KEY_A" || p.KeyRefNames[1] != "MCP_816_KEY_B" {
+		t.Errorf("multi = %+v, want HasKey=true KeySource=env_ref KeyRefNames=[MCP_816_KEY_A MCP_816_KEY_B]", p)
+	}
+}
+
 func TestHealthResource(t *testing.T) {
 	mock := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

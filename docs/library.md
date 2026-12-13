@@ -567,6 +567,16 @@ The auxiliary use-case keys are exported as untyped string constants
 `cfg.RoleForUseCase(useCase)` — the same fallback semantics, exposed for callers
 that pick a side-task model without walking the full chain.
 
+### Configuration projection (`configview` v1)
+
+`configview.Build` produces a pure, I/O-free v1 JSON snapshot shared by `golem models -json`, the MCP `go-llm://configview/v1` resource, and UI hosts such as Firn IDE. Under the v1 extension policy, optional fields tagged `omitempty` may be added without breaking existing consumers; renaming, removing, or retyping a field requires v2.
+
+Each entry in `providers[]` (`configview.ProviderSummary`) projects credential metadata without ever emitting a secret value:
+
+- `has_key` (`bool`): whether the provider has a non-empty `api_key`.
+- `key_source` (`string`, `omitempty`): form of the configured `api_key` — `"literal"` for a plain-text value or `"env_ref"` when expanded from one or more `${NAME}` environment references. Omitted when `has_key` is `false`.
+- `key_ref_names` (`[]string`, `omitempty`): referenced environment variable names in reference order when `key_source` is `"env_ref"` (never their values). Omitted otherwise.
+
 ### Blocking configured credentials in tool calls
 
 `cfg.SecretMatcher()` reports whether a string contains a credential the config
