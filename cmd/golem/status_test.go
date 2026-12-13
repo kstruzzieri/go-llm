@@ -447,7 +447,7 @@ func TestStatusLiveValuesOnce(t *testing.T) {
 	fx.patchConfig(t, `"think_mode": "none", "capabilities"`, `"think_mode": "none", "price": {"input": 1, "output": 2}, "capabilities"`)
 	fx.patchConfig(t, `"summarize": "agent"}`, `"summarize": "swap"}`)
 	const (
-		fellBack = "the input ceiling fell back to"
+		fellBack = "the input ceiling defaulted to"
 		shared   = "summarize uses the same model as chat (alt/alt-model)"
 	)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
@@ -465,8 +465,8 @@ func TestStatusLiveValuesOnce(t *testing.T) {
 		out = statusOut(t, sess)
 		once(out, "think: high")
 
-		if got := slash(t, sess, "/model set weak"); !strings.Contains(got, "safe fallback") {
-			t.Fatalf("setup: /model set weak = %q, want a safe-fallback ceiling", got)
+		if got := slash(t, sess, "/model set weak"); !strings.Contains(got, "no context_window for primary/weak-model; router will refuse goals") || strings.Contains(got, "safe fallback") {
+			t.Fatalf("setup: /model set weak = %q, want a default-ceiling warning naming primary/weak-model", got)
 		}
 		out = statusOut(t, sess)
 		once(attentionOf(out), fellBack)
@@ -665,7 +665,7 @@ func TestStatusCeilingFollowsSelection(t *testing.T) {
 	fx.patchConfig(t, `"agent": {"name": "agent-model", "provider": "primary", "type": "dense", "context_window": 32768,`,
 		`"agent": {"name": "agent-model", "provider": "primary", "type": "dense",`)
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
-		const fellBack = "the input ceiling fell back to"
+		const fellBack = "the input ceiling defaulted to"
 		if out := statusOut(t, sess); strings.Count(out, fellBack) != 1 || !strings.Contains(attentionOf(out), "primary/agent-model") {
 			t.Fatalf("the startup safe fallback is not one entry:\n%s", out)
 		}
@@ -1243,7 +1243,7 @@ func TestStatusHostileNames(t *testing.T) {
 		}
 		out := statusSegments(stdout)[0]
 		const shown = `"local/b` + "\u0301\u0301" + `\u0301\u0301"`
-		if a := attentionOf(out); !strings.Contains(a, "the input ceiling fell back to") || !strings.Contains(a, shown) || strings.Contains(out, flood) {
+		if a := attentionOf(out); !strings.Contains(a, "the input ceiling defaulted to") || !strings.Contains(a, shown) || strings.Contains(out, flood) {
 			t.Errorf("/status:\n%s", out)
 		}
 	})
@@ -1282,7 +1282,7 @@ func TestStatusNumbersProblemsAsStartup(t *testing.T) {
 	}
 	numbered := regexp.MustCompile(`(?m)^\d+ +\S.*$`)
 	startup, status := numbered.FindAllString(attentionOf(stderr), -1), numbered.FindAllString(attentionOf(stdout), -1)
-	want := []string{thinkProblem, "the input ceiling fell back to", partialProblem, "saved sessions are off:", notesProblem, "local/fb-model (fallback 1) is not declared", "recipe /help clashes with a built-in command"}
+	want := []string{thinkProblem, "the input ceiling defaulted to", partialProblem, "saved sessions are off:", notesProblem, "local/fb-model (fallback 1) is not declared", "recipe /help clashes with a built-in command"}
 	if len(startup) != len(want) {
 		t.Fatalf("startup has %d entries, want %d:\n%s", len(startup), len(want), stderr)
 	}

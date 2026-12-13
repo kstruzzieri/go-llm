@@ -270,12 +270,12 @@ func TestPrepareModelResolvesCeilingWarningsAndBudget(t *testing.T) {
 			wantLine:      "input ceiling: 32768 tokens (chain minimum)",
 		},
 		{
-			name:        "missing context metadata labels the safe fallback",
+			name:        "missing context metadata labels the default ceiling",
 			reg:         prepRegistry(prepProfile("unknown", 0)),
 			plan:        agentPlan("test/unknown"),
 			wantCeiling: 8_192,
-			wantSource:  inputCeilingSafeFallback,
-			wantLine:    "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for test/unknown)",
+			wantSource:  inputCeilingDefault,
+			wantLine:    "input ceiling: 8192 tokens (default; no context_window for test/unknown; router will refuse goals)",
 			// #857: the entry startup names, unjoined, for its problem.
 			wantSelectors: []string{"test/unknown"},
 		},

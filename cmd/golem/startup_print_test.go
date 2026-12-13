@@ -291,10 +291,10 @@ func TestClassification(t *testing.T) {
 		}, re: `^retrieve unavailable: no RAG index configured; using file/search tools$`, verbose: "details"},
 		{name: "input ceiling", args: repl(), re: `^input ceiling: \d+ tokens \(chain minimum\)$`, verbose: "details"},
 		{name: "input ceiling explicit", args: repl("-input-ceiling", "4096"), re: `^input ceiling: 4096 tokens \(explicit\)$`, verbose: "details"},
-		{name: "input ceiling safe fallback", args: func(t *testing.T, _, root, url string) []string {
+		{name: "input ceiling default", args: func(t *testing.T, _, root, url string) []string {
 			cfg := cfg857(t, prov857("local", url), `"agent":{"name":"agent-model","provider":"local","type":"dense","capabilities":`+full857+`}`, `"agent":"agent"`)
 			return viewArgs(cfg, root)
-		}, re: `^1  the input ceiling fell back to 8192 tokens: model context metadata`, dflt: "attention", verbose: "attention"},
+		}, re: `^1  the input ceiling defaulted to 8192 tokens: no context_window`, dflt: "attention", verbose: "attention"},
 		{name: "think ignored", args: func(t *testing.T, _, root, url string) []string {
 			cfg := cfg857(t, prov857("local", url), `"agent":{"name":"agent-model","provider":"local","type":"dense","context_window":32768,"think_mode":"none","capabilities":`+full857+`}`, `"agent":"agent"`)
 			return viewArgs(cfg, root, "-think", "high")
@@ -1099,7 +1099,7 @@ func producerArgs(cfg, root string, extra ...string) []string {
 
 const (
 	thinkProblem    = "-think was ignored: local/agent-model does not support thinking"
-	ceilingProblem  = "the input ceiling fell back to 8192 tokens: model context metadata unavailable for local/agent-model"
+	ceilingProblem  = "the input ceiling defaulted to 8192 tokens: no context_window known for local/agent-model"
 	partialProblem  = "the auto index is partial: 1 source, 2 errors in the last run"
 	notesProblem    = "agent memory can't save working notes: the session store did not open"
 	partialRepair   = "Fix: rerun golem index for this workspace (see docs/golem.md, Workspace RAG index)"
