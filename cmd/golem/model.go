@@ -238,14 +238,15 @@ type modelSelection struct {
 	useCase       string             // the routing use case the chain is served under
 	useRecommend  bool               // startup recommendation mode; the first successful set clears it for good
 	ceilingSource inputCeilingSource // which rule produced the live input ceiling
-	// The chain entries behind a safe-fallback ceiling, as the ceiling line
+	// The chain entries behind a default ceiling, as the ceiling line
 	// names them; "" otherwise.
 	ceilingFallbackFrom string
-	// The safe fallback's cause, as inputCeilingResolution records it, so
-	// /status names its repair (#857).
+	// The default ceiling's cause, as inputCeilingResolution records it, so
+	// /status and /model name its cause and repair (#857, #890).
 	ceilingReason          fallbackReason
 	ceilingSelectors       []string
 	ceilingFailedLookups   []string
+	ceilingHasUsableWindow bool
 	ceilingExplicitReserve bool
 	// checkOutcomes are this selection's last published tool-capability
 	// check: what /status and the startup notes read (#857).
@@ -586,6 +587,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 	next.ceilingReason = prep.ceiling.fallbackReason
 	next.ceilingSelectors = prep.ceiling.fallbackSelectors
 	next.ceilingFailedLookups = prep.ceiling.failedLookups
+	next.ceilingHasUsableWindow = prep.ceiling.hasUsableWindow
 	next.ceilingExplicitReserve = prep.ceiling.explicitReserve
 	next.checkOutcomes = prep.outcomes
 	return modelSwitch{
@@ -700,9 +702,14 @@ func writeModelStatus(out io.Writer, sess *replSession) {
 	}
 	_, _ = fmt.Fprintln(out, modelStatusChainLine(sel))
 	_, _ = fmt.Fprintln(out, inputCeilingResolution{
-		ceiling:      sess.runtime.Budget().InputCeiling,
-		source:       sel.ceilingSource,
-		fallbackFrom: sel.ceilingFallbackFrom,
+		ceiling:           sess.runtime.Budget().InputCeiling,
+		source:            sel.ceilingSource,
+		fallbackFrom:      sel.ceilingFallbackFrom,
+		fallbackReason:    sel.ceilingReason,
+		fallbackSelectors: sel.ceilingSelectors,
+		failedLookups:     sel.ceilingFailedLookups,
+		hasUsableWindow:   sel.ceilingHasUsableWindow,
+		explicitReserve:   sel.ceilingExplicitReserve,
 	}.line())
 	_, _ = fmt.Fprintln(out, formatThinkOptions(sess.runtime.ModelOptions()))
 	last := sess.lastModel

@@ -139,7 +139,7 @@ func TestResolveInputCeiling(t *testing.T) {
 			reg:        inputCeilingTestRegistry{profiles: map[provider.ModelKey]*provider.ModelProfile{key("micro"): profile("micro", 2_048)}},
 			chain:      []string{"test/micro"},
 			want:       8_192,
-			wantSource: inputCeilingSafeFallback,
+			wantSource: inputCeilingDefault,
 		},
 		{
 			name:       "router-inadmissible window does not pin chain minimum",
@@ -156,7 +156,7 @@ func TestResolveInputCeiling(t *testing.T) {
 			chain:         []string{"test/tiny"},
 			outputReserve: 4_096,
 			want:          8_192,
-			wantSource:    inputCeilingSafeFallback,
+			wantSource:    inputCeilingDefault,
 		},
 		{
 			// A stale probe verdict (Valid=false) must not exclude the model:
@@ -203,21 +203,21 @@ func TestResolveInputCeiling(t *testing.T) {
 			wantSource: inputCeilingChainMinimum,
 		},
 		{
-			name:       "unknown fallback contributes safe default",
+			name:       "unknown fallback contributes default ceiling",
 			reg:        inputCeilingTestRegistry{profiles: map[provider.ModelKey]*provider.ModelProfile{key("large"): profile("large", 32_768), key("unknown"): profile("unknown", 0)}},
 			chain:      []string{"test/large", "test/unknown"},
 			want:       8_192,
-			wantSource: inputCeilingSafeFallback,
+			wantSource: inputCeilingDefault,
 		},
 		{
-			name: "failed fallback lookup contributes safe default",
+			name: "failed fallback lookup contributes default ceiling",
 			reg: inputCeilingTestRegistry{
 				profiles:   map[provider.ModelKey]*provider.ModelProfile{key("large"): profile("large", 32_768)},
 				lookupErrs: map[provider.ModelKey]error{key("down"): errors.New("provider down")},
 			},
 			chain:      []string{"test/large", "test/down"},
 			want:       8_192,
-			wantSource: inputCeilingSafeFallback,
+			wantSource: inputCeilingDefault,
 		},
 		{
 			name:       "known model may be smaller than safe default",
@@ -296,10 +296,10 @@ func TestResolveInputCeiling(t *testing.T) {
 			wantSource:  inputCeilingChainMinimum,
 		},
 		{
-			name:       "empty recommendation uses safe default",
+			name:       "empty recommendation uses default ceiling",
 			reg:        inputCeilingTestRegistry{},
 			want:       8_192,
-			wantSource: inputCeilingSafeFallback,
+			wantSource: inputCeilingDefault,
 		},
 	}
 
@@ -386,18 +386,74 @@ func TestResolveInputCeiling_HonorsTheCallersUseCase(t *testing.T) {
 			t.Errorf("agent ceiling = %d, want 952 (3000 - 2048)", got.ceiling)
 		}
 		got := testInputCeiling(t, tight, tightChain, "reasoning", 0, 0, false)
-		if got.ceiling != agent.DefaultInputCeiling || got.source != inputCeilingSafeFallback {
-			t.Errorf("reasoning resolution = %+v, want the safe fallback (%d): 3000 <= 4096 is never admittable",
+		if got.ceiling != agent.DefaultInputCeiling || got.source != inputCeilingDefault {
+			t.Errorf("reasoning resolution = %+v, want the default ceiling (%d): 3000 <= 4096 is never admittable",
 				got, agent.DefaultInputCeiling)
 		}
 	})
 }
 
 func TestInputCeilingResolutionLineReportsValueAndSource(t *testing.T) {
-	got := (inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback}).line()
-	want := "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable)"
-	if got != want {
-		t.Fatalf("line = %q, want %q", got, want)
+	for _, tc := range []struct {
+		name string
+		r    inputCeilingResolution
+		want string
+	}{
+		{
+			name: "no entry to name",
+			r:    inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault},
+			want: "input ceiling: 8192 tokens (default; no usable context_window known; router refuses models without context_window)",
+		},
+		{
+			name: "named missing window, no usable alternative",
+			r:    inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "local/a", fallbackSelectors: []string{"local/a"}},
+			want: "input ceiling: 8192 tokens (default; no context_window for local/a; router will refuse goals)",
+		},
+		{
+			name: "named missing window, usable alternative exists",
+			r:    inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "local/a", fallbackSelectors: []string{"local/a"}, hasUsableWindow: true},
+			want: "input ceiling: 8192 tokens (default; no context_window for local/a; router refuses models without context_window)",
+		},
+		{
+			name: "failed lookup only, no usable alternative",
+			r:    inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "down/a", failedLookups: []string{"down/a"}},
+			want: "input ceiling: 8192 tokens (default; model lookup failed for down/a; no usable context_window known)",
+		},
+		{
+			name: "failed lookup only, usable alternative exists",
+			r:    inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "down/a", failedLookups: []string{"down/a"}, hasUsableWindow: true},
+			want: "input ceiling: 8192 tokens (default; model lookup failed for down/a)",
+		},
+		{
+			name: "both missing window and failed lookup",
+			r:    inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "down/a, local/nowin", fallbackSelectors: []string{"local/nowin"}, failedLookups: []string{"down/a"}, hasUsableWindow: true},
+			want: "input ceiling: 8192 tokens (default; no context_window for local/nowin, model lookup failed for down/a; router refuses models without context_window)",
+		},
+		{
+			name: "recommend, no usable window",
+			r:    inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackRecommend},
+			want: "input ceiling: 8192 tokens (default; no recommended model has a known context_window; router will refuse goals)",
+		},
+		{
+			name: "recommend, some usable windows",
+			r:    inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackRecommend, hasUsableWindow: true},
+			want: "input ceiling: 8192 tokens (default; some recommended models lack context_window; router refuses models without context_window)",
+		},
+		{
+			name: "reserve consumes every window",
+			r:    inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackReserve},
+			want: "input ceiling: 8192 tokens (default; output reserve consumes every known context window; router will refuse goals)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.r.line()
+			if got != tc.want {
+				t.Fatalf("line = %q, want %q", got, tc.want)
+			}
+			if strings.Contains(got, "safe fallback") {
+				t.Errorf("line must never promise a safe fallback: %q", got)
+			}
+		})
 	}
 }
 
@@ -476,48 +532,48 @@ func TestResolveInputCeiling_NotFoundEntryDoesNotSetCeiling(t *testing.T) {
 			wantLine: "input ceiling: 253952 tokens (chain minimum)",
 		},
 		{
-			name:     "unreachable fallback keeps the safe default and is named",
+			name:     "unreachable fallback keeps the default ceiling and is named",
 			chain:    []string{"test/big", "test/gone", "test/down"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "test/down", failedLookups: []string{"test/down"}},
-			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for test/down)",
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "test/down", failedLookups: []string{"test/down"}, hasUsableWindow: true},
+			wantLine: "input ceiling: 8192 tokens (default; model lookup failed for test/down)",
 		},
 		{
-			name:     "every safe-default entry is named in chain order",
+			name:     "every default-ceiling entry is named in chain order",
 			chain:    []string{"down-any", "test/big", "nowin"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "down-any, test/nowin", failedLookups: []string{"down-any"}, fallbackSelectors: []string{"test/nowin"}},
-			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for down-any, test/nowin)",
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "down-any, test/nowin", failedLookups: []string{"down-any"}, fallbackSelectors: []string{"test/nowin"}, hasUsableWindow: true},
+			wantLine: "input ceiling: 8192 tokens (default; no context_window for test/nowin, model lookup failed for down-any; router refuses models without context_window)",
 		},
 		{
-			name:     "an entry resolving to no profile keeps the safe default and is named",
+			name:     "an entry resolving to no profile keeps the default ceiling and is named",
 			chain:    []string{"test/big", "nilprof"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "nilprof", failedLookups: []string{"nilprof"}},
-			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for nilprof)",
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "nilprof", failedLookups: []string{"nilprof"}, hasUsableWindow: true},
+			wantLine: "input ceiling: 8192 tokens (default; model lookup failed for nilprof)",
 		},
 		{
 			name:     "a model reached by two selectors is named once",
 			chain:    []string{"test/nowin", "nowin"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "test/nowin", fallbackSelectors: []string{"test/nowin"}},
-			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for test/nowin)",
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "test/nowin", fallbackSelectors: []string{"test/nowin"}},
+			wantLine: "input ceiling: 8192 tokens (default; no context_window for test/nowin; router will refuse goals)",
 		},
 		{
-			// The safe default only names entries when it is what binds:
+			// The default ceiling only names entries when it is what binds:
 			// fixing the unreachable provider would not raise this budget.
-			name:     "a smaller known window wins over the safe default, in any order",
+			name:     "a smaller known window wins over the default ceiling, in any order",
 			chain:    []string{"test/down", "test/small"},
 			want:     inputCeilingResolution{ceiling: 2_048, source: inputCeilingChainMinimum},
 			wantLine: "input ceiling: 2048 tokens (chain minimum)",
 		},
 		{
-			name:     "a known window equal to the safe default is the chain minimum",
+			name:     "a known window equal to the default ceiling is the chain minimum",
 			chain:    []string{"test/tie", "test/down"},
 			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingChainMinimum},
 			wantLine: "input ceiling: 8192 tokens (chain minimum)",
 		},
 		{
-			name:     "no entry resolving keeps the safe default",
+			name:     "no entry resolving keeps the default ceiling",
 			chain:    []string{"test/gone", "test/gone2"},
-			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback},
-			wantLine: "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable)",
+			want:     inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault},
+			wantLine: "input ceiling: 8192 tokens (default; no usable context_window known; router refuses models without context_window)",
 		},
 	}
 	t.Run("recommend mode names no entry", func(t *testing.T) {
@@ -525,7 +581,7 @@ func TestResolveInputCeiling_NotFoundEntryDoesNotSetCeiling(t *testing.T) {
 		// recommendation can hold any number of models without a window.
 		rec := inputCeilingTestRegistry{recommended: []*provider.ModelProfile{reg.profiles[key("big")], reg.profiles[key("nowin")]}}
 		got := testInputCeiling(t, rec, nil, "agent", 0, 0, false)
-		if want := (inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackRecommend}); !reflect.DeepEqual(got, want) {
+		if want := (inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackRecommend, hasUsableWindow: true}); !reflect.DeepEqual(got, want) {
 			t.Errorf("resolveInputCeiling() = %+v, want %+v", got, want)
 		}
 	})
@@ -559,16 +615,22 @@ func TestResolveInputCeiling_RealRegistrySkipsModelTheProviderDoesNotList(t *tes
 // #856: entry names come from models.json, which Golem may load from the
 // working directory, so the line renders them as one inert line.
 func TestInputCeilingLineRendersEntryNamesInert(t *testing.T) {
-	got := inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "evil/\x1b[2Jm\nforged: line"}.line()
-	if strings.ContainsAny(got, "\x1b\n") {
-		t.Fatalf("line = %q, want no raw escape or newline", got)
-	}
-	if !strings.Contains(got, `\x1b[2J`) {
-		t.Errorf("line = %q, want the escape shown as text", got)
+	for _, r := range []inputCeilingResolution{
+		{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "evil/\x1b[2Jm\nforged: line"},
+		{ceiling: 8_192, source: inputCeilingDefault, fallbackSelectors: []string{"evil/\x1b[2Jm\nforged: line"}},
+		{ceiling: 8_192, source: inputCeilingDefault, failedLookups: []string{"evil/\x1b[2Jm\nforged: line"}},
+	} {
+		got := r.line()
+		if strings.ContainsAny(got, "\x1b\n") {
+			t.Fatalf("line = %q, want no raw escape or newline", got)
+		}
+		if !strings.Contains(got, `\x1b[2J`) {
+			t.Errorf("line = %q, want the escape shown as text", got)
+		}
 	}
 }
 
-// The safe fallback carries its cause where it is decided (C10-7, C11-P7,
+// The default ceiling carries its cause where it is decided (C10-7, C11-P7,
 // R12-5): the entries without metadata, unjoined; recommendation candidates
 // with unknown windows; or every known window consumed by the output reserve,
 // with whether -output-reserve was passed.
@@ -585,13 +647,13 @@ func TestInputCeilingFallbackReason(t *testing.T) {
 		reg     inputCeilingTestRegistry
 		want    inputCeilingResolution
 	}{
-		{"named", []string{"test/nowin"}, 0, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback,
+		{"named", []string{"test/nowin"}, 0, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault,
 			fallbackFrom: "test/nowin", fallbackSelectors: []string{"test/nowin"}, fallbackReason: fallbackNamed}},
-		{"recommendation", nil, 0, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackRecommend}},
-		{"reserve by default", []string{"test/small"}, 0, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackReserve}},
-		{"reserve passed", []string{"test/small"}, 2_048, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackReserve, explicitReserve: true}},
+		{"recommendation", nil, 0, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackRecommend}},
+		{"reserve by default", []string{"test/small"}, 0, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackReserve}},
+		{"reserve passed", []string{"test/small"}, 2_048, reg, inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackReserve, explicitReserve: true}},
 		{"recommendation, reserve", nil, 2_048, inputCeilingTestRegistry{recommended: []*provider.ModelProfile{small}},
-			inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackReserve, explicitReserve: true}},
+			inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackReserve, explicitReserve: true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := testInputCeiling(t, tt.reg, tt.chain, "agent", 0, tt.reserve, false)
@@ -604,50 +666,83 @@ func TestInputCeilingFallbackReason(t *testing.T) {
 
 // TestInputCeilingSafeFallbackProblem pins the entry per cause: named
 // selectors (one, and two with a comma in one) with a loaded config or none,
-// unknown recommendation windows, and a reserve that uses every window, with
-// -output-reserve passed or not. A reserve repair never says -input-ceiling,
-// and an unset reserve is never told to be lowered.
+// failed lookups, combined missing window + failed lookup, partial chains with
+// another usable window, unknown recommendation windows, and a reserve that
+// uses every window, with -output-reserve passed or not. A reserve repair
+// never says -input-ceiling, and an unset reserve is never told to be lowered.
 func TestInputCeilingSafeFallbackProblem(t *testing.T) {
 	loaded := repairFacts{configPath: "~/proj/models.json", loaded: true}
 	configless := repairFacts{configPath: "~/.config/go-llm/models.json"}
 	const (
-		head          = "the input ceiling fell back to 8192 tokens: "
-		unknownWindow = "Golem starts with the smaller ceiling. Goals are refused if no eligible model has a usable context window."
-		selectFix     = "choose a model with a known context window, or configure a role with context_window and select it"
+		head           = "the input ceiling defaulted to 8192 tokens: "
+		refusedNoWin   = "Golem starts, but the router refuses models without a known context_window; goals on this route will be refused."
+		cappedWithWin  = "Golem starts capped at 8192 tokens; models with a known context_window can route, and the router refuses any model without one."
+		refusedLookup  = "Golem starts, but no eligible model has a known context_window; goals will be refused unless a lookup succeeds with one."
+		refusedBoth    = "Golem starts, but no eligible model has a known context_window; the router refuses models without one, so goals on this route will be refused."
+		cappedRec      = "Golem starts capped at 8192 tokens; recommended models with a known context_window can route, and the router refuses any model without one."
+		refusedReserve = "Golem starts, but goals on this route are refused until the reserve or the models change."
+		selectFix      = "choose a model with a known context window, or configure a role with context_window and select it"
 	)
 	named := func(sel ...string) inputCeilingResolution {
-		return inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: strings.Join(sel, ", "), fallbackSelectors: sel}
+		return inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: strings.Join(sel, ", "), fallbackSelectors: sel}
+	}
+	namedWithWin := func(sel ...string) inputCeilingResolution {
+		r := named(sel...)
+		r.hasUsableWindow = true
+		return r
 	}
 	reserve := func(explicit bool) inputCeilingResolution {
-		return inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackReserve, explicitReserve: explicit}
+		return inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackReserve, explicitReserve: explicit}
 	}
 	for _, tt := range []struct {
-		name          string
-		r             inputCeilingResolution
-		rf            repairFacts
-		headline, fix string
+		name                       string
+		r                          inputCeilingResolution
+		rf                         repairFacts
+		headline, consequence, fix string
 	}{
-		{"one selector, loaded", named("local/a"), loaded, head + "model context metadata unavailable for local/a",
+		{"one selector, loaded", named("local/a"), loaded,
+			head + "no context_window known for local/a", refusedNoWin,
 			`set "context_window" for local/a in ~/proj/models.json`},
-		{"two selectors, loaded", named("local/a", "x,y"), loaded, head + `model context metadata unavailable for local/a, "x,y"`,
+		{"one selector, usable alternative, loaded", namedWithWin("local/a"), loaded,
+			head + "no context_window known for local/a", cappedWithWin,
+			`set "context_window" for local/a in ~/proj/models.json`},
+		{"two selectors, loaded", named("local/a", "x,y"), loaded,
+			head + `no context_window known for local/a, "x,y"`, refusedNoWin,
 			`set "context_window" for local/a, "x,y" in ~/proj/models.json`},
-		{"configless", named("local/a"), configless, head + "model context metadata unavailable for local/a", selectFix},
-		{"no facts", named("local/a"), repairFacts{}, head + "model context metadata unavailable for local/a", selectFix},
-		{"no entry to name", named(), loaded, head + "model context metadata unavailable", selectFix},
-		{"recommendation", inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackReason: fallbackRecommend}, loaded,
-			head + "the recommended models' context sizes are unknown", selectFix},
-		{"reserve passed", reserve(true), loaded, head + "the output reserve uses every model's whole context window",
+		{"failed lookup only, no usable alternative",
+			inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "down/a", failedLookups: []string{"down/a"}}, loaded,
+			head + "the context size could not be read because the model lookup failed for down/a", refusedLookup,
+			"fix the model lookup for down/a, then restart golem"},
+		{"failed lookup only, usable alternative",
+			inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "down/a", failedLookups: []string{"down/a"}, hasUsableWindow: true}, loaded,
+			head + "the context size could not be read because the model lookup failed for down/a", cappedWithWin,
+			"fix the model lookup for down/a, then restart golem"},
+		{"missing window and failed lookup, no usable alternative",
+			inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "local/a, down/b", fallbackSelectors: []string{"local/a"}, failedLookups: []string{"down/b"}}, loaded,
+			head + "no context_window known for local/a, and the context size could not be read because the model lookup failed for down/b", refusedBoth,
+			`set "context_window" for local/a in ~/proj/models.json, and fix the model lookup for down/b, then restart golem`},
+		{"configless", named("local/a"), configless,
+			head + "no context_window known for local/a", refusedNoWin, selectFix},
+		{"no facts", named("local/a"), repairFacts{},
+			head + "no context_window known for local/a", refusedNoWin, selectFix},
+		{"no entry to name", named(), loaded,
+			head + "no eligible model has a known context_window", refusedNoWin, selectFix},
+		{"recommendation, no usable window",
+			inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackRecommend}, loaded,
+			head + "no recommended model has a known context_window", refusedNoWin, selectFix},
+		{"recommendation, some usable windows",
+			inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackReason: fallbackRecommend, hasUsableWindow: true}, loaded,
+			head + "some recommended models have no known context_window", cappedRec, selectFix},
+		{"reserve passed", reserve(true), loaded,
+			head + "the output reserve uses every model's whole context window", refusedReserve,
 			"lower -output-reserve, or use models with larger context windows"},
-		{"reserve unset", reserve(false), loaded, head + "the output reserve uses every model's whole context window",
+		{"reserve unset", reserve(false), loaded,
+			head + "the output reserve uses every model's whole context window", refusedReserve,
 			"use models with larger context windows, or set a smaller -output-reserve"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := entryTextOf(tt.r.problem(tt.rf))
-			consequence := unknownWindow
-			if tt.r.fallbackReason == fallbackReserve {
-				consequence = "Golem starts, but goals on this route are refused until the reserve or the models change."
-			}
-			if want := (entryText{headline: tt.headline, consequence: consequence, fix: tt.fix}); got != want {
+			if want := (entryText{headline: tt.headline, consequence: tt.consequence, fix: tt.fix}); got != want {
 				t.Errorf("entry =\n%+v\nwant\n%+v", got, want)
 			}
 			if tt.r.fallbackReason == fallbackReserve && (strings.Contains(got.fix, "-input-ceiling") || !tt.r.explicitReserve && strings.Contains(got.fix, "lower -output-reserve")) {

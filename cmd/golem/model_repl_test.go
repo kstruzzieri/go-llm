@@ -86,30 +86,33 @@ func TestModelStatusRendersTheLiteralBlock(t *testing.T) {
 				chain:         nil,
 				useRecommend:  true,
 				useCase:       "agent",
-				ceilingSource: inputCeilingSafeFallback,
+				ceilingSource: inputCeilingDefault,
+				ceilingReason: fallbackRecommend,
 			},
 			last: "test/agent-model",
 			want: "model: none configured\n" +
 				"chain: model recommendation (use case: agent)\n" +
-				"input ceiling: 28672 tokens (safe fallback; model context metadata unavailable)\n" +
+				"input ceiling: 28672 tokens (default; no recommended model has a known context_window; router will refuse goals)\n" +
 				"think: default (model decides)\n" +
 				"last routed: test/agent-model\n",
 		},
 		{
-			// #856: the status line names the entries behind a safe default,
-			// as the startup line does.
-			name: "safe fallback names its entries",
+			// #856, #890: the status line names the entries behind a default
+			// ceiling with their exact cause, as the startup entry does.
+			name: "default ceiling names its entries",
 			sel: modelSelection{
-				requested:           "coding",
-				requestedKind:       selectorRole,
-				chain:               []string{"local/big", "cloud/down"},
-				useCase:             "agent",
-				ceilingSource:       inputCeilingSafeFallback,
-				ceilingFallbackFrom: "cloud/down",
+				requested:              "coding",
+				requestedKind:          selectorRole,
+				chain:                  []string{"local/big", "cloud/down"},
+				useCase:                "agent",
+				ceilingSource:          inputCeilingDefault,
+				ceilingFallbackFrom:    "cloud/down",
+				ceilingFailedLookups:   []string{"cloud/down"},
+				ceilingHasUsableWindow: true,
 			},
 			want: "role: coding\n" +
 				"chain: local/big -> cloud/down (strict; use case: agent)\n" +
-				"input ceiling: 28672 tokens (safe fallback; model context metadata unavailable for cloud/down)\n" +
+				"input ceiling: 28672 tokens (default; model lookup failed for cloud/down)\n" +
 				"think: default (model decides)\n" +
 				"last routed: not yet routed\n",
 		},
@@ -1831,7 +1834,7 @@ func TestModelSetCeilingSkipsAMissingFallbackAndNamesAnUnreachableOne(t *testing
 	if err := os.WriteFile(fx.configPath, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	want := "input ceiling: 8192 tokens (safe fallback; model context metadata unavailable for down/offline-model)\n"
+	want := "input ceiling: 8192 tokens (default; model lookup failed for down/offline-model)\n"
 	fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
 		if got, want := slash(t, sess, "/model set swapgone"), "input ceiling: 14336 tokens (chain minimum)\n"; !strings.Contains(got, want) {
 			t.Errorf("/model set swapgone =\n%s\nwant it to contain %q", got, want)
@@ -1865,7 +1868,7 @@ func TestModelStatusRendersNamesInert(t *testing.T) {
 			requested:           "role\x1b[2J",
 			chain:               []string{"p/a\x1b]0;x\x07", "p/b"},
 			useCase:             "agent",
-			ceilingSource:       inputCeilingSafeFallback,
+			ceilingSource:       inputCeilingDefault,
 			ceilingFallbackFrom: "p/b\nforged: line",
 		},
 		lastModel: "served\x1b[31m",

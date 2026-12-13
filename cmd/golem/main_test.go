@@ -2478,7 +2478,7 @@ func TestStartupNoticesRenderConfigTextInert(t *testing.T) {
 	// #857: the safe-fallback ceiling, the think ignore and the retrieval
 	// problems (PR 3 retired the batch) are entries; the names they carry
 	// reach them cleaned.
-	ceiling := inputCeilingResolution{ceiling: 8_192, source: inputCeilingSafeFallback, fallbackFrom: "x\ny", fallbackSelectors: []string{"x\ny"}}
+	ceiling := inputCeilingResolution{ceiling: 8_192, source: inputCeilingDefault, fallbackFrom: "x\ny", fallbackSelectors: []string{"x\ny"}}
 	think := thinkIgnored{model: "tag\nvariant/\x1b[2J"}
 	for _, e := range []attentionEntry{ceiling.problem(repairFacts{configPath: "~/m.json", loaded: true}), think.problem()} {
 		if text := renderNeedsAttention(consoleStyle{false, 200}, []attentionEntry{e}, false, ""); strings.ContainsAny(text, "\x1b\x07") || strings.Count(text, "\n") != 3 {

@@ -623,7 +623,7 @@ type startupInfo struct {
 	retrieveLine      string // "" for a partial index, which is a problem
 	retrieveOmitted   bool
 	retrieveRequested bool   // -rag-db, -no-rag, or auto suppress the generic no-index notice
-	inputCeilingLine  string // "" for a safe fallback, which is a problem
+	inputCeilingLine  string // "" for a default ceiling, which is a problem
 	sessionLine       string
 	memoryLine        string
 	agentMemoryLine   string
@@ -1706,7 +1706,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	inputCeiling := prep.ceiling
 	inputCeilingLine := inputCeiling.line()
-	if inputCeiling.source == inputCeilingSafeFallback {
+	if inputCeiling.source == inputCeilingDefault {
 		view.problems = append(view.problems, inputCeiling.problem(repairs()))
 		view.ceilingEntry = len(view.problems)
 		inputCeilingLine = ""
@@ -2429,6 +2429,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			ceilingReason:          inputCeiling.fallbackReason,
 			ceilingSelectors:       inputCeiling.fallbackSelectors,
 			ceilingFailedLookups:   inputCeiling.failedLookups,
+			ceilingHasUsableWindow: inputCeiling.hasUsableWindow,
 			ceilingExplicitReserve: inputCeiling.explicitReserve,
 			// The frozen inputs a later /model set re-prepares from: exactly
 			// the values used above, never re-resolved (#376 M2).
