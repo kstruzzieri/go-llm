@@ -665,6 +665,16 @@ Approval prompts that offer an `a` answer also accept "always this session", and
 
 `/allow-write` and `/allow-exec` work only in the Trusted profile. They mount exactly the tools the startup flags would, under the session's frozen `-sandbox` policy, with the same approval prompts, undo journal, and post-write verification; they are one-way for the session and never grant approval by themselves. With `-scratch`, promotion stays as it was at startup and `/allow-write` says so. In any other profile, including the default Inspect, they are refused before any store, key or manager is opened, for example `/allow-write is unavailable in profile inspect: restart with -profile trusted -allow-write`; a profile cannot change mid-session, so restart with the named flags. Likewise `/undo`, `/checkpoints`, `/auto-edits` and `/jobs` answer `writes disabled in profile inspect: restart with -profile trusted -allow-write` (or `exec disabled in profile inspect: restart with -profile trusted -allow-exec`) when the capability is not mounted; under Trusted they suggest `/allow-write` or `/allow-exec` instead.
 
+### Inline context mentions
+
+Interactive REPL prompts (including expanded slash recipe goals, but not `-p` one-shot prompts) support lightweight inline context mentions resolved before the turn is sent:
+
+- `@file:<path>` (or `@file:"path with spaces"`): injects a workspace-relative text file through `agent/tools.Workspace`, refusing absolute paths, `..` escapes, symlinks, binary files, and credential paths (`.env`, `.env.*` other than templates, `.git/config`, `.ssh/`, etc.) before opening.
+- `@diff` / `@staged`: injects `git diff` / `git diff --cached` confined to the workspace root (`-- .`) via Golem's hardened host-git launcher with `--no-ext-diff --no-textconv --no-color`, after repository worktree and local filter/include prechecks. Diff hunks touching credential paths are stripped and replaced with `[withheld: diff for credential path]`.
+- `@pr:<num>`: fetches pull request metadata (`gh pr view <num> --json ...`) and patch (`gh pr diff <num>`) via a bounded, argv-first `gh` invocation (no shell, workspace binaries excluded from `PATH`), failing closed on non-numeric or invalid `<num>`. Pull request content is framed as untrusted external data and records foreign exposure (`mention:pr`) on the turn and session, suspending reusable approvals under `-strict-approval`.
+
+All expanded mentions are bounded (64 KiB per item, 128 KiB total, up to 16 unique mentions per turn), screened against configured provider credentials (fail-closed refusal without echoing the secret) and `secretscan` patterns (redacted before framing), and enclosed in a fresh unguessable `promptfence` block minted after content is finalized. Arrow-up recall stores the original unexpanded prompt line.
+
 ## Calls, caching and cost
 
 This section lists every model call Golem makes, what turns each one off, and where it appears in `/context`. It then covers how provider prompt caching interacts with those calls and how to read the usage and cost lines. The figures are built from the token counts providers report. They are estimates, not a bill.

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,6 +19,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/agent/tools"
+	golemruntime "github.com/kstruzzieri/go-llm/golem"
+	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
 )
 
@@ -901,6 +907,182 @@ func collisionEntries(cs []recipeCollision) []attentionEntry {
 		out = append(out, c.problem())
 	}
 	return out
+}
+
+type recipeExecTestCaller struct {
+	toolNames [][]string
+	toolCalls int
+}
+
+func (c *recipeExecTestCaller) Chat(_ context.Context, req provider.ChatRequest, onToken func(provider.ChatResponse) error) (agent.ModelResult, error) {
+	names := make([]string, len(req.Tools))
+	for i, tool := range req.Tools {
+		names[i] = tool.Function.Name
+	}
+	c.toolNames = append(c.toolNames, names)
+	if c.toolCalls > 0 {
+		c.toolCalls--
+		step := len(c.toolNames)
+		return agent.ModelResult{Response: provider.ChatResponse{ToolCalls: []provider.ToolCall{{
+			ID: fmt.Sprintf("tc-%d", step), Type: "function",
+			Function: provider.ToolCallFunction{Name: "glob", Arguments: json.RawMessage(fmt.Sprintf(`{"pattern":"step-%d-*"}`, step))},
+		}}}}, nil
+	}
+	resp := provider.ChatResponse{Content: "done", Done: true}
+	if onToken != nil {
+		if err := onToken(resp); err != nil {
+			return agent.ModelResult{}, err
+		}
+	}
+	return agent.ModelResult{Response: resp}, nil
+}
+
+func TestRecipeExecutionHintsReadOnlyEnforcesAndRestores(t *testing.T) {
+	root := t.TempDir()
+	ws, err := tools.NewWorkspace(root)
+	if err != nil {
+		t.Fatalf("NewWorkspace: %v", err)
+	}
+	fileTools := tools.NewFileToolsForWorkspace(ws)
+	writeTools := []agent.Tool{tools.NewWriteFile(ws, nil), tools.NewEditFile(ws, nil)}
+	allTools := append(slices.Clone(fileTools), writeTools...)
+
+	caller := &recipeExecTestCaller{}
+	orch := agent.New(caller, agent.ContextManager{})
+	rt, err := golemruntime.New(t.Context(), golemruntime.Options{
+		Root:         root,
+		Profile:      golemruntime.ProfileTrusted,
+		Tools:        writeTools,
+		Orchestrator: orch,
+	})
+	if err != nil {
+		t.Fatalf("golem.New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	roRecipe := recipe.Recipe{
+		Version:     1,
+		Name:        "architect",
+		Description: "Read-only architecture review.",
+		Goal:        "Analyze architecture.",
+		ReadOnly:    true,
+	}
+	sess := &replSession{
+		profile:       golemruntime.ProfileTrusted,
+		root:          root,
+		runtime:       rt,
+		orch:          orch,
+		tools:         allTools,
+		readToolCount: len(fileTools),
+		allowWrite:    true,
+		maxSteps:      16,
+		recipes:       map[string]recipe.Recipe{"architect": roRecipe},
+	}
+
+	src := newScannerSource(strings.NewReader("/architect\nnow edit\n"), io.Discard)
+	var out strings.Builder
+	if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
+		t.Fatalf("runREPL: %v", err)
+	}
+	if len(caller.toolNames) != 2 {
+		t.Fatalf("requests = %d, want 2; out:\n%s", len(caller.toolNames), out.String())
+	}
+	if slices.Contains(caller.toolNames[0], "write_file") || slices.Contains(caller.toolNames[0], "edit_file") {
+		t.Errorf("read_only recipe turn exposed write tools: %v", caller.toolNames[0])
+	}
+	if !slices.Contains(caller.toolNames[0], "read_file") {
+		t.Errorf("read_only recipe turn missing read_file: %v", caller.toolNames[0])
+	}
+	if !slices.Contains(caller.toolNames[1], "write_file") || !slices.Contains(caller.toolNames[1], "edit_file") {
+		t.Errorf("subsequent normal turn did not retain write tools: %v", caller.toolNames[1])
+	}
+	if sess.recipeExec != nil {
+		t.Errorf("sess.recipeExec was not cleared after turn: %+v", sess.recipeExec)
+	}
+}
+
+func TestRecipeExecutionHintsMaxStepsAndExplicitCeiling(t *testing.T) {
+	tests := []struct {
+		name             string
+		runtimeMaxSteps  int
+		sessMaxSteps     int
+		maxStepsExplicit bool
+		recipeMaxSteps   int
+		toolCalls        int
+		input            string
+		wantRequests     int
+	}{
+		{
+			name:             "recipe max_steps applies without CLI -max-steps",
+			runtimeMaxSteps:  0,
+			sessMaxSteps:     16,
+			maxStepsExplicit: false,
+			recipeMaxSteps:   2,
+			toolCalls:        5,
+			input:            "/deep-review\nq\n",
+			wantRequests:     2,
+		},
+		{
+			name:             "recipe max_steps above default 16 runs without CLI -max-steps",
+			runtimeMaxSteps:  0,
+			sessMaxSteps:     16,
+			maxStepsExplicit: false,
+			recipeMaxSteps:   20,
+			toolCalls:        18,
+			input:            "/deep-review\n",
+			wantRequests:     19,
+		},
+		{
+			name:             "explicit CLI -max-steps caps higher recipe max_steps",
+			runtimeMaxSteps:  2,
+			sessMaxSteps:     2,
+			maxStepsExplicit: true,
+			recipeMaxSteps:   20,
+			toolCalls:        5,
+			input:            "/deep-review\nq\n",
+			wantRequests:     2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			caller := &recipeExecTestCaller{toolCalls: tt.toolCalls}
+			orch := agent.New(caller, agent.ContextManager{})
+			rt, err := golemruntime.New(t.Context(), golemruntime.Options{
+				Root:         root,
+				MaxSteps:     tt.runtimeMaxSteps,
+				Orchestrator: orch,
+			})
+			if err != nil {
+				t.Fatalf("golem.New: %v", err)
+			}
+			t.Cleanup(func() { _ = rt.Close() })
+
+			r := recipe.Recipe{
+				Version:     1,
+				Name:        "deep-review",
+				Description: "Bounded multi-step review.",
+				Goal:        "Review code.",
+				MaxSteps:    tt.recipeMaxSteps,
+			}
+			sess := &replSession{
+				root:             root,
+				runtime:          rt,
+				orch:             orch,
+				maxSteps:         tt.sessMaxSteps,
+				maxStepsExplicit: tt.maxStepsExplicit,
+				recipes:          map[string]recipe.Recipe{"deep-review": r},
+			}
+			src := newScannerSource(strings.NewReader(tt.input), io.Discard)
+			var out strings.Builder
+			if err := runREPL(t.Context(), src, &out, nil, sess); err != nil {
+				t.Fatalf("runREPL: %v", err)
+			}
+			if len(caller.toolNames) != tt.wantRequests {
+				t.Fatalf("model steps = %d, want %d; out:\n%s", len(caller.toolNames), tt.wantRequests, out.String())
+			}
+		})
+	}
 }
 
 func issueEntries(is []recipeIssue) []attentionEntry {

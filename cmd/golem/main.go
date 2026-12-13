@@ -2386,6 +2386,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		sandbox:          sandbox,
 		screenBudget:     f.screenBudget,
 		maxSteps:         f.maxSteps,
+		maxStepsExplicit: f.maxSteps > 0,
+		secretMatcher:    bundle.SecretMatcher,
 		startupBudget:    budget,
 		color:            colorEnabled(renderOut, f.noColor),
 		noColor:          f.noColor,
