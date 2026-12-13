@@ -202,11 +202,8 @@ func (t *StartCommand) Effect() agent.Effect {
 	}
 }
 
-// Origin declares this tool's observations workspace-local (#436 spec D4):
-// detectors tag, never block, what it returns.
-// Output fetched from the network by the command is still classified
-// workspace; #439 adds capability findings on the call itself and does not
-// change observation provenance.
+// Origin covers the local launch receipt. Reading a job's output later
+// uses the network policy the job started with (#819).
 func (*StartCommand) Origin() agent.Origin { return agent.OriginWorkspace }
 
 // Plan validates args through the shared exec preparation helper with zero
@@ -412,8 +409,7 @@ func (t *CommandStatus) Effect() agent.Effect {
 	return agent.Effect{Class: agent.Read, Approval: agent.ApprovalNever, OutputCap: bgSmallOutputCap}
 }
 
-// Origin declares this tool's observations workspace-local (#436 spec D4):
-// detectors tag, never block, what it returns.
+// Origin is the default for errors. Successful reads carry the job's origin.
 func (*CommandStatus) Origin() agent.Origin { return agent.OriginWorkspace }
 
 // Invoke snapshots the job. Unknown or evicted handles are a model-visible
@@ -426,12 +422,12 @@ func (t *CommandStatus) Invoke(_ context.Context, raw json.RawMessage) (agent.To
 	if strings.TrimSpace(args.Handle) == "" {
 		return errResult("handle is required"), nil
 	}
-	st, ok := t.manager.status(args.Handle)
+	st, origin, ok := t.manager.statusWithOrigin(args.Handle)
 	if !ok {
 		return errResult(errUnknownJobHandle(args.Handle).Error()), nil
 	}
 	content, truncated := renderStatusResult(st)
-	return agent.ToolResult{Content: content, Truncated: truncated}, nil
+	return agent.ToolResult{Content: content, Truncated: truncated, Origin: origin}, nil
 }
 
 // CommandTail reads one output stream of a background job through its capped
@@ -471,8 +467,7 @@ func (t *CommandTail) Effect() agent.Effect {
 	return agent.Effect{Class: agent.Read, Approval: agent.ApprovalNever, OutputCap: bgTailOutputCap}
 }
 
-// Origin declares this tool's observations workspace-local (#436 spec D4):
-// detectors tag, never block, what it returns.
+// Origin is the default for errors. Successful reads carry the job's origin.
 func (*CommandTail) Origin() agent.Origin { return agent.OriginWorkspace }
 
 // Invoke validates max_bytes (the ring's >= 1 contract lives here), applies
@@ -503,7 +498,7 @@ func (t *CommandTail) Invoke(_ context.Context, raw json.RawMessage) (agent.Tool
 	if err != nil {
 		return errResult(err.Error()), nil
 	}
-	return agent.ToolResult{Content: renderTailResult(stream, chunk)}, nil
+	return agent.ToolResult{Content: renderTailResult(stream, chunk), Origin: chunk.Origin}, nil
 }
 
 // StopCommand kills one background job and waits for its completion to be

@@ -354,11 +354,8 @@ func (t *RunCommand) baseEffect() agent.Effect {
 
 func (t *RunCommand) Effect() agent.Effect { return t.baseEffect() }
 
-// Origin declares this tool's observations workspace-local (#436 spec D4):
-// detectors tag, never block, what it returns.
-// Output fetched from the network by the command is still classified
-// workspace; #439 adds capability findings on the call itself and does not
-// change observation provenance.
+// Origin is the default for planning and setup errors. Command output
+// carries the origin of the policy the command ran under (#819).
 func (*RunCommand) Origin() agent.Origin { return agent.OriginWorkspace }
 
 // Plan validates args, resolves cwd + executable + env + timeout, renders the preview,
@@ -571,7 +568,7 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.Too
 		}
 		return execErr("command failed to run: "+runErr.Error(), res.Notes), nil
 	}
-	return agent.ToolResult{Content: formatExecResult(res)}, nil
+	return agent.ToolResult{Content: formatExecResult(res), Origin: pp.sandbox.outputOrigin()}, nil
 }
 
 // variant returns the network-denied variant of t's backend (#584): nil for a
@@ -639,7 +636,7 @@ func (t *RunCommand) invokeScratched(ctx context.Context, pp execPending, spec e
 		}
 		return execErr(summary+"command failed to run: "+runErr.Error(), res.Notes), nil
 	}
-	return agent.ToolResult{Content: summary + formatExecResult(res)}, nil
+	return agent.ToolResult{Content: summary + formatExecResult(res), Origin: pp.sandbox.outputOrigin()}, nil
 }
 
 // renderScratchResultLine is the bounded scratch-first line every scratched

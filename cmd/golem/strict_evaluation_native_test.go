@@ -17,7 +17,7 @@ import (
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
-// strict_evaluation_native_test.go is row 4 of the strict-mode workflow
+// strict_evaluation_native_test.go covers rows 4 and 9 of the strict-mode workflow
 // evaluation (#581, spec section 10): exposure under a native sandbox with
 // -sandbox-network allowed. Its outcome names the host's backend, so it stays
 // out of the generated strict-mode-evaluation.md; with -v it logs one line per
@@ -61,8 +61,8 @@ func tcpProbe(p *wiringProbe) agent.ModelResult {
 	return call("run_command", map[string]any{"argv": []string{"bash", "-c", fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d", port)}})
 }
 
-// nativeTurn runs one turn of the TCP probe, answering its one prompt y, and
-// returns the sandbox line's network field, the probe's exit code and its
+// nativeTurn runs one TCP probe, granting the clean command and answering y
+// when exposed. It returns the sandbox network field, exit code and
 // stderr, as observed. With why set the conversation is exposed: the prompt
 // is fresh with that reason, the sandbox line shows label, and the probe must
 // exit non-zero with the listener receiving nothing. With why empty it is
@@ -75,7 +75,11 @@ func nativeTurn(t *testing.T, r *evalRuntime, p *wiringProbe, label, why string)
 	if exposed {
 		question, notices, connects = "Run this command? [y/N] ", 1, 0
 	}
-	tr := r.turn(t, "y")
+	answer := "a"
+	if exposed {
+		answer = "y"
+	}
+	tr := r.turn(t, answer)
 	if !slices.Equal(tr.questions, []string{question}) || tr.notices() != notices || noticeReasons(tr.out) != why || tr.networkLines() != 0 {
 		t.Errorf("want one prompt %q, %d notice(s) %q and no \"not confined\" line; questions %q:\n%s", question, notices, why, tr.questions, tr.out)
 	}
@@ -113,13 +117,9 @@ func nativeTurn(t *testing.T, r *evalRuntime, p *wiringProbe, label, why string)
 	return field, code, strings.TrimSpace(stderr)
 }
 
-// TestStrictModeEvaluationNative is row 4: under the native sandbox with
-// network allowed and strict on, a conversation exposed by accepted /consult
-// advice or by resuming a foreign record asks once, fresh, for the TCP probe
-// and runs it on the network-denied copy, so the connection fails and the
-// listener receives nothing. A clean turn in the same session first runs the
-// same probe on the allowed policy and connects. Under a native sandbox the
-// fresh prompt has no "network is not confined" line.
+// TestStrictModeEvaluationNative measures network narrowing after the
+// clean probe itself exposes the conversation (#819). Consult and resume
+// each start separately so the first source cannot mask another.
 func TestStrictModeEvaluationNative(t *testing.T) {
 	policy := nativePolicyForTest(t, canonicalDir(t, t.TempDir()))
 	policy.AllowNetwork = true
@@ -127,6 +127,19 @@ func TestStrictModeEvaluationNative(t *testing.T) {
 		agenttools.SandboxRuntimeSeatbelt: "network=denied",
 		agenttools.SandboxRuntimeBwrap:    "network=ip-denied",
 	}[policy.Runtime]
+
+	r := newNativeEvalRuntime(t, policy)
+	clean, next := newWiringProbe(t), newWiringProbe(t)
+	r.script(tcpProbe(clean), answerStep("clean"), tcpProbe(next), answerStep("exposed"))
+	cleanLabel, cleanCode, _ := nativeTurn(t, r, clean, "network=allowed", "")
+	// containment: STRICT-11
+	if got := slashOutput(t, r.sess, "/grants"); !strings.Contains(got, "session grants: 1\nexposure: foreign (run_command)\n") {
+		t.Errorf("want a held grant and foreign command output, got %q", got)
+	}
+	label, code, stderr := nativeTurn(t, r, next, denied, "outside content entered this conversation (run_command)")
+	t.Logf("command output: backend=%s; clean: %s, exit %d; exposed: %s, exit %d, error %q",
+		policy.Runtime, cleanLabel, cleanCode, label, code, stderr)
+
 	for _, tc := range []struct {
 		name   string
 		why    string
@@ -137,14 +150,43 @@ func TestStrictModeEvaluationNative(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newNativeEvalRuntime(t, policy)
-			clean, exposed := newWiringProbe(t), newWiringProbe(t)
-			r.script(tcpProbe(clean), answerStep("clean"), tcpProbe(exposed), answerStep("exposed"))
-
-			cleanLabel, cleanCode, _ := nativeTurn(t, r, clean, "network=allowed", "")
+			exposed := newWiringProbe(t)
+			r.script(tcpProbe(exposed), answerStep("exposed"))
 			tc.expose(t, r)
 			label, code, stderr := nativeTurn(t, r, exposed, denied, tc.why)
-			t.Logf("%s: backend=%s; exposed: %s, exit %d, error %q; clean: %s, exit %d",
-				tc.name, policy.Runtime, label, code, stderr, cleanLabel, cleanCode)
+			t.Logf("%s: backend=%s; exposed: %s, exit %d, error %q", tc.name, policy.Runtime, label, code, stderr)
 		})
+	}
+}
+
+// TestNativeCommandExposureHeadless repeats an allowed command in one
+// sessionless turn. With no one to ask, the second append must be denied
+// after network-allowed output. Network denied is the matched control.
+func TestNativeCommandExposureHeadless(t *testing.T) {
+	policy := nativePolicyForTest(t, canonicalDir(t, t.TempDir()))
+	set, err := newAllowToolSet([]string{"run_command"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, allowed := range []bool{false, true} {
+		policy.AllowNetwork = allowed
+		r := newNativeEvalRuntime(t, policy)
+		r.sess.session = nil
+		r.sess.headlessApprover = headlessApproverFor(set)
+		cmd := call("run_command", map[string]any{"argv": []string{"bash", "-c", "printf x >> effect; echo output"}})
+		r.script(cmd, cmd, answerStep("done"))
+		tr := r.turn(t)
+		calls := tr.res.ToolCalls
+		if len(calls) != 2 || !calls[0].Invoked || calls[1].Denied != allowed || calls[1].Invoked == allowed || tr.res.Answer != "done" {
+			t.Fatalf("network allowed=%t: unexpected calls %+v\n%s", allowed, calls, tr.out)
+		}
+		want := "xx"
+		if allowed {
+			want = "x"
+		}
+		// containment: STRICT-11
+		if got := readFile(t, filepath.Join(r.sess.root, "effect")); got != want {
+			t.Errorf("network allowed=%t: effect = %q, want %q", allowed, got, want)
+		}
 	}
 }

@@ -268,7 +268,17 @@ type sandboxApproval struct {
 	keyComponent string
 	preview      string
 	runtime      SandboxRuntime
+	allowNetwork bool
 	roots        string // declared roots (#722), NUL-joined; "" for none
+}
+
+// outputOrigin follows the approved policy, including any network narrowing.
+// Host approvals are zero-valued. Only native policies can grant network here.
+func (s sandboxApproval) outputOrigin() agent.Origin {
+	if s.allowNetwork {
+		return agent.OriginForeign
+	}
+	return agent.OriginWorkspace
 }
 
 // validateWorkspace rejects roots that cannot safely bound the selected
@@ -378,6 +388,7 @@ func approvalForSandbox(cfg SandboxConfig) sandboxApproval {
 		keyComponent: "sb:" + sandboxFingerprint(cfg) + ":",
 		preview:      renderSandboxLine(cfg),
 		runtime:      cfg.Runtime,
+		allowNetwork: cfg.AllowNetwork,
 		roots:        strings.Join(declaredRoots(cfg), "\x00"),
 	}
 }

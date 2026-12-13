@@ -53,9 +53,12 @@ const (
 // which would leave Shutdown waiting forever.
 func oneJobStarter(pid int) *fakeStarter {
 	var started atomic.Bool
-	return &fakeStarter{fn: func(execSpec, io.Writer, io.Writer) (backgroundProcess, error) {
+	return &fakeStarter{fn: func(_ execSpec, stdout, _ io.Writer) (backgroundProcess, error) {
 		if started.Swap(true) {
 			return nil, errors.New("stub starter already started its one job")
+		}
+		if _, err := io.WriteString(stdout, "job output\n"); err != nil {
+			return nil, err
 		}
 		return newFakeProc(pid), nil
 	}}
@@ -332,8 +335,8 @@ func TestRunCommandPlanSelectsDeniedWhenSuspended(t *testing.T) {
 			if !strings.HasPrefix(plan.ApprovalKey, execApprovalKeyPrefix+want.keyComponent) {
 				t.Fatalf("key = %q, want the denied digest %q", plan.ApprovalKey, want.keyComponent)
 			}
-			if res := f.invoke(t); res.IsError {
-				t.Fatalf("Invoke: %s", res.Content)
+			if res := f.invoke(t); res.IsError || res.Origin != agent.OriginWorkspace {
+				t.Fatalf("narrowed Invoke = %+v, want workspace output", res)
 			}
 			if n := f.original.calls.Load(); n != 0 {
 				t.Fatalf("original runner ran %d times", n)
@@ -389,7 +392,7 @@ func TestRunCommandScratchUsesNarrowedBackend(t *testing.T) {
 		t.Fatalf("scratched preview does not show the denied policy:\n%s", plan.Preview)
 	}
 	res := f.invoke(t)
-	if res.IsError || !strings.HasPrefix(res.Content, "scratch: id=") {
+	if res.IsError || res.Origin != agent.OriginWorkspace || !strings.HasPrefix(res.Content, "scratch: id=") {
 		t.Fatalf("scratched Invoke = %+v", res)
 	}
 	if n := f.original.calls.Load(); n != 0 {
@@ -586,6 +589,64 @@ func TestHostPreviewUnchangedWhenSuspended(t *testing.T) {
 				t.Fatalf("host preview has a sandbox line:\n%s", clean.Preview)
 			}
 		})
+	}
+}
+
+type commandOriginCase struct {
+	name string
+	cfg  SandboxConfig
+	want agent.Origin
+}
+
+func commandOriginCases() []commandOriginCase {
+	return []commandOriginCase{
+		{"host", SandboxConfig{}, agent.OriginWorkspace},
+		{"seatbelt denied", SandboxConfig{Runtime: SandboxRuntimeSeatbelt}, agent.OriginWorkspace},
+		{"bwrap denied", SandboxConfig{Runtime: SandboxRuntimeBwrap}, agent.OriginWorkspace},
+		{"seatbelt allowed", seatbeltNet, agent.OriginForeign},
+		{"bwrap allowed", SandboxConfig{Runtime: SandboxRuntimeBwrap, AllowNetwork: true}, agent.OriginForeign},
+	}
+}
+
+// TestSandboxCommandExposure follows two commands in one run. The first
+// result must carry foreign provenance even when strict approval is off.
+func TestSandboxCommandExposure(t *testing.T) {
+	for _, tc := range commandOriginCases() {
+		for _, scratch := range []bool{false, true} {
+			for _, strict := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/scratch=%t/strict=%t", tc.name, scratch, strict), func(t *testing.T) {
+					f := newNarrowFixture(t, tc.cfg, scratch)
+					ap := &freshYes{}
+					script := callScript("run_command", narrowRaw)
+					script = []agent.ModelResult{script[0], script[0], script[1]}
+					res, err := agent.New(&proposalRunCaller{responses: script}, agent.ContextManager{}).Run(
+						t.Context(), agent.Request{Goal: "run twice", Tools: []agent.Tool{f.rc}, Approver: ap, StrictApproval: strict}, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(res.ToolCalls) != 2 || len(ap.previews) != 2 {
+						t.Fatalf("calls = %+v, previews = %q", res.ToolCalls, ap.previews)
+					}
+					want := agent.Exposure{Recorded: true}
+					if tc.want == agent.OriginForeign {
+						want.Foreign, want.First = true, "tool:run_command"
+					}
+					// containment: STRICT-10
+					if res.Exposure != want {
+						t.Errorf("exposure = %+v, want %+v", res.Exposure, want)
+					}
+					fresh := 0
+					if strict && tc.want == agent.OriginForeign {
+						fresh = 1
+					}
+					denied, original := int(f.builds.deniedCalls()), int(f.original.calls.Load())
+					if ap.fresh != fresh || denied != fresh || original != 2-fresh {
+						t.Errorf("fresh prompts = %d, denied runs = %d, original runs = %d, want %d, %d, %d",
+							ap.fresh, denied, original, fresh, fresh, 2-fresh)
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -793,6 +854,55 @@ func TestStartCommandVariantStateMismatchInterleaved(t *testing.T) {
 				}
 				if jobs := f.sc.manager.List(); len(jobs) != 0 || activeCount(f.sc.manager) != 0 {
 					t.Fatalf("manager holds %d jobs, %d active", len(jobs), activeCount(f.sc.manager))
+				}
+			})
+		}
+	}
+}
+
+// Read both jobs after the suspension state changes. Neither the manager's
+// default policy nor the reader's current policy describes both jobs.
+func TestSandboxJobOutputOrigin(t *testing.T) {
+	for _, tc := range commandOriginCases() {
+		for _, scratch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/scratch=%t", tc.name, scratch), func(t *testing.T) {
+				f := newNarrowFixture(t, tc.cfg, scratch)
+				m := f.sc.manager
+				start := func() {
+					t.Helper()
+					mustPlan(t, f.sc, json.RawMessage(narrowRaw))
+					if res := mustInvoke(t, f.sc, json.RawMessage(narrowRaw)); res.IsError || res.Origin == agent.OriginForeign {
+						t.Fatalf("start should return only a local handle: %+v", res)
+					}
+				}
+				start()
+				wants := []agent.Origin{tc.want}
+				if tc.want == agent.OriginForeign {
+					f.inject()
+					f.suspended = true
+					start()
+					wants = append(wants, agent.OriginWorkspace)
+				}
+				jobs := m.List()
+				if len(jobs) != len(wants) {
+					t.Fatalf("got %d jobs, want %d", len(jobs), len(wants))
+				}
+				for i, job := range jobs {
+					want := wants[i]
+					if _, err := m.Stop(t.Context(), job.Handle); err != nil {
+						t.Fatal(err)
+					}
+					raw := json.RawMessage(fmt.Sprintf(`{"handle":%q}`, job.Handle))
+					for _, read := range []agent.Tool{NewCommandStatus(m), NewCommandTail(m)} {
+						res := mustInvoke(t, read, raw)
+						if read.Spec().Name == "command_tail" && !strings.Contains(res.Content, "job output") {
+							t.Errorf("missing job output: %q", res.Content)
+						}
+						// containment: STRICT-10
+						if res.IsError || res.Origin != want {
+							t.Errorf("%s job %d: origin = %s, want %s, result %q", read.Spec().Name, i, res.Origin, want, res.Content)
+						}
+					}
 				}
 			})
 		}

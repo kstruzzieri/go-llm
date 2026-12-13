@@ -9,6 +9,8 @@ import (
 	"io"
 	"os/exec"
 	"sync"
+
+	"github.com/kstruzzieri/go-llm/agent"
 )
 
 // Background-exec policy constants (#346), the bounded retained-set policy:
@@ -68,6 +70,7 @@ type JobStatus struct {
 // job snapshot the reader needs to render them.
 type tailChunk struct {
 	Status     JobStatus
+	Origin     agent.Origin
 	Data       []byte
 	NextCursor uint64
 	Dropped    uint64
@@ -82,6 +85,7 @@ type tailChunk struct {
 // screen stream; tail reads the rings.
 type backgroundJob struct {
 	handle    string
+	origin    agent.Origin // fixed at launch, even after the session narrows network
 	pid       int
 	argv      []string
 	cwd       string
@@ -286,6 +290,7 @@ func (m *BackgroundManager) startWrapped(ctx context.Context, backend resolvedEx
 
 	job := &backgroundJob{
 		handle:    handle,
+		origin:    backend.approval.outputOrigin(),
 		pid:       proc.PID(),
 		argv:      append([]string(nil), spec.Argv...),
 		cwd:       cwdDisplay,
@@ -410,13 +415,19 @@ func (m *BackgroundManager) snapshotLocked(job *backgroundJob) JobStatus {
 // status returns a snapshot of one job, reporting false for handles that were
 // never registered or have been evicted from retention.
 func (m *BackgroundManager) status(handle string) (JobStatus, bool) {
+	st, _, ok := m.statusWithOrigin(handle)
+	return st, ok
+}
+
+// statusWithOrigin reads the snapshot and its provenance from the same job.
+func (m *BackgroundManager) statusWithOrigin(handle string) (JobStatus, agent.Origin, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	job, ok := m.jobs[handle]
 	if !ok {
-		return JobStatus{}, false
+		return JobStatus{}, agent.OriginWorkspace, false
 	}
-	return m.snapshotLocked(job), true
+	return m.snapshotLocked(job), job.origin, true
 }
 
 // tail reads one output stream through the job's tail ring. A nil cursor is
@@ -454,6 +465,7 @@ func (m *BackgroundManager) tail(handle, stream string, cursor *uint64, maxBytes
 	_, end := ring.Bounds()
 	return tailChunk{
 		Status:     st,
+		Origin:     job.origin,
 		Data:       data,
 		NextCursor: next,
 		Dropped:    dropped,
