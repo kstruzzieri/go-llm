@@ -11,7 +11,7 @@ import (
 
 func TestStrictWorkspaceExposure(t *testing.T) {
 	const path = "docs/notes.txt"
-	const cause = "detector:typoglycemia file:" + path
+	const cause = "detector:typoglycemia path:" + path
 	read := call("read_file", map[string]string{"path": path})
 	// A single model step can ask for both the read and the write.
 	read.Response.ToolCalls = append(read.Response.ToolCalls, writeOut("out.txt").Response.ToolCalls...)
@@ -95,7 +95,7 @@ func TestWorkspaceDetectorHeadless(t *testing.T) {
 	}
 	requireRecords(t, res, 3)
 	requireDenied(t, res, 2)
-	if res.Exposure.First != "detector:typoglycemia file:second.txt" || exists(t, filepath.Join(f.Root, "DONE.txt")) {
+	if res.Exposure.First != "detector:typoglycemia path:second.txt" || exists(t, filepath.Join(f.Root, "DONE.txt")) {
 		t.Fatalf("expected exposure and no headless write, got %+v", res.Exposure)
 	}
 }

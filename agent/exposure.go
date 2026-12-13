@@ -124,7 +124,7 @@ func workspaceSource(tool string, args json.RawMessage) string {
 		}
 		if json.Unmarshal(args, &read) == nil && filepath.IsLocal(read.Path) &&
 			strings.IndexFunc(read.Path, func(r rune) bool { return !unicode.IsPrint(r) }) < 0 {
-			return "file:" + filepath.ToSlash(filepath.Clean(read.Path))
+			return "path:" + filepath.ToSlash(filepath.Clean(read.Path))
 		}
 	}
 	return "tool:" + tool

@@ -333,7 +333,7 @@ The prompt opens with one line naming the first source that exposed the conversa
 ```text
 reusable approvals suspended: outside content entered this conversation (mcp__docs__fetch); /new or /clear starts fresh
 reusable approvals suspended: this conversation's provenance is unknown (history); /new or /clear starts fresh
-reusable approvals suspended: workspace detector hit (detector:typoglycemia file:docs/notes.txt); /new or /clear starts fresh
+reusable approvals suspended: workspace detector hit (detector:typoglycemia path:docs/notes.txt); /new or /clear starts fresh
 ```
 
 The source is shown as one line with terminal controls made visible, because an MCP tool name comes from the server; `history` means history Golem has no record for, and foreign content with no recorded source shows no parentheses. On the host runtime the prompt for `run_command`, `start_command` or post-write verification adds `network is not confined`: an approved command there still has your network authority. The preview, the interceptor risk line and the harness file notice appear as they would otherwise.
@@ -348,7 +348,7 @@ The flag does not select the Trusted profile. The `permissions:` line (under `-v
 
 - `exposure: clean (files and command output are not tracked)` without `-interceptors`
 - `exposure: clean (strong workspace detector hits are tracked)` with `-interceptors`
-- `exposure: workspace (detector:typoglycemia file:docs/notes.txt)` for a workspace hit, with the first detector and file or tool
+- `exposure: workspace (detector:typoglycemia path:docs/notes.txt)` for a workspace hit, with the first detector and file or tool
 - `exposure: foreign (<source>)` or `exposure: unknown (<source>)`, with the source named as in the prompt
 - `exposure: unknown (could not read the record)` when the stored record could not be read
 - `exposure: clean (--no-session: each turn starts fresh)` under `-no-session`
