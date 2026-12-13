@@ -934,11 +934,15 @@ serving model; `last routed:` is the model that actually served a turn and
 reads `not yet routed` until one has. `input ceiling:` comes from the
 smallest context window in the chain. An entry its provider answers for but
 does not list is left out: routing cannot pick it while that stays true. An
-entry whose window is unknown, or whose provider cannot be reached, counts as
-8192 tokens. When that 8192 is the smallest, the line reads `safe fallback`
-and names those entries, as in `input ceiling: 8192 tokens (safe fallback;
-model context metadata unavailable for remote/big-model)` when the `remote`
-server is down; a known window at or below 8192 reads `chain minimum`.
+entry whose window is unknown, or whose provider cannot be reached, caps the
+derived ceiling at the 8192-token default. When that 8192 is the smallest, the
+line reads `default` with the cause and names those entries — for example
+`input ceiling: 8192 tokens (default; model lookup failed for remote/big-model)`
+when the `remote` server is down, or `input ceiling: 8192 tokens (default; no
+context_window for local/agent-model; router will refuse goals)` when no
+eligible model has a known `context_window` — while a known window at or below
+8192 reads `chain minimum`. The router refuses models without a known
+`context_window` rather than admitting them at 8192 tokens.
 Startup and `/status` name the repair for each affected model. Fix a failed
 lookup and restart Golem. Set `context_window` in the config for a model
 that resolved without a usable window. In recommendation mode or without an
