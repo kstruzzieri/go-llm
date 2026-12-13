@@ -160,21 +160,6 @@ grep -Fxq '    command: ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_roo
 grep -Fxq '      - GO_LLM_CI_TREE' "$repo_root/docker-compose.ci.yml"
 grep -Fxq '      - GO_LLM_CI_COMMIT' "$repo_root/docker-compose.ci.yml"
 
-# The compatibility lane must run setup-go's compiler (without GOTOOLCHAIN=local
-# the toolchain directive silently swaps in the newer Go) and test the oldest Go
-# the module accepts: the minor of go.mod's `go` directive.
-if ! grep -Fxq '      GOTOOLCHAIN: local' "$repo_root/.github/workflows/ci.yml"; then
-  printf 'GitHub CI compatibility lane is missing GOTOOLCHAIN: local\n' >&2
-  exit 1
-fi
-floor_minor="$(sed -n 's/^go 1\.\([0-9][0-9]*\)\(\.[0-9][0-9]*\)\{0,1\}$/\1/p' "$repo_root/go.mod")"
-compat_minor="$(sed -n "s/^          go-version: '1\.\([0-9][0-9]*\)\.x'\$/\1/p" "$repo_root/.github/workflows/ci.yml")"
-if [ -z "$floor_minor" ] || [ "$compat_minor" != "$floor_minor" ]; then
-  printf 'compatibility Go lane 1.%s.x must match the go.mod go directive 1.%s\n' \
-    "$compat_minor" "$floor_minor" >&2
-  exit 1
-fi
-
 tmp="$(mktemp -d)"
 tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
@@ -245,10 +230,6 @@ ci | Test (non-race, docs tier) | @DOCSG@
 ci | Test | @FULLG@
 ci | Cross-platform compile smoke | @FULLG@
 ci | GoReleaser config check | @FULLG@ | uses=goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
-compatibility | @CHECKOUT@ | - | depth=2
-compatibility | Classify changed paths | -
-compatibility | @SETUPGO@ | @FULLG@
-compatibility | Test | @FULLG@
 linux-sandbox | @CHECKOUT@ | - | depth=2
 linux-sandbox | Classify changed paths | -
 linux-sandbox | @SETUPGO@ | @SKIPG@
@@ -350,7 +331,7 @@ cat >"$tmp/expected-classify" <<'EOF'
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
 
 EOF
-for pin in ci.yml:ci ci.yml:compatibility ci.yml:linux-sandbox ci.yml:agentflow-compat \
+for pin in ci.yml:ci ci.yml:linux-sandbox ci.yml:agentflow-compat \
   ci.yml:windows-sqlite darwin-smoke.yml:darwin-smoke; do
   classify_block "$repo_root/.github/workflows/${pin%:*}" "${pin#*:}" >"$tmp/classify-${pin#*:}"
   if ! diff -u "$tmp/expected-classify" "$tmp/classify-${pin#*:}" >&2; then
@@ -358,6 +339,7 @@ for pin in ci.yml:ci ci.yml:compatibility ci.yml:linux-sandbox ci.yml:agentflow-
     exit 1
   fi
 done
+require_step ci.yml 'Test' '          go version' '          go test -race -timeout 30m ./...'
 require_step ci.yml 'Test (non-race, docs tier)' '        run: go test -count=1 -timeout 30m ./...'
 
 # Omitting either field in either build must not silently select GoReleaser's

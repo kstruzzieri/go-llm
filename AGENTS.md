@@ -127,9 +127,11 @@ AI tools must not read, print, or transmit real credentials, a user's `models.js
 
 **AI policy:** no organization AI policy applies to this project.
 
-## Changelog
+## Pull requests
 
-Outside the stamp PR or a pre-tag fix to the newest version's body, never edit `CHANGELOG.md`; concurrent PRs conflict under `## [Unreleased]`. Add `changelog.d/<issue>-<slug>.md` holding the full `### <Category> — <title> (#<issue>)` section (see `changelog.d/README.md`). CI rejects other direct edits; `scripts/changelog-fold` folds fragments at release.
+Always use the [PR template](.github/pull_request_template.md) for new and edited PRs, including via CLI/API.
+
+Edit `CHANGELOG.md` only for the stamp PR or pre-tag fixes to the newest version's body. Put full `### <Category> — <title> (#<issue>)` sections in `changelog.d/<issue>-<slug>.md` per `changelog.d/README.md`.
 
 ## Testing
 
