@@ -40,7 +40,7 @@ const (
 	mcpQuestion     = "Run this MCP tool? [y/N] "
 	grantedApproval = "auto-approved (session grant)"
 	cleanExposure   = "exposure: clean (files and command output are not tracked)"
-	strictToken     = " strict-approval=on (exposed by MCP results, accepted /consult advice or unrecorded history)"
+	strictToken     = " strict-approval=on (exposed by MCP results, accepted /consult advice, unrecorded history or strong workspace hits with -interceptors)"
 	noteQuestion    = "Save this agent memory note? [y/N] "
 	promoteQuestion = "Promote this agent memory record? [y/N] "
 )

@@ -1487,13 +1487,13 @@ func strictExposure(ctx context.Context, sess *replSession) (line string, suspen
 	case err != nil:
 		return "exposure: unknown (could not read the record)", true
 	case !exp.Exposed():
+		if sess.interceptorsOn {
+			return "exposure: clean (strong workspace detector hits are tracked)", false
+		}
 		return "exposure: clean (files and command output are not tracked)", false
 	}
-	foreign, label := exposureSource(exp)
-	line = "exposure: unknown"
-	if foreign {
-		line = "exposure: foreign"
-	}
+	kind, label := exposureSource(exp)
+	line = "exposure: " + kind
 	if label != "" {
 		line += " (" + label + ")"
 	}

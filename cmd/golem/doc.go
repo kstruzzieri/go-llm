@@ -145,9 +145,10 @@
 //
 // -strict-approval suspends reusable approvals while the active conversation
 // is exposed (#584): outside content entered it (an MCP tool result, /consult
-// advice a run accepted) or its provenance is unknown (history saved before
-// the exposure record existed). Session grants and /auto-edits are then not
-// consulted: every approval the run needs asks [y/N] about that one call,
+// advice a run accepted), its provenance is unknown (history saved before
+// the exposure record existed), or -interceptors tagged an admitted workspace
+// result with a strong instruction rule (#820). Session grants and /auto-edits
+// are suspended. Every approval the run needs asks [y/N] about that one call,
 // after a line naming the source, and on the host runtime a command,
 // background start or verifier prompt adds "network is not confined"; "a"
 // denies and no answer creates a grant. agent_memory_create and
@@ -156,8 +157,8 @@
 // unprompted. /new and a successful /clear start clean; /grants prints the
 // exposure line and the permissions line gains strict-approval=on with what
 // exposes a conversation. Under -no-session each turn starts clean. The flag
-// does not select Trusted, and -p and AgentFlow modes accept it with no
-// effect today, since neither can become exposed.
+// does not select Trusted. In -p, a strong workspace hit suspends -allow-tool
+// approvals for the rest of that run. AgentFlow uses its own approval policy.
 //
 // The openai-compat backend URL can be overridden with -base-url (or
 // GO_LLM_BASE_URL); otherwise, when the configured loopback URL does not

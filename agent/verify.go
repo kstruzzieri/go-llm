@@ -128,6 +128,7 @@ func verifyBatch(ctx context.Context, state *State, approver Approver, b *batch,
 		return nil
 	}
 	anchor.Content += out
+	exposureFrom(ctx).admitWorkspace(tags, "verify_command", nil)
 	for _, f := range tags {
 		anchor.Content += tagTrailer(f)
 	}

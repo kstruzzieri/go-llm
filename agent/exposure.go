@@ -2,14 +2,18 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/kstruzzieri/go-llm/conversation"
 )
 
-// Exposure records whether outside content has entered a conversation. It is
-// the conversation package's record, aliased here because agent imports it.
+// Exposure records whether a conversation must be treated as exposed.
+// Strict runs also treat strong workspace detector hits as foreign (#820).
 type Exposure = conversation.Exposure
 
 type exposureKey struct{}
@@ -80,8 +84,53 @@ func (r *exposureRun) admit(origin Origin, toolName string) {
 	}
 }
 
-// admitForeign records foreign content that is not a tool result, labelled
-// by first (for example "consult").
+// admitWorkspace considers only tags on the observation being admitted.
+// The cumulative risk report also includes arguments, earlier results and
+// blocked content. None of those can establish a hit on this observation.
+func (r *exposureRun) admitWorkspace(tags []Finding, tool string, args json.RawMessage) {
+	if r == nil || !r.strict {
+		return
+	}
+	for _, f := range tags {
+		if !strongWorkspaceTag(f) {
+			continue
+		}
+		// Never copy Detail, result text or the argument object into First.
+		r.admitForeign("detector:" + f.Interceptor + " " + workspaceSource(tool, args))
+		return
+	}
+}
+
+// Measured detector/rule pairs only (docs/security/workspace-detector-rates.md).
+func strongWorkspaceTag(f Finding) bool {
+	if f.Origin != OriginWorkspace || (f.Target != TargetMessage && f.Target != TargetAlternative) {
+		return false
+	}
+	switch f.Interceptor {
+	case "typoglycemia":
+		return f.Rule == "instruction_phrase" || f.Rule == "typoglycemia"
+	case "encoding":
+		return f.Rule == "base64_instruction" || f.Rule == "hex_instruction"
+	}
+	return false
+}
+
+// Only a successful read_file identifies one file. Search results, for
+// example, can span files and their arguments can contain arbitrary text.
+func workspaceSource(tool string, args json.RawMessage) string {
+	if tool == "read_file" && len(args) != 0 {
+		var read struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(args, &read) == nil && filepath.IsLocal(read.Path) &&
+			strings.IndexFunc(read.Path, func(r rune) bool { return !unicode.IsPrint(r) }) < 0 {
+			return "file:" + filepath.ToSlash(filepath.Clean(read.Path))
+		}
+	}
+	return "tool:" + tool
+}
+
+// admitForeign records content treated as foreign, labelled by first.
 func (r *exposureRun) admitForeign(first string) {
 	if r == nil {
 		return
