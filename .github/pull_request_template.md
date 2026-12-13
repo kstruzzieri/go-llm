@@ -24,6 +24,6 @@
 
   **Expect** the specific result a reviewer should see.
 
-<!-- Repeat for other scenarios, including relevant edge cases and regressions. Mark a scenario complete only after verifying the expected result. -->
+<!-- Repeat for relevant edge cases and regressions. Only reviewers check these boxes. Authors leave new boxes unchecked, record their own results under Verification and preserve reviewer progress on edits. -->
 
 <!-- When useful, add **Not failures** to explain expected limitations and link follow-up issues. -->
