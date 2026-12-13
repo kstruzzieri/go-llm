@@ -1,153 +1,58 @@
-# AGENTS.md
+# go-llm and Golem
 
-## Project Overview
+AGENTS.md is the source of truth for AI contributors. See the [glossary](CONTEXT.md).
 
-`go-llm` is a shared Go module providing local LLM integration (chat, completions, embeddings) and a lightweight RAG layer with SQLite-backed vector storage.
-
-**Local backends:** each `models.json` provider picks its wire API with `api_format`. **llama.cpp (`llama-server`, `api_format: openai-compat`) is the primary backend**; Ollama (`api_format: ollama`, the default when omitted) is fully supported. `ollama/` is the native Ollama client; `provider/openaicompat` + `provider.Router` reach any OpenAI `/v1` server (llama.cpp, vLLM, LM Studio). `cmd/llm-bench` runs against llama.cpp.
-
-**Consumers:** Firn IDE, Flux ML, Quantum Trader | **Glossary & ADRs:** [CONTEXT.md](CONTEXT.md), `docs/adr/`
+- **[Golem](docs/golem.md)** is a terminal coding agent. `cmd/golem` owns the REPL, one-shot runs, trust prompts, indexing, offline audit and ops. The embeddable `golem` runtime manages sessions, permissions and events. `agent.Orchestrator` drives model calls, tool approvals and dispatch. [AgentFlow](docs/llm/agentflow-task-mode.md) owns locked plans and execution proofs. [Recipes](docs/recipes.md) expand into ordinary user goals.
+- The **[Go library](docs/library.md#packages)** (`github.com/kstruzzieri/go-llm`) serves Firn IDE, Flux ML and Quantum Trader. It supports streaming chat, generation, embeddings, FIM completion and SQLite-backed hybrid retrieval. `rag/ast` extracts Go symbols.
+- The **[MCP server](docs/GETTING_STARTED.md#mcp-server)** (`cmd/go-llm-mcp`, `mcp`) exposes tools, prompts and resources over stdio or HTTP/2. `mcpclient` mounts external tools in Golem over stdio or streamable HTTP.
 
 ## Architecture
 
-```
-go-llm/
-├── ollama/          # Ollama REST API client (chat, generate, embeddings, models)
-├── config/          # Model configuration (models.json load, resolve, fallback) + Document (revision-aware load, secret-preserving atomic writer, role lifecycle, credential scrub) + `CapabilityPolicy`
-├── configview/      # Pure config projection for panels/CLI/MCP (`Build`: v1 wire contract, no I/O) + offline capability and listing explanations (`ExplainCapabilities`, `ExplainListing`)
-├── configio/        # Explicit I/O tier: `RefreshInventory` (provider listing → `configview.Inventory`; publishes to the evidence store only via `WithPublish`) + consent-gated `ProbeToolCall`, `PlanCheck`, `RunCheck`; bounded error codes (`CodeOf`)
-├── profiles/        # Profile catalog: curated credential-free go:embed configs + a 0700 user store; the Firn config-panel write path
-├── provider/        # Use-case-aware Router: circuit breakers, warmth, slot-aware admission, sticky routing, scoring, fallback chains; `WithEvidenceLog` capability resolution; `CanonicalEndpoint` keys evidence; `ExplainEvidence` is the one capability-evidence precedence core
-│   └── openaicompat/ # OpenAI /v1 client — reaches llama.cpp (primary), vLLM, LM Studio via api_format: openai-compat
-├── rag/             # RAG: chunking, SQLite vector store, indexing, retrieval, managed document registry (stable IDs, lifecycle, freshness)
-├── rag/ast/         # Scoped structural symbol graph: Extractor + SymbolStore interfaces (skeleton)
-├── completion/      # IDE inline completion (Fill-in-the-Middle)
-├── analysis/        # Domain-specific analysis helpers (code review, ML metrics, trading)
-├── agent/           # Agent runtime: Orchestrator loop, effect-aware tools, serial/parallel dispatch, opt-in interceptor pipeline (#436)
-├── agent/interceptor/ # Opt-in defaults: injection detectors, secret/payment-card blocking, argument-invariant guards, exec egress labels, scoped-child refusal reporting (#555)
-├── mcp/             # MCP server: tools, prompts, resources over stdio/HTTP/2 — wired through provider.Router
-├── mcpclient/       # MCP client: adapts external MCP servers' tools into agent.Tool (stdio/streamable-HTTP); consumed by cmd/golem
-├── consult/         # /consult seam: bounded host runner + Claude and Codex subscription adapters (#382, #546); unsigned consult-result/v1 receipts
-├── conversation/    # Persistent conversation storage with SQLite
-├── memory/          # User memories + agent-memory records (SQLite, FTS5 search) + shared hardened-open primitives (open.go); backs Golem /remember, memory_search and MCP agent_memory_* tools
-├── projectcontext/  # AGENTS.md-style project-context loader (discovery, safe read, ordering; consumed by cmd/golem)
-├── recipe/          # Versioned JSON prompt bundles (v1): `Parse`/`Load`, closed schema, strict keys; expansion + discovery are #353
-├── signing/         # Detached signatures over canonical JSON (ZT-301): Ed25519 + HMAC-SHA256, Keyring rotation, hardened key files; knows no record schema
-├── feedback/        # Implicit user behavioral signal collection
-├── fingerprint/     # Model profiling + the shared capability store (#734): append-only evidence log, per-credential listings (account HMAC never exported); `OpenSharedStore` is the one hardened opener; `CapabilityProber` + `probers/`
-├── prefetch/        # Predictive cache-warming engine for RAG retrieval
-├── compat/          # OpenAI-compatible endpoint shim (chat, completions, model aliases, concurrency limiter)
-├── cmd/
-│   ├── golem/       # Golem CLI REPL, ops, workbench (`internal/workbenchhttp/`); one lineSource seam (x/term on TTY, Scanner otherwise)
-│   ├── go-llm-mcp/  # Standalone MCP server binary (stdio + HTTP/2)
-│   ├── fim-smoke/   # FIM smoke-test harness
-│   └── llm-bench/   # Model evaluation harness (AnswerQuality, tool-use, tool-restraint, latency, tokens; paired Δ + bootstrap CIs; llama.cpp via openai-compat)
-├── docs/            # Reference documentation (BYO models, design notes)
-└── testdata/        # Test fixtures
-```
+Golem and MCP share `internal/providerbootstrap`. `provider.Router` handles capability checks, slot admission, scoring and fallback. `agent.UseCaseRequirements` declares Golem's capability requirements. Other hosts can differ.
 
-## Module Path
+Choose a [backend](docs/backends.md) per provider in `models.json`. Use `api_format: openai-compat` for llama.cpp (primary, often via llama-swap), vLLM, LM Studio or compatible hosted APIs. Set `base_url` to the server root. `provider/openaicompat` adds `/v1`. Omitting `api_format` selects native `ollama`. `compat` serves an OpenAI-compatible API.
 
-```
-module github.com/kstruzzieri/go-llm
-```
+Use `config.Document` for atomic saves that check revisions and preserve secrets. Keep built-in `profiles` credential-free, the user profile directory private (0700) and `configview` free of I/O. `configio` handles inventory refresh (publication requires `WithPublish`) and consent-gated probes.
 
-## Dependencies
+Reuse `fingerprint.OpenSharedStore`, `provider.CanonicalEndpoint` and `provider.ExplainEvidence` for capability storage, identity and precedence. Never export account HMACs.
 
-Keep minimal. Allowed external dependencies:
-- `modernc.org/sqlite` — pure Go SQLite driver (no CGo)
-- `golang.org/x/sync` — concurrency primitives (errgroup for bounded worker pools)
-- `golang.org/x/net` — h2c HTTP/2 cleartext transport (only imported by `mcp/`)
-- `golang.org/x/term` — VT100 line editor for the Golem REPL prompt (only imported by `cmd/golem/`). Pinned to v0.42.0, the version already selected transitively, so promoting it moves no other module.
-- `golang.org/x/sys` — already transitive; build-tagged in `agent/tools/` (exit watching, CoW cloning, no-replace install, directory reads, workspace identity), `mcpclient/` (pins), `config/`, `profiles/` and `signing/` (Windows directory fsync), `cmd/golem/` (typed-ahead flush), `internal/sqlitedsn/` (cwd), `consult/` tests
-- `github.com/modelcontextprotocol/go-sdk` — official MCP Go SDK (imported by `mcp/` server side, `mcpclient/` client side, and `cmd/llm-bench/`)
-- `github.com/parquet-go/parquet-go` — Parquet file writer (only imported by `rag/parquet/`)
-- `github.com/santhosh-tekuri/jsonschema/v6` — JSON Schema validator (only imported by `cmd/llm-bench/`)
+Use `internal/sqlitedsn` for SQLite paths and URIs. Keep session history (`conversation`), [signed agent memory](docs/memory.md), retrieval indexes (`rag`) and MCP captures (`transcript`) distinct.
 
-Everything else uses stdlib (`net/http`, `encoding/json`, `math`, `context`, etc.)
-
-## Design Principles
-
-1. **Public methods performing cancellable work take `context.Context`** — cancellation is critical (IDE completions get cancelled constantly); established synchronous APIs, including `config.Document` and its local-file operations, remain context-free
-2. **Streaming is first-class** — both chat and completions support streaming via callback functions
-3. **No global state** — multiple Client instances can coexist with different configs
-4. **Interfaces for extensibility** — `VectorStore` interface allows swapping SQLite for other backends
-5. **Errors are informative** — wrap with context, include HTTP status codes from Ollama
-6. **Tests use mock HTTP servers** — no Ollama dependency for unit tests; integration tests behind build tag
-
-## Ollama API Reference
-
-This is the native `ollama/` client's wire API (the `ollama` provider format). The **llama.cpp / `openai-compat`** path instead speaks the OpenAI `/v1` API (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`) — handled by `provider/openaicompat`; pass the server root as base URL (go-llm appends `/v1`).
-
-Base URL: `http://localhost:11434`
-
-| Endpoint | Method | Purpose |
-|---|---|---|
-| `/api/chat` | POST | Chat completions (streaming/non-streaming) |
-| `/api/generate` | POST | Raw text generation |
-| `/api/embed` | POST | Generate embeddings |
-| `/api/tags` | GET | List available models |
-| `/api/show` | POST | Get model info |
-| `/api/pull` | POST | Pull a model |
-
-### Chat Request
-```json
-{
-  "model": "gemma4:31b",
-  "messages": [{"role": "user", "content": "hello"}],
-  "stream": true,
-  "options": {"temperature": 0.7, "num_predict": 2048, "num_ctx": 32768}
-}
-```
-
-Example model names are the current `models.json` defaults, not requirements: any model the configured provider can load works. See `docs/llm/` for the reference lineup and BYO guidance.
-
-### Embed Request
-```json
-{
-  "model": "qwen3-embedding:8b",
-  "input": "text to embed"
-}
-```
-
-Response: `{"embeddings": [[0.1, 0.2, ...]]}`
-
-### Streaming
-When `stream: true`, response is newline-delimited JSON. Each chunk has `done: false` until the final one which has `done: true` and includes timing stats.
+**[Golem Workbench](docs/golem.md#golem-workbench)** serves read-only views on loopback for Ops, Runs and Profiles & Recipes. [ADR 1](docs/adr/0001-golem-workbench-host-and-build-architecture.md) keeps display logic in Go with embedded ES modules in `internal/workbenchhttp` and no Node build. Follow [ADR 2](docs/adr/0002-workbench-trust-and-provenance-boundaries.md) on session and origin checks. Keep literal credentials, raw traces, edits and execution out of the browser API.
 
 ## Data Sensitivity
 
-The repository holds no production, personal, or client data. At runtime, go-llm and Golem handle the user's own data on the user's machine:
+The repository contains no production, personal or client data. No organization AI policy applies. Runtime data can contain private source, prompts and tool output.
 
-- **User data directories:** the Golem data dir (`$XDG_DATA_HOME/golem/`, else `~/.local/share/golem/`: sessions, memories, goal history, checkpoints, code indexes, `-trace` traces, telemetry, capability evidence, the signing key), `~/.local/share/go-llm/` (MCP server RAG store), and `<os.UserConfigDir>/go-llm/`. They may hold private source, anything the user typed, and anything a tool returned.
-- **Credentials:** `api_key` in a user's `models.json`, signing keys, Claude and Codex logins used by `/consult`, and secrets in the environment or workspace. Every committed secret-shaped string is synthetic (e.g. `internal/secretscan/secrettest/cases.json`, `agent/testdata/hardening/secrets/`); never swap in a live value.
-- **Data leaving the machine:** an endpoint is local only if its `base_url` is; `api_format` says nothing about location. Remote providers, `/consult` consultants (`docs/consult.md`), `-mcp-http` servers, and stdio MCP servers given `-mcp-env` receive prompts, tool arguments, or secrets; exec commands reach the network unless denied.
+- Protect `$XDG_DATA_HOME/golem/` (fallback `~/.local/share/golem/`), including sessions, memories, goal history, checkpoints, indexes, traces, telemetry, capability evidence and signing keys. Protect `~/.local/share/go-llm/` (MCP RAG), `<os.UserConfigDir>/go-llm/`, `~/.config/go-llm/` and `$XDG_CONFIG_HOME/golem/` (fallback `~/.config/golem/`).
+- Never read, print or transmit those directories, a user's `models.json` or real credentials unless the user asks in this session. This includes `api_key`, signing keys, Claude/Codex logins and workspace or environment secrets. Never commit them or paste them into issues or PRs. Keep all secret fixtures synthetic. Use mock servers.
+- Never commit or use `git add -f` on `docs/superpowers/` or `.superpowers/`. Both are private and CI rejects them.
 
-AI tools must not read, print, or transmit real credentials, a user's `models.json`, or the directories above unless the user asks in the current session, and must never commit them or paste them into an issue or PR; use the synthetic fixtures and mock servers. Never commit or `git add -f` `docs/superpowers/` or `.superpowers/`: they are private, and CI rejects them. In review, all code outside `docs/` and test data is security-relevant; highest risk: `agent/tools/` (exec sandbox), Golem trust and approval code, `projectcontext/`, `mcpclient/`, `agent/interceptor/`, `internal/secretscan/`, `config/`, `signing/`, `consult/`, `provider/`.
+## Trust boundaries
 
-**AI policy:** no organization AI policy applies to this project.
+- Check `base_url` for locality. `api_format` selects the protocol. Remote providers, [/consult](docs/consult.md), `-mcp-http` servers and stdio servers given `-mcp-env` can receive prompts, arguments or secrets. Enforce provider destination admission before contact. Consultants, external MCP and shell traffic need separate controls.
+- Preserve [least privilege](docs/least-privilege.md). Inspect is the default with four read-only tools. Trusted writes and commands require opt-in and approval. Commands default to the host with network access. Fail closed if a requested Seatbelt or Bubblewrap sandbox is unavailable.
+- Require approval of the exact [project context](docs/golem.md#project-context-trust) snapshot and preserve MCP catalog pins. Treat tool output as untrusted. Fences and signatures grant no authority. Preserve Golem CLI argument guards and egress labels. [Detectors](docs/security/interceptor-defaults-decision.md) and [strict approval](docs/security/strict-mode-decision.md) are opt-in.
+- Review all code outside `docs/` and test data as security-relevant. Prioritize Golem trust and approvals, `agent/tools`, `agent/interceptor`, `internal/secretscan`, `projectcontext`, `mcpclient`, `config`, `signing`, `consult` and `provider`.
 
-## Changelog
+## Development
 
-Outside the stamp PR or a pre-tag fix to the newest version's body, never edit `CHANGELOG.md`; concurrent PRs conflict under `## [Unreleased]`. Add `changelog.d/<issue>-<slug>.md` holding the full `### <Category> — <title> (#<issue>)` section (see `changelog.d/README.md`). CI rejects other direct edits; `scripts/changelog-fold` folds fragments at release.
+- Build with `go build ./...`. [go.mod](go.mod) defines the Go toolchain and allowed direct dependencies. Prefer the standard library. Keep `CGO_ENABLED=0` release builds working.
+- Use `modernc.org/sqlite` for storage, `x/sync` for concurrency and `x/sys` for platform code. Keep `x/net` in `mcp`, `x/term` in `cmd/golem`, `x/text` in harness path normalization, Parquet in `rag/parquet` and JSON Schema in `cmd/llm-bench`. Limit MCP SDK use to `mcp`, `mcpclient`, `cmd/llm-bench` and MCP tests.
+- Document exported types and functions. Validate inputs, avoid global state and preserve interfaces like `rag.VectorStore`. Accept and honor `context.Context` in cancellable public APIs. Keep synchronous APIs like `config.Document` context-free. Preserve chat and completion streaming callbacks and propagate their errors.
+- Wrap errors with package and operation (`%w`), retaining Ollama HTTP status. Use bounded codes at UI boundaries. Never fabricate missing data or expose raw provider errors there.
 
 ## Testing
 
-```bash
-# Unit tests (no Ollama needed)
-go test ./...
+- Run `go test ./...` without live models. If ignored Go files interfere, test a clean export of the proposed tree.
+- Use table-driven tests. When joining packages, add an untagged test wiring real packages together. Mock only the external server. Vary inputs on one instance and round-trip every persisted public field. Fix the faulty assumption behind a review finding everywhere it occurs.
+- `go test -tags integration ./...` covers Ollama and OpenAI-compatible servers. `llmbench_integration` and `agentflow_integration` are separate tags. Verify prerequisites and report skips.
+- In `cmd/`, `llm-bench` evaluates both backends, `fim-smoke` checks completion and `rag-eval` measures retrieval. Tests consume `docs/llm/` fixtures.
+- [Local CI](docs/local-ci.md) requires Python 3. `scripts/ci-local --mode security` runs hardening contracts and [containment](docs/security/containment.md). `--mode pre-push` adds [golangci-lint v2](.golangci.yml) formatting, lint and `go test -race -timeout 30m ./...`. The optional Docker hook runs `--mode full` on each pushed tree, adding cross-platform vet and build checks.
+- Keep this file at 6–8 KB. Run `go test -count=1 -run '^TestRepoAGENTSFitsWorstCaseBudget$' ./cmd/golem`. Trim to fit the existing limits.
 
-# Integration tests (requires running Ollama)
-go test -tags integration ./...
-```
+## Pull requests
 
-Mocks of a neighboring go-llm package test each side against your assumptions, not against each other. When separately built packages are joined, add a test in the default (untagged) run that wires the real packages together, mocking only the external server. Vary inputs on one instance (one prefetch cache asked for two different `k`), since identical repeated calls cannot reveal a key that omits a parameter, and round-trip every public field meant to persist.
+Branch from and target `develop` for feature work. Always use the [PR template](.github/pull_request_template.md) when creating or editing PRs, including via CLI/API. Keep the four headings in order, omit emoji and preserve evidence and checklist progress. Include a macOS accessibility log for VoiceOver checks or explain why recording was blocked.
 
-When a review names one instance of a bug, fix the class: find every place the same assumption holds (every input to a cache key, every path that emits a counted event, the empty case of a cleanup) before calling the finding resolved.
-
-## Code Style
-
-- Standard Go conventions (gofmt, golint)
-- Table-driven tests
-- Descriptive error messages with `fmt.Errorf("ollama: %w", err)` pattern
-- Package-level doc comments on every exported type and function
+Follow the [fragment rules](changelog.d/README.md). Put full `### <Category> — <title> (#<issue>)` sections in `changelog.d/<issue>-<slug>.md`. Edit `CHANGELOG.md` only in the [release stamp PR](docs/releases/README.md) or for pre-tag fixes to the newest version's body.
