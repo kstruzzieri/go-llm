@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"time"
@@ -150,6 +151,60 @@ type Request struct {
 	// different model in a preferred chain than the one that produced the
 	// reasoning, as can already happen between any two steps.
 	RecoverThinkingOnlyAnswer bool
+	// SoftLandOnStepCap gives a run that reaches MaxSteps without a final
+	// answer one bounded tool-free wrap-up call to summarize progress,
+	// verification, and remaining blockers or next steps (#947). That call
+	// offers no tools, drops any tool calls the model emits, and appends a
+	// transient wire-only wrap-up user prompt (never kept in State or
+	// Result.Messages, priced into the wrap-up step's input). StopReason stays
+	// StepCapReached even when the wrap-up produces a summary or ends on
+	// finish_reason "length". If the wrap-up does not fit the input budget or
+	// token budget, the run ends cleanly at StepCapReached with an empty
+	// Answer. A nested Run does not inherit it.
+	//
+	// When OnStepCap is also set, OnStepCap decides at each step cap whether
+	// to continue (+N steps), summarize (soft land), or stop without an extra
+	// model call.
+	SoftLandOnStepCap bool
+	// OnStepCap, when non-nil, is called whenever the run reaches its step cap
+	// without emitting a final answer (#947). Returning StepCapContinue with a
+	// positive ExtraSteps extends the run's step budget in place without losing
+	// state or tool history; StepCapSummarize runs the tool-free soft-landing
+	// wrap-up call; StepCapStop ends immediately with StepCapReached and no
+	// extra model call. Returning an error aborts the run with that error. A
+	// nested Run does not inherit it.
+	OnStepCap func(context.Context, StepCapEvent) (StepCapDecision, error)
+}
+
+// StepCapAction is the decision returned by Request.OnStepCap when a run
+// reaches its step limit without producing a final answer (#947).
+type StepCapAction int
+
+const (
+	// StepCapStop ends the run immediately with StopReason StepCapReached and
+	// no wrap-up model call.
+	StepCapStop StepCapAction = iota
+	// StepCapSummarize runs one bounded tool-free wrap-up synthesis call and
+	// still finishes with StopReason StepCapReached.
+	StepCapSummarize
+	// StepCapContinue extends the current run's step cap by ExtraSteps (> 0)
+	// and resumes the loop without losing state or tool history.
+	StepCapContinue
+)
+
+// StepCapDecision is returned by Request.OnStepCap (#947).
+type StepCapDecision struct {
+	Action StepCapAction
+	// ExtraSteps is the positive number of additional steps to grant when
+	// Action == StepCapContinue. Non-positive values are treated as StepCapStop.
+	ExtraSteps int
+}
+
+// StepCapEvent describes the step cap reached before finalizing or extending
+// a run (#947).
+type StepCapEvent struct {
+	StepsUsed int
+	MaxSteps  int
 }
 
 // Segment tags a message as always-present (Pinned) or compactable (Elastic).
@@ -279,7 +334,7 @@ type StepRecord struct {
 // EventRecord is a lightweight ordered log entry for replay/eval.
 type EventRecord struct {
 	Step int
-	Kind string // "token" | "step" | "tool_call" | "tool_result" | "compaction" | "fence_rotation" | "fence_scan_limit" | "final_answer_retry" | "blocked" | "stop"
+	Kind string // "token" | "step" | "tool_call" | "tool_result" | "compaction" | "fence_rotation" | "fence_scan_limit" | "final_answer_retry" | "step_cap_soft_land" | "blocked" | "stop"
 }
 
 // ToolCallRecord captures one dispatched tool call and its outcome.
