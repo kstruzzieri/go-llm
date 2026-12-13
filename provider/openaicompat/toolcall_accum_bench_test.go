@@ -74,9 +74,12 @@ func BenchmarkStreamToolCallAccumulator(b *testing.B) {
 		b.Run(fmt.Sprintf("frag=%dB/n=%d", s.fragSize, s.n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				var acc streamToolCallAccumulator
+				// 105 * 10,000 = 1,050,000 B slightly exceeds the 1 MiB default.
+				acc := newStreamToolCallAccumulator(StreamLimits{MaxToolCallArgBytes: 2 << 20})
 				for _, d := range deltas {
-					acc.Add(d)
+					if err := acc.Add(d); err != nil {
+						b.Fatalf("Add: %v", err)
+					}
 				}
 				calls := acc.Snapshot()
 				if len(calls) != 1 || string(calls[0].Function.Arguments) != want {
@@ -146,7 +149,8 @@ func BenchmarkChatStreamToolCallFragments(b *testing.B) {
 				_, _ = w.Write(body.Bytes())
 			}))
 			defer srv.Close()
-			p := NewProvider(NewClient(srv.URL))
+			// 105 * 10,000 = 1,050,000 B slightly exceeds the 1 MiB default.
+			p := NewProvider(NewClient(srv.URL, WithStreamLimits(StreamLimits{MaxToolCallArgBytes: 2 << 20})))
 			b.ReportAllocs()
 			for b.Loop() {
 				var got string

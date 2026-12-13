@@ -17,41 +17,48 @@ type inputCeilingSource string
 const (
 	inputCeilingExplicit     inputCeilingSource = "explicit"
 	inputCeilingChainMinimum inputCeilingSource = "chain minimum"
-	inputCeilingSafeFallback inputCeilingSource = "safe fallback"
+	inputCeilingDefault      inputCeilingSource = "default"
 )
 
 type inputCeilingResolution struct {
 	ceiling      int
 	source       inputCeilingSource
-	fallbackFrom string // the chain entries that put the safe default in, comma-separated
-	// The safe fallback's cause: why the default binds, the entries that put
-	// it in (unjoined), and whether -output-reserve was passed.
+	fallbackFrom string // the chain entries that put the default ceiling in, comma-separated
+	// The default ceiling's cause: why the default binds, the entries that put
+	// it in (unjoined), whether another eligible model has a usable window,
+	// and whether -output-reserve was passed.
 	fallbackReason    fallbackReason
 	fallbackSelectors []string // resolved models without a usable window
 	failedLookups     []string // selectors whose profiles could not be read
+	hasUsableWindow   bool     // another eligible candidate in the chain/recommendation has a usable window
 	explicitReserve   bool
 }
 
-// fallbackReason is why a safe-fallback ceiling binds.
+// fallbackReason is why the default input ceiling binds.
 type fallbackReason uint8
 
 const (
-	fallbackNamed     fallbackReason = iota // configured entries have unknown windows
+	fallbackNamed     fallbackReason = iota // configured entries have unknown windows or failed lookup
 	fallbackRecommend                       // recommendation candidates have unknown windows
 	fallbackReserve                         // the output reserve consumes every known window
 )
 
-// problem is the startup needs-attention entry for a safe-fallback ceiling,
+// problem is the startup needs-attention entry for a default input ceiling,
 // its repair named from rf.
 func (r inputCeilingResolution) problem(rf repairFacts) attentionEntry {
-	head := fmt.Sprintf("the input ceiling fell back to %d tokens: ", r.ceiling)
+	head := fmt.Sprintf("the input ceiling defaulted to %d tokens: ", r.ceiling)
 	e := attentionEntry{
-		consequence: "Golem starts with the smaller ceiling. Goals are refused if no eligible model has a usable context window.",
+		consequence: "Golem starts, but the router refuses models without a known context_window; goals on this route will be refused.",
 		fix:         parts("choose a model with a known context window, or configure a role with ", keep("context_window"), " and select it"),
 	}
 	switch {
 	case r.fallbackReason == fallbackRecommend:
-		e.headline = parts(head + "the recommended models' context sizes are unknown")
+		if r.hasUsableWindow {
+			e.headline = parts(head, "some recommended models have no known ", keep("context_window"))
+			e.consequence = fmt.Sprintf("Golem starts capped at %d tokens; recommended models with a known context_window can route, and the router refuses any model without one.", r.ceiling)
+		} else {
+			e.headline = parts(head, "no recommended model has a known ", keep("context_window"))
+		}
 	case r.fallbackReason == fallbackReserve:
 		// Raising -input-ceiling cannot make these models routable.
 		e.headline = parts(head + "the output reserve uses every model's whole context window")
@@ -61,12 +68,12 @@ func (r inputCeilingResolution) problem(rf repairFacts) attentionEntry {
 			e.fix = parts("lower ", keep("-output-reserve"), ", or use models with larger context windows")
 		}
 	case len(r.fallbackSelectors) == 0 && len(r.failedLookups) == 0:
-		e.headline = parts(head + "model context metadata unavailable")
+		e.headline = parts(head, "no eligible model has a known ", keep("context_window"))
 	default:
 		e.headline = parts(head)
 		if len(r.fallbackSelectors) > 0 {
 			sels := selectorParts(r.fallbackSelectors)
-			e.headline = parts(e.headline, "model context metadata unavailable for ", sels)
+			e.headline = parts(e.headline, "no ", keep("context_window"), " known for ", sels)
 			if rf.edits() {
 				e.fix = parts(`set "context_window" for `, sels, " in ", cleanPart(rf.configPath))
 			}
@@ -81,6 +88,14 @@ func (r inputCeilingResolution) problem(rf repairFacts) attentionEntry {
 			}
 			e.headline = parts(e.headline, "the context size could not be read because the model lookup failed for ", sels)
 			e.fix = parts(e.fix, "fix the model lookup for ", sels, ", then restart golem")
+		}
+		switch {
+		case r.hasUsableWindow:
+			e.consequence = fmt.Sprintf("Golem starts capped at %d tokens; models with a known context_window can route, and the router refuses any model without one.", r.ceiling)
+		case len(r.fallbackSelectors) == 0:
+			e.consequence = "Golem starts, but no eligible model has a known context_window; goals will be refused unless a lookup succeeds with one."
+		case len(r.failedLookups) > 0:
+			e.consequence = "Golem starts, but no eligible model has a known context_window; the router refuses models without one, so goals on this route will be refused."
 		}
 	}
 	return e
@@ -109,12 +124,39 @@ var _ toolCallExplainer = (*provider.ModelRegistry)(nil)
 
 func (r inputCeilingResolution) line() string {
 	source := string(r.source)
-	if r.source == inputCeilingSafeFallback {
-		source += "; model context metadata unavailable"
-		if r.fallbackFrom != "" {
-			// The names come from models.json, possibly the working
-			// directory's: one inert line.
-			source += " for " + rawArgsLine(r.fallbackFrom)
+	if r.source == inputCeilingDefault {
+		// Entry names come from models.json, possibly the working directory's:
+		// render every name list through rawArgsLine so the result stays one
+		// inert display line.
+		switch {
+		case r.fallbackReason == fallbackReserve:
+			source += "; output reserve consumes every known context window; router will refuse goals"
+		case r.fallbackReason == fallbackRecommend:
+			if r.hasUsableWindow {
+				source += "; some recommended models lack context_window; router refuses models without context_window"
+			} else {
+				source += "; no recommended model has a known context_window; router will refuse goals"
+			}
+		case len(r.fallbackSelectors) > 0 && len(r.failedLookups) > 0:
+			source += "; no context_window for " + rawArgsLine(strings.Join(r.fallbackSelectors, ", ")) +
+				", model lookup failed for " + rawArgsLine(strings.Join(r.failedLookups, ", ")) +
+				"; router refuses models without context_window"
+		case len(r.fallbackSelectors) > 0:
+			source += "; no context_window for " + rawArgsLine(strings.Join(r.fallbackSelectors, ", "))
+			if r.hasUsableWindow {
+				source += "; router refuses models without context_window"
+			} else {
+				source += "; router will refuse goals"
+			}
+		case len(r.failedLookups) > 0:
+			source += "; model lookup failed for " + rawArgsLine(strings.Join(r.failedLookups, ", "))
+			if !r.hasUsableWindow {
+				source += "; no usable context_window known"
+			}
+		case r.fallbackFrom != "":
+			source += "; no context_window for " + rawArgsLine(r.fallbackFrom) + "; router refuses models without context_window"
+		default:
+			source += "; no usable context_window known; router refuses models without context_window"
 		}
 	}
 	return fmt.Sprintf("input ceiling: %d tokens (%s)", r.ceiling, source)
@@ -122,7 +164,7 @@ func (r inputCeilingResolution) line() string {
 
 // resolveInputCeiling derives the per-turn input ceiling for the chain that
 // will actually serve, under the use case it will actually be routed as.
-// A refused redirect stops preparation; unavailable metadata uses the safe fallback.
+// A refused redirect stops preparation; unavailable metadata uses the default ceiling.
 //
 // useCase is a parameter rather than a literal because both inputs below are
 // use-case dependent, and the router applies the CALLER's use case, not
@@ -309,12 +351,19 @@ func resolveInputCeiling(ctx context.Context, reg capChecker, chain []string, us
 		add(nil, "", nil)
 	}
 
-	// The safe default is the reason only when it binds: a known window at
+	// The default ceiling is the reason only when it binds: a known window at
 	// or below it sets the ceiling whatever the other entries do, and naming
 	// them would point at a fix that cannot raise the budget.
 	if usedFallback && (knownMin == 0 || knownMin > agent.DefaultInputCeiling) {
-		res := inputCeilingResolution{ceiling: ceiling, source: inputCeilingSafeFallback, fallbackFrom: strings.Join(fallbackFrom, ", "),
-			fallbackSelectors: missingWindows, failedLookups: failedLookups, explicitReserve: outputReserve > 0}
+		res := inputCeilingResolution{
+			ceiling:           ceiling,
+			source:            inputCeilingDefault,
+			fallbackFrom:      strings.Join(fallbackFrom, ", "),
+			fallbackSelectors: missingWindows,
+			failedLookups:     failedLookups,
+			hasUsableWindow:   knownMin > 0,
+			explicitReserve:   outputReserve > 0,
+		}
 		switch {
 		case len(fallbackFrom) > 0: // named entries are the fix, whatever else applies
 		case nothingAdmitted && reserveConsumed:
