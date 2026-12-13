@@ -464,15 +464,19 @@ func (r reg857) Recommend(context.Context, provider.RecommendOpts) ([]*provider.
 
 // res857 is a toolCallResolver that records every call, in order.
 type res857 struct {
-	calls  *[]string
-	states map[provider.ModelKey]fingerprint.CapProbeState
-	errs   map[provider.ModelKey]error
+	publish map[provider.ModelKey]provider.Capability
+	calls   *[]string
+	states  map[provider.ModelKey]fingerprint.CapProbeState
+	errs    map[provider.ModelKey]error
 }
 
 func (r res857) ResolveToolCall(_ context.Context, key provider.ModelKey) (fingerprint.CapProbeState, error) {
 	*r.calls = append(*r.calls, "ResolveToolCall "+key.String())
 	if err := r.errs[key]; err != nil {
 		return "", err
+	}
+	if r.publish != nil && r.states[key] == fingerprint.CapProbeYes {
+		r.publish[key] = fullCaps
 	}
 	return r.states[key], nil
 }

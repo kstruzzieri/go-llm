@@ -16,15 +16,19 @@ import (
 // (or errors) per key and records the order of ResolveToolCall calls so tests
 // can assert bounded-eager probing (probe only until the first capable entry).
 type fakeToolResolver struct {
-	states map[provider.ModelKey]fingerprint.CapProbeState
-	errs   map[provider.ModelKey]error
-	calls  []provider.ModelKey
+	states  map[provider.ModelKey]fingerprint.CapProbeState
+	errs    map[provider.ModelKey]error
+	calls   []provider.ModelKey
+	publish map[provider.ModelKey]provider.Capability
 }
 
 func (f *fakeToolResolver) ResolveToolCall(ctx context.Context, key provider.ModelKey) (fingerprint.CapProbeState, error) {
 	f.calls = append(f.calls, key)
 	if err := f.errs[key]; err != nil {
 		return "", err
+	}
+	if f.publish != nil && f.states[key] == fingerprint.CapProbeYes {
+		f.publish[key] = fullCaps
 	}
 	return f.states[key], nil
 }
@@ -177,7 +181,7 @@ func TestPreflight_BareSelectorProbesUntilProviderCapable(t *testing.T) {
 		a: provider.CapChat | provider.CapStream,
 		b: provider.CapChat | provider.CapStream,
 	}}
-	res := &fakeToolResolver{states: map[provider.ModelKey]fingerprint.CapProbeState{
+	res := &fakeToolResolver{publish: reg.byKey, states: map[provider.ModelKey]fingerprint.CapProbeState{
 		a: fingerprint.CapProbeNo,
 		b: fingerprint.CapProbeYes,
 	}}
@@ -375,7 +379,7 @@ func TestPreflight_BoundedEager_StopsAfterFirstCapable(t *testing.T) {
 		{Provider: "ollama", Model: "b"}: provider.CapChat | provider.CapStream, // unknown, reached after capable
 		{Provider: "ollama", Model: "c"}: provider.CapChat | provider.CapStream, // unknown, reached after capable
 	}}
-	res := &fakeToolResolver{states: map[provider.ModelKey]fingerprint.CapProbeState{
+	res := &fakeToolResolver{publish: reg.byKey, states: map[provider.ModelKey]fingerprint.CapProbeState{
 		a: fingerprint.CapProbeYes,
 	}}
 	warns, _, err := preflightToolCapable(context.Background(), reg,
@@ -548,6 +552,7 @@ func (r *recordingReg) Recommend(ctx context.Context, opts provider.RecommendOpt
 func TestPreflight_EmptyChainRecommendResolves(t *testing.T) {
 	key := provider.ModelKey{Provider: "ollama", Model: "m1"}
 	reg := &recordingReg{
+		fakeReg: fakeReg{byKey: map[provider.ModelKey]provider.Capability{key: fullCaps}},
 		recProfiles: []*provider.ModelProfile{
 			{Key: key, Caps: provider.CapChat | provider.CapStream},
 		},

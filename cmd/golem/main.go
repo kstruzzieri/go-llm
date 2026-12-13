@@ -1560,15 +1560,30 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// an api_key) goes through its own bound no-redirect client, and a
 	// hit re-pins the target provider's admitted destination to the
 	// discovered loopback URL before any client is constructed.
-	backendRes, err := resolveBackend(ctx, eff.Config(), backendResolveOpts{
+	startupCtx, stopStartup := capabilitySignalContext(ctx)
+	defer stopStartup()
+	// Generation checks render their own cancelled line. Discovery and
+	// metadata checks need one here. Never start a turn on an interrupt.
+	progress := probeProgressPrinter(stderr, configuredKeys(cfg, netPlan.Routes))
+	cancelledCheck := false
+	cancelStartup := func() error {
+		if !cancelledCheck {
+			_, _ = fmt.Fprintln(stderr, "cancelled")
+		}
+		return &reportedModelsCancellation{startupCtx.Err()}
+	}
+	backendRes, err := resolveBackend(startupCtx, eff.Config(), backendResolveOpts{
 		flagBaseURL:    f.baseURL,
 		flagSet:        f.baseURLSet,
 		noProbe:        f.noProbe,
 		lookupEnv:      os.LookupEnv,
 		prober:         openaicompat.DiscoverBaseURL,
 		activeRoute:    &activeRoute,
-		guardCandidate: discoveryCandidateGuard(ctx, targetKey),
+		guardCandidate: discoveryCandidateGuard(startupCtx, targetKey),
 	})
+	if startupCtx.Err() != nil {
+		return cancelStartup()
+	}
 	if err != nil {
 		return err
 	}
@@ -1593,12 +1608,15 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var profileStore fingerprint.Store
 	capStatus := fingerprint.StoreDisabled
 	if !f.noCapProbe || f.inputCeiling <= 0 {
-		capHandle, capIssue := openCapProbeStore(ctx, os.Getenv, root)
+		capHandle, capIssue := openCapProbeStore(startupCtx, os.Getenv, root)
 		if capHandle != nil {
 			capStatus = capHandle.Status()
 			profileStore = capHandle.Profiles()
 			if !f.noCapProbe {
-				evidenceLog = capHandle.Log()
+				evidenceLog = capHandle.AutomaticProbeLog(func(name string) (string, bool) {
+					pc, ok := eff.Config().Providers[name]
+					return pc.APIKey, ok
+				})
 			}
 			defer func() { _ = capHandle.Close() }()
 		}
@@ -1608,16 +1626,21 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// The usage ledger exists before bootstrap so bootstrap-time model calls
 	// (Task 4.3's probe observers) have somewhere to record.
 	usage := &usageLedger{}
-	bundle, err := providerbootstrap.New(ctx, providerbootstrap.Options{
+	bundle, err := providerbootstrap.New(startupCtx, providerbootstrap.Options{
 		Config:                          cfg, // nil => default Ollama provider
 		OllamaURLOverride:               f.ollamaURL,
 		OpenAICompatURLOverrideProvider: backendRes.providerKey,
 		OpenAICompatURLOverride:         backendRes.baseURL,
 		FingerprintProfileStore:         profileStore,
 		EvidenceLog:                     evidenceLog, // nil when -no-cap-probe or open fully failed
-		CapabilityProbeProgress:         probeProgressPrinter(stderr, configuredKeys(cfg, netPlan.Routes)),
-		DestinationGate:                 gate,
-		ActiveProviders:                 netPlan.ActiveProviders,
+		CapabilityProbeProgress: func(p provider.CapabilityProbeProgress) {
+			if p.Stage == "cancelled" {
+				cancelledCheck = true
+			}
+			progress(p)
+		},
+		DestinationGate: gate,
+		ActiveProviders: netPlan.ActiveProviders,
 		// #424: -interceptors also refuses a non-loopback openai-compat
 		// request body carrying a configured credential, using the same
 		// snapshot the configured_secrets guard is built from.
@@ -1629,6 +1652,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		},
 	})
 	if err != nil {
+		if startupCtx.Err() != nil {
+			return cancelStartup()
+		}
 		// #352: a provider failure during pre-run bootstrap is a provider
 		// failure (exit 1), never caller misuse; machine modes still get
 		// their result record.
@@ -1668,7 +1694,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	//
 	// In goal mode f.think is always "" (applyGoalMode clears it and records
 	// a problem), so thinking performs no chain lookups there by construction.
-	prep, err := prepareModel(ctx, modelPreparation{
+	prep, err := prepareModel(startupCtx, modelPreparation{
 		models:          bundle.Models,
 		router:          bundle.Router,
 		plan:            plan,
@@ -1679,6 +1705,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		outputReserve:   f.outputReserve,
 		pressureWarn:    f.pressureWarn,
 	})
+	if startupCtx.Err() != nil {
+		return cancelStartup()
+	}
 	// The chain checks are the view's (#857); prep.warnings and
 	// backendRes.warns stay the machine text the failure below folds into
 	// its error. The human view draws the failed check's entries and, in the
@@ -1895,9 +1924,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			// Labelled "dispatch", not the routing use case, so a dispatch-only
 			// entry is not reported as an agent fallback.
 			// A failed check is main's to draw; a passing one is the view's.
-			_, douts, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
+			_, douts, perr := preflightToolCapable(startupCtx, bundle.Models, chainRoute{
 				chain: dchain, roles: droles, label: dispatchPreflightLabel, kind: chainDispatch,
 			}, resolveEndpoint, resolver)
+			if startupCtx.Err() != nil {
+				return cancelStartup()
+			}
 			if perr != nil {
 				view.failedCheck = douts
 			} else {
@@ -1912,7 +1944,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			}
 			// Same constant the dispatch caller below routes with, so the
 			// child's ceiling and the child's route can never disagree.
-			limit, err := resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil)
+			limit, err := resolveInputCeiling(startupCtx, bundle.Models, dchain, dispatchUseCase, f.inputCeiling, f.outputReserve, resolver != nil)
+			if startupCtx.Err() != nil {
+				return cancelStartup()
+			}
 			if err != nil {
 				reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, err)
 				return err
@@ -1935,6 +1970,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			dispatchLine = startupDispatchLine(dchain)
 		}
 	}
+	if startupCtx.Err() != nil {
+		return cancelStartup()
+	}
+	stopStartup() // the REPL and one-shot modes own their own interrupts
 	interceptorLine := interceptorsNotice(f.interceptors, interceptorsFor(f, canary))
 	// #575 D5: /consult admits staged advice only under the FULL chain. The
 	// always-on guards never inspect advisory text, so the gate follows the

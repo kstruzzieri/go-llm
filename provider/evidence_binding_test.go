@@ -1516,3 +1516,82 @@ func TestEndpointHost(t *testing.T) {
 		}
 	}
 }
+
+func TestLookupStoreReadBackoff(t *testing.T) {
+	for _, failure := range []string{"snapshot", "generation"} {
+		t.Run(failure, func(t *testing.T) {
+			b := mustBinding(t, "http://127.0.0.1:8080", "openai-compat")
+			store := &hookedEvidenceStore{EvidenceStore: newEvidenceLog(t)}
+			mr, prov := logRegistry(t, store, "local", b, logDigest)
+			clock := newLogClock(mr, logT0)
+			if failure == "snapshot" {
+				store.snapshotErr = errors.New("read")
+			} else {
+				store.generationErr = errors.New("generation")
+			}
+			for range 3 {
+				wantCaps(t, "failed read", lookupCaps(t, mr, "local"), 0)
+			}
+			wantModelsCalls(t, "backoff", prov, 1)
+			clock.set(logT0.Add(5 * time.Second))
+			lookupCaps(t, mr, "local")
+			wantModelsCalls(t, "expired", prov, 2)
+			if _, err := mr.Refresh(t.Context(), localKey(logModel)); err != nil {
+				t.Fatal(err)
+			}
+			wantModelsCalls(t, "forced refresh", prov, 3)
+			appendRows(t, store, logRow(b, "tool_call", fingerprint.CapProbeYes, logDigest, logT0))
+			store.snapshotErr, store.generationErr = nil, nil
+			wantCaps(t, "recovered", lookupCaps(t, mr, "local"), CapToolCall)
+			wantCaps(t, "cached", lookupCaps(t, mr, "local"), CapToolCall)
+			wantModelsCalls(t, "recovered", prov, 4)
+		})
+	}
+}
+
+func TestAutomaticCooldownAfterSlot(t *testing.T) {
+	dir := t.TempDir()
+	s, err := fingerprint.OpenSharedStore(t.Context(), func(name string) string {
+		if name == "XDG_DATA_HOME" {
+			return dir
+		}
+		return ""
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	log := s.AutomaticProbeLog(func(string) (string, bool) { return "synthetic", true })
+	prober := &capProbeFake{}
+	mr, clock := newLogResolver(t, log, prober, oneProv(t, infos(logModel)...))
+	adm := newHoldAdmitter()
+	b := openAIBinding(t)
+	adm.onAcquire = func(key ModelKey) {
+		if err := log.(automaticBackoff).RecordProbeFailure(t.Context(), key.Provider, b.Endpoint, key.Model, logT0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mr.setSlotAdmitter(adm)
+	key := localKey(logModel)
+	state, ev, err := mr.ResolveToolCallEvidence(t.Context(), key)
+	wantState(t, "post-slot cooldown", state, err, fingerprint.CapProbeInconclusive)
+	wantEvidence(t, "credential", ev, DetailCredentialCooldown, true, logT0.Add(5*time.Minute))
+	if prober.callCount() != 0 || allowanceOf(mr) != automaticProbeAllowance {
+		t.Fatal("spent a held check")
+	}
+	adm.onAcquire = nil
+	long := attemptRow(b, logDigest, logT0.Add(-time.Minute), fingerprint.DetailToolIgnored)
+	appendRows(t, log, long, attemptRow(b, logDigest, logT0, fingerprint.DetailCheckFailed))
+	for _, at := range []time.Time{logT0, logT0.Add(6 * time.Minute)} {
+		clock.set(at)
+		state, ev, err = mr.ResolveToolCallEvidence(t.Context(), key)
+		wantState(t, "overlap", state, err, fingerprint.CapProbeInconclusive)
+		wantEvidence(t, "longer", ev, long.Detail, true, long.ExpiresAt)
+		if prober.callCount() != 0 {
+			t.Fatal("sent during longer cooldown")
+		}
+	}
+	appendRows(t, log, logRow(b, "tool_call", fingerprint.CapProbeYes, logDigest, logT0))
+	state, err = mr.ResolveToolCall(t.Context(), key)
+	wantState(t, "answer", state, err, fingerprint.CapProbeYes)
+}

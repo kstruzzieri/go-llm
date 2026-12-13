@@ -426,23 +426,32 @@ func TestGolemPreflight_ServerErrorFirstEntryThenNextRunChecksSecond(t *testing.
 	}
 }
 
-// TestGolemPreflight_KeyErrorFirstEntryBlocksEveryRun pins the known issue: a
-// 401 or 429 belongs to the key, not the shared endpoint, so a's failed check
-// records nothing and every run re-sends it, leaving b unchecked.
-func TestGolemPreflight_KeyErrorFirstEntryBlocksEveryRun(t *testing.T) {
-	for _, status := range []int{http.StatusUnauthorized, http.StatusTooManyRequests} {
+func TestGolemPreflight_KeyErrorAdvancesOnlySameCredential(t *testing.T) {
+	for _, status := range []int{401, 403, 404, 429} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			srv := newMCServer(t)
 			srv.ids = []string{"a", "b"}
 			srv.reply = failChecks("a", status)
-			e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "a", "b"))
-			for run := 1; run <= 2; run++ {
-				stderr, err := autoRun(t, e, nil, stopWhenReady)
-				if err == nil || errors.Is(err, errAutoReady) {
-					t.Fatalf("run %d = %v; want a failure\nstderr:\n%s", run, err, stderr)
+			cfg := mcConfig(srv.URL, "openai-compat", "a", "b")
+			e := newMCEnv(t, cfg)
+			for i, key := range []string{"synthetic-one", "synthetic-two", "", "synthetic-one"} {
+				body := strings.Replace(cfg, `"base_url"`, fmt.Sprintf(`"api_key":%q,"base_url"`, key), 1)
+				if err := os.WriteFile(e.cfg, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
 				}
-				if a, b := srv.checksOf("a"), srv.checksOf("b"); a != run || b != 0 {
-					t.Fatalf("after run %d checks a=%d b=%d; want %d and 0", run, a, b, run)
+				stderr, err := autoRun(t, e, nil, stopWhenReady)
+				if strings.Contains(stderr, "synthetic-") {
+					t.Fatal("credential in diagnostic")
+				}
+				if i < 3 {
+					if err == nil || errors.Is(err, errAutoReady) || srv.checksOf("a") != i+1 || srv.checksOf("b") != 0 {
+						t.Fatalf("run %d: want independent failure on a, got %v, checks a=%d b=%d", i, err, srv.checksOf("a"), srv.checksOf("b"))
+					}
+				} else if !errors.Is(err, errAutoReady) || srv.checksOf("a") != 3 || srv.checksOf("b") != 1 || !strings.Contains(stderr, "cooldown") {
+					t.Fatalf("same credential: want b ready and a held, got %v, checks a=%d b=%d\n%s", err, srv.checksOf("a"), srv.checksOf("b"), stderr)
+				}
+				if rows := mcRows(t, e.root, srv.URL, "openai-compat", "a"); len(rows) != 0 {
+					t.Fatal("shared evidence for a")
 				}
 			}
 		})
@@ -654,5 +663,41 @@ func TestGolemPreflight_LookupErrorTextIsQuoted(t *testing.T) {
 	}
 	if strings.ContainsRune(err.Error(), 0x1b) || !strings.Contains(warns[0], `\x1b[31mdown`) {
 		t.Fatalf("warning %q; want the body's escape sequence quoted", warns[0])
+	}
+}
+
+func TestPreflightFullAgentMask(t *testing.T) {
+	for _, missing := range []string{"chat", "stream"} {
+		for _, sel := range []string{"lc/m", "m", ""} {
+			t.Run(missing+"/"+sel, func(t *testing.T) {
+				srv := newMCServer(t)
+				srv.ids = []string{"m"}
+				e := newMCEnv(t, "{}")
+				now := time.Now()
+				mcSeed(t, e.root, mcToolAnswers(t, srv.URL, "m", fingerprint.CapProbeYes, now.Add(-time.Hour))...)
+				b := outcomeBundle(t, e.root, lcConfig(srv.URL, "openai-compat", nil))
+				route := chainRoute{label: "agent"}
+				if sel != "" {
+					route.chain = []string{sel}
+				}
+				check := func() error {
+					_, _, err := preflightToolCapable(t.Context(), b.Models, route, noEndpoints, b.Models)
+					return err
+				}
+				if err := check(); err != nil {
+					t.Fatal(err)
+				}
+				// A concurrent process changes one bit behind the cached tool yes.
+				mcSeed(t, e.root, mcAnswers(t, srv.URL, "openai-compat", "m", "", fingerprint.MethodChatStream, now, mcAnswer(missing, fingerprint.CapProbeNo))...)
+				for range 2 {
+					if err := check(); err == nil {
+						t.Fatalf("accepted tool_call without %s", missing)
+					}
+				}
+				if srv.totalChecks() != 0 {
+					t.Fatal("re-probed known tools answer")
+				}
+			})
+		}
 	}
 }

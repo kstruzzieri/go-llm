@@ -1059,6 +1059,8 @@ func inconclusiveWords(check provider.ToolCallEvidence) string {
 		return "the model's call did not match the check's rules"
 	case fingerprint.DetailCheckFailed:
 		return "the check request failed before it settled anything"
+	case provider.DetailCredentialCooldown:
+		return "an earlier request with this credential failed, so this check was skipped"
 	}
 	return ""
 }

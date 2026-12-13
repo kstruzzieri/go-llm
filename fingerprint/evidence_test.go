@@ -519,17 +519,17 @@ func TestPrune_ExpiredAttemptsBeforeWeeklyCheck(t *testing.T) {
 	wantStoredIDs(t, s, 52) // The newest attempt survives even after all history ages out.
 }
 
-func TestPrune_AttemptDominanceIgnoresExpiry(t *testing.T) {
+func TestPrune_AttemptDominanceRespectsLiveExpiry(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		newerAt     time.Time
 		olderExpiry time.Time
 		want        []int64
 	}{
-		{"older has no expiry", evDay(-100), time.Time{}, []int64{2}},
-		{"older expires later", evDay(-100), evDay(1), []int64{2}},
+		{"older has no expiry", evDay(-100), time.Time{}, []int64{1, 2}},
+		{"older expires later", evDay(-100), evDay(1), []int64{1, 2}},
 		{"future attempt cannot evict", evNow.Add(time.Millisecond), time.Time{}, []int64{1, 2}},
-		{"attempt dated now can evict", evNow, time.Time{}, []int64{2}},
+		{"attempt dated now can evict expired", evNow, evDay(-1), []int64{2}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1391,5 +1391,28 @@ func TestAnswerRows(t *testing.T) {
 	}
 	if rows := AnswerRows(evEndpoint, AdapterOllama, evModel, "", recipe, nil, completed); rows == nil || len(rows) != 0 {
 		t.Fatalf("no answers = %#v; want an empty, non-nil slice", rows)
+	}
+}
+
+func TestAttemptLongestLiveCooldown(t *testing.T) {
+	long := evRow(1, evNow.Add(-time.Minute), asAttempt, byTheRules(0))
+	short := evRow(2, evNow, asAttempt, withDetail(DetailCheckFailed), byTheRules(0))
+	for _, tt := range []struct {
+		name string
+		at   time.Time
+		want int64
+	}{
+		{"concurrent failure", evNow, 1},
+		{"short expired", short.ExpiresAt.Add(time.Nanosecond), 1},
+		{"inclusive", long.ExpiresAt, 1},
+		{"history", long.ExpiresAt.Add(time.Nanosecond), 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, rows := range [][]EvidenceRow{{long, short}, {short, long}} {
+				if got := toolIDs(rows, AdapterOpenAICompat, evDigest, tt.at).attempt; got != tt.want {
+					t.Errorf("attempt id %d, want %d", got, tt.want)
+				}
+			}
+		})
 	}
 }

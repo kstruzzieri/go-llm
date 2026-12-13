@@ -88,8 +88,8 @@ type CapabilityReading struct {
 	// can return when a newer one expires.
 	Probe, Observed, Provider *EvidenceRow
 
-	// Attempt is the newest attempt, past its expiry or not. Honoring a cooldown
-	// means reading its ExpiresAt.
+	// Attempt is the live attempt with the latest expiry (zero is unbounded).
+	// Ties and expired history select the newest observation.
 	Attempt *EvidenceRow
 
 	// Flag is the newest unexpired flag newer than Probe and Observed. A provider
@@ -229,7 +229,7 @@ func ReadCapabilities(rows []EvidenceRow, adapter, digest string, now time.Time)
 		if slot == nil {
 			continue
 		}
-		if *slot == nil || r.newerThan(**slot) {
+		if *slot == nil || r.preferredTo(**slot, now) {
 			*slot = &r
 		}
 		reading.Capability = r.Capability
@@ -243,6 +243,19 @@ func ReadCapabilities(rows []EvidenceRow, adapter, digest string, now time.Time)
 		}
 	}
 	return readings
+}
+
+// preferredTo compares contenders for one slot. A short check_failed
+// recorded during a longer cooldown cannot bring the next check forward.
+func (r EvidenceRow) preferredTo(other EvidenceRow, now time.Time) bool {
+	if r.Kind == EvidenceKindAttempt && !r.ExpiresAt.Equal(other.ExpiresAt) && (r.live(now) || other.live(now)) {
+		return r.outlasts(other)
+	}
+	return r.newerThan(other)
+}
+
+func (r EvidenceRow) outlasts(other EvidenceRow) bool {
+	return r.ExpiresAt.IsZero() || (!other.ExpiresAt.IsZero() && r.ExpiresAt.After(other.ExpiresAt))
 }
 
 // slotFor returns the field an understood, admitted row competes for, or nil
@@ -278,8 +291,9 @@ func (c *CapabilityReading) slotFor(r EvidenceRow, adapter, digest string, now t
 // an instant comes from an expiry, a freshness end or the admission of a
 // future-dated row (ObservedAt less the skew allowance). An end is inclusive, so
 // its change is the instant after it. A row that loses to another changes
-// nothing and is not named, and neither is the expiry of an attempt, which reads
-// the same past it. OtherAdapter is left out: it never counts for this route.
+// nothing and is not named. When the last live attempt expires the newest
+// historical attempt can become visible again. OtherAdapter is left out:
+// it never counts for this route.
 // Rows are one model's, as for ReadCapabilities.
 //
 // ponytail: re-reads the rows at each future candidate, so quadratic in a model's
@@ -355,14 +369,14 @@ func (r EvidenceRow) partition() evidencePartition {
 // reader at now or later and for one behind now by up to maxClockSkew: r is newer
 // and dated no later than now. A row dated inside the skew allowance does not
 // qualify yet, because a reader behind now does not admit it. Answers and flags
-// must also be valid now and for all of older's life; attempts stay readable
-// regardless of expiry.
+// must also be valid now and for all of older's life. Preserve a longer
+// attempt while even the slowest reader can still be holding it.
 func (r EvidenceRow) dominates(older EvidenceRow, now time.Time) bool {
 	if !r.newerThan(older) || r.ObservedAt.After(now) {
 		return false
 	}
 	if r.Kind == EvidenceKindAttempt {
-		return true
+		return !older.live(now.Add(-maxClockSkew)) || !older.outlasts(r)
 	}
 	return r.live(now) &&
 		(r.ExpiresAt.IsZero() || (!older.ExpiresAt.IsZero() && !r.ExpiresAt.Before(older.ExpiresAt)))

@@ -136,7 +136,7 @@ func TestMigrationConcurrentFreshStores(t *testing.T) {
 		}
 	}
 	for _, db := range []*sql.DB{a, b} {
-		assertMigrationVersions(t, db, "1,2,3,4")
+		assertMigrationVersions(t, db, "1,2,3,4,5")
 	}
 	assertMigrationSQL(t, a, "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('fingerprint_profiles','fingerprint_failures','capability_probes','capability_evidence','store_meta')", "5")
 	assertMigrationSQL(t, a, "SELECT COUNT(*) FROM store_meta", "1")
@@ -234,7 +234,7 @@ func TestMigrationRollbackAndRetry(t *testing.T) {
 	if err := runMigrationsWith(t.Context(), db, list); !errors.Is(err, boom) {
 		t.Fatalf("failed step = %v, want sentinel", err)
 	}
-	assertMigrationVersions(t, db, "1,2,3,4")
+	assertMigrationVersions(t, db, "1,2,3,4,5")
 	assertMigrationSQL(t, db, "SELECT COUNT(*) FROM sqlite_schema WHERE name='tentative'", "0")
 	assertMigrationSQL(t, db, "SELECT last_error FROM fingerprint_failures WHERE backend_id='p'", "seed")
 	assertMigrationSQL(t, db, "SELECT COUNT(*) FROM sqlite_schema WHERE name='custom_legacy_index'", "1")
@@ -245,7 +245,7 @@ func TestMigrationRollbackAndRetry(t *testing.T) {
 	if err := runMigrationsWith(t.Context(), db, list); err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationVersions(t, db, "1,2,3,4,7")
+	assertMigrationVersions(t, db, "1,2,3,4,5,7")
 	assertMigrationSQL(t, db, "SELECT value FROM tentative", "retried")
 	assertMigrationSQL(t, db, "SELECT last_error FROM fingerprint_failures WHERE backend_id='p'", "seed")
 }
@@ -314,10 +314,10 @@ func TestMigrationCurrentSchemaReadOnly(t *testing.T) {
 	if err := newMigrationStore(t.Context(), ro); err != nil {
 		t.Fatalf("current read-only schema: %v", err)
 	}
-	assertMigrationVersions(t, ro, "1,2,3,4")
+	assertMigrationVersions(t, ro, "1,2,3,4,5")
 	pending := migration{version: 7, description: "pending", fn: func(tx *sql.Tx) error { _, err := tx.Exec("CREATE TABLE forbidden (id INTEGER)"); return err }}
 	assertMigrationSQLiteError(t, runMigrationsWith(t.Context(), ro, []migration{pending}), 8)
-	assertMigrationVersions(t, ro, "1,2,3,4")
+	assertMigrationVersions(t, ro, "1,2,3,4,5")
 	assertMigrationSQL(t, ro, "SELECT COUNT(*) FROM sqlite_schema WHERE name='forbidden'", "0")
 }
 
@@ -408,7 +408,7 @@ func TestMigrationV3_OlderBinaryCoexists(t *testing.T) {
 	if err := newMigrationStore(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationVersions(t, db, "1,2,3,4")
+	assertMigrationVersions(t, db, "1,2,3,4,5")
 
 	// The older binary opens the newer schema, skips what it does not know, and
 	// still reads its row and writes a newer one. So does one that stops at V3.
@@ -418,7 +418,7 @@ func TestMigrationV3_OlderBinaryCoexists(t *testing.T) {
 	if err := runMigrationsWith(ctx, db, migrations[:3]); err != nil {
 		t.Fatalf("V3 binary on the new schema: %v", err)
 	}
-	assertMigrationVersions(t, db, "1,2,3,4")
+	assertMigrationVersions(t, db, "1,2,3,4,5")
 	got, err := oldStore.GetCapProbe(ctx, "local", "m", "tool_call")
 	if err != nil {
 		t.Fatal(err)
@@ -589,7 +589,7 @@ func TestMigrationV4_RepairsEarlierV3Store(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore on an earlier V3 store: %v", err)
 	}
-	assertMigrationVersions(t, db, "1,2,3,4")
+	assertMigrationVersions(t, db, "1,2,3,4,5")
 	assertMigrationSQL(t, db, "SELECT group_concat(name || ' ' || type || ' ' || \"notnull\", ', ') FROM pragma_table_info('listing_snapshots')",
 		"id INTEGER 0, key_version INTEGER 1, endpoint TEXT 1, account TEXT 1, started_at INTEGER 1, committed_at INTEGER 1, adapter TEXT 1")
 	assertMigrationSQL(t, db, "SELECT group_concat(name) FROM pragma_index_info('idx_capability_evidence_lookup')", "key_version,endpoint,model_name,observed_at")
@@ -630,7 +630,7 @@ func TestMigrationV4_RepairsEarlierV3Store(t *testing.T) {
 	if _, err := NewStore(ctx, db); err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	assertMigrationVersions(t, db, "1,2,3,4")
+	assertMigrationVersions(t, db, "1,2,3,4,5")
 }
 
 func TestMigrationV4_FreshStoreHasAdapter(t *testing.T) {
@@ -640,7 +640,7 @@ func TestMigrationV4_FreshStoreHasAdapter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationVersions(t, db, "1,2,3,4")
+	assertMigrationVersions(t, db, "1,2,3,4,5")
 	// The adapter column stays where V3 put it: V4 did not add a second one.
 	assertMigrationSQL(t, db, "SELECT group_concat(name) FROM pragma_table_info('listing_snapshots')", "id,key_version,endpoint,adapter,account,started_at,committed_at")
 	assertMigrationSQL(t, db, "SELECT group_concat(name) FROM pragma_index_info('idx_capability_evidence_lookup')", "key_version,endpoint,model_name,observed_at")
