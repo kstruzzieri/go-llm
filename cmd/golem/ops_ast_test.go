@@ -113,7 +113,7 @@ var opsClosedNames = map[string][]string{
 		"NewDestination", "NewDestinationGate", "NewDestinationManifest"},
 	goLLM + "agent": {"SanitizePreview", "UseCaseRequirements"},
 	"main": {"cappedField", "golemText", "keyRefusalRemedy", "loadDocumentFor", "modelsJSONInput", "newIndexRefusal", "parseQuietly", "realTermOps",
-		"sanitizeApprovalPreview", "termOps", "withErrno", "withLead"},
+		"sanitizeApprovalPreview", "termOps", "warnLiteralAPIKeys", "withErrno", "withLead"},
 }
 
 // scopedClosedNames closes security-sensitive packages per scope. Every entry
@@ -123,7 +123,7 @@ var scopedClosedNames = map[astScope]map[string][]string{
 		"os":      {"File", "Getenv", "Interrupt", "Signal"},
 		"syscall": {"Getpgrp", "Getsid", "SIGCONT", "SIGSTOP", "SIGTERM", "SIGTSTP", "SYS_GETSID"},
 		goLLM + "config": {
-			"CodeConfigDiscoveryInvalid", "CodeKeyReferenceRefused", "CodeParseError", "DefaultDocument",
+			"CodeConfigDiscoveryInvalid", "CodeKeyReferenceRefused", "CodeParseError", "Config", "DefaultDocument",
 			"Diagnostic", "DiagnosticOf", "Document", "ErrConfigNotFound", "InvalidUTF8Error", "LoadDocument",
 			"Origin", "OriginProgrammatic",
 		},

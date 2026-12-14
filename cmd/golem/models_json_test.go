@@ -666,22 +666,49 @@ func TestModelsJSONProviderKeySourceAndLiteralWarning(t *testing.T) {
 	for _, p := range snap.Providers {
 		byName[p.Name] = p
 	}
-	if p := byName["keyless"]; p.HasKey || p.KeySource != configview.KeySourceNone || len(p.KeyRefNames) != 0 {
-		t.Errorf("keyless = %+v, want HasKey=false KeySource=\"\" KeyRefNames=nil", p)
-	}
-	if p := byName["lit"]; !p.HasKey || p.KeySource != configview.KeySourceLiteral || len(p.KeyRefNames) != 0 {
-		t.Errorf("lit = %+v, want HasKey=true KeySource=literal KeyRefNames=nil", p)
-	}
-	if p := byName["ref"]; !p.HasKey || p.KeySource != configview.KeySourceEnvRef || !slices.Equal(p.KeyRefNames, []string{"MODELS_816_A", "MODELS_816_B"}) {
-		t.Errorf("ref = %+v, want HasKey=true KeySource=env_ref KeyRefNames=[MODELS_816_A MODELS_816_B]", p)
-	}
-
 	stderr := errOut.String()
-	wantWarn := `warning: provider "lit" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead`
-	if !strings.Contains(stderr, wantWarn) {
-		t.Errorf("stderr missing literal-key warning %q:\n%s", wantWarn, stderr)
+	cases := []struct {
+		provider      string
+		wantHasKey    bool
+		wantKeySource configview.KeySource
+		wantRefNames  []string
+		wantWarn      string
+	}{
+		{
+			provider:      "keyless",
+			wantHasKey:    false,
+			wantKeySource: configview.KeySourceNone,
+		},
+		{
+			provider:      "lit",
+			wantHasKey:    true,
+			wantKeySource: configview.KeySourceLiteral,
+			wantWarn:      `warning: provider "lit" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead`,
+		},
+		{
+			provider:      "ref",
+			wantHasKey:    true,
+			wantKeySource: configview.KeySourceEnvRef,
+			wantRefNames:  []string{"MODELS_816_A", "MODELS_816_B"},
+		},
 	}
-	if strings.Contains(stderr, `provider "ref"`) || strings.Contains(stderr, `provider "keyless"`) {
-		t.Errorf("stderr warned for non-literal provider:\n%s", stderr)
+	for _, tc := range cases {
+		t.Run(tc.provider, func(t *testing.T) {
+			p, ok := byName[tc.provider]
+			if !ok {
+				t.Fatalf("provider %q missing from snapshot", tc.provider)
+			}
+			if p.HasKey != tc.wantHasKey || p.KeySource != tc.wantKeySource || !slices.Equal(p.KeyRefNames, tc.wantRefNames) {
+				t.Errorf("%s = %+v, want HasKey=%v KeySource=%q KeyRefNames=%v",
+					tc.provider, p, tc.wantHasKey, tc.wantKeySource, tc.wantRefNames)
+			}
+			if tc.wantWarn != "" {
+				if got := strings.Count(stderr, tc.wantWarn); got != 1 {
+					t.Errorf("stderr count for %q = %d, want 1:\n%s", tc.wantWarn, got, stderr)
+				}
+			} else if strings.Contains(stderr, fmt.Sprintf("provider %q", tc.provider)) {
+				t.Errorf("stderr unexpectedly warned for %q:\n%s", tc.provider, stderr)
+			}
+		})
 	}
 }
