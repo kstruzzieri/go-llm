@@ -273,6 +273,7 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 	if err != nil {
 		return err
 	}
+	warnLiteralAPIKeys(errOut, nil, cfg)
 	// #477: plan and admit before bootstrap. Embedding is REQUIRED for
 	// indexing (unresolvable is fatal, unchanged); the summarize route joins
 	// the plan only under -progressive.
