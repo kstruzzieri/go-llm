@@ -15,6 +15,15 @@ import (
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
+func newMentionTestSession(t *testing.T, root string) *replSession {
+	t.Helper()
+	ws, _, err := buildWorkspaceTools(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &replSession{root: root, mentionWorkspace: ws}
+}
+
 func TestParseMentions(t *testing.T) {
 	accepted := []struct {
 		name   string
@@ -177,11 +186,9 @@ func TestExpandFileMentionContainmentAndSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sess := &replSession{
-		root: root,
-		secretMatcher: func(s string) bool {
-			return strings.Contains(s, configuredKey)
-		},
+	sess := newMentionTestSession(t, root)
+	sess.secretMatcher = func(s string) bool {
+		return strings.Contains(s, configuredKey)
 	}
 
 	t.Run("reads normal workspace file", func(t *testing.T) {
@@ -267,7 +274,7 @@ func TestExpandGitDiffMentions(t *testing.T) {
 	}
 	gitContextTestRun(t, repo, "add", "sub/child.go")
 
-	sess := &replSession{root: repo}
+	sess := newMentionTestSession(t, repo)
 
 	t.Run("@diff includes unstaged only", func(t *testing.T) {
 		exp, err := expandMentions(t.Context(), io.Discard, sess, "Review @diff")
@@ -290,7 +297,7 @@ func TestExpandGitDiffMentions(t *testing.T) {
 	})
 
 	t.Run("subdirectory root confines diff to workspace", func(t *testing.T) {
-		subSess := &replSession{root: filepath.Join(repo, "sub")}
+		subSess := newMentionTestSession(t, filepath.Join(repo, "sub"))
 		exp, err := expandMentions(t.Context(), io.Discard, subSess, "Review @diff")
 		if err != nil {
 			t.Fatalf("expandMentions(sub @diff): %v", err)
@@ -344,6 +351,111 @@ func TestExpandGitDiffMentions(t *testing.T) {
 	})
 }
 
+func TestExpandGitDiffMentionsScreenDeletedLines(t *testing.T) {
+	repo := gitContextTestRepo(t)
+	const oldValue = "SyntheticAlphaBeta1234567890Example"
+	const newValue = "SyntheticDeltaTheta1357924680Example"
+	const oldToken = "sk-" + "Example1234567890Synthetic"
+	gitContextTestCommit(t, repo, "sample.txt", "password="+oldValue+"\n"+oldToken+"\n", "before")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("password="+newValue+"\nordinary line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	patch := gitContextTestRun(t, repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--", "sample.txt")
+	sess := newMentionTestSession(t, repo)
+	sess.mentionRunGH = func(_ context.Context, args ...string) ([]byte, bool, error) {
+		if args[1] == "view" {
+			return []byte(`{"number":7,"title":"change"}`), false, nil
+		}
+		return []byte(patch), false, nil
+	}
+	for _, prompt := range []string{"@diff", "@staged", "@pr:7"} {
+		t.Run(prompt, func(t *testing.T) {
+			if prompt == "@staged" {
+				gitContextTestRun(t, repo, "add", "sample.txt")
+			}
+			exp, err := expandMentions(t.Context(), io.Discard, sess, prompt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, value := range []string{oldValue, newValue, oldToken} {
+				if strings.Contains(exp.Prompt, value) {
+					t.Error("a synthetic secret reached the prompt")
+				}
+			}
+			for _, line := range []string{"-password=[REDACTED_SECRET]", "-[REDACTED_SECRET]", "+password=[REDACTED_SECRET]", "+ordinary line"} {
+				if !strings.Contains(exp.Prompt, line) {
+					t.Errorf("missing patch line %q", line)
+				}
+			}
+			if exp.RedactedSpans != 3 {
+				t.Errorf("redactions = %d, want 3", exp.RedactedSpans)
+			}
+		})
+	}
+}
+
+func TestREPLMentionsRejectReplacedWorkspace(t *testing.T) {
+	config, root := writeRunLifecycleConfig(t)
+	stdin, stdout, stderr := runTestFiles(t)
+	checked := false
+	err := run([]string{"-config", config, "-root", root, "-no-session", "-no-auto-index", "-no-cap-probe", "-no-git-context"},
+		stdin, stdout, stderr, runHooks{afterSessionReady: func(sess *replSession) error {
+			// Switch directories before the very first mention. A workspace
+			// pinned on first use would silently accept the new directory.
+			if err := os.Rename(root, filepath.Join(t.TempDir(), "original")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("replacement"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sess.mentionRunGH = func(context.Context, ...string) ([]byte, bool, error) {
+				t.Error("gh ran in the replacement directory")
+				return nil, false, nil
+			}
+			for _, prompt := range []string{"@file:a.txt", "@diff", "@staged", "@pr:7"} {
+				exp, err := expandMentions(t.Context(), io.Discard, sess, prompt)
+				if err == nil || !strings.Contains(err.Error(), "workspace root changed") || exp.Prompt != "" {
+					t.Errorf("%s: want workspace root changed and no prompt, got %v", prompt, err)
+				}
+			}
+			checked = true
+			return nil
+		}})
+	if err != nil || !checked {
+		t.Fatalf("session startup: %v, checked=%t", err, checked)
+	}
+}
+
+func TestExpandPRMentionWorkspaceChangedDuringFetch(t *testing.T) {
+	for _, step := range []string{"view", "diff"} {
+		t.Run(step, func(t *testing.T) {
+			root := t.TempDir()
+			sess := newMentionTestSession(t, root)
+			sess.mentionRunGH = func(_ context.Context, args ...string) ([]byte, bool, error) {
+				switch args[1] {
+				case step:
+					if err := os.Rename(root, filepath.Join(t.TempDir(), "original")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(root, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case "diff":
+					t.Fatal("gh pr diff ran after the root changed")
+				}
+				return []byte(`{"number":7}`), false, nil
+			}
+			exp, err := expandMentions(t.Context(), io.Discard, sess, "@pr:7")
+			if err == nil || !strings.Contains(err.Error(), "workspace root changed") || exp.Prompt != "" {
+				t.Fatalf("want workspace root changed and no prompt, got %v", err)
+			}
+		})
+	}
+}
+
 func TestExpandPRMentionAndStrictExposure(t *testing.T) {
 	root := t.TempDir()
 	var gotArgs [][]string
@@ -360,16 +472,14 @@ func TestExpandPRMentionAndStrictExposure(t *testing.T) {
 		"",
 	}, "\n")
 
-	sess := &replSession{
-		root: root,
-		mentionRunGH: func(_ context.Context, args ...string) ([]byte, bool, error) {
-			cp := append([]string(nil), args...)
-			gotArgs = append(gotArgs, cp)
-			if len(args) >= 2 && args[1] == "view" {
-				return []byte(metaJSON), false, nil
-			}
-			return []byte(prDiff), false, nil
-		},
+	sess := newMentionTestSession(t, root)
+	sess.mentionRunGH = func(_ context.Context, args ...string) ([]byte, bool, error) {
+		cp := append([]string(nil), args...)
+		gotArgs = append(gotArgs, cp)
+		if len(args) >= 2 && args[1] == "view" {
+			return []byte(metaJSON), false, nil
+		}
+		return []byte(prDiff), false, nil
 	}
 
 	var notice strings.Builder
@@ -398,6 +508,7 @@ func TestExpandPRMentionAndStrictExposure(t *testing.T) {
 	// and suspends reusable /auto-edits grants.
 	replSess := newSessionedTestSession(t, &recipeExecTestCaller{}, root, "user:pr-strict")
 	replSess.root = root
+	replSess.mentionWorkspace = sess.mentionWorkspace
 	replSess.profile = golemruntime.ProfileTrusted
 	replSess.allowWrite = true
 	replSess.strictApproval = true
@@ -472,12 +583,10 @@ func TestREPLMentionExpansionRecallAndOneShotExclusion(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = rt.Close() })
 
-	sess := &replSession{
-		root:     root,
-		runtime:  rt,
-		orch:     orch,
-		maxSteps: 16,
-	}
+	sess := newMentionTestSession(t, root)
+	sess.runtime = rt
+	sess.orch = orch
+	sess.maxSteps = 16
 
 	// REPL: bad mention fails without running turn or recording recall; good
 	// mention expands in prompt while recording the original line in recall.

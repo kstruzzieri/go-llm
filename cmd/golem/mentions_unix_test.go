@@ -56,7 +56,7 @@ func TestGitDiffMentionsNeverRunNestedRepositoryCommands(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, prompt := range []string{"Review @diff", "Review @staged"} {
-			if _, err := expandMentions(t.Context(), io.Discard, &replSession{root: repo}, prompt); err != nil {
+			if _, err := expandMentions(t.Context(), io.Discard, newMentionTestSession(t, repo), prompt); err != nil {
 				t.Fatalf("expandMentions(%q): %v", prompt, err)
 			}
 		}
@@ -74,7 +74,7 @@ func TestGitDiffMentionsNeverRunNestedRepositoryCommands(t *testing.T) {
 		repo, sub, marker := nestedRepoFixture(t, "f.txt diff=nested\n", "diff.nested.textconv")
 		// Move the nested HEAD: unstaged for @diff, then staged for @staged.
 		gitContextTestCommit(t, sub, "f.txt", "two\n", "two")
-		sess := &replSession{root: repo}
+		sess := newMentionTestSession(t, repo)
 		for _, step := range []struct{ prompt, stage string }{
 			{"Review @diff", ""},
 			{"Review @staged", "sub"},
@@ -118,7 +118,7 @@ func TestGitDiffMentionLeavesIndexUntouched(t *testing.T) {
 		return sha256.Sum256(data)
 	}
 	before := index()
-	exp, err := expandMentions(t.Context(), io.Discard, &replSession{root: repo}, "Review @diff")
+	exp, err := expandMentions(t.Context(), io.Discard, newMentionTestSession(t, repo), "Review @diff")
 	if err != nil {
 		t.Fatalf("expandMentions: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestMentionFailuresNeverShowToolOutput(t *testing.T) {
 		// prefix; fakeGitOnPath answers the host-git probe's argv[1] itself.
 		fakeGitOnPath(t, `if [ "$5" = "--version" ]; then echo 'git version 2.56.0'; exit 0; fi`+"\n"+
 			"printf '"+leak+"\\n' >&2\nexit 128\n")
-		_, err := expandMentions(t.Context(), io.Discard, &replSession{root: fakeGitRoot(t)}, "Review @diff")
+		_, err := expandMentions(t.Context(), io.Discard, newMentionTestSession(t, fakeGitRoot(t)), "Review @diff")
 		want := "@diff failed: git rev-parse --show-toplevel did not succeed; run it in the workspace to see why"
 		if got := line(err); got != want {
 			t.Errorf("line = %q, want %q", got, want)
@@ -156,14 +156,16 @@ func TestMentionFailuresNeverShowToolOutput(t *testing.T) {
 	t.Run("git older than the lazy-fetch floor is named", func(t *testing.T) {
 		fakeGitOnPath(t, `if [ "$5" = "--version" ]; then echo 'git version 2.44.0'; exit 0; fi`+"\n"+
 			"printf 'unknown option: --no-lazy-fetch\\n' >&2\nexit 129\n")
-		_, err := expandMentions(t.Context(), io.Discard, &replSession{root: fakeGitRoot(t)}, "Review @staged")
+		_, err := expandMentions(t.Context(), io.Discard, newMentionTestSession(t, fakeGitRoot(t)), "Review @staged")
 		if got, want := line(err), "@staged failed: Git 2.44 is older than 2.45"; got != want {
 			t.Errorf("line = %q, want %q", got, want)
 		}
 	})
 
 	gh := func(run func(context.Context, ...string) ([]byte, bool, error)) error {
-		_, err := expandMentions(t.Context(), io.Discard, &replSession{root: t.TempDir(), mentionRunGH: run}, "Review @pr:12")
+		sess := newMentionTestSession(t, t.TempDir())
+		sess.mentionRunGH = run
+		_, err := expandMentions(t.Context(), io.Discard, sess, "Review @pr:12")
 		return err
 	}
 	for _, tc := range []struct {
@@ -224,10 +226,12 @@ func TestMentionFailuresNeverShowToolOutput(t *testing.T) {
 	t.Run("an expired gh deadline is an interruption, not a gh failure", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 		defer cancel()
-		_, err := expandMentions(ctx, io.Discard, &replSession{root: t.TempDir(), mentionRunGH: func(ctx context.Context, _ ...string) ([]byte, bool, error) {
+		sess := newMentionTestSession(t, t.TempDir())
+		sess.mentionRunGH = func(ctx context.Context, _ ...string) ([]byte, bool, error) {
 			<-ctx.Done()
 			return nil, false, ctx.Err()
-		}}, "Review @pr:12")
+		}
+		_, err := expandMentions(ctx, io.Discard, sess, "Review @pr:12")
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want the deadline in its chain", err)
 		}
@@ -272,7 +276,7 @@ func TestMentionSecretsCrossingACutNeverReachThePrompt(t *testing.T) {
 			t.Fatal(err)
 		}
 		gitContextTestRun(t, repo, "add", "--", "keys.txt")
-		exp, err := expandMentionsWithLimits(t.Context(), io.Discard, &replSession{root: repo}, "Review @staged", limits)
+		exp, err := expandMentionsWithLimits(t.Context(), io.Discard, newMentionTestSession(t, repo), "Review @staged", limits)
 		checkCut(t, exp, err)
 	})
 
@@ -302,7 +306,7 @@ func TestMentionSecretsCrossingACutNeverReachThePrompt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		exp, err := expandMentionsWithLimits(t.Context(), io.Discard, &replSession{root: root}, "Review @pr:7", limits)
+		exp, err := expandMentionsWithLimits(t.Context(), io.Discard, newMentionTestSession(t, root), "Review @pr:7", limits)
 		checkCut(t, exp, err)
 		if exp.ForeignExposure != "mention:pr" || !strings.Contains(exp.Prompt, "PR #7: keys") {
 			t.Errorf("the fake gh's pull request was not rendered: exposure %q\n%s", exp.ForeignExposure, exp.Prompt)
@@ -315,12 +319,13 @@ func TestMentionSecretsCrossingACutNeverReachThePrompt(t *testing.T) {
 		env := "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1,200 @@\n" + strings.Repeat("+PADDING=0123456789\n", 200)
 		whole := env + keyDiff
 		cut := strings.Index(whole, keyBody) + 100 // inside the key
-		sess := &replSession{root: t.TempDir(), mentionRunGH: func(_ context.Context, args ...string) ([]byte, bool, error) {
+		sess := newMentionTestSession(t, t.TempDir())
+		sess.mentionRunGH = func(_ context.Context, args ...string) ([]byte, bool, error) {
 			if args[1] == "view" {
 				return []byte(`{"title":"t"}`), false, nil
 			}
 			return []byte(whole[:cut]), true, nil
-		}}
+		}
 		exp, err := expandMentions(t.Context(), io.Discard, sess, "Review @pr:7")
 		checkCut(t, exp, err)
 		if !strings.Contains(exp.Prompt, mentionWithheldDiffLine) || strings.Contains(exp.Prompt, "PADDING") {
@@ -336,12 +341,13 @@ func TestMentionSecretsCrossingACutNeverReachThePrompt(t *testing.T) {
 			t.Fatal(err)
 		}
 		var notice strings.Builder
-		sess := &replSession{root: t.TempDir(), mentionRunGH: func(_ context.Context, args ...string) ([]byte, bool, error) {
+		sess := newMentionTestSession(t, t.TempDir())
+		sess.mentionRunGH = func(_ context.Context, args ...string) ([]byte, bool, error) {
 			if args[1] == "view" {
 				return []byte(`{"title":"t","body":` + string(body) + `}`), false, nil
 			}
 			return nil, false, nil
-		}}
+		}
 		exp, err := expandMentions(t.Context(), &notice, sess, "Review @pr:7")
 		if err != nil {
 			t.Fatalf("expandMentions: %v", err)
@@ -362,7 +368,7 @@ func TestPRMentionWithoutGHIsNamed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = expandMentions(t.Context(), io.Discard, &replSession{root: root}, "Review @pr:12")
+	_, err = expandMentions(t.Context(), io.Discard, newMentionTestSession(t, root), "Review @pr:12")
 	if got, want := describeFailure(err).line("inline mention could not be expanded"), "@pr:12 failed: gh is unavailable"; got != want {
 		t.Errorf("line = %q, want %q", got, want)
 	}

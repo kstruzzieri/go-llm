@@ -1833,7 +1833,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		retrieveRequested = retrieveRequested || rr.suppressNotice
 	}
-	tools, err := buildTools(root, nil)
+	workspace, tools, err := buildWorkspaceTools(root)
 	if err != nil {
 		return err
 	}
@@ -2369,6 +2369,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		tools:            tools,
 		baseSystem:       baseSystem,
 		root:             root,
+		mentionWorkspace: workspace,
 		stdinTerminal:    stdinTerm,
 		undoPending:      undoPending,
 		summarizeModel:   summarizeModel,

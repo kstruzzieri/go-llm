@@ -43,7 +43,7 @@ const (
 	maxContextValueBytes       = 64 * 1024
 	maxContextBytes            = 256 * 1024
 	maxCorrelationIDBytes      = 256
-	maxForeignExposureBytes    = 128
+	maxForeignExposureBytes    = conversation.MaxExposureFirstBytes
 )
 
 // SessionStore loads and saves complete stateful-thread snapshots. Load must
@@ -672,7 +672,7 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 	}
 	request := agent.Request{
 		Goal:     goal,
-		System:   turnSystem(snap.system, turn.Instructions),
+		System:   turn.SystemPrompt(snap.system),
 		Tools:    turnTools,
 		MaxSteps: turnMaxSteps,
 		Budget:   snap.budget,
@@ -681,9 +681,10 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 		// The thread id is the conversation's stable identity, so every turn
 		// of one thread reaches the provider under one session id (#533).
 		// A stateless turn sends its Turn.SessionID instead, if any (#911).
-		SessionID:  turnSessionID(turn),
-		Advisory:   turn.Advisory,
-		SystemKeys: turn.SystemKeys,
+		SessionID:       turnSessionID(turn),
+		Advisory:        turn.Advisory,
+		SystemKeys:      turn.SystemKeys,
+		ForeignExposure: turn.ForeignExposure,
 		// Strictness is inherited from an enclosing run through ctx, so the
 		// exempt names are set even when this runtime is not strict (#584).
 		StrictApproval: r.strictApproval,
@@ -699,18 +700,6 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 		request.History = thread.history()
 		request.HistorySummary = thread.summary()
 		request.PriorExposure = thread.priorExposure()
-	}
-	if turn.ForeignExposure != "" {
-		var prior agent.Exposure
-		if request.PriorExposure != nil {
-			prior = *request.PriorExposure
-		}
-		prior.Recorded = true
-		prior.Foreign = true
-		if prior.First == "" {
-			prior.First = conversation.BoundExposureFirst(turn.ForeignExposure)
-		}
-		request.PriorExposure = &prior
 	}
 	result, err := snap.orchestrator.RunWithVerifier(runCtx, request, observer, turnVerifier)
 	if !r.retainReasoning {
@@ -895,11 +884,14 @@ func turnSessionID(turn Turn) string {
 	return turn.SessionID
 }
 
-func turnSystem(base, instructions string) string {
-	if instructions == "" {
+// SystemPrompt combines the host's base prompt with this turn's instructions
+// as Run does, before the agent adds its trust contract. A host recording a
+// trace can supply a base prompt with its private canary removed.
+func (t Turn) SystemPrompt(base string) string {
+	if t.Instructions == "" {
 		return base
 	}
-	return base + instructionsDelimiter + instructions
+	return base + instructionsDelimiter + t.Instructions
 }
 
 func turnGoal(turn Turn) (string, error) {

@@ -675,6 +675,8 @@ Interactive REPL prompts (including expanded slash recipe goals, but not `-p` on
 
 All expanded mentions are bounded (64 KiB per item, 128 KiB total, up to 16 unique mentions per turn), screened against configured provider credentials (fail-closed refusal without echoing the secret) and `secretscan` patterns (redacted before the content is cut to its bound and framed; when `git` or `gh` output itself runs past the bound, its unfinished last line and any key block left without its END line are dropped and the diff ends with a truncation line), and enclosed in a fresh unguessable `promptfence` block minted after content is finalized. Arrow-up recall stores the original unexpanded prompt line. When `git` or `gh` fails, the REPL names the step in its own words and never prints the tool's output; run the named command in the workspace to read it.
 
+Golem checks that the workspace directory is still the one it opened at startup. If you move or replace it, restart Golem in the intended directory. Secret screening covers both added and removed lines in local and pull request diffs. When you resume a conversation with no exposure record, adding a PR keeps `history` as the first source and records both unknown and foreign exposure.
+
 ## Calls, caching and cost
 
 This section lists every model call Golem makes, what turns each one off, and where it appears in `/context`. It then covers how provider prompt caching interacts with those calls and how to read the usage and cost lines. The figures are built from the token counts providers report. They are estimates, not a bill.

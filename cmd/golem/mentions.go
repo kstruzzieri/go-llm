@@ -287,6 +287,15 @@ func expandMentions(ctx context.Context, out io.Writer, sess *replSession, promp
 	return exp, err
 }
 
+// File reads use the workspace pinned at startup. Git and gh use pathnames,
+// so check that same identity around their work and between commands.
+func (sess *replSession) verifyMentionRoot() error {
+	if err := sess.mentionWorkspace.VerifyRoot(); err != nil {
+		return errors.New("workspace root changed")
+	}
+	return nil
+}
+
 func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSession, prompt string, limits mentionLimits) (mentionExpansion, error) {
 	refs, err := parseMentions(prompt)
 	if err != nil {
@@ -295,7 +304,7 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 	if len(refs) == 0 {
 		return mentionExpansion{Prompt: prompt}, nil
 	}
-	if sess == nil || sess.root == "" {
+	if sess == nil || sess.root == "" || sess.mentionWorkspace == nil {
 		return mentionExpansion{}, errors.New("workspace root is unavailable for inline mentions")
 	}
 
@@ -314,6 +323,9 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 		if err := ctx.Err(); err != nil {
 			return mentionExpansion{}, err
 		}
+		if err := sess.verifyMentionRoot(); err != nil {
+			return mentionExpansion{}, err
+		}
 		var (
 			raw      string
 			external bool
@@ -321,11 +333,9 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 		)
 		switch ref.kind {
 		case mentionFile:
-			raw, rerr = resolveFileMention(ctx, sess.root, ref.arg)
-		case mentionDiff:
-			raw, rerr = resolveGitDiffMention(ctx, sess.root, false, limits.perItemBytes)
-		case mentionStaged:
-			raw, rerr = resolveGitDiffMention(ctx, sess.root, true, limits.perItemBytes)
+			raw, rerr = resolveFileMention(ctx, sess.mentionWorkspace, ref.arg)
+		case mentionDiff, mentionStaged:
+			raw, rerr = resolveGitDiffMention(ctx, sess, ref.kind == mentionStaged, limits.perItemBytes)
 		case mentionPR:
 			var bodySpans int
 			raw, bodySpans, rerr = resolvePRMention(ctx, sess, ref.arg, limits.perItemBytes)
@@ -337,6 +347,9 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 		}
 		if rerr != nil {
 			return mentionExpansion{}, rerr
+		}
+		if err := sess.verifyMentionRoot(); err != nil {
+			return mentionExpansion{}, err
 		}
 
 		// Screen full content before truncation so a secret at or across a
@@ -417,6 +430,10 @@ func screenMentionContent(sess *replSession, ref mentionRef, content string) (st
 	if sess != nil && sess.secretMatcher != nil && sess.secretMatcher(content) {
 		return "", 0, fmt.Errorf("%s refused: content matches a configured credential", gitContextText(ref.label()))
 	}
+	if ref.kind == mentionDiff || ref.kind == mentionStaged || ref.kind == mentionPR {
+		redacted, count := secretscan.RedactDiff(content)
+		return redacted, count, nil
+	}
 	findings := secretscan.Scan(content)
 	if len(findings) == 0 {
 		return content, 0, nil
@@ -451,7 +468,7 @@ func truncateMentionContent(s string, maxBytes int) (string, bool) {
 	return truncateProjectContextPrefix(s, maxBytes-len(marker)) + marker, true
 }
 
-func resolveFileMention(ctx context.Context, root, rawPath string) (string, error) {
+func resolveFileMention(ctx context.Context, ws *tools.Workspace, rawPath string) (string, error) {
 	if rawPath == "" {
 		return "", errors.New("@file requires a workspace-relative path")
 	}
@@ -471,13 +488,6 @@ func resolveFileMention(ctx context.Context, root, rawPath string) (string, erro
 		return "", fmt.Errorf("@file:%s refused: credential path", gitContextText(rawPath))
 	}
 
-	ws, err := tools.NewWorkspace(root)
-	if err != nil {
-		return "", fmt.Errorf("@file:%s failed: workspace unavailable", gitContextText(rawPath))
-	}
-	if err := ws.VerifyRoot(); err != nil {
-		return "", fmt.Errorf("@file:%s failed: workspace root changed", gitContextText(rawPath))
-	}
 	argsJSON, err := json.Marshal(struct {
 		Path string `json:"path"`
 	}{Path: rawPath})
@@ -497,7 +507,8 @@ func resolveFileMention(ctx context.Context, root, rawPath string) (string, erro
 	return res.Content, nil
 }
 
-func resolveGitDiffMention(ctx context.Context, root string, staged bool, maxBytes int) (string, error) {
+func resolveGitDiffMention(ctx context.Context, sess *replSession, staged bool, maxBytes int) (string, error) {
+	root := sess.root
 	label := "@diff"
 	if staged {
 		label = "@staged"
@@ -533,6 +544,9 @@ func resolveGitDiffMention(ctx context.Context, root string, staged bool, maxByt
 	if _, err := workspacePrefix(toplevel, root); err != nil {
 		return "", fmt.Errorf("%s refused: workspace is outside repository root", label)
 	}
+	if err := sess.verifyMentionRoot(); err != nil {
+		return "", err
+	}
 	if key, _, err := gitLocalFilterDriver(gitCtx, "git", root); err != nil {
 		return "", fmt.Errorf("%s refused: git safety precheck failed", label)
 	} else if key != "" {
@@ -561,6 +575,9 @@ func resolveGitDiffMention(ctx context.Context, root string, staged bool, maxByt
 	stderr := &capWriter{max: gitContextStderrCap}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = gitContextWaitDelay
+	if err := sess.verifyMentionRoot(); err != nil {
+		return "", err
+	}
 	if err := cmd.Run(); err != nil {
 		return "", gitMentionFailure(gitCtx, label, "git diff")
 	}
@@ -637,6 +654,9 @@ func resolvePRMention(ctx context.Context, sess *replSession, num string, maxByt
 		return "", 0, fmt.Errorf("@pr:%s failed: malformed PR metadata", num)
 	}
 
+	if err := sess.verifyMentionRoot(); err != nil {
+		return "", 0, err
+	}
 	diffRaw, diffCut, err := run([]string{"pr", "diff", num}, maxBytes+1)
 	if err != nil {
 		return "", 0, ghMentionFailure(prCtx, num, "diff", err)

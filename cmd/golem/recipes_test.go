@@ -1012,10 +1012,12 @@ func TestRecipeReadOnlyTurnTraceHashesOfferedTools(t *testing.T) {
 	}
 	fileTools := tools.NewFileToolsForWorkspace(ws)
 	extras := []agent.Tool{tools.MemorySearch{}, tools.NewWriteFile(ws, nil)}
-	caller := &recipeExecTestCaller{}
+	caller := &captureCaller{answer: "done"}
+	inputs := systemInputs{allowWrite: true}
 	orch := agent.New(caller, agent.ContextManager{})
 	rt, err := golemruntime.New(t.Context(), golemruntime.Options{
 		Root: root, Profile: golemruntime.ProfileTrusted, Tools: extras, Orchestrator: orch,
+		System: composeSystem(inputs),
 	})
 	if err != nil {
 		t.Fatalf("golem.New: %v", err)
@@ -1028,6 +1030,7 @@ func TestRecipeReadOnlyTurnTraceHashesOfferedTools(t *testing.T) {
 	}
 	sess := &replSession{
 		profile: golemruntime.ProfileTrusted, root: root, runtime: rt, orch: orch, obs: obs,
+		sysInputs: inputs, baseSystem: composeSystem(inputs),
 		tools: append(slices.Clone(fileTools), extras...), readToolCount: len(fileTools),
 		allowWrite: true, maxSteps: 16,
 		recipes: map[string]recipe.Recipe{"architect": {
@@ -1038,12 +1041,12 @@ func TestRecipeReadOnlyTurnTraceHashesOfferedTools(t *testing.T) {
 	if err := runREPL(t.Context(), newScannerSource(strings.NewReader("/architect\n"), io.Discard), &out, nil, sess); err != nil {
 		t.Fatalf("runREPL: %v", err)
 	}
-	if len(caller.toolNames) != 1 || !slices.Contains(caller.toolNames[0], "memory_search") || slices.Contains(caller.toolNames[0], "write_file") {
-		t.Fatalf("provider was offered %v, want one read-only request that keeps memory_search", caller.toolNames)
+	if !slices.Contains(caller.tools, "memory_search") || slices.Contains(caller.tools, "write_file") {
+		t.Fatalf("provider was offered %v, want one read-only request that keeps memory_search", caller.tools)
 	}
 	// Expected from what the provider received, never from the code under test.
 	var offered []agent.Tool
-	for _, name := range caller.toolNames[0] {
+	for _, name := range caller.tools {
 		for _, tool := range sess.tools {
 			if tool.Spec().Name == name {
 				offered = append(offered, tool)
@@ -1061,13 +1064,17 @@ func TestRecipeReadOnlyTurnTraceHashesOfferedTools(t *testing.T) {
 	var rec struct {
 		Request struct {
 			ToolSchemaHash string `json:"tool_schema_hash"`
+			System         string `json:"system"`
 		} `json:"request"`
 	}
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		t.Fatal(err)
 	}
 	if want := toolSchemaHash(offered); rec.Request.ToolSchemaHash != want {
-		t.Errorf("trace tool hash = %q, want %q (the hash of %v)", rec.Request.ToolSchemaHash, want, caller.toolNames[0])
+		t.Errorf("trace tool hash = %q, want %q (the hash of %v)", rec.Request.ToolSchemaHash, want, caller.tools)
+	}
+	if !strings.Contains(caller.system, "recipe read_only: true") || rec.Request.System != caller.system {
+		t.Error("trace and provider must include the same read-only turn instructions")
 	}
 }
 

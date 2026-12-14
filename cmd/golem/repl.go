@@ -58,9 +58,10 @@ type replSession struct {
 	// -scratch so /allow-write can say promotion stays startup-bound;
 	// lateStore is the checkpoint store /allow-write opened (nil when
 	// -allow-write owned it at startup, whose store main.go closes itself).
-	root          string
-	stdinTerminal bool // real stdin is a TTY; required for live privilege expansion
-	sysInputs     systemInputs
+	root             string
+	mentionWorkspace *tools.Workspace
+	stdinTerminal    bool // real stdin is a TTY; required for live privilege expansion
+	sysInputs        systemInputs
 
 	// Live sources of the startup view's notes (#857), set at startup:
 	// undoPending is the interrupted-undo checkpoint count (negative when it
@@ -857,7 +858,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	if turnReadOnly && (sess.allowWrite || sess.allowExec || sess.mcpAttached) {
 		turnInstructions = "This turn is running in read-only mode (recipe read_only: true). Only read-only inspection tools are available; do not attempt to modify files or execute commands."
 	}
-	res, runErr := sess.runtime.Run(runCtx, golemruntime.Turn{
+	turn := golemruntime.Turn{
 		ThreadID:     threadID,
 		SessionID:    sessionID,
 		RunID:        runID,
@@ -873,7 +874,8 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		ReadOnly:          turnReadOnly,
 		MaxSteps:          turnMaxSteps,
 		ForeignExposure:   opts.foreignExposure,
-	}, sess.machine.sink())
+	}
+	res, runErr := sess.runtime.Run(runCtx, turn, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
 	// interrupt or provider error must stay undoable. The error is joined
 	// with the run error below, after the session-persistence demotion, so
@@ -1028,7 +1030,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		}
 		meta := agenttrace.TraceMeta{
 			Goal:                      req.Goal,
-			System:                    req.System,
+			System:                    turn.SystemPrompt(req.System),
 			HistorySummary:            req.HistorySummary,
 			History:                   req.History,
 			MaxSteps:                  req.MaxSteps,
