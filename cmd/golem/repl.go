@@ -1487,7 +1487,7 @@ func strictExposure(ctx context.Context, sess *replSession) (line string, suspen
 	case err != nil:
 		return "exposure: unknown (could not read the record)", true
 	case !exp.Exposed():
-		return "exposure: clean (files and command output are not tracked)", false
+		return "exposure: clean (command output counts only when Seatbelt or bwrap allows network)", false
 	}
 	foreign, label := exposureSource(exp)
 	line = "exposure: unknown"

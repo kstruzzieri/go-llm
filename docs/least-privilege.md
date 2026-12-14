@@ -328,8 +328,8 @@ Opt-in `-strict-approval` suspends reusable approvals once a conversation is exp
 
 What exposes a conversation, and where that can happen today, are the reach tables in [docs/golem.md](golem.md#what-exposes-a-conversation). The limits:
 
-- Workspace files and command output, including a page a command such as `curl` fetches, do not expose a conversation.
-- A live CLI MCP session runs on the host and is never network-narrowed. In the CLI, native narrowing applies only to exposure from accepted `/consult` advice or a resumed exposed or legacy conversation, because a native session refuses the MCP flags.
+- Workspace files, host command output (including a page a command such as `curl` fetches) and network-denied command output do not expose a conversation. A command result does when Seatbelt or bwrap allowed network at launch (#819).
+- A live CLI MCP session runs on the host and is never network-narrowed. In the CLI, native narrowing follows exposure from a network-allowed command result, accepted `/consult` advice or a resumed exposed or legacy conversation. A native session refuses the MCP flags.
 - A background job that is already running keeps its network, and a command approved while the conversation was clean runs as approved.
 - On bwrap, pathname Unix sockets inside the workspace stay reachable from a narrowed command.
 - Recalled memory records, and files an exposed conversation wrote, read as workspace content to a later clean conversation.
