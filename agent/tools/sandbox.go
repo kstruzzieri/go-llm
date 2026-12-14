@@ -274,6 +274,12 @@ type sandboxApproval struct {
 
 // outputOrigin follows the approved policy, including any network narrowing.
 // Host approvals are zero-valued. Only native policies can grant network here.
+// It applies to every result returned after a command was handed to its
+// backend, whether that is output, a timeout, a cancellation or a failed run:
+// a server that stalls a command until its timeout must not keep the
+// conversation clean (#819).
+// ponytail: a refusal before spawn is counted too, because a runner does not
+// report whether it spawned. Add that to execResult if the over-count matters.
 func (s sandboxApproval) outputOrigin() agent.Origin {
 	if s.allowNetwork {
 		return agent.OriginForeign

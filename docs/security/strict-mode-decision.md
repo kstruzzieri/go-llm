@@ -74,7 +74,8 @@ The raw transcripts are not committed.
 These are the limits of the reach in the [exposure tables in docs/golem.md](../golem.md#what-exposes-a-conversation):
 
 - Workspace files, host command output (including a page fetched with `curl`), network-denied command output and post-write verifier output do not expose a conversation. A poisoned workspace file does not suspend approvals.
-- Under #819, Seatbelt or Bubblewrap granting network access at launch makes `run_command` output foreign, including scratch runs. For background jobs, exposure starts on admission of a `command_status` or `command_tail` result. The launch receipt alone has no effect. The policy applies even if the command never contacts a server.
+- Under #819, Seatbelt or Bubblewrap granting network access at launch makes a `run_command` result foreign, including scratch runs and a command that timed out, was canceled or failed to run. For background jobs, exposure starts on admission of a `command_status`, `command_tail` or `stop_command` result, or of a start canceled during launch. The launch receipt alone has no effect. The policy applies even if the command never contacts a server.
+- A command result that `-interceptors` blocks records no exposure, because the model never reads it. Files the command wrote stay in the workspace and read as workspace content.
 - `delegate_code` and `dispatch` keep running unprompted in an exposed conversation. The agent-memory writes, `agent_memory_create` and `agent_memory_promote`, ask there (PR #815).
 - A live CLI MCP session runs on the host and is never network-narrowed: a command approved after an MCP read prompts once and then has the host's full network.
 - A background job that is already running keeps the network it started with.

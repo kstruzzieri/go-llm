@@ -288,7 +288,7 @@ func (t *StartCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.T
 	st, err := t.manager.startWrapped(ctx, t.backendFor(pp), spec, bgCwdDisplay(pp.dirLabel), nil)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return startCanceled(err), nil
+			return abandonedStart(err, pp), nil
 		}
 		return errResult(err.Error()), nil
 	}
@@ -327,7 +327,7 @@ func (t *StartCommand) invokeScratched(ctx context.Context, pp execPending, spec
 	if err != nil {
 		session.discard()
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return startCanceled(err), nil
+			return abandonedStart(err, pp), nil
 		}
 		return errResult(err.Error()), nil
 	}
@@ -341,6 +341,15 @@ func (t *StartCommand) invokeScratched(ctx context.Context, pp execPending, spec
 // model only here (#576).
 func startCanceled(err error) agent.ToolResult {
 	return execErr("start canceled", notesOf(err))
+}
+
+// abandonedStart is startCanceled once the manager had the start: the process
+// may have spawned and been reaped, so the result takes the origin of the
+// policy pp was approved to start under (#819).
+func abandonedStart(err error, pp execPending) agent.ToolResult {
+	res := startCanceled(err)
+	res.Origin = pp.sandbox.outputOrigin()
+	return res
 }
 
 // renderStartPreview is the human approval preview for start_command — kept
@@ -541,8 +550,8 @@ func (t *StopCommand) Effect() agent.Effect {
 	}
 }
 
-// Origin declares this tool's observations workspace-local (#436 spec D4):
-// detectors tag, never block, what it returns.
+// Origin is the default for errors. A stop result carries the job's origin,
+// as command_status does for the same state, exit code and notes (#819).
 func (*StopCommand) Origin() agent.Origin { return agent.OriginWorkspace }
 
 // Plan resolves the handle to a live snapshot for the approval preview. An
@@ -574,18 +583,20 @@ func (t *StopCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.To
 	if strings.TrimSpace(args.Handle) == "" {
 		return errResult("handle is required"), nil
 	}
+	// Read the origin before stopping: a finished job can leave retention.
+	_, origin, _ := t.manager.statusWithOrigin(args.Handle)
 	st, err := t.manager.Stop(ctx, args.Handle)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			// Early return by contract: the kill is already issued; the manager
 			// finishes reaping on its own.
 			content, truncated := renderStopResult(st)
-			return agent.ToolResult{Content: content, Truncated: truncated}, nil
+			return agent.ToolResult{Content: content, Truncated: truncated, Origin: origin}, nil
 		}
 		return errResult(err.Error()), nil
 	}
 	content, truncated := renderStopResult(st)
-	return agent.ToolResult{Content: content, Truncated: truncated}, nil
+	return agent.ToolResult{Content: content, Truncated: truncated, Origin: origin}, nil
 }
 
 // renderStopPreview is the human approval preview for stop_command:

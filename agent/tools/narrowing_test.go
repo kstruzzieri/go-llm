@@ -30,14 +30,24 @@ var seatbeltNet = SandboxConfig{
 }
 
 // variantRunner records the policy of the backend it was bound into and
-// counts its runs; it never spawns.
+// counts its runs; it never spawns. fail, when set, ends each run the way a
+// launched command can: "timeout", "canceled" or "failed".
 type variantRunner struct {
 	cfg   SandboxConfig
 	calls atomic.Int32
+	fail  string
 }
 
 func (r *variantRunner) Run(context.Context, execSpec) (execResult, error) {
 	r.calls.Add(1)
+	switch r.fail {
+	case "timeout":
+		return execResult{TimedOut: true, Notes: []string{"post-run note"}}, context.DeadlineExceeded
+	case "canceled":
+		return execResult{}, context.Canceled
+	case "failed":
+		return execResult{}, errors.New("cleanup refused")
+	}
 	return execResult{Stdout: []byte("ran")}, nil
 }
 
@@ -609,42 +619,47 @@ func commandOriginCases() []commandOriginCase {
 }
 
 // TestSandboxCommandExposure follows two commands in one run. The first
-// result must carry foreign provenance even when strict approval is off.
+// result must carry foreign provenance even when strict approval is off, and
+// however the command ended: a timeout, a cancellation and a failed run count
+// by the policy they ran under, as output does.
 func TestSandboxCommandExposure(t *testing.T) {
 	for _, tc := range commandOriginCases() {
 		for _, scratch := range []bool{false, true} {
 			for _, strict := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/scratch=%t/strict=%t", tc.name, scratch, strict), func(t *testing.T) {
-					f := newNarrowFixture(t, tc.cfg, scratch)
-					ap := &freshYes{}
-					script := callScript("run_command", narrowRaw)
-					script = []agent.ModelResult{script[0], script[0], script[1]}
-					res, err := agent.New(&proposalRunCaller{responses: script}, agent.ContextManager{}).Run(
-						t.Context(), agent.Request{Goal: "run twice", Tools: []agent.Tool{f.rc}, Approver: ap, StrictApproval: strict}, nil)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if len(res.ToolCalls) != 2 || len(ap.previews) != 2 {
-						t.Fatalf("calls = %+v, previews = %q", res.ToolCalls, ap.previews)
-					}
-					want := agent.Exposure{Recorded: true}
-					if tc.want == agent.OriginForeign {
-						want.Foreign, want.First = true, "tool:run_command"
-					}
-					// containment: STRICT-10
-					if res.Exposure != want {
-						t.Errorf("exposure = %+v, want %+v", res.Exposure, want)
-					}
-					fresh := 0
-					if strict && tc.want == agent.OriginForeign {
-						fresh = 1
-					}
-					denied, original := int(f.builds.deniedCalls()), int(f.original.calls.Load())
-					if ap.fresh != fresh || denied != fresh || original != 2-fresh {
-						t.Errorf("fresh prompts = %d, denied runs = %d, original runs = %d, want %d, %d, %d",
-							ap.fresh, denied, original, fresh, fresh, 2-fresh)
-					}
-				})
+				for _, end := range []string{"", "timeout", "canceled", "failed"} {
+					t.Run(fmt.Sprintf("%s/scratch=%t/strict=%t/end=%s", tc.name, scratch, strict, end), func(t *testing.T) {
+						f := newNarrowFixture(t, tc.cfg, scratch)
+						f.original.fail = end
+						ap := &freshYes{}
+						script := callScript("run_command", narrowRaw)
+						script = []agent.ModelResult{script[0], script[0], script[1]}
+						res, err := agent.New(&proposalRunCaller{responses: script}, agent.ContextManager{}).Run(
+							t.Context(), agent.Request{Goal: "run twice", Tools: []agent.Tool{f.rc}, Approver: ap, StrictApproval: strict}, nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if len(res.ToolCalls) != 2 || len(ap.previews) != 2 {
+							t.Fatalf("calls = %+v, previews = %q", res.ToolCalls, ap.previews)
+						}
+						want := agent.Exposure{Recorded: true}
+						if tc.want == agent.OriginForeign {
+							want.Foreign, want.First = true, "tool:run_command"
+						}
+						// containment: STRICT-10
+						if res.Exposure != want {
+							t.Errorf("exposure = %+v, want %+v", res.Exposure, want)
+						}
+						fresh := 0
+						if strict && tc.want == agent.OriginForeign {
+							fresh = 1
+						}
+						denied, original := int(f.builds.deniedCalls()), int(f.original.calls.Load())
+						if ap.fresh != fresh || denied != fresh || original != 2-fresh {
+							t.Errorf("fresh prompts = %d, denied runs = %d, original runs = %d, want %d, %d, %d",
+								ap.fresh, denied, original, fresh, fresh, 2-fresh)
+						}
+					})
+				}
 			}
 		}
 	}
@@ -862,6 +877,8 @@ func TestStartCommandVariantStateMismatchInterleaved(t *testing.T) {
 
 // Read both jobs after the suspension state changes. Neither the manager's
 // default policy nor the reader's current policy describes both jobs.
+// stop_command reports the same state, exit code and notes as command_status,
+// so it reads with the same origin.
 func TestSandboxJobOutputOrigin(t *testing.T) {
 	for _, tc := range commandOriginCases() {
 		for _, scratch := range []bool{false, true} {
@@ -893,7 +910,7 @@ func TestSandboxJobOutputOrigin(t *testing.T) {
 						t.Fatal(err)
 					}
 					raw := json.RawMessage(fmt.Sprintf(`{"handle":%q}`, job.Handle))
-					for _, read := range []agent.Tool{NewCommandStatus(m), NewCommandTail(m)} {
+					for _, read := range []agent.Tool{NewCommandStatus(m), NewCommandTail(m), NewStopCommand(m)} {
 						res := mustInvoke(t, read, raw)
 						if read.Spec().Name == "command_tail" && !strings.Contains(res.Content, "job output") {
 							t.Errorf("missing job output: %q", res.Content)
@@ -903,6 +920,36 @@ func TestSandboxJobOutputOrigin(t *testing.T) {
 							t.Errorf("%s job %d: origin = %s, want %s, result %q", read.Spec().Name, i, res.Origin, want, res.Content)
 						}
 					}
+				}
+			})
+		}
+	}
+}
+
+// A start canceled after the manager took it may have spawned and been
+// reaped, so its result counts by the policy it was approved to start under.
+func TestSandboxAbandonedStartOrigin(t *testing.T) {
+	for _, tc := range commandOriginCases() {
+		for _, scratch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/scratch=%t", tc.name, scratch), func(t *testing.T) {
+				f := newNarrowFixture(t, tc.cfg, scratch)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				proc := newFakeProc(originalPID)
+				f.starter.fn = func(execSpec, io.Writer, io.Writer) (backgroundProcess, error) {
+					cancel() // between spawn and registration
+					return proc, nil
+				}
+				mustPlan(t, f.sc, json.RawMessage(narrowRaw))
+				res, err := f.sc.Invoke(ctx, json.RawMessage(narrowRaw))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !res.IsError || !strings.Contains(res.Content, "start canceled") || res.Origin != tc.want {
+					t.Errorf("abandoned start = %+v, want a canceled start with origin %s", res, tc.want)
+				}
+				if proc.killCount() == 0 || len(f.sc.manager.List()) != 0 {
+					t.Errorf("abandoned start: kills = %d, jobs = %d, want a reaped process and no job", proc.killCount(), len(f.sc.manager.List()))
 				}
 			})
 		}

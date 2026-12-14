@@ -559,16 +559,19 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) (agent.Too
 	runCtx, cancelRun := context.WithTimeout(ctx, pp.timeout)
 	res, runErr := t.runnerFor(pp).Run(runCtx, spec)
 	cancelRun()
-	if runErr != nil {
-		if res.TimedOut {
-			return execErr(fmt.Sprintf("command timed out after %s", pp.timeout), res.Notes), nil
-		}
-		if errors.Is(runErr, context.Canceled) {
-			return execErr("command canceled", res.Notes), nil
-		}
-		return execErr("command failed to run: "+runErr.Error(), res.Notes), nil
+	var out agent.ToolResult
+	switch {
+	case runErr == nil:
+		out = agent.ToolResult{Content: formatExecResult(res)}
+	case res.TimedOut:
+		out = execErr(fmt.Sprintf("command timed out after %s", pp.timeout), res.Notes)
+	case errors.Is(runErr, context.Canceled):
+		out = execErr("command canceled", res.Notes)
+	default:
+		out = execErr("command failed to run: "+runErr.Error(), res.Notes)
 	}
-	return agent.ToolResult{Content: formatExecResult(res), Origin: pp.sandbox.outputOrigin()}, nil
+	out.Origin = pp.sandbox.outputOrigin()
+	return out, nil
 }
 
 // variant returns the network-denied variant of t's backend (#584): nil for a
@@ -601,6 +604,15 @@ func (t *RunCommand) invokeScratched(ctx context.Context, pp execPending, spec e
 		// execution.
 		return errResult("scratch snapshot failed; command not run: " + err.Error()), nil
 	}
+	out := t.runScratched(ctx, pp, session, rewritten)
+	out.Origin = pp.sandbox.outputOrigin()
+	return out, nil
+}
+
+// runScratched runs the command in its prepared session and renders the
+// outcome. Every return follows the hand-off to the backend, so the caller
+// stamps them all with one origin.
+func (t *RunCommand) runScratched(ctx context.Context, pp execPending, session *scratchSession, rewritten execSpec) agent.ToolResult {
 	runCtx, cancelRun := context.WithTimeout(ctx, pp.timeout)
 	res, runErr := t.runnerFor(pp).Run(runCtx, rewritten)
 	cancelRun()
@@ -608,9 +620,9 @@ func (t *RunCommand) invokeScratched(ctx context.Context, pp execPending, spec e
 	if ctx.Err() != nil {
 		session.discard()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return execErr("scratch effect budget exhausted; result discarded", res.Notes), nil
+			return execErr("scratch effect budget exhausted; result discarded", res.Notes)
 		}
-		return execErr("command canceled", res.Notes), nil
+		return execErr("command canceled", res.Notes)
 	}
 	if t.scratchRT.beforeCapture != nil {
 		t.scratchRT.beforeCapture()
@@ -621,22 +633,22 @@ func (t *RunCommand) invokeScratched(ctx context.Context, pp execPending, spec e
 	if ctx.Err() != nil {
 		session.discard()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return execErr("scratch effect budget exhausted; result discarded", res.Notes), nil
+			return execErr("scratch effect budget exhausted; result discarded", res.Notes)
 		}
-		return execErr("command canceled", res.Notes), nil
+		return execErr("command canceled", res.Notes)
 	}
 	summary := renderScratchResultLine(t.scratchRT, session.id)
 
 	if runErr != nil {
 		if res.TimedOut {
-			return execErr(summary+fmt.Sprintf("command timed out after %s", pp.timeout), res.Notes), nil
+			return execErr(summary+fmt.Sprintf("command timed out after %s", pp.timeout), res.Notes)
 		}
 		if errors.Is(runErr, context.Canceled) {
-			return execErr(summary+"command canceled", res.Notes), nil
+			return execErr(summary+"command canceled", res.Notes)
 		}
-		return execErr(summary+"command failed to run: "+runErr.Error(), res.Notes), nil
+		return execErr(summary+"command failed to run: "+runErr.Error(), res.Notes)
 	}
-	return agent.ToolResult{Content: summary + formatExecResult(res), Origin: pp.sandbox.outputOrigin()}, nil
+	return agent.ToolResult{Content: summary + formatExecResult(res)}
 }
 
 // renderScratchResultLine is the bounded scratch-first line every scratched

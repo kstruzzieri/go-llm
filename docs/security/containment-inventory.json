@@ -5587,7 +5587,7 @@
     {
       "id": "STRICT-10",
       "source": "issue-819:13",
-      "requirement": "Seatbelt and bwrap command output, including scratch and background status and tail reads, is foreign when the launch policy allows network. Host and network-denied output stays local. Strict approval asks fresh and narrows the next command (#819).",
+      "requirement": "Seatbelt and bwrap command results, including scratch, a timeout, a cancellation or a failed run, and background status, tail and stop reads, are foreign when the launch policy allows network. Host and network-denied results stay local. Strict approval asks fresh and narrows the next command (#819).",
       "status": "verified",
       "owner": "",
       "layer": "focused",
@@ -5613,7 +5613,9 @@
       ],
       "mutations": [
         "M-559",
-        "M-560"
+        "M-560",
+        "M-561",
+        "M-562"
       ],
       "artifacts": []
     },
