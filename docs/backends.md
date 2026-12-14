@@ -78,7 +78,10 @@ do **not** include `/v1`; go-llm appends it.
 Keep the secret out of the file: set `api_key` to a `${ENV_VAR}` reference and
 export the variable. go-llm expands it when the config loads and fails fast if the
 variable is unset or empty, so a missing key surfaces as a clear config error
-rather than a remote 401. Literal keys still work, but `${ENV_VAR}` is recommended.
+rather than a remote 401. Literal keys still work, but `${ENV_VAR}` is
+recommended; Golem prints a startup warning on stderr naming any provider whose
+`api_key` is stored as plain text (never the value) and stays quiet for
+`${ENV_VAR}` and keyless providers.
 
 **Working-directory configs cannot use `${ENV_VAR}` keys.** A `models.json`
 found only because it sits in the current directory is refused with error code

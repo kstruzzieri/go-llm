@@ -1337,6 +1337,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
+	warnLiteralAPIKeys(stderr, spacer, cfg)
 	loaded := cfg != nil
 	autoDBPath, autoWorkspaceID, autoErr := indexDBPathForWorkspace(os.Getenv, root)
 

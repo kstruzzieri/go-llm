@@ -30,6 +30,23 @@ const (
 	EligibilityUnknown    Eligibility = "unknown"
 )
 
+// KeySource describes the form of a provider's configured api_key.
+// KeySourceNone ("") means no api_key is configured and is omitted on the
+// v1 wire so keyless providers remain byte-identical to the frozen v1
+// golden contract.
+type KeySource string
+
+const (
+	// KeySourceNone indicates the provider has no api_key configured.
+	// It is the zero value and omitted on the v1 wire.
+	KeySourceNone KeySource = ""
+	// KeySourceLiteral indicates api_key is stored as plain text in the config.
+	KeySourceLiteral KeySource = "literal"
+	// KeySourceEnvRef indicates api_key expands one or more ${NAME}
+	// environment variable references.
+	KeySourceEnvRef KeySource = "env_ref"
+)
+
 // DocSnapshot is the document-side input to Build, extracted by the caller
 // from a config.Document (or assembled programmatically).
 type DocSnapshot struct {
@@ -153,14 +170,19 @@ type ModelSummary struct {
 
 // ProviderSummary is one provider card. Endpoint is normalized to
 // scheme://host[:port] — never userinfo, path, query, or fragment. HasKey is
-// presence only; the key value never crosses this boundary.
+// presence only, KeySource names the configured key's form ("literal" or
+// "env_ref", omitted when HasKey is false), and KeyRefNames lists the
+// referenced ${NAME} environment variable names in reference order for
+// env_ref keys. The key value never crosses this boundary.
 type ProviderSummary struct {
-	Name          string `json:"name"`
-	Endpoint      string `json:"endpoint,omitempty"`
-	APIFormat     string `json:"api_format,omitempty"`
-	HasKey        bool   `json:"has_key"`
-	SlotDiscovery bool   `json:"slot_discovery"`
-	Reachable     *bool  `json:"reachable,omitempty"` // null = no inventory data
+	Name          string    `json:"name"`
+	Endpoint      string    `json:"endpoint,omitempty"`
+	APIFormat     string    `json:"api_format,omitempty"`
+	HasKey        bool      `json:"has_key"`
+	KeySource     KeySource `json:"key_source,omitempty"`
+	KeyRefNames   []string  `json:"key_ref_names,omitempty"`
+	SlotDiscovery bool      `json:"slot_discovery"`
+	Reachable     *bool     `json:"reachable,omitempty"` // null = no inventory data
 }
 
 // Diagnostic carries a FIXED code plus a bounded subject (use case, selector,
@@ -260,11 +282,21 @@ func Build(in BuildInput) Snapshot {
 
 	for _, name := range sortedKeys(cfg.Providers) {
 		p := cfg.Providers[name]
+		var keySource KeySource
+		var keyRefNames []string
+		if names := cfg.APIKeyRefNames(name); len(names) > 0 {
+			keySource = KeySourceEnvRef
+			keyRefNames = names
+		} else if p.APIKey != "" {
+			keySource = KeySourceLiteral
+		}
 		ps := ProviderSummary{
 			Name:          name,
 			Endpoint:      normalizeEndpoint(p.BaseURL),
 			APIFormat:     p.APIFormat,
 			HasKey:        p.APIKey != "",
+			KeySource:     keySource,
+			KeyRefNames:   keyRefNames,
 			SlotDiscovery: p.SlotDiscovery,
 		}
 		if r, ok := reach[name]; ok {

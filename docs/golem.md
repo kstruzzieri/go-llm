@@ -208,7 +208,10 @@ user config directory. A config found at `./models.json` cannot use `${NAME}`
 `api_key` references: the load fails with `key_reference_refused` before any
 environment lookup, and Golem prints `pass -config ./models.json to use this
 file's key references, or set GO_LLM_CONFIG`. Literal keys and the other
-sources are unchanged. An `openai-compat` provider with an `api_key` never runs
+sources are unchanged. When any provider in `models.json` carries a plain-text
+literal `api_key`, Golem prints a startup warning on stderr naming the provider
+(never the value) and recommending a `${NAME}` reference; `${NAME}` references
+and keyless providers stay quiet. An `openai-compat` provider with an `api_key` never runs
 the loopback port scan (8080-8090); only its configured URL is probed, through
 the destination guard, and `-base-url` points it at another port.
 
