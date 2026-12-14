@@ -326,7 +326,7 @@ By default Trusted commands run on the host with your filesystem and network aut
 golem -root /path/to/project -allow-write -allow-exec -strict-approval
 ```
 
-While the conversation is clean nothing changes: session grants and `/auto-edits` approve as before. Once it is exposed, Golem consults no approval grant. Every approval the run needs, the post-write verifier's included, asks about that one call, `[y/N]` only: `a` is not offered and denies, a yes approves that call alone, and no answer creates a grant. A run with no one to ask is denied instead, though no one-shot run can become exposed today (see the second table below). `delegate_code` and `dispatch` keep running unprompted. `agent_memory_create` and `agent_memory_promote` ask while the conversation is exposed. The note prompt shows the note with each line marked `|`, then its size. A note over the 4096-byte limit is not shown: the prompt gives only its size, and the note is not saved whatever the answer. The promote prompt shows `promote agent memory record <id> to <kind>`. In a clean conversation they never ask. A yes never overrides an existing refusal, such as a native sandbox's git-metadata refusal.
+While the conversation is clean nothing changes: session grants and `/auto-edits` approve as before. Once it is exposed, Golem consults no approval grant. Every approval the run needs, the post-write verifier's included, asks about that one call, `[y/N]` only: `a` is not offered and denies, a yes approves that call alone, and no answer creates a grant. If there is no one to ask, Golem denies the call. This includes one-shot runs with `-allow-tool`. `delegate_code` and `dispatch` keep running unprompted. `agent_memory_create` and `agent_memory_promote` ask while the conversation is exposed. The note prompt shows the note with each line marked `|`, then its size. A note over the 4096-byte limit is not shown: the prompt gives only its size, and the note is not saved whatever the answer. The promote prompt shows `promote agent memory record <id> to <kind>`. In a clean conversation they never ask. A yes never overrides an existing refusal, such as a native sandbox's git-metadata refusal.
 
 The prompt opens with one line naming the first source that exposed the conversation:
 
@@ -337,15 +337,17 @@ reusable approvals suspended: this conversation's provenance is unknown (history
 
 The source is shown as one line with terminal controls made visible, because an MCP tool name comes from the server; `history` means history Golem has no record for, and foreign content with no recorded source shows no parentheses. On the host runtime the prompt for `run_command`, `start_command` or post-write verification adds `network is not confined`: an approved command there still has your network authority. The preview, the interceptor risk line and the harness file notice appear as they would otherwise.
 
+**Command output can expose the conversation.** When Seatbelt or Bubblewrap allows network access, Golem treats a `run_command` result as foreign, including in scratch mode. Even a local test command can fetch dependencies, so the policy at launch decides this for every command. A command that timed out, was canceled or failed to run counts the same way, because a server can stall a command until its timeout. Golem does not inspect traffic. For a background job, the launch receipt alone leaves the conversation clean. Reading the job with `command_status`, `command_tail` or `stop_command` uses its original launch policy, even after the job exits. A start canceled while Golem was launching it counts too. Once Golem admits the result, `/grants` names the first source, for example `exposure: foreign (command_tail)`.
+
 **Network narrowing on a native sandbox.** With `-sandbox seatbelt` or `-sandbox bwrap` and `-sandbox-network allowed`, strict approval narrows the network policy for commands approved after exposure. A `run_command` (scratch included), a `start_command` or a post-write verification approved while the conversation is exposed runs on a copy of the session's policy with network denied, and its prompt's `sandbox:` line shows that copy: `network=denied` on Seatbelt, `network=ip-denied` on Bubblewrap, where a pathname Unix socket inside the workspace stays reachable as it does for every `ip-denied` command. Nothing else changes, and nothing falls back to the original policy: if the copy cannot be built, the call fails. A command approved while the conversation was clean runs as approved, network included, and a background job that is already running keeps its network. A command whose conversation changed state between its prompt and its run is refused with `approval state changed; retry`. Startup checks the copy as it checks the backend itself: with `-strict-approval` and `-sandbox-network allowed`, a host that cannot run the network-denied copy stops startup with an error before any config, store or session is touched. The `permissions:` line's `limits=` then ends with `strict approval denies network to commands once a conversation is exposed`, and on Bubblewrap with `pathname Unix sockets reachable inside the shared workspace remain a channel` after it. A native session with network denied has nothing to narrow, and a host session has no OS boundary to narrow, so only the host session's prompt says `network is not confined`.
 
 For library hosts, narrowing follows each command tool's own backend, not the runtime's option: a natively sandboxed command tool whose policy allows network narrows in any strict run that is exposed. That includes a tool named in `agent.Request.StrictExempt`, which changes only whether a tool that declares it needs no approval is asked, not where a command runs. `golem.New` validates the copy only when `StrictApproval` is set and its own `Sandbox` is native and allows network; with strict approval off, a native session is not refused for it. A runtime whose own policy is host validates none of its tools' copies at start, so such a tool whose copy cannot be built fails at its first narrowed command, again without falling back.
 
-The flag does not select the Trusted profile, because it only narrows what approvals can do. The `permissions:` line (under `-v` and in `/status`) adds `strict-approval=on (exposed by MCP results, accepted /consult advice or unrecorded history)` after `verification=`. There is no in-session toggle in this version. `-p` and the AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) accept the flag, where it has no effect today beyond the startup check of the network-denied variant, which can still refuse startup on a host that cannot build it (see the second table below).
+The flag does not select the Trusted profile. The `permissions:` line (under `-v` and in `/status`) adds `strict-approval=on (exposed by MCP results, accepted /consult advice, command output when Seatbelt or bwrap allows network, or unrecorded history)` after `verification=`. There is no in-session toggle. AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) accept the flag and remain unaffected.
 
 **Seeing the state.** With the flag, `/grants` adds one line after the grant count:
 
-- `exposure: clean (files and command output are not tracked)`
+- `exposure: clean (command output counts only when Seatbelt or bwrap allows network)`
 - `exposure: foreign (<source>)` or `exposure: unknown (<source>)`, with the source named as in the prompt
 - `exposure: unknown (could not read the record)` when the stored record could not be read
 - `exposure: clean (--no-session: each turn starts fresh)` under `-no-session`
@@ -381,7 +383,10 @@ Reach is narrow. A row marked **limit** is content you did not write that still 
 | `/consult` advice that is blocked, previewed, staged or dropped | no | the model never saw it |
 | History with no valid record | yes, unknown (`history`) | saved before this version, or by a store that drops the record |
 | `read_file`, `search`, `glob`, `list`, `retrieve`, memory search | no | **limit:** a poisoned workspace file does not trigger this |
-| `run_command`, `start_command`, `command_tail`, verifier output | no | **limit:** `curl` output does not trigger this |
+| `run_command` result, including scratch, with network allowed by Seatbelt or bwrap | yes, foreign | the launch policy permits outside content, even if the command never connects, times out, is canceled or fails to run |
+| `command_status`, `command_tail` or `stop_command` for a job launched with network allowed by Seatbelt or bwrap | yes, foreign | the job keeps its launch policy; a start canceled during launch counts the same way |
+| Host or network-denied command output, including background reads | no | **limit:** even a page fetched on the host counts as workspace content |
+| `start_command` receipt, post-write verifier output | no | these remain workspace observations |
 | The `dispatch` and `delegate_code` result envelope | no, itself | anything a child run admits counts directly |
 | MCP tool catalog text | no | **limit:** pinned by the operator and flattened |
 | `/trust`-approved project context | no | approved by exact digest |
@@ -395,17 +400,15 @@ Reach is narrow. A row marked **limit** is content you did not write that still 
 
 | Surface | Can it become exposed? | How |
 |---|---|---|
-| Interactive REPL | yes | an approved MCP call, `/consult` advice a run accepts, or resuming a conversation with no valid record |
-| One-shot `-p` | no | `-allow-tool` refuses MCP tools, `-p` runs with no session, `/consult` is REPL-only, and every built-in tool declares its origin |
+| Interactive REPL | yes | An MCP result, accepted `/consult` advice, network-allowed native command output or resuming exposed or unrecorded history |
+| One-shot `-p` | yes | `-allow-tool run_command` or a read of a job started via `-allow-tool start_command` can admit network-allowed native output. Later calls that require approval are denied for the rest of that run. |
 | AgentFlow modes | no | they use workspace-origin tools only and do not run through the session runtime |
 | `dispatch` children | no | limited to five read-only workspace tools |
-| A library host such as Firn | yes | its own foreign or undeclared tools, once it opts in; not through a runtime whose own sandbox option is native |
-
-A REPL session with no MCP tools and no `/consult` that started on this version never triggers it.
+| A library host such as Firn | yes | Network-allowed native command output, or foreign or undeclared tools where the host permits them |
 
 Strict approval governs actions, not what reaches the model: once a conversation is exposed, its content still goes to the configured model provider, hosted or local, on every later turn. The [workflow evaluation and decision record](security/strict-mode-decision.md) lists the limits of this reach, including this one, with the measured prompt counts.
 
-A native `-sandbox` narrows the sources further. Golem refuses `-mcp-stdio` and `-mcp-http` there, along with `-agent-memory`, `-delegate` and `-dispatch`, so a native session becomes exposed only through `/consult` advice, which needs configured consultants and `-interceptors`, or by resuming an exposed or legacy conversation, including one an MCP tool exposed in an earlier host session. Those are the cases network narrowing covers in the CLI. A live MCP session always runs on the host, with no OS network boundary, so it gets no network narrowing: a `git push` after an MCP read prompts once and then has your full network.
+A native sandbox refuses `-mcp-stdio`, `-mcp-http`, `-agent-memory`, `-delegate` and `-dispatch`. Alongside command output, accepted `/consult` advice and resuming an exposed or legacy conversation can trigger network narrowing. A live CLI MCP session runs on the host. An approved `git push` after an MCP read still has the host's full network access.
 
 ## Native command sandbox (-sandbox)
 
@@ -1463,7 +1466,7 @@ On a terminal, Golem quotes control characters in streamed answers, thinking, to
 
 ## Interceptors and secret detection
 
-`-interceptors` adds the deterministic injection detectors from `agent/interceptor` for the session, including dispatch children. Workspace content that looks like an instruction ("ignore previous instructions", a zero-width character, a base64-encoded phrase) is tagged for the model and counted toward a per-turn risk score; the same content coming back from an MCP tool is blocked before the model reads it. Interactive tool-call and plan-lock prompts show the score (`interceptor risk 30`); when a prompt offers `a`, a high score is a reason to prefer `y`. Verifier approval prompts cannot show the score. Risk scores are informational and do not suspend existing session grants. Successful REPL and `-p` stderr footers append ` · risk 30` to summarize the completed turn. Dispatch child scores remain scoped to each child's existing `risk_score` envelope field and are not added to the parent score. Machine stdout schemas do not change. The three injection detectors do not flag raw model output. The feature is off by default. #517 measured the detectors and Secrets and kept both opt-in: the detectors have no measured benefit yet and block more than 1 in 100 benign MCP observations in the two i18n strata (i18n-cldr-annotations and i18n-gemoji), Secrets blocks more than that on ordinary benign files and a secret-shaped fixture in a write ends the run, and the model-quality capture waits for a proposed flip. The [decision record](security/interceptor-defaults-decision.md) has the evidence. Argument invariants, egress labels and scoped-child refusal reporting are not part of this opt-in: they always run (see below), and their findings use the same prompt risk line and stderr footer.
+`-interceptors` adds the deterministic injection detectors from `agent/interceptor` for the session, including dispatch children. Workspace content that looks like an instruction ("ignore previous instructions", a zero-width character, a base64-encoded phrase) is tagged for the model and counted toward a per-turn risk score; the same content in a foreign result, including network-allowed native command output or an MCP result, is blocked before the model reads it. Interactive tool-call and plan-lock prompts show the score (`interceptor risk 30`); when a prompt offers `a`, a high score is a reason to prefer `y`. Verifier approval prompts cannot show the score. Risk scores are informational and do not suspend existing session grants. Successful REPL and `-p` stderr footers append ` · risk 30` to summarize the completed turn. Dispatch child scores remain scoped to each child's existing `risk_score` envelope field and are not added to the parent score. Machine stdout schemas do not change. The three injection detectors do not flag raw model output. The feature is off by default. #517 measured the detectors and Secrets and kept both opt-in: the detectors have no measured benefit yet and block more than 1 in 100 benign MCP observations in the two i18n strata (i18n-cldr-annotations and i18n-gemoji), Secrets blocks more than that on ordinary benign files and a secret-shaped fixture in a write ends the run, and the model-quality capture waits for a proposed flip. The [decision record](security/interceptor-defaults-decision.md) has the evidence. Argument invariants, egress labels and scoped-child refusal reporting are not part of this opt-in: they always run (see below), and their findings use the same prompt risk line and stderr footer.
 
 Golem's always-on guards separately report actual native workspace refusals from scoped
 dispatch children through `ChildScopeDenials`. Each affected child produces one
@@ -1867,6 +1870,10 @@ the last line of the stream.
 **Non-interactive tool authorization.** `-allow-tool NAME` mounts and
 auto-approves one exact built-in gated tool. It is repeatable, requires `-p`,
 and creates no session grants — authorization lasts for the process only.
+
+With [strict approval](#strict-approval--strict-approval), once a run admits
+command output from Seatbelt or bwrap with network allowed, even a named
+tool is denied if it requires approval.
 
 It does not cover writes to agent instruction and harness configuration files: a `write_file` or `edit_file` call for one is denied even when the tool is named, with `golem: denied <tool>: harness file, -allow-tool does not cover it (<reason>)` on stderr. See [Harness files always prompt](#harness-files-always-prompt).
 
