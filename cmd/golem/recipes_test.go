@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/tools"
@@ -998,6 +999,75 @@ func TestRecipeExecutionHintsReadOnlyEnforcesAndRestores(t *testing.T) {
 	}
 	if sess.recipeExec != nil {
 		t.Errorf("sess.recipeExec was not cleared after turn: %+v", sess.recipeExec)
+	}
+}
+
+// A read-only turn keeps library read-only extras mounted, so its trace must
+// hash the tools the provider was offered, not the four reads alone.
+func TestRecipeReadOnlyTurnTraceHashesOfferedTools(t *testing.T) {
+	root := t.TempDir()
+	ws, err := tools.NewWorkspace(root)
+	if err != nil {
+		t.Fatalf("NewWorkspace: %v", err)
+	}
+	fileTools := tools.NewFileToolsForWorkspace(ws)
+	extras := []agent.Tool{tools.MemorySearch{}, tools.NewWriteFile(ws, nil)}
+	caller := &recipeExecTestCaller{}
+	orch := agent.New(caller, agent.ContextManager{})
+	rt, err := golemruntime.New(t.Context(), golemruntime.Options{
+		Root: root, Profile: golemruntime.ProfileTrusted, Tools: extras, Orchestrator: orch,
+	})
+	if err != nil {
+		t.Fatalf("golem.New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	t.Setenv("XDG_DATA_HOME", t.TempDir()) // a trace folder no other test writes to
+	obs, err := newObserv(os.Getenv, root, true, false, time.Now)
+	if err != nil {
+		t.Fatalf("newObserv: %v", err)
+	}
+	sess := &replSession{
+		profile: golemruntime.ProfileTrusted, root: root, runtime: rt, orch: orch, obs: obs,
+		tools: append(slices.Clone(fileTools), extras...), readToolCount: len(fileTools),
+		allowWrite: true, maxSteps: 16,
+		recipes: map[string]recipe.Recipe{"architect": {
+			Version: 1, Name: "architect", Description: "Read-only review.", Goal: "Analyze.", ReadOnly: true,
+		}},
+	}
+	var out strings.Builder
+	if err := runREPL(t.Context(), newScannerSource(strings.NewReader("/architect\n"), io.Discard), &out, nil, sess); err != nil {
+		t.Fatalf("runREPL: %v", err)
+	}
+	if len(caller.toolNames) != 1 || !slices.Contains(caller.toolNames[0], "memory_search") || slices.Contains(caller.toolNames[0], "write_file") {
+		t.Fatalf("provider was offered %v, want one read-only request that keeps memory_search", caller.toolNames)
+	}
+	// Expected from what the provider received, never from the code under test.
+	var offered []agent.Tool
+	for _, name := range caller.toolNames[0] {
+		for _, tool := range sess.tools {
+			if tool.Spec().Name == name {
+				offered = append(offered, tool)
+			}
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(obs.traceDir, "*.json"))
+	if len(files) != 1 {
+		t.Fatalf("trace files = %d, want 1; out:\n%s", len(files), out.String())
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		Request struct {
+			ToolSchemaHash string `json:"tool_schema_hash"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if want := toolSchemaHash(offered); rec.Request.ToolSchemaHash != want {
+		t.Errorf("trace tool hash = %q, want %q (the hash of %v)", rec.Request.ToolSchemaHash, want, caller.toolNames[0])
 	}
 }
 

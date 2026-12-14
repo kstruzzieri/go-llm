@@ -270,6 +270,17 @@ func readOnlyTurnTools(fileTools, snapTools []agent.Tool) []agent.Tool {
 	return out
 }
 
+// ReadOnlyTurnTools returns the tools a Turn with ReadOnly set is offered from
+// the current snapshot, in request order: the runtime-owned reads, then the
+// retained library extras. A host describes such a turn with it (hashing the
+// tool schemas for a trace, say) instead of repeating the runtime's rule. It
+// calls no tool method and, like EffectivePermissions, works after Close.
+func (r *Runtime) ReadOnlyTurnTools() []agent.Tool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return readOnlyTurnTools(r.fileTools, r.snap.tools)
+}
+
 // isReadOnlyTurnExtra reports whether a mounted extra tool is strictly
 // read-only and safe to retain during a read-only turn. The check is by
 // concrete library type on the unfloored tool, never by name or declared

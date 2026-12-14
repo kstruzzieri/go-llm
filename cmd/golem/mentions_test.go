@@ -107,6 +107,29 @@ func TestParseMentions(t *testing.T) {
 	}
 }
 
+func TestDropDanglingTail(t *testing.T) {
+	const key = "-----BEGIN PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----\n"
+	for _, tc := range []struct{ name, in, want string }{
+		{"empty", "", ""},
+		{"no line finished", "partial", ""},
+		{"whole lines kept", "a\nb\n", "a\nb\n"},
+		{"unfinished last line dropped", "a\nghp_half", "a\n"},
+		{"whole key kept", "a\n" + key, "a\n" + key},
+		{"whole key then unfinished line", "a\n" + key + "tail", "a\n" + key},
+		{"key without END dropped from its line", "a\n+-----BEGIN PRIVATE KEY-----\n+body\n", "a\n"},
+		{"key cut on its BEGIN line", "a\n-----BEGIN PRIV", "a\n"},
+		{"dangling key after a whole one", key + "x\n-----BEGIN EC PRIVATE KEY-----\nbody\n", key + "x\n"},
+		{"two dangling blocks", "a\n-----BEGIN X-----\nb\n-----BEGIN Y-----\nc\n", "a\n"},
+		{"dangling key at the start", "-----BEGIN PRIVATE KEY-----\nbody\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := dropDanglingTail(tc.in); got != tc.want {
+				t.Errorf("dropDanglingTail(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExpandFileMentionContainmentAndSecrets(t *testing.T) {
 	root := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "outside.txt")

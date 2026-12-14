@@ -1021,8 +1021,10 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	}
 	if sess.obs != nil && sess.obs.trace && !sensitiveBlock && !canaryBlock {
 		traceTools := sess.tools
-		if turnReadOnly && sess.readToolCount <= len(sess.tools) {
-			traceTools = sess.tools[:sess.readToolCount]
+		if turnReadOnly {
+			// The runtime decides which extras a read-only turn keeps
+			// (memory search and dispatch stay mounted), so ask it.
+			traceTools = sess.runtime.ReadOnlyTurnTools()
 		}
 		meta := agenttrace.TraceMeta{
 			Goal:                      req.Goal,

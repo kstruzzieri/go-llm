@@ -33,9 +33,16 @@ const (
 
 	mentionGitTimeout = 5 * time.Second
 	mentionGHTimeout  = 15 * time.Second
-	mentionGHMetaCap  = 64 * 1024
+	// mentionGHMetaCap bounds `gh pr view --json` output. GitHub accepts a
+	// 65536-character body, which JSON escaping and multi-byte text push well
+	// past 64 KiB, so the cap leaves room for the largest real description;
+	// only its first 4 KiB is kept after decoding.
+	mentionGHMetaCap = 512 * 1024
 
 	mentionWithheldDiffLine = "[withheld: diff for credential path]"
+	// mentionProducerCutLine ends output that git or gh produced past the
+	// mention's cap, so a cut diff is never read as the whole one.
+	mentionProducerCutLine = "[truncated: the output continues past this mention's limit]"
 )
 
 type mentionKind uint8
@@ -320,7 +327,9 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 		case mentionStaged:
 			raw, rerr = resolveGitDiffMention(ctx, sess.root, true, limits.perItemBytes)
 		case mentionPR:
-			raw, rerr = resolvePRMention(ctx, sess, ref.arg, limits.perItemBytes)
+			var bodySpans int
+			raw, bodySpans, rerr = resolvePRMention(ctx, sess, ref.arg, limits.perItemBytes)
+			totalRedacted += bodySpans
 			external = true
 			if rerr == nil {
 				foreignExposure = "mention:pr"
@@ -331,7 +340,9 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 		}
 
 		// Screen full content before truncation so a secret at or across a
-		// truncation boundary cannot slip through.
+		// truncation boundary cannot slip through. A producer that stopped
+		// at its own cap has already dropped its half-read tail
+		// (dropDanglingTail), which no scan could recognize.
 		screened, spans, serr := screenMentionContent(sess, ref, raw)
 		if serr != nil {
 			return mentionExpansion{}, serr
@@ -413,6 +424,22 @@ func screenMentionContent(sess *replSession, ref mentionRef, content string) (st
 	return secretscan.Redact(content, findings), len(findings), nil
 }
 
+// dropDanglingTail removes what a producer's cut left half-read at the end of
+// s: the last, unfinished line, and any key block whose END line was never
+// read. Screening recognizes only a whole token and a whole key, so either
+// half would otherwise reach the prompt in the clear. Whatever its label, a
+// BEGIN with no END after it is dropped from the start of its line.
+func dropDanglingTail(s string) string {
+	s = s[:strings.LastIndexByte(s, '\n')+1]
+	for {
+		begin := strings.LastIndex(s, "-----BEGIN ")
+		if begin < 0 || strings.Contains(s[begin:], "-----END ") {
+			return s
+		}
+		s = s[:strings.LastIndexByte(s[:begin], '\n')+1]
+	}
+}
+
 func truncateMentionContent(s string, maxBytes int) (string, bool) {
 	if len(s) <= maxBytes {
 		return s, false
@@ -459,8 +486,11 @@ func resolveFileMention(ctx context.Context, root, rawPath string) (string, erro
 	}
 	res, err := tools.NewReadFile(ws).Invoke(ctx, argsJSON)
 	if err != nil {
-		return "", fmt.Errorf("@file:%s failed: %s", gitContextText(rawPath), gitContextText(err.Error()))
+		return "", fmt.Errorf("@file:%s failed: the file could not be read", gitContextText(rawPath))
 	}
+	// For a path-only call read_file's refusal is one of a fixed set of
+	// path-free messages (agent/tools toolErrMessage), not an error's text,
+	// so it is shown.
 	if res.IsError {
 		return "", fmt.Errorf("@file:%s refused: %s", gitContextText(rawPath), gitContextText(res.Content))
 	}
@@ -485,7 +515,10 @@ func resolveGitDiffMention(ctx context.Context, root string, staged bool, maxByt
 		if gitNotRepository(err) {
 			return "", fmt.Errorf("%s failed: workspace is not a git repository", label)
 		}
-		return "", fmt.Errorf("%s failed: %s", label, gitContextText(err.Error()))
+		if major, minor, old := oldGit(gitCtx, "git", root, err); old {
+			return "", fmt.Errorf("%s failed: Git %d.%d is older than %d.%d", label, major, minor, gitLazyFetchMajor, gitLazyFetchMinor)
+		}
+		return "", gitMentionFailure(gitCtx, label, "git rev-parse --show-toplevel")
 	}
 	rawTop := topOut.String()
 	if topOut.Truncated || !strings.HasSuffix(rawTop, "\n") || strings.IndexByte(rawTop, 0) >= 0 {
@@ -506,26 +539,35 @@ func resolveGitDiffMention(ctx context.Context, root string, staged bool, maxByt
 		return "", fmt.Errorf("%s refused: repository config defines restricted key %s", label, gitContextText(key))
 	}
 
-	args := []string{"--no-lazy-fetch", "--no-pager", "diff"}
+	// The prechecks above read this repository's config only. A populated
+	// gitlink is a second repository with a config of its own, and plain diff
+	// enters it twice: it runs `git status` there to look for dirt (that
+	// repository's clean filters run), and under a user-level
+	// diff.submodule=diff it runs `git diff` there (its textconv and external
+	// diff drivers run). --ignore-submodules=dirty and --submodule=short keep
+	// git out of it, as loadGitContext's status call does; a moved submodule
+	// commit is still shown. diff.autoRefreshIndex=false keeps a stat-only
+	// mismatch from rewriting .git/index: a mention reads, it does not write.
+	args := []string{"-c", "diff.autoRefreshIndex=false", "--no-lazy-fetch", "--no-pager", "diff"}
 	if staged {
 		args = append(args, "--cached")
 	}
-	args = append(args, "--no-ext-diff", "--no-textconv", "--no-color", "--", ".")
+	args = append(args, "--ignore-submodules=dirty", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".")
 	cmd, err := hostGitCommand(gitCtx, "git", root, root, gitContextEnv(), args...)
 	if err != nil {
-		return "", fmt.Errorf("%s failed: %s", label, gitContextText(err.Error()))
+		return "", gitMentionFailure(gitCtx, label, "git diff")
 	}
 	stdout := &capWriter{max: maxBytes + 1}
 	stderr := &capWriter{max: gitContextStderrCap}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = gitContextWaitDelay
 	if err := cmd.Run(); err != nil {
-		if gitCtx.Err() != nil {
-			return "", fmt.Errorf("%s failed: %w", label, gitCtx.Err())
-		}
-		return "", fmt.Errorf("%s failed: git diff exited with error", label)
+		return "", gitMentionFailure(gitCtx, label, "git diff")
 	}
 	diff := stdout.String()
+	if stdout.Truncated {
+		return stripCredentialDiffSections(dropDanglingTail(diff)) + mentionProducerCutLine + "\n", nil
+	}
 	if strings.TrimSpace(diff) == "" {
 		if staged {
 			return "(no staged changes)", nil
@@ -533,6 +575,17 @@ func resolveGitDiffMention(ctx context.Context, root string, staged bool, maxByt
 		return "(no unstaged changes)", nil
 	}
 	return stripCredentialDiffSections(diff), nil
+}
+
+// gitMentionFailure is a failed git step of label in golem's own words. Git's
+// output and the launcher's error text are never shown (#917): the user runs
+// step to read them. An expired or canceled ctx stays in the chain, so the
+// REPL reports the interruption instead.
+func gitMentionFailure(ctx context.Context, label, step string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s failed: %w", label, err)
+	}
+	return fmt.Errorf("%s failed: %s did not succeed; run it in the workspace to see why", label, step)
 }
 
 type ghPRMetadata struct {
@@ -548,9 +601,11 @@ type ghPRMetadata struct {
 	} `json:"author"`
 }
 
-func resolvePRMention(ctx context.Context, sess *replSession, num string, maxBytes int) (string, error) {
+// resolvePRMention returns the pull request's rendered metadata and diff, and
+// how many secret spans it redacted in the description before cutting it.
+func resolvePRMention(ctx context.Context, sess *replSession, num string, maxBytes int) (string, int, error) {
 	if !validPRNumber(num) {
-		return "", fmt.Errorf("invalid @pr number %s", cappedQuotedField(num))
+		return "", 0, fmt.Errorf("invalid @pr number %s", cappedQuotedField(num))
 	}
 	prCtx, cancel := context.WithTimeout(ctx, mentionGHTimeout)
 	defer cancel()
@@ -566,28 +621,25 @@ func resolvePRMention(ctx context.Context, sess *replSession, num string, maxByt
 		return []byte(out.String()), out.Truncated, nil
 	}
 
-	metaRaw, _, err := run([]string{
+	metaRaw, metaCut, err := run([]string{
 		"pr", "view", num, "--json",
 		"number,title,state,author,baseRefName,headRefName,url,body",
 	}, mentionGHMetaCap)
 	if err != nil {
-		if prCtx.Err() != nil {
-			return "", fmt.Errorf("@pr:%s failed: %w", num, prCtx.Err())
-		}
-		return "", fmt.Errorf("@pr:%s failed: %s", num, gitContextText(err.Error()))
+		return "", 0, ghMentionFailure(prCtx, num, "view", err)
+	}
+	if metaCut {
+		return "", 0, fmt.Errorf("@pr:%s failed: PR metadata exceeds %d bytes", num, mentionGHMetaCap)
 	}
 
 	var meta ghPRMetadata
 	if err := json.Unmarshal(metaRaw, &meta); err != nil {
-		return "", fmt.Errorf("@pr:%s failed: malformed PR metadata", num)
+		return "", 0, fmt.Errorf("@pr:%s failed: malformed PR metadata", num)
 	}
 
-	diffRaw, _, err := run([]string{"pr", "diff", num}, maxBytes+1)
+	diffRaw, diffCut, err := run([]string{"pr", "diff", num}, maxBytes+1)
 	if err != nil {
-		if prCtx.Err() != nil {
-			return "", fmt.Errorf("@pr:%s failed: %w", num, prCtx.Err())
-		}
-		return "", fmt.Errorf("@pr:%s failed: %s", num, gitContextText(err.Error()))
+		return "", 0, ghMentionFailure(prCtx, num, "diff", err)
 	}
 
 	var b strings.Builder
@@ -604,28 +656,59 @@ func resolvePRMention(ctx context.Context, sess *replSession, num string, maxByt
 	if meta.URL != "" {
 		fmt.Fprintf(&b, "URL: %s\n", gitContextText(meta.URL))
 	}
+	bodySpans := 0
 	if body := strings.TrimSpace(meta.Body); body != "" {
 		const maxPRBodyBytes = 4 * 1024
-		if len(body) > maxPRBodyBytes {
-			body, _ = truncateMentionContent(body, maxPRBodyBytes)
+		// Screened before the cut, like every mention body.
+		body, bodySpans, err = screenMentionContent(sess, mentionRef{kind: mentionPR, arg: num}, body)
+		if err != nil {
+			return "", 0, err
 		}
+		body, _ = truncateMentionContent(body, maxPRBodyBytes)
 		b.WriteString("\nDescription:\n")
 		b.WriteString(body)
 		b.WriteByte('\n')
 	}
 	b.WriteString("\nDiff:\n")
-	diff := stripCredentialDiffSections(string(diffRaw))
-	if strings.TrimSpace(diff) == "" {
+	diff := string(diffRaw)
+	if diffCut {
+		diff = dropDanglingTail(diff)
+	}
+	diff = stripCredentialDiffSections(diff)
+	switch {
+	case diffCut:
+		b.WriteString(diff + mentionProducerCutLine + "\n")
+	case strings.TrimSpace(diff) == "":
 		b.WriteString("(empty diff)\n")
-	} else {
+	default:
 		b.WriteString(diff)
 	}
-	return b.String(), nil
+	return b.String(), bodySpans, nil
+}
+
+// errGHInsideWorkspace is runGHCommand's refusal of a gh the workspace holds.
+var errGHInsideWorkspace = errors.New("gh: refusing executable inside workspace")
+
+// ghMentionFailure is a failed `gh pr <step> <num>` in golem's own words.
+// gh's output and the launcher's error text are never shown (#917): the user
+// runs the command to read them. An expired or canceled ctx stays in the
+// chain, so the REPL reports the interruption instead.
+func ghMentionFailure(ctx context.Context, num, step string, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("@pr:%s failed: %w", num, ctx.Err())
+	case errors.Is(err, exec.ErrNotFound):
+		return fmt.Errorf("@pr:%s failed: gh is unavailable", num)
+	case errors.Is(err, errGHInsideWorkspace):
+		return fmt.Errorf("@pr:%s refused: the gh executable is inside the workspace", num)
+	}
+	return fmt.Errorf("@pr:%s failed: gh pr %s %s did not succeed; run it in the workspace to see why", num, step, num)
 }
 
 // runGHCommand executes gh strictly argv-first (no shell, no stdin), filtering
 // PATH outside the workspace and refusing any gh binary resolved inside the
-// workspace. Classified in hostgit_launch_ast_test.go.
+// workspace. Classified in hostgit_launch_ast_test.go. Its errors carry gh's
+// own text and are for ghMentionFailure to classify, never for a human line.
 func runGHCommand(ctx context.Context, ghPath, workspace string, maxStdout int, args ...string) (*capWriter, error) {
 	if maxStdout <= 0 {
 		maxStdout = mentionPerItemMaxBytes + 1
@@ -653,7 +736,7 @@ func runGHCommand(ctx context.Context, ghPath, workspace string, maxStdout int, 
 	}
 	inside, err := pathWithin(resolved, ws)
 	if err != nil || inside {
-		return nil, errors.New("gh: refusing executable inside workspace")
+		return nil, errGHInsideWorkspace
 	}
 
 	cmd.Path = resolved

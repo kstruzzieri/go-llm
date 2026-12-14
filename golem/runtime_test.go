@@ -3204,7 +3204,7 @@ func TestTurnReadOnlyNarrowsToolsAndPreservesSession(t *testing.T) {
 	rt, err := golem.New(context.Background(), golem.Options{
 		Root:         root,
 		Profile:      golem.ProfileTrusted,
-		Tools:        append(writeTools, previewTool{}),
+		Tools:        append(writeTools, previewTool{}, agenttools.MemorySearch{}),
 		Orchestrator: agent.New(caller, agent.ContextManager{}),
 	})
 	if err != nil {
@@ -3218,6 +3218,15 @@ func TestTurnReadOnlyNarrowsToolsAndPreservesSession(t *testing.T) {
 		ReadOnly: true,
 	}, func(golem.Event) error { return nil }); err != nil {
 		t.Fatalf("read-only Run: %v", err)
+	}
+	// A library read-only extra stays mounted, and ReadOnlyTurnTools reports
+	// exactly what the provider was offered, in order.
+	var reported []string
+	for _, tool := range rt.ReadOnlyTurnTools() {
+		reported = append(reported, tool.Spec().Name)
+	}
+	if want := []string{"read_file", "search", "glob", "list", "memory_search"}; !slices.Equal(caller.toolNames[0], want) || !slices.Equal(reported, want) {
+		t.Errorf("read-only turn offered %v, ReadOnlyTurnTools reports %v, want both %v", caller.toolNames[0], reported, want)
 	}
 	if _, err := rt.Run(context.Background(), golem.Turn{
 		RunID:   "rw-2",
