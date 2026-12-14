@@ -50,6 +50,9 @@ func newExposureRun(ctx context.Context, req Request) (context.Context, *exposur
 	case p != nil || len(req.History) > 0 || req.HistorySummary != "":
 		r.merge(Exposure{Unknown: true, First: "history"})
 	}
+	if req.ForeignExposure != "" {
+		r.admitForeign(req.ForeignExposure)
+	}
 	return context.WithValue(ctx, exposureKey{}, r), r
 }
 

@@ -127,6 +127,10 @@ type Request struct {
 	// Nil with no History and no HistorySummary is a clean start; nil with
 	// either, or a record that is not Recorded, reads as Unknown ("history").
 	PriorExposure *Exposure
+	// ForeignExposure names outside content already included in this goal.
+	// It is a short, content-free label, recorded after prior history and
+	// before the first approval decision. Empty adds no exposure.
+	ForeignExposure string
 	// StrictApproval suspends reusable approvals while the conversation is
 	// exposed (#584): every call that needs approval goes to a fresh, one-time
 	// approval through FreshApprover, and calls that would skip approval are

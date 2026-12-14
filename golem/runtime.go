@@ -43,6 +43,7 @@ const (
 	maxContextValueBytes       = 64 * 1024
 	maxContextBytes            = 256 * 1024
 	maxCorrelationIDBytes      = 256
+	maxForeignExposureBytes    = conversation.MaxExposureFirstBytes
 )
 
 // SessionStore loads and saves complete stateful-thread snapshots. Load must
@@ -270,6 +271,20 @@ type Turn struct {
 	// without emitting a final answer (#947). It can extend the turn (+N
 	// steps), request a tool-free wrap-up summary, or stop immediately.
 	OnStepCap func(context.Context, agent.StepCapEvent) (agent.StepCapDecision, error)
+	// ReadOnly narrows this turn's toolset to read-only inspection tools
+	// without mutating Runtime state (#945). Approver and post-write verifier
+	// are cleared for this turn only.
+	ReadOnly bool
+	// MaxSteps optionally overrides the turn's step ceiling (#945). Negative
+	// values fail with ErrInvalidRequest. When Runtime Options.MaxSteps > 0,
+	// this value is capped to Options.MaxSteps so a turn cannot exceed the
+	// runtime's configured ceiling.
+	MaxSteps int
+	// ForeignExposure, when non-empty, marks that this turn introduces
+	// untrusted external content labelled by this value (for example
+	// "mention:pr"), activating exposure tracking and strict-approval
+	// protections for this turn and the persisted thread (#945).
+	ForeignExposure string
 }
 
 // CompactionReport estimates the persisted history a later turn replays (user
@@ -639,24 +654,41 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 	if err != nil {
 		return agent.Result{}, finish("run.failed", r.runFailedPayload(err, nil), err)
 	}
+	turnTools := snap.tools
+	turnApprover := turn.Approver
+	turnVerifier := verifier
+	if turn.ReadOnly {
+		turnTools = readOnlyTurnTools(r.fileTools, snap.tools)
+		turnApprover = nil
+		turnVerifier = nil
+	}
+	turnMaxSteps := r.maxSteps
+	if turn.MaxSteps > 0 {
+		if r.maxSteps > 0 && turn.MaxSteps > r.maxSteps {
+			turnMaxSteps = r.maxSteps
+		} else {
+			turnMaxSteps = turn.MaxSteps
+		}
+	}
 	request := agent.Request{
 		Goal:     goal,
-		System:   turnSystem(snap.system, turn.Instructions),
-		Tools:    snap.tools,
-		MaxSteps: r.maxSteps,
+		System:   turn.SystemPrompt(snap.system),
+		Tools:    turnTools,
+		MaxSteps: turnMaxSteps,
 		Budget:   snap.budget,
-		Approver: turn.Approver,
+		Approver: turnApprover,
 		Options:  snap.modelOptions.Clone(),
 		// The thread id is the conversation's stable identity, so every turn
 		// of one thread reaches the provider under one session id (#533).
 		// A stateless turn sends its Turn.SessionID instead, if any (#911).
-		SessionID:  turnSessionID(turn),
-		Advisory:   turn.Advisory,
-		SystemKeys: turn.SystemKeys,
+		SessionID:       turnSessionID(turn),
+		Advisory:        turn.Advisory,
+		SystemKeys:      turn.SystemKeys,
+		ForeignExposure: turn.ForeignExposure,
 		// Strictness is inherited from an enclosing run through ctx, so the
 		// exempt names are set even when this runtime is not strict (#584).
 		StrictApproval: r.strictApproval,
-		StrictExempt:   strictExemptNames(snap.tools),
+		StrictExempt:   strictExemptNames(turnTools),
 		// #767: AgentFlow and dispatch children build their own requests and stay off.
 		RecoverThinkingOnlyAnswer: true,
 		// #947: opt-in per turn so embedded callers keep exact step-cap behavior
@@ -669,7 +701,7 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 		request.HistorySummary = thread.summary()
 		request.PriorExposure = thread.priorExposure()
 	}
-	result, err := snap.orchestrator.RunWithVerifier(runCtx, request, observer, verifier)
+	result, err := snap.orchestrator.RunWithVerifier(runCtx, request, observer, turnVerifier)
 	if !r.retainReasoning {
 		scrubReasoning(&result)
 	}
@@ -852,11 +884,14 @@ func turnSessionID(turn Turn) string {
 	return turn.SessionID
 }
 
-func turnSystem(base, instructions string) string {
-	if instructions == "" {
+// SystemPrompt combines the host's base prompt with this turn's instructions
+// as Run does, before the agent adds its trust contract. A host recording a
+// trace can supply a base prompt with its private canary removed.
+func (t Turn) SystemPrompt(base string) string {
+	if t.Instructions == "" {
 		return base
 	}
-	return base + instructionsDelimiter + instructions
+	return base + instructionsDelimiter + t.Instructions
 }
 
 func turnGoal(turn Turn) (string, error) {
@@ -916,6 +951,15 @@ func (r *Runtime) validateTurn(turn Turn) error {
 	}
 	if len(turn.Message) > r.maxMessageBytes {
 		return fmt.Errorf("%w: message exceeds %d bytes", ErrInvalidRequest, r.maxMessageBytes)
+	}
+	if turn.MaxSteps < 0 {
+		return fmt.Errorf("%w: max steps must be non-negative", ErrInvalidRequest)
+	}
+	if len(turn.ForeignExposure) > maxForeignExposureBytes {
+		return fmt.Errorf("%w: foreign exposure exceeds %d bytes", ErrInvalidRequest, maxForeignExposureBytes)
+	}
+	if i := indexControlByte(turn.ForeignExposure); i >= 0 {
+		return fmt.Errorf("%w: foreign exposure contains a control character at byte %d", ErrInvalidRequest, i)
 	}
 	if turn.Advisory != nil {
 		if err := agent.ValidateAdvisory(turn.Advisory); err != nil {

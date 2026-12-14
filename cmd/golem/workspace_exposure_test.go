@@ -29,7 +29,7 @@ func TestStrictWorkspaceExposure(t *testing.T) {
 	for _, resume := range []bool{false, true} {
 		if resume {
 			slashOutput(t, sess, "/new")
-			if got := slashOutput(t, sess, "/grants"); sess.session.id == id || !strings.Contains(got, "exposure: clean (strong workspace detector hits are tracked)") {
+			if got := slashOutput(t, sess, "/grants"); sess.session.id == id || !strings.Contains(got, "exposure: clean (strong workspace detector hits are tracked; command output counts when Seatbelt or bwrap allows network)") {
 				t.Fatalf("expected a fresh conversation, got %q", got)
 			}
 			if got := slashOutput(t, sess, "/resume "+id); sess.session.id != id {

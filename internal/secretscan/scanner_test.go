@@ -9,6 +9,28 @@ import (
 	"time"
 )
 
+func TestRedactDiff(t *testing.T) {
+	t.Parallel()
+	const value = "SyntheticAlphaBeta1234567890Example"
+	for _, tc := range []struct {
+		name, patch, want string
+		spans             int
+	}{
+		{"both sides", "-password=" + value + "\n+password=" + value + "\n",
+			"-password=[REDACTED_SECRET]\n+password=[REDACTED_SECRET]\n", 2},
+		{"bearer", "@@ -1 +0,0 @@\n-Bearer " + value + "\n", "@@ -1 +0,0 @@\n-Bearer [REDACTED_SECRET]\n", 1},
+		{"multiline", "------BEGIN PRIVATE KEY-----\n-synthetic\n------END PRIVATE KEY-----\n",
+			"-[REDACTED_SECRET]\n\n\n", 1},
+		{"unchanged markers", "--- a/file\n+++ b/file\n-old\n+new\n", "--- a/file\n+++ b/file\n-old\n+new\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, n := RedactDiff(tc.patch); got != tc.want || n != tc.spans {
+				t.Errorf("redacted patch = %q (%d spans), want %q (%d spans)", got, n, tc.want, tc.spans)
+			}
+		})
+	}
+}
+
 func TestProviderTokens(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {

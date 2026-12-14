@@ -193,6 +193,8 @@ func projectRecipeMetadata(r recipe.Recipe) RecipeView {
 		Usage:       usage,
 		Description: r.Description,
 		ModelHint:   hint,
+		ReadOnly:    r.ReadOnly,
+		MaxSteps:    r.MaxSteps,
 		Inputs:      inputs,
 	}
 }

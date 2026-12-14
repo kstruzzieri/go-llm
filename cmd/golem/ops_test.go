@@ -296,11 +296,21 @@ func TestOpsExitCodes(t *testing.T) {
 	if opsfixture.ContainsSentinel(stdout + stderr) {
 		t.Fatalf("unreachable backend: process output leaked a sentinel: %q %q", stdout, stderr)
 	}
-	if exit != 0 || stderr != "" || json.Unmarshal([]byte(stdout), &snap) != nil {
-		t.Fatalf("unreachable backend: exit/stdout/stderr = %d / %q / %q, want 0 and a snapshot", exit, stdout, stderr)
+	const wantLiteralWarn = "warning: provider \"llamacpp\" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead\n"
+	if exit != 0 || stderr != wantLiteralWarn || json.Unmarshal([]byte(stdout), &snap) != nil {
+		t.Fatalf("unreachable backend: exit/stdout/stderr = %d / %q / %q, want 0, a snapshot, and %q", exit, stdout, stderr, wantLiteralWarn)
 	}
 	if len(snap.Backends) == 0 || snap.Backends[0].ID != "llamacpp" || snap.Backends[0].Reachability.State != opsview.ReachUnreachable {
 		t.Fatalf("unreachable backend projected as %+v", snap.Backends)
+	}
+
+	keylessClosed := writeOpsConfig(t,
+		map[string]config.ProviderConfig{"llamacpp": {BaseURL: closed, APIFormat: "openai-compat"}},
+		map[string]config.ModelConfig{"agent": {Name: "gemma4:31b", Provider: "llamacpp", Type: "dense"}},
+		map[string]string{"agent": "agent"},
+	)
+	if kExit, kStdout, kStderr := runGolemMain(t, "ops", "-json", "-config", keylessClosed); kExit != 0 || kStderr != "" || json.Unmarshal([]byte(kStdout), &snap) != nil {
+		t.Fatalf("keyless unreachable backend: exit/stdout/stderr = %d / %q / %q, want 0, a snapshot, and empty stderr", kExit, kStdout, kStderr)
 	}
 
 	for _, args := range [][]string{{"-json"}, {}} {
@@ -399,4 +409,86 @@ func TestOpsLoadErrorRefusalRemedy(t *testing.T) {
 	if !describeFailure(opsLoadError("golem ops", workingDirRefusal)).recognized() {
 		t.Error("main's line is not golem's words")
 	}
+}
+
+func TestOpsLiteralAPIKeyWarning(t *testing.T) {
+	const (
+		synthLiteral = "SYNTHETIC-816-OPS-LITERAL-KEY"
+		synthEnvA    = "SYNTHETIC-816-OPS-ENV-ALPHA"
+		synthEnvB    = "SYNTHETIC-816-OPS-ENV-BRAVO"
+	)
+	t.Setenv("OPS_816_A", synthEnvA)
+	t.Setenv("OPS_816_B", synthEnvB)
+
+	f := opsfixture.NewLlamaSwap(t)
+	writeCfg := func(t *testing.T, apiKeyField string) string {
+		t.Helper()
+		pinNoDiscovery(t)
+		raw := `{"providers":{"p":{"base_url":` + strconvQuote(f.URL()) + `,"api_format":"openai-compat"` + apiKeyField + `}},` +
+			`"models":{"agent":{"name":"gemma4:31b","provider":"p","type":"dense"}},` +
+			`"defaults":{"agent":"agent"}}`
+		path := filepath.Join(t.TempDir(), "models.json")
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	cases := []struct {
+		name        string
+		apiKeyField string
+		wantStderr  string
+	}{
+		{
+			name:        "literal key warns once",
+			apiKeyField: `,"api_key":` + strconvQuote(synthLiteral),
+			wantStderr:  "warning: provider \"p\" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead\n",
+		},
+		{
+			name:        "single env_ref stays silent",
+			apiKeyField: `,"api_key":"${OPS_816_A}"`,
+		},
+		{
+			name:        "multi env_ref stays silent",
+			apiKeyField: `,"api_key":"${OPS_816_A}:${OPS_816_B}"`,
+		},
+		{
+			name:        "keyless provider stays silent",
+			apiKeyField: "",
+		},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range []struct {
+			name string
+			args []string
+		}{
+			{name: "table", args: nil},
+			{name: "json", args: []string{"-json"}},
+		} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				cfgPath := writeCfg(t, tc.apiKeyField)
+				var out, errOut bytes.Buffer
+				args := append(append([]string(nil), mode.args...), "-config", cfgPath)
+				if err := runOps(context.Background(), args, strings.NewReader(""), &out, &errOut); err != nil {
+					t.Fatalf("runOps(%v): %v", args, err)
+				}
+				for streamName, text := range map[string]string{"stdout": out.String(), "stderr": errOut.String()} {
+					for _, secret := range []string{synthLiteral, synthEnvA, synthEnvB} {
+						if strings.Contains(text, secret) {
+							t.Fatalf("%s leaked secret token", streamName)
+						}
+					}
+				}
+				if got := errOut.String(); got != tc.wantStderr {
+					t.Fatalf("stderr = %q, want %q", got, tc.wantStderr)
+				}
+			})
+		}
+	}
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
