@@ -153,6 +153,41 @@ for platform in windows "windows GOARCH=arm64" "linux GOARCH=amd64" "linux GOARC
     exit 1
   fi
 done
+# Compare the active pins without maintaining a second list of versions.
+# The digest's provenance still needs a registry check when upgrading.
+toolchain="$(sed -n 's/^toolchain go//p' "$repo_root/go.mod")"
+base="$(sed -n 's/^FROM //p' "$repo_root/Dockerfile.ci")"
+if [[ ! "$toolchain" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ||
+      "${base%@*}" != "golang:$toolchain-alpine" ||
+      ! "$base" =~ @sha256:[0-9a-f]{64}$ ]]; then
+  printf 'Dockerfile.ci must pin golang:<go.mod toolchain>-alpine by SHA-256 digest\n' >&2
+  exit 1
+fi
+lint_version="$(sed -n 's/^ARG GOLANGCI_LINT_VERSION=//p' "$repo_root/Dockerfile.ci")"
+if [[ ! "$lint_version" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+  printf 'Dockerfile.ci must pin a stable GOLANGCI_LINT_VERSION\n' >&2
+  exit 1
+fi
+require_step ci.yml 'Lint' "          version: $lint_version"
+
+# A go-version input overrides go-version-file, even when both are present.
+for workflow in ci.yml darwin-smoke.yml release.yml; do
+  if ! awk '
+    function finish() { if (setup && matched != 1) bad = 1 }
+    /^      - / {
+      finish()
+      setup = ($0 ~ /^      - uses: actions\/setup-go@/)
+      count += setup
+      matched = 0
+    }
+    setup && /^          go-version:/ { bad = 1 }
+    setup && $0 == "          go-version-file: go.mod" { matched++ }
+    END { finish(); exit (bad || !count) }
+  ' "$repo_root/.github/workflows/$workflow"; then
+    printf '%s: every setup-go step must select Go from go.mod without an override\n' "$workflow" >&2
+    exit 1
+  fi
+done
 # Anchored (-x) so a commented-out line cannot satisfy the pin.
 grep -Fxq 'CMD ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_root/Dockerfile.ci"
 grep -Fxq '    command: ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_root/docker-compose.ci.yml"

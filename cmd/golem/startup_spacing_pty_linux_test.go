@@ -51,7 +51,10 @@ func TestStartupAskingPromptNoDoubleBlank(t *testing.T) {
 	wait("the prompt", func() bool { return strings.Contains(norm(), promptText) })
 	writeMaster(t, p, "/exit\r")
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("golem /exit: %v", err)
+		}
 	case <-time.After(10 * time.Second):
 		p.close()
 		t.Fatal("golem did not exit")

@@ -461,6 +461,25 @@ example), and `scripts/ci-local` refuses to run the suite as root so a stale
 root image cannot report a hollow green. Tests that skip on a case-sensitive
 filesystem still skip in the container; the native Darwin job covers those.
 
-## Notes
+## Updating Go and golangci-lint
 
-The CI image is based on `golang:1.27.1-alpine`, pinned to the patch release on the `toolchain` line in `go.mod`, which the GitHub lint job also uses. A floating minor tag can move to a newer patch whose export data the pinned golangci-lint cannot read, which fails the gate's lint stage on every branch. Bump the image tag, the `toolchain` line and `GOLANGCI_LINT_VERSION` in `Dockerfile.ci` together, and replace the base image digest with the new tag's multi-platform index digest (`docker buildx imagetools inspect golang:<version>-alpine` prints it as `Digest:`). The digest pin and the absence of a `# syntax=` line keep a cached build off the network: with either a frontend image or a bare tag, BuildKit asks Docker Hub, through the host's credential helper, for the current digest on every build, so every push paid a registry lookup that could hang for as long as the helper did. With neither, the hook's `--build` finishes from cache with no registry request; only a changed `Dockerfile.ci` or an empty build cache pulls. It installs `build-base` and sets `CGO_ENABLED=1` because Go's race detector requires cgo support even though the module itself avoids cgo-only dependencies.
+The Docker runner uses `golang:1.27.5-alpine` and golangci-lint `v2.16.0`.
+CI and release workflows read the `toolchain` directive in `go.mod`. Keep
+the separate `go 1.27.0` minimum unless library consumers need to upgrade.
+A floating image tag once picked up a Go patch whose export data the pinned
+linter could not read (#669).
+
+1. Update `toolchain` in `go.mod` and the exact Alpine tag in `Dockerfile.ci`
+   together. Run `docker buildx imagetools inspect golang:<version>-alpine`
+   and copy the top-level `Digest:` for the multi-platform index. Individual
+   platform manifests have different digests.
+2. Pin the same stable linter in `GOLANGCI_LINT_VERSION` and the `Lint` step
+   in `.github/workflows/ci.yml`. Run `./scripts/test-ci-local` to check the
+   pins offline. It checks digest format only.
+3. Rebuild and check the installed versions with
+   `docker compose -f docker-compose.ci.yml run --build --rm ci sh -c 'go version && golangci-lint version'`.
+   Run the full gate and confirm the GitHub lint job can load the packages too.
+
+Keep the digest pin and omit the `# syntax=` line so BuildKit can reuse a
+cached build without a registry lookup for the base tag or frontend image.
+The runner installs `build-base` and sets `CGO_ENABLED=1` for the race detector.

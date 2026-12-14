@@ -1128,8 +1128,7 @@ func TestDispatchSharesConcurrencyLimitAcrossInvocations(t *testing.T) {
 	select {
 	case task := <-caller.started:
 		close(caller.gates["one"])
-		<-firstDone
-		t.Fatalf("child %q bypassed shared concurrency limit", task)
+		t.Fatalf("child %q bypassed shared concurrency limit (first Invoke returned %v)", task, <-firstDone)
 	case got := <-secondDone:
 		if got.err != nil || !got.out.IsError || !strings.Contains(got.out.Content, "child not started before dispatch timeout") {
 			t.Fatalf("second Invoke = %+v, %v, want salvaged not-started envelope", got.out, got.err)

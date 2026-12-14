@@ -1205,9 +1205,9 @@ func TestLegacyRecordReturnsAfterCommitAndCloseTracksRecompute(t *testing.T) {
 	count, err := store.SignalCount(ctx)
 	if err != nil || count != recomputeInterval {
 		close(store.release)
-		<-recordDone
+		recordErr := <-recordDone
 		c.Close()
-		t.Fatalf("committed signals = %d, %v; want %d, nil", count, err, recomputeInterval)
+		t.Fatalf("committed signals = %d, %v; want %d, nil (Record returned %v)", count, err, recomputeInterval, recordErr)
 	}
 	select {
 	case err := <-recordDone:
@@ -1218,9 +1218,9 @@ func TestLegacyRecordReturnsAfterCommitAndCloseTracksRecompute(t *testing.T) {
 		}
 	case <-time.After(100 * time.Millisecond):
 		close(store.release)
-		<-recordDone
+		recordErr := <-recordDone
 		c.Close()
-		t.Fatal("Record waited for maintenance recompute")
+		t.Fatalf("Record waited for maintenance recompute (returned %v)", recordErr)
 	}
 
 	closeDone := make(chan struct{})
