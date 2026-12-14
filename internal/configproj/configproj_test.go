@@ -246,6 +246,8 @@ func TestRecipesRootedMetadataOnlyAndSymlinkRefusal(t *testing.T) {
 		"version": 1,
 		"name": "review-pr",
 		"description": "Review a pull request",
+		"read_only": true,
+		"max_steps": 32,
 		"inputs": [
 			{"name": "target", "description": "Branch or ref", "default": "` + defaultSecret + `"},
 			{"name": "focus", "description": "Focus area"}
@@ -288,6 +290,9 @@ func TestRecipesRootedMetadataOnlyAndSymlinkRefusal(t *testing.T) {
 	}
 	if len(r0.Inputs) != 2 || r0.Inputs[0].Required || !r0.Inputs[1].Required {
 		t.Fatalf("Inputs = %+v", r0.Inputs)
+	}
+	if !r0.ReadOnly || r0.MaxSteps != 32 {
+		t.Fatalf("execution hints = {ReadOnly:%v MaxSteps:%d}, want {true 32}", r0.ReadOnly, r0.MaxSteps)
 	}
 
 	probByFile := map[string]RecipeProblemView{}

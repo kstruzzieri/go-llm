@@ -193,6 +193,8 @@ type RecipeView struct {
 	Usage       string               `json:"usage"`
 	Description string               `json:"description"`
 	ModelHint   *RecipeModelHintView `json:"model_hint,omitempty"`
+	ReadOnly    bool                 `json:"read_only,omitempty"`
+	MaxSteps    int                  `json:"max_steps,omitempty"`
 	Inputs      []RecipeInputView    `json:"inputs"`
 }
 

@@ -39,6 +39,9 @@ type replSession struct {
 	commandsDir     string
 	recipes         map[string]recipe.Recipe
 	recipeHint      *recipeInvocationHint
+	recipeExec      *recipeExecutionHint
+	secretMatcher   func(string) bool
+	mentionRunGH    func(ctx context.Context, args ...string) ([]byte, bool, error)
 	canary          *canaryBinding
 	orch            *agent.Orchestrator
 	runtime         *golemruntime.Runtime
@@ -55,9 +58,10 @@ type replSession struct {
 	// -scratch so /allow-write can say promotion stays startup-bound;
 	// lateStore is the checkpoint store /allow-write opened (nil when
 	// -allow-write owned it at startup, whose store main.go closes itself).
-	root          string
-	stdinTerminal bool // real stdin is a TTY; required for live privilege expansion
-	sysInputs     systemInputs
+	root             string
+	mentionWorkspace *tools.Workspace
+	stdinTerminal    bool // real stdin is a TTY; required for live privilege expansion
+	sysInputs        systemInputs
 
 	// Live sources of the startup view's notes (#857), set at startup:
 	// undoPending is the interrupted-undo checkpoint count (negative when it
@@ -122,8 +126,9 @@ type replSession struct {
 	// screenBudget is -credential-screen-budget, frozen at startup: every
 	// workspace that runs commands (the /allow-exec mount, the /allow-write
 	// verifier) is built with it.
-	screenBudget time.Duration
-	maxSteps     int
+	screenBudget     time.Duration
+	maxSteps         int
+	maxStepsExplicit bool
 	// startupBudget is the budget resolved at startup. It is IMMUTABLE and
 	// exists only for the AgentFlow planner/driver, which freeze their own
 	// request metadata; every REPL reader (status, /context, trace metadata)
@@ -320,9 +325,11 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			continue
 		}
 		var hint *recipeInvocationHint
+		var execHint *recipeExecutionHint
 		if strings.HasPrefix(line, "/") {
 			forced, exit := dispatchSlash(ctx, out, sess, line)
 			hint, sess.recipeHint = sess.recipeHint, nil
+			execHint, sess.recipeExec = sess.recipeExec, nil
 			if err := sess.consentNotShown; err != nil {
 				return err
 			}
@@ -363,10 +370,28 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 				continue
 			}
 		}
+		// Expand inline REPL context mentions (@file:<path>, @diff, @staged,
+		// @pr:<num>) before sending the turn (#945). Recall stores the user's
+		// unexpanded line so arrow-up history stays concise.
+		mentionCtx, cancelMentions := interruptContext(ctx, interrupts)
+		expanded, mentionErr := expandMentions(mentionCtx, out, sess, line)
+		cancelMentions()
+		if mentionErr != nil {
+			if errors.Is(mentionErr, context.Canceled) {
+				_, _ = fmt.Fprintln(out, "canceled")
+			} else {
+				_, _ = fmt.Fprintln(out, "mentions: "+describeFailure(mentionErr).line("inline mention could not be expanded"))
+			}
+			continue
+		}
 		// Record accepted goals after inspection has had a chance to block
 		// sensitive content or abort on a canary. Unrelated failures retain
 		// existing history.
-		_, runErr := runOnceWithRecipeHint(ctx, out, interrupts, sess, line, src, hint)
+		_, runErr := runOnceWithOptions(ctx, out, interrupts, sess, expanded.Prompt, src, turnRunOptions{
+			recipeHint:      hint,
+			recipeExec:      execHint,
+			foreignExposure: expanded.ForeignExposure,
+		})
 		if !interceptor.SensitiveBlocked(runErr) && !canaryAborted(runErr) && !errors.Is(runErr, errRecipeHintRefused) {
 			src.RecordGoal(line)
 			if sessionSaveRefused(runErr) {
@@ -627,14 +652,43 @@ var (
 	turnMachineOutputLine   = turnLine{"golem: machine output incomplete: ", "the result record could not be written"}
 )
 
+// turnRunOptions carries optional per-turn hints and exposure metadata for one
+// agent turn (#945).
+type turnRunOptions struct {
+	recipeHint      *recipeInvocationHint
+	recipeExec      *recipeExecutionHint
+	foreignExposure string
+}
+
 // runOnce runs a single agent turn, rendering all progress and errors to out.
 // It returns the run result so runOneShot can extract the final answer; the
 // REPL ignores it.
 func runOnce(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource) (agent.Result, error) {
-	return runOnceWithRecipeHint(ctx, out, interrupts, sess, line, src, nil)
+	return runOnceWithOptions(ctx, out, interrupts, sess, line, src, turnRunOptions{})
 }
 
-func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, hint *recipeInvocationHint) (_ agent.Result, retErr error) {
+func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, hint *recipeInvocationHint) (agent.Result, error) {
+	return runOnceWithOptions(ctx, out, interrupts, sess, line, src, turnRunOptions{recipeHint: hint})
+}
+
+func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (displayMaxSteps int, turnMaxSteps int) {
+	displayMaxSteps = sess.maxSteps
+	if execHint == nil || execHint.maxSteps <= 0 {
+		return displayMaxSteps, 0
+	}
+	capped := min(execHint.maxSteps, recipe.MaxStepsLimit)
+	if sess.maxStepsExplicit && sess.maxSteps > 0 && capped > sess.maxSteps {
+		capped = sess.maxSteps
+	}
+	return capped, capped
+}
+
+func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, opts turnRunOptions) (_ agent.Result, retErr error) {
+	hint := opts.recipeHint
+	execHint := opts.recipeExec
+	turnReadOnly := execHint != nil && execHint.readOnly
+	displayMaxSteps, turnMaxSteps := effectiveTurnMaxSteps(sess, execHint)
+
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 	defer cancel()
 	if err := refreshProjectContext(runCtx, out, sess); err != nil {
@@ -642,7 +696,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		return agent.Result{}, err
 	}
 
-	rend := newRenderer(out, sess.color, sess.maxSteps, sess.clock, sess.mixed)
+	rend := newRenderer(out, sess.color, displayMaxSteps, sess.clock, sess.mixed)
 	rend.warnPressure = sess.pressureWarn
 	renderOut := rend.rawWriter()
 	writeRunLine := func(format string, args ...any) {
@@ -659,6 +713,8 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// so the interactive branch could never be reached for it.
 	var approver agent.Approver
 	switch {
+	case turnReadOnly:
+		// Read-only recipe turns cannot approve writes or commands.
 	case sess.headlessApprover != nil:
 		approver = sess.headlessApprover
 	case src != nil && needsApprover(sess.allowWrite, sess.allowExec, sess.mcpAttached):
@@ -699,8 +755,9 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// (interrupted undo pending, or the journal latched by an earlier
 	// failure) blocks the model turn before the provider is called and
 	// before any telemetry sink opens for a run that will never happen;
-	// slash commands remain usable.
-	if sess.journal != nil {
+	// slash commands remain usable. Read-only recipe turns cannot mutate files,
+	// so they skip arming the write journal.
+	if sess.journal != nil && !turnReadOnly {
 		if jerr := sess.journal.beginTurn(runCtx, line, cancel); jerr != nil {
 			if canaryAborted(jerr) {
 				sess.canary.burn()
@@ -757,7 +814,7 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		System:         traceSystem(sess.sysInputs),
 		HistorySummary: sess.session.historySummary(), // nil-safe: nil session => empty
 		History:        sess.session.history(),        // nil-safe: nil session => nil
-		MaxSteps:       sess.maxSteps,
+		MaxSteps:       displayMaxSteps,
 		Budget:         sess.runtime.Budget(),
 		// Mirrors golem.Runtime.Run's turn request; TestFinalAnswerRecoveryWire_TraceAndTelemetry
 		// pins both (two requests sent, and the trace says true) (#767).
@@ -797,25 +854,34 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	// renderer-then-sink order intact.
 	sess.pressure = &pressureCapture{runID: runID}
 	observer = composeObserver(sess.pressure, nil, observer)
-	res, runErr := sess.runtime.Run(runCtx, golemruntime.Turn{
-		ThreadID:  threadID,
-		SessionID: sessionID,
-		RunID:     runID,
-		Message:   line,
-		Approver:  approver, // nil when read-only => runtime fail-safe denies Write/Exec
-		Observer:  observer,
-		Advisory:  sess.advisory, // staged by /consult; consumed by this turn only (#382)
+	var turnInstructions string
+	if turnReadOnly && (sess.allowWrite || sess.allowExec || sess.mcpAttached) {
+		turnInstructions = "This turn is running in read-only mode (recipe read_only: true). Only read-only inspection tools are available; do not attempt to modify files or execute commands."
+	}
+	turn := golemruntime.Turn{
+		ThreadID:     threadID,
+		SessionID:    sessionID,
+		RunID:        runID,
+		Message:      line,
+		Instructions: turnInstructions,
+		Approver:     approver, // nil when read-only => runtime fail-safe denies Write/Exec
+		Observer:     observer,
+		Advisory:     sess.advisory, // staged by /consult; consumed by this turn only (#382)
 		// The Run rotates the snapshot key if its text exposes it (#430).
 		SystemKeys:        sess.sysInputs.systemKeys(),
 		SoftLandOnStepCap: true,
 		OnStepCap:         onStepCap,
-	}, sess.machine.sink())
+		ReadOnly:          turnReadOnly,
+		MaxSteps:          turnMaxSteps,
+		ForeignExposure:   opts.foreignExposure,
+	}
+	res, runErr := sess.runtime.Run(runCtx, turn, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
 	// interrupt or provider error must stay undoable. The error is joined
 	// with the run error below, after the session-persistence demotion, so
 	// that demotion can never swallow a durability failure.
 	var sealErr error
-	if sess.journal != nil {
+	if sess.journal != nil && !turnReadOnly {
 		sealErr = sess.journal.sealTurn(ctx)
 	}
 	sess.feedback.finishRun(runID)
@@ -956,14 +1022,20 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 		writeRunLine("warning: trace not written: sensitive content detected")
 	}
 	if sess.obs != nil && sess.obs.trace && !sensitiveBlock && !canaryBlock {
+		traceTools := sess.tools
+		if turnReadOnly {
+			// The runtime decides which extras a read-only turn keeps
+			// (memory search and dispatch stay mounted), so ask it.
+			traceTools = sess.runtime.ReadOnlyTurnTools()
+		}
 		meta := agenttrace.TraceMeta{
 			Goal:                      req.Goal,
-			System:                    req.System,
+			System:                    turn.SystemPrompt(req.System),
 			HistorySummary:            req.HistorySummary,
 			History:                   req.History,
 			MaxSteps:                  req.MaxSteps,
 			Budget:                    req.Budget,
-			ToolSchemaHash:            toolSchemaHash(sess.tools),
+			ToolSchemaHash:            toolSchemaHash(traceTools),
 			RecoverThinkingOnlyAnswer: req.RecoverThinkingOnlyAnswer,
 			SoftLandOnStepCap:         req.SoftLandOnStepCap,
 			ModelHint:                 lastRoutedModel(res),
@@ -1075,6 +1147,7 @@ func lastRoutedModel(res agent.Result) string {
 // slash dispatch exactly once even when it begins with "/".
 func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line string) (forced string, exit bool) {
 	sess.recipeHint = nil
+	sess.recipeExec = nil
 	fields := strings.Fields(line)
 	cmd := fields[0]
 	switch cmd {
@@ -1547,6 +1620,7 @@ const golemHelp = `commands:
                  list agent-memory records, forget one, or promote one (with -agent-memory)
   /exit, /quit   leave golem
 any other line is sent to the agent as a goal.
+inline mentions in REPL prompts: @file:<path>, @diff, @staged, @pr:<num>.
 approval prompts offering "a" grant for the rest of this session; the
 prompt names the scope: a=always this command covers one exact command
 (not the contents of scripts it runs), a=all edits this session enables

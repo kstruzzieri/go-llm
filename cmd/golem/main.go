@@ -1834,7 +1834,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		retrieveRequested = retrieveRequested || rr.suppressNotice
 	}
-	tools, err := buildTools(root, nil)
+	workspace, tools, err := buildWorkspaceTools(root)
 	if err != nil {
 		return err
 	}
@@ -2370,6 +2370,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		tools:            tools,
 		baseSystem:       baseSystem,
 		root:             root,
+		mentionWorkspace: workspace,
 		stdinTerminal:    stdinTerm,
 		undoPending:      undoPending,
 		summarizeModel:   summarizeModel,
@@ -2387,6 +2388,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		sandbox:          sandbox,
 		screenBudget:     f.screenBudget,
 		maxSteps:         f.maxSteps,
+		maxStepsExplicit: f.maxSteps > 0,
+		secretMatcher:    bundle.SecretMatcher,
 		startupBudget:    budget,
 		color:            colorEnabled(renderOut, f.noColor),
 		noColor:          f.noColor,

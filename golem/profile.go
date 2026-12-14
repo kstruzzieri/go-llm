@@ -251,3 +251,54 @@ func (r *Runtime) checkExtra(tool agent.Tool, name string) error {
 	}
 	return nil
 }
+
+// readOnlyTurnTools returns the narrowed tool list for a Turn with ReadOnly set
+// (#945): the runtime's own inspect file tools plus only concrete library
+// read-only extras admitted by isReadOnlyTurnExtra. It never mutates the
+// runtime snapshot, so native scratch sessions keep their frozen scratch
+// identity and subsequent turns keep their full toolset.
+func readOnlyTurnTools(fileTools, snapTools []agent.Tool) []agent.Tool {
+	out := slices.Clone(fileTools)
+	if len(snapTools) <= len(fileTools) {
+		return out
+	}
+	for _, tool := range snapTools[len(fileTools):] {
+		if isReadOnlyTurnExtra(tool) {
+			out = append(out, tool)
+		}
+	}
+	return out
+}
+
+// ReadOnlyTurnTools returns the tools a Turn with ReadOnly set is offered from
+// the current snapshot, in request order: the runtime-owned reads, then the
+// retained library extras. A host describes such a turn with it (hashing the
+// tool schemas for a trace, say) instead of repeating the runtime's rule. It
+// calls no tool method and, like EffectivePermissions, works after Close.
+func (r *Runtime) ReadOnlyTurnTools() []agent.Tool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return readOnlyTurnTools(r.fileTools, r.snap.tools)
+}
+
+// isReadOnlyTurnExtra reports whether a mounted extra tool is strictly
+// read-only and safe to retain during a read-only turn. The check is by
+// concrete library type on the unfloored tool, never by name or declared
+// Effect, so opaque host/MCP tools and all write/exec/delegate tools are
+// dropped.
+//
+// Seam for #944: add library read-only VCS tool types here when they land.
+func isReadOnlyTurnExtra(tool agent.Tool) bool {
+	raw := unfloored([]agent.Tool{tool})[0]
+	if !libraryTool(raw) {
+		return false
+	}
+	switch raw.(type) {
+	case *agenttools.Dispatch,
+		agenttools.Retrieve, *agenttools.Retrieve,
+		agenttools.MemorySearch, *agenttools.MemorySearch,
+		agenttools.AgentMemorySearch, *agenttools.AgentMemorySearch:
+		return true
+	}
+	return false
+}
