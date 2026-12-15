@@ -31,7 +31,7 @@ func eeRow(method string, source fingerprint.EvidenceSource, kind fingerprint.Ev
 	r := fingerprint.EvidenceRow{
 		KeyVersion: fingerprint.EvidenceKeyVersion, Endpoint: "http://127.0.0.1:8080", Adapter: adapter,
 		Model: "m", Digest: eeDigest, Capability: capability, Source: source, Kind: kind, State: state,
-		Method: method, MethodVersion: 1, ObservedAt: at,
+		Method: method, MethodVersion: fingerprint.MethodVersion(method), ObservedAt: at,
 	}
 	r.FreshUntil, r.ExpiresAt = fingerprint.ExpiryFor(r, 0)
 	return r
