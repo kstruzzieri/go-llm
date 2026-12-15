@@ -133,6 +133,28 @@ func resolveToolCall(ctx context.Context, resolver toolCallResolver, key provide
 	return state, provider.ToolCallEvidence{}, err
 }
 
+// syncPreflight starts the same generation boundary as Router.Route.
+func syncPreflight(ctx context.Context, reg capChecker) {
+	if r, ok := reg.(interface{ SyncEvidenceGeneration(context.Context) }); ok {
+		r.SyncEvidenceGeneration(ctx)
+	}
+}
+
+// resolveAgentCapabilities never combines a new tool answer with chat and
+// stream bits from an older profile. A probe can change all three.
+func resolveAgentCapabilities(ctx context.Context, reg capChecker, resolver toolCallResolver, key provider.ModelKey) (fingerprint.CapProbeState, provider.ToolCallEvidence, error) {
+	state, check, err := resolveToolCall(ctx, resolver, key)
+	if err != nil || state != fingerprint.CapProbeYes {
+		return state, check, err
+	}
+	syncPreflight(ctx, reg)
+	p, err := reg.Lookup(ctx, key)
+	if err != nil || !profileToolCapable(p) {
+		return "", provider.ToolCallEvidence{}, err
+	}
+	return state, check, nil
+}
+
 // remediationCaps is the exact models.json fix fragment surfaced in remediation
 // hints: the capability list a tool-capable model entry must declare.
 const remediationCaps = `"capabilities": ["chat","generate","stream","tool_call"]`
@@ -415,11 +437,20 @@ func isPreflightCapabilityError(err error) bool {
 //
 // Beside the warnings it returns one typed outcome per decision, in decision
 // order, for the human writers (#857). A chain failure is wrapped in a
-// *preflightOutcomeError carrying the problem outcomes. The warnings,
-// err.Error() and registry and resolver calls match the string-only preflight.
+// *preflightOutcomeError carrying the problem outcomes. Cancellation keeps
+// that wrapper so a model switch can report that the old model stayed active.
 func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute, resolveEndpoint endpointResolver, resolver toolCallResolver) (warnings []string, outcomes []chainOutcome, err error) {
+	// If already cancelled no check was interrupted. Preserve the ordinary
+	// command cancellation, distinct from cancellation during preflight.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	syncPreflight(ctx, reg)
 	if len(route.chain) == 0 {
 		warnings, outcomes, err = preflightRecommendToolCapable(ctx, reg, resolveEndpoint, resolver)
+		if ctx.Err() != nil {
+			return nil, nil, withOutcomes(ctx.Err(), nil)
+		}
 		if errors.Is(err, provider.ErrRedirectRefused) {
 			return nil, nil, provider.ErrRedirectRefused
 		}
@@ -432,6 +463,9 @@ func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute,
 	capable := 0
 	providerDependent := false
 	for i, sel := range route.chain {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, withOutcomes(err, nil)
+		}
 		// Probe only until the first capable entry is proven; later unknowns
 		// are deferred to route time.
 		allowProbe := capable == 0
@@ -440,6 +474,9 @@ func preflightToolCapable(ctx context.Context, reg capChecker, route chainRoute,
 			base.roles = route.roles[i]
 		}
 		res := evalChainEntry(ctx, reg, base, route.label, resolveEndpoint, resolver, allowProbe)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, withOutcomes(err, nil)
+		}
 		if res.refusedRedirect {
 			return nil, nil, provider.ErrRedirectRefused
 		}
@@ -532,7 +569,7 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveE
 	// check across ALL candidates before doing any probe I/O, so a later
 	// already-capable model is preferred over probing an earlier one.
 	for _, p := range profs {
-		if p.Caps.Has(provider.CapToolCall) {
+		if profileToolCapable(p) {
 			base.key = p.Key
 			return nil, base.as(outcomePassed), nil
 		}
@@ -542,7 +579,10 @@ func preflightRecommendToolCapable(ctx context.Context, reg capChecker, resolveE
 	for _, p := range profs {
 		o := base
 		o.key = p.Key
-		state, check, err := resolveToolCall(ctx, resolver, p.Key)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		state, check, err := resolveAgentCapabilities(ctx, reg, resolver, p.Key)
 		if err == nil {
 			switch state {
 			case fingerprint.CapProbeYes:
@@ -625,7 +665,7 @@ func evalChainEntry(ctx context.Context, reg capChecker, base chainOutcome, labe
 		if profileToolCapable(p) {
 			return entryResult{capable: true, outcomes: base.as(outcomePassed)}
 		}
-		return classifyToolCapability(ctx, base, label, resolveEndpoint, resolver, allowProbe)
+		return classifyToolCapability(ctx, reg, base, label, resolveEndpoint, resolver, allowProbe)
 	}
 
 	// A bare selector has no provider of its own. A detail error still
@@ -652,8 +692,8 @@ func evalChainEntry(ctx context.Context, reg capChecker, base chainOutcome, labe
 			continue
 		}
 		base.key = p.Key
-		r := classifyToolCapability(ctx, base, label, resolveEndpoint, resolver, allowProbe)
-		if r.refusedRedirect {
+		r := classifyToolCapability(ctx, reg, base, label, resolveEndpoint, resolver, allowProbe)
+		if r.refusedRedirect || ctx.Err() != nil {
 			return r
 		}
 		res.outcomes = append(res.outcomes, r.outcomes...)
@@ -695,7 +735,7 @@ func (o chainOutcome) as(cause outcomeCause) []chainOutcome {
 // probes and maps the tri-state verdict to a capable flag + diagnostic; a
 // refused resolution (resolutionRefusals) leaves the capability unknown and
 // says why.
-func classifyToolCapability(ctx context.Context, base chainOutcome, label string, resolveEndpoint endpointResolver, resolver toolCallResolver, allowProbe bool) entryResult {
+func classifyToolCapability(ctx context.Context, reg capChecker, base chainOutcome, label string, resolveEndpoint endpointResolver, resolver toolCallResolver, allowProbe bool) entryResult {
 	sel := base.selector
 	if resolver == nil {
 		return entryResult{warning: notToolCapableWarn(label, sel), outcomes: base.as(outcomeNotDeclared)}
@@ -703,7 +743,7 @@ func classifyToolCapability(ctx context.Context, base chainOutcome, label string
 	if !allowProbe {
 		return entryResult{warning: fmt.Sprintf("%s %q: tool capability unknown; probed on first use", fallbackLabel(label), sel), outcomes: base.as(outcomeDeferred)}
 	}
-	state, check, err := resolveToolCall(ctx, resolver, base.key)
+	state, check, err := resolveAgentCapabilities(ctx, reg, resolver, base.key)
 	if errors.Is(err, provider.ErrRedirectRefused) {
 		return entryResult{refusedRedirect: true}
 	}

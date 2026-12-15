@@ -139,7 +139,7 @@ func TestEvalChainEntryOutcomes(t *testing.T) {
 	}{
 		{name: "declared", caps: fullCaps, cause: outcomePassed, capable: true, calls: []string{"Lookup p/m"}},
 		{name: "probed yes", state: fingerprint.CapProbeYes, cause: outcomePassed, capable: true,
-			calls: []string{"Lookup p/m", "ResolveToolCall p/m"}},
+			calls: []string{"Lookup p/m", "ResolveToolCall p/m", "Lookup p/m"}},
 		{name: "deferred", deferProbe: true, cause: outcomeDeferred,
 			warning: `agent fallback "p/m": tool capability unknown; probed on first use`, calls: []string{"Lookup p/m"}},
 		{name: "not listed", lookupErr: notFound857{keyPM}, cause: outcomeNotListed,
@@ -181,7 +181,7 @@ func TestEvalChainEntryOutcomes(t *testing.T) {
 			if tt.lookupErr != nil {
 				reg.errs[keyPM] = tt.lookupErr
 			}
-			var resolver toolCallResolver = res857{calls: &calls,
+			var resolver toolCallResolver = res857{calls: &calls, publish: reg.caps,
 				states: map[provider.ModelKey]fingerprint.CapProbeState{keyPM: tt.state},
 				errs:   map[provider.ModelKey]error{keyPM: tt.resolveErr}}
 			if tt.noResolver {
