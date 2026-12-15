@@ -1,0 +1,5 @@
+### Added — Expose API key form in `configview` and warn on plain-text `api_key` (#816)
+
+- Added optional v1 wire fields `key_source` (`configview.KeySource`: `"literal"`, `"env_ref"`, or omitted `""` when no key is configured) and `key_ref_names` (`[]string`, referenced `${NAME}` environment variable names in reference order) to `configview.ProviderSummary`. Both fields are populated purely from `config.Config.APIKeyRefNames` with no I/O and never emit key values; keyless providers remain byte-identical to the frozen v1 wire contract.
+- `golem models -json`, the MCP `go-llm://configview/v1` resource, and `internal/configproj` now project provider key form from `configview` as the single source of truth.
+- Golem prints one stderr warning line at startup naming each provider whose `models.json` `api_key` is stored as plain text and pointing to `${NAME}` environment variable references, while staying silent for `${NAME}` references and keyless providers. Plain-text keys continue to work.

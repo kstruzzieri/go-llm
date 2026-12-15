@@ -291,8 +291,11 @@ golem -config models.json
 Expansion happens when the config file loads and fails fast if the variable is
 unset or empty — it never falls back to the literal `${...}` string, and the
 error names the provider and variable, never the secret value. Never commit a
-literal key to a config file. Expansion applies only to file-loaded configs;
-a `config.Config` built programmatically keeps `api_key` as written.
+literal key to a config file. Plain-text literal keys still load so existing
+configs keep working, but Golem prints a startup warning on stderr naming each
+provider with a plain-text `api_key` and pointing to `${NAME}`. Expansion
+applies only to file-loaded configs; a `config.Config` built programmatically
+keeps `api_key` as written.
 
 A `models.json` that Golem finds only because it is in the working directory
 cannot use `${ENV_VAR}` keys: loading it fails with `key_reference_refused`

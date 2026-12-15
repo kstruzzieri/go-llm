@@ -2,9 +2,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/kstruzzieri/go-llm/config"
@@ -51,6 +55,43 @@ func loadConfig(path string) (*config.Config, config.Origin, error) {
 	}
 	origin.Path = absoluteConfigPath(origin.Path)
 	return cfg, origin, nil
+}
+
+// literalAPIKeyWarnings returns one warning line per provider in cfg whose
+// api_key is stored as plain text rather than a ${NAME} environment variable
+// reference, sorted by provider name. Provider names are sanitized for console
+// display; key values never appear. Keyless providers and ${NAME} references
+// produce no warnings.
+func literalAPIKeyWarnings(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var lines []string
+	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
+		p := cfg.Providers[name]
+		if p.APIKey == "" || len(cfg.APIKeyRefNames(name)) > 0 {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf(
+			"warning: provider %s uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead",
+			cappedQuotedField(name),
+		))
+	}
+	return lines
+}
+
+// warnLiteralAPIKeys writes one stderr warning line per provider in cfg whose
+// api_key is stored as plain text. When spacer is non-nil, the lines are
+// written as a single startup block so surrounding blocks stay separated.
+func warnLiteralAPIKeys(w io.Writer, spacer *blockSpacer, cfg *config.Config) {
+	if w == nil {
+		return
+	}
+	lines := literalAPIKeyWarnings(cfg)
+	if len(lines) == 0 {
+		return
+	}
+	_ = spacer.writeBlock(w, strings.Join(lines, "\n")+"\n")
 }
 
 // configName is the models.json a load failed on, as the user named it: the

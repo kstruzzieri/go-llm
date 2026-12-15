@@ -28,6 +28,10 @@ func TestExposurePriorState(t *testing.T) {
 		{"history", Request{History: hist}, unknown},
 		{"summary", Request{HistorySummary: "s"}, unknown},
 		{"unrecorded prior", Request{PriorExposure: &Exposure{}}, unknown},
+		{"foreign goal after unrecorded history", Request{History: hist, ForeignExposure: "mention:pr"},
+			Exposure{Recorded: true, Unknown: true, Foreign: true, First: "history"}},
+		{"foreign goal without history", Request{ForeignExposure: "mention:pr"},
+			Exposure{Recorded: true, Foreign: true, First: "mention:pr"}},
 		{"recorded prior", Request{PriorExposure: &Exposure{Recorded: true, Foreign: true, First: "tool:x"}, History: hist},
 			Exposure{Recorded: true, Foreign: true, First: "tool:x"}},
 	} {

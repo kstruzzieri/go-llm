@@ -188,11 +188,37 @@ func validCard(digits []byte) bool {
 // so redaction also removes any newly exposed finding until clean.
 // It does not accept arbitrary spans or partial findings.
 func Redact(text string, findings []Finding) string {
+	return redact(text, findings, Scan)
+}
+
+// RedactDiff screens a unified patch and returns the redacted text and the
+// number of distinct original spans. A deletion marker can look like part of
+// an assignment name or token, so also scan with that byte replaced by a
+// space. Offsets still refer to the original patch. Both scans see complete
+// multiline values, and overlapping findings count only once.
+func RedactDiff(text string) (string, int) {
+	findings := scanDiff(text)
+	return redact(text, findings, scanDiff), len(findings)
+}
+
+func scanDiff(text string) []Finding {
+	findings := Scan(text)
+	plain := strings.ReplaceAll(text, "\n-", "\n ")
+	if strings.HasPrefix(plain, "-") {
+		plain = " " + plain[1:]
+	}
+	if plain == text {
+		return findings
+	}
+	return resolve(append(findings, Scan(plain)...))
+}
+
+func redact(text string, findings []Finding, scan func(string) []Finding) string {
 	for len(findings) != 0 {
 		text = replaceSpans(text, findings)
 		// Scan every kind: replacement can expose a previously blocked token
 		// boundary or shorten an overlength card run, as well as change entropy.
-		findings = Scan(text)
+		findings = scan(text)
 	}
 	return text
 }

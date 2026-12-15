@@ -614,3 +614,101 @@ func TestRedirectRefusalWritersFixedSentence(t *testing.T) {
 		t.Errorf("redirect error = %q; the fixture must carry the Location and the sentinel", redirect)
 	}
 }
+
+// TestModelsJSONProviderKeySourceAndLiteralWarning pins #816 end-to-end on
+// `golem models -json`: stdout emits key_source and key_ref_names for literal,
+// env_ref, and keyless providers, stderr warns only for the literal provider,
+// and neither stream leaks any synthetic key value.
+func TestModelsJSONProviderKeySourceAndLiteralWarning(t *testing.T) {
+	const (
+		synthLiteral = "SYNTHETIC-816-MODELS-LITERAL-KEY"
+		synthEnvA    = "SYNTHETIC-816-MODELS-ENV-ALPHA"
+		synthEnvB    = "SYNTHETIC-816-MODELS-ENV-BRAVO"
+	)
+	t.Setenv("MODELS_816_A", synthEnvA)
+	t.Setenv("MODELS_816_B", synthEnvB)
+
+	srv := newMock857(t, "agent-model")
+	cfgPath := filepath.Join(t.TempDir(), "models.json")
+	cfgBody := fmt.Sprintf(`{
+  "providers": {
+    "keyless": {"base_url": %q, "api_format": "openai-compat", "timeout": "5s"},
+    "lit": {"base_url": %q, "api_format": "openai-compat", "api_key": %q, "timeout": "5s"},
+    "ref": {"base_url": %q, "api_format": "openai-compat", "api_key": "${MODELS_816_A}:${MODELS_816_B}", "timeout": "5s"}
+  },
+  "models": {
+    "agent": {"name": "agent-model", "provider": "keyless", "type": "dense", "capabilities": ["chat", "stream", "tool_call"]}
+  },
+  "defaults": {"agent": "agent"}
+}`, srv.URL, srv.URL, synthLiteral, srv.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if err := runModels(context.Background(), []string{"-json", "-config", cfgPath, "-root", t.TempDir(), "-no-probe"}, &out, &errOut); err != nil {
+		t.Fatalf("runModels -json: %v\nstderr:\n%s", err, errOut.String())
+	}
+
+	for streamName, text := range map[string]string{"stdout": out.String(), "stderr": errOut.String()} {
+		for _, secret := range []string{synthLiteral, synthEnvA, synthEnvB} {
+			if strings.Contains(text, secret) {
+				t.Fatalf("%s leaked secret token", streamName)
+			}
+		}
+	}
+
+	var snap configview.Snapshot
+	if err := json.Unmarshal(out.Bytes(), &snap); err != nil {
+		t.Fatalf("stdout not valid configview.Snapshot: %v\n%s", err, out.String())
+	}
+	byName := map[string]configview.ProviderSummary{}
+	for _, p := range snap.Providers {
+		byName[p.Name] = p
+	}
+	stderr := errOut.String()
+	cases := []struct {
+		provider      string
+		wantHasKey    bool
+		wantKeySource configview.KeySource
+		wantRefNames  []string
+		wantWarn      string
+	}{
+		{
+			provider:      "keyless",
+			wantHasKey:    false,
+			wantKeySource: configview.KeySourceNone,
+		},
+		{
+			provider:      "lit",
+			wantHasKey:    true,
+			wantKeySource: configview.KeySourceLiteral,
+			wantWarn:      `warning: provider "lit" uses a plain-text api_key in models.json; use a ${NAME} environment variable reference instead`,
+		},
+		{
+			provider:      "ref",
+			wantHasKey:    true,
+			wantKeySource: configview.KeySourceEnvRef,
+			wantRefNames:  []string{"MODELS_816_A", "MODELS_816_B"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.provider, func(t *testing.T) {
+			p, ok := byName[tc.provider]
+			if !ok {
+				t.Fatalf("provider %q missing from snapshot", tc.provider)
+			}
+			if p.HasKey != tc.wantHasKey || p.KeySource != tc.wantKeySource || !slices.Equal(p.KeyRefNames, tc.wantRefNames) {
+				t.Errorf("%s = %+v, want HasKey=%v KeySource=%q KeyRefNames=%v",
+					tc.provider, p, tc.wantHasKey, tc.wantKeySource, tc.wantRefNames)
+			}
+			if tc.wantWarn != "" {
+				if got := strings.Count(stderr, tc.wantWarn); got != 1 {
+					t.Errorf("stderr count for %q = %d, want 1:\n%s", tc.wantWarn, got, stderr)
+				}
+			} else if strings.Contains(stderr, fmt.Sprintf("provider %q", tc.provider)) {
+				t.Errorf("stderr unexpectedly warned for %q:\n%s", tc.provider, stderr)
+			}
+		})
+	}
+}

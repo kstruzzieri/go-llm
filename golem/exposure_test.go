@@ -297,6 +297,36 @@ func TestExposureLegacyRow(t *testing.T) {
 	}
 }
 
+func TestTurnForeignExposurePreservesHistory(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		prior, want agent.Exposure
+	}{
+		{"legacy", agent.Exposure{}, agent.Exposure{Recorded: true, Unknown: true, Foreign: true, First: "history"}},
+		{"clean", agent.Exposure{Recorded: true}, agent.Exposure{Recorded: true, Foreign: true, First: "mention:pr"}},
+		{"already foreign", agent.Exposure{Recorded: true, Foreign: true, First: "consult"}, agent.Exposure{Recorded: true, Foreign: true, First: "consult"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &mapSessionStore{conversations: map[string]conversation.Conversation{
+				"t": {ID: "t", Revision: 1, Exposure: tc.prior, Messages: []conversation.Message{
+					{Role: "user", Content: "q"}, {Role: "assistant", Content: "a"},
+				}},
+			}}
+			rt := newExposureRuntime(t, &exposureCaller{answer: "a"}, golem.Options{SessionStore: store, StrictApproval: true})
+			res, err := rt.Run(t.Context(), golem.Turn{
+				ThreadID: "t", RunID: "mention", Message: "review", ForeignExposure: "mention:pr",
+			}, func(golem.Event) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := mustExposure(t, rt, "t"); got != tc.want || res.Exposure != tc.want {
+				t.Fatalf("run %+v, persisted %+v, want %+v", res.Exposure, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExposureCleanStaysClean(t *testing.T) {
 	t.Parallel()
 	store := &mapSessionStore{}
