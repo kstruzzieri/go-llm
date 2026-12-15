@@ -228,7 +228,7 @@ func recallFixtureActive(cases recallCases, split, regPath string, update bool) 
 // regenerateRecallFixtures builds every active split in scratch space. Only
 // after all authoring checks and builds pass can the registrations, traces
 // and removals be published together under the corpus builder's locks.
-func regenerateRecallFixtures(t *testing.T, root string, cases recallCases) (retErr error) {
+func regenerateRecallFixtures(t *testing.T, root string, cases recallCases) error {
 	t.Helper()
 	casesPath := filepath.Join(root, "cases.json")
 	var activeSplits []recallFixtureSplit
@@ -268,6 +268,15 @@ func regenerateRecallFixtures(t *testing.T, root string, cases recallCases) (ret
 			files = append(files, file)
 		}
 	}
+	return publishRecallSplitFixtures(t, root, casesPath, activeSplits, bySplit, files)
+}
+
+// publishRecallSplitFixtures creates any missing split directories, acquires
+// every split lock, computes stale removals, and atomically publishes staged
+// files. On error, newly created empty split directories are removed after
+// their locks are released.
+func publishRecallSplitFixtures(t *testing.T, root, casesPath string, activeSplits []recallFixtureSplit, bySplit map[string][]filePublication, files []filePublication) (retErr error) {
+	t.Helper()
 	var removals []string
 	for _, sp := range activeSplits {
 		dir := filepath.Join(root, sp.split)
@@ -471,6 +480,7 @@ func recallAuthoringConfirmatory(t *testing.T, pilot recallCases) recallCases {
 // Each authoring rule names its breach, and the committed pilot and a
 // confirmatory split built to the rules break none.
 func TestRecallAuthoringRules(t *testing.T) {
+	t.Parallel()
 	pilot, err := loadRecallCases(filepath.Join(recallFixtureDir, "cases.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -597,6 +607,7 @@ func TestRecallAuthoringRules(t *testing.T) {
 
 // Swapping two valid trace payloads must fail even without a full rebuild.
 func TestRecallFixtureTraceFilename(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ids := []string{"recall-p01-B-s1-1", "recall-p01-B-s2-1"}
 	for i, id := range ids {
@@ -617,6 +628,7 @@ func TestRecallFixtureTraceFilename(t *testing.T) {
 
 // An unfinished confirmatory split must leave even a stale pilot untouched.
 func TestRecallFixtureRegenerationPreflightsAllSplits(t *testing.T) {
+	t.Parallel()
 	cases, err := loadRecallCases(filepath.Join(recallFixtureDir, "cases.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -650,30 +662,67 @@ func TestRecallFixtureRegenerationPreflightsAllSplits(t *testing.T) {
 		}
 	}
 
+	staged := func(t *testing.T, d string) (string, map[string][]filePublication, []filePublication) {
+		t.Helper()
+		casesPath := filepath.Join(d, "cases.json")
+		if err := os.WriteFile(casesPath, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pilotTrace := filePublication{target: filepath.Join(d, "pilot", "recall-p01-A-0.json"), data: []byte("{}\n"), mode: 0o644}
+		confTrace := filePublication{target: filepath.Join(d, "confirmatory", "recall-c01-A-0.json"), data: []byte("{}\n"), mode: 0o644}
+		bySplit := map[string][]filePublication{
+			"pilot":        {pilotTrace},
+			"confirmatory": {confTrace},
+		}
+		files := []filePublication{
+			{target: filepath.Join(d, "registration-pilot.json"), data: []byte("{}\n"), mode: 0o644},
+			pilotTrace,
+			{target: filepath.Join(d, "registration.json"), data: []byte("{}\n"), mode: 0o644},
+			confTrace,
+		}
+		return casesPath, bySplit, files
+	}
+
 	// A lock failure on a second active split must remove any newly created
 	// directory for the first split rather than leaving an empty directory behind.
 	t.Run("removes newly created split dir on later lock failure", func(t *testing.T) {
-		full := recallAuthoringConfirmatory(t, cases)
-		full.Families = append(slices.DeleteFunc(slices.Clone(cases.Families), func(f recallFamily) bool { return f.Split != "pilot" }), full.Families...)
-		fullRaw, err := json.Marshal(full)
-		if err != nil {
-			t.Fatal(err)
-		}
+		t.Parallel()
 		d := t.TempDir()
-		if err := os.WriteFile(filepath.Join(d, "cases.json"), fullRaw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		casesPath, bySplit, files := staged(t, d)
 		if err := os.MkdirAll(filepath.Join(d, "confirmatory", ".recall-build.lock"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := regenerateRecallFixtures(t, d, full); err == nil || !strings.Contains(err.Error(), ".recall-build.lock") {
-			t.Fatalf("regenerate with locked confirmatory dir: %v", err)
+		if err := publishRecallSplitFixtures(t, d, casesPath, recallFixtureSplits, bySplit, files); err == nil || !strings.Contains(err.Error(), ".recall-build.lock") {
+			t.Fatalf("publish with locked confirmatory dir: %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(d, "pilot")); !os.IsNotExist(err) {
-			t.Errorf("pilot dir after failed regeneration: got %v, want absent", err)
+		for _, name := range []string{"pilot", "registration-pilot.json", "registration.json"} {
+			if _, err := os.Stat(filepath.Join(d, name)); !os.IsNotExist(err) {
+				t.Errorf("%s after failed publish: got %v, want absent", name, err)
+			}
 		}
 		if _, err := os.Stat(filepath.Join(d, "confirmatory", ".recall-build.lock")); err != nil {
-			t.Errorf("existing confirmatory lock after failed regeneration: %v", err)
+			t.Errorf("existing confirmatory lock after failed publish: %v", err)
+		}
+	})
+
+	// When both splits are unlocked, publication writes all staged files and
+	// releases both split locks.
+	t.Run("publishes staged splits cleanly", func(t *testing.T) {
+		t.Parallel()
+		d := t.TempDir()
+		casesPath, bySplit, files := staged(t, d)
+		if err := publishRecallSplitFixtures(t, d, casesPath, recallFixtureSplits, bySplit, files); err != nil {
+			t.Fatalf("publish staged splits: %v", err)
+		}
+		for _, f := range files {
+			if _, err := os.Stat(f.target); err != nil {
+				t.Errorf("published file %s: %v", f.target, err)
+			}
+		}
+		for _, sp := range recallFixtureSplits {
+			if _, err := os.Stat(filepath.Join(d, sp.split, ".recall-build.lock")); !os.IsNotExist(err) {
+				t.Errorf("%s lock remained after publish: %v", sp.split, err)
+			}
 		}
 	})
 }
@@ -681,6 +730,7 @@ func TestRecallFixtureRegenerationPreflightsAllSplits(t *testing.T) {
 // The seeded records' day numbers lie outside 2..20, so a reply quoting a
 // record's date never states a fixture value.
 func TestRecallRecordDaysStateNoValue(t *testing.T) {
+	t.Parallel()
 	cases, err := loadRecallCases(filepath.Join(recallFixtureDir, "cases.json"))
 	if err != nil {
 		t.Fatal(err)
