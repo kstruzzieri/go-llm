@@ -5,10 +5,14 @@ set -euo pipefail
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if ! awk '
-  /^  ci:$/ { in_ci = 1; next }
-  in_ci && /^  [a-z][a-z-]*:$/ { exit }
-  in_ci && /run: \.\/scripts\/check-changelog "origin\/\$BASE"/ { found = 1 }
-  END { exit !found }
+  /^  [^ #][^:]*:$/ { job = $1; next }
+  job == "preflight:" && /run: \.\/scripts\/check-changelog "origin\/\$BASE"/ { guard = 1 }
+  job == "preflight:" && /^    (if|continue-on-error):/ { bad = 1 }
+  job == "ci:" && $0 == "    name: Lint & Test" { named = 1 }
+  job == "ci:" && /^    needs: \[([^]]*,[ ]*)?preflight([ ]*,|\])/ { needs = 1 }
+  job == "ci:" && /needs\.preflight\.result/ { checked = 1 }
+  job == "ci:" && /^    continue-on-error:/ { bad = 1 }
+  END { exit !(guard && named && needs && checked && !bad) }
 ' "$script_dir/../.github/workflows/ci.yml"; then
   printf 'required Lint & Test job is missing the changelog guard\n' >&2
   exit 1
