@@ -155,7 +155,7 @@ func observeProjectContext(ctx context.Context, out io.Writer, sess *replSession
 	if s == nil || s.disabled {
 		return ctx.Err()
 	}
-	docs, err := loadProjectContextDocs(ctx, sess.root, sess.env())
+	docs, err := loadProjectContextDocs(ctx, sess.root, os.Getenv)
 	if err != nil {
 		docs = nil
 	}

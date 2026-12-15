@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -221,6 +222,15 @@ func TestCanaryMountedAndRenewedTraceProjection(t *testing.T) {
 			sess.sysInputs.projectContext = "project context retained"
 			sess.sysInputs.gitContext = "git context retained"
 			dispatchSlash(t.Context(), io.Discard, sess, "/allow-write")
+			wantDB, pathErr := checkpointDBPath(sess.env(), sess.root)
+			if pathErr != nil || sess.lateStore == nil || sess.lateStore.dbPath != wantDB {
+				t.Fatalf("mounted checkpoint dbPath = %v (err %v), want %q", sess.lateStore, pathErr, wantDB)
+			}
+			wantKey := filepath.Join(sess.env()("XDG_DATA_HOME"), "golem", "signing", "agent-ed25519.pem")
+			verifier, keyErr := loadAuditWorkspaceVerifier(wantKey)
+			if keyErr != nil || sess.journal == nil || sess.journal.signer == nil || sess.journal.signer.KeyID() != verifier.KeyID() {
+				t.Fatalf("mounted signing key mismatch: err=%v journal=%v key=%q", keyErr, sess.journal, wantKey)
+			}
 			traced, dir := newTracingSession(t, caller)
 			sess.obs = traced.obs
 			fragment := canaryFragmentA
