@@ -53,3 +53,39 @@ func TestMainModelsInterruptDuringDiscovery(t *testing.T) {
 		t.Fatalf("stdout %q, stderr %q; want only the cancellation after admission", stdout.String(), got)
 	}
 }
+
+func TestMainStartupInterruptDuringCheck(t *testing.T) {
+	const childConfig = "GOLEM_TEST_STARTUP_INTERRUPT_CONFIG"
+	if cfg := os.Getenv(childConfig); cfg != "" {
+		os.Args = []string{"golem", "-config", cfg, "-root", filepath.Join(filepath.Dir(cfg), "workspace"), "-no-probe", "-no-session", "-no-memory", "-no-rag", "-no-project-context", "-no-git-context", "-no-auto-index", "-no-editor", "-p", "hello"}
+		main()
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
+	started := make(chan struct{})
+	srv, e := cancelFixture(t, func() {
+		<-started
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cmd.Env = append(os.Environ(), childConfig+"="+e.cfg)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	close(started)
+	err := cmd.Wait()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || strings.Count(stderr.String(), "cancelled") != 1 || strings.Contains(stderr.String(), "context canceled") || strings.Contains(stderr.String(), "preflight failed") {
+		t.Fatalf("exit %v, stderr %q", err, stderr.String())
+	}
+	if srv.totalChecks() != 1 || len(mcRows(t, e.root, srv.URL, "openai-compat", "mystery")) != 0 {
+		t.Fatal("expected one request and no saved result")
+	}
+}

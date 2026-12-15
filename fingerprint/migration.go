@@ -36,6 +36,11 @@ var migrations = []migration{
 		description: "listing_snapshots adapter column and evidence and model_access lookup indexes",
 		fn:          migrateV4,
 	},
+	{
+		version:     5,
+		description: "private per-credential automatic tools probe cooldowns",
+		fn:          migrateV5,
+	},
 }
 
 func migrateV1(tx *sql.Tx) error {
@@ -206,6 +211,15 @@ func migrateV4(tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+func migrateV5(tx *sql.Tx) error {
+	_, err := tx.Exec(`CREATE TABLE automatic_probe_backoff (
+		endpoint TEXT NOT NULL, account TEXT NOT NULL, model_name TEXT NOT NULL,
+		failed_at INTEGER NOT NULL,
+		PRIMARY KEY (endpoint, account, model_name)
+	) WITHOUT ROWID`)
+	return err
 }
 
 func runMigrations(ctx context.Context, db *sql.DB) error {

@@ -30,11 +30,15 @@ type modelsRegistry interface {
 	ExplainToolCall(ctx context.Context, key provider.ModelKey) (provider.ToolCallExplanation, error)
 }
 
-// reportedModelsCancellation preserves the context error after runModels has
-// printed its cancellation line.
+// reportedModelsCancellation preserves the context error after a capability
+// check or startup has printed its cancellation line.
 type reportedModelsCancellation struct{ error }
 
 func (e *reportedModelsCancellation) Unwrap() error { return e.error }
+
+func capabilitySignalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+}
 
 // runModels is the `golem models` entry point: resolve the agent chain and
 // print each entry's capabilities + tool_call provenance, after checking the
@@ -42,7 +46,7 @@ func (e *reportedModelsCancellation) Unwrap() error { return e.error }
 // under its own interrupt handling: Ctrl-C or SIGTERM cancels a check in
 // flight, so nothing more is sent, and prints one "cancelled" line.
 func runModels(ctx context.Context, args []string, out, errOut io.Writer) error {
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	ctx, stop := capabilitySignalContext(ctx)
 	defer stop()
 	err := runModelsCommand(ctx, args, out, errOut)
 	if cancelled := ctx.Err(); cancelled != nil && (err == nil || errors.Is(err, cancelled)) {
