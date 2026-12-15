@@ -325,8 +325,12 @@ the config elsewhere. Literal keys and the user config are unchanged.
   matching inconclusive attempt suppresses automatic checks for 24 hours (5
   minutes for the `check_failed` attempt a check leaves when it sent a request
   and then failed with a server error, its own timeout, or a broken or
-  oversized reply; a 4xx leaves none); answers in the old `capability_probes`
-  table no longer count. The startup view, `-v` and `/status` name the reason
+  oversized reply). A sent automatic check that gets HTTP 401, 403, 404
+  or 429 starts a separate five-minute cooldown for that credential,
+  endpoint and model. The next run can check a fallback. Changing credentials
+  or running `golem models -probe-all` or `-reprobe` bypasses that cooldown.
+  Answers in the old `capability_probes` table no longer count.
+  The startup view, `-v` and `/status` name the reason
   an inconclusive attempt recorded and when its cooldown ends (see
   [Capability checks](golem.md#capability-checks)). With `-no-cap-probe`, routing
   also ignores stored answers. Declaring `capabilities` explicitly (as in the

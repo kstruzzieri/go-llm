@@ -110,8 +110,7 @@ func (r *ModelRegistry) syncGeneration(ctx context.Context) {
 		return
 	}
 	r.syncedGeneration = generation
-	clear(r.profiles)
-	r.overrideVersion++
+	r.clearProfilesLocked()
 }
 
 // evidenceView is one read of the log for a provider's models, evaluated at one
@@ -490,9 +489,8 @@ func (r *ModelRegistry) resolveToolCallFromLog(ctx context.Context, key ModelKey
 	// metadata request here. The log reads below still gate every probe.
 	r.mu.RLock()
 	backoff := r.readBackoff[key]
-	version := r.overrideVersion
 	r.mu.RUnlock()
-	runtimeInfo := backoff.current(version, r.now())
+	runtimeInfo := backoff.current(r.now())
 	if runtimeInfo == nil {
 		runtimeInfo, err = r.queryRuntime(ctx, key)
 		if err != nil {
@@ -661,8 +659,7 @@ func (r *ModelRegistry) keepUnsavedEvidence(rows []fingerprint.EvidenceRow) {
 		row.ID = math.MinInt64 + int64(len(r.kept))
 		r.kept = append(r.kept, row)
 	}
-	clear(r.profiles)
-	r.overrideVersion++
+	r.clearProfilesLocked()
 }
 
 // toolCallFromLog is one read of the log for key's tool_call at digest. done

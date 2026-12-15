@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -316,13 +317,7 @@ func (r *ModelRegistry) SetCapabilityOverride(fn CapabilityOverride) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.capOverride = fn
-	r.overrideVersion++
-	// Cached profiles were merged under the previous override (possibly
-	// nil); flush them so the next Lookup re-runs merge with the new
-	// override in effect. Skipping this flush is the bug class where a
-	// warm cache silently shadows config changes — see feedback memory
-	// on rebuilding downstream state when a cache source changes.
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // SetCapabilityFloor installs (or clears) the capability floor hook.
@@ -336,8 +331,7 @@ func (r *ModelRegistry) SetCapabilityFloor(fn CapabilityFloor) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.capFloor = fn
-	r.overrideVersion++
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // ThinkOverride returns per-model think overrides from user config. A nil
@@ -361,8 +355,7 @@ func (r *ModelRegistry) SetThinkOverride(fn ThinkOverride) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.thinkOverride = fn
-	r.overrideVersion++
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // SetContextWindowOverride installs (or clears) configured context windows.
@@ -371,8 +364,7 @@ func (r *ModelRegistry) SetContextWindowOverride(fn ContextWindowOverride) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.contextOverride = fn
-	r.overrideVersion++
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // QualityCtxCeilingOverride returns the configured trained-context ceiling
@@ -388,8 +380,7 @@ func (r *ModelRegistry) SetQualityCtxCeilingOverride(fn QualityCtxCeilingOverrid
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.qualityCeilingOverride = fn
-	r.overrideVersion++
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // directModelInfoProvider is an optional provider capability that returns
@@ -762,6 +753,15 @@ func validCapProbeState(state fingerprint.CapProbeState) bool {
 	}
 }
 
+// clearProfilesLocked invalidates all cached profiles and metadata on a
+// policy or evidence change. A single-key refresh fences in-flight writes
+// with the same counter but leaves other keys' backoffs in force.
+func (r *ModelRegistry) clearProfilesLocked() {
+	clear(r.profiles)
+	clear(r.readBackoff)
+	r.overrideVersion++
+}
+
 // invalidateProfile drops one cached profile so the next Lookup re-merges.
 //
 // It also bumps the shared policy version counter: a buildProfile in
@@ -1125,16 +1125,34 @@ func (r *ModelRegistry) FIMConfigFor(ctx context.Context, key ModelKey) (*FIMCon
 }
 
 type runtimeBackoff struct {
-	info    *ModelInfo
-	version uint64
-	until   time.Time
+	info  *ModelInfo
+	until time.Time
 }
 
-func (b runtimeBackoff) current(version uint64, now time.Time) *ModelInfo {
-	if b.version == version && now.Before(b.until) {
+func (b runtimeBackoff) current(now time.Time) *ModelInfo {
+	if now.Before(b.until) {
 		return b.info
 	}
 	return nil
+}
+
+// rememberRuntimeLocked keeps just the selected model. queryRuntime can
+// return a pointer into a fresh listing for every key in All.
+func (r *ModelRegistry) rememberRuntimeLocked(key ModelKey, info ModelInfo) {
+	const ttl = 5 * time.Second
+	info.Capabilities = slices.Clone(info.Capabilities)
+	until := r.now().Add(ttl)
+	r.readBackoff[key] = runtimeBackoff{info: &info, until: until}
+
+	// Release even idle entries. A refresh may have replaced this deadline
+	// before the timer runs. Reads enforce the deadline independently.
+	time.AfterFunc(ttl, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.readBackoff[key].until.Equal(until) {
+			delete(r.readBackoff, key)
+		}
+	})
 }
 
 // buildProfile performs the model metadata merge for a model key and caches
@@ -1175,7 +1193,7 @@ func (r *ModelRegistry) buildProfile(ctx context.Context, key ModelKey) (*ModelP
 		return nil, err
 	}
 	var runtimeInfo *ModelInfo
-	if saved := backoff.current(overrideVer, r.now()); saved != nil {
+	if saved := backoff.current(r.now()); saved != nil {
 		if _, unreadable := r.evidenceUnchanged(ctx, log); unreadable {
 			runtimeInfo = saved
 		}
@@ -1225,7 +1243,7 @@ func (r *ModelRegistry) buildProfile(ctx context.Context, key ModelKey) (*ModelP
 	}
 	r.mu.Lock()
 	if r.overrideVersion == overrideVer && unreadable && !reused && runtimeInfo != nil {
-		r.readBackoff[key] = runtimeBackoff{info: runtimeInfo, version: overrideVer, until: r.now().Add(5 * time.Second)}
+		r.rememberRuntimeLocked(key, *runtimeInfo)
 	}
 	if r.overrideVersion == overrideVer && unchanged && !reused {
 		delete(r.readBackoff, key)
