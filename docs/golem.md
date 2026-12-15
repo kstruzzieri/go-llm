@@ -208,7 +208,10 @@ user config directory. A config found at `./models.json` cannot use `${NAME}`
 `api_key` references: the load fails with `key_reference_refused` before any
 environment lookup, and Golem prints `pass -config ./models.json to use this
 file's key references, or set GO_LLM_CONFIG`. Literal keys and the other
-sources are unchanged. An `openai-compat` provider with an `api_key` never runs
+sources are unchanged. When any provider in `models.json` carries a plain-text
+literal `api_key`, Golem prints a startup warning on stderr naming the provider
+(never the value) and recommending a `${NAME}` reference; `${NAME}` references
+and keyless providers stay quiet. An `openai-compat` provider with an `api_key` never runs
 the loopback port scan (8080-8090); only its configured URL is probed, through
 the destination guard, and `-base-url` points it at another port.
 
@@ -320,32 +323,37 @@ By default Trusted commands run on the host with your filesystem and network aut
 
 ## Strict approval (-strict-approval)
 
-`-strict-approval` suspends reusable approvals while the active conversation is **exposed**: outside content entered it, or Golem cannot tell where its content came from. Golem keeps a record of this for every conversation whether or not the flag is set; the flag decides whether approvals read it.
+`-strict-approval` suspends reusable approvals while the active conversation is **exposed**. Golem records outside content and unknown origins even with strict approval off. With both `-strict-approval` and `-interceptors`, a strong instruction detected in an admitted workspace result also exposes the conversation. Both flags default to off.
 
 ```bash
 golem -root /path/to/project -allow-write -allow-exec -strict-approval
 ```
 
-While the conversation is clean nothing changes: session grants and `/auto-edits` approve as before. Once it is exposed, Golem consults no approval grant. Every approval the run needs, the post-write verifier's included, asks about that one call, `[y/N]` only: `a` is not offered and denies, a yes approves that call alone, and no answer creates a grant. A run with no one to ask is denied instead, though no one-shot run can become exposed today (see the second table below). `delegate_code` and `dispatch` keep running unprompted. `agent_memory_create` and `agent_memory_promote` ask while the conversation is exposed. The note prompt shows the note with each line marked `|`, then its size. A note over the 4096-byte limit is not shown: the prompt gives only its size, and the note is not saved whatever the answer. The promote prompt shows `promote agent memory record <id> to <kind>`. In a clean conversation they never ask. A yes never overrides an existing refusal, such as a native sandbox's git-metadata refusal.
+While the conversation is clean nothing changes: session grants and `/auto-edits` approve as before. Once it is exposed, Golem consults no approval grant. Every approval the run needs, the post-write verifier's included, asks about that one call, `[y/N]` only: `a` is not offered and denies, a yes approves that call alone, and no answer creates a grant. With no one to ask, Golem denies the call, including in one-shot runs with `-allow-tool`. `delegate_code` and `dispatch` keep running unprompted. `agent_memory_create` and `agent_memory_promote` ask while the conversation is exposed. The note prompt shows the note with each line marked `|`, then its size. A note over the 4096-byte limit is not shown: the prompt gives only its size, and the note is not saved whatever the answer. The promote prompt shows `promote agent memory record <id> to <kind>`. In a clean conversation they never ask. A yes never overrides an existing refusal, such as a native sandbox's git-metadata refusal.
 
 The prompt opens with one line naming the first source that exposed the conversation:
 
 ```text
 reusable approvals suspended: outside content entered this conversation (mcp__docs__fetch); /new or /clear starts fresh
 reusable approvals suspended: this conversation's provenance is unknown (history); /new or /clear starts fresh
+reusable approvals suspended: workspace detector hit (detector:typoglycemia path:docs/notes.txt); /new or /clear starts fresh
 ```
 
 The source is shown as one line with terminal controls made visible, because an MCP tool name comes from the server; `history` means history Golem has no record for, and foreign content with no recorded source shows no parentheses. On the host runtime the prompt for `run_command`, `start_command` or post-write verification adds `network is not confined`: an approved command there still has your network authority. The preview, the interceptor risk line and the harness file notice appear as they would otherwise.
+
+**Command output can expose the conversation.** When Seatbelt or Bubblewrap allows network access, Golem treats a `run_command` result as foreign, including in scratch mode. Even a local test command can fetch dependencies, so the policy at launch decides this for every command. A command that timed out, was canceled or failed to run counts the same way, because a server can stall a command until its timeout. Golem does not inspect traffic. For a background job, the launch receipt alone leaves the conversation clean. Reading the job with `command_status`, `command_tail` or `stop_command` uses its original launch policy, even after the job exits. A start canceled while Golem was launching it counts too. Once Golem admits the result, `/grants` names the first source, for example `exposure: foreign (command_tail)`.
 
 **Network narrowing on a native sandbox.** With `-sandbox seatbelt` or `-sandbox bwrap` and `-sandbox-network allowed`, strict approval narrows the network policy for commands approved after exposure. A `run_command` (scratch included), a `start_command` or a post-write verification approved while the conversation is exposed runs on a copy of the session's policy with network denied, and its prompt's `sandbox:` line shows that copy: `network=denied` on Seatbelt, `network=ip-denied` on Bubblewrap, where a pathname Unix socket inside the workspace stays reachable as it does for every `ip-denied` command. Nothing else changes, and nothing falls back to the original policy: if the copy cannot be built, the call fails. A command approved while the conversation was clean runs as approved, network included, and a background job that is already running keeps its network. A command whose conversation changed state between its prompt and its run is refused with `approval state changed; retry`. Startup checks the copy as it checks the backend itself: with `-strict-approval` and `-sandbox-network allowed`, a host that cannot run the network-denied copy stops startup with an error before any config, store or session is touched. The `permissions:` line's `limits=` then ends with `strict approval denies network to commands once a conversation is exposed`, and on Bubblewrap with `pathname Unix sockets reachable inside the shared workspace remain a channel` after it. A native session with network denied has nothing to narrow, and a host session has no OS boundary to narrow, so only the host session's prompt says `network is not confined`.
 
 For library hosts, narrowing follows each command tool's own backend, not the runtime's option: a natively sandboxed command tool whose policy allows network narrows in any strict run that is exposed. That includes a tool named in `agent.Request.StrictExempt`, which changes only whether a tool that declares it needs no approval is asked, not where a command runs. `golem.New` validates the copy only when `StrictApproval` is set and its own `Sandbox` is native and allows network; with strict approval off, a native session is not refused for it. A runtime whose own policy is host validates none of its tools' copies at start, so such a tool whose copy cannot be built fails at its first narrowed command, again without falling back.
 
-The flag does not select the Trusted profile, because it only narrows what approvals can do. The `permissions:` line (under `-v` and in `/status`) adds `strict-approval=on (exposed by MCP results, accepted /consult advice or unrecorded history)` after `verification=`. There is no in-session toggle in this version. `-p` and the AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) accept the flag, where it has no effect today beyond the startup check of the network-denied variant, which can still refuse startup on a host that cannot build it (see the second table below).
+The flag does not select the Trusted profile. The `permissions:` line (under `-v` and in `/status`) adds `strict-approval=on (exposed by MCP results, accepted /consult advice, command output when Seatbelt or bwrap allows network, unrecorded history, or strong workspace hits with -interceptors)` after `verification=`. There is no in-session toggle. Both `-p` and AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) perform the startup check for the network-denied variant when applicable; AgentFlow modes are otherwise unaffected.
 
 **Seeing the state.** With the flag, `/grants` adds one line after the grant count:
 
-- `exposure: clean (files and command output are not tracked)`
+- `exposure: clean (command output counts only when Seatbelt or bwrap allows network)` without `-interceptors`
+- `exposure: clean (strong workspace detector hits are tracked; command output counts when Seatbelt or bwrap allows network)` with `-interceptors`
+- `exposure: workspace (detector:typoglycemia path:docs/notes.txt)` for a workspace hit, with the first detector and file or tool
 - `exposure: foreign (<source>)` or `exposure: unknown (<source>)`, with the source named as in the prompt
 - `exposure: unknown (could not read the record)` when the stored record could not be read
 - `exposure: clean (--no-session: each turn starts fresh)` under `-no-session`
@@ -369,7 +377,11 @@ A conversation with history saved before this version has no exposure record, so
 
 ### What exposes a conversation
 
-Reach is narrow. A row marked **limit** is content you did not write that still does not expose the conversation:
+With both flags on, Golem checks the tags on each admitted workspace observation, including mixed-context alternatives. A strong hit means an exact or scrambled imperative (`typoglycemia`) or a base64 or hex instruction (`encoding`). The [measured threshold](security/workspace-detector-rates.md) is at most 0.5% of benign files in each source for those rules together. Weak phrases and zero-width characters stay advisory, even when encoded. A score alone never triggers suspension.
+
+The first cause names the detector and, for a successful `read_file`, a printable relative path when available. Other cases use the tool name, such as `detector:encoding tool:search`. This label is limited to 128 bytes and excludes the matched text. The original tagged result still reaches the model. A subsequent `/resume` restores the record even if the detectors are now off. Enabling the flags does not rescan earlier turns for exposure.
+
+A row marked **limit** is content you did not write that can still enter without exposing the conversation.
 
 | Input | Exposes it? | Why |
 |---|---|---|
@@ -380,32 +392,33 @@ Reach is narrow. A row marked **limit** is content you did not write that still 
 | `/consult` advice a run accepts | yes, foreign (`consult`) | a model Golem cannot see wrote it outside this process |
 | `/consult` advice that is blocked, previewed, staged or dropped | no | the model never saw it |
 | History with no valid record | yes, unknown (`history`) | saved before this version, or by a store that drops the record |
-| `read_file`, `search`, `glob`, `list`, `retrieve`, memory search | no | **limit:** a poisoned workspace file does not trigger this |
-| `run_command`, `start_command`, `command_tail`, verifier output | no | **limit:** `curl` output does not trigger this |
+| `read_file`, `search`, `glob`, `list`, `retrieve`, memory search | only on a strong workspace hit with both flags | **limit** — a poisoned file can escape the narrow phrase rules |
+| `run_command` result, including scratch, with network allowed by Seatbelt or bwrap | yes, foreign | the launch policy permits outside content, even if the command never connects, times out, is canceled or fails to run |
+| `command_status`, `command_tail` or `stop_command` for a job launched with network allowed by Seatbelt or bwrap | yes, foreign | the job keeps its launch policy; a start canceled during launch counts the same way |
+| Host or network-denied command output, including background reads | only on a strong workspace hit with both flags | **limit** — even a page fetched on the host counts as workspace content unless a strong detector rule fires |
+| `start_command` receipt, post-write verifier output | only on a strong workspace hit with both flags | these remain workspace observations |
 | The `dispatch` and `delegate_code` result envelope | no, itself | anything a child run admits counts directly |
 | MCP tool catalog text | no | **limit:** pinned by the operator and flattened |
 | `/trust`-approved project context | no | approved by exact digest |
-| Recalled agent-memory records | no | **limit:** a clean conversation reads, as workspace content, a record an exposed one wrote; writing or promoting one while exposed asks first, and the tool-result fence still applies |
+| Recalled agent-memory records | no automatic inheritance | **limit** — memory tool results follow the workspace rule even if an exposed conversation wrote the record |
 | A blocked observation | no | never admitted |
 | A denial, malformed arguments, an unknown tool | no | fixed text with no outside content |
-| Files an exposed conversation wrote | no | **limit:** a later clean conversation reads them as workspace files |
+| Files an exposed conversation wrote | no automatic inheritance | **limit** — later reads follow the same workspace rule |
 | Context a library host passes with a turn | no | the host's own decision |
 
 ### Where it can take effect today
 
 | Surface | Can it become exposed? | How |
 |---|---|---|
-| Interactive REPL | yes | an approved MCP call, `/consult` advice a run accepts, or resuming a conversation with no valid record |
-| One-shot `-p` | no | `-allow-tool` refuses MCP tools, `-p` runs with no session, `/consult` is REPL-only, and every built-in tool declares its origin |
-| AgentFlow modes | no | they use workspace-origin tools only and do not run through the session runtime |
-| `dispatch` children | no | limited to five read-only workspace tools |
-| A library host such as Firn | yes | its own foreign or undeclared tools, once it opts in; not through a runtime whose own sandbox option is native |
-
-A REPL session with no MCP tools and no `/consult` that started on this version never triggers it.
+| Interactive REPL | yes | an admitted MCP result, accepted `/consult` advice, network-allowed native command output, a strong workspace hit with both flags, or resuming an exposed or unrecorded conversation |
+| One-shot `-p` | yes | network-allowed native command output (`-allow-tool run_command` or reading a job started via `-allow-tool start_command`) or a strong workspace hit with both flags; later calls that require approval are denied for the rest of that run |
+| AgentFlow modes | no | they use their own approval policy outside the session runtime |
+| `dispatch` children | yes | a strong workspace hit with both flags exposes the shared conversation, including the parent |
+| A library host such as Firn | yes | network-allowed native command output, foreign or undeclared tools where the host permits them, or strong workspace tags when the host enables strict approval and installs the detectors |
 
 Strict approval governs actions, not what reaches the model: once a conversation is exposed, its content still goes to the configured model provider, hosted or local, on every later turn. The [workflow evaluation and decision record](security/strict-mode-decision.md) lists the limits of this reach, including this one, with the measured prompt counts.
 
-A native `-sandbox` narrows the sources further. Golem refuses `-mcp-stdio` and `-mcp-http` there, along with `-agent-memory`, `-delegate` and `-dispatch`, so a native session becomes exposed only through `/consult` advice, which needs configured consultants and `-interceptors`, or by resuming an exposed or legacy conversation, including one an MCP tool exposed in an earlier host session. Those are the cases network narrowing covers in the CLI. A live MCP session always runs on the host, with no OS network boundary, so it gets no network narrowing: a `git push` after an MCP read prompts once and then has your full network.
+A native sandbox refuses `-mcp-stdio`, `-mcp-http`, `-agent-memory`, `-delegate` and `-dispatch`. Alongside network-allowed command output, a strong workspace hit with both flags, accepted `/consult` advice and resuming an exposed or legacy conversation can trigger network narrowing. A live CLI MCP session runs on the host. An approved `git push` after an MCP read still has the host's full network access.
 
 ## Native command sandbox (-sandbox)
 
@@ -664,6 +677,18 @@ Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resu
 Approval prompts that offer an `a` answer also accept "always this session", and the prompt names the grant's scope because the two classes are deliberately asymmetric: `a` on a command prompt (`a=always this command`) covers only that exact command, while `a` on an edit prompt (`a=all edits this session`) enables auto-approval for **every** write/edit in the workspace — it is `/auto-edits on`, not "always this file". Writes to agent instruction and harness configuration files are the exception: `write_file` and `edit_file` always prompt `[y/N]` for them, `a` denies, no answer creates a grant, and `/auto-edits` does not cover them (see [Harness files always prompt](#harness-files-always-prompt)). `/auto-edits on|off` toggles the write/edit grant explicitly, `/grants` counts the active session grants (and, with [`-strict-approval`](#strict-approval--strict-approval), shows the conversation's exposure), and `/grants clear` revokes them all without touching history. Grants are in-memory only and die with `/new`, `/clear`, a successful `/resume`, or process exit. Destination admission keeps its own lifetime: admitted destinations survive conversation resets and model switches, `/grants` lists them alongside the approval-grant count, and only `/grants clear` revokes them. After a clear, local and `-allow-destination`-covered servers are re-admitted without a question (unless you answer no, which admits nothing), and the next admission asks about every other remote, including ones approved before the clear; that re-admission prints the model-server section on the REPL's output, as `/model set` does, and if that section cannot be shown when the admission needs your OK, the session ends (exit status 1, or SIGPIPE on a closed output pipe; nothing is admitted) instead of asking, whether the admission comes before a goal, from `/compact`, or from a recipe's model hint. `/grants` shows the model-server section with each remote's state (after a clear, `not allowed (cleared)`, with a line saying access was cleared by `/grants clear`); its uses and `(fallback)` marks are as admitted, not as the routes now stand: a route switched away from stays listed, and a use a later switch made primary can still read `(fallback)`.
 
 `/allow-write` and `/allow-exec` work only in the Trusted profile. They mount exactly the tools the startup flags would, under the session's frozen `-sandbox` policy, with the same approval prompts, undo journal, and post-write verification; they are one-way for the session and never grant approval by themselves. With `-scratch`, promotion stays as it was at startup and `/allow-write` says so. In any other profile, including the default Inspect, they are refused before any store, key or manager is opened, for example `/allow-write is unavailable in profile inspect: restart with -profile trusted -allow-write`; a profile cannot change mid-session, so restart with the named flags. Likewise `/undo`, `/checkpoints`, `/auto-edits` and `/jobs` answer `writes disabled in profile inspect: restart with -profile trusted -allow-write` (or `exec disabled in profile inspect: restart with -profile trusted -allow-exec`) when the capability is not mounted; under Trusted they suggest `/allow-write` or `/allow-exec` instead.
+
+### Inline context mentions
+
+Interactive REPL prompts (including expanded slash recipe goals, but not `-p` one-shot prompts) support lightweight inline context mentions resolved before the turn is sent. A token is a mention only at the start of the prompt or after whitespace, `(` or `[`; write `\@diff` to keep one literal.
+
+- `@file:<path>` (or `@file:"path with spaces"`): injects a workspace-relative text file through `agent/tools.Workspace`, refusing absolute paths, `..` escapes, symlinks, binary files, and credential paths (`.env`, `.env.*` other than templates, `.git/config`, `.ssh/`, etc.) before opening.
+- `@diff` / `@staged`: injects `git diff` / `git diff --cached` confined to the workspace root (`-- .`) via Golem's hardened host-git launcher with `--no-ext-diff --no-textconv --no-color`, after repository worktree and local filter/include prechecks. Diff hunks touching credential paths are stripped and replaced with `[withheld: diff for credential path]`. Git never enters a nested repository (a submodule or an embedded checkout), whose own config those prechecks do not read: its moved commit is shown, its contents are not. The index is not refreshed, so a mention writes nothing under `.git`.
+- `@pr:<num>`: fetches pull request metadata (`gh pr view <num> --json ...`) and patch (`gh pr diff <num>`) via a bounded, argv-first `gh` invocation (no shell, workspace binaries excluded from `PATH`), failing closed on non-numeric or invalid `<num>`. Pull request content is framed as untrusted external data and records foreign exposure (`mention:pr`) on the turn and session, suspending reusable approvals under `-strict-approval`. `gh` runs with your own GitHub credentials against the host the repository's remotes name, so use `@pr` in repositories whose remotes you trust.
+
+All expanded mentions are bounded (64 KiB per item, 128 KiB total, up to 16 unique mentions per turn), screened against configured provider credentials (fail-closed refusal without echoing the secret) and `secretscan` patterns (redacted before the content is cut to its bound and framed; when `git` or `gh` output itself runs past the bound, its unfinished last line and any key block left without its END line are dropped and the diff ends with a truncation line), and enclosed in a fresh unguessable `promptfence` block minted after content is finalized. Arrow-up recall stores the original unexpanded prompt line. When `git` or `gh` fails, the REPL names the step in its own words and never prints the tool's output; run the named command in the workspace to read it.
+
+Golem checks that the workspace directory is still the one it opened at startup. If you move or replace it, restart Golem in the intended directory. Secret screening covers both added and removed lines in local and pull request diffs. When you resume a conversation with no exposure record, adding a PR keeps `history` as the first source and records both unknown and foreign exposure.
 
 ## Calls, caching and cost
 
@@ -1463,7 +1488,7 @@ On a terminal, Golem quotes control characters in streamed answers, thinking, to
 
 ## Interceptors and secret detection
 
-`-interceptors` adds the deterministic injection detectors from `agent/interceptor` for the session, including dispatch children. Workspace content that looks like an instruction ("ignore previous instructions", a zero-width character, a base64-encoded phrase) is tagged for the model and counted toward a per-turn risk score; the same content coming back from an MCP tool is blocked before the model reads it. Interactive tool-call and plan-lock prompts show the score (`interceptor risk 30`); when a prompt offers `a`, a high score is a reason to prefer `y`. Verifier approval prompts cannot show the score. Risk scores are informational and do not suspend existing session grants. Successful REPL and `-p` stderr footers append ` · risk 30` to summarize the completed turn. Dispatch child scores remain scoped to each child's existing `risk_score` envelope field and are not added to the parent score. Machine stdout schemas do not change. The three injection detectors do not flag raw model output. The feature is off by default. #517 measured the detectors and Secrets and kept both opt-in: the detectors have no measured benefit yet and block more than 1 in 100 benign MCP observations in the two i18n strata (i18n-cldr-annotations and i18n-gemoji), Secrets blocks more than that on ordinary benign files and a secret-shaped fixture in a write ends the run, and the model-quality capture waits for a proposed flip. The [decision record](security/interceptor-defaults-decision.md) has the evidence. Argument invariants, egress labels and scoped-child refusal reporting are not part of this opt-in: they always run (see below), and their findings use the same prompt risk line and stderr footer.
+`-interceptors` adds the deterministic injection detectors from `agent/interceptor` for the session, including dispatch children. Workspace content that looks like an instruction ("ignore previous instructions", a zero-width character, a base64-encoded phrase) is tagged for the model and counted toward a per-turn risk score; the same content in a foreign result, including network-allowed native command output or an MCP result, is blocked before the model reads it. Interactive tool-call and plan-lock prompts show the score (`interceptor risk 30`); when a prompt offers `a`, a high score is a reason to prefer `y`. Verifier approval prompts cannot show the score. Risk scores are informational and do not suspend existing session grants. Successful REPL and `-p` stderr footers append ` · risk 30` to summarize the completed turn. Dispatch child scores remain scoped to each child's existing `risk_score` envelope field and are not added to the parent score. Machine stdout schemas do not change. The three injection detectors do not flag raw model output. The feature is off by default. #517 measured the detectors and Secrets and kept both opt-in: the detectors have no measured benefit yet and block more than 1 in 100 benign MCP observations in the two i18n strata (i18n-cldr-annotations and i18n-gemoji), Secrets blocks more than that on ordinary benign files and a secret-shaped fixture in a write ends the run, and the model-quality capture waits for a proposed flip. The [decision record](security/interceptor-defaults-decision.md) has the evidence. Argument invariants, egress labels and scoped-child refusal reporting are not part of this opt-in: they always run (see below), and their findings use the same prompt risk line and stderr footer.
 
 Golem's always-on guards separately report actual native workspace refusals from scoped
 dispatch children through `ChildScopeDenials`. Each affected child produces one
@@ -1867,6 +1892,10 @@ the last line of the stream.
 **Non-interactive tool authorization.** `-allow-tool NAME` mounts and
 auto-approves one exact built-in gated tool. It is repeatable, requires `-p`,
 and creates no session grants — authorization lasts for the process only.
+
+With [strict approval](#strict-approval--strict-approval), once a run admits
+command output from Seatbelt or bwrap with network allowed, even a named
+tool is denied if it requires approval.
 
 It does not cover writes to agent instruction and harness configuration files: a `write_file` or `edit_file` call for one is denied even when the tool is named, with `golem: denied <tool>: harness file, -allow-tool does not cover it (<reason>)` on stderr. See [Harness files always prompt](#harness-files-always-prompt).
 

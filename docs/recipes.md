@@ -62,6 +62,8 @@ A complete version 1 document looks like this:
 | `context` | no | Supporting template-bearing text with the same trust level as `goal`. |
 | `inputs` | no | Ordered input declarations. Omitted, `null`, and `[]` all mean no declarations. |
 | `model_hint` | no | Advisory routing key. Omitted or `null` means no hint. |
+| `read_only` | no | Boolean execution hint. When `true`, Golem narrows that turn to read-only inspection tools even in a write-enabled REPL session and leaves the session's previous mode intact afterward. Default `false`. |
+| `max_steps` | no | Integer turn step ceiling (`0` to `200`). Omitted, `null`, or `0` inherits the session's step limit. Bounded by an explicit CLI `-max-steps` ceiling when set. |
 
 Each input has a required `name` matching `[a-z][a-z0-9_]*`; names must be
 unique. Its `description` is optional literal text. A missing or `null`
@@ -190,7 +192,13 @@ apply. A command can therefore remain listed while its configured providers
 are offline, yet refuse or fail when invoked if that chain cannot run.
 A resolved hint applies for that
 invocation only and does not change the permanent `/model set` selection or
-grant new authority.
+grant new authority. Likewise, `read_only: true` narrows only that turn's
+toolset to read-only inspection tools (preserving the session's write/exec mode
+for subsequent turns), and a positive `max_steps` sets that turn's step ceiling
+without requiring CLI `-max-steps` (capped by `-max-steps` when explicitly
+supplied, and by `recipe.MaxStepsLimit` = 200). Golem Workbench projects
+`read_only` and `max_steps` alongside other safe recipe metadata without
+exposing `goal`, `context`, or input `default` values.
 
 `/recipes` lists the directory and valid commands sorted by name, with positional
 usage and descriptions. `/help` appends those same command entries. Unknown

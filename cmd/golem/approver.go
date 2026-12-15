@@ -102,9 +102,12 @@ func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall,
 
 // suspendedNotice is the line a fresh prompt opens with (#584).
 func suspendedNotice(e agent.Exposure) string {
-	foreign, label := exposureSource(e)
+	kind, label := exposureSource(e)
 	why := "this conversation's provenance is unknown"
-	if foreign {
+	switch kind {
+	case "workspace":
+		why = "workspace detector hit"
+	case "foreign":
 		why = "outside content entered this conversation"
 	}
 	if label != "" {
@@ -114,22 +117,29 @@ func suspendedNotice(e agent.Exposure) string {
 }
 
 // exposureSource reads an exposed record for the strict notice and /grants
-// (#584): whether outside content entered it, and a label naming the first
-// exposing source. The label is First, bounded, without its "tool:" prefix
+// (#584): the kind and label of the first exposing source. Classify the
+// original prefix before stripping "tool:" so a tool name cannot impersonate
+// a detector. The label is First, bounded, without its "tool:" prefix
 // and made one inert line as riskLine makes its badge, because an MCP tool
 // name comes from the server. A missing record reads as unknown "history",
 // as the agent reads it, and so does an unknown one with no First; a foreign
 // one with no First has no label.
-func exposureSource(e agent.Exposure) (foreign bool, label string) {
+func exposureSource(e agent.Exposure) (kind, label string) {
 	if !e.Recorded {
-		return false, "history"
+		return "unknown", "history"
 	}
 	label = strings.TrimPrefix(conversation.BoundExposureFirst(e.First), "tool:")
 	label = sanitizeApprovalPreview(promptfence.FlattenLine(label))
-	if label == "" && !e.Foreign {
+	if e.Foreign {
+		if strings.HasPrefix(e.First, "detector:") {
+			return "workspace", label
+		}
+		return "foreign", label
+	}
+	if label == "" {
 		label = "history"
 	}
-	return e.Foreign, label
+	return "unknown", label
 }
 
 // ask is the one prompt body behind ApproveWithRisk and ApproveFresh. notice

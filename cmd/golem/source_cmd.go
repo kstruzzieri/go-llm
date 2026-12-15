@@ -276,6 +276,7 @@ func sourceEmbedderFor(ctx context.Context, configPath, ollamaURL string, allowD
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	warnLiteralAPIKeys(errOut, nil, cfg)
 	// #477: the embedding route is the command's whole reachability; admit
 	// it (allowlist only, never a prompt) before bootstrap.
 	embChain, err := embeddingChain(cfg)

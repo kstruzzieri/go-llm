@@ -159,6 +159,11 @@ func (o *Orchestrator) recordResultWithStart(ctx context.Context, res *Result, s
 			out = ToolResult{IsError: true, Content: blockedResultContent(*block), Origin: out.Origin, RouteOutcome: out.RouteOutcome}
 			rec.IsError, rec.Blocked = true, true
 		} else if len(tags) > 0 {
+			var args json.RawMessage
+			if rec.Invoked && !out.IsError {
+				args = call.Function.Arguments
+			}
+			exposureFrom(ctx).admitWorkspace(tags, call.Function.Name, args)
 			outputCap = addSaturating(outputCap, annotateResult(&out, tags, o.ctxMgr.Mixed))
 		}
 	}

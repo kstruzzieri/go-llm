@@ -415,20 +415,14 @@ func buildWriteTools(root string, store *checkpointStore, getenv func(string) st
 	return agenttools.NewMutatingTools(ws, journal), journal, nil
 }
 
-// buildTools returns golem's read-only tool set: the file tools
-// (read_file, search, glob, list) always, plus retrieve appended last when a
-// non-nil retriever tool is supplied. The retrieve argument must be a true nil
-// interface (not a typed-nil pointer) when no retriever is available; a
-// typed-nil would be treated as present.
-func buildTools(root string, retrieve agent.Tool) ([]agent.Tool, error) {
-	fileTools, err := agenttools.NewFileTools(root)
+// buildWorkspaceTools binds the CLI's file tools and inline mentions to the
+// same directory identity for the lifetime of the session.
+func buildWorkspaceTools(root string) (*agenttools.Workspace, []agent.Tool, error) {
+	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
-		return nil, fmt.Errorf("golem: build file tools: %w", err)
+		return nil, nil, fmt.Errorf("golem: build file tools: %w", err)
 	}
-	if retrieve != nil {
-		return append(fileTools, retrieve), nil
-	}
-	return fileTools, nil
+	return ws, agenttools.NewFileToolsForWorkspace(ws), nil
 }
 
 type embedExecutor interface {
