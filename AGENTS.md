@@ -53,6 +53,6 @@ The repository contains no production, personal or client data. No organization 
 
 ## Pull requests
 
-Branch from and target `develop` for feature work. Always use the [PR template](.github/pull_request_template.md) when creating or editing PRs, including via CLI/API. Keep the four headings in order, omit emoji and preserve evidence and checklist progress. Include a macOS accessibility log for VoiceOver checks or explain why recording was blocked.
+Branch from and target `develop` for features. Use the [PR template](.github/pull_request_template.md) for all PRs and edits, including CLI/API. Keep four headings in order, no emoji. Report checks under Verification. Only reviewers check How to test boxes. Preserve evidence and progress. For VoiceOver, include the macOS accessibility log or explain any recording block.
 
 Follow the [fragment rules](changelog.d/README.md). Put full `### <Category> — <title> (#<issue>)` sections in `changelog.d/<issue>-<slug>.md`. Edit `CHANGELOG.md` only in the [release stamp PR](docs/releases/README.md) or for pre-tag fixes to the newest version's body.

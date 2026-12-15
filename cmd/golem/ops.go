@@ -68,10 +68,14 @@ func runOps(ctx context.Context, args []string, stdin io.Reader, out, errOut io.
 		defer stopJob()
 		return runOpsWatch(ctx, src, out, fd, realTermOps{}, os.Getenv, job)
 	}
-	src, err := newOpsSource(configPath, 0)
+	doc, err := loadDocumentFor(configPath)
 	if err != nil {
 		return opsLoadError("golem ops", err)
 	}
+	if doc != nil {
+		warnLiteralAPIKeys(errOut, nil, doc.Config())
+	}
+	src, _ := buildOpsSourceFromDoc(doc, 0, nil)
 	view := src.view(src.tick(ctx), opsview.ModeOnce)
 	if jsonOut {
 		enc := json.NewEncoder(out)

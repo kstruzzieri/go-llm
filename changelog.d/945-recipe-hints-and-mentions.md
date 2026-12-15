@@ -1,0 +1,11 @@
+### Added — Recipe execution hints and inline REPL context mentions (#945)
+
+- **Optional recipe execution hints (`recipe`, `golem`, `cmd/golem`, `internal/configproj`)**:
+  - Added optional `read_only` (`bool`) and `max_steps` (`int`, `0..200`) fields to version 1 `.recipe.json` documents while preserving closed-schema validation (`DisallowUnknownFields()`, duplicate/case-variant/scalar-container checks) and full backward compatibility with existing v1 recipes.
+  - Added per-turn `ReadOnly`, `MaxSteps`, and `ForeignExposure` controls to `golem.Turn` so `read_only: true` recipes narrow the turn's toolset to read-only inspection tools even inside write-enabled or native scratch REPL sessions without mutating session mode, and `max_steps` applies a turn-level step ceiling (bounded by an explicit CLI `-max-steps` cap when set). `golem.Runtime.ReadOnlyTurnTools` reports the tools such a turn is offered, so a host can describe it (the CLI hashes them for its trace) without repeating the runtime's rule.
+  - Included the read-only recipe instructions in the recorded system prompt so traces reflect the restrictions sent to the model.
+  - Projected `read_only` and `max_steps` into Golem Workbench's metadata-only `configproj.RecipeView` without exposing recipe templates or input defaults.
+- **Inline REPL context mentions (`cmd/golem`)**:
+  - Added pre-turn expansion of `@file:<path>`, `@diff`, `@staged`, and `@pr:<num>` in interactive REPL prompts (leaving `-p` one-shot prompts literal).
+  - Bound mentions to the workspace opened at startup, screened removed lines in diffs for secrets, and preserved prior exposure history when adding a PR.
+  - Enforced workspace root confinement via `agent/tools.Workspace` (refusing escapes, symlinks, binary files, and credential paths), hardened host-git diff capture (`--no-ext-diff --no-textconv -- .` with credential-path hunk stripping, never entering a nested repository or rewriting the index), bounded argv-first `gh` PR fetching with foreign exposure tracking (`mention:pr`) under `-strict-approval`, configured-secret refusal, `secretscan` redaction applied before any content is cut (a diff cut at its bound says so and never ends in half a key), and fresh `promptfence` framing. A failed `git` or `gh` step is reported in Golem's own words, never with the tool's output.

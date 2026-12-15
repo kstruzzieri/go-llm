@@ -121,6 +121,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 			return err
 		}
 	}
+	warnLiteralAPIKeys(errOut, nil, cfg)
 
 	root, err := filepath.Abs(rootFlag)
 	if err != nil {

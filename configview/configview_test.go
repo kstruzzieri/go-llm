@@ -3,6 +3,9 @@ package configview
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -206,6 +209,9 @@ func TestBuildProjectionHygiene(t *testing.T) {
 	if !s.Providers[0].HasKey {
 		t.Fatal("HasKey should be true")
 	}
+	if s.Providers[0].KeySource != KeySourceLiteral || s.Providers[0].KeyRefNames != nil {
+		t.Fatalf("provider key form = (%q, %v), want (%q, nil)", s.Providers[0].KeySource, s.Providers[0].KeyRefNames, KeySourceLiteral)
+	}
 	if s.Origin.Source != "explicit_path" {
 		t.Fatalf("origin wire = %q", s.Origin.Source)
 	}
@@ -392,4 +398,177 @@ func TestModelSummaryQualityCtxCeilingSharedSelector(t *testing.T) {
 		}
 	}
 	t.Fatalf("no p/m summary in %+v", snap.Models)
+}
+
+// #816: key_source and key_ref_names are projected additively (v1, omitempty)
+// for literal, single-reference, multi-reference, and empty keys without ever
+// leaking any literal or expanded key value.
+func TestBuildProviderKeySource(t *testing.T) {
+	const (
+		synthLiteral = "SYNTHETIC-816-LITERAL-KEY-VALUE"
+		synthEnvA    = "SYNTHETIC-816-ENV-SECRET-ALPHA"
+		synthEnvB    = "SYNTHETIC-816-ENV-SECRET-BRAVO"
+	)
+	t.Setenv("SYNTH_816_A", synthEnvA)
+	t.Setenv("SYNTH_816_B", synthEnvB)
+
+	loadCfg := func(t *testing.T, apiKeyJSON string) *config.Config {
+		t.Helper()
+		keyField := ""
+		if apiKeyJSON != "" {
+			keyField = `, "api_key": ` + apiKeyJSON
+		}
+		raw := `{
+			"providers": {"p": {"base_url": "http://127.0.0.1:8080", "api_format": "openai-compat"` + keyField + `}},
+			"models": {"agent": {"name": "m", "provider": "p", "type": "dense"}},
+			"defaults": {"agent": "agent"}
+		}`
+		path := filepath.Join(t.TempDir(), "models.json")
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		return cfg
+	}
+
+	cases := []struct {
+		name           string
+		buildCfg       func(t *testing.T) *config.Config
+		wantHasKey     bool
+		wantKeySource  KeySource
+		wantRefNames   []string
+		wantWireSource string // empty means key_source must be omitted
+		wantWireRefs   string // empty means key_ref_names must be omitted
+	}{
+		{
+			name:          "omitted key",
+			buildCfg:      func(t *testing.T) *config.Config { return loadCfg(t, "") },
+			wantHasKey:    false,
+			wantKeySource: KeySourceNone,
+			wantRefNames:  nil,
+		},
+		{
+			name:          "empty key string",
+			buildCfg:      func(t *testing.T) *config.Config { return loadCfg(t, `""`) },
+			wantHasKey:    false,
+			wantKeySource: KeySourceNone,
+			wantRefNames:  nil,
+		},
+		{
+			name:           "literal key loaded from file",
+			buildCfg:       func(t *testing.T) *config.Config { return loadCfg(t, `"`+synthLiteral+`"`) },
+			wantHasKey:     true,
+			wantKeySource:  KeySourceLiteral,
+			wantRefNames:   nil,
+			wantWireSource: `"key_source":"literal"`,
+		},
+		{
+			name: "literal key programmatic",
+			buildCfg: func(t *testing.T) *config.Config {
+				return &config.Config{
+					Providers: map[string]config.ProviderConfig{
+						"p": {BaseURL: "http://127.0.0.1:8080", APIFormat: "openai-compat", APIKey: synthLiteral},
+					},
+					Models:   map[string]config.ModelConfig{"agent": {Name: "m", Provider: "p", Type: "dense"}},
+					Defaults: map[string]string{"agent": "agent"},
+				}
+			},
+			wantHasKey:     true,
+			wantKeySource:  KeySourceLiteral,
+			wantRefNames:   nil,
+			wantWireSource: `"key_source":"literal"`,
+		},
+		{
+			name:           "single env_ref",
+			buildCfg:       func(t *testing.T) *config.Config { return loadCfg(t, `"${SYNTH_816_A}"`) },
+			wantHasKey:     true,
+			wantKeySource:  KeySourceEnvRef,
+			wantRefNames:   []string{"SYNTH_816_A"},
+			wantWireSource: `"key_source":"env_ref"`,
+			wantWireRefs:   `"key_ref_names":["SYNTH_816_A"]`,
+		},
+		{
+			name:           "multi env_ref",
+			buildCfg:       func(t *testing.T) *config.Config { return loadCfg(t, `"${SYNTH_816_A}:${SYNTH_816_B}"`) },
+			wantHasKey:     true,
+			wantKeySource:  KeySourceEnvRef,
+			wantRefNames:   []string{"SYNTH_816_A", "SYNTH_816_B"},
+			wantWireSource: `"key_source":"env_ref"`,
+			wantWireRefs:   `"key_ref_names":["SYNTH_816_A","SYNTH_816_B"]`,
+		},
+		{
+			name: "stale rewritten key falls back to literal",
+			buildCfg: func(t *testing.T) *config.Config {
+				cfg := loadCfg(t, `"${SYNTH_816_A}"`)
+				rewritten := *cfg
+				rewritten.Providers = maps.Clone(cfg.Providers)
+				p := rewritten.Providers["p"]
+				p.APIKey = synthLiteral
+				rewritten.Providers["p"] = p
+				return &rewritten
+			},
+			wantHasKey:     true,
+			wantKeySource:  KeySourceLiteral,
+			wantRefNames:   nil,
+			wantWireSource: `"key_source":"literal"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.buildCfg(t)
+			snap := Build(BuildInput{
+				Doc: DocSnapshot{Config: cfg, Origin: config.Origin{Source: config.OriginExplicit}},
+			})
+			if len(snap.Providers) != 1 {
+				t.Fatalf("providers len = %d, want 1", len(snap.Providers))
+			}
+			ps := snap.Providers[0]
+			if ps.HasKey != tc.wantHasKey || ps.KeySource != tc.wantKeySource || !reflect.DeepEqual(ps.KeyRefNames, tc.wantRefNames) {
+				t.Fatalf("provider = (has_key=%v, key_source=%q, key_ref_names=%v), want (%v, %q, %v)",
+					ps.HasKey, ps.KeySource, ps.KeyRefNames, tc.wantHasKey, tc.wantKeySource, tc.wantRefNames)
+			}
+
+			raw, err := json.Marshal(snap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := string(raw)
+
+			// Explicit non-leak pin: no literal or expanded key value may appear.
+			for _, secret := range []string{synthLiteral, synthEnvA, synthEnvB} {
+				if strings.Contains(wire, secret) {
+					t.Fatalf("snapshot JSON leaked secret token (offset %d)", strings.Index(wire, secret))
+				}
+			}
+
+			if tc.wantWireSource == "" {
+				if strings.Contains(wire, `"key_source"`) {
+					t.Fatalf("key_source present for keyless provider: %s", wire)
+				}
+			} else if !strings.Contains(wire, tc.wantWireSource) {
+				t.Fatalf("wire missing %s: %s", tc.wantWireSource, wire)
+			}
+
+			if tc.wantWireRefs == "" {
+				if strings.Contains(wire, `"key_ref_names"`) {
+					t.Fatalf("key_ref_names unexpectedly present: %s", wire)
+				}
+			} else if !strings.Contains(wire, tc.wantWireRefs) {
+				t.Fatalf("wire missing %s: %s", tc.wantWireRefs, wire)
+			}
+
+			// Defensive copy pin: mutating snapshot slice must not alias cfg.
+			if len(ps.KeyRefNames) > 0 {
+				orig := append([]string(nil), ps.KeyRefNames...)
+				ps.KeyRefNames[0] = "MUTATED"
+				if got := cfg.APIKeyRefNames("p"); !reflect.DeepEqual(got, orig) {
+					t.Fatalf("mutating snapshot KeyRefNames aliased cfg: got %v, want %v", got, orig)
+				}
+			}
+		})
+	}
 }

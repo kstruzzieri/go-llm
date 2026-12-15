@@ -188,7 +188,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.fresh, "fresh", false, "start a new persistent session instead of resuming this workspace")
 	fs.BoolVar(&f.allowWrite, "allow-write", false, "enable approval-gated write_file/edit_file tools")
 	fs.BoolVar(&f.allowExec, "allow-exec", false, "enable the approval-gated run_command and background command tools (start/status/tail/stop)")
-	fs.BoolVar(&f.strictApproval, "strict-approval", false, "suspend reusable approvals (session grants, /auto-edits) while the conversation is exposed, that is outside content entered it or its provenance is unknown: each file write or edit, command, background start, verifier run and agent-memory write then asks [y/N] every time, and with -sandbox seatbelt|bwrap and -sandbox-network allowed those commands run with network denied (startup checks that this host can run them so); accepted with -p and AgentFlow modes, where it has no effect today beyond that startup check")
+	fs.BoolVar(&f.strictApproval, "strict-approval", false, "suspend reusable approvals (session grants, /auto-edits) after outside content, unknown provenance, command output under Seatbelt or bwrap with network allowed, or a strong workspace detector hit with -interceptors. Each file write or edit, command, background start, verifier run and agent-memory write then asks [y/N] every time or is denied headlessly (including in -p even with -allow-tool). With -sandbox seatbelt|bwrap and -sandbox-network allowed those commands run with network denied (checked at startup). AgentFlow modes only perform the startup check")
 	fs.DurationVar(&f.screenBudget, "credential-screen-budget", 5*time.Second, "time the credential screen may spend reading the workspace before each command (5s to 5m); a longer budget makes a large workspace usable, not fast: every command waits for the read")
 	fs.BoolVar(&f.scratch, "scratch", false, "run approved commands in a disposable snapshot of the workspace with .git omitted (requires -allow-exec): accident isolation on the host runtime, an enforced write boundary under a sandbox runtime; artifacts reach the real workspace only via approved promote_artifact (needs -allow-write)")
 	fs.BoolVar(&f.delegate, "delegate", false, "enable the delegate_code tool (route a scoped codegen sub-task to a specialist model)")
@@ -1337,6 +1337,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
+	warnLiteralAPIKeys(stderr, spacer, cfg)
 	loaded := cfg != nil
 	autoDBPath, autoWorkspaceID, autoErr := indexDBPathForWorkspace(os.Getenv, root)
 
@@ -1862,7 +1863,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		retrieveRequested = retrieveRequested || rr.suppressNotice
 	}
-	tools, err := buildTools(root, nil)
+	workspace, tools, err := buildWorkspaceTools(root)
 	if err != nil {
 		return err
 	}
@@ -2408,6 +2409,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		tools:            tools,
 		baseSystem:       baseSystem,
 		root:             root,
+		mentionWorkspace: workspace,
 		stdinTerminal:    stdinTerm,
 		undoPending:      undoPending,
 		summarizeModel:   summarizeModel,
@@ -2425,6 +2427,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		sandbox:          sandbox,
 		screenBudget:     f.screenBudget,
 		maxSteps:         f.maxSteps,
+		maxStepsExplicit: f.maxSteps > 0,
+		secretMatcher:    bundle.SecretMatcher,
 		startupBudget:    budget,
 		color:            colorEnabled(renderOut, f.noColor),
 		noColor:          f.noColor,
