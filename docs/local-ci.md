@@ -347,9 +347,24 @@ git config core.hooksPath .githooks
 
 The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`.
 
-CI and release builds use the toolchain declared in `go.mod`. On a
-[`full` run](#changed-path-tiers), `Lint & Test` logs `go version` and runs
-the full race suite once with `go test -race -timeout 30m ./...`.
+CI and release builds use the toolchain declared in `go.mod`. On a non-draft
+[`portable` or `full` run](#changed-path-tiers), `CI` fans out `preflight`
+(`Lint & Checks`) alongside three parallel race-test shards (`race-golem` for
+`./cmd/golem`, `race-bench` for `./cmd/llm-bench`, and `race-other` for every
+remaining package from `go list ./...`), each logging `go version` and running
+`go test -race -timeout 30m`. The `ci` (`Lint & Test`) gate job runs with
+`if: always()` and fails unless `preflight` and all three race shards succeed,
+preserving the required branch-protection status check name.
+
+Both `CI` and `macOS Compile Smoke` subscribe to `pull_request` activity types
+`[opened, synchronize, reopened, ready_for_review]`. While a pull request
+targeting `develop` is marked **Draft** (`draft=true`), `Classify changed
+paths` lets fast checks (`preflight` lint, format, security contracts,
+cross-platform compile smoke, GoReleaser validation) run while skipping the
+three `-race` shards and the `macOS Compile Smoke` Go/test steps. Marking the
+PR ready for review triggers `ready_for_review` and runs the full applicable
+suite. Pull requests targeting `main` and `workflow_dispatch` runs always set
+`draft=false`.
 
 | Check | Toolchain | Checks |
 | --- | --- | --- |
@@ -374,26 +389,30 @@ gated on it. Every required check still runs and reports.
 | Tier | Paths (every changed path must qualify) | What runs |
 | --- | --- | --- |
 | `skip` | `docs/releases/*.md`, `changelog.d/*.md` except `changelog.d/README.md` | the CI and changelog self-tests and guards; every other step is skipped |
-| `docs` | other `docs/` `.md` and `.json` files (not `docs/llm/`), top-level `*.md`, `assets/` `.svg` and `.png` | `Lint & Test`: the guards, security contracts and `go test -count=1 ./...` without `-race`; the native jobs as usual |
-| `full` | anything else | everything |
+| `docs` | other `docs/` `.md` and `.json` files (not `docs/llm/` or `docs/security/containment-inventory.json`), top-level `*.md`, `assets/` `.svg` and `.png` | `Lint & Checks`: the guards, security contracts and `go test -count=1 ./...` without `-race`; `macOS Compile Smoke` skips Go setup and tests; the other native jobs run as usual |
+| `portable` | listed portable packages, benchmark/eval fixtures (`docs/llm/`), and non-Darwin tooling/scripts outside the macOS Seatbelt/APFS/PTY/containment surface | full `Lint & Test` (including all three `-race` shards on non-draft PRs), `Linux Sandbox (bwrap)`, `Agentflow compatibility`, `Windows SQLite URIs`, and `macOS Compile Smoke`'s `Compile smoke` (`go test -run '^$' ./...`) without the 18 native Darwin/Seatbelt/APFS steps |
+| `full` | anything else (including `agent/`, `golem/`, `cmd/golem/`, `mcp/`, `mcpclient/`, `fingerprint/`, `internal/containmentinv/`, `internal/pathguard/`, `internal/secretscan/`, `docs/security/containment-inventory.json`, `go.mod`, `go.sum`, `scripts/ci-local`, `scripts/ci-scope`, `.github/`, and any unlisted path) | everything |
 
 A path is `full` whatever its folder when the classifier cannot judge it
-safely: a mode other than a regular file, a byte outside `[A-Za-z0-9._/-]`, a
-`.`, `..`, trailing-dot, over-255-byte or Windows-reserved component, or a
-`.go` file in any folder above it (a Go package can embed files below it).
-Every path is `full` while the tree has names that collide under case
-folding, any entry with a byte outside that set, or any symlink other than
-the known external `DEVELOPMENT_PRINCIPLES.md` link. The classify step runs
-the base commit's `scripts/ci-scope`, never the checkout's copy, and a pull
-request that changes `scripts/ci-scope`, any `.gitattributes` or `.github/`
-(in any letter case) runs `full` without asking it, as does a pull request
-into `main` or a manual run. A classifier error, or output other than
-exactly one tier, fails the job; it never skips work.
+safely: a mode other than a regular file (or an executable bit in `skip`/`docs`),
+a byte outside `[A-Za-z0-9._/-]`, a `.`, `..`, trailing-dot, over-255-byte or
+Windows-reserved component, or (for `skip`/`docs`) a `.go` file in any folder
+above it (a Go package can embed files below it). Every path is `full` while
+the tree has names that collide under case folding, any entry with a byte
+outside that set, or any symlink other than the known external
+`DEVELOPMENT_PRINCIPLES.md` link. The classify step runs the base commit's
+`scripts/ci-scope`, never the checkout's copy, and a pull request that changes
+`scripts/ci-scope`, any `.gitattributes` or `.github/` (in any letter case)
+runs `full` without asking it, as does a pull request into `main` or a manual
+run. A classifier error, or output other than exactly one tier, fails the job;
+it never skips work.
 
 Anything that reads or cites a `skip`-tier path (a test, a script, a workflow
 step, or a data file such as the containment inventory) must move that path
-out of the tier in `scripts/ci-scope`, and anything that reads a `docs`-tier
-path in a lane the docs tier skips must make that path `full`.
+out of the tier in `scripts/ci-scope`; anything that reads a `docs`-tier path
+in a lane the docs tier skips (including `macOS Compile Smoke`) must move that
+path out of `docs`; and any path that gains Darwin-specific, Seatbelt, APFS,
+PTY, or containment behavior must move from `portable` to `full`.
 `scripts/test-ci-scope` pins the classifier and the shipped classify step;
 `scripts/test-ci-local` pins each job's gates.
 

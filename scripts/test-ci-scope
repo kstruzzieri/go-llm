@@ -133,7 +133,27 @@ start subdir-full-tree; put 100644 docs/embed.go 'package docs'; branch; edit do
 mkdir -p "$repo/docs/releases"
 cd "$repo/docs/releases"
 expect develop full
-start docs-llm; branch; edit docs/llm/x.md; merge; expect develop full
+start docs-llm; branch; edit docs/llm/x.md; merge; expect develop portable
+start containment-inventory; branch; put 100644 docs/security/containment-inventory.json '{}'; merge; expect develop full
+start portable-provider; branch; put 100644 provider/router.go 'package provider'; merge; expect develop portable
+start portable-bench; branch; put 100644 cmd/llm-bench/main.go 'package main'; merge; expect develop portable
+start portable-exec-script; branch; put 100755 scripts/test-ci-local '#!/bin/sh'; merge; expect develop portable
+start portable-mixed-docs; branch; edit docs/golem.md; put 100644 provider/router.go 'package provider'; merge; expect develop portable
+start portable-mixed-skip; branch; edit docs/releases/v1.md; put 100644 rag/store.go 'package rag'; merge; expect develop portable
+start portable-mixed-full; branch; put 100644 provider/router.go 'package provider'; put 100644 agent/tools/x.go 'package tools'; merge; expect develop full
+start portable-gitattributes; branch; put 100644 provider/.gitattributes '* -text'; merge; expect develop full
+start portable-symlink; branch; put 120000 provider/link.go /elsewhere/x.go; merge; expect develop full
+start portable-case-collision; branch; put 100644 provider/a.go 'package provider'; put 100644 provider/A.go 'package provider'; merge; expect develop full
+start portable-base-main; branch; put 100644 provider/router.go 'package provider'; merge; expect main full noreport
+start full-agent-tools; branch; put 100644 agent/tools/seatbelt.go 'package tools'; merge; expect develop full
+start full-golem; branch; put 100644 golem/session.go 'package golem'; merge; expect develop full
+start full-cmd-golem; branch; put 100644 cmd/golem/main.go 'package main'; merge; expect develop full
+start full-mcp; branch; put 100644 mcp/server.go 'package mcp'; merge; expect develop full
+start full-mcpclient; branch; put 100644 mcpclient/client.go 'package mcpclient'; merge; expect develop full
+start full-fingerprint; branch; put 100644 fingerprint/resource_darwin.go 'package fingerprint'; merge; expect develop full
+start full-pathguard; branch; put 100644 internal/pathguard/guard.go 'package pathguard'; merge; expect develop full
+start full-gomod; branch; edit go.mod; merge; expect develop full
+start full-ci-local; branch; put 100755 scripts/ci-local '#!/bin/sh'; merge; expect develop full
 start nested-readme; branch; put 100644 cmd/x/README.md x; merge; expect develop full
 start nested-gomod; branch; put 100644 docs/sub/go.mod x; merge; expect develop full
 start space; branch; put 100644 'docs/a b.md' x; merge; expect develop full
@@ -207,14 +227,15 @@ grep -q 'ci-scope' "$guard" || fail 'guard: no classify step found in ci.yml'
 stub() {
   put 100755 scripts/ci-scope "$(printf '#!/usr/bin/env bash\n: >"%s/stub-called"\n%s\n' "$tmp" "$1")"
 }
-# run_guard BASE WANT: WANT is the tier the step publishes, or "error" for a
-# failed step that publishes nothing.
+# run_guard BASE WANT [EVENT] [IS_DRAFT] [WANT_DRAFT]: WANT is the tier the step
+# publishes, or "error" for a failed step that publishes nothing.
 run_guard() {
   local out="$tmp/github-output" status
+  local ev="${3-pull_request}" is_draft="${4-false}" want_draft="${5-false}"
   : >"$out"
   rm -f "$tmp/stub-called"
   set +e
-  BASE="$1" GITHUB_OUTPUT="$out" bash --noprofile --norc -eo pipefail "$guard" >"$tmp/guard.log" 2>&1
+  BASE="$1" GITHUB_EVENT_NAME="$ev" IS_DRAFT="$is_draft" GITHUB_OUTPUT="$out" bash --noprofile --norc -eo pipefail "$guard" >"$tmp/guard.log" 2>&1
   status=$?
   set -e
   if [ "$2" = error ]; then
@@ -223,7 +244,9 @@ run_guard() {
     return
   fi
   [ "$status" -eq 0 ] || fail "$case_name: guard exit $status: $(cat "$tmp/guard.log")"
-  [ "$(cat "$out")" = "tier=$2" ] || fail "$case_name: guard published '$(cat "$out")', want tier=$2"
+  local want_out
+  want_out="$(printf 'tier=%s\ndraft=%s' "$2" "$want_draft")"
+  [ "$(cat "$out")" = "$want_out" ] || fail "$case_name: guard published '$(cat "$out")', want '$want_out'"
 }
 not_called() {
   [ ! -e "$tmp/stub-called" ] || fail "$case_name: guard asked the classifier"
@@ -262,6 +285,13 @@ start guard-no-classifier; branch; edit docs/releases/v1.md; merge
 run_guard develop error
 start guard-real; put 100755 scripts/ci-scope "$(cat "$scope")"; branch; edit docs/releases/v1.md; merge
 run_guard develop skip
+start guard-real-portable; put 100755 scripts/ci-scope "$(cat "$scope")"; branch; put 100644 provider/router.go 'package provider'; merge
+run_guard develop portable
+start guard-draft-develop; put 100755 scripts/ci-scope "$(cat "$scope")"; branch; put 100644 agent/tools/x.go 'package tools'; merge
+run_guard develop full pull_request true true
+run_guard develop full pull_request false false
+run_guard main full pull_request true false
+run_guard '' full workflow_dispatch true false
 start guard-no-parent; stub 'echo skip'; branch; edit docs/releases/v1.md; merge
 git clone -q --bare --depth 1 "file://$repo" "$repo-shallow.git"
 cd "$repo-shallow.git"

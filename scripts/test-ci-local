@@ -40,14 +40,41 @@ require_step ci.yml "$private_step" \
   '            exit 1'
 if ! awk -v name="      - name: $private_step" '
   /^  [^ #][^:]*:$/ { job = $1 }
-  /^      - / { step = ($0 == name); if (step) { found++; in_ci = (job == "ci:") } }
+  /^      - / { step = ($0 == name); if (step) { found++; in_preflight = (job == "preflight:") } }
   step && /^        (if|continue-on-error):/ { bad = 1 }
-  job == "ci:" && /^    (if|continue-on-error):/ { bad = 1 }
-  END { exit !(found == 1 && in_ci && !bad) }
+  job == "preflight:" && /^    (if|continue-on-error):/ { bad = 1 }
+  END { exit !(found == 1 && in_preflight && !bad) }
 ' "$repo_root/.github/workflows/ci.yml"; then
-  printf 'ci.yml: step "%s" must appear once, in the Lint & Test job, with no if: or continue-on-error: on it or the job\n' "$private_step" >&2
+  printf 'ci.yml: step "%s" must appear once, in the preflight job, with no if: or continue-on-error: on it or the job\n' "$private_step" >&2
   exit 1
 fi
+# Both workflows must trigger on ready_for_review so draft PRs re-run full CI
+# when marked ready.
+for wf in ci.yml darwin-smoke.yml; do
+  if ! grep -Fxq '    types: [opened, synchronize, reopened, ready_for_review]' "$repo_root/.github/workflows/$wf"; then
+    printf '%s: pull_request trigger must include ready_for_review\n' "$wf" >&2
+    exit 1
+  fi
+done
+# The required Lint & Test aggregator job must depend on preflight and every
+# race shard, always run, and fail unless every upstream job succeeded.
+if ! awk '
+  /^  [^ #][^:]*:$/ { job = $1 }
+  job == "ci:" && $0 == "    name: Lint & Test" { named = 1 }
+  job == "ci:" && $0 == "    needs: [preflight, race-golem, race-bench, race-other]" { needs = 1 }
+  job == "ci:" && $0 == "    if: always()" { always = 1 }
+  job == "ci:" && /^    continue-on-error:/ { bad = 1 }
+  END { exit !(named && needs && always && !bad) }
+' "$repo_root/.github/workflows/ci.yml"; then
+  printf 'ci.yml: ci (Lint & Test) must aggregate preflight and all race shards with if: always()\n' >&2
+  exit 1
+fi
+require_step ci.yml 'Require all Lint & Test jobs to succeed' \
+  '          PREFLIGHT_RESULT: ${{ needs.preflight.result }}' \
+  '          RACE_GOLEM_RESULT: ${{ needs.race-golem.result }}' \
+  '          RACE_BENCH_RESULT: ${{ needs.race-bench.result }}' \
+  '          RACE_OTHER_RESULT: ${{ needs.race-other.result }}' \
+  '            if [ "$result" != success ]; then'
 # Every containment profile has its checker step in CI, bound to the commit
 # under test, and every job publishes its evidence (#452).
 # The tree is its own statement, so bash -e fails the step if it cannot resolve.
@@ -92,7 +119,12 @@ for pin in ci.yml:linux:BWRAP:12 darwin-smoke.yml:darwin:SEATBELT:11; do
     "          if grep -q -- '--- SKIP' $log; then" \
     "          passed=\$(grep -cE -- '^--- PASS: TestNativeWiring[A-Za-z]+ ' $log || true)" \
     "          if [ \"\$passed\" -ne $count ]; then"
-  require_step "$wf" 'Upload native wiring evidence' "        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier != 'skip'" "$upload" \
+  if [ "$os" = darwin ]; then
+    up_if="        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier == 'full' && steps.scope.outputs.draft != 'true'"
+  else
+    up_if="        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier != 'skip'"
+  fi
+  require_step "$wf" 'Upload native wiring evidence' "$up_if" "$upload" \
     "          name: native-wiring-$os" "          path: \${{ runner.temp }}/native-wiring-$os.txt"
 done
 # Declared toolchain roots (#722) run with the standalone Command Line Tools.
@@ -208,28 +240,44 @@ checkout='uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7'
 setup_go='uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7'
 skipg="steps.scope.outputs.tier != 'skip'"
 fullg="steps.scope.outputs.tier != 'skip' \&\& steps.scope.outputs.tier != 'docs'"
+raceg="steps.scope.outputs.tier != 'skip' \&\& steps.scope.outputs.tier != 'docs' \&\& steps.scope.outputs.draft != 'true'"
+darwinfg="steps.scope.outputs.tier == 'full' \&\& steps.scope.outputs.draft != 'true'"
 docsg="steps.scope.outputs.tier == 'docs'"
 upg="always() \&\& steps.scope.outcome == 'success' \&\& steps.scope.outputs.tier != 'skip'"
+darwinupg="always() \&\& steps.scope.outcome == 'success' \&\& steps.scope.outputs.tier == 'full' \&\& steps.scope.outputs.draft != 'true'"
 rt='${{ runner.temp }}'
 sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@SKIPG@%$skipg%" \
-  -e "s%@FULLG@%$fullg%" -e "s%@DOCSG@%$docsg%" -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-ci" <<'EOF'
-ci | @CHECKOUT@ | - | depth=0
-ci | Classify changed paths | -
-ci | CI script self-test | -
-ci | Changelog script self-test | -
-ci | Reject direct CHANGELOG.md edits and validate fragments | github.event_name == 'pull_request' && github.base_ref != 'main'
-ci | Require a folded changelog on release PRs | github.event_name == 'pull_request' && github.base_ref == 'main'
-ci | Reject tracked private planning docs | -
-ci | @SETUPGO@ | @SKIPG@
-ci | Lint | @FULLG@ | uses=golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
-ci | Format all Go files | @FULLG@
-ci | Security contracts | @SKIPG@
-ci | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-linux-host path=@RT@/containment-linux-host.json
-ci | Benchmark report and capture tests (non-race) | @FULLG@
-ci | Test (non-race, docs tier) | @DOCSG@
-ci | Test | @FULLG@
-ci | Cross-platform compile smoke | @FULLG@
-ci | GoReleaser config check | @FULLG@ | uses=goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
+  -e "s%@FULLG@%$fullg%" -e "s%@RACEG@%$raceg%" -e "s%@DOCSG@%$docsg%" -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-ci" <<'EOF'
+preflight | @CHECKOUT@ | - | depth=0
+preflight | Classify changed paths | -
+preflight | CI script self-test | -
+preflight | Changelog script self-test | -
+preflight | Reject direct CHANGELOG.md edits and validate fragments | github.event_name == 'pull_request' && github.base_ref != 'main'
+preflight | Require a folded changelog on release PRs | github.event_name == 'pull_request' && github.base_ref == 'main'
+preflight | Reject tracked private planning docs | -
+preflight | @SETUPGO@ | @SKIPG@
+preflight | Lint | @FULLG@ | uses=golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+preflight | Format all Go files | @FULLG@
+preflight | Security contracts | @SKIPG@
+preflight | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-linux-host path=@RT@/containment-linux-host.json
+preflight | Benchmark report and capture tests (non-race) | @FULLG@
+preflight | Test (non-race, docs tier) | @DOCSG@
+preflight | Cross-platform compile smoke | @FULLG@
+preflight | GoReleaser config check | @FULLG@ | uses=goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
+race-golem | @CHECKOUT@ | - | depth=2
+race-golem | Classify changed paths | -
+race-golem | @SETUPGO@ | @RACEG@
+race-golem | Test (race, cmd/golem) | @RACEG@
+race-bench | @CHECKOUT@ | - | depth=2
+race-bench | Classify changed paths | -
+race-bench | @SETUPGO@ | @RACEG@
+race-bench | Test (race, cmd/llm-bench) | @RACEG@
+race-other | @CHECKOUT@ | - | depth=2
+race-other | Classify changed paths | -
+race-other | @SETUPGO@ | @RACEG@
+race-other | Test (race, other packages) | @RACEG@
+ci | JOB |     if: always()
+ci | Require all Lint & Test jobs to succeed | -
 linux-sandbox | @CHECKOUT@ | - | depth=2
 linux-sandbox | Classify changed paths | -
 linux-sandbox | @SETUPGO@ | @SKIPG@
@@ -258,31 +306,31 @@ windows-sqlite | Test workspace identity and undo on Windows | @SKIPG@
 windows-sqlite | Containment inventory (windows) | @SKIPG@
 windows-sqlite | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-windows path=@RT@/containment-windows.json
 EOF
-sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@SKIPG@%$skipg%" \
-  -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-darwin" <<'EOF'
+sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@RACEG@%$raceg%" \
+  -e "s%@DARWINFG@%$darwinfg%" -e "s%@DARWINUPG@%$darwinupg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-darwin" <<'EOF'
 darwin-smoke | @CHECKOUT@ | - | depth=2
 darwin-smoke | Classify changed paths | -
 darwin-smoke | Changelog script self-test | -
-darwin-smoke | @SETUPGO@ | @SKIPG@
-darwin-smoke | Compile smoke | @SKIPG@
-darwin-smoke | Background exec runtime | @SKIPG@
-darwin-smoke | Workspace mutation boundary | @SKIPG@
-darwin-smoke | Containment inventory (darwin-host) | @SKIPG@
-darwin-smoke | APFS stored spelling | @SKIPG@
-darwin-smoke | Credential tripwire aliases | @SKIPG@
-darwin-smoke | Scratch source binding | @SKIPG@
-darwin-smoke | Scratch error paths | @SKIPG@
-darwin-smoke | golem ops -watch PTY | @SKIPG@
-darwin-smoke | Select standalone Command Line Tools | @SKIPG@
-darwin-smoke | Seatbelt confinement (non-race) | @SKIPG@
-darwin-smoke | Seatbelt confinement (race) | @SKIPG@
-darwin-smoke | Declared toolchain roots | @SKIPG@
-darwin-smoke | Native spawner (race) | @SKIPG@
-darwin-smoke | Seatbelt launchd (opt-in) | @SKIPG@
-darwin-smoke | Golem native wiring (non-race) | @SKIPG@
-darwin-smoke | Upload native wiring evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=native-wiring-darwin path=@RT@/native-wiring-darwin.txt
-darwin-smoke | Containment inventory (seatbelt) | @SKIPG@
-darwin-smoke | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-darwin path=@RT@/containment-darwin-host.json path=@RT@/containment-seatbelt.json
+darwin-smoke | @SETUPGO@ | @RACEG@
+darwin-smoke | Compile smoke | @RACEG@
+darwin-smoke | Background exec runtime | @DARWINFG@
+darwin-smoke | Workspace mutation boundary | @DARWINFG@
+darwin-smoke | Containment inventory (darwin-host) | @DARWINFG@
+darwin-smoke | APFS stored spelling | @DARWINFG@
+darwin-smoke | Credential tripwire aliases | @DARWINFG@
+darwin-smoke | Scratch source binding | @DARWINFG@
+darwin-smoke | Scratch error paths | @DARWINFG@
+darwin-smoke | golem ops -watch PTY | @DARWINFG@
+darwin-smoke | Select standalone Command Line Tools | @DARWINFG@
+darwin-smoke | Seatbelt confinement (non-race) | @DARWINFG@
+darwin-smoke | Seatbelt confinement (race) | @DARWINFG@
+darwin-smoke | Declared toolchain roots | @DARWINFG@
+darwin-smoke | Native spawner (race) | @DARWINFG@
+darwin-smoke | Seatbelt launchd (opt-in) | @DARWINFG@
+darwin-smoke | Golem native wiring (non-race) | @DARWINFG@
+darwin-smoke | Upload native wiring evidence | @DARWINUPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=native-wiring-darwin path=@RT@/native-wiring-darwin.txt
+darwin-smoke | Containment inventory (seatbelt) | @DARWINFG@
+darwin-smoke | Upload containment evidence | @DARWINUPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-darwin path=@RT@/containment-darwin-host.json path=@RT@/containment-seatbelt.json
 EOF
 step_table "$repo_root/.github/workflows/ci.yml" >"$tmp/steps-ci"
 step_table "$repo_root/.github/workflows/darwin-smoke.yml" >"$tmp/steps-darwin"
@@ -305,6 +353,7 @@ cat >"$tmp/expected-classify" <<'EOF'
         shell: bash
         env:
           BASE: ${{ github.base_ref }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           if [ -z "$BASE" ] || [ "$BASE" = main ]; then
             tier=full
@@ -318,7 +367,7 @@ cat >"$tmp/expected-classify" <<'EOF'
                 git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
                 bash "$scope" "$BASE" >"$scope.out"
                 tier=''
-                for t in skip docs full; do
+                for t in skip docs portable full; do
                   if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
                 done
                 rm -f "$scope" "$scope.out"
@@ -327,19 +376,29 @@ cat >"$tmp/expected-classify" <<'EOF'
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          case "$tier" in skip|docs|portable|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "${IS_DRAFT:-}" = true ] && [ "$BASE" != main ]; then
+            draft=true
+          else
+            draft=false
+          fi
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+          printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
 
 EOF
-for pin in ci.yml:ci ci.yml:linux-sandbox ci.yml:agentflow-compat \
-  ci.yml:windows-sqlite darwin-smoke.yml:darwin-smoke; do
+for pin in ci.yml:preflight ci.yml:race-golem ci.yml:race-bench ci.yml:race-other \
+  ci.yml:linux-sandbox ci.yml:agentflow-compat ci.yml:windows-sqlite darwin-smoke.yml:darwin-smoke; do
   classify_block "$repo_root/.github/workflows/${pin%:*}" "${pin#*:}" >"$tmp/classify-${pin#*:}"
   if ! diff -u "$tmp/expected-classify" "$tmp/classify-${pin#*:}" >&2; then
     printf '%s: job %s classify step differs from the pinned block\n' "${pin%:*}" "${pin#*:}" >&2
     exit 1
   fi
 done
-require_step ci.yml 'Test' '          go version' '          go test -race -timeout 30m ./...'
+require_step ci.yml 'Test (race, cmd/golem)' '          go version' '          go test -race -timeout 30m ./cmd/golem'
+require_step ci.yml 'Test (race, cmd/llm-bench)' '          go version' '          go test -race -timeout 30m ./cmd/llm-bench'
+require_step ci.yml 'Test (race, other packages)' '          go version' \
+  '          mapfile -t pkgs < <(go list ./... | grep -vxE '\''^github[.]com/kstruzzieri/go-llm/cmd/(golem|llm-bench)$'\'')' \
+  '          go test -race -timeout 30m "${pkgs[@]}"'
 require_step ci.yml 'Test (non-race, docs tier)' '        run: go test -count=1 -timeout 30m ./...'
 
 # Omitting either field in either build must not silently select GoReleaser's
