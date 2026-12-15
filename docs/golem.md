@@ -323,19 +323,20 @@ By default Trusted commands run on the host with your filesystem and network aut
 
 ## Strict approval (-strict-approval)
 
-`-strict-approval` suspends reusable approvals while the active conversation is **exposed**: outside content entered it, or Golem cannot tell where its content came from. Golem keeps a record of this for every conversation whether or not the flag is set; the flag decides whether approvals read it.
+`-strict-approval` suspends reusable approvals while the active conversation is **exposed**. Golem records outside content and unknown origins even with strict approval off. With both `-strict-approval` and `-interceptors`, a strong instruction detected in an admitted workspace result also exposes the conversation. Both flags default to off.
 
 ```bash
 golem -root /path/to/project -allow-write -allow-exec -strict-approval
 ```
 
-While the conversation is clean nothing changes: session grants and `/auto-edits` approve as before. Once it is exposed, Golem consults no approval grant. Every approval the run needs, the post-write verifier's included, asks about that one call, `[y/N]` only: `a` is not offered and denies, a yes approves that call alone, and no answer creates a grant. If there is no one to ask, Golem denies the call. This includes one-shot runs with `-allow-tool`. `delegate_code` and `dispatch` keep running unprompted. `agent_memory_create` and `agent_memory_promote` ask while the conversation is exposed. The note prompt shows the note with each line marked `|`, then its size. A note over the 4096-byte limit is not shown: the prompt gives only its size, and the note is not saved whatever the answer. The promote prompt shows `promote agent memory record <id> to <kind>`. In a clean conversation they never ask. A yes never overrides an existing refusal, such as a native sandbox's git-metadata refusal.
+While the conversation is clean nothing changes: session grants and `/auto-edits` approve as before. Once it is exposed, Golem consults no approval grant. Every approval the run needs, the post-write verifier's included, asks about that one call, `[y/N]` only: `a` is not offered and denies, a yes approves that call alone, and no answer creates a grant. With no one to ask, Golem denies the call, including in one-shot runs with `-allow-tool`. `delegate_code` and `dispatch` keep running unprompted. `agent_memory_create` and `agent_memory_promote` ask while the conversation is exposed. The note prompt shows the note with each line marked `|`, then its size. A note over the 4096-byte limit is not shown: the prompt gives only its size, and the note is not saved whatever the answer. The promote prompt shows `promote agent memory record <id> to <kind>`. In a clean conversation they never ask. A yes never overrides an existing refusal, such as a native sandbox's git-metadata refusal.
 
 The prompt opens with one line naming the first source that exposed the conversation:
 
 ```text
 reusable approvals suspended: outside content entered this conversation (mcp__docs__fetch); /new or /clear starts fresh
 reusable approvals suspended: this conversation's provenance is unknown (history); /new or /clear starts fresh
+reusable approvals suspended: workspace detector hit (detector:typoglycemia path:docs/notes.txt); /new or /clear starts fresh
 ```
 
 The source is shown as one line with terminal controls made visible, because an MCP tool name comes from the server; `history` means history Golem has no record for, and foreign content with no recorded source shows no parentheses. On the host runtime the prompt for `run_command`, `start_command` or post-write verification adds `network is not confined`: an approved command there still has your network authority. The preview, the interceptor risk line and the harness file notice appear as they would otherwise.
@@ -346,11 +347,13 @@ The source is shown as one line with terminal controls made visible, because an 
 
 For library hosts, narrowing follows each command tool's own backend, not the runtime's option: a natively sandboxed command tool whose policy allows network narrows in any strict run that is exposed. That includes a tool named in `agent.Request.StrictExempt`, which changes only whether a tool that declares it needs no approval is asked, not where a command runs. `golem.New` validates the copy only when `StrictApproval` is set and its own `Sandbox` is native and allows network; with strict approval off, a native session is not refused for it. A runtime whose own policy is host validates none of its tools' copies at start, so such a tool whose copy cannot be built fails at its first narrowed command, again without falling back.
 
-The flag does not select the Trusted profile. The `permissions:` line (under `-v` and in `/status`) adds `strict-approval=on (exposed by MCP results, accepted /consult advice, command output when Seatbelt or bwrap allows network, or unrecorded history)` after `verification=`. There is no in-session toggle. AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) accept the flag and remain unaffected.
+The flag does not select the Trusted profile. The `permissions:` line (under `-v` and in `/status`) adds `strict-approval=on (exposed by MCP results, accepted /consult advice, command output when Seatbelt or bwrap allows network, unrecorded history, or strong workspace hits with -interceptors)` after `verification=`. There is no in-session toggle. Both `-p` and AgentFlow modes (`-plan`, `-goal`, `-agentflow-status`, `-agentflow-resume`) perform the startup check for the network-denied variant when applicable; AgentFlow modes are otherwise unaffected.
 
 **Seeing the state.** With the flag, `/grants` adds one line after the grant count:
 
-- `exposure: clean (command output counts only when Seatbelt or bwrap allows network)`
+- `exposure: clean (command output counts only when Seatbelt or bwrap allows network)` without `-interceptors`
+- `exposure: clean (strong workspace detector hits are tracked; command output counts when Seatbelt or bwrap allows network)` with `-interceptors`
+- `exposure: workspace (detector:typoglycemia path:docs/notes.txt)` for a workspace hit, with the first detector and file or tool
 - `exposure: foreign (<source>)` or `exposure: unknown (<source>)`, with the source named as in the prompt
 - `exposure: unknown (could not read the record)` when the stored record could not be read
 - `exposure: clean (--no-session: each turn starts fresh)` under `-no-session`
@@ -374,7 +377,11 @@ A conversation with history saved before this version has no exposure record, so
 
 ### What exposes a conversation
 
-Reach is narrow. A row marked **limit** is content you did not write that still does not expose the conversation:
+With both flags on, Golem checks the tags on each admitted workspace observation, including mixed-context alternatives. A strong hit means an exact or scrambled imperative (`typoglycemia`) or a base64 or hex instruction (`encoding`). The [measured threshold](security/workspace-detector-rates.md) is at most 0.5% of benign files in each source for those rules together. Weak phrases and zero-width characters stay advisory, even when encoded. A score alone never triggers suspension.
+
+The first cause names the detector and, for a successful `read_file`, a printable relative path when available. Other cases use the tool name, such as `detector:encoding tool:search`. This label is limited to 128 bytes and excludes the matched text. The original tagged result still reaches the model. A subsequent `/resume` restores the record even if the detectors are now off. Enabling the flags does not rescan earlier turns for exposure.
+
+A row marked **limit** is content you did not write that can still enter without exposing the conversation.
 
 | Input | Exposes it? | Why |
 |---|---|---|
@@ -385,33 +392,33 @@ Reach is narrow. A row marked **limit** is content you did not write that still 
 | `/consult` advice a run accepts | yes, foreign (`consult`) | a model Golem cannot see wrote it outside this process |
 | `/consult` advice that is blocked, previewed, staged or dropped | no | the model never saw it |
 | History with no valid record | yes, unknown (`history`) | saved before this version, or by a store that drops the record |
-| `read_file`, `search`, `glob`, `list`, `retrieve`, memory search | no | **limit:** a poisoned workspace file does not trigger this |
+| `read_file`, `search`, `glob`, `list`, `retrieve`, memory search | only on a strong workspace hit with both flags | **limit** — a poisoned file can escape the narrow phrase rules |
 | `run_command` result, including scratch, with network allowed by Seatbelt or bwrap | yes, foreign | the launch policy permits outside content, even if the command never connects, times out, is canceled or fails to run |
 | `command_status`, `command_tail` or `stop_command` for a job launched with network allowed by Seatbelt or bwrap | yes, foreign | the job keeps its launch policy; a start canceled during launch counts the same way |
-| Host or network-denied command output, including background reads | no | **limit:** even a page fetched on the host counts as workspace content |
-| `start_command` receipt, post-write verifier output | no | these remain workspace observations |
+| Host or network-denied command output, including background reads | only on a strong workspace hit with both flags | **limit** — even a page fetched on the host counts as workspace content unless a strong detector rule fires |
+| `start_command` receipt, post-write verifier output | only on a strong workspace hit with both flags | these remain workspace observations |
 | The `dispatch` and `delegate_code` result envelope | no, itself | anything a child run admits counts directly |
 | MCP tool catalog text | no | **limit:** pinned by the operator and flattened |
 | `/trust`-approved project context | no | approved by exact digest |
-| Recalled agent-memory records | no | **limit:** a clean conversation reads, as workspace content, a record an exposed one wrote; writing or promoting one while exposed asks first, and the tool-result fence still applies |
+| Recalled agent-memory records | no automatic inheritance | **limit** — memory tool results follow the workspace rule even if an exposed conversation wrote the record |
 | A blocked observation | no | never admitted |
 | A denial, malformed arguments, an unknown tool | no | fixed text with no outside content |
-| Files an exposed conversation wrote | no | **limit:** a later clean conversation reads them as workspace files |
+| Files an exposed conversation wrote | no automatic inheritance | **limit** — later reads follow the same workspace rule |
 | Context a library host passes with a turn | no | the host's own decision |
 
 ### Where it can take effect today
 
 | Surface | Can it become exposed? | How |
 |---|---|---|
-| Interactive REPL | yes | An MCP result, accepted `/consult` advice, network-allowed native command output or resuming exposed or unrecorded history |
-| One-shot `-p` | yes | `-allow-tool run_command` or a read of a job started via `-allow-tool start_command` can admit network-allowed native output. Later calls that require approval are denied for the rest of that run. |
-| AgentFlow modes | no | they use workspace-origin tools only and do not run through the session runtime |
-| `dispatch` children | no | limited to five read-only workspace tools |
-| A library host such as Firn | yes | Network-allowed native command output, or foreign or undeclared tools where the host permits them |
+| Interactive REPL | yes | an admitted MCP result, accepted `/consult` advice, network-allowed native command output, a strong workspace hit with both flags, or resuming an exposed or unrecorded conversation |
+| One-shot `-p` | yes | network-allowed native command output (`-allow-tool run_command` or reading a job started via `-allow-tool start_command`) or a strong workspace hit with both flags; later calls that require approval are denied for the rest of that run |
+| AgentFlow modes | no | they use their own approval policy outside the session runtime |
+| `dispatch` children | yes | a strong workspace hit with both flags exposes the shared conversation, including the parent |
+| A library host such as Firn | yes | network-allowed native command output, foreign or undeclared tools where the host permits them, or strong workspace tags when the host enables strict approval and installs the detectors |
 
 Strict approval governs actions, not what reaches the model: once a conversation is exposed, its content still goes to the configured model provider, hosted or local, on every later turn. The [workflow evaluation and decision record](security/strict-mode-decision.md) lists the limits of this reach, including this one, with the measured prompt counts.
 
-A native sandbox refuses `-mcp-stdio`, `-mcp-http`, `-agent-memory`, `-delegate` and `-dispatch`. Alongside command output, accepted `/consult` advice and resuming an exposed or legacy conversation can trigger network narrowing. A live CLI MCP session runs on the host. An approved `git push` after an MCP read still has the host's full network access.
+A native sandbox refuses `-mcp-stdio`, `-mcp-http`, `-agent-memory`, `-delegate` and `-dispatch`. Alongside network-allowed command output, a strong workspace hit with both flags, accepted `/consult` advice and resuming an exposed or legacy conversation can trigger network narrowing. A live CLI MCP session runs on the host. An approved `git push` after an MCP read still has the host's full network access.
 
 ## Native command sandbox (-sandbox)
 

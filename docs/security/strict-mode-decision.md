@@ -8,7 +8,7 @@ Recorded 2026-11-16. **Accepted as opt-in approval continuity; strict approval s
 
 It measures cost, not protection. Every scripted row and every local-model run approved each prompt it was asked, except where a row tests denial. So it shows that the prompt appears where it should and that a denial holds. Containment scenarios S1 to S7 in [containment.md](containment.md) answer no, or run with no one to ask, and check that the denied action left nothing behind. It does not show whether a person reading a prompt would catch an injected action.
 
-Reach and behavior are defined in the [strict approval section of docs/golem.md](../golem.md#strict-approval--strict-approval), and this record does not widen them.
+The [strict approval section of docs/golem.md](../golem.md#strict-approval--strict-approval) defines current behavior. The evaluation below predates the workspace detector change in #820.
 
 ## Scripted evaluation
 
@@ -69,18 +69,24 @@ A first native pair, run with `curl`, could not show this either way: macOS's `c
 
 The raw transcripts are not committed.
 
+## Workspace detector follow-up (#820)
+
+With both `-strict-approval` and `-interceptors`, a strong tag on an admitted workspace result sets the existing foreign exposure bit. The first cause records only the detector and file or tool. It survives compaction and resume. The tool's origin and the model-visible tag are unchanged. A later consequential call, even in the same batch, needs fresh approval. A one-shot run denies it without an interactive approver.
+
+The [source scan and census](workspace-detector-rates.md) found at most 8 hits in 1,801 benign reads (0.44%) in any one source for the four selected rules together. The ceiling is 0.5% per source. Exact and scrambled imperatives and base64 and hex instructions qualify. Ordinary code can quote these phrases. Both flags remain opt-in.
+
 ## What strict approval does not cover
 
 These are the limits of the reach in the [exposure tables in docs/golem.md](../golem.md#what-exposes-a-conversation):
 
-- Workspace files, host command output (including a page fetched with `curl`), network-denied command output and post-write verifier output do not expose a conversation. A poisoned workspace file does not suspend approvals.
+- Workspace files, host command output (including a page fetched with `curl`), network-denied command output and post-write verifier output expose a conversation only when both `-strict-approval` and `-interceptors` are enabled and an admitted observation carries a qualifying strong tag (#820). Weak phrases, zero-width characters, findings on call arguments and blocked results do not trigger it. The rules can miss poisoned files, including text outside the observed range. Earlier turns are not retroactively checked when the flags change.
 - Under #819, Seatbelt or Bubblewrap granting network access at launch makes a `run_command` result foreign, including scratch runs and a command that timed out, was canceled or failed to run. For background jobs, exposure starts on admission of a `command_status`, `command_tail` or `stop_command` result, or of a start canceled during launch. The launch receipt alone has no effect. The policy applies even if the command never contacts a server.
-- A command result that `-interceptors` blocks records no exposure, because the model never reads it. Files the command wrote stay in the workspace and read as workspace content.
+- A command result that `-interceptors` blocks records no exposure, because the model never reads it. Files the command wrote stay in the workspace and read as workspace content under the same workspace detector rule.
 - `delegate_code` and `dispatch` keep running unprompted in an exposed conversation. The agent-memory writes, `agent_memory_create` and `agent_memory_promote`, ask there (PR #815).
 - A live CLI MCP session runs on the host and is never network-narrowed: a command approved after an MCP read prompts once and then has the host's full network.
 - A background job that is already running keeps the network it started with.
 - On bwrap, pathname Unix sockets inside the workspace stay reachable from a network-narrowed command.
-- Recalled agent-memory records, and files an exposed conversation wrote, read as workspace content to a later clean conversation. Writing either one in the exposed conversation needed a yes.
+- Recalled agent-memory records and files written in an exposed conversation do not inherit that record. Their tool results follow the same workspace detector rule in later conversations.
 - Strict approval governs actions, not what reaches the model: once a conversation is exposed, its content still goes to the configured model provider, hosted or local, on every later turn.
 
 ## Decision
