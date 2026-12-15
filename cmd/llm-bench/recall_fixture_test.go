@@ -272,9 +272,10 @@ func regenerateRecallFixtures(t *testing.T, root string, cases recallCases) erro
 }
 
 // publishRecallSplitFixtures creates any missing split directories, acquires
-// every split lock, computes stale removals, and atomically publishes staged
-// files. On error, newly created empty split directories are removed after
-// their locks are released.
+// every split lock, computes stale removals, and publishes staged files under
+// all acquired split locks, rolling back on publication failure. On error,
+// newly created empty split directories are removed after their locks are
+// released.
 func publishRecallSplitFixtures(t *testing.T, root, casesPath string, activeSplits []recallFixtureSplit, bySplit map[string][]filePublication, files []filePublication) (retErr error) {
 	t.Helper()
 	var removals []string
@@ -722,6 +723,44 @@ func TestRecallFixtureRegenerationPreflightsAllSplits(t *testing.T) {
 		for _, sp := range recallFixtureSplits {
 			if _, err := os.Stat(filepath.Join(d, sp.split, ".recall-build.lock")); !os.IsNotExist(err) {
 				t.Errorf("%s lock remained after publish: %v", sp.split, err)
+			}
+		}
+	})
+
+	// Full two-split build-and-publish integration check runs without -race so
+	// regenerateRecallFixtures' staging assembly stays covered while -race uses
+	// the synthetic publication cases above.
+	t.Run("regenerates both active splits cleanly", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("full two-split rebuild runs in non-race mode; synthetic publication tests cover locking under -race")
+		}
+		t.Parallel()
+		full := recallCases{
+			Schema:    conf.Schema,
+			Templates: slices.Clone(conf.Templates),
+			Families:  append(slices.DeleteFunc(slices.Clone(cases.Families), func(f recallFamily) bool { return f.Split != "pilot" }), conf.Families...),
+		}
+		fullRaw, err := json.Marshal(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := t.TempDir()
+		if err := os.WriteFile(filepath.Join(d, "cases.json"), fullRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := regenerateRecallFixtures(t, d, full); err != nil {
+			t.Fatalf("regenerate both splits: %v", err)
+		}
+		for _, sp := range recallFixtureSplits {
+			reg, _, err := loadRecallRegistration(filepath.Join(d, sp.registration))
+			if err != nil {
+				t.Fatalf("load %s: %v", sp.registration, err)
+			}
+			if reg.Split != sp.split || len(reg.Traces) == 0 {
+				t.Errorf("%s: split=%q traces=%d", sp.registration, reg.Split, len(reg.Traces))
+			}
+			if _, err := os.Stat(filepath.Join(d, sp.split, ".recall-build.lock")); !os.IsNotExist(err) {
+				t.Errorf("%s lock remained after regeneration: %v", sp.split, err)
 			}
 		}
 	})
