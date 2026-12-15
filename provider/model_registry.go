@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,6 +103,8 @@ type ModelRegistry struct {
 	// time, the first instant it does. Publication always overwrites a key's entry,
 	// so one whose profile has gone is harmless. Guarded by mu.
 	profileDeadlines map[ModelKey]time.Time
+	// Successful metadata only, never a capability decision. Guarded by mu.
+	readBackoff map[ModelKey]runtimeBackoff
 
 	// Automatic capability checks on a log-bound registry. progress is set only
 	// at construction; progressMu serializes its calls and is never held with mu.
@@ -314,13 +317,7 @@ func (r *ModelRegistry) SetCapabilityOverride(fn CapabilityOverride) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.capOverride = fn
-	r.overrideVersion++
-	// Cached profiles were merged under the previous override (possibly
-	// nil); flush them so the next Lookup re-runs merge with the new
-	// override in effect. Skipping this flush is the bug class where a
-	// warm cache silently shadows config changes — see feedback memory
-	// on rebuilding downstream state when a cache source changes.
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // SetCapabilityFloor installs (or clears) the capability floor hook.
@@ -334,8 +331,7 @@ func (r *ModelRegistry) SetCapabilityFloor(fn CapabilityFloor) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.capFloor = fn
-	r.overrideVersion++
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // ThinkOverride returns per-model think overrides from user config. A nil
@@ -359,8 +355,7 @@ func (r *ModelRegistry) SetThinkOverride(fn ThinkOverride) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.thinkOverride = fn
-	r.overrideVersion++
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // SetContextWindowOverride installs (or clears) configured context windows.
@@ -369,8 +364,7 @@ func (r *ModelRegistry) SetContextWindowOverride(fn ContextWindowOverride) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.contextOverride = fn
-	r.overrideVersion++
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // QualityCtxCeilingOverride returns the configured trained-context ceiling
@@ -386,8 +380,7 @@ func (r *ModelRegistry) SetQualityCtxCeilingOverride(fn QualityCtxCeilingOverrid
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.qualityCeilingOverride = fn
-	r.overrideVersion++
-	clear(r.profiles)
+	r.clearProfilesLocked()
 }
 
 // directModelInfoProvider is an optional provider capability that returns
@@ -415,6 +408,7 @@ func NewModelRegistry(providers ProviderResolver, fpStore fingerprint.Store, opt
 		providers:        providers,
 		now:              time.Now,
 		profileDeadlines: make(map[ModelKey]time.Time),
+		readBackoff:      make(map[ModelKey]runtimeBackoff),
 		budgetRemaining:  automaticProbeAllowance,
 		budgetReported:   make(map[ModelKey]bool),
 	}
@@ -475,10 +469,7 @@ func (r *ModelRegistry) Lookup(ctx context.Context, key ModelKey) (*ModelProfile
 // Refresh forces a re-merge for the given model key, bypassing the cache.
 // Used when the caller knows or suspects the model has been updated.
 func (r *ModelRegistry) Refresh(ctx context.Context, key ModelKey) (*ModelProfile, error) {
-	// Remove cached entry.
-	r.mu.Lock()
-	delete(r.profiles, key)
-	r.mu.Unlock()
+	r.invalidateProfile(key)
 
 	return r.buildProfile(ctx, key)
 }
@@ -524,7 +515,9 @@ func (r *ModelRegistry) Refresh(ctx context.Context, key ModelKey) (*ModelProfil
 // holds off the next automatic check for fingerprint.CapProbeCheckFailedTTL,
 // kept in memory like any row whose append fails; a 1xx-4xx status, a
 // destination denial, a done caller or a check that sent nothing records
-// nothing, since evidence is shared by every key at the endpoint.
+// nothing in shared evidence. With SharedStore.AutomaticProbeLog, sent
+// 401, 403, 404 and 429 failures with a live caller separately suppress
+// automatic tools checks for the same credential and model for five minutes.
 func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fingerprint.CapProbeState, error) {
 	state, _, err := r.ResolveToolCallEvidence(ctx, key)
 	return state, err
@@ -536,23 +529,22 @@ func (r *ModelRegistry) ResolveToolCall(ctx context.Context, key ModelKey) (fing
 // returned an error, or no row at all.
 type ToolCallEvidence struct {
 	// Detail is the row's detail as a bounded code, never a provider's text:
-	// one of the fingerprint.Detail* values or "", and "other" for anything
-	// else (the projection ExplainToolCall uses).
+	// a fingerprint.Detail* value, DetailCredentialCooldown or "", and
+	// "other" for anything else (the projection ExplainToolCall uses).
 	Detail string
 	// ExpiresAt is when the row stops counting: an inconclusive attempt's
 	// cooldown end. Zero when the row has none.
 	ExpiresAt time.Time
-	// Known reports that Detail is one of the six reasons an inconclusive
-	// check records (tool_ignored, tool_not_called, request_rejected,
-	// cut_off, tool_call_invalid, check_failed). It is false for a native
-	// attempt, which records no reason.
+	// Known reports a recognized inconclusive reason or credential
+	// cooldown. A native attempt records no reason and leaves it false.
 	Known bool
 }
 
 // ResolveToolCallEvidence is ResolveToolCall that also returns the row that
 // settled the state: the answer or attempt the check that just ran wrote
-// (whether or not its append succeeded), or the one the log already held. A
-// singleflight follower gets its leader's evidence. States, errors, requests
+// (whether or not its append succeeded), or the answer, attempt or private
+// retry marker already held. A singleflight follower gets its leader's
+// evidence. States, errors, requests
 // and writes are ResolveToolCall's; every path that settles with no row,
 // including a failed check's original error, returns the zero evidence.
 func (r *ModelRegistry) ResolveToolCallEvidence(ctx context.Context, key ModelKey) (fingerprint.CapProbeState, ToolCallEvidence, error) {
@@ -601,8 +593,8 @@ func (r *ModelRegistry) ResolveToolCallEvidence(ctx context.Context, key ModelKe
 	// shares the leader's.
 	v, err, _ := r.capResolveGroup.Do(flightKey, func() (interface{}, error) {
 		if r.evidenceStore != nil {
-			state, row, err := r.resolveToolCallFromLog(ctx, key)
-			return toolCallResolution{state, toolCallEvidence(row)}, err
+			state, evidence, err := r.resolveToolCallFromLog(ctx, key)
+			return toolCallResolution{state, evidence}, err
 		}
 		state, err := r.resolveToolCallSlow(ctx, key)
 		return toolCallResolution{state: state}, err
@@ -761,6 +753,15 @@ func validCapProbeState(state fingerprint.CapProbeState) bool {
 	}
 }
 
+// clearProfilesLocked invalidates all cached profiles and metadata on a
+// policy or evidence change. A single-key refresh fences in-flight writes
+// with the same counter but leaves other keys' backoffs in force.
+func (r *ModelRegistry) clearProfilesLocked() {
+	clear(r.profiles)
+	clear(r.readBackoff)
+	r.overrideVersion++
+}
+
 // invalidateProfile drops one cached profile so the next Lookup re-merges.
 //
 // It also bumps the shared policy version counter: a buildProfile in
@@ -773,6 +774,7 @@ func validCapProbeState(state fingerprint.CapProbeState) bool {
 func (r *ModelRegistry) invalidateProfile(key ModelKey) {
 	r.mu.Lock()
 	delete(r.profiles, key)
+	delete(r.readBackoff, key)
 	r.overrideVersion++
 	r.mu.Unlock()
 }
@@ -1122,6 +1124,37 @@ func (r *ModelRegistry) FIMConfigFor(ctx context.Context, key ModelKey) (*FIMCon
 	return profile.FIM, nil
 }
 
+type runtimeBackoff struct {
+	info  *ModelInfo
+	until time.Time
+}
+
+func (b runtimeBackoff) current(now time.Time) *ModelInfo {
+	if now.Before(b.until) {
+		return b.info
+	}
+	return nil
+}
+
+// rememberRuntimeLocked keeps just the selected model. queryRuntime can
+// return a pointer into a fresh listing for every key in All.
+func (r *ModelRegistry) rememberRuntimeLocked(key ModelKey, info ModelInfo) {
+	const ttl = 5 * time.Second
+	info.Capabilities = slices.Clone(info.Capabilities)
+	until := r.now().Add(ttl)
+	r.readBackoff[key] = runtimeBackoff{info: &info, until: until}
+
+	// Release even idle entries. A refresh may have replaced this deadline
+	// before the timer runs. Reads enforce the deadline independently.
+	time.AfterFunc(ttl, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.readBackoff[key].until.Equal(until) {
+			delete(r.readBackoff, key)
+		}
+	})
+}
+
 // buildProfile performs the model metadata merge for a model key and caches
 // the result. The merge layers in order of ascending precedence are:
 //  1. Static catalog: FIM policy, think_mode, quality/speed tiers, RAM estimates
@@ -1145,6 +1178,7 @@ func (r *ModelRegistry) buildProfile(ctx context.Context, key ModelKey) (*ModelP
 	contextOverride := r.contextOverride
 	qualityCeilingOverride := r.qualityCeilingOverride
 	overrideVer := r.overrideVersion
+	backoff := r.readBackoff[key]
 	rejectionHook := r.rejectionHook
 	r.mu.RUnlock()
 
@@ -1153,10 +1187,24 @@ func (r *ModelRegistry) buildProfile(ctx context.Context, key ModelKey) (*ModelP
 	// past this snapshot, which keeps the result from being published.
 	log := r.readEvidence(ctx, key.Provider, []string{key.Model})
 
-	// Layer 1: Runtime query.
-	runtimeInfo, err := r.queryRuntime(ctx, key)
-	if err != nil {
-		return nil, fmt.Errorf("provider: lookup %v: %w", key, err)
+	// Retry the log on every miss. Only reuse metadata while the store
+	// remains unreadable, never after recovery or a policy change.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var runtimeInfo *ModelInfo
+	if saved := backoff.current(r.now()); saved != nil {
+		if _, unreadable := r.evidenceUnchanged(ctx, log); unreadable {
+			runtimeInfo = saved
+		}
+	}
+	reused := runtimeInfo != nil
+	if !reused {
+		var err error
+		runtimeInfo, err = r.queryRuntime(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("provider: lookup %v: %w", key, err)
+		}
 	}
 
 	// Layer 2: Static catalog match.
@@ -1189,9 +1237,16 @@ func (r *ModelRegistry) buildProfile(ctx context.Context, key ModelKey) (*ModelP
 	// Cache the result iff the override snapshot and the log's generation are
 	// still current. The generation is store I/O, so it is read before the lock.
 	deadline := log.deadline(key.Model, runtimeDigest(runtimeInfo))
-	unchanged := r.evidenceUnchanged(ctx, log)
+	unchanged, unreadable := r.evidenceUnchanged(ctx, log)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r.mu.Lock()
-	if r.overrideVersion == overrideVer && unchanged {
+	if r.overrideVersion == overrideVer && unreadable && !reused && runtimeInfo != nil {
+		r.rememberRuntimeLocked(key, *runtimeInfo)
+	}
+	if r.overrideVersion == overrideVer && unchanged && !reused {
+		delete(r.readBackoff, key)
 		r.profiles[key] = profile
 		if deadline.IsZero() {
 			delete(r.profileDeadlines, key)
