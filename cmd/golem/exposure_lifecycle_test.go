@@ -86,9 +86,11 @@ func wantMessages(t *testing.T, sess *replSession, id string, want int) {
 }
 
 func TestExposureLifecycle(t *testing.T) {
+	t.Parallel()
 	clean := agent.Exposure{Recorded: true}
 
 	t.Run("clearing grants keeps exposure", func(t *testing.T) {
+		t.Parallel()
 		sess := newExposureSession(t)
 		id := seedActive(t, sess)
 		sess.grants.grant(grantScopeExec, "exec:abc")
@@ -107,6 +109,7 @@ func TestExposureLifecycle(t *testing.T) {
 	})
 
 	t.Run("failed clear keeps exposure", func(t *testing.T) {
+		t.Parallel()
 		sess := newExposureSession(t)
 		id := seedActive(t, sess)
 		sess.session.store = canaryDeleteFailureStore{sess.session.store}
@@ -125,6 +128,7 @@ func TestExposureLifecycle(t *testing.T) {
 	})
 
 	t.Run("successful clear starts clean", func(t *testing.T) {
+		t.Parallel()
 		sess := newExposureSession(t)
 		id := seedActive(t, sess)
 		var out strings.Builder
@@ -139,6 +143,7 @@ func TestExposureLifecycle(t *testing.T) {
 	})
 
 	t.Run("new starts clean and leaves the old conversation alone", func(t *testing.T) {
+		t.Parallel()
 		sess := newExposureSession(t)
 		oldID := seedActive(t, sess)
 		var out strings.Builder
@@ -160,6 +165,7 @@ func TestExposureLifecycle(t *testing.T) {
 	})
 
 	t.Run("resume restores the chosen record", func(t *testing.T) {
+		t.Parallel()
 		sess := newExposureSession(t)
 		seedExposed(t, sess, "user:other", foreignExposure)
 		wantExposure(t, sess, sess.session.id, clean)
@@ -175,6 +181,7 @@ func TestExposureLifecycle(t *testing.T) {
 	})
 
 	t.Run("failed resume keeps the active record", func(t *testing.T) {
+		t.Parallel()
 		sess := newExposureSession(t)
 		id := seedActive(t, sess)
 		var out strings.Builder
@@ -195,6 +202,7 @@ func TestExposureLifecycle(t *testing.T) {
 	})
 
 	t.Run("resuming a conversation with no record reads as exposed", func(t *testing.T) {
+		t.Parallel()
 		sess := newExposureSession(t)
 		seedExposed(t, sess, "user:legacy", agent.Exposure{})
 		var out strings.Builder
@@ -218,6 +226,7 @@ func TestExposureLifecycle(t *testing.T) {
 	// leaves. These prove the display only; strict_test.go's
 	// TestStrictGateEffect proves the gate acts on it.
 	t.Run("strict grants line follows the record", func(t *testing.T) {
+		t.Parallel()
 		const foreign, unknown, cleanLine = "exposure: foreign (mcp__docs__fetch)", "exposure: unknown (history)", cleanExposure
 		for _, tc := range []struct {
 			name  string
@@ -256,6 +265,7 @@ func TestExposureLifecycle(t *testing.T) {
 			}, unknown},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				sess := newExposureSession(t)
 				sess.strictApproval = true
 				tc.steps(t, sess)

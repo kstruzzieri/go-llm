@@ -42,18 +42,16 @@ func BenchmarkReadWorkspaceFileStable(b *testing.B) {
 }
 
 type auditWorkspaceFixture struct {
-	t         *testing.T
-	root, key string
-	store     *checkpointStore
-	signer    signing.Signer
+	t                  *testing.T
+	root, dataDir, key string
+	store              *checkpointStore
+	signer             signing.Signer
 }
 
 func newAuditWorkspaceFixture(t *testing.T) *auditWorkspaceFixture {
 	t.Helper()
-	t.Setenv("GODEBUG", "urlmaxqueryparams=0") // the audit renders a DSN
 	root, data := t.TempDir(), t.TempDir()
-	t.Setenv("XDG_DATA_HOME", data)
-	s, err := openCheckpointStore(context.Background(), os.Getenv, root)
+	s, err := openCheckpointStore(context.Background(), testGetenv(data), root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +61,7 @@ func newAuditWorkspaceFixture(t *testing.T) *auditWorkspaceFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &auditWorkspaceFixture{t: t, root: root, key: key, store: s, signer: signer}
+	return &auditWorkspaceFixture{t: t, root: root, dataDir: data, key: key, store: s, signer: signer}
 }
 
 func (f *auditWorkspaceFixture) body(path, before, after string) agenttools.MutationReceiptBody {
@@ -102,7 +100,7 @@ func (f *auditWorkspaceFixture) audit() auditResult {
 	if err := f.store.Close(); err != nil {
 		f.t.Fatal(err)
 	}
-	return auditWorkspace(context.Background(), f.root)
+	return auditWorkspaceWithEnv(context.Background(), f.root, testGetenv(f.dataDir))
 }
 func assertAuditWorkspace(t *testing.T, got auditResult, outcome string, checked, paths int64, code string) {
 	t.Helper()
@@ -115,6 +113,7 @@ func assertAuditWorkspace(t *testing.T, got auditResult, outcome string, checked
 }
 
 func TestAuditWorkspaceLatestApplied(t *testing.T) {
+	t.Parallel()
 	f := newAuditWorkspaceFixture(t)
 	first := f.body("a.txt", "absent", auditHashABC)
 	f.add(first, true)
@@ -139,6 +138,7 @@ func (f *auditWorkspaceFixture) checkpoint(body agenttools.MutationReceiptBody, 
 }
 
 func TestAuditWorkspaceEvidence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, want, code string
 		change           func(*auditWorkspaceFixture, agenttools.MutationReceiptBody)
@@ -229,6 +229,7 @@ func TestAuditWorkspaceEvidence(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newAuditWorkspaceFixture(t)
 			b := f.body("a.txt", auditHashEmpty, auditHashABC)
 			f.add(b, true)
@@ -243,6 +244,7 @@ func TestAuditWorkspaceEvidence(t *testing.T) {
 }
 
 func TestAuditWorkspaceSchema(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, sql, want string }{
 		{"legacy", "PRAGMA user_version=2", "incomplete"},
 		{"future", "PRAGMA user_version=4", "incomplete"},
@@ -252,6 +254,7 @@ func TestAuditWorkspaceSchema(t *testing.T) {
 		{"nonpositive sequence", `UPDATE mutation_receipts SET sequence=0`, "violation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newAuditWorkspaceFixture(t)
 			if tc.name == "nonpositive sequence" {
 				f.add(f.body("a.txt", "absent", auditHashABC), true)
@@ -267,6 +270,7 @@ func TestAuditWorkspaceSchema(t *testing.T) {
 }
 
 func TestAuditWorkspaceIdentityKeys(t *testing.T) {
+	t.Parallel()
 	for _, key := range []struct{ table, column string }{
 		{"mutation_receipts", "sequence"},
 		{"checkpoint_files", "id"},
@@ -275,6 +279,7 @@ func TestAuditWorkspaceIdentityKeys(t *testing.T) {
 	} {
 		for _, kind := range []string{"valid", "duplicate", "null", "wrong type"} {
 			t.Run(key.table+"/"+key.column+"/"+kind, func(t *testing.T) {
+				t.Parallel()
 				f := newAuditWorkspaceFixture(t)
 				for i := 0; i < 2; i++ {
 					b := f.body("a.txt", auditHashEmpty, auditHashABC)
@@ -322,6 +327,7 @@ func TestAuditWorkspaceIdentityKeys(t *testing.T) {
 }
 
 func TestAuditWorkspaceAuthentication(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, want string
 		change     func(*auditWorkspaceFixture, agenttools.MutationReceiptBody)
@@ -395,6 +401,7 @@ func TestAuditWorkspaceAuthentication(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newAuditWorkspaceFixture(t)
 			b := f.body("a.txt", "absent", auditHashABC)
 			f.add(b, true)
@@ -409,6 +416,7 @@ func TestAuditWorkspaceAuthentication(t *testing.T) {
 }
 
 func TestAuditWorkspaceCurrentState(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, want string
 		change     func(*auditWorkspaceFixture, agenttools.MutationReceiptBody)
@@ -476,6 +484,7 @@ func TestAuditWorkspaceCurrentState(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newAuditWorkspaceFixture(t)
 			b := f.body("a.txt", "absent", auditHashABC)
 			f.add(b, true)
@@ -490,8 +499,10 @@ func TestAuditWorkspaceCurrentState(t *testing.T) {
 }
 
 func TestAuditWorkspaceUniquePathChecks(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"valid", "late invalid", "late unconfirmed", "later applied", "retained old intent"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			f := newAuditWorkspaceFixture(t)
 			for i := 0; i < 60; i++ {
 				for _, path := range []string{"b.txt", "a.txt"} {
@@ -526,7 +537,7 @@ func TestAuditWorkspaceUniquePathChecks(t *testing.T) {
 			observations := 0
 			result := withAuditStore(context.Background(), f.store.dbPath, func(db *sql.DB, _ string) auditResult {
 				store := &checkpointStore{db: db, dbPath: f.store.dbPath, workspaceHash: f.store.workspaceHash}
-				return scanAuditWorkspace(context.Background(), f.root, store, func(root, path string, between func()) (fileState, error) {
+				return scanAuditWorkspace(context.Background(), f.root, testGetenv(f.dataDir), store, func(root, path string, between func()) (fileState, error) {
 					calls = append(calls, path)
 					state, err := readWorkspaceFileStable(root, path, func() {
 						observations++
@@ -554,6 +565,7 @@ func TestAuditWorkspaceUniquePathChecks(t *testing.T) {
 }
 
 func TestAuditWorkspaceChangingFile(t *testing.T) {
+	t.Parallel()
 	f := newAuditWorkspaceFixture(t)
 	f.add(f.body("a.txt", "absent", auditHashABC), true)
 	f.write("a.txt", "abc")
@@ -561,7 +573,7 @@ func TestAuditWorkspaceChangingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := withAuditStore(context.Background(), f.store.dbPath, func(db *sql.DB, _ string) auditResult {
-		return scanAuditWorkspace(context.Background(), f.root, &checkpointStore{db: db, dbPath: f.store.dbPath, workspaceHash: f.store.workspaceHash}, func(root, path string, _ func()) (fileState, error) {
+		return scanAuditWorkspace(context.Background(), f.root, testGetenv(f.dataDir), &checkpointStore{db: db, dbPath: f.store.dbPath, workspaceHash: f.store.workspaceHash}, func(root, path string, _ func()) (fileState, error) {
 			return readWorkspaceFileStable(root, path, func() { f.write(path, "new") })
 		})
 	})
@@ -571,6 +583,7 @@ func TestAuditWorkspaceChangingFile(t *testing.T) {
 }
 
 func TestAuditWorkspaceCanceledDuringObservation(t *testing.T) {
+	t.Parallel()
 	f := newAuditWorkspaceFixture(t)
 	f.add(f.body("a.txt", "absent", auditHashABC), true)
 	f.write("a.txt", "new")
@@ -580,7 +593,7 @@ func TestAuditWorkspaceCanceledDuringObservation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	got := withAuditStore(ctx, f.store.dbPath, func(db *sql.DB, _ string) auditResult {
-		return scanAuditWorkspace(ctx, f.root, &checkpointStore{db: db, dbPath: f.store.dbPath, workspaceHash: f.store.workspaceHash}, func(root, path string, _ func()) (fileState, error) {
+		return scanAuditWorkspace(ctx, f.root, testGetenv(f.dataDir), &checkpointStore{db: db, dbPath: f.store.dbPath, workspaceHash: f.store.workspaceHash}, func(root, path string, _ func()) (fileState, error) {
 			return readWorkspaceFileStable(root, path, func() { cancel() })
 		})
 	})
@@ -590,6 +603,7 @@ func TestAuditWorkspaceCanceledDuringObservation(t *testing.T) {
 }
 
 func TestAuditWorkspaceEmptyDoesNotRequireKey(t *testing.T) {
+	t.Parallel()
 	f := newAuditWorkspaceFixture(t)
 	if err := os.Remove(f.key); err != nil {
 		t.Fatal(err)
@@ -598,8 +612,10 @@ func TestAuditWorkspaceEmptyDoesNotRequireKey(t *testing.T) {
 }
 
 func TestAuditWorkspaceTypeRace(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"directory to regular", "regular to symlink", "ancestor symlink"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			path := "a.txt"
 			target := filepath.Join(root, path)
@@ -645,6 +661,7 @@ func TestAuditWorkspaceTypeRace(t *testing.T) {
 }
 
 func TestAuditWorkspaceUnconfirmedCreateClearsPreservedMode(t *testing.T) {
+	t.Parallel()
 	f := newAuditWorkspaceFixture(t)
 	b := f.body("a.txt", "absent", auditHashABC)
 	mode := uint32(0600)
@@ -660,8 +677,10 @@ func TestAuditWorkspaceUnconfirmedCreateClearsPreservedMode(t *testing.T) {
 }
 
 func TestAuditWorkspaceRejectsInvalidStoredFlags(t *testing.T) {
+	t.Parallel()
 	for _, column := range []string{"existed", "applied", "restored", "after_mode"} {
 		t.Run(column, func(t *testing.T) {
+			t.Parallel()
 			f := newAuditWorkspaceFixture(t)
 			b := f.body("a.txt", auditHashEmpty, auditHashABC)
 			f.add(b, true)
@@ -678,8 +697,10 @@ func TestAuditWorkspaceRejectsInvalidStoredFlags(t *testing.T) {
 }
 
 func TestAuditWorkspaceInterruptedCheckpointSuppressesUnknownState(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"open", "undoing"} {
 		t.Run(state, func(t *testing.T) {
+			t.Parallel()
 			f := newAuditWorkspaceFixture(t)
 			b := f.body("a.txt", auditHashEmpty, auditHashABC)
 			f.add(b, true)
@@ -692,8 +713,10 @@ func TestAuditWorkspaceInterruptedCheckpointSuppressesUnknownState(t *testing.T)
 }
 
 func TestAuditWorkspaceUnsequencedUndoRemainsUncertain(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"restored content", "undoing content", "restored tracked mode", "undoing tracked mode", "ordered inverse intent"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			f := newAuditWorkspaceFixture(t)
 			first := f.body("a.txt", auditHashEmpty, auditHashABC)
 			modeCase := scenario == "restored tracked mode" || scenario == "undoing tracked mode"
@@ -735,8 +758,10 @@ func TestAuditWorkspaceUnsequencedUndoRemainsUncertain(t *testing.T) {
 }
 
 func TestAuditWorkspaceReferencedOriginalVerifierMismatch(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"different key", "different algorithm", "internal identity disagreement"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			f := newAuditWorkspaceFixture(t)
 			trusted := f.signer
 			var other signing.Signer

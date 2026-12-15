@@ -670,6 +670,7 @@ func TestProjectContextNoticeOncePerReview(t *testing.T) {
 			sess, caller := newTrustSession(t, "review-guidance")
 			saved := newSessionedTestSession(t, caller, sess.root, "workspace:current")
 			sess.session = saved.session
+			sess.runtime = newTestRuntimeWithStore(t, sess.root, sess.baseSystem, sess.orch, nil, sess.session.store)
 			if _, err := sess.session.store.Save(t.Context(), conversation.Conversation{ID: "user:other", Title: "other", Messages: []conversation.Message{{Role: "user", Content: "hi"}}}); err != nil {
 				t.Fatal(err)
 			}
@@ -717,7 +718,7 @@ func TestProjectContextNoticeOncePerReview(t *testing.T) {
 					}
 					closed = true
 				case "reopen runtime":
-					sess.runtime = newTestRuntime(t, sess.root, sess.baseSystem, sess.orch, nil)
+					sess.runtime = newTestRuntimeWithStore(t, sess.root, sess.baseSystem, sess.orch, nil, sess.session.store)
 					closed = false
 				case "break load":
 					t.Setenv("HOME", "")

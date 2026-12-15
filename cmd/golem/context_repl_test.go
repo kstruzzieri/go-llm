@@ -20,6 +20,7 @@ func contextFixture() agent.PressureEvent {
 }
 
 func TestContextCaptureAndLiteralOutput(t *testing.T) {
+	t.Parallel()
 	capture := &pressureCapture{runID: "run-1"}
 	if event, seen := capture.snapshot(); seen || event != (agent.PressureEvent{}) {
 		t.Fatalf("empty snapshot = %+v, %v", event, seen)
@@ -60,6 +61,7 @@ func TestContextCaptureAndLiteralOutput(t *testing.T) {
 }
 
 func TestContextStepMatchesRenderer(t *testing.T) {
+	t.Parallel()
 	var out strings.Builder
 	render := newRenderer(&out, false, 16, func() time.Time { return time.Unix(0, 0) }, false)
 	capture := &pressureCapture{runID: "run-1"}
@@ -82,8 +84,10 @@ func TestContextStepMatchesRenderer(t *testing.T) {
 }
 
 func TestContextRunOnceFailuresAndStateless(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"normal", "model error", "observer error", "exhaustion", "before assembly"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			caller := &captureCaller{answer: "done"}
 			sess := newTestSession(t, caller, t.TempDir())
 			sess.pressure = &pressureCapture{runID: "old", seen: true, latest: contextFixture()}
@@ -143,9 +147,11 @@ type contextErrorWriter struct{}
 func (contextErrorWriter) Write([]byte) (int, error) { return 0, errors.New("display failed") }
 
 func TestContextSessionBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, cmd := range []string{"/clear", "/new", "/resume user:other"} {
 		for _, fail := range []bool{false, true} {
 			t.Run(cmd+map[bool]string{true: " failure", false: " success"}[fail], func(t *testing.T) {
+				t.Parallel()
 				sess := newCanarySession(t, &captureCaller{answer: "ok"})
 				if _, err := sess.session.store.Save(t.Context(), conversation.Conversation{ID: "user:other", Messages: []conversation.Message{{Role: "user", Content: "old"}}}); err != nil {
 					t.Fatal(err)
@@ -178,6 +184,7 @@ func TestContextSessionBoundaries(t *testing.T) {
 }
 
 func TestContextConcurrentRequestCaptures(t *testing.T) {
+	t.Parallel()
 	caller := &contextBarrierCaller{entered: make(chan string, 4)}
 	sess := newSessionedTestSession(t, caller, t.TempDir(), "user:fixture")
 	orch := agent.New(caller, agent.ContextManager{Estimate: func(s string) int {
@@ -261,6 +268,7 @@ func (c *contextBarrierCaller) Chat(ctx context.Context, req provider.ChatReques
 }
 
 func TestContextSnapshotConcurrentUpdates(t *testing.T) {
+	t.Parallel()
 	capture := &pressureCapture{}
 	start := make(chan struct{})
 	done := make(chan struct{})
@@ -290,6 +298,7 @@ func TestContextSnapshotConcurrentUpdates(t *testing.T) {
 }
 
 func TestContextFailureBeforeRuntimePreservesSample(t *testing.T) {
+	t.Parallel()
 	sess := newCanarySession(t, &captureCaller{answer: "ok"})
 	capture := &pressureCapture{runID: "prior", seen: true, latest: contextFixture()}
 	sess.pressure = capture
@@ -304,6 +313,7 @@ func TestContextFailureBeforeRuntimePreservesSample(t *testing.T) {
 }
 
 func TestContextValidation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, command string
 		sess          func(*testing.T) *replSession
@@ -316,6 +326,7 @@ func TestContextValidation(t *testing.T) {
 		}, "context: no pressure sample for the current session\nconfigured input ceiling: 11024 tokens; explicit output reserve: 1024 tokens\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var out strings.Builder
 			forced, exit := dispatchSlash(context.Background(), &out, tc.sess(t), tc.command)
 			if out.String() != tc.want || forced != "" || exit {
@@ -326,6 +337,7 @@ func TestContextValidation(t *testing.T) {
 }
 
 func TestContextReadOnly(t *testing.T) {
+	t.Parallel()
 	summarizerCalls := 0
 	sess, caller := newCompactSession(t, 5, func(context.Context, string, []conversation.Message) (string, error) {
 		summarizerCalls++
@@ -355,8 +367,10 @@ func TestContextReadOnly(t *testing.T) {
 }
 
 func TestContextCompactionKeepsHistoricalSample(t *testing.T) {
+	t.Parallel()
 	for _, automatic := range []bool{false, true} {
 		t.Run(map[bool]string{false: "manual", true: "automatic"}[automatic], func(t *testing.T) {
+			t.Parallel()
 			calls := 0
 			sess, caller := newCompactSession(t, 5, nil)
 			// Deliberately different estimators: assembly includes system/schemas,

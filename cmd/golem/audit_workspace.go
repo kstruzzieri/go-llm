@@ -17,17 +17,24 @@ import (
 )
 
 func auditWorkspace(ctx context.Context, root string) (result auditResult) {
+	return auditWorkspaceWithEnv(ctx, root, os.Getenv)
+}
+
+func auditWorkspaceWithEnv(ctx context.Context, root string, getenv func(string) string) (result auditResult) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	defer func() { result.scope, result.assurance = "workspace", "signed" }()
 	canonical, err := agenttools.CanonicalWorkspaceRoot(root)
 	if err != nil {
 		return auditStoreFailure(root, "incomplete", "workspace-unavailable", "Workspace is unavailable or unsafe.")
 	}
-	path, err := checkpointDBPath(os.Getenv, canonical)
+	path, err := checkpointDBPath(getenv, canonical)
 	if err != nil || validatePathOutsideWorkspace(path, canonical) != nil {
 		return auditStoreFailure(root, "incomplete", "store-unavailable", "Store is unavailable or unsafe.")
 	}
 	return withAuditStore(ctx, path, func(db *sql.DB, _ string) auditResult {
-		return scanAuditWorkspace(ctx, canonical, &checkpointStore{db: db, dbPath: path, workspaceHash: agenttools.ContentHash([]byte(canonical))}, readWorkspaceFileStable)
+		return scanAuditWorkspace(ctx, canonical, getenv, &checkpointStore{db: db, dbPath: path, workspaceHash: agenttools.ContentHash([]byte(canonical))}, readWorkspaceFileStable)
 	})
 }
 
@@ -37,7 +44,10 @@ type auditPathExpectation struct {
 	uncertain bool
 }
 
-func scanAuditWorkspace(ctx context.Context, root string, store *checkpointStore, readStable func(string, string, func()) (fileState, error)) (result auditResult) {
+func scanAuditWorkspace(ctx context.Context, root string, getenv func(string) string, store *checkpointStore, readStable func(string, string, func()) (fileState, error)) (result auditResult) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	result = auditResult{outcome: "valid"}
 	defer func() {
 		if ctx.Err() != nil {
@@ -122,7 +132,7 @@ func scanAuditWorkspace(ctx context.Context, root string, store *checkpointStore
 			break
 		}
 		if verifier == nil {
-			base, err := dataDirBase(os.Getenv)
+			base, err := dataDirBase(getenv)
 			if err != nil {
 				return fail("incomplete", "workspace-key", store.dbPath, "Trusted workspace verifier is unavailable or mismatched.")
 			}
