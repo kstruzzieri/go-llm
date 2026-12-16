@@ -392,8 +392,8 @@ func TestGolemModels_PlainListingSendsNoCheck(t *testing.T) {
 	mcSeed(t, e.root, mcToolAnswers(t, srv.URL, "seeded", fingerprint.CapProbeYes, time.Now().Add(-time.Hour))...)
 
 	stdout, _ := e.mustRun(t, srv)
-	if got := stdout.String(); !strings.Contains(got, "lc/seeded\tcaps=chat|generate|stream|tool_call\ttool_call=yes (probe)") ||
-		!strings.Contains(got, "lc/cold\tcaps=chat|generate|stream\ttool_call=MISSING (unknown)") {
+	if got := stdout.String(); !strings.Contains(got, "\"lc/seeded\"\tcaps=chat|generate|stream|tool_call\ttool_call=yes (probe)") ||
+		!strings.Contains(got, "\"lc/cold\"\tcaps=chat|generate|stream\ttool_call=MISSING (unknown)") {
 		t.Fatalf("listing does not read the log:\n%s", got)
 	}
 	_, _ = e.mustRun(t, srv, "-json")
@@ -558,7 +558,7 @@ func TestGolemModels_OllamaSealedAndShown(t *testing.T) {
 		if n != 0 || !strings.Contains(stderr.String(), "nothing to check") {
 			t.Fatalf("second -probe-all sent %d checks:\n%s", n, stderr)
 		}
-		if !strings.Contains(stdout.String(), "lc/m\tcaps=chat|generate|stream|tool_call\ttool_call=yes (runtime)") {
+		if !strings.Contains(stdout.String(), "\"lc/m\"\tcaps=chat|generate|stream|tool_call\ttool_call=yes (runtime)") {
 			t.Fatalf("listing does not read the answer at the digest:\n%s", stdout)
 		}
 
@@ -631,6 +631,83 @@ func wantBatchRefused(t *testing.T, stderr string, rows int) {
 	}
 }
 
+// refusedPlan runs the full models command through the CLI exit decision.
+func (e mcEnv) refusedPlan(t *testing.T, flag string) string {
+	t.Helper()
+	var out, diag, final bytes.Buffer
+	err := e.run(t.Context(), &out, &diag, flag)
+	if code := finishCLI(err, fatalContext{}, &final); code != 1 || final.Len() != 0 {
+		t.Fatalf("%s: exit %d, final line %q; want 1 with only the provider diagnostic", flag, code, final.String())
+	}
+	if !strings.Contains(out.String(), "\"lc/m00\"\t") {
+		t.Fatalf("missing quoted listing after refusal: %q", out.String())
+	}
+	return diag.String()
+}
+
+func TestModelsCheckProviderOutcomes(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		chain                 []string
+		exit, checks, refused int
+	}{
+		{"bare", []string{"bare"}, 0, 0, 0},
+		{"no plan accepted", []string{"a/m", "b/m", "bare"}, 1, 0, 2},
+		{"accepted after refusal", []string{"a/m", "lc/m"}, 0, 1, 1},
+		{"accepted before refusal", []string{"lc/m", "z/m"}, 0, 1, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newMCServer(t)
+			e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", "m"))
+			cfg, err := config.Load(e.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := modelsCheck{cfg: cfg}
+			var diag bytes.Buffer
+			err = c.run(t.Context(), tt.chain, &diag)
+			if exitCodeFor(err) != tt.exit || srv.totalChecks() != tt.checks || strings.Count(diag.String(), "not checked") != tt.refused {
+				t.Fatalf("exit %d, checks %d, stderr %q", exitCodeFor(err), srv.totalChecks(), diag.String())
+			}
+		})
+	}
+}
+
+func TestGolemModels_RefusalHints(t *testing.T) {
+	for _, tt := range []struct {
+		format, flag, hint string
+		status             int
+	}{
+		{"openai-compat", "-probe-all", "tool support", 404},
+		{"openai-compat", "-reprobe", "API key", 403},
+		{"ollama", "-probe-all", "ollama list", 404},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tt.format, tt.status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/tags":
+					_, _ = io.WriteString(w, `{"models":[{"name":"m:latest"}]}`)
+				case "/v1/models":
+					_, _ = io.WriteString(w, `{"data":[{"id":"m"}]}`)
+				default:
+					http.Error(w, "PRIVATE-DETAIL", tt.status)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			e := newMCEnv(t, mcConfig(srv.URL, tt.format, "m"))
+			var out, diag bytes.Buffer
+			if err := e.run(t.Context(), &out, &diag, tt.flag); err != nil {
+				t.Fatalf("accepted plan: %v, %s", err, diag.String())
+			}
+			got := lines(diag.String(), `check result "m": refused`)
+			if len(got) != 1 || !strings.Contains(got[0], tt.hint) || !strings.Contains(got[0], "not saved") ||
+				strings.Contains(out.String()+diag.String(), "PRIVATE-DETAIL") {
+				t.Fatalf("refusal should include %q and no provider text: %q, %q", tt.hint, diag.String(), out.String())
+			}
+		})
+	}
+}
+
 // TestGolemModels_OllamaBatchOver25 pins that 26 Ollama entries on one
 // provider are refused as one batch, with no /api/show sent for a check.
 func TestGolemModels_OllamaBatchOver25(t *testing.T) {
@@ -641,12 +718,15 @@ func TestGolemModels_OllamaBatchOver25(t *testing.T) {
 	}
 	srv.setCaps(`["completion","tools"]`)
 	e := newMCEnv(t, mcConfig(srv.URL, "ollama", models...))
-	checks, _, stderr := e.showChecks(t, srv, models, "-probe-all")
+	_, _ = e.mustRun(t, srv)
+	lookups := srv.showsOf(models...)
+	stderr := e.refusedPlan(t, "-probe-all")
+	checks := srv.showsOf(models...) - 2*lookups
 	rows := 0
 	for _, m := range models {
 		rows += len(mcRows(t, e.root, srv.URL, "ollama", m))
 	}
-	wantBatchRefused(t, stderr.String(), rows)
+	wantBatchRefused(t, stderr, rows)
 	if checks != 0 {
 		t.Fatalf("checks = %d; want 0", checks)
 	}
@@ -660,12 +740,12 @@ func TestGolemReprobe_Over25UniqueModelsDoesNotAutoSplit(t *testing.T) {
 	models := over25()
 	srv.ids = models
 	e := newMCEnv(t, mcConfig(srv.URL, "openai-compat", models...))
-	_, stderr := e.mustRun(t, srv, "-reprobe")
+	stderr := e.refusedPlan(t, "-reprobe")
 	rows := 0
 	for _, m := range models {
 		rows += len(mcRows(t, e.root, srv.URL, "openai-compat", m))
 	}
-	wantBatchRefused(t, stderr.String(), rows)
+	wantBatchRefused(t, stderr, rows)
 	if checks := srv.totalChecks(); checks != 0 {
 		t.Fatalf("checks = %d; want 0", checks)
 	}
@@ -718,7 +798,7 @@ func TestGolemModels_PlanAndResultsOnStderr(t *testing.T) {
 	if norm(stdout.String()) != norm(plain.String()) {
 		t.Fatalf("stdout differs from the plain listing\n got:\n%s\nwant:\n%s", stdout, plain)
 	}
-	if first := strings.SplitN(stdout.String(), "\n", 2)[0]; !strings.HasPrefix(first, "lc/b\t") {
+	if first := strings.SplitN(stdout.String(), "\n", 2)[0]; !strings.HasPrefix(first, "\"lc/b\"\t") {
 		t.Fatalf("first line %q; want the chain's first entry", first)
 	}
 }
@@ -743,7 +823,7 @@ func TestGolemModels_StoreDisabledCannotProbe(t *testing.T) {
 		if !strings.Contains(stderr.String(), warning+"   Golem relies on declared capabilities.\n   Fix: check that "+filepath.Dir(path)+" is writable, then run golem models again\n") || !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "check plan") {
 			t.Fatalf("%s stderr:\n%s", flag, stderr)
 		}
-		if !strings.Contains(stdout.String(), "lc/mystery\t") {
+		if !strings.Contains(stdout.String(), "\"lc/mystery\"\t") {
 			t.Fatalf("%s stdout:\n%s", flag, stdout)
 		}
 	}
@@ -1017,7 +1097,7 @@ func TestGolemModels_IncompletePlanSendsNoCheck(t *testing.T) {
 			ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
 				GetConn: func(string) { attempted.Store(true) },
 			})
-			err := c.checkProvider(ctx, "p", []string{"m"}, &limitedPlanWriter{left: tc.left, err: tc.err})
+			_, err := c.checkProvider(ctx, "p", []string{"m"}, &limitedPlanWriter{left: tc.left, err: tc.err})
 			if !errors.Is(err, tc.want) || attempted.Load() {
 				t.Fatalf("checkProvider returned %v, connection attempted %t; want %v before any connection", err, attempted.Load(), tc.want)
 			}
@@ -1109,7 +1189,7 @@ func TestGolemModels_StoreWriteFailureIsNotAFailedCheck(t *testing.T) {
 	t.Cleanup(func() { _ = h.Close() })
 	c := &modelsCheck{cfg: cfg, store: failingAppendStore{h.Log()}}
 	var errOut strings.Builder
-	if err := c.checkProvider(t.Context(), "lc", []string{"good", "bad"}, &errOut); err != nil {
+	if _, err := c.checkProvider(t.Context(), "lc", []string{"good", "bad"}, &errOut); err != nil {
 		t.Fatal(err)
 	}
 	if got := lines(errOut.String(), `check result "good"`); len(got) != 1 || !strings.HasSuffix(got[0], "; 1 request sent; not saved (store write failed)") {

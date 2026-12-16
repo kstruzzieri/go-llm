@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 
@@ -173,13 +172,13 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	}
 	// D6 parity: -allow-write fails closed on ANY checkpoint lifecycle
 	// failure; here that means nothing mounts and the session is unchanged.
-	store, err := openCheckpointStoreFn(ctx, os.Getenv, sess.root)
+	store, err := openCheckpointStoreFn(ctx, sess.env(), sess.root)
 	if err != nil {
 		fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
 		return
 	}
 	receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
-	writeTools, journal, err := buildWriteTools(sess.root, store, os.Getenv, receipt)
+	writeTools, journal, err := buildWriteTools(sess.root, store, sess.env(), receipt)
 	if err != nil {
 		fail(turnLine{"", "the write tools could not be built"}, err, store)
 		return

@@ -48,6 +48,7 @@ func testCanaryBinding(t *testing.T) *canaryBinding {
 }
 
 func TestCanaryEntropy(t *testing.T) {
+	t.Parallel()
 	offReader := bytes.NewReader([]byte{1})
 	if b, err := newCanaryBinding(false, offReader); b != nil || err != nil || offReader.Len() != 1 {
 		t.Fatalf("disabled binding = %v, %v, entropy left %d", b, err, offReader.Len())
@@ -77,6 +78,7 @@ type errorCanaryReader struct{}
 func (errorCanaryReader) Read([]byte) (int, error) { return 0, errors.New("entropy failed") }
 
 func TestCanaryRunSnapshot(t *testing.T) {
+	t.Parallel()
 	b := testCanaryBinding(t)
 	a, _, err := b.ForRun(t.Context(), agent.RunScope{})
 	if err != nil {
@@ -120,6 +122,7 @@ func TestCanaryRunSnapshot(t *testing.T) {
 }
 
 func TestCanaryComposition(t *testing.T) {
+	t.Parallel()
 	in := systemInputs{canary: canaryFragmentA, projectContext: "project", gitContext: "git"}
 	got := composeSystem(in)
 	if !strings.HasSuffix(got, "\n\nproject\n\ngit\n\n"+canaryFragmentA) || strings.Count(got, canaryNonceA) != 1 {
@@ -300,10 +303,12 @@ func TestCanaryActivation(t *testing.T) {
 }
 
 func TestCanaryActivationFailure(t *testing.T) {
+	t.Parallel()
 	for _, command := range []string{"/new", "/resume user:other"} {
 		for _, failure := range []string{"entropy", "replace", "resume"} {
 			for _, burned := range []bool{false, true} {
 				t.Run(command+failure+fmt.Sprint(burned), func(t *testing.T) {
+					t.Parallel()
 					sess := newCanarySession(t, &captureCaller{answer: "ok"})
 					if err := sess.session.record(t.Context(), "retained question", "retained answer"); err != nil {
 						t.Fatal(err)
@@ -354,6 +359,7 @@ func TestCanaryActivationFailure(t *testing.T) {
 }
 
 func TestCanaryRenewal(t *testing.T) {
+	t.Parallel()
 	caller := &captureCaller{answer: "ok"}
 	sess := newCanarySession(t, caller)
 	if err := sess.session.record(t.Context(), "earlier", "answer"); err != nil {
@@ -394,6 +400,7 @@ func TestCanaryRenewal(t *testing.T) {
 }
 
 func TestCanaryFactoryDispatchInheritance(t *testing.T) {
+	t.Parallel()
 	b := testCanaryBinding(t)
 	caller := &captureCaller{answer: canaryNonceB}
 	factory := newOrchestratorFactory(caller, flags{interceptors: true}, nil, b)
@@ -433,8 +440,10 @@ func TestCanaryFactoryDispatchInheritance(t *testing.T) {
 }
 
 func TestCanaryPreservedAcrossRecomposition(t *testing.T) {
+	t.Parallel()
 	for _, burned := range []bool{false, true} {
 		t.Run(fmt.Sprint(burned), func(t *testing.T) {
+			t.Parallel()
 			caller := &captureCaller{answer: "ok"}
 			sess := newCanarySession(t, caller)
 			if burned {
@@ -511,8 +520,10 @@ func TestCanaryPreservedAcrossRecomposition(t *testing.T) {
 }
 
 func TestCanaryCompactionPreservesBinding(t *testing.T) {
+	t.Parallel()
 	for _, burned := range []bool{false, true} {
 		t.Run(fmt.Sprint(burned), func(t *testing.T) {
+			t.Parallel()
 			summarize := func(context.Context, string, []conversation.Message) (string, error) { return "SUM", nil }
 			sess, caller := newCompactSession(t, 5, summarize)
 			sess.canary = testCanaryBinding(t)
@@ -554,6 +565,7 @@ func TestCanaryCompactionPreservesBinding(t *testing.T) {
 }
 
 func TestCanaryRenewalReplaceFailure(t *testing.T) {
+	t.Parallel()
 	caller := &captureCaller{answer: "ok"}
 	sess := newCanarySession(t, caller)
 	sess.canary.burn()
@@ -563,7 +575,7 @@ func TestCanaryRenewalReplaceFailure(t *testing.T) {
 		t.Fatalf("Replace renewal failure = %v", err)
 	}
 	// An available runtime permits retry; failed publication never revived A.
-	sess.runtime = newTestRuntime(t, sess.root, sess.baseSystem, sess.orch, nil)
+	installCompactRuntime(t, sess, golemruntime.Options{Profile: golemruntime.ProfileTrusted})
 	sess.canary.entropy = canaryEntropy(32, 32)
 	_, err = runOnce(t.Context(), io.Discard, nil, sess, "goal", nil)
 	if err != nil || !strings.Contains(caller.system, canaryFragmentB) || sess.canary.needsRenewal() {
@@ -582,6 +594,7 @@ func TestCanaryStartupEntropyFailure(t *testing.T) {
 }
 
 func TestCanaryDisabledSessionCommandsPreserveBinding(t *testing.T) {
+	t.Parallel()
 	b := testCanaryBinding(t)
 	sess := &replSession{canary: b}
 	for _, burned := range []bool{false, true} {
@@ -605,8 +618,10 @@ func (canaryDeleteFailureStore) Delete(context.Context, string) error {
 }
 
 func TestCanaryClearFailurePreservesBinding(t *testing.T) {
+	t.Parallel()
 	for _, burned := range []bool{false, true} {
 		t.Run(fmt.Sprint(burned), func(t *testing.T) {
+			t.Parallel()
 			sess := newCanarySession(t, &captureCaller{answer: "ok"})
 			if burned {
 				sess.canary.burn()
@@ -632,9 +647,11 @@ func (r *canaryReadCounter) Read(p []byte) (int, error) { r.reads++; return r.Re
 const canaryIncompatibleEntropy = "\xaa\xaa\xaa\xaa\xaa\xaa\xaa\xaa\xaa\xaa\xaa\xaa\x45\x32\x01\x98\x76\x54\x32\x15\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb"
 
 func TestCanarySecretsCompatibleActivation(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"startup", "renewal"} {
 		for _, rejected := range []int{1, 15} {
 			t.Run(fmt.Sprintf("%s/rejected%d", mode, rejected), func(t *testing.T) {
+				t.Parallel()
 				caller := &captureCaller{answer: "ordinary answer"}
 				sess := newCanarySession(t, caller)
 				entropy := io.MultiReader(strings.NewReader(strings.Repeat(canaryIncompatibleEntropy, rejected)), canaryEntropy(32, 64))
@@ -670,6 +687,7 @@ func TestCanarySecretsCompatibleActivation(t *testing.T) {
 }
 
 func TestCanarySecretsCandidateFailure(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, entropy, diagnostic string
 		remaining                 int
@@ -678,6 +696,7 @@ func TestCanarySecretsCandidateFailure(t *testing.T) {
 		{"entropy_after_rejection", canaryIncompatibleEntropy + strings.Repeat("\x20", 31), "canary unavailable: entropy failed", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			entropy := strings.NewReader(tc.entropy)
 			binding, err := newCanaryBinding(true, entropy)
 			if binding != nil || err == nil || err.Error() != tc.diagnostic || entropy.Len() != tc.remaining {

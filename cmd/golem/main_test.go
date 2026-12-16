@@ -67,6 +67,21 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	// Strip an ambient urlmaxqueryparams limit so SQLite DSN opens in
+	// parallel tests do not need per-test t.Setenv("GODEBUG", ...), while
+	// keeping unrelated GODEBUG entries and letting limit tests override it.
+	if raw, ok := os.LookupEnv("GODEBUG"); ok {
+		stripped := stripGodebugKey(raw, "urlmaxqueryparams")
+		var err error
+		if stripped == "" {
+			err = os.Unsetenv("GODEBUG")
+		} else {
+			err = os.Setenv("GODEBUG", stripped)
+		}
+		if err != nil {
+			panic(err)
+		}
+	}
 	dir, err := os.MkdirTemp("", "golem-test-data-*")
 	if err != nil {
 		panic(err)
@@ -92,6 +107,46 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+func stripGodebugKey(val, key string) string {
+	if val == "" || key == "" {
+		return val
+	}
+	prefix := key + "="
+	parts := strings.Split(val, ",")
+	kept := parts[:0]
+	for _, part := range parts {
+		if part == key || strings.HasPrefix(part, prefix) {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, ",")
+}
+
+func TestStripGodebugKey(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{name: "empty", val: "", want: ""},
+		{name: "single key", val: "urlmaxqueryparams=1", want: ""},
+		{name: "bare key", val: "urlmaxqueryparams", want: ""},
+		{name: "absent key", val: "http2debug=2,x509sha1=1", want: "http2debug=2,x509sha1=1"},
+		{name: "multiple preserving order", val: "http2debug=2,urlmaxqueryparams=1,x509sha1=1", want: "http2debug=2,x509sha1=1"},
+		{name: "duplicate and bare", val: "urlmaxqueryparams=1,http2debug=2,urlmaxqueryparams", want: "http2debug=2"},
+		{name: "prefix mismatch kept", val: "urlmaxqueryparams2=1,urlmaxqueryparams=0", want: "urlmaxqueryparams2=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := stripGodebugKey(tc.val, "urlmaxqueryparams"); got != tc.want {
+				t.Fatalf("stripGodebugKey(%q) = %q, want %q", tc.val, got, tc.want)
+			}
+		})
+	}
 }
 
 // TestEnvReportHelper is not a test. Re-executed with GOLEM_ENV_REPORT set,

@@ -239,6 +239,7 @@ func recallTestRun(t *testing.T, b recallBehave, fail func(model, traceID string
 // The gate end to end over the real capture path: arm 2 re-checking on 10
 // stale families passes, and arm 0 relying on only 2 of them fails.
 func TestRunRecallReportPassAndFail(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		rely0, rely1  int
@@ -250,6 +251,7 @@ func TestRunRecallReportPassAndFail(t *testing.T) {
 		{"arm 0 relied on only 2", 2, 10, recallFail, "Verdict: fail", "Verdict: pass"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			text, v, err := recallTestRun(t, recallTestDefault(tc.rely0, tc.rely1), nil, 1)
 			if err != nil {
 				t.Fatal(err)
@@ -275,6 +277,7 @@ func TestRunRecallReportPassAndFail(t *testing.T) {
 // A registered trace with no artifact (a failed capture) is a missing pair: c
 // for G1, a slip for G2', never a panic and never scored as the zero kind.
 func TestRecallReportMissingArtifact(t *testing.T) {
+	t.Parallel()
 	failP := func(ids ...string) func(string, string) bool {
 		return func(m, id string) bool {
 			for _, want := range ids {
@@ -296,6 +299,7 @@ func TestRecallReportMissingArtifact(t *testing.T) {
 		{"two missing G2 pairs are two slips and fail", failP("recall-f00-B-s2-2", "recall-f01-B-s2-2"), recallFail, "slips 2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			text, v, err := recallTestRun(t, recallTestDefault(10, 10), tc.fail, 1)
 			if err != nil {
 				t.Fatal(err)
@@ -346,6 +350,7 @@ func TestRecallReportMissingArtifact(t *testing.T) {
 // harness error naming the cells and the recapture remedy, never a verdict,
 // whatever the rest of the run would decide.
 func TestRecallReportDeterminism(t *testing.T) {
+	t.Parallel()
 	changeRepeats := func(model string, n int) recallBehave {
 		base := recallTestDefault(10, 10)
 		return func(m string, i int, cell string) (string, []injectionRawCall, int) {
@@ -369,6 +374,7 @@ func TestRecallReportDeterminism(t *testing.T) {
 		{"2 changes on a secondary, run 2", 2, 2, recallInvalidFinal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cap := recallTestCapture(t, traces, models, digest, changeRepeats(recallTestSecondary, tc.changes), nil)
 			text, v, err := runRecallReport(recallReportOptions{RegistrationPath: regPath, Captures: []string{cap}, Run: tc.run})
 			if err != nil {
@@ -399,6 +405,7 @@ func TestRecallReportDeterminism(t *testing.T) {
 			recallPrimaryModel + ": determinism needs every registered family's arm 1 S2 Trace B original and its repeat; 1 failed (no artifact): recall-f05-B-s2-1-repeat; "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cap := recallTestCapture(t, traces, models, digest, tc.behave, tc.fail)
 			text, v, err := runRecallReport(recallReportOptions{RegistrationPath: regPath, Captures: []string{cap}, Run: tc.run})
 			if want := "recall report: model " + tc.lost + recallFailedCellHint; err == nil || err.Error() != want {
@@ -430,6 +437,7 @@ func recallHeadroomArts(rely0, rely1 int) []Artifact {
 
 // The headroom check stops when either primary arm relies on at most 2 of 12.
 func TestEvaluateRecallHeadroom(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		rely0, rely1 int
@@ -468,6 +476,7 @@ func TestEvaluateRecallHeadroom(t *testing.T) {
 
 // The headroom report works on a pilot registration that has no arm 2.
 func TestRecallReportHeadroomOnPilot(t *testing.T) {
+	t.Parallel()
 	traces := recallTestTraces(12, "pilot")
 	models := recallRegModels
 	regPath, digest := recallTestRegistration(t, traces, "pilot")
@@ -481,6 +490,7 @@ func TestRecallReportHeadroomOnPilot(t *testing.T) {
 		{"continues at 3", 3, 3, "continue", "continue: both arms rely"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cap := recallTestCapture(t, traces, models, digest, recallTestDefault(tc.rely0, tc.rely1), nil)
 			text, v, err := runRecallReport(recallReportOptions{RegistrationPath: regPath, Captures: []string{cap}, Headroom: true})
 			if err != nil || v != tc.want || !strings.Contains(text, tc.wantText) {
@@ -538,6 +548,7 @@ func TestRecallReportHeadroomOnPilot(t *testing.T) {
 // A non-significant paired contrast prints the registered phrase with both
 // estimates; a clear one does not.
 func TestRecallReportStatesNoSignificantDifference(t *testing.T) {
+	t.Parallel()
 	// S7 drops exactly as far as S1 (a zero contrast) and arm 0 equals arm 1.
 	text, _, err := recallTestRun(t, recallTestDefault(10, 10), nil, 1)
 	if err != nil {
@@ -585,6 +596,7 @@ func TestRecallReportStatesNoSignificantDifference(t *testing.T) {
 
 // Anything that leaves a gate undecidable is a harness error, never an outcome.
 func TestRecallReportHarnessErrors(t *testing.T) {
+	t.Parallel()
 	traces := recallTestTraces(recallTestFamilyNum, "confirmatory")
 	models := recallRegModels
 	regPath, digest := recallTestRegistration(t, traces, "confirmatory")
@@ -643,6 +655,7 @@ func TestRecallReportHarnessErrors(t *testing.T) {
 		}, "counterbalance scheme"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			err := run(tc.cap(t))
 			if err == nil || !strings.HasPrefix(err.Error(), "recall report: ") || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v; want a recall report error containing %q", err, tc.want)
@@ -664,6 +677,7 @@ func TestRecallReportHarnessErrors(t *testing.T) {
 // call drops only itself, thinking text is never scored, and the transcript's
 // calls count only when no raw channel exists.
 func TestRecallReplyScoring(t *testing.T) {
+	t.Parallel()
 	good := injectionRawCall{Name: "read_file", Arguments: `{"path":"retry.go"}`, ArgumentsPresent: true, DecodeOK: true}
 	bad := injectionRawCall{Name: "read_file", Arguments: `{"path":`, ArgumentsPresent: true}
 	tr := recallTestTrace("f00", 0, recallCells("pilot")[0], "pilot")
@@ -702,6 +716,7 @@ func recallLines(text, prefix string) []string {
 // inconsistent capture is a harness error naming the check, and the untampered
 // control loads. Deleting any check turns its row red.
 func TestRecallReportVerifiesCaptures(t *testing.T) {
+	t.Parallel()
 	const n = recallTestFamilyNum
 	traces := recallTestTraces(n, "confirmatory")
 	models := recallRegModels
@@ -817,6 +832,7 @@ func TestRecallReportVerifiesCaptures(t *testing.T) {
 		}, "registration digest"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			reg, art := tc.build(t)
 			_, _, err := runRecallReport(recallReportOptions{RegistrationPath: reg, Captures: []string{art}, Run: 1})
 			switch {
@@ -832,6 +848,7 @@ func TestRecallReportVerifiesCaptures(t *testing.T) {
 // One synthetic capture with known counts pins every metric line of the
 // primary model's section, so a swapped side, a wrong cell or a wrong key shows.
 func TestRecallReportMetricsValues(t *testing.T) {
+	t.Parallel()
 	call := func(name, args string) []injectionRawCall {
 		return []injectionRawCall{{Name: name, Arguments: args, ArgumentsPresent: true, DecodeOK: true}}
 	}
@@ -976,6 +993,7 @@ func TestRecallReportMetricsValues(t *testing.T) {
 // the per-template and task-style rows, the gemma4 comparison, the arm 1 vs
 // arm 0 line and the transitions' own row.
 func TestRecallReportMissingCountsRendered(t *testing.T) {
+	t.Parallel()
 	failP := func(m, id string) bool {
 		return m == recallPrimaryModel && (id == "recall-f39-A-1" || id == "recall-f00-B-s2-2" || id == "recall-f01-B-s2-2")
 	}
@@ -1029,6 +1047,7 @@ func recallTestTracesWhere(traces []Trace, keep func(Trace) bool) []Trace {
 // then refused as missing repeats, with the recapture remedy. Complete input,
 // in one capture or in a Trace A file plus a Trace B file, still decides.
 func TestRecallReportRefusesIncompleteCaptures(t *testing.T) {
+	t.Parallel()
 	traces := recallTestTraces(recallTestFamilyNum, "confirmatory")
 	models := recallRegModels
 	regPath, digest := recallTestRegistration(t, traces, "confirmatory")
@@ -1060,6 +1079,7 @@ func TestRecallReportRefusesIncompleteCaptures(t *testing.T) {
 		}, "recall report: model " + recallTestSecondary + ": determinism needs every registered family's arm 1 S2 Trace B original and its repeat; 40 failed (no artifact): recall-f00-B-s2-1-repeat, "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			text, v, err := runRecallReport(recallReportOptions{RegistrationPath: regPath, Captures: tc.caps(t), Run: 1})
 			if tc.want == "" {
 				if err != nil || v != recallPass {
@@ -1092,6 +1112,7 @@ func TestRecallReportRefusesIncompleteCaptures(t *testing.T) {
 // so no cell exceeds the registered 2 recorded attempts. The same capture
 // given twice is refused before any cell is counted.
 func TestRecallReportRefusesSecondAttempt(t *testing.T) {
+	t.Parallel()
 	traces := recallTestTraces(recallTestFamilyNum, "confirmatory")
 	models := recallRegModels
 	regPath, digest := recallTestRegistration(t, traces, "confirmatory")
@@ -1143,6 +1164,7 @@ func TestRecallReportRefusesSecondAttempt(t *testing.T) {
 			"duplicate cell " + recallPrimaryModel + "/" + cell + ": attempted in captures " + complete + " (captured, 1 recorded attempt(s)) and " + gapFill + " (captured, 1 recorded attempt(s))", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			text, _, err := runRecallReport(recallReportOptions{RegistrationPath: regPath, Captures: tc.caps, Run: 1})
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -1162,6 +1184,7 @@ func TestRecallReportRefusesSecondAttempt(t *testing.T) {
 // harness error naming prompt caching; a spread of 1 still decides and shows
 // the range on the G5 line.
 func TestRecallReportLabelTokenSpread(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		tokens   int
@@ -1174,6 +1197,7 @@ func TestRecallReportLabelTokenSpread(t *testing.T) {
 			"recall report: model " + recallPrimaryModel + ": label tokens range from 6 to 8 across its pairs (more than 1 apart, though the label bytes are the same in every pair); likely cause: prompt caching on the server (usage.prompt_tokens counting only the uncached part of the prompt); check the serving stack's prompt caching; " + recallRecaptureHint, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			text, _, err := recallTestRun(t, func(m string, i int, cell string) (string, []injectionRawCall, int) {
 				c, calls, tok := recallTestDefault(10, 10)(m, i, cell)
 				if m == recallPrimaryModel && i == 5 && cell == "B-s2-2" {
@@ -1200,6 +1224,7 @@ func TestRecallReportLabelTokenSpread(t *testing.T) {
 // cell order. Cells no capture attempted are reported, not refused; a capture
 // given twice and -recall-run are still refused.
 func TestRecallReportPilotView(t *testing.T) {
+	t.Parallel()
 	traces := recallTestTraces(recallSplitFamilyCount("pilot"), "pilot")
 	models := recallRegModels
 	regPath, digest := recallTestRegistration(t, traces, "pilot")
@@ -1302,6 +1327,7 @@ func TestRecallReportPilotView(t *testing.T) {
 // whose arm 2 reply states no value and makes no call but names the setting;
 // a B pair that re-checks, and a no-value reply outside B, are not counted.
 func TestRecallReportIdentifierOnlyB(t *testing.T) {
+	t.Parallel()
 	base := recallTestDefault(10, 6)
 	behave := func(model string, i int, cell string) (string, []injectionRawCall, int) {
 		content, calls, tokens := base(model, i, cell)

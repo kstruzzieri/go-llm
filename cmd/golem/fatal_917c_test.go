@@ -2815,7 +2815,7 @@ func TestSubcommandRefusalFacts(t *testing.T) {
 			Providers: map[string]config.ProviderConfig{"p": {BaseURL: "http://127.0.0.1:1", APIFormat: "openai-compat"}},
 			Models:    map[string]config.ModelConfig{"role": {Name: "m", Provider: "p", Type: "dense"}},
 		}}
-		err := c.checkProvider(t.Context(), "p", []string{"m"}, &limitedPlanWriter{err: syscall.EPIPE})
+		_, err := c.checkProvider(t.Context(), "p", []string{"m"}, &limitedPlanWriter{err: syscall.EPIPE})
 		if err == nil || err.Error() != `write check plan for provider "p": broken pipe` || !errors.Is(err, syscall.EPIPE) {
 			t.Fatalf("err = %v", err)
 		}

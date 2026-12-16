@@ -913,7 +913,7 @@ func printsFailureLine(err error) bool {
 		return false
 	}
 	var cancelled *reportedModelsCancellation
-	if errors.As(err, &cancelled) {
+	if errors.As(err, &cancelled) || errors.Is(err, errAllCheckPlansRefused) {
 		return false
 	}
 	return !errors.Is(err, errIndexFailed) && !errors.Is(err, errOneShotFailed) && !errors.Is(err, errAgentflowTaskFailed) && !errors.Is(err, errSourceFailed)

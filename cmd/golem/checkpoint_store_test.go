@@ -44,6 +44,7 @@ func openTestStore(t *testing.T, root string) *checkpointStore {
 }
 
 func TestCheckpointStoreOpenCreatesHardenedPerWorkspaceDB(t *testing.T) {
+	t.Parallel()
 	rootA, rootB := t.TempDir(), t.TempDir()
 	dataDir := t.TempDir()
 	ctx := context.Background()
@@ -94,6 +95,7 @@ func TestCheckpointStoreOpenCreatesHardenedPerWorkspaceDB(t *testing.T) {
 }
 
 func TestCheckpointStoreCaseAliasSharesLease(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	root := filepath.Join(parent, "Workspace")
 	alias := filepath.Join(parent, "workspace")
@@ -126,6 +128,7 @@ func TestCheckpointStoreCaseAliasSharesLease(t *testing.T) {
 }
 
 func TestCheckpointStoreRechmodsLooseLeafDir(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dataDir := t.TempDir()
 	leaf := filepath.Join(dataDir, "golem", "checkpoints")
@@ -150,6 +153,7 @@ func TestCheckpointStoreRechmodsLooseLeafDir(t *testing.T) {
 }
 
 func TestCheckpointStoreFreshSidecarsPrivate(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	s := openTestStore(t, root)
 	// The v1 migration writes through WAL, so the -wal sidecar must exist.
@@ -171,6 +175,7 @@ func TestCheckpointStoreFreshSidecarsPrivate(t *testing.T) {
 }
 
 func TestCheckpointStoreRejectsDBInsideWorkspace(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	inside := filepath.Join(root, "data")
 	if _, err := openCheckpointStore(context.Background(), testGetenv(inside), root); err == nil {
@@ -182,6 +187,7 @@ func TestCheckpointStoreRejectsDBInsideWorkspace(t *testing.T) {
 }
 
 func TestCheckpointStoreMigratesToCurrent(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	s := openTestStore(t, root)
 	ctx := context.Background()
@@ -220,6 +226,7 @@ func TestCheckpointStoreMigratesToCurrent(t *testing.T) {
 }
 
 func TestCheckpointStoreRejectsNewerSchema(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dataDir := t.TempDir()
 	ctx := context.Background()
@@ -286,6 +293,7 @@ func runCheckpointLeaseHelper(t *testing.T, root, dataDir string) int {
 }
 
 func TestCheckpointLeaseContendsAcrossProcesses(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dataDir := t.TempDir()
 	ctx := context.Background()
@@ -361,6 +369,7 @@ func listIDs(t *testing.T, s *checkpointStore) []int64 {
 }
 
 func TestCheckpointStorePrepareLazyCreatesOneOpenCheckpoint(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	cp1, f1 := mustPrepare(t, s, "turn goal", testRec("a.go", "A0", true))
 	cp2, f2 := mustPrepare(t, s, "turn goal", testRec("b.go", "", false))
@@ -386,6 +395,7 @@ func TestCheckpointStorePrepareLazyCreatesOneOpenCheckpoint(t *testing.T) {
 }
 
 func TestCheckpointStorePrepareAfterSealStartsNewCheckpoint(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	first := sealAppliedCheckpoint(t, s, "turn one", 2)
 	cp2, _ := mustPrepare(t, s, "turn two", testRec("b.go", "B0", true))
@@ -403,6 +413,7 @@ func TestCheckpointStorePrepareAfterSealStartsNewCheckpoint(t *testing.T) {
 }
 
 func TestCheckpointStoreCommitAbortOnlyUnapplied(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	_, f1 := mustPrepare(t, s, "g", testRec("a.go", "A0", true))
@@ -428,6 +439,7 @@ func TestCheckpointStoreCommitAbortOnlyUnapplied(t *testing.T) {
 }
 
 func TestCheckpointStoreSealRequiresZeroUnapplied(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	cp, f1 := mustPrepare(t, s, "g", testRec("a.go", "A0", true))
@@ -446,6 +458,7 @@ func TestCheckpointStoreSealRequiresZeroUnapplied(t *testing.T) {
 }
 
 func TestCheckpointStoreSealDeletesEmptyCheckpoint(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	cp, f1 := mustPrepare(t, s, "g", testRec("a.go", "A0", true))
@@ -461,6 +474,7 @@ func TestCheckpointStoreSealDeletesEmptyCheckpoint(t *testing.T) {
 }
 
 func TestCheckpointStoreMarkUndoingOnlyCompleted(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	cp, f1 := mustPrepare(t, s, "g", testRec("a.go", "A0", true))
@@ -482,6 +496,7 @@ func TestCheckpointStoreMarkUndoingOnlyCompleted(t *testing.T) {
 }
 
 func TestCheckpointStoreMarkRestoredRequiresUndoing(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	cp, f1 := mustPrepare(t, s, "g", testRec("a.go", "A0", true))
@@ -506,6 +521,7 @@ func TestCheckpointStoreMarkRestoredRequiresUndoing(t *testing.T) {
 }
 
 func TestCheckpointStoreDeleteRestoredGuards(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	cp, f1 := mustPrepare(t, s, "g", testRec("a.go", "A0", true))
@@ -539,6 +555,7 @@ func TestCheckpointStoreDeleteRestoredGuards(t *testing.T) {
 }
 
 func TestCheckpointRetentionCount50And51(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	var ids []int64
 	for i := 0; i < 50; i++ {
@@ -561,6 +578,7 @@ func TestCheckpointRetentionCount50And51(t *testing.T) {
 }
 
 func TestCheckpointRetentionSizeBoundaryAndRefusal(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	s.maxPriorBytes = 250
 	ctx := context.Background()
@@ -613,6 +631,7 @@ func TestCheckpointRetentionSizeBoundaryAndRefusal(t *testing.T) {
 }
 
 func TestCheckpointRetentionProtectsActiveStates(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	s.maxPriorBytes = 250
 	s.maxCheckpoints = 1
@@ -638,6 +657,7 @@ func TestCheckpointRetentionProtectsActiveStates(t *testing.T) {
 }
 
 func TestCheckpointFilesStayPrivateAfterEveryMutation(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	wal := s.dbPath + "-wal"
@@ -693,6 +713,7 @@ func TestCheckpointFilesStayPrivateAfterEveryMutation(t *testing.T) {
 }
 
 func TestCheckpointStoreSanitizesGoal(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	cases := []struct{ in, want string }{
 		{"a\nb\x1b[31mc", "a b[31mc"},                        // newline flattened, ESC stripped
@@ -721,6 +742,7 @@ func TestCheckpointStoreSanitizesGoal(t *testing.T) {
 }
 
 func TestCheckpointStoreCanonicalizesStoredPath(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	cp, f, err := s.testPrepareIntent(ctx, "g", testNow, testRec("./x/../a.go", "A0", true))
@@ -746,6 +768,7 @@ func TestCheckpointStoreCanonicalizesStoredPath(t *testing.T) {
 }
 
 func TestCheckpointStoreLoadsAppliedRowsNewestFirst(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	cp, f1 := mustPrepare(t, s, "g", testRec("a.go", "A0", true))
@@ -787,6 +810,7 @@ func TestCheckpointStoreLoadsAppliedRowsNewestFirst(t *testing.T) {
 // --- #443 Task 8: schema v2 (nullable after_mode) ---
 
 func TestCheckpointStoreSchemaV2TrackedModeRoundTrip(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	var version int
@@ -875,6 +899,7 @@ func buildV1CheckpointDB(t *testing.T, getenv func(string) string, root string) 
 }
 
 func TestCheckpointStoreV1MigratesTransactionally(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	getenv := testGetenv(t.TempDir())
 	buildV1CheckpointDB(t, getenv, root)
@@ -908,6 +933,7 @@ func TestCheckpointStoreV1MigratesTransactionally(t *testing.T) {
 }
 
 func TestCheckpointStoreNewerSchemaFailsClosed(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	getenv := testGetenv(t.TempDir())
 	path := buildV1CheckpointDB(t, getenv, root)
@@ -935,8 +961,10 @@ func checkpointSQL(t *testing.T, db *sql.DB, query string, args ...any) {
 }
 
 func TestCheckpointStoreV3MigrationPreservesLegacy(t *testing.T) {
+	t.Parallel()
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			t.Parallel()
 			root, getenv := t.TempDir(), testGetenv(t.TempDir())
 			path := buildV1CheckpointDB(t, getenv, root)
 			db, err := memory.OpenHardenedDB(context.Background(), path)
@@ -1004,9 +1032,11 @@ func TestCheckpointStoreV3MigrationPreservesLegacy(t *testing.T) {
 }
 
 func TestCheckpointStoreV3MigrationRefusesInterruptedLegacy(t *testing.T) {
+	t.Parallel()
 	for _, version := range []int{1, 2} {
 		for _, state := range []string{"open", "undoing"} {
 			t.Run(fmt.Sprintf("v%d/%s", version, state), func(t *testing.T) {
+				t.Parallel()
 				root, getenv := t.TempDir(), testGetenv(t.TempDir())
 				path := buildV1CheckpointDB(t, getenv, root)
 				db, err := memory.OpenHardenedDB(context.Background(), path)
@@ -1096,6 +1126,7 @@ func storeInverse(body agenttools.MutationReceiptBody, id string) agenttools.Mut
 }
 
 func TestCheckpointStoreSignedForwardAtomic(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	rec, body, intent := storeForward(t, s, strings.Repeat("A", 26), "old")
@@ -1150,6 +1181,7 @@ func TestCheckpointStoreSignedForwardAtomic(t *testing.T) {
 }
 
 func TestCheckpointStoreSignedPrepareRollsBackAndAbortRetainsNoUnusedIntent(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	rec, body, intent := storeForward(t, s, strings.Repeat("A", 26), "old")
@@ -1184,8 +1216,10 @@ func TestCheckpointStoreSignedPrepareRollsBackAndAbortRetainsNoUnusedIntent(t *t
 }
 
 func TestCheckpointStoreSignedBindingRefusals(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"kind", "id", "workspace", "path", "before", "after", "mode", "undo"} {
 		t.Run(field, func(t *testing.T) {
+			t.Parallel()
 			s := openTestStore(t, t.TempDir())
 			ctx := context.Background()
 			rec, body, intent := storeForward(t, s, strings.Repeat("A", 26), "old")
@@ -1239,6 +1273,7 @@ func TestCheckpointStoreSignedBindingRefusals(t *testing.T) {
 }
 
 func TestCheckpointStoreStoredEnvelopeCanonicalBoundary(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	const id = "AAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -1280,6 +1315,7 @@ func TestCheckpointStoreStoredEnvelopeCanonicalBoundary(t *testing.T) {
 }
 
 func TestCheckpointStoreSignedInverseAtomicAndRecovery(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	rec, body, intent := storeForward(t, s, strings.Repeat("A", 26), "old")
@@ -1349,8 +1385,10 @@ func TestCheckpointStoreSignedInverseAtomicAndRecovery(t *testing.T) {
 }
 
 func TestCheckpointStoreRecoveryPreservesUncertainty(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"drop", "keep", "already_target", "inverse_target", "completed_inverse"} {
 		t.Run(action, func(t *testing.T) {
+			t.Parallel()
 			s := openTestStore(t, t.TempDir())
 			ctx := context.Background()
 			rec, body, intent := storeForward(t, s, strings.Repeat("A", 26), "old")
@@ -1418,6 +1456,7 @@ func TestCheckpointStoreRecoveryPreservesUncertainty(t *testing.T) {
 }
 
 func TestCheckpointStoreReceiptScanSurvivesPruningAndSequenceGaps(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	s.maxCheckpoints, s.maxPriorBytes = 1, 3
 	ctx := context.Background()
@@ -1471,6 +1510,7 @@ func TestCheckpointStoreReceiptScanSurvivesPruningAndSequenceGaps(t *testing.T) 
 }
 
 func TestCheckpointStoreSignedHardeningErrorAfterCommit(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	rec, body, intent := storeForward(t, s, strings.Repeat("A", 26), "old")
@@ -1492,8 +1532,10 @@ func TestCheckpointStoreSignedHardeningErrorAfterCommit(t *testing.T) {
 }
 
 func TestCheckpointStoreSignedInverseBindingRefusals(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"kind", "forward", "undo", "workspace", "path", "before", "after"} {
 		t.Run(field, func(t *testing.T) {
+			t.Parallel()
 			s := openTestStore(t, t.TempDir())
 			ctx := context.Background()
 			rec, body, intent := storeForward(t, s, strings.Repeat("A", 26), "old")
@@ -1539,8 +1581,10 @@ func TestCheckpointStoreSignedInverseBindingRefusals(t *testing.T) {
 }
 
 func TestCheckpointStoreSignedCreatesBindExactModeAndAbsence(t *testing.T) {
+	t.Parallel()
 	for _, tracked := range []bool{false, true} {
 		t.Run(fmt.Sprint(tracked), func(t *testing.T) {
+			t.Parallel()
 			s := openTestStore(t, t.TempDir())
 			ctx := context.Background()
 			rec, body, _ := storeForward(t, s, strings.Repeat("A", 26), "")
@@ -1586,6 +1630,7 @@ func TestCheckpointStoreSignedCreatesBindExactModeAndAbsence(t *testing.T) {
 }
 
 func TestCheckpointStoreReceiptCountPruningAndInvalidPresentEvidence(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	s.maxCheckpoints = 1
 	ctx := context.Background()
@@ -1623,6 +1668,7 @@ func TestCheckpointStoreReceiptCountPruningAndInvalidPresentEvidence(t *testing.
 }
 
 func TestCheckpointStoreSignedRecoveryRefusesMissingEvidence(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	_, f := mustPrepare(t, s, "legacy", testRec("a", "old", true))
@@ -1635,6 +1681,7 @@ func TestCheckpointStoreSignedRecoveryRefusesMissingEvidence(t *testing.T) {
 }
 
 func TestCheckpointStoreRecoveryRejectsPresentEmptyInverseReference(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	rec, _, intent := storeForward(t, s, strings.Repeat("A", 26), "old")
@@ -1659,6 +1706,7 @@ func TestCheckpointStoreRecoveryRejectsPresentEmptyInverseReference(t *testing.T
 }
 
 func TestCheckpointStoreMetadataPreservesReferenceNullness(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	cp, f := mustPrepare(t, s, "legacy", testRec("a", "old", true))
@@ -1682,8 +1730,10 @@ func TestCheckpointStoreMetadataPreservesReferenceNullness(t *testing.T) {
 }
 
 func TestCheckpointStoreRejectsInvalidStoredModesBeforeConversion(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []int64{-1, 0o1000, 1 << 32} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			t.Parallel()
 			s := openTestStore(t, t.TempDir())
 			ctx := context.Background()
 			rec, body, _ := storeForward(t, s, strings.Repeat("A", 26), "")
@@ -1810,6 +1860,7 @@ func (s *checkpointStore) testCommitInverse(ctx context.Context, fileID int64) e
 }
 
 func TestCheckpointStoreMetadataProjectionDoesNotReadPriorBlob(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t, t.TempDir())
 	cp, f := mustPrepare(t, s, "metadata", testRec("a", "abc", true))
 	// A poison view proves the metadata query never evaluates the content column;

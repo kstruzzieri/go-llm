@@ -5,17 +5,26 @@ set -euo pipefail
 #
 # Classifies what a pull_request checkout's test merge commit adds over its
 # base (git diff HEAD^1 HEAD) and prints one tier to stdout:
-#   skip  only release notes and changelog fragments (no test or job reads them)
-#   docs  only documents some tests read: run the suite once, without -race
-#   full  anything else, or anything this script cannot judge safely
+#   skip      only release notes and changelog fragments (no test or job reads them)
+#   docs      only documents some tests read: run the suite once, without -race;
+#             macOS Compile Smoke skips Go setup and tests
+#   portable  only portable packages/fixtures outside the macOS Darwin/Seatbelt/
+#             APFS/PTY/containment surface: full Linux/Windows/bwrap/Agentflow
+#             CI plus macOS compile smoke without the native Seatbelt/APFS steps
+#   full      anything else, or anything this script cannot judge safely
 # A per-path report goes to stderr. A git failure exits non-zero with nothing
 # on stdout; CI then fails the job rather than skipping work.
 #
 # Drift rule: anything that reads or cites docs/releases/ or a changelog
 # fragment (a test, a script, a workflow step, or a data file such as the
-# containment inventory) must move that path out of the skip tier here, and
-# anything that reads a docs-tier path in a lane the docs tier skips must move
-# that path to full. docs/local-ci.md describes the tiers.
+# containment inventory) must move that path out of the skip tier here;
+# anything that reads a docs-tier path in a lane the docs tier skips (including
+# macOS Compile Smoke) must move that path out of docs; and any path that gains
+# Darwin-specific, Seatbelt, APFS, PTY or containment behavior must move out of
+# portable to full. Only a _darwin file name (x_darwin.go, x_darwin_arm64.go,
+# x_darwin_test.go) does so on its own; a build tag or runtime check inside a
+# file is not read.
+# docs/local-ci.md describes the tiers.
 
 export LC_ALL=C
 base="${1-}"
@@ -113,16 +122,18 @@ rank() {
   case "$1" in
     skip) printf '0' ;;
     docs) printf '1' ;;
-    *) printf '2' ;;
+    portable) printf '2' ;;
+    *) printf '3' ;;
   esac
 }
 
 # classify PATH OLDMODE NEWMODE: sets tier and why for one changed path.
 classify() {
-  local path="$1" m comp up dir found
+  local path="$1" m comp up dir found has_exec=0
   for m in "$2" "$3"; do
     case "$m" in
       000000 | 100644) ;;
+      100755) has_exec=1 ;;
       *)
         tier=full why="mode $m"
         return
@@ -166,21 +177,49 @@ classify() {
   esac
 
   case "$path" in
+    .gitattributes | */.gitattributes) tier=full why='gitattributes' ;;
     changelog.d/README.md) tier=full why='read by the release-PR check' ;;
-    docs/llm/*) tier=full why='executable test corpus' ;;
+    docs/security/containment-inventory.json) tier=full why='containment inventory' ;;
+    *_darwin.* | *_darwin_*) tier=full why='Darwin-only file name' ;;
+    docs/llm/*) tier=portable why='benchmark or eval corpus' ;;
     docs/releases/*.md | changelog.d/*.md) tier=skip why='release note or fragment' ;;
     docs/*.md | docs/*.json) tier=docs why='document' ;;
     assets/*.svg | assets/*.png) tier=docs why='asset' ;;
-    */*) tier=full why='not a listed document path' ;;
+    analysis/* | agentflow/* | \
+    cmd/fim-smoke/* | cmd/go-llm-mcp/* | cmd/llm-bench/* | cmd/rag-eval/* | \
+    compat/* | completion/* | \
+    config/* | configio/* | configview/* | consult/* | contextdepth/* | conversation/* | \
+    feedback/* | \
+    internal/agenttrace/* | internal/brokenbody/* | internal/configproj/* | \
+    internal/evidencesel/* | internal/golemmeta/* | internal/modeltext/* | \
+    internal/opsbackend/* | internal/opsfixture/* | internal/opsview/* | \
+    internal/rageval/* | internal/responsebound/* | internal/runview/* | \
+    internal/sqlitetest/* | internal/workbenchfmt/* | internal/workbenchhttp/* | \
+    memory/* | models.json | ollama/* | \
+    prefetch/* | profiles/* | projectcontext/* | provider/* | \
+    rag/* | recipe/* | signing/* | testdata/* | transcript/* | \
+    Dockerfile.ci | docker-compose.ci.yml | .golangci.yml | .goreleaser.yaml | \
+    scripts/changelog-fold | scripts/check-changelog | scripts/test-changelog-fold | \
+    scripts/test-ci-local | scripts/test-ci-scope)
+      tier=portable why='portable path outside Darwin native surface'
+      ;;
+    */*) tier=full why='not a listed reduced-tier path' ;;
     *.md) tier=docs why='top-level document' ;;
-    *) tier=full why='not a listed document path' ;;
+    *) tier=full why='not a listed reduced-tier path' ;;
   esac
   [ "$tier" != full ] || return 0
+
+  # Executable bits are never allowed in skip/docs tiers (documents and assets).
+  if [ "$has_exec" -ne 0 ] && [ "$tier" != portable ]; then
+    tier=full why='mode 100755'
+    return
+  fi
 
   if [ -n "$tree_refusal" ]; then
     tier=full why="$tree_refusal"
     return
   fi
+  [ "$tier" != portable ] || return 0
   dir="$path"
   while :; do
     case "$dir" in
