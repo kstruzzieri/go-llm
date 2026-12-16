@@ -88,6 +88,12 @@ func TestHarnessReadGlobAgrees(t *testing.T) {
 	}
 }
 
+// harnessBoundLimit is how long a bounded reader may take on an adversarial
+// input. The bounded work takes under 0.2s with -race on a laptop but has
+// passed 1s on a loaded CI runner; resolution that reports its cap without
+// stopping there takes over 30s on the same laptop. The limit sits between.
+const harnessBoundLimit = 10 * time.Second
+
 func TestHarnessReadGlobAdversarial(t *testing.T) {
 	done := make(chan bool, 1)
 	go func() {
@@ -99,8 +105,8 @@ func TestHarnessReadGlobAdversarial(t *testing.T) {
 		if got {
 			t.Fatal("unexpected match")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("matchGlobBounded did not finish within 1s")
+	case <-time.After(harnessBoundLimit):
+		t.Fatalf("matchGlobBounded did not finish within %s", harnessBoundLimit)
 	}
 }
 
@@ -532,8 +538,8 @@ func TestHarnessReadCommandBounds(t *testing.T) {
 				if got.err != nil || got.complete != r.complete {
 					t.Fatalf("complete = %v (%v), want %v", got.complete, got.err, r.complete)
 				}
-			case <-time.After(time.Second):
-				t.Fatal("resolution did not finish within 1s")
+			case <-time.After(harnessBoundLimit):
+				t.Fatalf("resolution did not finish within %s", harnessBoundLimit)
 			}
 		})
 	}
