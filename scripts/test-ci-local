@@ -339,6 +339,8 @@ for pin in ci.yml:ci ci.yml:linux-sandbox ci.yml:agentflow-compat \
     exit 1
   fi
 done
+require_step ci.yml 'Benchmark report and capture tests (non-race)' \
+  "          go test ./cmd/llm-bench -run 'RecallReport|RecallHeadroom|RecallEndToEnd|RecallFixtureRegeneration|RecallDecision|DecideRecall' -count=1"
 require_step ci.yml 'Test' '          go version' '          go test -race -timeout 30m ./...'
 require_step ci.yml 'Test (non-race, docs tier)' '        run: go test -count=1 -timeout 30m ./...'
 

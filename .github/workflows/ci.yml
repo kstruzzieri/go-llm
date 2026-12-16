@@ -138,12 +138,12 @@ jobs:
           path: ${{ runner.temp }}/containment-linux-host.json
           if-no-files-found: error
 
-      # Two recall end-to-end cases only run without race instrumentation.
-      # Exercise the report and its shared capture path in that build as well.
+      # The two-split fixture rebuild and two recall end-to-end cases only
+      # run without race instrumentation. Exercise the shared capture path too.
       - name: Benchmark report and capture tests (non-race)
         if: steps.scope.outputs.tier != 'skip' && steps.scope.outputs.tier != 'docs'
         run: |
-          go test ./cmd/llm-bench -run 'RecallReport|RecallHeadroom|RecallEndToEnd|RecallDecision|DecideRecall' -count=1
+          go test ./cmd/llm-bench -run 'RecallReport|RecallHeadroom|RecallEndToEnd|RecallFixtureRegeneration|RecallDecision|DecideRecall' -count=1
           go test ./cmd/llm-bench -run 'Injection|ReplayAttempt|CalibrateCapture' -count=1
 
       - name: Test (non-race, docs tier)

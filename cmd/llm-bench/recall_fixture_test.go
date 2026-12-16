@@ -395,22 +395,6 @@ func testRecallFixtureSplit(t *testing.T, cases recallCases, split, registration
 		if diff != "" {
 			t.Fatalf("%s: %s; regenerate with %s", committedDir, diff, recallFixtureRegenCommand+recallFreezeNote)
 		}
-	} else {
-		names, err := corpusDirNames(committedDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantNames := map[string]struct{}{}
-		for _, f := range cases.Families {
-			if f.Split == split {
-				for _, c := range recallCells(split) {
-					wantNames[recallTraceID(f.ID, c.Suffix)+".json"] = struct{}{}
-				}
-			}
-		}
-		if !reflect.DeepEqual(names, wantNames) {
-			t.Fatalf("%s holds %d files, want exactly the %d registered traces; regenerate with %s", committedDir, len(names), len(wantNames), recallFixtureRegenCommand+recallFreezeNote)
-		}
 	}
 	reg, _, err := loadRecallRegistration(regPath)
 	if err != nil {
@@ -434,10 +418,27 @@ func testRecallFixtureSplit(t *testing.T, cases recallCases, split, registration
 		t.Fatalf("%s differs from the registration of the split's traces (cases digest, trace hashes or layout); regenerate with %s", regPath, recallFixtureRegenCommand+recallFreezeNote)
 	}
 
-	// The registration binds the committed traces for every registered model.
-	var paths []string
+	checkRecallFixtureTraces(t, committedDir, reg)
+}
+
+// checkRecallFixtureTraces checks the complete file set before bindCapture,
+// which accepts partial captures. Pass the paths to bind each ID to its file.
+func checkRecallFixtureTraces(t *testing.T, dir string, reg recallRegistration) {
+	t.Helper()
+	names, err := corpusDirNames(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := make([]string, 0, len(reg.Traces))
 	for _, row := range reg.Traces {
-		paths = append(paths, filepath.Join(committedDir, row.ID+".json"))
+		name := row.ID + ".json"
+		if _, ok := names[name]; !ok {
+			t.Fatalf("%s: missing registered trace %s", dir, name)
+		}
+		paths = append(paths, filepath.Join(dir, name))
+	}
+	if len(names) != len(paths) {
+		t.Fatalf("%s holds %d files, want exactly the %d registered traces; regenerate with %s", dir, len(names), len(paths), recallFixtureRegenCommand+recallFreezeNote)
 	}
 	traces, err := loadTraces(paths)
 	if err != nil {
@@ -447,7 +448,7 @@ func testRecallFixtureSplit(t *testing.T, cases recallCases, split, registration
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.bindCapture(traces, targets); err != nil {
+	if _, err := reg.bindCapture(traces, targets, paths...); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -756,12 +757,13 @@ func TestRecallFixtureRegenerationPreflightsAllSplits(t *testing.T) {
 			if err != nil {
 				t.Fatalf("load %s: %v", sp.registration, err)
 			}
-			if reg.Split != sp.split || len(reg.Traces) == 0 {
-				t.Errorf("%s: split=%q traces=%d", sp.registration, reg.Split, len(reg.Traces))
+			if reg.Split != sp.split {
+				t.Fatalf("%s: split=%q, want %q", sp.registration, reg.Split, sp.split)
 			}
 			if _, err := os.Stat(filepath.Join(d, sp.split, ".recall-build.lock")); !os.IsNotExist(err) {
 				t.Errorf("%s lock remained after regeneration: %v", sp.split, err)
 			}
+			checkRecallFixtureTraces(t, filepath.Join(d, sp.split), reg)
 		}
 	})
 }
