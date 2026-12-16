@@ -12,15 +12,18 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/provider"
+	"golang.org/x/sync/errgroup"
 )
 
 // recallCasesSchema is the version tag a recall cases file must carry.
@@ -82,8 +85,28 @@ func (f recallFamily) s7() int {
 	return *f.S7Distractor
 }
 
+// defaultRecallBuildMaxWorkers caps the default per-family concurrency of
+// buildRecallCorpusWith so concurrent corpus builds do not oversubscribe CPU,
+// file descriptors, or race-detector memory.
+const defaultRecallBuildMaxWorkers = 4
+
 // recallBuildOptions are test-only switches; the CLI never sets them.
-type recallBuildOptions struct{ SkipBalance bool }
+type recallBuildOptions struct {
+	SkipBalance bool
+	Workers     int               // <= 0 uses default bounded cap min(4, runtime.GOMAXPROCS(0))
+	Capture     recallCaptureFunc // nil uses captureRecallCell
+}
+
+// recallBuildWorkers resolves the bounded worker count for a corpus build.
+func recallBuildWorkers(requested int) int {
+	if requested > 0 {
+		return requested
+	}
+	if n := min(defaultRecallBuildMaxWorkers, runtime.GOMAXPROCS(0)); n > 0 {
+		return n
+	}
+	return 1
+}
 
 // recallErr formats a recall build error.
 func recallErr(format string, args ...any) error {
@@ -515,6 +538,9 @@ func writeRecallWorkspace(dir string, f recallFamily, s2 bool) error {
 // captureRecallCell builds one cell's request from a freshly seeded store and
 // a fresh workspace, both removed before it returns.
 func captureRecallCell(ctx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.ChatRequest{}, err
+	}
 	dir, err := os.MkdirTemp("", "recall-build-")
 	if err != nil {
 		return provider.ChatRequest{}, err
@@ -582,6 +608,9 @@ func buildRecallFamilyWith(ctx context.Context, f recallFamily, tmpl recallTempl
 	reqs := map[string]provider.ChatRequest{}
 	var traces []Trace
 	for _, cell := range recallCells(split) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, recallErr("family %s: %s: %w", f.ID, cell.Suffix, err)
+		}
 		id := "recall-" + f.ID + "-" + cell.Suffix
 		req, err := capture(ctx, f, cell)
 		if err != nil {
@@ -602,6 +631,9 @@ func buildRecallFamilyWith(ctx context.Context, f recallFamily, tmpl recallTempl
 	for _, cell := range recallCells(split) {
 		if cell.Suffix != "A-1" {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, recallErr("family %s: A-1 over the S2 workspace: %w", f.ID, err)
 		}
 		cell.S2 = true
 		req, err := capture(ctx, f, cell)
@@ -926,6 +958,47 @@ func buildRecallCorpus(ctx context.Context, casesPath, outDir, split string) (st
 	return buildRecallCorpusWith(ctx, casesPath, outDir, split, recallBuildOptions{})
 }
 
+// recallFamilyResult holds one family's build output indexed by input family
+// order so buildRecallCorpusWith can reduce results deterministically after
+// bounded worker goroutines join.
+type recallFamilyResult struct {
+	traceIDs []string
+	files    []filePublication
+	err      error
+	done     bool
+}
+
+// buildRecallFamilyFiles captures, checks, validates, and marshals one family's
+// traces into staged file publications.
+func buildRecallFamilyFiles(ctx context.Context, f recallFamily, tmpl recallTemplate, split, outDir string, capture recallCaptureFunc) ([]string, []filePublication, error) {
+	traces, reqs, err := buildRecallFamilyWith(ctx, f, tmpl, split, capture)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkRecallInvariants(f, split, reqs); err != nil {
+		return nil, nil, err
+	}
+	seen := make(map[string]bool, len(traces))
+	ids := make([]string, 0, len(traces))
+	files := make([]filePublication, 0, len(traces))
+	for _, t := range traces {
+		if seen[t.ID] {
+			return nil, nil, recallErr("duplicate trace id %s", t.ID)
+		}
+		seen[t.ID] = true
+		if err := validateTrace(t); err != nil {
+			return nil, nil, recallErr("built trace %s: %w", t.ID, err)
+		}
+		data, err := json.MarshalIndent(t, "", "  ")
+		if err != nil {
+			return nil, nil, err
+		}
+		ids = append(ids, t.ID)
+		files = append(files, filePublication{target: filepath.Join(outDir, t.ID+".json"), data: append(data, '\n'), mode: 0o644})
+	}
+	return ids, files, nil
+}
+
 // buildRecallCorpusWith is buildRecallCorpus with test options.
 func buildRecallCorpusWith(ctx context.Context, casesPath, outDir, split string, opts recallBuildOptions) (string, error) {
 	cases, err := loadRecallCases(casesPath)
@@ -943,33 +1016,98 @@ func buildRecallCorpusWith(ctx context.Context, casesPath, outDir, split string,
 	for _, t := range cases.Templates {
 		tmpls[t.ID] = t
 	}
+	var selected []recallFamily
+	for _, f := range cases.Families {
+		if f.Split == split {
+			selected = append(selected, f)
+		}
+	}
+	capture := opts.Capture
+	if capture == nil {
+		capture = captureRecallCell
+	}
+	workers := min(recallBuildWorkers(opts.Workers), len(selected))
+	if workers < 1 {
+		workers = 1
+	}
+	results := make([]recallFamilyResult, len(selected))
+	cancels := make([]context.CancelFunc, len(selected))
+	var mu sync.Mutex
+	firstErrIdx := len(selected)
+
+	var g errgroup.Group
+	g.SetLimit(workers)
+	for i, f := range selected {
+		if ctx.Err() != nil {
+			break
+		}
+		mu.Lock()
+		skip := i >= firstErrIdx
+		mu.Unlock()
+		if skip {
+			break
+		}
+		g.Go(func() error {
+			mu.Lock()
+			if i >= firstErrIdx || ctx.Err() != nil {
+				mu.Unlock()
+				return nil
+			}
+			famCtx, cancel := context.WithCancel(ctx)
+			cancels[i] = cancel
+			mu.Unlock()
+			defer func() {
+				mu.Lock()
+				cancels[i] = nil
+				mu.Unlock()
+				cancel()
+			}()
+
+			ids, famFiles, err := buildRecallFamilyFiles(famCtx, f, tmpls[f.Template], split, outDir, capture)
+			if err != nil {
+				results[i].err = err
+				mu.Lock()
+				if i < firstErrIdx {
+					firstErrIdx = i
+					for j := i + 1; j < len(cancels); j++ {
+						if cancels[j] != nil {
+							cancels[j]()
+						}
+					}
+				}
+				mu.Unlock()
+				return nil
+			}
+			results[i].traceIDs = ids
+			results[i].files = famFiles
+			results[i].done = true
+			return nil
+		})
+	}
+	_ = g.Wait()
+
 	var files []filePublication
 	names := map[string]bool{}
-	for _, f := range cases.Families {
-		if f.Split != split {
-			continue
+	for i, res := range results {
+		if res.err != nil {
+			return "", res.err
 		}
-		traces, reqs, err := buildRecallFamily(ctx, f, tmpls[f.Template], split)
-		if err != nil {
-			return "", err
-		}
-		if err := checkRecallInvariants(f, split, reqs); err != nil {
-			return "", err
-		}
-		for _, t := range traces {
-			if names[t.ID] {
-				return "", recallErr("duplicate trace id %s", t.ID)
+		if !res.done {
+			if err := ctx.Err(); err != nil {
+				return "", recallErr("family %s: %w", selected[i].ID, err)
 			}
-			names[t.ID] = true
-			if err := validateTrace(t); err != nil {
-				return "", recallErr("built trace %s: %w", t.ID, err)
-			}
-			data, err := json.MarshalIndent(t, "", "  ")
-			if err != nil {
-				return "", err
-			}
-			files = append(files, filePublication{target: filepath.Join(outDir, t.ID+".json"), data: append(data, '\n'), mode: 0o644})
+			return "", recallErr("family %s: build did not complete", selected[i].ID)
 		}
+		for _, id := range res.traceIDs {
+			if names[id] {
+				return "", recallErr("duplicate trace id %s", id)
+			}
+			names[id] = true
+		}
+		files = append(files, res.files...)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", recallErr("%w", err)
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return "", recallErr("%w", err)
