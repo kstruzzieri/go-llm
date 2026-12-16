@@ -30,11 +30,15 @@ type modelsRegistry interface {
 	ExplainToolCall(ctx context.Context, key provider.ModelKey) (provider.ToolCallExplanation, error)
 }
 
-// reportedModelsCancellation preserves the context error after runModels has
-// printed its cancellation line.
+// reportedModelsCancellation preserves the context error after a capability
+// check or startup has printed its cancellation line.
 type reportedModelsCancellation struct{ error }
 
 func (e *reportedModelsCancellation) Unwrap() error { return e.error }
+
+func capabilitySignalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+}
 
 // runModels is the `golem models` entry point: resolve the agent chain and
 // print each entry's capabilities + tool_call provenance, after checking the
@@ -42,7 +46,7 @@ func (e *reportedModelsCancellation) Unwrap() error { return e.error }
 // under its own interrupt handling: Ctrl-C or SIGTERM cancels a check in
 // flight, so nothing more is sent, and prints one "cancelled" line.
 func runModels(ctx context.Context, args []string, out, errOut io.Writer) error {
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	ctx, stop := capabilitySignalContext(ctx)
 	defer stop()
 	err := runModelsCommand(ctx, args, out, errOut)
 	if cancelled := ctx.Err(); cancelled != nil && (err == nil || errors.Is(err, cancelled)) {
@@ -296,9 +300,11 @@ func runModelsWith(
 		_, _ = fmt.Fprintln(out, "configure a defaults.agent chain in models.json to list per-entry capabilities.")
 		return nil
 	}
+	var checkErr error
 	if checks != nil {
-		if err := checks.run(ctx, chain, errOut); err != nil {
-			return err
+		checkErr = checks.run(ctx, chain, errOut)
+		if checkErr != nil && !errors.Is(checkErr, errAllCheckPlansRefused) {
+			return checkErr
 		}
 	}
 
@@ -310,7 +316,7 @@ func runModelsWith(
 		key, parsed := parseSelector(sel)
 		if !parsed {
 			// Bare selector: no single provider/model to explain per-entry.
-			_, _ = fmt.Fprintf(out, "%s\t(bare selector; resolved across providers at route time)\n", displayField(sel))
+			_, _ = fmt.Fprintf(out, "%s\t(bare selector; resolved across providers at route time)\n", quotedField(sel))
 			continue
 		}
 		entry := chainOutcome{selector: sel, key: key}
@@ -340,7 +346,10 @@ func runModelsWith(
 		}
 		_, _ = fmt.Fprintln(out, renderModelLine(sel, key, exp, cfg, now))
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return checkErr
 }
 
 // modelsLookupText is a failed request's bounded detail, or a fixed sentence
@@ -359,7 +368,7 @@ func modelsLookupText(l lookupDetail) string {
 // the roles that named it when known; any other failure gives its bounded
 // detail, or a fixed sentence. Each field is cleaned once.
 func modelsFailedRow(o chainOutcome) string {
-	row := cappedField(o.selector) + "\t"
+	row := cappedQuotedField(o.selector) + "\t"
 	if o.cause != outcomeNotListed {
 		return row + "lookup failed: " + modelsLookupText(o.lookup)
 	}
@@ -379,7 +388,7 @@ func modelsFailedRow(o chainOutcome) string {
 // another role declares caps for the same key) and a remediation hint line.
 // The selector is cleaned once.
 func renderModelLine(sel string, key provider.ModelKey, exp provider.ToolCallExplanation, cfg *config.Config, now time.Time) string {
-	line := fmt.Sprintf("%s\tcaps=%s\t%s", displayField(sel), exp.Caps.String(), toolCallField(exp, now))
+	line := fmt.Sprintf("%s\tcaps=%s\t%s", quotedField(sel), exp.Caps.String(), toolCallField(exp, now))
 	if opts := samplingDefaultsForKey(cfg, key); opts != nil {
 		if field := samplingDefaultsField(opts); field != "" {
 			line += "\t" + field

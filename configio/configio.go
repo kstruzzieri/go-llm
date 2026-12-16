@@ -66,10 +66,10 @@ const (
 	CodeAuthFailed ErrorCode = "auth_failed"
 	// CodeModelRefused reports a 403 or 404 for one model while another model
 	// on the same provider answered in the same run: the key works, and this
-	// model is refused to it.
+	// model is refused to it. A tools 404 is always CodeRefused.
 	CodeModelRefused ErrorCode = "model_refused"
 	// CodeRefused reports a 403 or 404 when no model answered in the same run,
-	// so a refused key cannot be told from a refused model.
+	// or a tools 404 that may reflect a gateway's lack of tool support.
 	CodeRefused ErrorCode = "refused"
 	// CodeRateLimited reports a 429.
 	CodeRateLimited ErrorCode = "rate_limited"
