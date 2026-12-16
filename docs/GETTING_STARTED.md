@@ -8,13 +8,18 @@ reference.
 
 ## Prerequisites
 
-1. **Go 1.27+** installed
+1. **Go 1.27.0 or later** installed. Use Go 1.27.5 for development to match CI and releases.
 2. A model backend — one of:
    - **llama.cpp** (recommended) — `llama-server` per model, exposing the OpenAI-compatible API
    - **Ollama** (alternative) — running locally ([install](https://ollama.com/download))
    - **A hosted OpenAI-compatible API** — no local model needed; see
      [Running Golem against a hosted API](#running-golem-against-a-hosted-api)
 3. Models available to your backend (see [Model Configuration](#model-configuration))
+
+The `go` directive in [go.mod](../go.mod) sets the library minimum. The
+`toolchain` directive recommends Go 1.27.5 when working in this checkout.
+It does not raise the minimum for modules that import go-llm. Run `go version`
+in the checkout to check which compiler Go selected.
 
 ## Install
 

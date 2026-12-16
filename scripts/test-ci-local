@@ -153,6 +153,59 @@ for platform in windows "windows GOARCH=arm64" "linux GOARCH=amd64" "linux GOARC
     exit 1
   fi
 done
+# Compare the active pins without maintaining a second list of versions.
+# The digest's provenance still needs a registry check when upgrading.
+toolchain="$(sed -n 's/^toolchain go//p' "$repo_root/go.mod")"
+base="$(sed -n 's/^FROM //p' "$repo_root/Dockerfile.ci")"
+if [[ ! "$toolchain" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ||
+      "${base%@*}" != "golang:$toolchain-alpine" ||
+      ! "$base" =~ @sha256:[0-9a-f]{64}$ ]]; then
+  printf 'Dockerfile.ci must pin golang:<go.mod toolchain>-alpine by SHA-256 digest\n' >&2
+  exit 1
+fi
+lint_version="$(sed -n 's/^ARG GOLANGCI_LINT_VERSION=//p' "$repo_root/Dockerfile.ci")"
+if [[ ! "$lint_version" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+  printf 'Dockerfile.ci must pin a stable GOLANGCI_LINT_VERSION\n' >&2
+  exit 1
+fi
+require_step ci.yml 'Lint' "          version: $lint_version"
+
+# A go-version input overrides go-version-file, even when both are present.
+# Match both unnamed (`- uses:`) and named (`- name:` + `uses:`) setup-go steps.
+check_setup_go() {
+  awk '
+    function finish() { if (setup && (has_go_version || matched != 1)) bad = 1 }
+    /^  [^ #][^:]*:$/ {
+      finish()
+      setup = 0
+      matched = 0
+      has_go_version = 0
+      next
+    }
+    /^      - / {
+      finish()
+      setup = ($0 ~ /^      - uses: actions\/setup-go@/)
+      count += setup
+      matched = 0
+      has_go_version = 0
+      next
+    }
+    /^        uses: actions\/setup-go@/ {
+      setup = 1
+      count++
+      next
+    }
+    /^          go-version:/ { has_go_version = 1 }
+    $0 == "          go-version-file: go.mod" { matched++ }
+    END { finish(); exit (bad || !count) }
+  ' "$1"
+}
+for workflow in ci.yml darwin-smoke.yml release.yml; do
+  if ! check_setup_go "$repo_root/.github/workflows/$workflow"; then
+    printf '%s: every setup-go step must select Go from go.mod without an override\n' "$workflow" >&2
+    exit 1
+  fi
+done
 # Anchored (-x) so a commented-out line cannot satisfy the pin.
 grep -Fxq 'CMD ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_root/Dockerfile.ci"
 grep -Fxq '    command: ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_root/docker-compose.ci.yml"
@@ -356,6 +409,55 @@ for build in golem go-llm-mcp; do
       exit 1
     fi
   done
+done
+
+# Named setup-go steps must be validated identically to unnamed ones, including
+# when an additional named step is appended to release.yml or lists with: first.
+cat "$repo_root/.github/workflows/release.yml" - >"$tmp/setup-go-named-valid.yml" <<'EOF'
+
+      - name: Extra Go setup
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+EOF
+if ! check_setup_go "$tmp/setup-go-named-valid.yml"; then
+  printf 'setup-go guard rejected a valid named setup-go step\n' >&2
+  exit 1
+fi
+for bad_case in named-override named-missing-file named-with-before-uses; do
+  case "$bad_case" in
+    named-override)
+      cat "$repo_root/.github/workflows/release.yml" - >"$tmp/setup-go-$bad_case.yml" <<'EOF'
+
+      - name: Extra Go setup
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: 1.27.5
+          go-version-file: go.mod
+EOF
+      ;;
+    named-missing-file)
+      cat "$repo_root/.github/workflows/release.yml" - >"$tmp/setup-go-$bad_case.yml" <<'EOF'
+
+      - name: Extra Go setup
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+EOF
+      ;;
+    named-with-before-uses)
+      cat "$repo_root/.github/workflows/release.yml" - >"$tmp/setup-go-$bad_case.yml" <<'EOF'
+
+      - name: Extra Go setup
+        with:
+          go-version: 1.27.5
+          go-version-file: go.mod
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+EOF
+      ;;
+  esac
+  if check_setup_go "$tmp/setup-go-$bad_case.yml"; then
+    printf 'setup-go guard accepted invalid %s step\n' "$bad_case" >&2
+    exit 1
+  fi
 done
 
 module="$tmp/module"
