@@ -77,7 +77,8 @@ scripts/ci-local --mode full
 ```
 
 Run only the security-contract phase (about two seconds warm). The GitHub
-`Lint & Test` job runs this same mode, so the gate is enforced server-side even
+`Lint & Checks` job, which the required `Lint & Test` check depends on, runs this
+same mode, so the gate is enforced server-side even
 when the local hook is bypassed:
 
 ```bash
@@ -366,6 +367,14 @@ PR ready for review triggers `ready_for_review` and runs the full applicable
 suite. Pull requests targeting `main` and `workflow_dispatch` runs always set
 `draft=false`.
 
+A draft run reports its two reduced checks as `Lint & Test (draft, race tests
+skipped)` and `macOS Compile Smoke (draft, skipped)`, so the required
+`Lint & Test` and `macOS Compile Smoke` checks stay unreported until a full run
+posts them. Marking a pull request ready adds no commit, and GitHub creates the
+gate job's check only once its upstream jobs finish, so a draft's green
+`Lint & Test` could otherwise satisfy branch protection while the race shards
+were still running.
+
 | Check | Toolchain | Checks |
 | --- | --- | --- |
 | `Lint & Test` | `go-version-file: go.mod` (the `toolchain` directive) | CI/changelog self-tests and guards, lint, formatting, security contracts, non-race benchmark report and capture tests, race tests, cross-platform compile smoke (`cmd/golem` and `cmd/go-llm-mcp` builds for every release target, plus `go vet ./...` for Windows, FreeBSD and darwin amd64/arm64, all cgo-off), and GoReleaser config validation |
@@ -384,7 +393,7 @@ A pull request that changes only documents does not need every check a code
 change does. Each job's first step after checkout, `Classify changed paths`,
 runs `scripts/ci-scope` on what GitHub's test merge commit adds over its base
 (`git diff HEAD^1 HEAD`) and publishes one tier; the job's later steps are
-gated on it. Every required check still runs and reports.
+gated on it. Every required check still runs and, outside a draft run, reports.
 
 | Tier | Paths (every changed path must qualify) | What runs |
 | --- | --- | --- |
@@ -412,7 +421,10 @@ step, or a data file such as the containment inventory) must move that path
 out of the tier in `scripts/ci-scope`; anything that reads a `docs`-tier path
 in a lane the docs tier skips (including `macOS Compile Smoke`) must move that
 path out of `docs`; and any path that gains Darwin-specific, Seatbelt, APFS,
-PTY, or containment behavior must move from `portable` to `full`.
+PTY, or containment behavior must move from `portable` to `full`. Only
+a `_darwin` file name (`x_darwin.go`, `x_darwin_arm64.go`, `x_darwin_test.go`) is
+`full` on its own, in every folder; a build tag or a runtime check inside a file
+is not read.
 `scripts/test-ci-scope` pins the classifier and the shipped classify step;
 `scripts/test-ci-local` pins each job's gates.
 
@@ -427,7 +439,7 @@ platform and capabilities:
 
 | Profile | Runs in | Notes |
 | --- | --- | --- |
-| `linux-host` | `Lint & Test`, `Security contracts` step (through `ci-local`); the Docker pre-push hook; manual `ci-local` on Linux | no skips |
+| `linux-host` | `Lint & Checks`, `Security contracts` step (through `ci-local`); the Docker pre-push hook; manual `ci-local` on Linux | no skips |
 | `bwrap` | `Linux Sandbox (bwrap)`, `Containment inventory (bwrap)` | `GO_LLM_REQUIRE_BWRAP=1` |
 | `agentflow-integration` | `Agentflow compatibility`, inside both the installed and source steps | `-tags agentflow_integration`; a separate step would lack the venv or `AGENTFLOW_SRC`, and its required tests would skip |
 | `windows` | `Windows SQLite URIs`, `Containment inventory (windows)` | no mandatory rows yet: every listed leaf is skip-allowed (`caps: bash`, Git Bash on the runner's PATH; the exec and unix scenarios skip for `capability:exec` or `capability:unix`) |

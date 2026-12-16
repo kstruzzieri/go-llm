@@ -151,6 +151,12 @@ start full-cmd-golem; branch; put 100644 cmd/golem/main.go 'package main'; merge
 start full-mcp; branch; put 100644 mcp/server.go 'package mcp'; merge; expect develop full
 start full-mcpclient; branch; put 100644 mcpclient/client.go 'package mcpclient'; merge; expect develop full
 start full-fingerprint; branch; put 100644 fingerprint/resource_darwin.go 'package fingerprint'; merge; expect develop full
+start full-darwin-file; branch; put 100644 provider/quota_darwin.go 'package provider'; merge; expect develop full
+start full-darwin-arch; branch; put 100644 provider/quota_darwin_arm64.go 'package provider'; merge; expect develop full
+start full-darwin-test; branch; put 100644 rag/store_darwin_test.go 'package rag'; merge; expect develop full
+start full-containmentinv; branch; put 100644 internal/containmentinv/checker.go 'package containmentinv'; merge; expect develop full
+start full-secretscan; branch; put 100644 internal/secretscan/scan.go 'package secretscan'; merge; expect develop full
+start full-providerbootstrap; branch; put 100644 internal/providerbootstrap/b.go 'package providerbootstrap'; merge; expect develop full
 start full-pathguard; branch; put 100644 internal/pathguard/guard.go 'package pathguard'; merge; expect develop full
 start full-gomod; branch; edit go.mod; merge; expect develop full
 start full-ci-local; branch; put 100755 scripts/ci-local '#!/bin/sh'; merge; expect develop full

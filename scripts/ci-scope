@@ -21,7 +21,10 @@ set -euo pipefail
 # anything that reads a docs-tier path in a lane the docs tier skips (including
 # macOS Compile Smoke) must move that path out of docs; and any path that gains
 # Darwin-specific, Seatbelt, APFS, PTY or containment behavior must move out of
-# portable to full. docs/local-ci.md describes the tiers.
+# portable to full. Only a _darwin file name (x_darwin.go, x_darwin_arm64.go,
+# x_darwin_test.go) does so on its own; a build tag or runtime check inside a
+# file is not read.
+# docs/local-ci.md describes the tiers.
 
 export LC_ALL=C
 base="${1-}"
@@ -177,6 +180,7 @@ classify() {
     .gitattributes | */.gitattributes) tier=full why='gitattributes' ;;
     changelog.d/README.md) tier=full why='read by the release-PR check' ;;
     docs/security/containment-inventory.json) tier=full why='containment inventory' ;;
+    *_darwin.* | *_darwin_*) tier=full why='Darwin-only file name' ;;
     docs/llm/*) tier=portable why='benchmark or eval corpus' ;;
     docs/releases/*.md | changelog.d/*.md) tier=skip why='release note or fragment' ;;
     docs/*.md | docs/*.json) tier=docs why='document' ;;

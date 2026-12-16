@@ -26,7 +26,7 @@ require_step() {
     fi
   done
 }
-# Private planning docs never land in the repo: the Lint & Test job fails on
+# Private planning docs never land in the repo: the preflight job fails on
 # any tracked path under docs/superpowers/ or .superpowers/ and, on a pull
 # request, on any PR commit that adds or changes one. The step must run
 # unconditionally in that job, and its failure must fail the job.
@@ -57,14 +57,29 @@ for wf in ci.yml darwin-smoke.yml; do
   fi
 done
 # The required Lint & Test aggregator job must depend on preflight and every
-# race shard, always run, and fail unless every upstream job succeeded.
+# race shard, always run, and fail unless every upstream job succeeded. A draft
+# run skips required coverage, so neither job may report its required name then:
+# a green one would still stand on the same commit once the PR is marked ready.
+draft_run="github.event_name == 'pull_request' && github.event.pull_request.draft && github.base_ref != 'main'"
+for pin in "ci.yml:ci:Lint & Test (draft, race tests skipped):Lint & Test" \
+  'darwin-smoke.yml:darwin-smoke:macOS Compile Smoke (draft, skipped):macOS Compile Smoke'; do
+  IFS=: read -r wf job draft_name required_name <<<"$pin"
+  want="    name: \${{ $draft_run && '$draft_name' || '$required_name' }}"
+  if ! WANT="$want" awk -v job="$job:" '
+    /^  [^ #][^:]*:$/ { on = ($1 == job) }
+    on && $0 == ENVIRON["WANT"] { found = 1 }
+    END { exit !found }
+  ' "$repo_root/.github/workflows/$wf"; then
+    printf '%s: job %s must report "%s" only when the run is not a draft run\n' "$wf" "$job" "$required_name" >&2
+    exit 1
+  fi
+done
 if ! awk '
   /^  [^ #][^:]*:$/ { job = $1 }
-  job == "ci:" && $0 == "    name: Lint & Test" { named = 1 }
   job == "ci:" && $0 == "    needs: [preflight, race-golem, race-bench, race-other]" { needs = 1 }
   job == "ci:" && $0 == "    if: always()" { always = 1 }
   job == "ci:" && /^    continue-on-error:/ { bad = 1 }
-  END { exit !(named && needs && always && !bad) }
+  END { exit !(needs && always && !bad) }
 ' "$repo_root/.github/workflows/ci.yml"; then
   printf 'ci.yml: ci (Lint & Test) must aggregate preflight and all race shards with if: always()\n' >&2
   exit 1
@@ -397,7 +412,8 @@ done
 require_step ci.yml 'Test (race, cmd/golem)' '          go version' '          go test -race -timeout 30m ./cmd/golem'
 require_step ci.yml 'Test (race, cmd/llm-bench)' '          go version' '          go test -race -timeout 30m ./cmd/llm-bench'
 require_step ci.yml 'Test (race, other packages)' '          go version' \
-  '          mapfile -t pkgs < <(go list ./... | grep -vxE '\''^github[.]com/kstruzzieri/go-llm/cmd/(golem|llm-bench)$'\'')' \
+  '          all="$(go list ./...)"' \
+  '          mapfile -t pkgs < <(grep -vxE '\''^github[.]com/kstruzzieri/go-llm/cmd/(golem|llm-bench)$'\'' <<<"$all")' \
   '          go test -race -timeout 30m "${pkgs[@]}"'
 require_step ci.yml 'Test (non-race, docs tier)' '        run: go test -count=1 -timeout 30m ./...'
 

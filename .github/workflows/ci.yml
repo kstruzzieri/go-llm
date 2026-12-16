@@ -126,7 +126,7 @@ jobs:
       # runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the
       # required check by bypassing the local hook. It is also the only CI run
       # that enforces the aggregate's 500 ms budget (-hardening-budget); the
-      # Test step's race pass runs the same contracts without it. Its
+      # race shards run the same contracts without it. Its
       # containment inventory check (profile linux-host) binds its evidence to
       # the tested tree and commit (#452).
       - name: Security contracts
@@ -372,7 +372,10 @@ jobs:
         shell: bash
         run: |
           go version
-          mapfile -t pkgs < <(go list ./... | grep -vxE '^github[.]com/kstruzzieri/go-llm/cmd/(golem|llm-bench)$')
+          # Its own statement, so bash -e fails the step if go list fails: a
+          # failure inside the process substitution would go unseen.
+          all="$(go list ./...)"
+          mapfile -t pkgs < <(grep -vxE '^github[.]com/kstruzzieri/go-llm/cmd/(golem|llm-bench)$' <<<"$all")
           if [ "${#pkgs[@]}" -eq 0 ]; then
             echo "::error::no packages matched race-other shard"
             exit 1
@@ -381,9 +384,12 @@ jobs:
 
   # Required status check aggregator: preserves the branch-protection context
   # `Lint & Test` and fails explicitly unless preflight and all three race
-  # shards succeed.
+  # shards succeed. A draft run skipped the race shards, so it reports under
+  # another name: GitHub creates this job's check only once its needs finish,
+  # and marking a PR ready adds no commit, so a draft's green `Lint & Test`
+  # could keep satisfying branch protection while the real race run is going.
   ci:
-    name: Lint & Test
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && github.base_ref != 'main' && 'Lint & Test (draft, race tests skipped)' || 'Lint & Test' }}
     runs-on: ubuntu-latest
     needs: [preflight, race-golem, race-bench, race-other]
     if: always()
