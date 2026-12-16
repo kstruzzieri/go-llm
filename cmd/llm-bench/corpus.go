@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -117,18 +118,29 @@ func publicationTargetsAlias(left, right publicationTarget) bool {
 }
 
 func publishFileSet(replacements []filePublication, removals []string) (filePublicationOutcome, error) {
-	return publishFileSetWithOps(replacements, removals, defaultFilePublicationOps())
+	return publishFileSetContext(context.Background(), replacements, removals)
+}
+
+func publishFileSetContext(ctx context.Context, replacements []filePublication, removals []string) (filePublicationOutcome, error) {
+	return publishFileSetWithOpsContext(ctx, replacements, removals, defaultFilePublicationOps())
 }
 
 func publishFileSetWithRename(replacements []filePublication, removals []string, rename func(string, string) error) (filePublicationOutcome, error) {
 	ops := defaultFilePublicationOps()
 	ops.rename = rename
-	return publishFileSetWithOps(replacements, removals, ops)
+	return publishFileSetWithOpsContext(context.Background(), replacements, removals, ops)
 }
 
 func publishFileSetWithOps(replacements []filePublication, removals []string, ops filePublicationOps) (filePublicationOutcome, error) {
+	return publishFileSetWithOpsContext(context.Background(), replacements, removals, ops)
+}
+
+func publishFileSetWithOpsContext(ctx context.Context, replacements []filePublication, removals []string, ops filePublicationOps) (filePublicationOutcome, error) {
 	if ops.rename == nil || ops.remove == nil || ops.inspect == nil {
 		return filePublicationOutcome{}, errors.New("publish file set: incomplete file operations")
+	}
+	if err := ctx.Err(); err != nil {
+		return filePublicationOutcome{}, fmt.Errorf("publish file set: %w", err)
 	}
 	targetPaths := make([]string, 0, len(replacements)+len(removals))
 	for _, replacement := range replacements {
@@ -137,6 +149,9 @@ func publishFileSetWithOps(replacements []filePublication, removals []string, op
 	targetPaths = append(targetPaths, removals...)
 	targets := make([]publicationTarget, 0, len(targetPaths))
 	for i, path := range targetPaths {
+		if err := ctx.Err(); err != nil {
+			return filePublicationOutcome{}, fmt.Errorf("publish file set: %w", err)
+		}
 		target, err := ops.inspect(path)
 		if err != nil {
 			return filePublicationOutcome{}, fmt.Errorf("publish file set: inspect target %d %q: %w", i, path, err)
@@ -173,6 +188,9 @@ func publishFileSetWithOps(replacements []filePublication, removals []string, op
 		return errors.Join(errs...)
 	}
 	for i, replacement := range replacements {
+		if err := ctx.Err(); err != nil {
+			return filePublicationOutcome{}, errors.Join(fmt.Errorf("publish file set: %w", err), cleanStages())
+		}
 		operationTarget := targets[i].canonical
 		stage, err := os.CreateTemp(filepath.Dir(operationTarget), "."+filepath.Base(operationTarget)+".publish-*")
 		if err != nil {
@@ -192,7 +210,6 @@ func publishFileSetWithOps(replacements []filePublication, removals []string, op
 			return filePublicationOutcome{}, errors.Join(fmt.Errorf("publish file set: close stage for %q: %w", replacement.target, err), cleanStages())
 		}
 	}
-
 	type backupFile struct {
 		target string
 		path   string
@@ -217,9 +234,19 @@ func publishFileSetWithOps(replacements []filePublication, removals []string, op
 		}
 		return errors.Join(errs...)
 	}
+
+	// Commit boundary: cancellation is honored up to the first destructive
+	// rename (backup or publish). Once committed, the transaction finishes or
+	// rolls back atomically.
+	committed := false
 	for _, target := range targets {
 		if target.info == nil {
 			continue
+		}
+		if !committed {
+			if err := ctx.Err(); err != nil {
+				return filePublicationOutcome{}, errors.Join(fmt.Errorf("publish file set: %w", err), cleanStages())
+			}
 		}
 		operationTarget := target.canonical
 		placeholder, err := os.CreateTemp(filepath.Dir(operationTarget), "."+filepath.Base(operationTarget)+".backup-*")
@@ -234,10 +261,21 @@ func publishFileSetWithOps(replacements []filePublication, removals []string, op
 		if err := ops.remove(backupPath); err != nil {
 			return filePublicationOutcome{}, rollback(fmt.Errorf("publish file set: prepare backup for %q: %w", target.path, err))
 		}
+		if !committed {
+			if err := ctx.Err(); err != nil {
+				return filePublicationOutcome{}, errors.Join(fmt.Errorf("publish file set: %w", err), cleanStages())
+			}
+			committed = true
+		}
 		if err := ops.rename(target.path, backupPath); err != nil {
 			return filePublicationOutcome{}, rollback(fmt.Errorf("publish file set: back up %q: %w", target.path, err))
 		}
 		backups = append(backups, backupFile{target: target.path, path: backupPath})
+	}
+	if !committed {
+		if err := ctx.Err(); err != nil {
+			return filePublicationOutcome{}, errors.Join(fmt.Errorf("publish file set: %w", err), cleanStages())
+		}
 	}
 	for i := range staged {
 		if err := ops.rename(staged[i].path, staged[i].target); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base32"
 	"encoding/json"
 	"errors"
@@ -63,6 +64,32 @@ type recallSeedRecord struct {
 	CreatedAt   time.Time
 }
 
+// closeRecallDB closes db and waits for any in-use connection (such as an
+// asynchronous database/sql rollback triggered by context cancellation) to
+// release its SQLite file handles before callers delete the workspace temp dir.
+func closeRecallDB(db *sql.DB) error {
+	return closeRecallDBWithTimeout(db, 5*time.Second)
+}
+
+func closeRecallDBWithTimeout(db *sql.DB, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	if db.Stats().InUse > 0 {
+		waitCtx, cancel := context.WithDeadline(context.Background(), deadline)
+		if conn, err := db.Conn(waitCtx); err == nil {
+			_ = conn.Close()
+		}
+		cancel()
+	}
+	closeErr := db.Close()
+	for db.Stats().OpenConnections > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if open := db.Stats().OpenConnections; open > 0 {
+		return errors.Join(closeErr, fmt.Errorf("recall seed: %d sqlite connection(s) still open after close", open))
+	}
+	return closeErr
+}
+
 // seedRecallStore opens a Golem-writer record store at dbPath and seeds recs
 // the way Golem writes them (a working record under recallSeedSession,
 // promoted to semantic), then pins each record's ID and created/updated date
@@ -71,7 +98,7 @@ type recallSeedRecord struct {
 // empty query orders by updated_at DESC, id ASC, and one with a query orders by
 // bm25 first, so dates decide order only among records of equal relevance.
 // The returned func closes the database; the caller must call it.
-func seedRecallStore(ctx context.Context, dbPath string, recs []recallSeedRecord) (*memory.MemoryRecordStore, func() error, error) {
+func seedRecallStore(ctx context.Context, dbPath string, recs []recallSeedRecord) (store *memory.MemoryRecordStore, closeDB func() error, retErr error) {
 	seen := make(map[string]bool, len(recs))
 	for i, r := range recs {
 		if r.ID == "" || seen[r.ID] {
@@ -89,7 +116,9 @@ func seedRecallStore(ctx context.Context, dbPath string, recs []recallSeedRecord
 	ok := false
 	defer func() {
 		if !ok {
-			_ = db.Close()
+			if cerr := closeRecallDB(db); cerr != nil {
+				retErr = errors.Join(retErr, cerr)
+			}
 		}
 	}()
 	signer, err := signing.GenerateEd25519(rand.Reader)
@@ -100,7 +129,7 @@ func seedRecallStore(ctx context.Context, dbPath string, recs []recallSeedRecord
 	if err != nil {
 		return nil, nil, fmt.Errorf("recall seed: keyring: %w", err)
 	}
-	store, err := memory.NewMemoryRecordStore(ctx, db, memory.RecordStoreConfig{
+	store, err = memory.NewMemoryRecordStore(ctx, db, memory.RecordStoreConfig{
 		Signer: signer, Verifiers: ring, Writer: memory.WriterGolem, Initialize: true,
 	})
 	if err != nil {
@@ -152,7 +181,7 @@ func seedRecallStore(ctx context.Context, dbPath string, recs []recallSeedRecord
 		}
 	}
 	ok = true
-	return store, db.Close, nil
+	return store, func() error { return closeRecallDB(db) }, nil
 }
 
 // recallLabelTool wraps the agent-memory search tool for the recall arms:
