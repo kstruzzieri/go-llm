@@ -26,7 +26,7 @@ require_step() {
     fi
   done
 }
-# Private planning docs never land in the repo: the Lint & Test job fails on
+# Private planning docs never land in the repo: the preflight job fails on
 # any tracked path under docs/superpowers/ or .superpowers/ and, on a pull
 # request, on any PR commit that adds or changes one. The step must run
 # unconditionally in that job, and its failure must fail the job.
@@ -40,14 +40,56 @@ require_step ci.yml "$private_step" \
   '            exit 1'
 if ! awk -v name="      - name: $private_step" '
   /^  [^ #][^:]*:$/ { job = $1 }
-  /^      - / { step = ($0 == name); if (step) { found++; in_ci = (job == "ci:") } }
+  /^      - / { step = ($0 == name); if (step) { found++; in_preflight = (job == "preflight:") } }
   step && /^        (if|continue-on-error):/ { bad = 1 }
-  job == "ci:" && /^    (if|continue-on-error):/ { bad = 1 }
-  END { exit !(found == 1 && in_ci && !bad) }
+  job == "preflight:" && /^    (if|continue-on-error):/ { bad = 1 }
+  END { exit !(found == 1 && in_preflight && !bad) }
 ' "$repo_root/.github/workflows/ci.yml"; then
-  printf 'ci.yml: step "%s" must appear once, in the Lint & Test job, with no if: or continue-on-error: on it or the job\n' "$private_step" >&2
+  printf 'ci.yml: step "%s" must appear once, in the preflight job, with no if: or continue-on-error: on it or the job\n' "$private_step" >&2
   exit 1
 fi
+# Both workflows must trigger on ready_for_review so draft PRs re-run full CI
+# when marked ready.
+for wf in ci.yml darwin-smoke.yml; do
+  if ! grep -Fxq '    types: [opened, synchronize, reopened, ready_for_review]' "$repo_root/.github/workflows/$wf"; then
+    printf '%s: pull_request trigger must include ready_for_review\n' "$wf" >&2
+    exit 1
+  fi
+done
+# The required Lint & Test aggregator job must depend on preflight and every
+# race shard, always run, and fail unless every upstream job succeeded. A draft
+# run skips required coverage, so neither job may report its required name then:
+# a green one would still stand on the same commit once the PR is marked ready.
+draft_run="github.event_name == 'pull_request' && github.event.pull_request.draft && github.base_ref != 'main'"
+for pin in "ci.yml:ci:Lint & Test (draft, race tests skipped):Lint & Test" \
+  'darwin-smoke.yml:darwin-smoke:macOS Compile Smoke (draft, skipped):macOS Compile Smoke'; do
+  IFS=: read -r wf job draft_name required_name <<<"$pin"
+  want="    name: \${{ $draft_run && '$draft_name' || '$required_name' }}"
+  if ! WANT="$want" awk -v job="$job:" '
+    /^  [^ #][^:]*:$/ { on = ($1 == job) }
+    on && $0 == ENVIRON["WANT"] { found = 1 }
+    END { exit !found }
+  ' "$repo_root/.github/workflows/$wf"; then
+    printf '%s: job %s must report "%s" only when the run is not a draft run\n' "$wf" "$job" "$required_name" >&2
+    exit 1
+  fi
+done
+if ! awk '
+  /^  [^ #][^:]*:$/ { job = $1 }
+  job == "ci:" && $0 == "    needs: [preflight, race-golem, race-bench, race-other]" { needs = 1 }
+  job == "ci:" && $0 == "    if: always()" { always = 1 }
+  job == "ci:" && /^    continue-on-error:/ { bad = 1 }
+  END { exit !(needs && always && !bad) }
+' "$repo_root/.github/workflows/ci.yml"; then
+  printf 'ci.yml: ci (Lint & Test) must aggregate preflight and all race shards with if: always()\n' >&2
+  exit 1
+fi
+require_step ci.yml 'Require all Lint & Test jobs to succeed' \
+  '          PREFLIGHT_RESULT: ${{ needs.preflight.result }}' \
+  '          RACE_GOLEM_RESULT: ${{ needs.race-golem.result }}' \
+  '          RACE_BENCH_RESULT: ${{ needs.race-bench.result }}' \
+  '          RACE_OTHER_RESULT: ${{ needs.race-other.result }}' \
+  '            if [ "$result" != success ]; then'
 # Every containment profile has its checker step in CI, bound to the commit
 # under test, and every job publishes its evidence (#452).
 # The tree is its own statement, so bash -e fails the step if it cannot resolve.
@@ -92,7 +134,12 @@ for pin in ci.yml:linux:BWRAP:12 darwin-smoke.yml:darwin:SEATBELT:11; do
     "          if grep -q -- '--- SKIP' $log; then" \
     "          passed=\$(grep -cE -- '^--- PASS: TestNativeWiring[A-Za-z]+ ' $log || true)" \
     "          if [ \"\$passed\" -ne $count ]; then"
-  require_step "$wf" 'Upload native wiring evidence' "        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier != 'skip'" "$upload" \
+  if [ "$os" = darwin ]; then
+    up_if="        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier == 'full' && steps.scope.outputs.draft != 'true'"
+  else
+    up_if="        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.tier != 'skip'"
+  fi
+  require_step "$wf" 'Upload native wiring evidence' "$up_if" "$upload" \
     "          name: native-wiring-$os" "          path: \${{ runner.temp }}/native-wiring-$os.txt"
 done
 # Declared toolchain roots (#722) run with the standalone Command Line Tools.
@@ -153,6 +200,59 @@ for platform in windows "windows GOARCH=arm64" "linux GOARCH=amd64" "linux GOARC
     exit 1
   fi
 done
+# Compare the active pins without maintaining a second list of versions.
+# The digest's provenance still needs a registry check when upgrading.
+toolchain="$(sed -n 's/^toolchain go//p' "$repo_root/go.mod")"
+base="$(sed -n 's/^FROM //p' "$repo_root/Dockerfile.ci")"
+if [[ ! "$toolchain" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ||
+      "${base%@*}" != "golang:$toolchain-alpine" ||
+      ! "$base" =~ @sha256:[0-9a-f]{64}$ ]]; then
+  printf 'Dockerfile.ci must pin golang:<go.mod toolchain>-alpine by SHA-256 digest\n' >&2
+  exit 1
+fi
+lint_version="$(sed -n 's/^ARG GOLANGCI_LINT_VERSION=//p' "$repo_root/Dockerfile.ci")"
+if [[ ! "$lint_version" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+  printf 'Dockerfile.ci must pin a stable GOLANGCI_LINT_VERSION\n' >&2
+  exit 1
+fi
+require_step ci.yml 'Lint' "          version: $lint_version"
+
+# A go-version input overrides go-version-file, even when both are present.
+# Match both unnamed (`- uses:`) and named (`- name:` + `uses:`) setup-go steps.
+check_setup_go() {
+  awk '
+    function finish() { if (setup && (has_go_version || matched != 1)) bad = 1 }
+    /^  [^ #][^:]*:$/ {
+      finish()
+      setup = 0
+      matched = 0
+      has_go_version = 0
+      next
+    }
+    /^      - / {
+      finish()
+      setup = ($0 ~ /^      - uses: actions\/setup-go@/)
+      count += setup
+      matched = 0
+      has_go_version = 0
+      next
+    }
+    /^        uses: actions\/setup-go@/ {
+      setup = 1
+      count++
+      next
+    }
+    /^          go-version:/ { has_go_version = 1 }
+    $0 == "          go-version-file: go.mod" { matched++ }
+    END { finish(); exit (bad || !count) }
+  ' "$1"
+}
+for workflow in ci.yml darwin-smoke.yml release.yml; do
+  if ! check_setup_go "$repo_root/.github/workflows/$workflow"; then
+    printf '%s: every setup-go step must select Go from go.mod without an override\n' "$workflow" >&2
+    exit 1
+  fi
+done
 # Anchored (-x) so a commented-out line cannot satisfy the pin.
 grep -Fxq 'CMD ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_root/Dockerfile.ci"
 grep -Fxq '    command: ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_root/docker-compose.ci.yml"
@@ -208,28 +308,44 @@ checkout='uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7'
 setup_go='uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7'
 skipg="steps.scope.outputs.tier != 'skip'"
 fullg="steps.scope.outputs.tier != 'skip' \&\& steps.scope.outputs.tier != 'docs'"
+raceg="steps.scope.outputs.tier != 'skip' \&\& steps.scope.outputs.tier != 'docs' \&\& steps.scope.outputs.draft != 'true'"
+darwinfg="steps.scope.outputs.tier == 'full' \&\& steps.scope.outputs.draft != 'true'"
 docsg="steps.scope.outputs.tier == 'docs'"
 upg="always() \&\& steps.scope.outcome == 'success' \&\& steps.scope.outputs.tier != 'skip'"
+darwinupg="always() \&\& steps.scope.outcome == 'success' \&\& steps.scope.outputs.tier == 'full' \&\& steps.scope.outputs.draft != 'true'"
 rt='${{ runner.temp }}'
 sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@SKIPG@%$skipg%" \
-  -e "s%@FULLG@%$fullg%" -e "s%@DOCSG@%$docsg%" -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-ci" <<'EOF'
-ci | @CHECKOUT@ | - | depth=0
-ci | Classify changed paths | -
-ci | CI script self-test | -
-ci | Changelog script self-test | -
-ci | Reject direct CHANGELOG.md edits and validate fragments | github.event_name == 'pull_request' && github.base_ref != 'main'
-ci | Require a folded changelog on release PRs | github.event_name == 'pull_request' && github.base_ref == 'main'
-ci | Reject tracked private planning docs | -
-ci | @SETUPGO@ | @SKIPG@
-ci | Lint | @FULLG@ | uses=golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
-ci | Format all Go files | @FULLG@
-ci | Security contracts | @SKIPG@
-ci | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-linux-host path=@RT@/containment-linux-host.json
-ci | Benchmark report and capture tests (non-race) | @FULLG@
-ci | Test (non-race, docs tier) | @DOCSG@
-ci | Test | @FULLG@
-ci | Cross-platform compile smoke | @FULLG@
-ci | GoReleaser config check | @FULLG@ | uses=goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
+  -e "s%@FULLG@%$fullg%" -e "s%@RACEG@%$raceg%" -e "s%@DOCSG@%$docsg%" -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-ci" <<'EOF'
+preflight | @CHECKOUT@ | - | depth=0
+preflight | Classify changed paths | -
+preflight | CI script self-test | -
+preflight | Changelog script self-test | -
+preflight | Reject direct CHANGELOG.md edits and validate fragments | github.event_name == 'pull_request' && github.base_ref != 'main'
+preflight | Require a folded changelog on release PRs | github.event_name == 'pull_request' && github.base_ref == 'main'
+preflight | Reject tracked private planning docs | -
+preflight | @SETUPGO@ | @SKIPG@
+preflight | Lint | @FULLG@ | uses=golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+preflight | Format all Go files | @FULLG@
+preflight | Security contracts | @SKIPG@
+preflight | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-linux-host path=@RT@/containment-linux-host.json
+preflight | Benchmark report and capture tests (non-race) | @FULLG@
+preflight | Test (non-race, docs tier) | @DOCSG@
+preflight | Cross-platform compile smoke | @FULLG@
+preflight | GoReleaser config check | @FULLG@ | uses=goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
+race-golem | @CHECKOUT@ | - | depth=2
+race-golem | Classify changed paths | -
+race-golem | @SETUPGO@ | @RACEG@
+race-golem | Test (race, cmd/golem) | @RACEG@
+race-bench | @CHECKOUT@ | - | depth=2
+race-bench | Classify changed paths | -
+race-bench | @SETUPGO@ | @RACEG@
+race-bench | Test (race, cmd/llm-bench) | @RACEG@
+race-other | @CHECKOUT@ | - | depth=2
+race-other | Classify changed paths | -
+race-other | @SETUPGO@ | @RACEG@
+race-other | Test (race, other packages) | @RACEG@
+ci | JOB |     if: always()
+ci | Require all Lint & Test jobs to succeed | -
 linux-sandbox | @CHECKOUT@ | - | depth=2
 linux-sandbox | Classify changed paths | -
 linux-sandbox | @SETUPGO@ | @SKIPG@
@@ -258,31 +374,31 @@ windows-sqlite | Test workspace identity and undo on Windows | @SKIPG@
 windows-sqlite | Containment inventory (windows) | @SKIPG@
 windows-sqlite | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-windows path=@RT@/containment-windows.json
 EOF
-sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@SKIPG@%$skipg%" \
-  -e "s%@UPG@%$upg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-darwin" <<'EOF'
+sed -e "s%@CHECKOUT@%$checkout%" -e "s%@SETUPGO@%$setup_go%" -e "s%@RACEG@%$raceg%" \
+  -e "s%@DARWINFG@%$darwinfg%" -e "s%@DARWINUPG@%$darwinupg%" -e "s%@RT@%$rt%g" >"$tmp/expected-steps-darwin" <<'EOF'
 darwin-smoke | @CHECKOUT@ | - | depth=2
 darwin-smoke | Classify changed paths | -
 darwin-smoke | Changelog script self-test | -
-darwin-smoke | @SETUPGO@ | @SKIPG@
-darwin-smoke | Compile smoke | @SKIPG@
-darwin-smoke | Background exec runtime | @SKIPG@
-darwin-smoke | Workspace mutation boundary | @SKIPG@
-darwin-smoke | Containment inventory (darwin-host) | @SKIPG@
-darwin-smoke | APFS stored spelling | @SKIPG@
-darwin-smoke | Credential tripwire aliases | @SKIPG@
-darwin-smoke | Scratch source binding | @SKIPG@
-darwin-smoke | Scratch error paths | @SKIPG@
-darwin-smoke | golem ops -watch PTY | @SKIPG@
-darwin-smoke | Select standalone Command Line Tools | @SKIPG@
-darwin-smoke | Seatbelt confinement (non-race) | @SKIPG@
-darwin-smoke | Seatbelt confinement (race) | @SKIPG@
-darwin-smoke | Declared toolchain roots | @SKIPG@
-darwin-smoke | Native spawner (race) | @SKIPG@
-darwin-smoke | Seatbelt launchd (opt-in) | @SKIPG@
-darwin-smoke | Golem native wiring (non-race) | @SKIPG@
-darwin-smoke | Upload native wiring evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=native-wiring-darwin path=@RT@/native-wiring-darwin.txt
-darwin-smoke | Containment inventory (seatbelt) | @SKIPG@
-darwin-smoke | Upload containment evidence | @UPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-darwin path=@RT@/containment-darwin-host.json path=@RT@/containment-seatbelt.json
+darwin-smoke | @SETUPGO@ | @RACEG@
+darwin-smoke | Compile smoke | @RACEG@
+darwin-smoke | Background exec runtime | @DARWINFG@
+darwin-smoke | Workspace mutation boundary | @DARWINFG@
+darwin-smoke | Containment inventory (darwin-host) | @DARWINFG@
+darwin-smoke | APFS stored spelling | @DARWINFG@
+darwin-smoke | Credential tripwire aliases | @DARWINFG@
+darwin-smoke | Scratch source binding | @DARWINFG@
+darwin-smoke | Scratch error paths | @DARWINFG@
+darwin-smoke | golem ops -watch PTY | @DARWINFG@
+darwin-smoke | Select standalone Command Line Tools | @DARWINFG@
+darwin-smoke | Seatbelt confinement (non-race) | @DARWINFG@
+darwin-smoke | Seatbelt confinement (race) | @DARWINFG@
+darwin-smoke | Declared toolchain roots | @DARWINFG@
+darwin-smoke | Native spawner (race) | @DARWINFG@
+darwin-smoke | Seatbelt launchd (opt-in) | @DARWINFG@
+darwin-smoke | Golem native wiring (non-race) | @DARWINFG@
+darwin-smoke | Upload native wiring evidence | @DARWINUPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=native-wiring-darwin path=@RT@/native-wiring-darwin.txt
+darwin-smoke | Containment inventory (seatbelt) | @DARWINFG@
+darwin-smoke | Upload containment evidence | @DARWINUPG@ | uses=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 artifact=containment-darwin path=@RT@/containment-darwin-host.json path=@RT@/containment-seatbelt.json
 EOF
 step_table "$repo_root/.github/workflows/ci.yml" >"$tmp/steps-ci"
 step_table "$repo_root/.github/workflows/darwin-smoke.yml" >"$tmp/steps-darwin"
@@ -305,6 +421,7 @@ cat >"$tmp/expected-classify" <<'EOF'
         shell: bash
         env:
           BASE: ${{ github.base_ref }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           if [ -z "$BASE" ] || [ "$BASE" = main ]; then
             tier=full
@@ -318,7 +435,7 @@ cat >"$tmp/expected-classify" <<'EOF'
                 git cat-file blob HEAD^1:scripts/ci-scope >"$scope"
                 bash "$scope" "$BASE" >"$scope.out"
                 tier=''
-                for t in skip docs full; do
+                for t in skip docs portable full; do
                   if printf '%s\n' "$t" | cmp -s - "$scope.out"; then tier="$t"; fi
                 done
                 rm -f "$scope" "$scope.out"
@@ -327,12 +444,18 @@ cat >"$tmp/expected-classify" <<'EOF'
               *) echo "::error::git diff failed with status $rc"; exit 1 ;;
             esac
           fi
-          case "$tier" in skip|docs|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          case "$tier" in skip|docs|portable|full) ;; *) echo "::error::ci-scope did not print exactly one tier"; exit 1 ;; esac
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "${IS_DRAFT:-}" = true ] && [ "$BASE" != main ]; then
+            draft=true
+          else
+            draft=false
+          fi
           printf 'tier=%s\n' "$tier" >>"$GITHUB_OUTPUT"
+          printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
 
 EOF
-for pin in ci.yml:ci ci.yml:linux-sandbox ci.yml:agentflow-compat \
-  ci.yml:windows-sqlite darwin-smoke.yml:darwin-smoke; do
+for pin in ci.yml:preflight ci.yml:race-golem ci.yml:race-bench ci.yml:race-other \
+  ci.yml:linux-sandbox ci.yml:agentflow-compat ci.yml:windows-sqlite darwin-smoke.yml:darwin-smoke; do
   classify_block "$repo_root/.github/workflows/${pin%:*}" "${pin#*:}" >"$tmp/classify-${pin#*:}"
   if ! diff -u "$tmp/expected-classify" "$tmp/classify-${pin#*:}" >&2; then
     printf '%s: job %s classify step differs from the pinned block\n' "${pin%:*}" "${pin#*:}" >&2
@@ -341,7 +464,12 @@ for pin in ci.yml:ci ci.yml:linux-sandbox ci.yml:agentflow-compat \
 done
 require_step ci.yml 'Benchmark report and capture tests (non-race)' \
   "          go test ./cmd/llm-bench -run 'RecallReport|RecallHeadroom|RecallEndToEnd|RecallFixtureRegeneration|RecallDecision|DecideRecall' -count=1"
-require_step ci.yml 'Test' '          go version' '          go test -race -timeout 30m ./...'
+require_step ci.yml 'Test (race, cmd/golem)' '          go version' '          go test -race -timeout 30m ./cmd/golem'
+require_step ci.yml 'Test (race, cmd/llm-bench)' '          go version' '          go test -race -timeout 30m ./cmd/llm-bench'
+require_step ci.yml 'Test (race, other packages)' '          go version' \
+  '          all="$(go list ./...)"' \
+  '          mapfile -t pkgs < <(grep -vxE '\''^github[.]com/kstruzzieri/go-llm/cmd/(golem|llm-bench)$'\'' <<<"$all")' \
+  '          go test -race -timeout 30m "${pkgs[@]}"'
 require_step ci.yml 'Test (non-race, docs tier)' '        run: go test -count=1 -timeout 30m ./...'
 
 # Omitting either field in either build must not silently select GoReleaser's
@@ -358,6 +486,55 @@ for build in golem go-llm-mcp; do
       exit 1
     fi
   done
+done
+
+# Named setup-go steps must be validated identically to unnamed ones, including
+# when an additional named step is appended to release.yml or lists with: first.
+cat "$repo_root/.github/workflows/release.yml" - >"$tmp/setup-go-named-valid.yml" <<'EOF'
+
+      - name: Extra Go setup
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+EOF
+if ! check_setup_go "$tmp/setup-go-named-valid.yml"; then
+  printf 'setup-go guard rejected a valid named setup-go step\n' >&2
+  exit 1
+fi
+for bad_case in named-override named-missing-file named-with-before-uses; do
+  case "$bad_case" in
+    named-override)
+      cat "$repo_root/.github/workflows/release.yml" - >"$tmp/setup-go-$bad_case.yml" <<'EOF'
+
+      - name: Extra Go setup
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: 1.27.5
+          go-version-file: go.mod
+EOF
+      ;;
+    named-missing-file)
+      cat "$repo_root/.github/workflows/release.yml" - >"$tmp/setup-go-$bad_case.yml" <<'EOF'
+
+      - name: Extra Go setup
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+EOF
+      ;;
+    named-with-before-uses)
+      cat "$repo_root/.github/workflows/release.yml" - >"$tmp/setup-go-$bad_case.yml" <<'EOF'
+
+      - name: Extra Go setup
+        with:
+          go-version: 1.27.5
+          go-version-file: go.mod
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+EOF
+      ;;
+  esac
+  if check_setup_go "$tmp/setup-go-$bad_case.yml"; then
+    printf 'setup-go guard accepted invalid %s step\n' "$bad_case" >&2
+    exit 1
+  fi
 done
 
 module="$tmp/module"

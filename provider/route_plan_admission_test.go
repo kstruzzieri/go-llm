@@ -532,7 +532,10 @@ func (h *streamHarness) assertPermitHeld(t *testing.T) {
 	}
 	probeCancel()
 	select {
-	case <-probeDone:
+	case err := <-probeDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled probe err = %v, want context.Canceled", err)
+		}
 	case <-time.After(admWaitTimeout):
 		t.Fatal("cancelled probe never returned")
 	}

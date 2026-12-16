@@ -394,7 +394,10 @@ func TestWaitingGaugeTracksBacklog(t *testing.T) {
 	}
 	cancel2()
 	select {
-	case <-got2:
+	case err := <-got2:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled waiter err = %v, want context.Canceled", err)
+		}
 	case <-time.After(admWaitTimeout):
 		t.Fatal("cancelled waiter never returned")
 	}
