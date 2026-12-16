@@ -19,6 +19,7 @@ import (
 )
 
 func TestCompactValidationAndHelp(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name, command string
 		sess          *replSession
@@ -29,6 +30,7 @@ func TestCompactValidationAndHelp(t *testing.T) {
 		{"runtime absent", "/compact", &replSession{session: &session{id: "user:test"}}, "compact: runtime unavailable\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			var out strings.Builder
 			forced, exit := dispatchSlash(context.Background(), &out, tt.sess, tt.command)
 			if out.String() != tt.want || forced != "" || exit {
@@ -82,6 +84,7 @@ func installCompactRuntime(t *testing.T, sess *replSession, opts golemruntime.Op
 }
 
 func TestCompactReportAndRefresh(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		exchanges int
@@ -93,6 +96,7 @@ func TestCompactReportAndRefresh(t *testing.T) {
 		{"empty", 0, "compact: history token estimate 0 -> 0 (unchanged)\n", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			calls := 0
 			sess, _ := newCompactSession(t, tc.exchanges, func(_ context.Context, prior string, old []conversation.Message) (string, error) {
 				calls++
@@ -125,8 +129,10 @@ func TestCompactReportAndRefresh(t *testing.T) {
 }
 
 func TestInterruptContextCleanup(t *testing.T) {
+	t.Parallel()
 	for _, nonnil := range []bool{false, true} {
 		t.Run(map[bool]string{false: "nil", true: "channel"}[nonnil], func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				parent, parentCancel := context.WithCancel(context.Background())
 				defer parentCancel()
@@ -170,8 +176,10 @@ func TestInterruptContextCleanup(t *testing.T) {
 }
 
 func TestCompactDisabledSkipsWork(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"startup flag", "runtime disabled", "missing summarizer"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			calls := 0
 			summarize := func(context.Context, string, []conversation.Message) (string, error) { calls++; return "SUM", nil }
 			sess, _ := newCompactSession(t, 5, summarize)
@@ -245,6 +253,7 @@ func (s *compactTestStore) Load(ctx context.Context, id string) (*conversation.C
 }
 
 func TestCompactConsentAfterGrantsClear(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		answer bool
@@ -257,6 +266,7 @@ func TestCompactConsentAfterGrantsClear(t *testing.T) {
 		{"canceled", false, context.Canceled, "compact: canceled; session unchanged\n", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			calls := 0
 			p := &fakePrompt{answer: true}
 			adm, _ := newTestAdmission(t, admEdges(t), nil, true, p)
@@ -292,6 +302,7 @@ func TestCompactConsentAfterGrantsClear(t *testing.T) {
 // TestCompactDenialEscaped pins that /compact's denial, like every denial
 // writer's, prints a bidi override in a provider key escaped.
 func TestCompactDenialEscaped(t *testing.T) {
+	t.Parallel()
 	adm, _ := newTestAdmission(t, []provider.DestinationEdge{{Purpose: "agent", Destination: admDest(t, "cl\u202eoud", "https://x.invalid/v1")}}, nil, true, &fakePrompt{answer: false})
 	summarize := func(context.Context, string, []conversation.Message) (string, error) { return "SUM", nil }
 	sess, _ := newCompactSession(t, 5, summarize)
@@ -308,6 +319,7 @@ func TestCompactDenialEscaped(t *testing.T) {
 // shown, the REPL ends (exit 1) without summarizing, reading an answer, or
 // reading another goal, and main's line names /compact.
 func TestCompactSectionWriteFailureEndsTheREPL(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	sess, _ := newCompactSession(t, 5, func(context.Context, string, []conversation.Message) (string, error) {
 		calls++
@@ -335,6 +347,7 @@ func TestCompactSectionWriteFailureEndsTheREPL(t *testing.T) {
 }
 
 func TestCompactFailureAndRefreshWarning(t *testing.T) {
+	t.Parallel()
 	blocked := &agent.BlockedError{Findings: []agent.Finding{{Interceptor: "secrets", Verdict: agent.VerdictBlock, Detail: "private summary text"}}}
 	for _, tc := range []struct {
 		name    string
@@ -347,6 +360,7 @@ func TestCompactFailureAndRefreshWarning(t *testing.T) {
 		{"parent canceled after commit", true, context.Canceled, "compact: history token estimate 100 -> 121 (changed)\nwarning: session state not refreshed: interrupted\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			sess, caller := newCompactSession(t, 5, func(context.Context, string, []conversation.Message) (string, error) {
@@ -405,6 +419,7 @@ func TestCompactFailureAndRefreshWarning(t *testing.T) {
 }
 
 func TestCompactREPLInterruptDuringSummary(t *testing.T) {
+	t.Parallel()
 	started := make(chan struct{})
 	sess, caller := newCompactSession(t, 5, func(ctx context.Context, _ string, _ []conversation.Message) (string, error) {
 		close(started)
@@ -449,6 +464,7 @@ func TestCompactREPLInterruptDuringSummary(t *testing.T) {
 }
 
 func TestCompactREPLCancellationAfterCommit(t *testing.T) {
+	t.Parallel()
 	summarize := func(context.Context, string, []conversation.Message) (string, error) { return "SUM", nil }
 	sess, caller := newCompactSession(t, 5, summarize)
 	original := append([]conversation.Message(nil), sess.session.msgs...)
@@ -499,6 +515,7 @@ func TestCompactREPLCancellationAfterCommit(t *testing.T) {
 }
 
 func TestCompactREPLHistoryResumeAndSettings(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	sess, caller := newCompactSession(t, 5, func(context.Context, string, []conversation.Message) (string, error) { calls++; return "SUM", nil })
 	original := append([]conversation.Message(nil), sess.session.msgs...)
@@ -545,6 +562,7 @@ func TestCompactREPLHistoryResumeAndSettings(t *testing.T) {
 }
 
 func TestCompactEditedTextIsForcedGoal(t *testing.T) {
+	t.Parallel()
 	sess, caller := newCompactSession(t, 0, nil)
 	sess.goalEditor = &fakeGoalEditor{available: true, text: "/compact"}
 	var out strings.Builder
@@ -562,6 +580,7 @@ func TestCompactEditedTextIsForcedGoal(t *testing.T) {
 }
 
 func TestCompactEditorConsentInterrupt(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	sess, _ := newCompactSession(t, 5, func(context.Context, string, []conversation.Message) (string, error) { calls++; return "SUM", nil })
 	g := newGatedReader()
@@ -597,6 +616,7 @@ func TestCompactEditorConsentInterrupt(t *testing.T) {
 }
 
 func TestCompactStaleInterruptAndREPLEntryReset(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
 		sess, _ := newCompactSession(t, 5, func(ctx context.Context, _ string, _ []conversation.Message) (string, error) {
@@ -629,6 +649,7 @@ func TestCompactStaleInterruptAndREPLEntryReset(t *testing.T) {
 }
 
 func TestCompactSaveFailurePreservesHistory(t *testing.T) {
+	t.Parallel()
 	summarize := func(context.Context, string, []conversation.Message) (string, error) { return "SUM", nil }
 	sess, _ := newCompactSession(t, 5, summarize)
 	before, err := sess.session.store.Load(context.Background(), sess.session.id)
@@ -670,6 +691,7 @@ func TestInterruptContextCleanupJoinsBeforeNextInterrupt(t *testing.T) {
 }
 
 func TestCompactNoopDoesNotReload(t *testing.T) {
+	t.Parallel()
 	sess, _ := newCompactSession(t, 4, func(context.Context, string, []conversation.Message) (string, error) {
 		t.Error("no-op called summarizer")
 		return "SUM", nil
@@ -686,6 +708,7 @@ func TestCompactNoopDoesNotReload(t *testing.T) {
 }
 
 func TestCompactSessionConflictDoesNotRefreshCache(t *testing.T) {
+	t.Parallel()
 	summarize := func(context.Context, string, []conversation.Message) (string, error) { return "SUM", nil }
 	sess, _ := newCompactSession(t, 5, summarize)
 	before := *sess.session

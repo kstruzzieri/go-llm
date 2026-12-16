@@ -87,6 +87,7 @@ func mustSealTurn(t *testing.T, j *checkpointJournal) {
 }
 
 func TestCheckpointJournalGroupsRealWrites(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("A0\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -136,6 +137,7 @@ func TestCheckpointJournalGroupsRealWrites(t *testing.T) {
 }
 
 func TestCheckpointJournalMutationFreeTurnLeavesNoRow(t *testing.T) {
+	t.Parallel()
 	j, _, _ := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "just chatting")
 	mustSealTurn(t, j)
@@ -149,6 +151,7 @@ func TestCheckpointJournalMutationFreeTurnLeavesNoRow(t *testing.T) {
 }
 
 func TestCheckpointJournalSeparateTurnsSeparateCheckpoints(t *testing.T) {
+	t.Parallel()
 	j, tools, _ := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "turn one")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -167,6 +170,7 @@ func TestCheckpointJournalSeparateTurnsSeparateCheckpoints(t *testing.T) {
 }
 
 func TestCheckpointJournalCanonicalAliasSharesChain(t *testing.T) {
+	t.Parallel()
 	j, tools, _ := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "aliases")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -187,6 +191,7 @@ func TestCheckpointJournalCanonicalAliasSharesChain(t *testing.T) {
 }
 
 func TestCheckpointJournalRecordCompatibilityRefuses(t *testing.T) {
+	t.Parallel()
 	j, _, root := newJournalFixture(t)
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("after-a.txt"), 0600); err != nil {
 		t.Fatal(err)
@@ -204,6 +209,7 @@ func TestCheckpointJournalRecordCompatibilityRefuses(t *testing.T) {
 }
 
 func TestCheckpointPrepareSerializesThroughResolution(t *testing.T) {
+	t.Parallel()
 	j, _, _ := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "serialize")
 
@@ -263,6 +269,7 @@ func TestCheckpointPrepareSerializesThroughResolution(t *testing.T) {
 }
 
 func TestCheckpointJournalPrepareFailureLatchesAndCancels(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	ctx, _ := beginTestTurn(t, j, "doomed")
 	if err := j.store.db.Close(); err != nil {
@@ -287,6 +294,7 @@ func TestCheckpointJournalPrepareFailureLatchesAndCancels(t *testing.T) {
 }
 
 func TestCheckpointJournalCommitFailureLatchesAndCancels(t *testing.T) {
+	t.Parallel()
 	j, _, _ := newJournalFixture(t)
 	ctx, _ := beginTestTurn(t, j, "doomed")
 	p, err := j.Prepare(testRec("a.txt", "A0", true))
@@ -311,6 +319,7 @@ func TestCheckpointJournalCommitFailureLatchesAndCancels(t *testing.T) {
 }
 
 func TestCheckpointJournalSealFailureLatches(t *testing.T) {
+	t.Parallel()
 	j, tools, _ := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "turn")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -326,6 +335,7 @@ func TestCheckpointJournalSealFailureLatches(t *testing.T) {
 }
 
 func TestCheckpointJournalHardeningFailureLatches(t *testing.T) {
+	t.Parallel()
 	j, tools, _ := newJournalFixture(t)
 	ctx, _ := beginTestTurn(t, j, "turn")
 	// Point the store's hardening target at a directory: SecureDBFiles then
@@ -345,6 +355,7 @@ func TestCheckpointJournalHardeningFailureLatches(t *testing.T) {
 }
 
 func TestCheckpointMarkRestoredHardeningFailureLatches(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("A0\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -393,6 +404,7 @@ func TestCheckpointMarkRestoredHardeningFailureLatches(t *testing.T) {
 }
 
 func TestCheckpointDeleteRestoredHardeningFailureLatches(t *testing.T) {
+	t.Parallel()
 	j, tools, _ := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "turn")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -434,8 +446,10 @@ func TestCheckpointDeleteRestoredHardeningFailureLatches(t *testing.T) {
 }
 
 func TestCheckpointResumeReceiptsOnHardeningFailure(t *testing.T) {
+	t.Parallel()
 	for _, reconciled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("completed-inverse=%t", reconciled), func(t *testing.T) {
+			t.Parallel()
 			j, tools, root := newJournalFixture(t)
 			beginTestTurn(t, j, "turn")
 			if res := applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "x"}); res.IsError {
@@ -472,6 +486,7 @@ func TestCheckpointResumeReceiptsOnHardeningFailure(t *testing.T) {
 }
 
 func TestCheckpointQuotaWithHardeningFailureLatches(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	j.store.maxPriorBytes = 100
 	if err := os.WriteFile(filepath.Join(root, "big.txt"), []byte(strings.Repeat("x", 200)), 0o600); err != nil {
@@ -495,6 +510,7 @@ func TestCheckpointQuotaWithHardeningFailureLatches(t *testing.T) {
 }
 
 func TestCheckpointQuotaCancelsTurnWithoutPoisoningJournal(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	j.store.maxPriorBytes = 100
 	if err := os.WriteFile(filepath.Join(root, "big.txt"), []byte(strings.Repeat("x", 200)), 0o600); err != nil {
@@ -533,6 +549,7 @@ func TestCheckpointQuotaCancelsTurnWithoutPoisoningJournal(t *testing.T) {
 }
 
 func TestCheckpointJournalBeginTurnRefusedWhileUndoing(t *testing.T) {
+	t.Parallel()
 	j, tools, _ := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "turn")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -551,6 +568,7 @@ func TestCheckpointJournalBeginTurnRefusedWhileUndoing(t *testing.T) {
 }
 
 func TestCheckpointJournalCanceledBeginTurnDoesNotLatch(t *testing.T) {
+	t.Parallel()
 	j, _, _ := newJournalFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -563,6 +581,7 @@ func TestCheckpointJournalCanceledBeginTurnDoesNotLatch(t *testing.T) {
 }
 
 func TestCheckpointRecoveryForwardWindows(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
@@ -624,6 +643,7 @@ func TestCheckpointRecoveryForwardWindows(t *testing.T) {
 }
 
 func TestCheckpointRecoveryDropsAllNeverLandedIntents(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
@@ -651,6 +671,7 @@ func TestCheckpointRecoveryDropsAllNeverLandedIntents(t *testing.T) {
 }
 
 func TestCheckpointRecoveryReadErrorFailsStartup(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	ws, err := agenttools.NewWorkspace(root)
 	if err != nil {
@@ -683,6 +704,7 @@ func TestCheckpointRecoveryReadErrorFailsStartup(t *testing.T) {
 }
 
 func TestCheckpointRecoveryPathErrorIsControlSafe(t *testing.T) {
+	t.Parallel()
 	j, _, _ := newJournalFixture(t)
 	path := "safe.txt\nforged: recovery succeeded\x1b[31m"
 	ctx := context.Background()
@@ -731,6 +753,7 @@ func readWorkspace(t *testing.T, root, rel string) ([]byte, bool) {
 }
 
 func TestCheckpointUndoMultiFileTurn(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("A0\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -753,6 +776,7 @@ func TestCheckpointUndoMultiFileTurn(t *testing.T) {
 }
 
 func TestCheckpointUndoPathOutputIsControlSafe(t *testing.T) {
+	t.Parallel()
 	j, tools, _ := newJournalFixture(t)
 	path := "safe.txt\nforged: undid checkpoint\x1b[31m"
 	_, _ = beginTestTurn(t, j, "turn")
@@ -771,6 +795,7 @@ func TestCheckpointUndoPathOutputIsControlSafe(t *testing.T) {
 }
 
 func TestCheckpointUndoDoubleWrite(t *testing.T) {
+	t.Parallel()
 	// Same path written twice in ONE turn: only reverse mutation order can
 	// unwind it — forward order hits a hash mismatch on the older record.
 	j, tools, root := newJournalFixture(t)
@@ -792,6 +817,7 @@ func TestCheckpointUndoDoubleWrite(t *testing.T) {
 }
 
 func TestCheckpointUndoMultiTurnChain(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "t1")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -810,6 +836,7 @@ func TestCheckpointUndoMultiTurnChain(t *testing.T) {
 }
 
 func TestCheckpointUndoCanonicalPathAliases(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "t1")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -828,6 +855,7 @@ func TestCheckpointUndoCanonicalPathAliases(t *testing.T) {
 }
 
 func TestCheckpointUndoCaseAliasesShareChain(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	probe := filepath.Join(root, "CaseProbe")
 	if err := os.WriteFile(probe, []byte("probe"), 0o600); err != nil {
@@ -865,6 +893,7 @@ func TestCheckpointUndoCaseAliasesShareChain(t *testing.T) {
 }
 
 func TestCheckpointUndoCreatedFileAlreadyAbsent(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "create")
 	applyTool(t, tools, "write_file", map[string]any{"path": "gone.txt", "content": "G1\n"})
@@ -881,6 +910,7 @@ func TestCheckpointUndoCreatedFileAlreadyAbsent(t *testing.T) {
 // An unreachable root reads as not-exist too; it must not pass for the
 // already-absent end state while the created file lives on in the moved root.
 func TestCheckpointUndoCreatedFileRefusesUnreachableRoot(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		replaced bool
@@ -889,6 +919,7 @@ func TestCheckpointUndoCreatedFileRefusesUnreachableRoot(t *testing.T) {
 		{name: "replaced", replaced: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			j, tools, root := newJournalFixture(t)
 			_, _ = beginTestTurn(t, j, "create")
 			applyTool(t, tools, "write_file", map[string]any{"path": "gone.txt", "content": "G1\n"})
@@ -935,6 +966,7 @@ func TestCheckpointUndoCreatedFileRefusesUnreachableRoot(t *testing.T) {
 }
 
 func TestCheckpointUndoRefusesWhenTooFew(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "only")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -950,6 +982,7 @@ func TestCheckpointUndoRefusesWhenTooFew(t *testing.T) {
 }
 
 func TestCheckpointUndoNothingToUndo(t *testing.T) {
+	t.Parallel()
 	j, _, _ := newJournalFixture(t)
 	if out := runUndo(t, j, 1); !strings.Contains(out, "nothing to undo") {
 		t.Errorf("output = %q", out)
@@ -957,6 +990,7 @@ func TestCheckpointUndoNothingToUndo(t *testing.T) {
 }
 
 func TestCheckpointUndoDivergenceZeroPartialWrites(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	// b.txt pre-exists so its record is a MODIFY: absence, symlink, and
 	// directory replacement are then divergences, not the tolerated
@@ -1034,6 +1068,7 @@ func TestCheckpointUndoDivergenceZeroPartialWrites(t *testing.T) {
 }
 
 func TestCheckpointUndoResumeSkipsRestoredEvenAfterUserEdit(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("A0\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1085,6 +1120,7 @@ func TestCheckpointUndoResumeSkipsRestoredEvenAfterUserEdit(t *testing.T) {
 }
 
 func TestCheckpointUndoResumeIdempotentAfterContentRestore(t *testing.T) {
+	t.Parallel()
 	// Crash BETWEEN the content restore and the progress flag: live state is
 	// already the target; resume must mark, not rewrite or refuse.
 	j, tools, root := newJournalFixture(t)
@@ -1119,6 +1155,7 @@ func TestCheckpointUndoResumeIdempotentAfterContentRestore(t *testing.T) {
 }
 
 func TestCheckpointUndoInterruptedTakesPriorityOverN(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "t1")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -1148,6 +1185,7 @@ func TestCheckpointUndoInterruptedTakesPriorityOverN(t *testing.T) {
 }
 
 func TestCheckpointUndoResumeDivergenceRetainsRecord(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	_, _ = beginTestTurn(t, j, "turn")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"})
@@ -1209,6 +1247,7 @@ func prepareTrackedCreate(t *testing.T, j *checkpointJournal, root, rel, content
 }
 
 func TestCheckpointUndoTrackedModeGuard(t *testing.T) {
+	t.Parallel()
 	j, _, root := newJournalFixture(t)
 	beginTestTurn(t, j, "promote artifact")
 	prepareTrackedCreate(t, j, root, "promoted.txt", "artifact", 0o640)
@@ -1246,6 +1285,7 @@ func TestCheckpointUndoTrackedModeGuard(t *testing.T) {
 // state after undoing the legacy update carries the live mode, and the
 // tracked create's guard must accept it end to end.
 func TestCheckpointUndoTrackedModeChain(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	beginTestTurn(t, j, "promote artifact")
 	prepareTrackedCreate(t, j, root, "chain.txt", "first", 0o640)
@@ -1277,6 +1317,7 @@ func TestCheckpointUndoTrackedModeChain(t *testing.T) {
 }
 
 func TestCheckpointUndoLegacyRecordsIgnoreMode(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	beginTestTurn(t, j, "legacy create")
 	res := applyTool(t, tools, "write_file", map[string]any{"path": "legacy.txt", "content": "bytes"})
@@ -1297,6 +1338,7 @@ func TestCheckpointUndoLegacyRecordsIgnoreMode(t *testing.T) {
 // Removing intent/applied recording, or attributing equal bytes to no operation,
 // must fail this real write/edit sequence.
 func TestCheckpointJournalSignedRealTransitions(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	beginTestTurn(t, j, "signed transitions")
 	operations := []struct {
@@ -1376,8 +1418,10 @@ func (s journalTestSigner) Sign(ctx context.Context, domain string, payload []by
 }
 
 func TestCheckpointJournalSigningOrderAndFailure(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"", "intent", "applied"} {
 		t.Run("fail-"+failure, func(t *testing.T) {
+			t.Parallel()
 			j, tools, root := newJournalFixture(t)
 			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("old"), 0600); err != nil {
 				t.Fatal(err)
@@ -1448,8 +1492,10 @@ func TestCheckpointJournalSigningOrderAndFailure(t *testing.T) {
 }
 
 func TestCheckpointJournalCommitRequiresObservedAfterState(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"missing-create", "different-bytes", "mode-drift", "directory"} {
 		t.Run(state, func(t *testing.T) {
+			t.Parallel()
 			j, _, root := newJournalFixture(t)
 			ctx, _ := beginTestTurn(t, j, "after-state")
 			rec := agenttools.MutationRecord{Path: "a.txt", AfterHash: agenttools.ContentHash([]byte("abc")), TrackedMode: true, AfterMode: 0600}
@@ -1483,8 +1529,10 @@ func TestCheckpointJournalCommitRequiresObservedAfterState(t *testing.T) {
 }
 
 func TestCheckpointJournalLandedCommitCancellationAndFailures(t *testing.T) {
+	t.Parallel()
 	for _, fault := range []string{"canceled", "transaction", "hardening"} {
 		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
 			j, _, _ := newJournalFixture(t)
 			ctx, cancel := beginTestTurn(t, j, "landed")
 			p, err := j.Prepare(agenttools.MutationRecord{Path: "a.txt", AfterHash: agenttools.ContentHash([]byte("abc"))})
@@ -1529,6 +1577,7 @@ func TestCheckpointJournalLandedCommitCancellationAndFailures(t *testing.T) {
 }
 
 func TestCheckpointJournalFailedWriteDiscardsUnusedIntent(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	beginTestTurn(t, j, "failed write")
 	j.signer = journalTestSigner{Signer: j.signer, sign: func(_ context.Context, body agenttools.MutationReceiptBody) error {
@@ -1557,8 +1606,10 @@ func TestCheckpointJournalFailedWriteDiscardsUnusedIntent(t *testing.T) {
 }
 
 func TestCheckpointJournalRealPromotionReceipt(t *testing.T) {
+	t.Parallel()
 	for _, postVerifyFailure := range []bool{false, true} {
 		t.Run(fmt.Sprint(postVerifyFailure), func(t *testing.T) {
+			t.Parallel()
 			j, _, root := newJournalFixture(t)
 			tools, err := agenttools.NewExecToolsWithOptions(root, agenttools.ExecToolsOptions{Scratch: agenttools.ScratchConfig{Enabled: true}, PromotionJournal: j})
 			if err != nil {
@@ -1610,8 +1661,10 @@ func TestCheckpointJournalRealPromotionReceipt(t *testing.T) {
 }
 
 func TestCheckpointRecoveryAuthenticatesBeforeProgress(t *testing.T) {
+	t.Parallel()
 	for _, fault := range []string{"intent-signature", "applied-signature", "path", "missing-reference"} {
 		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
 			j, tools, _ := newJournalFixture(t)
 			beginTestTurn(t, j, "crash before seal")
 			if res := applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "abc"}); res.IsError {
@@ -1656,6 +1709,7 @@ func TestCheckpointRecoveryAuthenticatesBeforeProgress(t *testing.T) {
 }
 
 func TestCheckpointJournalAbortFailureLatches(t *testing.T) {
+	t.Parallel()
 	j, _, root := newJournalFixture(t)
 	ctx, _ := beginTestTurn(t, j, "abort fails")
 	p, err := j.Prepare(testRec("a.txt", "", false))
@@ -1680,8 +1734,10 @@ func TestCheckpointJournalAbortFailureLatches(t *testing.T) {
 
 // Literal hashes are independent of the encoder and ContentHash under test.
 func TestCheckpointUndoSignedInverseTransitions(t *testing.T) {
+	t.Parallel()
 	for _, create := range []bool{false, true} {
 		t.Run(fmt.Sprint(create), func(t *testing.T) {
+			t.Parallel()
 			j, tools, root := newJournalFixture(t)
 			if !create {
 				if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("abc"), 0600); err != nil {
@@ -1717,9 +1773,11 @@ func TestCheckpointUndoSignedInverseTransitions(t *testing.T) {
 }
 
 func TestCheckpointUndoAuthenticatesWholeBatch(t *testing.T) {
+	t.Parallel()
 	for _, resume := range []bool{false, true} {
 		for _, fault := range []string{"signature", "applied-signature", "signed-field", "path", "hash", "mode", "prior-blob", "unsigned", "unsigned-create", "dangling"} {
 			t.Run(fmt.Sprintf("resume-%v/%s", resume, fault), func(t *testing.T) {
+				t.Parallel()
 				j, tools, root := newJournalFixture(t)
 				for _, path := range []string{"a.txt", "b.txt"} {
 					if fault == "unsigned-create" {
@@ -1792,8 +1850,10 @@ func TestCheckpointUndoAuthenticatesWholeBatch(t *testing.T) {
 }
 
 func TestCheckpointUndoAlreadyTargetDoesNotSign(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"absent", "same-byte", "interrupted", "restored", "restored-without-inverse"} {
 		t.Run(state, func(t *testing.T) {
+			t.Parallel()
 			j, tools, root := newJournalFixture(t)
 			if state != "absent" {
 				if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("abc"), 0600); err != nil {
@@ -1875,8 +1935,10 @@ func TestCheckpointUndoAlreadyTargetDoesNotSign(t *testing.T) {
 }
 
 func TestCheckpointUndoRetainedCompletedInversePreventsReplay(t *testing.T) {
+	t.Parallel()
 	for _, live := range []string{"x", "user"} {
 		t.Run(live, func(t *testing.T) {
+			t.Parallel()
 			j, tools, root := newJournalFixture(t)
 			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("abc"), 0600); err != nil {
 				t.Fatal(err)
@@ -1919,8 +1981,10 @@ func TestCheckpointUndoRetainedCompletedInversePreventsReplay(t *testing.T) {
 }
 
 func TestCheckpointEvidenceReauthenticatesPrunedHistory(t *testing.T) {
+	t.Parallel()
 	for _, column := range []string{"intent_json", "applied_json"} {
 		t.Run(column, func(t *testing.T) {
+			t.Parallel()
 			j, tools, _ := newJournalFixture(t)
 			ctx := context.Background()
 			beginTestTurn(t, j, "retained history")
@@ -1962,9 +2026,11 @@ func TestCheckpointEvidenceReauthenticatesPrunedHistory(t *testing.T) {
 }
 
 func TestCheckpointUndoInverseLineagePreflight(t *testing.T) {
+	t.Parallel()
 	for _, fault := range []string{"missing-original", "wrong-original", "inverse-original", "workspace", "path", "hashes", "other-row"} {
 		for _, resume := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/resume-%v", fault, resume), func(t *testing.T) {
+				t.Parallel()
 				j, tools, root := newJournalFixture(t)
 				beginTestTurn(t, j, "lineage")
 				for _, path := range []string{"a.txt", "b.txt"} {
@@ -2023,6 +2089,7 @@ func TestCheckpointUndoInverseLineagePreflight(t *testing.T) {
 }
 
 func TestCheckpointUndoRetryUsesFreshIdentity(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	beginTestTurn(t, j, "retry")
 	applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "x"})
@@ -2055,6 +2122,7 @@ func TestCheckpointUndoRetryUsesFreshIdentity(t *testing.T) {
 }
 
 func TestCheckpointUndoCompletedRowDoesNotSimulateTarget(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("abc"), 0600); err != nil {
 		t.Fatal(err)
@@ -2088,6 +2156,7 @@ func TestCheckpointUndoCompletedRowDoesNotSimulateTarget(t *testing.T) {
 }
 
 func TestCheckpointUndoDistinctForwardIdentities(t *testing.T) {
+	t.Parallel()
 	j, tools, root := newJournalFixture(t)
 	for range 2 {
 		beginTestTurn(t, j, "same transition")
@@ -2105,8 +2174,10 @@ func TestCheckpointUndoDistinctForwardIdentities(t *testing.T) {
 }
 
 func TestCheckpointUndoSigningFailureAndRetry(t *testing.T) {
+	t.Parallel()
 	for _, fault := range []string{"intent-signing", "applied-signing", "after-state", "prepare-drift", "nil-signer"} {
 		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
 			j, tools, root := newJournalFixture(t)
 			beginTestTurn(t, j, "inverse failure")
 			applyTool(t, tools, "write_file", map[string]any{"path": "a.txt", "content": "x"})

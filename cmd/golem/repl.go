@@ -250,6 +250,18 @@ type replSession struct {
 	// goalEditor backs /edit. nil outside the default REPL and in narrow
 	// tests that never dispatch it; nil renders the unavailable message.
 	goalEditor goalEditor
+
+	// getenv resolves environment variables for session-scoped paths; nil
+	// selects os.Getenv via env().
+	getenv func(string) string
+}
+
+// env returns the session's environment lookup, defaulting to os.Getenv.
+func (s *replSession) env() func(string) string {
+	if s != nil && s.getenv != nil {
+		return s.getenv
+	}
+	return os.Getenv
 }
 
 // repairFacts is what a command response's repair lines may name: the
