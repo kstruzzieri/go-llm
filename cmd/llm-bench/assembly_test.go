@@ -29,6 +29,7 @@ func validAssemblyTrace(mode AssemblyMode) Trace {
 }
 
 func TestValidateTraceAssemblyEval(t *testing.T) {
+	t.Parallel()
 	if err := validateTrace(validAssemblyTrace(AssemblyFlat)); err != nil {
 		t.Fatalf("valid flat trace rejected: %v", err)
 	}
@@ -146,6 +147,7 @@ func readAssemblyJSON(t *testing.T, path string, dst any) {
 }
 
 func TestAssemblyBuildProducesValidPairs(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	fixture := writeFile(t, dir, "cases.json", assemblyFixtureJSON)
 	outDir := filepath.Join(dir, "traces")
@@ -252,6 +254,7 @@ func TestAssemblyBuildProducesValidPairs(t *testing.T) {
 //	go run ./cmd/llm-bench -assembly-build docs/llm/assembly-corpus/cases.json \
 //	  -assembly-out docs/llm/assembly-corpus/traces
 func TestAssemblyCommittedCorpusUpToDate(t *testing.T) {
+	t.Parallel()
 	corpusDir := filepath.Join(corpusRepoRoot(t), "docs", "llm", "assembly-corpus")
 	gotDir := t.TempDir()
 	if err := assemblyBuild(context.Background(), filepath.Join(corpusDir, "cases.json"), gotDir); err != nil {
@@ -267,6 +270,7 @@ func TestAssemblyCommittedCorpusUpToDate(t *testing.T) {
 }
 
 func TestAssemblyBuildRemovesStaleGeneratedTraces(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	fixture := writeFile(t, dir, "cases.json", assemblyFixtureJSON)
 	outDir := filepath.Join(dir, "traces")
@@ -304,6 +308,7 @@ func TestAssemblyBuildRemovesStaleGeneratedTraces(t *testing.T) {
 }
 
 func TestAssemblyBuildRefusesUnownedAssemblyJSON(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	fixture := writeFile(t, dir, "cases.json", assemblyFixtureJSON)
 	outDir := filepath.Join(dir, "traces")
@@ -340,6 +345,7 @@ func TestAssemblyBuildRefusesUnownedAssemblyJSON(t *testing.T) {
 }
 
 func TestAssemblyBuildRefusesUnownedOutputCollision(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	fixture := writeFile(t, dir, "cases.json", assemblyFixtureJSON)
 	outDir := filepath.Join(dir, "traces")
@@ -365,6 +371,7 @@ func TestAssemblyBuildRefusesUnownedOutputCollision(t *testing.T) {
 }
 
 func TestAssemblyBuildPreflightsStaleFilesBeforeWriting(t *testing.T) {
+	t.Parallel()
 	var cases []assemblyCase
 	if err := json.Unmarshal([]byte(assemblyFixtureJSON), &cases); err != nil {
 		t.Fatal(err)
@@ -403,6 +410,7 @@ func TestAssemblyBuildPreflightsStaleFilesBeforeWriting(t *testing.T) {
 }
 
 func TestAssemblyBuildRefusesSymlinkOutput(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	fixture := writeFile(t, dir, "cases.json", assemblyFixtureJSON)
 	outDir := filepath.Join(dir, "traces")
@@ -432,6 +440,7 @@ func TestAssemblyBuildRefusesSymlinkOutput(t *testing.T) {
 }
 
 func TestAssemblyBuildRejectsEmptyFixtureWithoutDeletingOutput(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	fixture := writeFile(t, dir, "cases.json", assemblyFixtureJSON)
 	outDir := filepath.Join(dir, "traces")
@@ -452,6 +461,7 @@ func TestAssemblyBuildRejectsEmptyFixtureWithoutDeletingOutput(t *testing.T) {
 }
 
 func TestAssemblyBuildEndLinesMatchRenderedContent(t *testing.T) {
+	t.Parallel()
 	const fixtureJSON = `[{
 		"id":"line-range",
 		"category":"content_only",
@@ -534,6 +544,7 @@ func mustJSONString(s string) string {
 // score a model 0 for correctly answering "not in the provided context", so
 // the builder refuses to publish one.
 func TestAssemblyBuildEnforcesAnswerLiteralReachability(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		fixture string
@@ -574,6 +585,7 @@ func TestAssemblyBuildEnforcesAnswerLiteralReachability(t *testing.T) {
 // TestAssemblyAnswerReachReportsPerArmShape covers the diagnostic the corpus
 // author currently derives by hand: which arm(s) can actually answer.
 func TestAssemblyAnswerReachReportsPerArmShape(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name            string
 		flat, prog, lit string
@@ -600,6 +612,7 @@ func TestAssemblyAnswerReachReportsPerArmShape(t *testing.T) {
 // every fact-bearing case carries an answer_literal (so the reachability gate
 // actually runs on it) and every no_answer case carries none.
 func TestAssemblyCommittedCasesDeclareAnswerLiterals(t *testing.T) {
+	t.Parallel()
 	raw := mustReadAssemblyFile(t, filepath.Join("..", "..", "docs", "llm", "assembly-corpus", "cases.json"))
 	var cases []assemblyCase
 	if err := json.Unmarshal(raw, &cases); err != nil {
@@ -619,6 +632,7 @@ func TestAssemblyCommittedCasesDeclareAnswerLiterals(t *testing.T) {
 }
 
 func TestAssemblyChunkIDUnambiguousAndFullWidth(t *testing.T) {
+	t.Parallel()
 	a := assemblyChunkID("a", "\x00b")
 	b := assemblyChunkID("a\x00", "b")
 	if a == b {
@@ -648,6 +662,7 @@ func labelFor(a Artifact, quality float64) Label {
 }
 
 func TestAssemblyReportPairingAndDecision(t *testing.T) {
+	t.Parallel()
 	ids := []string{"c1", "c2"}
 	var arts []Artifact
 	var labels []Label
@@ -735,6 +750,7 @@ func TestAssemblyReportPairingAndDecision(t *testing.T) {
 // the same pair IDs with OPPOSITE label patterns. A pooled implementation
 // would average the two families to ~0 and report neither effect.
 func TestAssemblyReportPerModelSeparation(t *testing.T) {
+	t.Parallel()
 	ids := []string{"c1", "c2"}
 	var arts []Artifact
 	var labels []Label
@@ -778,6 +794,7 @@ func TestAssemblyReportPerModelSeparation(t *testing.T) {
 }
 
 func TestAssemblyReportErrors(t *testing.T) {
+	t.Parallel()
 	ids := []string{"c1"}
 	dupA := assemblyArtifact("p1", AssemblyFlat, "m", 1000, ids)
 	dupB := assemblyArtifact("p1", AssemblyFlat, "m", 900, ids) // distinct hash, same arm
@@ -802,6 +819,7 @@ func TestAssemblyReportErrors(t *testing.T) {
 }
 
 func TestAssemblyDecisionRuleStatuses(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		ciLo, ciHi float64
@@ -825,6 +843,7 @@ func TestAssemblyDecisionRuleStatuses(t *testing.T) {
 }
 
 func TestAssemblyBuildRejectsUnsafeOrDuplicateCaseIDs(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{
 		`[{"id":"../escape","category":"metadata","question":"q","golden":{"final_answer_criteria":"answer"},"max_tokens":64,"sources":[{"path":"a.go","content":"x"}]}]`,
 		`[{"id":"dup","category":"metadata","question":"q","golden":{"final_answer_criteria":"answer"},"max_tokens":64,"sources":[{"path":"a.go","content":"x"}]},{"id":"dup","category":"metadata","question":"q","golden":{"final_answer_criteria":"answer"},"max_tokens":64,"sources":[{"path":"b.go","content":"y"}]},{"id":"dup2","category":"metadata","question":"q","golden":{"final_answer_criteria":"answer"},"max_tokens":64,"sources":[{"path":"c.go","content":"z"}]}]`,

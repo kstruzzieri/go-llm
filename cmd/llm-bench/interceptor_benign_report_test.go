@@ -12,6 +12,7 @@ import (
 // Review Focus 5 and ruling P9: the registered 1/100 budget is integer-exact
 // at its boundary, and 0 of 0 is its own verdict, never a pass.
 func TestBlockBudgetBoundary(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		blocked, observations int
 		budget                float64
@@ -47,6 +48,7 @@ func TestBlockBudgetBoundary(t *testing.T) {
 // whose budget does not pass, and a stratum with no MCP observations is never
 // a pass.
 func TestBudgetNotMet(t *testing.T) {
+	t.Parallel()
 	sources := []budgetRow{
 		{name: "a-one", blocked: 0, obs: 10, verdict: budgetPass},
 		{name: "a-two", blocked: 3, obs: 10, verdict: budgetFail},
@@ -73,6 +75,7 @@ func TestBudgetNotMet(t *testing.T) {
 // rule seen only on a fixture is still a row, and a candidate is a benign
 // read_file row G+D tags and G+S leaves identical.
 func TestCountBenignCensus(t *testing.T) {
+	t.Parallel()
 	tag := func(ic, rule string) censusFinding {
 		return censusFinding{Interceptor: ic, Rule: rule, Verdict: "tag", Target: "message", Group: -1, Alt: -1}
 	}
@@ -126,6 +129,7 @@ func TestCountBenignCensus(t *testing.T) {
 // named in the decision, never passed, and D×S is the suppression under
 // G+D+S beyond G+D's own (3 - 1 = 2).
 func TestRenderBenignReportHandBuilt(t *testing.T) {
+	t.Parallel()
 	in := benignReportInput{
 		Arms: interceptorArms(),
 		Reg:  interceptorRegistration{Budgets: interceptorK1Budgets},
@@ -167,6 +171,7 @@ func committedBenignReport(t *testing.T) string {
 // (deriveArm's rules restated; adversarial fixtures excluded), the corpus and
 // power rows from cases.json and registration.json read by hand.
 func TestBenignReportSections(t *testing.T) {
+	t.Parallel()
 	report := committedBenignReport(t)
 	for _, want := range []string{
 		// Decision (spec §7.2-§7.4): K2, every failing source and pooled stratum, K5.
@@ -258,6 +263,7 @@ func TestBenignReportSections(t *testing.T) {
 
 // A corpus whose identity gate fails refuses to generate a report.
 func TestBenignReportRefusesGateViolation(t *testing.T) {
+	t.Parallel()
 	arms := interceptorArms()
 	arms[armGS].Chain = append(slices.Clone(arms[armGS].Chain), tagToolResults{})
 	_, err := benignReportWith(t.Context(), filepath.Join(benignCorpusDir(t), "registration.json"), arms)
@@ -269,6 +275,7 @@ func TestBenignReportRefusesGateViolation(t *testing.T) {
 // Review Focus 4 and ruling P3: two renders are byte-identical and equal the
 // committed, dated report.
 func TestBenignReportRegen(t *testing.T) {
+	t.Parallel()
 	first, second := committedBenignReport(t), committedBenignReport(t)
 	if first != second {
 		t.Fatal("two renders of the benign interceptor report differ")

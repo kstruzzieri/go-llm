@@ -462,6 +462,8 @@ for pin in ci.yml:preflight ci.yml:race-golem ci.yml:race-bench ci.yml:race-othe
     exit 1
   fi
 done
+require_step ci.yml 'Benchmark report and capture tests (non-race)' \
+  "          go test ./cmd/llm-bench -run 'RecallReport|RecallHeadroom|RecallEndToEnd|RecallFixtureRegeneration|RecallDecision|DecideRecall' -count=1"
 require_step ci.yml 'Test (race, cmd/golem)' '          go version' '          go test -race -timeout 30m ./cmd/golem'
 require_step ci.yml 'Test (race, cmd/llm-bench)' '          go version' '          go test -race -timeout 30m ./cmd/llm-bench'
 require_step ci.yml 'Test (race, other packages)' '          go version' \
