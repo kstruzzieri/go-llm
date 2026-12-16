@@ -222,14 +222,31 @@ func TestCanaryMountedAndRenewedTraceProjection(t *testing.T) {
 			sess.sysInputs.projectContext = "project context retained"
 			sess.sysInputs.gitContext = "git context retained"
 			dispatchSlash(t.Context(), io.Discard, sess, "/allow-write")
-			wantDB, pathErr := checkpointDBPath(sess.env(), sess.root)
-			if pathErr != nil || sess.lateStore == nil || sess.lateStore.dbPath != wantDB {
-				t.Fatalf("mounted checkpoint dbPath = %v (err %v), want %q", sess.lateStore, pathErr, wantDB)
+			if sess.lateStore == nil || sess.journal == nil || sess.journal.signer == nil {
+				t.Fatal("/allow-write did not mount a checkpoint store and signed journal")
 			}
-			wantKey := filepath.Join(sess.env()("XDG_DATA_HOME"), "golem", "signing", "agent-ed25519.pem")
-			verifier, keyErr := loadAuditWorkspaceVerifier(wantKey)
-			if keyErr != nil || sess.journal == nil || sess.journal.signer == nil || sess.journal.signer.KeyID() != verifier.KeyID() {
-				t.Fatalf("mounted signing key mismatch: err=%v journal=%v key=%q", keyErr, sess.journal, wantKey)
+
+			// Anchor both expectations to the open session. A missing getenv
+			// injection would otherwise point both sides at TestMain's data home.
+			sessionDir := filepath.Dir(sess.session.dbPath)
+			wantDB, err := checkpointDBPath(testGetenv(filepath.Dir(sessionDir)), sess.root)
+			if err != nil {
+				t.Fatalf("checkpointDBPath for %q failed: %v", sess.root, err)
+			}
+			// SQLite can resolve a symlink in the fixture's temporary path.
+			gotFile, gotErr := os.Stat(sess.lateStore.dbPath)
+			wantFile, wantErr := os.Stat(wantDB)
+			if gotErr != nil || wantErr != nil || !os.SameFile(gotFile, wantFile) {
+				t.Errorf("/allow-write checkpoint DB = %q (stat %v), want %q (stat %v)", sess.lateStore.dbPath, gotErr, wantDB, wantErr)
+			}
+
+			wantKey := filepath.Join(sessionDir, "signing", "agent-ed25519.pem")
+			verifier, err := loadAuditWorkspaceVerifier(wantKey)
+			if err != nil {
+				t.Fatalf("load fixture verifier %q: %v", wantKey, err)
+			}
+			if got, want := sess.journal.signer.KeyID(), verifier.KeyID(); got != want {
+				t.Errorf("/allow-write signing key ID = %q, want %q from %q", got, want, wantKey)
 			}
 			traced, dir := newTracingSession(t, caller)
 			sess.obs = traced.obs
@@ -243,7 +260,7 @@ func TestCanaryMountedAndRenewedTraceProjection(t *testing.T) {
 				caller.content = "ok"
 				fragment = canaryFragmentB
 			}
-			_, err := runOnce(t.Context(), io.Discard, nil, sess, "ordinary goal", nil)
+			_, err = runOnce(t.Context(), io.Discard, nil, sess, "ordinary goal", nil)
 			if err != nil {
 				t.Fatalf("mounted ordinary turn = %v, want success", err)
 			}
