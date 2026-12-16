@@ -1090,7 +1090,10 @@ func TestRecallBuildWorkersCancellation(t *testing.T) {
 							timer := time.NewTimer(5 * time.Second)
 							defer timer.Stop()
 							select {
-							case <-done:
+							case err := <-done:
+								if !errors.Is(err, ctx.Err()) {
+									t.Errorf("build returned %v during cleanup, want %v", err, ctx.Err())
+								}
 							case <-timer.C:
 								t.Errorf("timed out joining canceled build goroutine")
 							}
