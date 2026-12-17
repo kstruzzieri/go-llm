@@ -76,7 +76,8 @@ Run the full suite directly on the host. This includes all `pre-push` checks plu
 scripts/ci-local --mode full
 ```
 
-Run only the security-contract phase (about two seconds warm). The GitHub
+Run only the security phase (the hardening-contract aggregate plus the
+containment inventory check; about 30 seconds warm on an M3 Max). The GitHub
 `Lint & Checks` job, which the required `Lint & Test` check depends on, runs this
 same mode, so the gate is enforced server-side even
 when the local hook is bypassed:
@@ -176,6 +177,10 @@ go run ./internal/containmentinv/check -inventory docs/security/containment-inve
 `$evidence_out` is a fresh `mktemp` file under `$TMPDIR`, or the path
 `--evidence-out` names (the CI job passes `$RUNNER_TEMP/containment-linux-host.json`);
 `ci-local` prints it as `containment evidence: <path>` after the check passes.
+`-jobs` sets how many package runs execute at once (`0`, the default, runs 2
+packages at once for `linux-host` and `darwin-host` and 1 for every other
+profile; negative values fail before any package starts). `-jobs` does not
+enter the evidence `flags`, and results are still reported in plan order.
 
 The inventory lint checks non-scenario refs for a structural path from the named top-level test
 to the marked function, including helper calls, registered function values,
@@ -219,9 +224,10 @@ recorded event streams; no ordinary package test launches `go test`.
 
 Each profile's `-timeout` lives in the inventory: 120 s for every profile. It
 is a hang bound, not a performance budget. The slowest package measured
-locally (`./cmd/golem`) took 3.6 s wall on an M3 Max, but GitHub runners and
-Docker on macOS are several times slower and the bwrap and Windows runs were
-never measured; tighten the bound from the `Elapsed` that CI runs report.
+locally (`./agent/tools`) takes about 30 s wall on an M3 Max, and GitHub
+runners and Docker on macOS can be several times slower; tighten the bound
+from wall time rather than the `Elapsed` of a test with parallel subtests,
+which leaves out the time spent waiting for them.
 
 Each run writes evidence JSON, on failure too (with `failures`). It is CI
 output, never committed. Evidence is identity-stamped and, in a git checkout,
@@ -442,7 +448,7 @@ platform and capabilities:
 | `linux-host` | `Lint & Checks`, `Security contracts` step (through `ci-local`); the Docker pre-push hook; manual `ci-local` on Linux | no skips |
 | `bwrap` | `Linux Sandbox (bwrap)`, `Containment inventory (bwrap)` | `GO_LLM_REQUIRE_BWRAP=1` |
 | `agentflow-integration` | `Agentflow compatibility`, inside both the installed and source steps | `-tags agentflow_integration`; a separate step would lack the venv or `AGENTFLOW_SRC`, and its required tests would skip |
-| `windows` | `Windows SQLite URIs`, `Containment inventory (windows)` | no mandatory rows yet: every listed leaf is skip-allowed (`caps: bash`, Git Bash on the runner's PATH; the exec and unix scenarios skip for `capability:exec` or `capability:unix`) |
+| `windows` | `Windows SQLite URIs`, `Containment inventory (windows)` | `GITMETA-BUILDERS` and `GITMETA-PREVIEW` make 13 `./agent/tools` leaves mandatory (`windows 13 leaves passed`); the exec and unix scenarios are skip-allowed for `capability:exec` or `capability:unix` (`caps: bash`, Git Bash on the runner's PATH) |
 | `darwin-host` | `macOS Compile Smoke`, `Containment inventory (darwin-host)`; manual `ci-local` on macOS | only the pinned `TestHarnessPlanUnverifiedSpelling=capability:linux` skip |
 | `seatbelt` | `macOS Compile Smoke`, `Containment inventory (seatbelt)` | `GO_LLM_REQUIRE_SEATBELT=1`, no race |
 
