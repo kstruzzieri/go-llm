@@ -29,6 +29,7 @@ import (
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
+	"github.com/kstruzzieri/go-llm/internal/testtemp"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -82,6 +83,7 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	removeTemp := testtemp.Use()
 	dir, err := os.MkdirTemp("", "golem-test-data-*")
 	if err != nil {
 		panic(err)
@@ -106,6 +108,7 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	_ = os.RemoveAll(dir)
+	removeTemp()
 	os.Exit(code)
 }
 

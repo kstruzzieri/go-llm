@@ -9,6 +9,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -25,28 +26,50 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/internal/containmentinv"
+	"golang.org/x/sync/errgroup"
 )
 
 func main() {
 	inventory := flag.String("inventory", "", "inventory JSON (docs/security/containment-inventory.json)")
 	profile := flag.String("profile", "", "inventory profile to run")
 	evidenceOut := flag.String("evidence-out", "", "evidence JSON path; stdout when empty")
+	jobs := flag.Int("jobs", 0, "package runs at once; 0 picks the profile's default")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	ev, err := check(ctx, *inventory, *profile)
+	ev := containmentinv.Evidence{Profile: *profile, Commit: "unknown", Dirty: true}
+	err := unsetGitLocation(ctx)
+	if err == nil {
+		ev, err = check(ctx, *inventory, *profile, resolveJobs(*jobs, *profile), goTest)
+	}
 	stop()
+	os.Exit(report(os.Stderr, ev, err, *evidenceOut))
+}
+
+// report writes the evidence, on failure too, and returns the exit status. A
+// failed check and a failed evidence write are each printed.
+func report(w io.Writer, ev containmentinv.Evidence, err error, evidenceOut string) int {
 	if err != nil {
-		ev.Failures = append(ev.Failures, err.Error())
+		appendFailure(&ev, err.Error())
 	}
-	if werr := writeEvidence(ev, *evidenceOut); err == nil {
-		err = werr
+	werr := writeEvidence(ev, evidenceOut)
+	for _, e := range []error{err, werr} {
+		if e != nil {
+			_, _ = fmt.Fprintf(w, "containment check: %v\n", e)
+		}
 	}
-	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "containment check: %v\n", err)
-		os.Exit(1)
+	if err != nil || werr != nil {
+		return 1
 	}
-	_, _ = fmt.Fprintf(os.Stderr, "containment check: %s %d leaves passed (tree %s commit %s source_digest %s)\n",
+	_, _ = fmt.Fprintf(w, "containment check: %s %d leaves passed (tree %s commit %s source_digest %s)\n",
 		ev.Profile, len(ev.Executed), orNone(ev.Tree), orNone(ev.Commit), orNone(ev.SourceDigest))
+	return 0
+}
+
+// singleLine normalizes CR/LF so every evidence failure entry stays one line.
+var singleLine = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+func appendFailure(ev *containmentinv.Evidence, msg string) {
+	ev.Failures = append(ev.Failures, singleLine.Replace(msg))
 }
 
 // orNone prints an empty identity field, such as a manual run's tree, as none.
@@ -57,9 +80,43 @@ func orNone(s string) string {
 	return s
 }
 
-func check(ctx context.Context, invPath, profile string) (containmentinv.Evidence, error) {
+// resolveJobs turns -jobs 0 into the profile's default: two for the host
+// profiles, which run six or seven packages, one for every other.
+func resolveJobs(jobs int, profile string) int {
+	if jobs != 0 {
+		return jobs
+	}
+	switch profile {
+	case "linux-host", "darwin-host":
+		return 2
+	}
+	return 1
+}
+
+// unsetGitLocation drops the variables that point git at another repository,
+// so the source identity and every package run use the folder they name.
+func unsetGitLocation(ctx context.Context) error {
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--local-env-vars")
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("containmentinv: git rev-parse --local-env-vars: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	for _, name := range strings.Fields(string(out)) {
+		if err := os.Unsetenv(name); err != nil {
+			return fmt.Errorf("containmentinv: unset %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func check(ctx context.Context, invPath, profile string, jobs int, run pkgRunner) (containmentinv.Evidence, error) {
 	// Until the source identity is bound, failure evidence is a manual run's.
 	ev := containmentinv.Evidence{Profile: profile, Commit: "unknown", Dirty: true}
+	if jobs < 1 {
+		return ev, fmt.Errorf("-jobs must not be negative")
+	}
 	data, err := os.ReadFile(invPath)
 	if err != nil {
 		return ev, fmt.Errorf("containmentinv: read inventory: %w", err)
@@ -94,29 +151,47 @@ func check(ctx context.Context, invPath, profile string) (containmentinv.Evidenc
 		return ev, err // CI and hook evidence is clean or absent; a manual run stays dirty
 	}
 
-	failed := 0
-	for _, r := range runs {
-		if err := ctx.Err(); err != nil {
-			return ev, fmt.Errorf("profile %s: %w", profile, err) // interrupted: do not run the rest against a dead context
+	type result struct {
+		out      []byte
+		err      error
+		finished bool // false: never started, or killed by the cancellation
+	}
+	results := make([]result, len(runs))
+	var g errgroup.Group // no shared context: one failed package never stops the rest
+	g.SetLimit(jobs)
+	for i, r := range runs {
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return nil // SetLimit may have held this run back until after the cancel
+			}
+			out, err := run(ctx, ev.Flags, r)
+			results[i] = result{out, err, err == nil || ctx.Err() == nil}
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	// Plan order is sorted by package, then leaf, so ev.Executed is too.
+	failed, interrupted := 0, 0
+	for i, r := range runs {
+		res := results[i]
+		if !res.finished {
+			interrupted++
+			continue
 		}
-		args := append(append([]string{"test"}, ev.Flags...), "-run", r.Pattern, r.Package)
-		cmd := exec.CommandContext(ctx, "go", args...)
-		cmd.Stderr = os.Stderr
-		cmd.WaitDelay = 10 * time.Second // a test binary holding stdout open past cancellation
-		out, runErr := cmd.Output()
-		executed, errs := containmentinv.DecideRun(out, runErr, r.Leaves, p.AllowedSkips)
+		executed, errs := containmentinv.DecideRun(res.out, res.err, r.Leaves, p.AllowedSkips)
 		if len(errs) > 0 {
 			failed++
-			if events, decodeErr := containmentinv.DecodeEvents(out); decodeErr != nil {
+			if events, decodeErr := containmentinv.DecodeEvents(res.out); decodeErr != nil {
 				// Not a complete test stream (a build failure, a text
 				// line): show it as captured.
-				_, _ = os.Stderr.Write(out)
+				_, _ = os.Stderr.Write(res.out)
 			} else {
 				failureOutput(os.Stderr, events)
 			}
 			for _, err := range errs {
 				_, _ = fmt.Fprintf(os.Stderr, "containment check: %s: %v\n", r.Package, err)
-				ev.Failures = append(ev.Failures, r.Package+": "+err.Error())
+				appendFailure(&ev, r.Package+": "+err.Error())
 			}
 			continue
 		}
@@ -124,11 +199,27 @@ func check(ctx context.Context, invPath, profile string) (containmentinv.Evidenc
 			ev.Executed = append(ev.Executed, r.Package+" "+leaf)
 		}
 	}
-	if failed > 0 {
+	switch {
+	case interrupted > 0:
+		return ev, fmt.Errorf("profile %s: %d of %d package runs failed, %d not finished: %w", profile, failed, len(runs), interrupted, ctx.Err())
+	case failed > 0:
 		return ev, fmt.Errorf("profile %s: %d of %d package runs failed", profile, failed, len(runs))
 	}
-	slices.Sort(ev.Executed)
 	return ev, nil
+}
+
+// pkgRunner runs one package and returns its complete stdout. Runs share flags
+// and r's slices, so a runner must not modify them.
+type pkgRunner func(ctx context.Context, flags []string, r containmentinv.PackageRun) ([]byte, error)
+
+// goTest is the real pkgRunner. stderr stays live: under -json, go test puts
+// build and test output on stdout, so stderr carries only the go command's own
+// messages.
+func goTest(ctx context.Context, flags []string, r containmentinv.PackageRun) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "go", slices.Concat([]string{"test"}, flags, []string{"-run", r.Pattern, r.Package})...)
+	cmd.Stderr = os.Stderr
+	cmd.WaitDelay = 10 * time.Second // a test binary holding stdout open past cancellation
+	return cmd.Output()
 }
 
 // failureOutput prints the build output, and the output of the package and

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/kstruzzieri/go-llm/internal/testtemp"
 )
 
 // platformTestSetup makes the test process a clean native-sandbox parent. CI
@@ -75,7 +77,10 @@ func TestMain(m *testing.M) {
 		os.Exit(helperMain(os.Args[2:]))
 	}
 	platformTestSetup()
-	os.Exit(m.Run())
+	removeTemp := testtemp.Use()
+	code := m.Run()
+	removeTemp()
+	os.Exit(code)
 }
 
 // helperMain handles hermetic helper sub-commands:
