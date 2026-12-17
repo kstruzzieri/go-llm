@@ -4,7 +4,10 @@ set -euo pipefail
 script_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd "$script_dir/.." && pwd -P)"
 # The go stub logs the target platform; start every run on the host's.
-unset GOOS GOARCH CGO_ENABLED
+unset GOOS GOARCH CGO_ENABLED CI_LOCAL_SMOKE_JOBS GOMAXPROCS \
+  CI_LOCAL_TEST_COMPILE_STATUS CI_LOCAL_SMOKE_GOMAXPROCS_LOG \
+  CI_LOCAL_SMOKE_BLOCK_DIR CI_LOCAL_SMOKE_OVERLAP_DIR \
+  CI_LOCAL_SMOKE_BARRIER_TARGET CI_LOCAL_SMOKE_WARN CI_LOCAL_SMOKE_FAIL_SPEC
 if ! grep -Fq 'run: golangci-lint fmt --diff' "$repo_root/.github/workflows/ci.yml"; then
   printf 'GitHub CI is missing the all-file formatting gate\n' >&2
   exit 1
@@ -153,13 +156,11 @@ require_step darwin-smoke.yml 'Declared toolchain roots' '        shell: bash' \
   "          if grep -q -- '--- SKIP' $roots_log; then" \
   "          passed=\$(grep -cE -- '^--- PASS: Test' $roots_log || true)" \
   '          if [ "$passed" -ne 3 ]; then'
-# The full-mode expectations below pin ci-local's copy of these builds and vets.
-for platform in windows freebsd "darwin GOARCH=amd64" "darwin GOARCH=arm64"; do
-  if ! grep -Fxq "          GOOS=$platform go vet ./..." "$repo_root/.github/workflows/ci.yml"; then
-    printf 'GitHub CI is missing the %s cross-platform vet\n' "$platform" >&2
-    exit 1
-  fi
-done
+# GitHub CI delegates its cross-platform compile smoke to ci-local so both
+# share one matrix and bounded worker runner. The hermetic tests below pin
+# ci-local's exact 4 vets and 6 release-binary builds against .goreleaser.yaml.
+require_step ci.yml 'Cross-platform compile smoke' \
+  '        run: ./scripts/ci-local --mode compile-smoke'
 # The smoke builds link every binary GoReleaser ships, in .goreleaser.yaml's
 # order, so adding a release binary fails here until the smoke builds it too.
 release_mains="$(sed -n 's/^[[:space:]]*main:[[:space:]]*//p' "$repo_root/.goreleaser.yaml" | tr -d '\r' | tr '\n' ' ')"
@@ -194,12 +195,6 @@ if ! check_release_matrix "$repo_root/.goreleaser.yaml"; then
   printf '.goreleaser.yaml release matrix changed; update the compile smoke builds\n' >&2
   exit 1
 fi
-for platform in windows "windows GOARCH=arm64" "linux GOARCH=amd64" "linux GOARCH=arm64" "darwin GOARCH=amd64" "darwin GOARCH=arm64"; do
-  if ! grep -Fxq "          GOOS=$platform go build -buildvcs=false -o /dev/null $release_mains" "$repo_root/.github/workflows/ci.yml"; then
-    printf 'GitHub CI is missing the %s release-binary build\n' "$platform" >&2
-    exit 1
-  fi
-done
 # Compare the active pins without maintaining a second list of versions.
 # The digest's provenance still needs a registry check when upgrading.
 toolchain="$(sed -n 's/^toolchain go//p' "$repo_root/go.mod")"
@@ -256,9 +251,10 @@ done
 # Anchored (-x) so a commented-out line cannot satisfy the pin.
 grep -Fxq 'CMD ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_root/Dockerfile.ci"
 grep -Fxq '    command: ["./scripts/ci-local", "--mode", "pre-push"]' "$repo_root/docker-compose.ci.yml"
-# The hook's forwarded source identity must reach the container (#452).
+# The hook's forwarded source identity and smoke worker setting must reach the container (#452).
 grep -Fxq '      - GO_LLM_CI_TREE' "$repo_root/docker-compose.ci.yml"
 grep -Fxq '      - GO_LLM_CI_COMMIT' "$repo_root/docker-compose.ci.yml"
+grep -Fxq '      - CI_LOCAL_SMOKE_JOBS' "$repo_root/docker-compose.ci.yml"
 
 tmp="$(mktemp -d)"
 tmp="$(cd "$tmp" && pwd -P)"
@@ -559,6 +555,10 @@ if [ "${GOROOT+x}" = x ] || [ "${GOFLAGS-}" != ' ' ]; then
   printf 'go received caller toolchain overrides\n' >&2
   exit 39
 fi
+if [ -n "${GOOS-}" ] && (: >&3) 2>/dev/null; then
+  printf 'go inherited open semaphore FD 3\n' >&2
+  exit 40
+fi
 args=$*
 # The checker's evidence path: a fresh, empty mktemp file under TMPDIR logs as
 # <mktemp>; the raw path goes to a side file so a test can match the path
@@ -577,6 +577,71 @@ case "$args" in
     ;;
 esac
 printf '%s|%s%s\n' "$PWD" "${GOOS:+GOOS=$GOOS GOARCH=${GOARCH-} CGO_ENABLED=${CGO_ENABLED-} }" "$args" >>"$CI_LOCAL_TEST_LOG"
+if [ -n "${GOOS-}" ] && [ -n "${CI_LOCAL_SMOKE_GOMAXPROCS_LOG-}" ]; then
+  printf '%s/%s|%s\n' "$GOOS" "${GOARCH-}" "${GOMAXPROCS-unset}" >>"$CI_LOCAL_SMOKE_GOMAXPROCS_LOG"
+fi
+if [ -n "${GOOS-}" ] && [ -n "${CI_LOCAL_SMOKE_BLOCK_DIR-}" ]; then
+  printf '%s\n' "$$" >>"$CI_LOCAL_SMOKE_BLOCK_DIR/pids"
+  while :; do sleep 1; done
+fi
+if [ -n "${GOOS-}" ] && [ -n "${CI_LOCAL_SMOKE_OVERLAP_DIR-}" ]; then
+  ov="$CI_LOCAL_SMOKE_OVERLAP_DIR"
+  while ! mkdir "$ov/lock" 2>/dev/null; do sleep 0.01; done
+  : >"$ov/active.$$"
+  : >"$ov/started.$$"
+  active=0
+  for _f in "$ov"/active.*; do
+    [ -e "$_f" ] && active=$((active + 1))
+  done
+  prev_peak=0
+  if [ -f "$ov/peak" ]; then
+    prev_peak="$(cat "$ov/peak")"
+  fi
+  if [ "$active" -gt "$prev_peak" ]; then
+    printf '%s\n' "$active" >"$ov/peak"
+  fi
+  rmdir "$ov/lock"
+  if [ -n "${CI_LOCAL_SMOKE_BARRIER_TARGET-}" ]; then
+    waited=0
+    while [ ! -e "$ov/released" ]; do
+      started=0
+      for _f in "$ov"/started.*; do
+        [ -e "$_f" ] && started=$((started + 1))
+      done
+      if [ "$started" -ge "$CI_LOCAL_SMOKE_BARRIER_TARGET" ]; then
+        : >"$ov/released"
+        break
+      fi
+      waited=$((waited + 1))
+      if [ "$waited" -gt 250 ]; then
+        break
+      fi
+      sleep 0.02
+    done
+    sleep 0.05
+  fi
+  while ! mkdir "$ov/lock" 2>/dev/null; do sleep 0.01; done
+  rm -f "$ov/active.$$"
+  rmdir "$ov/lock"
+fi
+if [ -n "${GOOS-}" ] && [ -n "${CI_LOCAL_SMOKE_WARN-}" ] && [ "$GOOS/${GOARCH-}" = "$CI_LOCAL_SMOKE_WARN" ]; then
+  printf 'stub: warning for %s\n' "$CI_LOCAL_SMOKE_WARN"
+fi
+if [ -n "${GOOS-}" ] && [ -n "${CI_LOCAL_SMOKE_FAIL_SPEC-}" ]; then
+  old_ifs=$IFS
+  IFS=';'
+  for spec in $CI_LOCAL_SMOKE_FAIL_SPEC; do
+    IFS=$old_ifs
+    case "$spec" in
+      "$GOOS/${GOARCH-}:$1:"*)
+        code="${spec##*:}"
+        printf 'stub: injected failure for %s/%s %s\n' "$GOOS" "${GOARCH-}" "$1" >&2
+        exit "$code"
+        ;;
+    esac
+  done
+  IFS=$old_ifs
+fi
 case "$*" in
   'test -list ^TestHardeningContracts$ ./agent')
     printf 'stub: security discovery\n' >&2
@@ -597,6 +662,12 @@ case "$*" in
     ;;
   'test -race -timeout 30m ./...')
     exit "$CI_LOCAL_RACE_STATUS"
+    ;;
+  'test -run ^$ ./...')
+    if [ -n "${CI_LOCAL_TEST_COMPILE_STATUS-}" ] && [ "$CI_LOCAL_TEST_COMPILE_STATUS" -ne 0 ]; then
+      printf 'stub: host test-compile failure\n' >&2
+      exit "$CI_LOCAL_TEST_COMPILE_STATUS"
+    fi
     ;;
   *TestHardeningContracts*)
     printf 'stub: unexpected security invocation: %s\n' "$*" >&2
@@ -716,6 +787,21 @@ assert_scope_notice() {
 # -hardening-budget is the only switch for the aggregate's wall-clock budget;
 # pinning it here keeps ci-local from silently dropping enforcement.
 write_expected() {
+  if [ "$2" = compile-smoke ]; then
+    cat >"$tmp/$1" <<EOF
+$module|GOOS=windows GOARCH=amd64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
+$module|GOOS=windows GOARCH=amd64 CGO_ENABLED=0 vet ./...
+$module|GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
+$module|GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 vet ./...
+$module|GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
+$module|GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 vet ./...
+$module|GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 vet ./...
+$module|GOOS=windows GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
+$module|GOOS=linux GOARCH=amd64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
+$module|GOOS=linux GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
+EOF
+    return
+  fi
   cat >"$tmp/$1" <<EOF
 $module|test -list ^TestHardeningContracts$ ./agent
 $module|test -count=1 -timeout 60s -v -run ^TestHardeningContracts$ ./agent -args -hardening-budget
@@ -734,23 +820,63 @@ EOF
 $module|test -run ^$ ./...
 $module|GOOS=windows GOARCH=amd64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
 $module|GOOS=windows GOARCH=amd64 CGO_ENABLED=0 vet ./...
-$module|GOOS=windows GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
-$module|GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 vet ./...
-$module|GOOS=linux GOARCH=amd64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
-$module|GOOS=linux GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
 $module|GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
 $module|GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 vet ./...
 $module|GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
 $module|GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 vet ./...
+$module|GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 vet ./...
+$module|GOOS=windows GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
+$module|GOOS=linux GOARCH=amd64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
+$module|GOOS=linux GOARCH=arm64 CGO_ENABLED=0 build -buildvcs=false -o /dev/null $release_mains
 EOF
   fi
 }
 
 write_expected expected-security security
+write_expected expected-compile-smoke compile-smoke
 write_expected expected-pre-push pre-push
 write_expected expected-full full
+LC_ALL=C sort "$tmp/expected-compile-smoke" >"$tmp/expected-compile-smoke.sorted"
 # A failed aggregate stops ci-local before the containment check.
 head -n 2 "$tmp/expected-security" >"$tmp/expected-aggregate"
+
+# assert_compile_smoke_log LOG: verifies the exact multiset of 10 cross-platform
+# commands (against .goreleaser.yaml's release_mains) and build-before-vet
+# ordering within each paired platform lane.
+assert_compile_smoke_log() {
+  LC_ALL=C sort "$1" >"$tmp/got-compile-smoke.sorted"
+  diff -u "$tmp/expected-compile-smoke.sorted" "$tmp/got-compile-smoke.sorted"
+  if ! awk '
+    /\|GOOS=windows GOARCH=amd64 CGO_ENABLED=0 build / { wb = NR }
+    /\|GOOS=windows GOARCH=amd64 CGO_ENABLED=0 vet / { wv = NR }
+    /\|GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 build / { dab = NR }
+    /\|GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 vet / { dav = NR }
+    /\|GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 build / { drb = NR }
+    /\|GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 vet / { drv = NR }
+    END { exit !(wb > 0 && wv > wb && dab > 0 && dav > dab && drb > 0 && drv > drb) }
+  ' "$1"; then
+    printf 'compile smoke log violated build-before-vet ordering:\n' >&2
+    cat "$1" >&2
+    exit 1
+  fi
+}
+
+# assert_mode_log MODE EXPECTED LOG: exact sequential diff for non-full modes;
+# for full mode, exact prefix order through host `go test -run ^$ ./...` plus
+# exact compile-smoke multiset and per-platform build-before-vet ordering.
+assert_mode_log() {
+  if [ "$1" = full ]; then
+    head -n 7 "$2" >"$tmp/want-full-prefix"
+    head -n 7 "$3" >"$tmp/got-full-prefix"
+    diff -u "$tmp/want-full-prefix" "$tmp/got-full-prefix"
+    tail -n +8 "$3" >"$tmp/got-full-smoke"
+    assert_compile_smoke_log "$tmp/got-full-smoke"
+  elif [ "$1" = compile-smoke ]; then
+    assert_compile_smoke_log "$3"
+  else
+    diff -u "$2" "$3"
+  fi
+}
 
 run_ci default
 assert_status default 0
@@ -786,7 +912,11 @@ diff -u "$tmp/expected-pre-push" "$tmp/hostile-cdpath.log"
 
 run_ci full --mode full
 assert_status full 0
-diff -u "$tmp/expected-full" "$tmp/full.log"
+assert_mode_log full "$tmp/expected-full" "$tmp/full.log"
+
+run_ci compile-smoke --mode compile-smoke
+assert_status compile-smoke 0
+assert_compile_smoke_log "$tmp/compile-smoke.log"
 
 run_ci security --mode security
 assert_status security 0
@@ -800,7 +930,7 @@ for mode in security pre-push full; do
   run_ci "darwin-$mode" --mode "$mode"
   assert_status "darwin-$mode" 0
   sed 's/-profile linux-host /-profile darwin-host /' "$tmp/expected-$mode" >"$tmp/expected-darwin-$mode"
-  diff -u "$tmp/expected-darwin-$mode" "$tmp/darwin-$mode.log"
+  assert_mode_log "$mode" "$tmp/expected-darwin-$mode" "$tmp/darwin-$mode.log"
   containment_status=41
   run_ci "darwin-containment-failure-$mode" --mode "$mode"
   assert_status "darwin-containment-failure-$mode" 41
@@ -851,7 +981,10 @@ test ! -s "$tmp/evidence-out-missing.log"
 caller_goroot=/poisoned
 run_ci poisoned-goroot --mode full
 assert_status poisoned-goroot 0
-diff -u "$tmp/expected-full" "$tmp/poisoned-goroot.log"
+assert_mode_log full "$tmp/expected-full" "$tmp/poisoned-goroot.log"
+run_ci poisoned-goroot-smoke --mode compile-smoke
+assert_status poisoned-goroot-smoke 0
+assert_compile_smoke_log "$tmp/poisoned-goroot-smoke.log"
 caller_goroot=''
 
 # A successful process must also report the exact top-level test and its
@@ -914,7 +1047,7 @@ $skip_line"
     --- SKIP: TestHardeningContracts/ZT-606_#435_retrieval_screening (0.00s)'
   run_ci "deferred-$mode" --mode "$mode"
   assert_status "deferred-$mode" 0
-  diff -u "$tmp/expected-$mode" "$tmp/deferred-$mode.log"
+  assert_mode_log "$mode" "$tmp/expected-$mode" "$tmp/deferred-$mode.log"
 done
 security_output="$passing_output"
 
@@ -1070,6 +1203,411 @@ run_ci_as_root root-security --mode security
 assert_status root-security 0
 write_expected expected-root-security security
 diff -u "$tmp/expected-root-security" "$tmp/root-security.log"
+run_ci_as_root root-compile-smoke --mode compile-smoke
+assert_status root-compile-smoke 0
+assert_compile_smoke_log "$tmp/root-compile-smoke.log"
+
+# Compile-smoke mode requires neither golangci-lint nor python3, and rejects
+# --evidence-out (which only applies to modes that run containmentinv/check).
+mkdir -p "$tmp/smoke-only-bin"
+for stub in go uname; do
+  ln -s "$tmp/bin/$stub" "$tmp/smoke-only-bin/$stub"
+done
+for cmd in bash sh dirname grep id mktemp mkfifo rm cat; do
+  ln -s "$(command -v "$cmd")" "$tmp/smoke-only-bin/$cmd"
+done
+ci_path="$tmp/smoke-only-bin"
+run_ci compile-smoke-minimal-path --mode compile-smoke
+assert_status compile-smoke-minimal-path 0
+assert_compile_smoke_log "$tmp/compile-smoke-minimal-path.log"
+unset ci_path
+
+run_ci compile-smoke-evidence-rejected --mode compile-smoke --evidence-out "$tmp/unused.json"
+assert_status compile-smoke-evidence-rejected 2
+grep -Fxq 'ci-local: --evidence-out is not supported in compile-smoke mode' "$tmp/compile-smoke-evidence-rejected.out"
+test ! -s "$tmp/compile-smoke-evidence-rejected.log"
+
+# CI_LOCAL_SMOKE_JOBS must reject empty, zero, leading-zero, negative,
+# non-decimal, and out-of-range values before running any Go or lint command.
+bad_idx=0
+for bad_jobs in '' '0' '02' '08' '-1' 'abc' '2.5' '65' '99999999999999999999'; do
+  bad_idx=$((bad_idx + 1))
+  for mode in full compile-smoke; do
+    : >"$tmp/bad-jobs-$bad_idx-$mode.log"
+    set +e
+    (
+      cd "$tmp/outside"
+      unset GOROOT
+      GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+        CI_LOCAL_SMOKE_JOBS="$bad_jobs" \
+        CI_LOCAL_TEST_LOG="$tmp/bad-jobs-$bad_idx-$mode.log" \
+        CI_LOCAL_DISCOVERY_OUTPUT="$discovery_output" \
+        CI_LOCAL_DISCOVERY_STATUS="$discovery_status" \
+        CI_LOCAL_DISCOVERY_ERROR="$discovery_error" \
+        CI_LOCAL_SECURITY_STATUS="$security_status" \
+        CI_LOCAL_SECURITY_OUTPUT="$security_output" \
+        CI_LOCAL_RACE_STATUS="$race_status" \
+        CI_LOCAL_CONTAINMENT_STATUS="$containment_status" \
+        CI_LOCAL_HOST_NAME="$host_name" \
+        "$module/scripts/ci-local" --mode "$mode"
+    ) >"$tmp/bad-jobs-$bad_idx-$mode.out" 2>&1
+    ci_status=$?
+    set -e
+    assert_status "bad-jobs-$bad_idx-$mode" 2
+    grep -Fq 'ci-local: CI_LOCAL_SMOKE_JOBS must be a positive decimal integer 1..64' "$tmp/bad-jobs-$bad_idx-$mode.out"
+    test ! -s "$tmp/bad-jobs-$bad_idx-$mode.log"
+  done
+done
+
+# CI_LOCAL_SMOKE_JOBS=1 runs deterministically in LPT lane order and leaves
+# GOMAXPROCS untouched. Values > 7 (up to 64) are accepted and clamped to 7.
+: >"$tmp/smoke-j1.log"
+: >"$tmp/smoke-j1.gmp"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=1 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-j1.log" \
+    CI_LOCAL_SMOKE_GOMAXPROCS_LOG="$tmp/smoke-j1.gmp" \
+    CI_LOCAL_SMOKE_WARN=freebsd/amd64 \
+    "$module/scripts/ci-local" --mode compile-smoke
+) >"$tmp/smoke-j1.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-j1 0
+diff -u "$tmp/expected-compile-smoke" "$tmp/smoke-j1.log"
+grep -Fxq 'stub: warning for freebsd/amd64' "$tmp/smoke-j1.out"
+if grep -qv '|unset$' "$tmp/smoke-j1.gmp"; then
+  printf 'smoke-j1 unexpectedly overrode GOMAXPROCS:\n' >&2
+  cat "$tmp/smoke-j1.gmp" >&2
+  exit 1
+fi
+
+: >"$tmp/smoke-j8.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=8 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-j8.log" \
+    "$module/scripts/ci-local" --mode compile-smoke
+) >"$tmp/smoke-j8.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-j8 0
+assert_compile_smoke_log "$tmp/smoke-j8.log"
+
+# Per-lane GOMAXPROCS budgeting divides effective CPUs across parallel workers
+# when caller GOMAXPROCS is unset, and preserves explicit caller GOMAXPROCS.
+mkdir -p "$tmp/nproc4-bin"
+cat >"$tmp/nproc4-bin/nproc" <<'STUB'
+#!/usr/bin/env sh
+printf '4\n'
+STUB
+chmod +x "$tmp/nproc4-bin/nproc"
+: >"$tmp/smoke-gmp-auto.log"
+: >"$tmp/smoke-gmp-auto.gmp"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/nproc4-bin:$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=2 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-gmp-auto.log" \
+    CI_LOCAL_SMOKE_GOMAXPROCS_LOG="$tmp/smoke-gmp-auto.gmp" \
+    "$module/scripts/ci-local" --mode compile-smoke
+) >"$tmp/smoke-gmp-auto.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-gmp-auto 0
+# On Linux with a cgroup v2 quota smaller than 4 this could be 1; on macOS and
+# unthrottled 4+ CPU Linux it is 2. Either way it must be bounded (1 or 2).
+if grep -Eqv '\|[12]$' "$tmp/smoke-gmp-auto.gmp" || [ "$(wc -l <"$tmp/smoke-gmp-auto.gmp" | tr -d ' ')" -ne 10 ]; then
+  printf 'smoke-gmp-auto did not budget GOMAXPROCS across all 10 commands:\n' >&2
+  cat "$tmp/smoke-gmp-auto.gmp" >&2
+  exit 1
+fi
+
+: >"$tmp/smoke-gmp-caller.log"
+: >"$tmp/smoke-gmp-caller.gmp"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT
+  GOFLAGS="$caller_goflags" GOMAXPROCS=3 PATH="$tmp/nproc4-bin:$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=2 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-gmp-caller.log" \
+    CI_LOCAL_SMOKE_GOMAXPROCS_LOG="$tmp/smoke-gmp-caller.gmp" \
+    "$module/scripts/ci-local" --mode compile-smoke
+) >"$tmp/smoke-gmp-caller.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-gmp-caller 0
+if grep -qv '|3$' "$tmp/smoke-gmp-caller.gmp"; then
+  printf 'smoke-gmp-caller clobbered caller GOMAXPROCS=3:\n' >&2
+  cat "$tmp/smoke-gmp-caller.gmp" >&2
+  exit 1
+fi
+
+# Prove real concurrent overlap AND strict concurrency upper bound at jobs=2.
+ov_dir="$tmp/smoke-overlap"
+mkdir -p "$ov_dir"
+: >"$tmp/smoke-overlap.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=2 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-overlap.log" \
+    CI_LOCAL_SMOKE_OVERLAP_DIR="$ov_dir" \
+    CI_LOCAL_SMOKE_BARRIER_TARGET=2 \
+    "$module/scripts/ci-local" --mode compile-smoke
+) >"$tmp/smoke-overlap.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-overlap 0
+assert_compile_smoke_log "$tmp/smoke-overlap.log"
+peak_overlap="$(cat "$ov_dir/peak")"
+if [ "$peak_overlap" -ne 2 ]; then
+  printf 'smoke-overlap: peak concurrent lanes was %s, want 2\n' "$peak_overlap" >&2
+  exit 1
+fi
+
+# Host `go test -run ^$ ./...` failure in --mode full stops before any
+# cross-platform compile-smoke lane starts and preserves exit status.
+: >"$tmp/smoke-host-prereq-fail.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-host-prereq-fail.log" \
+    CI_LOCAL_DISCOVERY_OUTPUT="$discovery_output" \
+    CI_LOCAL_DISCOVERY_STATUS="$discovery_status" \
+    CI_LOCAL_DISCOVERY_ERROR="$discovery_error" \
+    CI_LOCAL_SECURITY_STATUS="$security_status" \
+    CI_LOCAL_SECURITY_OUTPUT="$security_output" \
+    CI_LOCAL_RACE_STATUS="$race_status" \
+    CI_LOCAL_CONTAINMENT_STATUS="$containment_status" \
+    CI_LOCAL_HOST_NAME="$host_name" \
+    CI_LOCAL_TEST_COMPILE_STATUS=44 \
+    "$module/scripts/ci-local" --mode full
+) >"$tmp/smoke-host-prereq-fail.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-host-prereq-fail 44
+head -n 7 "$tmp/expected-full" >"$tmp/expected-full-prereq-only"
+diff -u "$tmp/expected-full-prereq-only" "$tmp/smoke-host-prereq-fail.log"
+
+# Build failure in a paired lane stops that lane before vet, reports the lane
+# and diagnostic, stops launching unstarted lanes, and preserves exit status.
+: >"$tmp/smoke-build-fail.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=1 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-build-fail.log" \
+    CI_LOCAL_SMOKE_FAIL_SPEC='windows/amd64:build:42' \
+    "$module/scripts/ci-local" --mode compile-smoke
+) >"$tmp/smoke-build-fail.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-build-fail 42
+grep -Fxq 'ci-local: compile smoke failed: windows/amd64 (exit 42)' "$tmp/smoke-build-fail.out"
+grep -Fxq 'stub: injected failure for windows/amd64 build' "$tmp/smoke-build-fail.out"
+if grep -Fq 'GOOS=windows GOARCH=amd64 CGO_ENABLED=0 vet' "$tmp/smoke-build-fail.log"; then
+  printf 'smoke-build-fail: vet ran after build failed in windows/amd64\n' >&2
+  cat "$tmp/smoke-build-fail.log" >&2
+  exit 1
+fi
+if [ "$(wc -l <"$tmp/smoke-build-fail.log" | tr -d ' ')" -ne 1 ]; then
+  printf 'smoke-build-fail: later lanes ran at jobs=1 after lane 0 failed:\n' >&2
+  cat "$tmp/smoke-build-fail.log" >&2
+  exit 1
+fi
+
+# Simultaneous failures across two concurrent lanes: both in-flight workers are
+# reaped, unstarted lanes do not start, both diagnostics print cleanly, and
+# exit status is deterministic (first failing lane in lane order: 41).
+ov_fail="$tmp/smoke-dual-fail"
+mkdir -p "$ov_fail"
+: >"$tmp/smoke-dual-fail.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=2 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-dual-fail.log" \
+    CI_LOCAL_SMOKE_OVERLAP_DIR="$ov_fail" \
+    CI_LOCAL_SMOKE_BARRIER_TARGET=2 \
+    CI_LOCAL_SMOKE_FAIL_SPEC='windows/amd64:build:41;darwin/amd64:build:43' \
+    "$module/scripts/ci-local" --mode compile-smoke
+) >"$tmp/smoke-dual-fail.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-dual-fail 41
+grep -Fxq 'ci-local: compile smoke failed: windows/amd64 (exit 41)' "$tmp/smoke-dual-fail.out"
+grep -Fxq 'ci-local: compile smoke failed: darwin/amd64 (exit 43)' "$tmp/smoke-dual-fail.out"
+grep -Fxq 'stub: injected failure for windows/amd64 build' "$tmp/smoke-dual-fail.out"
+grep -Fxq 'stub: injected failure for darwin/amd64 build' "$tmp/smoke-dual-fail.out"
+if grep -Fq 'GOOS=darwin GOARCH=arm64' "$tmp/smoke-dual-fail.log"; then
+  printf 'smoke-dual-fail: unstarted lane darwin/arm64 launched after failure\n' >&2
+  cat "$tmp/smoke-dual-fail.log" >&2
+  exit 1
+fi
+
+# Vet failure after build succeeds in a paired lane still reports the lane and
+# exit code. Also verify a cross-platform lane failure inside --mode full
+# propagates its exit status after host `go test -run ^$ ./...` succeeds.
+: >"$tmp/smoke-vet-fail.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=1 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-vet-fail.log" \
+    CI_LOCAL_SMOKE_FAIL_SPEC='darwin/amd64:vet:45' \
+    "$module/scripts/ci-local" --mode compile-smoke
+) >"$tmp/smoke-vet-fail.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-vet-fail 45
+grep -Fxq 'ci-local: compile smoke failed: darwin/amd64 (exit 45)' "$tmp/smoke-vet-fail.out"
+grep -Fxq 'stub: injected failure for darwin/amd64 vet' "$tmp/smoke-vet-fail.out"
+grep -Fq 'GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 build ' "$tmp/smoke-vet-fail.log"
+grep -Fq 'GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 vet ' "$tmp/smoke-vet-fail.log"
+
+: >"$tmp/smoke-full-lane-fail.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=2 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-full-lane-fail.log" \
+    CI_LOCAL_DISCOVERY_OUTPUT="$discovery_output" \
+    CI_LOCAL_DISCOVERY_STATUS="$discovery_status" \
+    CI_LOCAL_DISCOVERY_ERROR="$discovery_error" \
+    CI_LOCAL_SECURITY_STATUS="$security_status" \
+    CI_LOCAL_SECURITY_OUTPUT="$security_output" \
+    CI_LOCAL_RACE_STATUS="$race_status" \
+    CI_LOCAL_CONTAINMENT_STATUS="$containment_status" \
+    CI_LOCAL_HOST_NAME="$host_name" \
+    CI_LOCAL_SMOKE_FAIL_SPEC='freebsd/amd64:vet:46' \
+    "$module/scripts/ci-local" --mode full
+) >"$tmp/smoke-full-lane-fail.out" 2>&1
+ci_status=$?
+set -e
+assert_status smoke-full-lane-fail 46
+grep -Fxq 'ci-local: compile smoke failed: freebsd/amd64 (exit 46)' "$tmp/smoke-full-lane-fail.out"
+grep -Fq 'test -run ^$ ./...' "$tmp/smoke-full-lane-fail.log"
+
+# Signaling ci-local (INT/TERM/HUP, plus process-group INT as from Ctrl-C)
+# while 2 workers are blocked and the parent is waiting on the FIFO semaphore
+# must reap all worker subshells and nested child processes, remove the smoke
+# temp dir, and exit 128+sig. Run under both PATH bash and macOS /bin/bash
+# (3.2) when on Darwin so Homebrew bash cannot mask bash 3.2 signal/trap bugs.
+run_smoke_interrupt() {
+  local runner="$1" sname="$2" sig="$3" want_rc="$4" target_mode="${5:-pid}"
+  local bdir="$tmp/$sname-block" stmp="$tmp/$sname-tmp"
+  mkdir -p "$bdir" "$stmp"
+  : >"$tmp/$sname.log"
+  set -m
+  (
+    cd "$tmp/outside"
+    unset GOROOT GOMAXPROCS
+    exec env GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$stmp" \
+      CI_LOCAL_SMOKE_JOBS=2 \
+      CI_LOCAL_TEST_LOG="$tmp/$sname.log" \
+      CI_LOCAL_SMOKE_BLOCK_DIR="$bdir" \
+      "$runner" "$module/scripts/ci-local" --mode compile-smoke >"$tmp/$sname.out" 2>&1
+  ) &
+  local job=$!
+  set +m
+  local waited=0
+  until [ -f "$bdir/pids" ] && [ "$(wc -l <"$bdir/pids" | tr -d ' ')" -ge 2 ]; do
+    waited=$((waited + 1))
+    if [ "$waited" -gt 200 ]; then
+      printf '%s: smoke workers never started\n' "$sname" >&2
+      kill -s KILL -- "-$job" 2>/dev/null || true
+      exit 1
+    fi
+    sleep 0.05
+  done
+  # Allow parent to enter blocking semaphore wait for lane 3.
+  sleep 0.15
+  if [ "$target_mode" = pg ]; then
+    kill -s "$sig" -- "-$job"
+  else
+    kill -s "$sig" "$job"
+  fi
+  set +e
+  wait "$job"
+  ci_status=$?
+  set -e
+  assert_status "$sname" "$want_rc"
+  local leaked=0 cpid
+  while read -r cpid; do
+    if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+      leaked=$((leaked + 1))
+      kill -KILL "$cpid" 2>/dev/null || true
+    fi
+  done <"$bdir/pids"
+  if [ "$leaked" -ne 0 ]; then
+    printf '%s: leaked %s smoke child process(es)\n' "$sname" "$leaked" >&2
+    exit 1
+  fi
+  if ls "$stmp"/ci-local-smoke.* >/dev/null 2>&1; then
+    printf '%s: smoke temp directory was not cleaned up\n' "$sname" >&2
+    exit 1
+  fi
+}
+
+smoke_runners=(bash)
+if [ "$(uname -s)" = Darwin ] && [ -x /bin/bash ]; then
+  smoke_runners+=(/bin/bash)
+fi
+runner_idx=0
+for smoke_runner in "${smoke_runners[@]}"; do
+  runner_idx=$((runner_idx + 1))
+  # Exercise bounded concurrency + overlap directly under each runner (including /bin/bash 3.2).
+  if [ "$smoke_runner" = /bin/bash ]; then
+    ov_b32="$tmp/smoke-overlap-bash32"
+    mkdir -p "$ov_b32"
+    : >"$tmp/smoke-overlap-bash32.log"
+    set +e
+    (
+      cd "$tmp/outside"
+      unset GOROOT GOMAXPROCS
+      GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+        CI_LOCAL_SMOKE_JOBS=2 \
+        CI_LOCAL_TEST_LOG="$tmp/smoke-overlap-bash32.log" \
+        CI_LOCAL_SMOKE_OVERLAP_DIR="$ov_b32" \
+        CI_LOCAL_SMOKE_BARRIER_TARGET=2 \
+        /bin/bash "$module/scripts/ci-local" --mode compile-smoke
+    ) >"$tmp/smoke-overlap-bash32.out" 2>&1
+    ci_status=$?
+    set -e
+    assert_status smoke-overlap-bash32 0
+    assert_compile_smoke_log "$tmp/smoke-overlap-bash32.log"
+    if [ "$(cat "$ov_b32/peak")" -ne 2 ]; then
+      printf 'smoke-overlap-bash32: peak concurrent lanes was %s, want 2\n' "$(cat "$ov_b32/peak")" >&2
+      exit 1
+    fi
+  fi
+  run_smoke_interrupt "$smoke_runner" "smoke-interrupt-INT-$runner_idx" INT 130 pid
+  run_smoke_interrupt "$smoke_runner" "smoke-interrupt-INT-pg-$runner_idx" INT 130 pg
+  run_smoke_interrupt "$smoke_runner" "smoke-interrupt-TERM-$runner_idx" TERM 143 pid
+  run_smoke_interrupt "$smoke_runner" "smoke-interrupt-HUP-$runner_idx" HUP 129 pid
+done
 
 # The pre-push hook gates the trees being pushed, never this checkout's files
 # (#630). The fixture repository commits a tree, then adds a gitignored
