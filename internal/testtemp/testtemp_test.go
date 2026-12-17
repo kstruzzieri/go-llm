@@ -160,3 +160,32 @@ func TestRelocateCleanupRefusesReplacedCacheDir(t *testing.T) {
 		t.Fatalf("cleanup followed replaced cache symlink and removed %q: %v", victim, err)
 	}
 }
+
+// TestRelocateCleanupRefusesRecreatedCacheDir: a real directory at the same
+// path passes the IsDir check, so only its identity tells it apart.
+func TestRelocateCleanupRefusesRecreatedCacheDir(t *testing.T) {
+	base := t.TempDir()
+	tDir := filepath.Join(base, "xx", "yy", "T")
+	cDir := filepath.Join(base, "xx", "yy", "C")
+	for _, dir := range []string{tDir, cDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("TMPDIR", tDir)
+
+	cleanup := relocate(tDir, base+string(os.PathSeparator))
+	victim := os.Getenv("TMPDIR")
+	// Rename, not remove: the original keeps its inode, so the new one differs.
+	if err := os.Rename(cDir, cDir+".orig"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cleanup()
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("cleanup removed %q from a recreated cache dir: %v", victim, err)
+	}
+}

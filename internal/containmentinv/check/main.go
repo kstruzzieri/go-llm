@@ -9,6 +9,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -41,20 +42,27 @@ func main() {
 		ev, err = check(ctx, *inventory, *profile, resolveJobs(*jobs, *profile), goTest)
 	}
 	stop()
+	os.Exit(report(os.Stderr, ev, err, *evidenceOut))
+}
+
+// report writes the evidence, on failure too, and returns the exit status. A
+// failed check and a failed evidence write are each printed.
+func report(w io.Writer, ev containmentinv.Evidence, err error, evidenceOut string) int {
 	if err != nil {
 		appendFailure(&ev, err.Error())
 	}
-	werr := writeEvidence(ev, *evidenceOut)
+	werr := writeEvidence(ev, evidenceOut)
 	for _, e := range []error{err, werr} {
 		if e != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "containment check: %v\n", e)
+			_, _ = fmt.Fprintf(w, "containment check: %v\n", e)
 		}
 	}
 	if err != nil || werr != nil {
-		os.Exit(1)
+		return 1
 	}
-	_, _ = fmt.Fprintf(os.Stderr, "containment check: %s %d leaves passed (tree %s commit %s source_digest %s)\n",
+	_, _ = fmt.Fprintf(w, "containment check: %s %d leaves passed (tree %s commit %s source_digest %s)\n",
 		ev.Profile, len(ev.Executed), orNone(ev.Tree), orNone(ev.Commit), orNone(ev.SourceDigest))
+	return 0
 }
 
 // singleLine normalizes CR/LF so every evidence failure entry stays one line.
@@ -88,9 +96,12 @@ func resolveJobs(jobs int, profile string) int {
 // unsetGitLocation drops the variables that point git at another repository,
 // so the source identity and every package run use the folder they name.
 func unsetGitLocation(ctx context.Context) error {
-	out, err := exec.CommandContext(ctx, "git", "rev-parse", "--local-env-vars").Output()
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--local-env-vars")
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("containmentinv: git rev-parse --local-env-vars: %w", err)
+		return fmt.Errorf("containmentinv: git rev-parse --local-env-vars: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	for _, name := range strings.Fields(string(out)) {
 		if err := os.Unsetenv(name); err != nil {
@@ -160,6 +171,7 @@ func check(ctx context.Context, invPath, profile string, jobs int, run pkgRunner
 	}
 	_ = g.Wait()
 
+	// Plan order is sorted by package, then leaf, so ev.Executed is too.
 	failed, interrupted := 0, 0
 	for i, r := range runs {
 		res := results[i]
@@ -187,7 +199,6 @@ func check(ctx context.Context, invPath, profile string, jobs int, run pkgRunner
 			ev.Executed = append(ev.Executed, r.Package+" "+leaf)
 		}
 	}
-	slices.Sort(ev.Executed)
 	switch {
 	case interrupted > 0:
 		return ev, fmt.Errorf("profile %s: %d of %d package runs failed, %d not finished: %w", profile, failed, len(runs), interrupted, ctx.Err())

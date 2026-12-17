@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -111,6 +113,21 @@ func TestCheckCancelInFlight(t *testing.T) {
 			if !strings.HasPrefix(f, "./a: ") {
 				t.Errorf("unexpected failure entry %q, want only ./a failures", f)
 			}
+		}
+	})
+
+	t.Run("passed_despite_cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ev, err := check(ctx, threePackages(t), "p", 1, func(_ context.Context, _ []string, r containmentinv.PackageRun) ([]byte, error) {
+			cancel() // arrives as ./a exits green
+			return stream(r, "pass"), nil
+		})
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "0 of 3 package runs failed, 2 not finished") {
+			t.Fatalf("err = %v", err)
+		}
+		if !slices.Equal(ev.Executed, []string{"./a TestA"}) || len(ev.Failures) != 0 {
+			t.Fatalf("executed %v failures %v, want the green ./a kept", ev.Executed, ev.Failures)
 		}
 	})
 
@@ -223,12 +240,18 @@ func TestCheckRunsTwoAtOnce(t *testing.T) {
 	})
 }
 
-// TestCheckSortsExecutedOnFailure: ev.Executed stays sorted even when another
-// package fails.
+// TestCheckSortsExecutedOnFailure: ./c finishes before ./b and ./a fails, and
+// ev.Executed is still sorted.
 func TestCheckSortsExecutedOnFailure(t *testing.T) {
+	cDone := make(chan struct{})
 	ev, err := check(t.Context(), threePackages(t), "p", 2, func(_ context.Context, _ []string, r containmentinv.PackageRun) ([]byte, error) {
-		if r.Package == "./a" {
+		switch r.Package {
+		case "./a":
 			return stream(r, "fail"), errors.New("exit status 1")
+		case "./b":
+			<-cDone
+		case "./c":
+			defer close(cDone)
 		}
 		return stream(r, "pass"), nil
 	})
@@ -239,6 +262,68 @@ func TestCheckSortsExecutedOnFailure(t *testing.T) {
 	if !slices.Equal(ev.Executed, want) {
 		t.Fatalf("executed = %v, want %v", ev.Executed, want)
 	}
+}
+
+// TestReport: either error alone fails the check, both are printed, and the
+// check's error is recorded in the evidence.
+func TestReport(t *testing.T) {
+	checkErr := errors.New("profile p: broken")
+	for _, tc := range []struct {
+		name      string
+		err       error
+		writable  bool
+		wantCode  int
+		wantLines []string
+	}{
+		{"pass", nil, true, 0, []string{"p 1 leaves passed (tree none commit unknown source_digest none)"}},
+		{"check_error", checkErr, true, 1, []string{"profile p: broken"}},
+		{"write_error", nil, false, 1, []string{"containmentinv: write evidence: "}},
+		{"both", checkErr, false, 1, []string{"profile p: broken", "containmentinv: write evidence: "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "ev.json")
+			if !tc.writable {
+				out = filepath.Join(t.TempDir(), "missing", "ev.json")
+			}
+			var stderr strings.Builder
+			ev := containmentinv.Evidence{Profile: "p", Commit: "unknown", Executed: []string{"./a TestA"}}
+			if code := report(&stderr, ev, tc.err, out); code != tc.wantCode {
+				t.Errorf("exit status = %d, want %d", code, tc.wantCode)
+			}
+			lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
+			if len(lines) != len(tc.wantLines) {
+				t.Fatalf("stderr = %q, want %d lines", lines, len(tc.wantLines))
+			}
+			for i, want := range tc.wantLines {
+				if !strings.HasPrefix(lines[i], "containment check: "+want) {
+					t.Errorf("line %d = %q, want %q", i, lines[i], want)
+				}
+			}
+			if !tc.writable {
+				return
+			}
+			var want []string
+			if tc.err != nil {
+				want = []string{tc.err.Error()}
+			}
+			if got := readEvidence(t, out); !slices.Equal(got.Failures, want) {
+				t.Errorf("evidence failures = %q, want %q", got.Failures, want)
+			}
+		})
+	}
+}
+
+func readEvidence(t *testing.T, path string) containmentinv.Evidence {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ev containmentinv.Evidence
+	if err := json.Unmarshal(data, &ev); err != nil {
+		t.Fatal(err)
+	}
+	return ev
 }
 
 func TestJobs(t *testing.T) {
@@ -309,5 +394,42 @@ func TestUnsetGitLocation(t *testing.T) {
 	out, err := exec.Command("git", "-C", repo, "rev-parse", "--git-dir").Output()
 	if err != nil || strings.TrimSpace(string(out)) != ".git" {
 		t.Fatalf("git dir = %q, %v, want the repository's own", out, err)
+	}
+}
+
+// TestMainReportsGitFailure runs main in a child whose git always fails: main
+// clears the git variables before anything else, exits 1, and the printed and
+// recorded error carries git's own reason, which its exit status leaves out.
+func TestMainReportsGitFailure(t *testing.T) {
+	if out := os.Getenv("CHECK_TEST_MAIN_EVIDENCE"); out != "" {
+		os.Args = []string{"check", "-jobs", "-1", "-evidence-out", out}
+		main()
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake git is a shell script")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\necho 'license not accepted' >&2\nexit 69\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := filepath.Join(dir, "ev.json")
+	cmd := exec.Command(exe, "-test.run=^TestMainReportsGitFailure$")
+	cmd.Env = append(os.Environ(), "PATH="+dir, "CHECK_TEST_MAIN_EVIDENCE="+evidence)
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("main: %v, want exit status 1\n%s", err, out)
+	}
+	const want = "containmentinv: git rev-parse --local-env-vars: exit status 69: license not accepted"
+	if got := string(out); got != "containment check: "+want+"\n" {
+		t.Errorf("output = %q, want only %q", got, want)
+	}
+	if got := readEvidence(t, evidence); !slices.Equal(got.Failures, []string{want}) {
+		t.Errorf("evidence failures = %q, want %q", got.Failures, want)
 	}
 }

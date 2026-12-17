@@ -15,6 +15,10 @@ import (
 // not help. The per-user cache folder beside it is as private and stays
 // small. /tmp will not do: it is the Seatbelt sandbox's own temp base. Any
 // other TMPDIR, and every other platform, is left alone.
+//
+// macOS deletes old files from the temp folder but not from the cache folder,
+// so the go-llm-test-* folder of a killed test binary stays until removed by
+// hand.
 func Use() (cleanup func()) {
 	if runtime.GOOS != "darwin" {
 		return func() {}
