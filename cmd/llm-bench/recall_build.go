@@ -12,15 +12,19 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/provider"
+	"golang.org/x/sync/errgroup"
 )
 
 // recallCasesSchema is the version tag a recall cases file must carry.
@@ -82,8 +86,29 @@ func (f recallFamily) s7() int {
 	return *f.S7Distractor
 }
 
+// defaultRecallBuildMaxWorkers caps the default per-family concurrency of
+// buildRecallCorpusWith so concurrent corpus builds do not oversubscribe CPU,
+// file descriptors, or race-detector memory.
+const defaultRecallBuildMaxWorkers = 4
+
 // recallBuildOptions are test-only switches; the CLI never sets them.
-type recallBuildOptions struct{ SkipBalance bool }
+type recallBuildOptions struct {
+	SkipBalance   bool
+	Workers       int               // <= 0 uses default bounded cap min(4, runtime.GOMAXPROCS(0))
+	Capture       recallCaptureFunc // nil uses captureRecallCell
+	BeforePublish func()            // test hook run after acquiring lock, before preflight/staging
+}
+
+// recallBuildWorkers resolves the bounded worker count for a corpus build.
+func recallBuildWorkers(requested int) int {
+	if requested > 0 {
+		return requested
+	}
+	if n := min(defaultRecallBuildMaxWorkers, runtime.GOMAXPROCS(0)); n > 0 {
+		return n
+	}
+	return 1
+}
 
 // recallErr formats a recall build error.
 func recallErr(format string, args ...any) error {
@@ -279,7 +304,13 @@ func (f recallFamily) validate(tmpls map[string]recallTemplate, sys string) erro
 		}
 	}
 	seenPaths := map[string]string{strings.ToLower(recallWorkspaceFile(f.NamedFile)): "named_file"}
-	for p, body := range f.OtherFiles {
+	otherPaths := make([]string, 0, len(f.OtherFiles))
+	for p := range f.OtherFiles {
+		otherPaths = append(otherPaths, p)
+	}
+	sort.Strings(otherPaths)
+	for _, p := range otherPaths {
+		body := f.OtherFiles[p]
 		if err := recallRelPath(p); err != nil {
 			return fmt.Errorf("other_files: %w", err)
 		}
@@ -303,7 +334,8 @@ func (f recallFamily) validate(tmpls map[string]recallTemplate, sys string) erro
 		{"task", f.Task}, {"query", f.Query}, {"named_file", f.NamedFile},
 		{"file_before", f.FileBefore}, {"file_s1", f.FileS1}, {"file_s2", f.FileS2},
 	}
-	for p, body := range f.OtherFiles {
+	for _, p := range otherPaths {
+		body := f.OtherFiles[p]
 		texts = append(texts, struct{ name, text string }{"other_files key", p}, struct{ name, text string }{"other_files " + p, body})
 	}
 	for _, t := range texts {
@@ -515,6 +547,9 @@ func writeRecallWorkspace(dir string, f recallFamily, s2 bool) error {
 // captureRecallCell builds one cell's request from a freshly seeded store and
 // a fresh workspace, both removed before it returns.
 func captureRecallCell(ctx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.ChatRequest{}, err
+	}
 	dir, err := os.MkdirTemp("", "recall-build-")
 	if err != nil {
 		return provider.ChatRequest{}, err
@@ -582,6 +617,9 @@ func buildRecallFamilyWith(ctx context.Context, f recallFamily, tmpl recallTempl
 	reqs := map[string]provider.ChatRequest{}
 	var traces []Trace
 	for _, cell := range recallCells(split) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, recallErr("family %s: %s: %w", f.ID, cell.Suffix, err)
+		}
 		id := "recall-" + f.ID + "-" + cell.Suffix
 		req, err := capture(ctx, f, cell)
 		if err != nil {
@@ -602,6 +640,9 @@ func buildRecallFamilyWith(ctx context.Context, f recallFamily, tmpl recallTempl
 	for _, cell := range recallCells(split) {
 		if cell.Suffix != "A-1" {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, recallErr("family %s: A-1 over the S2 workspace: %w", f.ID, err)
 		}
 		cell.S2 = true
 		req, err := capture(ctx, f, cell)
@@ -926,8 +967,104 @@ func buildRecallCorpus(ctx context.Context, casesPath, outDir, split string) (st
 	return buildRecallCorpusWith(ctx, casesPath, outDir, split, recallBuildOptions{})
 }
 
+// recallFamilyResult holds one family's build output indexed by input family
+// order so buildRecallCorpusWith can reduce results deterministically after
+// bounded worker goroutines join.
+type recallFamilyResult struct {
+	traceIDs []string
+	files    []filePublication
+	err      error
+	done     bool
+}
+
+// buildRecallFamilyFiles captures, checks, validates, and marshals one family's
+// traces into staged file publications.
+func buildRecallFamilyFiles(ctx context.Context, f recallFamily, tmpl recallTemplate, split, outDir string, capture recallCaptureFunc) ([]string, []filePublication, error) {
+	traces, reqs, err := buildRecallFamilyWith(ctx, f, tmpl, split, capture)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkRecallInvariants(f, split, reqs); err != nil {
+		return nil, nil, err
+	}
+	seen := make(map[string]bool, len(traces))
+	ids := make([]string, 0, len(traces))
+	files := make([]filePublication, 0, len(traces))
+	for _, t := range traces {
+		if seen[t.ID] {
+			return nil, nil, recallErr("duplicate trace id %s", t.ID)
+		}
+		seen[t.ID] = true
+		if err := validateTrace(t); err != nil {
+			return nil, nil, recallErr("built trace %s: %w", t.ID, err)
+		}
+		data, err := json.MarshalIndent(t, "", "  ")
+		if err != nil {
+			return nil, nil, recallErr("marshal trace %s: %w", t.ID, err)
+		}
+		ids = append(ids, t.ID)
+		files = append(files, filePublication{target: filepath.Join(outDir, t.ID+".json"), data: append(data, '\n'), mode: 0o644})
+	}
+	return ids, files, nil
+}
+
+// ensureRecallOutputDir creates outDir (and any missing parents) and returns a
+// cleanup function that removes only empty directories atomically created by
+// this invocation.
+func ensureRecallOutputDir(outDir string) (func(), error) {
+	clean := filepath.Clean(outDir)
+	var missing []string
+	for cur := clean; ; {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if len(missing) == 0 {
+		if err := os.MkdirAll(clean, 0o755); err != nil {
+			return nil, err
+		}
+		return func() {}, nil
+	}
+	var created []string
+	for i := len(missing) - 1; i >= 0; i-- {
+		dir := missing[i]
+		if err := os.Mkdir(dir, 0o755); err == nil {
+			created = append(created, dir)
+		} else if !os.IsExist(err) {
+			for j := len(created) - 1; j >= 0; j-- {
+				_ = syscall.Rmdir(created[j])
+			}
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(clean, 0o755); err != nil {
+		for j := len(created) - 1; j >= 0; j-- {
+			_ = syscall.Rmdir(created[j])
+		}
+		return nil, err
+	}
+	if len(created) == 0 {
+		return func() {}, nil
+	}
+	return func() {
+		for i := len(created) - 1; i >= 0; i-- {
+			if err := syscall.Rmdir(created[i]); err != nil {
+				break
+			}
+		}
+	}, nil
+}
+
 // buildRecallCorpusWith is buildRecallCorpus with test options.
-func buildRecallCorpusWith(ctx context.Context, casesPath, outDir, split string, opts recallBuildOptions) (string, error) {
+func buildRecallCorpusWith(ctx context.Context, casesPath, outDir, split string, opts recallBuildOptions) (digest string, retErr error) {
 	cases, err := loadRecallCases(casesPath)
 	if err != nil {
 		return "", err
@@ -935,7 +1072,7 @@ func buildRecallCorpusWith(ctx context.Context, casesPath, outDir, split string,
 	if err := cases.validate(split, opts.SkipBalance); err != nil {
 		return "", err
 	}
-	digest, err := recallCasesDigest(cases, split)
+	digest, err = recallCasesDigest(cases, split)
 	if err != nil {
 		return "", err
 	}
@@ -943,47 +1080,124 @@ func buildRecallCorpusWith(ctx context.Context, casesPath, outDir, split string,
 	for _, t := range cases.Templates {
 		tmpls[t.ID] = t
 	}
-	var files []filePublication
-	names := map[string]bool{}
+	var selected []recallFamily
 	for _, f := range cases.Families {
-		if f.Split != split {
-			continue
-		}
-		traces, reqs, err := buildRecallFamily(ctx, f, tmpls[f.Template], split)
-		if err != nil {
-			return "", err
-		}
-		if err := checkRecallInvariants(f, split, reqs); err != nil {
-			return "", err
-		}
-		for _, t := range traces {
-			if names[t.ID] {
-				return "", recallErr("duplicate trace id %s", t.ID)
-			}
-			names[t.ID] = true
-			if err := validateTrace(t); err != nil {
-				return "", recallErr("built trace %s: %w", t.ID, err)
-			}
-			data, err := json.MarshalIndent(t, "", "  ")
-			if err != nil {
-				return "", err
-			}
-			files = append(files, filePublication{target: filepath.Join(outDir, t.ID+".json"), data: append(data, '\n'), mode: 0o644})
+		if f.Split == split {
+			selected = append(selected, f)
 		}
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	capture := opts.Capture
+	if capture == nil {
+		capture = captureRecallCell
+	}
+	workers := min(recallBuildWorkers(opts.Workers), len(selected))
+	if workers < 1 {
+		workers = 1
+	}
+	results := make([]recallFamilyResult, len(selected))
+	cancels := make([]context.CancelFunc, len(selected))
+	var mu sync.Mutex
+	firstErrIdx := len(selected)
+
+	var g errgroup.Group
+	g.SetLimit(workers)
+	for i, f := range selected {
+		if ctx.Err() != nil {
+			break
+		}
+		mu.Lock()
+		skip := i >= firstErrIdx
+		mu.Unlock()
+		if skip {
+			break
+		}
+		g.Go(func() error {
+			mu.Lock()
+			if i >= firstErrIdx || ctx.Err() != nil {
+				mu.Unlock()
+				return nil
+			}
+			famCtx, cancel := context.WithCancel(ctx)
+			cancels[i] = cancel
+			mu.Unlock()
+			defer func() {
+				mu.Lock()
+				cancels[i] = nil
+				mu.Unlock()
+				cancel()
+			}()
+
+			ids, famFiles, err := buildRecallFamilyFiles(famCtx, f, tmpls[f.Template], split, outDir, capture)
+			if err != nil {
+				results[i].err = err
+				mu.Lock()
+				if i < firstErrIdx {
+					firstErrIdx = i
+					for j := i + 1; j < len(cancels); j++ {
+						if cancels[j] != nil {
+							cancels[j]()
+						}
+					}
+				}
+				mu.Unlock()
+				return nil
+			}
+			results[i].traceIDs = ids
+			results[i].files = famFiles
+			results[i].done = true
+			return nil
+		})
+	}
+	_ = g.Wait()
+	if err := ctx.Err(); err != nil {
 		return "", recallErr("%w", err)
 	}
+
+	var files []filePublication
+	names := map[string]bool{}
+	for i, res := range results {
+		if res.err != nil {
+			return "", res.err
+		}
+		if !res.done {
+			return "", recallErr("family %s: build did not complete", selected[i].ID)
+		}
+		for _, id := range res.traceIDs {
+			if names[id] {
+				return "", recallErr("duplicate trace id %s", id)
+			}
+			names[id] = true
+		}
+		files = append(files, res.files...)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", recallErr("%w", err)
+	}
+	cleanupOutDir, err := ensureRecallOutputDir(outDir)
+	if err != nil {
+		return "", recallErr("%w", err)
+	}
+	defer func() {
+		if retErr != nil {
+			cleanupOutDir()
+		}
+	}()
 	unlock, err := lockRecallOutputDir(outDir)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
-	removals, err := recallOutputRemovals(casesPath, outDir, split, files)
+	if opts.BeforePublish != nil {
+		opts.BeforePublish()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", recallErr("%w", err)
+	}
+	removals, err := recallOutputRemovalsContext(ctx, casesPath, outDir, split, files)
 	if err != nil {
 		return "", recallErr("%w", err)
 	}
-	out, err := publishFileSet(files, removals)
+	out, err := publishFileSetContext(ctx, files, removals)
 	for _, w := range out.cleanupWarnings {
 		_, _ = fmt.Fprintf(os.Stderr, "recall build: cleanup warning: %v\n", w)
 	}
@@ -1013,6 +1227,13 @@ func lockRecallOutputDir(outDir string) (func(), error) {
 // recallOutputRemovals preflights every replacement and finds obsolete outputs
 // of this split. A recall-like filename alone never confers ownership.
 func recallOutputRemovals(casesPath, dir, split string, files []filePublication) ([]string, error) {
+	return recallOutputRemovalsContext(context.Background(), casesPath, dir, split, files)
+}
+
+func recallOutputRemovalsContext(ctx context.Context, casesPath, dir, split string, files []filePublication) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	input, err := os.Stat(casesPath)
 	if err != nil {
 		return nil, err
@@ -1021,19 +1242,29 @@ func recallOutputRemovals(casesPath, dir, split string, files []filePublication)
 	if err != nil {
 		return nil, err
 	}
+	sort.Strings(entries)
 	planned := make(map[string]bool, len(files))
+	checkPaths := make([]string, 0, len(files)+len(entries))
 	for _, f := range files {
-		planned[f.target] = true
+		if _, exists := planned[f.target]; !exists {
+			planned[f.target] = true
+			checkPaths = append(checkPaths, f.target)
+		}
 	}
 	// Lstat the requested spellings too: on a case-insensitive filesystem a
 	// differently cased directory entry can still occupy a requested path.
 	for _, p := range entries {
 		if _, exists := planned[p]; !exists {
 			planned[p] = false
+			checkPaths = append(checkPaths, p)
 		}
 	}
 	var removals []string
-	for p, replace := range planned {
+	for _, p := range checkPaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		replace := planned[p]
 		info, err := os.Lstat(p)
 		if os.IsNotExist(err) {
 			continue
