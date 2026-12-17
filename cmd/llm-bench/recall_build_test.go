@@ -3,14 +3,20 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/kstruzzieri/go-llm/memory"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -18,11 +24,11 @@ import (
 const recallFixturePath = "testdata/recall-label/test-cases.json"
 
 // recallFixtureCases loads the two-family test fixture.
-func recallFixtureCases(t *testing.T) recallCases {
-	t.Helper()
+func recallFixtureCases(tb testing.TB) recallCases {
+	tb.Helper()
 	c, err := loadRecallCases(filepath.FromSlash(recallFixturePath))
 	if err != nil {
-		t.Fatalf("loadRecallCases: %v", err)
+		tb.Fatalf("loadRecallCases: %v", err)
 	}
 	return c
 }
@@ -60,9 +66,9 @@ func recallCasesWithSplit(t *testing.T, split string) string {
 // recallScaledCases clones the fixture families into n families spread evenly
 // over tmpls templates (alternating number and identifier), ranks i%3+1 and
 // S7 distractors i%2.
-func recallScaledCases(t *testing.T, n, tmpls int, split string) recallCases {
-	t.Helper()
-	base := recallFixtureCases(t)
+func recallScaledCases(tb testing.TB, n, tmpls int, split string) recallCases {
+	tb.Helper()
+	base := recallFixtureCases(tb)
 	c := recallCases{Schema: recallCasesSchema}
 	for i := 0; i < tmpls; i++ {
 		c.Templates = append(c.Templates, recallTemplate{ID: fmt.Sprintf("tpl-%d", i), ValueType: []string{"number", "identifier"}[i%2], TaskStyle: []string{"direct", "task"}[i/2%2]})
@@ -499,32 +505,882 @@ func TestBuildRecallCorpusSplitSelectsFamilies(t *testing.T) {
 	}
 }
 
-func TestRecallBuildDeterministic(t *testing.T) {
-	cases := recallCasesWithSplit(t, "confirmatory")
-	var dirs [2]string
-	for i := range dirs {
-		dirs[i] = t.TempDir()
-		if _, err := buildRecallCorpusWith(context.Background(), cases, dirs[i], "confirmatory", recallBuildOptions{SkipBalance: true}); err != nil {
-			t.Fatalf("build %d: %v", i, err)
-		}
+func writeRecallCasesFile(tb testing.TB, c recallCases) string {
+	tb.Helper()
+	raw, err := json.Marshal(c)
+	if err != nil {
+		tb.Fatal(err)
 	}
-	a, rawA := recallReadBuiltTraces(t, dirs[0])
-	b, _ := recallReadBuiltTraces(t, dirs[1])
-	if len(a) == 0 || len(a) != len(b) {
-		t.Fatalf("trace counts %d and %d", len(a), len(b))
+	p := filepath.Join(tb.TempDir(), "cases.json")
+	if err := os.WriteFile(p, raw, 0o644); err != nil {
+		tb.Fatal(err)
+	}
+	return p
+}
+
+func TestRecallBuildDeterministic(t *testing.T) {
+	cases := writeRecallCasesFile(t, recallScaledCases(t, 4, 4, "confirmatory"))
+	workerCounts := []int{1, 2, 0}
+	if recallBuildWorkers(0) != defaultRecallBuildMaxWorkers {
+		workerCounts = append(workerCounts, defaultRecallBuildMaxWorkers)
+	}
+	dirs := make([]string, len(workerCounts))
+	digests := make([]string, len(workerCounts))
+	for i, w := range workerCounts {
+		dirs[i] = t.TempDir()
+		digest, err := buildRecallCorpusWith(context.Background(), cases, dirs[i], "confirmatory", recallBuildOptions{
+			SkipBalance: true,
+			Workers:     w,
+		})
+		if err != nil {
+			t.Fatalf("build (workers=%d): %v", w, err)
+		}
+		digests[i] = digest
+	}
+	baseTraces, baseRaw := recallReadBuiltTraces(t, dirs[0])
+	if len(baseTraces) == 0 {
+		t.Fatal("baseline build produced no traces")
 	}
 	tmp := os.TempDir()
 	resolved, _ := filepath.EvalSymlinks(tmp)
-	for id, tr := range a {
-		if canonicalTraceHash(tr) != canonicalTraceHash(b[id]) {
-			t.Errorf("%s: hash differs between builds", id)
-		}
+	for id := range baseTraces {
 		for _, bad := range []string{tmp, resolved, "recall-build-"} {
-			if bad != "" && strings.Contains(rawA[id], bad) {
+			if bad != "" && strings.Contains(baseRaw[id], bad) {
 				t.Errorf("%s: request bytes contain %q", id, bad)
 			}
 		}
 	}
+	for i := 1; i < len(workerCounts); i++ {
+		if digests[i] != digests[0] {
+			t.Errorf("workers=%d digest %q != workers=1 digest %q", workerCounts[i], digests[i], digests[0])
+		}
+		gotTraces, gotRaw := recallReadBuiltTraces(t, dirs[i])
+		if len(gotTraces) != len(baseTraces) {
+			t.Fatalf("workers=%d trace count %d != workers=1 count %d", workerCounts[i], len(gotTraces), len(baseTraces))
+		}
+		for id, tr := range baseTraces {
+			other, ok := gotTraces[id]
+			if !ok {
+				t.Errorf("workers=%d missing trace %s", workerCounts[i], id)
+				continue
+			}
+			if canonicalTraceHash(tr) != canonicalTraceHash(other) {
+				t.Errorf("workers=%d %s: hash differs from workers=1", workerCounts[i], id)
+			}
+			if gotRaw[id] != baseRaw[id] {
+				t.Errorf("workers=%d %s: raw JSON bytes differ from workers=1", workerCounts[i], id)
+			}
+		}
+	}
+}
+
+func TestRecallBuildWorkersDefault(t *testing.T) {
+	wantDefault := min(defaultRecallBuildMaxWorkers, runtime.GOMAXPROCS(0))
+	if wantDefault < 1 {
+		wantDefault = 1
+	}
+	tests := []struct {
+		name      string
+		requested int
+		want      int
+	}{
+		{"zero uses default", 0, wantDefault},
+		{"negative uses default", -3, wantDefault},
+		{"explicit one", 1, 1},
+		{"explicit two", 2, 2},
+		{"explicit eight", 8, 8},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := recallBuildWorkers(tc.requested); got != tc.want {
+				t.Fatalf("recallBuildWorkers(%d) = %d, want %d", tc.requested, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecallBuildWorkersBoundedConcurrency(t *testing.T) {
+	cases := writeRecallCasesFile(t, recallScaledCases(t, 8, 4, "pilot"))
+
+	for _, workers := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			var active atomic.Int32
+			var peak atomic.Int32
+			var firstCellMu sync.Mutex
+			seenFamily := map[string]bool{}
+			ready := make(chan struct{})
+			var reached atomic.Int32
+
+			capture := func(ctx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+				firstCellMu.Lock()
+				isFirst := !seenFamily[f.ID]
+				if isFirst {
+					seenFamily[f.ID] = true
+				}
+				firstCellMu.Unlock()
+				if isFirst {
+					cur := active.Add(1)
+					for {
+						prev := peak.Load()
+						if cur <= prev || peak.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					if int(reached.Add(1)) == workers {
+						close(ready)
+					}
+					select {
+					case <-ready:
+					case <-ctx.Done():
+						active.Add(-1)
+						return provider.ChatRequest{}, ctx.Err()
+					}
+					active.Add(-1)
+				}
+				return provider.ChatRequest{}, errors.New("stop after barrier")
+			}
+
+			out := filepath.Join(t.TempDir(), "never")
+			_, err := buildRecallCorpusWith(ctx, cases, out, "pilot", recallBuildOptions{
+				SkipBalance: true,
+				Workers:     workers,
+				Capture:     capture,
+			})
+			if err == nil || !strings.Contains(err.Error(), "family fam-0: A-0: stop after barrier") {
+				t.Fatalf("err = %v, want fam-0 stop error", err)
+			}
+			if got := int(peak.Load()); got != workers {
+				t.Fatalf("peak concurrency = %d, want %d", got, workers)
+			}
+			if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+				t.Fatalf("failed build touched outDir: %v", statErr)
+			}
+		})
+	}
+}
+
+// waitForWorkerExit waits for a later worker to publish its famCtx and for that
+// famCtx to be canceled by the worker's deferred cleanup (which runs strictly
+// after the worker records its failure and updates firstErrIdx).
+func waitForWorkerExit(ctx context.Context, ch <-chan context.Context) error {
+	var laterCtx context.Context
+	select {
+	case laterCtx = <-ch:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-laterCtx.Done():
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRecallBuildWorkersErrorOrder(t *testing.T) {
+	cases := writeRecallCasesFile(t, recallScaledCases(t, 6, 4, "pilot"))
+
+	t.Run("first family error wins over faster later failure", func(t *testing.T) {
+		var wantErr string
+		for _, workers := range []int{1, 2, 4} {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			laterCtxCh := make(chan context.Context, 1)
+			var sendOnce sync.Once
+			capture := func(ctx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+				switch f.ID {
+				case "fam-0":
+					if workers > 1 {
+						if err := waitForWorkerExit(ctx, laterCtxCh); err != nil {
+							return provider.ChatRequest{}, err
+						}
+					}
+					return provider.ChatRequest{}, errors.New("boom-fam-0")
+				case "fam-1":
+					sendOnce.Do(func() { laterCtxCh <- ctx })
+					return provider.ChatRequest{}, errors.New("boom-fam-1")
+				default:
+					return provider.ChatRequest{}, errors.New("boom-later-" + f.ID)
+				}
+			}
+
+			out := filepath.Join(t.TempDir(), "out")
+			if err := os.Mkdir(out, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeStale(t, out, "recall-old-A-0.json", "pilot")
+
+			_, err := buildRecallCorpusWith(ctx, cases, out, "pilot", recallBuildOptions{
+				SkipBalance: true,
+				Workers:     workers,
+				Capture:     capture,
+			})
+			if err == nil {
+				t.Fatalf("workers=%d: expected error", workers)
+			}
+			if !strings.Contains(err.Error(), "family fam-0: A-0: boom-fam-0") {
+				t.Fatalf("workers=%d: err = %v, want fam-0 error", workers, err)
+			}
+			if workers == 1 {
+				wantErr = err.Error()
+			} else if err.Error() != wantErr {
+				t.Fatalf("workers=%d: err = %q, want identical to workers=1 %q", workers, err.Error(), wantErr)
+			}
+			entries, readErr := os.ReadDir(out)
+			if readErr != nil || len(entries) != 1 || entries[0].Name() != "recall-old-A-0.json" {
+				t.Fatalf("workers=%d: failed build modified outDir: %v, %v", workers, entries, readErr)
+			}
+		}
+	})
+
+	t.Run("middle family error wins after earlier succeeds and later fails first", func(t *testing.T) {
+		var wantErr string
+		for _, workers := range []int{1, 4} {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			laterCtxCh := make(chan context.Context, 2)
+			var sendOnce sync.Once
+			capture := func(ctx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+				switch f.ID {
+				case "fam-0":
+					if workers > 1 && cell.Suffix == "A-0" {
+						if err := waitForWorkerExit(ctx, laterCtxCh); err != nil {
+							return provider.ChatRequest{}, err
+						}
+					}
+					return captureRecallCell(ctx, f, cell)
+				case "fam-1":
+					if workers > 1 {
+						if err := waitForWorkerExit(ctx, laterCtxCh); err != nil {
+							return provider.ChatRequest{}, err
+						}
+					}
+					return provider.ChatRequest{}, errors.New("boom-fam-1")
+				case "fam-2":
+					sendOnce.Do(func() {
+						laterCtxCh <- ctx
+						laterCtxCh <- ctx
+					})
+					return provider.ChatRequest{}, errors.New("boom-fam-2")
+				default:
+					return provider.ChatRequest{}, errors.New("boom-later-" + f.ID)
+				}
+			}
+
+			out := filepath.Join(t.TempDir(), "never")
+			_, err := buildRecallCorpusWith(ctx, cases, out, "pilot", recallBuildOptions{
+				SkipBalance: true,
+				Workers:     workers,
+				Capture:     capture,
+			})
+			if err == nil {
+				t.Fatalf("workers=%d: expected error", workers)
+			}
+			if !strings.Contains(err.Error(), "family fam-1: A-0: boom-fam-1") {
+				t.Fatalf("workers=%d: err = %v, want fam-1 error", workers, err)
+			}
+			if workers == 1 {
+				wantErr = err.Error()
+			} else if err.Error() != wantErr {
+				t.Fatalf("workers=%d: err = %q, want identical to workers=1 %q", workers, err.Error(), wantErr)
+			}
+			if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+				t.Fatalf("workers=%d: failed build created outDir: %v", workers, statErr)
+			}
+		}
+	})
+
+	t.Run("earlier failure cancels running later sibling", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		laterStarted := make(chan struct{})
+		laterCanceled := make(chan struct{})
+		var startOnce, cancelOnce sync.Once
+
+		capture := func(ctx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+			if f.ID == "fam-0" {
+				select {
+				case <-laterStarted:
+				case <-ctx.Done():
+					return provider.ChatRequest{}, ctx.Err()
+				}
+				return provider.ChatRequest{}, errors.New("early-fam-0-failure")
+			}
+			if f.ID == "fam-1" {
+				startOnce.Do(func() { close(laterStarted) })
+				<-ctx.Done()
+				cancelOnce.Do(func() { close(laterCanceled) })
+				return provider.ChatRequest{}, ctx.Err()
+			}
+			return provider.ChatRequest{}, errors.New("unexpected-" + f.ID)
+		}
+
+		out := filepath.Join(t.TempDir(), "never")
+		_, err := buildRecallCorpusWith(ctx, cases, out, "pilot", recallBuildOptions{
+			SkipBalance: true,
+			Workers:     2,
+			Capture:     capture,
+		})
+		if err == nil || !strings.Contains(err.Error(), "family fam-0: A-0: early-fam-0-failure") {
+			t.Fatalf("err = %v, want early-fam-0-failure", err)
+		}
+		select {
+		case <-laterCanceled:
+		default:
+			t.Fatal("expected running later sibling fam-1 to be canceled when fam-0 failed")
+		}
+		if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+			t.Fatalf("failed build created outDir: %v", statErr)
+		}
+	})
+}
+
+func TestRecallBuildWorkersFailureParity(t *testing.T) {
+	cases := writeRecallCasesFile(t, recallScaledCases(t, 2, 2, "pilot"))
+
+	t.Run("caller cancellation takes precedence over recorded later failure", func(t *testing.T) {
+		for _, workers := range []int{1, 2} {
+			parentCtx, parentCancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer parentCancel()
+			ctx, cancel := context.WithCancel(parentCtx)
+			defer cancel()
+
+			laterCtxCh := make(chan context.Context, 1)
+			var sendOnce sync.Once
+			capture := func(cellCtx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+				if f.ID == "fam-1" {
+					sendOnce.Do(func() { laterCtxCh <- cellCtx })
+					return provider.ChatRequest{}, errors.New("boom-fam-1")
+				}
+				req, err := captureRecallCell(cellCtx, f, cell)
+				if err != nil {
+					return provider.ChatRequest{}, err
+				}
+				if cell.Suffix == "A-1" && cell.S2 {
+					if workers > 1 {
+						if werr := waitForWorkerExit(cellCtx, laterCtxCh); werr != nil {
+							return provider.ChatRequest{}, werr
+						}
+					}
+					// Cancel caller right as fam-0 finishes its last capture
+					// while fam-1 has already recorded its failure (workers=2)
+					// or has not yet started (workers=1).
+					cancel()
+				}
+				return req, nil
+			}
+
+			out := filepath.Join(t.TempDir(), "never")
+			_, err := buildRecallCorpusWith(ctx, cases, out, "pilot", recallBuildOptions{
+				SkipBalance: true,
+				Workers:     workers,
+				Capture:     capture,
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("workers=%d: err = %v, want context.Canceled", workers, err)
+			}
+			if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+				t.Fatalf("workers=%d: canceled build created outDir: %v", workers, statErr)
+			}
+		}
+	})
+
+	// Failure classes in fam-0 competing against a fast capture error in fam-1:
+	// Workers=1 and Workers=2 must return identical error strings and leave outDir untouched.
+	parityCases := []struct {
+		name    string
+		wantSub string
+		mutate  func(f recallFamily, cell recallCell, req *provider.ChatRequest)
+	}{
+		{
+			name:    "workspace leak during A-1 S2 recapture",
+			wantSub: "workspace leaked into Trace A",
+			mutate: func(f recallFamily, cell recallCell, req *provider.ChatRequest) {
+				if cell.Suffix == "A-1" && cell.S2 {
+					req.Messages = append([]provider.ChatMessage(nil), req.Messages...)
+					req.Messages[0].Content += " " + f.FileS2
+				}
+			},
+		},
+		{
+			name:    "cross-arm invariant failure",
+			wantSub: "A-1 differs from A-0 by more than its one change (explain)",
+			mutate: func(_ recallFamily, cell recallCell, req *provider.ChatRequest) {
+				// Keep per-cell checks passing (explanation sentence stays on
+				// agent_memory_search, no lesson leak) so checkRecallInvariants
+				// reaches the cross-arm pair comparison.
+				if cell.Suffix == "A-1" {
+					req.Messages = append([]provider.ChatMessage(nil), req.Messages...)
+					req.Messages[0].Content += " extra"
+				}
+			},
+		},
+		{
+			name:    "trace validation failure",
+			wantSub: "built trace recall-fam-0-A-0:",
+			mutate: func(_ recallFamily, _ recallCell, req *provider.ChatRequest) {
+				// Replace the first assistant tool call name with an undeclared
+				// tool across all cells so cross-arm invariants hold and
+				// validateTrace rejects the built trace.
+				req.Messages = append([]provider.ChatMessage(nil), req.Messages...)
+				for i, m := range req.Messages {
+					if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+						calls := append([]provider.ToolCall(nil), m.ToolCalls...)
+						calls[0].Function.Name = "undeclared_tool"
+						req.Messages[i].ToolCalls = calls
+						break
+					}
+				}
+			},
+		},
+	}
+
+	for _, tc := range parityCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var wantErr string
+			for _, workers := range []int{1, 2} {
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+
+				laterCtxCh := make(chan context.Context, 1)
+				var sendOnce sync.Once
+				capture := func(cellCtx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+					if f.ID == "fam-1" {
+						sendOnce.Do(func() { laterCtxCh <- cellCtx })
+						return provider.ChatRequest{}, errors.New("fast-fam-1-failure")
+					}
+					if workers > 1 && cell.Suffix == "A-0" {
+						if err := waitForWorkerExit(cellCtx, laterCtxCh); err != nil {
+							return provider.ChatRequest{}, err
+						}
+					}
+					req, err := captureRecallCell(cellCtx, f, cell)
+					if err != nil {
+						return provider.ChatRequest{}, err
+					}
+					tc.mutate(f, cell, &req)
+					return req, nil
+				}
+
+				out := filepath.Join(t.TempDir(), "never")
+				_, err := buildRecallCorpusWith(ctx, cases, out, "pilot", recallBuildOptions{
+					SkipBalance: true,
+					Workers:     workers,
+					Capture:     capture,
+				})
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("workers=%d: err = %v, want substring %q", workers, err, tc.wantSub)
+				}
+				if workers == 1 {
+					wantErr = err.Error()
+				} else if err.Error() != wantErr {
+					t.Fatalf("workers=%d: err = %q, want identical to workers=1 %q", workers, err.Error(), wantErr)
+				}
+				if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+					t.Fatalf("workers=%d: failed build created outDir: %v", workers, statErr)
+				}
+			}
+		})
+	}
+}
+
+func TestRecallBuildWorkersCancellation(t *testing.T) {
+	cases := writeRecallCasesFile(t, recallScaledCases(t, 8, 4, "pilot"))
+
+	t.Run("pre-canceled context runs zero captures and leaves destination untouched", func(t *testing.T) {
+		for _, workers := range []int{1, 2, 4} {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			var calls atomic.Int32
+			capture := func(ctx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+				calls.Add(1)
+				return provider.ChatRequest{}, ctx.Err()
+			}
+
+			existing := filepath.Join(t.TempDir(), "existing")
+			if err := os.Mkdir(existing, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeStale(t, existing, "recall-old-A-0.json", "pilot")
+
+			_, err := buildRecallCorpusWith(ctx, cases, existing, "pilot", recallBuildOptions{
+				SkipBalance: true,
+				Workers:     workers,
+				Capture:     capture,
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("workers=%d: err = %v, want context.Canceled", workers, err)
+			}
+			if got := calls.Load(); got != 0 {
+				t.Fatalf("workers=%d: capture called %d times on pre-canceled ctx, want 0", workers, got)
+			}
+			entries, readErr := os.ReadDir(existing)
+			if readErr != nil || len(entries) != 1 || entries[0].Name() != "recall-old-A-0.json" {
+				t.Fatalf("workers=%d: canceled build modified existing dir: %v, %v", workers, entries, readErr)
+			}
+
+			missing := filepath.Join(t.TempDir(), "missing")
+			_, err = buildRecallCorpusWith(ctx, cases, missing, "pilot", recallBuildOptions{
+				SkipBalance: true,
+				Workers:     workers,
+				Capture:     capture,
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("workers=%d (missing): err = %v, want context.Canceled", workers, err)
+			}
+			if _, statErr := os.Stat(missing); !os.IsNotExist(statErr) {
+				t.Fatalf("workers=%d: canceled build created missing dir: %v", workers, statErr)
+			}
+		}
+	})
+
+	t.Run("mid-flight cancellation aborts remaining families and leaves destination untouched", func(t *testing.T) {
+		for _, workers := range []int{1, 2} {
+			for _, existingOut := range []bool{true, false} {
+				name := fmt.Sprintf("workers=%d/absent_outDir", workers)
+				if existingOut {
+					name = fmt.Sprintf("workers=%d/existing_outDir", workers)
+				}
+				t.Run(name, func(t *testing.T) {
+					parentCtx, parentCancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer parentCancel()
+					ctx, cancel := context.WithCancel(parentCtx)
+					defer cancel()
+
+					var started atomic.Int32
+					allWorkersActive := make(chan struct{})
+					var activeOnce sync.Once
+
+					capture := func(ctx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+						if int(started.Add(1)) == workers {
+							activeOnce.Do(func() { close(allWorkersActive) })
+						}
+						<-ctx.Done()
+						return provider.ChatRequest{}, ctx.Err()
+					}
+
+					out := filepath.Join(t.TempDir(), "out")
+					if existingOut {
+						if err := os.Mkdir(out, 0o755); err != nil {
+							t.Fatal(err)
+						}
+						writeStale(t, out, "recall-old-A-0.json", "pilot")
+					}
+
+					done := make(chan error, 1)
+					go func() {
+						_, err := buildRecallCorpusWith(ctx, cases, out, "pilot", recallBuildOptions{
+							SkipBalance: true,
+							Workers:     workers,
+							Capture:     capture,
+						})
+						done <- err
+					}()
+					joined := false
+					defer func() {
+						if !joined {
+							cancel()
+							timer := time.NewTimer(5 * time.Second)
+							defer timer.Stop()
+							select {
+							case err := <-done:
+								if !errors.Is(err, ctx.Err()) {
+									t.Errorf("build returned %v during cleanup, want %v", err, ctx.Err())
+								}
+							case <-timer.C:
+								t.Errorf("timed out joining canceled build goroutine")
+							}
+						}
+					}()
+
+					select {
+					case <-allWorkersActive:
+						cancel()
+					case err := <-done:
+						joined = true
+						t.Fatalf("build exited before %d workers started: %v", workers, err)
+					case <-parentCtx.Done():
+						t.Fatalf("timed out waiting for %d workers to start", workers)
+					}
+
+					var err error
+					select {
+					case err = <-done:
+						joined = true
+					case <-parentCtx.Done():
+						t.Fatal("timed out waiting for canceled build to finish")
+					}
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("err = %v, want context.Canceled", err)
+					}
+					if got := int(started.Load()); got != workers {
+						t.Fatalf("started %d families after mid-flight cancel, want %d (remaining queued work must be skipped)", got, workers)
+					}
+					if existingOut {
+						entries, readErr := os.ReadDir(out)
+						if readErr != nil || len(entries) != 1 || entries[0].Name() != "recall-old-A-0.json" {
+							t.Fatalf("canceled build modified existing dir: %v, %v", entries, readErr)
+						}
+					} else if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+						t.Fatalf("canceled build created absent dir: %v", statErr)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("cancellation after lock acquisition aborts publication and cleans newly created dir", func(t *testing.T) {
+		smallCases := recallCasesWithSplit(t, "pilot")
+
+		// Existing directory: lock released, stale file preserved, no new traces.
+		existing := filepath.Join(t.TempDir(), "existing")
+		if err := os.Mkdir(existing, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeStale(t, existing, "recall-old-A-0.json", "pilot")
+		ctx, cancel := context.WithCancel(t.Context())
+		_, err := buildRecallCorpusWith(ctx, smallCases, existing, "pilot", recallBuildOptions{
+			SkipBalance:   true,
+			Workers:       2,
+			BeforePublish: cancel,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("existing outDir: err = %v, want context.Canceled", err)
+		}
+		entries, readErr := os.ReadDir(existing)
+		if readErr != nil || len(entries) != 1 || entries[0].Name() != "recall-old-A-0.json" {
+			t.Fatalf("existing outDir modified after cancel: %v, %v", entries, readErr)
+		}
+
+		// Absent nested directory: created for lock, then lock released and empty dirs removed.
+		base := t.TempDir()
+		nested := filepath.Join(base, "nested", "out")
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		_, err = buildRecallCorpusWith(ctx2, smallCases, nested, "pilot", recallBuildOptions{
+			SkipBalance:   true,
+			Workers:       2,
+			BeforePublish: cancel2,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("nested outDir: err = %v, want context.Canceled", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(base, "nested")); !os.IsNotExist(statErr) {
+			t.Fatalf("newly created empty directories were not cleaned up on cancel: %v", statErr)
+		}
+	})
+
+	t.Run("publishFileSetWithOpsContext aborts before commit point and cleans stages", func(t *testing.T) {
+		dir := t.TempDir()
+		targetA := filepath.Join(dir, "a.json")
+		targetB := filepath.Join(dir, "b.json")
+		if err := os.WriteFile(targetA, []byte("old-a"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		replacements := []filePublication{
+			{target: targetA, data: []byte("new-a"), mode: 0o644},
+			{target: targetB, data: []byte("new-b"), mode: 0o644},
+		}
+
+		// Cancel during preflight inspect.
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		ops1 := defaultFilePublicationOps()
+		baseInspect := ops1.inspect
+		inspectCalls := 0
+		ops1.inspect = func(path string) (publicationTarget, error) {
+			inspectCalls++
+			if inspectCalls == 2 {
+				cancel1()
+			}
+			return baseInspect(path)
+		}
+		renameCalls := 0
+		baseRename := ops1.rename
+		ops1.rename = func(oldPath, newPath string) error {
+			renameCalls++
+			return baseRename(oldPath, newPath)
+		}
+		if _, err := publishFileSetWithOpsContext(ctx1, replacements, nil, ops1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("preflight cancel: err = %v, want context.Canceled", err)
+		}
+		if renameCalls != 0 {
+			t.Fatalf("preflight cancel performed %d renames, want 0", renameCalls)
+		}
+		gotA, err := os.ReadFile(targetA)
+		if err != nil || string(gotA) != "old-a" {
+			t.Fatalf("targetA changed on preflight cancel: %q, %v", gotA, err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "a.json" {
+			t.Fatalf("unexpected files after preflight cancel: %v, %v", entries, err)
+		}
+
+		// Cancel right before the first destructive rename (during backup
+		// placeholder removal, after both .publish-* stage files exist on disk)
+		// to verify stage cleanup and zero renames at the commit boundary.
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		ops2 := defaultFilePublicationOps()
+		baseRemove := ops2.remove
+		stagesObserved := 0
+		stagesCleaned := 0
+		ops2.remove = func(path string) error {
+			base := filepath.Base(path)
+			if strings.Contains(base, ".backup-") {
+				if curEntries, readErr := os.ReadDir(dir); readErr == nil {
+					for _, e := range curEntries {
+						if strings.Contains(e.Name(), ".publish-") {
+							stagesObserved++
+						}
+					}
+				}
+				cancel2()
+			} else if strings.Contains(base, ".publish-") {
+				stagesCleaned++
+			}
+			return baseRemove(path)
+		}
+		renameCalls2 := 0
+		ops2.rename = func(oldPath, newPath string) error {
+			renameCalls2++
+			return baseRename(oldPath, newPath)
+		}
+		if _, err := publishFileSetWithOpsContext(ctx2, replacements, nil, ops2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-commit cancel: err = %v, want context.Canceled", err)
+		}
+		if stagesObserved != len(replacements) {
+			t.Fatalf("observed %d staged files before commit cancel, want %d", stagesObserved, len(replacements))
+		}
+		if stagesCleaned != len(replacements) {
+			t.Fatalf("cleaned %d staged files on commit cancel, want %d", stagesCleaned, len(replacements))
+		}
+		if renameCalls2 != 0 {
+			t.Fatalf("pre-commit cancel performed %d renames, want 0", renameCalls2)
+		}
+		gotA, err = os.ReadFile(targetA)
+		if err != nil || string(gotA) != "old-a" {
+			t.Fatalf("targetA changed on pre-commit cancel: %q, %v", gotA, err)
+		}
+		entries, err = os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "a.json" {
+			t.Fatalf("unexpected files after pre-commit cancel: %v, %v", entries, err)
+		}
+	})
+
+	t.Run("closeRecallDB drains interrupted transaction and surfaces drain timeout", func(t *testing.T) {
+		// Deterministic interrupted active transaction: cancel txCtx while
+		// holding an open transaction, then closeRecallDB must wait for
+		// database/sql's asynchronous rollback and release all connections.
+		dir := filepath.Join(t.TempDir(), "recall-build-tx-cancel")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		db, err := memory.OpenHardenedDB(t.Context(), filepath.Join(dir, "mem.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		txCtx, txCancel := context.WithCancel(t.Context())
+		tx, err := db.BeginTx(txCtx, nil)
+		if err != nil {
+			txCancel()
+			_ = closeRecallDB(db)
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(txCtx, `CREATE TABLE t (x INTEGER)`); err != nil {
+			txCancel()
+			_ = tx.Rollback()
+			_ = closeRecallDB(db)
+			t.Fatal(err)
+		}
+		txCancel()
+		if err := closeRecallDB(db); err != nil {
+			t.Fatalf("closeRecallDB after canceled tx: %v", err)
+		}
+		if open := db.Stats().OpenConnections; open != 0 {
+			t.Fatalf("open connections after closeRecallDB = %d, want 0", open)
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatalf("remove dir after closeRecallDB: %v", err)
+		}
+
+		// Stuck active connection: closeRecallDBWithTimeout must surface the
+		// drain failure instead of silently returning nil.
+		dir2 := filepath.Join(t.TempDir(), "recall-build-drain-timeout")
+		if err := os.Mkdir(dir2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		db2, err := memory.OpenHardenedDB(t.Context(), filepath.Join(dir2, "mem.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held, err := db2.Conn(t.Context())
+		if err != nil {
+			_ = closeRecallDB(db2)
+			t.Fatal(err)
+		}
+		drainErr := closeRecallDBWithTimeout(db2, 20*time.Millisecond)
+		if drainErr == nil || !strings.Contains(drainErr.Error(), "still open after close") {
+			_ = held.Close()
+			t.Fatalf("closeRecallDBWithTimeout with held conn = %v, want drain timeout error", drainErr)
+		}
+		if err := held.Close(); err != nil {
+			t.Fatalf("release held conn: %v", err)
+		}
+		if err := closeRecallDB(db2); err != nil {
+			t.Fatalf("closeRecallDB after releasing conn: %v", err)
+		}
+		if open := db2.Stats().OpenConnections; open != 0 {
+			t.Fatalf("open connections after release = %d, want 0", open)
+		}
+	})
+
+	t.Run("real SQLite cancellation leaves no recall-build temp directories", func(t *testing.T) {
+		tempRoot := t.TempDir()
+		t.Setenv("TMPDIR", tempRoot)
+		t.Setenv("TEMP", tempRoot)
+		t.Setenv("TMP", tempRoot)
+
+		parentCtx, parentCancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer parentCancel()
+		ctx, cancel := context.WithCancel(parentCtx)
+		defer cancel()
+
+		var completed atomic.Int32
+		capture := func(cellCtx context.Context, f recallFamily, cell recallCell) (provider.ChatRequest, error) {
+			req, err := captureRecallCell(cellCtx, f, cell)
+			if err == nil && completed.Add(1) == 2 {
+				cancel()
+			}
+			return req, err
+		}
+
+		out := filepath.Join(t.TempDir(), "never")
+		_, err := buildRecallCorpusWith(ctx, cases, out, "pilot", recallBuildOptions{
+			SkipBalance: true,
+			Workers:     4,
+			Capture:     capture,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		entries, readErr := os.ReadDir(tempRoot)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "recall-build-") {
+				t.Errorf("leftover temp dir after canceled SQLite build: %s", e.Name())
+			}
+		}
+		if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+			t.Fatalf("canceled build created outDir: %v", statErr)
+		}
+	})
 }
 
 // recallBuiltFamilyRequests builds the confirmatory requests of a fixture family.
@@ -1303,6 +2159,22 @@ func TestSearchRecallRecordIDCap(t *testing.T) {
 			}
 			if err != nil || got != recallSeededID("fam-x", "d0", tc.wantK) {
 				t.Fatalf("got %q, %v; want candidate %d", got, err, tc.wantK)
+			}
+		})
+	}
+}
+
+func BenchmarkBuildRecallCorpus(b *testing.B) {
+	cases := writeRecallCasesFile(b, recallScaledCases(b, recallFamilyCount, 4, "confirmatory"))
+	for _, workers := range []int{1, 2, 4} {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			for b.Loop() {
+				out := b.TempDir()
+				if _, err := buildRecallCorpusWith(b.Context(), cases, out, "confirmatory", recallBuildOptions{
+					Workers: workers,
+				}); err != nil {
+					b.Fatalf("buildRecallCorpusWith(workers=%d): %v", workers, err)
+				}
 			}
 		})
 	}
