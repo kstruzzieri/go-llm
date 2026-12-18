@@ -86,6 +86,14 @@ when the local hook is bypassed:
 scripts/ci-local --mode security
 ```
 
+Run only the cross-platform compile-smoke matrix (the 7 `(GOOS, GOARCH, CGO_ENABLED=0)` lanes shared with the GitHub `Lint & Checks` job, without the host `go test -run '^$' ./...` prerequisite):
+
+```bash
+scripts/ci-local --mode compile-smoke
+```
+
+Set `CI_LOCAL_SMOKE_JOBS` (positive decimal integer `1..64`, default `2`, clamped to the 7 lanes) to tune cross-platform lane concurrency. `docker-compose.ci.yml` forwards `CI_LOCAL_SMOKE_JOBS` into the container when set on the host.
+
 Run the faster pre-push subset inside Docker:
 
 ```bash
@@ -115,7 +123,8 @@ Local CI and both Linux race jobs use a 30-minute timeout per test binary.
 
 `full` runs the pre-push suite plus:
 
-- `go test -run '^$' ./...`
+- `go test -run '^$' ./...` (serial host prerequisite; stops before any cross-platform lane on failure)
+- the 7 cross-platform `(GOOS, GOARCH, CGO_ENABLED=0)` lanes (`windows/amd64`, `darwin/amd64`, and `darwin/arm64` running `go build` strictly before `go vet`, plus `freebsd/amd64` `go vet` and `windows/arm64`, `linux/amd64`, and `linux/arm64` `go build`) scheduled heaviest-first under `CI_LOCAL_SMOKE_JOBS` bounded workers (default `2`). When running more than one lane at once and `GOMAXPROCS` is unset, each worker budgets `GOMAXPROCS` to `floor(effective_cpus / workers)` (respecting Linux cgroup v2 CPU quotas) so concurrent Go builds do not oversubscribe small runners. `--mode compile-smoke` runs only these 7 cross-platform lanes. Lane output is replayed in lane order after earlier lanes finish, so each lane also prints one `ci-local: compile smoke lane <os>/<arch>: ok in <n>s` (or `failed (exit <code>) in <n>s`) line to stderr as soon as it ends.
 
 The repository-wide race pass owns discovery of platform-eligible unit tests.
 The additional security-contract phase discovers and runs only
@@ -352,7 +361,7 @@ git config core.hooksPath .githooks
 
 ## GitHub Actions
 
-The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`.
+The `CI` workflow runs on `pull_request` so protected branches receive the required `Lint & Test` status. It does not run on ordinary pushes. Its `Security contracts` step runs `scripts/ci-local --mode security`, the same discovery, exact-`PASS`, and skip-allowlist gate the pre-push hook runs, so a renamed, skipped, or hollowed-out aggregate cannot pass the required check by bypassing the local hook. That includes the containment inventory check for `linux-host`. Its `Cross-platform compile smoke` step likewise delegates to `scripts/ci-local --mode compile-smoke` so CI and local `--mode full` share one matrix and bounded worker runner.
 
 CI and release builds use the toolchain declared in `go.mod`. On a non-draft
 [`portable` or `full` run](#changed-path-tiers), `CI` fans out `preflight`
