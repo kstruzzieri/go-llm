@@ -48,7 +48,7 @@ The repository contains no production, personal or client data. No organization 
 - Use table-driven tests. When joining packages, add an untagged test wiring real packages together. Mock only the external server. Vary inputs on one instance and round-trip every persisted public field. Fix the faulty assumption behind a review finding everywhere it occurs.
 - `go test -tags integration ./...` covers Ollama and OpenAI-compatible servers. `llmbench_integration` and `agentflow_integration` are separate tags. Verify prerequisites and report skips.
 - In `cmd/`, `llm-bench` evaluates both backends, `fim-smoke` checks completion and `rag-eval` measures retrieval. Tests consume `docs/llm/` fixtures.
-- [Local CI](docs/local-ci.md) requires Python 3. `scripts/ci-local --mode security` runs hardening contracts and [containment](docs/security/containment.md). `--mode pre-push` adds [golangci-lint v2](.golangci.yml) formatting, lint and `go test -race -timeout 30m ./...`. The optional Docker hook runs `--mode full` on each pushed tree, adding cross-platform vet and build checks.
+- [Local CI](docs/local-ci.md) requires Python 3. `scripts/ci-local --mode security` runs hardening contracts and [containment](docs/security/containment.md). `--mode docs` adds non-race tests; `--mode pre-push` adds [golangci-lint v2](.golangci.yml) and `-race`; the Docker hook runs `--mode full` (or `--mode docs` on fast-forward docs updates).
 - Keep this file at 6–8 KB. Run `go test -count=1 -run '^TestRepoAGENTSFitsWorstCaseBudget$' ./cmd/golem`. Trim to fit the existing limits.
 
 ## Pull requests

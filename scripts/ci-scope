@@ -2,9 +2,12 @@
 set -euo pipefail
 
 # Usage: scripts/ci-scope BASE_BRANCH
+#        scripts/ci-scope --range BASE TARGET
 #
-# Classifies what a pull_request checkout's test merge commit adds over its
-# base (git diff HEAD^1 HEAD) and prints one tier to stdout:
+# Classifies either what a pull_request checkout's test merge commit adds over
+# its base (1-arg mode: git diff HEAD^1 HEAD) or what an explicit commit range
+# changes (--range BASE TARGET: git diff BASE TARGET, inspecting TARGET's tree),
+# and prints one tier to stdout:
 #   skip      only release notes and changelog fragments (no test or job reads them)
 #   docs      only documents some tests read: run the suite once, without -race;
 #             macOS Compile Smoke skips Go setup and tests
@@ -12,8 +15,8 @@ set -euo pipefail
 #             APFS/PTY/containment surface: full Linux/Windows/bwrap/Agentflow
 #             CI plus macOS compile smoke without the native Seatbelt/APFS steps
 #   full      anything else, or anything this script cannot judge safely
-# A per-path report goes to stderr. A git failure exits non-zero with nothing
-# on stdout; CI then fails the job rather than skipping work.
+# A per-path report goes to stderr. A CLI or git failure exits non-zero with
+# nothing on stdout; callers then fail closed rather than skipping work.
 #
 # Drift rule: anything that reads or cites docs/releases/ or a changelog
 # fragment (a test, a script, a workflow step, or a data file such as the
@@ -27,7 +30,6 @@ set -euo pipefail
 # docs/local-ci.md describes the tiers.
 
 export LC_ALL=C
-base="${1-}"
 
 report() {
   printf '%s\t%s\t%q\n' "$1" "$2" "$3" >&2
@@ -38,32 +40,62 @@ decide() {
   exit 0
 }
 
-if [ -z "$base" ]; then
-  decide full 'no base branch'
-fi
-if [ "$base" = main ]; then
-  decide full 'release pull request'
-fi
-# Count parents from the commit object itself: revision walks treat a shallow
-# boundary as a root.
-header="$(git cat-file commit HEAD)"
-parents=0
-while IFS= read -r line; do
-  [ -n "$line" ] || break
-  case "$line" in
-    'parent '*) parents=$((parents + 1)) ;;
+if [ "${1-}" = --range ]; then
+  if [ "$#" -ne 3 ] || [ -z "${2-}" ] || [ -z "${3-}" ]; then
+    printf 'ci-scope: usage: scripts/ci-scope BASE_BRANCH | scripts/ci-scope --range BASE TARGET\n' >&2
+    exit 2
+  fi
+  case "$2" in
+    -*)
+      printf 'ci-scope: invalid base ref: %s\n' "$2" >&2
+      exit 2
+      ;;
   esac
-done <<<"$header"
-if [ "$parents" -ne 2 ]; then
-  decide full "HEAD has $parents parents, not a test merge"
+  case "$3" in
+    -*)
+      printf 'ci-scope: invalid target ref: %s\n' "$3" >&2
+      exit 2
+      ;;
+  esac
+  if ! diff_base="$(git rev-parse --verify --quiet --end-of-options "${2}^{commit}")"; then
+    printf 'ci-scope: cannot resolve base commit: %s\n' "$2" >&2
+    exit 1
+  fi
+  if ! diff_target="$(git rev-parse --verify --quiet --end-of-options "${3}^{commit}")"; then
+    printf 'ci-scope: cannot resolve target commit: %s\n' "$3" >&2
+    exit 1
+  fi
+else
+  base="${1-}"
+  if [ -z "$base" ]; then
+    decide full 'no base branch'
+  fi
+  if [ "$base" = main ]; then
+    decide full 'release pull request'
+  fi
+  # Count parents from the commit object itself: revision walks treat a shallow
+  # boundary as a root.
+  header="$(git cat-file commit HEAD)"
+  parents=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || break
+    case "$line" in
+      'parent '*) parents=$((parents + 1)) ;;
+    esac
+  done <<<"$header"
+  if [ "$parents" -ne 2 ]; then
+    decide full "HEAD has $parents parents, not a test merge"
+  fi
+  diff_base='HEAD^1'
+  diff_target='HEAD'
 fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 # Into files first, so a git failure stops the script before any parsing.
-git diff --raw -z --no-renames --ignore-submodules=none HEAD^1 HEAD >"$work/diff"
-git ls-tree --full-tree -r -t --name-only -z HEAD >"$work/entries"
-git ls-tree --full-tree -r -z HEAD >"$work/files"
+git diff --raw -z --no-relative --no-ext-diff --no-textconv --no-renames --ignore-submodules=none "$diff_base" "$diff_target" -- >"$work/diff"
+git ls-tree --full-tree -r -t --name-only -z "$diff_target" >"$work/entries"
+git ls-tree --full-tree -r -z "$diff_target" >"$work/files"
 
 # Whole-tree checks that refuse every reduced tier.
 tree_refusal=''

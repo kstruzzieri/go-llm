@@ -5,7 +5,7 @@ script_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd "$script_dir/.." && pwd -P)"
 # The go stub logs the target platform; start every run on the host's.
 unset GOOS GOARCH CGO_ENABLED CI_LOCAL_SMOKE_JOBS GOMAXPROCS \
-  CI_LOCAL_TEST_COMPILE_STATUS CI_LOCAL_SMOKE_GOMAXPROCS_LOG \
+  CI_LOCAL_TEST_COMPILE_STATUS CI_LOCAL_DOCS_STATUS CI_LOCAL_SMOKE_GOMAXPROCS_LOG \
   CI_LOCAL_SMOKE_BLOCK_DIR CI_LOCAL_SMOKE_OVERLAP_DIR \
   CI_LOCAL_SMOKE_BARRIER_TARGET CI_LOCAL_SMOKE_WARN CI_LOCAL_SMOKE_FAIL_SPEC \
   CI_LOCAL_CGROUP_CPU_MAX
@@ -663,6 +663,9 @@ case "$*" in
     printf 'stub: containment check\n' >&2
     exit "${CI_LOCAL_CONTAINMENT_STATUS:-0}"
     ;;
+  'test -count=1 -timeout 30m ./...')
+    exit "${CI_LOCAL_DOCS_STATUS:-0}"
+    ;;
   'test -race -timeout 30m ./...')
     exit "$CI_LOCAL_RACE_STATUS"
     ;;
@@ -737,6 +740,7 @@ passing_output="$budget_line"'
     --- SKIP: TestHardeningContracts/ZT-605_#434_quarantine (0.00s)'
 security_output="$passing_output"
 race_status=0
+docs_status=0
 containment_status=0
 host_name=Linux
 caller_goroot=''
@@ -763,9 +767,10 @@ run_ci() {
       CI_LOCAL_SECURITY_STATUS="$security_status" \
       CI_LOCAL_SECURITY_OUTPUT="$security_output" \
       CI_LOCAL_RACE_STATUS="$race_status" \
+      CI_LOCAL_DOCS_STATUS="$docs_status" \
       CI_LOCAL_CONTAINMENT_STATUS="$containment_status" \
       CI_LOCAL_HOST_NAME="$host_name" \
-      "$module/scripts/ci-local" "$@"
+      ${ci_runner:+"$ci_runner"} "$module/scripts/ci-local" "$@"
   ) >"$tmp/$name.out" 2>&1
   ci_status=$?
   set -e
@@ -813,6 +818,12 @@ EOF
   if [ "$2" = security ]; then
     return
   fi
+  if [ "$2" = docs ]; then
+    cat >>"$tmp/$1" <<EOF
+$module|test -count=1 -timeout 30m ./...
+EOF
+    return
+  fi
   cat >>"$tmp/$1" <<EOF
 $module|fmt --diff
 $module|run
@@ -836,6 +847,7 @@ EOF
 }
 
 write_expected expected-security security
+write_expected expected-docs docs
 write_expected expected-compile-smoke compile-smoke
 write_expected expected-pre-push pre-push
 write_expected expected-full full
@@ -926,10 +938,45 @@ assert_status security 0
 diff -u "$tmp/expected-security" "$tmp/security.log"
 assert_scope_notice security
 
+run_ci docs --mode docs
+assert_status docs 0
+diff -u "$tmp/expected-docs" "$tmp/docs.log"
+assert_scope_notice docs
+
+run_ci docs-eq --mode=docs
+assert_status docs-eq 0
+diff -u "$tmp/expected-docs" "$tmp/docs-eq.log"
+
+# Docs mode ignores CI_LOCAL_SMOKE_JOBS (even invalid values).
+CI_LOCAL_SMOKE_JOBS=bogus run_ci docs-ignores-smoke-jobs --mode docs
+assert_status docs-ignores-smoke-jobs 0
+diff -u "$tmp/expected-docs" "$tmp/docs-ignores-smoke-jobs.log"
+
+# Missing --mode argument exits 2 with exact diagnostic (not printf option error).
+run_ci mode-missing-value --mode
+assert_status mode-missing-value 2
+grep -Fxq -- '--mode requires a value' "$tmp/mode-missing-value.out"
+test ! -s "$tmp/mode-missing-value.log"
+
+# Explicitly exercise --mode docs (success and failure) under macOS /bin/bash
+# (3.2) so Homebrew bash on PATH cannot mask bash 3.2 incompatibilities.
+if [ "$(uname -s)" = Darwin ] && [ -x /bin/bash ]; then
+  ci_runner=/bin/bash
+  run_ci docs-bash32 --mode docs
+  assert_status docs-bash32 0
+  diff -u "$tmp/expected-docs" "$tmp/docs-bash32.log"
+  docs_status=34
+  run_ci docs-bash32-fail --mode docs
+  assert_status docs-bash32-fail 34
+  diff -u "$tmp/expected-docs" "$tmp/docs-bash32-fail.log"
+  docs_status=0
+  unset ci_runner
+fi
+
 # Every macOS mode must select darwin-host and stop on its failures. The
 # existing Linux expectations above and below retain the no-skip profile.
 host_name=Darwin
-for mode in security pre-push full; do
+for mode in security docs pre-push full; do
   run_ci "darwin-$mode" --mode "$mode"
   assert_status "darwin-$mode" 0
   sed 's/-profile linux-host /-profile darwin-host /' "$tmp/expected-$mode" >"$tmp/expected-darwin-$mode"
@@ -976,6 +1023,11 @@ assert_status evidence-out 0
 sed "s|-evidence-out <mktemp>\$|-evidence-out $tmp/explicit-evidence.json|" "$tmp/expected-security" >"$tmp/expected-evidence-out"
 diff -u "$tmp/expected-evidence-out" "$tmp/evidence-out.log"
 assert_evidence evidence-out "$tmp/explicit-evidence.json"
+run_ci evidence-out-docs --mode docs --evidence-out "$tmp/explicit-docs-evidence.json"
+assert_status evidence-out-docs 0
+sed "s|-evidence-out <mktemp>\$|-evidence-out $tmp/explicit-docs-evidence.json|" "$tmp/expected-docs" >"$tmp/expected-evidence-out-docs"
+diff -u "$tmp/expected-evidence-out-docs" "$tmp/evidence-out-docs.log"
+assert_evidence evidence-out-docs "$tmp/explicit-docs-evidence.json"
 run_ci evidence-out-missing --mode security --evidence-out
 assert_status evidence-out-missing 2
 grep -Fxq -- '--evidence-out requires a path' "$tmp/evidence-out-missing.out"
@@ -988,6 +1040,9 @@ assert_mode_log full "$tmp/expected-full" "$tmp/poisoned-goroot.log"
 run_ci poisoned-goroot-smoke --mode compile-smoke
 assert_status poisoned-goroot-smoke 0
 assert_compile_smoke_log "$tmp/poisoned-goroot-smoke.log"
+run_ci poisoned-goroot-docs --mode docs
+assert_status poisoned-goroot-docs 0
+diff -u "$tmp/expected-docs" "$tmp/poisoned-goroot-docs.log"
 caller_goroot=''
 
 # A successful process must also report the exact top-level test and its
@@ -995,7 +1050,7 @@ caller_goroot=''
 pass_message='required security test did not pass: TestHardeningContracts (top-level and Active group must PASS)'
 skip_message='unexpected skip inside TestHardeningContracts:'
 budget_message='required security test did not enforce its budget: TestHardeningContracts (must log budget enforced: true)'
-for mode in security pre-push full; do
+for mode in security docs pre-push full; do
   for outcome in empty skipped fail renamed child active-missing active-skipped; do
     case "$outcome" in
       empty) security_output='PASS' ;;
@@ -1063,7 +1118,7 @@ diff -u "$tmp/expected-pre-push" "$tmp/package-summary.log"
 
 discovery_output=''
 head -n 1 "$tmp/expected-security" >"$tmp/expected-discovery-only"
-for mode in security pre-push full; do
+for mode in security docs pre-push full; do
   run_ci "missing-empty-$mode" --mode "$mode"
   assert_status "missing-empty-$mode" 1
   grep -Fxq 'missing required security test: TestHardeningContracts' "$tmp/missing-empty-$mode.out"
@@ -1071,7 +1126,7 @@ for mode in security pre-push full; do
 done
 
 discovery_output=TestHardeningContractsRenamed
-for mode in security pre-push full; do
+for mode in security docs pre-push full; do
   run_ci "missing-renamed-$mode" --mode "$mode"
   assert_status "missing-renamed-$mode" 1
   grep -Fxq 'missing required security test: TestHardeningContracts' "$tmp/missing-renamed-$mode.out"
@@ -1087,7 +1142,7 @@ grep -Fxq 'discovery status 38 preserved' "$tmp/discovery-failure.out"
 diff -u "$tmp/expected-discovery-only" "$tmp/discovery-failure.log"
 
 discovery_status=0
-for mode in security pre-push full; do
+for mode in security docs pre-push full; do
   security_status=37
   run_ci "security-failure-$mode" --mode "$mode"
   assert_status "security-failure-$mode" 37
@@ -1100,13 +1155,19 @@ security_status=0
 # after the aggregate passed and before any later phase. 41 is used by no
 # other stub (39 is the toolchain-override refusal).
 containment_status=41
-for mode in security pre-push full; do
+for mode in security docs pre-push full; do
   run_ci "containment-failure-$mode" --mode "$mode"
   assert_status "containment-failure-$mode" 41
   grep -Fxq 'containment inventory check failed (profile linux-host)' "$tmp/containment-failure-$mode.out"
   diff -u "$tmp/expected-security" "$tmp/containment-failure-$mode.log"
 done
 containment_status=0
+
+docs_status=34
+run_ci docs-test-failure --mode docs
+assert_status docs-test-failure 34
+diff -u "$tmp/expected-docs" "$tmp/docs-test-failure.log"
+docs_status=0
 
 for mode in pre-push full; do
   race_status=36
@@ -1138,10 +1199,23 @@ EOF
 diff -u "$tmp/expected-missing-python" "$tmp/missing-python.out"
 test ! -s "$tmp/missing-python.log"
 
-# Security mode runs no lint, so CI's docs tier can call it before (and
-# without) the step that installs golangci-lint. The other modes lint and must
-# refuse before any Go call. An exact PATH, not run_ci's prepend, keeps a host
-# golangci-lint from satisfying the check.
+: >"$tmp/missing-python-docs.log"
+set +e
+(
+  cd "$tmp/outside"
+  PATH="$tmp/no-python" CI_LOCAL_TEST_LOG="$tmp/missing-python-docs.log" \
+    /bin/bash "$module/scripts/ci-local" --mode docs
+) >"$tmp/missing-python-docs.out" 2>&1
+ci_status=$?
+set -e
+assert_status missing-python-docs 127
+diff -u "$tmp/expected-missing-python" "$tmp/missing-python-docs.out"
+test ! -s "$tmp/missing-python-docs.log"
+
+# Security and docs modes run no lint (nor mkfifo), so they can run without
+# installing golangci-lint. The other modes lint and must refuse before any Go
+# call. An exact PATH, not run_ci's prepend, keeps a host golangci-lint from
+# satisfying the check.
 mkdir -p "$tmp/no-lint"
 for stub in go python3 uname; do
   ln -s "$tmp/bin/$stub" "$tmp/no-lint/$stub"
@@ -1153,6 +1227,9 @@ ci_path="$tmp/no-lint"
 run_ci missing-lint-security --mode security
 assert_status missing-lint-security 0
 diff -u "$tmp/expected-security" "$tmp/missing-lint-security.log"
+run_ci missing-lint-docs --mode docs
+assert_status missing-lint-docs 0
+diff -u "$tmp/expected-docs" "$tmp/missing-lint-docs.log"
 cat >"$tmp/expected-missing-lint" <<'EOF'
 missing required command: golangci-lint
 hint: install the missing command for host runs; for Docker CI, rebuild with: docker compose -f docker-compose.ci.yml build ci
@@ -1195,12 +1272,34 @@ run_ci_as_root() {
   ci_status=$?
   set -e
 }
-for mode in pre-push full; do
+for mode in docs pre-push full; do
   run_ci_as_root "root-$mode" --mode "$mode"
   assert_status "root-$mode" 2
   grep -Fxq 'ci-local: refusing to run the test suite as root; permission-denial tests would skip' "$tmp/root-$mode.out"
   grep -Fxq 'hint: rebuild the CI image: docker compose -f docker-compose.ci.yml build ci' "$tmp/root-$mode.out"
   test ! -s "$tmp/root-$mode.log"
+done
+# A failing `id -u` must fail closed before any Go call in non-root-checked modes.
+mkdir -p "$tmp/bad-id-bin"
+cat >"$tmp/bad-id-bin/id" <<'STUB'
+#!/usr/bin/env sh
+exit 19
+STUB
+chmod +x "$tmp/bad-id-bin/id"
+for mode in docs pre-push full; do
+  : >"$tmp/bad-id-$mode.log"
+  set +e
+  (
+    cd "$tmp/outside"
+    unset GOROOT
+    GOFLAGS="$caller_goflags" PATH="$tmp/bad-id-bin:$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+      CI_LOCAL_TEST_LOG="$tmp/bad-id-$mode.log" \
+      "$module/scripts/ci-local" --mode "$mode"
+  ) >"$tmp/bad-id-$mode.out" 2>&1
+  ci_status=$?
+  set -e
+  assert_status "bad-id-$mode" 19
+  test ! -s "$tmp/bad-id-$mode.log"
 done
 run_ci_as_root root-security --mode security
 assert_status root-security 0
@@ -1721,15 +1820,19 @@ for checkout in "$hook_repo" "$hook_wt"; do
 done
 zero=0000000000000000000000000000000000000000
 # The gate command, with the container named after the hook's pid so an
-# interrupt can remove it.
-gate_re='^compose --env-file /dev/null -f docker-compose\.ci\.yml run --build --rm -T --name go-llm-prepush-[0-9][0-9]* ci \./scripts/ci-local --mode full$'
-is_gate_cmd() { printf '%s\n' "$1" | grep -Eq "$gate_re"; }
+# interrupt can remove it. Mode defaults to full so existing assertions stay strict.
+is_gate_cmd() {
+  local want_mode="${2:-full}"
+  printf '%s\n' "$1" | grep -Eq "^compose --env-file /dev/null -f docker-compose\.ci\.yml run --build --rm -T --name go-llm-prepush-[0-9][0-9]* ci \./scripts/ci-local --mode ${want_mode}\$"
+}
 
-# run_hook NAME CHECKOUT DOCKER_STATUS runs the hook from CHECKOUT with
-# $tmp/NAME.in as git's stdin, under a hostile umask and a hostile tar.umask
-# (command-scope config, which an explicit `git -c` overrides).
+# run_hook NAME CHECKOUT DOCKER_STATUS [HOOK_PATH] runs the hook from CHECKOUT
+# with $tmp/NAME.in as git's stdin, under a hostile umask and a hostile
+# tar.umask (command-scope config, which an explicit `git -c` overrides).
 run_hook() {
+  local hook_bin="${4:-$repo_root/.githooks/pre-push}"
   : >"$tmp/$1.log"
+  : >"$tmp/$1.log.env"
   rm -rf "$tmp/$1.snap"
   mkdir "$tmp/$1.snap"
   set +e
@@ -1741,7 +1844,8 @@ run_hook() {
       PATH="$tmp/bin:$PATH" CI_LOCAL_TEST_LOG="$tmp/$1.log" CI_LOCAL_DOCKER_SNAPSHOT="$tmp/$1.snap" \
       CI_LOCAL_DOCKER_TRUSTED_ROOT="${hook_trusted_root-}" \
       CI_LOCAL_FILTER_MARKER="$tmp/filter-ran" \
-      CI_LOCAL_DOCKER_STATUS="$3" "$repo_root/.githooks/pre-push" origin example.invalid <"$tmp/$1.in"
+      ROUTE_HOSTILE_SCOPE_MARKER="$tmp/hostile-scope-ran" \
+      CI_LOCAL_DOCKER_STATUS="$3" "$hook_bin" origin example.invalid <"$tmp/$1.in"
   ) >"$tmp/$1.out" 2>&1
   ci_status=$?
   set -e
@@ -2092,6 +2196,16 @@ run_interrupt() {
     sleep 0.1
   done
   kill -s "$2" -- "-$job"
+  reap_waited=0
+  while kill -0 "$job" 2>/dev/null; do
+    reap_waited=$((reap_waited + 1))
+    if [ "$reap_waited" -gt 400 ]; then
+      printf '%s: hook still running 20s after %s\n' "$1" "$2" >&2
+      kill -s KILL -- "-$job" 2>/dev/null || true
+      exit 1
+    fi
+    sleep 0.05
+  done
   set +e
   wait "$job"
   ci_status=$?
@@ -2127,6 +2241,694 @@ run_interrupt hook-interrupt-rm-fails INT 130 'Cannot connect to the Docker daem
 if ! grep -Eq '^pre-push: could not remove container go-llm-prepush-[0-9]+: Cannot connect to the Docker daemon' "$tmp/hook-interrupt-rm-fails.out"; then
   printf 'hook-interrupt-rm-fails: the failed removal was not reported:\n' >&2
   cat "$tmp/hook-interrupt-rm-fails.out" >&2
+  exit 1
+fi
+
+# Fail-closed incremental pre-push routing suite (PR 6). Uses a realistic
+# fixture repository with Go packages under subdirectories (no root .go file,
+# unlike hook_repo's tracked.go which forces every doc edit to full).
+route_repo="$tmp/route-repo"
+mkdir -p "$route_repo/pkg" "$route_repo/docs/releases" "$route_repo/changelog.d" \
+  "$route_repo/provider" "$route_repo/cmd/golem" "$route_repo/scripts"
+fixture_git -C "$route_repo" init -q --template=
+printf 'ignored/\n' >"$route_repo/.gitignore"
+printf 'module github.com/kstruzzieri/go-llm\n' >"$route_repo/go.mod"
+printf 'package pkg\n' >"$route_repo/pkg/a.go"
+printf '# Golem\n' >"$route_repo/docs/golem.md"
+printf '# v1\n' >"$route_repo/docs/releases/v1.md"
+printf '### Fix\n' >"$route_repo/changelog.d/1-x.md"
+printf 'package provider\n' >"$route_repo/provider/router.go"
+printf 'package main\n' >"$route_repo/cmd/golem/main.go"
+cp "$script_dir/ci-local" "$route_repo/scripts/ci-local"
+chmod +x "$route_repo/scripts/ci-local"
+# Commit a hostile scripts/ci-scope in the fixture repository itself; the hook
+# must always run the installation's trusted copy and never touch this file.
+cat >"$route_repo/scripts/ci-scope" <<'HOSTILE_SCOPE'
+#!/usr/bin/env bash
+if [ -n "${ROUTE_HOSTILE_SCOPE_MARKER-}" ]; then
+  : >"$ROUTE_HOSTILE_SCOPE_MARKER"
+else
+  exit 99
+fi
+echo skip
+HOSTILE_SCOPE
+chmod +x "$route_repo/scripts/ci-scope"
+fixture_git -C "$route_repo" add -A
+fixture_git -C "$route_repo" commit -qm route-base
+r_base="$(fixture_git -C "$route_repo" rev-parse HEAD)"
+
+# Helper to build a single commit on top of PARENT without touching worktree.
+route_commit_from() {
+  local repo_dir="$1" parent="$2" msg="$3"
+  shift 3
+  local idx="$tmp/route-index.$$"
+  rm -f "$idx"
+  GIT_INDEX_FILE="$idx" fixture_git -C "$repo_dir" read-tree "$parent"
+  while [ "$#" -ge 3 ]; do
+    local mode="$1" path="$2" content="$3" sha
+    shift 3
+    sha="$(printf '%s' "$content" | fixture_git -C "$repo_dir" hash-object -w --stdin)"
+    printf '%s %s\t%s\0' "$mode" "$sha" "$path" | GIT_INDEX_FILE="$idx" fixture_git -C "$repo_dir" update-index -z --index-info
+  done
+  local tree_id
+  tree_id="$(GIT_INDEX_FILE="$idx" fixture_git -C "$repo_dir" write-tree)"
+  rm -f "$idx"
+  fixture_git -C "$repo_dir" commit-tree "$tree_id" -p "$parent" -m "$msg"
+}
+
+r_docs="$(route_commit_from "$route_repo" "$r_base" 'docs update' 100644 docs/golem.md '# Golem updated')"
+r_docs_tree="$(fixture_git -C "$route_repo" rev-parse "$r_docs^{tree}")"
+r_skip="$(route_commit_from "$route_repo" "$r_base" 'skip update' 100644 docs/releases/v1.md '# v1 updated' 100644 changelog.d/2-y.md '### New')"
+r_portable="$(route_commit_from "$route_repo" "$r_base" 'portable update' 100644 provider/router.go 'package provider // changed')"
+r_full="$(route_commit_from "$route_repo" "$r_base" 'full update' 100644 cmd/golem/main.go 'package main // changed')"
+r_full_tree="$(fixture_git -C "$route_repo" rev-parse "$r_full^{tree}")"
+r_same_tree="$(fixture_git -C "$route_repo" commit-tree "$r_docs_tree" -p "$r_docs" -m 'same tree as r_docs')"
+r_diverge="$(route_commit_from "$route_repo" "$r_base" 'diverged docs' 100644 docs/golem.md '# Diverged')"
+# Isolate the whole-tree root-.go check: root.go is already in r_root_go_base,
+# and r_root_go_docs changes ONLY docs/golem.md.
+r_root_go_base="$(route_commit_from "$route_repo" "$r_base" 'add root go' 100644 root.go 'package root')"
+r_root_go_docs="$(route_commit_from "$route_repo" "$r_root_go_base" 'docs under root go' 100644 docs/golem.md '# With root go')"
+r_old_cilocal="$(route_commit_from "$route_repo" "$r_base" 'old ci-local' 100755 scripts/ci-local '#!/usr/bin/env bash
+echo old')"
+r_old_cilocal_docs="$(route_commit_from "$route_repo" "$r_old_cilocal" 'docs on old ci-local' 100644 docs/golem.md '# Old runner docs')"
+# Reuse the exact blob OID of r_base:scripts/ci-local so only the file mode
+# changes (100755 -> 100644), preserving byte-identical content.
+r_cilocal_blob="$(fixture_git -C "$route_repo" rev-parse "$r_base:scripts/ci-local")"
+idx_mode="$tmp/route-mode-index.$$"
+rm -f "$idx_mode"
+GIT_INDEX_FILE="$idx_mode" fixture_git -C "$route_repo" read-tree "$r_base"
+printf '100644 %s\tscripts/ci-local\0' "$r_cilocal_blob" | GIT_INDEX_FILE="$idx_mode" fixture_git -C "$route_repo" update-index -z --index-info
+r_mode_cilocal="$(fixture_git -C "$route_repo" commit-tree "$(GIT_INDEX_FILE="$idx_mode" fixture_git -C "$route_repo" write-tree)" -p "$r_base" -m 'non-exec ci-local')"
+rm -f "$idx_mode"
+r_mode_cilocal_docs="$(route_commit_from "$route_repo" "$r_mode_cilocal" 'docs on non-exec ci-local' 100644 docs/golem.md '# Non-exec runner docs')"
+if [ "$(fixture_git -C "$route_repo" rev-parse "$r_mode_cilocal_docs:scripts/ci-local")" != "$r_cilocal_blob" ]; then
+  printf 'route-nonexec-cilocal: fixture changed blob content instead of mode only\n' >&2
+  exit 1
+fi
+idx_missing_runner="$tmp/route-missing-runner-index.$$"
+rm -f "$idx_missing_runner"
+GIT_INDEX_FILE="$idx_missing_runner" fixture_git -C "$route_repo" read-tree "$r_base"
+GIT_INDEX_FILE="$idx_missing_runner" fixture_git -C "$route_repo" rm -q --cached -- scripts/ci-local
+r_missing_cilocal="$(fixture_git -C "$route_repo" commit-tree "$(GIT_INDEX_FILE="$idx_missing_runner" fixture_git -C "$route_repo" write-tree)" -p "$r_base" -m 'missing ci-local')"
+rm -f "$idx_missing_runner"
+r_missing_cilocal_docs="$(route_commit_from "$route_repo" "$r_missing_cilocal" 'docs without ci-local' 100644 docs/golem.md '# Missing runner docs')"
+r_symlink_cilocal="$(route_commit_from "$route_repo" "$r_base" 'symlink ci-local' 120000 scripts/ci-local /elsewhere/ci-local)"
+r_symlink_cilocal_docs="$(route_commit_from "$route_repo" "$r_symlink_cilocal" 'docs with symlink ci-local' 100644 docs/golem.md '# Symlink runner docs')"
+fixture_git -C "$route_repo" tag -a r-docs-tag -m 'docs tag' "$r_docs"
+r_docs_tag="$(fixture_git -C "$route_repo" rev-parse r-docs-tag)"
+fixture_git -C "$route_repo" tag -a r-bare-tree-tag -m 'bare tree tag' "$r_docs_tree"
+r_bare_tree_tag="$(fixture_git -C "$route_repo" rev-parse r-bare-tree-tag)"
+fixture_git -C "$route_repo" remote add origin example.invalid
+fixture_git -C "$route_repo" update-ref refs/remotes/origin/develop "$r_base"
+
+# Add gitignored, untracked, and dirty checkout files to prove clean export on
+# the reduced route as well as full.
+mkdir -p "$route_repo/ignored"
+printf 'package ignored\n' >"$route_repo/ignored/bad.go"
+printf 'package untracked\n' >"$route_repo/untracked.go"
+printf 'dirty\n' >>"$route_repo/docs/golem.md"
+
+assert_route_gated() {
+  local name="$1" idx="$2" treeish="$3" want_mode="$4" repo_dir="${5:-$route_repo}"
+  local line cwd entry
+  line="$(sed -n "${idx}p" "$tmp/$name.log")"
+  cwd="${line%%|*}"
+  if ! is_gate_cmd "${line#*|}" "$want_mode"; then
+    printf '%s: gate run %s was %s (want --mode %s)\n' "$name" "$idx" "$line" "$want_mode" >&2
+    cat "$tmp/$name.out" >&2
+    exit 1
+  fi
+  case "$cwd" in
+    "$repo_dir" | "$repo_dir"/*)
+      printf '%s: gate run %s used checkout %s\n' "$name" "$idx" "$cwd" >&2
+      exit 1
+      ;;
+  esac
+  if [ -e "$cwd" ]; then
+    printf '%s: export %s was not removed\n' "$name" "$cwd" >&2
+    exit 1
+  fi
+  if [ -s "$tmp/$name.snap/$idx.unreadable" ]; then
+    printf '%s: export entries unreadable by the container\n' "$name" >&2
+    exit 1
+  fi
+  fixture_git -C "$repo_dir" ls-tree -r --name-only "$treeish" | LC_ALL=C sort >"$tmp/$name.want-$idx"
+  (cd "$tmp/$name.snap/$idx" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort) >"$tmp/$name.got-$idx"
+  diff -u "$tmp/$name.want-$idx" "$tmp/$name.got-$idx"
+  # Verify exported bytes match the committed tree (not the dirty checkout or
+  # any git-replace target) and preserve executable mode on scripts/ci-local.
+  fixture_git -C "$repo_dir" show "$treeish:docs/golem.md" | cmp - "$tmp/$name.snap/$idx/docs/golem.md"
+  entry="$(fixture_git -C "$repo_dir" ls-tree "$treeish" -- scripts/ci-local)"
+  case "$entry" in
+    '100755 blob '*)
+      fixture_git -C "$repo_dir" show "$treeish:scripts/ci-local" | cmp - "$tmp/$name.snap/$idx/scripts/ci-local"
+      test -x "$tmp/$name.snap/$idx/scripts/ci-local"
+      ;;
+    '100644 blob '*)
+      fixture_git -C "$repo_dir" show "$treeish:scripts/ci-local" | cmp - "$tmp/$name.snap/$idx/scripts/ci-local"
+      test ! -x "$tmp/$name.snap/$idx/scripts/ci-local"
+      ;;
+  esac
+}
+
+# 1. Positive incremental fast-forward routing: docs and skip -> --mode docs;
+# portable and full -> --mode full.
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_base" >"$tmp/route-docs.in"
+hook_trusted_root=$repo_root
+run_hook route-docs "$route_repo" 0
+unset hook_trusted_root
+assert_status route-docs 0
+assert_gate_runs route-docs 1
+assert_route_gated route-docs 1 "$r_docs" docs
+assert_forwarded route-docs "$r_docs_tree $r_docs"
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=docs mode=docs (fast-forward)' "$tmp/route-docs.out"
+grep -Fq "pre-push: gating tree $r_docs_tree (mode docs) in " "$tmp/route-docs.out"
+
+# A failed --mode docs gate aborts immediately with its exit status and never
+# retries as --mode full.
+cp "$tmp/route-docs.in" "$tmp/route-docs-fail.in"
+run_hook route-docs-fail "$route_repo" 35
+assert_status route-docs-fail 35
+assert_gate_runs route-docs-fail 1
+assert_route_gated route-docs-fail 1 "$r_docs" docs
+
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_skip" "$r_base" >"$tmp/route-skip.in"
+run_hook route-skip "$route_repo" 0
+assert_status route-skip 0
+assert_gate_runs route-skip 1
+assert_route_gated route-skip 1 "$r_skip" docs
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=skip mode=docs (fast-forward)' "$tmp/route-skip.out"
+
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_portable" "$r_base" >"$tmp/route-portable.in"
+run_hook route-portable "$route_repo" 0
+assert_status route-portable 0
+assert_gate_runs route-portable 1
+assert_route_gated route-portable 1 "$r_portable" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=portable mode=full (fast-forward)' "$tmp/route-portable.out"
+
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_full" "$r_base" >"$tmp/route-full.in"
+run_hook route-full "$route_repo" 0
+assert_status route-full 0
+assert_gate_runs route-full 1
+assert_route_gated route-full 1 "$r_full" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=full mode=full (fast-forward)' "$tmp/route-full.out"
+
+# 2. First push of a new branch (all-zero remote_oid) always runs --mode full,
+# even when origin and refs/remotes/origin/develop are configured.
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$zero" >"$tmp/route-new-branch.in"
+run_hook route-new-branch "$route_repo" 0
+assert_status route-new-branch 0
+assert_gate_runs route-new-branch 1
+assert_route_gated route-new-branch 1 "$r_docs" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=full mode=full (new-ref)' "$tmp/route-new-branch.out"
+
+# 3. Existing-branch fail-closed cases: missing remote_oid, non-FF/force push,
+# empty diff (same tree under new commit), and root .go file.
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" ffffffffffffffffffffffffffffffffffffffff >"$tmp/route-missing-remote.in"
+run_hook route-missing-remote "$route_repo" 0
+assert_status route-missing-remote 0
+assert_route_gated route-missing-remote 1 "$r_docs" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=full mode=full (missing-remote-commit)' "$tmp/route-missing-remote.out"
+
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_diverge" >"$tmp/route-nonff.in"
+run_hook route-nonff "$route_repo" 0
+assert_status route-nonff 0
+assert_route_gated route-nonff 1 "$r_docs" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=full mode=full (non-fast-forward)' "$tmp/route-nonff.out"
+
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_same_tree" "$r_docs" >"$tmp/route-empty-diff.in"
+run_hook route-empty-diff "$route_repo" 0
+assert_status route-empty-diff 0
+assert_route_gated route-empty-diff 1 "$r_same_tree" full
+
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_root_go_docs" "$r_root_go_base" >"$tmp/route-root-go.in"
+run_hook route-root-go "$route_repo" 0
+assert_status route-root-go 0
+assert_route_gated route-root-go 1 "$r_root_go_docs" full
+
+# 4. Destination ref semantics: local ref name does not govern eligibility;
+# destination namespace must be exact refs/heads/, while protected branch names
+# (main/develop) are matched case-insensitively.
+printf 'refs/heads/main %s refs/heads/docs-fix %s\n' "$r_docs" "$r_base" >"$tmp/route-local-main-remote-feat.in"
+run_hook route-local-main-remote-feat "$route_repo" 0
+assert_status route-local-main-remote-feat 0
+assert_route_gated route-local-main-remote-feat 1 "$r_docs" docs
+
+printf 'refs/heads/feat %s refs/heads/Docs-Fix %s\n' "$r_docs" "$r_base" >"$tmp/route-mixed-case-branch.in"
+run_hook route-mixed-case-branch "$route_repo" 0
+assert_status route-mixed-case-branch 0
+assert_route_gated route-mixed-case-branch 1 "$r_docs" docs
+
+for pref_case in 'main:refs/heads/main' 'develop:refs/heads/develop' 'MAIN:refs/heads/MAIN' \
+  'Develop:refs/heads/Develop' 'ns-HEADS:refs/HEADS/docs-fix' 'ns-Heads:refs/Heads/docs-fix' \
+  'tag:refs/tags/v2' 'notes:refs/notes/commits'; do
+  pname="${pref_case%%:*}"
+  pref="${pref_case#*:}"
+  printf 'refs/heads/docs-fix %s %s %s\n' "$r_docs" "$pref" "$r_base" >"$tmp/route-prot-$pname.in"
+  run_hook "route-prot-$pname" "$route_repo" 0
+  assert_status "route-prot-$pname" 0
+  assert_route_gated "route-prot-$pname" 1 "$r_docs" full
+  grep -Fxq "pre-push: ref $pref: tier=full mode=full (protected-ref)" "$tmp/route-prot-$pname.out"
+done
+# Uppercase REFS/ is rejected even earlier as a malformed destination ref.
+printf 'refs/heads/docs-fix %s REFS/heads/docs-fix %s\n' "$r_docs" "$r_base" >"$tmp/route-prot-ns-REFS.in"
+run_hook route-prot-ns-REFS "$route_repo" 0
+assert_status route-prot-ns-REFS 1
+assert_gate_runs route-prot-ns-REFS 0
+
+# 5. Per-ref classification BEFORE tree deduplication: max mode wins per tree
+# regardless of stdin order, while first ref retains evidence commit identity.
+printf 'refs/heads/feat %s refs/heads/feat %s\nrefs/tags/r-docs-tag %s refs/tags/r-docs-tag %s\n' \
+  "$r_docs" "$r_base" "$r_docs_tag" "$zero" >"$tmp/route-agg-branch-tag.in"
+run_hook route-agg-branch-tag "$route_repo" 0
+assert_status route-agg-branch-tag 0
+assert_gate_runs route-agg-branch-tag 1
+assert_route_gated route-agg-branch-tag 1 "$r_docs" full
+assert_forwarded route-agg-branch-tag "$r_docs_tree $r_docs"
+
+printf 'refs/tags/r-docs-tag %s refs/tags/r-docs-tag %s\nrefs/heads/feat %s refs/heads/feat %s\n' \
+  "$r_docs_tag" "$zero" "$r_docs" "$r_base" >"$tmp/route-agg-tag-branch.in"
+run_hook route-agg-tag-branch "$route_repo" 0
+assert_status route-agg-tag-branch 0
+assert_gate_runs route-agg-tag-branch 1
+assert_route_gated route-agg-tag-branch 1 "$r_docs" full
+assert_forwarded route-agg-tag-branch "$r_docs_tree $r_docs"
+
+# Two different commits sharing one tree (docs + empty-diff full) in both orders.
+printf 'refs/heads/feat1 %s refs/heads/feat1 %s\nrefs/heads/feat2 %s refs/heads/feat2 %s\n' \
+  "$r_docs" "$r_base" "$r_same_tree" "$r_docs" >"$tmp/route-agg-commits-1.in"
+run_hook route-agg-commits-1 "$route_repo" 0
+assert_status route-agg-commits-1 0
+assert_gate_runs route-agg-commits-1 1
+assert_route_gated route-agg-commits-1 1 "$r_docs" full
+assert_forwarded route-agg-commits-1 "$r_docs_tree $r_docs"
+
+printf 'refs/heads/feat2 %s refs/heads/feat2 %s\nrefs/heads/feat1 %s refs/heads/feat1 %s\n' \
+  "$r_same_tree" "$r_docs" "$r_docs" "$r_base" >"$tmp/route-agg-commits-2.in"
+run_hook route-agg-commits-2 "$route_repo" 0
+assert_status route-agg-commits-2 0
+assert_gate_runs route-agg-commits-2 1
+assert_route_gated route-agg-commits-2 1 "$r_same_tree" full
+assert_forwarded route-agg-commits-2 "$r_docs_tree $r_same_tree"
+
+# Bare-tree tag sharing a tree with a commit in both orders: sentinel never leaks
+# into GO_LLM_CI_COMMIT, first-ref commit identity is preserved, and mode is full.
+printf 'refs/tags/bare %s refs/tags/bare %s\nrefs/heads/feat %s refs/heads/feat %s\n' \
+  "$r_bare_tree_tag" "$zero" "$r_docs" "$r_base" >"$tmp/route-bare-first.in"
+run_hook route-bare-first "$route_repo" 0
+assert_status route-bare-first 0
+assert_gate_runs route-bare-first 1
+assert_route_gated route-bare-first 1 "$r_docs_tree" full
+assert_forwarded route-bare-first "$r_docs_tree "
+
+printf 'refs/heads/feat %s refs/heads/feat %s\nrefs/tags/bare %s refs/tags/bare %s\n' \
+  "$r_docs" "$r_base" "$r_bare_tree_tag" "$zero" >"$tmp/route-bare-second.in"
+run_hook route-bare-second "$route_repo" 0
+assert_status route-bare-second 0
+assert_gate_runs route-bare-second 1
+assert_route_gated route-bare-second 1 "$r_docs" full
+assert_forwarded route-bare-second "$r_docs_tree $r_docs"
+
+# Mixed push: deletion + docs tree + full tree -> 2 runs in stdin order with
+# distinct modes; failure on run 1 stops before run 2 and preserves exit status.
+printf '(delete) %s refs/heads/old %s\nrefs/heads/feat-docs %s refs/heads/feat-docs %s\nrefs/heads/feat-code %s refs/heads/feat-code %s\n' \
+  "$zero" "$r_base" "$r_docs" "$r_base" "$r_full" "$r_base" >"$tmp/route-mixed.in"
+run_hook route-mixed "$route_repo" 0
+assert_status route-mixed 0
+assert_gate_runs route-mixed 2
+assert_route_gated route-mixed 1 "$r_docs" docs
+assert_route_gated route-mixed 2 "$r_full" full
+assert_forwarded route-mixed "$r_docs_tree $r_docs
+$r_full_tree $r_full"
+
+cp "$tmp/route-mixed.in" "$tmp/route-mixed-fail.in"
+run_hook route-mixed-fail "$route_repo" 35
+assert_status route-mixed-fail 35
+assert_gate_runs route-mixed-fail 1
+assert_route_gated route-mixed-fail 1 "$r_docs" docs
+
+# 6. Positive compatibility check on pushed scripts/ci-local and protected
+# control-file guard.
+printf 'refs/heads/old %s refs/heads/old %s\n' "$r_old_cilocal_docs" "$r_old_cilocal" >"$tmp/route-old-cilocal.in"
+run_hook route-old-cilocal "$route_repo" 0
+assert_status route-old-cilocal 0
+assert_route_gated route-old-cilocal 1 "$r_old_cilocal_docs" full
+grep -Fxq 'pre-push: ref refs/heads/old: tier=full mode=full (incompatible-ci-local)' "$tmp/route-old-cilocal.out"
+
+printf 'refs/heads/nonexec %s refs/heads/nonexec %s\n' "$r_mode_cilocal_docs" "$r_mode_cilocal" >"$tmp/route-nonexec-cilocal.in"
+run_hook route-nonexec-cilocal "$route_repo" 0
+assert_status route-nonexec-cilocal 0
+assert_route_gated route-nonexec-cilocal 1 "$r_mode_cilocal_docs" full
+grep -Fxq 'pre-push: ref refs/heads/nonexec: tier=full mode=full (incompatible-ci-local)' "$tmp/route-nonexec-cilocal.out"
+
+printf 'refs/heads/missing-runner %s refs/heads/missing-runner %s\n' "$r_missing_cilocal_docs" "$r_missing_cilocal" >"$tmp/route-missing-cilocal.in"
+run_hook route-missing-cilocal "$route_repo" 0
+assert_status route-missing-cilocal 0
+assert_route_gated route-missing-cilocal 1 "$r_missing_cilocal_docs" full
+grep -Fxq 'pre-push: ref refs/heads/missing-runner: tier=full mode=full (incompatible-ci-local)' "$tmp/route-missing-cilocal.out"
+
+printf 'refs/heads/symlink-runner %s refs/heads/symlink-runner %s\n' "$r_symlink_cilocal_docs" "$r_symlink_cilocal" >"$tmp/route-symlink-cilocal.in"
+run_hook route-symlink-cilocal "$route_repo" 0
+assert_status route-symlink-cilocal 0
+assert_route_gated route-symlink-cilocal 1 "$r_symlink_cilocal_docs" full
+grep -Fxq 'pre-push: ref refs/heads/symlink-runner: tier=full mode=full (incompatible-ci-local)' "$tmp/route-symlink-cilocal.out"
+
+# Build a base without scripts/ci-scope so testing uppercase scripts/CI-SCOPE
+# exercises :(icase)scripts/ci-scope cleanly without colliding on APFS tar -xf.
+idx_no_scope="$tmp/route-no-scope-index.$$"
+rm -f "$idx_no_scope"
+GIT_INDEX_FILE="$idx_no_scope" fixture_git -C "$route_repo" read-tree "$r_base"
+GIT_INDEX_FILE="$idx_no_scope" fixture_git -C "$route_repo" rm -q --cached -- scripts/ci-scope
+r_no_scope="$(fixture_git -C "$route_repo" commit-tree "$(GIT_INDEX_FILE="$idx_no_scope" fixture_git -C "$route_repo" write-tree)" -p "$r_base" -m 'without ci-scope')"
+rm -f "$idx_no_scope"
+
+p_idx=0
+for ppath in scripts/ci-scope scripts/CI-SCOPE .githooks/pre-push .GITHOOKS/pre-push \
+  .github/workflows/x.yml .GITHUB/workflows/x.yml .gitattributes docs/.gitattributes \
+  docs/.GITATTRIBUTES Dockerfile.ci docker-compose.ci.yml; do
+  p_idx=$((p_idx + 1))
+  p_base="$r_base"
+  if [ "$ppath" = scripts/CI-SCOPE ]; then
+    p_base="$r_no_scope"
+  fi
+  p_commit="$(route_commit_from "$route_repo" "$p_base" "touch $ppath" 100644 "$ppath" 'changed')"
+  printf 'refs/heads/ctrl %s refs/heads/ctrl %s\n' "$p_commit" "$p_base" >"$tmp/route-ctrl-$p_idx.in"
+  run_hook "route-ctrl-$p_idx" "$route_repo" 0
+  assert_status "route-ctrl-$p_idx" 0
+  assert_route_gated "route-ctrl-$p_idx" 1 "$p_commit" full
+  grep -Fxq 'pre-push: ref refs/heads/ctrl: tier=full mode=full (protected-control-file)' "$tmp/route-ctrl-$p_idx.out"
+done
+
+# 7. Repository layouts: linked worktree, bare repo, relative alternates,
+# shallow repo, partial clone (promisor & extensions.partialclone), SHA-256.
+route_wt="$tmp/route-wt"
+fixture_git -C "$route_repo" worktree add -q -b route-wt "$route_wt" "$r_docs"
+printf 'refs/heads/wt-docs %s refs/heads/wt-docs %s\n' "$r_docs" "$r_base" >"$tmp/route-wt.in"
+run_hook route-wt "$route_wt" 0
+assert_status route-wt 0
+assert_route_gated route-wt 1 "$r_docs" docs
+
+route_bare="$tmp/route-bare.git"
+fixture_git clone -q --bare "file://$route_repo" "$route_bare"
+fixture_git -C "$route_bare" fetch -q "file://$route_repo" "$r_docs:refs/heads/docs-tip"
+printf 'refs/heads/docs-tip %s refs/heads/docs-tip %s\n' "$r_docs" "$r_base" >"$tmp/route-bare.in"
+run_hook route-bare "$route_bare" 0
+assert_status route-bare 0
+assert_route_gated route-bare 1 "$r_docs" docs "$route_bare"
+
+route_alt="$tmp/route-alt"
+fixture_git init -q --template= "$route_alt"
+(
+  export GIT_ALTERNATE_OBJECT_DIRECTORIES=../route-repo/.git/objects
+  printf 'refs/heads/alt %s refs/heads/alt %s\n' "$r_docs" "$r_base" >"$tmp/route-alt.in"
+  run_hook route-alt "$route_alt" 0
+  unset GIT_ALTERNATE_OBJECT_DIRECTORIES
+  assert_status route-alt 0
+  assert_route_gated route-alt 1 "$r_docs" docs
+)
+
+# Shallow repo falls back to full even when both endpoints are present.
+r_docs2="$(route_commit_from "$route_repo" "$r_docs" 'docs update 2' 100644 docs/golem.md '# Golem updated twice')"
+fixture_git -C "$route_repo" update-ref refs/heads/docs-tip "$r_docs2"
+route_shallow="$tmp/route-shallow.git"
+fixture_git clone -q --bare --depth 2 -b docs-tip "file://$route_repo" "$route_shallow"
+[ "$(fixture_git -C "$route_shallow" rev-parse --is-shallow-repository)" = true ] || {
+  printf 'route-shallow: fixture is not shallow\n' >&2
+  exit 1
+}
+printf 'refs/heads/docs-tip %s refs/heads/docs-tip %s\n' "$r_docs2" "$r_docs" >"$tmp/route-shallow.in"
+run_hook route-shallow "$route_shallow" 0
+assert_status route-shallow 0
+assert_route_gated route-shallow 1 "$r_docs2" full "$route_shallow"
+grep -Fxq 'pre-push: ref refs/heads/docs-tip: tier=full mode=full (shallow-repo)' "$tmp/route-shallow.out"
+
+# Partial clone (all three Git promisor config forms: remote.*.promisor,
+# extensions.partialclone, and remote.*.partialclonefilter) falls back to full.
+fixture_git -C "$route_repo" config remote.origin.promisor true
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_base" >"$tmp/route-promisor.in"
+run_hook route-promisor "$route_repo" 0
+fixture_git -C "$route_repo" config --unset remote.origin.promisor
+assert_status route-promisor 0
+assert_route_gated route-promisor 1 "$r_docs" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=full mode=full (partial-clone)' "$tmp/route-promisor.out"
+
+fixture_git -C "$route_repo" config extensions.partialclone origin
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_base" >"$tmp/route-partial-ext.in"
+run_hook route-partial-ext "$route_repo" 0
+fixture_git -C "$route_repo" config --unset extensions.partialclone
+assert_status route-partial-ext 0
+assert_route_gated route-partial-ext 1 "$r_docs" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=full mode=full (partial-clone)' "$tmp/route-partial-ext.out"
+
+fixture_git -C "$route_repo" config remote.origin.partialclonefilter blob:none
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_base" >"$tmp/route-partial-filter.in"
+run_hook route-partial-filter "$route_repo" 0
+fixture_git -C "$route_repo" config --unset remote.origin.partialclonefilter
+assert_status route-partial-filter 0
+assert_route_gated route-partial-filter 1 "$r_docs" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=full mode=full (partial-clone)' "$tmp/route-partial-filter.out"
+
+# Genuine partial clone with missing blobs and a tripwire upload-pack: peeling
+# and exporting must remain strictly local (never invoke the promisor remote),
+# aborting cleanly when pushed tree blobs are missing locally.
+route_partial_src="$tmp/route-partial-src.git"
+fixture_git clone -q --bare "file://$route_repo" "$route_partial_src"
+fixture_git -C "$route_partial_src" config uploadpack.allowfilter true
+route_partial_clone="$tmp/route-partial-clone.git"
+fixture_git clone -q --bare --filter=blob:none "file://$route_partial_src" "$route_partial_clone"
+cat >"$tmp/tripwire-upload-pack" <<EOF
+#!/bin/sh
+: >"$tmp/lazy-fetch-ran"
+exit 97
+EOF
+chmod +x "$tmp/tripwire-upload-pack"
+fixture_git -C "$route_partial_clone" config remote.origin.uploadpack "$tmp/tripwire-upload-pack"
+printf 'refs/heads/docs-tip %s refs/heads/docs-tip %s\n' "$r_docs2" "$r_docs" >"$tmp/route-partial-missing-blobs.in"
+run_hook route-partial-missing-blobs "$route_partial_clone" 0
+if [ "$ci_status" -eq 0 ]; then
+  printf 'route-partial-missing-blobs: expected abort on missing blobs in partial clone\n' >&2
+  cat "$tmp/route-partial-missing-blobs.out" >&2
+  exit 1
+fi
+assert_gate_runs route-partial-missing-blobs 0
+if [ -e "$tmp/lazy-fetch-ran" ]; then
+  printf 'route-partial-missing-blobs: hook triggered a lazy promisor fetch\n' >&2
+  exit 1
+fi
+
+# SHA-256 object format support (when supported by the host git).
+if fixture_git init -q --template= --object-format=sha256 "$tmp/route-sha256-probe" >/dev/null 2>&1; then
+  rm -rf "$tmp/route-sha256-probe"
+  r256="$tmp/route-sha256"
+  fixture_git init -q --template= --object-format=sha256 "$r256"
+  zero256=0000000000000000000000000000000000000000000000000000000000000000
+  mkdir -p "$r256/pkg" "$r256/docs" "$r256/scripts"
+  printf 'module github.com/kstruzzieri/go-llm\n' >"$r256/go.mod"
+  printf 'package pkg\n' >"$r256/pkg/a.go"
+  printf '# Golem\n' >"$r256/docs/golem.md"
+  cp "$script_dir/ci-local" "$r256/scripts/ci-local"
+  chmod +x "$r256/scripts/ci-local"
+  fixture_git -C "$r256" add -A
+  fixture_git -C "$r256" commit -qm base256
+  r256_base="$(fixture_git -C "$r256" rev-parse HEAD)"
+  printf '# Golem 256\n' >"$r256/docs/golem.md"
+  fixture_git -C "$r256" add docs/golem.md
+  fixture_git -C "$r256" commit -qm docs256
+  r256_docs="$(fixture_git -C "$r256" rev-parse HEAD)"
+  printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r256_docs" "$r256_base" >"$tmp/route-sha256-docs.in"
+  run_hook route-sha256-docs "$r256" 0
+  assert_status route-sha256-docs 0
+  assert_route_gated route-sha256-docs 1 "$r256_docs" docs "$r256"
+  printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r256_docs" "$zero256" >"$tmp/route-sha256-new.in"
+  run_hook route-sha256-new "$r256" 0
+  assert_status route-sha256-new 0
+  assert_route_gated route-sha256-new 1 "$r256_docs" full "$r256"
+else
+  printf 'test-ci-local: note: skipping SHA-256 pre-push fixture (unsupported by %s)\n' "$(git --version)" >&2
+fi
+
+# Classification-only helper failure (failing `tr` during ref normalization)
+# falls back to --mode full rather than aborting the push.
+mkdir -p "$tmp/bad-tr-bin"
+real_tr="$(command -v tr)"
+cat >"$tmp/bad-tr-bin/tr" <<EOF
+#!/bin/sh
+if [ "\${1-}" = 'A-Z' ]; then
+  exit 17
+fi
+exec "$real_tr" "\$@"
+EOF
+chmod +x "$tmp/bad-tr-bin/tr"
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_base" >"$tmp/route-bad-tr.in"
+: >"$tmp/route-bad-tr.log"
+: >"$tmp/route-bad-tr.log.env"
+rm -rf "$tmp/route-bad-tr.snap"
+mkdir "$tmp/route-bad-tr.snap"
+set +e
+(
+  cd "$route_repo"
+  umask 077
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    PATH="$tmp/bad-tr-bin:$tmp/bin:$PATH" CI_LOCAL_TEST_LOG="$tmp/route-bad-tr.log" \
+    CI_LOCAL_DOCKER_SNAPSHOT="$tmp/route-bad-tr.snap" \
+    ROUTE_HOSTILE_SCOPE_MARKER="$tmp/hostile-scope-ran" \
+    CI_LOCAL_DOCKER_STATUS=0 "$repo_root/.githooks/pre-push" origin example.invalid <"$tmp/route-bad-tr.in"
+) >"$tmp/route-bad-tr.out" 2>&1
+ci_status=$?
+set -e
+assert_status route-bad-tr 0
+assert_route_gated route-bad-tr 1 "$r_docs" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=full mode=full (ref-check-error)' "$tmp/route-bad-tr.out"
+
+# 8. Classifier installation & protocol hardening (missing classifier, nonzero
+# exit with valid stdout, empty, no LF, extra LF, CRLF, embedded NUL, garbage).
+stub_install="$tmp/stub-install"
+mkdir -p "$stub_install/.githooks" "$stub_install/scripts"
+cp "$repo_root/.githooks/pre-push" "$stub_install/.githooks/pre-push"
+chmod +x "$stub_install/.githooks/pre-push"
+cp "$repo_root/docker-compose.ci.yml" "$repo_root/Dockerfile.ci" "$stub_install/"
+cp "$script_dir/ci-local" "$stub_install/scripts/ci-local"
+
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_base" >"$tmp/route-stub-missing.in"
+run_hook route-stub-missing "$route_repo" 0 "$stub_install/.githooks/pre-push"
+assert_status route-stub-missing 0
+assert_route_gated route-stub-missing 1 "$r_docs" full
+grep -Fxq 'pre-push: ref refs/heads/feat: tier=full mode=full (trusted-tools-unavailable)' "$tmp/route-stub-missing.out"
+
+for scase in \
+  'fail:echo docs; exit 1:classifier-failed' \
+  'empty:exit 0:classifier-malformed' \
+  'nolf:printf docs:classifier-malformed' \
+  'extralf:printf "docs\\n\\n":classifier-malformed' \
+  'crlf:printf "docs\\r\\n":classifier-malformed' \
+  'nul:printf "d\\0ocs\\n":classifier-malformed' \
+  'garbage:echo maybe:classifier-malformed'; do
+  sname="${scase%%:*}"
+  srest="${scase#*:}"
+  sbody="${srest%:*}"
+  sreason="${srest##*:}"
+  printf '#!/usr/bin/env bash\n%s\n' "$sbody" >"$stub_install/scripts/ci-scope"
+  chmod +x "$stub_install/scripts/ci-scope"
+  printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_base" >"$tmp/route-stub-$sname.in"
+  run_hook "route-stub-$sname" "$route_repo" 0 "$stub_install/.githooks/pre-push"
+  assert_status "route-stub-$sname" 0
+  assert_route_gated "route-stub-$sname" 1 "$r_docs" full
+  grep -Fxq "pre-push: ref refs/heads/feat: tier=full mode=full ($sreason)" "$tmp/route-stub-$sname.out"
+done
+
+# 9. Malformed final line after a valid docs line aborts before Docker.
+printf 'refs/heads/feat %s refs/heads/feat %s\ngarbage\n' "$r_docs" "$r_base" >"$tmp/route-malformed-tail.in"
+run_hook route-malformed-tail "$route_repo" 0
+assert_status route-malformed-tail 1
+assert_gate_runs route-malformed-tail 0
+
+# 10. Local git replace refs must not influence classification or export.
+fixture_git -C "$route_repo" replace "$r_docs" "$r_full"
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_base" >"$tmp/route-replace.in"
+run_hook route-replace "$route_repo" 0
+fixture_git -C "$route_repo" replace -d "$r_docs" >/dev/null
+assert_status route-replace 0
+assert_route_gated route-replace 1 "$r_docs" docs
+
+# 11. Interrupt cleanup on the reduced (--mode docs) route (bounded wait).
+printf 'refs/heads/feat %s refs/heads/feat %s\n' "$r_docs" "$r_base" >"$tmp/route-interrupt.in"
+: >"$tmp/route-interrupt.log"
+set -m
+(
+  cd "$route_repo"
+  exec env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 PATH="$tmp/bin:$PATH" \
+    CI_LOCAL_TEST_LOG="$tmp/route-interrupt.log" CI_LOCAL_DOCKER_BLOCK="$tmp/route-interrupt.blocked" \
+    ROUTE_HOSTILE_SCOPE_MARKER="$tmp/hostile-scope-ran" \
+    "$repo_root/.githooks/pre-push" origin example.invalid <"$tmp/route-interrupt.in" >"$tmp/route-interrupt.out" 2>&1
+) &
+rjob=$!
+set +m
+rwaited=0
+until [ -e "$tmp/route-interrupt.blocked" ]; do
+  rwaited=$((rwaited + 1))
+  if [ "$rwaited" -gt 300 ]; then
+    printf 'route-interrupt: docs gate never started\n' >&2
+    kill -s KILL -- "-$rjob" 2>/dev/null || true
+    exit 1
+  fi
+  sleep 0.1
+done
+kill -s INT -- "-$rjob"
+rreap=0
+while kill -0 "$rjob" 2>/dev/null; do
+  rreap=$((rreap + 1))
+  if [ "$rreap" -gt 400 ]; then
+    printf 'route-interrupt: hook still running 20s after INT\n' >&2
+    kill -s KILL -- "-$rjob" 2>/dev/null || true
+    exit 1
+  fi
+  sleep 0.05
+done
+set +e
+wait "$rjob"
+ci_status=$?
+set -e
+assert_status route-interrupt 130
+rline="$(sed -n 1p "$tmp/route-interrupt.log")"
+rcont="$(printf '%s\n' "$rline" | sed -n 's/.* --name \(go-llm-prepush-[0-9]*\) .*/\1/p')"
+if ! is_gate_cmd "${rline#*|}" docs || [ -z "$rcont" ]; then
+  printf 'route-interrupt: gate run was %s\n' "$rline" >&2
+  exit 1
+fi
+if [ "$(sed -n 2p "$tmp/route-interrupt.log" | cut -d'|' -f2-)" != "rm -f $rcont" ]; then
+  printf 'route-interrupt: container %s was not removed\n' "$rcont" >&2
+  exit 1
+fi
+if [ -e "${rline%%|*}" ]; then
+  printf 'route-interrupt: export %s was not removed\n' "${rline%%|*}" >&2
+  exit 1
+fi
+
+# 12. Shell portability check for .githooks/pre-push across available POSIX shells
+# (including `busybox ash` when installed), reporting exercised vs skipped shells.
+run_hook_shell_check() {
+  local sname="$1"
+  shift
+  : >"$tmp/route-sh-$sname.log"
+  rm -rf "$tmp/route-sh-$sname.snap"
+  mkdir "$tmp/route-sh-$sname.snap"
+  set +e
+  (
+    cd "$route_repo"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 PATH="$tmp/bin:$PATH" \
+      CI_LOCAL_TEST_LOG="$tmp/route-sh-$sname.log" CI_LOCAL_DOCKER_SNAPSHOT="$tmp/route-sh-$sname.snap" \
+      ROUTE_HOSTILE_SCOPE_MARKER="$tmp/hostile-scope-ran" \
+      CI_LOCAL_DOCKER_STATUS=0 "$@" "$repo_root/.githooks/pre-push" origin example.invalid <"$tmp/route-docs.in"
+  ) >"$tmp/route-sh-$sname.out" 2>&1
+  ci_status=$?
+  set -e
+  assert_status "route-sh-$sname" 0
+  assert_route_gated "route-sh-$sname" 1 "$r_docs" docs
+}
+shells_tested=''
+shells_skipped=''
+for hook_sh in /bin/sh dash ash; do
+  hook_sh_name="${hook_sh##*/}"
+  if command -v "$hook_sh" >/dev/null 2>&1; then
+    run_hook_shell_check "$hook_sh_name" "$hook_sh"
+    shells_tested="${shells_tested:+$shells_tested,}$hook_sh_name"
+  else
+    shells_skipped="${shells_skipped:+$shells_skipped,}$hook_sh_name"
+  fi
+done
+if command -v busybox >/dev/null 2>&1 && busybox ash -c 'true' >/dev/null 2>&1; then
+  run_hook_shell_check busybox-ash busybox ash
+  shells_tested="${shells_tested:+$shells_tested,}busybox-ash"
+else
+  shells_skipped="${shells_skipped:+$shells_skipped,}busybox-ash"
+fi
+if [ -n "$shells_skipped" ]; then
+  printf 'test-ci-local: note: pre-push POSIX shell matrix exercised=[%s] skipped=[%s]\n' "$shells_tested" "$shells_skipped" >&2
+fi
+
+# Confirm the hostile scripts/ci-scope committed inside route_repo never ran.
+if [ -e "$tmp/hostile-scope-ran" ]; then
+  printf 'pre-push executed untrusted scripts/ci-scope from the pushed repository\n' >&2
   exit 1
 fi
 

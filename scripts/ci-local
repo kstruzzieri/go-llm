@@ -9,12 +9,13 @@ evidence_out=""
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/ci-local [--mode security|compile-smoke|pre-push|full] [--evidence-out PATH]
+Usage: scripts/ci-local [--mode security|docs|compile-smoke|pre-push|full] [--evidence-out PATH]
 
 Modes:
-  security       Run only the hardening-contract phase (used by the GitHub CI job).
+  security       Run the hardening-contract and containment-inventory checks (used by GitHub CI).
+  docs           Run security contracts, containment inventory, and non-race tests.
   compile-smoke  Run only the cross-platform compile-smoke builds and vets.
-  pre-push       Run fast deterministic checks intended for every push.
+  pre-push       Run the local lint, security, and race-test subset without compile smoke.
   full           Run pre-push checks plus slower compile smoke checks.
 
 Environment:
@@ -42,7 +43,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --mode)
       if [ "$#" -lt 2 ]; then
-        printf '--mode requires a value\n' >&2
+        printf '%s\n' '--mode requires a value' >&2
         usage >&2
         exit 2
       fi
@@ -75,7 +76,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$mode" in
-  security|compile-smoke|pre-push|full)
+  security|docs|compile-smoke|pre-push|full)
     ;;
   *)
     printf 'unknown mode: %s\n' "$mode" >&2
@@ -124,9 +125,9 @@ fi
 cd "$repo_root"
 
 require_cmd go
-# Security and compile-smoke modes run no format or lint phase, so CI's docs
-# tier and compile-smoke step can run without installing golangci-lint.
-if [ "$mode" != security ] && [ "$mode" != compile-smoke ]; then
+# Security, docs, and compile-smoke modes run no format or lint phase, so they
+# can run without installing golangci-lint.
+if [ "$mode" != security ] && [ "$mode" != docs ] && [ "$mode" != compile-smoke ]; then
   require_cmd golangci-lint
 fi
 if [ "$mode" != compile-smoke ]; then
@@ -151,10 +152,19 @@ export GOFLAGS=' '
 # permission-sensitive, and its containment check fails any cited leaf that
 # skips, so a root run fails loudly rather than passing hollow. Compile-smoke
 # mode runs no permission-sensitive tests either.
-if [ "$mode" != security ] && [ "$mode" != compile-smoke ] && [ "$(id -u)" = 0 ]; then
-  printf 'ci-local: refusing to run the test suite as root; permission-denial tests would skip\n' >&2
-  printf 'hint: rebuild the CI image: docker compose -f docker-compose.ci.yml build ci\n' >&2
-  exit 2
+if [ "$mode" != security ] && [ "$mode" != compile-smoke ]; then
+  uid="$(id -u)"
+  case "$uid" in
+    0)
+      printf 'ci-local: refusing to run the test suite as root; permission-denial tests would skip\n' >&2
+      printf 'hint: rebuild the CI image: docker compose -f docker-compose.ci.yml build ci\n' >&2
+      exit 2
+      ;;
+    '' | *[!0-9]*)
+      printf 'ci-local: could not determine effective uid (got %q)\n' "$uid" >&2
+      exit 2
+      ;;
+  esac
 fi
 
 detect_effective_cpus() {
@@ -475,6 +485,11 @@ if [ "$containment_status" -ne 0 ]; then
 fi
 printf 'containment evidence: %s\n' "$evidence_out"
 if [ "$mode" = security ]; then
+  exit 0
+fi
+if [ "$mode" = docs ]; then
+  section "tests (non-race)"
+  go test -count=1 -timeout 30m ./...
   exit 0
 fi
 
