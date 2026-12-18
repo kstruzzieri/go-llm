@@ -159,6 +159,8 @@ fi
 
 detect_effective_cpus() {
   local host_cpus="" quota="" period="" quota_cpus=""
+  # CI_LOCAL_CGROUP_CPU_MAX lets scripts/test-ci-local supply a cpu.max file.
+  local cpu_max="${CI_LOCAL_CGROUP_CPU_MAX-/sys/fs/cgroup/cpu.max}"
   if command -v nproc >/dev/null 2>&1; then
     host_cpus="$(nproc 2>/dev/null || true)"
   elif command -v sysctl >/dev/null 2>&1; then
@@ -167,10 +169,11 @@ detect_effective_cpus() {
   case "$host_cpus" in
     '' | 0* | *[!0-9]*) host_cpus="" ;;
   esac
-  # Respect Linux cgroup v2 CPU quotas (e.g. Docker --cpus=4 on a 16-core host),
-  # matching Go's cgroup-aware GOMAXPROCS so concurrent lanes do not oversubscribe.
-  if [ -r /sys/fs/cgroup/cpu.max ]; then
-    IFS=' ' read -r quota period </sys/fs/cgroup/cpu.max 2>/dev/null || true
+  # Respect a Linux cgroup v2 CPU quota (e.g. Docker --cpus=4 on a 16-core
+  # host) so concurrent lanes do not oversubscribe. The quota is floored, and
+  # only this one file is read: a cgroup v1 or parent-cgroup limit is not seen.
+  if [ -r "$cpu_max" ]; then
+    IFS=' ' read -r quota period <"$cpu_max" 2>/dev/null || true
     case "$quota" in
       '' | 0* | *[!0-9]*) quota="" ;;
     esac
@@ -257,7 +260,10 @@ smoke_pids=()
 smoke_waiter_pid=""
 
 cleanup_smoke_tmp() {
-  exec 3>&- 2>/dev/null || true
+  # Redirections on a bare `exec` are permanent, so nothing else may ride on
+  # this line: a `2>/dev/null` here would silence the rest of the script.
+  # Closing an FD that is not open is not an error.
+  exec 3>&-
   if [ -n "${smoke_tmp-}" ]; then
     rm -rf "$smoke_tmp"
     smoke_tmp=""
@@ -358,7 +364,15 @@ run_cross_platform_compile_smoke() {
         export GOMAXPROCS="$per_lane_gomaxprocs"
       fi
       rc=0
+      lane_started=$SECONDS
       run_smoke_lane "$lane" >"$smoke_tmp/lane-$idx.log" 2>&1 || rc=$?
+      # Lane output is replayed in lane order once earlier lanes finish, so
+      # report each lane's outcome and duration as soon as it is known.
+      if [ "$rc" -eq 0 ]; then
+        printf 'ci-local: compile smoke lane %s: ok in %ss\n' "$lane" "$((SECONDS - lane_started))" >&2
+      else
+        printf 'ci-local: compile smoke lane %s: failed (exit %s) in %ss\n' "$lane" "$rc" "$((SECONDS - lane_started))" >&2
+      fi
       exit "$rc"
     ) &
     smoke_pids+=("$!")

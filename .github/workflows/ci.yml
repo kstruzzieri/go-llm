@@ -61,6 +61,9 @@ jobs:
           printf 'draft=%s\n' "$draft" >>"$GITHUB_OUTPUT"
 
       - name: CI script self-test
+        # It drives ci-local's worker pool and signal handling; a regression
+        # there shows up as a hang, so the step is bounded.
+        timeout-minutes: 5
         run: ./scripts/test-ci-local
 
       - name: Changelog script self-test

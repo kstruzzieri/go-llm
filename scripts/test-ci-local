@@ -7,7 +7,8 @@ repo_root="$(cd "$script_dir/.." && pwd -P)"
 unset GOOS GOARCH CGO_ENABLED CI_LOCAL_SMOKE_JOBS GOMAXPROCS \
   CI_LOCAL_TEST_COMPILE_STATUS CI_LOCAL_SMOKE_GOMAXPROCS_LOG \
   CI_LOCAL_SMOKE_BLOCK_DIR CI_LOCAL_SMOKE_OVERLAP_DIR \
-  CI_LOCAL_SMOKE_BARRIER_TARGET CI_LOCAL_SMOKE_WARN CI_LOCAL_SMOKE_FAIL_SPEC
+  CI_LOCAL_SMOKE_BARRIER_TARGET CI_LOCAL_SMOKE_WARN CI_LOCAL_SMOKE_FAIL_SPEC \
+  CI_LOCAL_CGROUP_CPU_MAX
 if ! grep -Fq 'run: golangci-lint fmt --diff' "$repo_root/.github/workflows/ci.yml"; then
   printf 'GitHub CI is missing the all-file formatting gate\n' >&2
   exit 1
@@ -161,6 +162,8 @@ require_step darwin-smoke.yml 'Declared toolchain roots' '        shell: bash' \
 # ci-local's exact 4 vets and 6 release-binary builds against .goreleaser.yaml.
 require_step ci.yml 'Cross-platform compile smoke' \
   '        run: ./scripts/ci-local --mode compile-smoke'
+# A worker-pool or signal regression hangs this harness, so its step is bounded.
+require_step ci.yml 'CI script self-test' '        timeout-minutes: 5'
 # The smoke builds link every binary GoReleaser ships, in .goreleaser.yaml's
 # order, so adding a release binary fails here until the smoke builds it too.
 release_mains="$(sed -n 's/^[[:space:]]*main:[[:space:]]*//p' "$repo_root/.goreleaser.yaml" | tr -d '\r' | tr '\n' ' ')"
@@ -1279,7 +1282,14 @@ set -e
 assert_status smoke-j1 0
 diff -u "$tmp/expected-compile-smoke" "$tmp/smoke-j1.log"
 grep -Fxq 'stub: warning for freebsd/amd64' "$tmp/smoke-j1.out"
-if grep -qv '|unset$' "$tmp/smoke-j1.gmp"; then
+# Each lane reports its outcome and duration as soon as it finishes.
+if [ "$(grep -cE '^ci-local: compile smoke lane [a-z0-9]+/[a-z0-9]+: ok in [0-9]+s$' "$tmp/smoke-j1.out")" -ne 7 ]; then
+  printf 'smoke-j1 did not report all 7 lanes as ok:\n' >&2
+  cat "$tmp/smoke-j1.out" >&2
+  exit 1
+fi
+grep -Eq '^ci-local: compile smoke lane freebsd/amd64: ok in [0-9]+s$' "$tmp/smoke-j1.out"
+if grep -qv '|unset$' "$tmp/smoke-j1.gmp" || [ "$(wc -l <"$tmp/smoke-j1.gmp" | tr -d ' ')" -ne 10 ]; then
   printf 'smoke-j1 unexpectedly overrode GOMAXPROCS:\n' >&2
   cat "$tmp/smoke-j1.gmp" >&2
   exit 1
@@ -1300,36 +1310,81 @@ set -e
 assert_status smoke-j8 0
 assert_compile_smoke_log "$tmp/smoke-j8.log"
 
-# Per-lane GOMAXPROCS budgeting divides effective CPUs across parallel workers
-# when caller GOMAXPROCS is unset, and preserves explicit caller GOMAXPROCS.
+# The smoke cleanup must leave ci-local's stderr open. xtrace writes to stderr,
+# so the trace ends with the script's own final `exit 0` only if it still is.
+# Worker subshells trace an `exit 0` too, hence the last line and not any line.
+: >"$tmp/smoke-stderr.log"
+set +e
+(
+  cd "$tmp/outside"
+  unset GOROOT GOMAXPROCS
+  GOFLAGS="$caller_goflags" PATH="$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+    CI_LOCAL_SMOKE_JOBS=1 \
+    CI_LOCAL_TEST_LOG="$tmp/smoke-stderr.log" \
+    bash -x "$module/scripts/ci-local" --mode compile-smoke
+) >"$tmp/smoke-stderr.out" 2>"$tmp/smoke-stderr.err"
+ci_status=$?
+set -e
+assert_status smoke-stderr 0
+if [ "$(tail -n 1 "$tmp/smoke-stderr.err")" != '+ exit 0' ]; then
+  printf 'smoke-stderr: ci-local lost its stderr after the compile smoke cleanup:\n' >&2
+  tail -n 5 "$tmp/smoke-stderr.err" >&2
+  exit 1
+fi
+
+# Per-lane GOMAXPROCS budgeting is floor(effective_cpus / workers), at least 1,
+# when caller GOMAXPROCS is unset. effective_cpus is the host count unless a
+# cgroup v2 quota (floored, at least 1) is lower; workers is CI_LOCAL_SMOKE_JOBS
+# clamped to the 7 lanes. Each case stubs nproc and supplies the cpu.max file,
+# so the expected value is exact on every host.
 mkdir -p "$tmp/nproc4-bin"
 cat >"$tmp/nproc4-bin/nproc" <<'STUB'
 #!/usr/bin/env sh
 printf '4\n'
 STUB
 chmod +x "$tmp/nproc4-bin/nproc"
-: >"$tmp/smoke-gmp-auto.log"
-: >"$tmp/smoke-gmp-auto.gmp"
-set +e
-(
-  cd "$tmp/outside"
-  unset GOROOT GOMAXPROCS
-  GOFLAGS="$caller_goflags" PATH="$tmp/nproc4-bin:$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
-    CI_LOCAL_SMOKE_JOBS=2 \
-    CI_LOCAL_TEST_LOG="$tmp/smoke-gmp-auto.log" \
-    CI_LOCAL_SMOKE_GOMAXPROCS_LOG="$tmp/smoke-gmp-auto.gmp" \
-    "$module/scripts/ci-local" --mode compile-smoke
-) >"$tmp/smoke-gmp-auto.out" 2>&1
-ci_status=$?
-set -e
-assert_status smoke-gmp-auto 0
-# On Linux with a cgroup v2 quota smaller than 4 this could be 1; on macOS and
-# unthrottled 4+ CPU Linux it is 2. Either way it must be bounded (1 or 2).
-if grep -Eqv '\|[12]$' "$tmp/smoke-gmp-auto.gmp" || [ "$(wc -l <"$tmp/smoke-gmp-auto.gmp" | tr -d ' ')" -ne 10 ]; then
-  printf 'smoke-gmp-auto did not budget GOMAXPROCS across all 10 commands:\n' >&2
-  cat "$tmp/smoke-gmp-auto.gmp" >&2
-  exit 1
-fi
+# run_smoke_budget NAME JOBS NPROC CPU_MAX_CONTENT WANT ("-" = no cpu.max file)
+run_smoke_budget() {
+  local name="smoke-gmp-$1" jobs="$2" cpus="$3" cpu_max="$4" want="$5"
+  mkdir -p "$tmp/$name-bin"
+  printf '#!/usr/bin/env sh\nprintf "%%s\\n" %s\n' "$cpus" >"$tmp/$name-bin/nproc"
+  chmod +x "$tmp/$name-bin/nproc"
+  if [ "$cpu_max" != - ]; then
+    printf '%s\n' "$cpu_max" >"$tmp/$name.cpu-max"
+  fi
+  : >"$tmp/$name.log"
+  : >"$tmp/$name.gmp"
+  set +e
+  (
+    cd "$tmp/outside"
+    unset GOROOT GOMAXPROCS
+    GOFLAGS="$caller_goflags" PATH="$tmp/$name-bin:$tmp/bin:$PATH" TMPDIR="$tmp/tmpdir" \
+      CI_LOCAL_SMOKE_JOBS="$jobs" \
+      CI_LOCAL_CGROUP_CPU_MAX="$tmp/$name.cpu-max" \
+      CI_LOCAL_TEST_LOG="$tmp/$name.log" \
+      CI_LOCAL_SMOKE_GOMAXPROCS_LOG="$tmp/$name.gmp" \
+      "$module/scripts/ci-local" --mode compile-smoke
+  ) >"$tmp/$name.out" 2>&1
+  ci_status=$?
+  set -e
+  assert_status "$name" 0
+  if grep -Fqvx -e "windows/amd64|$want" -e "windows/arm64|$want" -e "darwin/amd64|$want" \
+    -e "darwin/arm64|$want" -e "freebsd/amd64|$want" -e "linux/amd64|$want" -e "linux/arm64|$want" \
+    "$tmp/$name.gmp" || [ "$(wc -l <"$tmp/$name.gmp" | tr -d ' ')" -ne 10 ]; then
+    printf '%s: want GOMAXPROCS=%s on all 10 commands (jobs=%s, nproc=%s, cpu.max=%s):\n' \
+      "$name" "$want" "$jobs" "$cpus" "$cpu_max" >&2
+    cat "$tmp/$name.gmp" >&2
+    exit 1
+  fi
+}
+run_smoke_budget host 2 4 - 2
+run_smoke_budget workers 3 12 - 4
+run_smoke_budget clamp 8 14 - 2
+run_smoke_budget quota 2 16 '400000 100000' 2
+run_smoke_budget quota-floor 2 16 '590000 100000' 2
+run_smoke_budget quota-max 2 4 'max 100000' 2
+run_smoke_budget quota-above-host 2 4 '800000 100000' 2
+run_smoke_budget quota-below-one 2 4 '50000 100000' 1
 
 : >"$tmp/smoke-gmp-caller.log"
 : >"$tmp/smoke-gmp-caller.gmp"
@@ -1346,7 +1401,7 @@ set +e
 ci_status=$?
 set -e
 assert_status smoke-gmp-caller 0
-if grep -qv '|3$' "$tmp/smoke-gmp-caller.gmp"; then
+if grep -qv '|3$' "$tmp/smoke-gmp-caller.gmp" || [ "$(wc -l <"$tmp/smoke-gmp-caller.gmp" | tr -d ' ')" -ne 10 ]; then
   printf 'smoke-gmp-caller clobbered caller GOMAXPROCS=3:\n' >&2
   cat "$tmp/smoke-gmp-caller.gmp" >&2
   exit 1
@@ -1421,6 +1476,7 @@ set -e
 assert_status smoke-build-fail 42
 grep -Fxq 'ci-local: compile smoke failed: windows/amd64 (exit 42)' "$tmp/smoke-build-fail.out"
 grep -Fxq 'stub: injected failure for windows/amd64 build' "$tmp/smoke-build-fail.out"
+grep -Eq '^ci-local: compile smoke lane windows/amd64: failed \(exit 42\) in [0-9]+s$' "$tmp/smoke-build-fail.out"
 if grep -Fq 'GOOS=windows GOARCH=amd64 CGO_ENABLED=0 vet' "$tmp/smoke-build-fail.log"; then
   printf 'smoke-build-fail: vet ran after build failed in windows/amd64\n' >&2
   cat "$tmp/smoke-build-fail.log" >&2
@@ -1549,6 +1605,17 @@ run_smoke_interrupt() {
   else
     kill -s "$sig" "$job"
   fi
+  # ci-local must exit promptly; a reaping regression would otherwise hang here.
+  local reap_waited=0
+  while kill -0 "$job" 2>/dev/null; do
+    reap_waited=$((reap_waited + 1))
+    if [ "$reap_waited" -gt 400 ]; then
+      printf '%s: ci-local still running 20s after %s\n' "$sname" "$sig" >&2
+      kill -s KILL -- "-$job" 2>/dev/null || true
+      exit 1
+    fi
+    sleep 0.05
+  done
   set +e
   wait "$job"
   ci_status=$?
