@@ -7,14 +7,17 @@ set -eu
 # typed it, a revision expression that may contain spaces ('HEAD^{/fix it}'),
 # so the line is split from the right. An all-zero local oid deletes a remote
 # ref and pushes no code; empty stdin (nothing to update) pushes nothing.
-# Refs at one tree, such as a branch and its tag, are gated once (#630).
-# Each gate run receives its tree and the pushed commit (an annotated tag
-# peeled to its commit; the first ref at a tree wins) as GO_LLM_CI_TREE and
-# GO_LLM_CI_COMMIT, binding the containment evidence to them (#452). A tag of
-# a bare tree has no commit; its evidence records commit unknown.
+# Every non-delete ref update is classified before tree deduplication, and each
+# distinct tree runs at the maximum gate mode required by any ref naming it
+# ('full' wins over 'docs'). Each gate run receives its tree and the pushed
+# commit (an annotated tag peeled to its commit; the first ref at a tree wins)
+# as GO_LLM_CI_TREE and GO_LLM_CI_COMMIT, binding the containment evidence to
+# them (#452). A tag of a bare tree has no commit; its evidence records commit
+# unknown.
 # git push transfers the real objects, never what refs/replace maps them to,
-# so peel and export with replacements off.
+# so peel, classify, and export with replacements and lazy fetches off.
 export GIT_NO_REPLACE_OBJECTS=1
+export GIT_NO_LAZY_FETCH=1
 malformed() {
   printf 'pre-push: malformed ref update from git: %s\n' "$1" >&2
   exit 1
@@ -25,8 +28,17 @@ is_oid() {
   esac
   [ "${#1}" -eq 40 ] || [ "${#1}" -eq 64 ]
 }
+is_zero_oid() {
+  case "$1" in
+    '' | *[!0]*) return 1 ;;
+  esac
+  return 0
+}
 
-trees=
+nl='
+'
+tab="$(printf '\t')"
+raw_updates=''
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
     *' '*' '*' '*) ;;
@@ -45,21 +57,12 @@ while IFS= read -r line || [ -n "$line" ]; do
     refs/?*) ;;
     *) malformed "$line" ;;
   esac
-  case "$local_oid" in
-    *[!0]*) ;;
-    *) continue ;;
-  esac
-  if ! tree="$(git rev-parse --verify --quiet "$local_oid^{tree}")"; then
-    printf 'pre-push: %s (%s) names no tree to gate\n' "$local_ref" "$local_oid" >&2
-    exit 1
+  if is_zero_oid "$local_oid"; then
+    continue
   fi
-  commit="$(git rev-parse --verify --quiet "$local_oid^{commit}")" || commit=
-  case " $trees" in
-    *" $tree:"*) ;;
-    *) trees="$trees $tree:$commit" ;;
-  esac
+  raw_updates="${raw_updates}${local_oid} ${remote_oid} ${remote_ref} ${local_ref}${nl}"
 done
-if [ -z "$trees" ]; then
+if [ -z "$raw_updates" ]; then
   exit 0
 fi
 
@@ -96,40 +99,316 @@ remove_container() {
 trap 'remove_container; exit 129' HUP
 trap 'remove_container; exit 130' INT
 trap 'remove_container; exit 143' TERM
-# Only the hook installation supplies host-side Docker settings. The pushed
-# tree supplies code to test, never Compose, dotenv, or build configuration.
+
+# Build one isolated, non-promisor bare metadata view over the caller's object
+# store so both object peeling and archive export never run smudge filters,
+# attribute conversions, replace refs, or partial-clone lazy fetches (even on
+# Git 2.32-2.44 before GIT_NO_LAZY_FETCH). Keep the caller's cwd so relative
+# alternate object paths keep resolving as they do for push.
+iso_objects="$(git rev-parse --path-format=absolute --git-path objects </dev/null)"
+iso_object_format="$(git rev-parse --show-object-format </dev/null)"
+iso_alternates=${GIT_ALTERNATE_OBJECT_DIRECTORIES-}
+(
+  unset $(git rev-parse --local-env-vars) GIT_ATTR_SOURCE
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
+  git init -q --bare --template= --object-format="$iso_object_format" "$work/archive.git"
+  # Highest-priority attributes disable exclusions and every checkout
+  # conversion, including host-side smudge filters.
+  mkdir -p "$work/archive.git/info"
+  printf '* -export-ignore -export-subst -text -eol -ident -filter -working-tree-encoding\n' >"$work/archive.git/info/attributes"
+)
+iso_git() {
+  (
+    unset $(git rev-parse --local-env-vars) GIT_ATTR_SOURCE
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
+    GIT_OBJECT_DIRECTORY="$iso_objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$iso_alternates" \
+      git --git-dir="$work/archive.git" "$@"
+  )
+}
+
+# Peel every pushed object locally through the non-promisor object view before
+# classification or Docker setup; an unavailable pushed tree must abort.
+printf '%s' "$raw_updates" >"$work/raw-updates"
+updates=''
+while IFS=' ' read -r local_oid remote_oid remote_ref local_ref; do
+  if ! tree="$(iso_git rev-parse --verify --quiet --end-of-options "${local_oid}^{tree}" </dev/null)"; then
+    printf 'pre-push: %s (%s) names no tree to gate\n' "$local_ref" "$local_oid" >&2
+    exit 1
+  fi
+  commit="$(iso_git rev-parse --verify --quiet --end-of-options "${local_oid}^{commit}" </dev/null)" || commit=''
+  if [ -n "$commit" ]; then
+    commit_token="$commit"
+  else
+    commit_token='-'
+  fi
+  updates="${updates}${tree} ${commit_token} ${remote_oid} ${remote_ref}${nl}"
+done <"$work/raw-updates"
+
+# Only the hook installation supplies host-side Docker settings and the
+# classifier. The pushed tree supplies code to test, never Compose, dotenv,
+# build configuration, or host-executed classification logic.
 hook_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 mkdir "$work/runner"
 cp "$hook_dir/../docker-compose.ci.yml" "$hook_dir/../Dockerfile.ci" "$work/runner/"
+
+# Snapshot the reviewed classifier and runner separately from the minimal
+# Docker build context. Any classification-setup failure falls back to --mode
+# full rather than aborting.
+trusted_tools_ready=0
+if [ -f "$hook_dir/../scripts/ci-scope" ] && [ -r "$hook_dir/../scripts/ci-scope" ] \
+  && [ -f "$hook_dir/../scripts/ci-local" ] && [ -r "$hook_dir/../scripts/ci-local" ] \
+  && mkdir "$work/scope" 2>/dev/null \
+  && cp "$hook_dir/../scripts/ci-scope" "$work/scope/ci-scope" 2>/dev/null \
+  && cp "$hook_dir/../scripts/ci-local" "$work/scope/ci-local" 2>/dev/null; then
+  trusted_tools_ready=1
+fi
+
+# Repository-wide local-only preconditions for incremental classification.
+# GIT_NO_LAZY_FETCH=1 prevents on-demand fetches on Git >= 2.45; checking all
+# three promisor config mechanisms (extensions.partialclone, remote.*.promisor,
+# remote.*.partialclonefilter) keeps partial clones fail-closed on Git >= 2.32.
+shallow="$(git rev-parse --is-shallow-repository </dev/null 2>/dev/null)" || shallow=unknown
+repo_partial=0
+pc_rc=0
+git config --get extensions.partialclone </dev/null >/dev/null 2>&1 || pc_rc=$?
+if [ "$pc_rc" -ne 1 ]; then
+  repo_partial=1
+fi
+if [ "$repo_partial" -eq 0 ]; then
+  pr_rc=0
+  promisor_out="$(git config --get-regexp --bool '^remote\..*\.promisor$' </dev/null 2>/dev/null)" || pr_rc=$?
+  case "$pr_rc" in
+    0)
+      case "$promisor_out" in
+        *' true'*) repo_partial=1 ;;
+      esac
+      ;;
+    1) ;;
+    *) repo_partial=1 ;;
+  esac
+fi
+if [ "$repo_partial" -eq 0 ]; then
+  pf_rc=0
+  git config --get-regexp '^remote\..*\.partialclonefilter$' </dev/null >/dev/null 2>&1 || pf_rc=$?
+  if [ "$pf_rc" -ne 1 ]; then
+    repo_partial=1
+  fi
+fi
+
+# classify_ref COMMIT REMOTE_OID REMOTE_REF: fail-closed incremental routing
+# for fast-forward updates of existing ordinary destination branches. Sets
+# ref_tier, ref_mode (docs|full), and bounded ref_reason.
+classify_ref() {
+  c_commit="$1"
+  c_remote_oid="$2"
+  c_remote_ref="$3"
+  ref_tier=full
+  ref_mode=full
+  ref_reason=unknown
+
+  # Exact branch namespace match: only refs/heads/<name> is an ordinary branch;
+  # case-folding applies solely to the protected branch name (main/develop).
+  case "$c_remote_ref" in
+    refs/heads/?*) ;;
+    *)
+      ref_reason=protected-ref
+      return 0
+      ;;
+  esac
+
+  if ! c_branch_lc="$(printf '%s' "${c_remote_ref#refs/heads/}" | LC_ALL=C tr 'A-Z' 'a-z' 2>/dev/null)" \
+    || [ -z "$c_branch_lc" ]; then
+    ref_reason=ref-check-error
+    return 0
+  fi
+  case "$c_branch_lc" in
+    main | develop)
+      ref_reason=protected-ref
+      return 0
+      ;;
+  esac
+
+  if is_zero_oid "$c_remote_oid"; then
+    ref_reason=new-ref
+    return 0
+  fi
+
+  if [ -z "$c_commit" ]; then
+    ref_reason=bare-tree
+    return 0
+  fi
+
+  if [ "$trusted_tools_ready" -ne 1 ]; then
+    ref_reason=trusted-tools-unavailable
+    return 0
+  fi
+
+  if [ "$shallow" != false ]; then
+    ref_reason=shallow-repo
+    return 0
+  fi
+
+  if [ "$repo_partial" -ne 0 ]; then
+    ref_reason=partial-clone
+    return 0
+  fi
+
+  if ! c_remote_commit="$(git rev-parse --verify --quiet --end-of-options "${c_remote_oid}^{commit}" </dev/null 2>/dev/null)"; then
+    ref_reason=missing-remote-commit
+    return 0
+  fi
+
+  c_rc=0
+  git merge-base --is-ancestor "$c_remote_commit" "$c_commit" </dev/null >/dev/null 2>&1 || c_rc=$?
+  case "$c_rc" in
+    0) ;;
+    1)
+      ref_reason=non-fast-forward
+      return 0
+      ;;
+    *)
+      ref_reason=ancestry-error
+      return 0
+      ;;
+  esac
+
+  # Positive compatibility check: before allowing --mode docs, require the
+  # pushed commit's scripts/ci-local to be a regular executable blob matching
+  # the reviewed hook installation byte-for-byte.
+  c_entry="$(git ls-tree --full-tree "$c_commit" -- scripts/ci-local </dev/null 2>/dev/null)" || c_entry=''
+  case "$c_entry" in
+    *"${nl}"*)
+      ref_reason=incompatible-ci-local
+      return 0
+      ;;
+    "100755 blob "*"${tab}scripts/ci-local")
+      c_rest="${c_entry#100755 blob }"
+      c_blob="${c_rest%%${tab}*}"
+      if ! is_oid "$c_blob"; then
+        ref_reason=incompatible-ci-local
+        return 0
+      fi
+      if ! git cat-file blob "$c_blob" </dev/null >"$work/pushed-ci-local" 2>/dev/null \
+        || ! cmp -s "$work/pushed-ci-local" "$work/scope/ci-local" 2>/dev/null; then
+        ref_reason=incompatible-ci-local
+        return 0
+      fi
+      ;;
+    *)
+      ref_reason=incompatible-ci-local
+      return 0
+      ;;
+  esac
+
+  c_rc=0
+  git diff --quiet --no-relative --no-ext-diff --no-textconv --no-renames --ignore-submodules=none \
+    "$c_remote_commit" "$c_commit" -- \
+    ':(icase)scripts/ci-scope' \
+    ':(icase)scripts/ci-local' \
+    ':(icase).githooks' \
+    ':(icase).github' \
+    ':(icase).gitattributes' \
+    ':(icase,glob)**/.gitattributes' \
+    ':(icase)Dockerfile.ci' \
+    ':(icase)docker-compose.ci.yml' </dev/null >/dev/null 2>&1 || c_rc=$?
+  case "$c_rc" in
+    0) ;;
+    1)
+      ref_reason=protected-control-file
+      return 0
+      ;;
+    *)
+      ref_reason=control-check-error
+      return 0
+      ;;
+  esac
+
+  if ! command -v bash >/dev/null 2>&1; then
+    ref_reason=classifier-unavailable
+    return 0
+  fi
+
+  c_rc=0
+  bash "$work/scope/ci-scope" --range "$c_remote_commit" "$c_commit" </dev/null >"$work/scope.out" 2>"$work/scope.err" || c_rc=$?
+  if [ "$c_rc" -ne 0 ]; then
+    ref_reason=classifier-failed
+    return 0
+  fi
+
+  c_classified=''
+  for c_t in skip docs portable full; do
+    if ! printf '%s\n' "$c_t" >"$work/scope.want" 2>/dev/null; then
+      ref_reason=classifier-malformed
+      return 0
+    fi
+    if cmp -s "$work/scope.want" "$work/scope.out" 2>/dev/null; then
+      c_classified="$c_t"
+    fi
+  done
+  if [ -z "$c_classified" ]; then
+    ref_reason=classifier-malformed
+    return 0
+  fi
+
+  ref_tier="$c_classified"
+  case "$c_classified" in
+    skip | docs)
+      ref_mode=docs
+      ref_reason=fast-forward
+      ;;
+    portable | full)
+      ref_mode=full
+      ref_reason=fast-forward
+      ;;
+    *)
+      ref_tier=full
+      ref_mode=full
+      ref_reason=classifier-malformed
+      ;;
+  esac
+}
+
+printf '%s' "$updates" >"$work/updates"
+trees=''
+full_trees=' '
+while IFS=' ' read -r tree commit_token remote_oid remote_ref; do
+  if [ "$commit_token" = - ]; then
+    commit=''
+  else
+    commit="$commit_token"
+  fi
+  classify_ref "$commit" "$remote_oid" "$remote_ref"
+  printf 'pre-push: ref %s: tier=%s mode=%s (%s)\n' "$remote_ref" "$ref_tier" "$ref_mode" "$ref_reason" >&2
+  case " $trees" in
+    *" $tree:"*) ;;
+    *) trees="$trees $tree:$commit" ;;
+  esac
+  if [ "$ref_mode" = full ]; then
+    case "$full_trees" in
+      *" $tree "*) ;;
+      *) full_trees="${full_trees}${tree} " ;;
+    esac
+  fi
+done <"$work/updates"
+
 for pair in $trees; do
   tree=${pair%%:*}
   commit=${pair#*:}
+  gate_mode=docs
+  case "$full_trees" in
+    *" $tree "*) gate_mode=full ;;
+  esac
   mkdir "$work/$tree"
   # Through a file, not a pipe: sh has no pipefail, and some tar
   # implementations (bsdtar, measured) accept the empty output of a failed
   # archive.
-  (
-    objects="$(git rev-parse --path-format=absolute --git-path objects)"
-    object_format="$(git rev-parse --show-object-format)"
-    alternates=${GIT_ALTERNATE_OBJECT_DIRECTORIES-}
-    unset $(git rev-parse --local-env-vars) GIT_ATTR_SOURCE
-    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1
-    git init -q --bare --template= --object-format="$object_format" "$work/archive.git"
-    # Highest-priority attributes disable exclusions and every checkout
-    # conversion, including host-side smudge filters. Keep the caller's cwd
-    # so relative alternate object paths keep resolving as they do for push.
-    mkdir -p "$work/archive.git/info"
-    printf '* -export-ignore -export-subst -text -eol -ident -filter -working-tree-encoding\n' >"$work/archive.git/info/attributes"
-    GIT_OBJECT_DIRECTORY="$objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$alternates" \
-      git --git-dir="$work/archive.git" \
-      -c core.attributesFile=/dev/null -c tar.umask=0022 \
-      archive --format=tar -o "$work/$tree.tar" "$tree"
-  )
+  iso_git -c core.attributesFile=/dev/null -c tar.umask=0022 \
+    archive --format=tar -o "$work/$tree.tar" "$tree"
   tar -xf "$work/$tree.tar" -C "$work/$tree"
   rm -f "$work/$tree.tar"
-  printf 'pre-push: gating tree %s in %s\n' "$tree" "$work/$tree" >&2
+  printf 'pre-push: gating tree %s (mode %s) in %s\n' "$tree" "$gate_mode" "$work/$tree" >&2
   # The containment evidence file stays in the discarded container; the
   # checker's success line in this output names the tree, commit and source
   # digest it bound.
-  (cd "$work/runner" && GO_LLM_CI_SOURCE="$work/$tree" GO_LLM_CI_TREE="$tree" GO_LLM_CI_COMMIT="$commit" docker compose --env-file /dev/null -f docker-compose.ci.yml run --build --rm -T --name "$name" ci ./scripts/ci-local --mode full)
+  (cd "$work/runner" && GO_LLM_CI_SOURCE="$work/$tree" GO_LLM_CI_TREE="$tree" GO_LLM_CI_COMMIT="$commit" docker compose --env-file /dev/null -f docker-compose.ci.yml run --build --rm -T --name "$name" ci ./scripts/ci-local --mode "$gate_mode")
 done

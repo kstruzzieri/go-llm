@@ -1,6 +1,6 @@
 # Local CI
 
-This repository uses a Docker-backed local CI runner so lint, race tests, and compile-smoke checks run before pushes without relying on GitHub Actions minutes.
+This repository uses a Docker-backed local CI runner so hardening contracts, tests, and (outside eligible fast-forward docs-only updates) lint, race tests, and compile-smoke checks run before pushes without relying on GitHub Actions minutes.
 
 ## Quickstart
 
@@ -10,17 +10,18 @@ Enable the pre-push hook once per clone:
 scripts/setup-local-ci
 ```
 
-Run the same suite the hook runs. `--build` builds the image from this checkout
+Run the full Docker suite manually. `--build` builds the image from this checkout
 before the gate, reusing cached layers when the Dockerfile has not changed:
 
 ```bash
 docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode full
 ```
 
-Run the faster pre-push subset manually when you do not need the compile-smoke pass:
+Run the faster pre-push or docs subsets manually when you do not need the full pass:
 
 ```bash
 docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode pre-push
+docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode docs
 ```
 
 The Docker runner builds from `Dockerfile.ci`, mounts the repository at `/workspace`, and keeps named cache volumes for Go modules, Go build output, and golangci-lint data. The compose file pins the project name to `go-llm`, so linked worktrees share the same image and cache volumes as the main checkout.
@@ -59,7 +60,7 @@ cross-platform builds and vets shared by `--mode full` and the `CI` workflow. Th
 
 1. Make code changes normally.
 2. Run `scripts/ci-local --mode pre-push` for a faster host-side check while iterating, or use the Docker command above when you want the pinned CI toolchain.
-3. Push the branch. The `.githooks/pre-push` hook exports each pushed tree, builds the trusted CI image and runs the Docker-backed `full` suite on that export, and blocks the push on failure.
+3. Push the branch. The `.githooks/pre-push` hook exports each pushed tree, builds the trusted CI image, runs Docker-backed `--mode full` (or `--mode docs` for verified fast-forward docs-only updates to existing non-protected feature branches), and blocks the push on failure.
 4. GitHub runs the required `Lint & Test`, `Linux Sandbox (bwrap)`, and `macOS Compile Smoke` checks on PRs to satisfy branch protection. Ordinary push-triggered Actions remain disabled.
 
 ## Command Contract
@@ -74,6 +75,12 @@ Run the full suite directly on the host. This includes all `pre-push` checks plu
 
 ```bash
 scripts/ci-local --mode full
+```
+
+Run the security phase plus non-race repository-wide tests directly on the host (no `golangci-lint` required; still refuses to run as root and requires `python3`):
+
+```bash
+scripts/ci-local --mode docs
 ```
 
 Run only the security phase (the hardening-contract aggregate plus the
@@ -94,19 +101,27 @@ scripts/ci-local --mode compile-smoke
 
 Set `CI_LOCAL_SMOKE_JOBS` (positive decimal integer `1..64`, default `2`, clamped to the 7 lanes) to tune cross-platform lane concurrency. `docker-compose.ci.yml` forwards `CI_LOCAL_SMOKE_JOBS` into the container when set on the host.
 
-Run the faster pre-push subset inside Docker:
+Run the docs or pre-push subsets inside Docker:
 
 ```bash
+docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode docs
 docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode pre-push
 ```
 
-Run the full suite inside Docker. This is what the pre-push hook runs automatically:
+Run the full suite inside Docker. The pre-push hook runs `--mode full` by default and routes eligible fast-forward docs-only updates to `--mode docs`:
 
 ```bash
 docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local --mode full
 ```
 
 ## Check Sets
+
+`docs` runs:
+
+- compiled discovery of `TestHardeningContracts`, followed by a fresh,
+  verbose, non-race run of that aggregate with its 500 ms budget enforced
+- the containment inventory check, profile `darwin-host` on macOS and `linux-host` on Linux or in Docker (below)
+- `go test -count=1 -timeout 30m ./...` (non-race; retains the non-root guard and `python3` requirement, and skips `golangci-lint`, `-race`, and compile smoke)
 
 `pre-push` runs:
 
@@ -117,7 +132,7 @@ docker compose -f docker-compose.ci.yml run --build --rm ci ./scripts/ci-local -
 - `golangci-lint run`
 - `go test -race -timeout 30m ./...`
 
-Local CI and both Linux race jobs use a 30-minute timeout per test binary.
+Local CI and all three Linux race shards use a 30-minute timeout per test binary.
 `cmd/golem` can take about 14 minutes under the race detector on macOS, and
 `cmd/llm-bench` can exceed ten minutes on GitHub's Linux runners.
 
@@ -126,11 +141,13 @@ Local CI and both Linux race jobs use a 30-minute timeout per test binary.
 - `go test -run '^$' ./...` (serial host prerequisite; stops before any cross-platform lane on failure)
 - the 7 cross-platform `(GOOS, GOARCH, CGO_ENABLED=0)` lanes (`windows/amd64`, `darwin/amd64`, and `darwin/arm64` running `go build` strictly before `go vet`, plus `freebsd/amd64` `go vet` and `windows/arm64`, `linux/amd64`, and `linux/arm64` `go build`) scheduled heaviest-first under `CI_LOCAL_SMOKE_JOBS` bounded workers (default `2`). When running more than one lane at once and `GOMAXPROCS` is unset, each worker budgets `GOMAXPROCS` to `floor(effective_cpus / workers)` (respecting Linux cgroup v2 CPU quotas) so concurrent Go builds do not oversubscribe small runners. `--mode compile-smoke` runs only these 7 cross-platform lanes. Lane output is replayed in lane order after earlier lanes finish, so each lane also prints one `ci-local: compile smoke lane <os>/<arch>: ok in <n>s` (or `failed (exit <code>) in <n>s`) line to stderr as soon as it ends.
 
-The repository-wide race pass owns discovery of platform-eligible unit tests.
-The additional security-contract phase discovers and runs only
+The repository-wide test pass (`go test -race ./...` in `pre-push`/`full`, or
+`go test -count=1 ./...` in `docs`) owns discovery of platform-eligible unit
+tests. The additional security-contract phase discovers and runs only
 `TestHardeningContracts`; it does not replace or duplicate that broad pass.
-Both host and Docker runs require `python3` so the existing audit regression
-cannot silently skip for a missing interpreter.
+Host and Docker test modes (`security`, `docs`, `pre-push`, `full`) require
+`python3` so the existing audit regression cannot silently skip for a missing
+interpreter.
 
 The gate clears inherited `GOROOT` for both Go and lint and overrides `GOFLAGS`,
 including values saved with `go env -w`, so local defaults cannot silently filter
@@ -174,8 +191,9 @@ inverting only the assertion remains a review responsibility.
 
 ### Containment inventory check (#452)
 
-After the aggregate passes, every mode (`security` included) runs the
-execution checker for `docs/security/containment-inventory.json`.
+After the aggregate passes, every non-`compile-smoke` mode (`security`, `docs`,
+`pre-push`, and `full`) runs the execution checker for
+`docs/security/containment-inventory.json`.
 `ci-local` selects `darwin-host` on macOS; Linux and Docker retain
 `linux-host`, whose no-skip rule is unchanged:
 
@@ -292,12 +310,69 @@ symlinks are preserved. The source objects must be available locally; a partial
 clone with missing objects fails the gate until those objects are fetched.
 
 The hook snapshots `docker-compose.ci.yml` and `Dockerfile.ci` from its own
-installation's repository into a separate, minimal build directory. From there
-it runs the equivalent of:
+installation's repository into a separate, minimal build directory, and
+snapshots the installation's `scripts/ci-scope` and `scripts/ci-local` outside
+that build context. From the minimal build directory it runs the equivalent of:
 
 ```bash
-GO_LLM_CI_SOURCE=/path/to/export GO_LLM_CI_TREE=<tree> GO_LLM_CI_COMMIT=<commit> docker compose --env-file /dev/null -f docker-compose.ci.yml run --build --rm -T ci ./scripts/ci-local --mode full
+GO_LLM_CI_SOURCE=/path/to/export GO_LLM_CI_TREE=<tree> GO_LLM_CI_COMMIT=<commit> docker compose --env-file /dev/null -f docker-compose.ci.yml run --build --rm -T ci ./scripts/ci-local --mode <docs|full>
 ```
+
+#### Fail-closed incremental tier routing
+
+Before deduplicating trees, the hook classifies every non-delete ref update and
+aggregates the maximum gate mode per tree (`full` wins over `docs` regardless
+of stdin order; a feature branch and a tag naming one tree always run `--mode
+full`). It prints one `pre-push: ref <remote_ref>: tier=<tier> mode=<docs|full>
+(<reason>)` line per ref and one `pre-push: gating tree <tree> (mode <mode>) in
+<dir>` line per gated tree.
+
+Only an incremental fast-forward update to an existing ordinary destination
+branch can route to Docker `--mode docs`:
+
+- **Destination ref:** must start with the exact `refs/heads/` namespace and
+  its branch name must not be `main` or `develop` (case-insensitively).
+  Protected branches, mixed-case namespace spellings, `refs/tags/*`, and other
+  ref namespaces always run `--mode full`.
+- **Existing baseline only:** brand-new refs (all-zero `remote_oid` on first
+  push) always run `--mode full`; local `refs/remotes/*/develop` caches are
+  never trusted as a baseline.
+- **Local-only graph verification:** object peeling and archive export run
+  through an isolated, non-promisor object view with `GIT_NO_LAZY_FETCH=1`
+  exported up front; shallow repositories, partial clones
+  (`extensions.partialclone`, any `remote.*.promisor=true`, or any
+  `remote.*.partialclonefilter`), bare trees without a commit, missing local
+  `remote_oid` objects, non-fast-forward updates, and ancestry errors all fall
+  back to `--mode full` without lazy fetches. Missing pushed tree objects still
+  abort the push.
+- **Reviewed installation compatibility:** the pushed commit's
+  `scripts/ci-local` must be a regular executable blob (`100755`) matching the
+  hook installation's `scripts/ci-local` byte-for-byte, so older branches
+  lacking `--mode docs` and modified foreign runners fall back to `--mode
+  full`.
+- **Protected control files & trusted classifier:** any diff touching
+  `scripts/ci-scope`, `scripts/ci-local`, `.githooks/`, `.github/`, any
+  `.gitattributes`, `Dockerfile.ci`, or `docker-compose.ci.yml`
+  (case-insensitively), or any missing, failing, or malformed output from the
+  installation's snapshotted `scripts/ci-scope --range <remote_oid> <commit>`
+  falls back to `--mode full`. The classifier always comes from the reviewed
+  hook installation (worktree-relative by default under `core.hooksPath=.githooks`,
+  or a pinned checkout via an absolute `core.hooksPath`), never from the pushed
+  Git object tree.
+- **Tier mapping:** `docs` and `skip` route to Docker `--mode docs`; `portable`
+  and `full` route to Docker `--mode full`. A failed `--mode docs` gate blocks
+  the push immediately with its exit status and is never retried.
+
+This is an **incremental** local optimization over Git's advertised
+`remote_oid..commit` update only: it makes no claim about whether `remote_oid`
+previously passed a local gate, does not establish that the whole feature
+branch contains only documents, and does not determine the eventual GitHub PR
+tier (GitHub always classifies the PR's full `HEAD^1..HEAD` merge diff and
+retains the `skip`-tier CI/changelog guards). Git's hook protocol supplies
+destination refs and OIDs rather than push flags (`--all`, `--mirror`,
+`--tags`, `--force-with-lease`): a `--force-with-lease` push that is actually a
+fast-forward follows the same fast-forward rules, and a same-tree commit with
+an empty diff runs `--mode full`.
 
 `-T` disables pseudo-terminal allocation because Git supplies ref updates on
 standard input even when the hook writes its output to a terminal.
@@ -344,14 +419,22 @@ bind-mount. Docker Desktop shares it by default; on another runtime, point
 `TMPDIR` at a shared directory for the push.
 
 The manual commands above gate the working tree, uncommitted edits included.
-To gate a commit exactly as a push does:
+To simulate a new-branch push (`--mode full`) on a clean export of `HEAD`:
 
 ```bash
 printf 'manual %s refs/heads/manual 0000000000000000000000000000000000000000\n' "$(git rev-parse HEAD)" | .githooks/pre-push
 ```
 
-Pushes fail locally if the image build, security contracts, lint, race tests,
-or compile-smoke checks fail for a pushed tree.
+To simulate an incremental fast-forward push against a known prior commit (for
+example `HEAD~1`, routing to `--mode docs` when only eligible documents changed):
+
+```bash
+printf 'manual %s refs/heads/manual %s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD~1)" | .githooks/pre-push
+```
+
+Pushes fail locally if the image build or the selected Docker gate (`--mode
+full`, or `--mode docs` for verified fast-forward docs-only updates) fails for
+a pushed tree.
 
 The setup script only updates this clone's local Git config:
 

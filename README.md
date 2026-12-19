@@ -174,7 +174,7 @@ Minimal by design:
 go test ./...
 ```
 
-The Docker-backed local CI — lint, hardening contracts, `go test -race`, compile smoke — runs as a pre-push hook once enabled with `scripts/setup-local-ci`; see [docs/local-ci.md](docs/local-ci.md).
+The Docker-backed local CI — `--mode full` (lint, hardening contracts, `go test -race`, compile smoke) or `--mode docs` for verified fast-forward docs-only updates — runs as a pre-push hook once enabled with `scripts/setup-local-ci`; see [docs/local-ci.md](docs/local-ci.md).
 
 ## License
 
