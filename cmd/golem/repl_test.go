@@ -326,7 +326,7 @@ func TestRunOnce_FinishesFeedbackRunOnErrorAndCancel(t *testing.T) {
 			fixed := time.Unix(1719600000, 0)
 			obs := &observ{clock: func() time.Time { return fixed }}
 			system := buildSystemPrompt(false, false)
-			retrieve := &countingTool{content: "chunk"}
+			retrieve, _ := newCountingRetrieveTool("chunk")
 			sess := &replSession{
 				runtime: newTestRuntime(t, root, system, agent.New(tc.caller, agent.ContextManager{}), []agent.Tool{retrieve}),
 				tools:   []agent.Tool{retrieve}, baseSystem: system, maxSteps: 16,

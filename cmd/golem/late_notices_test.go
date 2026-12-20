@@ -378,41 +378,34 @@ func TestLateNoticesWithholdServerText(t *testing.T) {
 	})
 }
 
-// The message the retrieve tool serves the model after a failed first run
-// keeps its bytes (ruling T5-R1): only the human line changed.
+// The message LiveRetrieve serves the model after a failed first run is the
+// fixed library-owned unavailable observation (#972); detailed diagnostics
+// remain in CLI notices.
 func TestAutoIndexFailMessageForModelUnchanged(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		emb   rag.Embedder
-		model string
+		name string
+		emb  rag.Embedder
 	}{
 		{
 			name: "probe",
 			emb: rag.EmbedderFunc(func(context.Context, string, []string) (rag.EmbedResult, error) {
 				return rag.EmbedResult{}, errors.New("model-visible reason")
 			}),
-			model: "retrieve: the workspace auto-index failed (golem: embed probe (ollama/nomic): model-visible reason); use read_file, search, glob, and list instead.",
 		},
 		{
-			// The first line executeIndex printed, as autoIndexFailReason
-			// picks it; the model string has always carried it.
-			name:  "index output",
-			emb:   probeSpaceEmbedder("other/vs"),
-			model: "retrieve: the workspace auto-index failed (indexed 1 sources, 2 chunks (0 errors) -> %s); use read_file, search, glob, and list instead.",
+			name: "index output",
+			emb:  probeSpaceEmbedder("other/vs"),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, dbPath := t.TempDir(), markedDBPath(t)
 			writeWorkspaceFile(t, root, "a.go", "package a\n\nfunc A() {}\n")
-			if strings.Contains(tc.model, "%s") {
-				tc.model = fmt.Sprintf(tc.model, dbPath)
-			}
 			var notices []string
 			job := newAutoIndexTestJob(root, dbPath, tc.emb, &notices)
 			runAutoIndex(context.Background(), job)
-			result, err := job.ready.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
-			if err != nil || result.Content != tc.model {
-				t.Fatalf("served = %q, %v\nwant     %q", result.Content, err, tc.model)
+			result, err := job.ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+			if err != nil || result.Content != testUnavailableRetrieveMessage {
+				t.Fatalf("served = %q, %v\nwant     %q", result.Content, err, testUnavailableRetrieveMessage)
 			}
 			if len(notices) != 1 {
 				t.Fatalf("notices = %q, want one", notices)
@@ -457,12 +450,12 @@ func TestRetrievalCloseErrorCleaned(t *testing.T) {
 			errStop := errors.New("stop after startup")
 			err := run(args, stdin, stdout, stderr, runHooks{
 				startAutoIndex: func() func() { return func() {} },
-				afterAutoIndexStart: func(_ lineSourceMode, retrieve agent.Tool, _ *feedbackService) error {
-					ready, ok := retrieve.(*readyRetrieve)
-					if !ok {
-						t.Fatalf("retrieve tool = %T, want *readyRetrieve", retrieve)
+				afterAutoIndexStart: func(_ lineSourceMode, ready *readyRetrieve, _ *feedbackService) error {
+					if ready == nil {
+						t.Fatal("retrieve controller is nil")
 					}
-					ready.install(newRetrievalReader(&countingTool{content: "x"}, func() error { return errors.New(lateMarker) }), "ready")
+					tool, _ := newCountingRetrieveTool("x")
+					ready.install(newRetrievalReader(tool, func() error { return errors.New(lateMarker) }))
 					return errStop
 				},
 			})

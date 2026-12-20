@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -822,12 +823,12 @@ func writeSideTaskRunConfig(t *testing.T) (string, string) {
 	return configPath, root
 }
 
-// readyRetrieveOf returns the session's retrieve wrapper.
-func readyRetrieveOf(t *testing.T, tools []agent.Tool) *readyRetrieve {
+// liveRetrieveOf returns the session's mounted *agenttools.LiveRetrieve tool.
+func liveRetrieveOf(t *testing.T, tools []agent.Tool) *agenttools.LiveRetrieve {
 	t.Helper()
 	for _, tool := range tools {
-		if ready, ok := tool.(*readyRetrieve); ok {
-			return ready
+		if live, ok := tool.(*agenttools.LiveRetrieve); ok {
+			return live
 		}
 	}
 	t.Fatal("no retrieve tool mounted")
@@ -870,7 +871,7 @@ func TestLedgerRecordsRetrievalSideTasks(t *testing.T) {
 			err := run(args, stdin, stdout, stderr, runHooks{
 				startAutoIndex: func() func() { return func() {} },
 				afterSessionReady: func(sess *replSession) error {
-					out, err := readyRetrieveOf(t, sess.tools).Invoke(t.Context(), json.RawMessage(`{"query":"find A"}`))
+					out, err := liveRetrieveOf(t, sess.tools).Invoke(t.Context(), json.RawMessage(`{"query":"find A"}`))
 					if err != nil || out.IsError {
 						t.Fatalf("retrieve = %+v, %v", out, err)
 					}
@@ -914,10 +915,9 @@ func TestLedgerRecordsAutoIndexSideTasks(t *testing.T) {
 	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory",
 		"-no-project-context", "-no-git-context", "-no-editor", "-progressive"}, stdin, stdout, stderr, runHooks{
 		afterSessionReady: func(s *replSession) error { sess = s; return nil },
-		afterAutoIndexStart: func(_ lineSourceMode, retrieve agent.Tool, _ *feedbackService) error {
-			ready, ok := retrieve.(*readyRetrieve)
-			if !ok {
-				t.Fatalf("retrieve = %T", retrieve)
+		afterAutoIndexStart: func(_ lineSourceMode, ready *readyRetrieve, _ *feedbackService) error {
+			if ready == nil {
+				t.Fatal("retrieve controller is nil")
 			}
 			for deadline := time.Now().Add(30 * time.Second); retrieveStateOf(ready) != retrieveReady; {
 				if retrieveStateOf(ready) == retrieveFailed || time.Now().After(deadline) {
@@ -925,7 +925,7 @@ func TestLedgerRecordsAutoIndexSideTasks(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			out, err := ready.Invoke(t.Context(), json.RawMessage(`{"query":"find A"}`))
+			out, err := ready.liveTool().Invoke(t.Context(), json.RawMessage(`{"query":"find A"}`))
 			if err != nil || out.IsError {
 				t.Fatalf("retrieve = %+v, %v", out, err)
 			}

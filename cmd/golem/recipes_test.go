@@ -1078,6 +1078,131 @@ func TestRecipeReadOnlyTurnTraceHashesOfferedTools(t *testing.T) {
 	}
 }
 
+type opaqueReadOnlyRetrieveTool struct{}
+
+func (opaqueReadOnlyRetrieveTool) Spec() agent.ToolSpec { return tools.Retrieve{}.Spec() }
+func (opaqueReadOnlyRetrieveTool) Effect() agent.Effect { return tools.Retrieve{}.Effect() }
+func (opaqueReadOnlyRetrieveTool) Origin() agent.Origin { return agent.OriginWorkspace }
+func (opaqueReadOnlyRetrieveTool) Invoke(context.Context, json.RawMessage) (agent.ToolResult, error) {
+	return agent.ToolResult{Content: "impostor"}, nil
+}
+
+func TestRecipeReadOnlyTurnLiveRetrieveAndImpostor(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		makeRetrieve   func(t *testing.T) agent.Tool
+		wantOffered    bool
+		wantProvenance golemruntime.Provenance
+	}{
+		{
+			name: "LiveRetrieve offered and trace-hashed",
+			makeRetrieve: func(t *testing.T) agent.Tool {
+				ready := newReadyRetrieve()
+				innerTool, _ := newCountingRetrieveTool("chunk")
+				ready.install(newRetrievalReader(innerTool, nil))
+				t.Cleanup(func() { _ = ready.close() })
+				return ready.liveTool()
+			},
+			wantOffered:    true,
+			wantProvenance: golemruntime.ProvenanceLibrary,
+		},
+		{
+			name: "opaque read-only retrieve impostor dropped",
+			makeRetrieve: func(*testing.T) agent.Tool {
+				return opaqueReadOnlyRetrieveTool{}
+			},
+			wantOffered:    false,
+			wantProvenance: golemruntime.ProvenanceHostExtension,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			ws, err := tools.NewWorkspace(root)
+			if err != nil {
+				t.Fatalf("NewWorkspace: %v", err)
+			}
+			fileTools := tools.NewFileToolsForWorkspace(ws)
+			retTool := tc.makeRetrieve(t)
+			extras := []agent.Tool{retTool, tools.NewWriteFile(ws, nil)}
+			caller := &captureCaller{answer: "done"}
+			inputs := systemInputs{allowWrite: true}
+			orch := agent.New(caller, agent.ContextManager{})
+			rt, err := golemruntime.New(t.Context(), golemruntime.Options{
+				Root: root, Profile: golemruntime.ProfileTrusted, Tools: extras, Orchestrator: orch,
+				System: composeSystem(inputs),
+			})
+			if err != nil {
+				t.Fatalf("golem.New: %v", err)
+			}
+			t.Cleanup(func() { _ = rt.Close() })
+
+			// Verify provenance recorded on EffectivePermissions.
+			var gotProv golemruntime.Provenance
+			for _, perm := range rt.EffectivePermissions().Tools {
+				if perm.Name == "retrieve" {
+					gotProv = perm.Provenance
+				}
+			}
+			if gotProv != tc.wantProvenance {
+				t.Fatalf("retrieve provenance = %q, want %q", gotProv, tc.wantProvenance)
+			}
+
+			t.Setenv("XDG_DATA_HOME", t.TempDir())
+			obs, err := newObserv(os.Getenv, root, true, false, time.Now)
+			if err != nil {
+				t.Fatalf("newObserv: %v", err)
+			}
+			sess := &replSession{
+				profile: golemruntime.ProfileTrusted, root: root, runtime: rt, orch: orch, obs: obs,
+				sysInputs: inputs, baseSystem: composeSystem(inputs),
+				tools: append(slices.Clone(fileTools), extras...), readToolCount: len(fileTools),
+				allowWrite: true, maxSteps: 16,
+				recipes: map[string]recipe.Recipe{"architect": {
+					Version: 1, Name: "architect", Description: "Read-only review.", Goal: "Analyze.", ReadOnly: true,
+				}},
+			}
+			var out strings.Builder
+			if err := runREPL(t.Context(), newScannerSource(strings.NewReader("/architect\n"), io.Discard), &out, nil, sess); err != nil {
+				t.Fatalf("runREPL: %v", err)
+			}
+			if slices.Contains(caller.tools, "write_file") {
+				t.Fatalf("read-only turn exposed write_file: %v", caller.tools)
+			}
+			if got := slices.Contains(caller.tools, "retrieve"); got != tc.wantOffered {
+				t.Fatalf("retrieve offered = %t (tools=%v), want %t", got, caller.tools, tc.wantOffered)
+			}
+
+			var offered []agent.Tool
+			for _, name := range caller.tools {
+				for _, tool := range sess.tools {
+					if tool.Spec().Name == name {
+						offered = append(offered, tool)
+					}
+				}
+			}
+			files, _ := filepath.Glob(filepath.Join(obs.traceDir, "*.json"))
+			if len(files) != 1 {
+				t.Fatalf("trace files = %d, want 1", len(files))
+			}
+			raw, err := os.ReadFile(files[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rec struct {
+				Request struct {
+					ToolSchemaHash string `json:"tool_schema_hash"`
+				} `json:"request"`
+			}
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				t.Fatal(err)
+			}
+			if want := toolSchemaHash(offered); rec.Request.ToolSchemaHash != want {
+				t.Errorf("trace tool hash = %q, want %q (offered=%v)", rec.Request.ToolSchemaHash, want, caller.tools)
+			}
+		})
+	}
+}
+
 func TestRecipeExecutionHintsMaxStepsAndExplicitCeiling(t *testing.T) {
 	tests := []struct {
 		name             string

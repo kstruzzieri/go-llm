@@ -16,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
 	"github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
@@ -381,6 +382,11 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 			}
 			totalRedacted += extra
 		}
+		if external && sess.interceptorsOn {
+			if ierr := inspectPRMention(ctx, ref, bounded, prMentionDetectors()); ierr != nil {
+				return mentionExpansion{}, ierr
+			}
+		}
 		remaining -= len(bounded)
 		items = append(items, resolvedMention{
 			ref:      ref,
@@ -439,6 +445,67 @@ func screenMentionContent(sess *replSession, ref mentionRef, content string) (st
 		return content, 0, nil
 	}
 	return secretscan.Redact(content, findings), len(findings), nil
+}
+
+// prMentionDetectors selects the three injection detectors from
+// interceptor.Defaults by concrete type so construction and relative order
+// stay the library's, mirroring defaultGuards.
+func prMentionDetectors() []agent.Interceptor {
+	var out []agent.Interceptor
+	for _, ic := range interceptor.Defaults() {
+		switch ic.(type) {
+		case interceptor.ZeroWidth, interceptor.Encoding, interceptor.Typoglycemia:
+			out = append(out, ic)
+		}
+	}
+	if len(out) != 3 {
+		panic(fmt.Sprintf("golem: PR mention detectors: matched %d of 3 in interceptor.Defaults", len(out)))
+	}
+	return out
+}
+
+// inspectPRMention screens one finalized, bounded @pr payload under
+// OriginForeign before fencing (#972). Blocking, aborting, or unknown verdicts
+// and detector errors fail closed with a bounded reason that never echoes PR
+// content. Allow and tag verdicts admit the PR without recording findings.
+// At step 0 each detector reports at most one finding for the expanded
+// message, so a strong phrase can take precedence over a weak PR phrase.
+func inspectPRMention(ctx context.Context, ref mentionRef, content string, detectors []agent.Interceptor) error {
+	in := agent.InputInspection{
+		Messages: []agent.InspectedMessage{{
+			StateIndex: 0,
+			Role:       "user",
+			Origin:     agent.OriginForeign,
+			Content:    content,
+		}},
+	}
+	for _, det := range detectors {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := det.Name()
+		if name == "" {
+			name = "interceptor"
+		}
+		findings, err := det.InspectInput(ctx, in)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			return fmt.Errorf("%s refused: %s detector failed", gitContextText(ref.label()), gitContextText(name))
+		}
+		for _, f := range findings {
+			if f.Verdict == agent.VerdictAllow || f.Verdict == agent.VerdictTag {
+				continue
+			}
+			rule := f.Rule
+			if rule == "" {
+				rule = "unspecified"
+			}
+			return fmt.Errorf("%s refused: blocked by %s (%s)", gitContextText(ref.label()), gitContextText(name), gitContextText(rule))
+		}
+	}
+	return nil
 }
 
 // dropDanglingTail removes what a producer's cut left half-read at the end of

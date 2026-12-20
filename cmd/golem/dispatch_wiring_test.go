@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -972,5 +973,113 @@ func TestGolemChildScopeDenialReporting(t *testing.T) {
 				t.Fatal(f)
 			}
 		})
+	}
+}
+
+type dispatchFuncCaller func(context.Context, provider.ChatRequest, func(provider.ChatResponse) error) (agent.ModelResult, error)
+
+func (f dispatchFuncCaller) Chat(ctx context.Context, req provider.ChatRequest, onToken func(provider.ChatResponse) error) (agent.ModelResult, error) {
+	return f(ctx, req, onToken)
+}
+
+// TestDispatchLiveRetrieveSharedInstanceAndScopedParity pins that parent and
+// unscoped dispatch share the exact same *agenttools.LiveRetrieve instance
+// (observing live generation swaps) while scoped dispatch omits retrieve.
+func TestDispatchLiveRetrieveSharedInstanceAndScopedParity(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ready := newReadyRetrieve()
+	t.Cleanup(func() { _ = ready.close() })
+	v1Tool, v1Counter := newCountingRetrieveTool("LIVE-CHUNK-V1")
+	ready.install(newRetrievalReader(v1Tool, nil))
+
+	readers, err := buildTools(root, ready.liveTool())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var offeredByCall [][]string
+	var lastObserved string
+	route := &provider.RouteOutcome{ActualModel: provider.ModelKey{Provider: "local", Model: "fast"}}
+	childCaller := dispatchFuncCaller(func(_ context.Context, req provider.ChatRequest, _ func(provider.ChatResponse) error) (agent.ModelResult, error) {
+		names := make([]string, len(req.Tools))
+		for i, tool := range req.Tools {
+			names[i] = tool.Function.Name
+		}
+		mu.Lock()
+		offeredByCall = append(offeredByCall, names)
+		mu.Unlock()
+		// On step 1 of an unscoped task (retrieve offered), call retrieve; on step 2 return its content.
+		for _, m := range req.Messages {
+			if m.Role == "tool" && m.ToolName == "retrieve" {
+				mu.Lock()
+				lastObserved = m.Content
+				mu.Unlock()
+				return agent.ModelResult{Response: provider.ChatResponse{Content: "got:" + m.Content, Done: true}, RouteOutcome: route}, nil
+			}
+		}
+		if slices.Contains(names, "retrieve") {
+			return agent.ModelResult{Response: provider.ChatResponse{ToolCalls: []provider.ToolCall{{
+				ID: "c1", Type: "function", Function: provider.ToolCallFunction{Name: "retrieve", Arguments: json.RawMessage(`{"query":"q"}`)},
+			}}}, RouteOutcome: route}, nil
+		}
+		return agent.ModelResult{Response: provider.ChatResponse{Content: "scoped-ok", Done: true}, RouteOutcome: route}, nil
+	})
+
+	d, err := newDispatchTool(childCaller, flags{dispatch: true}, agent.Budget{}, dispatchFanout{maxConcurrent: 1}, nil, readers, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unscoped dispatch gets retrieve and invokes the shared LiveRetrieve v1.
+	env := invokeDispatch(t, d, []string{"search workspace"})
+	if len(env.Results) != 1 || !strings.Contains(env.Results[0].Summary, "LIVE-CHUNK-V1") {
+		t.Fatalf("unscoped v1 envelope = %+v, want LIVE-CHUNK-V1", env)
+	}
+	if v1Counter.calls.Load() != 1 {
+		t.Fatalf("v1 retrieve calls = %d, want 1", v1Counter.calls.Load())
+	}
+
+	// Swap generation on the shared controller; both parent and unscoped dispatch see v2.
+	v2Tool, v2Counter := newCountingRetrieveTool("LIVE-CHUNK-V2")
+	ready.install(newRetrievalReader(v2Tool, nil))
+
+	parentRes, err := ready.liveTool().Invoke(t.Context(), json.RawMessage(`{"query":"q"}`))
+	if err != nil || parentRes.Content != "LIVE-CHUNK-V2" {
+		t.Fatalf("parent post-swap invoke = %+v, %v; want LIVE-CHUNK-V2", parentRes, err)
+	}
+	env2 := invokeDispatch(t, d, []string{"search workspace again"})
+	if len(env2.Results) != 1 || !strings.Contains(env2.Results[0].Summary, "LIVE-CHUNK-V2") {
+		t.Fatalf("unscoped v2 envelope = %+v, want LIVE-CHUNK-V2", env2)
+	}
+	if v2Counter.calls.Load() != 2 {
+		t.Fatalf("v2 retrieve calls = %d, want 2 (1 parent + 1 unscoped dispatch)", v2Counter.calls.Load())
+	}
+
+	// Scoped dispatch omits retrieve and receives only the four file readers.
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		mu.Lock()
+		before := len(offeredByCall)
+		mu.Unlock()
+		scopedRaw, err := json.Marshal(map[string]any{"tasks": []map[string]string{{"task": "inspect sub", "scope": "sub"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := d.Invoke(t.Context(), scopedRaw)
+		if err != nil || out.IsError {
+			t.Fatalf("scoped dispatch Invoke = %+v, %v", out, err)
+		}
+		mu.Lock()
+		scopedTools := offeredByCall[before]
+		mu.Unlock()
+		if want := []string{"read_file", "search", "glob", "list"}; !slices.Equal(scopedTools, want) {
+			t.Fatalf("scoped dispatch tools = %v, want %v (no retrieve)", scopedTools, want)
+		}
+		if lastObserved == "" {
+			t.Fatal("expected unscoped dispatch to observe retrieve content")
+		}
 	}
 }

@@ -178,6 +178,7 @@ func TestLibraryToolRecognizesConcreteTypes(t *testing.T) {
 		&agenttools.CommandTail{}, &agenttools.StopCommand{},
 		agenttools.ScratchChanges{}, &agenttools.PromoteArtifact{},
 		&agenttools.DelegateCode{}, &agenttools.Dispatch{},
+		agenttools.NewLiveRetrieve(nil),
 		agenttools.Retrieve{}, agenttools.MemorySearch{}, agenttools.AgentMemorySearch{},
 		agenttools.AgentMemoryCreate{}, agenttools.AgentMemoryPromote{},
 		&agenttools.ScratchChanges{}, &agenttools.Retrieve{}, &agenttools.MemorySearch{},
@@ -194,6 +195,8 @@ func TestLibraryToolRecognizesConcreteTypes(t *testing.T) {
 		"typed nil memory create":  (*agenttools.AgentMemoryCreate)(nil),
 		"typed nil memory promote": (*agenttools.AgentMemoryPromote)(nil),
 		"typed nil dispatch":       (*agenttools.Dispatch)(nil),
+		"typed nil live_retrieve":  (*agenttools.LiveRetrieve)(nil),
+		"embeds live_retrieve":     struct{ *agenttools.LiveRetrieve }{agenttools.NewLiveRetrieve(nil)},
 		"stub":                     &floorStub{name: "x"},
 		"embeds a library tool":    floorEmbedsReadFile{&agenttools.ReadFile{}},
 		"floored wrapper itself":   floorTool{inner: &floorStub{name: "x"}},
@@ -202,6 +205,51 @@ func TestLibraryToolRecognizesConcreteTypes(t *testing.T) {
 		if libraryTool(tool) {
 			t.Errorf("libraryTool(%s) = true, want false", name)
 		}
+	}
+}
+
+func TestLiveRetrieveLibraryAdmissionBoundaries(t *testing.T) {
+	live := agenttools.NewLiveRetrieve(nil)
+
+	if floorExempt(live) {
+		t.Fatal("LiveRetrieve must not be floorExempt")
+	}
+	if names := strictExemptNames([]agent.Tool{live}); len(names) != 0 {
+		t.Fatalf("strictExemptNames(LiveRetrieve) = %v, want empty", names)
+	}
+
+	// Trusted host: ProvenanceLibrary, floored as Read/ApprovalNever, kept in read-only turns.
+	rt := newFloorRuntime(t, "New", &oneToolCaller{}, []agent.Tool{live})
+	perms := rt.EffectivePermissions().Tools
+	last := perms[len(perms)-1]
+	if last.Name != "retrieve" || last.Class != agent.Read || last.Approval != agent.ApprovalNever || last.Provenance != ProvenanceLibrary {
+		t.Fatalf("Trusted LiveRetrieve permission = %+v, want retrieve/Read/ApprovalNever/library", last)
+	}
+	if !isReadOnlyTurnExtra(rt.snap.tools[len(rt.fileTools)]) {
+		t.Fatal("isReadOnlyTurnExtra(published LiveRetrieve) = false, want true")
+	}
+	impostor := &floorStub{name: "retrieve", effect: agent.Effect{Class: agent.Read, Approval: agent.ApprovalNever}}
+	if isReadOnlyTurnExtra(impostor) {
+		t.Fatal("isReadOnlyTurnExtra(opaque retrieve impostor) = true, want false")
+	}
+	embedImpostor := struct{ *agenttools.LiveRetrieve }{live}
+	if isReadOnlyTurnExtra(embedImpostor) {
+		t.Fatal("isReadOnlyTurnExtra(embedded LiveRetrieve impostor) = true, want false")
+	}
+
+	// ProfileInspect still rejects LiveRetrieve.
+	if _, err := New(t.Context(), Options{
+		Root:         t.TempDir(),
+		Profile:      ProfileInspect,
+		Tools:        []agent.Tool{live},
+		Orchestrator: agent.New(&oneToolCaller{}, agent.ContextManager{}),
+	}); err == nil {
+		t.Fatal("ProfileInspect accepted LiveRetrieve, want rejection")
+	}
+
+	// Native Trusted (CheckSandboxBindings) still rejects LiveRetrieve.
+	if _, err := agenttools.CheckSandboxBindings([]agent.Tool{live}, agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeSeatbelt}, t.TempDir(), ""); err == nil {
+		t.Fatal("CheckSandboxBindings accepted LiveRetrieve, want rejection")
 	}
 }
 

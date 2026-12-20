@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/fingerprint"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
@@ -657,7 +658,7 @@ func TestRunFeedbackConstructionGate(t *testing.T) {
 					return nil, errors.New("open failed")
 				},
 				startAutoIndex: func() func() { return func() {} },
-				afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+				afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 					return errStop
 				},
 			})
@@ -707,7 +708,7 @@ func TestRunReportsDerivedInputCeilingFromConfig(t *testing.T) {
 	// auto-index hook this run stops at.
 	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
-		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+		afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 			return errStop
 		},
 	})
@@ -756,7 +757,7 @@ func TestRunReportsDerivedInputCeilingFromFingerprint(t *testing.T) {
 	errStop := errors.New("stop after startup")
 	err = run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index", "-v"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
-		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+		afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 			return errStop
 		},
 	})
@@ -782,7 +783,7 @@ func TestRunWarnsWhenFingerprintCacheDegradesWithCapProbeDisabled(t *testing.T) 
 	errStop := errors.New("stop after startup")
 	err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-project-context", "-no-auto-index"}, stdin, stdout, stderr, runHooks{
 		startAutoIndex: func() func() { return func() {} },
-		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+		afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 			return errStop
 		},
 	})
@@ -815,7 +816,7 @@ func TestRunStopsAutoIndexInEveryDispatchBranch(t *testing.T) {
 				startAutoIndex: func() func() {
 					return func() { events = append(events, "auto-index") }
 				},
-				afterAutoIndexStart: func(got lineSourceMode, _ agent.Tool, _ *feedbackService) error {
+				afterAutoIndexStart: func(got lineSourceMode, _ *readyRetrieve, _ *feedbackService) error {
 					if got != tc.mode {
 						t.Fatalf("dispatch mode = %v, want %v", got, tc.mode)
 					}
@@ -857,7 +858,7 @@ func TestRunRendersCumulativeFeedbackShutdownReport(t *testing.T) {
 			return svc, nil
 		},
 		startAutoIndex: func() func() { return func() {} },
-		afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error {
+		afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error {
 			return errStop
 		},
 	})
@@ -938,19 +939,17 @@ func TestRunShutdownDrainsBorrowedWeighterBeforeFeedbackClose(t *testing.T) {
 						mu.Unlock()
 					}
 				},
-				afterAutoIndexStart: func(mode lineSourceMode, retrieve agent.Tool, gotSvc *feedbackService) error {
+				afterAutoIndexStart: func(mode lineSourceMode, ready *readyRetrieve, gotSvc *feedbackService) error {
 					if mode != sourceREPL || gotSvc != svc {
 						t.Fatalf("startup hook mode/service = %v/%p, want REPL/%p", mode, gotSvc, svc)
 					}
-					active := retrieve
-					if !current {
-						ready, ok := retrieve.(*readyRetrieve)
-						if !ok {
-							t.Fatalf("retrieve tool = %T, want *readyRetrieve", retrieve)
-						}
-						ready.install(newRetrievalReader(runBorrowingTool{weighter: gotSvc.behavioralWeighter()}, func() error { return nil }), "ready")
-						active = ready
+					if ready == nil {
+						t.Fatal("retrieve controller is nil")
 					}
+					if !current {
+						ready.install(newRetrievalReader(&agenttools.Retrieve{R: runBorrowingRetriever{weighter: gotSvc.behavioralWeighter()}}, func() error { return nil }))
+					}
+					active := ready.liveTool()
 					type invokeOutcome struct {
 						result agent.ToolResult
 						err    error
@@ -1031,16 +1030,13 @@ func (w *runBlockingWeighter) WeightsBatch(context.Context, []string) (map[strin
 	return map[string]float64{}, nil
 }
 
-type runBorrowingTool struct{ weighter rag.BehavioralWeighter }
+type runBorrowingRetriever struct{ weighter rag.BehavioralWeighter }
 
-func (runBorrowingTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{Name: "retrieve", Parameters: json.RawMessage(`{"type":"object"}`)}
-}
-func (runBorrowingTool) Effect() agent.Effect { return agent.Effect{Class: agent.Read} }
-func (t runBorrowingTool) Invoke(ctx context.Context, _ json.RawMessage) (agent.ToolResult, error) {
+func (t runBorrowingRetriever) Retrieve(ctx context.Context, _ string, _ int) ([]rag.SearchResult, error) {
 	_, err := t.weighter.WeightsBatch(ctx, []string{"chunk"})
-	return agent.ToolResult{Content: "done"}, err
+	return nil, err
 }
+func (runBorrowingRetriever) BuildContext([]rag.SearchResult, int) string { return "done" }
 
 // isolateUserDirs gives one test its own home and config dirs, as
 // isolateTestHome does for the whole package: HOME and XDG_CONFIG_HOME on

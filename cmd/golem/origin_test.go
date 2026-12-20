@@ -108,9 +108,9 @@ func runOneToolWithArgs(t *testing.T, tool agent.Tool, args string) agent.Result
 // The agent-memory write tools are the library types themselves (they carry an
 // AfterWrite hook instead of a wrapper), so they declare their own origin.
 func TestGolemLocalToolsDeclareOrigin(t *testing.T) {
-	warming := newReadyRetrieve(warmingRetrieveMessage)
-	installed := newReadyRetrieve(warmingRetrieveMessage)
-	if !installed.install(newRetrievalReader(agenttools.Retrieve{}, nil), "ready") {
+	warming := newReadyRetrieve()
+	installed := newReadyRetrieve()
+	if !installed.install(newRetrievalReader(&agenttools.Retrieve{}, nil)) {
 		t.Fatal("install rejected a fresh reader")
 	}
 	t.Cleanup(func() { _ = installed.close() })
@@ -119,8 +119,8 @@ func TestGolemLocalToolsDeclareOrigin(t *testing.T) {
 		tool agent.Tool
 		want agent.Origin
 	}{
-		{"retrieve warming", warming, agent.OriginWorkspace},
-		{"retrieve installed", installed, agent.OriginWorkspace},
+		{"retrieve warming", warming.liveTool(), agent.OriginWorkspace},
+		{"retrieve installed", installed.liveTool(), agent.OriginWorkspace},
 		{"agent_memory_create", agenttools.AgentMemoryCreate{AfterWrite: func() error { return nil }}, agent.OriginWorkspace},
 		{"agent_memory_promote", agenttools.AgentMemoryPromote{AfterWrite: func() error { return nil }}, agent.OriginWorkspace},
 		{"submit_plan", newSubmitPlanTool(&authorSession{}), agent.OriginWorkspace},
@@ -147,7 +147,7 @@ func TestGolemLocalToolsDeclareOrigin(t *testing.T) {
 func TestGolemStandardLocalAssemblyDeclaresTaggedClass(t *testing.T) {
 	root := t.TempDir()
 	store := openTestStore(t, root)
-	tools, err := buildTools(root, newReadyRetrieve(warmingRetrieveMessage))
+	tools, err := buildTools(root, newReadyRetrieve().liveTool())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,16 +197,22 @@ func TestGolemStandardLocalAssemblyDeclaresTaggedClass(t *testing.T) {
 	}
 }
 
-// TestReadyRetrieveResultIsTaggedNotBlocked is the defect the issue names:
-// without a declaration the wrapper is unknown provenance and a retrieved
-// chunk carrying an injection is replaced; with it the chunk is tagged.
+// TestReadyRetrieveResultIsTaggedNotBlocked pins that LiveRetrieve declares
+// workspace provenance so a retrieved chunk carrying an injection is tagged
+// rather than blocked as unknown provenance (contrasted with undeclaredTool).
 func TestReadyRetrieveResultIsTaggedNotBlocked(t *testing.T) {
-	ready := newReadyRetrieve(warmingRetrieveMessage)
-	if !ready.install(newRetrievalReader(undeclaredTool{content: injection}, nil), "ready") {
+	control := runOneTool(t, undeclaredTool{content: injection})
+	if got := control.Messages[2].Content; got != blockedInjection || !control.ToolCalls[0].Blocked {
+		t.Fatalf("control undeclared tool = %q blocked=%t, want %q blocked=true", got, control.ToolCalls[0].Blocked, blockedInjection)
+	}
+
+	ready := newReadyRetrieve()
+	innerTool, _ := newCountingRetrieveTool(injection)
+	if !ready.install(newRetrievalReader(innerTool, nil)) {
 		t.Fatal("install rejected a fresh reader")
 	}
 	t.Cleanup(func() { _ = ready.close() })
-	res := runOneTool(t, ready)
+	res := runOneToolWithArgs(t, ready.liveTool(), `{"query":"q"}`)
 	if got := res.Messages[2].Content; got != taggedInjection {
 		t.Fatalf("observation = %q, want %q", got, taggedInjection)
 	}
@@ -245,34 +251,20 @@ func TestAgentMemoryCreateResultIsTaggedNotBlocked(t *testing.T) {
 	}
 }
 
-// TestWrappersPropagatePerInvocationOrigin: a result that reclassifies itself
-// foreign (#439's path, ToolResult.Origin) must reach the pipeline through the
-// retrieve wrapper unchanged. A wrapper that rebuilt the result would silently
-// restore the static workspace claim and upgrade trust. The Trusted approval
-// floor wrapper has the same pin in golem/approvalfloor_test.go.
-func TestWrappersPropagatePerInvocationOrigin(t *testing.T) {
-	ready := newReadyRetrieve(warmingRetrieveMessage)
-	if !ready.install(newRetrievalReader(undeclaredTool{content: injection, origin: agent.OriginForeign}, nil), "ready") {
-		t.Fatal("install rejected a fresh reader")
+// TestPerInvocationOriginReclassification: an observation that reclassifies
+// itself foreign (#439, ToolResult.Origin) is blocked by the pipeline.
+// LiveRetrieve itself can only ever delegate to *agenttools.Retrieve (workspace
+// provenance), and the Trusted approval floor wrapper pins downgrade
+// propagation in golem/approvalfloor_test.go.
+func TestPerInvocationOriginReclassification(t *testing.T) {
+	res := runOneTool(t, undeclaredTool{content: injection, origin: agent.OriginForeign})
+	if got := res.Messages[2].Content; got != blockedInjection {
+		t.Fatalf("observation = %q, want %q", got, blockedInjection)
 	}
-	t.Cleanup(func() { _ = ready.close() })
-	for _, tc := range []struct {
-		name string
-		tool agent.Tool
-	}{
-		{"retrieve", ready},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			res := runOneTool(t, tc.tool)
-			if got := res.Messages[2].Content; got != blockedInjection {
-				t.Fatalf("observation = %q, want %q", got, blockedInjection)
-			}
-			if res.Risk == nil || res.Risk.Score != 30 || len(res.Risk.Findings) != 1 || !res.ToolCalls[0].Blocked {
-				t.Fatalf("risk = %+v record = %+v", res.Risk, res.ToolCalls[0])
-			}
-			if got := res.Risk.Findings[0].Origin; got != agent.OriginForeign {
-				t.Fatalf("finding origin = %s, want foreign", got)
-			}
-		})
+	if res.Risk == nil || res.Risk.Score != 30 || len(res.Risk.Findings) != 1 || !res.ToolCalls[0].Blocked {
+		t.Fatalf("risk = %+v record = %+v", res.Risk, res.ToolCalls[0])
+	}
+	if got := res.Risk.Findings[0].Origin; got != agent.OriginForeign {
+		t.Fatalf("finding origin = %s, want foreign", got)
 	}
 }
