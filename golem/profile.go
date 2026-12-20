@@ -295,7 +295,7 @@ func isReadOnlyTurnExtra(tool agent.Tool) bool {
 	}
 	switch raw.(type) {
 	case *agenttools.Dispatch,
-		agenttools.Retrieve, *agenttools.Retrieve,
+		agenttools.Retrieve, *agenttools.Retrieve, *agenttools.LiveRetrieve,
 		agenttools.MemorySearch, *agenttools.MemorySearch,
 		agenttools.AgentMemorySearch, *agenttools.AgentMemorySearch:
 		return true

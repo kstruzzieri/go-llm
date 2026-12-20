@@ -1128,11 +1128,11 @@ func TestStatusReaders(t *testing.T) {
 	t.Run("failed embed message", func(t *testing.T) {
 		fx := newModelSwitchFixture(t, "")
 		fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
-			sess.retrieval = newReadyRetrieve(warmingRetrieveMessage)
+			sess.retrieval = newReadyRetrieve()
 			if got := retrieveRow.FindString(statusOut(t, sess)); got != "retrieve: warming" {
 				t.Errorf("warming row = %q", got)
 			}
-			sess.retrieval.markFailed("retrieve: embed: 500 BODY-MARKER-857")
+			sess.retrieval.markFailed()
 			out := statusOut(t, sess)
 			if got := retrieveRow.FindString(out); got != "retrieve: unavailable" || strings.Contains(out, "BODY-MARKER") {
 				t.Errorf("failed row = %q:\n%s", got, out)

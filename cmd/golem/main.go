@@ -1088,7 +1088,7 @@ type runHooks struct {
 	canaryEntropy       io.Reader
 	openFeedback        func(context.Context, string, sqlitedsn.Target, string, func(string)) (*feedbackService, error)
 	startAutoIndex      func() func()
-	afterAutoIndexStart func(lineSourceMode, agent.Tool, *feedbackService) error
+	afterAutoIndexStart func(lineSourceMode, *readyRetrieve, *feedbackService) error
 	afterCheckpointOpen func(*checkpointStore) error
 	// afterBackgroundReady runs once in the interactive branch, after the exec
 	// tools are registered and the background manager's replCtx shutdown
@@ -1787,8 +1787,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var mountedRetrieval *readyRetrieve // whichever branch below mounts, for /status
 	if autoIndexEnabled(f, autoErr, embChainErr) {
 		// Install a valid prior immutable generation before the background
-		// refresh starts. The wrapper remains warming only on a true first run.
-		ready = newReadyRetrieve(warmingRetrieveMessage)
+		// refresh starts. The controller remains warming only on a true first run.
+		ready = newReadyRetrieve()
 		defer func() {
 			if closeErr := ready.close(); closeErr != nil {
 				_, _ = fmt.Fprintln(stderr, retrievalCloseLine(closeErr))
@@ -1797,7 +1797,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				hooks.closed("retrieval")
 			}
 		}()
-		retrieve, mountedRetrieval = ready, ready
+		retrieve, mountedRetrieval = ready.liveTool(), ready
 		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrieveOpts{
 			autoDBPath:  autoDBPath,
 			workspaceID: autoWorkspaceID, weighter: feedbackWeighter, progressive: f.progressive, recorder: groundingRec,
@@ -1808,7 +1808,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			retrievalProblem = true
 		}
 		if rr.reader != nil {
-			ready.install(rr.reader, rr.line)
+			ready.install(rr.reader)
 			retrieveLine = rr.line + "; refresh in background"
 			if rr.partial != nil {
 				view.problems = append(view.problems, rr.partial.problem())
@@ -1833,16 +1833,16 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		})
 		if rr.reader != nil {
 			// Route the explicit generation through the same readyRetrieve
-			// wrapper the auto path uses: its Invoke admits calls through
-			// reader.inflight under lock, so close() drains in-flight
-			// retrievals before the store and feedback service shut down.
-			// A raw rr.tool would bypass admission and let shutdown close
-			// both under an active retrieval. Local on purpose: the outer
+			// controller + LiveRetrieve adapter the auto path uses: acquire
+			// admits calls through reader.inflight under lock, so close()
+			// drains in-flight retrievals before the store and feedback service
+			// shut down. A raw rr.tool would bypass admission and let shutdown
+			// close both under an active retrieval. Local on purpose: the outer
 			// `ready` gates background-refresh wiring, which an explicit
 			// -rag-db run must never start.
-			wrapped := newReadyRetrieve(warmingRetrieveMessage)
-			wrapped.install(rr.reader, rr.line)
-			retrieve, mountedRetrieval = wrapped, wrapped
+			wrapped := newReadyRetrieve()
+			wrapped.install(rr.reader)
+			retrieve, mountedRetrieval = wrapped.liveTool(), wrapped
 			defer func() {
 				if closeErr := wrapped.close(); closeErr != nil {
 					_, _ = fmt.Fprintln(stderr, retrievalCloseLine(closeErr))
@@ -2629,7 +2629,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		stop = startAutoIndex()
 		if hooks.afterAutoIndexStart != nil {
-			if err := hooks.afterAutoIndexStart(mode, retrieve, feedbackSvc); err != nil {
+			if err := hooks.afterAutoIndexStart(mode, mountedRetrieval, feedbackSvc); err != nil {
 				return stop, err
 			}
 		}

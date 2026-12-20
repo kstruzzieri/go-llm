@@ -3252,6 +3252,80 @@ func TestTurnReadOnlyNarrowsToolsAndPreservesSession(t *testing.T) {
 	}
 }
 
+type opaqueRetrieveImpostor struct{}
+
+func (opaqueRetrieveImpostor) Spec() agent.ToolSpec { return agenttools.Retrieve{}.Spec() }
+func (opaqueRetrieveImpostor) Effect() agent.Effect { return agenttools.Retrieve{}.Effect() }
+func (opaqueRetrieveImpostor) Origin() agent.Origin { return agent.OriginWorkspace }
+func (opaqueRetrieveImpostor) Invoke(context.Context, json.RawMessage) (agent.ToolResult, error) {
+	return agent.ToolResult{Content: "impostor"}, nil
+}
+
+func TestTurnReadOnlyRetainsLiveRetrieveAndDropsImpostor(t *testing.T) {
+	t.Run("LiveRetrieve retained", func(t *testing.T) {
+		root := t.TempDir()
+		live := agenttools.NewLiveRetrieve(nil)
+		caller := &captureToolsCaller{}
+		rt, err := golem.New(t.Context(), golem.Options{
+			Root:         root,
+			Profile:      golem.ProfileTrusted,
+			Tools:        []agent.Tool{live},
+			Orchestrator: agent.New(caller, agent.ContextManager{}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+
+		if _, err := rt.Run(t.Context(), golem.Turn{
+			RunID:    "ro-live-1",
+			Message:  "inspect only",
+			ReadOnly: true,
+		}, func(golem.Event) error { return nil }); err != nil {
+			t.Fatalf("read-only Run: %v", err)
+		}
+		var reported []string
+		for _, tool := range rt.ReadOnlyTurnTools() {
+			reported = append(reported, tool.Spec().Name)
+		}
+		want := []string{"read_file", "search", "glob", "list", "retrieve"}
+		if !slices.Equal(caller.toolNames[0], want) || !slices.Equal(reported, want) {
+			t.Fatalf("read-only offered %v, ReadOnlyTurnTools %v, want %v", caller.toolNames[0], reported, want)
+		}
+	})
+
+	t.Run("opaque read-only retrieve impostor dropped", func(t *testing.T) {
+		root := t.TempDir()
+		caller := &captureToolsCaller{}
+		rt, err := golem.New(t.Context(), golem.Options{
+			Root:         root,
+			Profile:      golem.ProfileTrusted,
+			Tools:        []agent.Tool{opaqueRetrieveImpostor{}},
+			Orchestrator: agent.New(caller, agent.ContextManager{}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+
+		if _, err := rt.Run(t.Context(), golem.Turn{
+			RunID:    "ro-impostor-1",
+			Message:  "inspect only",
+			ReadOnly: true,
+		}, func(golem.Event) error { return nil }); err != nil {
+			t.Fatalf("read-only Run: %v", err)
+		}
+		var reported []string
+		for _, tool := range rt.ReadOnlyTurnTools() {
+			reported = append(reported, tool.Spec().Name)
+		}
+		want := []string{"read_file", "search", "glob", "list"}
+		if !slices.Equal(caller.toolNames[0], want) || !slices.Equal(reported, want) {
+			t.Fatalf("read-only offered %v, ReadOnlyTurnTools %v, want %v (impostor must be dropped)", caller.toolNames[0], reported, want)
+		}
+	})
+}
+
 func TestTurnMaxStepsAppliesAndRespectsRuntimeCeiling(t *testing.T) {
 	t.Run("negative rejected", func(t *testing.T) {
 		rt, err := golem.New(context.Background(), golem.Options{

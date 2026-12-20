@@ -210,7 +210,7 @@ func TestMachineBytes917AutoIndexModelText(t *testing.T) {
 		if retrieveStateOf(job.ready) != retrieveFailed {
 			t.Fatalf("state = %d, want failed; notices %q", retrieveStateOf(job.ready), notices)
 		}
-		res, err := job.ready.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+		res, err := job.ready.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 		if err != nil || res.IsError {
 			t.Fatalf("Invoke = %+v, %v; want a non-error result", res, err)
 		}
@@ -218,7 +218,7 @@ func TestMachineBytes917AutoIndexModelText(t *testing.T) {
 	}
 	t.Run("build failure after a summary line", func(t *testing.T) {
 		got := run(t, func(_, _ string, job *autoIndexJob) { job.embedder = mismatched })
-		pin917(t, "retrieve text", got, "retrieve: the workspace auto-index failed (indexed 1 sources, 2 chunks (0 errors) -> <TMP>/SECRET-MARKER-917/k.db); use read_file, search, glob, and list instead.")
+		pin917(t, "retrieve text", got, testUnavailableRetrieveMessage)
 	})
 	t.Run("build failure with empty output", func(t *testing.T) {
 		got := run(t, func(_, dbPath string, _ *autoIndexJob) {
@@ -230,7 +230,7 @@ func TestMachineBytes917AutoIndexModelText(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-		pin917(t, "retrieve text", got, "retrieve: the workspace auto-index failed (golem: read generations directory \"<TMP>/SECRET-MARKER-917/k.generations\": open <TMP>/SECRET-MARKER-917/k.generations: not a directory); use read_file, search, glob, and list instead.")
+		pin917(t, "retrieve text", got, testUnavailableRetrieveMessage)
 	})
 	t.Run("reader open failure", func(t *testing.T) {
 		got := run(t, func(_, _ string, job *autoIndexJob) {
@@ -238,7 +238,7 @@ func TestMachineBytes917AutoIndexModelText(t *testing.T) {
 				return nil, vsDecision{}, rag.StoreStats{}, errors.New("open: " + hostileMarker + hostileEscape)
 			}
 		})
-		pin917(t, "retrieve text", got, "retrieve: the workspace auto-index failed (open: SECRET-MARKER-917\x1b[31m); use read_file, search, glob, and list instead.")
+		pin917(t, "retrieve text", got, testUnavailableRetrieveMessage)
 	})
 	t.Run("publish failure after a summary line", func(t *testing.T) {
 		got := run(t, func(_, dbPath string, job *autoIndexJob) {
@@ -249,7 +249,7 @@ func TestMachineBytes917AutoIndexModelText(t *testing.T) {
 				return realReadOnlyOpen(dbPath)(c, path)
 			}
 		})
-		pin917(t, "retrieve text", got, "retrieve: the workspace auto-index failed (golem: create \"<TMP>/SECRET-MARKER-917/k.active.json.tmp\": open <TMP>/SECRET-MARKER-917/k.active.json.tmp: is a directory); use read_file, search, glob, and list instead.")
+		pin917(t, "retrieve text", got, testUnavailableRetrieveMessage)
 	})
 }
 

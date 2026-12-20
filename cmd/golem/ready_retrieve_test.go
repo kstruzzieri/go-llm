@@ -15,33 +15,56 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/provider"
+	"github.com/kstruzzieri/go-llm/rag"
 )
 
-// countingTool is a stub delegate that counts invocations.
-type countingTool struct {
+const (
+	testWarmingRetrieveMessage = "retrieve: the workspace index is warming in the background; " +
+		"use read_file, search, glob, and list for now and retry retrieve later in this session."
+	testUnavailableRetrieveMessage = "retrieve: the workspace index is unavailable; " +
+		"use read_file, search, glob, and list instead; reopen retrieval after indexing completes."
+)
+
+// countingRetriever backs an *agenttools.Retrieve for controller tests.
+type countingRetriever struct {
 	calls   atomic.Int64
 	content string
 }
 
-type blockingTool struct {
+func (c *countingRetriever) Retrieve(context.Context, string, int) ([]rag.SearchResult, error) {
+	c.calls.Add(1)
+	return []rag.SearchResult{{Chunk: rag.Chunk{Source: "a.go", Content: c.content}}}, nil
+}
+
+func (c *countingRetriever) BuildContext([]rag.SearchResult, int) string {
+	return c.content
+}
+
+func newCountingRetrieveTool(content string) (*agenttools.Retrieve, *countingRetriever) {
+	c := &countingRetriever{content: content}
+	return &agenttools.Retrieve{R: c}, c
+}
+
+// blockingRetriever blocks inside Retrieve until release is closed.
+type blockingRetriever struct {
 	content string
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (b *blockingTool) Spec() agent.ToolSpec { return agenttools.Retrieve{}.Spec() }
-func (b *blockingTool) Effect() agent.Effect { return agenttools.Retrieve{}.Effect() }
-func (b *blockingTool) Invoke(context.Context, json.RawMessage) (agent.ToolResult, error) {
+func (b *blockingRetriever) Retrieve(context.Context, string, int) ([]rag.SearchResult, error) {
 	close(b.entered)
 	<-b.release
-	return agent.ToolResult{Content: b.content}, nil
+	return []rag.SearchResult{{Chunk: rag.Chunk{Source: "a.go", Content: b.content}}}, nil
 }
 
-func (c *countingTool) Spec() agent.ToolSpec { return agenttools.Retrieve{}.Spec() }
-func (c *countingTool) Effect() agent.Effect { return agenttools.Retrieve{}.Effect() }
-func (c *countingTool) Invoke(context.Context, json.RawMessage) (agent.ToolResult, error) {
-	c.calls.Add(1)
-	return agent.ToolResult{Content: c.content}, nil
+func (b *blockingRetriever) BuildContext([]rag.SearchResult, int) string {
+	return b.content
+}
+
+func newBlockingRetrieveTool(content string) (*agenttools.Retrieve, *blockingRetriever) {
+	b := &blockingRetriever{content: content, entered: make(chan struct{}), release: make(chan struct{})}
+	return &agenttools.Retrieve{R: b}, b
 }
 
 func assertNamesFileTools(t *testing.T, content string) {
@@ -54,52 +77,53 @@ func assertNamesFileTools(t *testing.T, content string) {
 }
 
 func TestReadyRetrieve_SpecEffectMirrorRetrieve(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	if !reflect.DeepEqual(r.Spec(), agenttools.Retrieve{}.Spec()) {
+	r := newReadyRetrieve()
+	tool := r.liveTool()
+	if !reflect.DeepEqual(tool.Spec(), agenttools.Retrieve{}.Spec()) {
 		t.Fatal("Spec() must mirror agenttools.Retrieve so the model-facing schema is stable across the swap")
 	}
 	// agent.Effect holds a slice field (Scope.Paths); compare with DeepEqual.
-	if !reflect.DeepEqual(r.Effect(), agenttools.Retrieve{}.Effect()) {
+	if !reflect.DeepEqual(tool.Effect(), agenttools.Retrieve{}.Effect()) {
 		t.Fatal("Effect() must mirror agenttools.Retrieve")
 	}
 }
 
 func TestReadyRetrieve_WarmingResponse(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	res, err := r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	r := newReadyRetrieve()
+	res, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.IsError {
 		t.Fatal("warming response must be non-error")
 	}
-	if !strings.Contains(res.Content, "warming") {
-		t.Fatalf("warming response %q should mention warming", res.Content)
+	if res.Content != testWarmingRetrieveMessage || !strings.Contains(res.Content, "warming") {
+		t.Fatalf("warming response %q should match library warming message", res.Content)
 	}
 	assertNamesFileTools(t, res.Content)
 }
 
 func TestReadyRetrieve_FailedResponse(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	r.markFailed("retrieve unavailable: embedder down; use read_file, search, glob, and list instead")
-	res, err := r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	r := newReadyRetrieve()
+	r.markFailed()
+	res, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.IsError {
 		t.Fatal("failed response must be non-error")
 	}
-	if !strings.Contains(res.Content, "embedder down") {
-		t.Fatalf("failed response %q should carry the failure reason", res.Content)
+	if res.Content != testUnavailableRetrieveMessage {
+		t.Fatalf("failed response = %q, want %q", res.Content, testUnavailableRetrieveMessage)
 	}
 	assertNamesFileTools(t, res.Content)
 }
 
 func TestReadyRetrieve_ReadyDelegatesExactlyOnce(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	inner := &countingTool{content: "chunks"}
-	r.install(newRetrievalReader(inner, nil), "ready")
-	res, err := r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	r := newReadyRetrieve()
+	innerTool, inner := newCountingRetrieveTool("chunks")
+	r.install(newRetrievalReader(innerTool, nil))
+	res, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,51 +136,58 @@ func TestReadyRetrieve_ReadyDelegatesExactlyOnce(t *testing.T) {
 }
 
 func TestReadyRetrieve_FirstTerminalTransitionWins(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	r.markFailed("first failure; use read_file, search, glob, and list instead")
-	r.install(newRetrievalReader(&countingTool{content: "chunks"}, nil), "ready")
-	res, _ := r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	r := newReadyRetrieve()
+	r.markFailed()
+	chunksTool, _ := newCountingRetrieveTool("chunks")
+	r.install(newRetrievalReader(chunksTool, nil))
+	res, _ := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if res.Content == "chunks" {
 		t.Fatal("install after markFailed must be ignored (first terminal transition wins)")
 	}
 
-	r2 := newReadyRetrieve(warmingRetrieveMessage)
-	r2.install(newRetrievalReader(&countingTool{content: "chunks"}, nil), "ready")
-	r2.markFailed("late failure")
-	res2, _ := r2.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	r2 := newReadyRetrieve()
+	chunksTool2, _ := newCountingRetrieveTool("chunks")
+	r2.install(newRetrievalReader(chunksTool2, nil))
+	r2.markFailed()
+	res2, _ := r2.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if res2.Content != "chunks" {
 		t.Fatal("markFailed after install must be ignored (first terminal transition wins)")
 	}
 }
 
 func TestReadyRetrieve_CloseNilSafe(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
+	r := newReadyRetrieve()
 	if err := r.close(); err != nil { // no feedback handle retained; must not panic
 		t.Fatal(err)
+	}
+	// Invoking after close while warming must report unavailable, not warming.
+	res, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	if err != nil || res.IsError || res.Content != testUnavailableRetrieveMessage {
+		t.Fatalf("post-close invoke = %+v, %v; want unavailable", res, err)
 	}
 }
 
 // Invoke may run from parallel read-only dispatch goroutines (#235) while the
-// background job flips state; the wrapper must be race-clean.
+// background job flips state; the controller + LiveRetrieve must be race-clean.
 func TestReadyRetrieve_ConcurrentMarkReadyAndInvoke(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	inner := &countingTool{content: "chunks"}
+	r := newReadyRetrieve()
+	innerTool, _ := newCountingRetrieveTool("chunks")
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				if _, err := r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`)); err != nil {
+				if _, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`)); err != nil {
 					t.Error(err)
 					return
 				}
 			}
 		}()
 	}
-	r.install(newRetrievalReader(inner, nil), "ready")
+	r.install(newRetrievalReader(innerTool, nil))
 	wg.Wait()
-	res, err := r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	res, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,16 +197,18 @@ func TestReadyRetrieve_ConcurrentMarkReadyAndInvoke(t *testing.T) {
 }
 
 func TestReadyRetrieve_InstallSwapsLiveDelegate(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
+	r := newReadyRetrieve()
 	oldClosed := make(chan struct{})
-	r.install(newRetrievalReader(&countingTool{content: "old"}, func() error { close(oldClosed); return nil }), "old ready")
+	oldTool, _ := newCountingRetrieveTool("old")
+	r.install(newRetrievalReader(oldTool, func() error { close(oldClosed); return nil }))
 
-	before, err := r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	before, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if err != nil || before.Content != "old" {
 		t.Fatalf("before swap = %+v, %v", before, err)
 	}
-	r.install(newRetrievalReader(&countingTool{content: "new"}, nil), "new ready")
-	after, err := r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+	newTool, _ := newCountingRetrieveTool("new")
+	r.install(newRetrievalReader(newTool, nil))
+	after, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if err != nil || after.Content != "new" {
 		t.Fatalf("after swap = %+v, %v", after, err)
 	}
@@ -187,20 +220,21 @@ func TestReadyRetrieve_InstallSwapsLiveDelegate(t *testing.T) {
 }
 
 func TestReadyRetrieve_InFlightOldDelegateDrainsWhileNewCallsUseReplacement(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	oldTool := &blockingTool{content: "old", entered: make(chan struct{}), release: make(chan struct{})}
+	r := newReadyRetrieve()
+	oldTool, old := newBlockingRetrieveTool("old")
 	oldClosed := make(chan struct{})
-	r.install(newRetrievalReader(oldTool, func() error { close(oldClosed); return nil }), "old ready")
+	r.install(newRetrievalReader(oldTool, func() error { close(oldClosed); return nil }))
 
 	oldResult := make(chan agent.ToolResult, 1)
 	go func() {
-		res, _ := r.Invoke(context.Background(), json.RawMessage(`{"query":"old"}`))
+		res, _ := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"old"}`))
 		oldResult <- res
 	}()
-	<-oldTool.entered
-	r.install(newRetrievalReader(&countingTool{content: "new"}, nil), "new ready")
+	<-old.entered
+	newTool, _ := newCountingRetrieveTool("new")
+	r.install(newRetrievalReader(newTool, nil))
 
-	newResult, err := r.Invoke(context.Background(), json.RawMessage(`{"query":"new"}`))
+	newResult, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"new"}`))
 	if err != nil || newResult.Content != "new" {
 		t.Fatalf("new call = %+v, %v", newResult, err)
 	}
@@ -209,7 +243,7 @@ func TestReadyRetrieve_InFlightOldDelegateDrainsWhileNewCallsUseReplacement(t *t
 		t.Fatal("old delegate closed before its in-flight call completed")
 	default:
 	}
-	close(oldTool.release)
+	close(old.release)
 	if got := <-oldResult; got.Content != "old" {
 		t.Fatalf("in-flight result = %q, want old", got.Content)
 	}
@@ -221,12 +255,13 @@ func TestReadyRetrieve_InFlightOldDelegateDrainsWhileNewCallsUseReplacement(t *t
 }
 
 func TestReadyRetrieve_CloseRejectsAndClosesLateInstall(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
+	r := newReadyRetrieve()
 	if err := r.close(); err != nil {
 		t.Fatal(err)
 	}
 	closed := make(chan struct{})
-	if r.install(newRetrievalReader(&countingTool{content: "late"}, func() error { close(closed); return nil }), "late") {
+	lateTool, _ := newCountingRetrieveTool("late")
+	if r.install(newRetrievalReader(lateTool, func() error { close(closed); return nil })) {
 		t.Fatal("install after close must be rejected")
 	}
 	select {
@@ -238,7 +273,8 @@ func TestReadyRetrieve_CloseRejectsAndClosesLateInstall(t *testing.T) {
 
 func TestRetrievalReader_CloseIsIdempotent(t *testing.T) {
 	var closes atomic.Int64
-	reader := newRetrievalReader(&countingTool{content: "x"}, func() error { closes.Add(1); return nil })
+	tool, _ := newCountingRetrieveTool("x")
+	reader := newRetrievalReader(tool, func() error { closes.Add(1); return nil })
 	if err := reader.closeAfterDrain(); err != nil {
 		t.Fatal(err)
 	}
@@ -251,8 +287,9 @@ func TestRetrievalReader_CloseIsIdempotent(t *testing.T) {
 }
 
 func TestReadyRetrieve_RepeatedConcurrentInvokeAndSwap(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	r.install(newRetrievalReader(&countingTool{content: "seed"}, nil), "seed")
+	r := newReadyRetrieve()
+	seedTool, _ := newCountingRetrieveTool("seed")
+	r.install(newRetrievalReader(seedTool, nil))
 	stop := make(chan struct{})
 	var invokes sync.WaitGroup
 	for range 8 {
@@ -265,7 +302,7 @@ func TestReadyRetrieve_RepeatedConcurrentInvokeAndSwap(t *testing.T) {
 					return
 				default:
 				}
-				if _, err := r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`)); err != nil {
+				if _, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`)); err != nil {
 					t.Error(err)
 					return
 				}
@@ -273,7 +310,8 @@ func TestReadyRetrieve_RepeatedConcurrentInvokeAndSwap(t *testing.T) {
 		}()
 	}
 	for i := 0; i < 100; i++ {
-		r.install(newRetrievalReader(&countingTool{content: "next"}, nil), "next")
+		nextTool, _ := newCountingRetrieveTool("next")
+		r.install(newRetrievalReader(nextTool, nil))
 	}
 	close(stop)
 	invokes.Wait()
@@ -283,11 +321,11 @@ func TestReadyRetrieve_RepeatedConcurrentInvokeAndSwap(t *testing.T) {
 }
 
 func TestReadyRetrieve_CloseWaitsForCurrentInFlightDelegate(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	cur := &blockingTool{content: "cur", entered: make(chan struct{}), release: make(chan struct{})}
+	r := newReadyRetrieve()
+	curTool, cur := newBlockingRetrieveTool("cur")
 	curClosed := make(chan struct{})
-	r.install(newRetrievalReader(cur, func() error { close(curClosed); return nil }), "cur")
-	go func() { _, _ = r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`)) }()
+	r.install(newRetrievalReader(curTool, func() error { close(curClosed); return nil }))
+	go func() { _, _ = r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`)) }()
 	<-cur.entered
 	closed := make(chan struct{})
 	go func() {
@@ -310,7 +348,7 @@ func TestReadyRetrieve_CloseWaitsForCurrentInFlightDelegate(t *testing.T) {
 	select {
 	case <-closed:
 	case <-time.After(time.Second):
-		t.Fatal("wrapper close did not wait for the current delegate")
+		t.Fatal("controller close did not wait for the current delegate")
 	}
 }
 
@@ -320,24 +358,25 @@ func TestReadyRetrieve_CloseWaitsForCurrentInFlightDelegate(t *testing.T) {
 // reader synchronously, and the current reader is drained by close itself.
 func TestReadyRetrieve_ConcurrentInvokeInstallClose(t *testing.T) {
 	for range 50 {
-		r := newReadyRetrieve(warmingRetrieveMessage)
+		r := newReadyRetrieve()
 		var opened, released atomic.Int64
 		mk := func() *retrievalReader {
 			opened.Add(1)
-			return newRetrievalReader(&countingTool{content: "x"}, func() error { released.Add(1); return nil })
+			tool, _ := newCountingRetrieveTool("x")
+			return newRetrievalReader(tool, func() error { released.Add(1); return nil })
 		}
-		r.install(mk(), "seed")
+		r.install(mk())
 		var wg sync.WaitGroup
 		for range 4 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				_, _ = r.Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+				_, _ = r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 			}()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				r.install(mk(), "swap")
+				r.install(mk())
 			}()
 		}
 		wg.Add(1)
@@ -355,13 +394,14 @@ func TestReadyRetrieve_ConcurrentInvokeInstallClose(t *testing.T) {
 }
 
 func TestReadyRetrieve_CloseWaitsForRetiredInFlightDelegate(t *testing.T) {
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	old := &blockingTool{content: "old", entered: make(chan struct{}), release: make(chan struct{})}
+	r := newReadyRetrieve()
+	oldTool, old := newBlockingRetrieveTool("old")
 	oldClosed := make(chan struct{})
-	r.install(newRetrievalReader(old, func() error { close(oldClosed); return nil }), "old")
-	go func() { _, _ = r.Invoke(context.Background(), json.RawMessage(`{"query":"old"}`)) }()
+	r.install(newRetrievalReader(oldTool, func() error { close(oldClosed); return nil }))
+	go func() { _, _ = r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"old"}`)) }()
 	<-old.entered
-	r.install(newRetrievalReader(&countingTool{content: "new"}, nil), "new")
+	newTool, _ := newCountingRetrieveTool("new")
+	r.install(newRetrievalReader(newTool, nil))
 	closed := make(chan struct{})
 	go func() {
 		if err := r.close(); err != nil {
@@ -383,32 +423,36 @@ func TestReadyRetrieve_CloseWaitsForRetiredInFlightDelegate(t *testing.T) {
 	select {
 	case <-closed:
 	case <-time.After(time.Second):
-		t.Fatal("wrapper close did not wait for retired delegate")
+		t.Fatal("controller close did not wait for retired delegate")
 	}
 }
 
 func TestReadyRetrieve_StaleValidationCannotAffectReplacement(t *testing.T) {
 	for _, valid := range []bool{false, true} {
 		t.Run(fmt.Sprint(valid), func(t *testing.T) {
-			r := newReadyRetrieve(warmingRetrieveMessage)
+			r := newReadyRetrieve()
 			t.Cleanup(func() { _ = r.close() })
 			entered, release := make(chan struct{}), make(chan struct{})
-			old := &countingTool{content: "old"}
+			oldTool, old := newCountingRetrieveTool("old")
 			var closed atomic.Int32
-			reader := newRetrievalReader(old, func() error { closed.Add(1); return nil })
+			reader := newRetrievalReader(oldTool, func() error { closed.Add(1); return nil })
 			reader.valid = func(context.Context) bool { close(entered); <-release; return valid }
-			r.install(reader, "old")
+			r.install(reader)
 			done := make(chan agent.ToolResult, 1)
-			go func() { res, _ := r.Invoke(context.Background(), nil); done <- res }()
+			go func() {
+				res, _ := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+				done <- res
+			}()
 			select {
 			case <-entered:
 			case <-done:
 				t.Fatal("reader admission skipped validation")
 			}
-			r.install(newRetrievalReader(&countingTool{content: "new"}, nil), "new")
+			newTool, _ := newCountingRetrieveTool("new")
+			r.install(newRetrievalReader(newTool, nil))
 			close(release)
 			<-done
-			res, err := r.Invoke(context.Background(), nil)
+			res, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 			if err != nil || res.Content != "new" || old.calls.Load() != 0 {
 				t.Error("delayed validation affected replacement or admitted retired reader")
 			}
@@ -429,23 +473,26 @@ func TestReadyRetrieve_PointerChangeDrainsAndAllowsInstall(t *testing.T) {
 	if got.reader == nil {
 		t.Fatal("reader not discovered")
 	}
-	old := &blockingTool{content: "old", entered: make(chan struct{}), release: make(chan struct{})}
-	got.reader.tool = old
+	oldTool, old := newBlockingRetrieveTool("old")
+	got.reader.tool = oldTool
 	var closes atomic.Int32
 	closeStore := got.reader.closeFn
 	got.reader.closeFn = func() error { closes.Add(1); return closeStore() }
-	r := newReadyRetrieve(warmingRetrieveMessage)
-	r.install(got.reader, "old")
+	r := newReadyRetrieve()
+	r.install(got.reader)
 	t.Cleanup(func() { _ = r.close() })
 	done := make(chan agent.ToolResult, 1)
-	go func() { res, _ := r.Invoke(context.Background(), nil); done <- res }()
+	go func() {
+		res, _ := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
+		done <- res
+	}()
 	<-old.entered
 	newID := strings.Repeat("b", 32)
 	if err := publishActiveGeneration(context.Background(), dbPath, activeGenerationPointer{SchemaVersion: 1, WorkspaceID: "workspace:k", Generation: newID}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Publication precedes installation. This call must detach, never block on drain.
-	result, err := r.Invoke(context.Background(), nil)
+	result, err := r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if err != nil || result.Content == "old" || r.hasReader() {
 		close(old.release)
 		t.Fatal("publication gap admitted stale reader")
@@ -453,11 +500,12 @@ func TestReadyRetrieve_PointerChangeDrainsAndAllowsInstall(t *testing.T) {
 	if closes.Load() != 0 {
 		t.Error("admitted reader closed before drain")
 	}
-	replacement := newRetrievalReader(&countingTool{content: "new"}, nil)
-	if !r.install(replacement, "new") {
-		t.Error("pointer mismatch permanently failed wrapper")
+	newTool, _ := newCountingRetrieveTool("new")
+	replacement := newRetrievalReader(newTool, nil)
+	if !r.install(replacement) {
+		t.Error("pointer mismatch permanently failed controller")
 	}
-	result, _ = r.Invoke(context.Background(), nil)
+	result, _ = r.liveTool().Invoke(context.Background(), json.RawMessage(`{"query":"q"}`))
 	if result.Content != "new" {
 		t.Error("replacement unavailable while old reader drains")
 	}

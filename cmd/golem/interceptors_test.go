@@ -167,7 +167,7 @@ func TestRunWiresInterceptors(t *testing.T) {
 			}, tc.flag...)
 			err := run(args, stdin, stdout, stderr, runHooks{
 				startAutoIndex:      func() func() { return func() {} },
-				afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error { return errStop },
+				afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error { return errStop },
 				afterSessionReady: func(sess *replSession) error {
 					t.Run("parent", func(t *testing.T) {
 						res, err := sess.runtime.Run(t.Context(), golemruntime.Turn{RunID: "wiring-test", Message: goal}, sess.machine.sink())

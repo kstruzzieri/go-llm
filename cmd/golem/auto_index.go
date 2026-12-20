@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/kstruzzieri/go-llm/config"
@@ -82,28 +80,23 @@ func runAutoIndex(ctx context.Context, job autoIndexJob) {
 
 // executeAutoIndex retains internal causes separately from safe public notices.
 func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
-	// failAs renders a failure: the human line from cause's failure view, so
-	// a path error reads its errno words only (a failed walk or .gitignore
-	// read names a workspace path, F41), and the message served to the model
-	// from modelErr's text, as it always was.
-	failAs := func(cause, modelErr error) {
+	// fail renders the human notice from cause's failure view so a path error
+	// reads its errno words only (F41). Model-facing retrieval observations
+	// stay fixed and library-owned inside agenttools.LiveRetrieve (#972).
+	fail := func(cause error) error {
 		if ctx.Err() != nil {
-			return
+			return cause
 		}
 		why := describeFailure(cause).line("the index run failed")
 		if job.ready.hasReader() {
 			// The outcome only: a pointer published before the failure, or a
 			// retirement, decides at retrieval which index (if any) serves.
 			job.notice("warning: automatic workspace index refresh failed: " + why)
-			return
+			return cause
 		}
-		job.ready.markFailed("retrieve: the workspace auto-index failed (" + indexDiagnostic(modelErr.Error()) + "); " +
-			"use read_file, search, glob, and list instead.")
+		job.ready.markFailed()
 		job.notice("warning: automatic workspace index failed: " + why + "; using file and search tools")
-	}
-	fail := func(err error) error {
-		failAs(err, err)
-		return err
+		return cause
 	}
 	if len(job.embChain) == 0 {
 		return fail(errors.New("no embedding chain configured"))
@@ -139,12 +132,10 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	job.ready.mu.RLock()
 	affectedReader := job.ready.reader
 	job.ready.mu.RUnlock()
-	var buf bytes.Buffer
 	built, err := buildIndexGeneration(ctx, generationBuildOptions{
 		root: job.root, dbPath: job.dbPath, workspaceID: job.workspaceID,
 		requestedModel: job.embChain[0], actualVectorSpace: actualVectorSpace,
-		// buf takes today's line bytes for the model's text; the human lines are not shown.
-		embedder: job.embedder, summarize: job.summarize, pruneDeleted: true, out: io.Discard, modelOut: &buf,
+		embedder: job.embedder, summarize: job.summarize, pruneDeleted: true, out: io.Discard,
 	})
 	failBuilt := func(cause error, retire bool) error {
 		if !built.index.policyAffected {
@@ -178,10 +169,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	}
 	if err != nil {
 		if !built.index.policyAffected {
-			// The model keeps the first line of today's bytes executeIndex
-			// wrote to modelOut; the human line reads only the original tree.
-			failAs(err, errors.New(autoIndexFailReason(&buf, err)))
-			return err
+			return fail(err)
 		}
 		return failBuilt(err, false) // builder already attempted retirement
 	}
@@ -206,7 +194,7 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 		return failBuilt(errors.Join(err, reader.closeAfterDrain()), true)
 	}
 	line := autoIndexReadyLine(built.sidecar, openedStats)
-	if !job.ready.install(reader, line) || ctx.Err() != nil {
+	if !job.ready.install(reader) || ctx.Err() != nil {
 		return nil
 	}
 	job.notice(line)
@@ -267,7 +255,7 @@ func adoptActiveGeneration(ctx context.Context, job autoIndexJob) bool {
 	}
 	reader.bindGeneration(job.dbPath, job.workspaceID, gen)
 	line := autoGenerationLine(gen.metadata, stats)
-	if !job.ready.install(reader, line) || ctx.Err() != nil {
+	if !job.ready.install(reader) || ctx.Err() != nil {
 		return true
 	}
 	job.notice(line)
@@ -283,19 +271,4 @@ func autoIndexReadyLine(sc indexSidecar, stats rag.StoreStats) string {
 	}
 	return fmt.Sprintf("retrieve: auto-index ready, %d sources, %s, updated %s",
 		stats.TotalSources, displayField(sc.VectorSpaceID), displayField(sc.IndexedAt))
-}
-
-// autoIndexFailReason caps the background failure reason to one line: the
-// first useful line of executeIndex's model-facing bytes (modelOut), else the
-// exit error.
-func autoIndexFailReason(buf *bytes.Buffer, exitErr error) string {
-	for _, line := range strings.Split(buf.String(), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			return line
-		}
-	}
-	if exitErr != nil {
-		return exitErr.Error()
-	}
-	return "index failed"
 }

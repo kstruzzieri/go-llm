@@ -609,7 +609,7 @@ func TestStrictApprovalFlagAcceptedInAllModes(t *testing.T) {
 			sessStrict, runtimeStrict = s.strictApproval, s.runtime.EffectivePermissions().StrictApproval
 			return nil
 		}, startAutoIndex: func() func() { return func() {} },
-			afterAutoIndexStart: func(lineSourceMode, agent.Tool, *feedbackService) error { return errStop }})
+			afterAutoIndexStart: func(lineSourceMode, *readyRetrieve, *feedbackService) error { return errStop }})
 		var perm string
 		for _, line := range stderrLines(t, stderr) {
 			if strings.HasPrefix(line, "permissions:") {
