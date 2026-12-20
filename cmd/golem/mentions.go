@@ -467,8 +467,9 @@ func prMentionDetectors() []agent.Interceptor {
 // inspectPRMention screens one finalized, bounded @pr payload under
 // OriginForeign before fencing (#972). Blocking, aborting, or unknown verdicts
 // and detector errors fail closed with a bounded reason that never echoes PR
-// content; allow and tag verdicts admit the PR so the turn's normal step-0
-// inspection tags once without double-counting preflight findings.
+// content. Allow and tag verdicts admit the PR without recording findings.
+// At step 0 each detector reports at most one finding for the expanded
+// message, so a strong phrase can take precedence over a weak PR phrase.
 func inspectPRMention(ctx context.Context, ref mentionRef, content string, detectors []agent.Interceptor) error {
 	in := agent.InputInspection{
 		Messages: []agent.InspectedMessage{{
