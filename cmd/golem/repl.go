@@ -65,11 +65,14 @@ type replSession struct {
 
 	// Live sources of the startup view's notes (#857), set at startup:
 	// undoPending is the interrupted-undo checkpoint count (negative when it
-	// may exist but is unknown); summarizeModel and summarizePriced are
-	// summarizeNoticeInputs' summarize head and price. routes are the
-	// session's planned routes: the startup network plan's, with the active
-	// and dispatch slots replaced at each published /model set.
+	// may exist but is unknown); checkpoints holds the latest known checkpoint
+	// summary (populated at startup and updated after turn seal, /undo, /rewind,
+	// and /allow-write so /status never queries SQLite); summarizeModel and
+	// summarizePriced are summarizeNoticeInputs' summarize head and price.
+	// routes are the session's planned routes: the startup network plan's, with
+	// the active and dispatch slots replaced at each published /model set.
 	undoPending     int
+	checkpoints     checkpointSummary
 	summarizeModel  string
 	summarizePriced bool
 	routes          []providerbootstrap.PlannedRoute
@@ -234,6 +237,7 @@ type replSession struct {
 	// and the caller's interrupt wiring.
 	control    *replControl
 	interrupts <-chan struct{}
+	input      lineSource
 
 	// consentNotShown is set by a slash command whose consent section or
 	// question could not be shown (errConsentNotShown); runREPL then ends the
@@ -313,6 +317,7 @@ func replReadFailure(err error) error {
 // without reading another goal.
 func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-chan struct{}, sess *replSession) error {
 	sess.interrupts = interrupts
+	sess.input = src
 	for {
 		if sess.control != nil {
 			sess.control.enterPrompt()
@@ -893,9 +898,17 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// interrupt or provider error must stay undoable. The error is joined
 	// with the run error below, after the session-persistence demotion, so
 	// that demotion can never swallow a durability failure.
-	var sealErr error
+	var (
+		savedCP footerCheckpoint
+		sealErr error
+	)
 	if sess.journal != nil && !turnReadOnly {
-		sealErr = sess.journal.sealTurn(ctx)
+		var sealed sealedCheckpoint
+		sealed, sealErr = sess.journal.sealTurn(ctx)
+		savedCP = footerCheckpoint{ID: sealed.id, Files: sealed.files}
+		if savedCP.ID > 0 {
+			sess.refreshCheckpoints(ctx)
+		}
 	}
 	sess.feedback.finishRun(runID)
 	// On every path: a rotated snapshot key already reached the wire, and the
@@ -1062,9 +1075,13 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	if runErr != nil {
 		if runCtx.Err() != nil && !sensitiveBlock && !canaryBlock {
 			writeRunLine("canceled")
+			rend.checkpointHint(savedCP)
 			return res, runErr
 		}
 		writeRunLine("%s", turnErrorLine.failureText(runErr))
+		if !sensitiveBlock && !canaryBlock {
+			rend.checkpointHint(savedCP)
+		}
 		return res, runErr
 	}
 	if m := lastRoutedModel(res); m != "" {
@@ -1077,7 +1094,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
-	rend.finalFooter(res, runDuration)
+	rend.finalFooter(res, runDuration, savedCP)
 	return res, nil
 }
 
@@ -1283,21 +1300,21 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			return "", false
 		}
 		sess.journal.undo(ctx, out, n)
-		// The interrupted-undo note reads this count; -1 says one may exist.
-		// Counted even when the undo was interrupted, since that is when an
+		// The interrupted-undo and checkpoint-count notes read these counts;
+		// recount even when the undo was interrupted, since that is when an
 		// undoing group is most likely.
-		if c, err := sess.journal.store.countState(context.WithoutCancel(ctx), checkpointUndoing); err != nil {
-			sess.undoPending = -1
-		} else {
-			sess.undoPending = c
-		}
+		sess.refreshCheckpoints(ctx)
+	case "/rewind":
+		handleRewind(ctx, out, sess, fields)
 	case "/checkpoints":
-		if sess.journal == nil {
-			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
-		} else if len(fields) == 1 || (len(fields) == 2 && fields[1] == "list") {
-			sess.journal.listCheckpoints(ctx, out)
-		} else {
+		if len(fields) != 1 && (len(fields) != 2 || fields[1] != "list") {
 			_, _ = fmt.Fprintln(out, "usage: /checkpoints [list]")
+		} else if sess.journal != nil {
+			sess.journal.listCheckpoints(ctx, out)
+		} else if sess.root != "" {
+			listCheckpointsReadOnly(ctx, out, sess.env(), sess.root)
+		} else {
+			_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
 		}
 	case "/jobs":
 		handleJobs(ctx, out, sess, fields)
@@ -1413,6 +1430,245 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		printUnknownCommand(out, sess, cmd)
 	}
 	return "", false
+}
+
+// refreshCheckpoints updates the in-memory checkpoint counts used by startup
+// notes and /status so /status never queries SQLite.
+func (s *replSession) refreshCheckpoints(ctx context.Context) {
+	if s == nil || s.journal == nil {
+		return
+	}
+	sum, err := s.journal.store.countSummary(context.WithoutCancel(ctx))
+	if err != nil {
+		s.undoPending = -1
+		s.checkpoints = checkpointSummary{state: checkpointSummaryUnavailable}
+		return
+	}
+	s.undoPending = sum.undoing
+	s.checkpoints = sum
+}
+
+// ensureCheckpointJournal lazily acquires the workspace's exclusive checkpoint
+// store and journal when a Trusted session confirms /rewind without having
+// opened writes at startup. Any failure closes the store so the lease never
+// leaks and retries remain possible; a successful open stores lateStore so
+// closeLateMounts releases it on exit and /allow-write reuses it.
+func (s *replSession) ensureCheckpointJournal(ctx context.Context, out io.Writer) error {
+	if s.journal != nil {
+		return nil
+	}
+	store, err := openCheckpointStoreFn(ctx, s.env(), s.root)
+	if err != nil {
+		return err
+	}
+	fail := func(stepErr error) error {
+		if cerr := store.Close(); cerr != nil {
+			_, _ = fmt.Fprintln(out, "close checkpoint store: "+describeFailure(cerr).line("the store did not close cleanly"))
+		}
+		return stepErr
+	}
+	receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+	journal, err := buildCheckpointJournal(ctx, s.root, store, s.env(), receipt)
+	if err != nil {
+		return fail(err)
+	}
+	if err := journal.recoverStartup(ctx, receipt); err != nil {
+		return fail(err)
+	}
+	s.journal = journal
+	s.lateStore = store
+	s.refreshCheckpoints(ctx)
+	return nil
+}
+
+// readRewindAnswer reads one interactive answer for /rewind. A consent-surface
+// display failure records sess.consentNotShown and suppresses follow-up text;
+// Ctrl-C, EOF, or read errors cancel without acquiring a writer lease.
+func readRewindAnswer(ctx context.Context, sess *replSession, out io.Writer, prompt string) (answer string, answered bool, aborted bool) {
+	qCtx, cancel := interruptContext(ctx, sess.interrupts)
+	defer cancel()
+	line, ok, err := sess.input.ReadAnswer(qCtx, prompt)
+	if errors.Is(err, errConsentNotShown) {
+		sess.consentNotShown = err
+		return "", false, true
+	}
+	if err != nil || !ok {
+		if errors.Is(err, errInterrupted) || errors.Is(err, context.Canceled) || !ok {
+			_, _ = fmt.Fprintln(out)
+		}
+		return "", false, false
+	}
+	return strings.TrimSpace(line), true, false
+}
+
+func confirmYes(answer string) bool {
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "y", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+// handleRewind implements /rewind (#944): browse completed checkpoints
+// read-only, acquire the exclusive checkpoint lease only on explicit
+// confirmation, resume any interrupted undo first, revalidate the selected
+// checkpoint IDs and ordering against the leased store, and restore them.
+func handleRewind(ctx context.Context, out io.Writer, sess *replSession, fields []string) {
+	if sess.journal == nil && sess.profile != golemruntime.ProfileTrusted {
+		_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
+		return
+	}
+	if len(fields) != 1 {
+		_, _ = fmt.Fprintln(out, "usage: /rewind")
+		return
+	}
+	if sess.journal == nil && sess.root == "" {
+		_, _ = fmt.Fprintln(out, disabledHint(sess, "writes", "/allow-write", "-allow-write"))
+		return
+	}
+	if sess.journal == nil && !sess.stdinTerminal {
+		_, _ = fmt.Fprintln(out, "/rewind requires an interactive terminal; for scripted input, start with -allow-write")
+		return
+	}
+	if sess.input == nil {
+		_, _ = fmt.Fprintln(out, "/rewind requires an interactive terminal")
+		return
+	}
+
+	var browse rewindBrowseResult
+	if sess.journal != nil {
+		var err error
+		browse, err = browseRewindFromStore(ctx, sess.journal.store, sess.journal.verifier)
+		if err != nil {
+			_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoints could not be listed"))
+			return
+		}
+	} else {
+		var (
+			status checkpointSnapshotStatus
+			err    error
+		)
+		browse, status, err = browseRewindReadOnly(ctx, sess.env(), sess.root)
+		switch status {
+		case checkpointSnapshotMissing:
+			_, _ = fmt.Fprintln(out, "no checkpoints")
+			return
+		case checkpointSnapshotOK:
+			if err != nil {
+				_, _ = fmt.Fprintln(out, "checkpoints unavailable")
+				return
+			}
+		default:
+			_, _ = fmt.Fprintln(out, "checkpoints unavailable")
+			return
+		}
+	}
+
+	if browse.openCount > 0 {
+		_, _ = fmt.Fprintln(out, "an unrecovered checkpoint exists from an interrupted turn")
+		answer, answered, aborted := readRewindAnswer(ctx, sess, out, "Recover interrupted turn now? [y/N] ")
+		if aborted {
+			return
+		}
+		if !answered || !confirmYes(answer) {
+			_, _ = fmt.Fprintln(out, "rewind canceled")
+			return
+		}
+		if err := sess.ensureCheckpointJournal(ctx, out); err != nil {
+			_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
+			return
+		}
+		_, _ = fmt.Fprintln(out, "recovery finished; run /rewind again to select a checkpoint")
+		return
+	}
+
+	if browse.undoingCount > 0 {
+		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /rewind must resume it first\n", browse.undoingCount)
+		answer, answered, aborted := readRewindAnswer(ctx, sess, out, "Resume interrupted undo now? [y/N] ")
+		if aborted {
+			return
+		}
+		if !answered || !confirmYes(answer) {
+			_, _ = fmt.Fprintln(out, "rewind canceled")
+			return
+		}
+		if err := sess.ensureCheckpointJournal(ctx, out); err != nil {
+			_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
+			return
+		}
+		sess.journal.resumeInterruptedUndo(ctx, out)
+		sess.refreshCheckpoints(ctx)
+		return
+	}
+
+	if browse.unverifiable {
+		_, _ = fmt.Fprintln(out, "receipt history unverifiable; cannot rewind")
+		return
+	}
+	if len(browse.completed) == 0 {
+		_, _ = fmt.Fprintln(out, "no checkpoints")
+		return
+	}
+
+	for i, c := range browse.completed {
+		fileCount := len(c.files)
+		if fileCount == 0 {
+			fileCount = c.fileRows
+		}
+		_, _ = fmt.Fprintf(out, "%3d  #%d  %s  %s  %s  %s %s\n",
+			i+1, c.id, c.createdAt.Local().Format("2006-01-02 15:04:05"),
+			plural(fileCount, "file", "files"), formatCheckpointBytes(c.bytes), c.goal, c.label)
+		if len(c.files) > 0 {
+			_, _ = fmt.Fprintf(out, "     files: %s\n", formatRewindPaths(c.files))
+		}
+	}
+
+	pickPrompt := fmt.Sprintf("Rewind to before which checkpoint? [1-%d, or Enter to cancel] ", len(browse.completed))
+	pickAnswer, answered, aborted := readRewindAnswer(ctx, sess, out, pickPrompt)
+	if aborted {
+		return
+	}
+	if !answered || pickAnswer == "" || strings.EqualFold(pickAnswer, "q") || strings.EqualFold(pickAnswer, "quit") {
+		_, _ = fmt.Fprintln(out, "rewind canceled")
+		return
+	}
+	pick, err := strconv.Atoi(pickAnswer)
+	if err != nil || pick < 1 || pick > len(browse.completed) {
+		_, _ = fmt.Fprintln(out, "invalid selection; rewind canceled")
+		return
+	}
+
+	chosen := browse.completed[:pick]
+	distinctFiles := make(map[string]struct{})
+	for _, c := range chosen {
+		for _, p := range c.files {
+			distinctFiles[p] = struct{}{}
+		}
+	}
+	confirmPrompt := fmt.Sprintf("Revert %s (%s, back through checkpoint #%d)? [y/N] ",
+		plural(pick, "checkpoint", "checkpoints"),
+		plural(len(distinctFiles), "file", "files"),
+		chosen[pick-1].id)
+	confirmAnswer, answered, aborted := readRewindAnswer(ctx, sess, out, confirmPrompt)
+	if aborted {
+		return
+	}
+	if !answered || !confirmYes(confirmAnswer) {
+		_, _ = fmt.Fprintln(out, "rewind canceled")
+		return
+	}
+
+	if err := sess.ensureCheckpointJournal(ctx, out); err != nil {
+		_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
+		return
+	}
+	wantIDs := make([]int64, pick)
+	for i, c := range chosen {
+		wantIDs[i] = c.id
+	}
+	sess.journal.rewindGroups(ctx, out, wantIDs)
+	sess.refreshCheckpoints(ctx)
 }
 
 // handleJobs implements /jobs (#346): pull-based visibility over the session's
@@ -1607,7 +1863,8 @@ const golemHelp = `commands:
   /resume <id>   switch to a saved session
   /edit [seed]   compose a goal in $VISUAL/$EDITOR (quoting unsupported)
   /undo [n]      revert the last n completed turns' writes (when writes are enabled)
-  /checkpoints   list turn checkpoints, newest first (when writes are enabled)
+  /rewind        interactively pick a checkpoint to revert to (Trusted profile)
+  /checkpoints   list turn checkpoints, newest first (read-only)
                  receipts verified: authentic receipts, not live files; unconfirmed: missing applied evidence;
                  unsigned: undo unavailable; invalid receipts: invalid evidence or metadata
   /jobs [stop <handle>]

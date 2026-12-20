@@ -112,7 +112,29 @@ func (r *renderer) OnStep(_ context.Context, e agent.StepEvent) error {
 	return r.writeDim(line)
 }
 
-func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration) {
+// footerCheckpoint describes a sealed turn checkpoint to surface in the footer.
+type footerCheckpoint struct {
+	ID    int64
+	Files int
+}
+
+// formatSavedCheckpointHint renders the post-turn undo reminder for a sealed
+// checkpoint. It never suggests "/undo <ID>" because /undo <N> reverts N turns.
+func formatSavedCheckpointHint(cp footerCheckpoint) string {
+	if cp.ID <= 0 || cp.Files <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s changed · checkpoint #%d saved · /undo to revert",
+		plural(cp.Files, "file", "files"), cp.ID)
+}
+
+func (r *renderer) checkpointHint(cp footerCheckpoint) {
+	if hint := formatSavedCheckpointHint(cp); hint != "" {
+		_ = r.writeDim(hint)
+	}
+}
+
+func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration, cp ...footerCheckpoint) {
 	_ = r.flushPending()
 	_ = r.markdown.Finish()
 	// #767: a turn with no answer says so, whatever its stop reason.
@@ -154,6 +176,9 @@ func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration) {
 		line += "  stopped: " + res.StopReason.String()
 	}
 	_ = r.writeDim(line)
+	if len(cp) > 0 {
+		r.checkpointHint(cp[0])
+	}
 }
 
 func (r *renderer) writeDim(line string) error {

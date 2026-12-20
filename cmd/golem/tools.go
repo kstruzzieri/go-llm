@@ -396,6 +396,21 @@ func buildExecMount(root string, sandbox agenttools.SandboxConfig, opts agenttoo
 	return manager, tools, nil
 }
 
+// buildCheckpointJournal constructs the durable checkpoint journal over root
+// and store, loading and authenticating the workspace signing identity. emit
+// receives the signing-identity receipt when a key is created (nil is allowed).
+func buildCheckpointJournal(ctx context.Context, root string, store *checkpointStore, getenv func(string) string, emit func(string)) (*checkpointJournal, error) {
+	ws, err := agenttools.NewWorkspace(root)
+	if err != nil {
+		return nil, fmt.Errorf("golem: build write tools: %w", err)
+	}
+	signer, verifier, err := loadMutationSigning(ctx, getenv, root, store, emit)
+	if err != nil {
+		return nil, err
+	}
+	return newCheckpointJournal(ws, store, signer, verifier), nil
+}
+
 // buildWriteTools constructs the workspace-mutating tool set plus the durable
 // checkpoint journal that backs /undo and /checkpoints (#355), both bound to
 // one Workspace over root and the workspace's leased store. Built for
@@ -403,16 +418,11 @@ func buildExecMount(root string, sandbox agenttools.SandboxConfig, opts agenttoo
 // REPL's /allow-write (#372). emit receives the signing-identity receipt when
 // a key is created (nil is allowed).
 func buildWriteTools(root string, store *checkpointStore, getenv func(string) string, emit func(string)) ([]agent.Tool, *checkpointJournal, error) {
-	ws, err := agenttools.NewWorkspace(root)
-	if err != nil {
-		return nil, nil, fmt.Errorf("golem: build write tools: %w", err)
-	}
-	signer, verifier, err := loadMutationSigning(context.Background(), getenv, root, store, emit)
+	journal, err := buildCheckpointJournal(context.Background(), root, store, getenv, emit)
 	if err != nil {
 		return nil, nil, err
 	}
-	journal := newCheckpointJournal(ws, store, signer, verifier)
-	return agenttools.NewMutatingTools(ws, journal), journal, nil
+	return agenttools.NewMutatingTools(journal.ws, journal), journal, nil
 }
 
 // buildWorkspaceTools binds the CLI's file tools and inline mentions to the

@@ -565,6 +565,22 @@ func noteParts(sess *replSession, v *startupView, headless bool) [][]textPart {
 	case sess.undoPending < 0:
 		notes = append(notes, []textPart{plain("an interrupted undo may exist; /undo resumes it")})
 	}
+	if !headless {
+		switch sess.checkpoints.state {
+		case checkpointSummaryAvailable:
+			if sess.checkpoints.completed > 0 {
+				notes = append(notes, []textPart{
+					plain(plural(sess.checkpoints.completed, "checkpoint", "checkpoints") + " available ("),
+					keep("/rewind"),
+					plain(" or "),
+					keep("/undo"),
+					plain(")"),
+				})
+			}
+		case checkpointSummaryUnavailable:
+			notes = append(notes, []textPart{plain("checkpoints unavailable")})
+		}
+	}
 	// summarizeNoticeInputs' rule, against the current chain head.
 	if chain := sess.selection.chain; sess.summarizeModel != "" && len(chain) > 0 && chain[0] == sess.summarizeModel && sess.summarizePriced {
 		notes = append(notes, []textPart{plain("summarize uses the same model as chat ("), keep(displayField(sess.summarizeModel)),

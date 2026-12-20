@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -651,5 +652,51 @@ func TestNarrowWidthKeepsProtectedText(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestNotePartsCheckpointSummary(t *testing.T) {
+	tests := []struct {
+		name     string
+		sum      checkpointSummary
+		headless bool
+		want     []string
+	}{
+		{
+			name: "unset emits nothing",
+			sum:  checkpointSummary{},
+		},
+		{
+			name: "zero completed emits nothing",
+			sum:  checkpointSummary{state: checkpointSummaryAvailable, completed: 0},
+		},
+		{
+			name: "one completed",
+			sum:  checkpointSummary{state: checkpointSummaryAvailable, completed: 1},
+			want: []string{"1 checkpoint available (/rewind or /undo)"},
+		},
+		{
+			name: "multiple completed",
+			sum:  checkpointSummary{state: checkpointSummaryAvailable, completed: 3},
+			want: []string{"3 checkpoints available (/rewind or /undo)"},
+		},
+		{
+			name: "unavailable never fabricates zero",
+			sum:  checkpointSummary{state: checkpointSummaryUnavailable},
+			want: []string{"checkpoints unavailable"},
+		},
+		{
+			name:     "headless omits REPL checkpoint note",
+			sum:      checkpointSummary{state: checkpointSummaryAvailable, completed: 2},
+			headless: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := liveNotes(&replSession{checkpoints: tc.sum}, &startupView{}, tc.headless)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("liveNotes = %#v, want %#v", got, tc.want)
+			}
+		})
 	}
 }

@@ -81,7 +81,7 @@ func beginTestTurn(t *testing.T, j *checkpointJournal, goal string) (context.Con
 
 func mustSealTurn(t *testing.T, j *checkpointJournal) {
 	t.Helper()
-	if err := j.sealTurn(context.Background()); err != nil {
+	if _, err := j.sealTurn(context.Background()); err != nil {
 		t.Fatalf("sealTurn: %v", err)
 	}
 }
@@ -198,7 +198,8 @@ func TestCheckpointJournalRecordCompatibilityRefuses(t *testing.T) {
 	}
 	ctx, _ := beginTestTurn(t, j, "compat")
 	j.Record(testRec("a.txt", "A0", true))
-	if ctx.Err() == nil || j.sealTurn(context.Background()) == nil {
+	_, sealErr := j.sealTurn(context.Background())
+	if ctx.Err() == nil || sealErr == nil {
 		t.Fatal("Record must latch and cancel: it did not observe a mutation")
 	}
 	entries, err := j.store.scanReceipts(context.Background(), 0, 100)
@@ -285,7 +286,7 @@ func TestCheckpointJournalPrepareFailureLatchesAndCancels(t *testing.T) {
 	if ctx.Err() == nil {
 		t.Fatal("prepare failure must cancel the run context (D7)")
 	}
-	if err := j.sealTurn(context.Background()); err == nil {
+	if _, err := j.sealTurn(context.Background()); err == nil {
 		t.Fatal("sealTurn must surface the latched failure")
 	}
 	if err := j.beginTurn(context.Background(), "next", func() {}); err == nil {
@@ -326,7 +327,7 @@ func TestCheckpointJournalSealFailureLatches(t *testing.T) {
 	if err := j.store.db.Close(); err != nil {
 		t.Fatalf("close db: %v", err)
 	}
-	if err := j.sealTurn(context.Background()); err == nil {
+	if _, err := j.sealTurn(context.Background()); err == nil {
 		t.Fatal("want seal failure on a dead store")
 	}
 	if err := j.beginTurn(context.Background(), "next", func() {}); err == nil {
@@ -501,7 +502,7 @@ func TestCheckpointQuotaWithHardeningFailureLatches(t *testing.T) {
 	if ctx.Err() == nil {
 		t.Fatal("failure must cancel the current turn")
 	}
-	if err := j.sealTurn(context.Background()); !errors.Is(err, errCheckpointQuota) {
+	if _, err := j.sealTurn(context.Background()); !errors.Is(err, errCheckpointQuota) {
 		t.Fatalf("sealTurn = %v, want quota error retained", err)
 	}
 	if err := j.beginTurn(context.Background(), "next", func() {}); err == nil {
@@ -534,7 +535,7 @@ func TestCheckpointQuotaCancelsTurnWithoutPoisoningJournal(t *testing.T) {
 	if err != nil || len(got) != 200 {
 		t.Fatalf("big.txt = %d bytes,%v want untouched 200", len(got), err)
 	}
-	serr := j.sealTurn(context.Background())
+	_, serr := j.sealTurn(context.Background())
 	if serr == nil || !errors.Is(serr, errCheckpointQuota) {
 		t.Fatalf("sealTurn = %v, want the quota refusal surfaced", serr)
 	}

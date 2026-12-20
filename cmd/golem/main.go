@@ -2050,6 +2050,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	var journal *checkpointJournal
 	undoPending := 0
+	var checkpointSum checkpointSummary
 	var verifyCmd *agenttools.VerifyCommand
 	var verifyNotice verifierNotice
 	if buildWrite {
@@ -2073,11 +2074,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		if rerr := j.recoverStartup(ctx, receipt); rerr != nil {
 			return checkpointStepError("checkpoint recovery could not finish", "golem: checkpoint recovery: %w", rerr)
 		}
-		n, ierr := cpStore.countState(ctx, checkpointUndoing)
+		sum, ierr := cpStore.countSummary(ctx)
 		if ierr != nil {
 			return checkpointStepError("the checkpoint store could not be read", "golem: checkpoint state: %w", ierr)
 		}
-		undoPending = n
+		undoPending = sum.undoing
+		checkpointSum = sum
 		mounted := wt
 		if !f.allowWrite {
 			mounted = filterAllowedTools(wt, allowTools)
@@ -2104,6 +2106,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				view.problems = append(view.problems, verifyNotice.problem)
 			}
 		}
+	} else if isREPLMode(f) {
+		checkpointSum = peekCheckpointSummary(ctx, os.Getenv, root)
 	}
 
 	// Background manager (#346): constructed when interactive -allow-exec
@@ -2412,6 +2416,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		mentionWorkspace: workspace,
 		stdinTerminal:    stdinTerm,
 		undoPending:      undoPending,
+		checkpoints:      checkpointSum,
 		summarizeModel:   summarizeModel,
 		summarizePriced:  summarizePriced,
 		routes:           routes,
