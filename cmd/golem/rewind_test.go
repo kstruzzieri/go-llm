@@ -454,6 +454,66 @@ func TestRewindInteractiveFlow(t *testing.T) {
 		}
 	})
 
+	for _, resume := range []bool{false, true} {
+		name := "new interrupted undo during selection"
+		if resume {
+			name = "interrupted undo expands during resume"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			root, data := t.TempDir(), t.TempDir()
+			ids := stageSignedCheckpoints(t, root, data, []struct{ goal, path, content string }{
+				{"older", "a.txt", "A"}, {"newer", "b.txt", "B"},
+			})
+			mark := func(id ...int64) {
+				store, err := openCheckpointStore(ctx, testGetenv(data), root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := store.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}()
+				if err := store.markUndoing(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			answers := []string{"1", "y"}
+			if resume {
+				mark(ids[1])
+				answers = []string{"y"}
+			}
+			src := &scriptedRewindSource{answers: answers, onPrompt: func(idx int, _ string) {
+				if idx == len(answers)-1 {
+					if resume {
+						mark(ids[0])
+					} else {
+						mark(ids[1], ids[0])
+					}
+				}
+			}}
+			sess := &replSession{profile: golemruntime.ProfileTrusted, root: root, getenv: testGetenv(data), stdinTerminal: true, input: src}
+			defer func() { _ = sess.closeLateMounts() }()
+			var out strings.Builder
+			_, _ = dispatchSlash(ctx, &out, sess, "/rewind")
+			if !strings.Contains(out.String(), "rewind aborted") || sess.undoPending != 2 {
+				t.Fatalf("pending = %d, output = %q", sess.undoPending, out.String())
+			}
+			for path, want := range map[string]string{"a.txt": "A", "b.txt": "B"} {
+				if got, err := os.ReadFile(filepath.Join(root, path)); err != nil || string(got) != want {
+					t.Fatalf("%s after abort = %q, %v", path, got, err)
+				}
+			}
+			sess.input = &scriptedRewindSource{answers: []string{"y"}}
+			out.Reset()
+			_, _ = dispatchSlash(ctx, &out, sess, "/rewind")
+			if !strings.Contains(out.String(), "resumed interrupted undo") || sess.undoPending != 0 {
+				t.Fatalf("fresh confirmation = %q", out.String())
+			}
+		})
+	}
+
 	t.Run("resumes interrupted undo first", func(t *testing.T) {
 		root := t.TempDir()
 		dataDir := t.TempDir()

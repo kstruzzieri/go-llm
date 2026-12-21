@@ -1094,7 +1094,7 @@ type rewindCandidate struct {
 
 type rewindBrowseResult struct {
 	completed    []rewindCandidate
-	undoingCount int
+	undoingIDs   []int64
 	openCount    int
 	unverifiable bool
 }
@@ -1119,12 +1119,12 @@ func browseRewindFromStore(ctx context.Context, store *checkpointStore, verifier
 	for _, info := range infos {
 		switch info.state {
 		case checkpointUndoing:
-			out.undoingCount++
+			out.undoingIDs = append(out.undoingIDs, info.id)
 		case checkpointOpen:
 			out.openCount++
 		}
 	}
-	if out.openCount > 0 || out.undoingCount > 0 || len(infos) == 0 {
+	if out.openCount > 0 || len(out.undoingIDs) > 0 || len(infos) == 0 {
 		return out, nil
 	}
 	ro := &checkpointJournal{store: store, verifier: verifier}
@@ -1194,7 +1194,7 @@ func browseRewindReadOnly(ctx context.Context, getenv func(string) string, root 
 			for _, info := range infos {
 				switch info.state {
 				case checkpointUndoing:
-					res.undoingCount++
+					res.undoingIDs = append(res.undoingIDs, info.id)
 				case checkpointOpen:
 					res.openCount++
 				}
@@ -1232,45 +1232,20 @@ func formatRewindPaths(paths []string) string {
 	return s
 }
 
-// resumeInterruptedUndo resumes any pending undoing checkpoints before new
-// rewind selections may proceed.
-func (j *checkpointJournal) resumeInterruptedUndo(ctx context.Context, out io.Writer) bool {
-	interrupted, err := j.store.undoingGroups(ctx)
-	if err != nil {
-		_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoints could not be read"))
-		return false
-	}
-	if len(interrupted) == 0 {
-		_, _ = fmt.Fprintln(out, "no interrupted undo pending")
-		return false
-	}
-	if j.restoreGroups(ctx, out, interrupted) {
-		_, _ = fmt.Fprintln(out, "resumed interrupted undo; run /rewind again to select a checkpoint")
-		return true
-	}
-	return false
-}
-
-// rewindGroups resumes any interrupted undo first, otherwise revalidates that
-// the newest completed checkpoints in the leased store match wantIDs in exact
-// order before restoring them.
-func (j *checkpointJournal) rewindGroups(ctx context.Context, out io.Writer, wantIDs []int64) bool {
-	interrupted, err := j.store.undoingGroups(ctx)
-	if err != nil {
-		_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoints could not be read"))
-		return false
-	}
-	if len(interrupted) > 0 {
-		if j.restoreGroups(ctx, out, interrupted) {
-			_, _ = fmt.Fprintln(out, "resumed interrupted undo; run /rewind again to select a checkpoint")
-			return true
-		}
-		return false
-	}
+// rewindGroups checks the exact newest-first selection under the writer lease.
+// Only a separate resume confirmation authorizes restoring interrupted groups.
+func (j *checkpointJournal) rewindGroups(ctx context.Context, out io.Writer, wantIDs []int64, resume bool) bool {
 	if len(wantIDs) == 0 {
 		return false
 	}
-	groups, err := j.store.newestCompleted(ctx, len(wantIDs))
+	groups, err := j.store.undoingGroups(ctx)
+	if err == nil && !resume {
+		if len(groups) > 0 {
+			_, _ = fmt.Fprintln(out, "rewind aborted: interrupted undo detected; run /rewind again to confirm resume")
+			return false
+		}
+		groups, err = j.store.newestCompleted(ctx, len(wantIDs))
+	}
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoints could not be read"))
 		return false
@@ -1285,5 +1260,9 @@ func (j *checkpointJournal) rewindGroups(ctx context.Context, out io.Writer, wan
 			return false
 		}
 	}
-	return j.restoreGroups(ctx, out, groups)
+	ok := j.restoreGroups(ctx, out, groups)
+	if ok && resume {
+		_, _ = fmt.Fprintln(out, "resumed interrupted undo; run /rewind again to select a checkpoint")
+	}
+	return ok
 }

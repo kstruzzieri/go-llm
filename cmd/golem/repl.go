@@ -1583,8 +1583,8 @@ func handleRewind(ctx context.Context, out io.Writer, sess *replSession, fields 
 		return
 	}
 
-	if browse.undoingCount > 0 {
-		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /rewind must resume it first\n", browse.undoingCount)
+	if len(browse.undoingIDs) > 0 {
+		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /rewind must resume it first\n", len(browse.undoingIDs))
 		answer, answered, aborted := readRewindAnswer(ctx, sess, out, "Resume interrupted undo now? [y/N] ")
 		if aborted {
 			return
@@ -1597,7 +1597,7 @@ func handleRewind(ctx context.Context, out io.Writer, sess *replSession, fields 
 			_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
 			return
 		}
-		sess.journal.resumeInterruptedUndo(ctx, out)
+		sess.journal.rewindGroups(ctx, out, browse.undoingIDs, true)
 		sess.refreshCheckpoints(ctx)
 		return
 	}
@@ -1667,7 +1667,7 @@ func handleRewind(ctx context.Context, out io.Writer, sess *replSession, fields 
 	for i, c := range chosen {
 		wantIDs[i] = c.id
 	}
-	sess.journal.rewindGroups(ctx, out, wantIDs)
+	sess.journal.rewindGroups(ctx, out, wantIDs, false)
 	sess.refreshCheckpoints(ctx)
 }
 
