@@ -183,6 +183,15 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		err        error
 	)
 	if sess.journal != nil {
+		// A latched journal refuses every turn until golem restarts. Mounting
+		// writes on one a failed /rewind left behind would block the read-only
+		// chat that still works, with no way back: this command is one-way.
+		if ferr := sess.journal.fatalErr(); ferr != nil {
+			fail(turnLine{"", "the checkpoint journal stopped after an earlier failure"},
+				newIndexRefusal([]string{"the checkpoint journal stopped after an earlier failure; restart golem to enable writes"},
+					"golem: checkpoint journal disabled by an earlier failure: %w", ferr), nil)
+			return
+		}
 		journal = sess.journal
 		store = journal.store
 		writeTools = agenttools.NewMutatingTools(journal.ws, journal)
