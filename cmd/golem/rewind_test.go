@@ -693,6 +693,9 @@ func TestRewindInteractiveFlow(t *testing.T) {
 		if !strings.Contains(got, "rewind failed:") || strings.Contains(got, "recovery finished") {
 			t.Fatalf("expected recovery failure without false success, got:\n%s", got)
 		}
+		if sess.checkpoints.state != checkpointSummaryAvailable || sess.checkpoints.open != 1 {
+			t.Fatalf("counts after failed recovery = %+v, want the store's open=1", sess.checkpoints)
+		}
 	})
 
 	t.Run("rewind-only journal does not block subsequent read-only turns", func(t *testing.T) {
@@ -739,15 +742,31 @@ func TestRewindInteractiveFlow(t *testing.T) {
 			t.Fatalf("read-only turn after /rewind failed: res=%+v err=%v out=%q", res, err, out.String())
 		}
 
-		// Once /allow-write mounts write tools, the session arms the journal for turns again.
+		// A latched journal would block every turn once writes mount, so
+		// /allow-write refuses it and read-only chat keeps working.
+		out.Reset()
+		_, _ = dispatchSlash(ctx, &out, sess, "/allow-write")
+		if sess.allowWrite || !sess.rewindOnlyJournal || !strings.Contains(out.String(), "writes not enabled: ") || !strings.Contains(out.String(), "restart golem") {
+			t.Fatalf("/allow-write on a latched journal: allowWrite=%v rewindOnly=%v out=%q", sess.allowWrite, sess.rewindOnlyJournal, out.String())
+		}
+		out.Reset()
+		if res, err := runOnce(ctx, &out, nil, sess, "still inspect", nil); err != nil || res.Answer != "read-only ok" {
+			t.Fatalf("read-only turn after refused /allow-write: res=%+v err=%v out=%q", res, err, out.String())
+		}
+
+		// On a healthy journal /allow-write mounts write tools and arms it for
+		// turns again, so the interrupted undo blocks the next one.
+		sess.journal.mu.Lock()
+		sess.journal.fatal = nil
+		sess.journal.mu.Unlock()
 		out.Reset()
 		_, _ = dispatchSlash(ctx, &out, sess, "/allow-write")
 		if !sess.allowWrite || sess.rewindOnlyJournal {
 			t.Fatalf("after /allow-write: allowWrite=%v rewindOnly=%v out=%q", sess.allowWrite, sess.rewindOnlyJournal, out.String())
 		}
 		out.Reset()
-		if _, err := runOnce(ctx, &out, nil, sess, "write turn", nil); err == nil {
-			t.Fatal("expected latched write journal to block turn once /allow-write mounted write tools")
+		if _, err := runOnce(ctx, &out, nil, sess, "write turn", nil); !errors.Is(err, errInterruptedUndoPending) {
+			t.Fatalf("write turn with an interrupted undo: err=%v, want errInterruptedUndoPending", err)
 		}
 	})
 

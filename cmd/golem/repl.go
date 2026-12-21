@@ -1594,11 +1594,13 @@ func handleRewind(ctx context.Context, out io.Writer, sess *replSession, fields 
 			}
 		} else {
 			receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
-			if err := sess.journal.recoverStartup(ctx, receipt); err != nil {
+			err := sess.journal.recoverStartup(ctx, receipt)
+			// Recount on failure too: a seal can land and still report one.
+			sess.refreshCheckpoints(ctx)
+			if err != nil {
 				_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("checkpoint recovery could not finish"))
 				return
 			}
-			sess.refreshCheckpoints(ctx)
 		}
 		_, _ = fmt.Fprintln(out, "recovery finished; run /rewind again to select a checkpoint")
 		return
