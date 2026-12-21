@@ -238,6 +238,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	if ownedStore != nil {
 		sess.journal, sess.lateStore = journal, ownedStore
 	}
+	sess.rewindOnlyJournal = false
 	sess.allowWrite = true
 	// The command lands in the slot the REPL orchestrator was built with.
 	// Accepts above means Set should not refuse it now; if it ever does, the

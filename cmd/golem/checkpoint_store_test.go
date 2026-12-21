@@ -2192,4 +2192,52 @@ func TestPeekCheckpointSummary(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("unix refuses symlinked checkpoint directory before locking", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix symlink checks")
+		}
+		t.Parallel()
+		root := t.TempDir()
+		dataDir := t.TempDir()
+		getenv := testGetenv(dataDir)
+
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbPath := s.dbPath
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Move the real checkpoints directory aside and replace it with a symlink.
+		cpDir := filepath.Dir(dbPath)
+		realDir := filepath.Join(t.TempDir(), "real-checkpoints")
+		if err := os.Rename(cpDir, realDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDir, cpDir); err != nil {
+			t.Fatal(err)
+		}
+		// Hold an exclusive lock on the target .lock file: if withCheckpointSnapshot
+		// called acquireSharedFlockIfExists before validating leafDir, it would
+		// return checkpointSnapshotBusy instead of checkpointSnapshotUnavailable.
+		excl, err := acquireFlockLease(filepath.Join(realDir, filepath.Base(dbPath)+".lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = excl.Close() }()
+
+		status, snapErr := withCheckpointSnapshot(ctx, getenv, root, func(*checkpointStore) error {
+			t.Fatal("snapshot callback should not run for symlinked directory")
+			return nil
+		})
+		if status != checkpointSnapshotUnavailable {
+			t.Fatalf("withCheckpointSnapshot(symlink dir) status = %v (err=%v), want checkpointSnapshotUnavailable", status, snapErr)
+		}
+		if snapErr == nil || errors.Is(snapErr, errIndexWriterLeaseHeld) {
+			t.Fatalf("withCheckpointSnapshot(symlink dir) err = %v, want unsafe-directory refusal before locking", snapErr)
+		}
+	})
 }
