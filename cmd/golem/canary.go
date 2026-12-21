@@ -107,6 +107,24 @@ func (b *canaryBinding) needsRenewal() bool {
 	return b.renewalRequired
 }
 
+func (b *canaryBinding) configuredInterceptor() agent.Interceptor {
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.configured
+}
+
+func (b *canaryBinding) setConfigured(ic agent.Interceptor) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.configured = ic
+}
+
 // renewCanary publishes the prompt before the matching detector, between turns.
 // Any failure leaves the prior activation and its burned state untouched.
 

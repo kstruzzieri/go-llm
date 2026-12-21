@@ -80,5 +80,9 @@
     "embedding": "embedding",
     "agent": "agent",
     "analysis": "general"
+  },
+  "golem": {
+    "dispatch": true,
+    "delegate": false
   }
 }

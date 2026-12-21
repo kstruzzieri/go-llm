@@ -175,6 +175,11 @@ func buildConfigMarkdown(
 
 	fmt.Fprintf(&b, "\n## Catalog & Extensions\n\n")
 	fmt.Fprintf(&b, "- **Profiles available:** %d", len(catalog.Profiles))
+	if catalog.ActiveProfileID != "" {
+		fmt.Fprintf(&b, " (active default: `%s`)", workbenchfmt.Cell(catalog.ActiveProfileID))
+	} else if catalog.ActiveProfileDiagnostic != nil {
+		fmt.Fprintf(&b, " (active default diagnostic: `%s`)", catalog.ActiveProfileDiagnostic.Code)
+	}
 	if catalog.StoreDiagnostic != nil {
 		fmt.Fprintf(&b, " (store diagnostic: `%s`)", catalog.StoreDiagnostic.Code)
 	}

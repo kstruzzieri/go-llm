@@ -113,6 +113,16 @@ func (d *Document) RemoveRole(role string) error {
 				}
 			}
 		}
+		if a.Golem != nil {
+			if a.Golem.DispatchRole == role {
+				return diagWrap(CodeRoleInUse, SubjectRole, role,
+					fmt.Errorf("config: remove role %q: still referenced by golem.dispatch_role", role))
+			}
+			if a.Golem.DelegateRole == role {
+				return diagWrap(CodeRoleInUse, SubjectRole, role,
+					fmt.Errorf("config: remove role %q: still referenced by golem.delegate_role", role))
+			}
+		}
 		if survivor, field := selectorStateDrop(a, role); survivor != "" {
 			return diagWrap(CodeRoleInUse, SubjectRole, survivor,
 				fmt.Errorf("config: remove role %q: still supplies selector-wide %s used by role %q", role, field, survivor))

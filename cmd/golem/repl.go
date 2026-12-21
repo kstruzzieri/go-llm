@@ -22,10 +22,12 @@ import (
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/consult"
 	"github.com/kstruzzieri/go-llm/conversation"
+	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/profiles"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
 	"modernc.org/sqlite"
@@ -35,19 +37,27 @@ import (
 // replSession holds the per-process state the REPL needs.
 type replSession struct {
 	// profile is the resolved permission profile the runtime was built with (#387).
-	profile         golemruntime.Profile
-	commandsDir     string
-	recipes         map[string]recipe.Recipe
-	recipeHint      *recipeInvocationHint
-	recipeExec      *recipeExecutionHint
-	secretMatcher   func(string) bool
-	mentionRunGH    func(ctx context.Context, args ...string) ([]byte, bool, error)
-	canary          *canaryBinding
-	orch            *agent.Orchestrator
-	runtime         *golemruntime.Runtime
-	newOrchestrator func() *agent.Orchestrator
-	tools           []agent.Tool
-	baseSystem      string
+	profile             golemruntime.Profile
+	cliFlags            flags                                                       // startup normalized CLI flags prior to GolemDefaults merge
+	activeProfileID     profiles.ID                                                 // currently active Model Profile ID, or "" if loaded from models.json/configless
+	golemDefaults       *config.GolemDefaults                                       // advisory defaults from the currently loaded config/profile
+	capProfileStore     fingerprint.Store                                           // shared fingerprint profile store for /use bundle bootstrap
+	capEvidenceLog      func(func(string) (string, bool)) fingerprint.EvidenceStore // shared capability evidence log binder for /use
+	summarizer          *swappableSummarizer                                        // atomic runtime summarizer handle retargeted on /use
+	sessionRemoteGrants map[remoteGrantKey]bool                                     // structured remote consent reused across /use; cleared on /grants clear
+	switchedBundles     []*providerbootstrap.Bundle                                 // bundles built by /use; closed on process exit
+	commandsDir         string
+	recipes             map[string]recipe.Recipe
+	recipeHint          *recipeInvocationHint
+	recipeExec          *recipeExecutionHint
+	secretMatcher       func(string) bool
+	mentionRunGH        func(ctx context.Context, args ...string) ([]byte, bool, error)
+	canary              *canaryBinding
+	orch                *agent.Orchestrator
+	runtime             *golemruntime.Runtime
+	newOrchestrator     func() *agent.Orchestrator
+	tools               []agent.Tool
+	baseSystem          string
 	// Mid-session mounting (#372). root is the canonical workspace root the
 	// gated tools are built over; sysInputs are the composition inputs behind
 	// baseSystem (invariant: baseSystem == composeSystem(sysInputs); the
@@ -131,6 +141,7 @@ type replSession struct {
 	// verifier) is built with it.
 	screenBudget     time.Duration
 	maxSteps         int
+	startupMaxSteps  int
 	maxStepsExplicit bool
 	// startupBudget is the budget resolved at startup. It is IMMUTABLE and
 	// exists only for the AgentFlow planner/driver, which freeze their own
@@ -692,6 +703,9 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (displayMaxSteps int, turnMaxSteps int) {
 	displayMaxSteps = sess.maxSteps
 	if execHint == nil || execHint.maxSteps <= 0 {
+		if sess.maxSteps > 0 && sess.startupMaxSteps > 0 && sess.maxSteps != sess.startupMaxSteps {
+			return displayMaxSteps, sess.maxSteps
+		}
 		return displayMaxSteps, 0
 	}
 	capped := min(execHint.maxSteps, recipe.MaxStepsLimit)
@@ -1278,6 +1292,10 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleConsult(ctx, out, sess, line)
 	case "/model":
 		handleModel(ctx, out, sess, fields)
+	case "/use":
+		handleUse(ctx, out, sess, fields)
+	case "/profile":
+		handleProfileDisambiguation(out)
 	case "/status":
 		handleStatus(out, sess)
 	case "/undo":
@@ -1378,8 +1396,13 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 		case len(fields) == 2 && fields[1] == "clear":
 			sess.grants.clear()
+			revokedDest := len(sess.sessionRemoteGrants) > 0
+			sess.sessionRemoteGrants = nil
 			if sess.destAdmission != nil {
 				sess.destAdmission.revoke()
+				revokedDest = true
+			}
+			if revokedDest {
 				_, _ = fmt.Fprintln(out, "session grants cleared (destination grants revoked)")
 			} else {
 				_, _ = fmt.Fprintln(out, "session grants cleared")
@@ -1850,6 +1873,8 @@ const golemHelp = `commands:
   /tools         list registered tools and their effect class
   /model [set <role|name>]
                  show the selected model chain, ceiling, thinking, and last routed model; set switches the model for the rest of this process
+  /use [<profile-id> | --default <profile-id>]
+                 list Model Profiles, switch the current session's Model Profile, or switch and persist it as the default
   /consult <name> <prompt>
                  ask a configured external consultant; the admitted answer is shown and staged as fenced advice for the next goal only
   /consult drop  discard staged advice without clearing history or grants

@@ -111,9 +111,11 @@ type ActiveConfig struct {
 
 // ProfileCatalog holds Active + Curated + User profiles and store health.
 type ProfileCatalog struct {
-	StoreDiagnostic   *DiagnosticView `json:"store_diagnostic,omitempty"`
-	ProfilesTruncated bool            `json:"profiles_truncated"`
-	Profiles          []ProfileView   `json:"profiles"`
+	ActiveProfileID         string          `json:"active_profile_id,omitempty"`
+	ActiveProfileDiagnostic *DiagnosticView `json:"active_profile_diagnostic,omitempty"`
+	StoreDiagnostic         *DiagnosticView `json:"store_diagnostic,omitempty"`
+	ProfilesTruncated       bool            `json:"profiles_truncated"`
+	Profiles                []ProfileView   `json:"profiles"`
 }
 
 // ProfileView is one selectable profile card with providers, roles, and models.

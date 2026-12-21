@@ -28,6 +28,7 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/mcpclient"
+	"github.com/kstruzzieri/go-llm/profiles"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 	"github.com/kstruzzieri/go-llm/rag"
@@ -37,6 +38,8 @@ type flags struct {
 	version             bool // -version: print build identity and exit
 	verbose             bool // -v: print startup details
 	configPath          string
+	useProfile          string
+	useProfileSet       bool
 	root                string
 	prompt              string
 	promptSet           bool // -p was passed (distinguishes an explicit empty prompt)
@@ -47,6 +50,7 @@ type flags struct {
 	noCapProbe          bool
 	ragDB               string
 	maxSteps            int
+	maxStepsSet         bool
 	inputCeiling        int
 	outputReserve       int
 	noColor             bool
@@ -59,9 +63,13 @@ type flags struct {
 	strictApproval      bool // -strict-approval: suspend reusable approvals once a conversation is exposed (#584)
 	scratch             bool
 	delegate            bool
+	delegateSet         bool
 	delegateRole        string
+	delegateRoleSet     bool
 	dispatch            bool
+	dispatchSet         bool
 	dispatchRole        string
+	dispatchRoleSet     bool
 	interceptors        bool // -interceptors: full content chain on top of the always-on guards (#514/#439/#575)
 	mcpStdio            stringSliceFlag
 	mcpHTTP             stringSliceFlag
@@ -172,6 +180,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.version, "version", false, "print golem build version and exit")
 	fs.BoolVar(&f.verbose, "v", false, "print startup details (sessions, memory, guards, model chain, permissions)")
 	fs.StringVar(&f.configPath, "config", "", "path to models.json (default: auto-discover)")
+	fs.StringVar(&f.useProfile, "use", "", "Model Profile ID to use for this run (e.g. curated/local or user/<name>; mutually exclusive with -config)")
 	fs.StringVar(&f.root, "root", ".", "workspace root the tools are scoped to")
 	fs.StringVar(&f.ollamaURL, "ollama-url", "", "override Ollama base URL")
 	fs.StringVar(&f.baseURL, "base-url", "", "override the openai-compat backend base URL for the active model route (server root, without /v1); used exactly as given, disables discovery")
@@ -293,6 +302,18 @@ func parseFlags(args []string) (flags, error) {
 			f.sandboxNetworkSet = true
 		case "credential-screen-budget":
 			f.screenBudgetSet = true
+		case "use":
+			f.useProfileSet = true
+		case "max-steps":
+			f.maxStepsSet = true
+		case "dispatch":
+			f.dispatchSet = true
+		case "dispatch-role":
+			f.dispatchRoleSet = true
+		case "delegate":
+			f.delegateSet = true
+		case "delegate-role":
+			f.delegateRoleSet = true
 		}
 	})
 	return f, nil
@@ -329,6 +350,17 @@ func validateFlags(f flags) error {
 	}
 	if err := validateSandboxFlags(f); err != nil {
 		return err
+	}
+	if f.useProfileSet && strings.TrimSpace(f.useProfile) == "" {
+		return golemText("golem: -use requires a Model Profile ID (e.g. curated/local)")
+	}
+	if f.useProfile != "" && f.configPath != "" {
+		return golemText("golem: -use and -config are mutually exclusive")
+	}
+	if f.useProfile != "" {
+		if _, err := profiles.ParseID(f.useProfile); err != nil {
+			return golemText("golem: -use must be a valid Model Profile ID (curated/<slug> or user/<slug>)")
+		}
 	}
 	if f.screenBudgetSet && (f.screenBudget < agenttools.MinCredentialScreenBudget || f.screenBudget > agenttools.MaxCredentialScreenBudget) {
 		text := fmt.Sprintf("golem: -credential-screen-budget %s is outside %s to %s", f.screenBudget, agenttools.MinCredentialScreenBudget, agenttools.MaxCredentialScreenBudget)
@@ -739,19 +771,7 @@ func startupMCPLine(attached, configured int, blocked []string) string {
 // first, before the detectors), the full default chain, and the canary.
 // Never empty.
 func interceptorsFor(f flags, canary *canaryBinding) []agent.Interceptor {
-	if !f.interceptors {
-		return defaultGuards()
-	}
-	if canary == nil {
-		// An omitted binding fails at ForRun instead of silently losing policy.
-		canary = &canaryBinding{}
-	}
-	var chain []agent.Interceptor
-	if canary.configured != nil {
-		chain = append(chain, canary.configured)
-	}
-	chain = append(chain, interceptor.Defaults()...)
-	return append(chain, canary)
+	return interceptorsForWith(f, canary, canary.configuredInterceptor())
 }
 
 // defaultGuards is Golem's always-on subset of interceptor.Defaults (#575 D2,
@@ -1193,11 +1213,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return runOps(context.Background(), args[1:], stdin, stdout, stderr)
 		case "source":
 			return runSource(context.Background(), args[1:], stdin, stdout, stderr)
+		case "use":
+			return runUse(context.Background(), args[1:], stdout, stderr)
 		case "workbench":
 			return runWorkbench(context.Background(), args[1:], stdin, stdout, stderr)
 		default:
 			// Unquoted: the argument may be a pasted secret.
-			return golemText("unknown command (did you mean \"audit\", \"index\", \"models\", \"ops\", \"source\", \"workbench\", or \"mcp\"?)")
+			return golemText("unknown command (did you mean \"audit\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)")
 		}
 	}
 
@@ -1270,6 +1292,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// runtime receive; validateFlags already rejected bad values.
 	sandbox := resolveSandbox(f)
 	f = applyProfileGates(f, profile, sandbox)
+	cliFlags := f
 	if p := feedbackNoRagProblem(f); p != nil {
 		view.problems = append(view.problems, *p)
 	}
@@ -1333,11 +1356,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// headless surface; the classification stops at these pure-config sites —
 	// provider bootstrap, discovery, and probing below stay exit 1 (a provider
 	// failure is never caller misuse).
-	cfg, origin, err := loadConfig(f.configPath)
+	cfg, origin, activeProfileID, err := loadStartupConfig(ctx, f, isREPLMode(f) && stdinTerm)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
 	warnLiteralAPIKeys(stderr, spacer, cfg)
+	// #943 / ADR 0003: merge advisory profile "golem" defaults AFTER Runtime
+	// Profile and sandbox are resolved from explicit CLI flags, and BEFORE
+	// route planning and destination admission.
+	var defaultNotices []attentionEntry
+	f, defaultNotices = applyGolemDefaults(f, cfg, profile, sandbox)
+	view.problems = append(view.problems, defaultNotices...)
 	loaded := cfg != nil
 	autoDBPath, autoWorkspaceID, autoErr := indexDBPathForWorkspace(os.Getenv, root)
 
@@ -1443,15 +1472,16 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	interactive := destinationAdmissionInteractive(f, stdinTerm)
 	keySources := keySourceLines(cfg)
 	adm, err := newDestinationAdmission(destinationAdmissionConfig{
-		Gate:        gate,
-		Edges:       netPlan.Edges,
-		AllowFlags:  f.allowDestinations,
-		Interactive: interactive,
-		PromptYN:    startupPromptYN(stdin, stderr),
-		Out:         stderr,
-		KeySources:  keySources,
-		NoColor:     f.noColor,
-		Spacer:      spacer,
+		Gate:             gate,
+		Edges:            netPlan.Edges,
+		AllowFlags:       f.allowDestinations,
+		Interactive:      interactive,
+		PromptYN:         startupPromptYN(stdin, stderr),
+		Out:              stderr,
+		KeySources:       keySources,
+		RemoteIdentities: remoteGrantIdentities(cfg),
+		NoColor:          f.noColor,
+		Spacer:           spacer,
 	})
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
@@ -1607,12 +1637,14 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// answers, and still opens the store for a derived input ceiling.
 	var evidenceLog fingerprint.EvidenceStore
 	var profileStore fingerprint.Store
+	var capEvidenceFactory func(func(string) (string, bool)) fingerprint.EvidenceStore
 	capStatus := fingerprint.StoreDisabled
 	if !f.noCapProbe || f.inputCeiling <= 0 {
 		capHandle, capIssue := openCapProbeStore(startupCtx, os.Getenv, root)
 		if capHandle != nil {
 			capStatus = capHandle.Status()
 			profileStore = capHandle.Profiles()
+			capEvidenceFactory = capHandle.AutomaticProbeLog
 			if !f.noCapProbe {
 				evidenceLog = capHandle.AutomaticProbeLog(func(name string) (string, bool) {
 					pc, ok := eff.Config().Providers[name]
@@ -2033,6 +2065,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		if sess == nil {
 			return
 		}
+		for _, b := range sess.switchedBundles {
+			_ = b.Close()
+		}
 		// The ledger event fires only when a late resource actually existed,
 		// so sessions that never mounted keep their exact shutdown sequence.
 		hadLate := sess.lateStore != nil || sess.lateManager != nil
@@ -2359,11 +2394,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 
 	budget := prep.budget
+	var summarizerHolder *swappableSummarizer
 	var summarizer conversation.Summarizer
 	if !f.noCompress {
-		summarizer = agent.NewRouterSummarizerWithUsage(bundle.Router, summarizeChain, func(model string, u provider.Usage) {
+		summarizerHolder = newSwappableSummarizer(agent.NewRouterSummarizerWithUsage(bundle.Router, summarizeChain, func(model string, u provider.Usage) {
 			usage.addSide("summarize", model, u)
-		})
+		}))
+		summarizer = summarizerHolder.Summarize
 	}
 	runtime, err := golemruntime.New(ctx, golemruntime.Options{
 		Root:     root,
@@ -2403,9 +2440,19 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if f.promptSet {
 		renderOut = stderr
 	}
+	var startupGolemDefaults *config.GolemDefaults
+	if cfg != nil {
+		startupGolemDefaults = cfg.Golem
+	}
 	sess = &replSession{
 		notice:           func(line string) { _, _ = fmt.Fprintln(stderr, line) },
 		profile:          profile,
+		cliFlags:         cliFlags,
+		activeProfileID:  activeProfileID,
+		golemDefaults:    startupGolemDefaults,
+		capProfileStore:  profileStore,
+		capEvidenceLog:   capEvidenceFactory,
+		summarizer:       summarizerHolder,
 		canary:           canary,
 		orch:             orch,
 		runtime:          runtime,
@@ -2432,7 +2479,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		sandbox:          sandbox,
 		screenBudget:     f.screenBudget,
 		maxSteps:         f.maxSteps,
-		maxStepsExplicit: f.maxSteps > 0,
+		maxStepsExplicit: cliFlags.maxStepsSet && cliFlags.maxSteps > 0,
 		secretMatcher:    bundle.SecretMatcher,
 		startupBudget:    budget,
 		color:            colorEnabled(renderOut, f.noColor),
@@ -2510,6 +2557,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if sess.maxSteps == 0 {
 		sess.maxSteps = 16 // mirror agent defaultMaxSteps so the footer's k/max is accurate
 	}
+	sess.startupMaxSteps = sess.maxSteps
 	if lineSourceModeFor(f) == sourceREPL {
 		if base, err := os.UserConfigDir(); err == nil {
 			sess.commandsDir = golemmeta.CommandsDir(base)

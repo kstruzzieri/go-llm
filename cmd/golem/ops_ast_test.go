@@ -269,7 +269,7 @@ var opsForbiddenIdent = []string{
 	"SetRoleModel", "AddRoleModel", "ForkRoleModel", "RemoveRole",
 	"BindUseCase", "UnbindUseCase", "SetRoleOverrides",
 	// profiles writers
-	"SaveAs", "Export",
+	"SaveAs", "Export", "SetActive", "ClearActive",
 	// signing creation / signing / HMAC
 	"LoadOrCreateEd25519", "LoadOrCreateHMAC", "SignMutationReceipt",
 	"GenerateEd25519", "NewEd25519Signer", "LoadHMAC", "NewHMAC",
