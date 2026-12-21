@@ -609,6 +609,148 @@ func TestRewindInteractiveFlow(t *testing.T) {
 		}
 	})
 
+	t.Run("recovers open turn when session already holds journal", func(t *testing.T) {
+		ctx := context.Background()
+		root := t.TempDir()
+		dataDir := t.TempDir()
+		s, err := openCheckpointStore(ctx, testGetenv(dataDir), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		wt, j, err := buildWriteTools(root, s, testGetenv(dataDir), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = beginTestTurn(t, j, "unsealed turn")
+		if res := applyTool(t, wt, "write_file", map[string]any{"path": "a.txt", "content": "A1\n"}); res.IsError {
+			t.Fatal(res.Content)
+		}
+
+		sess := &replSession{
+			profile:       golemruntime.ProfileTrusted,
+			root:          root,
+			getenv:        testGetenv(dataDir),
+			stdinTerminal: true,
+			journal:       j,
+			allowWrite:    true,
+			input:         &scriptedRewindSource{answers: []string{"y"}},
+		}
+		var out strings.Builder
+		_, _ = dispatchSlash(ctx, &out, sess, "/rewind")
+		if !strings.Contains(out.String(), "recovery finished; run /rewind again to select a checkpoint") {
+			t.Fatalf("live-journal recovery output = %q", out.String())
+		}
+		if sess.checkpoints.open != 0 || sess.checkpoints.completed != 1 {
+			t.Fatalf("post-recovery checkpoints = %+v, want open=0 completed=1", sess.checkpoints)
+		}
+
+		// A second /rewind must now list and restore the recovered checkpoint instead of looping on recovery.
+		sess.input = &scriptedRewindSource{answers: []string{"1", "y"}}
+		out.Reset()
+		_, _ = dispatchSlash(ctx, &out, sess, "/rewind")
+		if !strings.Contains(out.String(), "undid a.txt") {
+			t.Fatalf("post-recovery /rewind did not restore a.txt:\n%s", out.String())
+		}
+		if _, err := os.Stat(filepath.Join(root, "a.txt")); !os.IsNotExist(err) {
+			t.Fatalf("a.txt survived rewind after recovery: %v", err)
+		}
+	})
+
+	t.Run("reports recovery failure when live journal cannot recover open turn", func(t *testing.T) {
+		ctx := context.Background()
+		root := t.TempDir()
+		dataDir := t.TempDir()
+		s, err := openCheckpointStore(ctx, testGetenv(dataDir), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		_, j, err := buildWriteTools(root, s, testGetenv(dataDir), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Insert an unsigned open checkpoint row so recoverStartup fails closed.
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO checkpoints (created_at, goal, state) VALUES ('2026-01-01T00:00:00Z', 'broken', 'open')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO checkpoint_files (checkpoint_id, path, prior_content, prior_hash, existed, after_hash, summary, at, applied, restored) VALUES (1, 'a.txt', NULL, '', 0, 'abc', 'write', '2026-01-01T00:00:00Z', 0, 0)`); err != nil {
+			t.Fatal(err)
+		}
+
+		sess := &replSession{
+			profile:       golemruntime.ProfileTrusted,
+			root:          root,
+			getenv:        testGetenv(dataDir),
+			stdinTerminal: true,
+			journal:       j,
+			allowWrite:    true,
+			input:         &scriptedRewindSource{answers: []string{"y"}},
+		}
+		var out strings.Builder
+		_, _ = dispatchSlash(ctx, &out, sess, "/rewind")
+		got := out.String()
+		if !strings.Contains(got, "rewind failed:") || strings.Contains(got, "recovery finished") {
+			t.Fatalf("expected recovery failure without false success, got:\n%s", got)
+		}
+	})
+
+	t.Run("rewind-only journal does not block subsequent read-only turns", func(t *testing.T) {
+		ctx := context.Background()
+		root := t.TempDir()
+		sess := newMountSession(t, &captureCaller{answer: "read-only ok"}, root)
+		defer func() { _ = sess.closeLateMounts() }()
+		dataDir := os.Getenv("XDG_DATA_HOME")
+		ids := stageSignedCheckpoints(t, root, dataDir, []struct {
+			goal, path, content string
+		}{
+			{"turn 1", "a.txt", "A1\n"},
+			{"turn 2", "b.txt", "B1\n"},
+		})
+		// Trigger a /rewind that acquires sess.journal (without mounting writes) and leaves an interrupted undo.
+		src := &scriptedRewindSource{
+			answers: []string{"1", "y"},
+			onPrompt: func(idx int, _ string) {
+				if idx == 1 {
+					store, err := openCheckpointStore(ctx, testGetenv(dataDir), root)
+					if err != nil {
+						t.Errorf("open store: %v", err)
+						return
+					}
+					defer func() { _ = store.Close() }()
+					if err := store.markUndoing(ctx, []int64{ids[1]}); err != nil {
+						t.Errorf("markUndoing: %v", err)
+					}
+				}
+			},
+		}
+		sess.input = src
+		var out strings.Builder
+		_, _ = dispatchSlash(ctx, &out, sess, "/rewind")
+		if sess.journal == nil || !sess.rewindOnlyJournal || sess.allowWrite {
+			t.Fatalf("post-rewind state = journal:%v rewindOnly:%v allowWrite:%v", sess.journal != nil, sess.rewindOnlyJournal, sess.allowWrite)
+		}
+
+		// Even with an interrupted undo and a latched journal error, read-only turns must still run while write tools are unmounted.
+		sess.journal.latch(errors.New("latched failure"))
+		out.Reset()
+		res, err := runOnce(ctx, &out, nil, sess, "just inspect", nil)
+		if err != nil || res.Answer != "read-only ok" {
+			t.Fatalf("read-only turn after /rewind failed: res=%+v err=%v out=%q", res, err, out.String())
+		}
+
+		// Once /allow-write mounts write tools, the session arms the journal for turns again.
+		out.Reset()
+		_, _ = dispatchSlash(ctx, &out, sess, "/allow-write")
+		if !sess.allowWrite || sess.rewindOnlyJournal {
+			t.Fatalf("after /allow-write: allowWrite=%v rewindOnly=%v out=%q", sess.allowWrite, sess.rewindOnlyJournal, out.String())
+		}
+		out.Reset()
+		if _, err := runOnce(ctx, &out, nil, sess, "write turn", nil); err == nil {
+			t.Fatal("expected latched write journal to block turn once /allow-write mounted write tools")
+		}
+	})
+
 	t.Run("errConsentNotShown records sess.consentNotShown", func(t *testing.T) {
 		root := t.TempDir()
 		dataDir := t.TempDir()

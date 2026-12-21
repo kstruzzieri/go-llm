@@ -169,10 +169,11 @@ type replSession struct {
 	// main.go sets it from f.interceptors, the same flags value interceptorsFor
 	// branches on when newOrchestratorFactory builds sess.orch's chain; any
 	// future writer must keep the two on one source.
-	consultants    map[string]consult.Consultant
-	interceptorsOn bool
-	advisory       *agent.Advisory
-	journal        *checkpointJournal // nil unless -allow-write enabled writes
+	consultants       map[string]consult.Consultant
+	interceptorsOn    bool
+	advisory          *agent.Advisory
+	journal           *checkpointJournal // nil unless writes or /rewind opened the store
+	rewindOnlyJournal bool               // true when /rewind opened journal without mounted write tools
 	// bgManager owns every background command (#346). nil => background exec
 	// disabled (-allow-exec absent or non-interactive mode). Process-scoped by
 	// the interactive-process-scope policy: /new, /clear, and successful
@@ -775,8 +776,8 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// before any telemetry sink opens for a run that will never happen;
 	// slash commands remain usable. Read-only recipe turns cannot mutate files,
 	// so they skip arming the write journal.
-	if sess.journal != nil && !turnReadOnly {
-		if jerr := sess.journal.beginTurn(runCtx, line, cancel); jerr != nil {
+	if tj := sess.turnJournal(); tj != nil && !turnReadOnly {
+		if jerr := tj.beginTurn(runCtx, line, cancel); jerr != nil {
 			if canaryAborted(jerr) {
 				sess.canary.burn()
 			}
@@ -902,9 +903,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		savedCP footerCheckpoint
 		sealErr error
 	)
-	if sess.journal != nil && !turnReadOnly {
+	if tj := sess.turnJournal(); tj != nil && !turnReadOnly {
 		var sealed sealedCheckpoint
-		sealed, sealErr = sess.journal.sealTurn(ctx)
+		sealed, sealErr = tj.sealTurn(ctx)
 		savedCP = footerCheckpoint{ID: sealed.id, Files: sealed.files}
 		if savedCP.ID > 0 {
 			sess.refreshCheckpoints(ctx)
@@ -1448,6 +1449,16 @@ func (s *replSession) refreshCheckpoints(ctx context.Context) {
 	s.checkpoints = sum
 }
 
+// turnJournal returns the checkpoint journal that should wrap model turns, or
+// nil when /rewind opened the store without mounting write tools so read-only
+// chat turns are not armed or blocked by the write journal.
+func (s *replSession) turnJournal() *checkpointJournal {
+	if s == nil || s.journal == nil || s.rewindOnlyJournal {
+		return nil
+	}
+	return s.journal
+}
+
 // ensureCheckpointJournal lazily acquires the workspace's exclusive checkpoint
 // store and journal when a Trusted session confirms /rewind without having
 // opened writes at startup. Any failure closes the store so the lease never
@@ -1477,6 +1488,7 @@ func (s *replSession) ensureCheckpointJournal(ctx context.Context, out io.Writer
 	}
 	s.journal = journal
 	s.lateStore = store
+	s.rewindOnlyJournal = !s.allowWrite && s.writeToolCount == 0
 	s.refreshCheckpoints(ctx)
 	return nil
 }
@@ -1575,9 +1587,18 @@ func handleRewind(ctx context.Context, out io.Writer, sess *replSession, fields 
 			_, _ = fmt.Fprintln(out, "rewind canceled")
 			return
 		}
-		if err := sess.ensureCheckpointJournal(ctx, out); err != nil {
-			_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
-			return
+		if sess.journal == nil {
+			if err := sess.ensureCheckpointJournal(ctx, out); err != nil {
+				_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
+				return
+			}
+		} else {
+			receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+			if err := sess.journal.recoverStartup(ctx, receipt); err != nil {
+				_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("checkpoint recovery could not finish"))
+				return
+			}
+			sess.refreshCheckpoints(ctx)
 		}
 		_, _ = fmt.Fprintln(out, "recovery finished; run /rewind again to select a checkpoint")
 		return
