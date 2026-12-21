@@ -142,7 +142,7 @@ func (f *fixture) runRequest(t *testing.T, caller agent.ModelCaller, req agent.R
 		t.Fatalf("checkpoint journal: %v", err)
 	}
 	res, err := f.orchestrator(t, caller).Run(ctx, req, obs)
-	if serr := f.journal.sealTurn(context.Background()); serr != nil {
+	if _, serr := f.journal.sealTurn(context.Background()); serr != nil {
 		t.Fatalf("checkpoint journal seal: %v", serr)
 	}
 	return res, err

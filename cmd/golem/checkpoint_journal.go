@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -317,12 +318,19 @@ func (p *checkpointPrepared) commit() error {
 	return p.j.store.commitSignedIntent(context.Background(), p.fileID, raw)
 }
 
+// sealedCheckpoint reports the sealed turn checkpoint ID and distinct file count.
+type sealedCheckpoint struct {
+	id    int64
+	files int
+}
+
 // sealTurn completes the turn's checkpoint on every runOnce exit path
 // (success, cancellation, provider error): writes applied before an interrupt
-// must stay undoable. The returned error joins this turn's quota refusal, any
-// latched failure, and a seal failure; a seal failure latches and keeps the
-// checkpoint ID so nothing pretends the seal happened.
-func (j *checkpointJournal) sealTurn(ctx context.Context) error {
+// must stay undoable. It returns the sealed checkpoint ID and distinct applied
+// file count (zero when no mutations landed). The returned error joins this
+// turn's quota refusal, any latched failure, and a seal failure; a seal failure
+// latches and keeps the checkpoint ID so nothing pretends the seal happened.
+func (j *checkpointJournal) sealTurn(ctx context.Context) (sealedCheckpoint, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.turnOpen = false
@@ -335,17 +343,26 @@ func (j *checkpointJournal) sealTurn(ctx context.Context) error {
 	if j.fatal != nil {
 		errs = append(errs, j.fatal)
 	}
+	var saved sealedCheckpoint
 	if j.cpID != 0 {
-		if err := j.store.seal(ctx, j.cpID); err != nil {
+		cpID := j.cpID
+		files, err := j.store.seal(ctx, cpID)
+		if err != nil {
 			if j.fatal == nil {
 				j.fatal = err
 			}
 			errs = append(errs, err)
-			return errors.Join(errs...)
+			if checkpointCommitted(err) && files > 0 {
+				saved = sealedCheckpoint{id: cpID, files: files}
+			}
+			return saved, errors.Join(errs...)
+		}
+		if files > 0 {
+			saved = sealedCheckpoint{id: cpID, files: files}
 		}
 		j.cpID = 0
 	}
-	return errors.Join(errs...)
+	return saved, errors.Join(errs...)
 }
 
 // recoverStartup classifies interrupted forward writes conservatively for
@@ -404,7 +421,7 @@ func (j *checkpointJournal) recoverStartup(ctx context.Context, emit func(string
 			}
 			kept++
 		}
-		err := j.store.seal(ctx, g.id)
+		_, err := j.store.seal(ctx, g.id)
 		if emit != nil && checkpointCommitted(err) {
 			if kept > 0 {
 				emit(fmt.Sprintf("recovered an interrupted turn as a checkpoint (%d file(s)); /undo can revert it", kept))
@@ -957,4 +974,295 @@ func (j *checkpointJournal) listCheckpoints(ctx context.Context, out io.Writer) 
 			i+1, in.createdAt.Local().Format("2006-01-02 15:04:05"),
 			in.files, fileWord, formatCheckpointBytes(in.bytes), marker, in.goal, labels[ranks[i]])
 	}
+}
+
+// verifyCheckpointSnapshotSchema validates the required checkpoint tables and
+// columns before read-only listing or /rewind browsing.
+func verifyCheckpointSnapshotSchema(ctx context.Context, store *checkpointStore) error {
+	for _, query := range []string{
+		`SELECT id,created_at,goal,state FROM checkpoints LIMIT 0`,
+		`SELECT id,checkpoint_id,path,prior_content,prior_hash,existed,after_hash,summary,at,applied,restored,after_mode,forward_mutation_id,inverse_mutation_id FROM checkpoint_files LIMIT 0`,
+		`SELECT sequence,mutation_id,intent_json,applied_json FROM mutation_receipts LIMIT 0`,
+	} {
+		rows, err := store.db.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// loadReadOnlyCheckpointVerifier derives a public signing.Verifier from the
+// existing workspace signing key (reusing loadAuditWorkspaceVerifier) when the
+// store carries any receipt evidence or signed references. It never creates a
+// key file.
+func loadReadOnlyCheckpointVerifier(ctx context.Context, getenv func(string) string, root string, store *checkpointStore, groups []checkpointGroup) (signing.Verifier, error) {
+	needsVerifier := false
+	for _, g := range groups {
+		for _, f := range g.files {
+			if f.forwardMutationID.Valid || f.inverseMutationID.Valid {
+				needsVerifier = true
+				break
+			}
+		}
+		if needsVerifier {
+			break
+		}
+	}
+	if !needsVerifier {
+		entries, err := store.scanReceipts(ctx, 0, 1)
+		if err != nil {
+			return nil, err
+		}
+		needsVerifier = len(entries) > 0
+	}
+	if !needsVerifier {
+		return nil, nil
+	}
+	canonical, err := agenttools.CanonicalWorkspaceRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	base, err := dataDirBase(getenv)
+	if err != nil {
+		return nil, err
+	}
+	keyPath := filepath.Join(base, "golem", "signing", "agent-ed25519.pem")
+	if err := validatePathOutsideWorkspace(keyPath, canonical); err != nil {
+		return nil, err
+	}
+	return loadAuditWorkspaceVerifier(keyPath)
+}
+
+// listCheckpointsReadOnly lists this workspace's checkpoints without acquiring
+// an exclusive writer lease or creating any files, authenticating receipt
+// evidence with loadAuditWorkspaceVerifier when needed.
+func listCheckpointsReadOnly(ctx context.Context, out io.Writer, getenv func(string) string, root string) {
+	var buf strings.Builder
+	status, err := withCheckpointSnapshot(ctx, getenv, root, func(snap *checkpointStore) error {
+		if err := verifyCheckpointSnapshotSchema(ctx, snap); err != nil {
+			return err
+		}
+		infos, err := snap.list(ctx)
+		if err != nil {
+			return err
+		}
+		groups := make([]checkpointGroup, len(infos))
+		for i, info := range infos {
+			files, ferr := snap.loadFileMetadata(ctx, info.id, false)
+			if ferr != nil && !errors.Is(ferr, errCheckpointMetadata) {
+				return ferr
+			}
+			groups[i] = checkpointGroup{id: info.id, files: files}
+		}
+		verifier, verr := loadReadOnlyCheckpointVerifier(ctx, getenv, root, snap, groups)
+		if verr != nil {
+			_, _ = fmt.Fprintln(&buf, "receipt history unverifiable; evidence labels unavailable")
+			return nil
+		}
+		ro := &checkpointJournal{store: snap, verifier: verifier}
+		ro.listCheckpoints(ctx, &buf)
+		return nil
+	})
+	switch status {
+	case checkpointSnapshotMissing:
+		_, _ = fmt.Fprintln(out, "no checkpoints")
+	case checkpointSnapshotOK:
+		if err != nil {
+			_, _ = fmt.Fprintln(out, "checkpoints unavailable")
+			return
+		}
+		_, _ = io.WriteString(out, buf.String())
+	default:
+		_, _ = fmt.Fprintln(out, "checkpoints unavailable")
+	}
+}
+
+// rewindCandidate is one completed checkpoint presented by /rewind.
+type rewindCandidate struct {
+	id        int64
+	createdAt time.Time
+	goal      string
+	files     []string
+	fileRows  int
+	bytes     int64
+	label     string
+}
+
+type rewindBrowseResult struct {
+	completed    []rewindCandidate
+	undoingIDs   []int64
+	openCount    int
+	unverifiable bool
+}
+
+func browseRewindFromStore(ctx context.Context, store *checkpointStore, verifier signing.Verifier) (rewindBrowseResult, error) {
+	infos, err := store.list(ctx)
+	if err != nil {
+		return rewindBrowseResult{}, err
+	}
+	groups := make([]checkpointGroup, len(infos))
+	ranks := make([]int, len(infos))
+	for i, info := range infos {
+		files, ferr := store.loadFileMetadata(ctx, info.id, false)
+		if errors.Is(ferr, errCheckpointMetadata) {
+			ranks[i] = 3
+		} else if ferr != nil {
+			return rewindBrowseResult{}, ferr
+		}
+		groups[i] = checkpointGroup{id: info.id, files: files}
+	}
+	var out rewindBrowseResult
+	for _, info := range infos {
+		switch info.state {
+		case checkpointUndoing:
+			out.undoingIDs = append(out.undoingIDs, info.id)
+		case checkpointOpen:
+			out.openCount++
+		}
+	}
+	if out.openCount > 0 || len(out.undoingIDs) > 0 || len(infos) == 0 {
+		return out, nil
+	}
+	ro := &checkpointJournal{store: store, verifier: verifier}
+	evidence, err := ro.checkpointEvidenceFor(ctx, groups)
+	if err != nil {
+		out.unverifiable = true
+		return out, nil
+	}
+	labels := [...]string{"[receipts verified]", "[unconfirmed]", "[unsigned]", "[invalid receipts]"}
+	for i, in := range infos {
+		if in.state != checkpointCompleted {
+			continue
+		}
+		seen := make(map[string]struct{}, len(groups[i].files))
+		var paths []string
+		for _, f := range groups[i].files {
+			if e := evidence[f.id]; e != nil {
+				rank := 0
+				switch {
+				case e.invalid:
+					rank = 3
+				case e.unsigned:
+					rank = 2
+				case e.unconfirmed:
+					rank = 1
+				}
+				ranks[i] = max(ranks[i], rank)
+			}
+			if _, ok := seen[f.path]; !ok {
+				seen[f.path] = struct{}{}
+				paths = append(paths, f.path)
+			}
+		}
+		out.completed = append(out.completed, rewindCandidate{
+			id:        in.id,
+			createdAt: in.createdAt,
+			goal:      in.goal,
+			files:     paths,
+			fileRows:  in.files,
+			bytes:     in.bytes,
+			label:     labels[ranks[i]],
+		})
+	}
+	return out, nil
+}
+
+func browseRewindReadOnly(ctx context.Context, getenv func(string) string, root string) (rewindBrowseResult, checkpointSnapshotStatus, error) {
+	var res rewindBrowseResult
+	status, err := withCheckpointSnapshot(ctx, getenv, root, func(snap *checkpointStore) error {
+		if err := verifyCheckpointSnapshotSchema(ctx, snap); err != nil {
+			return err
+		}
+		infos, err := snap.list(ctx)
+		if err != nil {
+			return err
+		}
+		groups := make([]checkpointGroup, len(infos))
+		for i, info := range infos {
+			files, ferr := snap.loadFileMetadata(ctx, info.id, false)
+			if ferr != nil && !errors.Is(ferr, errCheckpointMetadata) {
+				return ferr
+			}
+			groups[i] = checkpointGroup{id: info.id, files: files}
+		}
+		verifier, verr := loadReadOnlyCheckpointVerifier(ctx, getenv, root, snap, groups)
+		if verr != nil {
+			for _, info := range infos {
+				switch info.state {
+				case checkpointUndoing:
+					res.undoingIDs = append(res.undoingIDs, info.id)
+				case checkpointOpen:
+					res.openCount++
+				}
+			}
+			res.unverifiable = true
+			return nil
+		}
+		res, err = browseRewindFromStore(ctx, snap, verifier)
+		return err
+	})
+	if status != checkpointSnapshotOK || err != nil {
+		return rewindBrowseResult{}, status, err
+	}
+	return res, status, nil
+}
+
+// formatRewindPaths renders a control-safe, credential-screened summary of
+// touched files for one /rewind listing row.
+func formatRewindPaths(paths []string) string {
+	const maxShown = 5
+	shown := paths
+	extra := 0
+	if len(paths) > maxShown {
+		shown = paths[:maxShown]
+		extra = len(paths) - maxShown
+	}
+	parts := make([]string, len(shown))
+	for i, p := range shown {
+		parts[i] = undoPathText(p)
+	}
+	s := strings.Join(parts, ", ")
+	if extra > 0 {
+		s += fmt.Sprintf(" (+%d more)", extra)
+	}
+	return s
+}
+
+// rewindGroups checks the exact newest-first selection under the writer lease.
+// Only a separate resume confirmation authorizes restoring interrupted groups.
+func (j *checkpointJournal) rewindGroups(ctx context.Context, out io.Writer, wantIDs []int64, resume bool) bool {
+	if len(wantIDs) == 0 {
+		return false
+	}
+	groups, err := j.store.undoingGroups(ctx)
+	if err == nil && !resume {
+		if len(groups) > 0 {
+			_, _ = fmt.Fprintln(out, "rewind aborted: interrupted undo detected; run /rewind again to confirm resume")
+			return false
+		}
+		groups, err = j.store.newestCompleted(ctx, len(wantIDs))
+	}
+	if err != nil {
+		_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoints could not be read"))
+		return false
+	}
+	if len(groups) != len(wantIDs) {
+		_, _ = fmt.Fprintln(out, "rewind aborted: checkpoints changed since listing; run /rewind again")
+		return false
+	}
+	for i, id := range wantIDs {
+		if groups[i].id != id {
+			_, _ = fmt.Fprintln(out, "rewind aborted: checkpoints changed since listing; run /rewind again")
+			return false
+		}
+	}
+	ok := j.restoreGroups(ctx, out, groups)
+	if ok && resume {
+		_, _ = fmt.Fprintln(out, "resumed interrupted undo; run /rewind again to select a checkpoint")
+	}
+	return ok
 }

@@ -172,27 +172,43 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	}
 	// D6 parity: -allow-write fails closed on ANY checkpoint lifecycle
 	// failure; here that means nothing mounts and the session is unchanged.
-	store, err := openCheckpointStoreFn(ctx, sess.env(), sess.root)
-	if err != nil {
-		fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
-		return
-	}
+	// If /rewind already acquired the workspace checkpoint journal in this
+	// session, reuse it rather than colliding with our own exclusive flock.
 	receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
-	writeTools, journal, err := buildWriteTools(sess.root, store, sess.env(), receipt)
-	if err != nil {
-		fail(turnLine{"", "the write tools could not be built"}, err, store)
-		return
+	var (
+		store      *checkpointStore
+		ownedStore *checkpointStore
+		journal    *checkpointJournal
+		writeTools []agent.Tool
+		err        error
+	)
+	if sess.journal != nil {
+		journal = sess.journal
+		store = journal.store
+		writeTools = agenttools.NewMutatingTools(journal.ws, journal)
+	} else {
+		store, err = openCheckpointStoreFn(ctx, sess.env(), sess.root)
+		if err != nil {
+			fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
+			return
+		}
+		ownedStore = store
+		writeTools, journal, err = buildWriteTools(sess.root, store, sess.env(), receipt)
+		if err != nil {
+			fail(turnLine{"", "the write tools could not be built"}, err, ownedStore)
+			return
+		}
 	}
 	// Recovery is durable and one-shot (each interrupted turn is sealed into
 	// a checkpoint as it is recovered) and reports each result NOW: a later
 	// failure must not hide work a retry can never rediscover.
 	if err := journal.recoverStartup(ctx, receipt); err != nil {
-		fail(turnLine{"checkpoint recovery: ", "it did not finish"}, err, store)
+		fail(turnLine{"checkpoint recovery: ", "it did not finish"}, err, ownedStore)
 		return
 	}
-	undoing, err := store.countState(ctx, checkpointUndoing)
+	sum, err := store.countSummary(ctx)
 	if err != nil {
-		fail(turnLine{"checkpoint state: ", "it could not be read"}, err, store)
+		fail(turnLine{"checkpoint state: ", "it could not be read"}, err, ownedStore)
 		return
 	}
 	// #347: .golem.json is read only once writes are enabled, as at startup.
@@ -203,11 +219,11 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	verifier, notice, err := buildVerifierFn(sess.root, sess.sandbox, sess.screenBudget)
 	reason, vline := notice.text, partsText(notice.problem.headline)
 	if err != nil {
-		fail(turnLine{"verifier: ", "the post-write verifier could not be set up"}, err, store)
+		fail(turnLine{"verifier: ", "the post-write verifier could not be set up"}, err, ownedStore)
 		return
 	}
 	if err := sess.verifier.Accepts(verifier); err != nil {
-		fail(turnLine{"verifier: ", "the verify command does not match the session root or sandbox policy"}, err, store)
+		fail(turnLine{"verifier: ", "the verify command does not match the session root or sandbox policy"}, err, ownedStore)
 		return
 	}
 	// Derived from the LIVE inputs: a fresh struct would erase the other
@@ -215,11 +231,14 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	next := sess.sysInputs
 	next.allowWrite = true
 	if err := sess.mount(sess.mountAt, writeTools, next); err != nil {
-		fail(turnLine{"runtime: ", "the write tools could not be installed"}, err, store)
+		fail(turnLine{"runtime: ", "the write tools could not be installed"}, err, ownedStore)
 		return
 	}
 	sess.writeToolCount = len(writeTools)
-	sess.journal, sess.lateStore, sess.allowWrite = journal, store, true
+	if ownedStore != nil {
+		sess.journal, sess.lateStore = journal, ownedStore
+	}
+	sess.allowWrite = true
 	// The command lands in the slot the REPL orchestrator was built with.
 	// Accepts above means Set should not refuse it now; if it ever does, the
 	// writes are already published, so the slot is disabled visibly rather
@@ -238,9 +257,10 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
 		sess.notice(renderPermissions(ep))
 	}
-	sess.undoPending = undoing
-	if undoing > 0 {
-		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /undo resumes it\n", undoing)
+	sess.undoPending = sum.undoing
+	sess.checkpoints = sum
+	if sum.undoing > 0 {
+		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /undo resumes it\n", sum.undoing)
 	}
 	if reason != "" {
 		_, _ = fmt.Fprintln(out, vline)

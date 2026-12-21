@@ -337,7 +337,7 @@ func TestCheckpointUndoCrashResume(t *testing.T) {
 	}
 	apply("a.txt", []byte("A0\n"), true, "A1\n")
 	apply("b.txt", nil, false, "B1\n")
-	if err := j.sealTurn(ctx); err != nil {
+	if _, err := j.sealTurn(ctx); err != nil {
 		t.Fatalf("sealTurn: %v", err)
 	}
 	if err := s.Close(); err != nil {

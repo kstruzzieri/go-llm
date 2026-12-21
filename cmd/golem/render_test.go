@@ -523,3 +523,55 @@ func TestFinalFooterShowsCached(t *testing.T) {
 		})
 	}
 }
+
+func TestFinalFooterCheckpointHint(t *testing.T) {
+	tests := []struct {
+		name      string
+		cp        footerCheckpoint
+		risk      *agent.RiskReport
+		want      string
+		forbidSub string
+	}{
+		{
+			name: "zero checkpoint emits no extra line",
+			want: "done · 1 step · 2.0s · 100 tok\n",
+		},
+		{
+			name:      "single file singular form never suggests undo ID",
+			cp:        footerCheckpoint{ID: 7, Files: 1},
+			want:      "done · 1 step · 2.0s · 100 tok\n1 file changed · checkpoint #7 saved · /undo to revert\n",
+			forbidSub: "/undo 7",
+		},
+		{
+			name:      "multiple files plural form never suggests undo ID",
+			cp:        footerCheckpoint{ID: 14, Files: 3},
+			want:      "done · 1 step · 2.0s · 100 tok\n3 files changed · checkpoint #14 saved · /undo to revert\n",
+			forbidSub: "/undo 14",
+		},
+		{
+			name:      "preserves risk tail on first footer line",
+			cp:        footerCheckpoint{ID: 9, Files: 2},
+			risk:      &agent.RiskReport{Score: 30},
+			want:      "done · 1 step · 2.0s · 100 tok · risk 30\n2 files changed · checkpoint #9 saved · /undo to revert\n",
+			forbidSub: "/undo 9",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			r := newRenderer(&buf, false, 16, func() time.Time { return time.Unix(0, 0) }, false)
+			r.finalFooter(agent.Result{
+				Answer: "ok",
+				Steps:  make([]agent.StepRecord, 1),
+				Usage:  provider.Usage{TotalTokens: 100},
+				Risk:   tt.risk,
+			}, 2*time.Second, tt.cp)
+			if buf.String() != tt.want {
+				t.Errorf("footer = %q, want %q", buf.String(), tt.want)
+			}
+			if tt.forbidSub != "" && strings.Contains(buf.String(), tt.forbidSub) {
+				t.Errorf("footer must never suggest %q: %q", tt.forbidSub, buf.String())
+			}
+		})
+	}
+}

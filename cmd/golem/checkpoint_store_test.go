@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -349,7 +350,7 @@ func sealAppliedCheckpoint(t *testing.T, s *checkpointStore, goal string, priorB
 	if err := s.testCommitIntent(ctx, fileID); err != nil {
 		t.Fatalf("commitIntent: %v", err)
 	}
-	if err := s.seal(ctx, cpID); err != nil {
+	if _, err := s.seal(ctx, cpID); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	return cpID
@@ -443,16 +444,16 @@ func TestCheckpointStoreSealRequiresZeroUnapplied(t *testing.T) {
 	s := openTestStore(t, t.TempDir())
 	ctx := context.Background()
 	cp, f1 := mustPrepare(t, s, "g", testRec("a.go", "A0", true))
-	if err := s.seal(ctx, cp); err == nil {
+	if _, err := s.seal(ctx, cp); err == nil {
 		t.Fatal("seal with an unapplied intent must fail")
 	}
 	if err := s.testCommitIntent(ctx, f1); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
-	if err := s.seal(ctx, cp); err == nil {
+	if _, err := s.seal(ctx, cp); err == nil {
 		t.Fatal("sealing a completed checkpoint again must fail")
 	}
 }
@@ -465,7 +466,7 @@ func TestCheckpointStoreSealDeletesEmptyCheckpoint(t *testing.T) {
 	if err := s.abortIntent(ctx, f1); err != nil {
 		t.Fatalf("abort: %v", err)
 	}
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatalf("seal of empty checkpoint: %v", err)
 	}
 	if ids := listIDs(t, s); len(ids) != 0 {
@@ -484,7 +485,7 @@ func TestCheckpointStoreMarkUndoingOnlyCompleted(t *testing.T) {
 	if err := s.testCommitIntent(ctx, f1); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	if err := s.markUndoing(ctx, []int64{cp}); err != nil {
@@ -503,7 +504,7 @@ func TestCheckpointStoreMarkRestoredRequiresUndoing(t *testing.T) {
 	if err := s.testCommitIntent(ctx, f1); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	if err := s.testCommitInverse(ctx, f1); err == nil {
@@ -528,7 +529,7 @@ func TestCheckpointStoreDeleteRestoredGuards(t *testing.T) {
 	if err := s.testCommitIntent(ctx, f1); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	if err := s.deleteRestored(ctx, cp); err == nil {
@@ -600,7 +601,7 @@ func TestCheckpointRetentionSizeBoundaryAndRefusal(t *testing.T) {
 	if err := s.testCommitIntent(ctx, f3); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if err := s.seal(ctx, cp3); err != nil {
+	if _, err := s.seal(ctx, cp3); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 
@@ -691,7 +692,7 @@ func TestCheckpointFilesStayPrivateAfterEveryMutation(t *testing.T) {
 	}
 	assertPrivate("commitIntent")
 	loosen()
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	assertPrivate("seal")
@@ -728,7 +729,7 @@ func TestCheckpointStoreSanitizesGoal(t *testing.T) {
 		if err := s.testCommitIntent(context.Background(), f); err != nil {
 			t.Fatalf("commit: %v", err)
 		}
-		if err := s.seal(context.Background(), cp); err != nil {
+		if _, err := s.seal(context.Background(), cp); err != nil {
 			t.Fatalf("seal: %v", err)
 		}
 		infos, err := s.list(context.Background())
@@ -752,7 +753,7 @@ func TestCheckpointStoreCanonicalizesStoredPath(t *testing.T) {
 	if err := s.testCommitIntent(ctx, f); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	groups, err := s.newestCompleted(ctx, 1)
@@ -782,7 +783,7 @@ func TestCheckpointStoreLoadsAppliedRowsNewestFirst(t *testing.T) {
 	if err := s.abortIntent(ctx, f3); err != nil {
 		t.Fatalf("abort: %v", err)
 	}
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 	groups, err := s.newestCompleted(ctx, 1)
@@ -1326,7 +1327,7 @@ func TestCheckpointStoreSignedInverseAtomicAndRecovery(t *testing.T) {
 	if err := s.commitSignedIntent(ctx, f, storeApplied(t, body)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatal(err)
 	}
 	inverse := storeInverse(body, strings.Repeat("B", 26))
@@ -1400,14 +1401,14 @@ func TestCheckpointStoreRecoveryPreservesUncertainty(t *testing.T) {
 				if err := s.recoverDropIntent(ctx, f); err != nil {
 					t.Fatal(err)
 				}
-				if err := s.seal(ctx, cp); err != nil {
+				if _, err := s.seal(ctx, cp); err != nil {
 					t.Fatal(err)
 				}
 			} else {
 				if err := s.recoverCommitIntent(ctx, f); err != nil {
 					t.Fatal(err)
 				}
-				if err := s.seal(ctx, cp); err != nil {
+				if _, err := s.seal(ctx, cp); err != nil {
 					t.Fatal(err)
 				}
 				if action != "keep" {
@@ -1483,7 +1484,7 @@ func TestCheckpointStoreReceiptScanSurvivesPruningAndSequenceGaps(t *testing.T) 
 		} else if err := s.commitSignedIntent(ctx, f, storeApplied(t, body)); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.seal(ctx, cp); err != nil {
+		if _, err := s.seal(ctx, cp); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1546,7 +1547,7 @@ func TestCheckpointStoreSignedInverseBindingRefusals(t *testing.T) {
 			if err := s.recoverCommitIntent(ctx, f); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.seal(ctx, cp); err != nil {
+			if _, err := s.seal(ctx, cp); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.markUndoing(ctx, []int64{cp}); err != nil {
@@ -1645,7 +1646,7 @@ func TestCheckpointStoreReceiptCountPruningAndInvalidPresentEvidence(t *testing.
 		if err := s.commitSignedIntent(ctx, f, applied); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.seal(ctx, cp); err != nil {
+		if _, err := s.seal(ctx, cp); err != nil {
 			t.Fatal(err)
 		}
 		if firstIntent == nil {
@@ -1692,7 +1693,7 @@ func TestCheckpointStoreRecoveryRejectsPresentEmptyInverseReference(t *testing.T
 	if err := s.recoverCommitIntent(ctx, f); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.seal(ctx, cp); err != nil {
+	if _, err := s.seal(ctx, cp); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.markUndoing(ctx, []int64{cp}); err != nil {
@@ -1874,4 +1875,321 @@ func TestCheckpointStoreMetadataProjectionDoesNotReadPriorBlob(t *testing.T) {
 	if _, err := s.loadFiles(context.Background(), cp, false); err == nil {
 		t.Fatal("poison content projection did not fail")
 	}
+}
+
+func TestSealReturnsDistinctAppliedFileCount(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t, t.TempDir())
+
+	t.Run("same file edited twice counts as one changed file", func(t *testing.T) {
+		cp, f1 := mustPrepare(t, s, "edit twice", testRec("a.go", "v0", true))
+		if err := s.testCommitIntent(ctx, f1); err != nil {
+			t.Fatal(err)
+		}
+		_, f2 := mustPrepare(t, s, "edit twice", testRec("./a.go", "v1", true))
+		if err := s.testCommitIntent(ctx, f2); err != nil {
+			t.Fatal(err)
+		}
+		files, err := s.seal(ctx, cp)
+		if err != nil {
+			t.Fatalf("seal: %v", err)
+		}
+		if files != 1 {
+			t.Fatalf("applied distinct files = %d, want 1", files)
+		}
+	})
+
+	t.Run("two distinct files count as two", func(t *testing.T) {
+		cp, f1 := mustPrepare(t, s, "two files", testRec("a.go", "v1", true))
+		if err := s.testCommitIntent(ctx, f1); err != nil {
+			t.Fatal(err)
+		}
+		_, f2 := mustPrepare(t, s, "two files", testRec("b.go", "", false))
+		if err := s.testCommitIntent(ctx, f2); err != nil {
+			t.Fatal(err)
+		}
+		files, err := s.seal(ctx, cp)
+		if err != nil {
+			t.Fatalf("seal: %v", err)
+		}
+		if files != 2 {
+			t.Fatalf("applied distinct files = %d, want 2", files)
+		}
+	})
+
+	t.Run("all-aborted checkpoint returns zero", func(t *testing.T) {
+		cp, f1 := mustPrepare(t, s, "aborted", testRec("c.go", "", false))
+		if err := s.abortIntent(ctx, f1); err != nil {
+			t.Fatal(err)
+		}
+		files, err := s.seal(ctx, cp)
+		if err != nil {
+			t.Fatalf("seal: %v", err)
+		}
+		if files != 0 {
+			t.Fatalf("applied distinct files = %d, want 0", files)
+		}
+	})
+}
+
+func TestPeekCheckpointSummary(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("missing DB returns zero without creating files or directories", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		dataDir := t.TempDir()
+		getenv := testGetenv(dataDir)
+
+		got := peekCheckpointSummary(ctx, getenv, root)
+		want := checkpointSummary{state: checkpointSummaryAvailable}
+		if got != want {
+			t.Fatalf("peek(missing) = %+v, want %+v", got, want)
+		}
+		if _, err := os.Lstat(filepath.Join(dataDir, "golem")); !os.IsNotExist(err) {
+			t.Fatalf("peek created data directory: %v", err)
+		}
+	})
+
+	t.Run("populated DB counts completed without creating WAL/SHM", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		dataDir := t.TempDir()
+		getenv := testGetenv(dataDir)
+
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 2 {
+			cp, f := mustPrepare(t, s, fmt.Sprintf("turn %d", i), testRec(fmt.Sprintf("f%d.txt", i), "", false))
+			if err := s.testCommitIntent(ctx, f); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.seal(ctx, cp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dbPath := s.dbPath
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		got := peekCheckpointSummary(ctx, getenv, root)
+		want := checkpointSummary{state: checkpointSummaryAvailable, completed: 2, undoing: 0, open: 0}
+		if got != want {
+			t.Fatalf("peek(populated) = %+v, want %+v", got, want)
+		}
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if info, err := os.Lstat(dbPath + suffix); err == nil && info.Size() > 0 {
+				t.Fatalf("peek left nonempty sidecar %s (%d bytes)", suffix, info.Size())
+			}
+		}
+	})
+
+	t.Run("interrupted undoing checkpoint reports unavailable with counts populated", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		dataDir := t.TempDir()
+		getenv := testGetenv(dataDir)
+
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 3 {
+			cp, f := mustPrepare(t, s, fmt.Sprintf("turn %d", i), testRec(fmt.Sprintf("f%d.txt", i), "", false))
+			if err := s.testCommitIntent(ctx, f); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.seal(ctx, cp); err != nil {
+				t.Fatal(err)
+			}
+			if i == 2 {
+				if err := s.markUndoing(ctx, []int64{cp}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		got := peekCheckpointSummary(ctx, getenv, root)
+		want := checkpointSummary{state: checkpointSummaryUnavailable, completed: 2, undoing: 1, open: 0}
+		if got != want {
+			t.Fatalf("peek(undoing) = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("unrecovered open checkpoint reports unavailable", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		dataDir := t.TempDir()
+		getenv := testGetenv(dataDir)
+
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, f := mustPrepare(t, s, "crashed", testRec("a.txt", "", false))
+		if err := s.testCommitIntent(ctx, f); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		got := peekCheckpointSummary(ctx, getenv, root)
+		if got.state != checkpointSummaryUnavailable || got.open != 1 {
+			t.Fatalf("peek(open) = %+v, want unavailable with open=1", got)
+		}
+	})
+
+	t.Run("active exclusive lock reports unavailable", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		dataDir := t.TempDir()
+		getenv := testGetenv(dataDir)
+
+		s, err := openCheckpointStore(ctx, getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+
+		got := peekCheckpointSummary(ctx, getenv, root)
+		if got.state != checkpointSummaryUnavailable {
+			t.Fatalf("peek(locked) = %+v, want unavailable", got)
+		}
+	})
+
+	t.Run("nonempty WAL or rollback journal reports unavailable", func(t *testing.T) {
+		for _, suffix := range []string{"-wal", "-journal"} {
+			t.Run(suffix, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				dataDir := t.TempDir()
+				getenv := testGetenv(dataDir)
+
+				s, err := openCheckpointStore(ctx, getenv, root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dbPath := s.dbPath
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dbPath+suffix, []byte("uncheckpointed"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				got := peekCheckpointSummary(ctx, getenv, root)
+				if got.state != checkpointSummaryUnavailable {
+					t.Fatalf("peek(%s) = %+v, want unavailable", suffix, got)
+				}
+			})
+		}
+	})
+
+	t.Run("unsupported schema or missing table reports unavailable", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			sql  string
+		}{
+			{"newer schema", `PRAGMA user_version = 99`},
+			{"older schema", `PRAGMA user_version = 2`},
+			{"missing table", `DROP TABLE checkpoints`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				dataDir := t.TempDir()
+				getenv := testGetenv(dataDir)
+
+				s, err := openCheckpointStore(ctx, getenv, root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkpointSQL(t, s.db, tc.sql)
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				got := peekCheckpointSummary(ctx, getenv, root)
+				if got.state != checkpointSummaryUnavailable {
+					t.Fatalf("peek(%s) = %+v, want unavailable", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("store inside workspace reports unavailable", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		got := peekCheckpointSummary(ctx, testGetenv(root), root)
+		if got.state != checkpointSummaryUnavailable {
+			t.Fatalf("peek(inside workspace) = %+v, want unavailable", got)
+		}
+	})
+
+	t.Run("unix refuses loose DB mode, loose dir mode, and symlink DB without modifying", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix mode/symlink checks")
+		}
+		for _, modeCase := range []string{"loose-db", "loose-dir", "symlink-db"} {
+			t.Run(modeCase, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				dataDir := t.TempDir()
+				getenv := testGetenv(dataDir)
+
+				s, err := openCheckpointStore(ctx, getenv, root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dbPath := s.dbPath
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				switch modeCase {
+				case "loose-db":
+					if err := os.Chmod(dbPath, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				case "loose-dir":
+					if err := os.Chmod(filepath.Dir(dbPath), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				case "symlink-db":
+					realCopy := filepath.Join(t.TempDir(), "real.db")
+					raw, err := os.ReadFile(dbPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(realCopy, raw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(dbPath); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(realCopy, dbPath); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got := peekCheckpointSummary(ctx, getenv, root)
+				if got.state != checkpointSummaryUnavailable {
+					t.Fatalf("peek(%s) = %+v, want unavailable", modeCase, got)
+				}
+				if modeCase == "loose-db" {
+					info, err := os.Lstat(dbPath)
+					if err != nil || info.Mode().Perm() != 0o644 {
+						t.Fatalf("peek mutated DB permissions: %v (%v)", info, err)
+					}
+				}
+			})
+		}
+	})
 }
