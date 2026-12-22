@@ -233,7 +233,7 @@ func TestRunREPLOutputIsByteIdenticalToPreSeam(t *testing.T) {
 		"golem> golem> golem> unknown command: /bogus (try /help)\n" +
 		"available commands:\n" +
 		"  /allow-exec\n  /allow-write\n  /auto-edits\n  /checkpoints\n" +
-		"  /clear\n  /compact\n  /consult\n  /context\n  /edit\n  /exit\n" +
+		"  /clear\n  /compact\n  /consult\n  /context\n  /destinations\n  /edit\n  /exit\n" +
 		"  /forget\n  /git-context\n  /grants\n  /help\n  /jobs\n  /memories\n" +
 		"  /model\n  /new\n  /profile\n  /quit\n  /recipes\n  /records\n  /remember\n" +
 		"  /resume\n  /rewind\n  /search-sessions\n  /sessions\n  /status\n  /think\n  /tools\n  /trust\n  /undo\n  /use\n" +

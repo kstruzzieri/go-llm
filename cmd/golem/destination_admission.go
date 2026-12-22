@@ -8,26 +8,42 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/pathguard"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/profiles"
 	"github.com/kstruzzieri/go-llm/provider"
+)
+
+// consentChoice is the outcome of one interactive destination consent prompt.
+type consentChoice int
+
+const (
+	consentDeny consentChoice = iota
+	consentSession
+	consentRemember
 )
 
 // destinationAdmissionConfig assembles a destinationAdmission. Edges come
 // from the mode's frozen network plan; AllowFlags are the raw repeatable
-// -allow-destination values; PromptYN is the interactive seam (backed by the
-// REPL's lineSource in production, absent in noninteractive modes).
+// -allow-destination values; PromptYN / PromptChoice are the interactive seams
+// (backed by the REPL's lineSource in production, absent in noninteractive modes).
 type destinationAdmissionConfig struct {
-	Gate        *provider.DestinationGate
-	Edges       []provider.DestinationEdge
-	AllowFlags  []string
-	Interactive bool
-	PromptYN    func(ctx context.Context, prompt string) (bool, error)
+	Gate         *provider.DestinationGate
+	Edges        []provider.DestinationEdge
+	AllowFlags   []string
+	Interactive  bool
+	PromptYN     func(ctx context.Context, prompt string) (bool, error)
+	PromptChoice func(ctx context.Context, prompt string, allowRemember bool) (consentChoice, error)
 	// Out receives the consent section until the REPL binds its own writer
 	// with setReplOut: stderr at startup and for the subcommands.
 	Out io.Writer
@@ -44,15 +60,32 @@ type destinationAdmissionConfig struct {
 	// around it. Only the Out path uses it; nil leaves the section unspaced.
 	Spacer *blockSpacer
 	// RemoteIdentities records normalized api_format and structured credential
-	// sources (keyless or ${ENV} variable names; literal keys excluded) per
-	// provider so /use only reuses prior session grants when destination,
-	// protocol, and credential source all match exactly.
+	// sources (keyless or pure ${ENV} variable names; literal and mixed
+	// literal/env keys excluded) per provider so /use and TOFU only reuse
+	// consent when destination, protocol, and credential source match exactly.
 	RemoteIdentities map[string]remoteGrantIdentity
 	// SeedGranted carries remote destinations already admitted earlier in this
 	// interactive session (e.g. before a /use Model Profile switch) whose
 	// destination, api_format, and credential source match exactly. Cleared on
 	// revoke() (/grants clear) and narrowed to a.manifest inside ensure().
 	SeedGranted []provider.Destination
+	// TOFUEligible enables persistent interactive TOFU destination trust. Only
+	// interactive TTY REPL sessions (isREPLMode && stdinTerm) may set this.
+	TOFUEligible bool
+	// TOFUStore backs persistent destination trust when TOFUEligible is true.
+	TOFUStore *destinationTrustStore
+	// TOFUStoreErr records a store construction failure when TOFUEligible is
+	// true so ensure/extend fail closed with zero remembered trust and a safe
+	// path-free warning.
+	TOFUStoreErr error
+	// TOFUOrigin is the verified config provenance bound to TOFU records.
+	// Ineligible origins (working-dir, explicit -config, GO_LLM_CONFIG) leave
+	// this zero and stay strictly session-only [y/N].
+	TOFUOrigin destinationTrustOrigin
+	// TOFUSuppressed is the process-local suppression flag set by /grants clear
+	// so subsequent turns, /model set, and /use switches cannot silently
+	// re-admit remembered destinations for the rest of that process.
+	TOFUSuppressed *atomic.Bool
 }
 
 // remoteGrantIdentity captures the protocol and structured credential source
@@ -73,8 +106,9 @@ type remoteGrantKey struct {
 }
 
 // remoteGrantIdentities builds the per-provider structured grant identity map
-// from cfg as loaded. Literal-key providers are deliberately omitted so they
-// always require fresh consent on a profile switch.
+// from cfg as loaded. Plain-text literal and mixed literal/${ENV} API keys are
+// deliberately omitted so they remain strictly session-only and are never
+// reused across /use switches or persisted to TOFU destination trust.
 func remoteGrantIdentities(cfg *config.Config) map[string]remoteGrantIdentity {
 	if cfg == nil {
 		return nil
@@ -84,6 +118,9 @@ func remoteGrantIdentities(cfg *config.Config) map[string]remoteGrantIdentity {
 		af := p.APIFormat
 		if af == "" {
 			af = "ollama"
+		}
+		if cfg.APIKeyHasLiteral(key) {
+			continue
 		}
 		if names := cfg.APIKeyRefNames(key); len(names) > 0 {
 			out[key] = remoteGrantIdentity{
@@ -101,6 +138,67 @@ func remoteGrantIdentities(cfg *config.Config) map[string]remoteGrantIdentity {
 	return out
 }
 
+// tofuOriginForConfig resolves the verified persistent destination-trust origin
+// for a loaded config. Only qualified Model Profiles (curated/<slug> or
+// user/<slug>) and verified user-config files (OriginUserConfig / OriginLegacy)
+// are eligible; OriginWorkingDir, explicit -config, GO_LLM_CONFIG, configless,
+// and unsafe or workspace-contained user configs fail closed to zero.
+func tofuOriginForConfig(origin config.Origin, activeProfileID profiles.ID, workspaceRoot string) destinationTrustOrigin {
+	switch origin.Source {
+	case config.OriginProfile:
+		parsed, err := profiles.ParseID(string(activeProfileID))
+		if err != nil || string(parsed) != string(activeProfileID) {
+			return destinationTrustOrigin{}
+		}
+		if slug, ok := strings.CutPrefix(string(parsed), "curated/"); ok {
+			if origin.Path != "embedded:"+slug {
+				return destinationTrustOrigin{}
+			}
+			return destinationTrustOrigin{Kind: "profile", ID: string(parsed)}
+		}
+		if strings.HasPrefix(string(parsed), "user/") {
+			if origin.Path == "" || !filepath.IsAbs(origin.Path) {
+				return destinationTrustOrigin{}
+			}
+			if workspaceRoot != "" {
+				if err := pathguard.ValidateOutside(origin.Path, workspaceRoot); err != nil {
+					return destinationTrustOrigin{}
+				}
+			}
+			return destinationTrustOrigin{Kind: "profile", ID: string(parsed)}
+		}
+		return destinationTrustOrigin{}
+	case config.OriginUserConfig, config.OriginLegacy:
+		if !verifyUserConfigOrigin(origin.Path, workspaceRoot) {
+			return destinationTrustOrigin{}
+		}
+		return destinationTrustOrigin{Kind: string(origin.Source)}
+	default:
+		return destinationTrustOrigin{}
+	}
+}
+
+func verifyUserConfigOrigin(path, workspaceRoot string) bool {
+	if path == "" || !filepath.IsAbs(path) {
+		return false
+	}
+	if workspaceRoot != "" {
+		if err := pathguard.ValidateOutside(path, workspaceRoot); err != nil {
+			return false
+		}
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || !userConfigOriginOwnerModeOK(fi) {
+		return false
+	}
+	parent := filepath.Dir(path)
+	pfi, err := os.Lstat(parent)
+	if err != nil || !pfi.IsDir() || !userConfigOriginOwnerModeOK(pfi) {
+		return false
+	}
+	return true
+}
+
 // destinationAdmission is golem's consent surface for #477: it renders the
 // decision-complete manifest, collects ONE batch decision for every remote
 // destination (D11), installs the resulting generation on the shared gate,
@@ -109,17 +207,23 @@ func remoteGrantIdentities(cfg *config.Config) map[string]remoteGrantIdentity {
 // tool grants but leave destination authority standing, while /grants clear
 // revokes it atomically and the next goal re-runs this same batch gate.
 type destinationAdmission struct {
-	gate        *provider.DestinationGate
-	manifest    *provider.DestinationManifest
-	edges       []provider.DestinationEdge
-	allowed     []provider.Destination
-	interactive bool
-	promptYN    func(ctx context.Context, prompt string) (bool, error)
-	out         io.Writer
-	keySources  map[string]string
-	noColor     bool
-	operation   string
-	spacer      *blockSpacer
+	gate           *provider.DestinationGate
+	manifest       *provider.DestinationManifest
+	edges          []provider.DestinationEdge
+	allowed        []provider.Destination
+	interactive    bool
+	promptYN       func(ctx context.Context, prompt string) (bool, error)
+	promptChoice   func(ctx context.Context, prompt string, allowRemember bool) (consentChoice, error)
+	out            io.Writer
+	keySources     map[string]string
+	noColor        bool
+	operation      string
+	spacer         *blockSpacer
+	tofuEligible   bool
+	tofuStore      *destinationTrustStore
+	tofuStoreErr   error
+	tofuOrigin     destinationTrustOrigin
+	tofuSuppressed *atomic.Bool
 
 	mu sync.Mutex
 	// replOut is the REPL line source's writer once setReplOut binds it; the
@@ -132,9 +236,24 @@ type destinationAdmission struct {
 	// silently admit whatever a future manifest adds. Held for /grants
 	// display and pinned by test.
 	granted provider.DestinationPolicy
+	// remembered tracks remotes admitted from or persisted to TOFU in this
+	// generation so /grants and /status display "allowed (remembered)".
+	remembered provider.DestinationPolicy
+	// tofuAutoAdmitted maps each remote admitted silently from TOFU (without a
+	// session prompt or -allow-destination flag) to the remembered data-bearing
+	// purposes that authorized it. Used by extend() to require fresh consent on
+	// purpose widening and by activeGrantedRemoteKeys() to avoid leaking one
+	// profile's TOFU trust across /use to a different profile.
+	tofuAutoAdmitted map[provider.Destination][]string
+	// clearedNote says which command left the session unadmitted, and what the
+	// next admission will ask about, in the /grants and /status listings.
+	clearedNote string
+	// tofuWarned prevents repeating the unsafe/corrupt store warning in one
+	// admission instance.
+	tofuWarned bool
 	// remoteIdentities holds per-provider normalized api_format and structured
-	// credential source metadata (literal keys excluded) for cross-profile
-	// grant reuse matching.
+	// credential source metadata (literal and mixed keys excluded) for
+	// cross-profile grant reuse and TOFU binding.
 	remoteIdentities map[string]remoteGrantIdentity
 	// seedGranted holds session-inherited remote approvals for ensure() before
 	// first publication on a switched-profile admission; cleared on revoke().
@@ -177,6 +296,10 @@ func newDestinationAdmission(cfg destinationAdmissionConfig) (*destinationAdmiss
 	if out == nil {
 		out = io.Discard
 	}
+	suppressed := cfg.TOFUSuppressed
+	if suppressed == nil {
+		suppressed = new(atomic.Bool)
+	}
 	return &destinationAdmission{
 		gate:             cfg.Gate,
 		manifest:         m,
@@ -184,11 +307,17 @@ func newDestinationAdmission(cfg destinationAdmissionConfig) (*destinationAdmiss
 		allowed:          allowed,
 		interactive:      cfg.Interactive,
 		promptYN:         cfg.PromptYN,
+		promptChoice:     cfg.PromptChoice,
 		out:              out,
 		keySources:       cfg.KeySources,
 		noColor:          cfg.NoColor,
 		operation:        cfg.Operation,
 		spacer:           cfg.Spacer,
+		tofuEligible:     cfg.TOFUEligible,
+		tofuStore:        cfg.TOFUStore,
+		tofuStoreErr:     cfg.TOFUStoreErr,
+		tofuOrigin:       cfg.TOFUOrigin,
+		tofuSuppressed:   suppressed,
 		remoteIdentities: maps.Clone(cfg.RemoteIdentities),
 		seedGranted:      append([]provider.Destination(nil), cfg.SeedGranted...),
 	}, nil
@@ -228,32 +357,35 @@ func (a *destinationAdmission) ensure(ctx context.Context) error {
 		return nil
 	}
 
-	// At startup the baseline is only the exact allow flags (plus any remote
-	// destinations already granted earlier in this interactive session prior to
-	// a /use switch that are actually present in this manifest, and the
-	// loopback rule inside Permits). Narrowing seedGranted to a.manifest keeps
-	// unrelated prior remotes out of a.granted so a later /model set cannot
-	// inherit them implicitly.
 	flags := provider.NewDestinationPolicy(a.allowed...)
 	baseline := flags
+	var baseDests []provider.Destination
+	baseDests = append(baseDests, a.allowed...)
 	if len(a.seedGranted) > 0 {
 		inManifest := make(map[provider.Destination]bool, len(a.manifest.Destinations()))
 		for _, d := range a.manifest.Destinations() {
 			inManifest[d] = true
 		}
-		var matched []provider.Destination
 		for _, d := range a.seedGranted {
 			if inManifest[d] {
-				matched = append(matched, d)
+				baseDests = append(baseDests, d)
 			}
 		}
-		if len(matched) > 0 {
-			baseline = provider.NewDestinationPolicy(append(append([]provider.Destination(nil), a.allowed...), matched...)...)
+		if len(baseDests) > len(a.allowed) {
+			baseline = provider.NewDestinationPolicy(baseDests...)
 		}
 	}
-	renderErr := a.renderForConsent(a.manifest, flags, baseline)
 
-	policy, _, err := a.consent(ctx, a.manifest, baseline, renderErr)
+	rememberedDests, matchedPurposes, tofuHealthy := a.matchTOFULocked(ctx, a.manifest, baseline)
+	var remembered provider.DestinationPolicy
+	if len(rememberedDests) > 0 {
+		remembered = provider.NewDestinationPolicy(rememberedDests...)
+		baseline = provider.NewDestinationPolicy(append(baseDests, rememberedDests...)...)
+	}
+
+	renderErr := a.renderForConsent(a.manifest, flags, remembered, baseline)
+
+	policy, uncovered, choice, err := a.consent(ctx, a.manifest, baseline, renderErr, tofuHealthy)
 	if err != nil {
 		return err
 	}
@@ -263,6 +395,13 @@ func (a *destinationAdmission) ensure(ctx context.Context) error {
 	}
 	a.admitted = true
 	a.granted = policy
+	a.remembered = remembered
+	a.tofuAutoAdmitted = matchedPurposes
+	if choice == consentRemember && len(uncovered) > 0 {
+		if a.persistTOFULocked(ctx, a.manifest, uncovered) {
+			a.remembered = provider.NewDestinationPolicy(append(rememberedDests, uncovered...)...)
+		}
+	}
 	return nil
 }
 
@@ -275,19 +414,86 @@ func (a *destinationAdmission) grantedPolicy() provider.DestinationPolicy {
 }
 
 // revoke atomically drops destination authority (D12: the /grants clear
-// path) and re-arms ensure, so the next goal re-runs the same batch gate.
-// Conversation resets never call this.
-func (a *destinationAdmission) revoke() {
+// path and superseded /use gate teardown) and re-arms ensure, so the next goal
+// re-runs the same batch gate. Conversation resets never call this.
+func (a *destinationAdmission) revoke() { a.revokeWithNote(clearedNote) }
+
+// revokeWithNote is revoke for a command other than /grants clear: note is
+// what the listings say about it until the next admission.
+func (a *destinationAdmission) revokeWithNote(note string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.clearedNote = note
 	a.gate.Clear()
 	a.admitted = false
+	a.granted = provider.DestinationPolicy{}
 	a.seedGranted = nil
+	a.remembered = provider.DestinationPolicy{}
+	a.tofuAutoAdmitted = nil
+}
+
+// suppressTOFU marks remembered TOFU destinations suppressed for the remainder
+// of this process (/grants clear).
+func (a *destinationAdmission) suppressTOFU() {
+	if a == nil || a.tofuSuppressed == nil {
+		return
+	}
+	a.tofuSuppressed.Store(true)
+}
+
+func (a *destinationAdmission) isTOFUSuppressed() bool {
+	return a != nil && a.tofuSuppressed != nil && a.tofuSuppressed.Load()
+}
+
+// revokeDestination immediately invalidates live authority for d (used by REPL
+// /destinations revoke <id>), preserving any other non-revoked session-granted
+// remotes in seedGranted so the next goal forces fresh consent for d.
+func (a *destinationAdmission) revokeDestination(d provider.Destination) bool {
+	if a == nil || d.IsZero() {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	present := (a.admitted && (a.granted.Permits(d) || a.remembered.Permits(d))) || slices.Contains(a.seedGranted, d)
+	if !present {
+		return false
+	}
+	flags := provider.NewDestinationPolicy(a.allowed...)
+	var keep []provider.Destination
+	seen := make(map[provider.Destination]bool)
+	addKeep := func(cand provider.Destination) {
+		if cand.IsZero() || cand.IsLocal() || cand == d || flags.Permits(cand) || seen[cand] {
+			return
+		}
+		seen[cand] = true
+		keep = append(keep, cand)
+	}
+	if a.admitted && a.manifest != nil {
+		for _, md := range a.manifest.Destinations() {
+			if a.granted.Permits(md) {
+				if _, tofuOnly := a.tofuAutoAdmitted[md]; !tofuOnly {
+					addKeep(md)
+				}
+			}
+		}
+	}
+	for _, sd := range a.seedGranted {
+		addKeep(sd)
+	}
+	a.clearedNote = destinationRevokedNote
+	a.gate.Clear()
+	a.admitted = false
+	a.granted = provider.DestinationPolicy{}
+	a.seedGranted = keep
+	a.remembered = provider.DestinationPolicy{}
+	a.tofuAutoAdmitted = nil
+	return true
 }
 
 // activeGrantedRemoteKeys returns the structured remote-grant keys currently
-// permitted by this admission's active grant, excluding literal-key providers
-// and returning nil when unadmitted.
+// permitted by this admission's active session grant, excluding literal/mixed
+// key providers and remotes admitted silently via TOFU (which stay bound to
+// their own Model Profile / user-config origin).
 func (a *destinationAdmission) activeGrantedRemoteKeys() []remoteGrantKey {
 	if a == nil {
 		return nil
@@ -300,6 +506,9 @@ func (a *destinationAdmission) activeGrantedRemoteKeys() []remoteGrantKey {
 	var out []remoteGrantKey
 	for _, d := range a.manifest.Destinations() {
 		if d.IsLocal() || !a.granted.Permits(d) {
+			continue
+		}
+		if _, tofuOnly := a.tofuAutoAdmitted[d]; tofuOnly {
 			continue
 		}
 		if id, ok := a.remoteIdentities[d.Provider()]; ok {
@@ -325,14 +534,20 @@ func (a *destinationAdmission) activeGrantedRemoteKeys() []remoteGrantKey {
 // flag-covered servers, or an earlier grant) is admitted even if its section
 // failed to print, as before, and a noninteractive refusal keeps its exact
 // bytes.
-func (a *destinationAdmission) consent(ctx context.Context, m *provider.DestinationManifest, baseline provider.DestinationPolicy, renderErr error) (provider.DestinationPolicy, bool, error) {
+func (a *destinationAdmission) consent(
+	ctx context.Context,
+	m *provider.DestinationManifest,
+	baseline provider.DestinationPolicy,
+	renderErr error,
+	tofuHealthy bool,
+) (provider.DestinationPolicy, []provider.Destination, consentChoice, error) {
 	// No explicit local/remote split: DestinationPolicy.Permits auto-admits
 	// literal loopback, so uncoveredAll can only ever surface remotes; a
 	// separate filter would be a second copy of that rule.
 	dests := m.Destinations()
 	uncovered := uncoveredAll(dests, baseline)
 	if len(uncovered) == 0 {
-		return baseline, false, nil
+		return baseline, nil, consentDeny, nil
 	}
 	// The diagnostic names the first uncovered remote in manifest order, so
 	// its bytes do not depend on how the question sorts.
@@ -346,7 +561,7 @@ func (a *destinationAdmission) consent(ctx context.Context, m *provider.Destinat
 	// test the rendering used for "needs your OK", so the screen and the
 	// decision cannot disagree.
 	if a.consentMode() != renderAsking {
-		return baseline, false, &admissionDeniedError{denied: denied, allow: uncovered[0].String()}
+		return baseline, nil, consentDeny, &admissionDeniedError{denied: denied, allow: uncovered[0].String()}
 	}
 	// Fail closed when the section did not print and golem would ask about an
 	// uncovered remote: the user has not seen what a yes admits, and a
@@ -355,23 +570,161 @@ func (a *destinationAdmission) consent(ctx context.Context, m *provider.Destinat
 	// as a goal, at startup the refusal ends the run, and run discards the
 	// line from the terminal as golem exits.
 	if renderErr != nil {
-		return baseline, false, fmt.Errorf("%w; the model-server section %w: %w", denied, errConsentNotShown, renderErr)
+		return baseline, nil, consentDeny, fmt.Errorf("%w; the model-server section %w: %w", denied, errConsentNotShown, renderErr)
 	}
-	ok, err := a.promptYN(ctx, consentQuestion(uncovered))
+	allowRemember := a.canRememberBatchLocked(m, uncovered, tofuHealthy)
+	var choice consentChoice
+	var err error
+	if a.promptChoice != nil {
+		choice, err = a.promptChoice(ctx, consentQuestionFor(uncovered, allowRemember), allowRemember)
+	} else {
+		var ok bool
+		ok, err = a.promptYN(ctx, consentQuestion(uncovered))
+		if ok {
+			choice = consentSession
+		}
+	}
 	if err != nil {
-		return baseline, false, err
+		return baseline, nil, consentDeny, err
 	}
 	// A reader that answers yes on a cancelled context (Ctrl-C racing a
 	// newline) has consented to nothing.
 	if err := ctx.Err(); err != nil {
-		return baseline, false, err
+		return baseline, nil, consentDeny, err
 	}
-	if !ok {
-		return baseline, false, denied
+	if choice == consentDeny {
+		return baseline, nil, consentDeny, denied
+	}
+	if choice == consentRemember && !allowRemember {
+		// Defense in depth: never persist when the batch is ineligible.
+		return baseline, nil, consentDeny, denied
 	}
 	// The approval grants exactly the manifest's destination set — not
 	// allow-all — plus whatever the flags already named.
-	return provider.NewDestinationPolicy(append(dests, a.allowed...)...), true, nil
+	return provider.NewDestinationPolicy(append(dests, a.allowed...)...), uncovered, choice, nil
+}
+
+// matchTOFULocked loads remembered TOFU records for uncovered remotes in m when
+// interactive TTY TOFU is active, eligible, and unsuppressed. Any store error
+// fails closed to zero trust with a safe, path-free warning. Callers hold a.mu.
+func (a *destinationAdmission) matchTOFULocked(
+	ctx context.Context,
+	m *provider.DestinationManifest,
+	baseline provider.DestinationPolicy,
+) (matched []provider.Destination, purposesByDest map[provider.Destination][]string, healthy bool) {
+	if !a.tofuEligible || !a.tofuOrigin.eligible() {
+		return nil, nil, false
+	}
+	uncovered := uncoveredAll(m.Destinations(), baseline)
+	if len(uncovered) == 0 {
+		return nil, nil, true
+	}
+	if a.isTOFUSuppressed() {
+		return nil, nil, false
+	}
+	if a.tofuStoreErr != nil || a.tofuStore == nil {
+		a.warnTOFUUnavailableLocked(a.tofuStoreErr)
+		return nil, nil, false
+	}
+	records, err := a.tofuStore.List(ctx)
+	if err != nil {
+		a.warnTOFUUnavailableLocked(err)
+		return nil, nil, false
+	}
+	for _, d := range uncovered {
+		id, ok := a.remoteIdentities[d.Provider()]
+		if !ok {
+			continue
+		}
+		purposes := dataBearingPurposes(m, d)
+		if len(purposes) == 0 {
+			continue
+		}
+		for _, rec := range records {
+			if rec.matches(d, id, a.tofuOrigin, purposes) {
+				matched = append(matched, d)
+				if purposesByDest == nil {
+					purposesByDest = make(map[provider.Destination][]string)
+				}
+				purposesByDest[d] = slices.Clone(rec.Purposes)
+				break
+			}
+		}
+	}
+	return matched, purposesByDest, true
+}
+
+func (a *destinationAdmission) canRememberBatchLocked(m *provider.DestinationManifest, uncovered []provider.Destination, tofuHealthy bool) bool {
+	if !tofuHealthy || !a.tofuEligible || a.tofuStore == nil || a.tofuStoreErr != nil || a.promptChoice == nil || !a.tofuOrigin.eligible() || len(uncovered) == 0 {
+		return false
+	}
+	for _, d := range uncovered {
+		if d.IsLocal() {
+			return false
+		}
+		if _, ok := a.remoteIdentities[d.Provider()]; !ok {
+			return false
+		}
+		if len(dataBearingPurposes(m, d)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *destinationAdmission) persistTOFULocked(ctx context.Context, m *provider.DestinationManifest, uncovered []provider.Destination) bool {
+	if !a.tofuEligible || a.tofuStore == nil || !a.tofuOrigin.eligible() || len(uncovered) == 0 {
+		return false
+	}
+	now := time.Now()
+	records := make([]destinationTrustRecord, 0, len(uncovered))
+	for _, d := range uncovered {
+		id, ok := a.remoteIdentities[d.Provider()]
+		if !ok {
+			return false
+		}
+		purposes := dataBearingPurposes(m, d)
+		rec, err := buildDestinationTrustRecord(d, id, a.tofuOrigin, purposes, now)
+		if err != nil {
+			a.writeConsentNoteLocked("warning: destination admitted for this session only (saved destination trust could not be updated)\n")
+			return false
+		}
+		records = append(records, rec)
+	}
+	if err := a.tofuStore.Remember(ctx, records...); err != nil {
+		cause := describeFailure(err).line("saved destination trust could not be updated")
+		if errors.Is(err, errDestTrustDurability) {
+			// The record may already be on disk, so "this session only" could
+			// be false: a later session would then admit without asking.
+			a.writeConsentNoteLocked("warning: destination admitted, but golem cannot tell whether it is remembered: " + cause + "; check with /destinations\n")
+			return false
+		}
+		a.writeConsentNoteLocked("warning: destination admitted for this session only: " + cause + "\n")
+		return false
+	}
+	a.writeConsentNoteLocked("remembered destination trust; manage with /destinations\n")
+	return true
+}
+
+func (a *destinationAdmission) warnTOFUUnavailableLocked(err error) {
+	if a.tofuWarned {
+		return
+	}
+	a.tofuWarned = true
+	a.writeConsentNoteLocked("warning: saved destination trust is unavailable or unsafe; ignoring saved destinations for this session\n" +
+		"  cause: " + describeFailure(err).line("the store could not be opened") + "\n")
+}
+
+func (a *destinationAdmission) writeConsentNoteLocked(msg string) {
+	if a.replOut != nil {
+		_, _ = io.WriteString(a.replOut, msg)
+		return
+	}
+	if a.spacer != nil {
+		_ = a.spacer.writeBlock(a.out, msg)
+		return
+	}
+	_, _ = io.WriteString(a.out, msg)
 }
 
 // extend admits a candidate model's destinations additively (#376). The
@@ -409,17 +762,54 @@ func (a *destinationAdmission) extend(ctx context.Context, edges []provider.Dest
 	// revoked, granted is authority the user WITHDREW: reusing it would
 	// silently re-admit a remote they cleared, so only the exact flags (and
 	// the normal loopback rule inside Permits) survive a revoke.
+	//
+	// If a remote was admitted silently via TOFU (never explicitly prompted
+	// this session) and the candidate adds a new data-bearing purpose outside
+	// its remembered purposes, withhold it from the baseline so consent runs
+	// fresh for the widened purpose set.
 	flags := provider.NewDestinationPolicy(a.allowed...)
-	baseline := a.baselineLocked()
+	baseline, nextAutoAdmitted := a.extendBaselineLocked(m)
+
+	// Carry forward previously remembered remotes that remain covered, then
+	// check TOFU for any uncovered remote in the candidate manifest.
+	var rememberedList []provider.Destination
+	if a.admitted {
+		for _, d := range m.Destinations() {
+			if !d.IsLocal() && baseline.Permits(d) && a.remembered.Permits(d) {
+				rememberedList = append(rememberedList, d)
+			}
+		}
+	}
+	matchedTOFU, matchedPurposes, tofuHealthy := a.matchTOFULocked(ctx, m, baseline)
+	if len(matchedTOFU) > 0 {
+		rememberedList = append(rememberedList, matchedTOFU...)
+		var baseDests []provider.Destination
+		baseDests = append(baseDests, a.allowed...)
+		for _, d := range m.Destinations() {
+			if !d.IsLocal() && baseline.Permits(d) {
+				baseDests = append(baseDests, d)
+			}
+		}
+		baseDests = append(baseDests, matchedTOFU...)
+		baseline = provider.NewDestinationPolicy(baseDests...)
+		if nextAutoAdmitted == nil {
+			nextAutoAdmitted = make(map[provider.Destination][]string, len(matchedPurposes))
+		}
+		for d, ps := range matchedPurposes {
+			nextAutoAdmitted[d] = ps
+		}
+	}
+	remembered := provider.NewDestinationPolicy(rememberedList...)
 
 	// Rendered before the decision: the question names the remotes of the
 	// PROPOSED manifest that need a yes, and the rendering shows their uses.
-	renderErr := a.renderForConsent(m, flags, baseline)
+	renderErr := a.renderForConsent(m, flags, remembered, baseline)
 
-	policy, newGrant, err := a.consent(ctx, m, baseline, renderErr)
+	policy, uncovered, choice, err := a.consent(ctx, m, baseline, renderErr, tofuHealthy)
 	if err != nil {
 		return false, err
 	}
+	newGrant := len(uncovered) > 0
 
 	// Last look before authority changes hands — and, on a proposal the
 	// baseline already covers, the only cancellation guard, because that
@@ -438,8 +828,64 @@ func (a *destinationAdmission) extend(ctx context.Context, edges []provider.Dest
 	a.manifest = m
 	a.edges = m.Edges()
 	a.granted = policy
+	a.remembered = remembered
+	a.tofuAutoAdmitted = nextAutoAdmitted
 	a.admitted = true
+	if choice == consentRemember && len(uncovered) > 0 {
+		if a.persistTOFULocked(ctx, m, uncovered) {
+			a.remembered = provider.NewDestinationPolicy(append(rememberedList, uncovered...)...)
+		}
+	}
 	return newGrant, nil
+}
+
+// extendBaselineLocked computes the baseline policy for an extend proposal m,
+// withholding any TOFU-only auto-admitted remote whose candidate data-bearing
+// purposes widen beyond the remembered purposes that admitted it.
+func (a *destinationAdmission) extendBaselineLocked(m *provider.DestinationManifest) (provider.DestinationPolicy, map[provider.Destination][]string) {
+	if !a.admitted {
+		if len(a.seedGranted) == 0 {
+			return provider.NewDestinationPolicy(a.allowed...), nil
+		}
+		inManifest := make(map[provider.Destination]bool, len(m.Destinations()))
+		for _, d := range m.Destinations() {
+			inManifest[d] = true
+		}
+		baseDests := append([]provider.Destination(nil), a.allowed...)
+		for _, d := range a.seedGranted {
+			if inManifest[d] {
+				baseDests = append(baseDests, d)
+			}
+		}
+		return provider.NewDestinationPolicy(baseDests...), nil
+	}
+	if len(a.tofuAutoAdmitted) == 0 {
+		return a.granted, nil
+	}
+	var allowed []provider.Destination
+	allowed = append(allowed, a.allowed...)
+	keptAuto := make(map[provider.Destination][]string)
+	for _, d := range a.manifest.Destinations() {
+		if d.IsLocal() || !a.granted.Permits(d) {
+			continue
+		}
+		if remPurposes, tofuOnly := a.tofuAutoAdmitted[d]; tofuOnly {
+			candPurposes := dataBearingPurposes(m, d)
+			covered := len(candPurposes) > 0
+			for _, p := range candPurposes {
+				if !slices.Contains(remPurposes, p) {
+					covered = false
+					break
+				}
+			}
+			if !covered {
+				continue
+			}
+			keptAuto[d] = slices.Clone(remPurposes)
+		}
+		allowed = append(allowed, d)
+	}
+	return provider.NewDestinationPolicy(allowed...), keptAuto
 }
 
 // manifestCovers reports whether every edge in proposed already appears in
@@ -469,7 +915,18 @@ func (a *destinationAdmission) setPrompt(promptYN func(ctx context.Context, prom
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.promptYN = promptYN
+	a.promptChoice = nil
 	a.interactive = promptYN != nil
+}
+
+// setPromptChoice rebinds the interactive seam with [y/a/N] support when
+// interactive TTY TOFU is active.
+func (a *destinationAdmission) setPromptChoice(fn func(ctx context.Context, prompt string, allowRemember bool) (consentChoice, error)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.promptChoice = fn
+	a.promptYN = nil
+	a.interactive = fn != nil
 }
 
 // setReplOut binds the writer the REPL's line source prints to. Every consent
@@ -488,19 +945,19 @@ func (a *destinationAdmission) setReplOut(out io.Writer) {
 // can be asked and refusing otherwise, and returns the write error for consent,
 // which refuses on it only where golem would ask about an uncovered remote.
 // Callers hold a.mu.
-func (a *destinationAdmission) renderForConsent(m *provider.DestinationManifest, flags, baseline provider.DestinationPolicy) error {
+func (a *destinationAdmission) renderForConsent(m *provider.DestinationManifest, flags, remembered, baseline provider.DestinationPolicy) error {
 	w := a.out
 	if a.replOut != nil {
 		w = a.replOut
 	} else if a.spacer != nil {
 		var b strings.Builder
-		if err := renderManifest(&b, m, a.keySources, remoteStates(m, flags, baseline, a.consentMode()),
+		if err := renderManifest(&b, m, a.keySources, remoteStatesWithRemembered(m, flags, remembered, baseline, a.consentMode()),
 			manifestOpts{style: styleFor(w, a.noColor), operation: a.operation}); err != nil {
 			return err
 		}
 		return a.spacer.writeBlock(w, b.String())
 	}
-	return renderManifest(w, m, a.keySources, remoteStates(m, flags, baseline, a.consentMode()),
+	return renderManifest(w, m, a.keySources, remoteStatesWithRemembered(m, flags, remembered, baseline, a.consentMode()),
 		manifestOpts{style: styleFor(w, a.noColor), operation: a.operation})
 }
 
@@ -590,8 +1047,8 @@ func (a *destinationAdmission) render(w io.Writer, style consoleStyle) {
 	baseline := a.baselineLocked()
 	// A listing asks nothing, so a failed write admits nothing; like the rest
 	// of the slash command's output, it is not reported.
-	_ = renderManifest(w, a.manifest, a.keySources, remoteStates(a.manifest, flags, baseline, renderListing),
-		manifestOpts{style: style, cleared: !a.admitted})
+	_ = renderManifest(w, a.manifest, a.keySources, remoteStatesWithRemembered(a.manifest, flags, a.remembered, baseline, renderListing),
+		manifestOpts{style: style, cleared: !a.admitted, note: a.clearedNote})
 }
 
 // renderStatus writes /status's model-server section in style: every edge the
@@ -615,28 +1072,68 @@ func (a *destinationAdmission) renderStatus(w io.Writer, style consoleStyle, cur
 	if err != nil {
 		return err
 	}
-	return renderManifest(w, m, a.keySources, remoteStates(m, provider.NewDestinationPolicy(a.allowed...), a.baselineLocked(), renderListing),
-		manifestOpts{style: style, cleared: !a.admitted})
+	return renderManifest(w, m, a.keySources, remoteStatesWithRemembered(m, provider.NewDestinationPolicy(a.allowed...), a.remembered, a.baselineLocked(), renderListing),
+		manifestOpts{style: style, cleared: !a.admitted, note: a.clearedNote})
 }
 
 // baselineLocked is the policy a consent decision and its rendering are judged
-// against: the grant while admitted, else only the exact allow flags (plus the
-// loopback rule inside Permits). Once revoked, granted is authority the user
-// withdrew, so it never counts. The caller holds a.mu.
+// against: the grant while admitted, else the exact allow flags (plus the
+// loopback rule inside Permits) and the session approvals /destinations revoke
+// kept, which the next admission reuses without asking. Once revoked, granted
+// is authority the user withdrew, so it never counts, and /grants clear drops
+// the kept approvals too. The caller holds a.mu.
 func (a *destinationAdmission) baselineLocked() provider.DestinationPolicy {
 	if a.admitted {
 		return a.granted
 	}
-	return provider.NewDestinationPolicy(a.allowed...)
+	return provider.NewDestinationPolicy(append(slices.Clone(a.allowed), a.seedGranted...)...)
 }
 
 // consentMode is the render mode for a manifest shown before the consent
 // decision: asking when a question can be asked, refusing otherwise.
 func (a *destinationAdmission) consentMode() renderMode {
-	if a.interactive && a.promptYN != nil {
+	if a.interactive && (a.promptChoice != nil || a.promptYN != nil) {
 		return renderAsking
 	}
 	return renderRefusing
+}
+
+func parseConsentAnswer(line string, allowRemember bool) consentChoice {
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return consentSession
+	case "a", "always":
+		if allowRemember {
+			return consentRemember
+		}
+		return consentDeny
+	default:
+		return consentDeny
+	}
+}
+
+func readStartupConsentLine(in io.Reader, out io.Writer, prompt string) (string, error) {
+	if _, err := fmt.Fprint(out, prompt); err != nil {
+		return "", questionNotShown(err)
+	}
+	var line []byte
+	buf := make([]byte, 1)
+	for {
+		n, err := in.Read(buf)
+		if n > 0 {
+			if buf[0] == '\n' {
+				break
+			}
+			line = append(line, buf[0])
+		}
+		if errors.Is(err, io.EOF) {
+			return "", newIndexRefusal([]string{"the startup question got no answer before input ended"}, "%w", err)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return string(line), nil
 }
 
 // startupPromptYN is the pre-REPL consent reader: one line from stdin, read
@@ -646,28 +1143,23 @@ func (a *destinationAdmission) consentMode() renderMode {
 // question whose prompt fails to write is never answered.
 func startupPromptYN(in io.Reader, out io.Writer) func(context.Context, string) (bool, error) {
 	return func(_ context.Context, prompt string) (bool, error) {
-		if _, err := fmt.Fprint(out, prompt); err != nil {
-			return false, questionNotShown(err)
+		line, err := readStartupConsentLine(in, out, prompt)
+		if err != nil {
+			return false, err
 		}
-		var line []byte
-		buf := make([]byte, 1)
-		for {
-			n, err := in.Read(buf)
-			if n > 0 {
-				if buf[0] == '\n' {
-					break
-				}
-				line = append(line, buf[0])
-			}
-			if errors.Is(err, io.EOF) {
-				return false, newIndexRefusal([]string{"the startup question got no answer before input ended"}, "%w", err)
-			}
-			if err != nil {
-				return false, err
-			}
+		return parseConsentAnswer(line, false) == consentSession, nil
+	}
+}
+
+// startupPromptChoice is the pre-REPL [y/a/N] / [y/N] consent reader sharing
+// startupPromptYN's byte-at-a-time input discipline.
+func startupPromptChoice(in io.Reader, out io.Writer) func(context.Context, string, bool) (consentChoice, error) {
+	return func(_ context.Context, prompt string, allowRemember bool) (consentChoice, error) {
+		line, err := readStartupConsentLine(in, out, prompt)
+		if err != nil {
+			return consentDeny, err
 		}
-		answer := strings.ToLower(strings.TrimSpace(string(line)))
-		return answer == "y" || answer == "yes", nil
+		return parseConsentAnswer(line, allowRemember), nil
 	}
 }
 
@@ -675,18 +1167,29 @@ func startupPromptYN(in io.Reader, out io.Writer) func(context.Context, string) 
 // EOF declines rather than admits.
 func lineSourcePromptYN(src lineSource) func(context.Context, string) (bool, error) {
 	return func(ctx context.Context, prompt string) (bool, error) {
-		line, ok, err := src.ReadAnswer(ctx, prompt)
-		if errors.Is(err, errInterrupted) {
-			return false, context.Canceled
-		}
+		choice, err := lineSourcePromptChoice(src)(ctx, prompt, false)
 		if err != nil {
 			return false, err
 		}
-		if !ok {
-			return false, nil
+		return choice == consentSession, nil
+	}
+}
+
+// lineSourcePromptChoice adapts the REPL lineSource to the [y/a/N] / [y/N]
+// consent seam. EOF declines rather than admits.
+func lineSourcePromptChoice(src lineSource) func(context.Context, string, bool) (consentChoice, error) {
+	return func(ctx context.Context, prompt string, allowRemember bool) (consentChoice, error) {
+		line, ok, err := src.ReadAnswer(ctx, prompt)
+		if errors.Is(err, errInterrupted) {
+			return consentDeny, context.Canceled
 		}
-		answer := strings.ToLower(strings.TrimSpace(line))
-		return answer == "y" || answer == "yes", nil
+		if err != nil {
+			return consentDeny, err
+		}
+		if !ok {
+			return consentDeny, nil
+		}
+		return parseConsentAnswer(line, allowRemember), nil
 	}
 }
 

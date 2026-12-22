@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -203,9 +204,12 @@ type replSession struct {
 	// destAdmission is the destination-consent surface (#477). Its lifetime
 	// is deliberately different from grants: conversation resets (/new,
 	// /clear, /resume) leave destination authority standing, while
-	// /grants clear revokes it and the next GOAL re-runs the batch gate.
+	// /grants clear revokes it and suppresses remembered TOFU destinations for
+	// the rest of the process, and the next GOAL re-runs the batch gate.
 	// nil in ungated contexts.
-	destAdmission *destinationAdmission
+	destAdmission  *destinationAdmission
+	tofuStore      *destinationTrustStore // interactive TTY REPL persistent TOFU store
+	tofuSuppressed *atomic.Bool           // set by /grants clear for the rest of this process
 	// headlessApprover is the non-interactive -allow-tool approver (#352). It
 	// is non-nil only for one-shot runs that named at least one gated tool;
 	// the REPL never has one, and a nil value keeps the pre-#352 fail-safe.
@@ -1204,6 +1208,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		return "", true
 	case "/trust":
 		handleTrust(ctx, out, sess, fields)
+	case "/destinations":
+		handleDestinations(ctx, out, sess, fields)
 	case "/help":
 		_, _ = fmt.Fprint(out, golemHelp)
 		if len(sess.recipes) != 0 {
@@ -1403,6 +1409,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			sess.grants.clear()
 			revokedDest := len(sess.sessionRemoteGrants) > 0
 			sess.sessionRemoteGrants = nil
+			sess.suppressTOFU()
 			if sess.destAdmission != nil {
 				sess.destAdmission.revoke()
 				revokedDest = true
@@ -1925,8 +1932,10 @@ const golemHelp = `commands:
                  show or set session auto-approval for write/edit tools
   /trust [sha256:<digest>]
                  inspect project documents or approve their exact snapshot
+  /destinations [revoke <id> | clear]
+                 list, revoke, or clear remembered remote model destinations
   /grants [clear]
-                 count active session approval grants, or revoke them all
+                 count active session approval grants, or revoke them all (also suppresses remembered destinations for this session)
   /allow-write   enable the approval-gated write_file/edit_file tools for the rest of this session (Trusted profile only)
   /allow-exec    enable the approval-gated command tools for the rest of this session (Trusted profile only)
   /git-context refresh

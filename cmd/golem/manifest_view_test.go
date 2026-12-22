@@ -811,3 +811,53 @@ func TestRenderManifestKeySourceLines(t *testing.T) {
 		t.Errorf("rendered block:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestConsentQuestionForAndDataBearingPurposes(t *testing.T) {
+	hostile, err := provider.NewDestination("evil\x1b[31m", "https://evil.example.com")
+	if err == nil {
+		t.Fatalf("expected control-char provider rejection, got %v", hostile)
+	}
+	rem := admDest(t, "cloud", "https://cloud.example.com")
+	if got := consentQuestionFor([]provider.Destination{rem}, false); got != "Send data to cloud (remote) during this session? [y/N] " {
+		t.Fatalf("consentQuestionFor(false) = %q", got)
+	}
+	if got := consentQuestionFor([]provider.Destination{rem}, true); got != "Send data to cloud (remote)? [y/a/N] (y=session, a=remember) " {
+		t.Fatalf("consentQuestionFor(true) = %q", got)
+	}
+	m := testManifest(t,
+		provider.DestinationEdge{Purpose: "agent", Destination: rem},
+		provider.DestinationEdge{Purpose: embeddingUseCase, Destination: rem},
+		provider.DestinationEdge{Purpose: provider.DestinationPurposeModelRefresh, Destination: rem},
+		provider.DestinationEdge{Purpose: provider.DestinationPurposeCapabilityProbe, Destination: rem},
+		provider.DestinationEdge{Purpose: "custom-data", Destination: rem},
+	)
+	got := dataBearingPurposes(m, rem)
+	want := []string{"agent", "custom-data", embeddingUseCase}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("dataBearingPurposes = %v, want %v", got, want)
+	}
+}
+
+func TestRemoteStatesWithRemembered(t *testing.T) {
+	remA := admDest(t, "alpha", "https://alpha.example.com")
+	remB := admDest(t, "beta", "https://beta.example.com")
+	remC := admDest(t, "gamma", "https://gamma.example.com")
+	m := testManifest(t,
+		provider.DestinationEdge{Purpose: "agent", Destination: remA},
+		provider.DestinationEdge{Purpose: "agent", Destination: remB},
+		provider.DestinationEdge{Purpose: "agent", Destination: remC},
+	)
+	flags := provider.NewDestinationPolicy(remA)
+	remembered := provider.NewDestinationPolicy(remA, remB)
+	baseline := provider.NewDestinationPolicy(remA, remB, remC)
+	got := remoteStatesWithRemembered(m, flags, remembered, baseline, renderListing)
+	if got[remA] != remoteAllowedByFlag {
+		t.Fatalf("remA = %v, want remoteAllowedByFlag (flag beats remembered)", got[remA])
+	}
+	if got[remB] != remoteRemembered {
+		t.Fatalf("remB = %v, want remoteRemembered", got[remB])
+	}
+	if got[remC] != remoteAllowedEarlier {
+		t.Fatalf("remC = %v, want remoteAllowedEarlier", got[remC])
+	}
+}

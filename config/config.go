@@ -287,6 +287,7 @@ type resolvedKey struct {
 	effective  string
 	components []string
 	names      []string // variable names, never values, in reference order
+	hasLiteral bool     // true when the original template contained bytes outside ${NAME}
 }
 
 // APIKeyRefNames returns the environment variable names the provider's
@@ -306,6 +307,27 @@ func (c *Config) APIKeyRefNames(provider string) []string {
 		return nil
 	}
 	return slices.Clone(rk.names)
+}
+
+// APIKeyHasLiteral reports whether provider's api_key contains any literal
+// text (either a plain-text literal key or a mixed literal/${NAME} template).
+// It returns false for keyless providers, pure ${NAME} templates, unknown
+// providers, or a nil Config. When a previously finalized record is stale
+// because api_key was mutated after finalize, any non-empty api_key fails
+// closed and reports true.
+func (c *Config) APIKeyHasLiteral(provider string) bool {
+	if c == nil {
+		return false
+	}
+	p, ok := c.Providers[provider]
+	if !ok || p.APIKey == "" {
+		return false
+	}
+	rk, ok := c.resolved[provider]
+	if !ok || rk.effective != p.APIKey {
+		return true
+	}
+	return rk.hasLiteral
 }
 
 // ErrConfigNotFound indicates that Default could not find a models.json file
@@ -731,27 +753,28 @@ func refuseKeyRefs(c *Config) error {
 // secret value. Only the provider api_key field uses this helper.
 // components holds each value lookup returned, and names the matching
 // variable names, in reference order; both are nil for a literal value and
-// on error.
-func expandAPIKeyRefs(providerName, value string, lookup func(string) (string, bool)) (expanded string, components, names []string, err error) {
+// on error. hasLiteral reports whether any byte outside a ${NAME} reference
+// was present in value.
+func expandAPIKeyRefs(providerName, value string, lookup func(string) (string, bool)) (expanded string, components, names []string, hasLiteral bool, err error) {
 	if !strings.Contains(value, "${") {
-		return value, nil, nil, nil
+		return value, nil, nil, value != "", nil
 	}
 	var b strings.Builder
 	for i := 0; i < len(value); {
 		if value[i] == '$' && i+1 < len(value) && value[i+1] == '{' {
 			rel := strings.IndexByte(value[i+2:], '}')
 			if rel < 0 {
-				return "", nil, nil, diagWrap(CodeKeyReferenceMalformed, SubjectProvider, providerName,
+				return "", nil, nil, false, diagWrap(CodeKeyReferenceMalformed, SubjectProvider, providerName,
 					fmt.Errorf("config: provider %q api_key: malformed environment reference", providerName))
 			}
 			name := value[i+2 : i+2+rel]
 			if !validEnvName(name) {
-				return "", nil, nil, diagWrap(CodeKeyReferenceMalformed, SubjectProvider, providerName,
+				return "", nil, nil, false, diagWrap(CodeKeyReferenceMalformed, SubjectProvider, providerName,
 					fmt.Errorf("config: provider %q api_key: malformed environment reference", providerName))
 			}
 			v, ok := lookup(name)
 			if !ok || v == "" {
-				return "", nil, nil, diagWrap(CodeKeyReferenceUnavailable, SubjectProvider, providerName,
+				return "", nil, nil, false, diagWrap(CodeKeyReferenceUnavailable, SubjectProvider, providerName,
 					fmt.Errorf("config: provider %q api_key references unset or empty environment variable %q", providerName, name))
 			}
 			b.WriteString(v)
@@ -760,10 +783,11 @@ func expandAPIKeyRefs(providerName, value string, lookup func(string) (string, b
 			i += 2 + rel + 1
 			continue
 		}
+		hasLiteral = true
 		b.WriteByte(value[i])
 		i++
 	}
-	return b.String(), components, names, nil
+	return b.String(), components, names, hasLiteral, nil
 }
 
 // validEnvName reports whether s is a POSIX-style environment identifier
@@ -823,7 +847,7 @@ func (cfg *Config) expandProviderAPIKeys(lookup func(string) (string, bool)) err
 	var resolved map[string]resolvedKey
 	for _, k := range keys {
 		p := cfg.Providers[k]
-		expanded, components, names, err := expandAPIKeyRefs(k, p.APIKey, memoLookup)
+		expanded, components, names, hasLiteral, err := expandAPIKeyRefs(k, p.APIKey, memoLookup)
 		if err != nil {
 			return err
 		}
@@ -833,7 +857,7 @@ func (cfg *Config) expandProviderAPIKeys(lookup func(string) (string, bool)) err
 			if resolved == nil {
 				resolved = make(map[string]resolvedKey)
 			}
-			resolved[k] = resolvedKey{effective: expanded, components: components, names: names}
+			resolved[k] = resolvedKey{effective: expanded, components: components, names: names, hasLiteral: hasLiteral}
 		}
 	}
 	cfg.resolved = resolved
