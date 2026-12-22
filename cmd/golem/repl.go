@@ -40,7 +40,6 @@ type replSession struct {
 	profile             golemruntime.Profile
 	cliFlags            flags                                                       // startup normalized CLI flags prior to GolemDefaults merge
 	activeProfileID     profiles.ID                                                 // currently active Model Profile ID, or "" if loaded from models.json/configless
-	golemDefaults       *config.GolemDefaults                                       // advisory defaults from the currently loaded config/profile
 	capProfileStore     fingerprint.Store                                           // shared fingerprint profile store for /use bundle bootstrap
 	capEvidenceLog      func(func(string) (string, bool)) fingerprint.EvidenceStore // shared capability evidence log binder for /use
 	summarizer          *swappableSummarizer                                        // atomic runtime summarizer handle retargeted on /use
@@ -95,9 +94,14 @@ type replSession struct {
 	// parent-following dispatch route (-1 when absent), which /model set
 	// replaces at publication. collisions are the recipes named like built-in
 	// commands, replaced by a /recipes reload whose discovery succeeds.
-	startup                    *startupView
-	retrieval                  *readyRetrieve
-	retrievalExplicit          bool
+	startup           *startupView
+	retrieval         *readyRetrieve
+	retrievalExplicit bool
+	// retrievalOpts and indexer are what /use rebuilds the mounted retrieval
+	// from: the options every reader of this session is opened with, and the
+	// background index job (nil when this session runs none).
+	retrievalOpts              retrieveOpts
+	indexer                    *autoIndexRunner
 	activeRoute, dispatchRoute int
 	collisions                 []recipeCollision
 	recipeIssues               []recipeIssue // the other recipe problems; reload replaces both
@@ -141,7 +145,6 @@ type replSession struct {
 	// verifier) is built with it.
 	screenBudget     time.Duration
 	maxSteps         int
-	startupMaxSteps  int
 	maxStepsExplicit bool
 	// startupBudget is the budget resolved at startup. It is IMMUTABLE and
 	// exists only for the AgentFlow planner/driver, which freeze their own
@@ -701,13 +704,14 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	return runOnceWithOptions(ctx, out, interrupts, sess, line, src, turnRunOptions{recipeHint: hint})
 }
 
+// effectiveTurnMaxSteps is the step limit a turn shows and the one it runs
+// under. They are always the same number: the runtime holds only a typed
+// -max-steps, so a limit from a profile default, a /use switch or a recipe
+// reaches the turn here or not at all.
 func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (displayMaxSteps int, turnMaxSteps int) {
 	displayMaxSteps = sess.maxSteps
 	if execHint == nil || execHint.maxSteps <= 0 {
-		if sess.maxSteps > 0 && sess.startupMaxSteps > 0 && sess.maxSteps != sess.startupMaxSteps {
-			return displayMaxSteps, sess.maxSteps
-		}
-		return displayMaxSteps, 0
+		return displayMaxSteps, sess.maxSteps
 	}
 	capped := min(execHint.maxSteps, recipe.MaxStepsLimit)
 	if sess.maxStepsExplicit && sess.maxSteps > 0 && capped > sess.maxSteps {

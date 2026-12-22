@@ -67,6 +67,39 @@ type autoIndexJob struct {
 	openRetriever func(context.Context, string) (*retrievalReader, vsDecision, rag.StoreStats, error)
 }
 
+// indexTarget is the provider side of an auto-index run, the part a /use
+// switch replaces: the bundle's config and router, the embedding chain, the
+// -grounding recorder and the -progressive summarizer.
+type indexTarget struct {
+	cfg       *config.Config
+	router    *provider.Router
+	embChain  []string
+	recorder  *evidenceRecorder
+	summarize rag.SourceSummaryGenerator
+}
+
+// autoIndexRunner owns the session's one background index job. launch starts a
+// job and returns its cancel-and-join. Used from the session goroutine only.
+type autoIndexRunner struct {
+	launch func(indexTarget) (stop func())
+	halt   func()
+}
+
+// start replaces the running job, if any, with one over t.
+func (r *autoIndexRunner) start(t indexTarget) {
+	r.stop()
+	r.halt = r.launch(t)
+}
+
+// stop cancels and joins the running job. Safe on nil and when none runs.
+func (r *autoIndexRunner) stop() {
+	if r == nil || r.halt == nil {
+		return
+	}
+	r.halt()
+	r.halt = nil
+}
+
 // runAutoIndex acquires the workspace writer lease, probes the actual vector
 // space, builds and validates an immutable staging generation, publishes its
 // active pointer, then swaps the read-only delegate. It is synchronous; the

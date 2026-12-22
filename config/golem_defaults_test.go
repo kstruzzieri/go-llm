@@ -105,6 +105,7 @@ func TestGolemDefaultsValidation(t *testing.T) {
 		{"unknown delegate_role", map[string]any{"delegate_role": "ghost"}, CodeDefaultsInvalid, SubjectRole, "ghost"},
 		{"max_steps zero", map[string]any{"max_steps": 0}, CodeDefaultsInvalid, SubjectNone, ""},
 		{"max_steps negative", map[string]any{"max_steps": -5}, CodeDefaultsInvalid, SubjectNone, ""},
+		{"max_steps above the limit", map[string]any{"max_steps": 201}, CodeDefaultsInvalid, SubjectNone, ""},
 		{"invalid escalation_profile bare", map[string]any{"escalation_profile": "local"}, CodeDefaultsInvalid, SubjectNone, ""},
 		{"invalid escalation_profile traversal", map[string]any{"escalation_profile": "user/../evil"}, CodeDefaultsInvalid, SubjectNone, ""},
 		{"warn_tokens negative", map[string]any{"warn_tokens": -1}, CodeDefaultsInvalid, SubjectNone, ""},

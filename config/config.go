@@ -196,6 +196,12 @@ type ThinkTagsConfig struct {
 	Close string `json:"close"`
 }
 
+// maxGolemSteps is the largest golem.max_steps a config may suggest, the same
+// ceiling a recipe has (recipe.MaxStepsLimit): a config file can arrive with a
+// cloned repository, so it must not set an open-ended run. -max-steps is not
+// limited.
+const maxGolemSteps = 200
+
 // GolemDefaults holds optional advisory Golem CLI defaults embedded in a
 // models.json or Model Profile under the top-level "golem" key. Explicit CLI
 // flags always override these defaults, and authority boundaries (Runtime
@@ -1156,9 +1162,9 @@ func (cfg *Config) validateGolemDefaults() error {
 				fmt.Errorf("config: golem.delegate_role references unknown role %q", g.DelegateRole))
 		}
 	}
-	if g.MaxSteps != nil && *g.MaxSteps < 1 {
+	if g.MaxSteps != nil && (*g.MaxSteps < 1 || *g.MaxSteps > maxGolemSteps) {
 		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
-			fmt.Errorf("config: golem.max_steps must be >= 1"))
+			fmt.Errorf("config: golem.max_steps must be between 1 and %d", maxGolemSteps))
 	}
 	if g.EscalationProfile != "" && !profileid.Valid(g.EscalationProfile) {
 		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",

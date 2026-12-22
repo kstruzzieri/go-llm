@@ -1292,7 +1292,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// runtime receive; validateFlags already rejected bad values.
 	sandbox := resolveSandbox(f)
 	f = applyProfileGates(f, profile, sandbox)
-	cliFlags := f
+	cliFlags := f // before the profile's golem defaults: what /use merges the next profile's onto
 	if p := feedbackNoRagProblem(f); p != nil {
 		view.problems = append(view.problems, *p)
 	}
@@ -1361,7 +1361,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
 	warnLiteralAPIKeys(stderr, spacer, cfg)
-	// #943 / ADR 0003: merge advisory profile "golem" defaults AFTER Runtime
+	// #943: merge advisory profile "golem" defaults AFTER Runtime
 	// Profile and sandbox are resolved from explicit CLI flags, and BEFORE
 	// route planning and destination admission.
 	var defaultNotices []attentionEntry
@@ -1399,21 +1399,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if embChainErr == nil && retrievalEnabled {
 		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: embeddingUseCase, Chain: embChain})
 	}
-	if f.grounding && cfg != nil {
-		// Grounding (#348, merged via #480) binds the extract and verify use
-		// cases at runtime. Mirror newGroundingService's resolution: BOTH
-		// must resolve or the feature degrades with its own warning and no
-		// route is planned — absence here is feature-off, never recommend.
-		groundingRoutes := make([]providerbootstrap.PlannedRoute, 0, 2)
-		for _, uc := range []string{config.UseCaseExtract, config.UseCaseVerify} {
-			chain, cerr := cfg.RoleFallbackChain(uc)
-			if cerr != nil || len(chain) == 0 {
-				groundingRoutes = nil
-				break
-			}
-			groundingRoutes = append(groundingRoutes, providerbootstrap.PlannedRoute{UseCase: uc, Chain: chain})
-		}
-		routes = append(routes, groundingRoutes...)
+	if f.grounding {
+		routes = append(routes, groundingRoutes(cfg)...)
 	}
 	var dchain []string
 	var droles [][]string
@@ -1816,7 +1803,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	retrieveLine := ""
 	retrieveRequested := f.ragDB != "" || f.noRag
 	var ready *readyRetrieve
-	var mountedRetrieval *readyRetrieve // whichever branch below mounts, for /status
+	var mountedRetrieval *readyRetrieve // whichever branch below mounts, for /status and /use
+	retrievalOpts := retrieveOpts{
+		noRag:       f.noRag,
+		ragDB:       f.ragDB,
+		autoDBPath:  autoDBPath,
+		workspaceID: autoWorkspaceID,
+		weighter:    feedbackWeighter,
+		progressive: f.progressive,
+		recorder:    groundingRec,
+		usage:       usage,
+	}
 	if autoIndexEnabled(f, autoErr, embChainErr) {
 		// Install a valid prior immutable generation before the background
 		// refresh starts. The controller remains warming only on a true first run.
@@ -1830,11 +1827,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			}
 		}()
 		retrieve, mountedRetrieval = ready.liveTool(), ready
-		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrieveOpts{
-			autoDBPath:  autoDBPath,
-			workspaceID: autoWorkspaceID, weighter: feedbackWeighter, progressive: f.progressive, recorder: groundingRec,
-			usage: usage,
-		})
+		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrievalOpts)
 		if rr.issue != nil {
 			view.problems = append(view.problems, rr.issue.problem(repairs()))
 			retrievalProblem = true
@@ -1853,16 +1846,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// false, which is what actually suppresses the generic no-index notice.
 		retrieveRequested = true
 	} else if retrievalEnabled {
-		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrieveOpts{
-			noRag:       f.noRag,
-			ragDB:       f.ragDB,
-			autoDBPath:  autoDBPath,
-			workspaceID: autoWorkspaceID,
-			weighter:    feedbackWeighter,
-			progressive: f.progressive,
-			recorder:    groundingRec,
-			usage:       usage,
-		})
+		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrievalOpts)
 		if rr.reader != nil {
 			// Route the explicit generation through the same readyRetrieve
 			// controller + LiveRetrieve adapter the auto path uses: acquire
@@ -2403,12 +2387,15 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		summarizer = summarizerHolder.Summarize
 	}
 	runtime, err := golemruntime.New(ctx, golemruntime.Options{
-		Root:     root,
-		System:   baseSystem,
-		Profile:  profile,
-		Sandbox:  sandbox,
-		Tools:    tools[readToolCount:],
-		MaxSteps: f.maxSteps,
+		Root:    root,
+		System:  baseSystem,
+		Profile: profile,
+		Sandbox: sandbox,
+		Tools:   tools[readToolCount:],
+		// The typed limit only: the runtime never lets a turn exceed it. A
+		// profile's advisory max_steps goes per turn (effectiveTurnMaxSteps),
+		// so /use can raise it as well as lower it.
+		MaxSteps: cliFlags.maxSteps,
 		Budget:   budget,
 		// The REPL line reader accepts lines up to 1 MiB; keep the runtime's
 		// message bound in lockstep so a pasted log or diff is not rejected.
@@ -2440,16 +2427,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if f.promptSet {
 		renderOut = stderr
 	}
-	var startupGolemDefaults *config.GolemDefaults
-	if cfg != nil {
-		startupGolemDefaults = cfg.Golem
-	}
 	sess = &replSession{
 		notice:           func(line string) { _, _ = fmt.Fprintln(stderr, line) },
 		profile:          profile,
 		cliFlags:         cliFlags,
 		activeProfileID:  activeProfileID,
-		golemDefaults:    startupGolemDefaults,
 		capProfileStore:  profileStore,
 		capEvidenceLog:   capEvidenceFactory,
 		summarizer:       summarizerHolder,
@@ -2546,6 +2528,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	// What /status reads beside the live state (#857).
 	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mountedRetrieval, f.ragDB != "" && retrievalEnabled
+	sess.retrievalOpts = retrievalOpts
 	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
 	sess.selection.checkOutcomes = prep.outcomes
 	if pendingTrust {
@@ -2557,7 +2540,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if sess.maxSteps == 0 {
 		sess.maxSteps = 16 // mirror agent defaultMaxSteps so the footer's k/max is accurate
 	}
-	sess.startupMaxSteps = sess.maxSteps
 	if lineSourceModeFor(f) == sourceREPL {
 		if base, err := os.UserConfigDir(); err == nil {
 			sess.commandsDir = golemmeta.CommandsDir(base)
@@ -2630,12 +2612,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 	}()
 
-	// startAutoIndex is nil unless auto-indexing is enabled. It is a closure so
-	// the REPL branch can start it after binding the idle display and stop it
-	// before the source closes; every other mode never starts it at all.
-	var startAutoIndex func() func()
+	// indexer is nil unless auto-indexing is enabled. It is started late so
+	// the REPL branch can bind the idle display first and stop it before the
+	// source closes; every other mode never starts it at all. /use restarts it
+	// over the new profile's bundle.
+	var indexer *autoIndexRunner
+	startupIndex := indexTarget{
+		cfg: bundle.Config, router: bundle.Router, embChain: embChain,
+		recorder: groundingRec, summarize: sourceSummarizer,
+	}
 	if ready != nil {
-		startAutoIndex = func() func() {
+		indexer = &autoIndexRunner{launch: func(t indexTarget) func() {
 			// Launched after startup construction succeeds so async notices never
 			// interleave the synchronous startup block, and setup errors do not race
 			// the background job against deferred provider cleanup.
@@ -2647,17 +2634,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 					root:        root,
 					dbPath:      autoDBPath,
 					workspaceID: autoWorkspaceID,
-					cfg:         bundle.Config,
-					router:      bundle.Router,
+					cfg:         t.cfg,
+					router:      t.router,
 					embedder: newChainEmbedder(func(rc context.Context, rreq provider.RoutingRequest) (embedExecutor, error) {
-						return bundle.Router.Route(rc, rreq)
-					}, embChain, usage),
-					embChain:    embChain,
+						return t.router.Route(rc, rreq)
+					}, t.embChain, usage),
+					embChain:    t.embChain,
 					weighter:    feedbackWeighter,
 					progressive: f.progressive,
-					recorder:    groundingRec,
+					recorder:    t.recorder,
 					usage:       usage,
-					summarize:   sourceSummarizer,
+					summarize:   t.summarize,
 					ready:       ready,
 					notice:      notice,
 				})
@@ -2666,21 +2653,23 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				cancelAuto()
 				<-autoDone
 			}
-		}
+		}}
 	}
 	if hooks.startAutoIndex != nil {
-		startAutoIndex = hooks.startAutoIndex
+		indexer = &autoIndexRunner{launch: func(indexTarget) func() { return hooks.startAutoIndex() }}
 	}
+	sess.indexer = indexer
 
 	// beginWork is every mode's switch from setup to work: the startup view,
 	// then the auto-index job, so its notices never interleave the view.
 	// stop is deferred by the caller; it is a no-op when nothing started.
 	beginWork := func(mode lineSourceMode) (stop func(), err error) {
 		view.transition(stderr, spacer, sess, f, repairs())
-		if startAutoIndex == nil {
+		if indexer == nil {
 			return func() {}, nil
 		}
-		stop = startAutoIndex()
+		indexer.start(startupIndex)
+		stop = indexer.stop
 		if hooks.afterAutoIndexStart != nil {
 			if err := hooks.afterAutoIndexStart(mode, mountedRetrieval, feedbackSvc); err != nil {
 				return stop, err

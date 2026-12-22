@@ -147,9 +147,13 @@ func absoluteConfigPath(p string) string {
 }
 
 // configRepairPath names the file a config repair should edit: the loaded
-// config's path, else where a new user config would go.
+// config's path, else where a new user config would go. A curated profile is
+// built into golem: it has no file to edit, so its path is unknown ("").
 func configRepairPath(origin config.Origin, loaded bool) string {
 	if loaded {
+		if origin.Source == config.OriginProfile && !filepath.IsAbs(origin.Path) {
+			return ""
+		}
 		return origin.Path
 	}
 	dir, err := os.UserConfigDir()

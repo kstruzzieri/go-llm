@@ -44,6 +44,16 @@ const (
 	useSlashUsage      = "usage: /use [<profile-id> | --default <profile-id>]"
 )
 
+// savedDefaultShadowed is the note for a saved default that GO_LLM_CONFIG
+// outranks at startup, "" when the variable is unset. A user who exports it in
+// a shell profile would otherwise save a default that never takes effect.
+func savedDefaultShadowed(lookupEnv func(string) (string, bool)) string {
+	if _, set := lookupEnv("GO_LLM_CONFIG"); !set {
+		return ""
+	}
+	return "note: GO_LLM_CONFIG is set, so golem starts with that config, not the saved default; unset it, or pass -use <profile-id>"
+}
+
 // swappableSummarizer lets mid-session /use atomically retarget the runtime's
 // history-compression summarizer to the active profile's router and summarize
 // chain so superseded profile bundles never dial out for /compact or
@@ -305,6 +315,7 @@ func runUse(ctx context.Context, args []string, out, errOut io.Writer) error {
 			_, _ = fmt.Fprintln(out, "active profile: none")
 		} else {
 			_, _ = fmt.Fprintf(out, "active profile: %s\n", activeID)
+			writeNote(errOut, savedDefaultShadowed(os.LookupEnv))
 		}
 		writeAvailableProfiles(out, infos, "", activeID)
 		return nil
@@ -328,7 +339,14 @@ func runUse(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return profileLoadRefusal(parsedID, err, false)
 	}
 	_, _ = fmt.Fprintf(out, "active profile: %s\n", parsedID)
+	writeNote(errOut, savedDefaultShadowed(os.LookupEnv))
 	return nil
+}
+
+func writeNote(out io.Writer, note string) {
+	if note != "" {
+		_, _ = fmt.Fprintln(out, note)
+	}
 }
 
 func writeAvailableProfiles(out io.Writer, infos []profiles.Info, currentID, defaultID profiles.ID) {
@@ -357,9 +375,9 @@ func writeAvailableProfiles(out io.Writer, infos []profiles.Info, currentID, def
 }
 
 func handleProfileDisambiguation(out io.Writer) {
-	_, _ = fmt.Fprintln(out, "/profile is ambiguous between Model Profiles and Runtime Profiles / Permission Modes:")
+	_, _ = fmt.Fprintln(out, "/profile is ambiguous between Model Profiles and the Runtime Profile:")
 	_, _ = fmt.Fprintln(out, "  - Model Profiles (providers, models, routing): /use [id] or /use --default <id>")
-	_, _ = fmt.Fprintln(out, "  - Runtime Profile & Permission Mode: -profile / -runtime-profile at startup (and /mode in v0.10.0)")
+	_, _ = fmt.Fprintln(out, "  - Runtime Profile (permissions): restart with -profile inspect or -profile trusted")
 }
 
 // handleUse implements REPL `/use`, `/use <id>`, and `/use --default <id>`.
@@ -399,12 +417,12 @@ func writeUseStatus(ctx context.Context, out io.Writer, sess *replSession) {
 	}
 	defaultID, aerr := store.Active(ctx)
 	if aerr != nil {
-		code := profileErrorCode(aerr)
-		_, _ = fmt.Fprintf(out, "saved default: invalid (%s; run \"golem use --clear\")\n", code)
+		_, _ = fmt.Fprintln(out, "saved default: "+describeFailure(activePointerRefusal(aerr, false)).line("unavailable"))
 	} else if defaultID == "" {
 		_, _ = fmt.Fprintln(out, "saved default: none")
 	} else {
 		_, _ = fmt.Fprintf(out, "saved default: %s\n", defaultID)
+		writeNote(out, savedDefaultShadowed(os.LookupEnv))
 	}
 	infos, lerr := store.List(ctx)
 	if lerr != nil {
@@ -456,14 +474,26 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	plan := chainPlanFor(activeRoute)
 	routes := []providerbootstrap.PlannedRoute{activeRoute}
 
+	// Retrieval moves to the new profile with everything else: its embedding
+	// route (and -grounding's) joins this switch's one consent question.
+	embChain, embErr := embeddingChain(cfg)
+	retrieving := sess.retrieval != nil && embErr == nil
+	indexing := retrieving && sess.indexer != nil && !sess.retrievalExplicit
+
 	var summarizeRoute providerbootstrap.PlannedRoute
-	if !sess.noCompress {
+	if !sess.noCompress || (mergedFlags.progressive && indexing) {
 		summarizeRoute, err = providerbootstrap.PlanOptionalUseCaseRoute(cfg, config.UseCaseSummarize)
 		if err != nil {
 			_, _ = fmt.Fprintln(out, "profile unchanged: "+describeFailure(err).line("the summarize route could not be planned"))
 			return
 		}
 		routes = append(routes, summarizeRoute)
+	}
+	if retrieving {
+		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: embeddingUseCase, Chain: embChain})
+		if mergedFlags.grounding {
+			routes = append(routes, groundingRoutes(cfg)...)
+		}
 	}
 
 	var dchain []string
@@ -585,6 +615,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		OpenAICompatURLOverride:         backendRes.baseURL,
 		FingerprintProfileStore:         sess.capProfileStore,
 		EvidenceLog:                     evidenceLog,
+		CapabilityProbeProgress:         probeProgressPrinter(out, configuredKeys(cfg, netPlan.Routes)),
 		DestinationGate:                 candidateGate,
 		ActiveProviders:                 netPlan.ActiveProviders,
 		ContentGuard:                    mergedFlags.interceptors,
@@ -609,6 +640,11 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	if !mergedFlags.noCapProbe && evidenceLog != nil {
 		resolver = candidateBundle.Models
 	}
+	repairs := func() repairFacts { // the candidate's file and servers, not the current profile's
+		return newRepairFacts(candidateBundle.Config, origin, true, repairRun{
+			ollamaOverride: mergedFlags.ollamaURL != "", readsSaved: sess.selection.readsSaved,
+		}, resolveEndpoint)
+	}
 	prep, err := prepareModel(ctx, modelPreparation{
 		models:          candidateBundle.Models,
 		router:          candidateBundle.Router,
@@ -621,7 +657,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		pressureWarn:    mergedFlags.pressureWarn,
 	})
 	if err != nil {
-		_, _ = io.WriteString(out, refusalText(ctx, sess, "profile unchanged: ", "the chain failed its tool-capability check", callerSwitchRefused, err))
+		_, _ = io.WriteString(out, refusalTextFor(ctx, sess, repairs, "profile unchanged: ", "the chain failed its tool-capability check", callerSwitchRefused, err))
 		return
 	}
 
@@ -632,7 +668,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 			chain: dchain, roles: droles, label: dispatchPreflightLabel, kind: chainDispatch,
 		}, resolveEndpoint, resolver)
 		if perr != nil {
-			_, _ = io.WriteString(out, refusalText(ctx, sess, "profile unchanged: ", "the dispatch chain failed its tool-capability check", callerSwitchRefused, perr))
+			_, _ = io.WriteString(out, refusalTextFor(ctx, sess, repairs, "profile unchanged: ", "the dispatch chain failed its tool-capability check", callerSwitchRefused, perr))
 			return
 		}
 		dispatchOutcomes = douts
@@ -709,6 +745,28 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	sess.summarizeModel, _, sess.summarizePriced = summarizeNoticeInputs(summarizeRoute.Chain, prep.plan.chain, candidateBundle.Prices)
 	nextFactory := newOrchestratorFactory(prep.caller, mergedFlags, sess.selection.orchVerifier, sess.canary)
 
+	problems := suppressed
+	if sess.startup != nil {
+		pf := providerFacts{
+			backendLine:   backendRes.notice,
+			delegateChain: delegateChain,
+			dispatch:      dispatchOutcomes,
+			backendIssues: backendRes.issues,
+			bootstrap:     bootstrapIssues(candidateBundle.Warnings, func(p string) []string { return edgePurposes(netPlan.Edges, p) }, resolveEndpoint),
+		}
+		if mergedFlags.dispatch && mergedFlags.dispatchRole != "" {
+			pf.dispatchChain = dchain
+		}
+		problems = append(problems, sess.startup.switchProvider(pf, prep.outcomes, repairs())...)
+	}
+	// Before the revoke below: the old index job is joined first, so it never
+	// reports the closed gate as an indexing failure.
+	target := indexTarget{cfg: candidateBundle.Config, router: candidateBundle.Router, embChain: embChain}
+	if mergedFlags.progressive && indexing {
+		target.summarize = routerSourceSummaryGenerator(candidateBundle.Router, summarizeRoute.Chain, sess.usage)
+	}
+	problems = append(problems, sess.rebindRetrieval(context.WithoutCancel(ctx), mergedFlags, target, indexing, repairs())...)
+
 	// Record reusable session remote consents before revoking the superseded
 	// profile's DestinationGate so inactive bundles can never dial out after /use.
 	sess.recordRemoteGrants(sess.destAdmission)
@@ -759,7 +817,6 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	sess.configOrigin = origin
 	sess.configLoaded = true
 	sess.activeProfileID = parsedID
-	sess.golemDefaults = cfg.Golem
 	if !sess.cliFlags.maxStepsSet {
 		if mergedFlags.maxSteps > 0 {
 			sess.maxSteps = mergedFlags.maxSteps
@@ -767,14 +824,14 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 			sess.maxSteps = 16
 		}
 	}
-	if sess.startup != nil {
-		sess.startup.dispatch = dispatchOutcomes
-	}
 	sess.pressure = nil
 	sess.lastModel = ""
 
-	for _, n := range suppressed {
-		_, _ = fmt.Fprintln(out, partsText(n.headline))
+	if block := renderNeedsAttention(styleFor(sess.stdoutFile, sess.noColor), problems, false, ""); block != "" {
+		_, _ = fmt.Fprintln(out, block)
+	}
+	if sess.retrieval == nil && embErr == nil && sess.retrievalOpts.autoDBPath != "" && !mergedFlags.noRag && !mergedFlags.suppressAutoTools {
+		_, _ = fmt.Fprintln(out, "retrieve: off, because this session started without an embedding model; restart golem with this profile to use its index")
 	}
 	if notice := prep.thinkIgnored.notice(); notice != "" {
 		_, _ = fmt.Fprintln(out, notice)
@@ -792,7 +849,60 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 			return
 		}
 		_, _ = fmt.Fprintf(out, "saved default profile: %s\n", parsedID)
+		writeNote(out, savedDefaultShadowed(os.LookupEnv))
 	}
+}
+
+// rebindRetrieval moves the mounted retrieve tool, its background index job
+// and -grounding onto the profile a /use switch just published, and returns
+// what the user must know. It runs after publication and never fails the
+// switch: an index the new profile cannot query leaves the tool mounted and
+// unavailable, exactly as a startup with that profile would leave retrieval
+// off, and the restarted job rebuilds the index where startup would.
+func (s *replSession) rebindRetrieval(ctx context.Context, f flags, t indexTarget, indexing bool, rf repairFacts) []attentionEntry {
+	if s.retrieval == nil {
+		return nil
+	}
+	s.indexer.stop()
+	s.grounding = nil
+	missing := ""
+	if f.grounding {
+		rec := newEvidenceRecorder(groundingEvidenceMaxBytes)
+		if s.grounding, missing = newGroundingService(t.cfg, t.router, rec, s.usage); s.grounding != nil {
+			t.recorder = rec
+		}
+	}
+	opts := s.retrievalOpts
+	opts.recorder = t.recorder
+	res := enableRetrieve(ctx, t.cfg, t.router, opts)
+	s.retrieval.retarget(res.reader, indexing)
+
+	var problems []attentionEntry
+	available := res.reader != nil || indexing
+	issue := res.issue
+	if issue == nil && !available && len(t.embChain) == 0 {
+		issue = &retrieveIssue{kind: retrieveNoEmbedding} // no index either: the missing model is what stops one
+	}
+	if issue != nil {
+		e := issue.problem(rf)
+		if indexing && issue.kind == retrieveMismatch {
+			// The job started below is the repair. golem index is not: it
+			// reads its own config, not this profile's.
+			e.consequence, e.fix = "Golem is rebuilding it in the background and uses file and search tools until then.", nil
+		}
+		problems = append(problems, e)
+	}
+	if res.partial != nil {
+		problems = append(problems, res.partial.problem())
+	}
+	if p := groundingProblem(f, available, issue != nil, false, missing, rf); p != nil {
+		problems = append(problems, *p)
+		s.grounding = nil
+	}
+	if indexing {
+		s.indexer.start(t)
+	}
+	return problems
 }
 
 func (s *replSession) recordRemoteGrants(adm *destinationAdmission) {
@@ -882,9 +992,9 @@ func interceptorsForWith(f flags, canary *canaryBinding, configured agent.Interc
 }
 
 // rebuildProfileTools clones sess.tools, strips any prior dispatch and
-// delegate_code tools, and mounts replacement dispatch / delegate_code tools
-// built over the switched profile's router in startup order while keeping
-// mountAt accurate.
+// delegate_code tools, and mounts replacements built over the switched
+// profile's router: dispatch in its startup slot, keeping mountAt accurate,
+// and delegate_code last.
 func rebuildProfileTools(
 	sess *replSession,
 	mergedFlags flags,

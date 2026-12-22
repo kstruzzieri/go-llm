@@ -13,6 +13,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/analysis"
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/rag"
 )
@@ -586,6 +587,25 @@ func newGroundingService(cfg *config.Config, router *provider.Router, rec *evide
 			return supportJudgeAdapter{judge: judge}, tokens, nil
 		},
 	}, ""
+}
+
+// groundingRoutes are the routes -grounding verifies answers with. They mirror
+// newGroundingService's resolution: BOTH use cases must resolve, or the
+// feature degrades with its own warning and no route is planned. Absence is
+// feature-off, never a recommendation.
+func groundingRoutes(cfg *config.Config) []providerbootstrap.PlannedRoute {
+	if cfg == nil {
+		return nil
+	}
+	var routes []providerbootstrap.PlannedRoute
+	for _, uc := range []string{config.UseCaseExtract, config.UseCaseVerify} {
+		chain, err := cfg.RoleFallbackChain(uc)
+		if err != nil || len(chain) == 0 {
+			return nil
+		}
+		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: uc, Chain: chain})
+	}
+	return routes
 }
 
 // groundingProblem is the one startup problem for -grounding (#857 C10,

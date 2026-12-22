@@ -333,8 +333,14 @@ func TestProfileDisambiguationCommand(t *testing.T) {
 		t.Fatalf("dispatchSlash(/profile) = (%q, %v), want empty/false", forced, exit)
 	}
 	got := out.String()
-	if !strings.Contains(got, "/use") || !strings.Contains(got, "/mode") || !strings.Contains(got, "-runtime-profile") {
+	if !strings.Contains(got, "/use") || !strings.Contains(got, "-profile trusted") {
 		t.Fatalf("unexpected /profile disambiguation output:\n%s", got)
+	}
+	// The pointer may only name what this build has.
+	for _, absent := range []string{"-runtime-profile", "/mode"} {
+		if strings.Contains(got, absent) {
+			t.Fatalf("/profile names %s, which does not exist:\n%s", absent, got)
+		}
 	}
 }
 
