@@ -159,7 +159,7 @@ func TestGitContextRefreshKeepsBlockOnRefusal(t *testing.T) {
 		{"fatal: cannot use bare repository '/x/not a git repository' (safe.bareRepository is 'explicit')", false},
 		{"fatal: not a git repository (or any of the parent directories): .git", true},
 	} {
-		if got := gitNotRepository(&gitExitError{code: 128, stderr: tc.stderr}); got != tc.want {
+		if got := gitNotRepository(&gitExitError{Code: 128, Stderr: tc.stderr}); got != tc.want {
 			t.Errorf("gitNotRepository(%q) = %v, want %v", tc.stderr, got, tc.want)
 		}
 	}

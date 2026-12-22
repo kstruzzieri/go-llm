@@ -849,7 +849,7 @@ func TestStartupNoticeTrustedHost(t *testing.T) {
 		}
 		// -v adds the full permissions line.
 		lines = start(t, "-v")
-		if want := "permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command " + host + " scratch=off verification=absent"; !slices.Contains(lines, want) {
+		if want := "permissions: profile=trusted tools=read_file,search,glob,list,git_status,git_diff,git_log,git_show,run_command,start_command,command_status,command_tail,stop_command " + host + " scratch=off verification=absent"; !slices.Contains(lines, want) {
 			t.Errorf("-v stderr lines = %q, want %q", lines, want)
 		}
 	})
@@ -881,7 +881,7 @@ func TestStartupNoticeTrustedHost(t *testing.T) {
 		}
 		lines := stderrLines(t, stderr)
 		// One-shot carries no verifier slot, so verification is "none".
-		if want := "permissions: profile=trusted tools=read_file,search,glob,list " + host + " scratch=off verification=none"; !slices.Contains(lines, want) {
+		if want := "permissions: profile=trusted tools=read_file,search,glob,list,git_status,git_diff,git_log,git_show " + host + " scratch=off verification=none"; !slices.Contains(lines, want) {
 			t.Fatalf("stderr lines = %q, want %q", lines, want)
 		}
 		for _, line := range lines {

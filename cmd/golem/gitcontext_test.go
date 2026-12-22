@@ -238,15 +238,15 @@ func TestGitLocalFilterDriverUsesRepositoryConfig(t *testing.T) {
 }
 
 func TestCapWriterRetainsPrefixAndCountsAllLines(t *testing.T) {
-	w := &capWriter{max: 10}
+	w := &capWriter{Max: 10}
 	for _, chunk := range []string{"ab\ncd\n", "efgh\nij\n", "klmn\nop\nqr\n"} {
 		n, err := w.Write([]byte(chunk))
 		if err != nil || n != len(chunk) {
 			t.Fatalf("Write(%q) = %d, %v; want %d, nil (Git must never see a short write)", chunk, n, err, len(chunk))
 		}
 	}
-	if got := w.String(); got != "ab\ncd\nefgh" || len(got) > w.max {
-		t.Fatalf("retained %q, want the first %d bytes", got, w.max)
+	if got := w.String(); got != "ab\ncd\nefgh" || len(got) > w.Max {
+		t.Fatalf("retained %q, want the first %d bytes", got, w.Max)
 	}
 	if !w.Truncated {
 		t.Fatal("Truncated not set after dropping bytes")
@@ -254,7 +254,7 @@ func TestCapWriterRetainsPrefixAndCountsAllLines(t *testing.T) {
 	if w.Lines != 7 {
 		t.Fatalf("Lines=%d, want 7 including the discarded tail", w.Lines)
 	}
-	small := &capWriter{max: 10}
+	small := &capWriter{Max: 10}
 	if _, _ = small.Write([]byte("one\ntwo\n")); small.Truncated || small.Lines != 2 || small.String() != "one\ntwo\n" {
 		t.Fatalf("under-cap writer: truncated=%v lines=%d stored=%q", small.Truncated, small.Lines, small.String())
 	}

@@ -72,7 +72,7 @@ fi
 `)
 	snap, err := loadGitContext(t.Context(), fake, t.TempDir())
 	var exit *gitExitError
-	if !errors.As(err, &exit) || exit.code != 129 || snap.Block != "" {
+	if !errors.As(err, &exit) || exit.Code != 129 || snap.Block != "" {
 		t.Errorf("loadGitContext(unsupported Git) = %+v, %v, want no block and exit 129", snap, err)
 	}
 }

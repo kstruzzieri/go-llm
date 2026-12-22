@@ -2020,6 +2020,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if memoryEnabled && !f.suppressAutoTools {
 		tools = append(tools, agenttools.MemorySearch{S: mrt.user, WorkspaceID: workspaceID(root), Limit: 8})
 	}
+	// #944 Part 2: mount the four concrete read-only VCS library tools on
+	// Trusted host sessions only (excluded from Inspect, Native Trusted
+	// -sandbox, and AgentFlow -plan/-goal modes). Parent-only (after dispatch).
+	if shouldMountGitReadTools(f) {
+		tools = append(tools, agenttools.NewGitReadTools(workspace)...)
+	}
 	defer func() {
 		if mrt.db != nil {
 			_ = mrt.db.Close()

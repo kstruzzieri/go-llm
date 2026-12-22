@@ -24,6 +24,7 @@ A profile fixes the authority Golem grants the model. There is no in-session pro
 | | Inspect (default) | Trusted | Preview |
 |---|---|---|---|
 | `list`, `glob`, `search`, `read_file` | Yes | Yes | reserved |
+| Read-only Git tools (`git_status`, `git_diff`, `git_log`, `git_show`) | Not mounted | Host runtime only (excluded under `-sandbox seatbelt\|bwrap`, `ScopeGuard`, and AgentFlow) | reserved |
 | `retrieve`, startup auto-index, the embedding route | Not started | Existing defaults (on unless `-no-rag`) | reserved |
 | Model memory tools (`memory_search`, `agent_memory_*`) | Not mounted; `/remember`, `/forget` and `/memories` still work | Existing defaults and flags | reserved |
 | `write_file`, `edit_file`, post-write verification | Refused | `-allow-write` or `/allow-write`, each write approved | reserved |
@@ -89,8 +90,21 @@ The `permissions:` lines look like this, with no flags and then with `-allow-exe
 
 ```text
 permissions: profile=inspect tools=read_file,search,glob,list commands=n/a scratch=off verification=none; restart with -profile trusted to enable retrieval, memory tools, writes or commands
-permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_command,command_status,command_tail,stop_command commands=host (unsandboxed; runs with the host user's filesystem and network authority) scratch=off verification=absent
+permissions: profile=trusted tools=read_file,search,glob,list,git_status,git_diff,git_log,git_show,run_command,start_command,command_status,command_tail,stop_command commands=host (unsandboxed; runs with the host user's filesystem and network authority) scratch=off verification=absent
 ```
+
+### Read-only Git tools
+
+Trusted host sessions (outside AgentFlow `-plan`/`-goal` modes and without a native `-sandbox`) mount four concrete read-only VCS library tools: `git_status`, `git_diff`, `git_log`, and `git_show` (`Read` / `ApprovalNever`, `OriginWorkspace`, retained during read-only recipe/plan turns). They are excluded from `Inspect`, Native Trusted (`-sandbox seatbelt|bwrap`), sessions configured with a `ScopeGuard`, and `dispatch` child agents.
+
+All four tools run through the shared hardened host-Git runner (`internal/hostgit`), enforcing:
+
+- **Git 2.45+ version floor** and verified resolved executable identity outside the workspace (refusing workspace-local binaries and symlinks into the workspace).
+- **Isolated environment & config:** workspace-filtered `PATH`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` (`NUL` on Windows), `GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `GIT_NO_LAZY_FETCH=1`, `-c safe.bareRepository=explicit`, `-c core.fsmonitor=false`, `-c diff.external=`, `-c core.pager=cat`, `-c diff.autoRefreshIndex=false`, `--no-ext-diff`, `--no-textconv`, and submodule isolation (`--ignore-submodules=dirty`, `--submodule=short`).
+- **Restricted local/worktree config refusal:** fail closed before running subcommands when repository-local or worktree config defines `include.path`, `includeIf.*`, `filter.*.clean/smudge/process`, `diff.external`, `diff.*.textconv/command/cachetextconv/driver`, `core.sshCommand`, `core.hooksPath`, `core.askPass`, `core.fsmonitor`, `core.pager`, `core.editor`, `credential.helper`, `gpg.*.program`, or `pager.*`, or when `core.worktree` relocates the work tree.
+- **Argument hardening & intrinsic screening:** single validated commit/tag refs (rejecting leading `-`, range syntax, pathspec magic `:`, and raw blobs/trees in `git_show`), workspace-confined paths, credential-path withholding (`interceptor.IsCredentialPath`) across status, diff patches, and `--stat` summaries, `internal/secretscan` redaction, and a 64 KiB output cap with explicit truncation disclosure.
+
+`gh pr` remains outside this tool tier; use explicit `@pr:<num>` mentions when inspecting GitHub pull requests.
 
 ## Workspace RAG index
 

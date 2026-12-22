@@ -914,7 +914,7 @@ func TestModelSetRebuildsParentFollowingDispatchInPlace(t *testing.T) {
 	fx := newModelSwitchFixture(t, "")
 	fx.withSession(t, []string{"-dispatch"}, func(t *testing.T, sess *replSession) {
 		sess.stdinTerminal = true
-		wantOrder := []string{"read_file", "search", "glob", "list", "dispatch"}
+		wantOrder := []string{"read_file", "search", "glob", "list", "dispatch", "git_status", "git_diff", "git_log", "git_show"}
 		if got := orderedToolNames(sess.tools); !reflect.DeepEqual(got, wantOrder) {
 			t.Fatalf("startup tools = %v, want %v", got, wantOrder)
 		}
@@ -966,11 +966,11 @@ func TestModelSetRebuildsParentFollowingDispatchInPlace(t *testing.T) {
 		// Mid-session mounting still lands in the right slots, and never
 		// revives the startup caller.
 		slash(t, sess, "/allow-write")
-		if got, want := orderedToolNames(sess.tools), []string{"read_file", "search", "glob", "list", "dispatch", "write_file", "edit_file"}; !reflect.DeepEqual(got, want) {
+		if got, want := orderedToolNames(sess.tools), []string{"read_file", "search", "glob", "list", "dispatch", "git_status", "git_diff", "git_log", "git_show", "write_file", "edit_file"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("tools after /allow-write = %v, want %v", got, want)
 		}
 		slash(t, sess, "/allow-exec")
-		if got := orderedToolNames(sess.tools)[:7]; !reflect.DeepEqual(got, []string{"read_file", "search", "glob", "list", "dispatch", "write_file", "edit_file"}) {
+		if got := orderedToolNames(sess.tools)[:11]; !reflect.DeepEqual(got, []string{"read_file", "search", "glob", "list", "dispatch", "git_status", "git_diff", "git_log", "git_show", "write_file", "edit_file"}) {
 			t.Fatalf("tools after /allow-exec reordered the prefix: %v", orderedToolNames(sess.tools))
 		}
 		res, err := runOnce(t.Context(), io.Discard, nil, sess, "who serves", nil)
@@ -991,7 +991,7 @@ func TestModelSetAfterAllowWriteKeepsMountedWritesOutOfChildren(t *testing.T) {
 	fx.withSession(t, []string{"-dispatch"}, func(t *testing.T, sess *replSession) {
 		sess.stdinTerminal = true
 		slash(t, sess, "/allow-write")
-		wantOrder := []string{"read_file", "search", "glob", "list", "dispatch", "write_file", "edit_file"}
+		wantOrder := []string{"read_file", "search", "glob", "list", "dispatch", "git_status", "git_diff", "git_log", "git_show", "write_file", "edit_file"}
 		if got := orderedToolNames(sess.tools); !reflect.DeepEqual(got, wantOrder) {
 			t.Fatalf("tools after /allow-write = %v, want %v", got, wantOrder)
 		}
@@ -1485,13 +1485,13 @@ func TestModelSetKeepsTheChildVisibleReadOnlyPrefix(t *testing.T) {
 		withRetrieve := append(slices.Clone(sess.tools[:sess.readToolCount]), retrieve)
 		sess.tools = append(withRetrieve, sess.tools[sess.readToolCount:]...)
 		sess.mountAt++
-		if got, want := orderedToolNames(sess.tools), []string{"read_file", "search", "glob", "list", "retrieve", "dispatch"}; !reflect.DeepEqual(got, want) {
+		if got, want := orderedToolNames(sess.tools), []string{"read_file", "search", "glob", "list", "retrieve", "dispatch", "git_status", "git_diff", "git_log", "git_show"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("restaged tools = %v, want %v", got, want)
 		}
 
 		slash(t, sess, "/model set swap")
 
-		if got, want := orderedToolNames(sess.tools), []string{"read_file", "search", "glob", "list", "retrieve", "dispatch"}; !reflect.DeepEqual(got, want) {
+		if got, want := orderedToolNames(sess.tools), []string{"read_file", "search", "glob", "list", "retrieve", "dispatch", "git_status", "git_diff", "git_log", "git_show"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("tools after the switch = %v, want %v", got, want)
 		}
 		invokeDispatch(t, sess.tools[5], []string{"look around"})
