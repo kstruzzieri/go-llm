@@ -187,9 +187,8 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		// writes on one a failed /rewind left behind would block the read-only
 		// chat that still works, with no way back: this command is one-way.
 		if ferr := sess.journal.fatalErr(); ferr != nil {
-			fail(turnLine{"", "the checkpoint journal stopped after an earlier failure"},
-				newIndexRefusal([]string{"the checkpoint journal stopped after an earlier failure; restart golem to enable writes"},
-					"golem: checkpoint journal disabled by an earlier failure: %w", ferr), nil)
+			_, _ = fmt.Fprintln(out, "writes not enabled: "+phaseFailureText(ferr, "the checkpoint journal stopped after an earlier failure")+
+				"; fix the cause, then restart golem to enable writes")
 			return
 		}
 		journal = sess.journal
