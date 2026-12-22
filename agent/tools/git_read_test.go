@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/internal/hostgit"
 )
 
 func initGitReadTestRepo(t *testing.T) (string, *Workspace) {
@@ -450,5 +453,157 @@ func TestGitToolsNonRepoReturnsCleanError(t *testing.T) {
 		if !res.IsError || !strings.Contains(res.Content, "not a git repository") {
 			t.Errorf("%s = %+v, want not a git repository", tool.Spec().Name, res)
 		}
+	}
+}
+
+func invokeGitTool(t *testing.T, tool agent.Tool, raw string) string {
+	t.Helper()
+	res, err := tool.Invoke(context.Background(), json.RawMessage(raw))
+	if err != nil || res.IsError {
+		t.Fatalf("%s %s = (%+v, %v)", tool.Spec().Name, raw, res, err)
+	}
+	return res.Content
+}
+
+// A path one git tool prints must name the same file when it is passed back,
+// or to read_file: a workspace below the repository root is the case that
+// tells workspace-relative from repository-relative.
+func TestGitReadToolsNamePathsFromTheWorkspace(t *testing.T) {
+	root, _ := initGitReadTestRepo(t)
+	commitGitFixtureFile(t, root, "svc/app.go", "package svc\n", "init")
+	if err := os.WriteFile(filepath.Join(root, "svc", "app.go"), []byte("package svc\n// edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := NewWorkspace(filepath.Join(root, "svc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := invokeGitTool(t, NewGitStatus(ws), `{}`); !strings.Contains(got, "\n M app.go\n") {
+		t.Errorf("git_status did not name app.go from the workspace:\n%s", got)
+	}
+	for _, raw := range []string{`{}`, `{"stat_only":true}`, `{"paths":["app.go"]}`} {
+		got := invokeGitTool(t, NewGitDiff(ws), raw)
+		if !strings.Contains(got, "app.go") || strings.Contains(got, "svc/app.go") {
+			t.Errorf("git_diff %s did not name app.go from the workspace:\n%s", raw, got)
+		}
+	}
+	if got := invokeGitTool(t, NewGitShow(ws), `{"ref":"HEAD"}`); !strings.Contains(got, "diff --git a/app.go b/app.go") {
+		t.Errorf("git_show did not name app.go from the workspace:\n%s", got)
+	}
+}
+
+func TestGitLogAndShowKeepMergeAndEmptyCommits(t *testing.T) {
+	root, ws := initGitReadTestRepo(t)
+	commitGitFixtureFile(t, root, "a.go", "package a\n", "init")
+	runGitFixture(t, root, "checkout", "-q", "-b", "feat")
+	commitGitFixtureFile(t, root, "b.go", "package a\n", "feature work")
+	runGitFixture(t, root, "checkout", "-q", "main")
+	runGitFixture(t, root, "merge", "-q", "--no-ff", "-m", "merge feature", "feat")
+	runGitFixture(t, root, "commit", "-q", "--allow-empty", "-m", "empty commit")
+	for _, raw := range []string{`{}`, `{"paths":["."]}`, `{"ref":"HEAD"}`} {
+		got := invokeGitTool(t, NewGitLog(ws), raw)
+		for _, subject := range []string{"empty commit", "merge feature", "feature work", "init"} {
+			if !strings.Contains(got, subject) {
+				t.Errorf("git_log %s lost %q:\n%s", raw, subject, got)
+			}
+		}
+	}
+	if got := invokeGitTool(t, NewGitLog(ws), `{"paths":["b.go"]}`); strings.Contains(got, "init") {
+		t.Errorf("git_log ignored its path filter:\n%s", got)
+	}
+
+	if err := os.Mkdir(filepath.Join(root, "svc"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	below, err := NewWorkspace(filepath.Join(root, "svc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ws         *Workspace
+		raw        string
+		want, deny string
+	}{
+		{ws, `{"ref":"HEAD"}`, "empty commit", "diff --git"},
+		{ws, `{"ref":"HEAD~1","stat_only":true}`, "merge feature", ""},
+		{ws, `{"ref":"HEAD~1","stat_only":true}`, "b.go", ""},
+		{ws, `{"ref":"feat","paths":["a.go"]}`, "feature work", "b.go"},
+		{below, `{"ref":"feat"}`, "feature work", "b.go"},
+	} {
+		got := invokeGitTool(t, NewGitShow(tc.ws), tc.raw)
+		if !strings.Contains(got, tc.want) || tc.deny != "" && strings.Contains(got, tc.deny) {
+			t.Errorf("git_show %s = %q, want %q and not %q", tc.raw, got, tc.want, tc.deny)
+		}
+	}
+}
+
+// A merge prints one marker column per parent, so a line removed from both
+// starts "--".
+func TestGitReadToolsScreenMergeDiffs(t *testing.T) {
+	root, ws := initGitReadTestRepo(t)
+	secret := "Xk9" + "vQ2mL7pR4tW8zN3b"
+	keyed := "API_KEY=" + secret + "Q\n"
+	commitGitFixtureFile(t, root, "c.txt", "base\n"+keyed+"end\n", "init")
+	runGitFixture(t, root, "checkout", "-q", "-b", "feat")
+	commitGitFixtureFile(t, root, "c.txt", "base\n"+keyed+"feat\n", "feat")
+	runGitFixture(t, root, "checkout", "-q", "main")
+	commitGitFixtureFile(t, root, "c.txt", "base\n"+keyed+"main\n", "main")
+	merge := exec.Command("git", "-C", root, "merge", "feat")
+	merge.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	if out, err := merge.CombinedOutput(); err == nil {
+		t.Fatalf("fixture merge did not conflict:\n%s", out)
+	}
+	if err := os.WriteFile(filepath.Join(root, "c.txt"), []byte("base\nresolved\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(name, got string) {
+		t.Helper()
+		if !strings.Contains(got, "diff --cc c.txt") || !strings.Contains(got, "[REDACTED_SECRET]") || strings.Contains(got, secret) {
+			t.Errorf("%s did not redact the combined diff:\n%s", name, got)
+		}
+	}
+	check("git_diff", invokeGitTool(t, NewGitDiff(ws), `{}`))
+	runGitFixture(t, root, "add", "c.txt")
+	runGitFixture(t, root, "commit", "-q", "-m", "merge")
+	check("git_show", invokeGitTool(t, NewGitShow(ws), `{"ref":"HEAD"}`))
+}
+
+// The credential-path screen reads patch headers, so repository config must
+// not be able to respell them.
+func TestGitReadToolsPinPatchHeaders(t *testing.T) {
+	for _, cfg := range [][][2]string{
+		{{"diff.srcPrefix", "old:"}, {"diff.dstPrefix", "new:"}},
+		{{"diff.noprefix", "true"}},
+		{{"diff.mnemonicPrefix", "true"}},
+		{{"color.ui", "always"}, {"color.status", "always"}, {"color.diff", "always"}},
+	} {
+		t.Run(cfg[0][0], func(t *testing.T) {
+			root, ws := initGitReadTestRepo(t)
+			commitGitFixtureFile(t, root, ".netrc", "machine x password one\n", "init")
+			for _, kv := range cfg {
+				runGitFixture(t, root, "config", "--local", kv[0], kv[1])
+			}
+			commitGitFixtureFile(t, root, ".netrc", "machine x password hunter2\n", "second")
+			if got := invokeGitTool(t, NewGitShow(ws), `{"ref":"HEAD"}`); strings.Contains(got, "hunter2") || !strings.Contains(got, "[withheld: diff for credential path]") {
+				t.Errorf("git_show exposed a credential path:\n%s", got)
+			}
+			if err := os.WriteFile(filepath.Join(root, ".netrc"), []byte("machine x password hunter3\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := invokeGitTool(t, NewGitDiff(ws), `{}`); strings.Contains(got, "hunter3") || !strings.Contains(got, "[withheld: diff for credential path]") {
+				t.Errorf("git_diff exposed a credential path:\n%s", got)
+			}
+			if got := invokeGitTool(t, NewGitStatus(ws), `{}`); strings.Contains(got, ".netrc") || strings.Contains(got, "\x1b") {
+				t.Errorf("git_status exposed a credential path or color codes:\n%q", got)
+			}
+		})
+	}
+}
+
+func TestGitToolsExplainDubiousOwnership(t *testing.T) {
+	err := &hostgit.ExitError{Code: 128, Stderr: "fatal: detected dubious ownership in repository at '/synthetic'"}
+	res, goErr := handleGitToolError(context.Background(), context.Background(), "git_status", err)
+	if goErr != nil || !res.IsError || !strings.Contains(res.Content, "safe.directory") || strings.Contains(res.Content, "/synthetic") {
+		t.Fatalf("handleGitToolError = (%+v, %v), want a safe.directory explanation without git's text", res, goErr)
 	}
 }

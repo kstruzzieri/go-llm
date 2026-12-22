@@ -373,3 +373,35 @@ func TestPRMentionWithoutGHIsNamed(t *testing.T) {
 		t.Errorf("line = %q, want %q", got, want)
 	}
 }
+
+// Only content filters and includes stop a mention. Ordinary local settings,
+// such as the core.hooksPath docs/local-ci.md asks contributors to set, do not.
+func TestGitDiffMentionAcceptsOrdinaryLocalConfig(t *testing.T) {
+	for _, kv := range [][2]string{
+		{"core.hooksPath", ".githooks"}, {"core.sshCommand", "ssh -i key"},
+		{"credential.helper", "store"}, {"core.editor", "vi"}, {"core.fsmonitor", "true"},
+		{"diff.srcPrefix", "old:"},
+	} {
+		t.Run(kv[0], func(t *testing.T) {
+			repo := gitContextTestRepo(t)
+			gitContextTestCommit(t, repo, "a.txt", "one\n", "initial")
+			gitContextTestCommit(t, repo, ".netrc", "machine x password one\n", "netrc")
+			gitContextTestRun(t, repo, "config", "--local", kv[0], kv[1])
+			if kv[0] == "diff.srcPrefix" { // both sides respelled: no a/ or b/ header is left
+				gitContextTestRun(t, repo, "config", "--local", "diff.dstPrefix", "new:")
+			}
+			for name, content := range map[string]string{"a.txt": "two\n", ".netrc": "machine x password hunter2\n"} {
+				if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exp, err := expandMentions(t.Context(), io.Discard, newMentionTestSession(t, repo), "Review @diff")
+			if err != nil {
+				t.Fatalf("expandMentions: %v", err)
+			}
+			if !strings.Contains(exp.Prompt, "+two") || strings.Contains(exp.Prompt, "hunter2") {
+				t.Errorf("unexpected @diff prompt:\n%s", exp.Prompt)
+			}
+		})
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func initTestRepo(t *testing.T) string {
@@ -90,9 +91,7 @@ func TestPrepareReadOnlyRefusesRestrictedLocalConfig(t *testing.T) {
 		{"diff textconv", "diff.evil.textconv", "/bin/echo"},
 		{"diff command", "diff.evil.command", "/bin/echo"},
 		{"core.sshCommand", "core.sshCommand", "/bin/echo"},
-		{"core.hooksPath", "core.hooksPath", "/tmp/hooks"},
 		{"core.askPass", "core.askPass", "/bin/echo"},
-		{"core.fsmonitor", "core.fsmonitor", "/bin/echo"},
 		{"core.pager", "core.pager", "/bin/echo"},
 		{"credential.helper", "credential.helper", "!echo pwned"},
 		{"credential.url.helper", "credential.https://example.com.helper", "!echo pwned"},
@@ -147,5 +146,65 @@ func TestPrepareReadOnlyIgnoresGlobalConfig(t *testing.T) {
 	}
 	if !strings.HasPrefix(out.String(), "## main") {
 		t.Fatalf("status output = %q, want ## main prefix", out.String())
+	}
+}
+
+// core.hooksPath and core.fsmonitor are overridden on every call instead of
+// refused: a repository that sets them (husky, .githooks) stays readable, and
+// neither they nor the default .git/hooks run.
+func TestReadOnlyRunsNoHooksOrFSMonitor(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	script := "#!/bin/sh\ntouch '" + marker + "'\n"
+	write := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ name, hook, key, value string }{
+		{"configured hooks directory", "custom/post-index-change", "core.hooksPath", "custom"},
+		{"default hooks directory", ".git/hooks/post-index-change", "", ""},
+		{"fsmonitor", "custom/monitor", "core.fsmonitor", "custom/monitor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := initTestRepo(t)
+			write(filepath.Join(root, tc.hook))
+			if tc.key != "" {
+				runRawGit(t, root, "config", "--local", tc.key, tc.value)
+			}
+			stale := func() {
+				t.Helper()
+				old := time.Now().Add(-2 * time.Hour)
+				if err := os.Chtimes(filepath.Join(root, "hello.txt"), old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Without the overrides this status refreshes the index and runs
+			// the script, so the marker is a live witness.
+			stale()
+			runRawGit(t, root, "status", "--porcelain")
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatalf("fixture never ran its script: %v", err)
+			}
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+
+			runRawGit(t, root, "read-tree", "HEAD") // drop the cached stat data
+			_ = os.Remove(marker)
+			opts, _, err := PrepareReadOnly(context.Background(), "git", root)
+			if err != nil {
+				t.Fatalf("PrepareReadOnly refused an overridden key: %v", err)
+			}
+			if _, err := Run(context.Background(), opts, 0, "status", "--porcelain=v1"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatal("a read-only call ran the repository's script")
+			}
+		})
 	}
 }

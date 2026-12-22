@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -18,7 +19,10 @@ const (
 
 	// RestrictedLocalConfigPattern matches repository-local or worktree config
 	// directives that can include external files or execute arbitrary commands.
-	RestrictedLocalConfigPattern = `^(filter\..*\.(clean|smudge|process)|include\.path|includeif\..*\.path|diff\.external|diff\..*\.(textconv|command|cachetextconv|driver)|core\.(sshcommand|hookspath|askpass|fsmonitor|pager|editor|alternateeditor)|credential(\..*)?\.(helper|askpass)|gpg(\..*)?\.program|pager\..*)$`
+	// core.hooksPath and core.fsmonitor are absent on purpose: ReadOnlyPrefix
+	// overrides both on every call, and refusing them would disable the tools in
+	// ordinary repositories (husky, this one's own .githooks, scalar).
+	RestrictedLocalConfigPattern = `^(filter\..*\.(clean|smudge|process)|include\.path|includeif\..*\.path|diff\.external|diff\..*\.(textconv|command|cachetextconv|driver)|core\.(sshcommand|askpass|pager|editor|alternateeditor)|credential(\..*)?\.(helper|askpass)|gpg(\..*)?\.program|pager\..*)$`
 )
 
 // CapWriter retains the first Max bytes written to it, counts every newline in
@@ -196,21 +200,12 @@ func Run(ctx context.Context, opts CommandOptions, maxStdout int, args ...string
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		return nil, &ExitError{
-			Args:   slicesClone(args),
+			Args:   slices.Clone(args),
 			Code:   exit.ExitCode(),
 			Stderr: SanitizeText(strings.TrimSpace(stderr.String())),
 		}
 	}
 	return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
-}
-
-func slicesClone(s []string) []string {
-	if s == nil {
-		return nil
-	}
-	out := make([]string, len(s))
-	copy(out, s)
-	return out
 }
 
 // VerifyRepository validates that opts.Workspace lies inside a non-bare,

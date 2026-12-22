@@ -602,15 +602,7 @@ func resolveGitDiffMention(ctx context.Context, sess *replSession, staged bool, 
 	if err := sess.verifyMentionRoot(); err != nil {
 		return "", err
 	}
-	if key, _, err := hostgit.CheckLocalConfig(gitCtx, hostgit.CommandOptions{
-		GitPath:    "git",
-		Workspace:  root,
-		Dir:        root,
-		Env:        gitContextEnv(),
-		Prefix:     append(append([]string(nil), hostgit.HostPrefix...), "--no-lazy-fetch", "--no-pager"),
-		MinVersion: hostgit.MinHostVersion,
-		WaitDelay:  gitContextWaitDelay,
-	}, gitContextRawCap, hostgit.RestrictedLocalConfigPattern); err != nil {
+	if key, _, err := gitLocalFilterDriver(gitCtx, "git", root); err != nil {
 		return "", fmt.Errorf("%s refused: git safety precheck failed", label)
 	} else if key != "" {
 		return "", fmt.Errorf("%s refused: repository config defines restricted key %s", label, hostgit.SafeConfigKey(key))
@@ -629,7 +621,10 @@ func resolveGitDiffMention(ctx context.Context, sess *replSession, staged bool, 
 	if staged {
 		args = append(args, "--cached")
 	}
-	args = append(args, "--ignore-submodules=dirty", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".")
+	args = append(args, "--ignore-submodules=dirty", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color",
+		// Credential-path stripping reads the a/ and b/ headers, which
+		// diff.srcPrefix and diff.dstPrefix can rewrite.
+		"--src-prefix=a/", "--dst-prefix=b/", "--", ".")
 	cmd, err := hostGitCommand(gitCtx, "git", root, root, gitContextEnv(), args...)
 	if err != nil {
 		return "", gitMentionFailure(gitCtx, label, "git diff")

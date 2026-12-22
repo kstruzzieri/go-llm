@@ -36,6 +36,19 @@ const (
 	gitMaxPathBytes    = 4096
 )
 
+// gitDiffFormatArgs fixes the patch format the screening below reads. The
+// a/ and b/ prefixes are pinned because diff.srcPrefix and diff.dstPrefix can
+// otherwise rewrite a header so that no path in it looks like a credential.
+// --relative names files from the workspace, as every other tool does, when the
+// workspace is a subdirectory of the repository.
+//
+// ponytail: git ignores --relative in combined (merge) diff headers, so those
+// alone stay repository-relative; rewrite them here if that proves confusing.
+var gitDiffFormatArgs = []string{
+	"--ignore-submodules=dirty", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color",
+	"--relative", "--src-prefix=a/", "--dst-prefix=b/",
+}
+
 // GitStatus is the read-only git_status library tool bound to a workspace.
 type GitStatus struct {
 	ws      *Workspace
@@ -142,8 +155,10 @@ func (t *GitStatus) Invoke(ctx context.Context, raw json.RawMessage) (agent.Tool
 		return handleGitToolError(ctx, runCtx, "git_status", err)
 	}
 	out, err := hostgit.Run(runCtx, opts, gitToolRawReadCap,
+		// --short is porcelain v1 plus relative paths, once color is off.
+		"-c", "status.relativePaths=true", "-c", "color.status=false",
 		"--no-optional-locks", "status",
-		"--porcelain=v1", "--branch", "--no-renames",
+		"--short", "--branch", "--no-renames",
 		"--untracked-files=normal", "--ignore-submodules=dirty",
 		"--", ".",
 	)
@@ -267,7 +282,7 @@ func (t *GitDiff) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolRe
 	if args.Staged {
 		gitArgs = append(gitArgs, "--cached")
 	}
-	gitArgs = append(gitArgs, "--ignore-submodules=dirty", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color")
+	gitArgs = append(gitArgs, gitDiffFormatArgs...)
 	if args.StatOnly {
 		gitArgs = append(gitArgs, "--stat", "--stat-width=4096", "--stat-name-width=4096", "--stat-graph-width=40")
 	}
@@ -401,10 +416,11 @@ func (t *GitLog) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolRes
 	runCtx, cancel := context.WithTimeout(ctx, gitToolTimeout)
 	defer cancel()
 
-	opts, _, err := hostgit.PrepareReadOnly(runCtx, t.gitPath, t.ws.root)
+	opts, layout, err := hostgit.PrepareReadOnly(runCtx, t.gitPath, t.ws.root)
 	if err != nil {
 		return handleGitToolError(ctx, runCtx, "git_log", err)
 	}
+	paths = historyPathspec(layout, paths)
 
 	var refOID string
 	if args.Ref != "" {
@@ -508,22 +524,20 @@ func (t *GitShow) Invoke(ctx context.Context, raw json.RawMessage) (agent.ToolRe
 	runCtx, cancel := context.WithTimeout(ctx, gitToolTimeout)
 	defer cancel()
 
-	opts, _, err := hostgit.PrepareReadOnly(runCtx, t.gitPath, t.ws.root)
+	opts, layout, err := hostgit.PrepareReadOnly(runCtx, t.gitPath, t.ws.root)
 	if err != nil {
 		return handleGitToolError(ctx, runCtx, "git_show", err)
 	}
+	paths = historyPathspec(layout, paths)
 
 	oid, err := resolveShowObjectOID(runCtx, opts, args.Ref)
 	if err != nil {
 		return handleGitRefError(ctx, runCtx, "git_show", "ref", err)
 	}
 
-	gitArgs := []string{
-		"show", "--no-color", "--no-show-signature",
-		"--no-ext-diff", "--no-textconv",
-		"--ignore-submodules=dirty", "--submodule=short",
-		"--format=medium",
-	}
+	// --sparse keeps the commit's own header when it touches none of paths;
+	// without it git prints nothing at all.
+	gitArgs := append([]string{"show", "--sparse", "--no-show-signature", "--format=medium"}, gitDiffFormatArgs...)
 	if args.StatOnly {
 		gitArgs = append(gitArgs, "--stat", "--stat-width=4096", "--stat-name-width=4096", "--stat-graph-width=40")
 	} else {
@@ -667,6 +681,16 @@ func validateGitPaths(paths []string) ([]string, error) {
 	return out, nil
 }
 
+// historyPathspec drops a lone "." at the repository root. Any pathspec makes
+// git simplify history, so a --no-ff merge or an empty commit disappears from
+// log and show, HEAD included, and there "." selects everything anyway.
+func historyPathspec(layout hostgit.RepoLayout, paths []string) []string {
+	if layout.Prefix == "" && len(paths) == 1 && paths[0] == "." {
+		return nil
+	}
+	return paths
+}
+
 var errUnsupportedGitObject = errors.New("object is not a commit or tag")
 
 func parseHexOID(raw string) (string, bool) {
@@ -783,6 +807,9 @@ func handleGitToolError(parentCtx, runCtx context.Context, toolName string, err 
 	if errors.As(err, &exit) {
 		if strings.Contains(exit.Stderr, "safe.bareRepository") {
 			return errResult(toolName + " refused: bare repository is not supported"), nil
+		}
+		if strings.Contains(exit.Stderr, "detected dubious ownership") {
+			return errResult(toolName + " refused: the repository is owned by another user (global safe.directory entries are not read)"), nil
 		}
 		return errResult(fmt.Sprintf("%s failed: git exited with status %d", toolName, exit.Code)), nil
 	}

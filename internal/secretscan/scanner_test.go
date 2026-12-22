@@ -21,6 +21,14 @@ func TestRedactDiff(t *testing.T) {
 		{"bearer", "@@ -1 +0,0 @@\n-Bearer " + value + "\n", "@@ -1 +0,0 @@\n-Bearer [REDACTED_SECRET]\n", 1},
 		{"multiline", "------BEGIN PRIVATE KEY-----\n-synthetic\n------END PRIVATE KEY-----\n",
 			"-[REDACTED_SECRET]\n\n\n", 1},
+		{"combined, removed from both parents", "@@@ -1,1 -1,1 +1,0 @@@\n--password=" + value + "\n",
+			"@@@ -1,1 -1,1 +1,0 @@@\n--password=[REDACTED_SECRET]\n", 1},
+		{"combined, removed from second parent", "@@@ -1,1 -1,1 +1,1 @@@\n -password=" + value + "\n",
+			"@@@ -1,1 -1,1 +1,1 @@@\n -password=[REDACTED_SECRET]\n", 1},
+		{"combined, three parents", "@@@@ -1,1 -1,1 -1,1 +1,0 @@@@\n---sk-" + value + "\n",
+			"@@@@ -1,1 -1,1 -1,1 +1,0 @@@@\n---[REDACTED_SECRET]\n", 1},
+		{"one column again after a combined section", "@@@ -1 -1 +1 @@@\ndiff --git a/x b/x\n@@ -1 +0,0 @@\n--password=" + value + "\n",
+			"@@@ -1 -1 +1 @@@\ndiff --git a/x b/x\n@@ -1 +0,0 @@\n--password=" + value + "\n", 0},
 		{"unchanged markers", "--- a/file\n+++ b/file\n-old\n+new\n", "--- a/file\n+++ b/file\n-old\n+new\n", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -44,9 +44,12 @@ var (
 	HostPrefix = []string{"-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false"}
 
 	// ReadOnlyPrefix is placed before every hardened read-only VCS Git command.
+	// core.hooksPath points at the null device so neither a configured hooks
+	// directory nor the default .git/hooks can run.
 	ReadOnlyPrefix = []string{
 		"-c", "safe.bareRepository=explicit",
 		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=" + os.DevNull,
 		"-c", "diff.external=",
 		"-c", "core.pager=cat",
 		"-c", "diff.autoRefreshIndex=false",
