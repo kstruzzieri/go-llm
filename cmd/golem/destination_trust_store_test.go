@@ -581,6 +581,33 @@ func TestDestinationTrustStoreListDuringPublish(t *testing.T) {
 	}
 }
 
+// Once the rename has published the update, leftover temp-file cleanup cannot
+// turn it into a failure: a caller told that a revoke failed keeps live access
+// to a destination whose record is already gone.
+func TestDestinationTrustStoreCleanupAfterPublishKeepsOutcome(t *testing.T) {
+	ctx := context.Background()
+	store, _, _ := testTOFUStore(t)
+	rename := store.ops.rename
+	store.ops.rename = func(root *os.Root, from, to string) error {
+		if err := rename(root, from, to); err != nil {
+			return err
+		}
+		// A non-empty directory at the temp name cannot be unlinked.
+		return root.MkdirAll(from+"/blocker", 0o700)
+	}
+	rec := rememberedCloudRecord(t)
+	if err := store.Remember(ctx, rec); err != nil {
+		t.Fatalf("Remember after publish = %v, want nil", err)
+	}
+	removed, found, err := store.Revoke(ctx, rec.ID)
+	if err != nil || !found || removed.ID != rec.ID {
+		t.Fatalf("Revoke after publish = %q, %v, %v; want the removed record", removed.ID, found, err)
+	}
+	if left, err := store.List(ctx); err != nil || len(left) != 0 {
+		t.Fatalf("List after revoke = %v, %v; want no records", left, err)
+	}
+}
+
 // A record saved under another normalization must neither match nor make the
 // store corrupt: provider.DestinationSchemeVersion promises fresh consent.
 func TestDestinationTrustStoreKeepsStaleSchemeRecords(t *testing.T) {

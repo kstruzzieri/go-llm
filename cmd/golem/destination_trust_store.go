@@ -806,10 +806,16 @@ func (s *destinationTrustStore) publish(ctx context.Context, root *os.Root, reco
 	if err != nil {
 		return errors.Join(err, f.Close(), root.Remove(temp))
 	}
-	closed := false
+	closed, published := false, false
 	defer func() {
 		if !closed {
 			err = errors.Join(err, f.Close())
+		}
+		if published {
+			// The rename consumed temp. A cleanup error here would report an
+			// update that took effect as failed, and Revoke's caller would
+			// keep live access to a destination that is already forgotten.
+			return
 		}
 		if e := root.Remove(temp); e != nil && !errors.Is(e, os.ErrNotExist) {
 			err = errors.Join(err, e)
@@ -846,6 +852,7 @@ func (s *destinationTrustStore) publish(ctx context.Context, root *os.Root, reco
 	if err = s.ops.rename(root, temp, destTrustFileName); err != nil {
 		return err
 	}
+	published = true
 	if err = s.ops.syncDir(root); err != nil {
 		return destTrustDurabilityErr(err)
 	}
