@@ -944,6 +944,18 @@ func withCheckpointSnapshot(ctx context.Context, getenv func(string) string, roo
 	if err := validatePathOutsideWorkspace(path, canonical); err != nil {
 		return checkpointSnapshotUnavailable, err
 	}
+	dirRaw := strings.TrimSuffix(path, filepath.Base(path))
+	leafDir := strings.TrimRight(dirRaw, `/\`)
+	if leafDir == "" {
+		leafDir = dirRaw
+	}
+	preDir, preErr := os.Lstat(leafDir)
+	if preErr != nil && !errors.Is(preErr, os.ErrNotExist) {
+		return checkpointSnapshotUnavailable, errors.New("golem: checkpoint directory is unsafe")
+	}
+	if preErr == nil && (!preDir.IsDir() || preDir.Mode()&os.ModeSymlink != 0 || !checkpointOwnerAndModeOK(preDir)) {
+		return checkpointSnapshotUnavailable, errors.New("golem: checkpoint directory is unsafe")
+	}
 	lease, err := acquireSharedFlockIfExists(path + ".lock")
 	if err != nil {
 		if errors.Is(err, errIndexWriterLeaseHeld) {
@@ -959,11 +971,6 @@ func withCheckpointSnapshot(ctx context.Context, getenv func(string) string, roo
 		return checkpointSnapshotUnavailable, err
 	}
 	if before.dir != nil {
-		dirRaw := strings.TrimSuffix(path, filepath.Base(path))
-		leafDir := strings.TrimRight(dirRaw, `/\`)
-		if leafDir == "" {
-			leafDir = dirRaw
-		}
 		linfo, lerr := os.Lstat(leafDir)
 		if lerr != nil || !linfo.IsDir() || linfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(linfo, before.dir) || !checkpointOwnerAndModeOK(before.dir) {
 			return checkpointSnapshotUnavailable, errors.New("golem: checkpoint directory is unsafe")
