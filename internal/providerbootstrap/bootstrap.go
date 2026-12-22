@@ -93,6 +93,14 @@ type Options struct {
 	// false keeps the pre-#424 clients byte-identical.
 	ContentGuard bool
 
+	// AdditionalContentGuard, when non-nil and ContentGuard is true, is unioned
+	// with Bundle.SecretMatcher (match || AdditionalContentGuard) when
+	// installing outbound request-body guards on non-loopback openai-compat
+	// clients. Mid-session Model Profile switches (/use) pass the prior
+	// session's matcher here so earlier profiles' configured credentials stay
+	// blocked on outbound remote requests after switching profiles.
+	AdditionalContentGuard func(string) bool
+
 	// ProbeUsageObserver, when non-nil, receives the usage of every
 	// successful model call an openai-compat fingerprint or tool-capability
 	// probe makes, keyed by the probed provider/model. Probe results are
@@ -166,10 +174,17 @@ func New(ctx context.Context, opts Options) (*Bundle, error) {
 	effCfg := eff.cfg
 	// One matcher per New: the guard on the clients and Bundle.SecretMatcher
 	// are the same value, so they cannot disagree about the credential set.
+	// When AdditionalContentGuard is supplied, the client guard unions it with
+	// this bundle's matcher while Bundle.SecretMatcher remains this bundle's
+	// own credentials.
 	match := effCfg.SecretMatcher()
 	var guard func(string) bool
 	if opts.ContentGuard {
-		guard = match
+		if extra := opts.AdditionalContentGuard; extra != nil {
+			guard = func(s string) bool { return match(s) || extra(s) }
+		} else {
+			guard = match
+		}
 	}
 	provs, ollamaClients, err := constructProviders(eff, gate, guard)
 	if err != nil {

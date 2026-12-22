@@ -501,3 +501,62 @@ func TestNewBundleSharesNoFlightOrMatcher(t *testing.T) {
 		t.Errorf("first bundle embedding the second bundle's key = %v, want it sent", err)
 	}
 }
+
+// TestAdditionalContentGuardUnionsPriorProfileSecrets (#943): mid-session /use
+// builds a new bundle with AdditionalContentGuard carrying prior profiles'
+// SecretMatcher so outbound non-loopback requests block both prior and new
+// configured credentials before anything leaves the host.
+func TestAdditionalContentGuardUnionsPriorProfileSecrets(t *testing.T) {
+	const (
+		priorKey = "golem-prior-profile-secret-1111"
+		newKey   = "golem-new-profile-secret-2222"
+		host     = "remote-union.example.invalid"
+	)
+	be := newContentBackend(t, nil)
+
+	cfg := guardCfg("http://"+host, newKey)
+	eff, err := Materialize(cfg, "", "", "")
+	if err != nil {
+		t.Fatalf("Materialize: %v", err)
+	}
+	plan, err := BuildNetworkPlan(eff, []PlannedRoute{{UseCase: "chat", Recommend: true}}, PlanOptions{})
+	if err != nil {
+		t.Fatalf("BuildNetworkPlan: %v", err)
+	}
+	m, err := provider.NewDestinationManifest(plan.Edges...)
+	if err != nil {
+		t.Fatalf("NewDestinationManifest: %v", err)
+	}
+	gate := provider.NewDestinationGate()
+	if err := gate.Install(provider.AllowAllDestinations(), m); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	priorMatcher := func(s string) bool { return strings.Contains(s, priorKey) }
+	b, err := New(t.Context(), Options{
+		Config:                 cfg,
+		DestinationGate:        gate,
+		ActiveProviders:        plan.ActiveProviders,
+		ContentGuard:           true,
+		AdditionalContentGuard: priorMatcher,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	if err := chatVia(t, b, gate, "leaking "+priorKey); !errors.Is(err, provider.ErrContentDenied) {
+		t.Fatalf("chat with prior profile secret = %v, want ErrContentDenied", err)
+	}
+	if err := chatVia(t, b, gate, "leaking "+newKey); !errors.Is(err, provider.ErrContentDenied) {
+		t.Fatalf("chat with new profile secret = %v, want ErrContentDenied", err)
+	}
+	if got := len(be.requests("/v1/chat/completions")); got != 0 {
+		t.Fatalf("blocked requests reached remote backend: %d", got)
+	}
+	if err := chatVia(t, b, gate, "clean prompt"); err != nil {
+		t.Fatalf("clean chat = %v, want nil", err)
+	}
+	if got := len(be.requests("/v1/chat/completions")); got != 1 {
+		t.Fatalf("clean request count = %d, want 1", got)
+	}
+}

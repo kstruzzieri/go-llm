@@ -28,6 +28,7 @@ import (
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/mcpclient"
+	"github.com/kstruzzieri/go-llm/profiles"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/provider/openaicompat"
 	"github.com/kstruzzieri/go-llm/rag"
@@ -37,6 +38,8 @@ type flags struct {
 	version             bool // -version: print build identity and exit
 	verbose             bool // -v: print startup details
 	configPath          string
+	useProfile          string
+	useProfileSet       bool
 	root                string
 	prompt              string
 	promptSet           bool // -p was passed (distinguishes an explicit empty prompt)
@@ -47,6 +50,7 @@ type flags struct {
 	noCapProbe          bool
 	ragDB               string
 	maxSteps            int
+	maxStepsSet         bool
 	inputCeiling        int
 	outputReserve       int
 	noColor             bool
@@ -59,9 +63,13 @@ type flags struct {
 	strictApproval      bool // -strict-approval: suspend reusable approvals once a conversation is exposed (#584)
 	scratch             bool
 	delegate            bool
+	delegateSet         bool
 	delegateRole        string
+	delegateRoleSet     bool
 	dispatch            bool
+	dispatchSet         bool
 	dispatchRole        string
+	dispatchRoleSet     bool
 	interceptors        bool // -interceptors: full content chain on top of the always-on guards (#514/#439/#575)
 	mcpStdio            stringSliceFlag
 	mcpHTTP             stringSliceFlag
@@ -172,6 +180,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.version, "version", false, "print golem build version and exit")
 	fs.BoolVar(&f.verbose, "v", false, "print startup details (sessions, memory, guards, model chain, permissions)")
 	fs.StringVar(&f.configPath, "config", "", "path to models.json (default: auto-discover)")
+	fs.StringVar(&f.useProfile, "use", "", "Model Profile ID to use for this run (e.g. curated/local or user/<name>; mutually exclusive with -config)")
 	fs.StringVar(&f.root, "root", ".", "workspace root the tools are scoped to")
 	fs.StringVar(&f.ollamaURL, "ollama-url", "", "override Ollama base URL")
 	fs.StringVar(&f.baseURL, "base-url", "", "override the openai-compat backend base URL for the active model route (server root, without /v1); used exactly as given, disables discovery")
@@ -293,6 +302,18 @@ func parseFlags(args []string) (flags, error) {
 			f.sandboxNetworkSet = true
 		case "credential-screen-budget":
 			f.screenBudgetSet = true
+		case "use":
+			f.useProfileSet = true
+		case "max-steps":
+			f.maxStepsSet = true
+		case "dispatch":
+			f.dispatchSet = true
+		case "dispatch-role":
+			f.dispatchRoleSet = true
+		case "delegate":
+			f.delegateSet = true
+		case "delegate-role":
+			f.delegateRoleSet = true
 		}
 	})
 	return f, nil
@@ -329,6 +350,17 @@ func validateFlags(f flags) error {
 	}
 	if err := validateSandboxFlags(f); err != nil {
 		return err
+	}
+	if f.useProfileSet && strings.TrimSpace(f.useProfile) == "" {
+		return golemText("golem: -use requires a Model Profile ID (e.g. curated/local)")
+	}
+	if f.useProfile != "" && f.configPath != "" {
+		return golemText("golem: -use and -config are mutually exclusive")
+	}
+	if f.useProfile != "" {
+		if _, err := profiles.ParseID(f.useProfile); err != nil {
+			return golemText("golem: -use must be a valid Model Profile ID (curated/<slug> or user/<slug>)")
+		}
 	}
 	if f.screenBudgetSet && (f.screenBudget < agenttools.MinCredentialScreenBudget || f.screenBudget > agenttools.MaxCredentialScreenBudget) {
 		text := fmt.Sprintf("golem: -credential-screen-budget %s is outside %s to %s", f.screenBudget, agenttools.MinCredentialScreenBudget, agenttools.MaxCredentialScreenBudget)
@@ -739,19 +771,7 @@ func startupMCPLine(attached, configured int, blocked []string) string {
 // first, before the detectors), the full default chain, and the canary.
 // Never empty.
 func interceptorsFor(f flags, canary *canaryBinding) []agent.Interceptor {
-	if !f.interceptors {
-		return defaultGuards()
-	}
-	if canary == nil {
-		// An omitted binding fails at ForRun instead of silently losing policy.
-		canary = &canaryBinding{}
-	}
-	var chain []agent.Interceptor
-	if canary.configured != nil {
-		chain = append(chain, canary.configured)
-	}
-	chain = append(chain, interceptor.Defaults()...)
-	return append(chain, canary)
+	return interceptorsForWith(f, canary, canary.configuredInterceptor())
 }
 
 // defaultGuards is Golem's always-on subset of interceptor.Defaults (#575 D2,
@@ -1193,11 +1213,13 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return runOps(context.Background(), args[1:], stdin, stdout, stderr)
 		case "source":
 			return runSource(context.Background(), args[1:], stdin, stdout, stderr)
+		case "use":
+			return runUse(context.Background(), args[1:], stdout, stderr)
 		case "workbench":
 			return runWorkbench(context.Background(), args[1:], stdin, stdout, stderr)
 		default:
 			// Unquoted: the argument may be a pasted secret.
-			return golemText("unknown command (did you mean \"audit\", \"index\", \"models\", \"ops\", \"source\", \"workbench\", or \"mcp\"?)")
+			return golemText("unknown command (did you mean \"audit\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)")
 		}
 	}
 
@@ -1270,6 +1292,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// runtime receive; validateFlags already rejected bad values.
 	sandbox := resolveSandbox(f)
 	f = applyProfileGates(f, profile, sandbox)
+	cliFlags := f // before the profile's golem defaults: what /use merges the next profile's onto
 	if p := feedbackNoRagProblem(f); p != nil {
 		view.problems = append(view.problems, *p)
 	}
@@ -1333,11 +1356,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// headless surface; the classification stops at these pure-config sites —
 	// provider bootstrap, discovery, and probing below stay exit 1 (a provider
 	// failure is never caller misuse).
-	cfg, origin, err := loadConfig(f.configPath)
+	cfg, origin, activeProfileID, err := loadStartupConfig(ctx, f, isREPLMode(f) && stdinTerm)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
 	warnLiteralAPIKeys(stderr, spacer, cfg)
+	// #943: merge advisory profile "golem" defaults AFTER Runtime
+	// Profile and sandbox are resolved from explicit CLI flags, and BEFORE
+	// route planning and destination admission.
+	var defaultNotices []attentionEntry
+	f, defaultNotices = applyGolemDefaults(f, cfg, profile, sandbox)
+	view.problems = append(view.problems, defaultNotices...)
 	loaded := cfg != nil
 	autoDBPath, autoWorkspaceID, autoErr := indexDBPathForWorkspace(os.Getenv, root)
 
@@ -1370,21 +1399,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if embChainErr == nil && retrievalEnabled {
 		routes = append(routes, providerbootstrap.PlannedRoute{UseCase: embeddingUseCase, Chain: embChain})
 	}
-	if f.grounding && cfg != nil {
-		// Grounding (#348, merged via #480) binds the extract and verify use
-		// cases at runtime. Mirror newGroundingService's resolution: BOTH
-		// must resolve or the feature degrades with its own warning and no
-		// route is planned — absence here is feature-off, never recommend.
-		groundingRoutes := make([]providerbootstrap.PlannedRoute, 0, 2)
-		for _, uc := range []string{config.UseCaseExtract, config.UseCaseVerify} {
-			chain, cerr := cfg.RoleFallbackChain(uc)
-			if cerr != nil || len(chain) == 0 {
-				groundingRoutes = nil
-				break
-			}
-			groundingRoutes = append(groundingRoutes, providerbootstrap.PlannedRoute{UseCase: uc, Chain: chain})
-		}
-		routes = append(routes, groundingRoutes...)
+	if f.grounding {
+		routes = append(routes, groundingRoutes(cfg)...)
 	}
 	var dchain []string
 	var droles [][]string
@@ -1443,15 +1459,16 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	interactive := destinationAdmissionInteractive(f, stdinTerm)
 	keySources := keySourceLines(cfg)
 	adm, err := newDestinationAdmission(destinationAdmissionConfig{
-		Gate:        gate,
-		Edges:       netPlan.Edges,
-		AllowFlags:  f.allowDestinations,
-		Interactive: interactive,
-		PromptYN:    startupPromptYN(stdin, stderr),
-		Out:         stderr,
-		KeySources:  keySources,
-		NoColor:     f.noColor,
-		Spacer:      spacer,
+		Gate:             gate,
+		Edges:            netPlan.Edges,
+		AllowFlags:       f.allowDestinations,
+		Interactive:      interactive,
+		PromptYN:         startupPromptYN(stdin, stderr),
+		Out:              stderr,
+		KeySources:       keySources,
+		RemoteIdentities: remoteGrantIdentities(cfg),
+		NoColor:          f.noColor,
+		Spacer:           spacer,
 	})
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
@@ -1607,12 +1624,14 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// answers, and still opens the store for a derived input ceiling.
 	var evidenceLog fingerprint.EvidenceStore
 	var profileStore fingerprint.Store
+	var capEvidenceFactory func(func(string) (string, bool)) fingerprint.EvidenceStore
 	capStatus := fingerprint.StoreDisabled
 	if !f.noCapProbe || f.inputCeiling <= 0 {
 		capHandle, capIssue := openCapProbeStore(startupCtx, os.Getenv, root)
 		if capHandle != nil {
 			capStatus = capHandle.Status()
 			profileStore = capHandle.Profiles()
+			capEvidenceFactory = capHandle.AutomaticProbeLog
 			if !f.noCapProbe {
 				evidenceLog = capHandle.AutomaticProbeLog(func(name string) (string, bool) {
 					pc, ok := eff.Config().Providers[name]
@@ -1784,7 +1803,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	retrieveLine := ""
 	retrieveRequested := f.ragDB != "" || f.noRag
 	var ready *readyRetrieve
-	var mountedRetrieval *readyRetrieve // whichever branch below mounts, for /status
+	var mountedRetrieval *readyRetrieve // whichever branch below mounts, for /status and /use
+	retrievalOpts := retrieveOpts{
+		noRag:       f.noRag,
+		ragDB:       f.ragDB,
+		autoDBPath:  autoDBPath,
+		workspaceID: autoWorkspaceID,
+		weighter:    feedbackWeighter,
+		progressive: f.progressive,
+		recorder:    groundingRec,
+		usage:       usage,
+	}
 	if autoIndexEnabled(f, autoErr, embChainErr) {
 		// Install a valid prior immutable generation before the background
 		// refresh starts. The controller remains warming only on a true first run.
@@ -1798,11 +1827,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			}
 		}()
 		retrieve, mountedRetrieval = ready.liveTool(), ready
-		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrieveOpts{
-			autoDBPath:  autoDBPath,
-			workspaceID: autoWorkspaceID, weighter: feedbackWeighter, progressive: f.progressive, recorder: groundingRec,
-			usage: usage,
-		})
+		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrievalOpts)
 		if rr.issue != nil {
 			view.problems = append(view.problems, rr.issue.problem(repairs()))
 			retrievalProblem = true
@@ -1821,16 +1846,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// false, which is what actually suppresses the generic no-index notice.
 		retrieveRequested = true
 	} else if retrievalEnabled {
-		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrieveOpts{
-			noRag:       f.noRag,
-			ragDB:       f.ragDB,
-			autoDBPath:  autoDBPath,
-			workspaceID: autoWorkspaceID,
-			weighter:    feedbackWeighter,
-			progressive: f.progressive,
-			recorder:    groundingRec,
-			usage:       usage,
-		})
+		rr := enableRetrieve(ctx, bundle.Config, bundle.Router, retrievalOpts)
 		if rr.reader != nil {
 			// Route the explicit generation through the same readyRetrieve
 			// controller + LiveRetrieve adapter the auto path uses: acquire
@@ -2032,6 +2048,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	defer func() {
 		if sess == nil {
 			return
+		}
+		for _, b := range sess.switchedBundles {
+			_ = b.Close()
 		}
 		// The ledger event fires only when a late resource actually existed,
 		// so sessions that never mounted keep their exact shutdown sequence.
@@ -2359,19 +2378,24 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 
 	budget := prep.budget
+	var summarizerHolder *swappableSummarizer
 	var summarizer conversation.Summarizer
 	if !f.noCompress {
-		summarizer = agent.NewRouterSummarizerWithUsage(bundle.Router, summarizeChain, func(model string, u provider.Usage) {
+		summarizerHolder = newSwappableSummarizer(agent.NewRouterSummarizerWithUsage(bundle.Router, summarizeChain, func(model string, u provider.Usage) {
 			usage.addSide("summarize", model, u)
-		})
+		}))
+		summarizer = summarizerHolder.Summarize
 	}
 	runtime, err := golemruntime.New(ctx, golemruntime.Options{
-		Root:     root,
-		System:   baseSystem,
-		Profile:  profile,
-		Sandbox:  sandbox,
-		Tools:    tools[readToolCount:],
-		MaxSteps: f.maxSteps,
+		Root:    root,
+		System:  baseSystem,
+		Profile: profile,
+		Sandbox: sandbox,
+		Tools:   tools[readToolCount:],
+		// The typed limit only: the runtime never lets a turn exceed it. A
+		// profile's advisory max_steps goes per turn (effectiveTurnMaxSteps),
+		// so /use can raise it as well as lower it.
+		MaxSteps: cliFlags.maxSteps,
 		Budget:   budget,
 		// The REPL line reader accepts lines up to 1 MiB; keep the runtime's
 		// message bound in lockstep so a pasted log or diff is not rejected.
@@ -2406,6 +2430,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	sess = &replSession{
 		notice:           func(line string) { _, _ = fmt.Fprintln(stderr, line) },
 		profile:          profile,
+		cliFlags:         cliFlags,
+		activeProfileID:  activeProfileID,
+		capProfileStore:  profileStore,
+		capEvidenceLog:   capEvidenceFactory,
+		summarizer:       summarizerHolder,
 		canary:           canary,
 		orch:             orch,
 		runtime:          runtime,
@@ -2432,7 +2461,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		sandbox:          sandbox,
 		screenBudget:     f.screenBudget,
 		maxSteps:         f.maxSteps,
-		maxStepsExplicit: f.maxSteps > 0,
+		maxStepsExplicit: cliFlags.maxStepsSet && cliFlags.maxSteps > 0,
 		secretMatcher:    bundle.SecretMatcher,
 		startupBudget:    budget,
 		color:            colorEnabled(renderOut, f.noColor),
@@ -2499,6 +2528,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	// What /status reads beside the live state (#857).
 	sess.startup, sess.retrieval, sess.retrievalExplicit = view, mountedRetrieval, f.ragDB != "" && retrievalEnabled
+	sess.retrievalOpts = retrievalOpts
 	sess.activeRoute, sess.dispatchRoute = 0, dispatchSlot
 	sess.selection.checkOutcomes = prep.outcomes
 	if pendingTrust {
@@ -2582,12 +2612,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 	}()
 
-	// startAutoIndex is nil unless auto-indexing is enabled. It is a closure so
-	// the REPL branch can start it after binding the idle display and stop it
-	// before the source closes; every other mode never starts it at all.
-	var startAutoIndex func() func()
+	// indexer is nil unless auto-indexing is enabled. It is started late so
+	// the REPL branch can bind the idle display first and stop it before the
+	// source closes; every other mode never starts it at all. /use restarts it
+	// over the new profile's bundle.
+	var indexer *autoIndexRunner
+	startupIndex := indexTarget{
+		cfg: bundle.Config, router: bundle.Router, embChain: embChain,
+		recorder: groundingRec, summarize: sourceSummarizer,
+	}
 	if ready != nil {
-		startAutoIndex = func() func() {
+		indexer = &autoIndexRunner{launch: func(t indexTarget) func() {
 			// Launched after startup construction succeeds so async notices never
 			// interleave the synchronous startup block, and setup errors do not race
 			// the background job against deferred provider cleanup.
@@ -2599,17 +2634,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 					root:        root,
 					dbPath:      autoDBPath,
 					workspaceID: autoWorkspaceID,
-					cfg:         bundle.Config,
-					router:      bundle.Router,
+					cfg:         t.cfg,
+					router:      t.router,
 					embedder: newChainEmbedder(func(rc context.Context, rreq provider.RoutingRequest) (embedExecutor, error) {
-						return bundle.Router.Route(rc, rreq)
-					}, embChain, usage),
-					embChain:    embChain,
+						return t.router.Route(rc, rreq)
+					}, t.embChain, usage),
+					embChain:    t.embChain,
 					weighter:    feedbackWeighter,
 					progressive: f.progressive,
-					recorder:    groundingRec,
+					recorder:    t.recorder,
 					usage:       usage,
-					summarize:   sourceSummarizer,
+					summarize:   t.summarize,
 					ready:       ready,
 					notice:      notice,
 				})
@@ -2618,21 +2653,23 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				cancelAuto()
 				<-autoDone
 			}
-		}
+		}}
 	}
 	if hooks.startAutoIndex != nil {
-		startAutoIndex = hooks.startAutoIndex
+		indexer = &autoIndexRunner{launch: func(indexTarget) func() { return hooks.startAutoIndex() }}
 	}
+	sess.indexer = indexer
 
 	// beginWork is every mode's switch from setup to work: the startup view,
 	// then the auto-index job, so its notices never interleave the view.
 	// stop is deferred by the caller; it is a no-op when nothing started.
 	beginWork := func(mode lineSourceMode) (stop func(), err error) {
 		view.transition(stderr, spacer, sess, f, repairs())
-		if startAutoIndex == nil {
+		if indexer == nil {
 			return func() {}, nil
 		}
-		stop = startAutoIndex()
+		indexer.start(startupIndex)
+		stop = indexer.stop
 		if hooks.afterAutoIndexStart != nil {
 			if err := hooks.afterAutoIndexStart(mode, mountedRetrieval, feedbackSvc); err != nil {
 				return stop, err

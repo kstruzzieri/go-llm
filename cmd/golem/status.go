@@ -58,6 +58,9 @@ func handleStatus(out io.Writer, sess *replSession) {
 // and permissions. Never the start details.
 func statusDetails(sess *replSession, v *startupView) []string {
 	d := slices.Concat(v.fixed(sess.selection.checkOutcomes), liveDetails(sess, false))
+	if sess.activeProfileID != "" {
+		d = append(d, "model profile: "+string(sess.activeProfileID))
+	}
 	if sess.session != nil {
 		d = append(d, "session: "+displayField(sess.session.id))
 	} else {

@@ -84,10 +84,17 @@ func TestCuratedFilesValidateClean(t *testing.T) {
 		for _, envName := range envRefsIn(raw) {
 			t.Setenv(envName, "ci-placeholder")
 		}
-		if _, err := config.NewDocumentFromBytes(raw, config.Origin{Source: config.OriginProfile, Path: "embedded:" + string(id)}); err != nil {
+		doc, err := config.NewDocumentFromBytes(raw, config.Origin{Source: config.OriginProfile, Path: "embedded:" + string(id)})
+		if err != nil {
 			t.Fatalf("curated %s does not validate: %v", id, err)
 		}
-		sawLocal = sawLocal || id == ID("curated/local")
+		if id == ID("curated/local") {
+			sawLocal = true
+			g := doc.Config().Golem
+			if g == nil || g.Dispatch == nil || !*g.Dispatch || g.Delegate == nil || *g.Delegate {
+				t.Fatalf("curated/local golem defaults = %+v, want dispatch=true delegate=false", g)
+			}
+		}
 	}
 	if !sawLocal {
 		t.Fatal("curated/local missing")

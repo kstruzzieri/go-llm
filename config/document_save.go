@@ -344,6 +344,9 @@ func checkAuthoredUTF8(a *Config) error {
 	for useCase, role := range a.Defaults {
 		ok = ok && valid(useCase, role)
 	}
+	if a.Golem != nil {
+		ok = ok && valid(a.Golem.DispatchRole, a.Golem.DelegateRole, a.Golem.EscalationProfile)
+	}
 	if ok {
 		return nil
 	}

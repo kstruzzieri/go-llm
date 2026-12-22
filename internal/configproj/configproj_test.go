@@ -568,3 +568,50 @@ func TestProfileRedactsModelPaths(t *testing.T) {
 		t.Error("absolute model file path reached Profiles Share report")
 	}
 }
+
+func TestProfileCatalogProjectsActiveProfileIDAndDiagnostic(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("valid active profile", func(t *testing.T) {
+		storeRoot := t.TempDir()
+		pdir := filepath.Join(storeRoot, "profiles")
+		if err := os.MkdirAll(pdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, ".active.json"), []byte(`{"version":1,"active_profile":"curated/local"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap := Build(ctx, Input{StoreRoot: storeRoot, CommandsDir: t.TempDir(), ConsultAbsent: true})
+		if snap.Profiles.ActiveProfileID != "curated/local" {
+			t.Fatalf("ActiveProfileID = %q, want curated/local", snap.Profiles.ActiveProfileID)
+		}
+		if snap.Profiles.ActiveProfileDiagnostic != nil {
+			t.Fatalf("unexpected ActiveProfileDiagnostic: %+v", snap.Profiles.ActiveProfileDiagnostic)
+		}
+		if !strings.Contains(snap.Display.MarkdownReport, "active default: `curated/local`") {
+			t.Fatalf("report missing active default:\n%s", snap.Display.MarkdownReport)
+		}
+	})
+
+	t.Run("corrupt active pointer surfaces bounded diagnostic", func(t *testing.T) {
+		storeRoot := t.TempDir()
+		pdir := filepath.Join(storeRoot, "profiles")
+		if err := os.MkdirAll(pdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, ".active.json"), []byte(`{corrupt`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap := Build(ctx, Input{StoreRoot: storeRoot, CommandsDir: t.TempDir(), ConsultAbsent: true})
+		if snap.Profiles.ActiveProfileID != "" {
+			t.Fatalf("ActiveProfileID = %q, want empty", snap.Profiles.ActiveProfileID)
+		}
+		if snap.Profiles.ActiveProfileDiagnostic == nil || snap.Profiles.ActiveProfileDiagnostic.Code != "config_invalid" {
+			t.Fatalf("ActiveProfileDiagnostic = %+v, want config_invalid", snap.Profiles.ActiveProfileDiagnostic)
+		}
+		raw, _ := json.Marshal(snap)
+		if strings.Contains(string(raw), storeRoot) {
+			t.Fatal("snapshot leaked storeRoot path")
+		}
+	})
+}

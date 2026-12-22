@@ -198,6 +198,37 @@ func (r *readyRetrieve) install(reader *retrievalReader) bool {
 	return true
 }
 
+// retarget moves the controller to another provider bundle (/use): reader is
+// that bundle's reader over the index, nil when it has none to serve. The
+// previous reader embeds through the superseded bundle, so it is always
+// retired after its admitted calls finish. Unlike install, retarget also leaves
+// the terminal failed state, which was a verdict about the previous bundle.
+// Without a reader the controller is warming while an index job is about to
+// run, else unavailable.
+func (r *readyRetrieve) retarget(reader *retrievalReader, indexing bool) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		r.recordCloseError(reader.closeAfterDrain())
+		return
+	}
+	old := r.reader
+	r.reader = reader
+	switch {
+	case reader != nil:
+		r.state = retrieveReady
+	case indexing:
+		r.state = retrieveWarming
+	default:
+		r.state = retrieveFailed
+	}
+	if old != nil {
+		r.retiring.Add(1)
+	}
+	r.mu.Unlock()
+	r.drainRetired(old)
+}
+
 // markFailed records terminal pre-ready failure so subsequent installs are
 // rejected and LiveRetrieve returns its unavailable observation. First
 // terminal transition wins, mirroring install.

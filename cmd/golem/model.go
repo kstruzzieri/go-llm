@@ -436,6 +436,12 @@ const recipeHintRefusedLead = "recipe model hint refused: "
 // before each of these; anything else reads the view, or the fallback that
 // names what the caller could not do.
 func refusalText(ctx context.Context, sess *replSession, lead, summary string, caller callerKind, err error) string {
+	return refusalTextFor(ctx, sess, sess.repairFacts, lead, summary, caller, err)
+}
+
+// refusalTextFor is refusalText with its own repairs: a refused /use
+// checked another profile's chain, so its repairs name that profile's file.
+func refusalTextFor(ctx context.Context, sess *replSession, repairs func() repairFacts, lead, summary string, caller callerKind, err error) string {
 	refused := lead
 	if caller == callerRecipeRefused {
 		refused += recipeHintRefusedLead
@@ -448,7 +454,7 @@ func refusalText(ctx context.Context, sess *replSession, lead, summary string, c
 			// Any cause but outcomeNotChecked: the caller's plain consequence.
 			return lead + "the check was interrupted. " + caller.consequenceFor(outcomeCheckFailed, 1) + "\n"
 		}
-		rf := sess.repairFacts()
+		rf := repairs()
 		if groups := groupOutcomes(oe.outcomes, rf, false); len(groups) > 0 {
 			return renderCommandResponse(responseStyle(sess.stdoutFile, sess.noColor), lead, summary, outcomeEntries(groups, caller, rf), false, false) + "\n"
 		}

@@ -43,6 +43,62 @@ type destinationAdmissionConfig struct {
 	// Spacer, when set, separates the startup consent section from the blocks
 	// around it. Only the Out path uses it; nil leaves the section unspaced.
 	Spacer *blockSpacer
+	// RemoteIdentities records normalized api_format and structured credential
+	// sources (keyless or ${ENV} variable names; literal keys excluded) per
+	// provider so /use only reuses prior session grants when destination,
+	// protocol, and credential source all match exactly.
+	RemoteIdentities map[string]remoteGrantIdentity
+	// SeedGranted carries remote destinations already admitted earlier in this
+	// interactive session (e.g. before a /use Model Profile switch) whose
+	// destination, api_format, and credential source match exactly. Cleared on
+	// revoke() (/grants clear) and narrowed to a.manifest inside ensure().
+	SeedGranted []provider.Destination
+}
+
+// remoteGrantIdentity captures the protocol and structured credential source
+// bound to a provider for cross-profile session grant reuse (/use). Literal
+// API keys are omitted so literal-key destinations are never seeded across
+// profiles.
+type remoteGrantIdentity struct {
+	apiFormat string
+	keyKind   string // "none" or "env_ref"
+	envRefKey string // NUL-joined APIKeyRefNames in reference order
+}
+
+// remoteGrantKey binds a canonical remote Destination (provider + base URL) to
+// its normalized api_format and structured credential source.
+type remoteGrantKey struct {
+	destination provider.Destination
+	identity    remoteGrantIdentity
+}
+
+// remoteGrantIdentities builds the per-provider structured grant identity map
+// from cfg as loaded. Literal-key providers are deliberately omitted so they
+// always require fresh consent on a profile switch.
+func remoteGrantIdentities(cfg *config.Config) map[string]remoteGrantIdentity {
+	if cfg == nil {
+		return nil
+	}
+	out := make(map[string]remoteGrantIdentity, len(cfg.Providers))
+	for key, p := range cfg.Providers {
+		af := p.APIFormat
+		if af == "" {
+			af = "ollama"
+		}
+		if names := cfg.APIKeyRefNames(key); len(names) > 0 {
+			out[key] = remoteGrantIdentity{
+				apiFormat: af,
+				keyKind:   "env_ref",
+				envRefKey: strings.Join(names, "\x00"),
+			}
+		} else if p.APIKey == "" {
+			out[key] = remoteGrantIdentity{
+				apiFormat: af,
+				keyKind:   "none",
+			}
+		}
+	}
+	return out
 }
 
 // destinationAdmission is golem's consent surface for #477: it renders the
@@ -76,6 +132,13 @@ type destinationAdmission struct {
 	// silently admit whatever a future manifest adds. Held for /grants
 	// display and pinned by test.
 	granted provider.DestinationPolicy
+	// remoteIdentities holds per-provider normalized api_format and structured
+	// credential source metadata (literal keys excluded) for cross-profile
+	// grant reuse matching.
+	remoteIdentities map[string]remoteGrantIdentity
+	// seedGranted holds session-inherited remote approvals for ensure() before
+	// first publication on a switched-profile admission; cleared on revoke().
+	seedGranted []provider.Destination
 	// effectiveCfg is the materialized config the edges derive from, held so
 	// discovery consumers read the same URLs the manifest admitted. Set by
 	// admitForSubcommand; main.go passes eff.Config() to discovery directly.
@@ -115,17 +178,19 @@ func newDestinationAdmission(cfg destinationAdmissionConfig) (*destinationAdmiss
 		out = io.Discard
 	}
 	return &destinationAdmission{
-		gate:        cfg.Gate,
-		manifest:    m,
-		edges:       append([]provider.DestinationEdge(nil), cfg.Edges...),
-		allowed:     allowed,
-		interactive: cfg.Interactive,
-		promptYN:    cfg.PromptYN,
-		out:         out,
-		keySources:  cfg.KeySources,
-		noColor:     cfg.NoColor,
-		operation:   cfg.Operation,
-		spacer:      cfg.Spacer,
+		gate:             cfg.Gate,
+		manifest:         m,
+		edges:            append([]provider.DestinationEdge(nil), cfg.Edges...),
+		allowed:          allowed,
+		interactive:      cfg.Interactive,
+		promptYN:         cfg.PromptYN,
+		out:              out,
+		keySources:       cfg.KeySources,
+		noColor:          cfg.NoColor,
+		operation:        cfg.Operation,
+		spacer:           cfg.Spacer,
+		remoteIdentities: maps.Clone(cfg.RemoteIdentities),
+		seedGranted:      append([]provider.Destination(nil), cfg.SeedGranted...),
 	}, nil
 }
 
@@ -163,12 +228,32 @@ func (a *destinationAdmission) ensure(ctx context.Context) error {
 		return nil
 	}
 
-	// At startup the baseline is only the exact allow flags (plus the
-	// loopback rule inside Permits): nothing has been granted yet.
+	// At startup the baseline is only the exact allow flags (plus any remote
+	// destinations already granted earlier in this interactive session prior to
+	// a /use switch that are actually present in this manifest, and the
+	// loopback rule inside Permits). Narrowing seedGranted to a.manifest keeps
+	// unrelated prior remotes out of a.granted so a later /model set cannot
+	// inherit them implicitly.
 	flags := provider.NewDestinationPolicy(a.allowed...)
-	renderErr := a.renderForConsent(a.manifest, flags, a.baselineLocked())
+	baseline := flags
+	if len(a.seedGranted) > 0 {
+		inManifest := make(map[provider.Destination]bool, len(a.manifest.Destinations()))
+		for _, d := range a.manifest.Destinations() {
+			inManifest[d] = true
+		}
+		var matched []provider.Destination
+		for _, d := range a.seedGranted {
+			if inManifest[d] {
+				matched = append(matched, d)
+			}
+		}
+		if len(matched) > 0 {
+			baseline = provider.NewDestinationPolicy(append(append([]provider.Destination(nil), a.allowed...), matched...)...)
+		}
+	}
+	renderErr := a.renderForConsent(a.manifest, flags, baseline)
 
-	policy, _, err := a.consent(ctx, a.manifest, flags, renderErr)
+	policy, _, err := a.consent(ctx, a.manifest, baseline, renderErr)
 	if err != nil {
 		return err
 	}
@@ -197,6 +282,31 @@ func (a *destinationAdmission) revoke() {
 	defer a.mu.Unlock()
 	a.gate.Clear()
 	a.admitted = false
+	a.seedGranted = nil
+}
+
+// activeGrantedRemoteKeys returns the structured remote-grant keys currently
+// permitted by this admission's active grant, excluding literal-key providers
+// and returning nil when unadmitted.
+func (a *destinationAdmission) activeGrantedRemoteKeys() []remoteGrantKey {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.admitted || a.manifest == nil || len(a.remoteIdentities) == 0 {
+		return nil
+	}
+	var out []remoteGrantKey
+	for _, d := range a.manifest.Destinations() {
+		if d.IsLocal() || !a.granted.Permits(d) {
+			continue
+		}
+		if id, ok := a.remoteIdentities[d.Provider()]; ok {
+			out = append(out, remoteGrantKey{destination: d, identity: id})
+		}
+	}
+	return out
 }
 
 // consent is THE destination-consent decision, shared by ensure and extend so
