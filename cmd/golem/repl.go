@@ -22,10 +22,12 @@ import (
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/consult"
 	"github.com/kstruzzieri/go-llm/conversation"
+	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/agenttrace"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/memory"
+	"github.com/kstruzzieri/go-llm/profiles"
 	"github.com/kstruzzieri/go-llm/provider"
 	"github.com/kstruzzieri/go-llm/recipe"
 	"modernc.org/sqlite"
@@ -35,19 +37,26 @@ import (
 // replSession holds the per-process state the REPL needs.
 type replSession struct {
 	// profile is the resolved permission profile the runtime was built with (#387).
-	profile         golemruntime.Profile
-	commandsDir     string
-	recipes         map[string]recipe.Recipe
-	recipeHint      *recipeInvocationHint
-	recipeExec      *recipeExecutionHint
-	secretMatcher   func(string) bool
-	mentionRunGH    func(ctx context.Context, args ...string) ([]byte, bool, error)
-	canary          *canaryBinding
-	orch            *agent.Orchestrator
-	runtime         *golemruntime.Runtime
-	newOrchestrator func() *agent.Orchestrator
-	tools           []agent.Tool
-	baseSystem      string
+	profile             golemruntime.Profile
+	cliFlags            flags                                                       // startup normalized CLI flags prior to GolemDefaults merge
+	activeProfileID     profiles.ID                                                 // currently active Model Profile ID, or "" if loaded from models.json/configless
+	capProfileStore     fingerprint.Store                                           // shared fingerprint profile store for /use bundle bootstrap
+	capEvidenceLog      func(func(string) (string, bool)) fingerprint.EvidenceStore // shared capability evidence log binder for /use
+	summarizer          *swappableSummarizer                                        // atomic runtime summarizer handle retargeted on /use
+	sessionRemoteGrants map[remoteGrantKey]bool                                     // structured remote consent reused across /use; cleared on /grants clear
+	switchedBundles     []*providerbootstrap.Bundle                                 // bundles built by /use; closed on process exit
+	commandsDir         string
+	recipes             map[string]recipe.Recipe
+	recipeHint          *recipeInvocationHint
+	recipeExec          *recipeExecutionHint
+	secretMatcher       func(string) bool
+	mentionRunGH        func(ctx context.Context, args ...string) ([]byte, bool, error)
+	canary              *canaryBinding
+	orch                *agent.Orchestrator
+	runtime             *golemruntime.Runtime
+	newOrchestrator     func() *agent.Orchestrator
+	tools               []agent.Tool
+	baseSystem          string
 	// Mid-session mounting (#372). root is the canonical workspace root the
 	// gated tools are built over; sysInputs are the composition inputs behind
 	// baseSystem (invariant: baseSystem == composeSystem(sysInputs); the
@@ -85,9 +94,14 @@ type replSession struct {
 	// parent-following dispatch route (-1 when absent), which /model set
 	// replaces at publication. collisions are the recipes named like built-in
 	// commands, replaced by a /recipes reload whose discovery succeeds.
-	startup                    *startupView
-	retrieval                  *readyRetrieve
-	retrievalExplicit          bool
+	startup           *startupView
+	retrieval         *readyRetrieve
+	retrievalExplicit bool
+	// retrievalOpts and indexer are what /use rebuilds the mounted retrieval
+	// from: the options every reader of this session is opened with, and the
+	// background index job (nil when this session runs none).
+	retrievalOpts              retrieveOpts
+	indexer                    *autoIndexRunner
 	activeRoute, dispatchRoute int
 	collisions                 []recipeCollision
 	recipeIssues               []recipeIssue // the other recipe problems; reload replaces both
@@ -690,10 +704,14 @@ func runOnceWithRecipeHint(ctx context.Context, out io.Writer, interrupts <-chan
 	return runOnceWithOptions(ctx, out, interrupts, sess, line, src, turnRunOptions{recipeHint: hint})
 }
 
+// effectiveTurnMaxSteps is the step limit a turn shows and the one it runs
+// under. They are always the same number: the runtime holds only a typed
+// -max-steps, so a limit from a profile default, a /use switch or a recipe
+// reaches the turn here or not at all.
 func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (displayMaxSteps int, turnMaxSteps int) {
 	displayMaxSteps = sess.maxSteps
 	if execHint == nil || execHint.maxSteps <= 0 {
-		return displayMaxSteps, 0
+		return displayMaxSteps, sess.maxSteps
 	}
 	capped := min(execHint.maxSteps, recipe.MaxStepsLimit)
 	if sess.maxStepsExplicit && sess.maxSteps > 0 && capped > sess.maxSteps {
@@ -1279,6 +1297,10 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleConsult(ctx, out, sess, line)
 	case "/model":
 		handleModel(ctx, out, sess, fields)
+	case "/use":
+		handleUse(ctx, out, sess, fields)
+	case "/profile":
+		handleProfileDisambiguation(out)
 	case "/status":
 		handleStatus(out, sess)
 	case "/undo":
@@ -1379,8 +1401,13 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 		case len(fields) == 2 && fields[1] == "clear":
 			sess.grants.clear()
+			revokedDest := len(sess.sessionRemoteGrants) > 0
+			sess.sessionRemoteGrants = nil
 			if sess.destAdmission != nil {
 				sess.destAdmission.revoke()
+				revokedDest = true
+			}
+			if revokedDest {
 				_, _ = fmt.Fprintln(out, "session grants cleared (destination grants revoked)")
 			} else {
 				_, _ = fmt.Fprintln(out, "session grants cleared")
@@ -1871,6 +1898,8 @@ const golemHelp = `commands:
   /tools         list registered tools and their effect class
   /model [set <role|name>]
                  show the selected model chain, ceiling, thinking, and last routed model; set switches the model for the rest of this process
+  /use [<profile-id> | --default <profile-id>]
+                 list Model Profiles, switch the current session's Model Profile, or switch and persist it as the default
   /consult <name> <prompt>
                  ask a configured external consultant; the admitted answer is shown and staged as fenced advice for the next goal only
   /consult drop  discard staged advice without clearing history or grants

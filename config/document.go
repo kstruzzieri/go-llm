@@ -240,6 +240,15 @@ func (c *Config) clone() *Config {
 			out.Models[name] = m
 		}
 	}
+	if c.Golem != nil {
+		g := *c.Golem
+		g.Dispatch = clonePtr(g.Dispatch)
+		g.Delegate = clonePtr(g.Delegate)
+		g.MaxSteps = clonePtr(g.MaxSteps)
+		g.WarnTokens = clonePtr(g.WarnTokens)
+		g.WarnCostUSD = clonePtr(g.WarnCostUSD)
+		out.Golem = &g
+	}
 	for name, rk := range out.resolved {
 		rk.components = slices.Clone(rk.components)
 		rk.names = slices.Clone(rk.names)

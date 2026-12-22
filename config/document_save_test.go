@@ -1007,6 +1007,7 @@ func TestRenderCanonicalRefusesNonUTF8Authored(t *testing.T) {
 				Parameters: "7B", Capabilities: []string{"chat"}, Fallbacks: []string{"r2"}, ThinkMode: "toggle",
 				ThinkTags: &ThinkTagsConfig{Open: "<t>", Close: "</t>"}, Options: &SamplingOptions{}, Price: &ModelPrice{}}},
 			Defaults: map[string]string{"agent": "r"},
+			Golem:    &GolemDefaults{DispatchRole: "r", DelegateRole: "r", EscalationProfile: "curated/local"},
 		}
 	}
 	if _, err := renderCanonical([]byte("{}"), baseline()); err != nil {

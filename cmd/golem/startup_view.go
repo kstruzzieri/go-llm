@@ -173,12 +173,16 @@ func numberedEntry(style consoleStyle, e attentionEntry, verbose bool, base, num
 // startupView holds what startup decided for the golem section and the -v
 // details. Startup records it as it goes; transition prints it once.
 type startupView struct {
-	// fixedDetails are -v lines that cannot change after startup, in today's
+	// fixedDetails are -v lines only /use can change after startup, in today's
 	// text with their untrusted fields cleaned. The discovery and bootstrap
 	// details, which follow the check drawn beside them, go in at providerAt
 	// (fixed).
 	fixedDetails []string
 	providerAt   int
+	// info is what addFixedDetails drew from fixedDetails[infoAt] on, kept so
+	// a /use switch can redraw its provider lines.
+	info   startupInfo
+	infoAt int
 	// startDetails are true at startup only (the session, retrieval and input
 	// ceiling as they started, and headless profile selection); /status never
 	// shows them.
@@ -230,8 +234,42 @@ func (v *startupView) checked(chain []chainOutcome) []chainOutcome {
 // addFixedDetails appends info's fixed -v details after any recorded
 // earlier, and marks the provider slot right after info's backend group.
 func (v *startupView) addFixedDetails(info startupInfo) {
-	v.providerAt = len(v.fixedDetails) + len(startupFixedDetails(startupInfo{backendLine: info.backendLine, backendDetails: info.backendDetails}))
-	v.fixedDetails = append(v.fixedDetails, startupFixedDetails(info)...)
+	v.info, v.infoAt = info, len(v.fixedDetails)
+	v.drawFixedDetails()
+}
+
+func (v *startupView) drawFixedDetails() {
+	v.providerAt = v.infoAt + len(startupFixedDetails(startupInfo{backendLine: v.info.backendLine, backendDetails: v.info.backendDetails}))
+	v.fixedDetails = append(v.fixedDetails[:v.infoAt:v.infoAt], startupFixedDetails(v.info)...)
+}
+
+// providerFacts are what one provider bundle contributes to the view.
+type providerFacts struct {
+	backendLine   string
+	delegateChain []string // nil when delegate_code is not mounted
+	dispatchChain []string // the -dispatch-role chain; nil when dispatch is off or follows the parent
+	dispatch      []chainOutcome
+	backendIssues []backendIssue
+	bootstrap     []bootstrapIssue
+}
+
+// switchProvider replaces what the previous provider bundle contributed, so
+// /status describes the profile /use switched to, and returns that profile's
+// server problems for the switch to print. chain is its agent check.
+func (v *startupView) switchProvider(pf providerFacts, chain []chainOutcome, rf repairFacts) []attentionEntry {
+	v.info.backendLine, v.info.delegateLine, v.info.dispatchLine = pf.backendLine, "", ""
+	if len(pf.delegateChain) > 0 {
+		v.info.delegateLine = startupDelegateLine(pf.delegateChain[0])
+	}
+	if pf.dispatchChain != nil {
+		v.info.dispatchLine = startupDispatchLine(pf.dispatchChain)
+	}
+	v.dispatch, v.backendIssues, v.bootstrap, v.failedCheck = pf.dispatch, pf.backendIssues, pf.bootstrap, nil
+	v.backend, v.info.backendDetails = backendProblems(pf.backendIssues, rf)
+	v.drawFixedDetails()
+	misses, _ := discoveryMisses(v.backendIssues, v.checked(chain))
+	boot, _ := bootstrapProblems(v.bootstrap, v.checked(chain), rf)
+	return slices.Concat(v.backend, misses, boot)
 }
 
 // fixed are the fixed -v details with the discovery and bootstrap details

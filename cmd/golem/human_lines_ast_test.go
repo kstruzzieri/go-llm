@@ -189,6 +189,7 @@ var safePresenters = map[string][]int{
 	"indexSummaryWarning":       {1}, // the policy sentence, else the view
 	"retrievalCloseLine":        {0}, // causeOr
 	"refusalText":               {5}, // chain outcome entries, the view, or fixed text
+	"refusalTextFor":            {6}, // refusalText with another profile's repairs
 	"lookupOutcome":             {2}, // #857: classifyLookup's bounded kind and status
 	"consentLead":               {0}, // the typed command name
 	"fatalText":                 {0}, // main's final line: its own lines are checked here

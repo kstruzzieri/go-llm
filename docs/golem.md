@@ -200,11 +200,11 @@ Use a specific config or backend endpoint:
 
 ```bash
 golem -root /path/to/project -config /path/to/models.json
+golem -root /path/to/project -use curated/local
 golem -root /path/to/project -ollama-url http://gpu-server:11434
 ```
 
-Without `-config`, Golem uses `$GO_LLM_CONFIG`, then `./models.json`, then the
-user config directory. A config found at `./models.json` cannot use `${NAME}`
+Without `-use` or `-config` (mutually exclusive), interactive TTY sessions resolve configuration in this order: `$GO_LLM_CONFIG`, then the saved active **Model Profile** (`<os.UserConfigDir>/go-llm/profiles/.active.json`, set via `golem use <id>` or `/use --default <id>`), then `./models.json`, then `<os.UserConfigDir>/go-llm/models.json`, then `~/.config/go-llm/models.json`, and finally configless Ollama recommendation. Non-TTY and headless runs (`-p`, `-plan`, `-goal`, piped stdin) ignore `.active.json` unless `-use <id>` is passed explicitly. A missing or invalid `.active.json` pointer fails closed; pass `-use <id>` to bypass it or run `golem use --clear` to reset it. A config found at `./models.json` cannot use `${NAME}`
 `api_key` references: the load fails with `key_reference_refused` before any
 environment lookup, and Golem prints `pass -config ./models.json to use this
 file's key references, or set GO_LLM_CONFIG`. Literal keys and the other
@@ -664,7 +664,7 @@ Native confinement through Golem's own startup and late-mount paths is exercised
 
 ## REPL commands
 
-Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/rewind`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/grants`, `/auto-edits`, and `/allow-write` / `/allow-exec` to enable the guarded tools mid-session without restarting, Trusted profile only; Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), plus `/status`, `/context`, `/think`, `/model`, `/tools`, `/edit`, and `/exit`. Any other line is sent to the agent as the current goal.
+Inside the REPL, `/help` lists every command: sessions (`/new`, `/clear`, `/resume`, `/sessions`, `/search-sessions`, `/checkpoints`, `/rewind`, `/undo`, `/compact`), memory (`/remember`, `/memories`, `/records`, `/forget`), approvals (`/trust`, `/grants`, `/auto-edits`, and `/allow-write` / `/allow-exec` to enable the guarded tools mid-session without restarting, Trusted profile only; Inspect needs a restart), background jobs (`/jobs`), the repository snapshot (`/git-context refresh`), one external judgment staged for the next goal (`/consult <name> <prompt>`, requires `-interceptors` and a configured consultant), plus `/status`, `/context`, `/think`, `/model`, `/use`, `/tools`, `/edit`, and `/exit` (`/profile` points to `/use` for Model Profiles and to `-profile` for the Runtime Profile). Any other line is sent to the agent as the current goal.
 
 `/status` redraws the startup view from the session's current state: the golem section, the details, the model-server section and needs attention. It reads local state only: it makes no network request, opens no database and asks no question. Its needs-attention block carries the dim qualifier `at startup, the model chain at its last check, and recipe names now`: most problems were recorded at startup; the model chain, and an input ceiling that fell back for it, is the one from the last tool-capability check, whose inconclusive entries keep the reason that check recorded and show the cooldown's end only while it still holds when `/status` draws; and recipe name clashes are the current set, which a successful `/recipes reload` replaces. Things you changed since startup show as they are now: `/allow-write` and `/allow-exec` mounts, an approved or cleared project-context trust, a completed `/undo`. The project-context row also says whether the current documents are published or an earlier snapshot is still installed. `status` is a reserved recipe name: a recipe called `status` is listed under needs attention as clashing with a built-in command, with a `Fix:` to change its `name` and run `/recipes reload`.
 
@@ -962,6 +962,29 @@ setting preserves conversation history and pending input, and it survives `/new`
 Status describes the configured request: a non-thinking fallback may ignore the
 controls, and each provider maps effort to its supported behavior. Planning with
 `-goal` still disables extended thinking.
+
+## Model Profiles: `golem use`, `-use`, `/use`, and `"golem"` defaults
+
+Manage the saved default **Model Profile** (`<os.UserConfigDir>/go-llm/profiles/.active.json`, stored inside the private `0700` profiles directory) without contacting any backend:
+
+```bash
+golem use                   # show saved default and available Model Profiles
+golem use curated/local     # validate syntax and set curated/local as default
+golem use --clear           # clear the saved active Model Profile pointer
+```
+
+Inside the REPL:
+
+- `/use` shows the current session Model Profile, the saved default, and available curated/user profiles.
+- `/use <profile-id>` switches the current session to `<profile-id>` (admitting any new remote destinations, rebuilding providers/routes/dispatch/delegate, and preserving conversation history, Runtime Profile, sandbox, and approval grants) without changing `.active.json`.
+- `/use --default <profile-id>` switches the current session and persists `<profile-id>` to `.active.json` only after the switch succeeds.
+- `/profile` prints a pointer: `/use` for Model Profiles, `-profile` at startup for the Runtime Profile.
+
+After a switch, server problems of the new profile are listed under needs attention, as at startup. Retrieval follows the new profile: Golem reopens the workspace index (or `-rag-db`) with that profile's embedding model, and restarts the background index job, which rebuilds the automatic index when the embedding model differs. A profile with no `defaults.embedding` leaves `retrieve` mounted but unavailable. A session that started without an embedding model has no `retrieve` tool; restart to get one. `-grounding` moves to the new profile's `extract` and `verify` models.
+
+`GO_LLM_CONFIG` outranks the saved default, so `golem use` and `/use` print a note while it is set. The subcommands that read a config (`golem index`, `golem models`, `golem source`, `golem ops`, `golem workbench`) do not use the saved default: pass them `-config`.
+
+A `models.json` or Model Profile may also carry an optional top-level `"golem"` object (`config.GolemDefaults`) with advisory CLI defaults: `dispatch`, `dispatch_role`, `delegate`, `delegate_role`, `max_steps`, `escalation_profile`, `warn_tokens`, and `warn_cost_usd`. `max_steps` must be between 1 and 200; `-max-steps` has no such limit. Authority fields (`runtime_profile`, `permission_mode`, `sandbox`, `allow_*`, `grants`, `trust`, etc.) are rejected at config load time. Explicit CLI flags always override `"golem"` defaults, Runtime Profile and sandbox are resolved from CLI flags first, and any routing default incompatible with the active Runtime Profile (`Inspect`), native sandbox (`-sandbox seatbelt|bwrap`), or AgentFlow mode is suppressed with a visible notice rather than widening authority. `curated/local` sets `"golem": {"dispatch": true, "delegate": false}`.
 
 ## Switching models: /model
 

@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kstruzzieri/go-llm/internal/profileid"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -195,6 +196,75 @@ type ThinkTagsConfig struct {
 	Close string `json:"close"`
 }
 
+// maxGolemSteps is the largest golem.max_steps a config may suggest, the same
+// ceiling a recipe has (recipe.MaxStepsLimit): a config file can arrive with a
+// cloned repository, so it must not set an open-ended run. -max-steps is not
+// limited.
+const maxGolemSteps = 200
+
+// GolemDefaults holds optional advisory Golem CLI defaults embedded in a
+// models.json or Model Profile under the top-level "golem" key. Explicit CLI
+// flags always override these defaults, and authority boundaries (Runtime
+// Profile, Permission Mode, sandbox, tool permissions, grants, and destination
+// trust) are strictly excluded from this schema.
+type GolemDefaults struct {
+	Dispatch          *bool    `json:"dispatch,omitempty"`
+	DispatchRole      string   `json:"dispatch_role,omitempty"`
+	Delegate          *bool    `json:"delegate,omitempty"`
+	DelegateRole      string   `json:"delegate_role,omitempty"`
+	MaxSteps          *int     `json:"max_steps,omitempty"`
+	EscalationProfile string   `json:"escalation_profile,omitempty"`
+	WarnTokens        *int     `json:"warn_tokens,omitempty"`
+	WarnCostUSD       *float64 `json:"warn_cost_usd,omitempty"`
+
+	// problem records a strict-decode refusal (forbidden authority key) found
+	// by UnmarshalJSON and reported by validate(). JSON never carries it.
+	problem string
+}
+
+// UnmarshalJSON decodes GolemDefaults and rejects any authority-bearing key
+// (runtime_profile, permission_mode, sandbox, allow_*, grants, trust, etc.)
+// so a Model Profile can never widen authority. Benign future keys still pass
+// through Document's schema walker untouched.
+func (g *GolemDefaults) UnmarshalJSON(data []byte) error {
+	if strings.TrimSpace(string(data)) == "null" {
+		return nil
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		return fmt.Errorf("config: golem: %w", err)
+	}
+	type plain GolemDefaults // no methods: decodes without recursing
+	var v plain
+	if err := json.Unmarshal(data, &v); err != nil {
+		return fmt.Errorf("config: golem: %w", err)
+	}
+	*g = GolemDefaults(v)
+	for _, k := range slices.Sorted(maps.Keys(members)) {
+		if forbiddenGolemDefaultKey(k) {
+			g.problem = fmt.Sprintf("authority field %q is not allowed in golem defaults", k)
+			return nil
+		}
+	}
+	return nil
+}
+
+func forbiddenGolemDefaultKey(k string) bool {
+	lower := strings.ToLower(k)
+	if strings.HasPrefix(lower, "allow_") || strings.HasPrefix(lower, "approve_") || strings.HasPrefix(lower, "sandbox") {
+		return true
+	}
+	switch lower {
+	case "runtime_profile", "permission_mode", "profile", "mode",
+		"grants", "trust", "trust_project_context", "strict_approval",
+		"destination_trust", "destinations", "tool_allowlist",
+		"mcp", "mcp_stdio", "mcp_http", "mcp_tools", "mcp_env":
+		return true
+	default:
+		return false
+	}
+}
+
 // Config is the top-level configuration loaded from models.json. An empty
 // Models or Defaults is omitted when encoded, so saving a Document never adds
 // a section the file did not have (#912); an absent section loads as empty.
@@ -202,6 +272,7 @@ type Config struct {
 	Providers map[string]ProviderConfig `json:"providers"`
 	Models    map[string]ModelConfig    `json:"models,omitempty"`
 	Defaults  map[string]string         `json:"defaults,omitempty"`
+	Golem     *GolemDefaults            `json:"golem,omitempty"`
 
 	// resolved is the private, nonserialized sidecar SecretMatcher reads:
 	// per provider, the values its api_key's ${NAME} references resolved
@@ -1042,6 +1113,10 @@ func (cfg *Config) validate() error {
 		}
 	}
 
+	if err := cfg.validateGolemDefaults(); err != nil {
+		return err
+	}
+
 	// Enforce per-selector conflict invariants. Runs after the model loop
 	// so think_mode is already normalized.
 	if err := cfg.validateSelectorConflicts(); err != nil {
@@ -1061,6 +1136,48 @@ func (cfg *Config) validate() error {
 		}
 	}
 
+	return nil
+}
+
+// validateGolemDefaults validates the optional top-level "golem" advisory
+// defaults block purely from the config struct (no filesystem or env access).
+func (cfg *Config) validateGolemDefaults() error {
+	g := cfg.Golem
+	if g == nil {
+		return nil
+	}
+	if g.problem != "" {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem: %s", g.problem))
+	}
+	if g.DispatchRole != "" {
+		if _, ok := cfg.Models[g.DispatchRole]; !ok {
+			return diagWrap(CodeDefaultsInvalid, SubjectRole, g.DispatchRole,
+				fmt.Errorf("config: golem.dispatch_role references unknown role %q", g.DispatchRole))
+		}
+	}
+	if g.DelegateRole != "" {
+		if _, ok := cfg.Models[g.DelegateRole]; !ok {
+			return diagWrap(CodeDefaultsInvalid, SubjectRole, g.DelegateRole,
+				fmt.Errorf("config: golem.delegate_role references unknown role %q", g.DelegateRole))
+		}
+	}
+	if g.MaxSteps != nil && (*g.MaxSteps < 1 || *g.MaxSteps > maxGolemSteps) {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem.max_steps must be between 1 and %d", maxGolemSteps))
+	}
+	if g.EscalationProfile != "" && !profileid.Valid(g.EscalationProfile) {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem.escalation_profile: invalid profile id %q", profileid.TruncateForError(g.EscalationProfile)))
+	}
+	if g.WarnTokens != nil && *g.WarnTokens < 0 {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem.warn_tokens must be >= 0"))
+	}
+	if g.WarnCostUSD != nil && (math.IsNaN(*g.WarnCostUSD) || math.IsInf(*g.WarnCostUSD, 0) || *g.WarnCostUSD < 0) {
+		return diagWrap(CodeDefaultsInvalid, SubjectNone, "",
+			fmt.Errorf("config: golem.warn_cost_usd must be a finite number >= 0"))
+	}
 	return nil
 }
 

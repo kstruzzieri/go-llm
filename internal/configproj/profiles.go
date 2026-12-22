@@ -57,6 +57,13 @@ func buildProfileCatalog(
 			infos = curatedInfos
 			store = curatedStore
 		}
+	} else if catalog.StoreDiagnostic == nil {
+		activeID, activeErr := store.Active(ctx)
+		if activeErr != nil {
+			catalog.ActiveProfileDiagnostic = boundedProfileError(activeErr)
+		} else if activeID != "" {
+			catalog.ActiveProfileID = string(activeID)
+		}
 	}
 
 	userCount := 0
