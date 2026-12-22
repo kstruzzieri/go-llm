@@ -118,9 +118,10 @@ const (
 
 // confirmHostAutoStartup enforces the explicit [y/N] confirmation before
 // activating -mode auto on an unsandboxed host at CLI startup (ADR 0003).
-// Non-TTY invocations fail closed unless a native sandbox is selected.
-func confirmHostAutoStartup(ctx context.Context, stdin io.Reader, stderr io.Writer, stdinTerm bool, promptYN func(context.Context, string) (bool, error)) error {
-	if !stdinTerm {
+// Non-TTY invocations (including redirected stderr) fail closed unless a
+// native sandbox is selected.
+func confirmHostAutoStartup(ctx context.Context, stdin io.Reader, stderr io.Writer, stdinTerm, stderrTerm bool, promptYN func(context.Context, string) (bool, error)) error {
+	if !stdinTerm || !stderrTerm {
 		return golemText("golem: -mode auto on an unsandboxed host requires an interactive terminal for confirmation (or pass -sandbox seatbelt|bwrap)")
 	}
 	if _, err := fmt.Fprintln(stderr, "warning: "+hostAutoWarning); err != nil {
@@ -170,6 +171,14 @@ func modeDescription(m permissionMode) string {
 	default:
 		return ""
 	}
+}
+
+func modeStatusSummary(sess *replSession) string {
+	m := sess.effectiveMode()
+	if sess.profile == golemruntime.ProfileInspect && m != modePlan {
+		return string(m) + " (read-only under inspect)"
+	}
+	return string(m)
 }
 
 func formatModeLine(ctx context.Context, sess *replSession, m permissionMode) string {
@@ -251,7 +260,20 @@ func handleMode(ctx context.Context, out io.Writer, sess *replSession, fields []
 		}
 	}
 
-	// Eager checkpoint lease acquisition for live transitions into edit/auto.
+	// Eager checkpoint lease acquisition and capability mounting for live
+	// transitions into edit/auto. When auto needs both writes and exec, mount
+	// them atomically so an exec failure never leaves a partial write mount or
+	// leaked checkpoint lease.
+	if target == modeAuto && !sess.allowWrite && !sess.allowExec {
+		if !mountWriteAndExecTools(ctx, out, sess) {
+			_, _ = fmt.Fprintln(out, "mode not changed")
+			return
+		}
+		sess.mode = target
+		_, _ = fmt.Fprintln(out, formatModeLine(ctx, sess, target))
+		return
+	}
+
 	if sess.allowWrite {
 		if sess.journal != nil {
 			if ferr := sess.journal.fatalErr(); ferr != nil {

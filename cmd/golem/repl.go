@@ -1884,7 +1884,7 @@ func disabledHint(sess *replSession, what, command, flag string) string {
 	if sess.profile == golemruntime.ProfileTrusted {
 		return fmt.Sprintf("%s disabled; run %s or start with %s", what, command, flag)
 	}
-	return fmt.Sprintf("%s disabled in profile %s: restart with -profile trusted %s", what, sess.profile, flag)
+	return fmt.Sprintf("%s disabled in profile %s: restart with -runtime-profile trusted %s", what, sess.profile, flag)
 }
 
 // autoEditState reports the write-class grant as a toggle state. The "a"

@@ -435,7 +435,7 @@ func renderPermissions(ep golemruntime.EffectivePermissions) string {
 		line += " strict-approval=on (exposed by MCP results, accepted /consult advice, command output when Seatbelt or bwrap allows network, unrecorded history, or strong workspace hits with -interceptors)"
 	}
 	if ep.Profile == golemruntime.ProfileInspect {
-		line += "; restart with -profile trusted to enable retrieval, memory tools, writes or commands"
+		line += "; restart with -runtime-profile trusted to enable retrieval, memory tools, writes or commands"
 	}
 	return line
 }

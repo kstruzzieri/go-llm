@@ -62,7 +62,7 @@ func statusDetails(sess *replSession, v *startupView) []string {
 		d = append(d, "model profile: "+string(sess.activeProfileID))
 	}
 	if sess.mode != "" {
-		d = append(d, "permission mode: "+string(sess.mode))
+		d = append(d, "permission mode: "+modeStatusSummary(sess))
 	}
 	if sess.session != nil {
 		d = append(d, "session: "+displayField(sess.session.id))

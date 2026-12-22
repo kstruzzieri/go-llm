@@ -489,7 +489,7 @@ func golemRows(sess *replSession, v *startupView, replTerminal bool) []golemRow 
 			golemRow{label: "commands", value: []textPart{plain(text)}, emphasize: emph},
 			golemRow{label: "profile", value: []textPart{plain(sess.profile.String() + " " + v.profileReason)}})
 		if sess.mode != "" {
-			rows = append(rows, golemRow{label: "mode", value: []textPart{plain(string(sess.mode))}})
+			rows = append(rows, golemRow{label: "mode", value: []textPart{plain(modeStatusSummary(sess))}})
 		}
 	}
 	for _, n := range noteParts(sess, v, false) {

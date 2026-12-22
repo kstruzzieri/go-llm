@@ -1934,11 +1934,11 @@ func TestCapabilityHintsFollowProfile(t *testing.T) {
 	}{
 		{"trusted", golemruntime.ProfileTrusted, trustedWrite, trustedExec},
 		{"inspect", golemruntime.ProfileInspect,
-			"writes disabled in profile inspect: restart with -profile trusted -allow-write",
-			"exec disabled in profile inspect: restart with -profile trusted -allow-exec"},
+			"writes disabled in profile inspect: restart with -runtime-profile trusted -allow-write",
+			"exec disabled in profile inspect: restart with -runtime-profile trusted -allow-exec"},
 		{"preview", golemruntime.ProfilePreview,
-			"writes disabled in profile preview: restart with -profile trusted -allow-write",
-			"exec disabled in profile preview: restart with -profile trusted -allow-exec"},
+			"writes disabled in profile preview: restart with -runtime-profile trusted -allow-write",
+			"exec disabled in profile preview: restart with -runtime-profile trusted -allow-exec"},
 	}
 	for _, p := range profiles {
 		for _, c := range commands {
@@ -1959,7 +1959,7 @@ func TestCapabilityHintsFollowProfile(t *testing.T) {
 	t.Run("zero-value session is Inspect", func(t *testing.T) {
 		var out strings.Builder
 		_, _ = dispatchSlash(context.Background(), &out, &replSession{}, "/undo")
-		want := "writes disabled in profile inspect: restart with -profile trusted -allow-write"
+		want := "writes disabled in profile inspect: restart with -runtime-profile trusted -allow-write"
 		if got := strings.TrimSpace(out.String()); got != want {
 			t.Fatalf("/undo on a zero-value session printed %q, want %q", got, want)
 		}

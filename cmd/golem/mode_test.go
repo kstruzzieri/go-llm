@@ -257,6 +257,28 @@ func TestHostAutoStartupConfirmation(t *testing.T) {
 		}
 	})
 
+	t.Run("redirected stderr fails closed even when stdin is a terminal", func(t *testing.T) {
+		isolateRunEnv(t)
+		configPath, root := writeRunLifecycleConfig(t)
+		stdin, stdout, stderr := runTestFiles(t)
+		prompted := false
+		err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-rag", "-no-project-context", "-mode", "auto"}, stdin, stdout, stderr,
+			runHooks{
+				stdinTerminal:  boolPtr(true),
+				stderrTerminal: boolPtr(false),
+				confirmHostAuto: func(context.Context, string) (bool, error) {
+					prompted = true
+					return true, nil
+				},
+			})
+		if prompted {
+			t.Fatal("confirmHostAuto prompted when stderr was not a terminal")
+		}
+		if err == nil || !strings.Contains(err.Error(), "requires an interactive terminal") {
+			t.Fatalf("redirected stderr -mode auto err = %v, want interactive terminal refusal", err)
+		}
+	})
+
 	t.Run("interactive TTY decline refuses startup without acquiring checkpoint lease", func(t *testing.T) {
 		isolateRunEnv(t)
 		configPath, root := writeRunLifecycleConfig(t)
@@ -264,7 +286,8 @@ func TestHostAutoStartupConfirmation(t *testing.T) {
 		prompted := false
 		err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-rag", "-no-project-context", "-mode", "auto"}, stdin, stdout, stderr,
 			runHooks{
-				stdinTerminal: boolPtr(true),
+				stdinTerminal:  boolPtr(true),
+				stderrTerminal: boolPtr(true),
 				confirmHostAuto: func(context.Context, string) (bool, error) {
 					prompted = true
 					return false, nil
@@ -293,7 +316,8 @@ func TestHostAutoStartupConfirmation(t *testing.T) {
 		var acquiredAtStartup bool
 		err := run([]string{"-config", configPath, "-root", root, "-no-probe", "-no-cap-probe", "-no-session", "-no-memory", "-no-rag", "-no-project-context", "-mode", "auto"}, stdin, stdout, stderr,
 			runHooks{
-				stdinTerminal: boolPtr(true),
+				stdinTerminal:  boolPtr(true),
+				stderrTerminal: boolPtr(true),
 				confirmHostAuto: func(context.Context, string) (bool, error) {
 					return true, nil
 				},
@@ -905,6 +929,7 @@ func TestHostAutoConsentNotShown(t *testing.T) {
 			strings.NewReader("y\n"),
 			modeFailWriter{err: errors.New("broken pipe")},
 			true,
+			true,
 			func(context.Context, string) (bool, error) {
 				promptCalled = true
 				return true, nil
@@ -1104,4 +1129,62 @@ func TestLazyCheckpointJournalPrepareRechecksInterruptedUndo(t *testing.T) {
 	if _, sealErr := j.sealTurn(context.Background()); !errors.Is(sealErr, errInterruptedUndoPending) {
 		t.Fatalf("sealTurn err = %v, want errInterruptedUndoPending", sealErr)
 	}
+}
+
+func TestHandleModeAutoAtomicDualMountFailureAndInspectModeDisplay(t *testing.T) {
+	t.Run("/mode auto failing exec build does not leave partial write mount or checkpoint lock", func(t *testing.T) {
+		root := t.TempDir()
+		data := t.TempDir()
+		t.Setenv("XDG_DATA_HOME", data)
+
+		origExec := buildExecMountFn
+		buildExecMountFn = func(string, agenttools.SandboxConfig, agenttools.ExecToolsOptions) (*agenttools.BackgroundManager, []agent.Tool, error) {
+			return nil, nil, errors.New("injected exec build failure")
+		}
+		t.Cleanup(func() { buildExecMountFn = origExec })
+
+		sess := newMountSession(t, &captureCaller{answer: "ok"}, root)
+		sess.profile = golemruntime.ProfileTrusted
+		sess.stdinTerminal = true
+		sess.mode = modeAsk
+		sess.input = newScannerSource(strings.NewReader("y\n"), &bytes.Buffer{})
+
+		var out bytes.Buffer
+		dispatchSlash(context.Background(), &out, sess, "/mode auto")
+		if sess.mode != modeAsk || sess.allowWrite || sess.allowExec || sess.journal != nil {
+			t.Fatalf("failed atomic /mode auto mutated session: mode=%s allowWrite=%v allowExec=%v journal=%v out=%q",
+				sess.mode, sess.allowWrite, sess.allowExec, sess.journal != nil, out.String())
+		}
+		if !strings.Contains(out.String(), "mode not changed") {
+			t.Fatalf("expected 'mode not changed' line, got %q", out.String())
+		}
+		cpPath, err := checkpointDBPath(os.Getenv, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(cpPath + ".lock"); !os.IsNotExist(err) {
+			t.Fatalf("failed atomic /mode auto created checkpoint lock: %v", err)
+		}
+	})
+
+	t.Run("modeStatusSummary clarifies ask under inspect", func(t *testing.T) {
+		cases := []struct {
+			profile golemruntime.Profile
+			mode    permissionMode
+			want    string
+		}{
+			{golemruntime.ProfileInspect, modePlan, "plan"},
+			{golemruntime.ProfileInspect, modeAsk, "ask (read-only under inspect)"},
+			{golemruntime.ProfileTrusted, modeAsk, "ask"},
+			{golemruntime.ProfileTrusted, modePlan, "plan"},
+			{golemruntime.ProfileTrusted, modeEdit, "edit"},
+			{golemruntime.ProfileTrusted, modeAuto, "auto"},
+		}
+		for _, tc := range cases {
+			got := modeStatusSummary(&replSession{profile: tc.profile, mode: tc.mode})
+			if got != tc.want {
+				t.Errorf("modeStatusSummary(%s, %s) = %q, want %q", tc.profile, tc.mode, got, tc.want)
+			}
+		}
+	})
 }

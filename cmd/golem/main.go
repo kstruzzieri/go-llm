@@ -1149,6 +1149,9 @@ type runHooks struct {
 	// stdinTerminal overrides realTermOps{}.IsTerminal(stdin) for deterministic
 	// interactive TTY posture tests without requiring a PTY.
 	stdinTerminal *bool
+	// stderrTerminal overrides realTermOps{}.IsTerminal(stderr) for
+	// deterministic startup confirmation tests when stderr is redirected.
+	stderrTerminal *bool
 	// confirmHostAuto overrides the startup [y/N] confirmation reader for
 	// -mode auto on an unsandboxed host.
 	confirmHostAuto func(context.Context, string) (bool, error)
@@ -1377,7 +1380,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		return runAgentflowStatus(ctx, stdout, root, f.agentflowSrc, f.agentflowEnv, f.jsonOutput)
 	}
 
-	if bannerEligible(f, stdinTerm, realTermOps{}.IsTerminal(int(stderr.Fd()))) {
+	stderrTerm := stderr != nil && realTermOps{}.IsTerminal(int(stderr.Fd()))
+	if hooks.stderrTerminal != nil {
+		stderrTerm = *hooks.stderrTerminal
+	}
+	if bannerEligible(f, stdinTerm, stderrTerm) {
 		// Not a consent surface: a failed write is ignored.
 		_ = spacer.writeBlock(stderr, renderBanner(styleFor(stderr, f.noColor), baseVersion()))
 	}
@@ -1386,7 +1393,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// explicit [y/N] confirmation BEFORE contacting providers or acquiring
 	// the exclusive checkpoint lease.
 	if isREPLMode(f) && resolvedMode == modeAuto && !nativeSandbox(sandbox) {
-		if err := confirmHostAutoStartup(ctx, stdin, stderr, stdinTerm, hooks.confirmHostAuto); err != nil {
+		if err := confirmHostAutoStartup(ctx, stdin, stderr, stdinTerm, stderrTerm, hooks.confirmHostAuto); err != nil {
 			return err
 		}
 	}

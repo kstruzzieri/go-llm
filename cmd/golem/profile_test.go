@@ -408,7 +408,7 @@ func TestRenderPermissionsFormat(t *testing.T) {
 	}{
 		{"inspect", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileInspect, Tools: read,
 			Command: golemruntime.CommandPermissions{Runtime: "n/a", Network: "n/a"}, Verification: golemruntime.Verification{State: "none"}},
-			"permissions: profile=inspect tools=read_file,list commands=n/a scratch=off verification=none; restart with -profile trusted to enable retrieval, memory tools, writes or commands"},
+			"permissions: profile=inspect tools=read_file,list commands=n/a scratch=off verification=none; restart with -runtime-profile trusted to enable retrieval, memory tools, writes or commands"},
 		{"host", golemruntime.EffectivePermissions{Profile: golemruntime.ProfileTrusted, Tools: read,
 			Command: golemruntime.CommandPermissions{Runtime: "host", Network: "unrestricted", Warning: "W"}, Verification: golemruntime.Verification{State: "armed", Target: "/r"}},
 			"permissions: profile=trusted tools=read_file,list commands=host (W) scratch=off verification=armed"},
@@ -799,7 +799,7 @@ func TestStartupNoticeInspectNamesTrustedRestore(t *testing.T) {
 		t.Fatalf("run = %v\nstderr:\n%s", err, readRunTestFile(t, stderr))
 	}
 	lines := stderrLines(t, stderr)
-	want := "permissions: profile=inspect tools=read_file,search,glob,list commands=n/a scratch=off verification=none; restart with -profile trusted to enable retrieval, memory tools, writes or commands"
+	want := "permissions: profile=inspect tools=read_file,search,glob,list commands=n/a scratch=off verification=none; restart with -runtime-profile trusted to enable retrieval, memory tools, writes or commands"
 	if !slices.Contains(lines, want) {
 		t.Fatalf("stderr lines = %q, want %q", lines, want)
 	}

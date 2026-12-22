@@ -219,7 +219,7 @@ func applyGolemDefaults(f flags, cfg *config.Config, profile golemruntime.Profil
 		case agentflowMode(f):
 			return "AgentFlow mode does not attach " + feature, "", true
 		case profile == golemruntime.ProfileInspect:
-			return "inspect runtime profile excludes " + feature, "restart with -profile trusted to enable profile routing defaults", true
+			return "inspect runtime profile excludes " + feature, "restart with -runtime-profile trusted to enable profile routing defaults", true
 		case nativeSandbox(sandbox):
 			return "-sandbox " + string(sandbox.Runtime) + " does not admit " + feature, "", true
 		default:

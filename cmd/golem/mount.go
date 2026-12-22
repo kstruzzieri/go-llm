@@ -129,7 +129,7 @@ func refuseLateMountOutsideTrusted(out io.Writer, sess *replSession, command, fl
 	if sess.profile == golemruntime.ProfileTrusted {
 		return false
 	}
-	_, _ = fmt.Fprintf(out, "%s is unavailable in profile %s: restart with -profile trusted %s\n", command, sess.profile, flag)
+	_, _ = fmt.Fprintf(out, "%s is unavailable in profile %s: restart with -runtime-profile trusted %s\n", command, sess.profile, flag)
 	return true
 }
 
@@ -424,6 +424,137 @@ func mountExecTools(ctx context.Context, out io.Writer, sess *replSession) bool 
 		ep := sess.runtime.EffectivePermissions()
 		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
 		sess.notice(renderPermissions(ep))
+	}
+	return true
+}
+
+// mountWriteAndExecTools atomically mounts both write and command tools in one
+// runtime replacement for /mode auto transitions when neither capability is
+// mounted yet. Exec tools are built before acquiring the checkpoint lease so
+// any construction or replacement failure leaves the session and lease
+// untouched.
+func mountWriteAndExecTools(ctx context.Context, out io.Writer, sess *replSession) bool {
+	if !sess.stdinTerminal {
+		_, _ = fmt.Fprintln(out, "/mode auto requires an interactive terminal to mount writes and commands; for scripted input, start with -allow-write -allow-exec")
+		return false
+	}
+	manager, execTools, err := buildExecMountFn(sess.root, sess.sandbox, agenttools.ExecToolsOptions{CredentialScreenBudget: sess.screenBudget})
+	if err != nil {
+		_, _ = fmt.Fprintln(out, "exec not enabled: "+describeFailure(err).line("the command tools could not be built"))
+		return false
+	}
+	fail := func(step turnLine, err error, store *checkpointStore) {
+		manager.Shutdown()
+		_, _ = fmt.Fprintln(out, "writes not enabled: "+step.failureText(err))
+		if store != nil {
+			if cerr := store.Close(); cerr != nil {
+				_, _ = fmt.Fprintln(out, "close checkpoint store: "+describeFailure(cerr).line("the store did not close cleanly"))
+			}
+		}
+	}
+	receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+	var (
+		store      *checkpointStore
+		ownedStore *checkpointStore
+		journal    *checkpointJournal
+		writeTools []agent.Tool
+		recovered  bool
+	)
+	if sess.journal != nil {
+		if ferr := sess.journal.fatalErr(); ferr != nil {
+			manager.Shutdown()
+			_, _ = fmt.Fprintln(out, "writes not enabled: "+phaseFailureText(ferr, "the checkpoint journal stopped after an earlier failure")+
+				"; fix the cause, then restart golem to enable writes")
+			return false
+		}
+		if !sess.journal.acquired() {
+			if err := sess.journal.ensureAcquired(ctx, receipt); err != nil {
+				fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
+				return false
+			}
+			recovered = true
+		}
+		journal = sess.journal
+		store = journal.currentStore()
+		if store == nil {
+			fail(turnLine{"checkpoint store: ", "it could not be opened"}, errors.New("golem: checkpoint store closed"), nil)
+			return false
+		}
+		writeTools = agenttools.NewMutatingTools(journal.ws, journal)
+	} else {
+		store, err = openCheckpointStoreFn(ctx, sess.env(), sess.root)
+		if err != nil {
+			fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
+			return false
+		}
+		ownedStore = store
+		writeTools, journal, err = buildWriteTools(sess.root, store, sess.env(), receipt)
+		if err != nil {
+			fail(turnLine{"", "the write tools could not be built"}, err, ownedStore)
+			return false
+		}
+	}
+	if !recovered {
+		if err := journal.recoverStartup(ctx, receipt); err != nil {
+			fail(turnLine{"checkpoint recovery: ", "it did not finish"}, err, ownedStore)
+			return false
+		}
+	}
+	sum, err := store.countSummary(ctx)
+	if err != nil {
+		fail(turnLine{"checkpoint state: ", "it could not be read"}, err, ownedStore)
+		return false
+	}
+	verifier, notice, err := buildVerifierFn(sess.root, sess.sandbox, sess.screenBudget)
+	reason, vline := notice.text, partsText(notice.problem.headline)
+	if err != nil {
+		fail(turnLine{"verifier: ", "the post-write verifier could not be set up"}, err, ownedStore)
+		return false
+	}
+	if err := sess.verifier.Accepts(verifier); err != nil {
+		fail(turnLine{"verifier: ", "the verify command does not match the session root or sandbox policy"}, err, ownedStore)
+		return false
+	}
+	combined := make([]agent.Tool, 0, len(writeTools)+len(execTools))
+	combined = append(combined, writeTools...)
+	combined = append(combined, execTools...)
+	next := sess.sysInputs
+	next.allowWrite = true
+	next.allowExec = true
+	if err := sess.mount(sess.mountAt, combined, next); err != nil {
+		fail(turnLine{"runtime: ", "the write and command tools could not be installed"}, err, ownedStore)
+		return false
+	}
+	sess.writeToolCount = len(writeTools)
+	if ownedStore != nil {
+		sess.journal, sess.lateStore = journal, ownedStore
+	}
+	sess.rewindOnlyJournal = false
+	sess.allowWrite = true
+	sess.bgManager, sess.lateManager, sess.allowExec = manager, manager, true
+	sess.lateStop = context.AfterFunc(ctx, manager.Shutdown)
+	if reason == "" {
+		if err := setVerifierFn(sess.verifier, verifier); err != nil {
+			reason, vline = "verification disabled: "+err.Error(), "write access is on; post-write verification is off for this session"
+		}
+	}
+	if reason != "" {
+		disableVerifierFn(sess.verifier, reason)
+	}
+	_, _ = fmt.Fprintln(out, "writes enabled (approval per change; /auto-edits, /undo, /checkpoints available)")
+	_, _ = fmt.Fprintln(out, "exec enabled (approval per command; /jobs available)")
+	if sess.notice != nil {
+		ep := sess.runtime.EffectivePermissions()
+		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
+		sess.notice(renderPermissions(ep))
+	}
+	sess.undoPending = sum.undoing
+	sess.checkpoints = sum
+	if sum.undoing > 0 {
+		_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /undo resumes it\n", sum.undoing)
+	}
+	if reason != "" {
+		_, _ = fmt.Fprintln(out, vline)
 	}
 	return true
 }
