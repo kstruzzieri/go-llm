@@ -118,6 +118,13 @@ func (j *checkpointJournal) latch(err error) {
 	}
 }
 
+// fatalErr reports the latched failure, or nil while the journal is healthy.
+func (j *checkpointJournal) fatalErr() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.fatal
+}
+
 // beginTurn arms the journal for one runOnce turn, capturing that run's
 // cancel function. It refuses the turn while the journal is latched or an
 // interrupted undo exists; slash commands remain usable either way.

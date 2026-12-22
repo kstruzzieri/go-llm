@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -693,6 +695,9 @@ func TestRewindInteractiveFlow(t *testing.T) {
 		if !strings.Contains(got, "rewind failed:") || strings.Contains(got, "recovery finished") {
 			t.Fatalf("expected recovery failure without false success, got:\n%s", got)
 		}
+		if sess.checkpoints.state != checkpointSummaryAvailable || sess.checkpoints.open != 1 {
+			t.Fatalf("counts after failed recovery = %+v, want the store's open=1", sess.checkpoints)
+		}
 	})
 
 	t.Run("rewind-only journal does not block subsequent read-only turns", func(t *testing.T) {
@@ -732,22 +737,41 @@ func TestRewindInteractiveFlow(t *testing.T) {
 		}
 
 		// Even with an interrupted undo and a latched journal error, read-only turns must still run while write tools are unmounted.
-		sess.journal.latch(errors.New("latched failure"))
+		sess.journal.latch(fmt.Errorf("latched failure: %w", syscall.EACCES))
 		out.Reset()
 		res, err := runOnce(ctx, &out, nil, sess, "just inspect", nil)
 		if err != nil || res.Answer != "read-only ok" {
 			t.Fatalf("read-only turn after /rewind failed: res=%+v err=%v out=%q", res, err, out.String())
 		}
 
-		// Once /allow-write mounts write tools, the session arms the journal for turns again.
+		// A latched journal would block every turn once writes mount, so
+		// /allow-write refuses it and read-only chat keeps working. The refusal
+		// names the cause: restarting without fixing it only fails again.
+		out.Reset()
+		_, _ = dispatchSlash(ctx, &out, sess, "/allow-write")
+		wantRefusal := "writes not enabled: the checkpoint journal stopped after an earlier failure: " + syscall.EACCES.Error() +
+			"; fix the cause, then restart golem to enable writes\n"
+		if sess.allowWrite || !sess.rewindOnlyJournal || out.String() != wantRefusal {
+			t.Fatalf("/allow-write on a latched journal: allowWrite=%v rewindOnly=%v out=%q", sess.allowWrite, sess.rewindOnlyJournal, out.String())
+		}
+		out.Reset()
+		if res, err := runOnce(ctx, &out, nil, sess, "still inspect", nil); err != nil || res.Answer != "read-only ok" {
+			t.Fatalf("read-only turn after refused /allow-write: res=%+v err=%v out=%q", res, err, out.String())
+		}
+
+		// On a healthy journal /allow-write mounts write tools and arms it for
+		// turns again, so the interrupted undo blocks the next one.
+		sess.journal.mu.Lock()
+		sess.journal.fatal = nil
+		sess.journal.mu.Unlock()
 		out.Reset()
 		_, _ = dispatchSlash(ctx, &out, sess, "/allow-write")
 		if !sess.allowWrite || sess.rewindOnlyJournal {
 			t.Fatalf("after /allow-write: allowWrite=%v rewindOnly=%v out=%q", sess.allowWrite, sess.rewindOnlyJournal, out.String())
 		}
 		out.Reset()
-		if _, err := runOnce(ctx, &out, nil, sess, "write turn", nil); err == nil {
-			t.Fatal("expected latched write journal to block turn once /allow-write mounted write tools")
+		if _, err := runOnce(ctx, &out, nil, sess, "write turn", nil); !errors.Is(err, errInterruptedUndoPending) {
+			t.Fatalf("write turn with an interrupted undo: err=%v, want errInterruptedUndoPending", err)
 		}
 	})
 
