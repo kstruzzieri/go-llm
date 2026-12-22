@@ -162,6 +162,11 @@ type useStep struct {
 // the session.
 func runUseSession(t *testing.T, root string, args []string, steps ...useStep) (stdout, stderr string, sess *replSession) {
 	t.Helper()
+	return runUseSessionHooked(t, root, args, runHooks{}, steps...)
+}
+
+func runUseSessionHooked(t *testing.T, root string, args []string, hooks runHooks, steps ...useStep) (stdout, stderr string, sess *replSession) {
+	t.Helper()
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -191,8 +196,9 @@ func runUseSession(t *testing.T, root string, args []string, steps ...useStep) (
 			_, _ = stdinW.WriteString(s.line + "\n")
 		}
 	}()
+	hooks.afterSessionReady = func(s *replSession) error { sess = s; return nil }
 	base := []string{"-root", root, "-no-memory", "-no-git-context", "-no-project-context", "-no-editor", "-no-color", "-no-probe", "-no-cap-probe"}
-	err = run(append(base, args...), stdinR, files[0], files[1], runHooks{afterSessionReady: func(s *replSession) error { sess = s; return nil }})
+	err = run(append(base, args...), stdinR, files[0], files[1], hooks)
 	_ = stdinR.Close()
 	for _, f := range files {
 		_ = f.Close()
@@ -275,6 +281,76 @@ func TestUseMovesRetrievalToTheNewProfile(t *testing.T) {
 				t.Fatal("the retrieve tool was not mounted")
 			}
 		})
+	}
+}
+
+// A switch joins the old profile's index job before it returns, so the job
+// cannot outlive the profile or blame its closed gate on the index, and starts
+// the next one only for a profile with an embedding model.
+func TestUseReplacesTheIndexJob(t *testing.T) {
+	store, root := newUseWorkspace(t)
+	a, b := newUseServer(t, "chat-a", "emb"), newUseServer(t, "chat-b", "emb")
+	writeUserProfileFile(t, store, "alpha", useProfileJSON(t, a.URL, "chat-a", withEmbedding("emb")))
+	writeUserProfileFile(t, store, "beta", useProfileJSON(t, b.URL, "chat-b", withEmbedding("emb")))
+	writeUserProfileFile(t, store, "plain", useProfileJSON(t, b.URL, "chat-b", nil))
+	var events []string // written from the session goroutine only
+	jobs := 0
+	runner := func() func() {
+		jobs++
+		job := jobs
+		events = append(events, fmt.Sprintf("start %d", job))
+		return func() { events = append(events, fmt.Sprintf("stop %d", job)) }
+	}
+	out, _, _ := runUseSessionHooked(t, root, []string{"-profile", "trusted", "-use", "user/alpha"}, runHooks{startAutoIndex: runner},
+		useStep{line: "/use user/beta"},
+		useStep{line: "/use user/missing"}, // a refused switch leaves the job alone
+		useStep{line: "/use user/plain"},
+		useStep{line: "/use user/alpha"},
+		useStep{line: "/exit"},
+	)
+	if got, want := strings.Join(events, ", "), "start 1, stop 1, start 2, stop 2, start 3, stop 3"; got != want {
+		t.Fatalf("index jobs: %s\nwant: %s\n%s", got, want, out)
+	}
+}
+
+// With no next job to start, the old one must still be joined before the
+// caller closes its gate.
+func TestRebindRetrievalWithoutEmbeddingsStopsTheJob(t *testing.T) {
+	stopped := false
+	sess := &replSession{retrieval: newReadyRetrieve(), indexer: &autoIndexRunner{halt: func() { stopped = true }}}
+	problems := sess.rebindRetrieval(t.Context(), flags{}, indexTarget{cfg: &config.Config{}}, false, repairFacts{})
+	if !stopped {
+		t.Fatal("the old index job is still running")
+	}
+	if state, has := sess.retrieval.snapshot(); state != retrieveFailed || has {
+		t.Fatalf("retrieval state = %v, reader %v, want unavailable", state, has)
+	}
+	if len(problems) != 1 || !strings.Contains(partsText(problems[0].headline), "no embedding model is configured") {
+		t.Fatalf("problems = %+v", problems)
+	}
+}
+
+// /context totals the whole session, so a switch must not unprice what an
+// earlier profile already spent.
+func TestUseKeepsEarlierModelPrices(t *testing.T) {
+	store, root := newUseWorkspace(t)
+	a, b := newUseServer(t, "chat-a"), newUseServer(t, "chat-b")
+	priced := func(usd float64) func(map[string]any) {
+		return func(doc map[string]any) {
+			doc["models"].(map[string]any)["agent"].(map[string]any)["price"] = map[string]any{"input": usd, "output": usd}
+		}
+	}
+	writeUserProfileFile(t, store, "alpha", useProfileJSON(t, a.URL, "chat-a", priced(100_000)))
+	writeUserProfileFile(t, store, "beta", useProfileJSON(t, b.URL, "chat-b", priced(200_000)))
+	out, _, _ := runUseSession(t, root, []string{"-use", "user/alpha", "-no-session"},
+		useStep{line: "hello"}, useStep{line: "/use user/beta"}, useStep{line: "/context"},
+		useStep{line: "hello"}, useStep{line: "/context"}, useStep{line: "/exit"},
+	)
+	// 7 tokens a run: $0.70 on alpha, then $1.40 on beta.
+	for _, want := range []string{"est. cost: $0.7000\n", "est. cost: $2.1000\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("want %q in\n%s", want, out)
+		}
 	}
 }
 

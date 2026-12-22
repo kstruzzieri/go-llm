@@ -812,7 +812,17 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	sess.orch = nextOrch
 	sess.newOrchestrator = nextFactory
 	sess.secretMatcher = unionMatcher
-	sess.prices = priceLookup(candidateBundle.Prices)
+	// The usage ledger spans the session, so models only an earlier profile
+	// prices keep their price.
+	// ponytail: a model two profiles price differently takes the newest price
+	// for all its usage; price at record time if that ever matters.
+	prices := priceLookup(candidateBundle.Prices)
+	for model, p := range sess.prices {
+		if _, ok := prices[model]; !ok {
+			prices[model] = p
+		}
+	}
+	sess.prices = prices
 	sess.thinkModels = candidateBundle.Models
 	sess.configOrigin = origin
 	sess.configLoaded = true
