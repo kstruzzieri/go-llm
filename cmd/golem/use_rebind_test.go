@@ -406,17 +406,19 @@ func TestUseAppliesTheNewStepLimit(t *testing.T) {
 			a, b := newUseServer(t, "chat-a"), newUseServer(t, "chat-b")
 			writeUserProfileFile(t, store, "alpha", useProfileJSON(t, a.URL, "chat-a", tc.alpha))
 			writeUserProfileFile(t, store, "beta", useProfileJSON(t, b.URL, "chat-b", tc.beta))
+			// Piped REPL (!stdinTerminal) soft-lands at the step limit without
+			// prompting (#946/#947), adding one tool-free wrap-up call.
 			out, _, _ := runUseSession(t, root, append([]string{"-use", "user/alpha", "-no-session"}, tc.args...),
-				useStep{line: "loop"}, useStep{line: "q"},
+				useStep{line: "loop"},
 				useStep{line: "/use user/beta"},
-				useStep{line: "loop"}, useStep{line: "q"},
+				useStep{line: "loop"},
 				useStep{line: "/exit"},
 			)
-			if got, _ := a.counts(); got != tc.wantA {
-				t.Errorf("alpha ran %d steps, want %d\n%s", got, tc.wantA, out)
+			if got, _ := a.counts(); got != tc.wantA+1 {
+				t.Errorf("alpha ran %d steps, want %d (including wrap-up)\n%s", got, tc.wantA+1, out)
 			}
-			if got, _ := b.counts(); got != tc.wantB {
-				t.Errorf("beta ran %d steps, want %d\n%s", got, tc.wantB, out)
+			if got, _ := b.counts(); got != tc.wantB+1 {
+				t.Errorf("beta ran %d steps, want %d (including wrap-up)\n%s", got, tc.wantB+1, out)
 			}
 			if last := fmt.Sprintf("step %d/%d", tc.wantB, tc.wantB); !strings.Contains(out, last) {
 				t.Errorf("the footer never reached %q\n%s", last, out)

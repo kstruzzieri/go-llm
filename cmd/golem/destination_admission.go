@@ -1002,6 +1002,35 @@ func (a *destinationAdmission) pinLoopback(providerKey string, d provider.Destin
 	return nil
 }
 
+// restoreLoopback silently reverts a loopback pin when a candidate lazy
+// preflight fails or cancels before committing its rebuilt bundle (#946).
+func (a *destinationAdmission) restoreLoopback(providerKey string, d provider.Destination) {
+	if a == nil || !d.IsLocal() || d.Provider() != providerKey {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.admitted {
+		return
+	}
+	edges := make([]provider.DestinationEdge, len(a.edges))
+	for i, e := range a.edges {
+		if e.Destination.Provider() == providerKey {
+			e.Destination = d
+		}
+		edges[i] = e
+	}
+	m, err := provider.NewDestinationManifest(edges...)
+	if err != nil {
+		return
+	}
+	if err := a.gate.Install(a.granted, m); err != nil {
+		return
+	}
+	a.manifest = m
+	a.edges = edges
+}
+
 // providerLocal reports whether the admitted manifest's destination for the
 // named provider is on this machine; known is false when the manifest has no
 // destination for it, or there is no admission.

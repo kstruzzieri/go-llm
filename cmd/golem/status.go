@@ -114,12 +114,27 @@ func retrieveStatus(sess *replSession) string {
 		return "retrieve: off"
 	}
 	state, hasReader := sess.retrieval.snapshot()
+	phase := sess.turnGate.Phase()
 	text := "unavailable"
 	switch {
 	case state == retrieveWarming:
-		text = "warming"
+		switch phase {
+		case autoIndexPhasePaused:
+			text = "warming (paused during turn)"
+		case autoIndexPhaseDeferred:
+			text = "warming (deferred until idle)"
+		default:
+			text = "warming"
+		}
 	case state == retrieveReady && hasReader:
-		text = "ready"
+		switch phase {
+		case autoIndexPhasePaused, autoIndexPhaseDeferred:
+			text = "ready (refresh deferred)"
+		case autoIndexPhaseActive:
+			text = "ready (refreshing)"
+		default:
+			text = "ready"
+		}
 	}
 	if sess.retrievalExplicit {
 		text += " (explicit -rag-db)"

@@ -144,9 +144,18 @@ type replSession struct {
 	// screenBudget is -credential-screen-budget, frozen at startup: every
 	// workspace that runs commands (the /allow-exec mount, the /allow-write
 	// verifier) is built with it.
-	screenBudget     time.Duration
-	maxSteps         int
-	maxStepsExplicit bool
+	screenBudget            time.Duration
+	maxSteps                int
+	maxStepsExplicit        bool
+	stderr                  io.Writer
+	warnTokens              int
+	warnCostUSD             float64
+	turnGate                *turnGate
+	lazyPreflight           *lazyStartupPreflight
+	dispatchChain           []string
+	delegateChain           []string
+	autoIndexEmbChain       []string
+	autoIndexSummarizeChain []string
 	// startupBudget is the budget resolved at startup. It is IMMUTABLE and
 	// exists only for the AgentFlow planner/driver, which freeze their own
 	// request metadata; every REPL reader (status, /context, trace metadata)
@@ -773,6 +782,24 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		}
 	}
 
+	// #946: pause contended background auto-index work and drain any single
+	// admitted background request before preflight or foreground inference.
+	endTurn, gateErr := sess.turnGate.BeginTurn(runCtx)
+	if gateErr != nil {
+		if runCtx.Err() != nil {
+			writeRunLine("canceled")
+		} else {
+			writeRunLine("%s", turnErrorLine.failureText(gateErr))
+		}
+		return agent.Result{}, gateErr
+	}
+	defer endTurn()
+
+	if err := sess.ensurePreflight(runCtx, renderOut); err != nil {
+		reportLazyPreflightError(runCtx, renderOut, sess, err)
+		return agent.Result{}, err
+	}
+
 	if hint != nil {
 		restore, err := applyRecipeModelHint(runCtx, renderOut, sess, *hint)
 		if err != nil {
@@ -873,11 +900,13 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	} else {
 		sessionID = rand.Text()
 	}
-	// #947: interactive REPL turns prompt before summarizing so the user can
-	// continue seamlessly (+10 steps) without paying for an unnecessary wrap-up
-	// call. One-shot (-p) passes a nil lineSource and soft-lands automatically.
+	// #947 / #946: interactive TTY REPL turns prompt before summarizing so the
+	// user can continue seamlessly (+10 steps). Piped REPLs (!stdinTerminal)
+	// and one-shot (-p, src == nil) never prompt interactively and soft-land
+	// automatically.
+	interactiveTTY := src != nil && sess.stdinTerminal
 	var onStepCap func(context.Context, agent.StepCapEvent) (agent.StepCapDecision, error)
-	if src != nil {
+	if interactiveTTY {
 		onStepCap = func(pctx context.Context, ev agent.StepCapEvent) (agent.StepCapDecision, error) {
 			return promptStepCap(pctx, src, renderOut, rend.breakLine, ev, func(extra int) {
 				rend.maxSteps = ev.MaxSteps + extra
@@ -887,6 +916,18 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 				}
 			})
 		}
+	}
+	warnOut := sess.stderr
+	if warnOut == nil {
+		warnOut = renderOut
+	}
+	guardrail := newTurnUsageGuardrail(
+		sess.warnTokens, sess.warnCostUSD, sess.prices,
+		interactiveTTY, src, renderOut, warnOut, rend.breakLine,
+	)
+	var onBeforeNextCall func(context.Context, agent.BeforeNextCallEvent) (agent.BeforeNextCallDecision, error)
+	if guardrail != nil {
+		onBeforeNextCall = guardrail.Check
 	}
 	// The capture is composed FIRST, ahead of the renderer/sink/feedback/
 	// grounding fanout above: that fanout stops at the first observer error,
@@ -912,6 +953,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		SystemKeys:        sess.sysInputs.systemKeys(),
 		SoftLandOnStepCap: true,
 		OnStepCap:         onStepCap,
+		OnBeforeNextCall:  onBeforeNextCall,
 		ReadOnly:          turnReadOnly,
 		MaxSteps:          turnMaxSteps,
 		ForeignExposure:   opts.foreignExposure,
@@ -1117,7 +1159,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
-	rend.finalFooter(res, runDuration, savedCP)
+	rend.finalFooter(res, runDuration, sess.prices, savedCP)
 	return res, nil
 }
 

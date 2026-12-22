@@ -271,6 +271,11 @@ type Turn struct {
 	// without emitting a final answer (#947). It can extend the turn (+N
 	// steps), request a tool-free wrap-up summary, or stop immediately.
 	OnStepCap func(context.Context, agent.StepCapEvent) (agent.StepCapDecision, error)
+	// OnBeforeNextCall, when non-nil, is invoked after tool execution finishes
+	// and before the next model call is issued (#946). Returning
+	// agent.BeforeNextCallStop ends the turn cleanly with StopReason
+	// agent.UsageLimitReached.
+	OnBeforeNextCall func(context.Context, agent.BeforeNextCallEvent) (agent.BeforeNextCallDecision, error)
 	// ReadOnly narrows this turn's toolset to read-only inspection tools
 	// without mutating Runtime state (#945). Approver and post-write verifier
 	// are cleared for this turn only.
@@ -695,6 +700,8 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 		// while the CLI enables soft landing and interactive continuation.
 		SoftLandOnStepCap: turn.SoftLandOnStepCap,
 		OnStepCap:         turn.OnStepCap,
+		// #946: soft usage/cost guardrail hook after tools, before next model call.
+		OnBeforeNextCall: turn.OnBeforeNextCall,
 	}
 	if thread != nil {
 		request.History = thread.history()

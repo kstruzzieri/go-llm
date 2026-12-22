@@ -36,6 +36,20 @@ func handleCompact(ctx context.Context, out io.Writer, sess *replSession, fields
 	if sess.destAdmission != nil {
 		err = sess.destAdmission.ensure(opCtx)
 	}
+	var endTurn func()
+	if err == nil {
+		fallback = "the background index could not yield"
+		endTurn, err = sess.turnGate.BeginTurn(opCtx)
+		if endTurn != nil {
+			defer endTurn()
+		}
+	}
+	preflightErr := false
+	if err == nil {
+		fallback = "provider preflight failed"
+		err = sess.ensurePreflight(opCtx, out)
+		preflightErr = err != nil
+	}
 	if err == nil {
 		fallback = "the summary could not be written"
 		report, err = sess.runtime.CompactThread(opCtx, sess.session.id)
@@ -49,6 +63,8 @@ func handleCompact(ctx context.Context, out io.Writer, sess *replSession, fields
 			_, _ = fmt.Fprintln(out, "compact: compression unavailable")
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 			_, _ = fmt.Fprintln(out, "compact: canceled; session unchanged")
+		case preflightErr:
+			reportLazyPreflightError(opCtx, out, sess, err)
 		default:
 			_, _ = fmt.Fprintln(out, "compact failed: "+describeFailure(err).line(fallback))
 		}

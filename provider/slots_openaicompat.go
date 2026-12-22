@@ -104,10 +104,14 @@ type OpenAICompatSlotSource struct {
 	clientFor func(providerName string) *http.Client
 	// bind attaches the slot-probe destination capability per probe
 	// (#477). nil disables binding (ungated). Read-only after construction.
-	bind   func(ctx context.Context, providerName string) (context.Context, error)
-	nowFn  func() time.Time
-	ctx    context.Context
-	cancel context.CancelFunc
+	bind func(ctx context.Context, providerName string) (context.Context, error)
+	// probeGate coordinates async /props probes against foreground turns (#946).
+	// When admitted is false, the probe is skipped without caching a fail-safe
+	// capacity entry so a later idle request can probe cleanly.
+	probeGate func(ctx context.Context, key ModelKey) (release func(), admitted bool)
+	nowFn     func() time.Time
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	// launch starts a probe goroutine (default: go f()). Test seam: a
 	// capturing launcher makes spawn decisions and probe completion
@@ -185,6 +189,17 @@ func WithSlotClientFor(clientFor func(providerName string) *http.Client) SlotSou
 func WithSlotProbeBinder(bind func(ctx context.Context, providerName string) (context.Context, error)) SlotSourceOption {
 	return func(ss *OpenAICompatSlotSource) {
 		ss.bind = bind
+	}
+}
+
+// WithSlotProbeGate installs a coordinator invoked before each async /props
+// probe sends an HTTP request (#946). When admitted is false, the probe exits
+// without contacting the backend and without recording a fail-safe capacity
+// entry, allowing a later idle RecordUse to retry. When admitted is true,
+// release (if non-nil) is called after the probe completes.
+func WithSlotProbeGate(gate func(ctx context.Context, key ModelKey) (release func(), admitted bool)) SlotSourceOption {
+	return func(ss *OpenAICompatSlotSource) {
+		ss.probeGate = gate
 	}
 }
 
@@ -270,6 +285,19 @@ func (ss *OpenAICompatSlotSource) probe(key ModelKey, be SlotBackend) {
 	defer ss.wg.Done()
 	ctx, cancel := context.WithTimeout(ss.ctx, defaultSlotProbeTimeout)
 	defer cancel()
+
+	if ss.probeGate != nil {
+		release, admitted := ss.probeGate(ctx, key)
+		if !admitted {
+			ss.mu.Lock()
+			delete(ss.inflight, key)
+			ss.mu.Unlock()
+			return
+		}
+		if release != nil {
+			defer release()
+		}
+	}
 
 	hc := ss.client
 	if ss.clientFor != nil {

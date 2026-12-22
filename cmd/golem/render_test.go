@@ -48,11 +48,14 @@ func TestRenderer_FinalFooter_Stopped(t *testing.T) {
 	r := newRenderer(&buf, false, 16, func() time.Time { return clock }, false)
 	clock = clock.Add(3 * time.Second)
 	r.finalFooter(agent.Result{
-		Steps:      make([]agent.StepRecord, 2),
-		Usage:      provider.Usage{TotalTokens: 128},
+		Steps: []agent.StepRecord{
+			{Response: provider.ChatResponse{Usage: provider.Usage{PromptTokens: 60, CompletionTokens: 4}}},
+			{Response: provider.ChatResponse{Usage: provider.Usage{PromptTokens: 60, CompletionTokens: 4}}},
+		},
+		Usage:      provider.Usage{PromptTokens: 120, CompletionTokens: 8, TotalTokens: 128},
 		StopReason: agent.StepCapReached,
-	}, 3*time.Second)
-	want := "no answer · 2 steps · 3.0s · 128 tok  stopped: step_cap_reached\n"
+	}, 3*time.Second, nil)
+	want := "no answer · 2 steps · 3.0s · 128 tok · cache n/a · cost n/a  stopped: step_cap_reached\n"
 	if buf.String() != want {
 		t.Errorf("final footer = %q, want %q", buf.String(), want)
 	}
@@ -82,20 +85,22 @@ func TestRenderer_FinalFooter_Completed_NoStoppedSuffix(t *testing.T) {
 	for _, tc := range []struct {
 		name, answer, want string
 	}{
-		{"empty answer", "", "no answer · 1 step · 2.0s · 42 tok\n"},
-		{"blank answer", " \n", "no answer · 1 step · 2.0s · 42 tok\n"},
-		{"answer", "x", "done · 1 step · 2.0s · 42 tok\n"},
+		{"empty answer", "", "no answer · 1 step · 2.0s · 42 tok · cache n/a · cost n/a\n"},
+		{"blank answer", " \n", "no answer · 1 step · 2.0s · 42 tok · cache n/a · cost n/a\n"},
+		{"answer", "x", "done · 1 step · 2.0s · 42 tok · cache n/a · cost n/a\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			clock := time.Unix(0, 0)
 			r := newRenderer(&buf, false, 16, func() time.Time { return clock }, false)
 			r.finalFooter(agent.Result{
-				Answer:     tc.answer,
-				Steps:      make([]agent.StepRecord, 1),
-				Usage:      provider.Usage{TotalTokens: 42},
+				Answer: tc.answer,
+				Steps: []agent.StepRecord{
+					{Response: provider.ChatResponse{Usage: provider.Usage{PromptTokens: 30, CompletionTokens: 12}}},
+				},
+				Usage:      provider.Usage{PromptTokens: 30, CompletionTokens: 12, TotalTokens: 42},
 				StopReason: agent.Completed,
-			}, 2*time.Second)
+			}, 2*time.Second, nil)
 			if buf.String() != tc.want {
 				t.Errorf("completed footer = %q, want %q (no stopped suffix)", buf.String(), tc.want)
 			}
@@ -384,9 +389,9 @@ func TestRenderer_FinalFooter_Risk(t *testing.T) {
 		risk *agent.RiskReport
 		want string
 	}{
-		{"completed", agent.Completed, &agent.RiskReport{Score: 30}, "done · 2 steps · 3.0s · 128 tok · risk 30\n"},
-		{"non-nil zero score", agent.Completed, &agent.RiskReport{Score: 0}, "done · 2 steps · 3.0s · 128 tok · risk 0\n"},
-		{"stopped", agent.StepCapReached, &agent.RiskReport{Score: 30}, "done · 2 steps · 3.0s · 128 tok · risk 30  stopped: step_cap_reached\n"},
+		{"completed", agent.Completed, &agent.RiskReport{Score: 30}, "done · 2 steps · 3.0s · 128 tok · cache n/a · cost n/a · risk 30\n"},
+		{"non-nil zero score", agent.Completed, &agent.RiskReport{Score: 0}, "done · 2 steps · 3.0s · 128 tok · cache n/a · cost n/a · risk 0\n"},
+		{"stopped", agent.StepCapReached, &agent.RiskReport{Score: 30}, "done · 2 steps · 3.0s · 128 tok · cache n/a · cost n/a · risk 30  stopped: step_cap_reached\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -394,12 +399,15 @@ func TestRenderer_FinalFooter_Risk(t *testing.T) {
 			r := newRenderer(&buf, false, 16, func() time.Time { return clock }, false)
 			clock = clock.Add(3 * time.Second)
 			r.finalFooter(agent.Result{
-				Answer:     "x",
-				Steps:      make([]agent.StepRecord, 2),
-				Usage:      provider.Usage{TotalTokens: 128},
+				Answer: "x",
+				Steps: []agent.StepRecord{
+					{Response: provider.ChatResponse{Usage: provider.Usage{PromptTokens: 60, CompletionTokens: 4}}},
+					{Response: provider.ChatResponse{Usage: provider.Usage{PromptTokens: 60, CompletionTokens: 4}}},
+				},
+				Usage:      provider.Usage{PromptTokens: 120, CompletionTokens: 8, TotalTokens: 128},
 				StopReason: tc.stop,
 				Risk:       tc.risk,
-			}, 3*time.Second)
+			}, 3*time.Second, nil)
 			if buf.String() != tc.want {
 				t.Fatalf("footer = %q, want %q", buf.String(), tc.want)
 			}
@@ -415,7 +423,8 @@ func TestFinalFooterShowsRunEvents(t *testing.T) {
 		}
 		return out
 	}
-	cached := provider.Usage{TotalTokens: 3000, CachedPromptTokens: 1536, CachedPromptTokensReported: true}
+	base := provider.Usage{PromptTokens: 2000, CompletionTokens: 1000, TotalTokens: 3000}
+	cached := provider.Usage{PromptTokens: 2000, CompletionTokens: 1000, TotalTokens: 3000, CachedPromptTokens: 1536, CachedPromptTokensReported: true}
 	tests := []struct {
 		name   string
 		events []agent.EventRecord
@@ -427,20 +436,20 @@ func TestFinalFooterShowsRunEvents(t *testing.T) {
 		{
 			name:   "other events leave the footer unchanged",
 			events: ev("step", "tool_call", "tool_result", "token", "blocked", "stop"),
-			usage:  provider.Usage{TotalTokens: 3000},
-			want:   "done · 1 step · 2.0s · 3000 tok\n",
+			usage:  base,
+			want:   "done · 1 step · 2.0s · 3k tok · cache n/a · cost n/a\n",
 		},
 		{
 			name:   "one compaction",
 			events: ev("step", "compaction"),
-			usage:  provider.Usage{TotalTokens: 3000},
-			want:   "done · 1 step · 2.0s · 3000 tok · 1 compaction\n",
+			usage:  base,
+			want:   "done · 1 step · 2.0s · 3k tok · cache n/a · cost n/a · 1 compaction\n",
 		},
 		{
 			name:   "one fence rotation",
 			events: ev("fence_rotation", "step"),
-			usage:  provider.Usage{TotalTokens: 3000},
-			want:   "done · 1 step · 2.0s · 3000 tok · 1 fence rotation\n",
+			usage:  base,
+			want:   "done · 1 step · 2.0s · 3k tok · cache n/a · cost n/a · 1 fence rotation\n",
 		},
 		{
 			name:   "plural counts follow cached and precede the risk and stop suffixes",
@@ -448,7 +457,7 @@ func TestFinalFooterShowsRunEvents(t *testing.T) {
 			usage:  cached,
 			risk:   &agent.RiskReport{Score: 30},
 			stop:   agent.StepCapReached,
-			want:   "done · 1 step · 2.0s · 3000 tok (1536 cached) · 3 compactions · 3 fence rotations · risk 30  stopped: step_cap_reached\n",
+			want:   "done · 1 step · 2.0s · 3k tok · cache 76% · cost n/a · 3 compactions · 3 fence rotations · risk 30  stopped: step_cap_reached\n",
 		},
 	}
 	for _, tt := range tests {
@@ -457,12 +466,12 @@ func TestFinalFooterShowsRunEvents(t *testing.T) {
 			r := newRenderer(&buf, false, 16, func() time.Time { return time.Unix(0, 0) }, false)
 			r.finalFooter(agent.Result{
 				Answer:     "x",
-				Steps:      make([]agent.StepRecord, 1),
+				Steps:      []agent.StepRecord{{Response: provider.ChatResponse{Usage: tt.usage}}},
 				Events:     tt.events,
 				Usage:      tt.usage,
 				StopReason: tt.stop,
 				Risk:       tt.risk,
-			}, 2*time.Second)
+			}, 2*time.Second, nil)
 			if buf.String() != tt.want {
 				t.Errorf("footer = %q, want %q", buf.String(), tt.want)
 			}
@@ -480,30 +489,30 @@ func TestFinalFooterShowsCached(t *testing.T) {
 	}{
 		{
 			name:  "reported cached tokens",
-			usage: provider.Usage{TotalTokens: 3000, CachedPromptTokens: 1536, CachedPromptTokensReported: true},
-			want:  "done · 1 step · 2.0s · 3000 tok (1536 cached)\n",
+			usage: provider.Usage{PromptTokens: 2000, CompletionTokens: 1000, TotalTokens: 3000, CachedPromptTokens: 1536, CachedPromptTokensReported: true},
+			want:  "done · 1 step · 2.0s · 3k tok · cache 76% · cost n/a\n",
 		},
 		{
 			name:  "reported zero is shown",
-			usage: provider.Usage{TotalTokens: 3000, CachedPromptTokensReported: true},
-			want:  "done · 1 step · 2.0s · 3000 tok (0 cached)\n",
+			usage: provider.Usage{PromptTokens: 2000, CompletionTokens: 1000, TotalTokens: 3000, CachedPromptTokensReported: true},
+			want:  "done · 1 step · 2.0s · 3k tok · cache 0% · cost n/a\n",
 		},
 		{
-			name:  "unreported footer is unchanged",
-			usage: provider.Usage{TotalTokens: 3000, CachedPromptTokens: 1536},
-			want:  "done · 1 step · 2.0s · 3000 tok\n",
+			name:  "unreported shows cache n/a",
+			usage: provider.Usage{PromptTokens: 2000, CompletionTokens: 1000, TotalTokens: 3000, CachedPromptTokens: 1536},
+			want:  "done · 1 step · 2.0s · 3k tok · cache n/a · cost n/a\n",
 		},
 		{
-			name:  "cache writes alone do not change the footer",
-			usage: provider.Usage{TotalTokens: 3000, CacheWriteTokens: 9, CacheWriteTokensReported: true},
-			want:  "done · 1 step · 2.0s · 3000 tok\n",
+			name:  "cache writes alone do not report cache hit",
+			usage: provider.Usage{PromptTokens: 2000, CompletionTokens: 1000, TotalTokens: 3000, CacheWriteTokens: 9, CacheWriteTokensReported: true},
+			want:  "done · 1 step · 2.0s · 3k tok · cache n/a · cost n/a\n",
 		},
 		{
 			name:  "cached sits before the risk and stop suffixes",
-			usage: provider.Usage{TotalTokens: 3000, CachedPromptTokens: 1536, CachedPromptTokensReported: true},
+			usage: provider.Usage{PromptTokens: 2000, CompletionTokens: 1000, TotalTokens: 3000, CachedPromptTokens: 1536, CachedPromptTokensReported: true},
 			risk:  &agent.RiskReport{Score: 30},
 			stop:  agent.StepCapReached,
-			want:  "done · 1 step · 2.0s · 3000 tok (1536 cached) · risk 30  stopped: step_cap_reached\n",
+			want:  "done · 1 step · 2.0s · 3k tok · cache 76% · cost n/a · risk 30  stopped: step_cap_reached\n",
 		},
 	}
 	for _, tt := range tests {
@@ -512,11 +521,11 @@ func TestFinalFooterShowsCached(t *testing.T) {
 			r := newRenderer(&buf, false, 16, func() time.Time { return time.Unix(0, 0) }, false)
 			r.finalFooter(agent.Result{
 				Answer:     "x",
-				Steps:      make([]agent.StepRecord, 1),
+				Steps:      []agent.StepRecord{{Response: provider.ChatResponse{Usage: tt.usage}}},
 				Usage:      tt.usage,
 				StopReason: tt.stop,
 				Risk:       tt.risk,
-			}, 2*time.Second)
+			}, 2*time.Second, nil)
 			if buf.String() != tt.want {
 				t.Errorf("footer = %q, want %q", buf.String(), tt.want)
 			}
@@ -534,25 +543,25 @@ func TestFinalFooterCheckpointHint(t *testing.T) {
 	}{
 		{
 			name: "zero checkpoint emits no extra line",
-			want: "done · 1 step · 2.0s · 100 tok\n",
+			want: "done · 1 step · 2.0s · 100 tok · cache n/a · cost n/a\n",
 		},
 		{
 			name:      "single file singular form never suggests undo ID",
 			cp:        footerCheckpoint{ID: 7, Files: 1},
-			want:      "done · 1 step · 2.0s · 100 tok\n1 file changed · checkpoint #7 saved · /undo to revert\n",
+			want:      "done · 1 step · 2.0s · 100 tok · cache n/a · cost n/a\n1 file changed · checkpoint #7 saved · /undo to revert\n",
 			forbidSub: "/undo 7",
 		},
 		{
 			name:      "multiple files plural form never suggests undo ID",
 			cp:        footerCheckpoint{ID: 14, Files: 3},
-			want:      "done · 1 step · 2.0s · 100 tok\n3 files changed · checkpoint #14 saved · /undo to revert\n",
+			want:      "done · 1 step · 2.0s · 100 tok · cache n/a · cost n/a\n3 files changed · checkpoint #14 saved · /undo to revert\n",
 			forbidSub: "/undo 14",
 		},
 		{
 			name:      "preserves risk tail on first footer line",
 			cp:        footerCheckpoint{ID: 9, Files: 2},
 			risk:      &agent.RiskReport{Score: 30},
-			want:      "done · 1 step · 2.0s · 100 tok · risk 30\n2 files changed · checkpoint #9 saved · /undo to revert\n",
+			want:      "done · 1 step · 2.0s · 100 tok · cache n/a · cost n/a · risk 30\n2 files changed · checkpoint #9 saved · /undo to revert\n",
 			forbidSub: "/undo 9",
 		},
 	}
@@ -562,10 +571,10 @@ func TestFinalFooterCheckpointHint(t *testing.T) {
 			r := newRenderer(&buf, false, 16, func() time.Time { return time.Unix(0, 0) }, false)
 			r.finalFooter(agent.Result{
 				Answer: "ok",
-				Steps:  make([]agent.StepRecord, 1),
-				Usage:  provider.Usage{TotalTokens: 100},
+				Steps:  []agent.StepRecord{{Response: provider.ChatResponse{Usage: provider.Usage{PromptTokens: 80, CompletionTokens: 20}}}},
+				Usage:  provider.Usage{PromptTokens: 80, CompletionTokens: 20, TotalTokens: 100},
 				Risk:   tt.risk,
-			}, 2*time.Second, tt.cp)
+			}, 2*time.Second, nil, tt.cp)
 			if buf.String() != tt.want {
 				t.Errorf("footer = %q, want %q", buf.String(), tt.want)
 			}

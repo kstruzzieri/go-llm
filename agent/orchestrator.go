@@ -729,11 +729,23 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 						} else {
 							maxSteps += decision.ExtraSteps
 						}
-						continue
+					} else {
+						break
 					}
 				case StepCapSummarize:
 					softLanding = true
-					continue
+				default:
+					// StepCapStop (or unknown): stop cleanly at StepCapReached
+					// without issuing another model call or invoking OnBeforeNextCall.
+					res.Messages = resultMessages(state, historyLen)
+					res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
+					return res, nil
+				}
+				if !softLanding && step+1 == maxSteps {
+					// StepCapContinue with non-positive ExtraSteps stops cleanly.
+					res.Messages = resultMessages(state, historyLen)
+					res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
+					return res, nil
 				}
 			} else if req.SoftLandOnStepCap {
 				if err := ctx.Err(); err != nil {
@@ -743,7 +755,35 @@ func (o *Orchestrator) run(ctx context.Context, req Request, obs Observer, ic *i
 				}
 				res.StopReason = StepCapReached
 				softLanding = true
-				continue
+			} else {
+				// No further model call will be issued; exit to StepCapReached.
+				break
+			}
+		}
+		if req.OnBeforeNextCall != nil {
+			if err := ctx.Err(); err != nil {
+				res.Messages = resultMessages(state, historyLen)
+				return res, err
+			}
+			ev := BeforeNextCallEvent{
+				StepsUsed:       step + 1,
+				Steps:           slices.Clone(res.Steps),
+				DescendantUsage: budgetRun.descendantSnapshot(),
+			}
+			decision, cerr := req.OnBeforeNextCall(ctx, ev)
+			if cerr != nil {
+				res.Messages = resultMessages(state, historyLen)
+				return res, cerr
+			}
+			if err := ctx.Err(); err != nil {
+				res.Messages = resultMessages(state, historyLen)
+				return res, err
+			}
+			if decision.Action == BeforeNextCallStop {
+				res.StopReason = UsageLimitReached
+				res.Messages = resultMessages(state, historyLen)
+				res.Events = append(res.Events, EventRecord{Step: step, Kind: "stop"})
+				return res, nil
 			}
 		}
 	}

@@ -379,6 +379,18 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	ctx, cancel := interruptContext(ctx, sess.interrupts)
 	defer cancel()
 
+	endTurn, gateErr := sess.turnGate.BeginTurn(ctx)
+	if gateErr != nil {
+		_, _ = io.WriteString(out, refusalText(ctx, sess, "model unchanged: ", "the background index could not yield", callerSwitchRefused, gateErr))
+		return
+	}
+	defer endTurn()
+
+	if err := sess.ensurePreflight(ctx, out); err != nil {
+		reportLazyPreflightError(ctx, out, sess, err)
+		return
+	}
+
 	sw, newGrantAdmitted, err := prepareModelSwitch(ctx, sess, arg)
 	if err == nil {
 		// Last look before authority changes hands. ReplaceConfiguration
@@ -407,12 +419,16 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	// Infallible CLI bookkeeping, in the synchronous handler, before the next
 	// prompt (#376 M4 step 8).
 	sess.selection = sw.selection
+	if sess.selection.followsParentDispatch() {
+		sess.dispatchChain = slices.Clone(sess.selection.chain)
+	}
 	sess.routes = switchedRoutes(sess, sw.routes)
 	sess.tools = sw.tools
 	sess.orch = sw.orch
 	sess.newOrchestrator = sw.newOrch
 	sess.pressure = nil // the old sample described a request the old model assembled
 	sess.lastModel = "" // nothing has routed on the new selection yet
+	sess.recomputeTurnGateContention()
 	if sw.thinkNotice != "" {
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)
 	}

@@ -112,7 +112,16 @@ Because your global and system Git config is not read, these tools can disagree 
 
 ## Workspace RAG index
 
-In the Trusted profile Golem builds and refreshes the workspace RAG index automatically in the background on startup; `retrieve` reports that it is warming until the index is ready. The default Inspect profile starts no index, mounts no `retrieve` tool and uses no embedding route, so `golem -root ...` alone does no retrieval; `-progressive`, `-grounding` and `-rag-db` are explicit retrieval opt-ins that select Trusted (see [Runtime profiles](#runtime-profiles)). Manual control is still available:
+In the Trusted profile Golem builds and refreshes the workspace RAG index automatically in the background on startup; `retrieve` reports that it is warming until the index is ready. When the active foreground chains (including reachable `dispatch` and `delegate` models, or temporary recipe model overrides) share a loopback host and port (`localhost`, `127.0.0.1`, `[::1]`) with the background embedding or progressive-summary chain on Ollama or `llama-swap`, Golem coordinates background indexing through a turn-aware gate:
+
+- Initial background indexing defers for a 10-second startup quiet window (reset by line-editor input) before acquiring the writer lease or starting the 30-second embed probe.
+- Background embeds run in small sub-batches (at most one in flight at a time) alongside gated progressive summaries, while foreground `retrieve` queries remain ungated.
+- Model-bearing turns (and `/compact`) pause background indexing immediately, drain any single in-flight background request before foreground inference starts, suppress/coordinate background `/props` probes during active turns, and wait out a 15-second post-turn cooldown before resuming. Non-model slash commands (such as `/status`) do not pause indexing, and session shutdown wakes deferred indexing immediately.
+- `/status` reports honest live index states: `warming (deferred until idle)`, `warming (paused during turn)`, `ready (refresh deferred)`, `ready (refreshing)`, `ready`, or `unavailable`. `golem index` remains an explicit manual override.
+
+In interactive TTY REPL sessions, Golem keeps config validation, project-context trust checks, destination admission, and safety/containment checks synchronous at startup while moving network-dependent provider preparation (loopback backend discovery, provider inventory refresh, uncached registry lookups, Ollama `/api/show` probes, and unresolved capability preflight) off the pre-prompt path so the prompt appears in under a second. Required preflight completes before the first model-bearing turn (or `/model set`, `/think`, `/compact`), while headless `-p` and AgentFlow modes remain synchronous.
+
+The default Inspect profile starts no index, mounts no `retrieve` tool and uses no embedding route, so `golem -root ...` alone does no retrieval; `-progressive`, `-grounding` and `-rag-db` are explicit retrieval opt-ins that select Trusted (see [Runtime profiles](#runtime-profiles)). Manual control is still available:
 
 ```bash
 golem index -root /path/to/project              # explicit index rebuild
@@ -1901,7 +1910,7 @@ The result record is a separate, versioned contract:
 Every key is always present (`null` over absent). `status` is `completed`,
 `error`, or `canceled`. The possible values of `stopReason` are `completed`,
 `step_cap_reached`, `budget_reached`, `tool_error_cap_reached`,
-`repeat_limit_reached`, and `truncated`.
+`repeat_limit_reached`, `truncated`, and `usage_limit_reached`.
 
 When the model reaches its output token limit, Golem runs any complete
 tool calls in order and drops unfinished calls from the conversation. If
@@ -1941,14 +1950,36 @@ follow-up produced no answer or could not run (no step left, or it did not fit
 the context window). If the follow-up cannot run, the original reply's
 `truncated` reason is preserved. If it runs, its own finish reason applies.
 When a turn reaches `-max-steps` without producing a final answer, `-p` runs
-automatically spend one bounded tool-free wrap-up call summarizing what was
-completed, verified, and what remains; `stopReason` stays `step_cap_reached`
-(and the `-trace` record logs a `step_cap_soft_land` event and
-`soft_land_on_step_cap: true` on the request). In the interactive REPL, Golem
-first prompts `Reached step limit (N/N). Continue for +10 steps, or summarize now? [C]ontinue / [s]ummarize / [q]uit`:
+and piped REPL sessions (`!stdinTerminal`) automatically spend one bounded
+tool-free wrap-up call summarizing what was completed, verified, and what
+remains; `stopReason` stays `step_cap_reached` (and the `-trace` record logs a
+`step_cap_soft_land` event and `soft_land_on_step_cap: true` on the request).
+In an interactive TTY REPL, Golem first prompts `Reached step limit (N/N). Continue for +10 steps, or summarize now? [C]ontinue / [s]ummarize / [q]uit`:
 `C` (or Enter) extends the turn by `+10` steps with tool history intact, `s`
 runs the same tool-free wrap-up summary, and `q` (or EOF) stops immediately
 without an extra model call.
+
+**Per-turn usage footer and soft token/cost guardrails.** After each completed
+turn, Golem prints a concise per-turn footer honoring `/context` clamping and
+reliability semantics (for example `done · 8 steps · 42.3s · 324k tok · cache 78% · ~$0.42`),
+degrading honestly to `cost n/a`, `cache n/a`, `(X/Y reported)`,
+`(child coverage unknown)`, `~$X.XX (partial)`, and `usage unreliable (N)` when
+a provider omits or reports inconsistent counters, followed by the `#944`
+checkpoint summary whenever mutations occurred (and on cancellation exits).
+Cumulative process totals remain in `/context`.
+
+Golem also enforces soft per-turn usage guardrails after tool execution and
+before the next model call via `-warn-tokens` (default `1000000`) and
+`-warn-cost` (default `2.00` USD), with precedence
+`explicit CLI > effective Model Profile (golem.warn_tokens / golem.warn_cost_usd) > built-in`
+(`0` disables the respective threshold; re-evaluated across `/use`). Tokens sum
+clamped `Prompt + Completion` across parent steps plus live `DescendantUsage`;
+cost sums reliable priced buckets only and never fabricates unpriced cost. In
+an interactive TTY REPL, crossing a threshold prompts `[y/N]` (`y` advances each
+triggered threshold by `+1×`, e.g. `1M -> 2M` or `$2.00 -> $4.00`; `N`, Enter,
+or EOF stops cleanly with `stopReason` `usage_limit_reached`). Headless `-p`
+runs and piped REPLs emit one advisory `stderr` warning per crossed threshold
+and continue without blocking; AgentFlow runs leave the hook unset.
 The result record
 has **no size cap** — a large answer is one large line, so do not read the
 stream with a fixed 64 KiB line buffer. To tell the two shapes apart: a protocol
