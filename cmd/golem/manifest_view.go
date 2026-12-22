@@ -100,6 +100,8 @@ const (
 	remoteNeedsOK remoteState = iota
 	// remoteAllowedByFlag is a remote granted by -allow-destination.
 	remoteAllowedByFlag
+	// remoteRemembered is a remote admitted from persistent interactive TOFU trust.
+	remoteRemembered
 	// remoteAllowedEarlier is a remote granted earlier this session.
 	remoteAllowedEarlier
 	// remoteNotAllowed is a remote not granted, listed outside a refusal.
@@ -115,6 +117,8 @@ func (s remoteState) text() string {
 		return "needs your OK"
 	case remoteAllowedByFlag:
 		return "allowed by -allow-destination"
+	case remoteRemembered:
+		return "allowed (remembered)"
 	case remoteAllowedEarlier:
 		return "allowed earlier this session"
 	case remoteNotAllowed:
@@ -142,6 +146,13 @@ const (
 // remoteStates classifies every remote destination in the manifest. Local
 // destinations are absent from the result.
 func remoteStates(m *provider.DestinationManifest, flags, baseline provider.DestinationPolicy, mode renderMode) map[provider.Destination]remoteState {
+	return remoteStatesWithRemembered(m, flags, provider.DestinationPolicy{}, baseline, mode)
+}
+
+// remoteStatesWithRemembered classifies every remote destination in m,
+// distinguishing remotes admitted from persistent interactive TOFU trust from
+// -allow-destination flags and session-only grants.
+func remoteStatesWithRemembered(m *provider.DestinationManifest, flags, remembered, baseline provider.DestinationPolicy, mode renderMode) map[provider.Destination]remoteState {
 	out := map[provider.Destination]remoteState{}
 	for _, d := range m.Destinations() {
 		if d.IsLocal() {
@@ -162,11 +173,31 @@ func remoteStates(m *provider.DestinationManifest, flags, baseline provider.Dest
 			}
 		case flags.Permits(d):
 			out[d] = remoteAllowedByFlag
+		case remembered.Permits(d):
+			out[d] = remoteRemembered
 		default:
 			out[d] = remoteAllowedEarlier
 		}
 	}
 	return out
+}
+
+// dataBearingPurposes returns the sorted, deduplicated non-metadata purposes
+// reaching d in m. Unknown purposes classify as data-bearing (fail closed).
+func dataBearingPurposes(m *provider.DestinationManifest, d provider.Destination) []string {
+	if m == nil || d.IsZero() {
+		return nil
+	}
+	var out []string
+	for _, e := range m.Edges() {
+		if e.Destination != d {
+			continue
+		}
+		if _, metadata := purposeLabel(e.Purpose); !metadata {
+			out = append(out, e.Purpose)
+		}
+	}
+	return normalizePurposes(out)
 }
 
 // uncoveredAll returns every destination p does not permit, in dests order.
@@ -324,7 +355,7 @@ func renderManifest(w io.Writer, m *provider.DestinationManifest, keySources map
 			}
 			asking = asking || st == remoteNeedsOK
 			sgr := sgrYellow
-			if st == remoteAllowedByFlag || st == remoteAllowedEarlier {
+			if st == remoteAllowedByFlag || st == remoteRemembered || st == remoteAllowedEarlier {
 				sgr = sgrDim
 			}
 			if text := st.text(); displayCols(head)+2+displayCols(text) > s.width {
@@ -352,6 +383,13 @@ func renderManifest(w io.Writer, m *provider.DestinationManifest, keySources map
 // remotes, sorted by String() (the row order). uncovered must be non-empty.
 // It carries no SGR.
 func consentQuestion(uncovered []provider.Destination) string {
+	return consentQuestionFor(uncovered, false)
+}
+
+// consentQuestionFor builds the one-line consent prompt for uncovered remotes.
+// When allowRemember is true, it offers explicit [y] session / [a] remember /
+// [N] deny; otherwise it offers session-only [y/N].
+func consentQuestionFor(uncovered []provider.Destination, allowRemember bool) string {
 	sorted := append([]provider.Destination(nil), uncovered...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].String() < sorted[j].String() })
 	names := make([]string, len(sorted))
@@ -363,6 +401,9 @@ func consentQuestion(uncovered []provider.Destination) string {
 		list = strings.Join(names[:n-1], ", ") + " and " + names[n-1]
 	} else {
 		list = names[0]
+	}
+	if allowRemember {
+		return "Send data to " + list + " (remote)? [y/a/N] (y=session, a=remember) "
 	}
 	return "Send data to " + list + " (remote) during this session? [y/N] "
 }

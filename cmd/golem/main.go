@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -332,6 +333,14 @@ func shouldPlanSummarize(f flags, autoErr, embChainErr error) bool {
 
 func destinationAdmissionInteractive(f flags, terminal bool) bool {
 	return terminal && lineSourceModeFor(f) != sourceNone
+}
+
+// destinationTrustEligibleMode reports whether persistent interactive TOFU
+// destination trust is active: strictly interactive TTY REPL sessions only.
+// Headless -p, AgentFlow -plan/-goal, piped REPLs, and subcommands never
+// read or persist TOFU records.
+func destinationTrustEligibleMode(f flags, terminal bool) bool {
+	return isREPLMode(f) && terminal
 }
 
 // autoIndexEnabled is the wiring gate for the background auto-index job:
@@ -1205,6 +1214,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return runMCPTrust(context.Background(), args[1:], stdout, stderr)
 		case "audit":
 			return runAudit(context.Background(), args[1:], stdout, stderr)
+		case "destinations":
+			return runDestinations(context.Background(), args[1:], stdout, stderr)
 		case "index":
 			return runIndex(context.Background(), args[1:], stdout, stderr)
 		case "models":
@@ -1219,7 +1230,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return runWorkbench(context.Background(), args[1:], stdin, stdout, stderr)
 		default:
 			// Unquoted: the argument may be a pasted secret.
-			return golemText("unknown command (did you mean \"audit\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)")
+			return golemText("unknown command (did you mean \"audit\", \"destinations\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)")
 		}
 	}
 
@@ -1457,19 +1468,36 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	gate := provider.NewDestinationGate()
 	interactive := destinationAdmissionInteractive(f, stdinTerm)
+	tofuEligible := destinationTrustEligibleMode(f, stdinTerm)
+	tofuSuppressed := new(atomic.Bool)
+	var tofuStore *destinationTrustStore
+	var tofuStoreErr error
+	if tofuEligible {
+		tofuStore, tofuStoreErr = newDestinationTrustStore(os.Getenv, root)
+	}
 	keySources := keySourceLines(cfg)
-	adm, err := newDestinationAdmission(destinationAdmissionConfig{
+	admCfg := destinationAdmissionConfig{
 		Gate:             gate,
 		Edges:            netPlan.Edges,
 		AllowFlags:       f.allowDestinations,
 		Interactive:      interactive,
-		PromptYN:         startupPromptYN(stdin, stderr),
 		Out:              stderr,
 		KeySources:       keySources,
 		RemoteIdentities: remoteGrantIdentities(cfg),
 		NoColor:          f.noColor,
 		Spacer:           spacer,
-	})
+		TOFUEligible:     tofuEligible,
+		TOFUStore:        tofuStore,
+		TOFUStoreErr:     tofuStoreErr,
+		TOFUOrigin:       tofuOriginForConfig(origin, activeProfileID, root),
+		TOFUSuppressed:   tofuSuppressed,
+	}
+	if tofuEligible {
+		admCfg.PromptChoice = startupPromptChoice(stdin, stderr)
+	} else {
+		admCfg.PromptYN = startupPromptYN(stdin, stderr)
+	}
+	adm, err := newDestinationAdmission(admCfg)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
@@ -2473,6 +2501,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		bgManager:        bgManager,
 		grants:           grants,
 		destAdmission:    adm,
+		tofuStore:        tofuStore,
+		tofuSuppressed:   tofuSuppressed,
 		headlessApprover: headlessApproverFor(allowTools).withNotices(stderr),
 		machine:          newMachineWriter(stdout, outFormat),
 		configOrigin:     origin,
@@ -2784,10 +2814,14 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// handler uses, keeping one interrupt taxonomy for both modes.
 		OnInterrupt: onInterrupt,
 	}), func(src lineSource) error {
-		// #477: post-startup re-admissions (after /grants clear) prompt
-		// through the SAME lineSource as every other read, never a second
-		// stdin reader racing the editor.
-		sess.destAdmission.setPrompt(lineSourcePromptYN(src))
+		// #477 / #943: post-startup re-admissions (after /grants clear or
+		// /destinations revoke) prompt through the SAME lineSource as every
+		// other read, never a second stdin reader racing the editor.
+		if tofuEligible {
+			sess.destAdmission.setPromptChoice(lineSourcePromptChoice(src))
+		} else {
+			sess.destAdmission.setPrompt(lineSourcePromptYN(src))
+		}
 		// ...and draw the section above that question on the stream the line
 		// source prints to (inputConfig.Out defaults to Stdout), not stderr.
 		sess.destAdmission.setReplOut(stdout)

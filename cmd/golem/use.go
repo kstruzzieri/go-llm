@@ -546,22 +546,33 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	}
 
 	candidateGate := provider.NewDestinationGate()
-	var promptYN func(context.Context, string) (bool, error)
+	var promptChoice func(context.Context, string, bool) (consentChoice, error)
 	if sess.input != nil && sess.stdinTerminal {
-		promptYN = lineSourcePromptYN(sess.input)
+		promptChoice = lineSourcePromptChoice(sess.input)
 	}
 	candidateIdentities := remoteGrantIdentities(cfg)
+	tofuEligible := sess.stdinTerminal
+	var tofuStore *destinationTrustStore
+	var tofuStoreErr error
+	if tofuEligible {
+		tofuStore, tofuStoreErr = sess.openTOFUStore()
+	}
 	candidateAdm, err := newDestinationAdmission(destinationAdmissionConfig{
 		Gate:             candidateGate,
 		Edges:            netPlan.Edges,
 		AllowFlags:       mergedFlags.allowDestinations,
-		Interactive:      promptYN != nil,
-		PromptYN:         promptYN,
+		Interactive:      promptChoice != nil,
+		PromptChoice:     promptChoice,
 		Out:              out,
 		KeySources:       keySourceLines(cfg),
 		RemoteIdentities: candidateIdentities,
 		NoColor:          sess.noColor,
 		SeedGranted:      sess.matchedSeedRemotes(netPlan.Edges, candidateIdentities),
+		TOFUEligible:     tofuEligible,
+		TOFUStore:        tofuStore,
+		TOFUStoreErr:     tofuStoreErr,
+		TOFUOrigin:       tofuOriginForConfig(origin, parsedID, sess.root),
+		TOFUSuppressed:   sess.tofuSuppressed,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "profile unchanged: "+describeFailure(err).line("destination admission failed"))
