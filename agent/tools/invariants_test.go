@@ -20,6 +20,7 @@ func guardedToolInventory(t *testing.T) []agent.Tool {
 	t.Helper()
 	ws := mustWorkspace(t, t.TempDir())
 	tools := append(NewFileToolsForWorkspace(ws), NewMutatingTools(ws, nil)...)
+	tools = append(tools, NewGitReadTools(ws)...)
 	return append(tools, NewRunCommand(ws, nil), NewStartCommand(ws, nil), NewPromoteArtifact(ws, nil),
 		NewCommandStatus(nil), NewCommandTail(nil), NewStopCommand(nil))
 }
@@ -79,6 +80,10 @@ func TestDefaultInvariantsMatchToolSchemas(t *testing.T) {
 		"command_status": "handle argument only",
 		"command_tail":   "handle argument only",
 		"stop_command":   "handle argument only",
+		"git_status":     "no path argument; filters interceptor.IsCredentialPath entries intrinsically (#944)",
+		"git_diff":       "validates paths array against interceptor.IsCredentialPath and strips credential diff sections intrinsically (#944)",
+		"git_log":        "validates paths array against interceptor.IsCredentialPath intrinsically (#944)",
+		"git_show":       "validates paths array against interceptor.IsCredentialPath, rejects blobs/trees, and strips credential diff sections intrinsically (#944)",
 	}
 	for name := range schemas {
 		if guarded[name] {

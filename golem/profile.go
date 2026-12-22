@@ -249,6 +249,12 @@ func (r *Runtime) checkExtra(tool agent.Tool, name string) error {
 	if _, ok := tool.(*agenttools.Dispatch); ok && r.guarded {
 		return fmt.Errorf("%w: %s cannot run beside a ScopeGuard, its child readers do not share the guarded workspace", ErrProfileIncompatible, agenttools.DispatchToolName)
 	}
+	if r.guarded {
+		switch tool.(type) {
+		case *agenttools.GitStatus, *agenttools.GitDiff, *agenttools.GitLog, *agenttools.GitShow:
+			return fmt.Errorf("%w: %s cannot run beside a ScopeGuard, git reads the repository directly outside the guarded workspace", ErrProfileIncompatible, name)
+		}
+	}
 	return nil
 }
 
@@ -296,6 +302,7 @@ func isReadOnlyTurnExtra(tool agent.Tool) bool {
 	switch raw.(type) {
 	case *agenttools.Dispatch,
 		agenttools.Retrieve, *agenttools.Retrieve, *agenttools.LiveRetrieve,
+		*agenttools.GitStatus, *agenttools.GitDiff, *agenttools.GitLog, *agenttools.GitShow,
 		agenttools.MemorySearch, *agenttools.MemorySearch,
 		agenttools.AgentMemorySearch, *agenttools.AgentMemorySearch:
 		return true

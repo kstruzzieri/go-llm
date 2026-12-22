@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -19,6 +17,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
 	"github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/internal/hostgit"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
 	"github.com/kstruzzieri/go-llm/internal/secretscan"
 )
@@ -508,20 +507,9 @@ func inspectPRMention(ctx context.Context, ref mentionRef, content string, detec
 	return nil
 }
 
-// dropDanglingTail removes what a producer's cut left half-read at the end of
-// s: the last, unfinished line, and any key block whose END line was never
-// read. Screening recognizes only a whole token and a whole key, so either
-// half would otherwise reach the prompt in the clear. Whatever its label, a
-// BEGIN with no END after it is dropped from the start of its line.
+// dropDanglingTail delegates to hostgit.DropDanglingTail.
 func dropDanglingTail(s string) string {
-	s = s[:strings.LastIndexByte(s, '\n')+1]
-	for {
-		begin := strings.LastIndex(s, "-----BEGIN ")
-		if begin < 0 || strings.Contains(s[begin:], "-----END ") {
-			return s
-		}
-		s = s[:strings.LastIndexByte(s[:begin], '\n')+1]
-	}
+	return hostgit.DropDanglingTail(s)
 }
 
 func truncateMentionContent(s string, maxBytes int) (string, bool) {
@@ -617,7 +605,7 @@ func resolveGitDiffMention(ctx context.Context, sess *replSession, staged bool, 
 	if key, _, err := gitLocalFilterDriver(gitCtx, "git", root); err != nil {
 		return "", fmt.Errorf("%s refused: git safety precheck failed", label)
 	} else if key != "" {
-		return "", fmt.Errorf("%s refused: repository config defines restricted key %s", label, gitContextText(key))
+		return "", fmt.Errorf("%s refused: repository config defines restricted key %s", label, hostgit.SafeConfigKey(key))
 	}
 
 	// The prechecks above read this repository's config only. A populated
@@ -633,13 +621,16 @@ func resolveGitDiffMention(ctx context.Context, sess *replSession, staged bool, 
 	if staged {
 		args = append(args, "--cached")
 	}
-	args = append(args, "--ignore-submodules=dirty", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".")
+	args = append(args, "--ignore-submodules=dirty", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color",
+		// Credential-path stripping reads the a/ and b/ headers, which
+		// diff.srcPrefix and diff.dstPrefix can rewrite.
+		"--src-prefix=a/", "--dst-prefix=b/", "--", ".")
 	cmd, err := hostGitCommand(gitCtx, "git", root, root, gitContextEnv(), args...)
 	if err != nil {
 		return "", gitMentionFailure(gitCtx, label, "git diff")
 	}
-	stdout := &capWriter{max: maxBytes + 1}
-	stderr := &capWriter{max: gitContextStderrCap}
+	stdout := &capWriter{Max: maxBytes + 1}
+	stderr := &capWriter{Max: gitContextStderrCap}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = gitContextWaitDelay
 	if err := sess.verifyMentionRoot(); err != nil {
@@ -830,8 +821,8 @@ func runGHCommand(ctx context.Context, ghPath, workspace string, maxStdout int, 
 	cmd.Dir = workspace
 	cmd.Env = env
 	cmd.Stdin = nil
-	stdout := &capWriter{max: maxStdout}
-	stderr := &capWriter{max: gitContextStderrCap}
+	stdout := &capWriter{Max: maxStdout}
+	stderr := &capWriter{Max: gitContextStderrCap}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = gitContextWaitDelay
 	if err := cmd.Run(); err != nil {
@@ -846,191 +837,7 @@ func runGHCommand(ctx context.Context, ghPath, workspace string, maxStdout int, 
 	return stdout, nil
 }
 
-// stripCredentialDiffSections removes the patch content of any unified diff
-// section whose header names a credential path (matching
-// interceptor.IsCredentialPath), replacing that section with a fixed notice.
+// stripCredentialDiffSections delegates to hostgit.StripCredentialDiffSections.
 func stripCredentialDiffSections(diff string) string {
-	if diff == "" {
-		return diff
-	}
-	lines := strings.SplitAfter(diff, "\n")
-	var out strings.Builder
-	var section []string
-
-	flush := func() {
-		if len(section) == 0 {
-			return
-		}
-		if diffSectionTouchesCredentialPath(section) {
-			out.WriteString(mentionWithheldDiffLine + "\n")
-		} else {
-			for _, l := range section {
-				out.WriteString(l)
-			}
-		}
-		section = section[:0]
-	}
-
-	for _, line := range lines {
-		if strings.HasPrefix(line, "diff --git ") || strings.HasPrefix(line, "diff -") {
-			flush()
-		}
-		section = append(section, line)
-	}
-	flush()
-	return out.String()
-}
-
-func diffSectionTouchesCredentialPath(lines []string) bool {
-	for _, line := range lines {
-		trimmed := strings.TrimRight(line, "\r\n")
-		switch {
-		case strings.HasPrefix(trimmed, "diff --git "):
-			if anyDiffPathCredential(strings.TrimPrefix(trimmed, "diff --git ")) {
-				return true
-			}
-		case strings.HasPrefix(trimmed, "diff -"):
-			if anyDiffPathCredential(trimmed[len("diff -"):]) {
-				return true
-			}
-		case strings.HasPrefix(trimmed, "--- "):
-			if isDiffHeaderPathCredential(strings.TrimPrefix(trimmed, "--- ")) {
-				return true
-			}
-		case strings.HasPrefix(trimmed, "+++ "):
-			if isDiffHeaderPathCredential(strings.TrimPrefix(trimmed, "+++ ")) {
-				return true
-			}
-		case strings.HasPrefix(trimmed, "rename from "):
-			if isDiffHeaderPathCredential(strings.TrimPrefix(trimmed, "rename from ")) {
-				return true
-			}
-		case strings.HasPrefix(trimmed, "rename to "):
-			if isDiffHeaderPathCredential(strings.TrimPrefix(trimmed, "rename to ")) {
-				return true
-			}
-		case strings.HasPrefix(trimmed, "copy from "):
-			if isDiffHeaderPathCredential(strings.TrimPrefix(trimmed, "copy from ")) {
-				return true
-			}
-		case strings.HasPrefix(trimmed, "copy to "):
-			if isDiffHeaderPathCredential(strings.TrimPrefix(trimmed, "copy to ")) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func anyDiffPathCredential(rest string) bool {
-	b := []byte(rest)
-	for len(b) > 0 {
-		b = bytes.TrimLeft(b, " \t")
-		if len(b) == 0 {
-			break
-		}
-		if b[0] == '"' {
-			if p, n, ok := unquoteGitPath(b); ok {
-				if isDiffPathCandidateCredential(p) {
-					return true
-				}
-				b = b[n:]
-				continue
-			}
-		}
-		end := bytes.IndexAny(b, " \t")
-		if end < 0 {
-			end = len(b)
-		}
-		token := string(b[:end])
-		if isDiffPathCandidateCredential(token) {
-			return true
-		}
-		b = b[end:]
-	}
-	return false
-}
-
-func isDiffHeaderPathCredential(rest string) bool {
-	rest = strings.TrimSpace(rest)
-	if rest == "" || rest == "/dev/null" {
-		return false
-	}
-	// Unified diff headers may append a tab + timestamp.
-	if tab := strings.IndexByte(rest, '\t'); tab >= 0 {
-		rest = rest[:tab]
-	}
-	if strings.HasPrefix(rest, "\"") {
-		if p, _, ok := unquoteGitPath([]byte(rest)); ok {
-			return isDiffPathCandidateCredential(p)
-		}
-	}
-	return isDiffPathCandidateCredential(rest)
-}
-
-func isDiffPathCandidateCredential(p string) bool {
-	p = strings.Trim(p, `"`)
-	if p == "" || p == "/dev/null" {
-		return false
-	}
-	if interceptor.IsCredentialPath(p) {
-		return true
-	}
-	// Git diff prefixes paths with a/ or b/ (or i/, w/, c/, o/).
-	if len(p) > 2 && p[1] == '/' {
-		if interceptor.IsCredentialPath(p[2:]) {
-			return true
-		}
-	}
-	return false
-}
-
-func unquoteGitPath(s []byte) (string, int, bool) {
-	if len(s) == 0 || s[0] != '"' {
-		return "", 0, false
-	}
-	var out []byte
-	for i := 1; i < len(s); i++ {
-		switch c := s[i]; {
-		case c == '"':
-			return string(out), i + 1, true
-		case c != '\\':
-			out = append(out, c)
-		default:
-			i++
-			if i >= len(s) {
-				return "", 0, false
-			}
-			switch e := s[i]; e {
-			case 'a':
-				out = append(out, '\a')
-			case 'b':
-				out = append(out, '\b')
-			case 'f':
-				out = append(out, '\f')
-			case 'n':
-				out = append(out, '\n')
-			case 'r':
-				out = append(out, '\r')
-			case 't':
-				out = append(out, '\t')
-			case 'v':
-				out = append(out, '\v')
-			case '"', '\\':
-				out = append(out, e)
-			default:
-				if e < '0' || e > '3' || i+2 >= len(s) ||
-					s[i+1] < '0' || s[i+1] > '7' || s[i+2] < '0' || s[i+2] > '7' {
-					return "", 0, false
-				}
-				v, err := strconv.ParseUint(string(s[i:i+3]), 8, 8)
-				if err != nil {
-					return "", 0, false
-				}
-				out = append(out, byte(v))
-				i += 2
-			}
-		}
-	}
-	return "", 0, false
+	return hostgit.StripCredentialDiffSections(diff, mentionWithheldDiffLine)
 }

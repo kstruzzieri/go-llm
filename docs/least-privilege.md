@@ -32,6 +32,7 @@ A runtime profile fixes what authority a `golem.Runtime` grants its model. It is
 | Caller tools in `Options.Tools`, even those declaring only `Read` | Rejected | Rejected | Allowed within the frozen ceiling, each under the approval floor below |
 | `write_file`, `edit_file` | Rejected | Rejected | Explicit mount and existing approval |
 | Foreground and background execution, process control | Rejected | Rejected | Explicit mount and existing approvals; host runtime |
+| Read-only Git tools (`git_status`, `git_diff`, `git_log`, `git_show`) | Rejected | Rejected | Host only, without approval; rejected with a native `Options.Sandbox` or a `ScopeGuard` |
 | Scratch capture and promotion, post-write verification | Rejected | Rejected | Existing contracts; verification needs the REPL write opt-in |
 | Retrieval, memory tools, MCP, delegate, dispatch | Rejected | Rejected | Existing explicit or automatic Trusted behavior and existing guards |
 

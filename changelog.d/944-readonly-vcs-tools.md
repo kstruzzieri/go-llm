@@ -1,0 +1,16 @@
+### Added — Hardened shared internal Git runner and read-only VCS library tools (#944)
+
+- **Shared hardened internal Git runner (`internal/hostgit`)**:
+  - Unified host Git executable verification, workspace-filtered `PATH`, lexical + file-identity workspace containment checks, `CapWriter`, repository-layout (`core.worktree` relocation) validation, local/worktree config safety prechecks, and credential-diff / dangling-tail output screening in `internal/hostgit` so `agent/tools` and `cmd/golem` share one hardened implementation without circular imports.
+  - Enforced a Git 2.45+ version floor, config-isolated environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `GIT_NO_LAZY_FETCH=1`, `LC_ALL=C`), explicit bare-repo/fsmonitor/ext-diff/textconv/pager/index-refresh guards, and fail-closed refusal of restricted repository-local and worktree config directives (`include.path`, `includeIf.*`, `filter.*.clean/smudge/process`, `diff.external`, `diff.*.textconv/command/driver`, `core.sshCommand`, `core.askPass`, `core.pager`, `core.editor`, `credential.helper`, `gpg.*.program`, `pager.*`). `core.hooksPath` and `core.fsmonitor` are overridden on every call instead, so repositories that set them stay readable.
+  - Refactored `cmd/golem` (`hostgit.go`, `gitcontext.go`, `agentflow_parallel.go`, `mentions.go`) to delegate to `internal/hostgit` and added an AST process-launch guard for `internal/hostgit`.
+- **Concrete read-only VCS library tools (`agent/tools`)**:
+  - Added `*agent/tools.GitStatus` (`git_status`), `*agent/tools.GitDiff` (`git_diff`), `*agent/tools.GitLog` (`git_log`), `*agent/tools.GitShow` (`git_show`), and `agent/tools.NewGitReadTools(ws)` with `Effect: {Class: Read, Approval: ApprovalNever}` and `Origin: OriginWorkspace` (Part 2 of #944).
+  - Enforced strict flag-injection and pathspec-magic refusal, single commit/tag OID validation (rejecting raw blobs, trees, and ranges in `git_show`), workspace root identity verification, intrinsic `interceptor.IsCredentialPath` filtering across status/diff/stat outputs, `internal/secretscan` redaction, and a 64 KiB output cap with explicit truncation disclosure.
+- **Trusted-host-only runtime admission & CLI mounting (`golem`, `cmd/golem`)**:
+  - Registered the four concrete pointer types in `golem`'s `libraryTool` (`ProvenanceLibrary`, not `floorExempt` or `strictExemptNames`) and `isReadOnlyTurnExtra` (retained on `Turn.ReadOnly` turns and `ReadOnlyTurnTools()` while rejecting opaque and embedded impostors).
+  - Enforced exclusion from `ProfileInspect`, Native Trusted (`CheckSandboxBindings` / `-sandbox seatbelt|bwrap`), and sessions with `Options.ScopeGuard` (`ErrProfileIncompatible`).
+  - Mounted the four parent-only tools in `cmd/golem` on Trusted host sessions outside AgentFlow (`-plan`/`-goal`) modes, keeping `gh pr` outside the model tool tier and `dispatch` child tools unchanged.
+- **Diff screening fixes shared with `@diff` and `@staged`**:
+  - Secrets on lines removed by a merge or shown in an unresolved conflict are now redacted. Those diffs carry one marker column per parent, and only the first was recognized.
+  - Credential paths stay withheld when `diff.srcPrefix` and `diff.dstPrefix` rewrite the patch headers.

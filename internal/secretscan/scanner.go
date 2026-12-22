@@ -194,7 +194,8 @@ func Redact(text string, findings []Finding) string {
 // RedactDiff screens a unified patch and returns the redacted text and the
 // number of distinct original spans. A deletion marker can look like part of
 // an assignment name or token, so also scan with that byte replaced by a
-// space. Offsets still refer to the original patch. Both scans see complete
+// space; a combined (merge) hunk has one marker column per parent. Offsets
+// still refer to the original patch. Both scans see complete
 // multiline values, and overlapping findings count only once.
 func RedactDiff(text string) (string, int) {
 	findings := scanDiff(text)
@@ -203,14 +204,38 @@ func RedactDiff(text string) (string, int) {
 
 func scanDiff(text string) []Finding {
 	findings := Scan(text)
-	plain := strings.ReplaceAll(text, "\n-", "\n ")
-	if strings.HasPrefix(plain, "-") {
-		plain = " " + plain[1:]
-	}
+	plain := blankDeletionMarkers(text)
 	if plain == text {
 		return findings
 	}
 	return resolve(append(findings, Scan(plain)...))
+}
+
+// blankDeletionMarkers replaces each '-' in a line's marker columns with a
+// space, preserving every offset. A hunk opened by n+1 '@' has n columns; one
+// column applies outside combined hunks.
+func blankDeletionMarkers(text string) string {
+	plain := []byte(text)
+	columns := 1
+	for start := 0; start < len(plain); {
+		end := len(plain)
+		if i := strings.IndexByte(text[start:], '\n'); i >= 0 {
+			end = start + i + 1
+		}
+		line := text[start:end]
+		if at := len(line) - len(strings.TrimLeft(line, "@")); at >= 2 {
+			columns = at - 1
+		} else if strings.HasPrefix(line, "diff ") {
+			columns = 1
+		}
+		for i := start; i < min(start+columns, end); i++ {
+			if plain[i] == '-' {
+				plain[i] = ' '
+			}
+		}
+		start = end
+	}
+	return string(plain)
 }
 
 func redact(text string, findings []Finding, scan func(string) []Finding) string {

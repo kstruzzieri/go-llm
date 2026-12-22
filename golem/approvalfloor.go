@@ -25,7 +25,8 @@ func libraryTool(t agent.Tool) bool {
 		*agenttools.RunCommand, *agenttools.StartCommand, *agenttools.CommandStatus,
 		*agenttools.CommandTail, *agenttools.StopCommand,
 		*agenttools.PromoteArtifact, *agenttools.DelegateCode, *agenttools.Dispatch,
-		*agenttools.LiveRetrieve:
+		*agenttools.LiveRetrieve,
+		*agenttools.GitStatus, *agenttools.GitDiff, *agenttools.GitLog, *agenttools.GitShow:
 		return true
 	case agenttools.ScratchChanges, agenttools.Retrieve, agenttools.MemorySearch,
 		agenttools.AgentMemorySearch, agenttools.AgentMemoryCreate, agenttools.AgentMemoryPromote,

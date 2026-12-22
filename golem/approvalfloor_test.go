@@ -7,6 +7,7 @@ package golem
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -250,6 +251,97 @@ func TestLiveRetrieveLibraryAdmissionBoundaries(t *testing.T) {
 	// Native Trusted (CheckSandboxBindings) still rejects LiveRetrieve.
 	if _, err := agenttools.CheckSandboxBindings([]agent.Tool{live}, agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeSeatbelt}, t.TempDir(), ""); err == nil {
 		t.Fatal("CheckSandboxBindings accepted LiveRetrieve, want rejection")
+	}
+}
+
+func TestGitReadToolsLibraryAdmissionBoundaries(t *testing.T) {
+	root := t.TempDir()
+	ws, err := agenttools.NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitTools := agenttools.NewGitReadTools(ws)
+	if len(gitTools) != 4 {
+		t.Fatalf("NewGitReadTools returned %d tools, want 4", len(gitTools))
+	}
+
+	// Typed nil pointers must never be treated as library tools.
+	for _, typedNil := range []agent.Tool{
+		(*agenttools.GitStatus)(nil),
+		(*agenttools.GitDiff)(nil),
+		(*agenttools.GitLog)(nil),
+		(*agenttools.GitShow)(nil),
+	} {
+		if libraryTool(typedNil) {
+			t.Errorf("libraryTool(%T(nil)) = true, want false", typedNil)
+		}
+	}
+
+	for _, tool := range gitTools {
+		if !libraryTool(tool) {
+			t.Errorf("libraryTool(%T) = false, want true", tool)
+		}
+		if floorExempt(tool) {
+			t.Errorf("%T must not be floorExempt", tool)
+		}
+		if names := strictExemptNames([]agent.Tool{tool}); len(names) != 0 {
+			t.Errorf("strictExemptNames(%T) = %v, want empty", tool, names)
+		}
+	}
+
+	// Trusted host: ProvenanceLibrary, Read/ApprovalNever, kept on ReadOnly turns.
+	rt := newFloorRuntime(t, "New", &oneToolCaller{}, gitTools)
+	perms := rt.EffectivePermissions().Tools
+	wantNames := []string{"git_status", "git_diff", "git_log", "git_show"}
+	gotExtra := perms[len(rt.fileTools):]
+	if len(gotExtra) != len(wantNames) {
+		t.Fatalf("extra permissions len = %d, want %d", len(gotExtra), len(wantNames))
+	}
+	for i, want := range wantNames {
+		p := gotExtra[i]
+		if p.Name != want || p.Class != agent.Read || p.Approval != agent.ApprovalNever || p.Provenance != ProvenanceLibrary {
+			t.Fatalf("permission[%d] = %+v, want %s/Read/ApprovalNever/library", i, p, want)
+		}
+		if _, floored := rt.snap.tools[len(rt.fileTools)+i].(floorTool); !floored {
+			t.Fatalf("published %s is %T, want floorTool wrapper", want, rt.snap.tools[len(rt.fileTools)+i])
+		}
+		if !isReadOnlyTurnExtra(rt.snap.tools[len(rt.fileTools)+i]) {
+			t.Fatalf("isReadOnlyTurnExtra(%s) = false, want true", want)
+		}
+	}
+	roTools := rt.ReadOnlyTurnTools()
+	if len(roTools) != len(rt.fileTools)+len(wantNames) {
+		t.Fatalf("ReadOnlyTurnTools len = %d, want %d", len(roTools), len(rt.fileTools)+len(wantNames))
+	}
+
+	// Opaque and embedded read-only impostors must be rejected on ReadOnly turns.
+	for _, want := range wantNames {
+		impostor := &floorStub{name: want, effect: agent.Effect{Class: agent.Read, Approval: agent.ApprovalNever}}
+		if isReadOnlyTurnExtra(impostor) {
+			t.Errorf("isReadOnlyTurnExtra(opaque %q impostor) = true, want false", want)
+		}
+	}
+	if isReadOnlyTurnExtra(struct{ *agenttools.GitStatus }{agenttools.NewGitStatus(ws)}) {
+		t.Fatal("isReadOnlyTurnExtra(embedded GitStatus impostor) = true, want false")
+	}
+
+	// ProfileInspect must reject every read-only VCS tool.
+	for _, tool := range gitTools {
+		if _, err := New(t.Context(), Options{
+			Root:         t.TempDir(),
+			Profile:      ProfileInspect,
+			Tools:        []agent.Tool{tool},
+			Orchestrator: agent.New(&oneToolCaller{}, agent.ContextManager{}),
+		}); !errors.Is(err, ErrProfileIncompatible) {
+			t.Errorf("ProfileInspect(%T) err = %v, want ErrProfileIncompatible", tool, err)
+		}
+	}
+
+	// Native Trusted (CheckSandboxBindings) must reject every read-only VCS tool.
+	for _, tool := range gitTools {
+		if _, err := agenttools.CheckSandboxBindings([]agent.Tool{tool}, agenttools.SandboxConfig{Runtime: agenttools.SandboxRuntimeSeatbelt}, root, ""); err == nil {
+			t.Errorf("CheckSandboxBindings accepted %T, want rejection", tool)
+		}
 	}
 }
 

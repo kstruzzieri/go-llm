@@ -328,6 +328,35 @@ func TestDispatchRejectedWithScopeGuard(t *testing.T) {
 	}
 }
 
+func TestGitReadToolsRejectedWithScopeGuard(t *testing.T) {
+	allowAll := func(string, bool) error { return nil }
+	ws, err := agenttools.NewWorkspace(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range agenttools.NewGitReadTools(ws) {
+		name := tool.Spec().Name
+		for _, path := range admissionPaths {
+			t.Run(name+"/"+path+"/guard", func(t *testing.T) {
+				_, _, err := admitVia(t, path, golem.Options{Profile: golem.ProfileTrusted, ScopeGuard: allowAll}, []agent.Tool{tool})
+				if !errors.Is(err, golem.ErrProfileIncompatible) {
+					t.Fatalf("%s(%s) error = %v, want ErrProfileIncompatible", path, name, err)
+				}
+			})
+			t.Run(name+"/"+path+"/no guard", func(t *testing.T) {
+				rt, caller, err := admitVia(t, path, golem.Options{Profile: golem.ProfileTrusted}, []agent.Tool{tool})
+				if err != nil {
+					t.Fatalf("%s(%s) error = %v, want nil", path, name, err)
+				}
+				want := []string{"read_file", "search", "glob", "list", name}
+				if got := firstTurnToolNames(t, rt, caller); !slices.Equal(got, want) {
+					t.Fatalf("first-turn tools = %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
 func TestReplaceConfigurationAcceptsStartupEquivalentSet(t *testing.T) {
 	t.Run("trusted startup set including dispatch", func(t *testing.T) {
 		lookup := &profileSpyTool{name: "lookup", effect: agent.Effect{Class: agent.Read, Approval: agent.ApprovalNever}}

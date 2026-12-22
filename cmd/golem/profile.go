@@ -352,6 +352,13 @@ func applyProfileGates(f flags, p golemruntime.Profile, policy agenttools.Sandbo
 	return f
 }
 
+// shouldMountGitReadTools reports whether the session mounts the four
+// read-only VCS library tools (Trusted host only; excluded from Inspect,
+// Native Trusted -sandbox, and AgentFlow modes).
+func shouldMountGitReadTools(f flags) bool {
+	return !f.suppressAutoTools && !agentflowMode(f)
+}
+
 // renderPermissions is the one-line notice for a runtime's effective
 // permissions (spec section 7): profile, mounted tools, command runtime (with
 // its warning, or a native backend's network and limits), scratch and
