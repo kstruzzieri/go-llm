@@ -34,6 +34,7 @@ const (
 	maxDestTrustRecords    = 1024
 	destTrustLeaseBudget   = 2 * time.Second
 	destTrustRetryInterval = 10 * time.Millisecond
+	destTrustListAttempts  = 3
 )
 
 var (
@@ -267,15 +268,22 @@ func validateDestTrustRecord(r destinationTrustRecord, requireCurrentScheme bool
 	if requireCurrentScheme && r.SchemeVersion != provider.DestinationSchemeVersion {
 		return errors.New("unexpected scheme_version")
 	}
-	d, err := provider.NewDestination(r.Provider, r.BaseURL)
-	if err != nil {
+	if r.SchemeVersion == provider.DestinationSchemeVersion {
+		d, err := provider.NewDestination(r.Provider, r.BaseURL)
+		if err != nil {
+			return errors.New("invalid destination")
+		}
+		if d.Provider() != r.Provider || d.BaseURL() != r.BaseURL {
+			return errors.New("non-canonical destination")
+		}
+		if d.IsLocal() {
+			return errors.New("local destination cannot be persisted")
+		}
+	} else if r.Provider == "" || r.BaseURL == "" {
+		// Another scheme's canonical form is not this build's to judge: the
+		// record never matches, so it stays listed as stale and revocable
+		// instead of making the whole store corrupt after a scheme change.
 		return errors.New("invalid destination")
-	}
-	if d.Provider() != r.Provider || d.BaseURL() != r.BaseURL {
-		return errors.New("non-canonical destination")
-	}
-	if d.IsLocal() {
-		return errors.New("local destination cannot be persisted")
 	}
 	if r.APIFormat != "ollama" && r.APIFormat != "openai-compat" {
 		return errors.New("invalid api_format")
@@ -847,7 +855,20 @@ func (s *destinationTrustStore) publish(ctx context.Context, root *os.Root, reco
 // List reads all persisted destination trust records. When the directory or
 // store file does not exist, List returns (nil, nil) without creating anything.
 // Unsafe or corrupt stores fail closed with a typed error.
-func (s *destinationTrustStore) List(ctx context.Context) (records []destinationTrustRecord, err error) {
+//
+// List takes no lock, so another process can publish between openRegular's
+// identity checks, which reads exactly like tampering. A rerun repeats every
+// check on the new file; a store that is really unsafe fails each time.
+func (s *destinationTrustStore) List(ctx context.Context) ([]destinationTrustRecord, error) {
+	for attempt := 1; ; attempt++ {
+		records, err := s.listOnce(ctx)
+		if attempt == destTrustListAttempts || !errors.Is(err, errDestTrustUnsafe) {
+			return records, err
+		}
+	}
+}
+
+func (s *destinationTrustStore) listOnce(ctx context.Context) (records []destinationTrustRecord, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -931,7 +952,9 @@ func (s *destinationTrustStore) Remember(ctx context.Context, additions ...desti
 }
 
 // Revoke removes one persisted record by ID under an exclusive flock. Returns
-// (record, true, nil) when removed, (zero, false, nil) when absent.
+// (record, true, nil) when removed, (zero, false, nil) when absent. Like Clear,
+// it returns (record, true, errDestTrustDurability) when the record is gone but
+// the directory sync failed, so callers still drop live authority.
 func (s *destinationTrustStore) Revoke(ctx context.Context, id string) (removed destinationTrustRecord, found bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return destinationTrustRecord{}, false, err
@@ -974,6 +997,9 @@ func (s *destinationTrustStore) Revoke(ctx context.Context, id string) (removed 
 		return destinationTrustRecord{}, false, nil
 	}
 	if err = s.publish(ctx, root, next); err != nil {
+		if errors.Is(err, errDestTrustDurability) {
+			return removed, true, err
+		}
 		return destinationTrustRecord{}, false, err
 	}
 	return removed, true, nil

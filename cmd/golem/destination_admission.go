@@ -245,6 +245,9 @@ type destinationAdmission struct {
 	// purpose widening and by activeGrantedRemoteKeys() to avoid leaking one
 	// profile's TOFU trust across /use to a different profile.
 	tofuAutoAdmitted map[provider.Destination][]string
+	// clearedNote says which command left the session unadmitted, and what the
+	// next admission will ask about, in the /grants and /status listings.
+	clearedNote string
 	// tofuWarned prevents repeating the unsafe/corrupt store warning in one
 	// admission instance.
 	tofuWarned bool
@@ -413,9 +416,14 @@ func (a *destinationAdmission) grantedPolicy() provider.DestinationPolicy {
 // revoke atomically drops destination authority (D12: the /grants clear
 // path and superseded /use gate teardown) and re-arms ensure, so the next goal
 // re-runs the same batch gate. Conversation resets never call this.
-func (a *destinationAdmission) revoke() {
+func (a *destinationAdmission) revoke() { a.revokeWithNote(clearedNote) }
+
+// revokeWithNote is revoke for a command other than /grants clear: note is
+// what the listings say about it until the next admission.
+func (a *destinationAdmission) revokeWithNote(note string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.clearedNote = note
 	a.gate.Clear()
 	a.admitted = false
 	a.granted = provider.DestinationPolicy{}
@@ -472,6 +480,7 @@ func (a *destinationAdmission) revokeDestination(d provider.Destination) bool {
 	for _, sd := range a.seedGranted {
 		addKeep(sd)
 	}
+	a.clearedNote = destinationRevokedNote
 	a.gate.Clear()
 	a.admitted = false
 	a.granted = provider.DestinationPolicy{}
@@ -614,12 +623,12 @@ func (a *destinationAdmission) matchTOFULocked(
 		return nil, nil, false
 	}
 	if a.tofuStoreErr != nil || a.tofuStore == nil {
-		a.warnTOFUUnavailableLocked()
+		a.warnTOFUUnavailableLocked(a.tofuStoreErr)
 		return nil, nil, false
 	}
 	records, err := a.tofuStore.List(ctx)
 	if err != nil {
-		a.warnTOFUUnavailableLocked()
+		a.warnTOFUUnavailableLocked(err)
 		return nil, nil, false
 	}
 	for _, d := range uncovered {
@@ -683,19 +692,27 @@ func (a *destinationAdmission) persistTOFULocked(ctx context.Context, m *provide
 		records = append(records, rec)
 	}
 	if err := a.tofuStore.Remember(ctx, records...); err != nil {
-		a.writeConsentNoteLocked("warning: destination admitted for this session only (saved destination trust could not be updated)\n")
+		cause := describeFailure(err).line("saved destination trust could not be updated")
+		if errors.Is(err, errDestTrustDurability) {
+			// The record may already be on disk, so "this session only" could
+			// be false: a later session would then admit without asking.
+			a.writeConsentNoteLocked("warning: destination admitted, but golem cannot tell whether it is remembered: " + cause + "; check with /destinations\n")
+			return false
+		}
+		a.writeConsentNoteLocked("warning: destination admitted for this session only: " + cause + "\n")
 		return false
 	}
 	a.writeConsentNoteLocked("remembered destination trust; manage with /destinations\n")
 	return true
 }
 
-func (a *destinationAdmission) warnTOFUUnavailableLocked() {
+func (a *destinationAdmission) warnTOFUUnavailableLocked(err error) {
 	if a.tofuWarned {
 		return
 	}
 	a.tofuWarned = true
-	a.writeConsentNoteLocked("warning: saved destination trust is unavailable or unsafe; ignoring saved destinations for this session\n")
+	a.writeConsentNoteLocked("warning: saved destination trust is unavailable or unsafe; ignoring saved destinations for this session\n" +
+		"  cause: " + describeFailure(err).line("the store could not be opened") + "\n")
 }
 
 func (a *destinationAdmission) writeConsentNoteLocked(msg string) {
@@ -1031,7 +1048,7 @@ func (a *destinationAdmission) render(w io.Writer, style consoleStyle) {
 	// A listing asks nothing, so a failed write admits nothing; like the rest
 	// of the slash command's output, it is not reported.
 	_ = renderManifest(w, a.manifest, a.keySources, remoteStatesWithRemembered(a.manifest, flags, a.remembered, baseline, renderListing),
-		manifestOpts{style: style, cleared: !a.admitted})
+		manifestOpts{style: style, cleared: !a.admitted, note: a.clearedNote})
 }
 
 // renderStatus writes /status's model-server section in style: every edge the
@@ -1056,18 +1073,20 @@ func (a *destinationAdmission) renderStatus(w io.Writer, style consoleStyle, cur
 		return err
 	}
 	return renderManifest(w, m, a.keySources, remoteStatesWithRemembered(m, provider.NewDestinationPolicy(a.allowed...), a.remembered, a.baselineLocked(), renderListing),
-		manifestOpts{style: style, cleared: !a.admitted})
+		manifestOpts{style: style, cleared: !a.admitted, note: a.clearedNote})
 }
 
 // baselineLocked is the policy a consent decision and its rendering are judged
-// against: the grant while admitted, else only the exact allow flags (plus the
-// loopback rule inside Permits). Once revoked, granted is authority the user
-// withdrew, so it never counts. The caller holds a.mu.
+// against: the grant while admitted, else the exact allow flags (plus the
+// loopback rule inside Permits) and the session approvals /destinations revoke
+// kept, which the next admission reuses without asking. Once revoked, granted
+// is authority the user withdrew, so it never counts, and /grants clear drops
+// the kept approvals too. The caller holds a.mu.
 func (a *destinationAdmission) baselineLocked() provider.DestinationPolicy {
 	if a.admitted {
 		return a.granted
 	}
-	return provider.NewDestinationPolicy(a.allowed...)
+	return provider.NewDestinationPolicy(append(slices.Clone(a.allowed), a.seedGranted...)...)
 }
 
 // consentMode is the render mode for a manifest shown before the consent

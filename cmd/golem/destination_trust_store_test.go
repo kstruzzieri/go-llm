@@ -539,3 +539,85 @@ func TestDestinationTrustStoreConcurrentAndContention(t *testing.T) {
 		t.Fatalf("Remember under held lock = %v, want errDestTrustContention", err)
 	}
 }
+
+// List takes no lock, so a publish landing between its identity checks must
+// not read as tampering, while a file that keeps changing still fails closed.
+func TestDestinationTrustStoreListDuringPublish(t *testing.T) {
+	ctx := context.Background()
+	rec := testTOFURecord(t, "cloud", "https://api.example.com", "openai-compat",
+		remoteGrantIdentity{apiFormat: "openai-compat", keyKind: "none"},
+		destinationTrustOrigin{Kind: "user-config"}, []string{"agent"}, time.Now())
+	for _, tc := range []struct {
+		name      string
+		publishes int
+		wantErr   error
+	}{
+		{"one publish", 1, nil},
+		{"replaced on every attempt", 100, errDestTrustUnsafe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dataBase, _ := testTOFUStore(t)
+			if err := store.Remember(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			writer, err := newDestinationTrustStore(testGetenv(dataBase), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			left := tc.publishes
+			store.ops.afterLstat = func(name string) {
+				if name == destTrustFileName && left > 0 {
+					left--
+					if err := writer.Remember(ctx, rec); err != nil {
+						t.Errorf("concurrent Remember: %v", err)
+					}
+				}
+			}
+			recs, err := store.List(ctx)
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && len(recs) != 1) {
+				t.Fatalf("List = (%d records, %v), want error %v", len(recs), err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// A record saved under another normalization must neither match nor make the
+// store corrupt: provider.DestinationSchemeVersion promises fresh consent.
+func TestDestinationTrustStoreKeepsStaleSchemeRecords(t *testing.T) {
+	ctx := context.Background()
+	store, dataBase, _ := testTOFUStore(t)
+	id := remoteGrantIdentity{apiFormat: "openai-compat", keyKind: "none"}
+	origin := destinationTrustOrigin{Kind: "user-config"}
+	stale := testTOFURecord(t, "cloud", "https://api.example.com", "openai-compat", id, origin, []string{"agent"}, time.Now())
+	stale.SchemeVersion, stale.BaseURL = "destination/v0", "https://API.example.com:443/"
+	stale.ID = stale.computeID()
+	raw, err := json.Marshal(destinationTrustFile{Version: destTrustStoreVersion, Records: []destinationTrustRecord{stale}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dataBase, "golem"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataBase, "golem", destTrustFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := store.List(ctx)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("List = (%d records, %v), want the stale record", len(recs), err)
+	}
+	if recs[0].matches(admDest(t, "cloud", "https://api.example.com"), id, origin, []string{"agent"}) {
+		t.Fatal("a stale-scheme record authorized a destination")
+	}
+	var out strings.Builder
+	writeSavedDestinations(&out, recs)
+	if !strings.Contains(out.String(), "[stale scheme]") {
+		t.Fatalf("listing does not mark the record stale:\n%s", out.String())
+	}
+	current := testTOFURecord(t, "cloud", "https://api.example.com", "openai-compat", id, origin, []string{"agent"}, time.Now())
+	if err := store.Remember(ctx, current); err != nil {
+		t.Fatalf("Remember beside a stale record: %v", err)
+	}
+	if _, found, err := store.Revoke(ctx, stale.ID); err != nil || !found {
+		t.Fatalf("Revoke stale = (%v, %v), want found", found, err)
+	}
+}

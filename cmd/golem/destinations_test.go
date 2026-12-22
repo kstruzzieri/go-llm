@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -430,6 +431,9 @@ func TestTOFUConsentFlowYSessionARememberAndIneligible(t *testing.T) {
 		if !strings.Contains(out.String(), "saved destination trust is unavailable or unsafe") {
 			t.Fatalf("missing safe warning:\n%s", out.String())
 		}
+		if !strings.Contains(out.String(), "golem destinations clear") {
+			t.Errorf("warning does not name the cause and its repair:\n%s", out.String())
+		}
 	})
 }
 
@@ -815,6 +819,11 @@ func TestCLIDestinationsSubcommand(t *testing.T) {
 	if err := runDestinations(ctx, []string{"-h"}, &out, &errOut); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("-h err = %v, want flag.ErrHelp", err)
 	}
+	for _, want := range []string{"revoke <id>", "clear"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("-h does not name %q:\n%s", want, errOut.String())
+		}
+	}
 
 	// Revoke invalid ID fails cleanly without echoing.
 	if err := runDestinations(ctx, []string{"revoke", "sk-SECRET-ID"}, &out, &errOut); err == nil || strings.Contains(err.Error(), "SECRET-ID") {
@@ -840,5 +849,182 @@ func TestCLIDestinationsSubcommand(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "saved destinations cleared (1 removed)") {
 		t.Fatalf("clear output = %q", out.String())
+	}
+}
+
+// newTOFUTestAdmission is an interactive admission over edges whose cloud
+// provider is remembered under profile curated/cloud in store. alpha is
+// keyless, so its approval lives only in the session.
+func newTOFUTestAdmission(t *testing.T, store *destinationTrustStore, p *scriptedChoicePrompt, out *strings.Builder, edges ...provider.DestinationEdge) *destinationAdmission {
+	t.Helper()
+	ids := remoteGrantIdentities(testCloudConfig(t, "${TEST_TOFU_KEY}"))
+	ids["alpha"] = remoteGrantIdentity{apiFormat: "openai-compat", keyKind: "none"}
+	adm, err := newDestinationAdmission(destinationAdmissionConfig{
+		Gate:             provider.NewDestinationGate(),
+		Edges:            edges,
+		Interactive:      true,
+		PromptChoice:     p.fn(),
+		Out:              out,
+		RemoteIdentities: ids,
+		TOFUEligible:     true,
+		TOFUStore:        store,
+		TOFUOrigin:       destinationTrustOrigin{Kind: "profile", ID: "curated/cloud"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return adm
+}
+
+func rememberedCloudRecord(t *testing.T) destinationTrustRecord {
+	t.Helper()
+	ids := remoteGrantIdentities(testCloudConfig(t, "${TEST_TOFU_KEY}"))
+	return testTOFURecord(t, "cloud", "https://api.example.com", "openai-compat", ids["cloud"],
+		destinationTrustOrigin{Kind: "profile", ID: "curated/cloud"}, []string{"agent"}, time.Now())
+}
+
+// A record that is gone while its directory sync failed must take the live
+// authority with it: a retry finds no record, so nothing else would.
+func TestREPLDestinationsUnconfirmedUpdateStillInvalidates(t *testing.T) {
+	ctx := context.Background()
+	rec := rememberedCloudRecord(t)
+	for _, tc := range []struct{ command, want string }{
+		{"/destinations revoke " + rec.ID, "revoked saved destination " + rec.ID},
+		{"/destinations clear", "saved destinations cleared (1 removed"},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			store, _, ws := testTOFUStore(t)
+			if err := store.Remember(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			adm := newTOFUTestAdmission(t, store, &scriptedChoicePrompt{}, &strings.Builder{},
+				provider.DestinationEdge{Purpose: "agent", Destination: admDest(t, "cloud", "https://api.example.com")})
+			if err := adm.ensure(ctx); err != nil {
+				t.Fatal(err)
+			}
+			store.ops.syncDir = func(*os.Root) error { return errors.New("synthetic sync failure") }
+			sess := &replSession{root: ws, grants: newApprovalGrants(), destAdmission: adm, tofuStore: store}
+			var out bytes.Buffer
+			dispatchSlash(ctx, &out, sess, tc.command)
+			if _, err := adm.gate.Bind(ctx, "agent", "cloud"); !errors.Is(err, provider.ErrDestinationDenied) {
+				t.Errorf("gate.Bind = %v, want ErrDestinationDenied: the record is gone but live access stayed", err)
+			}
+			for _, want := range []string{tc.want, "live session authority invalidated", "warning: ", "could not be confirmed durable"} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("output lacks %q:\n%s", want, out.String())
+				}
+			}
+			if strings.Contains(out.String(), "synthetic") {
+				t.Errorf("output carries the raw cause:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// The listings name the command that withdrew access, and show an approval the
+// next admission reuses as allowed.
+func TestGrantsListingAfterDestinationsCommands(t *testing.T) {
+	ctx := context.Background()
+	rec := rememberedCloudRecord(t)
+	alpha, cloud := admDest(t, "alpha", "https://alpha.example.com"), admDest(t, "cloud", "https://api.example.com")
+	for _, tc := range []struct {
+		command, note string
+		alpha         remoteState
+		asks          []string // providers the next admission's one question names
+	}{
+		{"/destinations revoke " + rec.ID, "access withdrawn by /destinations revoke", remoteAllowedEarlier, []string{"cloud"}},
+		{"/destinations clear", "access cleared by /destinations clear", remoteNotAllowed, []string{"alpha", "cloud"}},
+		{"/grants clear", "access cleared by /grants clear", remoteNotAllowed, []string{"alpha", "cloud"}},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			store, _, ws := testTOFUStore(t)
+			if err := store.Remember(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			p := &scriptedChoicePrompt{answers: []string{"y", "y"}}
+			adm := newTOFUTestAdmission(t, store, p, &strings.Builder{},
+				provider.DestinationEdge{Purpose: "summarize", Destination: alpha},
+				provider.DestinationEdge{Purpose: "agent", Destination: cloud})
+			if err := adm.ensure(ctx); err != nil {
+				t.Fatal(err)
+			}
+			sess := &replSession{
+				root: ws, grants: newApprovalGrants(), destAdmission: adm, tofuStore: store,
+				tofuSuppressed: adm.tofuSuppressed,
+			}
+			dispatchSlash(ctx, &bytes.Buffer{}, sess, tc.command)
+
+			var out bytes.Buffer
+			dispatchSlash(ctx, &out, sess, "/grants")
+			var status strings.Builder
+			if err := adm.renderStatus(&status, consoleStyle{false, 80}, adm.edges); err != nil {
+				t.Fatal(err)
+			}
+			for name, got := range map[string]string{"/grants": out.String(), "/status": status.String()} {
+				if !strings.Contains(flat(got), tc.note) {
+					t.Errorf("%s lacks %q:\n%s", name, tc.note, got)
+				}
+				if !strings.Contains(destBlock(got, "alpha"), tc.alpha.text()) || !strings.Contains(destBlock(got, "cloud"), remoteNotAllowed.text()) {
+					t.Errorf("%s states: want alpha %q, cloud %q:\n%s", name, tc.alpha.text(), remoteNotAllowed.text(), got)
+				}
+			}
+
+			if err := adm.ensure(ctx); err != nil {
+				t.Fatal(err)
+			}
+			question := p.prompts[len(p.prompts)-1]
+			for _, name := range []string{"alpha", "cloud"} {
+				if got, want := strings.Contains(question, name), slices.Contains(tc.asks, name); got != want {
+					t.Errorf("next question names %s = %v, want %v: %q", name, got, want, question)
+				}
+			}
+			out.Reset()
+			dispatchSlash(ctx, &out, sess, "/grants")
+			if strings.Contains(out.String(), "access ") {
+				t.Errorf("/grants still shows the note after re-admission:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// After [a], the note must not claim "this session only" when the record may
+// already be on disk, and a failure that saved nothing names its cause.
+func TestTOFURememberFailureNotes(t *testing.T) {
+	ctx := context.Background()
+	edge := provider.DestinationEdge{Purpose: "agent", Destination: admDest(t, "cloud", "https://api.example.com")}
+	for _, tc := range []struct {
+		name          string
+		breakStore    func(*destinationTrustStore)
+		want, exclude string
+		saved         int
+	}{
+		{"published but not confirmed", func(s *destinationTrustStore) {
+			published, rename, syncDir := false, s.ops.rename, s.ops.syncDir
+			s.ops.rename = func(r *os.Root, from, to string) error { published = true; return rename(r, from, to) }
+			s.ops.syncDir = func(r *os.Root) error {
+				if published {
+					return errors.New("synthetic sync failure")
+				}
+				return syncDir(r)
+			}
+		}, "check with /destinations", "this session only", 1},
+		{"not published", func(s *destinationTrustStore) {
+			s.ops.rename = func(*os.Root, string, string) error { return destTrustBusyErr(nil) }
+		}, "this session only: the saved destination trust store is busy in another process", "check with /destinations", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _, _ := testTOFUStore(t)
+			tc.breakStore(store)
+			var out strings.Builder
+			if err := newTOFUTestAdmission(t, store, &scriptedChoicePrompt{answers: []string{"a"}}, &out, edge).ensure(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := out.String(); !strings.Contains(got, tc.want) || strings.Contains(got, tc.exclude) || strings.Contains(got, "synthetic") {
+				t.Errorf("note: want %q, without %q or the raw cause:\n%s", tc.want, tc.exclude, got)
+			}
+			if recs, err := store.List(ctx); err != nil || len(recs) != tc.saved {
+				t.Errorf("saved records = (%d, %v), want %d", len(recs), err, tc.saved)
+			}
+		})
 	}
 }

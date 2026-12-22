@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"sort"
@@ -218,12 +219,22 @@ type manifestOpts struct {
 	// operation is "" for the session view, or the subcommand ("models",
 	// "index", "source") the section describes.
 	operation string
-	// cleared marks a listing after /grants clear.
+	// cleared marks a listing while the session is unadmitted.
 	cleared bool
+	// note heads a cleared listing; "" reads clearedNote.
+	note string
 }
 
 // clearedNote heads a /grants listing after /grants clear.
 const clearedNote = "access cleared by /grants clear; the next admission asks about every remote -allow-destination does not cover"
+
+// destinationsClearedNote and destinationRevokedNote are clearedNote for the
+// two /destinations commands that leave a session unadmitted. A revoke names
+// one destination, so other approvals and saved destinations still count.
+const (
+	destinationsClearedNote = "access cleared by /destinations clear; the next admission asks about every remote -allow-destination does not cover"
+	destinationRevokedNote  = "access withdrawn by /destinations revoke; the next admission asks about every remote that -allow-destination, an earlier yes or a saved destination does not cover"
+)
 
 // manifestNameMax caps the shared name column; a longer name sits alone on
 // its header line.
@@ -326,7 +337,7 @@ func renderManifest(w io.Writer, m *provider.DestinationManifest, keySources map
 	if opt.cleared {
 		// Word-wrapped, so a terminal never soft-wraps a fragment of it onto
 		// a row of its own where it could read like a state.
-		for _, l := range wrapWords(clearedNote, s.width) {
+		for _, l := range wrapWords(cmp.Or(opt.note, clearedNote), s.width) {
 			line(s.paint(sgrDim, l))
 		}
 	}

@@ -17,10 +17,25 @@ const (
 	destinationsSlashUsage      = "usage: /destinations [list | revoke <id> | clear]"
 )
 
+// destinationsHelp is what golem destinations -h prints: the subcommand has no
+// flags, so the flag package's own usage would be an empty header.
+const destinationsHelp = `Usage of golem destinations:
+  golem destinations [list]
+      list the remote model destinations remembered with "a"
+  golem destinations revoke <id>
+      forget one of them
+  golem destinations clear
+      forget all of them, or reset a store golem cannot read
+A golem session that is already running keeps its access; use /destinations there.
+`
+
 // runDestinations implements `golem destinations list | revoke <id> | clear`
 // without any network I/O. Flag parse failures never echo argv values.
 func runDestinations(ctx context.Context, args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("golem destinations", flag.ContinueOnError)
+	fs.Usage = func() {
+		_, _ = io.WriteString(fs.Output(), destinationsHelp)
+	}
 	if err := parseQuietly(fs, args, errOut); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return err
@@ -121,7 +136,10 @@ func handleDestinations(ctx context.Context, out io.Writer, sess *replSession, f
 			return
 		}
 		removed, found, err := store.Revoke(ctx, id)
-		if err != nil {
+		// Invalidate live authority even if the post-publication directory sync
+		// returned errDestTrustDurability, since the record is already gone.
+		revokedLive := found && sess.invalidateLiveDestination(removed)
+		if err != nil && !found {
 			_, _ = fmt.Fprintln(out, "destinations revoke failed: "+describeFailure(err).line("the saved destination trust store could not be updated"))
 			return
 		}
@@ -129,7 +147,6 @@ func handleDestinations(ctx context.Context, out io.Writer, sess *replSession, f
 			_, _ = fmt.Fprintln(out, "saved destination not found")
 			return
 		}
-		revokedLive := sess.invalidateLiveDestination(removed)
 		if revokedLive {
 			_, _ = fmt.Fprintf(out, "revoked saved destination %s (%s %s); live session authority invalidated\n",
 				removed.ID, destinationName(removed.Provider), formatRecordBaseURL(removed))
@@ -137,6 +154,7 @@ func handleDestinations(ctx context.Context, out io.Writer, sess *replSession, f
 			_, _ = fmt.Fprintf(out, "revoked saved destination %s (%s %s)\n",
 				removed.ID, destinationName(removed.Provider), formatRecordBaseURL(removed))
 		}
+		writeUnconfirmedDestinationUpdate(out, err)
 	case len(fields) == 2 && fields[1] == "clear":
 		count, cleared, err := store.Clear(ctx)
 		if cleared {
@@ -144,7 +162,7 @@ func handleDestinations(ctx context.Context, out io.Writer, sess *replSession, f
 			// returned errDestTrustDurability, since records are already gone.
 			sess.invalidateAllLiveDestinations()
 		}
-		if err != nil {
+		if err != nil && !cleared {
 			_, _ = fmt.Fprintln(out, "destinations clear failed: "+describeFailure(err).line("the saved destination trust store could not be cleared"))
 			return
 		}
@@ -168,8 +186,17 @@ func handleDestinations(ctx context.Context, out io.Writer, sess *replSession, f
 		default:
 			_, _ = fmt.Fprintln(out, "saved destinations cleared")
 		}
+		writeUnconfirmedDestinationUpdate(out, err)
 	default:
 		_, _ = fmt.Fprintln(out, destinationsSlashUsage)
+	}
+}
+
+// writeUnconfirmedDestinationUpdate reports the error of an update that took
+// effect: the records are gone, but a crash could still bring them back.
+func writeUnconfirmedDestinationUpdate(out io.Writer, err error) {
+	if err != nil {
+		_, _ = fmt.Fprintln(out, "warning: "+describeFailure(err).line("the saved destination trust update could not be confirmed"))
 	}
 }
 
@@ -228,7 +255,7 @@ func (s *replSession) invalidateAllLiveDestinations() bool {
 	revoked := len(s.sessionRemoteGrants) > 0
 	s.sessionRemoteGrants = nil
 	if s.destAdmission != nil {
-		s.destAdmission.revoke()
+		s.destAdmission.revokeWithNote(destinationsClearedNote)
 		revoked = true
 	}
 	return revoked

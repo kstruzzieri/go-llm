@@ -122,9 +122,11 @@ key, the section adds `sends api_key from $NAME` (several: `$A, $B`) or
 `sends a literal api_key`, so
 you see which secret goes where; this extends the #477 consent field set. Each
 remote carries its own state: `needs your OK`, `allowed by -allow-destination`,
-`allowed earlier this session`, `not allowed (needs -allow-destination)`
-where Golem cannot ask, or `not allowed (cleared)`, which `/grants` shows
-after `/grants clear`. The question names exactly the remotes a yes admits:
+`allowed (remembered)`, `allowed earlier this session`,
+`not allowed (needs -allow-destination)` where Golem cannot ask, or
+`not allowed (cleared)`, which `/grants` shows after `/grants clear` or a
+`/destinations` command withdrew access. The question names exactly the remotes
+a yes admits:
 
 ```text
 ── model servers ── where this session's model requests can go ─────────────────
@@ -141,7 +143,13 @@ Remote
 Send data to opencode (remote) during this session? [y/N]
 ```
 
-A remote not covered by `-allow-destination` waits for a yes. Color follows
+A remote not covered by `-allow-destination` waits for a yes. That example loads
+an explicit `-config`, so a yes lasts for the session. In an interactive session
+that uses a Model Profile or your own user `models.json`, the question ends in
+`[y/a/N] (y=session, a=remember)` instead, and `a` saves the answer for later
+interactive sessions; see
+[REPL commands](golem.md#repl-commands) for what a saved answer covers and
+`/destinations` to list or revoke it. Color follows
 `NO_COLOR`, `TERM=dumb` and whether the output is a terminal; only
 `golem index` and the top-level flags also take `-no-color`.
 For scripts and one-shot runs, pre-admit exact destinations with the
