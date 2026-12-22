@@ -2179,7 +2179,8 @@ func TestRecommendationNamesSelector(t *testing.T) {
 		"workspace ROOT (persistence off)\n" +
 		"primary    model recommendation (use case: agent)\n" +
 		"commands   none (inspect profile)\n" +
-		"profile    inspect (default)\n\n" +
+		"profile    inspect (default)\n" +
+		"mode       plan\n\n" +
 		"── details ─────────────────────────────────────────────────────────────────────\n" +
 		"guards: invariants, egress, child_scope_denials (always on; -interceptors adds detectors, secrets, configured secrets, canary)\n" +
 		"no defaults.agent configured; using model recommendation (run will route to the recommended model)\n" +

@@ -15,32 +15,49 @@ Run Golem against a workspace:
 golem -root /path/to/project
 ```
 
-Golem starts in the read-only **Inspect** profile by default (#387). It can inspect files with the four workspace read tools, route through the configured `agent` model chain, and keep a persistent per-workspace session. It mounts no retrieval, embedding route, model memory tools, writes, commands or extension tools; see [Runtime profiles](#runtime-profiles) for what each profile grants and how to opt in. Project guidance found in `AGENTS.md`-style files is excluded until you approve its current snapshot; see [Project-context trust](#project-context-trust).
+In an interactive terminal (TTY), Golem defaults to **Runtime Profile `Trusted`** with **Permission Mode `ask`** (#944, ADR 0003): workspace reads, read-only Git tools, approval-gated writes (`write_file`, `edit_file`), and approval-gated commands (`run_command`, background command tools) are mounted out of the box, with the exclusive checkpoint lease acquired lazily on the first approved mutation, `/undo`, or `/rewind` confirmation so multiple terminals can open the same repository cleanly. Piped non-TTY REPL runs, headless `-p` invocations, and the Go library zero value (`golem.Options{}`) remain fail-closed at the read-only **Inspect** Runtime Profile by default (#387). See [Runtime profiles and Permission Modes](#runtime-profiles) for the full matrix. Project guidance found in `AGENTS.md`-style files is excluded until you approve its current snapshot; see [Project-context trust](#project-context-trust).
 
 ## Runtime profiles
 
-A profile fixes the authority Golem grants the model. There is no in-session profile switch: a different profile means a restart.
+A **Runtime Profile** (`-runtime-profile inspect|trusted`, soft-deprecated alias `-profile`) fixes the immutable authority ceiling Golem grants the model; changing it requires a restart. A **Permission Mode** (`-mode plan|ask|edit|auto` and in-session `/mode [plan|ask|edit|auto]`) controls the reversible operational posture within that ceiling.
 
-| | Inspect (default) | Trusted | Preview |
+| | Inspect (`-runtime-profile inspect`; default for piped/headless/library) | Trusted (default for interactive TTY) | Preview |
 |---|---|---|---|
 | `list`, `glob`, `search`, `read_file` | Yes | Yes | reserved |
 | Read-only Git tools (`git_status`, `git_diff`, `git_log`, `git_show`) | Not mounted | Host runtime only (excluded under `-sandbox seatbelt\|bwrap`, `ScopeGuard`, and AgentFlow) | reserved |
 | `retrieve`, startup auto-index, the embedding route | Not started | Existing defaults (on unless `-no-rag`) | reserved |
 | Model memory tools (`memory_search`, `agent_memory_*`) | Not mounted; `/remember`, `/forget` and `/memories` still work | Existing defaults and flags | reserved |
-| `write_file`, `edit_file`, post-write verification | Refused | `-allow-write` or `/allow-write`, each write approved | reserved |
-| `run_command` and background command tools | Refused | `-allow-exec` or `/allow-exec`, each command approved | reserved |
+| `write_file`, `edit_file`, post-write verification | Refused | Mounted on interactive TTY (lazy checkpoint lease in `ask`/`plan`; eager lease with `-allow-write`, `-mode edit\|auto`, `/mode edit\|auto`, or `/allow-write`) | reserved |
+| `run_command` and background command tools | Refused | Mounted on interactive TTY (approval per command in `ask`/`edit`; keyed auto-approval in `auto`); `-allow-exec` or `/allow-exec` on non-TTY | reserved |
 | MCP, `-delegate`, `-dispatch`, `-rag-db`, extension tools | Refused | Existing flags, with the approval floor described in [least privilege](least-privilege.md#runtime-profiles-387) | reserved |
 | Command runtime | none | the host by default: no sandbox, host filesystem and network authority; `-sandbox seatbelt` or `-sandbox bwrap` confines commands and post-write verification (see [Native command sandbox](#native-command-sandbox--sandbox)) | reserved |
 
-Choose the profile with `-profile inspect|trusted`:
+Choose the Runtime Profile with `-runtime-profile inspect|trusted` (or alias `-profile`, which cannot conflict with `-runtime-profile`):
 
-- **Explicit profile wins.** `-profile inspect` with any Trusted opt-in below is a usage error, never silently promoted to Trusted. `-profile trusted` chooses a ceiling, not an approval: writes and commands still need `-allow-write` / `-allow-exec` (or the matching `/allow-*` command) and each call still needs approval.
-- **No profile means Inspect, unless a legacy opt-in survives.** These flags select Trusted when `-profile` is omitted: `-allow-write`, `-allow-exec`, `-scratch`, `-allow-tool`, `-rag-db`, `-agent-memory` (with a session), `-delegate`, `-dispatch`, `-mcp-stdio`, `-mcp-http`, `-progressive`, `-grounding` and `-sandbox` (any value, `host` included). Startup then shows `trusted (<flag>)` in the golem section's `profile` row; a headless run prints `profile: trusted (selected by <flag>)` under `-v`. `-feedback` selects nothing.
-- **One-shot normalization runs first.** In `-p`, `-allow-write` and `-allow-exec` (and the `-scratch` that goes with them) are dropped, listed under needs attention, and select nothing, so the run stays Inspect; a surviving `-allow-tool` selects Trusted. `-profile inspect -p ... -allow-write` is still a usage error.
-- **AgentFlow modes keep their own tool policy.** `-plan`, `-goal`, `-agentflow-status` and `-agentflow-resume` run as Trusted without a notice, and `-profile` is rejected alongside them.
-- **Preview is reserved.** `-profile preview` exits with `Preview unavailable: staged-workspace runtime requires #388/#389` and starts no session.
+- **Explicit profile wins.** `-runtime-profile inspect` (or `-profile inspect`) freezes the irreversible four-read ceiling and rejects any Trusted opt-in or mutating `-mode edit|auto` (both at startup and via `/mode`).
+- **Interactive TTY vs non-TTY/headless defaults.** Bare interactive TTY `golem` defaults to `Trusted` + `mode: ask`. `-mode plan` on a TTY runs inside `Trusted` (reversible via `/mode ask|edit|auto` and keeping Trusted-host read-only Git tools and `dispatch` via `Turn.ReadOnly = true`), distinct from irreversible `-runtime-profile inspect`. Piped non-TTY REPL runs and headless `-p` remain `Inspect` + `plan` unless explicitly overridden, and `-p` rejects mutating `-mode edit|auto` (use `-allow-tool` for headless mutations).
+- **Legacy opt-ins still select Trusted.** When `-runtime-profile`/`-profile` is omitted on non-TTY/headless runs, these flags select Trusted: `-allow-write`, `-allow-exec`, `-scratch`, `-allow-tool`, `-rag-db`, `-agent-memory` (with a session), `-delegate`, `-dispatch`, `-mcp-stdio`, `-mcp-http`, `-progressive`, `-grounding`, `-sandbox` (any value, `host` included), and `-mode edit|auto`. Startup then shows `trusted (<flag>)` in the golem section's `profile` row; a headless run prints `profile: trusted (selected by <flag>)` under `-v`. `-feedback` selects nothing.
+- **One-shot normalization runs first.** In `-p`, `-allow-write` and `-allow-exec` (and the `-scratch` that goes with them) are dropped, listed under needs attention, and select nothing, so the run stays Inspect; a surviving `-allow-tool` selects Trusted. `-runtime-profile inspect -p ... -allow-write` is still a usage error.
+- **AgentFlow modes keep their own tool policy.** `-plan`, `-goal`, `-agentflow-status` and `-agentflow-resume` run as Trusted without a notice, and `-runtime-profile`, `-profile`, and `-mode` are rejected alongside them.
+- **Preview is reserved.** `-runtime-profile preview` exits with `Preview unavailable: staged-workspace runtime requires #388/#389` and starts no session.
 - **Independent of the profile, `-credential-screen-budget` bounds the credential read before each command.** Default `5s`, range `5s` to `5m`; raise it only for a very large workspace. See [Interceptors and secret detection](#interceptors-and-secret-detection).
-- **`-sandbox` chooses where Trusted commands run.** The default is the host. `-sandbox seatbelt` (macOS) or `-sandbox bwrap` (Linux) runs commands and post-write verification in a native sandbox, and `-sandbox-network denied|allowed` sets its network policy. `-profile inspect` with either flag is a usage error. See [Native command sandbox](#native-command-sandbox--sandbox).
+- **`-sandbox` chooses where Trusted commands run.** The default is the host. `-sandbox seatbelt` (macOS) or `-sandbox bwrap` (Linux) runs commands and post-write verification in a native sandbox, and `-sandbox-network denied|allowed` sets its network policy. `-runtime-profile inspect` with either flag is a usage error. See [Native command sandbox](#native-command-sandbox--sandbox).
+
+### Permission Modes (-mode / /mode)
+
+Permission Mode is stored on the REPL session independently of `approvalGrants`, snapshotted per turn, and switchable mid-session with `/mode [plan|ask|edit|auto]` (calling `/mode` with no arguments prints the active mode):
+
+- **`plan`**: Read-only turn (`Turn.ReadOnly = true`). No write, command, `delegate_code`, or MCP tools execute; workspace reads and Trusted-host read-only tools (`git_*`, `dispatch`, `retrieve`, `memory_search`) stay available. Explicit `plan` turns also remain allowed while an interrupted `/undo` is pending (D5).
+- **`ask`** (interactive TTY default): Prompts interactively for every write, command, verifier, or MCP action.
+- **`edit`**: Auto-approves keyed workspace `write_file` and `edit_file` calls while leaving `verify_command`, `run_command`, and `start_command` prompted.
+- **`auto`**: Auto-approves keyed workspace `write_file`, `edit_file`, `run_command`, `start_command`, and `verify_command`. Entering or starting `auto` on an unsandboxed host (via interactive `-mode auto` or `/mode auto`) requires one explicit `[y/N]` confirmation; non-TTY `-mode auto` on an unsandboxed host fails closed unless `-sandbox seatbelt|bwrap` is selected.
+
+Hard boundaries are never bypassed by `edit` or `auto`: interceptor hard denials, exposed `-strict-approval` (`ApproveFresh`), `harnessFileCall` (harness files with an empty approval key), `stop_command`, `promote_artifact`, and `mcp__*` always prompt or refuse. Mode auto-approvals render sanitized previews (`agent.SanitizePreview`), never mint session grants in `approvalGrants`, record dedicated mode-approval provenance (`ViaGrant = false`, `approval_mode` / `ApprovalMode` / `approvalMode`), and reset `edit`/`auto` back to `ask` on `/new`, `/clear`, and successful `/resume` (`plan` and `ask` are preserved; `/grants clear` does not change mode).
+
+### Checkpoint lease ownership (lazy vs eager)
+
+- **Lazy acquisition** (bare interactive TTY `golem`, `-mode ask`, `-mode plan`): startup reads checkpoint counts through a side-effect-free `sqlitedsn.Snapshot` peek without acquiring the exclusive `.lock` (displaying `checkpoints unavailable` if another writer holds the lease or recovery is pending). The exclusive lease is acquired lazily post-approval / pre-mutation inside `checkpointJournal.Prepare` (or on `/undo` or `/rewind` confirmation), remains retryable if contended, and stays held until process exit once acquired.
+- **Eager acquisition** (`-allow-write`, `-mode edit|auto`, headless write `-allow-tool`, and live transitions into `/mode edit|auto` or `/allow-write`): acquires the exclusive checkpoint lease immediately and fails closed if another Golem process holds it.
 
 An interactive terminal session (stdin and stderr both a terminal) opens with a six-line banner on stderr: a half-block "golem" wordmark over the tagline `coding agent · v<version>`, and the Golem head beside it when the terminal is wide enough. The tagline says `dev` only when the build carries no version; a `go build` from a source checkout shows its pseudo-version (such as `v0.8.1-0.20261129120346-56663223c2f0`), so the head needs a wider terminal. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`, and the banner never shows for piped input, one-shot runs or AgentFlow modes. Startup blocks are separated by one blank line.
 

@@ -377,7 +377,8 @@ func writeAvailableProfiles(out io.Writer, infos []profiles.Info, currentID, def
 func handleProfileDisambiguation(out io.Writer) {
 	_, _ = fmt.Fprintln(out, "/profile is ambiguous between Model Profiles and the Runtime Profile:")
 	_, _ = fmt.Fprintln(out, "  - Model Profiles (providers, models, routing): /use [id] or /use --default <id>")
-	_, _ = fmt.Fprintln(out, "  - Runtime Profile (permissions): restart with -profile inspect or -profile trusted")
+	_, _ = fmt.Fprintln(out, "  - Runtime Profile (authority ceiling): restart with -runtime-profile inspect or -runtime-profile trusted")
+	_, _ = fmt.Fprintln(out, "  - Permission Mode (in-session posture): /mode [plan|ask|edit|auto]")
 }
 
 // handleUse implements REPL `/use`, `/use <id>`, and `/use --default <id>`.

@@ -286,6 +286,9 @@ func buildRunMarkdown(
 			if sp.AutoApproved {
 				notes = append(notes, "auto-approved")
 			}
+			if sp.ApprovalMode != "" {
+				notes = append(notes, "mode: "+sp.ApprovalMode)
+			}
 			if sp.ContentBytes > 0 {
 				notes = append(notes, fmt.Sprintf("%d B", sp.ContentBytes))
 			}

@@ -65,6 +65,10 @@ type ToolResultEvent struct {
 	// budget blocks a grant-approved call. False for prompted approvals and
 	// denials.
 	AutoApproved bool
+	// ApprovalMode mirrors ToolCallRecord.ApprovalMode: the Permission Mode
+	// (e.g. "edit", "auto") that auto-approved this call without a prompt or
+	// session grant (ADR 0003). Distinct from AutoApproved (session grants).
+	ApprovalMode string
 	// Blocked mirrors ToolCallRecord.Blocked (#436). Result is the final
 	// observation the model will see (replaced or annotated), as a private
 	// clone: writing to it does not change State.

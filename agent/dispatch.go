@@ -195,7 +195,7 @@ func (o *Orchestrator) recordResultWithStart(ctx context.Context, res *Result, s
 		if err := tro.OnToolResult(ctx, ToolResultEvent{
 			Step: step, Call: cloneToolCall(call), Effect: cloneEffect(effect), Result: published,
 			Denied: rec.Denied, Invoked: rec.Invoked, Latency: rec.Latency,
-			AutoApproved: rec.AutoApproved, Blocked: rec.Blocked, StartedAt: startedAt,
+			AutoApproved: rec.AutoApproved, ApprovalMode: rec.ApprovalMode, Blocked: rec.Blocked, StartedAt: startedAt,
 		}); err != nil {
 			return false, err
 		}
@@ -322,6 +322,9 @@ func (o *Orchestrator) prepareCall(ctx context.Context, reg *toolRegistry, call 
 			return p, nil
 		}
 		p.rec.AutoApproved = d.ViaGrant
+		if !d.ViaGrant {
+			p.rec.ApprovalMode = d.ViaMode
+		}
 	}
 	if limit, ok := gov.reserveInvocation(name); !ok {
 		p.rec.IsError = true

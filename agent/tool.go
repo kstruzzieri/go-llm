@@ -142,6 +142,11 @@ type ApprovalDecision struct {
 	// session grant and no prompt was shown. Dispatch records it as
 	// AutoApproved on the run record and the tool-result event.
 	ViaGrant bool
+	// ViaMode names the Permission Mode (e.g. "edit", "auto") that
+	// auto-approved this call without a prompt or session grant (ADR 0003).
+	// Empty for prompted, grant, headless, or denied decisions. Distinct from
+	// ViaGrant: mode auto-approvals always keep ViaGrant false.
+	ViaMode string
 }
 
 // KeyedApprover is optionally implemented by an Approver that understands

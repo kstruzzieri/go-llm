@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -151,12 +152,46 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		return
 	}
 	if sess.allowWrite {
+		// ADR 0003: a live /allow-write transition on a session whose write
+		// tools were mounted with a lazy checkpoint journal acquires the
+		// exclusive checkpoint lease eagerly and fails closed if contended.
+		if sess.journal != nil && !sess.journal.acquired() {
+			if !sess.stdinTerminal {
+				_, _ = fmt.Fprintln(out, "/allow-write requires an interactive terminal; for scripted input, start with -allow-write")
+				return
+			}
+			if ferr := sess.journal.fatalErr(); ferr != nil {
+				_, _ = fmt.Fprintln(out, "writes not enabled: "+phaseFailureText(ferr, "the checkpoint journal stopped after an earlier failure")+
+					"; fix the cause, then restart golem to enable writes")
+				return
+			}
+			receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+			if err := sess.journal.ensureAcquired(ctx, receipt); err != nil {
+				_, _ = fmt.Fprintln(out, "writes not enabled: checkpoint store: "+describeFailure(err).line("it could not be opened"))
+				return
+			}
+			sess.refreshCheckpoints(ctx)
+			_, _ = fmt.Fprintln(out, "writes enabled (checkpoint lease acquired; /auto-edits, /undo, /checkpoints available)")
+			if sess.undoPending > 0 {
+				_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /undo resumes it\n", sess.undoPending)
+			} else if sess.undoPending < 0 {
+				_, _ = fmt.Fprintln(out, "an interrupted undo may exist; /undo resumes it")
+			}
+			return
+		}
 		_, _ = fmt.Fprintln(out, "writes already enabled")
 		return
 	}
+	mountWriteTools(ctx, out, sess)
+}
+
+// mountWriteTools mounts write_file/edit_file, acquires the exclusive
+// checkpoint lease eagerly, runs startup recovery, and arms the post-write
+// verifier atomically. Shared by /allow-write and /mode edit|auto.
+func mountWriteTools(ctx context.Context, out io.Writer, sess *replSession) bool {
 	if !sess.stdinTerminal {
 		_, _ = fmt.Fprintln(out, "/allow-write requires an interactive terminal; for scripted input, start with -allow-write")
-		return
+		return false
 	}
 	// fail prints what failed (#917): golem's words for the step, then the
 	// failure view, or the step's fallback. It releases the store when one was
@@ -180,6 +215,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		ownedStore *checkpointStore
 		journal    *checkpointJournal
 		writeTools []agent.Tool
+		recovered  bool
 		err        error
 	)
 	if sess.journal != nil {
@@ -189,35 +225,48 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		if ferr := sess.journal.fatalErr(); ferr != nil {
 			_, _ = fmt.Fprintln(out, "writes not enabled: "+phaseFailureText(ferr, "the checkpoint journal stopped after an earlier failure")+
 				"; fix the cause, then restart golem to enable writes")
-			return
+			return false
+		}
+		if !sess.journal.acquired() {
+			if err := sess.journal.ensureAcquired(ctx, receipt); err != nil {
+				fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
+				return false
+			}
+			recovered = true
 		}
 		journal = sess.journal
-		store = journal.store
+		store = journal.currentStore()
+		if store == nil {
+			fail(turnLine{"checkpoint store: ", "it could not be opened"}, errors.New("golem: checkpoint store closed"), nil)
+			return false
+		}
 		writeTools = agenttools.NewMutatingTools(journal.ws, journal)
 	} else {
 		store, err = openCheckpointStoreFn(ctx, sess.env(), sess.root)
 		if err != nil {
 			fail(turnLine{"checkpoint store: ", "it could not be opened"}, err, nil)
-			return
+			return false
 		}
 		ownedStore = store
 		writeTools, journal, err = buildWriteTools(sess.root, store, sess.env(), receipt)
 		if err != nil {
 			fail(turnLine{"", "the write tools could not be built"}, err, ownedStore)
-			return
+			return false
 		}
 	}
 	// Recovery is durable and one-shot (each interrupted turn is sealed into
 	// a checkpoint as it is recovered) and reports each result NOW: a later
 	// failure must not hide work a retry can never rediscover.
-	if err := journal.recoverStartup(ctx, receipt); err != nil {
-		fail(turnLine{"checkpoint recovery: ", "it did not finish"}, err, ownedStore)
-		return
+	if !recovered {
+		if err := journal.recoverStartup(ctx, receipt); err != nil {
+			fail(turnLine{"checkpoint recovery: ", "it did not finish"}, err, ownedStore)
+			return false
+		}
 	}
 	sum, err := store.countSummary(ctx)
 	if err != nil {
 		fail(turnLine{"checkpoint state: ", "it could not be read"}, err, ownedStore)
-		return
+		return false
 	}
 	// #347: .golem.json is read only once writes are enabled, as at startup.
 	// A repository mistake is a notice; a policy failure, or a command the
@@ -228,11 +277,11 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	reason, vline := notice.text, partsText(notice.problem.headline)
 	if err != nil {
 		fail(turnLine{"verifier: ", "the post-write verifier could not be set up"}, err, ownedStore)
-		return
+		return false
 	}
 	if err := sess.verifier.Accepts(verifier); err != nil {
 		fail(turnLine{"verifier: ", "the verify command does not match the session root or sandbox policy"}, err, ownedStore)
-		return
+		return false
 	}
 	// Derived from the LIVE inputs: a fresh struct would erase the other
 	// capability and every other fragment.
@@ -240,7 +289,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 	next.allowWrite = true
 	if err := sess.mount(sess.mountAt, writeTools, next); err != nil {
 		fail(turnLine{"runtime: ", "the write tools could not be installed"}, err, ownedStore)
-		return
+		return false
 	}
 	sess.writeToolCount = len(writeTools)
 	if ownedStore != nil {
@@ -280,6 +329,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 		// outcomes, so promotion stays as it was.
 		_, _ = fmt.Fprintln(out, "scratch: promote_artifact stays unavailable (bound at startup; restart with -allow-exec -scratch -allow-write)")
 	}
+	return true
 }
 
 // disarmLateExec stops the late manager's REPL-context binding. main.go's
@@ -337,15 +387,21 @@ func handleAllowExec(ctx context.Context, out io.Writer, sess *replSession, fiel
 		_, _ = fmt.Fprintln(out, "exec already enabled")
 		return
 	}
+	mountExecTools(ctx, out, sess)
+}
+
+// mountExecTools mounts foreground and background command tools atomically.
+// Shared by /allow-exec and /mode auto.
+func mountExecTools(ctx context.Context, out io.Writer, sess *replSession) bool {
 	if !sess.stdinTerminal {
 		_, _ = fmt.Fprintln(out, "/allow-exec requires an interactive terminal; for scripted input, start with -allow-exec")
-		return
+		return false
 	}
 	// The session's frozen policy, the one startup used (#576).
 	manager, execTools, err := buildExecMountFn(sess.root, sess.sandbox, agenttools.ExecToolsOptions{CredentialScreenBudget: sess.screenBudget})
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "exec not enabled: "+describeFailure(err).line("the command tools could not be built"))
-		return
+		return false
 	}
 	// Derived from the LIVE inputs, inserted after any mounted write tools so
 	// either enable order ends in the startup order.
@@ -354,7 +410,7 @@ func handleAllowExec(ctx context.Context, out io.Writer, sess *replSession, fiel
 	if err := sess.mount(sess.mountAt+sess.writeToolCount, execTools, next); err != nil {
 		manager.Shutdown()
 		_, _ = fmt.Fprintln(out, "exec not enabled: runtime: "+describeFailure(err).line("the command tools could not be installed"))
-		return
+		return false
 	}
 	sess.bgManager, sess.lateManager, sess.allowExec = manager, manager, true
 	// #346 host-lifetime parity: ctx is replCtx in production, so an idle
@@ -369,4 +425,5 @@ func handleAllowExec(ctx context.Context, out io.Writer, sess *replSession, fiel
 		sess.notice(commandsLine(ep, sess.stdinTerminal, sess.noticeStyle))
 		sess.notice(renderPermissions(ep))
 	}
+	return true
 }

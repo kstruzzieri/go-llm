@@ -166,8 +166,9 @@ func TestHeadlessCommandsLineEmphasis(t *testing.T) {
 	})
 }
 
-// A late /allow-exec on a terminal REPL prints its commands notice in the
-// stderr style the startup view stored: yellow bold on the host runtime.
+// Under ADR 0003, an interactive terminal Trusted REPL mounts command tools
+// out of the box and discloses the unsandboxed host runtime in yellow bold in
+// the startup golem section; /allow-exec confirms commands are already enabled.
 func TestLateMountCommandsNoticeOnTerminal(t *testing.T) {
 	cfg, _ := spacingConfig(t)
 	p := openPTY(t)
@@ -180,17 +181,18 @@ func TestLateMountCommandsNoticeOnTerminal(t *testing.T) {
 	if code := r.wait(); code != 0 {
 		t.Fatalf("exit = %d\nterminal:\n%q", code, r.norm())
 	}
-	if !strings.Contains(readFile(t, stdout.Name()), "exec enabled") {
-		t.Fatalf("the mount did not succeed:\n%s", readFile(t, stdout.Name()))
+	if !strings.Contains(readFile(t, stdout.Name()), "exec already enabled") {
+		t.Fatalf("expected exec already enabled on interactive TTY Trusted:\n%s", readFile(t, stdout.Name()))
 	}
-	if want := "commands: \x1b[1;33m" + hostDisclosure + "\x1b[0m"; !strings.Contains(r.norm(), want) {
+	if want := "\x1b[1;33m" + hostDisclosure + "\x1b[0m"; !strings.Contains(r.norm(), want) {
 		t.Errorf("no emphasized %q on the terminal:\n%q", want, r.norm())
 	}
 }
 
-// /allow-write needs a terminal: after it mounts, /status shows its tools
-// once, from the live permissions, and the interrupted undo the mount
-// counted.
+// Under ADR 0003, an interactive terminal Trusted session starts with a lazy
+// checkpoint lease (showing "checkpoints unavailable" when an interrupted undo
+// is staged), and /allow-write acquires the exclusive lease eagerly so /status
+// then shows the interrupted undo count and keeps write_file mounted once.
 func TestStatusLiveValuesOnceAllowWrite(t *testing.T) {
 	cfg, _ := spacingConfig(t)
 	data, root := t.TempDir(), t.TempDir()
@@ -211,15 +213,18 @@ func TestStatusLiveValuesOnceAllowWrite(t *testing.T) {
 		t.Fatalf("exit = %d\nstderr:\n%s", code, readFile(t, stderr.Name()))
 	}
 	seg := statusSegments(readFile(t, stdout.Name()))
-	if len(seg) < 3 || !strings.Contains(seg[1], "writes enabled (approval per change") {
-		t.Fatalf("the mount did not succeed:\n%s", readFile(t, stdout.Name()))
+	if len(seg) < 3 || !strings.Contains(seg[1], "writes enabled (checkpoint lease acquired") {
+		t.Fatalf("the eager lease acquisition did not succeed:\n%s", readFile(t, stdout.Name()))
 	}
-	if strings.Contains(seg[0], "write_file") || strings.Count(seg[2], "write_file") != 1 {
+	if strings.Count(seg[0], "write_file") != 1 || strings.Count(seg[2], "write_file") != 1 {
 		t.Errorf("write tools before and after /allow-write:\n%s\n----\n%s", seg[0], seg[2])
 	}
 	const undo = "an interrupted undo exists (1 checkpoint(s)); /undo resumes it"
-	if strings.Contains(seg[0], undo) || strings.Count(statusBlock(seg[2], "── golem"), undo) != 1 {
-		t.Errorf("the undo note before and after /allow-write:\n%s\n----\n%s", seg[0], seg[2])
+	if !strings.Contains(seg[0], "checkpoints unavailable") || strings.Contains(seg[0], undo) {
+		t.Errorf("before /allow-write, expected checkpoints unavailable without live undo note:\n%s", seg[0])
+	}
+	if strings.Count(statusBlock(seg[2], "── golem"), undo) != 1 || strings.Contains(statusBlock(seg[2], "── golem"), "checkpoints unavailable") {
+		t.Errorf("after /allow-write, expected live undo note once without unavailable note:\n%s", seg[2])
 	}
 }
 
