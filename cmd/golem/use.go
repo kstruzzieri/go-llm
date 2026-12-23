@@ -208,6 +208,7 @@ func profileLoadRefusal(id profiles.ID, err error, fromSavedActive bool) error {
 // always take precedence, and defaults that would widen the resolved Runtime
 // Profile, sandbox, or AgentFlow mode are suppressed with visible notices.
 func applyGolemDefaults(f flags, cfg *config.Config, profile golemruntime.Profile, sandbox agenttools.SandboxConfig) (flags, []attentionEntry) {
+	f.warnTokens, f.warnCostUSD = resolveUsageGuardrails(f, cfg)
 	if cfg == nil || cfg.Golem == nil {
 		return f, nil
 	}
@@ -588,6 +589,20 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		return
 	}
 
+	// Discovery and the capability checks below are model traffic, so the index
+	// yields as it does for a goal (#946). Contention is forced on because the
+	// candidate can share a host with the running index that the current
+	// profile's chat does not; a switch that succeeds replaces that job, and
+	// the recompute restores the truth either way.
+	sess.turnGate.SetContended(true, nil, nil, nil)
+	defer sess.recomputeTurnGateContention()
+	endTurn, gateErr := sess.turnGate.BeginTurn(ctx)
+	if gateErr != nil {
+		_, _ = io.WriteString(out, refusalText(ctx, sess, "profile unchanged: ", "the background index could not yield", callerSwitchRefused, gateErr))
+		return
+	}
+	defer endTurn()
+
 	backendRes, err := resolveBackend(ctx, eff.Config(), backendResolveOpts{
 		flagBaseURL:    mergedFlags.baseURL,
 		flagSet:        mergedFlags.baseURLSet,
@@ -635,6 +650,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		ProbeUsageObserver: func(k provider.ModelKey, u provider.Usage) {
 			sess.usage.addSide("probe", k.String(), u)
 		},
+		SlotProbeGate: sess.turnGate.TryAcquireProbe,
 	})
 	if err != nil {
 		_, _ = io.WriteString(out, refusalText(ctx, sess, "profile unchanged: ", "provider bootstrap failed", callerSwitchRefused, err))
@@ -771,6 +787,50 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		}
 		problems = append(problems, sess.startup.switchProvider(pf, prep.outcomes, repairs())...)
 	}
+	// Update contention state before rebindRetrieval restarts the background
+	// index job so the restarted job sees the new profile's contention state.
+	sess.lazyPreflight.markDone()
+	sess.dispatchChain = slices.Clone(dchain)
+	sess.delegateChain = slices.Clone(delegateChain)
+	if indexing {
+		sess.autoIndexEmbChain = slices.Clone(embChain)
+		if mergedFlags.progressive {
+			sess.autoIndexSummarizeChain = slices.Clone(summarizeRoute.Chain)
+		} else {
+			sess.autoIndexSummarizeChain = nil
+		}
+	} else {
+		sess.autoIndexEmbChain = nil
+		sess.autoIndexSummarizeChain = nil
+	}
+	if sess.turnGate != nil && candidateBundle.Effective != nil {
+		var fgChains, bgChains [][]string
+		if prep.plan.useRecommend {
+			fgChains = append(fgChains, nil)
+		} else if len(prep.plan.chain) > 0 {
+			fgChains = append(fgChains, prep.plan.chain)
+		}
+		if mergedFlags.dispatch {
+			if len(dchain) > 0 {
+				fgChains = append(fgChains, dchain)
+			} else if prep.plan.useRecommend {
+				fgChains = append(fgChains, nil)
+			}
+		}
+		if mergedFlags.delegate && len(delegateChain) > 0 {
+			fgChains = append(fgChains, delegateChain)
+		}
+		if len(sess.autoIndexEmbChain) > 0 {
+			bgChains = append(bgChains, sess.autoIndexEmbChain)
+		}
+		if len(sess.autoIndexSummarizeChain) > 0 {
+			bgChains = append(bgChains, sess.autoIndexSummarizeChain)
+		}
+		fgKeys, fgWildcards := foregroundModelKeys(candidateBundle.Effective.Config(), fgChains)
+		bgKeys := backgroundModelKeys(candidateBundle.Effective.Config(), bgChains)
+		sess.turnGate.SetContended(detectSameHostContention(candidateBundle.Effective.Config(), fgChains, bgChains), fgKeys, fgWildcards, bgKeys)
+	}
+
 	// Before the revoke below: the old index job is joined first, so it never
 	// reports the closed gate as an indexing failure.
 	target := indexTarget{cfg: candidateBundle.Config, router: candidateBundle.Router, embChain: embChain}
@@ -815,6 +875,9 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 
 	sess.selection = nextSel
 	sess.routes = routes
+	sess.recomputeTurnGateContention()
+	sess.warnTokens = mergedFlags.warnTokens
+	sess.warnCostUSD = mergedFlags.warnCostUSD
 	sess.activeRoute = 0
 	sess.dispatchRoute = dispatchSlot
 	sess.tools = nextTools

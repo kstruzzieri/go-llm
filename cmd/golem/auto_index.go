@@ -46,20 +46,25 @@ func probeAutoIndexEmbedder(ctx context.Context, embedder rag.Embedder, model st
 // set: expectedVectorSpaces(cfg) and embeddingChain(cfg) return the identical
 // chain, so no separate expected field is carried.
 type autoIndexJob struct {
-	root        string
-	dbPath      string
-	workspaceID string
-	cfg         *config.Config
-	router      *provider.Router
-	embedder    rag.Embedder
-	embChain    []string
-	weighter    rag.BehavioralWeighter
-	progressive bool
-	summarize   rag.SourceSummaryGenerator
-	recorder    *evidenceRecorder // -grounding evidence capture; nil => no capture
-	usage       *usageLedger      // query embeddings of each published generation; nil records nothing
-	ready       *readyRetrieve
-	notice      func(string)
+	root          string
+	dbPath        string
+	workspaceID   string
+	cfg           *config.Config
+	router        *provider.Router
+	embedder      rag.Embedder
+	probeEmbedder rag.Embedder // unwrapped embedder for probe after turnGate admission (#946)
+	embChain      []string
+	weighter      rag.BehavioralWeighter
+	progressive   bool
+	summarize     rag.SourceSummaryGenerator
+	recorder      *evidenceRecorder // -grounding evidence capture; nil => no capture
+	usage         *usageLedger      // query embeddings of each published generation; nil records nothing
+	ready         *readyRetrieve
+	gate          *turnGate // optional same-host contention coordinator (#946)
+	// yield, when set, reports whether an unreachable embedding server should
+	// end the job quietly because a deferred preflight will start it again.
+	yield  func() bool
+	notice func(string)
 
 	// openRetriever is a test seam: nil selects the real buildGatedRetriever
 	// over cfg/router; tests inject a fake because buildGatedRetriever needs
@@ -83,12 +88,22 @@ type indexTarget struct {
 type autoIndexRunner struct {
 	launch func(indexTarget) (stop func())
 	halt   func()
+	target indexTarget // what the last job ran over
 }
 
 // start replaces the running job, if any, with one over t.
 func (r *autoIndexRunner) start(t indexTarget) {
 	r.stop()
+	r.target = t
 	r.halt = r.launch(t)
+}
+
+// restart runs the last job again. Safe on nil and when none ever ran.
+func (r *autoIndexRunner) restart() {
+	if r == nil || r.halt == nil {
+		return
+	}
+	r.start(r.target)
 }
 
 // stop cancels and joins the running job. Safe on nil and when none runs.
@@ -134,6 +149,15 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 	if len(job.embChain) == 0 {
 		return fail(errors.New("no embedding chain configured"))
 	}
+	if job.gate != nil {
+		job.gate.SetBackgroundRunning(true)
+		defer job.gate.SetBackgroundRunning(false)
+		// Defer the entire initial auto-index job before acquiring the writer
+		// lease or starting the 30s embed probe timeout (#946).
+		if err := job.gate.WaitStartupQuiet(ctx); err != nil {
+			return err
+		}
+	}
 	contended := false
 	lease, err := acquireIndexWriterLease(job.dbPath)
 	if errors.Is(err, errIndexWriterLeaseHeld) {
@@ -157,8 +181,28 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 		return nil
 	}
 	// Probe before any filesystem scan: failure preserves the active generation.
-	actualVectorSpace, err := probeAutoIndexEmbedder(ctx, job.embedder, job.embChain[0])
+	// Acquire the turnGate slot BEFORE starting autoIndexProbeTimeout (30s) so
+	// waiting behind an active foreground turn + cooldown cannot expire the probe (#946).
+	probeEmb := job.probeEmbedder
+	if probeEmb == nil {
+		probeEmb = job.embedder
+	}
+	var releaseProbe func()
+	if job.gate != nil && job.probeEmbedder != nil {
+		var gerr error
+		releaseProbe, gerr = job.gate.AcquireBackground(ctx)
+		if gerr != nil {
+			return gerr
+		}
+	}
+	actualVectorSpace, err := probeAutoIndexEmbedder(ctx, probeEmb, job.embChain[0])
+	if releaseProbe != nil {
+		releaseProbe()
+	}
 	if err != nil {
+		if ctx.Err() == nil && job.yield != nil && job.yield() {
+			return err
+		}
 		return fail(err)
 	}
 

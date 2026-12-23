@@ -130,22 +130,30 @@ func routedModel(oc *provider.RouteOutcome) string {
 	return oc.ActualModel.String()
 }
 
-// addRun records one finished agent run on any exit path.
-func (l *usageLedger) addRun(res agent.Result) {
-	if l == nil {
-		return
-	}
+// collectTurnUsageBuckets folds one turn's parent steps and optional
+// descendant usage into per-model buckets using the same clamping and
+// reliability rules shared by /context and per-turn footers (#946).
+func collectTurnUsageBuckets(steps []agent.StepRecord, descendants *provider.Usage) map[string]*modelUsage {
 	run := make(map[string]*modelUsage)
-	for _, st := range res.Steps {
+	for _, st := range steps {
 		model := routedModel(st.RouteOutcome)
 		if model == "" {
 			model = unknownBucket
 		}
 		bucket(run, model).add(st.Response.Usage, true)
 	}
-	if d := res.DescendantUsage; d != nil {
-		bucket(run, childrenBucket).add(*d, false)
+	if descendants != nil {
+		bucket(run, childrenBucket).add(*descendants, false)
 	}
+	return run
+}
+
+// addRun records one finished agent run on any exit path.
+func (l *usageLedger) addRun(res agent.Result) {
+	if l == nil {
+		return
+	}
+	run := collectTurnUsageBuckets(res.Steps, res.DescendantUsage)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.byModel == nil {
@@ -317,4 +325,94 @@ func priceLookup(in map[provider.ModelKey]config.ModelPrice) map[string]*config.
 		out[k.String()] = &p
 	}
 	return out
+}
+
+// formatCompactTokens formats a non-negative token count concisely for
+// per-turn footers and guardrail notices (for example "42", "324k", "1.2M").
+func formatCompactTokens(n int) string {
+	if n < 0 {
+		n = 0
+	}
+	switch {
+	case n >= 999_500:
+		if n%1_000_000 == 0 {
+			return fmt.Sprintf("%dM", n/1_000_000)
+		}
+		if n < 1_000_000 {
+			return "1M"
+		}
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 9_950:
+		return fmt.Sprintf("%dk", (n+500)/1000)
+	case n >= 1_000:
+		if n%1000 == 0 {
+			return fmt.Sprintf("%dk", n/1000)
+		}
+		return fmt.Sprintf("%.1fk", float64(n)/1e3)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+// formatTurnFooterMetrics renders the per-turn token, cache, cost, and
+// reliability metrics segment ("324k tok · cache 78% · ~$0.42") using the same
+// clamping, reporting, child-coverage, reliability, and pricing rules as
+// usageLedger (/context) (#946).
+func formatTurnFooterMetrics(res agent.Result, prices map[string]*config.ModelPrice) string {
+	run := collectTurnUsageBuckets(res.Steps, res.DescendantUsage)
+	total := sumUsage(run)
+
+	tokSegment := formatCompactTokens(total.Prompt+total.Completion) + " tok"
+
+	reported := total.CachedReportedRequests > 0 || total.ChildCacheReported
+	cacheSegment := "cache n/a"
+	if reported {
+		pct := 0
+		if total.Prompt > 0 {
+			pct = total.Cached * 100 / total.Prompt
+		}
+		cacheSegment = fmt.Sprintf("cache %d%%", pct)
+		if total.CachedReportedRequests < total.Requests {
+			cacheSegment += fmt.Sprintf(" (%d/%d reported)", total.CachedReportedRequests, total.Requests)
+		}
+	}
+	unreliable := total.UnreliableRequests
+	if c := run[childrenBucket]; c != nil {
+		if c.Prompt > 0 {
+			cacheSegment += " (child coverage unknown)"
+		}
+		unreliable += min(c.UnreliableRequests, 1) - c.UnreliableRequests
+	}
+
+	var (
+		cost          float64
+		hasPriced     bool
+		hasUnpriced   bool
+		hasUnreliable bool
+	)
+	for model, u := range run {
+		p := prices[model]
+		switch {
+		case p == nil:
+			hasUnpriced = true
+		case u.UnreliableRequests > 0:
+			hasUnreliable = true
+		default:
+			cost += costUSD(*u, p)
+			hasPriced = true
+		}
+	}
+	costSegment := "cost n/a"
+	if hasPriced {
+		costSegment = "~" + formatUSD(cost)
+		if hasUnpriced || hasUnreliable {
+			costSegment += " (partial)"
+		}
+	}
+
+	parts := []string{tokSegment, cacheSegment, costSegment}
+	if unreliable > 0 {
+		parts = append(parts, fmt.Sprintf("usage unreliable (%d)", unreliable))
+	}
+	return strings.Join(parts, " · ")
 }

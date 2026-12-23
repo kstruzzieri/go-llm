@@ -36,6 +36,7 @@ const (
 	ToolErrorCapReached
 	RepeatLimitReached
 	Truncated
+	UsageLimitReached
 )
 
 func (s StopReason) String() string {
@@ -52,6 +53,8 @@ func (s StopReason) String() string {
 		return "repeat_limit_reached"
 	case Truncated:
 		return "truncated"
+	case UsageLimitReached:
+		return "usage_limit_reached"
 	default:
 		return "unknown"
 	}
@@ -178,6 +181,12 @@ type Request struct {
 	// extra model call. Returning an error aborts the run with that error. A
 	// nested Run does not inherit it.
 	OnStepCap func(context.Context, StepCapEvent) (StepCapDecision, error)
+	// OnBeforeNextCall, when non-nil, is invoked after tool execution finishes
+	// and before the next model call is issued (#946). Returning
+	// BeforeNextCallStop ends the run cleanly with StopReason
+	// UsageLimitReached and no further model call. Returning an error aborts
+	// the run with that error. A nested Run does not inherit it.
+	OnBeforeNextCall func(context.Context, BeforeNextCallEvent) (BeforeNextCallDecision, error)
 }
 
 // StepCapAction is the decision returned by Request.OnStepCap when a run
@@ -209,6 +218,37 @@ type StepCapDecision struct {
 type StepCapEvent struct {
 	StepsUsed int
 	MaxSteps  int
+}
+
+// BeforeNextCallAction chooses how the orchestrator proceeds when
+// Request.OnBeforeNextCall fires after tool execution and before the next
+// model call (#946).
+type BeforeNextCallAction int
+
+const (
+	// BeforeNextCallContinue proceeds with the next model call.
+	BeforeNextCallContinue BeforeNextCallAction = iota
+	// BeforeNextCallStop ends the run immediately with StopReason
+	// UsageLimitReached and no further model call.
+	BeforeNextCallStop
+)
+
+// BeforeNextCallEvent carries a live, read-only usage snapshot gathered after
+// tool execution and before the next model call (#946).
+type BeforeNextCallEvent struct {
+	// StepsUsed is the number of completed model steps so far in this run.
+	StepsUsed int
+	// Steps is a read-only copy of completed parent step records so callers
+	// can compute per-model usage and reliable priced cost.
+	Steps []StepRecord
+	// DescendantUsage is a mutex-protected live snapshot of descendant token
+	// usage (for example dispatch children), or nil when none was recorded.
+	DescendantUsage *provider.Usage
+}
+
+// BeforeNextCallDecision is returned by Request.OnBeforeNextCall (#946).
+type BeforeNextCallDecision struct {
+	Action BeforeNextCallAction
 }
 
 // Segment tags a message as always-present (Pinned) or compactable (Elastic).

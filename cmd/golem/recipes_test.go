@@ -1273,6 +1273,7 @@ func TestRecipeExecutionHintsMaxStepsAndExplicitCeiling(t *testing.T) {
 				orch:             orch,
 				maxSteps:         tt.sessMaxSteps,
 				maxStepsExplicit: tt.maxStepsExplicit,
+				stdinTerminal:    true,
 				recipes:          map[string]recipe.Recipe{"deep-review": r},
 			}
 			src := newScannerSource(strings.NewReader(tt.input), io.Discard)

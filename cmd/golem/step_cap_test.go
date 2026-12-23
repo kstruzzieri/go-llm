@@ -87,12 +87,13 @@ func newStepCapTestSession(t *testing.T, caller agent.ModelCaller, root string, 
 	}
 	t.Cleanup(func() { _ = rt.Close() })
 	return &replSession{
-		orch:       orch,
-		runtime:    rt,
-		baseSystem: system,
-		maxSteps:   maxSteps,
-		clock:      func() time.Time { return time.Unix(0, 0) },
-		grants:     newApprovalGrants(),
+		orch:          orch,
+		runtime:       rt,
+		baseSystem:    system,
+		maxSteps:      maxSteps,
+		stdinTerminal: true,
+		clock:         func() time.Time { return time.Unix(0, 0) },
+		grants:        newApprovalGrants(),
 	}
 }
 

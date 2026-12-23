@@ -61,6 +61,8 @@ type termIO struct {
 	// answer marks an answer read's window. read sets it on e.rw before the
 	// window binds a Terminal, and each Terminal holds its own copy.
 	answer bool
+	// onInput notifies listeners whenever raw input bytes arrive (#946).
+	onInput func()
 }
 
 // Read refuses, in an answer window whose writes have failed, before reading
@@ -77,7 +79,11 @@ func (t termIO) Read(p []byte) (int, error) {
 			}
 		}
 	}
-	return t.r.Read(p)
+	n, err := t.r.Read(p)
+	if n > 0 && t.onInput != nil {
+		t.onInput()
+	}
+	return n, err
 }
 
 // Write forwards to the output and records the first write error of the current
@@ -306,7 +312,7 @@ func newEditorSource(cfg inputConfig, resize <-chan struct{}, stopResize func(),
 		fallback:    fallback,
 		onInterrupt: cfg.OnInterrupt,
 	}
-	e.rw = termIO{r: e.filter, w: cfg.Out, writeErr: new(atomic.Pointer[error])}
+	e.rw = termIO{r: e.filter, w: cfg.Out, writeErr: new(atomic.Pointer[error]), onInput: cfg.OnInput}
 	e.binding.out = cfg.Out
 	if cfg.UseHistory {
 		e.hist = openGoalHistory(cfg.Getenv, cfg.Root, func(msg string) {
