@@ -43,7 +43,12 @@ func TestStrictWorkspaceExposure(t *testing.T) {
 			strings.Contains(out, grantedApproval) || exists(t, filepath.Join(sess.root, "out.txt")) {
 			t.Fatalf("resume=%v: expected a fresh prompt and no write:\n%s", resume, out)
 		}
-		if got, want := slashOutput(t, sess, "/grants"), "session grants: 1\nexposure: workspace ("+cause+")\n"+suspendedEdits+"\n"; got != want {
+		wantID := "g1"
+		if resume {
+			wantID = "g2"
+		}
+		want := "session grants: 1\nexposure: workspace (" + cause + ")\n" + suspendedEdits + "\n  " + wantID + "  exact        workspace edits\n"
+		if got := slashOutput(t, sess, "/grants"); got != want {
 			t.Fatalf("resume=%v: /grants = %q, want %q", resume, got, want)
 		}
 	}

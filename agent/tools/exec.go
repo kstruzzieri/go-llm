@@ -151,6 +151,10 @@ type execPending struct {
 	// while approvals were suspended (#584); nil runs on the tool's own
 	// backend. Stamped by the owning tool together with sandbox.
 	narrowed *resolvedExecBackend
+	// prefixRealExe is the canonical EvalSymlinks target validated when Plan
+	// emitted a PrefixGrant (ADR 0004). Non-empty causes recheckExecPlan to
+	// re-verify external go executable identity and real path before launch.
+	prefixRealExe string
 }
 
 type execPlanCache struct {
@@ -393,6 +397,8 @@ func (t *RunCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolP
 	if t.scratchRT != nil {
 		p.scratch = t.scratchRT.approval
 	}
+	prefixGrant, prefixRealExe := buildExecPrefixGrant(t.ws, p)
+	p.prefixRealExe = prefixRealExe
 	t.store(ctx, ContentHash(raw), p)
 	// The credential screen's pre-run walk is bounded by its budget, which is
 	// added here and never to the fingerprinted timeout.
@@ -410,6 +416,7 @@ func (t *RunCommand) Plan(ctx context.Context, raw json.RawMessage) (agent.ToolP
 		Effect:      eff,
 		Preview:     renderExecPreview(p, args.Argv[0]),
 		ApprovalKey: execApprovalKeyPrefix + p.scratch.keyComponent + p.sandbox.keyComponent + p.fingerprint,
+		PrefixGrant: prefixGrant,
 	}, nil
 }
 
@@ -480,6 +487,14 @@ func recheckExecPlan(ctx context.Context, ws *Workspace, pp execPending) (execSp
 	path, fi, rerr := resolveExecutable(ws, pp.dir, pp.argv[0], pathFromEnv(pp.env))
 	if rerr != nil || path != pp.path || !os.SameFile(fi, pp.identity) {
 		return execSpec{}, errors.New("executable changed since approval; retry")
+	}
+	if pp.prefixRealExe != "" {
+		rechecked := pp
+		rechecked.path = path
+		rechecked.identity = fi
+		if realExe, ok := validateExternalGoExecutable(rechecked); !ok || realExe != pp.prefixRealExe {
+			return execSpec{}, errors.New("executable changed since approval; retry")
+		}
 	}
 	screen, err := buildOutputScreen(ctx, ws)
 	if err != nil {

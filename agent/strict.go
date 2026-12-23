@@ -60,16 +60,27 @@ type strictApprover struct {
 }
 
 var (
-	_ RiskApprover  = (*strictApprover)(nil)
-	_ KeyedApprover = (*strictApprover)(nil)
+	_ PrefixApprover = (*strictApprover)(nil)
+	_ RiskApprover   = (*strictApprover)(nil)
+	_ KeyedApprover  = (*strictApprover)(nil)
 )
 
-// ApproveWithRisk is dispatch's path: approve prefers it.
+// ApproveWithPrefix is dispatch's preferred path: while clean it delegates to
+// inner with any prefix candidate intact; once exposed it suspends both exact
+// and prefix grants by routing to ApproveFresh (with ViaGrant = false).
+func (g *strictApprover) ApproveWithPrefix(ctx context.Context, call provider.ToolCall, preview, approvalKey string, prefixGrant *ApprovalCandidate, risk RiskReport) (ApprovalDecision, error) {
+	if exp := g.exposure.snapshot(); exp.Exposed() {
+		return g.fresh(ctx, call, preview, approvalKey != "", risk, exp)
+	}
+	return approve(ctx, g.inner, call, preview, approvalKey, prefixGrant, risk)
+}
+
+// ApproveWithRisk serves callers that invoke RiskApprover directly.
 func (g *strictApprover) ApproveWithRisk(ctx context.Context, call provider.ToolCall, preview, approvalKey string, risk RiskReport) (ApprovalDecision, error) {
 	if exp := g.exposure.snapshot(); exp.Exposed() {
 		return g.fresh(ctx, call, preview, approvalKey != "", risk, exp)
 	}
-	return approve(ctx, g.inner, call, preview, approvalKey, risk)
+	return approve(ctx, g.inner, call, preview, approvalKey, nil, risk)
 }
 
 // ApproveKeyed is the verifier's path; while clean it picks keyed or plain

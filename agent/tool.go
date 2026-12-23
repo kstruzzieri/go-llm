@@ -29,6 +29,17 @@ type ToolSpec struct {
 	Parameters  json.RawMessage // JSON Schema
 }
 
+// ApprovalCandidate describes an optional, broader approval grant candidate
+// (such as a bounded command-prefix grant) emitted by a PlanningTool alongside
+// ToolPlan.ApprovalKey (ADR 0004). Key is an opaque structural identity derived
+// only from validated structural inputs (never from Preview); empty Key means
+// no candidate. Label is short human-facing metadata describing the bounded
+// scope, sanitized at the approval boundary.
+type ApprovalCandidate struct {
+	Key   string
+	Label string
+}
+
 // ToolPlan is the narrowed per-call effect plus an optional preview/diff.
 type ToolPlan struct {
 	Effect  Effect
@@ -39,6 +50,10 @@ type ToolPlan struct {
 	// stays presentation-only), and empty means the action is ungrantable:
 	// consumers must always prompt.
 	ApprovalKey string
+	// PrefixGrant is an optional bounded prefix-scoped approval candidate
+	// emitted by tools that support session-only prefix grants (ADR 0004).
+	// Nil (or an empty Key) means no prefix grant is eligible for this call.
+	PrefixGrant *ApprovalCandidate
 }
 
 // ChildScopeDenial is native evidence of refused requests in one scoped dispatch
@@ -155,6 +170,16 @@ type ApprovalDecision struct {
 // PlanningTool or emitted no key — instead of Approve.
 type KeyedApprover interface {
 	ApproveKeyed(ctx context.Context, call provider.ToolCall, preview, approvalKey string) (ApprovalDecision, error)
+}
+
+// PrefixApprover is optionally implemented by an Approver that understands
+// optional prefix-scoped approval candidates alongside the exact structural
+// ApprovalKey and cumulative RiskReport (ADR 0004). Dispatch prefers it over
+// RiskApprover, KeyedApprover, and Approver. prefixGrant is nil when the tool
+// emitted no prefix candidate (or an empty Key); its Label is sanitized via
+// SanitizePreview before delivery while Key passes through byte-identical.
+type PrefixApprover interface {
+	ApproveWithPrefix(ctx context.Context, call provider.ToolCall, preview, approvalKey string, prefixGrant *ApprovalCandidate, risk RiskReport) (ApprovalDecision, error)
 }
 
 func needsApproval(p ApprovalPolicy, c EffectClass) bool {

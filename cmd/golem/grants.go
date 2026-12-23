@@ -1,24 +1,38 @@
 package main
 
-import "sync"
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
 
-// Grant scopes (#341, D12). The grantScope allowlist below is the ONLY source
-// of a scope: authorization requires BOTH a listed tool name AND a matching
-// key, so a future tool that emits (or reuses) another tool's key cannot
-// inherit its grant. #346's background exec consults grantScopeExec.
+	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/internal/promptfence"
+	"github.com/kstruzzieri/go-llm/internal/secretscan"
+)
+
+// Grant scopes (#341, D12, ADR 0004). The grantScope and prefixGrantScope
+// allowlists below are the ONLY sources of a scope: authorization requires
+// BOTH a listed tool name AND a matching key, so a future tool that emits (or
+// reuses) another tool's key cannot inherit its grant. #346's background exec
+// consults grantScopeExec.
 const (
 	grantScopeExec           = "exec"
+	grantScopeExecPrefix     = "exec-prefix"
 	grantScopeFiles          = "files"
 	grantScopeVerify         = "verify"
 	grantScopeProjectContext = "project-context"
 )
 
-// grantScope maps a tool name to its grant scope. Everything not listed is
-// ungrantable (""). start_command (#346) shares the exec scope safely: its
-// exec-bg:v2: key prefix partitions the grant space from run_command's
-// exec:v3: (#442 bound the workspace root; #443 inserts a scr: component
-// when scratch is enabled), so a foreground grant can never authorize a
-// background start. promote_artifact (#443) emits an empty key and stays
+// maxGrantLabelRunes caps rendered session-grant labels to one concise line.
+const maxGrantLabelRunes = 80
+
+// grantScope maps a tool name to its exact/class grant scope. Everything not
+// listed is ungrantable (""). start_command (#346) shares the exec scope
+// safely: its exec-bg:v2: key prefix partitions the grant space from
+// run_command's exec:v3: (#442 bound the workspace root; #443 inserts a scr:
+// component when scratch is enabled), so a foreground grant can never authorize
+// a background start. promote_artifact (#443) emits an empty key and stays
 // ungrantable by construction.
 // stop_command stays OFF the allowlist by frozen contract (every stop
 // prompts); command_status/command_tail never prompt, so they need no scope.
@@ -39,6 +53,69 @@ func grantScope(toolName string) string {
 	return ""
 }
 
+// prefixGrantScope maps a tool name to its command-prefix grant scope
+// (ADR 0004). Only foreground run_command is eligible; start_command,
+// stop_command, verify_command, promote_artifact, write/edit, and mcp__*
+// always return "" and can never consult or create a prefix grant.
+func prefixGrantScope(toolName string) string {
+	if toolName == "run_command" {
+		return grantScopeExecPrefix
+	}
+	return ""
+}
+
+// grantDisplayScope maps an internal grant scope to the user-facing /grants
+// scope column ("exec-prefix" vs "exact").
+func grantDisplayScope(scope string) string {
+	if scope == grantScopeExecPrefix {
+		return grantScopeExecPrefix
+	}
+	return "exact"
+}
+
+func defaultGrantLabel(scope string) string {
+	switch scope {
+	case grantScopeExec:
+		return "command"
+	case grantScopeExecPrefix:
+		return "command prefix"
+	case grantScopeFiles:
+		return "workspace edits"
+	case grantScopeVerify:
+		return "verification command"
+	case grantScopeProjectContext:
+		return "project context"
+	default:
+		return "session grant"
+	}
+}
+
+// sanitizeGrantLabel produces one bounded, control-safe, secret-redacted label
+// for /grants listings and prompt legends. It scans and redacts both before
+// and after its own SanitizePreview pass.
+func sanitizeGrantLabel(label, fallback string) string {
+	raw := promptfence.FlattenLine(strings.TrimSpace(label))
+	if raw == "" {
+		raw = promptfence.FlattenLine(strings.TrimSpace(fallback))
+	}
+	if hits := secretscan.Scan(raw); len(hits) > 0 {
+		raw = secretscan.Redact(raw, hits)
+	}
+	cleaned := agent.SanitizePreview(raw)
+	if hits := secretscan.Scan(cleaned); len(hits) > 0 {
+		cleaned = secretscan.Redact(cleaned, hits)
+	}
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return "session grant"
+	}
+	runes := []rune(cleaned)
+	if len(runes) > maxGrantLabelRunes {
+		return string(runes[:maxGrantLabelRunes-3]) + "..."
+	}
+	return cleaned
+}
+
 // harnessFileCall reports whether a file-tool call planned with the empty
 // key, which write_file and edit_file emit when the tool demanded a human
 // (#725): either the target is an agent instruction or harness configuration
@@ -56,18 +133,35 @@ type grantID struct {
 	scope, key string
 }
 
-// approvalGrants is the session-scoped approval-grant store (#341): the
-// (scope, opaque structural key) pairs the user has approved for the rest of
-// the active session. In-memory only, by contract: grants die with the
+type grantEntry struct {
+	id    string
+	key   grantID
+	label string
+	seq   uint64
+}
+
+// grantRecord is an immutable, sanitized display snapshot of one active session
+// grant returned by approvalGrants.list and approvalGrants.revokeByID.
+type grantRecord struct {
+	id    string
+	scope string
+	label string
+}
+
+// approvalGrants is the session-scoped approval-grant store (#341, ADR 0004):
+// the (scope, opaque structural key) pairs the user has approved for the rest
+// of the active session. In-memory only, by contract: grants die with the
 // session (cleared unconditionally on /new and /clear, on successful /resume,
 // and via /grants clear) and with the process; they are never written to
 // SQLite, history, or config.
 //
-// This store plus agent.KeyedApprover IS the grant contract #346 (background
-// exec) must reuse: consult granted(scope, key) before prompting, add with
-// grant(scope, key), and treat an empty scope or key as permanently
-// ungrantable. The mutex exists for #346's concurrent consumers; today's
-// approval path is serial (dispatch prepare phase), so contention is zero.
+// This store plus agent.KeyedApprover / agent.PrefixApprover IS the grant
+// contract #346 (background exec) and ADR 0004 (prefix grants) reuse: consult
+// granted(scope, key) before prompting, add with grant(scope, key) or
+// grantWithLabel(scope, key, label), and treat an empty scope or key as
+// permanently ungrantable. The mutex exists for #346's concurrent consumers;
+// today's approval path is serial (dispatch prepare phase), so contention is
+// zero.
 //
 // Every method is nil-receiver safe (D9): a nil store means "grants disabled"
 // — the mode the Agentflow author's plan-lock approver runs in — so callers
@@ -80,12 +174,18 @@ type grantID struct {
 // sess.grants only when it is nil, which the main.go construction makes
 // unreachable in production — but a captured pointer is immune either way.
 type approvalGrants struct {
-	mu   sync.Mutex
-	keys map[grantID]struct{}
+	mu     sync.Mutex
+	keys   map[grantID]*grantEntry
+	byID   map[string]*grantEntry
+	nextID uint64
+	seq    uint64
 }
 
 func newApprovalGrants() *approvalGrants {
-	return &approvalGrants{keys: make(map[grantID]struct{})}
+	return &approvalGrants{
+		keys: make(map[grantID]*grantEntry),
+		byID: make(map[string]*grantEntry),
+	}
 }
 
 // granted reports whether (scope, key) holds a session grant. An empty scope
@@ -100,39 +200,96 @@ func (g *approvalGrants) granted(scope, key string) bool {
 	return ok
 }
 
-// grant records a session grant for (scope, key). Empty scope or key is a
-// no-op: structurally ungrantable.
+// grant records a session grant for (scope, key) with its scope's default
+// sanitized label. Empty scope or key is a no-op: structurally ungrantable.
 func (g *approvalGrants) grant(scope, key string) {
-	if g == nil || scope == "" || key == "" {
-		return
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.keys[grantID{scope, key}] = struct{}{}
+	g.grantWithLabel(scope, key, "")
 }
 
-// revoke removes one grant (used by /auto-edits off).
+// grantWithLabel records a session grant for (scope, key) with a sanitized
+// human display label and returns its stable opaque ID (e.g. "g1"). Empty scope
+// or key is a no-op returning "".
+func (g *approvalGrants) grantWithLabel(scope, key, label string) string {
+	if g == nil || scope == "" || key == "" {
+		return ""
+	}
+	cleanLabel := sanitizeGrantLabel(label, defaultGrantLabel(scope))
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.keys == nil {
+		g.keys = make(map[grantID]*grantEntry)
+	}
+	if g.byID == nil {
+		g.byID = make(map[string]*grantEntry)
+	}
+	gid := grantID{scope, key}
+	if existing, ok := g.keys[gid]; ok {
+		if strings.TrimSpace(label) != "" {
+			existing.label = cleanLabel
+		}
+		return existing.id
+	}
+	g.nextID++
+	g.seq++
+	id := fmt.Sprintf("g%d", g.nextID)
+	entry := &grantEntry{
+		id:    id,
+		key:   gid,
+		label: cleanLabel,
+		seq:   g.seq,
+	}
+	g.keys[gid] = entry
+	g.byID[id] = entry
+	return id
+}
+
+// revoke removes one grant by (scope, key) (used by /auto-edits off and
+// project-context replacement).
 func (g *approvalGrants) revoke(scope, key string) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	delete(g.keys, grantID{scope, key})
+	gid := grantID{scope, key}
+	if entry, ok := g.keys[gid]; ok {
+		delete(g.keys, gid)
+		delete(g.byID, entry.id)
+	}
 }
 
-// clear drops every grant (session switch/reset, /grants clear).
+// revokeByID removes a single active grant by its stable opaque ID (used by
+// /grants revoke <id>) without affecting any other grant.
+func (g *approvalGrants) revokeByID(id string) (grantRecord, bool) {
+	if g == nil || id == "" {
+		return grantRecord{}, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	entry, ok := g.byID[id]
+	if !ok {
+		return grantRecord{}, false
+	}
+	delete(g.byID, id)
+	delete(g.keys, entry.key)
+	return grantRecord{id: entry.id, scope: entry.key.scope, label: entry.label}, true
+}
+
+// clear drops every grant (session switch/reset, /grants clear). Monotonic ID
+// generation continues so a stale ID copied before clear cannot revoke a newer
+// grant.
 func (g *approvalGrants) clear() {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.keys = make(map[grantID]struct{})
+	g.keys = make(map[grantID]*grantEntry)
+	g.byID = make(map[string]*grantEntry)
 }
 
-// count reports the number of active grants — /grants visibility only. Keys
-// stay opaque: they are counted, never listed or parsed.
+// count reports the number of active grants. Keys stay opaque and are never
+// exposed.
 func (g *approvalGrants) count() int {
 	if g == nil {
 		return 0
@@ -140,4 +297,33 @@ func (g *approvalGrants) count() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return len(g.keys)
+}
+
+// list returns sanitized snapshots of all active grants in insertion order.
+// Keys remain opaque and are never exposed.
+func (g *approvalGrants) list() []grantRecord {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.keys) == 0 {
+		return nil
+	}
+	entries := make([]*grantEntry, 0, len(g.keys))
+	for _, e := range g.keys {
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].seq < entries[j].seq
+	})
+	out := make([]grantRecord, len(entries))
+	for i, e := range entries {
+		out[i] = grantRecord{
+			id:    e.id,
+			scope: e.key.scope,
+			label: e.label,
+		}
+	}
+	return out
 }
