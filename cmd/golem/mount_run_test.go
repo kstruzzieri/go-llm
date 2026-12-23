@@ -130,7 +130,7 @@ func TestRunRefusesAllowCommandsInDefaultInspect(t *testing.T) {
 			if sess == nil || sess.allowWrite || sess.allowExec {
 				t.Fatalf("session = %+v, want captured with no capability enabled", sess)
 			}
-			want := command + " is unavailable in profile inspect: restart with -profile trusted -" + strings.TrimPrefix(command, "/") + "\n"
+			want := command + " is unavailable in profile inspect: restart with -runtime-profile trusted -" + strings.TrimPrefix(command, "/") + "\n"
 			if got := readRunTestFile(t, stdout); !strings.Contains(got, want) {
 				t.Fatalf("stdout = %q, want it to contain %q", got, want)
 			}

@@ -2179,12 +2179,13 @@ func TestRecommendationNamesSelector(t *testing.T) {
 		"workspace ROOT (persistence off)\n" +
 		"primary    model recommendation (use case: agent)\n" +
 		"commands   none (inspect profile)\n" +
-		"profile    inspect (default)\n\n" +
+		"profile    inspect (default)\n" +
+		"mode       plan\n\n" +
 		"── details ─────────────────────────────────────────────────────────────────────\n" +
 		"guards: invariants, egress, child_scope_denials (always on; -interceptors adds detectors, secrets, configured secrets, canary)\n" +
 		"no defaults.agent configured; using model recommendation (run will route to the recommended model)\n" +
 		"input ceiling: 63488 tokens (chain minimum)\n" +
-		"permissions: profile=inspect tools=read_file,search,glob,list commands=n/a scratch=off verification=none; restart with -profile trusted to enable retrieval, memory tools, writes or commands\n" +
+		"permissions: profile=inspect tools=read_file,search,glob,list commands=n/a scratch=off verification=none; restart with -runtime-profile trusted to enable retrieval, memory tools, writes or commands\n" +
 		"tool-capability check at startup\n" +
 		"  recommended model on lc  inconclusive: the server rejected both test requests; cooldown expires at TIME\n" +
 		"  recommended model on lc  passed\n\n" +

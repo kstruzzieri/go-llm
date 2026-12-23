@@ -691,7 +691,8 @@ func effectClassName(c agent.EffectClass) string {
 // (#443) plus the startup notice line. The nil check on the CONCRETE journal
 // type happens here, before it becomes an interface value: a typed-nil
 // PreparingJournal would register a promotion tool whose every write
-// crashes, so promotion exists exactly when -allow-write built a journal.
+// crashes, so promotion exists exactly when startup built a journal: under
+// -allow-write, or in a terminal Trusted session, whose journal is lazy.
 func scratchExecOptions(scratch bool, journal *checkpointJournal) (agenttools.ExecToolsOptions, string) {
 	var opts agenttools.ExecToolsOptions
 	if !scratch {

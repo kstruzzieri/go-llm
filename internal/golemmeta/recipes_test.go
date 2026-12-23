@@ -8,7 +8,7 @@ import (
 
 func TestReservedSlashCommandsContainsCoreBuiltins(t *testing.T) {
 	cmds := ReservedSlashCommands()
-	for _, want := range []string{"/exit", "/quit", "/help", "/recipes", "/consult", "/status", "/rewind", "/use", "/profile", "/destinations"} {
+	for _, want := range []string{"/exit", "/quit", "/help", "/recipes", "/consult", "/status", "/rewind", "/use", "/profile", "/destinations", "/mode"} {
 		if !slices.Contains(cmds, want) {
 			t.Errorf("ReservedSlashCommands() missing %q", want)
 		}

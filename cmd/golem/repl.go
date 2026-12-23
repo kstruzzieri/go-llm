@@ -37,8 +37,11 @@ import (
 
 // replSession holds the per-process state the REPL needs.
 type replSession struct {
-	// profile is the resolved permission profile the runtime was built with (#387).
-	profile             golemruntime.Profile
+	// profile is the resolved Runtime Profile the runtime was built with (#387).
+	profile golemruntime.Profile
+	// mode is the active session Permission Mode (ADR 0003), stored
+	// independently of approvalGrants and snapshotted per turn.
+	mode                permissionMode
 	cliFlags            flags                                                       // startup normalized CLI flags prior to GolemDefaults merge
 	activeProfileID     profiles.ID                                                 // currently active Model Profile ID, or "" if loaded from models.json/configless
 	capProfileStore     fingerprint.Store                                           // shared fingerprint profile store for /use bundle bootstrap
@@ -736,7 +739,8 @@ func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (di
 func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, opts turnRunOptions) (_ agent.Result, retErr error) {
 	hint := opts.recipeHint
 	execHint := opts.recipeExec
-	turnReadOnly := execHint != nil && execHint.readOnly
+	turnMode := sess.effectiveMode()
+	turnReadOnly := (execHint != nil && execHint.readOnly) || turnMode == modePlan
 	displayMaxSteps, turnMaxSteps := effectiveTurnMaxSteps(sess, execHint)
 
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
@@ -772,6 +776,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		ap.beforeWrite = rend.breakLine
 		ap.grants = sess.grants
 		ap.hostCommands = !nativeSandbox(sess.sandbox)
+		ap.mode = turnMode
 		approver = ap
 	}
 
@@ -937,8 +942,12 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	sess.pressure = &pressureCapture{runID: runID}
 	observer = composeObserver(sess.pressure, nil, observer)
 	var turnInstructions string
-	if turnReadOnly && (sess.allowWrite || sess.allowExec || sess.mcpAttached) {
-		turnInstructions = "This turn is running in read-only mode (recipe read_only: true). Only read-only inspection tools are available; do not attempt to modify files or execute commands."
+	if turnReadOnly && (sess.allowWrite || sess.allowExec || sess.mcpAttached || sess.sysInputs.delegate) {
+		if execHint != nil && execHint.readOnly {
+			turnInstructions = "This turn is running in read-only mode (recipe read_only: true). Only read-only inspection tools are available; do not attempt to modify files or execute commands."
+		} else {
+			turnInstructions = "This turn is running in read-only mode (permission mode: plan). Only read-only inspection tools are available; do not attempt to modify files or execute commands."
+		}
 	}
 	turn := golemruntime.Turn{
 		ThreadID:     threadID,
@@ -958,6 +967,10 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		MaxSteps:          turnMaxSteps,
 		ForeignExposure:   opts.foreignExposure,
 	}
+	wasAcquired := false
+	if tj := sess.turnJournal(); tj != nil {
+		wasAcquired = tj.acquired()
+	}
 	res, runErr := sess.runtime.Run(runCtx, turn, sess.machine.sink())
 	// Seal immediately after Run on every path: writes applied before an
 	// interrupt or provider error must stay undoable. The error is joined
@@ -971,7 +984,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		var sealed sealedCheckpoint
 		sealed, sealErr = tj.sealTurn(ctx)
 		savedCP = footerCheckpoint{ID: sealed.id, Files: sealed.files}
-		if savedCP.ID > 0 {
+		if savedCP.ID > 0 || (!wasAcquired && tj.acquired()) {
 			sess.refreshCheckpoints(ctx)
 		}
 	}
@@ -1263,10 +1276,14 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 	case "/context":
 		handleContext(out, sess, fields)
 	case "/clear":
-		// Reset semantics (#341 D8): approval grants drop unconditionally,
+		// Reset semantics (#341 D8, ADR 0003): approval grants drop and
+		// mutating Permission Modes (edit/auto) reset to ask unconditionally,
 		// before the session branch — under --no-session a live approver can
-		// still hold grants.
+		// still hold grants or an active mutating mode.
 		sess.grants.clear()
+		if sess.resetMutatingMode() {
+			_, _ = fmt.Fprintln(out, "mode reset to ask")
+		}
 		sess.advisory = nil
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
@@ -1282,9 +1299,12 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 		}
 	case "/new":
-		// Session switch (#341 D8): grants never outlive the session they
-		// were given in, with or without conversation persistence.
+		// Session switch (#341 D8, ADR 0003): grants never outlive the session
+		// they were given in, and mutating Permission Modes reset to ask.
 		sess.grants.clear()
+		if sess.resetMutatingMode() {
+			_, _ = fmt.Fprintln(out, "mode reset to ask")
+		}
 		sess.advisory = nil
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
@@ -1334,9 +1354,12 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			_, _ = fmt.Fprintln(out, "resume failed: "+line)
 		} else {
-			// Success only (#341 D8): a failed /resume leaves the active
-			// session — and therefore its grants — untouched.
+			// Success only (#341 D8, ADR 0003): a failed /resume leaves the
+			// active session — and therefore its grants and mode — untouched.
 			sess.grants.clear()
+			if sess.resetMutatingMode() {
+				_, _ = fmt.Fprintln(out, "mode reset to ask")
+			}
 			sess.pressure = nil
 			sess.advisory = nil
 			_, _ = fmt.Fprintln(out, info.line())
@@ -1345,6 +1368,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleConsult(ctx, out, sess, line)
 	case "/model":
 		handleModel(ctx, out, sess, fields)
+	case "/mode":
+		handleMode(ctx, out, sess, fields)
 	case "/use":
 		handleUse(ctx, out, sess, fields)
 	case "/profile":
@@ -1370,6 +1395,13 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "usage: /undo [n]")
 			return "", false
 		}
+		if !sess.journal.acquired() {
+			receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+			if err := sess.journal.ensureAcquired(ctx, receipt); err != nil {
+				_, _ = fmt.Fprintln(out, "undo failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
+				return "", false
+			}
+		}
 		sess.journal.undo(ctx, out, n)
 		// The interrupted-undo and checkpoint-count notes read these counts;
 		// recount even when the undo was interrupted, since that is when an
@@ -1380,7 +1412,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 	case "/checkpoints":
 		if len(fields) != 1 && (len(fields) != 2 || fields[1] != "list") {
 			_, _ = fmt.Fprintln(out, "usage: /checkpoints [list]")
-		} else if sess.journal != nil {
+		} else if sess.journal != nil && sess.journal.acquired() {
 			sess.journal.listCheckpoints(ctx, out)
 		} else if sess.root != "" {
 			listCheckpointsReadOnly(ctx, out, sess.env(), sess.root)
@@ -1426,7 +1458,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		case len(fields) == 2 && fields[1] == "off":
 			sess.grants.revoke(grantScopeFiles, tools.WriteClassApprovalKey)
-			_, _ = fmt.Fprintln(out, "auto-edits: off")
+			_, suspended := strictExposure(ctx, sess)
+			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		default:
 			_, _ = fmt.Fprintln(out, "usage: /auto-edits [on|off]")
 		}
@@ -1460,6 +1493,9 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, "session grants cleared (destination grants revoked)")
 			} else {
 				_, _ = fmt.Fprintln(out, "session grants cleared")
+			}
+			if note := modeApprovalNote(sess); note != "" {
+				_, _ = fmt.Fprintln(out, note)
 			}
 		default:
 			_, _ = fmt.Fprintln(out, "usage: /grants [clear]")
@@ -1512,7 +1548,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 // refreshCheckpoints updates the in-memory checkpoint counts used by startup
 // notes and /status so /status never queries SQLite.
 func (s *replSession) refreshCheckpoints(ctx context.Context) {
-	if s == nil || s.journal == nil {
+	if s == nil || s.journal == nil || !s.journal.acquired() {
 		return
 	}
 	sum, err := s.journal.store.countSummary(context.WithoutCancel(ctx))
@@ -1542,6 +1578,14 @@ func (s *replSession) turnJournal() *checkpointJournal {
 // closeLateMounts releases it on exit and /allow-write reuses it.
 func (s *replSession) ensureCheckpointJournal(ctx context.Context, out io.Writer) error {
 	if s.journal != nil {
+		if s.journal.acquired() {
+			return nil
+		}
+		receipt := func(line string) { _, _ = fmt.Fprintln(out, line) }
+		if err := s.journal.ensureAcquired(ctx, receipt); err != nil {
+			return err
+		}
+		s.refreshCheckpoints(ctx)
 		return nil
 	}
 	store, err := openCheckpointStoreFn(ctx, s.env(), s.root)
@@ -1625,7 +1669,7 @@ func handleRewind(ctx context.Context, out io.Writer, sess *replSession, fields 
 	}
 
 	var browse rewindBrowseResult
-	if sess.journal != nil {
+	if sess.journal != nil && sess.journal.acquired() {
 		var err error
 		browse, err = browseRewindFromStore(ctx, sess.journal.store, sess.journal.verifier)
 		if err != nil {
@@ -1663,7 +1707,7 @@ func handleRewind(ctx context.Context, out io.Writer, sess *replSession, fields 
 			_, _ = fmt.Fprintln(out, "rewind canceled")
 			return
 		}
-		if sess.journal == nil {
+		if sess.journal == nil || !sess.journal.acquired() {
 			if err := sess.ensureCheckpointJournal(ctx, out); err != nil {
 				_, _ = fmt.Fprintln(out, "rewind failed: "+describeFailure(err).line("the checkpoint store could not be opened"))
 				return
@@ -1886,7 +1930,7 @@ func disabledHint(sess *replSession, what, command, flag string) string {
 	if sess.profile == golemruntime.ProfileTrusted {
 		return fmt.Sprintf("%s disabled; run %s or start with %s", what, command, flag)
 	}
-	return fmt.Sprintf("%s disabled in profile %s: restart with -profile trusted %s", what, sess.profile, flag)
+	return fmt.Sprintf("%s disabled in profile %s: restart with -runtime-profile trusted %s", what, sess.profile, flag)
 }
 
 // autoEditState reports the write-class grant as a toggle state. The "a"
@@ -1902,12 +1946,34 @@ func autoEditState(sess *replSession) string {
 // autoEditLine renders autoEditState for output. Under -strict-approval an
 // "on" grant that the conversation's exposure suspends says so (#584): the
 // toggle must never lie.
+//
+// The toggle covers the session grant only. While mode edit or auto approves
+// edits without one, an "off" line says so and names the way to stop it.
 func autoEditLine(sess *replSession, suspended bool) string {
 	state := autoEditState(sess)
-	if state == "on" && suspended {
-		state += " (suspended: this conversation is exposed)"
+	var notes []string
+	if state == "off" {
+		if note := modeApprovalNote(sess); note != "" {
+			notes = append(notes, note)
+		}
+	}
+	if suspended && (state == "on" || len(notes) > 0) {
+		notes = append(notes, "suspended: this conversation is exposed")
+	}
+	if len(notes) > 0 {
+		state += " (" + strings.Join(notes, "; ") + ")"
 	}
 	return "auto-edits: " + state
+}
+
+// modeApprovalNote says that the Permission Mode is approving calls without a
+// session grant, or "" when it is not. /auto-edits and /grants clear end only
+// grants, so both print it: neither may read as "you will be asked again".
+func modeApprovalNote(sess *replSession) string {
+	if m := sess.effectiveMode(); m.isMutating() {
+		return "mode " + string(m) + " still auto-approves; /mode ask stops it"
+	}
+	return ""
 }
 
 // strictExposure is the -strict-approval view of the active conversation
@@ -1949,6 +2015,8 @@ const golemHelp = `commands:
   /tools         list registered tools and their effect class
   /model [set <role|name>]
                  show the selected model chain, ceiling, thinking, and last routed model; set switches the model for the rest of this process
+  /mode [plan|ask|edit|auto]
+                 show or switch the session Permission Mode (plan=read-only, ask=prompt per action, edit=auto-approve workspace edits, auto=auto-approve edits and commands)
   /use [<profile-id> | --default <profile-id>]
                  list Model Profiles, switch the current session's Model Profile, or switch and persist it as the default
   /consult <name> <prompt>

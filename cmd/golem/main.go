@@ -129,8 +129,12 @@ type flags struct {
 
 	consultantsConfig string // -consultants-config: explicit consultants.json path (#382)
 
-	profile    string // -profile: inspect|preview|trusted (#387)
-	profileSet bool   // -profile was passed (distinguishes an explicit empty value)
+	runtimeProfile    string // -runtime-profile: inspect|preview|trusted (ADR 0003)
+	runtimeProfileSet bool   // -runtime-profile was passed
+	profile           string // -profile: soft-deprecated alias for -runtime-profile (#387)
+	profileSet        bool   // -profile was passed (distinguishes an explicit empty value)
+	mode              string // -mode: plan|ask|edit|auto (ADR 0003)
+	modeSet           bool   // -mode was passed
 	// -sandbox host|seatbelt|bwrap and -sandbox-network denied|allowed (#576);
 	// the Set fields distinguish an explicit value (an explicit -sandbox host
 	// still selects Trusted). resolveSandbox turns them into the one policy.
@@ -258,7 +262,9 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.goal, "goal", "", "AgentFlow planning mode (requires AgentFlow 1.x): author and preview a traceable plan, require approval to lock it, then stop")
 	fs.BoolVar(&f.approvePlanLock, "approve-plan-lock", false, "planning mode: print the plan preview and approve the lock without prompting (non-interactive -goal)")
 	fs.StringVar(&f.outputFormat, "output-format", "text", "one-shot mode: stdout format — text (the final answer), json (one golem.result.v1 record), or stream-json (one protocol-v1 event per line, then the same record); requires -p")
-	fs.StringVar(&f.profile, "profile", "", "permission profile: inspect (default, workspace reads only) or trusted; preview is reserved")
+	fs.StringVar(&f.runtimeProfile, "runtime-profile", "", "Runtime Profile ceiling: inspect (workspace reads only) or trusted (interactive TTY default); preview is reserved")
+	fs.StringVar(&f.profile, "profile", "", "deprecated alias for -runtime-profile")
+	fs.StringVar(&f.mode, "mode", "", "Permission Mode: plan (read-only), ask (prompt per write/command; interactive TTY default), edit (auto-approve workspace edits), or auto (auto-approve workspace edits and commands)")
 	fs.StringVar(&f.sandbox, "sandbox", "", "command sandbox for Trusted sessions: host (default), seatbelt (macOS) or bwrap (Linux); fails closed when unavailable; does not confine /consult, git context, MCP servers or the /edit editor")
 	fs.StringVar(&f.sandboxNetwork, "sandbox-network", "", "network policy for -sandbox seatbelt|bwrap: denied (default) or allowed")
 	fs.Var(&f.sandboxReadRoots, "sandbox-read-root", "read-only toolchain directory for -sandbox seatbelt|bwrap commands (repeatable): readable and runnable, never writable; resolved to its canonical spelling at startup; refused if it overlaps the workspace or a credential or data store")
@@ -302,8 +308,12 @@ func parseFlags(args []string) (flags, error) {
 			f.wfProfileSet = true
 		case "workflow-reason":
 			f.wfReasonSet = true
+		case "runtime-profile":
+			f.runtimeProfileSet = true
 		case "profile":
 			f.profileSet = true
+		case "mode":
+			f.modeSet = true
 		case "sandbox":
 			f.sandboxSet = true
 		case "sandbox-network":
@@ -366,6 +376,9 @@ func validateFlags(f flags) error {
 	// First, so a profile error is never shadowed by a later mode check and
 	// always runs before one-shot normalization drops a conflicting flag.
 	if err := validateProfile(f); err != nil {
+		return err
+	}
+	if err := validateModeFlags(f); err != nil {
 		return err
 	}
 	if err := validateSandboxFlags(f); err != nil {
@@ -1155,6 +1168,15 @@ type runHooks struct {
 	// error stops the run before any input is read.
 	afterSessionReady func(*replSession) error
 	closed            func(string)
+	// stdinTerminal overrides realTermOps{}.IsTerminal(stdin) for deterministic
+	// interactive TTY posture tests without requiring a PTY.
+	stdinTerminal *bool
+	// stderrTerminal overrides realTermOps{}.IsTerminal(stderr) for
+	// deterministic startup confirmation tests when stderr is redirected.
+	stderrTerminal *bool
+	// confirmHostAuto overrides the startup [y/N] confirmation reader for
+	// -mode auto on an unsandboxed host.
+	confirmHostAuto func(context.Context, string) (bool, error)
 }
 
 func formatFeedbackReport(report feedbackReport) string {
@@ -1318,8 +1340,16 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		view.problems = append(view.problems, ig.problem())
 	}
-	// #387: resolved after normalization, so a dropped flag selects nothing.
-	profile, profileNotice, profileReason := resolveProfile(f)
+	stdinTerm := stdin != nil && realTermOps{}.IsTerminal(int(stdin.Fd()))
+	if hooks.stdinTerminal != nil {
+		stdinTerm = *hooks.stdinTerminal
+	}
+	interactiveTTY := isREPLMode(f) && stdinTerm
+	// #387 / ADR 0003: resolved after normalization, so a dropped flag selects
+	// nothing; bare interactive TTY REPL defaults to Trusted + ask, while piped
+	// non-TTY REPL and headless -p stay Inspect + plan.
+	profile, profileNotice, profileReason := resolveProfileFor(f, interactiveTTY)
+	resolvedMode := resolveMode(f, profile)
 	view.profileReason = profileReason
 	// #576: the one frozen policy every exec mount, verifier, slot and the
 	// runtime receive; validateFlags already rejected bad values.
@@ -1372,10 +1402,22 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		return runAgentflowStatus(ctx, stdout, root, f.agentflowSrc, f.agentflowEnv, f.jsonOutput)
 	}
 
-	stdinTerm := realTermOps{}.IsTerminal(int(stdin.Fd()))
-	if bannerEligible(f, stdinTerm, realTermOps{}.IsTerminal(int(stderr.Fd()))) {
+	stderrTerm := stderr != nil && realTermOps{}.IsTerminal(int(stderr.Fd()))
+	if hooks.stderrTerminal != nil {
+		stderrTerm = *hooks.stderrTerminal
+	}
+	if bannerEligible(f, stdinTerm, stderrTerm) {
 		// Not a consent surface: a failed write is ignored.
 		_ = spacer.writeBlock(stderr, renderBanner(styleFor(stderr, f.noColor), baseVersion()))
+	}
+
+	// ADR 0003: activating -mode auto on an unsandboxed host requires one
+	// explicit [y/N] confirmation BEFORE contacting providers or acquiring
+	// the exclusive checkpoint lease.
+	if isREPLMode(f) && resolvedMode == modeAuto && !nativeSandbox(sandbox) {
+		if err := confirmHostAutoStartup(ctx, stdin, stderr, stdinTerm, stderrTerm, hooks.confirmHostAuto); err != nil {
+			return err
+		}
 	}
 
 	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f, spacer)
@@ -1389,7 +1431,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// headless surface; the classification stops at these pure-config sites —
 	// provider bootstrap, discovery, and probing below stay exit 1 (a provider
 	// failure is never caller misuse).
-	cfg, origin, activeProfileID, err := loadStartupConfig(ctx, f, isREPLMode(f) && stdinTerm)
+	cfg, origin, activeProfileID, err := loadStartupConfig(ctx, f, interactiveTTY)
 	if err != nil {
 		return maybeUsageError(err, headlessExitApplies(f))
 	}
@@ -2187,8 +2229,17 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if aterr != nil {
 		return aterr
 	}
-	buildWrite := f.allowWrite || allowTools.authorized("write_file") || allowTools.authorized("edit_file")
-	buildExec := f.allowExec || allowTools.authorized("run_command") ||
+	// ADR 0003: interactive TTY Trusted sessions mount workspace write and
+	// exec tools out of the box (with a lazy checkpoint lease unless -allow-write
+	// or -mode edit|auto declares immediate write intent). Piped non-TTY REPL
+	// and headless -p mount only what was explicitly requested.
+	ttyTrustedREPL := interactiveTTY && profile == golemruntime.ProfileTrusted
+	effectiveAllowWrite := f.allowWrite || ttyTrustedREPL || (isREPLMode(f) && resolvedMode.isMutating())
+	effectiveAllowExec := f.allowExec || ttyTrustedREPL || (isREPLMode(f) && resolvedMode == modeAuto)
+	eagerCheckpointLease := f.allowWrite || (isREPLMode(f) && resolvedMode.isMutating()) ||
+		allowTools.authorized("write_file") || allowTools.authorized("edit_file")
+	buildWrite := effectiveAllowWrite || allowTools.authorized("write_file") || allowTools.authorized("edit_file")
+	buildExec := effectiveAllowExec || allowTools.authorized("run_command") ||
 		allowTools.authorized("start_command") || allowTools.authorized("stop_command")
 
 	// #372: resources /allow-write and /allow-exec open after startup are
@@ -2223,50 +2274,78 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var verifyCmd *agenttools.VerifyCommand
 	var verifyNotice verifierNotice
 	if buildWrite {
-		// D6: -allow-write fails closed on ANY checkpoint lifecycle failure
-		// (store, lease, migration, recovery, state query, hardening) rather
-		// than silently dropping the #355 durability guarantee.
-		cpStore, cerr := openCheckpointStore(ctx, os.Getenv, root)
-		if cerr != nil {
-			return fmt.Errorf("golem: checkpoint store: %w", cerr)
-		}
-		defer func() { runErr = errors.Join(runErr, checkpointClosed(cpStore.Close())) }()
-		if hooks.afterCheckpointOpen != nil {
-			if err := hooks.afterCheckpointOpen(cpStore); err != nil {
-				return err
+		if eagerCheckpointLease {
+			// D6 / ADR 0003: explicit -allow-write, -mode edit|auto, and
+			// headless write -allow-tool acquire the exclusive checkpoint lease
+			// eagerly and fail closed on any lifecycle failure.
+			cpStore, cerr := openCheckpointStore(ctx, os.Getenv, root)
+			if cerr != nil {
+				return fmt.Errorf("golem: checkpoint store: %w", cerr)
 			}
+			defer func() { runErr = errors.Join(runErr, checkpointClosed(cpStore.Close())) }()
+			if hooks.afterCheckpointOpen != nil {
+				if err := hooks.afterCheckpointOpen(cpStore); err != nil {
+					return err
+				}
+			}
+			wt, j, werr := buildWriteTools(root, cpStore, os.Getenv, receipt)
+			if werr != nil {
+				return werr
+			}
+			if rerr := j.recoverStartup(ctx, receipt); rerr != nil {
+				return checkpointStepError("checkpoint recovery could not finish", "golem: checkpoint recovery: %w", rerr)
+			}
+			sum, ierr := cpStore.countSummary(ctx)
+			if ierr != nil {
+				return checkpointStepError("the checkpoint store could not be read", "golem: checkpoint state: %w", ierr)
+			}
+			undoPending = sum.undoing
+			checkpointSum = sum
+			mounted := wt
+			if !effectiveAllowWrite {
+				mounted = filterAllowedTools(wt, allowTools)
+				gatedMounted = append(gatedMounted, mounted...)
+			}
+			tools = append(tools, mounted...)
+			writeToolCount = len(mounted)
+			journal = j
+		} else {
+			// ADR 0003: bare interactive TTY golem, -mode ask, and -mode plan
+			// mount write tools without acquiring the checkpoint lease at
+			// startup. The lease is acquired lazily post-approval / pre-mutation
+			// inside checkpointJournal.Prepare (or on /undo, /rewind confirm,
+			// /mode edit|auto, or /allow-write) and held until process exit.
+			// Keep undoPending at 0 until the lease is acquired so an
+			// unrecovered store reports only "checkpoints unavailable" at
+			// startup rather than duplicating both notes; beginTurn still
+			// enforces D5 on mutating turns via snapshot peek + Prepare recheck.
+			checkpointSum = peekCheckpointSummary(ctx, os.Getenv, root)
+			writeWS, werr := agenttools.NewWorkspace(root)
+			if werr != nil {
+				return fmt.Errorf("golem: build write tools: %w", werr)
+			}
+			lazyEmit := func(line string) {
+				if sess != nil && sess.notice != nil {
+					sess.notice(line)
+					return
+				}
+				receipt(line)
+			}
+			j := newLazyCheckpointJournal(writeWS, root, os.Getenv, lazyEmit)
+			defer func() { runErr = errors.Join(runErr, checkpointClosed(j.Close())) }()
+			wt := agenttools.NewMutatingTools(writeWS, j)
+			tools = append(tools, wt...)
+			writeToolCount = len(wt)
+			journal = j
 		}
-		wt, j, werr := buildWriteTools(root, cpStore, os.Getenv, receipt)
-		if werr != nil {
-			return werr
-		}
-		if rerr := j.recoverStartup(ctx, receipt); rerr != nil {
-			return checkpointStepError("checkpoint recovery could not finish", "golem: checkpoint recovery: %w", rerr)
-		}
-		sum, ierr := cpStore.countSummary(ctx)
-		if ierr != nil {
-			return checkpointStepError("the checkpoint store could not be read", "golem: checkpoint state: %w", ierr)
-		}
-		undoPending = sum.undoing
-		checkpointSum = sum
-		mounted := wt
-		if !f.allowWrite {
-			mounted = filterAllowedTools(wt, allowTools)
-			gatedMounted = append(gatedMounted, mounted...)
-		}
-		tools = append(tools, mounted...)
-		writeToolCount = len(mounted)
-		journal = j
 
-		// #347: read only here under f.allowWrite and by the REPL's
-		// /allow-write (#372); both are REPL-only, so no other mode ever
-		// touches .golem.json. applyOneShotMode has already cleared allowWrite
-		// for -p, and task, planning and Agentflow modes reject it at
-		// validation. Deliberately
-		// gated on f.allowWrite, NOT buildWrite: a headless -allow-tool run
-		// must not read .golem.json or mount post-write verification —
-		// verify_command is not an -allow-tool name.
-		if f.allowWrite {
+		// #347: read only here under interactive write enablement and by the
+		// REPL's /allow-write (#372); both are REPL-only, so no other mode ever
+		// touches .golem.json. Deliberately gated on effectiveAllowWrite, NOT
+		// buildWrite: a headless -allow-tool run must not read .golem.json or
+		// mount post-write verification — verify_command is not an -allow-tool
+		// name.
+		if effectiveAllowWrite {
 			var verr error
 			if verifyCmd, verifyNotice, verr = buildVerifierFn(root, sandbox, f.screenBudget); verr != nil {
 				return fmt.Errorf("golem: verifier: %w", verr)
@@ -2294,10 +2373,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var bgExecTools []agent.Tool
 	if buildExec {
 		// Scratch policy (#443): frozen at construction. Scratch is interactive,
-		// so its checkpoint journal exists only when -allow-write built it;
-		// promotion is registered exactly when both consents exist. Without
-		// -allow-write, scratch still captures and queries but promote_artifact
-		// is absent.
+		// so its checkpoint journal exists when writes are mounted: always in a
+		// terminal Trusted session (ADR 0003), else only under -allow-write.
+		// Without a journal, scratch still captures and queries but
+		// promote_artifact is absent.
 		execOpts, line := scratchExecOptions(f.scratch, journal)
 		execOpts.CredentialScreenBudget = f.screenBudget
 		scratchLine = line
@@ -2320,7 +2399,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			}
 		}()
 		bgExecTools = et
-		if f.allowExec {
+		if effectiveAllowExec {
 			tools = append(tools, et...)
 		} else {
 			filtered := filterAllowedTools(et, allowTools)
@@ -2362,8 +2441,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// inline sequence used; composeSystem renders them once here and again
 	// on every mid-session mount, with exactly one input changed.
 	sysIn := systemInputs{
-		allowWrite: f.allowWrite,
-		allowExec:  f.allowExec,
+		allowWrite: effectiveAllowWrite,
+		allowExec:  effectiveAllowExec,
 		delegate:   f.delegate,
 		dispatch:   f.dispatch,
 		memory:     memoryEnabled && !f.suppressAutoTools,
@@ -2506,7 +2585,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// as canceled.
 	var orchVerifier agent.Verifier
 	var verifySlot *agenttools.VerifierSlot
-	if isREPLMode(f) || f.allowWrite {
+	if isREPLMode(f) || effectiveAllowWrite {
 		slot, serr := agenttools.NewVerifierSlot(root, sandbox)
 		if serr != nil {
 			return fmt.Errorf("golem: verifier slot: %w", serr)
@@ -2587,6 +2666,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	sess = &replSession{
 		notice:                  func(line string) { _, _ = fmt.Fprintln(stderr, line) },
 		profile:                 profile,
+		mode:                    resolvedMode,
 		cliFlags:                cliFlags,
 		activeProfileID:         activeProfileID,
 		capProfileStore:         profileStore,
@@ -2646,8 +2726,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		configOrigin:            origin,
 		configLoaded:            loaded,
 		stdoutFile:              stdout,
-		allowWrite:              f.allowWrite,
-		allowExec:               f.allowExec,
+		allowWrite:              effectiveAllowWrite,
+		allowExec:               effectiveAllowExec,
 		mcpAttached:             mcpAttached,
 		consultants:             consultants,
 		interceptorsOn:          interceptorsOn,

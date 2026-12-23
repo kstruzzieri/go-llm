@@ -34,9 +34,17 @@ var errInterruptedUndoPending = errors.New("golem: an interrupted undo exists; r
 // quota refusal cancels only the current turn.
 type checkpointJournal struct {
 	ws       *agenttools.Workspace
+	root     string              // canonical workspace root for lazy acquisition (ADR 0003)
+	getenv   func(string) string // env lookup for lazy acquisition; nil => os.Getenv
+	emit     func(string)        // receipt emitter for lazy acquisition inside Prepare
 	store    *checkpointStore
 	signer   signing.Signer
 	verifier signing.Verifier
+
+	// acquireMu serializes lazy store acquisition (ensureAcquired) against
+	// Close and concurrent callers. Lock ordering: prepSem -> acquireMu -> mu.
+	acquireMu     sync.Mutex
+	ownsLazyStore bool
 
 	// prepSem serializes each mutation from Prepare through its Commit/Abort
 	// so DB intent order always equals filesystem write order.
@@ -50,6 +58,7 @@ type checkpointJournal struct {
 	cpID     int64 // 0 = no intent recorded this turn yet
 	fatal    error // first storage/hardening failure; latches until process exit
 	quota    error // quota refusal for this turn; cleared by sealTurn
+	turnErr  error // non-latching turn refusal (e.g. lease contention / interrupted undo); cleared by sealTurn
 
 	// crashAfterRestore, when non-nil, runs after a file's content is
 	// restored but before its progress flag persists. Test seam for the
@@ -59,6 +68,112 @@ type checkpointJournal struct {
 
 func newCheckpointJournal(ws *agenttools.Workspace, store *checkpointStore, signer signing.Signer, verifier signing.Verifier) *checkpointJournal {
 	return &checkpointJournal{ws: ws, store: store, signer: signer, verifier: verifier, prepSem: make(chan struct{}, 1)}
+}
+
+// newLazyCheckpointJournal constructs a durable checkpoint journal whose
+// exclusive checkpoint store and lease are acquired lazily on first approved
+// mutation (inside Prepare), /undo, /rewind confirmation, or live transition
+// into /mode edit|auto or /allow-write (ADR 0003). Once acquired, the lease
+// stays held until Close (process exit).
+func newLazyCheckpointJournal(ws *agenttools.Workspace, root string, getenv func(string) string, emit func(string)) *checkpointJournal {
+	return &checkpointJournal{ws: ws, root: root, getenv: getenv, emit: emit, prepSem: make(chan struct{}, 1)}
+}
+
+func (j *checkpointJournal) env() func(string) string {
+	if j != nil && j.getenv != nil {
+		return j.getenv
+	}
+	return os.Getenv
+}
+
+// acquired reports whether this journal currently owns an open checkpointStore
+// and exclusive workspace lease.
+func (j *checkpointJournal) acquired() bool {
+	return j.currentStore() != nil
+}
+
+func (j *checkpointJournal) currentStore() *checkpointStore {
+	if j == nil {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.store
+}
+
+func (j *checkpointJournal) snapshotHandles() (*checkpointStore, signing.Signer, signing.Verifier) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.store, j.signer, j.verifier
+}
+
+// Close releases the checkpoint store if it was acquired lazily by this
+// journal. Safe to call on an unacquired or eagerly-backed journal (no-op) and
+// safe to call more than once.
+func (j *checkpointJournal) Close() error {
+	if j == nil {
+		return nil
+	}
+	j.acquireMu.Lock()
+	defer j.acquireMu.Unlock()
+	j.mu.Lock()
+	if !j.ownsLazyStore || j.store == nil {
+		j.mu.Unlock()
+		return nil
+	}
+	store := j.store
+	j.store = nil
+	j.signer = nil
+	j.verifier = nil
+	j.ownsLazyStore = false
+	j.mu.Unlock()
+	return store.Close()
+}
+
+// ensureAcquired lazily acquires the workspace's exclusive checkpoint lease,
+// loads its mutation signing key, and runs startup recovery (ADR 0003). On any
+// failure (including errCheckpointLeaseHeld contention) it closes partial
+// handles so no lease leaks and does NOT latch j.fatal, allowing a clean retry
+// once contention clears.
+func (j *checkpointJournal) ensureAcquired(ctx context.Context, emit func(string)) error {
+	j.acquireMu.Lock()
+	defer j.acquireMu.Unlock()
+
+	j.mu.Lock()
+	if j.fatal != nil {
+		err := fmt.Errorf("golem: checkpoint journal disabled by an earlier failure: %w", j.fatal)
+		j.mu.Unlock()
+		return err
+	}
+	if j.store != nil {
+		j.mu.Unlock()
+		return nil
+	}
+	j.mu.Unlock()
+
+	if emit == nil {
+		emit = j.emit
+	}
+	store, err := openCheckpointStoreFn(ctx, j.env(), j.root)
+	if err != nil {
+		return err
+	}
+	signer, verifier, err := loadMutationSigning(ctx, j.env(), j.root, store, emit)
+	if err != nil {
+		return errors.Join(err, store.Close())
+	}
+	tmp := &checkpointJournal{ws: j.ws, store: store, signer: signer, verifier: verifier}
+	if err := tmp.recoverStartup(ctx, emit); err != nil {
+		return errors.Join(err, store.Close())
+	}
+
+	j.mu.Lock()
+	j.store = store
+	j.signer = signer
+	j.verifier = verifier
+	j.ownsLazyStore = true
+	j.mu.Unlock()
+	return nil
 }
 
 // fileState is a live or simulated file state: a content hash, or absent.
@@ -128,30 +243,56 @@ func (j *checkpointJournal) fatalErr() error {
 // beginTurn arms the journal for one runOnce turn, capturing that run's
 // cancel function. It refuses the turn while the journal is latched or an
 // interrupted undo exists; slash commands remain usable either way.
+// For an unacquired lazy journal, beginTurn never acquires the exclusive
+// checkpoint lease: it checks only a side-effect-free snapshot peek for known
+// interrupted undos, deferring exclusive lease acquisition (and live undoing
+// verification) until Prepare runs on an approved mutation (ADR 0003).
 func (j *checkpointJournal) beginTurn(ctx context.Context, goal string, cancel context.CancelFunc) error {
+	j.mu.Lock()
+	if j.fatal != nil {
+		err := fmt.Errorf("golem: checkpoint journal disabled by an earlier failure: %w", j.fatal)
+		j.mu.Unlock()
+		return err
+	}
+	store := j.store
+	j.mu.Unlock()
+
+	if store != nil {
+		n, err := store.countState(ctx, checkpointUndoing)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				j.mu.Lock()
+				if j.fatal == nil {
+					j.fatal = err
+				}
+				j.mu.Unlock()
+			}
+			return err
+		}
+		if n > 0 {
+			return errInterruptedUndoPending
+		}
+	} else {
+		sum := peekCheckpointSummary(ctx, j.env(), j.root)
+		if sum.undoing > 0 {
+			return errInterruptedUndoPending
+		}
+	}
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.fatal != nil {
 		return fmt.Errorf("golem: checkpoint journal disabled by an earlier failure: %w", j.fatal)
 	}
-	n, err := j.store.countState(ctx, checkpointUndoing)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			j.fatal = err
-		}
-		return err
-	}
-	if n > 0 {
-		return errInterruptedUndoPending
-	}
 	j.turnOpen, j.goal, j.turnAt, j.cancel = true, goal, time.Now(), cancel
-	j.cpID, j.quota = 0, nil
+	j.cpID, j.quota, j.turnErr = 0, nil, nil
 	return nil
 }
 
 // Prepare persists one write-ahead intent for the current turn, lazily
-// creating the turn's open checkpoint. It blocks until any earlier prepared
-// mutation resolves, keeping DB order equal to filesystem order.
+// acquiring the exclusive checkpoint lease if needed and lazily creating the
+// turn's open checkpoint. It blocks until any earlier prepared mutation
+// resolves, keeping DB order equal to filesystem order.
 func (j *checkpointJournal) Prepare(rec agenttools.MutationRecord) (agenttools.PreparedMutation, error) {
 	j.prepSem <- struct{}{}
 	release := func() { <-j.prepSem }
@@ -169,14 +310,63 @@ func (j *checkpointJournal) Prepare(rec agenttools.MutationRecord) (agenttools.P
 		return nil, errors.New("golem: mutation outside an active turn")
 	}
 	goal, at, cancel := j.goal, j.turnAt, j.cancel
+	needsAcquire := j.store == nil
 	j.mu.Unlock()
+
+	if needsAcquire {
+		if err := j.ensureAcquired(context.Background(), j.emit); err != nil {
+			// Non-latching refusal (ADR 0003): contention or store open
+			// failure before any mutation leaves the workspace untouched and
+			// remains retryable on later turns or slash commands.
+			j.mu.Lock()
+			j.turnErr = err
+			j.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			release()
+			return nil, err
+		}
+	}
+	store, signer, verifier := j.snapshotHandles()
+	if store == nil {
+		err := errors.New("golem: checkpoint store closed")
+		j.mu.Lock()
+		j.turnErr = err
+		j.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		release()
+		return nil, err
+	}
+	if needsAcquire {
+		// Recheck D5 under the live leased store before mutating any file:
+		// a peek could not inspect a busy or WAL-dirty store at turn start.
+		n, err := store.countState(context.Background(), checkpointUndoing)
+		if err != nil {
+			j.latch(err)
+			release()
+			return nil, err
+		}
+		if n > 0 {
+			j.mu.Lock()
+			j.turnErr = errInterruptedUndoPending
+			j.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			release()
+			return nil, errInterruptedUndoPending
+		}
+	}
 	path, err := j.ws.CanonicalPathForUndo(rec.Path)
 	if err != nil {
 		release()
 		return nil, fmt.Errorf("golem: canonicalize checkpoint path: %w", err)
 	}
 	rec.Path = filepath.ToSlash(path)
-	intent, err := j.signIntent(rec)
+	intent, err := signIntentWith(store, signer, verifier, rec)
 	if err != nil {
 		j.latch(err)
 		release()
@@ -188,7 +378,7 @@ func (j *checkpointJournal) Prepare(rec agenttools.MutationRecord) (agenttools.P
 		release()
 		return nil, err
 	}
-	cpID, fileID, err := j.store.prepareSignedIntent(context.Background(), goal, at, rec, raw)
+	cpID, fileID, err := store.prepareSignedIntent(context.Background(), goal, at, rec, raw)
 	if err != nil {
 		if checkpointQuotaOnly(err) {
 			// Expected policy refusal (D7/D8): cancel this turn, keep the
@@ -208,7 +398,7 @@ func (j *checkpointJournal) Prepare(rec agenttools.MutationRecord) (agenttools.P
 	j.mu.Lock()
 	j.cpID = cpID
 	j.mu.Unlock()
-	return &checkpointPrepared{j: j, fileID: fileID, intent: intent, release: release}, nil
+	return &checkpointPrepared{j: j, store: store, signer: signer, verifier: verifier, fileID: fileID, intent: intent, release: release}, nil
 }
 
 func checkpointQuotaOnly(err error) bool {
@@ -239,8 +429,8 @@ func (j *checkpointJournal) Record(agenttools.MutationRecord) {
 	j.latch(errors.New("golem: Record cannot attest a mutation; use Prepare before writing"))
 }
 
-func (j *checkpointJournal) signIntent(rec agenttools.MutationRecord) (agenttools.MutationReceipt, error) {
-	if j.signer == nil || j.verifier == nil {
+func signIntentWith(store *checkpointStore, signer signing.Signer, verifier signing.Verifier, rec agenttools.MutationRecord) (agenttools.MutationReceipt, error) {
+	if signer == nil || verifier == nil {
 		return agenttools.MutationReceipt{}, signing.ErrUninitializedKey
 	}
 	before := "absent"
@@ -249,9 +439,9 @@ func (j *checkpointJournal) signIntent(rec agenttools.MutationRecord) (agenttool
 	}
 	body := agenttools.MutationReceiptBody{
 		Kind: "intent", MutationID: rand.Text(),
-		WorkspaceHash: j.store.workspaceHash, Path: rec.Path,
+		WorkspaceHash: store.workspaceHash, Path: rec.Path,
 		BeforeHash: before, AfterHash: rec.AfterHash,
-		Timestamp: time.Now().UTC().Format(time.RFC3339Nano), AgentID: j.signer.KeyID(),
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano), AgentID: signer.KeyID(),
 	}
 	if rec.TrackedMode {
 		if rec.AfterMode > 0o777 {
@@ -260,11 +450,11 @@ func (j *checkpointJournal) signIntent(rec agenttools.MutationRecord) (agenttool
 		mode := uint32(rec.AfterMode)
 		body.AfterMode = &mode
 	}
-	intent, err := agenttools.SignMutationReceipt(context.Background(), j.signer, body)
+	intent, err := agenttools.SignMutationReceipt(context.Background(), signer, body)
 	if err != nil {
 		return agenttools.MutationReceipt{}, err
 	}
-	if err := agenttools.VerifyMutationReceipt(context.Background(), j.verifier, intent); err != nil {
+	if err := agenttools.VerifyMutationReceipt(context.Background(), verifier, intent); err != nil {
 		return agenttools.MutationReceipt{}, err
 	}
 	return intent, nil
@@ -273,11 +463,14 @@ func (j *checkpointJournal) signIntent(rec agenttools.MutationRecord) (agenttool
 // checkpointPrepared is the open intent handle for one mutation. Exactly one
 // of Commit or Abort runs; either releases the serialization slot.
 type checkpointPrepared struct {
-	j       *checkpointJournal
-	fileID  int64
-	intent  agenttools.MutationReceipt
-	release func()
-	once    sync.Once
+	j        *checkpointJournal
+	store    *checkpointStore
+	signer   signing.Signer
+	verifier signing.Verifier
+	fileID   int64
+	intent   agenttools.MutationReceipt
+	release  func()
+	once     sync.Once
 }
 
 func (p *checkpointPrepared) Commit() error { return p.resolve(true) }
@@ -290,7 +483,7 @@ func (p *checkpointPrepared) resolve(commit bool) error {
 		if commit {
 			err = p.commit()
 		} else {
-			err = p.j.store.abortIntent(context.Background(), p.fileID)
+			err = p.store.abortIntent(context.Background(), p.fileID)
 		}
 		if err != nil {
 			p.j.latch(err)
@@ -311,18 +504,18 @@ func (p *checkpointPrepared) commit() error {
 		return fmt.Errorf("golem: mutation after-state mismatch for %s", checkpointDisplayText(body.Path))
 	}
 	body.Kind, body.Timestamp = "applied", time.Now().UTC().Format(time.RFC3339Nano)
-	applied, err := agenttools.SignMutationReceipt(context.Background(), p.j.signer, body)
+	applied, err := agenttools.SignMutationReceipt(context.Background(), p.signer, body)
 	if err != nil {
 		return err
 	}
-	if err := agenttools.VerifyMutationReceipt(context.Background(), p.j.verifier, applied); err != nil {
+	if err := agenttools.VerifyMutationReceipt(context.Background(), p.verifier, applied); err != nil {
 		return err
 	}
 	raw, err := signing.MarshalCanonical(applied)
 	if err != nil {
 		return err
 	}
-	return p.j.store.commitSignedIntent(context.Background(), p.fileID, raw)
+	return p.store.commitSignedIntent(context.Background(), p.fileID, raw)
 }
 
 // sealedCheckpoint reports the sealed turn checkpoint ID and distinct file count.
@@ -346,6 +539,10 @@ func (j *checkpointJournal) sealTurn(ctx context.Context) (sealedCheckpoint, err
 	if j.quota != nil {
 		errs = append(errs, j.quota)
 		j.quota = nil
+	}
+	if j.turnErr != nil {
+		errs = append(errs, j.turnErr)
+		j.turnErr = nil
 	}
 	if j.fatal != nil {
 		errs = append(errs, j.fatal)

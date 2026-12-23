@@ -48,6 +48,8 @@ func trustedOptIn(f flags) string {
 		return "-grounding"
 	case f.sandboxSet:
 		return "-sandbox"
+	case f.modeSet && (f.mode == string(modeEdit) || f.mode == string(modeAuto)):
+		return "-mode " + f.mode
 	}
 	return ""
 }
@@ -292,52 +294,88 @@ func agentflowMode(f flags) bool {
 	return f.planPath != "" || f.goalSet || f.agentflowStatus || f.agentflowResume
 }
 
-// validateProfile rejects -profile values and combinations before any
-// normalization or resource construction.
+// profileFlagSpec resolves the canonical -runtime-profile flag and its
+// soft-deprecated -profile alias. If both are supplied, both are checked by
+// validateProfile and differing values are rejected cleanly without echoing
+// argv values.
+func profileFlagSpec(f flags) (set bool, val, flagName string, conflict bool) {
+	switch {
+	case f.runtimeProfileSet && f.profileSet:
+		return true, f.runtimeProfile, "-runtime-profile", f.runtimeProfile != f.profile
+	case f.runtimeProfileSet:
+		return true, f.runtimeProfile, "-runtime-profile", false
+	case f.profileSet:
+		return true, f.profile, "-profile", false
+	default:
+		return false, "", "", false
+	}
+}
+
+// validateProfile rejects -runtime-profile / -profile values and combinations
+// before any normalization or resource construction.
 func validateProfile(f flags) error {
-	if !f.profileSet {
+	if f.runtimeProfileSet {
+		if _, err := golemruntime.ParseProfile(f.runtimeProfile); err != nil {
+			// Value-free on purpose, like parseQuietly: argv may hold a secret.
+			return golemText("golem: -runtime-profile must be inspect, preview, or trusted")
+		}
+	}
+	if f.profileSet {
+		if _, err := golemruntime.ParseProfile(f.profile); err != nil {
+			// Value-free on purpose, like parseQuietly: argv may hold a secret.
+			return golemText("golem: -profile must be inspect, preview, or trusted")
+		}
+	}
+	set, val, flagName, conflict := profileFlagSpec(f)
+	if !set {
 		return nil
 	}
-	p, err := golemruntime.ParseProfile(f.profile)
-	if err != nil {
-		// Value-free on purpose, like parseQuietly: argv may hold a secret.
-		return golemText("golem: -profile must be inspect, preview, or trusted")
+	if conflict {
+		return golemText("golem: -runtime-profile and -profile conflict; pass only -runtime-profile")
 	}
+	p, _ := golemruntime.ParseProfile(val)
 	if agentflowMode(f) {
-		return golemText("golem: -profile does not apply to AgentFlow modes (-plan, -goal, -agentflow-status, -agentflow-resume)")
+		return golemText("golem: " + flagName + " does not apply to AgentFlow modes (-plan, -goal, -agentflow-status, -agentflow-resume)")
 	}
 	switch p {
 	case golemruntime.ProfilePreview:
 		return golemText("golem: Preview unavailable: staged-workspace runtime requires #388/#389")
 	case golemruntime.ProfileInspect:
 		// -no-session only stops -agent-memory selecting a profile; against an
-		// explicit -profile inspect it is still a conflict (spec section 4).
+		// explicit inspect profile it is still a conflict (spec section 4).
 		f.noSession = false
 		if opt := trustedOptIn(f); opt != "" {
-			return golemText("golem: -profile inspect conflicts with " + opt)
+			return golemText("golem: " + flagName + " inspect conflicts with " + opt)
 		}
 	}
 	return nil
 }
 
-// resolveProfile picks the session profile after normalization. An explicit
-// -profile wins (validateProfile already rejected bad values and conflicts);
-// AgentFlow modes are Trusted; otherwise a surviving legacy opt-in selects
-// Trusted and names itself in the returned notice, and nothing selects Inspect.
-// The notice is "" except for that legacy selection. reason is how the
-// profile was selected, for the golem section: "(-profile)", "(<flag>)" for
-// the opt-in, "(default)", or "" in AgentFlow modes, which make no profile
-// claim.
+// resolveProfile picks the session profile for non-TTY / piped invocations
+// after normalization. Interactive TTY callers use resolveProfileFor.
 func resolveProfile(f flags) (p golemruntime.Profile, notice, reason string) {
-	if f.profileSet {
-		p, _ := golemruntime.ParseProfile(f.profile)
-		return p, "", "(-profile)"
+	return resolveProfileFor(f, false)
+}
+
+// resolveProfileFor picks the session Runtime Profile after normalization
+// (ADR 0003). An explicit -runtime-profile / -profile wins (validateProfile
+// already rejected bad values and conflicts); AgentFlow modes are Trusted;
+// a surviving legacy opt-in or mutating -mode selects Trusted and names itself
+// in notice; bare interactive TTY REPL defaults to Trusted; piped non-TTY REPL
+// and headless -p remain Inspect.
+func resolveProfileFor(f flags, interactiveTTY bool) (p golemruntime.Profile, notice, reason string) {
+	if set, val, flagName, _ := profileFlagSpec(f); set {
+		p, _ := golemruntime.ParseProfile(val)
+		return p, "", "(" + flagName + ")"
 	}
 	if agentflowMode(f) {
 		return golemruntime.ProfileTrusted, "", ""
 	}
 	if opt := trustedOptIn(f); opt != "" {
 		return golemruntime.ProfileTrusted, "profile: trusted (selected by " + opt + ")", "(" + opt + ")"
+	}
+	if interactiveTTY {
+		return golemruntime.ProfileTrusted, "", "(default)"
 	}
 	return golemruntime.ProfileInspect, "", "(default)"
 }
@@ -397,7 +435,7 @@ func renderPermissions(ep golemruntime.EffectivePermissions) string {
 		line += " strict-approval=on (exposed by MCP results, accepted /consult advice, command output when Seatbelt or bwrap allows network, unrecorded history, or strong workspace hits with -interceptors)"
 	}
 	if ep.Profile == golemruntime.ProfileInspect {
-		line += "; restart with -profile trusted to enable retrieval, memory tools, writes or commands"
+		line += "; restart with -runtime-profile trusted to enable retrieval, memory tools, writes or commands"
 	}
 	return line
 }

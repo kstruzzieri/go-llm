@@ -27,7 +27,7 @@ Use it directly in a terminal through **Golem**, the bundled coding agent ([full
 ### What's included
 
 - **Model backends** — `openai-compat` provider (llama.cpp / vLLM / LM Studio) and a native Ollama REST client: chat, completions, embeddings, model management, tool calling, streaming
-- **Golem terminal agent** — read-only Inspect profile by default, with persistent per-workspace sessions, project-context trust, `/consult` to an external subscription CLI, and destination admission that shows reachable remote model endpoints before provider traffic; the Trusted profile (`-profile trusted`, or any opt-in flag) adds automatic workspace RAG retrieval and approval-gated write/exec with session grants, background jobs and signed mutation receipts
+- **Golem terminal agent** — approval-gated writes and commands on an interactive terminal (`/mode plan|ask|edit|auto`) and a read-only Inspect profile for piped and `-p` runs, with persistent per-workspace sessions, project-context trust, `/consult` to an external subscription CLI, and destination admission that shows reachable remote model endpoints before provider traffic; the Trusted profile (the terminal default, `-runtime-profile trusted`, or any opt-in flag) adds automatic workspace RAG retrieval, session grants, background jobs and signed mutation receipts
 - **Execution sandboxing** — deny-default sandbox backends for the exec tools in `agent/`: macOS Seatbelt (`sandbox-exec` per-invocation profiles scoping writes to the workspace plus a private temp directory and reads to reviewed system roots, any host-declared read-only toolchain roots, the workspace and that temp) and Linux Bubblewrap (fresh user/mount/pid namespaces per invocation, network unshared unless allowed). Selecting a runtime the host cannot enforce fails closed. Golem runs Trusted commands on the host by default; `-sandbox seatbelt` or `-sandbox bwrap` runs them, scratch execution and post-write verification under these backends ([details](docs/golem.md#native-command-sandbox--sandbox))
 - **Zero-trust agent runtime** — tool-observation fencing, always-on argument guards and egress labels in Golem (opt-in for library callers), opt-in injection and secret detectors (`-interceptors`, [why opt-in](docs/security/interceptor-defaults-decision.md)), signed agent-memory provenance, and an offline audit verifier
 - **RAG pipeline** — code-aware chunking, SQLite vector store with hybrid search, concurrent `.gitignore`-aware indexing, context-building retrieval
@@ -77,11 +77,12 @@ Start your configured model backend first. The checked-in `models.json` defaults
 golem -root /path/to/project
 ```
 
-Golem starts in the read-only Inspect profile: it can inspect files, search the workspace, route through the configured `agent` model chain, and keep a persistent per-workspace session; retrieval, memory tools, writes and commands need the Trusted profile ([runtime profiles](docs/golem.md#runtime-profiles)). `/help` lists every command. Opt in to project mutation explicitly (these flags select Trusted):
+On an interactive terminal Golem starts in the Trusted profile with mode `ask`: it can search the workspace, index it for retrieval when an embedding model is configured, and propose writes and commands that each wait for your approval ([runtime profiles](docs/golem.md#runtime-profiles)). Piped and `-p` runs start in the read-only Inspect profile. `/help` lists every command. Choose a narrower or wider start:
 
 ```bash
-golem -root /path/to/project -allow-write              # apply write/edit calls after approval
-golem -root /path/to/project -allow-write -allow-exec  # also run shell commands after approval
+golem -root /path/to/project -runtime-profile inspect  # four read-only tools, no retrieval
+golem -root /path/to/project -mode plan                # read-only turns; /mode ask to allow changes
+golem -root /path/to/project -mode edit                # apply workspace edits without asking
 golem -root /path/to/project -p "Summarize this repo"  # one-shot, no REPL; final answer on stdout
 ```
 

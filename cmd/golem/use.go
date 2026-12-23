@@ -220,7 +220,7 @@ func applyGolemDefaults(f flags, cfg *config.Config, profile golemruntime.Profil
 		case agentflowMode(f):
 			return "AgentFlow mode does not attach " + feature, "", true
 		case profile == golemruntime.ProfileInspect:
-			return "inspect runtime profile excludes " + feature, "restart with -profile trusted to enable profile routing defaults", true
+			return "inspect runtime profile excludes " + feature, "restart with -runtime-profile trusted to enable profile routing defaults", true
 		case nativeSandbox(sandbox):
 			return "-sandbox " + string(sandbox.Runtime) + " does not admit " + feature, "", true
 		default:
@@ -378,7 +378,8 @@ func writeAvailableProfiles(out io.Writer, infos []profiles.Info, currentID, def
 func handleProfileDisambiguation(out io.Writer) {
 	_, _ = fmt.Fprintln(out, "/profile is ambiguous between Model Profiles and the Runtime Profile:")
 	_, _ = fmt.Fprintln(out, "  - Model Profiles (providers, models, routing): /use [id] or /use --default <id>")
-	_, _ = fmt.Fprintln(out, "  - Runtime Profile (permissions): restart with -profile inspect or -profile trusted")
+	_, _ = fmt.Fprintln(out, "  - Runtime Profile (authority ceiling): restart with -runtime-profile inspect or -runtime-profile trusted")
+	_, _ = fmt.Fprintln(out, "  - Permission Mode (in-session posture): /mode [plan|ask|edit|auto]")
 }
 
 // handleUse implements REPL `/use`, `/use <id>`, and `/use --default <id>`.

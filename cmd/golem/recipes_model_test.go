@@ -680,6 +680,7 @@ func TestRecipeModelPreRunFailuresRestore(t *testing.T) {
 				sentinel := errors.New("journal failed")
 				if mode == "journal" {
 					sess.journal = &checkpointJournal{fatal: sentinel}
+					sess.mode = modeAsk
 				}
 				if mode == "persistence" {
 					failConversationSave(t, sess.session.db)
@@ -925,6 +926,7 @@ func TestRecipeModelSealTurnRestoration(t *testing.T) {
 			}
 			fx.withSession(t, nil, func(t *testing.T, sess *replSession) {
 				sess.journal = journal
+				sess.mode = modeAsk
 				before := snapshotModelTuple(sess).withoutTurnState()
 				interrupts := make(chan struct{}, 1)
 				done := make(chan error, 1)

@@ -32,6 +32,10 @@ type replApprover struct {
 	// fresh prompt for a command, background start or verifier says the
 	// network is not confined (#584).
 	hostCommands bool
+	// mode is the turn-snapshotted Permission Mode (ADR 0003). Consulted only
+	// outside ApproveFresh and only for keyed workspace/command tools on the
+	// mode allowlist; never mints session grants and keeps ViaGrant false.
+	mode permissionMode
 }
 
 // Compile-time assertions: replApprover must satisfy all four approver contracts.
@@ -78,16 +82,17 @@ func (a *replApprover) ApproveKeyed(ctx context.Context, call provider.ToolCall,
 // demand for a human (#725): a harness target or a spelling the tool could
 // not verify. It prompts [y/N] with a notice line after the diff.
 func (a *replApprover) ApproveWithRisk(ctx context.Context, call provider.ToolCall, preview, key string, risk agent.RiskReport) (agent.ApprovalDecision, error) {
-	return a.ask(ctx, call, preview, key, risk, harnessFileCall(call.Function.Name, key), nil)
+	return a.ask(ctx, call, preview, key, risk, harnessFileCall(call.Function.Name, key), false, nil)
 }
 
 // ApproveFresh is the agent.FreshApprover entry (#584): a strict run whose
 // conversation is exposed asks here about this one call. It prints the
 // suspension notice, and on the host runtime "network is not confined" for a
 // command, background start or verifier, then runs the one prompt body with
-// the empty key, so no grant is looked up or stored, the question is [y/N]
-// and "a" denies. keyed decides only the #725 harness notice: a file-tool
-// call that planned without a key keeps it, by the same conservative rule as
+// the empty key and fresh=true, so neither session grants nor Permission Mode
+// auto-approval are consulted or stored, the question is [y/N], and "a"
+// denies. keyed decides only the #725 harness notice: a file-tool call that
+// planned without a key keeps it, by the same conservative rule as
 // harnessFileCall.
 func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall, preview string, keyed bool, risk agent.RiskReport, exposure agent.Exposure) (bool, error) {
 	notice := []string{suspendedNotice(exposure)}
@@ -96,7 +101,7 @@ func (a *replApprover) ApproveFresh(ctx context.Context, call provider.ToolCall,
 		notice = append(notice, "network is not confined")
 	}
 	harness := scope == grantScopeFiles && !keyed
-	d, err := a.ask(ctx, call, preview, "", risk, harness, notice)
+	d, err := a.ask(ctx, call, preview, "", risk, harness, true, notice)
 	return d.Approved, err
 }
 
@@ -145,15 +150,16 @@ func exposureSource(e agent.Exposure) (kind, label string) {
 // ask is the one prompt body behind ApproveWithRisk and ApproveFresh. notice
 // lines print after beforeWrite and before the preview; harness adds the #725
 // notice after a diff.
-func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview, key string, risk agent.RiskReport, harness bool, notice []string) (agent.ApprovalDecision, error) {
+func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview, key string, risk agent.RiskReport, harness, fresh bool, notice []string) (agent.ApprovalDecision, error) {
 	scope := grantScope(call.Function.Name)
-	grantable := key != "" && a.grants != nil && scope != ""
+	grantable := !fresh && key != "" && a.grants != nil && scope != ""
 	// Decided before anything prints, so a failed flush knows whether a
 	// question would have followed.
 	covered := grantable && a.grants.granted(scope, key)
+	modeCovered := !fresh && !covered && modeAutoApproves(a.mode, call.Function.Name, key)
 	if a.beforeWrite != nil {
 		if err := a.beforeWrite(); err != nil {
-			if covered {
+			if covered || modeCovered {
 				// No question: the tool does not run, the turn aborts, and
 				// the session goes on.
 				return agent.ApprovalDecision{}, err
@@ -240,6 +246,10 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 	if covered {
 		_, _ = fmt.Fprintln(a.out, "auto-approved (session grant)")
 		return agent.ApprovalDecision{Approved: true, ViaGrant: true}, nil
+	}
+	if modeCovered {
+		_, _ = fmt.Fprintf(a.out, "auto-approved (mode: %s)\n", a.mode)
+		return agent.ApprovalDecision{Approved: true, ViaMode: string(a.mode)}, nil
 	}
 	line, ok, err := a.src.ReadAnswer(ctx, question)
 	if errors.Is(err, errInterrupted) {

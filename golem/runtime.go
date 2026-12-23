@@ -1352,15 +1352,17 @@ func (o *eventObserver) OnToken(ctx context.Context, event agent.TokenEvent) err
 func (o *eventObserver) OnToolResult(ctx context.Context, event agent.ToolResultEvent) error {
 	if event.Invoked {
 		if err := o.emit("tool.finished", struct {
-			ToolCallID string `json:"toolCallId"`
-			Name       string `json:"name"`
-			Preview    string `json:"preview"`
-			IsError    bool   `json:"isError"`
+			ToolCallID   string `json:"toolCallId"`
+			Name         string `json:"name"`
+			Preview      string `json:"preview"`
+			IsError      bool   `json:"isError"`
+			ApprovalMode string `json:"approvalMode,omitempty"`
 		}{
-			ToolCallID: event.Call.ID,
-			Name:       event.Call.Function.Name,
-			Preview:    truncatePreview(event.Result.Preview),
-			IsError:    event.Result.IsError,
+			ToolCallID:   event.Call.ID,
+			Name:         event.Call.Function.Name,
+			Preview:      truncatePreview(event.Result.Preview),
+			IsError:      event.Result.IsError,
+			ApprovalMode: event.ApprovalMode,
 		}); err != nil {
 			return err
 		}

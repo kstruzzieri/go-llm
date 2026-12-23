@@ -678,6 +678,7 @@ export function createRunsTab({ onRefresh = null, onShareReport = null, onAnnoun
         sp.denied ? "Denied" : sp.is_error ? "Error" : sp.invoked ? "Invoked OK" : "Not invoked",
       ]);
       if (sp.auto_approved) rows.push(["Approval", "Auto-approved (session grant)"]);
+      else if (sp.approval_mode) rows.push(["Approval", `Auto-approved (mode: ${sp.approval_mode})`]);
       rows.push(["Output size", `${sp.content_bytes || 0} bytes${sp.truncated ? " (truncated)" : ""}`]);
       if (sp.delegated_model) rows.push(["Delegated model", sp.delegated_model]);
     }

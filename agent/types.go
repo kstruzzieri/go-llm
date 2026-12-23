@@ -398,6 +398,11 @@ type ToolCallRecord struct {
 	// invocation budget blocks a grant-approved call. omitempty keeps
 	// pre-#341 run traces byte-identical.
 	AutoApproved bool `json:"AutoApproved,omitempty"`
+	// ApprovalMode names the Permission Mode (e.g. "edit", "auto") that
+	// auto-approved this call without a prompt or session grant (ADR 0003).
+	// Distinct from AutoApproved (which tracks session grants via ViaGrant).
+	// omitempty keeps run traces without mode approvals byte-identical.
+	ApprovalMode string `json:"ApprovalMode,omitempty"`
 	// Blocked is true when an interceptor refused this call (#436): with
 	// Invoked=false the call was blocked before Plan and approval and never
 	// ran; with Invoked=true the tool ran and its observation was replaced
