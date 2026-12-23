@@ -31,7 +31,7 @@ The repository contains no production, personal or client data. No organization 
 ## Trust boundaries
 
 - Check `base_url` for locality. `api_format` selects the protocol. Remote providers, [/consult](docs/consult.md), `-mcp-http` servers and stdio servers given `-mcp-env` can receive prompts, arguments or secrets. Enforce provider destination admission before contact. Consultants, external MCP and shell traffic need separate controls.
-- Preserve [least privilege](docs/least-privilege.md). Inspect is the default with four read-only tools. Trusted writes and commands require opt-in and approval. Commands default to the host with network access. Fail closed if a requested Seatbelt or Bubblewrap sandbox is unavailable.
+- Preserve [least privilege](docs/least-privilege.md). Inspect (four read-only tools) is the default. Interactive terminals start Trusted in mode `ask`, which prompts for writes and commands. Commands default to the host with network access. Fail closed if a requested Seatbelt or Bubblewrap sandbox is unavailable.
 - Require approval of the exact [project context](docs/golem.md#project-context-trust) snapshot and preserve MCP catalog pins. Treat tool output as untrusted. Fences and signatures grant no authority. Preserve Golem CLI argument guards and egress labels. [Detectors](docs/security/interceptor-defaults-decision.md) and [strict approval](docs/security/strict-mode-decision.md) are opt-in.
 - Review all code outside `docs/` and test data as security-relevant. Prioritize Golem trust and approvals, `agent/tools`, `agent/interceptor`, `internal/secretscan`, `projectcontext`, `mcpclient`, `config`, `signing`, `consult` and `provider`.
 

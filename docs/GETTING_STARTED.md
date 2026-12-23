@@ -370,9 +370,10 @@ server without `/v1/completions` is fine — the Router never sends it
 unsupported requests.
 
 RAG is optional. To index and use `retrieve`, add a hosted embedding model
-(`"type": "embedding"`) and set `defaults.embedding` to it, and start golem with
-`-profile trusted` or a retrieval opt-in (`-progressive`, `-grounding` or
-`-rag-db`), because the default Inspect profile mounts no `retrieve` tool. Without
+(`"type": "embedding"`) and set `defaults.embedding` to it, and start golem
+on an interactive terminal. Piped input and `-p` start in the Inspect profile,
+which mounts no `retrieve` tool, so there add `-runtime-profile trusted` or a
+retrieval opt-in (`-progressive`, `-grounding` or `-rag-db`). Without
 an embedding model, golem runs with file tools only.
 
 ### Verify the setup

@@ -45,6 +45,8 @@ func TestValidateFlagsRuntimeProfileAndMode(t *testing.T) {
 		{"headless rejects mode edit", []string{"-p", "hi", "-mode", "edit"}, "golem: -mode edit is not allowed with -p; use -allow-tool for headless mutations"},
 		{"headless rejects mode auto", []string{"-p", "hi", "-mode", "auto"}, "golem: -mode auto is not allowed with -p; use -allow-tool for headless mutations"},
 		{"headless allows mode plan", []string{"-p", "hi", "-mode", "plan"}, ""},
+		{"headless mode plan conflicts with allow-tool", []string{"-p", "hi", "-mode", "plan", "-allow-tool", "write_file"}, "golem: -mode plan conflicts with -allow-tool"},
+		{"headless mode ask keeps allow-tool", []string{"-p", "hi", "-mode", "ask", "-allow-tool", "write_file"}, ""},
 		{"runtime-profile rejected in agentflow goal", []string{"-runtime-profile", "trusted", "-goal", "g"}, "golem: -runtime-profile does not apply to AgentFlow modes (-plan, -goal, -agentflow-status, -agentflow-resume)"},
 		{"mode rejected in agentflow goal", []string{"-mode", "plan", "-goal", "g"}, "golem: -mode does not apply to AgentFlow modes (-plan, -goal, -agentflow-status, -agentflow-resume)"},
 		{"mode rejected in agentflow plan", []string{"-mode", "ask", "-plan", "p.json", "-approve-plan-edits", "-approve-plan-gates"}, "golem: -mode does not apply to AgentFlow modes (-plan, -goal, -agentflow-status, -agentflow-resume)"},
@@ -810,6 +812,67 @@ func TestSlashModeTransitionsResetsAndHelp(t *testing.T) {
 			t.Fatalf("expected mode reset notice, got %q", out.String())
 		}
 	})
+}
+
+// A status line about edits or grants must not read as "you will be asked
+// again" while the Permission Mode still auto-approves, and "writes enabled"
+// must not read as usable while mode plan withholds them.
+func TestApprovalLinesNameTheActiveMode(t *testing.T) {
+	newSess := func(t *testing.T, m permissionMode) *replSession {
+		sess := newTestSession(t, &scriptCaller{}, t.TempDir())
+		sess.profile = golemruntime.ProfileTrusted
+		sess.allowWrite, sess.stdinTerminal, sess.mode = true, true, m
+		return sess
+	}
+	run := func(t *testing.T, sess *replSession, line string) string {
+		t.Helper()
+		var out bytes.Buffer
+		dispatchSlash(context.Background(), &out, sess, line)
+		return out.String()
+	}
+	for _, m := range []permissionMode{modeEdit, modeAuto} {
+		note := "mode " + string(m) + " still auto-approves; /mode ask stops it"
+		for _, line := range []string{"/auto-edits off", "/auto-edits", "/grants", "/tools"} {
+			if got := run(t, newSess(t, m), line); !strings.Contains(got, "auto-edits: off ("+note+")\n") {
+				t.Errorf("%s in mode %s = %q, want the mode note", line, m, got)
+			}
+		}
+		if got := run(t, newSess(t, m), "/grants clear"); !strings.Contains(got, "session grants cleared\n"+note+"\n") {
+			t.Errorf("/grants clear in mode %s = %q, want the mode note", m, got)
+		}
+		sess := newSess(t, m)
+		if got := autoEditLine(sess, true); got != "auto-edits: off ("+note+"; suspended: this conversation is exposed)" {
+			t.Errorf("exposed strict line in mode %s = %q", m, got)
+		}
+		if got := run(t, sess, "/auto-edits on"); got != "auto-edits: on\n" {
+			t.Errorf("/auto-edits on in mode %s = %q", m, got)
+		}
+	}
+	for _, m := range []permissionMode{modePlan, modeAsk} {
+		if got := run(t, newSess(t, m), "/auto-edits off"); got != "auto-edits: off\n" {
+			t.Errorf("/auto-edits off in mode %s = %q, want the plain line", m, got)
+		}
+	}
+
+	const withheld = "mode plan still withholds them; /mode ask to use them\n"
+	if got := run(t, newSess(t, modePlan), "/allow-write"); got != "writes already enabled\n"+withheld {
+		t.Errorf("/allow-write in mode plan = %q", got)
+	}
+	if got := run(t, newSess(t, modeAsk), "/allow-write"); got != "writes already enabled\n" {
+		t.Errorf("/allow-write in mode ask = %q", got)
+	}
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	ws, err := agenttools.NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := newSess(t, modePlan)
+	sess.journal = newLazyCheckpointJournal(ws, root, os.Getenv, nil)
+	defer func() { _ = sess.journal.Close() }()
+	if got := run(t, sess, "/allow-write"); !strings.Contains(got, "writes enabled (checkpoint lease acquired") || !strings.HasSuffix(got, withheld) {
+		t.Errorf("/allow-write acquiring in mode plan = %q", got)
+	}
 }
 
 func TestModeEndToEndTurnLazyLeaseAndProvenance(t *testing.T) {

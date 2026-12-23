@@ -30,8 +30,8 @@ A runtime profile fixes what authority a `golem.Runtime` grants its model. It is
 |---|---|---|---|
 | Owned `list`, `glob`, `search`, `read_file` | Yes, within the existing workspace read boundary | Construction rejected | Yes |
 | Caller tools in `Options.Tools`, even those declaring only `Read` | Rejected | Rejected | Allowed within the frozen ceiling, each under the approval floor below |
-| `write_file`, `edit_file` | Rejected | Rejected | Explicit mount and existing approval |
-| Foreground and background execution, process control | Rejected | Rejected | Explicit mount and existing approvals; host runtime |
+| `write_file`, `edit_file` | Rejected | Rejected | Explicit mount (the CLI does it for interactive terminals) and existing approval |
+| Foreground and background execution, process control | Rejected | Rejected | Explicit mount (the CLI does it for interactive terminals) and existing approvals; host runtime |
 | Read-only Git tools (`git_status`, `git_diff`, `git_log`, `git_show`) | Rejected | Rejected | Host only, without approval; rejected with a native `Options.Sandbox` or a `ScopeGuard` |
 | Scratch capture and promotion, post-write verification | Rejected | Rejected | Existing contracts; verification needs the REPL write opt-in |
 | Retrieval, memory tools, MCP, delegate, dispatch | Rejected | Rejected | Existing explicit or automatic Trusted behavior and existing guards |
@@ -65,7 +65,7 @@ Checkpoint-store ownership separates write-tool mounting from exclusive flock ac
 
 **Migration.** These behavior changes are deliberate and delete or rewrite no stored data:
 
-- the default CLI no longer mounts retrieval, the embedding route or model memory tools (`/remember` is unchanged);
+- piped input and `-p` no longer mount retrieval, the embedding route or model memory tools (`/remember` is unchanged). An interactive terminal session is Trusted by default since #944, so it mounts all three, as well as approval-gated writes and commands; `-runtime-profile inspect` restores the four-read ceiling;
 - `/allow-write` and `/allow-exec` are refused outside Trusted, so an Inspect session restarts with `-runtime-profile trusted` (or soft-deprecated alias `-profile trusted`) and the flag;
 - `golem.Options.Tools` requires `Profile: golem.ProfileTrusted`, while `golem.Options{}` is Inspect (hosts such as Firn that pass no tools select `golem.ProfileInspect` explicitly when they update);
 - non-library Trusted tools that mutate or use the network always prompt;

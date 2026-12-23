@@ -1416,7 +1416,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		case len(fields) == 2 && fields[1] == "off":
 			sess.grants.revoke(grantScopeFiles, tools.WriteClassApprovalKey)
-			_, _ = fmt.Fprintln(out, "auto-edits: off")
+			_, suspended := strictExposure(ctx, sess)
+			_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 		default:
 			_, _ = fmt.Fprintln(out, "usage: /auto-edits [on|off]")
 		}
@@ -1450,6 +1451,9 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, "session grants cleared (destination grants revoked)")
 			} else {
 				_, _ = fmt.Fprintln(out, "session grants cleared")
+			}
+			if note := modeApprovalNote(sess); note != "" {
+				_, _ = fmt.Fprintln(out, note)
 			}
 		default:
 			_, _ = fmt.Fprintln(out, "usage: /grants [clear]")
@@ -1900,12 +1904,34 @@ func autoEditState(sess *replSession) string {
 // autoEditLine renders autoEditState for output. Under -strict-approval an
 // "on" grant that the conversation's exposure suspends says so (#584): the
 // toggle must never lie.
+//
+// The toggle covers the session grant only. While mode edit or auto approves
+// edits without one, an "off" line says so and names the way to stop it.
 func autoEditLine(sess *replSession, suspended bool) string {
 	state := autoEditState(sess)
-	if state == "on" && suspended {
-		state += " (suspended: this conversation is exposed)"
+	var notes []string
+	if state == "off" {
+		if note := modeApprovalNote(sess); note != "" {
+			notes = append(notes, note)
+		}
+	}
+	if suspended && (state == "on" || len(notes) > 0) {
+		notes = append(notes, "suspended: this conversation is exposed")
+	}
+	if len(notes) > 0 {
+		state += " (" + strings.Join(notes, "; ") + ")"
 	}
 	return "auto-edits: " + state
+}
+
+// modeApprovalNote says that the Permission Mode is approving calls without a
+// session grant, or "" when it is not. /auto-edits and /grants clear end only
+// grants, so both print it: neither may read as "you will be asked again".
+func modeApprovalNote(sess *replSession) string {
+	if m := sess.effectiveMode(); m.isMutating() {
+		return "mode " + string(m) + " still auto-approves; /mode ask stops it"
+	}
+	return ""
 }
 
 // strictExposure is the -strict-approval view of the active conversation

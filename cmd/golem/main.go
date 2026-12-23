@@ -2257,10 +2257,10 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var bgExecTools []agent.Tool
 	if buildExec {
 		// Scratch policy (#443): frozen at construction. Scratch is interactive,
-		// so its checkpoint journal exists only when -allow-write built it;
-		// promotion is registered exactly when both consents exist. Without
-		// -allow-write, scratch still captures and queries but promote_artifact
-		// is absent.
+		// so its checkpoint journal exists when writes are mounted: always in a
+		// terminal Trusted session (ADR 0003), else only under -allow-write.
+		// Without a journal, scratch still captures and queries but
+		// promote_artifact is absent.
 		execOpts, line := scratchExecOptions(f.scratch, journal)
 		execOpts.CredentialScreenBudget = f.screenBudget
 		scratchLine = line

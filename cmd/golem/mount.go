@@ -172,6 +172,7 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 			}
 			sess.refreshCheckpoints(ctx)
 			_, _ = fmt.Fprintln(out, "writes enabled (checkpoint lease acquired; /auto-edits, /undo, /checkpoints available)")
+			notePlanWithholdsWrites(out, sess)
 			if sess.undoPending > 0 {
 				_, _ = fmt.Fprintf(out, "an interrupted undo exists (%d checkpoint(s)); /undo resumes it\n", sess.undoPending)
 			} else if sess.undoPending < 0 {
@@ -180,9 +181,18 @@ func handleAllowWrite(ctx context.Context, out io.Writer, sess *replSession, fie
 			return
 		}
 		_, _ = fmt.Fprintln(out, "writes already enabled")
+		notePlanWithholdsWrites(out, sess)
 		return
 	}
 	mountWriteTools(ctx, out, sess)
+}
+
+// notePlanWithholdsWrites follows a "writes enabled" line in mode plan, whose
+// turns stay read-only whatever is mounted.
+func notePlanWithholdsWrites(out io.Writer, sess *replSession) {
+	if sess.effectiveMode() == modePlan {
+		_, _ = fmt.Fprintln(out, "mode plan still withholds them; /mode ask to use them")
+	}
 }
 
 // mountWriteTools mounts write_file/edit_file, acquires the exclusive

@@ -145,7 +145,7 @@ func TestFrontendStructuralContracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs := string(runsRaw)
-	for _, want := range []string{"createRunsTab", "renderWaterfallSvg", "renderPressureCacheSvg", "verified_applied", "unverified_key_unavailable", "unverified_key_mismatch", "coincident_load", "buildMarkdownReport", "applyRoute"} {
+	for _, want := range []string{"createRunsTab", "renderWaterfallSvg", "renderPressureCacheSvg", "verified_applied", "unverified_key_unavailable", "unverified_key_mismatch", "coincident_load", "buildMarkdownReport", "applyRoute", "sp.approval_mode"} {
 		if !strings.Contains(runs, want) {
 			t.Errorf("tabs/runs.js missing %q", want)
 		}

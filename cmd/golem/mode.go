@@ -90,6 +90,11 @@ func validateModeFlags(f flags) error {
 	if f.promptSet && m.isMutating() {
 		return golemText("golem: -mode " + string(m) + " is not allowed with -p; use -allow-tool for headless mutations")
 	}
+	if f.promptSet && m == modePlan && len(f.allowTools) > 0 {
+		// A one-shot run cannot leave plan, so every allowed tool would be
+		// withheld after the run had taken the checkpoint lease for it.
+		return golemText("golem: -mode plan conflicts with -allow-tool")
+	}
 	return nil
 }
 
