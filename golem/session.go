@@ -242,6 +242,69 @@ func (r *Runtime) CompactThread(ctx context.Context, threadID string) (Compactio
 	return report, nil
 }
 
+// saveThreadExposure persists the merged exposure record onto the thread
+// without appending any turn messages (used when Turn.RetainForeignExposure is
+// set and a turn fails, is canceled, or ends without a final answer) (#943).
+// It runs with context.WithoutCancel so cancellation cannot drop the exposure
+// record, and retries once on a CAS conflict to preserve concurrent updates.
+func (r *Runtime) saveThreadExposure(ctx context.Context, state *threadState, foreignLabel string, runExp agent.Exposure) error {
+	persistCtx := context.WithoutCancel(ctx)
+	store, err := r.threadStore(persistCtx)
+	if err != nil {
+		return err
+	}
+	current := state.conversation
+	for attempt := range 2 {
+		prior := (&threadState{conversation: current}).priorExposure()
+		merged := mergeRetainedExposure(*prior, runExp, foreignLabel)
+		if current.Exposure == merged && current.Revision > 0 {
+			state.conversation = current
+			return nil
+		}
+		candidate := current
+		candidate.Exposure = merged
+		revision, err := store.store.Save(persistCtx, candidate)
+		if err == nil {
+			candidate.Revision = revision
+			state.conversation = candidate
+			r.secureThreadStore(store)
+			return nil
+		}
+		if !errors.Is(err, conversation.ErrConflict) || attempt == 1 {
+			return fmt.Errorf("golem: save thread exposure %q: %w", candidate.ID, err)
+		}
+		reloaded, lerr := r.loadThread(persistCtx, current.ID)
+		if lerr != nil {
+			return fmt.Errorf("golem: reload thread exposure %q: %w", candidate.ID, lerr)
+		}
+		current = reloaded.conversation
+	}
+	return nil
+}
+
+func mergeRetainedExposure(prior, runExp agent.Exposure, foreignLabel string) agent.Exposure {
+	merged := agent.Exposure{Recorded: true}
+	apply := func(e agent.Exposure) {
+		if (e.Foreign || e.Unknown) && merged.First == "" {
+			merged.First = conversation.BoundExposureFirst(e.First)
+		}
+		merged.Foreign = merged.Foreign || e.Foreign
+		merged.Unknown = merged.Unknown || e.Unknown
+	}
+	if prior.Recorded {
+		apply(prior)
+	} else {
+		apply(agent.Exposure{Unknown: true, First: "history"})
+	}
+	if runExp.Recorded {
+		apply(runExp)
+	}
+	if foreignLabel != "" {
+		apply(agent.Exposure{Foreign: true, First: foreignLabel})
+	}
+	return merged
+}
+
 // saveThread persists one completed turn and then compresses it against
 // budget — the budget the turn reserved, never a later publication (#376).
 func (r *Runtime) saveThread(ctx context.Context, active *activeRun, budget agent.Budget, state *threadState, userMessage string, result agent.Result) error {

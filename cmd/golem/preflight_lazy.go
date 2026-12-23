@@ -522,3 +522,27 @@ func (s *replSession) updateTurnGateContentionFor(cfg *config.Config, extraForeg
 	bgKeys := backgroundModelKeys(cfg, bgChains)
 	s.turnGate.SetContended(contended, fgKeys, fgWildcards, bgKeys)
 }
+
+// recomputeTurnGateContentionForConfig recomputes same-host loopback contention
+// between a temporary foreground profile's config/chains (such as /escalate)
+// and the primary session's background auto-index config/chains (#946, #943).
+func (s *replSession) recomputeTurnGateContentionForConfig(fgCfg *config.Config, fgChains [][]string) {
+	if s == nil || s.turnGate == nil || fgCfg == nil {
+		return
+	}
+	var bgCfg *config.Config
+	if s.selection.effective != nil {
+		bgCfg = s.selection.effective.Config()
+	}
+	var bgChains [][]string
+	if len(s.autoIndexEmbChain) > 0 {
+		bgChains = append(bgChains, s.autoIndexEmbChain)
+	}
+	if s.mixed && len(s.autoIndexSummarizeChain) > 0 {
+		bgChains = append(bgChains, s.autoIndexSummarizeChain)
+	}
+	contended := detectSameHostContentionConfigs(fgCfg, fgChains, bgCfg, bgChains)
+	fgKeys, fgWildcards := foregroundModelKeys(fgCfg, fgChains)
+	bgKeys := backgroundModelKeys(bgCfg, bgChains)
+	s.turnGate.SetContended(contended, fgKeys, fgWildcards, bgKeys)
+}
