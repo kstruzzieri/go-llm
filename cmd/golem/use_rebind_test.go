@@ -196,7 +196,14 @@ func runUseSessionHooked(t *testing.T, root string, args []string, hooks runHook
 			_, _ = stdinW.WriteString(s.line + "\n")
 		}
 	}()
-	hooks.afterSessionReady = func(s *replSession) error { sess = s; return nil }
+	ready := hooks.afterSessionReady
+	hooks.afterSessionReady = func(s *replSession) error {
+		sess = s
+		if ready != nil {
+			return ready(s)
+		}
+		return nil
+	}
 	base := []string{"-root", root, "-no-memory", "-no-git-context", "-no-project-context", "-no-editor", "-no-color", "-no-probe", "-no-cap-probe"}
 	err = run(append(base, args...), stdinR, files[0], files[1], hooks)
 	_ = stdinR.Close()

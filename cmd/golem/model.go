@@ -386,9 +386,25 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	}
 	defer endTurn()
 
-	if err := sess.ensurePreflight(ctx, out); err != nil {
-		reportLazyPreflightError(ctx, out, sess, err)
-		return
+	// Before the first goal the servers are still to be found and read, but
+	// the startup chain is not checked: a chain that fails its check is what
+	// this command repairs (#946). The candidate is prepared on that stack,
+	// which the session keeps only if the switch succeeds.
+	var backend *lazyBackend
+	if sess.lazyPreflight.pending() {
+		var berr error
+		if backend, berr = sess.prepareLazyBackend(ctx, out); berr != nil {
+			reportLazyPreflightError(ctx, out, sess, berr)
+			return
+		}
+		before := sess.selection
+		sess.selection = backend.selectionOn(sess.selection)
+		defer func() {
+			if sess.lazyPreflight.backend != backend { // never committed
+				sess.selection = before
+				backend.rollback()
+			}
+		}()
 	}
 
 	sw, newGrantAdmitted, err := prepareModelSwitch(ctx, sess, arg)
@@ -428,6 +444,16 @@ func handleModelSet(ctx context.Context, out io.Writer, sess *replSession, arg s
 	sess.newOrchestrator = sw.newOrch
 	sess.pressure = nil // the old sample described a request the old model assembled
 	sess.lastModel = "" // nothing has routed on the new selection yet
+	if backend != nil {
+		// The rest of the deferred preflight (an explicit dispatch chain, the
+		// tools bound to the startup stack) still runs before the first goal,
+		// now over the chain this command just checked and reports below.
+		problems := sess.commitLazyBackend(ctx, backend)
+		sess.lazyPreflight.plan, sess.lazyPreflight.chainReported = chainPlanFor(sw.routes[0]), true
+		if block := renderNeedsAttention(styleFor(sess.stdoutFile, sess.noColor), problems, false, ""); block != "" {
+			_, _ = fmt.Fprintln(out, block)
+		}
+	}
 	sess.recomputeTurnGateContention()
 	if sw.thinkNotice != "" {
 		_, _ = fmt.Fprintln(out, sw.thinkNotice)

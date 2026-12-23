@@ -67,8 +67,11 @@ func statusDetails(sess *replSession, v *startupView) []string {
 		d = append(d, "session: persistence off")
 	}
 	d = append(d, projectContextStatus(sess), retrieveStatus(sess), formatThinkOptions(sess.runtime.ModelOptions()))
-	if src := sess.selection.ceilingSource; src == inputCeilingExplicit || src == inputCeilingChainMinimum {
+	if src := sess.selection.ceilingSource; src == inputCeilingExplicit || src == inputCeilingChainMinimum || src == inputCeilingPending {
 		d = append(d, inputCeilingResolution{ceiling: sess.runtime.Budget().InputCeiling, source: src}.line())
+	}
+	if lp := sess.lazyPreflight; lp.pending() && !lp.chainReported {
+		d = append(d, "model servers and tool support: checked before the first goal")
 	}
 	last := sess.lastModel
 	if last == "" {
@@ -119,6 +122,11 @@ func retrieveStatus(sess *replSession) string {
 	switch {
 	case state == retrieveWarming:
 		switch phase {
+		case autoIndexPhaseNone:
+			text = "warming"
+			if lp := sess.lazyPreflight; lp.pending() && lp.indexYielded.Load() {
+				text = "warming (deferred until the first goal)"
+			}
 		case autoIndexPhasePaused:
 			text = "warming (paused during turn)"
 		case autoIndexPhaseDeferred:

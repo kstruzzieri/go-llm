@@ -61,7 +61,10 @@ type autoIndexJob struct {
 	usage         *usageLedger      // query embeddings of each published generation; nil records nothing
 	ready         *readyRetrieve
 	gate          *turnGate // optional same-host contention coordinator (#946)
-	notice        func(string)
+	// yield, when set, reports whether an unreachable embedding server should
+	// end the job quietly because a deferred preflight will start it again.
+	yield  func() bool
+	notice func(string)
 
 	// openRetriever is a test seam: nil selects the real buildGatedRetriever
 	// over cfg/router; tests inject a fake because buildGatedRetriever needs
@@ -85,12 +88,22 @@ type indexTarget struct {
 type autoIndexRunner struct {
 	launch func(indexTarget) (stop func())
 	halt   func()
+	target indexTarget // what the last job ran over
 }
 
 // start replaces the running job, if any, with one over t.
 func (r *autoIndexRunner) start(t indexTarget) {
 	r.stop()
+	r.target = t
 	r.halt = r.launch(t)
+}
+
+// restart runs the last job again. Safe on nil and when none ever ran.
+func (r *autoIndexRunner) restart() {
+	if r == nil || r.halt == nil {
+		return
+	}
+	r.start(r.target)
 }
 
 // stop cancels and joins the running job. Safe on nil and when none runs.
@@ -187,6 +200,9 @@ func executeAutoIndex(ctx context.Context, job autoIndexJob) error {
 		releaseProbe()
 	}
 	if err != nil {
+		if ctx.Err() == nil && job.yield != nil && job.yield() {
+			return err
+		}
 		return fail(err)
 	}
 

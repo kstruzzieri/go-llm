@@ -298,7 +298,6 @@ type turnGate struct {
 	cooldownUntil time.Time
 	bgInflight    int
 	bgRunning     bool
-	bgWaiting     bool
 }
 
 func newTurnGate(contended bool, fgKeys map[provider.ModelKey]bool, fgWildcards map[string]bool, bgKeys map[provider.ModelKey]bool, opts ...turnGateOption) *turnGate {
@@ -404,9 +403,6 @@ func (g *turnGate) SetBackgroundRunning(running bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.bgRunning = running
-	if !running {
-		g.bgWaiting = false
-	}
 	g.broadcastLocked()
 }
 
@@ -421,13 +417,11 @@ func (g *turnGate) WaitStartupQuiet(ctx context.Context) error {
 	for {
 		g.mu.Lock()
 		if err := ctx.Err(); err != nil {
-			g.bgWaiting = false
 			g.mu.Unlock()
 			return err
 		}
 		if !g.contended {
 			g.quietCleared = true
-			g.bgWaiting = false
 			g.mu.Unlock()
 			return nil
 		}
@@ -438,11 +432,9 @@ func (g *turnGate) WaitStartupQuiet(ctx context.Context) error {
 		}
 		if g.turnsActive == 0 && !now.Before(waitUntil) {
 			g.quietCleared = true
-			g.bgWaiting = false
 			g.mu.Unlock()
 			return nil
 		}
-		g.bgWaiting = true
 		ch := g.notify
 		var waitDur time.Duration
 		if g.turnsActive == 0 && waitUntil.After(now) {
@@ -451,9 +443,6 @@ func (g *turnGate) WaitStartupQuiet(ctx context.Context) error {
 		g.mu.Unlock()
 
 		if err := waitGateSignal(ctx, ch, waitDur); err != nil {
-			g.mu.Lock()
-			g.bgWaiting = false
-			g.mu.Unlock()
 			return err
 		}
 	}
@@ -514,13 +503,11 @@ func (g *turnGate) AcquireBackground(ctx context.Context) (func(), error) {
 	for {
 		g.mu.Lock()
 		if err := ctx.Err(); err != nil {
-			g.bgWaiting = false
 			g.mu.Unlock()
 			return nil, err
 		}
 		if !g.contended {
 			g.bgInflight++
-			g.bgWaiting = false
 			g.mu.Unlock()
 			return g.releaseBackgroundFunc(), nil
 		}
@@ -531,11 +518,9 @@ func (g *turnGate) AcquireBackground(ctx context.Context) (func(), error) {
 		}
 		if g.turnsActive == 0 && g.bgInflight == 0 && !now.Before(waitUntil) {
 			g.bgInflight++
-			g.bgWaiting = false
 			g.mu.Unlock()
 			return g.releaseBackgroundFunc(), nil
 		}
-		g.bgWaiting = true
 		ch := g.notify
 		var waitDur time.Duration
 		if g.turnsActive == 0 && g.bgInflight == 0 && waitUntil.After(now) {
@@ -544,9 +529,6 @@ func (g *turnGate) AcquireBackground(ctx context.Context) (func(), error) {
 		g.mu.Unlock()
 
 		if err := waitGateSignal(ctx, ch, waitDur); err != nil {
-			g.mu.Lock()
-			g.bgWaiting = false
-			g.mu.Unlock()
 			return nil, err
 		}
 	}
@@ -597,7 +579,9 @@ func (g *turnGate) TryAcquireProbe(ctx context.Context, key provider.ModelKey) (
 }
 
 // Phase reports the live scheduling state of the background auto-index job
-// for /status rendering (#946).
+// for /status rendering (#946). It reads what holds the job back, never
+// whether a request is waiting: the indexer embeds several files at once, so
+// one request is usually queued behind another while the job makes progress.
 func (g *turnGate) Phase() autoIndexPhase {
 	if g == nil {
 		return autoIndexPhaseNone
@@ -612,7 +596,7 @@ func (g *turnGate) Phase() autoIndexPhase {
 			return autoIndexPhasePaused
 		}
 		now := g.now()
-		if g.bgWaiting || (!g.quietCleared && now.Before(g.quietUntil)) || now.Before(g.cooldownUntil) {
+		if (!g.quietCleared && now.Before(g.quietUntil)) || now.Before(g.cooldownUntil) {
 			return autoIndexPhaseDeferred
 		}
 	}

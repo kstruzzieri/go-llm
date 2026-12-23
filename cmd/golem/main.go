@@ -195,8 +195,8 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.prompt, "p", "", "one-shot mode: run a single agent turn with this prompt and exit; only the final answer goes to stdout (implies -no-session -no-compress -no-memory; approval-gated tools are unavailable, so -allow-write/-allow-exec are ignored)")
 	fs.StringVar(&f.ragDB, "rag-db", "", "path to a prebuilt RAG SQLite DB to enable the retrieve tool")
 	fs.IntVar(&f.maxSteps, "max-steps", 0, "max agent steps per prompt (0 => default 16)")
-	fs.IntVar(&f.warnTokens, "warn-tokens", defaultWarnTokens, "soft per-turn token warning threshold (0 disables; overridden by CLI > profile defaults > 1000000)")
-	fs.Float64Var(&f.warnCostUSD, "warn-cost", defaultWarnCostUSD, "soft per-turn estimated USD cost warning threshold (0 disables; overridden by CLI > profile defaults > 2.00)")
+	fs.IntVar(&f.warnTokens, "warn-tokens", defaultWarnTokens, "soft per-turn token warning threshold (0 disables; without this flag, the Model Profile's golem.warn_tokens applies)")
+	fs.Float64Var(&f.warnCostUSD, "warn-cost", defaultWarnCostUSD, "soft per-turn estimated USD cost warning threshold (0 disables; without this flag, the Model Profile's golem.warn_cost_usd applies)")
 	fs.IntVar(&f.inputCeiling, "input-ceiling", 0, "token input ceiling (0 => derive from model context)")
 	fs.IntVar(&f.outputReserve, "output-reserve", 0, "token output reserve")
 	fs.BoolVar(&f.noColor, "no-color", false, "disable ANSI styling (automatic for non-terminal output, NO_COLOR, or TERM=dumb)")
@@ -1139,6 +1139,8 @@ type runHooks struct {
 	// forceLazyPreflight enables lazy interactive provider preflight in piped
 	// cross-OS tests where stdin is not a TTY (#946). Production leaves it false.
 	forceLazyPreflight bool
+	// turnGateOptions shortens the turn gate's windows in tests (#946).
+	turnGateOptions []turnGateOption
 	// afterBackgroundReady runs once in the interactive branch, after the exec
 	// tools are registered and the background manager's replCtx shutdown
 	// binding is in place (#346). It receives the real manager (nil when
@@ -1667,7 +1669,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 	initFGKeys, initFGWildcards := foregroundModelKeys(eff.Config(), initFGChains)
 	initBGKeys := backgroundModelKeys(eff.Config(), initBGChains)
-	tGate := newTurnGate(detectSameHostContention(eff.Config(), initFGChains, initBGChains), initFGKeys, initFGWildcards, initBGKeys)
+	tGate := newTurnGate(detectSameHostContention(eff.Config(), initFGChains, initBGChains), initFGKeys, initFGWildcards, initBGKeys, hooks.turnGateOptions...)
 
 	backendRes, err := resolveBackend(startupCtx, eff.Config(), backendResolveOpts{
 		flagBaseURL:    f.baseURL,
@@ -1809,7 +1811,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			budget: initialBudget,
 			caller: newActiveChainCaller(bundle.Router, plan),
 		}
-		inputCeiling = inputCeilingResolution{ceiling: initialCeiling}
+		// The requested setting, until the preflight checks it against the
+		// model: /think, /status and a /use or /model set before the first
+		// goal all read it from the runtime.
+		thinkOpts = thinkModelOptions(f.think)
+		inputCeiling = inputCeilingResolution{ceiling: initialCeiling, source: inputCeilingPending}
 		if f.inputCeiling > 0 {
 			inputCeiling.source = inputCeilingExplicit
 			inputCeilingLine = inputCeiling.line()
@@ -1831,7 +1837,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			profileStore:   profileStore,
 			evidenceLog:    evidenceLog,
 			capStatus:      capStatus,
-			dchain:         slices.Clone(dchain),
 			droles:         slices.Clone(droles),
 			delegateChain:  slices.Clone(delegateChain),
 			summarizeChain: slices.Clone(summarizeRoute.Chain),
@@ -2812,6 +2817,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 					summarize:     wrapBackgroundSummarizer(t.summarize, tGate),
 					ready:         ready,
 					gate:          tGate,
+					yield:         lazyPreflight.yieldIndex,
 					notice:        notice,
 				})
 			}()

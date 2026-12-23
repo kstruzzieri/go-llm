@@ -18,6 +18,9 @@ const (
 	inputCeilingExplicit     inputCeilingSource = "explicit"
 	inputCeilingChainMinimum inputCeilingSource = "chain minimum"
 	inputCeilingDefault      inputCeilingSource = "default"
+	// inputCeilingPending is an interactive session's ceiling before its
+	// deferred preflight has read the model's context window (#946).
+	inputCeilingPending inputCeilingSource = "pending"
 )
 
 type inputCeilingResolution struct {
@@ -123,6 +126,10 @@ type toolCallExplainer interface {
 var _ toolCallExplainer = (*provider.ModelRegistry)(nil)
 
 func (r inputCeilingResolution) line() string {
+	if r.source == inputCeilingPending {
+		// No number: the placeholder budget is not this model's ceiling.
+		return "input ceiling: not checked yet; golem reads it from the model before the first goal"
+	}
 	source := string(r.source)
 	if r.source == inputCeilingDefault {
 		// Entry names come from models.json, possibly the working directory's:

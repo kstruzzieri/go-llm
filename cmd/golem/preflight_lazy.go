@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 	"slices"
-	"sync"
+	"sync/atomic"
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
@@ -24,15 +24,32 @@ import (
 // network-dependent provider preparation (backend discovery, provider
 // inventory refresh, model capability/thinking/ceiling preflight, and dispatch
 // preflight) lazily before the first interactive inference call (#946).
+//
+// It runs in two stages. The server stage (prepareLazyBackend) finds the
+// servers and reads their model lists. The chain stage (ensurePreflight)
+// checks the selected models. /model set runs only the first, because the
+// startup chain can be the very thing the command is there to replace.
+//
+// Everything but the two atomics belongs to the session goroutine. The
+// background index job reads those, and must never block here: the session
+// goroutine joins that job from inside the preflight.
 type lazyStartupPreflight struct {
-	mu   sync.Mutex
-	done bool
+	done atomic.Bool
+	// indexYielded records that the index job stopped quietly because this
+	// preflight was still to run; the preflight then starts it again.
+	indexYielded atomic.Bool
+
+	// backend is the committed server stage; nil until one commits.
+	backend *lazyBackend
+	// chainReported is set once /model set has checked and reported the chain
+	// in plan, so the chain stage does not repeat those problems.
+	chainReported bool
 
 	cfg            *config.Config
 	eff            *providerbootstrap.Effective
-	bundle         *providerbootstrap.Bundle
+	bundle         *providerbootstrap.Bundle // the startup bundle, its model lists unread
 	activeRoute    providerbootstrap.PlannedRoute
-	plan           chainPlan
+	plan           chainPlan // the chain the chain stage checks; /model set replaces it
 	netPlan        *providerbootstrap.NetworkPlan
 	f              flags
 	origin         config.Origin
@@ -44,7 +61,6 @@ type lazyStartupPreflight struct {
 	profileStore   fingerprint.Store
 	evidenceLog    fingerprint.EvidenceStore
 	capStatus      fingerprint.StoreStatus
-	dchain         []string
 	droles         [][]string
 	delegateChain  []string
 	summarizeChain []string
@@ -59,43 +75,60 @@ type lazyStartupPreflight struct {
 // markDone disables deferred startup preflight (for example after /use
 // replaces the entire provider stack).
 func (lp *lazyStartupPreflight) markDone() {
-	if lp == nil {
-		return
+	if lp != nil {
+		lp.done.Store(true)
 	}
-	lp.mu.Lock()
-	lp.done = true
-	lp.mu.Unlock()
 }
 
 // pending reports whether deferred startup preflight still needs to run.
 func (lp *lazyStartupPreflight) pending() bool {
+	return lp != nil && !lp.done.Load()
+}
+
+// yieldIndex reports whether a failed background index job should stop
+// quietly: the deferred preflight can still move or reach its server, and
+// starts the job again when it completes. The store comes before the check so
+// a preflight finishing at the same moment sees the yield.
+func (lp *lazyStartupPreflight) yieldIndex() bool {
 	if lp == nil {
 		return false
 	}
-	lp.mu.Lock()
-	defer lp.mu.Unlock()
-	return !lp.done
+	lp.indexYielded.Store(true)
+	return lp.pending()
 }
 
-// ensurePreflight completes deferred interactive provider preflight before the
-// first model-bearing turn or provider-dependent slash command (#946). Headless
-// (-p) and AgentFlow sessions never attach lazyStartupPreflight, so this is a
-// no-op there. Errors are returned unwrapped so callers can render safe human
-// messages without leaking raw provider errors.
-func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error {
-	if s == nil || s.lazyPreflight == nil {
-		return nil
-	}
+// lazyBackend is a provider stack the server stage prepared: the startup
+// bundle with its model lists read, or a new bundle on a discovered port.
+type lazyBackend struct {
+	res             backendResolution
+	bundle          *providerbootstrap.Bundle
+	rebuilt         bool
+	resolveEndpoint endpointResolver
+	resolver        toolCallResolver
+	repairs         func() repairFacts
+	rollback        func() // undoes an uncommitted stage
+}
+
+// selectionOn is sel routed through b's provider stack.
+func (b *lazyBackend) selectionOn(sel modelSelection) modelSelection {
+	sel.effective = b.bundle.Effective
+	sel.models = b.bundle.Models
+	sel.router = b.bundle.Router
+	sel.resolveEndpoint = b.resolveEndpoint
+	sel.resolver = b.resolver
+	return sel
+}
+
+// prepareLazyBackend runs the server stage without publishing it. The caller
+// commits the result or rolls it back. A committed stage is returned as is.
+func (s *replSession) prepareLazyBackend(ctx context.Context, out io.Writer) (*lazyBackend, error) {
 	lp := s.lazyPreflight
-	lp.mu.Lock()
-	defer lp.mu.Unlock()
-	if lp.done {
-		return nil
+	if lp.backend != nil {
+		return lp.backend, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-
 	progressOut := out
 	if progressOut == nil {
 		progressOut = lp.stderr
@@ -112,41 +145,38 @@ func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error 
 		guardCandidate: discoveryCandidateGuard(ctx, lp.targetKey),
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
-	bundle := lp.bundle
-	bundleRebuilt := false
-	var (
-		pinnedProvider string
-		origDest       provider.Destination
-		hadOrigPin     bool
-	)
-	rollback := func() {
-		if bundleRebuilt && bundle != nil {
-			_ = bundle.Close()
-		}
-		if hadOrigPin {
-			lp.adm.restoreLoopback(pinnedProvider, origDest)
-		}
-		s.recomputeTurnGateContention()
-	}
-
+	b := &lazyBackend{res: backendRes, bundle: lp.bundle, rollback: func() {}}
 	if backendRes.source == "discovered" && backendRes.baseURL != "" {
+		var (
+			origDest   provider.Destination
+			hadOrigPin bool
+		)
 		if origPC, ok := lp.eff.Config().Providers[backendRes.providerKey]; ok {
 			if d, derr := provider.NewDestination(backendRes.providerKey, origPC.BaseURL); derr == nil && d.IsLocal() {
-				pinnedProvider, origDest, hadOrigPin = backendRes.providerKey, d, true
+				origDest, hadOrigPin = d, true
 			}
+		}
+		b.rollback = func() {
+			if b.rebuilt {
+				_ = b.bundle.Close()
+			}
+			if hadOrigPin {
+				lp.adm.restoreLoopback(backendRes.providerKey, origDest)
+			}
+			s.recomputeTurnGateContention()
 		}
 		pinned, perr := provider.NewDestination(backendRes.providerKey, backendRes.baseURL)
 		if perr != nil {
-			return fmt.Errorf("golem: pin discovered backend: %w", perr)
+			return nil, fmt.Errorf("golem: pin discovered backend: %w", perr)
 		}
 		if perr := lp.adm.pinLoopback(backendRes.providerKey, pinned); perr != nil {
-			return perr
+			return nil, perr
 		}
 		rebuilt, berr := providerbootstrap.New(ctx, providerbootstrap.Options{
 			Config:                          lp.cfg,
@@ -165,85 +195,147 @@ func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error 
 			SlotProbeGate: s.turnGate.TryAcquireProbe,
 		})
 		if berr != nil {
-			rollback()
-			return fmt.Errorf("bootstrap providers: %w", berr)
+			b.rollback()
+			return nil, fmt.Errorf("bootstrap providers: %w", berr)
 		}
-		bundle = rebuilt
-		bundleRebuilt = true
+		b.bundle, b.rebuilt = rebuilt, true
 		// Discovery may have moved the provider onto a contended loopback port;
 		// update contention and drain any in-flight background work before
 		// sending prepareModel probes (#946).
-		s.updateTurnGateContentionFor(bundle.Effective.Config())
+		s.updateTurnGateContentionFor(rebuilt.Effective.Config())
 		if derr := s.turnGate.DrainBackground(ctx); derr != nil {
-			rollback()
-			return derr
+			b.rollback()
+			return nil, derr
 		}
 	} else {
-		warnings, listings, rerr := bundle.RefreshActiveProviders(ctx, lp.gate, lp.netPlan.ActiveProviders)
+		warnings, listings, rerr := b.bundle.RefreshActiveProviders(ctx, lp.gate, lp.netPlan.ActiveProviders)
 		if rerr != nil {
-			return fmt.Errorf("bootstrap providers: %w", rerr)
+			return nil, fmt.Errorf("bootstrap providers: %w", rerr)
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		var retained []error
-		for _, w := range bundle.Warnings {
+		for _, w := range b.bundle.Warnings {
 			var pw *providerbootstrap.ProviderWarning
 			if errors.As(w, &pw) && pw.Op == "register" {
 				retained = append(retained, w)
 			}
 		}
-		bundle.Warnings = append(retained, warnings...)
-		bundle.Listings = listings
+		b.bundle.Warnings = append(retained, warnings...)
+		b.bundle.Listings = listings
 	}
 
-	resolveEndpoint := newPreflightEndpointResolver(bundle.Config, lp.f.ollamaURL, backendRes.providerKey, backendRes.diagSource())
-	var resolver toolCallResolver
+	b.resolveEndpoint = newPreflightEndpointResolver(b.bundle.Config, lp.f.ollamaURL, backendRes.providerKey, backendRes.diagSource())
 	if !lp.f.noCapProbe && lp.evidenceLog != nil {
-		resolver = bundle.Models
+		b.resolver = b.bundle.Models
 	}
-	repairs := func() repairFacts {
-		return newRepairFacts(bundle.Config, lp.origin, lp.loaded, repairRun{
+	b.repairs = func() repairFacts {
+		return newRepairFacts(b.bundle.Config, lp.origin, lp.loaded, repairRun{
 			planning:          lp.f.goalSet,
 			ollamaOverride:    lp.f.ollamaURL != "",
-			readsSaved:        readsSavedAnswers(resolver, lp.capStatus),
+			readsSaved:        readsSavedAnswers(b.resolver, lp.capStatus),
 			probeAllElsewhere: probeAllElsewhere(lp.cfg, lp.activeRoute, backendRes, lp.explicitURL, lp.f.noProbe),
-		}, resolveEndpoint)
+		}, b.resolveEndpoint)
 	}
+	return b, nil
+}
+
+// commitLazyBackend moves the session onto b, once, and returns what the user
+// must know about retrieval on the new stack. The caller has already published
+// a configuration that uses b, so nothing here can fail.
+func (s *replSession) commitLazyBackend(ctx context.Context, b *lazyBackend) []attentionEntry {
+	lp := s.lazyPreflight
+	if lp.backend == b {
+		return nil
+	}
+	lp.backend = b
+	s.selection = b.selectionOn(s.selection)
+	if !b.rebuilt {
+		return nil
+	}
+	s.switchedBundles = append(s.switchedBundles, b.bundle)
+	if s.summarizer != nil && !lp.f.noCompress {
+		s.summarizer.Set(agent.NewRouterSummarizerWithUsage(b.bundle.Router, lp.summarizeChain, func(model string, u provider.Usage) {
+			lp.usage.addSide("summarize", model, u)
+		}))
+	}
+	s.prices = priceLookup(b.bundle.Prices)
+	s.thinkModels = b.bundle.Models
+	s.secretMatcher = b.bundle.SecretMatcher
+	if s.canary != nil {
+		if configured, cerr := interceptor.NewConfiguredSecrets(b.bundle.SecretMatcher); cerr == nil {
+			s.canary.setConfigured(configured)
+		}
+	}
+	indexing := autoIndexEnabled(lp.f, lp.autoErr, lp.embChainErr)
+	target := indexTarget{cfg: b.bundle.Config, router: b.bundle.Router, embChain: lp.embChain}
+	if lp.f.progressive && indexing {
+		target.summarize = routerSourceSummaryGenerator(b.bundle.Router, lp.summarizeChain, lp.usage)
+	}
+	// Join the old job before forgetting its yield: the job started below
+	// answers for itself.
+	s.indexer.stop()
+	lp.indexYielded.Store(false)
+	return s.rebindRetrieval(context.WithoutCancel(ctx), lp.f, target, indexing, b.repairs())
+}
+
+// ensurePreflight completes deferred interactive provider preflight before the
+// first model-bearing turn or provider-dependent slash command (#946). Headless
+// (-p) and AgentFlow sessions never attach lazyStartupPreflight, so this is a
+// no-op there. Errors are returned unwrapped so callers can render safe human
+// messages without leaking raw provider errors.
+func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error {
+	if s == nil || !s.lazyPreflight.pending() {
+		return nil
+	}
+	lp := s.lazyPreflight
+	b, err := s.prepareLazyBackend(ctx, out)
+	if err != nil {
+		return err
+	}
+	committed := lp.backend == b // by an earlier /model set
+	defer func() {
+		if !committed {
+			b.rollback()
+		}
+	}()
+	bundle := b.bundle
 
 	prep, err := prepareModel(ctx, modelPreparation{
 		models:          bundle.Models,
 		router:          bundle.Router,
 		plan:            lp.plan,
-		resolveEndpoint: resolveEndpoint,
-		resolver:        resolver,
-		think:           lp.f.think,
-		inputCeiling:    lp.f.inputCeiling,
-		outputReserve:   lp.f.outputReserve,
-		pressureWarn:    lp.f.pressureWarn,
+		resolveEndpoint: b.resolveEndpoint,
+		resolver:        b.resolver,
+		// The live setting, never the startup flag: /think can have changed
+		// it while this preflight was pending.
+		think:         thinkFlagValue(s.runtime.ModelOptions()),
+		inputCeiling:  lp.f.inputCeiling,
+		outputReserve: lp.f.outputReserve,
+		pressureWarn:  lp.f.pressureWarn,
 	})
 	if err != nil {
-		rollback()
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		rollback()
 		return err
 	}
 
+	// s.dispatchChain, not the startup chain: a parent-following dispatch moved
+	// with /model set.
+	dchain := s.dispatchChain
 	var dispatchOutcomes []chainOutcome
 	childCeiling := prep.ceiling.ceiling
 	if lp.f.dispatch && lp.f.dispatchRole != "" {
 		_, douts, perr := preflightToolCapable(ctx, bundle.Models, chainRoute{
-			chain: lp.dchain, roles: lp.droles, label: dispatchPreflightLabel, kind: chainDispatch,
-		}, resolveEndpoint, resolver)
+			chain: dchain, roles: lp.droles, label: dispatchPreflightLabel, kind: chainDispatch,
+		}, b.resolveEndpoint, b.resolver)
 		if perr != nil {
-			rollback()
 			return perr
 		}
-		limit, lerr := resolveInputCeiling(ctx, bundle.Models, lp.dchain, dispatchUseCase, lp.f.inputCeiling, lp.f.outputReserve, resolver != nil)
+		limit, lerr := resolveInputCeiling(ctx, bundle.Models, dchain, dispatchUseCase, lp.f.inputCeiling, lp.f.outputReserve, b.resolver != nil)
 		if lerr != nil {
-			rollback()
 			return lerr
 		}
 		dispatchOutcomes = douts
@@ -254,12 +346,11 @@ func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error 
 	if lp.f.dispatch {
 		for i, t := range nextTools {
 			if t.Spec().Name == agenttools.DispatchToolName {
-				fan := resolveDispatchFanout(bundle.Router.SlotCapacity, lp.dchain)
-				caller := newRouterChainCallerFor(bundle.Router, lp.dchain, dispatchUseCase)
+				fan := resolveDispatchFanout(bundle.Router.SlotCapacity, dchain)
+				caller := newRouterChainCallerFor(bundle.Router, dchain, dispatchUseCase)
 				childTools := nextTools[:i]
 				dpt, derr := newDispatchTool(caller, lp.f, agent.Budget{InputCeiling: childCeiling, OutputReserve: lp.f.outputReserve}, fan, lp.dispatchNotice.notify, childTools, s.canary)
 				if derr != nil {
-					rollback()
 					return derr
 				}
 				nextTools[i] = dpt
@@ -267,12 +358,11 @@ func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error 
 			}
 		}
 	}
-	if bundleRebuilt && lp.f.delegate {
+	if b.rebuilt && lp.f.delegate {
 		for i, t := range nextTools {
 			if t.Spec().Name == "delegate_code" {
 				dt, _, derr := buildDelegateTool(bundle.Router, lp.f.delegateRole, lp.delegateChain, nil, lp.usage)
 				if derr != nil {
-					rollback()
 					return derr
 				}
 				nextTools[i] = dt
@@ -283,48 +373,19 @@ func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error 
 
 	nextFactory := newOrchestratorFactory(prep.caller, lp.f, s.selection.orchVerifier, s.canary)
 	nextOrch := nextFactory()
-	nextModelOpts := applyThinkOptions(s.runtime.ModelOptions(), prep.thinkOpts)
 	if err := s.runtime.ReplaceConfiguration(ctx, golemruntime.Configuration{
 		System:       s.baseSystem,
 		Tools:        nextTools[s.readToolCount:],
-		ModelOptions: nextModelOpts,
+		ModelOptions: applyThinkOptions(s.runtime.ModelOptions(), prep.thinkOpts),
 		Orchestrator: nextOrch,
 		Budget:       prep.budget,
 	}); err != nil {
-		rollback()
 		return err
 	}
 
-	var rebindProblems []attentionEntry
-	if bundleRebuilt {
-		s.switchedBundles = append(s.switchedBundles, bundle)
-		if s.summarizer != nil && !lp.f.noCompress {
-			s.summarizer.Set(agent.NewRouterSummarizerWithUsage(bundle.Router, lp.summarizeChain, func(model string, u provider.Usage) {
-				lp.usage.addSide("summarize", model, u)
-			}))
-		}
-		s.prices = priceLookup(bundle.Prices)
-		s.thinkModels = bundle.Models
-		s.secretMatcher = bundle.SecretMatcher
-		if s.canary != nil {
-			if configured, cerr := interceptor.NewConfiguredSecrets(bundle.SecretMatcher); cerr == nil {
-				s.canary.setConfigured(configured)
-			}
-		}
-		indexing := autoIndexEnabled(lp.f, lp.autoErr, lp.embChainErr)
-		target := indexTarget{cfg: bundle.Config, router: bundle.Router, embChain: lp.embChain}
-		if lp.f.progressive && indexing {
-			target.summarize = routerSourceSummaryGenerator(bundle.Router, lp.summarizeChain, lp.usage)
-		}
-		rebindProblems = s.rebindRetrieval(context.WithoutCancel(ctx), lp.f, target, indexing, repairs())
-	}
-
+	committed = true
+	rebindProblems := s.commitLazyBackend(ctx, b)
 	nextSel := s.selection
-	nextSel.effective = bundle.Effective
-	nextSel.models = bundle.Models
-	nextSel.router = bundle.Router
-	nextSel.resolveEndpoint = resolveEndpoint
-	nextSel.resolver = resolver
 	nextSel.checkOutcomes = prep.outcomes
 	nextSel.ceilingSource = prep.ceiling.source
 	nextSel.ceilingFallbackFrom = prep.ceiling.fallbackFrom
@@ -337,45 +398,54 @@ func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error 
 	s.tools = nextTools
 	s.orch = nextOrch
 	s.newOrchestrator = nextFactory
+	s.recomputeTurnGateContention()
 
+	// Everything a synchronous startup would have drawn as needing attention
+	// is news now: the startup view was drawn before any of it was checked.
+	var problems []attentionEntry
 	if s.startup != nil {
 		pf := providerFacts{
-			backendLine:   backendRes.notice,
+			backendLine:   b.res.notice,
 			delegateChain: lp.delegateChain,
 			dispatch:      dispatchOutcomes,
-			backendIssues: backendRes.issues,
-			bootstrap:     bootstrapIssues(bundle.Warnings, func(p string) []string { return edgePurposes(lp.netPlan.Edges, p) }, resolveEndpoint),
+			backendIssues: b.res.issues,
+			bootstrap:     bootstrapIssues(bundle.Warnings, func(p string) []string { return edgePurposes(lp.netPlan.Edges, p) }, b.resolveEndpoint),
 		}
 		if lp.f.dispatch && lp.f.dispatchRole != "" {
-			pf.dispatchChain = lp.dchain
+			pf.dispatchChain = dchain
 		}
-		s.startup.switchProvider(pf, prep.outcomes, repairs())
+		problems = s.startup.switchProvider(pf, prep.outcomes, b.repairs())
 		s.startup.chain = prep.outcomes
 		if prep.thinkIgnored != nil {
 			s.startup.problems = append(s.startup.problems, prep.thinkIgnored.problem())
 		}
 		if prep.ceiling.source == inputCeilingDefault {
-			s.startup.problems = append(s.startup.problems, prep.ceiling.problem(repairs()))
+			s.startup.problems = append(s.startup.problems, prep.ceiling.problem(b.repairs()))
 			s.startup.ceilingEntry = len(s.startup.problems)
 		}
-		if len(rebindProblems) > 0 {
-			s.startup.problems = append(s.startup.problems, rebindProblems...)
-		}
+		s.startup.problems = append(s.startup.problems, rebindProblems...)
 	}
-
-	s.recomputeTurnGateContention()
+	problems = append(problems, rebindProblems...)
+	if !lp.chainReported {
+		if prep.ceiling.source == inputCeilingDefault {
+			problems = append(problems, prep.ceiling.problem(b.repairs()))
+		}
+		problems = append(problems, outcomeEntries(groupOutcomes(configuredOutcomes(prep.outcomes), b.repairs(), false), callerStartup, b.repairs())...)
+	}
+	problems = append(problems, outcomeEntries(groupOutcomes(dispatchOutcomes, b.repairs(), false), callerStartupDispatch, b.repairs())...)
 	if out != nil {
-		if len(rebindProblems) > 0 {
-			if block := renderNeedsAttention(styleFor(s.stdoutFile, s.noColor), rebindProblems, false, ""); block != "" {
-				_, _ = fmt.Fprintln(out, block)
-			}
+		if block := renderNeedsAttention(styleFor(s.stdoutFile, s.noColor), problems, false, ""); block != "" {
+			_, _ = fmt.Fprintln(out, block)
 		}
 		if notice := prep.thinkIgnored.notice(); notice != "" {
 			_, _ = fmt.Fprintln(out, notice)
 		}
 	}
-	lp.bundle = bundle
-	lp.done = true
+
+	lp.markDone()
+	if lp.indexYielded.Load() {
+		s.indexer.restart()
+	}
 	return nil
 }
 

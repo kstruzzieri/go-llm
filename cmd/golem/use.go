@@ -588,6 +588,20 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		return
 	}
 
+	// Discovery and the capability checks below are model traffic, so the index
+	// yields as it does for a goal (#946). Contention is forced on because the
+	// candidate can share a host with the running index that the current
+	// profile's chat does not; a switch that succeeds replaces that job, and
+	// the recompute restores the truth either way.
+	sess.turnGate.SetContended(true, nil, nil, nil)
+	defer sess.recomputeTurnGateContention()
+	endTurn, gateErr := sess.turnGate.BeginTurn(ctx)
+	if gateErr != nil {
+		_, _ = io.WriteString(out, refusalText(ctx, sess, "profile unchanged: ", "the background index could not yield", callerSwitchRefused, gateErr))
+		return
+	}
+	defer endTurn()
+
 	backendRes, err := resolveBackend(ctx, eff.Config(), backendResolveOpts{
 		flagBaseURL:    mergedFlags.baseURL,
 		flagSet:        mergedFlags.baseURLSet,
