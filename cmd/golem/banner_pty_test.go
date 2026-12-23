@@ -155,7 +155,7 @@ const colorFirstLine = "   ▄▀▀▀▀▀▄                  █"
 func TestBannerFirstBytesOrdinaryTerminal(t *testing.T) {
 	cfg := bannerBackend(t)
 	p := openPTY(t)
-	r := startBannerRun(t, p, p.slave, p.slave, p.slave, bannerEnv, replArgs(cfg, t.TempDir())...)
+	r := startBannerRun(t, p, p.slave, p.slave, p.slave, bannerEnv, append(replArgs(cfg, t.TempDir()), "-v")...)
 	r.waitFor("the first prompt", func() bool { return strings.Contains(r.norm(), promptText) })
 	out := sgrSeq.ReplaceAllString(r.norm(), "")
 	if !strings.HasPrefix(out, colorFirstLine+"\n") {
@@ -179,7 +179,7 @@ func TestBannerFirstStderrBytes(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = stdout.Close() })
 	// Cooked scanner: the prompt is on stdout, so nothing but /exit is sent.
-	r := startBannerRun(t, p, p.slave, stdout, p.slave, bannerEnv, replArgs(cfg, t.TempDir())...)
+	r := startBannerRun(t, p, p.slave, stdout, p.slave, bannerEnv, append(replArgs(cfg, t.TempDir()), "-v")...)
 	r.waitFor("the banner", r.hasBanner)
 	if out := sgrSeq.ReplaceAllString(r.norm(), ""); !strings.HasPrefix(out, colorFirstLine+"\n") {
 		t.Errorf("first stderr bytes = %q, want the colored layout's first line", out)
@@ -206,7 +206,7 @@ func TestBannerAbsentOnEarlyValidationError(t *testing.T) {
 func TestBannerAboveLaterSetupFailure(t *testing.T) {
 	cfg := bannerBackend(t)
 	p := openPTY(t)
-	args := append(replArgs(cfg, t.TempDir()), "-base-url", "http://127.0.0.1:1/?q=1")
+	args := append(replArgs(cfg, t.TempDir()), "-v", "-base-url", "http://127.0.0.1:1/?q=1")
 	r := startBannerRun(t, p, p.slave, p.slave, p.slave, bannerEnv, args...)
 	if code := r.wait(); code == 0 {
 		t.Error("exit = 0, want a failure")
@@ -221,7 +221,7 @@ func TestBannerAboveLaterSetupFailure(t *testing.T) {
 func TestBannerThenSetupFailureSeparator(t *testing.T) {
 	cfg := bannerBackend(t)
 	p := openPTY(t)
-	args := append(replArgs(cfg, t.TempDir()), "-base-url", "http://127.0.0.1:1/?q=1")
+	args := append(replArgs(cfg, t.TempDir()), "-v", "-base-url", "http://127.0.0.1:1/?q=1")
 	r := startBannerRun(t, p, p.slave, p.slave, p.slave, bannerEnv, args...)
 	r.wait()
 	out := sgrSeq.ReplaceAllString(r.norm(), "")
@@ -295,7 +295,7 @@ func TestBannerAbsentHeadlessAndSubcommands(t *testing.T) {
 
 func TestBannerWithAgentflowFlagsOnly(t *testing.T) {
 	cfg := bannerBackend(t)
-	for _, extra := range [][]string{{"-agentflow-src", "x"}, {"-agentflow-env", "GOLEM_857_TEST"}} {
+	for _, extra := range [][]string{{"-agentflow-src", "x", "-v"}, {"-agentflow-env", "GOLEM_857_TEST", "-v"}} {
 		t.Run(extra[0], func(t *testing.T) {
 			p := openPTY(t)
 			r := startBannerRun(t, p, p.slave, p.slave, p.slave, bannerEnv, append(replArgs(cfg, t.TempDir()), extra...)...)
@@ -312,7 +312,7 @@ func TestBannerOnce(t *testing.T) {
 	dataHome := t.TempDir()
 	env := append([]string{"XDG_DATA_HOME=" + dataHome}, bannerEnv...)
 	sessArgs := func(extra ...string) []string {
-		return append([]string{"-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-cap-probe", "-no-memory", "-no-rag",
+		return append([]string{"-v", "-config", cfg, "-root", t.TempDir(), "-no-probe", "-no-cap-probe", "-no-memory", "-no-rag",
 			"-no-project-context", "-no-git-context", "-no-auto-index"}, extra...)
 	}
 	run := func(t *testing.T, input string, args []string) (terminal, stdoutText string) {
@@ -370,7 +370,7 @@ func TestBannerFollowsStderrOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = pr.Close() })
-		r := startBannerRun(t, p, p.slave, stdout, pw, bannerEnv, replArgs(cfg, t.TempDir())...)
+		r := startBannerRun(t, p, p.slave, stdout, pw, bannerEnv, append(replArgs(cfg, t.TempDir()), "-v")...)
 		// The pipe must be drained while golem runs, or a full pipe stalls it.
 		var stderr lockedBuffer
 		drained := make(chan struct{})
@@ -393,7 +393,7 @@ func TestBannerFollowsStderrOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
-		r := startBannerRun(t, p, p.slave, pw, p.slave, bannerEnv, replArgs(cfg, t.TempDir())...)
+		r := startBannerRun(t, p, p.slave, pw, p.slave, bannerEnv, append(replArgs(cfg, t.TempDir()), "-v")...)
 		var stdout lockedBuffer
 		drained := make(chan struct{})
 		go func() { _, _ = io.Copy(&stdout, pr); close(drained) }()
@@ -422,7 +422,7 @@ func TestBannerNoColor(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := openPTY(t)
-			args := append(replArgs(cfg, t.TempDir()), c.extra...)
+			args := append(replArgs(cfg, t.TempDir()), append([]string{"-v"}, c.extra...)...)
 			r := startBannerRun(t, p, p.slave, p.slave, p.slave, c.env, args...)
 			r.waitFor("the banner", r.hasBanner)
 			r.waitFor("the prompt", func() bool { return strings.Contains(r.norm(), promptText) })

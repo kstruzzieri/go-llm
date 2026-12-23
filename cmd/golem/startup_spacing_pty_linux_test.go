@@ -42,10 +42,9 @@ func TestStartupAskingPromptNoDoubleBlank(t *testing.T) {
 	norm := func() string { return strings.ReplaceAll(seen.String(), "\r\n", "\n") }
 	wait("the consent question", func() bool { return strings.Contains(norm(), question) })
 	writeMaster(t, p, "y\r")
-	// #857: the golem section ends startup; it is only a sync point here. The
-	// block after the answer is whatever startup prints next (a batch warning
-	// that depends on the environment's DNS, or the golem section).
-	wait("the golem section", func() bool { return strings.Contains(norm(), "── golem") })
+	// #946 Part 2: compact interactive TTY startup ends with the compact header
+	// before the prompt; use the header lead as the sync point.
+	wait("the compact header", func() bool { return strings.Contains(norm(), "golem · ") })
 	// Input goes only to a prompt the terminal has shown: one written earlier
 	// can reach the REPL and end it before the reader sees the prompt.
 	wait("the prompt", func() bool { return strings.Contains(norm(), promptText) })
