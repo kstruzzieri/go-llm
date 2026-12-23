@@ -452,7 +452,7 @@ func TestRunOnce_ApprovalPromptShowsInterceptorRisk(t *testing.T) {
 		"new file: out.txt\n+hello\n",
 		"interceptor risk 10\n",
 		"Apply this change? [y/N] ",
-		"done · 3 steps · 0.0s · 0 tok · risk 10\n",
+		"done · 3 steps · 0.0s · 0 tok · cache n/a · cost n/a · usage unreliable (3) · risk 10\n",
 	} {
 		i := strings.Index(got[position:], want)
 		if i < 0 {

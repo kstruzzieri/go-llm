@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -52,6 +53,10 @@ type flags struct {
 	ragDB               string
 	maxSteps            int
 	maxStepsSet         bool
+	warnTokens          int
+	warnTokensSet       bool
+	warnCostUSD         float64
+	warnCostSet         bool
 	inputCeiling        int
 	outputReserve       int
 	noColor             bool
@@ -190,6 +195,8 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.prompt, "p", "", "one-shot mode: run a single agent turn with this prompt and exit; only the final answer goes to stdout (implies -no-session -no-compress -no-memory; approval-gated tools are unavailable, so -allow-write/-allow-exec are ignored)")
 	fs.StringVar(&f.ragDB, "rag-db", "", "path to a prebuilt RAG SQLite DB to enable the retrieve tool")
 	fs.IntVar(&f.maxSteps, "max-steps", 0, "max agent steps per prompt (0 => default 16)")
+	fs.IntVar(&f.warnTokens, "warn-tokens", defaultWarnTokens, "soft per-turn token warning threshold (0 disables; without this flag, the Model Profile's golem.warn_tokens applies)")
+	fs.Float64Var(&f.warnCostUSD, "warn-cost", defaultWarnCostUSD, "soft per-turn estimated USD cost warning threshold (0 disables; without this flag, the Model Profile's golem.warn_cost_usd applies)")
 	fs.IntVar(&f.inputCeiling, "input-ceiling", 0, "token input ceiling (0 => derive from model context)")
 	fs.IntVar(&f.outputReserve, "output-reserve", 0, "token output reserve")
 	fs.BoolVar(&f.noColor, "no-color", false, "disable ANSI styling (automatic for non-terminal output, NO_COLOR, or TERM=dumb)")
@@ -307,6 +314,10 @@ func parseFlags(args []string) (flags, error) {
 			f.useProfileSet = true
 		case "max-steps":
 			f.maxStepsSet = true
+		case "warn-tokens":
+			f.warnTokensSet = true
+		case "warn-cost":
+			f.warnCostSet = true
 		case "dispatch":
 			f.dispatchSet = true
 		case "dispatch-role":
@@ -374,6 +385,12 @@ func validateFlags(f flags) error {
 	if f.screenBudgetSet && (f.screenBudget < agenttools.MinCredentialScreenBudget || f.screenBudget > agenttools.MaxCredentialScreenBudget) {
 		text := fmt.Sprintf("golem: -credential-screen-budget %s is outside %s to %s", f.screenBudget, agenttools.MinCredentialScreenBudget, agenttools.MaxCredentialScreenBudget)
 		return golemText(text)
+	}
+	if f.warnTokensSet && f.warnTokens < 0 {
+		return golemText("golem: -warn-tokens must be >= 0")
+	}
+	if f.warnCostSet && (math.IsNaN(f.warnCostUSD) || math.IsInf(f.warnCostUSD, 0) || f.warnCostUSD < 0) {
+		return golemText("golem: -warn-cost must be a finite number >= 0")
 	}
 	if err := agentflow.ValidateEnvNames(f.agentflowEnv); err != nil {
 		return newIndexRefusal([]string{agentflowEnvRefusalFact(f.agentflowEnv)},
@@ -1119,6 +1136,11 @@ type runHooks struct {
 	startAutoIndex      func() func()
 	afterAutoIndexStart func(lineSourceMode, *readyRetrieve, *feedbackService) error
 	afterCheckpointOpen func(*checkpointStore) error
+	// forceLazyPreflight enables lazy interactive provider preflight in piped
+	// cross-OS tests where stdin is not a TTY (#946). Production leaves it false.
+	forceLazyPreflight bool
+	// turnGateOptions shortens the turn gate's windows in tests (#946).
+	turnGateOptions []turnGateOption
 	// afterBackgroundReady runs once in the interactive branch, after the exec
 	// tools are registered and the background manager's replCtx shutdown
 	// binding is in place (#346). It receives the real manager (nil when
@@ -1618,10 +1640,41 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 		return &reportedModelsCancellation{startupCtx.Err()}
 	}
+	// Interactive TTY REPL defers network-dependent provider prep (backend port
+	// discovery, provider inventory refresh, uncached registry lookups,
+	// Ollama /api/show probes, and unresolved capability preflight) until
+	// before the first inference call so the prompt is ready in <1s (#946).
+	// Headless (-p), AgentFlow, and scripted non-TTY runs remain synchronous.
+	lazyInteractive := isREPLMode(f) && (stdinTerm || hooks.forceLazyPreflight)
+
+	var initFGChains, initBGChains [][]string
+	if plan.useRecommend {
+		initFGChains = append(initFGChains, nil)
+	} else if len(plan.chain) > 0 {
+		initFGChains = append(initFGChains, plan.chain)
+	}
+	if f.dispatch && len(dchain) > 0 {
+		initFGChains = append(initFGChains, dchain)
+	}
+	if f.delegate && len(delegateChain) > 0 {
+		initFGChains = append(initFGChains, delegateChain)
+	}
+	if autoIndexEnabled(f, autoErr, embChainErr) {
+		if len(embChain) > 0 {
+			initBGChains = append(initBGChains, embChain)
+		}
+		if f.progressive && len(summarizeRoute.Chain) > 0 {
+			initBGChains = append(initBGChains, summarizeRoute.Chain)
+		}
+	}
+	initFGKeys, initFGWildcards := foregroundModelKeys(eff.Config(), initFGChains)
+	initBGKeys := backgroundModelKeys(eff.Config(), initBGChains)
+	tGate := newTurnGate(detectSameHostContention(eff.Config(), initFGChains, initBGChains), initFGKeys, initFGWildcards, initBGKeys, hooks.turnGateOptions...)
+
 	backendRes, err := resolveBackend(startupCtx, eff.Config(), backendResolveOpts{
 		flagBaseURL:    f.baseURL,
 		flagSet:        f.baseURLSet,
-		noProbe:        f.noProbe,
+		noProbe:        f.noProbe || lazyInteractive,
 		lookupEnv:      os.LookupEnv,
 		prober:         openaicompat.DiscoverBaseURL,
 		activeRoute:    &activeRoute,
@@ -1698,6 +1751,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		ProbeUsageObserver: func(k provider.ModelKey, u provider.Usage) {
 			usage.addSide("probe", k.String(), u)
 		},
+		SkipInitialRefresh: lazyInteractive,
+		SlotProbeGate:      tGate.TryAcquireProbe,
 	})
 	if err != nil {
 		if startupCtx.Err() != nil {
@@ -1735,58 +1790,116 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if fc != nil {
 		fc.facts, fc.noColor, fc.verbose, fc.headless = repairs(), f.noColor, f.verbose, !isREPLMode(f)
 	}
-	// The ONE post-admission preparation sequence (#376 M4): preflight,
-	// thinking, ceiling, budget, caller — shared with /model set so the two
-	// paths cannot drift. It runs HERE, after admission installed the gate,
-	// because it reads model metadata and may probe.
-	//
-	// In goal mode f.think is always "" (applyGoalMode clears it and records
-	// a problem), so thinking performs no chain lookups there by construction.
-	prep, err := prepareModel(startupCtx, modelPreparation{
-		models:          bundle.Models,
-		router:          bundle.Router,
-		plan:            plan,
-		resolveEndpoint: resolveEndpoint,
-		resolver:        resolver,
-		think:           f.think,
-		inputCeiling:    f.inputCeiling,
-		outputReserve:   f.outputReserve,
-		pressureWarn:    f.pressureWarn,
-	})
-	if startupCtx.Err() != nil {
-		return cancelStartup()
-	}
-	// The chain checks are the view's (#857); prep.warnings and
-	// backendRes.warns stay the machine text the failure below folds into
-	// its error. The human view draws the failed check's entries and, in the
-	// flush, the provider problems they leave.
-	if err != nil {
-		if po, ok := preflightOutcomesOf(err); ok {
-			view.failedCheck = po.outcomes
+	var (
+		prep             preparedModel
+		thinkOpts        provider.ModelOptions
+		inputCeiling     inputCeilingResolution
+		inputCeilingLine string
+		lazyPreflight    *lazyStartupPreflight
+	)
+	if lazyInteractive {
+		initialCeiling := f.inputCeiling
+		if initialCeiling <= 0 {
+			initialCeiling = agent.DefaultInputCeiling
 		}
-		if len(backendRes.warns) > 0 {
-			err = fmt.Errorf("%s\n%w", strings.Join(backendRes.warns, "\n"), err)
+		initialBudget := agent.Budget{InputCeiling: initialCeiling, OutputReserve: f.outputReserve}
+		if f.pressureWarn > 0 {
+			initialBudget.Pressure = agent.PressureThresholdsForWarn(float64(f.pressureWarn) / 100)
 		}
-		if isPreflightCapabilityError(err) {
-			return maybeUsageError(err, headlessExitApplies(f))
+		prep = preparedModel{
+			plan:   plan,
+			budget: initialBudget,
+			caller: newActiveChainCaller(bundle.Router, plan),
 		}
-		// #352: remaining preflight failures depend on provider lookup/probing —
-		// the same class as bootstrap.
-		reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, err)
-		return err
-	}
+		// The requested setting, until the preflight checks it against the
+		// model: /think, /status and a /use or /model set before the first
+		// goal all read it from the runtime.
+		thinkOpts = thinkModelOptions(f.think)
+		inputCeiling = inputCeilingResolution{ceiling: initialCeiling, source: inputCeilingPending}
+		if f.inputCeiling > 0 {
+			inputCeiling.source = inputCeilingExplicit
+			inputCeilingLine = inputCeiling.line()
+		}
+		lazyPreflight = &lazyStartupPreflight{
+			cfg:            cfg,
+			eff:            eff,
+			bundle:         bundle,
+			activeRoute:    activeRoute,
+			plan:           plan,
+			netPlan:        netPlan,
+			f:              f,
+			origin:         origin,
+			loaded:         loaded,
+			explicitURL:    explicitURL,
+			targetKey:      targetKey,
+			gate:           gate,
+			adm:            adm,
+			profileStore:   profileStore,
+			evidenceLog:    evidenceLog,
+			capStatus:      capStatus,
+			droles:         slices.Clone(droles),
+			delegateChain:  slices.Clone(delegateChain),
+			summarizeChain: slices.Clone(summarizeRoute.Chain),
+			embChain:       slices.Clone(embChain),
+			embChainErr:    embChainErr,
+			autoErr:        autoErr,
+			usage:          usage,
+			stderr:         stderr,
+		}
+	} else {
+		// The ONE post-admission preparation sequence (#376 M4): preflight,
+		// thinking, ceiling, budget, caller — shared with /model set so the two
+		// paths cannot drift. It runs HERE, after admission installed the gate,
+		// because it reads model metadata and may probe.
+		//
+		// In goal mode f.think is always "" (applyGoalMode clears it and records
+		// a problem), so thinking performs no chain lookups there by construction.
+		prep, err = prepareModel(startupCtx, modelPreparation{
+			models:          bundle.Models,
+			router:          bundle.Router,
+			plan:            plan,
+			resolveEndpoint: resolveEndpoint,
+			resolver:        resolver,
+			think:           f.think,
+			inputCeiling:    f.inputCeiling,
+			outputReserve:   f.outputReserve,
+			pressureWarn:    f.pressureWarn,
+		})
+		if startupCtx.Err() != nil {
+			return cancelStartup()
+		}
+		// The chain checks are the view's (#857); prep.warnings and
+		// backendRes.warns stay the machine text the failure below folds into
+		// its error. The human view draws the failed check's entries and, in the
+		// flush, the provider problems they leave.
+		if err != nil {
+			if po, ok := preflightOutcomesOf(err); ok {
+				view.failedCheck = po.outcomes
+			}
+			if len(backendRes.warns) > 0 {
+				err = fmt.Errorf("%s\n%w", strings.Join(backendRes.warns, "\n"), err)
+			}
+			if isPreflightCapabilityError(err) {
+				return maybeUsageError(err, headlessExitApplies(f))
+			}
+			// #352: remaining preflight failures depend on provider lookup/probing —
+			// the same class as bootstrap.
+			reportPreRunFailure(stdout, outFormat, resultCodeProviderPreRun, err)
+			return err
+		}
 
-	view.chain = prep.outcomes
-	thinkOpts := prep.thinkOpts
-	if prep.thinkIgnored != nil {
-		view.problems = append(view.problems, prep.thinkIgnored.problem())
-	}
-	inputCeiling := prep.ceiling
-	inputCeilingLine := inputCeiling.line()
-	if inputCeiling.source == inputCeilingDefault {
-		view.problems = append(view.problems, inputCeiling.problem(repairs()))
-		view.ceilingEntry = len(view.problems)
-		inputCeilingLine = ""
+		view.chain = prep.outcomes
+		thinkOpts = prep.thinkOpts
+		if prep.thinkIgnored != nil {
+			view.problems = append(view.problems, prep.thinkIgnored.problem())
+		}
+		inputCeiling = prep.ceiling
+		inputCeilingLine = inputCeiling.line()
+		if inputCeiling.source == inputCeilingDefault {
+			view.problems = append(view.problems, inputCeiling.problem(repairs()))
+			view.ceilingEntry = len(view.problems)
+			inputCeilingLine = ""
+		}
 	}
 
 	feedbackOpener := hooks.openFeedback
@@ -1960,7 +2073,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// #477 D8: dchain was resolved at plan time and its reachability
 		// admitted; re-resolving here could diverge from the manifest.
 		childCeiling := inputCeiling.ceiling
-		if f.dispatchRole != "" {
+		if f.dispatchRole != "" && !lazyInteractive {
 			// The run-level preflight and input ceiling above cover plan.chain
 			// only. An explicit dispatch chain needs its own tool-capability
 			// gate (children always carry the file tools, so a chain without
@@ -2002,6 +2115,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		dispatchNotice = newFeedbackNotifier(func(line string) {
 			_, _ = fmt.Fprintln(stderr, line)
 		})
+		if lazyPreflight != nil {
+			lazyPreflight.dispatchNotice = dispatchNotice
+		}
 		fan := resolveDispatchFanout(bundle.Router.SlotCapacity, dchain)
 		caller := newRouterChainCallerFor(bundle.Router, dchain, dispatchUseCase)
 		dpt, derr := newDispatchTool(caller, f, agent.Budget{InputCeiling: childCeiling, OutputReserve: f.outputReserve}, fan, dispatchNotice.notify, tools, canary)
@@ -2461,76 +2577,92 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if f.promptSet {
 		renderOut = stderr
 	}
+	var autoEmbChain, autoSumChain []string
+	if autoIndexEnabled(f, autoErr, embChainErr) {
+		autoEmbChain = slices.Clone(embChain)
+		if f.progressive {
+			autoSumChain = slices.Clone(summarizeRoute.Chain)
+		}
+	}
 	sess = &replSession{
-		notice:           func(line string) { _, _ = fmt.Fprintln(stderr, line) },
-		profile:          profile,
-		cliFlags:         cliFlags,
-		activeProfileID:  activeProfileID,
-		capProfileStore:  profileStore,
-		capEvidenceLog:   capEvidenceFactory,
-		summarizer:       summarizerHolder,
-		canary:           canary,
-		orch:             orch,
-		runtime:          runtime,
-		newOrchestrator:  newOrchestrator,
-		tools:            tools,
-		baseSystem:       baseSystem,
-		root:             root,
-		mentionWorkspace: workspace,
-		stdinTerminal:    stdinTerm,
-		undoPending:      undoPending,
-		checkpoints:      checkpointSum,
-		summarizeModel:   summarizeModel,
-		summarizePriced:  summarizePriced,
-		routes:           routes,
-		sysInputs:        sysIn,
-		gitSnapshot:      gitSnap,
-		noGitContext:     f.noGitContext,
-		noCompress:       f.noCompress,
-		readToolCount:    readToolCount,
-		mountAt:          mountAt,
-		writeToolCount:   writeToolCount,
-		scratch:          f.scratch,
-		verifier:         verifySlot,
-		sandbox:          sandbox,
-		screenBudget:     f.screenBudget,
-		maxSteps:         f.maxSteps,
-		maxStepsExplicit: cliFlags.maxStepsSet && cliFlags.maxSteps > 0,
-		secretMatcher:    bundle.SecretMatcher,
-		startupBudget:    budget,
-		color:            colorEnabled(renderOut, f.noColor),
-		noColor:          f.noColor,
-		retrieveOmitted:  retrieveOmitted,
-		session:          sessn,
-		strictApproval:   f.strictApproval,
-		journal:          journal,
-		bgManager:        bgManager,
-		grants:           grants,
-		destAdmission:    adm,
-		tofuStore:        tofuStore,
-		tofuSuppressed:   tofuSuppressed,
-		headlessApprover: headlessApproverFor(allowTools).withNotices(stderr),
-		machine:          newMachineWriter(stdout, outFormat),
-		configOrigin:     origin,
-		configLoaded:     loaded,
-		stdoutFile:       stdout,
-		allowWrite:       f.allowWrite,
-		allowExec:        f.allowExec,
-		mcpAttached:      mcpAttached,
-		consultants:      consultants,
-		interceptorsOn:   interceptorsOn,
-		memory:           mrt.user,
-		memoryDBPath:     mrt.dbPath,
-		records:          mrt.records,
-		workspaceID:      workspaceID(root),
-		obs:              obsv,
-		feedback:         feedbackSvc,
-		pressureWarn:     f.pressureWarn > 0,
-		usage:            usage,
-		prices:           priceLookup(bundle.Prices),
-		mixed:            f.progressive,
-		grounding:        groundingSvc,
-		thinkModels:      bundle.Models,
+		notice:                  func(line string) { _, _ = fmt.Fprintln(stderr, line) },
+		profile:                 profile,
+		cliFlags:                cliFlags,
+		activeProfileID:         activeProfileID,
+		capProfileStore:         profileStore,
+		capEvidenceLog:          capEvidenceFactory,
+		summarizer:              summarizerHolder,
+		canary:                  canary,
+		orch:                    orch,
+		runtime:                 runtime,
+		newOrchestrator:         newOrchestrator,
+		tools:                   tools,
+		baseSystem:              baseSystem,
+		root:                    root,
+		mentionWorkspace:        workspace,
+		stdinTerminal:           stdinTerm,
+		undoPending:             undoPending,
+		checkpoints:             checkpointSum,
+		summarizeModel:          summarizeModel,
+		summarizePriced:         summarizePriced,
+		routes:                  routes,
+		sysInputs:               sysIn,
+		gitSnapshot:             gitSnap,
+		noGitContext:            f.noGitContext,
+		noCompress:              f.noCompress,
+		readToolCount:           readToolCount,
+		mountAt:                 mountAt,
+		writeToolCount:          writeToolCount,
+		scratch:                 f.scratch,
+		verifier:                verifySlot,
+		sandbox:                 sandbox,
+		screenBudget:            f.screenBudget,
+		maxSteps:                f.maxSteps,
+		maxStepsExplicit:        cliFlags.maxStepsSet && cliFlags.maxSteps > 0,
+		stderr:                  stderr,
+		warnTokens:              f.warnTokens,
+		warnCostUSD:             f.warnCostUSD,
+		turnGate:                tGate,
+		lazyPreflight:           lazyPreflight,
+		dispatchChain:           slices.Clone(dchain),
+		delegateChain:           slices.Clone(delegateChain),
+		autoIndexEmbChain:       autoEmbChain,
+		autoIndexSummarizeChain: autoSumChain,
+		secretMatcher:           bundle.SecretMatcher,
+		startupBudget:           budget,
+		color:                   colorEnabled(renderOut, f.noColor),
+		noColor:                 f.noColor,
+		retrieveOmitted:         retrieveOmitted,
+		session:                 sessn,
+		strictApproval:          f.strictApproval,
+		journal:                 journal,
+		bgManager:               bgManager,
+		grants:                  grants,
+		destAdmission:           adm,
+		tofuStore:               tofuStore,
+		tofuSuppressed:          tofuSuppressed,
+		headlessApprover:        headlessApproverFor(allowTools).withNotices(stderr),
+		machine:                 newMachineWriter(stdout, outFormat),
+		configOrigin:            origin,
+		configLoaded:            loaded,
+		stdoutFile:              stdout,
+		allowWrite:              f.allowWrite,
+		allowExec:               f.allowExec,
+		mcpAttached:             mcpAttached,
+		consultants:             consultants,
+		interceptorsOn:          interceptorsOn,
+		memory:                  mrt.user,
+		memoryDBPath:            mrt.dbPath,
+		records:                 mrt.records,
+		workspaceID:             workspaceID(root),
+		obs:                     obsv,
+		feedback:                feedbackSvc,
+		pressureWarn:            f.pressureWarn > 0,
+		usage:                   usage,
+		prices:                  priceLookup(bundle.Prices),
+		mixed:                   f.progressive,
+		grounding:               groundingSvc,
+		thinkModels:             bundle.Models,
 		selection: modelSelection{
 			requested:              startupSelector(cfg, activeRoute),
 			requestedKind:          startupSelectorKind(cfg, activeRoute),
@@ -2666,23 +2798,27 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			autoDone := make(chan struct{})
 			go func() {
 				defer close(autoDone)
+				rawEmbedder := newChainEmbedder(func(rc context.Context, rreq provider.RoutingRequest) (embedExecutor, error) {
+					return t.router.Route(rc, rreq)
+				}, t.embChain, usage)
 				runAutoIndex(autoCtx, autoIndexJob{
-					root:        root,
-					dbPath:      autoDBPath,
-					workspaceID: autoWorkspaceID,
-					cfg:         t.cfg,
-					router:      t.router,
-					embedder: newChainEmbedder(func(rc context.Context, rreq provider.RoutingRequest) (embedExecutor, error) {
-						return t.router.Route(rc, rreq)
-					}, t.embChain, usage),
-					embChain:    t.embChain,
-					weighter:    feedbackWeighter,
-					progressive: f.progressive,
-					recorder:    t.recorder,
-					usage:       usage,
-					summarize:   t.summarize,
-					ready:       ready,
-					notice:      notice,
+					root:          root,
+					dbPath:        autoDBPath,
+					workspaceID:   autoWorkspaceID,
+					cfg:           t.cfg,
+					router:        t.router,
+					embedder:      wrapBackgroundEmbedder(rawEmbedder, tGate),
+					probeEmbedder: rawEmbedder,
+					embChain:      t.embChain,
+					weighter:      feedbackWeighter,
+					progressive:   f.progressive,
+					recorder:      t.recorder,
+					usage:         usage,
+					summarize:     wrapBackgroundSummarizer(t.summarize, tGate),
+					ready:         ready,
+					gate:          tGate,
+					yield:         lazyPreflight.yieldIndex,
+					notice:        notice,
 				})
 			}()
 			return func() {
@@ -2819,6 +2955,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		// byte; it delivers the event to the same policy owner the SIGINT
 		// handler uses, keeping one interrupt taxonomy for both modes.
 		OnInterrupt: onInterrupt,
+		OnInput:     tGate.NotifyInput,
 	}), func(src lineSource) error {
 		// #477 / #943: post-startup re-admissions (after /grants clear or
 		// /destinations revoke) prompt through the SAME lineSource as every

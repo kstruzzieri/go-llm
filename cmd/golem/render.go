@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/promptfence"
 )
 
@@ -134,7 +135,7 @@ func (r *renderer) checkpointHint(cp footerCheckpoint) {
 	}
 }
 
-func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration, cp ...footerCheckpoint) {
+func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration, prices map[string]*config.ModelPrice, cp ...footerCheckpoint) {
 	_ = r.flushPending()
 	_ = r.markdown.Finish()
 	// #767: a turn with no answer says so, whatever its stop reason.
@@ -142,13 +143,8 @@ func (r *renderer) finalFooter(res agent.Result, elapsed time.Duration, cp ...fo
 	if strings.TrimSpace(res.Answer) == "" {
 		prefix = "no answer"
 	}
-	line := fmt.Sprintf("%s · %s · %.1fs · %d tok",
-		prefix, plural(len(res.Steps), "step", "steps"), elapsed.Seconds(), res.Usage.TotalTokens)
-	if res.Usage.CachedPromptTokensReported {
-		// Cache hits are shown only when the backend measured them, so a
-		// backend that reports nothing keeps its footer unchanged.
-		line += fmt.Sprintf(" (%d cached)", res.Usage.CachedPromptTokens)
-	}
+	line := fmt.Sprintf("%s · %s · %.1fs · %s",
+		prefix, plural(len(res.Steps), "step", "steps"), elapsed.Seconds(), formatTurnFooterMetrics(res, prices))
 	// Both events re-render earlier request bytes, so each one explains a
 	// prompt-cache miss; a run with neither keeps its footer unchanged.
 	var compactions, rotations int

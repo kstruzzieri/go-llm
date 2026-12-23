@@ -73,12 +73,22 @@ func applyRecipeModelHint(ctx context.Context, out io.Writer, sess *replSession,
 	if !sel.useRecommend && slices.Equal(sel.chain, route.Chain) && sel.useCase == route.UseCase {
 		return nil, nil
 	}
+	// A recipe model override can switch from a remote model onto a contended
+	// local host mid-turn: update contention and drain any in-flight background
+	// work before prepareModelRoute sends probes (#946).
+	sess.recomputeTurnGateContention(route.Chain)
+	if derr := sess.turnGate.DrainBackground(ctx); derr != nil {
+		sess.recomputeTurnGateContention()
+		return refused(derr, false)
+	}
 	sw, admitted, err := prepareModelRoute(ctx, sess, route, role, selectorRole)
 	if err != nil {
+		sess.recomputeTurnGateContention()
 		return refused(err, admitted)
 	}
 	saved := modelSwitch{selection: sel, tools: slices.Clone(sess.tools), orch: sess.orch, newOrch: sess.newOrchestrator, options: sess.runtime.ModelOptions(), budget: sess.runtime.Budget()}
 	if err := sw.publishRecipeModel(ctx, sess); err != nil {
+		sess.recomputeTurnGateContention()
 		return refused(err, admitted)
 	}
 	if sw.thinkNotice != "" {
@@ -101,5 +111,6 @@ func (sw modelSwitch) publishRecipeModel(ctx context.Context, sess *replSession)
 		return err
 	}
 	sess.selection, sess.tools, sess.orch, sess.newOrchestrator = sw.selection, sw.tools, sw.orch, sw.newOrch
+	sess.recomputeTurnGateContention()
 	return nil
 }

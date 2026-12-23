@@ -108,6 +108,17 @@ type Options struct {
 	// builds shares it and probes for different keys run at once (route-time
 	// ResolveToolCall), so it must be safe for concurrent use.
 	ProbeUsageObserver func(key provider.ModelKey, u provider.Usage)
+
+	// SkipInitialRefresh skips network model-list refreshes during New so
+	// interactive callers can reach a prompt without blocking on slow or
+	// unreachable backends (#946). Call Bundle.RefreshActiveProviders before
+	// the first inference call to populate listings and warnings.
+	SkipInitialRefresh bool
+
+	// SlotProbeGate, when non-nil, is passed to provider.WithSlotProbeGate on
+	// the config-derived OpenAICompatSlotSource so background /props probes
+	// coordinate with foreground inference on shared local hosts (#946).
+	SlotProbeGate func(ctx context.Context, key provider.ModelKey) (release func(), admitted bool)
 }
 
 // Bundle is the assembled provider stack. Warnings collects non-fatal,
@@ -228,6 +239,9 @@ func New(ctx context.Context, opts Options) (*Bundle, error) {
 			continue
 		}
 		registered++
+		if opts.SkipInitialRefresh {
+			continue
+		}
 		// Gated bootstrap refreshes ONLY the active providers (I7) — this
 		// is startup I/O, not governance: a provider merely configured for
 		// lazy slot governance (below) is refreshed by nobody and stays
@@ -370,6 +384,9 @@ func New(ctx context.Context, opts Options) (*Bundle, error) {
 				}),
 			)
 		}
+		if opts.SlotProbeGate != nil {
+			ssOpts = append(ssOpts, provider.WithSlotProbeGate(opts.SlotProbeGate))
+		}
 		routerOpts = append(routerOpts, provider.WithSlotSource(provider.NewOpenAICompatSlotSource(slotBEs, ssOpts...)))
 	} else if _, err := buildSlotOverrides(effCfg, slotBEs); err != nil {
 		// slots overrides with NO slot-discovery provider at all is the
@@ -404,6 +421,58 @@ func (b *Bundle) Close() error {
 		return nil
 	}
 	return b.Router.Close()
+}
+
+// RefreshActiveProviders refreshes model listings for the active providers on a
+// bundle built with Options.SkipInitialRefresh (#946). A destination denial is
+// fatal; per-provider refresh errors are returned as ProviderWarning entries.
+func (b *Bundle) RefreshActiveProviders(ctx context.Context, gate *provider.DestinationGate, activeProviders []string) ([]error, map[string][]provider.ModelInfo, error) {
+	if b == nil || b.Providers == nil || b.Effective == nil {
+		return nil, nil, errors.New("providerbootstrap: refresh on uninitialized bundle")
+	}
+	if gate != nil && len(activeProviders) == 0 {
+		return nil, nil, fmt.Errorf("providerbootstrap: DestinationGate set without ActiveProviders")
+	}
+	active := make(map[string]bool, len(activeProviders))
+	for _, name := range activeProviders {
+		if gate != nil {
+			if _, ok := b.Effective.cfg.Providers[name]; !ok {
+				return nil, nil, fmt.Errorf("providerbootstrap: ActiveProviders names unknown provider %q", name)
+			}
+		}
+		active[name] = true
+	}
+	var warnings []error
+	listings := make(map[string][]provider.ModelInfo)
+	for _, name := range b.Effective.sortedProviderKeys() {
+		if err := ctx.Err(); err != nil {
+			return warnings, listings, err
+		}
+		if _, ok := b.Providers.Get(name); !ok {
+			continue
+		}
+		rctx := ctx
+		if gate != nil {
+			if !active[name] {
+				continue
+			}
+			var err error
+			rctx, err = gate.Bind(ctx, provider.DestinationPurposeModelRefresh, name)
+			if err != nil {
+				return nil, nil, fmt.Errorf("providerbootstrap: refresh %q: %w", name, err)
+			}
+		}
+		listed, err := b.Providers.RefreshModelsAndList(rctx, name)
+		if err != nil {
+			if errors.Is(err, provider.ErrDestinationDenied) {
+				return nil, nil, fmt.Errorf("providerbootstrap: refresh %q: %w", name, err)
+			}
+			warnings = append(warnings, &ProviderWarning{Provider: name, Op: "refresh", Err: err})
+			continue
+		}
+		listings[name] = listed
+	}
+	return warnings, listings, nil
 }
 
 // evidenceBinder maps each provider of the frozen effective config to its

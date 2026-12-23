@@ -229,7 +229,7 @@ func TestScannerSourceNoticeBetweenEnterPromptAndReadPrintsOnePrompt(t *testing.
 func TestRunREPLOutputIsByteIdenticalToPreSeam(t *testing.T) {
 	const want = "golem> ok one\n" +
 		"? · 0.0s · ctx 10% · step 1/16\n" + // 10%: the #430 base contract plus the #627 search description
-		"done · 1 step · 0.0s · 0 tok\n" +
+		"done · 1 step · 0.0s · 0 tok · cache n/a · cost n/a · usage unreliable (1)\n" +
 		"golem> golem> golem> unknown command: /bogus (try /help)\n" +
 		"available commands:\n" +
 		"  /allow-exec\n  /allow-write\n  /auto-edits\n  /checkpoints\n" +
@@ -239,7 +239,7 @@ func TestRunREPLOutputIsByteIdenticalToPreSeam(t *testing.T) {
 		"  /resume\n  /rewind\n  /search-sessions\n  /sessions\n  /status\n  /think\n  /tools\n  /trust\n  /undo\n  /use\n" +
 		"golem> ok two\n" +
 		"? · 0.0s · ctx 10% · step 1/16\n" + // 10%: the #430 base contract plus the #627 search description
-		"done · 1 step · 0.0s · 0 tok\n" +
+		"done · 1 step · 0.0s · 0 tok · cache n/a · cost n/a · usage unreliable (1)\n" +
 		"golem> \n"
 
 	caller := &scriptCaller{responses: []agent.ModelResult{

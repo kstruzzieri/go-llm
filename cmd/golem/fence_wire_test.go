@@ -314,8 +314,8 @@ func TestRunOneShot_ReportsFenceRotation(t *testing.T) {
 		wantFooter string
 		wantSpan   string
 	}{
-		{"key quoted", true, " · 6 tok · 1 fence rotation", `,"fence_rotations":1}`},
-		{"nothing quoted", false, " · 6 tok", `"max_pressure_level":"ok"}`},
+		{"key quoted", true, " · 6 tok · cache n/a · cost n/a · 1 fence rotation", `,"fence_rotations":1}`},
+		{"nothing quoted", false, " · 6 tok · cache n/a · cost n/a", `"max_pressure_level":"ok"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath, root, requests := fenceWireHarness(t, func(req wireRequest) []string {
