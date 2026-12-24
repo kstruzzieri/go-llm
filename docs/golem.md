@@ -15,7 +15,7 @@ Run Golem against a workspace:
 golem -root /path/to/project
 ```
 
-In an interactive terminal (TTY), Golem defaults to **Runtime Profile `Trusted`** with **Permission Mode `ask`** (#944, ADR 0003): workspace reads, read-only Git tools, approval-gated writes (`write_file`, `edit_file`), and approval-gated commands (`run_command`, background command tools) are mounted out of the box, with the exclusive checkpoint lease acquired lazily on the first approved mutation, `/undo`, or `/rewind` confirmation so multiple terminals can open the same repository cleanly. Piped non-TTY REPL runs, headless `-p` invocations, and the Go library zero value (`golem.Options{}`) remain fail-closed at the read-only **Inspect** Runtime Profile by default (#387). See [Runtime profiles and Permission Modes](#runtime-profiles) for the full matrix. Project guidance found in `AGENTS.md`-style files is excluded until you approve its current snapshot; see [Project-context trust](#project-context-trust).
+In an interactive terminal (TTY), Golem defaults to **Runtime Profile `Trusted`** with **Permission Mode `ask`** (#944, [ADR 0003](adr/0003-golem-interactive-permission-modes-and-checkpoint-ownership.md)): workspace reads, read-only Git tools, approval-gated writes (`write_file`, `edit_file`), and approval-gated commands (`run_command`, background command tools) are mounted out of the box, with the exclusive checkpoint lease acquired lazily on the first approved mutation, `/undo`, or `/rewind` confirmation so multiple terminals can open the same repository cleanly. Piped non-TTY REPL runs, headless `-p` invocations, and the Go library zero value (`golem.Options{}`) remain fail-closed at the read-only **Inspect** Runtime Profile by default (#387). See [Runtime profiles and Permission Modes](#runtime-profiles) for the full matrix. Project guidance found in `AGENTS.md`-style files is excluded until you approve its current snapshot; see [Project-context trust](#project-context-trust).
 
 ## Runtime profiles
 
@@ -1182,6 +1182,9 @@ Switching away from a route is not revocation either: `/grants` lists the
 servers the session has admitted or may re-admit, with each remote's state,
 including routes that are no longer active, and `/grants clear` revokes all of
 them (after a clear nothing is admitted until the next admission).
+[ADR 0004](adr/0004-golem-destination-trust-persistence-and-session-scoped-command-approvals.md)
+explains why destination trust can outlive a session and command approvals
+cannot.
 
 ## golem ops
 
