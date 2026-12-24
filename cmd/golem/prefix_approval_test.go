@@ -12,6 +12,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/tools"
+	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -326,8 +327,8 @@ func TestPrefixGrantsClearedOnLifecycleBoundaries(t *testing.T) {
 }
 
 func TestPrefixApprovalEndToEndWithRealRunCommand(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX fake go binary test")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("prefix grants need OS file identity (Linux and macOS)")
 	}
 	wsRoot := t.TempDir()
 	for _, d := range []string{"pkg1", "pkg2"} {
@@ -384,5 +385,76 @@ func TestPrefixApprovalEndToEndWithRealRunCommand(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "[y/s/p/N]") || !strings.Contains(out.String(), "auto-approved (session prefix grant: go test)") {
 		t.Fatalf("unexpected approval transcript:\n%s", out.String())
+	}
+}
+
+// The session decides whether a turn may offer a prefix grant, so this runs
+// whole turns on one session and changes only whether stdin is a terminal.
+func TestPrefixGrantOfferedOnlyWhenStdinIsTerminal(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("prefix grants need OS file identity (Linux and macOS)")
+	}
+	root, extBin := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(extBin, "go"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", extBin)
+	execTools, err := tools.NewExecTools(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := goTestCall([]string{"go", "test", "./..."})
+	caller := &scriptCaller{}
+	rt, err := golemruntime.New(context.Background(), golemruntime.Options{
+		Root:         root,
+		Profile:      golemruntime.ProfileTrusted,
+		Tools:        execTools,
+		Orchestrator: agent.New(caller, agent.ContextManager{}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rt.Close() }()
+	sess := &replSession{
+		profile:   golemruntime.ProfileTrusted,
+		mode:      modeAsk,
+		runtime:   rt,
+		tools:     execTools,
+		root:      root,
+		allowExec: true,
+		grants:    newApprovalGrants(),
+		maxSteps:  4,
+	}
+	turn := func(terminal bool) (agent.Result, string) {
+		t.Helper()
+		sess.stdinTerminal = terminal
+		caller.responses = append(caller.responses,
+			agent.ModelResult{Response: provider.ChatResponse{ToolCalls: []provider.ToolCall{call}}}, answerStep("done"))
+		var out strings.Builder
+		res, err := runOnce(context.Background(), &out, nil, sess, "test it", newScannerSource(strings.NewReader("p\n"), &out))
+		if err != nil {
+			t.Fatalf("terminal=%v: %v", terminal, err)
+		}
+		if len(res.ToolCalls) != 1 {
+			t.Fatalf("terminal=%v: ToolCalls = %+v", terminal, res.ToolCalls)
+		}
+		return res, out.String()
+	}
+
+	for _, pass := range []string{"before", "after"} {
+		res, out := turn(false)
+		if !res.ToolCalls[0].Denied || !strings.Contains(out, "[y/N/a=always this command]") {
+			t.Fatalf("piped stdin %s a prefix grant exists: record=%+v\n%s", pass, res.ToolCalls[0], out)
+		}
+		if pass == "after" {
+			break
+		}
+		res, out = turn(true)
+		if !res.ToolCalls[0].Invoked || !strings.Contains(out, "[y/s/p/N]") {
+			t.Fatalf("terminal stdin: record=%+v\n%s", res.ToolCalls[0], out)
+		}
+		if got := sess.grants.list(); len(got) != 1 || got[0].scope != grantScopeExecPrefix {
+			t.Fatalf("terminal stdin stored %+v, want one exec-prefix grant", got)
+		}
 	}
 }

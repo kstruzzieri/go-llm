@@ -38,8 +38,8 @@ func TestFloorStripsPrefixGrantFromNonRunCommand(t *testing.T) {
 		t.Fatalf("floorWrap must strip PrefixGrant from non-RunCommand tools, got %+v", plan.PrefixGrant)
 	}
 
-	if runtime.GOOS == "windows" {
-		return
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return // no OS file identity here, so RunCommand emits no prefix grant
 	}
 	// By contrast, a real library *agenttools.RunCommand preserves its PrefixGrant.
 	wsRoot := t.TempDir()

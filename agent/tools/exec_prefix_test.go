@@ -50,7 +50,10 @@ func TestRunCommandPrefixGrant_GoTestAllowlistAndRejectionMatrix(t *testing.T) {
 		t.Skip("executable permission bits test is POSIX-specific")
 	}
 	wsRoot := t.TempDir()
-	for _, d := range []string{"pkg", "pkg/sub", "submod", "submod/inner", ".git", ".ssh"} {
+	// The aliased spellings name the same directory on a case-insensitive
+	// filesystem and a second one elsewhere, so the grammar sees an existing
+	// directory on both.
+	for _, d := range []string{"pkg", "pkg/sub", "submod", "submod/inner", ".git", ".ssh", ".GIT", ".SSH", ".\u017f\u017fh"} {
 		if err := os.MkdirAll(filepath.Join(wsRoot, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -126,6 +129,13 @@ func TestRunCommandPrefixGrant_GoTestAllowlistAndRejectionMatrix(t *testing.T) {
 			exactKey, prefixKey, label := planRunCommand(t, rc, tc.argv, tc.dir, nil)
 			if exactKey == "" {
 				t.Fatal("exact ApprovalKey must not be empty")
+			}
+			if !scratchIdentitySupported {
+				// Without OS file identity the exact key is the only one offered.
+				if prefixKey != "" {
+					t.Fatalf("prefix key = %q without file identity support, want none", prefixKey)
+				}
+				return
 			}
 			if !strings.HasPrefix(prefixKey, execPrefixApprovalKeyPrefix) {
 				t.Fatalf("prefix key = %q, want prefix %q", prefixKey, execPrefixApprovalKeyPrefix)
@@ -227,6 +237,9 @@ func TestRunCommandPrefixGrant_GoTestAllowlistAndRejectionMatrix(t *testing.T) {
 		{"protected .git cwd", []string{"go", "test", "."}, ".git"},
 		{"protected .GIT case-folded cwd", []string{"go", "test", "."}, ".GIT"},
 		{"protected .SSH case-folded cwd", []string{"go", "test", "."}, ".SSH"},
+		{"protected .ssh long-s pattern", []string{"go", "test", "./.\u017f\u017fh"}, ""},
+		{"protected .ssh long-s cwd", []string{"go", "test", "."}, ".\u017f\u017fh"},
+		{"control character in -run", []string{"go", "test", "-run=TestA\nTestB", "./pkg"}, ""},
 		{"nonexistent package dir", []string{"go", "test", "./does-not-exist"}, ""},
 		{"backslash pattern", []string{"go", "test", `.\\pkg`}, ""},
 	}
@@ -239,8 +252,7 @@ func TestRunCommandPrefixGrant_GoTestAllowlistAndRejectionMatrix(t *testing.T) {
 			}
 			plan, err := rc.Plan(context.Background(), raw)
 			if err != nil {
-				// Some cases (like workspace-local symlink ./tools/go) fail Plan itself — also safely rejected.
-				return
+				t.Fatalf("Plan(%v) failed before the grammar could reject it: %v", tc.argv, err)
 			}
 			if plan.PrefixGrant != nil {
 				t.Fatalf("argv=%v dir=%q unexpectedly produced PrefixGrant=%+v", tc.argv, tc.dir, plan.PrefixGrant)
@@ -272,8 +284,8 @@ func TestRunCommandPrefixGrant_PATHShadowingWorkspaceBinaryRefused(t *testing.T)
 }
 
 func TestRunCommandPrefixGrant_KeyBindingSensitivity(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX executable and inode test")
+	if !scratchIdentitySupported {
+		t.Skip("prefix grants need OS file identity (Linux and macOS)")
 	}
 	wsRoot1 := t.TempDir()
 	wsRoot2 := t.TempDir()
@@ -330,9 +342,16 @@ func TestRunCommandPrefixGrant_KeyBindingSensitivity(t *testing.T) {
 
 	t.Run("distinct timeout changes key", func(t *testing.T) {
 		to := 30
-		_, k, _ := planRunCommand(t, rcBase, []string{"go", "test", "./..."}, "", &to)
+		_, k, label := planRunCommand(t, rcBase, []string{"go", "test", "./..."}, "", &to)
 		if k == "" || k == baseKey {
 			t.Fatalf("timeout change must change prefix key: got %q vs base %q", k, baseKey)
+		}
+		// Two grants that differ only by timeout must read differently.
+		if want := "go test (timeout: 30s)"; label != want {
+			t.Fatalf("label = %q, want %q", label, want)
+		}
+		if _, _, label = planRunCommand(t, rcBase, []string{"go", "test", "."}, "sub", &to); label != "go test (timeout: 30s, dir: sub)" {
+			t.Fatalf("label with dir = %q", label)
 		}
 	})
 
@@ -387,6 +406,66 @@ func TestRunCommandPrefixGrant_KeyBindingSensitivity(t *testing.T) {
 			t.Fatalf("executable inode replacement at same path must change prefix key: before=%q after=%q", beforeKey, afterKey)
 		}
 	})
+}
+
+// A symlinked go can be pointed at a hard link of the same file after approval:
+// the path and the inode still match, only the real path tells.
+func TestRunCommandPrefixGrant_RetargetedGoSymlinkRefusedAtLaunch(t *testing.T) {
+	if !scratchIdentitySupported {
+		t.Skip("prefix grants need OS file identity (Linux and macOS)")
+	}
+	base := t.TempDir()
+	wsRoot, bin := filepath.Join(base, "ws"), filepath.Join(base, "bin")
+	for _, d := range []string{wsRoot, bin} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := createExecutableFile(t, filepath.Join(base, "toolchain"), "go")
+	link := filepath.Join(bin, "go")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	ws, err := NewWorkspace(wsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fr := &fakeRunner{}
+	rc := NewRunCommand(ws, fr)
+	raw := json.RawMessage(`{"argv":["go","test","./..."]}`)
+	plan := func() {
+		t.Helper()
+		p, err := rc.Plan(context.Background(), raw)
+		if err != nil || p.PrefixGrant == nil {
+			t.Fatalf("Plan: PrefixGrant=%v err=%v", p.PrefixGrant, err)
+		}
+	}
+
+	plan()
+	if res, err := rc.Invoke(context.Background(), raw); err != nil || res.IsError || !fr.called {
+		t.Fatalf("unchanged go: res=%+v err=%v called=%v", res, err, fr.called)
+	}
+
+	fr.called = false
+	plan()
+	inside := filepath.Join(wsRoot, "go")
+	if err := os.Link(target, inside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inside, link); err != nil {
+		t.Fatal(err)
+	}
+	res, err := rc.Invoke(context.Background(), raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fr.called || !res.IsError || !strings.Contains(res.Content, "executable changed since approval") {
+		t.Fatalf("retargeted go: called=%v res=%+v", fr.called, res)
+	}
 }
 
 func TestNonRunCommandToolsNeverEmitPrefixGrant(t *testing.T) {

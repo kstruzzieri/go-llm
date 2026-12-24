@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/agent/interceptor"
 	"github.com/kstruzzieri/go-llm/internal/secretscan"
 )
 
@@ -71,13 +72,23 @@ func buildExecPrefixGrant(ws *Workspace, p execPending) (*agent.ApprovalCandidat
 		dev,
 		ino,
 	)
-	label := "go test"
+	// The label names what differs from a plain root-cwd call, so two grants
+	// that a user can hold at once do not list alike. The timeout comes first:
+	// a long dir may be cut from the end.
+	var bounds []string
+	if p.requestedTO != 0 {
+		bounds = append(bounds, "timeout: "+fmtTimeout(p.timeout))
+	}
 	if p.dirLabel != "" {
 		dirText := p.dirLabel
 		if hits := secretscan.Scan(dirText); len(hits) > 0 {
 			dirText = secretscan.Redact(dirText, hits)
 		}
-		label = "go test (dir: " + quoteArgForPreview(dirText) + ")"
+		bounds = append(bounds, "dir: "+quoteArgForPreview(dirText))
+	}
+	label := "go test"
+	if len(bounds) > 0 {
+		label += " (" + strings.Join(bounds, ", ") + ")"
 	}
 	return &agent.ApprovalCandidate{
 		Key:   execPrefixApprovalKeyPrefix + p.scratch.keyComponent + p.sandbox.keyComponent + fp,
@@ -178,15 +189,7 @@ func validateExecDirNotProtected(ws *Workspace, cwd string) bool {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 		return false
 	}
-	if rel == "." {
-		return true
-	}
-	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
-		if isProtectedPackageComponent(seg) {
-			return false
-		}
-	}
-	return true
+	return !interceptor.IsProtectedPath(rel)
 }
 
 // goTestBoolFlags is the strict allowlist of boolean unit-test flags permitted
@@ -319,22 +322,6 @@ func isPositiveDigits(s string) bool {
 	return err == nil && n > 0
 }
 
-// isProtectedPackageComponent blocks VCS and credential directory names inside
-// package patterns and cwds, normalizing case, Windows ADS suffixes, and
-// trailing dots/spaces so case-insensitive filesystems cannot bypass the check.
-func isProtectedPackageComponent(seg string) bool {
-	if base, _, ok := strings.Cut(seg, ":"); ok {
-		seg = base
-	}
-	norm := strings.ToLower(strings.TrimRight(seg, ". "))
-	switch norm {
-	case ".git", ".ssh", ".gnupg", ".aws", ".kube":
-		return true
-	default:
-		return false
-	}
-}
-
 // validateGoTestPackagePattern accepts only strictly workspace-local Go
 // package patterns: ".", "./...", "./<rel>", or "./<rel>/..." where the
 // concrete directory prefix resolves to a real, non-symlink directory inside ws.
@@ -356,7 +343,7 @@ func validateGoTestPackagePattern(ws *Workspace, cwd, arg string) bool {
 		parts = parts[:len(parts)-1]
 	}
 	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "...") || isProtectedPackageComponent(seg) {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "...") {
 			return false
 		}
 	}
@@ -371,10 +358,8 @@ func validateGoTestPackagePattern(ws *Workspace, cwd, arg string) bool {
 	if relFromRoot == "." {
 		return true
 	}
-	for _, seg := range strings.Split(filepath.ToSlash(relFromRoot), "/") {
-		if isProtectedPackageComponent(seg) {
-			return false
-		}
+	if interceptor.IsProtectedPath(relFromRoot) {
+		return false
 	}
 	_, _, err = ws.resolveDir(relFromRoot)
 	return err == nil
