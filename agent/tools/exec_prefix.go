@@ -13,7 +13,6 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
-	"github.com/kstruzzieri/go-llm/internal/secretscan"
 )
 
 // execPrefixApprovalKeyPrefix namespaces bounded session-only command-prefix
@@ -72,27 +71,9 @@ func buildExecPrefixGrant(ws *Workspace, p execPending) (*agent.ApprovalCandidat
 		dev,
 		ino,
 	)
-	// The label names what differs from a plain root-cwd call, so two grants
-	// that a user can hold at once do not list alike. The timeout comes first:
-	// a long dir may be cut from the end.
-	var bounds []string
-	if p.requestedTO != 0 {
-		bounds = append(bounds, "timeout: "+fmtTimeout(p.timeout))
-	}
-	if p.dirLabel != "" {
-		dirText := p.dirLabel
-		if hits := secretscan.Scan(dirText); len(hits) > 0 {
-			dirText = secretscan.Redact(dirText, hits)
-		}
-		bounds = append(bounds, "dir: "+quoteArgForPreview(dirText))
-	}
-	label := "go test"
-	if len(bounds) > 0 {
-		label += " (" + strings.Join(bounds, ", ") + ")"
-	}
 	return &agent.ApprovalCandidate{
 		Key:   execPrefixApprovalKeyPrefix + p.scratch.keyComponent + p.sandbox.keyComponent + fp,
-		Label: label,
+		Label: "go test" + grantBounds(p.timeout, p.requestedTO, p.clamped, p.dirLabel),
 	}, realExe
 }
 

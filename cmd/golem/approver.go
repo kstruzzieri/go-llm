@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 
 	"github.com/kstruzzieri/go-llm/agent"
@@ -175,7 +174,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		prefixScope != "" && prefixGrant != nil && prefixGrant.Key != ""
 	prefixLabel := ""
 	if prefixGrantable {
-		prefixLabel = sanitizeGrantLabel(prefixGrant.Label, defaultGrantLabel(prefixScope))
+		prefixLabel = shortGrantLabel(sanitizeGrantLabel(prefixGrant.Label, defaultGrantLabel(prefixScope)))
 	}
 	// Decided before anything prints, so a failed flush knows whether a
 	// question would have followed.
@@ -324,7 +323,7 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 		return agent.ApprovalDecision{}, nil
 	case "p", "prefix":
 		if prefixGrantable {
-			a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixLabel)
+			a.grants.grantWithLabel(prefixScope, prefixGrant.Key, prefixGrant.Label)
 			return agent.ApprovalDecision{Approved: true}, nil
 		}
 		_, _ = fmt.Fprintln(a.out)
@@ -335,75 +334,19 @@ func (a *replApprover) ask(ctx context.Context, call provider.ToolCall, preview,
 	}
 }
 
-// exactGrantLabel builds a concise, secret-free display label for an exact or
-// class session grant shown in /grants. It is display metadata only and never
-// participates in key derivation. For exec tools it shows at most the tool
-// name, the executable basename, and an optional plain ASCII subcommand word,
-// never flags, paths, headers, or argument values.
+// exactGrantLabel builds the /grants display label for an exact or class
+// session grant. It is display metadata only and never participates in key
+// derivation. An exec grant names its whole command with recognized secrets
+// redacted, so the user can tell which ID to revoke; the approval prompt
+// already showed the same command.
 func exactGrantLabel(call provider.ToolCall, scope string) string {
-	switch scope {
-	case grantScopeFiles:
-		return defaultGrantLabel(grantScopeFiles)
-	case grantScopeVerify:
-		return defaultGrantLabel(grantScopeVerify)
-	case grantScopeExec:
-		var args struct {
-			Argv []string `json:"argv"`
-		}
-		if json.Unmarshal(call.Function.Arguments, &args) == nil && len(args.Argv) > 0 {
-			exe := strings.TrimSpace(filepath.Base(args.Argv[0]))
-			if isSafeExeBasename(exe) {
-				if len(args.Argv) > 1 && isSafeSubcommandWord(args.Argv[1]) {
-					return call.Function.Name + ": " + exe + " " + args.Argv[1]
-				}
-				return call.Function.Name + ": " + exe
-			}
-		}
-		if call.Function.Name != "" {
-			return call.Function.Name
-		}
-		return defaultGrantLabel(grantScopeExec)
-	default:
+	if scope != grantScopeExec {
 		return defaultGrantLabel(scope)
 	}
-}
-
-// isSafeExeBasename reports whether exe is a safe executable basename to show
-// in /grants (rejects leading flags, key=value pairs, credentials/hosts with
-// @ or :, whitespace, and control bytes).
-func isSafeExeBasename(exe string) bool {
-	if len(exe) == 0 || len(exe) > 48 || exe == "." || exe == ".." || exe == string(filepath.Separator) {
-		return false
+	if label := agenttools.ExecGrantLabel(call.Function.Name, call.Function.Arguments); label != "" {
+		return label
 	}
-	if exe[0] == '-' {
-		return false
-	}
-	for i := 0; i < len(exe); i++ {
-		c := exe[i]
-		if c <= 0x20 || c >= 0x7f || c == '=' || c == '@' || c == ':' {
-			return false
-		}
-	}
-	return true
-}
-
-// isSafeSubcommandWord reports whether s is a short plain ASCII subcommand word
-// safe to show after the executable basename in /grants (never a flag, path,
-// URL, key=value pair, or token).
-func isSafeSubcommandWord(s string) bool {
-	if len(s) == 0 || len(s) > 24 {
-		return false
-	}
-	if (s[0] < 'a' || s[0] > 'z') && (s[0] < 'A' || s[0] > 'Z') {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		c := s[i]
-		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' {
-			return false
-		}
-	}
-	return true
+	return call.Function.Name
 }
 
 // sanitizeApprovalPreview keeps its name for the callers that render untrusted

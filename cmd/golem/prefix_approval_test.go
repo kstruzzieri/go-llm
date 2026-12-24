@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -177,18 +178,6 @@ func TestReplApprover_PrefixPromptUXAndExactAlias(t *testing.T) {
 		}
 	})
 
-	t.Run("exactGrantLabel rejects unsafe argv0 basenames", func(t *testing.T) {
-		for _, argv0 := range []string{"-flag", "TOKEN=secret", "user:pass@host", "cmd with space"} {
-			call := goTestCall([]string{argv0, "arg"})
-			if got := exactGrantLabel(call, grantScopeExec); got != "run_command" {
-				t.Errorf("exactGrantLabel(%q) = %q, want %q", argv0, got, "run_command")
-			}
-		}
-		if got := exactGrantLabel(goTestCall([]string{"/usr/local/bin/go", "test", "./..."}), grantScopeExec); got != "run_command: go test" {
-			t.Errorf("exactGrantLabel(go test) = %q, want %q", got, "run_command: go test")
-		}
-	})
-
 	t.Run("ApproveFresh suspends prefix grants and denies p and s", func(t *testing.T) {
 		for _, ans := range []string{"p\n", "s\n", "a\n"} {
 			var out strings.Builder
@@ -237,7 +226,7 @@ func TestGrantsListingSanitizedLabelsAndSingleRevoke(t *testing.T) {
 	if strings.Contains(got, "\x1b") || strings.Contains(got, "\nfake line") {
 		t.Fatalf("/grants leaked raw control byte or newline:\n%q", got)
 	}
-	if !strings.Contains(got, "  "+filesID+"  exact        workspace edits\n") {
+	if !strings.Contains(got, "  "+filesID+"  all-edits    workspace edits\n") {
 		t.Fatalf("missing files grant line:\n%s", got)
 	}
 
@@ -456,5 +445,69 @@ func TestPrefixGrantOfferedOnlyWhenStdinIsTerminal(t *testing.T) {
 		if got := sess.grants.list(); len(got) != 1 || got[0].scope != grantScopeExecPrefix {
 			t.Fatalf("terminal stdin stored %+v, want one exec-prefix grant", got)
 		}
+	}
+}
+
+// Every reusable answer on one session, listed the way the user reads it to
+// pick an ID to revoke.
+func TestGrantsListingTellsExactGrantsApart(t *testing.T) {
+	secret := "Zq7Kp2Xw9Lm4" + "Rt8Vb3Nc6Hd1" // synthetic
+	long := strings.Repeat("x", 120)
+	execCall := func(tool, args string) provider.ToolCall {
+		return provider.ToolCall{Type: "function", Function: provider.ToolCallFunction{Name: tool, Arguments: json.RawMessage(args)}}
+	}
+	sess := autoEditsSession()
+	var out strings.Builder
+	want := []string{}
+	for i, tc := range []struct {
+		tool, args, line string
+	}{
+		{"run_command", `{"argv":["go","test","./agent"]}`, "exact        run_command: go test ./agent"},
+		{"run_command", `{"argv":["go","test","./golem"]}`, "exact        run_command: go test ./golem"},
+		{"run_command", `{"argv":["go","test","./golem"],"timeout_seconds":30,"dir":"sub"}`, "exact        run_command (timeout: 30s, dir: sub): go test ./golem"},
+		{"run_command", `{"argv":["echo","` + long + `1"]}`, "exact        run_command: echo " + long + "1"},
+		{"run_command", `{"argv":["echo","` + long + `2"]}`, "exact        run_command: echo " + long + "2"},
+		{"run_command", `{"argv":["tool","--token","` + secret + `","\u001b[31m"]}`, `exact        run_command: tool --token [REDACTED_SECRET] "\x1b[31m"`},
+		{"start_command", `{"argv":["npm","run","dev"]}`, "exact        start_command: npm run dev"},
+		{"write_file", `{"path":"a.txt"}`, "all-edits    workspace edits"},
+	} {
+		ap := newReplApprover(newScannerSource(strings.NewReader("a\n"), &out), &out, false)
+		ap.grants = sess.grants
+		d, err := ap.ApproveWithRisk(context.Background(), execCall(tc.tool, tc.args), "preview", fmt.Sprintf("key-%d", i), agent.RiskReport{})
+		if err != nil || !d.Approved {
+			t.Fatalf("%s: d=%+v err=%v", tc.line, d, err)
+		}
+		want = append(want, fmt.Sprintf("  g%d  %s\n", i+1, tc.line))
+	}
+	got := slashOutput(t, sess, "/grants")
+	if !strings.HasSuffix(got, strings.Join(want, "")) {
+		t.Fatalf("/grants =\n%s\nwant the lines\n%s", got, strings.Join(want, ""))
+	}
+	if got := slashOutput(t, sess, "/grants revoke g8"); got != "revoked session grant g8 (all-edits: workspace edits)\n" {
+		t.Fatalf("revoke g8 = %q", got)
+	}
+	if got := slashOutput(t, sess, "/grants revoke g2"); got != "revoked session grant g2 (exact: run_command: go test ./golem)\n" {
+		t.Fatalf("revoke g2 = %q", got)
+	}
+}
+
+// The question must stay short enough to read, but the listing must not cut
+// the part that tells two grants apart.
+func TestLongPrefixLabelIsCutOnlyInThePrompt(t *testing.T) {
+	label := "go test (dir: " + strings.Repeat("d", 120) + "/end)"
+	cand := &agent.ApprovalCandidate{Key: "exec-prefix:v1:long", Label: label}
+	var out strings.Builder
+	sess := autoEditsSession()
+	ap := newReplApprover(newScannerSource(strings.NewReader("p\n"), &out), &out, false)
+	ap.grants, ap.allowPrefixGrants = sess.grants, true
+	d, err := ap.ApproveWithPrefix(context.Background(), goTestCall([]string{"go", "test", "."}), "preview", "exec:v3:1", cand, agent.RiskReport{})
+	if err != nil || !d.Approved {
+		t.Fatalf("d=%+v err=%v", d, err)
+	}
+	if strings.Contains(out.String(), "/end)") || !strings.Contains(out.String(), "ddd...) ") {
+		t.Fatalf("prompt must cut a long label:\n%s", out.String())
+	}
+	if got := slashOutput(t, sess, "/grants"); !strings.Contains(got, "exec-prefix  "+label+"\n") {
+		t.Fatalf("/grants must list the whole label:\n%s", got)
 	}
 }

@@ -47,7 +47,7 @@ func TestStrictWorkspaceExposure(t *testing.T) {
 		if resume {
 			wantID = "g2"
 		}
-		want := "session grants: 1\nexposure: workspace (" + cause + ")\n" + suspendedEdits + "\n  " + wantID + "  exact        workspace edits\n"
+		want := "session grants: 1\nexposure: workspace (" + cause + ")\n" + suspendedEdits + "\n  " + wantID + "  all-edits    workspace edits\n"
 		if got := slashOutput(t, sess, "/grants"); got != want {
 			t.Fatalf("resume=%v: /grants = %q, want %q", resume, got, want)
 		}

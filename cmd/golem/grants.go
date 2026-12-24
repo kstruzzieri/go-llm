@@ -24,8 +24,8 @@ const (
 	grantScopeProjectContext = "project-context"
 )
 
-// maxGrantLabelRunes caps rendered session-grant labels to one concise line.
-const maxGrantLabelRunes = 80
+// maxPromptLabelRunes caps a grant label shown inside an approval question.
+const maxPromptLabelRunes = 80
 
 // grantScope maps a tool name to its exact/class grant scope. Everything not
 // listed is ungrantable (""). start_command (#346) shares the exec scope
@@ -65,12 +65,17 @@ func prefixGrantScope(toolName string) string {
 }
 
 // grantDisplayScope maps an internal grant scope to the user-facing /grants
-// scope column ("exec-prefix" vs "exact").
+// scope column. The files scope has one class-wide key, so its grant covers
+// every edit that can be granted, not one exact call.
 func grantDisplayScope(scope string) string {
-	if scope == grantScopeExecPrefix {
+	switch scope {
+	case grantScopeExecPrefix:
 		return grantScopeExecPrefix
+	case grantScopeFiles:
+		return "all-edits"
+	default:
+		return "exact"
 	}
-	return "exact"
 }
 
 func defaultGrantLabel(scope string) string {
@@ -90,9 +95,11 @@ func defaultGrantLabel(scope string) string {
 	}
 }
 
-// sanitizeGrantLabel produces one bounded, control-safe, secret-redacted label
-// for /grants listings and prompt legends. It scans and redacts both before
-// and after its own SanitizePreview pass.
+// sanitizeGrantLabel produces one control-safe line with recognized secrets
+// redacted, for /grants listings and prompt legends. It scans and redacts both
+// before and after its own SanitizePreview pass. It never cuts the label: two
+// grants may differ only at the end, and the listing is how a user picks one
+// to revoke.
 func sanitizeGrantLabel(label, fallback string) string {
 	raw := promptfence.FlattenLine(strings.TrimSpace(label))
 	if raw == "" {
@@ -109,11 +116,16 @@ func sanitizeGrantLabel(label, fallback string) string {
 	if cleaned == "" {
 		return "session grant"
 	}
-	runes := []rune(cleaned)
-	if len(runes) > maxGrantLabelRunes {
-		return string(runes[:maxGrantLabelRunes-3]) + "..."
-	}
 	return cleaned
+}
+
+// shortGrantLabel cuts a sanitized label to fit inside an approval question.
+func shortGrantLabel(label string) string {
+	runes := []rune(label)
+	if len(runes) > maxPromptLabelRunes {
+		return string(runes[:maxPromptLabelRunes-3]) + "..."
+	}
+	return label
 }
 
 // harnessFileCall reports whether a file-tool call planned with the empty
