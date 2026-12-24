@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"sync"
 
 	"github.com/kstruzzieri/go-llm/agent"
+	"github.com/kstruzzieri/go-llm/config"
 )
 
 // pressureCapture retains the last assembly of one attempted Runtime turn.
@@ -76,7 +78,15 @@ func handleContext(out io.Writer, sess *replSession, fields []string) {
 	} else {
 		_, _ = fmt.Fprintf(out, "configured input ceiling: %d tokens; explicit output reserve: %d tokens\n", budget.InputCeiling, budget.OutputReserve)
 	}
-	for _, line := range sess.usage.render(sess.prices) {
+	// The ledger spans the process, so it counts models only /escalate ran.
+	// ponytail: a model both profiles name takes the primary's price for all its
+	// usage; price at record time if that ever matters.
+	prices := maps.Clone(sess.escalationPrices)
+	if prices == nil {
+		prices = make(map[string]*config.ModelPrice, len(sess.prices))
+	}
+	maps.Copy(prices, sess.prices)
+	for _, line := range sess.usage.render(prices) {
 		_, _ = fmt.Fprintln(out, line)
 	}
 }

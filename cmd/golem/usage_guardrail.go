@@ -24,8 +24,8 @@ const (
 // Profile (config.GolemDefaults) > built-in defaults (#946). A resolved value
 // of 0 disables that respective threshold.
 //
-// Also serves as the clean seam for future /escalate (PR 8) to resolve against
-// an escalation profile before falling back to built-in defaults.
+// /escalate resolves its turn's thresholds here too, against the escalation
+// profile.
 func resolveUsageGuardrails(cli flags, cfg *config.Config) (warnTokens int, warnCostUSD float64) {
 	warnTokens = defaultWarnTokens
 	warnCostUSD = defaultWarnCostUSD
