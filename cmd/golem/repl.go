@@ -280,6 +280,14 @@ type replSession struct {
 	// recentFailures retains bounded, sanitized failure evidence from recent
 	// turns for /escalate handoffs; cleared on /new, /clear, and /resume.
 	recentFailures []turnFailureEvidence
+	// lastGoal is the newest goal given to a turn, saved or not, for a bare
+	// /escalate: a failed goal never reaches the stored history. It is held
+	// whole and in memory only, and the handoff screens it before bounding it.
+	// Cleared with recentFailures.
+	lastGoal string
+	// escalationPrices are the prices of the profiles /escalate ran, kept apart
+	// from prices, which the primary profile's cost guardrail reads.
+	escalationPrices map[string]*config.ModelPrice
 
 	// configOrigin and configLoaded are what startup loaded, for the config a
 	// repair line names. stdoutFile is the file command output is written to:
@@ -764,6 +772,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 	defer cancel()
 	if esc == nil {
+		sess.lastGoal = line
 		if err := refreshProjectContext(runCtx, out, sess); err != nil {
 			_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
 			return agent.Result{}, err
@@ -1209,10 +1218,18 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		}
 	}
 
-	if runErr != nil {
-		if opts.retainForeignExposure && sess.session != nil {
-			_, _ = sess.session.switchTo(context.WithoutCancel(ctx), sess.session.id)
+	// The runtime saved the retained exposure although the turn itself was not
+	// saved. A session with nothing stored has nothing to reload.
+	reloadRetained := func() {
+		if !opts.retainForeignExposure || sess.session == nil {
+			return
 		}
+		if _, err := sess.session.switchTo(context.WithoutCancel(ctx), sess.session.id); err != nil && !errors.Is(err, conversation.ErrNotFound) {
+			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
+		}
+	}
+	if runErr != nil {
+		reloadRetained()
 		if runCtx.Err() != nil && !sensitiveBlock && !canaryBlock {
 			writeRunLine("canceled")
 			rend.checkpointHint(savedCP)
@@ -1230,9 +1247,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		}
 	}
 	if sessionSaveErr != nil {
-		if opts.retainForeignExposure && sess.session != nil {
-			_, _ = sess.session.switchTo(context.WithoutCancel(ctx), sess.session.id)
-		}
+		reloadRetained()
 		writeRunLine("%s", turnSessionNotSavedLine.failureText(sessionSaveErr))
 	} else if sess.session != nil && (res.Answer != "" || opts.retainForeignExposure) {
 		if _, err := sess.session.switchTo(ctx, sess.session.id); err != nil {
@@ -1352,7 +1367,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures = nil
+		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
@@ -1374,7 +1389,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
-		sess.recentFailures = nil
+		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else {
@@ -1431,7 +1446,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			sess.pressure = nil
 			sess.advisory = nil
-			sess.recentFailures = nil
+			sess.recentFailures, sess.lastGoal = nil, ""
 			_, _ = fmt.Fprintln(out, info.line())
 		}
 	case "/consult":

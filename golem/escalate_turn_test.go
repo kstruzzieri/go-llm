@@ -335,3 +335,47 @@ func TestTurnRetainForeignExposureWhenSaveThreadFails(t *testing.T) {
 		}
 	})
 }
+
+// A projected turn reserves the budget of whatever profile runs it, so its save
+// must not compress the stored thread against that budget. The next ordinary
+// turn compresses under its own.
+func TestTurnHistoryProjectionDoesNotCompressStoredThread(t *testing.T) {
+	t.Parallel()
+
+	store := &mapSessionStore{conversations: map[string]conversation.Conversation{}}
+	conv := conversation.Conversation{ID: "t", Revision: 1, Exposure: agent.Exposure{Recorded: true}}
+	for range 6 {
+		conv.Messages = append(conv.Messages,
+			conversation.Message{Role: "user", Content: strings.Repeat("u", 2000)},
+			conversation.Message{Role: "assistant", Content: strings.Repeat("a", 2000)},
+		)
+	}
+	store.conversations["t"] = conv
+
+	summaries := 0
+	rt := newExposureRuntime(t, &exposureCaller{answer: "done"}, golem.Options{
+		SessionStore: store,
+		Budget:       agent.Budget{InputCeiling: 4096},
+		Summarizer: func(context.Context, string, []conversation.Message) (string, error) {
+			summaries++
+			return "SUMMARY", nil
+		},
+	})
+	run := func(turn golem.Turn) {
+		t.Helper()
+		turn.ThreadID, turn.Message = "t", "q"
+		if _, err := rt.Run(t.Context(), turn, func(golem.Event) error { return nil }); err != nil {
+			t.Fatalf("Run %s: %v", turn.RunID, err)
+		}
+	}
+
+	run(golem.Turn{RunID: "projected", HistoryProjection: &golem.HistoryProjection{}})
+	if stored := store.conversations["t"]; summaries != 0 || len(stored.Messages) != 14 || stored.DurableSummary != nil {
+		t.Fatalf("after projected turn: summarizer calls %d, messages %d, summary %+v; want 0, 14, nil",
+			summaries, len(stored.Messages), stored.DurableSummary)
+	}
+	run(golem.Turn{RunID: "ordinary"})
+	if stored := store.conversations["t"]; summaries == 0 || stored.DurableSummary == nil {
+		t.Fatalf("ordinary turn did not compress: calls %d, summary %+v", summaries, stored.DurableSummary)
+	}
+}

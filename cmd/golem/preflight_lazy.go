@@ -474,7 +474,7 @@ func reportLazyPreflightError(ctx context.Context, out io.Writer, sess *replSess
 
 // recomputeTurnGateContention recomputes same-host loopback contention between
 // active foreground chains (including reachable dispatch/delegate models and
-// optional temporary overrides such as recipe hints or future /escalate) and
+// optional temporary overrides such as recipe hints) and
 // the background auto-index chains (#946).
 func (s *replSession) recomputeTurnGateContention(extraForegroundChains ...[]string) {
 	if s == nil || s.turnGate == nil || s.selection.effective == nil {

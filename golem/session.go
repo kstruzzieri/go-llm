@@ -33,6 +33,7 @@ type threadStore struct {
 
 type threadState struct {
 	conversation conversation.Conversation
+	projected    bool // this run's request came from a HistoryProjection
 }
 
 func canonicalRoot(root string) (string, error) {
@@ -306,7 +307,8 @@ func mergeRetainedExposure(prior, runExp agent.Exposure, foreignLabel string) ag
 }
 
 // saveThread persists one completed turn and then compresses it against
-// budget — the budget the turn reserved, never a later publication (#376).
+// budget — the budget the turn reserved, never a later publication (#376). A
+// turn with a HistoryProjection is saved without compression.
 func (r *Runtime) saveThread(ctx context.Context, active *activeRun, budget agent.Budget, state *threadState, userMessage string, result agent.Result) error {
 	messages, err := resultMessages(userMessage, result)
 	if err != nil {
@@ -337,7 +339,7 @@ func (r *Runtime) saveThread(ctx context.Context, active *activeRun, budget agen
 	// warnings, not run failures: reporting a failure for a committed turn
 	// invites a consumer retry that would duplicate it.
 	r.secureThreadStore(store)
-	if !r.compress {
+	if !r.compress || state.projected {
 		return nil
 	}
 	compacted, changed, err := r.compressConversation(ctx, budget, candidate, false)

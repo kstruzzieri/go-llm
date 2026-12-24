@@ -241,7 +241,9 @@ type ContextItem struct {
 
 // HistoryProjection supplies a turn-specific view of prior conversation state
 // for one Runtime.Run call without altering the stored thread's persisted
-// messages or durable summary (#943).
+// messages or durable summary (#943). A successful turn is still appended to the
+// thread, but its save never compresses the thread: the turn may run under
+// another model's budget. The next turn without a projection compresses it.
 type HistoryProjection struct {
 	Summary string
 	History []provider.ChatMessage
@@ -726,6 +728,7 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 		request.History = thread.history()
 		request.HistorySummary = thread.summary()
 		request.PriorExposure = thread.priorExposure()
+		thread.projected = turn.HistoryProjection != nil
 	}
 	if turn.HistoryProjection != nil {
 		request.History = slices.Clone(turn.HistoryProjection.History)
