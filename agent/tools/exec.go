@@ -922,9 +922,6 @@ func renderExecPreview(p execPending, originalArgv0 string) string {
 	return b.String()
 }
 
-// redactedSecret is the marker secretscan.Redact leaves for a credential.
-const redactedSecret = "[REDACTED_SECRET]"
-
 // ExecGrantLabel renders a run_command or start_command call's raw arguments
 // as the one-line label of the exact session grant that covers it: the tool,
 // any requested timeout and directory, then the whole argv. Each of these is
@@ -933,8 +930,7 @@ const redactedSecret = "[REDACTED_SECRET]"
 // a replaced executable, sets them apart. The bounds come before the argv
 // because the model writes the argv, which could otherwise imitate them.
 //
-// Secrets the scanner recognizes are redacted, and so is the value of a flag
-// the scanner knows by name, such as --token. Any other argument shows as the
+// Secrets the scanner recognizes are redacted. Any other argument shows as the
 // model wrote it. The label is display text, never parsed and never part of a
 // key. It is "" for any other tool, and for arguments the tool would refuse.
 func ExecGrantLabel(toolName string, raw json.RawMessage) string {
@@ -961,8 +957,14 @@ func ExecGrantLabel(toolName string, raw json.RawMessage) string {
 	if strings.TrimSpace(dir) == "" || filepath.Clean(dir) == "." {
 		dir = "" // the workspace root, as resolveExecDir reads it
 	}
+	// Each argument is scanned as the model wrote it, because quoting it first
+	// would break up a multi-line key. The line is scanned again for a flag
+	// whose value is the next argument.
+	for i, arg := range args.Argv {
+		args.Argv[i] = redactSecrets(arg)
+	}
 	return toolName + grantBounds(timeout, requested, clamped, dir) + ": " +
-		renderArgvForPreview(redactArgv(args.Argv))
+		redactSecrets(renderArgvForPreview(args.Argv))
 }
 
 // grantBounds renders what a grant's key binds besides the command and what a
@@ -978,7 +980,7 @@ func grantBounds(timeout time.Duration, requested int, clamped bool, dir string)
 		bounds = append(bounds, fmt.Sprintf("requested %ds", requested))
 	}
 	if dir != "" {
-		bounds = append(bounds, "dir: "+quoteArgForPreview(secretscan.Redact(dir, secretscan.Scan(dir))))
+		bounds = append(bounds, "dir: "+quoteArgForPreview(redactSecrets(dir)))
 	}
 	if len(bounds) == 0 {
 		return ""
@@ -986,30 +988,9 @@ func grantBounds(timeout time.Duration, requested int, clamped bool, dir string)
 	return " (" + strings.Join(bounds, ", ") + ")"
 }
 
-// redactArgv returns a copy of argv with recognized secrets replaced. Each
-// argument is scanned as the model wrote it, because quoting it for display
-// first would break up a multi-line key. The scanner reads neither a flag's
-// leading dashes nor a value in the next argument, so a flag's value is
-// checked against the flag's name here.
-func redactArgv(argv []string) []string {
-	out := make([]string, len(argv))
-	flag := ""
-	for i, arg := range argv {
-		name, value, joined := strings.Cut(arg, "=")
-		key := strings.TrimLeft(name, "-")
-		switch {
-		case secretscan.ScanAssignment(flag, arg):
-			arg = redactedSecret
-		case joined && secretscan.ScanAssignment(key, value):
-			arg = name + "=" + redactedSecret
-		}
-		out[i] = secretscan.Redact(arg, secretscan.Scan(arg))
-		flag = ""
-		if !joined && key != name {
-			flag = key
-		}
-	}
-	return out
+// redactSecrets returns text with recognized secrets replaced.
+func redactSecrets(text string) string {
+	return secretscan.Redact(text, secretscan.Scan(text))
 }
 
 // formatExecResult renders the model-facing observation (spec §10.3). Truncation

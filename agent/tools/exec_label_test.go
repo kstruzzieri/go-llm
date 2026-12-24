@@ -80,6 +80,8 @@ func TestExecGrantLabelRedactsKnownSecrets(t *testing.T) {
 		{"JSON body", []string{"curl", "-d", `{"token":"` + value + `"}`}, "",
 			`run_command: curl -d "{\"token\":\"[REDACTED_SECRET]\"}"`},
 		{"directory", []string{"make"}, token, "run_command (dir: [REDACTED_SECRET]): make"},
+		{"flag before another flag", []string{"mysql", "--password", "--default-character-set=utf8mb4"}, "",
+			"run_command: mysql --password --default-character-set=utf8mb4"},
 		// A word after an ordinary flag is not a secret, however random.
 		{"ordinary flag", []string{"git", "show", "--format", value}, "", "run_command: git show --format " + value},
 	} {

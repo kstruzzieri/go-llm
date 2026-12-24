@@ -133,6 +133,11 @@ the earlier output. The file is not regenerated here: that needs the census
 source trees and a re-frozen benign registration, which binds this file's
 digest.
 
+Note (2026-12-24, #990): the committed results were measured before the
+scanner read command-line flags (`--token=VALUE`, `--token VALUE`). Scanning
+every listed file with the scanner before and after that change gave identical
+findings, so the results were not regenerated.
+
 Each arm is a chain filtered from `interceptor.Defaults()` in library order,
 without the canary: `golem-default-guards` (G: `invariants`, `egress`,
 `child_scope_denials`), `guards+detectors` (G+D, adding `zero_width`,

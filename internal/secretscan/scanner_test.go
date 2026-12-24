@@ -27,8 +27,10 @@ func TestRedactDiff(t *testing.T) {
 			"@@@ -1,1 -1,1 +1,1 @@@\n -password=[REDACTED_SECRET]\n", 1},
 		{"combined, three parents", "@@@@ -1,1 -1,1 -1,1 +1,0 @@@@\n---sk-" + value + "\n",
 			"@@@@ -1,1 -1,1 -1,1 +1,0 @@@@\n---[REDACTED_SECRET]\n", 1},
-		{"one column again after a combined section", "@@@ -1 -1 +1 @@@\ndiff --git a/x b/x\n@@ -1 +0,0 @@\n--password=" + value + "\n",
-			"@@@ -1 -1 +1 @@@\ndiff --git a/x b/x\n@@ -1 +0,0 @@\n--password=" + value + "\n", 0},
+		// Blanking a second column here would expose the token.
+		{"one column again after a combined section", "@@@ -1 -1 +1 @@@\ndiff --git a/x b/x\n@@ -1 +0,0 @@\n--sk-" + value + "\n",
+			"@@@ -1 -1 +1 @@@\ndiff --git a/x b/x\n@@ -1 +0,0 @@\n--sk-" + value + "\n", 0},
+		{"removed flag", "@@ -1 +0,0 @@\n---token " + value + "\n", "@@ -1 +0,0 @@\n---token [REDACTED_SECRET]\n", 1},
 		{"unchanged markers", "--- a/file\n+++ b/file\n-old\n+new\n", "--- a/file\n+++ b/file\n-old\n+new\n", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -133,6 +135,33 @@ func TestGenericCredentials(t *testing.T) {
 	}
 	if ScanAssignment("prefix_token", value) || ScanAssignment("token", value[:19]) {
 		t.Error("ScanAssignment excluded key/value = true, want false")
+	}
+}
+
+// A command-line flag's dashes are not part of its name, and its value may
+// follow after a space.
+func TestFlagAssignments(t *testing.T) {
+	t.Parallel()
+	value := "aB3dE7fG9hJ2" + "kL4mN6pQ8rS0"
+	for _, before := range []string{
+		"--token=", "-token=", "--token: ", "--token ", "-token \t", "tool --api-key ", "tool --API_KEY=",
+		"--token \"", "--token='", "$ curl --password ", "(--secret ", "\"--token=", "--token --token ",
+	} {
+		after := " push"
+		if quote := before[len(before)-1]; quote == '"' || quote == '\'' {
+			after = string(quote) + after
+		}
+		checkScan(t, before+value+after, []Finding{{Kind: SecretAssignment, Start: len(before), End: len(before) + len(value)}})
+	}
+	for _, excluded := range []string{
+		"token " + value, "\"token\" " + value, "x--token=" + value, "x--token " + value, "--no-token=" + value,
+		"--token-file " + value, "--token\n" + value, "--token " + value[:19], "--token", "--token ", "--token \"" + value,
+		"--token ${LONG_EXAMPLE_TEMPLATE_NAME}", "--token <LONG_EXAMPLE_TEMPLATE_NAME>",
+		"--token/" + value, "--token\"" + value + "\"",
+		// The next word is another flag, so this one has no value.
+		"mysql --password --default-character-set=utf8mb4", "-password -" + value,
+	} {
+		checkScan(t, excluded, nil)
 	}
 }
 
@@ -391,6 +420,10 @@ func TestScanLongChainsOfStarts(t *testing.T) {
 		{"bearer labels only", "Bearer ", "", 4 << 20, func(int) int { return 0 }},
 		{"bearer label inside each candidate", "Bearer x.Bearer ", "", 4 << 20, func(int) int { return 0 }},
 		{"bearer tokens", "Bearer " + token + " ", "", 4 << 20, func(units int) int { return units }},
+		{"flags without a value", "--token ", "", 4 << 20, func(int) int { return 0 }},
+		{"flags opening a quote", "--token \"", "", 4 << 20, func(int) int { return 0 }},
+		{"dashes in one run", "-", "token=" + token, 4 << 20, func(int) int { return 1 }},
+		{"flags inside one value", "--token=", "", 4 << 20, func(int) int { return 0 }},
 		{"openai prefixes in one run", "sk-", "", 4 << 20, func(int) int { return whole }},
 		{"github prefixes too short", "ghp_", "", 4 << 20, func(int) int { return 0 }},
 		{"github prefix twice per token", "ghp_ghp_" + body + " ", "", 4 << 20, func(units int) int { return units }},
