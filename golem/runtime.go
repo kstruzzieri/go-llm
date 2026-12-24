@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -238,6 +239,16 @@ type ContextItem struct {
 	Value       string `json:"value"`
 }
 
+// HistoryProjection supplies a turn-specific view of prior conversation state
+// for one Runtime.Run call without altering the stored thread's persisted
+// messages or durable summary (#943). A successful turn is still appended to the
+// thread, but its save never compresses the thread: the turn may run under
+// another model's budget. The next turn without a projection compresses it.
+type HistoryProjection struct {
+	Summary string
+	History []provider.ChatMessage
+}
+
 // Turn is one request to the runtime.
 type Turn struct {
 	ThreadID string
@@ -287,9 +298,19 @@ type Turn struct {
 	MaxSteps int
 	// ForeignExposure, when non-empty, marks that this turn introduces
 	// untrusted external content labelled by this value (for example
-	// "mention:pr"), activating exposure tracking and strict-approval
-	// protections for this turn and the persisted thread (#945).
+	// "mention:pr" or "escalate"), activating exposure tracking and
+	// strict-approval protections for this turn and the persisted thread (#945, #943).
 	ForeignExposure string
+	// HistoryProjection, when non-nil, overrides the History and HistorySummary
+	// projected into this turn's agent.Request without altering the stored
+	// thread's persisted messages or durable summary (#943). Exposure tracking
+	// still loads and preserves PriorExposure from the thread.
+	HistoryProjection *HistoryProjection
+	// RetainForeignExposure, when true alongside a non-empty ForeignExposure,
+	// persists the merged exposure record onto the thread even if the turn
+	// fails, is canceled, or produces an empty answer (without appending the
+	// failed turn's messages) (#943).
+	RetainForeignExposure bool
 }
 
 // CompactionReport estimates the persisted history a later turn replays (user
@@ -707,29 +728,55 @@ func (r *Runtime) Run(ctx context.Context, turn Turn, sink EventSink) (agent.Res
 		request.History = thread.history()
 		request.HistorySummary = thread.summary()
 		request.PriorExposure = thread.priorExposure()
+		thread.projected = turn.HistoryProjection != nil
+	}
+	if turn.HistoryProjection != nil {
+		request.History = slices.Clone(turn.HistoryProjection.History)
+		request.HistorySummary = turn.HistoryProjection.Summary
 	}
 	result, err := snap.orchestrator.RunWithVerifier(runCtx, request, observer, turnVerifier)
 	if !r.retainReasoning {
 		scrubReasoning(&result)
 	}
+	retainExposure := func() error {
+		if thread == nil || !turn.RetainForeignExposure || turn.ForeignExposure == "" {
+			return nil
+		}
+		if expErr := r.saveThreadExposure(ctx, thread, turn.ForeignExposure, result.Exposure); expErr != nil {
+			return fmt.Errorf("%w: %w", ErrSessionPersistence, expErr)
+		}
+		return nil
+	}
 	if sinkErr != nil {
-		return result, errors.Join(err, sinkErr)
+		return result, errors.Join(err, sinkErr, retainExposure())
 	}
 	if err == nil {
 		err = runCtx.Err()
 	}
 	if err != nil {
+		if expErr := retainExposure(); expErr != nil {
+			err = errors.Join(err, expErr)
+		}
 		eventType, payload := r.terminalFailure(err, result.ModelError)
 		return result, finish(eventType, payload, err)
 	}
 	if thread != nil && result.Answer != "" {
 		if err := r.saveThread(runCtx, active, snap.budget, thread, turn.Message, result); err != nil {
 			err = fmt.Errorf("%w: %w", ErrSessionPersistence, err)
+			if expErr := retainExposure(); expErr != nil {
+				err = errors.Join(err, expErr)
+			}
 			eventType, payload := r.terminalFailure(err, nil)
 			return result, finish(eventType, payload, err)
 		}
-	} else if err := runCtx.Err(); err != nil {
-		return result, finish("run.canceled", struct{}{}, err)
+	} else {
+		if expErr := retainExposure(); expErr != nil {
+			eventType, payload := r.terminalFailure(expErr, nil)
+			return result, finish(eventType, payload, expErr)
+		}
+		if err := runCtx.Err(); err != nil {
+			return result, finish("run.canceled", struct{}{}, err)
+		}
 	}
 	model := ""
 	for i := len(result.Steps) - 1; i >= 0; i-- {
@@ -967,6 +1014,27 @@ func (r *Runtime) validateTurn(turn Turn) error {
 	}
 	if i := indexControlByte(turn.ForeignExposure); i >= 0 {
 		return fmt.Errorf("%w: foreign exposure contains a control character at byte %d", ErrInvalidRequest, i)
+	}
+	if turn.RetainForeignExposure && turn.ForeignExposure == "" {
+		return fmt.Errorf("%w: retain foreign exposure requires foreign exposure label", ErrInvalidRequest)
+	}
+	if turn.HistoryProjection != nil {
+		totalBytes := len(turn.HistoryProjection.Summary)
+		if totalBytes > r.maxMessageBytes {
+			return fmt.Errorf("%w: history projection exceeds %d bytes", ErrInvalidRequest, r.maxMessageBytes)
+		}
+		for i, msg := range turn.HistoryProjection.History {
+			if msg.Role != "user" && msg.Role != "assistant" {
+				return fmt.Errorf("%w: history projection message %d has unsupported role %q", ErrInvalidRequest, i, msg.Role)
+			}
+			if msg.Content == "" {
+				return fmt.Errorf("%w: history projection message %d has empty content", ErrInvalidRequest, i)
+			}
+			totalBytes += len(msg.Content)
+			if totalBytes > r.maxMessageBytes {
+				return fmt.Errorf("%w: history projection exceeds %d bytes", ErrInvalidRequest, r.maxMessageBytes)
+			}
+		}
 	}
 	if turn.Advisory != nil {
 		if err := agent.ValidateAdvisory(turn.Advisory); err != nil {
