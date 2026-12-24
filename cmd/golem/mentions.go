@@ -297,6 +297,14 @@ func (sess *replSession) verifyMentionRoot() error {
 }
 
 func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSession, prompt string, limits mentionLimits) (mentionExpansion, error) {
+	var matcher func(string) bool
+	if sess != nil {
+		matcher = sess.secretMatcher
+	}
+	return expandMentionsWithLimitsAndMatcher(ctx, out, sess, prompt, limits, matcher)
+}
+
+func expandMentionsWithLimitsAndMatcher(ctx context.Context, out io.Writer, sess *replSession, prompt string, limits mentionLimits, secretMatcher func(string) bool) (mentionExpansion, error) {
 	refs, err := parseMentions(prompt)
 	if err != nil {
 		return mentionExpansion{}, err
@@ -338,7 +346,7 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 			raw, rerr = resolveGitDiffMention(ctx, sess, ref.kind == mentionStaged, limits.perItemBytes)
 		case mentionPR:
 			var bodySpans int
-			raw, bodySpans, rerr = resolvePRMention(ctx, sess, ref.arg, limits.perItemBytes)
+			raw, bodySpans, rerr = resolvePRMention(ctx, sess, ref.arg, limits.perItemBytes, secretMatcher)
 			totalRedacted += bodySpans
 			external = true
 			if rerr == nil {
@@ -356,7 +364,7 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 		// truncation boundary cannot slip through. A producer that stopped
 		// at its own cap has already dropped its half-read tail
 		// (dropDanglingTail), which no scan could recognize.
-		screened, spans, serr := screenMentionContent(sess, ref, raw)
+		screened, spans, serr := screenMentionContent(secretMatcher, ref, raw)
 		if serr != nil {
 			return mentionExpansion{}, serr
 		}
@@ -375,7 +383,7 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 		if truncated {
 			// Re-screen after truncation in case cutting changed a token boundary.
 			var extra int
-			bounded, extra, serr = screenMentionContent(sess, ref, bounded)
+			bounded, extra, serr = screenMentionContent(secretMatcher, ref, bounded)
 			if serr != nil {
 				return mentionExpansion{}, serr
 			}
@@ -431,8 +439,8 @@ func expandMentionsWithLimits(ctx context.Context, out io.Writer, sess *replSess
 	}, nil
 }
 
-func screenMentionContent(sess *replSession, ref mentionRef, content string) (string, int, error) {
-	if sess != nil && sess.secretMatcher != nil && sess.secretMatcher(content) {
+func screenMentionContent(secretMatcher func(string) bool, ref mentionRef, content string) (string, int, error) {
+	if secretMatcher != nil && secretMatcher(content) {
 		return "", 0, fmt.Errorf("%s refused: content matches a configured credential", gitContextText(ref.label()))
 	}
 	if ref.kind == mentionDiff || ref.kind == mentionStaged || ref.kind == mentionPR {
@@ -678,7 +686,7 @@ type ghPRMetadata struct {
 
 // resolvePRMention returns the pull request's rendered metadata and diff, and
 // how many secret spans it redacted in the description before cutting it.
-func resolvePRMention(ctx context.Context, sess *replSession, num string, maxBytes int) (string, int, error) {
+func resolvePRMention(ctx context.Context, sess *replSession, num string, maxBytes int, secretMatcher func(string) bool) (string, int, error) {
 	if !validPRNumber(num) {
 		return "", 0, fmt.Errorf("invalid @pr number %s", cappedQuotedField(num))
 	}
@@ -738,7 +746,7 @@ func resolvePRMention(ctx context.Context, sess *replSession, num string, maxByt
 	if body := strings.TrimSpace(meta.Body); body != "" {
 		const maxPRBodyBytes = 4 * 1024
 		// Screened before the cut, like every mention body.
-		body, bodySpans, err = screenMentionContent(sess, mentionRef{kind: mentionPR, arg: num}, body)
+		body, bodySpans, err = screenMentionContent(secretMatcher, mentionRef{kind: mentionPR, arg: num}, body)
 		if err != nil {
 			return "", 0, err
 		}

@@ -230,15 +230,25 @@ func providerContentionKey(pc config.ProviderConfig) (string, bool) {
 
 // detectSameHostContention reports whether any provider reachable by fgChains
 // shares a normalized loopback host+port with any provider reachable by
-// bgChains (#946). Covers both llama-swap (openai-compat) and Ollama backends.
+// bgChains within cfg (#946). Covers both llama-swap (openai-compat) and
+// Ollama backends.
 func detectSameHostContention(cfg *config.Config, fgChains [][]string, bgChains [][]string) bool {
-	if cfg == nil || len(fgChains) == 0 || len(bgChains) == 0 {
+	return detectSameHostContentionConfigs(cfg, fgChains, cfg, bgChains)
+}
+
+// detectSameHostContentionConfigs reports whether any provider reachable by
+// fgChains in fgCfg shares a normalized loopback host+port with any provider
+// reachable by bgChains in bgCfg (#946, #943). Used when a temporary foreground
+// profile (such as /escalate) runs while background auto-indexing remains bound
+// to the primary profile's config.
+func detectSameHostContentionConfigs(fgCfg *config.Config, fgChains [][]string, bgCfg *config.Config, bgChains [][]string) bool {
+	if fgCfg == nil || bgCfg == nil || len(fgChains) == 0 || len(bgChains) == 0 {
 		return false
 	}
 	fgBuckets := make(map[string]struct{})
 	for _, chain := range fgChains {
-		for _, pName := range chainProviderKeys(cfg, chain) {
-			if bucket, ok := providerContentionKey(cfg.Providers[pName]); ok {
+		for _, pName := range chainProviderKeys(fgCfg, chain) {
+			if bucket, ok := providerContentionKey(fgCfg.Providers[pName]); ok {
 				fgBuckets[bucket] = struct{}{}
 			}
 		}
@@ -247,8 +257,8 @@ func detectSameHostContention(cfg *config.Config, fgChains [][]string, bgChains 
 		return false
 	}
 	for _, chain := range bgChains {
-		for _, pName := range chainProviderKeys(cfg, chain) {
-			if bucket, ok := providerContentionKey(cfg.Providers[pName]); ok {
+		for _, pName := range chainProviderKeys(bgCfg, chain) {
+			if bucket, ok := providerContentionKey(bgCfg.Providers[pName]); ok {
 				if _, match := fgBuckets[bucket]; match {
 					return true
 				}

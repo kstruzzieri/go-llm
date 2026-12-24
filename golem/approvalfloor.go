@@ -95,6 +95,12 @@ type floorPlanningTool struct{ floorTool }
 func (f floorPlanningTool) Plan(ctx context.Context, args json.RawMessage) (agent.ToolPlan, error) {
 	plan, err := f.inner.(agent.PlanningTool).Plan(ctx, args)
 	plan.Effect = floorEffect(plan.Effect)
+	// Prefix-scoped command approval candidates (ADR 0004) are restricted by
+	// concrete type to library *agenttools.RunCommand so opaque caller tools
+	// cannot emit prefix grants through the approval floor.
+	if _, ok := f.inner.(*agenttools.RunCommand); !ok {
+		plan.PrefixGrant = nil
+	}
 	return plan, err
 }
 

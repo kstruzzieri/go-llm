@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"sync"
 	"testing"
 )
@@ -127,13 +128,59 @@ func TestApprovalGrantsConcurrentAccess(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				g.grant(grantScopeExec, "k")
+				id := g.grantWithLabel(grantScopeExec, "k", "run_command: go test")
 				_ = g.granted(grantScopeExec, "k")
+				_ = g.list()
 				_ = g.count()
+				g.revokeByID(id)
 				g.revoke(grantScopeExec, "k")
 				g.clear()
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+func TestPrefixGrantScopeAndSanitizedListing(t *testing.T) {
+	if got := prefixGrantScope("run_command"); got != grantScopeExecPrefix {
+		t.Fatalf("prefixGrantScope(run_command) = %q, want %q", got, grantScopeExecPrefix)
+	}
+	for _, tool := range []string{"start_command", "stop_command", verifyToolName, "promote_artifact", "write_file", "edit_file", "mcp__fs__run", ""} {
+		if got := prefixGrantScope(tool); got != "" {
+			t.Errorf("prefixGrantScope(%q) = %q, want empty", tool, got)
+		}
+	}
+
+	g := newApprovalGrants()
+	id1 := g.grantWithLabel(grantScopeExec, "exec:v3:1", "run_command: go")
+	// Synthetic token shape + ANSI control bytes + newline must be neutralized.
+	syntheticToken := "ghp_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"
+	id2 := g.grantWithLabel(grantScopeExecPrefix, "exec-prefix:v1:2", "go test\x1b[31m\n"+syntheticToken)
+	if id1 == "" || id2 == "" || id1 == id2 {
+		t.Fatalf("expected distinct stable IDs, got %q and %q", id1, id2)
+	}
+	// Scope isolation: prefix key does not satisfy exact scope and vice versa.
+	if g.granted(grantScopeExec, "exec-prefix:v1:2") || g.granted(grantScopeExecPrefix, "exec:v3:1") {
+		t.Fatal("exact and exec-prefix scopes must never cross-authorize")
+	}
+	// Re-granting keeps the same stable ID.
+	if same := g.grantWithLabel(grantScopeExec, "exec:v3:1", ""); same != id1 {
+		t.Fatalf("re-grant changed ID from %q to %q", id1, same)
+	}
+	list := g.list()
+	if len(list) != 2 || list[0].id != id1 || list[1].id != id2 {
+		t.Fatalf("unexpected list: %+v", list)
+	}
+	if strings.Contains(list[1].label, "\x1b") || strings.Contains(list[1].label, "\n") || strings.Contains(list[1].label, syntheticToken) {
+		t.Fatalf("label was not sanitized/redacted: %q", list[1].label)
+	}
+	// Revoking id1 leaves id2 stable with its original ID.
+	rec, ok := g.revokeByID(id1)
+	if !ok || rec.id != id1 || g.count() != 1 {
+		t.Fatalf("revokeByID(%q) = (%+v, %v), count=%d", id1, rec, ok, g.count())
+	}
+	after := g.list()
+	if len(after) != 1 || after[0].id != id2 {
+		t.Fatalf("remaining grant ID shifted after revoke: %+v", after)
+	}
 }

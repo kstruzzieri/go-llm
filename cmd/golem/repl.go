@@ -274,6 +274,20 @@ type replSession struct {
 	// question could not be shown (errConsentNotShown); runREPL then ends the
 	// session with it before reading another goal.
 	consentNotShown error
+	// restoreFailed is set if a temporary single-turn runtime override (such
+	// as /escalate) fails to restore the primary runtime configuration.
+	restoreFailed error
+	// recentFailures retains bounded, sanitized failure evidence from recent
+	// turns for /escalate handoffs; cleared on /new, /clear, and /resume.
+	recentFailures []turnFailureEvidence
+	// lastGoal is the newest goal given to a turn, saved or not, for a bare
+	// /escalate: a failed goal never reaches the stored history. It is held
+	// whole and in memory only, and the handoff screens it before bounding it.
+	// Cleared with recentFailures.
+	lastGoal string
+	// escalationPrices are the prices of the profiles /escalate ran, kept apart
+	// from prices, which the primary profile's cost guardrail reads.
+	escalationPrices map[string]*config.ModelPrice
 
 	// configOrigin and configLoaded are what startup loaded, for the config a
 	// repair line names. stdoutFile is the file command output is written to:
@@ -380,6 +394,10 @@ func runREPL(ctx context.Context, src lineSource, out io.Writer, interrupts <-ch
 			hint, sess.recipeHint = sess.recipeHint, nil
 			execHint, sess.recipeExec = sess.recipeExec, nil
 			if err := sess.consentNotShown; err != nil {
+				return err
+			}
+			if err := sess.restoreFailed; err != nil {
+				_, _ = fmt.Fprintln(out, "escalate: model restoration failed; REPL stopped")
 				return err
 			}
 			if exit {
@@ -701,12 +719,16 @@ var (
 	turnMachineOutputLine   = turnLine{"golem: machine output incomplete: ", "the result record could not be written"}
 )
 
-// turnRunOptions carries optional per-turn hints and exposure metadata for one
-// agent turn (#945).
+// turnRunOptions carries optional per-turn hints, escalation overrides, and
+// exposure metadata for one agent turn (#945, #943).
 type turnRunOptions struct {
-	recipeHint      *recipeInvocationHint
-	recipeExec      *recipeExecutionHint
-	foreignExposure string
+	recipeHint            *recipeInvocationHint
+	recipeExec            *recipeExecutionHint
+	foreignExposure       string
+	retainForeignExposure bool
+	historyProjection     *golemruntime.HistoryProjection
+	turnContext           []golemruntime.ContextItem
+	escalation            *escalationTurnOptions
 }
 
 // runOnce runs a single agent turn, rendering all progress and errors to out.
@@ -739,15 +761,22 @@ func effectiveTurnMaxSteps(sess *replSession, execHint *recipeExecutionHint) (di
 func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan struct{}, sess *replSession, line string, src lineSource, opts turnRunOptions) (_ agent.Result, retErr error) {
 	hint := opts.recipeHint
 	execHint := opts.recipeExec
+	esc := opts.escalation
 	turnMode := sess.effectiveMode()
 	turnReadOnly := (execHint != nil && execHint.readOnly) || turnMode == modePlan
 	displayMaxSteps, turnMaxSteps := effectiveTurnMaxSteps(sess, execHint)
+	if esc != nil {
+		displayMaxSteps, turnMaxSteps = esc.maxSteps, esc.maxSteps
+	}
 
 	runCtx, cancel := interruptContext(sess.sandboxNoticeContext(ctx), interrupts)
 	defer cancel()
-	if err := refreshProjectContext(runCtx, out, sess); err != nil {
-		_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
-		return agent.Result{}, err
+	if esc == nil {
+		sess.lastGoal = line
+		if err := refreshProjectContext(runCtx, out, sess); err != nil {
+			_, _ = fmt.Fprintln(out, projectContextRefreshLine(err))
+			return agent.Result{}, err
+		}
 	}
 
 	rend := newRenderer(out, sess.color, displayMaxSteps, sess.clock, sess.mixed)
@@ -777,10 +806,11 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		ap.grants = sess.grants
 		ap.hostCommands = !nativeSandbox(sess.sandbox)
 		ap.mode = turnMode
+		ap.allowPrefixGrants = sess.stdinTerminal
 		approver = ap
 	}
 
-	if sess.canary.needsRenewal() {
+	if esc == nil && sess.canary.needsRenewal() {
 		if err := sess.renewCanary(); err != nil {
 			writeRunLine("%s", errCanaryUnavailable)
 			return agent.Result{}, errCanaryUnavailable
@@ -800,12 +830,14 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	}
 	defer endTurn()
 
-	if err := sess.ensurePreflight(runCtx, renderOut); err != nil {
-		reportLazyPreflightError(runCtx, renderOut, sess, err)
-		return agent.Result{}, err
+	if esc == nil {
+		if err := sess.ensurePreflight(runCtx, renderOut); err != nil {
+			reportLazyPreflightError(runCtx, renderOut, sess, err)
+			return agent.Result{}, err
+		}
 	}
 
-	if hint != nil {
+	if esc == nil && hint != nil {
 		restore, err := applyRecipeModelHint(runCtx, renderOut, sess, *hint)
 		if err != nil {
 			_ = rend.breakLine()
@@ -882,11 +914,21 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// Approver, and Options are deliberately absent — the runtime supplies its
 	// own tools and model options (both from golem.Options), and the approver
 	// travels on the Turn below.
+	traceSys := traceSystem(sess.sysInputs)
+	if esc != nil && esc.system != "" {
+		traceSys = esc.system
+	}
+	reqHistorySummary := sess.session.historySummary() // nil-safe: nil session => empty
+	reqHistory := sess.session.history()               // nil-safe: nil session => nil
+	if opts.historyProjection != nil {
+		reqHistorySummary = opts.historyProjection.Summary
+		reqHistory = opts.historyProjection.History
+	}
 	req := agent.Request{
 		Goal:           line,
-		System:         traceSystem(sess.sysInputs),
-		HistorySummary: sess.session.historySummary(), // nil-safe: nil session => empty
-		History:        sess.session.history(),        // nil-safe: nil session => nil
+		System:         traceSys,
+		HistorySummary: reqHistorySummary,
+		History:        reqHistory,
 		MaxSteps:       displayMaxSteps,
 		Budget:         sess.runtime.Budget(),
 		// Mirrors golem.Runtime.Run's turn request; TestFinalAnswerRecoveryWire_TraceAndTelemetry
@@ -926,8 +968,14 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	if warnOut == nil {
 		warnOut = renderOut
 	}
+	turnWarnTokens, turnWarnCostUSD := sess.warnTokens, sess.warnCostUSD
+	turnPrices := sess.prices
+	if esc != nil {
+		turnWarnTokens, turnWarnCostUSD = esc.warnTokens, esc.warnCostUSD
+		turnPrices = esc.prices
+	}
 	guardrail := newTurnUsageGuardrail(
-		sess.warnTokens, sess.warnCostUSD, sess.prices,
+		turnWarnTokens, turnWarnCostUSD, turnPrices,
 		interactiveTTY, src, renderOut, warnOut, rend.breakLine,
 	)
 	var onBeforeNextCall func(context.Context, agent.BeforeNextCallEvent) (agent.BeforeNextCallDecision, error)
@@ -939,8 +987,11 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// and the /context sample must already be recorded when the renderer's
 	// pressure warning fails to write. Nesting keeps the existing
 	// renderer-then-sink order intact.
-	sess.pressure = &pressureCapture{runID: runID}
-	observer = composeObserver(sess.pressure, nil, observer)
+	turnPressure := &pressureCapture{runID: runID}
+	if esc == nil {
+		sess.pressure = turnPressure
+	}
+	observer = composeObserver(turnPressure, nil, observer)
 	var turnInstructions string
 	if turnReadOnly && (sess.allowWrite || sess.allowExec || sess.mcpAttached || sess.sysInputs.delegate) {
 		if execHint != nil && execHint.readOnly {
@@ -949,23 +1000,31 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 			turnInstructions = "This turn is running in read-only mode (permission mode: plan). Only read-only inspection tools are available; do not attempt to modify files or execute commands."
 		}
 	}
+	turnAdvisory := sess.advisory // staged by /consult; consumed by this turn only (#382)
+	if esc != nil {
+		// Unauthorized staged /consult advice is strictly excluded from /escalate (#943).
+		turnAdvisory = nil
+	}
 	turn := golemruntime.Turn{
 		ThreadID:     threadID,
 		SessionID:    sessionID,
 		RunID:        runID,
 		Message:      line,
 		Instructions: turnInstructions,
+		Context:      opts.turnContext,
 		Approver:     approver, // nil when read-only => runtime fail-safe denies Write/Exec
 		Observer:     observer,
-		Advisory:     sess.advisory, // staged by /consult; consumed by this turn only (#382)
+		Advisory:     turnAdvisory,
 		// The Run rotates the snapshot key if its text exposes it (#430).
-		SystemKeys:        sess.sysInputs.systemKeys(),
-		SoftLandOnStepCap: true,
-		OnStepCap:         onStepCap,
-		OnBeforeNextCall:  onBeforeNextCall,
-		ReadOnly:          turnReadOnly,
-		MaxSteps:          turnMaxSteps,
-		ForeignExposure:   opts.foreignExposure,
+		SystemKeys:            sess.sysInputs.systemKeys(),
+		SoftLandOnStepCap:     true,
+		OnStepCap:             onStepCap,
+		OnBeforeNextCall:      onBeforeNextCall,
+		ReadOnly:              turnReadOnly,
+		MaxSteps:              turnMaxSteps,
+		ForeignExposure:       opts.foreignExposure,
+		HistoryProjection:     opts.historyProjection,
+		RetainForeignExposure: opts.retainForeignExposure,
 	}
 	wasAcquired := false
 	if tj := sess.turnJournal(); tj != nil {
@@ -1036,21 +1095,23 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	// res.Answer != "" is the plan's D6 carve-out, not an accident: a turn that
 	// finishes cleanly with no content never put the advice to work, so the
 	// slot survives for the retry exactly as a failed turn's does.
-	if runErr == nil && res.Answer != "" {
-		sess.advisory = nil
-	}
-	// A policy refusal or context exhaustion can fail every subsequent goal
-	// with the same advice. Drop the optional input and let the user retry.
-	dropReason := ""
-	switch {
-	case errors.Is(runErr, agent.ErrAdvisoryBlocked):
-		dropReason = "interceptor refusal"
-	case errors.Is(runErr, agent.ErrContextExhausted):
-		dropReason = "context exhaustion"
-	}
-	if dropReason != "" && sess.advisory != nil {
-		writeRunLine("dropped staged advice from %s after %s", sess.advisory.Source, dropReason)
-		sess.advisory = nil
+	if esc == nil {
+		if runErr == nil && res.Answer != "" {
+			sess.advisory = nil
+		}
+		// A policy refusal or context exhaustion can fail every subsequent goal
+		// with the same advice. Drop the optional input and let the user retry.
+		dropReason := ""
+		switch {
+		case errors.Is(runErr, agent.ErrAdvisoryBlocked):
+			dropReason = "interceptor refusal"
+		case errors.Is(runErr, agent.ErrContextExhausted):
+			dropReason = "context exhaustion"
+		}
+		if dropReason != "" && sess.advisory != nil {
+			writeRunLine("dropped staged advice from %s after %s", sess.advisory.Source, dropReason)
+			sess.advisory = nil
+		}
 	}
 	// A failed tail flush loses only buffered display bytes on the progress
 	// stream; the run itself completed. Demoting it to a warning keeps a good
@@ -1091,12 +1152,17 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	sess.usage.addRun(res)
 	runDuration := rend.now().Sub(rend.runStart)
 
+	if !sensitiveBlock && !canaryBlock {
+		sess.recordTurnFailureEvidence(res, runErr)
+	}
+
 	// Grounding verification (#348). Only a completed run has a final answer
 	// worth judging, and only runCtx makes Ctrl-C during the judge prompt. It
 	// never assigns to res, res.Usage, or runErr: a verifier outcome is not an
-	// agent outcome.
+	// agent outcome. Skipped for /escalate so the isolated turn never dials the
+	// primary profile's grounding router.
 	var groundingRaw json.RawMessage
-	if sess.grounding != nil && status == "completed" {
+	if esc == nil && sess.grounding != nil && status == "completed" {
 		rep, diag, show := sess.grounding.verify(runCtx, res.Answer, groundCollector, func() {
 			// Only fires when a model call is actually being made. Two sequential
 			// verifier calls on a local backend can take tens of seconds, and the
@@ -1127,6 +1193,9 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 	}
 	if sess.obs != nil && sess.obs.trace && !sensitiveBlock && !canaryBlock {
 		traceTools := sess.tools
+		if esc != nil && len(esc.tools) > 0 {
+			traceTools = esc.tools
+		}
 		if turnReadOnly {
 			// The runtime decides which extras a read-only turn keeps
 			// (memory search and dispatch stay mounted), so ask it.
@@ -1150,7 +1219,18 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		}
 	}
 
+	// The runtime saved the retained exposure although the turn itself was not
+	// saved. A session with nothing stored has nothing to reload.
+	reloadRetained := func() {
+		if !opts.retainForeignExposure || sess.session == nil {
+			return
+		}
+		if _, err := sess.session.switchTo(context.WithoutCancel(ctx), sess.session.id); err != nil && !errors.Is(err, conversation.ErrNotFound) {
+			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
+		}
+	}
 	if runErr != nil {
+		reloadRetained()
 		if runCtx.Err() != nil && !sensitiveBlock && !canaryBlock {
 			writeRunLine("canceled")
 			rend.checkpointHint(savedCP)
@@ -1162,17 +1242,20 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		}
 		return res, runErr
 	}
-	if m := lastRoutedModel(res); m != "" {
-		sess.lastModel = m
+	if esc == nil {
+		if m := lastRoutedModel(res); m != "" {
+			sess.lastModel = m
+		}
 	}
 	if sessionSaveErr != nil {
+		reloadRetained()
 		writeRunLine("%s", turnSessionNotSavedLine.failureText(sessionSaveErr))
-	} else if sess.session != nil && res.Answer != "" {
+	} else if sess.session != nil && (res.Answer != "" || opts.retainForeignExposure) {
 		if _, err := sess.session.switchTo(ctx, sess.session.id); err != nil {
 			writeRunLine("%s", turnSessionRefreshLine.failureText(err))
 		}
 	}
-	rend.finalFooter(res, runDuration, sess.prices, savedCP)
+	rend.finalFooter(res, runDuration, turnPrices, savedCP)
 	return res, nil
 }
 
@@ -1285,6 +1368,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
+		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else if err := sess.session.clear(ctx); err != nil {
@@ -1306,6 +1390,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			_, _ = fmt.Fprintln(out, "mode reset to ask")
 		}
 		sess.advisory = nil
+		sess.recentFailures, sess.lastGoal = nil, ""
 		if sess.session == nil {
 			_, _ = fmt.Fprintln(out, "session disabled (--no-session)")
 		} else {
@@ -1362,6 +1447,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			}
 			sess.pressure = nil
 			sess.advisory = nil
+			sess.recentFailures, sess.lastGoal = nil, ""
 			_, _ = fmt.Fprintln(out, info.line())
 		}
 	case "/consult":
@@ -1372,6 +1458,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		handleMode(ctx, out, sess, fields)
 	case "/use":
 		handleUse(ctx, out, sess, fields)
+	case "/escalate":
+		handleEscalate(ctx, out, sess, line)
 	case "/profile":
 		handleProfileDisambiguation(out)
 	case "/status":
@@ -1469,7 +1557,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		}
 		switch {
 		case len(fields) == 1:
-			_, _ = fmt.Fprintf(out, "session grants: %d\n", sess.grants.count())
+			entries := sess.grants.list()
+			_, _ = fmt.Fprintf(out, "session grants: %d\n", len(entries))
 			exposure, suspended := strictExposure(ctx, sess)
 			if exposure != "" {
 				_, _ = fmt.Fprintln(out, exposure)
@@ -1477,8 +1566,21 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			if sess.allowWrite {
 				_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 			}
+			for _, e := range entries {
+				_, _ = fmt.Fprintf(out, "  %s  %-11s  %s\n", e.id, grantDisplayScope(e.scope), e.label)
+			}
 			if sess.destAdmission != nil {
 				sess.destAdmission.render(out, styleFor(out, sess.noColor))
+			}
+		case len(fields) == 3 && fields[1] == "revoke":
+			removed, ok := sess.grants.revokeByID(fields[2])
+			if !ok {
+				_, _ = fmt.Fprintln(out, "session grant not found")
+				return "", false
+			}
+			_, _ = fmt.Fprintf(out, "revoked session grant %s (%s: %s)\n", removed.id, grantDisplayScope(removed.scope), removed.label)
+			if note := modeApprovalNote(sess); note != "" {
+				_, _ = fmt.Fprintln(out, note)
 			}
 		case len(fields) == 2 && fields[1] == "clear":
 			sess.grants.clear()
@@ -1498,7 +1600,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, note)
 			}
 		default:
-			_, _ = fmt.Fprintln(out, "usage: /grants [clear]")
+			_, _ = fmt.Fprintln(out, "usage: /grants [revoke <id> | clear]")
 		}
 	case "/edit":
 		// Capability is independent of the line editor: -no-editor selects
@@ -2019,6 +2121,8 @@ const golemHelp = `commands:
                  show or switch the session Permission Mode (plan=read-only, ask=prompt per action, edit=auto-approve workspace edits, auto=auto-approve edits and commands)
   /use [<profile-id> | --default <profile-id>]
                  list Model Profiles, switch the current session's Model Profile, or switch and persist it as the default
+  /escalate [profile-id] [prompt...]
+                 run one tool-capable turn against an escalation Model Profile (or golem.escalation_profile) with a bounded handoff and return to the primary profile
   /consult <name> <prompt>
                  ask a configured external consultant; the admitted answer is shown and staged as fenced advice for the next goal only
   /consult drop  discard staged advice without clearing history or grants
@@ -2044,8 +2148,8 @@ const golemHelp = `commands:
                  inspect project documents or approve their exact snapshot
   /destinations [revoke <id> | clear]
                  list, revoke, or clear remembered remote model destinations
-  /grants [clear]
-                 count active session approval grants, or revoke them all (also suppresses remembered destinations for this session)
+  /grants [revoke <id> | clear]
+                 list active session approval grants with IDs and scopes, revoke one by ID, or clear them all (clear also suppresses remembered destinations for this session)
   /allow-write   enable the approval-gated write_file/edit_file tools for the rest of this session (Trusted profile only)
   /allow-exec    enable the approval-gated command tools for the rest of this session (Trusted profile only)
   /git-context refresh
@@ -2062,10 +2166,11 @@ const golemHelp = `commands:
   /exit, /quit   leave golem
 any other line is sent to the agent as a goal.
 inline mentions in REPL prompts: @file:<path>, @diff, @staged, @pr:<num>.
-approval prompts offering "a" grant for the rest of this session; the
-prompt names the scope: a=always this command covers one exact command
-(not the contents of scripts it runs), a=all edits this session enables
-auto-approval for every write/edit (same as /auto-edits on).
+approval prompts offering "a" or "s" grant for the rest of this session;
+the prompt names the scope: s/a=exact command (not the contents of scripts
+it runs), p=bounded session prefix (interactive TTY run_command only, e.g.
+workspace-local go test), and a=all edits this session enables auto-approval
+for every write/edit (same as /auto-edits on).
 `
 
 func printSessions(ctx context.Context, out io.Writer, s *session) error {
