@@ -21,7 +21,7 @@ var (
 		"Config", "Origin", "ReadOnly", "Revision", "SaveNew", "SaveNewAs", "SaveReplace", "SaveReplaceAs"}
 	utf8LookupOrDeleteMethods = []string{"ClearProviderAPIKey", "RemoveProvider", "RemoveRole", "UnbindUseCase"}
 	utf8StringStoringMethods  = []string{"AddProvider", "AddRoleModel", "BindUseCase", "ForkRoleModel",
-		"SetProviderAPIKey", "SetRoleModel", "SetRoleOverrides", "UpdateProvider"}
+		"SetProviderAPIKey", "SetRoleModel", "SetRoleOverrides", "StoreProviderCredential", "UpdateProvider"}
 )
 
 // A new, removed or renamed *Document method fails here until it is
@@ -332,10 +332,20 @@ func TestSpecStructsExhaustiveNonUTF8Refused(t *testing.T) {
 		"SetRoleOverridesOpts.Requirements": true,
 	}
 
+	// Non-struct runtime handle parameters (interfaces/callbacks) that carry no
+	// stored strings.
+	nonStoredParams := map[string]bool{
+		"StoreProviderCredential parameter 3": true,
+	}
+
 	derived := map[string]bool{}
 	addDerived := func(entry string, fn reflect.Type, start int) {
 		for i := start; i < fn.NumIn(); i++ {
-			for _, st := range paramStructTypes(t, fmt.Sprintf("%s parameter %d", entry, i), fn.In(i)) {
+			paramKey := fmt.Sprintf("%s parameter %d", entry, i)
+			if nonStoredParams[paramKey] {
+				continue
+			}
+			for _, st := range paramStructTypes(t, paramKey, fn.In(i)) {
 				derived[entry+"."+st.Name()] = true
 			}
 		}
@@ -508,6 +518,17 @@ func TestDocumentSettersAcceptValidNonASCII(t *testing.T) {
 					check: func(t *testing.T, c *Config) {
 						if got := c.Providers["p"].APIKey; got != v {
 							t.Fatalf("api_key = %q, want %q", got, v)
+						}
+					},
+				},
+				{
+					name: "StoreProviderCredential",
+					run: edit(func(d *Document) error {
+						return d.StoreProviderCredential("p", v, NewMemoryCredentialStore())
+					}),
+					check: func(t *testing.T, c *Config) {
+						if got := c.Providers["p"].APIKey; got != "" {
+							t.Fatalf("api_key = %q, want empty after StoreProviderCredential", got)
 						}
 					},
 				},

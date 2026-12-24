@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -837,6 +838,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 		_, _ = fmt.Fprintln(out, "escalation failed: "+describeFailure(rerr).line("the provider endpoints are invalid"))
 		return
 	}
+	warnCredentialLookupErrors(out, nil, escEff, escEff.ResolveCredentials(escOrigin.Source, sess.credentialStore))
 	escNetPlan, err := providerbootstrap.BuildNetworkPlan(escEff, routes, sess.selection.planOpts)
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "escalation failed: "+describeFailure(err).line("the network plan could not be built"))
@@ -871,7 +873,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 	if sess.input != nil && sess.stdinTerminal {
 		promptChoice = lineSourcePromptChoice(sess.input)
 	}
-	escIdentities := remoteGrantIdentities(escCfg)
+	escIdentities := remoteGrantIdentities(escEff.Config())
 	tofuEligible := sess.stdinTerminal
 	var tofuStore *destinationTrustStore
 	var tofuStoreErr error
@@ -885,7 +887,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 		Interactive:      promptChoice != nil,
 		PromptChoice:     promptChoice,
 		Out:              out,
-		KeySources:       keySourceLines(escCfg),
+		KeySources:       keySourceLines(escEff.Config()),
 		RemoteIdentities: escIdentities,
 		NoColor:          sess.noColor,
 		SeedGranted:      nil,
@@ -969,14 +971,21 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 	}
 
 	var evidenceLog fingerprint.EvidenceStore
+	evidenceCfgPtr := &atomic.Pointer[config.Config]{}
+	evidenceCfgPtr.Store(escEff.Config())
 	if sess.capEvidenceLog != nil && !escFlags.noCapProbe {
 		evidenceLog = sess.capEvidenceLog(func(name string) (string, bool) {
-			pc, ok := escEff.Config().Providers[name]
+			curCfg := evidenceCfgPtr.Load()
+			if curCfg == nil {
+				return "", false
+			}
+			pc, ok := curCfg.Providers[name]
 			return pc.APIKey, ok
 		})
 	}
+	bootCfg, bootCredStore := bootstrapCredentialInput(escCfg, escEff.Config(), backendRes.source == "discovered", sess.credentialStore)
 	escBundle, err := providerbootstrap.New(prepCtx, providerbootstrap.Options{
-		Config:                          escCfg,
+		Config:                          bootCfg,
 		OllamaURLOverride:               escFlags.ollamaURL,
 		OpenAICompatURLOverrideProvider: backendRes.providerKey,
 		OpenAICompatURLOverride:         backendRes.baseURL,
@@ -991,13 +1000,17 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 		ProbeUsageObserver: func(k provider.ModelKey, u provider.Usage) {
 			sess.usage.addSide("probe", k.String(), u)
 		},
-		SlotProbeGate: sess.turnGate.TryAcquireProbe,
+		SlotProbeGate:   sess.turnGate.TryAcquireProbe,
+		ConfigOrigin:    escOrigin.Source,
+		CredentialStore: bootCredStore,
 	})
 	if err != nil {
 		_, _ = io.WriteString(out, refusalText(prepCtx, sess, "escalation failed: ", "provider bootstrap failed", callerSwitchRefused, err))
 		return
 	}
 	defer func() { _ = escBundle.Close() }()
+	evidenceCfgPtr.Store(escBundle.Config)
+	warnBundleCredentialWarnings(out, nil, escBundle.Effective, escBundle.Warnings)
 
 	// Update contention to the exact escalation effective config vs primary
 	// background auto-index chains and drain if contended.

@@ -269,8 +269,13 @@ func writeSavedDestinations(out io.Writer, records []destinationTrustRecord) {
 	}
 	for _, r := range records {
 		cred := "keyless"
-		if r.CredentialKind == "env_ref" && len(r.APIKeyRefNames) > 0 {
-			cred = "$" + strings.Join(r.APIKeyRefNames, ", $")
+		switch r.CredentialKind {
+		case "env_ref":
+			if len(r.APIKeyRefNames) > 0 {
+				cred = "$" + strings.Join(r.APIKeyRefNames, ", $")
+			}
+		case "credential_store":
+			cred = "OS credential store"
 		}
 		origin := destinationTrustOrigin{Kind: r.OriginKind, ID: r.OriginID}.display()
 		purposes := make([]string, len(r.Purposes))

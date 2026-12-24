@@ -119,6 +119,18 @@ type Options struct {
 	// the config-derived OpenAICompatSlotSource so background /props probes
 	// coordinate with foreground inference on shared local hosts (#946).
 	SlotProbeGate func(ctx context.Context, key provider.ModelKey) (release func(), admitted bool)
+
+	// ConfigOrigin records the discovery provenance of Config so
+	// CredentialStore lookup can enforce the OriginWorkingDir exclusion (#690):
+	// a ./models.json discovered from the working directory never consults the
+	// OS credential store.
+	ConfigOrigin config.OriginSource
+
+	// CredentialStore, when non-nil, resolves empty provider api_key fields
+	// after URL overrides using the Firn v1 endpoint-bound scheme (#690).
+	// nil disables credential-store lookup (keeping unit tests hermetic with
+	// zero OS Keychain calls).
+	CredentialStore config.CredentialStore
 }
 
 // Bundle is the assembled provider stack. Warnings collects non-fatal,
@@ -182,6 +194,10 @@ func New(ctx context.Context, opts Options) (*Bundle, error) {
 	if err != nil {
 		return nil, err
 	}
+	var warnings []error
+	for _, credErr := range eff.ResolveCredentials(opts.ConfigOrigin, opts.CredentialStore) {
+		warnings = append(warnings, &ProviderWarning{Provider: credErr.Provider, Op: "credential", Err: credErr.Err})
+	}
 	effCfg := eff.cfg
 	// One matcher per New: the guard on the clients and Bundle.SecretMatcher
 	// are the same value, so they cannot disagree about the credential set.
@@ -231,7 +247,6 @@ func New(ctx context.Context, opts Options) (*Bundle, error) {
 	}
 	pReg := provider.NewRegistry()
 	registered := 0
-	var warnings []error
 	listings := make(map[string][]provider.ModelInfo)
 	for _, p := range provs {
 		if err := pReg.Register(p); err != nil {
@@ -493,7 +508,7 @@ func evidenceBinder(cfg *config.Config) func(string) (provider.EvidenceBinding, 
 }
 
 // ProviderWarning is a non-fatal bootstrap failure of one provider. Op is
-// "register" or "refresh".
+// "register", "refresh", or "credential".
 type ProviderWarning struct {
 	Provider string
 	Op       string

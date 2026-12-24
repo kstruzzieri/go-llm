@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/configview"
 	"github.com/kstruzzieri/go-llm/internal/opsview"
 )
 
@@ -614,4 +615,16 @@ func TestProfileCatalogProjectsActiveProfileIDAndDiagnostic(t *testing.T) {
 			t.Fatal("snapshot leaked storeRoot path")
 		}
 	})
+}
+
+func TestProjectAuthCredentialStore(t *testing.T) {
+	kind, label, refs := projectAuth(configview.ProviderSummary{
+		Name:      "hosted",
+		HasKey:    true,
+		KeySource: configview.KeySourceCredentialStore,
+	}, false, func(string) (string, bool) { return "", false })
+	if kind != AuthKindCredentialStore || label != "OS credential store" || refs != nil {
+		t.Fatalf("projectAuth(credential_store) = (%q, %q, %v), want (%q, %q, nil)",
+			kind, label, refs, AuthKindCredentialStore, "OS credential store")
+	}
 }

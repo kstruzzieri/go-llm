@@ -521,6 +521,9 @@ func newRepairFacts(cfg *config.Config, origin config.Origin, loaded bool, run r
 		if names := cfg.APIKeyRefNames(p); len(names) > 0 {
 			return "$" + strings.Join(names, ", $"), false
 		}
+		if cfg.APIKeyFromStore(p) {
+			return "the OS credential store", false
+		}
 		return "", cfg != nil && cfg.Providers[p].APIKey != ""
 	}
 	rf.explicitCapsFor = func(k provider.ModelKey) bool { return explicit[k] }

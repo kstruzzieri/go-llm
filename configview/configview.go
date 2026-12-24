@@ -45,6 +45,11 @@ const (
 	// KeySourceEnvRef indicates api_key expands one or more ${NAME}
 	// environment variable references.
 	KeySourceEnvRef KeySource = "env_ref"
+	// KeySourceCredentialStore indicates the effective api_key was resolved
+	// from the OS credential store (#690). Build never performs credential
+	// store I/O itself; this value appears only when the caller passes an
+	// already-resolved effective Config.
+	KeySourceCredentialStore KeySource = "credential_store"
 )
 
 // DocSnapshot is the document-side input to Build, extracted by the caller
@@ -170,10 +175,10 @@ type ModelSummary struct {
 
 // ProviderSummary is one provider card. Endpoint is normalized to
 // scheme://host[:port] — never userinfo, path, query, or fragment. HasKey is
-// presence only, KeySource names the configured key's form ("literal" or
-// "env_ref", omitted when HasKey is false), and KeyRefNames lists the
-// referenced ${NAME} environment variable names in reference order for
-// env_ref keys. The key value never crosses this boundary.
+// presence only, KeySource names the configured key's form ("literal",
+// "env_ref", or "credential_store", omitted when HasKey is false), and
+// KeyRefNames lists the referenced ${NAME} environment variable names in
+// reference order for env_ref keys. The key value never crosses this boundary.
 type ProviderSummary struct {
 	Name          string    `json:"name"`
 	Endpoint      string    `json:"endpoint,omitempty"`
@@ -287,6 +292,8 @@ func Build(in BuildInput) Snapshot {
 		if names := cfg.APIKeyRefNames(name); len(names) > 0 {
 			keySource = KeySourceEnvRef
 			keyRefNames = names
+		} else if cfg.APIKeyFromStore(name) {
+			keySource = KeySourceCredentialStore
 		} else if p.APIKey != "" {
 			keySource = KeySourceLiteral
 		}

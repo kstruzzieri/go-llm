@@ -485,6 +485,14 @@ regressions (`TestProcessExitObserverAlreadyExitedChildRecovers` and
 `TestProcessExitObserverRegistrationFailsClosed`); `scripts/test-ci-local` pins
 that selector alongside the Seatbelt ones.
 
+To verify real macOS Keychain round-trips (`Set` -> `Get` -> `Delete` with a
+unique synthetic item cleaned up on exit) on a local macOS workstation, run the
+opt-in `keyring_integration` test:
+
+```bash
+go test -tags keyring_integration -count=1 -v -run '^TestOSCredentialStoreMacOSKeychainRoundTrip$' ./config
+```
+
 ### Changed-path tiers
 
 A pull request that changes only documents does not need every check a code

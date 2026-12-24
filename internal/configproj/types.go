@@ -32,6 +32,7 @@ const (
 	AuthKindNone            = "none"
 	AuthKindEnvRef          = "env_ref"
 	AuthKindLiteralRedacted = "literal_redacted"
+	AuthKindCredentialStore = "credential_store"
 )
 
 // RoleRouteView.Health values computed offline against live Ops reachability.

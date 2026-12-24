@@ -13,6 +13,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
+	"github.com/kstruzzieri/go-llm/provider"
 )
 
 // chainPlan is the resolved routing strategy for ONE use case. Exactly one of
@@ -59,9 +60,10 @@ func loadConfig(path string) (*config.Config, config.Origin, error) {
 
 // literalAPIKeyWarnings returns one warning line per provider in cfg whose
 // api_key is stored as plain text rather than a ${NAME} environment variable
-// reference, sorted by provider name. Provider names are sanitized for console
-// display; key values never appear. Keyless providers and ${NAME} references
-// produce no warnings.
+// reference or resolved from the OS credential store, sorted by provider name.
+// Provider names are sanitized for console display; key values never appear.
+// Keyless providers, ${NAME} references, and OS credential store keys produce
+// no warnings.
 func literalAPIKeyWarnings(cfg *config.Config) []string {
 	if cfg == nil {
 		return nil
@@ -69,7 +71,7 @@ func literalAPIKeyWarnings(cfg *config.Config) []string {
 	var lines []string
 	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
 		p := cfg.Providers[name]
-		if p.APIKey == "" || len(cfg.APIKeyRefNames(name)) > 0 {
+		if p.APIKey == "" || len(cfg.APIKeyRefNames(name)) > 0 || cfg.APIKeyFromStore(name) {
 			continue
 		}
 		lines = append(lines, fmt.Sprintf(
@@ -78,6 +80,97 @@ func literalAPIKeyWarnings(cfg *config.Config) []string {
 		))
 	}
 	return lines
+}
+
+// credentialLookupWarnings formats secret-free stderr warnings for OS
+// credential store lookup failures. Access-denied / locked-store errors always
+// warn; unavailable-store errors warn only for remote (non-local) providers so
+// keyless local backends on headless hosts stay quiet.
+func credentialLookupWarnings(eff *providerbootstrap.Effective, errs []config.CredentialLookupError) []string {
+	if len(errs) == 0 {
+		return nil
+	}
+	var dests map[string]provider.Destination
+	if eff != nil {
+		dests = eff.Destinations()
+	}
+	var lines []string
+	for _, e := range errs {
+		isLocal := false
+		if d, ok := dests[e.Provider]; ok && d.IsLocal() {
+			isLocal = true
+		}
+		switch {
+		case errors.Is(e.Err, config.ErrCredentialAccessDenied):
+			lines = append(lines, fmt.Sprintf(
+				"warning: provider %s could not read its api_key from the OS credential store (access denied or store locked); continuing without a stored key",
+				cappedQuotedField(e.Provider),
+			))
+		case errors.Is(e.Err, config.ErrCredentialStoreUnavailable):
+			if isLocal {
+				continue
+			}
+			lines = append(lines, fmt.Sprintf(
+				"warning: provider %s could not read its api_key because the OS credential store is unavailable; continuing without a stored key",
+				cappedQuotedField(e.Provider),
+			))
+		default:
+			if isLocal {
+				continue
+			}
+			lines = append(lines, fmt.Sprintf(
+				"warning: provider %s could not read its api_key from the OS credential store; continuing without a stored key",
+				cappedQuotedField(e.Provider),
+			))
+		}
+	}
+	return lines
+}
+
+// warnCredentialLookupErrors writes any credentialLookupWarnings lines to w.
+func warnCredentialLookupErrors(w io.Writer, spacer *blockSpacer, eff *providerbootstrap.Effective, errs []config.CredentialLookupError) {
+	if w == nil {
+		return
+	}
+	lines := credentialLookupWarnings(eff, errs)
+	if len(lines) == 0 {
+		return
+	}
+	if spacer != nil {
+		_ = spacer.writeBlock(w, strings.Join(lines, "\n")+"\n")
+		return
+	}
+	_, _ = io.WriteString(w, strings.Join(lines, "\n")+"\n")
+}
+
+// bootstrapCredentialInput avoids duplicate OS credential store calls (and
+// duplicate OS Keychain prompts) when backend discovery did not change any
+// endpoint: effCfg already holds the resolved credentials and provenance.
+// When discovery chose a new loopback endpoint, rawCfg and credStore are
+// returned so providerbootstrap.New re-resolves against the discovered URL.
+func bootstrapCredentialInput(rawCfg, effCfg *config.Config, discovered bool, credStore config.CredentialStore) (*config.Config, config.CredentialStore) {
+	if discovered {
+		return rawCfg, credStore
+	}
+	if effCfg != nil {
+		return effCfg, nil
+	}
+	return rawCfg, nil
+}
+
+// warnBundleCredentialWarnings emits secret-free stderr warnings for any
+// post-discovery Op=="credential" ProviderWarning entries on a bundle built by
+// paths that do not route bundle.Warnings through bootstrapProblems (such as
+// /escalate and golem models).
+func warnBundleCredentialWarnings(w io.Writer, spacer *blockSpacer, eff *providerbootstrap.Effective, warns []error) {
+	var errs []config.CredentialLookupError
+	for _, warn := range warns {
+		var pw *providerbootstrap.ProviderWarning
+		if errors.As(warn, &pw) && pw.Op == "credential" {
+			errs = append(errs, config.CredentialLookupError{Provider: pw.Provider, Err: pw.Err})
+		}
+	}
+	warnCredentialLookupErrors(w, spacer, eff, errs)
 }
 
 // warnLiteralAPIKeys writes one stderr warning line per provider in cfg whose

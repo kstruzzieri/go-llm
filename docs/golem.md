@@ -266,13 +266,18 @@ golem -root /path/to/project -ollama-url http://gpu-server:11434
 ```
 
 Without `-use` or `-config` (mutually exclusive), interactive TTY sessions resolve configuration in this order: `$GO_LLM_CONFIG`, then the saved active **Model Profile** (`<os.UserConfigDir>/go-llm/profiles/.active.json`, set via `golem use <id>` or `/use --default <id>`), then `./models.json`, then `<os.UserConfigDir>/go-llm/models.json`, then `~/.config/go-llm/models.json`, and finally configless Ollama recommendation. Non-TTY and headless runs (`-p`, `-plan`, `-goal`, piped stdin) ignore `.active.json` unless `-use <id>` is passed explicitly. A missing or invalid `.active.json` pointer fails closed; pass `-use <id>` to bypass it or run `golem use --clear` to reset it. A config found at `./models.json` cannot use `${NAME}`
-`api_key` references: the load fails with `key_reference_refused` before any
-environment lookup, and Golem prints `pass -config ./models.json to use this
-file's key references, or set GO_LLM_CONFIG`. Literal keys and the other
-sources are unchanged. When any provider in `models.json` carries a plain-text
+`api_key` references or consult the OS credential store: `${NAME}` references
+fail with `key_reference_refused` before any environment lookup (Golem prints
+`pass -config ./models.json to use this file's key references, or set
+GO_LLM_CONFIG`), and keyless providers stay keyless rather than reading stored
+credentials. Literal keys and the other sources are unchanged. For non-working-dir
+configs, an empty/absent `api_key` is looked up in the OS credential store
+(macOS Keychain, Windows Credential Manager, Linux Secret Service) under the
+Firn v1 endpoint-bound address after URL overrides (`-base-url`, `-ollama-url`).
+When any provider in `models.json` carries a plain-text
 literal `api_key`, Golem prints a startup warning on stderr naming the provider
-(never the value) and recommending a `${NAME}` reference; `${NAME}` references
-and keyless providers stay quiet. An `openai-compat` provider with an `api_key` never runs
+(never the value) and recommending a `${NAME}` reference; `${NAME}` references,
+OS credential store keys, and keyless providers stay quiet. An `openai-compat` provider with an `api_key` never runs
 the loopback port scan (8080-8090); only its configured URL is probed, through
 the destination guard, and `-base-url` points it at another port.
 
@@ -1650,9 +1655,10 @@ with `interceptor.Defaults()` or `interceptor.Secrets{}`.
 
 The same opt-in chain also installs `configured_secrets` first, on the agent
 and dispatch children (#424). It blocks a tool call that carries a credential
-go-llm resolved from `models.json`: every configured provider's effective
-`api_key`, not only the one in use, and each value a `${NAME}` reference in an
-`api_key` resolved to. Matching is exact, whatever the value's shape: a
+go-llm resolved from `models.json` or the OS credential store: every configured
+provider's effective `api_key` (including OS credential store keys resolved
+after URL overrides), not only the one in use, and each value a `${NAME}`
+reference in an `api_key` resolved to. Matching is exact, whatever the value's shape: a
 case-sensitive substring of the call's raw arguments, of every decoded JSON key
 and string value, and of the call's ID, function name and type. Values shorter
 than eight bytes get no exact protection. Every value of eight or more bytes is

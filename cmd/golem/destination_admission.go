@@ -60,9 +60,10 @@ type destinationAdmissionConfig struct {
 	// around it. Only the Out path uses it; nil leaves the section unspaced.
 	Spacer *blockSpacer
 	// RemoteIdentities records normalized api_format and structured credential
-	// sources (keyless or pure ${ENV} variable names; literal and mixed
-	// literal/env keys excluded) per provider so /use and TOFU only reuse
-	// consent when destination, protocol, and credential source match exactly.
+	// sources (keyless, pure ${ENV} variable names, or OS credential store;
+	// literal and mixed literal/env keys excluded) per provider so /use and
+	// TOFU only reuse consent when destination, protocol, and credential
+	// source match exactly.
 	RemoteIdentities map[string]remoteGrantIdentity
 	// SeedGranted carries remote destinations already admitted earlier in this
 	// interactive session (e.g. before a /use Model Profile switch) whose
@@ -99,7 +100,7 @@ type destinationAdmissionConfig struct {
 // profiles.
 type remoteGrantIdentity struct {
 	apiFormat string
-	keyKind   string // "none" or "env_ref"
+	keyKind   string // "none", "env_ref", or "credential_store"
 	envRefKey string // NUL-joined APIKeyRefNames in reference order
 }
 
@@ -132,6 +133,11 @@ func remoteGrantIdentities(cfg *config.Config) map[string]remoteGrantIdentity {
 				apiFormat: af,
 				keyKind:   "env_ref",
 				envRefKey: strings.Join(names, "\x00"),
+			}
+		} else if cfg.APIKeyFromStore(key) {
+			out[key] = remoteGrantIdentity{
+				apiFormat: af,
+				keyKind:   "credential_store",
 			}
 		} else if p.APIKey == "" {
 			out[key] = remoteGrantIdentity{
@@ -331,10 +337,10 @@ func newDestinationAdmission(cfg destinationAdmissionConfig) (*destinationAdmiss
 }
 
 // keySourceLines maps each provider that sends a key to the consent line
-// naming its source: the environment variable names (never values) or a
-// literal. Names come from cfg as loaded, so a later rewrite of a key on an
-// effective copy cannot change what the user is told. Keyless providers are
-// absent; a nil cfg yields nil.
+// naming its source: the environment variable names (never values), the OS
+// credential store, or a literal. Callers pass the post-override effective
+// config (after ResolveCredentials) so store-resolved keys reflect the
+// endpoint being dialed. Keyless providers are absent; a nil cfg yields nil.
 func keySourceLines(cfg *config.Config) map[string]string {
 	if cfg == nil {
 		return nil
@@ -343,6 +349,8 @@ func keySourceLines(cfg *config.Config) map[string]string {
 	for key, p := range cfg.Providers {
 		if names := cfg.APIKeyRefNames(key); len(names) > 0 {
 			lines[key] = "sends api_key from $" + strings.Join(names, ", $")
+		} else if cfg.APIKeyFromStore(key) {
+			lines[key] = "sends api_key from OS credential store"
 		} else if p.APIKey != "" {
 			lines[key] = "sends a literal api_key"
 		}
@@ -1375,10 +1383,28 @@ func admitForSubcommand(
 	noColor bool,
 	errOut io.Writer,
 ) (*provider.DestinationGate, *providerbootstrap.NetworkPlan, *destinationAdmission, error) {
+	return admitForSubcommandWithStore(ctx, cfg, "", nil, routes, opts, allow, ollamaOverride, override, operation, noColor, errOut)
+}
+
+func admitForSubcommandWithStore(
+	ctx context.Context,
+	cfg *config.Config,
+	origin config.OriginSource,
+	credStore config.CredentialStore,
+	routes []providerbootstrap.PlannedRoute,
+	opts providerbootstrap.PlanOptions,
+	allow []string,
+	ollamaOverride string,
+	override compatURLOverride,
+	operation string,
+	noColor bool,
+	errOut io.Writer,
+) (*provider.DestinationGate, *providerbootstrap.NetworkPlan, *destinationAdmission, error) {
 	eff, err := providerbootstrap.Materialize(cfg, ollamaOverride, override.provider, override.url)
 	if err != nil {
 		return nil, nil, nil, destinationURLRefusal(err, cfg, ollamaOverride, override)
 	}
+	warnCredentialLookupErrors(errOut, nil, eff, eff.ResolveCredentials(origin, credStore))
 	netPlan, err := providerbootstrap.BuildNetworkPlan(eff, routes, opts)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1389,7 +1415,7 @@ func admitForSubcommand(
 		Edges:      netPlan.Edges,
 		AllowFlags: allow,
 		Out:        errOut,
-		KeySources: keySourceLines(cfg),
+		KeySources: keySourceLines(eff.Config()),
 		NoColor:    noColor,
 		Operation:  operation,
 	})

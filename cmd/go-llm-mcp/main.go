@@ -86,7 +86,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	opts := []mcp.Option{mcp.WithDestinationPolicy(destinationPolicy)}
+	opts := []mcp.Option{
+		mcp.WithDestinationPolicy(destinationPolicy),
+		mcp.WithCredentialStore(config.NewOSCredentialStore()),
+	}
 	bearerOpt, err := bearerTokenOption(*transport, os.LookupEnv)
 	if err != nil {
 		log.Fatal(err)

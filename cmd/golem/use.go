@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/agent/interceptor"
@@ -540,6 +541,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		_, _ = fmt.Fprintln(out, "profile unchanged: "+describeFailure(rerr).line("the provider endpoints are invalid"))
 		return
 	}
+	warnCredentialLookupErrors(out, nil, eff, eff.ResolveCredentials(origin.Source, sess.credentialStore))
 	planOpts := sess.selection.planOpts
 	netPlan, err := providerbootstrap.BuildNetworkPlan(eff, routes, planOpts)
 	if err != nil {
@@ -552,7 +554,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	if sess.input != nil && sess.stdinTerminal {
 		promptChoice = lineSourcePromptChoice(sess.input)
 	}
-	candidateIdentities := remoteGrantIdentities(cfg)
+	candidateIdentities := remoteGrantIdentities(eff.Config())
 	tofuEligible := sess.stdinTerminal
 	var tofuStore *destinationTrustStore
 	var tofuStoreErr error
@@ -566,7 +568,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		Interactive:      promptChoice != nil,
 		PromptChoice:     promptChoice,
 		Out:              out,
-		KeySources:       keySourceLines(cfg),
+		KeySources:       keySourceLines(eff.Config()),
 		RemoteIdentities: candidateIdentities,
 		NoColor:          sess.noColor,
 		SeedGranted:      sess.matchedSeedRemotes(netPlan.Edges, candidateIdentities),
@@ -629,14 +631,21 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	}
 
 	var evidenceLog fingerprint.EvidenceStore
+	evidenceCfgPtr := &atomic.Pointer[config.Config]{}
+	evidenceCfgPtr.Store(eff.Config())
 	if sess.capEvidenceLog != nil && !mergedFlags.noCapProbe {
 		evidenceLog = sess.capEvidenceLog(func(name string) (string, bool) {
-			pc, ok := eff.Config().Providers[name]
+			curCfg := evidenceCfgPtr.Load()
+			if curCfg == nil {
+				return "", false
+			}
+			pc, ok := curCfg.Providers[name]
 			return pc.APIKey, ok
 		})
 	}
+	bootCfg, bootCredStore := bootstrapCredentialInput(cfg, eff.Config(), backendRes.source == "discovered", sess.credentialStore)
 	candidateBundle, err := providerbootstrap.New(ctx, providerbootstrap.Options{
-		Config:                          cfg,
+		Config:                          bootCfg,
 		OllamaURLOverride:               mergedFlags.ollamaURL,
 		OpenAICompatURLOverrideProvider: backendRes.providerKey,
 		OpenAICompatURLOverride:         backendRes.baseURL,
@@ -650,12 +659,15 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 		ProbeUsageObserver: func(k provider.ModelKey, u provider.Usage) {
 			sess.usage.addSide("probe", k.String(), u)
 		},
-		SlotProbeGate: sess.turnGate.TryAcquireProbe,
+		SlotProbeGate:   sess.turnGate.TryAcquireProbe,
+		ConfigOrigin:    origin.Source,
+		CredentialStore: bootCredStore,
 	})
 	if err != nil {
 		_, _ = io.WriteString(out, refusalText(ctx, sess, "profile unchanged: ", "provider bootstrap failed", callerSwitchRefused, err))
 		return
 	}
+	evidenceCfgPtr.Store(candidateBundle.Config)
 	committed := false
 	defer func() {
 		if !committed {

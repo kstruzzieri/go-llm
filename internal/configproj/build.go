@@ -286,6 +286,8 @@ func projectAuth(
 			labels = append(labels, "${"+name+"}")
 		}
 		return AuthKindEnvRef, strings.Join(labels, ", "), refs
+	case configview.KeySourceCredentialStore:
+		return AuthKindCredentialStore, "OS credential store", nil
 	case configview.KeySourceLiteral:
 		return AuthKindLiteralRedacted, "Literal key (redacted)", nil
 	default:

@@ -119,6 +119,7 @@ type Server struct {
 	activeProviders    []string
 	cfg                *config.Config
 	configOrigin       config.Origin
+	credentialStore    config.CredentialStore
 	store              rag.VectorStore
 	indexer            *rag.Indexer
 	retriever          *rag.Retriever
@@ -156,6 +157,14 @@ type Option func(*Server)
 // request. Its result is authoritative, including an empty principal; errors
 // abort policy identity binding.
 type RetrievalPrincipalResolver func(context.Context, gomcp.Request) (string, error)
+
+// WithCredentialStore installs the OS credential store (or test fake) used to
+// resolve empty provider api_key fields after URL overrides under the Firn v1
+// endpoint-bound scheme (#690). OriginWorkingDir configs never consult store.
+// A nil store disables credential-store lookups.
+func WithCredentialStore(store config.CredentialStore) Option {
+	return func(s *Server) { s.credentialStore = store }
+}
 
 // WithRetrievalPrincipalResolver installs the immutable MCP trust-boundary
 // resolver used to bind retrieval policy principals.
@@ -741,6 +750,8 @@ func (s *Server) ensureModelRegistry(ctx context.Context) error {
 		RouterOptions:     routerOpts,
 		DestinationGate:   s.destGate,
 		ActiveProviders:   s.activeProviders,
+		ConfigOrigin:      s.configOrigin.Source,
+		CredentialStore:   s.credentialStore,
 	})
 	if err != nil {
 		if warmthSource != nil {
