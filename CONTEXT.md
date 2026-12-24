@@ -46,14 +46,32 @@ _Avoid_: Telemetry, audit log
 A signed record attesting to one phase (`intent` or `applied`) of a workspace file mutation, independently verifiable for signature integrity; proving a completed mutation requires matching verified intent and applied receipts.
 _Avoid_: Audit log, checkpoint diff, proof pack
 
+### Runtime Authority & Permissions
+
+**Runtime Profile**:
+The immutable authority ceiling (`Inspect` or `Trusted`) chosen when starting a runtime, fixing which tool classes may ever be mounted. A third name, `Preview`, is reserved: selecting it is refused.
+_Avoid_: Permission profile, mode, security mode
+
+**Permission Mode**:
+The session-level operational posture (`plan`, `ask`, `edit`, or `auto`) governing which admitted capabilities are active and which actions auto-approve within the active Runtime Profile.
+_Avoid_: Runtime profile, trust level, approval profile
+
 ### Configuration & Profiles
 
+**Model Profile**:
+A named provider, model, and routing configuration stored in the profile store and selectable for a run.
+_Avoid_: Config preset, provider profile, bare "profile" when ambiguous with Runtime Profile
+
 **Curated Profile**:
-A vetted, credential-free model configuration bundled with `go-llm` and immutable at runtime.
+A vetted, credential-free Model Profile bundled with `go-llm` and immutable at runtime.
 _Avoid_: Built-in preset, default config
 
+**User Profile**:
+A user-authored Model Profile stored privately on disk and freely editable.
+_Avoid_: Custom preset, local profile
+
 **Managed Profile** *(planned)*:
-A user-installed profile or recipe carrying external-generator provenance, treated by UI hosts as read-only and copy-on-edit to prevent drift.
+A user-installed Model Profile or recipe carrying external-generator provenance, treated by UI hosts as read-only and copy-on-edit to prevent drift.
 _Avoid_: Synced profile, generated template
 
 
