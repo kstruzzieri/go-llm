@@ -1751,7 +1751,7 @@ func TestGrantsCommandBadArgUsage(t *testing.T) {
 	sess := autoEditsSession()
 	var out strings.Builder
 	_, _ = dispatchSlash(context.Background(), &out, sess, "/grants nonsense")
-	if !strings.Contains(out.String(), "usage: /grants [clear]") {
+	if !strings.Contains(out.String(), "usage: /grants [revoke <id> | clear]") {
 		t.Fatalf("bad arg must print usage:\n%s", out.String())
 	}
 }
