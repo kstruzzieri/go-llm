@@ -470,7 +470,7 @@ func TestGrantsPrintsExposureOnlyUnderStrict(t *testing.T) {
 		}
 		sess.allowWrite = true
 		sess.grants.grant(grantScopeFiles, agenttools.WriteClassApprovalKey)
-		if got := slashOutput(t, sess, "/grants"); got != "session grants: 1\nauto-edits: on\n" {
+		if got := slashOutput(t, sess, "/grants"); got != "session grants: 1\nauto-edits: on\n  g1  all-edits    workspace edits\n" {
 			t.Fatalf("/grants = %q", got)
 		}
 	})

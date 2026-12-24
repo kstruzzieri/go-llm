@@ -806,6 +806,7 @@ func runOnceWithOptions(ctx context.Context, out io.Writer, interrupts <-chan st
 		ap.grants = sess.grants
 		ap.hostCommands = !nativeSandbox(sess.sandbox)
 		ap.mode = turnMode
+		ap.allowPrefixGrants = sess.stdinTerminal
 		approver = ap
 	}
 
@@ -1556,7 +1557,8 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 		}
 		switch {
 		case len(fields) == 1:
-			_, _ = fmt.Fprintf(out, "session grants: %d\n", sess.grants.count())
+			entries := sess.grants.list()
+			_, _ = fmt.Fprintf(out, "session grants: %d\n", len(entries))
 			exposure, suspended := strictExposure(ctx, sess)
 			if exposure != "" {
 				_, _ = fmt.Fprintln(out, exposure)
@@ -1564,8 +1566,21 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 			if sess.allowWrite {
 				_, _ = fmt.Fprintln(out, autoEditLine(sess, suspended))
 			}
+			for _, e := range entries {
+				_, _ = fmt.Fprintf(out, "  %s  %-11s  %s\n", e.id, grantDisplayScope(e.scope), e.label)
+			}
 			if sess.destAdmission != nil {
 				sess.destAdmission.render(out, styleFor(out, sess.noColor))
+			}
+		case len(fields) == 3 && fields[1] == "revoke":
+			removed, ok := sess.grants.revokeByID(fields[2])
+			if !ok {
+				_, _ = fmt.Fprintln(out, "session grant not found")
+				return "", false
+			}
+			_, _ = fmt.Fprintf(out, "revoked session grant %s (%s: %s)\n", removed.id, grantDisplayScope(removed.scope), removed.label)
+			if note := modeApprovalNote(sess); note != "" {
+				_, _ = fmt.Fprintln(out, note)
 			}
 		case len(fields) == 2 && fields[1] == "clear":
 			sess.grants.clear()
@@ -1585,7 +1600,7 @@ func dispatchSlash(ctx context.Context, out io.Writer, sess *replSession, line s
 				_, _ = fmt.Fprintln(out, note)
 			}
 		default:
-			_, _ = fmt.Fprintln(out, "usage: /grants [clear]")
+			_, _ = fmt.Fprintln(out, "usage: /grants [revoke <id> | clear]")
 		}
 	case "/edit":
 		// Capability is independent of the line editor: -no-editor selects
@@ -2133,8 +2148,8 @@ const golemHelp = `commands:
                  inspect project documents or approve their exact snapshot
   /destinations [revoke <id> | clear]
                  list, revoke, or clear remembered remote model destinations
-  /grants [clear]
-                 count active session approval grants, or revoke them all (also suppresses remembered destinations for this session)
+  /grants [revoke <id> | clear]
+                 list active session approval grants with IDs and scopes, revoke one by ID, or clear them all (clear also suppresses remembered destinations for this session)
   /allow-write   enable the approval-gated write_file/edit_file tools for the rest of this session (Trusted profile only)
   /allow-exec    enable the approval-gated command tools for the rest of this session (Trusted profile only)
   /git-context refresh
@@ -2151,10 +2166,11 @@ const golemHelp = `commands:
   /exit, /quit   leave golem
 any other line is sent to the agent as a goal.
 inline mentions in REPL prompts: @file:<path>, @diff, @staged, @pr:<num>.
-approval prompts offering "a" grant for the rest of this session; the
-prompt names the scope: a=always this command covers one exact command
-(not the contents of scripts it runs), a=all edits this session enables
-auto-approval for every write/edit (same as /auto-edits on).
+approval prompts offering "a" or "s" grant for the rest of this session;
+the prompt names the scope: s/a=exact command (not the contents of scripts
+it runs), p=bounded session prefix (interactive TTY run_command only, e.g.
+workspace-local go test), and a=all edits this session enables auto-approval
+for every write/edit (same as /auto-edits on).
 `
 
 func printSessions(ctx context.Context, out io.Writer, s *session) error {

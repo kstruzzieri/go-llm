@@ -452,12 +452,12 @@
 // environments must control global configuration as well as workspace files.
 //
 // Trust is session-only and is cleared by /new, /clear, successful /resume,
-// /grants clear, and process exit. It is also revoked when the observed
-// document set, content, source, canonical path, or order changes, becomes
-// unavailable, or becomes empty. Golem validates before each operator goal and
-// each AgentFlow authoring or task invocation; internal provider calls and
-// workflow steps reuse that captured snapshot, and the next invocation observes
-// later edits.
+// /grants clear, /grants revoke with its ID, and process exit. It is also
+// revoked when the observed document set, content, source, canonical path, or
+// order changes, becomes unavailable, or becomes empty. Golem validates before
+// each operator goal and each AgentFlow authoring or task invocation; internal
+// provider calls and workflow steps reuse that captured snapshot, and the next
+// invocation observes later edits.
 // -no-project-context disables all project-context discovery, hashing,
 // approval, and injection. In -p, -goal, and -plan,
 // -trust-project-context sha256:<64 lowercase hex digits> requires that exact
