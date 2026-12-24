@@ -11,10 +11,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kstruzzieri/go-llm/agent"
 	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/fingerprint"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -22,6 +24,62 @@ import (
 // mirrors agent.planExecutor (which is unexported, so we redeclare it here).
 type chatStreamer interface {
 	ExecuteChatStream(ctx context.Context, fn func(provider.ChatResponse) error) error
+}
+
+// observedWriteTimeout bounds passive real-run capability observation writes
+// so a contended SQLite store cannot stall a completed turn.
+const observedWriteTimeout = 1 * time.Second
+
+// observedEvidenceRecorder records passive capability evidence and per-account
+// model_access from completed or refused real model calls using the bundle's
+// materialized effective config (post-URL-override, post-credential-resolution).
+// All fields are immutable after construction, so record is safe for concurrent
+// use across dispatched child agents.
+type observedEvidenceRecorder struct {
+	store fingerprint.EvidenceStore
+	cfg   *config.Config
+}
+
+func newObservedEvidenceRecorder(store fingerprint.EvidenceStore, eff *providerbootstrap.Effective) *observedEvidenceRecorder {
+	if store == nil || eff == nil {
+		return nil
+	}
+	return newObservedEvidenceRecorderForConfig(store, eff.Config())
+}
+
+func newObservedEvidenceRecorderForConfig(store fingerprint.EvidenceStore, cfg *config.Config) *observedEvidenceRecorder {
+	if store == nil || cfg == nil {
+		return nil
+	}
+	return &observedEvidenceRecorder{store: store, cfg: cfg}
+}
+
+func (r *observedEvidenceRecorder) record(outcome *provider.RouteOutcome, req provider.ChatRequest, finalResp provider.ChatResponse, callErr error) {
+	if r == nil || r.store == nil || r.cfg == nil || outcome == nil {
+		return
+	}
+	var target provider.ModelKey
+	if callErr == nil {
+		target = outcome.ActualModel
+	} else if n := len(outcome.Attempts); n > 0 {
+		last := outcome.Attempts[n-1]
+		if last.Status == provider.AttemptStatusUnknown {
+			return
+		}
+		target = last.Key
+	}
+	if target.Provider == "" || target.Model == "" {
+		return
+	}
+	pc, ok := r.cfg.Providers[target.Provider]
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), observedWriteTimeout)
+	defer cancel()
+	// Best-effort: passive observation never fails a completed turn or leaks
+	// raw store/provider errors into human output (#741, #917).
+	_ = provider.RecordObservedRun(ctx, r.store, pc, target.Model, req, &finalResp, callErr)
 }
 
 // chainModelCaller is an agent.ModelCaller that routes strictly down a
@@ -34,6 +92,7 @@ type chainModelCaller struct {
 	chain   []string
 	useCase string
 	route   func(ctx context.Context, rr provider.RoutingRequest) (chatStreamer, error)
+	obs     *observedEvidenceRecorder
 }
 
 // newActiveChainCaller builds the process's ONE orchestrator caller from the
@@ -41,16 +100,25 @@ type chainModelCaller struct {
 // the single value the network plan admitted, so the caller cannot route a
 // different use case than the one whose destinations were consented.
 func newActiveChainCaller(r *provider.Router, plan chainPlan) agent.ModelCaller {
-	return newRouterChainCallerFor(r, plan.chain, plan.useCase)
+	return newActiveChainCallerWithObserver(r, plan, nil)
+}
+
+func newActiveChainCallerWithObserver(r *provider.Router, plan chainPlan, obs *observedEvidenceRecorder) agent.ModelCaller {
+	return newRouterChainCallerWithObserver(r, plan.chain, plan.useCase, obs)
 }
 
 // newRouterChainCallerFor builds a chainModelCaller that routes UseCase useCase
 // strictly down chain. An empty useCase is treated as "agent". Used to pin a
 // delegate caller to the coding role chain with UseCase "coding".
 func newRouterChainCallerFor(r *provider.Router, chain []string, useCase string) agent.ModelCaller {
+	return newRouterChainCallerWithObserver(r, chain, useCase, nil)
+}
+
+func newRouterChainCallerWithObserver(r *provider.Router, chain []string, useCase string, obs *observedEvidenceRecorder) agent.ModelCaller {
 	return &chainModelCaller{
 		chain:   chain,
 		useCase: useCase,
+		obs:     obs,
 		route: func(ctx context.Context, rr provider.RoutingRequest) (chatStreamer, error) {
 			plan, err := r.Route(ctx, rr)
 			if err != nil {
@@ -98,6 +166,29 @@ func (m *chainModelCaller) Chat(ctx context.Context, req provider.ChatRequest, o
 	execErr := plan.ExecuteChatStream(ctx, wrapped)
 	final := getFinal()
 	final.RouteOutcome = outcome
+	if m.obs != nil {
+		// Prefer plan.Outcome() over the chunk-captured outcome: if onToken
+		// aborted on the Done chunk, ExecuteChatStream finalized the outcome
+		// with AttemptStatusUnknown, whereas the pre-callback chunk carried
+		// the pending AttemptStatusSucceeded outcome.
+		var recordOutcome *provider.RouteOutcome
+		if op, ok := plan.(interface{ Outcome() *provider.RouteOutcome }); ok {
+			recordOutcome = op.Outcome()
+		}
+		if recordOutcome == nil {
+			recordOutcome = outcome
+		}
+		sentReq := req
+		sentReq.Stream = true
+		if ep, ok := plan.(interface {
+			ExecutedChatRequest() (provider.ChatRequest, bool)
+		}); ok {
+			if actualReq, hasReq := ep.ExecutedChatRequest(); hasReq {
+				sentReq = actualReq
+			}
+		}
+		m.obs.record(recordOutcome, sentReq, final, execErr)
+	}
 	return agent.ModelResult{Response: final, RouteOutcome: outcome}, execErr
 }
 

@@ -177,9 +177,27 @@ func (r EvidenceRow) definitive() bool {
 // method version, source and shape. Anything else belongs to another binary: it
 // is never read and never pruned.
 func (r EvidenceRow) understood() bool {
+	if r.KeyVersion != EvidenceKeyVersion || r.ObservedAt.IsZero() {
+		return false
+	}
+	if r.Method == MethodObservedRun {
+		if r.MethodVersion != observedRunMethodVersion || r.Source != EvidenceSourceObserved ||
+			(r.Adapter != AdapterOllama && r.Adapter != AdapterOpenAICompat) ||
+			!slices.Contains(observedRunCapabilities, r.Capability) {
+			return false
+		}
+		switch r.Kind {
+		case EvidenceKindAnswer:
+			return r.definitive()
+		case EvidenceKindFlag:
+			return r.State == CapProbeFlagged
+		default:
+			return false
+		}
+	}
 	recipe, ok := probeRecipes[r.Method]
-	if !ok || r.KeyVersion != EvidenceKeyVersion || r.MethodVersion != recipe.Version ||
-		r.Adapter != recipe.Adapter || !slices.Contains(recipe.Capabilities, r.Capability) || r.ObservedAt.IsZero() {
+	if !ok || r.MethodVersion != recipe.Version ||
+		r.Adapter != recipe.Adapter || !slices.Contains(recipe.Capabilities, r.Capability) {
 		return false
 	}
 	switch r.Source {

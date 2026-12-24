@@ -76,3 +76,17 @@ func TestProbeRecipes_UnknownMethods(t *testing.T) {
 		}
 	}
 }
+
+func TestMethodObservedRun_NotAProbeRecipe(t *testing.T) {
+	if r, ok := RecipeFor(MethodObservedRun); ok || !reflect.DeepEqual(r, ProbeRecipe{}) {
+		t.Fatalf("RecipeFor(%q) = %+v, %v, want zero recipe and false", MethodObservedRun, r, ok)
+	}
+	if v := MethodVersion(MethodObservedRun); v != 1 {
+		t.Fatalf("MethodVersion(%q) = %d, want 1", MethodObservedRun, v)
+	}
+	for _, adapter := range []string{AdapterOllama, AdapterOpenAICompat} {
+		if _, err := RecipeForRequest(CapabilityProbeRequest{Method: MethodObservedRun, Capabilities: []string{"chat"}}, adapter); err == nil {
+			t.Errorf("RecipeForRequest(%q, %q) succeeded; want error", MethodObservedRun, adapter)
+		}
+	}
+}

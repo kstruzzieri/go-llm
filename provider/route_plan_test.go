@@ -2386,3 +2386,69 @@ func TestRecordOutcomeFeedbackBoundsSQLiteLockWait(t *testing.T) {
 		t.Fatalf("signals after the lock released = %d, want 1", n)
 	}
 }
+
+func TestRoutePlan_OutcomeAndExecutedChatRequest(t *testing.T) {
+	t.Run("unexecuted returns nil and false", func(t *testing.T) {
+		var nilPlan *RoutePlan
+		if nilPlan.Outcome() != nil {
+			t.Fatal("nil plan Outcome != nil")
+		}
+		if _, ok := nilPlan.ExecutedChatRequest(); ok {
+			t.Fatal("nil plan ExecutedChatRequest ok = true")
+		}
+		plan := newTestPlan(&rpMockProvider{name: "p", caps: CapChat | CapStream}, &rpMockRecorder{})
+		if plan.Outcome() != nil {
+			t.Fatal("unexecuted plan Outcome != nil")
+		}
+		if _, ok := plan.ExecutedChatRequest(); ok {
+			t.Fatal("unexecuted plan ExecutedChatRequest ok = true")
+		}
+	})
+
+	t.Run("primary 503 then fallback 400 attributes failure to fallback with fallback options", func(t *testing.T) {
+		primary := &rpMockProvider{name: "p1", caps: CapChat | CapStream, chatStreamErr: &HTTPStatusError{StatusCode: 503}}
+		fallback := &rpMockProvider{name: "p2", caps: CapChat | CapStream, chatStreamErr: &HTTPStatusError{StatusCode: 400}}
+		plan := newTestPlan(primary, &rpMockRecorder{})
+		plan.Profile.Key = ModelKey{Provider: "p1", Model: "m1"}
+		plan.Request.Options.Temperature = Ptr(0.1)
+		plan.Fallbacks = []RoutePlan{{
+			Profile:  &ModelProfile{Key: ModelKey{Provider: "p2", Model: "m2"}},
+			Provider: fallback,
+			Model:    "m2",
+			Request:  RoutingRequest{Options: ModelOptions{Temperature: Ptr(0.7)}},
+		}}
+
+		err := plan.ExecuteChatStream(context.Background(), func(ChatResponse) error { return nil })
+		if err == nil {
+			t.Fatal("expected HTTP 400 error")
+		}
+		out := plan.Outcome()
+		if out == nil || len(out.Attempts) != 2 {
+			t.Fatalf("Outcome = %+v, want 2 attempts", out)
+		}
+		if got := out.Attempts[1].Key; got != (ModelKey{Provider: "p2", Model: "m2"}) {
+			t.Fatalf("last attempt key = %v, want p2/m2", got)
+		}
+		req, ok := plan.ExecutedChatRequest()
+		if !ok || !req.Stream || req.Model != "m2" || req.Options.Temperature == nil || *req.Options.Temperature != 0.7 {
+			t.Fatalf("ExecutedChatRequest = (%+v, %v), want stream=true model=m2 temp=0.7", req, ok)
+		}
+		// Mutating returned copy must not corrupt plan or fallback request state.
+		*req.Options.Temperature = 9.9
+		if *plan.Fallbacks[0].Request.Options.Temperature != 0.7 {
+			t.Fatalf("mutating ExecutedChatRequest corrupted fallback Temperature: %v", *plan.Fallbacks[0].Request.Options.Temperature)
+		}
+
+		// Re-executing when the second call exits early before any attempt resets stale state.
+		plan.Budget.Decision = BudgetTruncate
+		if err := plan.ExecuteChatStream(context.Background(), func(ChatResponse) error { return nil }); !errors.Is(err, ErrBudgetAdaptationRequired) {
+			t.Fatalf("re-execute under BudgetTruncate err = %v, want ErrBudgetAdaptationRequired", err)
+		}
+		if plan.Outcome() != nil {
+			t.Fatalf("stale Outcome survived early exit: %+v", plan.Outcome())
+		}
+		if _, ok := plan.ExecutedChatRequest(); ok {
+			t.Fatal("stale ExecutedChatRequest survived early exit")
+		}
+	})
+}

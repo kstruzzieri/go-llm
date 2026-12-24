@@ -13,6 +13,7 @@ import (
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/fingerprint"
 	golemruntime "github.com/kstruzzieri/go-llm/golem"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -136,8 +137,9 @@ type modelPreparation struct {
 	router *provider.Router // bundle.Router: the one router the caller routes through
 	plan   chainPlan        // the admitted chain AND the use case it routes as
 
-	resolveEndpoint endpointResolver // provider base_url/discovery path for diagnostics
-	resolver        toolCallResolver // nil under -no-cap-probe: no active probing
+	resolveEndpoint endpointResolver          // provider base_url/discovery path for diagnostics
+	resolver        toolCallResolver          // nil under -no-cap-probe: no active probing
+	observed        *observedEvidenceRecorder // passive real-run capability recorder (stays active under -no-cap-probe)
 
 	// think is the RESOLVER input, not a flag: startup passes -think, and a
 	// mid-session switch passes thinkFlagValue of the accepted current
@@ -210,7 +212,7 @@ func prepareModel(ctx context.Context, in modelPreparation) (preparedModel, erro
 		thinkIgnored: ignored,
 		ceiling:      ceiling,
 		budget:       budget,
-		caller:       newActiveChainCaller(in.router, in.plan),
+		caller:       newActiveChainCallerWithObserver(in.router, in.plan, in.observed),
 	}, nil
 }
 
@@ -262,8 +264,9 @@ type modelSelection struct {
 	models          capChecker
 	router          *provider.Router
 	resolveEndpoint endpointResolver
-	resolver        toolCallResolver // nil under -no-cap-probe: no active probing
-	readsSaved      bool             // readsSavedAnswers at startup: -probe-all's saved answer reaches a later run
+	resolver        toolCallResolver          // nil under -no-cap-probe: no active probing
+	observedLog     fingerprint.EvidenceStore // passive real-run capability evidence store (stays active under -no-cap-probe)
+	readsSaved      bool                      // readsSavedAnswers at startup: -probe-all's saved answer reaches a later run
 	planOpts        providerbootstrap.PlanOptions
 	flags           flags
 	orchVerifier    agent.Verifier // the REPL's VerifierSlot (#576), or nil outside the REPL
@@ -596,6 +599,7 @@ func prepareModelRoute(ctx context.Context, sess *replSession, route providerboo
 		plan:            chainPlanFor(route),
 		resolveEndpoint: sel.resolveEndpoint,
 		resolver:        sel.resolver,
+		observed:        newObservedEvidenceRecorder(sel.observedLog, sel.effective),
 		think:           thinkFlagValue(sess.runtime.ModelOptions()),
 		inputCeiling:    sel.flags.inputCeiling,
 		outputReserve:   sel.flags.outputReserve,
@@ -709,7 +713,7 @@ func rebuildDispatchTool(sess *replSession, chain []string, childCeiling int) ([
 	}
 	sel := sess.selection
 	fan := resolveDispatchFanout(sel.router.SlotCapacity, chain)
-	caller := newRouterChainCallerFor(sel.router, chain, dispatchUseCase)
+	caller := newRouterChainCallerWithObserver(sel.router, chain, dispatchUseCase, newObservedEvidenceRecorder(sel.observedLog, sel.effective))
 	dpt, err := newDispatchTool(caller, sel.flags,
 		agent.Budget{InputCeiling: childCeiling, OutputReserve: sel.flags.outputReserve},
 		fan, sel.dispatchNotify, sess.tools[:idx], sess.canary)

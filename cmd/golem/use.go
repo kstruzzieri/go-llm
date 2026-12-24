@@ -673,12 +673,14 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 			ollamaOverride: mergedFlags.ollamaURL != "", readsSaved: sess.selection.readsSaved,
 		}, resolveEndpoint)
 	}
+	candidateObs := newObservedEvidenceRecorder(sess.observedLog, candidateBundle.Effective)
 	prep, err := prepareModel(ctx, modelPreparation{
 		models:          candidateBundle.Models,
 		router:          candidateBundle.Router,
 		plan:            plan,
 		resolveEndpoint: resolveEndpoint,
 		resolver:        resolver,
+		observed:        candidateObs,
 		think:           thinkFlagValue(sess.runtime.ModelOptions()),
 		inputCeiling:    mergedFlags.inputCeiling,
 		outputReserve:   mergedFlags.outputReserve,
@@ -730,7 +732,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	// Rebuild tools slice on a clone, keeping read/retrieve/memory/write/exec/MCP/agent-memory
 	// tools intact while replacing dispatch and delegate_code for the new profile.
 	nextTools, nextMountAt, err := rebuildProfileTools(
-		sess, mergedFlags, candidateBundle.Router, dchain, delegateChain, childCeiling, candidateChain,
+		sess, mergedFlags, candidateBundle.Router, candidateObs, dchain, delegateChain, childCeiling, candidateChain,
 	)
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "profile unchanged: "+describeFailure(err).line("tools could not be rebuilt for profile"))
@@ -868,6 +870,7 @@ func handleUseSwitch(ctx context.Context, out io.Writer, sess *replSession, rawI
 	nextSel.router = candidateBundle.Router
 	nextSel.resolveEndpoint = resolveEndpoint
 	nextSel.resolver = resolver
+	nextSel.observedLog = sess.observedLog
 	nextSel.flags = mergedFlags
 	if mergedFlags.dispatch && nextSel.dispatchNotify == nil {
 		nextSel.dispatchNotify = sess.notice
@@ -1084,6 +1087,7 @@ func rebuildProfileTools(
 	sess *replSession,
 	mergedFlags flags,
 	router *provider.Router,
+	obs *observedEvidenceRecorder,
 	dchain []string,
 	delegateChain []string,
 	childCeiling int,
@@ -1115,7 +1119,7 @@ func rebuildProfileTools(
 
 	if mergedFlags.dispatch {
 		fan := resolveDispatchFanout(router.SlotCapacity, dchain)
-		caller := newRouterChainCallerFor(router, dchain, dispatchUseCase)
+		caller := newRouterChainCallerWithObserver(router, dchain, dispatchUseCase, obs)
 		notify := sess.selection.dispatchNotify
 		if notify == nil {
 			notify = sess.notice
@@ -1135,7 +1139,7 @@ func rebuildProfileTools(
 	}
 
 	if mergedFlags.delegate {
-		dt, _, err := buildDelegateTool(router, mergedFlags.delegateRole, delegateChain, nil, sess.usage)
+		dt, _, err := buildDelegateToolWithObserver(router, mergedFlags.delegateRole, delegateChain, nil, sess.usage, obs)
 		if err != nil {
 			return nil, 0, err
 		}
