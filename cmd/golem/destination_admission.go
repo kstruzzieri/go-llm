@@ -86,6 +86,11 @@ type destinationAdmissionConfig struct {
 	// so subsequent turns, /model set, and /use switches cannot silently
 	// re-admit remembered destinations for the rest of that process.
 	TOFUSuppressed *atomic.Bool
+	// QuietCovered suppresses routine startup manifest rendering in ensure()
+	// when every destination is already covered by local loopback, allow
+	// flags, or remembered TOFU trust. Any uncovered remote still renders the
+	// full manifest before prompting or refusing (fail-closed).
+	QuietCovered bool
 }
 
 // remoteGrantIdentity captures the protocol and structured credential source
@@ -224,6 +229,7 @@ type destinationAdmission struct {
 	tofuStoreErr   error
 	tofuOrigin     destinationTrustOrigin
 	tofuSuppressed *atomic.Bool
+	quietCovered   bool
 
 	mu sync.Mutex
 	// replOut is the REPL line source's writer once setReplOut binds it; the
@@ -318,6 +324,7 @@ func newDestinationAdmission(cfg destinationAdmissionConfig) (*destinationAdmiss
 		tofuStoreErr:     cfg.TOFUStoreErr,
 		tofuOrigin:       cfg.TOFUOrigin,
 		tofuSuppressed:   suppressed,
+		quietCovered:     cfg.QuietCovered,
 		remoteIdentities: maps.Clone(cfg.RemoteIdentities),
 		seedGranted:      append([]provider.Destination(nil), cfg.SeedGranted...),
 	}, nil
@@ -383,7 +390,10 @@ func (a *destinationAdmission) ensure(ctx context.Context) error {
 		baseline = provider.NewDestinationPolicy(append(baseDests, rememberedDests...)...)
 	}
 
-	renderErr := a.renderForConsent(a.manifest, flags, remembered, baseline)
+	var renderErr error
+	if !a.quietCovered || a.replOut != nil || len(uncoveredAll(a.manifest.Destinations(), baseline)) > 0 {
+		renderErr = a.renderForConsent(a.manifest, flags, remembered, baseline)
+	}
 
 	policy, uncovered, choice, err := a.consent(ctx, a.manifest, baseline, renderErr, tofuHealthy)
 	if err != nil {

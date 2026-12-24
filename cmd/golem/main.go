@@ -1420,11 +1420,19 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		}
 	}
 
-	projectState, pendingTrust, err := preflightProjectContext(ctx, stderr, root, f, spacer)
+	compactStartup := interactiveTTY && !f.verbose
+
+	projectState, pendingTrust, deferredProject, err := preflightProjectContextDeferred(ctx, stderr, root, f, spacer, compactStartup)
 	if err != nil {
 		reportPreRunFailure(stdout, outFormat, "project_context_untrusted", err)
 		return err
 	}
+	view.deferredProject = deferredProject
+	defer func() {
+		if runErr != nil && !view.printed {
+			view.flushDeferredProject(stderr, spacer)
+		}
+	}()
 	grants := newApprovalGrants()
 
 	// #352: config load/resolution failures are caller errors (exit 2) on the
@@ -1555,6 +1563,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		TOFUStoreErr:     tofuStoreErr,
 		TOFUOrigin:       tofuOriginForConfig(origin, activeProfileID, root),
 		TOFUSuppressed:   tofuSuppressed,
+		QuietCovered:     compactStartup,
 	}
 	if tofuEligible {
 		admCfg.PromptChoice = startupPromptChoice(stdin, stderr)
@@ -2782,7 +2791,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if pendingTrust {
 		projectState.approve(grants, projectState.digest)
 		sess.publishedProjectKey = projectState.grantKey
-		showPublishedProjectContext(stderr, sess, nil, spacer)
+		if compactStartup {
+			view.deferredPublished = true
+		} else {
+			showPublishedProjectContext(stderr, sess, nil, spacer)
+		}
 	}
 
 	if sess.maxSteps == 0 {

@@ -99,7 +99,7 @@ func renderBanner(style consoleStyle, version string) string {
 	return b.String()
 }
 
-// bannerEligible reports whether this run is an interactive terminal REPL.
+// bannerEligible reports whether this run is a verbose interactive terminal REPL.
 func bannerEligible(f flags, stdinTerm, stderrTerm bool) bool {
-	return lineSourceModeFor(f) == sourceREPL && isREPLMode(f) && stdinTerm && stderrTerm
+	return f.verbose && lineSourceModeFor(f) == sourceREPL && isREPLMode(f) && stdinTerm && stderrTerm
 }

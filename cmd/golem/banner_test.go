@@ -114,15 +114,16 @@ func TestBannerEligible(t *testing.T) {
 		stdinTerm, errTerm bool
 		want               bool
 	}{
-		{"repl", nil, true, true, true},
-		{"agentflow src", []string{"-agentflow-src", "x"}, true, true, true},
-		{"prompt", []string{"-p", "hi"}, true, true, false},
-		{"prompt stdin", []string{"-p", "-"}, true, true, false},
-		{"goal", []string{"-goal", "g"}, true, true, false},
-		{"plan", []string{"-plan", "p"}, true, true, false},
-		{"resume", []string{"-agentflow-resume", "-plan", "p"}, true, true, false},
-		{"stdin not a terminal", nil, false, true, false},
-		{"stderr not a terminal", nil, true, false, false},
+		{"repl default omits banner", nil, true, true, false},
+		{"repl verbose", []string{"-v"}, true, true, true},
+		{"agentflow src verbose", []string{"-v", "-agentflow-src", "x"}, true, true, true},
+		{"prompt", []string{"-v", "-p", "hi"}, true, true, false},
+		{"prompt stdin", []string{"-v", "-p", "-"}, true, true, false},
+		{"goal", []string{"-v", "-goal", "g"}, true, true, false},
+		{"plan", []string{"-v", "-plan", "p"}, true, true, false},
+		{"resume", []string{"-v", "-agentflow-resume", "-plan", "p"}, true, true, false},
+		{"stdin not a terminal", []string{"-v"}, false, true, false},
+		{"stderr not a terminal", []string{"-v"}, true, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f, err := parseFlags(c.args)

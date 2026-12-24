@@ -81,33 +81,63 @@ func projectContextRefreshLine(err error) string {
 
 func scriptedProjectContext(f flags) bool { return f.promptSet || f.goalSet || f.planPath != "" }
 
+// deferredProjectContextReview holds the startup project-context review outcome
+// when compact interactive TTY startup defers rendering it until right beneath
+// the compact header, preserving K1 shown-state semantics.
+type deferredProjectContextReview struct {
+	loadErr      error
+	mismatchLine string
+}
+
 func preflightProjectContext(ctx context.Context, out io.Writer, root string, f flags, spacer *blockSpacer) (projectContextState, bool, error) {
+	state, pending, _, err := preflightProjectContextDeferred(ctx, out, root, f, spacer, false)
+	return state, pending, err
+}
+
+func preflightProjectContextDeferred(ctx context.Context, out io.Writer, root string, f flags, spacer *blockSpacer, deferReview bool) (projectContextState, bool, *deferredProjectContextReview, error) {
 	if f.noProjectContext {
-		return projectContextState{disabled: true}, false, nil
+		return projectContextState{disabled: true}, false, nil, nil
 	}
 	docs, loadErr := loadProjectContextDocs(ctx, root, os.Getenv)
 	state := newProjectContextState(root, docs, false, nil)
 	state.unavailable = loadErr != nil
-	if f.trustProjectContextSet && scriptedProjectContext(f) {
+	scripted := scriptedProjectContext(f)
+	if f.trustProjectContextSet && scripted {
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
 		state.requiredDigest = &digest
 	}
-	// state is what run keeps as the live state, so the mark set here is the
-	// one the first observation consults.
-	state.noteShown(showProjectContext(out, state, loadErr, scriptedProjectContext(f), spacer))
 	pending := false
+	var mismatchErr *projectContextTrustError
 	if f.trustProjectContextSet {
 		digest, _ := parseProjectContextDigest(f.trustProjectContext)
 		pending = loadErr == nil && len(docs) > 0 && digest == state.digest
 		if !pending {
-			err := state.requirementError(digest, loadErr)
-			_, _ = fmt.Fprintln(out, err.human())
-			if scriptedProjectContext(f) {
-				return state, false, err
-			}
+			mismatchErr = state.requirementError(digest, loadErr)
 		}
 	}
-	return state, pending, ctx.Err()
+	if deferReview && !scripted {
+		if pending {
+			return state, true, nil, ctx.Err()
+		}
+		var deferred *deferredProjectContextReview
+		if loadErr != nil || len(docs) > 0 || mismatchErr != nil {
+			deferred = &deferredProjectContextReview{loadErr: loadErr}
+			if mismatchErr != nil {
+				deferred.mismatchLine = mismatchErr.human()
+			}
+		}
+		return state, false, deferred, ctx.Err()
+	}
+	// state is what run keeps as the live state, so the mark set here is the
+	// one the first observation consults.
+	state.noteShown(showProjectContext(out, state, loadErr, scripted, spacer))
+	if mismatchErr != nil {
+		_, _ = fmt.Fprintln(out, mismatchErr.human())
+		if scripted {
+			return state, false, nil, mismatchErr
+		}
+	}
+	return state, pending, nil, ctx.Err()
 }
 
 func (s projectContextState) requirementError(expected [32]byte, cause error) *projectContextTrustError {

@@ -1987,3 +1987,169 @@ func TestKeySourceLines(t *testing.T) {
 		t.Errorf("keySourceLines(nil) = %v, want nil", got)
 	}
 }
+
+func TestDestinationAdmissionQuietCovered(t *testing.T) {
+	t.Run("covered local manifest stays silent when QuietCovered is set", func(t *testing.T) {
+		var out strings.Builder
+		local := admDest(t, "llamacpp", "http://127.0.0.1:8090")
+		gate := provider.NewDestinationGate()
+		adm, err := newDestinationAdmission(destinationAdmissionConfig{
+			Gate:         gate,
+			Edges:        []provider.DestinationEdge{{Purpose: "agent", Destination: local}},
+			Interactive:  true,
+			Out:          &out,
+			QuietCovered: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adm.ensure(context.Background()); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if out.Len() != 0 {
+			t.Errorf("QuietCovered emitted routine covered manifest:\n%s", out.String())
+		}
+		if _, err := gate.Bind(context.Background(), "agent", "llamacpp"); err != nil {
+			t.Errorf("gate was not installed: %v", err)
+		}
+	})
+
+	t.Run("covered allowlisted remote stays silent when QuietCovered is set", func(t *testing.T) {
+		var out strings.Builder
+		adm, err := newDestinationAdmission(destinationAdmissionConfig{
+			Gate:         provider.NewDestinationGate(),
+			Edges:        admEdges(t),
+			AllowFlags:   []string{"opencode/https://opencode.ai/zen/go"},
+			Interactive:  true,
+			Out:          &out,
+			QuietCovered: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adm.ensure(context.Background()); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if out.Len() != 0 {
+			t.Errorf("QuietCovered emitted routine allowlisted manifest:\n%s", out.String())
+		}
+	})
+
+	t.Run("uncovered remote still renders full manifest before prompt and fails closed on write error", func(t *testing.T) {
+		var out strings.Builder
+		p := &fakePrompt{answer: true}
+		adm, err := newDestinationAdmission(destinationAdmissionConfig{
+			Gate:         provider.NewDestinationGate(),
+			Edges:        admEdges(t),
+			Interactive:  true,
+			PromptYN:     p.ask,
+			Out:          &out,
+			QuietCovered: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adm.ensure(context.Background()); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if p.calls != 1 {
+			t.Fatalf("prompt calls = %d, want 1", p.calls)
+		}
+		if !strings.Contains(out.String(), "── model servers") || !strings.Contains(out.String(), "opencode") || !strings.Contains(out.String(), "needs your OK") {
+			t.Errorf("uncovered remote missing full pre-consent disclosure:\n%s", out.String())
+		}
+
+		// Fail-closed when manifest write fails for an uncovered remote.
+		pFail := &fakePrompt{answer: true}
+		admFail, err := newDestinationAdmission(destinationAdmissionConfig{
+			Gate:         provider.NewDestinationGate(),
+			Edges:        admEdges(t),
+			Interactive:  true,
+			PromptYN:     pFail.ask,
+			Out:          failWriter{},
+			QuietCovered: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := admFail.ensure(context.Background()); !errors.Is(err, errConsentNotShown) {
+			t.Fatalf("ensure with failing writer = %v, want errConsentNotShown", err)
+		}
+		if pFail.calls != 0 {
+			t.Errorf("prompt called %d times after manifest write failure, want 0", pFail.calls)
+		}
+	})
+
+	t.Run("TOFU-remembered remote stays silent when QuietCovered is set", func(t *testing.T) {
+		ctx := context.Background()
+		dataDir := t.TempDir()
+		root := t.TempDir()
+		store, err := newDestinationTrustStore(func(k string) string {
+			if k == "XDG_DATA_HOME" {
+				return dataDir
+			}
+			return ""
+		}, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote := admDest(t, "opencode", "https://opencode.ai/zen/go")
+		id := remoteGrantIdentity{apiFormat: "openai-compat", keyKind: "none"}
+		origin := destinationTrustOrigin{Kind: "profile", ID: "curated/local"}
+		rec, err := buildDestinationTrustRecord(remote, id, origin, []string{"agent", "summarize"}, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Remember(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		p := &fakePrompt{answer: false}
+		adm, err := newDestinationAdmission(destinationAdmissionConfig{
+			Gate:             provider.NewDestinationGate(),
+			Edges:            admEdges(t),
+			Interactive:      true,
+			PromptYN:         p.ask,
+			Out:              &out,
+			RemoteIdentities: map[string]remoteGrantIdentity{"opencode": id},
+			TOFUEligible:     true,
+			TOFUStore:        store,
+			TOFUOrigin:       origin,
+			QuietCovered:     true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adm.ensure(ctx); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if p.calls != 0 {
+			t.Errorf("prompt called %d times for TOFU-remembered remote, want 0", p.calls)
+		}
+		if out.Len() != 0 {
+			t.Errorf("QuietCovered emitted routine TOFU-remembered manifest:\n%s", out.String())
+		}
+	})
+
+	t.Run("replOut still renders covered manifest after startup even when QuietCovered is set", func(t *testing.T) {
+		var startupOut, replOut strings.Builder
+		local := admDest(t, "llamacpp", "http://127.0.0.1:8090")
+		adm, err := newDestinationAdmission(destinationAdmissionConfig{
+			Gate:         provider.NewDestinationGate(),
+			Edges:        []provider.DestinationEdge{{Purpose: "agent", Destination: local}},
+			Interactive:  true,
+			Out:          &startupOut,
+			QuietCovered: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adm.setReplOut(&replOut)
+		if err := adm.ensure(context.Background()); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if !strings.Contains(replOut.String(), "── model servers") {
+			t.Errorf("expected post-startup replOut ensure to render manifest:\n%s", replOut.String())
+		}
+	})
+}
