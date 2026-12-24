@@ -493,18 +493,27 @@ func renderGolemSection(style consoleStyle, rows []golemRow) string {
 	out := []string{style.rule("golem", "")}
 	for _, r := range rows {
 		first := r.label + strings.Repeat(" ", max(0, labelCols-displayCols(r.label))) + "  "
-		for i, l := range wrapParts(r.value, style.width, first, cont) {
-			lead := ""
-			if rest, ok := strings.CutPrefix(l, r.label); i == 0 && ok {
-				lead, l = style.paint(sgrCyan, r.label), rest
-			}
-			if body := strings.TrimLeft(l, " "); r.emphasize && body != "" {
-				l = l[:len(l)-len(body)] + style.paint(sgrYellowBold, body)
-			}
-			out = append(out, lead+l)
-		}
+		out = append(out, r.lines(style, first, cont)...)
 	}
 	return strings.Join(out, "\n")
+}
+
+// lines draws the row wrapped at style.width: first (which starts with the
+// label) leads line 1 and cont indents the rest. Color is added after
+// wrapping.
+func (r golemRow) lines(style consoleStyle, first, cont string) []string {
+	var out []string
+	for i, l := range wrapParts(r.value, style.width, first, cont) {
+		lead := ""
+		if rest, ok := strings.CutPrefix(l, r.label); i == 0 && ok {
+			lead, l = style.paint(sgrCyan, r.label), rest
+		}
+		if body := strings.TrimLeft(l, " "); r.emphasize && body != "" {
+			l = l[:len(l)-len(body)] + style.paint(sgrYellowBold, body)
+		}
+		out = append(out, lead+l)
+	}
+	return out
 }
 
 // golemRows builds the golem section's rows from the session's current state.
@@ -767,8 +776,11 @@ func clipPathTailCols(raw string, maxCols int) string {
 	if displayCols(clean) <= maxCols {
 		return clean
 	}
-	sep := string(filepath.Separator)
-	prefix := "…" + sep
+	// shortHome joins with "/" on every OS, so on Windows a path can hold both
+	// separators: one spelling lets the split below find the last component.
+	const sep = "/"
+	raw = filepath.ToSlash(raw)
+	const prefix = "…" + sep
 	prefixCols := displayCols(prefix)
 	trimmed := strings.TrimRight(raw, sep)
 	if trimmed != "" {
@@ -1086,31 +1098,31 @@ func compactLine2(style consoleStyle, sess *replSession, v *startupView) string 
 
 	wsText := fullWS
 	if width > 0 && fullWSCols+displayCols(buildTail(state, cpText)) > width {
-		minPreferredWS := min(fullWSCols, 12)
-		if avail := width - displayCols(buildTail(state, cpText)); avail >= minPreferredWS {
-			wsText = clipPathTailCols(rawWS, avail)
-		} else {
-			state = compactSessionState(state)
-			minCompactWS := min(fullWSCols, 6)
-			if avail := width - displayCols(buildTail(state, cpText)); avail >= minCompactWS {
-				wsText = clipPathTailCols(rawWS, avail)
-			} else {
-				cpText = compactCheckpointsText(sess.checkpoints, true)
-				if avail := width - displayCols(buildTail(state, cpText)); avail >= min(fullWSCols, 4) {
-					wsText = clipPathTailCols(rawWS, avail)
-				} else {
-					// Narrow terminal (e.g. 40 cols): preserve runtime and mode
-					// and clip the raw workspace tail cleanly without splitting
-					// displayField escapes.
-					state, cpText = "", ""
-					if avail := width - displayCols(buildTail("", "")); avail >= 2 {
-						wsText = clipPathTailCols(rawWS, avail)
-					} else {
-						return clipCols("runtime: "+runtimeText+sepPlain+"mode: "+modeText, width)
-					}
-				}
+		// The workspace name tells sessions apart, so it stays whole while
+		// shorter state and checkpoint words can make room for it.
+		nameCols := min(fullWSCols, displayCols("…/"+displayField(filepath.Base(sess.root))))
+		short := compactSessionState(state)
+		avail := 0
+		for _, tail := range [][2]string{
+			{state, cpText},
+			{short, cpText},
+			{short, compactCheckpointsText(sess.checkpoints, true)},
+		} {
+			state, cpText = tail[0], tail[1]
+			if avail = width - displayCols(buildTail(state, cpText)); avail >= nameCols {
+				break
 			}
 		}
+		if avail < min(fullWSCols, 4) {
+			// Narrow terminal (e.g. 40 cols): preserve runtime and mode and
+			// clip the raw workspace tail cleanly without splitting
+			// displayField escapes.
+			state, cpText = "", ""
+			if avail = width - displayCols(buildTail("", "")); avail < 2 {
+				return clipCols("runtime: "+runtimeText+sepPlain+"mode: "+modeText, width)
+			}
+		}
+		wsText = clipPathTailCols(rawWS, avail)
 	}
 
 	sep := style.paint(sgrDim, sepPlain)
@@ -1141,6 +1153,7 @@ func compactLine2(style consoleStyle, sess *replSession, v *startupView) string 
 //   - Line 2: <workspace> (<state>) · runtime: ... · mode: ... · <checkpoints>
 //   - Line 3 (Trusted only): mandatory commandsRow disclosure from
 //     EffectivePermissions() (even in mode: plan), omitted in Inspect for 2 lines.
+//     It is never clipped: a policy wider than the terminal wraps at a word.
 //
 // There is no trailing newline.
 func renderCompactHeader(style consoleStyle, sess *replSession, v *startupView, replTerminal bool) string {
@@ -1160,10 +1173,9 @@ func renderCompactHeaderFor(style consoleStyle, sess *replSession, v *startupVie
 	}
 	if hasEP && ep.Profile != golemruntime.ProfileInspect {
 		text, emph := commandsRow(ep, replTerminal)
-		if emph {
-			text = style.paint(sgrYellowBold, text)
-		}
-		lines = append(lines, style.paint(sgrCyan, "commands:")+" "+text)
+		row := golemRow{label: "commands:", value: []textPart{plain(text)}, emphasize: emph}
+		first := row.label + " "
+		lines = append(lines, row.lines(style, first, strings.Repeat(" ", len(first)))...)
 	}
 	return strings.Join(lines, "\n")
 }

@@ -70,9 +70,10 @@ commands: not sandboxed: commands run with your files and network
 ```
 
 - **Line 1** shows the active Model Profile (when loaded from a Model Profile) and the active route head (`<model> on <provider> (<locality>)`).
-- **Line 2** shows the workspace path and session state, the Runtime Profile (`runtime: trusted|inspect`), the Permission Mode (`mode: plan|ask|edit|auto`), and the available `/undo` checkpoint count (peeked read-only without acquiring an eager checkpoint lease, or `checkpoints unavailable` when another writer or pending recovery holds the store).
-- **Line 3 (mandatory security disclosure)** carries the `commands` disclosure from `Runtime.EffectivePermissions()` in every `Trusted` session — including `-mode plan`, because `plan` is reversible in-session under `Trusted` — preserving the full unsandboxed host warning (`not sandboxed: commands run with your files and network`) or the active Seatbelt/Bubblewrap sandbox and network policy. In `Inspect`, Line 3 is omitted for a two-line header.
+- **Line 2** shows the workspace path and session state, the Runtime Profile (`runtime: trusted|inspect`), the Permission Mode (`mode: plan|ask|edit|auto`), and the available `/undo` checkpoint count (peeked read-only without acquiring an eager checkpoint lease, or `checkpoints unavailable` when another writer or pending recovery holds the store). When the line is too long, the path loses its leading folders and the state and checkpoint words shorten (`(new)`, `12 (/undo)`) before the workspace name is cut.
+- **Line 3 (mandatory security disclosure)** carries the `commands` disclosure from `Runtime.EffectivePermissions()` in every `Trusted` session — including `-mode plan`, because `plan` is reversible in-session under `Trusted` — preserving the full unsandboxed host warning (`not sandboxed: commands run with your files and network`) or the active Seatbelt/Bubblewrap sandbox and network policy. It is never shortened: a policy longer than the terminal is wide, such as a native sandbox with `-sandbox-network allowed` and `-strict-approval`, wraps onto another row. In `Inspect`, Line 3 is omitted for a two-line header.
 - **Critical disclosures remain visible without `-v`:** any uncovered remote model destination still prints the full `── model servers` disclosure before the interactive consent prompt (`[y/a/N]` or `[y/N]`); an interrupted `/undo` (D5) warning, unapproved project-context review (`AGENTS.md` / `/trust`), and `── N needs attention` entries print directly beneath the compact header.
+- **Shown only with `-v` or in `/status`:** the model servers that need no answer from you, remote ones included (allowed by `-allow-destination` or remembered), and the `note` rows other than the interrupted undo and checkpoint count, such as detected AgentFlow state. Line 1 gives the locality of the primary model only.
 
 Pass `-v` for the full verbose startup view (or run `/status` at any time in the REPL for live diagnostics). Under `-v`, an interactive terminal session (stdin and stderr both a terminal) opens with the six-line banner on stderr: a half-block "golem" wordmark over the tagline `coding agent · v<version>`, and the Golem head beside it when the terminal is wide enough. The tagline says `dev` only when the build carries no version; a `go build` from a source checkout shows its pseudo-version (such as `v0.8.1-0.20261129120346-56663223c2f0`), so the head needs a wider terminal. Color follows `NO_COLOR`, `TERM=dumb` and `-no-color`, and the banner never shows without `-v`, or for piped input, one-shot runs or AgentFlow modes. Startup blocks are separated by one blank line.
 
@@ -530,7 +531,7 @@ permissions: profile=trusted tools=read_file,search,glob,list,run_command,start_
 
 Read the limits literally:
 
-- **The host is unsandboxed.** Host commands and a host verifier run with your filesystem and network authority. The sanitized environment is not confinement. The `commands` row of the startup golem section and the `permissions:` line say so even when verification is the only thing that runs commands.
+- **The host is unsandboxed.** Host commands and a host verifier run with your filesystem and network authority. The sanitized environment is not confinement. The `commands` disclosure at startup and in `/status`, and the `permissions:` line, say so even when verification is the only thing that runs commands.
 - **Seatbelt has no memory or CPU quota.** Nothing bounds how much memory or CPU a Seatbelt command uses.
 - **Bubblewrap's `ip-denied` isolates IP networking only.** A pathname Unix socket inside the shared workspace or a declared toolchain root stays reachable from a sandboxed command, so a host process listening on one is a channel out of the sandbox. A read-only mount stops file writes, not a connect, so do not declare a folder that holds sockets a command should not reach.
 - **`allowed` is permission, not a connectivity guarantee.** It lifts the backend's network denial; whether anything is reachable depends on your network. The filesystem limits stay.
@@ -835,7 +836,7 @@ Counters are clamped per request: a negative counter counts as 0, cached never e
 
 ### Startup notice
 
-When the summarize route and the active chat route start with the same model and that model has a nonzero `input` or `output` price, Golem shows this as a `note` row in the startup golem section (a `note:` line on stderr in a headless run). It is a note, not a numbered problem, because nothing is broken. `/status` re-reads it against the current chat model:
+When the summarize route and the active chat route start with the same model and that model has a nonzero `input` or `output` price, Golem shows this as a `note` row in the golem section (with `-v`, in a piped REPL and in `/status`; the compact interactive header leaves it out) and as a `note:` line on stderr in a headless run. It is a note, not a numbered problem, because nothing is broken. `/status` re-reads it against the current chat model:
 
 ```text
 note       summarize uses the same model as chat (<provider/model>); set defaults.summarize to a cheaper model to lower compression cost

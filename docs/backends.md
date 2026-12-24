@@ -109,7 +109,9 @@ golem -config models.json
 
 **Destination admission:** before the first outbound byte, Golem resolves the
 config's full network plan and shows a "model servers" section — where this
-session's model requests can go — and asks for consent. Servers are grouped
+session's model requests can go — and asks for consent. An interactive session
+started without `-v` shows the section only when a remote still needs your OK;
+`-v` and `/status` always show it. Servers are grouped
 under "On this machine (allowed automatically)" (literal loopback endpoints:
 llama.cpp, Ollama on `127.0.0.1`/`localhost`) and "Remote". Each shows its
 name and URL (non-ASCII characters in the URL shown escaped), a

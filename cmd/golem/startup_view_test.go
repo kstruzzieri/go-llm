@@ -863,13 +863,17 @@ func TestRenderCompactHeader(t *testing.T) {
 		for _, width := range []int{80, 40} {
 			got := renderCompactHeaderFor(consoleStyle{width: width}, sess, &startupView{sessionState: "resumed session"}, hostEP, true, true)
 			lines := strings.Split(got, "\n")
-			if len(lines) != 3 {
+			if len(lines) < 3 {
 				t.Fatalf("width %d: got %d lines:\n%s", width, len(lines), got)
 			}
-			for i := 0; i < 2; i++ {
-				if cols := displayCols(lines[i]); cols > width {
-					t.Errorf("width %d: line %d = %d cols: %q", width, i+1, cols, lines[i])
+			for i, l := range lines {
+				if cols := displayCols(l); cols > width {
+					t.Errorf("width %d: line %d = %d cols: %q", width, i+1, cols, l)
 				}
+			}
+			// The disclosure is never clipped: past the width it wraps at a word.
+			if text := strings.Join(strings.Fields(strings.Join(lines[2:], " ")), " "); text != "commands: not sandboxed: commands run with your files and network" {
+				t.Errorf("width %d: commands disclosure = %q", width, text)
 			}
 			if strings.ContainsAny(got, "\x1b\u202e\r") {
 				t.Errorf("width %d: raw control or bidi byte leaked: %q", width, got)
@@ -932,6 +936,61 @@ func TestRenderCompactHeader(t *testing.T) {
 			t.Errorf("bare selector line 1 = %q", gotBare)
 		}
 	})
+}
+
+func TestCompactHeaderKeepsWorkspaceName(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, state := range []string{"new session", "resumed session", "persistence off"} {
+		for _, completed := range []int{0, 1, 12, 345} {
+			for _, dir := range []string{"github/go-llm", "github/geo-iq-server", "geo-iq-server"} {
+				sess := &replSession{
+					root:        filepath.Join(home, "projects", dir),
+					profile:     golemruntime.ProfileTrusted,
+					mode:        modeAsk,
+					selection:   modelSelection{chain: []string{"local/m"}},
+					checkpoints: checkpointSummary{state: checkpointSummaryAvailable, completed: completed},
+				}
+				got := compactLine2(consoleStyle{width: 80}, sess, &startupView{sessionState: state})
+				if name := "/" + filepath.Base(dir) + " ("; !strings.Contains(got, name) {
+					t.Errorf("%s, %d checkpoints: line 2 cut the workspace name %q: %q", state, completed, name, got)
+				}
+				if cols := displayCols(got); cols > 80 {
+					t.Errorf("%s, %d checkpoints: line 2 = %d cols: %q", state, completed, cols, got)
+				}
+			}
+		}
+	}
+}
+
+func TestCompactHeaderWrapsLongCommandsPolicy(t *testing.T) {
+	sess := &replSession{root: "/ws", profile: golemruntime.ProfileTrusted, mode: modeAsk, selection: modelSelection{chain: []string{"local/m"}}}
+	for _, rt := range []string{"seatbelt", "bwrap"} {
+		ep := golemruntime.EffectivePermissions{
+			Profile:        golemruntime.ProfileTrusted,
+			Tools:          []golemruntime.ToolPermission{{Name: "run_command"}},
+			Command:        golemruntime.CommandPermissions{Runtime: rt, Network: "allowed"},
+			StrictApproval: true,
+		}
+		policy, _ := commandsRow(ep, true)
+		plain := renderCompactHeaderFor(consoleStyle{width: 80}, sess, &startupView{sessionState: "new session"}, ep, true, true)
+		lines := strings.Split(plain, "\n")[2:]
+		if len(lines) < 2 {
+			t.Fatalf("%s: policy did not wrap: %q", rt, lines)
+		}
+		for i, l := range lines {
+			if cols := displayCols(l); cols > 80 {
+				t.Errorf("%s: policy row %d = %d cols: %q", rt, i+1, cols, l)
+			}
+		}
+		if text := strings.Join(strings.Fields(strings.Join(lines, " ")), " "); text != "commands: "+policy {
+			t.Errorf("%s: policy = %q, want %q", rt, text, "commands: "+policy)
+		}
+		colored := renderCompactHeaderFor(consoleStyle{color: true, width: 80}, sess, &startupView{sessionState: "new session"}, ep, true, true)
+		if stripped := sgrRE.ReplaceAllString(colored, ""); stripped != plain {
+			t.Errorf("%s: color changed the layout:\n%s\nwant:\n%s", rt, stripped, plain)
+		}
+	}
 }
 
 func TestCompactDeferredProjectContextFlushAndK1(t *testing.T) {
