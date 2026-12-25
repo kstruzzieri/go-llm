@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kstruzzieri/go-llm/fingerprint"
@@ -25,6 +26,16 @@ import (
 // observedRepeatWindow is the minimum interval between repeated positive
 // observed capability answers or repeated "answered" model_access rows.
 const observedRepeatWindow = 24 * time.Hour
+
+// observedRunMu makes a completed run's throttle check and its append one step
+// within a process. Without it, runs that finish together (dispatched child
+// agents) each read "no row today" and each append one. Two processes sharing
+// a store can still each append once; readers take the newest row and Prune
+// compacts the rest.
+//
+// ponytail: one process-wide lock held across two short store calls; a
+// store-level conditional append if recorders ever contend.
+var observedRunMu sync.Mutex
 
 // ObservedProviderConfig supplies the materialized provider connection settings
 // from which RecordObservedRun derives the canonical endpoint, adapter, and
@@ -53,9 +64,12 @@ func WithObservedNow(fn func() time.Time) ObservedRunOption {
 	}
 }
 
-// WithObservedDigest supplies the runtime content digest for the model
-// (empty for name-only / openai-compat). When empty, RecordObservedRun falls
-// back to the current listing snapshot's digest for the model, else "".
+// WithObservedDigest supplies the runtime content digest the model ran under
+// (empty for name-only / openai-compat). A ModelRegistry reads evidence at the
+// digest its runtime listing reports (ModelProfile.Digest, ModelInfo.Digest),
+// so a host on native Ollama should pass that digest: rows filed under any
+// other identity are never read for the model. When empty, RecordObservedRun
+// falls back to the current listing snapshot's digest for the model, else "".
 func WithObservedDigest(digest string) ObservedRunOption {
 	return func(o *observedRunOptions) {
 		o.digest = digest
@@ -79,7 +93,8 @@ func WithObservedDigest(digest string) ObservedRunOption {
 //     nothing for tool_call.
 //   - Positive observations are throttled to at most one row per 24 hours per
 //     capability, EXCEPT an answer that clears an active flag or supersedes a
-//     newer probe answer is never throttled.
+//     newer probe answer is never throttled. The throttle holds across
+//     concurrent calls in one process; two processes can each append once.
 //   - Appends an "answered" model_access row for the credential's account
 //     (skipped when the key still holds an unexpanded ${...} placeholder),
 //     throttled to at most once per 24 hours only while the newest row is
@@ -143,6 +158,11 @@ func RecordObservedRun(
 	}
 	if !usableObservedReply(finalResp) {
 		return nil
+	}
+	observedRunMu.Lock()
+	defer observedRunMu.Unlock()
+	if err := ctx.Err(); err != nil { // the wait for the lock can outlast ctx
+		return err
 	}
 	return recordObservedSuccess(ctx, store, binding, apiKey, unresolved, model, o.digest, req, *finalResp, now, observedAt)
 }

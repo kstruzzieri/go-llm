@@ -250,6 +250,9 @@ func (rp *RoutePlan) WasSticky() bool {
 // Outcome returns the RouteOutcome produced by the most recent Execute call,
 // including failure paths that never emitted a Done chunk. It returns nil if
 // the plan has not been executed or failed before any provider attempt.
+//
+// Execute calls record this and ExecutedChatRequest on the plan, so one plan
+// must not be executed from two goroutines at once; Route a plan per call.
 func (rp *RoutePlan) Outcome() *RouteOutcome {
 	if rp == nil {
 		return nil

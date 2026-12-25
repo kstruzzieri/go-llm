@@ -54,7 +54,10 @@ func newObservedEvidenceRecorderForConfig(store fingerprint.EvidenceStore, cfg *
 	return &observedEvidenceRecorder{store: store, cfg: cfg}
 }
 
-func (r *observedEvidenceRecorder) record(outcome *provider.RouteOutcome, req provider.ChatRequest, finalResp provider.ChatResponse, callErr error) {
+// record files what one executed plan proved or was refused. plan supplies the
+// executed model's live content digest (executedDigest), outcome the provider
+// and model the request reached.
+func (r *observedEvidenceRecorder) record(plan chatStreamer, outcome *provider.RouteOutcome, req provider.ChatRequest, finalResp provider.ChatResponse, callErr error) {
 	if r == nil || r.store == nil || r.cfg == nil || outcome == nil {
 		return
 	}
@@ -79,7 +82,30 @@ func (r *observedEvidenceRecorder) record(outcome *provider.RouteOutcome, req pr
 	defer cancel()
 	// Best-effort: passive observation never fails a completed turn or leaks
 	// raw store/provider errors into human output (#741, #917).
-	_ = provider.RecordObservedRun(ctx, r.store, pc, target.Model, req, &finalResp, callErr)
+	_ = provider.RecordObservedRun(ctx, r.store, pc, target.Model, req, &finalResp, callErr,
+		provider.WithObservedDigest(executedDigest(plan, target)))
+}
+
+// executedDigest returns the content digest the registry profiled target under
+// when it built plan: the identity it reads capability evidence at. Golem's
+// startup refresh publishes no listing snapshot, so without it a native Ollama
+// run's rows would be filed name-only and never read at the live digest. It is
+// "" for a name-only model (openai-compat) and for a caller that is not a
+// *provider.RoutePlan; RecordObservedRun then falls back to a stored listing.
+func executedDigest(plan chatStreamer, target provider.ModelKey) string {
+	rp, ok := plan.(*provider.RoutePlan)
+	if !ok || rp == nil {
+		return ""
+	}
+	if rp.Profile != nil && rp.Profile.Key == target {
+		return rp.Profile.Digest
+	}
+	for i := range rp.Fallbacks {
+		if p := rp.Fallbacks[i].Profile; p != nil && p.Key == target {
+			return p.Digest
+		}
+	}
+	return ""
 }
 
 // chainModelCaller is an agent.ModelCaller that routes strictly down a
@@ -187,7 +213,7 @@ func (m *chainModelCaller) Chat(ctx context.Context, req provider.ChatRequest, o
 				sentReq = actualReq
 			}
 		}
-		m.obs.record(recordOutcome, sentReq, final, execErr)
+		m.obs.record(plan, recordOutcome, sentReq, final, execErr)
 	}
 	return agent.ModelResult{Response: final, RouteOutcome: outcome}, execErr
 }

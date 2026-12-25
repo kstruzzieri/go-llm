@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -346,6 +347,14 @@ func TestREPLEscalateSingleTurnAutoReturnAndForeignExposureRetention(t *testing.
 		stderrBytes, _ := os.ReadFile(stderrF.Name())
 		t.Fatalf("run failed: %v\nstderr:\n%s", err, string(stderrBytes))
 	}
+
+	// The escalation turn ran on its own caller and bundle: its completed
+	// tool call and reply are recorded under the escalation endpoint (#741).
+	requireObservedRun(t, "the escalated turn", wsRoot, escSrv.srv.URL, "cloud-m")
+	if caps := observedRunCaps(t, wsRoot, escSrv.srv.URL, "cloud-m"); !slices.Contains(caps, "tool_call") {
+		t.Errorf("escalated turn's observed capabilities = %v, want tool_call from its completed read_file call", caps)
+	}
+	requireObservedRun(t, "the primary turns", wsRoot, primarySrv.srv.URL, "primary-m")
 
 	stdoutBytes, err := os.ReadFile(stdoutF.Name())
 	if err != nil {

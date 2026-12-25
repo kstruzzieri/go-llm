@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -645,6 +646,105 @@ func TestRecordObservedRun_OllamaAdapterAndListingDigest(t *testing.T) {
 			t.Errorf("ollama %s = %+v, want yes/observed/content-digest", capName, f)
 		}
 	}
+
+	// A refusal's flags resolve the same listing digest, or the explanation,
+	// which reads at that digest, never shows them.
+	now = now.Add(time.Minute)
+	if err := provider.RecordObservedRun(context.Background(), store, pc, "qwen3", req, nil,
+		&provider.HTTPStatusError{StatusCode: 400}, provider.WithObservedNow(func() time.Time { return now })); err != nil {
+		t.Fatalf("RecordObservedRun ollama 400: %v", err)
+	}
+	exp, err = configview.ExplainCapabilities(context.Background(), cfg, store, nil, provider.ModelKey{Provider: "ollama", Model: "qwen3"})
+	if err != nil {
+		t.Fatalf("ExplainCapabilities ollama after 400: %v", err)
+	}
+	for _, capName := range []string{"chat", "stream", "tool_call"} {
+		if f := explainFactByName(t, exp, capName); f.Flag == nil || f.Flag.Status != 400 {
+			t.Errorf("ollama %s flag = %+v, want run_refused/400 at the listing digest", capName, f.Flag)
+		}
+	}
+}
+
+// An explicit digest is the identity the rows are filed under, on both paths:
+// a host that knows the live digest (a registry profile) must not have it
+// replaced by a stored listing's, which can be older or absent.
+func TestRecordObservedRun_ExplicitDigestOverridesListing(t *testing.T) {
+	store, _ := openObservedTestStore(t)
+	pc := config.ProviderConfig{BaseURL: "http://127.0.0.1:11434", APIFormat: "ollama"}
+	binding, err := provider.EvidenceBindingFor(pc.BaseURL, pc.APIFormat)
+	if err != nil {
+		t.Fatalf("EvidenceBindingFor: %v", err)
+	}
+	const listed, live = "sha256:listed-old", "sha256:live-new"
+	now := time.Now().UTC().Truncate(time.Second)
+	clock := provider.WithObservedNow(func() time.Time { return now })
+	if err := store.PublishListings(context.Background(), []fingerprint.ListingPublish{{
+		Endpoint: binding.Endpoint, Adapter: binding.Adapter, StartedAt: now.Add(-time.Minute),
+		Members: []fingerprint.ListingMember{{Model: "qwen3", Digest: listed}},
+	}}); err != nil {
+		t.Fatalf("PublishListings: %v", err)
+	}
+	req := provider.ChatRequest{Model: "qwen3", Stream: true}
+	resp := &provider.ChatResponse{Model: "qwen3", Done: true, Content: "hi", Usage: provider.Usage{TotalTokens: 3}}
+
+	if err := provider.RecordObservedRun(context.Background(), store, pc, "qwen3", req, resp, nil, clock, provider.WithObservedDigest(live)); err != nil {
+		t.Fatalf("success: %v", err)
+	}
+	now = now.Add(time.Minute)
+	if err := provider.RecordObservedRun(context.Background(), store, pc, "qwen3", req, nil,
+		&provider.HTTPStatusError{StatusCode: 422}, clock, provider.WithObservedDigest(live)); err != nil {
+		t.Fatalf("refusal: %v", err)
+	}
+	rows, err := store.EvidenceRows(context.Background(), binding.Endpoint, "qwen3")
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("EvidenceRows = %d rows (err=%v), want 2 answers and 2 flags", len(rows), err)
+	}
+	for _, r := range rows {
+		if r.Digest != live {
+			t.Errorf("%s %s row filed under %q, want the explicit digest %q", r.Capability, r.Kind, r.Digest, live)
+		}
+	}
+
+	if err := provider.RecordObservedRun(context.Background(), store, pc, "qwen3", req, resp, nil, provider.WithObservedDigest("sha256:a\x00b")); err == nil {
+		t.Error("a digest holding a NUL was accepted")
+	}
+}
+
+// Runs that finish together must not each pass the throttle: one positive row
+// per capability and one answered access row, however many callers.
+func TestRecordObservedRun_ConcurrentFirstRunsAppendOneRow(t *testing.T) {
+	store, db := openObservedTestStore(t)
+	pc := config.ProviderConfig{BaseURL: "https://api.example.test", APIFormat: "openai-compat", APIKey: "sk-concurrent"}
+	now := time.Now().UTC().Truncate(time.Second)
+	clock := provider.WithObservedNow(func() time.Time { return now })
+
+	const callers = 16
+	errs := make([]error, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs[i] = provider.RecordObservedRun(context.Background(), store, pc, "gpt-test", testToolReq(true), testToolResp("gpt-test"), nil, clock)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d: %v", i, err)
+		}
+	}
+	for _, capName := range []string{"chat", "stream", "tool_call"} {
+		if got := countEvidenceRows(t, db, capName); got != 1 {
+			t.Errorf("%s rows after %d concurrent first runs = %d, want 1", capName, callers, got)
+		}
+	}
+	if got := countAccessRows(t, db); got != 1 {
+		t.Errorf("access rows after %d concurrent first runs = %d, want 1", callers, got)
+	}
 }
 
 // Regression tests for review findings 1, 4, 5:
@@ -768,6 +868,50 @@ func TestRecordObservedRun_ReviewEdgeCases(t *testing.T) {
 		}
 		if got := countEvidenceRows(t, db, "chat"); got != 2 {
 			t.Fatalf("chat rows = %d (1 yes + 1 future flag), want 2 (no duplicate yes while flag is in future)", got)
+		}
+	})
+
+	t.Run("a newer probe answer clears a run_refused flag", func(t *testing.T) {
+		store, _ := openObservedTestStore(t)
+		pc := config.ProviderConfig{BaseURL: "https://api.example.test", APIFormat: "openai-compat", APIKey: "sk-1"}
+		binding, _ := provider.EvidenceBindingFor(pc.BaseURL, pc.APIFormat)
+		cfg := config.Config{Providers: map[string]config.ProviderConfig{"hosted": pc}}
+		key := provider.ModelKey{Provider: "hosted", Model: "m"}
+		flaggedAt := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+
+		if err := provider.RecordObservedRun(context.Background(), store, pc, "m", testToolReq(true), nil,
+			&provider.HTTPStatusError{StatusCode: 400}, provider.WithObservedNow(func() time.Time { return flaggedAt })); err != nil {
+			t.Fatalf("400 refusal: %v", err)
+		}
+		exp, err := configview.ExplainCapabilities(context.Background(), cfg, store, nil, key)
+		if err != nil {
+			t.Fatalf("ExplainCapabilities: %v", err)
+		}
+		if f := explainFactByName(t, exp, "tool_call"); f.Flag == nil {
+			t.Fatal("no tool_call flag after the refusal")
+		}
+
+		probe := fingerprint.EvidenceRow{
+			KeyVersion: fingerprint.EvidenceKeyVersion, Endpoint: binding.Endpoint, Adapter: binding.Adapter,
+			Model: "m", Capability: "tool_call",
+			Source: fingerprint.EvidenceSourceProbe, Kind: fingerprint.EvidenceKindAnswer, State: fingerprint.CapProbeYes,
+			Method: fingerprint.MethodChatStreamTools, MethodVersion: fingerprint.MethodVersion(fingerprint.MethodChatStreamTools),
+			Detail: fingerprint.DetailToolCalled, ObservedAt: flaggedAt.Add(time.Minute),
+		}
+		probe.FreshUntil, probe.ExpiresAt = fingerprint.ExpiryFor(probe, 0)
+		if err := store.AppendEvidence(context.Background(), probe); err != nil {
+			t.Fatalf("AppendEvidence probe: %v", err)
+		}
+		exp, err = configview.ExplainCapabilities(context.Background(), cfg, store, nil, key)
+		if err != nil {
+			t.Fatalf("ExplainCapabilities after the probe: %v", err)
+		}
+		if f := explainFactByName(t, exp, "tool_call"); f.Flag != nil || f.State != "yes" || f.Source != "probe" {
+			t.Errorf("tool_call after a newer probe yes = %+v, want yes/probe and no flag", f)
+		}
+		// The probe answered tool_call only: chat keeps its flag.
+		if f := explainFactByName(t, exp, "chat"); f.Flag == nil {
+			t.Error("the probe's tool_call answer cleared the chat flag")
 		}
 	})
 }
