@@ -77,6 +77,18 @@ type ProviderConfig struct {
 	CacheAffinity string `json:"cache_affinity,omitempty"`
 }
 
+// Compile-time check: ProviderConfig satisfies provider.ObservedProviderConfig
+// so hosts pass materialized ProviderConfig values directly to
+// provider.RecordObservedRun without unpacking keys or endpoints.
+var _ provider.ObservedProviderConfig = ProviderConfig{}
+
+// ObservedProviderEndpoint returns the connection fields
+// provider.RecordObservedRun uses to derive canonical endpoint, adapter, and
+// account identity.
+func (p ProviderConfig) ObservedProviderEndpoint() (baseURL, apiFormat, apiKey string) {
+	return p.BaseURL, p.APIFormat, p.APIKey
+}
+
 // ModelConfig describes a model's identity, capabilities, and fallback chain.
 //
 // Capabilities is an optional explicit override of the type-derived default

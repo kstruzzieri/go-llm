@@ -60,6 +60,7 @@ type lazyStartupPreflight struct {
 	adm            *destinationAdmission
 	profileStore   fingerprint.Store
 	evidenceLog    fingerprint.EvidenceStore
+	observedLog    fingerprint.EvidenceStore
 	capStatus      fingerprint.StoreStatus
 	credStore      config.CredentialStore
 	evidenceCfg    *atomic.Pointer[config.Config]
@@ -309,12 +310,14 @@ func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error 
 	}()
 	bundle := b.bundle
 
+	obs := newObservedEvidenceRecorder(lp.observedLog, bundle.Effective)
 	prep, err := prepareModel(ctx, modelPreparation{
 		models:          bundle.Models,
 		router:          bundle.Router,
 		plan:            lp.plan,
 		resolveEndpoint: b.resolveEndpoint,
 		resolver:        b.resolver,
+		observed:        obs,
 		// The live setting, never the startup flag: /think can have changed
 		// it while this preflight was pending.
 		think:         thinkFlagValue(s.runtime.ModelOptions()),
@@ -354,7 +357,7 @@ func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error 
 		for i, t := range nextTools {
 			if t.Spec().Name == agenttools.DispatchToolName {
 				fan := resolveDispatchFanout(bundle.Router.SlotCapacity, dchain)
-				caller := newRouterChainCallerFor(bundle.Router, dchain, dispatchUseCase)
+				caller := newRouterChainCallerWithObserver(bundle.Router, dchain, dispatchUseCase, obs)
 				childTools := nextTools[:i]
 				dpt, derr := newDispatchTool(caller, lp.f, agent.Budget{InputCeiling: childCeiling, OutputReserve: lp.f.outputReserve}, fan, lp.dispatchNotice.notify, childTools, s.canary)
 				if derr != nil {
@@ -368,7 +371,7 @@ func (s *replSession) ensurePreflight(ctx context.Context, out io.Writer) error 
 	if b.rebuilt && lp.f.delegate {
 		for i, t := range nextTools {
 			if t.Spec().Name == "delegate_code" {
-				dt, _, derr := buildDelegateTool(bundle.Router, lp.f.delegateRole, lp.delegateChain, nil, lp.usage)
+				dt, _, derr := buildDelegateToolWithObserver(bundle.Router, lp.f.delegateRole, lp.delegateChain, nil, lp.usage, obs)
 				if derr != nil {
 					return derr
 				}

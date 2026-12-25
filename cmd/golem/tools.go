@@ -72,12 +72,16 @@ func roleFacts(flag, role string, cfg *config.Config) []string {
 // Each successful delegate call is recorded in usage under "delegate" (ruling
 // P4-n); nil records nothing.
 func buildDelegateTool(router *provider.Router, role string, chain []string, stream func(string), usage *usageLedger) (agent.Tool, []string, error) {
+	return buildDelegateToolWithObserver(router, role, chain, stream, usage, nil)
+}
+
+func buildDelegateToolWithObserver(router *provider.Router, role string, chain []string, stream func(string), usage *usageLedger, obs *observedEvidenceRecorder) (agent.Tool, []string, error) {
 	if len(chain) == 0 {
 		return nil, nil, fmt.Errorf("golem: -delegate-role %q resolved to an empty chain", role)
 	}
 	// delegateUseCase describes the TASK, not the model; -delegate-role selects
 	// which model serves it via the StrictChain-pinned chain.
-	caller := newRouterChainCallerFor(router, chain, delegateUseCase)
+	caller := newRouterChainCallerWithObserver(router, chain, delegateUseCase, obs)
 	if usage != nil {
 		caller = delegateUsageCaller{inner: caller, usage: usage}
 	}

@@ -1041,12 +1041,14 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 			ollamaOverride: escFlags.ollamaURL != "", readsSaved: sess.selection.readsSaved,
 		}, resolveEndpoint)
 	}
+	escObs := newObservedEvidenceRecorder(sess.observedLog, escBundle.Effective)
 	prep, err := prepareModel(prepCtx, modelPreparation{
 		models:          escBundle.Models,
 		router:          escBundle.Router,
 		plan:            plan,
 		resolveEndpoint: resolveEndpoint,
 		resolver:        resolver,
+		observed:        escObs,
 		think:           thinkFlagValue(sess.runtime.ModelOptions()),
 		inputCeiling:    escFlags.inputCeiling,
 		outputReserve:   escFlags.outputReserve,
@@ -1075,7 +1077,7 @@ func handleEscalate(ctx context.Context, out io.Writer, sess *replSession, line 
 	}
 
 	escTools, _, err := rebuildProfileTools(
-		sess, escFlags, escBundle.Router, dchain, delegateChain, childCeiling, escChain,
+		sess, escFlags, escBundle.Router, escObs, dchain, delegateChain, childCeiling, escChain,
 	)
 	if err != nil {
 		_, _ = fmt.Fprintln(out, "escalation failed: "+describeFailure(err).line("tools could not be rebuilt for escalation"))

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kstruzzieri/go-llm/provider"
 )
 
 func TestDuration_UnmarshalJSON(t *testing.T) {
@@ -836,6 +838,20 @@ func TestProviderFor(t *testing.T) {
 	}
 	if ep != nil && ep.APIFormat != "openai-compat" {
 		t.Errorf("ProviderFor APIFormat = %q, want %q (must flow through resolved ProviderConfig)", ep.APIFormat, "openai-compat")
+	}
+}
+
+func TestProviderConfig_ObservedProviderEndpoint(t *testing.T) {
+	pc := ProviderConfig{
+		BaseURL:   "https://api.example.test",
+		APIFormat: "openai-compat",
+		APIKey:    "sk-synthetic",
+	}
+	var iface provider.ObservedProviderConfig = pc
+	baseURL, apiFormat, apiKey := iface.ObservedProviderEndpoint()
+	if baseURL != pc.BaseURL || apiFormat != pc.APIFormat || apiKey != pc.APIKey {
+		t.Fatalf("ObservedProviderEndpoint() = (%q, %q, %q), want (%q, %q, %q)",
+			baseURL, apiFormat, apiKey, pc.BaseURL, pc.APIFormat, pc.APIKey)
 	}
 }
 

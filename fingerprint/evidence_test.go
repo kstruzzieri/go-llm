@@ -1420,3 +1420,69 @@ func TestAttemptLongestLiveCooldown(t *testing.T) {
 		})
 	}
 }
+
+func TestReadCapabilities_MethodObservedRun(t *testing.T) {
+	obsRow := func(id int64, adapter, cap string, kind EvidenceKind, state CapProbeState, at time.Time) EvidenceRow {
+		r := EvidenceRow{
+			ID: id, KeyVersion: EvidenceKeyVersion,
+			Endpoint: evEndpoint, Adapter: adapter, Model: evModel, Digest: "",
+			Capability: cap, Source: EvidenceSourceObserved, Kind: kind, State: state,
+			Method: MethodObservedRun, MethodVersion: MethodVersion(MethodObservedRun), ObservedAt: at,
+		}
+		if kind == EvidenceKindFlag {
+			r.Detail, r.HTTPStatus = DetailRunRefused, 400
+		}
+		return r
+	}
+
+	// Accepted for both adapters across all observed capabilities (including sampling).
+	for _, adapter := range []string{AdapterOllama, AdapterOpenAICompat} {
+		for _, cap := range []string{"chat", "stream", "tool_call", "thinking", "sampling"} {
+			ans := obsRow(1, adapter, cap, EvidenceKindAnswer, CapProbeYes, evDay(-2))
+			flag := obsRow(2, adapter, cap, EvidenceKindFlag, CapProbeFlagged, evDay(-1))
+			got := ReadCapabilities([]EvidenceRow{ans, flag}, adapter, "", evNow)[cap]
+			if ids := idsOfReading(got); ids != (readingIDs{observed: 1, flag: 2}) {
+				t.Errorf("%s/%s = %+v, want observed=1 flag=2", adapter, cap, ids)
+			}
+			// A newer observed answer clears the flag.
+			clear := obsRow(3, adapter, cap, EvidenceKindAnswer, CapProbeYes, evNow.Add(-time.Minute))
+			got = ReadCapabilities([]EvidenceRow{ans, flag, clear}, adapter, "", evNow)[cap]
+			if ids := idsOfReading(got); ids != (readingIDs{observed: 3}) {
+				t.Errorf("%s/%s after clear = %+v, want observed=3 flag=0", adapter, cap, ids)
+			}
+		}
+	}
+
+	// Rejected shapes for MethodObservedRun.
+	rejected := []struct {
+		name   string
+		mutate func(*EvidenceRow)
+	}{
+		{"probe source", func(r *EvidenceRow) { r.Source = EvidenceSourceProbe }},
+		{"provider source", func(r *EvidenceRow) { r.Source = EvidenceSourceProvider }},
+		{"attempt kind", func(r *EvidenceRow) { r.Kind, r.State = EvidenceKindAttempt, CapProbeInconclusive }},
+		{"wrong version", func(r *EvidenceRow) { r.MethodVersion = 2 }},
+		{"unknown adapter", func(r *EvidenceRow) { r.Adapter = "custom" }},
+		{"unsupported capability", func(r *EvidenceRow) { r.Capability = "embed" }},
+		{"flagged state with answer kind", func(r *EvidenceRow) { r.Kind, r.State = EvidenceKindAnswer, CapProbeFlagged }},
+		{"yes state with flag kind", func(r *EvidenceRow) { r.Kind, r.State = EvidenceKindFlag, CapProbeYes }},
+	}
+	for _, tc := range rejected {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			r := obsRow(10, AdapterOpenAICompat, "chat", EvidenceKindAnswer, CapProbeYes, evDay(-1))
+			tc.mutate(&r)
+			if got := ReadCapabilities([]EvidenceRow{r}, AdapterOpenAICompat, "", evNow); len(got) != 0 {
+				t.Fatalf("unexpected reading for %s: %+v", tc.name, idsOfReadings(got))
+			}
+		})
+	}
+
+	// Prune compacts old observed answers and flags while keeping newest.
+	oldAns := obsRow(1, AdapterOpenAICompat, "chat", EvidenceKindAnswer, CapProbeYes, evDay(-120))
+	newAns := obsRow(2, AdapterOpenAICompat, "chat", EvidenceKindAnswer, CapProbeYes, evDay(-1))
+	oldFlag := obsRow(3, AdapterOpenAICompat, "tool_call", EvidenceKindFlag, CapProbeFlagged, evDay(-120))
+	newFlag := obsRow(4, AdapterOpenAICompat, "tool_call", EvidenceKindFlag, CapProbeFlagged, evDay(-1))
+	if ids := prunableEvidenceIDs([]EvidenceRow{oldAns, newAns, oldFlag, newFlag}, evNow); !slices.Equal(ids, []int64{1, 3}) {
+		t.Fatalf("prunableEvidenceIDs = %v, want [1 3]", ids)
+	}
+}
