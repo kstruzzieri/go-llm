@@ -96,6 +96,11 @@ overrides:
 - **Empty or missing items:** an absent or empty stored secret leaves the
   provider keyless. Unavailable or locked stores are non-fatal and never leak
   secret bytes in diagnostics.
+- **What the store protects:** the key stays out of `models.json`, your shell
+  profile and anything that copies those files. It is not a boundary between
+  programs running as you. On macOS the item is written and read through
+  `/usr/bin/security`, so while your login keychain is unlocked any program you
+  run can read it without a prompt, including a command Golem runs on the host.
 
 Literal keys still work, but `${ENV_VAR}` or the OS credential store is
 recommended; Golem prints a startup warning on stderr naming any provider whose

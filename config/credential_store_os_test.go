@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -82,6 +84,37 @@ func TestClassifyKeyringError(t *testing.T) {
 			}
 			if strings.Contains(got.Error(), leakedSecret) {
 				t.Fatalf("classified error leaked raw backend bytes: %v", got)
+			}
+		})
+	}
+}
+
+// On macOS go-keyring reports a Keychain failure as the security command's
+// exit status. Only that status says whether the item is missing, access was
+// refused, or the store cannot be used.
+func TestClassifyKeyringErrorDarwinExitStatus(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the exit-status mapping applies to macOS only")
+	}
+	cases := []struct {
+		status int
+		want   error
+	}{
+		{44, ErrCredentialNotFound},
+		{36, ErrCredentialAccessDenied},
+		{51, ErrCredentialAccessDenied},
+		{128, ErrCredentialAccessDenied},
+		{1, ErrCredentialStoreUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			err := exec.Command("/bin/sh", "-c", "exit "+strconv.Itoa(tc.status)).Run()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("fixture did not exit with a status: %v", err)
+			}
+			if got := classifyKeyringError(err); !errors.Is(got, tc.want) {
+				t.Fatalf("status %d classified as %v, want %v", tc.status, got, tc.want)
 			}
 		})
 	}
