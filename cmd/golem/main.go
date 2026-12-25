@@ -922,8 +922,12 @@ func nonNilVerifier(v agent.Verifier) agent.Verifier {
 
 func main() {
 	var fc fatalContext
-	err := runCLI(&fc, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	err := runCLI(&fc, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, productionRunHooks())
 	os.Exit(finishCLI(err, fc, os.Stderr))
+}
+
+func productionRunHooks() runHooks {
+	return runHooks{credentialStore: providerbootstrap.CommandCredentialStore()}
 }
 
 // finishCLI is main's final writer: it writes err's human line to stderr, if
@@ -1177,6 +1181,10 @@ type runHooks struct {
 	// confirmHostAuto overrides the startup [y/N] confirmation reader for
 	// -mode auto on an unsandboxed host.
 	confirmHostAuto func(context.Context, string) (bool, error)
+	// credentialStore supplies the OS credential store (productionRunHooks) or
+	// an in-memory fake in tests (#690). nil disables store lookups so unit
+	// tests never touch the host OS Keychain.
+	credentialStore config.CredentialStore
 }
 
 func formatFeedbackReport(report feedbackReport) string {
@@ -1258,23 +1266,27 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return runMCPTrust(context.Background(), args[1:], stdout, stderr)
 		case "audit":
 			return runAudit(context.Background(), args[1:], stdout, stderr)
+		case "credentials":
+			return runCredentials(args[1:], stdin, stdout, stderr, hooks.credentialStore)
 		case "destinations":
 			return runDestinations(context.Background(), args[1:], stdout, stderr)
 		case "index":
-			return runIndex(context.Background(), args[1:], stdout, stderr)
+			return runIndexWithStore(context.Background(), args[1:], stdout, stderr, hooks.credentialStore)
 		case "models":
-			return runModels(context.Background(), args[1:], stdout, stderr)
+			return runModelsWithStore(context.Background(), args[1:], stdout, stderr, hooks.credentialStore)
 		case "ops":
 			return runOps(context.Background(), args[1:], stdin, stdout, stderr)
 		case "source":
-			return runSource(context.Background(), args[1:], stdin, stdout, stderr)
+			return runSourceWithStore(context.Background(), args[1:], stdin, stdout, stderr, hooks.credentialStore)
 		case "use":
 			return runUse(context.Background(), args[1:], stdout, stderr)
 		case "workbench":
-			return runWorkbench(context.Background(), args[1:], stdin, stdout, stderr)
+			deps := defaultWorkbenchDeps()
+			deps.storedKeys = storedKeyPresence(hooks.credentialStore)
+			return runWorkbenchCommand(context.Background(), args[1:], stdin, stdout, stderr, deps)
 		default:
 			// Unquoted: the argument may be a pasted secret.
-			return golemText("unknown command (did you mean \"audit\", \"destinations\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)")
+			return golemText("unknown command (did you mean \"audit\", \"credentials\", \"destinations\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)")
 		}
 	}
 
@@ -1529,6 +1541,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if err != nil {
 		return maybeUsageError(destinationURLRefusal(err, cfg, f.ollamaURL, override), headlessExitApplies(f))
 	}
+	warnCredentialLookupErrors(stderr, spacer, eff, eff.ResolveCredentials(origin.Source, hooks.credentialStore))
 	// Retained on sess.selection: a mid-session /model set plans its
 	// candidate under the SAME options, so the two plans cannot disagree
 	// about which metadata edges exist.
@@ -1547,7 +1560,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	if tofuEligible {
 		tofuStore, tofuStoreErr = newDestinationTrustStore(os.Getenv, root)
 	}
-	keySources := keySourceLines(cfg)
+	keySources := keySourceLines(eff.Config())
 	admCfg := destinationAdmissionConfig{
 		Gate:             gate,
 		Edges:            netPlan.Edges,
@@ -1555,7 +1568,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		Interactive:      interactive,
 		Out:              stderr,
 		KeySources:       keySources,
-		RemoteIdentities: remoteGrantIdentities(cfg),
+		RemoteIdentities: remoteGrantIdentities(eff.Config()),
 		NoColor:          f.noColor,
 		Spacer:           spacer,
 		TOFUEligible:     tofuEligible,
@@ -1760,6 +1773,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var observedLog fingerprint.EvidenceStore
 	var profileStore fingerprint.Store
 	var capEvidenceFactory func(func(string) (string, bool)) fingerprint.EvidenceStore
+	evidenceCfgPtr := &atomic.Pointer[config.Config]{}
+	evidenceCfgPtr.Store(eff.Config())
 	capStatus := fingerprint.StoreDisabled
 	capHandle, capIssue := openCapProbeStore(startupCtx, os.Getenv, root)
 	if capHandle != nil {
@@ -1769,7 +1784,11 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		observedLog = capHandle.Log()
 		if !f.noCapProbe {
 			evidenceLog = capHandle.AutomaticProbeLog(func(name string) (string, bool) {
-				pc, ok := eff.Config().Providers[name]
+				curCfg := evidenceCfgPtr.Load()
+				if curCfg == nil {
+					return "", false
+				}
+				pc, ok := curCfg.Providers[name]
 				return pc.APIKey, ok
 			})
 		}
@@ -1785,8 +1804,9 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	// The usage ledger exists before bootstrap so bootstrap-time model calls
 	// (Task 4.3's probe observers) have somewhere to record.
 	usage := &usageLedger{}
+	bootCfg, bootCredStore := bootstrapCredentialInput(cfg, eff.Config(), backendRes.source == "discovered", hooks.credentialStore)
 	bundle, err := providerbootstrap.New(startupCtx, providerbootstrap.Options{
-		Config:                          cfg, // nil => default Ollama provider
+		Config:                          bootCfg, // nil => default Ollama provider
 		OllamaURLOverride:               f.ollamaURL,
 		OpenAICompatURLOverrideProvider: backendRes.providerKey,
 		OpenAICompatURLOverride:         backendRes.baseURL,
@@ -1811,6 +1831,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		},
 		SkipInitialRefresh: lazyInteractive,
 		SlotProbeGate:      tGate.TryAcquireProbe,
+		ConfigOrigin:       origin.Source,
+		CredentialStore:    bootCredStore,
 	})
 	if err != nil {
 		if startupCtx.Err() != nil {
@@ -1824,6 +1846,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		return err
 	}
 	defer func() { _ = bundle.Close() }()
+	evidenceCfgPtr.Store(bundle.Config)
 
 	resolveEndpoint := newPreflightEndpointResolver(bundle.Config, f.ollamaURL, backendRes.providerKey, backendRes.diagSource())
 	var resolver toolCallResolver
@@ -1905,6 +1928,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			autoErr:        autoErr,
 			usage:          usage,
 			stderr:         stderr,
+			credStore:      hooks.credentialStore,
+			evidenceCfg:    evidenceCfgPtr,
 		}
 	} else {
 		// The ONE post-admission preparation sequence (#376 M4): preflight,
@@ -2690,6 +2715,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		activeProfileID:         activeProfileID,
 		capProfileStore:         profileStore,
 		capEvidenceLog:          capEvidenceFactory,
+		credentialStore:         hooks.credentialStore,
 		observedLog:             observedLog,
 		summarizer:              summarizerHolder,
 		canary:                  canary,

@@ -408,6 +408,7 @@ func TestBuildProviderKeySource(t *testing.T) {
 		synthLiteral = "SYNTHETIC-816-LITERAL-KEY-VALUE"
 		synthEnvA    = "SYNTHETIC-816-ENV-SECRET-ALPHA"
 		synthEnvB    = "SYNTHETIC-816-ENV-SECRET-BRAVO"
+		synthStore   = "SYNTHETIC-690-STORE-SECRET-VAL"
 	)
 	t.Setenv("SYNTH_816_A", synthEnvA)
 	t.Setenv("SYNTH_816_B", synthEnvB)
@@ -500,6 +501,24 @@ func TestBuildProviderKeySource(t *testing.T) {
 			wantWireRefs:   `"key_ref_names":["SYNTH_816_A","SYNTH_816_B"]`,
 		},
 		{
+			name: "credential store resolved key",
+			buildCfg: func(t *testing.T) *config.Config {
+				cfg := loadCfg(t, "")
+				store := config.NewMemoryCredentialStore()
+				if err := config.StoreProviderCredential(store, "p", "http://127.0.0.1:8080", synthStore); err != nil {
+					t.Fatal(err)
+				}
+				if errs := cfg.ResolveCredentialStore(config.OriginUserConfig, store); len(errs) != 0 {
+					t.Fatalf("ResolveCredentialStore: %v", errs)
+				}
+				return cfg
+			},
+			wantHasKey:     true,
+			wantKeySource:  KeySourceCredentialStore,
+			wantRefNames:   nil,
+			wantWireSource: `"key_source":"credential_store"`,
+		},
+		{
 			name: "stale rewritten key falls back to literal",
 			buildCfg: func(t *testing.T) *config.Config {
 				cfg := loadCfg(t, `"${SYNTH_816_A}"`)
@@ -538,8 +557,8 @@ func TestBuildProviderKeySource(t *testing.T) {
 			}
 			wire := string(raw)
 
-			// Explicit non-leak pin: no literal or expanded key value may appear.
-			for _, secret := range []string{synthLiteral, synthEnvA, synthEnvB} {
+			// Explicit non-leak pin: no literal, expanded, or store key value may appear.
+			for _, secret := range []string{synthLiteral, synthEnvA, synthEnvB, synthStore} {
 				if strings.Contains(wire, secret) {
 					t.Fatalf("snapshot JSON leaked secret token (offset %d)", strings.Index(wire, secret))
 				}

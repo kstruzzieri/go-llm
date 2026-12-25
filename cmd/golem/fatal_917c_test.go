@@ -102,7 +102,7 @@ func runFatalRows917c(t *testing.T, rows []fatalRow917c) {
 func TestFlagRefusalsKeepWords(t *testing.T) {
 	runFatalRows917c(t, []fatalRow917c{
 		{id: "I1-01 unknown command", raw: true, args: []string{"notacommand"}, exit: 1,
-			want: `golem: unknown command (did you mean "audit", "destinations", "index", "models", "ops", "source", "use", "workbench", or "mcp"?)`},
+			want: `golem: unknown command (did you mean "audit", "credentials", "destinations", "index", "models", "ops", "source", "use", "workbench", or "mcp"?)`},
 		{id: "I1-02 flag parse", raw: true, args: []string{"-nope"}, exit: 1,
 			want: "golem: invalid command-line flags in 1 argument(s); run with -help for usage"},
 		{id: "I1-02 flag parse -p", raw: true, args: []string{"-p", "hi", "-nope"}, exit: 2,

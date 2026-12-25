@@ -87,6 +87,9 @@ func Materialize(cfg *config.Config, ollamaOverride, ocOverrideProvider, ocOverr
 		if pc.APIFormat != "openai-compat" {
 			return nil, fmt.Errorf("providerbootstrap: openai-compat URL override: provider %q has api_format %q, want \"openai-compat\"", ocOverrideProvider, pc.APIFormat)
 		}
+		if effective.APIKeyFromStore(ocOverrideProvider) && canonicalEndpointChanged(ocOverrideProvider, pc.BaseURL, ocOverrideURL) {
+			pc.APIKey = ""
+		}
 		pc.BaseURL = ocOverrideURL
 		effective.Providers[ocOverrideProvider] = pc
 	}
@@ -96,6 +99,9 @@ func Materialize(cfg *config.Config, ollamaOverride, ocOverrideProvider, ocOverr
 	// the effective config, never just the client (the F10 fix).
 	if ollamaOverride != "" && cfg != nil {
 		if pc, ok := effective.Providers["ollama"]; ok && pc.APIFormat == "ollama" {
+			if effective.APIKeyFromStore("ollama") && canonicalEndpointChanged("ollama", pc.BaseURL, ollamaOverride) {
+				pc.APIKey = ""
+			}
 			pc.BaseURL = ollamaOverride
 			effective.Providers["ollama"] = pc
 		}
@@ -119,6 +125,18 @@ func Materialize(cfg *config.Config, ollamaOverride, ocOverrideProvider, ocOverr
 // consumer reads.
 func (e *Effective) Config() *config.Config { return e.cfg }
 
+// ResolveCredentials resolves empty provider api_key values on the
+// materialized effective config from store using the Firn v1 endpoint-bound
+// scheme (#690). Because Materialize has already applied URL overrides and
+// validated every destination, lookups bind strictly to the endpoint that will
+// actually be dialed. OriginWorkingDir configs never consult store.
+func (e *Effective) ResolveCredentials(origin config.OriginSource, store config.CredentialStore) []config.CredentialLookupError {
+	if e == nil || e.cfg == nil {
+		return nil
+	}
+	return e.cfg.ResolveCredentialStore(origin, store)
+}
+
 // Destinations returns the validated destination identity per provider key,
 // derived from the same effective base URLs the clients dial.
 func (e *Effective) Destinations() map[string]provider.Destination {
@@ -136,4 +154,10 @@ func (e *Effective) sortedProviderKeys() []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func canonicalEndpointChanged(providerName, oldURL, newURL string) bool {
+	oldDest, err1 := provider.NewDestination(providerName, oldURL)
+	newDest, err2 := provider.NewDestination(providerName, newURL)
+	return err1 != nil || err2 != nil || oldDest != newDest
 }

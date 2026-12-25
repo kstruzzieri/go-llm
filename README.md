@@ -132,7 +132,7 @@ Setup for each — llama-swap, pinned `llama-server` processes, Ollama, and the 
 
 ## Use a hosted API (bring your own key)
 
-No local GPU? Point an `openai-compat` provider at any hosted OpenAI-compatible endpoint with your own key. Keep the secret out of the file with `"api_key": "${OPENAI_API_KEY}"`: go-llm expands the reference at load time and fails fast if the variable is unset. A `./models.json` found only because it sits in the working directory cannot use `${NAME}` references (a cloned repository must not choose which of your secrets go to which URL): pass it with `-config ./models.json` or set `GO_LLM_CONFIG`. Before the first outbound byte, Golem shows the model servers the config can reach, grouped by location, and asks for consent — loopback auto-admits, a remote not covered by `-allow-destination` waits for a yes; scripts pre-admit exact destinations with `-allow-destination "provider/https://host"`. Compatibility table, mixing providers, and fallback chains: [docs/backends.md](docs/backends.md#use-a-hosted-api-bring-your-own-key).
+No local GPU? Point an `openai-compat` provider at any hosted OpenAI-compatible endpoint with your own key. Keep the secret out of the file with `"api_key": "${OPENAI_API_KEY}"` — go-llm expands the reference at load time and fails fast if the variable is unset — or omit `api_key` and store the key in your operating system's credential store (macOS Keychain, Windows Credential Manager, or Linux Secret Service) under the Firn v1 endpoint-bound address, resolved after URL overrides. A `./models.json` found only because it sits in the working directory cannot use `${NAME}` references or consult the OS credential store (a cloned repository must not choose which of your secrets go to which URL or spend your quota): pass it with `-config ./models.json` or set `GO_LLM_CONFIG`. Before the first outbound byte, Golem shows the model servers the config can reach, grouped by location, and asks for consent — loopback auto-admits, a remote not covered by `-allow-destination` waits for a yes; scripts pre-admit exact destinations with `-allow-destination "provider/https://host"`. Compatibility table, mixing providers, and fallback chains: [docs/backends.md](docs/backends.md#use-a-hosted-api-bring-your-own-key).
 
 ## MCP Server
 
@@ -168,6 +168,7 @@ Minimal by design:
 - `github.com/modelcontextprotocol/go-sdk` — official MCP Go SDK (imported by `mcp/`, `mcpclient/`, and `cmd/llm-bench/`)
 - `github.com/parquet-go/parquet-go` — Parquet file writer (only imported by `rag/parquet/`)
 - `github.com/santhosh-tekuri/jsonschema/v6` — JSON Schema validator (only imported by `cmd/llm-bench/`)
+- `github.com/zalando/go-keyring` — pure Go OS credential store bindings (macOS Keychain, Windows Credential Manager, Linux Secret Service; imported by `config/` behind `darwin || linux || windows` build tags)
 
 ## Testing
 

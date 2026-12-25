@@ -32,6 +32,7 @@ const (
 	AuthKindNone            = "none"
 	AuthKindEnvRef          = "env_ref"
 	AuthKindLiteralRedacted = "literal_redacted"
+	AuthKindCredentialStore = "credential_store"
 )
 
 // RoleRouteView.Health values computed offline against live Ops reachability.
@@ -64,6 +65,7 @@ const (
 // ConsultPath, LookupEnv, and Now empty/nil to use standard host defaults.
 type Input struct {
 	Doc              *config.Document
+	ActiveStoredKeys map[string]bool // presence only, bound to this active document generation
 	ReloadDiagnostic *ReloadDiagnostic
 	Ops              opsview.Snapshot
 	StoreRoot        string

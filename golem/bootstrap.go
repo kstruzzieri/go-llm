@@ -37,8 +37,8 @@ func NewContextManager(progressive bool) agent.ContextManager {
 // registry, and router are all gated. progressive enables #331 mixed context
 // assembly on the returned orchestrator's ContextManager; off leaves the
 // legacy assembly path untouched.
-func bootstrapOrchestrator(ctx context.Context, configPath string, policy provider.DestinationPolicy, progressive, useBuiltInSummarizer bool, onWarning func(error)) (*agent.Orchestrator, *providerbootstrap.Bundle, conversation.Summarizer, error) {
-	cfg, err := loadConfig(configPath)
+func bootstrapOrchestrator(ctx context.Context, configPath string, policy provider.DestinationPolicy, progressive, useBuiltInSummarizer bool, credStore config.CredentialStore, onWarning func(error)) (*agent.Orchestrator, *providerbootstrap.Bundle, conversation.Summarizer, error) {
+	cfg, origin, err := loadConfig(configPath)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -80,6 +80,8 @@ func bootstrapOrchestrator(ctx context.Context, configPath string, policy provid
 		Config:          cfg,
 		DestinationGate: gate,
 		ActiveProviders: plan.ActiveProviders,
+		ConfigOrigin:    origin.Source,
+		CredentialStore: credStore,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("golem: bootstrap providers: %w", err)
@@ -99,20 +101,20 @@ func bootstrapOrchestrator(ctx context.Context, configPath string, policy provid
 	return agent.New(agent.NewRouterModelCallerWithChain(bundle.Router, agentRoute.Chain), NewContextManager(progressive)), bundle, summarizer, nil
 }
 
-func loadConfig(path string) (*config.Config, error) {
+func loadConfig(path string) (*config.Config, config.Origin, error) {
 	if path != "" {
 		cfg, err := config.Load(path)
 		if err != nil {
-			return nil, fmt.Errorf("golem: load config %q: %w", path, err)
+			return nil, config.Origin{}, fmt.Errorf("golem: load config %q: %w", path, err)
 		}
-		return cfg, nil
+		return cfg, config.Origin{Source: config.OriginExplicit, Path: path}, nil
 	}
-	cfg, err := config.Default()
+	cfg, origin, err := config.DefaultWithOrigin()
 	if errors.Is(err, config.ErrConfigNotFound) {
-		return nil, nil
+		return nil, config.Origin{}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("golem: discover config: %w", err)
+		return nil, config.Origin{}, fmt.Errorf("golem: discover config: %w", err)
 	}
-	return cfg, nil
+	return cfg, origin, nil
 }

@@ -46,9 +46,13 @@ func capabilitySignalContext(ctx context.Context) (context.Context, context.Canc
 // under its own interrupt handling: Ctrl-C or SIGTERM cancels a check in
 // flight, so nothing more is sent, and prints one "cancelled" line.
 func runModels(ctx context.Context, args []string, out, errOut io.Writer) error {
+	return runModelsWithStore(ctx, args, out, errOut, nil)
+}
+
+func runModelsWithStore(ctx context.Context, args []string, out, errOut io.Writer, credStore config.CredentialStore) error {
 	ctx, stop := capabilitySignalContext(ctx)
 	defer stop()
-	err := runModelsCommand(ctx, args, out, errOut)
+	err := runModelsCommand(ctx, args, out, errOut, credStore)
 	if cancelled := ctx.Err(); cancelled != nil && (err == nil || errors.Is(err, cancelled)) {
 		_, _ = fmt.Fprintln(errOut, "cancelled")
 		return &reportedModelsCancellation{cancelled}
@@ -58,7 +62,7 @@ func runModels(ctx context.Context, args []string, out, errOut io.Writer) error 
 
 // runModelsCommand builds the real providerbootstrap deps then delegates
 // rendering to runModelsWith.
-func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
+func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer, credStore config.CredentialStore) error {
 	var (
 		configPath string
 		rootFlag   string
@@ -155,7 +159,7 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 	if explicitURL != "" && targetOK {
 		override = compatURLOverride{provider: targetKey, url: explicitURL, source: urlSource}
 	}
-	gate, netPlan, adm, err := admitForSubcommand(ctx, cfg, routes,
+	gate, netPlan, adm, err := admitForSubcommandWithStore(ctx, cfg, origin.Source, credStore, routes,
 		providerbootstrap.PlanOptions{CapabilityProbes: !jsonOut},
 		allowDest, ollamaURL, override, "models", false, errOut)
 	if err != nil {
@@ -211,19 +215,23 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		}
 	}
 
+	bootCfg, bootCredStore := bootstrapCredentialInput(cfg, adm.effectiveConfigForDiscovery(cfg), backendRes.source == "discovered", credStore)
 	bundle, err := providerbootstrap.New(ctx, providerbootstrap.Options{
-		Config:                          cfg,
+		Config:                          bootCfg,
 		OllamaURLOverride:               ollamaURL,
 		OpenAICompatURLOverrideProvider: backendRes.providerKey,
 		OpenAICompatURLOverride:         backendRes.baseURL,
 		EvidenceLog:                     evidenceLog,
 		DestinationGate:                 gate,
 		ActiveProviders:                 netPlan.ActiveProviders,
+		ConfigOrigin:                    origin.Source,
+		CredentialStore:                 bootCredStore,
 	})
 	if err != nil {
 		return modelsPhaseError("the providers could not be started", "bootstrap providers: %w", err)
 	}
 	defer func() { _ = bundle.Close() }()
+	warnBundleCredentialWarnings(errOut, nil, bundle.Effective, bundle.Warnings)
 
 	// #477 D8: the agent chain comes from the frozen route, never
 	// re-resolved after admission.
@@ -247,7 +255,11 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return renderModelsJSON(out, modelsJSONInput(doc, inv))
+		// Retain document provenance, but describe the endpoint and credential
+		// that actually produced this inventory, including URL overrides.
+		in := modelsJSONInput(doc, inv)
+		in.Doc.Config = bundle.Config
+		return renderModelsJSON(out, in)
 	}
 
 	var checks *modelsCheck

@@ -176,6 +176,77 @@ func (d *Document) ClearProviderAPIKey(name string) error {
 	})
 }
 
+// StoreProviderCredential stores secret in store under the Firn v1
+// endpoint-bound address (CredentialServiceV1, CredentialAccount(name,
+// provider.BaseURL)) and clears any authored api_key on provider name so
+// saving the Document writes zero secret bytes to models.json.
+//
+// Empty or invalid-UTF-8 secrets, nil stores, read-only documents,
+// OriginWorkingDir documents (matching SetProviderAPIKey's #776 refusal, since
+// reloading ./models.json never consults the OS credential store), unknown
+// providers, and uncanonicalizable provider endpoints are rejected before
+// store.Set is called. Failure in store.Set leaves the document unchanged.
+// Because store.Set executes outside d.mu before clearing the authored key, a
+// concurrent edit that causes the final mutation to fail (ErrRevisionConflict)
+// leaves the document unchanged while the OS store entry has already been
+// written (no blind Delete is attempted so a pre-existing item cannot be lost).
+// Rejection errors never echo secret.
+func (d *Document) StoreProviderCredential(name, secret string, store CredentialStore) error {
+	d.mu.Lock()
+	if err := d.readOnlyErrLocked(); err != nil {
+		d.mu.Unlock()
+		return err
+	}
+	if d.origin.Source == OriginWorkingDir {
+		d.mu.Unlock()
+		return diagWrap(CodeKeyReferenceRefused, SubjectProvider, name,
+			fmt.Errorf("config: provider %q cannot store an OS credential for a models.json found in the working directory; "+
+				"save it to another path or load it by explicit path first", name))
+	}
+	if secret == "" {
+		d.mu.Unlock()
+		return diagWrap(CodeInvalidArgument, SubjectProvider, name,
+			fmt.Errorf("config: store provider credential: empty secret (use ClearProviderAPIKey)"))
+	}
+	if err := refuseNonUTF8(CodeInvalidArgument, "store provider credential", "secret", secret); err != nil {
+		d.mu.Unlock()
+		return err
+	}
+	if store == nil {
+		d.mu.Unlock()
+		return diagWrap(CodeCredentialStoreUnavailable, SubjectProvider, name,
+			fmt.Errorf("config: store provider credential: %w", ErrCredentialStoreUnavailable))
+	}
+	cur, ok := d.authored.Providers[name]
+	if !ok {
+		d.mu.Unlock()
+		return providerNotFoundErr("store provider credential", name)
+	}
+	baseURL := cur.BaseURL
+	d.mu.Unlock()
+
+	account, err := CredentialAccount(name, baseURL)
+	if err != nil {
+		return wrapCredentialAccountErr(name, err)
+	}
+	if err := store.Set(CredentialServiceV1, account, secret); err != nil {
+		return wrapCredentialStoreOpErr("store provider credential", name, err)
+	}
+	return d.mutate(func(a *Config) error {
+		latest, ok := a.Providers[name]
+		if !ok {
+			return providerNotFoundErr("store provider credential", name)
+		}
+		if latest.BaseURL != baseURL {
+			return diagWrap(CodeRevisionConflict, SubjectProvider, name,
+				fmt.Errorf("config: store provider credential: provider %q base_url changed concurrently: %w", name, ErrRevisionConflict))
+		}
+		latest.APIKey = ""
+		a.Providers[name] = latest
+		return nil
+	})
+}
+
 // ClearAllProviderAPIKeys removes the authored api_key from EVERY provider
 // in one atomic mutation — literal values and ${ENV} reference forms
 // alike. It returns no provider names, no values, and no Config; the only

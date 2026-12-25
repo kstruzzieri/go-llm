@@ -62,6 +62,8 @@ type lazyStartupPreflight struct {
 	evidenceLog    fingerprint.EvidenceStore
 	observedLog    fingerprint.EvidenceStore
 	capStatus      fingerprint.StoreStatus
+	credStore      config.CredentialStore
+	evidenceCfg    *atomic.Pointer[config.Config]
 	droles         [][]string
 	delegateChain  []string
 	summarizeChain []string
@@ -193,13 +195,18 @@ func (s *replSession) prepareLazyBackend(ctx context.Context, out io.Writer) (*l
 			ProbeUsageObserver: func(k provider.ModelKey, u provider.Usage) {
 				lp.usage.addSide("probe", k.String(), u)
 			},
-			SlotProbeGate: s.turnGate.TryAcquireProbe,
+			SlotProbeGate:   s.turnGate.TryAcquireProbe,
+			ConfigOrigin:    lp.origin.Source,
+			CredentialStore: lp.credStore,
 		})
 		if berr != nil {
 			b.rollback()
 			return nil, fmt.Errorf("bootstrap providers: %w", berr)
 		}
 		b.bundle, b.rebuilt = rebuilt, true
+		if lp.evidenceCfg != nil {
+			lp.evidenceCfg.Store(rebuilt.Config)
+		}
 		// Discovery may have moved the provider onto a contended loopback port;
 		// update contention and drain any in-flight background work before
 		// sending prepareModel probes (#946).
@@ -219,7 +226,7 @@ func (s *replSession) prepareLazyBackend(ctx context.Context, out io.Writer) (*l
 		var retained []error
 		for _, w := range b.bundle.Warnings {
 			var pw *providerbootstrap.ProviderWarning
-			if errors.As(w, &pw) && pw.Op == "register" {
+			if errors.As(w, &pw) && (pw.Op == "register" || pw.Op == "credential") {
 				retained = append(retained, w)
 			}
 		}

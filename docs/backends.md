@@ -76,18 +76,69 @@ No local GPU? Point go-llm at any hosted **OpenAI-compatible** endpoint with the
 do **not** include `/v1`; go-llm appends it.
 
 Keep the secret out of the file: set `api_key` to a `${ENV_VAR}` reference and
-export the variable. go-llm expands it when the config loads and fails fast if the
-variable is unset or empty, so a missing key surfaces as a clear config error
-rather than a remote 401. Literal keys still work, but `${ENV_VAR}` is
-recommended; Golem prints a startup warning on stderr naming any provider whose
-`api_key` is stored as plain text (never the value) and stays quiet for
-`${ENV_VAR}` and keyless providers.
+export the variable, or leave `api_key` empty/omitted and store the key in your
+OS credential store (macOS Keychain, Windows Credential Manager, or Linux Secret
+Service). go-llm expands `${ENV_VAR}` references when the config loads and fails
+fast if a referenced variable is unset or empty. For empty/absent `api_key`,
+Golem and `go-llm-mcp` look up the Firn v1 endpoint-bound item after URL
+overrides:
 
-**Working-directory configs cannot use `${ENV_VAR}` keys.** A `models.json`
+- **Service:** `io.github.kstruzzieri.go-llm.provider-api-key.v1`
+- **Account:** `<slug>-<digest>`, where `digest` is the lowercase hex SHA-256 of
+  `<providerName>\x00<canonicalEndpoint>` (`provider.NewDestination(name, baseURL).BaseURL()`),
+  and `slug` is the lowercase ASCII label derived from the provider name (capped
+  at 24 bytes, defaulting to `provider`). Because the canonical endpoint is
+  included in the digest and lookup runs **after** URL overrides (`-base-url`,
+  `-ollama-url`), a key stored for one endpoint is never sent to another, and
+  keys stored by Firn IDE work in Golem with zero migration.
+- **Precedence:** an authored non-empty `api_key` (literal or `${ENV_VAR}`,
+  checked verbatim without trimming) always wins and never consults the store.
+- **Empty or missing items:** an absent or empty stored secret leaves the
+  provider keyless. Unavailable or locked stores are non-fatal and never leak
+  secret bytes in diagnostics.
+- **What the store protects:** the key stays out of `models.json`, your shell
+  profile and anything that copies those files. It is not a boundary between
+  programs running as you. On macOS the item is written and read through
+  `/usr/bin/security`, so while your login keychain is unlocked any program you
+  run can read it without a prompt, including a command Golem runs on the host.
+
+### Store a provider key with Golem
+
+For a provider named `hosted`, check its configured `base_url` and leave
+`api_key` empty or omitted. Use a trusted file path.
+
+```sh
+golem credentials account -config /path/to/models.json hosted
+golem credentials set -config /path/to/models.json hosted
+```
+
+`account` prints just the Firn account name without reading the store.
+`set` creates or replaces the key for the configured endpoint. It reads
+one key from standard input, hiding terminal input. A password manager can
+pipe a single line directly to the command. Keep keys out of command arguments.
+Neither command contacts the provider, applies runtime URL overrides, changes
+the file or accepts a config auto-discovered in the working directory.
+`set` refuses to shadow a configured literal or environment reference.
+
+On Linux, automatic reads never request a Secret Service unlock. Unlock
+the keyring yourself before starting the command if you want it to use a
+stored key. An explicit write can prompt. On a headless machine without
+a store, set `GO_LLM_NO_CREDENTIAL_STORE=1` for Golem or `go-llm-mcp` to
+skip lookups and their warnings. This also disables `credentials set`.
+Library callers choose their store independently.
+
+Literal keys and environment references still work. Golem warns on stderr
+when a provider's `api_key` contains plain text. It names the provider and
+leaves out the value.
+
+**Working-directory configs cannot use `${ENV_VAR}` keys or the OS credential store.** A `models.json`
 found only because it sits in the current directory is refused with error code
 `key_reference_refused` as soon as any `api_key` holds a `${...}` reference,
-before any environment variable is read. Name the file yourself to use its
-references: `golem -config ./models.json` (or `go-llm-mcp -config ./models.json`),
+before any environment variable is read, and never consults the OS credential
+store even when a provider's `api_key` is empty (preventing a cloned repository
+from pointing at a real hosted endpoint and spending paid quota). Name the file
+yourself to use its references or stored credentials: `golem -config ./models.json`
+(or `go-llm-mcp -config ./models.json`),
 or set `GO_LLM_CONFIG` for one run: `GO_LLM_CONFIG=./models.json golem ...`.
 Do not export a relative `GO_LLM_CONFIG`: it would trust the `models.json` in
 every directory you run from. Saving the config to another
@@ -120,7 +171,8 @@ delegation, embeddings; `(fallback)` marks a use reached only through fallback
 entries), and a `checks` row for metadata requests (model list, capabilities,
 slot status). A name that is not only letters, digits, `.`, `_` and `-` is
 quoted, with spaces shown as `\x20`. Under each server whose provider sends a
-key, the section adds `sends api_key from $NAME` (several: `$A, $B`) or
+key, the section adds `sends api_key from $NAME` (several: `$A, $B`),
+`sends api_key from OS credential store`, or
 `sends a literal api_key`, so
 you see which secret goes where; this extends the #477 consent field set. Each
 remote carries its own state: `needs your OK`, `allowed by -allow-destination`,

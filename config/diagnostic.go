@@ -59,6 +59,13 @@ const (
 	// discovery may not expand ${NAME} api_key references. Consumers extend
 	// their closed allowlists in lockstep (firn-ide#524).
 	CodeKeyReferenceRefused ErrorCode = "key_reference_refused"
+
+	// Codes added by #690: 32 -> 35. Typed diagnostics for OS credential store
+	// operations (missing item, unavailable store, denied/locked access),
+	// never containing secret bytes.
+	CodeCredentialNotFound         ErrorCode = "credential_not_found"
+	CodeCredentialStoreUnavailable ErrorCode = "credential_store_unavailable"
+	CodeCredentialAccessDenied     ErrorCode = "credential_access_denied"
 )
 
 // Subject kind constants — classify what a Diagnostic's Subject names.
@@ -113,6 +120,12 @@ func DiagnosticOf(err error) (Diagnostic, bool) {
 		return Diagnostic{Code: CodeDurabilityUncertain}, true
 	case errors.Is(err, ErrConfigNotFound):
 		return Diagnostic{Code: CodeConfigNotFound}, true
+	case errors.Is(err, ErrCredentialNotFound):
+		return Diagnostic{Code: CodeCredentialNotFound}, true
+	case errors.Is(err, ErrCredentialStoreUnavailable):
+		return Diagnostic{Code: CodeCredentialStoreUnavailable}, true
+	case errors.Is(err, ErrCredentialAccessDenied):
+		return Diagnostic{Code: CodeCredentialAccessDenied}, true
 	}
 	return Diagnostic{}, false
 }

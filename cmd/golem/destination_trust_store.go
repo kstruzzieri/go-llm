@@ -289,9 +289,9 @@ func validateDestTrustRecord(r destinationTrustRecord, requireCurrentScheme bool
 		return errors.New("invalid api_format")
 	}
 	switch r.CredentialKind {
-	case "none":
+	case "none", "credential_store":
 		if len(r.APIKeyRefNames) != 0 {
-			return errors.New("keyless record must not have api_key_ref_names")
+			return errors.New("non-env_ref record must not have api_key_ref_names")
 		}
 	case "env_ref":
 		if len(r.APIKeyRefNames) == 0 {
@@ -357,7 +357,7 @@ func (r destinationTrustRecord) matches(
 		if strings.Join(r.APIKeyRefNames, "\x00") != id.envRefKey {
 			return false
 		}
-	} else if id.keyKind != "none" || len(r.APIKeyRefNames) != 0 {
+	} else if (id.keyKind != "none" && id.keyKind != "credential_store") || len(r.APIKeyRefNames) != 0 {
 		return false
 	}
 	if r.OriginKind != origin.Kind || r.OriginID != origin.ID {
@@ -394,7 +394,7 @@ func buildDestinationTrustRecord(
 	}
 	var refNames []string
 	switch id.keyKind {
-	case "none":
+	case "none", "credential_store":
 	case "env_ref":
 		if id.envRefKey == "" {
 			return destinationTrustRecord{}, errors.New("env_ref credential missing variable names")

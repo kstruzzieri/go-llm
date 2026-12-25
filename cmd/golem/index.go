@@ -230,7 +230,11 @@ func chmodIndexDBFiles(dbPath string) error {
 // build the chain embedder + per-workspace store + indexer, and run executeIndex.
 // Output (summary, warnings, errors) is written to out/errOut; on a non-zero
 // outcome it returns errIndexFailed so main() exits 1 without double-printing.
-func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr error) {
+func runIndex(ctx context.Context, args []string, out, errOut io.Writer) error {
+	return runIndexWithStore(ctx, args, out, errOut, nil)
+}
+
+func runIndexWithStore(ctx context.Context, args []string, out, errOut io.Writer, credStore config.CredentialStore) (runErr error) {
 	defer func() {
 		if runErr != nil && !errors.Is(runErr, errIndexFailed) && !errors.Is(runErr, flag.ErrHelp) {
 			_, _ = fmt.Fprintln(out, "golem index: setup failed: "+describeFailure(runErr).line("the index run could not start"))
@@ -269,7 +273,7 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 		return fmt.Errorf("golem: resolve root: %w", err)
 	}
 
-	cfg, _, err := loadConfig(configPath)
+	cfg, origin, err := loadConfig(configPath)
 	if err != nil {
 		return err
 	}
@@ -291,17 +295,20 @@ func runIndex(ctx context.Context, args []string, out, errOut io.Writer) (runErr
 		routes = append(routes, summarizeRoute)
 		summarizeChain = summarizeRoute.Chain
 	}
-	gate, netPlan, _, err := admitForSubcommand(ctx, cfg, routes,
+	gate, netPlan, adm, err := admitForSubcommandWithStore(ctx, cfg, origin.Source, credStore, routes,
 		providerbootstrap.PlanOptions{}, allowDest, ollamaURL, compatURLOverride{}, "index", *noColor, errOut)
 	if err != nil {
 		return err
 	}
 
+	bootCfg, bootCredStore := bootstrapCredentialInput(cfg, adm.effectiveConfigForDiscovery(cfg), false, credStore)
 	bundle, err := providerbootstrap.New(ctx, providerbootstrap.Options{
-		Config:            cfg,
+		Config:            bootCfg,
 		OllamaURLOverride: ollamaURL,
 		DestinationGate:   gate,
 		ActiveProviders:   netPlan.ActiveProviders,
+		ConfigOrigin:      origin.Source,
+		CredentialStore:   bootCredStore,
 	})
 	if err != nil {
 		return fmt.Errorf("golem: bootstrap providers: %w", err)

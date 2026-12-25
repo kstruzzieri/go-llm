@@ -187,7 +187,7 @@ func TestSourcePositionalErrorsDoNotEchoArgv(t *testing.T) {
 // rejects a non-flag first argument before any flag parsing.
 func TestUnknownCommandDoesNotEchoArgv(t *testing.T) {
 	exit, stdout, stderr := runGolemMain(t, "sk-"+flagEchoSecret)
-	want := "golem: unknown command (did you mean \"audit\", \"destinations\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)\n"
+	want := "golem: unknown command (did you mean \"audit\", \"credentials\", \"destinations\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)\n"
 	if exit != 1 || stdout != "" || stderr != want {
 		t.Fatalf("exit/stdout/stderr = %d / %q / %q, want 1 / \"\" / %q", exit, stdout, stderr, want)
 	}

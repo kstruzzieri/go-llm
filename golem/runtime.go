@@ -13,6 +13,7 @@ import (
 
 	"github.com/kstruzzieri/go-llm/agent"
 	agenttools "github.com/kstruzzieri/go-llm/agent/tools"
+	"github.com/kstruzzieri/go-llm/config"
 	"github.com/kstruzzieri/go-llm/conversation"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
@@ -231,6 +232,11 @@ type Options struct {
 	// also validates that copy and refuses a host that cannot run it. Off by
 	// default.
 	StrictApproval bool
+	// CredentialStore, when non-nil, resolves empty provider api_key fields
+	// from an OS credential store (or test fake) using the Firn v1
+	// endpoint-bound scheme after URL overrides (#690). OriginWorkingDir
+	// configs never consult CredentialStore. nil disables store lookups.
+	CredentialStore config.CredentialStore
 }
 
 // ContextItem is trusted context supplied with one turn.
@@ -482,7 +488,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	summarizer := opts.Summarizer
 	if orchestrator == nil {
 		var defaultSummarizer conversation.Summarizer
-		orchestrator, bundle, defaultSummarizer, err = bootstrapOrchestrator(ctx, opts.ConfigPath, opts.DestinationPolicy, opts.Progressive, !opts.DisableCompression && summarizer == nil, opts.OnWarning)
+		orchestrator, bundle, defaultSummarizer, err = bootstrapOrchestrator(ctx, opts.ConfigPath, opts.DestinationPolicy, opts.Progressive, !opts.DisableCompression && summarizer == nil, opts.CredentialStore, opts.OnWarning)
 		if err != nil {
 			return nil, err
 		}

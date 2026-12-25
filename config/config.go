@@ -286,9 +286,11 @@ type Config struct {
 	Defaults  map[string]string         `json:"defaults,omitempty"`
 	Golem     *GolemDefaults            `json:"golem,omitempty"`
 
-	// resolved is the private, nonserialized sidecar SecretMatcher reads:
-	// per provider, the values its api_key's ${NAME} references resolved
-	// to during the last successful finalize. Literal keys have no entry.
+	// resolved is the private, nonserialized sidecar SecretMatcher and
+	// provenance helpers read: per provider, either the values its api_key's
+	// ${NAME} references resolved to during finalize, or an OS credential
+	// store resolution record (fromStore: true). Pure literal keys have no
+	// entry.
 	resolved map[string]resolvedKey
 }
 
@@ -300,6 +302,7 @@ type resolvedKey struct {
 	components []string
 	names      []string // variable names, never values, in reference order
 	hasLiteral bool     // true when the original template contained bytes outside ${NAME}
+	fromStore  bool     // true when effective was resolved from the OS credential store
 }
 
 // APIKeyRefNames returns the environment variable names the provider's
@@ -340,6 +343,22 @@ func (c *Config) APIKeyHasLiteral(provider string) bool {
 		return true
 	}
 	return rk.hasLiteral
+}
+
+// APIKeyFromStore reports whether provider's effective api_key was resolved
+// from the OS credential store (and has not been mutated since). It returns
+// false for keyless providers, literal keys, ${NAME} templates, unknown
+// providers, or a nil Config.
+func (c *Config) APIKeyFromStore(provider string) bool {
+	if c == nil {
+		return false
+	}
+	p, ok := c.Providers[provider]
+	if !ok || p.APIKey == "" {
+		return false
+	}
+	rk, ok := c.resolved[provider]
+	return ok && rk.fromStore && rk.effective == p.APIKey
 }
 
 // ErrConfigNotFound indicates that Default could not find a models.json file

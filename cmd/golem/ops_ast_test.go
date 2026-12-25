@@ -164,7 +164,7 @@ var scopedClosedNames = map[astScope]map[string][]string{
 		goLLM + "config": {"Config", "DiagnosticOf", "Document", "DocumentOptions"},
 		goLLM + "configview": {
 			"Build", "BuildInput", "Diagnostic", "DocSnapshot", "Inventory",
-			"KeySourceEnvRef", "KeySourceLiteral", "ModelSummary",
+			"KeySourceCredentialStore", "KeySourceEnvRef", "KeySourceLiteral", "ModelSummary",
 			"ProviderSummary", "RoleBinding", "Snapshot",
 		},
 		goLLM + "recipe": {"MaxBytes", "Parse", "Recipe", "ValidateTemplates"},
