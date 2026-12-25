@@ -251,6 +251,7 @@ func TestBearerTokenHelper(t *testing.T) {
 	if os.Getenv("GO_LLM_MCP_TEST_HELPER") != "bearer" {
 		return
 	}
+	t.Setenv("GO_LLM_NO_CREDENTIAL_STORE", "1")
 	if token, ok := os.LookupEnv("GO_LLM_MCP_TEST_TOKEN"); ok {
 		t.Setenv(tokenEnvName, token)
 	} else if err := os.Unsetenv(tokenEnvName); err != nil {

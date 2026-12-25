@@ -7,10 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/configview"
 	"github.com/kstruzzieri/go-llm/provider"
 )
 
@@ -76,6 +78,22 @@ func TestServerWithCredentialStoreReachesTransportAndRespectsWorkingDir(t *testi
 		}
 		if got := gotAuth.Load().(string); got != "Bearer "+storeSecret {
 			t.Fatalf("Authorization = %q, want %q", got, "Bearer "+storeSecret)
+		}
+		before := store.GetCount()
+		view, err := s.handleConfigViewResource(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := view.Contents[0].Text
+		var snap configview.Snapshot
+		if err := json.Unmarshal([]byte(raw), &snap); err != nil || len(snap.Providers) != 1 {
+			t.Fatalf("invalid config view: %v", err)
+		}
+		if !snap.Providers[0].HasKey || snap.Providers[0].KeySource != configview.KeySourceCredentialStore {
+			t.Error("MCP config view lost the stored key source")
+		}
+		if strings.Contains(raw, storeSecret) || store.GetCount() != before {
+			t.Error("config view leaked a secret or read the store again")
 		}
 	})
 

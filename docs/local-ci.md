@@ -493,6 +493,15 @@ opt-in `keyring_integration` test:
 go test -tags keyring_integration -count=1 -v -run '^TestOSCredentialStoreMacOSKeychainRoundTrip$' ./config
 ```
 
+On Linux, the following test creates a disposable home and private D-Bus
+session. It round-trips a synthetic key, locks the temporary login collection
+and checks that an implicit lookup never calls `Unlock`. It skips if
+`dbus-run-session`, `dbus-monitor`, `gnome-keyring-daemon` or `gdbus` is absent.
+
+```sh
+go test -tags keyring_integration -count=1 -v -run '^TestLinuxSecretServiceRead$' ./config
+```
+
 ### Changed-path tiers
 
 A pull request that changes only documents does not need every check a code

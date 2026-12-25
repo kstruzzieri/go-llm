@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/configview"
 	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/provider"
 )
@@ -170,7 +171,8 @@ func TestCredentialLookupWarningsPolicy(t *testing.T) {
 		{Provider: "remote", Err: config.ErrCredentialStoreUnavailable},
 	}
 	lines := credentialLookupWarnings(eff, unavail)
-	if len(lines) != 1 || !strings.Contains(lines[0], `"remote"`) || !strings.Contains(lines[0], "unavailable") {
+	if len(lines) != 1 || !strings.Contains(lines[0], `"remote"`) || !strings.Contains(lines[0], "unavailable") ||
+		!strings.Contains(lines[0], "GO_LLM_NO_CREDENTIAL_STORE=1") {
 		t.Fatalf("unavailable warnings = %v, want only remote", lines)
 	}
 
@@ -457,5 +459,41 @@ func TestRunModelsWithStoreEndToEnd(t *testing.T) {
 	}
 	if strings.Contains(errOut.String(), "plain-text api_key") || strings.Contains(errOut.String(), storeSecret) {
 		t.Fatalf("unexpected stderr:\n%s", errOut.String())
+	}
+
+	other := newCredAuthServer(t, "test-model")
+	for _, tc := range []struct {
+		name, url string
+		want      configview.KeySource
+	}{
+		{"configured", "", configview.KeySourceCredentialStore},
+		{"override", other.URL, configview.KeySourceNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out.Reset()
+			errOut.Reset()
+			before := store.GetCount()
+			args := []string{"-root", ws, "-config", cfgPath, "-json"}
+			if tc.url != "" {
+				args = append(args, "-base-url", tc.url)
+			}
+			if err := runModelsWithStore(t.Context(), args, &out, &errOut, store); err != nil {
+				t.Fatal(err)
+			}
+			var snap configview.Snapshot
+			if err := json.Unmarshal(out.Bytes(), &snap); err != nil || len(snap.Providers) != 1 {
+				t.Fatalf("invalid provider snapshot: %v", err)
+			}
+			p := snap.Providers[0]
+			if p.KeySource != tc.want || p.HasKey != (tc.want != configview.KeySourceNone) {
+				t.Errorf("source = %q, has_key = %v", p.KeySource, p.HasKey)
+			}
+			if store.GetCount() != before+1 || strings.Contains(out.String()+errOut.String(), storeSecret) {
+				t.Fatal("expected one lookup and no key in output")
+			}
+			if tc.url != "" {
+				requireOnlyAuth(t, "override", other, "/v1/models", "")
+			}
+		})
 	}
 }

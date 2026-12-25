@@ -228,7 +228,12 @@ func TestBootstrapCredentialInput(t *testing.T) {
 // main is the only caller that supplies the real OS store. Constructing it
 // reads nothing from the host.
 func TestProductionRunHooksSupplyACredentialStore(t *testing.T) {
+	t.Setenv("GO_LLM_NO_CREDENTIAL_STORE", "")
 	if productionRunHooks().credentialStore == nil {
 		t.Fatal("productionRunHooks has no credential store, so golem would never read a stored api_key")
+	}
+	t.Setenv("GO_LLM_NO_CREDENTIAL_STORE", "1")
+	if productionRunHooks().credentialStore != nil {
+		t.Fatal("headless opt-out still supplies a store")
 	}
 }

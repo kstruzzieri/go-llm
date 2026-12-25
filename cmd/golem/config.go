@@ -111,7 +111,7 @@ func credentialLookupWarnings(eff *providerbootstrap.Effective, errs []config.Cr
 				continue
 			}
 			lines = append(lines, fmt.Sprintf(
-				"warning: provider %s could not read its api_key because the OS credential store is unavailable; continuing without a stored key",
+				"warning: provider %s could not read its api_key because the OS credential store is unavailable; continuing without a stored key (set GO_LLM_NO_CREDENTIAL_STORE=1 to skip lookups)",
 				cappedQuotedField(e.Provider),
 			))
 		default:

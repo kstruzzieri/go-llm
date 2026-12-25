@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kstruzzieri/go-llm/config"
+	"github.com/kstruzzieri/go-llm/internal/providerbootstrap"
 	"github.com/kstruzzieri/go-llm/internal/sqlitedsn"
 	"github.com/kstruzzieri/go-llm/mcp"
 	"github.com/kstruzzieri/go-llm/memory"
@@ -88,7 +89,7 @@ func main() {
 	}
 	opts := []mcp.Option{
 		mcp.WithDestinationPolicy(destinationPolicy),
-		mcp.WithCredentialStore(config.NewOSCredentialStore()),
+		mcp.WithCredentialStore(providerbootstrap.CommandCredentialStore()),
 	}
 	bearerOpt, err := bearerTokenOption(*transport, os.LookupEnv)
 	if err != nil {

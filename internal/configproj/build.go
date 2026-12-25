@@ -43,6 +43,12 @@ func Build(ctx context.Context, in Input) Snapshot {
 
 	activeOpsIndex := buildOpsIndex(in.Doc, in.Ops)
 	active := buildActiveConfig(in.Doc, in.ReloadDiagnostic, activeOpsIndex, lookupEnv)
+	for i := range active.Profile.Providers {
+		p := &active.Profile.Providers[i]
+		if p.AuthKind == AuthKindNone && in.ActiveStoredKeys[p.Name] {
+			p.AuthKind, p.AuthLabel = AuthKindCredentialStore, credentialStoreLabel
+		}
+	}
 	catalog := buildProfileCatalog(ctx, in.StoreRoot, active, activeOpsIndex, lookupEnv)
 
 	commandsDir := in.CommandsDir
@@ -268,6 +274,8 @@ func projectProvider(
 	}
 }
 
+const credentialStoreLabel = "OS credential store"
+
 func projectAuth(
 	ps configview.ProviderSummary,
 	loopback bool,
@@ -287,7 +295,7 @@ func projectAuth(
 		}
 		return AuthKindEnvRef, strings.Join(labels, ", "), refs
 	case configview.KeySourceCredentialStore:
-		return AuthKindCredentialStore, "OS credential store", nil
+		return AuthKindCredentialStore, credentialStoreLabel, nil
 	case configview.KeySourceLiteral:
 		return AuthKindLiteralRedacted, "Literal key (redacted)", nil
 	default:

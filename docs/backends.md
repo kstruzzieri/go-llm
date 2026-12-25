@@ -102,10 +102,34 @@ overrides:
   `/usr/bin/security`, so while your login keychain is unlocked any program you
   run can read it without a prompt, including a command Golem runs on the host.
 
-Literal keys still work, but `${ENV_VAR}` or the OS credential store is
-recommended; Golem prints a startup warning on stderr naming any provider whose
-`api_key` is stored as plain text (never the value) and stays quiet for
-`${ENV_VAR}`, OS credential store, and keyless providers.
+### Store a provider key with Golem
+
+For a provider named `hosted`, check its configured `base_url` and leave
+`api_key` empty or omitted. Use a trusted file path.
+
+```sh
+golem credentials account -config /path/to/models.json hosted
+golem credentials set -config /path/to/models.json hosted
+```
+
+`account` prints just the Firn account name without reading the store.
+`set` creates or replaces the key for the configured endpoint. It reads
+one key from standard input, hiding terminal input. A password manager can
+pipe a single line directly to the command. Keep keys out of command arguments.
+Neither command contacts the provider, applies runtime URL overrides, changes
+the file or accepts a config auto-discovered in the working directory.
+`set` refuses to shadow a configured literal or environment reference.
+
+On Linux, automatic reads never request a Secret Service unlock. Unlock
+the keyring yourself before starting the command if you want it to use a
+stored key. An explicit write can prompt. On a headless machine without
+a store, set `GO_LLM_NO_CREDENTIAL_STORE=1` for Golem or `go-llm-mcp` to
+skip lookups and their warnings. This also disables `credentials set`.
+Library callers choose their store independently.
+
+Literal keys and environment references still work. Golem warns on stderr
+when a provider's `api_key` contains plain text. It names the provider and
+leaves out the value.
 
 **Working-directory configs cannot use `${ENV_VAR}` keys or the OS credential store.** A `models.json`
 found only because it sits in the current directory is refused with error code

@@ -57,6 +57,11 @@ func TestMain(m *testing.M) {
 	if scrubbed || os.Getenv(dataHomeChosenEnv) != "" {
 		os.Exit(m.Run())
 	}
+	// Subprocess tests re-enter main with production hooks. Keep them off
+	// the developer's keyring even when a mock server uses a familiar port.
+	if err := os.Setenv("GO_LLM_NO_CREDENTIAL_STORE", "1"); err != nil {
+		panic(err)
+	}
 	// The developer's backend, config and proxies never reach a test: every
 	// in-process run and every child that inherits this environment sees
 	// none. A test that wants a backend or config sets it with t.Setenv.

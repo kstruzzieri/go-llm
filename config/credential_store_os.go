@@ -23,7 +23,7 @@ func NewOSCredentialStore() CredentialStore {
 }
 
 func (osCredentialStore) Get(service, account string) (string, error) {
-	secret, err := keyring.Get(service, account)
+	secret, err := readKeyringItem(service, account)
 	if err != nil {
 		return "", classifyKeyringError(err)
 	}

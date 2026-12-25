@@ -274,6 +274,16 @@ credentials. Literal keys and the other sources are unchanged. For non-working-d
 configs, an empty/absent `api_key` is looked up in the OS credential store
 (macOS Keychain, Windows Credential Manager, Linux Secret Service) under the
 Firn v1 endpoint-bound address after URL overrides (`-base-url`, `-ollama-url`).
+Use [`golem credentials set -config /path/to/models.json hosted`](backends.md#store-a-provider-key-with-golem)
+to enter a key for the configured endpoint, or replace `set` with `account`
+to print its account name. Linux reads leave a locked keyring locked. Set
+`GO_LLM_NO_CREDENTIAL_STORE=1` to skip the store entirely on a headless host.
+`golem models -json` and the MCP config view report `has_key: true` and
+`key_source: "credential_store"` when the effective provider uses a stored key.
+Workbench checks the active configuration at startup and on configuration changes.
+It keeps only the provider names for this label. Restart Workbench to refresh
+the label after changing only the stored key.
+
 When any provider in `models.json` carries a plain-text
 literal `api_key`, Golem prints a startup warning on stderr naming the provider
 (never the value) and recommending a `${NAME}` reference; `${NAME}` references,

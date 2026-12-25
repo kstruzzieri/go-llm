@@ -118,6 +118,7 @@ type Server struct {
 	legacyHTTP         *http.Client
 	activeProviders    []string
 	cfg                *config.Config
+	viewConfig         *config.Config // installed with the registry under mu, after overrides and credential lookup
 	configOrigin       config.Origin
 	credentialStore    config.CredentialStore
 	store              rag.VectorStore
@@ -770,6 +771,9 @@ func (s *Server) ensureModelRegistry(ctx context.Context) error {
 		return nil
 	}
 	// Won: install the whole stack from THIS bundle.
+	if s.cfg != nil { // a synthesized Ollama fallback is not a loaded document
+		s.viewConfig = bundle.Config
+	}
 	s.providerRegistry = bundle.Providers
 	s.modelRegistry = bundle.Models
 	s.router = bundle.Router

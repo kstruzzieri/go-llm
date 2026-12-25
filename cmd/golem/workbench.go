@@ -46,6 +46,7 @@ type workbenchDeps struct {
 	consultAbsent bool
 	lookupEnv     func(string) (string, bool)
 	loadDoc       func(string) (*config.Document, error)
+	storedKeys    func(*config.Document) map[string]bool
 }
 
 func defaultWorkbenchDeps() workbenchDeps {
@@ -80,6 +81,7 @@ type workbenchState struct {
 	revision     string
 	specs        []opsbackend.BackendSpec
 	doc          *config.Document
+	storedKeys   map[string]bool
 	src          *opsSource
 	obs          opsbackend.Observations
 	reloadDiag   *configproj.ReloadDiagnostic
@@ -97,8 +99,9 @@ type workbenchOpsProvider struct {
 	resyncCh   chan struct{}
 	interval   time.Duration
 
-	runReader *runview.Reader
-	cfgInput  configproj.Input
+	runReader  *runview.Reader
+	cfgInput   configproj.Input
+	storedKeys func(*config.Document) map[string]bool
 }
 
 func newWorkbenchProvider(parentCtx context.Context, doc *config.Document, deps workbenchDeps) *workbenchOpsProvider {
@@ -111,6 +114,7 @@ func newWorkbenchProvider(parentCtx context.Context, doc *config.Document, deps 
 		wsRoot = "."
 	}
 	p := &workbenchOpsProvider{
+		storedKeys: deps.storedKeys,
 		tickCancel: tcancel,
 		tickCtx:    tctx,
 		parentCtx:  parentCtx,
@@ -128,8 +132,13 @@ func newWorkbenchProvider(parentCtx context.Context, doc *config.Document, deps 
 			LookupEnv:     deps.lookupEnv,
 		},
 	}
+	var stored map[string]bool
+	if p.storedKeys != nil {
+		stored = p.storedKeys(doc)
+	}
 	p.state.Store(&workbenchState{
 		gen:          1,
+		storedKeys:   stored,
 		originSource: originSource,
 		originPath:   originPath,
 		revision:     revision,
@@ -190,6 +199,14 @@ func (p *workbenchOpsProvider) commitObservations(tickGen uint64, obs opsbackend
 //   - err != nil preserves last-good (gen, src, doc, obs) and attaches a
 //     bounded path-free reloadDiag.
 func (p *workbenchOpsProvider) applyReloadResult(doc *config.Document, err error) (resynced bool) {
+	// Only the reloader changes document identity. Resolve outside the tick
+	// lock, once per changed generation, never in a browser request.
+	newSource, newPath, newRev, newRODiag := docIdentity(doc)
+	prev := p.state.Load()
+	var stored map[string]bool
+	if err == nil && p.storedKeys != nil && (newSource != prev.originSource || newPath != prev.originPath || newRev != prev.revision) {
+		stored = p.storedKeys(doc)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -205,7 +222,6 @@ func (p *workbenchOpsProvider) applyReloadResult(doc *config.Document, err error
 		return false
 	}
 
-	newSource, newPath, newRev, newRODiag := docIdentity(doc)
 	if newSource == cur.originSource && newPath == cur.originPath && newRev == cur.revision {
 		if cur.reloadDiag != nil {
 			next := *cur
@@ -235,6 +251,7 @@ func (p *workbenchOpsProvider) applyReloadResult(doc *config.Document, err error
 		newSrc, canonSpecs := buildOpsSourceFromDoc(doc, p.interval, cur.src)
 		p.state.Store(&workbenchState{
 			gen:          nextGen,
+			storedKeys:   stored,
 			originSource: newSource,
 			originPath:   newPath,
 			revision:     newRev,
@@ -256,6 +273,7 @@ func (p *workbenchOpsProvider) applyReloadResult(doc *config.Document, err error
 	newSrc, canonSpecs := buildOpsSourceFromDoc(doc, p.interval, nil)
 	p.state.Store(&workbenchState{
 		gen:          nextGen,
+		storedKeys:   stored,
 		originSource: newSource,
 		originPath:   newPath,
 		revision:     newRev,
@@ -331,6 +349,7 @@ func (p *workbenchOpsProvider) ConfigSnapshot(ctx context.Context) configproj.Sn
 	st := p.state.Load()
 	in := p.cfgInput
 	in.Doc = st.doc
+	in.ActiveStoredKeys = st.storedKeys
 	in.ReloadDiagnostic = st.reloadDiag
 	in.Ops = st.src.view(st.obs, opsview.ModeServe)
 	return configproj.Build(ctx, in)
@@ -339,6 +358,10 @@ func (p *workbenchOpsProvider) ConfigSnapshot(ctx context.Context) configproj.Sn
 // runWorkbench implements `golem workbench`: the foreground, read-only,
 // loopback browser host for Golem Workbench (ADR-0001, ADR-0002).
 func runWorkbench(ctx context.Context, args []string, stdin io.Reader, out, errOut io.Writer) error {
+	return runWorkbenchCommand(ctx, args, stdin, out, errOut, defaultWorkbenchDeps())
+}
+
+func runWorkbenchCommand(ctx context.Context, args []string, stdin io.Reader, out, errOut io.Writer, deps workbenchDeps) error {
 	var configPath string
 	fs := flag.NewFlagSet("golem workbench", flag.ContinueOnError)
 	fs.StringVar(&configPath, "config", "", "path to models.json (default: auto-discover)")
@@ -351,7 +374,7 @@ func runWorkbench(ctx context.Context, args []string, stdin io.Reader, out, errO
 	if fs.NArg() > 0 {
 		return golemText("golem workbench: unexpected argument (run with -help for usage)")
 	}
-	return runWorkbenchWithDeps(ctx, configPath, stdin, out, errOut, defaultWorkbenchDeps())
+	return runWorkbenchWithDeps(ctx, configPath, stdin, out, errOut, deps)
 }
 
 func runWorkbenchWithDeps(ctx context.Context, configPath string, stdin io.Reader, out, errOut io.Writer, deps workbenchDeps) error {

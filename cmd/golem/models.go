@@ -255,7 +255,11 @@ func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return renderModelsJSON(out, modelsJSONInput(doc, inv))
+		// Retain document provenance, but describe the endpoint and credential
+		// that actually produced this inventory, including URL overrides.
+		in := modelsJSONInput(doc, inv)
+		in.Doc.Config = bundle.Config
+		return renderModelsJSON(out, in)
 	}
 
 	var checks *modelsCheck

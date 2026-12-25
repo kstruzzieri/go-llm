@@ -181,9 +181,15 @@ func (s *Server) handleConfigResource(_ context.Context, req *gomcp.ReadResource
 // exist. Only unambiguous shapes are declared. The origin path stays
 // server-side; Build projects the Source enum only.
 func (s *Server) handleConfigViewResource(_ context.Context, _ *gomcp.ReadResourceRequest) (*gomcp.ReadResourceResult, error) {
+	s.mu.RLock()
+	cfg := s.viewConfig
+	s.mu.RUnlock()
+	if cfg == nil {
+		cfg = s.cfg
+	}
 	snap := configview.Build(configview.BuildInput{
 		Doc: configview.DocSnapshot{
-			Config: s.cfg,
+			Config: cfg,
 			Origin: s.configOrigin,
 		},
 		Requirements: map[string]provider.Capability{

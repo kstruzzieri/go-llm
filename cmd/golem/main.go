@@ -927,7 +927,7 @@ func main() {
 }
 
 func productionRunHooks() runHooks {
-	return runHooks{credentialStore: config.NewOSCredentialStore()}
+	return runHooks{credentialStore: providerbootstrap.CommandCredentialStore()}
 }
 
 // finishCLI is main's final writer: it writes err's human line to stderr, if
@@ -1266,6 +1266,8 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			return runMCPTrust(context.Background(), args[1:], stdout, stderr)
 		case "audit":
 			return runAudit(context.Background(), args[1:], stdout, stderr)
+		case "credentials":
+			return runCredentials(args[1:], stdin, stdout, stderr, hooks.credentialStore)
 		case "destinations":
 			return runDestinations(context.Background(), args[1:], stdout, stderr)
 		case "index":
@@ -1279,10 +1281,12 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		case "use":
 			return runUse(context.Background(), args[1:], stdout, stderr)
 		case "workbench":
-			return runWorkbench(context.Background(), args[1:], stdin, stdout, stderr)
+			deps := defaultWorkbenchDeps()
+			deps.storedKeys = storedKeyPresence(hooks.credentialStore)
+			return runWorkbenchCommand(context.Background(), args[1:], stdin, stdout, stderr, deps)
 		default:
 			// Unquoted: the argument may be a pasted secret.
-			return golemText("unknown command (did you mean \"audit\", \"destinations\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)")
+			return golemText("unknown command (did you mean \"audit\", \"credentials\", \"destinations\", \"index\", \"models\", \"ops\", \"source\", \"use\", \"workbench\", or \"mcp\"?)")
 		}
 	}
 
