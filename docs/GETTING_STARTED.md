@@ -338,7 +338,9 @@ the config elsewhere. Literal keys and the user config are unchanged.
   The startup view, `-v` and `/status` name the reason
   an inconclusive attempt recorded and when its cooldown ends (see
   [Capability checks](golem.md#capability-checks)). With `-no-cap-probe`, routing
-  also ignores stored answers. Declaring `capabilities` explicitly (as in the
+  also ignores stored answers; what your real model turns prove is still
+  recorded there, with no extra request (see
+  [What Golem calls](golem.md#what-golem-calls)). Declaring `capabilities` explicitly (as in the
   example above) makes the check unnecessary: an explicit declaration is
   authoritative and no check is sent.
 - `-base-url` — overrides the primary openai-compat agent provider's base URL.

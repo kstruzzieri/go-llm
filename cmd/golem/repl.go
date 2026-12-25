@@ -46,6 +46,7 @@ type replSession struct {
 	activeProfileID     profiles.ID                                                 // currently active Model Profile ID, or "" if loaded from models.json/configless
 	capProfileStore     fingerprint.Store                                           // shared fingerprint profile store for /use bundle bootstrap
 	capEvidenceLog      func(func(string) (string, bool)) fingerprint.EvidenceStore // shared capability evidence log binder for /use
+	observedLog         fingerprint.EvidenceStore                                   // shared passive real-run evidence store (active even under -no-cap-probe)
 	summarizer          *swappableSummarizer                                        // atomic runtime summarizer handle retargeted on /use
 	sessionRemoteGrants map[remoteGrantKey]bool                                     // structured remote consent reused across /use; cleared on /grants clear
 	switchedBundles     []*providerbootstrap.Bundle                                 // bundles built by /use; closed on process exit

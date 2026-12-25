@@ -463,6 +463,11 @@ func TestREPLUseSwitchesProfilePreservesSessionAndSupportsSameProviderKeyDiffere
 		t.Fatalf("run failed: %v\nstderr:\n%s", err, string(stderrBytes))
 	}
 
+	// Each profile's turns were recorded under its own endpoint (#741): the
+	// startup caller wrote alpha's, the caller /use built wrote beta's.
+	requireObservedRun(t, "the turn on the startup profile", wsRoot, srvA.URL, "model-a")
+	requireObservedRun(t, "the turn after /use", wsRoot, srvB.URL, "model-b")
+
 	stdoutBytes, err := os.ReadFile(stdoutF.Name())
 	if err != nil {
 		t.Fatal(err)

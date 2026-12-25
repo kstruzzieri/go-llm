@@ -1752,26 +1752,33 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	}
 
 	// With probing on, routing reads and writes capability answers in the
-	// evidence log. -no-cap-probe attaches no log, so routing ignores stored
-	// answers, and still opens the store for a derived input ceiling.
+	// evidence log. -no-cap-probe attaches no log to the registry (so routing
+	// skips active probes and stored probe answers), while still opening the
+	// shared store for passive real-run observation (#741) and derived input
+	// ceilings.
 	var evidenceLog fingerprint.EvidenceStore
+	var observedLog fingerprint.EvidenceStore
 	var profileStore fingerprint.Store
 	var capEvidenceFactory func(func(string) (string, bool)) fingerprint.EvidenceStore
 	capStatus := fingerprint.StoreDisabled
-	if !f.noCapProbe || f.inputCeiling <= 0 {
-		capHandle, capIssue := openCapProbeStore(startupCtx, os.Getenv, root)
-		if capHandle != nil {
-			capStatus = capHandle.Status()
-			profileStore = capHandle.Profiles()
-			capEvidenceFactory = capHandle.AutomaticProbeLog
-			if !f.noCapProbe {
-				evidenceLog = capHandle.AutomaticProbeLog(func(name string) (string, bool) {
-					pc, ok := eff.Config().Providers[name]
-					return pc.APIKey, ok
-				})
-			}
-			defer func() { _ = capHandle.Close() }()
+	capHandle, capIssue := openCapProbeStore(startupCtx, os.Getenv, root)
+	if capHandle != nil {
+		capStatus = capHandle.Status()
+		profileStore = capHandle.Profiles()
+		capEvidenceFactory = capHandle.AutomaticProbeLog
+		observedLog = capHandle.Log()
+		if !f.noCapProbe {
+			evidenceLog = capHandle.AutomaticProbeLog(func(name string) (string, bool) {
+				pc, ok := eff.Config().Providers[name]
+				return pc.APIKey, ok
+			})
 		}
+		defer func() { _ = capHandle.Close() }()
+	}
+	// Passive real-run observation is best-effort; surface capability-store
+	// open issues only when active probing or derived input ceilings depend on
+	// the store.
+	if !f.noCapProbe || f.inputCeiling <= 0 {
 		view.addStore(capIssue)
 	}
 
@@ -1848,6 +1855,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		inputCeilingLine string
 		lazyPreflight    *lazyStartupPreflight
 	)
+	startupObs := newObservedEvidenceRecorder(observedLog, bundle.Effective)
 	if lazyInteractive {
 		initialCeiling := f.inputCeiling
 		if initialCeiling <= 0 {
@@ -1860,7 +1868,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		prep = preparedModel{
 			plan:   plan,
 			budget: initialBudget,
-			caller: newActiveChainCaller(bundle.Router, plan),
+			caller: newActiveChainCallerWithObserver(bundle.Router, plan, startupObs),
 		}
 		// The requested setting, until the preflight checks it against the
 		// model: /think, /status and a /use or /model set before the first
@@ -1887,6 +1895,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			adm:            adm,
 			profileStore:   profileStore,
 			evidenceLog:    evidenceLog,
+			observedLog:    observedLog,
 			capStatus:      capStatus,
 			droles:         slices.Clone(droles),
 			delegateChain:  slices.Clone(delegateChain),
@@ -1911,6 +1920,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			plan:            plan,
 			resolveEndpoint: resolveEndpoint,
 			resolver:        resolver,
+			observed:        startupObs,
 			think:           f.think,
 			inputCeiling:    f.inputCeiling,
 			outputReserve:   f.outputReserve,
@@ -2170,7 +2180,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			lazyPreflight.dispatchNotice = dispatchNotice
 		}
 		fan := resolveDispatchFanout(bundle.Router.SlotCapacity, dchain)
-		caller := newRouterChainCallerFor(bundle.Router, dchain, dispatchUseCase)
+		caller := newRouterChainCallerWithObserver(bundle.Router, dchain, dispatchUseCase, startupObs)
 		dpt, derr := newDispatchTool(caller, f, agent.Budget{InputCeiling: childCeiling, OutputReserve: f.outputReserve}, fan, dispatchNotice.notify, tools, canary)
 		if derr != nil {
 			return derr
@@ -2425,7 +2435,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	delegateLine := ""
 	if f.delegate {
-		dt, dchain, derr := buildDelegateTool(bundle.Router, f.delegateRole, delegateChain, nil, usage)
+		dt, dchain, derr := buildDelegateToolWithObserver(bundle.Router, f.delegateRole, delegateChain, nil, usage, startupObs)
 		if derr != nil {
 			return derr
 		}
@@ -2680,6 +2690,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		activeProfileID:         activeProfileID,
 		capProfileStore:         profileStore,
 		capEvidenceLog:          capEvidenceFactory,
+		observedLog:             observedLog,
 		summarizer:              summarizerHolder,
 		canary:                  canary,
 		orch:                    orch,
@@ -2772,6 +2783,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 			router:          bundle.Router,
 			resolveEndpoint: resolveEndpoint,
 			resolver:        resolver,
+			observedLog:     observedLog,
 			readsSaved:      readsSavedAnswers(resolver, capStatus),
 			planOpts:        planOpts,
 			flags:           f,
