@@ -37,7 +37,9 @@ pitfalls earlier releases hit.
    ```
 
    Then insert `## [X.Y.Z] - YYYY-MM-DD` under `## [Unreleased]`. In the same
-   PR, point the README release line and roadmap at the new version. Between
+   PR, point the README release line and roadmap at the new version. Link the
+   upgrade notes with a relative path (`docs/releases/vX.Y.Z.md`), so the
+   README in the tag points at that tag's notes. Between
    the stamp and the tag, a PR may still correct the body of the newest
    version section, or fold a fragment merged after the stamp into it (see
    `changelog.d/README.md`).
@@ -58,8 +60,8 @@ pitfalls earlier releases hit.
    GoReleaser assets. Fix a failed publish before announcing the release.
 5. **Merge back, main to develop.** Make a branch off develop, run
    `git merge --no-ff origin/main`, and open a PR into develop. Merge it with a
-   **merge commit**. Mark the release current in the README and pin its
-   upgrade-notes link to the tag in the same PR.
+   **merge commit**. Mark the release current in the README in the same PR.
+   The upgrade-notes link is relative and needs no change.
 6. **Verify ancestry.** The release is not done until both commands succeed:
 
    ```bash
