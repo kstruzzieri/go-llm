@@ -7,9 +7,11 @@
 
 # go-llm
 
-A standalone coding agent harness built around explicit trust boundaries and model freedom. Install **Golem** from prebuilt binaries and run it against hosted OpenAI-compatible APIs (bring your own key), local **[llama.cpp](https://github.com/ggml-org/llama.cpp)** or [Ollama](https://ollama.com) servers, or a mix of both — backed by approval-gated writes and commands, explicit consent before contacting remote endpoints, OS credential storage, and opt-in macOS Seatbelt / Linux Bubblewrap sandboxing ([Golem guide](docs/golem.md)).
+**Golem** is a standalone coding agent harness. Install it from [prebuilt binaries](#installation) and choose hosted OpenAI-compatible APIs (bring your own key), local **[llama.cpp](https://github.com/ggml-org/llama.cpp)** or [Ollama](https://ollama.com) servers, or a mix of both.
 
-Want to customize the harness or embed it in your own tools? Every subsystem is also exported as pure-Go packages (minimal dependencies, no CGo) alongside a standalone [MCP server](#mcp-server) ([library reference](docs/library.md)).
+Golem requires consent before contacting remote model providers. External MCP servers, shell commands, and `/consult` have [separate controls](docs/least-privilege.md). Interactive sessions ask before writes and commands by default. Golem also supports OS credential storage and opt-in macOS Seatbelt or Linux Bubblewrap sandboxing ([Golem guide](docs/golem.md)).
+
+To customize or embed Golem, use the [pure-Go packages](docs/library.md#packages) for the agent runtime, model routing, retrieval, and other core capabilities. They require no CGo. You can also run a standalone [MCP server](#mcp-server).
 
 **Current release: v0.10.0** — [binaries](https://github.com/kstruzzieri/go-llm/releases/tag/v0.10.0) · [changelog](CHANGELOG.md#0100---2026-12-25) · [consumer upgrade notes](https://github.com/kstruzzieri/go-llm/blob/v0.10.0/docs/releases/v0.10.0.md).
 
@@ -71,10 +73,18 @@ go get github.com/kstruzzieri/go-llm
 
 ## Terminal Quick Start
 
-Point Golem at a hosted OpenAI-compatible API ([setup](#use-a-hosted-api-bring-your-own-key), with keys stored via `golem credentials set` or `${ENV_VAR}`), select a saved Model Profile (`golem use <id>`), or start a local backend (the checked-in `models.json` defaults to a llama.cpp-compatible server at `http://127.0.0.1:8080`; see [Local model backends](#local-model-backends)).
+Start a [local model server](#local-model-backends) or [configure a hosted API](#use-a-hosted-api-bring-your-own-key) with `golem credentials set` or a `${ENV_VAR}` reference. Use `golem use <id>` to save a default Model Profile for interactive sessions.
+
+Run Golem against your workspace. If it finds no configuration or selected profile, it uses Ollama at `http://localhost:11434`.
 
 ```bash
 golem -root /path/to/project
+```
+
+Prebuilt archives omit the repository's `models.json`. For the [llama.cpp setup with llama-swap](docs/backends.md#llamacpp-via-llama-swap-recommended) at `http://127.0.0.1:8080`, select the built-in `curated/local` profile for this run.
+
+```bash
+golem -use curated/local -root /path/to/project
 ```
 
 On an interactive terminal Golem starts in the Trusted profile with mode `ask`: it can search the workspace, index it for retrieval when an embedding model is configured, and propose writes and commands that wait for your approval unless covered by a matching session grant ([runtime profiles](docs/golem.md#runtime-profiles)). Piped and `-p` runs start in the read-only Inspect profile. `/help` lists every command. Choose a narrower or wider start:
@@ -90,7 +100,7 @@ The full guide is **[docs/golem.md](docs/golem.md)**: [Model Profiles and `/esca
 
 ## Use as a Go library
 
-Everything is available as plain Go packages — chat, streaming, tool calling,
+The Go packages support chat, streaming, tool calling,
 embeddings, RAG indexing and retrieval, FIM completion, model configuration,
 Parquet export, and the analysis helpers. The full API walkthrough with
 runnable examples lives in **[docs/library.md](docs/library.md)**. The
@@ -125,14 +135,27 @@ go-llm selects a backend per provider in `models.json` via the `api_format` fiel
 
 | `api_format` | Speaks to | Notes |
 |---|---|---|
-| `openai-compat` | llama.cpp `llama-server`, [llama-swap](https://github.com/mostlygeek/llama-swap), vLLM, LM Studio, or any [hosted OpenAI `/v1` API](#use-a-hosted-api-bring-your-own-key) | **Recommended** for best local performance and hosted BYOK. `base_url` is the server root — go-llm appends `/v1`. The shipped `models.json` targets llama-swap on `127.0.0.1:8080`. |
+| `openai-compat` | llama.cpp `llama-server`, [llama-swap](https://github.com/mostlygeek/llama-swap), vLLM, LM Studio, or any [hosted OpenAI `/v1` API](#use-a-hosted-api-bring-your-own-key) | **Recommended** for best local performance and hosted BYOK. `base_url` is the server root — go-llm appends `/v1`. The repository's `models.json` targets llama-swap on `127.0.0.1:8080`. |
 | `ollama` (default when omitted) | Ollama's native REST API, `http://localhost:11434` | Fully supported alternative; pre-existing configs load unchanged. |
 
 Setup for each — llama-swap, pinned `llama-server` processes, Ollama, and the `slot_discovery` opt-in — is in **[docs/backends.md](docs/backends.md#local-model-backends)**. For a first-run walkthrough, see [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
 
 ## Use a hosted API (bring your own key)
 
-Point an `openai-compat` provider at any hosted OpenAI-compatible endpoint with your own key — on its own or alongside local models. Keep the secret out of the file with `"api_key": "${OPENAI_API_KEY}"` (expanded at load time, failing fast if unset) or omit `api_key` and store the key with `golem credentials set` in your operating system's credential store (macOS Keychain, Windows Credential Manager, or Linux Secret Service) under the Firn v1 endpoint-bound address, resolved after URL overrides. A `./models.json` found only because it sits in the working directory cannot use `${NAME}` references or consult the OS credential store (a cloned repository must not choose which of your secrets go to which URL or spend your quota): pass it with `-config ./models.json` or set `GO_LLM_CONFIG`. Before the first outbound byte, Golem shows the model servers the config can reach, grouped by location, and asks for consent — loopback auto-admits, interactive terminal sessions offer `[y/a/N]` to allow a remote destination for this session or remember it across restarts (managed via `/destinations` and `golem destinations`), and scripts pre-admit exact destinations with `-allow-destination "provider/https://host"`. Compatibility table, mixing providers, and fallback chains: [docs/backends.md](docs/backends.md#use-a-hosted-api-bring-your-own-key).
+Use an `openai-compat` provider on its own or alongside local models. Keep your key out of `models.json` with one of these options.
+
+- Set `"api_key": "${OPENAI_API_KEY}"`. Golem expands the reference when loading the configuration and stops if the variable is unset or empty.
+- Omit `api_key` and use [`golem credentials set`](docs/backends.md#store-a-provider-key-with-golem) to store the key in macOS Keychain, Windows Credential Manager, or Linux Secret Service. Golem looks up the Firn v1 credential for the provider and endpoint after applying URL overrides.
+
+When Golem discovers `./models.json` in the working directory, it rejects `${NAME}` key references and skips the OS credential store. This prevents a cloned repository from choosing where to send your keys. For a file you trust, pass `-config ./models.json` or set `GO_LLM_CONFIG` for that run.
+
+Golem allows loopback model servers automatically. In an interactive terminal, Golem shows remote model destinations that still need your approval and asks before contacting them.
+
+- With `-config` or `GO_LLM_CONFIG`, the prompt is `[y/N]`. Approval lasts for this session only.
+- With a Model Profile or a verified user configuration, eligible destinations prompt `[y/a/N]`. Choose `y` for this session or `a` to remember the destination across interactive sessions. [Manage saved destinations](docs/golem.md#repl-commands) with `/destinations` or `golem destinations`.
+- For scripts, pre-approve each exact destination with `-allow-destination "provider/https://host"`.
+
+See the [hosted API guide](docs/backends.md#use-a-hosted-api-bring-your-own-key) for compatibility, provider combinations, and fallback chains.
 
 ## MCP Server
 
