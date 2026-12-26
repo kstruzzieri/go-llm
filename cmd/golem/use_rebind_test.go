@@ -361,6 +361,36 @@ func TestUseKeepsEarlierModelPrices(t *testing.T) {
 	}
 }
 
+func TestUseSameSelectorKeepsPricesWithTheirProfile(t *testing.T) {
+	store, root := newUseWorkspace(t)
+	a, b := newUseServer(t, "shared"), newUseServer(t, "shared")
+	writeUserProfileFile(t, store, "alpha", useProfileJSON(t, a.URL, "shared", func(doc map[string]any) {
+		doc["models"].(map[string]any)["agent"].(map[string]any)["price"] = map[string]any{"input": 100_000, "output": 100_000}
+	}))
+	writeUserProfileFile(t, store, "beta", useProfileJSON(t, b.URL, "shared", nil))
+	out, warnings, _ := runUseSession(t, root, []string{"-use", "user/alpha", "-no-session", "-warn-cost", "0.50", "-max-steps", "2"},
+		useStep{line: "hello"}, useStep{line: "/use user/beta"}, useStep{line: "loop"},
+		useStep{line: "/context"}, useStep{line: "/use user/alpha"}, useStep{line: "hello"},
+		useStep{line: "/context"}, useStep{line: "/exit"},
+	)
+	// The unpriced tool loop crosses the old rate's threshold on step one.
+	if n, _ := b.counts(); n < 2 {
+		t.Fatalf("unpriced endpoint served %d calls, want a multi-step turn", n)
+	}
+	if strings.Contains(warnings, "soft limit $0.50") {
+		t.Errorf("unexpected cost warning for an unpriced turn:\n%s", warnings)
+	}
+	if strings.Count(out, "~$0.70") != 2 || strings.Count(out, "cost n/a") != 1 {
+		t.Errorf("want two priced footers and one unpriced footer:\n%s", out)
+	}
+	// Each priced turn used seven tokens. Neither switch should reprice beta.
+	for _, want := range []string{"est. cost: $0.7000 (excludes unpriced: local/shared)", "est. cost: $1.4000 (excludes unpriced: local/shared)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("want %q in\n%s", want, out)
+		}
+	}
+}
+
 func TestUseMovesGroundingToTheNewProfile(t *testing.T) {
 	store, root := newUseWorkspace(t)
 	a, b := newUseServer(t, "chat-a", "emb"), newUseServer(t, "chat-b", "emb")

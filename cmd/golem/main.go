@@ -1803,7 +1803,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 
 	// The usage ledger exists before bootstrap so bootstrap-time model calls
 	// (Task 4.3's probe observers) have somewhere to record.
-	usage := &usageLedger{}
+	usage := newUsageLedger(nil)
 	bootCfg, bootCredStore := bootstrapCredentialInput(cfg, eff.Config(), backendRes.source == "discovered", hooks.credentialStore)
 	bundle, err := providerbootstrap.New(startupCtx, providerbootstrap.Options{
 		Config:                          bootCfg, // nil => default Ollama provider
@@ -1846,6 +1846,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		return err
 	}
 	defer func() { _ = bundle.Close() }()
+	usage.prices = priceLookup(bundle.Prices)
 	evidenceCfgPtr.Store(bundle.Config)
 
 	resolveEndpoint := newPreflightEndpointResolver(bundle.Config, f.ollamaURL, backendRes.providerKey, backendRes.diagSource())
@@ -2785,7 +2786,6 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 		feedback:                feedbackSvc,
 		pressureWarn:            f.pressureWarn > 0,
 		usage:                   usage,
-		prices:                  priceLookup(bundle.Prices),
 		mixed:                   f.progressive,
 		grounding:               groundingSvc,
 		thinkModels:             bundle.Models,
@@ -2918,7 +2918,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 	var indexer *autoIndexRunner
 	startupIndex := indexTarget{
 		cfg: bundle.Config, router: bundle.Router, embChain: embChain,
-		recorder: groundingRec, summarize: sourceSummarizer,
+		recorder: groundingRec, summarize: sourceSummarizer, usage: usage,
 	}
 	if ready != nil {
 		indexer = &autoIndexRunner{launch: func(t indexTarget) func() {
@@ -2931,7 +2931,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 				defer close(autoDone)
 				rawEmbedder := newChainEmbedder(func(rc context.Context, rreq provider.RoutingRequest) (embedExecutor, error) {
 					return t.router.Route(rc, rreq)
-				}, t.embChain, usage)
+				}, t.embChain, t.usage)
 				runAutoIndex(autoCtx, autoIndexJob{
 					root:          root,
 					dbPath:        autoDBPath,
@@ -2944,7 +2944,7 @@ func runCLI(fc *fatalContext, args []string, stdin *os.File, stdout, stderr *os.
 					weighter:      feedbackWeighter,
 					progressive:   f.progressive,
 					recorder:      t.recorder,
-					usage:         usage,
+					usage:         t.usage,
 					summarize:     wrapBackgroundSummarizer(t.summarize, tGate),
 					ready:         ready,
 					gate:          tGate,
