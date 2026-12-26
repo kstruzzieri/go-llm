@@ -307,9 +307,9 @@ func (m *MemoryCredentialStore) GetCount() int {
 //     leaves the provider keyless with no error.
 //
 // Found non-empty secrets populate ProviderConfig.APIKey and record
-// store-backed provenance (APIKeyFromStore == true, APIKeyHasLiteral == false)
-// using copy-on-write on the private resolved map so a shallow-copied Config
-// never mutates its source. Store errors (unavailable, locked/denied) are
+// store-backed provenance (APIKeyFromStore == true, APIKeyHasLiteral == false).
+// The first hit copies both maps so resolving a shallow copy leaves the
+// original Config unchanged. Store errors (unavailable, locked/denied) are
 // returned per provider without aborting resolution of other providers and
 // without leaking secret bytes.
 //
@@ -349,6 +349,7 @@ func (c *Config) ResolveCredentialStore(origin OriginSource, store CredentialSto
 			continue
 		}
 		if nextResolved == nil {
+			c.Providers = maps.Clone(c.Providers)
 			nextResolved = maps.Clone(c.resolved)
 			if nextResolved == nil {
 				nextResolved = make(map[string]resolvedKey)

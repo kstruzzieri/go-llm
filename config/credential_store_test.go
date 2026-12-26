@@ -2,7 +2,6 @@ package config
 
 import (
 	"errors"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -327,7 +326,7 @@ func TestResolveCredentialStoreLookupRules(t *testing.T) {
 		}
 	})
 
-	t.Run("shallow-copied Config does not mutate caller resolved map", func(t *testing.T) {
+	t.Run("shallow copy keeps provider keys and provenance private", func(t *testing.T) {
 		t.Setenv("TEST_COW_KEY", envSecret)
 		path := filepath.Join(t.TempDir(), "models.json")
 		raw := `{
@@ -344,19 +343,17 @@ func TestResolveCredentialStoreLookupRules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Simulate Materialize's shallow copy of Config + copied Providers map.
 		cp := *orig
-		cp.Providers = maps.Clone(orig.Providers)
 
 		store := makeStore(t, "storep", "https://store.example.com", storedSecret)
 		if errs := cp.ResolveCredentialStore(OriginExplicit, store); len(errs) != 0 {
 			t.Fatalf("unexpected errors: %v", errs)
 		}
-		if !cp.APIKeyFromStore("storep") {
-			t.Fatal("copy did not record store provenance")
+		if cp.Providers["storep"].APIKey != storedSecret || !cp.APIKeyFromStore("storep") || cp.APIKeyHasLiteral("storep") {
+			t.Fatal("copy did not resolve the provider with store provenance")
 		}
-		if orig.APIKeyFromStore("storep") || orig.Providers["storep"].APIKey != "" {
-			t.Fatal("ResolveCredentialStore mutated original Config")
+		if orig.Providers["storep"].APIKey != "" || orig.APIKeyFromStore("storep") || orig.APIKeyHasLiteral("storep") || orig.SecretMatcher()(storedSecret) {
+			t.Fatal("resolving the shallow copy changed the original keyless provider")
 		}
 		if len(orig.resolved) != 1 {
 			t.Fatalf("original resolved map len = %d, want 1", len(orig.resolved))
